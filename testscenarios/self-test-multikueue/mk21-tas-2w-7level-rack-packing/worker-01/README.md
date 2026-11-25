@@ -10,13 +10,13 @@
 | **Raw Event Counts** | `infra.json`: **19** events · `workflows.json`: **2** events · `execution-time.json`: **4** events |
 | **Cluster Capacity** | **8 nodes** · `128 cores` · `512 GiB` · `32` `google.com/tpu` (1 distinct node group) |
 | **Topology Configuration** | **1** `Topology` CRD(s) (`mk-slice-topology`) |
-| **Initial In-Flight Pods at $t_0$** | **2** pods across **2** / 8 nodes (initial `cpu` utilization: **6.25%**) |
+| **Initial In-Flight Pods at $t_0$** | **2** pods across **2** / 8 nodes (initial `google.com/tpu` utilization: **25.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **0** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **2** `WorkloadPriorityClass`(es) |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:00Z` $\rightarrow$ `2026-07-01T00:00:00Z`) |
 | **Unadmitted Workloads** | **0** `NotAdmitted` arrivals (0 total pods; gang size min=0, p50=0, p90=0, max=0) + **2** pre-admitted at $t_0$ |
 | **Execution Duration Quantiles** | `min=0.0s`, `P50=0.0s`, `AVG=0.0s`, `P90=0.0s`, `P99=0.0s`, `max=0.0s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 0.0s$)* |
-| **2. Saturation (Reference `6h` / `21,600s` Window)** | `cpu`: **0.00%** · `memory`: **0.00%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
+| **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.00%** · `cpu`: **0.00%** · `memory`: **0.00%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
 | **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a |
 
 ---
@@ -228,20 +228,20 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 | Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 0.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `google.com/tpu` | 32 | `0.00` `google.com/tpu`-h | `0s` | n/a ($T_{\text{test}}=0$) | 0.00% |
-| **`cpu`** *(bottleneck)* | 128 cores | `0.00` core-h | `0s` | n/a ($T_{\text{test}}=0$) | **0.00%** |
+| **`google.com/tpu`** *(bottleneck)* | 32 | `0.00` `google.com/tpu`-h | `0s` | n/a ($T_{\text{test}}=0$) | **0.00%** |
+| `cpu` | 128 cores | `0.00` core-h | `0s` | n/a ($T_{\text{test}}=0$) | 0.00% |
 | `memory` | 512 GiB | `0.00` GiB-h | `0s` | n/a ($T_{\text{test}}=0$) | 0.00% |
 
 #### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
-| Priority Class | Priority Value | Workloads | Share | Total Pods | Gang Size (`min / P50 / P90 / max`) | Duration (`P50 / AVG / P90 / P99`) | Offered Core-Hours | `cpu` Saturation | `memory` Saturation |
+| Priority Class | Priority Value | Workloads | Share | Total Pods | Gang Size (`min / P50 / P90 / max`) | Duration (`P50 / AVG / P90 / P99`) | Offered `google.com/tpu`-Hours | `cpu` Saturation | `memory` Saturation |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: |
 
 ### 7.2 Workload Dissection per `LocalQueue` (and Target `ClusterQueue`)
 
-| LocalQueue (`ns/name`) | Target `ClusterQueue` | Workloads | Share | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Offered Core-Hours | Cluster `cpu` Saturation | Target CQ Nominal `cpu` Saturation | Priority Breakdown (Count) |
+| LocalQueue (`ns/name`) | Target `ClusterQueue` | Workloads | Share | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Offered `google.com/tpu`-h | Cluster `google.com/tpu` Saturation | Target CQ Nominal Quota Saturation | Priority Breakdown (Count) |
 | :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :--- |
 | `mk-workloads/lq-mk` | `cq-mk` | **0** | 0.0% | 0 | — | 0.0 | n/a | n/a | none |
 
