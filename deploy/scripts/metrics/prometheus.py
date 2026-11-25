@@ -92,17 +92,19 @@ class PrometheusClient:
         service: str = "prometheus",
         port: int = 9090,
         *,
-        probe_default_ports: bool = True,
+        probe_default_ports: bool | None = None,
     ):
         """Connect to `prometheus_url`, or find/start a port-forward to `svc/<service>` in `namespace`.
 
-        `probe_default_ports=False` skips reusing whatever answers on localhost:19090/9090, which callers
-        querying several chambers need so every chamber is read from its own Prometheus.
+        When `probe_default_ports` is omitted (`None`), default-port probing (`19090`/`9090`) is only
+        enabled if `namespace` is empty so chamber-scoped callers never hijack another chamber's Prometheus.
         """
         clean_url = prometheus_url.strip().rstrip("/") if prometheus_url and prometheus_url.strip() else None
         self.prometheus_url: str | None = clean_url
-        self.probe_default_ports = probe_default_ports
         self.namespace = (namespace or "").strip()
+        self.probe_default_ports = (
+            (not bool(self.namespace)) if probe_default_ports is None else bool(probe_default_ports)
+        )
         self.service = service
         self.port = port
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -207,16 +209,22 @@ class PrometheusClient:
             self._atexit_registered = False
         proc = self._pf_proc
         self._pf_proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
+        if proc is not None:
+            if proc.poll() is None:
                 try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
-            except Exception:
-                pass
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                except Exception:
+                    pass
+            else:
+                try:
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
 
     def _get_json(self, path: str, params: dict[str, str]) -> dict:
         query_string = urllib.parse.urlencode(params)
