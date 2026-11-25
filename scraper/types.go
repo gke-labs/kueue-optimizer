@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -195,6 +196,7 @@ const (
 	InterruptionReasonEvicted          = "Evicted"
 	InterruptionReasonFailed           = "Failed"
 	InterruptionReasonDeleted          = "Deleted"
+	InterruptionReasonSliceReplaced    = "WorkloadSliceReplaced"
 	InterruptionReasonScrapeEnded      = "ScrapeEnded"
 )
 
@@ -239,10 +241,11 @@ type ExecutionTimePayload struct {
 // single-line JSON object per line (`{"timestamp":...,"eventType":...,"payload":{...}}\n`)
 // so large files can be parsed line-by-line without loading the entire file into memory.
 type JSONEventLog struct {
-	mu    sync.Mutex
-	path  string
-	file  *os.File
-	count int
+	mu       sync.Mutex
+	path     string
+	file     *os.File
+	count    int
+	firstErr error
 }
 
 // NewJSONEventLog creates or truncates the target JSON Lines file.
@@ -266,11 +269,28 @@ func NewJSONEventLog(path string) (*JSONEventLog, error) {
 	}, nil
 }
 
+func (l *JSONEventLog) recordErrLocked(err error) {
+	if err != nil && l.firstErr == nil {
+		l.firstErr = err
+	}
+}
+
+// Err returns the first I/O error encountered while appending, syncing, or closing this log.
+func (l *JSONEventLog) Err() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.firstErr
+}
+
 // Append marshals event as a single-line compact JSON object outside the mutex and appends it as one line to the file.
 func (l *JSONEventLog) Append(event any) error {
 	raw, err := json.Marshal(event)
 	if err != nil {
-		return fmt.Errorf("marshal event for %s: %w", l.path, err)
+		err = fmt.Errorf("marshal event for %s: %w", l.path, err)
+		l.mu.Lock()
+		l.recordErrLocked(err)
+		l.mu.Unlock()
+		return err
 	}
 	return l.AppendRaw(raw)
 }
@@ -285,10 +305,14 @@ func (l *JSONEventLog) AppendRaw(raw []byte) error {
 	defer l.mu.Unlock()
 
 	if l.file == nil {
-		return fmt.Errorf("event log %s is closed", l.path)
+		err := fmt.Errorf("event log %s is closed", l.path)
+		l.recordErrLocked(err)
+		return err
 	}
 	if _, err := l.file.Write(raw); err != nil {
-		return fmt.Errorf("append event to %s: %w", l.path, err)
+		err = fmt.Errorf("append event to %s: %w", l.path, err)
+		l.recordErrLocked(err)
+		return err
 	}
 	l.count++
 	return nil
@@ -301,7 +325,12 @@ func (l *JSONEventLog) Sync() error {
 	if l.file == nil {
 		return nil
 	}
-	return l.file.Sync()
+	if err := l.file.Sync(); err != nil {
+		err = fmt.Errorf("sync %s: %w", l.path, err)
+		l.recordErrLocked(err)
+		return err
+	}
+	return nil
 }
 
 // Count returns the total number of events written so far.
@@ -311,15 +340,28 @@ func (l *JSONEventLog) Count() int {
 	return l.count
 }
 
-// Close flushes and closes the underlying file.
+// Close flushes and closes the underlying file, returning any sync or close error.
 func (l *JSONEventLog) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.file == nil {
 		return nil
 	}
-	_ = l.file.Sync()
-	err := l.file.Close()
+	syncErr := l.file.Sync()
+	closeErr := l.file.Close()
 	l.file = nil
+	var err error
+	if syncErr != nil {
+		err = fmt.Errorf("sync %s: %w", l.path, syncErr)
+	}
+	if closeErr != nil {
+		cErr := fmt.Errorf("close %s: %w", l.path, closeErr)
+		if err != nil {
+			err = errors.Join(err, cErr)
+		} else {
+			err = cErr
+		}
+	}
+	l.recordErrLocked(err)
 	return err
 }

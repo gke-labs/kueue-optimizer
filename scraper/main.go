@@ -283,21 +283,21 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	b.WriteString(fmt.Sprintf("  3. %-22s : Kueue Workload admission, partial execution (interrupted), and full execution (completed cleanly)\n", cfg.ExecutionTimeFile))
 	b.WriteString("\n")
 	b.WriteString("Objects Being Scraped:\n")
-	b.WriteString("  - Nodes (v1/Node)                                        : Sanitized scheduling-relevant spec & status (periodic & watch)\n")
+	b.WriteString("  - Nodes (v1/Node)                                        : Sanitized scheduling-relevant spec & status (watch)\n")
 	b.WriteString("  - Namespaces (v1/Namespace)                              : Sanitized object information without status (periodic)\n")
 	b.WriteString("  - RuntimeClasses (node.k8s.io/v1)                        : Sanitized object information without status (periodic)\n")
 	b.WriteString("  - PriorityClasses (scheduling.k8s.io/v1)                 : Sanitized object information without description/status (periodic)\n")
-	b.WriteString("  - Kueue Configuration (config.kueue.x-k8s.io/v1beta2)    : Scheduling policy only (including MultiKueue dispatcher/origin/timeouts)\n")
-	b.WriteString("  - ClusterQueues (kueue.x-k8s.io/v1beta2)                 : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - Cohorts (kueue.x-k8s.io/v1beta2)                       : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - LocalQueues (kueue.x-k8s.io/v1beta2)                   : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - ResourceFlavors (kueue.x-k8s.io/v1beta2)               : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - Topologies (kueue.x-k8s.io/v1beta2)                    : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - WorkloadPriorityClasses (kueue.x-k8s.io/v1beta2)       : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - AdmissionChecks (kueue.x-k8s.io/v1beta2)               : Sanitized scheduling check spec (allowlisted MultiKueueConfig/ProvisioningRequestConfig refs only; Secret/ConfigMap/ClusterProfile and unknown refs stripped; no status; periodic & watch)\n")
-	b.WriteString("  - MultiKueueConfigs (kueue.x-k8s.io/v1beta2)             : Worker cluster list without status (periodic & watch)\n")
-	b.WriteString("  - MultiKueueClusters (kueue.x-k8s.io/v1beta2)            : Worker cluster name & sanitized metadata only (clusterSource & status stripped; Secrets/ClusterProfiles NEVER read)\n")
-	b.WriteString("  - Scheduled & Running Pods (v1/Pod)                      : Placement (nodeName), resource request, scheduling time, first notice time, and deletion time (periodic & watch)\n")
+	b.WriteString("  - Kueue Configuration (config.kueue.x-k8s.io/v1beta2)    : Scheduling policy only (including MultiKueue dispatcher/origin/timeouts; periodic)\n")
+	b.WriteString("  - ClusterQueues (kueue.x-k8s.io/v1beta2)                 : Sanitized object information without status (watch)\n")
+	b.WriteString("  - Cohorts (kueue.x-k8s.io/v1beta2)                       : Sanitized object information without status (watch)\n")
+	b.WriteString("  - LocalQueues (kueue.x-k8s.io/v1beta2)                   : Sanitized object information without status (watch)\n")
+	b.WriteString("  - ResourceFlavors (kueue.x-k8s.io/v1beta2)               : Sanitized object information without status (watch)\n")
+	b.WriteString("  - Topologies (kueue.x-k8s.io/v1beta2)                    : Sanitized object information without status (watch)\n")
+	b.WriteString("  - WorkloadPriorityClasses (kueue.x-k8s.io/v1beta2)       : Sanitized object information without status (watch)\n")
+	b.WriteString("  - AdmissionChecks (kueue.x-k8s.io/v1beta2)               : Sanitized scheduling check spec (allowlisted MultiKueueConfig/ProvisioningRequestConfig refs only; Secret/ConfigMap/ClusterProfile and unknown refs stripped; no status; watch)\n")
+	b.WriteString("  - MultiKueueConfigs (kueue.x-k8s.io/v1beta2)             : Worker cluster list without status (watch)\n")
+	b.WriteString("  - MultiKueueClusters (kueue.x-k8s.io/v1beta2)            : Worker cluster name & sanitized metadata only (clusterSource & status stripped; Secrets/ClusterProfiles NEVER read; watch)\n")
+	b.WriteString("  - Scheduled & Running Pods (v1/Pod)                      : Placement (nodeName), resource request, scheduling time, first notice time, and deletion time (watch)\n")
 	b.WriteString("  - Workflow Creations/Updates (via watch)                 : Jobs, JobSets, LeaderWorkerSets, Kueue-managed Deployments, RayJobs, RayClusters, and standalone Kueue-managed Pods (recording creation time, LocalQueue name, and MultiKueue linkage)\n")
 	b.WriteString("  - Kueue Workloads (kueue.x-k8s.io/v1beta2, watch)        : Admission timestamp, partial execution, full execution, and MultiKueue cluster assignment/nomination/origin linkage\n")
 	b.WriteString("\n")
@@ -428,6 +428,11 @@ func runMain(args []string, stdout, stderr io.Writer, getenv func(string) string
 
 	if err := scraper.Run(ctx); err != nil {
 		_, _ = fmt.Fprintf(stderr, "Scraper terminated with error: %v\n", err)
+		return 1
+	}
+
+	if err := errors.Join(infraLog.Close(), workflowsLog.Close(), execTimeLog.Close()); err != nil {
+		_, _ = fmt.Fprintf(stderr, "Failed to flush and close output event logs: %v\n", err)
 		return 1
 	}
 
