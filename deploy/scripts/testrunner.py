@@ -803,16 +803,16 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
             f"and LocalQueues from infra.json...",
             flush=True,
         )
-
         scrapers: list[ClusterScraper] = []
         replay_started = False
         try:
-            apply_scenario_queues_and_wait(
+            t0_pods_started_mono = apply_scenario_queues_and_wait(
                 mgr,
                 bundle.prereq_and_queue_docs,
                 initial_workloads=bundle.initial_workloads,
                 initial_deployments=bundle.initial_deployments,
                 initial_pods=bundle.initial_pods,
+                hold_finite_t0_pods=True,
             )
 
             if scrape_out_raw and scraper_bin is not None:
@@ -841,6 +841,11 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
                 )
 
             replay_started = True
+            t0_started = (
+                float(t0_pods_started_mono)
+                if isinstance(t0_pods_started_mono, (int, float)) and not isinstance(t0_pods_started_mono, bool)
+                else None
+            )
             replay_result = run_scenario_replay(
                 mgr=mgr,
                 bundle=bundle,
@@ -848,6 +853,9 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
                 max_run_seconds=plan.max_run_seconds,
                 status_interval_sec=plan.status_interval_sec,
                 wait_for_completion=args.wait_for_completion,
+                t0_pods_started_mono=t0_started,
+                hold_finite_t0_pods=True,
+                check_control_plane_health=True,
             )
             start_epoch, end_epoch, submitted_count, total_pods = replay_result
         finally:
@@ -867,7 +875,7 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
                     stop_cluster_scrapers(scrapers, settle_sec=1.5 if replay_started else 0.0)
                     print(f"==> Flushed and stopped cluster-scraper ({scrapers[0].output_dir}).", flush=True)
 
-        if replay_result.interrupted:
+        if replay_result.interrupted or getattr(replay_result, "control_plane_unhealthy", False):
             final_snap = ClusterStatusSnapshot()
         else:
             final_snap = query_cluster_status(
@@ -927,12 +935,20 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
                 f"failed={final_snap.pods_failed}"
             )
             print(f"  ClusterQueues Status    : {' '.join(final_snap.cq_summary)}")
+        if getattr(replay_result, "bootstrap_lag_sec", 0.0) >= 0.05:
+            comp_cnt = int(getattr(replay_result, "compensated_t0_pods", 0) or 0)
+            comp_note = f" (compensated on {comp_cnt} finite t0 pod(s))" if comp_cnt > 0 else ""
+            print(f"  Bootstrap Setup Lag     : {replay_result.bootstrap_lag_sec:.2f}s{comp_note}")
         if replay_result.stop_reason != "completed":
             sig_note = f" (signal {replay_result.signal_num})" if replay_result.signal_num is not None else ""
             print(f"  Stop Reason             : {replay_result.stop_reason}{sig_note}")
+        if getattr(replay_result, "health_issues", ()):
+            print(f"  Control Plane Health    : {'; '.join(replay_result.health_issues)}")
         print("================================================================================", flush=True)
 
-        if args.metrics_report and not replay_result.interrupted:
+        if args.metrics_report and not replay_result.interrupted and not getattr(
+            replay_result, "control_plane_unhealthy", False
+        ):
             mgr.run_kueue_metrics_report(
                 queueing_strategy=bundle.queueing_strategy,
                 start_epoch=start_epoch,
