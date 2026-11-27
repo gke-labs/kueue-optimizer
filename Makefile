@@ -18,6 +18,10 @@ NAMESPACE ?= kueue-optimizer-chamber-01
 LOCAL_APISERVER_PORT ?= 16443
 LOCAL_PROMETHEUS_PORT ?= 9090
 PROMETHEUS_SCRAPE_INTERVAL ?= 10s
+MULTIKUEUE_PREFIX ?= kueue-optimizer-mk
+WORKERS ?= 3
+NODES ?= 8
+JOBSETS ?= 60
 
 .PHONY: help
 help: ## Show available targets
@@ -88,6 +92,18 @@ demo: ## Run the synthetic demo (deploy chamber, 10x 4CPU/16Gi nodes, StrictFIFO
 .PHONY: demo-clean
 demo-clean: ## Tear down the chamber deployed by the demo in NAMESPACE
 	NAMESPACE=$(NAMESPACE) LOCAL_APISERVER_PORT=$(LOCAL_APISERVER_PORT) ./deploy/scripts/demo.py --cleanup $(DEMO_ARGS)
+
+.PHONY: multikueue-demo
+multikueue-demo: ## Deploy 1 management + N workers (default 3 x 8x4 CPU), run 60 JobSets, and aggregate stats
+	./deploy/scripts/multikueue_demo.py --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --nodes $(NODES) --jobsets $(JOBSETS) --base-port $(LOCAL_APISERVER_PORT) --scrape-interval $(PROMETHEUS_SCRAPE_INTERVAL) $(MULTIKUEUE_ARGS)
+
+.PHONY: multikueue-setup
+multikueue-setup: ## Spin up and connect 1 management + N worker chambers (--setup-only, leaves chambers running)
+	./deploy/scripts/multikueue_demo.py --setup-only --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --nodes $(NODES) --base-port $(LOCAL_APISERVER_PORT) --scrape-interval $(PROMETHEUS_SCRAPE_INTERVAL) $(MULTIKUEUE_ARGS)
+
+.PHONY: multikueue-demo-clean
+multikueue-demo-clean: ## Tear down the MultiKueue federation chambers for MULTIKUEUE_PREFIX and WORKERS
+	./deploy/scripts/multikueue_demo.py --cleanup --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) $(MULTIKUEUE_ARGS)
 
 .PHONY: testrunner
 testrunner: ## Replay a scraped test scenario (default: testscenarios/demo) in NAMESPACE per SCRAPER-SCHEMA.md

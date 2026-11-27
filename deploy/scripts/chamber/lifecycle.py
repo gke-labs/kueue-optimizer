@@ -55,6 +55,7 @@ from chamber.manifests import (
     patch_kueue_extra_configuration_fields,
     patch_kueue_fair_sharing_config,
     patch_kueue_feature_gates_config,
+    patch_kueue_integrations_frameworks_config,
     patch_kueue_wait_for_pods_ready_config,
     patch_kustomize_kueue_image,
     patch_registry_manifest,
@@ -84,6 +85,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
     _patch_kueue_wait_for_pods_ready_config = staticmethod(patch_kueue_wait_for_pods_ready_config)
     _patch_kueue_feature_gates_config = staticmethod(patch_kueue_feature_gates_config)
     _patch_kueue_extra_configuration_fields = staticmethod(patch_kueue_extra_configuration_fields)
+    _patch_kueue_integrations_frameworks_config = staticmethod(patch_kueue_integrations_frameworks_config)
     _patch_kustomize_kueue_image = staticmethod(patch_kustomize_kueue_image)
 
     def __init__(
@@ -105,6 +107,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         kueue_feature_gates: dict[str, bool] | str | None = None,
         kueue_resources_config: dict[str, Any] | None = None,
         manage_jobs_without_queue_name: bool | None = None,
+        kueue_integrations_frameworks: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.chamber_namespace = validate_dns_label(chamber_namespace, "chamber namespace")
         self.workload_namespace = validate_dns_label(workload_namespace, "workload namespace")
@@ -123,6 +126,11 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         self.kueue_feature_gates = parse_feature_gates_arg(kueue_feature_gates)
         self.kueue_resources_config = dict(kueue_resources_config) if kueue_resources_config else None
         self.manage_jobs_without_queue_name = manage_jobs_without_queue_name
+        self.kueue_integrations_frameworks = (
+            tuple(str(fw).strip() for fw in kueue_integrations_frameworks if str(fw).strip())
+            if kueue_integrations_frameworks
+            else None
+        )
         self._rendered_controller_manager_config_yaml: str | None = None
         self.scrape_interval = normalize_scrape_interval(scrape_interval)
         self.kubeconfig_path = resolve_kubeconfig_path(self.chamber_namespace, kubeconfig_out)
@@ -378,6 +386,10 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             base_dst,
             resources_block=self.kueue_resources_config,
             manage_jobs_without_queue_name=self.manage_jobs_without_queue_name,
+        )
+        self._patch_kueue_integrations_frameworks_config(
+            base_dst,
+            self.kueue_integrations_frameworks,
         )
         cfg_file = base_dst / "config" / "controller_manager_config.yaml"
         if cfg_file.is_file():

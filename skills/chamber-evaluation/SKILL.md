@@ -138,3 +138,9 @@ Run up to `7` isolated chambers concurrently on distinct `--namespace` and `--po
 3. **`Section 5.3` — Total Evictions and Reclaims**: Cross-check `Total Evictions` vs `Unique workloads evicted once` and separate `InClusterQueue`, `InCohortReclamation` / `InCohortReclaimWhileBorrowing` reclaims, `FairSharing`, and `ConfigurablePreemption` reasons.
 4. **`Section 5.4` — Effective Uninterrupted Physical Cluster Saturation**: Compare `Sec 5.4 EFFECTIVE SAT` against `Sec 5.1 AVG`; in heavy preemption runs, `Sec 5.1 - Sec 5.4` measures wasted compute (badput) from aborted executions.
 5. **Post-Run Hygiene**: Confirm `kubectl get ns | grep kueue-optimizer` is empty and run `make test` when modifying scripts.
+
+---
+
+## 5. Multi-Cluster / MultiKueue Evaluations Across Chambers
+
+When testing **MultiKueue** scheduling across `1` management chamber and `N` worker chambers (via `deploy/scripts/multikueue_demo.py` and `deploy/scripts/multikueue_metrics_report.py`), follow [`skills/multikueue-chambers/SKILL.md`](../multikueue-chambers/SKILL.md) for cross-chamber `external-kubeconfig` wiring, per-chamber port offsets, and fleet-wide worker metric aggregation.

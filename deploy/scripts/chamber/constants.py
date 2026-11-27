@@ -28,6 +28,9 @@ DEPLOY_DIR = SCRIPT_DIR.parent
 ROOT_DIR = DEPLOY_DIR.parent
 
 DEFAULT_CHAMBER_NAMESPACE = "kueue-optimizer-chamber-01"
+DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX = "kueue-optimizer-mk"
+DEFAULT_MULTIKUEUE_ADMISSION_CHECK_NAME = "multikueue-ac"
+DEFAULT_MULTIKUEUE_CONFIG_NAME = "multikueue-cfg"
 DEFAULT_INFRA_PODS_NAMESPACE = "infra-pods"
 DEFAULT_FLAVOR_NAME = "default-flavor"
 DEFAULT_TOPOLOGY_NAME = "default-topology"
@@ -140,6 +143,20 @@ REQUIRED_KWOK_CRDS: tuple[str, ...] = (
     "cohorts.kueue.x-k8s.io",
     "topologies.kueue.x-k8s.io",
     "workloadpriorityclasses.kueue.x-k8s.io",
+)
+
+MULTIKUEUE_CRDS: tuple[str, ...] = (
+    "admissionchecks.kueue.x-k8s.io",
+    "multikueueconfigs.kueue.x-k8s.io",
+    "multikueueclusters.kueue.x-k8s.io",
+)
+
+CHAMBER_INSTALLED_INTEGRATION_FRAMEWORKS: tuple[str, ...] = (
+    "batch/job",
+    "jobset.x-k8s.io/jobset",
+    "pod",
+    "deployment",
+    "statefulset",
 )
 
 RESERVED_POD_LABELS: frozenset[str] = frozenset(

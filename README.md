@@ -40,20 +40,23 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   ├── base/                                      # Core per-chamber control-plane manifests, configs & bootstrap CRDs
 │   ├── overlays/with-sample-queues/               # Sample Namespace, ResourceFlavor, ClusterQueue & LocalQueue
 │   └── scripts/
-│       ├── chamber/                               # Shared chamber package (constants, parsers, YAML, PKI, manifests, k8s client, registry, lifecycle, scenario helpers, CLI)
-│       ├── metrics/                               # Prometheus client, catalog, table formatting, Sections 5.1–5.3 aggregations & Section 5.4 saturation
+│       ├── chamber/                               # Shared chamber package (constants, parsers, YAML, PKI, manifests, k8s client, registry, lifecycle, multikueue, scenario helpers, CLI)
+│       ├── metrics/                               # Prometheus client, catalog, table formatting, Sections 5.1–5.3 aggregations, Section 5.4 saturation & MultiKueue fleet aggregation
 │       ├── runner/                                # Scenario validation, loader, terminal outline & timed replay engine
 │       ├── scenario_readme/                       # Scenario analysis, histograms & Markdown README section renderers
 │       ├── chamber_common.py                      # CLI entrypoint & backwards-compatible re-export facade for chamber/
 │       ├── chamber_registry.py                    # Per-chamber in-memory OCI registry CLI (status/push/build-kueue/delete/gc)
 │       ├── testrunner.py                          # End-to-end scenario replay & evaluation CLI entrypoint
 │       ├── kueue_metrics_report.py                # Aggregated Prometheus & physical saturation reporter CLI (Sections 5.1–5.4)
+│       ├── multikueue_metrics_report.py           # Aggregated MultiKueue worker fleet & management metrics reporter CLI
 │       ├── demo.py                                # Synthetic 10-node, 20-JobSet smoke test & demo runner
+│       ├── multikueue_demo.py                     # MultiKueue federation orchestrator & demo (1 manager + N workers x 8 nodes, 60 JobSets)
 │       ├── generate_scenario_readme.py            # Auto-generates per-scenario README.md summaries (--all or single dir)
 │       ├── generate.sh                            # Regenerates embedded manifests from ./kwok, ./kueue, and ./jobset
 │       ├── test_chamber_registry.py               # Unit tests for per-chamber OCI registry & NodePort allocation
 │       ├── test_kueue_metrics_report.py           # Unit tests for Sections 5.1–5.4 metrics & saturation accounting
 │       ├── test_loader.py                         # Focused unit tests for scenario loader invariants & time scaling
+│       ├── test_multikueue.py                     # Unit tests for MultiKueue federation wiring, demo CLI & worker stats aggregation
 │       ├── test_refactor_packages.py              # Unit tests for chamber, metrics, runner & scenario_readme package boundaries
 │       ├── test_replay_reliability.py             # Unit tests for replay reliability, Node updates, fail-fast HTTP, signals & duration parsing
 │       └── test_testrunner_and_readme.py          # Unit tests for testrunner, generate_scenario_readme & shared helpers
@@ -79,7 +82,8 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   └── SCRAPER-SCHEMA.md                          # Field-by-field JSON Lines schema specification
 ├── skills/                                        # Repository agent skills
 │   ├── chamber-evaluation/SKILL.md                # Chamber execution, per-chamber registry & controlled A/B testing protocol
-│   └── generate-testscenario/SKILL.md             # Parametric scenario authoring & validation workflow
+│   ├── generate-testscenario/SKILL.md             # Parametric scenario authoring & validation workflow
+│   └── multikueue-chambers/SKILL.md               # MultiKueue multi-chamber federation setup & worker metrics aggregation
 └── docs/
     └── contributing.md                            # Contribution guidelines & CLA instructions
 ```
@@ -145,7 +149,23 @@ python3 deploy/scripts/demo.py
 make demo NAMESPACE=kueue-optimizer-chamber-01
 ```
 
-### 4. Scrape a Live Cluster into a Replayable Scenario (`scraper/`)
+### 4. Run a MultiKueue Multi-Chamber Federation (`deploy/scripts/multikueue_demo.py`)
+
+```bash
+# Deploy 1 management chamber + 3 worker chambers (8x 4 CPU / 16Gi nodes each),
+# wire cross-chamber MultiKueue connectivity, submit 60 JobSets to management for worker execution,
+# aggregate fleet & per-worker statistics via multikueue_metrics_report.py, and clean up:
+python3 deploy/scripts/multikueue_demo.py
+
+# Or via Make:
+make multikueue-demo WORKERS=3 NODES=8 JOBSETS=60
+
+# Spin up & connect 1 manager + N worker chambers only (keeps chambers running for custom JobSets):
+python3 deploy/scripts/multikueue_demo.py --setup-only --workers 3 --nodes 8
+make multikueue-demo-clean WORKERS=3
+```
+
+### 5. Scrape a Live Cluster into a Replayable Scenario (`scraper/`)
 
 See [`scraper/README.md`](scraper/README.md) and [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) for capturing sanitized `infra.json`, `workflows.json`, and `execution-time.json` traces from an existing Kubernetes + Kueue cluster:
 
@@ -155,7 +175,7 @@ make scraper-build
 python3 deploy/scripts/generate_scenario_readme.py ./testscenarios/captured-run
 ```
 
-### 5. Run Unit Tests & Self-Test Checks
+### 6. Run Unit Tests & Self-Test Checks
 
 ```bash
 # Run all Python and Go unit tests:

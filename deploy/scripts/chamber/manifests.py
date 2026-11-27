@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -1210,6 +1211,7 @@ def build_cluster_queue_manifest(
     enable_preemption: bool = True,
     enable_fair_sharing: bool = True,
     fair_sharing_weight: int | str | None = None,
+    admission_checks: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     covered = [r["name"] for r in resources]
     spec: dict[str, Any] = {
@@ -1243,6 +1245,10 @@ def build_cluster_queue_manifest(
                 "policy": "LowerPriority",
             }
         spec["preemption"] = preemption_spec
+    if admission_checks:
+        checks = [{"name": str(ac).strip()} for ac in admission_checks if str(ac).strip()]
+        if checks:
+            spec["admissionChecksStrategy"] = {"admissionChecks": checks}
     return {
         "apiVersion": "kueue.x-k8s.io/v1beta2",
         "kind": "ClusterQueue",
@@ -1261,6 +1267,83 @@ def build_local_queue_manifest(name: str, namespace: str, cluster_queue: str) ->
         },
         "spec": {
             "clusterQueue": cluster_queue,
+        },
+    }
+
+
+def build_multikueue_kubeconfig_secret_manifest(
+    name: str,
+    kubeconfig_yaml: str,
+    namespace: str = "kueue-system",
+) -> dict[str, Any]:
+    """Build a Secret storing a MultiKueue worker kubeconfig under key 'kubeconfig'."""
+    encoded = base64.b64encode(kubeconfig_yaml.encode("utf-8")).decode("ascii")
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+        },
+        "type": "Opaque",
+        "data": {
+            "kubeconfig": encoded,
+        },
+    }
+
+
+def build_multikueue_cluster_manifest(name: str, secret_name: str) -> dict[str, Any]:
+    """Build a Kueue MultiKueueCluster manifest pointing at a kubeconfig Secret."""
+    return {
+        "apiVersion": "kueue.x-k8s.io/v1beta2",
+        "kind": "MultiKueueCluster",
+        "metadata": {
+            "name": name,
+        },
+        "spec": {
+            "clusterSource": {
+                "kubeConfig": {
+                    "locationType": "Secret",
+                    "location": secret_name,
+                }
+            }
+        },
+    }
+
+
+def build_multikueue_config_manifest(name: str, clusters: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    """Build a Kueue MultiKueueConfig manifest enumerating worker MultiKueueCluster names."""
+    return {
+        "apiVersion": "kueue.x-k8s.io/v1beta2",
+        "kind": "MultiKueueConfig",
+        "metadata": {
+            "name": name,
+        },
+        "spec": {
+            "clusters": [str(c) for c in clusters],
+        },
+    }
+
+
+def build_multikueue_admission_check_manifest(
+    name: str,
+    config_name: str,
+    controller_name: str = "kueue.x-k8s.io/multikueue",
+) -> dict[str, Any]:
+    """Build a Kueue AdmissionCheck configured for MultiKueue."""
+    return {
+        "apiVersion": "kueue.x-k8s.io/v1beta2",
+        "kind": "AdmissionCheck",
+        "metadata": {
+            "name": name,
+        },
+        "spec": {
+            "controllerName": controller_name,
+            "parameters": {
+                "apiGroup": "kueue.x-k8s.io",
+                "kind": "MultiKueueConfig",
+                "name": config_name,
+            },
         },
     }
 
@@ -1412,6 +1495,35 @@ def patch_kueue_extra_configuration_fields(
             cfg_text,
             [f"manageJobsWithoutQueueName: {str(bool(manage_jobs_without_queue_name)).lower()}"],
         )
+    cfg_yaml.write_text(cfg_text, encoding="utf-8")
+
+
+def patch_kueue_integrations_frameworks_config(
+    base_dst: Path,
+    frameworks: list[str] | tuple[str, ...] | None,
+) -> None:
+    """Replace `integrations.frameworks` in controller_manager_config.yaml when explicit frameworks are set."""
+    if not frameworks:
+        return
+    clean_fws = [str(fw).strip() for fw in frameworks if str(fw).strip()]
+    if not clean_fws:
+        return
+    cfg_yaml = base_dst / "config" / "controller_manager_config.yaml"
+    if not cfg_yaml.exists():
+        return
+    cfg_text = cfg_yaml.read_text(encoding="utf-8")
+    cfg_text = re.sub(
+        r"^integrations:[ \t]*(?:#[^\n]*)?\n(?:[ \t]+[^\n]*\n|-+[ \t]*[^\n]*\n)*",
+        "",
+        cfg_text,
+        flags=re.MULTILINE,
+    )
+    int_lines = [
+        "integrations:",
+        "  frameworks:",
+        *[f"  - {fw}" for fw in clean_fws],
+    ]
+    cfg_text = _insert_top_level_kueue_config_block(cfg_text, int_lines)
     cfg_yaml.write_text(cfg_text, encoding="utf-8")
 
 
