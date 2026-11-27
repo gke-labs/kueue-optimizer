@@ -1661,6 +1661,153 @@ class LoaderRefactorSeamTests(unittest.TestCase):
         self.assertTrue(pods[1].is_infinite)
         self.assertEqual(pods[1].manifest["metadata"]["annotations"].get("kueue-optimizer.gke.io/infinite-duration"), "true")
 
+    def test_load_scenario_bundle_accepts_multikueue_infra_and_cluster_names(self) -> None:
+        infra_events = _base_infra() + [
+            {
+                "timestamp": _ts(0),
+                "eventType": "New",
+                "clusterName": "management",
+                "payload": {
+                    "apiVersion": "config.kueue.x-k8s.io/v1beta2",
+                    "kind": "Configuration",
+                    "multiKueue": {
+                        "origin": "prod-mk",
+                        "dispatcherName": "kueue.x-k8s.io/multikueue-dispatcher-all-at-once",
+                    },
+                },
+            },
+            {
+                "timestamp": _ts(0),
+                "eventType": "New",
+                "clusterName": "management",
+                "payload": {
+                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                    "kind": "AdmissionCheck",
+                    "metadata": {"name": "multikueue-ac"},
+                    "spec": {
+                        "controllerName": "kueue.x-k8s.io/multikueue",
+                        "parameters": {
+                            "apiGroup": "kueue.x-k8s.io",
+                            "kind": "MultiKueueConfig",
+                            "name": "multikueue-cfg",
+                        },
+                    },
+                },
+            },
+            {
+                "timestamp": _ts(0),
+                "eventType": "New",
+                "clusterName": "management",
+                "payload": {
+                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                    "kind": "MultiKueueConfig",
+                    "metadata": {"name": "multikueue-cfg"},
+                    "spec": {"clusters": ["worker-01", "worker-02"]},
+                },
+            },
+            {
+                "timestamp": _ts(0),
+                "eventType": "New",
+                "clusterName": "management",
+                "payload": {
+                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                    "kind": "MultiKueueCluster",
+                    "metadata": {"name": "worker-01"},
+                },
+            },
+        ]
+        job_doc = _job_obj("mk-job-0", offset=2.0) if False else {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {"name": "mk-job-0", "namespace": "team", "labels": {"kueue.x-k8s.io/queue-name": "lq"}},
+            "spec": {
+                "suspend": True,
+                "managedBy": "kueue.x-k8s.io/multikueue",
+                "parallelism": 1,
+                "completions": 1,
+                "template": {"spec": {"restartPolicy": "Never", "containers": [{"name": "c", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}]}},
+            },
+        }
+        wf_events = [
+            {
+                "timestamp": _ts(2),
+                "eventType": "New",
+                "clusterName": "management",
+                "workloadState": "NotAdmitted",
+                "payload": {
+                    "clusterName": "management",
+                    "objectKind": "Job",
+                    "name": "mk-job-0",
+                    "namespace": "team",
+                    "creationTime": _ts(2),
+                    "localQueueName": "lq",
+                    "managedBy": "kueue.x-k8s.io/multikueue",
+                    "assignedClusterName": "worker-01",
+                    "object": job_doc,
+                },
+            }
+        ]
+        exec_events = [
+            {
+                "timestamp": _ts(3),
+                "eventType": "Admitted",
+                "clusterName": "management",
+                "workloadState": "Admitted",
+                "payload": {
+                    "clusterName": "management",
+                    "workloadName": "job-mk-job-0-12345",
+                    "namespace": "team",
+                    "ownerKind": "Job",
+                    "ownerName": "mk-job-0",
+                    "ownerAPIVersion": "batch/v1",
+                    "localQueueName": "lq",
+                    "clusterQueueName": "cq",
+                    "assignedClusterName": "worker-01",
+                    "creationTime": _ts(2),
+                    "admittedTime": _ts(3),
+                    "preempted": False,
+                },
+            },
+            {
+                "timestamp": _ts(13),
+                "eventType": "FullExecution",
+                "clusterName": "management",
+                "workloadState": "Admitted",
+                "payload": {
+                    "executionType": "Full",
+                    "clusterName": "management",
+                    "workloadName": "job-mk-job-0-12345",
+                    "namespace": "team",
+                    "ownerKind": "Job",
+                    "ownerName": "mk-job-0",
+                    "ownerAPIVersion": "batch/v1",
+                    "localQueueName": "lq",
+                    "clusterQueueName": "cq",
+                    "assignedClusterName": "worker-01",
+                    "creationTime": _ts(2),
+                    "admittedTime": _ts(3),
+                    "endTime": _ts(13),
+                    "executionDurationSeconds": 10.0,
+                    "executionDuration": "10s",
+                    "preempted": False,
+                },
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "infra.json").write_text("\n".join(json.dumps(x) for x in infra_events) + "\n")
+            (tmp_dir / "workflows.json").write_text("\n".join(json.dumps(x) for x in wf_events) + "\n")
+            (tmp_dir / "execution-time.json").write_text("\n".join(json.dumps(x) for x in exec_events) + "\n")
+            bundle = load_scenario_bundle(tmp_dir, speedup=1.0)
+            self.assertEqual(len(bundle.scheduled_workflows), 1)
+            wf_manifest = bundle.scheduled_workflows[0].manifest
+            self.assertNotIn("managedBy", wf_manifest.get("spec") or {})
+            self.assertEqual(
+                (wf_manifest.get("metadata") or {}).get("annotations", {}).get("kueue-optimizer.gke.io/stripped-managed-by"),
+                "kueue.x-k8s.io/multikueue",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

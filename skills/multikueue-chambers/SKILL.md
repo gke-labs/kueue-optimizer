@@ -155,6 +155,15 @@ Report sections produced:
 4. **Section 4 — Aggregated Worker Evictions, Reclaims & Preemptions**: sums `kueue_evicted_workloads_total`, `kueue_evicted_workloads_once_total`, and `kueue_preempted_workloads_total` across all workers and breaks down by worker and reason.
 5. **Section 5 — Fleet & Per-Worker Effective Uninterrupted Physical Saturation**: combines each worker's physical KWOK `Node` capacities with live worker workloads/pods AND manager `Workload`s matched by `status.clusterName` (recovering workloads that MultiKueue deleted from worker clusters upon completion without double-counting live workloads).
 
+### Scraping Management & Worker Federation Traces (`cluster-scraper`)
+
+When capturing traces from a live MultiKueue federation (`scraper/`), pass `--cluster-name` per cluster (`management`, `worker-01`, ...). `cluster-scraper` scrapes `AdmissionCheck`, `MultiKueueConfig`, credential-free `MultiKueueCluster` (worker cluster name and sanitized metadata only — `spec.clusterSource` and `.status` are stripped, and Secrets, ClusterProfiles, tokens, and connection ConfigMaps are never read), scheduling-only `Configuration.multiKueue`, and cross-cluster workload linkage (`workloadName`, `prebuiltWorkloadName`, `assignedClusterName`, `nominatedClusterNames`, `multiKueueOrigin`, `multiKueueOriginUID`) per [`scraper/SCRAPER-SCHEMA.md`](../../scraper/SCRAPER-SCHEMA.md).
+
+```bash
+./scraper/cluster-scraper --kubeconfig kwok-kueue-optimizer-mk-mgr.kubeconfig --cluster-name management --output-dir ./traces/mgr
+./scraper/cluster-scraper --kubeconfig kwok-kueue-optimizer-mk-worker-01.kubeconfig --cluster-name worker-01 --output-dir ./traces/worker-01
+```
+
 ---
 
 ## 4. Host Resource Sizing, Cleanup & Troubleshooting

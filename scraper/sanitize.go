@@ -62,6 +62,10 @@ const (
 	KueuePodSetSliceConstraintsAnnot      = "kueue.x-k8s.io/podset-slice-required-topology-constraints"
 	KueuePodSetGroupNameAnnot             = "kueue.x-k8s.io/podset-group-name"
 	KueueJobUIDLabel                      = "kueue.x-k8s.io/job-uid"
+	KueueMultiKueueControllerName         = kueuev1beta2.MultiKueueControllerName
+	KueueMultiKueueOriginLabel            = kueuev1beta2.MultiKueueOriginLabel
+	KueueMultiKueueOriginUIDAnnotation    = kueuev1beta2.MultiKueueOriginUIDAnnotation
+	KueueMultiKueueWorkerPodLabel         = kueuev1beta2.MultiKueueWorkerWorkloadPodLabel
 	KueueOptimizerTemplateHashAnnot       = "kueue-optimizer.gke.io/template-hash"
 )
 
@@ -75,7 +79,11 @@ var nonHashedKinds = map[string]bool{
 	"ResourceFlavor":        true,
 	"Topology":              true,
 	"WorkloadPriorityClass": true,
+	"PriorityClass":         true,
 	"RuntimeClass":          true,
+	"AdmissionCheck":        true,
+	"MultiKueueConfig":      true,
+	"MultiKueueCluster":     true,
 }
 
 // labelKeysHoldingWorkloadNames lists label keys (all lowercase) whose values represent
@@ -86,8 +94,11 @@ var labelKeysHoldingWorkloadNames = map[string]bool{
 	"app.kubernetes.io/instance":              true,
 	"job-name":                                true,
 	"batch.kubernetes.io/job-name":            true,
+	"controller-uid":                          true,
+	"batch.kubernetes.io/controller-uid":      true,
 	"jobset.sigs.k8s.io/jobset-name":          true,
 	"jobset.sigs.k8s.io/jobset-uid":           true,
+	"jobset.sigs.k8s.io/job-key":              true,
 	"jobset.sigs.k8s.io/coordinator":          true,
 	"alpha.jobset.sigs.k8s.io/namespaced-job": true,
 	"leaderworkerset.sigs.k8s.io/name":        true,
@@ -139,6 +150,7 @@ var annotationKeysHoldingWorkloadNames = map[string]bool{
 	KueuePodSetGroupNameAnnot:                    true,
 	"jobset.sigs.k8s.io/jobset-name":             true,
 	"jobset.sigs.k8s.io/jobset-uid":              true,
+	"jobset.sigs.k8s.io/job-key":                 true,
 	"jobset.sigs.k8s.io/coordinator":             true,
 	"alpha.jobset.sigs.k8s.io/namespaced-job":    true,
 	"leaderworkerset.sigs.k8s.io/leader-name":    true,
@@ -274,10 +286,12 @@ var workflowHashedLabelKeys = map[string]bool{
 // protectedLabelKeys lists Kueue control-plane label keys (all lowercase) whose values must never
 // be hashed even if matched by user-supplied --extra-hash-labels patterns.
 var protectedLabelKeys = map[string]bool{
-	KueueQueueLabel:                 true,
-	KueueManagedLabel:               true,
-	KueuePriorityClassLabel:         true,
-	"kueue.x-k8s.io/exclude":        true,
+	KueueQueueLabel:                     true,
+	KueueManagedLabel:                   true,
+	KueuePriorityClassLabel:             true,
+	KueueMultiKueueOriginLabel:          true,
+	KueueMultiKueueWorkerPodLabel:       true,
+	"kueue.x-k8s.io/exclude":            true,
 	"kueue.x-k8s.io/cluster-queue-name": true,
 	"kueue.x-k8s.io/local-queue-name":   true,
 }
@@ -1032,6 +1046,51 @@ func ExtractDeploymentLocalQueueName(deploy *appsv1.Deployment) string {
 	return ExtractLocalQueueName(&deploy.Spec.Template.ObjectMeta)
 }
 
+func extractLabelOrAnnotation(obj metav1.Object, key string) string {
+	if obj == nil {
+		return ""
+	}
+	if labels := obj.GetLabels(); labels != nil {
+		if v := strings.TrimSpace(labels[key]); v != "" {
+			return v
+		}
+	}
+	if ann := obj.GetAnnotations(); ann != nil {
+		if v := strings.TrimSpace(ann[key]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// ExtractPrebuiltWorkloadName returns kueue.x-k8s.io/prebuilt-workload-name from labels or annotations.
+func ExtractPrebuiltWorkloadName(obj metav1.Object) string {
+	return extractLabelOrAnnotation(obj, KueuePrebuiltWorkloadLabel)
+}
+
+// ExtractMultiKueueOrigin returns kueue.x-k8s.io/multikueue-origin from labels or annotations.
+func ExtractMultiKueueOrigin(obj metav1.Object) string {
+	return extractLabelOrAnnotation(obj, KueueMultiKueueOriginLabel)
+}
+
+// ExtractMultiKueueOriginUID returns kueue.x-k8s.io/multikueue-origin-uid from annotations or labels.
+func ExtractMultiKueueOriginUID(obj metav1.Object) string {
+	if obj == nil {
+		return ""
+	}
+	if ann := obj.GetAnnotations(); ann != nil {
+		if v := strings.TrimSpace(ann[KueueMultiKueueOriginUIDAnnotation]); v != "" {
+			return v
+		}
+	}
+	if labels := obj.GetLabels(); labels != nil {
+		if v := strings.TrimSpace(labels[KueueMultiKueueOriginUIDAnnotation]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // IsKueueManagedDeployment returns true if the Deployment (or its PodTemplateSpec)
 // is marked to be scheduled with Kueue regardless of namespace.
 func IsKueueManagedDeployment(deploy *appsv1.Deployment) bool {
@@ -1198,11 +1257,13 @@ func ExtractPodSchedulingTime(pod *corev1.Pod) *metav1.Time {
 // PodWorkloadLinkage holds raw (unhashed) Kueue workload and workflow owner identifiers
 // resolved for a scheduled/running Pod before HMAC-SHA256 name hashing is applied.
 type PodWorkloadLinkage struct {
-	RawWorkloadName string
-	OwnerKind       string
-	RawOwnerName    string
-	PodSetName      string
-	IsTAS           bool
+	ClusterName      string
+	RawWorkloadName  string
+	OwnerKind        string
+	RawOwnerName     string
+	PodSetName       string
+	IsTAS            bool
+	MultiKueueOrigin string
 }
 
 // IsTASPod returns true if the Pod carries any Kueue Topology-Aware Scheduling annotation or gate.
@@ -1319,20 +1380,22 @@ func BuildScrapedPodPayloadWithLinkage(
 		podSetName = hasher.HashPodSetName(podSetName)
 	}
 	return ScrapedPodPayload{
-		APIVersion:      "v1",
-		Kind:            "Pod",
-		Name:            hasher.HashName(pod.Name),
-		Namespace:       pod.Namespace,
-		Placement:       pod.Spec.NodeName,
-		ResourceRequest: ComputePodResourceRequest(pod),
-		SchedulingTime:  ExtractPodSchedulingTime(pod),
-		FirstNoticeTime: metav1.NewTime(firstNoticeTime.UTC()),
-		DeletionTime:    delTime,
-		WorkloadName:    wlName,
-		OwnerKind:       linkage.OwnerKind,
-		OwnerName:       ownerName,
-		PodSetName:      podSetName,
-		IsTAS:           linkage.IsTAS,
+		APIVersion:       "v1",
+		Kind:             "Pod",
+		ClusterName:      linkage.ClusterName,
+		Name:             hasher.HashName(pod.Name),
+		Namespace:        pod.Namespace,
+		Placement:        pod.Spec.NodeName,
+		ResourceRequest:  ComputePodResourceRequest(pod),
+		SchedulingTime:   ExtractPodSchedulingTime(pod),
+		FirstNoticeTime:  metav1.NewTime(firstNoticeTime.UTC()),
+		DeletionTime:     delTime,
+		WorkloadName:     wlName,
+		OwnerKind:        linkage.OwnerKind,
+		OwnerName:        ownerName,
+		PodSetName:       podSetName,
+		IsTAS:            linkage.IsTAS,
+		MultiKueueOrigin: linkage.MultiKueueOrigin,
 	}
 }
 
@@ -1483,6 +1546,62 @@ func SanitizeWorkloadPriorityClass(wpc *kueuev1beta2.WorkloadPriorityClass, hash
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
 	cp.Description = ""
 	return toMapWithoutStatus(cp)
+}
+
+func sanitizeMultiKueueInfraObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
+	sanitizeInfraObjectMeta(meta, hasher)
+	meta.Labels = FilterLabels(meta.Labels, deniedNodeLabelKeys)
+}
+
+// SanitizeAdmissionCheck prepares an AdmissionCheck for infra.json, retaining scheduling fields
+// (spec.controllerName and non-secret/configmap spec.parameters references) while omitting .status
+// and stripping any Secret, ConfigMap, or ClusterProfile parameter references.
+func SanitizeAdmissionCheck(ac *kueuev1beta2.AdmissionCheck, hasher SensitiveDataHasher) map[string]any {
+	if ac == nil {
+		return nil
+	}
+	cp := ac.DeepCopy()
+	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "AdmissionCheck"}
+	sanitizeMultiKueueInfraObjectMeta(&cp.ObjectMeta, hasher)
+	if cp.Spec.Parameters != nil {
+		paramKind := strings.ToLower(strings.TrimSpace(cp.Spec.Parameters.Kind))
+		if paramKind == "secret" || paramKind == "configmap" || paramKind == "clusterprofile" {
+			cp.Spec.Parameters = nil
+		}
+	}
+	cp.Status = kueuev1beta2.AdmissionCheckStatus{}
+	return toMapWithoutStatus(cp)
+}
+
+// SanitizeMultiKueueConfig prepares a MultiKueueConfig for infra.json, retaining the scheduling
+// cluster list (spec.clusters) and omitting status.
+func SanitizeMultiKueueConfig(cfg *kueuev1beta2.MultiKueueConfig, hasher SensitiveDataHasher) map[string]any {
+	if cfg == nil {
+		return nil
+	}
+	cp := cfg.DeepCopy()
+	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "MultiKueueConfig"}
+	sanitizeMultiKueueInfraObjectMeta(&cp.ObjectMeta, hasher)
+	return toMapWithoutStatus(cp)
+}
+
+// SanitizeMultiKueueCluster prepares a MultiKueueCluster for infra.json, retaining only the
+// worker cluster name and sanitized metadata while strictly removing all cluster connection and
+// credential fields (spec.clusterSource.kubeConfig, clusterProfileRef, and .status).
+func SanitizeMultiKueueCluster(mc *kueuev1beta2.MultiKueueCluster, hasher SensitiveDataHasher) map[string]any {
+	if mc == nil {
+		return nil
+	}
+	cp := mc.DeepCopy()
+	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "MultiKueueCluster"}
+	sanitizeMultiKueueInfraObjectMeta(&cp.ObjectMeta, hasher)
+	cp.Spec = kueuev1beta2.MultiKueueClusterSpec{}
+	cp.Status = kueuev1beta2.MultiKueueClusterStatus{}
+	m := toMapWithoutStatus(cp)
+	if m != nil {
+		delete(m, "spec")
+	}
+	return m
 }
 
 // SanitizePriorityClass prepares a Kubernetes scheduling.k8s.io/v1 PriorityClass for infra.json

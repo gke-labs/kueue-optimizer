@@ -28,6 +28,7 @@ from metrics.aggregations import (
     report_aggregated_quota_utilization,
     report_aggregated_wait_time_by_priority,
 )
+from metrics.catalog import raw_series_identity
 from metrics.formatting import print_table
 from metrics.prometheus import PrometheusClient, compute_effective_step, counter_series_total_increase
 from metrics.saturation import (
@@ -39,6 +40,7 @@ from metrics.saturation import (
 
 PROM_RANGE_EXPR = '{__name__=~"kueue_.*|multikueue_.*",__name__!~".*_(bucket|sum|count)"}'
 PROM_HIST_EXPR = '{__name__=~"kueue_.*_(bucket|sum|count)"}'
+PROM_COUNTER_INSTANT_EXPR = '{__name__=~"(kueue|multikueue)_.*_total"}'
 
 
 @dataclass(frozen=True)
@@ -85,6 +87,59 @@ def _index_series_by_name(series: list[dict[str, Any]]) -> dict[str, list[dict[s
     return by_name
 
 
+def _merge_instant_counter_samples(
+    range_by_name: dict[str, list[dict[str, Any]]],
+    instant_series: list[dict[str, Any]],
+    *,
+    append: bool,
+) -> None:
+    """Attach instant boundary counter samples onto range series so step-aligned grid tails never clip totals."""
+    if not instant_series:
+        return
+    by_key: dict[tuple[str, tuple[tuple[str, str], ...]], dict[str, Any]] = {}
+    for mname, s_list in range_by_name.items():
+        for s in s_list:
+            by_key[(mname, raw_series_identity(s.get("metric") or {}))] = s
+
+    for item in instant_series:
+        metric = item.get("metric") or {}
+        mname = str(metric.get("__name__") or "")
+        val_pair = item.get("value")
+        if not mname or not isinstance(val_pair, (list, tuple)) or len(val_pair) < 2:
+            continue
+        try:
+            ts = float(val_pair[0])
+        except (TypeError, ValueError):
+            continue
+        pt = [ts, str(val_pair[1])]
+        key = (mname, raw_series_identity(metric))
+        existing = by_key.get(key)
+        if existing is None:
+            if append:
+                new_s = {"metric": dict(metric), "values": [pt]}
+                range_by_name.setdefault(mname, []).append(new_s)
+                by_key[key] = new_s
+            continue
+        vals = existing.setdefault("values", [])
+        if not vals:
+            vals.append(pt)
+            continue
+        if append:
+            try:
+                last_ts = float(vals[-1][0])
+            except (TypeError, ValueError):
+                last_ts = float("-inf")
+            if ts > last_ts + 1e-6:
+                vals.append(pt)
+        else:
+            try:
+                first_ts = float(vals[0][0])
+            except (TypeError, ValueError):
+                first_ts = float("inf")
+            if ts < first_ts - 1e-6:
+                vals.insert(0, pt)
+
+
 def _fetch_single_chamber_payload(
     target: WorkerTarget,
     *,
@@ -102,6 +157,16 @@ def _fetch_single_chamber_payload(
         try:
             range_by_name = _index_series_by_name(
                 client.query_range(PROM_RANGE_EXPR, baseline_time, query_end, step=step)
+            )
+            _merge_instant_counter_samples(
+                range_by_name,
+                client.query_instant(PROM_COUNTER_INSTANT_EXPR, query_end),
+                append=True,
+            )
+            _merge_instant_counter_samples(
+                range_by_name,
+                client.query_instant(PROM_COUNTER_INSTANT_EXPR, baseline_time),
+                append=False,
             )
             end_hist_by_name = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, query_end))
             start_hist_by_name = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, baseline_time))
@@ -130,7 +195,7 @@ def collect_multikueue_metrics(
     start_epoch: float,
     end_epoch: float,
     query_end_epoch: float | None = None,
-    step: float = 10.0,
+    step: float = 1.0,
     pre_collected_snapshots: dict[str, dict[str, Any] | None] | None = None,
 ) -> MultiKueueMetricsBundle:
     """Concurrently query Prometheus and snapshots from all worker chambers (and optional manager)."""

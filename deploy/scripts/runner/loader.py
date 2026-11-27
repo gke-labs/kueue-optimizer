@@ -1331,6 +1331,11 @@ def _parse_infra_resources(
                     ev_epoch, ev_ts_str, ev_type, "LocalQueue", lq_name, obj_ns_val=lq_ns, doc_val=doc
                 )
 
+        elif kind in ("AdmissionCheck", "MultiKueueConfig", "MultiKueueCluster"):
+            # MultiKueue federation CRs are valid in scraped infra.json traces and skipped
+            # during single-chamber replay (matching ClusterQueue admissionCheck stripping).
+            pass
+
         elif kind == "Pod":
             p_meta = pl.get("metadata") or {}
             p_name = validate_dns_subdomain(pl.get("name") or p_meta.get("name"), f"{inf_file} event #{idx_inf} Pod name")

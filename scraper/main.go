@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -106,6 +107,7 @@ func (f *csvLabelsFlag) Set(raw string) error {
 func parseFlags(progName string, args []string, errOut io.Writer) (Config, float64, int, error) {
 	var (
 		kubeconfig        string
+		clusterName       string
 		intervalStr       string
 		duration          time.Duration
 		hashNames         bool
@@ -130,6 +132,7 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		fs.SetOutput(errOut)
 	}
 	fs.StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file (defaults to $KUBECONFIG, ~/.kube/config, or in-cluster config)")
+	fs.StringVar(&clusterName, "cluster-name", "", "Optional logical cluster name stamped onto scraped events (e.g. management, worker-01; never reads cloud/kubeconfig metadata)")
 	fs.StringVar(&intervalStr, "interval", "60s", "Periodic scrape interval (e.g. 60s or 60; default 60s)")
 	fs.StringVar(&intervalStr, "n", "60s", "Shorthand for --interval (periodic scrape interval, default 60s)")
 	fs.DurationVar(&duration, "duration", 0, "Optional total run duration (e.g. 5m; 0 runs until interrupted)")
@@ -174,12 +177,13 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	}
 
 	cfg := Config{
-		Kubeconfig:        kubeconfig,
-		Interval:          interval,
-		Duration:          duration,
-		HashNames:         hashEnabled,
-		PauseImage:        pauseImage,
-		ExtraHashLabels:   []string(extraHashLabels),
+		Kubeconfig:         kubeconfig,
+		ClusterName:        strings.TrimSpace(clusterName),
+		Interval:           interval,
+		Duration:           duration,
+		HashNames:          hashEnabled,
+		PauseImage:         pauseImage,
+		ExtraHashLabels:    []string(extraHashLabels),
 		InfraFile:          resolveOutputPath(outputDir, infraFile),
 		WorkflowsFile:      resolveOutputPath(outputDir, workflowsFile),
 		ExecutionTimeFile:  resolveOutputPath(outputDir, executionTimeFile),
@@ -196,6 +200,13 @@ func main() {
 			os.Exit(0)
 		}
 		os.Exit(2)
+	}
+
+	if cfg.HashNames && len(cfg.HashSalt) == 0 {
+		if rawSalt := os.Getenv("KUEUE_OPTIMIZER_HASH_SALT"); rawSalt != "" {
+			sum := sha256.Sum256([]byte(rawSalt))
+			cfg.HashSalt = sum[:]
+		}
 	}
 
 	// Print startup configuration, scraped objects, omitted fields, and SHA-256 hashing status.

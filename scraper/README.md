@@ -11,12 +11,13 @@ For the complete output format, event envelope, `workloadState` state machine, a
 ## Features
 
 - **Hybrid Periodic + Watch Recording**:
-  - Periodically snapshots sanitized `Node`s (scheduling-relevant spec & status), `Namespace`s, `RuntimeClass`es, `PriorityClass`es (`scheduling.k8s.io/v1`), Kueue controller `Configuration` (`ConfigMap/kueue-manager-config` plus `Deployment/kueue-controller-manager` `--feature-gates` CLI overrides and custom `--config` ConfigMap discovery in `--kueue-namespace`), and Kueue `ClusterQueue`s, `Cohort`s, `LocalQueue`s, `ResourceFlavor`s, `Topology` objects, and `WorkloadPriorityClass`es, emitting events only when canonical object state changes (ignoring volatile `metadata.resourceVersion`, `metadata.generation`, and `status.conditions[].lastHeartbeatTime`).
-  - Watches `Node`s, `Pod`s, Kueue-managed `Job`s, `JobSet`s, `LeaderWorkerSet`s, `Deployment`s, `RayJob`s, `RayCluster`s, Kueue `ClusterQueue`s/`Cohort`s/`LocalQueue`s/`ResourceFlavor`s/`Topology`/`WorkloadPriorityClass`es, and Kueue `Workload`s in real time (preserving `ResourceVersion`s across watch reconnects) to capture exact mid-run node/queue/quota changes, workload creation, admission, scheduling, interruptions (`PartialExecution` across `Preempted`, `NodeFailure`, `PodsReadyTimeout`, `Evicted`, `Failed`, `Deleted`, and shutdown `ScrapeEnded`), `unhealthyNodes` TAS hot-swaps, completion (`FullExecution`), and deletion timestamps.
-  - Gracefully handles optional CRDs (`JobSet`, `LeaderWorkerSet`, `RayJob`, `RayCluster`, Kueue APIs) if they are not installed on the target cluster, retrying periodically without failing.
-- **Strict Data Sanitization** (see [`SCRAPER-SCHEMA.md`](SCRAPER-SCHEMA.md) for the full field-by-field specification):
+  - Periodically snapshots sanitized `Node`s (scheduling-relevant spec & status), `Namespace`s, `RuntimeClass`es, `PriorityClass`es (`scheduling.k8s.io/v1`), Kueue controller `Configuration` (`ConfigMap/kueue-manager-config` plus `Deployment/kueue-controller-manager` `--feature-gates` CLI overrides and sanitized scheduling-only `multiKueue` policy), and Kueue `ClusterQueue`s, `Cohort`s, `LocalQueue`s, `ResourceFlavor`s, `Topology` objects, `WorkloadPriorityClass`es, `AdmissionCheck`s, `MultiKueueConfig`s, and `MultiKueueCluster`s (worker cluster name and sanitized metadata only), emitting events only when canonical object state changes (ignoring volatile `metadata.resourceVersion`, `metadata.generation`, and `status.conditions[].lastHeartbeatTime`).
+  - Watches `Node`s, `Pod`s, Kueue-managed `Job`s, `JobSet`s, `LeaderWorkerSet`s, `Deployment`s, `RayJob`s, `RayCluster`s, Kueue `ClusterQueue`s/`Cohort`s/`LocalQueue`s/`ResourceFlavor`s/`Topology`/`WorkloadPriorityClass`es/`AdmissionCheck`s/`MultiKueueConfig`s/`MultiKueueCluster`s, and Kueue `Workload`s in real time (preserving `ResourceVersion`s across watch reconnects) to capture exact mid-run node/queue/quota/MultiKueue changes, workload creation, admission, scheduling, interruptions (`PartialExecution` across `Preempted`, `NodeFailure`, `PodsReadyTimeout`, `Evicted`, `Failed`, `Deleted`, and shutdown `ScrapeEnded`), `unhealthyNodes` TAS hot-swaps, MultiKueue cluster assignments (`assignedClusterName`, `nominatedClusterNames`, `multiKueueOrigin`, `prebuiltWorkloadName`, `multiKueueOriginUID`), completion (`FullExecution`), and deletion timestamps.
+  - Gracefully handles optional CRDs (`JobSet`, `LeaderWorkerSet`, `RayJob`, `RayCluster`, MultiKueue / Kueue APIs) if they are not installed on the target cluster, retrying periodically without failing.
+- **Strict Data Sanitization & Zero Cluster Credential Access** (see [`SCRAPER-SCHEMA.md`](SCRAPER-SCHEMA.md) for the full field-by-field specification):
+  - **MultiKueue Credentials & Connections Strictly Excluded**: `cluster-scraper` **never reads, lists, or watches Secrets, ClusterProfiles, tokens, or connection ConfigMaps**. `MultiKueueCluster` records strip `spec.clusterSource` (`kubeConfig.location`, `kubeConfig.locationType`, `clusterProfileRef`) and `.status`, preserving only the worker cluster name and sanitized metadata; `Configuration.multiKueue` keeps only scheduling/dispatcher/origin fields and strips `multiKueue.clusterProfile`; `AdmissionCheck` strips any `Secret`, `ConfigMap`, or `ClusterProfile` parameter references.
   - **Nodes (`infra.json`)**: Retains only scheduling-relevant spec (`taints`, `unschedulable`) and status (`capacity`, `allocatable`, `conditions`, `phase`), stripping node network/system metadata (`nodeInfo`, `daemonEndpoints`, `addresses`), cached images, attached volumes, cloud/cluster-identifying node labels, and disallowed annotations.
-  - **Queues, Cohorts, RuntimeClasses & Topology (`infra.json`)**: `Namespace`, `RuntimeClass`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Topology`, and `WorkloadPriorityClass` records omit `.status` (and free-form `WorkloadPriorityClass.description`), `metadata.managedFields`, and disallowed/sensitive annotations.
+  - **Queues, Cohorts, MultiKueue CRs, RuntimeClasses & Topology (`infra.json`)**: `Namespace`, `RuntimeClass`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`, `AdmissionCheck`, `MultiKueueConfig`, and `MultiKueueCluster` records omit `.status` (and free-form `WorkloadPriorityClass.description`), `metadata.managedFields`, cloud/cluster-identifying labels, and disallowed/sensitive annotations.
   - **Scheduled Pods (`infra.json`)**: Stores **only** node placement, effective resource requests, scheduling time, first notice time, deletion time, and optional sanitized Kueue workload/owner linkage (`workloadName`, `ownerKind`, `ownerName`, `podSetName`, `isTAS`).
   - **Workflow Specs (`workflows.json`)**:
     - Replaces container and Ray sidecar images with a pause image (`registry.k8s.io/pause:3.10` by default) and clears commands, arguments, `workingDir`, `ports`, `terminationMessagePath`, DRA `resourceClaims`, `readinessGates`, non-Kueue `schedulingGates`, and environment variables (`env` / `envFrom`).
@@ -28,7 +29,9 @@ For the complete output format, event envelope, `workloadState` state machine, a
     - **Resource names & references**: Workload, Pod, container (including `podFailurePolicy.rules[].onExitCodes.containerName`), `schedulingGroup.podGroupName`, Job, JobSet, Deployment, LeaderWorkerSet, and Ray object names (`h-<32-hex>`), user-chosen `JobSet` `replicatedJobs[].name` / Ray `workerGroupSpecs[].groupName` / `PodSet` names (`r-<8-hex>`), along with `ownerReferences` (on both workflow and infrastructure objects) and name-holding annotations (including `kueue.x-k8s.io/podset-group-name`).
     - **Label, taint & toleration values (keys are never hashed)**: Values of built-in organizational/identity labels & matching taints/tolerations across infrastructure and workflows (e.g. `owner`, `team`, `customer`, `project`, `cost-center`, `tenant`), workflow-only app/service/ML labels (`app.kubernetes.io/part-of`, `app.kubernetes.io/component`, `service`, `model`, `experiment`, `workload`, `run-id`, etc. — keeping Node hardware labels like `gpu.nvidia.com/model` plain), workload/PodSet-referencing labels, and any additional keys or `<domain>/*` patterns passed via `--extra-hash-labels` across metadata, selectors, taints, tolerations, and affinities.
     - **Free-form messages & UIDs**: Redacts free-form `ExecutionTimePayload.message` and `Node.status.conditions[].message` strings (preserving structured `reason` / `interruptionReason`), and clears `metadata.uid` / `ownerReferences[].uid`.
-  - Infrastructure object names (`Node`, `Namespace`, `RuntimeClass`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`) remain in plain text so cluster topology and queue hierarchy stay inspectable.
+  - Infrastructure object names (`Node`, `Namespace`, `RuntimeClass`, `PriorityClass`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`, `AdmissionCheck`, `MultiKueueConfig`, `MultiKueueCluster`) remain in plain text so cluster topology, queue hierarchy, and worker cluster names stay inspectable.
+- **Multi-Cluster Correlation**:
+  - Pass `--cluster-name <name>` (e.g., `management`, `worker-01`) to stamp `clusterName` onto events and link worker cluster workloads/jobs cleanly back to management workloads via `(namespace, workloadName)` + `assignedClusterName` / `multiKueueOrigin` / `prebuiltWorkloadName` (set `KUEUE_OPTIMIZER_HASH_SALT` across captures if deterministic cross-cluster hashing under `--hash-names` is needed).
 - **Streaming NDJSON Output & Unified `t0` Startup Barrier**:
   - Executes all initial `List()` barriers (`Workload`s, `JobSet`s, `Job`s, `Deployment`s, dynamic CRDs, `Pod`s, `Node`s, and Kueue queues/topologies) against a single unified `t0` timestamp (skipping pre-`t0` already-terminal historical tombstones while capturing bound non-terminal pods in both `Running` and `Pending`/`ContainerCreating` phases, and emitting `Deleted` events when pods reach `Succeeded`/`Failed` or are deleted), flushing via `fsync` at each barrier/reconciliation tick and on shutdown.
 
@@ -104,6 +107,7 @@ go run . -n 15s --duration 10m --output-dir /tmp/kueue-trace
 | Flag | Shorthand / Alias | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--kubeconfig` | — | `""` | Path to kubeconfig file. Falls back to `$KUBECONFIG`, `~/.kube/config`, and finally in-cluster config. |
+| `--cluster-name` | — | `""` | Optional logical cluster name stamped onto scraped events (e.g., `management`, `worker-01`; omitted when unset and never read from cloud/host metadata). |
 | `--interval` | `-n` | `60s` | Periodic infrastructure scrape interval. Accepts Go duration strings (e.g. `30s`, `2m`) or plain positive seconds (e.g. `60`). |
 | `--duration` | — | `0` | Total run duration (e.g. `5m`, `2h`). When `0`, runs until interrupted (`SIGINT` / `SIGTERM`). |
 | `--output-dir` | — | `.` | Directory where output JSON Lines files are written (created automatically if it does not exist). |
@@ -126,7 +130,7 @@ Each run produces three append-only **JSON Lines (NDJSON)** files (one compact J
 
 | File | Recorded Resources & Events |
 | :--- | :--- |
-| `infra.json` | `"New"`, `"Update"`, and `"Deleted"` events for sanitized `Node`s (scheduling-relevant `.spec` + `.status`), `Namespace`s, `RuntimeClass`es, `ClusterQueue`s, `Cohort`s, `LocalQueue`s, `ResourceFlavor`s, `Topology` objects, `WorkloadPriorityClass`es (without `.status`, with annotations filtered), and scheduled/running `Pod` placements and resource requests. |
+| `infra.json` | `"New"`, `"Update"`, and `"Deleted"` events for sanitized `Node`s (scheduling-relevant `.spec` + `.status`), `Namespace`s, `RuntimeClass`es, `PriorityClass`es, Kueue `Configuration`, `ClusterQueue`s, `Cohort`s, `LocalQueue`s, `ResourceFlavor`s, `Topology` objects, `WorkloadPriorityClass`es, `AdmissionCheck`s, `MultiKueueConfig`s, `MultiKueueCluster`s (worker cluster name only, without credentials/status), and scheduled/running `Pod` placements and resource requests. |
 | `workflows.json` | Watch-driven `"New"`, `"Update"`, and `"Deleted"` events for `Job`, `JobSet`, `LeaderWorkerSet`, Kueue-managed `Deployment`, `RayJob`, `RayCluster`, and standalone Kueue-managed `Pod` specs, annotated with top-level `workloadState` (`"NotAdmitted"`, `"AdmissionInProgress"`, `"Admitted"`). |
 | `execution-time.json` | Watch-driven `"Admitted"`, `"PartialExecution"` (preempted), and `"FullExecution"` (completed without preemption) timing records for Kueue `Workload` objects. |
 
@@ -179,14 +183,18 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["kueue.x-k8s.io"]
     resources:
+      - "admissionchecks"
       - "clusterqueues"
       - "cohorts"
       - "localqueues"
+      - "multikueueclusters"
+      - "multikueueconfigs"
       - "resourceflavors"
       - "topologies"
       - "workloadpriorityclasses"
       - "workloads"
     verbs: ["get", "list", "watch"]
+# Note: `secrets` and `clusterprofiles` are intentionally NOT requested and never read.
   - apiGroups: ["jobset.x-k8s.io"]
     resources: ["jobsets"]
     verbs: ["get", "list", "watch"]

@@ -64,6 +64,9 @@ ALLOWED_INFRA_GVKS: frozenset[tuple[str, str]] = frozenset(
         ("kueue.x-k8s.io/v1beta2", "Topology"),
         ("kueue.x-k8s.io/v1beta2", "Cohort"),
         ("kueue.x-k8s.io/v1beta2", "WorkloadPriorityClass"),
+        ("kueue.x-k8s.io/v1beta2", "AdmissionCheck"),
+        ("kueue.x-k8s.io/v1beta2", "MultiKueueConfig"),
+        ("kueue.x-k8s.io/v1beta2", "MultiKueueCluster"),
     }
 )
 
@@ -684,6 +687,9 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         ann = meta["annotations"]
 
     spec = obj.setdefault("spec", {})
+    if str(spec.get("managedBy") or "") == "kueue.x-k8s.io/multikueue":
+        spec.pop("managedBy", None)
+        ann["kueue-optimizer.gke.io/stripped-managed-by"] = "kueue.x-k8s.io/multikueue"
 
     def _patch_pod_spec(pod_spec: dict[str, Any]) -> None:
         if not isinstance(pod_spec, dict):

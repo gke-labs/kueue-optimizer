@@ -706,6 +706,56 @@ class MultiKueueMetricsAggregationTests(unittest.TestCase):
             loaded = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(loaded["dispatchSummary"]["totalWorkerAdmitted"], 60)
 
+    def test_fetch_single_chamber_payload_merges_trailing_counter_instant(self) -> None:
+        from metrics.multikueue import PROM_COUNTER_INSTANT_EXPR, PROM_RANGE_EXPR, WorkerTarget, _fetch_single_chamber_payload
+
+        class _FakeClient:
+            def __init__(self, url, ns) -> None:
+                pass
+
+            def query_range(self, expr, start, end, step=1.0):
+                if expr == PROM_RANGE_EXPR:
+                    return [
+                        {
+                            "metric": {"__name__": "kueue_finished_workloads_total", "cluster_queue": "ai-lab-cq"},
+                            "values": [[99.0, "0"], [179.0, "8"]],
+                        }
+                    ]
+                return []
+
+            def query_instant(self, expr, eval_time):
+                if expr == PROM_COUNTER_INSTANT_EXPR and abs(eval_time - 188.0) < 1e-3:
+                    return [
+                        {
+                            "metric": {"__name__": "kueue_finished_workloads_total", "cluster_queue": "ai-lab-cq"},
+                            "value": [188.0, "10"],
+                        }
+                    ]
+                return []
+
+            def close(self) -> None:
+                return None
+
+        with patch("metrics.multikueue.PrometheusClient", _FakeClient):
+            payload = _fetch_single_chamber_payload(
+                WorkerTarget(cluster_name="worker-02", chamber_namespace="mk-w2", prometheus_url="http://127.0.0.1:19092"),
+                baseline_time=99.0,
+                query_end=188.0,
+                step=10.0,
+            )
+        vals = payload.range_by_name["kueue_finished_workloads_total"][0]["values"]
+        self.assertEqual(vals[-1], [188.0, "10"])
+        bundle = MultiKueueMetricsBundle(
+            workers={"worker-02": payload},
+            manager=None,
+            start_epoch=100.0,
+            end_epoch=182.0,
+            query_end_epoch=188.0,
+            step=10.0,
+        )
+        _, skew = aggregate_multikueue_dispatch_and_load_balance(bundle)
+        self.assertEqual(skew["totalWorkerFinished"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()

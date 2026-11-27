@@ -138,8 +138,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--step",
         type=float,
-        default=10.0,
-        help="Prometheus range query step in seconds (default: 10)",
+        default=1.0,
+        help="Prometheus range query step in seconds (default: 1)",
     )
     parser.add_argument(
         "--jobset-count",
