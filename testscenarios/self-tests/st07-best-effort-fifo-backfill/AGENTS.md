@@ -67,10 +67,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: ONLY `ClusterQueue.spec.queueingStrategy` changes (`BestEffortFIFO` in `st07` vs. `StrictFIFO` in `st06`).
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st06-strict-fifo-hol-blocking --namespace kueue-optimizer-chamber-st06 --port 16406`
-- **Cross-Examination Assertion**: `st07` MUST backfill all 6 small 1-node jobs ahead of `js-blocker-7n` at `t=2s`, reducing wall-clock makespan by `~15s` (`~45s` vs. `~60s`), boosting `Sec 5.4 EFFECTIVE SAT` by `+15pp..+20pp`, and collapsing `Sec 5.2 P50 Wait Time` from `~35s` to `< 2.0s`.
+- **Cross-Examination Assertion**: `st07` MUST backfill all 6 small 1-node jobs ahead of `js-blocker-7n` at `t=2s`, reducing wall-clock makespan by `~15s` (`~45s` vs. `~60s`), boosting `Sec 5.4 EFFECTIVE SAT` by `+15pp..+20pp`, and collapsing `Sec 5.2 P50 Wait Time` from `33s–48s` to `< 2.0s`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~66%–75% (+16pp over st06)` (`st07`) vs. `~49%–58% (HoL blocked)` (`st06`)
-  - `Sec 5.2 Wait Time`: `P50 < 2.0s (vs ~35s in st06)` (`st07`) vs. `P50 ~30s–40s` (`st06`)
+  - `Sec 5.2 Wait Time`: `P50 < 2.0s (vs 33s–48s in st06)` (`st07`) vs. `AVG ~34s–37s (P50 33s–48s, histogram estimate)` (`st06`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st07`) vs. `0 evictions` (`st06`)
   - `Sec 5.4 Effective Sat`: `~66%–75%` (`st07`) vs. `~49%–58%` (`st06`)
 
@@ -86,14 +86,14 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
 | **Section `5.1` Quota Utilization** | `~66%–75% (+16pp over st06)` |
-| **Section `5.2` Queue Wait Time** | `P50 < 2.0s (vs ~35s in st06)` |
+| **Section `5.2` Queue Wait Time** | `P50 < 2.0s (vs 33s–48s in st06)` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `~66%–75%` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.1` & `Section 5.4`: Higher utilization **`~66%–75%`** (vs `~52%` in `st06`) because total makespan shrinks by `25%` (`45s` vs `60s`) for the exact same total TPU-seconds (`1,020 TPU-s`).
-- `Section 5.2 (Wait Time)`: Median wait time drops from `~35s` (`st06`) to **`< 2.0s`** because 7 of the 8 jobs (`js-anchor-2n` + all 6 `js-small-*`) start immediately upon arrival.
+- `Section 5.2 (Wait Time)`: Median wait time drops from `33s–48s` (`st06`) to **`< 2.0s`** because 7 of the 8 jobs (`js-anchor-2n` + all 6 `js-small-*`) start immediately upon arrival.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

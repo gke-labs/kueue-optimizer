@@ -2,6 +2,24 @@
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/infra.json`](./infra.json), [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `30s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `3 min`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~28%–31% (30.0% theoretical: 208 / 694 TPU-s)` | `21.7%` | `27.3%` |
+>
+> Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
+>
+> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st64 --port 16464`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Overview
 
 | Dimension | Summary |

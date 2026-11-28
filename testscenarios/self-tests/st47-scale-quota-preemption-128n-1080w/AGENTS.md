@@ -79,7 +79,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st47`) vs. `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st46`)
   - `Sec 5.2 Wait Time`: `p-high < p-low wait` (`st47`) vs. `Staircase waves (AVG ~12s–26s)` (`st46`)
   - `Sec 5.3 Evictions`: `>= 64 InClusterQueue evictions` (`st47`) vs. `0 evictions` (`st46`)
-  - `Sec 5.4 Effective Sat`: `~60%–90% (1,080 completed, 64 excluded)` (`st47`) vs. `~65%–92% (1,056 completed)` (`st46`)
+  - `Sec 5.4 Effective Sat`: `~60%–90% (1,080 completed)` (`st47`) vs. `~65%–92% (1,056 completed)` (`st46`)
 
 ### Pair: `st47-scale-quota-preemption-128n-1080w` (`kueue-optimizer-chamber-st47`) ↔ [`st56-scale-tas-preempt-within-cq-128n-1060w`](../st56-scale-tas-preempt-within-cq-128n-1060w/AGENTS.md) (`kueue-optimizer-chamber-st56`) — Quota-Only vs. TAS 128-Node Intra-CQ Preemption Pair
 
@@ -88,9 +88,9 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Cross-Examination Assertion**: Both evict `>= 64` `t0` `p-low` `PodGroup`s (`512` TPUs) and dynamically resubmit all `64` parent `Job`s to full completion.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st47`) vs. `Peak 100% (1,024/1,024 TPUs), AVG ~68%–90%` (`st56`)
-  - `Sec 5.2 Wait Time`: `p-high < p-low wait` (`st47`) vs. `p-high 2-node TAS burst waits < 5s` (`st56`)
+  - `Sec 5.2 Wait Time`: `p-high < p-low wait` (`st47`) vs. `p-high < p-low wait (the t=3s burst admits right after the preemption)` (`st56`)
   - `Sec 5.3 Evictions`: `>= 64 InClusterQueue evictions` (`st47`) vs. `>= 64 InClusterQueue TAS evictions` (`st56`)
-  - `Sec 5.4 Effective Sat`: `~60%–90% (1,080 completed, 64 excluded)` (`st47`) vs. `~60%–88% (1,060 completed)` (`st56`)
+  - `Sec 5.4 Effective Sat`: `~60%–90% (1,080 completed)` (`st47`) vs. `~60%–88% (1,060 completed)` (`st56`)
 
 ---
 
@@ -106,13 +106,13 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | **Section `5.1` Quota Utilization** | `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` |
 | **Section `5.2` Queue Wait Time** | `p-high < p-low wait` |
 | **Section `5.3` Evictions & Reclaims** | `>= 64 InClusterQueue evictions` |
-| **Section `5.4` Effective Saturation** | `~60%–90% (1,080 completed, 64 excluded)` |
+| **Section `5.4` Effective Saturation** | `~60%–90% (1,080 completed)` |
 
 ### Detailed Metric Checkpoints
 
 - `Execution Summary`: `Initial Kueue Workloads: 192 PodGroup(s)`, `[+64 preempted-t0 resubmit]`.
 - `Section 5.3`: **`>= 64`** evictions (`InClusterQueue` on `p-low`).
-- `Section 5.4`: `Qualifying Workloads: 1080 (completed=1080)`, `Excluded (Preempted/Unadmitted): 64` (aborted `t0` `PodGroup` runs excluded as badput).
+- `Section 5.4`: `Qualifying Workloads: 1080 (completed=1080)`, `Excluded: 0`. The `64` aborted `t0` `PodGroup` runs earn no credit, but their resubmitted `Job`s complete, so no workload stays excluded. At the documented length, `1–4` of the workloads were reported as `Excluded` in some validation runs although every workload finished; this did not occur in the 15-minute runs.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

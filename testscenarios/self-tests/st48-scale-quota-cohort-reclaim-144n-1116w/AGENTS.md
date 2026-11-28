@@ -76,10 +76,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st57-scale-tas-cohort-borrow-reclaim-128n-1088w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st57 --port 16457`
 - **Cross-Examination Assertion**: Both hit `200.0%` borrower `Sec 5.1` at `t0` and reclaim exact `50%` of cluster TPUs (`72` vs. `64` `8`-TPU `t0` `PodGroup`s) within `< 5s` of lender arrival.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-scale-borrower P90/P99=200%, Cohort ~75%–95%` (`st48`) vs. `cq-tas-borrower P90/P99=200%, Cohort ~75%–95%` (`st57`)
+  - `Sec 5.1 Quota Util`: `cq-scale-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st48`) vs. `cq-tas-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st57`)
   - `Sec 5.2 Wait Time`: `t=3s lender burst waits < 5s` (`st48`) vs. `t=3s lender TAS burst waits < 5s` (`st57`)
-  - `Sec 5.3 Evictions`: `72 Cohort reclaims (72 unique)` (`st48`) vs. `64 TAS Cohort reclaims (64 unique)` (`st57`)
-  - `Sec 5.4 Effective Sat`: `~62%–90% (1,116 completed)` (`st48`) vs. `~62%–90% (1,088 completed)` (`st57`)
+  - `Sec 5.3 Evictions`: `>= 72 Cohort reclaims (72 t0 PodGroups at t=3s)` (`st48`) vs. `>= 64 TAS Cohort reclaims (64 t0 PodGroups at t=3s)` (`st57`)
+  - `Sec 5.4 Effective Sat`: `~62%–90% (1,116 completed)` (`st48`) vs. `~62%–92% (1,088 completed)` (`st57`)
 
 ### Pair: `st48-scale-quota-cohort-reclaim-144n-1116w` (`kueue-optimizer-chamber-st48`) ↔ [`st49-scale-quota-fair-sharing-160n-1160w`](../st49-scale-quota-fair-sharing-160n-1160w/AGENTS.md) (`kueue-optimizer-chamber-st49`) — Nominal Cohort Reclamation (`st48`) vs. Zero-Nominal 4-CQ Fair Sharing (`st49`)
 
@@ -87,9 +87,9 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st49-scale-quota-fair-sharing-160n-1160w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st49 --port 16449`
 - **Cross-Examination Assertion**: `st48` reclaims `72` `t0` `PodGroup`s (`50%` of `144`), whereas `st49` preempts `~120` `t0` `PodGroup`s (`75%` of `160`) via `InCohortFairSharing`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-scale-borrower P90/P99=200%, Cohort ~75%–95%` (`st48`) vs. `Cohort ~75%–95%, 4 CQs equalized ~320 TPUs` (`st49`)
+  - `Sec 5.1 Quota Util`: `cq-scale-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st48`) vs. `Cohort ~75%–95%, 4 CQs equalized ~320 TPUs` (`st49`)
   - `Sec 5.2 Wait Time`: `t=3s lender burst waits < 5s` (`st48`) vs. `q2..q4 burst waits < 6s` (`st49`)
-  - `Sec 5.3 Evictions`: `72 Cohort reclaims (72 unique)` (`st48`) vs. `~120 InCohortFairSharing evictions` (`st49`)
+  - `Sec 5.3 Evictions`: `>= 72 Cohort reclaims (72 t0 PodGroups at t=3s)` (`st48`) vs. `>= 120 InCohortFairSharing evictions (120 t0 PodGroups at t=3s)` (`st49`)
   - `Sec 5.4 Effective Sat`: `~62%–90% (1,116 completed)` (`st48`) vs. `~60%–88% (1,160 completed)` (`st49`)
 
 ---
@@ -103,16 +103,16 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `cq-scale-borrower P90/P99=200%, Cohort ~75%–95%` |
+| **Section `5.1` Quota Utilization** | `cq-scale-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` |
 | **Section `5.2` Queue Wait Time** | `t=3s lender burst waits < 5s` |
-| **Section `5.3` Evictions & Reclaims** | `72 Cohort reclaims (72 unique)` |
+| **Section `5.3` Evictions & Reclaims** | `>= 72 Cohort reclaims (72 t0 PodGroups at t=3s)` |
 | **Section `5.4` Effective Saturation** | `~62%–90% (1,116 completed)` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.1`: `cq-scale-borrower` hits **`200.0%`** before `t=3s`, then settles to `~100%` alongside `cq-scale-lender`.
-- `Section 5.3`: **`72`** Cohort reclamation evictions (`72` unique).
-- `Section 5.4`: `Qualifying Workloads: 1116 (completed=1116)`, `Excluded: 72`.
+- `Section 5.3`: **`>= 72`** Cohort reclamation evictions: exactly `72` `t0` `PodGroup`s at `t=3s`, then further reclaims in both directions while the two queues' arrival waves alternately borrow each other's idle quota and are reclaimed (total `~100–130` at the documented length, `161` in a 15-minute chamber).
+- `Section 5.4`: `Qualifying Workloads: 1116 (completed=1116)`, `Excluded: 0` (every reclaimed workload is resubmitted or re-admitted and completes). At the documented length, `1–4` of the workloads were reported as `Excluded` in some validation runs although every workload finished; this did not occur in the 15-minute runs.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

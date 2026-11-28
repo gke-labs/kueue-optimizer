@@ -76,10 +76,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st19-cohort-reclaim-disabled-lender-waits --namespace kueue-optimizer-chamber-st19 --port 16419`
 - **Cross-Examination Assertion**: `Sec 5.3 Evictions` flips from `4` (`st18`, evicting only the 4 borrowed slots while protecting `cq-borrower`'s own 4 nominal slots) to `0` (`st19`), and `cq-lender` wait time jumps from `< 2.0s` (`st18`) to `~21s` (`st19`).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `Cohort 85%–100% throughout` (`st18`) vs. `~77%–82% across 50s makespan` (`st19`)
+  - `Sec 5.1 Quota Util`: `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` (`st18`) vs. `~77%–82% across 50s makespan` (`st19`)
   - `Sec 5.2 Wait Time`: `cq-lender wait < 2.0s` (`st18`) vs. `cq-lender wait ~21s` (`st19`)
   - `Sec 5.3 Evictions`: `4 reclaims (4 unique)` (`st18`) vs. `0 evictions` (`st19`)
-  - `Sec 5.4 Effective Sat`: `~72%–90%` (`st18`) vs. `~77%–82% (Excluded: 0)` (`st19`)
+  - `Sec 5.4 Effective Sat`: `~64%–71% (70.3% theoretical: 1,440 / 2,048 TPU-s)` (`st18`) vs. `~77%–82% (Excluded: 0)` (`st19`)
 
 ### Pair: `st18-cohort-reclaim-on-lender-arrival` (`kueue-optimizer-chamber-st18`) ↔ [`st41-t0-cohort-borrowing-reclaim-any`](../st41-t0-cohort-borrowing-reclaim-any/AGENTS.md) (`kueue-optimizer-chamber-st41`) — Scheduled Borrower Reclaim (`st18`) vs. Bootstrapped `t0` Borrower Reclaim (`st41`) Pair
 
@@ -87,10 +87,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441`
 - **Cross-Examination Assertion**: Both scenarios evict **exact 4** borrower jobs when `cq-lender` arrives, admit `cq-lender` in `< 2.5s`, and complete all 12 workloads.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `Cohort 85%–100% throughout` (`st18`) vs. `cq-borrower P90/P99=200%, Cohort ~85%–98%` (`st41`)
+  - `Sec 5.1 Quota Util`: `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` (`st18`) vs. `cq-borrower P90/P99=200%, Cohort ~85%–98%` (`st41`)
   - `Sec 5.2 Wait Time`: `cq-lender wait < 2.0s` (`st18`) vs. `cq-lender wait < 2.5s` (`st41`)
   - `Sec 5.3 Evictions`: `4 reclaims (4 unique)` (`st18`) vs. `4 reclaims (4 unique)` (`st41`)
-  - `Sec 5.4 Effective Sat`: `~72%–90%` (`st18`) vs. `~70%–88% (12 completed)` (`st41`)
+  - `Sec 5.4 Effective Sat`: `~64%–71% (70.3% theoretical: 1,440 / 2,048 TPU-s)` (`st18`) vs. `~70%–88% (12 completed)` (`st41`)
 
 ---
 
@@ -103,16 +103,17 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `Cohort 85%–100% throughout` |
+| **Section `5.1` Quota Utilization** | `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` |
 | **Section `5.2` Queue Wait Time** | `cq-lender wait < 2.0s` |
 | **Section `5.3` Evictions & Reclaims** | `4 reclaims (4 unique)` |
-| **Section `5.4` Effective Saturation** | `~72%–90%` |
+| **Section `5.4` Effective Saturation** | `~64%–71% (70.3% theoretical: 1,440 / 2,048 TPU-s)` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.3 (Total Evictions and Reclaims)`: **`4`** evictions (`Unique workloads evicted once = 4`).
 - `Section 5.1`: From `0s–9s`, `cq-borrower = 200%, cq-lender = 0%`; from `9s–29s`, `cq-borrower = 100% (16/16), cq-lender = 100% (16/16)`.
 - `Section 5.2`: `cq-lender` jobs wait **`< 2.0s`**.
+- `Section 5.4`: **`~64%–71%`**. The 4 reclaimed `cq-borrower` jobs restart their full `35s` at `t=29s`, so the makespan is `64s` and the ceiling is `1,440 / (32 × 64) = 70.3%`.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

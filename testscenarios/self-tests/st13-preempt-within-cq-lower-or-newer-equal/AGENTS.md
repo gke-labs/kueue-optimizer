@@ -69,10 +69,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st38-t0-preempt-lower-or-newer-equal-protection --no-skip-initial-offset --namespace kueue-optimizer-chamber-st38 --port 16438`
 - **Cross-Examination Assertion**: Both runs protect all `t0` / `t=0s` incumbents (`0` evictions of initial jobs) and evict ONLY the `2` newer equal-priority backfill jobs (`InClusterQueue = 2`).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~75%–95%` (`st13`) vs. `~75%–95%` (`st38`)
+  - `Sec 5.1 Quota Util`: `~55%–68% (61.7% theoretical incl. the 2 aborted 7s runs)` (`st13`) vs. `~60%–66% (62.5% theoretical incl. the 2 aborted 8s runs)` (`st38`)
   - `Sec 5.2 Wait Time`: `Older 12-TPU job waits ~10s` (`st13`) vs. `arr-eq-older-3n waits ~10s–12s` (`st38`)
   - `Sec 5.3 Evictions`: `2 evictions (InClusterQueue, newer-equal)` (`st13`) vs. `2 evictions (0 t0 incumbents evicted)` (`st38`)
-  - `Sec 5.4 Effective Sat`: `~65%–88%` (`st13`) vs. `~65%–88% (9 completed)` (`st38`)
+  - `Sec 5.4 Effective Sat`: `~54%–59% (58.8% theoretical: 1,128 / 1,920 TPU-s)` (`st13`) vs. `~55%–60% (59.2% theoretical: 1,136 / 1,920 TPU-s; 9 completed)` (`st38`)
 
 ---
 
@@ -85,15 +85,15 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `~75%–95%` |
+| **Section `5.1` Quota Utilization** | `~55%–68% (61.7% theoretical incl. the 2 aborted 7s runs)` |
 | **Section `5.2` Queue Wait Time** | `Older 12-TPU job waits ~10s` |
 | **Section `5.3` Evictions & Reclaims** | `2 evictions (InClusterQueue, newer-equal)` |
-| **Section `5.4` Effective Saturation** | `~65%–88%` |
+| **Section `5.4` Effective Saturation** | `~54%–59% (58.8% theoretical: 1,128 / 1,920 TPU-s)` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.3 (Evictions)`: **`2`** (`InClusterQueue = 2` evictions of the newer `t=5s` jobs by the older `t=2s` job; `0` evictions of `t=0s` incumbents; `0` ping-pong re-evictions).
-- `Section 5.4 (Effective Saturation)`: **`~65%–88%`** with `100%` (`9/9`) job completion.
+- `Section 5.4 (Effective Saturation)`: **`~54%–59%`** with `100%` (`9/9`) job completion. The 2 preempted `t=5s` jobs restart their full `30s` at `t=30s`, so the makespan is `60s` and the ceiling is `1,128 / (32 × 60) = 58.8%`.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

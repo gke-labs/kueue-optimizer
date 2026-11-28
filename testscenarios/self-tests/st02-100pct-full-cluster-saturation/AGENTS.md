@@ -76,7 +76,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401`
 - **Cross-Examination Assertion**: `Sec 5.4(st02) / Sec 5.4(st01) ≈ 2.0x` (`~96%` vs. `~50%`) with `0` evictions in both.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100% (32/32 TPUs)` (`st02`) vs. `95%–100% (16/16 TPUs)` (`st01`)
+  - `Sec 5.1 Quota Util`: `94%–100% (32/32 TPUs)` (`st02`) vs. `95%–100% (16/16 TPUs)` (`st01`)
   - `Sec 5.2 Wait Time`: `< 1.0s (immediate)` (`st02`) vs. `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st01`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st02`) vs. `0 evictions` (`st01`)
   - `Sec 5.4 Effective Sat`: `93%–100%` (`st02`) vs. `~50.0% (640 / 1,280 TPU-s)` (`st01`)
@@ -87,7 +87,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st03-25pct-light-underloaded-cluster --namespace kueue-optimizer-chamber-st03 --port 16403`
 - **Cross-Examination Assertion**: `Sec 5.4(st02) / Sec 5.4(st03) ≈ 4.0x` (`~96%` vs. `~24%`) and `Sec 5.1(st02) / Sec 5.1(st03) ≈ 4.0x`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100% (32/32 TPUs)` (`st02`) vs. `23%–26% (8/32 TPUs)` (`st03`)
+  - `Sec 5.1 Quota Util`: `94%–100% (32/32 TPUs)` (`st02`) vs. `23%–26% (8/32 TPUs)` (`st03`)
   - `Sec 5.2 Wait Time`: `< 1.0s (immediate)` (`st02`) vs. `< 1.0s` (`st03`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st02`) vs. `0 evictions` (`st03`)
   - `Sec 5.4 Effective Sat`: `93%–100%` (`st02`) vs. `23%–25%` (`st03`)
@@ -103,14 +103,14 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `95%–100% (32/32 TPUs)` |
+| **Section `5.1` Quota Utilization** | `94%–100% (32/32 TPUs)` |
 | **Section `5.2` Queue Wait Time** | `< 1.0s (immediate)` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `93%–100%` |
 
 ### Detailed Metric Checkpoints
 
-- `Section 5.1 (cq-full)`: `AVG ≈ 95%–100%` (`32 / 32` TPUs).
+- `Section 5.1 (cq-full)`: `P50 = P90 = P99 = 100%` and `AVG ≈ 94%–100%` (`32 / 32` TPUs; the first `~2s` of the run are sampled before Kueue has published the first admissions).
 - `Section 5.2 (Wait Time)`: `P50 < 0.5s`, `P99 < 1.5s` (pure controller admission latency).
 - `Section 5.3 (Evictions)`: `0`.
 - `Section 5.4 (Effective Saturation)`: `8 × 4 × 35 = 1,120 TPU-s` over `~35s` → **`EFFECTIVE SAT ≈ 93%–100%`** (`COMPLETED ONLY ≈ 93%–100%`, `ACTIVE AT END = 0.00%`).

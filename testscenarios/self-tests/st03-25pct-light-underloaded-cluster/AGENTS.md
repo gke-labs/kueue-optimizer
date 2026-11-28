@@ -76,7 +76,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402`
 - **Cross-Examination Assertion**: In both `st03` and `st02`, `|Sec 5.1 AVG - Sec 5.4 EFFECTIVE SAT| <= 4%`, confirming agreement between Prometheus quota gauges and snapshot-based saturation when `quota == cluster_capacity` and `evictions == 0`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `23%–26% (8/32 TPUs)` (`st03`) vs. `95%–100% (32/32 TPUs)` (`st02`)
+  - `Sec 5.1 Quota Util`: `23%–26% (8/32 TPUs)` (`st03`) vs. `94%–100% (32/32 TPUs)` (`st02`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st03`) vs. `< 1.0s (immediate)` (`st02`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st03`) vs. `0 evictions` (`st02`)
   - `Sec 5.4 Effective Sat`: `23%–25%` (`st03`) vs. `93%–100%` (`st02`)

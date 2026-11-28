@@ -70,9 +70,9 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Cross-Examination Assertion**: Both evict `>= 64` `t0` `p-low` `PodGroup`s (`512` TPUs) at `t=3s` and dynamically resubmit all `64` victims.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), AVG ~68%–90%` (`st56`) vs. `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st47`)
-  - `Sec 5.2 Wait Time`: `p-high 2-node TAS burst waits < 5s` (`st56`) vs. `p-high < p-low wait` (`st47`)
+  - `Sec 5.2 Wait Time`: `p-high < p-low wait (the t=3s burst admits right after the preemption)` (`st56`) vs. `p-high < p-low wait` (`st47`)
   - `Sec 5.3 Evictions`: `>= 64 InClusterQueue TAS evictions` (`st56`) vs. `>= 64 InClusterQueue evictions` (`st47`)
-  - `Sec 5.4 Effective Sat`: `~60%–88% (1,060 completed)` (`st56`) vs. `~60%–90% (1,080 completed, 64 excluded)` (`st47`)
+  - `Sec 5.4 Effective Sat`: `~60%–88% (1,060 completed)` (`st56`) vs. `~60%–90% (1,080 completed)` (`st47`)
 
 ---
 
@@ -86,7 +86,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
 | **Section `5.1` Quota Utilization** | `Peak 100% (1,024/1,024 TPUs), AVG ~68%–90%` |
-| **Section `5.2` Queue Wait Time** | `p-high 2-node TAS burst waits < 5s` |
+| **Section `5.2` Queue Wait Time** | `p-high < p-low wait (the t=3s burst admits right after the preemption)` |
 | **Section `5.3` Evictions & Reclaims** | `>= 64 InClusterQueue TAS evictions` |
 | **Section `5.4` Effective Saturation** | `~60%–88% (1,060 completed)` |
 
@@ -94,7 +94,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - `Execution Summary`: `Initial Kueue Workloads: 128 PodGroup(s)`, `[+64 preempted-t0 resubmit]`.
 - `Section 5.3`: **`>= 64`** `InClusterQueue` TAS evictions.
-- `Section 5.4`: `Qualifying Workloads: 1060 (completed=1060)`, `Excluded: 64`.
+- `Section 5.4`: `Qualifying Workloads: 1060 (completed=1060)`, `Excluded: 0` (the `64` preempted `t0` workloads are resubmitted and complete). At the documented length, `1–4` of the workloads were reported as `Excluded` in some validation runs although every workload finished; this did not occur in the 15-minute runs.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

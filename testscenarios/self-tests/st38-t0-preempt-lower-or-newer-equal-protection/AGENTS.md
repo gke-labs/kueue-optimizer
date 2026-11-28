@@ -76,10 +76,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st13-preempt-within-cq-lower-or-newer-equal --namespace kueue-optimizer-chamber-st13 --port 16413`
 - **Cross-Examination Assertion**: Both emit exact `2` evictions (evicting only the 2 newer equal-priority backfills) and `0` evictions of `t0` incumbents.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~75%–95%` (`st38`) vs. `~75%–95%` (`st13`)
+  - `Sec 5.1 Quota Util`: `~60%–66% (62.5% theoretical incl. the 2 aborted 8s runs)` (`st38`) vs. `~55%–68% (61.7% theoretical incl. the 2 aborted 7s runs)` (`st13`)
   - `Sec 5.2 Wait Time`: `arr-eq-older-3n waits ~10s–12s` (`st38`) vs. `Older 12-TPU job waits ~10s` (`st13`)
   - `Sec 5.3 Evictions`: `2 evictions (0 t0 incumbents evicted)` (`st38`) vs. `2 evictions (InClusterQueue, newer-equal)` (`st13`)
-  - `Sec 5.4 Effective Sat`: `~65%–88% (9 completed)` (`st38`) vs. `~65%–88%` (`st13`)
+  - `Sec 5.4 Effective Sat`: `~55%–60% (59.2% theoretical: 1,136 / 1,920 TPU-s; 9 completed)` (`st38`) vs. `~54%–59% (58.8% theoretical: 1,128 / 1,920 TPU-s)` (`st13`)
 
 ### Pair: `st38-t0-preempt-lower-or-newer-equal-protection` (`kueue-optimizer-chamber-st38`) ↔ [`st37-t0-preempt-within-cq-lower-priority-resubmit`](../st37-t0-preempt-within-cq-lower-priority-resubmit/AGENTS.md) (`kueue-optimizer-chamber-st37`) — Equal-Priority Seniority Protection (`st38`) vs. Higher-Priority Preemption (`st37`) on `t0` `PodGroup`s
 
@@ -87,10 +87,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st37-t0-preempt-within-cq-lower-priority-resubmit --no-skip-initial-offset --namespace kueue-optimizer-chamber-st37 --port 16437`
 - **Cross-Examination Assertion**: `t0` `PodGroup` evictions drop from `4` (`st37`) to `0` (`st38`).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~75%–95%` (`st38`) vs. `~82%–96%` (`st37`)
+  - `Sec 5.1 Quota Util`: `~60%–66% (62.5% theoretical incl. the 2 aborted 8s runs)` (`st38`) vs. `~75%–81% (78.3% theoretical incl. the 4 aborted 11s runs)` (`st37`)
   - `Sec 5.2 Wait Time`: `arr-eq-older-3n waits ~10s–12s` (`st38`) vs. `p-high wait < 2.5s` (`st37`)
   - `Sec 5.3 Evictions`: `2 evictions (0 t0 incumbents evicted)` (`st38`) vs. `4 evictions (InClusterQueue, p-low)` (`st37`)
-  - `Sec 5.4 Effective Sat`: `~65%–88% (9 completed)` (`st38`) vs. `~70%–86% (12 completed after resubmit)` (`st37`)
+  - `Sec 5.4 Effective Sat`: `~55%–60% (59.2% theoretical: 1,136 / 1,920 TPU-s; 9 completed)` (`st38`) vs. `~62%–68% (67.9% theoretical: 1,152 / 1,696 TPU-s; 12 completed after resubmit)` (`st37`)
 
 ---
 
@@ -103,16 +103,16 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `~75%–95%` |
+| **Section `5.1` Quota Utilization** | `~60%–66% (62.5% theoretical incl. the 2 aborted 8s runs)` |
 | **Section `5.2` Queue Wait Time** | `arr-eq-older-3n waits ~10s–12s` |
 | **Section `5.3` Evictions & Reclaims** | `2 evictions (0 t0 incumbents evicted)` |
-| **Section `5.4` Effective Saturation** | `~65%–88% (9 completed)` |
+| **Section `5.4` Effective Saturation** | `~55%–60% (59.2% theoretical: 1,136 / 1,920 TPU-s; 9 completed)` |
 
 ### Detailed Metric Checkpoints
 
 - `Execution Summary`: `Workflows Submitted: 3/3` (zero `[+N preempted-t0 resubmit]`).
 - `Section 5.3`: **`2`** evictions (`InClusterQueue = 2` against `arr-eq-newer-*`; `0` evictions of `t0` incumbents).
-- `Section 5.4`: `Qualifying Workloads: 9 (completed=9 [11 pods])`, **`EFFECTIVE SAT ≈ 65%–88%`**.
+- `Section 5.4`: `Qualifying Workloads: 9 (completed=9 [11 pods])`, **`EFFECTIVE SAT ≈ 55%–60%`**: the 2 preempted backfills restart their full `28s` at `t=32s`, so the makespan is `60s` and the ceiling is `1,136 / (32 × 60) = 59.2%`.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

@@ -8,6 +8,24 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `60s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `105s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~65%–92% (1,056 completed)` | `62.8%` | `73.6%` |
+>
+> Cause: with about `1,000` workloads the control plane needs several seconds per admission wave, and that time also varies with how busy the host cluster is.
+>
+> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st46-scale-quota-saturation-128n-1056w --no-skip-initial-offset --speedup 0.5 --scrape-interval 2s --namespace kueue-optimizer-chamber-st46 --port 16446`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st46-scale-quota-saturation-128n-1056w`
@@ -90,7 +108,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st46`) vs. `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st47`)
   - `Sec 5.2 Wait Time`: `Staircase waves (AVG ~12s–26s)` (`st46`) vs. `p-high < p-low wait` (`st47`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st46`) vs. `>= 64 InClusterQueue evictions` (`st47`)
-  - `Sec 5.4 Effective Sat`: `~65%–92% (1,056 completed)` (`st46`) vs. `~60%–90% (1,080 completed, 64 excluded)` (`st47`)
+  - `Sec 5.4 Effective Sat`: `~65%–92% (1,056 completed)` (`st46`) vs. `~60%–90% (1,080 completed)` (`st47`)
 
 ---
 

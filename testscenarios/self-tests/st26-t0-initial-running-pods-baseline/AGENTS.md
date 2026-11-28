@@ -76,7 +76,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods --namespace kueue-optimizer-chamber-st32 --port 16432`
 - **Cross-Examination Assertion**: Both scenarios pack `32/32` physical TPUs (`Sec 5.4 ≈ 88%–98%`) with zero node collisions, while `Sec 5.1` reflects `16/16` CQ TPUs in `st26` vs. `24/24` CQ TPUs (`16` `t0` + `8` arriving) in `st32`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100% (16/16 CQ TPUs)` (`st26`) vs. `~92%–100% (24/24 CQ TPUs)` (`st32`)
+  - `Sec 5.1 Quota Util`: `94%–100% (16/16 CQ TPUs)` (`st26`) vs. `~92%–100% (24/24 CQ TPUs)` (`st32`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st26`) vs. `< 1.5s` (`st32`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st26`) vs. `0 evictions` (`st32`)
   - `Sec 5.4 Effective Sat`: `~88%–96% (4 Kueue + 4 infra-pods = 32/32 TPUs)` (`st26`) vs. `~90%–98% (6 Kueue + 2 infra = 32/32 TPUs)` (`st32`)
@@ -87,7 +87,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401`
 - **Cross-Examination Assertion**: `Sec 5.1 AVG` is `~100%` (`16/16`) in both, while `Sec 5.4 EFFECTIVE SAT` jumps from `~50%` (`st01`) to `~88%–96%` (`st26`) because `saturation.py` accounts for `Initial Infra Pods: 4`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100% (16/16 CQ TPUs)` (`st26`) vs. `95%–100% (16/16 TPUs)` (`st01`)
+  - `Sec 5.1 Quota Util`: `94%–100% (16/16 CQ TPUs)` (`st26`) vs. `95%–100% (16/16 TPUs)` (`st01`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st26`) vs. `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st01`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st26`) vs. `0 evictions` (`st01`)
   - `Sec 5.4 Effective Sat`: `~88%–96% (4 Kueue + 4 infra-pods = 32/32 TPUs)` (`st26`) vs. `~50.0% (640 / 1,280 TPU-s)` (`st01`)
@@ -103,7 +103,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `95%–100% (16/16 CQ TPUs)` |
+| **Section `5.1` Quota Utilization** | `94%–100% (16/16 CQ TPUs)` |
 | **Section `5.2` Queue Wait Time** | `< 1.0s` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `~88%–96% (4 Kueue + 4 infra-pods = 32/32 TPUs)` |
@@ -111,7 +111,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Detailed Metric Checkpoints
 
 - `Execution Summary`: `Initial Infra Pods: 4` and `KWOK Pods Status: ... succeeded=8` (`4` initial + `4` JobSet pods).
-- `Section 5.1 (cq-coexist)`: **`95%–100%`** (`16/16` TPUs).
+- `Section 5.1 (cq-coexist)`: **`94%–100%`** (`16/16` TPUs; the first `~2s` of the run are sampled before Kueue has published the first admissions).
 - `Section 5.4 (Effective Saturation)`: **`~88%–96%`** (`8` total pods × `4` TPUs / `32` cluster TPUs = `4` Kueue workloads + `4` initial `infra-pods`), with `Qualifying Workloads: 4` and `Initial Infra Pods: 4` confirming zero rogue Kueue `Workload` objects were created for `infra-pods` while full physical cluster occupancy is captured.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)

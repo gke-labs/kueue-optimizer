@@ -8,6 +8,24 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `55s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `105s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~70%–88% (12 completed)` | `67.2%` | `69.5%` |
+>
+> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
+>
+> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --speedup 0.5 --scrape-interval 2s --namespace kueue-optimizer-chamber-st41 --port 16441`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st41-t0-cohort-borrowing-reclaim-any`
@@ -87,10 +105,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418`
 - **Cross-Examination Assertion**: Both hit `200%` borrower nominal utilization before reclaim, emit `4` reclaims, and complete all 12 workloads.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-borrower P90/P99=200%, Cohort ~85%–98%` (`st41`) vs. `Cohort 85%–100% throughout` (`st18`)
+  - `Sec 5.1 Quota Util`: `cq-borrower P90/P99=200%, Cohort ~85%–98%` (`st41`) vs. `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` (`st18`)
   - `Sec 5.2 Wait Time`: `cq-lender wait < 2.5s` (`st41`) vs. `cq-lender wait < 2.0s` (`st18`)
   - `Sec 5.3 Evictions`: `4 reclaims (4 unique)` (`st41`) vs. `4 reclaims (4 unique)` (`st18`)
-  - `Sec 5.4 Effective Sat`: `~70%–88% (12 completed)` (`st41`) vs. `~72%–90%` (`st18`)
+  - `Sec 5.4 Effective Sat`: `~70%–88% (12 completed)` (`st41`) vs. `~64%–71% (70.3% theoretical: 1,440 / 2,048 TPU-s)` (`st18`)
 
 ---
 

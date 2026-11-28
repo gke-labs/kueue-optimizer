@@ -8,6 +8,25 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `35s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `3 min`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.1` | `~54%–60% (56.9% theoretical; 24/32 TPUs peak, quota of finished pods is returned)` | `AVG 43.1%` | `AVG 55.6%` |
+> | `Section 5.4` | `~51%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` | `34.3%` | `50.9%` |
+>
+> Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
+>
+> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st61 --port 16461`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st61-tas-single-node-failure-hotswap-same-rack`
@@ -76,10 +95,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --namespace kueue-optimizer-chamber-st63 --port 16463`
 - **Cross-Examination Assertion**: `Sec 5.3 Evictions` flips from **`0` (`st61`, in-place TAS hot-swap)** to **`1` (`st63`, `NodeFailures` FailFast eviction)**, proving Kueue replaces failed TAS nodes without eviction iff a healthy spare exists in the required topology domain.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~65%–78% (24/32 TPUs)` (`st61`) vs. `~70%–86%` (`st63`)
+  - `Sec 5.1 Quota Util`: `~54%–60% (56.9% theoretical; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`) vs. `~60%–69% (62.9% theoretical)` (`st63`)
   - `Sec 5.2 Wait Time`: `< 1.5s` (`st61`) vs. `< 2.0s initial, re-admit at ~13s` (`st63`)
   - `Sec 5.3 Evictions`: `0 evictions (in-place hot-swap)` (`st61`) vs. `1 eviction (NodeFailures)` (`st63`)
-  - `Sec 5.4 Effective Sat`: `~62%–76% (2 completed, 0 evicted)` (`st61`) vs. `~62%–76% (6s aborted slice excluded)` (`st63`)
+  - `Sec 5.4 Effective Sat`: `~51%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` (`st61`) vs. `~49%–53% (51.9% theoretical: 448 / 864 TPU-s; 6s aborted slice excluded)` (`st63`)
 
 ### Pair: `st61-tas-single-node-failure-hotswap-same-rack` (`kueue-optimizer-chamber-st61`) ↔ [`st62-tas-node-deleted-hotswap-and-scaleup`](../st62-tas-node-deleted-hotswap-and-scaleup/AGENTS.md) (`kueue-optimizer-chamber-st62`) — `Node` `NotReady` Hot-Swap (`st61`) vs. `Node` `Deleted` Hot-Swap + Scale-Up (`st62`)
 
@@ -87,32 +106,32 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --namespace kueue-optimizer-chamber-st62 --port 16462`
 - **Cross-Examination Assertion**: Both `st61` and `st62` complete Wave 1 with **`0` Workload evictions** via TAS hot-swap, while `st62` additionally unblocks `4`-node full-rack Wave-2 `JobSet`s once `st-node-08` joins.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~65%–78% (24/32 TPUs)` (`st61`) vs. `~75%–88%` (`st62`)
+  - `Sec 5.1 Quota Util`: `~54%–60% (56.9% theoretical; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`) vs. `~75%–88%` (`st62`)
   - `Sec 5.2 Wait Time`: `< 1.5s` (`st61`) vs. `Wave 1 < 1.5s, Wave 2 ~10s–12s` (`st62`)
   - `Sec 5.3 Evictions`: `0 evictions (in-place hot-swap)` (`st61`) vs. `0 evictions` (`st62`)
-  - `Sec 5.4 Effective Sat`: `~62%–76% (2 completed, 0 evicted)` (`st61`) vs. `~72%–86% (4 completed)` (`st62`)
+  - `Sec 5.4 Effective Sat`: `~51%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` (`st61`) vs. `~68%–72% (70.8% theoretical: 656 / 926 TPU-s; 4 completed)` (`st62`)
 
 ---
 
 ## 4. Scenario Mechanics & Expected Live Metrics
 
 - **Setup**: 8-node (`32`-TPU, `2` racks of `4` nodes: `p224-0` = `st-node-00..03`, `p224-1` = `st-node-04..07`) 7-level TAS cluster. Two `3`-pod (`12`-TPU) `Indexed` `Job`s (`backoffLimit: 4`, `podset-required-topology: 2x2x4-id`, `16s`) admit at `t=0s`, leaving `1` spare node per rack. At `t=6s`, `st-node-00` fails (`Ready=False`).
-- **Expected Runtime Behavior**: Pod on `st-node-00` fails immediately (`NodeFailure`); `tas-node-reconciler` sets `unhealthyNodes=[st-node-00]`, Kueue hot-swaps `TopologyAssignment` in-place to spare `st-node-03` in `p224-0` with **zero Workload evictions**, `Job` controller creates 1 replacement pod ungated onto `st-node-03`, and both `Job`s complete cleanly.
+- **Expected Runtime Behavior**: Pod on `st-node-00` fails immediately (`NodeFailure`); `tas-node-reconciler` sets `unhealthyNodes=[st-node-00]`, Kueue hot-swaps `TopologyAssignment` in-place to spare `st-node-03` in `p224-0` with **zero Workload evictions**, `Job` controller creates 1 replacement pod ungated onto `st-node-03`, and both `Job`s complete cleanly. The replacement pod runs its full `16s` again, so the makespan is `6s + 16s = 22s` plus the `Job` controller's fixed `10s` pod-failure back-off (wall clock, not compressed by `--speedup`).
 
 ### Target Metric Scorecard
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `~65%–78% (24/32 TPUs)` |
+| **Section `5.1` Quota Utilization** | `~54%–60% (56.9% theoretical; 24/32 TPUs peak, quota of finished pods is returned)` |
 | **Section `5.2` Queue Wait Time** | `< 1.5s` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions (in-place hot-swap)` |
-| **Section `5.4` Effective Saturation** | `~62%–76% (2 completed, 0 evicted)` |
+| **Section `5.4` Effective Saturation** | `~51%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.3 (Total Evictions)`: Strictly **`0`** (in-place TAS failed-node hot-swap, NOT a Workload eviction).
-- `Execution Summary`: `workloads finished = 2`, `pods failed = 1`, `pods succeeded = 6` (`3 + 3`).
-- `Section 5.4`: Both `Job`s (`24` TPUs total) complete uninterrupted from Kueue's Workload perspective (`Excluded: 0`).
+- `Execution Summary`: `workloads finished = 2`, `pods failed = 1`, `pods succeeded = 6` (`3 + 3`). In a chamber that keeps `st-node-00` `NotReady` for more than `5 min` of wall clock, the node taint manager deletes the failed pod and `pods failed` reads `0`.
+- `Section 5.4`: Both `Job`s (`24` TPUs total) complete uninterrupted from Kueue's Workload perspective (`Excluded: 0`); **`~51%–55%`** in a long chamber (`384 / (32 × 22) = 54.5%` ceiling) and about `35%` at the documented length because of the `10s` back-off.
 - `cluster-scraper`: Captures `Node` `Update` (`Ready=False`) + failed pod `Deleted` + replacement pod `New` on `st-node-03` in `infra.json`.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)

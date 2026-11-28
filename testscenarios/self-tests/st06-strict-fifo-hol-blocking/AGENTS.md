@@ -67,10 +67,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: ONLY `ClusterQueue.spec.queueingStrategy` changes (`StrictFIFO` in `st06` vs. `BestEffortFIFO` in `st07`); nodes, job sizes, durations, and arrival times are 100% identical.
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st07-best-effort-fifo-backfill --namespace kueue-optimizer-chamber-st07 --port 16407`
-- **Cross-Examination Assertion**: `st06` MUST show severe head-of-line blocking behind `js-blocker-7n`: total wall duration `~60s` (vs. `~45s` in `st07`), `Sec 5.4 EFFECTIVE SAT ≈ 49%–58%` (vs. `~66%–75%` in `st07`), and `Sec 5.2 P50 Wait Time ≈ 30s–40s` (vs. `< 2.0s` in `st07`).
+- **Cross-Examination Assertion**: `st06` MUST show severe head-of-line blocking behind `js-blocker-7n`: total wall duration `~60s` (vs. `~45s` in `st07`), `Sec 5.4 EFFECTIVE SAT ≈ 49%–58%` (vs. `~66%–75%` in `st07`), and `Sec 5.2 AVG Wait Time ≈ 34s–37s` (vs. `< 6s` in `st07`; `P50` reads `33s–48s` vs. `< 2.0s`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~49%–58% (HoL blocked)` (`st06`) vs. `~66%–75% (+16pp over st06)` (`st07`)
-  - `Sec 5.2 Wait Time`: `P50 ~30s–40s` (`st06`) vs. `P50 < 2.0s (vs ~35s in st06)` (`st07`)
+  - `Sec 5.2 Wait Time`: `AVG ~34s–37s (P50 33s–48s, histogram estimate)` (`st06`) vs. `P50 < 2.0s (vs 33s–48s in st06)` (`st07`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st06`) vs. `0 evictions` (`st07`)
   - `Sec 5.4 Effective Sat`: `~49%–58%` (`st06`) vs. `~66%–75%` (`st07`)
 
@@ -86,14 +86,14 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
 | **Section `5.1` Quota Utilization** | `~49%–58% (HoL blocked)` |
-| **Section `5.2` Queue Wait Time** | `P50 ~30s–40s` |
+| **Section `5.2` Queue Wait Time** | `AVG ~34s–37s (P50 33s–48s, histogram estimate)` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `~49%–58%` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.1 (cq-strict)` & `Section 5.4`: Low utilization **`~49%–58%`** (`25%` during the first `30s` due to HoL blocking, then `100%` for `15s`, then `62.5%` for `15s`).
-- `Section 5.2 (Wait Time)`: High wait time on the small jobs (`~28s–43s`), `P50 ≈ 35s`.
+- `Section 5.2 (Wait Time)`: High wait time on the small jobs (`~28s–43s`), `AVG ≈ 34s–37s` (`(0 + 28 + 29 + 5 × 43) / 8 = 34s`). `P50` is interpolated from histogram buckets and reads anywhere in `33s–48s`.
 - `Section 1 Gauge (kueue_pending_workloads)`: Remains `7` for almost `30s`.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)

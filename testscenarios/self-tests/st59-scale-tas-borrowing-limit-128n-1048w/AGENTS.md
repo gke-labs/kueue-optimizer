@@ -69,10 +69,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st57-scale-tas-cohort-borrow-reclaim-128n-1088w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st57 --port 16457`
 - **Cross-Examination Assertion**: `cq-tas-capped` `Sec 5.1 P90/P99` stays `<= 150.0%` (`768/512`) and `Sec 5.4 <= 75.0%` in `st59`, vs. `200.0%` peak in `st57`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-tas-capped P90/P99 = 150.0% (768/512 TPUs)` (`st59`) vs. `cq-tas-borrower P90/P99=200%, Cohort ~75%–95%` (`st57`)
+  - `Sec 5.1 Quota Util`: `cq-tas-capped P90/P99 = 150.0% (768/512 TPUs)` (`st59`) vs. `cq-tas-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st57`)
   - `Sec 5.2 Wait Time`: `Capped at 768 TPUs (32 nodes idle)` (`st59`) vs. `t=3s lender TAS burst waits < 5s` (`st57`)
-  - `Sec 5.3 Evictions`: `0 evictions` (`st59`) vs. `64 TAS Cohort reclaims (64 unique)` (`st57`)
-  - `Sec 5.4 Effective Sat`: `~50%–75% (<= 75% physical cap, 1,048 completed)` (`st59`) vs. `~62%–90% (1,088 completed)` (`st57`)
+  - `Sec 5.3 Evictions`: `0 evictions` (`st59`) vs. `>= 64 TAS Cohort reclaims (64 t0 PodGroups at t=3s)` (`st57`)
+  - `Sec 5.4 Effective Sat`: `~50%–75% (<= 75% physical cap, 1,048 completed)` (`st59`) vs. `~62%–92% (1,088 completed)` (`st57`)
 
 ---
 

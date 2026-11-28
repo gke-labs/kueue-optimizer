@@ -79,7 +79,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ## 4. Scenario Mechanics & Expected Live Metrics
 
 - **Setup**: 144 nodes (`36` racks, `1,152` TPUs) with TAS, `cq-tas-hybrid` (`1,152` TPUs), `--duration 85s`. At `t0`: `16` unmanaged `infra-pods` (`64` TPUs, `14s`) + `64` TAS `t0` workloads (`16` `JobSet`s, `16` `Job`s, `16` `2`-pod vanilla `PodGroup`s, `16` infinite `Deployment`s = `256` TPUs, `80` `t0` Kueue pods). Arrivals: `816` TAS `Job`s + `100` TAS `JobSet`s + `100` standalone TAS `Pod`s (**`1,080` Kueue workloads** + `16` `infra-pods`).
-- **Expected Runtime Behavior**: Separates `16` `infra-pods` (`infra-pods` namespace) from `64` TAS `InitialWorkloadPodGroup`s (`80` Kueue `t0` pods with TAS `topologyAssignment`), completes all `1,064` finite TAS workloads within `85s`, retains `16` infinite `t0` TAS `PodGroup`s as `ACTIVE AT END`, and round-trips cleanly through `cluster-scraper` (`--hash-names` & plain).
+- **Expected Runtime Behavior**: Separates `16` `infra-pods` (`infra-pods` namespace) from the `64` TAS `t0` workloads (`48` `InitialWorkloadPodGroup`s + `16` `Deployment`s, `80` Kueue `t0` pods with TAS `topologyAssignment`), completes all `1,064` finite TAS workloads within `85s`, retains `16` infinite `t0` TAS `PodGroup`s as `ACTIVE AT END`, and round-trips cleanly through `cluster-scraper` (`--hash-names` & plain).
 
 ### Target Metric Scorecard
 
@@ -92,7 +92,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ### Detailed Metric Checkpoints
 
-- `Execution Summary`: `Initial Kueue Workloads: 64 PodGroup(s) (80 pod(s))`, `Initial Infra Pods: 16`, `Workflows Submitted: 1016/1016`.
+- `Execution Summary`: `Initial Deployments: 16 Deployment(s) (16/16 replica(s) ready at t0)`, `Initial Kueue Workloads: 48 PodGroup(s) (64 pod(s))` (together the `64` TAS `t0` workloads with `80` pods), `Initial Infra Pods: 16`, `Workflows Submitted: 1016/1016`.
 - `Section 5.4`: `Qualifying Workloads: 1080 (completed=1064, active_at_end=16)` and `FULL-DUR SAT <= 100%`.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)

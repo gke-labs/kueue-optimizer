@@ -8,6 +8,24 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `45s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `85s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~50.0% (640 / 1,280 TPU-s)` | `45.5%` | `47.6%` |
+>
+> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
+>
+> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --speedup 0.5 --namespace kueue-optimizer-chamber-st01 --port 16401`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st01-50pct-single-cq-quota-cap`
@@ -74,9 +92,9 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: `cq-half` nominal quota (`16` TPUs = `50%` of cluster) in `st01` vs. `cq-full` (`32` TPUs = `100%` of cluster) in `st02`.
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402`
-- **Cross-Examination Assertion**: `Sec 5.1 AVG` MUST be `~100%` in BOTH `st01` (`16/16`) and `st02` (`32/32`), whereas `Sec 5.4 EFFECTIVE SAT` MUST drop by half from `~96%–100%` (`st02`) to `~50.0%` (`st01`), proving `Sec 5.1` normalizes by CQ nominal quota while `Sec 5.4` normalizes by physical cluster capacity.
+- **Cross-Examination Assertion**: `Sec 5.1 AVG` MUST be `~94%–100%` in BOTH `st01` (`16/16`) and `st02` (`32/32`), whereas `Sec 5.4 EFFECTIVE SAT` MUST drop by half from `~96%–100%` (`st02`) to `~50.0%` (`st01`), proving `Sec 5.1` normalizes by CQ nominal quota while `Sec 5.4` normalizes by physical cluster capacity.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100% (16/16 TPUs)` (`st01`) vs. `95%–100% (32/32 TPUs)` (`st02`)
+  - `Sec 5.1 Quota Util`: `95%–100% (16/16 TPUs)` (`st01`) vs. `94%–100% (32/32 TPUs)` (`st02`)
   - `Sec 5.2 Wait Time`: `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st01`) vs. `< 1.0s (immediate)` (`st02`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st01`) vs. `0 evictions` (`st02`)
   - `Sec 5.4 Effective Sat`: `~50.0% (640 / 1,280 TPU-s)` (`st01`) vs. `93%–100%` (`st02`)

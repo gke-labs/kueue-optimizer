@@ -744,6 +744,9 @@ def classify_workload_for_saturation(
     has_failed_pods = any(ph == "Failed" for ph in pod_phases) and not all(
         ph == "Succeeded" for ph in pod_phases if ph
     )
+    # Finished with an explicit success reason: any failed Pod was replaced (node failure, TAS hot-swap)
+    # and the replacement completed, so the Workload itself was never interrupted.
+    is_succeeded_finish = is_finished_true and fin_reason == "succeeded"
 
     is_evicted_true = bool(c_evicted and str(c_evicted.get("status")) == "True")
     is_preempted_true = bool(c_preempted and str(c_preempted.get("status")) == "True")
@@ -775,7 +778,7 @@ def classify_workload_for_saturation(
         and not is_evicted_true
         and not is_preempted_true
         and not is_failed_finish
-        and not has_failed_pods
+        and (is_succeeded_finish or not has_failed_pods)
         and t_finish <= eval_end_with_tol
     ) or (
         all_pods_succeeded
@@ -809,12 +812,14 @@ def classify_workload_for_saturation(
 
     # Case 2: Actively running uninterrupted at the very end of the test (t_eval = end_epoch)
     has_active_pods = (not pod_phases) or any(ph in ("Running", "Succeeded") for ph in pod_phases)
+    # A Workload that Kueue kept admitted while a failed Pod was replaced is still running uninterrupted
+    # from Kueue's perspective; its Pods are then credited one by one (see below) so the replacement
+    # only counts from its own start time and the failed Pod's lost work is not counted at all.
     if (
         is_admitted_true
         and not is_evicted_true
         and not is_preempted_true
         and not is_failed_finish
-        and not has_failed_pods
         and has_active_pods
         and t_admit < float(end_epoch)
     ):
@@ -836,9 +841,10 @@ def classify_workload_for_saturation(
                 if ps.pod_count > 0 and pods
                 else []
             )
-            if len(distinct_active_pods) > ps.pod_count > 0:
-                # Multi-wave PodSet actively executing a later wave: sum per-pod contributions so
-                # uneven final waves, in-progress pods, and inter-wave gaps are never over-credited.
+            if len(distinct_active_pods) > ps.pod_count > 0 or (has_failed_pods and distinct_active_pods):
+                # Multi-wave PodSet actively executing a later wave, or a PodSet with replaced failed
+                # Pods: sum per-pod contributions so uneven final waves, in-progress pods, inter-wave
+                # gaps, and the time before a replacement Pod started are never over-credited.
                 per_pod_res = {rk: rv / float(ps.pod_count) for rk, rv in ps.resources.items()}
                 for pod in distinct_active_pods:
                     p_meta = pod.get("metadata") or {}

@@ -45,6 +45,7 @@ and replays the scenario inside a kueue-optimizer KWOK + JobSet + Kueue chamber:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -94,6 +95,12 @@ from runner.replay import (
     apply_scenario_queues_and_wait,
     cleanup_scenario_workloads,
     run_scenario_replay,
+)
+from runner.scrape_interval import (
+    SHORT_RUN_MAX_PLANNED_SEC,
+    default_scrape_interval,
+    planned_replay_seconds,
+    scrape_interval_explicitly_set,
 )
 from runner.scraper_proc import (
     ClusterScraper,
@@ -468,6 +475,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
 
     if args.scenario_pos:
         args.scenario_dir = Path(args.scenario_pos)
@@ -568,6 +576,16 @@ def main(argv: list[str] | None = None) -> int:
             "--skip-chamber-deploy because Kueue's controller configuration is only applied when deploying a chamber."
         )
 
+    # A short replay is scraped more often so Section 5.1 gets enough Prometheus samples. The caller's
+    # explicit choice wins, and a reused chamber keeps the interval it was deployed with.
+    auto_scrape_planned_sec: float | None = None
+    if not args.skip_chamber_deploy and not scrape_interval_explicitly_set(raw_argv, os.environ):
+        planned_sec = planned_replay_seconds(bundle, args.speedup, max_run_seconds)
+        chosen_scrape_interval = default_scrape_interval(planned_sec, args.scrape_interval)
+        if chosen_scrape_interval != args.scrape_interval:
+            args.scrape_interval = chosen_scrape_interval
+            auto_scrape_planned_sec = planned_sec
+
     mgr = ChamberManager(
         chamber_namespace=args.namespace,
         workload_namespace=bundle.primary_workload_namespace,
@@ -660,6 +678,13 @@ def main(argv: list[str] | None = None) -> int:
         admission_fair_sharing=afs_cfg,
         config_from_scenario=sc_cfg is not None,
     )
+    if auto_scrape_planned_sec is not None:
+        print(
+            f"==> Prometheus scrape interval: {args.scrape_interval} (auto-selected: the replay is planned to "
+            f"last {auto_scrape_planned_sec:.0f}s, which is at most {SHORT_RUN_MAX_PLANNED_SEC:.0f}s; pass "
+            "--scrape-interval to override)",
+            flush=True,
+        )
 
     should_cleanup_chamber = not args.no_cleanup
     with managed_chamber(

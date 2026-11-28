@@ -2107,6 +2107,96 @@ class TestSection54SaturationFixesM1ToM4(unittest.TestCase):
                 self.assertIn(exp_sub_part1, subtitle)
                 self.assertIn(exp_sub_part2, subtitle)
 
+    def test_replaced_failed_pod_does_not_exclude_uninterrupted_workload(self) -> None:
+        """A Pod failed by a node failure and replaced in place leaves the Workload qualifying, credited per Pod."""
+        nodes = [self._node(f"n{i}", {self.TPU: "4"}) for i in range(4)]
+
+        def pod(name: str, phase: str, start_off: float, fin_off: float | None = None) -> dict:
+            status: dict = {"phase": phase, "startTime": self._ts(start_off)}
+            if fin_off is not None:
+                status["containerStatuses"] = [
+                    {"state": {"terminated": {"startedAt": self._ts(start_off), "finishedAt": self._ts(fin_off)}}}
+                ]
+            return {
+                "metadata": {
+                    "name": name,
+                    "uid": name,
+                    "namespace": "ai-lab",
+                    "labels": {"batch.kubernetes.io/job-name": "job-hs"},
+                },
+                "spec": {"containers": [{"name": "c", "resources": {"requests": {self.TPU: "4"}}}]},
+                "status": status,
+            }
+
+        podsets = [self._podset("main", 3, {self.TPU: "4"}, dur=160)]
+        admitted = [self._cond("QuotaReserved", "True", 0), self._cond("Admitted", "True", 0)]
+        # Pod b failed at +60s; its replacement d started at +160s. Pods a and c ran +0s..+160s.
+        finished_pods = [
+            pod("a", "Succeeded", 0, 160),
+            pod("b", "Failed", 0, 60),
+            pod("c", "Succeeded", 0, 160),
+            pod("d", "Succeeded", 160, 320),
+        ]
+        running_pods = [
+            pod("a", "Succeeded", 0, 160),
+            pod("b", "Failed", 0, 60),
+            pod("c", "Succeeded", 0, 160),
+            pod("d", "Running", 160),
+        ]
+        cases = [
+            (
+                # 3 Pods x 4 TPU x 160s configured = 1920 TPU-s over 16 TPU x 400s.
+                "finished_succeeded_with_replaced_failed_pod",
+                self._wl("job-hs", podsets, [*admitted, self._cond("Finished", "True", 320, "Succeeded")]),
+                finished_pods,
+                400.0,
+                "completed",
+                "30.00%",
+                "completed=1 [3 pods]",
+            ),
+            (
+                # At +240s: a and c completed 160s each, d ran 80s -> 4 x (160 + 160 + 80) = 1600 TPU-s
+                # over 16 TPU x 240s. Workload-level crediting would wrongly give d the full 160s.
+                "still_running_replacement_is_credited_from_its_own_start",
+                self._wl("job-hs", podsets, admitted),
+                running_pods,
+                240.0,
+                "active_at_end",
+                "41.67%",
+                "active_at_end=1 [3 pods]",
+            ),
+            (
+                "failed_finish_with_failed_pods_stays_excluded",
+                self._wl("job-hs", podsets, [*admitted, self._cond("Finished", "True", 320, "Failed")]),
+                finished_pods,
+                400.0,
+                "excluded_interrupted",
+                "0.00%",
+                "Excluded (preempted/reclaimed/failed): 1 [3 pods]",
+            ),
+            (
+                "evicted_after_pod_failure_stays_excluded",
+                self._wl(
+                    "job-hs",
+                    podsets,
+                    [self._cond("Admitted", "False", 60, "Evicted"), self._cond("Evicted", "True", 60, "NodeFailures")],
+                ),
+                [pod("b", "Failed", 0, 60)],
+                400.0,
+                "excluded_interrupted",
+                "0.00%",
+                "Excluded (preempted/reclaimed/failed): 1 [3 pods]",
+            ),
+        ]
+        for label, wl, pods, window, exp_outcome, exp_tpu_pct, exp_subtitle in cases:
+            with self.subTest(case=label):
+                cls_res = kmr.classify_workload_for_saturation(wl, pods, self.T0, self.T0 + window)
+                self.assertEqual(cls_res.outcome, exp_outcome)
+                snap = {"nodes": nodes, "workloads": [wl], "pods": pods}
+                rows, subtitle = kmr.report_effective_uninterrupted_saturation(snap, self.T0, self.T0 + window)
+                self.assertEqual(_rows_by_key(rows, 0)[self.TPU][2], exp_tpu_pct)
+                self.assertIn(exp_subtitle, subtitle)
+
     def test_M2_replay_and_snapshot_capture_records_node_capacity_timeline(self) -> None:
         """run_scenario_replay tracks Node capacity transitions and capture_cluster_saturation_snapshot exports them."""
         import json

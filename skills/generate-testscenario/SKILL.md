@@ -86,6 +86,7 @@ Immediately after writing `infra.json`, `workflows.json`, and `execution-time.js
 ```bash
 python3 deploy/scripts/generate_scenario_readme.py testscenarios/<scenario-slug>
 ```
+The generator copies a block delimited by `<!-- chamber-length-warning:begin -->` and `<!-- chamber-length-warning:end -->` from the scenario's `AGENTS.md` to the top of `README.md`. Write such a block in `AGENTS.md` (or in the script that generates it) whenever a run at the documented length was measured outside the documented bands while a longer chamber met them, state the measured short-run and longer-run values in it, and re-run the README generator afterwards.
 
 ### 4.2 Author a Comprehensive `AGENTS.md` Inside the Scenario Directory
 Write `testscenarios/<scenario-slug>/AGENTS.md` using strictly portable repository-relative paths covering:

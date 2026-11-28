@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+import copy
 from dataclasses import dataclass, replace as dc_replace
 from datetime import datetime, timezone
 import heapq
@@ -1126,13 +1128,67 @@ def _build_single_pod_deployment_workload_status(
     }
 
 
+# Finite t0 Pods carry this annotation from bootstrap until the replay clock starts, and
+# `Stage/pod-complete` skips Pods that have it. Without the hold a t0 Pod's remaining lifetime starts
+# counting when the Pod becomes Running during bootstrap, which is several wall seconds before the
+# replay clock starts (queue activation, optional scraper attach), so the Pod finishes that much early.
+T0_COMPLETION_HOLD_ANNOTATION = "kueue-optimizer.gke.io/t0-completion-hold"
+
+
+def _hold_finite_t0_pod_completion(
+    pods: list[InitialPodSpec],
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
+    """Return `(manifests_to_apply, held_pod_keys)` with the completion hold set on every finite t0 Pod.
+
+    The manifests are copies, so the scenario bundle itself is left unchanged.
+    """
+    manifests: list[dict[str, Any]] = []
+    held: list[tuple[str, str]] = []
+    for p in pods:
+        if p.is_infinite:
+            manifests.append(p.manifest)
+            continue
+        doc = copy.deepcopy(p.manifest)
+        meta = doc.setdefault("metadata", {})
+        meta.setdefault("annotations", {})[T0_COMPLETION_HOLD_ANNOTATION] = "true"
+        manifests.append(doc)
+        held.append((p.namespace, str(meta.get("name") or p.name)))
+    return manifests, held
+
+
+def release_t0_completion_hold(mgr: ChamberManager) -> int:
+    """Start the completion countdown of every held finite t0 Pod; returns how many Pods were released.
+
+    Removing the annotation updates the Pod, which makes KWOK match `Stage/pod-complete` and wait the
+    Pod's full remaining lifetime from this moment.
+    """
+    held: list[tuple[str, str]] = list(getattr(mgr, "_t0_completion_held_pods", None) or [])
+    mgr._t0_completion_held_pods = []
+    if not held:
+        return 0
+    body = json.dumps({"metadata": {"annotations": {T0_COMPLETION_HOLD_ANNOTATION: None}}}).encode("utf-8")
+
+    def _release(key: tuple[str, str]) -> None:
+        _checked_api_request(
+            mgr,
+            "PATCH",
+            f"/api/v1/namespaces/{key[0]}/pods/{key[1]}",
+            body=body,
+            headers={"Content-Type": "application/merge-patch+json"},
+            ignore_not_found=True,
+            context=f"Release t0 completion hold on Pod '{key[0]}/{key[1]}'",
+        )
+
+    with ThreadPoolExecutor(max_workers=min(32, len(held))) as pool:
+        list(pool.map(_release, held))
+    return len(held)
+
+
 def _bootstrap_initial_deployments(
     mgr: ChamberManager,
     initial_deployments: list[InitialDeploymentBootstrap],
 ) -> None:
     """Bootstrap t0 apps/v1 Deployments (full or partial readiness) before queue activation."""
-    from concurrent.futures import ThreadPoolExecutor
-
     if not initial_deployments:
         return
     total_admitted = sum(d.admitted_replicas for d in initial_deployments)
@@ -1356,7 +1412,10 @@ def apply_scenario_queues_and_wait(
             if len(initial_pods) > 8:
                 print(f"    ... and {len(initial_pods) - 8} more initial infra pods.", flush=True)
 
-        mgr.apply_manifests_parallel([p.manifest for p in all_bootstrap_pods], max_workers=16)
+        # Finite t0 Pods must not start their completion countdown before the replay clock does.
+        bootstrap_manifests, held_pod_keys = _hold_finite_t0_pod_completion(all_bootstrap_pods)
+        mgr._t0_completion_held_pods = held_pod_keys
+        mgr.apply_manifests_parallel(bootstrap_manifests, max_workers=16)
         mgr.wait_for_pods_running(
             [(p.namespace, str((p.manifest.get("metadata") or {}).get("name") or p.name)) for p in all_bootstrap_pods]
         )
@@ -1993,6 +2052,13 @@ def run_scenario_replay(
     old_sigint = signal.signal(signal.SIGINT, _sig_handler)
     old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
 
+    # The replay clock starts here, and so does the remaining lifetime of every finite t0 Pod.
+    released_t0_pods = release_t0_completion_hold(mgr)
+    if released_t0_pods:
+        print(
+            f"==> Released the completion hold of {released_t0_pods} finite t0 Pod(s) at replay start.",
+            flush=True,
+        )
     start_epoch = time.time()
     _record_node_capacity_snapshot(start_epoch)
     t0_mono = time.monotonic()

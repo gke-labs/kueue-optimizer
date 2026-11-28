@@ -8,6 +8,24 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `30s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `3 min`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~28%–31% (30.0% theoretical: 208 / 694 TPU-s)` | `21.7%` | `27.3%` |
+>
+> Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
+>
+> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st64 --port 16464`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st64-tas-multi-node-failure-eviction-and-readmit`
@@ -69,10 +87,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461`
 - **Cross-Examination Assertion**: Both `st-node-00` and `st-node-01` remain `Ready=False` throughout `st64` while the `4`-pod `Job` recovers onto healthy spares `st-node-02..07` and finishes cleanly.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~45%–55% (16/32 TPUs)` (`st64`) vs. `~65%–78% (24/32 TPUs)` (`st61`)
+  - `Sec 5.1 Quota Util`: `~35%–40% (37.5% theoretical; 16/32 TPUs peak, quota of finished pods is returned)` (`st64`) vs. `~54%–60% (56.9% theoretical; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`)
   - `Sec 5.2 Wait Time`: `< 1.5s` (`st64`) vs. `< 1.5s` (`st61`)
   - `Sec 5.3 Evictions`: `0–1 evictions (timing of 1st swap vs 2nd fault)` (`st64`) vs. `0 evictions (in-place hot-swap)` (`st61`)
-  - `Sec 5.4 Effective Sat`: `~32%–52%` (`st64`) vs. `~62%–76% (2 completed, 0 evicted)` (`st61`)
+  - `Sec 5.4 Effective Sat`: `~28%–31% (30.0% theoretical: 208 / 694 TPU-s)` (`st64`) vs. `~51%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` (`st61`)
 
 ---
 
@@ -85,14 +103,15 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `~45%–55% (16/32 TPUs)` |
+| **Section `5.1` Quota Utilization** | `~35%–40% (37.5% theoretical; 16/32 TPUs peak, quota of finished pods is returned)` |
 | **Section `5.2` Queue Wait Time** | `< 1.5s` |
 | **Section `5.3` Evictions & Reclaims** | `0–1 evictions (timing of 1st swap vs 2nd fault)` |
-| **Section `5.4` Effective Saturation** | `~32%–52%` |
+| **Section `5.4` Effective Saturation** | `~28%–31% (30.0% theoretical: 208 / 694 TPU-s)` |
 
 ### Detailed Metric Checkpoints
 
 - `Execution Summary`: `workloads finished = 1` despite `2` permanently failed nodes (`st-node-00`, `st-node-01`).
+- `Section 5.4`: **`~28%–31%`** in a long chamber. Each replacement pod runs its full `13s` again (`t=4s→17s`, `t=8s→21s`), so the makespan is `21s`–`22s` and the ceiling is `208 / 694 = 30.0%`; about `22%` at the documented length because of the `Job` controller's `10s` and `20s` pod-failure back-offs.
 - `KWOK Nodes`: `st-node-00` and `st-node-01` remain `Ready=False` (`node-failed=true`), proving `Stage/node-initialize` never resurrects failed nodes prematurely.
 - `cluster-scraper`: Records both `Node` `Update` (`Ready=False`) events in `infra.json` and pod replacements onto `st-node-02..07`.
 

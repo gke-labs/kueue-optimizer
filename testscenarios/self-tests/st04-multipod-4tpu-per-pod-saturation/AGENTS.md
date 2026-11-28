@@ -76,7 +76,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402`
 - **Cross-Examination Assertion**: `Sec 5.4 EFFECTIVE SAT` for `google.com/tpu` MUST be `93%–100%` in BOTH `st04` and `st02`, proving per-pod TPU requests are multiplied by `num_pods` and parent/child JobSet workloads are never double-counted.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100% (32/32 TPUs)` (`st04`) vs. `95%–100% (32/32 TPUs)` (`st02`)
+  - `Sec 5.1 Quota Util`: `94%–100% (32/32 TPUs)` (`st04`) vs. `94%–100% (32/32 TPUs)` (`st02`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st04`) vs. `< 1.0s (immediate)` (`st02`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st04`) vs. `0 evictions` (`st02`)
   - `Sec 5.4 Effective Sat`: `93%–100% (3 workloads, 8 pods)` (`st04`) vs. `93%–100%` (`st02`)
@@ -87,7 +87,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429`
 - **Cross-Examination Assertion**: Both scenarios pack `32/32` cluster TPUs (`Sec 5.4 ≈ 93%–100%`), while `st29` reports `10` total succeeded pods (`2` CPU coordinators + `8` TPU workers) vs. `8` pods in `st04`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100% (32/32 TPUs)` (`st04`) vs. `tpu ~100%, cpu ~31.25%` (`st29`)
+  - `Sec 5.1 Quota Util`: `94%–100% (32/32 TPUs)` (`st04`) vs. `tpu ~93%–100%, cpu ~29%–31.25%` (`st29`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st04`) vs. `< 1.0s` (`st29`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st04`) vs. `0 evictions` (`st29`)
   - `Sec 5.4 Effective Sat`: `93%–100% (3 workloads, 8 pods)` (`st04`) vs. `tpu ~96% (2 workloads, 10 pods)` (`st29`)
@@ -103,7 +103,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `95%–100% (32/32 TPUs)` |
+| **Section `5.1` Quota Utilization** | `94%–100% (32/32 TPUs)` |
 | **Section `5.2` Queue Wait Time** | `< 1.0s` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `93%–100% (3 workloads, 8 pods)` |
@@ -111,7 +111,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Detailed Metric Checkpoints
 
 - `Execution Summary`: `Workflows Submitted: 3/3`, `Workloads Status: ... finished=3`, `KWOK Pods Status: ... succeeded=8`.
-- `Section 5.1 (cq-mpod)`: `AVG ≈ 95%–100%` (`32 / 32` TPUs).
+- `Section 5.1 (cq-mpod)`: `P50 = P90 = P99 = 100%` and `AVG ≈ 94%–100%` (`32 / 32` TPUs; the first `~2s` of the run are sampled before Kueue has published the first admissions).
 - `Section 5.4 (Effective Saturation)`: Subtitle reports `Qualifying Workloads: 3 (completed=3 [8 pods] ...)`. `EFFECTIVE SAT` for `google.com/tpu` MUST be **`93%–100%`** (`1,120 / 1,120 TPU-s`).
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)

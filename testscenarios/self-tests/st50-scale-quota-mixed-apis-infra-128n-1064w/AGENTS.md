@@ -79,7 +79,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ## 4. Scenario Mechanics & Expected Live Metrics
 
 - **Setup**: 128 nodes (`1,024` TPUs, no TAS), `cq-scale-mixed` (`1,024` TPUs), `--duration 85s`. At `t0`: `16` unmanaged `infra-pods` (`64` TPUs, `14s`) + `64` Kueue `t0` workloads (`16` `JobSet`s, `16` `Job`s, `16` `2`-pod vanilla `PodGroup`s, and `16` infinite `Deployment`s = `256` TPUs, `80` Kueue `t0` pods). Arrivals: `800` `Job`s + `100` `JobSet`s + `100` standalone `Pod`s (**`1,064` Kueue workloads** + `16` `infra-pods`).
-- **Expected Runtime Behavior**: Loader coalesces the `16` `2`-pod vanilla `PodGroup`s without phantom pod duplication (`64` `InitialWorkloadPodGroup`s = `80` Kueue `t0` pods + `16` `infra-pods`), drains all `1,048` finite Kueue workloads well before `85s`, and keeps the `16` infinite `t0` `Deployment` `PodGroup`s active at `85s` (`ACTIVE AT END` without `864,000s` `FULL-DUR SAT` inflation).
+- **Expected Runtime Behavior**: Loader coalesces the `16` `2`-pod vanilla `PodGroup`s without phantom pod duplication (`48` `InitialWorkloadPodGroup`s with `64` pods + `16` `Deployment`s with `16` pods = `64` Kueue `t0` workloads and `80` Kueue `t0` pods, plus `16` `infra-pods`), drains all `1,048` finite Kueue workloads well before `85s`, and keeps the `16` infinite `t0` `Deployment` `PodGroup`s active at `85s` (`ACTIVE AT END` without `864,000s` `FULL-DUR SAT` inflation).
 
 ### Target Metric Scorecard
 
@@ -92,7 +92,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ### Detailed Metric Checkpoints
 
-- `Execution Summary`: `Initial Kueue Workloads: 64 PodGroup(s) (80 pod(s))`, `Initial Infra Pods: 16`, `Workflows Submitted: 1000/1000`.
+- `Execution Summary`: `Initial Deployments: 16 Deployment(s) (16/16 replica(s) ready at t0)`, `Initial Kueue Workloads: 48 PodGroup(s) (64 pod(s))` (together the `64` Kueue `t0` workloads with `80` pods), `Initial Infra Pods: 16`, `Workflows Submitted: 1000/1000`.
 - `Section 5.4`: `Qualifying Workloads: 1064 (completed=1048, active_at_end=16)` and `FULL-DUR SAT <= 100%`.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)

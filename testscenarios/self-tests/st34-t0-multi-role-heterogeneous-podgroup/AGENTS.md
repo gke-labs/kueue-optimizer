@@ -69,7 +69,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429`
 - **Cross-Examination Assertion**: `st34` passes `WorkloadWebhook` validation (`2` PodSets per `t0` `PodGroup`), holds `arr-mrole-after` for `~24s`, and finishes `15` total pods (`3` workloads) cleanly.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `tpu ~75%–82% (100% w1, 50% w2)` (`st34`) vs. `tpu ~100%, cpu ~31.25%` (`st29`)
+  - `Sec 5.1 Quota Util`: `tpu ~75%–82% (100% w1, 50% w2)` (`st34`) vs. `tpu ~93%–100%, cpu ~29%–31.25%` (`st29`)
   - `Sec 5.2 Wait Time`: `arr-mrole-after waits ~24s` (`st34`) vs. `< 1.0s` (`st29`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st34`) vs. `0 evictions` (`st29`)
   - `Sec 5.4 Effective Sat`: `tpu ~75%–82% (3 workloads, 15 pods)` (`st34`) vs. `tpu ~96% (2 workloads, 10 pods)` (`st29`)

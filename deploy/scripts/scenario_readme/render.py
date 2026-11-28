@@ -1109,7 +1109,27 @@ def _render_workload_analysis_section(
     return md
 
 
-def render_scenario_readme(analysis: ScenarioAnalysis) -> str:
+# A scenario's AGENTS.md may carry one block between these markers that warns about results that are
+# not reliable at the documented chamber length. The block is copied verbatim into README.md so the
+# warning is visible in both files; AGENTS.md stays the single place where it is written.
+CHAMBER_LENGTH_WARNING_BEGIN = "<!-- chamber-length-warning:begin -->"
+CHAMBER_LENGTH_WARNING_END = "<!-- chamber-length-warning:end -->"
+
+
+def extract_chamber_length_warning(scenario_dir: Path) -> str | None:
+    """Return the marked chamber-length warning block of `scenario_dir/AGENTS.md` (markers included), if any."""
+    agents_md = scenario_dir / "AGENTS.md"
+    if not agents_md.is_file():
+        return None
+    text = agents_md.read_text(encoding="utf-8")
+    begin = text.find(CHAMBER_LENGTH_WARNING_BEGIN)
+    end = text.find(CHAMBER_LENGTH_WARNING_END, begin + 1) if begin >= 0 else -1
+    if begin < 0 or end < 0:
+        return None
+    return text[begin : end + len(CHAMBER_LENGTH_WARNING_END)]
+
+
+def render_scenario_readme(analysis: ScenarioAnalysis, chamber_length_warning: str | None = None) -> str:
     """Render a full scenario README.md document from a precomputed ScenarioAnalysis."""
     script_path = SCRIPT_DIR / "generate_scenario_readme.py"
     rel_script = os.path.relpath(script_path, start=analysis.scenario_dir)
@@ -1126,6 +1146,8 @@ def render_scenario_readme(analysis: ScenarioAnalysis) -> str:
         ),
         "",
     ]
+    if chamber_length_warning:
+        md.extend([chamber_length_warning, ""])
     md.extend(_render_overview_section(analysis, plan_5m, plan_10m))
     md.extend(_render_nodes_section(analysis))
     md.extend(_render_topology_section(analysis))
@@ -1137,5 +1159,11 @@ def render_scenario_readme(analysis: ScenarioAnalysis) -> str:
 
 
 def generate_readme_for_scenario(scenario_dir: Path) -> str:
-    """Analyze `infra.json`, `workflows.json`, and `execution-time.json` in `scenario_dir` and return Markdown."""
-    return render_scenario_readme(analyze_scenario(scenario_dir))
+    """Analyze `infra.json`, `workflows.json`, and `execution-time.json` in `scenario_dir` and return Markdown.
+
+    The optional chamber-length warning block of the scenario's `AGENTS.md` is mirrored below the header.
+    """
+    return render_scenario_readme(
+        analyze_scenario(scenario_dir),
+        chamber_length_warning=extract_chamber_length_warning(scenario_dir),
+    )

@@ -71,7 +71,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort ~75%–95%, 4 TAS CQs equalized ~320 TPUs` (`st58`) vs. `Cohort ~75%–95%, 4 CQs equalized ~320 TPUs` (`st49`)
   - `Sec 5.2 Wait Time`: `fs2..fs4 burst waits < 6s` (`st58`) vs. `q2..q4 burst waits < 6s` (`st49`)
-  - `Sec 5.3 Evictions`: `~120 InCohortFairSharing TAS evictions` (`st58`) vs. `~120 InCohortFairSharing evictions` (`st49`)
+  - `Sec 5.3 Evictions`: `>= 120 InCohortFairSharing TAS evictions (120 t0 PodGroups at t=3s)` (`st58`) vs. `>= 120 InCohortFairSharing evictions (120 t0 PodGroups at t=3s)` (`st49`)
   - `Sec 5.4 Effective Sat`: `~60%–88% (1,140 completed)` (`st58`) vs. `~60%–88% (1,160 completed)` (`st49`)
 
 ---
@@ -87,13 +87,13 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | :--- | :--- |
 | **Section `5.1` Quota Utilization** | `Cohort ~75%–95%, 4 TAS CQs equalized ~320 TPUs` |
 | **Section `5.2` Queue Wait Time** | `fs2..fs4 burst waits < 6s` |
-| **Section `5.3` Evictions & Reclaims** | `~120 InCohortFairSharing TAS evictions` |
+| **Section `5.3` Evictions & Reclaims** | `>= 120 InCohortFairSharing TAS evictions (120 t0 PodGroups at t=3s)` |
 | **Section `5.4` Effective Saturation** | `~60%–88% (1,140 completed)` |
 
 ### Detailed Metric Checkpoints
 
-- `Section 5.3`: **`~120`** `InCohortFairSharing` TAS evictions.
-- `Section 5.4`: `Qualifying Workloads: 1140 (completed=1140)`.
+- `Section 5.3`: **`>= 120`** `InCohortFairSharing` TAS evictions: exactly `120` `t0` TAS `PodGroup`s of `cq-tas-fs1` at `t=3s`, then further Fair Sharing preemptions between the four queues while the later arrival waves rebalance (total `~170–195` at the documented length, `248` in a 15-minute chamber).
+- `Section 5.4`: `Qualifying Workloads: 1140 (completed=1140)`. At the documented length, `1–4` of the workloads were reported as `Excluded` in some validation runs although every workload finished; this did not occur in the 15-minute runs.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

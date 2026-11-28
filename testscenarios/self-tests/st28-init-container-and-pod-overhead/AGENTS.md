@@ -69,7 +69,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402`
 - **Cross-Examination Assertion**: `Sec 5.4` TPU saturation MUST be `93%–100%` in BOTH `st28` and `st02` (`max(4, 2) = 4` TPUs, never `50%` and never `150%`), and `cpu` in `st28` MUST be `~46%–50%` (`64 / 128` CPUs).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `tpu ~100%, cpu ~50%` (`st28`) vs. `95%–100% (32/32 TPUs)` (`st02`)
+  - `Sec 5.1 Quota Util`: `tpu ~93%–100%, cpu ~46%–50%` (`st28`) vs. `94%–100% (32/32 TPUs)` (`st02`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st28`) vs. `< 1.0s (immediate)` (`st02`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st28`) vs. `0 evictions` (`st02`)
   - `Sec 5.4 Effective Sat`: `tpu ~96% (32/32), cpu ~48% (64/128)` (`st28`) vs. `93%–100%` (`st02`)
@@ -85,7 +85,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `tpu ~100%, cpu ~50%` |
+| **Section `5.1` Quota Utilization** | `tpu ~93%–100%, cpu ~46%–50%` |
 | **Section `5.2` Queue Wait Time** | `< 1.0s` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `tpu ~96% (32/32), cpu ~48% (64/128)` |

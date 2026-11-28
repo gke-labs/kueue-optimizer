@@ -24,6 +24,7 @@ from chamber.manifests import AdmissionFairSharingConfig, WaitForPodsReadyConfig
 from chamber.parsers import calc_summary_stats, format_duration_hms, parse_k8s_quantity
 from chamber.scenario import DEFAULT_INTERRUPTED_DURATION_MULTIPLIER, extract_workflow_pods_and_requests
 from runner.loader import InitialPodSpec, ScenarioBundle, ScheduledWorkflowItem
+from runner.scrape_interval import planned_active_raw_span_sec
 
 
 _IGNORE_NODE_LABEL_KEYS: frozenset[str] = frozenset(
@@ -268,15 +269,7 @@ def _print_timeline_and_index(
     arrival_window_raw = max(0.0, last_raw_off - first_raw_off)
     arrival_window_wall = max(0.0, last_wall_off - first_wall_off)
 
-    est_min_finish_raw = max(
-        (w.raw_offset_sec + w.execution_duration_sec for w in bundle.scheduled_workflows),
-        default=0.0,
-    )
-    raw_exec_span = (
-        max(0.0, idx.last_event_epoch - bundle.effective_start_epoch)
-        if idx.last_event_epoch is not None
-        else est_min_finish_raw
-    )
+    raw_exec_span = planned_active_raw_span_sec(bundle)
     comp_exec_span = raw_exec_span / speedup
 
     print("")

@@ -2,6 +2,24 @@
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w/infra.json`](./infra.json), [`testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `70s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `115s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~65%–92% (1,088 completed)` | `61.6%` | `71.8%` |
+>
+> Cause: with about `1,000` workloads the control plane needs several seconds per admission wave, and that time also varies with how busy the host cluster is.
+>
+> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --no-skip-initial-offset --speedup 0.5 --scrape-interval 2s --namespace kueue-optimizer-chamber-st51 --port 16451`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Overview
 
 | Dimension | Summary |

@@ -54,6 +54,7 @@ class _FakeMgr:
 
     def __init__(self, responder=None) -> None:
         self.t0 = time.monotonic()
+        self.t0_wall = time.time()
         self._responder = responder
         self.applied: list[tuple[str, str]] = []
         self.requests: list[tuple[str, str, dict | None, int]] = []
@@ -438,6 +439,112 @@ class NodeUpdateAndFailFastTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "503"):
             replay._fail_pods_bound_to_node(mgr_503, {"default"}, "node-0", "NodeFailure", "err")
+
+    def test_finite_t0_pods_are_held_from_completing_until_the_replay_clock_starts(self) -> None:
+        """Finite t0 Pods are created with the completion hold and released by run_scenario_replay at its start."""
+        from runner.loader import InitialPodSpec
+
+        def pod_spec(name: str, *, infinite: bool) -> InitialPodSpec:
+            return InitialPodSpec(
+                name=name,
+                namespace="st-workloads",
+                placement="n-0",
+                resource_request={},
+                remaining_duration_sec=864000.0 if infinite else 30.0,
+                is_infinite=infinite,
+                manifest={"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "st-workloads"}},
+            )
+
+        class _BootstrapMgr(_FakeMgr):
+            def __init__(self) -> None:
+                super().__init__()
+                self.applied_docs: list[dict] = []
+
+            def apply_manifests_parallel(self, docs: list[dict], max_workers: int = 24) -> None:
+                self.applied_docs.extend(docs)
+
+            def wait_for_pods_running(self, keys: list[tuple[str, str]]) -> None:
+                self.waited_for = list(keys)
+
+        pods = [pod_spec("finite-a", infinite=False), pod_spec("forever", infinite=True), pod_spec("finite-b", infinite=False)]
+        mgr = _BootstrapMgr()
+        with contextlib.redirect_stdout(io.StringIO()):
+            replay.apply_scenario_queues_and_wait(mgr, [], initial_pods=pods)
+
+        hold = replay.T0_COMPLETION_HOLD_ANNOTATION
+        applied_hold = {
+            d["metadata"]["name"]: (d["metadata"].get("annotations") or {}).get(hold) for d in mgr.applied_docs
+        }
+        self.assertEqual(applied_hold, {"finite-a": "true", "forever": None, "finite-b": "true"})
+        # The scenario bundle itself is not modified, and every Pod (held or not) is still awaited.
+        self.assertTrue(all("annotations" not in p.manifest["metadata"] for p in pods))
+        self.assertEqual(len(mgr.waited_for), 3)
+        self.assertEqual(mgr._t0_completion_held_pods, [("st-workloads", "finite-a"), ("st-workloads", "finite-b")])
+
+        # The Stage that completes Pods skips held ones (manifest and its generator stay identical).
+        for rel in ("deploy/base/manifests/kwok-stages.yaml", "deploy/scripts/generate.sh"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            blk = text.split("  name: pod-complete\n", 1)[1].split("  name: pod-delete\n", 1)[0]
+            self.assertIn(f'- key: .metadata.annotations["{hold}"]\n      operator: NotIn\n      values:\n      - "true"\n', blk)
+
+        # run_scenario_replay releases the hold before it reads the replay start time.
+        bundle = dataclasses.replace(
+            _load_bundle(),
+            scheduled_workflows=[],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        with (
+            mock.patch.object(replay, "query_cluster_status", return_value=ClusterStatusSnapshot(workloads_query_ok=True)),
+            contextlib.redirect_stdout(io.StringIO()) as out_buf,
+        ):
+            res = run_scenario_replay(
+                mgr=mgr,
+                bundle=bundle,
+                speedup=1.0,
+                max_run_seconds=0.2,
+                status_interval_sec=0.05,
+                wait_for_completion=False,
+            )
+        releases = [(m, p, b) for m, p, b, _st in mgr.requests if m == "PATCH" and "/pods/" in p]
+        self.assertEqual(
+            sorted(p for _m, p, _b in releases),
+            ["/api/v1/namespaces/st-workloads/pods/finite-a", "/api/v1/namespaces/st-workloads/pods/finite-b"],
+        )
+        self.assertTrue(all(b == {"metadata": {"annotations": {hold: None}}} for _m, _p, b in releases))
+        self.assertIn("Released the completion hold of 2 finite t0 Pod(s)", out_buf.getvalue())
+        self.assertGreaterEqual(res.start_epoch, mgr.t0_wall)
+        self.assertEqual(mgr._t0_completion_held_pods, [])
+        # Nothing is left to release, so a second call is a no-op.
+        self.assertEqual(replay.release_t0_completion_hold(mgr), 0)
+
+    def test_terminal_pods_match_a_noop_kwok_stage_so_stale_stage_jobs_are_cancelled(self) -> None:
+        """Failed and Succeeded Pods must match Stage/pod-terminal, or a stale pod-complete job rewrites them."""
+        for rel in ("deploy/base/manifests/kwok-stages.yaml", "deploy/scripts/generate.sh"):
+            with self.subTest(file=rel):
+                text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+                self.assertEqual(text.count("  name: pod-terminal\n"), 1)
+                blk = text.split("  name: pod-terminal\n", 1)[1].split("STAGE_EOF", 1)[0]
+                self.assertIn("kind: Pod", blk)
+                self.assertIn("- key: .metadata.deletionTimestamp\n      operator: DoesNotExist", blk)
+                self.assertIn(
+                    "- key: .status.phase\n      operator: In\n      values:\n      - Failed\n      - Succeeded\n", blk
+                )
+                # The Stage must not patch, delete, or emit anything: it only replaces the stale job.
+                self.assertTrue(blk.rstrip().endswith("next: {}"), blk[-80:])
+                # KWOK picks at random among Stages that match the same Pod, so the selectors of the
+                # other Pod Stages must stay disjoint from the terminal phases.
+                for other in ("pod-ready", "pod-complete"):
+                    other_blk = text.split(f"  name: {other}\n", 1)[1].split("\n---\n", 1)[0]
+                    selector = other_blk.split("\n  next:", 1)[0]
+                    self.assertNotIn("- Failed", selector)
+                    self.assertNotIn("- Succeeded", selector)
+                delete_blk = text.split("  name: pod-delete\n", 1)[1].split("\n---\n", 1)[0]
+                self.assertIn("- key: .metadata.deletionTimestamp\n      operator: Exists", delete_blk)
 
     def test_node_patch_and_delete_fail_fast_on_non_2xx(self) -> None:
         b61 = _load_bundle("st61-tas-single-node-failure-hotswap-same-rack")

@@ -69,10 +69,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461`
 - **Cross-Examination Assertion**: `st75` records `3` total evictions (`2` `InClusterQueue` + `1` `PodsReadyTimeout`, **`0` `NodeFailures`**) and completes all `6` healthy workflows.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~65%–85%` (`st75`) vs. `~65%–78% (24/32 TPUs)` (`st61`)
+  - `Sec 5.1 Quota Util`: `~65%–85%` (`st75`) vs. `~54%–60% (56.9% theoretical; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`)
   - `Sec 5.2 Wait Time`: `p-high < 2.5s` (`st75`) vs. `< 1.5s` (`st61`)
   - `Sec 5.3 Evictions`: `3 evictions (2 Preempt + 1 WFPR, 0 NodeFailure)` (`st75`) vs. `0 evictions (in-place hot-swap)` (`st61`)
-  - `Sec 5.4 Effective Sat`: `~55%–75% (6 healthy completed)` (`st75`) vs. `~62%–76% (2 completed, 0 evicted)` (`st61`)
+  - `Sec 5.4 Effective Sat`: `~55%–75% (6 healthy completed)` (`st75`) vs. `~51%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` (`st61`)
 
 ---
 

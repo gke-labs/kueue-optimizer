@@ -977,7 +977,7 @@ def build_hashing_5_scenarios(
             expected_behavior="Loader groups the 2 annotation-only hashed `Pod`s into 2 pre-admitted TAS `InitialWorkloadPodGroup`s (occupying `st-node-00..01`). At `t=+4s`, the `p-high` hashed TAS `JobSet` preempts 1 `p-low` hashed workload (`wait < 2.5s`), runs for `8s`, and the preempted `p-low` workload re-admits and completes cleanly.",
             expected_metrics=[
                 "`Pre-Run Outline`: `Initial Kueue Workloads: 2 (2 pods)` (both `[TAS]`), `Initial Infra Pods: 0`.",
-                "`Section 5.1`: `AVG ~85%–100%` (`16/16` TPUs).",
+                "`Section 5.1`: `P90 = 100%` (`16/16` TPUs while the preemption plays out) and `AVG ≈ 58%–64%` over the whole `28s` run (`272 / 448` TPU-s = `60.7%`: `16/16` until `t=12s`, `8/16` until `t=16s`, then `4/16` while the re-admitted `p-low` workload finishes).",
                 "`Section 5.2`: `p-high` `wait < 2.5s` (1 WL); `p-low` records the 2 initial arrivals + 1 re-admission.",
                 "`Section 5.3`: **`1`** `Preempted` eviction (`p-low`).",
                 "`Section 5.4`: all `5` hashed workloads complete (`0` unadmitted).",
@@ -986,7 +986,7 @@ def build_hashing_5_scenarios(
                 "Failing to group annotation-only `kueue.x-k8s.io/pod-group-name: h-<32hex>` pods into `InitialWorkloadPodGroup`s (`Initial Infra Pods` MUST be `0`).",
                 "`p-high` waiting `>= 8s` instead of preempting a `p-low` hashed workload.",
             ],
-            sec51_target="~85%–100% (16/16 TAS TPUs)",
+            sec51_target="~58%–64% (60.7% theoretical; P90 100% = 16/16 TAS TPUs)",
             sec52_target="p-high < 2.5s; p-low re-admits",
             sec53_target="1 Preempted (p-low)",
             sec54_target="5 completed (TAS + annotation PG)",

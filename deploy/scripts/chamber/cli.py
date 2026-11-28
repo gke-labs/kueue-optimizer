@@ -137,7 +137,11 @@ def add_common_chamber_args(
     parser.add_argument(
         "--scrape-interval",
         default=default_scrape,
-        help=f"Prometheus scrape interval for Kueue metrics (default: {default_scrape})",
+        help=(
+            f"Prometheus scrape interval for Kueue metrics (default: {default_scrape}; testrunner.py uses 2s "
+            "instead when neither this flag nor PROMETHEUS_SCRAPE_INTERVAL is set and the replay is planned "
+            "to last at most 120s)"
+        ),
     )
     parser.add_argument(
         "--port",

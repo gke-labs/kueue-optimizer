@@ -8,6 +8,24 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `35s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `13 min`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~52%–56% (54.5% theoretical: 560 / 1,027 TPU-s; 10 completed)` | `48.7%` | `54.4%` |
+>
+> Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
+>
+> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st65-nontas-node-failure-reschedule-preemption-and-recovery --speedup 0.04 --namespace kueue-optimizer-chamber-st65 --port 16465`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st65-nontas-node-failure-reschedule-preemption-and-recovery`
@@ -69,10 +87,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461`
 - **Cross-Examination Assertion**: In `st65`, the `t=5s` node failure causes `0` Kueue evictions (pod reschedules to spare node), while the `t=9s` `p-high` wave causes exact `2` `InClusterQueue` preemption evictions.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~75%–92%` (`st65`) vs. `~65%–78% (24/32 TPUs)` (`st61`)
+  - `Sec 5.1 Quota Util`: `~64%–73%` (`st65`) vs. `~54%–60% (56.9% theoretical; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`)
   - `Sec 5.2 Wait Time`: `p-high wait < 2.0s` (`st65`) vs. `< 1.5s` (`st61`)
   - `Sec 5.3 Evictions`: `2 evictions (InClusterQueue)` (`st65`) vs. `0 evictions (in-place hot-swap)` (`st61`)
-  - `Sec 5.4 Effective Sat`: `~65%–82% (10 completed)` (`st65`) vs. `~62%–76% (2 completed, 0 evicted)` (`st61`)
+  - `Sec 5.4 Effective Sat`: `~52%–56% (54.5% theoretical: 560 / 1,027 TPU-s; 10 completed)` (`st65`) vs. `~51%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` (`st61`)
 
 ---
 
@@ -85,15 +103,16 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `~75%–92%` |
+| **Section `5.1` Quota Utilization** | `~64%–73%` |
 | **Section `5.2` Queue Wait Time** | `p-high wait < 2.0s` |
 | **Section `5.3` Evictions & Reclaims** | `2 evictions (InClusterQueue)` |
-| **Section `5.4` Effective Saturation** | `~65%–82% (10 completed)` |
+| **Section `5.4` Effective Saturation** | `~52%–56% (54.5% theoretical: 560 / 1,027 TPU-s; 10 completed)` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.3 (Total Evictions)`: **`2` evictions** (`InClusterQueue` preemption of `2` `p-low` jobs at `t=9s`).
 - `Section 5.2`: `p-high (1000)` wait `< 2.0s`.
+- `Section 5.4`: **`~52%–56%`** in a long chamber. The 2 preempted `p-low` jobs restart their full `16s` at `t=16s`, so the makespan is `32s` and the ceiling is `560 / (32 × 32) = 54.5%`; about `49%` at the documented length.
 - `Execution Summary`: All **`10/10` `Job`s** finish (`workloads finished = 10`).
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)

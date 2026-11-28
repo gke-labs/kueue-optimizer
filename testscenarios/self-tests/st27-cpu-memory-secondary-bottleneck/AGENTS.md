@@ -69,7 +69,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st03-25pct-light-underloaded-cluster --namespace kueue-optimizer-chamber-st03 --port 16403`
 - **Cross-Examination Assertion**: `google.com/tpu` is `~24%–26%` in BOTH `st27` and `st03`, while `cpu` and `memory` jump from `~25%` (`st03`) to `~95%–100%` (`st27`), proving independent per-resource normalization.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cpu/mem ~100%, tpu ~25%` (`st27`) vs. `23%–26% (8/32 TPUs)` (`st03`)
+  - `Sec 5.1 Quota Util`: `cpu/mem ~93%–100%, tpu ~23%–26%` (`st27`) vs. `23%–26% (8/32 TPUs)` (`st03`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st27`) vs. `< 1.0s` (`st03`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st27`) vs. `0 evictions` (`st03`)
   - `Sec 5.4 Effective Sat`: `cpu/mem ~96%, tpu ~24%–25%` (`st27`) vs. `23%–25%` (`st03`)
@@ -85,7 +85,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `cpu/mem ~100%, tpu ~25%` |
+| **Section `5.1` Quota Utilization** | `cpu/mem ~93%–100%, tpu ~23%–26%` |
 | **Section `5.2` Queue Wait Time** | `< 1.0s` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `cpu/mem ~96%, tpu ~24%–25%` |

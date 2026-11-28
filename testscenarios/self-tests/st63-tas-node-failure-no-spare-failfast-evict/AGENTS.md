@@ -8,6 +8,25 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `35s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `4 min`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.2` | `< 2.0s initial, re-admit at ~13s` | `AVG 2.8s` | `AVG 2.4s` |
+> | `Section 5.4` | `~49%–53% (51.9% theoretical: 448 / 864 TPU-s; 6s aborted slice excluded)` | `42.5%` | `50.7%` |
+>
+> Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
+>
+> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st63 --port 16463`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st63-tas-node-failure-no-spare-failfast-evict`
@@ -69,10 +88,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461`
 - **Cross-Examination Assertion**: `st63` records `1` `NodeFailures` eviction + `PartialExecution (interruptionReason='NodeFailure')` before re-admitting on `st-node-00` recovery at `t=13s`, whereas `st61` records `0` evictions.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~70%–86%` (`st63`) vs. `~65%–78% (24/32 TPUs)` (`st61`)
+  - `Sec 5.1 Quota Util`: `~60%–69% (62.9% theoretical)` (`st63`) vs. `~54%–60% (56.9% theoretical; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`)
   - `Sec 5.2 Wait Time`: `< 2.0s initial, re-admit at ~13s` (`st63`) vs. `< 1.5s` (`st61`)
   - `Sec 5.3 Evictions`: `1 eviction (NodeFailures)` (`st63`) vs. `0 evictions (in-place hot-swap)` (`st61`)
-  - `Sec 5.4 Effective Sat`: `~62%–76% (6s aborted slice excluded)` (`st63`) vs. `~62%–76% (2 completed, 0 evicted)` (`st61`)
+  - `Sec 5.4 Effective Sat`: `~49%–53% (51.9% theoretical: 448 / 864 TPU-s; 6s aborted slice excluded)` (`st63`) vs. `~51%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` (`st61`)
 
 ---
 
@@ -85,15 +104,16 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `~70%–86%` |
+| **Section `5.1` Quota Utilization** | `~60%–69% (62.9% theoretical)` |
 | **Section `5.2` Queue Wait Time** | `< 2.0s initial, re-admit at ~13s` |
 | **Section `5.3` Evictions & Reclaims** | `1 eviction (NodeFailures)` |
-| **Section `5.4` Effective Saturation** | `~62%–76% (6s aborted slice excluded)` |
+| **Section `5.4` Effective Saturation** | `~49%–53% (51.9% theoretical: 448 / 864 TPU-s; 6s aborted slice excluded)` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.3 (Total Evictions)`: **`1` eviction** (`NodeFailures` — contrasting with `0` in `st61`).
 - `Execution Summary`: Both `2/2` `Job`s finish (`workloads finished = 2`).
+- `Section 5.4`: **`~49%–53%`** in a long chamber. The evicted `Job` restarts its full `14s` at `t=13s`, so the makespan is `27s` and the ceiling is `448 / (32 × 27) = 51.9%`; about `43%` at the documented length.
 - `cluster-scraper`: Emits `PartialExecution` (`interruptionReason: 'NodeFailure'`, `preempted: false`) at `t≈6s`, followed by re-`Admitted` at `t≈13s` and `FullExecution` (`~14s`).
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)

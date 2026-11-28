@@ -355,6 +355,10 @@ spec:
       operator: NotIn
       values:
       - "true"
+    - key: .metadata.annotations["kueue-optimizer.gke.io/t0-completion-hold"]
+      operator: NotIn
+      values:
+      - "true"
   delay:
     durationMilliseconds: 10000
     durationFrom:
@@ -425,6 +429,34 @@ spec:
       operator: Exists
   next:
     delete: true
+---
+# KWOK cancels a queued stage job only when the Pod's next update matches some Stage. Without a Stage for
+# terminal Pods, a pod-ready / pod-complete job that is still queued (or was re-queued from a stale
+# Running copy of the Pod) fires later against a Pod that has already finished:
+#   - a Pod that the testrunner fails in place (simulated node failure, NoExecute taint, Node deletion)
+#     is overwritten from phase=Failed to Running / Succeeded;
+#   - a Pod that already Succeeded gets its status rewritten one full execution time later, which moves
+#     finishedAt and every condition's lastTransitionTime.
+# This Stage matches Failed and Succeeded Pods and does nothing, which replaces (and thereby cancels) the
+# stale job, so a terminal Pod keeps the phase and timestamps of its first transition.
+apiVersion: kwok.x-k8s.io/v1alpha1
+kind: Stage
+metadata:
+  name: pod-terminal
+spec:
+  resourceRef:
+    apiGroup: v1
+    kind: Pod
+  selector:
+    matchExpressions:
+    - key: .metadata.deletionTimestamp
+      operator: DoesNotExist
+    - key: .status.phase
+      operator: In
+      values:
+      - Failed
+      - Succeeded
+  next: {}
 STAGE_EOF
 } > "${MANIFESTS_DIR}/kwok-stages.yaml"
 cp "${KWOK_REPO}/kustomize/kwok/kwok.yaml" "${CONFIG_DIR}/kwok.yaml"
