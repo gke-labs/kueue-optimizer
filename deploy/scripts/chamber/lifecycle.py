@@ -47,6 +47,7 @@ from chamber.constants import (
 from chamber.k8s_client import ChamberK8sClientMixin
 from chamber.manifests import (
     AdmissionFairSharingConfig,
+    MultiKueueConfigSettings,
     WaitForPodsReadyConfig,
     match_yaml_section_field,
     parse_fair_sharing_strategies,
@@ -56,6 +57,7 @@ from chamber.manifests import (
     patch_kueue_fair_sharing_config,
     patch_kueue_feature_gates_config,
     patch_kueue_integrations_frameworks_config,
+    patch_kueue_multikueue_config,
     patch_kueue_wait_for_pods_ready_config,
     patch_kustomize_kueue_image,
     patch_registry_manifest,
@@ -83,6 +85,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
     _patch_kueue_fair_sharing_config = staticmethod(patch_kueue_fair_sharing_config)
     _patch_kueue_admission_fair_sharing_config = staticmethod(patch_kueue_admission_fair_sharing_config)
     _patch_kueue_wait_for_pods_ready_config = staticmethod(patch_kueue_wait_for_pods_ready_config)
+    _patch_kueue_multikueue_config = staticmethod(patch_kueue_multikueue_config)
     _patch_kueue_feature_gates_config = staticmethod(patch_kueue_feature_gates_config)
     _patch_kueue_extra_configuration_fields = staticmethod(patch_kueue_extra_configuration_fields)
     _patch_kueue_integrations_frameworks_config = staticmethod(patch_kueue_integrations_frameworks_config)
@@ -104,6 +107,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         fair_sharing_strategies: tuple[str, ...] | list[str] | str | None = None,
         admission_fair_sharing: AdmissionFairSharingConfig | None = None,
         wait_for_pods_ready: WaitForPodsReadyConfig | None = None,
+        multi_kueue_config: MultiKueueConfigSettings | None = None,
         kueue_feature_gates: dict[str, bool] | str | None = None,
         kueue_resources_config: dict[str, Any] | None = None,
         manage_jobs_without_queue_name: bool | None = None,
@@ -123,6 +127,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         self.fair_sharing_strategies = parse_fair_sharing_strategies(fair_sharing_strategies)
         self.admission_fair_sharing = admission_fair_sharing
         self.wait_for_pods_ready = wait_for_pods_ready
+        self.multi_kueue_config = multi_kueue_config
         self.kueue_feature_gates = parse_feature_gates_arg(kueue_feature_gates)
         self.kueue_resources_config = dict(kueue_resources_config) if kueue_resources_config else None
         self.manage_jobs_without_queue_name = manage_jobs_without_queue_name
@@ -375,6 +380,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         self._patch_kueue_fair_sharing_config(base_dst, self.enable_fair_sharing, self.fair_sharing_strategies)
         self._patch_kueue_admission_fair_sharing_config(base_dst, self.admission_fair_sharing)
         self._patch_kueue_wait_for_pods_ready_config(base_dst, eff_wfpr)
+        self._patch_kueue_multikueue_config(base_dst, self.multi_kueue_config)
         self._patch_kueue_feature_gates_config(
             base_dst,
             eff_fg,
@@ -583,6 +589,11 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             if eff_wfpr_log and (not eff_wfpr_log.enabled or eff_wfpr_log.configured)
             else ""
         )
+        mk_note = (
+            f", MultiKueue: [{self.multi_kueue_config.summary_str()}]"
+            if self.multi_kueue_config and self.multi_kueue_config.configured
+            else ""
+        )
         fg_note = (
             f", FeatureGates: {eff_fg_log}"
             if eff_fg_log
@@ -591,7 +602,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         print(
             f"==> Preparing & deploying chamber into host cluster namespace '{self.chamber_namespace}' "
             f"(PKI: {pki_note}, Registry: localhost:{self.registry_port} [RAM {self.registry_memory_limit}], "
-            f"Kueue: {kueue_img_note}, FairSharing: {fs_note}{afs_note}{wfpr_note}{fg_note}, Prometheus scrape: {self.scrape_interval})...",
+            f"Kueue: {kueue_img_note}, FairSharing: {fs_note}{afs_note}{wfpr_note}{mk_note}{fg_note}, Prometheus scrape: {self.scrape_interval})...",
             flush=True,
         )
         self._ensure_namespace_safe_for_apply(record_creation=True)

@@ -27,6 +27,14 @@ from runner.loader import (
     ScheduledWorkflowItem,
     load_scenario_bundle,
 )
+from runner.multikueue_loader import (
+    InitialMultiKueueWorkloadLink,
+    MultiKueueScenarioBundle,
+    MultiKueueWorkerBundle,
+    is_multikueue_scenario_dir,
+    load_multikueue_scenario_bundle,
+)
+from runner.multikueue_replay import run_multikueue_testrunner
 from runner.outline import print_scenario_outline
 from runner.replay import (
     ReplayResult,
@@ -51,8 +59,11 @@ __all__ = [
     "DEFAULT_INFINITE_POD_DURATION_SEC",
     "DEFAULT_SCENARIO_DIR",
     "InitialPodSpec",
+    "InitialMultiKueueWorkloadLink",
     "InitialWorkloadPodGroup",
     "MAX_K8S_NAME_LEN",
+    "MultiKueueScenarioBundle",
+    "MultiKueueWorkerBundle",
     "ReplayResult",
     "SERVER_METADATA_FIELDS",
     "SYSTEM_NAMESPACES",
@@ -62,8 +73,11 @@ __all__ = [
     "ScheduledWorkflowItem",
     "apply_scenario_queues_and_wait",
     "cleanup_scenario_workloads",
+    "is_multikueue_scenario_dir",
+    "load_multikueue_scenario_bundle",
     "load_scenario_bundle",
     "print_scenario_outline",
+    "run_multikueue_testrunner",
     "run_scenario_replay",
     "validate_workflow_events",
 ]

@@ -416,6 +416,43 @@ class ChamberK8sClientMixin:
         for fut in as_completed(futures):
             fut.result()
 
+    def ssa_apply_workload_status(
+        self,
+        *,
+        name: str,
+        namespace: str,
+        status_body: dict[str, Any],
+        api_version: str = "kueue.x-k8s.io/v1beta2",
+        field_manager: str = "kueue-admission",
+    ) -> None:
+        """Apply a Kueue Workload `/status` subresource via Server-Side Apply."""
+        status_path = (
+            f"/apis/{api_version}/namespaces/{namespace}/workloads/{name}/status"
+            f"?fieldManager={field_manager}&force=true"
+        )
+        ssa_doc = {
+            "apiVersion": api_version,
+            "kind": "Workload",
+            "metadata": {"name": name, "namespace": namespace},
+            "status": status_body,
+        }
+        st_code, raw = self.api_request(
+            "PATCH",
+            status_path,
+            body=json.dumps(ssa_doc).encode("utf-8"),
+            headers={"Content-Type": "application/apply-patch+yaml"},
+        )
+        if st_code < 200 or st_code >= 300:
+            raise RuntimeError(
+                self._format_k8s_api_error(
+                    "SSA PATCH",
+                    status_path,
+                    st_code,
+                    raw,
+                    obj=ssa_doc,
+                )
+            )
+
     def apply_pre_admitted_workload(
         self,
         workload_doc: dict[str, Any],
@@ -427,24 +464,12 @@ class ChamberK8sClientMixin:
         ns = str(meta.get("namespace") or "default")
         name = str(meta.get("name") or "")
         api_version = str(workload_doc.get("apiVersion") or "kueue.x-k8s.io/v1beta2")
-        status_path = f"/apis/{api_version}/namespaces/{ns}/workloads/{name}/status"
-        merge_payload = {"status": status_body}
-        st_code, raw = self.api_request(
-            "PATCH",
-            status_path,
-            body=json.dumps(merge_payload).encode("utf-8"),
-            headers={"Content-Type": "application/merge-patch+json"},
+        self.ssa_apply_workload_status(
+            name=name,
+            namespace=ns,
+            status_body=status_body,
+            api_version=api_version,
         )
-        if st_code < 200 or st_code >= 300:
-            raise RuntimeError(
-                self._format_k8s_api_error(
-                    "MERGE PATCH",
-                    status_path,
-                    st_code,
-                    raw,
-                    obj={**workload_doc, "status": status_body},
-                )
-            )
 
     def apply_pre_admitted_workloads_parallel(
         self,
@@ -472,6 +497,7 @@ class ChamberK8sClientMixin:
         if not pod_keys:
             return
         target = set(pod_keys)
+        last_ready_keys: set[tuple[str, str]] = set()
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
             st, raw = self.api_request("GET", "/api/v1/pods")
@@ -492,12 +518,16 @@ class ChamberK8sClientMixin:
                             for c in (pod_status.get("conditions") or [])
                         ):
                             ready_keys.add(p_key)
+                last_ready_keys = ready_keys
                 if target.issubset(ready_keys):
                     return
             time.sleep(0.25)
         state_desc = "Running and Ready" if require_ready else "Running phase"
+        remaining = sorted(f"{ns}/{nm}" for ns, nm in (target - last_ready_keys))
+        sample = ", ".join(remaining[:5]) + ("..." if len(remaining) > 5 else "")
         raise RuntimeError(
-            f"Timed out waiting for {len(target)} initial pod(s) to reach {state_desc} on KWOK nodes"
+            f"Timed out waiting for {len(remaining)}/{len(target)} initial pod(s) "
+            f"to reach {state_desc} on KWOK nodes ({sample})"
         )
 
     @staticmethod
@@ -818,7 +848,14 @@ class ChamberK8sClientMixin:
     ) -> None:
         """Apply prerequisite resources and queues, then wait until all ClusterQueues & LocalQueues are Active."""
         cq_names = {d["metadata"]["name"] for d in queue_docs if d.get("kind") == "ClusterQueue"}
-        lq_names = {d["metadata"]["name"] for d in queue_docs if d.get("kind") == "LocalQueue"}
+        lq_keys = {
+            (
+                str((d.get("metadata") or {}).get("namespace") or self.workload_namespace or "default"),
+                str((d.get("metadata") or {}).get("name") or ""),
+            )
+            for d in queue_docs
+            if d.get("kind") == "LocalQueue" and (d.get("metadata") or {}).get("name")
+        }
 
         prereq_docs = [d for d in queue_docs if d.get("kind") not in ("ClusterQueue", "LocalQueue")]
         cq_lq_docs = [d for d in queue_docs if d.get("kind") in ("ClusterQueue", "LocalQueue")]
@@ -828,10 +865,7 @@ class ChamberK8sClientMixin:
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
             st_cq, raw_cq = self.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/clusterqueues")
-            st_lq, raw_lq = self.api_request(
-                "GET",
-                f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{self.workload_namespace}/localqueues",
-            )
+            st_lq, raw_lq = self.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/localqueues")
             if st_cq == 200 and st_lq == 200 and raw_cq and raw_lq:
                 active_cqs = {
                     it["metadata"]["name"]
@@ -842,14 +876,17 @@ class ChamberK8sClientMixin:
                     )
                 }
                 active_lqs = {
-                    it["metadata"]["name"]
+                    (
+                        str((it.get("metadata") or {}).get("namespace") or "default"),
+                        str((it.get("metadata") or {}).get("name") or ""),
+                    )
                     for it in json.loads(raw_lq.decode("utf-8")).get("items", [])
                     if any(
                         c.get("type") == "Active" and c.get("status") == "True"
                         for c in (it.get("status", {}) or {}).get("conditions") or []
                     )
                 }
-                if cq_names.issubset(active_cqs) and lq_names.issubset(active_lqs):
+                if cq_names.issubset(active_cqs) and lq_keys.issubset(active_lqs):
                     return
             time.sleep(0.5)
         raise RuntimeError("Timed out waiting for ClusterQueues and LocalQueues to become Active")

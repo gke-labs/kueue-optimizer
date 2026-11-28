@@ -39,6 +39,19 @@ All 95 scenarios in `testscenarios/self-tests/` (`st01`–`st95`, covering basel
 
 ---
 
+## Keep the 30-Scenario MultiKueue Self-Test Suite (`testscenarios/self-test-multikueue/`) Synchronized & Cross-Examined
+
+All 30 multi-cluster scenarios in `testscenarios/self-test-multikueue/` (`mk01`–`mk30`, each pairing `1` management chamber with `2`–`4` worker chambers and covering greenfield dispatch, heterogeneous pools, `StrictFIFO` vs. `BestEffortFIFO`, consistent `t0` MultiKueue/`infra-pods`/TAS rack bootstrap, worker-level preemption and cohort reclamation, management-level preemption and seniority, 7-level TAS vs. No-TAS, Fair Sharing + `AdmissionFairSharing`, total worker cluster outages via `workerLostTimeout`, accelerated `waitForPodsReady`, and live 5-chamber `cluster-scraper` plain & `--hash-names` capture) are deterministically generated via `make self-tests-multikueue` from `testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py`, `mk_advanced_scenarios.py`, and `mk_helpers.py`.
+
+1. **Always isolate multi-chamber runs**: Follow `testscenarios/self-test-multikueue/AGENTS.md` — assign each run a disjoint `--namespace-prefix` and `--base-port` (stride `>= 1 + workers`, keeping at most `8` total concurrent `kueue-optimizer` chambers active).
+2. **Never allow drift**: Whenever the MultiKueue suite generators change or drift is suspected, regenerate and check:
+   ```bash
+   make self-tests-multikueue
+   make self-tests-multikueue-check
+   ```
+
+---
+
 ## Use "`kueue-optimizer` Chambers" (Never "KWOK Chambers") & Enforce Per-Run Isolation
 
 **Mandatory rule:** Across all documentation, reports, commit messages, code comments, and agent responses, always refer to the isolated evaluation environments as **`kueue-optimizer` chambers** (or **`kueue-optimizer` evaluation chambers**, e.g. `--namespace kueue-optimizer-chamber-<id>`) — **never** refer to them as `"KWOK chambers"` or `"KWOK + Kueue + JobSet chambers"`.

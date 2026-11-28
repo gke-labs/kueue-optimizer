@@ -345,6 +345,8 @@ spec:
     matchExpressions:
     - key: .metadata.deletionTimestamp
       operator: DoesNotExist
+    - key: .spec.nodeName
+      operator: Exists
     - key: .status.phase
       operator: In
       values:

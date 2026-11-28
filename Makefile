@@ -130,6 +130,15 @@ self-tests: ## Deterministically generate all 95 self-test scenario directories 
 self-tests-check: ## Verify generated self-test scenarios and top-level docs are 100% in sync with zero drift
 	python3 ./testscenarios/self-tests/generate_self_test_suite.py --check
 
+.PHONY: self-tests-multikueue
+self-tests-multikueue: ## Deterministically generate all 30 MultiKueue self-test scenario directories (mk01-mk30 JSONs, READMEs, and AGENTS.md)
+	python3 ./testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py
+	python3 ./deploy/scripts/generate_scenario_readme.py --all --root ./testscenarios/self-test-multikueue
+
+.PHONY: self-tests-multikueue-check
+self-tests-multikueue-check: ## Verify generated MultiKueue self-test scenarios and suite docs are 100% in sync with zero drift
+	python3 ./testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py --check
+
 .PHONY: python-test
 python-test: ## Run Python unit tests
 	python3 -m unittest discover -s deploy/scripts -p "test_*.py" -v

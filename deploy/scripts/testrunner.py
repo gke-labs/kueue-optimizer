@@ -58,6 +58,7 @@ from chamber_common import (
     DEFAULT_FALLBACK_EXEC_SEC,
     DEFAULT_INFRA_PODS_NAMESPACE,
     DEFAULT_INTERRUPTED_DURATION_MULTIPLIER,
+    DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX,
     DEFAULT_PAUSE_IMAGE,
     DEFAULT_WAIT_FOR_PODS_READY_MIN_WALL_SEC,
     InterruptedDurationOverride,
@@ -80,6 +81,7 @@ from chamber_common import (
     resolve_admission_fair_sharing_config,
     resolve_fair_sharing_arg,
     resolve_wait_for_pods_ready_config,
+    validate_dns_label,
 )
 from runner.loader import (
     DEFAULT_INFINITE_POD_DURATION_SEC,
@@ -92,6 +94,8 @@ from runner.loader import (
     ScheduledWorkflowItem,
     load_scenario_bundle,
 )
+from runner.multikueue_loader import is_multikueue_scenario_dir
+from runner.multikueue_replay import run_multikueue_testrunner
 from runner.outline import print_scenario_outline
 from runner.replay import (
     ReplayResult,
@@ -433,6 +437,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=env_str("CLUSTER_SCRAPER_BIN", str(ROOT_DIR / "scraper" / "cluster-scraper")),
         help="Path to compiled cluster-scraper binary used when --scrape-output-dir is set",
     )
+    parser.add_argument(
+        "--namespace-prefix",
+        default=None,
+        help="Chamber namespace prefix when running a multi-cluster MultiKueue scenario directory",
+    )
+    parser.add_argument(
+        "--base-port",
+        type=int,
+        default=None,
+        help="Base localhost API-server port when running a multi-cluster MultiKueue scenario directory",
+    )
+    parser.add_argument(
+        "--worker-lost-timeout",
+        default=None,
+        help="Override Configuration.multiKueue.workerLostTimeout on MultiKueue manager (scaled by 1/--speedup)",
+    )
+    parser.add_argument(
+        "--multikueue-gc-interval",
+        default=None,
+        help="Override Configuration.multiKueue.gcInterval on MultiKueue manager (scaled by 1/--speedup)",
+    )
+    parser.add_argument(
+        "--metrics-json-out",
+        default=None,
+        help="Optional output path to save structured JSON metrics report when running a MultiKueue scenario",
+    )
     return parser
 
 
@@ -487,6 +517,18 @@ def main(argv: list[str] | None = None) -> int:
     elif not args.wait_for_completion:
         args.no_cleanup = True
 
+    if (
+        not args.cleanup
+        and args.infra_file is None
+        and args.workflows_file is None
+        and args.execution_time_file is None
+        and is_multikueue_scenario_dir(args.scenario_dir)
+    ):
+        try:
+            return run_multikueue_testrunner(args)
+        except ValueError as exc:
+            parser.error(str(exc))
+
     override_q_strategy = normalize_queueing_strategy(args.queueing_mode) if args.queueing_mode else None
     override_wl_ns = args.workload_namespace.strip() if args.workload_namespace else None
 
@@ -502,7 +544,42 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cleanup:
         if args.dry_run:
-            print(f"[dry-run] Would tear down chamber in host namespace '{args.namespace}'.")
+            if args.infra_file is None and is_multikueue_scenario_dir(args.scenario_dir):
+                ns_pref = validate_dns_label(
+                    getattr(args, "namespace_prefix", None)
+                    or (
+                        args.namespace
+                        if args.namespace != DEFAULT_CHAMBER_NAMESPACE
+                        else DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX
+                    ),
+                    "namespace prefix",
+                )
+                print(f"[dry-run] Would tear down MultiKueue chambers prefixed '{ns_pref}-*'.")
+            else:
+                print(f"[dry-run] Would tear down chamber in host namespace '{args.namespace}'.")
+            return 0
+        if args.infra_file is None and is_multikueue_scenario_dir(args.scenario_dir):
+            from chamber.multikueue import create_multikueue_federation
+            from runner.multikueue_loader import load_multikueue_scenario_bundle
+
+            ns_pref = validate_dns_label(
+                getattr(args, "namespace_prefix", None)
+                or (
+                    args.namespace
+                    if args.namespace != DEFAULT_CHAMBER_NAMESPACE
+                    else DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX
+                ),
+                "namespace prefix",
+            )
+            mk_b = load_multikueue_scenario_bundle(
+                scenario_dir=args.scenario_dir,
+                namespace_prefix=ns_pref,
+                base_port=int(getattr(args, "base_port", None) or args.port),
+            )
+            fed = create_multikueue_federation(mk_b.topology)
+            errs = fed.cleanup_chambers(only_created=False)
+            if errs:
+                raise RuntimeError("Failed cleaning up MultiKueue chambers: " + "; ".join(errs))
             return 0
         mgr = ChamberManager(
             chamber_namespace=args.namespace,

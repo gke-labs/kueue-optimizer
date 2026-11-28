@@ -480,10 +480,13 @@ def create_multikueue_federation(
     fair_sharing_strategies: tuple[str, ...] | list[str] | str | None = None,
     kueue_feature_gates: dict[str, bool] | str | None = None,
     kueue_integrations_frameworks: list[str] | tuple[str, ...] | None = CHAMBER_INSTALLED_INTEGRATION_FRAMEWORKS,
+    manager_chamber_kwargs: dict[str, Any] | None = None,
+    worker_chamber_kwargs: dict[str, dict[str, Any]] | None = None,
 ) -> MultiKueueFederation:
     """Instantiate ChamberManager objects for the management chamber and all workers."""
     mgr_img = (manager_kueue_image or "").strip() or kueue_image
     wrk_img = (worker_kueue_image or "").strip() or kueue_image
+    mgr_extra = dict(manager_chamber_kwargs or {})
 
     manager = ChamberManager(
         chamber_namespace=topology.manager_namespace,
@@ -495,13 +498,22 @@ def create_multikueue_federation(
         registry_memory_limit=registry_memory_limit,
         kueue_image=mgr_img,
         kueue_build_dir=kueue_build_dir if not mgr_img else None,
-        enable_fair_sharing=enable_fair_sharing,
-        fair_sharing_strategies=fair_sharing_strategies,
-        kueue_feature_gates=kueue_feature_gates,
-        kueue_integrations_frameworks=kueue_integrations_frameworks,
+        enable_fair_sharing=bool(mgr_extra.pop("enable_fair_sharing", enable_fair_sharing)),
+        fair_sharing_strategies=mgr_extra.pop("fair_sharing_strategies", fair_sharing_strategies),
+        admission_fair_sharing=mgr_extra.pop("admission_fair_sharing", None),
+        wait_for_pods_ready=mgr_extra.pop("wait_for_pods_ready", None),
+        multi_kueue_config=mgr_extra.pop("multi_kueue_config", None),
+        kueue_feature_gates=mgr_extra.pop("kueue_feature_gates", kueue_feature_gates),
+        kueue_resources_config=mgr_extra.pop("kueue_resources_config", None),
+        manage_jobs_without_queue_name=mgr_extra.pop("manage_jobs_without_queue_name", None),
+        kueue_integrations_frameworks=mgr_extra.pop(
+            "kueue_integrations_frameworks", kueue_integrations_frameworks
+        ),
     )
     workers: dict[str, ChamberManager] = {}
+    w_extras_map = worker_chamber_kwargs or {}
     for w_spec in topology.workers:
+        w_extra = dict(w_extras_map.get(w_spec.cluster_name) or {})
         workers[w_spec.cluster_name] = ChamberManager(
             chamber_namespace=w_spec.chamber_namespace,
             workload_namespace=topology.workload_namespace,
@@ -512,10 +524,17 @@ def create_multikueue_federation(
             registry_memory_limit=registry_memory_limit,
             kueue_image=wrk_img,
             kueue_build_dir=kueue_build_dir if not wrk_img else None,
-            enable_fair_sharing=enable_fair_sharing,
-            fair_sharing_strategies=fair_sharing_strategies,
-            kueue_feature_gates=kueue_feature_gates,
-            kueue_integrations_frameworks=kueue_integrations_frameworks,
+            enable_fair_sharing=bool(w_extra.pop("enable_fair_sharing", enable_fair_sharing)),
+            fair_sharing_strategies=w_extra.pop("fair_sharing_strategies", fair_sharing_strategies),
+            admission_fair_sharing=w_extra.pop("admission_fair_sharing", None),
+            wait_for_pods_ready=w_extra.pop("wait_for_pods_ready", None),
+            multi_kueue_config=w_extra.pop("multi_kueue_config", None),
+            kueue_feature_gates=w_extra.pop("kueue_feature_gates", kueue_feature_gates),
+            kueue_resources_config=w_extra.pop("kueue_resources_config", None),
+            manage_jobs_without_queue_name=w_extra.pop("manage_jobs_without_queue_name", None),
+            kueue_integrations_frameworks=w_extra.pop(
+                "kueue_integrations_frameworks", kueue_integrations_frameworks
+            ),
         )
     return MultiKueueFederation(topology=topology, manager=manager, workers=workers)
 
@@ -891,8 +910,10 @@ def query_multikueue_status(
     federation: MultiKueueFederation,
     *,
     include_kueue_workloads: bool = True,
+    offline_workers: set[str] | frozenset[str] | tuple[str, ...] = (),
 ) -> MultiKueueStatusSnapshot:
     """Concurrently inspect JobSets, Workloads, ClusterQueues, and Pods on manager and all workers."""
+    offline_set = set(offline_workers or ())
     wl_ns = federation.topology.workload_namespace
     dispatched_by_worker: dict[str, int] = {w.cluster_name: 0 for w in federation.topology.workers}
     finished_by_worker: dict[str, int] = {w.cluster_name: 0 for w in federation.topology.workers}
@@ -939,7 +960,10 @@ def query_multikueue_status(
         return snap
 
     worker_statuses: dict[str, ClusterStatusSnapshot] = {}
-    pool_size = 1 + len(federation.workers)
+    online_workers = [
+        (w_spec, w_mgr) for w_spec, w_mgr in federation.ordered_workers if w_spec.cluster_name not in offline_set
+    ]
+    pool_size = 1 + len(online_workers)
     with ThreadPoolExecutor(max_workers=pool_size) as pool:
         mgr_fut = pool.submit(_query_manager_with_dispatch)
         worker_futs = {
@@ -949,11 +973,14 @@ def query_multikueue_status(
                 workload_namespaces=[wl_ns],
                 include_kueue_workloads=include_kueue_workloads,
             ): w_spec.cluster_name
-            for w_spec, w_mgr in federation.ordered_workers
+            for w_spec, w_mgr in online_workers
         }
         mgr_status = mgr_fut.result()
         for fut, c_name in worker_futs.items():
-            worker_statuses[c_name] = fut.result()
+            try:
+                worker_statuses[c_name] = fut.result()
+            except Exception:
+                pass
 
     return MultiKueueStatusSnapshot(
         manager_status=mgr_status,

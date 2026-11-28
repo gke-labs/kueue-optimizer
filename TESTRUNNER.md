@@ -93,12 +93,17 @@ flowchart TD
 | `--skip-chamber-deploy` / `--reuse-chamber` | `False` | Reuses an already-deployed chamber in `--namespace` instead of deploying from scratch, and preserves the reused chamber after completion unless `--cleanup-after` is passed. |
 | `--cleanup-after` | `False` | Explicitly tears down a reused chamber (`--skip-chamber-deploy`) when the run completes. |
 | `--dry-run` | `False` | Prints the full scenario outline and generated YAML manifests without touching any cluster (always takes precedence over `--cleanup` / `--cleanup-workloads`). |
-| `--scrape-output-dir` | `""` | Attaches `scraper/cluster-scraper` at exact chamber `t0` (right after queues and initial `t0` workloads/pods are active) and flushes live `infra.json`, `workflows.json`, and `execution-time.json` cleanly when replay finishes. |
+| `--scrape-output-dir` | `""` | Attaches `scraper/cluster-scraper` at exact chamber `t0` (right after queues and initial `t0` workloads/pods are active) and flushes live `infra.json`, `workflows.json`, and `execution-time.json` cleanly when replay finishes (in MultiKueue mode, scrapes management and every active worker in parallel into `<dir>/management/` and `<dir>/<worker>/`). |
 | `--scrape-interval-sec` | `30s` | Periodic infrastructure reconciliation interval passed to `cluster-scraper --interval` when `--scrape-output-dir` is set. |
-| `--scrape-hash-names` | `False` | Passes `--hash-names` to `cluster-scraper` when `--scrape-output-dir` is set. |
+| `--scrape-hash-names` | `False` | Passes `--hash-names` to `cluster-scraper` when `--scrape-output-dir` is set (and shares a deterministic `KUEUE_OPTIMIZER_HASH_SALT` across management + worker scrapers so `h-...` hashes link cleanly across clusters). |
 | `--scraper-bin` | `scraper/cluster-scraper` | Path to compiled `cluster-scraper` binary used when `--scrape-output-dir` is set. |
+| `--namespace-prefix` | Auto (`kueue-optimizer-mk`) | Host namespace prefix (`<prefix>-mgr`, `<prefix>-worker-01`, ...) when replaying a multi-cluster MultiKueue scenario directory (`management/infra.json` + worker subdirectories). |
+| `--base-port` | `16450` | Starting localhost API-server port when deploying a multi-cluster MultiKueue federation (`<base-port>` for management, `<base-port> + i` for workers). |
+| `--worker-lost-timeout` | Scenario `Configuration` (else Kueue default) | Overrides `Configuration.multiKueue.workerLostTimeout` on the MultiKueue management chamber (scaled by `1 / --speedup`). |
+| `--multikueue-gc-interval` | Scenario `Configuration` (else Kueue default) | Overrides `Configuration.multiKueue.gcInterval` on the MultiKueue management chamber (scaled by `1 / --speedup`). |
+| `--metrics-json-out` | `""` | Writes the structured MultiKueue fleet & worker JSON metrics report when running a multi-cluster MultiKueue scenario. |
 | `--cleanup-workloads` | `False` | Deletes only scenario workloads/queues/namespaces inside `kwok-kube-apiserver` while keeping the chamber running. |
-| `--cleanup` | `False` | Tears down the host chamber namespace (verified strictly via `kueue-optimizer.gke.io/chamber=true`) and local kubeconfig. |
+| `--cleanup` | `False` | Tears down the host chamber namespace (verified strictly via `kueue-optimizer.gke.io/chamber=true`) and local kubeconfig (or all `management + workers` chambers for a MultiKueue scenario directory). |
 
 ### Common Commands
 
@@ -112,7 +117,11 @@ python3 deploy/scripts/testrunner.py testscenarios/demo --speedup 100
 # 3. Run a large trace at the 10-minute 100%-saturation setting from the scenario README and keep the chamber alive after:
 python3 deploy/scripts/testrunner.py testscenarios/demo --speedup 60 --duration 10m --no-cleanup
 
-# 4. Re-run just the standalone Prometheus & saturation report against a running chamber:
+# 4. Run a multi-cluster MultiKueue scenario directory (auto-detected when management/infra.json + workers exist):
+python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline \
+  --namespace-prefix mk01 --base-port 16450
+
+# 5. Re-run just the standalone Prometheus & saturation report against a running chamber:
 python3 deploy/scripts/kueue_metrics_report.py \
   --namespace kueue-optimizer-chamber-01 \
   --kubeconfig ./kwok-kueue-optimizer-chamber-01.kubeconfig \

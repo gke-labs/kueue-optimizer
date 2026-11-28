@@ -35,6 +35,12 @@ DEFAULT_WAIT_FOR_PODS_READY_MIN_WALL_SEC = 2.0
 DEFAULT_WAIT_FOR_PODS_READY_MAX_DURATION_FRACTION = 0.5
 DEFAULT_AFS_SAMPLING_INTERVAL_SEC = 300.0
 DEFAULT_AFS_MIN_SAMPLING_WALL_SEC = 0.5
+DEFAULT_MULTIKUEUE_WORKER_LOST_TIMEOUT_SEC = 300.0  # 5m default in Kueue
+DEFAULT_MULTIKUEUE_GC_INTERVAL_SEC = 60.0
+DEFAULT_MULTIKUEUE_MIN_WORKER_LOST_WALL_SEC = 1.0
+DEFAULT_MULTIKUEUE_MIN_GC_INTERVAL_WALL_SEC = 1.0
+DEFAULT_MULTIKUEUE_ORIGIN = "multikueue"
+DEFAULT_MULTIKUEUE_DISPATCHER_NAME = "kueue.x-k8s.io/multikueue-dispatcher-all-at-once"
 
 VALID_FAIR_SHARING_STRATEGY_SETS: tuple[tuple[str, ...], ...] = (
     ("LessThanOrEqualToFinalShare",),
@@ -932,6 +938,119 @@ def resolve_admission_fair_sharing_config(
 
 
 @dataclass
+class MultiKueueConfigSettings:
+    """Resolved Kueue `multiKueue` Configuration section adjusted for --speedup."""
+
+    configured: bool = False
+    origin: str | None = None
+    raw_gc_interval_sec: float | None = None
+    effective_gc_interval_sec: float | None = None
+    raw_worker_lost_timeout_sec: float | None = None
+    effective_worker_lost_timeout_sec: float | None = None
+    dispatcher_name: str | None = None
+    external_frameworks: list[dict[str, Any]] | None = None
+
+    def summary_str(self) -> str:
+        if not self.configured:
+            return "default"
+        parts: list[str] = []
+        if self.effective_worker_lost_timeout_sec is not None:
+            parts.append(
+                f"workerLostTimeout={format_go_duration_seconds(self.effective_worker_lost_timeout_sec)}"
+                + (
+                    f" (raw {format_go_duration_seconds(self.raw_worker_lost_timeout_sec)})"
+                    if self.raw_worker_lost_timeout_sec is not None
+                    else ""
+                )
+            )
+        if self.effective_gc_interval_sec is not None:
+            parts.append(
+                f"gcInterval={format_go_duration_seconds(self.effective_gc_interval_sec)}"
+                + (
+                    f" (raw {format_go_duration_seconds(self.raw_gc_interval_sec)})"
+                    if self.raw_gc_interval_sec is not None
+                    else ""
+                )
+            )
+        if self.origin:
+            parts.append(f"origin={self.origin}")
+        if self.dispatcher_name:
+            parts.append(f"dispatcher={self.dispatcher_name}")
+        return ", ".join(parts) if parts else "default"
+
+
+def resolve_multikueue_config(
+    *,
+    scenario_multikueue: dict[str, Any] | None = None,
+    raw_worker_lost_timeout: str | float | None = None,
+    raw_gc_interval: str | float | None = None,
+    origin: str | None = None,
+    dispatcher_name: str | None = None,
+    speedup: float = 1.0,
+    min_worker_lost_wall_sec: float = DEFAULT_MULTIKUEUE_MIN_WORKER_LOST_WALL_SEC,
+    min_gc_interval_wall_sec: float = DEFAULT_MULTIKUEUE_MIN_GC_INTERVAL_WALL_SEC,
+) -> MultiKueueConfigSettings:
+    """Resolve `Configuration.multiKueue` with --speedup scaling for timeouts/intervals."""
+    base_mk = scenario_multikueue or {}
+    has_any = any(
+        x is not None
+        for x in (raw_worker_lost_timeout, raw_gc_interval, origin, dispatcher_name)
+    ) or bool(base_mk)
+    if not has_any:
+        return MultiKueueConfigSettings(configured=False)
+
+    eff_speedup = max(1e-6, float(speedup))
+
+    def _parse_dur_field(val: Any, field_name: str) -> float | None:
+        if val is None:
+            return None
+        if isinstance(val, (int, float)):
+            fval = float(val)
+        else:
+            parsed = parse_duration_seconds(str(val))
+            if parsed is None:
+                raise ValueError(f"Invalid multiKueue.{field_name}: {val!r}")
+            fval = parsed
+        if fval < 0:
+            raise ValueError(f"multiKueue.{field_name} must be >= 0, got {val!r}")
+        return fval
+
+    wlt_src = raw_worker_lost_timeout if raw_worker_lost_timeout is not None else base_mk.get("workerLostTimeout")
+    raw_wlt = _parse_dur_field(wlt_src, "workerLostTimeout")
+    eff_wlt = None if raw_wlt is None else max(float(min_worker_lost_wall_sec), raw_wlt / eff_speedup)
+
+    gc_src = raw_gc_interval if raw_gc_interval is not None else base_mk.get("gcInterval")
+    raw_gc = _parse_dur_field(gc_src, "gcInterval")
+    if raw_gc is None:
+        eff_gc = None
+    elif raw_gc == 0.0:
+        eff_gc = 0.0
+    else:
+        eff_gc = max(float(min_gc_interval_wall_sec), raw_gc / eff_speedup)
+
+    eff_origin = origin if origin is not None else (str(base_mk["origin"]).strip() if base_mk.get("origin") else None)
+    eff_disp = (
+        dispatcher_name
+        if dispatcher_name is not None
+        else (str(base_mk["dispatcherName"]).strip() if base_mk.get("dispatcherName") else None)
+    )
+    ext_fws = base_mk.get("externalFrameworks")
+    if ext_fws is not None and not isinstance(ext_fws, list):
+        raise ValueError("multiKueue.externalFrameworks must be a list of objects")
+
+    return MultiKueueConfigSettings(
+        configured=True,
+        origin=eff_origin,
+        raw_gc_interval_sec=raw_gc,
+        effective_gc_interval_sec=eff_gc,
+        raw_worker_lost_timeout_sec=raw_wlt,
+        effective_worker_lost_timeout_sec=eff_wlt,
+        dispatcher_name=eff_disp,
+        external_frameworks=[dict(x) for x in ext_fws if isinstance(x, dict)] if ext_fws else None,
+    )
+
+
+@dataclass
 class KueueScenarioConfiguration:
     """Validated Kueue `Configuration` statement extracted from a test scenario (`infra.json` or `kueue-config.json`)."""
 
@@ -939,6 +1058,7 @@ class KueueScenarioConfiguration:
     fair_sharing_strategies: tuple[str, ...] = DEFAULT_FAIR_SHARING_PREEMPTION_STRATEGIES
     afs_raw: dict[str, Any] | None = None
     wfpr_raw: dict[str, Any] | None = None
+    multikueue_raw: dict[str, Any] | None = None
     feature_gates: dict[str, bool] = field(default_factory=dict)
     raw_feature_gates: dict[str, bool] = field(default_factory=dict)
     feature_gate_warnings: tuple[str, ...] = ()
@@ -1052,11 +1172,18 @@ def parse_kueue_configuration_payload(
     if mjwqn_raw is not None and not isinstance(mjwqn_raw, bool):
         raise ValueError(f"{source_desc}: manageJobsWithoutQueueName must be a boolean")
 
+    mk_raw = doc.get("multiKueue")
+    if mk_raw is not None:
+        if not isinstance(mk_raw, dict):
+            raise ValueError(f"{source_desc}: multiKueue must be a mapping or null")
+        resolve_multikueue_config(scenario_multikueue=mk_raw, speedup=1.0)
+
     return KueueScenarioConfiguration(
         fair_sharing_enabled=fs_enabled,
         fair_sharing_strategies=fs_strategies,
         afs_raw=dict(afs_raw) if isinstance(afs_raw, dict) and afs_raw else None,
         wfpr_raw=wfpr_clean,
+        multikueue_raw=dict(mk_raw) if isinstance(mk_raw, dict) and mk_raw else None,
         feature_gates=fg_sanitized,
         raw_feature_gates=raw_fg_copy,
         feature_gate_warnings=tuple(fg_warnings),
@@ -1573,6 +1700,39 @@ def patch_kueue_wait_for_pods_ready_config(
             if wfpr_cfg.effective_backoff_max_sec is not None:
                 lines.append(f"    backoffMaxSeconds: {int(wfpr_cfg.effective_backoff_max_sec)}")
         cfg_text = _insert_top_level_kueue_config_block(cfg_text, lines)
+    cfg_yaml.write_text(cfg_text, encoding="utf-8")
+
+
+def patch_kueue_multikueue_config(
+    base_dst: Path,
+    mk_cfg: MultiKueueConfigSettings | None,
+) -> None:
+    """Configure or remove `multiKueue` block in controller_manager_config.yaml."""
+    cfg_yaml = base_dst / "config" / "controller_manager_config.yaml"
+    if not cfg_yaml.exists():
+        return
+    cfg_text = cfg_yaml.read_text(encoding="utf-8")
+    cfg_text = re.sub(
+        r"^multiKueue:[ \t]*(?:#[^\n]*)?\n(?:[ \t]+[^\n]*\n|-+[ \t]*[^\n]*\n)*",
+        "",
+        cfg_text,
+        flags=re.MULTILINE,
+    )
+    if mk_cfg is not None and mk_cfg.configured:
+        mk_block: dict[str, Any] = {}
+        if mk_cfg.effective_gc_interval_sec is not None:
+            mk_block["gcInterval"] = format_go_duration_seconds(mk_cfg.effective_gc_interval_sec)
+        if mk_cfg.origin:
+            mk_block["origin"] = mk_cfg.origin
+        if mk_cfg.effective_worker_lost_timeout_sec is not None:
+            mk_block["workerLostTimeout"] = format_go_duration_seconds(mk_cfg.effective_worker_lost_timeout_sec)
+        if mk_cfg.dispatcher_name:
+            mk_block["dispatcherName"] = mk_cfg.dispatcher_name
+        if mk_cfg.external_frameworks:
+            mk_block["externalFrameworks"] = mk_cfg.external_frameworks
+        if mk_block:
+            mk_yaml = to_clean_yaml({"multiKueue": mk_block})
+            cfg_text = _insert_top_level_kueue_config_block(cfg_text, mk_yaml.splitlines())
     cfg_yaml.write_text(cfg_text, encoding="utf-8")
 
 

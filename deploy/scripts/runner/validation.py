@@ -317,6 +317,8 @@ def _prepare_kueue_or_ns_doc(
     override_namespace: str | None = None,
     override_queueing_strategy: str | None = None,
     override_cq_fair_sharing_preemption: bool = False,
+    *,
+    preserve_multikueue: bool = False,
 ) -> dict[str, Any]:
     doc = json.loads(json.dumps(obj))
     doc.pop("status", None)
@@ -329,20 +331,21 @@ def _prepare_kueue_or_ns_doc(
         doc.pop("spec", None)
     elif kind == "ClusterQueue":
         cq_spec = doc.setdefault("spec", {})
-        stripped_checks: list[str] = []
-        raw_ac = cq_spec.pop("admissionChecks", None)
-        if isinstance(raw_ac, list):
-            stripped_checks.extend(str(x) for x in raw_ac if x)
-        for acs_key in ("admissionChecksStrategy", "admissionCheckStrategy"):
-            raw_acs = cq_spec.pop(acs_key, None)
-            if isinstance(raw_acs, dict):
-                for entry in raw_acs.get("admissionChecks") or []:
-                    if isinstance(entry, dict) and entry.get("name"):
-                        stripped_checks.append(str(entry["name"]))
-        if stripped_checks:
-            ann = dict(meta.get("annotations") or {})
-            ann["kueue-optimizer.gke.io/stripped-admission-checks"] = ",".join(sorted(set(stripped_checks)))
-            meta["annotations"] = ann
+        if not preserve_multikueue:
+            stripped_checks: list[str] = []
+            raw_ac = cq_spec.pop("admissionChecks", None)
+            if isinstance(raw_ac, list):
+                stripped_checks.extend(str(x) for x in raw_ac if x)
+            for acs_key in ("admissionChecksStrategy", "admissionCheckStrategy"):
+                raw_acs = cq_spec.pop(acs_key, None)
+                if isinstance(raw_acs, dict):
+                    for entry in raw_acs.get("admissionChecks") or []:
+                        if isinstance(entry, dict) and entry.get("name"):
+                            stripped_checks.append(str(entry["name"]))
+            if stripped_checks:
+                ann = dict(meta.get("annotations") or {})
+                ann["kueue-optimizer.gke.io/stripped-admission-checks"] = ",".join(sorted(set(stripped_checks)))
+                meta["annotations"] = ann
         if override_queueing_strategy:
             cq_spec["queueingStrategy"] = override_queueing_strategy
         if override_cq_fair_sharing_preemption:
@@ -624,6 +627,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
     scale_by_waves: bool = False,
     min_pod_duration_sec: float = 0.05,
     translate_unsupported_crds: bool = True,
+    preserve_multikueue: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Prepare a workflow object for submission and inject pod execution duration into all pod templates.
 
@@ -687,7 +691,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         ann = meta["annotations"]
 
     spec = obj.setdefault("spec", {})
-    if str(spec.get("managedBy") or "") == "kueue.x-k8s.io/multikueue":
+    if not preserve_multikueue and str(spec.get("managedBy") or "") == "kueue.x-k8s.io/multikueue":
         spec.pop("managedBy", None)
         ann["kueue-optimizer.gke.io/stripped-managed-by"] = "kueue.x-k8s.io/multikueue"
 

@@ -78,12 +78,14 @@ class PrometheusClient:
         if self.prometheus_url and self._is_url_ready(self.prometheus_url):
             return
 
-        # Check common local port-forward ports before spawning a new subprocess
-        for default_port in (19090, 9090):
-            candidate = f"http://127.0.0.1:{default_port}"
-            if candidate != self.prometheus_url and self._is_url_ready(candidate, timeout=0.5):
-                self.prometheus_url = candidate
-                return
+        # Only probe common default local port-forward ports when no explicit URL was provided,
+        # so concurrent multi-chamber runs never hijack another chamber's Prometheus port.
+        if not self.prometheus_url:
+            for default_port in (19090, 9090):
+                candidate = f"http://127.0.0.1:{default_port}"
+                if self._is_url_ready(candidate, timeout=0.5):
+                    self.prometheus_url = candidate
+                    return
 
         # Automatically start a local port-forward to svc/prometheus so queries
         # execute directly over HTTP in milliseconds without spawning per-metric

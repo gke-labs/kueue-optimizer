@@ -143,4 +143,4 @@ Run up to `7` isolated chambers concurrently on distinct `--namespace` and `--po
 
 ## 5. Multi-Cluster / MultiKueue Evaluations Across Chambers
 
-When testing **MultiKueue** scheduling across `1` management chamber and `N` worker chambers (via `deploy/scripts/multikueue_demo.py` and `deploy/scripts/multikueue_metrics_report.py`), follow [`skills/multikueue-chambers/SKILL.md`](../multikueue-chambers/SKILL.md) for cross-chamber `external-kubeconfig` wiring, per-chamber port offsets, and fleet-wide worker metric aggregation.
+When testing **MultiKueue** scheduling across `1` management chamber and `N` worker chambers — either via `deploy/scripts/testrunner.py` (which auto-detects multi-cluster scenario directories containing `management/infra.json` and worker subdirectories such as `testscenarios/self-test-multikueue/`) or via `deploy/scripts/multikueue_demo.py` and `deploy/scripts/multikueue_metrics_report.py` — follow [`skills/multikueue-chambers/SKILL.md`](../multikueue-chambers/SKILL.md) for cross-chamber `external-kubeconfig` wiring, per-chamber port offsets, synchronized `t0` bootstrapping, and fleet-wide worker metric aggregation.

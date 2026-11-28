@@ -153,8 +153,9 @@ def _fetch_single_chamber_payload(
     start_hist_by_name: dict[str, list[dict[str, Any]]] = {}
 
     if include_prometheus and (target.prometheus_url or target.chamber_namespace):
-        client = PrometheusClient(target.prometheus_url, target.chamber_namespace)
+        client: PrometheusClient | None = None
         try:
+            client = PrometheusClient(target.prometheus_url, target.chamber_namespace)
             range_by_name = _index_series_by_name(
                 client.query_range(PROM_RANGE_EXPR, baseline_time, query_end, step=step)
             )
@@ -170,8 +171,11 @@ def _fetch_single_chamber_payload(
             )
             end_hist_by_name = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, query_end))
             start_hist_by_name = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, baseline_time))
+        except Exception:
+            pass
         finally:
-            client.close()
+            if client is not None:
+                client.close()
 
     snapshot = load_or_fetch_cluster_snapshot(
         target.snapshot_json_path,
@@ -238,7 +242,9 @@ def collect_multikueue_metrics(
     workers_map: dict[str, ChamberMetricsPayload] = {}
     for wt in worker_targets:
         payload = results[wt.cluster_name]
-        if wt.cluster_name in pre_snaps and pre_snaps[wt.cluster_name] is not None:
+        if payload.snapshot is None and wt.cluster_name in pre_snaps and pre_snaps[wt.cluster_name] is not None:
+            payload.snapshot = pre_snaps[wt.cluster_name]
+        elif wt.cluster_name in pre_snaps and pre_snaps[wt.cluster_name] is not None and not payload.snapshot.get("nodes"):
             payload.snapshot = pre_snaps[wt.cluster_name]
         workers_map[wt.cluster_name] = payload
 
@@ -771,6 +777,24 @@ def aggregate_fleet_saturation(
     }
 
 
+def aggregate_manager_quota_and_evictions(
+    bundle: MultiKueueMetricsBundle,
+) -> tuple[list[list[str]], list[list[str]], list[list[str]]]:
+    """Compute management cluster quota utilization and eviction/reclaim/preemption summaries."""
+    if bundle.manager is None:
+        return [], [], []
+    mgr_quota = report_aggregated_quota_utilization(
+        bundle.manager.range_by_name,
+        bundle.start_epoch,
+        end=bundle.end_epoch,
+    )
+    mgr_ev_sum, mgr_ev_brk = report_aggregated_evictions_and_reclaims(
+        bundle.manager.range_by_name,
+        bundle.start_epoch,
+    )
+    return mgr_quota, mgr_ev_sum, mgr_ev_brk
+
+
 def compute_multikueue_report(
     bundle: MultiKueueMetricsBundle,
     *,
@@ -785,6 +809,7 @@ def compute_multikueue_report(
     quota_rows = aggregate_worker_quota_utilization(bundle)
     latencies = aggregate_worker_and_manager_latencies(bundle)
     evict_summary, evict_breakdown, per_worker_evict = aggregate_worker_evictions_and_reclaims(bundle)
+    mgr_quota_rows, mgr_evict_summary, mgr_evict_breakdown = aggregate_manager_quota_and_evictions(bundle)
     saturation = aggregate_fleet_saturation(bundle)
 
     return {
@@ -805,10 +830,13 @@ def compute_multikueue_report(
         "dispatchRows": dispatch_rows,
         "dispatchSummary": dispatch_summary,
         "quotaRows": quota_rows,
+        "managerQuotaRows": mgr_quota_rows,
         "latencies": latencies,
         "evictionsSummary": evict_summary,
         "evictionsBreakdown": evict_breakdown,
         "perWorkerEvictions": per_worker_evict,
+        "managerEvictionsSummary": mgr_evict_summary,
+        "managerEvictionsBreakdown": mgr_evict_breakdown,
         "saturation": saturation,
     }
 
@@ -946,6 +974,19 @@ def print_multikueue_report(report: dict[str, Any]) -> None:
             ["BREAKDOWN TYPE", "LABELS", "COUNT"],
             report["evictionsBreakdown"],
         )
+    if report.get("managerEvictionsSummary"):
+        print("")
+        print("  -- 4b. Management Cluster Evictions, Reclaims & Preemptions --")
+        print_table(
+            ["CATEGORY", "METRIC", "TOTAL", "DETAILS"],
+            report["managerEvictionsSummary"],
+        )
+        if report.get("managerEvictionsBreakdown"):
+            print("")
+            print_table(
+                ["BREAKDOWN TYPE", "LABELS", "COUNT"],
+                report["managerEvictionsBreakdown"],
+            )
 
     print("")
     print("=== 5. Fleet & Per-Worker Effective Uninterrupted Physical Saturation ===")

@@ -141,6 +141,9 @@ class WorkloadExecutionInfo:
     owner_name: str
     local_queue_name: str = ""
     cluster_queue_name: str = ""
+    assigned_cluster_name: str = ""
+    multi_kueue_origin: str = ""
+    prebuilt_workload_name: str = ""
     priority_class_name: str = ""
     priority: int | None = None
     pod_set_assignments: list[dict[str, Any]] = field(default_factory=list)
@@ -428,6 +431,15 @@ def index_execution_times(
             info.local_queue_name = lq_name
         if cq_name and not info.cluster_queue_name:
             info.cluster_queue_name = cq_name
+        assigned_cluster = str(pl.get("assignedClusterName") or "")
+        if assigned_cluster and not info.assigned_cluster_name:
+            info.assigned_cluster_name = assigned_cluster
+        mk_origin = str(pl.get("multiKueueOrigin") or "")
+        if mk_origin and not info.multi_kueue_origin:
+            info.multi_kueue_origin = mk_origin
+        prebuilt_wl = str(pl.get("prebuiltWorkloadName") or "")
+        if prebuilt_wl and not info.prebuilt_workload_name:
+            info.prebuilt_workload_name = prebuilt_wl
         pc_name = str(pl.get("priorityClassName") or "")
         if pc_name and not info.priority_class_name:
             info.priority_class_name = pc_name

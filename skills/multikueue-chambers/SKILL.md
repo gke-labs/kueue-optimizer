@@ -164,6 +164,22 @@ When capturing traces from a live MultiKueue federation (`scraper/`), pass `--cl
 ./scraper/cluster-scraper --kubeconfig kwok-kueue-optimizer-mk-worker-01.kubeconfig --cluster-name worker-01 --output-dir ./traces/worker-01
 ```
 
+### Replaying Multi-Cluster Scenarios with `testrunner.py` (`testscenarios/self-test-multikueue/`)
+
+Pass any multi-cluster scenario directory (containing `management/infra.json` plus `2`–`4` worker subdirectories such as `testscenarios/self-test-multikueue/mk01-...`) directly to `deploy/scripts/testrunner.py`. It automatically detects MultiKueue layout, deploys `1 + N` isolated `kueue-optimizer` chambers, bootstraps `t0` paired workloads/pods across management and workers, replays timed arrivals/outages/node failures, optionally captures synchronized scrapes (`--scrape-output-dir` / `--scrape-hash-names`), and reports fleet + per-worker metrics (`--metrics-json-out`).
+
+```bash
+python3 deploy/scripts/testrunner.py \
+  testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures \
+  --namespace-prefix mk30 --base-port 16740 --speedup 2 \
+  --worker-lost-timeout 36s --multikueue-gc-interval 8s \
+  --scrape-output-dir /tmp/mk30-scrape --scrape-hash-names \
+  --metrics-json-out /tmp/mk30-report.json
+
+# Verify the 30-scenario MultiKueue self-test suite is in sync:
+make self-tests-multikueue-check
+```
+
 ---
 
 ## 4. Host Resource Sizing, Cleanup & Troubleshooting

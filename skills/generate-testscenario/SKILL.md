@@ -118,9 +118,13 @@ python3 deploy/scripts/generate_scenario_readme.py testscenarios/<scenario-slug>
 # 2. Verify full bundle parsing, execution-time indexing (100% hit rate), and resource totals offline:
 python3 deploy/scripts/testrunner.py testscenarios/<scenario-slug> --dry-run
 
-# 3. If modifying the 95-scenario self-test suite (testscenarios/self-tests/), regenerate and verify zero drift:
+# 3. If modifying the 95-scenario self-test suite (testscenarios/self-tests/) or 30-scenario MultiKueue suite (testscenarios/self-test-multikueue/), regenerate and verify zero drift:
 make self-tests
 make self-tests-check
+make self-tests-multikueue
+make self-tests-multikueue-check
+
+# Note: MultiKueue multi-cluster scenarios place 3-file JSONL bundles under <scenario>/management/ and <scenario>/worker-XX/ (each with its own generated README.md).
 
 # 4. Verify zero hardcoded machine- or user-specific absolute paths in tracked/new files:
 git grep -nE "/(usr/local|home)/" -- testscenarios/ skills/ AGENTS.md || true
