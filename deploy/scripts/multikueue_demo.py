@@ -638,6 +638,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.skip_chamber_deploy and args.fair_sharing is not None:
         parser.error("--fair-sharing / --no-fair-sharing cannot be combined with --skip-chamber-deploy.")
 
+    if args.setup_only and args.cleanup_after:
+        parser.error("--setup-only leaves the federation running and cannot be combined with --cleanup-after.")
+
     if args.cleanup_after:
         args.no_cleanup = False
         args.watch = True
@@ -750,16 +753,16 @@ def main(argv: list[str] | None = None) -> int:
                     m_st = st_snap.manager_status
                     m_adm = m_st.cq_admitted_by_name.get(topology.cluster_queue_name, m_st.workloads_admitted)
                     m_pend = m_st.cq_pending_by_name.get(topology.cluster_queue_name, m_st.workloads_pending)
-                    worker_parts = [
-                        (
+                    worker_parts = []
+                    for w in topology.workers:
+                        w_st = st_snap.worker_statuses.get(w.cluster_name)
+                        pods_part = f"{w_st.pods_running}r/{w_st.pods_pending}p" if w_st else "unreachable"
+                        worker_parts.append(
                             f"{w.cluster_name}:"
                             f"disp={st_snap.dispatched_by_worker.get(w.cluster_name, 0)}/"
                             f"fin={st_snap.finished_by_worker.get(w.cluster_name, 0)},"
-                            f"pods={st_snap.worker_statuses[w.cluster_name].pods_running}r/"
-                            f"{st_snap.worker_statuses[w.cluster_name].pods_pending}p"
+                            f"pods={pods_part}"
                         )
-                        for w in topology.workers
-                    ]
                     print(
                         f"  [MultiKueue] Mgr JobSets Done: "
                         f"{m_st.jobsets_completed + m_st.jobsets_failed:2d}/{len(jobset_docs):2d} "
@@ -820,9 +823,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     print("")
     print("To clean up all federation chambers when done:")
+    # Name every chamber explicitly so the command also works when custom namespaces were used.
     print(
-        f"  python3 deploy/scripts/multikueue_demo.py --cleanup "
-        f"--namespace-prefix {args.namespace_prefix} --workers {args.workers}"
+        f"  python3 deploy/scripts/multikueue_demo.py --cleanup --workers {topology.worker_count} "
+        f"--manager-namespace {topology.manager_namespace} "
+        f"--worker-namespaces {','.join(w.chamber_namespace for w in topology.workers)}"
     )
     return 1 if failed_jobsets > 0 else report_exit_code
 

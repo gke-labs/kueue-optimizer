@@ -14,9 +14,10 @@
 
 ## Expected Metrics & Invariants
 
-- `Management & Worker Evictions`: `1` `PodsReadyTimeout` on `worker-01` (`recoveryTimeout`) and `1` `PodsReadyTimeout` on Management (`timeout` + deactivation).
-- `Completions`: `init-w1-taint-victim` + `js-healthy-after` complete cleanly on `worker-02`.
+- `Management & Worker Evictions`: `1` `PodsReadyTimeout` on `worker-01` (`recoveryTimeout`), `1` `AdmissionCheck` eviction on Management (failover of `init-w1-taint-victim`), and exactly `1` `Deactivated` eviction on Management (`js-stuck-never-ready`).
+- `Completions`: `init-w1-taint-victim` completes on `worker-02` and `js-healthy-after` completes on either worker (`2` worker completions).
 
 ## Failure Signals (Must Not Happen)
 
 - `js-stuck-never-ready` looping forever or permanently blocking `js-healthy-after`.
+- `init-w1-taint-victim` being re-dispatched to degraded `worker-01` or deactivated (`Deactivated` evictions on Management `> 1`).

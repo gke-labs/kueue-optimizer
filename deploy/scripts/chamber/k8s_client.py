@@ -393,6 +393,14 @@ class ChamberK8sClientMixin:
             )
         return status, data
 
+    def list_items(self, path: str) -> list[dict[str, Any]] | None:
+        """GET a Kubernetes list endpoint and return its `items`, or None when the request did not succeed."""
+        st_code, raw = self.api_request("GET", path)
+        if st_code != 200 or not raw:
+            return None
+        items = json.loads(raw.decode("utf-8")).get("items")
+        return items if isinstance(items, list) else []
+
     def _get_executor(self) -> ThreadPoolExecutor:
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=24)

@@ -58,8 +58,22 @@ def compute_effective_step(
 class PrometheusClient:
     """Queries Prometheus via local HTTP port-forward (auto-started if needed) or kubectl proxy."""
 
-    def __init__(self, prometheus_url: str | None, namespace: str, service: str = "prometheus", port: int = 9090):
+    def __init__(
+        self,
+        prometheus_url: str | None,
+        namespace: str,
+        service: str = "prometheus",
+        port: int = 9090,
+        *,
+        probe_default_ports: bool = True,
+    ):
+        """Connect to `prometheus_url`, or find/start a port-forward to `svc/<service>` in `namespace`.
+
+        `probe_default_ports=False` skips reusing whatever answers on localhost:19090/9090, which callers
+        querying several chambers need so every chamber is read from its own Prometheus.
+        """
         self.prometheus_url = prometheus_url.rstrip("/") if prometheus_url else None
+        self.probe_default_ports = probe_default_ports
         self.namespace = namespace
         self.service = service
         self.port = port
@@ -80,7 +94,7 @@ class PrometheusClient:
 
         # Only probe common default local port-forward ports when no explicit URL was provided,
         # so concurrent multi-chamber runs never hijack another chamber's Prometheus port.
-        if not self.prometheus_url:
+        if not self.prometheus_url and self.probe_default_ports:
             for default_port in (19090, 9090):
                 candidate = f"http://127.0.0.1:{default_port}"
                 if self._is_url_ready(candidate, timeout=0.5):

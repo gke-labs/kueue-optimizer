@@ -17,11 +17,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -51,16 +55,25 @@ from runner.multikueue_loader import (  # noqa: E402
     is_multikueue_scenario_dir,
     load_multikueue_scenario_bundle,
 )
-from runner.multikueue_replay import (  # noqa: E402
-    _build_psas_from_workload_spec,
+from runner import multikueue_replay  # noqa: E402
+from runner.controller_config import resolve_chamber_controller_config  # noqa: E402
+from runner.multikueue_bootstrap import (  # noqa: E402
+    FederationT0State,
+    _build_mgr_t0_parent,
+    _build_pod_set_assignments,
     _gate_worker_pod_complete_stage,
     _normalize_kueue_pod_gates,
-    _pin_parent_manifest_node_affinity,
-    _pin_parent_manifest_node_selector,
-    _release_t0_pod_completion_hold,
-    _setup_and_activate_federation,
+    _pin_parent_manifest_to_hosts,
+    _pod_belongs_to_parent,
     _sync_pod_service_account_mounts,
+    _t0_placement_hosts,
+    release_t0_pod_completion_hold,
+    setup_and_activate_federation,
 )
+from runner.multikueue_loader import MANAGEMENT_CLUSTER_KEY, plan_multikueue_chambers  # noqa: E402
+from runner.multikueue_replay import VANISHED_WORKLOAD_GRACE_SEC, _ClusterProgress  # noqa: E402
+from runner.replay import plan_creation_batch  # noqa: E402
+from runner.scraper_proc import HASH_SALT_ENV, shared_hash_salt_env, wait_for_scraper_t0_barrier  # noqa: E402
 import testrunner  # noqa: E402
 
 
@@ -120,7 +133,8 @@ class MultiKueueConfigUnitTests(unittest.TestCase):
 
 
 class MultiKueueLoaderAndMetricsUnitTests(unittest.TestCase):
-    def _write_minimal_mk_dir(self, root: Path) -> None:
+    @staticmethod
+    def _write_minimal_mk_dir(root: Path) -> None:
         mgr = root / "management"
         w1 = root / "worker-01"
         w2 = root / "worker-02"
@@ -327,9 +341,37 @@ class MultiKueueLoaderAndMetricsUnitTests(unittest.TestCase):
             self.assertEqual(mk_b.topology.workers[0].apiserver_port, 16551)
             self.assertEqual(mk_b.topology.workers[1].apiserver_port, 16552)
 
-            # Verify --dry-run succeeds cleanly without contacting a cluster.
-            rc = testrunner.main(["--dry-run", "--namespace-prefix", "utmk", "--base-port", "16550", str(root)])
+            # Verify --dry-run succeeds cleanly without contacting a cluster; `--dry-run-limit 0` prints
+            # every management object, as documented for single-chamber dry runs.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = testrunner.main(
+                    ["--dry-run", "--dry-run-limit", "0", "--namespace-prefix", "utmk", "--base-port", "16550", str(root)]
+                )
             self.assertEqual(rc, 0)
+            self.assertIn("showing 9 of 9", out.getvalue())
+            self.assertIn("kind: MultiKueueCluster", out.getvalue())
+
+    def test_cleanup_dry_run_on_multikueue_scenario_dir_resolves_namespace_prefix(self) -> None:
+        """`--cleanup --dry-run` on a MultiKueue directory must not crash and must report the chamber prefix."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_minimal_mk_dir(root)
+            for extra_args, expected_prefix in (
+                ([], "kueue-optimizer-mk"),
+                (["--namespace-prefix", "utmk"], "utmk"),
+                (["--namespace", "legacy-ns"], "legacy-ns"),
+            ):
+                with self.subTest(extra_args=extra_args):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = testrunner.main(["--cleanup", "--dry-run", *extra_args, str(root)])
+                    self.assertEqual(rc, 0)
+                    self.assertIn(
+                        f"MultiKueue chambers prefixed '{expected_prefix}-*': {expected_prefix}-mgr, "
+                        f"{expected_prefix}-worker-01, {expected_prefix}-worker-02.",
+                        buf.getvalue(),
+                    )
 
     def test_prometheus_client_explicit_url_does_not_probe_default_ports(self) -> None:
         from unittest.mock import MagicMock, patch
@@ -351,6 +393,13 @@ class MultiKueueLoaderAndMetricsUnitTests(unittest.TestCase):
             self.assertEqual(cli.prometheus_url, "http://127.0.0.1:59999")
             self.assertNotIn("http://127.0.0.1:19090", probed)
             self.assertNotIn("http://127.0.0.1:9090", probed)
+            cli.close()
+
+            # Multi-chamber collectors pass no URL but must still never bind to a shared default port.
+            probed.clear()
+            cli = PrometheusClient(prometheus_url=None, namespace="ns-test", probe_default_ports=False)
+            self.assertEqual(probed, [])
+            self.assertIsNone(cli.prometheus_url)
             cli.close()
 
     def test_offline_worker_snapshot_fallback_and_manager_evictions(self) -> None:
@@ -379,6 +428,11 @@ class MultiKueueLoaderAndMetricsUnitTests(unittest.TestCase):
             )
         self.assertIsNotNone(bundle.workers["worker-01"].snapshot)
         self.assertEqual(len(bundle.workers["worker-01"].snapshot["nodes"]), 1)
+        # The failure is recorded and surfaced in the report instead of being swallowed.
+        self.assertIn("offline", bundle.workers["worker-01"].prometheus_error)
+        warnings = compute_multikueue_report(bundle)["metadata"]["collectionWarnings"]
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any("'worker-01'" in w and "offline" in w for w in warnings))
 
         # Synthetic manager eviction counter appears in managerEvictionsSummary.
         mgr_payload = ChamberMetricsPayload(
@@ -421,19 +475,20 @@ class MultiKueueLoaderAndMetricsUnitTests(unittest.TestCase):
                 )
                 self.assertGreaterEqual(len(mk_b.worker_order), 2)
                 self.assertLessEqual(len(mk_b.worker_order), 4)
-                rc = testrunner.main(
-                    [
-                        "--dry-run",
-                        "--dry-run-limit",
-                        "0",
-                        "--namespace-prefix",
-                        f"drymk{idx + 1:02d}",
-                        "--base-port",
-                        str(16450 + idx * 10),
-                        str(sc_dir),
-                    ]
-                )
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = testrunner.main(
+                        [
+                            "--dry-run",
+                            "--namespace-prefix",
+                            f"drymk{idx + 1:02d}",
+                            "--base-port",
+                            str(16450 + idx * 10),
+                            str(sc_dir),
+                        ]
+                    )
                 self.assertEqual(rc, 0)
+                self.assertIn(f"Worker Chambers ({len(mk_b.worker_order)})", out.getvalue())
 
 
 class MultiKueueRegressionUnitTests(unittest.TestCase):
@@ -484,7 +539,7 @@ class MultiKueueRegressionUnitTests(unittest.TestCase):
                 }
             ]
         }
-        psas, ta_by_ps = _build_psas_from_workload_spec(
+        psas, ta_by_ps = _build_pod_set_assignments(
             wl_spec=wl_spec_non_tas,
             cq_doc=cq_doc,
             bundle=bundle_non_tas,
@@ -525,7 +580,7 @@ class MultiKueueRegressionUnitTests(unittest.TestCase):
                 }
             ]
         }
-        psas_tas, ta_tas = _build_psas_from_workload_spec(
+        psas_tas, ta_tas = _build_pod_set_assignments(
             wl_spec=wl_spec_tas,
             cq_doc=cq_tas,
             bundle=bundle_tas,
@@ -544,9 +599,9 @@ class MultiKueueRegressionUnitTests(unittest.TestCase):
             "metadata": {"name": "js1"},
             "spec": {"replicatedJobs": [{"name": "w", "template": {"spec": {"template": {"spec": {"containers": []}}}}}]},
         }
-        _pin_parent_manifest_node_selector(pod_doc, "w01-node-00")
-        _pin_parent_manifest_node_selector(job_doc, "w01-node-01")
-        _pin_parent_manifest_node_selector(js_doc, "w01-node-02")
+        _pin_parent_manifest_to_hosts(pod_doc, ["w01-node-00"])
+        _pin_parent_manifest_to_hosts(job_doc, ["w01-node-01"])
+        _pin_parent_manifest_to_hosts(js_doc, ["w01-node-02"])
         self.assertEqual(pod_doc["spec"]["nodeSelector"]["kubernetes.io/hostname"], "w01-node-00")
         self.assertEqual(job_doc["spec"]["template"]["spec"]["nodeSelector"]["kubernetes.io/hostname"], "w01-node-01")
         self.assertEqual(
@@ -586,7 +641,7 @@ class MultiKueueRegressionUnitTests(unittest.TestCase):
                 ]
             },
         }
-        _pin_parent_manifest_node_affinity(js_multi, ["w01-node-03", "w01-node-02", "w01-node-02"])
+        _pin_parent_manifest_to_hosts(js_multi, ["w01-node-03", "w01-node-02", "w01-node-02"])
         terms = js_multi["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]["spec"]["affinity"][
             "nodeAffinity"
         ]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
@@ -655,12 +710,14 @@ class MultiKueueRegressionUnitTests(unittest.TestCase):
             ):
                 saved = _gate_worker_pod_complete_stage(w_mgr)
                 fed = MultiKueueFederation(manager=w_mgr, workers={"worker-01": w_mgr}, topology=mock.MagicMock())
-                with mock.patch("runner.multikueue_replay.time.sleep"):
-                    _release_t0_pod_completion_hold(
-                        fed,
-                        held_pods_by_worker={"worker-01": [("mk-workloads", "p0")]},
-                        saved_stages_by_worker={"worker-01": saved},
-                    )
+                state = FederationT0State(
+                    held_pods_by_worker={"worker-01": [("mk-workloads", "p0")]},
+                    saved_stages_by_worker={"worker-01": saved},
+                )
+                with mock.patch("runner.multikueue_bootstrap.time.sleep"):
+                    release_t0_pod_completion_hold(fed, state)
+                # The stages are restored exactly once: a later safety-net restore is a no-op.
+                self.assertEqual(state.saved_stages_by_worker, {})
             self.assertEqual(
                 call_seq,
                 [
@@ -702,23 +759,28 @@ class MultiKueueRegressionUnitTests(unittest.TestCase):
         wrk_c = {w: _make_fake_mgr(f"ordtest-{w}") for w in mk_b.worker_order}
         fed = MultiKueueFederation(manager=mgr_c, workers=wrk_c, topology=mk_b.topology)
         try:
-            def _fake_t0_mk(*_args: Any, **_kwargs: Any) -> tuple[dict[Any, Any], list[Any], dict[Any, Any]]:
+            def _fake_t0_mk(*_args: Any, **_kwargs: Any) -> tuple[set[Any], dict[Any, Any]]:
                 timeline.append("bootstrap_multikueue_t0")
-                return {}, [], {}
+                return {("mk-workloads", "wl-t0")}, {"worker-01": [("mk-workloads", "pod-t0")]}
 
+            boot = "runner.multikueue_bootstrap."
             with (
-                mock.patch("runner.multikueue_replay._clear_manager_multikueue_crs"),
+                mock.patch(boot + "_clear_manager_multikueue_crs"),
                 mock.patch(
-                    "runner.multikueue_replay._gate_worker_pod_complete_stage",
+                    boot + "_gate_worker_pod_complete_stage",
                     return_value={"kind": "Stage", "metadata": {"name": "pod-complete"}, "spec": {}},
                 ),
-                mock.patch("runner.multikueue_replay._bootstrap_worker_local_initial_state", return_value=("worker-01", [], [])),
-                mock.patch("runner.multikueue_replay._bootstrap_multikueue_initial_workloads", side_effect=_fake_t0_mk),
-                mock.patch("runner.multikueue_replay.extract_worker_external_kubeconfig", return_value="apiVersion: v1\nkind: Config\n"),
-                mock.patch("runner.multikueue_replay._wait_for_all_multikueue_resources_ready"),
-                mock.patch("runner.multikueue_replay.time.sleep"),
+                mock.patch(boot + "_bootstrap_worker_local_initial_state", return_value=([], [])),
+                mock.patch(boot + "_bootstrap_multikueue_initial_workloads", side_effect=_fake_t0_mk),
+                mock.patch(boot + "extract_worker_external_kubeconfig", return_value="apiVersion: v1\nkind: Config\n"),
+                mock.patch(boot + "_wait_for_federation_active"),
+                mock.patch(boot + "time.sleep"),
             ):
-                _setup_and_activate_federation(fed, mk_b)
+                t0_state = setup_and_activate_federation(fed, mk_b)
+
+            self.assertEqual(t0_state.finite_workload_keys[MANAGEMENT_CLUSTER_KEY], {("mk-workloads", "wl-t0")})
+            self.assertEqual(t0_state.held_pods_by_worker["worker-01"], [("mk-workloads", "pod-t0")])
+            self.assertTrue(t0_state.saved_stages_by_worker, "mk06 has finite t0 pods, so worker stages are gated")
 
             t0_idx = timeline.index("bootstrap_multikueue_t0")
             before_t0 = "\n".join(timeline[:t0_idx])
@@ -756,6 +818,322 @@ class MultiKueueRegressionUnitTests(unittest.TestCase):
                     gate_names = {g.get("name") for g in gates if isinstance(g, dict)}
                     self.assertIn("kueue.x-k8s.io/admission", gate_names)
                     self.assertNotIn("kueue.x-k8s.io/pod", gate_names)
+
+
+class MultiKueueRunnerUnitTests(unittest.TestCase):
+    """Entrypoint error contracts, shared configuration precedence, scraper salt, and replay bookkeeping."""
+
+    def _mk_dir(self) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        MultiKueueLoaderAndMetricsUnitTests._write_minimal_mk_dir(root)
+        return root
+
+    def test_runtime_value_error_is_not_reported_as_usage_error(self) -> None:
+        root = self._mk_dir()
+        # A ValueError raised while chambers are running (for example a JSON decode error) must propagate.
+        with mock.patch.object(multikueue_replay, "_execute_run", side_effect=ValueError("boom while running")):
+            with self.assertRaisesRegex(ValueError, "boom while running"):
+                testrunner.main([str(root)])
+        # An invalid flag value is still a usage error (argparse exit code 2).
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+            testrunner.main(["--duration", "not-a-duration", str(root)])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_unsupported_flag_combinations_are_rejected(self) -> None:
+        root = self._mk_dir()
+        mk27_dir = (
+            SCRIPT_DIR.parent.parent
+            / "testscenarios"
+            / "self-test-multikueue"
+            / "mk27-failure-3w-total-worker-outage-failover"
+        )
+        cases = (
+            (["--cleanup-workloads", str(root)], "--cleanup-workloads is not supported"),
+            (["--skip-chamber-deploy", "--worker-lost-timeout", "10s", str(root)], "--skip-chamber-deploy"),
+            # mk27 carries a scenario Kueue Configuration, which a reused chamber would silently ignore.
+            (["--skip-chamber-deploy", str(mk27_dir)], "--skip-chamber-deploy"),
+        )
+        for argv, expected in cases:
+            err = io.StringIO()
+            with self.subTest(argv=argv[:-1]), self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
+                testrunner.main(argv)
+            self.assertIn(expected, err.getvalue())
+
+    def test_cleanup_tears_down_every_chamber_and_reports_all_failures(self) -> None:
+        root = self._mk_dir()
+        attempted: list[str] = []
+
+        class _FakeChamber:
+            def __init__(self, chamber_namespace: str, **_kwargs: Any) -> None:
+                self.chamber_namespace = chamber_namespace
+
+            def cleanup_chamber(self) -> None:
+                attempted.append(self.chamber_namespace)
+                if self.chamber_namespace.endswith("worker-01"):
+                    raise RuntimeError("namespace is not a chamber")
+
+        with mock.patch.object(multikueue_replay, "ChamberManager", _FakeChamber):
+            with self.assertRaisesRegex(RuntimeError, "utmk-worker-01: namespace is not a chamber"):
+                testrunner.main(["--cleanup", "--namespace-prefix", "utmk", "--base-port", "16550", str(root)])
+        self.assertEqual(sorted(attempted), ["utmk-mgr", "utmk-worker-01", "utmk-worker-02"])
+
+    def test_plan_multikueue_chambers_addresses_and_reserved_worker_names(self) -> None:
+        root = self._mk_dir()
+        addrs = plan_multikueue_chambers(root, namespace_prefix="utmk", base_port=16550)
+        self.assertEqual(
+            [(a.cluster_key, a.chamber_namespace, a.apiserver_port) for a in addrs],
+            [
+                (MANAGEMENT_CLUSTER_KEY, "utmk-mgr", 16550),
+                ("worker-01", "utmk-worker-01", 16551),
+                ("worker-02", "utmk-worker-02", 16552),
+            ],
+        )
+        self.assertEqual(addrs[1].secret_name, "custom-w1-sec")
+        # The loader derives its chambers from the same plan, so run and cleanup always address the same ones.
+        topo = load_multikueue_scenario_bundle(root, namespace_prefix="utmk", base_port=16550).topology
+        self.assertEqual(
+            [(w.chamber_namespace, w.apiserver_port, w.prometheus_port, w.registry_port) for w in topo.workers],
+            [(a.chamber_namespace, a.apiserver_port, a.prometheus_port, a.registry_port) for a in addrs[1:]],
+        )
+
+        (root / "manager").mkdir()
+        (root / "manager" / "infra.json").write_text("", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "reserved for the management cluster"):
+            plan_multikueue_chambers(root)
+
+    def test_controller_config_precedence_matches_single_chamber(self) -> None:
+        parser = testrunner.build_arg_parser()
+        sc_cfg = parse_kueue_configuration_payload(
+            {
+                "apiVersion": "config.kueue.x-k8s.io/v1beta2",
+                "kind": "Configuration",
+                "fairSharing": {"enable": True},
+                "admissionFairSharing": {"usageHalfLifeTime": "10m", "usageSamplingInterval": "5m"},
+                "multiKueue": {"workerLostTimeout": "40s"},
+            },
+            source_desc="test cfg",
+        )
+
+        def _resolve(argv: list[str], **kwargs: Any) -> Any:
+            return resolve_chamber_controller_config(
+                parser.parse_args(argv), sc_cfg, parser=parser, max_run_seconds=None, **kwargs
+            )
+
+        # FAIR_SHARING beats the scenario Configuration for every chamber, and --no-fair-sharing beats both.
+        with mock.patch.dict(os.environ, {"FAIR_SHARING": "false"}):
+            self.assertFalse(_resolve([]).enable_fair_sharing)
+            self.assertTrue(_resolve(["--fair-sharing"]).enable_fair_sharing)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("FAIR_SHARING", None)
+            self.assertTrue(_resolve([]).enable_fair_sharing)
+            self.assertFalse(_resolve(["--no-fair-sharing"]).enable_fair_sharing)
+
+            # AdmissionFairSharing flags override single fields and keep the scenario's other fields.
+            afs = _resolve(["--afs-sampling-interval", "1m"]).admission_fair_sharing
+            self.assertTrue(afs.enabled)
+            self.assertAlmostEqual(afs.effective_usage_sampling_interval_sec, 60.0)
+            self.assertAlmostEqual(afs.effective_usage_half_life_sec, 600.0)
+
+            # Only the management chamber resolves Configuration.multiKueue; durations scale with --speedup.
+            self.assertIsNone(_resolve(["--speedup", "4"]).multi_kueue_config)
+            self.assertNotIn("multi_kueue_config", _resolve([]).chamber_kwargs())
+            mgr_cfg = _resolve(["--speedup", "4"], multikueue_manager=True).multi_kueue_config
+            self.assertAlmostEqual(mgr_cfg.effective_worker_lost_timeout_sec, 10.0)
+            cli_cfg = _resolve(
+                ["--speedup", "4", "--worker-lost-timeout", "20s"], multikueue_manager=True
+            ).multi_kueue_config
+            self.assertAlmostEqual(cli_cfg.effective_worker_lost_timeout_sec, 5.0)
+
+    def test_cluster_progress_completion_and_vanished_workload_grace(self) -> None:
+        t0_key = ("ns", "wl-t0")
+        job_wl = ("ns", "job-job-a-abc12")
+        by_owner = {("ns", "job-a"): job_wl[1]}
+        prog = _ClusterProgress(namespaces=["ns"], finite_init={t0_key})
+        prog.submitted.append(("ns", "Job", "job-a"))
+
+        prog.observe(set(), by_owner, {t0_key, job_wl}, now=0.0)
+        self.assertFalse(prog.all_done())
+        prog.observe({job_wl}, by_owner, {t0_key, job_wl}, now=1.0)
+        self.assertFalse(prog.all_done(), "the finite t0 workload is still running")
+
+        # Kueue may delete and re-create a Workload under the same name: a short absence is not completion.
+        prog.observe({job_wl}, by_owner, {job_wl}, now=2.0)
+        prog.observe({job_wl}, by_owner, {t0_key, job_wl}, now=3.0)
+        prog.observe({job_wl}, by_owner, {job_wl}, now=4.0)
+        prog.observe({job_wl}, by_owner, {job_wl}, now=4.0 + VANISHED_WORKLOAD_GRACE_SEC - 0.1)
+        self.assertFalse(prog.all_done())
+        # A workload that stays gone (its parent was deleted) is terminal, so replay cannot hang on it.
+        prog.observe({job_wl}, by_owner, {job_wl}, now=4.0 + VANISHED_WORKLOAD_GRACE_SEC)
+        self.assertTrue(prog.all_done())
+
+        # A workload that was never observed is not presumed finished; a cancelled workflow is done.
+        unseen = _ClusterProgress(namespaces=["ns"], finite_init={t0_key})
+        unseen.observe(set(), {}, set(), now=0.0)
+        unseen.observe(set(), {}, set(), now=1000.0)
+        self.assertFalse(unseen.all_done())
+        cancelled = _ClusterProgress(namespaces=["ns"], finite_init=set())
+        cancelled.submitted.append(("ns", "Job", "never-admitted"))
+        self.assertFalse(cancelled.all_done())
+        cancelled.cancelled.add(("ns", "Job", "never-admitted"))
+        self.assertTrue(cancelled.all_done())
+
+    def test_scrapers_share_one_random_per_run_hash_salt(self) -> None:
+        env_a = shared_hash_salt_env({})
+        env_b = shared_hash_salt_env({})
+        self.assertRegex(env_a[HASH_SALT_ENV], r"^[0-9a-f]{64}$")
+        self.assertNotEqual(env_a[HASH_SALT_ENV], env_b[HASH_SALT_ENV], "the salt must differ between runs")
+        self.assertEqual(shared_hash_salt_env({HASH_SALT_ENV: "operator-salt"})[HASH_SALT_ENV], "operator-salt")
+
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utmk", base_port=16550)
+        fake_chamber = SimpleNamespace(kubeconfig_path=Path("/nonexistent/kubeconfig"))
+        federation = SimpleNamespace(manager=fake_chamber, workers={w: fake_chamber for w in mk_b.worker_order})
+        args = SimpleNamespace(
+            scrape_output_dir=str(root / "scrapes"),
+            scraper_bin="cluster-scraper",
+            scrape_hash_names=True,
+            scrape_interval_sec=30,
+        )
+        started: list[dict[str, Any]] = []
+        barriers: list[int] = []
+
+        def _fake_start(_bin: Path, _kubeconfig: Path, out_dir: Path, **kwargs: Any) -> Any:
+            started.append({"dir": out_dir.name, **kwargs})
+            return SimpleNamespace(output_dir=out_dir, proc=mock.MagicMock(), log_fh=mock.MagicMock())
+
+        def _fake_barrier(_dir: Path, _proc: Any, *, expected_multikueue_clusters: int, **_kwargs: Any) -> None:
+            barriers.append(expected_multikueue_clusters)
+
+        with (
+            mock.patch.object(multikueue_replay, "resolve_scraper_binary", return_value=Path("cluster-scraper")),
+            mock.patch.object(multikueue_replay, "start_cluster_scraper", side_effect=_fake_start),
+            mock.patch.object(multikueue_replay, "wait_for_scraper_t0_barrier", side_effect=_fake_barrier),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            scrapers = multikueue_replay._start_scrapers(args, federation, mk_b)
+        self.assertEqual(len(scrapers), 3)
+        self.assertEqual([c["cluster_name"] for c in started], ["management", "worker-01", "worker-02"])
+        self.assertEqual([c["dir"] for c in started], ["management", "worker-01", "worker-02"])
+        salts = {c["env"][HASH_SALT_ENV] for c in started}
+        self.assertEqual(len(salts), 1, "management and workers must hash with the same salt")
+        self.assertRegex(salts.pop(), r"^[0-9a-f]{64}$")
+        self.assertEqual(barriers, [2, 0, 0])
+
+        # A scraper that fails its t0 barrier stops the ones already started instead of leaking them.
+        with (
+            mock.patch.object(multikueue_replay, "resolve_scraper_binary", return_value=Path("cluster-scraper")),
+            mock.patch.object(multikueue_replay, "start_cluster_scraper", side_effect=_fake_start),
+            mock.patch.object(multikueue_replay, "wait_for_scraper_t0_barrier", side_effect=RuntimeError("barrier")),
+            mock.patch.object(multikueue_replay, "stop_cluster_scrapers") as m_stop,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "barrier"):
+                multikueue_replay._start_scrapers(args, federation, mk_b)
+        self.assertEqual(len(m_stop.call_args.args[0]), 3)
+
+    def test_scraper_t0_barrier_waits_for_multikueue_clusters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scrape_dir = Path(tmp)
+            proc = mock.MagicMock()
+            proc.poll.return_value = None
+            lines = ['{"payload":{"kind":"Node"}}', '{"payload":{"kind":"ClusterQueue"}}']
+            (scrape_dir / "infra.json").write_text("\n".join(lines), encoding="utf-8")
+            with mock.patch("runner.scraper_proc.time.sleep"):
+                wait_for_scraper_t0_barrier(scrape_dir, proc, expected_nodes=1, expected_cqs=1)
+                with self.assertRaisesRegex(RuntimeError, "Timed out"):
+                    wait_for_scraper_t0_barrier(
+                        scrape_dir,
+                        proc,
+                        expected_nodes=1,
+                        expected_cqs=1,
+                        expected_multikueue_clusters=1,
+                        timeout_sec=0.01,
+                    )
+                proc.poll.return_value = 3
+                proc.returncode = 3
+                with self.assertRaisesRegex(RuntimeError, "exited prematurely with code 3"):
+                    wait_for_scraper_t0_barrier(scrape_dir, proc, expected_nodes=1, expected_cqs=1)
+
+    def test_t0_pod_matching_and_placement_hosts(self) -> None:
+        def _meta(name: str, labels: dict[str, str] | None = None, wl: str = "") -> dict[str, Any]:
+            return {"name": name, "labels": labels or {}, "annotations": {"kueue.x-k8s.io/workload": wl} if wl else {}}
+
+        job_pod = _meta("train-abcde", {"batch.kubernetes.io/job-name": "train"})
+        sibling_pod = _meta("train-2-abcde", {"batch.kubernetes.io/job-name": "train-2"})
+        js_pod = _meta("js-w-0-0-abcde", {"jobset.sigs.k8s.io/jobset-name": "js", "job-name": "js-w-0"})
+        self.assertTrue(_pod_belongs_to_parent(job_pod, "Job", "train", "job-train-1a2b3"))
+        # A sibling Job whose name merely starts with the parent's name must not be counted.
+        self.assertFalse(_pod_belongs_to_parent(sibling_pod, "Job", "train", "job-train-1a2b3"))
+        self.assertTrue(_pod_belongs_to_parent(js_pod, "JobSet", "js", ""))
+        self.assertFalse(_pod_belongs_to_parent(js_pod, "Job", "js", ""))
+        self.assertTrue(_pod_belongs_to_parent(_meta("anything", wl="jobset-js-9f8e7"), "JobSet", "js", "jobset-js-9f8e7"))
+        self.assertTrue(_pod_belongs_to_parent(_meta("solo"), "Pod", "solo", "pod-solo-12345"))
+        self.assertFalse(_pod_belongs_to_parent(_meta("solo-2", wl="pod-solo-12345"), "Pod", "solo", "pod-solo-12345"))
+
+        nodes = {"n0": {}, "n1": {}}
+
+        def _iwl(*placements: str) -> Any:
+            return SimpleNamespace(pods=[SimpleNamespace(placement=p) for p in placements])
+
+        self.assertEqual(_t0_placement_hosts(_iwl("n1", "n0", "n1"), nodes), ["n0", "n1"])
+        # Pin only complete, known placements: a pod without a node or on an unknown node leaves it unpinned.
+        self.assertEqual(_t0_placement_hosts(_iwl("n0", ""), nodes), [])
+        self.assertEqual(_t0_placement_hosts(_iwl("n0", "n9"), nodes), [])
+        self.assertEqual(_t0_placement_hosts(_iwl(), nodes), [])
+
+    def test_synthesized_management_parent_keeps_replay_annotations(self) -> None:
+        pod_manifest = {
+            "metadata": {
+                "name": "t0-pod-0",
+                "annotations": {
+                    "kueue-optimizer.gke.io/pod-execution-time-seconds": "12",
+                    "kueue.x-k8s.io/workload": "stale",
+                },
+            },
+            "spec": {"nodeName": "n0", "containers": [{"name": "c", "image": "pause"}]},
+        }
+        m_iwl = SimpleNamespace(
+            raw_parent_manifest={},
+            pods=[SimpleNamespace(manifest=pod_manifest), SimpleNamespace(manifest=pod_manifest)],
+            owner_name="t0-job",
+            owner_kind="Job",
+            workload_name="job-t0-job-abc12",
+            namespace="team",
+            local_queue_name="lq",
+        )
+        doc = _build_mgr_t0_parent(m_iwl)
+        self.assertEqual((doc["kind"], doc["metadata"]["name"]), ("Job", "t0-job"))
+        self.assertEqual(doc["metadata"]["labels"]["kueue.x-k8s.io/queue-name"], "lq")
+        self.assertEqual((doc["spec"]["suspend"], doc["spec"]["parallelism"]), (True, 2))
+        self.assertEqual(doc["spec"]["managedBy"], "kueue.x-k8s.io/multikueue")
+        tpl = doc["spec"]["template"]
+        # Without the execution-time annotation the KWOK pod-complete stage could not time the pods.
+        self.assertEqual(tpl["metadata"]["annotations"], {"kueue-optimizer.gke.io/pod-execution-time-seconds": "12"})
+        self.assertNotIn("nodeName", tpl["spec"])
+        self.assertEqual(tpl["spec"]["restartPolicy"], "Never")
+
+    def test_plan_creation_batch_tiers_sequential_and_parallel(self) -> None:
+        def _items(epochs: list[float]) -> list[Any]:
+            return [
+                SimpleNamespace(target_wall_offset_sec=0.0, creation_epoch=ep, seq=i) for i, ep in enumerate(epochs)
+            ]
+
+        # Several creation seconds in a small batch: create the earliest tier now, defer the rest.
+        plan = plan_creation_batch(_items([12.0, 10.0, 10.0, 11.0]), None)
+        self.assertEqual([x.creation_epoch for x in plan.create_now], [10.0, 10.0])
+        self.assertEqual([x.creation_epoch for x in plan.deferred], [11.0, 12.0])
+        self.assertTrue(plan.wait_next_second)
+        self.assertEqual(plan.max_workers, 2)
+        # Too short a run to space tiers: keep order by creating sequentially.
+        plan = plan_creation_batch(_items([12.0, 10.0, 11.0]), 3.0)
+        self.assertEqual(([x.creation_epoch for x in plan.create_now], plan.deferred), ([10.0, 11.0, 12.0], []))
+        self.assertEqual((plan.max_workers, plan.wait_next_second), (1, False))
+        # A single creation second (or a large batch) is created in parallel.
+        plan = plan_creation_batch(_items([10.0] * 5), None)
+        self.assertEqual((len(plan.create_now), plan.deferred, plan.max_workers), (5, [], 24))
+        plan = plan_creation_batch(_items([float(i) for i in range(30)]), None)
+        self.assertEqual((len(plan.create_now), plan.deferred, plan.max_workers), (30, [], 24))
 
 
 if __name__ == "__main__":

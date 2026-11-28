@@ -6,11 +6,11 @@
 
 ## Scenario Setup
 
-2 workers (`4n × 4 TPU` each = `32 TPUs`). Management `waitForPodsReady`: `timeout=20s` (`5s` wall at `4x`), `blockAdmission=true`, `backoffLimitCount=0`. Workers: `recoveryTimeout=12s` (`3s` wall). `t0`: `init-w1-taint-victim` fills `worker-01`; `t=0s`: `js-stuck-never-ready` fills `worker-02`; `t=4s` (`1s` wall): `w01-node-00` gets `NoExecute` taint; `t=8s`: `js-healthy-after` (`8 TPUs`) arrives.
+2 workers (`worker-01`: `4n`, `worker-02`: `6n`, `4 TPU` per node = `40 TPUs`). Management `waitForPodsReady`: `timeout=20s` (`5s` wall at `4x`), `blockAdmission=true`, `backoffLimitCount=0`. Workers: `recoveryTimeout=12s` (`3s` wall). `t0`: `init-w1-taint-victim` fills `worker-01`; `t=0s`: `js-stuck-never-ready` (`16 TPUs`) lands on `worker-02`; `t=4s` (`1s` wall): `w01-node-00` gets `NoExecute` taint and `worker-01`'s ClusterQueue quota drops to `3` nodes (`12 TPUs`); `t=8s`: `js-healthy-after` (`8 TPUs`) arrives.
 
 ## Expected Behavior
 
-`worker-01` evicts `init-w1-taint-victim` via `recoveryTimeout` (`~4s` wall). At `~5s` wall, Management `waitForPodsReady.timeout` evicts and deactivates `js-stuck-never-ready`, lifting `blockAdmission` and freeing `worker-02` so both `init-w1-taint-victim` and `js-healthy-after` run to completion (`workloads finished = 3` including deactivated `js-stuck-never-ready`).
+`worker-01` evicts `init-w1-taint-victim` via `recoveryTimeout` (`~4s` wall). At `~5s` wall, Management `waitForPodsReady.timeout` evicts and deactivates `js-stuck-never-ready`, lifting `blockAdmission` and freeing `worker-02`. `init-w1-taint-victim` (`16 TPUs`) no longer fits `worker-01`'s reduced quota, so it fails over to `worker-02`, while `js-healthy-after` runs on either worker; both run to completion (`workloads finished = 3` including deactivated `js-stuck-never-ready`).
 
 ## Quick Run
 

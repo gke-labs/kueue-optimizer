@@ -7,7 +7,7 @@
 | Dimension | Summary |
 | :--- | :--- |
 | **Scenario Directory** | `testscenarios/self-test-multikueue/mk29-failure-2w-stuck-pods-and-node-taint-wfpr/worker-01` |
-| **Raw Event Counts** | `infra.json`: **19** events · `workflows.json`: **1** events · `execution-time.json`: **2** events |
+| **Raw Event Counts** | `infra.json`: **20** events · `workflows.json`: **1** events · `execution-time.json`: **2** events |
 | **Cluster Capacity** | **4 nodes** · `64 cores` · `256 GiB` · `16` `google.com/tpu` (1 distinct node group) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
 | **Initial In-Flight Pods at $t_0$** | **4** pods across **4** / 4 nodes (initial `cpu` utilization: **25.00%**) |
@@ -155,8 +155,8 @@ waitForPodsReady:
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-mk` | `*(standalone)*` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
-| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **64 cores** (100.0% of cluster) | **256 GiB** (100.0% of cluster) | **16** (100.0% of cluster) | — | — |
+| `cq-mk` | `*(standalone)*` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **48 cores** | **192 GiB** | **12** | unbounded (default) | `Never` / `Never` / `Never` |
+| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **48 cores** (75.0% of cluster) | **192 GiB** (75.0% of cluster) | **12** (75.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
 

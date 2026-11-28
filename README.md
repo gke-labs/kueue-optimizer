@@ -42,7 +42,7 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   └── scripts/
 │       ├── chamber/                               # Shared chamber package (constants, parsers, YAML, PKI, manifests, k8s client, registry, lifecycle, multikueue, scenario helpers, CLI)
 │       ├── metrics/                               # Prometheus client, catalog, table formatting, Sections 5.1–5.3 aggregations, Section 5.4 saturation & MultiKueue fleet aggregation
-│       ├── runner/                                # Scenario validation, single/MultiKueue loaders, terminal outlines & timed replay engines
+│       ├── runner/                                # Scenario validation, single/MultiKueue loaders, per-chamber controller config, MultiKueue t0 bootstrap, cluster-scraper control, terminal outlines & timed replay engines
 │       ├── scenario_readme/                       # Scenario analysis, histograms & Markdown README section renderers
 │       ├── chamber_common.py                      # CLI entrypoint & backwards-compatible re-export facade for chamber/
 │       ├── chamber_registry.py                    # Per-chamber in-memory OCI registry CLI (status/push/build-kueue/delete/gc)

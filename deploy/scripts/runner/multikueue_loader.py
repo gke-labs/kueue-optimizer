@@ -33,7 +33,8 @@ from chamber.constants import (
     NODEPORT_MIN,
     validate_dns_label,
 )
-from chamber.multikueue import MultiKueueTopology, MultiKueueWorkerSpec
+from chamber.manifests import DEFAULT_MULTIKUEUE_ORIGIN
+from chamber.multikueue import RESERVED_WORKER_CLUSTER_NAMES, MultiKueueTopology, MultiKueueWorkerSpec
 from chamber.parsers import (
     compute_prometheus_port,
     compute_registry_port,
@@ -49,16 +50,32 @@ from runner.loader import (
     load_scenario_bundle,
 )
 
+# Cluster key (and scenario subdirectory name) of the MultiKueue management cluster.
+MANAGEMENT_CLUSTER_KEY = "management"
+
 
 def is_multikueue_scenario_dir(scenario_dir: Path | str) -> bool:
     """Return True when `scenario_dir` contains a MultiKueue federation (`management/infra.json` + worker dirs)."""
     root = Path(scenario_dir)
-    if not (root / "management" / "infra.json").is_file():
+    if not (root / MANAGEMENT_CLUSTER_KEY / "infra.json").is_file():
         return False
     return any(
-        child.is_dir() and child.name != "management" and (child / "infra.json").is_file()
+        child.is_dir() and child.name != MANAGEMENT_CLUSTER_KEY and (child / "infra.json").is_file()
         for child in root.iterdir()
     )
+
+
+@dataclass(frozen=True)
+class ChamberAddress:
+    """Where one cluster of a MultiKueue scenario lives: trace directory, host namespace, and localhost ports."""
+
+    cluster_key: str  # MANAGEMENT_CLUSTER_KEY or the worker cluster name
+    directory: Path
+    chamber_namespace: str
+    apiserver_port: int
+    prometheus_port: int
+    registry_port: int
+    secret_name: str = ""  # management-side kubeconfig Secret name (workers only)
 
 
 @dataclass
@@ -68,7 +85,12 @@ class InitialMultiKueueWorkloadLink:
     manager_iwl: InitialWorkloadPodGroup
     worker_cluster_name: str
     worker_iwl: InitialWorkloadPodGroup | None = None
-    origin: str = "multikueue"
+    origin: str = DEFAULT_MULTIKUEUE_ORIGIN
+
+    @property
+    def source_iwl(self) -> InitialWorkloadPodGroup:
+        """The record describing the pods as they run on the worker (falls back to the management record)."""
+        return self.worker_iwl or self.manager_iwl
 
 
 @dataclass
@@ -76,12 +98,14 @@ class MultiKueueWorkerBundle:
     """Loaded trace bundle and chamber placement parameters for one MultiKueue worker."""
 
     cluster_name: str
-    secret_name: str
-    chamber_namespace: str
     bundle: ScenarioBundle
     worker_spec: MultiKueueWorkerSpec
-    multikueue_initial_workload_keys: set[tuple[str, str]] = field(default_factory=set)
+    # t0 Kueue workloads that exist only on this worker (not dispatched by the management cluster).
     local_initial_workloads: list[InitialWorkloadPodGroup] = field(default_factory=list)
+
+    @property
+    def secret_name(self) -> str:
+        return self.worker_spec.secret_name
 
 
 @dataclass
@@ -98,13 +122,11 @@ class MultiKueueScenarioBundle:
     global_effective_start_epoch: float = 0.0
     global_t_end_epoch: float = 0.0
 
-    @property
-    def total_worker_nodes(self) -> int:
-        return sum(len(self.workers[w].bundle.nodes) for w in self.worker_order)
-
-    @property
-    def total_initial_multikueue_workloads(self) -> int:
-        return len(self.initial_links)
+    def cluster_bundles(self) -> list[tuple[str, ScenarioBundle]]:
+        """`(cluster_key, bundle)` for management followed by every worker in deterministic order."""
+        return [(MANAGEMENT_CLUSTER_KEY, self.management)] + [
+            (w_name, self.workers[w_name].bundle) for w_name in self.worker_order
+        ]
 
     @property
     def total_initial_worker_local_workloads(self) -> int:
@@ -112,22 +134,28 @@ class MultiKueueScenarioBundle:
 
     @property
     def total_scheduled_workflows(self) -> int:
-        return len(self.management.scheduled_workflows) + sum(
-            len(self.workers[w].bundle.scheduled_workflows) for w in self.worker_order
-        )
+        return sum(len(b.scheduled_workflows) for _key, b in self.cluster_bundles())
+
+    @property
+    def total_scheduled_workflow_updates(self) -> int:
+        return sum(len(b.scheduled_workflow_updates) for _key, b in self.cluster_bundles())
 
 
 def _discover_cluster_dirs(scenario_dir: Path) -> tuple[Path, list[tuple[str, Path, str]]]:
     """Return `(manager_dir, [(cluster_name, worker_dir, secret_name), ...])` in deterministic order."""
     resolved = scenario_dir.resolve()
-    mgr_dir = resolved / "management"
+    mgr_dir = resolved / MANAGEMENT_CLUSTER_KEY
     if not (mgr_dir / "infra.json").is_file():
         raise ValueError(f"MultiKueue scenario directory '{resolved}' is missing 'management/infra.json'.")
 
     worker_dirs_by_name: dict[str, Path] = {}
     for child in sorted(resolved.iterdir(), key=lambda p: p.name):
-        if child.is_dir() and child.name != "management" and (child / "infra.json").is_file():
+        if child.is_dir() and child.name != MANAGEMENT_CLUSTER_KEY and (child / "infra.json").is_file():
             c_name = validate_dns_label(child.name, f"MultiKueue worker directory '{child.name}'")
+            if c_name in RESERVED_WORKER_CLUSTER_NAMES:
+                raise ValueError(
+                    f"MultiKueue worker directory '{child.name}' uses a name reserved for the management cluster."
+                )
             worker_dirs_by_name[c_name] = child
     if not worker_dirs_by_name:
         raise ValueError(
@@ -136,43 +164,88 @@ def _discover_cluster_dirs(scenario_dir: Path) -> tuple[Path, list[tuple[str, Pa
 
     # Read MultiKueueCluster definitions from management/infra.json so secret names & ordering match exact manifests.
     secret_by_cluster: dict[str, str] = {}
-    ordered_from_mgr: list[str] = []
+    ordered_names: list[str] = []
     for ev in load_jsonl_events(mgr_dir / "infra.json"):
         pl = ev.get("payload") or {}
         if not isinstance(pl, dict) or pl.get("kind") != "MultiKueueCluster":
             continue
-        c_name = str((pl.get("metadata") or {}).get("name") or "").strip()
-        if not c_name:
+        raw_name = str((pl.get("metadata") or {}).get("name") or "").strip()
+        if not raw_name:
             continue
-        c_clean = validate_dns_label(c_name, "MultiKueueCluster metadata.name")
-        if c_clean not in ordered_from_mgr:
-            ordered_from_mgr.append(c_clean)
+        c_name = validate_dns_label(raw_name, "MultiKueueCluster metadata.name")
+        if c_name not in ordered_names:
+            ordered_names.append(c_name)
         kc_blk = ((pl.get("spec") or {}).get("clusterSource") or {}).get("kubeConfig") or {}
         loc = str(kc_blk.get("location") or "").strip()
         if loc:
-            secret_by_cluster[c_clean] = validate_dns_label(
-                loc, f"MultiKueueCluster '{c_clean}' kubeConfig.location"
-            )
+            secret_by_cluster[c_name] = validate_dns_label(loc, f"MultiKueueCluster '{c_name}' kubeConfig.location")
 
-    missing_worker_dirs = [c for c in ordered_from_mgr if c not in worker_dirs_by_name]
+    missing_worker_dirs = [c for c in ordered_names if c not in worker_dirs_by_name]
     if missing_worker_dirs:
         raise ValueError(
             f"management/infra.json references MultiKueueCluster(s) {missing_worker_dirs} without matching "
             f"worker subdirectories in '{resolved}'."
         )
+    ordered_names.extend(c for c in sorted(worker_dirs_by_name) if c not in ordered_names)
 
-    ordered_names = list(ordered_from_mgr)
-    for c_name in sorted(worker_dirs_by_name):
-        if c_name not in ordered_names:
-            ordered_names.append(c_name)
-
-    workers_out: list[tuple[str, Path, str]] = []
-    for c_name in ordered_names:
-        sec_name = secret_by_cluster.get(c_name) or validate_dns_label(
-            f"multikueue-{c_name}-kubeconfig", f"worker '{c_name}' secret name"
+    return mgr_dir, [
+        (
+            c_name,
+            worker_dirs_by_name[c_name],
+            secret_by_cluster.get(c_name)
+            or validate_dns_label(f"multikueue-{c_name}-kubeconfig", f"worker '{c_name}' secret name"),
         )
-        workers_out.append((c_name, worker_dirs_by_name[c_name], sec_name))
-    return mgr_dir, workers_out
+        for c_name in ordered_names
+    ]
+
+
+def plan_multikueue_chambers(
+    scenario_dir: Path | str,
+    *,
+    namespace_prefix: str = DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX,
+    base_port: int = DEFAULT_APISERVER_PORT,
+    base_prometheus_port: int | None = None,
+    base_registry_port: int | None = None,
+) -> list[ChamberAddress]:
+    """Derive chamber namespaces and ports for management (first) and every worker of a scenario directory.
+
+    Reads only directory names and `MultiKueueCluster` definitions, so chamber teardown never depends on the
+    rest of the scenario still being loadable.
+    """
+    mgr_dir, worker_entries = _discover_cluster_dirs(Path(scenario_dir))
+    prefix = validate_dns_label(namespace_prefix, "namespace prefix")
+    mgr_prom_port = compute_prometheus_port(base_port, base_prometheus_port)
+    mgr_reg_port = compute_registry_port(base_port, base_registry_port)
+    addresses = [
+        ChamberAddress(
+            cluster_key=MANAGEMENT_CLUSTER_KEY,
+            directory=mgr_dir,
+            chamber_namespace=validate_dns_label(f"{prefix}-mgr", "manager namespace"),
+            apiserver_port=int(base_port),
+            prometheus_port=mgr_prom_port,
+            registry_port=mgr_reg_port,
+        )
+    ]
+    for idx, (c_name, w_dir, secret_name) in enumerate(worker_entries, start=1):
+        w_api_port = int(base_port) + idx
+        w_reg_port = compute_registry_port(w_api_port, mgr_reg_port + idx)
+        if not (NODEPORT_MIN <= w_reg_port <= NODEPORT_MAX):
+            raise ValueError(
+                f"Worker '{c_name}' registry port {w_reg_port} falls outside {NODEPORT_MIN}..{NODEPORT_MAX}; "
+                "adjust --base-port."
+            )
+        addresses.append(
+            ChamberAddress(
+                cluster_key=c_name,
+                directory=w_dir,
+                chamber_namespace=validate_dns_label(f"{prefix}-{c_name}", f"worker '{c_name}' chamber namespace"),
+                apiserver_port=w_api_port,
+                prometheus_port=compute_prometheus_port(w_api_port, mgr_prom_port + idx),
+                registry_port=w_reg_port,
+                secret_name=secret_name,
+            )
+        )
+    return addresses
 
 
 def _scan_dir_first_epoch(cluster_dir: Path) -> float | None:
@@ -208,73 +281,68 @@ def _summarize_worker_node_geometry(nodes: list[dict[str, Any]]) -> tuple[int, i
     return len(nodes), max(cpus), max(mems), max(pods_l)
 
 
+def _has_post_t0_events(bundle: ScenarioBundle) -> bool:
+    return bool(
+        bundle.scheduled_workflows
+        or bundle.scheduled_infra_events
+        or bundle.scheduled_workflow_updates
+        or bundle.scheduled_workflow_deletions
+    )
+
+
 def _match_initial_links(
     mgmt_bundle: ScenarioBundle,
     worker_bundles: dict[str, ScenarioBundle],
     worker_order: list[str],
     default_origin: str,
 ) -> tuple[list[InitialMultiKueueWorkloadLink], dict[str, set[tuple[str, str]]]]:
-    """Link each management t0 workload to its corresponding worker t0 workload."""
-    links: list[InitialMultiKueueWorkloadLink] = []
-    handled_worker_keys: dict[str, set[tuple[str, str]]] = {w: set() for w in worker_order}
+    """Link each management t0 workload to its worker counterpart.
 
-    worker_by_prebuilt: dict[tuple[str, str, str], InitialWorkloadPodGroup] = {}
-    worker_by_owner: dict[tuple[str, str, str, str], InitialWorkloadPodGroup] = {}
+    Returns `(links, linked_worker_workload_keys_by_worker)`. A management workload whose trace names no
+    assigned cluster and matches no worker workload is placed round-robin across workers.
+    """
+    by_workload: dict[tuple[str, str, str], InitialWorkloadPodGroup] = {}
+    by_owner: dict[tuple[str, str, str, str], InitialWorkloadPodGroup] = {}
     for w_name in worker_order:
-        wb = worker_bundles[w_name]
-        for w_iwl in wb.initial_workloads:
-            pb_name = w_iwl.prebuilt_workload_name or w_iwl.workload_name
-            if pb_name:
-                worker_by_prebuilt[(w_name, w_iwl.namespace, pb_name)] = w_iwl
+        for w_iwl in worker_bundles[w_name].initial_workloads:
+            wl_name = w_iwl.prebuilt_workload_name or w_iwl.workload_name
+            if wl_name:
+                by_workload[(w_name, w_iwl.namespace, wl_name)] = w_iwl
             if w_iwl.owner_name:
-                worker_by_owner[(w_name, w_iwl.namespace, w_iwl.owner_kind, w_iwl.owner_name)] = w_iwl
+                by_owner[(w_name, w_iwl.namespace, w_iwl.owner_kind, w_iwl.owner_name)] = w_iwl
 
+    def _find(w_name: str, m_iwl: InitialWorkloadPodGroup) -> InitialWorkloadPodGroup | None:
+        found = by_workload.get((w_name, m_iwl.namespace, m_iwl.workload_name)) if m_iwl.workload_name else None
+        if found is None and m_iwl.owner_name:
+            found = by_owner.get((w_name, m_iwl.namespace, m_iwl.owner_kind, m_iwl.owner_name))
+        return found
+
+    links: list[InitialMultiKueueWorkloadLink] = []
+    linked_keys: dict[str, set[tuple[str, str]]] = {w: set() for w in worker_order}
     for m_idx, m_iwl in enumerate(mgmt_bundle.initial_workloads):
-        target_worker = m_iwl.assigned_cluster_name
-        matched_w_iwl: InitialWorkloadPodGroup | None = None
-
-        if target_worker and target_worker in worker_bundles:
-            if m_iwl.workload_name:
-                matched_w_iwl = worker_by_prebuilt.get((target_worker, m_iwl.namespace, m_iwl.workload_name))
-            if matched_w_iwl is None and m_iwl.owner_name:
-                matched_w_iwl = worker_by_owner.get(
-                    (target_worker, m_iwl.namespace, m_iwl.owner_kind, m_iwl.owner_name)
-                )
+        target_worker = m_iwl.assigned_cluster_name if m_iwl.assigned_cluster_name in worker_bundles else ""
+        matched: InitialWorkloadPodGroup | None = None
+        if target_worker:
+            matched = _find(target_worker, m_iwl)
         else:
             for w_name in worker_order:
-                cand_w = None
-                if m_iwl.workload_name:
-                    cand_w = worker_by_prebuilt.get((w_name, m_iwl.namespace, m_iwl.workload_name))
-                if cand_w is None and m_iwl.owner_name:
-                    cand_w = worker_by_owner.get((w_name, m_iwl.namespace, m_iwl.owner_kind, m_iwl.owner_name))
-                if cand_w is not None and (
-                    cand_w.multi_kueue_origin or len(worker_order) == 1 or m_iwl.owner_name
-                ):
-                    target_worker = w_name
-                    matched_w_iwl = cand_w
+                cand = _find(w_name, m_iwl)
+                if cand is not None and (cand.multi_kueue_origin or len(worker_order) == 1 or m_iwl.owner_name):
+                    target_worker, matched = w_name, cand
                     break
-
-        if not target_worker or target_worker not in worker_bundles:
+        if not target_worker:
             target_worker = worker_order[m_idx % len(worker_order)]
-
-        if matched_w_iwl is not None:
-            handled_worker_keys[target_worker].add((matched_w_iwl.namespace, matched_w_iwl.workload_name))
-
-        eff_origin = (
-            (matched_w_iwl.multi_kueue_origin if matched_w_iwl else "")
-            or m_iwl.multi_kueue_origin
-            or default_origin
-        )
+        if matched is not None:
+            linked_keys[target_worker].add((matched.namespace, matched.workload_name))
         links.append(
             InitialMultiKueueWorkloadLink(
                 manager_iwl=m_iwl,
                 worker_cluster_name=target_worker,
-                worker_iwl=matched_w_iwl,
-                origin=eff_origin,
+                worker_iwl=matched,
+                origin=(matched.multi_kueue_origin if matched else "") or m_iwl.multi_kueue_origin or default_origin,
             )
         )
-
-    return links, handled_worker_keys
+    return links, linked_keys
 
 
 def load_multikueue_scenario_bundle(
@@ -300,155 +368,115 @@ def load_multikueue_scenario_bundle(
     missing_duration_policy: str = "impute",
 ) -> MultiKueueScenarioBundle:
     """Load and synchronize 1 management chamber + N worker chambers from a MultiKueue scenario directory."""
-    resolved_dir = scenario_dir.resolve()
-    mgr_dir, worker_entries = _discover_cluster_dirs(resolved_dir)
+    resolved_dir = Path(scenario_dir).resolve()
+    addresses = plan_multikueue_chambers(
+        resolved_dir,
+        namespace_prefix=namespace_prefix,
+        base_port=base_port,
+        base_prometheus_port=base_prometheus_port,
+        base_registry_port=base_registry_port,
+    )
+    mgr_addr, worker_addrs = addresses[0], addresses[1:]
+    worker_order = [a.cluster_key for a in worker_addrs]
 
-    all_first_epochs = [
-        ep
-        for ep in (_scan_dir_first_epoch(mgr_dir), *(_scan_dir_first_epoch(wd) for _, wd, _ in worker_entries))
-        if ep is not None
-    ]
-    global_t0_epoch = min(all_first_epochs) if all_first_epochs else 0.0
+    first_epochs = [ep for ep in (_scan_dir_first_epoch(a.directory) for a in addresses) if ep is not None]
+    global_t0_epoch = min(first_epochs) if first_epochs else 0.0
 
-    common_kwargs: dict[str, Any] = {
-        "speedup": speedup,
-        "min_pod_duration_sec": min_pod_duration_sec,
-        "infinite_pod_duration_sec": infinite_pod_duration_sec,
-        "default_exec_sec": default_exec_sec,
-        "initial_window_sec": initial_window_sec,
-        "skip_initial_offset": skip_initial_offset,
-        "pause_image_override": pause_image_override,
-        "override_workload_namespace": override_workload_namespace,
-        "override_queueing_strategy": override_queueing_strategy,
-        "override_cq_fair_sharing_preemption": override_cq_fair_sharing_preemption,
-        "infra_pods_namespace": infra_pods_namespace,
-        "interrupted_duration_multiplier": interrupted_duration_multiplier,
-        "interrupted_duration_override": interrupted_duration_override,
-        "missing_duration_policy": missing_duration_policy,
-        "preserve_multikueue": True,
-        "global_t0_epoch_override": global_t0_epoch if all_first_epochs else None,
-    }
+    def _load(cluster_dir: Path, **extra: Any) -> ScenarioBundle:
+        return load_scenario_bundle(
+            cluster_dir,
+            speedup=speedup,
+            min_pod_duration_sec=min_pod_duration_sec,
+            infinite_pod_duration_sec=infinite_pod_duration_sec,
+            default_exec_sec=default_exec_sec,
+            initial_window_sec=initial_window_sec,
+            skip_initial_offset=skip_initial_offset,
+            pause_image_override=pause_image_override,
+            override_workload_namespace=override_workload_namespace,
+            override_queueing_strategy=override_queueing_strategy,
+            override_cq_fair_sharing_preemption=override_cq_fair_sharing_preemption,
+            infra_pods_namespace=infra_pods_namespace,
+            interrupted_duration_multiplier=interrupted_duration_multiplier,
+            interrupted_duration_override=interrupted_duration_override,
+            missing_duration_policy=missing_duration_policy,
+            preserve_multikueue=True,
+            global_t0_epoch_override=global_t0_epoch if first_epochs else None,
+            **extra,
+        )
 
-    mgr_bundle = load_scenario_bundle(mgr_dir, **common_kwargs)
-    wrk_bundles: dict[str, ScenarioBundle] = {
-        c_name: load_scenario_bundle(w_dir, **common_kwargs)
-        for c_name, w_dir, _ in worker_entries
-    }
+    bundles: dict[str, ScenarioBundle] = {a.cluster_key: _load(a.directory) for a in addresses}
 
-    # Align effective_start_epoch globally across manager and all workers when skip_initial_offset=True.
+    # Every chamber must jump over the same idle prefix, so re-load any cluster whose own first post-t0
+    # event is later than the earliest one across the federation.
+    global_eff_start = bundles[MANAGEMENT_CLUSTER_KEY].t0_epoch
     if skip_initial_offset:
-        post_t0_eff_candidates: list[float] = []
-        for b_chk in (mgr_bundle, *wrk_bundles.values()):
-            if (
-                b_chk.scheduled_workflows
-                or b_chk.scheduled_infra_events
-                or b_chk.scheduled_workflow_updates
-                or b_chk.scheduled_workflow_deletions
-            ):
-                post_t0_eff_candidates.append(b_chk.effective_start_epoch)
-        global_eff_start = min(post_t0_eff_candidates) if post_t0_eff_candidates else mgr_bundle.t0_epoch
-        if abs(mgr_bundle.effective_start_epoch - global_eff_start) > 1e-6:
-            mgr_bundle = load_scenario_bundle(
-                mgr_dir,
-                **{**common_kwargs, "global_effective_start_override": global_eff_start},
-            )
-        for c_name, w_dir, _ in worker_entries:
-            wb = wrk_bundles[c_name]
-            if abs(wb.effective_start_epoch - global_eff_start) > 1e-6:
-                wrk_bundles[c_name] = load_scenario_bundle(
-                    w_dir,
-                    **{**common_kwargs, "global_effective_start_override": global_eff_start},
-                )
-    else:
-        global_eff_start = mgr_bundle.t0_epoch
+        eff_candidates = [b.effective_start_epoch for b in bundles.values() if _has_post_t0_events(b)]
+        if eff_candidates:
+            global_eff_start = min(eff_candidates)
+        for addr in addresses:
+            if abs(bundles[addr.cluster_key].effective_start_epoch - global_eff_start) > 1e-6:
+                bundles[addr.cluster_key] = _load(addr.directory, global_effective_start_override=global_eff_start)
 
-    clean_prefix = validate_dns_label(namespace_prefix, "namespace prefix")
-    mgr_ns = validate_dns_label(f"{clean_prefix}-mgr", "manager namespace")
-    mgr_prom_port = compute_prometheus_port(base_port, base_prometheus_port)
-    mgr_reg_port = compute_registry_port(base_port, base_registry_port)
+    mgr_bundle = bundles[MANAGEMENT_CLUSTER_KEY]
+    wrk_bundles = {w_name: bundles[w_name] for w_name in worker_order}
 
-    worker_specs: list[MultiKueueWorkerSpec] = []
-    worker_bundle_map: dict[str, MultiKueueWorkerBundle] = {}
-    worker_order = [c_name for c_name, _, _ in worker_entries]
-
-    mgr_origin = "multikueue"
-    if mgr_bundle.kueue_configuration and mgr_bundle.kueue_configuration.multikueue_raw:
-        raw_orig = str(mgr_bundle.kueue_configuration.multikueue_raw.get("origin") or "").strip()
-        if raw_orig:
-            mgr_origin = raw_orig
-
-    initial_links, handled_worker_keys = _match_initial_links(
+    mk_raw_cfg = mgr_bundle.kueue_configuration.multikueue_raw if mgr_bundle.kueue_configuration else None
+    mgr_origin = str((mk_raw_cfg or {}).get("origin") or "").strip() or DEFAULT_MULTIKUEUE_ORIGIN
+    initial_links, linked_worker_keys = _match_initial_links(
         mgr_bundle, wrk_bundles, worker_order, default_origin=mgr_origin
     )
 
-    for idx, (c_name, _w_dir, sec_name) in enumerate(worker_entries, start=1):
-        wb = wrk_bundles[c_name]
-        w_ns = validate_dns_label(f"{clean_prefix}-{c_name}", f"worker '{c_name}' chamber namespace")
-        w_api_port = int(base_port) + idx
-        w_prom_port = compute_prometheus_port(w_api_port, mgr_prom_port + idx)
-        w_reg_port = compute_registry_port(w_api_port, mgr_reg_port + idx)
-        if not (NODEPORT_MIN <= w_reg_port <= NODEPORT_MAX):
-            raise ValueError(
-                f"Worker '{c_name}' registry port {w_reg_port} falls outside {NODEPORT_MIN}..{NODEPORT_MAX}; adjust --base-port."
-            )
+    worker_specs: list[MultiKueueWorkerSpec] = []
+    worker_bundle_map: dict[str, MultiKueueWorkerBundle] = {}
+    for addr in worker_addrs:
+        wb = wrk_bundles[addr.cluster_key]
         n_cnt, n_cpu, n_mem, n_pods = _summarize_worker_node_geometry(wb.nodes)
         w_spec = MultiKueueWorkerSpec(
-            cluster_name=c_name,
-            chamber_namespace=w_ns,
-            apiserver_port=w_api_port,
-            prometheus_port=w_prom_port,
-            registry_port=w_reg_port,
-            secret_name=sec_name,
+            cluster_name=addr.cluster_key,
+            chamber_namespace=addr.chamber_namespace,
+            apiserver_port=addr.apiserver_port,
+            prometheus_port=addr.prometheus_port,
+            registry_port=addr.registry_port,
+            secret_name=addr.secret_name,
             node_count=n_cnt,
             node_cpu=n_cpu,
             node_memory_gb=n_mem,
             node_pods=n_pods,
         )
         worker_specs.append(w_spec)
-        h_keys = handled_worker_keys.get(c_name, set())
-        local_iwls = [
-            iwl
-            for iwl in wb.initial_workloads
-            if (iwl.namespace, iwl.workload_name) not in h_keys
-        ]
-        worker_bundle_map[c_name] = MultiKueueWorkerBundle(
-            cluster_name=c_name,
-            secret_name=sec_name,
-            chamber_namespace=w_ns,
+        linked = linked_worker_keys[addr.cluster_key]
+        worker_bundle_map[addr.cluster_key] = MultiKueueWorkerBundle(
+            cluster_name=addr.cluster_key,
             bundle=wb,
             worker_spec=w_spec,
-            multikueue_initial_workload_keys=h_keys,
-            local_initial_workloads=local_iwls,
+            local_initial_workloads=[
+                iwl for iwl in wb.initial_workloads if (iwl.namespace, iwl.workload_name) not in linked
+            ],
         )
 
-    ac_names = sorted(mgr_bundle.admission_checks.keys())
-    mk_cfg_names = sorted(mgr_bundle.multikueue_configs.keys())
-    primary_cq = mgr_bundle.cluster_queue_names[0] if mgr_bundle.cluster_queue_names else "default-cq"
-    primary_lq = "default-lq"
-    for doc in mgr_bundle.prereq_and_queue_docs:
-        if doc.get("kind") == "LocalQueue":
-            primary_lq = str((doc.get("metadata") or {}).get("name") or primary_lq)
-            break
-
+    primary_lq = next(
+        (
+            str((doc.get("metadata") or {}).get("name") or "")
+            for doc in mgr_bundle.prereq_and_queue_docs
+            if doc.get("kind") == "LocalQueue"
+        ),
+        "",
+    )
     topology = MultiKueueTopology(
-        manager_namespace=mgr_ns,
-        manager_apiserver_port=int(base_port),
-        manager_prometheus_port=mgr_prom_port,
-        manager_registry_port=mgr_reg_port,
+        manager_namespace=mgr_addr.chamber_namespace,
+        manager_apiserver_port=mgr_addr.apiserver_port,
+        manager_prometheus_port=mgr_addr.prometheus_port,
+        manager_registry_port=mgr_addr.registry_port,
         workers=worker_specs,
         workload_namespace=mgr_bundle.primary_workload_namespace,
         resource_flavor_name=DEFAULT_FLAVOR_NAME,
-        cluster_queue_name=primary_cq,
-        local_queue_name=primary_lq,
-        admission_check_name=ac_names[0] if ac_names else DEFAULT_MULTIKUEUE_ADMISSION_CHECK_NAME,
-        multikueue_config_name=mk_cfg_names[0] if mk_cfg_names else DEFAULT_MULTIKUEUE_CONFIG_NAME,
+        cluster_queue_name=mgr_bundle.cluster_queue_names[0] if mgr_bundle.cluster_queue_names else "default-cq",
+        local_queue_name=primary_lq or "default-lq",
+        admission_check_name=min(mgr_bundle.admission_checks, default=DEFAULT_MULTIKUEUE_ADMISSION_CHECK_NAME),
+        multikueue_config_name=min(mgr_bundle.multikueue_configs, default=DEFAULT_MULTIKUEUE_CONFIG_NAME),
         queueing_strategy=mgr_bundle.queueing_strategy,
     )
 
-    global_t_end = max(
-        [mgr_bundle.t_end_epoch, *(b.t_end_epoch for b in wrk_bundles.values())],
-        default=global_t0_epoch,
-    )
     return MultiKueueScenarioBundle(
         scenario_dir=resolved_dir,
         management=mgr_bundle,
@@ -458,5 +486,5 @@ def load_multikueue_scenario_bundle(
         initial_links=initial_links,
         global_t0_epoch=global_t0_epoch,
         global_effective_start_epoch=global_eff_start,
-        global_t_end_epoch=global_t_end,
+        global_t_end_epoch=max((b.t_end_epoch for b in bundles.values()), default=global_t0_epoch),
     )

@@ -7,10 +7,10 @@
 | Dimension | Summary |
 | :--- | :--- |
 | **Scenario Directory** | `testscenarios/self-test-multikueue/mk29-failure-2w-stuck-pods-and-node-taint-wfpr/worker-02` |
-| **Raw Event Counts** | `infra.json`: **10** events · `workflows.json`: **0** events · `execution-time.json`: **0** events |
-| **Cluster Capacity** | **4 nodes** · `64 cores` · `256 GiB` · `16` `google.com/tpu` (1 distinct node group) |
+| **Raw Event Counts** | `infra.json`: **12** events · `workflows.json`: **0** events · `execution-time.json`: **0** events |
+| **Cluster Capacity** | **6 nodes** · `96 cores` · `384 GiB` · `24` `google.com/tpu` (1 distinct node group) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
-| **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 4 nodes (initial `cpu` utilization: **0.00%**) |
+| **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 6 nodes (initial `cpu` utilization: **0.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **0** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **1** `WorkloadPriorityClass`(es) |
 | **Kueue Controller `Configuration`** | `fairSharing`: **disabled globally** (`Classical Preemption`) · `admissionFairSharing`: disabled |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:00Z` $\rightarrow$ `2026-07-01T00:00:00Z`) |
@@ -24,27 +24,27 @@
 
 ## 2. Cluster Nodes & Distinct Node Groups
 
-The cluster contains **4** `v1/Node` objects partitioned into **1** distinct hardware/label configuration group(s).
+The cluster contains **6** `v1/Node` objects partitioned into **1** distinct hardware/label configuration group(s).
 
 ### 2.1 Aggregate Physical Cluster Capacity & Allocatable Resources
 
 | Resource | Total Capacity | Total Allocatable | Per-Node Average (Capacity) |
 | :--- | ---: | ---: | ---: |
-| `nodes` | **4** | **4** | `1` |
-| `cpu` | **64 cores** | **64 cores** | 16 cores |
-| `memory` | **256 GiB** | **256 GiB** | 64 GiB |
-| `pods` | **440** | **440** | 110 |
-| `google.com/tpu` | **16** | **16** | 4 |
+| `nodes` | **6** | **6** | `1` |
+| `cpu` | **96 cores** | **96 cores** | 16 cores |
+| `memory` | **384 GiB** | **384 GiB** | 64 GiB |
+| `pods` | **660** | **660** | 110 |
+| `google.com/tpu` | **24** | **24** | 4 |
 
 ### 2.2 Summary of Distinct Node Groups
 
 | Group | Node Count | Share | Sample Node Name | `cpu` / Node | `memory` / Node | `pods` / Node | `google.com/tpu` / Node | Key Identifying Labels |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | :--- |
-| **Group 1: accel=`tpu-v7x-mk`** | **4** | 100.0% | `w02-node-00` | `16` | `64Gi` | `110` | 4 | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-mk`, `kubernetes.io/role=agent`, `kueue-optimizer.gke.io/node-role=agent`, `type=kwok` |
+| **Group 1: accel=`tpu-v7x-mk`** | **6** | 100.0% | `w02-node-00` | `16` | `64Gi` | `110` | 4 | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-mk`, `kubernetes.io/role=agent`, `kueue-optimizer.gke.io/node-role=agent`, `type=kwok` |
 
 ### 2.3 Sample Node Manifest (YAML) from Each Distinct Group
 
-#### Group 1: accel=`tpu-v7x-mk` — Sample Node `w02-node-00` (4 nodes in group)
+#### Group 1: accel=`tpu-v7x-mk` — Sample Node `w02-node-00` (6 nodes in group)
 
 ```yaml
 apiVersion: v1
@@ -137,8 +137,8 @@ waitForPodsReady:
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-mk` | `*(standalone)*` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
-| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **64 cores** (100.0% of cluster) | **256 GiB** (100.0% of cluster) | **16** (100.0% of cluster) | — | — |
+| `cq-mk` | `*(standalone)*` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **96 cores** | **384 GiB** | **24** | unbounded (default) | `Never` / `Never` / `Never` |
+| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **96 cores** (100.0% of cluster) | **384 GiB** (100.0% of cluster) | **24** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
 
@@ -174,9 +174,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 | Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 0.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `google.com/tpu` | 16 | `0.00` `google.com/tpu`-h | `0s` | n/a ($T_{\text{test}}=0$) | 0.00% |
-| **`cpu`** *(bottleneck)* | 64 cores | `0.00` core-h | `0s` | n/a ($T_{\text{test}}=0$) | **0.00%** |
-| `memory` | 256 GiB | `0.00` GiB-h | `0s` | n/a ($T_{\text{test}}=0$) | 0.00% |
+| `google.com/tpu` | 24 | `0.00` `google.com/tpu`-h | `0s` | n/a ($T_{\text{test}}=0$) | 0.00% |
+| **`cpu`** *(bottleneck)* | 96 cores | `0.00` core-h | `0s` | n/a ($T_{\text{test}}=0$) | **0.00%** |
+| `memory` | 384 GiB | `0.00` GiB-h | `0s` | n/a ($T_{\text{test}}=0$) | 0.00% |
 
 #### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 

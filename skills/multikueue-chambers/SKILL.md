@@ -176,9 +176,16 @@ python3 deploy/scripts/testrunner.py \
   --scrape-output-dir /tmp/mk30-scrape --scrape-hash-names \
   --metrics-json-out /tmp/mk30-report.json
 
+# Tear down chambers left by --no-cleanup or an interrupted run (same prefix and base port as the run):
+python3 deploy/scripts/testrunner.py --cleanup \
+  testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures \
+  --namespace-prefix mk30 --base-port 16740
+
 # Verify the 30-scenario MultiKueue self-test suite is in sync:
 make self-tests-multikueue-check
 ```
+
+Limits of MultiKueue replay (see `TESTRUNNER.md`): scheduled workflow `Update` events are not replayed (a warning is printed), `--cleanup-workloads` is rejected, and `--skip-chamber-deploy` cannot be combined with a scenario `Configuration` or controller flags. With `--scrape-hash-names`, all scrapers of one run share a random per-run salt, so hashed names link across the run's clusters but not across runs.
 
 ---
 

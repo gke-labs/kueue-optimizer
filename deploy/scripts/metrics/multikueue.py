@@ -16,13 +16,15 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import dataclass, field
+import math
+import sys
 import time
 from typing import Any
 
-from chamber.parsers import compute_prometheus_port, format_num
+from chamber.parsers import format_num
 from metrics.aggregations import (
     report_aggregated_evictions_and_reclaims,
     report_aggregated_quota_utilization,
@@ -64,6 +66,8 @@ class ChamberMetricsPayload:
     end_hist_by_name: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     start_hist_by_name: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     snapshot: dict[str, Any] | None = None
+    # Why Prometheus data is missing or partial for this chamber ("" when every query succeeded).
+    prometheus_error: str = ""
 
 
 @dataclass
@@ -146,16 +150,17 @@ def _fetch_single_chamber_payload(
     baseline_time: float,
     query_end: float,
     step: float,
-    include_prometheus: bool = True,
 ) -> ChamberMetricsPayload:
     range_by_name: dict[str, list[dict[str, Any]]] = {}
     end_hist_by_name: dict[str, list[dict[str, Any]]] = {}
     start_hist_by_name: dict[str, list[dict[str, Any]]] = {}
+    prometheus_error = ""
 
-    if include_prometheus and (target.prometheus_url or target.chamber_namespace):
+    if target.prometheus_url or target.chamber_namespace:
         client: PrometheusClient | None = None
         try:
-            client = PrometheusClient(target.prometheus_url, target.chamber_namespace)
+            # Never fall back to a shared localhost port: each chamber must be read from its own Prometheus.
+            client = PrometheusClient(target.prometheus_url, target.chamber_namespace, probe_default_ports=False)
             range_by_name = _index_series_by_name(
                 client.query_range(PROM_RANGE_EXPR, baseline_time, query_end, step=step)
             )
@@ -171,8 +176,16 @@ def _fetch_single_chamber_payload(
             )
             end_hist_by_name = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, query_end))
             start_hist_by_name = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, baseline_time))
-        except Exception:
-            pass
+        except Exception as exc:
+            # Best effort: an unreachable chamber (for example a worker in a simulated outage) must not abort
+            # the fleet report, but the gap is recorded so missing data is never mistaken for measured zeros.
+            prometheus_error = f"{type(exc).__name__}: {exc}"
+            print(
+                f"WARNING: Prometheus metrics unavailable or partial for chamber '{target.chamber_namespace}' "
+                f"({target.cluster_name}): {prometheus_error}",
+                file=sys.stderr,
+                flush=True,
+            )
         finally:
             if client is not None:
                 client.close()
@@ -189,6 +202,7 @@ def _fetch_single_chamber_payload(
         end_hist_by_name=end_hist_by_name,
         start_hist_by_name=start_hist_by_name,
         snapshot=snapshot,
+        prometheus_error=prometheus_error,
     )
 
 
@@ -242,10 +256,11 @@ def collect_multikueue_metrics(
     workers_map: dict[str, ChamberMetricsPayload] = {}
     for wt in worker_targets:
         payload = results[wt.cluster_name]
-        if payload.snapshot is None and wt.cluster_name in pre_snaps and pre_snaps[wt.cluster_name] is not None:
-            payload.snapshot = pre_snaps[wt.cluster_name]
-        elif wt.cluster_name in pre_snaps and pre_snaps[wt.cluster_name] is not None and not payload.snapshot.get("nodes"):
-            payload.snapshot = pre_snaps[wt.cluster_name]
+        pre_snap = pre_snaps.get(wt.cluster_name)
+        # A worker that cannot be listed at report time (for example during an outage) falls back to the
+        # last snapshot captured while it was reachable.
+        if pre_snap is not None and not (payload.snapshot or {}).get("nodes"):
+            payload.snapshot = pre_snap
         workers_map[wt.cluster_name] = payload
 
     return MultiKueueMetricsBundle(
@@ -261,7 +276,9 @@ def collect_multikueue_metrics(
 def _snap_ts_to_grid(ts: float, start_epoch: float, step: float) -> float:
     if step <= 0.0:
         return round(float(ts), 3)
-    bucket = round((float(ts) - float(start_epoch)) / float(step))
+    # Round half up: Python's banker's rounding would merge two neighbouring samples that sit exactly
+    # half a step off the grid (query ranges start one second before `start_epoch`, so step=2 does).
+    bucket = math.floor((float(ts) - float(start_epoch)) / float(step) + 0.5)
     return round(float(start_epoch) + bucket * float(step), 3)
 
 
@@ -288,12 +305,12 @@ def _merge_worker_range_series(
                 }
                 s_copy["metric"]["kueue_optimizer_worker"] = w_name
                 if scope_quota_labels:
-                    orig_cq = str(s_copy["metric"].get("cluster_queue") or "").strip()
-                    if orig_cq:
-                        s_copy["metric"]["cluster_queue"] = f"{w_name}/{orig_cq}"
-                    orig_coh = str(s_copy["metric"].get("cohort") or "").strip()
-                    if orig_coh:
-                        s_copy["metric"]["cohort"] = f"{w_name}/{orig_coh}"
+                    # Scope every queue and cohort reference, including the hierarchy labels, so parent
+                    # cohorts still resolve and nested cohort quota is not counted once per level.
+                    for scoped_label in ("cluster_queue", "cohort", "parent_cohort", "root_cohort"):
+                        orig_val = str(s_copy["metric"].get(scoped_label) or "").strip()
+                        if orig_val:
+                            s_copy["metric"][scoped_label] = f"{w_name}/{orig_val}"
                     aligned_vals: list[list[Any]] = []
                     for pt in raw_s.get("values") or []:
                         if len(pt) < 2:
@@ -470,7 +487,7 @@ def aggregate_multikueue_dispatch_and_load_balance(
             str(tot_wrk_adm),
             str(tot_wrk_fin),
             str(tot_evict),
-            "100.0%" if denom_share > 0 else "0.0%",
+            "100.0%" if (tot_wrk_adm or tot_mgr_adm) else "0.0%",
         ]
     )
 
@@ -750,7 +767,7 @@ def synthesize_multikueue_worker_snapshots(
 def aggregate_fleet_saturation(
     bundle: MultiKueueMetricsBundle,
 ) -> dict[str, Any]:
-    """Compute Fleet Total and per-worker effective uninterrupted saturation (Section 5.4)."""
+    """Compute fleet and per-worker effective uninterrupted saturation (report Section 5)."""
     worker_snaps, fleet_snap, provenance = synthesize_multikueue_worker_snapshots(bundle)
     fleet_rows, fleet_subtitle = report_effective_uninterrupted_saturation(
         fleet_snap,
@@ -826,6 +843,12 @@ def compute_multikueue_report(
             "queryEndEpoch": bundle.query_end_epoch,
             "durationSec": max(0.0, bundle.end_epoch - bundle.start_epoch),
             "stepSec": bundle.step,
+            "collectionWarnings": [
+                f"Prometheus data for '{payload.name}' ({payload.namespace}) is missing or partial: "
+                f"{payload.prometheus_error}"
+                for payload in [bundle.manager, *(w for _name, w in sorted(bundle.workers.items()))]
+                if payload is not None and payload.prometheus_error
+            ],
         },
         "dispatchRows": dispatch_rows,
         "dispatchSummary": dispatch_summary,
@@ -867,6 +890,8 @@ def print_multikueue_report(report: dict[str, Any]) -> None:
         print(f"Workloads Submitted:  {meta['jobsetCount']} JobSets ({meta['totalPods']} total pods)")
     print(f"Eval Window:          {start_iso} -> {end_iso} ({meta['durationSec']:.1f}s)")
     print(f"Prometheus Query End: {q_end_iso} (step={meta['stepSec']:g}s)")
+    for warning in meta.get("collectionWarnings") or []:
+        print(f"WARNING: {warning}")
     print("================================================================================")
 
     print("")
@@ -1037,12 +1062,6 @@ def print_multikueue_report(report: dict[str, Any]) -> None:
     print("================================================================================")
 
 
-def resolve_default_prometheus_url(port: int | None) -> str | None:
-    if port is None:
-        return None
-    return f"http://127.0.0.1:{int(port)}"
-
-
 def build_worker_targets_from_args(
     *,
     worker_namespaces: list[str],
@@ -1077,6 +1096,9 @@ def build_worker_targets_from_args(
             f"--worker-namespaces count ({n})."
         )
 
+    if worker_cluster_names and len(set(worker_cluster_names)) != n:
+        raise ValueError(f"--worker-cluster-names must be unique, got {worker_cluster_names}.")
+
     pad_width = 3 if n >= 100 else 2
     targets: list[WorkerTarget] = []
     for idx, w_ns in enumerate(worker_namespaces):
@@ -1100,9 +1122,3 @@ def build_worker_targets_from_args(
             )
         )
     return targets
-
-
-def infer_worker_prometheus_ports(base_apiserver_port: int, worker_count: int) -> list[int]:
-    """Return default Prometheus port-forward ports for workers 1..worker_count."""
-    mgr_prom = compute_prometheus_port(base_apiserver_port, None)
-    return [mgr_prom + i for i in range(1, worker_count + 1)]

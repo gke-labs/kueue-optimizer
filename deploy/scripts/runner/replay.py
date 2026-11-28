@@ -24,7 +24,7 @@ import json
 import re
 import signal
 import time
-from typing import Any
+from typing import Any, NamedTuple
 import urllib.parse
 
 from chamber.constants import validate_dns_label
@@ -123,6 +123,58 @@ class _SubmittedBatchRecord:
     submitted_mono: float
     pre_existing_wl_keys: frozenset[tuple[str, str]] = frozenset()
     last_probe_mono: float = 0.0
+
+
+class CreationBatchPlan(NamedTuple):
+    """How to create one batch of due workflows (see `plan_creation_batch`)."""
+
+    create_now: list[ScheduledWorkflowItem]
+    deferred: list[ScheduledWorkflowItem]  # later creation-epoch tiers; re-queue them unchanged
+    max_workers: int  # 1 = sequential creation to keep order without spacing
+    wait_next_second: bool  # hold further creations until the next wall-clock second
+
+
+def plan_creation_batch(
+    due_batch: list[ScheduledWorkflowItem],
+    max_run_seconds: float | None,
+) -> CreationBatchPlan:
+    """Decide how to create a due batch while preserving exact creationTime FIFO order.
+
+    Kubernetes creationTimestamps have one-second resolution, so a small batch (<= 24 workflows) spanning
+    2..12 distinct creation epochs is spaced one epoch tier per wall-clock second: only the earliest tier
+    is created now. When the run is too short to afford that spacing the batch is created sequentially,
+    and a single-epoch or large batch is created in parallel. Sorts `due_batch` in place.
+    """
+    due_batch.sort(key=lambda x: (round(x.target_wall_offset_sec, 6), x.creation_epoch, x.seq))
+    distinct_c_epochs: list[float] = []
+    for x in due_batch:
+        c_sec = round(float(x.creation_epoch), 3)
+        if not distinct_c_epochs or abs(c_sec - distinct_c_epochs[-1]) > 1e-3:
+            distinct_c_epochs.append(c_sec)
+
+    can_space_fifo = (
+        1 < len(distinct_c_epochs) <= 12
+        and len(due_batch) <= 24
+        and (max_run_seconds is None or max_run_seconds >= len(distinct_c_epochs) * 2.5)
+    )
+    if can_space_fifo:
+        groups: list[list[ScheduledWorkflowItem]] = []
+        for x in due_batch:
+            if not groups or abs(float(x.creation_epoch) - float(groups[-1][0].creation_epoch)) > 1e-3:
+                groups.append([x])
+            else:
+                groups[-1].append(x)
+        first_grp = groups[0]
+        deferred = [it_g for grp in groups[1:] for it_g in grp]
+        return CreationBatchPlan(first_grp, deferred, min(24, max(1, len(first_grp))), True)
+    if len(distinct_c_epochs) > 1 and len(due_batch) <= 24:
+        return CreationBatchPlan(due_batch, [], 1, False)
+    return CreationBatchPlan(due_batch, [], 24, False)
+
+
+def seconds_until_next_creation_second() -> float:
+    """Wall seconds to wait so the next created object gets a strictly later creationTimestamp second."""
+    return max(0.05, 1.02 - (time.time() % 1.0))
 
 
 def _workload_name_matches_owner(wl_name: str, kind: str, owner_name: str) -> bool:
@@ -2663,46 +2715,21 @@ def run_scenario_replay(
                 due_batch = []
 
             if due_batch:
-                # Preserve exact creationTime FIFO order across small batches: group by creation_epoch
-                # and space distinct creation_epoch tiers across whole RFC3339 seconds when small (<= 12).
-                due_batch.sort(key=lambda x: (round(x.target_wall_offset_sec, 6), x.creation_epoch, x.seq))
-                distinct_c_epochs: list[float] = []
-                for x in due_batch:
-                    c_sec = round(float(x.creation_epoch), 3)
-                    if not distinct_c_epochs or abs(c_sec - distinct_c_epochs[-1]) > 1e-3:
-                        distinct_c_epochs.append(c_sec)
-
-                can_space_fifo = (
-                    1 < len(distinct_c_epochs) <= 12
-                    and len(due_batch) <= 24
-                    and (max_run_seconds is None or max_run_seconds >= len(distinct_c_epochs) * 2.5)
+                # Create only the earliest creation_epoch tier now. Later tiers go back onto event_heap
+                # unchanged and wait behind fifo_gate_wall_sec, which is set from the moment this tier
+                # was actually created. Infra/delete events, --duration and SIGINT stay responsive, a
+                # slow status poll cannot put two tiers into the same second, and a workflow that
+                # becomes due meanwhile is sorted behind the waiting tiers instead of passing them.
+                batch_plan = plan_creation_batch(due_batch, max_run_seconds)
+                mgr.apply_manifests_parallel(
+                    [it_g.manifest for it_g in batch_plan.create_now],
+                    max_workers=batch_plan.max_workers,
                 )
-                if can_space_fifo:
-                    groups: list[list[ScheduledWorkflowItem]] = []
-                    for x in due_batch:
-                        if not groups or abs(float(x.creation_epoch) - float(groups[-1][0].creation_epoch)) > 1e-3:
-                            groups.append([x])
-                        else:
-                            groups[-1].append(x)
-                    # Create only the earliest creation_epoch tier now. Later tiers go back onto event_heap
-                    # unchanged and wait behind fifo_gate_wall_sec, which is set from the moment this tier
-                    # was actually created. Infra/delete events, --duration and SIGINT stay responsive, a
-                    # slow status poll cannot put two tiers into the same second, and a workflow that
-                    # becomes due meanwhile is sorted behind the waiting tiers instead of passing them.
-                    first_grp = groups[0]
-                    mgr.apply_manifests_parallel(
-                        [it_g.manifest for it_g in first_grp],
-                        max_workers=min(24, max(1, len(first_grp))),
-                    )
-                    for grp in groups[1:]:
-                        for it_g in grp:
-                            heapq.heappush(event_heap, it_g)
-                    fifo_gate_wall_sec = (time.monotonic() - t0_mono) + max(0.05, 1.02 - (time.time() % 1.0))
-                    due_batch = first_grp
-                elif len(distinct_c_epochs) > 1 and len(due_batch) <= 24:
-                    mgr.apply_manifests_parallel([item.manifest for item in due_batch], max_workers=1)
-                else:
-                    mgr.apply_manifests_parallel([item.manifest for item in due_batch], max_workers=24)
+                for it_g in batch_plan.deferred:
+                    heapq.heappush(event_heap, it_g)
+                if batch_plan.wait_next_second:
+                    fifo_gate_wall_sec = (time.monotonic() - t0_mono) + seconds_until_next_creation_second()
+                due_batch = batch_plan.create_now
 
                 now_off = time.monotonic() - t0_mono
                 for item in due_batch:

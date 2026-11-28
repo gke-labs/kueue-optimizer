@@ -95,15 +95,27 @@ flowchart TD
 | `--dry-run` | `False` | Prints the full scenario outline and generated YAML manifests without touching any cluster (always takes precedence over `--cleanup` / `--cleanup-workloads`). |
 | `--scrape-output-dir` | `""` | Attaches `scraper/cluster-scraper` at exact chamber `t0` (right after queues and initial `t0` workloads/pods are active) and flushes live `infra.json`, `workflows.json`, and `execution-time.json` cleanly when replay finishes (in MultiKueue mode, scrapes management and every active worker in parallel into `<dir>/management/` and `<dir>/<worker>/`). |
 | `--scrape-interval-sec` | `30s` | Periodic infrastructure reconciliation interval passed to `cluster-scraper --interval` when `--scrape-output-dir` is set. |
-| `--scrape-hash-names` | `False` | Passes `--hash-names` to `cluster-scraper` when `--scrape-output-dir` is set (and shares a deterministic `KUEUE_OPTIMIZER_HASH_SALT` across management + worker scrapers so `h-...` hashes link cleanly across clusters). |
+| `--scrape-hash-names` | `False` | Passes `--hash-names` to `cluster-scraper` when `--scrape-output-dir` is set (in MultiKueue mode all management + worker scrapers of one run share a single random `KUEUE_OPTIMIZER_HASH_SALT`, generated per run and kept only in the scraper processes' environment, so `h-...` hashes link across clusters but not across runs; a value already exported by the operator is reused). |
 | `--scraper-bin` | `scraper/cluster-scraper` | Path to compiled `cluster-scraper` binary used when `--scrape-output-dir` is set. |
 | `--namespace-prefix` | Auto (`kueue-optimizer-mk`) | Host namespace prefix (`<prefix>-mgr`, `<prefix>-worker-01`, ...) when replaying a multi-cluster MultiKueue scenario directory (`management/infra.json` + worker subdirectories). |
-| `--base-port` | `16450` | Starting localhost API-server port when deploying a multi-cluster MultiKueue federation (`<base-port>` for management, `<base-port> + i` for workers). |
+| `--base-port` | Value of `--port` (`16443`) | Starting localhost API-server port when deploying a multi-cluster MultiKueue federation (`<base-port>` for management, `<base-port> + i` for workers). |
 | `--worker-lost-timeout` | Scenario `Configuration` (else Kueue default) | Overrides `Configuration.multiKueue.workerLostTimeout` on the MultiKueue management chamber (scaled by `1 / --speedup`). |
 | `--multikueue-gc-interval` | Scenario `Configuration` (else Kueue default) | Overrides `Configuration.multiKueue.gcInterval` on the MultiKueue management chamber (scaled by `1 / --speedup`). |
-| `--metrics-json-out` | `""` | Writes the structured MultiKueue fleet & worker JSON metrics report when running a multi-cluster MultiKueue scenario. |
-| `--cleanup-workloads` | `False` | Deletes only scenario workloads/queues/namespaces inside `kwok-kube-apiserver` while keeping the chamber running. |
+| `--metrics-json-out` | `""` | Writes the structured MultiKueue fleet & worker JSON metrics report when running a multi-cluster MultiKueue scenario (`metadata.collectionWarnings` lists every chamber whose Prometheus data was missing or partial). |
+| `--cleanup-workloads` | `False` | Deletes only scenario workloads/queues/namespaces inside `kwok-kube-apiserver` while keeping the chamber running. Not supported for MultiKueue scenario directories (use `--cleanup`). |
 | `--cleanup` | `False` | Tears down the host chamber namespace (verified strictly via `kueue-optimizer.gke.io/chamber=true`) and local kubeconfig (or all `management + workers` chambers for a MultiKueue scenario directory). |
+
+### MultiKueue Scenario Directories: Differences from Single-Chamber Runs
+
+A scenario directory with `management/infra.json` plus worker subdirectories is replayed as `1 + N` chambers (unless `--infra-file`, `--workflows-file`, or `--execution-time-file` is passed). The same flags apply, with these differences:
+
+- **Controller configuration:** every chamber resolves its Kueue controller settings with the single-chamber precedence (CLI flag > `FAIR_SHARING` environment variable > that cluster's own scenario `Configuration` > default). `--worker-lost-timeout` and `--multikueue-gc-interval` apply to the management chamber only.
+- **`--skip-chamber-deploy`:** rejected when any cluster carries a scenario `Configuration` or a controller flag is passed, because controller configuration is only applied at deploy time.
+- **`--cleanup`:** derives the chamber namespaces from the worker subdirectory names plus `--namespace-prefix` / `--base-port`, so pass the same values as for the run. A run started with `--no-cleanup` prints the exact command.
+- **Not replayed:** scheduled workflow `Update` events (`Deployment` scale, upgrade, pause) are skipped with a warning, and `--cleanup-workloads` is rejected.
+- **Worker outages:** while a worker cluster is down, workflow creations and infra events targeting it are skipped and logged, and its workloads are not awaited.
+- **Completion:** replay waits for every submitted workflow and every finite `t0` workload to reach `Finished`. A tracked `Workload` that stays absent for `10s` wall is treated as terminal (its parent was deleted); shorter gaps, such as Kueue re-creating a `Workload`, are ignored.
+- **Usage errors vs. failures:** invalid flags or scenario files exit with code `2` before any chamber is deployed; an error raised while chambers are running is reported as a failure, never as a usage error.
 
 ### Common Commands
 

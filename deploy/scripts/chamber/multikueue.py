@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import subprocess
@@ -81,6 +81,10 @@ PLACEHOLDER_WORKER_KUBECONFIG_TEMPLATE = (
     "    client-certificate-data: <worker-admin-cert-populated-at-runtime>\n"
     "    client-key-data: <worker-admin-key-populated-at-runtime>\n"
 )
+
+# Worker cluster names that would collide with the keys used for the management cluster in scenario
+# directories (`management/`) and in aggregated metrics snapshots (`manager`).
+RESERVED_WORKER_CLUSTER_NAMES: frozenset[str] = frozenset({"management", "manager"})
 
 
 @dataclass(frozen=True)
@@ -152,14 +156,6 @@ class MultiKueueTopology:
     def min_worker_memory_gb(self) -> int:
         return min((w.total_memory_gb for w in self.workers), default=0)
 
-    @property
-    def min_worker_pods(self) -> int:
-        return min((w.total_pods for w in self.workers), default=0)
-
-    @property
-    def all_chamber_namespaces(self) -> list[str]:
-        return [self.manager_namespace, *[w.chamber_namespace for w in self.workers]]
-
 
 @dataclass
 class MultiKueueFederation:
@@ -168,7 +164,6 @@ class MultiKueueFederation:
     topology: MultiKueueTopology
     manager: ChamberManager
     workers: dict[str, ChamberManager]
-    worker_kubeconfigs: dict[str, str] = field(default_factory=dict)
 
     @property
     def ordered_workers(self) -> list[tuple[MultiKueueWorkerSpec, ChamberManager]]:
@@ -279,6 +274,8 @@ def build_multikueue_topology(
     for idx in range(1, worker_count + 1):
         c_raw = worker_cluster_names[idx - 1] if worker_cluster_names else f"worker-{idx:0{pad_width}d}"
         c_name = validate_dns_label(c_raw, f"worker-{idx} cluster name")
+        if c_name in RESERVED_WORKER_CLUSTER_NAMES:
+            raise ValueError(f"Worker cluster name '{c_name}' is reserved for the management cluster.")
         if c_name in seen_clusters:
             raise ValueError(f"Duplicate worker cluster name: '{c_name}'")
         seen_clusters.add(c_name)
@@ -483,59 +480,61 @@ def create_multikueue_federation(
     manager_chamber_kwargs: dict[str, Any] | None = None,
     worker_chamber_kwargs: dict[str, dict[str, Any]] | None = None,
 ) -> MultiKueueFederation:
-    """Instantiate ChamberManager objects for the management chamber and all workers."""
+    """Instantiate ChamberManager objects for the management chamber and all workers.
+
+    `manager_chamber_kwargs` and `worker_chamber_kwargs[<cluster name>]` override the shared controller
+    settings per chamber with any `ChamberManager(...)` keyword; unknown keywords raise `TypeError`.
+    """
     mgr_img = (manager_kueue_image or "").strip() or kueue_image
     wrk_img = (worker_kueue_image or "").strip() or kueue_image
-    mgr_extra = dict(manager_chamber_kwargs or {})
+    shared_kwargs: dict[str, Any] = {
+        "enable_fair_sharing": enable_fair_sharing,
+        "fair_sharing_strategies": fair_sharing_strategies,
+        "kueue_feature_gates": kueue_feature_gates,
+        "kueue_integrations_frameworks": kueue_integrations_frameworks,
+    }
 
-    manager = ChamberManager(
-        chamber_namespace=topology.manager_namespace,
-        workload_namespace=topology.workload_namespace,
-        apiserver_port=topology.manager_apiserver_port,
-        prometheus_port=topology.manager_prometheus_port,
-        scrape_interval=scrape_interval,
-        registry_port=topology.manager_registry_port,
-        registry_memory_limit=registry_memory_limit,
-        kueue_image=mgr_img,
-        kueue_build_dir=kueue_build_dir if not mgr_img else None,
-        enable_fair_sharing=bool(mgr_extra.pop("enable_fair_sharing", enable_fair_sharing)),
-        fair_sharing_strategies=mgr_extra.pop("fair_sharing_strategies", fair_sharing_strategies),
-        admission_fair_sharing=mgr_extra.pop("admission_fair_sharing", None),
-        wait_for_pods_ready=mgr_extra.pop("wait_for_pods_ready", None),
-        multi_kueue_config=mgr_extra.pop("multi_kueue_config", None),
-        kueue_feature_gates=mgr_extra.pop("kueue_feature_gates", kueue_feature_gates),
-        kueue_resources_config=mgr_extra.pop("kueue_resources_config", None),
-        manage_jobs_without_queue_name=mgr_extra.pop("manage_jobs_without_queue_name", None),
-        kueue_integrations_frameworks=mgr_extra.pop(
-            "kueue_integrations_frameworks", kueue_integrations_frameworks
-        ),
-    )
-    workers: dict[str, ChamberManager] = {}
-    w_extras_map = worker_chamber_kwargs or {}
-    for w_spec in topology.workers:
-        w_extra = dict(w_extras_map.get(w_spec.cluster_name) or {})
-        workers[w_spec.cluster_name] = ChamberManager(
-            chamber_namespace=w_spec.chamber_namespace,
+    def _chamber(
+        namespace: str,
+        apiserver_port: int,
+        prometheus_port: int,
+        registry_port: int,
+        image: str | None,
+        overrides: dict[str, Any] | None,
+    ) -> ChamberManager:
+        return ChamberManager(
+            chamber_namespace=namespace,
             workload_namespace=topology.workload_namespace,
-            apiserver_port=w_spec.apiserver_port,
-            prometheus_port=w_spec.prometheus_port,
+            apiserver_port=apiserver_port,
+            prometheus_port=prometheus_port,
             scrape_interval=scrape_interval,
-            registry_port=w_spec.registry_port,
+            registry_port=registry_port,
             registry_memory_limit=registry_memory_limit,
-            kueue_image=wrk_img,
-            kueue_build_dir=kueue_build_dir if not wrk_img else None,
-            enable_fair_sharing=bool(w_extra.pop("enable_fair_sharing", enable_fair_sharing)),
-            fair_sharing_strategies=w_extra.pop("fair_sharing_strategies", fair_sharing_strategies),
-            admission_fair_sharing=w_extra.pop("admission_fair_sharing", None),
-            wait_for_pods_ready=w_extra.pop("wait_for_pods_ready", None),
-            multi_kueue_config=w_extra.pop("multi_kueue_config", None),
-            kueue_feature_gates=w_extra.pop("kueue_feature_gates", kueue_feature_gates),
-            kueue_resources_config=w_extra.pop("kueue_resources_config", None),
-            manage_jobs_without_queue_name=w_extra.pop("manage_jobs_without_queue_name", None),
-            kueue_integrations_frameworks=w_extra.pop(
-                "kueue_integrations_frameworks", kueue_integrations_frameworks
-            ),
+            kueue_image=image,
+            kueue_build_dir=kueue_build_dir if not image else None,
+            **{**shared_kwargs, **(overrides or {})},
         )
+
+    manager = _chamber(
+        topology.manager_namespace,
+        topology.manager_apiserver_port,
+        topology.manager_prometheus_port,
+        topology.manager_registry_port,
+        mgr_img,
+        manager_chamber_kwargs,
+    )
+    worker_overrides = worker_chamber_kwargs or {}
+    workers = {
+        w_spec.cluster_name: _chamber(
+            w_spec.chamber_namespace,
+            w_spec.apiserver_port,
+            w_spec.prometheus_port,
+            w_spec.registry_port,
+            wrk_img,
+            worker_overrides.get(w_spec.cluster_name),
+        )
+        for w_spec in topology.workers
+    }
     return MultiKueueFederation(topology=topology, manager=manager, workers=workers)
 
 
@@ -599,10 +598,12 @@ def _ensure_shared_kueue_build_tag(federation: MultiKueueFederation) -> None:
     for m in build_mgrs:
         assert m.kueue_build_dir is not None
         by_dir.setdefault(m.kueue_build_dir, []).append(m)
-    for src_dir, mgrs in by_dir.items():
-        if len(mgrs) <= 1:
-            continue
-        local_tag = "kueue-optimizer-multikueue-local:adhoc"
+    # Tag per federation (and per source directory) so concurrent federations built from different
+    # checkouts (for example A/B arms) never push each other's image.
+    shared_dirs = [(src_dir, mgrs) for src_dir, mgrs in by_dir.items() if len(mgrs) > 1]
+    for dir_idx, (src_dir, mgrs) in enumerate(shared_dirs):
+        suffix = f"-{dir_idx}" if len(shared_dirs) > 1 else ""
+        local_tag = f"kueue-optimizer-multikueue-local:{federation.topology.manager_namespace}{suffix}"
         cmd = ["docker", "build", "-t", local_tag]
         if (src_dir / "Dockerfile").is_file():
             cmd.extend(["-f", str(src_dir / "Dockerfile")])
@@ -713,69 +714,49 @@ def _summarize_condition(obj: dict[str, Any], cond_type: str = "Active") -> tupl
     return False, f"{cond_type} condition not yet reported"
 
 
+def _get_object(mgr: ChamberManager, path: str) -> tuple[dict[str, Any] | None, str]:
+    """GET one object; returns `(object, "")` on success or `(None, "GET HTTP <status>")`."""
+    st_code, raw = mgr.api_request("GET", path)
+    if st_code == 200 and raw:
+        return json.loads(raw.decode("utf-8")), ""
+    return None, f"GET HTTP {st_code}"
+
+
 def verify_multikueue_connectivity(
     federation: MultiKueueFederation,
 ) -> dict[str, Any]:
     """Query MultiKueueCluster, AdmissionCheck, ClusterQueue, and LocalQueue conditions on manager."""
     topo = federation.topology
     mgr = federation.manager
-    wl_ns = topo.workload_namespace
+    api = "/apis/kueue.x-k8s.io/v1beta2"
 
-    report: dict[str, Any] = {
-        "clusters": {},
-        "admissionCheck": {},
-        "clusterQueue": {},
-        "localQueue": {},
-        "allReady": False,
-    }
-
-    st_mc, raw_mc = mgr.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/multikueueclusters")
-    mc_by_name: dict[str, dict[str, Any]] = {}
-    if st_mc == 200 and raw_mc:
-        for it in json.loads(raw_mc.decode("utf-8")).get("items", []):
-            name = str((it.get("metadata") or {}).get("name") or "")
-            if name:
-                mc_by_name[name] = it
-
-    clusters_ok = True
+    listed_clusters = mgr.list_items(f"{api}/multikueueclusters")
+    mc_by_name = {str((it.get("metadata") or {}).get("name") or ""): it for it in listed_clusters or []}
+    missing_detail = "MultiKueueCluster missing" if listed_clusters is not None else "MultiKueueCluster list failed"
+    clusters: dict[str, dict[str, Any]] = {}
     for w_spec in topo.workers:
         item = mc_by_name.get(w_spec.cluster_name)
-        if item is None:
-            report["clusters"][w_spec.cluster_name] = {"active": False, "detail": "MultiKueueCluster missing"}
-            clusters_ok = False
-        else:
-            ok, detail = _summarize_condition(item, "Active")
-            report["clusters"][w_spec.cluster_name] = {"active": ok, "detail": detail}
-            clusters_ok = clusters_ok and ok
+        ok, detail = _summarize_condition(item, "Active") if item is not None else (False, missing_detail)
+        clusters[w_spec.cluster_name] = {"active": ok, "detail": detail}
 
-    st_ac, raw_ac = mgr.api_request(
-        "GET", f"/apis/kueue.x-k8s.io/v1beta2/admissionchecks/{topo.admission_check_name}"
+    report: dict[str, Any] = {"clusters": clusters}
+    singletons = (
+        ("admissionCheck", topo.admission_check_name, f"{api}/admissionchecks/{topo.admission_check_name}"),
+        ("clusterQueue", topo.cluster_queue_name, f"{api}/clusterqueues/{topo.cluster_queue_name}"),
+        (
+            "localQueue",
+            topo.local_queue_name,
+            f"{api}/namespaces/{topo.workload_namespace}/localqueues/{topo.local_queue_name}",
+        ),
     )
-    if st_ac == 200 and raw_ac:
-        ac_ok, ac_detail = _summarize_condition(json.loads(raw_ac.decode("utf-8")), "Active")
-    else:
-        ac_ok, ac_detail = False, f"GET HTTP {st_ac}"
-    report["admissionCheck"] = {"name": topo.admission_check_name, "active": ac_ok, "detail": ac_detail}
+    for key, name, path in singletons:
+        obj, error = _get_object(mgr, path)
+        ok, detail = _summarize_condition(obj, "Active") if obj is not None else (False, error)
+        report[key] = {"name": name, "active": ok, "detail": detail}
 
-    st_cq, raw_cq = mgr.api_request(
-        "GET", f"/apis/kueue.x-k8s.io/v1beta2/clusterqueues/{topo.cluster_queue_name}"
+    report["allReady"] = all(c["active"] for c in clusters.values()) and all(
+        report[key]["active"] for key, _name, _path in singletons
     )
-    if st_cq == 200 and raw_cq:
-        cq_ok, cq_detail = _summarize_condition(json.loads(raw_cq.decode("utf-8")), "Active")
-    else:
-        cq_ok, cq_detail = False, f"GET HTTP {st_cq}"
-    report["clusterQueue"] = {"name": topo.cluster_queue_name, "active": cq_ok, "detail": cq_detail}
-
-    st_lq, raw_lq = mgr.api_request(
-        "GET", f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{wl_ns}/localqueues/{topo.local_queue_name}"
-    )
-    if st_lq == 200 and raw_lq:
-        lq_ok, lq_detail = _summarize_condition(json.loads(raw_lq.decode("utf-8")), "Active")
-    else:
-        lq_ok, lq_detail = False, f"GET HTTP {st_lq}"
-    report["localQueue"] = {"name": topo.local_queue_name, "active": lq_ok, "detail": lq_detail}
-
-    report["allReady"] = bool(clusters_ok and ac_ok and cq_ok and lq_ok)
     return report
 
 
@@ -836,7 +817,7 @@ def configure_multikueue_federation(
             fair_sharing_weight=fair_sharing_weight,
         )
         w_mgr.sync_kwok_nodes(node_docs, remove_stale=True)
-        w_mgr.apply_and_wait_queues(queue_docs)
+        w_mgr.apply_and_wait_queues(queue_docs, timeout_sec=readiness_timeout_sec)
         kc_text = extract_worker_external_kubeconfig(w_mgr, prefer_cluster=True)
         return w_spec.cluster_name, kc_text
 
@@ -855,8 +836,6 @@ def configure_multikueue_federation(
         for fut in as_completed(futs):
             c_name, kc_text = fut.result()
             worker_kconfigs[c_name] = kc_text
-
-    federation.worker_kubeconfigs = worker_kconfigs
 
     mk_docs, mgr_queue_docs = build_manager_chamber_manifests(
         topo,
@@ -895,15 +874,13 @@ def configure_multikueue_federation(
 
 @dataclass
 class MultiKueueStatusSnapshot:
-    """Combined live status across management chamber and all connected worker chambers."""
+    """Combined live status across management chamber and all reachable worker chambers."""
 
     manager_status: ClusterStatusSnapshot
+    # Workers listed in `offline_workers` or whose status query failed are absent from this mapping.
     worker_statuses: dict[str, ClusterStatusSnapshot]
     dispatched_by_worker: dict[str, int]
     finished_by_worker: dict[str, int]
-    active_by_worker: dict[str, int]
-    failed_by_worker: dict[str, int]
-    unassigned_workloads: int = 0
 
 
 def query_multikueue_status(
@@ -917,54 +894,43 @@ def query_multikueue_status(
     wl_ns = federation.topology.workload_namespace
     dispatched_by_worker: dict[str, int] = {w.cluster_name: 0 for w in federation.topology.workers}
     finished_by_worker: dict[str, int] = {w.cluster_name: 0 for w in federation.topology.workers}
-    active_by_worker: dict[str, int] = {w.cluster_name: 0 for w in federation.topology.workers}
-    failed_by_worker: dict[str, int] = {w.cluster_name: 0 for w in federation.topology.workers}
-    unassigned = 0
 
     def _query_manager_with_dispatch() -> ClusterStatusSnapshot:
-        nonlocal unassigned
         snap = query_cluster_status(
             federation.manager,
             workload_namespaces=[wl_ns],
             include_kueue_workloads=include_kueue_workloads,
         )
-        st_wl, raw_wl = federation.manager.api_request(
-            "GET", f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{wl_ns}/workloads"
-        )
-        if st_wl == 200 and raw_wl:
-            for wl in json.loads(raw_wl.decode("utf-8")).get("items", []):
-                st = wl.get("status") or {}
-                cluster = str(st.get("clusterName") or "").strip()
-                if not cluster:
-                    nom = st.get("nominatedClusterNames") or []
-                    if nom:
-                        cluster = str(nom[0]).strip()
-                if not cluster:
-                    unassigned += 1
-                    continue
-                dispatched_by_worker[cluster] = dispatched_by_worker.get(cluster, 0) + 1
-                conds = {
-                    str(c.get("type")): c
+        workloads = federation.manager.list_items(f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{wl_ns}/workloads")
+        for wl in workloads or []:
+            st = wl.get("status") or {}
+            cluster = str(st.get("clusterName") or "").strip()
+            if not cluster:
+                nominated = st.get("nominatedClusterNames") or []
+                cluster = str(nominated[0]).strip() if nominated else ""
+            if not cluster:
+                continue
+            dispatched_by_worker[cluster] = dispatched_by_worker.get(cluster, 0) + 1
+            finished = next(
+                (
+                    c
                     for c in (st.get("conditions") or [])
-                    if isinstance(c, dict) and c.get("type")
-                }
-                fin = conds.get("Finished")
-                if fin and str(fin.get("status")) == "True":
-                    reason = str(fin.get("reason") or "").lower()
-                    if any(tok in reason for tok in ("fail", "error", "timeout")):
-                        failed_by_worker[cluster] = failed_by_worker.get(cluster, 0) + 1
-                    else:
-                        finished_by_worker[cluster] = finished_by_worker.get(cluster, 0) + 1
-                elif str((conds.get("Admitted") or {}).get("status")) == "True":
-                    active_by_worker[cluster] = active_by_worker.get(cluster, 0) + 1
+                    if isinstance(c, dict) and c.get("type") == "Finished" and str(c.get("status")) == "True"
+                ),
+                None,
+            )
+            # Workloads that finished with a failure reason are dispatched but not counted as finished.
+            if finished is not None and not any(
+                tok in str(finished.get("reason") or "").lower() for tok in ("fail", "error", "timeout")
+            ):
+                finished_by_worker[cluster] = finished_by_worker.get(cluster, 0) + 1
         return snap
 
     worker_statuses: dict[str, ClusterStatusSnapshot] = {}
     online_workers = [
         (w_spec, w_mgr) for w_spec, w_mgr in federation.ordered_workers if w_spec.cluster_name not in offline_set
     ]
-    pool_size = 1 + len(online_workers)
-    with ThreadPoolExecutor(max_workers=pool_size) as pool:
+    with ThreadPoolExecutor(max_workers=1 + len(online_workers)) as pool:
         mgr_fut = pool.submit(_query_manager_with_dispatch)
         worker_futs = {
             pool.submit(
@@ -979,15 +945,12 @@ def query_multikueue_status(
         for fut, c_name in worker_futs.items():
             try:
                 worker_statuses[c_name] = fut.result()
-            except Exception:
-                pass
+            except Exception:  # A worker whose API server just went away is reported as absent.
+                continue
 
     return MultiKueueStatusSnapshot(
         manager_status=mgr_status,
         worker_statuses=worker_statuses,
         dispatched_by_worker=dispatched_by_worker,
         finished_by_worker=finished_by_worker,
-        active_by_worker=active_by_worker,
-        failed_by_worker=failed_by_worker,
-        unassigned_workloads=unassigned,
     )

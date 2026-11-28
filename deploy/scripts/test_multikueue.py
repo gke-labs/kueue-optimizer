@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import redirect_stdout
+import dataclasses
 import io
 import json
 from pathlib import Path
@@ -61,6 +62,7 @@ from chamber.parsers import parse_k8s_quantity  # noqa: E402
 from metrics.multikueue import (  # noqa: E402
     ChamberMetricsPayload,
     MultiKueueMetricsBundle,
+    _snap_ts_to_grid,
     aggregate_fleet_saturation,
     aggregate_multikueue_dispatch_and_load_balance,
     aggregate_worker_and_manager_latencies,
@@ -238,6 +240,32 @@ class MultiKueueTopologyAndLifecycleTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             build_multikueue_topology(worker_count=3, base_registry_port=32766)
+        for reserved in ("management", "manager"):
+            with self.assertRaisesRegex(ValueError, "reserved for the management cluster"):
+                build_multikueue_topology(worker_count=2, worker_cluster_names=["worker-a", reserved])
+
+    def test_create_federation_applies_per_chamber_overrides_and_rejects_unknown_keys(self) -> None:
+        topo = build_multikueue_topology(worker_count=2)
+        fed = create_multikueue_federation(
+            topo,
+            enable_fair_sharing=True,
+            manager_chamber_kwargs={"enable_fair_sharing": False, "manage_jobs_without_queue_name": True},
+            worker_chamber_kwargs={"worker-02": {"kueue_feature_gates": {"TopologyAwareScheduling": True}}},
+        )
+        try:
+            self.assertFalse(fed.manager.enable_fair_sharing)
+            self.assertTrue(fed.manager.manage_jobs_without_queue_name)
+            self.assertTrue(fed.workers["worker-01"].enable_fair_sharing)
+            self.assertEqual(fed.workers["worker-01"].kueue_feature_gates, {})
+            self.assertEqual(fed.workers["worker-02"].kueue_feature_gates, {"TopologyAwareScheduling": True})
+            self.assertEqual(
+                fed.workers["worker-02"].kueue_integrations_frameworks, CHAMBER_INSTALLED_INTEGRATION_FRAMEWORKS
+            )
+        finally:
+            fed.close()
+        # A misspelt option fails loudly instead of being dropped.
+        with self.assertRaises(TypeError):
+            create_multikueue_federation(topo, manager_chamber_kwargs={"enable_fair_sharng": False})
 
     def test_managed_multikueue_chambers_partial_failure_cleans_only_created(self) -> None:
         topo = build_multikueue_topology(worker_count=3)
@@ -308,6 +336,8 @@ class MultiKueueTopologyAndLifecycleTests(unittest.TestCase):
                 self.nodes_synced = 0
                 self.queues_applied: list[str] = []
                 self.docs_applied: list[tuple[str, str]] = []
+                self.inactive_clusters: set[str] = set()
+                self.fail_cluster_list = False
                 self._tmp_pki = Path(tempfile.mkdtemp(prefix="mk-test-pki-"))
                 (self._tmp_pki / "external-kubeconfig").write_text(
                     f"apiVersion: v1\nkind: Config\nserver: https://kwok-kube-apiserver.{ns}.svc:6443\n",
@@ -339,17 +369,30 @@ class MultiKueueTopologyAndLifecycleTests(unittest.TestCase):
                 for d in docs:
                     self.docs_applied.append((d["kind"], d["metadata"]["name"]))
 
+            list_items = ChamberK8sClientMixin.list_items
+
             def api_request(self, method, path):
-                active_cond = {"conditions": [{"type": "Active", "status": "True", "reason": "Active", "message": "Connected"}]}
-                if path.endswith("/multikueueclusters"):
-                    payload = {
-                        "items": [
-                            {"metadata": {"name": w.cluster_name}, "status": active_cond}
-                            for w in topo.workers
-                        ]
-                    }
-                    return 200, json.dumps(payload).encode("utf-8")
-                return 200, json.dumps({"status": active_cond}).encode("utf-8")
+                def _status(active: bool) -> dict:
+                    cond = {"type": "Active", "status": "True" if active else "False", "reason": "Active"}
+                    return {"conditions": [{**cond, "message": "Connected" if active else "unreachable"}]}
+
+                api = "/apis/kueue.x-k8s.io/v1beta2"
+                if path == f"{api}/multikueueclusters":
+                    if self.fail_cluster_list:
+                        return 503, b""
+                    items = [
+                        {"metadata": {"name": w.cluster_name}, "status": _status(w.cluster_name not in self.inactive_clusters)}
+                        for w in topo.workers
+                    ]
+                    return 200, json.dumps({"items": items}).encode("utf-8")
+                # Only the exact objects named by the topology exist; any other path is a 404.
+                if path in (
+                    f"{api}/admissionchecks/{topo.admission_check_name}",
+                    f"{api}/clusterqueues/{topo.cluster_queue_name}",
+                    f"{api}/namespaces/{topo.workload_namespace}/localqueues/{topo.local_queue_name}",
+                ):
+                    return 200, json.dumps({"status": _status(True)}).encode("utf-8")
+                return 404, b"{}"
 
             def cleanup_tmp(self):
                 for p in self._tmp_pki.iterdir():
@@ -377,6 +420,24 @@ class MultiKueueTopologyAndLifecycleTests(unittest.TestCase):
             self.assertIn("ClusterQueue", mgr.queues_applied)
             self.assertIn("LocalQueue", mgr.queues_applied)
             self.assertTrue(verify_multikueue_connectivity(fed)["allReady"])
+
+            # Negative cases: an inactive cluster, a failed list request, and a missing queue object.
+            mgr.inactive_clusters = {"worker-02"}
+            diag = verify_multikueue_connectivity(fed)
+            self.assertFalse(diag["allReady"])
+            self.assertEqual(
+                {c: info["active"] for c, info in diag["clusters"].items()}, {"worker-01": True, "worker-02": False}
+            )
+            mgr.inactive_clusters = set()
+            mgr.fail_cluster_list = True
+            diag = verify_multikueue_connectivity(fed)
+            self.assertFalse(diag["allReady"])
+            self.assertEqual(diag["clusters"]["worker-01"]["detail"], "MultiKueueCluster list failed")
+            mgr.fail_cluster_list = False
+            other_topo = dataclasses.replace(topo, cluster_queue_name="no-such-cq")
+            diag = verify_multikueue_connectivity(MultiKueueFederation(topology=other_topo, manager=mgr, workers={}))
+            self.assertEqual(diag["clusterQueue"], {"name": "no-such-cq", "active": False, "detail": "GET HTTP 404"})
+            self.assertFalse(diag["allReady"])
         finally:
             mgr.cleanup_tmp()
             w1.cleanup_tmp()
@@ -658,6 +719,56 @@ class MultiKueueMetricsAggregationTests(unittest.TestCase):
         self.assertEqual(cpu_row[2], "16.67%")
         self.assertIn("completed=3 [12 pods]", sat["fleetSubtitle"])
 
+    def test_fleet_quota_hierarchical_cohorts_and_step2_grid(self) -> None:
+        def _pts(val: str) -> list[list[object]]:
+            return [[100.0, val], [110.0, val], [120.0, val]]
+
+        res = {"flavor": "default-flavor", "resource": "cpu"}
+        nested = {
+            "kueue_cohort_subtree_quota": [
+                self._range_series({"cohort": "root", **res}, _pts("100")),
+                self._range_series({"cohort": "child", **res}, _pts("40")),
+            ],
+            "kueue_cohort_subtree_resource_reservations": [
+                self._range_series({"cohort": "root", **res}, _pts("50")),
+                self._range_series({"cohort": "child", **res}, _pts("20")),
+            ],
+            "kueue_cohort_info": [
+                self._range_series({"cohort": "child", "parent_cohort": "root", "root_cohort": "root"}, _pts("1")),
+                self._range_series({"cohort": "root", "parent_cohort": "", "root_cohort": "root"}, _pts("1")),
+            ],
+        }
+        bundle = MultiKueueMetricsBundle(
+            workers={"worker-01": ChamberMetricsPayload(name="worker-01", namespace="ns", range_by_name=nested)},
+            start_epoch=100.0,
+            end_epoch=120.0,
+            query_end_epoch=120.0,
+            step=10.0,
+        )
+        all_cohorts = next(r for r in aggregate_worker_quota_utilization(bundle) if r[0] == "Cohort Quotas (All)")
+        # The child cohort's 40 CPU is part of the root's 100 CPU subtree, not an additional 40.
+        self.assertEqual(all_cohorts[-1], "50.00 / 100.00")
+
+        # Samples half a step off the grid (range queries start 1s before start_epoch) stay distinct.
+        self.assertEqual(
+            [_snap_ts_to_grid(ts, 1000.0, 2.0) for ts in (999.0, 1001.0, 1003.0, 1005.0)],
+            [1000.0, 1002.0, 1004.0, 1006.0],
+        )
+        self.assertEqual([_snap_ts_to_grid(ts, 100.0, 10.0) for ts in (101.0, 112.0)], [100.0, 110.0])
+
+    def test_worker_targets_reject_duplicates_and_empty_fleet_share(self) -> None:
+        with self.assertRaisesRegex(ValueError, "must be unique"):
+            build_worker_targets_from_args(worker_namespaces=["ns-1", "ns-2"], worker_cluster_names=["w", "w"])
+        idle = MultiKueueMetricsBundle(
+            workers={"worker-01": ChamberMetricsPayload(name="worker-01", namespace="ns")},
+            start_epoch=100.0,
+            end_epoch=120.0,
+            query_end_epoch=120.0,
+            step=10.0,
+        )
+        rows, _summary = aggregate_multikueue_dispatch_and_load_balance(idle)
+        self.assertEqual(rows[-1][-1], "0.0%", "a fleet that admitted nothing has no 100% share")
+
     def test_report_formatting_and_cli_json_out(self) -> None:
         targets = build_worker_targets_from_args(
             worker_namespaces=["ns-1", "ns-2"],
@@ -709,9 +820,11 @@ class MultiKueueMetricsAggregationTests(unittest.TestCase):
     def test_fetch_single_chamber_payload_merges_trailing_counter_instant(self) -> None:
         from metrics.multikueue import PROM_COUNTER_INSTANT_EXPR, PROM_RANGE_EXPR, WorkerTarget, _fetch_single_chamber_payload
 
+        client_kwargs: list[dict] = []
+
         class _FakeClient:
-            def __init__(self, url, ns) -> None:
-                pass
+            def __init__(self, url, ns, **kwargs) -> None:
+                client_kwargs.append(kwargs)
 
             def query_range(self, expr, start, end, step=1.0):
                 if expr == PROM_RANGE_EXPR:
@@ -743,6 +856,9 @@ class MultiKueueMetricsAggregationTests(unittest.TestCase):
                 query_end=188.0,
                 step=10.0,
             )
+        # Each chamber is read from its own Prometheus, never from a shared default localhost port.
+        self.assertEqual(client_kwargs, [{"probe_default_ports": False}])
+        self.assertEqual(payload.prometheus_error, "")
         vals = payload.range_by_name["kueue_finished_workloads_total"][0]["values"]
         self.assertEqual(vals[-1], [188.0, "10"])
         bundle = MultiKueueMetricsBundle(
