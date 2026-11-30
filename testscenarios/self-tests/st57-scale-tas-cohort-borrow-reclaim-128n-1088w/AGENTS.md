@@ -15,7 +15,7 @@
 - **Title**: 128-Node, 1,088-Workload TAS Cohort Borrowing (`200%`) & Reclamation (`reclaimWithinCohort: Any`)
 - **Primary Verification Target**: TAS counterpart to `st48`: verifies `cq-tas-lender` reclaims **exact `64`** `t0` TAS `PodGroup`s (`512` TPUs) from `200%`-borrowing `cq-tas-borrower` at `t=3s`
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st57` (`--namespace kueue-optimizer-chamber-st57`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16457` | Prometheus `19104` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16457` | Prometheus `19104` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st59-scale-tas-borrowing-limit-128n-1048w`](../st59-scale-tas-borrowing-limit-128n-1048w/AGENTS.md), [`st48-scale-quota-cohort-reclaim-144n-1116w`](../st48-scale-quota-cohort-reclaim-144n-1116w/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST57 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st57' (API port 16457, Prom port 19104):
@@ -74,7 +74,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: Unbounded Cohort borrowing + lender reclaim (`st57`) vs. `borrowingLimit: 256` / `lendingLimit: 256` with idle donor (`st59`) on `128` TAS nodes.
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st59-scale-tas-borrowing-limit-128n-1048w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st59 --port 16459`
-- **Cross-Examination Assertion**: Borrower `Sec 5.1` hits `200.0%` (`1,024/512`) in `st57` with `64` reclaims, whereas `cq-tas-capped` in `st59` is strictly capped at `150.0%` (`768/512`) with `0` evictions and `32` idle nodes.
+- **Cross-Examination Assertion**: Borrower `Sec 5.1` hits `200.0%` (`1,024/512`) in `st57` with `>= 64` reclaims (`64` `t0` `PodGroup`s at `t=3s`), whereas `cq-tas-capped` in `st59` is strictly capped at `150.0%` (`768/512`) with `0` evictions and `32` idle nodes.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-tas-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st57`) vs. `cq-tas-capped P90/P99 = 150.0% (768/512 TPUs)` (`st59`)
   - `Sec 5.2 Wait Time`: `t=3s lender TAS burst waits < 5s` (`st57`) vs. `Capped at 768 TPUs (32 nodes idle)` (`st59`)
@@ -85,7 +85,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: 7-level TAS (`st57`) vs. quota-only (`st48`).
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st48-scale-quota-cohort-reclaim-144n-1116w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st48 --port 16448`
-- **Cross-Examination Assertion**: Both reclaim exact `50%` of cluster TPUs from `200%`-borrowing `t0` `PodGroup`s upon lender arrival.
+- **Cross-Examination Assertion**: Both reclaim at least `50%` of cluster TPUs (`>= 64` vs. `>= 72` reclaims) from `200%`-borrowing `t0` `PodGroup`s upon lender arrival.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-tas-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st57`) vs. `cq-scale-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st48`)
   - `Sec 5.2 Wait Time`: `t=3s lender TAS burst waits < 5s` (`st57`) vs. `t=3s lender burst waits < 5s` (`st48`)

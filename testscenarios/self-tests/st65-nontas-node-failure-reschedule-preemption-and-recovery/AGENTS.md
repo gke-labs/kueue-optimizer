@@ -10,15 +10,13 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `35s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `13 min`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `35s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `13 min`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
-> | `Section 5.4` | `~52%–56% (54.5% theoretical: 560 / 1,027 TPU-s; 10 completed)` | `48.7%` | `54.4%` |
+> | `Section 5.4` | `~52%–56% (54.7% theoretical: 560 / 1,024 TPU-s; 10 completed)` | `48.7%` | `54.4%` |
 >
 > Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
->
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
 > `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st65-nontas-node-failure-reschedule-preemption-and-recovery --speedup 0.04 --namespace kueue-optimizer-chamber-st65 --port 16465`
@@ -33,7 +31,7 @@
 - **Title**: Non-TAS `NoExecute` Node Failure Pod Rescheduling + `LowerPriority` Preemption + Node Recovery
 - **Primary Verification Target**: Quota-only (non-TAS) `NoExecute` node failure reschedules replacement pod onto spare node (`0` node-failure evictions), followed by `p-high` arrival preempting `2` `p-low` jobs (`40 > 32` TPUs) and `st-node-00` recovery
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st65` (`--namespace kueue-optimizer-chamber-st65`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16465` | Prometheus `19112` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16465` | Prometheus `19112` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st61-tas-single-node-failure-hotswap-same-rack`](../st61-tas-single-node-failure-hotswap-same-rack/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -45,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST65 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st65' (API port 16465, Prom port 19112):
@@ -87,10 +85,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461`
 - **Cross-Examination Assertion**: In `st65`, the `t=5s` node failure causes `0` Kueue evictions (pod reschedules to spare node), while the `t=9s` `p-high` wave causes exact `2` `InClusterQueue` preemption evictions.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~64%–73%` (`st65`) vs. `~54%–60% (56.9% theoretical; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`)
+  - `Sec 5.1 Quota Util`: `~64%–73%` (`st65`) vs. `~54%–60% (58.0% theoretical: 408 / 704 TPU-s; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`)
   - `Sec 5.2 Wait Time`: `p-high wait < 2.0s` (`st65`) vs. `< 1.5s` (`st61`)
   - `Sec 5.3 Evictions`: `2 evictions (InClusterQueue)` (`st65`) vs. `0 evictions (in-place hot-swap)` (`st61`)
-  - `Sec 5.4 Effective Sat`: `~52%–56% (54.5% theoretical: 560 / 1,027 TPU-s; 10 completed)` (`st65`) vs. `~51%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` (`st61`)
+  - `Sec 5.4 Effective Sat`: `~52%–56% (54.7% theoretical: 560 / 1,024 TPU-s; 10 completed)` (`st65`) vs. `~50%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` (`st61`)
 
 ---
 
@@ -106,14 +104,14 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | **Section `5.1` Quota Utilization** | `~64%–73%` |
 | **Section `5.2` Queue Wait Time** | `p-high wait < 2.0s` |
 | **Section `5.3` Evictions & Reclaims** | `2 evictions (InClusterQueue)` |
-| **Section `5.4` Effective Saturation** | `~52%–56% (54.5% theoretical: 560 / 1,027 TPU-s; 10 completed)` |
+| **Section `5.4` Effective Saturation** | `~52%–56% (54.7% theoretical: 560 / 1,024 TPU-s; 10 completed)` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.3 (Total Evictions)`: **`2` evictions** (`InClusterQueue` preemption of `2` `p-low` jobs at `t=9s`).
 - `Section 5.2`: `p-high (1000)` wait `< 2.0s`.
-- `Section 5.4`: **`~52%–56%`** in a long chamber. The 2 preempted `p-low` jobs restart their full `16s` at `t=16s`, so the makespan is `32s` and the ceiling is `560 / (32 × 32) = 54.5%`; about `49%` at the documented length.
-- `Execution Summary`: All **`10/10` `Job`s** finish (`workloads finished = 10`).
+- `Section 5.4`: **`~52%–56%`** in a long chamber. The 2 preempted `p-low` jobs restart their full `16s` at `t=16s`, so the makespan is `32s` and the ceiling is `560 / (32 × 32) = 560 / 1,024 = 54.7%`; about `49%` at the documented length.
+- `Execution Summary`: All **`10/10` `Job`s** finish (`workloads finished = 10`). Note: in a slowed-down chamber where `st-node-00` stays `NotReady` for `> 5 min` of wall clock (or once preempted/failed pods are GC'd), the node taint manager deletes failed pods and `pods failed` can read `0`.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

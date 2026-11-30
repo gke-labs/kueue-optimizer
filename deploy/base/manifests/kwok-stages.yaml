@@ -192,6 +192,28 @@ spec:
       operator: In
       values:
       - "True"
+    - key: .metadata.annotations["kueue-optimizer.gke.io/node-failed"]
+      operator: NotIn
+      values:
+      - "true"
+---
+# Match intentionally failed Nodes with a no-op Stage so KWOK cancels any queued 600s heartbeat job
+# instead of letting it fire later and resurrect the failed Node back to Ready=True.
+apiVersion: kwok.x-k8s.io/v1alpha1
+kind: Stage
+metadata:
+  name: node-failed
+spec:
+  resourceRef:
+    apiGroup: v1
+    kind: Node
+  selector:
+    matchExpressions:
+    - key: .metadata.annotations["kueue-optimizer.gke.io/node-failed"]
+      operator: In
+      values:
+      - "true"
+  next: {}
 ---
 apiVersion: kwok.x-k8s.io/v1alpha1
 kind: Stage
@@ -351,7 +373,12 @@ spec:
         type: PodScheduled
       containerStatuses:
       {{ range $index, $item := .spec.containers }}
-      {{ $origin := index $root.status.containerStatuses $index }}
+      {{ $startedAt := $now }}
+      {{ if lt $index (len $root.status.containerStatuses) }}
+      {{ with index $root.status.containerStatuses $index }}
+      {{ with .state }}{{ with .running }}{{ with .startedAt }}{{ $startedAt = . }}{{ end }}{{ end }}{{ end }}
+      {{ end }}
+      {{ end }}
       - image: {{ $item.image | Quote }}
         name: {{ $item.name | Quote }}
         ready: false
@@ -362,7 +389,7 @@ spec:
             exitCode: 0
             finishedAt: {{ $now | Quote }}
             reason: Completed
-            startedAt: {{ or $origin.state.running.startedAt $now | Quote }}
+            startedAt: {{ $startedAt | Quote }}
       {{ end }}
       {{ if .spec.initContainers }}
       initContainerStatuses:
@@ -392,6 +419,8 @@ spec:
   selector:
     matchExpressions:
     - key: .metadata.deletionTimestamp
+      operator: Exists
+    - key: .spec.nodeName
       operator: Exists
   next:
     delete: true

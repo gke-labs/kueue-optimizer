@@ -10,7 +10,7 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `60s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `115s`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `60s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `115s`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
@@ -33,7 +33,7 @@
 - **Title**: Classical Cohort Borrowing Preemption With `maxPriorityThreshold: 500` (`--no-fair-sharing`)
 - **Primary Verification Target**: Tests Classical Preemption (`--no-fair-sharing`) `InCohortReclaimWhileBorrowing` + `maxPriorityThreshold: 500` ceiling across peer ClusterQueues
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st25` (`--namespace kueue-optimizer-chamber-st25`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16425` | Prometheus `19072` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16425` | Prometheus `19072` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st18-cohort-reclaim-on-lender-arrival`](../st18-cohort-reclaim-on-lender-arrival/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -45,7 +45,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST25 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st25' (API port 16425, Prom port 19072):

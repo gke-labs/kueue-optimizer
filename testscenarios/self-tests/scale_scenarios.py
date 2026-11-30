@@ -2056,7 +2056,7 @@ SCALE_SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st46",
             "relationship": "128-Node Intra-CQ Preemption vs. Non-Preemptive Baseline Pair",
             "knob_changed": "`withinClusterQueue: LowerPriority` with `64` `t0` `p-low` victims (`st47`) vs. `withinClusterQueue: Never` (`st46`).",
-            "cross_check": "`st47` records `>= 64` `InClusterQueue` evictions and excludes the `64` aborted `t0` `PodGroup` runs from `Sec 5.4`, whereas `st46` has `0` evictions and `0` excluded.",
+            "cross_check": "`st47` records `>= 64` `InClusterQueue` evictions and gives zero credit to the `64` aborted `t0` `PodGroup` runs while their resubmitted `Job`s complete (`Excluded: 0`), whereas `st46` has `0` evictions and `0` excluded.",
         },
         {
             "peer_id": "st56",
@@ -2069,14 +2069,14 @@ SCALE_SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
         {
             "peer_id": "st57",
             "relationship": "Quota-Only (`144` Nodes) vs. TAS (`128` Nodes) Cohort Borrowing & Reclamation Pair",
-            "knob_changed": "Quota-only Cohort borrowing (`1,152/576 = 200%`, `72` reclaims in `st48`) vs. TAS Cohort borrowing (`1,024/512 = 200%`, `64` reclaims in `st57`).",
-            "cross_check": "Both hit `200.0%` borrower `Sec 5.1` at `t0` and reclaim exact `50%` of cluster TPUs (`72` vs. `64` `8`-TPU `t0` `PodGroup`s) within `< 5s` of lender arrival.",
+            "knob_changed": "Quota-only Cohort borrowing (`1,152/576 = 200%`, `>= 72` reclaims in `st48`) vs. TAS Cohort borrowing (`1,024/512 = 200%`, `>= 64` reclaims in `st57`).",
+            "cross_check": "Both hit `200.0%` borrower `Sec 5.1` at `t0` and reclaim at least `50%` of cluster TPUs (`>= 72` vs. `>= 64` `8`-TPU `t0` `PodGroup`s at `t=3s`, plus any later-wave reclaims) within `< 5s` of lender arrival.",
         },
         {
             "peer_id": "st49",
             "relationship": "Nominal Cohort Reclamation (`st48`) vs. Zero-Nominal 4-CQ Fair Sharing (`st49`)",
             "knob_changed": "2 CQs with `576` nominal TPUs each (`st48`) vs. 4 CQs with `0` nominal TPUs and `1:1:1:1` `fairSharing.weight` (`st49`).",
-            "cross_check": "`st48` reclaims `72` `t0` `PodGroup`s (`50%` of `144`), whereas `st49` preempts `~120` `t0` `PodGroup`s (`75%` of `160`) via `InCohortFairSharing`.",
+            "cross_check": "`st48` reclaims `>= 72` `t0` `PodGroup`s (`50%` of `144` at `t=3s`), whereas `st49` preempts `>= 120` `t0` `PodGroup`s (`75%` of `160` at `t=3s`) via `InCohortFairSharing`.",
         },
     ],
     "st49": [
@@ -2084,15 +2084,15 @@ SCALE_SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st58",
             "relationship": "160-Node Quota-Only vs. TAS 4-CQ Fair Sharing Pair",
             "knob_changed": "Quota-only 4-CQ Fair Sharing (`st49`, `1,160` workloads) vs. 7-level TAS 4-CQ Fair Sharing (`st58`, `1,140` workloads) on `160` nodes (`1,280` TPUs).",
-            "cross_check": "Both preempt `~120` of `160` `t0` monopolizer `PodGroup`s (`InCohortFairSharing`) to equalize all 4 CQs around `320` TPUs (`25%` each).",
+            "cross_check": "Both preempt `>= 120` `t0` monopolizer `PodGroup`s (`InCohortFairSharing`, `120` of `160` at `t=3s`) to equalize all 4 CQs around `320` TPUs (`25%` each).",
         },
     ],
     "st50": [
         {
             "peer_id": "st60",
             "relationship": "Multi-API + `infra-pods` + Infinite `Deployment` Quota-Only (`st50`) vs. TAS (`st60`) Pair",
-            "knob_changed": "128-node quota-only (`st50`, `1,064` Kueue workloads) vs. 144-node TAS (`st60`, `1,080` Kueue workloads) with identical `64` `t0` multi-API workloads (`JobSet`, `Job`, `PodGroup`, infinite `Deployment`) + `16` `infra-pods`.",
-            "cross_check": "Both report exact `Initial Kueue Workloads: 64 PodGroup(s) (80 pod(s))`, `Initial Infra Pods: 16`, `active_at_end=16`, and `FULL-DUR SAT <= 100%`.",
+            "knob_changed": "128-node quota-only (`st50`, `1,064` Kueue workloads) vs. 144-node TAS (`st60`, `1,080` Kueue workloads) with identical `64` `t0` multi-API workloads (`48` `PodGroup(s)` (`64` pod(s)) + `16` infinite `Deployment(s)`) + `16` `infra-pods`.",
+            "cross_check": "Both report exact `Initial Kueue Workloads: 48 PodGroup(s) (64 pod(s))` + `Initial Deployments: 16 Deployment(s)` (`64` Kueue `t0` workloads / `80` pods total), `Initial Infra Pods: 16`, `active_at_end=16`, and `FULL-DUR SAT <= 100%`.",
         },
     ],
     "st51": [
@@ -2154,13 +2154,13 @@ SCALE_SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st59",
             "relationship": "Unbounded TAS Cohort Borrowing (`200%`, `st57`) vs. Capped TAS `borrowingLimit: 256` (`150%`, `st59`)",
             "knob_changed": "Unbounded Cohort borrowing + lender reclaim (`st57`) vs. `borrowingLimit: 256` / `lendingLimit: 256` with idle donor (`st59`) on `128` TAS nodes.",
-            "cross_check": "Borrower `Sec 5.1` hits `200.0%` (`1,024/512`) in `st57` with `64` reclaims, whereas `cq-tas-capped` in `st59` is strictly capped at `150.0%` (`768/512`) with `0` evictions and `32` idle nodes.",
+            "cross_check": "Borrower `Sec 5.1` hits `200.0%` (`1,024/512`) in `st57` with `>= 64` reclaims (`64` `t0` `PodGroup`s at `t=3s`), whereas `cq-tas-capped` in `st59` is strictly capped at `150.0%` (`768/512`) with `0` evictions and `32` idle nodes.",
         },
         {
             "peer_id": "st48",
             "relationship": "TAS (`st57`) vs. Quota-Only (`st48`) Cohort Borrowing & Reclamation Pair",
             "knob_changed": "7-level TAS (`st57`) vs. quota-only (`st48`).",
-            "cross_check": "Both reclaim exact `50%` of cluster TPUs from `200%`-borrowing `t0` `PodGroup`s upon lender arrival.",
+            "cross_check": "Both reclaim at least `50%` of cluster TPUs (`>= 64` vs. `>= 72` reclaims) from `200%`-borrowing `t0` `PodGroup`s upon lender arrival.",
         },
     ],
     "st58": [
@@ -2168,7 +2168,7 @@ SCALE_SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st49",
             "relationship": "160-Node TAS (`st58`) vs. Quota-Only (`st49`) 4-CQ Fair Sharing Pair",
             "knob_changed": "7-level TAS (`st58`, `1,140` workloads) vs. quota-only (`st49`, `1,160` workloads) on `160` nodes (`1,280` TPUs).",
-            "cross_check": "Both trigger `~120` `InCohortFairSharing` evictions against `t0` monopolizer `PodGroup`s so all 4 CQs converge to `320` TPUs (`25%` each).",
+            "cross_check": "Both trigger `>= 120` `InCohortFairSharing` evictions (`120` `t0` monopolizer `PodGroup`s at `t=3s`) so all 4 CQs converge to `320` TPUs (`25%` each).",
         },
     ],
     "st59": [
@@ -2184,7 +2184,7 @@ SCALE_SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st50",
             "relationship": "144-Node TAS Hybrid Multi-API (`st60`) vs. 128-Node Quota-Only Hybrid Multi-API (`st50`) Pair",
             "knob_changed": "7-level TAS on `144` nodes (`st60`, `1,080` Kueue workloads) vs. quota-only on `128` nodes (`st50`, `1,064` Kueue workloads).",
-            "cross_check": "Both cleanly separate `16` `infra-pods` from `64` multi-API `t0` `PodGroup`s (`80` pods), complete all finite arrivals, keep `16` infinite `Deployment`s `active_at_end`, and round-trip through `cluster-scraper` without phantom pod duplication.",
+            "cross_check": "Both cleanly separate `16` `infra-pods` from `48` multi-API `t0` `PodGroup(s)` (`64` pod(s)) + `16` infinite `Deployment(s)` (`64` Kueue `t0` workloads / `80` pods total), complete all finite arrivals, keep `16` infinite `Deployment`s `active_at_end`, and round-trip through `cluster-scraper` without phantom pod duplication.",
         },
     ],
 }

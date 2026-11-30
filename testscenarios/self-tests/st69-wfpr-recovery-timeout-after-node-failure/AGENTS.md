@@ -15,7 +15,7 @@
 - **Title**: `waitForPodsReady.recoveryTimeout` Eviction After Mid-Run Node Failure Frees Healthy Nodes for Peers
 - **Primary Verification Target**: `waitForPodsReady.recoveryTimeout = 6s` evicting a running `4`-node `Job` whose replacement pod stalls `Pending` after `st-node-00` fails at `t=4s`, freeing the `3` healthy nodes for `1`-node peer jobs before `st-node-00` recovers at `t=18s`
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st69` (`--namespace kueue-optimizer-chamber-st69`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16469` | Prometheus `19116` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16469` | Prometheus `19116` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st66-wfpr-timeout-evicts-stuck-pods-native`](../st66-wfpr-timeout-evicts-stuck-pods-native/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST69 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st69' (API port 16469, Prom port 19116):
@@ -93,7 +93,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Detailed Metric Checkpoints
 
 - `Section 5.3 (Total Evictions)`: **`>= 1` eviction** (`PodsReadyTimeout` triggered by `recoveryTimeout`).
-- `Execution Summary`: All **`3/3` `Job`s** succeed (`workloads finished = 3`).
+- `Execution Summary`: All **`3/3` `Job`s** succeed (`workloads finished = 3`). Note: in a slowed-down chamber where `st-node-00` stays `NotReady` for `> 5 min` of wall clock (or once evicted pods are GC'd), the node taint manager deletes the failed pod and `pods failed` can read `0`.
 - `cluster-scraper`: Captures `st-node-00` failure (`t=4s`), `PodsReadyTimeout` `PartialExecution` (`t≈10s`), `st-node-00` recovery (`t=18s`), and `3` `FullExecution` records.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)

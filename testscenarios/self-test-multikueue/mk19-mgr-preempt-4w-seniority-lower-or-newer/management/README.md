@@ -12,10 +12,10 @@
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
 | **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **0** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **1** `WorkloadPriorityClass`(es) |
-| **Test Arrival Window ($T_{\text{test}}$)** | **1.0s** (`2026-07-01T00:00:01Z` $\rightarrow$ `2026-07-01T00:00:02Z`) |
+| **Test Arrival Window ($T_{\text{test}}$)** | **2.0s** (`2026-07-01T00:00:01Z` $\rightarrow$ `2026-07-01T00:00:03Z`) |
 | **Unadmitted Workloads** | **4** `NotAdmitted` arrivals (7 total pods; gang size min=1, p50=1, p90=3, max=4) + **13** pre-admitted at $t_0$ |
 | **Execution Duration Quantiles** | `min=10s`, `P50=12s`, `AVG=12s`, `P90=12s`, `P99=12s`, `max=12s` |
-| **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 1.0s$)* |
+| **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 2.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | n/a *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
 | **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a |
 
@@ -93,26 +93,26 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 | :--- | :--- |
 | **Infrastructure Bootstrap Timestamp ($t_0$)** | `2026-07-01T00:00:00Z` |
 | **First Unadmitted Workload Arrival ($t_{\text{first}}$)** | `2026-07-01T00:00:01Z` (offset `+1.00s` from $t_0$) |
-| **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:02Z` (offset `+2.00s` from $t_0$) |
-| **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **1.0s** |
+| **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:03Z` (offset `+3.00s` from $t_0$) |
+| **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **2.0s** |
 | **Unadmitted Workload Submission Count** | **4** workloads (plus **13** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **240.00 workloads/min** (**14400.0 workloads/hour**) |
-| **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=0.33s`, `P90=0.80s`, `P99=0.98s`, `max=1.00s` |
+| **Mean Arrival Rate ($\lambda$)** | **120.00 workloads/min** (**7200.0 workloads/hour**) |
+| **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=0.67s`, `P90=1.60s`, `P99=1.96s`, `max=2.00s` |
 
 ```text
-=== Unadmitted Workload Arrival Distribution Across 12 Equal Time Windows (total=4, span=1.0s) ===
-  [   0.0s -    0.1s] |     1 ( 25.0%) | ███████████
-  [   0.1s -    0.2s] |     0 (  0.0%) | 
-  [   0.2s -    0.2s] |     0 (  0.0%) | 
+=== Unadmitted Workload Arrival Distribution Across 12 Equal Time Windows (total=4, span=2.0s) ===
+  [   0.0s -    0.2s] |     1 ( 25.0%) | ███████████
   [   0.2s -    0.3s] |     0 (  0.0%) | 
-  [   0.3s -    0.4s] |     0 (  0.0%) | 
-  [   0.4s -    0.5s] |     0 (  0.0%) | 
-  [   0.5s -    0.6s] |     0 (  0.0%) | 
-  [   0.6s -    0.7s] |     0 (  0.0%) | 
+  [   0.3s -    0.5s] |     0 (  0.0%) | 
+  [   0.5s -    0.7s] |     0 (  0.0%) | 
   [   0.7s -    0.8s] |     0 (  0.0%) | 
-  [   0.8s -    0.8s] |     0 (  0.0%) | 
-  [   0.8s -    0.9s] |     0 (  0.0%) | 
-  [   0.9s -    1.0s] |     3 ( 75.0%) | ████████████████████████████████
+  [   0.8s -    1.0s] |     0 (  0.0%) | 
+  [   1.0s -    1.2s] |     0 (  0.0%) | 
+  [   1.2s -    1.3s] |     0 (  0.0%) | 
+  [   1.3s -    1.5s] |     0 (  0.0%) | 
+  [   1.5s -    1.7s] |     0 (  0.0%) | 
+  [   1.7s -    1.8s] |     0 (  0.0%) | 
+  [   1.8s -    2.0s] |     3 ( 75.0%) | ████████████████████████████████
 ```
 
 ---
@@ -127,7 +127,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 #### Parts 1 & 2 — Offered Saturation: Active Arrival Window ($T_{\text{test}}$) vs. Default `6h` (`21,600s`) Duration
 
-| Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 1.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
+| Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 2.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 
 #### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
@@ -143,7 +143,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 | LocalQueue (`ns/name`) | Target `ClusterQueue` | Workloads | Share | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Offered Core-Hours | Cluster `cpu` Saturation | Target CQ Nominal `cpu` Saturation | Priority Breakdown (Count) |
 | :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :--- |
-| `mk-workloads/lq-mk` | `cq-mk` | **4** | 100.0% | 7 | `12s / 12s / 12s / 12s` | 0.1 | n/a | **59.38%** | `p-eq`:4 |
+| `mk-workloads/lq-mk` | `cq-mk` | **4** | 100.0% | 7 | `12s / 12s / 12s / 12s` | 0.1 | n/a | **29.69%** | `p-eq`:4 |
 
 #### Detailed Per-`LocalQueue` × Priority Dissection
 

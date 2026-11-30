@@ -2,7 +2,7 @@
 
 - **Category:** 2. Consistent t0 State Across Management & Workers
 - **Cluster Topology:** `1` Management (`management/`) + `3` Workers ([`worker-01`](worker-01/README.md), [`worker-02`](worker-02/README.md), [`worker-03`](worker-03/README.md))
-- **Feature Focus:** Infinite (`86400s` placeholder) `t0` MultiKueue `JobSet`s stay running across the `20s` eval window (`ACTIVE AT END ≈ 50%`) while `6` finite `8s` arrivals share the remaining `24` TPUs (`COMPLETED ONLY > 0%`)
+- **Feature Focus:** Infinite (`864000s` placeholder with `infinite-duration: "true"`) `t0` MultiKueue `JobSet`s stay running across the `20s` eval window (`ACTIVE AT END ≈ 50%`) while `6` finite `8s` arrivals share the remaining `24` TPUs (`COMPLETED ONLY > 0%`)
 
 ## Scenario Setup
 

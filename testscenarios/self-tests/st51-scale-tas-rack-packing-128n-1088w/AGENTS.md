@@ -10,7 +10,7 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `70s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `115s`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `70s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `115s`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
@@ -18,10 +18,8 @@
 >
 > Cause: with about `1,000` workloads the control plane needs several seconds per admission wave, and that time also varies with how busy the host cluster is.
 >
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
->
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --no-skip-initial-offset --speedup 0.5 --scrape-interval 2s --namespace kueue-optimizer-chamber-st51 --port 16451`
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st51 --port 16451`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -33,7 +31,7 @@
 - **Title**: 128-Node, 1,088-Workload 7-Level TAS Pair & Host Packing with `64` `t0` TAS Jobs
 - **Primary Verification Target**: Validates 7-level TAS `topologyAssignment` seeding across `64` `2`-node `t0` TAS `PodGroup`s (`512` TPUs) and `1,024` arriving TAS jobs on `128` nodes
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st51` (`--namespace kueue-optimizer-chamber-st51`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16451` | Prometheus `19098` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16451` | Prometheus `19098` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st46-scale-quota-saturation-128n-1056w`](../st46-scale-quota-saturation-128n-1056w/AGENTS.md), [`st55-scale-tas-dual-flavor-256n-1200w`](../st55-scale-tas-dual-flavor-256n-1200w/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -45,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST51 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st51' (API port 16451, Prom port 19098):

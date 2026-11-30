@@ -10,7 +10,7 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `30s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `60s`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `30s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `60s`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
@@ -18,10 +18,8 @@
 >
 > Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
 >
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
->
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods --speedup 0.5 --scrape-interval 2s --namespace kueue-optimizer-chamber-st32 --port 16432`
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods --speedup 0.5 --namespace kueue-optimizer-chamber-st32 --port 16432`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -33,7 +31,7 @@
 - **Title**: Hybrid `t0` Partitioning: 4 Pre-Admitted Kueue `PodGroup`s + 2 Non-Kueue `infra-pods` + 2 New Arrivals
 - **Primary Verification Target**: Simultaneous separation of Class 1 `t0` Kueue `PodGroup`s (`16` TPUs in `cq-hybrid`) and Class 2 `infra-pods` (`8` TPUs excluded from Kueue) alongside `8` TPUs of `t=0s` arrivals
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st32` (`--namespace kueue-optimizer-chamber-st32`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16432` | Prometheus `19079` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16432` | Prometheus `19079` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st26-t0-initial-running-pods-baseline`](../st26-t0-initial-running-pods-baseline/AGENTS.md), [`st33-t0-legacy-unlinked-and-synthesized-pods`](../st33-t0-legacy-unlinked-and-synthesized-pods/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -45,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST32 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st32' (API port 16432, Prom port 19079):

@@ -7,13 +7,13 @@
 | Dimension | Summary |
 | :--- | :--- |
 | **Scenario Directory** | `testscenarios/self-test-multikueue/mk19-mgr-preempt-4w-seniority-lower-or-newer/worker-01` |
-| **Raw Event Counts** | `infra.json`: **15** events · `workflows.json`: **3** events · `execution-time.json`: **6** events |
+| **Raw Event Counts** | `infra.json`: **17** events · `workflows.json`: **4** events · `execution-time.json`: **8** events |
 | **Cluster Capacity** | **4 nodes** · `64 cores` · `256 GiB` · `16` `google.com/tpu` (1 distinct node group) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
-| **Initial In-Flight Pods at $t_0$** | **3** pods across **3** / 4 nodes (initial `cpu` utilization: **18.75%**) |
+| **Initial In-Flight Pods at $t_0$** | **4** pods across **4** / 4 nodes (initial `cpu` utilization: **25.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **0** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **1** `WorkloadPriorityClass`(es) |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:00Z` $\rightarrow$ `2026-07-01T00:00:00Z`) |
-| **Unadmitted Workloads** | **0** `NotAdmitted` arrivals (0 total pods; gang size min=0, p50=0, p90=0, max=0) + **3** pre-admitted at $t_0$ |
+| **Unadmitted Workloads** | **0** `NotAdmitted` arrivals (0 total pods; gang size min=0, p50=0, p90=0, max=0) + **4** pre-admitted at $t_0$ |
 | **Execution Duration Quantiles** | `min=0.0s`, `P50=0.0s`, `AVG=0.0s`, `P90=0.0s`, `P99=0.0s`, `max=0.0s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 0.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `cpu`: **0.00%** · `memory`: **0.00%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
@@ -97,26 +97,26 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 ## 4. Initial Running Pods & Initial Cluster Utilization at $t_0$
 
-At scenario start ($t_0 = 2026-07-01T00:00:00Z$), **`3`** running `Pod` objects are pre-placed across **`3`** of the **`4`** cluster nodes (`75.0%` of nodes occupied; `1` nodes completely free).
-Additionally, `workflows.json` records **`3`** pre-existing `Admitted` `JobSet` warmup workflow object(s) at $t_0$.
+At scenario start ($t_0 = 2026-07-01T00:00:00Z$), **`4`** running `Pod` objects are pre-placed across **`4`** of the **`4`** cluster nodes (`100.0%` of nodes occupied; `0` nodes completely free).
+Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` warmup workflow object(s) at $t_0$.
 
 ### 4.1 Initial Cluster Utilization Breakdown
 
 | Resource | Initial Pods Requested | Cluster Allocatable | Free Allocatable at $t_0$ | Initial Utilization (% Allocatable) | Initial Utilization (% Capacity) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `cpu` | **12 cores** | 64 cores | 52 cores | **18.75%** | 18.75% |
-| `memory` | **48 GiB** | 256 GiB | 208 GiB | **18.75%** | 18.75% |
-| `pods` | **3** | 440 | 437 | **0.68%** | 0.68% |
-| `google.com/tpu` | **12** | 16 | 4 | **75.00%** | 75.00% |
+| `cpu` | **16 cores** | 64 cores | 48 cores | **25.00%** | 25.00% |
+| `memory` | **64 GiB** | 256 GiB | 192 GiB | **25.00%** | 25.00% |
+| `pods` | **4** | 440 | 436 | **0.91%** | 0.91% |
+| `google.com/tpu` | **16** | 16 | 0 | **100.00%** | 100.00% |
 
 ### 4.2 Initial Pod Remaining Lifetimes & Request Profiles
 
-- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **3** pods — `min=18s`, `P50=18s`, `AVG=18s`, `P90=18s`, `P99=18s`, `max=18s`
-- **Pods per Occupied Node (`3` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **4** pods — `min=18s`, `P50=18s`, `AVG=18s`, `P90=18s`, `P99=18s`, `max=18s`
+- **Pods per Occupied Node (`4` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
-| `1` | `cpu: 4`, `google.com/tpu: 4`, `memory: 16Gi` | **3** | 100.0% |
+| `1` | `cpu: 4`, `google.com/tpu: 4`, `memory: 16Gi` | **4** | 100.0% |
 
 ---
 
@@ -161,7 +161,7 @@ Additionally, `workflows.json` records **`3`** pre-existing `Admitted` `JobSet` 
 | **First Unadmitted Workload Arrival ($t_{\text{first}}$)** | `2026-07-01T00:00:00Z` (offset `+0.00s` from $t_0$) |
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:00Z` (offset `+0.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **0s** |
-| **Unadmitted Workload Submission Count** | **0** workloads (plus **3** pre-admitted at $t_0$) |
+| **Unadmitted Workload Submission Count** | **0** workloads (plus **4** pre-admitted at $t_0$) |
 
 ---
 

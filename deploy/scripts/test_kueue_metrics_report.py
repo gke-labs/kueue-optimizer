@@ -1158,7 +1158,12 @@ class TestRegressionFixesForDiscrepanciesD1ToD10(unittest.TestCase):
                     )
                     m_run.return_value = fake_ok
                     res2 = kmr.load_or_fetch_cluster_snapshot("", ns, kubeconfig_path=str(explicit_kc))
-                    self.assertEqual(res2, {"nodes": [], "workloads": [], "pods": []})
+                    self.assertIsInstance(res2, dict)
+                    assert res2 is not None
+                    self.assertIsInstance(res2.get("capturedAtEpoch"), float)
+                    self.assertEqual(res2.get("nodes"), [])
+                    self.assertEqual(res2.get("workloads"), [])
+                    self.assertEqual(res2.get("pods"), [])
                     for call in m_run.call_args_list:
                         self.assertEqual(call.kwargs["env"]["KUBECONFIG"], str(explicit_kc))
             finally:
@@ -2108,7 +2113,7 @@ class TestSection54SaturationFixesM1ToM4(unittest.TestCase):
                 self.assertIn(exp_sub_part2, subtitle)
 
     def test_replaced_failed_pod_does_not_exclude_uninterrupted_workload(self) -> None:
-        """A Pod failed by a node failure and replaced in place leaves the Workload qualifying, credited per Pod."""
+        """Replaced failed Pods keep a Workload qualifying across Case 1 (finished) and Case 2 (running), with ownerReferences linkage and both EFFECTIVE and FULL-DUR SAT verified."""
         nodes = [self._node(f"n{i}", {self.TPU: "4"}) for i in range(4)]
 
         def pod(name: str, phase: str, start_off: float, fin_off: float | None = None) -> dict:
@@ -2123,10 +2128,16 @@ class TestSection54SaturationFixesM1ToM4(unittest.TestCase):
                     "uid": name,
                     "namespace": "ai-lab",
                     "labels": {"batch.kubernetes.io/job-name": "job-hs"},
+                    "ownerReferences": [{"kind": "Job", "name": "job-hs"}],
                 },
                 "spec": {"containers": [{"name": "c", "resources": {"requests": {self.TPU: "4"}}}]},
                 "status": status,
             }
+
+        def hs_wl(conds: list[dict]) -> dict:
+            wl = self._wl("job-job-hs-abc12", podsets, conds)
+            wl["metadata"]["ownerReferences"] = [{"kind": "Job", "name": "job-hs"}]
+            return wl
 
         podsets = [self._podset("main", 3, {self.TPU: "4"}, dur=160)]
         admitted = [self._cond("QuotaReserved", "True", 0), self._cond("Admitted", "True", 0)]
@@ -2145,57 +2156,502 @@ class TestSection54SaturationFixesM1ToM4(unittest.TestCase):
         ]
         cases = [
             (
-                # 3 Pods x 4 TPU x 160s configured = 1920 TPU-s over 16 TPU x 400s.
+                # 3 succeeded Pods x 4 TPU x 160s = 1920 TPU-s (eff and full) over 16 TPU x 400s.
                 "finished_succeeded_with_replaced_failed_pod",
-                self._wl("job-hs", podsets, [*admitted, self._cond("Finished", "True", 320, "Succeeded")]),
+                hs_wl([*admitted, self._cond("Finished", "True", 320, "Succeeded")]),
                 finished_pods,
                 400.0,
                 "completed",
                 "30.00%",
+                "30.00%",
                 "completed=1 [3 pods]",
             ),
             (
-                # At +240s: a and c completed 160s each, d ran 80s -> 4 x (160 + 160 + 80) = 1600 TPU-s
-                # over 16 TPU x 240s. Workload-level crediting would wrongly give d the full 160s.
+                # At +240s: a and c completed 160s each, d ran 80s -> eff = 4 x (160 + 160 + 80) = 1600 TPU-s
+                # (41.67%), full = 4 x (160 + 160 + 160) = 1920 TPU-s (50.00%) over 16 TPU x 240s.
                 "still_running_replacement_is_credited_from_its_own_start",
-                self._wl("job-hs", podsets, admitted),
+                hs_wl(admitted),
                 running_pods,
                 240.0,
                 "active_at_end",
                 "41.67%",
+                "50.00%",
                 "active_at_end=1 [3 pods]",
             ),
             (
                 "failed_finish_with_failed_pods_stays_excluded",
-                self._wl("job-hs", podsets, [*admitted, self._cond("Finished", "True", 320, "Failed")]),
+                hs_wl([*admitted, self._cond("Finished", "True", 320, "Failed")]),
                 finished_pods,
                 400.0,
                 "excluded_interrupted",
+                "0.00%",
                 "0.00%",
                 "Excluded (preempted/reclaimed/failed): 1 [3 pods]",
             ),
             (
                 "evicted_after_pod_failure_stays_excluded",
-                self._wl(
-                    "job-hs",
-                    podsets,
+                hs_wl(
                     [self._cond("Admitted", "False", 60, "Evicted"), self._cond("Evicted", "True", 60, "NodeFailures")],
                 ),
                 [pod("b", "Failed", 0, 60)],
                 400.0,
                 "excluded_interrupted",
                 "0.00%",
+                "0.00%",
                 "Excluded (preempted/reclaimed/failed): 1 [3 pods]",
             ),
         ]
-        for label, wl, pods, window, exp_outcome, exp_tpu_pct, exp_subtitle in cases:
+        for label, wl, pods, window, exp_outcome, exp_eff_pct, exp_full_pct, exp_subtitle in cases:
             with self.subTest(case=label):
                 cls_res = kmr.classify_workload_for_saturation(wl, pods, self.T0, self.T0 + window)
                 self.assertEqual(cls_res.outcome, exp_outcome)
                 snap = {"nodes": nodes, "workloads": [wl], "pods": pods}
                 rows, subtitle = kmr.report_effective_uninterrupted_saturation(snap, self.T0, self.T0 + window)
-                self.assertEqual(_rows_by_key(rows, 0)[self.TPU][2], exp_tpu_pct)
+                by_res = _rows_by_key(rows, 0)
+                self.assertEqual(by_res[self.TPU][2], exp_eff_pct)
+                self.assertEqual(by_res[self.TPU][5], exp_full_pct)
                 self.assertIn(exp_subtitle, subtitle)
+
+    def test_C35_case1_per_pod_crediting_and_finish_semantics(self) -> None:
+        """C35: Case 1 credits per Pod when failed Pods exist, accepts JobFinished, and enforces eval_end_with_tol."""
+        nodes = [self._node(f"n{i}", {self.TPU: "4"}) for i in range(4)]
+
+        def mk_pod(name: str, phase: str, start_off: float, fin_off: float | None = None, job: str = "job-c35") -> dict:
+            status: dict = {"phase": phase, "startTime": self._ts(start_off)}
+            if fin_off is not None:
+                status["containerStatuses"] = [
+                    {"state": {"terminated": {"startedAt": self._ts(start_off), "finishedAt": self._ts(fin_off)}}}
+                ]
+            return {
+                "metadata": {
+                    "name": name,
+                    "uid": name,
+                    "namespace": "ai-lab",
+                    "labels": {"batch.kubernetes.io/job-name": job},
+                    "ownerReferences": [{"kind": "Job", "name": job}],
+                },
+                "spec": {"containers": [{"name": "c", "resources": {"requests": {self.TPU: "4"}}}]},
+                "status": status,
+            }
+
+        # 1. Unannotated (cfg_dur_sec=None): 3x4-TPU Job with 1 failed+replaced pod must score 1920.0 (not 3840.0).
+        wl_unann = self._wl(
+            "job-c35-unann",
+            [self._podset("main", 3, {self.TPU: "4"}, dur=None)],
+            [
+                self._cond("QuotaReserved", "True", 0),
+                self._cond("Admitted", "True", 0),
+                self._cond("Finished", "True", 320, "Succeeded"),
+            ],
+        )
+        wl_unann["metadata"]["ownerReferences"] = [{"kind": "Job", "name": "job-c35"}]
+        unann_pods = [
+            mk_pod("a", "Succeeded", 0, 160),
+            mk_pod("b", "Failed", 0, 60),
+            mk_pod("c", "Succeeded", 0, 160),
+            mk_pod("d", "Succeeded", 160, 320),
+        ]
+        res_unann = kmr.classify_workload_for_saturation(wl_unann, unann_pods, self.T0, self.T0 + 400.0)
+        self.assertEqual(res_unann.outcome, "completed")
+        self.assertAlmostEqual(res_unann.eff_res_sec[self.TPU], 1920.0, places=6)
+        self.assertAlmostEqual(res_unann.full_res_sec[self.TPU], 1920.0, places=6)
+        rows_u, _ = kmr.report_effective_uninterrupted_saturation(
+            {"nodes": nodes, "workloads": [wl_unann], "pods": unann_pods}, self.T0, self.T0 + 400.0
+        )
+        self.assertEqual(_rows_by_key(rows_u, 0)[self.TPU][2], "30.00%")
+        self.assertEqual(_rows_by_key(rows_u, 0)[self.TPU][5], "30.00%")
+
+        # 2. Annotated window-straddling (dur=160): pods a/c ran -100..+60 (60s in window each),
+        #    b failed -100..-40, replacement d ran +60..+220 (160s in window).
+        #    Per-pod eff = 4 * (60 + 60 + 160) = 1120.0 TPU-s (not workload-level 1920.0); full = 1920.0.
+        wl_straddle = self._wl(
+            "job-c35-straddle",
+            [self._podset("main", 3, {self.TPU: "4"}, dur=160)],
+            [
+                self._cond("QuotaReserved", "True", -100),
+                self._cond("Admitted", "True", -100),
+                self._cond("Finished", "True", 220, "Succeeded"),
+            ],
+        )
+        wl_straddle["metadata"]["ownerReferences"] = [{"kind": "Job", "name": "job-c35"}]
+        straddle_pods = [
+            mk_pod("a", "Succeeded", -100, 60),
+            mk_pod("b", "Failed", -100, -40),
+            mk_pod("c", "Succeeded", -100, 60),
+            mk_pod("d", "Succeeded", 60, 220),
+        ]
+        res_straddle = kmr.classify_workload_for_saturation(wl_straddle, straddle_pods, self.T0, self.T0 + 400.0)
+        self.assertEqual(res_straddle.outcome, "completed")
+        self.assertAlmostEqual(res_straddle.eff_res_sec[self.TPU], 1120.0, places=6)
+        self.assertAlmostEqual(res_straddle.full_res_sec[self.TPU], 1920.0, places=6)
+        rows_s, _ = kmr.report_effective_uninterrupted_saturation(
+            {"nodes": nodes, "workloads": [wl_straddle], "pods": straddle_pods}, self.T0, self.T0 + 400.0
+        )
+        self.assertEqual(_rows_by_key(rows_s, 0)[self.TPU][2], "17.50%")
+        self.assertEqual(_rows_by_key(rows_s, 0)[self.TPU][5], "30.00%")
+
+        # 3. Partial-success successPolicy (1/2 pods succeeded): only the 1 succeeded pod is credited.
+        wl_partial = self._wl(
+            "job-c35-partial",
+            [self._podset("main", 2, {self.TPU: "4"}, dur=100)],
+            [
+                self._cond("QuotaReserved", "True", 0),
+                self._cond("Admitted", "True", 0),
+                self._cond("Finished", "True", 100, "Succeeded"),
+            ],
+        )
+        wl_partial["metadata"]["ownerReferences"] = [{"kind": "Job", "name": "job-c35"}]
+        partial_pods = [
+            mk_pod("p0", "Succeeded", 0, 100),
+            mk_pod("p1", "Failed", 0, 50),
+        ]
+        res_partial = kmr.classify_workload_for_saturation(wl_partial, partial_pods, self.T0, self.T0 + 200.0)
+        self.assertEqual(res_partial.outcome, "completed")
+        self.assertAlmostEqual(res_partial.eff_res_sec[self.TPU], 400.0, places=6)
+        self.assertAlmostEqual(res_partial.full_res_sec[self.TPU], 400.0, places=6)
+
+        # 4. "JobFinished" finish reason is accepted as is_succeeded_finish even with a replaced failed pod.
+        wl_jf = self._wl(
+            "job-c35-jobfinished",
+            [self._podset("main", 3, {self.TPU: "4"}, dur=None)],
+            [
+                self._cond("QuotaReserved", "True", 0),
+                self._cond("Admitted", "True", 0),
+                self._cond("Finished", "True", 320, "JobFinished"),
+            ],
+        )
+        wl_jf["metadata"]["ownerReferences"] = [{"kind": "Job", "name": "job-c35"}]
+        res_jf = kmr.classify_workload_for_saturation(wl_jf, unann_pods, self.T0, self.T0 + 400.0)
+        self.assertEqual(res_jf.outcome, "completed")
+        self.assertAlmostEqual(res_jf.eff_res_sec[self.TPU], 1920.0, places=6)
+
+        # 5. all_pods_succeeded enforces t_finish <= eval_end_with_tol (finishing at end+10s -> active_at_end).
+        wl_late = self._wl(
+            "job-c35-late",
+            [self._podset("main", 2, {self.TPU: "4"}, dur=110)],
+            [self._cond("QuotaReserved", "True", 0), self._cond("Admitted", "True", 0)],
+        )
+        late_pods = [
+            mk_pod("l0", "Succeeded", 0, 110),
+            mk_pod("l1", "Succeeded", 0, 110),
+        ]
+        res_late = kmr.classify_workload_for_saturation(wl_late, late_pods, self.T0, self.T0 + 100.0)
+        self.assertEqual(res_late.outcome, "active_at_end")
+        res_late_no_pods = kmr.classify_workload_for_saturation(wl_late, [], self.T0, self.T0 + 100.0)
+        self.assertEqual(res_late_no_pods.outcome, "active_at_end")
+
+    def test_C36_case2_partial_failure_finish_guard_d5_and_out_of_window(self) -> None:
+        """C36: Case 2 scores empty/failed PodSets 0.0, excludes finished non-Succeeded workloads, clamps pod_start, and skips out-of-window Succeeded pods."""
+
+        def mk_pod(
+            name: str,
+            phase: str,
+            start_off: float | None,
+            fin_off: float | None = None,
+            *,
+            created_off: float = 0.0,
+            podset: str = "",
+        ) -> dict:
+            meta: dict = {
+                "name": name,
+                "uid": name,
+                "namespace": "ai-lab",
+                "creationTimestamp": self._ts(created_off),
+            }
+            if podset:
+                meta["labels"] = {"kueue.x-k8s.io/podset": podset}
+            status: dict = {"phase": phase}
+            if start_off is not None:
+                status["startTime"] = self._ts(start_off)
+            if fin_off is not None:
+                status["containerStatuses"] = [
+                    {
+                        "state": {
+                            "terminated": {
+                                "startedAt": self._ts(start_off if start_off is not None else created_off),
+                                "finishedAt": self._ts(fin_off),
+                            }
+                        }
+                    }
+                ]
+            return {
+                "metadata": meta,
+                "spec": {"containers": [{"name": "c", "resources": {"requests": {self.TPU: "4"}}}]},
+                "status": status,
+            }
+
+        # 1. Multi-PodSet partial failure: leader (1 Running) gets 640 TPU-s, worker (1 Failed + 2 Pending) gets 0.0 (not 1920 fallback).
+        wl_multi = self._wl(
+            "wl-c36-multi",
+            [
+                self._podset("leader", 1, {self.TPU: "4"}, dur=300),
+                self._podset("worker", 3, {self.TPU: "4"}, dur=300),
+            ],
+            [self._cond("QuotaReserved", "True", 0), self._cond("Admitted", "True", 0)],
+        )
+        multi_pods = [
+            mk_pod("leader-0", "Running", 0, podset="leader"),
+            mk_pod("worker-0", "Failed", 0, 40, podset="worker"),
+            mk_pod("worker-1", "Pending", None, podset="worker"),
+            mk_pod("worker-2", "Pending", None, podset="worker"),
+        ]
+        res_multi = kmr.classify_workload_for_saturation(wl_multi, multi_pods, self.T0, self.T0 + 160.0)
+        self.assertEqual(res_multi.outcome, "active_at_end")
+        self.assertAlmostEqual(res_multi.eff_res_sec[self.TPU], 640.0, places=6)
+        self.assertAlmostEqual(res_multi.full_res_sec[self.TPU], 1200.0, places=6)
+
+        # 2. Finished non-Succeeded workloads with >=1 Failed and >=1 Succeeded pod -> excluded_interrupted (0.0), NOT active_at_end.
+        mixed_pods = [
+            mk_pod("p-succ", "Succeeded", 0, 100),
+            mk_pod("p-fail", "Failed", 0, 80),
+        ]
+        for fin_reason in ("BackoffLimitExceeded", "DeadlineExceeded", "Cancelled", "PodFailurePolicy", ""):
+            with self.subTest(finished_reason=fin_reason):
+                wl_fin = self._wl(
+                    f"wl-c36-{fin_reason or 'empty'}",
+                    [self._podset("main", 2, {self.TPU: "4"}, dur=100)],
+                    [
+                        self._cond("QuotaReserved", "True", 0),
+                        self._cond("Admitted", "True", 0),
+                        self._cond("Finished", "True", 100, fin_reason),
+                    ],
+                )
+                res_fin = kmr.classify_workload_for_saturation(wl_fin, mixed_pods, self.T0, self.T0 + 200.0)
+                self.assertEqual(res_fin.outcome, "excluded_interrupted")
+                self.assertEqual(res_fin.eff_res_sec, {})
+                self.assertEqual(res_fin.full_res_sec, {})
+
+        # 3a. Case 2 pod_start respects Fix D5 (requeue_cnt > 0) clamp to t_admit (t_evicted=200).
+        wl_d5 = self._wl(
+            "wl-c36-d5",
+            [self._podset("main", 2, {self.TPU: "4"})],
+            [
+                self._cond("QuotaReserved", "True", 0),
+                self._cond("Admitted", "True", 0),
+                self._cond("Evicted", "False", 200, "Preempted"),
+            ],
+        )
+        wl_d5["status"]["requeueState"] = {"count": 1}
+        d5_pods = [
+            mk_pod("p-stale", "Running", 0),  # stale pre-eviction startTime=0 must clamp to t_admit=200
+            mk_pod("p-fail", "Failed", 0, 50),
+        ]
+        res_d5 = kmr.classify_workload_for_saturation(wl_d5, d5_pods, self.T0, self.T0 + 400.0)
+        self.assertEqual(res_d5.outcome, "active_at_end")
+        # 1 running pod * 4 TPU * (400 - 200) = 800 TPU-s (not 1600 TPU-s).
+        self.assertAlmostEqual(res_d5.eff_res_sec[self.TPU], 800.0, places=6)
+
+        # 3b. Case 2 pod_start without startTime must not credit scheduling-gate queue wait via creationTimestamp.
+        wl_gate = self._wl(
+            "wl-c36-gate",
+            [self._podset("main", 2, {self.TPU: "4"})],
+            [self._cond("QuotaReserved", "True", 300), self._cond("Admitted", "True", 300)],
+        )
+        gate_pods = [
+            mk_pod("p-gated", "Running", None, created_off=0.0),
+            mk_pod("p-fail", "Failed", 300, 310, created_off=0.0),
+        ]
+        res_gate = kmr.classify_workload_for_saturation(wl_gate, gate_pods, self.T0, self.T0 + 400.0)
+        self.assertEqual(res_gate.outcome, "active_at_end")
+        # 1 running pod * 4 TPU * (400 - 300) = 400 TPU-s (not 1600 TPU-s from creationTimestamp=0).
+        self.assertAlmostEqual(res_gate.eff_res_sec[self.TPU], 400.0, places=6)
+
+        # 4. Out-of-window Succeeded pods are skipped before completed_effective_duration (no FULL-DUR SAT inflation).
+        wl_oow = self._wl(
+            "wl-c36-oow",
+            [self._podset("main", 3, {self.TPU: "4"}, dur=160)],
+            [self._cond("QuotaReserved", "True", -200), self._cond("Admitted", "True", -200)],
+        )
+        oow_pods = [
+            mk_pod("p-old-0", "Succeeded", -200, -40),  # finished before start_epoch (0)
+            mk_pod("p-old-1", "Succeeded", -200, -40),  # finished before start_epoch (0)
+            mk_pod("p-fail", "Failed", -200, -140),
+            mk_pod("p-repl", "Running", 40),
+        ]
+        res_oow = kmr.classify_workload_for_saturation(wl_oow, oow_pods, self.T0, self.T0 + 200.0)
+        self.assertEqual(res_oow.outcome, "active_at_end")
+        # Only p-repl contributes: eff = 4 * 160 = 640.0, full = 4 * 160 = 640.0 (not 1920.0).
+        self.assertAlmostEqual(res_oow.eff_res_sec[self.TPU], 640.0, places=6)
+        self.assertAlmostEqual(res_oow.full_res_sec[self.TPU], 640.0, places=6)
+
+    def test_issue_comment_s3_pod_dedup_indexing_matching_and_snapshot_fail_fast(self) -> None:
+        """Issue Comment §3: deterministic pod dedup, Deployment/standalone/annotation indexing, multi-owner PodGroup, PodSet matching, and snapshot fail-fast."""
+        import subprocess
+        from unittest import mock
+        from metrics.saturation import (
+            _distinct_podset_pods,
+            _index_pods_by_owner,
+            _pod_matches_podset,
+        )
+
+        # 1. _distinct_podset_pods deterministic order-independent tie-breaking + pod-group-pod-index.
+        old_term = {
+            "metadata": {
+                "name": "job-0-old",
+                "uid": "u-old",
+                "labels": {"batch.kubernetes.io/job-name": "j1", "batch.kubernetes.io/job-completion-index": "0"},
+                "creationTimestamp": self._ts(0),
+                "deletionTimestamp": self._ts(50),
+            },
+            "status": {"phase": "Running", "startTime": self._ts(0)},
+        }
+        new_live = {
+            "metadata": {
+                "name": "job-0-new",
+                "uid": "u-new",
+                "labels": {"batch.kubernetes.io/job-name": "j1", "batch.kubernetes.io/job-completion-index": "0"},
+                "creationTimestamp": self._ts(55),
+            },
+            "status": {"phase": "Running", "startTime": self._ts(60)},
+        }
+        for order in ([old_term, new_live], [new_live, old_term]):
+            picked = _distinct_podset_pods(order, "main", is_single_podset=True, allowed_phases=("Running", "Succeeded"))
+            self.assertEqual([p["metadata"]["name"] for p in picked], ["job-0-new"])
+
+        pg_old = {
+            "metadata": {
+                "name": "pg-0-old",
+                "uid": "pg-u0",
+                "labels": {"kueue.x-k8s.io/pod-group-pod-index": "0"},
+                "creationTimestamp": self._ts(0),
+            },
+            "status": {"phase": "Running", "startTime": self._ts(0)},
+        }
+        pg_succ = {
+            "metadata": {
+                "name": "pg-0-succ",
+                "uid": "pg-u1",
+                "annotations": {"kueue.x-k8s.io/pod-group-pod-index": "0"},
+                "creationTimestamp": self._ts(10),
+            },
+            "status": {"phase": "Succeeded", "startTime": self._ts(10)},
+        }
+        pg_idx1 = {
+            "metadata": {
+                "name": "pg-1",
+                "uid": "pg-u2",
+                "labels": {"kueue.x-k8s.io/pod-group-pod-index": "1"},
+                "creationTimestamp": self._ts(0),
+            },
+            "status": {"phase": "Running", "startTime": self._ts(0)},
+        }
+        for order in ([pg_old, pg_succ, pg_idx1], [pg_idx1, pg_succ, pg_old]):
+            picked_pg = _distinct_podset_pods(order, "main", is_single_podset=True, allowed_phases=("Running", "Succeeded"))
+            self.assertEqual({p["metadata"]["name"] for p in picked_pg}, {"pg-0-succ", "pg-1"})
+
+        # 2. _index_pods_by_owner covers Deployments, standalone Pods, and annotation-based pod-group-name / prebuilt-workload-name.
+        dep_pod = {
+            "metadata": {
+                "name": "web-rs1-abcde",
+                "uid": "u-dep",
+                "namespace": "ai-lab",
+                "ownerReferences": [{"kind": "ReplicaSet", "name": "web-rs1"}],
+            },
+            "status": {"phase": "Pending"},
+        }
+        standalone_pod = {
+            "metadata": {"name": "solo-pod", "uid": "u-solo", "namespace": "ai-lab"},
+            "status": {"phase": "Failed"},
+        }
+        ann_pg_pod = {
+            "metadata": {
+                "name": "ann-pg-0",
+                "uid": "u-apg",
+                "namespace": "ai-lab",
+                "annotations": {"kueue.x-k8s.io/pod-group-name": "my-ann-pg"},
+            },
+            "status": {"phase": "Running", "startTime": self._ts(0)},
+        }
+        ann_pb_pod = {
+            "metadata": {
+                "name": "ann-pb-0",
+                "uid": "u-apb",
+                "namespace": "ai-lab",
+                "annotations": {"kueue.x-k8s.io/prebuilt-workload-name": "my-ann-prebuilt"},
+            },
+            "status": {"phase": "Running", "startTime": self._ts(0)},
+        }
+        idx = _index_pods_by_owner([dep_pod, standalone_pod, ann_pg_pod, ann_pb_pod])
+        self.assertIn(dep_pod, idx[("ai-lab", "web-rs1-abcde")])
+        self.assertIn(standalone_pod, idx[("ai-lab", "solo-pod")])
+        self.assertIn(ann_pg_pod, idx[("ai-lab", "my-ann-pg")])
+        self.assertIn(ann_pb_pod, idx[("ai-lab", "my-ann-prebuilt")])
+
+        # Verify end-to-end: Pending Deployment Workload & Failed standalone Pod Workload do NOT misclassify as active_at_end.
+        nodes = [self._node("n0", {self.TPU: "8"})]
+        wl_dep = self._wl(
+            "pod-web-rs1-abcde-11111",
+            [self._podset("pod", 1, {self.TPU: "4"})],
+            [self._cond("Admitted", "True", 0)],
+        )
+        wl_dep["metadata"]["ownerReferences"] = [{"kind": "Pod", "name": "web-rs1-abcde"}]
+        wl_solo = self._wl(
+            "pod-solo-pod-22222",
+            [self._podset("pod", 1, {self.TPU: "4"})],
+            [self._cond("Admitted", "True", 0)],
+        )
+        wl_solo["metadata"]["ownerReferences"] = [{"kind": "Pod", "name": "solo-pod"}]
+        rows_ds, sub_ds = kmr.report_effective_uninterrupted_saturation(
+            {"nodes": nodes, "workloads": [wl_dep, wl_solo], "pods": [dep_pod, standalone_pod]},
+            self.T0,
+            self.T0 + 100.0,
+        )
+        self.assertEqual(_rows_by_key(rows_ds, 0)[self.TPU][2], "0.00%")
+        self.assertIn("Admitted (pending pods): 1 [1 pods]", sub_ds)
+        self.assertIn("Excluded (preempted/reclaimed/failed): 1 [1 pods]", sub_ds)
+
+        # 3. Multi-owner PodGroup does not stop at the first ownerReference.
+        pg_wl = self._wl(
+            "podgroup-multi-owner",
+            [self._podset("main", 2, {self.TPU: "4"})],
+            [self._cond("Admitted", "True", 0)],
+        )
+        pg_wl["metadata"]["ownerReferences"] = [
+            {"kind": "Pod", "name": "pg-member-0"},
+            {"kind": "Pod", "name": "pg-member-1"},
+        ]
+        pg_m0 = {
+            "metadata": {"name": "pg-member-0", "uid": "m0", "namespace": "ai-lab"},
+            "spec": {"containers": [{"name": "c", "resources": {"requests": {self.TPU: "4"}}}]},
+            "status": {"phase": "Running", "startTime": self._ts(0)},
+        }
+        pg_m1 = {
+            "metadata": {"name": "pg-member-1", "uid": "m1", "namespace": "ai-lab"},
+            "spec": {"containers": [{"name": "c", "resources": {"requests": {self.TPU: "4"}}}]},
+            "status": {"phase": "Failed", "startTime": self._ts(0)},
+        }
+        rows_pg, _ = kmr.report_effective_uninterrupted_saturation(
+            {"nodes": nodes, "workloads": [pg_wl], "pods": [pg_m0, pg_m1]},
+            self.T0,
+            self.T0 + 100.0,
+        )
+        # Because pg-member-1 (Failed) is also collected, only pg-member-0 (4 TPU / 8 TPU = 50.00%) is credited, not 100.00%.
+        self.assertEqual(_rows_by_key(rows_pg, 0)[self.TPU][2], "50.00%")
+
+        # 4. _pod_matches_podset covers ray.io/group, LWS worker-index, and annotation-only jobset replicatedjob-name.
+        self.assertTrue(_pod_matches_podset({"metadata": {"labels": {"ray.io/group": "gpu-workers"}}}, "gpu-workers"))
+        self.assertTrue(_pod_matches_podset({"metadata": {"labels": {"ray.io/group": "headgroup"}}}, "head"))
+        self.assertTrue(_pod_matches_podset({"metadata": {"labels": {"ray.io/node-type": "head"}}}, "head"))
+        self.assertTrue(_pod_matches_podset({"metadata": {"labels": {"leaderworkerset.sigs.k8s.io/worker-index": "0"}}}, "leader"))
+        self.assertFalse(_pod_matches_podset({"metadata": {"labels": {"leaderworkerset.sigs.k8s.io/worker-index": "0"}}}, "worker"))
+        self.assertTrue(_pod_matches_podset({"metadata": {"labels": {"leaderworkerset.sigs.k8s.io/worker-index": "2"}}}, "worker"))
+        self.assertFalse(_pod_matches_podset({"metadata": {"labels": {"leaderworkerset.sigs.k8s.io/worker-index": "2"}}}, "leader"))
+        self.assertTrue(
+            _pod_matches_podset(
+                {"metadata": {"annotations": {"jobset.sigs.k8s.io/replicatedjob-name": "train-rj"}}},
+                "train-rj",
+            )
+        )
+
+        # 5. load_or_fetch_cluster_snapshot fails fast when `kubectl get nodes` returns non-zero (no workloads/pods calls).
+        with tempfile.TemporaryDirectory() as tmp:
+            kc = Path(tmp) / "chamber.kubeconfig"
+            kc.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8")
+            fail_proc = subprocess.CompletedProcess(args=["kubectl"], returncode=1, stdout="", stderr="connection refused")
+            with mock.patch("metrics.saturation.subprocess.run", return_value=fail_proc) as m_run:
+                snap_res = kmr.load_or_fetch_cluster_snapshot("", "test-ns", kubeconfig_path=str(kc))
+            self.assertIsNone(snap_res)
+            self.assertEqual(m_run.call_count, 1)
 
     def test_M2_replay_and_snapshot_capture_records_node_capacity_timeline(self) -> None:
         """run_scenario_replay tracks Node capacity transitions and capture_cluster_saturation_snapshot exports them."""
@@ -3081,6 +3537,192 @@ class TestPrometheusAggregationFixesM5ToM10(unittest.TestCase):
                     self.assertNotIn("--step", cmd)
         finally:
             mgr.close()
+
+
+class TestReview2AndC31AggregationsAndCli(unittest.TestCase):
+    """Regression tests for Review 2 item 4, C31 structured evictions/reclaims, and probe_default_ports."""
+
+    def test_extract_observed_gauge_timestamps_anchors_on_cq_metrics_over_build_info(self) -> None:
+        """CQ/LQ zero-filling anchors on nominal_quota / cluster_queue_status rather than pre-CQ kueue_build_info."""
+        start, end = 1000.0, 1006.0
+        build_info = [
+            {
+                "metric": {"__name__": "kueue_build_info"},
+                "values": [[1000.0, "1"], [1002.0, "1"], [1004.0, "1"], [1006.0, "1"]],
+            }
+        ]
+        cq_usage = [
+            {
+                "metric": {
+                    "__name__": "kueue_cluster_queue_resource_usage",
+                    "cluster_queue": "cq-main",
+                    "flavor": "tpu",
+                    "resource": "google.com/tpu",
+                },
+                "values": [[1004.0, "12"], [1006.0, "12"]],
+            }
+        ]
+
+        # 1. With kueue_cluster_queue_nominal_quota starting at 1004, pre-CQ build_info timestamps (1000, 1002) are ignored.
+        range_nom = {
+            "kueue_build_info": build_info,
+            "kueue_cluster_queue_nominal_quota": [
+                {
+                    "metric": {"cluster_queue": "cq-main", "flavor": "tpu", "resource": "google.com/tpu"},
+                    "values": [[1004.0, "24"], [1006.0, "24"]],
+                }
+            ],
+            "kueue_cluster_queue_resource_usage": cq_usage,
+        }
+        obs_nom = kmr.extract_observed_gauge_timestamps(range_nom, start, end=end)
+        self.assertEqual(obs_nom, {1004.0, 1006.0})
+        gauge_rows = kmr.report_gauge(
+            cq_usage,
+            start,
+            end=end,
+            metric_name="kueue_cluster_queue_resource_usage",
+            observed_timestamps=obs_nom,
+        )
+        # Must NOT zero-fill 1000/1002 (which would deflate AVG from 12.00 to 6.00).
+        self.assertEqual(gauge_rows[0][4], "12.00")
+
+        # 2. With only kueue_cluster_queue_status (no nominal_quota), anchors on cluster_queue_status.
+        range_status = {
+            "kueue_build_info": build_info,
+            "kueue_cluster_queue_status": [
+                {"metric": {"cluster_queue": "cq-main"}, "values": [[1004.0, "1"], [1006.0, "1"]]}
+            ],
+        }
+        self.assertEqual(kmr.extract_observed_gauge_timestamps(range_status, start, end=end), {1004.0, 1006.0})
+
+        # 3. Without any CQ anchor metrics, falls back to kueue_build_info.
+        self.assertEqual(
+            kmr.extract_observed_gauge_timestamps({"kueue_build_info": build_info}, start, end=end),
+            {1000.0, 1002.0, 1004.0, 1006.0},
+        )
+
+    def test_C31_compute_and_merge_evictions_and_reclaims_stats_additive_across_clusters(self) -> None:
+        """C31: Structured stats preserve additive per-cluster reclaims when one worker reports preempted and another reports evicted."""
+        from metrics.aggregations import (
+            compute_evictions_and_reclaims_stats,
+            format_evictions_and_reclaims_rows,
+            merge_evictions_and_reclaims_stats,
+        )
+
+        start = 1000.0
+        w1_range = {
+            "kueue_preempted_workloads_total": [
+                {"metric": {"reason": "InCohortReclamation"}, "values": [[1000.0, "2"]]},
+                {"metric": {"reason": "InClusterQueue"}, "values": [[1000.0, "1"]]},
+                {"metric": {"reason": "FairSharing"}, "values": [[1000.0, "1"]]},
+            ],
+            "kueue_evicted_workloads_total": [
+                {
+                    "metric": {"reason": "Preempted", "underlying_cause": "InClusterQueue", "priority_class": "low"},
+                    "values": [[1000.0, "1"]],
+                }
+            ],
+            "kueue_evicted_workloads_once_total": [
+                {"metric": {"cluster_queue": "cq-a"}, "values": [[1000.0, "1"]]}
+            ],
+        }
+        w2_range = {
+            "kueue_preempted_workloads_total": [
+                {"metric": {"reason": "ConfigurablePreemption"}, "values": [[1000.0, "2"]]},
+                {"metric": {"reason": "CustomReason"}, "values": [[1000.0, "1"]]},
+            ],
+            "kueue_evicted_workloads_total": [
+                {
+                    "metric": {
+                        "reason": "Preempted",
+                        "underlying_cause": "InCohortReclamation",
+                        "priority_class": "bronze",
+                    },
+                    "values": [[1000.0, "3"]],
+                },
+                {
+                    "metric": {
+                        "reason": "InCohortReclaimWhileBorrowing",
+                        "underlying_cause": "",
+                        "priority_class": "silver",
+                    },
+                    "values": [[1000.0, "1"]],
+                },
+            ],
+            "kueue_evicted_workloads_once_total": [
+                {"metric": {"cluster_queue": "cq-b"}, "values": [[1000.0, "4"]]}
+            ],
+        }
+
+        st1 = compute_evictions_and_reclaims_stats(w1_range, start)
+        st2 = compute_evictions_and_reclaims_stats(w2_range, start)
+        self.assertEqual(st1.in_cohort_reclamation, 2.0)
+        self.assertEqual(st1.total_reclaims, 2.0)
+        self.assertEqual(st2.in_cohort_reclamation, 3.0)
+        self.assertEqual(st2.reclaim_while_borrowing, 1.0)
+        self.assertEqual(st2.total_reclaims, 4.0)
+
+        merged = merge_evictions_and_reclaims_stats([st1, st2])
+        # Must be strictly additive across independent workers: 2 + 3 = 5 InCohortReclamation, +1 borrowing = 6 total.
+        self.assertEqual(merged.in_cohort_reclamation, 5.0)
+        self.assertEqual(merged.reclaim_while_borrowing, 1.0)
+        self.assertEqual(merged.total_reclaims, 6.0)
+        self.assertEqual(merged.total_evictions, 5.0)
+        self.assertEqual(merged.total_unique_evictions, 5.0)
+        self.assertEqual(merged.total_preemptions, 7.0)
+        self.assertEqual(merged.in_cq_preemptions, 1.0)
+        self.assertEqual(merged.fair_sharing_preemptions, 1.0)
+        self.assertEqual(merged.configurable_preemptions, 2.0)
+        self.assertEqual(merged.other_preemptions, {"CustomReason": 1.0})
+
+        summary_rows, breakdown_rows = format_evictions_and_reclaims_rows(merged)
+        by_cat = {r[0]: r for r in summary_rows}
+        self.assertEqual(by_cat["Total Evictions"][2], "5")
+        self.assertIn("Unique workloads evicted once: 5", by_cat["Total Evictions"][3])
+        self.assertEqual(by_cat["Total Reclaims"][2], "6")
+        self.assertIn("InCohortReclamation=5, InCohortReclaimWhileBorrowing=1", by_cat["Total Reclaims"][3])
+        self.assertEqual(by_cat["Total Preemptions"][2], "7")
+        self.assertIn("ConfigurablePreemption=2", by_cat["Total Preemptions"][3])
+        self.assertIn("CustomReason=1", by_cat["Total Preemptions"][3])
+        self.assertTrue(any("CustomReason" in r[1] and r[2] == "1" for r in breakdown_rows))
+
+    def test_cli_explicit_namespace_sets_probe_default_ports_false(self) -> None:
+        """kueue_metrics_report.py disables default-port probing when --namespace is explicitly provided."""
+        from unittest import mock
+
+        for ns_arg, exp_probe in (("kueue-optimizer-chamber-iso", False), ("   ", True)):
+            with self.subTest(namespace=ns_arg):
+                fake_client = mock.MagicMock()
+                fake_client.query_range.return_value = []
+                fake_client.query_instant.return_value = []
+                argv = [
+                    "kueue_metrics_report.py",
+                    "--namespace",
+                    ns_arg,
+                    "--start-epoch",
+                    "1700000000",
+                    "--end-epoch",
+                    "1700000060",
+                    "--jobset-count",
+                    "0",
+                    "--total-pods",
+                    "0",
+                ]
+                buf = io.StringIO()
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.object(kmr, "PrometheusClient", return_value=fake_client) as m_prom,
+                    patch.object(kmr, "load_or_fetch_cluster_snapshot", return_value=None),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    rc = kmr.main()
+                self.assertEqual(rc, 0)
+                m_prom.assert_called_once_with(
+                    prometheus_url=None,
+                    namespace=ns_arg,
+                    probe_default_ports=exp_probe,
+                )
+                fake_client.close.assert_called_once()
 
 
 if __name__ == "__main__":

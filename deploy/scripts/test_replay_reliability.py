@@ -33,6 +33,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+import yaml
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
@@ -85,6 +86,26 @@ class _FakeMgr:
 
     def api_delete(self, path: str, obj=None, ignore_not_found: bool = True) -> tuple[int, bytes]:
         return self.api_request("DELETE", path)
+
+
+def _load_kwok_stage_docs(rel: str) -> dict[str, dict]:
+    """Parse Stage manifests from kwok-stages.yaml or generate.sh using yaml.safe_load_all."""
+    text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+    if rel.endswith(".yaml"):
+        docs = [d for d in yaml.safe_load_all(text) if isinstance(d, dict)]
+    else:
+        docs = []
+        for marker_begin, marker_end in (("cat <<'NODE_INIT_EOF'\n", "\nNODE_INIT_EOF\n"), ("cat <<'STAGE_EOF'\n", "\nSTAGE_EOF\n")):
+            if marker_begin in text:
+                chunk = text.split(marker_begin, 1)[1].split(marker_end, 1)[0]
+                docs.extend(d for d in yaml.safe_load_all(chunk) if isinstance(d, dict))
+    by_name: dict[str, dict] = {}
+    for d in docs:
+        if d.get("kind") == "Stage":
+            name = str((d.get("metadata") or {}).get("name") or "")
+            assert name not in by_name, f"Duplicate Stage '{name}' in {rel}"
+            by_name[name] = d
+    return by_name
 
 
 def _load_bundle(scenario_name: str = "st08-single-priority-deep-backlog-waves"):
@@ -482,12 +503,18 @@ class NodeUpdateAndFailFastTests(unittest.TestCase):
         self.assertEqual(mgr._t0_completion_held_pods, [("st-workloads", "finite-a"), ("st-workloads", "finite-b")])
 
         # The Stage that completes Pods skips held ones (manifest and its generator stay identical).
+        expected_hold_expr = {
+            "key": f'.metadata.annotations["{hold}"]',
+            "operator": "NotIn",
+            "values": ["true"],
+        }
         for rel in ("deploy/base/manifests/kwok-stages.yaml", "deploy/scripts/generate.sh"):
-            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            blk = text.split("  name: pod-complete\n", 1)[1].split("  name: pod-delete\n", 1)[0]
-            self.assertIn(f'- key: .metadata.annotations["{hold}"]\n      operator: NotIn\n      values:\n      - "true"\n', blk)
+            stages = _load_kwok_stage_docs(rel)
+            pod_complete = stages["pod-complete"]
+            exprs = (pod_complete.get("spec") or {}).get("selector", {}).get("matchExpressions") or []
+            self.assertIn(expected_hold_expr, exprs)
 
-        # run_scenario_replay releases the hold before it reads the replay start time.
+        # run_scenario_replay releases the hold strictly BEFORE recording start_epoch.
         bundle = dataclasses.replace(
             _load_bundle(),
             scheduled_workflows=[],
@@ -498,8 +525,23 @@ class NodeUpdateAndFailFastTests(unittest.TestCase):
             initial_deployments=[],
             initial_pods=[],
         )
+        orig_release = replay.release_t0_completion_hold
+        clock_val = [1700000000.0]
+        release_done_at: list[float] = []
+
+        def _advancing_time() -> float:
+            clock_val[0] += 1.0
+            return clock_val[0]
+
+        def _wrapped_release(m):
+            cnt = orig_release(m)
+            release_done_at.append(clock_val[0])
+            return cnt
+
         with (
             mock.patch.object(replay, "query_cluster_status", return_value=ClusterStatusSnapshot(workloads_query_ok=True)),
+            mock.patch.object(replay, "release_t0_completion_hold", side_effect=_wrapped_release),
+            mock.patch.object(replay.time, "time", side_effect=_advancing_time),
             contextlib.redirect_stdout(io.StringIO()) as out_buf,
         ):
             res = run_scenario_replay(
@@ -517,34 +559,68 @@ class NodeUpdateAndFailFastTests(unittest.TestCase):
         )
         self.assertTrue(all(b == {"metadata": {"annotations": {hold: None}}} for _m, _p, b in releases))
         self.assertIn("Released the completion hold of 2 finite t0 Pod(s)", out_buf.getvalue())
-        self.assertGreaterEqual(res.start_epoch, mgr.t0_wall)
+        self.assertEqual(len(release_done_at), 1)
+        # start_epoch must be captured strictly after release_t0_completion_hold finishes.
+        self.assertGreater(res.start_epoch, release_done_at[0])
         self.assertEqual(mgr._t0_completion_held_pods, [])
         # Nothing is left to release, so a second call is a no-op.
         self.assertEqual(replay.release_t0_completion_hold(mgr), 0)
 
     def test_terminal_pods_match_a_noop_kwok_stage_so_stale_stage_jobs_are_cancelled(self) -> None:
-        """Failed and Succeeded Pods must match Stage/pod-terminal, or a stale pod-complete job rewrites them."""
+        """C46/C09: Verify kwok-stages.yaml and generate.sh via YAML parsing (pod-terminal, node-failed, heartbeat, pod-delete)."""
+        node_failed_key = '.metadata.annotations["kueue-optimizer.gke.io/node-failed"]'
         for rel in ("deploy/base/manifests/kwok-stages.yaml", "deploy/scripts/generate.sh"):
             with self.subTest(file=rel):
-                text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-                self.assertEqual(text.count("  name: pod-terminal\n"), 1)
-                blk = text.split("  name: pod-terminal\n", 1)[1].split("STAGE_EOF", 1)[0]
-                self.assertIn("kind: Pod", blk)
-                self.assertIn("- key: .metadata.deletionTimestamp\n      operator: DoesNotExist", blk)
+                stages = _load_kwok_stage_docs(rel)
+
+                # Stage/pod-terminal: matches non-deleting Failed/Succeeded Pods with no-op next: {}.
+                pod_term = stages["pod-terminal"]
+                self.assertEqual(pod_term["spec"]["resourceRef"]["kind"], "Pod")
+                term_exprs = pod_term["spec"]["selector"]["matchExpressions"]
+                self.assertIn({"key": ".metadata.deletionTimestamp", "operator": "DoesNotExist"}, term_exprs)
                 self.assertIn(
-                    "- key: .status.phase\n      operator: In\n      values:\n      - Failed\n      - Succeeded\n", blk
+                    {"key": ".status.phase", "operator": "In", "values": ["Failed", "Succeeded"]},
+                    term_exprs,
                 )
-                # The Stage must not patch, delete, or emit anything: it only replaces the stale job.
-                self.assertTrue(blk.rstrip().endswith("next: {}"), blk[-80:])
-                # KWOK picks at random among Stages that match the same Pod, so the selectors of the
-                # other Pod Stages must stay disjoint from the terminal phases.
+                self.assertEqual(pod_term["spec"]["next"], {})
+
+                # pod-ready and pod-complete must stay disjoint from terminal phases.
                 for other in ("pod-ready", "pod-complete"):
-                    other_blk = text.split(f"  name: {other}\n", 1)[1].split("\n---\n", 1)[0]
-                    selector = other_blk.split("\n  next:", 1)[0]
-                    self.assertNotIn("- Failed", selector)
-                    self.assertNotIn("- Succeeded", selector)
-                delete_blk = text.split("  name: pod-delete\n", 1)[1].split("\n---\n", 1)[0]
-                self.assertIn("- key: .metadata.deletionTimestamp\n      operator: Exists", delete_blk)
+                    other_exprs = stages[other]["spec"]["selector"]["matchExpressions"]
+                    for expr in other_exprs:
+                        if expr.get("key") == ".status.phase":
+                            vals = expr.get("values") or []
+                            self.assertNotIn("Failed", vals)
+                            self.assertNotIn("Succeeded", vals)
+
+                # Stage/pod-delete: requires both deletionTimestamp Exists and .spec.nodeName Exists.
+                pod_del = stages["pod-delete"]
+                del_exprs = pod_del["spec"]["selector"]["matchExpressions"]
+                self.assertIn({"key": ".metadata.deletionTimestamp", "operator": "Exists"}, del_exprs)
+                self.assertIn({"key": ".spec.nodeName", "operator": "Exists"}, del_exprs)
+                self.assertEqual(pod_del["spec"]["next"], {"delete": True})
+
+                # Stage/node-failed (C09): matches node-failed="true" Nodes with no-op next: {}.
+                node_failed = stages["node-failed"]
+                self.assertEqual(node_failed["spec"]["resourceRef"]["kind"], "Node")
+                self.assertIn(
+                    {"key": node_failed_key, "operator": "In", "values": ["true"]},
+                    node_failed["spec"]["selector"]["matchExpressions"],
+                )
+                self.assertEqual(node_failed["spec"]["next"], {})
+
+                # Stage/node-heartbeat-with-lease (C09): excludes node-failed="true" Nodes.
+                if rel.endswith(".yaml"):
+                    hb = stages["node-heartbeat-with-lease"]
+                    self.assertIn(
+                        {"key": node_failed_key, "operator": "NotIn", "values": ["true"]},
+                        hb["spec"]["selector"]["matchExpressions"],
+                    )
+                else:
+                    gen_text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+                    self.assertIn("node-heartbeat-with-lease", gen_text)
+                    self.assertIn('kueue-optimizer.gke.io/node-failed', gen_text)
+                    self.assertIn('"operator": "NotIn"', gen_text)
 
     def test_node_patch_and_delete_fail_fast_on_non_2xx(self) -> None:
         b61 = _load_bundle("st61-tas-single-node-failure-hotswap-same-rack")
@@ -1359,6 +1435,230 @@ class ReplayResultSignalAndCleanupTests(unittest.TestCase):
                 else:
                     m_metrics.assert_not_called()
                     self.assertIn("Stop Reason", out_buf.getvalue())
+
+
+class C29C22C23RegressionTests(unittest.TestCase):
+    """Regression tests for C29 (hold/signal/batching), C22 (controller_config), and C23 (scrape_interval)."""
+
+    def test_C29_signal_handlers_restored_when_release_t0_completion_hold_raises(self) -> None:
+        """SIGINT/SIGTERM handlers are restored via try:...finally: even if release_t0_completion_hold raises."""
+        bundle = dataclasses.replace(
+            _load_bundle(),
+            scheduled_workflows=[],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        mgr = _FakeMgr()
+        with (
+            mock.patch.object(replay, "release_t0_completion_hold", side_effect=RuntimeError("patch failed")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "patch failed"):
+                run_scenario_replay(
+                    mgr=mgr,
+                    bundle=bundle,
+                    speedup=1.0,
+                    max_run_seconds=0.2,
+                    status_interval_sec=0.05,
+                    wait_for_completion=False,
+                )
+        self.assertIs(signal.getsignal(signal.SIGINT), orig_sigint)
+        self.assertIs(signal.getsignal(signal.SIGTERM), orig_sigterm)
+
+    def test_C29_release_t0_hold_partial_failure_retry_404_count_annotations_none_and_stale_clear(self) -> None:
+        """C29: partial failure keeps failed keys for retry, 404 excluded from count, annotations=None safe, stale keys cleared."""
+        from runner.loader import InitialPodSpec
+
+        # 1. Partial failure preserves only failed pod key for retry; 404 is popped and NOT counted as released.
+        fail_p2 = {"flag": True}
+
+        def _resp(m: str, p: str, _b: dict | None):
+            if m != "PATCH":
+                return None
+            if p.endswith("/pods/p-ok"):
+                return (200, b"{}")
+            if p.endswith("/pods/p-404"):
+                return (404, b'{"code":404}')
+            if p.endswith("/pods/p-fail"):
+                return (503, b'{"code":503}') if fail_p2["flag"] else (200, b"{}")
+            return None
+
+        mgr = _FakeMgr(responder=_resp)
+        mgr._t0_completion_held_pods = [("ns", "p-ok"), ("ns", "p-fail"), ("ns", "p-404")]
+        with self.assertRaisesRegex(RuntimeError, "503"):
+            replay.release_t0_completion_hold(mgr)
+        self.assertEqual(mgr._t0_completion_held_pods, [("ns", "p-fail")])
+
+        # Retry succeeds and clears remaining key.
+        fail_p2["flag"] = False
+        self.assertEqual(replay.release_t0_completion_hold(mgr), 1)
+        self.assertEqual(mgr._t0_completion_held_pods, [])
+
+        # 2. Pure 200 + 404 batch excludes 404 from released count.
+        mgr_404 = _FakeMgr(responder=_resp)
+        mgr_404._t0_completion_held_pods = [("ns", "p-ok"), ("ns", "p-404")]
+        self.assertEqual(replay.release_t0_completion_hold(mgr_404), 1)
+        self.assertEqual(mgr_404._t0_completion_held_pods, [])
+
+        # 3. Explicit `"annotations": None` in pod manifest is handled without TypeError.
+        spec_none_ann = InitialPodSpec(
+            name="p-none-ann",
+            namespace="ns",
+            placement="n-0",
+            resource_request={},
+            remaining_duration_sec=20.0,
+            is_infinite=False,
+            manifest={
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "p-none-ann", "namespace": "ns", "annotations": None},
+            },
+        )
+        manifests, held_keys = replay._hold_finite_t0_pod_completion([spec_none_ann])
+        self.assertEqual(manifests[0]["metadata"]["annotations"][replay.T0_COMPLETION_HOLD_ANNOTATION], "true")
+        self.assertEqual(held_keys, [("ns", "p-none-ann")])
+
+        # 4. apply_scenario_queues_and_wait clears stale _t0_completion_held_pods unconditionally when bootstrap pods are empty.
+        mgr_stale = _FakeMgr()
+        mgr_stale._t0_completion_held_pods = [("old-ns", "stale-pod")]
+        with contextlib.redirect_stdout(io.StringIO()):
+            replay.apply_scenario_queues_and_wait(mgr_stale, [], initial_pods=[], initial_workloads=[])
+        self.assertEqual(mgr_stale._t0_completion_held_pods, [])
+
+    def test_C29_plan_creation_batch_ieee754_boundary_and_remaining_wall_time(self) -> None:
+        """C29: plan_creation_batch avoids IEEE 754 pass divergence and checks remaining wall time via elapsed_wall_sec."""
+        tmpl = _load_bundle().scheduled_workflows[0]
+        items = _synth_items(tmpl, 2)
+
+        # 1. IEEE 754 boundary: diff = 0.0009901 <= 1e-3 -> single tier, no wait_next_second.
+        i0 = dataclasses.replace(items[0], creation_epoch=1700000000.0014899)
+        i1 = dataclasses.replace(items[1], creation_epoch=1700000000.00248)
+        plan_same = replay.plan_creation_batch([i0, i1], max_run_seconds=60.0)
+        self.assertEqual(len(plan_same.create_now), 2)
+        self.assertEqual(plan_same.deferred, [])
+        self.assertFalse(plan_same.wait_next_second)
+
+        # 2. Two distinct epoch tiers (needs 2 * 2.5 = 5.0s remaining): elapsed_wall_sec shrinks remaining budget.
+        t0 = dataclasses.replace(items[0], creation_epoch=1700000000.0)
+        t1 = dataclasses.replace(items[1], creation_epoch=1700000001.0)
+        plan_enough = replay.plan_creation_batch([t0, t1], max_run_seconds=10.0, elapsed_wall_sec=0.0)
+        self.assertEqual(len(plan_enough.create_now), 1)
+        self.assertEqual(len(plan_enough.deferred), 1)
+        self.assertTrue(plan_enough.wait_next_second)
+
+        plan_tight = replay.plan_creation_batch([t0, t1], max_run_seconds=10.0, elapsed_wall_sec=6.0)
+        self.assertEqual(len(plan_tight.create_now), 2)
+        self.assertEqual(plan_tight.deferred, [])
+        self.assertEqual(plan_tight.max_workers, 1)
+        self.assertFalse(plan_tight.wait_next_second)
+
+        # 3. max_run_seconds=0.0 is treated as uncapped (same as None), permitting FIFO spacing.
+        plan_zero = replay.plan_creation_batch([t0, t1], max_run_seconds=0.0, elapsed_wall_sec=100.0)
+        self.assertEqual(len(plan_zero.create_now), 1)
+        self.assertEqual(len(plan_zero.deferred), 1)
+        self.assertTrue(plan_zero.wait_next_second)
+
+    def test_C22_controller_config_empty_env_vars_and_wfpr_overrides(self) -> None:
+        """C22: Blank env vars are ignored across all 6 vars, --no-wait-for-pods-ready clears scenario WFPR, and CLI WFPR subflags override scenario DisableWaitForPodsReady."""
+        from chamber.manifests import KueueScenarioConfiguration
+        from runner.controller_config import has_cli_controller_override, resolve_chamber_controller_config
+
+        # 1. All 6 controller env vars set to "" or whitespace must behave as unset.
+        empty_env = {
+            "FAIR_SHARING": "",
+            "FAIR_SHARING_STRATEGIES": "",
+            "AFS_USAGE_HALF_LIFE": "   ",
+            "AFS_SAMPLING_INTERVAL": "",
+            "AFS_RESOURCE_WEIGHTS": "  ",
+            "KUEUE_FEATURE_GATES": "",
+        }
+        sc_fs_off = KueueScenarioConfiguration(fair_sharing_enabled=False)
+        with mock.patch.dict(os.environ, empty_env, clear=False):
+            parser = testrunner.build_arg_parser()
+            args = parser.parse_args([])
+            self.assertFalse(has_cli_controller_override(args))
+            cfg = resolve_chamber_controller_config(args, sc_fs_off, max_run_seconds=None)
+        # FAIR_SHARING="" must NOT override scenario fairSharing=False to True.
+        self.assertFalse(cfg.enable_fair_sharing)
+        self.assertFalse(cfg.admission_fair_sharing.enabled)
+        self.assertEqual(cfg.kueue_feature_gates, {})
+
+        # 2. --no-wait-for-pods-ready ignores scenario waitForPodsReady and clears scenario WaitForPodsReadyUnscheduledTimeout.
+        sc_wfpr = KueueScenarioConfiguration(
+            fair_sharing_enabled=True,
+            wfpr_raw={"timeout": "30s", "recoveryTimeout": "20s", "unscheduledTimeout": "15s"},
+            raw_feature_gates={"WaitForPodsReadyUnscheduledTimeout": True, "TopologyAwareScheduling": True},
+        )
+        with mock.patch.dict(os.environ, empty_env, clear=False):
+            parser = testrunner.build_arg_parser()
+            args_no_wfpr = parser.parse_args(["--no-wait-for-pods-ready"])
+            cfg_no_wfpr = resolve_chamber_controller_config(args_no_wfpr, sc_wfpr, max_run_seconds=None)
+        self.assertIsNotNone(cfg_no_wfpr.wait_for_pods_ready)
+        assert cfg_no_wfpr.wait_for_pods_ready is not None
+        self.assertFalse(cfg_no_wfpr.wait_for_pods_ready.enabled)
+        self.assertNotIn("WaitForPodsReadyUnscheduledTimeout", cfg_no_wfpr.kueue_feature_gates)
+        self.assertTrue(cfg_no_wfpr.kueue_feature_gates.get("TopologyAwareScheduling"))
+
+        # Explicit CLI WFPR subflag combined with --no-wait-for-pods-ready still raises ValueError.
+        with mock.patch.dict(os.environ, empty_env, clear=False):
+            parser = testrunner.build_arg_parser()
+            args_conflict = parser.parse_args(["--no-wait-for-pods-ready", "--wait-for-pods-ready-timeout", "30s"])
+            with self.assertRaises(ValueError):
+                resolve_chamber_controller_config(args_conflict, sc_wfpr, max_run_seconds=None)
+
+        # 3. CLI WFPR subflag against scenario DisableWaitForPodsReady=true overrides the gate instead of crashing.
+        sc_disabled_wfpr = KueueScenarioConfiguration(
+            fair_sharing_enabled=True,
+            raw_feature_gates={"DisableWaitForPodsReady": True},
+        )
+        with mock.patch.dict(os.environ, empty_env, clear=False):
+            parser = testrunner.build_arg_parser()
+            args_sub = parser.parse_args(["--wait-for-pods-ready-timeout", "30s"])
+            cfg_sub = resolve_chamber_controller_config(args_sub, sc_disabled_wfpr, max_run_seconds=None)
+        self.assertIsNotNone(cfg_sub.wait_for_pods_ready)
+        assert cfg_sub.wait_for_pods_ready is not None
+        self.assertTrue(cfg_sub.wait_for_pods_ready.enabled)
+        self.assertFalse(cfg_sub.kueue_feature_gates.get("DisableWaitForPodsReady", False))
+
+    def test_C23_scrape_interval_st90_span_and_whitespace_env_normalization(self) -> None:
+        """C23: st90 planned active raw span is > 0 (not 0.0), and whitespace PROMETHEUS_SCRAPE_INTERVAL normalizes to 10s."""
+        from chamber.parsers import normalize_scrape_interval as parser_norm_scrape
+        from runner.scrape_interval import (
+            default_scrape_interval,
+            normalize_scrape_interval,
+            planned_active_raw_span_sec,
+            planned_replay_seconds,
+            scrape_interval_explicitly_set,
+        )
+
+        # 1. st90 (Deployment-only scenario with no execution-time.json events) has positive raw span -> auto 2s scrape.
+        b90 = _load_bundle("st90-deployment-t0-delete-and-recreate-lifecycle")
+        raw_span = planned_active_raw_span_sec(b90)
+        self.assertGreater(raw_span, 0.0)
+        planned = planned_replay_seconds(b90, speedup=1.0, max_run_seconds=None)
+        self.assertGreater(planned, 0.0)
+        self.assertEqual(default_scrape_interval(planned, "10s"), "2s")
+
+        # 2. Whitespace PROMETHEUS_SCRAPE_INTERVAL is treated as unset and normalized to "10s".
+        self.assertFalse(scrape_interval_explicitly_set([], {"PROMETHEUS_SCRAPE_INTERVAL": "   "}))
+        self.assertEqual(normalize_scrape_interval("   "), "10s")
+        self.assertEqual(default_scrape_interval(300.0, "   "), "10s")
+        self.assertEqual(parser_norm_scrape("   "), "10s")
+        with mock.patch.dict(os.environ, {"PROMETHEUS_SCRAPE_INTERVAL": "   "}, clear=False):
+            parser = testrunner.build_arg_parser()
+            args = parser.parse_args([])
+            self.assertEqual(args.scrape_interval, "10s")
+            mgr = ChamberManager("kueue-optimizer-chamber-scrape-ws", scrape_interval="   ")
+            try:
+                self.assertEqual(mgr.scrape_interval, "10s")
+            finally:
+                mgr.close()
 
 
 if __name__ == "__main__":

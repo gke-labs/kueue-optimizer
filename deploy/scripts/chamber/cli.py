@@ -38,29 +38,14 @@ from chamber.lifecycle import ChamberManager
 from chamber.parsers import env_bool, env_int, env_str
 
 
-def add_common_chamber_args(
+def add_queueing_and_fair_sharing_args(
     parser: argparse.ArgumentParser,
-    default_workload_namespace: str,
     default_queueing_mode: str,
-    default_pause_image: str | None = DEFAULT_PAUSE_IMAGE,
+    *,
+    include_admission_fair_sharing: bool = True,
 ) -> None:
-    """Register CLI flags shared across chamber runner scripts (testrunner.py and demo.py)."""
-    default_ns = env_str("NAMESPACE", DEFAULT_CHAMBER_NAMESPACE)
-    default_wl_ns = env_str("WORKLOAD_NAMESPACE", default_workload_namespace)
+    """Register queueing strategy and Fair Sharing flags shared across single-chamber and MultiKueue CLIs."""
     default_q_mode = env_str("QUEUEING_MODE", env_str("QUEUEING_STRATEGY", default_queueing_mode))
-    default_port = env_int("LOCAL_APISERVER_PORT", DEFAULT_APISERVER_PORT)
-    default_scrape = env_str("PROMETHEUS_SCRAPE_INTERVAL", DEFAULT_SCRAPE_INTERVAL)
-
-    parser.add_argument(
-        "--namespace",
-        default=default_ns,
-        help=f"Host cluster namespace for the kueue-optimizer chamber (default: {default_ns})",
-    )
-    parser.add_argument(
-        "--workload-namespace",
-        default=default_wl_ns,
-        help=f"Namespace inside the KWOK cluster for queues and workloads (default: {default_wl_ns})",
-    )
     parser.add_argument(
         "--queueing-mode",
         "--queueing-strategy",
@@ -92,7 +77,8 @@ def add_common_chamber_args(
         default=None,
         help=(
             "Enable Preemption-Based Fair Sharing in Kueue controller configuration "
-            "(default: follows scenario Configuration if present, else enabled; pass --no-fair-sharing for Classical Preemption)"
+            "(default: follows FAIR_SHARING env or scenario Configuration if present, else enabled; "
+            "pass --no-fair-sharing for Classical Preemption)"
         ),
     )
     parser.add_argument(
@@ -104,30 +90,60 @@ def add_common_chamber_args(
             "'LessThanOrEqualToFinalShare,LessThanInitialShare')"
         ),
     )
+    if include_admission_fair_sharing:
+        parser.add_argument(
+            "--admission-fair-sharing",
+            dest="admission_fair_sharing",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Enable or disable Kueue admissionFairSharing in controller_manager_config.yaml "
+                "(auto-enabled when scenario Configuration sets admissionFairSharing or any --afs-* flag is passed)"
+            ),
+        )
+        parser.add_argument(
+            "--afs-usage-half-life",
+            default=os.environ.get("AFS_USAGE_HALF_LIFE"),
+            help="Kueue admissionFairSharing.usageHalfLifeTime (e.g. '20s', '5m', '0s'; scaled by 1/--speedup)",
+        )
+        parser.add_argument(
+            "--afs-sampling-interval",
+            default=os.environ.get("AFS_SAMPLING_INTERVAL"),
+            help="Kueue admissionFairSharing.usageSamplingInterval (e.g. '1s', '5m'; scaled by 1/--speedup)",
+        )
+        parser.add_argument(
+            "--afs-resource-weights",
+            default=os.environ.get("AFS_RESOURCE_WEIGHTS"),
+            help="Comma-separated admissionFairSharing.resourceWeights (e.g. 'google.com/tpu=1,cpu=0,memory=0')",
+        )
+
+
+def add_common_chamber_args(
+    parser: argparse.ArgumentParser,
+    default_workload_namespace: str,
+    default_queueing_mode: str,
+    default_pause_image: str | None = DEFAULT_PAUSE_IMAGE,
+) -> None:
+    """Register CLI flags shared across chamber runner scripts (testrunner.py and demo.py)."""
+    default_ns = env_str("NAMESPACE", DEFAULT_CHAMBER_NAMESPACE)
+    default_wl_ns = env_str("WORKLOAD_NAMESPACE", default_workload_namespace)
+    default_port = env_int("LOCAL_APISERVER_PORT", DEFAULT_APISERVER_PORT)
+    default_scrape = env_str("PROMETHEUS_SCRAPE_INTERVAL", DEFAULT_SCRAPE_INTERVAL)
+
     parser.add_argument(
-        "--admission-fair-sharing",
-        dest="admission_fair_sharing",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=(
-            "Enable or disable Kueue admissionFairSharing in controller_manager_config.yaml "
-            "(auto-enabled when scenario Configuration sets admissionFairSharing or any --afs-* flag is passed)"
-        ),
+        "--namespace",
+        default=default_ns,
+        help=f"Host cluster namespace for the kueue-optimizer chamber (default: {default_ns})",
     )
     parser.add_argument(
-        "--afs-usage-half-life",
-        default=os.environ.get("AFS_USAGE_HALF_LIFE"),
-        help="Kueue admissionFairSharing.usageHalfLifeTime (e.g. '20s', '5m', '0s'; scaled by 1/--speedup)",
+        "--workload-namespace",
+        default=default_wl_ns,
+        help=f"Namespace inside the KWOK cluster for queues and workloads (default: {default_wl_ns})",
     )
-    parser.add_argument(
-        "--afs-sampling-interval",
-        default=os.environ.get("AFS_SAMPLING_INTERVAL"),
-        help="Kueue admissionFairSharing.usageSamplingInterval (e.g. '1s', '5m'; scaled by 1/--speedup)",
-    )
-    parser.add_argument(
-        "--afs-resource-weights",
-        default=os.environ.get("AFS_RESOURCE_WEIGHTS"),
-        help="Comma-separated admissionFairSharing.resourceWeights (e.g. 'google.com/tpu=1,cpu=0,memory=0')",
+    add_queueing_and_fair_sharing_args(
+        parser,
+        default_queueing_mode=default_queueing_mode,
+        include_admission_fair_sharing=True,
     )
     parser.add_argument(
         "--pause-image",
@@ -138,9 +154,10 @@ def add_common_chamber_args(
         "--scrape-interval",
         default=default_scrape,
         help=(
-            f"Prometheus scrape interval for Kueue metrics (default: {default_scrape}; testrunner.py uses 2s "
-            "instead when neither this flag nor PROMETHEUS_SCRAPE_INTERVAL is set and the replay is planned "
-            "to last at most 120s)"
+            f"Prometheus scrape interval for Kueue metrics (default: {default_scrape}; testrunner.py "
+            "automatically uses 2s for single-chamber and MultiKueue replays planned to last at most 120s "
+            "when neither this flag nor PROMETHEUS_SCRAPE_INTERVAL is set, unless --skip-chamber-deploy "
+            "reuses an existing chamber's scrape interval)"
         ),
     )
     parser.add_argument(
@@ -241,7 +258,8 @@ def resolve_fair_sharing_arg(
         )
     if cli_fair_sharing is not None:
         return bool(cli_fair_sharing)
-    if os.environ.get("FAIR_SHARING") is not None:
+    env_fs = os.environ.get("FAIR_SHARING")
+    if env_fs is not None and env_fs.strip() != "":
         return env_bool("FAIR_SHARING", True)
     if scenario_default is not None:
         return bool(scenario_default)

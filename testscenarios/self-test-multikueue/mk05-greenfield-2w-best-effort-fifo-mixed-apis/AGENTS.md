@@ -8,7 +8,7 @@
 - **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (up to `8` total active chambers fit safely on the 10-node cluster).
 - **Recommended Command:**
   ```bash
-  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis --namespace-prefix mk05 --base-port 16450
+  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis --namespace-prefix mk05 --base-port 16490
   ```
 
 - **Paired Cross-Examination Counterpart:** [`mk04-greenfield-2w-strict-fifo-hol`](../mk04-greenfield-2w-strict-fifo-hol/AGENTS.md)

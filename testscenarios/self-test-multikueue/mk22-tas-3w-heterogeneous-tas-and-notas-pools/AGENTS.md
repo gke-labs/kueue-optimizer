@@ -8,9 +8,8 @@
 - **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (up to `8` total active chambers fit safely on the 10-node cluster).
 - **Recommended Command:**
   ```bash
-  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk22-tas-3w-heterogeneous-tas-and-notas-pools --namespace-prefix mk22 --base-port 16450
+  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk22-tas-3w-heterogeneous-tas-and-notas-pools --namespace-prefix mk22 --base-port 16660
   ```
-
 
 ## Expected Metrics & Invariants
 

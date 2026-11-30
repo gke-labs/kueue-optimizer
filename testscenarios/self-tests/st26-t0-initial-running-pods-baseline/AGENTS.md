@@ -15,7 +15,7 @@
 - **Title**: Coexistence With Pre-Existing `t0` Unmanaged Pods (`infra-pods` Namespace)
 - **Primary Verification Target**: Verifies `infra-pods` (`kueue.x-k8s.io/exclude=true`) placement on `st-node-00..03` alongside Kueue jobs on `st-node-04..07`
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st26` (`--namespace kueue-optimizer-chamber-st26`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16426` | Prometheus `19073` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16426` | Prometheus `19073` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st32-t0-mixed-kueue-workloads-and-infra-pods`](../st32-t0-mixed-kueue-workloads-and-infra-pods/AGENTS.md), [`st01-50pct-single-cq-quota-cap`](../st01-50pct-single-cq-quota-cap/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST26 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st26' (API port 16426, Prom port 19073):
@@ -85,12 +85,12 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: `st26` occupies `st-node-00..03` with 4 `infra-pods` (`16` TPUs) while `cq-coexist` (`16` TPUs) runs 4 jobs on `st-node-04..07`; `st01` leaves 4 nodes idle.
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401`
-- **Cross-Examination Assertion**: `Sec 5.1 AVG` is `~100%` (`16/16`) in both, while `Sec 5.4 EFFECTIVE SAT` jumps from `~50%` (`st01`) to `~88%–96%` (`st26`) because `saturation.py` accounts for `Initial Infra Pods: 4`.
+- **Cross-Examination Assertion**: `Sec 5.1 AVG` is `~94%–100%` (`16/16`) in both, while `Sec 5.4 EFFECTIVE SAT` jumps from `~47%–50%` (`st01`) to `~88%–96%` (`st26`) because `saturation.py` accounts for `Initial Infra Pods: 4`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `94%–100% (16/16 CQ TPUs)` (`st26`) vs. `95%–100% (16/16 TPUs)` (`st01`)
+  - `Sec 5.1 Quota Util`: `94%–100% (16/16 CQ TPUs)` (`st26`) vs. `94%–100% (16/16 TPUs)` (`st01`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st26`) vs. `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st01`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st26`) vs. `0 evictions` (`st01`)
-  - `Sec 5.4 Effective Sat`: `~88%–96% (4 Kueue + 4 infra-pods = 32/32 TPUs)` (`st26`) vs. `~50.0% (640 / 1,280 TPU-s)` (`st01`)
+  - `Sec 5.4 Effective Sat`: `~88%–96% (4 Kueue + 4 infra-pods = 32/32 TPUs)` (`st26`) vs. `~47%–50% (50.0% theoretical: 640 / 1,280 TPU-s)` (`st01`)
 
 ---
 

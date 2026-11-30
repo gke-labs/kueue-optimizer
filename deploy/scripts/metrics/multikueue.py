@@ -16,16 +16,24 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-import copy
 from dataclasses import dataclass, field
 import math
+import re
 import sys
 import time
 from typing import Any
 
-from chamber.parsers import format_num
+from chamber.constants import validate_dns_label
+from chamber.multikueue import RESERVED_WORKER_CLUSTER_NAMES
+from chamber.parsers import format_num, parse_rfc3339_epoch
 from metrics.aggregations import (
+    EvictionsAndReclaimsStats,
+    compute_evictions_and_reclaims_stats,
+    format_evictions_and_reclaims_rows,
+    merge_evictions_and_reclaims_stats,
     report_aggregated_evictions_and_reclaims,
     report_aggregated_quota_utilization,
     report_aggregated_wait_time_by_priority,
@@ -35,14 +43,87 @@ from metrics.formatting import print_table
 from metrics.prometheus import PrometheusClient, compute_effective_step, counter_series_total_increase
 from metrics.saturation import (
     SAT_SYSTEM_NAMESPACES,
+    SATURATION_TABLE_HEADERS,
+    _SaturationAccumulator,
+    _accumulate_kueue_workloads,
+    _format_saturation_report,
+    _merge_saturation_accumulators,
+    _parse_capacity_mapping,
+    compute_saturation_components,
     load_or_fetch_cluster_snapshot,
-    report_effective_uninterrupted_saturation,
 )
 
 
-PROM_RANGE_EXPR = '{__name__=~"kueue_.*|multikueue_.*",__name__!~".*_(bucket|sum|count)"}'
-PROM_HIST_EXPR = '{__name__=~"kueue_.*_(bucket|sum|count)"}'
-PROM_COUNTER_INSTANT_EXPR = '{__name__=~"(kueue|multikueue)_.*_total"}'
+# Exact metric subsets read by MultiKueue aggregation (avoids pulling high-cardinality
+# `kueue_local_queue_*` series and ~30 unused metrics/histograms).
+_MULTIKUEUE_QUOTA_STATIC_METRICS: frozenset[str] = frozenset(
+    {
+        "kueue_cluster_queue_nominal_quota",
+        "kueue_cohort_subtree_quota",
+    }
+)
+_MULTIKUEUE_QUOTA_USAGE_METRICS: frozenset[str] = frozenset(
+    {
+        "kueue_cluster_queue_resource_usage",
+        "kueue_cluster_queue_resource_reservation",
+        "kueue_cohort_subtree_resource_reservations",
+    }
+)
+_MULTIKUEUE_QUOTA_ALL_METRICS: frozenset[str] = (
+    _MULTIKUEUE_QUOTA_STATIC_METRICS
+    | _MULTIKUEUE_QUOTA_USAGE_METRICS
+    | frozenset({"kueue_cohort_info"})
+)
+_MULTIKUEUE_RANGE_METRICS: tuple[str, ...] = (
+    "up",
+    "multikueue_cluster_status",
+    "multikueue_workloads_dispatched_total",
+    "multikueue_workloads_admitted_total",
+    "multikueue_workloads_evicted_total",
+    "kueue_admitted_workloads_total",
+    "kueue_finished_workloads_total",
+    "kueue_evicted_workloads_total",
+    "kueue_evicted_workloads_once_total",
+    "kueue_preempted_workloads_total",
+    "kueue_cluster_queue_nominal_quota",
+    "kueue_cluster_queue_resource_usage",
+    "kueue_cluster_queue_resource_reservation",
+    "kueue_cohort_subtree_quota",
+    "kueue_cohort_subtree_resource_reservations",
+    "kueue_cohort_info",
+)
+_MULTIKUEUE_COUNTER_METRICS: tuple[str, ...] = (
+    "multikueue_workloads_dispatched_total",
+    "multikueue_workloads_admitted_total",
+    "multikueue_workloads_evicted_total",
+    "kueue_admitted_workloads_total",
+    "kueue_finished_workloads_total",
+    "kueue_evicted_workloads_total",
+    "kueue_evicted_workloads_once_total",
+    "kueue_preempted_workloads_total",
+)
+_MULTIKUEUE_HIST_METRICS: tuple[str, ...] = (
+    "kueue_admission_wait_time_seconds",
+    "kueue_quota_reserved_wait_time_seconds",
+    "kueue_execution_time_seconds",
+    "kueue_admission_checks_wait_time_seconds",
+)
+_MULTIKUEUE_HIST_SERIES_NAMES: frozenset[str] = frozenset(
+    f"{m}_{suffix}" for m in _MULTIKUEUE_HIST_METRICS for suffix in ("bucket", "sum", "count")
+)
+
+PROM_RANGE_EXPR = '{__name__=~"' + "|".join(_MULTIKUEUE_RANGE_METRICS) + '"}'
+PROM_HIST_EXPR = '{__name__=~"(' + "|".join(_MULTIKUEUE_HIST_METRICS) + ')_(bucket|sum|count)"}'
+PROM_COUNTER_INSTANT_EXPR = '{__name__=~"' + "|".join(_MULTIKUEUE_COUNTER_METRICS) + '"}'
+
+_MAX_COLLECTION_WORKERS = 16
+_RESERVED_WORKER_NAMES: frozenset[str] = RESERVED_WORKER_CLUSTER_NAMES | frozenset({"__manager__"})
+_EMPTY_WORKER_SAT_PLACEHOLDER = "  (No Node/Workload snapshot available for this worker)"
+
+
+# ==============================================================================
+# Data structures & collection
+# ==============================================================================
 
 
 @dataclass(frozen=True)
@@ -68,6 +149,8 @@ class ChamberMetricsPayload:
     snapshot: dict[str, Any] | None = None
     # Why Prometheus data is missing or partial for this chamber ("" when every query succeeded).
     prometheus_error: str = ""
+    # True when `snapshot` was adopted from a pre-outage fallback rather than captured live at end_epoch.
+    snapshot_is_stale: bool = False
 
 
 @dataclass
@@ -79,7 +162,20 @@ class MultiKueueMetricsBundle:
     start_epoch: float = 0.0
     end_epoch: float = 0.0
     query_end_epoch: float = 0.0
-    step: float = 10.0
+    step: float = 1.0
+    offline_workers: frozenset[str] = field(default_factory=frozenset)
+    worker_outage_epochs: dict[str, float] = field(default_factory=dict)
+
+
+def _sanitize_error_summary(err: str, *, max_len: int = 180) -> str:
+    """Produce a concise single-line summary without raw `kubectl get --raw` proxy paths or multiline stderr."""
+    text = " ".join(str(err or "").split())
+    if not text:
+        return ""
+    text = re.sub(r"/api/v1/[^\s\)\"']+", "<k8s-proxy-path>", text)
+    if len(text) > max_len:
+        text = text[: max_len - 3].rstrip() + "..."
+    return text
 
 
 def _index_series_by_name(series: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -150,17 +246,25 @@ def _fetch_single_chamber_payload(
     baseline_time: float,
     query_end: float,
     step: float,
+    is_offline: bool = False,
 ) -> ChamberMetricsPayload:
     range_by_name: dict[str, list[dict[str, Any]]] = {}
     end_hist_by_name: dict[str, list[dict[str, Any]]] = {}
     start_hist_by_name: dict[str, list[dict[str, Any]]] = {}
     prometheus_error = ""
 
-    if target.prometheus_url or target.chamber_namespace:
+    if is_offline and not target.prometheus_url:
+        prometheus_error = "worker chamber offline"
+    elif target.prometheus_url or target.chamber_namespace:
         client: PrometheusClient | None = None
         try:
             # Never fall back to a shared localhost port: each chamber must be read from its own Prometheus.
-            client = PrometheusClient(target.prometheus_url, target.chamber_namespace, probe_default_ports=False)
+            # For offline workers with an explicit Prometheus URL (host-side Prometheus still running while
+            # kwok-kube-apiserver is scaled to 0), pass namespace="" so dead URLs fail fast without 30s
+            # port-forward/proxy hangs.
+            prom_ns = "" if is_offline else target.chamber_namespace
+            client = PrometheusClient(target.prometheus_url, prom_ns, probe_default_ports=False)
+            # query_range starts at exact baseline_time, so a separate instant baseline query is redundant.
             range_by_name = _index_series_by_name(
                 client.query_range(PROM_RANGE_EXPR, baseline_time, query_end, step=step)
             )
@@ -169,20 +273,18 @@ def _fetch_single_chamber_payload(
                 client.query_instant(PROM_COUNTER_INSTANT_EXPR, query_end),
                 append=True,
             )
-            _merge_instant_counter_samples(
-                range_by_name,
-                client.query_instant(PROM_COUNTER_INSTANT_EXPR, baseline_time),
-                append=False,
-            )
-            end_hist_by_name = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, query_end))
-            start_hist_by_name = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, baseline_time))
+            fetched_end_hist = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, query_end))
+            fetched_start_hist = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, baseline_time))
+            # Assign atomically so partial failures never leak unsubtracted pre-run cumulative histograms.
+            end_hist_by_name = fetched_end_hist
+            start_hist_by_name = fetched_start_hist
         except Exception as exc:
             # Best effort: an unreachable chamber (for example a worker in a simulated outage) must not abort
             # the fleet report, but the gap is recorded so missing data is never mistaken for measured zeros.
             prometheus_error = f"{type(exc).__name__}: {exc}"
             print(
                 f"WARNING: Prometheus metrics unavailable or partial for chamber '{target.chamber_namespace}' "
-                f"({target.cluster_name}): {prometheus_error}",
+                f"({target.cluster_name}): {_sanitize_error_summary(prometheus_error)}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -190,11 +292,13 @@ def _fetch_single_chamber_payload(
             if client is not None:
                 client.close()
 
-    snapshot = load_or_fetch_cluster_snapshot(
-        target.snapshot_json_path,
-        target.chamber_namespace,
-        kubeconfig_path=target.kubeconfig_path,
-    )
+    snapshot: dict[str, Any] | None = None
+    if not is_offline or target.snapshot_json_path:
+        snapshot = load_or_fetch_cluster_snapshot(
+            target.snapshot_json_path,
+            "" if is_offline else target.chamber_namespace,
+            kubeconfig_path="" if is_offline else target.kubeconfig_path,
+        )
     return ChamberMetricsPayload(
         name=target.cluster_name,
         namespace=target.chamber_namespace,
@@ -215,10 +319,33 @@ def collect_multikueue_metrics(
     query_end_epoch: float | None = None,
     step: float = 1.0,
     pre_collected_snapshots: dict[str, dict[str, Any] | None] | None = None,
+    offline_workers: set[str] | frozenset[str] | None = None,
+    worker_outage_epochs: Mapping[str, float] | None = None,
 ) -> MultiKueueMetricsBundle:
     """Concurrently query Prometheus and snapshots from all worker chambers (and optional manager)."""
-    eff_query_end = float(query_end_epoch if query_end_epoch is not None else max(end_epoch, time.time()))
-    baseline_time = max(0.0, float(start_epoch) - 1.0)
+    start_f = float(start_epoch)
+    end_f = float(end_epoch)
+    if end_f < start_f:
+        raise ValueError(f"end_epoch ({end_f}) must be >= start_epoch ({start_f}).")
+    eff_query_end = float(query_end_epoch) if query_end_epoch is not None else end_f
+    if eff_query_end < end_f:
+        raise ValueError(f"query_end_epoch ({eff_query_end}) must be >= end_epoch ({end_f}).")
+
+    seen_workers: set[str] = set()
+    for wt in worker_targets:
+        if wt.cluster_name.strip().lower() in _RESERVED_WORKER_NAMES:
+            raise ValueError(
+                f"Worker cluster name '{wt.cluster_name}' is reserved "
+                f"(reserved: {', '.join(sorted(_RESERVED_WORKER_NAMES))})."
+            )
+        if wt.cluster_name in seen_workers:
+            raise ValueError(f"Duplicate worker cluster name '{wt.cluster_name}'.")
+        seen_workers.add(wt.cluster_name)
+
+    offline_set = frozenset(str(w) for w in (offline_workers or ()))
+    outage_epochs = {str(k): float(v) for k, v in (worker_outage_epochs or {}).items()}
+
+    baseline_time = max(0.0, start_f - 1.0)
     effective_step = compute_effective_step(baseline_time, eff_query_end, step)
     if effective_step > float(step):
         print(
@@ -226,15 +353,16 @@ def collect_multikueue_metrics(
             f"for {eff_query_end - baseline_time:.0f}s window (Prometheus point limit).",
             flush=True,
         )
-    targets: list[tuple[str, WorkerTarget]] = []
+    targets: list[tuple[str, WorkerTarget, bool]] = []
     if manager_target is not None:
-        targets.append(("__manager__", manager_target))
+        targets.append(("__manager__", manager_target, False))
     for wt in worker_targets:
-        targets.append((wt.cluster_name, wt))
+        targets.append((wt.cluster_name, wt, wt.cluster_name in offline_set))
 
     results: dict[str, ChamberMetricsPayload] = {}
     if targets:
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        pool_size = max(1, min(len(targets), _MAX_COLLECTION_WORKERS))
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
             futs = {
                 pool.submit(
                     _fetch_single_chamber_payload,
@@ -242,88 +370,275 @@ def collect_multikueue_metrics(
                     baseline_time=baseline_time,
                     query_end=eff_query_end,
                     step=effective_step,
+                    is_offline=is_off,
                 ): key
-                for key, tgt in targets
+                for key, tgt, is_off in targets
             }
             for fut, key in futs.items():
                 results[key] = fut.result()
 
     pre_snaps = pre_collected_snapshots or {}
     mgr_payload = results.get("__manager__")
-    if mgr_payload is not None and "__manager__" in pre_snaps and pre_snaps["__manager__"] is not None:
+    if mgr_payload is not None and mgr_payload.snapshot is None and pre_snaps.get("__manager__") is not None:
         mgr_payload.snapshot = pre_snaps["__manager__"]
+        mgr_payload.snapshot_is_stale = True
 
     workers_map: dict[str, ChamberMetricsPayload] = {}
     for wt in worker_targets:
         payload = results[wt.cluster_name]
         pre_snap = pre_snaps.get(wt.cluster_name)
-        # A worker that cannot be listed at report time (for example during an outage) falls back to the
-        # last snapshot captured while it was reachable.
-        if pre_snap is not None and not (payload.snapshot or {}).get("nodes"):
+        # Only fall back to pre-collected snapshots when the live snapshot fetch actually failed (None),
+        # so healthy scale-to-zero workers (nodes=[]) are never overwritten with stale pre-outage state.
+        if pre_snap is not None and payload.snapshot is None:
             payload.snapshot = pre_snap
+            payload.snapshot_is_stale = True
         workers_map[wt.cluster_name] = payload
 
     return MultiKueueMetricsBundle(
         workers=workers_map,
         manager=mgr_payload,
-        start_epoch=float(start_epoch),
-        end_epoch=float(end_epoch),
+        start_epoch=start_f,
+        end_epoch=end_f,
         query_end_epoch=eff_query_end,
         step=float(effective_step),
+        offline_workers=offline_set,
+        worker_outage_epochs=outage_epochs,
     )
 
 
+# ==============================================================================
+# Grid alignment & Section 2 quota aggregation
+# ==============================================================================
+
+
 def _snap_ts_to_grid(ts: float, start_epoch: float, step: float) -> float:
+    """Snap `ts` onto the canonical `start_epoch + k * step` grid without rounding below `start_epoch`."""
+    start_f = float(start_epoch)
+    ts_f = float(ts)
     if step <= 0.0:
-        return round(float(ts), 3)
-    # Round half up: Python's banker's rounding would merge two neighbouring samples that sit exactly
-    # half a step off the grid (query ranges start one second before `start_epoch`, so step=2 does).
-    bucket = math.floor((float(ts) - float(start_epoch)) / float(step) + 0.5)
-    return round(float(start_epoch) + bucket * float(step), 3)
+        snapped = start_f + round(ts_f - start_f, 3)
+        return start_f if (ts_f >= start_f - 0.001 and snapped < start_f) else snapped
+    step_f = float(step)
+    # Round half up: Python's banker's rounding would merge neighbouring half-step samples.
+    bucket = math.floor((ts_f - start_f) / step_f + 0.5)
+    return start_f + bucket * step_f
 
 
-def _merge_worker_range_series(
-    workers: dict[str, ChamberMetricsPayload],
-    *,
+def _parse_in_window_grid_ts(
+    raw_ts: Any,
     start_epoch: float,
+    end_epoch: float,
     step: float,
-    scope_quota_labels: bool = False,
-) -> dict[str, list[dict[str, Any]]]:
-    """Combine worker Prometheus range series without cross-worker label collisions.
+) -> float | None:
+    """Filter raw sample timestamps strictly to `[start_epoch - 0.001, end_epoch + 0.001]` before snapping."""
+    try:
+        ts_val = float(raw_ts)
+    except (TypeError, ValueError):
+        return None
+    start_f = float(start_epoch)
+    end_f = float(end_epoch)
+    if ts_val < start_f - 0.001 or ts_val > end_f + 0.001:
+        return None
+    snapped = _snap_ts_to_grid(ts_val, start_f, step)
+    if snapped < start_f:
+        snapped = start_f
+    elif snapped > end_f:
+        snapped = end_f
+    return snapped
 
-    When `scope_quota_labels=True`, aligns timestamps to the canonical `(start_epoch, step)`
-    grid and prefixes `cluster_queue` and `cohort` labels with `<worker>/` so fleet-wide
-    aggregation sums across every worker's ClusterQueues and preserves per-worker rows.
-    """
+
+def _extract_worker_outage_state(
+    bundle: MultiKueueMetricsBundle,
+) -> tuple[dict[str, dict[float, float]], dict[str, bool], dict[str, float | None]]:
+    """Build per-worker `up` maps, post-outage recovery flags, and last live timestamp for Section 2 gating."""
+    up_by_worker: dict[str, dict[float, float]] = {}
+    recovered_after_outage: dict[str, bool] = {}
+    last_live_ts_by_worker: dict[str, float | None] = {}
+
+    for w_name, payload in bundle.workers.items():
+        up_map: dict[float, float] = {}
+        for s in payload.range_by_name.get("up", []):
+            for pt in s.get("values") or []:
+                if len(pt) < 2:
+                    continue
+                g_ts = _parse_in_window_grid_ts(pt[0], bundle.start_epoch, bundle.end_epoch, bundle.step)
+                if g_ts is None:
+                    continue
+                try:
+                    val = float(pt[1])
+                except (TypeError, ValueError):
+                    continue
+                if math.isnan(val):
+                    continue
+                prev = up_map.get(g_ts)
+                up_map[g_ts] = val if prev is None else max(prev, val)
+        up_by_worker[w_name] = up_map
+
+        outage_ep = bundle.worker_outage_epochs.get(w_name)
+        live_up_ts = [ts for ts, v in up_map.items() if v >= 0.5]
+        recovered_after_outage[w_name] = bool(
+            outage_ep is not None and any(ts > outage_ep + 1e-6 for ts in live_up_ts)
+        )
+        if live_up_ts:
+            last_live_ts_by_worker[w_name] = max(live_up_ts)
+        else:
+            last_live_ts_by_worker[w_name] = None
+
+    return up_by_worker, recovered_after_outage, last_live_ts_by_worker
+
+
+def _merge_worker_quota_series(
+    bundle: MultiKueueMetricsBundle,
+) -> dict[str, list[dict[str, Any]]]:
+    """Combine worker quota Prometheus range series onto an aligned grid with outage gating & quota alignment."""
+    start_f = bundle.start_epoch
+    end_f = bundle.end_epoch
+    step_f = bundle.step
+
+    up_by_worker, recovered_after_outage, last_live_ts_by_worker = _extract_worker_outage_state(bundle)
+
+    # Fallback last_live_ts from observed nominal quota when `up` metric was not supplied (e.g. unit tests).
+    for w_name, payload in bundle.workers.items():
+        if w_name not in bundle.offline_workers or last_live_ts_by_worker.get(w_name) is not None:
+            continue
+        quota_ts_seen: list[float] = []
+        for mname in _MULTIKUEUE_QUOTA_STATIC_METRICS:
+            for raw_s in payload.range_by_name.get(mname, []):
+                for pt in raw_s.get("values") or []:
+                    if len(pt) < 2:
+                        continue
+                    g_ts = _parse_in_window_grid_ts(pt[0], start_f, end_f, step_f)
+                    if g_ts is not None:
+                        quota_ts_seen.append(g_ts)
+        if quota_ts_seen:
+            last_live_ts_by_worker[w_name] = max(quota_ts_seen)
+
+    def _is_worker_down_at(w_name: str, g_ts: float) -> bool:
+        up_val = up_by_worker.get(w_name, {}).get(g_ts)
+        if up_val is not None and up_val < 0.5:
+            return True
+        outage_ep = bundle.worker_outage_epochs.get(w_name)
+        is_offline = w_name in bundle.offline_workers
+        if outage_ep is not None and g_ts >= outage_ep - 1e-6:
+            if is_offline or not recovered_after_outage.get(w_name, False):
+                return True
+        if is_offline:
+            last_live = last_live_ts_by_worker.get(w_name)
+            if last_live is None or g_ts > last_live + 1e-6:
+                return True
+        return False
+
+    # Pass 1: filter & snap in-window points for quota metrics, collect per-worker scrape bounds & fleet grid.
+    parsed_static: list[tuple[str, str, dict[str, Any], dict[float, str], str | None]] = []
     merged: dict[str, list[dict[str, Any]]] = {}
-    for w_name, payload in workers.items():
-        for mname, series_list in payload.range_by_name.items():
-            for raw_s in series_list:
-                s_copy: dict[str, Any] = {
-                    "metric": dict(raw_s.get("metric") or {}),
-                    "values": [],
-                }
-                s_copy["metric"]["kueue_optimizer_worker"] = w_name
-                if scope_quota_labels:
-                    # Scope every queue and cohort reference, including the hierarchy labels, so parent
-                    # cohorts still resolve and nested cohort quota is not counted once per level.
-                    for scoped_label in ("cluster_queue", "cohort", "parent_cohort", "root_cohort"):
-                        orig_val = str(s_copy["metric"].get(scoped_label) or "").strip()
-                        if orig_val:
-                            s_copy["metric"][scoped_label] = f"{w_name}/{orig_val}"
-                    aligned_vals: list[list[Any]] = []
+    worker_first_quota_ts: dict[str, float] = {}
+    worker_last_quota_ts: dict[str, float] = {}
+    fleet_grid_set: set[float] = set()
+
+    for w_name, payload in bundle.workers.items():
+        for mname in _MULTIKUEUE_QUOTA_ALL_METRICS:
+            for raw_s in payload.range_by_name.get(mname, []):
+                metric_copy = dict(raw_s.get("metric") or {})
+                metric_copy["kueue_optimizer_worker"] = w_name
+                for scoped_label in ("cluster_queue", "cohort", "parent_cohort", "root_cohort"):
+                    orig_val = str(metric_copy.get(scoped_label) or "").strip()
+                    if orig_val:
+                        metric_copy[scoped_label] = f"{w_name}/{orig_val}"
+
+                if mname in _MULTIKUEUE_QUOTA_STATIC_METRICS:
+                    pts_by_ts: dict[float, str] = {}
+                    pre_start_ts = float("-inf")
+                    pre_start_val: str | None = None
                     for pt in raw_s.get("values") or []:
                         if len(pt) < 2:
                             continue
                         try:
-                            snapped = _snap_ts_to_grid(float(pt[0]), start_epoch, step)
+                            raw_t = float(pt[0])
                         except (TypeError, ValueError):
                             continue
-                        aligned_vals.append([snapped, pt[1]])
-                    s_copy["values"] = aligned_vals
+                        if raw_t < start_f - 0.001:
+                            if raw_t >= pre_start_ts:
+                                pre_start_ts = raw_t
+                                pre_start_val = str(pt[1])
+                            continue
+                        g_ts = _parse_in_window_grid_ts(raw_t, start_f, end_f, step_f)
+                        if g_ts is None:
+                            continue
+                        fleet_grid_set.add(g_ts)
+                        if not _is_worker_down_at(w_name, g_ts):
+                            pts_by_ts[g_ts] = str(pt[1])
+                            prev_first = worker_first_quota_ts.get(w_name)
+                            if prev_first is None or g_ts < prev_first:
+                                worker_first_quota_ts[w_name] = g_ts
+                            prev_last = worker_last_quota_ts.get(w_name)
+                            if prev_last is None or g_ts > prev_last:
+                                worker_last_quota_ts[w_name] = g_ts
+                        elif g_ts not in pts_by_ts and pre_start_val is None:
+                            # Retain the value as fallback nominal quota if worker went down immediately.
+                            pre_start_val = str(pt[1])
+                    parsed_static.append((w_name, mname, metric_copy, pts_by_ts, pre_start_val))
                 else:
-                    s_copy["values"] = list(raw_s.get("values") or [])
-                merged.setdefault(mname, []).append(s_copy)
+                    aligned_vals: list[list[Any]] = []
+                    is_usage = mname in _MULTIKUEUE_QUOTA_USAGE_METRICS
+                    for pt in raw_s.get("values") or []:
+                        if len(pt) < 2:
+                            continue
+                        g_ts = _parse_in_window_grid_ts(pt[0], start_f, end_f, step_f)
+                        if g_ts is None:
+                            continue
+                        if is_usage and _is_worker_down_at(w_name, g_ts):
+                            continue
+                        aligned_vals.append([g_ts, pt[1]])
+                    merged.setdefault(mname, []).append({"metric": metric_copy, "values": aligned_vals})
+
+    # Pass 2: align static nominal/cohort quota across fleet_grid_ts so async scrape phase offsets and
+    # dead workers never deflate fleet nominal quota (or make dead workers average only pre-outage samples).
+    fleet_grid = sorted(fleet_grid_set)
+    for w_name, mname, metric_copy, pts_by_ts, pre_start_val in parsed_static:
+        obs_ts_sorted = sorted(pts_by_ts.keys())
+        if not obs_ts_sorted and pre_start_val is None:
+            continue
+        series_first = obs_ts_sorted[0] if obs_ts_sorted else None
+        series_last = obs_ts_sorted[-1] if obs_ts_sorted else None
+        w_first = worker_first_quota_ts.get(w_name)
+        w_last = worker_last_quota_ts.get(w_name)
+
+        filled_vals: list[list[Any]] = []
+        for g_ts in fleet_grid:
+            if g_ts in pts_by_ts:
+                filled_vals.append([g_ts, pts_by_ts[g_ts]])
+                continue
+            if _is_worker_down_at(w_name, g_ts):
+                # Carry forward last known nominal quota across outage while usage at g_ts is gated to 0.
+                idx = bisect_right(obs_ts_sorted, g_ts) - 1
+                if idx >= 0:
+                    carry = pts_by_ts[obs_ts_sorted[idx]]
+                elif pre_start_val is not None:
+                    carry = pre_start_val
+                elif obs_ts_sorted:
+                    carry = pts_by_ts[obs_ts_sorted[0]]
+                else:
+                    continue
+                filled_vals.append([g_ts, carry])
+                continue
+            if not obs_ts_sorted:
+                if pre_start_val is not None:
+                    filled_vals.append([g_ts, pre_start_val])
+                continue
+            # Online worker missing a boundary sample due to async scrape phase:
+            # only back-fill before the worker's very first scrape (not CQs created mid-run),
+            # and only carry forward past the worker's last scrape (not CQs deleted mid-run).
+            if w_first is not None and g_ts < w_first and series_first == w_first:
+                filled_vals.append([g_ts, pre_start_val if pre_start_val is not None else pts_by_ts[obs_ts_sorted[0]]])
+            elif w_last is not None and g_ts > w_last and series_last == w_last:
+                filled_vals.append([g_ts, pts_by_ts[obs_ts_sorted[-1]]])
+            elif series_first is not None and series_last is not None and series_first <= g_ts <= series_last:
+                idx = bisect_right(obs_ts_sorted, g_ts) - 1
+                if idx >= 0:
+                    filled_vals.append([g_ts, pts_by_ts[obs_ts_sorted[idx]]])
+
+        merged.setdefault(mname, []).append({"metric": metric_copy, "values": filled_vals})
+
     return merged
 
 
@@ -332,16 +647,40 @@ def _merge_worker_hist_series(
     *,
     use_end: bool,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Merge instant histogram series across all workers while isolating identities by worker."""
+    """Merge only the latency histograms read by Section 3 across all workers, aligning 3a/3c fallback."""
     merged: dict[str, list[dict[str, Any]]] = {}
     for w_name, payload in workers.items():
+        # Match per-worker Section 3c fallback: if a worker lacks kueue_admission_wait_time_seconds_bucket,
+        # fold its kueue_quota_reserved_wait_time_seconds series into admission_wait so 3a == sum(3c).
+        use_quota_reserved_for_adm = (
+            not payload.end_hist_by_name.get("kueue_admission_wait_time_seconds_bucket")
+            and bool(payload.end_hist_by_name.get("kueue_quota_reserved_wait_time_seconds_bucket"))
+        )
         src = payload.end_hist_by_name if use_end else payload.start_hist_by_name
         for mname, series_list in src.items():
+            if mname not in _MULTIKUEUE_HIST_SERIES_NAMES:
+                continue
+            target_name = mname
+            if use_quota_reserved_for_adm and mname.startswith("kueue_quota_reserved_wait_time_seconds_"):
+                target_name = mname.replace(
+                    "kueue_quota_reserved_wait_time_seconds_",
+                    "kueue_admission_wait_time_seconds_",
+                    1,
+                )
+            elif not use_quota_reserved_for_adm and mname.startswith("kueue_quota_reserved_wait_time_seconds_"):
+                continue
             for raw_s in series_list:
                 metric = dict(raw_s.get("metric") or {})
                 metric["kueue_optimizer_worker"] = w_name
-                merged.setdefault(mname, []).append({"metric": metric, "value": raw_s.get("value")})
+                if target_name != mname and "__name__" in metric:
+                    metric["__name__"] = target_name
+                merged.setdefault(target_name, []).append({"metric": metric, "value": raw_s.get("value")})
     return merged
+
+
+# ==============================================================================
+# Section 1: Dispatch & load balance
+# ==============================================================================
 
 
 def _sum_counter_by_cluster(
@@ -365,32 +704,91 @@ def _sum_counter_total(series_list: list[dict[str, Any]], start_epoch: float) ->
     return sum(max(0.0, counter_series_total_increase(s, start_epoch)) for s in series_list)
 
 
-def _count_snapshot_workloads_by_cluster(manager_snapshot: dict[str, Any] | None) -> tuple[dict[str, int], dict[str, int]]:
-    """Fallback per-worker workload counts derived from manager Workload status.clusterName."""
+def _count_snapshot_workloads_by_cluster(
+    manager_snapshot: dict[str, Any] | None,
+    *,
+    start_epoch: float | None = None,
+    end_epoch: float | None = None,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Time-filtered fallback per-worker workload counts derived from manager Workload status.clusterName."""
     admitted: dict[str, int] = {}
     finished: dict[str, int] = {}
     if not manager_snapshot:
         return admitted, finished
-    for wl in manager_snapshot.get("workloads") or []:
-        if not isinstance(wl, dict):
-            continue
+
+    raw_wls = [wl for wl in (manager_snapshot.get("workloads") or []) if isinstance(wl, dict)]
+    # Identify top-level JobSet owners so duplicate child Job Workloads are never double-counted.
+    jobset_wl_owners: set[tuple[str, str]] = set()
+    for wl in raw_wls:
+        meta = wl.get("metadata") or {}
+        wl_ns = str(meta.get("namespace") or "default")
+        for oref in meta.get("ownerReferences") or []:
+            if isinstance(oref, dict) and str(oref.get("kind") or "") == "JobSet" and oref.get("name"):
+                jobset_wl_owners.add((wl_ns, str(oref["name"])))
+
+    for wl in raw_wls:
         meta = wl.get("metadata") or {}
         ns = str(meta.get("namespace") or "default")
         if ns in SAT_SYSTEM_NAMESPACES:
             continue
+        orefs = [oref for oref in (meta.get("ownerReferences") or []) if isinstance(oref, dict)]
+        if jobset_wl_owners and not any(str(o.get("kind") or "") == "JobSet" for o in orefs):
+            parent_js: str | None = (meta.get("labels") or {}).get("jobset.sigs.k8s.io/jobset-name")
+            if not parent_js:
+                for ps in (wl.get("spec") or {}).get("podSets") or []:
+                    if isinstance(ps, dict):
+                        parent_js = (((ps.get("template") or {}).get("metadata") or {}).get("labels") or {}).get(
+                            "jobset.sigs.k8s.io/jobset-name"
+                        )
+                        if parent_js:
+                            break
+            if parent_js and (ns, str(parent_js)) in jobset_wl_owners:
+                continue
+
         st = wl.get("status") or {}
         c_name = str(st.get("clusterName") or "").strip()
         if not c_name:
             continue
         conds = {
-            str(c.get("type")): str(c.get("status") or "")
+            str(c.get("type")): c
             for c in (st.get("conditions") or [])
             if isinstance(c, dict) and c.get("type")
         }
-        if conds.get("Admitted") == "True" or conds.get("QuotaReserved") == "True" or conds.get("Finished") == "True":
+        c_adm = conds.get("Admitted")
+        c_fin = conds.get("Finished")
+        is_admitted = bool(c_adm and str(c_adm.get("status") or "") == "True")
+        is_finished = bool(c_fin and str(c_fin.get("status") or "") == "True")
+        if not is_admitted and not is_finished:
+            continue
+
+        t_adm = (
+            parse_rfc3339_epoch((c_adm or {}).get("lastTransitionTime"))
+            if is_admitted
+            else None
+        )
+        if t_adm is None:
+            t_adm = parse_rfc3339_epoch(meta.get("creationTimestamp"))
+        t_fin = parse_rfc3339_epoch((c_fin or {}).get("lastTransitionTime")) if is_finished else None
+
+        if start_epoch is not None and is_finished and t_fin is not None and t_fin <= float(start_epoch):
+            continue
+        if end_epoch is not None and t_adm is not None and t_adm >= float(end_epoch):
+            continue
+
+        in_window_adm = True
+        if start_epoch is not None and t_adm is not None and t_adm < float(start_epoch) - 1e-6:
+            in_window_adm = False
+        if in_window_adm:
             admitted[c_name] = admitted.get(c_name, 0) + 1
-        if conds.get("Finished") == "True":
-            finished[c_name] = finished.get(c_name, 0) + 1
+
+        if is_finished:
+            in_window_fin = True
+            if start_epoch is not None and t_fin is not None and t_fin <= float(start_epoch):
+                in_window_fin = False
+            if end_epoch is not None and t_fin is not None and t_fin > float(end_epoch) + 2.0:
+                in_window_fin = False
+            if in_window_fin:
+                finished[c_name] = finished.get(c_name, 0) + 1
     return admitted, finished
 
 
@@ -398,7 +796,12 @@ def aggregate_multikueue_dispatch_and_load_balance(
     bundle: MultiKueueMetricsBundle,
 ) -> tuple[list[list[str]], dict[str, Any]]:
     """Aggregate dispatch, admission, completion, and eviction distribution across workers."""
-    mgr_range = bundle.manager.range_by_name if bundle.manager else {}
+    mgr_prom_ok = bundle.manager is not None and not bundle.manager.prometheus_error
+    mgr_range = bundle.manager.range_by_name if mgr_prom_ok and bundle.manager is not None else {}
+    has_mgr_mk_disp_series = mgr_prom_ok and "multikueue_workloads_dispatched_total" in mgr_range
+    has_mgr_mk_adm_series = mgr_prom_ok and "multikueue_workloads_admitted_total" in mgr_range
+    has_any_mgr_mk_counter = has_mgr_mk_disp_series or has_mgr_mk_adm_series
+
     mgr_disp = _sum_counter_by_cluster(
         mgr_range.get("multikueue_workloads_dispatched_total", []),
         bundle.start_epoch,
@@ -407,13 +810,12 @@ def aggregate_multikueue_dispatch_and_load_balance(
         mgr_range.get("multikueue_workloads_admitted_total", []),
         bundle.start_epoch,
     )
-    mgr_evict = _sum_counter_by_cluster(
-        mgr_range.get("multikueue_workloads_evicted_total", []),
-        bundle.start_epoch,
+    snap_adm, _snap_fin = _count_snapshot_workloads_by_cluster(
+        bundle.manager.snapshot if bundle.manager else None,
+        start_epoch=bundle.start_epoch,
+        end_epoch=bundle.end_epoch,
     )
-    snap_adm, snap_fin = _count_snapshot_workloads_by_cluster(
-        bundle.manager.snapshot if bundle.manager else None
-    )
+    has_mgr_snap = bundle.manager is not None and bundle.manager.snapshot is not None
 
     per_worker_stats: list[dict[str, Any]] = []
     tot_nodes = 0
@@ -422,76 +824,140 @@ def aggregate_multikueue_dispatch_and_load_balance(
     tot_wrk_adm = 0
     tot_wrk_fin = 0
     tot_evict = 0
+    any_mgr_disp = False
+    any_mgr_adm = False
+    any_wrk_prom = False
 
     for w_name in sorted(bundle.workers.keys()):
         payload = bundle.workers[w_name]
+        is_offline = w_name in bundle.offline_workers
         w_nodes = len((payload.snapshot or {}).get("nodes") or [])
-        w_adm_prom = int(round(_sum_counter_total(payload.range_by_name.get("kueue_admitted_workloads_total", []), bundle.start_epoch)))
-        w_fin_prom = int(round(_sum_counter_total(payload.range_by_name.get("kueue_finished_workloads_total", []), bundle.start_epoch)))
-        w_evict_prom = int(round(_sum_counter_total(payload.range_by_name.get("kueue_evicted_workloads_total", []), bundle.start_epoch)))
+        w_prom_ok = not payload.prometheus_error and not (is_offline and not payload.range_by_name)
 
-        m_disp = int(round(mgr_disp.get(w_name, 0.0)))
-        m_adm = int(round(mgr_adm.get(w_name, 0.0))) or snap_adm.get(w_name, 0)
-        m_evict = int(round(mgr_evict.get(w_name, 0.0)))
+        if w_prom_ok:
+            any_wrk_prom = True
+            w_adm: int | None = int(
+                round(_sum_counter_total(payload.range_by_name.get("kueue_admitted_workloads_total", []), bundle.start_epoch))
+            )
+            w_fin: int | None = int(
+                round(_sum_counter_total(payload.range_by_name.get("kueue_finished_workloads_total", []), bundle.start_epoch))
+            )
+            # Align Section 1 EVICTED strictly with Section 4 (`kueue_evicted_workloads_total`).
+            w_evict: int | None = int(
+                round(_sum_counter_total(payload.range_by_name.get("kueue_evicted_workloads_total", []), bundle.start_epoch))
+            )
+            tot_wrk_adm += w_adm
+            tot_wrk_fin += w_fin
+            tot_evict += w_evict
+        else:
+            w_adm = None
+            w_fin = None
+            w_evict = None
 
-        eff_adm = w_adm_prom if w_adm_prom > 0 else m_adm
-        eff_fin = w_fin_prom if w_fin_prom > 0 else snap_fin.get(w_name, 0)
-        eff_disp = m_disp if m_disp > 0 else max(eff_adm, m_adm)
-        eff_evict = max(w_evict_prom, m_evict)
+        m_disp: int | None
+        m_adm: int | None
+        if mgr_prom_ok:
+            if has_any_mgr_mk_counter:
+                # Measured Prometheus counters exist: never override measured 0 with snapshot fallback.
+                m_adm = int(round(mgr_adm.get(w_name, 0.0)))
+                m_disp = int(round(mgr_disp.get(w_name, 0.0))) if has_mgr_mk_disp_series else m_adm
+            else:
+                # Manager Prometheus reachable but emitted no multikueue_workloads_* series (idle or older Kueue).
+                m_adm = snap_adm.get(w_name, 0) if has_mgr_snap else 0
+                m_disp = m_adm
+            any_mgr_disp = True
+            any_mgr_adm = True
+        elif has_mgr_snap:
+            m_disp = None
+            m_adm = snap_adm.get(w_name, 0)
+            any_mgr_adm = True
+        else:
+            m_disp = None
+            m_adm = None
 
         tot_nodes += w_nodes
-        tot_mgr_disp += eff_disp
-        tot_mgr_adm += m_adm
-        tot_wrk_adm += eff_adm
-        tot_wrk_fin += eff_fin
-        tot_evict += eff_evict
+        if m_disp is not None:
+            tot_mgr_disp += m_disp
+        if m_adm is not None:
+            tot_mgr_adm += m_adm
 
         per_worker_stats.append(
             {
                 "worker": w_name,
                 "namespace": payload.namespace,
                 "nodes": w_nodes,
-                "dispatched": eff_disp,
+                "offline": is_offline,
+                "prometheusAvailable": w_prom_ok,
+                "dispatched": m_disp,
                 "mgrAdmitted": m_adm,
-                "workerAdmitted": eff_adm,
-                "workerFinished": eff_fin,
-                "evicted": eff_evict,
+                "workerAdmitted": w_adm,
+                "workerFinished": w_fin,
+                "evicted": w_evict,
             }
         )
 
+    # Compute SHARE and headline min/avg/max from manager-confirmed admissions (`mgrAdmitted`) when
+    # available, falling back to `workerFinished` then `workerAdmitted` only when manager metrics are unavailable.
+    if any_mgr_adm and tot_mgr_adm > 0:
+        share_basis = "mgrAdmitted"
+        denom_share = tot_mgr_adm
+    elif tot_wrk_fin > 0:
+        share_basis = "workerFinished"
+        denom_share = tot_wrk_fin
+    elif tot_wrk_adm > 0:
+        share_basis = "workerAdmitted"
+        denom_share = tot_wrk_adm
+    else:
+        share_basis = "mgrAdmitted" if any_mgr_adm else "workerAdmitted"
+        denom_share = 0
+
     rows: list[list[str]] = []
-    denom_share = tot_wrk_adm if tot_wrk_adm > 0 else max(1, tot_mgr_adm)
+    basis_counts: list[int] = []
     for st in per_worker_stats:
-        basis = st["workerAdmitted"] if tot_wrk_adm > 0 else st["mgrAdmitted"]
-        share_pct = (basis / denom_share) * 100.0 if denom_share > 0 else 0.0
+        raw_basis = st.get(share_basis)
+        basis_val = int(raw_basis) if raw_basis is not None else 0
+        if raw_basis is not None or share_basis == "mgrAdmitted":
+            basis_counts.append(basis_val)
+        share_pct = (basis_val / denom_share) * 100.0 if denom_share > 0 else 0.0
         st["sharePct"] = share_pct
+
+        if st["offline"]:
+            nodes_cell = f"{st['nodes']} (offline)" if st["nodes"] > 0 else "offline"
+        else:
+            nodes_cell = str(st["nodes"]) if st["nodes"] > 0 else "-"
+        disp_str = str(st["dispatched"]) if st["dispatched"] is not None else "N/A"
+        madm_str = str(st["mgrAdmitted"]) if st["mgrAdmitted"] is not None else "N/A"
+        wadm_str = str(st["workerAdmitted"]) if st["workerAdmitted"] is not None else "N/A"
+        wfin_str = str(st["workerFinished"]) if st["workerFinished"] is not None else "N/A"
+        ev_str = str(st["evicted"]) if st["evicted"] is not None else "N/A"
         rows.append(
             [
                 st["worker"],
                 st["namespace"],
-                str(st["nodes"]) if st["nodes"] > 0 else "-",
-                f"{st['dispatched']} / {st['mgrAdmitted']}",
-                str(st["workerAdmitted"]),
-                str(st["workerFinished"]),
-                str(st["evicted"]),
+                nodes_cell,
+                f"{disp_str} / {madm_str}",
+                wadm_str,
+                wfin_str,
+                ev_str,
                 f"{share_pct:.1f}%",
             ]
         )
 
+    tot_disp_str = str(tot_mgr_disp) if any_mgr_disp else "N/A"
+    tot_madm_str = str(tot_mgr_adm) if any_mgr_adm else "N/A"
     rows.append(
         [
             f"FLEET TOTAL ({len(per_worker_stats)} workers)",
             "-",
             str(tot_nodes) if tot_nodes > 0 else "-",
-            f"{tot_mgr_disp} / {tot_mgr_adm}",
-            str(tot_wrk_adm),
-            str(tot_wrk_fin),
-            str(tot_evict),
-            "100.0%" if (tot_wrk_adm or tot_mgr_adm) else "0.0%",
+            f"{tot_disp_str} / {tot_madm_str}",
+            str(tot_wrk_adm) if any_wrk_prom else "N/A",
+            str(tot_wrk_fin) if any_wrk_prom else "N/A",
+            str(tot_evict) if any_wrk_prom else "N/A",
+            "100.0%" if denom_share > 0 else "0.0%",
         ]
     )
 
-    adm_counts = [st["workerAdmitted"] for st in per_worker_stats]
     skew = {
         "workerCount": len(per_worker_stats),
         "totalNodes": tot_nodes,
@@ -500,22 +966,23 @@ def aggregate_multikueue_dispatch_and_load_balance(
         "totalWorkerAdmitted": tot_wrk_adm,
         "totalWorkerFinished": tot_wrk_fin,
         "totalEvicted": tot_evict,
-        "minWorkerAdmitted": min(adm_counts) if adm_counts else 0,
-        "maxWorkerAdmitted": max(adm_counts) if adm_counts else 0,
-        "avgWorkerAdmitted": (sum(adm_counts) / len(adm_counts)) if adm_counts else 0.0,
+        "shareBasis": share_basis,
+        "minWorkerAdmitted": min(basis_counts) if basis_counts else 0,
+        "maxWorkerAdmitted": max(basis_counts) if basis_counts else 0,
+        "avgWorkerAdmitted": (sum(basis_counts) / len(basis_counts)) if basis_counts else 0.0,
         "workers": per_worker_stats,
     }
     return rows, skew
 
 
+# ==============================================================================
+# Section 2, 3 & 4: Quota, Latencies, Evictions & Reclaims
+# ==============================================================================
+
+
 def aggregate_worker_quota_utilization(bundle: MultiKueueMetricsBundle) -> list[list[str]]:
     """Aggregate worker ClusterQueue & Cohort quota utilization across all worker clusters."""
-    combined = _merge_worker_range_series(
-        bundle.workers,
-        start_epoch=bundle.start_epoch,
-        step=bundle.step,
-        scope_quota_labels=True,
-    )
+    combined = _merge_worker_quota_series(bundle)
     raw_rows = report_aggregated_quota_utilization(
         combined,
         bundle.start_epoch,
@@ -546,41 +1013,58 @@ def aggregate_worker_and_manager_latencies(
         merged_end,
         merged_start,
         metric_name="kueue_admission_wait_time_seconds",
-        reset_warnings=reset_warnings,
     )
     worker_exec_rows = report_aggregated_wait_time_by_priority(
         merged_end,
         merged_start,
         metric_name="kueue_execution_time_seconds",
-        reset_warnings=reset_warnings,
     )
 
+    # Preserve per-worker reset warnings (attributed by worker name) rather than collapsing across workers.
     per_worker_wait_rows: list[list[str]] = []
     for w_name in sorted(bundle.workers.keys()):
         payload = bundle.workers[w_name]
+        w_resets: list[str] = []
         w_rows = report_aggregated_wait_time_by_priority(
             payload.end_hist_by_name,
             payload.start_hist_by_name,
             metric_name="kueue_admission_wait_time_seconds",
+            reset_warnings=w_resets,
+        )
+        # Also detect execution_time resets on this worker so they are preserved with worker attribution.
+        report_aggregated_wait_time_by_priority(
+            payload.end_hist_by_name,
+            payload.start_hist_by_name,
+            metric_name="kueue_execution_time_seconds",
+            reset_warnings=w_resets,
         )
         for wr in w_rows:
             per_worker_wait_rows.append([w_name, *wr])
+        for warn in w_resets:
+            tagged = f"{w_name}: {warn}"
+            if tagged not in reset_warnings:
+                reset_warnings.append(tagged)
 
     mgr_adm_rows: list[list[str]] = []
     mgr_check_rows: list[list[str]] = []
     if bundle.manager is not None:
+        mgr_resets: list[str] = []
         mgr_adm_rows = report_aggregated_wait_time_by_priority(
             bundle.manager.end_hist_by_name,
             bundle.manager.start_hist_by_name,
             metric_name="kueue_admission_wait_time_seconds",
-            reset_warnings=reset_warnings,
+            reset_warnings=mgr_resets,
         )
         mgr_check_rows = report_aggregated_wait_time_by_priority(
             bundle.manager.end_hist_by_name,
             bundle.manager.start_hist_by_name,
             metric_name="kueue_admission_checks_wait_time_seconds",
-            reset_warnings=reset_warnings,
+            reset_warnings=mgr_resets,
         )
+        for warn in mgr_resets:
+            tagged = f"manager: {warn}"
+            if tagged not in reset_warnings:
+                reset_warnings.append(tagged)
 
     return {
         "workerAdmissionWait": worker_wait_rows,
@@ -595,104 +1079,261 @@ def aggregate_worker_and_manager_latencies(
 def aggregate_worker_evictions_and_reclaims(
     bundle: MultiKueueMetricsBundle,
 ) -> tuple[list[list[str]], list[list[str]], list[list[str]]]:
-    """Sum eviction, reclaim, and preemption counters across all worker clusters."""
-    merged = _merge_worker_range_series(
-        bundle.workers,
-        start_epoch=bundle.start_epoch,
-        step=bundle.step,
-        scope_quota_labels=False,
-    )
-    fleet_summary, fleet_breakdown = report_aggregated_evictions_and_reclaims(
-        merged,
-        bundle.start_epoch,
-    )
-
+    """Sum eviction, reclaim, and preemption counters additively across all worker clusters."""
+    per_worker_stats: list[EvictionsAndReclaimsStats] = []
     per_worker_rows: list[list[str]] = []
+
     for w_name in sorted(bundle.workers.keys()):
         payload = bundle.workers[w_name]
-        w_sum, _ = report_aggregated_evictions_and_reclaims(payload.range_by_name, bundle.start_epoch)
-        totals = {r[0]: r[2] for r in w_sum}
-        evicted_unique = w_sum[0][3].split(":")[-1].strip() if w_sum else "0"
+        is_offline = w_name in bundle.offline_workers
+        w_prom_ok = not payload.prometheus_error and not (is_offline and not payload.range_by_name)
+        if not w_prom_ok:
+            per_worker_rows.append([w_name, payload.namespace, "N/A", "N/A", "N/A", "N/A"])
+            continue
+        w_stats = compute_evictions_and_reclaims_stats(payload.range_by_name, bundle.start_epoch)
+        per_worker_stats.append(w_stats)
         per_worker_rows.append(
             [
                 w_name,
                 payload.namespace,
-                totals.get("Total Evictions", "0"),
-                evicted_unique,
-                totals.get("Total Reclaims", "0"),
-                totals.get("Total Preemptions", "0"),
+                str(int(round(w_stats.total_evictions))),
+                str(int(round(w_stats.total_unique_evictions))),
+                str(int(round(w_stats.total_reclaims))),
+                str(int(round(w_stats.total_preemptions))),
             ]
         )
+
+    fleet_stats = merge_evictions_and_reclaims_stats(per_worker_stats)
+    fleet_summary, fleet_breakdown = format_evictions_and_reclaims_rows(fleet_stats)
     return fleet_summary, fleet_breakdown, per_worker_rows
 
 
+# ==============================================================================
+# Section 5: Snapshot synthesis & fleet saturation
+# ==============================================================================
+
+
 def _workload_cluster_target(wl: dict[str, Any]) -> str:
+    """Return the authoritative MultiKueue target cluster from `status.clusterName` only."""
     st = wl.get("status") or {}
-    cluster = str(st.get("clusterName") or "").strip()
-    if cluster:
-        return cluster
-    nom = st.get("nominatedClusterNames") or []
-    if nom:
-        return str(nom[0]).strip()
-    return ""
+    return str(st.get("clusterName") or "").strip()
+
+
+def _with_scoped_namespace(obj: dict[str, Any], prefix: str) -> dict[str, Any]:
+    """Return a shallow copy of a K8s object with non-system `metadata.namespace` prefixed by `prefix__`."""
+    raw_meta = obj.get("metadata")
+    meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    ns = str(meta.get("namespace") or "default")
+    if ns not in SAT_SYSTEM_NAMESPACES:
+        meta["namespace"] = f"{prefix}__{ns}"
+    return {**obj, "metadata": meta}
 
 
 def _scope_snapshot_workloads_and_pods(
     worker_name: str,
     snap: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Prefix non-system workload/pod namespaces with worker_name so fleet merging never collides."""
-    scoped_wls: list[dict[str, Any]] = []
-    for wl in snap.get("workloads") or []:
-        if not isinstance(wl, dict):
-            continue
-        wl_copy = copy.deepcopy(wl)
-        meta = wl_copy.setdefault("metadata", {})
-        ns = str(meta.get("namespace") or "default")
-        if ns not in SAT_SYSTEM_NAMESPACES:
-            meta["namespace"] = f"{worker_name}__{ns}"
-        scoped_wls.append(wl_copy)
-
-    scoped_pods: list[dict[str, Any]] = []
-    for pod in snap.get("pods") or []:
-        if not isinstance(pod, dict):
-            continue
-        pod_copy = copy.deepcopy(pod)
-        meta = pod_copy.setdefault("metadata", {})
-        ns = str(meta.get("namespace") or "default")
-        if ns not in SAT_SYSTEM_NAMESPACES:
-            meta["namespace"] = f"{worker_name}__{ns}"
-        scoped_pods.append(pod_copy)
-
+    """Prefix non-system workload/pod namespaces with worker_name using shallow metadata copies."""
+    scoped_wls = [
+        _with_scoped_namespace(wl, worker_name)
+        for wl in (snap.get("workloads") or [])
+        if isinstance(wl, dict)
+    ]
+    scoped_pods = [
+        _with_scoped_namespace(pod, worker_name)
+        for pod in (snap.get("pods") or [])
+        if isinstance(pod, dict)
+    ]
     return scoped_wls, scoped_pods
 
 
-def synthesize_multikueue_worker_snapshots(
-    bundle: MultiKueueMetricsBundle,
-) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, dict[str, dict[str, int]]]:
-    """Build per-worker and fleet snapshots combining live worker state with manager Workload records.
+def _workload_has_true_condition(wl: dict[str, Any], cond_type: str) -> bool:
+    for c in ((wl.get("status") or {}).get("conditions") or []):
+        if isinstance(c, dict) and str(c.get("type") or "") == cond_type and str(c.get("status") or "") == "True":
+            return True
+    return False
 
-    MultiKueue deletes remote Workload/JobSet/Pod objects on a worker immediately once a remote
-    Workload finishes. Merging manager Workloads matching `status.clusterName` (for any key not
-    still present on the worker) recovers complete finished-workload saturation per worker without
-    double-counting live worker objects.
-    """
+
+def _mark_workload_stale_interrupted(wl: dict[str, Any]) -> dict[str, Any]:
+    """Mark an unfinished workload from an offline/stale snapshot as evicted so it never scores active_at_end."""
+    st = dict(wl.get("status") or {})
+    existing_conds = [c for c in (st.get("conditions") or []) if isinstance(c, dict)]
+    updated_conds = [
+        c for c in existing_conds if str(c.get("type") or "") not in ("Admitted", "Evicted")
+    ]
+    updated_conds.append({"type": "Admitted", "status": "False", "reason": "WorkerOfflineStaleSnapshot"})
+    updated_conds.append({"type": "Evicted", "status": "True", "reason": "WorkerOfflineStaleSnapshot"})
+    st["conditions"] = updated_conds
+    return {**wl, "status": st}
+
+
+def _reconcile_worker_workload_with_manager(
+    w_wl: dict[str, Any],
+    m_wl: dict[str, Any],
+    *,
+    is_worker_stale: bool,
+) -> dict[str, Any]:
+    """Prefer authoritative manager conditions when manager is terminal/interrupted or worker snapshot is stale."""
+    mgr_terminal = (
+        _workload_has_true_condition(m_wl, "Finished")
+        or _workload_has_true_condition(m_wl, "Evicted")
+        or _workload_has_true_condition(m_wl, "Preempted")
+    )
+    if mgr_terminal:
+        return m_wl
+    if is_worker_stale and _workload_has_true_condition(m_wl, "Admitted"):
+        return _mark_workload_stale_interrupted(m_wl)
+    return w_wl
+
+
+def _worker_capacity_steps(
+    w_snap: dict[str, Any],
+    start_epoch: float,
+) -> list[tuple[float, dict[str, float]]]:
+    """Convert one worker snapshot's `nodeCapacityTimeline` or `nodes` into sorted `(epoch, capacity)` steps."""
+    timeline = w_snap.get("nodeCapacityTimeline")
+    if timeline:
+        by_epoch: dict[float, dict[str, float]] = {}
+        for entry in timeline:
+            if not isinstance(entry, dict) or entry.get("epoch") is None:
+                continue
+            try:
+                ep = float(entry["epoch"])
+            except (TypeError, ValueError):
+                continue
+            raw_cap = entry.get("capacity") if entry.get("capacity") is not None else entry.get("allocatable")
+            by_epoch[ep] = _parse_capacity_mapping(raw_cap)
+        if by_epoch:
+            return sorted(by_epoch.items(), key=lambda item: item[0])
+
+    nodes = w_snap.get("nodes") or []
+    if not nodes:
+        return []
+    start_f = float(start_epoch)
+    initial_cap: dict[str, float] = {}
+    deltas_by_ts: dict[float, dict[str, float]] = {}
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        meta = node.get("metadata") or {}
+        st = node.get("status") or {}
+        alloc = _parse_capacity_mapping(st.get("allocatable") or st.get("capacity") or {})
+        if not alloc:
+            continue
+        t_created = parse_rfc3339_epoch(meta.get("creationTimestamp"))
+        t_deleted = parse_rfc3339_epoch(meta.get("deletionTimestamp"))
+        if t_deleted is not None and t_deleted <= start_f:
+            continue
+        if t_created is None or t_created <= start_f:
+            for rk, rv in alloc.items():
+                initial_cap[rk] = initial_cap.get(rk, 0.0) + rv
+        else:
+            d = deltas_by_ts.setdefault(t_created, {})
+            for rk, rv in alloc.items():
+                d[rk] = d.get(rk, 0.0) + rv
+        if t_deleted is not None:
+            d = deltas_by_ts.setdefault(t_deleted, {})
+            for rk, rv in alloc.items():
+                d[rk] = d.get(rk, 0.0) - rv
+
+    steps: list[tuple[float, dict[str, float]]] = [(start_f, dict(initial_cap))]
+    running = dict(initial_cap)
+    for ts in sorted(deltas_by_ts.keys()):
+        for rk, dv in deltas_by_ts[ts].items():
+            nxt = running.get(rk, 0.0) + dv
+            if nxt > 1e-9:
+                running[rk] = nxt
+            else:
+                running.pop(rk, None)
+        steps.append((ts, dict(running)))
+    return steps
+
+
+def _synthesize_fleet_node_capacity_timeline(
+    worker_snaps: dict[str, dict[str, Any]],
+    start_epoch: float,
+) -> list[dict[str, Any]] | None:
+    """Synthesize a piecewise-constant fleet `nodeCapacityTimeline` when any worker has a timeline."""
+    if not any(snap.get("nodeCapacityTimeline") for snap in worker_snaps.values()):
+        return None
+    start_f = float(start_epoch)
+    per_worker_steps: list[list[tuple[float, dict[str, float]]]] = []
+    transition_epochs: set[float] = {start_f}
+    for snap in worker_snaps.values():
+        steps = _worker_capacity_steps(snap, start_f)
+        if not steps:
+            continue
+        per_worker_steps.append(steps)
+        for ep, _ in steps:
+            if ep >= start_f - 1e-3:
+                transition_epochs.add(max(start_f, ep))
+    if not per_worker_steps:
+        return None
+
+    def _cap_at(steps: list[tuple[float, dict[str, float]]], t: float) -> dict[str, float]:
+        cur: dict[str, float] = {}
+        matched = False
+        for ep, cap in steps:
+            if ep <= t + (1e-3 if t == start_f else 1e-9):
+                cur = cap
+                matched = True
+            else:
+                break
+        return cur if matched else {}
+
+    fleet_timeline: list[dict[str, Any]] = []
+    prev_cap: dict[str, float] | None = None
+    for t in sorted(transition_epochs):
+        tot: dict[str, float] = {}
+        for steps in per_worker_steps:
+            for rk, rv in _cap_at(steps, t).items():
+                if rv > 0.0:
+                    tot[rk] = tot.get(rk, 0.0) + rv
+        if prev_cap is None or tot != prev_cap:
+            fleet_timeline.append({"epoch": t, "capacity": tot})
+            prev_cap = tot
+    return fleet_timeline or None
+
+
+def _synthesize_multikueue_worker_snapshots_detailed(
+    bundle: MultiKueueMetricsBundle,
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, Any] | None,
+    dict[str, dict[str, int]],
+    list[dict[str, Any]],
+    list[str],
+]:
+    """Internal snapshot synthesis returning `(worker_snaps, fleet_snap, provenance, mgr_unassigned, warnings)`."""
     mgr_snap = bundle.manager.snapshot if bundle.manager else None
     mgr_by_worker: dict[str, list[dict[str, Any]]] = {w: [] for w in bundle.workers}
+    mgr_wl_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     mgr_unassigned: list[dict[str, Any]] = []
+    synthesis_warnings: list[str] = []
 
     if mgr_snap:
         for wl in mgr_snap.get("workloads") or []:
             if not isinstance(wl, dict):
                 continue
-            ns = str((wl.get("metadata") or {}).get("namespace") or "default")
+            meta = wl.get("metadata")
+            meta_d = meta if isinstance(meta, dict) else {}
+            ns = str(meta_d.get("namespace") or "default")
             if ns in SAT_SYSTEM_NAMESPACES:
                 continue
+            name = str(meta_d.get("name") or "")
+            if name:
+                mgr_wl_by_key[(ns, name)] = wl
             target = _workload_cluster_target(wl)
             if target in mgr_by_worker:
                 mgr_by_worker[target].append(wl)
             elif not target:
                 mgr_unassigned.append(wl)
+            else:
+                mgr_unassigned.append(wl)
+                synthesis_warnings.append(
+                    f"Manager workload '{ns}/{name}' references unrecognized clusterName '{target}'; "
+                    "routed to fleet-level unassigned."
+                )
 
     worker_snaps: dict[str, dict[str, Any]] = {}
     provenance: dict[str, dict[str, int]] = {}
@@ -701,41 +1342,100 @@ def synthesize_multikueue_worker_snapshots(
     fleet_pods: list[dict[str, Any]] = []
 
     for w_name in sorted(bundle.workers.keys()):
-        raw_snap = bundle.workers[w_name].snapshot or {}
+        payload = bundle.workers[w_name]
+        raw_snap = payload.snapshot or {}
         nodes = list(raw_snap.get("nodes") or [])
-        live_wls = list(raw_snap.get("workloads") or [])
-        pods = list(raw_snap.get("pods") or [])
+        raw_live_wls = [wl for wl in (raw_snap.get("workloads") or []) if isinstance(wl, dict)]
+        raw_pods = [p for p in (raw_snap.get("pods") or []) if isinstance(p, dict)]
 
-        live_keys: set[tuple[str, str]] = {
-            (
-                str((wl.get("metadata") or {}).get("namespace") or "default"),
-                str((wl.get("metadata") or {}).get("name") or ""),
-            )
-            for wl in live_wls
-            if isinstance(wl, dict)
-        }
+        captured_raw = raw_snap.get("capturedAtEpoch")
+        captured_at = float(captured_raw) if captured_raw is not None else None
+        outage_ep = bundle.worker_outage_epochs.get(w_name)
+        is_worker_stale = bool(
+            w_name in bundle.offline_workers
+            or payload.snapshot_is_stale
+            or raw_snap.get("snapshotIsStale")
+            or (outage_ep is not None and (captured_at is None or captured_at <= outage_ep + 2.0))
+            or (captured_at is not None and captured_at < bundle.end_epoch - 2.0)
+        )
+
+        # Never credit stale pre-outage `infra-pods` from an offline worker's snapshot.
+        pods = (
+            [
+                p
+                for p in raw_pods
+                if str((p.get("metadata") or {}).get("namespace") or "default") != "infra-pods"
+            ]
+            if is_worker_stale
+            else raw_pods
+        )
+
+        reconciled_wls: list[dict[str, Any]] = []
+        live_keys: set[tuple[str, str]] = set()
+        for w_wl in raw_live_wls:
+            w_meta = w_wl.get("metadata")
+            w_meta_d = w_meta if isinstance(w_meta, dict) else {}
+            w_ns = str(w_meta_d.get("namespace") or "default")
+            w_wl_name = str(w_meta_d.get("name") or "")
+            w_key = (w_ns, w_wl_name)
+
+            m_wl = mgr_wl_by_key.get(w_key) if w_wl_name else None
+            if m_wl is not None:
+                # Reconcile MultiKueue-origin remote copy against authoritative manager status.clusterName:
+                # drops failover copies left on a dead worker AND drops N speculative AllAtOnce copies.
+                m_target = _workload_cluster_target(m_wl)
+                if m_target != w_name:
+                    continue
+                eff_wl = _reconcile_worker_workload_with_manager(w_wl, m_wl, is_worker_stale=is_worker_stale)
+            elif is_worker_stale:
+                # Stale pre-outage snapshot: never credit unfinished admitted workloads as active_at_end.
+                eff_wl = (
+                    _mark_workload_stale_interrupted(w_wl)
+                    if _workload_has_true_condition(w_wl, "Admitted")
+                    and not _workload_has_true_condition(w_wl, "Finished")
+                    else w_wl
+                )
+            else:
+                eff_wl = w_wl
+
+            reconciled_wls.append(eff_wl)
+            if w_wl_name:
+                live_keys.add(w_key)
+
         supplemented = 0
-        merged_wls = list(live_wls)
         for m_wl in mgr_by_worker.get(w_name, []):
-            m_meta = m_wl.get("metadata") or {}
-            m_key = (str(m_meta.get("namespace") or "default"), str(m_meta.get("name") or ""))
+            m_meta = m_wl.get("metadata")
+            m_meta_d = m_meta if isinstance(m_meta, dict) else {}
+            m_key = (str(m_meta_d.get("namespace") or "default"), str(m_meta_d.get("name") or ""))
             if m_key not in live_keys:
-                merged_wls.append(copy.deepcopy(m_wl))
+                eff_m_wl = (
+                    _mark_workload_stale_interrupted(m_wl)
+                    if is_worker_stale
+                    and _workload_has_true_condition(m_wl, "Admitted")
+                    and not _workload_has_true_condition(m_wl, "Finished")
+                    else m_wl
+                )
+                reconciled_wls.append(eff_m_wl)
                 live_keys.add(m_key)
                 supplemented += 1
 
         provenance[w_name] = {
             "nodes": len(nodes),
-            "liveWorkerWorkloads": len(live_wls),
+            "liveWorkerWorkloads": len(reconciled_wls) - supplemented,
             "managerRecoveredAfterGc": supplemented,
             "liveWorkerPods": len(pods),
         }
         w_snap: dict[str, Any] = {
-            "capturedAtEpoch": raw_snap.get("capturedAtEpoch") or bundle.end_epoch,
             "nodes": nodes,
-            "workloads": merged_wls,
+            "workloads": reconciled_wls,
             "pods": pods,
         }
+        if captured_at is not None:
+            w_snap["capturedAtEpoch"] = captured_at
+        elif not is_worker_stale:
+            w_snap["capturedAtEpoch"] = bundle.end_epoch
+        if is_worker_stale:
+            w_snap["snapshotIsStale"] = True
         if raw_snap.get("nodeCapacityTimeline"):
             w_snap["nodeCapacityTimeline"] = raw_snap["nodeCapacityTimeline"]
         worker_snaps[w_name] = w_snap
@@ -746,51 +1446,91 @@ def synthesize_multikueue_worker_snapshots(
         fleet_pods.extend(s_pods)
 
     for u_wl in mgr_unassigned:
-        u_copy = copy.deepcopy(u_wl)
-        u_meta = u_copy.setdefault("metadata", {})
-        u_ns = str(u_meta.get("namespace") or "default")
-        if u_ns not in SAT_SYSTEM_NAMESPACES:
-            u_meta["namespace"] = f"manager__{u_ns}"
-        fleet_workloads.append(u_copy)
+        fleet_workloads.append(_with_scoped_namespace(u_wl, "manager"))
 
+    fleet_timeline = _synthesize_fleet_node_capacity_timeline(worker_snaps, bundle.start_epoch)
     fleet_snap: dict[str, Any] | None = None
-    if fleet_nodes:
+    if fleet_nodes or fleet_timeline:
         fleet_snap = {
             "capturedAtEpoch": bundle.end_epoch,
             "nodes": fleet_nodes,
             "workloads": fleet_workloads,
             "pods": fleet_pods,
         }
+        if fleet_timeline:
+            fleet_snap["nodeCapacityTimeline"] = fleet_timeline
+    return worker_snaps, fleet_snap, provenance, mgr_unassigned, synthesis_warnings
+
+
+def synthesize_multikueue_worker_snapshots(
+    bundle: MultiKueueMetricsBundle,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, dict[str, dict[str, int]]]:
+    """Build per-worker and fleet snapshots combining live worker state with manager Workload records.
+
+    MultiKueue deletes remote Workload/JobSet/Pod objects on a worker immediately once a remote
+    Workload finishes. Merging manager Workloads matching `status.clusterName` (for any key not
+    still present on the worker) recovers complete finished-workload saturation per worker without
+    double-counting live worker objects, failed-over copies, or speculative `AllAtOnce` probes.
+    """
+    worker_snaps, fleet_snap, provenance, _mgr_unassigned, _warnings = (
+        _synthesize_multikueue_worker_snapshots_detailed(bundle)
+    )
     return worker_snaps, fleet_snap, provenance
 
 
 def aggregate_fleet_saturation(
     bundle: MultiKueueMetricsBundle,
 ) -> dict[str, Any]:
-    """Compute fleet and per-worker effective uninterrupted saturation (report Section 5)."""
-    worker_snaps, fleet_snap, provenance = synthesize_multikueue_worker_snapshots(bundle)
-    fleet_rows, fleet_subtitle = report_effective_uninterrupted_saturation(
-        fleet_snap,
-        bundle.start_epoch,
-        bundle.end_epoch,
+    """Compute fleet and per-worker effective uninterrupted saturation in a single pass (Section 5)."""
+    worker_snaps, _fleet_snap, provenance, mgr_unassigned, synthesis_warnings = (
+        _synthesize_multikueue_worker_snapshots_detailed(bundle)
     )
+    eval_duration = max(0.0, float(bundle.end_epoch) - float(bundle.start_epoch))
+
     per_worker: dict[str, dict[str, Any]] = {}
+    fleet_cap_res_sec: dict[str, float] = {}
+    accumulators: list[_SaturationAccumulator] = []
+
     for w_name in sorted(worker_snaps.keys()):
-        w_rows, w_sub = report_effective_uninterrupted_saturation(
+        comp = compute_saturation_components(
             worker_snaps[w_name],
             bundle.start_epoch,
             bundle.end_epoch,
         )
+        if comp is not None:
+            w_cap, w_avg_cap, w_acc = comp
+            w_rows, w_sub = _format_saturation_report(w_cap, w_avg_cap, w_acc, eval_duration)
+            for rk, val in w_cap.items():
+                fleet_cap_res_sec[rk] = fleet_cap_res_sec.get(rk, 0.0) + val
+            accumulators.append(w_acc)
+        else:
+            w_rows, w_sub = [], ""
         per_worker[w_name] = {
             "rows": w_rows,
             "subtitle": w_sub,
             "provenance": provenance.get(w_name, {}),
         }
+
+    if mgr_unassigned and eval_duration > 0.0:
+        unassigned_acc = _SaturationAccumulator()
+        _accumulate_kueue_workloads(unassigned_acc, mgr_unassigned, {}, bundle.start_epoch, bundle.end_epoch)
+        accumulators.append(unassigned_acc)
+
+    fleet_rows: list[list[str]] = []
+    fleet_subtitle = ""
+    if fleet_cap_res_sec and eval_duration > 0.0:
+        fleet_avg_cap = {rk: val / eval_duration for rk, val in fleet_cap_res_sec.items() if val > 0.0}
+        fleet_acc = _merge_saturation_accumulators(accumulators)
+        fleet_rows, fleet_subtitle = _format_saturation_report(
+            fleet_cap_res_sec, fleet_avg_cap, fleet_acc, eval_duration
+        )
+
     return {
         "fleetRows": fleet_rows,
         "fleetSubtitle": fleet_subtitle,
         "perWorker": per_worker,
         "provenance": provenance,
+        "warnings": synthesis_warnings,
     }
 
 
@@ -812,6 +1552,11 @@ def aggregate_manager_quota_and_evictions(
     return mgr_quota, mgr_ev_sum, mgr_ev_brk
 
 
+# ==============================================================================
+# Report assembly & rendering
+# ==============================================================================
+
+
 def compute_multikueue_report(
     bundle: MultiKueueMetricsBundle,
     *,
@@ -829,6 +1574,14 @@ def compute_multikueue_report(
     mgr_quota_rows, mgr_evict_summary, mgr_evict_breakdown = aggregate_manager_quota_and_evictions(bundle)
     saturation = aggregate_fleet_saturation(bundle)
 
+    collection_warnings = [
+        f"Prometheus data for '{payload.name}' ({payload.namespace}) is missing or partial: "
+        f"{_sanitize_error_summary(payload.prometheus_error)}"
+        for payload in [bundle.manager, *(w for _name, w in sorted(bundle.workers.items()))]
+        if payload is not None and payload.prometheus_error
+    ]
+    collection_warnings.extend(saturation.get("warnings") or [])
+
     return {
         "metadata": {
             "managerNamespace": manager_namespace or (bundle.manager.namespace if bundle.manager else ""),
@@ -843,12 +1596,7 @@ def compute_multikueue_report(
             "queryEndEpoch": bundle.query_end_epoch,
             "durationSec": max(0.0, bundle.end_epoch - bundle.start_epoch),
             "stepSec": bundle.step,
-            "collectionWarnings": [
-                f"Prometheus data for '{payload.name}' ({payload.namespace}) is missing or partial: "
-                f"{payload.prometheus_error}"
-                for payload in [bundle.manager, *(w for _name, w in sorted(bundle.workers.items()))]
-                if payload is not None and payload.prometheus_error
-            ],
+            "collectionWarnings": collection_warnings,
         },
         "dispatchRows": dispatch_rows,
         "dispatchSummary": dispatch_summary,
@@ -894,12 +1642,21 @@ def print_multikueue_report(report: dict[str, Any]) -> None:
         print(f"WARNING: {warning}")
     print("================================================================================")
 
+    basis_label = {
+        "mgrAdmitted": "Manager-confirmed admissions per worker",
+        "workerFinished": "Worker finished workloads per worker",
+        "workerAdmitted": "Worker admissions per worker",
+    }.get(dispatch_summary.get("shareBasis", "mgrAdmitted"), "Admissions per worker")
     print("")
     print("=== 1. MultiKueue Dispatch & Per-Worker Load Balance ===")
     print(
-        f"    Admissions per worker: min={dispatch_summary['minWorkerAdmitted']}, "
+        f"    {basis_label}: min={dispatch_summary['minWorkerAdmitted']}, "
         f"avg={format_num(dispatch_summary['avgWorkerAdmitted'])}, "
         f"max={dispatch_summary['maxWorkerAdmitted']}"
+    )
+    print(
+        "    Note: WRK ADMITTED includes speculative AllAtOnce worker admissions later deleted by MultiKueue; "
+        "SHARE uses MGR ADM when available."
     )
     print("")
     print_table(
@@ -926,6 +1683,13 @@ def print_multikueue_report(report: dict[str, Any]) -> None:
         )
     else:
         print("  (No worker ClusterQueue or Cohort quota series recorded)")
+    if report.get("managerQuotaRows"):
+        print("")
+        print("  -- 2b. Management Cluster ClusterQueue & Cohort Quota Utilization --")
+        print_table(
+            ["QUOTA SCOPE", "RESOURCE", "P50", "P90", "P99", "AVG", "AVG USED / QUOTA"],
+            report["managerQuotaRows"],
+        )
 
     print("")
     print("=== 3. Aggregated Wait & Execution Latency Across Workers & Manager ===")
@@ -1013,6 +1777,7 @@ def print_multikueue_report(report: dict[str, Any]) -> None:
                 report["managerEvictionsBreakdown"],
             )
 
+    sat_headers = list(SATURATION_TABLE_HEADERS)
     print("")
     print("=== 5. Fleet & Per-Worker Effective Uninterrupted Physical Saturation ===")
     if sat["fleetSubtitle"]:
@@ -1020,18 +1785,7 @@ def print_multikueue_report(report: dict[str, Any]) -> None:
     print("")
     if sat["fleetRows"]:
         print("  -- 5a. Worker Fleet Total Saturation --")
-        print_table(
-            [
-                "RESOURCE",
-                "CLUSTER CAP",
-                "EFFECTIVE SAT",
-                "COMPLETED ONLY",
-                "ACTIVE AT END",
-                "FULL-DUR SAT",
-                "EFFECTIVE / EVAL CAP",
-            ],
-            sat["fleetRows"],
-        )
+        print_table(sat_headers, sat["fleetRows"])
     else:
         print("  (No worker Node/Workload snapshots available to compute fleet saturation)")
 
@@ -1047,19 +1801,15 @@ def print_multikueue_report(report: dict[str, Any]) -> None:
         if w_sat["subtitle"]:
             print(w_sat["subtitle"])
         if w_sat["rows"]:
-            print_table(
-                [
-                    "RESOURCE",
-                    "CLUSTER CAP",
-                    "EFFECTIVE SAT",
-                    "COMPLETED ONLY",
-                    "ACTIVE AT END",
-                    "FULL-DUR SAT",
-                    "EFFECTIVE / EVAL CAP",
-                ],
-                w_sat["rows"],
-            )
+            print_table(sat_headers, w_sat["rows"])
+        else:
+            print(_EMPTY_WORKER_SAT_PLACEHOLDER)
     print("================================================================================")
+
+
+# ==============================================================================
+# CLI target builder & validation
+# ==============================================================================
 
 
 def build_worker_targets_from_args(
@@ -1075,43 +1825,60 @@ def build_worker_targets_from_args(
     if not worker_namespaces:
         raise ValueError("At least one worker chamber namespace is required.")
     n = len(worker_namespaces)
-    if worker_cluster_names and len(worker_cluster_names) != n:
+    if worker_cluster_names is not None and len(worker_cluster_names) != n:
         raise ValueError(
             f"--worker-cluster-names count ({len(worker_cluster_names)}) must match "
             f"--worker-namespaces count ({n})."
         )
-    if worker_prometheus_urls and len(worker_prometheus_urls) != n:
+    if worker_prometheus_urls is not None and len(worker_prometheus_urls) != n:
         raise ValueError(
             f"--worker-prometheus-urls count ({len(worker_prometheus_urls)}) must match "
             f"--worker-namespaces count ({n})."
         )
-    if worker_snapshot_jsons and len(worker_snapshot_jsons) != n:
+    if worker_snapshot_jsons is not None and len(worker_snapshot_jsons) != n:
         raise ValueError(
             f"--worker-snapshot-jsons count ({len(worker_snapshot_jsons)}) must match "
             f"--worker-namespaces count ({n})."
         )
-    if worker_kubeconfigs and len(worker_kubeconfigs) != n:
+    if worker_kubeconfigs is not None and len(worker_kubeconfigs) != n:
         raise ValueError(
             f"--worker-kubeconfigs count ({len(worker_kubeconfigs)}) must match "
             f"--worker-namespaces count ({n})."
         )
 
-    if worker_cluster_names and len(set(worker_cluster_names)) != n:
-        raise ValueError(f"--worker-cluster-names must be unique, got {worker_cluster_names}.")
+    clean_namespaces: list[str] = []
+    for raw_ns in worker_namespaces:
+        clean_namespaces.append(validate_dns_label(raw_ns, "worker namespace"))
+    if len(set(clean_namespaces)) != n:
+        raise ValueError(f"--worker-namespaces must be unique, got {clean_namespaces}.")
 
     pad_width = 3 if n >= 100 else 2
-    targets: list[WorkerTarget] = []
-    for idx, w_ns in enumerate(worker_namespaces):
-        c_name = (
+    clean_cluster_names: list[str] = []
+    for idx in range(n):
+        raw_name = (
             worker_cluster_names[idx]
-            if worker_cluster_names
+            if worker_cluster_names is not None
             else f"worker-{idx + 1:0{pad_width}d}"
         )
-        p_url = worker_prometheus_urls[idx] if worker_prometheus_urls else None
+        stripped = str(raw_name).strip()
+        if stripped.lower() in _RESERVED_WORKER_NAMES:
+            raise ValueError(
+                f"Worker cluster name '{raw_name}' is reserved "
+                f"(reserved: {', '.join(sorted(_RESERVED_WORKER_NAMES))})."
+            )
+        clean_cluster_names.append(validate_dns_label(stripped, "worker cluster name"))
+    if len(set(clean_cluster_names)) != n:
+        raise ValueError(f"--worker-cluster-names must be unique, got {clean_cluster_names}.")
+
+    targets: list[WorkerTarget] = []
+    for idx, w_ns in enumerate(clean_namespaces):
+        c_name = clean_cluster_names[idx]
+        raw_url = worker_prometheus_urls[idx].strip() if worker_prometheus_urls is not None else ""
+        p_url: str | None = raw_url or None
         if not p_url and base_worker_prometheus_port is not None:
             p_url = f"http://127.0.0.1:{int(base_worker_prometheus_port) + idx}"
-        snap_json = worker_snapshot_jsons[idx] if worker_snapshot_jsons else ""
-        kc_path = worker_kubeconfigs[idx] if worker_kubeconfigs else ""
+        snap_json = worker_snapshot_jsons[idx].strip() if worker_snapshot_jsons is not None else ""
+        kc_path = worker_kubeconfigs[idx].strip() if worker_kubeconfigs is not None else ""
         targets.append(
             WorkerTarget(
                 cluster_name=c_name,

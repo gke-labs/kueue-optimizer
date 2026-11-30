@@ -1716,7 +1716,7 @@ class LoaderRefactorSeamTests(unittest.TestCase):
                 },
             },
         ]
-        job_doc = _job_obj("mk-job-0", offset=2.0) if False else {
+        job_doc = {
             "apiVersion": "batch/v1",
             "kind": "Job",
             "metadata": {"name": "mk-job-0", "namespace": "team", "labels": {"kueue.x-k8s.io/queue-name": "lq"}},
@@ -1807,6 +1807,417 @@ class LoaderRefactorSeamTests(unittest.TestCase):
                 (wf_manifest.get("metadata") or {}).get("annotations", {}).get("kueue-optimizer.gke.io/stripped-managed-by"),
                 "kueue.x-k8s.io/multikueue",
             )
+
+    def test_C20_validation_strips_leaked_annotations_and_handles_preserve_multikueue(self) -> None:
+        """C20: Strip leaked chamber runtime annotations, strip/preserve MultiKueue metadata, keep RayJob managedBy, and drop non-MultiKueue AdmissionChecks."""
+        from runner.validation import (
+            LEAKED_RUNTIME_ANNOTATIONS,
+            MULTIKUEUE_CONTROLLER_NAME,
+            MULTIKUEUE_WORKLOAD_META_KEYS,
+            NON_DEPLOYMENT_LEAKED_ANNOTATIONS,
+            _inject_pod_execution_time_and_sanitize_workflow,
+            _prepare_kueue_or_ns_doc,
+        )
+
+        leaked_all = {k: "true" for k in LEAKED_RUNTIME_ANNOTATIONS}
+        leaked_all.update({k: "true" for k in NON_DEPLOYMENT_LEAKED_ANNOTATIONS})
+        mk_meta = {
+            "kueue.x-k8s.io/prebuilt-workload-name": "job-mk-job-abcde",
+            "kueue.x-k8s.io/multikueue-origin": "multikueue",
+        }
+
+        # 1. Finite Job: leaked runtime + non-Deployment infinite annotations stripped from top-level & pod template;
+        #    prebuilt-workload-name & multikueue-origin stripped when preserve_multikueue=False, kept when True.
+        raw_job = {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {
+                "name": "leaked-job",
+                "namespace": "team",
+                "labels": {"kueue.x-k8s.io/queue-name": "lq", **mk_meta},
+                "annotations": {**leaked_all, **mk_meta},
+            },
+            "spec": {
+                "suspend": True,
+                "managedBy": MULTIKUEUE_CONTROLLER_NAME,
+                "parallelism": 1,
+                "completions": 1,
+                "template": {
+                    "metadata": {
+                        "labels": {"app": "train", **mk_meta},
+                        "annotations": {**leaked_all, **mk_meta},
+                    },
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [{"name": "c", "resources": {"requests": {"cpu": "1"}}}],
+                    },
+                },
+            },
+        }
+        job_single, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            raw_job, "10", 10.0, 10.0, preserve_multikueue=False
+        )
+        top_anns = job_single["metadata"]["annotations"]
+        top_lbls = job_single["metadata"]["labels"]
+        tpl_anns = job_single["spec"]["template"]["metadata"]["annotations"]
+        tpl_lbls = job_single["spec"]["template"]["metadata"].get("labels") or {}
+        self.assertEqual(tpl_lbls.get("app"), "train")
+        for k in LEAKED_RUNTIME_ANNOTATIONS | NON_DEPLOYMENT_LEAKED_ANNOTATIONS:
+            self.assertNotIn(k, top_anns)
+            self.assertNotIn(k, tpl_anns)
+        for mk_k in MULTIKUEUE_WORKLOAD_META_KEYS:
+            self.assertNotIn(mk_k, top_anns)
+            self.assertNotIn(mk_k, top_lbls)
+            self.assertNotIn(mk_k, tpl_anns)
+            self.assertNotIn(mk_k, tpl_lbls)
+        self.assertNotIn("managedBy", job_single["spec"])
+        self.assertEqual(top_anns.get("kueue-optimizer.gke.io/stripped-managed-by"), MULTIKUEUE_CONTROLLER_NAME)
+
+        # Explicitly passed extra_pod_annotations can still re-inject infinite-duration when intentional.
+        job_inf_override, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            raw_job,
+            "10",
+            10.0,
+            10.0,
+            extra_pod_annotations={"kueue-optimizer.gke.io/infinite-duration": "true"},
+            preserve_multikueue=True,
+        )
+        self.assertEqual(
+            job_inf_override["metadata"]["annotations"].get("kueue-optimizer.gke.io/infinite-duration"), "true"
+        )
+        self.assertEqual(job_inf_override["spec"].get("managedBy"), MULTIKUEUE_CONTROLLER_NAME)
+        for mk_k in MULTIKUEUE_WORKLOAD_META_KEYS:
+            self.assertIn(mk_k, job_inf_override["metadata"]["annotations"])
+            self.assertIn(mk_k, job_inf_override["metadata"]["labels"])
+
+        # Deployment keeps long-running-pod & infinite-duration, while still stripping leaked runtime annotations.
+        raw_dep = {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "serve-dep",
+                "namespace": "team",
+                "labels": {"kueue.x-k8s.io/queue-name": "lq"},
+                "annotations": dict(leaked_all),
+            },
+            "spec": {
+                "replicas": 1,
+                "selector": {"matchLabels": {"app": "serve"}},
+                "template": {
+                    "metadata": {"labels": {"app": "serve"}, "annotations": dict(leaked_all)},
+                    "spec": {"containers": [{"name": "c", "resources": {"requests": {"cpu": "1"}}}]},
+                },
+            },
+        }
+        dep_san, _ = _inject_pod_execution_time_and_sanitize_workflow(raw_dep, "10", 10.0, 10.0)
+        for k in LEAKED_RUNTIME_ANNOTATIONS:
+            self.assertNotIn(k, dep_san["metadata"]["annotations"])
+            self.assertNotIn(k, dep_san["spec"]["template"]["metadata"]["annotations"])
+        self.assertEqual(dep_san["metadata"]["annotations"].get("kueue-optimizer.gke.io/long-running-pod"), "true")
+        self.assertEqual(dep_san["metadata"]["annotations"].get("kueue-optimizer.gke.io/infinite-duration"), "true")
+
+        # 2. RayJob spec.managedBy is preserved across JobSet translation when preserve_multikueue=True, stripped when False.
+        raw_ray = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayJob",
+            "metadata": {
+                "name": "ray-train",
+                "namespace": "team",
+                "labels": {"kueue.x-k8s.io/queue-name": "lq"},
+            },
+            "spec": {
+                "managedBy": MULTIKUEUE_CONTROLLER_NAME,
+                "rayClusterSpec": {
+                    "headGroupSpec": {
+                        "template": {
+                            "spec": {"containers": [{"name": "head", "resources": {"requests": {"cpu": "1"}}}]}
+                        }
+                    },
+                    "workerGroupSpecs": [
+                        {
+                            "groupName": "workers",
+                            "replicas": 2,
+                            "template": {
+                                "spec": {"containers": [{"name": "w", "resources": {"requests": {"cpu": "2"}}}]}
+                            },
+                        }
+                    ],
+                },
+            },
+        }
+        ray_mk, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            raw_ray, "10", 10.0, 10.0, translate_unsupported_crds=True, preserve_multikueue=True
+        )
+        self.assertEqual(ray_mk["kind"], "JobSet")
+        self.assertEqual(ray_mk["spec"].get("managedBy"), MULTIKUEUE_CONTROLLER_NAME)
+
+        ray_single, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            raw_ray, "10", 10.0, 10.0, translate_unsupported_crds=True, preserve_multikueue=False
+        )
+        self.assertEqual(ray_single["kind"], "JobSet")
+        self.assertNotIn("managedBy", ray_single["spec"])
+        self.assertEqual(
+            ray_single["metadata"]["annotations"].get("kueue-optimizer.gke.io/stripped-managed-by"),
+            MULTIKUEUE_CONTROLLER_NAME,
+        )
+
+        # 3. Non-MultiKueue AdmissionCheck (e.g. DWS ProvisioningRequest) is dropped when preserve_multikueue=True.
+        cq_doc = {
+            "apiVersion": "kueue.x-k8s.io/v1beta2",
+            "kind": "ClusterQueue",
+            "metadata": {"name": "cq-mixed-ac"},
+            "spec": {
+                "admissionChecks": ["mk-check", "dws-provreq"],
+                "admissionChecksStrategy": {
+                    "admissionChecks": [{"name": "mk-check"}, {"name": "dws-provreq"}]
+                },
+            },
+        }
+        cq_filtered = _prepare_kueue_or_ns_doc(
+            cq_doc, preserve_multikueue=True, allowed_admission_checks={"mk-check"}
+        )
+        self.assertEqual(cq_filtered["spec"]["admissionChecks"], ["mk-check"])
+        self.assertEqual(
+            cq_filtered["spec"]["admissionChecksStrategy"]["admissionChecks"], [{"name": "mk-check"}]
+        )
+        self.assertEqual(
+            cq_filtered["metadata"]["annotations"].get("kueue-optimizer.gke.io/stripped-admission-checks"),
+            "dws-provreq",
+        )
+
+        # End-to-end load_scenario_bundle(preserve_multikueue=True) drops DWS AdmissionCheck CR and filters CQ refs.
+        infra_events = [
+            {
+                "timestamp": _ts(0),
+                "eventType": "New",
+                "payload": {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "team"}},
+            },
+            {
+                "timestamp": _ts(0),
+                "eventType": "New",
+                "payload": {
+                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                    "kind": "ResourceFlavor",
+                    "metadata": {"name": "rf"},
+                },
+            },
+            {
+                "timestamp": _ts(0),
+                "eventType": "New",
+                "payload": {
+                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                    "kind": "AdmissionCheck",
+                    "metadata": {"name": "mk-check"},
+                    "spec": {
+                        "controllerName": MULTIKUEUE_CONTROLLER_NAME,
+                        "parameters": {
+                            "apiGroup": "kueue.x-k8s.io",
+                            "kind": "MultiKueueConfig",
+                            "name": "mk-cfg",
+                        },
+                    },
+                },
+            },
+            {
+                "timestamp": _ts(0),
+                "eventType": "New",
+                "payload": {
+                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                    "kind": "AdmissionCheck",
+                    "metadata": {"name": "dws-provreq"},
+                    "spec": {
+                        "controllerName": "kueue.x-k8s.io/provisioning-request",
+                        "parameters": {
+                            "apiGroup": "kueue.x-k8s.io",
+                            "kind": "ProvisioningRequestConfig",
+                            "name": "dws-cfg",
+                        },
+                    },
+                },
+            },
+            {
+                "timestamp": _ts(0),
+                "eventType": "New",
+                "payload": {
+                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                    "kind": "ClusterQueue",
+                    "metadata": {"name": "cq"},
+                    "spec": {
+                        "admissionChecks": ["mk-check", "dws-provreq"],
+                        "resourceGroups": [
+                            {
+                                "coveredResources": ["cpu"],
+                                "flavors": [{"name": "rf", "resources": [{"name": "cpu", "nominalQuota": "16"}]}],
+                            }
+                        ],
+                    },
+                },
+            },
+            {
+                "timestamp": _ts(0),
+                "eventType": "New",
+                "payload": {
+                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                    "kind": "LocalQueue",
+                    "metadata": {"name": "lq", "namespace": "team"},
+                    "spec": {"clusterQueue": "cq"},
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "infra.json").write_text("\n".join(json.dumps(x) for x in infra_events) + "\n")
+            (tmp_dir / "workflows.json").write_text("")
+            (tmp_dir / "execution-time.json").write_text("")
+            mk_bundle = load_scenario_bundle(tmp_dir, speedup=1.0, preserve_multikueue=True)
+            ac_names = [
+                d["metadata"]["name"]
+                for d in mk_bundle.prereq_and_queue_docs
+                if d.get("kind") == "AdmissionCheck"
+            ]
+            self.assertEqual(ac_names, ["mk-check"])
+            cq_docs = [d for d in mk_bundle.prereq_and_queue_docs if d.get("kind") == "ClusterQueue"]
+            self.assertEqual(len(cq_docs), 1)
+            self.assertEqual(cq_docs[0]["spec"].get("admissionChecks"), ["mk-check"])
+
+    def test_C14_index_execution_times_late_owner_backfill_failover_history_and_prebuilt_lookup(self) -> None:
+        """C14: Late-owner backfill preserves incarnation order, failover tracks latest cluster + history, and prebuilt_workload_name is indexed."""
+        from chamber.scenario import index_execution_times
+
+        events = [
+            # Incarnation 0 arrives first with empty ownerKind/ownerName (worker t0 race).
+            {
+                "timestamp": _ts(0),
+                "eventType": "Admitted",
+                "payload": {
+                    "workloadName": "job-train-aaaaa",
+                    "namespace": "team",
+                    "ownerKind": "",
+                    "ownerName": "",
+                    "creationTime": _ts(0),
+                    "admittedTime": _ts(0),
+                },
+            },
+            # Incarnation 1 arrives next with owner fields already populated.
+            {
+                "timestamp": _ts(10),
+                "eventType": "Admitted",
+                "payload": {
+                    "workloadName": "job-train-bbbbb",
+                    "namespace": "team",
+                    "ownerKind": "Job",
+                    "ownerName": "train",
+                    "creationTime": _ts(10),
+                    "admittedTime": _ts(10),
+                },
+            },
+            # Incarnation 0 completes later with ownerKind/ownerName backfilled.
+            {
+                "timestamp": _ts(15),
+                "eventType": "FullExecution",
+                "payload": {
+                    "workloadName": "job-train-aaaaa",
+                    "namespace": "team",
+                    "ownerKind": "Job",
+                    "ownerName": "train",
+                    "executionDurationSeconds": 15.0,
+                },
+            },
+            # Incarnation 1 completes with a distinct duration.
+            {
+                "timestamp": _ts(35),
+                "eventType": "FullExecution",
+                "payload": {
+                    "workloadName": "job-train-bbbbb",
+                    "namespace": "team",
+                    "ownerKind": "Job",
+                    "ownerName": "train",
+                    "executionDurationSeconds": 25.0,
+                },
+            },
+            # Failover workload transitioning worker-01 -> worker-01 -> worker-02 -> worker-03 with prebuiltWorkloadName.
+            {
+                "timestamp": _ts(2),
+                "eventType": "Admitted",
+                "payload": {
+                    "workloadName": "job-failover-11111",
+                    "prebuiltWorkloadName": "mgr-prebuilt-failover",
+                    "namespace": "team",
+                    "ownerKind": "Job",
+                    "ownerName": "failover",
+                    "assignedClusterName": "worker-01",
+                },
+            },
+            {
+                "timestamp": _ts(6),
+                "eventType": "PartialExecution",
+                "payload": {
+                    "workloadName": "job-failover-11111",
+                    "namespace": "team",
+                    "ownerKind": "Job",
+                    "ownerName": "failover",
+                    "assignedClusterName": "worker-01",
+                    "executionDurationSeconds": 4.0,
+                    "interruptionReason": "EvictedOnManagerCluster",
+                },
+            },
+            {
+                "timestamp": _ts(8),
+                "eventType": "Admitted",
+                "payload": {
+                    "workloadName": "job-failover-11111",
+                    "namespace": "team",
+                    "ownerKind": "Job",
+                    "ownerName": "failover",
+                    "assignedClusterName": "worker-02",
+                },
+            },
+            {
+                "timestamp": _ts(20),
+                "eventType": "FullExecution",
+                "payload": {
+                    "workloadName": "job-failover-11111",
+                    "namespace": "team",
+                    "ownerKind": "Job",
+                    "ownerName": "failover",
+                    "assignedClusterName": "worker-03",
+                    "executionDurationSeconds": 12.0,
+                },
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            et_path = Path(tmp) / "execution-time.json"
+            et_path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            idx = index_execution_times(et_path)
+
+        # 1. Late-owner backfill populates both list indexes in true incarnation arrival order (0 before 1).
+        by_name_list = idx.by_owner_name_list[("team", "train")]
+        by_kind_list = idx.by_owner_kind_name_list[("team", "Job", "train")]
+        self.assertEqual([w.workload_name for w in by_name_list], ["job-train-aaaaa", "job-train-bbbbb"])
+        self.assertEqual([w.workload_name for w in by_kind_list], ["job-train-aaaaa", "job-train-bbbbb"])
+        inc0 = idx.lookup("team", "Job", "train", incarnation_index=0)
+        inc1 = idx.lookup("team", "Job", "train", incarnation_index=1)
+        self.assertIsNotNone(inc0)
+        self.assertIsNotNone(inc1)
+        assert inc0 is not None and inc1 is not None
+        self.assertEqual(inc0.workload_name, "job-train-aaaaa")
+        self.assertAlmostEqual(inc0.full_duration_sec, 15.0)
+        self.assertEqual(inc1.workload_name, "job-train-bbbbb")
+        self.assertAlmostEqual(inc1.full_duration_sec, 25.0)
+
+        # 2. Failover records latest assigned_cluster_name and full deduplicated assigned_cluster_history.
+        fo = idx.lookup("team", "Job", "failover")
+        self.assertIsNotNone(fo)
+        assert fo is not None
+        self.assertEqual(fo.assigned_cluster_name, "worker-03")
+        self.assertEqual(fo.assigned_cluster_history, ["worker-01", "worker-02", "worker-03"])
+
+        # 3. prebuilt_workload_name is indexed and discoverable via lookup().
+        self.assertIn(("team", "mgr-prebuilt-failover"), idx.by_prebuilt_workload_name)
+        by_pb = idx.lookup("team", "Job", "mgr-prebuilt-failover")
+        self.assertIs(by_pb, fo)
+        self.assertAlmostEqual(by_pb.full_duration_sec, 12.0)
 
 
 if __name__ == "__main__":

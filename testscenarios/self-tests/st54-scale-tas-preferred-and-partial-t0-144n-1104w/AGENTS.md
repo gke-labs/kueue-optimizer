@@ -10,7 +10,7 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `60s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `90s`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `60s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `90s`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
@@ -18,10 +18,8 @@
 >
 > Cause: with about `1,000` workloads the control plane needs several seconds per admission wave, and that time also varies with how busy the host cluster is.
 >
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
->
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st54-scale-tas-preferred-and-partial-t0-144n-1104w --no-skip-initial-offset --speedup 0.5 --scrape-interval 2s --namespace kueue-optimizer-chamber-st54 --port 16454`
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st54-scale-tas-preferred-and-partial-t0-144n-1104w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st54 --port 16454`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -33,7 +31,7 @@
 - **Title**: 144-Node, 1,104-Workload Partial Vanilla-K8s `t0` TAS Binding + Required/Preferred/Unconstrained Modes
 - **Primary Verification Target**: Tests vanilla K8s `t0` snapshots where `24` of `48` `2`-pod TAS jobs have only `1/2` pods bound in `infra.json` (Tier 4 synthesizes missing pods onto `topologyAssignment` domains) plus all 3 TAS constraint annotations
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st54` (`--namespace kueue-optimizer-chamber-st54`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16454` | Prometheus `19101` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16454` | Prometheus `19101` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st53-scale-tas-backfill-best-effort-128n-1056w`](../st53-scale-tas-backfill-best-effort-128n-1056w/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -45,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST54 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st54' (API port 16454, Prom port 19101):

@@ -8,9 +8,8 @@
 - **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (up to `8` total active chambers fit safely on the 10-node cluster).
 - **Recommended Command:**
   ```bash
-  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk03-greenfield-4w-dual-pool-isolation --namespace-prefix mk03 --base-port 16450
+  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk03-greenfield-4w-dual-pool-isolation --namespace-prefix mk03 --base-port 16470
   ```
-
 
 ## Expected Metrics & Invariants
 

@@ -33,19 +33,26 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sys
 
 SUITE_DIR = Path(__file__).resolve().parent
-if str(SUITE_DIR) not in sys.path:
-    sys.path.insert(0, str(SUITE_DIR))
+REPO_ROOT = SUITE_DIR.parent.parent
+DEPLOY_SCRIPTS_DIR = REPO_ROOT / "deploy" / "scripts"
+for _p in (SUITE_DIR, DEPLOY_SCRIPTS_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from mk_advanced_scenarios import build_advanced_15_scenarios  # noqa: E402
 from mk_helpers import (  # noqa: E402
+    DEFAULT_NS,
     FAIR_SHARING_STRATEGIES,
+    INFINITE_DURATION_SEC,
     MANAGEMENT,
     RACK_LEVEL,
     ZERO_QUOTA,
@@ -74,6 +81,12 @@ from mk_helpers import (  # noqa: E402
 
 EXPECTED_SCENARIO_IDS = [f"mk{i:02d}" for i in range(1, 31)]
 SLUG_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+DURATION_RE = re.compile(r"^\d+(?:\.\d+)?(ns|us|µs|ms|s|m|h)$")
+VALID_FS_STRATEGY_SETS = {
+    ("LessThanOrEqualToFinalShare",),
+    ("LessThanInitialShare",),
+    ("LessThanOrEqualToFinalShare", "LessThanInitialShare"),
+}
 MAX_REPORTED_ERRORS = 25
 
 # =============================================================================
@@ -221,7 +234,7 @@ def _mk04() -> MultiKueueScenarioSpec:
         setup_summary="2 workers (`32 TPUs`), `StrictFIFO` on management + workers. `t=0s`: `6` × `4-TPU` (`12s`) occupy `24/32` TPUs. `t=1s`: `q-big-blocker` (`12 TPUs`, `8s`) queues. `t=2s`: `2` `q-small-bf-*` (`4 TPU` each, `8s`) arrive.",
         expected_behavior="Under `StrictFIFO`, `q-big-blocker` blocks `q-small-bf-*` from backfilling into the `8` free TPUs (`q-small-bf-*` wait `~10s–12s` alongside `q-big-blocker`); all `9/9` complete.",
         expected_metrics=[
-            "`Manager Wait Time`: Tail (`P90`/`MAX`) exceeds `10s` because `q-small-bf-*` wait behind `q-big-blocker`.",
+            "`Manager Wait Time (3d)`: Tail (`P90`/`P99`) exceeds `10s` because `q-small-bf-*` wait behind `q-big-blocker`.",
             "`Completions`: `9/9` complete.",
         ],
         must_not_happen=["`q-small-bf-*` admitting at `t=2s` under `StrictFIFO`."],
@@ -239,8 +252,8 @@ def _mk05() -> MultiKueueScenarioSpec:
         slug="greenfield-2w-best-effort-fifo-mixed-apis",
         category="1. Greenfield MultiKueue Dispatch & Queueing",
         title="Management `BestEffortFIFO` Backfill With Mixed `JobSet` + `batch/v1 Job` APIs (Twin of mk04)",
-        feature_focus="Identical traffic to `mk04` with `BestEffortFIFO` and `batch/v1 Job` backfill jobs: verifies both `JobSet` & `Job` MultiKueue adapters in one run and eliminates HOL blocking for `q-small-bf-*`",
-        setup_summary="Identical capacity & timings to `mk04`, switching `queueingStrategy: BestEffortFIFO` and submitting `q-small-bf-*` (`t=2s`) as `batch/v1 Job`s (`managedBy: kueue.x-k8s.io/multikueue`).",
+        feature_focus="Same traffic and timing geometry as `mk04`, switching `queueingStrategy` to `BestEffortFIFO` and submitting `q-small-bf-*` as `batch/v1 Job`s (verifying both `BestEffortFIFO` backfill and mixed `JobSet` + `Job` MultiKueue adapters in one run; note the `JobSet` -> `Job` kind change alongside `StrictFIFO` -> `BestEffortFIFO`)",
+        setup_summary="Same capacity & timings as `mk04`, switching `queueingStrategy: BestEffortFIFO` and submitting `q-small-bf-*` (`t=2s`) as `batch/v1 Job`s (`managedBy: kueue.x-k8s.io/multikueue`). Note: two properties change relative to `mk04` (`queueingStrategy` and backfill API kind), so compare aggregate wait-time relief against `mk04` while also verifying `batch/v1 Job` adapter parity.",
         expected_behavior="`q-small-bf-*` (`Job`) backfill immediately (`wait < 3s`) into the `8` free TPUs across `worker-01/02` while `q-big-blocker` (`JobSet`) waits for Wave 1; `9/9` complete with lower average wait than `mk04`.",
         expected_metrics=[
             "`Manager Wait Time`: Only `q-big-blocker` waits (`~11s`); all other `8` jobs (`6` `JobSet` + `2` `Job`) admit `< 3s` (`AVG` strictly lower than `mk04`).",
@@ -367,7 +380,7 @@ def _mk09() -> MultiKueueScenarioSpec:
     for w in wk.values():
         for n_idx in range(2):
             add_t0_multikueue_workload(
-                m, w, name=f"init-inf-{w.short_name}-{n_idx}", remaining_sec=86400.0, nodes=[n_idx],
+                m, w, name=f"init-inf-{w.short_name}-{n_idx}", remaining_sec=INFINITE_DURATION_SEC, nodes=[n_idx],
                 prio="p-standard", prio_val=100, is_infinite=True,
             )
     for j in range(6):
@@ -377,7 +390,7 @@ def _mk09() -> MultiKueueScenarioSpec:
         slug="t0-3w-infinite-t0-duration-cutoff",
         category="2. Consistent t0 State Across Management & Workers",
         title="Infinite `t0` MultiKueue Incumbents (`24/48` TPUs) With `--duration 20s` Cutoff",
-        feature_focus="Infinite (`86400s` placeholder) `t0` MultiKueue `JobSet`s stay running across the `20s` eval window (`ACTIVE AT END ≈ 50%`) while `6` finite `8s` arrivals share the remaining `24` TPUs (`COMPLETED ONLY > 0%`)",
+        feature_focus="Infinite (`864000s` placeholder with `infinite-duration: \"true\"`) `t0` MultiKueue `JobSet`s stay running across the `20s` eval window (`ACTIVE AT END ≈ 50%`) while `6` finite `8s` arrivals share the remaining `24` TPUs (`COMPLETED ONLY > 0%`)",
         cmd_flags="--duration 20s",
         setup_summary="3 workers (`48 TPUs`). `6` infinite `t0` MultiKueue workloads hold `2` nodes per worker (`24/48` TPUs). `6` finite `4-TPU` (`8s`) arrivals run in the free `24` TPUs under `--duration 20s`.",
         expected_behavior="All `6` finite arrivals complete in `< 12s`; the `6` infinite `t0` workloads remain active until `--duration 20s` cutoff, where `Section 5` reports `~50%` `ACTIVE AT END` plus completed arrivals.",
@@ -529,11 +542,15 @@ def _mk13() -> MultiKueueScenarioSpec:
 def _mk14() -> MultiKueueScenarioSpec:
     """mk14: Worker Cohort Borrow + Reclaim Evicting MultiKueue onto Healthy Sibling Workers."""
     m, wk = new_clusters(3)
-    pcs = [("p-std", 100)]
+    pcs = [("p-borrow", 100), ("p-local", 150), ("p-keep", 200)]
     add_standard_manager_infra(m, wk, tpu_quota=48, priority_classes=pcs)
-    # worker-01 splits 16 TPUs into cq-mk (8 nominal, borrows 8) + cq-local (8 nominal, reclaimWithinCohort=Any)
+    # worker-01 explicitly disables Fair Sharing (Classical Cohort Reclamation) and splits 16 TPUs into
+    # cq-mk (8 nominal, borrows 8) + cq-local (8 nominal, reclaimWithinCohort=Any).
     w1 = wk["worker-01"]
-    add_worker_base_infra(w1, num_nodes=4, priority_classes=pcs)
+    add_worker_base_infra(
+        w1, num_nodes=4, priority_classes=pcs,
+        config_obj=make_configuration(fair_sharing_strategies=None),
+    )
     w1.add_infra(
         make_cohort("w1-cohort"),
         *[
@@ -545,32 +562,38 @@ def _mk14() -> MultiKueueScenarioSpec:
     )
     for wn in ["worker-02", "worker-03"]:
         add_standard_worker_infra(wk[wn], num_nodes=4, priority_classes=pcs)
-    # t0 on worker-01: 2 x 4-TPU (8 nominal) + 1 x 8-TPU (8 borrowed from cq-local) on cq-mk!
+    # t0 on worker-01: 2 older higher-priority 4-TPU jobs (8 nominal, p-keep=200) + 1 newer lower-priority
+    # 8-TPU job (8 borrowed, p-borrow=100) on cq-mk so t0-w1-mk-borrow-2n is deterministically the sole victim!
     for i in range(2):
         add_t0_multikueue_workload(
-            m, w1, name=f"t0-w1-mk-small-{i}", remaining_sec=16.0, nodes=[i], prio="p-std", prio_val=100
+            m, w1, name=f"t0-w1-mk-small-{i}", remaining_sec=16.0, nodes=[i],
+            prio="p-keep", prio_val=200, admitted_before_t0_sec=20.0 - i * 10.0,
         )
     add_t0_multikueue_workload(
-        m, w1, name="t0-w1-mk-borrow-2n", remaining_sec=16.0, nodes=[2, 3], prio="p-std", prio_val=100
+        m, w1, name="t0-w1-mk-borrow-2n", remaining_sec=16.0, nodes=[2, 3],
+        prio="p-borrow", prio_val=100, admitted_before_t0_sec=0.0,
     )
     for j in range(2):
         add_scheduled_workflow(
             w1, name=f"w1-reclaim-local-{j}", arrival_sec=3.0, duration_sec=8.0,
-            lq="lq-local", cq="cq-local", prio="p-std",
+            lq="lq-local", cq="cq-local", prio="p-local",
         )
     return MultiKueueScenarioSpec(
         scenario_id="mk14",
         slug="worker-preempt-3w-cohort-reclaim-on-worker",
         category="3. Worker-Level Preemption",
         title="Worker-Level Cohort Borrow & Reclaim Preempting MultiKueue With Sibling Failover",
-        feature_focus="On `worker-01`, `cq-mk` (`8` nominal TPUs) borrows `8` nominal TPUs from `cq-local` at `t0`; `cq-local` arrivals trigger `InCohortReclamation` on `worker-01` and fail over the reclaimed MultiKueue workload to `worker-02`/`03`",
-        setup_summary="3 workers (`48 TPUs`). `worker-01` runs `w1-cohort` (`cq-mk` nominal `8`, `cq-local` nominal `8`, `reclaimWithinCohort: Any`); `t0` MultiKueue jobs fill `16/16` TPUs on `worker-01` (`2` × `4 TPU` + `1` × `8 TPU`). At `t=3s`, `2` `4-TPU` `lq-local` jobs arrive on `worker-01`.",
-        expected_behavior="`worker-01` reclaims `8` TPUs (`InCohortReclamation = 1`) by evicting `t0-w1-mk-borrow-2n`, runs `w1-reclaim-local-*` immediately (`< 2s`), and Management re-dispatches `t0-w1-mk-borrow-2n` onto idle `worker-02`/`03` (`5/5` complete).",
+        feature_focus="On `worker-01` (`Configuration` omits `fairSharing` -> Classical Preemption), `cq-mk` (`8` nominal TPUs) borrows `8` nominal TPUs from `cq-local` at `t0`; `cq-local` arrivals deterministically trigger `InCohortReclamation = 1` (`t0-w1-mk-borrow-2n`, lowest priority & newest) and fail it over to `worker-02`/`03`",
+        setup_summary="3 workers (`48 TPUs`). `worker-01` sets `Configuration` with `fairSharing` disabled and runs `w1-cohort` (`cq-mk` nominal `8`, `cq-local` nominal `8`, `reclaimWithinCohort: Any`); `t0` MultiKueue jobs fill `16/16` TPUs on `worker-01` (`2` older `p-keep=200` `4-TPU` jobs + `1` newer `p-borrow=100` `8-TPU` `t0-w1-mk-borrow-2n`). At `t=3s`, `2` `4-TPU` `lq-local` (`p-local=150`) jobs arrive on `worker-01`.",
+        expected_behavior="`worker-01` deterministically reclaims `8` TPUs (`InCohortReclamation = 1`) by evicting lowest-priority newest `t0-w1-mk-borrow-2n` (preserving both `t0-w1-mk-small-*`), runs `w1-reclaim-local-*` immediately (`< 2s`), and Management re-dispatches `t0-w1-mk-borrow-2n` onto idle `worker-02`/`03` (`5/5` complete).",
         expected_metrics=[
-            "`Worker Evictions (Section 4)`: `worker-01` `Total Reclaims >= 1` (`InCohortReclamation`).",
+            "`Worker Evictions (Section 4)`: `worker-01` `Total Reclaims = 1` (`InCohortReclamation = 1`).",
             "`Completions`: All `5/5` workloads finish cleanly.",
         ],
-        must_not_happen=["`cq-local` blocked on `worker-01` while `cq-mk` holds borrowed quota."],
+        must_not_happen=[
+            "`cq-local` blocked on `worker-01` while `cq-mk` holds borrowed quota.",
+            "`t0-w1-mk-small-*` (`p-keep=200`, older) evicted ahead of `t0-w1-mk-borrow-2n` (`p-borrow=100`, newer).",
+        ],
         management=m,
         workers=wk,
     )
@@ -580,7 +603,10 @@ def _mk15() -> MultiKueueScenarioSpec:
     """mk15: Worker-Level Fair Sharing Evicts MultiKueue for Local Queue + Re-Dispatch."""
     m, wk = new_clusters(3)
     pcs = [("p-mk", 100), ("p-local", 200)]
-    add_standard_manager_infra(m, wk, tpu_quota=48, priority_classes=pcs)
+    # Explicitly disable Fair Sharing on management, worker-02, and worker-03 while enabling it ONLY on worker-01
+    # so per-chamber Configuration.fairSharing differentiation is genuinely tested (not relying on default fs=True).
+    cfg_no_fs = make_configuration(fair_sharing_strategies=None)
+    add_standard_manager_infra(m, wk, tpu_quota=48, priority_classes=pcs, config_obj=cfg_no_fs)
     w1 = wk["worker-01"]
     add_worker_base_infra(
         w1, num_nodes=4, priority_classes=pcs,
@@ -598,7 +624,7 @@ def _mk15() -> MultiKueueScenarioSpec:
         make_local_queue("lq-local", "cq-local"),
     )
     for wn in ["worker-02", "worker-03"]:
-        add_standard_worker_infra(wk[wn], num_nodes=4, priority_classes=pcs)
+        add_standard_worker_infra(wk[wn], num_nodes=4, priority_classes=pcs, config_obj=cfg_no_fs)
     for i in range(4):
         add_t0_multikueue_workload(
             m, w1, name=f"t0-w1-fs-mk-{i}", remaining_sec=18.0, nodes=[i], prio="p-mk", prio_val=100
@@ -613,8 +639,8 @@ def _mk15() -> MultiKueueScenarioSpec:
         slug="worker-preempt-3w-worker-fair-sharing",
         category="3. Worker-Level Preemption",
         title="Worker-Level Preemption-Based Fair Sharing (`50/50`) Rebalancing MultiKueue vs. Local Queues",
-        feature_focus="Per-chamber `Configuration.fairSharing` enabled specifically on `worker-01` evicts `2` `t0` MultiKueue workloads for `2` local `cq-local` challengers (`FairSharing = 2` on `worker-01`), failing evicted jobs over to `worker-02`/`03`",
-        setup_summary="3 workers (`48 TPUs`). `worker-01` enables `fairSharing` across `w1-fs-cohort` (`cq-mk` weight `1`, `cq-local` weight `1`). `t0`: `4` MultiKueue workloads (`16/16` TPUs) occupy `worker-01`; `worker-02`/`03` are idle. `t=3s`: `2` `4-TPU` `lq-local` jobs arrive on `worker-01`.",
+        feature_focus="Per-chamber `Configuration.fairSharing` enabled specifically on `worker-01` (and explicitly disabled on `management`, `worker-02`, and `worker-03`) evicts `2` `t0` MultiKueue workloads for `2` local `cq-local` challengers (`FairSharing = 2` on `worker-01`), failing evicted jobs over to `worker-02`/`03`",
+        setup_summary="3 workers (`48 TPUs`). `management`, `worker-02`, and `worker-03` explicitly disable `fairSharing` via `Configuration`; ONLY `worker-01` enables `fairSharing` across `w1-fs-cohort` (`cq-mk` weight `1`, `cq-local` weight `1`). `t0`: `4` MultiKueue workloads (`16/16` TPUs) occupy `worker-01`; `worker-02`/`03` are idle. `t=3s`: `2` `4-TPU` `lq-local` jobs arrive on `worker-01`.",
         expected_behavior="`worker-01` Fair Sharing evicts `2` MultiKueue `t0` workloads (`FairSharing = 2` on `worker-01`), admitting `w1-fs-local-*` `< 3s` while Management immediately fails those `2` jobs over to `worker-02`/`03` (`6/6` finish).",
         expected_metrics=[
             "`Worker Evictions (Section 4)`: `worker-01` `Total Evictions = 2` (`FairSharing = 2`).",
@@ -646,32 +672,154 @@ def _infra_objects(cluster: ClusterEvents, kind: str) -> list[JsonObj]:
 
 
 def _queue_and_priority_problems(cluster: ClusterEvents) -> list[str]:
-    """Workloads whose LocalQueue / ClusterQueue / priority class disagree with the cluster's own infra."""
-    cq_names = {cq["metadata"]["name"] for cq in _infra_objects(cluster, "ClusterQueue")}
-    lq_to_cq = {lq["metadata"]["name"]: lq["spec"]["clusterQueue"] for lq in _infra_objects(cluster, "LocalQueue")}
+    """Validate queues, flavors, topologies, cohorts, priorities, Configurations, and workflow<->exec-time parity."""
+    problems: list[str] = []
+    topologies = {t["metadata"]["name"] for t in _infra_objects(cluster, "Topology")}
+    flavors = _infra_objects(cluster, "ResourceFlavor")
+    flavor_names = {rf["metadata"]["name"] for rf in flavors}
+    cohorts = _infra_objects(cluster, "Cohort")
+    cohort_names = {co["metadata"]["name"] for co in cohorts}
+    cqs = _infra_objects(cluster, "ClusterQueue")
+    cq_names = {cq["metadata"]["name"] for cq in cqs}
+    ac_names = {ac["metadata"]["name"] for ac in _infra_objects(cluster, "AdmissionCheck")}
+
+    # Topology -> ResourceFlavor -> Cohort / ClusterQueue -> LocalQueue referential integrity.
+    for rf in flavors:
+        topo = (rf.get("spec") or {}).get("topologyName")
+        if topo and topo not in topologies:
+            problems.append(f"ResourceFlavor '{rf['metadata']['name']}' references undefined Topology '{topo}'")
+
+    for co in cohorts:
+        for rg in (co.get("spec") or {}).get("resourceGroups") or []:
+            for fl in rg.get("flavors") or []:
+                if fl.get("name") not in flavor_names:
+                    problems.append(
+                        f"Cohort '{co['metadata']['name']}' references undefined ResourceFlavor '{fl.get('name')}'"
+                    )
+
+    for cq in cqs:
+        cq_name = cq["metadata"]["name"]
+        cq_spec = cq.get("spec") or {}
+        cohort_ref = cq_spec.get("cohortName")
+        if cohort_ref and cohort_ref not in cohort_names:
+            problems.append(f"ClusterQueue '{cq_name}' references undefined Cohort '{cohort_ref}'")
+        for rg in cq_spec.get("resourceGroups") or []:
+            for fl in rg.get("flavors") or []:
+                if fl.get("name") not in flavor_names:
+                    problems.append(
+                        f"ClusterQueue '{cq_name}' references undefined ResourceFlavor '{fl.get('name')}'"
+                    )
+        ac_strat = cq_spec.get("admissionChecksStrategy") or {}
+        for ac_entry in ac_strat.get("admissionChecks") or []:
+            ac_name = ac_entry.get("name")
+            if ac_name not in ac_names:
+                problems.append(f"ClusterQueue '{cq_name}' references undefined AdmissionCheck '{ac_name}'")
+
+    # Namespace-qualified LocalQueue -> ClusterQueue mapping.
+    lq_to_cq: dict[tuple[str, str], str] = {}
+    for lq in _infra_objects(cluster, "LocalQueue"):
+        lq_meta = lq.get("metadata") or {}
+        lq_ns = str(lq_meta.get("namespace") or DEFAULT_NS)
+        lq_name = str(lq_meta.get("name") or "")
+        cq_ref = str((lq.get("spec") or {}).get("clusterQueue") or "")
+        lq_to_cq[(lq_ns, lq_name)] = cq_ref
+        if cq_ref not in cq_names:
+            problems.append(f"LocalQueue '{lq_ns}/{lq_name}' references undefined ClusterQueue '{cq_ref}'")
+
     priorities = {pc["metadata"]["name"]: pc["value"] for pc in _infra_objects(cluster, "WorkloadPriorityClass")}
-    problems = [
-        f"LocalQueue '{lq}' references undefined ClusterQueue '{cq}'"
-        for lq, cq in lq_to_cq.items()
-        if cq not in cq_names
-    ]
+
+    # Configuration payload validation.
+    for cfg in _infra_objects(cluster, "Configuration"):
+        api_ver = str(cfg.get("apiVersion") or "")
+        if api_ver not in ("config.kueue.x-k8s.io/v1beta2", "config.kueue.x-k8s.io/v1beta1"):
+            problems.append(f"Configuration has unsupported apiVersion '{api_ver}'")
+        fs = cfg.get("fairSharing")
+        if fs is not None:
+            if not isinstance(fs, dict):
+                problems.append("Configuration.fairSharing must be a mapping")
+            elif fs.get("enable") is not False and "preemptionStrategies" in fs:
+                strats = tuple(fs["preemptionStrategies"])
+                if strats not in VALID_FS_STRATEGY_SETS:
+                    problems.append(f"Configuration.fairSharing.preemptionStrategies invalid: {list(strats)!r}")
+        afs = cfg.get("admissionFairSharing")
+        if afs is not None:
+            if not isinstance(afs, dict):
+                problems.append("Configuration.admissionFairSharing must be a mapping")
+            else:
+                for dk in ("usageHalfLifeTime", "usageSamplingInterval"):
+                    if dk in afs and not DURATION_RE.fullmatch(str(afs[dk])):
+                        problems.append(f"Configuration.admissionFairSharing.{dk} invalid duration: {afs[dk]!r}")
+                for rk, rv in (afs.get("resourceWeights") or {}).items():
+                    if not isinstance(rv, (int, float)) or rv < 0:
+                        problems.append(f"Configuration.admissionFairSharing.resourceWeights[{rk!r}] invalid: {rv!r}")
+        wfpr = cfg.get("waitForPodsReady")
+        if wfpr is not None:
+            if not isinstance(wfpr, dict):
+                problems.append("Configuration.waitForPodsReady must be a mapping")
+            else:
+                for dk in ("timeout", "recoveryTimeout"):
+                    if dk in wfpr and not DURATION_RE.fullmatch(str(wfpr[dk])):
+                        problems.append(f"Configuration.waitForPodsReady.{dk} invalid duration: {wfpr[dk]!r}")
+        mk_cfg = cfg.get("multiKueue")
+        if mk_cfg is not None:
+            if not isinstance(mk_cfg, dict):
+                problems.append("Configuration.multiKueue must be a mapping")
+            else:
+                for dk in ("workerLostTimeout", "gcInterval"):
+                    if dk in mk_cfg and not DURATION_RE.fullmatch(str(mk_cfg[dk])):
+                        problems.append(f"Configuration.multiKueue.{dk} invalid duration: {mk_cfg[dk]!r}")
+        fgs = cfg.get("featureGates")
+        if fgs is not None:
+            if not isinstance(fgs, dict) or not all(isinstance(k, str) and isinstance(v, bool) for k, v in fgs.items()):
+                problems.append("Configuration.featureGates must be a mapping of str -> bool")
+
+    wf_keys: set[tuple[str, str, str]] = set()
     for ev in cluster.workflows:
         pl = ev["payload"]
-        prio = pl["object"]["metadata"]["labels"]["kueue.x-k8s.io/priority-class"]
-        if pl["localQueueName"] not in lq_to_cq:
-            problems.append(f"workflow '{pl['name']}' targets undefined LocalQueue '{pl['localQueueName']}'")
-        if prio not in priorities:
-            problems.append(f"workflow '{pl['name']}' uses undefined WorkloadPriorityClass '{prio}'")
+        wf_ns = str(pl.get("namespace") or DEFAULT_NS)
+        wf_kind = str(pl.get("objectKind") or "")
+        wf_name = str(pl.get("name") or "")
+        wf_lq = str(pl.get("localQueueName") or "")
+        wf_keys.add((wf_ns, wf_kind, wf_name))
+        labels = ((pl.get("object") or {}).get("metadata") or {}).get("labels") or {}
+        prio = labels.get("kueue.x-k8s.io/priority-class")
+        if (wf_ns, wf_lq) not in lq_to_cq:
+            problems.append(f"workflow '{wf_ns}/{wf_name}' targets undefined LocalQueue '{wf_ns}/{wf_lq}'")
+        if not prio:
+            problems.append(f"workflow '{wf_ns}/{wf_name}' is missing label 'kueue.x-k8s.io/priority-class'")
+        elif prio not in priorities:
+            problems.append(f"workflow '{wf_ns}/{wf_name}' uses undefined WorkloadPriorityClass '{prio}'")
+
+    exec_keys: set[tuple[str, str, str]] = set()
     for ev in cluster.exec_times:
         pl = ev["payload"]
-        lq, cq, prio = pl["localQueueName"], pl["clusterQueueName"], pl["priorityClassName"]
-        if lq_to_cq.get(lq) != cq:
-            problems.append(f"execution record of '{pl['ownerName']}' pairs LocalQueue '{lq}' with ClusterQueue '{cq}'")
-        if "priority" in pl and priorities.get(prio) != pl["priority"]:
+        ex_ns = str(pl.get("namespace") or DEFAULT_NS)
+        lq, cq, prio = str(pl["localQueueName"]), str(pl["clusterQueueName"]), str(pl["priorityClassName"])
+        owner_kind = str(pl.get("ownerKind") or "")
+        owner_name = str(pl.get("ownerName") or "")
+        exec_keys.add((ex_ns, owner_kind, owner_name))
+        if lq_to_cq.get((ex_ns, lq)) != cq:
             problems.append(
-                f"execution record of '{pl['ownerName']}' has priority {pl['priority']}, "
+                f"execution record of '{ex_ns}/{owner_name}' pairs LocalQueue '{ex_ns}/{lq}' with ClusterQueue '{cq}'"
+            )
+        if prio not in priorities:
+            problems.append(
+                f"execution record of '{ex_ns}/{owner_name}' uses undefined WorkloadPriorityClass '{prio}'"
+            )
+        elif "priority" in pl and priorities.get(prio) != pl["priority"]:
+            problems.append(
+                f"execution record of '{ex_ns}/{owner_name}' has priority {pl['priority']}, "
                 f"but WorkloadPriorityClass '{prio}' is {priorities.get(prio)}"
             )
+        if (ex_ns, owner_kind, owner_name) not in wf_keys:
+            problems.append(
+                f"execution record references '{ex_ns}/{owner_kind}/{owner_name}' not found in workflows.json"
+            )
+
+    for missing_key in sorted(wf_keys - exec_keys):
+        problems.append(
+            f"workflow '{missing_key[0]}/{missing_key[1]}/{missing_key[2]}' has no record in execution-time.json"
+        )
     return problems
 
 
@@ -694,11 +842,125 @@ def _pod_placement_problems(worker: ClusterEvents) -> list[str]:
     return problems
 
 
+def _multikueue_cross_cluster_problems(spec: MultiKueueScenarioSpec) -> list[str]:
+    """Validate MultiKueueConfig/AdmissionCheck wiring, Mgmt<->Worker LocalQueue parity, and t0 workload parity."""
+    problems: list[str] = []
+    mgmt = spec.management
+    mkc_names = {mkc["metadata"]["name"] for mkc in _infra_objects(mgmt, "MultiKueueCluster")}
+    mkcfg_clusters: dict[str, list[str]] = {}
+    for cfg in _infra_objects(mgmt, "MultiKueueConfig"):
+        cfg_name = cfg["metadata"]["name"]
+        c_list = list((cfg.get("spec") or {}).get("clusters") or [])
+        mkcfg_clusters[cfg_name] = c_list
+        if not c_list:
+            problems.append(f"management: MultiKueueConfig '{cfg_name}' has an empty clusters list")
+        for c_name in c_list:
+            if c_name not in mkc_names:
+                problems.append(
+                    f"management: MultiKueueConfig '{cfg_name}' references undefined MultiKueueCluster '{c_name}'"
+                )
+
+    ac_to_workers: dict[str, list[str]] = {}
+    for ac in _infra_objects(mgmt, "AdmissionCheck"):
+        ac_name = ac["metadata"]["name"]
+        params = (ac.get("spec") or {}).get("parameters") or {}
+        if params.get("kind") == "MultiKueueConfig":
+            cfg_ref = str(params.get("name") or "")
+            if cfg_ref not in mkcfg_clusters:
+                problems.append(
+                    f"management: AdmissionCheck '{ac_name}' references undefined MultiKueueConfig '{cfg_ref}'"
+                )
+            else:
+                ac_to_workers[ac_name] = mkcfg_clusters[cfg_ref]
+
+    # Mgmt <-> Worker LocalQueue parity: every LocalQueue feeding a MultiKueue-gated management CQ must exist
+    # on every target worker cluster in that CQ's MultiKueueConfig(s).
+    cq_to_workers: dict[str, set[str]] = {}
+    for cq in _infra_objects(mgmt, "ClusterQueue"):
+        cq_name = cq["metadata"]["name"]
+        ac_strat = (cq.get("spec") or {}).get("admissionChecksStrategy") or {}
+        w_set: set[str] = set()
+        for ac_entry in ac_strat.get("admissionChecks") or []:
+            w_set.update(ac_to_workers.get(str(ac_entry.get("name") or ""), []))
+        if w_set:
+            cq_to_workers[cq_name] = w_set
+
+    worker_lqs: dict[str, set[tuple[str, str]]] = {
+        wn: {
+            (str((lq.get("metadata") or {}).get("namespace") or DEFAULT_NS), str((lq.get("metadata") or {}).get("name") or ""))
+            for lq in _infra_objects(w, "LocalQueue")
+        }
+        for wn, w in spec.workers.items()
+    }
+    for lq in _infra_objects(mgmt, "LocalQueue"):
+        lq_meta = lq.get("metadata") or {}
+        lq_key = (str(lq_meta.get("namespace") or DEFAULT_NS), str(lq_meta.get("name") or ""))
+        cq_ref = str((lq.get("spec") or {}).get("clusterQueue") or "")
+        for wn in sorted(cq_to_workers.get(cq_ref, ())):
+            if wn in worker_lqs and lq_key not in worker_lqs[wn]:
+                problems.append(
+                    f"{wn}: missing LocalQueue '{lq_key[0]}/{lq_key[1]}' required by management ClusterQueue '{cq_ref}'"
+                )
+
+    # t0 cross-cluster parity: every management Admitted t0 workflow must have an assignedClusterName and a matching
+    # Admitted t0 workflow on that worker, and vice versa for multikueue-origin worker t0 workflows.
+    mgmt_t0_assigned: dict[tuple[str, str, str], str] = {}
+    for ev in mgmt.exec_times:
+        if ev.get("eventType") != "Admitted":
+            continue
+        pl = ev["payload"]
+        key = (str(pl.get("namespace") or DEFAULT_NS), str(pl.get("ownerKind") or ""), str(pl.get("ownerName") or ""))
+        assigned = str(pl.get("assignedClusterName") or "")
+        if assigned:
+            mgmt_t0_assigned[key] = assigned
+
+    mgmt_t0_wfs = {
+        (str(ev["payload"].get("namespace") or DEFAULT_NS), str(ev["payload"].get("objectKind") or ""), str(ev["payload"].get("name") or ""))
+        for ev in mgmt.workflows
+        if ev.get("workloadState") == "Admitted"
+    }
+    worker_t0_mk_wfs: dict[str, set[tuple[str, str, str]]] = {}
+    for wn, w in spec.workers.items():
+        w_set_keys: set[tuple[str, str, str]] = set()
+        for ev in w.workflows:
+            if ev.get("workloadState") != "Admitted":
+                continue
+            pl = ev["payload"]
+            labels = ((pl.get("object") or {}).get("metadata") or {}).get("labels") or {}
+            if labels.get("kueue.x-k8s.io/multikueue-origin"):
+                w_set_keys.add(
+                    (str(pl.get("namespace") or DEFAULT_NS), str(pl.get("objectKind") or ""), str(pl.get("name") or ""))
+                )
+        worker_t0_mk_wfs[wn] = w_set_keys
+
+    for key in sorted(mgmt_t0_wfs):
+        target_w = mgmt_t0_assigned.get(key)
+        if not target_w or target_w not in spec.workers:
+            problems.append(f"management: t0 workload '{key[0]}/{key[1]}/{key[2]}' has invalid assignedClusterName '{target_w}'")
+        elif key not in worker_t0_mk_wfs[target_w]:
+            problems.append(
+                f"{target_w}: missing t0 MultiKueue worker counterpart for management workload '{key[0]}/{key[1]}/{key[2]}'"
+            )
+    for wn, w_keys in worker_t0_mk_wfs.items():
+        for key in sorted(w_keys):
+            if key not in mgmt_t0_wfs or mgmt_t0_assigned.get(key) != wn:
+                problems.append(
+                    f"{wn}: t0 MultiKueue workload '{key[0]}/{key[1]}/{key[2]}' is not linked to management assignedClusterName='{wn}'"
+                )
+    return problems
+
+
 def _scenario_problems(spec: MultiKueueScenarioSpec, by_id: dict[str, MultiKueueScenarioSpec]) -> list[str]:
     """Broken invariants of one scenario (empty when the scenario is consistent)."""
     problems: list[str] = []
     if not SLUG_RE.fullmatch(spec.slug):
         problems.append(f"slug '{spec.slug}' must be lowercase kebab-case")
+
+    if spec.cmd_flags:
+        try:
+            shlex.split(spec.cmd_flags)
+        except ValueError as exc:
+            problems.append(f"invalid cmd_flags {spec.cmd_flags!r}: {exc}")
 
     worker_names = list(spec.workers)
     if not 2 <= len(worker_names) <= 4:
@@ -729,6 +991,7 @@ def _scenario_problems(spec: MultiKueueScenarioSpec, by_id: dict[str, MultiKueue
         problems += [f"{cluster.name}: {p}" for p in _queue_and_priority_problems(cluster)]
     for worker in spec.workers.values():
         problems += [f"{worker.name}: {p}" for p in _pod_placement_problems(worker)]
+    problems += _multikueue_cross_cluster_problems(spec)
     return problems
 
 
@@ -763,13 +1026,19 @@ def build_all_30_scenarios() -> list[MultiKueueScenarioSpec]:
 # =============================================================================
 
 
+def _recommended_base_port(spec: MultiKueueScenarioSpec) -> int:
+    """Assign each scenario a deterministic, non-overlapping `--base-port` (stride 10 >= 1 + 4 workers)."""
+    idx = int(spec.scenario_id[2:]) - 1
+    return 16450 + idx * 10
+
+
 def _render_scenario_agents_md(spec: MultiKueueScenarioSpec, twin: MultiKueueScenarioSpec | None) -> str:
     w_names = sorted(spec.workers)
-    # Unpaired scenarios keep the extra blank line they have always had so generated docs stay byte-identical.
+    base_port = _recommended_base_port(spec)
     paired_block = (
         ["", f"- **Paired Cross-Examination Counterpart:** [`{twin.dir_name}`](../{twin.dir_name}/AGENTS.md)"]
         if twin
-        else [""]
+        else []
     )
     lines = [
         f"# Agent Execution & Verification Guide — `{spec.dir_name}`",
@@ -782,7 +1051,7 @@ def _render_scenario_agents_md(spec: MultiKueueScenarioSpec, twin: MultiKueueSce
         "- **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (up to `8` total active chambers fit safely on the 10-node cluster).",
         "- **Recommended Command:**",
         "  ```bash",
-        f"  {spec.recommended_cmd} --namespace-prefix {spec.scenario_id} --base-port 16450",
+        f"  {spec.recommended_cmd} --namespace-prefix {spec.scenario_id} --base-port {base_port}",
         "  ```",
         *paired_block,
         "",
@@ -839,9 +1108,8 @@ def _render_suite_readme_md(scenarios: list[MultiKueueScenarioSpec]) -> str:
         "## Regeneration & Drift Check",
         "",
         "```bash",
-        "python3 testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py",
-        "python3 deploy/scripts/generate_scenario_readme.py --all --root ./testscenarios/self-test-multikueue",
-        "python3 testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py --check",
+        "make self-tests-multikueue",
+        "make self-tests-multikueue-check",
         "```",
         "",
         "## Scenario Catalog (`30` MultiKueue Scenarios)",
@@ -875,7 +1143,7 @@ def _render_suite_agents_md(scenarios: list[MultiKueueScenarioSpec]) -> str:
         "3. After any change to `generate_multikueue_self_test_suite.py`, `mk_advanced_scenarios.py`, or `mk_helpers.py`, regenerate and verify:",
         "   ```bash",
         "   make self-tests-multikueue",
-        "   make self-tests-multikueue-check",
+        "   make self-tests-multikue-check",
         "   ```",
         "",
         "## Paired A/B Control Verification Pairs",
@@ -888,8 +1156,13 @@ def _render_suite_agents_md(scenarios: list[MultiKueueScenarioSpec]) -> str:
     return "\n".join(lines)
 
 
+def _parse_event_ts(ev: JsonObj) -> datetime:
+    return datetime.fromisoformat(str(ev["timestamp"]).replace("Z", "+00:00"))
+
+
 def _to_jsonl(events: list[JsonObj]) -> str:
-    return "".join(json.dumps(ev, separators=(",", ":")) + "\n" for ev in events)
+    ordered = sorted(events, key=_parse_event_ts)
+    return "".join(json.dumps(ev, separators=(",", ":")) + "\n" for ev in ordered)
 
 
 def render_suite_files(specs: list[MultiKueueScenarioSpec]) -> dict[str, str]:
@@ -940,12 +1213,48 @@ def _find_drift(files: dict[str, str]) -> list[str]:
     return errors
 
 
+def _find_cluster_readme_drift(specs: list[MultiKueueScenarioSpec]) -> list[str]:
+    """Verify every per-cluster `README.md` (`management/` and `worker-*`) matches `scenario_readme` output."""
+    from scenario_readme import generate_readme_for_scenario
+
+    errors: list[str] = []
+    for spec in specs:
+        for cluster in spec.clusters:
+            rel_cluster = f"{spec.dir_name}/{cluster.name}"
+            cluster_dir = SUITE_DIR / rel_cluster
+            readme_path = cluster_dir / "README.md"
+            if not readme_path.is_file():
+                errors.append(f"Missing per-cluster README: {rel_cluster}/README.md")
+                continue
+            expected_md = generate_readme_for_scenario(cluster_dir)
+            if readme_path.read_text(encoding="utf-8") != expected_md:
+                errors.append(f"Drifted per-cluster README: {rel_cluster}/README.md")
+    return errors
+
+
+def _find_stray_files(specs: list[MultiKueueScenarioSpec], files: dict[str, str]) -> list[str]:
+    """Detect unexpected stray files inside generated `mk*` scenario directories."""
+    expected_rel_paths = set(files.keys())
+    for spec in specs:
+        for cluster in spec.clusters:
+            expected_rel_paths.add(f"{spec.dir_name}/{cluster.name}/README.md")
+    errors: list[str] = []
+    for scenario_dir in sorted(SUITE_DIR.iterdir()):
+        if not (scenario_dir.is_dir() and scenario_dir.name.startswith("mk")):
+            continue
+        for file_path in sorted(p for p in scenario_dir.rglob("*") if p.is_file()):
+            rel = file_path.relative_to(SUITE_DIR).as_posix()
+            if rel not in expected_rel_paths:
+                errors.append(f"Unexpected stray file: {rel}")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate or drift-check the 30-scenario MultiKueue self-test suite.")
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify generated scenario files match deterministic suite output without writing.",
+        help="Verify generated scenario files, per-cluster READMEs, and directory hygiene with zero drift.",
     )
     args = parser.parse_args(argv)
 
@@ -956,6 +1265,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         errors = [f"Unexpected directory: {d.relative_to(SUITE_DIR).as_posix()}" for d in stale_dirs]
         errors += _find_drift(files)
+        errors += _find_cluster_readme_drift(specs)
+        errors += _find_stray_files(specs, files)
         if errors:
             print(f"ERROR: Found {len(errors)} drift/consistency issue(s) in MultiKueue suite:", file=sys.stderr)
             for err in errors[:MAX_REPORTED_ERRORS]:
@@ -968,11 +1279,18 @@ def main(argv: list[str] | None = None) -> int:
 
     for stale_dir in stale_dirs:
         shutil.rmtree(stale_dir)
+    written = 0
     for rel_path, content in files.items():
         path = SUITE_DIR / rel_path
         path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file() and path.read_text(encoding="utf-8") == content:
+            continue
         path.write_text(content, encoding="utf-8")
-    print(f"Successfully generated cleanly: {len(specs)} MultiKueue scenarios under {SUITE_DIR}.")
+        written += 1
+    print(
+        f"Successfully generated cleanly: {len(specs)} MultiKueue scenarios under {SUITE_DIR} "
+        f"({written}/{len(files)} file(s) updated)."
+    )
     return 0
 
 

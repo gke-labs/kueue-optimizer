@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
+from chamber.constants import DEFAULT_SCRAPE_INTERVAL
 from runner.loader import ScenarioBundle
 
 # A replay whose trace is at most this long after time compression is scraped every
@@ -36,14 +37,22 @@ SCRAPE_INTERVAL_ENV = "PROMETHEUS_SCRAPE_INTERVAL"
 
 
 def planned_active_raw_span_sec(bundle: ScenarioBundle) -> float:
-    """Raw trace seconds from the replay start to the last workload completion recorded in the trace."""
+    """Raw trace seconds from the replay start to the last recorded event or workload completion."""
+    candidates: list[float] = [max(0.0, bundle.t_end_epoch - bundle.effective_start_epoch)]
     idx = bundle.exec_index
     if idx.last_event_epoch is not None:
-        return max(0.0, idx.last_event_epoch - bundle.effective_start_epoch)
-    return max(
-        (w.raw_offset_sec + w.execution_duration_sec for w in bundle.scheduled_workflows),
-        default=0.0,
-    )
+        candidates.append(max(0.0, idx.last_event_epoch - bundle.effective_start_epoch))
+    for w in bundle.scheduled_workflows:
+        dur = 0.0 if w.object_kind == "Deployment" else max(0.0, float(w.execution_duration_sec))
+        candidates.append(max(0.0, float(w.raw_offset_sec) + dur))
+    for ev_list in (
+        bundle.scheduled_infra_events,
+        bundle.scheduled_workflow_updates,
+        bundle.scheduled_workflow_deletions,
+    ):
+        for ev in ev_list:
+            candidates.append(max(0.0, float(ev.raw_offset_sec)))
+    return max(candidates, default=0.0)
 
 
 def planned_replay_seconds(bundle: ScenarioBundle, speedup: float, max_run_seconds: float | None) -> float:
@@ -57,6 +66,19 @@ def planned_replay_seconds(bundle: ScenarioBundle, speedup: float, max_run_secon
     return planned
 
 
+def planned_multikueue_replay_seconds(
+    bundles: Sequence[ScenarioBundle],
+    speedup: float,
+    max_run_seconds: float | None,
+) -> float:
+    """Planned wall-clock length of a MultiKueue replay across management and worker bundles."""
+    raw_span = max((planned_active_raw_span_sec(b) for b in bundles), default=0.0)
+    planned = raw_span / speedup
+    if max_run_seconds is not None and max_run_seconds > 0:
+        planned = min(planned, max_run_seconds) if planned > 0 else max_run_seconds
+    return planned
+
+
 def scrape_interval_explicitly_set(argv: Sequence[str], environ: Mapping[str, str]) -> bool:
     """True when the caller chose a scrape interval through the CLI flag or the environment."""
     if str(environ.get(SCRAPE_INTERVAL_ENV) or "").strip():
@@ -64,8 +86,14 @@ def scrape_interval_explicitly_set(argv: Sequence[str], environ: Mapping[str, st
     return any(a == SCRAPE_INTERVAL_FLAG or a.startswith(f"{SCRAPE_INTERVAL_FLAG}=") for a in argv)
 
 
+def normalize_scrape_interval(raw: str | None, fallback: str = DEFAULT_SCRAPE_INTERVAL) -> str:
+    """Return a stripped non-empty scrape interval string, falling back when blank/whitespace."""
+    cleaned = str(raw or "").strip()
+    return cleaned or fallback
+
+
 def default_scrape_interval(planned_replay_sec: float, chamber_default: str) -> str:
     """Scrape interval used when the caller did not choose one."""
     if 0.0 < planned_replay_sec <= SHORT_RUN_MAX_PLANNED_SEC:
         return SHORT_RUN_SCRAPE_INTERVAL
-    return chamber_default
+    return normalize_scrape_interval(chamber_default)

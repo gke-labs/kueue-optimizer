@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -31,6 +32,30 @@ from chamber.constants import (
     PKI_REQUIRED_KEYS,
     PKI_SECRET_NAME,
 )
+
+PKI_PRIVATE_KEYS: frozenset[str] = frozenset(
+    {"ca.key", "admin.key", "kubeconfig", "external-kubeconfig", "token.csv"}
+)
+
+
+def _write_file_mode(path: Path, data: bytes, mode: int) -> None:
+    """Write bytes to path with strict POSIX permissions (avoiding any transient world-readable window)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    os.chmod(path, mode)
+
+
+def _pki_file_mode(key: str) -> int:
+    return 0o600 if key in PKI_PRIVATE_KEYS else 0o644
 
 
 def fetch_pki_from_cluster(chamber_namespace: str, target_pki_dir: Path) -> bool:
@@ -68,16 +93,15 @@ def fetch_pki_from_cluster(chamber_namespace: str, target_pki_dir: Path) -> bool
             return False
 
         target_pki_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(target_pki_dir, 0o700)
         for key in (*PKI_REQUIRED_KEYS, "token.csv"):
             if key in data:
                 raw_bytes = base64.b64decode(data[key])
                 file_path = target_pki_dir / key
-                file_path.write_bytes(raw_bytes)
-                file_path.chmod(0o644)
+                _write_file_mode(file_path, raw_bytes, _pki_file_mode(key))
         token_path = target_pki_dir / "token.csv"
         if not token_path.exists():
-            token_path.write_text(METRICS_TOKEN_CSV, encoding="utf-8")
-            token_path.chmod(0o644)
+            _write_file_mode(token_path, METRICS_TOKEN_CSV.encode("utf-8"), 0o600)
         return True
     except Exception:
         return False
@@ -86,6 +110,7 @@ def fetch_pki_from_cluster(chamber_namespace: str, target_pki_dir: Path) -> bool
 def generate_adhoc_pki(chamber_namespace: str, target_pki_dir: Path) -> None:
     """Generate ad-hoc CA & admin keypair, certificates, kubeconfigs, and token.csv via openssl."""
     target_pki_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(target_pki_dir, 0o700)
     apiserver_svc = "kwok-kube-apiserver"
     controller_svc = "kwok-controller"
     kueue_svc = "kwok-kueue"
@@ -284,30 +309,43 @@ IP.2 = 10.0.0.1
             f"    client-key-data: {key_b64}\n"
         )
 
-    (target_pki_dir / "kubeconfig").write_text(
-        _build_kc(f"https://{apiserver_svc}:6443"),
-        encoding="utf-8",
+    _write_file_mode(
+        target_pki_dir / "kubeconfig",
+        _build_kc(f"https://{apiserver_svc}:6443").encode("utf-8"),
+        0o600,
     )
-    (target_pki_dir / "external-kubeconfig").write_text(
-        _build_kc(f"https://{apiserver_svc}.{chamber_namespace}.svc:6443"),
-        encoding="utf-8",
+    _write_file_mode(
+        target_pki_dir / "external-kubeconfig",
+        _build_kc(f"https://{apiserver_svc}.{chamber_namespace}.svc:6443").encode("utf-8"),
+        0o600,
     )
-    (target_pki_dir / "token.csv").write_text(METRICS_TOKEN_CSV, encoding="utf-8")
+    _write_file_mode(
+        target_pki_dir / "token.csv",
+        METRICS_TOKEN_CSV.encode("utf-8"),
+        0o600,
+    )
 
     for fname in (*PKI_REQUIRED_KEYS, "token.csv"):
-        (target_pki_dir / fname).chmod(0o644)
+        os.chmod(target_pki_dir / fname, _pki_file_mode(fname))
 
 
 def ensure_pki_dir(
     chamber_namespace: str,
     target_pki_dir: Path,
     prefer_cluster: bool = True,
+    *,
+    allow_adhoc_fallback: bool = True,
 ) -> tuple[Path, str]:
     """Ensure PKI files exist in target_pki_dir by picking from cluster or generating ad-hoc."""
     if all((target_pki_dir / k).exists() for k in PKI_REQUIRED_KEYS):
         return target_pki_dir, "cached"
     if prefer_cluster and fetch_pki_from_cluster(chamber_namespace, target_pki_dir):
         return target_pki_dir, "cluster"
+    if not allow_adhoc_fallback:
+        raise RuntimeError(
+            f"Could not read Secret/{PKI_SECRET_NAME} from chamber namespace '{chamber_namespace}'; "
+            "refusing to substitute untrusted ad-hoc PKI for an already-running chamber."
+        )
     generate_adhoc_pki(chamber_namespace, target_pki_dir)
     return target_pki_dir, "adhoc"
 

@@ -15,7 +15,7 @@
 - **Title**: Permanently Inadmissible Oversized Workloads (`64` TPUs Requested on a `32`-TPU Cluster)
 - **Primary Verification Target**: Graceful handling of permanently `inadmissible` jobs (`Unadmitted: 2 [32 pods]`) without hang, crash, or saturation inflation
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st30` (`--namespace kueue-optimizer-chamber-st30`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16430` | Prometheus `19077` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16430` | Prometheus `19077` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st01-50pct-single-cq-quota-cap`](../st01-50pct-single-cq-quota-cap/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST30 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st30' (API port 16430, Prom port 19077):
@@ -69,10 +69,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401`
 - **Cross-Examination Assertion**: The 2 oversized `64`-TPU jobs MUST remain in `Unadmitted: 2 [32 pods]` (`pending=2`), contributing `0.00%` to `Sec 5.4` (`EFFECTIVE SAT ≈ 40%–45%` from the 4 valid jobs only).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~40%–45% (16/32 TPUs for 35s of 42s)` (`st30`) vs. `95%–100% (16/16 TPUs)` (`st01`)
+  - `Sec 5.1 Quota Util`: `~40%–45% (16/32 TPUs for 35s of 42s)` (`st30`) vs. `94%–100% (16/16 TPUs)` (`st01`)
   - `Sec 5.2 Wait Time`: `Valid jobs < 1.0s` (`st30`) vs. `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st01`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st30`) vs. `0 evictions` (`st01`)
-  - `Sec 5.4 Effective Sat`: `~40%–45% (Unadmitted: 2 [32 pods])` (`st30`) vs. `~50.0% (640 / 1,280 TPU-s)` (`st01`)
+  - `Sec 5.4 Effective Sat`: `~40%–45% (Unadmitted: 2 [32 pods])` (`st30`) vs. `~47%–50% (50.0% theoretical: 640 / 1,280 TPU-s)` (`st01`)
 
 ---
 

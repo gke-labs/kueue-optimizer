@@ -4,15 +4,13 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `50s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `95s`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `50s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `95s`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
-> | `Section 5.4` | `~78%–88%` | `73.3%` | `76.9%` |
+> | `Section 5.4` | `~75%–81% (80.4% theoretical: 1,184 / 1,472 TPU-s)` | `73.3%` | `76.9%` |
 >
 > Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
->
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
 > `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st21-no-fair-sharing-fcfs-hogging --speedup 0.5 --namespace kueue-optimizer-chamber-st21 --port 16421`

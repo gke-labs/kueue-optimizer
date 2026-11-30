@@ -112,7 +112,7 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `JobSet` 
 
 ### 4.2 Initial Pod Remaining Lifetimes & Request Profiles
 
-- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **4** pods — `min=24s`, `P50=24s`, `AVG=24s`, `P90=24s`, `P99=24s`, `max=24s`
+- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **4** pods — `min=32s`, `P50=32s`, `AVG=32s`, `P90=32s`, `P99=32s`, `max=32s`
 - **Pods per Occupied Node (`4` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |

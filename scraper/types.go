@@ -17,10 +17,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -69,19 +67,22 @@ const (
 
 // Config holds runtime configuration for the Kubernetes and Kueue load test scraper.
 type Config struct {
-	Kubeconfig         string
-	ClusterName        string
-	Interval           time.Duration
-	Duration           time.Duration
-	HashNames          bool
-	PauseImage         string
-	ExtraHashLabels    []string
-	HashSalt           []byte
-	InfraFile          string
-	WorkflowsFile      string
-	ExecutionTimeFile  string
-	KueueNamespace     string
-	KueueConfigMapName string
+	Kubeconfig          string
+	ClusterName         string
+	Interval            time.Duration
+	Duration            time.Duration
+	HashNames           bool
+	PauseImage          string
+	ExtraHashLabels     []string
+	HashSalt            []byte
+	UsingSharedHashSalt bool
+	InfraFile           string
+	WorkflowsFile       string
+	ExecutionTimeFile   string
+	KueueNamespace      string
+	KueueConfigMapName  string
+	DisableKueueConfig  bool
+	ReadyFile           string
 }
 
 // InfraEvent represents a single event stored in infra.json.
@@ -96,12 +97,11 @@ type InfraEvent struct {
 // ScrapedPodPayload contains strictly the allowed fields for scheduled and running pods:
 // placement, resource request, scheduling time, first notice time, deletion time, and
 // optional sanitized Kueue workload/owner/MultiKueue linkage metadata for startup pod-to-quota sync
-// (plus apiVersion, kind, name, namespace, and optional clusterName to identify the pod object).
+// (plus apiVersion, kind, name, and namespace to identify the pod object; clusterName lives on the event envelope).
 // No container information, args, commands, secrets, volumes, annotations, or labels are stored.
 type ScrapedPodPayload struct {
 	APIVersion       string              `json:"apiVersion"`
 	Kind             string              `json:"kind"`
-	ClusterName      string              `json:"clusterName,omitempty"`
 	Name             string              `json:"name"`
 	Namespace        string              `json:"namespace"`
 	Placement        string              `json:"placement"`
@@ -148,7 +148,6 @@ const (
 // WorkflowPayload holds the recorded workflow object along with its creation time, LocalQueue name,
 // and optional MultiKueue / cross-cluster linkage and Deployment lifecycle metadata.
 type WorkflowPayload struct {
-	ClusterName           string      `json:"clusterName,omitempty"`
 	ObjectKind            string      `json:"objectKind"`
 	Name                  string      `json:"name"`
 	Namespace             string      `json:"namespace"`
@@ -200,10 +199,9 @@ const (
 )
 
 // ExecutionTimePayload holds the Kueue Workload admission, partial execution, or full execution details,
-// including optional cluster identity and MultiKueue scheduling/correlation metadata.
+// including optional MultiKueue scheduling/correlation metadata (clusterName lives on the event envelope).
 type ExecutionTimePayload struct {
 	ExecutionType             string                          `json:"executionType,omitempty"`
-	ClusterName               string                          `json:"clusterName,omitempty"`
 	WorkloadName              string                          `json:"workloadName"`
 	WorkloadUID               string                          `json:"workloadUID,omitempty"`
 	Namespace                 string                          `json:"namespace"`
@@ -268,20 +266,27 @@ func NewJSONEventLog(path string) (*JSONEventLog, error) {
 	}, nil
 }
 
-// Append marshals event as a single-line compact JSON object and appends it as one line to the file.
+// Append marshals event as a single-line compact JSON object outside the mutex and appends it as one line to the file.
 func (l *JSONEventLog) Append(event any) error {
+	raw, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("marshal event for %s: %w", l.path, err)
+	}
+	return l.AppendRaw(raw)
+}
+
+// AppendRaw writes a pre-marshaled compact JSON line (appending a trailing newline if absent) to the file.
+func (l *JSONEventLog) AppendRaw(raw []byte) error {
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+		raw = append(raw, '\n')
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if l.file == nil {
 		return fmt.Errorf("event log %s is closed", l.path)
 	}
-
-	raw, err := json.Marshal(event)
-	if err != nil {
-		return fmt.Errorf("marshal event for %s: %w", l.path, err)
-	}
-	raw = append(raw, '\n')
 	if _, err := l.file.Write(raw); err != nil {
 		return fmt.Errorf("append event to %s: %w", l.path, err)
 	}
@@ -317,81 +322,4 @@ func (l *JSONEventLog) Close() error {
 	err := l.file.Close()
 	l.file = nil
 	return err
-}
-
-// PrintStartupBanner prints the exact scraping configuration, omitted fields,
-// and SHA-256 name hashing behavior at startup.
-func PrintStartupBanner(w io.Writer, cfg Config) {
-	var b strings.Builder
-	b.WriteString("================================================================================\n")
-	b.WriteString("Kubernetes & Kueue Load Test Cluster Scraper\n")
-	b.WriteString("================================================================================\n")
-	if cfg.ClusterName != "" {
-		b.WriteString(fmt.Sprintf("Cluster Name             : %s\n", cfg.ClusterName))
-	}
-	b.WriteString(fmt.Sprintf("Periodic Scrape Interval : %s\n", cfg.Interval))
-	if cfg.Duration > 0 {
-		b.WriteString(fmt.Sprintf("Run Duration Limit       : %s\n", cfg.Duration))
-	} else {
-		b.WriteString("Run Duration Limit       : until interrupted (SIGINT/SIGTERM)\n")
-	}
-	b.WriteString(fmt.Sprintf("Pause Container Image    : %s\n", cfg.PauseImage))
-	if len(cfg.ExtraHashLabels) > 0 {
-		b.WriteString(fmt.Sprintf("Extra Hashed Labels      : %s\n", strings.Join(cfg.ExtraHashLabels, ", ")))
-	}
-	b.WriteString("\n")
-	b.WriteString("Output JSON Event Logs:\n")
-	b.WriteString(fmt.Sprintf("  1. %-22s : Nodes, Namespaces, RuntimeClasses, PriorityClasses, Kueue Configuration, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters (name/metadata only), and Scheduled/Running Pods\n", cfg.InfraFile))
-	b.WriteString(fmt.Sprintf("  2. %-22s : Jobs, JobSets, LeaderWorkerSets, Kueue-managed Deployments, RayJobs, RayClusters, and standalone Kueue-managed Pods\n", cfg.WorkflowsFile))
-	b.WriteString(fmt.Sprintf("  3. %-22s : Kueue Workload admission, partial execution (preempted), and full execution (completed without preemption)\n", cfg.ExecutionTimeFile))
-	b.WriteString("\n")
-	b.WriteString("Objects Being Scraped:\n")
-	b.WriteString("  - Nodes (v1/Node)                                        : Sanitized scheduling-relevant spec & status (periodic & watch)\n")
-	b.WriteString("  - Namespaces (v1/Namespace)                              : Sanitized object information without status (periodic)\n")
-	b.WriteString("  - RuntimeClasses (node.k8s.io/v1)                        : Sanitized object information without status (periodic)\n")
-	b.WriteString("  - PriorityClasses (scheduling.k8s.io/v1)                 : Sanitized object information without description/status (periodic)\n")
-	b.WriteString("  - Kueue Configuration (config.kueue.x-k8s.io/v1beta2)    : Scheduling policy only (including MultiKueue dispatcher/origin/timeouts)\n")
-	b.WriteString("  - ClusterQueues (kueue.x-k8s.io/v1beta2)                 : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - Cohorts (kueue.x-k8s.io/v1beta2)                       : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - LocalQueues (kueue.x-k8s.io/v1beta2)                   : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - ResourceFlavors (kueue.x-k8s.io/v1beta2)               : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - Topologies (kueue.x-k8s.io/v1beta2)                    : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - WorkloadPriorityClasses (kueue.x-k8s.io/v1beta2)       : Sanitized object information without status (periodic & watch)\n")
-	b.WriteString("  - AdmissionChecks (kueue.x-k8s.io/v1beta2)               : Sanitized scheduling check spec without Secret/ConfigMap parameter refs or status (periodic & watch)\n")
-	b.WriteString("  - MultiKueueConfigs (kueue.x-k8s.io/v1beta2)             : Worker cluster list without status (periodic & watch)\n")
-	b.WriteString("  - MultiKueueClusters (kueue.x-k8s.io/v1beta2)            : Worker cluster name & sanitized metadata only (clusterSource & status stripped; Secrets/ClusterProfiles NEVER read)\n")
-	b.WriteString("  - Scheduled & Running Pods (v1/Pod)                      : Placement (nodeName), resource request, scheduling time, first notice time, and deletion time via watch\n")
-	b.WriteString("  - Workflow Creations/Updates (via watch)                 : Jobs, JobSets, LeaderWorkerSets, Kueue-managed Deployments, RayJobs, RayClusters, and standalone Kueue-managed Pods (recording creation time, LocalQueue name, and MultiKueue linkage)\n")
-	b.WriteString("  - Kueue Workloads (kueue.x-k8s.io/v1beta2, watch)        : Admission timestamp, partial execution, full execution, and MultiKueue cluster assignment/nomination/origin linkage\n")
-	b.WriteString("\n")
-	b.WriteString("Information Omitted / Sanitized:\n")
-	b.WriteString("  - Nodes (in infra.json):\n")
-	b.WriteString("      * Retained spec/status: spec.{taints, unschedulable} and status.{capacity, allocatable, conditions, phase}\n")
-	b.WriteString("      * Omitted: status.{images, addresses, nodeInfo, volumesInUse, volumesAttached, daemonEndpoints, config, runtimeHandlers, features}, spec.{providerID, podCIDR, podCIDRs, configSource}, metadata.managedFields, cloud/cluster-identifying labels, and disallowed/sensitive annotations (sensitive/--extra-hash-labels label values hashed when --hash-names is enabled)\n")
-	b.WriteString("  - Queues, Topologies, MultiKueue CRs & Configuration (in infra.json):\n")
-	b.WriteString("      * Omitted: all .status subresources, WorkloadPriorityClass/PriorityClass descriptions, metadata.managedFields, cloud/cluster-identifying labels, and disallowed/sensitive annotations\n")
-	b.WriteString("      * MultiKueueCluster credentials/connections: spec.clusterSource (kubeConfig location/type & clusterProfileRef) and .status are ALWAYS stripped; Secrets, ClusterProfiles, tokens, and connection ConfigMaps are NEVER read, watched, or stored\n")
-	b.WriteString("      * Kueue Configuration: multiKueue.clusterProfile (credentialsProviders, accessProviders, execConfig), TLS, webhook, metrics, leaderElection, and clientConnection settings are ALWAYS stripped\n")
-	b.WriteString("  - Scheduled & Running Pods (in infra.json):\n")
-	b.WriteString("      * Omitted: ALL fields except placement, resource request, scheduling time, first notice time, deletion time, and sanitized Kueue/MultiKueue linkage\n")
-	b.WriteString("      * Specifically omitted: container specs/statuses, images, execution arguments, commands, secrets, volumes, annotations, and labels\n")
-	b.WriteString("  - Workflow Objects (Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, standalone Kueue Pods in workflows.json):\n")
-	b.WriteString(fmt.Sprintf("      * Command line / container image : Replaced with pause container (%s) and command cleared\n", cfg.PauseImage))
-	b.WriteString("      * Command line arguments         : Omitted (args, Ray entrypoint/runtimeEnvYAML/rayStartParams cleared)\n")
-	b.WriteString("      * Probes & lifecycle hooks       : Omitted (livenessProbe, readinessProbe, startupProbe, lifecycle)\n")
-	b.WriteString("      * Pod identity & network names   : Omitted (serviceAccountName, serviceAccount, hostname, hostnameOverride, subdomain, hostAliases, dnsConfig, JobSet network.subdomain)\n")
-	b.WriteString("      * Volumes                        : Omitted (volumes, volumeMounts, volumeDevices, volumeClaimTemplates, volumeClaimPolicies)\n")
-	b.WriteString("      * Secrets                        : Omitted (imagePullSecrets, secret volumes/env)\n")
-	b.WriteString("      * Environment variables          : Omitted (env, envFrom)\n")
-	b.WriteString("      * Annotations                    : Omitted unless domain is kubernetes.io, k8s.io, x-k8s.io, or kueue-optimizer.gke.io (or their subdomains, excluding sensitive keys like kubectl.kubernetes.io/last-applied-configuration and raw kueue.x-k8s.io/multikueue-origin-uid)\n")
-	b.WriteString("      * Labels                         : Values hashed with per-run HMAC-SHA256 when --hash-names is enabled if key matches sensitive user label list (owner, team, customer, ...), workload-name labels, or --extra-hash-labels (across metadata, selectors, and pod/node affinities)\n")
-	b.WriteString("      * Status & managedFields         : Omitted (stored as submitted to the cluster)\n")
-	b.WriteString("\n")
-	b.WriteString("SHA-256 Name Replacement & Label Hashing (per-run HMAC-SHA256):\n")
-	b.WriteString(fmt.Sprintf("  - Enabled                            : %t\n", cfg.HashNames))
-	b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters\n")
-	b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, Nodes, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
-	b.WriteString("  - Hashed label values (when enabled) : Sensitive organizational labels (owner, team, customer, ...), workload-referencing labels, and --extra-hash-labels\n")
-	b.WriteString("================================================================================\n")
-	_, _ = io.WriteString(w, b.String())
 }

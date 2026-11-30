@@ -66,6 +66,9 @@ JOB_BACKOFF_LIMIT = 4
 MANAGER_CQ_CPU_QUOTA = 512
 MANAGER_CQ_MEM_GI_QUOTA = 2048
 
+# 10-day placeholder matching `runner.loader.DEFAULT_INFINITE_POD_DURATION_SEC` for infinite t0 workloads.
+INFINITE_DURATION_SEC = 864000.0
+
 RACK_LEVEL = "cloud.google.com/gke-tpu-partition-2x2x4-id"  # One 4-node rack: the level TAS scenarios pack against.
 TOPOLOGY_LEVELS = [
     "cloud.google.com/gce-topology-block",
@@ -86,10 +89,22 @@ KWOK_FAKE_TOLERATION = {
 
 
 def fmt_ts(offset_sec: float) -> str:
-    dt = BASE_TIME + timedelta(seconds=max(0.0, float(offset_sec)))
+    return fmt_ts_offset(max(0.0, float(offset_sec)))
+
+
+def fmt_ts_offset(offset_sec: float) -> str:
+    """Format `BASE_TIME + offset_sec` as RFC3339 UTC, allowing negative offsets for pre-t0 timestamps."""
+    dt = BASE_TIME + timedelta(seconds=float(offset_sec))
     if dt.microsecond:
         return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _fmt_dur_str(duration_sec: float) -> str:
+    val = float(duration_sec)
+    if val.is_integer():
+        return str(int(val))
+    return f"{val:g}"
 
 
 def det_uid(seed_str: str) -> str:
@@ -246,16 +261,19 @@ def make_node(
         ACCEL_NODE_LABEL: accel_label,
     }
     if with_topology:
+        block_id = node // 64
+        cluster_id = node // 16
         local_idx = node % 16
         rack_id = local_idx // 4
+        c_tag = f"{short_w}-c{cluster_id:02d}"
         labels.update(
             {
-                "cloud.google.com/gce-topology-block": f"{short_w}-blk-00",
-                "cloud.google.com/gke-tpu-partition-4x4x4-id": f"{short_w}-c00",
-                "cloud.google.com/gke-tpu-partition-2x4x4-id": f"{short_w}-c00-p244-{rack_id // 2}",
-                RACK_LEVEL: f"{short_w}-c00-p224-{rack_id}",
-                "cloud.google.com/gke-tpu-partition-2x2x2-id": f"{short_w}-c00-p222-{local_idx // 2}",
-                "cloud.google.com/gke-tpu-partition-2x2x1-id": f"{short_w}-c00-p221-{node:02d}",
+                "cloud.google.com/gce-topology-block": f"{short_w}-blk-{block_id:02d}",
+                "cloud.google.com/gke-tpu-partition-4x4x4-id": c_tag,
+                "cloud.google.com/gke-tpu-partition-2x4x4-id": f"{c_tag}-p244-{rack_id // 2}",
+                RACK_LEVEL: f"{c_tag}-p224-{rack_id}",
+                "cloud.google.com/gke-tpu-partition-2x2x2-id": f"{c_tag}-p222-{local_idx // 2}",
+                "cloud.google.com/gke-tpu-partition-2x2x1-id": f"{c_tag}-p221-{node:02d}",
             }
         )
     capacity = {
@@ -594,27 +612,46 @@ def add_standard_manager_infra(
     )
 
 
-def add_node_failure(worker: ClusterEvents, node: int, *, offset_sec: float, taint_key: str, taint_effect: str) -> None:
-    """Replay an `Update` at `offset_sec` that marks a worker node NotReady, unschedulable, and tainted.
+def add_node_failure(
+    worker: ClusterEvents,
+    node: int,
+    *,
+    offset_sec: float,
+    taint_key: str,
+    taint_effect: str,
+    mark_not_ready: bool = True,
+) -> None:
+    """Replay an `Update` at `offset_sec` that marks a worker node unschedulable, appends a taint,
+    and optionally marks it `Ready=False` (`mark_not_ready=True`).
 
-    The failed Node is derived from the healthy Node already in the worker's infra, so it keeps its exact labels
-    (topology, accelerator) and capacity.
+    Set `mark_not_ready=False` to inject a taint-only `NoExecute` failure (`Ready=True` without the
+    `node-failed` annotation) so replay exercises `TaintManagerEviction` rather than `NodeFailure`.
+    The updated Node is derived from the most recent Node event in the worker's infra, preserving
+    its exact labels, capacity, and any pre-existing taints.
     """
     name = worker.node_name(node)
-    healthy = next(
+    prior = next(
         (
             ev["payload"]
-            for ev in worker.infra
+            for ev in reversed(worker.infra)
             if ev["payload"].get("kind") == "Node" and ev["payload"]["metadata"]["name"] == name
         ),
         None,
     )
-    if healthy is None:
+    if prior is None:
         raise ValueError(f"{worker.name}: cannot fail node '{name}' before the worker's infra defines it")
-    failed = copy.deepcopy(healthy)
-    failed["metadata"]["annotations"]["kueue-optimizer.gke.io/node-failed"] = "true"
-    failed["spec"] = {"unschedulable": True, "taints": [{"key": taint_key, "effect": taint_effect}]}
-    failed["status"]["conditions"] = [_ready_condition(False)]
+    failed = copy.deepcopy(prior)
+    spec = dict(failed.get("spec") or {})
+    spec["unschedulable"] = True
+    taints = [dict(t) for t in (spec.get("taints") or [])]
+    new_taint = {"key": taint_key, "effect": taint_effect}
+    if new_taint not in taints:
+        taints.append(new_taint)
+    spec["taints"] = taints
+    failed["spec"] = spec
+    if mark_not_ready:
+        failed["metadata"]["annotations"]["kueue-optimizer.gke.io/node-failed"] = "true"
+        failed["status"]["conditions"] = [_ready_condition(False)]
     worker.add_infra(failed, offset_sec=offset_sec, event_type="Update")
 
 
@@ -645,14 +682,15 @@ def _owner_kind(object_kind: str) -> _OwnerKind:
 def _workload_name(object_kind: str, name: str) -> str:
     """Name of the Kueue `Workload` that Kueue derives for an owner object (`<kind>-<owner>-<5-hex hash>`)."""
     wl_hash = hashlib.sha256(f"{DEFAULT_NS}/{name}".encode("utf-8")).hexdigest()[:5]
-    return f"{_owner_kind(object_kind).workload_prefix}-{name[:40]}-{wl_hash}"
+    base = f"{_owner_kind(object_kind).workload_prefix}-{name}"[:57].rstrip("-")
+    return f"{base}-{wl_hash}"
 
 
 def _workflow_object(
     *,
     name: str,
     ts_create: str,
-    duration_sec: float,
+    duration_sec: float | None,
     lq: str,
     prio: str,
     object_kind: str,
@@ -664,6 +702,7 @@ def _workflow_object(
     tas_preferred_level: str | None = None,
     never_ready: bool = False,
     true_duration_sec: float | None = None,
+    is_infinite: bool = False,
 ) -> JsonObj:
     """Build the `JobSet` / `Job` / `Pod` owner object replayed for one workflow."""
     kind = _owner_kind(object_kind)
@@ -674,9 +713,14 @@ def _workflow_object(
     top_anns: dict[str, str] = {}
     pod_anns: dict[str, str] = {}
     if not never_ready:
-        dur_str = str(int(round(duration_sec)))
+        if duration_sec is None:
+            raise ValueError(f"workflow '{name}' requires duration_sec when never_ready=False")
+        dur_str = _fmt_dur_str(duration_sec)
         top_anns["kueue-optimizer.gke.io/pod-execution-time-seconds"] = dur_str
         pod_anns["kueue-optimizer.gke.io/pod-execution-time-seconds"] = dur_str
+    if is_infinite:
+        top_anns["kueue-optimizer.gke.io/infinite-duration"] = "true"
+        pod_anns["kueue-optimizer.gke.io/infinite-duration"] = "true"
     if tas_required_level:
         pod_anns["kueue.x-k8s.io/podset-required-topology"] = tas_required_level
     if tas_preferred_level:
@@ -685,7 +729,7 @@ def _workflow_object(
         top_anns["kueue-optimizer.gke.io/pod-never-ready"] = "true"
         pod_anns["kueue-optimizer.gke.io/pod-never-ready"] = "true"
     if true_duration_sec is not None:
-        top_anns["kueue-optimizer.gke.io/true-execution-time-seconds"] = str(true_duration_sec)
+        top_anns["kueue-optimizer.gke.io/true-execution-time-seconds"] = _fmt_dur_str(true_duration_sec)
 
     metadata: JsonObj = {
         "name": name,
@@ -733,7 +777,7 @@ def _workflow_object(
                     "name": "w",
                     "replicas": 1,
                     "template": {
-                        "metadata": {"annotations": dict(pod_anns)},
+                        "metadata": {},
                         "spec": {
                             "parallelism": num_pods,
                             "completions": num_pods,
@@ -749,12 +793,19 @@ def _workflow_object(
     return {"apiVersion": kind.api_version, "kind": object_kind, "metadata": metadata, "spec": spec}
 
 
-def _add_workflow(cluster: ClusterEvents, obj: JsonObj, *, state: str, lq: str) -> None:
+def _add_workflow(
+    cluster: ClusterEvents,
+    obj: JsonObj,
+    *,
+    state: str,
+    lq: str,
+    event_ts: str | None = None,
+) -> None:
     """Append the `workflows.json` `New` event that submits an owner object to `cluster`."""
     ts_create = obj["metadata"]["creationTimestamp"]
     cluster.workflows.append(
         {
-            "timestamp": ts_create,
+            "timestamp": event_ts if event_ts is not None else ts_create,
             "eventType": "New",
             "clusterName": cluster.name,
             "workloadState": state,
@@ -801,7 +852,7 @@ def _completion_fields(end_ts: str, duration_sec: float) -> JsonObj:
     return {
         "endTime": end_ts,
         "executionDurationSeconds": float(duration_sec),
-        "executionDuration": f"{int(round(duration_sec))}s",
+        "executionDuration": f"{_fmt_dur_str(duration_sec)}s",
     }
 
 
@@ -810,7 +861,7 @@ def add_scheduled_workflow(
     *,
     name: str,
     arrival_sec: float,
-    duration_sec: float,
+    duration_sec: float | None = None,
     prio: str,
     lq: str = DEFAULT_LQ,
     cq: str = DEFAULT_CQ,
@@ -821,12 +872,16 @@ def add_scheduled_workflow(
     accel_label: str = DEFAULT_ACCEL_LABEL,
     never_ready: bool = False,
     true_duration_sec: float | None = None,
+    partial_timeout_sec: float | None = None,
 ) -> None:
     """Submit a suspended workflow to `cluster` at `arrival_sec`, running for `duration_sec` once admitted.
 
     Workflows submitted to the management cluster are `managedBy` MultiKueue; worker-local ones are not. A
-    `never_ready` workflow never completes, so it carries no duration annotation and no `FullExecution` record.
+    `never_ready` workflow carries `pod-never-ready: "true"` and emits a `PartialExecution` (`PodsReadyTimeout`)
+    record in `execution-time.json` so loader duration lookup resolves cleanly without missing-duration warnings.
     """
+    if not never_ready and duration_sec is None:
+        raise ValueError(f"workflow '{name}' requires duration_sec when never_ready=False")
     ts_create = fmt_ts(arrival_sec)
     obj = _workflow_object(
         name=name,
@@ -846,7 +901,29 @@ def add_scheduled_workflow(
     )
     _add_workflow(cluster, obj, state="NotAdmitted", lq=lq)
     if never_ready:
+        partial_dur = float(
+            partial_timeout_sec
+            if partial_timeout_sec is not None
+            else (duration_sec if duration_sec is not None else (true_duration_sec or 10.0))
+        )
+        ts_end = fmt_ts(arrival_sec + partial_dur)
+        pl: JsonObj = {
+            "executionType": "Partial",
+            "clusterName": cluster.name,
+            **_owner_fields(object_kind, name, lq, cq),
+            "creationTime": ts_create,
+            "admittedTime": ts_create,
+            **_completion_fields(ts_end, partial_dur),
+            "preempted": False,
+            "interruptionReason": "PodsReadyTimeout",
+            "reason": "PodsReadyTimeout",
+            "priorityClassName": prio,
+        }
+        if true_duration_sec is not None:
+            pl["trueDurationSeconds"] = float(true_duration_sec)
+        _add_exec_record(cluster, ts_end, "PartialExecution", pl)
         return
+    assert duration_sec is not None
     ts_end = fmt_ts(arrival_sec + duration_sec)
     _add_exec_record(
         cluster,
@@ -921,6 +998,7 @@ def add_t0_multikueue_workload(
     object_kind: str = "JobSet",
     tas_required_level: str | None = None,
     is_infinite: bool = False,
+    admitted_before_t0_sec: float = 0.0,
 ) -> None:
     """Emit consistent t0 MultiKueue Workload events across management and the assigned worker.
 
@@ -932,31 +1010,34 @@ def add_t0_multikueue_workload(
         raise ValueError(f"t0 workload '{name}' must occupy at least one node on {worker.name}")
     if object_kind == "Pod" and len(nodes) != 1:
         raise ValueError(f"t0 standalone Pod workload '{name}' must occupy exactly one node, got {nodes}")
-    t_start = fmt_ts(0.0)
+    t_event = fmt_ts(0.0)
+    t_admitted = fmt_ts_offset(-max(0.0, float(admitted_before_t0_sec)))
+    eff_duration_sec = INFINITE_DURATION_SEC if is_infinite else remaining_sec
     finish_sec = None if is_infinite else remaining_sec
     wl_name = _workload_name(object_kind, name)
     owner_kwargs: dict[str, Any] = {
         "name": name,
-        "ts_create": t_start,
-        "duration_sec": remaining_sec,
+        "ts_create": t_admitted,
+        "duration_sec": eff_duration_sec,
         "lq": lq,
         "prio": prio,
         "object_kind": object_kind,
         "num_pods": len(nodes),
         "tas_required_level": tas_required_level,
         "accel_label": DEFAULT_ACCEL_LABEL,
+        "is_infinite": is_infinite,
     }
 
     # Management side: the MultiKueue-managed owner object, already admitted and assigned to the worker.
     m_obj = _workflow_object(**owner_kwargs, managed_by_multikueue=True, suspend=(object_kind == "Pod"))
-    _add_workflow(management, m_obj, state="Admitted", lq=lq)
+    _add_workflow(management, m_obj, state="Admitted", lq=lq, event_ts=t_event)
     m_adm: JsonObj = {
         "clusterName": management.name,
         **_owner_fields(object_kind, name, lq, cq),
         "assignedClusterName": worker.name,
         "multiKueueOrigin": DEFAULT_ORIGIN,
-        "creationTime": t_start,
-        "admittedTime": t_start,
+        "creationTime": t_admitted,
+        "admittedTime": t_admitted,
         "preempted": False,
         "reason": "Admitted",
         "message": f"Already running on {worker.name} at t0",
@@ -970,16 +1051,27 @@ def add_t0_multikueue_workload(
     w_obj["metadata"]["labels"]["kueue.x-k8s.io/multikueue-origin"] = DEFAULT_ORIGIN
     w_obj["metadata"]["labels"]["kueue.x-k8s.io/prebuilt-workload-name"] = wl_name
     w_obj["metadata"]["annotations"]["kueue.x-k8s.io/prebuilt-workload-name"] = wl_name
-    _add_workflow(worker, w_obj, state="Admitted", lq=lq)
+    _add_workflow(worker, w_obj, state="Admitted", lq=lq, event_ts=t_event)
     w_adm = {**m_adm, "clusterName": worker.name, "prebuiltWorkloadName": wl_name}
     del w_adm["assignedClusterName"]
     _add_t0_exec_records(worker, w_adm, finish_sec)
 
-    is_pod = object_kind == "Pod"
+    if object_kind == "Pod":
+        pod_set_name = "main"
+    elif object_kind == "Job":
+        pod_set_name = "main"
+    else:
+        pod_set_name = "w"
     for pod_idx, node in enumerate(nodes):
+        if object_kind == "Pod":
+            pod_name = name
+        elif object_kind == "Job":
+            pod_name = f"{name}-{pod_idx}-pod"
+        else:
+            pod_name = f"{name}-w-0-{pod_idx}-pod"
         _add_t0_pod(
             worker,
-            pod_name=name if is_pod else f"{name}-w-0-{pod_idx}-pod",
+            pod_name=pod_name,
             namespace=DEFAULT_NS,
             node=node,
             finish_sec=finish_sec,
@@ -987,7 +1079,7 @@ def add_t0_multikueue_workload(
                 "workloadName": wl_name,
                 "ownerKind": object_kind,
                 "ownerName": name,
-                "podSetName": "main" if is_pod else "w",
+                "podSetName": pod_set_name,
                 **({"isTAS": True} if tas_required_level else {}),
             },
         )

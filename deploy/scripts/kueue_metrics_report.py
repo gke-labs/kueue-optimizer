@@ -50,6 +50,7 @@ from metrics import (  # noqa: F401
     PodSetSlice,
     PrometheusClient,
     SAT_SYSTEM_NAMESPACES as _SAT_SYSTEM_NAMESPACES,
+    SATURATION_TABLE_HEADERS,
     WorkloadSaturationClassification,
     build_monotonic_counter_points as _build_monotonic_counter_points,
     classify_workload_for_saturation,
@@ -144,6 +145,7 @@ def main() -> int:
     client = PrometheusClient(
         prometheus_url=args.prometheus_url if args.prometheus_url else None,
         namespace=args.namespace,
+        probe_default_ports=not bool(args.namespace.strip()),
     )
 
     try:
@@ -394,15 +396,7 @@ def main() -> int:
     print("")
     if eff_sat_rows:
         print_table(
-            [
-                "RESOURCE",
-                "CLUSTER CAP",
-                "EFFECTIVE SAT",
-                "COMPLETED ONLY",
-                "ACTIVE AT END",
-                "FULL-DUR SAT",
-                "EFFECTIVE / EVAL CAP",
-            ],
+            list(SATURATION_TABLE_HEADERS),
             eff_sat_rows,
         )
     else:

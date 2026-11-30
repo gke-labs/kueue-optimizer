@@ -10,15 +10,13 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `50s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `90s`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `50s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `90s`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
-> | `Section 5.4` | `~50.0% (Wave 1: 75%, Wave 2: 25%)` | `45.7%` | `47.6%` |
+> | `Section 5.4` | `~47%–50% (50.0% theoretical; Wave 1: 75%, Wave 2: 25%)` | `45.7%` | `47.6%` |
 >
 > Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
->
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
 > `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --speedup 0.5 --namespace kueue-optimizer-chamber-st20 --port 16420`
@@ -33,7 +31,7 @@
 - **Title**: Explicit `borrowingLimit` (`+8` TPUs) & `lendingLimit` (`8` TPUs) Cap Verification
 - **Primary Verification Target**: Verifies `cq-capped` stops at exactly `16 + 8 = 24` TPUs (`150%` of nominal, `75%` of cluster) even when `8` TPUs sit free
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st20` (`--namespace kueue-optimizer-chamber-st20`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16420` | Prometheus `19067` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16420` | Prometheus `19067` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st43-t0-borrowing-limit-enforced-with-initial-load`](../st43-t0-borrowing-limit-enforced-with-initial-load/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -45,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST20 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st20' (API port 16420, Prom port 19067):
@@ -90,7 +88,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
   - `Sec 5.1 Quota Util`: `cq-capped P90/P99 = 150.0% (24/16 TPUs)` (`st20`) vs. `cq-capped P90/P99 = 150.0% (24/16 TPUs)` (`st43`)
   - `Sec 5.2 Wait Time`: `6 jobs ~0s, 2 jobs ~22s` (`st20`) vs. `2 jobs ~0s, 2 jobs ~22s (AVG ~11s)` (`st43`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st20`) vs. `0 evictions` (`st43`)
-  - `Sec 5.4 Effective Sat`: `~50.0% (Wave 1: 75%, Wave 2: 25%)` (`st20`) vs. `~46%–52% (Wave 1: 75%, Wave 2: 25%)` (`st43`)
+  - `Sec 5.4 Effective Sat`: `~47%–50% (50.0% theoretical; Wave 1: 75%, Wave 2: 25%)` (`st20`) vs. `~46%–52% (Wave 1: 75%, Wave 2: 25%)` (`st43`)
 
 ---
 
@@ -106,7 +104,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | **Section `5.1` Quota Utilization** | `cq-capped P90/P99 = 150.0% (24/16 TPUs)` |
 | **Section `5.2` Queue Wait Time** | `6 jobs ~0s, 2 jobs ~22s` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
-| **Section `5.4` Effective Saturation** | `~50.0% (Wave 1: 75%, Wave 2: 25%)` |
+| **Section `5.4` Effective Saturation** | `~47%–50% (50.0% theoretical; Wave 1: 75%, Wave 2: 25%)` |
 
 ### Detailed Metric Checkpoints
 

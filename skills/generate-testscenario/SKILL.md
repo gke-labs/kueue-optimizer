@@ -47,7 +47,7 @@ Before writing code, map the user's description onto concrete quantities so expe
    - **Non-Kueue background/system load at `t = 0`**: Emit `Pod` `"New"` events at `t0` without `workloadName`/`ownerName` (with `"apiVersion": "v1"`, `"kind": "Pod"`, `placement` pinned to target node names, and explicit `resourceRequest`) paired with `Pod` `"Deleted"` events at `t0 + remaining_sec`. `deploy/scripts/testrunner.py` automatically places these into namespace `infra-pods` (`kueue.x-k8s.io/exclude=true`), and `deploy/scripts/kueue_metrics_report.py` accounts for them in `Section 5.4` under `Initial Infra Pods`.
 4. **Strict Validation Rules Enforced by `testrunner.py`**:
    - Every event `timestamp` (and optional timestamp fields) must be valid RFC3339 UTC.
-   - All `name` and `namespace` fields must be valid RFC 1123 DNS labels (`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`).
+   - All `namespace` fields (plus `Namespace` object names, chamber namespace prefixes, and MultiKueue worker directory / `MultiKueueCluster` names) must be valid RFC 1123 DNS labels (`validate_dns_label`, `1..63` chars: `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`), while object `name` fields (`payload.name`, `metadata.name`, `payload.localQueueName`, and `placement`) must be valid RFC 1123 DNS subdomains (`validate_dns_subdomain`, `1..253` chars: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`).
    - Only `(apiVersion, kind)` pairs in `SCRAPER-SCHEMA.md` are accepted (`v1/Node`, `v1/Namespace`, `v1/Pod`, `node.k8s.io/v1/RuntimeClass`, `scheduling.k8s.io/v1/PriorityClass`, `config.kueue.x-k8s.io/v1beta2` [or `v1beta1`] `Configuration`, and `kueue.x-k8s.io/v1beta2` `ClusterQueue`/`LocalQueue`/`ResourceFlavor`/`Topology`/`Cohort`/`WorkloadPriorityClass`/`AdmissionCheck`/`MultiKueueConfig`/`MultiKueueCluster` in `infra.json`; `batch/v1/Job`, `jobset.x-k8s.io/v1alpha2/JobSet`, `leaderworkerset.x-k8s.io/v1/LeaderWorkerSet`, `apps/v1/Deployment`, `ray.io/v1/RayJob`, `ray.io/v1/RayCluster`, and `v1/Pod` in `workflows.json`, with `payload.objectKind == payload.object.kind`).
 5. **Workload Arrivals & Durations (`workflows.json` + `execution-time.json`)**:
    - Design arrival timestamps and durations so the scenario runs cleanly within **`~1–5 minutes` of active wall-clock time** by default (either `35s–90s` native at `--speedup 1` for focused synthetic tests, or scaled cleanly via `--speedup <S>` with compressed pod durations staying `>= 8s–10s`).
@@ -84,7 +84,12 @@ Every scenario directory under `testscenarios/<scenario-slug>/` MUST include **b
 ### 4.1 Generate `README.md` Automatically (Never Hand-Write)
 Immediately after writing `infra.json`, `workflows.json`, and `execution-time.json`, run:
 ```bash
+# Single-cluster scenario (directory directly containing infra.json):
 python3 deploy/scripts/generate_scenario_readme.py testscenarios/<scenario-slug>
+
+# MultiKueue multi-cluster scenario (fails fast on the root dir lacking infra.json;
+# pass individual cluster subdirs like <slug>/management or use --all --root):
+python3 deploy/scripts/generate_scenario_readme.py --all --root testscenarios/<mk-scenario-slug>
 ```
 The generator copies a block delimited by `<!-- chamber-length-warning:begin -->` and `<!-- chamber-length-warning:end -->` from the scenario's `AGENTS.md` to the top of `README.md`. Write such a block in `AGENTS.md` (or in the script that generates it) whenever a run at the documented length was measured outside the documented bands while a longer chamber met them, state the measured short-run and longer-run values in it, and re-run the README generator afterwards.
 
@@ -110,11 +115,16 @@ Write `testscenarios/<scenario-slug>/AGENTS.md` using strictly portable reposito
 
 ## 5. Mandatory Pre-Completion Verification Checklist
 
-Before finishing any scenario-generation task, ALWAYS execute all three verification steps and report the results:
+Before finishing any scenario-generation task, ALWAYS execute all four verification steps and report the results:
 
 ```bash
-# 1. Regenerate and schema-verify README.md:
+# 1. Regenerate and drift-check README.md:
+#    - Single-cluster scenario (directory containing infra.json directly):
 python3 deploy/scripts/generate_scenario_readme.py testscenarios/<scenario-slug>
+#    - MultiKueue multi-cluster scenario (fails fast on a root lacking infra.json; targets management/ and worker-XX/):
+python3 deploy/scripts/generate_scenario_readme.py --all --root testscenarios/<mk-scenario-slug>
+#    - Drift-check all scenario READMEs across testscenarios/ without writing:
+python3 deploy/scripts/generate_scenario_readme.py --all --check
 
 # 2. Verify full bundle parsing, execution-time indexing (100% hit rate), and resource totals offline:
 python3 deploy/scripts/testrunner.py testscenarios/<scenario-slug> --dry-run
@@ -125,8 +135,7 @@ make self-tests-check
 make self-tests-multikueue
 make self-tests-multikueue-check
 
-# Note: MultiKueue multi-cluster scenarios place 3-file JSONL bundles under <scenario>/management/ and <scenario>/worker-XX/ (each with its own generated README.md).
-
-# 4. Verify zero hardcoded machine- or user-specific absolute paths in tracked/new files:
-git grep -nE "/(usr/local|home)/" -- testscenarios/ skills/ AGENTS.md || true
+# 4. Verify zero hardcoded machine- or user-specific absolute paths in tracked/new scenario & skill files
+#    (excludes root AGENTS.md, which cites example paths in prose when stating the rule):
+git grep -nE "/(usr/local|home)/" -- testscenarios/ skills/ || true
 ```

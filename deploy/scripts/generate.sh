@@ -97,6 +97,20 @@ echo "==> [2/5] Building KWOK CRDs, custom pod/node stages, config, and simulate
 kubectl --kubeconfig=/dev/null kustomize "${KWOK_REPO}/kustomize/crd" > "${MANIFESTS_DIR}/kwok-crds.yaml"
 {
   cat <<'NODE_INIT_EOF'
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 apiVersion: kwok.x-k8s.io/v1alpha1
 kind: Stage
 metadata:
@@ -224,9 +238,40 @@ spec:
       - "true"
 NODE_INIT_EOF
   echo "---"
-  kubectl --kubeconfig=/dev/null kustomize "${KWOK_REPO}/kustomize/stage/node/heartbeat-with-lease"
+  kubectl --kubeconfig=/dev/null kustomize "${KWOK_REPO}/kustomize/stage/node/heartbeat-with-lease" | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for d in docs:
+    if d.get("kind") == "Stage" and (d.get("metadata") or {}).get("name") == "node-heartbeat-with-lease":
+        exprs = d.setdefault("spec", {}).setdefault("selector", {}).setdefault("matchExpressions", [])
+        if not any(e.get("key") == ".metadata.annotations[\"kueue-optimizer.gke.io/node-failed\"]" for e in exprs):
+            exprs.append({
+                "key": ".metadata.annotations[\"kueue-optimizer.gke.io/node-failed\"]",
+                "operator": "NotIn",
+                "values": ["true"],
+            })
+yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)
+'
   echo "---"
   cat <<'STAGE_EOF'
+# Match intentionally failed Nodes with a no-op Stage so KWOK cancels any queued 600s heartbeat job
+# instead of letting it fire later and resurrect the failed Node back to Ready=True.
+apiVersion: kwok.x-k8s.io/v1alpha1
+kind: Stage
+metadata:
+  name: node-failed
+spec:
+  resourceRef:
+    apiGroup: v1
+    kind: Node
+  selector:
+    matchExpressions:
+    - key: .metadata.annotations["kueue-optimizer.gke.io/node-failed"]
+      operator: In
+      values:
+      - "true"
+  next: {}
+---
 apiVersion: kwok.x-k8s.io/v1alpha1
 kind: Stage
 metadata:
@@ -385,7 +430,12 @@ spec:
         type: PodScheduled
       containerStatuses:
       {{ range $index, $item := .spec.containers }}
-      {{ $origin := index $root.status.containerStatuses $index }}
+      {{ $startedAt := $now }}
+      {{ if lt $index (len $root.status.containerStatuses) }}
+      {{ with index $root.status.containerStatuses $index }}
+      {{ with .state }}{{ with .running }}{{ with .startedAt }}{{ $startedAt = . }}{{ end }}{{ end }}{{ end }}
+      {{ end }}
+      {{ end }}
       - image: {{ $item.image | Quote }}
         name: {{ $item.name | Quote }}
         ready: false
@@ -396,7 +446,7 @@ spec:
             exitCode: 0
             finishedAt: {{ $now | Quote }}
             reason: Completed
-            startedAt: {{ or $origin.state.running.startedAt $now | Quote }}
+            startedAt: {{ $startedAt | Quote }}
       {{ end }}
       {{ if .spec.initContainers }}
       initContainerStatuses:
@@ -426,6 +476,8 @@ spec:
   selector:
     matchExpressions:
     - key: .metadata.deletionTimestamp
+      operator: Exists
+    - key: .spec.nodeName
       operator: Exists
   next:
     delete: true
@@ -579,6 +631,20 @@ for doc in docs:
         gk_conc["Workload.kueue.x-k8s.io"] = 20
         gk_conc["JobSet.jobset.x-k8s.io"] = 20
         cfg_obj["clientConnection"] = {"qps": 1000, "burst": 2000}
+        cfg_obj["managedJobsNamespaceSelector"] = {
+            "matchExpressions": [
+                {
+                    "key": "kubernetes.io/metadata.name",
+                    "operator": "NotIn",
+                    "values": ["kube-system", "kueue-system", "infra-pods"],
+                },
+                {
+                    "key": "kueue.x-k8s.io/exclude",
+                    "operator": "NotIn",
+                    "values": ["true"],
+                },
+            ]
+        }
         manager_config_str = yaml.safe_dump(cfg_obj, sort_keys=False)
         continue
 
@@ -646,6 +712,53 @@ if not manager_config_str:
     raise RuntimeError("kueue-manager-config ConfigMap not found in kustomize output")
 if not workloads_crd:
     raise RuntimeError("workloads.kueue.x-k8s.io CRD not found in kustomize output")
+
+bootstrap_docs.extend(
+    [
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {
+                "labels": {
+                    "app.kubernetes.io/component": "metrics-reader",
+                    "app.kubernetes.io/name": "kueue",
+                    "app.kubernetes.io/part-of": "kueue-optimizer",
+                },
+                "name": "kueue-metrics-reader",
+            },
+            "rules": [
+                {
+                    "nonResourceURLs": ["/metrics"],
+                    "verbs": ["get"],
+                }
+            ],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {
+                "labels": {
+                    "app.kubernetes.io/component": "metrics-reader",
+                    "app.kubernetes.io/name": "kueue",
+                    "app.kubernetes.io/part-of": "kueue-optimizer",
+                },
+                "name": "kueue-metrics-reader-binding",
+            },
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "kueue-metrics-reader",
+            },
+            "subjects": [
+                {
+                    "apiGroup": "rbac.authorization.k8s.io",
+                    "kind": "User",
+                    "name": "kwok-metrics-reader",
+                }
+            ],
+        },
+    ]
+)
 
 with open(out_config_path, "w", encoding="utf-8") as f:
     f.write(manager_config_str)
@@ -744,20 +857,6 @@ for doc in docs:
             cc = wh.setdefault("clientConfig", {})
             cc["caBundle"] = ca_bundle
             cc.setdefault("service", {})["port"] = 9443
-            if kind == "MutatingWebhookConfiguration" and wh.get("name") == "mpod.kb.io":
-                obj_sel = wh.setdefault("objectSelector", {})
-                obj_exprs = obj_sel.setdefault("matchExpressions", [])
-                if not any(
-                    ex.get("key") == "kueue-optimizer.gke.io/initial-pod" and ex.get("operator") == "NotIn"
-                    for ex in obj_exprs
-                ):
-                    obj_exprs.append(
-                        {
-                            "key": "kueue-optimizer.gke.io/initial-pod",
-                            "operator": "NotIn",
-                            "values": ["true"],
-                        }
-                    )
         bootstrap_docs.append(doc)
         continue
 

@@ -7,11 +7,12 @@
 | Dimension | Summary |
 | :--- | :--- |
 | **Scenario Directory** | `testscenarios/self-test-multikueue/mk15-worker-preempt-3w-worker-fair-sharing/management` |
-| **Raw Event Counts** | `infra.json`: **11** events · `workflows.json`: **4** events · `execution-time.json`: **8** events |
+| **Raw Event Counts** | `infra.json`: **12** events · `workflows.json`: **4** events · `execution-time.json`: **8** events |
 | **Cluster Capacity** | **0 nodes** · `0 cores` · `0 GiB` (0 distinct node groups) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
 | **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **0** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **2** `WorkloadPriorityClass`(es) |
+| **Kueue Controller `Configuration`** | `fairSharing`: **disabled globally** (`Classical Preemption`) · `admissionFairSharing`: disabled |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:00Z` $\rightarrow$ `2026-07-01T00:00:00Z`) |
 | **Unadmitted Workloads** | **0** `NotAdmitted` arrivals (0 total pods; gang size min=0, p50=0, p90=0, max=0) + **4** pre-admitted at $t_0$ |
 | **Execution Duration Quantiles** | `min=0.0s`, `P50=0.0s`, `AVG=0.0s`, `P90=0.0s`, `P99=0.0s`, `max=0.0s` |
@@ -55,6 +56,15 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 ---
 
 ## 5. Kueue Setup: ResourceFlavors, Cohorts, ClusterQueues, Namespaces & LocalQueues
+
+### 5.0 Kueue Controller `Configuration` (`infra.json`)
+
+When replaying this scenario, `testrunner.py` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
+
+```yaml
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+```
 
 ### 5.1 ResourceFlavors (`ResourceFlavor`) & Topology Binding
 

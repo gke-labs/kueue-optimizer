@@ -2,11 +2,11 @@
 
 - **Category:** 1. Greenfield MultiKueue Dispatch & Queueing
 - **Cluster Topology:** `1` Management (`management/`) + `2` Workers ([`worker-01`](worker-01/README.md), [`worker-02`](worker-02/README.md))
-- **Feature Focus:** Identical traffic to `mk04` with `BestEffortFIFO` and `batch/v1 Job` backfill jobs: verifies both `JobSet` & `Job` MultiKueue adapters in one run and eliminates HOL blocking for `q-small-bf-*`
+- **Feature Focus:** Same traffic and timing geometry as `mk04`, switching `queueingStrategy` to `BestEffortFIFO` and submitting `q-small-bf-*` as `batch/v1 Job`s (verifying both `BestEffortFIFO` backfill and mixed `JobSet` + `Job` MultiKueue adapters in one run; note the `JobSet` -> `Job` kind change alongside `StrictFIFO` -> `BestEffortFIFO`)
 
 ## Scenario Setup
 
-Identical capacity & timings to `mk04`, switching `queueingStrategy: BestEffortFIFO` and submitting `q-small-bf-*` (`t=2s`) as `batch/v1 Job`s (`managedBy: kueue.x-k8s.io/multikueue`).
+Same capacity & timings as `mk04`, switching `queueingStrategy: BestEffortFIFO` and submitting `q-small-bf-*` (`t=2s`) as `batch/v1 Job`s (`managedBy: kueue.x-k8s.io/multikueue`). Note: two properties change relative to `mk04` (`queueingStrategy` and backfill API kind), so compare aggregate wait-time relief against `mk04` while also verifying `batch/v1 Job` adapter parity.
 
 ## Expected Behavior
 

@@ -7,7 +7,7 @@
 | Dimension | Summary |
 | :--- | :--- |
 | **Scenario Directory** | `testscenarios/self-test-multikueue/mk29-failure-2w-stuck-pods-and-node-taint-wfpr/management` |
-| **Raw Event Counts** | `infra.json`: **10** events · `workflows.json`: **3** events · `execution-time.json`: **3** events |
+| **Raw Event Counts** | `infra.json`: **10** events · `workflows.json`: **3** events · `execution-time.json`: **4** events |
 | **Cluster Capacity** | **0 nodes** · `0 cores` · `0 GiB` (0 distinct node groups) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
 | **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**) |
@@ -15,7 +15,7 @@
 | **Kueue Controller `Configuration`** | `fairSharing`: **disabled globally** (`Classical Preemption`) · `admissionFairSharing`: disabled |
 | **Test Arrival Window ($T_{\text{test}}$)** | **8.0s** (`2026-07-01T00:00:00Z` $\rightarrow$ `2026-07-01T00:00:08Z`) |
 | **Unadmitted Workloads** | **2** `NotAdmitted` arrivals (6 total pods; gang size min=2, p50=3, p90=3, max=4) + **1** pre-admitted at $t_0$ |
-| **Execution Duration Quantiles** | `min=8.0s`, `P50=9.0s`, `AVG=9.0s`, `P90=9.8s`, `P99=10.0s`, `max=10s` |
+| **Execution Duration Quantiles** | `min=8.0s`, `P50=16s`, `AVG=16s`, `P90=22s`, `P99=24s`, `max=24s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 8.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | n/a *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
 | **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a |
@@ -66,11 +66,11 @@ apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 waitForPodsReady:
   enable: true
-  timeout: 20s
+  timeout: 28s
   blockAdmission: true
   requeuingStrategy:
     timestamp: Eviction
-    backoffLimitCount: 0
+    backoffLimitCount: 1
     backoffBaseSeconds: 2
     backoffMaxSeconds: 4
 ```
@@ -155,14 +155,14 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 | Priority Class | Priority Value | Workloads | Share | Total Pods | Gang Size (`min / P50 / P90 / max`) | Duration (`P50 / AVG / P90 / P99`) | Offered Core-Hours | `cpu` Saturation | `memory` Saturation |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: |
-| `p-std` | `100` | 2 | 100.0% | 6 | `2 / 3 / 3 / 4` | `9s / 9s / 10s / 10s` | 0.1 | n/a | n/a |
-| **ALL (Total)** | — | **2** | 100.0% | 6 | `2 / 3 / 3 / 4` | `9s / 9s / 10s / 10s` | 0.1 | n/a | n/a |
+| `p-std` | `100` | 2 | 100.0% | 6 | `2 / 3 / 3 / 4` | `16s / 16s / 22s / 24s` | 0.1 | n/a | n/a |
+| **ALL (Total)** | — | **2** | 100.0% | 6 | `2 / 3 / 3 / 4` | `16s / 16s / 22s / 24s` | 0.1 | n/a | n/a |
 
 ### 7.2 Workload Dissection per `LocalQueue` (and Target `ClusterQueue`)
 
 | LocalQueue (`ns/name`) | Target `ClusterQueue` | Workloads | Share | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Offered Core-Hours | Cluster `cpu` Saturation | Target CQ Nominal `cpu` Saturation | Priority Breakdown (Count) |
 | :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :--- |
-| `mk-workloads/lq-mk` | `cq-mk` | **2** | 100.0% | 6 | `9s / 9s / 10s / 10s` | 0.1 | n/a | **5.47%** | `p-std`:2 |
+| `mk-workloads/lq-mk` | `cq-mk` | **2** | 100.0% | 6 | `16s / 16s / 22s / 24s` | 0.1 | n/a | **10.94%** | `p-std`:2 |
 
 #### Detailed Per-`LocalQueue` × Priority Dissection
 
@@ -171,7 +171,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 | Priority Class | Priority Value | Workloads | Share of LQ | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Cluster `cpu` Saturation | Cluster `memory` Saturation |
 | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
-| `p-std` | `100` | **2** | 100.0% | 6 | `9s / 9s / 10s / 10s` | n/a | n/a |
+| `p-std` | `100` | **2** | 100.0% | 6 | `16s / 16s / 22s / 24s` | n/a | n/a |
 
 </details>
 
@@ -180,7 +180,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 #### Aggregated Duration Histogram (All Unadmitted Workloads)
 
 ```text
-=== ALL PRIORITIES (Aggregated) | count=2 | min=8s, p50=9s (0.1m), avg=9.0s (0.1m), p90=10s (0.2m), p99=10s (0.2m), max=10s ===
+=== ALL PRIORITIES (Aggregated) | count=2 | min=8s, p50=16s (0.3m), avg=16.0s (0.3m), p90=22s (0.4m), p99=24s (0.4m), max=24s ===
   < 1m   (0-60s)       |     2 (100.0%) | ████████████████████████████████
   1-5m   (60-300s)     |     0 (  0.0%) | 
   5-10m  (300-600s)    |     0 (  0.0%) | 
@@ -192,7 +192,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 #### Per-Priority Duration Histograms
 
 ```text
-=== Priority: p-std (value=100) | count=2 | min=8s, p50=9s (0.1m), avg=9.0s (0.1m), p90=10s (0.2m), p99=10s (0.2m), max=10s ===
+=== Priority: p-std (value=100) | count=2 | min=8s, p50=16s (0.3m), avg=16.0s (0.3m), p90=22s (0.4m), p99=24s (0.4m), max=24s ===
   < 1m   (0-60s)       |     2 (100.0%) | ████████████████████████████████
   1-5m   (60-300s)     |     0 (  0.0%) | 
   5-10m  (300-600s)    |     0 (  0.0%) | 

@@ -4,7 +4,7 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `20s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `12 min`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `20s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `12 min`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
@@ -12,10 +12,8 @@
 >
 > Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
 >
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
->
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st70-wfpr-block-admission-startup-gate --wait-for-pods-ready-timeout 25s --wait-for-pods-ready-block-admission --speedup 0.0244444 --namespace kueue-optimizer-chamber-st70 --port 16470`
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st70-wfpr-block-admission-startup-gate --wait-for-pods-ready-timeout 25s --wait-for-pods-ready-block-admission --speedup 0.025 --namespace kueue-optimizer-chamber-st70 --port 16470`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->

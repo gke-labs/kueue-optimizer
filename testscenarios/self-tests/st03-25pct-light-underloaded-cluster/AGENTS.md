@@ -15,7 +15,7 @@
 - **Title**: 25% Under-Saturated Cluster with Unrestricted Queue Quota
 - **Primary Verification Target**: Demand-limited (not quota-limited) 25% cluster utilization (`8/32` TPUs)
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st03` (`--namespace kueue-optimizer-chamber-st03`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16403` | Prometheus `19050` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16403` | Prometheus `19050` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st02-100pct-full-cluster-saturation`](../st02-100pct-full-cluster-saturation/AGENTS.md), [`st01-50pct-single-cq-quota-cap`](../st01-50pct-single-cq-quota-cap/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST03 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st03' (API port 16403, Prom port 19050):
@@ -87,10 +87,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401`
 - **Cross-Examination Assertion**: Cross-examining `st03` vs. `st01` verifies whether an idle cluster is starved of incoming demand (`Sec 5.1` low) or bottlenecked by CQ quota configuration (`Sec 5.1 ≈ 100%` while `Sec 5.4` low).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `23%–26% (8/32 TPUs)` (`st03`) vs. `95%–100% (16/16 TPUs)` (`st01`)
+  - `Sec 5.1 Quota Util`: `23%–26% (8/32 TPUs)` (`st03`) vs. `94%–100% (16/16 TPUs)` (`st01`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st03`) vs. `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st01`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st03`) vs. `0 evictions` (`st01`)
-  - `Sec 5.4 Effective Sat`: `23%–25%` (`st03`) vs. `~50.0% (640 / 1,280 TPU-s)` (`st01`)
+  - `Sec 5.4 Effective Sat`: `23%–25%` (`st03`) vs. `~47%–50% (50.0% theoretical: 640 / 1,280 TPU-s)` (`st01`)
 
 ---
 

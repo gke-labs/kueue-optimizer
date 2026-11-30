@@ -8,7 +8,7 @@
 - **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (up to `8` total active chambers fit safely on the 10-node cluster).
 - **Recommended Command:**
   ```bash
-  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk25-fairshare-2w-pbs-50-50-rebalance --namespace-prefix mk25 --base-port 16450
+  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk25-fairshare-2w-pbs-50-50-rebalance --namespace-prefix mk25 --base-port 16690
   ```
 
 - **Paired Cross-Examination Counterpart:** [`mk24-fairshare-2w-disabled-monopolization-control`](../mk24-fairshare-2w-disabled-monopolization-control/AGENTS.md)

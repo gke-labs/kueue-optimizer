@@ -38,6 +38,8 @@ from chamber.parsers import (  # noqa: F401
     format_epoch_iso as fmt_epoch_iso,
 )
 from scenario_readme import (  # noqa: F401
+    CHAMBER_LENGTH_WARNING_BEGIN,
+    CHAMBER_LENGTH_WARNING_END,
     COMMON_TOPOLOGY_LABEL_CANDIDATES,
     DURATION_BINS,
     UNIQUE_NODE_LABEL_KEYS,
@@ -46,6 +48,7 @@ from scenario_readme import (  # noqa: F401
     ScenarioAnalysis,
     analyze_scenario,
     describe_node_group,
+    extract_chamber_length_warning,
     fmt_quantity,
     generate_readme_for_scenario,
     node_group_fingerprint,
@@ -97,6 +100,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Explicit output path (only valid when processing a single scenario directory).",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        default=False,
+        help="Verify existing README.md files match generated output without writing; exit non-zero on drift.",
+    )
     args = parser.parse_args(argv)
 
     targets: list[Path] = []
@@ -120,16 +129,54 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --output can only be specified when generating for a single scenario directory.", file=sys.stderr)
         return 1
 
+    for sdir in unique_targets:
+        if not sdir.is_dir():
+            print(f"ERROR: Scenario directory does not exist: {sdir}", file=sys.stderr)
+            return 1
+        if not (sdir / "infra.json").is_file():
+            if (sdir / "management" / "infra.json").is_file():
+                print(
+                    f"ERROR: '{sdir}' is a MultiKueue scenario root (contains 'management/infra.json' "
+                    "rather than a top-level 'infra.json'). Pass a cluster subdirectory (e.g. "
+                    f"'{sdir}/management' or '{sdir}/worker-01') or run with '--all --root {sdir}'.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"ERROR: Scenario directory '{sdir}' is missing 'infra.json'. "
+                    "Pass a single-cluster scenario directory containing 'infra.json' or use '--all'.",
+                    file=sys.stderr,
+                )
+            return 1
+
+    drifted: list[str] = []
     for idx, sdir in enumerate(unique_targets, start=1):
         out_path = args.output.resolve() if args.output else (sdir / args.filename)
         content = generate_readme_for_scenario(sdir)
-        out_path.write_text(content, encoding="utf-8")
         try:
             rel_out = out_path.relative_to(REPO_ROOT)
         except ValueError:
             rel_out = out_path
-        print(f"[{idx:>2}/{len(unique_targets):>2}] Wrote {rel_out} ({len(content):,} bytes)")
+        if args.check:
+            if not out_path.is_file():
+                drifted.append(f"MISSING: {rel_out}")
+            elif out_path.read_text(encoding="utf-8") != content:
+                drifted.append(f"DRIFT:   {rel_out}")
+            continue
+        if out_path.is_file() and out_path.read_text(encoding="utf-8") == content:
+            print(f"[{idx:>2}/{len(unique_targets):>2}] Unchanged {rel_out} ({len(content):,} bytes)")
+        else:
+            out_path.write_text(content, encoding="utf-8")
+            print(f"[{idx:>2}/{len(unique_targets):>2}] Wrote {rel_out} ({len(content):,} bytes)")
 
+    if args.check:
+        if drifted:
+            print(f"ERROR: {len(drifted)} scenario README file(s) out of sync:", file=sys.stderr)
+            for item in drifted:
+                print(f"  {item}", file=sys.stderr)
+            print("Run: python3 deploy/scripts/generate_scenario_readme.py --all", file=sys.stderr)
+            return 1
+        print(f"OK: All {len(unique_targets)} scenario README file(s) are in sync with zero drift.")
     return 0
 
 

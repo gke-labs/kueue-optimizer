@@ -10,16 +10,14 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `45s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `4 min`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `45s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `4 min`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
 > | `Section 5.1` | `~75%–88%` | `AVG 70.0%` | `AVG 75.2%` |
-> | `Section 5.4` | `~68%–72% (70.8% theoretical: 656 / 926 TPU-s; 4 completed)` | `46.7%` | `67.9%` |
+> | `Section 5.4` | `~67%–72% (70.1% over 30s: 656 / 936 TPU-s; 4 completed)` | `46.7%` | `67.9%` |
 >
 > Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
->
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
 > `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st62 --port 16462`
@@ -34,7 +32,7 @@
 - **Title**: TAS Mid-Run Node Deletion Hot-Swap + Post-`t0` Replacement Node Scale-Up
 - **Primary Verification Target**: `Node` `Deleted` hot-swap (`!nodeExists` immediate replacement onto spare `st-node-03`) followed by post-`t0` `Node` `New` (`st-node-08` joining rack `p224-0`) unblocking full-rack `4`-node Wave-2 `JobSet`s
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st62` (`--namespace kueue-optimizer-chamber-st62`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16462` | Prometheus `19109` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16462` | Prometheus `19109` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st61-tas-single-node-failure-hotswap-same-rack`](../st61-tas-single-node-failure-hotswap-same-rack/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -46,7 +44,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST62 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st62' (API port 16462, Prom port 19109):
@@ -88,10 +86,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461`
 - **Cross-Examination Assertion**: Both achieve `0` Workload evictions; `st62` completes `4/4` `JobSet`s including `2` full-rack Wave-2 jobs requiring the newly added `st-node-08`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~75%–88%` (`st62`) vs. `~54%–60% (56.9% theoretical; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`)
+  - `Sec 5.1 Quota Util`: `~75%–88%` (`st62`) vs. `~54%–60% (58.0% theoretical: 408 / 704 TPU-s; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`)
   - `Sec 5.2 Wait Time`: `Wave 1 < 1.5s, Wave 2 ~10s–12s` (`st62`) vs. `< 1.5s` (`st61`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st62`) vs. `0 evictions (in-place hot-swap)` (`st61`)
-  - `Sec 5.4 Effective Sat`: `~68%–72% (70.8% theoretical: 656 / 926 TPU-s; 4 completed)` (`st62`) vs. `~51%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` (`st61`)
+  - `Sec 5.4 Effective Sat`: `~67%–72% (70.1% over 30s: 656 / 936 TPU-s; 4 completed)` (`st62`) vs. `~50%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` (`st61`)
 
 ---
 
@@ -107,13 +105,13 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | **Section `5.1` Quota Utilization** | `~75%–88%` |
 | **Section `5.2` Queue Wait Time** | `Wave 1 < 1.5s, Wave 2 ~10s–12s` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
-| **Section `5.4` Effective Saturation** | `~68%–72% (70.8% theoretical: 656 / 926 TPU-s; 4 completed)` |
+| **Section `5.4` Effective Saturation** | `~67%–72% (70.1% over 30s: 656 / 936 TPU-s; 4 completed)` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.3 (Total Evictions)`: Strictly **`0`**.
-- `Execution Summary`: All **`4/4` `JobSet`s** complete (`workloads finished = 4`).
-- `Section 5.4`: **`~68%–72%`** in a long chamber (`656 / 926` TPU-s = `70.8%` ceiling over the `30s` makespan with `28` TPUs between `t=5s` and `t=11s`) and about `48%` at the documented length because of the `Job` controller's fixed `10s` pod-failure back-off.
+- `Execution Summary`: All **`4/4` `JobSet`s** complete (`workloads finished = 4`). Note: failed pods deleted by node deletion or node taint-manager GC (when a failed node remains `NotReady` for `> 5 min` wall clock in slowed-down runs) may reduce `pods failed` to `0`.
+- `Section 5.4`: **`~67%–72%`** in a long chamber (`656 / 936` TPU-s = `70.1%` over the `30s` makespan with `6s` at `28` TPUs between `t=5s` and `t=11s`; zero-overhead `29s` makespan = `656 / 904 = 72.6%`) and about `48%` at the documented length because of the `Job` controller's fixed `10s` pod-failure back-off.
 - `cluster-scraper`: `infra.json` records `Node` `Deleted` (`st-node-00`) at `t≈5s` and `Node` `New` (`st-node-08`) at `t≈11s` via real-time `watchNodesLoop`.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)

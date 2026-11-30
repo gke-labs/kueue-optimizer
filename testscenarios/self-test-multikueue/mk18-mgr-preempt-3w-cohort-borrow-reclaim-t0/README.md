@@ -2,11 +2,11 @@
 
 - **Category:** 4. Management-Level Preemption
 - **Cluster Topology:** `1` Management (`management/`) + `3` Workers ([`worker-01`](worker-01/README.md), [`worker-02`](worker-02/README.md), [`worker-03`](worker-03/README.md))
-- **Feature Focus:** Management `Cohort` enables `cq-team-a` to borrow `24` nominal TPUs across `3` workers at `t0`, then `cq-team-b` arrivals reclaim nominal quota (`InCohortReclamation = 4` on management)
+- **Feature Focus:** Management `Cohort` (`fairSharing` disabled via `Configuration`) enables `cq-team-a` to borrow `24` nominal TPUs across `3` workers at `t0`, then `cq-team-b` arrivals reclaim nominal quota (`InCohortReclamation = 4` on management)
 
 ## Scenario Setup
 
-3 workers (`48 TPUs`). Management `mgr-cohort` (`cq-team-a` nominal `24`, `cq-team-b` nominal `24`, `reclaimWithinCohort: Any`). At `t0`, `cq-team-a` runs `12` `t0` MultiKueue `JobSet`s (`48/48` TPUs, `remaining=16s`). At `t=3s`, `cq-team-b` submits `4` `4-TPU` `JobSet`s (`8s`).
+3 workers (`48 TPUs`). Management `Configuration` omits `fairSharing` (Classical Preemption) with `mgr-cohort` (`cq-team-a` nominal `24`, `cq-team-b` nominal `24`, `reclaimWithinCohort: Any`). At `t0`, `cq-team-a` runs `12` `t0` MultiKueue `JobSet`s (`48/48` TPUs, `remaining=16s`). At `t=3s`, `cq-team-b` submits `4` `4-TPU` `JobSet`s (`8s`).
 
 ## Expected Behavior
 

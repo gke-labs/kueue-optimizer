@@ -7,11 +7,12 @@
 | Dimension | Summary |
 | :--- | :--- |
 | **Scenario Directory** | `testscenarios/self-test-multikueue/mk18-mgr-preempt-3w-cohort-borrow-reclaim-t0/management` |
-| **Raw Event Counts** | `infra.json`: **13** events · `workflows.json`: **16** events · `execution-time.json`: **28** events |
+| **Raw Event Counts** | `infra.json`: **14** events · `workflows.json`: **16** events · `execution-time.json`: **28** events |
 | **Cluster Capacity** | **0 nodes** · `0 cores` · `0 GiB` (0 distinct node groups) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
 | **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **1** `Cohort`(s) · **2** `ClusterQueue`(s) · **2** `LocalQueue`(s) · **1** `WorkloadPriorityClass`(es) |
+| **Kueue Controller `Configuration`** | `fairSharing`: **disabled globally** (`Classical Preemption`) · `admissionFairSharing`: disabled |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:03Z` $\rightarrow$ `2026-07-01T00:00:03Z`) |
 | **Unadmitted Workloads** | **4** `NotAdmitted` arrivals (4 total pods; gang size min=1, p50=1, p90=1, max=1) + **12** pre-admitted at $t_0$ |
 | **Execution Duration Quantiles** | `min=8.0s`, `P50=8.0s`, `AVG=8.0s`, `P90=8.0s`, `P99=8.0s`, `max=8.0s` |
@@ -56,6 +57,15 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 ## 5. Kueue Setup: ResourceFlavors, Cohorts, ClusterQueues, Namespaces & LocalQueues
 
+### 5.0 Kueue Controller `Configuration` (`infra.json`)
+
+When replaying this scenario, `testrunner.py` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
+
+```yaml
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+```
+
 ### 5.1 ResourceFlavors (`ResourceFlavor`) & Topology Binding
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
@@ -80,9 +90,9 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-team-a` | `mgr-cohort` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **256 cores** | **1,024 GiB** | **24** | unbounded (default) | `Never` / `Any` / `Never` |
-| `cq-team-b` | `mgr-cohort` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **256 cores** | **1,024 GiB** | **24** | unbounded (default) | `Never` / `Any` / `Never` |
-| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **512 cores** | **2,048 GiB** | **48** | — | — |
+| `cq-team-a` | `mgr-cohort` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **96 cores** | **384 GiB** | **24** | unbounded (default) | `Never` / `Any` / `Never` |
+| `cq-team-b` | `mgr-cohort` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **96 cores** | **384 GiB** | **24** | unbounded (default) | `Never` / `Any` / `Never` |
+| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **192 cores** | **768 GiB** | **48** | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
 

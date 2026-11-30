@@ -8,7 +8,7 @@
 - **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (up to `8` total active chambers fit safely on the 10-node cluster).
 - **Recommended Command:**
   ```bash
-  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk21-tas-2w-7level-rack-packing --namespace-prefix mk21 --base-port 16450
+  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk21-tas-2w-7level-rack-packing --namespace-prefix mk21 --base-port 16650
   ```
 
 - **Paired Cross-Examination Counterpart:** [`mk20-tas-2w-notas-quota-only-control`](../mk20-tas-2w-notas-quota-only-control/AGENTS.md)

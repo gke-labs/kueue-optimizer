@@ -15,7 +15,7 @@
 - **Title**: Active Intra-CQ Preemption of `t0` `PodGroup`s & Dynamic Parent `JobSet` Resubmission (Twin of st36)
 - **Primary Verification Target**: Direct A/B twin of `st36` with `withinClusterQueue: LowerPriority`: verifies Kueue preempts 4 `t0` `PodGroup`s, `testrunner.py` dynamically resubmits their 4 parent `JobSet`s without name collisions, and all 12 complete
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st37` (`--namespace kueue-optimizer-chamber-st37`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16437` | Prometheus `19084` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16437` | Prometheus `19084` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st36-t0-preempt-within-cq-never`](../st36-t0-preempt-within-cq-never/AGENTS.md), [`st12-preempt-within-cq-lower-priority`](../st12-preempt-within-cq-lower-priority/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST37 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st37' (API port 16437, Prom port 19084):
@@ -113,8 +113,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - `Execution Summary`: `Workflows Submitted: 8/8 [+4 preempted-t0 resubmit]`, `KWOK Pods Status: ... failed=0`.
 - `Section 5.2`: `p-high` wait drops from `~19s` (`st36`) down to **`< 2.5s`**.
 - `Section 5.3`: `Total Evictions = 4`, `InClusterQueue = 4` (`priority_class=p-low`).
-- `Section 5.4`: `Qualifying Workloads: 12 (completed=12 [12 pods])`, `Excluded: 0` (the 4 aborted `0s–11s` `PodGroup` runs are GC'd with zero credit while their 4 uninterrupted resubmitted `JobSet` runs complete).
-- `Section 5.4`: **`EFFECTIVE SAT ≈ 62%–68%`**. The 4 resubmitted `JobSet`s restart their full `24s` at `t=29s`, so the makespan is `53s` and the ceiling is `1,152 / (32 × 53) = 67.9%`; about `62.5%` at the documented length.
+- `Section 5.4`: `Qualifying Workloads: 12 (completed=12 [12 pods])`, `Excluded: 0` (the 4 aborted `0s–11s` `PodGroup` runs are GC'd with zero credit while their 4 uninterrupted resubmitted `JobSet` runs complete), yielding **`EFFECTIVE SAT ≈ 62%–68%`** (the 4 resubmitted `JobSet`s restart their full `24s` at `t=29s`, giving a `53s` makespan and `1,152 / (32 × 53) = 67.9%` ceiling; about `62.5%` at the documented length).
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

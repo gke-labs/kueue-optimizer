@@ -18,8 +18,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 import os
 import subprocess
+import time
 
 from chamber.constants import ROOT_DIR
 from chamber.parsers import (
@@ -41,6 +43,39 @@ SAT_SYSTEM_NAMESPACES: frozenset[str] = frozenset(
         "jobset-system",
         "infra-pods",
     }
+)
+
+SATURATION_TABLE_HEADERS: tuple[str, ...] = (
+    "RESOURCE",
+    "CLUSTER CAP",
+    "EFFECTIVE SAT",
+    "COMPLETED ONLY",
+    "ACTIVE AT END",
+    "FULL-DUR SAT",
+    "EFFECTIVE / EVAL CAP",
+)
+
+ANN_POD_EXEC_TIME = "kueue-optimizer.gke.io/pod-execution-time-seconds"
+ANN_INFINITE_DURATION = "kueue-optimizer.gke.io/infinite-duration"
+ANN_PREEMPTED_T0_RESUBMIT = "kueue-optimizer.gke.io/preempted-t0-resubmit"
+LABEL_JOB_COMPLETION_INDEX = "batch.kubernetes.io/job-completion-index"
+LABEL_POD_GROUP_POD_INDEX = "kueue.x-k8s.io/pod-group-pod-index"
+
+_FAILED_FINISH_TOKENS: tuple[str, ...] = (
+    "fail",
+    "error",
+    "timeout",
+    "ownernotfound",
+    "outofsync",
+    "backofflimitexceeded",
+    "deadlineexceeded",
+    "cancel",
+    "abort",
+    "podfailurepolicy",
+)
+_SUCCEEDED_FINISH_REASONS: frozenset[str] = frozenset({"succeeded", "jobfinished"})
+_POD_OWNER_REF_KINDS: frozenset[str] = frozenset(
+    {"Job", "JobSet", "StatefulSet", "RayCluster", "RayJob", "LeaderWorkerSet"}
 )
 
 
@@ -85,6 +120,8 @@ def load_or_fetch_cluster_snapshot(
             timeout=15.0,
             check=False,
         )
+        if nodes_proc.returncode != 0:
+            return None
         wl_proc = subprocess.run(
             ["kubectl", "get", "workloads.kueue.x-k8s.io", "-A", "-o", "json"],
             env=env,
@@ -101,9 +138,8 @@ def load_or_fetch_cluster_snapshot(
             timeout=15.0,
             check=False,
         )
-        if nodes_proc.returncode != 0:
-            return None
         return {
+            "capturedAtEpoch": time.time(),
             "nodes": (json.loads(nodes_proc.stdout) or {}).get("items") or [],
             "workloads": (
                 (json.loads(wl_proc.stdout) or {}).get("items") or []
@@ -129,6 +165,7 @@ class PodSetSlice:
     resources: dict[str, float]
     cfg_dur_sec: float | None = None
     is_infinite: bool = False
+    requested_pod_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -147,10 +184,46 @@ def _pod_matches_podset(pod: dict, ps_name: str) -> bool:
     p_meta = pod.get("metadata") or {}
     p_labels = p_meta.get("labels") or {}
     p_anns = p_meta.get("annotations") or {}
-    return ps_name in (
+    if ps_name in (
         str(p_anns.get("kueue.x-k8s.io/role-hash") or ""),
         str(p_labels.get("jobset.sigs.k8s.io/replicatedjob-name") or ""),
+        str(p_anns.get("jobset.sigs.k8s.io/replicatedjob-name") or ""),
         str(p_labels.get("kueue.x-k8s.io/podset") or ""),
+        str(p_anns.get("kueue.x-k8s.io/podset") or ""),
+        str(p_labels.get("ray.io/group") or ""),
+    ):
+        return True
+    if ps_name == "head" and (
+        str(p_labels.get("ray.io/node-type") or "") == "head"
+        or str(p_labels.get("ray.io/group") or "") == "headgroup"
+    ):
+        return True
+    lws_worker_idx = p_labels.get("leaderworkerset.sigs.k8s.io/worker-index")
+    if lws_worker_idx is not None:
+        idx_str = str(lws_worker_idx).strip()
+        if ps_name == "leader" and idx_str == "0":
+            return True
+        if ps_name == "worker" and idx_str and idx_str != "0":
+            return True
+    return False
+
+
+def _pod_dedup_preference_key(pod: dict) -> tuple[int, int, float, float, str]:
+    """Order-independent tie-breaking key preferring Succeeded > live non-terminating > newer replacement."""
+    p_meta = pod.get("metadata") or {}
+    p_status = pod.get("status") or {}
+    phase = str(p_status.get("phase") or "")
+    is_succeeded = 1 if phase == "Succeeded" else 0
+    is_not_terminating = 0 if p_meta.get("deletionTimestamp") else 1
+    start_ep = parse_rfc3339_epoch(p_status.get("startTime"))
+    created_ep = parse_rfc3339_epoch(p_meta.get("creationTimestamp"))
+    uid_or_name = str(p_meta.get("uid") or p_meta.get("name") or "")
+    return (
+        is_succeeded,
+        is_not_terminating,
+        start_ep if start_ep is not None else -1.0,
+        created_ep if created_ep is not None else -1.0,
+        uid_or_name,
     )
 
 
@@ -161,8 +234,8 @@ def _distinct_podset_pods(
     is_single_podset: bool,
     allowed_phases: tuple[str, ...],
 ) -> list[dict]:
-    """Return distinct pods in `allowed_phases` for one PodSet, deduplicating Indexed hot-swap retries."""
-    by_key: dict[tuple[str, ...], dict] = {}
+    """Return distinct pods in `allowed_phases` for one PodSet, deduplicating Indexed/PodGroup retries."""
+    by_key: dict[tuple[str, ...], tuple[tuple[int, int, float, float, str], dict]] = {}
     for pod in assoc_pods:
         if not isinstance(pod, dict):
             continue
@@ -174,13 +247,21 @@ def _distinct_podset_pods(
         p_meta = pod.get("metadata") or {}
         p_labels = p_meta.get("labels") or {}
         p_anns = p_meta.get("annotations") or {}
-        comp_idx = p_labels.get("batch.kubernetes.io/job-completion-index")
+        comp_idx = p_labels.get(LABEL_JOB_COMPLETION_INDEX)
         if comp_idx is None:
-            comp_idx = p_anns.get("batch.kubernetes.io/job-completion-index")
+            comp_idx = p_anns.get(LABEL_JOB_COMPLETION_INDEX)
+        pg_idx = p_labels.get(LABEL_POD_GROUP_POD_INDEX)
+        if pg_idx is None:
+            pg_idx = p_anns.get(LABEL_POD_GROUP_POD_INDEX)
         if comp_idx is not None:
+            rj_name = str(
+                p_labels.get("jobset.sigs.k8s.io/replicatedjob-name")
+                or p_anns.get("jobset.sigs.k8s.io/replicatedjob-name")
+                or ""
+            )
             key = (
                 "idx",
-                str(p_labels.get("jobset.sigs.k8s.io/replicatedjob-name") or ""),
+                rj_name,
                 str(
                     p_labels.get("jobset.sigs.k8s.io/job-index")
                     or p_labels.get("batch.kubernetes.io/job-name")
@@ -188,14 +269,19 @@ def _distinct_podset_pods(
                 ),
                 str(comp_idx),
             )
+        elif pg_idx is not None:
+            key = (
+                "pg_idx",
+                str(p_anns.get("kueue.x-k8s.io/role-hash") or ps_name),
+                str(pg_idx),
+            )
         else:
             key = ("pod", str(p_meta.get("uid") or p_meta.get("name") or id(pod)))
+        cand_rank = _pod_dedup_preference_key(pod)
         prev = by_key.get(key)
-        if prev is None or (
-            str((prev.get("status") or {}).get("phase") or "") != "Succeeded" and phase == "Succeeded"
-        ):
-            by_key[key] = pod
-    return list(by_key.values())
+        if prev is None or cand_rank > prev[0]:
+            by_key[key] = (cand_rank, pod)
+    return [entry[1] for entry in by_key.values()]
 
 
 def _pod_terminated_finish_epoch(pod: dict) -> float | None:
@@ -220,7 +306,13 @@ def _wave_adjusted_cfg_dur(
     allowed_phases: tuple[str, ...],
 ) -> float | None:
     """Scale per-pod `cfg_dur_sec` when a PodSet ran multiple sequential completion waves (e.g. partial admission Jobs)."""
-    if ps.cfg_dur_sec is None or ps.cfg_dur_sec <= 0.0 or ps.pod_count <= 0 or not assoc_pods:
+    if (
+        ps.cfg_dur_sec is None
+        or ps.cfg_dur_sec <= 0.0
+        or ps.pod_count <= 0
+        or not assoc_pods
+        or len(assoc_pods) <= ps.pod_count
+    ):
         return ps.cfg_dur_sec
     distinct_cnt = len(
         _distinct_podset_pods(
@@ -233,6 +325,219 @@ def _wave_adjusted_cfg_dur(
     if distinct_cnt > ps.pod_count:
         return float(ps.cfg_dur_sec) * (float(distinct_cnt) / float(ps.pod_count))
     return ps.cfg_dur_sec
+
+
+def _pod_spec_has_missing_resource_key(pod_spec: dict | None, existing_totals: dict[str, float]) -> bool:
+    """Fast check for whether a Pod spec declares any non-ephemeral resource absent from `existing_totals`."""
+    if not isinstance(pod_spec, dict):
+        return False
+    for section in ("containers", "initContainers"):
+        for container in pod_spec.get(section) or ():
+            if not isinstance(container, dict):
+                continue
+            res = container.get("resources") or {}
+            for bucket in (res.get("requests"), res.get("limits")):
+                if isinstance(bucket, dict):
+                    for rk in bucket:
+                        if rk != "ephemeral-storage" and existing_totals.get(rk, 0.0) <= 0.0:
+                            return True
+    overhead = pod_spec.get("overhead")
+    if isinstance(overhead, dict):
+        for rk in overhead:
+            if rk != "ephemeral-storage" and existing_totals.get(rk, 0.0) <= 0.0:
+                return True
+    return False
+
+
+def _supplement_slices_from_psa(
+    slices: list[PodSetSlice],
+    psa_list: list[dict],
+    *,
+    wl_dur: float | None,
+    wl_is_inf: bool,
+) -> list[PodSetSlice]:
+    """Fold non-1:1 `status.admission.podSetAssignments` into extracted PodSet slices."""
+    psa_totals: dict[str, float] = {}
+    psa_pod_count = 0
+    for psa in psa_list:
+        if psa.get("count") is not None:
+            try:
+                psa_pod_count += max(0, int(psa["count"]))
+            except (ValueError, TypeError):
+                pass
+        for rk, rv in (psa.get("resourceUsage") or {}).items():
+            if rk == "ephemeral-storage":
+                continue
+            psa_totals[rk] = psa_totals.get(rk, 0.0) + parse_k8s_quantity(rv, rk)
+
+    if not slices:
+        if psa_pod_count > 0:
+            psa_totals["pods"] = float(psa_pod_count)
+        return [
+            PodSetSlice(
+                name="admission",
+                pod_count=psa_pod_count,
+                resources=psa_totals,
+                cfg_dur_sec=wl_dur,
+                is_infinite=wl_is_inf,
+            )
+        ]
+
+    existing_totals: dict[str, float] = {}
+    total_pods_cur = sum(s.pod_count for s in slices)
+    for s in slices:
+        for rk, rv in s.resources.items():
+            existing_totals[rk] = existing_totals.get(rk, 0.0) + rv
+    extra_by_rk = {
+        rk: rv - existing_totals.get(rk, 0.0)
+        for rk, rv in psa_totals.items()
+        if rv > existing_totals.get(rk, 0.0)
+    }
+    if not extra_by_rk and psa_pod_count <= total_pods_cur:
+        return slices
+
+    updated_slices: list[PodSetSlice] = []
+    weight_denom = float(total_pods_cur) if total_pods_cur > 0 else float(len(slices))
+    for idx, s in enumerate(slices):
+        new_res = dict(s.resources)
+        weight = (float(s.pod_count) / weight_denom) if total_pods_cur > 0 else (1.0 / weight_denom)
+        for rk, delta in extra_by_rk.items():
+            new_res[rk] = new_res.get(rk, 0.0) + delta * weight
+        new_cnt = s.pod_count
+        if idx == 0 and psa_pod_count > total_pods_cur:
+            new_cnt += psa_pod_count - total_pods_cur
+            new_res["pods"] = float(new_cnt)
+        updated_slices.append(
+            PodSetSlice(
+                name=s.name,
+                pod_count=new_cnt,
+                resources=new_res,
+                cfg_dur_sec=s.cfg_dur_sec,
+                is_infinite=s.is_infinite,
+                requested_pod_count=s.requested_pod_count,
+            )
+        )
+    return updated_slices
+
+
+def _supplement_slices_from_pods(
+    slices: list[PodSetSlice],
+    valid_pods: list[dict],
+    *,
+    wl_dur: float | None,
+    wl_is_inf: bool,
+) -> list[PodSetSlice]:
+    """Supplement missing PodSet resources or durations from instantiated Kubernetes Pods."""
+    if not slices:
+        pod_res_totals: dict[str, float] = {"pods": float(len(valid_pods))}
+        pod_durs: list[float] = []
+        for pod in valid_pods:
+            p_anns = (pod.get("metadata") or {}).get("annotations") or {}
+            if str(p_anns.get(ANN_INFINITE_DURATION) or "").lower() != "true":
+                p_dur = parse_positive_duration_annotation(p_anns, ANN_POD_EXEC_TIME)
+                if p_dur is not None:
+                    pod_durs.append(p_dur)
+            for rk, rv in extract_pod_spec_resources(pod.get("spec")).items():
+                pod_res_totals[rk] = pod_res_totals.get(rk, 0.0) + rv
+        return [
+            PodSetSlice(
+                name="pods",
+                pod_count=len(valid_pods),
+                resources=pod_res_totals,
+                cfg_dur_sec=max(pod_durs) if pod_durs else wl_dur,
+                is_infinite=wl_is_inf and not pod_durs,
+            )
+        ]
+
+    existing_totals: dict[str, float] = {}
+    total_pods = sum(s.pod_count for s in slices)
+    for s in slices:
+        for rk, rv in s.resources.items():
+            existing_totals[rk] = existing_totals.get(rk, 0.0) + rv
+
+    missing_key_totals: dict[str, float] = {}
+    if total_pods > 0 and any(
+        _pod_spec_has_missing_resource_key(p.get("spec"), existing_totals) for p in valid_pods
+    ):
+        pod_res_list = [extract_pod_spec_resources(p.get("spec")) for p in valid_pods]
+        all_pod_keys = {rk for pr in pod_res_list for rk in pr}
+        for rk in all_pod_keys:
+            if existing_totals.get(rk, 0.0) > 0.0:
+                continue
+            if len(pod_res_list) == total_pods:
+                missing_key_totals[rk] = sum(pr.get(rk, 0.0) for pr in pod_res_list)
+            else:
+                missing_key_totals[rk] = max(pr.get(rk, 0.0) for pr in pod_res_list) * total_pods
+
+    need_dur = any(s.cfg_dur_sec is None and not s.is_infinite for s in slices)
+    if not missing_key_totals and not need_dur:
+        return slices
+
+    all_pod_durs: list[float] = []
+    any_pod_inf = False
+    matched_by_slice: dict[str, list[dict]] = {}
+    if need_dur:
+        slice_names_needing_dur = [s.name for s in slices if s.cfg_dur_sec is None and not s.is_infinite]
+        for p in valid_pods:
+            p_anns = (p.get("metadata") or {}).get("annotations") or {}
+            if str(p_anns.get(ANN_INFINITE_DURATION) or "").lower() == "true":
+                any_pod_inf = True
+            else:
+                d = parse_positive_duration_annotation(p_anns, ANN_POD_EXEC_TIME)
+                if d is not None:
+                    all_pod_durs.append(d)
+            for s_name in slice_names_needing_dur:
+                if _pod_matches_podset(p, s_name):
+                    matched_by_slice.setdefault(s_name, []).append(p)
+
+    updated_slices: list[PodSetSlice] = []
+    for s in slices:
+        new_res = dict(s.resources)
+        if missing_key_totals and s.pod_count > 0 and total_pods > 0:
+            weight = float(s.pod_count) / float(total_pods)
+            for rk, total_v in missing_key_totals.items():
+                new_res[rk] = total_v * weight
+        new_dur = s.cfg_dur_sec
+        new_is_inf = s.is_infinite
+        if new_dur is None and not new_is_inf:
+            matched_pods = matched_by_slice.get(s.name, [])
+            if matched_pods:
+                matched_durs: list[float] = []
+                matched_has_inf = False
+                for p in matched_pods:
+                    p_anns = (p.get("metadata") or {}).get("annotations") or {}
+                    if str(p_anns.get(ANN_INFINITE_DURATION) or "").lower() == "true":
+                        matched_has_inf = True
+                        continue
+                    d = parse_positive_duration_annotation(p_anns, ANN_POD_EXEC_TIME)
+                    if d is not None:
+                        matched_durs.append(d)
+                if matched_durs:
+                    new_dur = max(matched_durs)
+                elif matched_has_inf:
+                    new_is_inf = True
+            elif len(slices) == 1:
+                if all_pod_durs:
+                    new_dur = max(all_pod_durs)
+                elif any_pod_inf:
+                    new_is_inf = True
+            elif (
+                all_pod_durs
+                and len(all_pod_durs) == len(valid_pods)
+                and len(set(all_pod_durs)) == 1
+            ):
+                new_dur = all_pod_durs[0]
+        updated_slices.append(
+            PodSetSlice(
+                name=s.name,
+                pod_count=s.pod_count,
+                resources=new_res,
+                cfg_dur_sec=new_dur,
+                is_infinite=new_is_inf,
+                requested_pod_count=s.requested_pod_count,
+            )
+        )
+    return updated_slices
 
 
 def extract_workload_podset_slices(
@@ -256,12 +561,8 @@ def extract_workload_podset_slices(
     psa_list = [psa for psa in (admission.get("podSetAssignments") or []) if isinstance(psa, dict)]
 
     wl_anns = meta.get("annotations") or {}
-    wl_is_inf = str(wl_anns.get("kueue-optimizer.gke.io/infinite-duration") or "").lower() == "true"
-    wl_dur = (
-        None
-        if wl_is_inf
-        else parse_positive_duration_annotation(wl_anns, "kueue-optimizer.gke.io/pod-execution-time-seconds")
-    )
+    wl_is_inf = str(wl_anns.get(ANN_INFINITE_DURATION) or "").lower() == "true"
+    wl_dur = None if wl_is_inf else parse_positive_duration_annotation(wl_anns, ANN_POD_EXEC_TIME)
 
     psa_by_name: dict[str, dict] = {
         str(psa["name"]): psa for psa in psa_list if psa.get("name")
@@ -288,15 +589,14 @@ def extract_workload_podset_slices(
                 eff_count = max(0, int(matched_psa["count"]))
             except (ValueError, TypeError):
                 pass
+        req_count = ps_spec_count if (ps.get("minCount") is not None and ps_spec_count > eff_count) else None
 
         tpl = ps.get("template") or {}
         tpl_meta = tpl.get("metadata") or {}
         tpl_anns = tpl_meta.get("annotations") or {}
-        tpl_dur = parse_positive_duration_annotation(
-            tpl_anns, "kueue-optimizer.gke.io/pod-execution-time-seconds"
-        )
+        tpl_dur = parse_positive_duration_annotation(tpl_anns, ANN_POD_EXEC_TIME)
         is_ps_inf = (
-            str(tpl_anns.get("kueue-optimizer.gke.io/infinite-duration") or "").lower() == "true"
+            str(tpl_anns.get(ANN_INFINITE_DURATION) or "").lower() == "true"
             or (wl_is_inf and tpl_dur is None)
         )
         ps_dur = None if is_ps_inf else (tpl_dur or wl_dur)
@@ -320,180 +620,16 @@ def extract_workload_podset_slices(
                 resources=ps_res,
                 cfg_dur_sec=ps_dur,
                 is_infinite=is_ps_inf,
+                requested_pod_count=req_count,
             )
         )
 
-    # When status.admission.podSetAssignments does not map 1-to-1 to spec.podSets (e.g., synthetic fixtures
-    # or omitted spec.podSets), fold authoritative PSA resourceUsage / pod counts safely without dropping
-    # any template resources.
     if psa_list and not is_1to1_psa:
-        psa_totals: dict[str, float] = {}
-        psa_pod_count = 0
-        for psa in psa_list:
-            if psa.get("count") is not None:
-                try:
-                    psa_pod_count += max(0, int(psa["count"]))
-                except (ValueError, TypeError):
-                    pass
-            for rk, rv in (psa.get("resourceUsage") or {}).items():
-                if rk == "ephemeral-storage":
-                    continue
-                psa_totals[rk] = psa_totals.get(rk, 0.0) + parse_k8s_quantity(rv, rk)
+        slices = _supplement_slices_from_psa(slices, psa_list, wl_dur=wl_dur, wl_is_inf=wl_is_inf)
 
-        if not slices:
-            if psa_pod_count > 0:
-                psa_totals["pods"] = float(psa_pod_count)
-            slices.append(
-                PodSetSlice(
-                    name="admission",
-                    pod_count=psa_pod_count,
-                    resources=psa_totals,
-                    cfg_dur_sec=wl_dur,
-                    is_infinite=wl_is_inf,
-                )
-            )
-        else:
-            existing_totals: dict[str, float] = {}
-            total_pods_cur = sum(s.pod_count for s in slices)
-            for s in slices:
-                for rk, rv in s.resources.items():
-                    existing_totals[rk] = existing_totals.get(rk, 0.0) + rv
-            extra_by_rk = {
-                rk: rv - existing_totals.get(rk, 0.0)
-                for rk, rv in psa_totals.items()
-                if rv > existing_totals.get(rk, 0.0)
-            }
-            if extra_by_rk or psa_pod_count > total_pods_cur:
-                updated_slices: list[PodSetSlice] = []
-                weight_denom = float(total_pods_cur) if total_pods_cur > 0 else float(len(slices))
-                for idx, s in enumerate(slices):
-                    new_res = dict(s.resources)
-                    weight = (float(s.pod_count) / weight_denom) if total_pods_cur > 0 else (1.0 / weight_denom)
-                    for rk, delta in extra_by_rk.items():
-                        new_res[rk] = new_res.get(rk, 0.0) + delta * weight
-                    new_cnt = s.pod_count
-                    if idx == 0 and psa_pod_count > total_pods_cur:
-                        new_cnt += psa_pod_count - total_pods_cur
-                        new_res["pods"] = float(new_cnt)
-                    updated_slices.append(
-                        PodSetSlice(
-                            name=s.name,
-                            pod_count=new_cnt,
-                            resources=new_res,
-                            cfg_dur_sec=s.cfg_dur_sec,
-                            is_infinite=s.is_infinite,
-                        )
-                    )
-                slices = updated_slices
-
-    # Supplement from instantiated Kubernetes Pod objects if resources or durations were only on Pods.
     valid_pods = [p for p in (assoc_pods or []) if isinstance(p, dict)]
     if valid_pods:
-        if not slices:
-            pod_res_totals: dict[str, float] = {"pods": float(len(valid_pods))}
-            pod_durs: list[float] = []
-            for pod in valid_pods:
-                p_anns = (pod.get("metadata") or {}).get("annotations") or {}
-                if str(p_anns.get("kueue-optimizer.gke.io/infinite-duration") or "").lower() != "true":
-                    p_dur = parse_positive_duration_annotation(
-                        p_anns, "kueue-optimizer.gke.io/pod-execution-time-seconds"
-                    )
-                    if p_dur is not None:
-                        pod_durs.append(p_dur)
-                for rk, rv in extract_pod_spec_resources(pod.get("spec")).items():
-                    pod_res_totals[rk] = pod_res_totals.get(rk, 0.0) + rv
-            slices.append(
-                PodSetSlice(
-                    name="pods",
-                    pod_count=len(valid_pods),
-                    resources=pod_res_totals,
-                    cfg_dur_sec=max(pod_durs) if pod_durs else wl_dur,
-                    is_infinite=wl_is_inf and not pod_durs,
-                )
-            )
-        else:
-            existing_totals = {}
-            total_pods = sum(s.pod_count for s in slices)
-            for s in slices:
-                for rk, rv in s.resources.items():
-                    existing_totals[rk] = existing_totals.get(rk, 0.0) + rv
-
-            pod_res_list = [extract_pod_spec_resources(p.get("spec")) for p in valid_pods]
-            all_pod_keys = {rk for pr in pod_res_list for rk in pr}
-            missing_key_totals: dict[str, float] = {}
-            if total_pods > 0:
-                for rk in all_pod_keys:
-                    if existing_totals.get(rk, 0.0) > 0.0:
-                        continue
-                    if len(pod_res_list) == total_pods:
-                        missing_key_totals[rk] = sum(pr.get(rk, 0.0) for pr in pod_res_list)
-                    else:
-                        missing_key_totals[rk] = max(pr.get(rk, 0.0) for pr in pod_res_list) * total_pods
-
-            all_pod_durs = [
-                d
-                for p in valid_pods
-                for p_anns in ((p.get("metadata") or {}).get("annotations") or {},)
-                if str(p_anns.get("kueue-optimizer.gke.io/infinite-duration") or "").lower() != "true"
-                for d in (
-                    parse_positive_duration_annotation(p_anns, "kueue-optimizer.gke.io/pod-execution-time-seconds"),
-                )
-                if d is not None
-            ]
-
-            updated_slices = []
-            for s in slices:
-                new_res = dict(s.resources)
-                if missing_key_totals and s.pod_count > 0 and total_pods > 0:
-                    weight = float(s.pod_count) / float(total_pods)
-                    for rk, total_v in missing_key_totals.items():
-                        new_res[rk] = total_v * weight
-                new_dur = s.cfg_dur_sec
-                new_is_inf = s.is_infinite
-                if new_dur is None and not new_is_inf:
-                    matched_pods = [p for p in valid_pods if _pod_matches_podset(p, s.name)]
-                    if matched_pods:
-                        matched_durs: list[float] = []
-                        matched_has_inf = False
-                        for p in matched_pods:
-                            p_anns = (p.get("metadata") or {}).get("annotations") or {}
-                            if str(p_anns.get("kueue-optimizer.gke.io/infinite-duration") or "").lower() == "true":
-                                matched_has_inf = True
-                                continue
-                            d = parse_positive_duration_annotation(
-                                p_anns, "kueue-optimizer.gke.io/pod-execution-time-seconds"
-                            )
-                            if d is not None:
-                                matched_durs.append(d)
-                        if matched_durs:
-                            new_dur = max(matched_durs)
-                        elif matched_has_inf:
-                            new_is_inf = True
-                    elif len(slices) == 1:
-                        if all_pod_durs:
-                            new_dur = max(all_pod_durs)
-                        elif any(
-                            str(((p.get("metadata") or {}).get("annotations") or {}).get("kueue-optimizer.gke.io/infinite-duration") or "").lower()
-                            == "true"
-                            for p in valid_pods
-                        ):
-                            new_is_inf = True
-                    elif (
-                        all_pod_durs
-                        and len(all_pod_durs) == len(valid_pods)
-                        and len(set(all_pod_durs)) == 1
-                    ):
-                        new_dur = all_pod_durs[0]
-                updated_slices.append(
-                    PodSetSlice(
-                        name=s.name,
-                        pod_count=s.pod_count,
-                        resources=new_res,
-                        cfg_dur_sec=new_dur,
-                        is_infinite=new_is_inf,
-                    )
-                )
-            slices = updated_slices
+        slices = _supplement_slices_from_pods(slices, valid_pods, wl_dur=wl_dur, wl_is_inf=wl_is_inf)
 
     return slices
 
@@ -673,31 +809,167 @@ def _integrate_cluster_capacity(
     return cap_res_sec, avg_cap
 
 
-def _index_pods_by_owner(pods: list[dict]) -> dict[tuple[str, str], list[dict]]:
+def _partition_and_index_pods(
+    pods: list[dict],
+) -> tuple[dict[tuple[str, str], list[dict]], list[dict]]:
+    """Single-pass pod indexer returning `(pods_by_wl_key, infra_pods)`."""
     pods_by_wl_key: dict[tuple[str, str], list[dict]] = {}
+    infra_pods: list[dict] = []
     for pod in pods:
         if not isinstance(pod, dict):
             continue
         p_meta = pod.get("metadata") or {}
         p_ns = str(p_meta.get("namespace") or "default")
+        if p_ns == "infra-pods":
+            infra_pods.append(pod)
+            continue
         if p_ns in SAT_SYSTEM_NAMESPACES:
             continue
         p_labels = p_meta.get("labels") or {}
         p_anns = p_meta.get("annotations") or {}
         candidate_keys: set[str] = set()
         for k_name in (
-            p_labels.get("kueue.x-k8s.io/prebuilt-workload-name"),
+            p_meta.get("name"),
+            p_anns.get("kueue.x-k8s.io/pod-group-name"),
             p_labels.get("kueue.x-k8s.io/pod-group-name"),
+            p_anns.get("kueue.x-k8s.io/prebuilt-workload-name"),
+            p_labels.get("kueue.x-k8s.io/prebuilt-workload-name"),
             p_anns.get("kueue.x-k8s.io/workload"),
+            p_anns.get("kueue.x-k8s.io/workload-slice-name"),
             p_labels.get("jobset.sigs.k8s.io/jobset-name"),
+            p_anns.get("jobset.sigs.k8s.io/jobset-name"),
             p_labels.get("batch.kubernetes.io/job-name"),
             p_labels.get("job-name"),
+            p_labels.get("leaderworkerset.sigs.k8s.io/name"),
+            p_labels.get("ray.io/cluster"),
+            p_labels.get("ray.io/job"),
         ):
             if k_name:
                 candidate_keys.add(str(k_name))
+        for oref in p_meta.get("ownerReferences") or ():
+            if (
+                isinstance(oref, dict)
+                and str(oref.get("kind") or "") in _POD_OWNER_REF_KINDS
+                and oref.get("name")
+            ):
+                candidate_keys.add(str(oref["name"]))
         for k_name in candidate_keys:
             pods_by_wl_key.setdefault((p_ns, k_name), []).append(pod)
+    return pods_by_wl_key, infra_pods
+
+
+def _index_pods_by_owner(pods: list[dict]) -> dict[tuple[str, str], list[dict]]:
+    pods_by_wl_key, _ = _partition_and_index_pods(pods)
     return pods_by_wl_key
+
+
+def _running_effective_duration(
+    t_start: float,
+    start_epoch: float,
+    end_epoch: float,
+    cfg_dur: float | None,
+) -> tuple[float, float]:
+    """Return `(d_eff, d_full)` for an active pod/workload running uninterrupted at `end_epoch`."""
+    start_f = float(start_epoch)
+    end_f = float(end_epoch)
+    effective_start = max(start_f, min(float(t_start), end_f))
+    elapsed = max(0.0, end_f - effective_start)
+    if cfg_dur is not None and cfg_dur > 0.0:
+        d_full = float(cfg_dur)
+        return min(d_full, elapsed), d_full
+    return elapsed, elapsed
+
+
+def _resolve_pod_start_epoch(
+    pod: dict,
+    *,
+    t_admit: float,
+    requeue_cnt: int,
+) -> float:
+    """Resolve a Pod's effective execution start without crediting scheduling-gate queue wait or pre-eviction time."""
+    p_meta = pod.get("metadata") or {}
+    p_status = pod.get("status") or {}
+    pod_start_raw = parse_rfc3339_epoch(p_status.get("startTime"))
+    if pod_start_raw is not None:
+        pod_start = pod_start_raw
+    else:
+        # Never fall back to pre-admission `creationTimestamp` (which includes scheduling-gate queue wait).
+        pod_created = parse_rfc3339_epoch(p_meta.get("creationTimestamp"))
+        pod_start = max(t_admit, pod_created) if pod_created is not None else t_admit
+    if requeue_cnt > 0 and pod_start < t_admit:
+        pod_start = t_admit
+    return pod_start
+
+
+def _credit_podset_per_pod(
+    ps: PodSetSlice,
+    distinct_pods: list[dict],
+    *,
+    t_admit: float,
+    requeue_cnt: int,
+    start_epoch: float,
+    end_epoch: float,
+    default_finish_epoch: float,
+    eff_res_sec: dict[str, float],
+    full_res_sec: dict[str, float],
+) -> None:
+    """Accumulate per-pod effective and full-duration resource-seconds for a single PodSet."""
+    if ps.pod_count <= 0 or not ps.resources or not distinct_pods:
+        return
+    start_f = float(start_epoch)
+    end_f = float(end_epoch)
+    per_pod_res = {rk: rv / float(ps.pod_count) for rk, rv in ps.resources.items()}
+    for pod in distinct_pods:
+        p_status = pod.get("status") or {}
+        p_phase = str(p_status.get("phase") or "")
+        pod_start = _resolve_pod_start_epoch(pod, t_admit=t_admit, requeue_cnt=requeue_cnt)
+        if p_phase == "Succeeded":
+            pod_fin = _pod_terminated_finish_epoch(pod)
+            t_pfin = pod_fin if pod_fin is not None else default_finish_epoch
+            # Skip out-of-window Succeeded pods before completed_effective_duration so d_full is not inflated.
+            if t_pfin <= start_f or pod_start >= end_f:
+                continue
+            d_eff_pod, d_full_pod = completed_effective_duration(
+                pod_start, t_pfin, start_f, end_f, ps.cfg_dur_sec
+            )
+        elif p_phase == "Running" and pod_start < end_f:
+            d_eff_pod, d_full_pod = _running_effective_duration(
+                pod_start, start_f, end_f, ps.cfg_dur_sec
+            )
+        else:
+            continue
+        for rk, r_amt in per_pod_res.items():
+            eff_res_sec[rk] = eff_res_sec.get(rk, 0.0) + r_amt * d_eff_pod
+            full_res_sec[rk] = full_res_sec.get(rk, 0.0) + r_amt * d_full_pod
+
+
+def _partition_pods_by_podset(pods: list[dict], slices: list[PodSetSlice]) -> dict[str, list[dict]]:
+    """Bucket pods by matched PodSet name in a single pass when a Workload has multiple PodSets."""
+    by_ps: dict[str, list[dict]] = {ps.name: [] for ps in slices}
+    for pod in pods:
+        if not isinstance(pod, dict):
+            continue
+        for ps in slices:
+            if _pod_matches_podset(pod, ps.name):
+                by_ps[ps.name].append(pod)
+                break
+    return by_ps
+
+
+def _is_resubmitted_t0_preemption(wl: dict, meta: dict) -> bool:
+    if str((meta.get("annotations") or {}).get(ANN_PREEMPTED_T0_RESUBMIT) or "").lower() == "true":
+        return True
+    return any(
+        isinstance(ps, dict)
+        and str(
+            (((ps.get("template") or {}).get("metadata") or {}).get("annotations") or {}).get(
+                ANN_PREEMPTED_T0_RESUBMIT
+            )
+            or ""
+        ).lower()
+        == "true"
+        for ps in ((wl.get("spec") or {}).get("podSets") or [])
+    )
 
 
 def classify_workload_for_saturation(
@@ -709,18 +981,13 @@ def classify_workload_for_saturation(
     """Classify one Kueue Workload and compute its per-PodSet effective/full resource-seconds."""
     meta = wl.get("metadata") or {}
     pods = assoc_pods or []
-    eval_end_with_tol = float(end_epoch) + 2.0
+    start_f = float(start_epoch)
+    end_f = float(end_epoch)
+    eval_end_with_tol = end_f + 2.0
 
     slices = extract_workload_podset_slices(wl, assoc_pods=pods)
     wl_pod_count = sum(s.pod_count for s in slices)
-
     pod_phases = [str((p.get("status") or {}).get("phase") or "") for p in pods]
-    pod_start_epochs = [
-        ts
-        for p in pods
-        for ts in (parse_rfc3339_epoch((p.get("status") or {}).get("startTime")),)
-        if ts is not None
-    ]
 
     st = wl.get("status") or {}
     conds = {
@@ -737,16 +1004,12 @@ def classify_workload_for_saturation(
     is_finished_true = bool(c_finished and str(c_finished.get("status")) == "True")
     fin_reason = str((c_finished or {}).get("reason") or "").lower()
     fin_msg = str((c_finished or {}).get("message") or "").lower()
-    is_failed_finish = any(
-        tok in fin_reason or tok in fin_msg
-        for tok in ("fail", "error", "timeout", "ownernotfound", "outofsync")
-    )
-    has_failed_pods = any(ph == "Failed" for ph in pod_phases) and not all(
-        ph == "Succeeded" for ph in pod_phases if ph
-    )
+    is_failed_finish = any(tok in fin_reason or tok in fin_msg for tok in _FAILED_FINISH_TOKENS)
+    has_failed_pods = "Failed" in pod_phases
+    has_pending_pods = "Pending" in pod_phases
     # Finished with an explicit success reason: any failed Pod was replaced (node failure, TAS hot-swap)
     # and the replacement completed, so the Workload itself was never interrupted.
-    is_succeeded_finish = is_finished_true and fin_reason == "succeeded"
+    is_succeeded_finish = is_finished_true and fin_reason in _SUCCEEDED_FINISH_REASONS
 
     is_evicted_true = bool(c_evicted and str(c_evicted.get("status")) == "True")
     is_preempted_true = bool(c_preempted and str(c_preempted.get("status")) == "True")
@@ -754,25 +1017,47 @@ def classify_workload_for_saturation(
     is_admitted_true = bool(c_admitted and str(c_admitted.get("status")) == "True")
     requeue_cnt = int(((st.get("requeueState") or {}).get("count")) or 0)
 
-    t_admit = (
-        (parse_rfc3339_epoch((c_admitted or {}).get("lastTransitionTime")) if is_admitted_true else None)
-        or (min(pod_start_epochs) if pod_start_epochs else None)
-        or (parse_rfc3339_epoch((c_quota or {}).get("lastTransitionTime")) if is_admitted_true else None)
-        or parse_rfc3339_epoch(meta.get("creationTimestamp"))
-        or float(start_epoch)
-    )
+    c_admitted_ts = parse_rfc3339_epoch((c_admitted or {}).get("lastTransitionTime")) if is_admitted_true else None
+    if c_admitted_ts is not None:
+        t_admit = c_admitted_ts
+    else:
+        # Lazily parse non-Failed pod startTimes only when c_admitted timestamp is absent.
+        pod_start_epochs = [
+            ts
+            for p, ph in zip(pods, pod_phases)
+            if ph != "Failed"
+            for ts in (parse_rfc3339_epoch((p.get("status") or {}).get("startTime")),)
+            if ts is not None
+        ]
+        c_quota_ts = parse_rfc3339_epoch((c_quota or {}).get("lastTransitionTime")) if is_admitted_true else None
+        t_created = parse_rfc3339_epoch(meta.get("creationTimestamp"))
+        if pod_start_epochs:
+            t_admit = min(pod_start_epochs)
+        elif c_quota_ts is not None:
+            t_admit = c_quota_ts
+        elif t_created is not None:
+            t_admit = t_created
+        else:
+            t_admit = start_f
     t_evicted = parse_rfc3339_epoch((c_evicted or {}).get("lastTransitionTime"))
     if requeue_cnt > 0 and t_evicted is not None and t_evicted > t_admit:
         t_admit = t_evicted
 
-    t_finish = parse_rfc3339_epoch((c_finished or {}).get("lastTransitionTime")) or float(end_epoch)
+    c_finished_ts = parse_rfc3339_epoch((c_finished or {}).get("lastTransitionTime"))
+    all_pods_succeeded = bool(pod_phases) and all(ph == "Succeeded" for ph in pod_phases)
+    if c_finished_ts is not None:
+        t_finish = c_finished_ts
+    elif all_pods_succeeded:
+        pod_fin_epochs = [tf for p in pods for tf in (_pod_terminated_finish_epoch(p),) if tf is not None]
+        t_finish = max(pod_fin_epochs) if pod_fin_epochs else end_f
+    else:
+        t_finish = end_f
 
     # Ignore out-of-window completions (finished at/before start_epoch or admitted at/after end_epoch)
-    if is_finished_true and (t_finish <= float(start_epoch) or t_admit >= float(end_epoch)):
+    if is_finished_true and (t_finish <= start_f or t_admit >= end_f):
         return WorkloadSaturationClassification(outcome="out_of_window", pod_count=wl_pod_count)
 
     # Case 1: Fully completed (succeeded) during the evaluation window
-    all_pods_succeeded = bool(pod_phases) and all(ph == "Succeeded" for ph in pod_phases)
     if (
         is_finished_true
         and not is_evicted_true
@@ -785,24 +1070,57 @@ def classify_workload_for_saturation(
         and not is_evicted_true
         and not is_preempted_true
         and not is_failed_finish
+        and t_finish <= eval_end_with_tol
     ):
-        if t_finish <= float(start_epoch) or t_admit >= float(end_epoch):
+        if t_finish <= start_f or t_admit >= end_f:
             return WorkloadSaturationClassification(outcome="out_of_window", pod_count=wl_pod_count)
         eff_res_sec: dict[str, float] = {}
         full_res_sec: dict[str, float] = {}
         is_single_ps = len(slices) == 1
+        pods_by_ps = _partition_pods_by_podset(pods, slices) if (pods and not is_single_ps) else None
         for ps in slices:
             if not ps.resources:
                 continue
-            ps_cfg_dur = _wave_adjusted_cfg_dur(
-                ps, pods, is_single_podset=is_single_ps, allowed_phases=("Succeeded",)
+            ps_pods = pods if is_single_ps else (pods_by_ps.get(ps.name, []) if pods_by_ps is not None else [])
+            distinct_succ_pods = (
+                _distinct_podset_pods(
+                    ps_pods, ps.name, is_single_podset=True, allowed_phases=("Succeeded",)
+                )
+                if ps.pod_count > 0 and pods
+                else []
             )
-            d_eff, d_full = completed_effective_duration(
-                t_admit, t_finish, start_epoch, end_epoch, ps_cfg_dur
-            )
-            for rk, r_amt in ps.resources.items():
-                eff_res_sec[rk] = eff_res_sec.get(rk, 0.0) + r_amt * d_eff
-                full_res_sec[rk] = full_res_sec.get(rk, 0.0) + r_amt * d_full
+            if ps.pod_count > 0 and pods and (has_failed_pods or len(distinct_succ_pods) > ps.pod_count):
+                _credit_podset_per_pod(
+                    ps,
+                    distinct_succ_pods,
+                    t_admit=t_admit,
+                    requeue_cnt=requeue_cnt,
+                    start_epoch=start_f,
+                    end_epoch=end_f,
+                    default_finish_epoch=t_finish,
+                    eff_res_sec=eff_res_sec,
+                    full_res_sec=full_res_sec,
+                )
+            else:
+                ps_cfg_dur = ps.cfg_dur_sec
+                if (
+                    not pods
+                    and ps_cfg_dur is not None
+                    and ps_cfg_dur > 0.0
+                    and ps.requested_pod_count is not None
+                    and ps.requested_pod_count > ps.pod_count > 0
+                ):
+                    wall_dur = max(0.0, t_finish - t_admit)
+                    if wall_dur >= ps_cfg_dur * 1.5:
+                        max_waves = math.ceil(ps.requested_pod_count / ps.pod_count)
+                        est_waves = min(max_waves, max(1, int(round(wall_dur / ps_cfg_dur))))
+                        ps_cfg_dur = ps_cfg_dur * float(est_waves)
+                d_eff, d_full = completed_effective_duration(
+                    t_admit, t_finish, start_f, end_f, ps_cfg_dur
+                )
+                for rk, r_amt in ps.resources.items():
+                    eff_res_sec[rk] = eff_res_sec.get(rk, 0.0) + r_amt * d_eff
+                    full_res_sec[rk] = full_res_sec.get(rk, 0.0) + r_amt * d_full
         return WorkloadSaturationClassification(
             outcome="completed",
             pod_count=wl_pod_count,
@@ -820,68 +1138,41 @@ def classify_workload_for_saturation(
         and not is_evicted_true
         and not is_preempted_true
         and not is_failed_finish
+        and (not is_finished_true or t_finish > eval_end_with_tol)
         and has_active_pods
-        and t_admit < float(end_epoch)
+        and t_admit < end_f
     ):
-        effective_start = max(float(start_epoch), min(float(t_admit), float(end_epoch)))
-        elapsed_uninterrupted = max(0.0, float(end_epoch) - effective_start)
         eff_res_sec = {}
         full_res_sec = {}
         is_single_ps = len(slices) == 1
+        pods_by_ps = _partition_pods_by_podset(pods, slices) if (pods and not is_single_ps) else None
         for ps in slices:
             if not ps.resources:
                 continue
+            ps_pods = pods if is_single_ps else (pods_by_ps.get(ps.name, []) if pods_by_ps is not None else [])
             distinct_active_pods = (
                 _distinct_podset_pods(
-                    pods,
-                    ps.name,
-                    is_single_podset=is_single_ps,
-                    allowed_phases=("Running", "Succeeded"),
+                    ps_pods, ps.name, is_single_podset=True, allowed_phases=("Running", "Succeeded")
                 )
                 if ps.pod_count > 0 and pods
                 else []
             )
-            if len(distinct_active_pods) > ps.pod_count > 0 or (has_failed_pods and distinct_active_pods):
-                # Multi-wave PodSet actively executing a later wave, or a PodSet with replaced failed
-                # Pods: sum per-pod contributions so uneven final waves, in-progress pods, inter-wave
-                # gaps, and the time before a replacement Pod started are never over-credited.
-                per_pod_res = {rk: rv / float(ps.pod_count) for rk, rv in ps.resources.items()}
-                for pod in distinct_active_pods:
-                    p_meta = pod.get("metadata") or {}
-                    p_status = pod.get("status") or {}
-                    p_phase = str(p_status.get("phase") or "")
-                    pod_start = (
-                        parse_rfc3339_epoch(p_status.get("startTime"))
-                        or parse_rfc3339_epoch(p_meta.get("creationTimestamp"))
-                        or t_admit
-                    )
-                    if p_phase == "Succeeded":
-                        pod_fin = _pod_terminated_finish_epoch(pod)
-                        t_pfin = pod_fin if pod_fin is not None else float(end_epoch)
-                        d_eff_pod, d_full_pod = completed_effective_duration(
-                            pod_start, t_pfin, start_epoch, end_epoch, ps.cfg_dur_sec
-                        )
-                    elif pod_start < float(end_epoch):
-                        eff_pod_start = max(float(start_epoch), min(float(pod_start), float(end_epoch)))
-                        pod_elapsed = max(0.0, float(end_epoch) - eff_pod_start)
-                        if ps.cfg_dur_sec is not None and ps.cfg_dur_sec > 0.0:
-                            d_eff_pod = min(float(ps.cfg_dur_sec), pod_elapsed)
-                            d_full_pod = float(ps.cfg_dur_sec)
-                        else:
-                            d_eff_pod = pod_elapsed
-                            d_full_pod = pod_elapsed
-                    else:
-                        continue
-                    for rk, r_amt in per_pod_res.items():
-                        eff_res_sec[rk] = eff_res_sec.get(rk, 0.0) + r_amt * d_eff_pod
-                        full_res_sec[rk] = full_res_sec.get(rk, 0.0) + r_amt * d_full_pod
+            if ps.pod_count > 0 and pods and (
+                has_failed_pods or has_pending_pods or len(distinct_active_pods) >= ps.pod_count
+            ):
+                _credit_podset_per_pod(
+                    ps,
+                    distinct_active_pods,
+                    t_admit=t_admit,
+                    requeue_cnt=requeue_cnt,
+                    start_epoch=start_f,
+                    end_epoch=end_f,
+                    default_finish_epoch=end_f,
+                    eff_res_sec=eff_res_sec,
+                    full_res_sec=full_res_sec,
+                )
             else:
-                if ps.cfg_dur_sec is not None and ps.cfg_dur_sec > 0.0:
-                    d_eff = min(float(ps.cfg_dur_sec), elapsed_uninterrupted)
-                    d_full = float(ps.cfg_dur_sec)
-                else:
-                    d_eff = elapsed_uninterrupted
-                    d_full = elapsed_uninterrupted
+                d_eff, d_full = _running_effective_duration(t_admit, start_f, end_f, ps.cfg_dur_sec)
                 for rk, r_amt in ps.resources.items():
                     eff_res_sec[rk] = eff_res_sec.get(rk, 0.0) + r_amt * d_eff
                     full_res_sec[rk] = full_res_sec.get(rk, 0.0) + r_amt * d_full
@@ -893,26 +1184,13 @@ def classify_workload_for_saturation(
         )
 
     # Case 3: Interrupted by preemption/reclaim/eviction/failure vs admitted-with-pending-pods vs unadmitted
-    is_resubmitted_t0_preemption = str(
-        (meta.get("annotations") or {}).get("kueue-optimizer.gke.io/preempted-t0-resubmit") or ""
-    ).lower() == "true" or any(
-        isinstance(ps, dict)
-        and str(
-            (((ps.get("template") or {}).get("metadata") or {}).get("annotations") or {}).get(
-                "kueue-optimizer.gke.io/preempted-t0-resubmit"
-            )
-            or ""
-        ).lower()
-        == "true"
-        for ps in ((wl.get("spec") or {}).get("podSets") or [])
-    )
     was_interrupted = (
         is_evicted_true
         or is_preempted_true
         or is_failed_finish
         or has_failed_pods
         or requeue_cnt > 0
-        or is_resubmitted_t0_preemption
+        or _is_resubmitted_t0_preemption(wl, meta)
     )
     if was_interrupted:
         outcome = "excluded_interrupted"
@@ -974,7 +1252,6 @@ def _accumulate_kueue_workloads(
             for oname in owner_names:
                 if (wl_ns, oname) in pods_by_wl_key:
                     raw_assoc_pods.extend(pods_by_wl_key[(wl_ns, oname)])
-                    break
         seen_pod_ids: set[str] = set()
         assoc_pods: list[dict] = []
         for p in raw_assoc_pods:
@@ -1014,12 +1291,14 @@ def _accumulate_kueue_workloads(
 
 def _accumulate_infra_pods(
     acc: _SaturationAccumulator,
-    pods: list[dict],
+    infra_pods: list[dict],
     start_epoch: float,
     end_epoch: float,
 ) -> None:
     """Account for pre-existing t0 running pods in namespace 'infra-pods'."""
-    for pod in pods:
+    start_f = float(start_epoch)
+    end_f = float(end_epoch)
+    for pod in infra_pods:
         if not isinstance(pod, dict):
             continue
         p_meta = pod.get("metadata") or {}
@@ -1035,41 +1314,58 @@ def _accumulate_infra_pods(
         p_anns = p_meta.get("annotations") or {}
         cfg_dur = (
             None
-            if str(p_anns.get("kueue-optimizer.gke.io/infinite-duration") or "").lower() == "true"
-            else parse_positive_duration_annotation(
-                p_anns, "kueue-optimizer.gke.io/pod-execution-time-seconds"
-            )
+            if str(p_anns.get(ANN_INFINITE_DURATION) or "").lower() == "true"
+            else parse_positive_duration_annotation(p_anns, ANN_POD_EXEC_TIME)
         )
         phase = str(p_status.get("phase") or "")
-        t_start = (
-            parse_rfc3339_epoch(p_status.get("startTime"))
-            or parse_rfc3339_epoch(p_meta.get("creationTimestamp"))
-            or float(start_epoch)
-        )
+        t_start_raw = parse_rfc3339_epoch(p_status.get("startTime"))
+        if t_start_raw is not None:
+            t_start = t_start_raw
+        else:
+            t_created = parse_rfc3339_epoch(p_meta.get("creationTimestamp"))
+            t_start = t_created if t_created is not None else start_f
         t_pod_fin = _pod_terminated_finish_epoch(pod)
 
         if phase == "Succeeded":
-            if (t_pod_fin is not None and t_pod_fin <= float(start_epoch)) or t_start >= float(end_epoch):
+            if (t_pod_fin is not None and t_pod_fin <= start_f) or t_start >= end_f:
                 continue
             acc.cnt_infra_completed += 1
-            t_pfin = t_pod_fin if t_pod_fin is not None else float(end_epoch)
-            d_eff, d_full = completed_effective_duration(t_start, t_pfin, start_epoch, end_epoch, cfg_dur)
+            t_pfin = t_pod_fin if t_pod_fin is not None else end_f
+            d_eff, d_full = completed_effective_duration(t_start, t_pfin, start_f, end_f, cfg_dur)
             for rk, r_amt in per_pod_res.items():
                 acc.eff_res_sec_completed[rk] = acc.eff_res_sec_completed.get(rk, 0.0) + r_amt * d_eff
                 acc.full_dur_res_sec_qual[rk] = acc.full_dur_res_sec_qual.get(rk, 0.0) + r_amt * d_full
-        elif phase == "Running" and t_start < float(end_epoch):
+        elif phase == "Running" and t_start < end_f:
             acc.cnt_infra_active += 1
-            effective_start = max(float(start_epoch), min(float(t_start), float(end_epoch)))
-            elapsed_uninterrupted = max(0.0, float(end_epoch) - effective_start)
-            if cfg_dur is not None and cfg_dur > 0.0:
-                d_eff = min(float(cfg_dur), elapsed_uninterrupted)
-                d_full = float(cfg_dur)
-            else:
-                d_eff = elapsed_uninterrupted
-                d_full = elapsed_uninterrupted
+            d_eff, d_full = _running_effective_duration(t_start, start_f, end_f, cfg_dur)
             for rk, r_amt in per_pod_res.items():
                 acc.eff_res_sec_active[rk] = acc.eff_res_sec_active.get(rk, 0.0) + r_amt * d_eff
                 acc.full_dur_res_sec_qual[rk] = acc.full_dur_res_sec_qual.get(rk, 0.0) + r_amt * d_full
+
+
+def _merge_saturation_accumulators(accumulators: list[_SaturationAccumulator]) -> _SaturationAccumulator:
+    """Sum multiple per-cluster saturation accumulators into one fleet accumulator."""
+    merged = _SaturationAccumulator()
+    for a in accumulators:
+        for rk, val in a.eff_res_sec_completed.items():
+            merged.eff_res_sec_completed[rk] = merged.eff_res_sec_completed.get(rk, 0.0) + val
+        for rk, val in a.eff_res_sec_active.items():
+            merged.eff_res_sec_active[rk] = merged.eff_res_sec_active.get(rk, 0.0) + val
+        for rk, val in a.full_dur_res_sec_qual.items():
+            merged.full_dur_res_sec_qual[rk] = merged.full_dur_res_sec_qual.get(rk, 0.0) + val
+        merged.cnt_completed += a.cnt_completed
+        merged.cnt_active_end += a.cnt_active_end
+        merged.cnt_excluded_interrupted += a.cnt_excluded_interrupted
+        merged.cnt_admitted_pending_pods += a.cnt_admitted_pending_pods
+        merged.cnt_pending += a.cnt_pending
+        merged.pods_completed += a.pods_completed
+        merged.pods_active_end += a.pods_active_end
+        merged.pods_excluded_interrupted += a.pods_excluded_interrupted
+        merged.pods_admitted_pending_pods += a.pods_admitted_pending_pods
+        merged.pods_pending += a.pods_pending
+        merged.cnt_infra_completed += a.cnt_infra_completed
+        merged.cnt_infra_active += a.cnt_infra_active
+    return merged
 
 
 def _format_saturation_report(
@@ -1137,9 +1433,40 @@ def _format_saturation_report(
         f"active_at_end={acc.cnt_active_end} [{acc.pods_active_end} pods]){infra_part} | "
         f"Excluded (preempted/reclaimed/failed): {acc.cnt_excluded_interrupted} [{acc.pods_excluded_interrupted} pods]"
         f"{admitted_pending_part} | "
-        f"Unadmitted: {unadmitted_str}"
+        f"Unadmitted: {unadmitted_str}\n"
+        "    Note: CLUSTER CAP reflects physical installed capacity (including unhealthy/tainted nodes)."
     )
     return rows, subtitle
+
+
+def compute_saturation_components(
+    snapshot: dict | None,
+    start_epoch: float,
+    end_epoch: float,
+) -> tuple[dict[str, float], dict[str, float], _SaturationAccumulator] | None:
+    """Compute raw `(cap_res_sec, avg_cap, accumulator)` for a single cluster snapshot."""
+    eval_duration = max(0.0, float(end_epoch) - float(start_epoch))
+    if not snapshot or eval_duration <= 0.0:
+        return None
+
+    nodes = snapshot.get("nodes") or []
+    node_timeline = snapshot.get("nodeCapacityTimeline") or None
+    workloads = snapshot.get("workloads") or []
+    pods = snapshot.get("pods") or []
+    if not nodes and not node_timeline:
+        return None
+
+    cap_res_sec, avg_cap = _integrate_cluster_capacity(
+        nodes, start_epoch, end_epoch, node_timeline=node_timeline
+    )
+    if not cap_res_sec:
+        return None
+
+    pods_by_wl_key, infra_pods = _partition_and_index_pods(pods)
+    acc = _SaturationAccumulator()
+    _accumulate_kueue_workloads(acc, workloads, pods_by_wl_key, start_epoch, end_epoch)
+    _accumulate_infra_pods(acc, infra_pods, start_epoch, end_epoch)
+    return cap_res_sec, avg_cap, acc
 
 
 def report_effective_uninterrupted_saturation(
@@ -1158,24 +1485,8 @@ def report_effective_uninterrupted_saturation(
       - Unadmitted / pending workloads.
     """
     eval_duration = max(0.0, float(end_epoch) - float(start_epoch))
-    if not snapshot or eval_duration <= 0.0:
+    components = compute_saturation_components(snapshot, start_epoch, end_epoch)
+    if components is None:
         return [], ""
-
-    nodes = snapshot.get("nodes") or []
-    node_timeline = snapshot.get("nodeCapacityTimeline") or None
-    workloads = snapshot.get("workloads") or []
-    pods = snapshot.get("pods") or []
-    if not nodes and not node_timeline:
-        return [], ""
-
-    cap_res_sec, avg_cap = _integrate_cluster_capacity(
-        nodes, start_epoch, end_epoch, node_timeline=node_timeline
-    )
-    if not cap_res_sec:
-        return [], ""
-
-    pods_by_wl_key = _index_pods_by_owner(pods)
-    acc = _SaturationAccumulator()
-    _accumulate_kueue_workloads(acc, workloads, pods_by_wl_key, start_epoch, end_epoch)
-    _accumulate_infra_pods(acc, pods, start_epoch, end_epoch)
+    cap_res_sec, avg_cap, acc = components
     return _format_saturation_report(cap_res_sec, avg_cap, acc, eval_duration)

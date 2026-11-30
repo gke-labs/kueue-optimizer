@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -28,6 +30,35 @@ import urllib.request
 
 from chamber.constants import DEPLOY_DIR, NODEPORT_MAX, NODEPORT_MIN
 from chamber.parsers import docker_image_exists_locally, parse_image_ref
+
+
+def _is_localhost_port_open(port: int, timeout: float = 0.25) -> bool:
+    """Return True if 127.0.0.1:<port> is currently bound by an active listener."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", int(port)))
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.EADDRINUSE, errno.EACCES):
+            return True
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+                return True
+        except OSError:
+            return False
+    finally:
+        sock.close()
+
+
+def _wait_localhost_port_free(port: int, wait_sec: float = 1.5) -> bool:
+    deadline = time.monotonic() + max(0.0, wait_sec)
+    while True:
+        if not _is_localhost_port_open(port, timeout=0.2):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
 
 
 class ChamberRegistryMixin:
@@ -52,16 +83,17 @@ class ChamberRegistryMixin:
             name = str(meta.get("name") or "")
             for p in (item.get("spec") or {}).get("ports") or []:
                 np = p.get("nodePort")
-                if not np:
+                if not np or isinstance(np, bool):
                     continue
                 np_int = int(np)
                 if ns == self.chamber_namespace and name == "kwok-registry":
                     self.registry_port = np_int
+                    self._registry_port_resolved = True
                     return np_int
-                if ns != self.chamber_namespace:
-                    other_used_nodeports[np_int] = f"{ns}/{name}"
+                other_used_nodeports[np_int] = f"{ns}/{name}"
 
         if self.registry_port not in other_used_nodeports:
+            self._registry_port_resolved = True
             return self.registry_port
 
         if self._explicit_registry_port is not None:
@@ -77,6 +109,7 @@ class ChamberRegistryMixin:
             cand = NODEPORT_MIN + ((prev_port - NODEPORT_MIN + offset) % (NODEPORT_MAX - NODEPORT_MIN + 1))
             if cand not in other_used_nodeports:
                 self.registry_port = cand
+                self._registry_port_resolved = True
                 print(
                     f"    Note: NodePort {prev_port} is in use by '{holder}'; "
                     f"selected free per-chamber registry NodePort {cand} for '{self.chamber_namespace}'.",
@@ -88,7 +121,7 @@ class ChamberRegistryMixin:
     def stage_registry_only(self, timeout_sec: float = 180.0) -> str:
         """Deploy Namespace + per-chamber in-memory kwok-registry before full chamber rollout and wait until ready."""
         self._ensure_namespace_safe_for_apply(record_creation=False)
-        self._resolve_cluster_registry_port(check_cluster=True)
+        self._resolve_cluster_registry_port(check_cluster=not getattr(self, "_registry_port_resolved", False))
         stage_dir = Path(tempfile.mkdtemp(prefix="kueue-optimizer-registry-stage-"))
         try:
             shutil.copy2(DEPLOY_DIR / "base" / "namespace.yaml", stage_dir / "namespace.yaml")
@@ -151,9 +184,15 @@ class ChamberRegistryMixin:
 
     def ensure_registry_connection(self, timeout_sec: float = 45.0) -> str:
         """Ensure local port-forward 127.0.0.1:<registry_port> -> svc/kwok-registry:5000 is active."""
-        self._resolve_cluster_registry_port(check_cluster=True)
+        self._resolve_cluster_registry_port(check_cluster=not getattr(self, "_registry_port_resolved", False))
         with self._pf_lock:
-            if self._probe_registry_ready(self.registry_port, timeout=1.5):
+            # Never reuse an unverified localhost listener owned by another chamber/process.
+            if (
+                self._registry_pf_proc is not None
+                and self._registry_pf_proc.poll() is None
+                and getattr(self, "_registry_pf_port", None) == self.registry_port
+                and self._probe_registry_ready(self.registry_port, timeout=1.5)
+            ):
                 return f"localhost:{self.registry_port}"
 
             if self._registry_pf_proc is not None:
@@ -166,8 +205,15 @@ class ChamberRegistryMixin:
                     except Exception:
                         pass
                 self._registry_pf_proc = None
+                self._registry_pf_port = None
 
             self._pkill_chamber_port_forward("kwok-registry", f"{self.registry_port}:5000")
+
+            if not _wait_localhost_port_free(self.registry_port, wait_sec=1.5):
+                raise RuntimeError(
+                    f"Local port 127.0.0.1:{self.registry_port} is already in use by another process/chamber; "
+                    f"refusing to connect to an unverified registry for namespace '{self.chamber_namespace}'."
+                )
 
             deadline = time.monotonic() + timeout_sec
             while time.monotonic() < deadline:
@@ -184,13 +230,28 @@ class ChamberRegistryMixin:
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
+                    self._registry_pf_port = self.registry_port
                 for _ in range(10):
-                    if self._probe_registry_ready(self.registry_port, timeout=1.5):
-                        return f"localhost:{self.registry_port}"
                     if self._registry_pf_proc.poll() is not None:
+                        break
+                    if self._probe_registry_ready(self.registry_port, timeout=1.5):
+                        if self._registry_pf_proc.poll() is None:
+                            return f"localhost:{self.registry_port}"
                         break
                     time.sleep(0.3)
                 time.sleep(0.5)
+
+            if self._registry_pf_proc is not None:
+                try:
+                    self._registry_pf_proc.terminate()
+                    self._registry_pf_proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        self._registry_pf_proc.kill()
+                    except Exception:
+                        pass
+                self._registry_pf_proc = None
+                self._registry_pf_port = None
 
         raise RuntimeError(
             f"Timed out waiting to connect to per-chamber registry svc/kwok-registry in namespace "
@@ -313,7 +374,7 @@ class ChamberRegistryMixin:
 
     def _prepare_adhoc_kueue_image_before_deploy(self) -> None:
         """If kueue_build_dir or a local Docker kueue_image is configured, stage registry & push before deploy."""
-        if self.kueue_build_dir is not None:
+        if self.kueue_build_dir is not None and not getattr(self, "_skip_kueue_build", False):
             target_ref, digest = self.build_and_push_kueue_image(
                 kueue_src_dir=self.kueue_build_dir,
                 tag="adhoc",

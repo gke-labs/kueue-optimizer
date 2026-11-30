@@ -21,7 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -39,16 +39,34 @@ import (
 	kueueclientset "sigs.k8s.io/kueue/client-go/clientset/versioned"
 )
 
+const (
+	// EnvHashSalt configures a shared cross-cluster HMAC salt when --hash-names is enabled.
+	EnvHashSalt = "KUEUE_OPTIMIZER_HASH_SALT"
+	// EnvReadyFile configures an optional path where an atomic readiness marker is written
+	// once initial t0 sync, log fsync, and initial watcher setup complete.
+	EnvReadyFile = "KUEUE_OPTIMIZER_READY_FILE"
+	// minHashSaltLength enforces minimum entropy for operator-supplied KUEUE_OPTIMIZER_HASH_SALT values.
+	minHashSaltLength = 16
+)
+
 func parseIntervalArg(raw string) (time.Duration, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 60 * time.Second, nil
 	}
 	if secs, err := strconv.ParseFloat(raw, 64); err == nil {
-		if secs <= 0 {
-			return 0, fmt.Errorf("interval must be > 0, got %s", raw)
+		if math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 {
+			return 0, fmt.Errorf("interval must be a finite number > 0, got %s", raw)
 		}
-		return time.Duration(secs * float64(time.Second)), nil
+		maxSecs := float64(math.MaxInt64 / int64(time.Second))
+		if secs > maxSecs {
+			return 0, fmt.Errorf("interval %s exceeds maximum duration", raw)
+		}
+		d := time.Duration(secs * float64(time.Second))
+		if d <= 0 {
+			return 0, fmt.Errorf("interval %s is too small (must be >= 1ns)", raw)
+		}
+		return d, nil
 	}
 	d, err := time.ParseDuration(raw)
 	if err != nil {
@@ -144,8 +162,8 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	fs.StringVar(&infraFile, "infra-file", "infra.json", "Path (or filename in --output-dir) for infrastructure & pod scrape events")
 	fs.StringVar(&workflowsFile, "workflows-file", "workflows.json", "Path (or filename in --output-dir) for workflow creation/update events")
 	fs.StringVar(&executionTimeFile, "execution-time-file", "execution-time.json", "Path (or filename in --output-dir) for workload execution time events")
-	fs.StringVar(&kueueNamespace, "kueue-namespace", DefaultKueueNamespace, "Namespace containing Kueue's controller ConfigMap (empty string disables ConfigMap scraping)")
-	fs.StringVar(&kueueConfigMap, "kueue-configmap", DefaultKueueConfigMapName, "ConfigMap name holding Kueue's controller_manager_config.yaml")
+	fs.StringVar(&kueueNamespace, "kueue-namespace", DefaultKueueNamespace, "Namespace containing Kueue's controller ConfigMap (empty string disables Configuration scraping)")
+	fs.StringVar(&kueueConfigMap, "kueue-configmap", DefaultKueueConfigMapName, "ConfigMap name holding Kueue's controller_manager_config.yaml (empty string disables Configuration scraping)")
 	fs.Float64Var(&qps, "qps", 200.0, "Kubernetes API client QPS limit")
 	fs.IntVar(&burst, "burst", 400, "Kubernetes API client burst limit")
 
@@ -159,6 +177,13 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 			_, _ = fmt.Fprintf(errOut, "Invalid scrape interval: %v\n", err)
 		}
 		return Config{}, 0, 0, fmt.Errorf("invalid scrape interval: %w", err)
+	}
+
+	if duration < 0 {
+		if errOut != nil {
+			_, _ = fmt.Fprintf(errOut, "Invalid --duration %s: must be >= 0\n", duration)
+		}
+		return Config{}, 0, 0, fmt.Errorf("invalid --duration %s: must be >= 0", duration)
 	}
 
 	hashEnabled := hashNames || sha256Names
@@ -176,6 +201,10 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		return filepath.Join(dir, file)
 	}
 
+	trimmedKueueNS := strings.TrimSpace(kueueNamespace)
+	trimmedKueueCM := strings.TrimSpace(kueueConfigMap)
+	disableKueueConfig := trimmedKueueNS == "" || trimmedKueueCM == ""
+
 	cfg := Config{
 		Kubeconfig:         kubeconfig,
 		ClusterName:        strings.TrimSpace(clusterName),
@@ -187,68 +216,193 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		InfraFile:          resolveOutputPath(outputDir, infraFile),
 		WorkflowsFile:      resolveOutputPath(outputDir, workflowsFile),
 		ExecutionTimeFile:  resolveOutputPath(outputDir, executionTimeFile),
-		KueueNamespace:     strings.TrimSpace(kueueNamespace),
-		KueueConfigMapName: strings.TrimSpace(kueueConfigMap),
+		KueueNamespace:     trimmedKueueNS,
+		KueueConfigMapName: trimmedKueueCM,
+		DisableKueueConfig: disableKueueConfig,
 	}
 	return cfg, qps, burst, nil
 }
 
-func main() {
-	cfg, qps, burst, err := parseFlags(os.Args[0], os.Args[1:], os.Stderr)
+// applyEnvConfig reads optional environment variables (KUEUE_OPTIMIZER_HASH_SALT and
+// KUEUE_OPTIMIZER_READY_FILE), validates salt hygiene/entropy, and populates cfg.
+func applyEnvConfig(cfg *Config, getenv func(string) string, errOut io.Writer) error {
+	if cfg == nil || getenv == nil {
+		return nil
+	}
+	if rawSalt := getenv(EnvHashSalt); rawSalt != "" {
+		trimmed := strings.TrimSpace(rawSalt)
+		if trimmed == "" {
+			return fmt.Errorf("%s must not be whitespace-only", EnvHashSalt)
+		}
+		if !cfg.HashNames {
+			if errOut != nil {
+				_, _ = fmt.Fprintf(errOut, "WARN %s is set while --hash-names is disabled; ignoring shared salt\n", EnvHashSalt)
+			}
+		} else if len(cfg.HashSalt) == 0 {
+			if len(trimmed) < minHashSaltLength {
+				return fmt.Errorf("%s must be at least %d non-whitespace characters (e.g. openssl rand -hex 32)", EnvHashSalt, minHashSaltLength)
+			}
+			sum := sha256.Sum256([]byte(trimmed))
+			cfg.HashSalt = sum[:]
+			cfg.UsingSharedHashSalt = true
+		}
+	}
+	if readyFile := strings.TrimSpace(getenv(EnvReadyFile)); readyFile != "" && cfg.ReadyFile == "" {
+		cfg.ReadyFile = readyFile
+	}
+	return nil
+}
+
+// PrintStartupBanner prints the exact scraping configuration, omitted fields,
+// and SHA-256 name hashing behavior at startup.
+func PrintStartupBanner(w io.Writer, cfg Config) {
+	var b strings.Builder
+	b.WriteString("================================================================================\n")
+	b.WriteString("Kubernetes & Kueue Load Test Cluster Scraper\n")
+	b.WriteString("================================================================================\n")
+	if cfg.ClusterName != "" {
+		b.WriteString(fmt.Sprintf("Cluster Name             : %s\n", cfg.ClusterName))
+	}
+	b.WriteString(fmt.Sprintf("Periodic Scrape Interval : %s\n", cfg.Interval))
+	if cfg.Duration > 0 {
+		b.WriteString(fmt.Sprintf("Run Duration Limit       : %s\n", cfg.Duration))
+	} else {
+		b.WriteString("Run Duration Limit       : until interrupted (SIGINT/SIGTERM)\n")
+	}
+	b.WriteString(fmt.Sprintf("Pause Container Image    : %s\n", cfg.PauseImage))
+	if cfg.DisableKueueConfig {
+		b.WriteString("Kueue Configuration Read : disabled (--kueue-namespace / --kueue-configmap empty)\n")
+	}
+	if len(cfg.ExtraHashLabels) > 0 {
+		b.WriteString(fmt.Sprintf("Extra Hashed Labels      : %s\n", strings.Join(cfg.ExtraHashLabels, ", ")))
+	}
+	b.WriteString("\n")
+	b.WriteString("Output JSON Event Logs:\n")
+	b.WriteString(fmt.Sprintf("  1. %-22s : Nodes, Namespaces, RuntimeClasses, PriorityClasses, Kueue Configuration, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters (name/metadata only), and Scheduled/Running Pods\n", cfg.InfraFile))
+	b.WriteString(fmt.Sprintf("  2. %-22s : Jobs, JobSets, LeaderWorkerSets, Kueue-managed Deployments, RayJobs, RayClusters, and standalone Kueue-managed Pods\n", cfg.WorkflowsFile))
+	b.WriteString(fmt.Sprintf("  3. %-22s : Kueue Workload admission, partial execution (interrupted), and full execution (completed cleanly)\n", cfg.ExecutionTimeFile))
+	b.WriteString("\n")
+	b.WriteString("Objects Being Scraped:\n")
+	b.WriteString("  - Nodes (v1/Node)                                        : Sanitized scheduling-relevant spec & status (periodic & watch)\n")
+	b.WriteString("  - Namespaces (v1/Namespace)                              : Sanitized object information without status (periodic)\n")
+	b.WriteString("  - RuntimeClasses (node.k8s.io/v1)                        : Sanitized object information without status (periodic)\n")
+	b.WriteString("  - PriorityClasses (scheduling.k8s.io/v1)                 : Sanitized object information without description/status (periodic)\n")
+	b.WriteString("  - Kueue Configuration (config.kueue.x-k8s.io/v1beta2)    : Scheduling policy only (including MultiKueue dispatcher/origin/timeouts)\n")
+	b.WriteString("  - ClusterQueues (kueue.x-k8s.io/v1beta2)                 : Sanitized object information without status (periodic & watch)\n")
+	b.WriteString("  - Cohorts (kueue.x-k8s.io/v1beta2)                       : Sanitized object information without status (periodic & watch)\n")
+	b.WriteString("  - LocalQueues (kueue.x-k8s.io/v1beta2)                   : Sanitized object information without status (periodic & watch)\n")
+	b.WriteString("  - ResourceFlavors (kueue.x-k8s.io/v1beta2)               : Sanitized object information without status (periodic & watch)\n")
+	b.WriteString("  - Topologies (kueue.x-k8s.io/v1beta2)                    : Sanitized object information without status (periodic & watch)\n")
+	b.WriteString("  - WorkloadPriorityClasses (kueue.x-k8s.io/v1beta2)       : Sanitized object information without status (periodic & watch)\n")
+	b.WriteString("  - AdmissionChecks (kueue.x-k8s.io/v1beta2)               : Sanitized scheduling check spec (allowlisted MultiKueueConfig/ProvisioningRequestConfig refs only; Secret/ConfigMap/ClusterProfile and unknown refs stripped; no status; periodic & watch)\n")
+	b.WriteString("  - MultiKueueConfigs (kueue.x-k8s.io/v1beta2)             : Worker cluster list without status (periodic & watch)\n")
+	b.WriteString("  - MultiKueueClusters (kueue.x-k8s.io/v1beta2)            : Worker cluster name & sanitized metadata only (clusterSource & status stripped; Secrets/ClusterProfiles NEVER read)\n")
+	b.WriteString("  - Scheduled & Running Pods (v1/Pod)                      : Placement (nodeName), resource request, scheduling time, first notice time, and deletion time (periodic & watch)\n")
+	b.WriteString("  - Workflow Creations/Updates (via watch)                 : Jobs, JobSets, LeaderWorkerSets, Kueue-managed Deployments, RayJobs, RayClusters, and standalone Kueue-managed Pods (recording creation time, LocalQueue name, and MultiKueue linkage)\n")
+	b.WriteString("  - Kueue Workloads (kueue.x-k8s.io/v1beta2, watch)        : Admission timestamp, partial execution, full execution, and MultiKueue cluster assignment/nomination/origin linkage\n")
+	b.WriteString("\n")
+	b.WriteString("Information Omitted / Sanitized:\n")
+	b.WriteString("  - Nodes (in infra.json):\n")
+	b.WriteString("      * Retained spec/status: spec.{taints, unschedulable} and status.{capacity, allocatable, conditions, phase}\n")
+	b.WriteString("      * Omitted: status.{images, addresses, nodeInfo, volumesInUse, volumesAttached, daemonEndpoints, config, runtimeHandlers, features}, spec.{providerID, podCIDR, podCIDRs, configSource}, metadata.managedFields, cloud/cluster-identifying labels, and disallowed/sensitive annotations (sensitive/--extra-hash-labels label values hashed when --hash-names is enabled)\n")
+	b.WriteString("  - Queues, Topologies, MultiKueue CRs & Configuration (in infra.json):\n")
+	b.WriteString("      * Omitted: all .status subresources, WorkloadPriorityClass/PriorityClass descriptions, Namespace spec.finalizers, metadata.managedFields, cloud/cluster-identifying labels, and disallowed/sensitive annotations\n")
+	b.WriteString("      * MultiKueueCluster credentials/connections: spec.clusterSource (kubeConfig location/type & clusterProfileRef) and .status are ALWAYS stripped; Secrets, ClusterProfiles, tokens, and connection ConfigMaps are NEVER read, watched, or stored\n")
+	b.WriteString("      * Kueue Configuration: multiKueue.clusterProfile (credentialsProviders, accessProviders, execConfig), TLS, webhook, metrics, leaderElection, and clientConnection settings are ALWAYS stripped\n")
+	b.WriteString("  - Scheduled & Running Pods (in infra.json):\n")
+	b.WriteString("      * Omitted: ALL fields except placement, resource request, scheduling time, first notice time, deletion time, and sanitized Kueue/MultiKueue linkage\n")
+	b.WriteString("      * Specifically omitted: container specs/statuses, images, execution arguments, commands, secrets, volumes, annotations, and labels\n")
+	b.WriteString("  - Workflow Objects (Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, standalone Kueue Pods in workflows.json):\n")
+	b.WriteString(fmt.Sprintf("      * Command line / container image : Replaced with pause container (%s) and command cleared\n", cfg.PauseImage))
+	b.WriteString("      * Command line arguments         : Omitted (args, Ray entrypoint/runtimeEnvYAML/rayStartParams cleared)\n")
+	b.WriteString("      * Probes & lifecycle hooks       : Omitted (livenessProbe, readinessProbe, startupProbe, lifecycle)\n")
+	b.WriteString("      * Pod identity & network names   : Omitted (serviceAccountName, serviceAccount, hostname, hostnameOverride, subdomain, hostAliases, dnsConfig, JobSet network.subdomain, HeadService loadBalancerClass)\n")
+	b.WriteString("      * Volumes                        : Omitted (volumes, volumeMounts, volumeDevices, volumeClaimTemplates, volumeClaimPolicies)\n")
+	b.WriteString("      * Secrets                        : Omitted (imagePullSecrets, secret volumes/env)\n")
+	b.WriteString("      * Environment variables          : Omitted (env, envFrom)\n")
+	b.WriteString("      * Annotations                    : Omitted unless domain is kubernetes.io, k8s.io, x-k8s.io, or kueue-optimizer.gke.io (excluding cluster.x-k8s.io/*, multicluster.x-k8s.io/*, chamber-internal hold/original-name keys, kubectl.kubernetes.io/last-applied-configuration, and raw kueue.x-k8s.io/multikueue-origin-uid)\n")
+	b.WriteString("      * Labels                         : Cloud/cluster-identifying labels stripped; values hashed with per-run HMAC-SHA256 when --hash-names is enabled if key matches sensitive user label list (owner, team, customer, ...), workload-name labels, or --extra-hash-labels (across metadata, selectors, and pod/node affinities)\n")
+	b.WriteString("      * Status & managedFields         : Omitted (stored as submitted to the cluster)\n")
+	b.WriteString("\n")
+	b.WriteString("SHA-256 Name Replacement & Label Hashing (HMAC-SHA256):\n")
+	b.WriteString(fmt.Sprintf("  - Enabled                            : %t\n", cfg.HashNames))
+	if cfg.HashNames {
+		if cfg.UsingSharedHashSalt {
+			b.WriteString("  - Hash Salt Source                   : shared (KUEUE_OPTIMIZER_HASH_SALT)\n")
+		} else {
+			b.WriteString("  - Hash Salt Source                   : ephemeral per-run CSPRNG (256-bit)\n")
+		}
+	}
+	b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters\n")
+	b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, Nodes, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
+	b.WriteString("  - Plaintext topology/infra fields    : Node.metadata.name, cloud.google.com/gke-nodepool, topology.kubernetes.io/{region,zone}, and MultiKueueCluster.metadata.name stay plaintext (use --extra-hash-labels to hash additional labels)\n")
+	b.WriteString("  - Hashed label values (when enabled) : Sensitive organizational labels (owner, team, customer, ...), workload-referencing labels, and --extra-hash-labels\n")
+	b.WriteString("================================================================================\n")
+	_, _ = io.WriteString(w, b.String())
+}
+
+func runMain(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
+	cfg, qps, burst, err := parseFlags(args[0], args[1:], stderr)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			os.Exit(0)
+			return 0
 		}
-		os.Exit(2)
+		return 2
 	}
 
-	if cfg.HashNames && len(cfg.HashSalt) == 0 {
-		if rawSalt := os.Getenv("KUEUE_OPTIMIZER_HASH_SALT"); rawSalt != "" {
-			sum := sha256.Sum256([]byte(rawSalt))
-			cfg.HashSalt = sum[:]
-		}
+	if err := applyEnvConfig(&cfg, getenv, stderr); err != nil {
+		_, _ = fmt.Fprintf(stderr, "Invalid environment configuration: %v\n", err)
+		return 2
 	}
 
 	// Print startup configuration, scraped objects, omitted fields, and SHA-256 hashing status.
-	PrintStartupBanner(os.Stdout, cfg)
+	PrintStartupBanner(stdout, cfg)
 
 	restCfg, err := buildRestConfig(cfg.Kubeconfig, float32(qps), burst)
 	if err != nil {
-		log.Fatalf("Failed to load Kubernetes client configuration: %v", err)
+		_, _ = fmt.Fprintf(stderr, "Failed to load Kubernetes client configuration: %v\n", err)
+		return 1
 	}
 
 	kubeClient, err := kubernetes.NewForConfig(restCfg)
 	if err != nil {
-		log.Fatalf("Failed to create Kubernetes client: %v", err)
+		_, _ = fmt.Fprintf(stderr, "Failed to create Kubernetes client: %v\n", err)
+		return 1
 	}
 	kueueClient, err := kueueclientset.NewForConfig(restCfg)
 	if err != nil {
-		log.Fatalf("Failed to create Kueue client: %v", err)
+		_, _ = fmt.Fprintf(stderr, "Failed to create Kueue client: %v\n", err)
+		return 1
 	}
 	jobsetClient, err := jobsetclientset.NewForConfig(restCfg)
 	if err != nil {
-		log.Fatalf("Failed to create JobSet client: %v", err)
+		_, _ = fmt.Fprintf(stderr, "Failed to create JobSet client: %v\n", err)
+		return 1
 	}
 	dynamicClient, err := dynamic.NewForConfig(restCfg)
 	if err != nil {
-		log.Fatalf("Failed to create dynamic Kubernetes client: %v", err)
+		_, _ = fmt.Fprintf(stderr, "Failed to create dynamic Kubernetes client: %v\n", err)
+		return 1
 	}
 
 	infraLog, err := NewJSONEventLog(cfg.InfraFile)
 	if err != nil {
-		log.Fatalf("Failed to initialize %s: %v", cfg.InfraFile, err)
+		_, _ = fmt.Fprintf(stderr, "Failed to initialize %s: %v\n", cfg.InfraFile, err)
+		return 1
 	}
 	defer func() { _ = infraLog.Close() }()
 
 	workflowsLog, err := NewJSONEventLog(cfg.WorkflowsFile)
 	if err != nil {
-		log.Fatalf("Failed to initialize %s: %v", cfg.WorkflowsFile, err)
+		_, _ = fmt.Fprintf(stderr, "Failed to initialize %s: %v\n", cfg.WorkflowsFile, err)
+		return 1
 	}
 	defer func() { _ = workflowsLog.Close() }()
 
 	execTimeLog, err := NewJSONEventLog(cfg.ExecutionTimeFile)
 	if err != nil {
-		log.Fatalf("Failed to initialize %s: %v", cfg.ExecutionTimeFile, err)
+		_, _ = fmt.Fprintf(stderr, "Failed to initialize %s: %v\n", cfg.ExecutionTimeFile, err)
+		return 1
 	}
 	defer func() { _ = execTimeLog.Close() }()
 
@@ -273,13 +427,20 @@ func main() {
 	)
 
 	if err := scraper.Run(ctx); err != nil {
-		log.Fatalf("Scraper terminated with error: %v", err)
+		_, _ = fmt.Fprintf(stderr, "Scraper terminated with error: %v\n", err)
+		return 1
 	}
 
-	fmt.Printf(
+	_, _ = fmt.Fprintf(
+		stdout,
 		"\nScraper finished cleanly. Events recorded: %s=%d, %s=%d, %s=%d\n",
 		cfg.InfraFile, infraLog.Count(),
 		cfg.WorkflowsFile, workflowsLog.Count(),
 		cfg.ExecutionTimeFile, execTimeLog.Count(),
 	)
+	return 0
+}
+
+func main() {
+	os.Exit(runMain(os.Args, os.Stdout, os.Stderr, os.Getenv))
 }

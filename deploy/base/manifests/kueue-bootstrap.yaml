@@ -1448,3 +1448,34 @@ webhooks:
     resources:
     - xgboostjobs
   sideEffects: None
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/component: metrics-reader
+    app.kubernetes.io/name: kueue
+    app.kubernetes.io/part-of: kueue-optimizer
+  name: kueue-metrics-reader
+rules:
+- nonResourceURLs:
+  - /metrics
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/component: metrics-reader
+    app.kubernetes.io/name: kueue
+    app.kubernetes.io/part-of: kueue-optimizer
+  name: kueue-metrics-reader-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kueue-metrics-reader
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: User
+  name: kwok-metrics-reader

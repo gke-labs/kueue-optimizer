@@ -15,16 +15,19 @@
 """Per-chamber Kueue controller configuration resolved from testrunner CLI flags and a scenario `Configuration`.
 
 Single-chamber and MultiKueue replays share this module so every chamber applies one precedence rule:
-CLI flag > `FAIR_SHARING` environment variable (Fair Sharing only) > scenario `Configuration` > default.
+CLI flags / non-empty controller environment variables (`FAIR_SHARING_STRATEGIES`, `AFS_*`,
+`KUEUE_FEATURE_GATES`) > `FAIR_SHARING` environment variable > scenario `Configuration` > default.
+Blank or whitespace-only environment variable values are treated as unset, and all configuration errors
+raise `ValueError` uniformly so CLI entrypoints can format them consistently.
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import os
 from typing import Any
 
-from chamber.cli import resolve_fair_sharing_arg
 from chamber.constants import DEFAULT_FAIR_SHARING_PREEMPTION_STRATEGIES
 from chamber.manifests import (
     AdmissionFairSharingConfig,
@@ -38,6 +41,7 @@ from chamber.manifests import (
     resolve_multikueue_config,
     resolve_wait_for_pods_ready_config,
 )
+from chamber.parsers import env_bool
 
 # (resolve_wait_for_pods_ready_config keyword, argparse dest, scenario key, key lives under `requeuingStrategy`)
 _WFPR_FIELDS: tuple[tuple[str, str, str, bool], ...] = (
@@ -94,34 +98,65 @@ class ChamberControllerConfig:
         return kwargs
 
 
+def _normalize_override_value(value: Any) -> Any:
+    """Treat blank/whitespace-only strings (for example unset/empty env vars) as None."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    return value
+
+
 def has_cli_controller_override(args: argparse.Namespace, *, include_multikueue: bool = False) -> bool:
     """Return True when any controller-configuration flag other than `--fair-sharing` was passed explicitly."""
     dests = CONTROLLER_OVERRIDE_DESTS + (MULTIKUEUE_OVERRIDE_DESTS if include_multikueue else ())
-    return any(getattr(args, dest, None) is not None for dest in dests)
+    return any(_normalize_override_value(getattr(args, dest, None)) is not None for dest in dests)
+
+
+def _resolve_fair_sharing_setting(
+    cli_fair_sharing: bool | None,
+    *,
+    skip_chamber_deploy: bool,
+    scenario_default: bool | None = None,
+) -> bool:
+    """Resolve effective Fair Sharing boolean (CLI > non-empty FAIR_SHARING env > scenario > True)."""
+    if skip_chamber_deploy and cli_fair_sharing is not None:
+        raise ValueError(
+            "--fair-sharing / --no-fair-sharing cannot be combined with --skip-chamber-deploy "
+            "because Kueue's controller configuration is only applied when deploying a chamber."
+        )
+    if cli_fair_sharing is not None:
+        return bool(cli_fair_sharing)
+    if _normalize_override_value(os.environ.get("FAIR_SHARING")) is not None:
+        return env_bool("FAIR_SHARING", True)
+    if scenario_default is not None:
+        return bool(scenario_default)
+    return True
 
 
 def resolve_chamber_controller_config(
     args: argparse.Namespace,
     sc_cfg: KueueScenarioConfiguration | None,
     *,
-    parser: argparse.ArgumentParser,
+    parser: argparse.ArgumentParser | None = None,
     max_run_seconds: float | None,
     multikueue_manager: bool = False,
 ) -> ChamberControllerConfig:
     """Resolve one chamber's controller settings from CLI flags and its scenario `Configuration`.
 
-    Raises `ValueError` for invalid flag or scenario values. `--fair-sharing` / `--no-fair-sharing` combined
-    with `--skip-chamber-deploy` is reported through `parser.error`. `multikueue_manager=True` additionally
-    resolves `Configuration.multiKueue` (`--worker-lost-timeout`, `--multikueue-gc-interval`).
+    Raises `ValueError` for invalid flag, scenario, or `--skip-chamber-deploy` combinations.
+    `parser` is accepted for backward compatibility and ignored; callers format `ValueError` uniformly.
+    `multikueue_manager=True` additionally resolves `Configuration.multiKueue` (`--worker-lost-timeout`,
+    `--multikueue-gc-interval`).
     """
-    enable_fair_sharing = resolve_fair_sharing_arg(
+    del parser  # Kept only for backward compatibility with callers passing parser=...
+    enable_fair_sharing = _resolve_fair_sharing_setting(
         args.fair_sharing,
-        args.skip_chamber_deploy and not args.cleanup_workloads,
-        parser,
+        skip_chamber_deploy=bool(args.skip_chamber_deploy and not args.cleanup_workloads),
         scenario_default=sc_cfg.fair_sharing_enabled if sc_cfg is not None else None,
     )
-    if args.fair_sharing_strategies is not None:
-        fair_sharing_strategies = parse_fair_sharing_strategies(args.fair_sharing_strategies)
+    raw_fs_strategies = _normalize_override_value(getattr(args, "fair_sharing_strategies", None))
+    if raw_fs_strategies is not None:
+        fair_sharing_strategies = parse_fair_sharing_strategies(raw_fs_strategies)
     elif sc_cfg is not None:
         fair_sharing_strategies = sc_cfg.fair_sharing_strategies
     else:
@@ -129,9 +164,9 @@ def resolve_chamber_controller_config(
 
     afs_cfg = resolve_admission_fair_sharing_config(
         enabled=args.admission_fair_sharing,
-        raw_usage_half_life=args.afs_usage_half_life,
-        raw_usage_sampling_interval=args.afs_sampling_interval,
-        resource_weights=args.afs_resource_weights,
+        raw_usage_half_life=_normalize_override_value(getattr(args, "afs_usage_half_life", None)),
+        raw_usage_sampling_interval=_normalize_override_value(getattr(args, "afs_sampling_interval", None)),
+        resource_weights=_normalize_override_value(getattr(args, "afs_resource_weights", None)),
         scenario_afs=sc_cfg.afs_raw if sc_cfg is not None else None,
         speedup=args.speedup,
         max_run_seconds=max_run_seconds,
@@ -140,16 +175,26 @@ def resolve_chamber_controller_config(
     sc_wfpr = sc_cfg.wfpr_raw if sc_cfg is not None else None
     sc_wfpr_fields = sc_wfpr if isinstance(sc_wfpr, dict) else {}
     sc_requeue_fields = sc_wfpr_fields.get("requeuingStrategy") or {}
+    cli_wfpr_values = {
+        kwarg: _normalize_override_value(getattr(args, dest, None))
+        for kwarg, dest, _scenario_key, _nested in _WFPR_FIELDS
+    }
+    has_cli_wfpr_subflag = any(v is not None for v in cli_wfpr_values.values())
     wfpr_kwargs: dict[str, Any] = {}
-    for kwarg, dest, scenario_key, nested in _WFPR_FIELDS:
-        cli_value = getattr(args, dest)
-        scenario_value = (sc_requeue_fields if nested else sc_wfpr_fields).get(scenario_key)
-        wfpr_kwargs[kwarg] = cli_value if cli_value is not None else scenario_value
+    for kwarg, _dest, scenario_key, nested in _WFPR_FIELDS:
+        cli_value = cli_wfpr_values[kwarg]
+        if args.wait_for_pods_ready is False:
+            # Explicit --no-wait-for-pods-ready discards scenario waitForPodsReady fields rather than
+            # merging them and tripping the disable-vs-subflag conflict check; CLI subflags still conflict.
+            wfpr_kwargs[kwarg] = cli_value
+        else:
+            scenario_value = (sc_requeue_fields if nested else sc_wfpr_fields).get(scenario_key)
+            wfpr_kwargs[kwarg] = cli_value if cli_value is not None else scenario_value
     wfpr_cfg: WaitForPodsReadyConfig | None = resolve_wait_for_pods_ready_config(
         enabled=(
             args.wait_for_pods_ready
             if args.wait_for_pods_ready is not None
-            else (True if sc_wfpr is not None else None)
+            else (True if (sc_wfpr is not None or has_cli_wfpr_subflag) else None)
         ),
         speedup=args.speedup,
         max_run_seconds=max_run_seconds,
@@ -158,15 +203,24 @@ def resolve_chamber_controller_config(
         **wfpr_kwargs,
     )
 
-    cli_feature_gates = parse_feature_gates_arg(args.kueue_feature_gates)
+    cli_feature_gates = parse_feature_gates_arg(
+        _normalize_override_value(getattr(args, "kueue_feature_gates", None))
+    )
     feature_gates: dict[str, bool] = {}
     if sc_cfg is not None:
         feature_gates.update(sc_cfg.raw_feature_gates or sc_cfg.feature_gates)
+    if args.wait_for_pods_ready is False and "WaitForPodsReadyUnscheduledTimeout" not in cli_feature_gates:
+        feature_gates.pop("WaitForPodsReadyUnscheduledTimeout", None)
     feature_gates.update(cli_feature_gates)
+    effective_cli_wfpr_override = (
+        args.wait_for_pods_ready
+        if args.wait_for_pods_ready is not None
+        else (True if has_cli_wfpr_subflag else None)
+    )
     wfpr_cfg, feature_gates = reconcile_wait_for_pods_ready_feature_gates(
         wfpr_cfg,
         feature_gates,
-        cli_wfpr_override=args.wait_for_pods_ready,
+        cli_wfpr_override=effective_cli_wfpr_override,
         cli_feature_gates=cli_feature_gates,
     )
 
@@ -174,8 +228,8 @@ def resolve_chamber_controller_config(
     if multikueue_manager:
         resolved_mk = resolve_multikueue_config(
             scenario_multikueue=sc_cfg.multikueue_raw if sc_cfg is not None else None,
-            raw_worker_lost_timeout=getattr(args, "worker_lost_timeout", None),
-            raw_gc_interval=getattr(args, "multikueue_gc_interval", None),
+            raw_worker_lost_timeout=_normalize_override_value(getattr(args, "worker_lost_timeout", None)),
+            raw_gc_interval=_normalize_override_value(getattr(args, "multikueue_gc_interval", None)),
             speedup=args.speedup,
         )
         mk_cfg = resolved_mk if resolved_mk.configured else None

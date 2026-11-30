@@ -60,25 +60,30 @@ python3 deploy/scripts/multikueue_demo.py \
 make multikueue-setup WORKERS=3 NODES=8
 ```
 
-Verify connectivity and inspect the management & worker clusters:
+Verify connectivity and inspect the management & worker clusters. Because `managed_multikueue_chambers` calls `federation.close()` on exit, `multikueue_demo.py --setup-only` (and `testrunner.py --no-cleanup`) closes its background `kubectl port-forward` processes when the command finishes — **restart `make port-forward` for each chamber you want to reach locally** (in separate terminals) before running `kubectl`:
 
 ```bash
-# Check MultiKueueClusters (Active=True, Reason=Active, Message=Connected), AdmissionCheck, and ClusterQueue:
+# 1. Restart API-server port-forwards for management (and any worker you inspect locally):
+make port-forward NAMESPACE=kueue-optimizer-mk-mgr LOCAL_APISERVER_PORT=16443
+# (in another terminal, if inspecting worker-01 directly):
+make port-forward NAMESPACE=kueue-optimizer-mk-worker-01 LOCAL_APISERVER_PORT=16444
+
+# 2. Check MultiKueueClusters (Active=True, Reason=Active, Message=Connected), AdmissionCheck, and ClusterQueue:
 kubectl --kubeconfig=kwok-kueue-optimizer-mk-mgr.kubeconfig \
   get multikueueclusters,multikueueconfigs,admissionchecks,clusterqueues
 
-# Check worker nodes and worker ClusterQueue:
+# 3. Check worker nodes and worker ClusterQueue:
 kubectl --kubeconfig=kwok-kueue-optimizer-mk-worker-01.kubeconfig get nodes,clusterqueues
 kubectl --kubeconfig=kwok-kueue-optimizer-mk-worker-01.kubeconfig -n ai-lab get localqueues
 
-# Submit any JobSet to the management cluster and watch MultiKueue push it to a worker:
+# 4. Submit any JobSet to the management cluster and watch MultiKueue push it to a worker:
 kubectl --kubeconfig=kwok-kueue-optimizer-mk-mgr.kubeconfig apply -f my-jobset.yaml
 kubectl --kubeconfig=kwok-kueue-optimizer-mk-mgr.kubeconfig -n ai-lab get jobsets,workloads -w
 ```
 
 ### Option B: Programmatic Python API (`chamber.multikueue`)
 
-For scripted workflows or custom test harnesses, import `chamber.multikueue` (also re-exported by `chamber_common`):
+For scripted workflows or custom test harnesses, run with `PYTHONPATH=deploy/scripts` (or add `deploy/scripts` to `sys.path`) and import `chamber.multikueue` (also re-exported by `chamber_common`):
 
 ```python
 from chamber.multikueue import (
@@ -136,9 +141,12 @@ python3 deploy/scripts/multikueue_demo.py --kueue-build-dir ./kueue --workers 3 
 
 ### Standalone Worker Statistics Aggregation (`deploy/scripts/multikueue_metrics_report.py`)
 
-When running workloads manually against an active `--setup-only` or `--no-cleanup` federation, record `start_epoch` before submitting and `end_epoch` once workloads finish, then aggregate statistics across all worker chambers and the management chamber:
+When running workloads manually against an active `--setup-only` or `--no-cleanup` federation, record `start_epoch` before submitting and `end_epoch` once workloads finish, then aggregate statistics across all worker chambers and the management chamber.
+
+> **Port-forwarding requirement for Section 5:** `multikueue_metrics_report.py` auto-port-forwards each chamber's Prometheus when `--*-prometheus-url` is omitted, **but** Section 5 physical saturation fetches live `Node`/`Workload`/`Pod` snapshots via `kubectl` using each chamber's `./kwok-<ns>.kubeconfig`. Because `--setup-only` / `--no-cleanup` stops API-server port-forwards on exit, either keep `make port-forward` running for the management and every worker chamber (`NAMESPACE=<ns> LOCAL_APISERVER_PORT=<port>`) before invoking `multikueue_metrics_report.py`, or supply pre-captured `--manager-snapshot-json` and `--worker-snapshot-jsons` — otherwise snapshot fetches fail silently and Section 5 reports empty saturation.
 
 ```bash
+# Ensure `make port-forward` is active for mgr and each worker (or pass --*-snapshot-json):
 python3 deploy/scripts/multikueue_metrics_report.py \
   --namespace-prefix kueue-optimizer-mk \
   --workers 3 \
@@ -151,13 +159,15 @@ python3 deploy/scripts/multikueue_metrics_report.py \
 Report sections produced:
 1. **Section 1 — MultiKueue Dispatch & Per-Worker Load Balance**: per-worker dispatched (`multikueue_workloads_dispatched_total`), manager-admitted (`multikueue_workloads_admitted_total`), worker-admitted (`kueue_admitted_workloads_total`), worker-finished (`kueue_finished_workloads_total`), evictions, percentage share, and min/avg/max skew across workers.
 2. **Section 2 — Aggregated Worker ClusterQueue & Cohort Quota Utilization**: aligns timestamps across all worker Prometheus instances onto a shared step grid, reporting `Worker Fleet Total (All)`, per-queue distribution (`Worker ClusterQueues (Per-CQ, n=N)`), and per-worker rows (`Worker: <cluster>/<cq>`).
-3. **Section 3 — Aggregated Wait & Execution Latency Across Workers & Manager**: merges worker histogram delta buckets (`P50 / P90 / P99 / AVG` for worker admission wait & execution time, plus per-worker breakdown) alongside management `kueue_admission_checks_wait_time_seconds` (MultiKueue dispatch + remote admission latency).
-4. **Section 4 — Aggregated Worker Evictions, Reclaims & Preemptions**: sums `kueue_evicted_workloads_total`, `kueue_evicted_workloads_once_total`, and `kueue_preempted_workloads_total` across all workers and breaks down by worker and reason.
+3. **Section 3 — Aggregated Wait & Execution Latency Across Workers & Manager**: merges worker histogram delta buckets (`3a` worker admission wait `kueue_admission_wait_time_seconds`, `3b` worker execution time `kueue_execution_time_seconds`, and `3c` per-worker admission wait) alongside `3d` management MultiKueue dispatch wait (`kueue_admission_checks_wait_time_seconds`) and management total admission wait (`kueue_admission_wait_time_seconds`, JSON key `managerAdmissionWait`).
+4. **Section 4 — Aggregated Worker & Management Evictions, Reclaims & Preemptions**: sums `kueue_evicted_workloads_total`, `kueue_evicted_workloads_once_total`, and `kueue_preempted_workloads_total` across all workers (fleet total, per-worker table, and label breakdown) plus **Section `4b` — Management Cluster Evictions, Reclaims & Preemptions** (`managerEvictionsSummary` / `managerEvictionsBreakdown`).
 5. **Section 5 — Fleet & Per-Worker Effective Uninterrupted Physical Saturation**: combines each worker's physical KWOK `Node` capacities with live worker workloads/pods AND manager `Workload`s matched by `status.clusterName` (recovering workloads that MultiKueue deleted from worker clusters upon completion without double-counting live workloads).
 
 ### Scraping Management & Worker Federation Traces (`cluster-scraper`)
 
 When capturing traces from a live MultiKueue federation (`scraper/`), pass `--cluster-name` per cluster (`management`, `worker-01`, ...). `cluster-scraper` scrapes `AdmissionCheck`, `MultiKueueConfig`, credential-free `MultiKueueCluster` (worker cluster name and sanitized metadata only — `spec.clusterSource` and `.status` are stripped, and Secrets, ClusterProfiles, tokens, and connection ConfigMaps are never read), scheduling-only `Configuration.multiKueue`, and cross-cluster workload linkage (`workloadName`, `prebuiltWorkloadName`, `assignedClusterName`, `nominatedClusterNames`, `multiKueueOrigin`, `multiKueueOriginUID`) per [`scraper/SCRAPER-SCHEMA.md`](../../scraper/SCRAPER-SCHEMA.md).
+
+If scraping chambers left alive by `--setup-only` or `--no-cleanup`, restart `make port-forward` for each target chamber first (e.g., `make port-forward NAMESPACE=kueue-optimizer-mk-mgr LOCAL_APISERVER_PORT=16443` and `NAMESPACE=kueue-optimizer-mk-worker-01 LOCAL_APISERVER_PORT=16444`):
 
 ```bash
 ./scraper/cluster-scraper --kubeconfig kwok-kueue-optimizer-mk-mgr.kubeconfig --cluster-name management --output-dir ./traces/mgr
@@ -166,7 +176,9 @@ When capturing traces from a live MultiKueue federation (`scraper/`), pass `--cl
 
 ### Replaying Multi-Cluster Scenarios with `testrunner.py` (`testscenarios/self-test-multikueue/`)
 
-Pass any multi-cluster scenario directory (containing `management/infra.json` plus `2`–`4` worker subdirectories such as `testscenarios/self-test-multikueue/mk01-...`) directly to `deploy/scripts/testrunner.py`. It automatically detects MultiKueue layout, deploys `1 + N` isolated `kueue-optimizer` chambers, bootstraps `t0` paired workloads/pods across management and workers, replays timed arrivals/outages/node failures, optionally captures synchronized scrapes (`--scrape-output-dir` / `--scrape-hash-names`), and reports fleet + per-worker metrics (`--metrics-json-out`).
+Pass any multi-cluster scenario directory (containing `management/infra.json` plus `2`–`4` worker subdirectories such as `testscenarios/self-test-multikueue/mk01-...`) directly to `deploy/scripts/testrunner.py`. It automatically detects MultiKueue layout, deploys `1 + N` isolated `kueue-optimizer` chambers, accepts `--base-prometheus-port` and `--base-registry-port` aliases matching `multikueue_demo.py`, bootstraps `t0` paired workloads/pods across management and workers, replays timed arrivals/outages/node failures, optionally captures synchronized scrapes (`--scrape-output-dir` / `--scrape-hash-names`), and reports fleet + per-worker metrics (`--metrics-json-out`).
+
+- **Prometheus scrape interval**: Just like single-chamber runs, `testrunner.py` auto-selects `2s` scraping on MultiKueue scenario directories when the planned replay is `<= 120s`, neither `--scrape-interval` nor `PROMETHEUS_SCRAPE_INTERVAL` is explicitly set, and `--skip-chamber-deploy` is not used (longer replays and `multikueue_demo.py` keep `10s`; reused chambers keep their deployed interval).
 
 ```bash
 python3 deploy/scripts/testrunner.py \
@@ -176,32 +188,36 @@ python3 deploy/scripts/testrunner.py \
   --scrape-output-dir /tmp/mk30-scrape --scrape-hash-names \
   --metrics-json-out /tmp/mk30-report.json
 
-# Tear down chambers left by --no-cleanup or an interrupted run (same prefix and base port as the run):
+# Tear down chambers left by --no-cleanup or an interrupted run (pass the scenario path, same prefix, and base port):
 python3 deploy/scripts/testrunner.py --cleanup \
   testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures \
   --namespace-prefix mk30 --base-port 16740
 
-# Verify the 30-scenario MultiKueue self-test suite is in sync:
+# Verify the 30-scenario MultiKueue self-test suite and all per-cluster READMEs are in sync:
 make self-tests-multikueue-check
 ```
 
-Limits of MultiKueue replay (see `TESTRUNNER.md`): scheduled workflow `Update` events are not replayed (a warning is printed), `--cleanup-workloads` is rejected, and `--skip-chamber-deploy` cannot be combined with a scenario `Configuration` or controller flags. With `--scrape-hash-names`, all scrapers of one run share a random per-run salt, so hashed names link across the run's clusters but not across runs.
+For full CLI flags, controller-config precedence, `--no-cleanup` port-forwarding, and MultiKueue replay limitations, see the canonical guide in [`TESTRUNNER.md`](../../TESTRUNNER.md#multikueue-scenario-directories-differences-from-single-chamber-runs).
 
 ---
 
 ## 4. Host Resource Sizing, Cleanup & Troubleshooting
 
-- **Host Cluster Resource Budget**: Each `kueue-optimizer` chamber requests `~7` vCPUs and `~10.4Gi` RAM on the host cluster (`1` manager + `3` workers = `4` chambers ≈ `28` vCPUs requested). Keep total concurrent chambers well within host allocatable CPU/memory.
-- **Registry Port Range**: Ensure `30500 + (base_port - 16443) + workers <= 32767` so every chamber receives a unique `NodePort` for `svc/kwok-registry`.
+- **Host Cluster Resource Budget**: Each `kueue-optimizer` chamber requests exact **`6,885m` (`6.89 vCPU`)** and **`10,366Mi` (`10.12 GiB`)** in `deploy/base/*.yaml` (`1` manager + `3` workers = `4` chambers = `27.54 vCPU` / `40.49 GiB` requested; see [`README.md#prerequisites`](../../README.md#prerequisites)). Keep at most **`8` total concurrent active chambers** across single-cluster and MultiKueue runs within host allocatable CPU/memory.
+- **Registry Port Range**: Ensure **both** Kubernetes `NodePort` bounds hold: `30000 <= 30500 + (base_port - 16443)` and `30500 + (base_port - 16443) + workers <= 32767` so every chamber receives a unique `NodePort` for `svc/kwok-registry`.
 - **Mandatory Post-Run Hygiene**:
 
   ```bash
   # Tear down federation chambers if left running (--setup-only / --no-cleanup):
-  python3 deploy/scripts/multikueue_demo.py --cleanup --namespace-prefix kueue-optimizer-mk --workers 3
+  python3 deploy/scripts/multikueue_demo.py --cleanup \
+    --namespace-prefix kueue-optimizer-mk --workers 3 --base-port 16443
+  # Or when custom namespaces were used:
+  python3 deploy/scripts/multikueue_demo.py --cleanup --workers 3 \
+    --manager-namespace <mgr-ns> --worker-namespaces <w1-ns>,<w2-ns>,<w3-ns>
   # Or via Make:
   make multikueue-demo-clean WORKERS=3
-  # Verify zero leftover chambers:
-  kubectl get ns | grep kueue-optimizer || true
+  # Verify zero leftover chambers across all prefixes (including custom prefixes like mk01..mk30):
+  kubectl get ns -l kueue-optimizer.gke.io/chamber=true
   ```
 
 | Symptom | Likely Cause | Fix |

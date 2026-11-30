@@ -7,16 +7,16 @@
 | Dimension | Summary |
 | :--- | :--- |
 | **Scenario Directory** | `testscenarios/self-test-multikueue/mk26-fairshare-3w-asymmetric-3to1-and-afs/management` |
-| **Raw Event Counts** | `infra.json`: **16** events · `workflows.json`: **21** events · `execution-time.json`: **33** events |
+| **Raw Event Counts** | `infra.json`: **17** events · `workflows.json`: **34** events · `execution-time.json`: **46** events |
 | **Cluster Capacity** | **0 nodes** · `0 cores` · `0 GiB` (0 distinct node groups) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
 | **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**) |
-| **Kueue Objects** | **1** `ResourceFlavor`(s) · **1** `Cohort`(s) · **2** `ClusterQueue`(s) · **3** `LocalQueue`(s) · **2** `WorkloadPriorityClass`(es) |
-| **Kueue Controller `Configuration`** | `fairSharing`: enabled (`[LessThanOrEqualToFinalShare, LessThanInitialShare]`) · `admissionFairSharing`: enabled (`usageHalfLifeTime=60s`, `usageSamplingInterval=2s`) |
-| **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:03Z` $\rightarrow$ `2026-07-01T00:00:03Z`) |
-| **Unadmitted Workloads** | **9** `NotAdmitted` arrivals (9 total pods; gang size min=1, p50=1, p90=1, max=1) + **12** pre-admitted at $t_0$ |
+| **Kueue Objects** | **1** `ResourceFlavor`(s) · **1** `Cohort`(s) · **2** `ClusterQueue`(s) · **3** `LocalQueue`(s) · **3** `WorkloadPriorityClass`(es) |
+| **Kueue Controller `Configuration`** | `fairSharing`: enabled (`[LessThanOrEqualToFinalShare, LessThanInitialShare]`) · `admissionFairSharing`: enabled (`usageHalfLifeTime=20s`, `usageSamplingInterval=1s`) |
+| **Test Arrival Window ($T_{\text{test}}$)** | **3.0s** (`2026-07-01T00:00:02Z` $\rightarrow$ `2026-07-01T00:00:05Z`) |
+| **Unadmitted Workloads** | **22** `NotAdmitted` arrivals (22 total pods; gang size min=1, p50=1, p90=1, max=1) + **12** pre-admitted at $t_0$ |
 | **Execution Duration Quantiles** | `min=8.0s`, `P50=8.0s`, `AVG=8.0s`, `P90=8.0s`, `P99=8.0s`, `max=8.0s` |
-| **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 0.0s$)* |
+| **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 3.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | n/a *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
 | **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a |
 
@@ -65,12 +65,12 @@ When replaying this scenario, `testrunner.py` applies the following declarative 
 apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 admissionFairSharing:
-  usageHalfLifeTime: 60s
-  usageSamplingInterval: 2s
+  usageHalfLifeTime: 20s
+  usageSamplingInterval: 1s
   resourceWeights:
-    cpu: 1
-    memory: 1
-    google.com/tpu: 4
+    cpu: 0
+    memory: 0
+    google.com/tpu: 1
 fairSharing:
   preemptionStrategies:
   - LessThanOrEqualToFinalShare
@@ -87,7 +87,8 @@ fairSharing:
 
 | Priority Class Name | Priority `value` | API Version | Description |
 | :--- | ---: | :--- | :--- |
-| `p-gold` | **`200`** | `kueue.x-k8s.io/v1beta2` | — |
+| `p-gold-a` | **`200`** | `kueue.x-k8s.io/v1beta2` | — |
+| `p-gold-b` | **`200`** | `kueue.x-k8s.io/v1beta2` | — |
 | `p-silver` | **`100`** | `kueue.x-k8s.io/v1beta2` | — |
 
 ### 5.3 Cohorts & ClusterQueues — Quotas, Preemption & Fair Sharing
@@ -96,7 +97,7 @@ fairSharing:
 
 | Cohort Name | Explicit CRD in `infra.json` | Parent Cohort | Fair-Sharing Weight | Member ClusterQueues | Direct Cohort Remainder Quota |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| `mgr-3to1` | Yes | `*(root)*` | `1 (default)` | **2** (`cq-gold`, `cq-silver`) | `cpu`: 384 cores, `memory`: 1,536 GiB, `google.com/tpu`: 48 |
+| `mgr-3to1` | Yes | `*(root)*` | `1 (default)` | **2** (`cq-gold`, `cq-silver`) | `cpu`: 192 cores, `memory`: 768 GiB, `google.com/tpu`: 48 |
 
 #### ClusterQueue Quotas, Preemption & Fair-Sharing Configuration
 
@@ -104,7 +105,7 @@ fairSharing:
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
 | `cq-gold` | `mgr-3to1` | `BestEffortFIFO` | `3` | `mk-tpu-flavor` | **0 cores** | **0 GiB** | **0** | unbounded (default) | `Never` / `Any` / `Never` |
 | `cq-silver` | `mgr-3to1` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **0 cores** | **0 GiB** | **0** | unbounded (default) | `Never` / `Any` / `Never` |
-| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **384 cores** | **1,536 GiB** | **48** | — | — |
+| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **192 cores** | **768 GiB** | **48** | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
 
@@ -112,8 +113,8 @@ fairSharing:
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `mk-workloads` | `lq-gold-a` | `cq-gold` | Yes | `mgr-3to1` | **6** |
-| `mk-workloads` | `lq-gold-b` | `cq-gold` | Yes | `mgr-3to1` | **3** |
+| `mk-workloads` | `lq-gold-a` | `cq-gold` | Yes | `mgr-3to1` | **18** |
+| `mk-workloads` | `lq-gold-b` | `cq-gold` | Yes | `mgr-3to1` | **4** |
 | `mk-workloads` | `lq-silver` | `cq-silver` | Yes | `mgr-3to1` | **0** |
 
 ---
@@ -123,14 +124,27 @@ fairSharing:
 | Timeline Metric | Value |
 | :--- | :--- |
 | **Infrastructure Bootstrap Timestamp ($t_0$)** | `2026-07-01T00:00:00Z` |
-| **First Unadmitted Workload Arrival ($t_{\text{first}}$)** | `2026-07-01T00:00:03Z` (offset `+3.00s` from $t_0$) |
-| **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:03Z` (offset `+3.00s` from $t_0$) |
-| **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **0s** |
-| **Unadmitted Workload Submission Count** | **9** workloads (plus **12** pre-admitted at $t_0$) |
-| **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=0.00s`, `P90=0.00s`, `P99=0.00s`, `max=0.00s` |
+| **First Unadmitted Workload Arrival ($t_{\text{first}}$)** | `2026-07-01T00:00:02Z` (offset `+2.00s` from $t_0$) |
+| **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:05Z` (offset `+5.00s` from $t_0$) |
+| **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **3.0s** |
+| **Unadmitted Workload Submission Count** | **22** workloads (plus **12** pre-admitted at $t_0$) |
+| **Mean Arrival Rate ($\lambda$)** | **440.00 workloads/min** (**26400.0 workloads/hour**) |
+| **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=0.14s`, `P90=0.00s`, `P99=2.40s`, `max=3.00s` |
 
 ```text
-  All 9 unadmitted workloads arrive simultaneously at t = 0.0s.
+=== Unadmitted Workload Arrival Distribution Across 12 Equal Time Windows (total=22, span=3.0s) ===
+  [   0.0s -    0.2s] |    18 ( 81.8%) | ████████████████████████████████
+  [   0.2s -    0.5s] |     0 (  0.0%) | 
+  [   0.5s -    0.8s] |     0 (  0.0%) | 
+  [   0.8s -    1.0s] |     0 (  0.0%) | 
+  [   1.0s -    1.2s] |     0 (  0.0%) | 
+  [   1.2s -    1.5s] |     0 (  0.0%) | 
+  [   1.5s -    1.8s] |     0 (  0.0%) | 
+  [   1.8s -    2.0s] |     0 (  0.0%) | 
+  [   2.0s -    2.2s] |     0 (  0.0%) | 
+  [   2.2s -    2.5s] |     0 (  0.0%) | 
+  [   2.5s -    2.8s] |     0 (  0.0%) | 
+  [   2.8s -    3.0s] |     4 ( 18.2%) | ███████
 ```
 
 ---
@@ -145,7 +159,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 #### Parts 1 & 2 — Offered Saturation: Active Arrival Window ($T_{\text{test}}$) vs. Default `6h` (`21,600s`) Duration
 
-| Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 0.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
+| Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 3.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 
 #### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
@@ -154,34 +168,35 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 | Priority Class | Priority Value | Workloads | Share | Total Pods | Gang Size (`min / P50 / P90 / max`) | Duration (`P50 / AVG / P90 / P99`) | Offered Core-Hours | `cpu` Saturation | `memory` Saturation |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: |
-| `p-gold` | `200` | 9 | 100.0% | 9 | `1 / 1 / 1 / 1` | `8s / 8s / 8s / 8s` | 0.1 | n/a | n/a |
-| **ALL (Total)** | — | **9** | 100.0% | 9 | `1 / 1 / 1 / 1` | `8s / 8s / 8s / 8s` | 0.1 | n/a | n/a |
+| `p-gold-a` | `200` | 18 | 81.8% | 18 | `1 / 1 / 1 / 1` | `8s / 8s / 8s / 8s` | 0.2 | n/a | n/a |
+| `p-gold-b` | `200` | 4 | 18.2% | 4 | `1 / 1 / 1 / 1` | `8s / 8s / 8s / 8s` | 0.0 | n/a | n/a |
+| **ALL (Total)** | — | **22** | 100.0% | 22 | `1 / 1 / 1 / 1` | `8s / 8s / 8s / 8s` | 0.2 | n/a | n/a |
 
 ### 7.2 Workload Dissection per `LocalQueue` (and Target `ClusterQueue`)
 
 | LocalQueue (`ns/name`) | Target `ClusterQueue` | Workloads | Share | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Offered Core-Hours | Cluster `cpu` Saturation | Target CQ Nominal `cpu` Saturation | Priority Breakdown (Count) |
 | :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :--- |
-| `mk-workloads/lq-gold-a` | `cq-gold` | **6** | 66.7% | 6 | `8s / 8s / 8s / 8s` | 0.1 | n/a | n/a | `p-gold`:6 |
-| `mk-workloads/lq-gold-b` | `cq-gold` | **3** | 33.3% | 3 | `8s / 8s / 8s / 8s` | 0.0 | n/a | n/a | `p-gold`:3 |
+| `mk-workloads/lq-gold-a` | `cq-gold` | **18** | 81.8% | 18 | `8s / 8s / 8s / 8s` | 0.2 | n/a | n/a | `p-gold-a`:18 |
+| `mk-workloads/lq-gold-b` | `cq-gold` | **4** | 18.2% | 4 | `8s / 8s / 8s / 8s` | 0.0 | n/a | n/a | `p-gold-b`:4 |
 | `mk-workloads/lq-silver` | `cq-silver` | **0** | 0.0% | 0 | — | 0.0 | n/a | n/a | none |
 
 #### Detailed Per-`LocalQueue` × Priority Dissection
 
 <details>
-<summary><b>LocalQueue <code>mk-workloads/lq-gold-a</code> → ClusterQueue <code>cq-gold</code></b> (6 workloads)</summary>
+<summary><b>LocalQueue <code>mk-workloads/lq-gold-a</code> → ClusterQueue <code>cq-gold</code></b> (18 workloads)</summary>
 
 | Priority Class | Priority Value | Workloads | Share of LQ | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Cluster `cpu` Saturation | Cluster `memory` Saturation |
 | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
-| `p-gold` | `200` | **6** | 100.0% | 6 | `8s / 8s / 8s / 8s` | n/a | n/a |
+| `p-gold-a` | `200` | **18** | 100.0% | 18 | `8s / 8s / 8s / 8s` | n/a | n/a |
 
 </details>
 
 <details>
-<summary><b>LocalQueue <code>mk-workloads/lq-gold-b</code> → ClusterQueue <code>cq-gold</code></b> (3 workloads)</summary>
+<summary><b>LocalQueue <code>mk-workloads/lq-gold-b</code> → ClusterQueue <code>cq-gold</code></b> (4 workloads)</summary>
 
 | Priority Class | Priority Value | Workloads | Share of LQ | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Cluster `cpu` Saturation | Cluster `memory` Saturation |
 | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
-| `p-gold` | `200` | **3** | 100.0% | 3 | `8s / 8s / 8s / 8s` | n/a | n/a |
+| `p-gold-b` | `200` | **4** | 100.0% | 4 | `8s / 8s / 8s / 8s` | n/a | n/a |
 
 </details>
 
@@ -190,8 +205,8 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 #### Aggregated Duration Histogram (All Unadmitted Workloads)
 
 ```text
-=== ALL PRIORITIES (Aggregated) | count=9 | min=8s, p50=8s (0.1m), avg=8.0s (0.1m), p90=8s (0.1m), p99=8s (0.1m), max=8s ===
-  < 1m   (0-60s)       |     9 (100.0%) | ████████████████████████████████
+=== ALL PRIORITIES (Aggregated) | count=22 | min=8s, p50=8s (0.1m), avg=8.0s (0.1m), p90=8s (0.1m), p99=8s (0.1m), max=8s ===
+  < 1m   (0-60s)       |    22 (100.0%) | ████████████████████████████████
   1-5m   (60-300s)     |     0 (  0.0%) | 
   5-10m  (300-600s)    |     0 (  0.0%) | 
   10-15m (600-900s)    |     0 (  0.0%) | 
@@ -202,8 +217,16 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 #### Per-Priority Duration Histograms
 
 ```text
-=== Priority: p-gold (value=200) | count=9 | min=8s, p50=8s (0.1m), avg=8.0s (0.1m), p90=8s (0.1m), p99=8s (0.1m), max=8s ===
-  < 1m   (0-60s)       |     9 (100.0%) | ████████████████████████████████
+=== Priority: p-gold-a (value=200) | count=18 | min=8s, p50=8s (0.1m), avg=8.0s (0.1m), p90=8s (0.1m), p99=8s (0.1m), max=8s ===
+  < 1m   (0-60s)       |    18 (100.0%) | ████████████████████████████████
+  1-5m   (60-300s)     |     0 (  0.0%) | 
+  5-10m  (300-600s)    |     0 (  0.0%) | 
+  10-15m (600-900s)    |     0 (  0.0%) | 
+  15-20m (900-1200s)   |     0 (  0.0%) | 
+  20-30m (1200-1800s)  |     0 (  0.0%) | 
+
+=== Priority: p-gold-b (value=200) | count=4 | min=8s, p50=8s (0.1m), avg=8.0s (0.1m), p90=8s (0.1m), p99=8s (0.1m), max=8s ===
+  < 1m   (0-60s)       |     4 (100.0%) | ████████████████████████████████
   1-5m   (60-300s)     |     0 (  0.0%) | 
   5-10m  (300-600s)    |     0 (  0.0%) | 
   10-15m (600-900s)    |     0 (  0.0%) | 

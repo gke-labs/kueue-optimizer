@@ -15,7 +15,7 @@
 - **Title**: `borrowingLimit: 8` & `lendingLimit: 8` Enforced on Top of `t0` Nominal Quota Load (`150%` Ceiling)
 - **Primary Verification Target**: Verifies `16` TPUs of `t0` nominal usage + `8` TPUs of `t=0s` arrivals hit the exact `24`-TPU (`150.0%`) borrowing ceiling while keeping 2 nodes idle and 2 arrivals queued
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st43` (`--namespace kueue-optimizer-chamber-st43`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16443` | Prometheus `19090` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16443` | Prometheus `19090` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st20-borrowing-and-lending-limits-enforced`](../st20-borrowing-and-lending-limits-enforced/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST43 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st43' (API port 16443, Prom port 19090):
@@ -72,7 +72,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
   - `Sec 5.1 Quota Util`: `cq-capped P90/P99 = 150.0% (24/16 TPUs)` (`st43`) vs. `cq-capped P90/P99 = 150.0% (24/16 TPUs)` (`st20`)
   - `Sec 5.2 Wait Time`: `2 jobs ~0s, 2 jobs ~22s (AVG ~11s)` (`st43`) vs. `6 jobs ~0s, 2 jobs ~22s` (`st20`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st43`) vs. `0 evictions` (`st20`)
-  - `Sec 5.4 Effective Sat`: `~46%–52% (Wave 1: 75%, Wave 2: 25%)` (`st43`) vs. `~50.0% (Wave 1: 75%, Wave 2: 25%)` (`st20`)
+  - `Sec 5.4 Effective Sat`: `~46%–52% (Wave 1: 75%, Wave 2: 25%)` (`st43`) vs. `~47%–50% (50.0% theoretical; Wave 1: 75%, Wave 2: 25%)` (`st20`)
 
 ---
 

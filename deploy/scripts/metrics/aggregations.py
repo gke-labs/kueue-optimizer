@@ -17,7 +17,8 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 import math
 
 from chamber.parsers import format_num, format_pct, summarize_samples
@@ -42,12 +43,21 @@ _STATIC_GAUGE_METRICS: frozenset[str] = frozenset({
     "kueue_cohort_subtree_quota",
 })
 
-# Always-emitted Kueue gauges used to anchor the observed scrape timestamp grid in [start, end]
-# so pre-first-scrape startup delays are not zero-filled as artificial 0 samples.
-_ANCHOR_GAUGE_METRICS: tuple[str, ...] = (
-    "kueue_build_info",
-    "kueue_cluster_queue_status",
+# ClusterQueue-level gauges emitted once scenario ClusterQueues are applied and scraped.
+# Preferring these over `kueue_build_info` prevents pre-CQ-scrape timestamps from zero-filling
+# CQ/LQ usage gauges in Section 1 while `t0` workloads are already running (aligning with Section 5.1).
+_CQ_ANCHOR_GAUGE_METRICS: tuple[str, ...] = (
     "kueue_cluster_queue_nominal_quota",
+    "kueue_cluster_queue_status",
+)
+# Fallback controller-wide gauge when no ClusterQueue anchor metrics exist (e.g., empty clusters or
+# minimal unit-test fixtures).
+_FALLBACK_ANCHOR_GAUGE_METRICS: tuple[str, ...] = (
+    "kueue_build_info",
+)
+_ANCHOR_GAUGE_METRICS: tuple[str, ...] = (
+    *_CQ_ANCHOR_GAUGE_METRICS,
+    *_FALLBACK_ANCHOR_GAUGE_METRICS,
 )
 
 # Exact canonical Kueue preemption/eviction reason labels for cohort reclaims and fair sharing.
@@ -63,34 +73,38 @@ _FAIR_SHARING_REASONS: frozenset[str] = frozenset({
 RawSeriesId = tuple[tuple[str, str], ...]
 
 
+def _collect_timestamps_for_metrics(
+    range_by_name: dict[str, list[dict]],
+    metric_names: Iterable[str],
+    start: float,
+    end: float | None,
+) -> set[float]:
+    ts_set: set[float] = set()
+    for name in metric_names:
+        for series in range_by_name.get(name, []):
+            for ts, _v in series.get("values", []):
+                try:
+                    ts_val = float(ts)
+                except (ValueError, TypeError):
+                    continue
+                if ts_val >= start and (end is None or ts_val <= end + 1e-9):
+                    ts_set.add(ts_val)
+    return ts_set
+
+
 def extract_observed_gauge_timestamps(
     range_by_name: dict[str, list[dict]],
     start: float,
     end: float | None = None,
 ) -> set[float]:
-    """Collect query_range timestamps in [start, end] where Kueue was actively scraped."""
-    anchor_ts: set[float] = set()
-    for anchor_name in _ANCHOR_GAUGE_METRICS:
-        for series in range_by_name.get(anchor_name, []):
-            for ts, _v in series.get("values", []):
-                try:
-                    ts_val = float(ts)
-                except (ValueError, TypeError):
-                    continue
-                if ts_val >= start and (end is None or ts_val <= end + 1e-9):
-                    anchor_ts.add(ts_val)
-    if anchor_ts:
-        return anchor_ts
-    for series_list in range_by_name.values():
-        for series in series_list:
-            for ts, _v in series.get("values", []):
-                try:
-                    ts_val = float(ts)
-                except (ValueError, TypeError):
-                    continue
-                if ts_val >= start and (end is None or ts_val <= end + 1e-9):
-                    anchor_ts.add(ts_val)
-    return anchor_ts
+    """Collect query_range timestamps in [start, end] where Kueue ClusterQueues were actively scraped."""
+    cq_ts = _collect_timestamps_for_metrics(range_by_name, _CQ_ANCHOR_GAUGE_METRICS, start, end)
+    if cq_ts:
+        return cq_ts
+    fallback_ts = _collect_timestamps_for_metrics(range_by_name, _FALLBACK_ANCHOR_GAUGE_METRICS, start, end)
+    if fallback_ts:
+        return fallback_ts
+    return _collect_timestamps_for_metrics(range_by_name, range_by_name.keys(), start, end)
 
 
 def report_gauge(
@@ -828,9 +842,31 @@ def report_aggregated_quota_utilization(
 ) -> list[list[str]]:
     """Computes P50, P90, P99, and AVG utilization (%) of ClusterQueue and Cohort quotas per resource type."""
     cq_quota_series = range_by_name.get("kueue_cluster_queue_nominal_quota", [])
-    cq_usage_series = range_by_name.get("kueue_cluster_queue_resource_usage", [])
-    if not cq_usage_series:
-        cq_usage_series = range_by_name.get("kueue_cluster_queue_resource_reservation", [])
+    cq_usage_raw = range_by_name.get("kueue_cluster_queue_resource_usage", [])
+    cq_resv_raw = range_by_name.get("kueue_cluster_queue_resource_reservation", [])
+    if not cq_usage_raw:
+        cq_usage_series = cq_resv_raw
+    elif not cq_resv_raw:
+        cq_usage_series = cq_usage_raw
+    else:
+        # Fall back per (cluster_queue, resource) instead of fleet-wide emptiness so a worker/CQ
+        # emitting only `resource_reservation` is not dropped when another emits `resource_usage`.
+        covered_cq_res = {
+            (
+                str((s.get("metric") or {}).get("cluster_queue") or "").strip(),
+                str((s.get("metric") or {}).get("resource") or "").strip(),
+            )
+            for s in cq_usage_raw
+        }
+        cq_usage_series = list(cq_usage_raw)
+        for s in cq_resv_raw:
+            m = s.get("metric") or {}
+            key = (
+                str(m.get("cluster_queue") or "").strip(),
+                str(m.get("resource") or "").strip(),
+            )
+            if key not in covered_cq_res:
+                cq_usage_series.append(s)
 
     cohort_quota_series = range_by_name.get("kueue_cohort_subtree_quota", [])
     cohort_usage_series = range_by_name.get("kueue_cohort_subtree_resource_reservations", [])
@@ -856,6 +892,29 @@ def report_aggregated_quota_utilization(
         if cohort_quota_series:
             cohq, cohs_q = _index_quota_series_by_resource(cohort_quota_series, start, "cohort", end=upper_end)
             cohu, cohs_u = _index_quota_series_by_resource(cohort_usage_series, start, "cohort", end=upper_end)
+            # Supplement any (cohort, resource) present only on CQ series (e.g. mixed-version workers).
+            cq_cohq, cq_cohs_q = _index_quota_series_by_resource(
+                cq_quota_series, start, "cohort", end=upper_end, secondary_from_cq_flavor=True
+            )
+            cq_cohu, _cq_cohs_u = _index_quota_series_by_resource(
+                cq_usage_series, start, "cohort", end=upper_end, secondary_from_cq_flavor=True
+            )
+            for res, c_names in cq_cohs_q.items():
+                missing_c = c_names - cohs_q.get(res, set())
+                if not missing_c:
+                    continue
+                cohs_q.setdefault(res, set()).update(missing_c)
+                res_ts_q = cohq.setdefault(res, {})
+                for ts, entries in cq_cohq.get(res, {}).items():
+                    for (c_name, sub_k), val in entries.items():
+                        if c_name in missing_c:
+                            _put_max_sample(res_ts_q.setdefault(ts, {}), (c_name, sub_k), val)
+                res_ts_u = cohu.setdefault(res, {})
+                for ts, entries in cq_cohu.get(res, {}).items():
+                    for (c_name, sub_k), val in entries.items():
+                        if c_name in missing_c:
+                            cohs_u.setdefault(res, set()).add(c_name)
+                            _put_max_sample(res_ts_u.setdefault(ts, {}), (c_name, sub_k), val)
         else:
             cohq, cohs_q = _index_quota_series_by_resource(
                 cq_quota_series, start, "cohort", end=upper_end, secondary_from_cq_flavor=True
@@ -968,11 +1027,30 @@ def report_aggregated_wait_time_by_priority(
     return rows
 
 
-def report_aggregated_evictions_and_reclaims(
+@dataclass(frozen=True)
+class EvictionsAndReclaimsStats:
+    """Structured single-cluster or summed fleet eviction, reclaim, and preemption counters."""
+
+    total_evictions: float = 0.0
+    total_unique_evictions: float = 0.0
+    total_preemptions: float = 0.0
+    reclaims_from_preempted: float = 0.0
+    in_cq_preemptions: float = 0.0
+    fair_sharing_preemptions: float = 0.0
+    configurable_preemptions: float = 0.0
+    other_preemptions: dict[str, float] = field(default_factory=dict)
+    preemptions_by_reason: dict[str, float] = field(default_factory=dict)
+    evictions_by_reason_cause: dict[tuple[str, str, str], float] = field(default_factory=dict)
+    in_cohort_reclamation: float = 0.0
+    reclaim_while_borrowing: float = 0.0
+    total_reclaims: float = 0.0
+
+
+def compute_evictions_and_reclaims_stats(
     range_by_name: dict[str, list[dict]],
     start: float,
-) -> tuple[list[list[str]], list[list[str]]]:
-    """Computes total number of evictions and reclaims (plus breakdown by reason/priority)."""
+) -> EvictionsAndReclaimsStats:
+    """Compute structured eviction, reclaim, and preemption counters for one cluster over [start, end]."""
     evicted_series = range_by_name.get("kueue_evicted_workloads_total", [])
     evicted_once_series = range_by_name.get("kueue_evicted_workloads_once_total", [])
     preempted_series = range_by_name.get("kueue_preempted_workloads_total", [])
@@ -1045,48 +1123,122 @@ def report_aggregated_evictions_and_reclaims(
     )
     total_reclaims = detail_in_cohort_reclam + detail_reclaim_while_borrowing
 
+    return EvictionsAndReclaimsStats(
+        total_evictions=total_evictions,
+        total_unique_evictions=total_unique_evictions,
+        total_preemptions=total_preemptions,
+        reclaims_from_preempted=reclaims_from_preempted,
+        in_cq_preemptions=in_cq_preemptions,
+        fair_sharing_preemptions=fair_sharing_preemptions,
+        configurable_preemptions=configurable_preemptions,
+        other_preemptions=other_preemptions,
+        preemptions_by_reason=preemptions_by_reason,
+        evictions_by_reason_cause=evictions_by_reason_cause,
+        in_cohort_reclamation=detail_in_cohort_reclam,
+        reclaim_while_borrowing=detail_reclaim_while_borrowing,
+        total_reclaims=total_reclaims,
+    )
+
+
+def merge_evictions_and_reclaims_stats(
+    cluster_stats: Iterable[EvictionsAndReclaimsStats],
+) -> EvictionsAndReclaimsStats:
+    """Additively sum per-cluster eviction, reclaim, and preemption stats across independent clusters."""
+    total_evictions = 0.0
+    total_unique_evictions = 0.0
+    total_preemptions = 0.0
+    reclaims_from_preempted = 0.0
+    in_cq_preemptions = 0.0
+    fair_sharing_preemptions = 0.0
+    configurable_preemptions = 0.0
+    other_preemptions: dict[str, float] = {}
+    preemptions_by_reason: dict[str, float] = {}
+    evictions_by_reason_cause: dict[tuple[str, str, str], float] = {}
+    in_cohort_reclamation = 0.0
+    reclaim_while_borrowing = 0.0
+    total_reclaims = 0.0
+
+    for st in cluster_stats:
+        total_evictions += st.total_evictions
+        total_unique_evictions += st.total_unique_evictions
+        total_preemptions += st.total_preemptions
+        reclaims_from_preempted += st.reclaims_from_preempted
+        in_cq_preemptions += st.in_cq_preemptions
+        fair_sharing_preemptions += st.fair_sharing_preemptions
+        configurable_preemptions += st.configurable_preemptions
+        in_cohort_reclamation += st.in_cohort_reclamation
+        reclaim_while_borrowing += st.reclaim_while_borrowing
+        total_reclaims += st.total_reclaims
+        for reason, cnt in st.other_preemptions.items():
+            other_preemptions[reason] = other_preemptions.get(reason, 0.0) + cnt
+        for reason, cnt in st.preemptions_by_reason.items():
+            preemptions_by_reason[reason] = preemptions_by_reason.get(reason, 0.0) + cnt
+        for key, cnt in st.evictions_by_reason_cause.items():
+            evictions_by_reason_cause[key] = evictions_by_reason_cause.get(key, 0.0) + cnt
+
+    return EvictionsAndReclaimsStats(
+        total_evictions=total_evictions,
+        total_unique_evictions=total_unique_evictions,
+        total_preemptions=total_preemptions,
+        reclaims_from_preempted=reclaims_from_preempted,
+        in_cq_preemptions=in_cq_preemptions,
+        fair_sharing_preemptions=fair_sharing_preemptions,
+        configurable_preemptions=configurable_preemptions,
+        other_preemptions=other_preemptions,
+        preemptions_by_reason=preemptions_by_reason,
+        evictions_by_reason_cause=evictions_by_reason_cause,
+        in_cohort_reclamation=in_cohort_reclamation,
+        reclaim_while_borrowing=reclaim_while_borrowing,
+        total_reclaims=total_reclaims,
+    )
+
+
+def format_evictions_and_reclaims_rows(
+    stats: EvictionsAndReclaimsStats,
+) -> tuple[list[list[str]], list[list[str]]]:
+    """Format structured eviction/reclaim/preemption stats into summary and breakdown table rows."""
     preemption_detail_parts = [
-        f"InClusterQueue={int(round(in_cq_preemptions))}",
-        f"Reclaims={int(round(reclaims_from_preempted))}",
-        f"FairSharing={int(round(fair_sharing_preemptions))}",
+        f"InClusterQueue={int(round(stats.in_cq_preemptions))}",
+        f"Reclaims={int(round(stats.reclaims_from_preempted))}",
+        f"FairSharing={int(round(stats.fair_sharing_preemptions))}",
     ]
-    if configurable_preemptions > 0:
-        preemption_detail_parts.append(f"ConfigurablePreemption={int(round(configurable_preemptions))}")
-    for reason, cnt in sorted(other_preemptions.items()):
+    if stats.configurable_preemptions > 0:
+        preemption_detail_parts.append(f"ConfigurablePreemption={int(round(stats.configurable_preemptions))}")
+    for reason, cnt in sorted(stats.other_preemptions.items()):
         preemption_detail_parts.append(f"{reason}={int(round(cnt))}")
 
     summary_rows: list[list[str]] = [
         [
             "Total Evictions",
             "kueue_evicted_workloads_total",
-            str(int(round(total_evictions))),
-            f"Unique workloads evicted once: {int(round(total_unique_evictions))}",
+            str(int(round(stats.total_evictions))),
+            f"Unique workloads evicted once: {int(round(stats.total_unique_evictions))}",
         ],
         [
             "Total Reclaims",
             "kueue_preempted_workloads_total",
-            str(int(round(total_reclaims))),
+            str(int(round(stats.total_reclaims))),
             (
-                f"InCohortReclamation={int(round(detail_in_cohort_reclam))}, "
-                f"InCohortReclaimWhileBorrowing={int(round(detail_reclaim_while_borrowing))}"
+                f"InCohortReclamation={int(round(stats.in_cohort_reclamation))}, "
+                f"InCohortReclaimWhileBorrowing={int(round(stats.reclaim_while_borrowing))}"
             ),
         ],
         [
             "Total Preemptions",
             "kueue_preempted_workloads_total",
-            str(int(round(total_preemptions))),
+            str(int(round(stats.total_preemptions))),
             ", ".join(preemption_detail_parts),
         ],
     ]
 
     breakdown_rows: list[list[str]] = []
-    for (reason, cause, prio), cnt in sorted(evictions_by_reason_cause.items()):
+    for (reason, cause, prio), cnt in sorted(stats.evictions_by_reason_cause.items()):
         breakdown_rows.append([
             "Eviction (by reason/priority)",
             f"reason={reason}, underlying_cause={cause}, priority_class={prio}",
             str(int(round(cnt))),
         ])
-    for reason, cnt in sorted(preemptions_by_reason.items()):
+    for reason, cnt in sorted(stats.preemptions_by_reason.items()):
         breakdown_rows.append([
             "Preemption / Reclaim (by reason)",
             f"reason={reason}",
@@ -1094,3 +1246,12 @@ def report_aggregated_evictions_and_reclaims(
         ])
 
     return summary_rows, breakdown_rows
+
+
+def report_aggregated_evictions_and_reclaims(
+    range_by_name: dict[str, list[dict]],
+    start: float,
+) -> tuple[list[list[str]], list[list[str]]]:
+    """Computes total number of evictions and reclaims (plus breakdown by reason/priority)."""
+    stats = compute_evictions_and_reclaims_stats(range_by_name, start)
+    return format_evictions_and_reclaims_rows(stats)

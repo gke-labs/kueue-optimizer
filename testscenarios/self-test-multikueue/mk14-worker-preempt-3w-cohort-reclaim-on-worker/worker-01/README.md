@@ -7,11 +7,12 @@
 | Dimension | Summary |
 | :--- | :--- |
 | **Scenario Directory** | `testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker/worker-01` |
-| **Raw Event Counts** | `infra.json`: **20** events · `workflows.json`: **5** events · `execution-time.json`: **8** events |
+| **Raw Event Counts** | `infra.json`: **23** events · `workflows.json`: **5** events · `execution-time.json`: **8** events |
 | **Cluster Capacity** | **4 nodes** · `64 cores` · `256 GiB` · `16` `google.com/tpu` (1 distinct node group) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
 | **Initial In-Flight Pods at $t_0$** | **4** pods across **4** / 4 nodes (initial `google.com/tpu` utilization: **100.00%**) |
-| **Kueue Objects** | **1** `ResourceFlavor`(s) · **1** `Cohort`(s) · **2** `ClusterQueue`(s) · **2** `LocalQueue`(s) · **1** `WorkloadPriorityClass`(es) |
+| **Kueue Objects** | **1** `ResourceFlavor`(s) · **1** `Cohort`(s) · **2** `ClusterQueue`(s) · **2** `LocalQueue`(s) · **3** `WorkloadPriorityClass`(es) |
+| **Kueue Controller `Configuration`** | `fairSharing`: **disabled globally** (`Classical Preemption`) · `admissionFairSharing`: disabled |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:03Z` $\rightarrow$ `2026-07-01T00:00:03Z`) |
 | **Unadmitted Workloads** | **2** `NotAdmitted` arrivals (2 total pods; gang size min=1, p50=1, p90=1, max=1) + **3** pre-admitted at $t_0$ |
 | **Execution Duration Quantiles** | `min=8.0s`, `P50=8.0s`, `AVG=8.0s`, `P90=8.0s`, `P99=8.0s`, `max=8.0s` |
@@ -122,6 +123,15 @@ Additionally, `workflows.json` records **`3`** pre-existing `Admitted` `JobSet` 
 
 ## 5. Kueue Setup: ResourceFlavors, Cohorts, ClusterQueues, Namespaces & LocalQueues
 
+### 5.0 Kueue Controller `Configuration` (`infra.json`)
+
+When replaying this scenario, `testrunner.py` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
+
+```yaml
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+```
+
 ### 5.1 ResourceFlavors (`ResourceFlavor`) & Topology Binding
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
@@ -132,7 +142,9 @@ Additionally, `workflows.json` records **`3`** pre-existing `Admitted` `JobSet` 
 
 | Priority Class Name | Priority `value` | API Version | Description |
 | :--- | ---: | :--- | :--- |
-| `p-std` | **`100`** | `kueue.x-k8s.io/v1beta2` | — |
+| `p-keep` | **`200`** | `kueue.x-k8s.io/v1beta2` | — |
+| `p-local` | **`150`** | `kueue.x-k8s.io/v1beta2` | — |
+| `p-borrow` | **`100`** | `kueue.x-k8s.io/v1beta2` | — |
 
 ### 5.3 Cohorts & ClusterQueues — Quotas, Preemption & Fair Sharing
 
@@ -213,14 +225,14 @@ python3 deploy/scripts/testrunner.py --scenario testscenarios/self-test-multikue
 
 | Priority Class | Priority Value | Workloads | Share | Total Pods | Gang Size (`min / P50 / P90 / max`) | Duration (`P50 / AVG / P90 / P99`) | Offered `google.com/tpu`-Hours | `google.com/tpu` Saturation | `cpu` Saturation | `memory` Saturation |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: |
-| `p-std` | `100` | 2 | 100.0% | 2 | `1 / 1 / 1 / 1` | `8s / 8s / 8s / 8s` | 0.0 | n/a | n/a | n/a |
+| `p-local` | `150` | 2 | 100.0% | 2 | `1 / 1 / 1 / 1` | `8s / 8s / 8s / 8s` | 0.0 | n/a | n/a | n/a |
 | **ALL (Total)** | — | **2** | 100.0% | 2 | `1 / 1 / 1 / 1` | `8s / 8s / 8s / 8s` | 0.0 | n/a | n/a | n/a |
 
 ### 7.2 Workload Dissection per `LocalQueue` (and Target `ClusterQueue`)
 
 | LocalQueue (`ns/name`) | Target `ClusterQueue` | Workloads | Share | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Offered `google.com/tpu`-h | Cluster `google.com/tpu` Saturation | Target CQ Nominal Quota Saturation | Priority Breakdown (Count) |
 | :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :--- |
-| `mk-workloads/lq-local` | `cq-local` | **2** | 100.0% | 2 | `8s / 8s / 8s / 8s` | 0.0 | n/a | n/a | `p-std`:2 |
+| `mk-workloads/lq-local` | `cq-local` | **2** | 100.0% | 2 | `8s / 8s / 8s / 8s` | 0.0 | n/a | n/a | `p-local`:2 |
 | `mk-workloads/lq-mk` | `cq-mk` | **0** | 0.0% | 0 | — | 0.0 | n/a | n/a | none |
 
 #### Detailed Per-`LocalQueue` × Priority Dissection
@@ -230,7 +242,7 @@ python3 deploy/scripts/testrunner.py --scenario testscenarios/self-test-multikue
 
 | Priority Class | Priority Value | Workloads | Share of LQ | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Cluster `google.com/tpu` Saturation | Cluster `cpu` Saturation |
 | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
-| `p-std` | `100` | **2** | 100.0% | 2 | `8s / 8s / 8s / 8s` | n/a | n/a |
+| `p-local` | `150` | **2** | 100.0% | 2 | `8s / 8s / 8s / 8s` | n/a | n/a |
 
 </details>
 
@@ -251,7 +263,7 @@ python3 deploy/scripts/testrunner.py --scenario testscenarios/self-test-multikue
 #### Per-Priority Duration Histograms
 
 ```text
-=== Priority: p-std (value=100) | count=2 | min=8s, p50=8s (0.1m), avg=8.0s (0.1m), p90=8s (0.1m), p99=8s (0.1m), max=8s ===
+=== Priority: p-local (value=150) | count=2 | min=8s, p50=8s (0.1m), avg=8.0s (0.1m), p90=8s (0.1m), p99=8s (0.1m), max=8s ===
   < 1m   (0-60s)       |     2 (100.0%) | ████████████████████████████████
   1-5m   (60-300s)     |     0 (  0.0%) | 
   5-10m  (300-600s)    |     0 (  0.0%) | 

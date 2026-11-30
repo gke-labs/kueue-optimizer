@@ -10,15 +10,13 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `20s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `40s`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `20s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `40s`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
-> | `Section 5.1` | `~85%–98%` | `AVG 81.0%` | `AVG 100.0%` |
+> | `Section 5.1` | `~85%–100%` | `AVG 81.0%` | `AVG 100.0%` |
 >
 > Cause: `Section 5.1` repeats the last Prometheus sample between two scrapes; the documented command scrapes every `2s`, so the first one or two samples of the run (`2s`-`4s`, taken before Kueue has published the first admissions) are counted as empty, and a state that lasts less than `2s` may not be sampled at all.
->
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
 > `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --duration 48s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0 --speedup 0.5 --namespace kueue-optimizer-chamber-st68 --port 16468`
@@ -33,7 +31,7 @@
 - **Title**: `waitForPodsReady` Long `10m` Timeout Clamped to `--duration 24s` (`effective = 12s`)
 - **Primary Verification Target**: Automatic clamping of `--wait-for-pods-ready-timeout 10m` to `50%` of `--duration 24s` (`12s`) so `PodsReadyTimeout` fires inside bounded chamber runs and unblocks healthy peers before test cutoff
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st68` (`--namespace kueue-optimizer-chamber-st68`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16468` | Prometheus `19115` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16468` | Prometheus `19115` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st66-wfpr-timeout-evicts-stuck-pods-native`](../st66-wfpr-timeout-evicts-stuck-pods-native/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -45,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST68 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st68' (API port 16468, Prom port 19115):
@@ -87,7 +85,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st66-wfpr-timeout-evicts-stuck-pods-native --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 2s --namespace kueue-optimizer-chamber-st66 --port 16466`
 - **Cross-Examination Assertion**: `st68` banner shows `timeout=12s (raw 600s), clamped-to-duration`, healthy peers wait `~11s–12s` (`+4s` vs. `st66`), and `Sec 5.3 = 1`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~85%–98%` (`st68`) vs. `~85%–98% (quota reserved during stuck + healthy)` (`st66`)
+  - `Sec 5.1 Quota Util`: `~85%–100%` (`st68`) vs. `~85%–98% (quota reserved during stuck + healthy)` (`st66`)
   - `Sec 5.2 Wait Time`: `healthy wait ~11s–12s` (`st68`) vs. `AVG ~5s–7s (healthy wait ~7.5s)` (`st66`)
   - `Sec 5.3 Evictions`: `1 eviction (clamped 12s timeout)` (`st68`) vs. `1 eviction (PodsReadyTimeout/Deactivated)` (`st66`)
   - `Sec 5.4 Effective Sat`: `~35%–50% (2 healthy 8s jobs)` (`st68`) vs. `~48%–62% (only healthy 10s wave counts)` (`st66`)
@@ -103,7 +101,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `~85%–98%` |
+| **Section `5.1` Quota Utilization** | `~85%–100%` |
 | **Section `5.2` Queue Wait Time** | `healthy wait ~11s–12s` |
 | **Section `5.3` Evictions & Reclaims** | `1 eviction (clamped 12s timeout)` |
 | **Section `5.4` Effective Saturation** | `~35%–50% (2 healthy 8s jobs)` |

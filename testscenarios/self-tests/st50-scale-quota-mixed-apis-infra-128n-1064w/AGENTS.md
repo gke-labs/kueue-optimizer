@@ -15,7 +15,7 @@
 - **Title**: 128-Node, 1,064-Workload Multi-API Quota-Only (`JobSet` + `Job` + `PodGroup` + `Deployment` + `infra-pods`)
 - **Primary Verification Target**: Validates vanilla K8s & chamber `t0` parity across 4 `t0` API kinds (`JobSet`, `Job`, native `PodGroup`, infinite `Deployment`) + `16` unmanaged `infra-pods` + `1,000` multi-API arrivals
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st50` (`--namespace kueue-optimizer-chamber-st50`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16450` | Prometheus `19097` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16450` | Prometheus `19097` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st60-scale-tas-hybrid-infra-infinite-144n-1080w`](../st60-scale-tas-hybrid-infra-infinite-144n-1080w/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST50 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st50' (API port 16450, Prom port 19097):
@@ -65,9 +65,9 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ### Pair: `st50-scale-quota-mixed-apis-infra-128n-1064w` (`kueue-optimizer-chamber-st50`) ↔ [`st60-scale-tas-hybrid-infra-infinite-144n-1080w`](../st60-scale-tas-hybrid-infra-infinite-144n-1080w/AGENTS.md) (`kueue-optimizer-chamber-st60`) — Multi-API + `infra-pods` + Infinite `Deployment` Quota-Only (`st50`) vs. TAS (`st60`) Pair
 
-- **Controlled Variable Changed**: 128-node quota-only (`st50`, `1,064` Kueue workloads) vs. 144-node TAS (`st60`, `1,080` Kueue workloads) with identical `64` `t0` multi-API workloads (`JobSet`, `Job`, `PodGroup`, infinite `Deployment`) + `16` `infra-pods`.
+- **Controlled Variable Changed**: 128-node quota-only (`st50`, `1,064` Kueue workloads) vs. 144-node TAS (`st60`, `1,080` Kueue workloads) with identical `64` `t0` multi-API workloads (`48` `PodGroup(s)` (`64` pod(s)) + `16` infinite `Deployment(s)`) + `16` `infra-pods`.
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st60-scale-tas-hybrid-infra-infinite-144n-1080w --no-skip-initial-offset --duration 85s --namespace kueue-optimizer-chamber-st60 --port 16460`
-- **Cross-Examination Assertion**: Both report exact `Initial Kueue Workloads: 64 PodGroup(s) (80 pod(s))`, `Initial Infra Pods: 16`, `active_at_end=16`, and `FULL-DUR SAT <= 100%`.
+- **Cross-Examination Assertion**: Both report exact `Initial Kueue Workloads: 48 PodGroup(s) (64 pod(s))` + `Initial Deployments: 16 Deployment(s)` (`64` Kueue `t0` workloads / `80` pods total), `Initial Infra Pods: 16`, `active_at_end=16`, and `FULL-DUR SAT <= 100%`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), steady floor 6.25% (64/1,024)` (`st50`) vs. `Peak ~100% (1,152/1,152 TPUs), floor 5.56% (64/1,152)` (`st60`)
   - `Sec 5.2 Wait Time`: `Multi-wave drain < 70s` (`st50`) vs. `Multi-API TAS drain < 70s` (`st60`)

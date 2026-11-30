@@ -167,8 +167,8 @@ featureGates:
   TASFailedNodeReplacementFailFast: false
 waitForPodsReady:
   enable: true
-  timeout: 80s
-  recoveryTimeout: 56s
+  timeout: 96s
+  recoveryTimeout: 72s
   blockAdmission: false
   requeuingStrategy:
     timestamp: Eviction

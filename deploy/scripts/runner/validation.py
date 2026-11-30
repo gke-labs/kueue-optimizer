@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-import json
+import copy
 import math
 from pathlib import Path
 from typing import Any
@@ -95,6 +95,50 @@ SERVER_METADATA_FIELDS: tuple[str, ...] = (
 )
 
 MAX_K8S_NAME_LEN = 62  # Strictly shorter than 63 characters (< 63)
+
+MULTIKUEUE_CONTROLLER_NAME = "kueue.x-k8s.io/multikueue"
+
+# Runtime annotations injected by a chamber/testrunner run that must be stripped if a scenario
+# is re-scraped from a live chamber and replayed later.
+LEAKED_RUNTIME_ANNOTATIONS: frozenset[str] = frozenset(
+    {
+        "kueue-optimizer.gke.io/t0-completion-hold",
+        "kueue-optimizer.gke.io/t0-bootstrap-hold",
+        "kueue-optimizer.gke.io/t0-released",
+        "kueue-optimizer.gke.io/original-name",
+        "kueue-optimizer.gke.io/original-namespace",
+        "kueue-optimizer.gke.io/testrunner",
+        "kueue-optimizer.gke.io/preempted-t0-resubmit",
+    }
+)
+
+# Long-running/infinite annotations are legitimate on Deployments (or when explicitly re-injected via
+# `extra_pod_annotations` for infinite t0 workloads), but leaked copies on finite batch workflows
+# would make KWOK's `Stage/pod-complete` skip them forever.
+NON_DEPLOYMENT_LEAKED_ANNOTATIONS: frozenset[str] = frozenset(
+    {
+        "kueue-optimizer.gke.io/long-running-pod",
+        "kueue-optimizer.gke.io/infinite-duration",
+    }
+)
+
+# Admission-time annotations injected by Kueue onto admitted Pod templates/Pods that must not be
+# replayed verbatim onto freshly suspended workflows.
+KUEUE_ADMISSION_INJECTED_ANNOTATIONS: frozenset[str] = frozenset(
+    {
+        "kueue.x-k8s.io/workload",
+        "kueue.x-k8s.io/cluster-queue-name",
+        "kueue.x-k8s.io/local-queue-name",
+        "kueue.x-k8s.io/podset",
+    }
+)
+
+# MultiKueue worker-copy linkage metadata stripped when replaying in single-chamber mode
+# (`preserve_multikueue=False`) so Kueue never waits for a nonexistent prebuilt Workload.
+MULTIKUEUE_WORKLOAD_META_KEYS: tuple[str, ...] = (
+    "kueue.x-k8s.io/prebuilt-workload-name",
+    "kueue.x-k8s.io/multikueue-origin",
+)
 
 
 def _require_event_epoch(ev: dict[str, Any], source_file: Path, event_index: int) -> float:
@@ -192,8 +236,13 @@ def validate_workflow_events(workflow_events: list[dict[str, Any]], wf_file: Pat
                     )
 
 
-def _clean_metadata(meta: dict[str, Any], keep_annotations: bool = True) -> dict[str, Any]:
-    cleaned = json.loads(json.dumps(meta or {}))
+def _clean_metadata(
+    meta: dict[str, Any],
+    keep_annotations: bool = True,
+    *,
+    copy_meta: bool = True,
+) -> dict[str, Any]:
+    cleaned = copy.deepcopy(meta or {}) if copy_meta else dict(meta or {})
     for k in SERVER_METADATA_FIELDS:
         cleaned.pop(k, None)
     if not keep_annotations:
@@ -226,8 +275,8 @@ def is_node_payload_unhealthy(node_obj: dict[str, Any]) -> tuple[bool, bool]:
 
 def _prepare_node_manifest(node_obj: dict[str, Any], node_idx: int) -> dict[str, Any]:
     """Prepare a scraped v1/Node manifest so KWOK initializes it with its exact scraped capacity."""
-    node = json.loads(json.dumps(node_obj))
-    meta = _clean_metadata(node.get("metadata") or {})
+    node = copy.deepcopy(node_obj)
+    meta = _clean_metadata(node.get("metadata") or {}, copy_meta=False)
     name = str(meta.get("name") or f"kwok-node-{node_idx}")
     meta["name"] = name
 
@@ -312,6 +361,73 @@ def _prepare_node_manifest(node_obj: dict[str, Any], node_idx: int) -> dict[str,
     }
 
 
+def _filter_cq_admission_checks(
+    cq_doc: dict[str, Any],
+    allowed_checks: set[str] | frozenset[str] | None,
+) -> list[str]:
+    """Strip disallowed AdmissionChecks from a ClusterQueue doc in place; return sorted stripped names.
+
+    When `allowed_checks` is None, strips every AdmissionCheck (single-chamber mode).
+    When `allowed_checks` is a set, keeps only AdmissionChecks whose name is in `allowed_checks`.
+    """
+    cq_spec = cq_doc.get("spec")
+    if not isinstance(cq_spec, dict):
+        return []
+    stripped: list[str] = []
+    if allowed_checks is None:
+        raw_ac = cq_spec.pop("admissionChecks", None)
+        if isinstance(raw_ac, list):
+            stripped.extend(str(x) for x in raw_ac if x)
+        for acs_key in ("admissionChecksStrategy", "admissionCheckStrategy"):
+            raw_acs = cq_spec.pop(acs_key, None)
+            if isinstance(raw_acs, dict):
+                for entry in raw_acs.get("admissionChecks") or []:
+                    if isinstance(entry, dict) and entry.get("name"):
+                        stripped.append(str(entry["name"]))
+    else:
+        raw_ac = cq_spec.get("admissionChecks")
+        if isinstance(raw_ac, list):
+            kept_ac: list[Any] = []
+            for x in raw_ac:
+                name = str(x)
+                if name in allowed_checks:
+                    kept_ac.append(x)
+                elif name:
+                    stripped.append(name)
+            if kept_ac:
+                cq_spec["admissionChecks"] = kept_ac
+            else:
+                cq_spec.pop("admissionChecks", None)
+        for acs_key in ("admissionChecksStrategy", "admissionCheckStrategy"):
+            raw_acs = cq_spec.get(acs_key)
+            if isinstance(raw_acs, dict) and isinstance(raw_acs.get("admissionChecks"), list):
+                kept_entries: list[Any] = []
+                for entry in raw_acs["admissionChecks"]:
+                    if isinstance(entry, dict) and entry.get("name"):
+                        e_name = str(entry["name"])
+                        if e_name in allowed_checks:
+                            kept_entries.append(entry)
+                        else:
+                            stripped.append(e_name)
+                    else:
+                        kept_entries.append(entry)
+                if kept_entries:
+                    raw_acs["admissionChecks"] = kept_entries
+                else:
+                    cq_spec.pop(acs_key, None)
+    if stripped:
+        meta = cq_doc.setdefault("metadata", {})
+        ann = dict(meta.get("annotations") or {})
+        existing = [
+            s.strip()
+            for s in str(ann.get("kueue-optimizer.gke.io/stripped-admission-checks") or "").split(",")
+            if s.strip()
+        ]
+        ann["kueue-optimizer.gke.io/stripped-admission-checks"] = ",".join(sorted(set(existing) | set(stripped)))
+        meta["annotations"] = ann
+    return sorted(set(stripped))
+
+
 def _prepare_kueue_or_ns_doc(
     obj: dict[str, Any],
     override_namespace: str | None = None,
@@ -319,10 +435,11 @@ def _prepare_kueue_or_ns_doc(
     override_cq_fair_sharing_preemption: bool = False,
     *,
     preserve_multikueue: bool = False,
+    allowed_admission_checks: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    doc = json.loads(json.dumps(obj))
+    doc = copy.deepcopy(obj)
     doc.pop("status", None)
-    meta = _clean_metadata(doc.get("metadata") or {})
+    meta = _clean_metadata(doc.get("metadata") or {}, copy_meta=False)
     kind = str(doc.get("kind") or "")
     if override_namespace and kind == "LocalQueue":
         meta["namespace"] = override_namespace
@@ -332,20 +449,9 @@ def _prepare_kueue_or_ns_doc(
     elif kind == "ClusterQueue":
         cq_spec = doc.setdefault("spec", {})
         if not preserve_multikueue:
-            stripped_checks: list[str] = []
-            raw_ac = cq_spec.pop("admissionChecks", None)
-            if isinstance(raw_ac, list):
-                stripped_checks.extend(str(x) for x in raw_ac if x)
-            for acs_key in ("admissionChecksStrategy", "admissionCheckStrategy"):
-                raw_acs = cq_spec.pop(acs_key, None)
-                if isinstance(raw_acs, dict):
-                    for entry in raw_acs.get("admissionChecks") or []:
-                        if isinstance(entry, dict) and entry.get("name"):
-                            stripped_checks.append(str(entry["name"]))
-            if stripped_checks:
-                ann = dict(meta.get("annotations") or {})
-                ann["kueue-optimizer.gke.io/stripped-admission-checks"] = ",".join(sorted(set(stripped_checks)))
-                meta["annotations"] = ann
+            _filter_cq_admission_checks(doc, None)
+        elif allowed_admission_checks is not None:
+            _filter_cq_admission_checks(doc, allowed_admission_checks)
         if override_queueing_strategy:
             cq_spec["queueingStrategy"] = override_queueing_strategy
         if override_cq_fair_sharing_preemption:
@@ -457,6 +563,8 @@ def _translate_unsupported_workflow_to_jobset(
     obj: dict[str, Any],
     kind: str,
     pause_image: str,
+    *,
+    preserve_multikueue: bool = False,
 ) -> dict[str, Any]:
     """Translate a LeaderWorkerSet, RayJob, or RayCluster into an equivalent gang-scheduled JobSet."""
     spec = obj.get("spec") or {}
@@ -466,7 +574,7 @@ def _translate_unsupported_workflow_to_jobset(
     meta["annotations"] = ann
 
     def _ensure_pod_tpl(raw_tpl: dict[str, Any] | None) -> dict[str, Any]:
-        tpl = json.loads(json.dumps(raw_tpl or {}))
+        tpl = copy.deepcopy(raw_tpl or {})
         p_spec = tpl.setdefault("spec", {})
         if not p_spec.get("containers"):
             p_spec["containers"] = [{"name": "pause", "image": pause_image}]
@@ -595,14 +703,17 @@ def _translate_unsupported_workflow_to_jobset(
             }
         )
 
+    js_spec: dict[str, Any] = {
+        "suspend": True,
+        "replicatedJobs": replicated_jobs,
+    }
+    if preserve_multikueue and spec.get("managedBy"):
+        js_spec["managedBy"] = spec["managedBy"]
     js_doc: dict[str, Any] = {
         "apiVersion": "jobset.x-k8s.io/v1alpha2",
         "kind": "JobSet",
         "metadata": meta,
-        "spec": {
-            "suspend": True,
-            "replicatedJobs": replicated_jobs,
-        },
+        "spec": js_spec,
     }
     max_js_len = _max_workflow_name_len(js_doc, "JobSet")
     cur_name = str(meta.get("name") or "workflow")
@@ -634,11 +745,12 @@ def _inject_pod_execution_time_and_sanitize_workflow(
     Returns (prepared_manifest, total_pod_count).
     """
     eff_speedup = max(1e-6, float(speedup))
-    obj = json.loads(json.dumps(raw_obj))
+    obj = copy.deepcopy(raw_obj)
     obj.pop("status", None)
     kind = str(obj.get("kind") or "")
+    orig_managed_by = str((obj.get("spec") or {}).get("managedBy") or "")
 
-    meta = _clean_metadata(obj.get("metadata") or {})
+    meta = _clean_metadata(obj.get("metadata") or {}, copy_meta=False)
     orig_name = str(meta.get("name") or "workflow")
     max_name_len = _max_workflow_name_len(obj, kind)
     if len(orig_name) > max_name_len or not orig_name[0].isalpha():
@@ -647,6 +759,13 @@ def _inject_pod_execution_time_and_sanitize_workflow(
     if override_namespace and meta.get("namespace"):
         meta["namespace"] = override_namespace
     ann = dict(meta.get("annotations") or {})
+    for leaked_key in LEAKED_RUNTIME_ANNOTATIONS:
+        ann.pop(leaked_key, None)
+    for adm_key in KUEUE_ADMISSION_INJECTED_ANNOTATIONS:
+        ann.pop(adm_key, None)
+    if kind != "Deployment":
+        for non_dep_key in NON_DEPLOYMENT_LEAKED_ANNOTATIONS:
+            ann.pop(non_dep_key, None)
     if meta.get("name") != orig_name:
         ann["kueue-optimizer.gke.io/original-name"] = orig_name
     if kind == "Deployment":
@@ -672,10 +791,15 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         ann["kueue-optimizer.gke.io/pod-startup-delay-seconds"] = top_scaled_startup
     top_never_ready = str(ann.get("kueue-optimizer.gke.io/pod-never-ready") or "").lower() == "true"
 
+    labels = dict(meta.get("labels") or {})
+    if not preserve_multikueue:
+        for mk_key in MULTIKUEUE_WORKLOAD_META_KEYS:
+            ann.pop(mk_key, None)
+            labels.pop(mk_key, None)
+
     if extra_pod_annotations:
         ann.update({str(k): str(v) for k, v in extra_pod_annotations.items()})
     meta["annotations"] = ann
-    labels = dict(meta.get("labels") or {})
     labels["kueue-optimizer.gke.io/testrunner"] = "true"
     meta["labels"] = labels
     obj["metadata"] = meta
@@ -685,15 +809,19 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             obj,
             kind=kind,
             pause_image=pause_image_override or DEFAULT_PAUSE_IMAGE,
+            preserve_multikueue=preserve_multikueue,
         )
         kind = "JobSet"
         meta = obj["metadata"]
         ann = meta["annotations"]
 
     spec = obj.setdefault("spec", {})
-    if not preserve_multikueue and str(spec.get("managedBy") or "") == "kueue.x-k8s.io/multikueue":
+    if not preserve_multikueue and (
+        str(spec.get("managedBy") or "") == MULTIKUEUE_CONTROLLER_NAME
+        or orig_managed_by == MULTIKUEUE_CONTROLLER_NAME
+    ):
         spec.pop("managedBy", None)
-        ann["kueue-optimizer.gke.io/stripped-managed-by"] = "kueue.x-k8s.io/multikueue"
+        ann["kueue-optimizer.gke.io/stripped-managed-by"] = MULTIKUEUE_CONTROLLER_NAME
 
     def _patch_pod_spec(pod_spec: dict[str, Any]) -> None:
         if not isinstance(pod_spec, dict):
@@ -704,6 +832,16 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             pod_spec.pop("schedulerName", None)
         if pod_spec.get("priorityClassName"):
             pod_spec.pop("priority", None)
+        if isinstance(pod_spec.get("schedulingGates"), list):
+            kept_gates = [
+                g
+                for g in pod_spec["schedulingGates"]
+                if not (isinstance(g, dict) and str(g.get("name") or "") == "kueue.x-k8s.io/topology")
+            ]
+            if kept_gates:
+                pod_spec["schedulingGates"] = kept_gates
+            else:
+                pod_spec.pop("schedulingGates", None)
         overhead_blk = pod_spec.get("overhead")
         if isinstance(overhead_blk, dict) and overhead_blk and not pod_spec.get("runtimeClassName"):
             pod_spec["runtimeClassName"] = "kueue-optimizer-overhead-rc"
@@ -743,6 +881,17 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             return
         t_meta = tpl.setdefault("metadata", {})
         t_ann = dict(t_meta.get("annotations") or {})
+        for leaked_key in LEAKED_RUNTIME_ANNOTATIONS:
+            t_ann.pop(leaked_key, None)
+        for adm_key in KUEUE_ADMISSION_INJECTED_ANNOTATIONS:
+            t_ann.pop(adm_key, None)
+        for non_dep_key in NON_DEPLOYMENT_LEAKED_ANNOTATIONS:
+            t_ann.pop(non_dep_key, None)
+        t_labels = dict(t_meta.get("labels") or {})
+        if not preserve_multikueue:
+            for mk_key in MULTIKUEUE_WORKLOAD_META_KEYS:
+                t_ann.pop(mk_key, None)
+                t_labels.pop(mk_key, None)
         t_ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = override_exec_str or exec_str
         tpl_scaled_delay = _scale_startup_delay(t_ann) or top_scaled_startup
         if tpl_scaled_delay is not None:
@@ -752,7 +901,6 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         if extra_pod_annotations:
             t_ann.update({str(k): str(v) for k, v in extra_pod_annotations.items()})
         t_meta["annotations"] = t_ann
-        t_labels = dict(t_meta.get("labels") or {})
         for r_lbl in RESERVED_POD_LABELS:
             t_labels.pop(r_lbl, None)
         if t_labels:
@@ -804,6 +952,15 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         tpl = spec.setdefault("template", {})
         t_meta = tpl.setdefault("metadata", {})
         t_ann = dict(t_meta.get("annotations") or {})
+        for leaked_key in LEAKED_RUNTIME_ANNOTATIONS:
+            t_ann.pop(leaked_key, None)
+        for adm_key in KUEUE_ADMISSION_INJECTED_ANNOTATIONS:
+            t_ann.pop(adm_key, None)
+        t_labels = dict(t_meta.get("labels") or {})
+        if not preserve_multikueue:
+            for mk_key in MULTIKUEUE_WORKLOAD_META_KEYS:
+                t_ann.pop(mk_key, None)
+                t_labels.pop(mk_key, None)
         t_ann.pop("kueue-optimizer.gke.io/pod-execution-time-seconds", None)
         t_ann["kueue-optimizer.gke.io/long-running-pod"] = "true"
         t_ann["kueue-optimizer.gke.io/infinite-duration"] = "true"
@@ -818,7 +975,6 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         if extra_pod_annotations:
             t_ann.update({str(k): str(v) for k, v in extra_pod_annotations.items()})
         t_meta["annotations"] = t_ann
-        t_labels = dict(t_meta.get("labels") or {})
         tpl_lq = str(t_labels.get("kueue.x-k8s.io/queue-name") or "").strip()
         if tpl_lq and not labels.get("kueue.x-k8s.io/queue-name"):
             labels["kueue.x-k8s.io/queue-name"] = tpl_lq

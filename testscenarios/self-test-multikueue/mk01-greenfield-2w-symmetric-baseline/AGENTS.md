@@ -11,7 +11,6 @@
   python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline --namespace-prefix mk01 --base-port 16450
   ```
 
-
 ## Expected Metrics & Invariants
 
 - `Dispatch Table (Section 1)`: `FLEET TOTAL = 12`, both workers actively receive admissions.

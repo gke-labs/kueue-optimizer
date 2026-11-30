@@ -162,7 +162,7 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `JobSet` 
 
 ### 4.2 Initial Pod Remaining Lifetimes & Request Profiles
 
-- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **4** pods — `min=88s (1.5m)`, `P50=88s (1.5m)`, `AVG=88s (1.5m)`, `P90=88s (1.5m)`, `P99=88s (1.5m)`, `max=88s (1.5m)`
+- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **4** pods — `min=104s (1.7m)`, `P50=104s (1.7m)`, `AVG=104s (1.7m)`, `P90=104s (1.7m)`, `P99=104s (1.7m)`, `max=104s (1.7m)`
 - **Pods per Occupied Node (`4` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
@@ -185,8 +185,8 @@ featureGates:
   TASFailedNodeReplacementFailFast: false
 waitForPodsReady:
   enable: true
-  timeout: 80s
-  recoveryTimeout: 56s
+  timeout: 96s
+  recoveryTimeout: 72s
   blockAdmission: false
   requeuingStrategy:
     timestamp: Eviction

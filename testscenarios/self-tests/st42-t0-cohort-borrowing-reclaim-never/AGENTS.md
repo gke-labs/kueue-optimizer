@@ -15,7 +15,7 @@
 - **Title**: Non-Preemptive `t0` Cohort Borrowing (`reclaimWithinCohort: Never` — Twin of st41)
 - **Primary Verification Target**: Direct A/B twin of `st41` with `reclaimWithinCohort: Never`: `t0` borrower holds `200%` quota uninterrupted while `cq-lender` waits `~19s`
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st42` (`--namespace kueue-optimizer-chamber-st42`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16442` | Prometheus `19089` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16442` | Prometheus `19089` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st41-t0-cohort-borrowing-reclaim-any`](../st41-t0-cohort-borrowing-reclaim-any/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST42 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st42' (API port 16442, Prom port 19089):
@@ -72,7 +72,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
   - `Sec 5.1 Quota Util`: `cq-borrower 200% in 0s–30s, Cohort ~78%` (`st42`) vs. `cq-borrower P90/P99=200%, Cohort ~85%–98%` (`st41`)
   - `Sec 5.2 Wait Time`: `cq-lender wait ~18s–20s` (`st42`) vs. `cq-lender wait < 2.5s` (`st41`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st42`) vs. `4 reclaims (4 unique)` (`st41`)
-  - `Sec 5.4 Effective Sat`: `~74%–82% (Excluded: 0)` (`st42`) vs. `~70%–88% (12 completed)` (`st41`)
+  - `Sec 5.4 Effective Sat`: `~74%–82% (Excluded: 0)` (`st42`) vs. `~68%–73% (72.5% theoretical: 1,184 / 1,632 TPU-s; 12 completed)` (`st41`)
 
 ---
 

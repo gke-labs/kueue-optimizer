@@ -2,15 +2,15 @@
 
 - **Category:** 6. Fair Sharing at Management & Fleet Level
 - **Cluster Topology:** `1` Management (`management/`) + `3` Workers ([`worker-01`](worker-01/README.md), [`worker-02`](worker-02/README.md), [`worker-03`](worker-03/README.md))
-- **Feature Focus:** Combines `fairSharing.weight: 3 vs 1` (`cq-gold` claims `36/48 = 75%` fleet share by evicting `9` of `12` `cq-silver` `t0` workloads) with `Configuration.admissionFairSharing` (`UsageBasedAdmissionFairSharing`)
+- **Feature Focus:** Combines `fairSharing.weight: 3 vs 1` (`cq-gold` claims `36/48 = 75%` fleet share by evicting `9` of `12` `cq-silver` `t0` workloads) with active `UsageBasedAdmissionFairSharing` queueing competition (`lq-gold-b` overtakes `lq-gold-a`'s older backlog in Wave 2)
 
 ## Scenario Setup
 
-3 workers (`48 TPUs`). Management `Configuration` enables `fairSharing` and `admissionFairSharing` (`60s` half-life). `cq-gold (weight: 3)` uses `UsageBasedAdmissionFairSharing` across `lq-gold-a`/`lq-gold-b`; `cq-silver (weight: 1)` starts with `12/12` `t0` workloads (`48 TPUs`, `18s`). At `t=3s`, `cq-gold` submits `9` `4-TPU` jobs (`36 TPUs`).
+3 workers (`48 TPUs`). Management `Configuration` enables `fairSharing` and `admissionFairSharing` (`20s` half-life, `1s` sampling, TPU weight `1`). `cq-gold (weight: 3)` uses `UsageBasedAdmissionFairSharing` across `lq-gold-a` / `lq-gold-b` (equal weight `1`, equal priority `200`); `cq-silver (weight: 1)` starts with `12/12` `t0` workloads (`48 TPUs`, `28s`). At `t=2s`, `lq-gold-a` submits `18` `4-TPU` (`8s`) jobs (`9` run in Wave 1, `9` queue); at `t=5s`, `lq-gold-b` submits `4` `4-TPU` (`8s`) jobs.
 
 ## Expected Behavior
 
-Management `FairSharing` evicts **`9` of `12`** `cq-silver` `t0` workloads (`9` `FairSharing` evictions), leaving `3` `cq-silver` (`25%`) + admitting all `9` `cq-gold` (`75%`) immediately (`< 3s`), then finishes all `21/21` cleanly.
+Management `FairSharing` evicts **`9` of `12`** `cq-silver` `t0` workloads (`9` `FairSharing` evictions), giving `cq-gold` `36/48` TPUs (`75%`) in Wave 1 while `lq-gold-a` accumulates AFS usage. When Wave 1 finishes (`~t=10s`), `UsageBasedAdmissionFairSharing` prioritizes zero-usage `lq-gold-b` ahead of `lq-gold-a`'s `9` older queued jobs, running all `4` `lq-gold-b` jobs in Wave 2 (`wait ≈ 5s–8s` vs. `lq-gold-a`'s Wave 3 tail `~16s`), and all `34/34` workloads finish cleanly.
 
 ## Quick Run
 

@@ -7,7 +7,7 @@
 3. After any change to `generate_multikueue_self_test_suite.py`, `mk_advanced_scenarios.py`, or `mk_helpers.py`, regenerate and verify:
    ```bash
    make self-tests-multikueue
-   make self-tests-multikueue-check
+   make self-tests-multikue-check
    ```
 
 ## Paired A/B Control Verification Pairs

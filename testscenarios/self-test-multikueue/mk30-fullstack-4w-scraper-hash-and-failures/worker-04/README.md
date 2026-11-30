@@ -162,7 +162,7 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `JobSet` 
 
 ### 4.2 Initial Pod Remaining Lifetimes & Request Profiles
 
-- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **4** pods — `min=44s`, `P50=44s`, `AVG=44s`, `P90=44s`, `P99=44s`, `max=44s`
+- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **4** pods — `min=60s (1.0m)`, `P50=60s (1.0m)`, `AVG=60s (1.0m)`, `P90=60s (1.0m)`, `P99=60s (1.0m)`, `max=60s (1.0m)`
 - **Pods per Occupied Node (`4` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
@@ -185,8 +185,14 @@ featureGates:
   TASFailedNodeReplacementFailFast: false
 waitForPodsReady:
   enable: true
-  timeout: 48s
-  recoveryTimeout: 28s
+  timeout: 64s
+  recoveryTimeout: 40s
+  blockAdmission: false
+  requeuingStrategy:
+    timestamp: Eviction
+    backoffLimitCount: 3
+    backoffBaseSeconds: 2
+    backoffMaxSeconds: 4
 ```
 
 ### 5.1 ResourceFlavors (`ResourceFlavor`) & Topology Binding

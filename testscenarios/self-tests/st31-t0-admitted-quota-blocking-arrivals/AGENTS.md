@@ -15,7 +15,7 @@
 - **Title**: Pre-Admitted `t0` Kueue `PodGroup` Workloads Holding Quota & Blocking New Arrivals
 - **Primary Verification Target**: Bootstraps 8 `t0`-admitted `PodGroup` `Workload`s (`32/32` TPUs) before CQ activation, jumps `+6s` to first arrival (`remaining = 20s`), and blocks 4 arriving jobs in Kueue until `t0` quota frees
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st31` (`--namespace kueue-optimizer-chamber-st31`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16431` | Prometheus `19078` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16431` | Prometheus `19078` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st32-t0-mixed-kueue-workloads-and-infra-pods`](../st32-t0-mixed-kueue-workloads-and-infra-pods/AGENTS.md), [`st01-50pct-single-cq-quota-cap`](../st01-50pct-single-cq-quota-cap/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST31 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st31' (API port 16431, Prom port 19078):
@@ -87,10 +87,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401`
 - **Cross-Examination Assertion**: In `st31`, all 4 queued arrivals wait the full `~20s` Wave-1 remainder (`Sec 5.4 ≈ 75%` across 12 total workloads vs. `~50%` in `st01`).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~70%–78% (100% w1, 50% w2)` (`st31`) vs. `95%–100% (16/16 TPUs)` (`st01`)
+  - `Sec 5.1 Quota Util`: `~70%–78% (100% w1, 50% w2)` (`st31`) vs. `94%–100% (16/16 TPUs)` (`st01`)
   - `Sec 5.2 Wait Time`: `AVG ~18s–20s (blocked by t0 quota)` (`st31`) vs. `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st01`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st31`) vs. `0 evictions` (`st01`)
-  - `Sec 5.4 Effective Sat`: `~70%–77% (12 completed workloads)` (`st31`) vs. `~50.0% (640 / 1,280 TPU-s)` (`st01`)
+  - `Sec 5.4 Effective Sat`: `~70%–77% (12 completed workloads)` (`st31`) vs. `~47%–50% (50.0% theoretical: 640 / 1,280 TPU-s)` (`st01`)
 
 ---
 

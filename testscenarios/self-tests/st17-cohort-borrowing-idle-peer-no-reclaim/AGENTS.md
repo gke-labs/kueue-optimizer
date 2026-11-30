@@ -15,7 +15,7 @@
 - **Title**: 100% Cohort Borrowing From Idle Sister ClusterQueue (`200%` of Nominal Quota — Twin of st16)
 - **Primary Verification Target**: Direct A/B twin of `st16` adding `cohortName: cohort-shared`: verifies `cq-alpha` reports `200%` of nominal quota while Cohort and Cluster report `100%`
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st17` (`--namespace kueue-optimizer-chamber-st17`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16417` | Prometheus `19064` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16417` | Prometheus `19064` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st16-multi-cq-isolated-no-cohort`](../st16-multi-cq-isolated-no-cohort/AGENTS.md), [`st20-borrowing-and-lending-limits-enforced`](../st20-borrowing-and-lending-limits-enforced/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST17 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st17' (API port 16417, Prom port 19064):
@@ -79,7 +79,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
   - `Sec 5.1 Quota Util`: `cq-alpha ~200%, Cohort ~100%` (`st17`) vs. `ClusterQueue: cq-alpha ~100%, cq-beta 0%, All ~50%` (`st16`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st17`) vs. `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st16`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st17`) vs. `0 evictions` (`st16`)
-  - `Sec 5.4 Effective Sat`: `93%–100%` (`st17`) vs. `~50.0%` (`st16`)
+  - `Sec 5.4 Effective Sat`: `93%–100%` (`st17`) vs. `~47%–50% (50.0% theoretical)` (`st16`)
 
 ### Pair: `st17-cohort-borrowing-idle-peer-no-reclaim` (`kueue-optimizer-chamber-st17`) ↔ [`st20-borrowing-and-lending-limits-enforced`](../st20-borrowing-and-lending-limits-enforced/AGENTS.md) (`kueue-optimizer-chamber-st20`) — Unrestricted Borrowing (`200%` in `st17`) vs. Capped `borrowingLimit` (`150%` in `st20`) Pair
 
@@ -90,7 +90,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
   - `Sec 5.1 Quota Util`: `cq-alpha ~200%, Cohort ~100%` (`st17`) vs. `cq-capped P90/P99 = 150.0% (24/16 TPUs)` (`st20`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st17`) vs. `6 jobs ~0s, 2 jobs ~22s` (`st20`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st17`) vs. `0 evictions` (`st20`)
-  - `Sec 5.4 Effective Sat`: `93%–100%` (`st17`) vs. `~50.0% (Wave 1: 75%, Wave 2: 25%)` (`st20`)
+  - `Sec 5.4 Effective Sat`: `93%–100%` (`st17`) vs. `~47%–50% (50.0% theoretical; Wave 1: 75%, Wave 2: 25%)` (`st20`)
 
 ---
 
@@ -110,7 +110,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ### Detailed Metric Checkpoints
 
-- `Section 5.1`: `cq-alpha` = **`~190%–200%`** (`32 / 16` nominal TPUs — proves `Section 5.1` does NOT falsely clamp individual borrowing CQs at `100%`), `cq-beta` = **`0.00%`**, and `Cohort: cohort-shared` / `ClusterQueue Quotas (All)` = **`~95%–100%`** (`32 / 32` TPUs).
+- `Section 5.1`: `cq-alpha` = **`~190%–200%`** (`32 / 16` nominal TPUs — proves `Section 5.1` does NOT falsely clamp individual borrowing CQs at `100%`), `cq-beta` = **`0.00%`**, and `Cohort: cohort-shared` / `ClusterQueue Quotas (All)` = **`~94%–100%`** (`32 / 32` TPUs).
 - `Section 5.2`: `< 1.0s` (all 8 jobs admit immediately).
 - `Section 5.4`: **`EFFECTIVE SAT ≈ 93%–100%`** (double `st16`'s `50%`).
 

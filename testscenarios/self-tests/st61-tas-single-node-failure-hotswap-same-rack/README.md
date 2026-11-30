@@ -4,16 +4,14 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `35s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `3 min`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `35s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `3 min`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
-> | `Section 5.1` | `~54%–60% (56.9% theoretical; 24/32 TPUs peak, quota of finished pods is returned)` | `AVG 43.1%` | `AVG 55.6%` |
-> | `Section 5.4` | `~51%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` | `34.3%` | `50.9%` |
+> | `Section 5.1` | `~54%–60% (58.0% theoretical: 408 / 704 TPU-s; 24/32 TPUs peak, quota of finished pods is returned)` | `AVG 43.1%` | `AVG 55.6%` |
+> | `Section 5.4` | `~50%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` | `34.3%` | `50.9%` |
 >
 > Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
->
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
 > `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st61 --port 16461`

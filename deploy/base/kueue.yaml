@@ -84,6 +84,10 @@ spec:
           capabilities:
             drop:
             - ALL
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
         volumeMounts:
         - name: pki
           mountPath: /etc/kubernetes/pki
@@ -110,6 +114,10 @@ spec:
           capabilities:
             drop:
             - ALL
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
         volumeMounts:
         - name: pki
           mountPath: /etc/kubernetes/pki
@@ -136,6 +144,10 @@ spec:
           capabilities:
             drop:
             - ALL
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
         volumeMounts:
         - name: pki
           mountPath: /etc/kubernetes/pki

@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from chamber.constants import SCRIPT_DIR
@@ -1114,19 +1115,71 @@ def _render_workload_analysis_section(
 # warning is visible in both files; AGENTS.md stays the single place where it is written.
 CHAMBER_LENGTH_WARNING_BEGIN = "<!-- chamber-length-warning:begin -->"
 CHAMBER_LENGTH_WARNING_END = "<!-- chamber-length-warning:end -->"
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _resolve_agents_md_for_warning(scenario_dir: Path) -> Path | None:
+    """Locate the scenario `AGENTS.md`, falling back to a MultiKueue scenario root."""
+    agents_md = scenario_dir / "AGENTS.md"
+    if agents_md.is_file():
+        return agents_md
+    parent = scenario_dir.parent
+    if (
+        parent != scenario_dir
+        and (parent / "management" / "infra.json").is_file()
+        and (parent / "AGENTS.md").is_file()
+    ):
+        return parent / "AGENTS.md"
+    return None
 
 
 def extract_chamber_length_warning(scenario_dir: Path) -> str | None:
-    """Return the marked chamber-length warning block of `scenario_dir/AGENTS.md` (markers included), if any."""
-    agents_md = scenario_dir / "AGENTS.md"
-    if not agents_md.is_file():
+    """Return the marked chamber-length warning block of `AGENTS.md` (markers included), if any.
+
+    Matches only standalone marker lines (outside fenced or 4-space-indented code blocks) so inline
+    prose or code examples cannot trigger extraction. An unclosed begin marker never swallows text
+    into a later valid block, and an empty/whitespace-only block between markers returns ``None``.
+    For MultiKueue cluster subdirectories (e.g. ``management/`` or ``worker-01/`` inside a scenario
+    root containing ``management/infra.json``), falls back to the parent scenario's ``AGENTS.md``.
+    """
+    agents_md = _resolve_agents_md_for_warning(scenario_dir)
+    if agents_md is None:
         return None
-    text = agents_md.read_text(encoding="utf-8")
-    begin = text.find(CHAMBER_LENGTH_WARNING_BEGIN)
-    end = text.find(CHAMBER_LENGTH_WARNING_END, begin + 1) if begin >= 0 else -1
-    if begin < 0 or end < 0:
-        return None
-    return text[begin : end + len(CHAMBER_LENGTH_WARNING_END)]
+    lines = agents_md.read_text(encoding="utf-8").splitlines()
+    fence_char: str | None = None
+    fence_len = 0
+    begin_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if fence_char is not None:
+            stripped_lead = line.lstrip(" ")
+            lead_spaces = len(line) - len(stripped_lead)
+            if (
+                lead_spaces <= 3
+                and stripped_lead.startswith(fence_char * fence_len)
+                and stripped_lead.strip().strip(fence_char) == ""
+            ):
+                fence_char = None
+                fence_len = 0
+            continue
+        m_fence = _FENCE_OPEN_RE.match(line)
+        if m_fence is not None:
+            marker_run, info = m_fence.group(1), m_fence.group(2)
+            if marker_run[0] == "~" or "`" not in info:
+                fence_char = marker_run[0]
+                fence_len = len(marker_run)
+                continue
+        lead_spaces = len(line) - len(line.lstrip(" "))
+        if lead_spaces > 3:
+            continue
+        stripped = line.strip()
+        if stripped == CHAMBER_LENGTH_WARNING_BEGIN:
+            begin_idx = idx
+        elif stripped == CHAMBER_LENGTH_WARNING_END and begin_idx is not None:
+            body = "\n".join(lines[begin_idx + 1 : idx]).strip()
+            if body:
+                return "\n".join(lines[begin_idx : idx + 1]).strip()
+            begin_idx = None
+    return None
 
 
 def render_scenario_readme(analysis: ScenarioAnalysis, chamber_length_warning: str | None = None) -> str:
@@ -1146,8 +1199,9 @@ def render_scenario_readme(analysis: ScenarioAnalysis, chamber_length_warning: s
         ),
         "",
     ]
-    if chamber_length_warning:
-        md.extend([chamber_length_warning, ""])
+    warning = (chamber_length_warning or "").strip()
+    if warning:
+        md.extend([warning, ""])
     md.extend(_render_overview_section(analysis, plan_5m, plan_10m))
     md.extend(_render_nodes_section(analysis))
     md.extend(_render_topology_section(analysis))

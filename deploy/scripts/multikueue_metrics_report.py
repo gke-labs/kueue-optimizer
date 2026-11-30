@@ -21,9 +21,8 @@ import argparse
 import json
 from pathlib import Path
 import sys
-import time
 
-from chamber.constants import DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX
+from chamber.constants import DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX, validate_dns_label
 from chamber.multikueue import build_multikueue_topology
 from metrics.multikueue import (
     WorkerTarget,
@@ -34,11 +33,14 @@ from metrics.multikueue import (
 )
 
 
-def _split_csv_arg(val: str | None) -> list[str] | None:
-    if not val:
+def _split_csv_arg(val: str | None, *, preserve_empty: bool = True) -> list[str] | None:
+    """Split a comma-separated CLI value, preserving positional empty slots by default."""
+    if val is None or not val.strip():
         return None
-    items = [part.strip() for part in val.split(",") if part.strip()]
-    return items or None
+    parts = [part.strip() for part in val.split(",")]
+    if not preserve_empty:
+        parts = [p for p in parts if p]
+    return parts or None
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -165,13 +167,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    explicit_worker_ns = _split_csv_arg(args.worker_namespaces)
-    explicit_cluster_names = _split_csv_arg(args.worker_cluster_names)
-    explicit_prom_urls = _split_csv_arg(args.worker_prometheus_urls)
-    explicit_snap_jsons = _split_csv_arg(args.worker_snapshot_jsons)
-    explicit_kubeconfigs = _split_csv_arg(args.worker_kubeconfigs)
+    explicit_worker_ns = _split_csv_arg(args.worker_namespaces, preserve_empty=True)
+    explicit_cluster_names = _split_csv_arg(args.worker_cluster_names, preserve_empty=True)
+    explicit_prom_urls = _split_csv_arg(args.worker_prometheus_urls, preserve_empty=True)
+    explicit_snap_jsons = _split_csv_arg(args.worker_snapshot_jsons, preserve_empty=True)
+    explicit_kubeconfigs = _split_csv_arg(args.worker_kubeconfigs, preserve_empty=True)
 
-    if explicit_worker_ns:
+    # Distinguish omitted `--manager-namespace` (None -> default `<prefix>-mgr`) from explicit
+    # `--manager-namespace ""` (intentionally omit the management chamber).
+    omit_manager = args.manager_namespace is not None and not args.manager_namespace.strip()
+
+    if explicit_worker_ns is not None:
         worker_targets = build_worker_targets_from_args(
             worker_namespaces=explicit_worker_ns,
             worker_cluster_names=explicit_cluster_names,
@@ -179,16 +185,26 @@ def main(argv: list[str] | None = None) -> int:
             worker_snapshot_jsons=explicit_snap_jsons,
             worker_kubeconfigs=explicit_kubeconfigs,
         )
-        mgr_ns = args.manager_namespace or f"{args.namespace_prefix}-mgr"
+        if omit_manager:
+            mgr_ns = ""
+        elif args.manager_namespace is not None:
+            mgr_ns = validate_dns_label(args.manager_namespace, "manager namespace")
+        else:
+            clean_prefix = validate_dns_label(args.namespace_prefix, "namespace prefix")
+            mgr_ns = validate_dns_label(f"{clean_prefix}-mgr", "manager namespace")
+        if mgr_ns and mgr_ns in {wt.chamber_namespace for wt in worker_targets}:
+            raise ValueError(
+                f"Manager namespace '{mgr_ns}' collides with one of --worker-namespaces."
+            )
     else:
         topo = build_multikueue_topology(
             worker_count=args.workers,
             namespace_prefix=args.namespace_prefix,
-            manager_namespace=args.manager_namespace,
+            manager_namespace=None if omit_manager else args.manager_namespace,
             worker_cluster_names=explicit_cluster_names,
             workload_namespace=args.workload_namespace,
         )
-        mgr_ns = topo.manager_namespace
+        mgr_ns = "" if omit_manager else topo.manager_namespace
         worker_targets = build_worker_targets_from_args(
             worker_namespaces=[w.chamber_namespace for w in topo.workers],
             worker_cluster_names=[w.cluster_name for w in topo.workers],
@@ -209,12 +225,19 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
 
-    q_end = float(args.query_end_epoch if args.query_end_epoch is not None else max(args.end_epoch, time.time()))
-    print(
-        f"==> Collecting MultiKueue Prometheus & cluster snapshot data from manager '{mgr_ns}' "
-        f"and {len(worker_targets)} worker chamber(s)...",
-        flush=True,
-    )
+    q_end = float(args.query_end_epoch) if args.query_end_epoch is not None else float(args.end_epoch)
+    if mgr_ns:
+        print(
+            f"==> Collecting MultiKueue Prometheus & cluster snapshot data from manager '{mgr_ns}' "
+            f"and {len(worker_targets)} worker chamber(s)...",
+            flush=True,
+        )
+    else:
+        print(
+            f"==> Collecting MultiKueue Prometheus & cluster snapshot data from "
+            f"{len(worker_targets)} worker chamber(s) (manager omitted)...",
+            flush=True,
+        )
     bundle = collect_multikueue_metrics(
         worker_targets=worker_targets,
         manager_target=manager_target,
@@ -235,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json_out:
         out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"Wrote MultiKueue aggregation report JSON to {out_path}", flush=True)
     return 0
@@ -243,6 +267,6 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (RuntimeError, ValueError) as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         sys.exit(1)

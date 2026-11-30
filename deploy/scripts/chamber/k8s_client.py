@@ -23,6 +23,7 @@ import re
 import ssl
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -33,33 +34,206 @@ from chamber.constants import (
 )
 from chamber.yaml_utils import describe_k8s_obj_header, obj_to_pretty_yaml
 
+# Unified Kind -> (default_api_version, plural_resource_name, is_cluster_scoped) mapping shared across
+# SSA apply, DELETE helpers, and runner replay.
+RESOURCE_API_INFO: dict[str, tuple[str, str, bool]] = {
+    "Node": ("v1", "nodes", True),
+    "Namespace": ("v1", "namespaces", True),
+    "Secret": ("v1", "secrets", False),
+    "ConfigMap": ("v1", "configmaps", False),
+    "Service": ("v1", "services", False),
+    "ServiceAccount": ("v1", "serviceaccounts", False),
+    "Pod": ("v1", "pods", False),
+    "Job": ("batch/v1", "jobs", False),
+    "Deployment": ("apps/v1", "deployments", False),
+    "StatefulSet": ("apps/v1", "statefulsets", False),
+    "ReplicaSet": ("apps/v1", "replicasets", False),
+    "LeaderWorkerSet": ("leaderworkerset.x-k8s.io/v1", "leaderworkersets", False),
+    "RayJob": ("ray.io/v1", "rayjobs", False),
+    "RayCluster": ("ray.io/v1", "rayclusters", False),
+    "RayService": ("ray.io/v1", "rayservices", False),
+    "JobSet": ("jobset.x-k8s.io/v1alpha2", "jobsets", False),
+    "Topology": ("kueue.x-k8s.io/v1beta2", "topologies", True),
+    "ResourceFlavor": ("kueue.x-k8s.io/v1beta2", "resourceflavors", True),
+    "AdmissionCheck": ("kueue.x-k8s.io/v1beta2", "admissionchecks", True),
+    "MultiKueueConfig": ("kueue.x-k8s.io/v1beta2", "multikueueconfigs", True),
+    "MultiKueueCluster": ("kueue.x-k8s.io/v1beta2", "multikueueclusters", True),
+    "ProvisioningRequestConfig": ("kueue.x-k8s.io/v1beta2", "provisioningrequestconfigs", True),
+    "WorkloadPriorityClass": ("kueue.x-k8s.io/v1beta2", "workloadpriorityclasses", True),
+    "PriorityClass": ("scheduling.k8s.io/v1", "priorityclasses", True),
+    "RuntimeClass": ("node.k8s.io/v1", "runtimeclasses", True),
+    "Cohort": ("kueue.x-k8s.io/v1beta2", "cohorts", True),
+    "ClusterQueue": ("kueue.x-k8s.io/v1beta2", "clusterqueues", True),
+    "LocalQueue": ("kueue.x-k8s.io/v1beta2", "localqueues", False),
+    "Workload": ("kueue.x-k8s.io/v1beta2", "workloads", False),
+    "Stage": ("kwok.x-k8s.io/v1alpha1", "stages", True),
+    "MutatingWebhookConfiguration": ("admissionregistration.k8s.io/v1", "mutatingwebhookconfigurations", True),
+    "ValidatingWebhookConfiguration": ("admissionregistration.k8s.io/v1", "validatingwebhookconfigurations", True),
+    "ClusterRole": ("rbac.authorization.k8s.io/v1", "clusterroles", True),
+    "ClusterRoleBinding": ("rbac.authorization.k8s.io/v1", "clusterrolebindings", True),
+    "Role": ("rbac.authorization.k8s.io/v1", "roles", False),
+    "RoleBinding": ("rbac.authorization.k8s.io/v1", "rolebindings", False),
+}
+
+CLUSTER_SCOPED_KINDS: frozenset[str] = frozenset(
+    k for k, (_, _, is_cluster_scoped) in RESOURCE_API_INFO.items() if is_cluster_scoped
+)
+RESOURCE_PLURAL_MAP: dict[str, str] = {k: plural for k, (_, plural, _) in RESOURCE_API_INFO.items()}
+
+_FALLBACK_INIT_LOCK = threading.Lock()
+
+
+def resource_rest_path(
+    api_version: str,
+    kind: str,
+    name: str,
+    namespace: str | None = None,
+    *,
+    default_namespace: str = "default",
+) -> str:
+    """Build the Kubernetes REST API path for an object using unified GVK/plural/scope metadata."""
+    info = RESOURCE_API_INFO.get(kind)
+    if info is not None:
+        default_api, plural, is_cluster_scoped = info
+        known_kind = True
+    else:
+        kind_lower = kind.lower()
+        plural = f"{kind_lower}es" if kind_lower.endswith("s") else f"{kind_lower}s"
+        default_api = api_version or "v1"
+        is_cluster_scoped = False
+        known_kind = False
+
+    eff_api = (api_version or "").strip() or default_api
+    prefix = "/api/v1" if eff_api == "v1" else f"/apis/{eff_api}"
+    if is_cluster_scoped:
+        return f"{prefix}/{plural}/{name}"
+    eff_ns = str(namespace or "").strip()
+    if not eff_ns and known_kind:
+        eff_ns = str(default_namespace or "").strip()
+    if eff_ns:
+        return f"{prefix}/namespaces/{eff_ns}/{plural}/{name}"
+    return f"{prefix}/{plural}/{name}"
+
+
+def _is_secret_path(path: str) -> bool:
+    clean = path.split("?", 1)[0].lower()
+    return clean.endswith("/secrets") or "/secrets/" in clean
+
+
+def _redact_secret_dict(doc: dict[str, Any], *, force_secret: bool = False) -> dict[str, Any]:
+    kind = str(doc.get("kind") or "")
+    if kind == "List" and isinstance(doc.get("items"), list):
+        out = dict(doc)
+        out["items"] = [
+            _redact_secret_dict(it, force_secret=force_secret) if isinstance(it, dict) else it
+            for it in doc["items"]
+        ]
+        return out
+    if not force_secret and kind != "Secret":
+        return doc
+    redacted = dict(doc)
+    for secret_field in ("data", "stringData"):
+        val = redacted.get(secret_field)
+        if isinstance(val, dict):
+            redacted[secret_field] = {k: "<REDACTED>" for k in val}
+        elif val is not None:
+            redacted[secret_field] = "<REDACTED>"
+    return redacted
+
+
+def _redact_obj_for_logging(obj: Any, *, path: str = "", force_secret: bool = False) -> Any:
+    """Redact Secret data/stringData before formatting objects into stderr or exception traces."""
+    is_sec_path = force_secret or _is_secret_path(path)
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return _redact_secret_dict(obj, force_secret=is_sec_path)
+    if isinstance(obj, list):
+        return [
+            _redact_secret_dict(it, force_secret=is_sec_path) if isinstance(it, dict) else it
+            for it in obj
+        ]
+    if isinstance(obj, bytes):
+        text = obj.decode("utf-8", errors="replace")
+    elif isinstance(obj, str):
+        text = obj
+    else:
+        return "<REDACTED Secret payload>" if is_sec_path else obj
+
+    stripped = text.strip()
+    if not stripped:
+        return stripped
+    try:
+        parsed_json = json.loads(stripped)
+        if isinstance(parsed_json, dict):
+            return _redact_secret_dict(parsed_json, force_secret=is_sec_path)
+        if isinstance(parsed_json, list):
+            return [
+                _redact_secret_dict(it, force_secret=is_sec_path) if isinstance(it, dict) else it
+                for it in parsed_json
+            ]
+    except Exception:
+        pass
+    try:
+        import yaml  # type: ignore
+
+        loaded = [d for d in yaml.safe_load_all(stripped) if d is not None]
+        if loaded:
+            redacted_docs = [
+                _redact_secret_dict(d, force_secret=is_sec_path) if isinstance(d, dict) else d
+                for d in loaded
+            ]
+            return redacted_docs[0] if len(redacted_docs) == 1 else redacted_docs
+    except Exception:
+        pass
+    if is_sec_path or re.search(r'(?:"kind"\s*:\s*"Secret"|\bkind\s*:\s*Secret\b)', stripped):
+        return "<REDACTED Secret payload>"
+    return text
+
 
 class ChamberK8sClientMixin:
     """Mixin providing host/KWOK kubectl execution, port-forward management, and direct HTTPS SSA calls."""
 
-    def _get_ssl_ctx(self) -> ssl.SSLContext:
-        if self._ssl_ctx is None:
-            pki_dir = self.ensure_pki(prefer_cluster=True)
-            ctx = ssl.create_default_context(cafile=str(pki_dir / "ca.crt"))
-            if hasattr(ssl, "VERIFY_X509_STRICT"):
-                ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
-            ctx.load_cert_chain(
-                certfile=str(pki_dir / "admin.crt"),
-                keyfile=str(pki_dir / "admin.key"),
-            )
-            self._ssl_ctx = ctx
-        return self._ssl_ctx
+    def _get_init_lock(self) -> threading.Lock:
+        lock = getattr(self, "_init_lock", None)
+        if lock is None:
+            return _FALLBACK_INIT_LOCK
+        return lock
 
-    def _get_https_conn(self) -> http.client.HTTPSConnection:
+    def _get_ssl_ctx(self) -> ssl.SSLContext:
+        ctx = self._ssl_ctx
+        if ctx is not None:
+            return ctx
+        with self._get_init_lock():
+            if self._ssl_ctx is None:
+                pki_dir = self.ensure_pki(prefer_cluster=True)
+                new_ctx = ssl.create_default_context(cafile=str(pki_dir / "ca.crt"))
+                if hasattr(ssl, "VERIFY_X509_STRICT"):
+                    new_ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+                new_ctx.load_cert_chain(
+                    certfile=str(pki_dir / "admin.crt"),
+                    keyfile=str(pki_dir / "admin.key"),
+                )
+                self._ssl_ctx = new_ctx
+            return self._ssl_ctx
+
+    def _get_https_conn(self, timeout: float = 30.0) -> http.client.HTTPSConnection:
         conn: http.client.HTTPSConnection | None = getattr(self._tls_local, "conn", None)
         if conn is None:
             conn = http.client.HTTPSConnection(
                 "127.0.0.1",
                 self.apiserver_port,
                 context=self._get_ssl_ctx(),
-                timeout=30.0,
+                timeout=timeout,
             )
             self._tls_local.conn = conn
+        else:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    pass
         return conn
 
     def _probe_apiserver_ready(self, timeout: float = 2.0) -> bool:
@@ -157,114 +331,90 @@ class ChamberK8sClientMixin:
         body: bytes | None = None,
         headers: dict[str, str] | None = None,
         content_type: str | None = None,
+        *,
+        max_attempts: int | None = None,
+        timeout: float = 30.0,
+        allow_reconnect: bool = True,
     ) -> tuple[int, bytes]:
-        """Perform a direct keep-alive HTTPS request against the KWOK kube-apiserver with auto-reconnect."""
-        hdrs = {"Accept": "application/json", "Connection": "keep-alive"}
+        """Perform a direct HTTPS request against the KWOK kube-apiserver with optional auto-reconnect."""
+        hdrs = {"Accept": "application/json", "Connection": "keep-alive" if allow_reconnect else "close"}
         if content_type:
             hdrs["Content-Type"] = content_type
         if headers:
             hdrs.update(headers)
-        max_attempts = 6
-        for attempt in range(max_attempts):
-            conn = self._get_https_conn()
+        attempts = max(1, int(max_attempts)) if max_attempts is not None else (6 if allow_reconnect else 1)
+        for attempt in range(attempts):
+            conn: http.client.HTTPSConnection | None = None
+            dedicated_conn = not allow_reconnect
             try:
+                if dedicated_conn:
+                    conn = http.client.HTTPSConnection(
+                        "127.0.0.1",
+                        self.apiserver_port,
+                        context=self._get_ssl_ctx(),
+                        timeout=timeout,
+                    )
+                else:
+                    conn = self._get_https_conn(timeout=timeout)
                 conn.request(method, path, body=body, headers=hdrs)
                 resp = conn.getresponse()
                 data = resp.read()
-                if resp.status in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
+                if resp.status in (429, 500, 502, 503, 504) and attempt < attempts - 1:
                     time.sleep(min(2.0, 0.25 * (attempt + 1)))
                     continue
                 return resp.status, data
             except Exception as exc:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                self._tls_local.conn = None
-                if attempt == max_attempts - 1:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                if not dedicated_conn:
+                    self._tls_local.conn = None
+                if attempt == attempts - 1:
                     if body:
-                        pretty_body = obj_to_pretty_yaml(body).rstrip()
+                        safe_body = _redact_obj_for_logging(body, path=path)
+                        pretty_body = obj_to_pretty_yaml(safe_body).rstrip()
                         raise RuntimeError(
                             f"API request {method} {path} failed: {exc}\n"
                             f"\n--- Object YAML that caused the issue ({method} {path}) ---\n"
                             f"{pretty_body}\n---"
                         ) from exc
                     raise
-                with self._pf_lock:
-                    try:
-                        self._start_or_restart_apiserver_pf_locked(timeout_sec=30.0)
-                    except Exception:
-                        if attempt == max_attempts - 1:
-                            if body:
-                                pretty_body = obj_to_pretty_yaml(body).rstrip()
-                                raise RuntimeError(
-                                    f"API request {method} {path} failed: {exc}\n"
-                                    f"\n--- Object YAML that caused the issue ({method} {path}) ---\n"
-                                    f"{pretty_body}\n---"
-                                ) from exc
-                            raise
+                if allow_reconnect:
+                    with self._pf_lock:
+                        try:
+                            self._start_or_restart_apiserver_pf_locked(timeout_sec=30.0)
+                        except Exception:
+                            pass
                 time.sleep(min(1.0, 0.15 * (attempt + 1)))
+            finally:
+                if dedicated_conn and conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
         raise RuntimeError(f"Failed API request: {method} {path}")
 
     @staticmethod
-    def _resource_ssa_path(doc: dict[str, Any], field_manager: str = "kueue-optimizer-runner") -> str:
+    def _resource_ssa_path(
+        doc: dict[str, Any],
+        field_manager: str = "kueue-optimizer-runner",
+        default_namespace: str = "default",
+    ) -> str:
         api_version = str(doc.get("apiVersion", "v1"))
         kind = str(doc.get("kind", ""))
         meta = doc.get("metadata", {}) or {}
         name = str(meta.get("name", ""))
         ns = meta.get("namespace")
-
-        plural_map = {
-            "Node": "nodes",
-            "Namespace": "namespaces",
-            "Secret": "secrets",
-            "Pod": "pods",
-            "Job": "jobs",
-            "Deployment": "deployments",
-            "LeaderWorkerSet": "leaderworkersets",
-            "RayJob": "rayjobs",
-            "RayCluster": "rayclusters",
-            "Topology": "topologies",
-            "ResourceFlavor": "resourceflavors",
-            "AdmissionCheck": "admissionchecks",
-            "MultiKueueConfig": "multikueueconfigs",
-            "MultiKueueCluster": "multikueueclusters",
-            "WorkloadPriorityClass": "workloadpriorityclasses",
-            "PriorityClass": "priorityclasses",
-            "RuntimeClass": "runtimeclasses",
-            "Cohort": "cohorts",
-            "ClusterQueue": "clusterqueues",
-            "LocalQueue": "localqueues",
-            "Workload": "workloads",
-            "JobSet": "jobsets",
-            "Stage": "stages",
-            "MutatingWebhookConfiguration": "mutatingwebhookconfigurations",
-            "ValidatingWebhookConfiguration": "validatingwebhookconfigurations",
-        }
-        kind_lower = kind.lower()
-        default_plural = f"{kind_lower}es" if kind_lower.endswith("s") else f"{kind_lower}s"
-        plural = plural_map.get(kind, default_plural)
-        prefix = "/api/v1" if api_version == "v1" else f"/apis/{api_version}"
-        cluster_scoped = {
-            "Node",
-            "Namespace",
-            "Topology",
-            "ResourceFlavor",
-            "AdmissionCheck",
-            "MultiKueueConfig",
-            "MultiKueueCluster",
-            "WorkloadPriorityClass",
-            "PriorityClass",
-            "RuntimeClass",
-            "Cohort",
-            "ClusterQueue",
-            "Stage",
-            "MutatingWebhookConfiguration",
-            "ValidatingWebhookConfiguration",
-        }
-        if ns and kind not in cluster_scoped:
-            return f"{prefix}/namespaces/{ns}/{plural}/{name}?fieldManager={field_manager}&force=true"
-        return f"{prefix}/{plural}/{name}?fieldManager={field_manager}&force=true"
+        base_path = resource_rest_path(
+            api_version,
+            kind,
+            name,
+            str(ns) if ns else None,
+            default_namespace=default_namespace,
+        )
+        return f"{base_path}?fieldManager={field_manager}&force=true"
 
     def _fetch_existing_object_for_error(self, path: str) -> dict[str, Any] | list[dict[str, Any]] | None:
         """Best-effort GET of the target resource (or collection) when a create/update/delete fails."""
@@ -272,13 +422,17 @@ class ChamberK8sClientMixin:
         if clean_path.endswith("/status"):
             clean_path = clean_path[: -len("/status")]
         try:
-            st, raw = self.api_request("GET", clean_path)
+            st, raw = self.api_request("GET", clean_path, max_attempts=1, timeout=5.0, allow_reconnect=False)
             if 200 <= st < 300 and raw:
                 parsed = json.loads(raw.decode("utf-8", errors="replace"))
                 if isinstance(parsed, dict) and parsed.get("kind") != "Status":
                     if "items" in parsed and isinstance(parsed.get("items"), list):
-                        return [it for it in parsed["items"] if isinstance(it, dict)]
-                    return parsed
+                        return [
+                            _redact_secret_dict(it, force_secret=_is_secret_path(clean_path))
+                            for it in parsed["items"]
+                            if isinstance(it, dict)
+                        ]
+                    return _redact_secret_dict(parsed, force_secret=_is_secret_path(clean_path))
         except Exception:
             pass
         return None
@@ -318,20 +472,23 @@ class ChamberK8sClientMixin:
         server_obj = self._fetch_existing_object_for_error(path)
 
         if obj is not None:
-            hdr = describe_k8s_obj_header(obj)
-            yaml_str = obj_to_pretty_yaml(obj).rstrip()
+            safe_obj = _redact_obj_for_logging(obj, path=path)
+            hdr = describe_k8s_obj_header(safe_obj)
+            yaml_str = obj_to_pretty_yaml(safe_obj).rstrip()
             lines.append(f"\n--- Object YAML that caused the issue ({hdr}) ---")
             lines.append(yaml_str)
             lines.append("---")
             if isinstance(server_obj, dict):
-                srv_hdr = describe_k8s_obj_header(server_obj)
-                srv_yaml = obj_to_pretty_yaml(server_obj).rstrip()
+                safe_srv = _redact_obj_for_logging(server_obj, path=path)
+                srv_hdr = describe_k8s_obj_header(safe_srv)
+                srv_yaml = obj_to_pretty_yaml(safe_srv).rstrip()
                 lines.append(f"--- Existing Object YAML on API Server ({srv_hdr}) ---")
                 lines.append(srv_yaml)
                 lines.append("---")
         elif server_obj is not None:
-            hdr = describe_k8s_obj_header(server_obj)
-            yaml_str = obj_to_pretty_yaml(server_obj).rstrip()
+            safe_srv = _redact_obj_for_logging(server_obj, path=path)
+            hdr = describe_k8s_obj_header(safe_srv)
+            yaml_str = obj_to_pretty_yaml(safe_srv).rstrip()
             lines.append(f"\n--- Object YAML that caused the issue ({hdr}) ---")
             lines.append(yaml_str)
             lines.append("---")
@@ -340,7 +497,8 @@ class ChamberK8sClientMixin:
 
     def ssa_apply_doc(self, doc: dict[str, Any]) -> None:
         """Server-Side Apply a single Kubernetes manifest directly over keep-alive HTTPS."""
-        path = self._resource_ssa_path(doc)
+        default_ns = str(getattr(self, "workload_namespace", None) or "default")
+        path = self._resource_ssa_path(doc, default_namespace=default_ns)
         payload = json.dumps(doc).encode("utf-8")
         status, data = self.api_request(
             "PATCH",
@@ -393,18 +551,44 @@ class ChamberK8sClientMixin:
             )
         return status, data
 
-    def list_items(self, path: str) -> list[dict[str, Any]] | None:
+    def list_items(
+        self,
+        path: str,
+        *,
+        max_attempts: int | None = None,
+        timeout: float = 30.0,
+        allow_reconnect: bool = True,
+    ) -> list[dict[str, Any]] | None:
         """GET a Kubernetes list endpoint and return its `items`, or None when the request did not succeed."""
-        st_code, raw = self.api_request("GET", path)
+        if max_attempts is not None or timeout != 30.0 or not allow_reconnect:
+            st_code, raw = self.api_request(
+                "GET",
+                path,
+                max_attempts=max_attempts,
+                timeout=timeout,
+                allow_reconnect=allow_reconnect,
+            )
+        else:
+            st_code, raw = self.api_request("GET", path)
         if st_code != 200 or not raw:
             return None
-        items = json.loads(raw.decode("utf-8")).get("items")
+        try:
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        items = parsed.get("items")
         return items if isinstance(items, list) else []
 
     def _get_executor(self) -> ThreadPoolExecutor:
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(max_workers=24)
-        return self._executor
+        executor = self._executor
+        if executor is not None:
+            return executor
+        with self._get_init_lock():
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=24)
+            return self._executor
 
     def apply_manifests_parallel(
         self,
@@ -414,13 +598,20 @@ class ChamberK8sClientMixin:
         """Apply manifests concurrently over persistent keep-alive TLS sockets (or sequentially when max_workers <= 1)."""
         if not docs:
             return
-        if len(docs) == 1 or max_workers <= 1:
+        limit = max(1, int(max_workers))
+        if len(docs) == 1 or limit <= 1:
             for d in docs:
                 self.ssa_apply_doc(d)
             return
 
         pool = self._get_executor()
-        futures = [pool.submit(self.ssa_apply_doc, d) for d in docs]
+        sem = threading.Semaphore(limit)
+
+        def _bounded_apply(doc: dict[str, Any]) -> None:
+            with sem:
+                self.ssa_apply_doc(doc)
+
+        futures = [pool.submit(_bounded_apply, d) for d in docs]
         for fut in as_completed(futures):
             fut.result()
 
@@ -505,12 +696,19 @@ class ChamberK8sClientMixin:
         if not pod_keys:
             return
         target = set(pod_keys)
+        unique_ns = {ns for ns, _ in target}
+        pods_path = (
+            f"/api/v1/namespaces/{next(iter(unique_ns))}/pods"
+            if len(unique_ns) == 1
+            else "/api/v1/pods"
+        )
         last_ready_keys: set[tuple[str, str]] = set()
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
-            st, raw = self.api_request("GET", "/api/v1/pods")
+            st, raw = self.api_request("GET", pods_path)
             if st == 200 and raw:
                 ready_keys: set[tuple[str, str]] = set()
+                failed_pods: list[str] = []
                 for it in json.loads(raw.decode("utf-8")).get("items", []):
                     meta = it.get("metadata") or {}
                     p_key = (str(meta.get("namespace") or "default"), str(meta.get("name") or ""))
@@ -518,7 +716,12 @@ class ChamberK8sClientMixin:
                         continue
                     pod_status = it.get("status") or {}
                     phase = str(pod_status.get("phase") or "")
-                    if phase == "Succeeded":
+                    if phase == "Failed":
+                        reason = str(pod_status.get("reason") or "")
+                        msg = str(pod_status.get("message") or "")
+                        detail = f" ({reason}: {msg})" if (reason or msg) else ""
+                        failed_pods.append(f"{p_key[0]}/{p_key[1]}{detail}")
+                    elif phase == "Succeeded":
                         ready_keys.add(p_key)
                     elif phase == "Running":
                         if not require_ready or any(
@@ -526,6 +729,12 @@ class ChamberK8sClientMixin:
                             for c in (pod_status.get("conditions") or [])
                         ):
                             ready_keys.add(p_key)
+                if failed_pods:
+                    sample_f = ", ".join(sorted(failed_pods)[:5])
+                    raise RuntimeError(
+                        f"{len(failed_pods)}/{len(target)} initial pod(s) entered Failed phase on KWOK nodes "
+                        f"while waiting for startup ({sample_f})"
+                    )
                 last_ready_keys = ready_keys
                 if target.issubset(ready_keys):
                     return
@@ -575,7 +784,13 @@ class ChamberK8sClientMixin:
                             flush=True,
                         )
                 if input_text and is_mutating:
-                    pretty_in = obj_to_pretty_yaml(input_text).rstrip()
+                    cmd_targets_secret = any(
+                        tok.lower() in ("secret", "secrets")
+                        or tok.lower().startswith(("secret/", "secrets/"))
+                        for tok in cmd
+                    )
+                    safe_in = _redact_obj_for_logging(input_text, force_secret=cmd_targets_secret)
+                    pretty_in = obj_to_pretty_yaml(safe_in).rstrip()
                     print(
                         f"\n--- Object YAML that caused the issue ({' '.join(cmd)}) ---\n"
                         f"{pretty_in}\n---",
@@ -646,11 +861,11 @@ class ChamberK8sClientMixin:
         raise RuntimeError(f"Timed out waiting for CRDs to be Established: {sorted(req_set)}")
 
     def apply_kwok_stages(self) -> None:
+        import yaml  # type: ignore
+
         stages_yaml = (DEPLOY_DIR / "base" / "manifests" / "kwok-stages.yaml").read_text(encoding="utf-8")
-        self.kwok_kubectl(
-            ["apply", "--server-side", "--force-conflicts", "--validate=false", "-f", "-"],
-            input_text=stages_yaml,
-        )
+        stage_docs = [d for d in yaml.safe_load_all(stages_yaml) if isinstance(d, dict)]
+        self.apply_manifests_parallel(stage_docs, max_workers=8)
 
     def ensure_kueue_webhook_namespace_exclusions(
         self,
@@ -733,20 +948,54 @@ class ChamberK8sClientMixin:
         timeout_sec: float = 180.0,
     ) -> None:
         """Apply simulated KWOK nodes concurrently, remove stale nodes, and wait until healthy nodes are Ready."""
+        # Inspect existing nodes up front so SSA never patches immutable spec.podCIDR/podCIDRs onto existing nodes
+        # (Kubernetes rejects changing a non-empty podCIDR with HTTP 422 FieldValueForbidden).
+        existing_nodes_by_name: dict[str, dict[str, Any]] = {}
+        try:
+            st_pre, raw_pre = self.api_request("GET", "/api/v1/nodes")
+            if st_pre == 200 and raw_pre:
+                for ex_it in (json.loads(raw_pre.decode("utf-8", errors="replace")) or {}).get("items") or []:
+                    if isinstance(ex_it, dict):
+                        ex_name = str(((ex_it.get("metadata") or {}).get("name")) or "")
+                        if ex_name:
+                            existing_nodes_by_name[ex_name] = ex_it
+        except Exception:
+            existing_nodes_by_name = {}
+
         nodes_by_name: dict[str, dict[str, Any]] = {}
         unhealthy_t0_names: set[str] = set()
         prepared_nodes: list[dict[str, Any]] = []
         for raw_nd in nodes:
-            nd = json.loads(json.dumps(raw_nd))
-            nname = nd["metadata"]["name"]
-            ann = (nd.get("metadata") or {}).get("annotations") or {}
+            nd = dict(raw_nd)
+            meta = dict(nd.get("metadata") or {})
+            nd["metadata"] = meta
+            nname = meta["name"]
+            ann = meta.get("annotations") or {}
+            spec_raw = nd.get("spec")
+            spec_blk: dict[str, Any] | None = dict(spec_raw) if isinstance(spec_raw, dict) else None
+
+            existing_nd = existing_nodes_by_name.get(nname)
+            if existing_nd is not None and spec_blk is not None:
+                ex_spec = existing_nd.get("spec") or {}
+                if ex_spec.get("podCIDR") or ex_spec.get("podCIDRs"):
+                    spec_blk.pop("podCIDR", None)
+                    spec_blk.pop("podCIDRs", None)
+
             if str(ann.get("kueue-optimizer.gke.io/node-failed") or "").lower() == "true":
                 unhealthy_t0_names.add(nname)
-                spec_blk = nd.setdefault("spec", {})
+                if spec_blk is None:
+                    spec_blk = {}
                 taints = list(spec_blk.get("taints") or [])
                 if not any(isinstance(t, dict) and t.get("key") == "node.kubernetes.io/not-ready" for t in taints):
                     taints.append({"key": "node.kubernetes.io/not-ready", "effect": "NoSchedule"})
                 spec_blk["taints"] = taints
+
+            if spec_blk is not None:
+                if spec_blk:
+                    nd["spec"] = spec_blk
+                else:
+                    nd.pop("spec", None)
+
             nodes_by_name[nname] = nd
             prepared_nodes.append(nd)
 
@@ -765,7 +1014,8 @@ class ChamberK8sClientMixin:
         # Immediately stamp Ready=False + full allocatable/capacity onto t0 NotReady nodes (skipped by node-initialize).
         if unhealthy_t0_names:
             now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            for u_name in sorted(unhealthy_t0_names):
+
+            def _stamp_unhealthy(u_name: str) -> None:
                 u_doc = nodes_by_name[u_name]
                 u_st = u_doc.get("status") or {}
                 status_patch = {
@@ -793,6 +1043,14 @@ class ChamberK8sClientMixin:
                     headers={"Content-Type": "application/merge-patch+json"},
                 )
 
+            sorted_unhealthy = sorted(unhealthy_t0_names)
+            if len(sorted_unhealthy) == 1:
+                _stamp_unhealthy(sorted_unhealthy[0])
+            else:
+                pool = self._get_executor()
+                for fut in as_completed([pool.submit(_stamp_unhealthy, u_name) for u_name in sorted_unhealthy]):
+                    fut.result()
+
         stale_deleted = not remove_stale
         deadline = time.monotonic() + timeout_sec
         nodes_needing_status_patch: list[dict[str, Any]] = []
@@ -807,9 +1065,17 @@ class ChamberK8sClientMixin:
                         if (it.get("metadata", {}).get("labels") or {}).get("type") == "kwok"
                         and it["metadata"]["name"] not in nodes_by_name
                     ]
-                    for s_it in stale_items:
-                        sname = s_it["metadata"]["name"]
-                        self.api_delete(f"/api/v1/nodes/{sname}", obj=s_it)
+                    if len(stale_items) == 1:
+                        sname = stale_items[0]["metadata"]["name"]
+                        self.api_delete(f"/api/v1/nodes/{sname}", obj=stale_items[0])
+                    elif stale_items:
+                        pool = self._get_executor()
+                        futs = [
+                            pool.submit(self.api_delete, f"/api/v1/nodes/{s_it['metadata']['name']}", obj=s_it)
+                            for s_it in stale_items
+                        ]
+                        for fut in as_completed(futs):
+                            fut.result()
                     stale_deleted = True
 
                 ready_healthy_count = 0
@@ -865,30 +1131,45 @@ class ChamberK8sClientMixin:
             if d.get("kind") == "LocalQueue" and (d.get("metadata") or {}).get("name")
         }
 
-        prereq_docs = [d for d in queue_docs if d.get("kind") not in ("ClusterQueue", "LocalQueue")]
+        ns_docs = [d for d in queue_docs if d.get("kind") == "Namespace"]
+        prereq_docs = [d for d in queue_docs if d.get("kind") not in ("Namespace", "ClusterQueue", "LocalQueue")]
         cq_lq_docs = [d for d in queue_docs if d.get("kind") in ("ClusterQueue", "LocalQueue")]
-        self.apply_manifests_parallel(prereq_docs, max_workers=16)
-        self.apply_manifests_parallel(cq_lq_docs, max_workers=16)
+        # Apply Namespaces before any namespaced prerequisites so namespaced objects never race namespace creation.
+        if ns_docs:
+            self.apply_manifests_parallel(ns_docs, max_workers=16)
+        if prereq_docs:
+            self.apply_manifests_parallel(prereq_docs, max_workers=16)
+        if cq_lq_docs:
+            self.apply_manifests_parallel(cq_lq_docs, max_workers=16)
 
+        last_cq_items: dict[str, dict[str, Any]] = {}
+        last_lq_items: dict[tuple[str, str], dict[str, Any]] = {}
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
             st_cq, raw_cq = self.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/clusterqueues")
             st_lq, raw_lq = self.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/localqueues")
             if st_cq == 200 and st_lq == 200 and raw_cq and raw_lq:
+                cq_list = json.loads(raw_cq.decode("utf-8")).get("items", [])
+                lq_list = json.loads(raw_lq.decode("utf-8")).get("items", [])
+                last_cq_items = {str((it.get("metadata") or {}).get("name") or ""): it for it in cq_list}
+                last_lq_items = {
+                    (
+                        str((it.get("metadata") or {}).get("namespace") or "default"),
+                        str((it.get("metadata") or {}).get("name") or ""),
+                    ): it
+                    for it in lq_list
+                }
                 active_cqs = {
-                    it["metadata"]["name"]
-                    for it in json.loads(raw_cq.decode("utf-8")).get("items", [])
+                    name
+                    for name, it in last_cq_items.items()
                     if any(
                         c.get("type") == "Active" and c.get("status") == "True"
                         for c in (it.get("status", {}) or {}).get("conditions") or []
                     )
                 }
                 active_lqs = {
-                    (
-                        str((it.get("metadata") or {}).get("namespace") or "default"),
-                        str((it.get("metadata") or {}).get("name") or ""),
-                    )
-                    for it in json.loads(raw_lq.decode("utf-8")).get("items", [])
+                    key
+                    for key, it in last_lq_items.items()
                     if any(
                         c.get("type") == "Active" and c.get("status") == "True"
                         for c in (it.get("status", {}) or {}).get("conditions") or []
@@ -897,25 +1178,70 @@ class ChamberK8sClientMixin:
                 if cq_names.issubset(active_cqs) and lq_keys.issubset(active_lqs):
                     return
             time.sleep(0.5)
-        raise RuntimeError("Timed out waiting for ClusterQueues and LocalQueues to become Active")
 
-    def capture_cluster_saturation_snapshot(self, eval_epoch: float | None = None) -> dict[str, Any] | None:
+        def _active_diag(obj: dict[str, Any] | None) -> str:
+            if obj is None:
+                return "missing"
+            for c in ((obj.get("status") or {}).get("conditions") or []):
+                if isinstance(c, dict) and c.get("type") == "Active":
+                    reason = str(c.get("reason") or "")
+                    msg = str(c.get("message") or "")
+                    return f"status={c.get('status')}, reason={reason}" + (f", message={msg}" if msg else "")
+            return "Active condition not yet reported"
+
+        diag_parts: list[str] = []
+        for cq_n in sorted(cq_names):
+            obj = last_cq_items.get(cq_n)
+            if not (
+                obj
+                and any(
+                    c.get("type") == "Active" and c.get("status") == "True"
+                    for c in ((obj.get("status") or {}).get("conditions") or [])
+                )
+            ):
+                diag_parts.append(f"ClusterQueue/{cq_n}: {_active_diag(obj)}")
+        for lq_ns, lq_n in sorted(lq_keys):
+            obj = last_lq_items.get((lq_ns, lq_n))
+            if not (
+                obj
+                and any(
+                    c.get("type") == "Active" and c.get("status") == "True"
+                    for c in ((obj.get("status") or {}).get("conditions") or [])
+                )
+            ):
+                diag_parts.append(f"LocalQueue/{lq_ns}/{lq_n}: {_active_diag(obj)}")
+        suffix = f" ({'; '.join(diag_parts)})" if diag_parts else ""
+        raise RuntimeError(f"Timed out waiting for ClusterQueues and LocalQueues to become Active{suffix}")
+
+    def capture_cluster_saturation_snapshot(
+        self,
+        eval_epoch: float | None = None,
+        *,
+        fast_fail: bool = False,
+        timeout: float = 15.0,
+    ) -> dict[str, Any] | None:
         """Capture exact Node capacities, Kueue Workloads, and Pod phases at test end (before scrape wait)."""
         try:
-            self.ensure_kwok_connection()
+            if not fast_fail:
+                self.ensure_kwok_connection()
+            req_kwargs: dict[str, Any] = (
+                {"max_attempts": 1, "timeout": timeout, "allow_reconnect": False}
+                if fast_fail
+                else {}
+            )
             snapshot: dict[str, Any] = {
                 "capturedAtEpoch": float(eval_epoch if eval_epoch is not None else time.time()),
                 "nodes": [],
                 "workloads": [],
                 "pods": [],
             }
-            st_n, raw_n = self.api_request("GET", "/api/v1/nodes")
+            st_n, raw_n = self.api_request("GET", "/api/v1/nodes", **req_kwargs)
             if st_n == 200 and raw_n:
                 snapshot["nodes"] = (json.loads(raw_n.decode("utf-8")) or {}).get("items") or []
 
-            st_w, raw_w = self.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/workloads")
+            st_w, raw_w = self.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/workloads", **req_kwargs)
             if st_w != 200 or not raw_w:
-                st_w, raw_w = self.api_request("GET", "/apis/kueue.x-k8s.io/v1beta1/workloads")
+                st_w, raw_w = self.api_request("GET", "/apis/kueue.x-k8s.io/v1beta1/workloads", **req_kwargs)
             if st_w == 200 and raw_w:
                 snapshot["workloads"] = (json.loads(raw_w.decode("utf-8")) or {}).get("items") or []
 
@@ -950,7 +1276,7 @@ class ChamberK8sClientMixin:
                         merged_wls.append(retired_wls[rw_key])
                 snapshot["workloads"] = merged_wls
 
-            st_p, raw_p = self.api_request("GET", "/api/v1/pods")
+            st_p, raw_p = self.api_request("GET", "/api/v1/pods", **req_kwargs)
             if st_p == 200 and raw_p:
                 snapshot["pods"] = (json.loads(raw_p.decode("utf-8")) or {}).get("items") or []
 

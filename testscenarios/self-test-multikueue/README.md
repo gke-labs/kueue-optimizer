@@ -5,9 +5,8 @@ Deterministic **30-scenario** multi-cluster benchmark & regression suite (`2–4
 ## Regeneration & Drift Check
 
 ```bash
-python3 testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py
-python3 deploy/scripts/generate_scenario_readme.py --all --root ./testscenarios/self-test-multikueue
-python3 testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py --check
+make self-tests-multikueue
+make self-tests-multikueue-check
 ```
 
 ## Scenario Catalog (`30` MultiKueue Scenarios)

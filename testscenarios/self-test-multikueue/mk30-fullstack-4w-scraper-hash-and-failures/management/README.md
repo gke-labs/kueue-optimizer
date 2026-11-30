@@ -13,7 +13,7 @@
 | **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **1** `Cohort`(s) · **2** `ClusterQueue`(s) · **2** `LocalQueue`(s) · **3** `WorkloadPriorityClass`(es) |
 | **Kueue Controller `Configuration`** | `fairSharing`: enabled (`[LessThanOrEqualToFinalShare, LessThanInitialShare]`) · `admissionFairSharing`: disabled |
-| **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:28Z` $\rightarrow$ `2026-07-01T00:00:28Z`) |
+| **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:40Z` $\rightarrow$ `2026-07-01T00:00:40Z`) |
 | **Unadmitted Workloads** | **2** `NotAdmitted` arrivals (8 total pods; gang size min=4, p50=4, p90=4, max=4) + **4** pre-admitted at $t_0$ |
 | **Execution Duration Quantiles** | `min=8.0s`, `P50=8.0s`, `AVG=8.0s`, `P90=8.0s`, `P99=8.0s`, `max=8.0s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 0.0s$)* |
@@ -115,13 +115,16 @@ fairSharing:
 featureGates:
   TASFailedNodeReplacement: true
   TASFailedNodeReplacementFailFast: false
-multiKueue:
-  workerLostTimeout: 36s
-  gcInterval: 8s
 waitForPodsReady:
   enable: true
-  timeout: 48s
-  recoveryTimeout: 28s
+  timeout: 64s
+  recoveryTimeout: 40s
+  blockAdmission: false
+  requeuingStrategy:
+    timestamp: Eviction
+    backoffLimitCount: 3
+    backoffBaseSeconds: 2
+    backoffMaxSeconds: 4
 ```
 
 ### 5.1 ResourceFlavors (`ResourceFlavor`) & Topology Binding
@@ -150,9 +153,9 @@ waitForPodsReady:
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-gold` | `mgr-full` | `BestEffortFIFO` | `2` | `mk-tpu-flavor` | **256 cores** | **1,024 GiB** | **32** | unbounded (default) | `LowerPriority` / `Any` / `Never` |
-| `cq-silver` | `mgr-full` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **256 cores** | **1,024 GiB** | **32** | unbounded (default) | `LowerPriority` / `Any` / `Never` |
-| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **512 cores** | **2,048 GiB** | **64** | — | — |
+| `cq-gold` | `mgr-full` | `BestEffortFIFO` | `2` | `mk-tpu-flavor` | **128 cores** | **512 GiB** | **32** | unbounded (default) | `LowerPriority` / `Any` / `Never` |
+| `cq-silver` | `mgr-full` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **128 cores** | **512 GiB** | **32** | unbounded (default) | `LowerPriority` / `Any` / `Never` |
+| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **256 cores** | **1,024 GiB** | **64** | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
 
@@ -170,8 +173,8 @@ waitForPodsReady:
 | Timeline Metric | Value |
 | :--- | :--- |
 | **Infrastructure Bootstrap Timestamp ($t_0$)** | `2026-07-01T00:00:00Z` |
-| **First Unadmitted Workload Arrival ($t_{\text{first}}$)** | `2026-07-01T00:00:28Z` (offset `+28.00s` from $t_0$) |
-| **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:28Z` (offset `+28.00s` from $t_0$) |
+| **First Unadmitted Workload Arrival ($t_{\text{first}}$)** | `2026-07-01T00:00:40Z` (offset `+40.00s` from $t_0$) |
+| **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:40Z` (offset `+40.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **0s** |
 | **Unadmitted Workload Submission Count** | **2** workloads (plus **4** pre-admitted at $t_0$) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=0.00s`, `P90=0.00s`, `P99=0.00s`, `max=0.00s` |

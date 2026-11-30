@@ -4,11 +4,11 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `35s`. In live validation the result(s) below were outside or at the edge of the documented band at that length and inside it when the chamber ran for about `4 min`:
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `35s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `4 min`:
 >
 > | Report section | Documented | Documented length | Longer chamber |
 > | :--- | :--- | :--- | :--- |
-> | `Section 5.2` | `< 2.0s initial, re-admit at ~13s` | `AVG 2.8s` | `AVG 2.4s` |
+> | `Section 5.2` | `< 2.0s initial, re-admit ~7s after evict (3-adm AVG ~2.3s–2.6s)` | `AVG 2.8s` | `AVG 2.4s` |
 > | `Section 5.4` | `~49%–53% (51.9% theoretical: 448 / 864 TPU-s; 6s aborted slice excluded)` | `42.5%` | `50.7%` |
 >
 > Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
@@ -16,7 +16,7 @@
 > Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st63 --port 16463`
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --speedup 0.125 --namespace kueue-optimizer-chamber-st63 --port 16463`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
