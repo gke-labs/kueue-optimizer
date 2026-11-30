@@ -311,7 +311,13 @@ class ChamberRegistryMixin:
         Returns (pullable_tag_ref, manifest_sha256_digest), e.g.:
           ('localhost:30500/kueue:adhoc', 'sha256:...')
         """
-        ensure_docker_available(f"push local image '{source_image}'")
+        src_ref = source_image.strip()
+        ensure_docker_available(f"push local image '{src_ref}'")
+        if not docker_image_exists_locally(src_ref):
+            raise RuntimeError(
+                f"Local Docker image '{src_ref}' was not found; build or pull it locally before pushing "
+                f"to chamber '{self.chamber_namespace}'."
+            )
         self._ensure_registry_staged_or_connected(stage_if_needed=stage_if_needed)
 
         _, _, parsed_qual = parse_image_ref(source_image)

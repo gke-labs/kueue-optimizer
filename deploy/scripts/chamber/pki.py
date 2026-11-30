@@ -174,9 +174,15 @@ def fetch_pki_from_cluster(chamber_namespace: str, target_pki_dir: Path) -> bool
         target_pki_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(target_pki_dir, 0o700)
         for key, raw_bytes in decoded_files.items():
-            tmp_path = target_pki_dir / f".{key}.tmp.{os.getpid()}"
-            _write_file_mode(tmp_path, raw_bytes, _pki_file_mode(key))
-            staged_paths.append((tmp_path, target_pki_dir / key))
+            with tempfile.NamedTemporaryFile(
+                dir=target_pki_dir,
+                prefix=f".{key}.tmp.",
+                delete=False,
+            ) as tmp_f:
+                tmp_path = Path(tmp_f.name)
+                staged_paths.append((tmp_path, target_pki_dir / key))
+                tmp_f.write(raw_bytes)
+            tmp_path.chmod(_pki_file_mode(key))
         for tmp_path, dst_path in staged_paths:
             os.replace(tmp_path, dst_path)
         return True

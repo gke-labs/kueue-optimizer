@@ -52,7 +52,7 @@ from chamber.constants import (
     SCRIPT_DIR,
     validate_dns_label,
 )
-from chamber.k8s_client import ChamberK8sClientMixin
+from chamber.k8s_client import ChamberK8sClientMixin, wait_for_kubectl_port_forward
 from chamber.manifests import (
     AdmissionFairSharingConfig,
     MultiKueueConfigSettings,
@@ -822,13 +822,6 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             sock.settimeout(0.25)
             return sock.connect_ex(("127.0.0.1", int(port))) == 0
 
-    @staticmethod
-    def _allocate_free_local_port() -> int:
-        """Allocate an unused local TCP port on 127.0.0.1."""
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            return int(sock.getsockname()[1])
-
     def _probe_prometheus_ready(self, port: int, timeout: float = 1.5) -> bool:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         url = f"http://127.0.0.1:{port}/-/ready"
@@ -874,6 +867,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 or self._is_local_tcp_port_listening(self.prometheus_port)
                 or self._probe_prometheus_ready(self.prometheus_port, timeout=0.5)
             )
+            prev_port = self.prometheus_port
+            use_ephemeral_port = False
             if port_occupied:
                 if self._explicit_prometheus_port is not None:
                     raise RuntimeError(
@@ -881,18 +876,21 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                         f"another process/chamber (not owned by chamber '{self.chamber_namespace}'). Choose an "
                         "unused --prometheus-port to preserve per-chamber metrics isolation."
                     )
-                prev_port = self.prometheus_port
-                self.prometheus_port = self._allocate_free_local_port()
+                use_ephemeral_port = True
                 print(
                     f"    Note: Local Prometheus port {prev_port} is in use by another process; "
-                    f"selected free local port {self.prometheus_port} for chamber '{self.chamber_namespace}'.",
+                    f"requesting an OS-assigned local port from kubectl for chamber '{self.chamber_namespace}'.",
                     flush=True,
                 )
 
             max_attempts = 1 if self._explicit_prometheus_port is not None else 3
             effective_timeout = max(1.0, float(timeout_sec))
             max_probes = max(1, int(math.ceil(effective_timeout)))
+            last_stderr = ""
+            last_target_port = 0 if use_ephemeral_port else self.prometheus_port
             for attempt in range(max_attempts):
+                requested_port = 0 if (use_ephemeral_port or attempt > 0) else self.prometheus_port
+                last_target_port = requested_port
                 self._prom_pf_proc = subprocess.Popen(
                     [
                         "kubectl",
@@ -900,40 +898,62 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                         self.chamber_namespace,
                         "port-forward",
                         "svc/prometheus",
-                        f"{self.prometheus_port}:9090",
+                        f"{requested_port}:9090",
                     ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                 )
-                self._prom_pf_port = self.prometheus_port
-                probe_deadline = time.monotonic() + effective_timeout
-                for _ in range(max_probes):
-                    if self._prom_pf_proc.poll() is not None:
-                        break
-                    if self._probe_prometheus_ready(self.prometheus_port, timeout=1.5):
-                        if self._prom_pf_proc.poll() is None:
-                            return
-                        break
-                    if time.monotonic() >= probe_deadline:
-                        break
-                    time.sleep(1.0)
+                monitor = wait_for_kubectl_port_forward(
+                    self._prom_pf_proc,
+                    timeout_sec=min(10.0, effective_timeout),
+                )
+                bound_port = monitor.bound_port
+                if (
+                    bound_port is not None
+                    and self._prom_pf_proc.poll() is None
+                    and (requested_port == 0 or bound_port == requested_port)
+                ):
+                    probe_deadline = time.monotonic() + effective_timeout
+                    for _ in range(max_probes):
+                        if self._prom_pf_proc.poll() is not None:
+                            break
+                        if self._probe_prometheus_ready(bound_port, timeout=1.5):
+                            if self._prom_pf_proc.poll() is None:
+                                self.prometheus_port = bound_port
+                                self._prom_pf_port = bound_port
+                                if bound_port != prev_port:
+                                    print(
+                                        f"    Note: Bound chamber '{self.chamber_namespace}' Prometheus "
+                                        f"port-forward on localhost:{bound_port}.",
+                                        flush=True,
+                                    )
+                                return
+                            break
+                        if time.monotonic() >= probe_deadline:
+                            break
+                        time.sleep(1.0)
 
                 self._terminate_and_reap_proc(self._prom_pf_proc)
                 self._prom_pf_proc = None
                 self._prom_pf_port = None
+                attempt_stderr = monitor.stderr_text(join_timeout=0.5)
+                if attempt_stderr:
+                    last_stderr = attempt_stderr
                 if attempt + 1 < max_attempts:
-                    prev_port = self.prometheus_port
-                    self.prometheus_port = self._allocate_free_local_port()
+                    port_label = f"localhost:{requested_port}" if requested_port else "an OS-assigned local port"
+                    err_hint = f" ({attempt_stderr.splitlines()[-1]})" if attempt_stderr else ""
                     print(
-                        f"    Note: Prometheus port-forward on localhost:{prev_port} failed to become ready; "
-                        f"retrying on free local port {self.prometheus_port} for chamber '{self.chamber_namespace}' "
+                        f"    Note: Prometheus port-forward on {port_label} failed to become ready{err_hint}; "
+                        f"retrying on an OS-assigned local port for chamber '{self.chamber_namespace}' "
                         f"(attempt {attempt + 2}/{max_attempts}).",
                         flush=True,
                     )
 
+            port_desc = f"localhost:{last_target_port}" if last_target_port else "an OS-assigned local port"
+            err_detail = f": {last_stderr}" if last_stderr else ""
             raise RuntimeError(
                 f"Timed out waiting to connect to Prometheus svc/prometheus in namespace "
-                f"'{self.chamber_namespace}' on localhost:{self.prometheus_port} after {max_attempts} attempt(s)."
+                f"'{self.chamber_namespace}' on {port_desc} after {max_attempts} attempt(s){err_detail}"
             )
 
     def wait_for_prometheus_scrape(self, target_epoch: float) -> int:

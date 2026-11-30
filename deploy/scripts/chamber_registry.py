@@ -46,6 +46,7 @@ from chamber_common import (
     env_int,
     env_str,
     parse_image_ref,
+    termination_signal_handlers,
 )
 
 
@@ -222,79 +223,80 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    mgr = ChamberManager(
-        chamber_namespace=args.namespace,
-        apiserver_port=args.port,
-        registry_port=args.registry_port,
-        registry_memory_limit=args.registry_memory_limit,
-    )
-    try:
-        if args.cmd == "status":
-            return _cmd_status(mgr, as_json=args.json)
+    with termination_signal_handlers():
+        mgr = ChamberManager(
+            chamber_namespace=args.namespace,
+            apiserver_port=args.port,
+            registry_port=args.registry_port,
+            registry_memory_limit=args.registry_memory_limit,
+        )
+        try:
+            if args.cmd == "status":
+                return _cmd_status(mgr, as_json=args.json)
 
-        if args.cmd == "stage":
-            endpoint = mgr.stage_registry_only()
-            print(f"Per-chamber registry ready at {endpoint} (namespace '{mgr.chamber_namespace}')")
-            return 0
+            if args.cmd == "stage":
+                endpoint = mgr.stage_registry_only()
+                print(f"Per-chamber registry ready at {endpoint} (namespace '{mgr.chamber_namespace}')")
+                return 0
 
-        if args.cmd == "push":
-            ref, digest = mgr.push_image_to_chamber_registry(
-                source_image=args.source_image,
-                repo=args.repo,
-                tag=args.tag,
-                stage_if_needed=True,
-            )
-            full_ref = f"{ref}@{digest}" if digest else ref
-            if args.set_kueue:
-                mgr.update_kueue_image(full_ref, tag=args.tag, push_if_local=False)
-            print(f"Ready image reference: {full_ref}")
-            return 0
+            if args.cmd == "push":
+                ref, digest = mgr.push_image_to_chamber_registry(
+                    source_image=args.source_image,
+                    repo=args.repo,
+                    tag=args.tag,
+                    stage_if_needed=True,
+                )
+                full_ref = f"{ref}@{digest}" if digest else ref
+                if args.set_kueue:
+                    mgr.update_kueue_image(full_ref, tag=args.tag, push_if_local=False)
+                print(f"Ready image reference: {full_ref}")
+                return 0
 
-        if args.cmd == "build-kueue":
-            ref, digest = mgr.build_and_push_kueue_image(
-                kueue_src_dir=args.kueue_dir,
-                tag=args.tag,
-                dockerfile=args.dockerfile,
-                build_args=args.build_arg,
-                stage_if_needed=True,
-            )
-            full_ref = f"{ref}@{digest}" if digest else ref
-            if args.set_kueue:
-                mgr.update_kueue_image(full_ref, tag=args.tag, push_if_local=False)
-            print(f"Ready image reference: {full_ref}")
-            return 0
+            if args.cmd == "build-kueue":
+                ref, digest = mgr.build_and_push_kueue_image(
+                    kueue_src_dir=args.kueue_dir,
+                    tag=args.tag,
+                    dockerfile=args.dockerfile,
+                    build_args=args.build_arg,
+                    stage_if_needed=True,
+                )
+                full_ref = f"{ref}@{digest}" if digest else ref
+                if args.set_kueue:
+                    mgr.update_kueue_image(full_ref, tag=args.tag, push_if_local=False)
+                print(f"Ready image reference: {full_ref}")
+                return 0
 
-        if args.cmd == "delete":
-            return _cmd_delete(mgr, args.image_ref, run_gc=args.gc)
+            if args.cmd == "delete":
+                return _cmd_delete(mgr, args.image_ref, run_gc=args.gc)
 
-        if args.cmd == "gc":
-            out = mgr.garbage_collect_chamber_registry(delete_untagged=True)
-            if out.strip():
-                print(out.strip())
-            return 0
+            if args.cmd == "gc":
+                out = mgr.garbage_collect_chamber_registry(delete_untagged=True)
+                if out.strip():
+                    print(out.strip())
+                return 0
 
-        if args.cmd == "port-forward":
-            mgr._resolve_cluster_registry_port(check_cluster=True)
-            print(
-                f"==> Port-forwarding per-chamber registry in '{mgr.chamber_namespace}' "
-                f"on http://localhost:{mgr.registry_port} -> svc/kwok-registry:5000 (Ctrl-C to stop)...",
-                flush=True,
-            )
-            return subprocess.run(
-                [
-                    "kubectl",
-                    "-n",
-                    mgr.chamber_namespace,
-                    "port-forward",
-                    "svc/kwok-registry",
-                    f"{mgr.registry_port}:5000",
-                ],
-                check=False,
-            ).returncode
+            if args.cmd == "port-forward":
+                mgr._resolve_cluster_registry_port(check_cluster=True)
+                print(
+                    f"==> Port-forwarding per-chamber registry in '{mgr.chamber_namespace}' "
+                    f"on http://localhost:{mgr.registry_port} -> svc/kwok-registry:5000 (Ctrl-C to stop)...",
+                    flush=True,
+                )
+                return subprocess.run(
+                    [
+                        "kubectl",
+                        "-n",
+                        mgr.chamber_namespace,
+                        "port-forward",
+                        "svc/kwok-registry",
+                        f"{mgr.registry_port}:5000",
+                    ],
+                    check=False,
+                ).returncode
 
-        return 1
-    finally:
-        mgr.close()
+            return 1
+        finally:
+            mgr.close()
 
 
 if __name__ == "__main__":

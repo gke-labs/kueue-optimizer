@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import http.client
 import json
 import re
@@ -189,6 +191,127 @@ def _redact_obj_for_logging(obj: Any, *, path: str = "", force_secret: bool = Fa
     if is_sec_path or re.search(r'(?:"kind"\s*:\s*"Secret"|\bkind\s*:\s*Secret\b)', stripped):
         return "<REDACTED Secret payload>"
     return text
+
+
+_KUBECTL_PORT_FORWARD_BOUND_RE = re.compile(r"Forwarding from 127\.0\.0\.1:(\d+)\s*->")
+
+
+@dataclass
+class PortForwardMonitor:
+    """Tracks 127.0.0.1 bind confirmation and bounded stderr capture for kubectl port-forward."""
+
+    bound_port: int | None
+    _stderr_lines: deque[str]
+    _stderr_done: threading.Event
+    _stderr_lock: threading.Lock
+
+    def stderr_text(self, join_timeout: float = 0.0) -> str:
+        """Return captured stderr lines, optionally waiting for the stderr drainer to finish."""
+        if join_timeout > 0:
+            self._stderr_done.wait(timeout=join_timeout)
+        with self._stderr_lock:
+            return "\n".join(self._stderr_lines)
+
+
+def wait_for_kubectl_port_forward(
+    proc: subprocess.Popen[Any],
+    *,
+    timeout_sec: float = 10.0,
+) -> PortForwardMonitor:
+    """Drain stdout/stderr of kubectl port-forward and wait for 127.0.0.1 bind confirmation.
+
+    Daemon drainer threads keep reading stdout/stderr for the lifetime of `proc` so kubectl
+    never blocks on a full OS pipe buffer during long runs, while retaining the last stderr
+    lines for error reporting when startup fails.
+    """
+    bound_event = threading.Event()
+    stdout_done = threading.Event()
+    stderr_done = threading.Event()
+    stderr_lock = threading.Lock()
+    bound_ports: list[int] = []
+    stderr_lines: deque[str] = deque(maxlen=20)
+
+    def _drain_stdout() -> None:
+        stream = getattr(proc, "stdout", None)
+        if stream is None:
+            stdout_done.set()
+            return
+        try:
+            for raw_line in stream:
+                line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else str(raw_line)
+                if not bound_event.is_set():
+                    match = _KUBECTL_PORT_FORWARD_BOUND_RE.search(line)
+                    if match:
+                        bound_ports.append(int(match.group(1)))
+                        bound_event.set()
+        except Exception:
+            pass
+        finally:
+            stdout_done.set()
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _drain_stderr() -> None:
+        stream = getattr(proc, "stderr", None)
+        if stream is None:
+            stderr_done.set()
+            return
+        try:
+            for raw_line in stream:
+                line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else str(raw_line)
+                stripped = line.strip()
+                if stripped:
+                    with stderr_lock:
+                        stderr_lines.append(stripped)
+        except Exception:
+            pass
+        finally:
+            stderr_done.set()
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=_drain_stdout, daemon=True, name="kubectl-pf-stdout").start()
+    threading.Thread(target=_drain_stderr, daemon=True, name="kubectl-pf-stderr").start()
+
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while True:
+        if bound_event.is_set():
+            return PortForwardMonitor(
+                bound_port=bound_ports[0],
+                _stderr_lines=stderr_lines,
+                _stderr_done=stderr_done,
+                _stderr_lock=stderr_lock,
+            )
+        if proc.poll() is not None:
+            stdout_done.wait(timeout=0.5)
+            stderr_done.wait(timeout=0.5)
+            return PortForwardMonitor(
+                bound_port=bound_ports[0] if bound_event.is_set() else None,
+                _stderr_lines=stderr_lines,
+                _stderr_done=stderr_done,
+                _stderr_lock=stderr_lock,
+            )
+        if stdout_done.is_set() and not bound_event.is_set():
+            stderr_done.wait(timeout=0.2)
+            return PortForwardMonitor(
+                bound_port=None,
+                _stderr_lines=stderr_lines,
+                _stderr_done=stderr_done,
+                _stderr_lock=stderr_lock,
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return PortForwardMonitor(
+                bound_port=None,
+                _stderr_lines=stderr_lines,
+                _stderr_done=stderr_done,
+                _stderr_lock=stderr_lock,
+            )
+        bound_event.wait(timeout=min(0.1, remaining))
 
 
 class ChamberK8sClientMixin:

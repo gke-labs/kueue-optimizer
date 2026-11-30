@@ -40,6 +40,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from chamber import lifecycle as lc
 from chamber.cli import managed_chamber
 from chamber.constants import DEFAULT_APISERVER_PORT, PKI_REQUIRED_KEYS
+from chamber.k8s_client import wait_for_kubectl_port_forward
 from chamber.lifecycle import (
     ChamberManager,
     _handle_termination_signal,
@@ -57,8 +58,28 @@ from chamber.parsers import (
 from chamber.pki import ensure_pki_dir, fetch_pki_from_cluster
 from chamber.yaml_utils import _yaml_string, docs_to_pretty_yaml, to_clean_yaml
 import chamber_common
+import chamber_registry
 import demo
 from metrics.prometheus import PrometheusClient
+import testrunner
+
+
+def _make_fake_pf_proc(
+    *,
+    stdout: bytes = b"",
+    stderr: bytes = b"",
+    poll_return: int | None = None,
+    poll_side_effect: list[int | None] | None = None,
+) -> mock.Mock:
+    """Create a mock kubectl port-forward Popen with realistic byte streams."""
+    proc = mock.Mock()
+    proc.stdout = io.BytesIO(stdout)
+    proc.stderr = io.BytesIO(stderr)
+    if poll_side_effect is not None:
+        proc.poll.side_effect = poll_side_effect
+    else:
+        proc.poll.return_value = poll_return
+    return proc
 
 
 class FakeClock:
@@ -202,8 +223,13 @@ class KueueFeatureGateRecoverySelectorTests(unittest.TestCase):
                     == sel_v
                 ]
                 self.assertEqual(matching_deps, ["kueue-controller-manager"])
-                # Must have re-applied patched config and issued rollout restart.
-                self.assertTrue(any(cmd[0] == "apply" for cmd in applied_cmds))
+                # Must have patched ConfigMap/kueue-manager-config (or re-applied manifests) and issued rollout restart.
+                self.assertTrue(
+                    any(
+                        cmd[0] == "apply" or cmd[2:5] == ["patch", "configmap", "kueue-manager-config"]
+                        for cmd in applied_cmds
+                    )
+                )
                 self.assertTrue(any("restart" in cmd for cmd in applied_cmds))
                 cfg_text = (base_dst / "config" / "controller_manager_config.yaml").read_text(encoding="utf-8")
                 self.assertNotIn("UnknownNewGate", cfg_text)
@@ -310,7 +336,7 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
             finally:
                 mgr_explicit.close()
 
-        # 2. Derived port occupied by another listener -> allocates a free local port and owns its own Popen.
+        # 2. Derived port occupied by another listener -> passes 0:9090 so kubectl atomically binds a free port.
         with tempfile.TemporaryDirectory(prefix="kueue-opt-c3b-") as tmp_str:
             mgr_derived = ChamberManager(
                 chamber_namespace="kueue-optimizer-chamber-arm-b",
@@ -318,8 +344,10 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
                 kubeconfig_out=Path(tmp_str) / "kc",
             )
             orig_port = mgr_derived.prometheus_port
-            fake_proc = mock.Mock()
-            fake_proc.poll.return_value = None
+            fake_proc = _make_fake_pf_proc(
+                stdout=b"Forwarding from 127.0.0.1:45123 -> 9090\nForwarding from [::1]:45123 -> 9090\n",
+                poll_return=None,
+            )
             try:
                 with (
                     mock.patch.object(mgr_derived, "_pkill_chamber_port_forward", return_value=False),
@@ -328,7 +356,6 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
                         "_is_local_tcp_port_listening",
                         side_effect=lambda p: p == orig_port,
                     ),
-                    mock.patch.object(mgr_derived, "_allocate_free_local_port", return_value=45123),
                     mock.patch.object(
                         mgr_derived,
                         "_probe_prometheus_ready",
@@ -341,8 +368,10 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
                     self.assertEqual(mgr_derived.prometheus_port, 45123)
                     m_popen.assert_called_once()
                     cmd = m_popen.call_args[0][0]
-                    self.assertIn("45123:9090", cmd)
+                    self.assertIn("0:9090", cmd)
                     self.assertIn("kueue-optimizer-chamber-arm-b", cmd)
+                    self.assertEqual(m_popen.call_args[1].get("stdout"), subprocess.PIPE)
+                    self.assertEqual(m_popen.call_args[1].get("stderr"), subprocess.PIPE)
 
                     # Second call reuses our own live port-forward without spawning a second process.
                     mgr_derived.ensure_prometheus_connection()
@@ -359,8 +388,10 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
                 prometheus_port=19099,
                 kubeconfig_out=Path(tmp_str) / "kc",
             )
-            fake_proc = mock.Mock()
-            fake_proc.poll.return_value = None
+            fake_proc = _make_fake_pf_proc(
+                stdout=b"Forwarding from 127.0.0.1:19099 -> 9090\n",
+                poll_return=None,
+            )
             # Port stays listening for 2 teardown checks after pkill, then clears before occupation check.
             listening_seq = iter([True, True, False, False])
             probe_seq = iter([False, True])
@@ -381,22 +412,26 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
                 mgr.close()
 
     def test_ensure_prometheus_connection_retries_early_exit_and_raises_on_exhaustion(self) -> None:
-        # 1. Derived port early exit on attempt 1 -> reaps dead proc and succeeds on fresh ephemeral port.
+        # 1. Derived port early exit on attempt 1 -> reaps dead proc and succeeds via 0:9090 on attempt 2.
         with tempfile.TemporaryDirectory(prefix="kueue-opt-c3-retry-") as tmp_str:
             mgr = ChamberManager(
                 chamber_namespace="kueue-optimizer-chamber-c3-retry",
                 apiserver_port=16453,
                 kubeconfig_out=Path(tmp_str) / "kc",
             )
-            dead_proc = mock.Mock()
-            dead_proc.poll.return_value = 1
-            live_proc = mock.Mock()
-            live_proc.poll.return_value = None
+            dead_proc = _make_fake_pf_proc(
+                stdout=b"",
+                stderr=b"Unable to listen on port 19100: address already in use\n",
+                poll_return=1,
+            )
+            live_proc = _make_fake_pf_proc(
+                stdout=b"Forwarding from 127.0.0.1:45201 -> 9090\n",
+                poll_return=None,
+            )
             try:
                 with (
                     mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
                     mock.patch.object(mgr, "_is_local_tcp_port_listening", return_value=False),
-                    mock.patch.object(mgr, "_allocate_free_local_port", return_value=45201),
                     mock.patch.object(
                         mgr,
                         "_probe_prometheus_ready",
@@ -409,13 +444,50 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
                     mgr.ensure_prometheus_connection()
                     self.assertEqual(mgr.prometheus_port, 45201)
                     self.assertEqual(m_popen.call_count, 2)
+                    self.assertIn("0:9090", m_popen.call_args_list[1][0][0])
                     dead_proc.wait.assert_called_once()
                     self.assertIs(mgr._prom_pf_proc, live_proc)
             finally:
                 mgr._prom_pf_proc = None
                 mgr.close()
 
-        # 2. Derived port: foreign listener answers just as our Popen dies on all 3 attempts -> must raise & reap.
+        # 2. Startup TOCTOU race: foreign Prometheus answers 200 OK on explicit port while kubectl fails to bind
+        #    and never emits "Forwarding from" -> must NOT probe or adopt foreign listener, and surfaces stderr.
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-c3-toctou-") as tmp_str:
+            mgr = ChamberManager(
+                chamber_namespace="kueue-optimizer-chamber-c3-toctou",
+                apiserver_port=16454,
+                prometheus_port=19101,
+                kubeconfig_out=Path(tmp_str) / "kc",
+            )
+            bind_err = b"Unable to listen on port 19101: bind: address already in use\n"
+            # kubectl is initially alive (poll=None) during startup before failing without "Forwarding from".
+            toctou_proc = _make_fake_pf_proc(stdout=b"", stderr=bind_err, poll_return=None)
+            probe_calls: list[int] = []
+
+            def spy_probe(port: int, timeout: float = 1.5) -> bool:
+                probe_calls.append(port)
+                # Initial pre-check (timeout=0.5) returns False; later foreign listener would return True.
+                return timeout != 0.5
+
+            try:
+                with (
+                    mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
+                    mock.patch.object(mgr, "_is_local_tcp_port_listening", return_value=False),
+                    mock.patch.object(mgr, "_probe_prometheus_ready", side_effect=spy_probe),
+                    mock.patch.object(lc.subprocess, "Popen", return_value=toctou_proc) as m_popen,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "address already in use"):
+                        mgr.ensure_prometheus_connection()
+                    m_popen.assert_called_once()
+                    # Only the pre-spawn occupation probe ran; never probed after Popen without Forwarding from.
+                    self.assertEqual(probe_calls, [19101])
+                    toctou_proc.terminate.assert_called_once()
+                    self.assertIsNone(mgr._prom_pf_proc)
+            finally:
+                mgr.close()
+
+        # 3. Derived port: kubectl dies right after printing Forwarding from on all 3 attempts -> raises with stderr.
         with tempfile.TemporaryDirectory(prefix="kueue-opt-c3-race-") as tmp_str:
             mgr = ChamberManager(
                 chamber_namespace="kueue-optimizer-chamber-c3-race",
@@ -423,22 +495,24 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
                 kubeconfig_out=Path(tmp_str) / "kc",
             )
             race_procs: list[mock.Mock] = []
-            for _ in range(3):
-                p = mock.Mock()
-                # Alive before probe, exited right after foreign listener answered probe, still exited during reap.
-                p.poll.side_effect = [None, 1, 1]
+            for p_num in (mgr.prometheus_port, 45301, 45302):
+                p = _make_fake_pf_proc(
+                    stdout=f"Forwarding from 127.0.0.1:{p_num} -> 9090\n".encode("utf-8"),
+                    stderr=b'Error from server (Forbidden): pods "prometheus-0" is forbidden\n',
+                    # Alive during bind check + before probe, exited right after probe, exited during reap.
+                    poll_side_effect=[None, None, 1, 1],
+                )
                 race_procs.append(p)
             try:
                 with (
                     mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
                     mock.patch.object(mgr, "_is_local_tcp_port_listening", return_value=False),
-                    mock.patch.object(mgr, "_allocate_free_local_port", side_effect=[45301, 45302]),
                     mock.patch.object(mgr, "_probe_prometheus_ready", side_effect=[False, True, True, True]),
                     mock.patch.object(lc.subprocess, "Popen", side_effect=race_procs) as m_popen,
                     mock.patch.object(lc.time, "sleep"),
                     redirect_stdout(io.StringIO()),
                 ):
-                    with self.assertRaisesRegex(RuntimeError, "after 3 attempt"):
+                    with self.assertRaisesRegex(RuntimeError, r"after 3 attempt.*Forbidden"):
                         mgr.ensure_prometheus_connection()
                     self.assertEqual(m_popen.call_count, 3)
                     self.assertIsNone(mgr._prom_pf_proc)
@@ -447,7 +521,7 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
             finally:
                 mgr.close()
 
-        # 3. Explicit --prometheus-port timing out without readiness -> terminates, reaps, and raises RuntimeError.
+        # 4. Explicit --prometheus-port timing out without readiness -> terminates, reaps, and raises RuntimeError.
         with tempfile.TemporaryDirectory(prefix="kueue-opt-c3-timeout-") as tmp_str:
             mgr = ChamberManager(
                 chamber_namespace="kueue-optimizer-chamber-c3-timeout",
@@ -455,8 +529,11 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
                 prometheus_port=19155,
                 kubeconfig_out=Path(tmp_str) / "kc",
             )
-            hung_proc = mock.Mock()
-            hung_proc.poll.return_value = None
+            hung_proc = _make_fake_pf_proc(
+                stdout=b"Forwarding from 127.0.0.1:19155 -> 9090\n",
+                stderr=b"E0101 error forwarding port 9090 to pod: connection refused\n",
+                poll_return=None,
+            )
             try:
                 with (
                     mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
@@ -465,7 +542,7 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
                     mock.patch.object(lc.subprocess, "Popen", return_value=hung_proc) as m_popen,
                     mock.patch.object(lc.time, "sleep"),
                 ):
-                    with self.assertRaisesRegex(RuntimeError, "after 1 attempt"):
+                    with self.assertRaisesRegex(RuntimeError, r"after 1 attempt.*connection refused"):
                         mgr.ensure_prometheus_connection()
                     m_popen.assert_called_once()
                     hung_proc.terminate.assert_called_once()
@@ -475,10 +552,36 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
             finally:
                 mgr.close()
 
+    def test_wait_for_kubectl_port_forward_drains_large_stdout_without_deadlock(self) -> None:
+        # Emit >128KB after Forwarding from to ensure background drainer prevents OS pipe-buffer stalls.
+        script = (
+            "import sys\n"
+            "sys.stdout.write('Forwarding from 127.0.0.1:46123 -> 9090\\n')\n"
+            "sys.stdout.flush()\n"
+            "for _ in range(4000):\n"
+            "    sys.stdout.write('Handling connection for 9090 ' + ('x' * 40) + '\\n')\n"
+            "sys.stdout.flush()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            monitor = wait_for_kubectl_port_forward(proc, timeout_sec=5.0)
+            self.assertEqual(monitor.bound_port, 46123)
+            self.assertEqual(proc.wait(timeout=5.0), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
     def test_prometheus_client_never_adopts_foreign_default_ports(self) -> None:
         probed_urls: list[str] = []
-        fake_proc = mock.Mock()
-        fake_proc.poll.return_value = None
+        fake_proc = _make_fake_pf_proc(
+            stdout=b"Forwarding from 127.0.0.1:46789 -> 9090\n",
+            poll_return=None,
+        )
 
         def fake_is_ready(_self: PrometheusClient, base_url: str, timeout: float = 1.5) -> bool:
             probed_urls.append(base_url)
@@ -493,19 +596,35 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
             try:
                 m_popen.assert_called_once()
                 cmd = m_popen.call_args[0][0]
-                self.assertEqual(cmd[:5], ["kubectl", "-n", "kueue-optimizer-chamber-arm-b", "port-forward", "svc/prometheus"])
-                self.assertNotIn("http://127.0.0.1:19090", probed_urls)
-                self.assertNotIn("http://127.0.0.1:9090", probed_urls)
-                self.assertNotIn(client.prometheus_url, ("http://127.0.0.1:19090", "http://127.0.0.1:9090"))
-                self.assertIsNotNone(client.prometheus_url)
+                self.assertEqual(
+                    cmd,
+                    [
+                        "kubectl",
+                        "-n",
+                        "kueue-optimizer-chamber-arm-b",
+                        "port-forward",
+                        "--address",
+                        "127.0.0.1",
+                        "svc/prometheus",
+                        "0:9090",
+                    ],
+                )
+                self.assertEqual(m_popen.call_args[1].get("stdout"), subprocess.PIPE)
+                self.assertEqual(m_popen.call_args[1].get("stderr"), subprocess.PIPE)
+                self.assertEqual(probed_urls, ["http://127.0.0.1:46789"])
+                self.assertEqual(client.prometheus_url, "http://127.0.0.1:46789")
             finally:
                 client.close()
 
-        # If the spawned port-forward dies early, prometheus_url is cleared (never stale/foreign) and proc is reaped.
-        dead_proc = mock.Mock()
-        dead_proc.poll.return_value = 1
+        # Startup TOCTOU: if kubectl exits without emitting Forwarding from, _is_url_ready is NEVER probed,
+        # _url_ready stays False (forcing namespaced kubectl proxy fallback), and proc is reaped.
+        dead_proc = _make_fake_pf_proc(
+            stdout=b"",
+            stderr=b'Error from server (NotFound): services "prometheus" not found\n',
+            poll_return=1,
+        )
         with (
-            mock.patch.object(PrometheusClient, "_is_url_ready", return_value=False),
+            mock.patch.object(PrometheusClient, "_is_url_ready", return_value=False) as m_ready,
             mock.patch("metrics.prometheus.subprocess.Popen", return_value=dead_proc),
             mock.patch("metrics.prometheus.atexit.register"),
         ):
@@ -513,9 +632,28 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
                 prometheus_url="http://127.0.0.1:19999",
                 namespace="kueue-optimizer-chamber-arm-b",
             )
-            self.assertIsNone(client_dead.prometheus_url)
+            self.assertFalse(client_dead._url_ready)
             self.assertIsNone(client_dead._pf_proc)
+            # Only the initial probe of the caller-supplied prometheus_url ran; never probed after Popen failed.
+            m_ready.assert_called_once_with("http://127.0.0.1:19999")
             dead_proc.wait.assert_called_once()
+            proxy_ok = subprocess.CompletedProcess(
+                ["kubectl"],
+                returncode=0,
+                stdout='{"status": "success", "data": {"result": []}}',
+                stderr="",
+            )
+            with (
+                mock.patch.object(client_dead._opener, "open") as m_open,
+                mock.patch("metrics.prometheus.subprocess.run", return_value=proxy_ok) as m_run,
+            ):
+                self.assertEqual(client_dead.query_instant("up", 100.0), [])
+                m_open.assert_not_called()
+                m_run.assert_called_once()
+                self.assertIn(
+                    "/api/v1/namespaces/kueue-optimizer-chamber-arm-b/services/http:prometheus:9090/proxy",
+                    m_run.call_args[0][0][-1],
+                )
 
 
 class DemoFlagForwardingTests(unittest.TestCase):
@@ -732,6 +870,64 @@ class PkiErrorHandlingTests(unittest.TestCase):
                         self.assertEqual(list(pki_dir.iterdir()), [])
                     self.assertFalse(any((pki_dir / k).exists() for k in PKI_REQUIRED_KEYS))
 
+    def test_staging_write_or_chmod_failure_leaves_no_temp_files(self) -> None:
+        valid_data = {k: base64.b64encode(f"val-{k}".encode("utf-8")).decode("ascii") for k in PKI_REQUIRED_KEYS}
+        ok_proc = subprocess.CompletedProcess(
+            ["kubectl"],
+            returncode=0,
+            stdout=json.dumps({"data": valid_data}),
+            stderr="",
+        )
+
+        # 1. Failure inside write() after staging file is created -> must unlink the partial temp file.
+        real_ntf = tempfile.NamedTemporaryFile
+        write_calls = 0
+
+        class _FailingTmpFile:
+            def __init__(self, inner: object, fail: bool) -> None:
+                self._inner = inner
+                self._fail = fail
+                self.name = inner.name  # type: ignore[attr-defined]
+
+            def __enter__(self) -> _FailingTmpFile:
+                self._inner.__enter__()  # type: ignore[attr-defined]
+                return self
+
+            def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+                self._inner.__exit__(exc_type, exc, tb)  # type: ignore[attr-defined]
+
+            def write(self, data: bytes) -> int:
+                if self._fail:
+                    self._inner.write(data[:2])  # type: ignore[attr-defined]
+                    raise OSError("No space left on device")
+                return self._inner.write(data)  # type: ignore[attr-defined]
+
+        def failing_ntf(*args: object, **kwargs: object) -> _FailingTmpFile:
+            nonlocal write_calls
+            write_calls += 1
+            return _FailingTmpFile(real_ntf(*args, **kwargs), fail=(write_calls == 2))  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-c6-enospc-") as tmp_str:
+            pki_dir = Path(tmp_str) / "pki"
+            with (
+                mock.patch("chamber.pki.subprocess.run", return_value=ok_proc),
+                mock.patch("chamber.pki.tempfile.NamedTemporaryFile", side_effect=failing_ntf),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "No space left on device"):
+                    fetch_pki_from_cluster("kueue-optimizer-chamber-c6", pki_dir)
+            self.assertEqual(list(pki_dir.iterdir()), [])
+
+        # 2. Failure in chmod() -> must unlink staged temp files as well.
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-c6-chmod-") as tmp_str:
+            pki_dir = Path(tmp_str) / "pki"
+            with (
+                mock.patch("chamber.pki.subprocess.run", return_value=ok_proc),
+                mock.patch.object(Path, "chmod", side_effect=PermissionError("chmod denied")),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "chmod denied"):
+                    fetch_pki_from_cluster("kueue-optimizer-chamber-c6", pki_dir)
+            self.assertEqual(list(pki_dir.iterdir()), [])
+
 
 class YamlEmitterRoundTripTests(unittest.TestCase):
     """C7: YAML 1.1/1.2 scalar/key quoting and non-BMP escaping."""
@@ -751,9 +947,18 @@ class YamlEmitterRoundTripTests(unittest.TestCase):
         "~",
         "",
         "0x10",
+        "0_x1",
+        "0__x1",
+        "0x_1",
+        "+0_x1",
         "0o17",
+        "0_o7",
         "0b101",
+        "0_b1",
         "1e3",
+        "1_e_+2",
+        "1e+_2",
+        "1e_+2",
         "010",
         "1_000",
         "1_",
@@ -815,8 +1020,14 @@ class YamlEmitterRoundTripTests(unittest.TestCase):
         self.assertEqual(to_clean_yaml({"machine": "n2-standard-4"}), "machine: n2-standard-4")
         self.assertEqual(to_clean_yaml({"ver": "1.30.5-gke.1014001"}), "ver: 1.30.5-gke.1014001")
 
-        # YAML 1.1 underscore-bearing integers and floats must always be quoted.
+        # YAML 1.1 & Go yaml.v3 underscore-bearing integers, radix literals, and floats must always be quoted.
         underscore_nums = (
+            "0_x1",
+            "0__x1",
+            "0x_1",
+            "+0_x1",
+            "0_o7",
+            "0_b1",
             "1_",
             "1_0_",
             "1__0",
@@ -831,13 +1042,27 @@ class YamlEmitterRoundTripTests(unittest.TestCase):
             "1_0e+1_",
             "-1_0e-1_",
             "1_.0e+2_",
+            "1_e_+2",
+            "1e+_2",
+            "1e_+2",
         )
         for num_str in underscore_nums:
             quoted = _yaml_string(num_str)
             self.assertTrue(
                 quoted.startswith('"') and quoted.endswith('"'),
-                f"Expected YAML 1.1 underscore numeric string {num_str!r} to be quoted, got {quoted!r}",
+                f"Expected YAML 1.1/yaml.v3 underscore numeric string {num_str!r} to be quoted, got {quoted!r}",
             )
+
+        # Mixed int/str keys at top-level and inside metadata sort deterministically without TypeError.
+        mixed_top = to_clean_yaml({1: "int-one", "1": "str-one", "kind": "Node", "apiVersion": "v1"})
+        self.assertIn("apiVersion: v1", mixed_top)
+        self.assertIn("kind: Node", mixed_top)
+        self.assertIn("1: int-one", mixed_top)
+        self.assertIn('"1": str-one', mixed_top)
+        mixed_meta = to_clean_yaml({"metadata": {2: "two", "name": "n1", 1: "one"}})
+        self.assertIn("  name: n1", mixed_meta)
+        self.assertIn("  1: one", mixed_meta)
+        self.assertIn("  2: two", mixed_meta)
 
         # Float formatting for YAML 1.1 compatibility.
         self.assertEqual(to_clean_yaml({"big": 1e16}), "big: 1.0e+16")
@@ -880,6 +1105,12 @@ class YamlEmitterRoundTripTests(unittest.TestCase):
                 "0.0_",
                 "+1_e2",
                 "1_0e+1_",
+                "0_x1",
+                "0__x1",
+                "0_o7",
+                "0_b1",
+                "1_e_+2",
+                "1e+_2",
             ]
             node = {
                 "apiVersion": "v1",
@@ -928,6 +1159,32 @@ class YamlEmitterRoundTripTests(unittest.TestCase):
                 ("2024-01-01", "v-date"),
             ):
                 self.assertEqual(parsed["metadata"]["annotations"].get(key), expected)
+
+            # Also verify via kubectl kustomize (Go yaml.v3) that 0_x1/0_o7/0_b1/1_e_+2 stay strings.
+            kustomize_cm = {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "c7-yamlv3"},
+                "data": {
+                    "hex1": "0_x1",
+                    "hex2": "0__x1",
+                    "oct": "0_o7",
+                    "bin": "0_b1",
+                    "exp1": "1_e_+2",
+                    "exp2": "1e+_2",
+                },
+            }
+            (tmp_dir / "cm.yaml").write_text(docs_to_pretty_yaml([kustomize_cm]), encoding="utf-8")
+            (tmp_dir / "kustomization.yaml").write_text("resources:\n- cm.yaml\n", encoding="utf-8")
+            kproc = subprocess.run(
+                ["kubectl", "--kubeconfig=/dev/null", "kustomize", str(tmp_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(kproc.returncode, 0, msg=f"kubectl kustomize failed: {kproc.stderr}")
+            for k_name, expected_str in kustomize_cm["data"].items():
+                self.assertIn(f'{k_name}: "{expected_str}"', kproc.stdout)
 
     def test_pyyaml_round_trip_if_available(self) -> None:
         try:
@@ -1241,6 +1498,80 @@ class SignalAndTempPkiCleanupTests(unittest.TestCase):
             mgr.close()
             signal.signal(signal.SIGTERM, orig_term)
 
+    def test_testrunner_cleanup_and_chamber_registry_install_signal_handlers_and_close(self) -> None:
+        orig_term = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        try:
+            # 1. testrunner --cleanup wraps cleanup_chamber in termination_signal_handlers and closes mgr on SystemExit.
+            fake_mgr = mock.Mock()
+            seen_handlers: list[object] = []
+
+            def cleanup_and_exit() -> None:
+                seen_handlers.append(signal.getsignal(signal.SIGTERM))
+                raise SystemExit(128 + int(signal.SIGTERM))
+
+            fake_mgr.cleanup_chamber.side_effect = cleanup_and_exit
+            with mock.patch.object(testrunner, "ChamberManager", return_value=fake_mgr):
+                with self.assertRaises(SystemExit) as ctx:
+                    testrunner.main(["--cleanup", "--namespace", "kueue-optimizer-chamber-c9-tr"])
+            self.assertEqual(ctx.exception.code, 128 + int(signal.SIGTERM))
+            self.assertEqual(seen_handlers, [_handle_termination_signal])
+            fake_mgr.close.assert_called_once()
+            self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+            # 2. testrunner --cleanup-workloads wraps cleanup_scenario_workloads in termination_signal_handlers.
+            fake_mgr_wl = mock.Mock()
+            seen_wl_handlers: list[object] = []
+
+            def cleanup_wl_and_exit(_mgr: object, _bundle: object) -> None:
+                seen_wl_handlers.append(signal.getsignal(signal.SIGTERM))
+                raise SystemExit(128 + int(signal.SIGTERM))
+
+            fake_bundle = mock.Mock()
+            fake_bundle.kueue_configuration = None
+            fake_bundle.primary_workload_namespace = "default"
+            fake_bundle.workload_namespaces = ["default"]
+            fake_bundle.t_end_epoch = 100.0
+            fake_bundle.effective_start_epoch = 0.0
+            fake_bundle.exec_index.last_event_epoch = None
+            fake_bundle.scheduled_workflows = []
+            fake_bundle.scheduled_infra_events = []
+            fake_bundle.scheduled_workflow_updates = []
+            fake_bundle.scheduled_workflow_deletions = []
+            fake_bundle.initial_workloads = []
+            fake_bundle.initial_deployments = []
+            fake_bundle.initial_pods = []
+            with (
+                mock.patch.object(testrunner, "load_scenario_bundle", return_value=fake_bundle),
+                mock.patch.object(testrunner, "ChamberManager", return_value=fake_mgr_wl),
+                mock.patch.object(testrunner, "cleanup_scenario_workloads", side_effect=cleanup_wl_and_exit),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    testrunner.main(["--cleanup-workloads", "--namespace", "kueue-optimizer-chamber-c9-wl"])
+            self.assertEqual(ctx.exception.code, 128 + int(signal.SIGTERM))
+            self.assertEqual(seen_wl_handlers, [_handle_termination_signal])
+            fake_mgr_wl.close.assert_called_once()
+            self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+            # 3. chamber_registry.py main() wraps execution in termination_signal_handlers and closes mgr on SystemExit.
+            fake_mgr_reg = mock.Mock()
+            seen_reg_handlers: list[object] = []
+
+            def push_and_exit(**_kwargs: object) -> tuple[str, str]:
+                seen_reg_handlers.append(signal.getsignal(signal.SIGTERM))
+                raise SystemExit(128 + int(signal.SIGTERM))
+
+            fake_mgr_reg.push_image_to_chamber_registry.side_effect = push_and_exit
+            with mock.patch.object(chamber_registry, "ChamberManager", return_value=fake_mgr_reg):
+                with self.assertRaises(SystemExit) as ctx:
+                    chamber_registry.main(["push", "--namespace", "kueue-optimizer-chamber-c9-reg", "kueue:dev"])
+            self.assertEqual(ctx.exception.code, 128 + int(signal.SIGTERM))
+            self.assertEqual(seen_reg_handlers, [_handle_termination_signal])
+            fake_mgr_reg.close.assert_called_once()
+            self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        finally:
+            signal.signal(signal.SIGTERM, orig_term)
+
 
 class DockerLocalImageDistinctionTests(unittest.TestCase):
     """C10: Distinguish missing Docker binary / daemon error from a genuinely remote registry image."""
@@ -1368,6 +1699,24 @@ class DockerLocalImageDistinctionTests(unittest.TestCase):
                             mgr_build.push_image_to_chamber_registry("my-kueue:dev", stage_if_needed=True)
                         m_stage.assert_not_called()
                         m_kubectl.assert_not_called()
+
+                # Missing local image fails fast BEFORE staging kwok-registry in the host cluster.
+                docker_ok = subprocess.CompletedProcess(["docker", "info"], returncode=0, stdout="", stderr="")
+                not_found = subprocess.CompletedProcess(
+                    ["docker", "image", "inspect", "typo-image:dev"],
+                    returncode=1,
+                    stdout="",
+                    stderr="Error: No such image: typo-image:dev\n",
+                )
+                with (
+                    mock.patch.object(mgr_build, "_ensure_registry_staged_or_connected") as m_stage,
+                    mock.patch.object(mgr_build, "host_kubectl") as m_kubectl,
+                    mock.patch("chamber.parsers.subprocess.run", side_effect=[docker_ok, not_found]),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "typo-image:dev"):
+                        mgr_build.push_image_to_chamber_registry("typo-image:dev", stage_if_needed=True)
+                    m_stage.assert_not_called()
+                    m_kubectl.assert_not_called()
             finally:
                 mgr_build.close()
 

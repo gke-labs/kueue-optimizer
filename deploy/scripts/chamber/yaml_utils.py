@@ -49,13 +49,13 @@ YAML_SPECIAL_STRINGS: frozenset[str] = frozenset(
 YAML_SAFE_UNQUOTED_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
 YAML_NUMERIC_RE = re.compile(
     r"^[+-]?(?:"
-    r"0[xX][0-9a-fA-F_]+"
-    r"|0[oO][0-7_]+"
-    r"|0[bB][01_]+"
-    r"|[0-9][0-9_]*"
-    r"|(?:[0-9][0-9_]*\.[0-9_]*|\.[0-9_]*[0-9][0-9_]*)(?:[eE][+-]?[0-9_]+)?"
-    r"|[0-9][0-9_]*[eE][+-]?[0-9_]+"
-    r"|[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?"
+    r"0[xX][0-9a-fA-F]+"
+    r"|0[oO][0-7]+"
+    r"|0[bB][01]+"
+    r"|[0-9]+"
+    r"|(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    r"|[0-9]+[eE][+-]?[0-9]+"
+    r"|[0-9]+(?::[0-5]?[0-9])+(?:\.[0-9]*)?"
     r")$"
 )
 YAML_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{1,2}-\d{1,2}(?:$|[Tt\s].*)")
@@ -101,8 +101,9 @@ def _yaml_string(s: str) -> str:
         return _yaml_double_quote(s)
     if s.startswith(("-", ".")):
         return _yaml_double_quote(s)
-    if YAML_NUMERIC_RE.match(s) or YAML_TIMESTAMP_RE.match(s):
-        return _yaml_double_quote(s)
+    if s[0] in "0123456789+-.":
+        if YAML_NUMERIC_RE.match(s.replace("_", "")) or YAML_TIMESTAMP_RE.match(s):
+            return _yaml_double_quote(s)
     try:
         float(s)
         return _yaml_double_quote(s)
@@ -143,13 +144,13 @@ def _yaml_scalar(val: Any) -> str:
     return _yaml_string(str(val))
 
 
-def _ordered_dict_items(d: dict[str, Any], level: int = 0, parent_key: str = "") -> list[tuple[str, Any]]:
+def _ordered_dict_items(d: dict[Any, Any], level: int = 0, parent_key: str = "") -> list[tuple[Any, Any]]:
     if level == 0:
         priority = {k: i for i, k in enumerate(K8S_TOP_KEY_ORDER)}
-        return sorted(d.items(), key=lambda kv: (priority.get(kv[0], 99), kv[0]))
+        return sorted(d.items(), key=lambda kv: (priority.get(kv[0], 99), str(kv[0])))
     if parent_key == "metadata":
         priority = {k: i for i, k in enumerate(K8S_META_KEY_ORDER)}
-        return sorted(d.items(), key=lambda kv: (priority.get(kv[0], 99), kv[0]))
+        return sorted(d.items(), key=lambda kv: (priority.get(kv[0], 99), str(kv[0])))
     return list(d.items())
 
 
