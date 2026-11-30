@@ -43,7 +43,7 @@ from chamber.scenario import (
     is_child_workflow_owned_by_tracked_parent,
 )
 from chamber.yaml_utils import load_jsonl_events
-from runner.validation import SYSTEM_NAMESPACES
+from runner.validation import SYSTEM_NAMESPACES, _extract_existing_pod_exec_seconds
 
 
 DEFAULT_SIX_HOUR_SEC = 21600.0
@@ -269,6 +269,7 @@ class ParsedWorkload:
     exec_info: WorkloadExecutionInfo | None = None
     has_kueue_signal: bool = True
     pg_total_count: int | None = None
+    explicit_ann_duration_sec: float | None = None
 
 
 @dataclass
@@ -454,6 +455,25 @@ def _parse_infra_events(
     active_pod_inc_by_key: dict[tuple[str, str], list[Any]] = {}
     infra_timestamps: list[float] = []
 
+    def _apply_infra_map_event(
+        target_map: dict[Any, dict[str, Any]],
+        key: Any,
+        ev_type_val: str,
+        payload_val: dict[str, Any],
+        is_initial: bool,
+    ) -> None:
+        if not key:
+            return
+        if is_initial:
+            if ev_type_val == "Deleted":
+                target_map.pop(key, None)
+            elif ev_type_val in ("New", "Update", ""):
+                target_map[key] = payload_val
+        elif ev_type_val in ("New", "Update", "") and key not in target_map:
+            # Preserve t0 snapshots from post-t0 Update mutations (matching loader.py),
+            # while still indexing newly-created post-t0 objects for Section 5.3/7.2 lookup.
+            target_map[key] = payload_val
+
     for ev in infra_events:
         ep = parse_rfc3339_epoch(ev.get("timestamp"))
         if ep is not None:
@@ -483,27 +503,20 @@ def _parse_infra_events(
                     nodes_by_name[name] = pl
             elif name:
                 post_t0_node_events.append((ev_type or "Update", name, ep))
-        elif kind == "Topology" and ev_type in ("New", "Update"):
-            if name:
-                topologies_by_name[name] = pl
-        elif kind == "ResourceFlavor" and ev_type in ("New", "Update"):
-            if name:
-                flavors_by_name[name] = pl
-        elif kind == "WorkloadPriorityClass" and ev_type in ("New", "Update"):
-            if name:
-                wpc_by_name[name] = pl
-        elif kind == "Cohort" and ev_type in ("New", "Update"):
-            if name:
-                cohorts_by_name[name] = pl
-        elif kind == "ClusterQueue" and ev_type in ("New", "Update"):
-            if name:
-                cqs_by_name[name] = pl
-        elif kind == "LocalQueue" and ev_type in ("New", "Update"):
-            if name:
-                lqs_by_key[(ns, name)] = pl
-        elif kind == "Namespace" and ev_type in ("New", "Update"):
-            if name:
-                namespaces_by_name[name] = pl
+        elif kind == "Topology":
+            _apply_infra_map_event(topologies_by_name, name, ev_type, pl, in_initial_window)
+        elif kind == "ResourceFlavor":
+            _apply_infra_map_event(flavors_by_name, name, ev_type, pl, in_initial_window)
+        elif kind == "WorkloadPriorityClass":
+            _apply_infra_map_event(wpc_by_name, name, ev_type, pl, in_initial_window)
+        elif kind == "Cohort":
+            _apply_infra_map_event(cohorts_by_name, name, ev_type, pl, in_initial_window)
+        elif kind == "ClusterQueue":
+            _apply_infra_map_event(cqs_by_name, name, ev_type, pl, in_initial_window)
+        elif kind == "LocalQueue":
+            _apply_infra_map_event(lqs_by_key, (ns, name) if name else None, ev_type, pl, in_initial_window)
+        elif kind == "Namespace":
+            _apply_infra_map_event(namespaces_by_name, name, ev_type, pl, in_initial_window)
         elif kind == "Configuration":
             if ev_type == "Deleted":
                 kueue_configuration = None
@@ -828,11 +841,7 @@ def _parse_workflows(
             except (TypeError, ValueError):
                 ready_replicas = None
 
-        ann_dur = parse_positive_duration_annotation(
-            annotations,
-            "kueue-optimizer.gke.io/pod-execution-time-seconds",
-            "kueue-optimizer.gke.io/real-duration-sec",
-        )
+        ann_dur = _extract_existing_pod_exec_seconds(obj)
         wf_true_dur = parse_positive_duration_annotation(
             annotations,
             "kueue-optimizer.gke.io/true-execution-time-seconds",
@@ -852,17 +861,26 @@ def _parse_workflows(
             pg_key = (wf_ns, pg_name)
             pg_inc_key = (wf_ns, "PodGroup", pg_name)
             existing_pg = podgroups_by_key.get(pg_key)
-            if existing_pg is not None:
+            if existing_pg is not None and ev_creation_ep is not None:
+                members = active_podgroup_members[pg_key]
                 ref_pg_creation = (
                     existing_pg.creation_epoch
                     if existing_pg.creation_epoch is not None
                     else active_top_workflows.get(wf_key)
                 )
-                if (
-                    ref_pg_creation is not None
-                    and ev_creation_ep is not None
+                same_member_recreated = False
+                if wf_name in members:
+                    prev_member_creation = active_top_workflows.get(wf_key)
+                    member_ref = prev_member_creation if prev_member_creation is not None else ref_pg_creation
+                    if member_ref is not None and ev_creation_ep > member_ref + 0.5:
+                        same_member_recreated = True
+                full_group_recreated = (
+                    existing_pg.pg_total_count is not None
+                    and len(members) >= existing_pg.pg_total_count
+                    and ref_pg_creation is not None
                     and ev_creation_ep > ref_pg_creation + 0.5
-                ):
+                )
+                if same_member_recreated or full_group_recreated:
                     old_members = active_podgroup_members.pop(pg_key, set())
                     for old_m in old_members:
                         active_top_workflows.pop((wf_ns, "Pod", old_m), None)
@@ -876,8 +894,12 @@ def _parse_workflows(
                 active_podgroup_members[pg_key].add(wf_name)
                 pod_to_pg_key[(wf_ns, wf_name)] = pg_key
                 active_top_workflows[wf_key] = ev_creation_ep
-                if existing_pg.creation_epoch is None and ev_creation_ep is not None:
+                if ev_creation_ep is not None and (
+                    existing_pg.creation_epoch is None or ev_creation_ep < existing_pg.creation_epoch
+                ):
                     existing_pg.creation_epoch = ev_creation_ep
+                if existing_pg.explicit_ann_duration_sec is None and ann_dur is not None:
+                    existing_pg.explicit_ann_duration_sec = ann_dur
                 existing_pg.total_pods += total_pods
                 for rk, rv in total_reqs.items():
                     existing_pg.total_requests[rk] = existing_pg.total_requests.get(rk, 0.0) + rv
@@ -944,6 +966,7 @@ def _parse_workflows(
                 exec_info=pg_exec_info,
                 has_kueue_signal=True,
                 pg_total_count=pg_tot_cnt,
+                explicit_ann_duration_sec=ann_dur,
             )
             podgroups_by_key[pg_key] = parsed_pg
             all_incarnations.append(parsed_pg)
@@ -1010,6 +1033,7 @@ def _parse_workflows(
             creation_epoch=ev_creation_ep,
             exec_info=wf_exec_info,
             has_kueue_signal=has_sig,
+            explicit_ann_duration_sec=ann_dur,
         )
         active_parsed_by_key[wf_key] = parsed_wf
         all_incarnations.append(parsed_wf)
@@ -1018,6 +1042,14 @@ def _parse_workflows(
     unadmitted_wfs: list[ParsedWorkload] = []
     for wf in all_incarnations:
         if t0_epoch is not None and wf.deleted_epoch is not None and wf.deleted_epoch <= t0_epoch + 1e-6:
+            continue
+        is_kueue_managed = (
+            wf.kind == "PodGroup"
+            or wf.has_kueue_signal
+            or wf.exec_info is not None
+            or (manage_jobs_without_queue_name and wf.namespace not in SYSTEM_NAMESPACES)
+        )
+        if not is_kueue_managed:
             continue
         if wf.workload_state == "NotAdmitted":
             unadmitted_wfs.append(wf)
@@ -1041,11 +1073,7 @@ def _parse_workflows(
         )
         if admitted_by_t0:
             admitted_at_start_wfs.append(wf)
-        elif wf.kind != "PodGroup" and (
-            wf.has_kueue_signal
-            or wf.exec_info is not None
-            or (manage_jobs_without_queue_name and wf.namespace not in SYSTEM_NAMESPACES)
-        ):
+        elif wf.kind != "PodGroup":
             if t0_epoch is not None and wf.creation_epoch is not None and wf.creation_epoch >= t0_epoch:
                 wf.arrival_epoch = wf.creation_epoch
             wf.workload_state = "NotAdmitted"
@@ -1169,9 +1197,14 @@ def _resolve_synthesized_t0_end_epoch(
     t0_epoch: float,
     effective_start_ep: float,
 ) -> float | None:
-    """Resolve uninterrupted completion epoch for synthesized t0 pods, mirroring loader `_resolve_t0_pod_end_epoch`."""
+    """Resolve uninterrupted completion epoch for synthesized t0 pods, mirroring loader `_resolve_t0_pod_end_epoch`.
+
+    Returns ``None`` (infinite duration) when no future completion epoch (> effective_start_ep)
+    can be resolved, matching `runner/loader.py:2030-2054, 2812-2818`.
+    """
     if wf.kind == "Deployment":
         return None
+    eff_del_ep: float | None = None
     exec_info = wf.exec_info
     if exec_info is not None:
         had_interruption = bool(exec_info.preempted_epochs or exec_info.interrupted_epochs)
@@ -1180,18 +1213,22 @@ def _resolve_synthesized_t0_end_epoch(
             end_from_full = adm_ep + exec_info.full_duration_sec
             if end_from_full <= effective_start_ep:
                 end_from_full = effective_start_ep + exec_info.full_duration_sec
-            return end_from_full
-        if exec_info.full_end_epoch is not None and exec_info.full_end_epoch > effective_start_ep:
-            return exec_info.full_end_epoch
-        if exec_info.full_duration_sec is not None and exec_info.full_duration_sec > 0:
+            eff_del_ep = end_from_full
+        elif exec_info.full_end_epoch is not None and exec_info.full_end_epoch > effective_start_ep:
+            eff_del_ep = exec_info.full_end_epoch
+        elif exec_info.full_duration_sec is not None and exec_info.full_duration_sec > 0:
             adm_ep = min(exec_info.admitted_epochs) if exec_info.admitted_epochs else t0_epoch
-            return adm_ep + exec_info.full_duration_sec
-        if exec_info.is_interrupted_only:
+            end_from_full = adm_ep + exec_info.full_duration_sec
+            if end_from_full > effective_start_ep:
+                eff_del_ep = end_from_full
+        elif exec_info.is_interrupted_only:
             adm_ep = min(exec_info.admitted_epochs) if exec_info.admitted_epochs else t0_epoch
-            return adm_ep + wf.duration_sec
-    if wf.found_duration and wf.duration_sec > 0.0:
-        return wf.arrival_epoch + wf.duration_sec
-    return None
+            eff_del_ep = adm_ep + wf.duration_sec
+    if eff_del_ep is None and wf.explicit_ann_duration_sec is not None and wf.explicit_ann_duration_sec > 0.0:
+        eff_del_ep = effective_start_ep + wf.explicit_ann_duration_sec
+    if eff_del_ep is not None and eff_del_ep <= effective_start_ep + 1e-6:
+        return None
+    return eff_del_ep
 
 
 def _summarize_initial_pods(
@@ -1491,8 +1528,6 @@ def _summarize_initial_pods(
             t0_epoch=effective_start_ep,
             effective_start_ep=effective_start_ep,
         )
-        if synth_end_ep is not None and synth_end_ep <= effective_start_ep + 1e-6:
-            continue
 
         # Allocate already-matched pods across ps_groups in two passes (exact profile, then hint/accel).
         unmatched_existing = list(matched_pods)

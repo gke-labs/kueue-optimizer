@@ -155,8 +155,8 @@ waitForPodsReady:
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-mk` | `*(standalone)*` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **48 cores** | **192 GiB** | **12** | unbounded (default) | `Never` / `Never` / `Never` |
-| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **48 cores** (75.0% of cluster) | **192 GiB** (75.0% of cluster) | **12** (75.0% of cluster) | — | — |
+| `cq-mk` | `*(standalone)*` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
+| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **64 cores** (100.0% of cluster) | **256 GiB** (100.0% of cluster) | **16** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
 

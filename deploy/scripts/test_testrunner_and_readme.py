@@ -7136,12 +7136,14 @@ class ReadmeGeneratorAndSelfTestIntegrityTests(unittest.TestCase):
                         "objectKind": "Job",
                         "name": "j-nv",
                         "namespace": "default",
+                        "localQueueName": "lq-main",
                         "object": {
                             "apiVersion": "batch/v1",
                             "kind": "Job",
                             "metadata": {
                                 "name": "j-nv",
                                 "namespace": "default",
+                                "labels": {"kueue.x-k8s.io/queue-name": "lq-main"},
                                 "annotations": {"kueue-optimizer.gke.io/pod-execution-time-seconds": "20"},
                             },
                             "spec": {
@@ -7189,12 +7191,14 @@ class ReadmeGeneratorAndSelfTestIntegrityTests(unittest.TestCase):
                         "objectKind": "Job",
                         "name": "j-mem",
                         "namespace": "default",
+                        "localQueueName": "lq-main",
                         "object": {
                             "apiVersion": "batch/v1",
                             "kind": "Job",
                             "metadata": {
                                 "name": "j-mem",
                                 "namespace": "default",
+                                "labels": {"kueue.x-k8s.io/queue-name": "lq-main"},
                                 "annotations": {"kueue-optimizer.gke.io/pod-execution-time-seconds": "40"},
                             },
                             "spec": {
@@ -8329,6 +8333,305 @@ class ReadmeGeneratorAndSelfTestIntegrityTests(unittest.TestCase):
         self.assertIn("pre-existing `Admitted` `Deployment` warmup workflow object(s) at $t_0$.", md89)
         self.assertIn("pre-existing `Admitted` `Deployment` warmup workflow object(s) at $t_0$.", md90)
         self.assertIn("(16 `Deployment`, 16 `Job`, 16 `JobSet`, 16 `PodGroup`)", md50)
+
+    def test_pr27_review_loader_parity_edge_cases(self) -> None:
+        """Verify PodGroup 1s boundary, unmanaged kube-system filter, Tier-4 pre-t0 interrupted synthesis, and non-Node infra t0 parity."""
+        t0_m110 = "2026-06-01T23:58:10Z"
+        t0_m10 = "2026-06-01T23:59:50Z"
+        t0_m9 = "2026-06-01T23:59:51Z"
+        t0 = "2026-06-02T00:00:00Z"
+        t0_p1 = "2026-06-02T00:00:01Z"
+        t0_p10 = "2026-06-02T00:00:10Z"
+        t0_p20 = "2026-06-02T00:00:20Z"
+        t0_p300 = "2026-06-02T00:05:00Z"
+
+        def _pg_pod_ev(
+            name: str,
+            pg_name: str,
+            *,
+            state: str,
+            ev_ts: str,
+            create_ts: str,
+            total_count: int = 4,
+        ) -> dict:
+            return {
+                "timestamp": ev_ts,
+                "eventType": "New",
+                "workloadState": state,
+                "payload": {
+                    "objectKind": "Pod",
+                    "name": name,
+                    "namespace": "team-a",
+                    "creationTime": create_ts,
+                    "localQueueName": "lq-main",
+                    "object": {
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "metadata": {
+                            "name": name,
+                            "namespace": "team-a",
+                            "labels": {
+                                "kueue.x-k8s.io/queue-name": "lq-main",
+                                "kueue.x-k8s.io/pod-group-name": pg_name,
+                            },
+                            "annotations": {
+                                "kueue.x-k8s.io/pod-group-total-count": str(total_count),
+                                "kueue-optimizer.gke.io/pod-execution-time-seconds": "30",
+                            },
+                        },
+                        "spec": {
+                            "containers": [
+                                {
+                                    "name": "c",
+                                    "resources": {
+                                        "requests": {"cpu": "2", "memory": "8Gi", "google.com/tpu": "1"}
+                                    },
+                                }
+                            ]
+                        },
+                    },
+                },
+            }
+
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-pr27-parity-") as tmp:
+            # 1. Multi-pod PodGroup straddling a 1-second creationTimestamp boundary must NOT split,
+            #    while genuine recreation of a full group or duplicate member DOES create a new incarnation.
+            sc_pg = Path(tmp) / "pg_1s_boundary"
+            sc_pg.mkdir()
+            self._write_jsonl(sc_pg / "infra.json", self._base_tpu_infra(t0, node_count=4))
+            self._write_jsonl(
+                sc_pg / "workflows.json",
+                [
+                    # Pre-t0 Admitted 4-pod PodGroup straddling t0-10s and t0-9s (no Pod events -> Tier-4 synthesis)
+                    _pg_pod_ev("t0pg-0", "pg-t0", state="Admitted", ev_ts=t0, create_ts=t0_m10, total_count=4),
+                    _pg_pod_ev("t0pg-1", "pg-t0", state="Admitted", ev_ts=t0, create_ts=t0_m10, total_count=4),
+                    _pg_pod_ev("t0pg-2", "pg-t0", state="Admitted", ev_ts=t0, create_ts=t0_m9, total_count=4),
+                    _pg_pod_ev("t0pg-3", "pg-t0", state="Admitted", ev_ts=t0, create_ts=t0_m9, total_count=4),
+                    # NotAdmitted 4-pod PodGroup straddling t0 and t0+1s
+                    _pg_pod_ev("napg-0", "pg-na", state="NotAdmitted", ev_ts=t0, create_ts=t0, total_count=4),
+                    _pg_pod_ev("napg-1", "pg-na", state="NotAdmitted", ev_ts=t0, create_ts=t0, total_count=4),
+                    _pg_pod_ev("napg-2", "pg-na", state="NotAdmitted", ev_ts=t0_p1, create_ts=t0_p1, total_count=4),
+                    _pg_pod_ev("napg-3", "pg-na", state="NotAdmitted", ev_ts=t0_p1, create_ts=t0_p1, total_count=4),
+                    # Genuine reincarnation of pg-na after all 4 members were seen (at t0+20s)
+                    _pg_pod_ev("napg-r-0", "pg-na", state="NotAdmitted", ev_ts=t0_p20, create_ts=t0_p20, total_count=2),
+                    _pg_pod_ev("napg-r-1", "pg-na", state="NotAdmitted", ev_ts=t0_p20, create_ts=t0_p20, total_count=2),
+                ],
+            )
+            self._write_jsonl(sc_pg / "execution-time.json", [])
+            a_pg = generate_scenario_readme.analyze_scenario(sc_pg)
+            b_pg = testrunner.load_scenario_bundle(sc_pg, skip_initial_offset=False)
+            self.assertEqual(len(a_pg.admitted_at_start_wfs), 1)
+            self.assertEqual(a_pg.total_initial_pods, 4)
+            loader_t0_pods = sum(len(w.pods) for w in b_pg.initial_workloads) + len(b_pg.initial_pods)
+            self.assertEqual(a_pg.total_initial_pods, loader_t0_pods)
+            self.assertEqual(len(a_pg.unadmitted_wfs), 2)
+            self.assertEqual([w.total_pods for w in a_pg.unadmitted_wfs], [4, 2])
+
+            # 2. Unmanaged kube-system workflows (both Admitted at t0 and NotAdmitted) must be filtered uniformly.
+            sc_sys = Path(tmp) / "unmanaged_kube_system"
+            sc_sys.mkdir()
+            self._write_jsonl(sc_sys / "infra.json", self._base_tpu_infra(t0, node_count=2))
+            self._write_jsonl(
+                sc_sys / "workflows.json",
+                [
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "workloadState": "Admitted",
+                        "payload": {
+                            "objectKind": "Deployment",
+                            "name": "coredns",
+                            "namespace": "kube-system",
+                            "creationTime": t0_m10,
+                            "localQueueName": "",
+                            "object": {
+                                "apiVersion": "apps/v1",
+                                "kind": "Deployment",
+                                "metadata": {"name": "coredns", "namespace": "kube-system"},
+                                "spec": {
+                                    "replicas": 2,
+                                    "template": {"spec": {"containers": [{"name": "c", "resources": {"requests": {"cpu": "1"}}}]}},
+                                },
+                            },
+                        },
+                    },
+                    {
+                        "timestamp": t0_p10,
+                        "eventType": "New",
+                        "workloadState": "NotAdmitted",
+                        "payload": {
+                            "objectKind": "Job",
+                            "name": "sys-unmanaged-job",
+                            "namespace": "kube-system",
+                            "creationTime": t0_p10,
+                            "localQueueName": "",
+                            "object": {
+                                "apiVersion": "batch/v1",
+                                "kind": "Job",
+                                "metadata": {"name": "sys-unmanaged-job", "namespace": "kube-system"},
+                                "spec": {
+                                    "parallelism": 1,
+                                    "template": {"spec": {"containers": [{"name": "c", "resources": {"requests": {"cpu": "1"}}}]}},
+                                },
+                            },
+                        },
+                    },
+                ],
+            )
+            self._write_jsonl(sc_sys / "execution-time.json", [])
+            a_sys = generate_scenario_readme.analyze_scenario(sc_sys)
+            b_sys = testrunner.load_scenario_bundle(sc_sys, skip_initial_offset=False)
+            self.assertEqual(len(a_sys.admitted_at_start_wfs), 0)
+            self.assertEqual(len(a_sys.unadmitted_wfs), 0)
+            self.assertEqual(len(b_sys.initial_workloads), 0)
+            self.assertEqual(len(b_sys.scheduled_workflows), 0)
+
+            # 3. Active pre-t0 interrupted-only workload whose admitted_epoch + duration <= t0 must still
+            #    synthesize Tier-4 infinite-duration initial pods (matching loader.py).
+            sc_int = Path(tmp) / "pre_t0_interrupted_tier4"
+            sc_int.mkdir()
+            self._write_jsonl(sc_int / "infra.json", self._base_tpu_infra(t0, node_count=2))
+            self._write_jsonl(
+                sc_int / "workflows.json",
+                [
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "workloadState": "Admitted",
+                        "payload": {
+                            "objectKind": "Job",
+                            "name": "pre-t0-int-job",
+                            "namespace": "team-a",
+                            "creationTime": t0_m110,
+                            "localQueueName": "lq-main",
+                            "object": {
+                                "apiVersion": "batch/v1",
+                                "kind": "Job",
+                                "metadata": {
+                                    "name": "pre-t0-int-job",
+                                    "namespace": "team-a",
+                                    "labels": {"kueue.x-k8s.io/queue-name": "lq-main"},
+                                },
+                                "spec": {
+                                    "parallelism": 2,
+                                    "template": {
+                                        "spec": {
+                                            "containers": [
+                                                {
+                                                    "name": "c",
+                                                    "resources": {
+                                                        "requests": {"cpu": "2", "memory": "8Gi", "google.com/tpu": "1"}
+                                                    },
+                                                }
+                                            ]
+                                        }
+                                    },
+                                },
+                            },
+                        },
+                    }
+                ],
+            )
+            self._write_jsonl(
+                sc_int / "execution-time.json",
+                [
+                    {
+                        "timestamp": t0_m110,
+                        "eventType": "Admitted",
+                        "payload": {
+                            "workloadName": "job-pre-t0-int-job",
+                            "namespace": "team-a",
+                            "ownerKind": "Job",
+                            "ownerName": "pre-t0-int-job",
+                            "localQueueName": "lq-main",
+                            "admittedTime": t0_m110,
+                        },
+                    },
+                    {
+                        "timestamp": t0_p10,
+                        "eventType": "PartialExecution",
+                        "payload": {
+                            "workloadName": "job-pre-t0-int-job",
+                            "namespace": "team-a",
+                            "ownerKind": "Job",
+                            "ownerName": "pre-t0-int-job",
+                            "localQueueName": "lq-main",
+                            "admittedTime": t0_m110,
+                            "interruptionReason": "Preempted",
+                            "executionDurationSeconds": 25.0,
+                        },
+                    },
+                ],
+            )
+            a_int = generate_scenario_readme.analyze_scenario(sc_int)
+            b_int = testrunner.load_scenario_bundle(sc_int, skip_initial_offset=False)
+            loader_int_pods = sum(len(w.pods) for w in b_int.initial_workloads) + len(b_int.initial_pods)
+            self.assertEqual(loader_int_pods, 2)
+            self.assertEqual(a_int.total_initial_pods, 2)
+            self.assertEqual(a_int.init_pod_infinite_count, 2)
+
+            # 4. Non-Node infra: in-window Deleted removes entry; post-t0 Update does NOT overwrite t0 CQ quota;
+            #    newly-created post-t0 CQ is still retained for lookup.
+            sc_inf = Path(tmp) / "non_node_infra_t0_parity"
+            sc_inf.mkdir()
+            base_inf = self._base_tpu_infra(t0, node_count=2)
+            base_inf.extend(
+                [
+                    # Ephemeral CQ created and deleted within the initial t0 window -> must be removed.
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "payload": {"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": {"name": "cq-ephemeral"}},
+                    },
+                    {
+                        "timestamp": t0_p1,
+                        "eventType": "Deleted",
+                        "payload": {"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": {"name": "cq-ephemeral"}},
+                    },
+                    # Post-t0 Update scaling cq-main nominal quota down to 0 at t0+5m -> must NOT overwrite t0 quota!
+                    {
+                        "timestamp": t0_p300,
+                        "eventType": "Update",
+                        "payload": {
+                            "apiVersion": "kueue.x-k8s.io/v1beta2",
+                            "kind": "ClusterQueue",
+                            "metadata": {"name": "cq-main"},
+                            "spec": {
+                                "resourceGroups": [
+                                    {
+                                        "coveredResources": ["cpu", "memory", "google.com/tpu"],
+                                        "flavors": [
+                                            {
+                                                "name": "tpu-flv",
+                                                "resources": [
+                                                    {"name": "cpu", "nominalQuota": "0"},
+                                                    {"name": "memory", "nominalQuota": "0"},
+                                                    {"name": "google.com/tpu", "nominalQuota": "0"},
+                                                ],
+                                            }
+                                        ],
+                                    }
+                                ]
+                            },
+                        },
+                    },
+                    # Newly-created post-t0 CQ -> retained for Section 5.3/7.2 lookup.
+                    {
+                        "timestamp": t0_p300,
+                        "eventType": "New",
+                        "payload": {"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": {"name": "cq-post-t0"}},
+                    },
+                ]
+            )
+            self._write_jsonl(sc_inf / "infra.json", base_inf)
+            self._write_jsonl(sc_inf / "workflows.json", [])
+            self._write_jsonl(sc_inf / "execution-time.json", [])
+            a_inf = generate_scenario_readme.analyze_scenario(sc_inf)
+            self.assertNotIn("cq-ephemeral", a_inf.cqs_by_name)
+            self.assertIn("cq-post-t0", a_inf.cqs_by_name)
+            t0_cq_resources = a_inf.cqs_by_name["cq-main"]["spec"]["resourceGroups"][0]["flavors"][0]["resources"]
+            tpu_quota = next(r["nominalQuota"] for r in t0_cq_resources if r["name"] == "google.com/tpu")
+            self.assertNotEqual(str(tpu_quota), "0")
 
 
 if __name__ == "__main__":
