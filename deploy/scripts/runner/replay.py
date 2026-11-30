@@ -1346,7 +1346,10 @@ def release_t0_completion_hold(mgr: ChamberManager) -> int:
     held: list[tuple[str, str]] = list(getattr(mgr, "_t0_completion_held_pods", None) or [])
     if not held:
         return 0
-    body = json.dumps({"metadata": {"annotations": {T0_COMPLETION_HOLD_ANNOTATION: None}}}).encode("utf-8")
+    clear_anns: dict[str, None] = {T0_COMPLETION_HOLD_ANNOTATION: None}
+    if getattr(mgr, "_t0_hold_pod_completion_held", False):
+        clear_anns[FINITE_T0_HOLD_ANNOTATION] = None
+    body = json.dumps({"metadata": {"annotations": clear_anns}}).encode("utf-8")
     remaining = set(held)
     released_count = 0
 
@@ -1401,6 +1404,8 @@ def release_t0_completion_hold(mgr: ChamberManager) -> int:
                     raise first_exc
     finally:
         mgr._t0_completion_held_pods = [k for k in held if k in remaining]
+        if not mgr._t0_completion_held_pods:
+            mgr._t0_hold_pod_completion_held = False
     return released_count
 
 
@@ -1565,7 +1570,7 @@ def _bootstrap_initial_deployments(
         mgr.apply_manifests_parallel(paused_to_restore, max_workers=16)
 
 
-FINITE_T0_HOLD_EXEC_SECONDS = "86400"
+FINITE_T0_HOLD_ANNOTATION = "kueue-optimizer.gke.io/hold-pod-completion"
 
 
 def _compensate_finite_t0_pods_for_bootstrap_lag(
@@ -1574,78 +1579,104 @@ def _compensate_finite_t0_pods_for_bootstrap_lag(
     bootstrap_lag_sec: float,
     *,
     held: bool = False,
+    retry_attempts: int = 3,
+    retry_delay_sec: float = 0.2,
 ) -> int:
-    """Release held finite t0 pods (or reset active non-held finite t0 pods) to exact remaining duration at t0."""
+    """Release held finite t0 pods (or reset active non-held finite t0 pods) to exact remaining duration at t0.
+
+    When `held=True`, pods were created with `FINITE_T0_HOLD_ANNOTATION: "true"` while keeping their
+    real `pod-execution-time-seconds` intact. Release deletes the hold annotation (retrying transient
+    PATCH failures and raising RuntimeError if any held pod still fails to release, preventing a
+    permanent hang).
+    """
     if not finite_pods:
         return 0
     if not held and bootstrap_lag_sec < 0.05:
         return 0
 
     expired_risk = sum(1 for p in finite_pods if p.remaining_duration_sec <= bootstrap_lag_sec)
+    eff_attempts = max(1, int(retry_attempts)) if held else 1
 
-    def _patch_one(pod_spec: InitialPodSpec) -> str:
+    def _patch_one(pod_spec: InitialPodSpec) -> tuple[str, str, tuple[str, str] | None]:
         pod_name = str((pod_spec.manifest.get("metadata") or {}).get("name") or pod_spec.name)
         if not pod_name:
-            return "skipped"
+            return "skipped", "", None
+        pod_key = (pod_spec.namespace, pod_name)
+        pod_ref = f"{pod_spec.namespace}/{pod_name}"
         pod_path = f"/api/v1/namespaces/{pod_spec.namespace}/pods/{pod_name}"
         if not held:
             st_get, raw_get = mgr.api_request("GET", pod_path)
             if st_get == 404:
-                return "expired"
+                return "expired", pod_ref, pod_key
             if not (200 <= st_get < 300):
-                return "failed"
+                return "failed", f"{pod_ref} (GET HTTP {st_get})", pod_key
             try:
                 pod_obj = json.loads(raw_get.decode("utf-8")) if raw_get else {}
             except (json.JSONDecodeError, UnicodeDecodeError):
-                return "failed"
+                return "failed", f"{pod_ref} (invalid GET JSON)", pod_key
             phase = str(((pod_obj.get("status") or {}).get("phase")) or "") if isinstance(pod_obj, dict) else ""
             if phase in ("Succeeded", "Failed"):
-                return "expired"
+                return "expired", pod_ref, pod_key
             if phase != "Running":
-                return "skipped"
+                return "skipped", pod_ref, pod_key
 
-        # KWOK v0.8.0 resets its `pod-complete` timer from clock.Now() whenever an annotation patch
-        # bumps ResourceVersion, and metrics/saturation.py reads `pod-execution-time-seconds` as cfg_dur.
-        # Always patch the exact remaining_duration_sec (never remaining + bootstrap_lag_sec).
+        # KWOK v0.8.0 starts/resets its `pod-complete` timer from clock.Now() when the hold annotation
+        # is removed or ResourceVersion bumps, and metrics/saturation.py reads `pod-execution-time-seconds`
+        # as cfg_dur. Keep exact remaining_duration_sec (never remaining + bootstrap_lag_sec).
         exec_str = format_pod_execution_seconds(
             max(0.05, float(pod_spec.remaining_duration_sec)),
             min_seconds=0.05,
         )
-        patch_doc = {
-            "metadata": {
-                "annotations": {
-                    "kueue-optimizer.gke.io/pod-execution-time-seconds": exec_str,
-                    "kueue-optimizer.gke.io/bootstrap-lag-compensation-sec": f"{bootstrap_lag_sec:.3f}",
-                }
-            }
+        patch_anns: dict[str, str | None] = {
+            "kueue-optimizer.gke.io/pod-execution-time-seconds": exec_str,
+            "kueue-optimizer.gke.io/bootstrap-lag-compensation-sec": f"{bootstrap_lag_sec:.3f}",
         }
-        st_code, raw_resp = mgr.api_request(
-            "PATCH",
-            pod_path,
-            body=json.dumps(patch_doc).encode("utf-8"),
-            headers={"Content-Type": "application/merge-patch+json"},
-        )
-        if st_code == 404:
-            return "expired"
-        if 200 <= st_code < 300:
-            if raw_resp:
-                try:
-                    patched_obj = json.loads(raw_resp.decode("utf-8"))
-                    if isinstance(patched_obj, dict):
-                        patched_phase = str(((patched_obj.get("status") or {}).get("phase")) or "")
-                        if patched_phase in ("Succeeded", "Failed"):
-                            return "expired"
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    pass
-            return "patched"
-        return "failed"
+        if held:
+            patch_anns[FINITE_T0_HOLD_ANNOTATION] = None
+            patch_anns[T0_COMPLETION_HOLD_ANNOTATION] = None
+        patch_bytes = json.dumps({"metadata": {"annotations": patch_anns}}).encode("utf-8")
+
+        last_status = 0
+        for attempt in range(eff_attempts):
+            st_code, raw_resp = mgr.api_request(
+                "PATCH",
+                pod_path,
+                body=patch_bytes,
+                headers={"Content-Type": "application/merge-patch+json"},
+            )
+            last_status = st_code
+            if st_code == 404:
+                return "expired", pod_ref, pod_key
+            if 200 <= st_code < 300:
+                if raw_resp:
+                    try:
+                        patched_obj = json.loads(raw_resp.decode("utf-8"))
+                        if isinstance(patched_obj, dict):
+                            patched_phase = str(((patched_obj.get("status") or {}).get("phase")) or "")
+                            if patched_phase in ("Succeeded", "Failed"):
+                                return "expired", pod_ref, pod_key
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        pass
+                return "patched", pod_ref, pod_key
+            if attempt + 1 < eff_attempts and retry_delay_sec > 0.0:
+                time.sleep(retry_delay_sec * (attempt + 1))
+        return "failed", f"{pod_ref} (PATCH HTTP {last_status})", pod_key
 
     with ThreadPoolExecutor(max_workers=min(16, max(1, len(finite_pods)))) as pool:
         outcomes = list(pool.map(_patch_one, finite_pods))
 
-    patched = sum(1 for r in outcomes if r == "patched")
-    expired = sum(1 for r in outcomes if r == "expired")
-    failed = sum(1 for r in outcomes if r == "failed")
+    if held:
+        released_keys = {k for r, _, k in outcomes if k is not None and r in ("patched", "expired")}
+        prev_held: list[tuple[str, str]] = list(getattr(mgr, "_t0_completion_held_pods", None) or [])
+        if prev_held:
+            mgr._t0_completion_held_pods = [k for k in prev_held if k not in released_keys]
+            if not mgr._t0_completion_held_pods:
+                mgr._t0_hold_pod_completion_held = False
+
+    patched = sum(1 for r, _, _ in outcomes if r == "patched")
+    expired = sum(1 for r, _, _ in outcomes if r == "expired")
+    failed_details = [detail for r, detail, _ in outcomes if r == "failed"]
+    failed = len(failed_details)
 
     if expired > 0:
         print(
@@ -1660,6 +1691,13 @@ def _compensate_finite_t0_pods_for_bootstrap_lag(
             flush=True,
         )
     if failed > 0:
+        if held:
+            preview = ", ".join(failed_details[:5])
+            more = ", ..." if len(failed_details) > 5 else ""
+            raise RuntimeError(
+                f"Failed to release {failed}/{len(finite_pods)} held finite t0 pod(s) before replay start "
+                f"({preview}{more}); refusing to continue with completion held."
+            )
         print(
             f"WARN: Failed to update {failed}/{len(finite_pods)} finite t0 pod(s) before replay started.",
             flush=True,
@@ -1692,9 +1730,11 @@ def apply_scenario_queues_and_wait(
 ) -> float | None:
     """Apply prerequisites, optionally bootstrap t0 PodGroup/Deployment Workloads & Pods, then activate ClusterQueues/LocalQueues.
 
-    When `hold_finite_t0_pods` is True, finite t0 bootstrap Pods are applied as shallow copies with a temporary
-    `"86400"` `pod-execution-time-seconds` hold (without mutating `pod_spec.manifest` or setting `long-running-pod`)
-    so they cannot expire during queue/Deployment/scraper bootstrap before `run_scenario_replay` releases them.
+    When `hold_finite_t0_pods` is True, finite t0 bootstrap Pods are applied as shallow copies with
+    `kueue-optimizer.gke.io/hold-pod-completion: "true"` (leaving `pod-execution-time-seconds` at the
+    real remaining duration without mutating `pod_spec.manifest` or setting `long-running-pod`) so they
+    cannot expire during queue/Deployment/scraper bootstrap and never poison scraped `t0` snapshots before
+    `run_scenario_replay` deletes the hold annotation.
     Returns the monotonic timestamp when finite t0 bootstrap pods reached Running (or None if there are no finite t0 pods).
     """
     cq_names = {d["metadata"]["name"] for d in prereq_and_queue_docs if d.get("kind") == "ClusterQueue"}
@@ -1736,6 +1776,7 @@ def apply_scenario_queues_and_wait(
 
     # Always reset held-pod tracking before applying t0 pods so reused chambers never carry stale keys.
     mgr._t0_completion_held_pods = []
+    mgr._t0_hold_pod_completion_held = False
     t0_pods_started_mono: float | None = None
     all_bootstrap_pods: list[InitialPodSpec] = [
         p for w in (initial_workloads or []) for p in w.pods
@@ -1763,7 +1804,8 @@ def apply_scenario_queues_and_wait(
             for p, doc in zip(all_bootstrap_pods, bootstrap_manifests):
                 if not p.is_infinite:
                     held_anns = doc.setdefault("metadata", {}).setdefault("annotations", {})
-                    held_anns["kueue-optimizer.gke.io/pod-execution-time-seconds"] = FINITE_T0_HOLD_EXEC_SECONDS
+                    held_anns[FINITE_T0_HOLD_ANNOTATION] = "true"
+            mgr._t0_hold_pod_completion_held = bool(held_pod_keys)
         mgr._t0_completion_held_pods = held_pod_keys
         mgr.apply_manifests_parallel(bootstrap_manifests, max_workers=16)
         mgr.wait_for_pods_running(
@@ -3100,16 +3142,18 @@ def run_scenario_replay(
                 due_batch = []
 
             if due_batch:
-                # Partition due creates by adjacent target proximity (<= 1ms). Apply 1s RFC3339 FIFO
-                # tier spacing strictly to the leading simultaneous-target cluster (or a previously
-                # deferred tier draining out of fifo_deferred_seqs), so dense post-t0 arrivals neither
-                # cancel an active t0 drain nor stall non-colliding earlier prefixes.
+                # Partition due creates into same-target clusters anchored on each cluster's head
+                # (<= 1us tolerance, matching the 6-decimal sort key, avoiding single-linkage chaining
+                # on dense high---speedup traces). Apply 1s RFC3339 FIFO tier spacing strictly to the
+                # leading simultaneous-target cluster (or a previously deferred tier draining out of
+                # fifo_deferred_seqs), so dense post-t0 arrivals neither cancel an active t0 drain nor
+                # stall non-colliding earlier prefixes.
                 due_batch.sort(key=lambda x: (round(x.target_wall_offset_sec, 6), x.creation_epoch, x.seq))
                 target_clusters: list[list[ScheduledWorkflowItem]] = []
                 for x in due_batch:
                     if (
                         not target_clusters
-                        or abs(x.target_wall_offset_sec - target_clusters[-1][-1].target_wall_offset_sec) > 1e-3
+                        or abs(x.target_wall_offset_sec - target_clusters[-1][0].target_wall_offset_sec) > 1e-6
                     ):
                         target_clusters.append([x])
                     else:
@@ -3264,8 +3308,8 @@ def run_scenario_replay(
                     baseline=baseline_health,
                     stop_check=lambda: stop_requested,
                 )
-                while next_health_mono <= now_mono:
-                    next_health_mono += eff_health_interval
+                after_health_mono = time.monotonic()
+                next_health_mono = after_health_mono + eff_health_interval
                 if not ok_mid and not stop_requested:
                     health_issues = tuple(mid_issues)
                     stop_reason = "control_plane_unhealthy"

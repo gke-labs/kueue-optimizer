@@ -103,6 +103,8 @@ MULTIKUEUE_CONTROLLER_NAME = "kueue.x-k8s.io/multikueue"
 LEAKED_RUNTIME_ANNOTATIONS: frozenset[str] = frozenset(
     {
         "kueue-optimizer.gke.io/t0-completion-hold",
+        "kueue-optimizer.gke.io/hold-pod-completion",
+        "kueue-optimizer.gke.io/bootstrap-lag-compensation-sec",
         "kueue-optimizer.gke.io/t0-bootstrap-hold",
         "kueue-optimizer.gke.io/t0-released",
         "kueue-optimizer.gke.io/original-name",
@@ -709,8 +711,24 @@ def _translate_unsupported_workflow_to_jobset(
     }
     if preserve_multikueue and spec.get("managedBy"):
         js_spec["managedBy"] = spec["managedBy"]
-    if kind == "RayJob" and "activeDeadlineSeconds" in spec and spec.get("activeDeadlineSeconds") is not None:
-        js_spec["activeDeadlineSeconds"] = spec["activeDeadlineSeconds"]
+    if kind == "RayJob" and "activeDeadlineSeconds" in spec:
+        ray_dl = spec.get("activeDeadlineSeconds")
+        if (
+            ray_dl is not None
+            and not isinstance(ray_dl, bool)
+            and isinstance(ray_dl, (int, float))
+            and math.isfinite(float(ray_dl))
+            and float(ray_dl).is_integer()
+        ):
+            ray_dl_int = int(ray_dl)
+            if ray_dl_int > 0:
+                js_spec["activeDeadlineSeconds"] = ray_dl_int
+            elif ray_dl_int == 0:
+                # JobSet.spec.activeDeadlineSeconds has CRD schema minimum: 1, while batch/v1 Job
+                # allows 0 (immediate expiry). Apply 0 on each inner replicatedJob Job template spec.
+                for rj in replicated_jobs:
+                    rj_job_spec = (rj.setdefault("template", {})).setdefault("spec", {})
+                    rj_job_spec.setdefault("activeDeadlineSeconds", 0)
     js_doc: dict[str, Any] = {
         "apiVersion": "jobset.x-k8s.io/v1alpha2",
         "kind": "JobSet",
@@ -982,6 +1000,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
     if kind == "JobSet":
         spec["suspend"] = True
         spec.pop("ttlSecondsAfterFinished", None)
+        max_js_raw_dur = raw_duration_sec
         max_js_comp_dur = compressed_duration_sec
         for rj in spec.get("replicatedJobs") or []:
             replicas = max(1, int(rj.get("replicas") or 1))
@@ -991,20 +1010,26 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             completions = max(parallelism, int(job_tpl_spec.get("completions") or parallelism))
             rj_waves = math.ceil(completions / parallelism)
             rj_exec_str = exec_str
+            rj_raw_dur = raw_duration_sec
             rj_comp_dur = compressed_duration_sec
             rj_pod_raw_dur = raw_duration_sec
             rj_pod_comp_dur = compressed_duration_sec
-            if scale_by_waves and rj_waves > 1:
-                per_wave_comp = max(min_pod_duration_sec, compressed_duration_sec / rj_waves)
-                rj_exec_str = format_pod_execution_seconds(per_wave_comp, min_seconds=min_pod_duration_sec)
-                rj_comp_dur = max(compressed_duration_sec, per_wave_comp * rj_waves)
-                rj_pod_raw_dur = raw_duration_sec / rj_waves
-                rj_pod_comp_dur = per_wave_comp
+            if rj_waves > 1:
+                if scale_by_waves:
+                    per_wave_comp = max(min_pod_duration_sec, compressed_duration_sec / rj_waves)
+                    rj_exec_str = format_pod_execution_seconds(per_wave_comp, min_seconds=min_pod_duration_sec)
+                    rj_comp_dur = max(compressed_duration_sec, per_wave_comp * rj_waves)
+                    rj_pod_raw_dur = raw_duration_sec / rj_waves
+                    rj_pod_comp_dur = per_wave_comp
+                else:
+                    rj_raw_dur = raw_duration_sec * rj_waves
+                    rj_comp_dur = compressed_duration_sec * rj_waves
+            max_js_raw_dur = max(max_js_raw_dur, rj_raw_dur)
             max_js_comp_dur = max(max_js_comp_dur, rj_comp_dur)
             _scale_active_deadline_seconds(
                 job_tpl_spec,
                 eff_speedup,
-                raw_duration_sec=raw_duration_sec,
+                raw_duration_sec=rj_raw_dur,
                 compressed_duration_sec=rj_comp_dur,
             )
             total_pods += replicas * parallelism
@@ -1017,7 +1042,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         _scale_active_deadline_seconds(
             spec,
             eff_speedup,
-            raw_duration_sec=raw_duration_sec,
+            raw_duration_sec=max_js_raw_dur,
             compressed_duration_sec=max_js_comp_dur,
         )
 
@@ -1031,21 +1056,26 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         completions = max(parallelism, int(spec.get("completions") or parallelism))
         waves = math.ceil(completions / parallelism)
         job_exec_str = exec_str
+        job_raw_dur = raw_duration_sec
         job_comp_dur = compressed_duration_sec
         pod_raw_dur = raw_duration_sec
         pod_comp_dur = compressed_duration_sec
-        if scale_by_waves and waves > 1:
-            per_wave_comp = max(min_pod_duration_sec, compressed_duration_sec / waves)
-            job_exec_str = format_pod_execution_seconds(per_wave_comp, min_seconds=min_pod_duration_sec)
-            ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = job_exec_str
-            ann["kueue-optimizer.gke.io/pod-waves"] = str(waves)
-            job_comp_dur = max(compressed_duration_sec, per_wave_comp * waves)
-            pod_raw_dur = raw_duration_sec / waves
-            pod_comp_dur = per_wave_comp
+        if waves > 1:
+            if scale_by_waves:
+                per_wave_comp = max(min_pod_duration_sec, compressed_duration_sec / waves)
+                job_exec_str = format_pod_execution_seconds(per_wave_comp, min_seconds=min_pod_duration_sec)
+                ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = job_exec_str
+                ann["kueue-optimizer.gke.io/pod-waves"] = str(waves)
+                job_comp_dur = max(compressed_duration_sec, per_wave_comp * waves)
+                pod_raw_dur = raw_duration_sec / waves
+                pod_comp_dur = per_wave_comp
+            else:
+                job_raw_dur = raw_duration_sec * waves
+                job_comp_dur = compressed_duration_sec * waves
         _scale_active_deadline_seconds(
             spec,
             eff_speedup,
-            raw_duration_sec=raw_duration_sec,
+            raw_duration_sec=job_raw_dur,
             compressed_duration_sec=job_comp_dur,
         )
         total_pods += parallelism

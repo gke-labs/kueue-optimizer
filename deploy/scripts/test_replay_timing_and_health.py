@@ -497,6 +497,100 @@ class ManifestTTLAndDeadlineTests(unittest.TestCase):
         self.assertNotIn("ttlSecondsAfterFinished", untranslated["spec"])
         self.assertEqual(untranslated["spec"]["activeDeadlineSeconds"], 4)
 
+        # RayJob with activeDeadlineSeconds=0 must NOT copy 0 onto JobSet.spec (CRD minimum: 1);
+        # instead apply 0 on each inner batch/v1 Job template spec where 0 is schema-valid.
+        zero_ray = copy.deepcopy(raw_ray)
+        zero_ray["spec"]["activeDeadlineSeconds"] = 0
+        zero_translated, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            zero_ray,
+            exec_str="2",
+            raw_duration_sec=30.0,
+            compressed_duration_sec=2.0,
+            speedup=10.0,
+            translate_unsupported_crds=True,
+        )
+        self.assertEqual(zero_translated["kind"], "JobSet")
+        self.assertNotIn("activeDeadlineSeconds", zero_translated["spec"])
+        for rj in zero_translated["spec"]["replicatedJobs"]:
+            self.assertEqual(rj["template"]["spec"]["activeDeadlineSeconds"], 0)
+
+    def test_multi_wave_deadline_scaling_when_scale_by_waves_is_false(self) -> None:
+        """With scale_by_waves=False, raw/compressed durations are per-wave, so Job/JobSet deadlines use waves * dur."""
+        # Case 1: Job waves=3, per-wave 10s (total 30s), compressed 1.0s (total 3.0s) under 100x speedup
+        job_cases = [
+            ("healthy_45s_gets_3wave_floor_4", 45, 4),
+            ("failing_15s_below_30s_no_healthy_floor", 15, 1),
+        ]
+        for label, raw_dl, exp_dl in job_cases:
+            with self.subTest(job_case=label):
+                raw_job = {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {"name": "j-waves", "namespace": "ai-lab"},
+                    "spec": {
+                        "activeDeadlineSeconds": raw_dl,
+                        "parallelism": 2,
+                        "completions": 6,  # 3 waves
+                        "template": {
+                            "spec": {
+                                "activeDeadlineSeconds": 15,  # > per-wave 10s -> pod healthy floor ceil(1.0)+1 = 2
+                                "containers": [{"name": "c", "image": "pause:3.10"}],
+                            }
+                        },
+                    },
+                }
+                doc, _ = _inject_pod_execution_time_and_sanitize_workflow(
+                    raw_job,
+                    exec_str="1",
+                    raw_duration_sec=10.0,
+                    compressed_duration_sec=1.0,
+                    speedup=100.0,
+                    scale_by_waves=False,
+                )
+                self.assertEqual(doc["spec"]["activeDeadlineSeconds"], exp_dl)
+                self.assertEqual(doc["spec"]["template"]["spec"]["activeDeadlineSeconds"], 2)
+
+        # Case 2: JobSet with a 3-wave replicatedJob (scale_by_waves=False)
+        raw_js = {
+            "apiVersion": "jobset.x-k8s.io/v1alpha2",
+            "kind": "JobSet",
+            "metadata": {"name": "js-waves", "namespace": "ai-lab"},
+            "spec": {
+                "activeDeadlineSeconds": 45,  # > 30s total -> floor ceil(3.0)+1 = 4
+                "replicatedJobs": [
+                    {
+                        "name": "worker",
+                        "replicas": 1,
+                        "template": {
+                            "spec": {
+                                "activeDeadlineSeconds": 15,  # <= 30s total -> failing, stays 1
+                                "parallelism": 2,
+                                "completions": 6,  # 3 waves
+                                "template": {
+                                    "spec": {
+                                        "activeDeadlineSeconds": 15,  # > 10s per-wave -> floor 2
+                                        "containers": [{"name": "c", "image": "pause:3.10"}],
+                                    }
+                                },
+                            }
+                        },
+                    }
+                ],
+            },
+        }
+        js_doc, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            raw_js,
+            exec_str="1",
+            raw_duration_sec=10.0,
+            compressed_duration_sec=1.0,
+            speedup=100.0,
+            scale_by_waves=False,
+        )
+        self.assertEqual(js_doc["spec"]["activeDeadlineSeconds"], 4)
+        rj_spec = js_doc["spec"]["replicatedJobs"][0]["template"]["spec"]
+        self.assertEqual(rj_spec["activeDeadlineSeconds"], 1)
+        self.assertEqual(rj_spec["template"]["spec"]["activeDeadlineSeconds"], 2)
+
     def test_scale_active_deadline_guards_invalid_values_and_preserves_tight_deadlines(self) -> None:
         invalid_cases = [
             ("bool_true", True),
@@ -904,6 +998,63 @@ class FifoTierSpacingTests(unittest.TestCase):
         # Both post items run together without extra 1s FIFO spacing once t0-001 was cancelled.
         self.assertEqual(created[1][1], created[2][1])
 
+    def test_dense_1ms_high_speedup_arrivals_do_not_chain_into_fifo_stalls(self) -> None:
+        """1s raw arrivals at 1000x speedup (0.001s apart) must not single-linkage-chain into cascading 1s stalls."""
+        base = _load_bundle(speedup=1000.0)
+        tmpl = base.scheduled_workflows[0]
+        # 12 distinct arrivals at 0.000, 0.001, ..., 0.011s with distinct creation_epoch values.
+        items = _synth_items(tmpl, count=12, wall_gap=0.001, creation_gap=1.0, prefix="dense")
+        bundle = dataclasses.replace(
+            base,
+            scheduled_workflows=items,
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+
+        # Start past 0.015s so all 12 items coalesce into a single due_batch on the first iteration.
+        fake_now = [1000.0]
+        created: list[tuple[str, float, int]] = []
+
+        def fake_apply(docs, max_workers=24):
+            for d in docs:
+                created.append((d["metadata"]["name"], fake_now[0], int(fake_now[0])))
+
+        def fake_poll(*_a, **_kw):
+            if fake_now[0] < 1000.02:
+                fake_now[0] = 1000.02
+            return ClusterStatusSnapshot(workloads_query_ok=True)
+
+        mgr = _FakeMgr()
+        with (
+            mock.patch.object(mgr, "apply_manifests_parallel", side_effect=fake_apply),
+            mock.patch.object(replay, "query_cluster_status", side_effect=fake_poll),
+            mock.patch("runner.replay.time.monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch("runner.replay.time.time", side_effect=lambda: fake_now[0]),
+            mock.patch(
+                "runner.replay.time.sleep",
+                side_effect=lambda s: fake_now.__setitem__(0, fake_now[0] + max(0.0, float(s))),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res = run_scenario_replay(
+                mgr=mgr,
+                bundle=bundle,
+                speedup=1000.0,
+                max_run_seconds=30.0,
+                status_interval_sec=5.0,
+                wait_for_completion=False,
+            )
+
+        self.assertEqual(res.stop_reason, "completed")
+        self.assertEqual([c[0] for c in created], [it.name for it in items])
+        # Zero cascading 1s FIFO stalls: all 12 items submit within the initial second (< 0.1s elapsed).
+        self.assertEqual(created[0][2], created[-1][2])
+        self.assertLess(created[-1][1] - 1000.0, 0.1)
+
 
 class BootstrapSetupLagCompensationTests(unittest.TestCase):
     """R8: measure finite t0 bootstrap setup lag and compensate finite t0 pods before replay starts."""
@@ -1029,10 +1180,18 @@ class BootstrapSetupLagCompensationTests(unittest.TestCase):
             (d.get("metadata") or {}).get("name"): d for d in mgr.applied_docs if d.get("kind") == "Pod"
         }
         fin_anns = applied_by_name["fin-held"]["metadata"]["annotations"]
-        self.assertEqual(fin_anns["kueue-optimizer.gke.io/pod-execution-time-seconds"], "86400")
+        self.assertEqual(fin_anns["kueue-optimizer.gke.io/hold-pod-completion"], "true")
+        # Real remaining duration stays intact on creation so --scrape-output-dir never sees a bogus 86400s.
+        self.assertEqual(fin_anns["kueue-optimizer.gke.io/pod-execution-time-seconds"], "3.5")
         self.assertNotIn("kueue-optimizer.gke.io/long-running-pod", fin_anns)
         inf_anns = applied_by_name["inf-held"]["metadata"]["annotations"]
+        self.assertNotIn("kueue-optimizer.gke.io/hold-pod-completion", inf_anns)
         self.assertEqual(inf_anns["kueue-optimizer.gke.io/pod-execution-time-seconds"], "864000")
+
+        # Verify both kwok-stages.yaml and generate.sh exclude hold-pod-completion="true" in Stage/pod-complete.
+        for rel in ("deploy/base/manifests/kwok-stages.yaml", "deploy/scripts/generate.sh"):
+            stage_txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn('.metadata.annotations["kueue-optimizer.gke.io/hold-pod-completion"]', stage_txt, rel)
 
     def test_run_scenario_replay_hold_and_release_preserves_exact_remaining_duration(self) -> None:
         base = _load_bundle()
@@ -1110,6 +1269,8 @@ class BootstrapSetupLagCompensationTests(unittest.TestCase):
                 )
                 for _path, body in pod_patches:
                     anns = body["metadata"]["annotations"]
+                    self.assertIn("kueue-optimizer.gke.io/hold-pod-completion", anns)
+                    self.assertIsNone(anns["kueue-optimizer.gke.io/hold-pod-completion"])
                     self.assertEqual(anns["kueue-optimizer.gke.io/pod-execution-time-seconds"], expected_exec)
                     # Section 5.4 cfg_dur reader must recover exact remaining_duration_sec, never remaining + lag.
                     cfg_dur = parse_positive_duration_annotation(
@@ -1121,6 +1282,50 @@ class BootstrapSetupLagCompensationTests(unittest.TestCase):
                         f"{lag_sec:.3f}",
                     )
                 self.assertNotIn("WARN:", out_buf.getvalue())
+
+    def test_held_t0_release_retries_transient_error_and_fails_fast_on_persistent_failure(self) -> None:
+        fin_pod = self._make_initial_pod("t0-held-pod", 5.0, is_infinite=False)
+
+        # Case 1: transient 503 on first attempt, 200 on second -> retries and succeeds cleanly.
+        attempts = {"n": 0}
+
+        def _flaky_resp(method, path, _body):
+            if method == "PATCH" and path.endswith("/pods/t0-held-pod"):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    return 503, b'{"code":503}'
+                return 200, b'{"status":{"phase":"Running"}}'
+            return 200, b"{}"
+
+        mgr_ok = _FakeMgr(responder=_flaky_resp)
+        with contextlib.redirect_stdout(io.StringIO()):
+            patched = replay._compensate_finite_t0_pods_for_bootstrap_lag(
+                mgr_ok,
+                [fin_pod],
+                bootstrap_lag_sec=1.0,
+                held=True,
+                retry_attempts=3,
+                retry_delay_sec=0.0,
+            )
+        self.assertEqual(patched, 1)
+        self.assertEqual(attempts["n"], 2)
+
+        # Case 2: persistent 503 when held=True MUST raise RuntimeError instead of hanging replay indefinitely.
+        mgr_fail = _FakeMgr(
+            responder=lambda m, p, _b: (503, b'{"code":503}') if m == "PATCH" else (200, b"{}")
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "Failed to release 1/1 held finite t0 pod"):
+                replay._compensate_finite_t0_pods_for_bootstrap_lag(
+                    mgr_fail,
+                    [fin_pod],
+                    bootstrap_lag_sec=1.0,
+                    held=True,
+                    retry_attempts=3,
+                    retry_delay_sec=0.0,
+                )
+        patch_reqs = [r for r in mgr_fail.requests if r[0] == "PATCH"]
+        self.assertEqual(len(patch_reqs), 3)
 
     def test_run_scenario_replay_non_held_fallback_checks_phase_and_skips_succeeded(self) -> None:
         base = _load_bundle()
@@ -1708,6 +1913,66 @@ class ControlPlaneHealthCheckTests(unittest.TestCase):
         self.assertEqual(res_off.exit_code, 0)
         self.assertEqual(mgr_off.health_calls, 0)
 
+    def test_slow_mid_run_health_check_schedules_next_check_from_post_call_time(self) -> None:
+        """If a health probe takes >= health_check_interval_sec, the next iteration must wait a full interval."""
+        base = _load_bundle()
+        tmpl = base.scheduled_workflows[0]
+        bundle = dataclasses.replace(
+            base,
+            scheduled_workflows=_synth_items(tmpl, count=1, wall_gap=0.0, creation_gap=1.0),
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        fake_now = [1000.0]
+        call_times: list[float] = []
+
+        mgr = _FakeMgr()
+
+        def _slow_health(*_a, **_kw):
+            call_times.append(fake_now[0])
+            # Second call (first mid-run check) stalls for 7.0s (> health_check_interval_sec=5.0).
+            if len(call_times) == 2:
+                fake_now[0] += 7.0
+            return _healthy_snapshot()
+
+        with (
+            mock.patch.object(mgr, "check_chamber_health_snapshot", side_effect=_slow_health),
+            mock.patch.object(
+                replay,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(workloads_query_ok=True, workloads_admitted=1),
+            ),
+            mock.patch("runner.replay.time.monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch("runner.replay.time.time", side_effect=lambda: fake_now[0]),
+            mock.patch(
+                "runner.replay.time.sleep",
+                side_effect=lambda s: fake_now.__setitem__(0, fake_now[0] + max(0.0, float(s))),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res = run_scenario_replay(
+                mgr=mgr,
+                bundle=bundle,
+                speedup=1.0,
+                max_run_seconds=15.0,
+                status_interval_sec=1.0,
+                wait_for_completion=True,
+                check_control_plane_health=True,
+                health_check_interval_sec=5.0,
+            )
+
+        self.assertEqual(res.stop_reason, "duration_reached")
+        # Baseline at 1000.0, slow mid-run at 1005.0 (finishes at 1012.0 -> next check at 1017.0 > max_run 1015.0),
+        # plus post-replay end check at 1015.0 -> total 3 calls (no immediate back-to-back check at 1012.0!).
+        self.assertEqual(len(call_times), 3, f"unexpected health check call timestamps: {call_times}")
+        self.assertAlmostEqual(call_times[0], 1000.0, places=2)
+        self.assertAlmostEqual(call_times[1], 1005.0, places=2)
+        self.assertGreaterEqual(call_times[2], 1015.0)
+
     def test_testrunner_main_propagates_unhealthy_exit_code_and_skips_metrics(self) -> None:
         unhealthy_res = ReplayResult(
             start_epoch=100.0,
@@ -1755,6 +2020,10 @@ class ControlPlaneHealthCheckTests(unittest.TestCase):
         stdout_txt = out_buf.getvalue()
         self.assertIn("control_plane_unhealthy", stdout_txt)
         self.assertIn("kwok-etcd restarted during replay", stdout_txt)
+        self.assertIn("Workloads Status        : (skipped: control plane unhealthy)", stdout_txt)
+        self.assertIn("KWOK Pods Status        : (skipped: control plane unhealthy)", stdout_txt)
+        self.assertIn("ClusterQueues Status    : (skipped: control plane unhealthy)", stdout_txt)
+        self.assertNotIn("admitted=0, pending=0, finished=0", stdout_txt)
         self.assertIn("Bootstrap Setup Lag     : 1.25s (compensated on 3 finite t0 pod(s))", stdout_txt)
 
         # Also verify bool return from apply_scenario_queues_and_wait is ignored and zero compensated pods omits note.

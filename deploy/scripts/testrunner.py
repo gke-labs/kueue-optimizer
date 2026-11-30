@@ -924,7 +924,11 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
         print(
             f"  Workflows Submitted     : {submitted_count}/{planned_denom}{resub_note} ({total_pods} total pods)"
         )
-        if not replay_result.interrupted:
+        if getattr(replay_result, "control_plane_unhealthy", False):
+            print("  Workloads Status        : (skipped: control plane unhealthy)")
+            print("  KWOK Pods Status        : (skipped: control plane unhealthy)")
+            print("  ClusterQueues Status    : (skipped: control plane unhealthy)")
+        elif not replay_result.interrupted:
             print(
                 f"  Workloads Status        : admitted={final_snap.workloads_admitted}, "
                 f"pending={final_snap.workloads_pending}, finished={final_snap.workloads_finished}"
