@@ -10211,3 +10211,322 @@ func TestRunWatchLoopBackoffAndNon410WatchError(t *testing.T) {
 		}
 	})
 }
+
+func TestStaleTerminalPodSnapshotDoesNotDeleteNewerSameNamePod(t *testing.T) {
+	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	s := newTestScraper(t, Config{}, nil, nil, nil)
+
+	// 1. Newer live incarnation uid-new is already tracked at RV=12 via real-time Pod watch.
+	liveNew := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "worker-0",
+			Namespace:       "ai-lab",
+			UID:             "uid-new",
+			ResourceVersion: "12",
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-2"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	s.handlePodWatchEventAt(watch.Added, liveNew, t0.Add(2*time.Second), false)
+
+	// 2. Older Pods().List() (listRV=10) observed the terminated old incarnation uid-old.
+	oldTerm := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "worker-0",
+			Namespace:       "ai-lab",
+			UID:             "uid-old",
+			ResourceVersion: "10",
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-1"},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+	s.scrapeScheduledAndRunningPodsWithSnapshot(
+		context.Background(),
+		t0.Add(3*time.Second),
+		t0,
+		10,
+		[]corev1.Pod{*oldTerm},
+	)
+
+	s.mu.Lock()
+	st := s.podStates["ai-lab/worker-0"]
+	s.mu.Unlock()
+	if st == nil || st.deleted || st.uid != "uid-new" || st.lastRV != 12 {
+		t.Fatalf("stale terminal Pod snapshot clobbered live uid-new: st=%+v", st)
+	}
+	infraBytes, err := os.ReadFile(s.cfg.InfraFile)
+	if err != nil {
+		t.Fatalf("read infra file: %v", err)
+	}
+	for _, ev := range readJSONLines[InfraEvent](t, infraBytes) {
+		if ev.EventType == EventDeleted {
+			t.Fatalf("unexpected EventDeleted emitted for live uid-new from stale terminal snapshot: %+v", ev)
+		}
+	}
+}
+
+func TestStalePodWatchDeletedDoesNotClobberNewerSameNamePod(t *testing.T) {
+	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	s := newTestScraper(t, Config{}, nil, nil, nil)
+
+	// 1. Newer live incarnation uid-new is active in s.podStates at RV=20.
+	liveNew := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "worker-0",
+			Namespace:       "ai-lab",
+			UID:             "uid-new",
+			ResourceVersion: "20",
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-2"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	s.handlePodWatchEventAt(watch.Added, liveNew, t0.Add(2*time.Second), false)
+
+	// 2. Delayed watch.Deleted arrives for old incarnation uid-old (RV=15).
+	oldDeleted := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "worker-0",
+			Namespace:       "ai-lab",
+			UID:             "uid-old",
+			ResourceVersion: "15",
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-1"},
+		Status: corev1.PodStatus{Phase: corev1.PodFailed},
+	}
+	s.handlePodWatchEventAt(watch.Deleted, oldDeleted, t0.Add(3*time.Second), false)
+
+	s.mu.Lock()
+	st := s.podStates["ai-lab/worker-0"]
+	_, hasTomb := s.deletedPods["ai-lab/worker-0"]
+	s.mu.Unlock()
+	if st == nil || st.deleted || st.uid != "uid-new" || st.lastRV != 20 {
+		t.Fatalf("delayed watch.Deleted for uid-old clobbered uid-new: st=%+v", st)
+	}
+	if hasTomb {
+		t.Fatalf("delayed watch.Deleted for uid-old should not write deletedPods tombstone over active uid-new")
+	}
+	infraBytes, err := os.ReadFile(s.cfg.InfraFile)
+	if err != nil {
+		t.Fatalf("read infra file: %v", err)
+	}
+	for _, ev := range readJSONLines[InfraEvent](t, infraBytes) {
+		if ev.EventType == EventDeleted {
+			t.Fatalf("unexpected EventDeleted emitted for uid-new on stale uid-old watch.Deleted: %+v", ev)
+		}
+	}
+}
+
+func TestReconcileInfraKindAtPreservesPrevRVOnZeroListRVTombstone(t *testing.T) {
+	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	s := newTestScraper(t, Config{}, nil, nil, nil)
+
+	// Seed a Node at RV=42, then reconcile deletion from an unversioned list (listRV=0) with newer timestamp.
+	s.reconcileInfraKindAt("Node", t0, t0, 42, map[string]cachedObject{
+		"node-1": {name: "node-1", digest: "d1", payload: map[string]any{"kind": "Node"}, observedAt: t0, rv: 42},
+	})
+	s.reconcileInfraKindAt("Node", t0.Add(5*time.Second), t0.Add(5*time.Second), 0, map[string]cachedObject{})
+
+	s.mu.Lock()
+	tomb, ok := s.deletedInfra["Node"]["node-1"]
+	s.mu.Unlock()
+	if !ok {
+		t.Fatalf("expected deletion tombstone for node-1")
+	}
+	if tomb.rv != 42 {
+		t.Fatalf("expected tombstone rv=42 (max(prev.rv, listRV)), got %d", tomb.rv)
+	}
+}
+
+func TestUnrecordedLatchedPreemptionDoesNotMaskLaterFinishedEvent(t *testing.T) {
+	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name               string
+		finishedReason     string
+		wantInterruption   string
+		finishedAtOffset   time.Duration
+		preemptedAtOffset  time.Duration
+	}{
+		{
+			name:              "WorkloadSliceReplaced overrides unrecorded earlier Preempted",
+			finishedReason:    kueuev1beta2.WorkloadSliceReplaced,
+			wantInterruption:  InterruptionReasonSliceReplaced,
+			preemptedAtOffset: 10 * time.Second,
+			finishedAtOffset:  35 * time.Second,
+		},
+		{
+			name:              "Later Failed overrides unrecorded earlier Preempted",
+			finishedReason:    "Failed",
+			wantInterruption:  InterruptionReasonFailed,
+			preemptedAtOffset: 10 * time.Second,
+			finishedAtOffset:  35 * time.Second,
+		},
+		{
+			name:              "Later OwnerNotFound overrides unrecorded earlier Preempted",
+			finishedReason:    kueuev1beta2.WorkloadFinishedReasonOwnerNotFound,
+			wantInterruption:  InterruptionReasonDeleted,
+			preemptedAtOffset: 10 * time.Second,
+			finishedAtOffset:  35 * time.Second,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestScraper(t, Config{}, nil, nil, nil)
+			// First time scraper sees this Workload (e.g., after t0 or 410 gap):
+			// Preempted=True at t+10s is still latched, re-admitted at t+20s, and Finished=True at t+35s.
+			wl := &kueuev1beta2.Workload{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "job-wl-1",
+					Namespace:         "ai-lab",
+					CreationTimestamp: metav1.NewTime(t0),
+					OwnerReferences: []metav1.OwnerReference{
+						{APIVersion: "batch/v1", Kind: "Job", Name: "job-1", Controller: ptr.To(true)},
+					},
+				},
+				Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-1"},
+				Status: kueuev1beta2.WorkloadStatus{
+					Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-1"},
+					Conditions: []metav1.Condition{
+						{
+							Type:               kueuev1beta2.WorkloadPreempted,
+							Status:             metav1.ConditionTrue,
+							Reason:             "InClusterQueue",
+							LastTransitionTime: metav1.NewTime(t0.Add(tc.preemptedAtOffset)),
+						},
+						{
+							Type:               kueuev1beta2.WorkloadAdmitted,
+							Status:             metav1.ConditionTrue,
+							Reason:             "Admitted",
+							LastTransitionTime: metav1.NewTime(t0.Add(20 * time.Second)),
+						},
+						{
+							Type:               kueuev1beta2.WorkloadFinished,
+							Status:             metav1.ConditionTrue,
+							Reason:             tc.finishedReason,
+							LastTransitionTime: metav1.NewTime(t0.Add(tc.finishedAtOffset)),
+						},
+					},
+				},
+			}
+			s.handleWorkloadWatchEventAt(watch.Added, wl, t0.Add(tc.finishedAtOffset))
+
+			execBytes, err := os.ReadFile(s.cfg.ExecutionTimeFile)
+			if err != nil {
+				t.Fatalf("read exec time file: %v", err)
+			}
+			evs := readJSONLines[ExecutionTimeEvent](t, execBytes)
+			if len(evs) != 1 {
+				t.Fatalf("expected 1 terminal PartialExecution event, got %d: %+v", len(evs), evs)
+			}
+			if evs[0].EventType != ExecutionEventPartial {
+				t.Fatalf("expected PartialExecution, got %q", evs[0].EventType)
+			}
+			if evs[0].Payload.InterruptionReason != tc.wantInterruption {
+				t.Fatalf("expected InterruptionReason=%q, got %q (reason=%q)",
+					tc.wantInterruption, evs[0].Payload.InterruptionReason, evs[0].Payload.Reason)
+			}
+			if evs[0].Payload.ExecutionDurationSeconds == nil || *evs[0].Payload.ExecutionDurationSeconds != 15 {
+				t.Fatalf("expected duration 15s (t+35s - t+20s), got %v", evs[0].Payload.ExecutionDurationSeconds)
+			}
+		})
+	}
+}
+
+func TestTrailingNonOwnerNotFoundLWSWorkloadDoesNotRepopulateDeletedLWS(t *testing.T) {
+	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	s := newTestScraper(t, Config{}, nil, nil, nil)
+
+	oKey := "LeaderWorkerSet/ai-lab/lws-serve"
+	mkLWS := func(uid string, ts time.Time) *leaderworkersetv1.LeaderWorkerSet {
+		return &leaderworkersetv1.LeaderWorkerSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "lws-serve",
+				Namespace:         "ai-lab",
+				UID:               k8stypes.UID(uid),
+				CreationTimestamp: metav1.NewTime(ts),
+				Labels:            map[string]string{KueueQueueLabel: "lq-serve"},
+			},
+			Spec: leaderworkersetv1.LeaderWorkerSetSpec{
+				Replicas: ptr.To(int32(2)),
+			},
+		}
+	}
+	mkLWSWl := func(wlName, lwsUID string, conds ...metav1.Condition) *kueuev1beta2.Workload {
+		return &kueuev1beta2.Workload{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      wlName,
+				Namespace: "ai-lab",
+				OwnerReferences: []metav1.OwnerReference{
+					{
+						APIVersion: "leaderworkerset.x-k8s.io/v1",
+						Kind:       "LeaderWorkerSet",
+						Name:       "lws-serve",
+						UID:        k8stypes.UID(lwsUID),
+					},
+				},
+			},
+			Spec:   kueuev1beta2.WorkloadSpec{QueueName: "lq-serve"},
+			Status: kueuev1beta2.WorkloadStatus{Conditions: conds},
+		}
+	}
+
+	// 1. Create LWS incarnation lws-uid-1 and admit its Workload.
+	s.handleLeaderWorkerSetWatchEventAt(watch.Added, mkLWS("lws-uid-1", t0), t0)
+	s.handleWorkloadWatchEventAt(watch.Added, mkLWSWl("lws-serve-old-0", "lws-uid-1", metav1.Condition{
+		Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(1 * time.Second)),
+	}), t0.Add(1*time.Second))
+
+	// 2. Delete LWS lws-uid-1.
+	s.handleLeaderWorkerSetWatchEventAt(watch.Deleted, mkLWS("lws-uid-1", t0), t0.Add(5*time.Second))
+
+	// 3. Trailing non-OwnerNotFound MODIFIED update (e.g., Evicted=True during teardown) arrives for lws-uid-1.
+	s.handleWorkloadWatchEventAt(watch.Modified, mkLWSWl("lws-serve-old-0", "lws-uid-1", metav1.Condition{
+		Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Deactivated", LastTransitionTime: metav1.NewTime(t0.Add(6 * time.Second)),
+	}), t0.Add(6*time.Second))
+
+	s.mu.Lock()
+	_, hasLWSMap := s.lwsWlStates[oKey]
+	_, hasOwnerState := s.ownerStates[oKey]
+	_, hasOwnerWl := s.ownerToWorkload[oKey]
+	s.mu.Unlock()
+	if hasLWSMap || hasOwnerState || hasOwnerWl {
+		t.Fatalf("trailing non-OwnerNotFound update repopulated deleted LWS maps: lwsWlStates=%v ownerStates=%v ownerToWorkload=%v",
+			hasLWSMap, hasOwnerState, hasOwnerWl)
+	}
+
+	// 4. Recreated LWS lws-uid-2 gets its own active Workload; trailing updates for lws-uid-1 must not clobber it.
+	s.handleLeaderWorkerSetWatchEventAt(watch.Added, mkLWS("lws-uid-2", t0.Add(10*time.Second)), t0.Add(10*time.Second))
+	s.handleWorkloadWatchEventAt(watch.Added, mkLWSWl("lws-serve-new-0", "lws-uid-2", metav1.Condition{
+		Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(11 * time.Second)),
+	}), t0.Add(11*time.Second))
+	s.handleWorkloadWatchEventAt(watch.Modified, mkLWSWl("lws-serve-old-0", "lws-uid-1", metav1.Condition{
+		Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Deactivated", LastTransitionTime: metav1.NewTime(t0.Add(12 * time.Second)),
+	}), t0.Add(12*time.Second))
+
+	s.mu.Lock()
+	gotWl := s.ownerToWorkload[oKey]
+	gotState := s.ownerStates[oKey]
+	_, pollutedOld := s.lwsWlStates[oKey]["lws-serve-old-0"]
+	s.mu.Unlock()
+	if gotWl != "lws-serve-new-0" || gotState != WorkloadStateAdmitted || pollutedOld {
+		t.Fatalf("trailing old LWS Workload polluted recreated LWS: ownerWl=%q state=%q pollutedOld=%v", gotWl, gotState, pollutedOld)
+	}
+}
+
+func TestPrintStartupBannerIncludesPriorityClassesAndKueueConfig(t *testing.T) {
+	var buf bytes.Buffer
+	PrintStartupBanner(&buf, Config{
+		InfraFile:         "infra.json",
+		WorkflowsFile:     "workflows.json",
+		ExecutionTimeFile: "execution-time.json",
+	})
+	banner := buf.String()
+	for _, want := range []string{
+		"PriorityClasses (scheduling.k8s.io/v1)",
+		"Kueue Configuration (config.kueue.x-k8s.io/v1beta2)",
+	} {
+		if !strings.Contains(banner, want) {
+			t.Fatalf("expected startup banner to contain %q, got:\n%s", want, banner)
+		}
+	}
+}

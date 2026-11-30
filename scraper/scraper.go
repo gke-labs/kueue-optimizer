@@ -366,39 +366,41 @@ type Scraper struct {
 	deletedPodUIDs               map[string]time.Time                  // podUID (or ns/name) -> deletion time (dedupes terminal+watch.Deleted)
 	tombstoneRetention           time.Duration
 	lastTombstonePrune           time.Time
-	workflowStates             map[string]*trackedWorkflowState    // kind/namespace/rawName -> trackedWorkflowState
-	ownerStates                map[string]WorkloadState            // kind/namespace/rawName -> WorkloadState from Kueue Workload
-	deploymentWlStates         map[string]map[string]WorkloadState // Deployment/namespace/rawName -> rawWorkloadName -> WorkloadState
-	lwsWlStates                map[string]map[string]WorkloadState // LeaderWorkerSet/namespace/rawName -> rawWorkloadName -> WorkloadState
-	ownerToWorkload            map[string]string                   // kind/namespace/rawOwnerName -> rawWorkloadName
-	workloadToOwner            map[string]workloadOwnerRef         // namespace/rawWorkloadName -> raw owner
-	workloadOwnerKeys          map[string][]string                 // namespace/rawWorkloadName -> all ownerToWorkload keys registered
-	prebuiltWorkloadToOwner    map[string]workloadOwnerRef         // namespace/rawPrebuiltWorkloadName -> worker workflow owner
-	ownerMultiKueue            map[string]workflowLinkMeta         // kind/namespace/rawOwnerName -> RAW MultiKueue linkage metadata
-	ownerDurationHints         map[string]durationHints            // kind/namespace/rawOwnerName -> pre-indexed duration annotations
-	workloadOrigin             map[string]string                   // namespace/rawWorkloadName -> kueue.x-k8s.io/multikueue-origin
-	workloadIsTAS              map[string]bool                     // namespace/rawWorkloadName -> uses TAS
-	workloadPodSets            map[string][]string                 // namespace/rawWorkloadName -> podSet names
-	jobSetQueues               map[string]string                   // namespace/rawJobSetName -> localQueueName
-	jobToJobSet                map[string]string                   // namespace/rawJobName -> rawJobSetName
-	rayClusterToRayJob         map[string]string                   // namespace/rawRayClusterName -> rawRayJobName
-	deploymentUIDToKey         map[string]string                   // active deployment UID -> namespace/rawDeploymentName
-	activeDeploymentUID        map[string]string                   // Deployment/namespace/rawDeploymentName -> active deployment UID
-	deletedDeploymentUIDs      map[string]string                   // deleted deployment UID -> namespace/rawDeploymentName
-	replicaSetToDeployment     map[string]string                   // namespace/rawReplicaSetName -> rawDeploymentName
-	replicaSetToDeploymentUID  map[string]string                   // namespace/rawReplicaSetName -> owning deployment UID
-	replicaSetsByNS            map[string]map[string]struct{}      // namespace -> set of rawReplicaSetName
-	nonDeploymentReplicaSets   map[string]bool                     // namespace/rawReplicaSetName -> confirmed standalone RS or 403
-	podToReplicaSet            map[string]string                   // namespace/rawPodName -> rawReplicaSetName
-	replicaSetToPods           map[string]map[string]struct{}      // namespace/rawReplicaSetName -> set of namespace/rawPodName
-	podToDeployment            map[string]string                   // namespace/rawPodName -> rawDeploymentName
-	podToDeploymentUID         map[string]string                   // namespace/rawPodName -> owning deployment UID
-	nonDeploymentPods          map[string]bool                     // namespace/rawPodName -> confirmed not Deployment-owned
-	workloadStates             map[string]*workloadExecState       // namespace/rawWorkloadName -> workloadExecState
-	preFinishedWorkloads       map[string]string                   // namespace/rawWorkloadName -> UID of Workload already Finished=True at t0
-	manageJobsWithoutQueueName bool                                // cached from Kueue Configuration
-	managedJobsNamespaceSelector labels.Selector                   // optional managedJobsNamespaceSelector from Kueue Configuration
-	namespaceLabels            map[string]map[string]string        // namespace name -> labels (including kubernetes.io/metadata.name)
+	workflowStates               map[string]*trackedWorkflowState    // kind/namespace/rawName -> trackedWorkflowState
+	ownerStates                  map[string]WorkloadState            // kind/namespace/rawName -> WorkloadState from Kueue Workload
+	deploymentWlStates           map[string]map[string]WorkloadState // Deployment/namespace/rawName -> rawWorkloadName -> WorkloadState
+	lwsWlStates                  map[string]map[string]WorkloadState // LeaderWorkerSet/namespace/rawName -> rawWorkloadName -> WorkloadState
+	ownerToWorkload              map[string]string                   // kind/namespace/rawOwnerName -> rawWorkloadName
+	workloadToOwner              map[string]workloadOwnerRef         // namespace/rawWorkloadName -> raw owner
+	workloadOwnerKeys            map[string][]string                 // namespace/rawWorkloadName -> all ownerToWorkload keys registered
+	prebuiltWorkloadToOwner      map[string]workloadOwnerRef         // namespace/rawPrebuiltWorkloadName -> worker workflow owner
+	ownerMultiKueue              map[string]workflowLinkMeta         // kind/namespace/rawOwnerName -> RAW MultiKueue linkage metadata
+	ownerDurationHints           map[string]durationHints            // kind/namespace/rawOwnerName -> pre-indexed duration annotations
+	workloadOrigin               map[string]string                   // namespace/rawWorkloadName -> kueue.x-k8s.io/multikueue-origin
+	workloadIsTAS                map[string]bool                     // namespace/rawWorkloadName -> uses TAS
+	workloadPodSets              map[string][]string                 // namespace/rawWorkloadName -> podSet names
+	jobSetQueues                 map[string]string                   // namespace/rawJobSetName -> localQueueName
+	jobToJobSet                  map[string]string                   // namespace/rawJobName -> rawJobSetName
+	rayClusterToRayJob           map[string]string                   // namespace/rawRayClusterName -> rawRayJobName
+	deploymentUIDToKey           map[string]string                   // active deployment UID -> namespace/rawDeploymentName
+	activeDeploymentUID          map[string]string                   // Deployment/namespace/rawDeploymentName -> active deployment UID
+	deletedDeploymentUIDs        map[string]string                   // deleted deployment UID -> namespace/rawDeploymentName
+	activeLWSUID                 map[string]string                   // LeaderWorkerSet/namespace/rawLWSName -> active LWS UID
+	deletedLWSUIDs               map[string]string                   // deleted LWS UID -> namespace/rawLWSName
+	replicaSetToDeployment       map[string]string                   // namespace/rawReplicaSetName -> rawDeploymentName
+	replicaSetToDeploymentUID    map[string]string                   // namespace/rawReplicaSetName -> owning deployment UID
+	replicaSetsByNS              map[string]map[string]struct{}      // namespace -> set of rawReplicaSetName
+	nonDeploymentReplicaSets     map[string]bool                     // namespace/rawReplicaSetName -> confirmed standalone RS or 403
+	podToReplicaSet              map[string]string                   // namespace/rawPodName -> rawReplicaSetName
+	replicaSetToPods             map[string]map[string]struct{}      // namespace/rawReplicaSetName -> set of namespace/rawPodName
+	podToDeployment              map[string]string                   // namespace/rawPodName -> rawDeploymentName
+	podToDeploymentUID           map[string]string                   // namespace/rawPodName -> owning deployment UID
+	nonDeploymentPods            map[string]bool                     // namespace/rawPodName -> confirmed not Deployment-owned
+	workloadStates               map[string]*workloadExecState       // namespace/rawWorkloadName -> workloadExecState
+	preFinishedWorkloads         map[string]string                   // namespace/rawWorkloadName -> UID of Workload already Finished=True at t0
+	manageJobsWithoutQueueName   bool                                // cached from Kueue Configuration
+	managedJobsNamespaceSelector labels.Selector                     // optional managedJobsNamespaceSelector from Kueue Configuration
+	namespaceLabels              map[string]map[string]string        // namespace name -> labels (including kubernetes.io/metadata.name)
 }
 
 // NewScraper initializes a new Scraper with the given clients and configuration.
@@ -466,6 +468,8 @@ func NewScraper(
 		deploymentUIDToKey:        make(map[string]string),
 		activeDeploymentUID:       make(map[string]string),
 		deletedDeploymentUIDs:     make(map[string]string),
+		activeLWSUID:              make(map[string]string),
+		deletedLWSUIDs:            make(map[string]string),
 		replicaSetToDeployment:    make(map[string]string),
 		replicaSetToDeploymentUID: make(map[string]string),
 		replicaSetsByNS:           make(map[string]map[string]struct{}),
@@ -992,6 +996,9 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 		var lws leaderworkersetv1.LeaderWorkerSet
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(snap.lwsList[i].Object, &lws); err != nil {
 			continue
+		}
+		if lws.UID != "" {
+			s.activeLWSUID["LeaderWorkerSet/"+lws.Namespace+"/"+lws.Name] = string(lws.UID)
 		}
 		s.preindexWorkflowMetaLocked("LeaderWorkerSet", lws.Name, lws.Namespace, leaderworkersetv1.GroupVersion.String(), &lws.ObjectMeta, "")
 	}
@@ -1651,7 +1658,7 @@ func (s *Scraper) reconcileInfraKindAt(kind string, now, listStartedAt time.Time
 		}
 		events = append(events, s.newInfraEvent(now, EventDeleted, prev.payload))
 		delete(prevMap, k)
-		delMap[k] = infraTombstone{deletedAt: now, rv: listRV}
+		delMap[k] = infraTombstone{deletedAt: now, rv: max(prevRV, listRV)}
 	}
 	if len(deletedKeys) > 0 {
 		s.maybePruneTombstonesLocked(now, len(delMap))
@@ -2822,8 +2829,19 @@ func (s *Scraper) scrapeScheduledAndRunningPodsWithSnapshot(ctx context.Context,
 			}
 			continue
 		}
+		// Guard against the stale periodic List() race: if a pod was bound by kube-scheduler and
+		// observed via the real-time Pod watch *after* Pods().List() started, its absence from
+		// presentActive (or an older terminated incarnation in terminalPods) is solely due to the
+		// older List() snapshot—do NOT mark the live incarnation deleted!
 		if !presentActive[k] {
-			if _, isTerm := terminalPods[k]; !isTerm && (isSnapshotStale(listStartedAt, listRV, st.firstNoticeTime, st.lastRV) || isSnapshotStale(listStartedAt, listRV, st.lastEventTime, st.lastRV)) {
+			if termPod, isTerm := terminalPods[k]; isTerm {
+				termSnapRV := max(listRV, parseResourceVersion(termPod.ResourceVersion))
+				if (termPod.UID != "" && st.uid != "" && string(termPod.UID) != st.uid) ||
+					isSnapshotStale(listStartedAt, termSnapRV, st.firstNoticeTime, st.lastRV) ||
+					isSnapshotStale(listStartedAt, termSnapRV, st.lastEventTime, st.lastRV) {
+					continue
+				}
+			} else if isSnapshotStale(listStartedAt, listRV, st.firstNoticeTime, st.lastRV) || isSnapshotStale(listStartedAt, listRV, st.lastEventTime, st.lastRV) {
 				continue
 			}
 		}
@@ -3398,6 +3416,14 @@ func (s *Scraper) handlePodWatchEventAt(eventType watch.EventType, pod *corev1.P
 		}
 	case watch.Deleted:
 		st, ok := s.podStates[key]
+		if st != nil && st.uid != "" && podUID != "" && podUID != st.uid {
+			// A delayed watch.Deleted for an older Pod incarnation must never clobber a newer
+			// active same-name Pod (or an already-newer terminal incarnation) or overwrite
+			// s.deletedPods[key].
+			if !st.deleted || (podRV > 0 && st.lastRV > 0 && podRV < st.lastRV) {
+				break
+			}
+		}
 		if !ok && pod.Spec.NodeName != "" && !IsTerminalPod(pod) {
 			st = &trackedPodState{
 				uid:             podUID,
@@ -4374,6 +4400,24 @@ func (s *Scraper) handleLeaderWorkerSetWatchEvent(eventType watch.EventType, lws
 	s.handleLeaderWorkerSetWatchEventAt(eventType, lws, time.Now().UTC())
 }
 
+func (s *Scraper) clearLWSOwnershipLocked(oKey, lwsNS, lwsName, deletedUID string) {
+	lwsNSName := lwsNS + "/" + lwsName
+	if deletedUID != "" {
+		s.deletedLWSUIDs[deletedUID] = lwsNSName
+		if s.activeLWSUID[oKey] == deletedUID {
+			delete(s.activeLWSUID, oKey)
+		}
+	} else {
+		if curUID := s.activeLWSUID[oKey]; curUID != "" {
+			s.deletedLWSUIDs[curUID] = lwsNSName
+		}
+		delete(s.activeLWSUID, oKey)
+	}
+	delete(s.lwsWlStates, oKey)
+	delete(s.ownerStates, oKey)
+	delete(s.ownerToWorkload, oKey)
+}
+
 func (s *Scraper) handleLeaderWorkerSetWatchEventAt(eventType watch.EventType, lws *leaderworkersetv1.LeaderWorkerSet, now time.Time) {
 	if lws == nil {
 		return
@@ -4392,6 +4436,7 @@ func (s *Scraper) handleLeaderWorkerSetWatchEventAt(eventType watch.EventType, l
 	digest := canonicalDigest(payload)
 
 	wfKey := "LeaderWorkerSet/" + lws.Namespace + "/" + lws.Name
+	lwsUID := string(lws.UID)
 	var (
 		ev     *WorkflowEvent
 		seq    uint64
@@ -4402,6 +4447,12 @@ func (s *Scraper) handleLeaderWorkerSetWatchEventAt(eventType watch.EventType, l
 		s.mu.Unlock()
 		return
 	}
+	if eventType != watch.Deleted && lwsUID != "" {
+		if prevUID := s.activeLWSUID[wfKey]; prevUID != "" && prevUID != lwsUID {
+			s.clearLWSOwnershipLocked(wfKey, lws.Namespace, lws.Name, prevUID)
+		}
+		s.activeLWSUID[wfKey] = lwsUID
+	}
 	linkMeta := s.registerWorkflowMultiKueueLocked("LeaderWorkerSet", lws.Name, lws.Namespace, leaderworkersetv1.GroupVersion.String(), eventType, &lws.ObjectMeta, "")
 	wlState := s.determineGroupWorkloadStateLocked("LeaderWorkerSet", lws.Namespace, lws.Name, lws.Status.ReadyReplicas, lws.Status.Replicas)
 	queueManaged := lq != "" || s.isNamespaceManagedWithoutQueueLocked(lws.Namespace)
@@ -4411,9 +4462,7 @@ func (s *Scraper) handleLeaderWorkerSetWatchEventAt(eventType watch.EventType, l
 		}
 	}
 	if eventType == watch.Deleted {
-		delete(s.lwsWlStates, wfKey)
-		delete(s.ownerStates, wfKey)
-		delete(s.ownerToWorkload, wfKey)
+		s.clearLWSOwnershipLocked(wfKey, lws.Namespace, lws.Name, lwsUID)
 	}
 	ev = s.recordWorkflowEventWithParamsLocked(workflowRecordParams{
 		watchType:      eventType,
@@ -4421,7 +4470,7 @@ func (s *Scraper) handleLeaderWorkerSetWatchEventAt(eventType watch.EventType, l
 		rawName:        lws.Name,
 		displayName:    displayName,
 		namespace:      lws.Namespace,
-		rawUID:         string(lws.UID),
+		rawUID:         lwsUID,
 		creationTime:   lws.CreationTimestamp,
 		localQueueName: lq,
 		workloadState:  wlState,
@@ -4836,10 +4885,18 @@ func (s *Scraper) isStaleDeploymentWorkloadLocked(ownerKey, depUID string, wl *k
 	return false
 }
 
-// isStaleLWSWorkloadLocked reports whether a Finished=True (OwnerNotFound) Workload for a
-// LeaderWorkerSet is not already tracked in lwsWlStates[ownerKey] and must not repopulate
-// ownerStates[ownerKey] or ownerToWorkload[ownerKey] after the LeaderWorkerSet is deleted.
-func (s *Scraper) isStaleLWSWorkloadLocked(ownerKey string, wl *kueuev1beta2.Workload, isOwnerNotFound bool) bool {
+// isStaleLWSWorkloadLocked reports whether a Workload belongs to a deleted or superseded
+// LeaderWorkerSet incarnation (by UID) or is a Finished=True (OwnerNotFound) Workload not
+// already tracked in lwsWlStates[ownerKey] and must not repopulate ownerStates/ownerToWorkload.
+func (s *Scraper) isStaleLWSWorkloadLocked(ownerKey, lwsUID string, wl *kueuev1beta2.Workload, isOwnerNotFound bool) bool {
+	if lwsUID != "" {
+		if s.deletedLWSUIDs[lwsUID] != "" {
+			return true
+		}
+		if activeUID := s.activeLWSUID[ownerKey]; activeUID != "" && lwsUID != activeUID {
+			return true
+		}
+	}
 	if isOwnerNotFound && wl != nil {
 		if wlMap := s.lwsWlStates[ownerKey]; wlMap == nil {
 			return true
@@ -5447,6 +5504,16 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 			rawOwnerUID = depUID
 			rawOwnerAPIVersion = "apps/v1"
 		}
+	} else if rawOwnerKind == "LeaderWorkerSet" {
+		for _, ref := range wl.OwnerReferences {
+			if ref.Kind == "LeaderWorkerSet" && ref.Name == rawOwnerName && ref.UID != "" {
+				rawOwnerUID = string(ref.UID)
+				break
+			}
+		}
+		if rawOwnerUID == "" && wl.Labels != nil {
+			rawOwnerUID = wl.Labels[KueueJobUIDLabel]
+		}
 	}
 
 	var ownerKey string
@@ -5513,7 +5580,7 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 
 	s.mu.Lock()
 	staleDeploymentWl := rawOwnerKind == "Deployment" && s.isStaleDeploymentWorkloadLocked(ownerKey, rawOwnerUID, wl, conds.isOwnerNotFound)
-	staleLWSWl := rawOwnerKind == "LeaderWorkerSet" && s.isStaleLWSWorkloadLocked(ownerKey, wl, conds.isOwnerNotFound)
+	staleLWSWl := rawOwnerKind == "LeaderWorkerSet" && s.isStaleLWSWorkloadLocked(ownerKey, rawOwnerUID, wl, conds.isOwnerNotFound)
 	supersededSliceWl := ownerKey != "" && isSliceReplaced && s.ownerToWorkload[ownerKey] != "" && s.ownerToWorkload[ownerKey] != wl.Name
 	if ownerKey != "" {
 		if !staleDeploymentWl && !staleLWSWl && !supersededSliceWl {
@@ -5709,6 +5776,7 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 	interruptReason := conds.interruptReason
 	interruptMsg := conds.interruptMsg
 	isPreempted := conds.isPreempted
+	finishedOverrideApplied := false
 	if conds.isFinished && !finishedCleanly && wasEverAdmitted {
 		overrideWithFinished := interruptionCategory == ""
 		if !overrideWithFinished {
@@ -5717,11 +5785,18 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 				existingTime = now
 			}
 			existingPartialKey := existingTime.Format(time.RFC3339Nano) + "/" + interruptionCategory + "/" + interruptReason
-			if st.recordedPartialKeys[existingPartialKey] {
+			reAdmittedAfterInterrupt := !interruptTime.IsZero() &&
+				((conds.admittedCond != nil && !conds.admittedCond.LastTransitionTime.IsZero() && conds.admittedCond.LastTransitionTime.Time.After(interruptTime)) ||
+					(!st.currentAdmittedTime.IsZero() && st.currentAdmittedTime.After(interruptTime)) ||
+					(!st.lastAdmittedTime.IsZero() && st.lastAdmittedTime.After(interruptTime)))
+			if st.recordedPartialKeys[existingPartialKey] ||
+				conds.finishedCond.Reason == kueuev1beta2.WorkloadSliceReplaced ||
+				reAdmittedAfterInterrupt {
 				overrideWithFinished = true
 			}
 		}
 		if overrideWithFinished {
+			finishedOverrideApplied = true
 			isPreempted = false
 			switch conds.finishedCond.Reason {
 			case kueuev1beta2.WorkloadFinishedReasonOwnerNotFound:
@@ -5799,7 +5874,7 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 				if isPreempted {
 					st.preemptionCount++
 				}
-				if conds.isFinished && !finishedCleanly {
+				if finishedOverrideApplied {
 					st.recordedTerminalFailure = true
 				}
 				if observedAdmittedAt && st.currentAdmittedTime.IsZero() {
@@ -6470,9 +6545,7 @@ func (s *Scraper) reconcileWorkflowDeletionsOnRelist(kind string, presentRawKeys
 		case "RayCluster":
 			delete(s.rayClusterToRayJob, st.namespace+"/"+rawName)
 		case "LeaderWorkerSet":
-			delete(s.lwsWlStates, k)
-			delete(s.ownerStates, k)
-			delete(s.ownerToWorkload, k)
+			s.clearLWSOwnershipLocked(k, st.namespace, rawName, "")
 		}
 
 		wlState := st.workloadState
