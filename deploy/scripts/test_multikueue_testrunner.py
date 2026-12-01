@@ -38,10 +38,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from chamber.lifecycle import ChamberManager  # noqa: E402
-from chamber.manifests import (  # noqa: E402
+from chamber.constants import (
     DEFAULT_MULTIKUEUE_GC_INTERVAL_SEC,
     DEFAULT_MULTIKUEUE_WORKER_LOST_TIMEOUT_SEC,
+)
+from chamber.lifecycle import ChamberManager
+from chamber.manifests import (
     parse_kueue_configuration_payload,
     patch_kueue_multikueue_config,
     resolve_multikueue_config,
@@ -61,7 +63,6 @@ from runner.loader import (  # noqa: E402
     InitialPodSpec,
     InitialWorkloadPodGroup,
     ScheduledInfraEvent,
-    ScheduledWorkflowItem,
     load_scenario_bundle,
 )
 from runner.multikueue_bootstrap import (  # noqa: E402

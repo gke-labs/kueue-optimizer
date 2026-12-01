@@ -31,10 +31,10 @@ from chamber.constants import (
     DEFAULT_MULTIKUEUE_ADMISSION_CHECK_NAME,
     DEFAULT_MULTIKUEUE_CONFIG_NAME,
     DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX,
+    DEFAULT_MULTIKUEUE_ORIGIN,
     validate_dns_label,
     validate_dns_subdomain,
 )
-from chamber.manifests import DEFAULT_MULTIKUEUE_ORIGIN
 from chamber.multikueue import RESERVED_WORKER_CLUSTER_NAMES, MultiKueueTopology, MultiKueueWorkerSpec
 from chamber.parsers import (
     compute_prometheus_port,
