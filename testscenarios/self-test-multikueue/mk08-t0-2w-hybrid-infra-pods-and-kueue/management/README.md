@@ -10,7 +10,7 @@
 | **Raw Event Counts** | `infra.json`: **9** events · `workflows.json`: **6** events · `execution-time.json`: **10** events |
 | **Cluster Capacity** | **0 nodes** · `0 cores` · `0 GiB` (0 distinct node groups) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
-| **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**) |
+| **Initial In-Flight Pods at $t_0$** | **4** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**; includes 4 synthesized from pre-admitted $t_0$ workloads) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **0** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **1** `WorkloadPriorityClass`(es) |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:00Z` $\rightarrow$ `2026-07-01T00:00:00Z`) |
 | **Unadmitted Workloads** | **2** `NotAdmitted` arrivals (2 total pods; gang size min=1, p50=1, p90=1, max=1) + **4** pre-admitted at $t_0$ |
@@ -48,9 +48,24 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 ## 4. Initial Running Pods & Initial Cluster Utilization at $t_0$
 
-- **Initial Running Pods in `infra.json`**: **`0`** (the cluster starts completely empty at $t_0 = 2026-07-01T00:00:00Z$).
-- Note: `workflows.json` records **4** workflow(s) marked with `workloadState: "Admitted"` at $t_0$.
-- **Initial Cluster Utilization**: **`0.00%`** across all resources (`cpu`, `memory`, `pods`, accelerators).
+At scenario start ($t_0 = 2026-07-01T00:00:00Z$), **`4`** running `Pod` objects are pre-placed across **`0`** of the **`0`** cluster nodes (`0.0%` of nodes occupied; `0` nodes completely free).
+Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` warmup workflow object(s) at $t_0$.
+
+### 4.1 Initial Cluster Utilization Breakdown
+
+| Resource | Initial Pods Requested | Cluster Allocatable | Free Allocatable at $t_0$ | Initial Utilization (% Allocatable) | Initial Utilization (% Capacity) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `cpu` | **16 cores** | 0 cores | 0 cores | **0.00%** | 0.00% |
+| `memory` | **64 GiB** | 0 GiB | 0 GiB | **0.00%** | 0.00% |
+| `pods` | **4** | 0 | 0 | **0.00%** | 0.00% |
+
+### 4.2 Initial Pod Remaining Lifetimes & Request Profiles
+
+- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **4** pods — `min=16s`, `P50=16s`, `AVG=16s`, `P90=16s`, `P99=16s`, `max=16s`
+
+| Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
+| :---: | :--- | ---: | ---: |
+| `1` | `cpu: 4`, `google.com/tpu: 4`, `memory: 16Gi` | **4** | 100.0% |
 
 ---
 
