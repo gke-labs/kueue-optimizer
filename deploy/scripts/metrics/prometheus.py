@@ -20,17 +20,16 @@ import atexit
 from bisect import bisect_right
 import json
 import math
-import re
 import subprocess
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from chamber.k8s_client import wait_for_kubectl_port_forward
+
 
 DEFAULT_MAX_QUERY_RANGE_POINTS = 10_000
-_PF_FORWARDING_RE = re.compile(r"Forwarding from 127\.0\.0\.1:(\d+)\s*->")
 
 
 def compute_effective_step(
@@ -57,31 +56,6 @@ def compute_effective_step(
     return max(base_step, float(math.ceil(span / float(max_intervals))))
 
 
-def _drain_port_forward_stdout(
-    stream: object,
-    port_holder: list[int | None],
-    port_ready: threading.Event,
-) -> None:
-    """Read `kubectl port-forward` stdout until EOF, capturing the OS-assigned local port."""
-    try:
-        for line in stream:  # type: ignore[union-attr]
-            if not port_ready.is_set():
-                match = _PF_FORWARDING_RE.search(str(line))
-                if match:
-                    port_holder[0] = int(match.group(1))
-                    port_ready.set()
-    except Exception:
-        pass
-    finally:
-        port_ready.set()
-        close_fn = getattr(stream, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception:
-                pass
-
-
 class PrometheusClient:
     """Queries Prometheus via local HTTP port-forward (auto-started if needed) or kubectl proxy."""
 
@@ -92,17 +66,19 @@ class PrometheusClient:
         service: str = "prometheus",
         port: int = 9090,
         *,
-        probe_default_ports: bool = True,
+        probe_default_ports: bool | None = None,
     ):
         """Connect to `prometheus_url`, or find/start a port-forward to `svc/<service>` in `namespace`.
 
-        `probe_default_ports=False` skips reusing whatever answers on localhost:19090/9090, which callers
-        querying several chambers need so every chamber is read from its own Prometheus.
+        When `probe_default_ports` is omitted (`None`), default-port probing (`19090`/`9090`) is only
+        enabled if `namespace` is empty so chamber-scoped callers never hijack another chamber's Prometheus.
         """
         clean_url = prometheus_url.strip().rstrip("/") if prometheus_url and prometheus_url.strip() else None
         self.prometheus_url: str | None = clean_url
-        self.probe_default_ports = probe_default_ports
         self.namespace = (namespace or "").strip()
+        self.probe_default_ports = (
+            (not bool(self.namespace)) if probe_default_ports is None else bool(probe_default_ports)
+        )
         self.service = service
         self.port = port
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -138,8 +114,9 @@ class PrometheusClient:
         if not self.namespace:
             return
 
-        # Automatically start a local port-forward letting kubectl bind an OS-assigned ephemeral
-        # port (`:<port>`), eliminating bind-close-exec TOCTOU races across concurrent threads.
+        # Automatically start a local port-forward to svc/prometheus in self.namespace on an
+        # OS-assigned local port (`0:<port>`) so queries execute directly over HTTP without
+        # probing shared ports or racing on a close-and-rebind probe socket.
         self._pf_proc = subprocess.Popen(
             [
                 "kubectl",
@@ -149,51 +126,31 @@ class PrometheusClient:
                 "--address",
                 "127.0.0.1",
                 f"svc/{self.service}",
-                f":{self.port}",
+                f"0:{self.port}",
             ],
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
+            stderr=subprocess.PIPE,
         )
         atexit.register(self.close)
         self._atexit_registered = True
 
-        if self._pf_proc.poll() is not None:
-            self.close()
-            return
-
-        port_holder: list[int | None] = [None]
-        port_ready = threading.Event()
-        if self._pf_proc.stdout is not None:
-            threading.Thread(
-                target=_drain_port_forward_stdout,
-                args=(self._pf_proc.stdout, port_holder, port_ready),
-                daemon=True,
-            ).start()
-        else:
-            port_ready.set()
-
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
-            if self._pf_proc is None or self._pf_proc.poll() is not None:
-                break
-            local_port = port_holder[0]
-            if local_port is None:
-                remaining = max(0.01, min(0.2, deadline - time.time()))
-                port_ready.wait(timeout=remaining)
-                if port_ready.is_set() and port_holder[0] is None:
+        deadline = time.monotonic() + 10.0
+        monitor = wait_for_kubectl_port_forward(self._pf_proc, timeout_sec=10.0)
+        bound_port = monitor.bound_port
+        if bound_port is not None and self._pf_proc.poll() is None:
+            candidate_url = f"http://127.0.0.1:{bound_port}"
+            while True:
+                if self._pf_proc.poll() is not None:
                     break
-                continue
-            candidate_url = f"http://127.0.0.1:{local_port}"
-            if (
-                self._pf_proc.poll() is None
-                and self._is_url_ready(candidate_url, timeout=1.0)
-                and self._pf_proc.poll() is None
-            ):
-                self.prometheus_url = candidate_url
-                self._url_ready = True
-                return
-            time.sleep(0.2)
+                if self._is_url_ready(candidate_url, timeout=1.0):
+                    if self._pf_proc.poll() is None:
+                        self.prometheus_url = candidate_url
+                        self._url_ready = True
+                        return
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.2)
 
         # Clean up hung or failed port-forward subprocesses immediately rather than leaking them.
         self.close()
@@ -207,16 +164,22 @@ class PrometheusClient:
             self._atexit_registered = False
         proc = self._pf_proc
         self._pf_proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
+        if proc is not None:
+            if proc.poll() is None:
                 try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
-            except Exception:
-                pass
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                except Exception:
+                    pass
+            else:
+                try:
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
 
     def _get_json(self, path: str, params: dict[str, str]) -> dict:
         query_string = urllib.parse.urlencode(params)

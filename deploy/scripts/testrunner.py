@@ -76,6 +76,7 @@ from chamber_common import (
     query_cluster_status,
     resolve_admission_fair_sharing_config,
     resolve_wait_for_pods_ready_config,
+    termination_signal_handlers,
 )
 from runner.loader import (
     DEFAULT_INFINITE_POD_DURATION_SEC,
@@ -1024,21 +1025,25 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             print(f"[dry-run] Would tear down chamber in host namespace '{args.namespace}'.")
             return 0
-        try:
-            mgr = ChamberManager(
-                chamber_namespace=args.namespace,
-                workload_namespace=override_wl_ns or "default",
-                apiserver_port=args.port,
-                prometheus_port=args.prometheus_port,
-                scrape_interval=normalize_scrape_interval(args.scrape_interval),
-                registry_port=args.registry_port,
-                registry_memory_limit=args.registry_memory_limit,
-                kueue_image=args.kueue_image,
-                kueue_build_dir=args.kueue_build_dir,
-            )
-        except ValueError as exc:
-            parser.error(str(exc))
-        mgr.cleanup_chamber()
+        with termination_signal_handlers():
+            try:
+                mgr = ChamberManager(
+                    chamber_namespace=args.namespace,
+                    workload_namespace=override_wl_ns or "default",
+                    apiserver_port=args.port,
+                    prometheus_port=args.prometheus_port,
+                    scrape_interval=normalize_scrape_interval(args.scrape_interval),
+                    registry_port=args.registry_port,
+                    registry_memory_limit=args.registry_memory_limit,
+                    kueue_image=args.kueue_image,
+                    kueue_build_dir=args.kueue_build_dir,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
+            try:
+                mgr.cleanup_chamber()
+            finally:
+                mgr.close()
         return 0
 
     plan = _plan_single_chamber_run(
@@ -1063,10 +1068,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"(namespaces: {', '.join(plan.bundle.workload_namespaces)})."
             )
             return 0
-        try:
-            cleanup_scenario_workloads(plan.mgr, plan.bundle)
-        finally:
-            plan.mgr.close()
+        with termination_signal_handlers():
+            try:
+                cleanup_scenario_workloads(plan.mgr, plan.bundle)
+            finally:
+                plan.mgr.close()
         return 0
 
     if args.dry_run:
