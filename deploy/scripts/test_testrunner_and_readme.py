@@ -8685,10 +8685,14 @@ class TestFullAnonymizationAndDictionary(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "work"
+            work_dir.mkdir()
             out_dir = Path(tmp) / "scrape-out"
             out_dir.mkdir()
-            stale_rel = out_dir / "dict.txt"
-            stale_rel.write_text("stale", encoding="utf-8")
+            stale_out = out_dir / "dict.txt"
+            stale_out.write_text("stale-in-out", encoding="utf-8")
+            stale_cwd = work_dir / "dict.txt"
+            stale_cwd.write_text("stale-in-cwd", encoding="utf-8")
 
             with self.assertRaisesRegex(ValueError, "--scrape-dictionary-file requires"):
                 scraper_proc.start_cluster_scraper(
@@ -8696,37 +8700,75 @@ class TestFullAnonymizationAndDictionary(unittest.TestCase):
                     Path("kwok.kubeconfig"),
                     out_dir,
                     interval_sec="10s",
-                    dictionary_file="dict.txt",
+                    dictionary_file=str(stale_cwd),
                 )
 
-            captured_cmds: list[list[str]] = []
-
-            def fake_popen(cmd: list[str], **_kwargs: object) -> mock.MagicMock:
-                captured_cmds.append(list(cmd))
-                proc = mock.MagicMock()
-                proc.poll.return_value = None
-                return proc
-
-            with mock.patch("runner.scraper_proc.subprocess.Popen", side_effect=fake_popen):
-                cs_handle = scraper_proc.start_cluster_scraper(
-                    Path("cluster-scraper"),
-                    Path("kwok.kubeconfig"),
-                    out_dir,
-                    interval_sec="10s",
-                    full_anonymization=True,
-                    dictionary_file="dict.txt",
-                )
+            old_cwd = Path.cwd()
+            os.chdir(work_dir)
             try:
-                self.assertFalse(stale_rel.exists())
-                cmd = captured_cmds[-1]
-                self.assertIn("--full-anonymization", cmd)
-                self.assertNotIn("--hash-names", cmd)
-                d_idx = cmd.index("--dictionary-file")
-                self.assertEqual(cmd[d_idx + 1], str(out_dir / "dict.txt"))
+                # Reject paths residing inside --scrape-output-dir (CLI pre-deploy + scraper_proc, single & MultiKueue).
+                for bad_dict in (str(stale_out), str(out_dir / "sub" / "dict.txt"), "scrape-out/dict.txt"):
+                    if bad_dict.startswith("scrape-out/"):
+                        os.chdir(tmp)
+                    else:
+                        os.chdir(work_dir)
+                    bad_in_out_argv = [
+                        "testscenarios/demo",
+                        "--scrape-output-dir",
+                        "scrape-out" if bad_dict.startswith("scrape-out/") else str(out_dir),
+                        "--scrape-full-anonymization",
+                        "--scrape-dictionary-file",
+                        bad_dict,
+                    ]
+                    bad_in_out = parser.parse_args(bad_in_out_argv)
+                    for is_mk in (False, True):
+                        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                            testrunner._validate_mode_and_cleanup_flags(
+                                bad_in_out, parser, bad_in_out_argv, is_multikueue=is_mk
+                            )
+                    with self.assertRaisesRegex(ValueError, "must not reside inside"):
+                        scraper_proc.start_cluster_scraper(
+                            Path("cluster-scraper"),
+                            Path("kwok.kubeconfig"),
+                            out_dir if not bad_dict.startswith("scrape-out/") else Path(tmp) / "scrape-out",
+                            interval_sec="10s",
+                            full_anonymization=True,
+                            dictionary_file=bad_dict,
+                        )
+
+                os.chdir(work_dir)
+                captured_cmds: list[list[str]] = []
+
+                def fake_popen(cmd: list[str], **_kwargs: object) -> mock.MagicMock:
+                    captured_cmds.append(list(cmd))
+                    proc = mock.MagicMock()
+                    proc.poll.return_value = None
+                    return proc
+
+                with mock.patch("runner.scraper_proc.subprocess.Popen", side_effect=fake_popen):
+                    cs_handle = scraper_proc.start_cluster_scraper(
+                        Path("cluster-scraper"),
+                        Path("kwok.kubeconfig"),
+                        out_dir,
+                        interval_sec="10s",
+                        full_anonymization=True,
+                        dictionary_file="dict.txt",
+                    )
+                try:
+                    # Relative dictionary resolves relative to cwd (not --scrape-output-dir) and leaves out_dir untouched.
+                    self.assertFalse(stale_cwd.exists())
+                    self.assertTrue(stale_out.exists())
+                    cmd = captured_cmds[-1]
+                    self.assertIn("--full-anonymization", cmd)
+                    self.assertNotIn("--hash-names", cmd)
+                    d_idx = cmd.index("--dictionary-file")
+                    self.assertEqual(cmd[d_idx + 1], str(work_dir.resolve() / "dict.txt"))
+                finally:
+                    cs_handle.log_fh.close()
+                    if cs_handle.ready_file is not None:
+                        cs_handle.ready_file.unlink(missing_ok=True)
             finally:
-                cs_handle.log_fh.close()
-                if cs_handle.ready_file is not None:
-                    cs_handle.ready_file.unlink(missing_ok=True)
+                os.chdir(old_cwd)
 
     def test_full_anonymization_round_trip_scenarios_and_anonymized_bundle(self) -> None:
         scenarios_root = REPO_ROOT / "testscenarios"

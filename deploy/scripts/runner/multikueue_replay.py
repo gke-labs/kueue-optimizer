@@ -103,6 +103,8 @@ from runner.scrape_interval import (
 )
 from runner.scraper_proc import (
     ClusterScraper,
+    multikueue_cluster_dictionary_path,
+    resolve_and_validate_dictionary_path,
     resolve_scraper_binary,
     shared_hash_salt_env,
     start_cluster_scraper,
@@ -1562,12 +1564,10 @@ def _start_scrapers(
             c_mgr = federation.manager if key == MANAGEMENT_CLUSTER_KEY else federation.workers[key]
             dict_for_cluster: Path | None = None
             if raw_dict:
-                base_dict = Path(raw_dict)
-                if base_dict.is_absolute() or len(base_dict.parts) > 1:
-                    resolved_base = base_dict.resolve()
-                    dict_for_cluster = resolved_base.with_name(f"{resolved_base.stem}.{key}{resolved_base.suffix}")
-                else:
-                    dict_for_cluster = (scrape_root / key) / base_dict
+                dict_for_cluster = resolve_and_validate_dictionary_path(
+                    multikueue_cluster_dictionary_path(raw_dict, key),
+                    scrape_root,
+                )
             scrapers.append(
                 start_cluster_scraper(
                     scraper_bin,

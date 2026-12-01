@@ -2411,6 +2411,61 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
             [Path(c["dictionary_file"]).name for c in started],
             ["anon-map.management.txt", "anon-map.worker-01.txt", "anon-map.worker-02.txt"],
         )
+        self.assertTrue(all(Path(c["dictionary_file"]).parent == (root / "dict").resolve() for c in started))
+
+        # Bare relative --scrape-dictionary-file also resolves relative to cwd (never inside --scrape-output-dir).
+        started_rel: list[dict[str, Any]] = []
+
+        def _fake_start_rel(_bin: Path, _kubeconfig: Path, out_dir: Path, **kwargs: Any) -> Any:
+            started_rel.append({"dir": out_dir, **kwargs})
+            return SimpleNamespace(output_dir=out_dir, proc=mock.MagicMock(), log_fh=mock.MagicMock())
+
+        with tempfile.TemporaryDirectory() as rel_cwd_raw:
+            rel_cwd = Path(rel_cwd_raw)
+            args_rel = SimpleNamespace(
+                scrape_output_dir=str(root / "scrapes"),
+                scraper_bin="cluster-scraper",
+                scrape_hash_names=False,
+                scrape_full_anonymization=True,
+                scrape_dictionary_file="bare-dict.txt",
+                scrape_interval_sec=30,
+            )
+            old_cwd = Path.cwd()
+            os.chdir(rel_cwd)
+            try:
+                with (
+                    mock.patch.object(multikueue_replay, "resolve_scraper_binary", return_value=Path("cluster-scraper")),
+                    mock.patch.object(multikueue_replay, "start_cluster_scraper", side_effect=_fake_start_rel),
+                    mock.patch.object(multikueue_replay, "wait_for_scraper_t0_barrier"),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    multikueue_replay._start_scrapers(args_rel, federation, mk_b)
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(
+                [Path(c["dictionary_file"]) for c in started_rel],
+                [
+                    rel_cwd.resolve() / "bare-dict.management.txt",
+                    rel_cwd.resolve() / "bare-dict.worker-01.txt",
+                    rel_cwd.resolve() / "bare-dict.worker-02.txt",
+                ],
+            )
+
+        # Reject MultiKueue dictionary placed inside --scrape-output-dir.
+        args_bad = SimpleNamespace(
+            scrape_output_dir=str(root / "scrapes"),
+            scraper_bin="cluster-scraper",
+            scrape_hash_names=False,
+            scrape_full_anonymization=True,
+            scrape_dictionary_file=str(root / "scrapes" / "anon-map.txt"),
+            scrape_interval_sec=30,
+        )
+        with (
+            mock.patch.object(multikueue_replay, "resolve_scraper_binary", return_value=Path("cluster-scraper")),
+            self.assertRaisesRegex(ValueError, "must not reside inside"),
+        ):
+            multikueue_replay._start_scrapers(args_bad, federation, mk_b)
 
 
 if __name__ == "__main__":

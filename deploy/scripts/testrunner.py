@@ -113,6 +113,7 @@ from runner.scrape_interval import (
 )
 from runner.scraper_proc import (
     ClusterScraper,
+    resolve_and_validate_dictionary_path,
     resolve_scraper_binary,
     start_cluster_scraper,
     stop_cluster_scrapers,
@@ -462,7 +463,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help=(
             "Optional path passed to cluster-scraper --dictionary-file to record '<anonymized> <original>' "
-            "mappings for deanonymization (requires --scrape-output-dir and either --scrape-hash-names or "
+            "mappings for deanonymization; resolved relative to the current working directory and must not "
+            "reside inside --scrape-output-dir (in MultiKueue mode writes '<stem>.<cluster><suffix>' next "
+            "to the resolved path; requires --scrape-output-dir and either --scrape-hash-names or "
             "--scrape-full-anonymization)"
         ),
     )
@@ -539,7 +542,8 @@ def _validate_mode_and_cleanup_flags(
         parser.error("--cleanup-after and --no-cleanup / --keep cannot be combined.")
     raw_dict = str(getattr(args, "scrape_dictionary_file", "") or "").strip()
     if raw_dict:
-        if not str(getattr(args, "scrape_output_dir", "") or "").strip():
+        scrape_out_raw = str(getattr(args, "scrape_output_dir", "") or "").strip()
+        if not scrape_out_raw:
             parser.error("--scrape-dictionary-file requires --scrape-output-dir to be set.")
         if not (
             bool(getattr(args, "scrape_hash_names", False))
@@ -548,6 +552,10 @@ def _validate_mode_and_cleanup_flags(
             parser.error(
                 "--scrape-dictionary-file requires --scrape-hash-names or --scrape-full-anonymization to be enabled."
             )
+        try:
+            resolve_and_validate_dictionary_path(raw_dict, Path(scrape_out_raw))
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if is_multikueue:
         return
@@ -849,7 +857,9 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
             if scrape_out_raw and scraper_bin is not None:
                 scrape_out_dir = Path(scrape_out_raw).resolve()
                 raw_dict = str(getattr(args, "scrape_dictionary_file", "") or "").strip()
-                resolved_dict = Path(raw_dict).resolve() if raw_dict else None
+                resolved_dict = (
+                    resolve_and_validate_dictionary_path(raw_dict, scrape_out_dir) if raw_dict else None
+                )
                 full_anon = bool(getattr(args, "scrape_full_anonymization", False))
                 print(
                     f"==> Starting cluster-scraper at exact chamber t0 -> {scrape_out_dir} "

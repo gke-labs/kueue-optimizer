@@ -122,6 +122,43 @@ func (f *csvLabelsFlag) Set(raw string) error {
 	return nil
 }
 
+func canonicalPathForCheck(path string) string {
+	cleaned := filepath.Clean(path)
+	abs, err := filepath.Abs(cleaned)
+	if err != nil {
+		return cleaned
+	}
+	cur := abs
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isPathInsideDir(targetPath, dirPath string) bool {
+	if strings.TrimSpace(targetPath) == "" || strings.TrimSpace(dirPath) == "" {
+		return false
+	}
+	targetCanon := canonicalPathForCheck(targetPath)
+	dirCanon := canonicalPathForCheck(dirPath)
+	rel, err := filepath.Rel(dirCanon, targetCanon)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
 func parseFlags(progName string, args []string, errOut io.Writer) (Config, float64, int, error) {
 	var (
 		kubeconfig        string
@@ -159,7 +196,7 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	fs.BoolVar(&hashNames, "hash-names", false, "Replace names of workloads, pods, jobs, jobsets, etc. and sensitive/workload label values with per-run HMAC-SHA256 hashes")
 	fs.BoolVar(&sha256Names, "sha256-names", false, "Alias for --hash-names")
 	fs.BoolVar(&fullAnonymization, "full-anonymization", false, "Implies --hash-names and also anonymizes ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system Namespaces (updating all workload/queue/selector references)")
-	fs.StringVar(&dictionaryFile, "dictionary-file", "", "Optional output path (or filename in --output-dir) writing '<anonymized> <original>' mappings for later deanonymization (requires --hash-names or --full-anonymization)")
+	fs.StringVar(&dictionaryFile, "dictionary-file", "", "Optional output path writing '<anonymized> <original>' mappings for later deanonymization; resolved relative to the current working directory and must not reside inside --output-dir (requires --hash-names or --full-anonymization)")
 	fs.StringVar(&pauseImage, "pause-image", DefaultPauseImage, "Pause container image used to replace container command lines")
 	fs.Var(&extraHashLabels, "extra-hash-labels", "Comma-separated additional list of label keys or <domain>/* patterns to hash when --hash-names or --full-anonymization is enabled (may be repeated)")
 	fs.StringVar(&outputDir, "output-dir", ".", "Directory where infra.json, workflows.json, and execution-time.json are created")
@@ -213,19 +250,24 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		return filepath.Join(dir, file)
 	}
 
+	effectiveOutputDir := outputDir
+	if strings.TrimSpace(effectiveOutputDir) == "" {
+		effectiveOutputDir = "."
+	}
 	infraPath := resolveOutputPath(outputDir, infraFile)
 	workflowsPath := resolveOutputPath(outputDir, workflowsFile)
 	execTimePath := resolveOutputPath(outputDir, executionTimeFile)
 	resolvedDict := ""
 	if trimmedDict != "" {
-		resolvedDict = resolveOutputPath(outputDir, trimmedDict)
-		if filepath.Clean(resolvedDict) == filepath.Clean(infraPath) ||
-			filepath.Clean(resolvedDict) == filepath.Clean(workflowsPath) ||
-			filepath.Clean(resolvedDict) == filepath.Clean(execTimePath) {
+		resolvedDict = filepath.Clean(trimmedDict)
+		if isPathInsideDir(resolvedDict, effectiveOutputDir) ||
+			isPathInsideDir(resolvedDict, filepath.Dir(infraPath)) ||
+			isPathInsideDir(resolvedDict, filepath.Dir(workflowsPath)) ||
+			isPathInsideDir(resolvedDict, filepath.Dir(execTimePath)) {
 			if errOut != nil {
-				_, _ = fmt.Fprintf(errOut, "--dictionary-file (%s) must not overlap trace output JSON files\n", resolvedDict)
+				_, _ = fmt.Fprintf(errOut, "--dictionary-file (%s) must not reside inside --output-dir (%s) or trace output directories\n", resolvedDict, effectiveOutputDir)
 			}
-			return Config{}, 0, 0, fmt.Errorf("--dictionary-file (%s) must not overlap trace output JSON files", resolvedDict)
+			return Config{}, 0, 0, fmt.Errorf("--dictionary-file (%s) must not reside inside --output-dir (%s) or trace output directories", resolvedDict, effectiveOutputDir)
 		}
 	}
 

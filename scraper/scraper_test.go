@@ -10544,13 +10544,15 @@ func TestPrintStartupBannerIncludesPriorityClassesAndKueueConfig(t *testing.T) {
 }
 
 func TestParseFlagsAndEnvFullAnonymizationAndDictionary(t *testing.T) {
-	tmpDir := t.TempDir()
+	workDir := t.TempDir()
+	outDir := t.TempDir()
+	t.Chdir(workDir)
 
-	// 1. --full-anonymization implies HashNames=true and resolves relative --dictionary-file in --output-dir.
+	// 1. --full-anonymization implies HashNames=true and resolves relative --dictionary-file against cwd (outside --output-dir).
 	var stderr bytes.Buffer
 	cfg, _, _, err := parseFlags("cluster-scraper", []string{
 		"--full-anonymization",
-		"--output-dir", tmpDir,
+		"--output-dir", outDir,
 		"--dictionary-file", "mapping.dict",
 	}, &stderr)
 	if err != nil {
@@ -10559,9 +10561,8 @@ func TestParseFlagsAndEnvFullAnonymizationAndDictionary(t *testing.T) {
 	if !cfg.HashNames || !cfg.FullAnonymization {
 		t.Fatalf("expected HashNames=true and FullAnonymization=true, got %+v", cfg)
 	}
-	wantDictPath := filepath.Join(tmpDir, "mapping.dict")
-	if cfg.DictionaryFile != wantDictPath {
-		t.Fatalf("expected DictionaryFile=%q, got %q", wantDictPath, cfg.DictionaryFile)
+	if cfg.DictionaryFile != "mapping.dict" {
+		t.Fatalf("expected DictionaryFile=%q (cwd-relative), got %q", "mapping.dict", cfg.DictionaryFile)
 	}
 
 	// Shared salt env var works when only --full-anonymization was passed.
@@ -10585,7 +10586,7 @@ func TestParseFlagsAndEnvFullAnonymizationAndDictionary(t *testing.T) {
 		"Enabled                            : true",
 		"Full Anonymization                 : true",
 		"ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system Namespaces",
-		"Deanonymization Dictionary         : " + wantDictPath,
+		"Deanonymization Dictionary         : mapping.dict",
 	} {
 		if !strings.Contains(banner, want) {
 			t.Errorf("expected startup banner to contain %q, got:\n%s", want, banner)
@@ -10595,11 +10596,11 @@ func TestParseFlagsAndEnvFullAnonymizationAndDictionary(t *testing.T) {
 		t.Fatalf("startup banner leaked hash salt!")
 	}
 
-	// 2. Absolute --dictionary-file path is preserved even with --output-dir.
+	// 2. Absolute --dictionary-file outside --output-dir is preserved.
 	absDict := filepath.Join(t.TempDir(), "abs.dict")
 	cfgAbs, _, _, err := parseFlags("cluster-scraper", []string{
 		"--hash-names",
-		"--output-dir", tmpDir,
+		"--output-dir", outDir,
 		"--dictionary-file", absDict,
 	}, &stderr)
 	if err != nil {
@@ -10617,31 +10618,65 @@ func TestParseFlagsAndEnvFullAnonymizationAndDictionary(t *testing.T) {
 		t.Fatalf("expected error when --dictionary-file is set without --hash-names or --full-anonymization")
 	}
 
-	// 4. --dictionary-file overlapping an output trace JSON path is rejected.
-	stderr.Reset()
-	if _, _, _, err := parseFlags("cluster-scraper", []string{
-		"--full-anonymization",
-		"--output-dir", tmpDir,
-		"--dictionary-file", "infra.json",
-	}, &stderr); err == nil {
-		t.Fatalf("expected error when --dictionary-file overlaps infra.json")
+	// 4. --dictionary-file inside --output-dir or trace output directories is rejected.
+	customTraceDir := filepath.Join(t.TempDir(), "traces")
+	badCases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "inside output-dir directly",
+			args: []string{"--full-anonymization", "--output-dir", outDir, "--dictionary-file", filepath.Join(outDir, "mapping.dict")},
+		},
+		{
+			name: "nested inside output-dir",
+			args: []string{"--full-anonymization", "--output-dir", outDir, "--dictionary-file", filepath.Join(outDir, "sub", "mapping.dict")},
+		},
+		{
+			name: "same path as output-dir",
+			args: []string{"--full-anonymization", "--output-dir", outDir, "--dictionary-file", outDir},
+		},
+		{
+			name: "relative dict in default dot output-dir",
+			args: []string{"--full-anonymization", "--dictionary-file", "mapping.dict"},
+		},
+		{
+			name: "inside custom infra-file directory",
+			args: []string{
+				"--full-anonymization",
+				"--output-dir", outDir,
+				"--infra-file", filepath.Join(customTraceDir, "infra.json"),
+				"--dictionary-file", filepath.Join(customTraceDir, "mapping.dict"),
+			},
+		},
+	}
+	for _, tc := range badCases {
+		stderr.Reset()
+		if _, _, _, err := parseFlags("cluster-scraper", tc.args, &stderr); err == nil {
+			t.Errorf("%s: expected error when --dictionary-file resides inside output directory", tc.name)
+		}
 	}
 }
 
 func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) {
 	t0 := time.Date(2026, 8, 1, 9, 0, 0, 0, time.UTC)
 	tmpDir := t.TempDir()
-	dictPath := filepath.Join(tmpDir, "anon.dict")
+	dictDir := t.TempDir()
+	dictPath := filepath.Join(dictDir, "anon.dict")
+	readyPath := filepath.Join(dictDir, "scraper.ready")
 
 	const (
 		rawNSAlpha        = testSecretNamePrefix + "ns-alpha"
 		rawNSBeta         = testSecretNamePrefix + "ns-beta"
+		rawPostNS         = testSecretNamePrefix + "ns-post-t0"
 		rawCQAlpha        = testSecretNamePrefix + "cq-alpha"
 		rawCQBeta         = testSecretNamePrefix + "cq-beta"
+		rawPostCQ         = testSecretNamePrefix + "cq-post-t0"
 		rawCohort         = testSecretNamePrefix + "cohort-ml"
 		rawParentCohort   = testSecretNamePrefix + "cohort-root"
 		rawLQAlpha        = testSecretNamePrefix + "lq-alpha"
 		rawLQBeta         = testSecretNamePrefix + "lq-beta"
+		rawPostLQ         = testSecretNamePrefix + "lq-post-t0"
 		rawFlavorGPU      = testSecretNamePrefix + "flavor-h100"
 		rawFlavorTPU      = testSecretNamePrefix + "flavor-tpu7x"
 		rawJobSetName     = testSecretNamePrefix + "js-train"
@@ -10652,6 +10687,7 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		rawJobName        = testSecretNamePrefix + "job-eval"
 		rawJobWl          = testSecretNamePrefix + "wl-job-eval"
 		rawJobPod         = testSecretNamePrefix + "pod-eval-0"
+		rawPostJob        = testSecretNamePrefix + "job-post-t0"
 		rawDeployName     = testSecretNamePrefix + "deploy-serve"
 		rawDeployRS       = testSecretNamePrefix + "deploy-serve-rs1"
 		rawDeployWl       = testSecretNamePrefix + "wl-deploy-serve"
@@ -10668,6 +10704,9 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 			Name: rawNSAlpha,
 			Labels: map[string]string{
 				"kubernetes.io/metadata.name":       rawNSAlpha,
+				"name":                              rawNSAlpha,
+				"app.kubernetes.io/name":            rawNSAlpha,
+				"kustomize.toolkit.fluxcd.io/namespace": rawNSAlpha,
 				"team":                              rawSensitiveTeam,
 				"cloud.google.com/gke-cluster-name": "internal-prod-cluster",
 			},
@@ -10692,7 +10731,15 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 				"type":                        "kwok",
 				"accelerator":                 "h100",
 				"topology.kubernetes.io/zone": "us-central1-a",
+				"dedicated":                   rawNSAlpha,
 			},
+		},
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{
+				Key:    "dedicated",
+				Value:  rawNSAlpha,
+				Effect: corev1.TaintEffectNoSchedule,
+			}},
 		},
 		Status: corev1.NodeStatus{
 			Capacity: corev1.ResourceList{
@@ -10738,14 +10785,24 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 			CohortName: kueuev1beta2.CohortReference(rawCohort),
 			NamespaceSelector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{
-					"kubernetes.io/metadata.name": rawNSAlpha,
-					"team":                        rawSensitiveTeam,
+					"kubernetes.io/metadata.name":         rawNSAlpha,
+					"name":                                rawNSAlpha,
+					"app.kubernetes.io/name":              rawNSAlpha,
+					"kustomize.toolkit.fluxcd.io/namespace": rawNSAlpha,
+					"team":                                rawSensitiveTeam,
 				},
-				MatchExpressions: []metav1.LabelSelectorRequirement{{
-					Key:      "kubernetes.io/metadata.name",
-					Operator: metav1.LabelSelectorOpIn,
-					Values:   []string{rawNSAlpha, rawNSBeta, "default"},
-				}},
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{
+						Key:      "kubernetes.io/metadata.name",
+						Operator: metav1.LabelSelectorOpIn,
+						Values:   []string{rawNSAlpha, rawNSBeta, "default"},
+					},
+					{
+						Key:      "kustomize.toolkit.fluxcd.io/namespace",
+						Operator: metav1.LabelSelectorOpIn,
+						Values:   []string{rawNSAlpha, "default"},
+					},
+				},
 			},
 			ResourceGroups: []kueuev1beta2.ResourceGroup{{
 				CoveredResources: []corev1.ResourceName{"cpu", "nvidia.com/gpu"},
@@ -10930,15 +10987,34 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 			Name:              rawJobName,
 			Namespace:         rawNSBeta,
 			CreationTimestamp: metav1.NewTime(t0.Add(2 * time.Second)),
+			Labels: map[string]string{
+				"kueue.x-k8s.io/cluster-queue-name": rawCQBeta,
+				"kueue.x-k8s.io/local-queue-name":   rawLQBeta,
+			},
 			Annotations: map[string]string{
-				KueueQueueLabel: rawLQBeta,
+				KueueQueueLabel:                     rawLQBeta,
+				"kueue.x-k8s.io/cluster-queue-name": rawCQBeta,
 			},
 		},
 		Spec: batchv1.JobSpec{
 			Suspend: ptr.To(true),
 			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: rawNSBeta,
+					Labels: map[string]string{
+						"kueue.x-k8s.io/cluster-queue-name": rawCQBeta,
+						"kueue.x-k8s.io/local-queue-name":   rawLQBeta,
+						"dedicated":                         rawNSAlpha,
+					},
+				},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
+					Tolerations: []corev1.Toleration{{
+						Key:      "dedicated",
+						Operator: corev1.TolerationOpEqual,
+						Value:    rawNSAlpha,
+						Effect:   corev1.TaintEffectNoSchedule,
+					}},
 					Containers: []corev1.Container{{
 						Name:  "eval",
 						Image: testSecretImage,
@@ -11156,10 +11232,11 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 
 	saltSum := sha256.Sum256([]byte(rawSharedSaltSeed))
 	cfg := Config{
-		Interval:           time.Hour,
+		Interval:           40 * time.Millisecond,
 		HashNames:          true,
 		FullAnonymization:  true,
 		DictionaryFile:     dictPath,
+		ReadyFile:          readyPath,
 		HashSalt:           saltSum[:],
 		InfraFile:          filepath.Join(tmpDir, "infra.json"),
 		WorkflowsFile:      filepath.Join(tmpDir, "workflows.json"),
@@ -11171,13 +11248,23 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	done := make(chan error, 1)
 	go func() { done <- scraper.Run(ctx) }()
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
+	readySeen := false
 	for time.Now().Before(deadline) {
-		if scraper.infraLog.Count() >= 10 && scraper.workflowsLog.Count() >= 3 && scraper.execTimeLog.Count() >= 3 {
+		if _, err := os.Stat(readyPath); err == nil && scraper.infraLog.Count() >= 10 && scraper.workflowsLog.Count() >= 3 && scraper.execTimeLog.Count() >= 3 {
+			readySeen = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	if !readySeen {
+		t.Fatalf("timed out waiting for t0 readiness marker and initial logs")
+	}
+	t0DictBytes, err := os.ReadFile(dictPath)
+	if err != nil || !strings.Contains(string(t0DictBytes), rawNSAlpha) {
+		t.Fatalf("expected t0 dictionary on disk right after ready marker, err=%v content=%q", err, string(t0DictBytes))
+	}
+
 	finishedJobWl := jobWl.DeepCopy()
 	finishedJobWl.Status.Conditions = append(finishedJobWl.Status.Conditions, metav1.Condition{
 		Type:               kueuev1beta2.WorkloadFinished,
@@ -11196,6 +11283,78 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+
+	// Emit workflow Update & Deleted events for jobObj (verifying Namespace/LocalQueueName anonymization on Update/Delete).
+	updJob := jobObj.DeepCopy()
+	updJob.ResourceVersion = "10"
+	updJob.Spec.Parallelism = ptr.To(int32(2))
+	if _, err := kubeClient.BatchV1().Jobs(rawNSBeta).Update(ctx, updJob, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("Update jobObj: %v", err)
+	}
+
+	// Create new post-t0 infra + workflow objects and assert mid-run dictionary append BEFORE shutdown.
+	postNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: rawPostNS}}
+	postCQ := &kueuev1beta2.ClusterQueue{ObjectMeta: metav1.ObjectMeta{Name: rawPostCQ}}
+	postLQ := &kueuev1beta2.LocalQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: rawPostLQ, Namespace: rawPostNS},
+		Spec:       kueuev1beta2.LocalQueueSpec{ClusterQueue: kueuev1beta2.ClusterQueueReference(rawPostCQ)},
+	}
+	postJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              rawPostJob,
+			Namespace:         rawPostNS,
+			CreationTimestamp: metav1.NewTime(t0.Add(15 * time.Second)),
+			Labels:            map[string]string{KueueQueueLabel: rawPostLQ, "dedicated": rawPostNS},
+		},
+		Spec: jobObj.Spec,
+	}
+	if _, err := kubeClient.CoreV1().Namespaces().Create(ctx, postNS, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Create postNS: %v", err)
+	}
+	if _, err := kueueClient.KueueV1beta2().ClusterQueues().Create(ctx, postCQ, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Create postCQ: %v", err)
+	}
+	if _, err := kueueClient.KueueV1beta2().LocalQueues(rawPostNS).Create(ctx, postLQ, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Create postLQ: %v", err)
+	}
+	if _, err := kubeClient.BatchV1().Jobs(rawPostNS).Create(ctx, postJob, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Create postJob: %v", err)
+	}
+
+	midRunUpdated := false
+	deadlinePost := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadlinePost) {
+		curDict, _ := os.ReadFile(dictPath)
+		s := string(curDict)
+		if scraper.workflowsLog.Count() >= 5 &&
+			strings.Contains(s, rawPostNS) &&
+			strings.Contains(s, rawPostCQ) &&
+			strings.Contains(s, rawPostLQ) &&
+			strings.Contains(s, rawPostJob) {
+			midRunUpdated = true
+			if !strings.HasPrefix(s, string(t0DictBytes)) {
+				t.Errorf("expected post-t0 dictionary update to preserve t0 prefix cleanly")
+			}
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !midRunUpdated {
+		curDict, _ := os.ReadFile(dictPath)
+		t.Fatalf("dictionary file was not updated mid-run after t0 objects arrived; dict=%q", string(curDict))
+	}
+
+	if err := kubeClient.BatchV1().Jobs(rawNSBeta).Delete(ctx, rawJobName, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("Delete jobObj: %v", err)
+	}
+	deadlineDel := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadlineDel) {
+		if scraper.workflowsLog.Count() >= 6 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("scraper.Run returned error: %v", err)
@@ -11223,10 +11382,10 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 
 	// 1. Assert zero plaintext leakage across all 3 NDJSON logs (every testSecret* & raw infra identifier).
 	secretTokens := []string{
-		rawNSAlpha, rawNSBeta, rawCQAlpha, rawCQBeta, rawCohort, rawParentCohort,
-		rawLQAlpha, rawLQBeta, rawFlavorGPU, rawFlavorTPU,
+		rawNSAlpha, rawNSBeta, rawPostNS, rawCQAlpha, rawCQBeta, rawPostCQ, rawCohort, rawParentCohort,
+		rawLQAlpha, rawLQBeta, rawPostLQ, rawFlavorGPU, rawFlavorTPU,
 		rawJobSetName, rawJobSetRJ, rawFailRule, rawJobSetWl, rawJobSetPod,
-		rawJobName, rawJobWl, rawJobPod, rawDeployName, rawDeployRS, rawDeployWl, rawDeployPod,
+		rawJobName, rawJobWl, rawJobPod, rawPostJob, rawDeployName, rawDeployRS, rawDeployWl, rawDeployPod,
 		rawSysInfraPod, rawKubeSysPod, rawSensitiveTeam, testSecretValue, testSecretImage,
 		"internal-prod-cluster",
 	}
@@ -11258,10 +11417,11 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	}
 	mustMapped := []string{
 		rawNSAlpha, rawNSBeta, rawCQAlpha, rawCQBeta, rawCohort, rawParentCohort,
-		rawLQAlpha, rawLQBeta, rawFlavorGPU, rawFlavorTPU,
+		rawLQAlpha, rawLQBeta, rawPostLQ, rawFlavorGPU, rawFlavorTPU,
 		rawJobSetName, rawJobSetRJ, rawFailRule, rawJobSetWl, rawJobSetPod,
-		rawJobName, rawJobWl, rawJobPod, rawDeployName, rawDeployWl, rawDeployPod,
+		rawJobName, rawJobWl, rawJobPod, rawPostJob, rawDeployName, rawDeployWl, rawDeployPod,
 		rawSysInfraPod, rawKubeSysPod, rawSensitiveTeam,
+		rawNSAlpha, rawNSBeta, rawPostNS, rawCQAlpha, rawCQBeta, rawPostCQ,
 	}
 	for _, orig := range mustMapped {
 		anon, ok := origToAnon[orig]
@@ -11271,6 +11431,24 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		}
 		if len(validation.IsDNS1123Label(anon)) > 0 && !strings.HasPrefix(anon, "h_") && !strings.HasPrefix(anon, "r-") {
 			t.Errorf("anonymized name %q for %q is not a valid DNS label", anon, orig)
+		}
+	}
+	// Verify NO <original> token from the dictionary appears anywhere in the 3 trace JSON files.
+	for _, orig := range func() []string {
+		vals := make([]string, 0, len(origToAnon))
+		for k := range origToAnon {
+			vals = append(vals, k)
+		}
+		return vals
+	}() {
+		for fname, content := range map[string]string{
+			"infra.json":          string(rawInfra),
+			"workflows.json":      string(rawWf),
+			"execution-time.json": string(rawExec),
+		} {
+			if strings.Contains(content, orig) {
+				t.Errorf("%s contains plaintext dictionary original %q", fname, orig)
+			}
 		}
 	}
 	for _, preserved := range []string{"default", "infra-pods", "kube-system", "worker", "main"} {
@@ -11286,11 +11464,15 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	seenLQ := make(map[string]map[string]any)
 	seenRF := make(map[string]map[string]any)
 	seenCohort := make(map[string]map[string]any)
+	seenNodes := make(map[string]map[string]any)
 	seenPods := make(map[string]map[string]any)
 	for _, ev := range infraEvs {
 		pl := ev["payload"].(map[string]any)
 		kind, _ := pl["kind"].(string)
 		switch kind {
+		case "Node":
+			meta := pl["metadata"].(map[string]any)
+			seenNodes[meta["name"].(string)] = pl
 		case "Namespace":
 			meta := pl["metadata"].(map[string]any)
 			seenNS[meta["name"].(string)] = pl
@@ -11322,11 +11504,27 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	anonNSAlpha := origToAnon[rawNSAlpha]
 	anonNSBeta := origToAnon[rawNSBeta]
 	nsAlphaLabels := (seenNS[anonNSAlpha]["metadata"].(map[string]any))["labels"].(map[string]any)
-	if nsAlphaLabels["kubernetes.io/metadata.name"] != anonNSAlpha {
-		t.Errorf("Namespace label kubernetes.io/metadata.name = %v, want %q", nsAlphaLabels["kubernetes.io/metadata.name"], anonNSAlpha)
+	for _, k := range []string{"kubernetes.io/metadata.name", "name", "app.kubernetes.io/name", "kustomize.toolkit.fluxcd.io/namespace"} {
+		if nsAlphaLabels[k] != anonNSAlpha {
+			t.Errorf("Namespace label %s = %v, want %q", k, nsAlphaLabels[k], anonNSAlpha)
+		}
 	}
 	if nsAlphaLabels["team"] != origToAnon[rawSensitiveTeam] {
 		t.Errorf("Namespace label team = %v, want %q", nsAlphaLabels["team"], origToAnon[rawSensitiveTeam])
+	}
+
+	// Node dedicated label & taint matching protected NS name are hashed identically.
+	gotNode := seenNodes["kwok-node-0"]
+	if gotNode == nil {
+		t.Fatalf("missing kwok-node-0 in infra.json")
+	}
+	nodeLabels := (gotNode["metadata"].(map[string]any))["labels"].(map[string]any)
+	if nodeLabels["dedicated"] != anonNSAlpha {
+		t.Errorf("Node label dedicated = %v, want %q", nodeLabels["dedicated"], anonNSAlpha)
+	}
+	nodeTaintVal := (((gotNode["spec"].(map[string]any))["taints"].([]any))[0].(map[string]any))["value"]
+	if nodeTaintVal != anonNSAlpha {
+		t.Errorf("Node taint dedicated value = %v, want %q", nodeTaintVal, anonNSAlpha)
 	}
 
 	// ResourceFlavors, Cohort, ClusterQueues, and LocalQueues cross-reference identically.
@@ -11350,12 +11548,23 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		t.Errorf("ClusterQueue cohortName = %v, want %q", cqAlphaSpec["cohortName"], anonCohort)
 	}
 	nsSel := cqAlphaSpec["namespaceSelector"].(map[string]any)
-	if ml := nsSel["matchLabels"].(map[string]any); ml["kubernetes.io/metadata.name"] != anonNSAlpha || ml["team"] != origToAnon[rawSensitiveTeam] {
-		t.Errorf("ClusterQueue namespaceSelector matchLabels = %v", ml)
+	ml := nsSel["matchLabels"].(map[string]any)
+	for _, k := range []string{"kubernetes.io/metadata.name", "name", "app.kubernetes.io/name", "kustomize.toolkit.fluxcd.io/namespace"} {
+		if ml[k] != anonNSAlpha {
+			t.Errorf("ClusterQueue namespaceSelector matchLabels[%s] = %v, want %q", k, ml[k], anonNSAlpha)
+		}
 	}
-	me := nsSel["matchExpressions"].([]any)[0].(map[string]any)["values"].([]any)
-	if me[0] != anonNSAlpha || me[1] != anonNSBeta || me[2] != "default" {
-		t.Errorf("ClusterQueue namespaceSelector matchExpressions values = %v", me)
+	if ml["team"] != origToAnon[rawSensitiveTeam] {
+		t.Errorf("ClusterQueue namespaceSelector matchLabels[team] = %v, want %q", ml["team"], origToAnon[rawSensitiveTeam])
+	}
+	exprs := nsSel["matchExpressions"].([]any)
+	me0 := exprs[0].(map[string]any)["values"].([]any)
+	if me0[0] != anonNSAlpha || me0[1] != anonNSBeta || me0[2] != "default" {
+		t.Errorf("ClusterQueue namespaceSelector matchExpressions[0] values = %v", me0)
+	}
+	me1 := exprs[1].(map[string]any)["values"].([]any)
+	if me1[0] != anonNSAlpha || me1[1] != "default" {
+		t.Errorf("ClusterQueue namespaceSelector matchExpressions[1] values = %v", me1)
 	}
 	cqFlavors := (((cqAlphaSpec["resourceGroups"].([]any)[0].(map[string]any))["flavors"].([]any))[0].(map[string]any))["name"]
 	if cqFlavors != anonRFGPU {
@@ -11373,6 +11582,12 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	if lqAlphaDoc == nil || (lqAlphaDoc["spec"].(map[string]any))["clusterQueue"] != anonCQAlpha {
 		t.Errorf("LocalQueue lqAlpha cross-reference mismatch: %+v", lqAlphaDoc)
 	}
+	anonPostCQ := origToAnon[rawPostCQ]
+	anonPostNS := origToAnon[rawPostNS]
+	anonPostLQ := origToAnon[rawPostLQ]
+	if seenCQ[anonPostCQ] == nil || seenLQ[anonPostNS+"/"+anonPostLQ] == nil {
+		t.Errorf("missing post-t0 anonymized CQ/LQ in infra.json: seenCQ=%v seenLQ=%v", seenCQ[anonPostCQ] != nil, seenLQ[anonPostNS+"/"+anonPostLQ] != nil)
+	}
 
 	// Pods in infra.json: tenant pods in anonymized namespaces; infra-pods & kube-system preserved.
 	if p := seenPods[origToAnon[rawJobSetPod]]; p == nil || p["namespace"] != anonNSAlpha || p["workloadName"] != origToAnon[rawJobSetWl] {
@@ -11385,14 +11600,39 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		t.Errorf("kube-system pod namespace should remain 'kube-system': %+v", p)
 	}
 
-	// Workflows in workflows.json reference anonymized queues, namespaces, selectors, and affinities.
+	// Workflows in workflows.json reference anonymized queues, namespaces, selectors, templates, Update & Deleted events.
 	wfEvs := readJSONLines[map[string]any](t, rawWf)
-	wfByKind := make(map[string]map[string]any)
+	wfByKey := make(map[string]map[string]any)
+	var sawJobUpdate, sawJobDeleted, sawPostJobNew bool
 	for _, ev := range wfEvs {
 		pl := ev["payload"].(map[string]any)
-		wfByKind[pl["objectKind"].(string)] = pl
+		evType, _ := ev["eventType"].(string)
+		wfByKey[evType+"/"+pl["objectKind"].(string)+"/"+pl["name"].(string)] = pl
+		if pl["objectKind"] == "Job" && pl["name"] == origToAnon[rawJobName] {
+			switch evType {
+			case string(EventUpdate):
+				sawJobUpdate = true
+				if pl["namespace"] != anonNSBeta || pl["localQueueName"] != anonLQBeta {
+					t.Errorf("Job Update event leaked raw namespace/lq: %+v", pl)
+				}
+			case string(EventDeleted):
+				sawJobDeleted = true
+				if pl["namespace"] != anonNSBeta || pl["localQueueName"] != anonLQBeta {
+					t.Errorf("Job Deleted event leaked raw namespace/lq: %+v", pl)
+				}
+			}
+		}
+		if pl["objectKind"] == "Job" && pl["name"] == origToAnon[rawPostJob] && evType == string(EventNew) {
+			sawPostJobNew = true
+			if pl["namespace"] != anonPostNS || pl["localQueueName"] != anonPostLQ {
+				t.Errorf("Post-t0 Job New event mismatch: %+v", pl)
+			}
+		}
 	}
-	gotJS := wfByKind["JobSet"]
+	if !sawJobUpdate || !sawJobDeleted || !sawPostJobNew {
+		t.Fatalf("missing workflow lifecycle events: sawJobUpdate=%v sawJobDeleted=%v sawPostJobNew=%v", sawJobUpdate, sawJobDeleted, sawPostJobNew)
+	}
+	gotJS := wfByKey[string(EventNew)+"/JobSet/"+origToAnon[rawJobSetName]]
 	if gotJS["namespace"] != anonNSAlpha || gotJS["localQueueName"] != anonLQAlpha || gotJS["name"] != origToAnon[rawJobSetName] {
 		t.Errorf("JobSet WorkflowPayload mismatch: %+v", gotJS)
 	}
@@ -11430,7 +11670,30 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		t.Errorf("PodAffinityTerm.LabelSelector = %v, want %q", termLblSel, anonLQAlpha)
 	}
 
-	gotDep := wfByKind["Deployment"]
+	gotJobNew := wfByKey[string(EventNew)+"/Job/"+origToAnon[rawJobName]]
+	jobTopMeta := (gotJobNew["object"].(map[string]any))["metadata"].(map[string]any)
+	jobTopLbls := jobTopMeta["labels"].(map[string]any)
+	jobTopAnns := jobTopMeta["annotations"].(map[string]any)
+	if jobTopLbls["kueue.x-k8s.io/cluster-queue-name"] != anonCQBeta ||
+		jobTopLbls["kueue.x-k8s.io/local-queue-name"] != anonLQBeta ||
+		jobTopAnns["kueue.x-k8s.io/cluster-queue-name"] != anonCQBeta {
+		t.Errorf("Job top-level queue labels/annotations mismatch: lbls=%+v anns=%+v", jobTopLbls, jobTopAnns)
+	}
+	jobTpl := ((gotJobNew["object"].(map[string]any))["spec"].(map[string]any))["template"].(map[string]any)
+	jobTplMeta := jobTpl["metadata"].(map[string]any)
+	if jobTplMeta["namespace"] != anonNSBeta {
+		t.Errorf("Job PodTemplate metadata.namespace = %v, want %q", jobTplMeta["namespace"], anonNSBeta)
+	}
+	jobTplLbls := jobTplMeta["labels"].(map[string]any)
+	if jobTplLbls["dedicated"] != anonNSAlpha {
+		t.Errorf("Job PodTemplate labels mismatch: %+v", jobTplLbls)
+	}
+	jobTplTol := (((jobTpl["spec"].(map[string]any))["tolerations"].([]any))[0]).(map[string]any)
+	if jobTplTol["value"] != anonNSAlpha {
+		t.Errorf("Job PodTemplate toleration dedicated value = %v, want %q", jobTplTol["value"], anonNSAlpha)
+	}
+
+	gotDep := wfByKey[string(EventNew)+"/Deployment/"+origToAnon[rawDeployName]]
 	depObjMap := gotDep["object"].(map[string]any)
 	depSel := (((depObjMap["spec"].(map[string]any))["selector"].(map[string]any))["matchLabels"].(map[string]any))
 	if depSel[KueueQueueLabel] != anonLQBeta || depSel["app"] != origToAnon[rawDeployName] {
@@ -11485,5 +11748,306 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	plainLQ := SanitizeLocalQueue(lqAlpha, plainInfraHasher)
 	if meta := plainLQ["metadata"].(map[string]any); meta["name"] != rawLQAlpha || meta["namespace"] != rawNSAlpha {
 		t.Errorf("plain --hash-names must NOT hash LocalQueue name/ns: got %v", meta)
+	}
+}
+
+func TestSanitizeLabelsSelectorsAnnotationsAcrossModes(t *testing.T) {
+	salt := bytes.Repeat([]byte{0x42}, 32)
+	hashOnly := NewSensitiveDataHasherWithOptions(HasherOptions{Salt: salt, FullAnonymization: false})
+	fullAnon := NewSensitiveDataHasherWithOptions(HasherOptions{Salt: salt, FullAnonymization: true})
+
+	const (
+		rawNS      = testSecretNamePrefix + "ns"
+		rawCQ      = testSecretNamePrefix + "cq"
+		rawLQ      = testSecretNamePrefix + "lq"
+		rawRayJob  = testSecretNamePrefix + "rayjob"
+		rawTenantV = testSecretNamePrefix + "ns" // protected value repeated under unmapped key
+	)
+	registerProtectedName(fullAnon, "Namespace", rawNS)
+	registerProtectedName(fullAnon, "ClusterQueue", rawCQ)
+	registerProtectedName(fullAnon, "LocalQueue", rawLQ)
+
+	type modeCase struct {
+		name               string
+		hasher             SensitiveDataHasher
+		expectRayHashed    bool
+		expectQueueHashed  bool
+		expectTenantHashed bool
+	}
+	modes := []modeCase{
+		{name: "noop", hasher: NewNoopHasher()},
+		{name: "hash-names", hasher: hashOnly, expectRayHashed: true},
+		{name: "full-anonymization", hasher: fullAnon, expectRayHashed: true, expectQueueHashed: true, expectTenantHashed: true},
+	}
+
+	wantVal := func(h SensitiveDataHasher, raw string, hashed bool) string {
+		if !hashed {
+			return raw
+		}
+		return h.HashName(raw)
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			inLabels := map[string]string{
+				"kueue.x-k8s.io/queue-name":              rawLQ,
+				"kueue.x-k8s.io/local-queue-name":        rawLQ,
+				"kueue.x-k8s.io/cluster-queue-name":      rawCQ,
+				"kubernetes.io/metadata.name":            rawNS,
+				"kustomize.toolkit.fluxcd.io/namespace":  rawNS,
+				"ray.io/originated-from-cr-name":         rawRayJob,
+				"dedicated":                              rawTenantV,
+				"topology.kubernetes.io/zone":            rawCQ, // protectedValueMatchingDisabledKey keeps hardware/zone plain
+			}
+			gotLabels := SanitizeLabels(inLabels, tc.hasher)
+			if gotLabels["kueue.x-k8s.io/queue-name"] != wantVal(tc.hasher, rawLQ, tc.expectQueueHashed) {
+				t.Errorf("queue-name = %q", gotLabels["kueue.x-k8s.io/queue-name"])
+			}
+			if gotLabels["kueue.x-k8s.io/local-queue-name"] != wantVal(tc.hasher, rawLQ, tc.expectQueueHashed) {
+				t.Errorf("local-queue-name = %q", gotLabels["kueue.x-k8s.io/local-queue-name"])
+			}
+			if gotLabels["kueue.x-k8s.io/cluster-queue-name"] != wantVal(tc.hasher, rawCQ, tc.expectQueueHashed) {
+				t.Errorf("cluster-queue-name = %q", gotLabels["kueue.x-k8s.io/cluster-queue-name"])
+			}
+			if gotLabels["kubernetes.io/metadata.name"] != wantVal(tc.hasher, rawNS, tc.expectTenantHashed) {
+				t.Errorf("kubernetes.io/metadata.name = %q", gotLabels["kubernetes.io/metadata.name"])
+			}
+			if gotLabels["kustomize.toolkit.fluxcd.io/namespace"] != wantVal(tc.hasher, rawNS, tc.expectTenantHashed) {
+				t.Errorf("kustomize.toolkit.fluxcd.io/namespace = %q", gotLabels["kustomize.toolkit.fluxcd.io/namespace"])
+			}
+			if gotLabels["ray.io/originated-from-cr-name"] != wantVal(tc.hasher, rawRayJob, tc.expectRayHashed) {
+				t.Errorf("ray.io/originated-from-cr-name label = %q", gotLabels["ray.io/originated-from-cr-name"])
+			}
+			if gotLabels["dedicated"] != wantVal(tc.hasher, rawTenantV, tc.expectTenantHashed) {
+				t.Errorf("dedicated label = %q", gotLabels["dedicated"])
+			}
+			if gotLabels["topology.kubernetes.io/zone"] != rawCQ {
+				t.Errorf("topology.kubernetes.io/zone should remain plain, got %q", gotLabels["topology.kubernetes.io/zone"])
+			}
+
+			sel := &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"kueue.x-k8s.io/cluster-queue-name": rawCQ,
+					"kueue.x-k8s.io/local-queue-name":   rawLQ,
+					"dedicated":                         rawNS,
+				},
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "kueue.x-k8s.io/queue-name", Operator: metav1.LabelSelectorOpIn, Values: []string{rawLQ}},
+					{Key: "kueue.x-k8s.io/local-queue-name", Operator: metav1.LabelSelectorOpIn, Values: []string{rawLQ}},
+					{Key: "kueue.x-k8s.io/cluster-queue-name", Operator: metav1.LabelSelectorOpIn, Values: []string{rawCQ}},
+					{Key: "dedicated", Operator: metav1.LabelSelectorOpIn, Values: []string{rawNS}},
+				},
+			}
+			gotSel := SanitizeLabelSelector(sel, tc.hasher)
+			if gotSel.MatchLabels["kueue.x-k8s.io/cluster-queue-name"] != wantVal(tc.hasher, rawCQ, tc.expectQueueHashed) {
+				t.Errorf("selector matchLabels cluster-queue-name = %q", gotSel.MatchLabels["kueue.x-k8s.io/cluster-queue-name"])
+			}
+			if gotSel.MatchExpressions[0].Values[0] != wantVal(tc.hasher, rawLQ, tc.expectQueueHashed) {
+				t.Errorf("selector matchExpressions queue-name = %q", gotSel.MatchExpressions[0].Values[0])
+			}
+			if gotSel.MatchExpressions[1].Values[0] != wantVal(tc.hasher, rawLQ, tc.expectQueueHashed) {
+				t.Errorf("selector matchExpressions local-queue-name = %q", gotSel.MatchExpressions[1].Values[0])
+			}
+			if gotSel.MatchExpressions[2].Values[0] != wantVal(tc.hasher, rawCQ, tc.expectQueueHashed) {
+				t.Errorf("selector matchExpressions cluster-queue-name = %q", gotSel.MatchExpressions[2].Values[0])
+			}
+			if gotSel.MatchExpressions[3].Values[0] != wantVal(tc.hasher, rawNS, tc.expectTenantHashed) {
+				t.Errorf("selector matchExpressions dedicated = %q", gotSel.MatchExpressions[3].Values[0])
+			}
+
+			nsSel := SanitizeNamespaceLabelSelector(&metav1.LabelSelector{
+				MatchLabels: map[string]string{"name": rawNS, "app.kubernetes.io/name": rawNS},
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "name", Operator: metav1.LabelSelectorOpIn, Values: []string{rawNS, "default"}},
+				},
+			}, tc.hasher)
+			if nsSel.MatchLabels["name"] != wantVal(tc.hasher, rawNS, tc.expectTenantHashed) ||
+				nsSel.MatchLabels["app.kubernetes.io/name"] != wantVal(tc.hasher, rawNS, tc.expectTenantHashed) {
+				t.Errorf("namespaceSelector name/app.kubernetes.io/name = %+v", nsSel.MatchLabels)
+			}
+			if nsSel.MatchExpressions[0].Values[0] != wantVal(tc.hasher, rawNS, tc.expectTenantHashed) || nsSel.MatchExpressions[0].Values[1] != "default" {
+				t.Errorf("namespaceSelector matchExpressions = %+v", nsSel.MatchExpressions[0].Values)
+			}
+
+			gotAnn := FilterAnnotations(map[string]string{
+				"kueue.x-k8s.io/queue-name":         rawLQ,
+				"kueue.x-k8s.io/local-queue-name":   rawLQ,
+				"kueue.x-k8s.io/cluster-queue-name": rawCQ,
+				"k8s.io/tenant-hint":                rawNS,
+			}, tc.hasher)
+			if gotAnn["kueue.x-k8s.io/cluster-queue-name"] != wantVal(tc.hasher, rawCQ, tc.expectQueueHashed) ||
+				gotAnn["kueue.x-k8s.io/local-queue-name"] != wantVal(tc.hasher, rawLQ, tc.expectQueueHashed) ||
+				gotAnn["kueue.x-k8s.io/queue-name"] != wantVal(tc.hasher, rawLQ, tc.expectQueueHashed) ||
+				gotAnn["k8s.io/tenant-hint"] != wantVal(tc.hasher, rawNS, tc.expectTenantHashed) {
+				t.Errorf("FilterAnnotations = %+v", gotAnn)
+			}
+			// ray.io/originated-from-cr-name is preserved on labels; annotations follow the Kubernetes/Kueue domain allowlist.
+			if gotRayAnn := FilterAnnotations(map[string]string{"kueue.x-k8s.io/podset-group-name": rawRayJob}, tc.hasher); gotRayAnn["kueue.x-k8s.io/podset-group-name"] != wantVal(tc.hasher, rawRayJob, tc.expectRayHashed) {
+				t.Errorf("FilterAnnotations podset-group-name = %+v", gotRayAnn)
+			}
+		})
+	}
+}
+
+func TestFullAnonymizationSyntheticUpdateAndRelistDeleted(t *testing.T) {
+	t0 := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
+	salt := bytes.Repeat([]byte{0x7a}, 32)
+	const (
+		rawNS   = testSecretNamePrefix + "syn-ns"
+		rawLQ   = testSecretNamePrefix + "syn-lq"
+		rawName = testSecretNamePrefix + "syn-job"
+	)
+
+	s := NewScraper(Config{
+		HashNames:          true,
+		FullAnonymization:  true,
+		HashSalt:           salt,
+		DisableKueueConfig: true,
+	}, nil, nil, nil, nil, nil, nil, nil)
+
+	wantNS := s.hasher.HashNameForKind("Namespace", rawNS)
+	wantLQ := s.hasher.HashNameForKind("LocalQueue", rawLQ)
+	wantName := s.hasher.HashName(rawName)
+	wfKey := "LeaderWorkerSet/" + rawNS + "/" + rawName
+
+	s.mu.Lock()
+	s.ownerStates[wfKey] = WorkloadStateAdmitted
+	s.workflowStates[wfKey] = &trackedWorkflowState{
+		kind:           "LeaderWorkerSet",
+		name:           wantName,
+		rawName:        rawName,
+		namespace:      rawNS,
+		localQueueName: rawLQ,
+		workloadState:  WorkloadStateNotAdmitted,
+		creationTime:   metav1.NewTime(t0),
+		lastPayload:    map[string]any{"kind": "LeaderWorkerSet"},
+	}
+	updates := s.emitSyntheticWorkflowUpdatesLocked(wfKey, "LeaderWorkerSet", rawName, rawNS, t0.Add(1*time.Second))
+	s.mu.Unlock()
+
+	if len(updates) != 1 || updates[0].EventType != EventUpdate {
+		t.Fatalf("expected 1 synthetic EventUpdate, got %+v", updates)
+	}
+	if updates[0].Payload.Namespace != wantNS || updates[0].Payload.LocalQueueName != wantLQ {
+		t.Errorf("synthetic EventUpdate leaked raw namespace/localQueueName: got (%q, %q), want (%q, %q)",
+			updates[0].Payload.Namespace, updates[0].Payload.LocalQueueName, wantNS, wantLQ)
+	}
+
+	tmpDir := t.TempDir()
+	wfLog, err := NewJSONEventLog(filepath.Join(tmpDir, "workflows.json"))
+	if err != nil {
+		t.Fatalf("NewJSONEventLog: %v", err)
+	}
+	s.workflowsLog = wfLog
+	s.reconcileWorkflowDeletionsOnRelist("LeaderWorkerSet", map[string]bool{}, t0.Add(2*time.Second))
+	_ = wfLog.Close()
+
+	rawWf, err := os.ReadFile(filepath.Join(tmpDir, "workflows.json"))
+	if err != nil {
+		t.Fatalf("read workflows.json: %v", err)
+	}
+	evs := readJSONLines[WorkflowEvent](t, rawWf)
+	if len(evs) != 1 || evs[0].EventType != EventDeleted {
+		t.Fatalf("expected 1 relist EventDeleted, got %+v", evs)
+	}
+	if evs[0].Payload.Namespace != wantNS || evs[0].Payload.LocalQueueName != wantLQ {
+		t.Errorf("relist EventDeleted leaked raw namespace/localQueueName: got (%q, %q), want (%q, %q)",
+			evs[0].Payload.Namespace, evs[0].Payload.LocalQueueName, wantNS, wantLQ)
+	}
+	if strings.Contains(string(rawWf), rawNS) || strings.Contains(string(rawWf), rawLQ) || strings.Contains(string(rawWf), rawName) {
+		t.Errorf("workflows.json leaked plaintext tokens:\n%s", string(rawWf))
+	}
+}
+
+func TestDictionaryWriterPermissionsNewlineRejectionAndIncrementalAppend(t *testing.T) {
+	tmpDir := t.TempDir()
+	dictPath := filepath.Join(tmpDir, "anon.dict")
+
+	// Pre-create with overly permissive 0644 mode; syncDictionary must reset it strictly to 0600.
+	if err := os.WriteFile(dictPath, []byte("old stale\n"), 0o644); err != nil {
+		t.Fatalf("seed 0644 file: %v", err)
+	}
+
+	salt := bytes.Repeat([]byte{0x55}, 32)
+	s := NewScraper(Config{
+		HashNames:          true,
+		FullAnonymization:  true,
+		DictionaryFile:     dictPath,
+		HashSalt:           salt,
+		DisableKueueConfig: true,
+	}, nil, nil, nil, nil, nil, nil, nil)
+
+	// Newlines / CR / NUL in original values must be rejected without forging extra dictionary lines.
+	anonA := s.hasher.HashName("alpha")
+	_ = s.hasher.HashName("forged\nh-0000 bad-inject")
+	_ = s.hasher.HashName("cr\rinject")
+	_ = s.hasher.HashName("nul\x00inject")
+
+	if err := s.syncDictionary(); err != nil {
+		t.Fatalf("initial syncDictionary failed: %v", err)
+	}
+	info, err := os.Stat(dictPath)
+	if err != nil {
+		t.Fatalf("stat dictionary: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("expected 0600 permissions even when pre-existing file was 0644, got %o", info.Mode().Perm())
+	}
+	firstBytes, err := os.ReadFile(dictPath)
+	if err != nil {
+		t.Fatalf("read firstBytes: %v", err)
+	}
+	wantFirst := anonA + " alpha\n"
+	if string(firstBytes) != wantFirst {
+		t.Fatalf("unexpected initial dictionary content:\ngot:  %q\nwant: %q", string(firstBytes), wantFirst)
+	}
+
+	// Incremental append: new entry adds only a new line without rewriting earlier lines.
+	anonB := s.hasher.HashName("beta")
+	if err := s.syncDictionary(); err != nil {
+		t.Fatalf("incremental syncDictionary failed: %v", err)
+	}
+	secondBytes, err := os.ReadFile(dictPath)
+	if err != nil {
+		t.Fatalf("read secondBytes: %v", err)
+	}
+	wantSecond := wantFirst + anonB + " beta\n"
+	if string(secondBytes) != wantSecond {
+		t.Fatalf("unexpected incremental dictionary content:\ngot:  %q\nwant: %q", string(secondBytes), wantSecond)
+	}
+
+	// Idempotent no-op when no new entries were recorded.
+	if err := s.syncDictionary(); err != nil {
+		t.Fatalf("noop syncDictionary failed: %v", err)
+	}
+	thirdBytes, err := os.ReadFile(dictPath)
+	if err != nil {
+		t.Fatalf("read thirdBytes: %v", err)
+	}
+	if string(thirdBytes) != wantSecond {
+		t.Fatalf("noop syncDictionary modified file: %q", string(thirdBytes))
+	}
+
+	// Refuse writing or appending through a symlink target.
+	realTarget := filepath.Join(tmpDir, "real-target.txt")
+	if err := os.WriteFile(realTarget, []byte("untouched\n"), 0o600); err != nil {
+		t.Fatalf("write realTarget: %v", err)
+	}
+	symlinkPath := filepath.Join(tmpDir, "symlink.dict")
+	if err := os.Symlink(realTarget, symlinkPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	sLink := NewScraper(Config{
+		HashNames:          true,
+		DictionaryFile:     symlinkPath,
+		HashSalt:           salt,
+		DisableKueueConfig: true,
+	}, nil, nil, nil, nil, nil, nil, nil)
+	sLink.hasher.HashName("gamma")
+	if err := sLink.syncDictionary(); err == nil {
+		t.Errorf("expected error when dictionary path is a symlink")
+	}
+	if targetData, _ := os.ReadFile(realTarget); string(targetData) != "untouched\n" {
+		t.Errorf("symlink target was modified: %q", string(targetData))
 	}
 }

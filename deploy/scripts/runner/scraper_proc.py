@@ -64,6 +64,26 @@ def shared_hash_salt_env(base_env: Mapping[str, str] | None = None) -> dict[str,
     return env
 
 
+def resolve_and_validate_dictionary_path(dictionary_file: str | Path, output_dir: Path) -> Path:
+    """Resolve `dictionary_file` relative to cwd and ensure it does not reside inside `output_dir`."""
+    raw = str(dictionary_file).strip()
+    if not raw:
+        raise ValueError("dictionary_file must not be empty")
+    dict_path = Path(raw).resolve()
+    out_resolved = output_dir.resolve()
+    if dict_path.is_relative_to(out_resolved):
+        raise ValueError(
+            f"--scrape-dictionary-file ({dict_path}) must not reside inside --scrape-output-dir ({out_resolved})"
+        )
+    return dict_path
+
+
+def multikueue_cluster_dictionary_path(base_dictionary: str | Path, cluster_key: str) -> Path:
+    """Derive a per-cluster dictionary path next to `base_dictionary` (resolved relative to cwd)."""
+    resolved = Path(str(base_dictionary).strip()).resolve()
+    return resolved.with_name(f"{resolved.stem}.{cluster_key}{resolved.suffix}")
+
+
 def start_cluster_scraper(
     scraper_bin: Path,
     kubeconfig_path: str | Path,
@@ -79,11 +99,9 @@ def start_cluster_scraper(
     """Clear stale trace files in `output_dir` and start one `cluster-scraper` writing into it."""
     dict_path: Path | None = None
     if dictionary_file is not None and str(dictionary_file).strip():
-        dict_path = Path(dictionary_file)
-        if not dict_path.is_absolute():
-            dict_path = output_dir / dict_path
         if not (hash_names or full_anonymization):
             raise ValueError("--scrape-dictionary-file requires --scrape-hash-names or --scrape-full-anonymization")
+        dict_path = resolve_and_validate_dictionary_path(dictionary_file, output_dir)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     for stale_name in SCRAPER_OUTPUT_FILES:

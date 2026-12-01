@@ -700,31 +700,47 @@ func (s *Scraper) pruneDeletedPodUIDsLocked(now time.Time) {
 }
 
 type initialStartupSnapshot struct {
-	configPayload   map[string]any
-	hasConfig       bool
-	namespaces      []corev1.Namespace
-	namespacesStart time.Time
-	namespacesRV    uint64
-	workloads       []kueuev1beta2.Workload
-	workloadsRV     string
-	jobSets         []jobsetv1alpha2.JobSet
-	jobSetsRV       string
-	jobs            []batchv1.Job
-	jobsRV          string
-	deployments     []appsv1.Deployment
-	deploymentsRV   string
-	replicaSets     []appsv1.ReplicaSet
-	replicaSetsRV   string
-	pods            []corev1.Pod
-	podsStart       time.Time
-	podsRV          string
-	podsListRV      uint64
-	rayJobs         []unstructured.Unstructured
-	rayJobsRV       string
-	lwsList         []unstructured.Unstructured
-	lwsRV           string
-	rayClusters     []unstructured.Unstructured
-	rayClustersRV   string
+	configPayload      map[string]any
+	hasConfig          bool
+	namespaces         []corev1.Namespace
+	namespacesStart    time.Time
+	namespacesRV       uint64
+	clusterQueues      []kueuev1beta2.ClusterQueue
+	clusterQueuesStart time.Time
+	clusterQueuesRV    string
+	hasClusterQueues   bool
+	cohorts            []kueuev1beta2.Cohort
+	cohortsStart       time.Time
+	cohortsRV          string
+	hasCohorts         bool
+	localQueues        []kueuev1beta2.LocalQueue
+	localQueuesStart   time.Time
+	localQueuesRV      string
+	hasLocalQueues     bool
+	resourceFlavors    []kueuev1beta2.ResourceFlavor
+	resourceFlavorsAt  time.Time
+	resourceFlavorsRV  string
+	hasResourceFlavors bool
+	workloads          []kueuev1beta2.Workload
+	workloadsRV        string
+	jobSets            []jobsetv1alpha2.JobSet
+	jobSetsRV          string
+	jobs               []batchv1.Job
+	jobsRV             string
+	deployments        []appsv1.Deployment
+	deploymentsRV      string
+	replicaSets        []appsv1.ReplicaSet
+	replicaSetsRV      string
+	pods               []corev1.Pod
+	podsStart          time.Time
+	podsRV             string
+	podsListRV         uint64
+	rayJobs            []unstructured.Unstructured
+	rayJobsRV          string
+	lwsList            []unstructured.Unstructured
+	lwsRV              string
+	rayClusters        []unstructured.Unstructured
+	rayClustersRV      string
 }
 
 func (s *Scraper) preindexWorkflowMetaLocked(kind, rawName, ns, apiVersion string, meta metav1.Object, managedBy string) {
@@ -924,7 +940,67 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 				log.Printf("WARN failed to list Kueue Workloads at startup: %v", err)
 			}
 		}
+
+		// List Kueue queues/cohorts/flavors once during Phase A so protected names are registered
+		// before Phase B emits any t0 events (and reuse these slices in scrapeInitialInfraAt).
+		snap.clusterQueuesStart = time.Now().UTC()
+		if list, err := s.kueueClient.KueueV1beta2().ClusterQueues().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+			s.clearUnavailable("ClusterQueue")
+			snap.clusterQueues = list.Items
+			snap.clusterQueuesRV = list.ResourceVersion
+			snap.hasClusterQueues = true
+		} else if err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+				s.logUnavailableOnce("ClusterQueue", "listing", err)
+			} else {
+				log.Printf("WARN failed to list ClusterQueues at startup: %v", err)
+			}
+		}
+
+		snap.cohortsStart = time.Now().UTC()
+		if list, err := s.kueueClient.KueueV1beta2().Cohorts().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+			s.clearUnavailable("Cohort")
+			snap.cohorts = list.Items
+			snap.cohortsRV = list.ResourceVersion
+			snap.hasCohorts = true
+		} else if err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+				s.logUnavailableOnce("Cohort", "listing", err)
+			} else {
+				log.Printf("WARN failed to list Cohorts at startup: %v", err)
+			}
+		}
+
+		snap.localQueuesStart = time.Now().UTC()
+		if list, err := s.kueueClient.KueueV1beta2().LocalQueues("").List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+			s.clearUnavailable("LocalQueue")
+			snap.localQueues = list.Items
+			snap.localQueuesRV = list.ResourceVersion
+			snap.hasLocalQueues = true
+		} else if err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+				s.logUnavailableOnce("LocalQueue", "listing", err)
+			} else {
+				log.Printf("WARN failed to list LocalQueues at startup: %v", err)
+			}
+		}
+
+		snap.resourceFlavorsAt = time.Now().UTC()
+		if list, err := s.kueueClient.KueueV1beta2().ResourceFlavors().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+			s.clearUnavailable("ResourceFlavor")
+			snap.resourceFlavors = list.Items
+			snap.resourceFlavorsRV = list.ResourceVersion
+			snap.hasResourceFlavors = true
+		} else if err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+				s.logUnavailableOnce("ResourceFlavor", "listing", err)
+			} else {
+				log.Printf("WARN failed to list ResourceFlavors at startup: %v", err)
+			}
+		}
 	}
+
+	s.registerProtectedNamesFromStartup(&snap)
 
 	// 5. Index all raw cross-reference metadata in memory before emitting any t0 events.
 	s.mu.Lock()
@@ -1033,14 +1109,86 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 	return snap
 }
 
-func writeReadyMarkerFile(path string, t0 time.Time, clusterName string) error {
+func (s *Scraper) registerProtectedNamesFromStartup(snap *initialStartupSnapshot) {
+	if snap == nil || !isFullAnonymization(s.hasher) {
+		return
+	}
+	for i := range snap.namespaces {
+		registerProtectedName(s.hasher, "Namespace", snap.namespaces[i].Name)
+	}
+	for i := range snap.clusterQueues {
+		cq := &snap.clusterQueues[i]
+		registerProtectedName(s.hasher, "ClusterQueue", cq.Name)
+		if cq.Spec.CohortName != "" {
+			registerProtectedName(s.hasher, "Cohort", string(cq.Spec.CohortName))
+		}
+	}
+	for i := range snap.cohorts {
+		registerProtectedName(s.hasher, "Cohort", snap.cohorts[i].Name)
+	}
+	for i := range snap.localQueues {
+		lq := &snap.localQueues[i]
+		registerProtectedName(s.hasher, "LocalQueue", lq.Name)
+		registerProtectedName(s.hasher, "Namespace", lq.Namespace)
+		if lq.Spec.ClusterQueue != "" {
+			registerProtectedName(s.hasher, "ClusterQueue", string(lq.Spec.ClusterQueue))
+		}
+	}
+	for i := range snap.resourceFlavors {
+		registerProtectedName(s.hasher, "ResourceFlavor", snap.resourceFlavors[i].Name)
+	}
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if path == "" {
 		return nil
 	}
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create ready marker directory %s: %w", dir, err)
+			return fmt.Errorf("create directory for %s: %w", path, err)
 		}
+	} else {
+		dir = "."
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to overwrite symlink %s", path)
+	}
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp file for %s: %w", path, err)
+	}
+	tmpPath := f.Name()
+	cleanupTmp := func() {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := f.Chmod(perm); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("chmod temp file %s: %w", tmpPath, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("write temp file %s: %w", tmpPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("sync temp file %s: %w", tmpPath, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp file %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename file %s -> %s: %w", tmpPath, path, err)
+	}
+	return nil
+}
+
+func writeReadyMarkerFile(path string, t0 time.Time, clusterName string) error {
+	if path == "" {
+		return nil
 	}
 	doc := struct {
 		Ready       bool      `json:"ready"`
@@ -1056,30 +1204,7 @@ func writeReadyMarkerFile(path string, t0 time.Time, clusterName string) error {
 		return fmt.Errorf("marshal ready marker: %w", err)
 	}
 	raw = append(raw, '\n')
-	tmpPath := path + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return fmt.Errorf("open temp ready marker %s: %w", tmpPath, err)
-	}
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("write temp ready marker %s: %w", tmpPath, err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("sync temp ready marker %s: %w", tmpPath, err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("close temp ready marker %s: %w", tmpPath, err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("rename ready marker %s -> %s: %w", tmpPath, path, err)
-	}
-	return nil
+	return writeFileAtomic(path, raw, 0o644)
 }
 
 // Run performs a two-phase deterministic startup barrier (Phase A: single-list metadata indexing;
@@ -1236,60 +1361,103 @@ func (s *Scraper) Run(ctx context.Context) error {
 	}
 }
 
+func formatDictionaryLines(entries []DictionaryEntry) ([]byte, error) {
+	var b strings.Builder
+	for _, entry := range entries {
+		if entry.Anonymized == "" || entry.Original == "" ||
+			!isValidDictionaryLineValue(entry.Anonymized) ||
+			strings.ContainsRune(entry.Anonymized, ' ') ||
+			!isValidDictionaryLineValue(entry.Original) {
+			return nil, fmt.Errorf("invalid dictionary entry (%q, %q): contains whitespace or control characters", entry.Anonymized, entry.Original)
+		}
+		_, _ = fmt.Fprintf(&b, "%s %s\n", entry.Anonymized, entry.Original)
+	}
+	return []byte(b.String()), nil
+}
+
 func writeDictionaryFileAtomic(path string, entries []DictionaryEntry) error {
 	if path == "" {
 		return nil
 	}
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create directory for dictionary file %s: %w", path, err)
+	data, err := formatDictionaryLines(entries)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0o600)
+}
+
+func appendDictionaryEntries(path string, newEntries []DictionaryEntry) (recreated bool, err error) {
+	if path == "" || len(newEntries) == 0 {
+		return false, nil
+	}
+	info, statErr := os.Lstat(path)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return true, nil
+		}
+		return false, fmt.Errorf("stat dictionary file %s: %w", path, statErr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing to append to symlink dictionary file %s", path)
+	}
+	data, err := formatDictionaryLines(newEntries)
+	if err != nil {
+		return false, err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return false, fmt.Errorf("open dictionary file %s for append: %w", path, err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return false, fmt.Errorf("chmod dictionary file %s: %w", path, err)
 		}
 	}
-	var b strings.Builder
-	for _, entry := range entries {
-		_, _ = fmt.Fprintf(&b, "%s %s\n", entry.Anonymized, entry.Original)
-	}
-	tmpPath := path + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("open temp dictionary file %s: %w", tmpPath, err)
-	}
-	if _, err := f.WriteString(b.String()); err != nil {
+	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("write temp dictionary file %s: %w", tmpPath, err)
+		return false, fmt.Errorf("append dictionary file %s: %w", path, err)
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("sync temp dictionary file %s: %w", tmpPath, err)
+		return false, fmt.Errorf("sync dictionary file %s: %w", path, err)
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("close temp dictionary file %s: %w", tmpPath, err)
+		return false, fmt.Errorf("close dictionary file %s: %w", path, err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("rename dictionary file %s -> %s: %w", tmpPath, path, err)
-	}
-	return nil
+	return false, nil
 }
 
 func (s *Scraper) syncDictionary() error {
 	if s.cfg.DictionaryFile == "" {
 		return nil
 	}
-	entries := DictionaryEntries(s.hasher)
 	s.dictMu.Lock()
 	defer s.dictMu.Unlock()
-	if s.dictWrittenOnce && len(entries) == s.lastDictCount {
+	if !s.dictWrittenOnce {
+		delta, nextCursor := DictionaryNewEntriesSince(s.hasher, 0)
+		if err := writeDictionaryFileAtomic(s.cfg.DictionaryFile, delta); err != nil {
+			return err
+		}
+		s.lastDictCount = nextCursor
+		s.dictWrittenOnce = true
 		return nil
 	}
-	if err := writeDictionaryFileAtomic(s.cfg.DictionaryFile, entries); err != nil {
+	delta, nextCursor := DictionaryNewEntriesSince(s.hasher, s.lastDictCount)
+	if len(delta) == 0 {
+		return nil
+	}
+	needRecreate, err := appendDictionaryEntries(s.cfg.DictionaryFile, delta)
+	if err != nil {
 		return err
 	}
-	s.lastDictCount = len(entries)
-	s.dictWrittenOnce = true
+	if needRecreate {
+		fullEntries := DictionaryEntries(s.hasher)
+		if err := writeDictionaryFileAtomic(s.cfg.DictionaryFile, fullEntries); err != nil {
+			return err
+		}
+	}
+	s.lastDictCount = nextCursor
 	return nil
 }
 
@@ -1385,6 +1553,55 @@ func (s *Scraper) ScrapeOnce(ctx context.Context) {
 	_ = s.scrapeOnceAt(ctx, time.Now().UTC(), nil)
 }
 
+func (s *Scraper) scrapeKueueInfraAt(ctx context.Context, now time.Time, snap *initialStartupSnapshot) infraScrapeRVs {
+	var out infraScrapeRVs
+	if s.kueueClient == nil {
+		return out
+	}
+	if snap != nil && snap.hasClusterQueues {
+		startAt := snap.clusterQueuesStart
+		if startAt.IsZero() {
+			startAt = snapshotStartTime(now)
+		}
+		out.cqsRV = s.reconcileClusterQueuesList(snap.clusterQueues, now, startAt, snap.clusterQueuesRV)
+	} else {
+		out.cqsRV, _ = s.scrapeClusterQueues(ctx, now)
+	}
+	if snap != nil && snap.hasCohorts {
+		startAt := snap.cohortsStart
+		if startAt.IsZero() {
+			startAt = snapshotStartTime(now)
+		}
+		out.cohortsRV = s.reconcileCohortsList(snap.cohorts, now, startAt, snap.cohortsRV)
+	} else {
+		out.cohortsRV, _ = s.scrapeCohorts(ctx, now)
+	}
+	if snap != nil && snap.hasLocalQueues {
+		startAt := snap.localQueuesStart
+		if startAt.IsZero() {
+			startAt = snapshotStartTime(now)
+		}
+		out.lqsRV = s.reconcileLocalQueuesList(snap.localQueues, now, startAt, snap.localQueuesRV)
+	} else {
+		out.lqsRV, _ = s.scrapeLocalQueues(ctx, now)
+	}
+	if snap != nil && snap.hasResourceFlavors {
+		startAt := snap.resourceFlavorsAt
+		if startAt.IsZero() {
+			startAt = snapshotStartTime(now)
+		}
+		out.flavorsRV = s.reconcileResourceFlavorsList(snap.resourceFlavors, now, startAt, snap.resourceFlavorsRV)
+	} else {
+		out.flavorsRV, _ = s.scrapeResourceFlavors(ctx, now)
+	}
+	out.topologiesRV, _ = s.scrapeTopologies(ctx, now)
+	out.wpcsRV, _ = s.scrapeWorkloadPriorityClasses(ctx, now)
+	out.admissionChecksRV, _ = s.scrapeAdmissionChecks(ctx, now)
+	out.mkConfigsRV, _ = s.scrapeMultiKueueConfigs(ctx, now)
+	out.mkClustersRV, _ = s.scrapeMultiKueueClusters(ctx, now)
+	return out
+}
+
 func (s *Scraper) scrapeInitialInfraAt(ctx context.Context, now time.Time, snap initialStartupSnapshot) infraScrapeRVs {
 	var out infraScrapeRVs
 	out.nodesRV, _ = s.scrapeNodes(ctx, now)
@@ -1403,23 +1620,29 @@ func (s *Scraper) scrapeInitialInfraAt(ctx context.Context, now time.Time, snap 
 			},
 		})
 	}
-	if s.kueueClient != nil {
-		out.cqsRV, _ = s.scrapeClusterQueues(ctx, now)
-		out.cohortsRV, _ = s.scrapeCohorts(ctx, now)
-		out.lqsRV, _ = s.scrapeLocalQueues(ctx, now)
-		out.flavorsRV, _ = s.scrapeResourceFlavors(ctx, now)
-		out.topologiesRV, _ = s.scrapeTopologies(ctx, now)
-		out.wpcsRV, _ = s.scrapeWorkloadPriorityClasses(ctx, now)
-		out.admissionChecksRV, _ = s.scrapeAdmissionChecks(ctx, now)
-		out.mkConfigsRV, _ = s.scrapeMultiKueueConfigs(ctx, now)
-		out.mkClustersRV, _ = s.scrapeMultiKueueClusters(ctx, now)
-	}
+	out = mergeKueueInfraRVs(out, s.scrapeKueueInfraAt(ctx, now, &snap))
 	podsStart := snap.podsStart
 	if podsStart.IsZero() {
 		podsStart = now
 	}
 	s.scrapeScheduledAndRunningPodsWithSnapshot(ctx, now, podsStart, snap.podsListRV, snap.pods)
 	return out
+}
+
+func mergeKueueInfraRVs(dst, src infraScrapeRVs) infraScrapeRVs {
+	if dst.nodesRV == "" {
+		dst.nodesRV = src.nodesRV
+	}
+	dst.cqsRV = src.cqsRV
+	dst.cohortsRV = src.cohortsRV
+	dst.lqsRV = src.lqsRV
+	dst.flavorsRV = src.flavorsRV
+	dst.topologiesRV = src.topologiesRV
+	dst.wpcsRV = src.wpcsRV
+	dst.admissionChecksRV = src.admissionChecksRV
+	dst.mkConfigsRV = src.mkConfigsRV
+	dst.mkClustersRV = src.mkClustersRV
+	return dst
 }
 
 func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods []corev1.Pod) infraScrapeRVs {
@@ -1429,17 +1652,7 @@ func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods
 	s.scrapeRuntimeClasses(ctx, now)
 	s.scrapePriorityClasses(ctx, now)
 	s.scrapeKueueConfiguration(ctx, now)
-	if s.kueueClient != nil {
-		out.cqsRV, _ = s.scrapeClusterQueues(ctx, now)
-		out.cohortsRV, _ = s.scrapeCohorts(ctx, now)
-		out.lqsRV, _ = s.scrapeLocalQueues(ctx, now)
-		out.flavorsRV, _ = s.scrapeResourceFlavors(ctx, now)
-		out.topologiesRV, _ = s.scrapeTopologies(ctx, now)
-		out.wpcsRV, _ = s.scrapeWorkloadPriorityClasses(ctx, now)
-		out.admissionChecksRV, _ = s.scrapeAdmissionChecks(ctx, now)
-		out.mkConfigsRV, _ = s.scrapeMultiKueueConfigs(ctx, now)
-		out.mkClustersRV, _ = s.scrapeMultiKueueClusters(ctx, now)
-	}
+	out = mergeKueueInfraRVs(out, s.scrapeKueueInfraAt(ctx, now, nil))
 	s.scrapeScheduledAndRunningPodsWithSnapshot(ctx, now, now, 0, prelistedPods)
 	_ = s.syncLogs()
 	return out
@@ -1752,6 +1965,24 @@ func scrapeInfraList[T any](
 	listFn func() ([]T, string, error),
 	buildFn func(*T) (key, name, ns, rv string, payload map[string]any, include bool),
 ) (string, error) {
+	return scrapeInfraListWithReconcile(
+		s,
+		kind,
+		now,
+		listFn,
+		func(items []T, ts, listStartedAt time.Time, rv string) string {
+			return reconcileInfraItems(s, kind, ts, listStartedAt, rv, items, nil, buildFn)
+		},
+	)
+}
+
+func scrapeInfraListWithReconcile[T any](
+	s *Scraper,
+	kind string,
+	now time.Time,
+	listFn func() ([]T, string, error),
+	reconcileFn func(items []T, now, listStartedAt time.Time, rv string) string,
+) (string, error) {
 	listStartedAt := snapshotStartTime(now)
 	items, rv, err := listFn()
 	if err != nil {
@@ -1762,7 +1993,23 @@ func scrapeInfraList[T any](
 		}
 		return "", err
 	}
+	return reconcileFn(items, now, listStartedAt, rv), nil
+}
+
+func reconcileInfraItems[T any](
+	s *Scraper,
+	kind string,
+	now time.Time,
+	listStartedAt time.Time,
+	rv string,
+	items []T,
+	preRegisterFn func([]T),
+	buildFn func(*T) (key, name, ns, rv string, payload map[string]any, include bool),
+) string {
 	s.clearUnavailable(kind)
+	if preRegisterFn != nil {
+		preRegisterFn(items)
+	}
 	listRV := parseResourceVersion(rv)
 	current := make(map[string]cachedObject, len(items))
 	for i := range items {
@@ -1781,7 +2028,7 @@ func scrapeInfraList[T any](
 		}
 	}
 	s.reconcileInfraKindAt(kind, now, listStartedAt, listRV, current)
-	return listRVOrZero(rv), nil
+	return listRVOrZero(rv)
 }
 
 func (s *Scraper) scrapeNodes(ctx context.Context, now time.Time) (string, error) {
@@ -1915,6 +2162,11 @@ func (s *Scraper) handleNodeWatchEventAt(eventType watch.EventType, node *corev1
 }
 
 func (s *Scraper) reconcileNamespacesList(items []corev1.Namespace, now, listStartedAt time.Time, listRV uint64) {
+	if isFullAnonymization(s.hasher) {
+		for i := range items {
+			registerProtectedName(s.hasher, "Namespace", items[i].Name)
+		}
+	}
 	current := make(map[string]cachedObject, len(items))
 	nsLblMap := make(map[string]map[string]string, len(items))
 	for i := range items {
@@ -2410,8 +2662,33 @@ func listRVOrZero(rv string) string {
 	return "0"
 }
 
+func (s *Scraper) reconcileClusterQueuesList(items []kueuev1beta2.ClusterQueue, now, listStartedAt time.Time, rv string) string {
+	return reconcileInfraItems(
+		s,
+		"ClusterQueue",
+		now,
+		listStartedAt,
+		rv,
+		items,
+		func(list []kueuev1beta2.ClusterQueue) {
+			if !isFullAnonymization(s.hasher) {
+				return
+			}
+			for i := range list {
+				registerProtectedName(s.hasher, "ClusterQueue", list[i].Name)
+				if list[i].Spec.CohortName != "" {
+					registerProtectedName(s.hasher, "Cohort", string(list[i].Spec.CohortName))
+				}
+			}
+		},
+		func(cq *kueuev1beta2.ClusterQueue) (string, string, string, string, map[string]any, bool) {
+			return cq.Name, cq.Name, "", cq.ResourceVersion, SanitizeClusterQueue(cq, s.hasher), true
+		},
+	)
+}
+
 func (s *Scraper) scrapeClusterQueues(ctx context.Context, now time.Time) (string, error) {
-	return scrapeInfraList(
+	return scrapeInfraListWithReconcile(
 		s,
 		"ClusterQueue",
 		now,
@@ -2422,14 +2699,34 @@ func (s *Scraper) scrapeClusterQueues(ctx context.Context, now time.Time) (strin
 			}
 			return list.Items, list.ResourceVersion, nil
 		},
-		func(cq *kueuev1beta2.ClusterQueue) (string, string, string, string, map[string]any, bool) {
-			return cq.Name, cq.Name, "", cq.ResourceVersion, SanitizeClusterQueue(cq, s.hasher), true
+		s.reconcileClusterQueuesList,
+	)
+}
+
+func (s *Scraper) reconcileCohortsList(items []kueuev1beta2.Cohort, now, listStartedAt time.Time, rv string) string {
+	return reconcileInfraItems(
+		s,
+		"Cohort",
+		now,
+		listStartedAt,
+		rv,
+		items,
+		func(list []kueuev1beta2.Cohort) {
+			if !isFullAnonymization(s.hasher) {
+				return
+			}
+			for i := range list {
+				registerProtectedName(s.hasher, "Cohort", list[i].Name)
+			}
+		},
+		func(cohort *kueuev1beta2.Cohort) (string, string, string, string, map[string]any, bool) {
+			return cohort.Name, cohort.Name, "", cohort.ResourceVersion, SanitizeCohort(cohort, s.hasher), true
 		},
 	)
 }
 
 func (s *Scraper) scrapeCohorts(ctx context.Context, now time.Time) (string, error) {
-	return scrapeInfraList(
+	return scrapeInfraListWithReconcile(
 		s,
 		"Cohort",
 		now,
@@ -2440,14 +2737,38 @@ func (s *Scraper) scrapeCohorts(ctx context.Context, now time.Time) (string, err
 			}
 			return list.Items, list.ResourceVersion, nil
 		},
-		func(cohort *kueuev1beta2.Cohort) (string, string, string, string, map[string]any, bool) {
-			return cohort.Name, cohort.Name, "", cohort.ResourceVersion, SanitizeCohort(cohort, s.hasher), true
+		s.reconcileCohortsList,
+	)
+}
+
+func (s *Scraper) reconcileLocalQueuesList(items []kueuev1beta2.LocalQueue, now, listStartedAt time.Time, rv string) string {
+	return reconcileInfraItems(
+		s,
+		"LocalQueue",
+		now,
+		listStartedAt,
+		rv,
+		items,
+		func(list []kueuev1beta2.LocalQueue) {
+			if !isFullAnonymization(s.hasher) {
+				return
+			}
+			for i := range list {
+				registerProtectedName(s.hasher, "LocalQueue", list[i].Name)
+				registerProtectedName(s.hasher, "Namespace", list[i].Namespace)
+				if list[i].Spec.ClusterQueue != "" {
+					registerProtectedName(s.hasher, "ClusterQueue", string(list[i].Spec.ClusterQueue))
+				}
+			}
+		},
+		func(lq *kueuev1beta2.LocalQueue) (string, string, string, string, map[string]any, bool) {
+			return lq.Namespace + "/" + lq.Name, lq.Name, lq.Namespace, lq.ResourceVersion, SanitizeLocalQueue(lq, s.hasher), true
 		},
 	)
 }
 
 func (s *Scraper) scrapeLocalQueues(ctx context.Context, now time.Time) (string, error) {
-	return scrapeInfraList(
+	return scrapeInfraListWithReconcile(
 		s,
 		"LocalQueue",
 		now,
@@ -2458,14 +2779,34 @@ func (s *Scraper) scrapeLocalQueues(ctx context.Context, now time.Time) (string,
 			}
 			return list.Items, list.ResourceVersion, nil
 		},
-		func(lq *kueuev1beta2.LocalQueue) (string, string, string, string, map[string]any, bool) {
-			return lq.Namespace + "/" + lq.Name, lq.Name, lq.Namespace, lq.ResourceVersion, SanitizeLocalQueue(lq, s.hasher), true
+		s.reconcileLocalQueuesList,
+	)
+}
+
+func (s *Scraper) reconcileResourceFlavorsList(items []kueuev1beta2.ResourceFlavor, now, listStartedAt time.Time, rv string) string {
+	return reconcileInfraItems(
+		s,
+		"ResourceFlavor",
+		now,
+		listStartedAt,
+		rv,
+		items,
+		func(list []kueuev1beta2.ResourceFlavor) {
+			if !isFullAnonymization(s.hasher) {
+				return
+			}
+			for i := range list {
+				registerProtectedName(s.hasher, "ResourceFlavor", list[i].Name)
+			}
+		},
+		func(rf *kueuev1beta2.ResourceFlavor) (string, string, string, string, map[string]any, bool) {
+			return rf.Name, rf.Name, "", rf.ResourceVersion, SanitizeResourceFlavor(rf, s.hasher), true
 		},
 	)
 }
 
 func (s *Scraper) scrapeResourceFlavors(ctx context.Context, now time.Time) (string, error) {
-	return scrapeInfraList(
+	return scrapeInfraListWithReconcile(
 		s,
 		"ResourceFlavor",
 		now,
@@ -2476,9 +2817,7 @@ func (s *Scraper) scrapeResourceFlavors(ctx context.Context, now time.Time) (str
 			}
 			return list.Items, list.ResourceVersion, nil
 		},
-		func(rf *kueuev1beta2.ResourceFlavor) (string, string, string, string, map[string]any, bool) {
-			return rf.Name, rf.Name, "", rf.ResourceVersion, SanitizeResourceFlavor(rf, s.hasher), true
-		},
+		s.reconcileResourceFlavorsList,
 	)
 }
 
@@ -2756,7 +3095,7 @@ func buildScrapedPodPayloadPrecomputed(
 		APIVersion:       "v1",
 		Kind:             "Pod",
 		Name:             hasher.HashName(pod.Name),
-		Namespace:        hashNamespace(hasher, pod.Namespace),
+		Namespace:        hashKindName(hasher, "Namespace", pod.Namespace),
 		Placement:        pod.Spec.NodeName,
 		ResourceRequest:  pm.reqs,
 		SchedulingTime:   pm.schedTime,
@@ -3890,9 +4229,9 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 			wfPayload := WorkflowPayload{
 				ObjectKind:     p.kind,
 				Name:           p.displayName,
-				Namespace:      hashNamespace(s.hasher, p.namespace),
+				Namespace:      hashKindName(s.hasher, "Namespace", p.namespace),
 				CreationTime:   p.creationTime,
-				LocalQueueName: hashLocalQueueName(s.hasher, p.localQueueName),
+				LocalQueueName: hashKindName(s.hasher, "LocalQueue", p.localQueueName),
 				Object:         p.payload,
 			}
 			s.applyWorkflowLinkMeta(&wfPayload, clonedLink)
@@ -3968,9 +4307,9 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 				wfPayload := WorkflowPayload{
 					ObjectKind:     p.kind,
 					Name:           p.displayName,
-					Namespace:      hashNamespace(s.hasher, p.namespace),
+					Namespace:      hashKindName(s.hasher, "Namespace", p.namespace),
 					CreationTime:   p.creationTime,
-					LocalQueueName: hashLocalQueueName(s.hasher, lq),
+					LocalQueueName: hashKindName(s.hasher, "LocalQueue", lq),
 					Object:         p.payload,
 				}
 				s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
@@ -4017,9 +4356,9 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 		wfPayload := WorkflowPayload{
 			ObjectKind:     p.kind,
 			Name:           p.displayName,
-			Namespace:      hashNamespace(s.hasher, p.namespace),
+			Namespace:      hashKindName(s.hasher, "Namespace", p.namespace),
 			CreationTime:   p.creationTime,
-			LocalQueueName: hashLocalQueueName(s.hasher, lq),
+			LocalQueueName: hashKindName(s.hasher, "LocalQueue", lq),
 			Object:         p.payload,
 		}
 		s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
@@ -5214,12 +5553,12 @@ func (s *Scraper) buildExecTimeEventLocked(p execTimeEventParams) ExecutionTimeE
 			ExecutionType:             p.execType,
 			WorkloadName:              s.hasher.HashName(st.rawWorkloadName),
 			WorkloadUID:               s.hasher.HashName(st.rawWorkloadUID),
-			Namespace:                 hashNamespace(s.hasher, st.namespace),
+			Namespace:                 hashKindName(s.hasher, "Namespace", st.namespace),
 			OwnerKind:                 st.rawOwnerKind,
 			OwnerName:                 s.hasher.HashNameForKind(st.rawOwnerKind, st.rawOwnerName),
 			OwnerAPIVersion:           st.rawOwnerAPIVersion,
-			LocalQueueName:            hashLocalQueueName(s.hasher, st.localQueueName),
-			ClusterQueueName:          hashClusterQueueName(s.hasher, st.clusterQueueName),
+			LocalQueueName:            hashKindName(s.hasher, "LocalQueue", st.localQueueName),
+			ClusterQueueName:          hashKindName(s.hasher, "ClusterQueue", st.clusterQueueName),
 			AssignedClusterName:       st.assignedClusterName,
 			NominatedClusterNames:     nominated,
 			MultiKueueOrigin:          st.multiKueueOrigin,
@@ -5457,9 +5796,9 @@ func (s *Scraper) emitSyntheticWorkflowUpdatesLocked(ownerKey, rawOwnerKind, raw
 		wfPayload := WorkflowPayload{
 			ObjectKind:     wfSt.kind,
 			Name:           wfSt.name,
-			Namespace:      hashNamespace(s.hasher, wfSt.namespace),
+			Namespace:      hashKindName(s.hasher, "Namespace", wfSt.namespace),
 			CreationTime:   wfSt.creationTime,
-			LocalQueueName: hashLocalQueueName(s.hasher, wfSt.localQueueName),
+			LocalQueueName: hashKindName(s.hasher, "LocalQueue", wfSt.localQueueName),
 			Object:         wfSt.lastPayload,
 		}
 		s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
@@ -6626,9 +6965,9 @@ func (s *Scraper) reconcileWorkflowDeletionsOnRelist(kind string, presentRawKeys
 		wfPayload := WorkflowPayload{
 			ObjectKind:     st.kind,
 			Name:           st.name,
-			Namespace:      hashNamespace(s.hasher, st.namespace),
+			Namespace:      hashKindName(s.hasher, "Namespace", st.namespace),
 			CreationTime:   st.creationTime,
-			LocalQueueName: hashLocalQueueName(s.hasher, st.localQueueName),
+			LocalQueueName: hashKindName(s.hasher, "LocalQueue", st.localQueueName),
 			Object:         st.lastPayload,
 		}
 		s.applyWorkflowLinkMeta(&wfPayload, st.linkMeta)
