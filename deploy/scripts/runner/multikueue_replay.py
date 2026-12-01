@@ -103,6 +103,8 @@ from runner.scrape_interval import (
 )
 from runner.scraper_proc import (
     ClusterScraper,
+    multikueue_cluster_dictionary_path,
+    resolve_and_validate_dictionary_path,
     resolve_scraper_binary,
     shared_hash_salt_env,
     start_cluster_scraper,
@@ -1550,20 +1552,31 @@ def _start_scrapers(
         return []
     scrape_root = Path(scrape_root_raw).resolve()
     scraper_bin = resolve_scraper_binary(args.scraper_bin)
+    hash_names = bool(getattr(args, "scrape_hash_names", False))
+    full_anon = bool(getattr(args, "scrape_full_anonymization", False))
+    raw_dict = str(getattr(args, "scrape_dictionary_file", "") or "").strip()
     # Every chamber of one run hashes names with the same salt so worker workloads link back to management.
-    env = shared_hash_salt_env() if args.scrape_hash_names else None
+    env = shared_hash_salt_env() if (hash_names or full_anon) else None
     scrapers: list[ClusterScraper] = []
     cluster_items = list(mk_bundle.cluster_bundles())
     try:
         for key, _bundle in cluster_items:
             c_mgr = federation.manager if key == MANAGEMENT_CLUSTER_KEY else federation.workers[key]
+            dict_for_cluster: Path | None = None
+            if raw_dict:
+                dict_for_cluster = resolve_and_validate_dictionary_path(
+                    multikueue_cluster_dictionary_path(raw_dict, key),
+                    scrape_root,
+                )
             scrapers.append(
                 start_cluster_scraper(
                     scraper_bin,
                     c_mgr.kubeconfig_path,
                     scrape_root / key,
                     interval_sec=args.scrape_interval_sec,
-                    hash_names=args.scrape_hash_names,
+                    hash_names=hash_names,
+                    full_anonymization=full_anon,
+                    dictionary_file=dict_for_cluster,
                     cluster_name=key,
                     env=env,
                 )

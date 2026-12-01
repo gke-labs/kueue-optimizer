@@ -24,7 +24,9 @@ import (
 	"log"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -69,9 +71,12 @@ const (
 	KueueMultiKueueWorkerPodLabel         = kueuev1beta2.MultiKueueWorkerWorkloadPodLabel
 	KueueOptimizerTemplateHashAnnot       = "kueue-optimizer.gke.io/template-hash"
 	KueueOptimizerLongRunningPodAnnot     = "kueue-optimizer.gke.io/long-running-pod"
+	KueueOptimizerDeploymentNameAnnot     = "kueue-optimizer.gke.io/deployment-name"
 )
 
-// nonHashedKinds lists object kinds whose names must NEVER be hashed even when --hash-names is enabled.
+// nonHashedKinds lists object kinds whose names are preserved under plain --hash-names
+// (without --full-anonymization). Under --full-anonymization, ClusterQueue, Cohort,
+// LocalQueue, ResourceFlavor, and non-system Namespaces are anonymized as well.
 var nonHashedKinds = map[string]bool{
 	"Namespace":             true,
 	"Node":                  true,
@@ -86,6 +91,25 @@ var nonHashedKinds = map[string]bool{
 	"AdmissionCheck":        true,
 	"MultiKueueConfig":      true,
 	"MultiKueueCluster":     true,
+}
+
+// preservedSystemNamespaces lists built-in Kubernetes, controller, and `kueue-optimizer` chamber
+// system namespaces that carry no tenant identity and must remain plaintext even under
+// --full-anonymization so replay and saturation accounting distinguish system/infra pods cleanly.
+var preservedSystemNamespaces = map[string]bool{
+	"default":         true,
+	"kube-system":     true,
+	"kube-public":     true,
+	"kube-node-lease": true,
+	"kueue-system":    true,
+	"jobset-system":   true,
+	"infra-pods":      true,
+}
+
+// IsPreservedSystemNamespace returns true if ns is empty or one of the standard built-in
+// system/chamber namespaces kept plaintext under --full-anonymization.
+func IsPreservedSystemNamespace(ns string) bool {
+	return ns == "" || preservedSystemNamespaces[ns]
 }
 
 // labelKeysHoldingWorkloadNames lists label keys (all lowercase) whose values represent
@@ -106,6 +130,7 @@ var labelKeysHoldingWorkloadNames = map[string]bool{
 	"leaderworkerset.sigs.k8s.io/name":        true,
 	"leaderworkerset.sigs.k8s.io/leader-name": true,
 	"ray.io/cluster":                          true,
+	"ray.io/originated-from-cr-name":          true,
 	KueuePrebuiltWorkloadLabel:                true,
 	KueuePodGroupNameLabel:                    true,
 	KueueJobUIDLabel:                          true,
@@ -152,6 +177,8 @@ var annotationKeysHoldingWorkloadNames = map[string]bool{
 	KueueWorkloadSliceReplacementForAnnot:        true,
 	KueuePodSetGroupNameAnnot:                    true,
 	KueueJobUIDLabel:                             true,
+	KueueOptimizerDeploymentNameAnnot:            true,
+	"ray.io/originated-from-cr-name":             true,
 	"jobset.sigs.k8s.io/jobset-name":             true,
 	"jobset.sigs.k8s.io/jobset-uid":              true,
 	"jobset.sigs.k8s.io/job-key":                 true,
@@ -227,6 +254,8 @@ var deniedAnnotationKeys = map[string]bool{
 	"kueue-optimizer.gke.io/preempted-t0-resubmit": true,
 	"kueue-optimizer.gke.io/original-name":         true,
 	"kueue-optimizer.gke.io/original-namespace":    true,
+	"kueue-optimizer.gke.io/original-owner-name":   true,
+	"kueue-optimizer.gke.io/original-owner-kind":   true,
 }
 
 // deniedAnnotationPrefixes lists annotation key prefixes (all lowercase) within allowed domains
@@ -406,6 +435,159 @@ func NewRandomHashSalt() []byte {
 	return salt
 }
 
+// DictionaryEntry maps one anonymized identifier produced by a SensitiveDataHasher back to its original value.
+type DictionaryEntry struct {
+	Anonymized string
+	Original   string
+}
+
+type hashDictionary struct {
+	mu                sync.Mutex
+	entries           map[DictionaryEntry]struct{}
+	ordered           []DictionaryEntry
+	warnedInvalidOnce map[string]bool
+}
+
+func newHashDictionary() *hashDictionary {
+	return &hashDictionary{
+		entries: make(map[DictionaryEntry]struct{}),
+	}
+}
+
+func isValidDictionaryLineValue(s string) bool {
+	return !strings.ContainsAny(s, "\r\n\x00")
+}
+
+func sortDictionaryEntries(entries []DictionaryEntry) {
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Anonymized != entries[j].Anonymized {
+			return entries[i].Anonymized < entries[j].Anonymized
+		}
+		return entries[i].Original < entries[j].Original
+	})
+}
+
+func (d *hashDictionary) Record(anonymized, original string) {
+	if d == nil || anonymized == "" || original == "" || anonymized == original {
+		return
+	}
+	if !isValidDictionaryLineValue(anonymized) || strings.ContainsRune(anonymized, ' ') || !isValidDictionaryLineValue(original) {
+		d.mu.Lock()
+		if d.warnedInvalidOnce == nil {
+			d.warnedInvalidOnce = make(map[string]bool)
+		}
+		if !d.warnedInvalidOnce[anonymized] {
+			d.warnedInvalidOnce[anonymized] = true
+			log.Printf("WARN skipping dictionary mapping for %s: original or anonymized value contains newline/control characters", anonymized)
+		}
+		d.mu.Unlock()
+		return
+	}
+	entry := DictionaryEntry{Anonymized: anonymized, Original: original}
+	d.mu.Lock()
+	if _, exists := d.entries[entry]; !exists {
+		d.entries[entry] = struct{}{}
+		d.ordered = append(d.ordered, entry)
+	}
+	d.mu.Unlock()
+}
+
+func (d *hashDictionary) Snapshot() []DictionaryEntry {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	out := slices.Clone(d.ordered)
+	d.mu.Unlock()
+	sortDictionaryEntries(out)
+	return out
+}
+
+func (d *hashDictionary) NewEntriesSince(cursor int) ([]DictionaryEntry, int) {
+	if d == nil {
+		return nil, cursor
+	}
+	d.mu.Lock()
+	if cursor < 0 {
+		cursor = 0
+	}
+	if cursor >= len(d.ordered) {
+		total := len(d.ordered)
+		d.mu.Unlock()
+		return nil, total
+	}
+	delta := slices.Clone(d.ordered[cursor:])
+	total := len(d.ordered)
+	d.mu.Unlock()
+	sortDictionaryEntries(delta)
+	return delta, total
+}
+
+// protectedValueSet tracks raw protected infrastructure/tenant names seen when --full-anonymization
+// is enabled so arbitrary labels, annotations, selectors, taints, and tolerations that repeat a
+// protected Namespace, ClusterQueue, Cohort, LocalQueue, or ResourceFlavor name under an unmapped
+// key are still hashed consistently.
+type protectedValueSet struct {
+	mu   sync.RWMutex
+	vals map[string]bool
+}
+
+func newProtectedValueSet() *protectedValueSet {
+	return &protectedValueSet{vals: make(map[string]bool)}
+}
+
+func isSafeProtectedMatchValue(val string) bool {
+	if val == "" || IsPreservedSystemNamespace(val) {
+		return false
+	}
+	switch val {
+	case "true", "false", "0", "1", "amd64", "arm64", "linux", "windows", "kwok", "Always", "Never", "IfNotPresent":
+		return false
+	}
+	return true
+}
+
+func isProtectedValueKind(kind string) bool {
+	switch kind {
+	case "Namespace", "ClusterQueue", "Cohort", "LocalQueue", "ResourceFlavor":
+		return true
+	}
+	return false
+}
+
+func (p *protectedValueSet) Register(kind, val string) {
+	if p == nil || !isProtectedValueKind(kind) || !isSafeProtectedMatchValue(val) {
+		return
+	}
+	p.mu.RLock()
+	exists := p.vals[val]
+	p.mu.RUnlock()
+	if exists {
+		return
+	}
+	p.mu.Lock()
+	p.vals[val] = true
+	p.mu.Unlock()
+}
+
+func (p *protectedValueSet) Contains(val string) bool {
+	if p == nil || val == "" {
+		return false
+	}
+	p.mu.RLock()
+	ok := p.vals[val]
+	p.mu.RUnlock()
+	return ok
+}
+
+// HasherOptions configures SensitiveDataHasher construction.
+type HasherOptions struct {
+	ExtraLabels       []string
+	Salt              []byte
+	FullAnonymization bool
+	RecordDictionary  bool
+}
+
 // SensitiveDataHasher anonymizes workload/pod/job names and sensitive or workload-referencing
 // label values across scraped infrastructure, workflow, and execution-time records.
 type SensitiveDataHasher interface {
@@ -417,7 +599,99 @@ type SensitiveDataHasher interface {
 	ShouldHashWorkloadLabel(key string) bool
 }
 
-// NoopHasher implements SensitiveDataHasher as a pass-through no-op when hashing (--hash-names) is disabled.
+// FullAnonymizer is an optional extension implemented by SensitiveDataHasher implementations
+// that support --full-anonymization (ClusterQueues, Cohorts, LocalQueues, ResourceFlavors,
+// non-system Namespaces) via HashNameForKind.
+type FullAnonymizer interface {
+	SensitiveDataHasher
+	IsFullAnonymization() bool
+}
+
+type protectedValueHasher interface {
+	registerProtectedValue(kind, val string)
+	isProtectedValue(val string) bool
+}
+
+type unrecordedNameHasher interface {
+	hashNameUnrecorded(val string) string
+}
+
+type failureRuleHasher interface {
+	hashFailurePolicyRuleName(val string) string
+}
+
+type dictionaryProvider interface {
+	DictionaryEntries() []DictionaryEntry
+	DictionaryNewEntriesSince(cursor int) ([]DictionaryEntry, int)
+}
+
+func isFullAnonymization(h SensitiveDataHasher) bool {
+	if fa, ok := h.(FullAnonymizer); ok {
+		return fa.IsFullAnonymization()
+	}
+	return false
+}
+
+func hashKindName(h SensitiveDataHasher, kind, name string) string {
+	if name == "" {
+		return ""
+	}
+	return effectiveHasher(h).HashNameForKind(kind, name)
+}
+
+func registerProtectedName(h SensitiveDataHasher, kind, val string) {
+	if pvh, ok := h.(protectedValueHasher); ok {
+		pvh.registerProtectedValue(kind, val)
+	}
+}
+
+func isProtectedValue(h SensitiveDataHasher, val string) bool {
+	if val == "" {
+		return false
+	}
+	if pvh, ok := h.(protectedValueHasher); ok {
+		return pvh.isProtectedValue(val)
+	}
+	return false
+}
+
+func hashUnrecordedName(h SensitiveDataHasher, val string) string {
+	if uh, ok := h.(unrecordedNameHasher); ok {
+		return uh.hashNameUnrecorded(val)
+	}
+	return effectiveHasher(h).HashName(val)
+}
+
+func hashFailurePolicyRuleName(h SensitiveDataHasher, val string) string {
+	if val == "" {
+		return ""
+	}
+	if fr, ok := h.(failureRuleHasher); ok {
+		return fr.hashFailurePolicyRuleName(val)
+	}
+	return strings.ReplaceAll(effectiveHasher(h).HashName(val), "-", "_")
+}
+
+// DictionaryEntries returns a deterministically sorted snapshot of all
+// (anonymized, original) name mappings recorded by h (nil when recording is disabled).
+func DictionaryEntries(h SensitiveDataHasher) []DictionaryEntry {
+	if dp, ok := h.(dictionaryProvider); ok {
+		return dp.DictionaryEntries()
+	}
+	return nil
+}
+
+// DictionaryNewEntriesSince returns newly recorded dictionary mappings since cursor
+// (sorted within the batch) along with the updated cursor.
+func DictionaryNewEntriesSince(h SensitiveDataHasher, cursor int) ([]DictionaryEntry, int) {
+	if dp, ok := h.(dictionaryProvider); ok {
+		return dp.DictionaryNewEntriesSince(cursor)
+	}
+	return nil, cursor
+}
+
+// NoopHasher implements SensitiveDataHasher and FullAnonymizer as a pass-through no-op
+// when hashing (--hash-names / --full-anonymization) is disabled.
 type NoopHasher struct{}
 
 // NewNoopHasher returns a SensitiveDataHasher that leaves all names and label values in plain text.
@@ -426,6 +700,10 @@ func NewNoopHasher() SensitiveDataHasher {
 }
 
 func (NoopHasher) IsEnabled() bool {
+	return false
+}
+
+func (NoopHasher) IsFullAnonymization() bool {
 	return false
 }
 
@@ -457,17 +735,29 @@ type hmacSensitiveDataHasher struct {
 	extraExactLabels   map[string]bool
 	extraLabelPatterns []string
 	salt               []byte
+	fullAnonymization  bool
+	dict               *hashDictionary
+	protected          *protectedValueSet
 }
 
 // NewSensitiveDataHasher constructs a per-run HMAC-SHA256 SensitiveDataHasher with normalized
 // --extra-hash-labels exact keys and "<domain>/*" domain prefixes and a 256-bit key
 // (generated from OS CSPRNG when salt is empty).
 func NewSensitiveDataHasher(extraLabels []string, salt []byte) SensitiveDataHasher {
+	return NewSensitiveDataHasherWithOptions(HasherOptions{
+		ExtraLabels: extraLabels,
+		Salt:        salt,
+	})
+}
+
+// NewSensitiveDataHasherWithOptions constructs a configurable per-run HMAC-SHA256 hasher
+// supporting optional --full-anonymization and optional dictionary recording.
+func NewSensitiveDataHasherWithOptions(opts HasherOptions) SensitiveDataHasher {
 	var (
 		exactLabels   map[string]bool
 		labelPatterns []string
 	)
-	for _, raw := range extraLabels {
+	for _, raw := range opts.ExtraLabels {
 		entry := strings.ToLower(strings.TrimSpace(raw))
 		if entry == "" {
 			continue
@@ -484,15 +774,26 @@ func NewSensitiveDataHasher(extraLabels []string, salt []byte) SensitiveDataHash
 		exactLabels[entry] = true
 	}
 	var key []byte
-	if len(salt) > 0 {
-		key = slices.Clone(salt)
+	if len(opts.Salt) > 0 {
+		key = slices.Clone(opts.Salt)
 	} else {
 		key = NewRandomHashSalt()
+	}
+	var dict *hashDictionary
+	if opts.RecordDictionary {
+		dict = newHashDictionary()
+	}
+	var protected *protectedValueSet
+	if opts.FullAnonymization {
+		protected = newProtectedValueSet()
 	}
 	return hmacSensitiveDataHasher{
 		extraExactLabels:   exactLabels,
 		extraLabelPatterns: labelPatterns,
 		salt:               key,
+		fullAnonymization:  opts.FullAnonymization,
+		dict:               dict,
+		protected:          protected,
 	}
 }
 
@@ -515,6 +816,49 @@ func (h hmacSensitiveDataHasher) IsEnabled() bool {
 	return true
 }
 
+func (h hmacSensitiveDataHasher) IsFullAnonymization() bool {
+	return h.fullAnonymization
+}
+
+func (h hmacSensitiveDataHasher) DictionaryEntries() []DictionaryEntry {
+	return h.dict.Snapshot()
+}
+
+func (h hmacSensitiveDataHasher) DictionaryNewEntriesSince(cursor int) ([]DictionaryEntry, int) {
+	return h.dict.NewEntriesSince(cursor)
+}
+
+func (h hmacSensitiveDataHasher) registerProtectedValue(kind, val string) {
+	if !h.fullAnonymization {
+		return
+	}
+	h.protected.Register(kind, val)
+}
+
+func (h hmacSensitiveDataHasher) isProtectedValue(val string) bool {
+	if !h.fullAnonymization {
+		return false
+	}
+	return h.protected.Contains(val)
+}
+
+func (h hmacSensitiveDataHasher) hashNameUnrecorded(val string) string {
+	if val == "" {
+		return ""
+	}
+	sum := h.hmacSum(val)
+	return "h-" + hex.EncodeToString(sum[:16])
+}
+
+func (h hmacSensitiveDataHasher) hashFailurePolicyRuleName(val string) string {
+	if val == "" {
+		return ""
+	}
+	anon := strings.ReplaceAll(h.hashNameUnrecorded(val), "-", "_")
+	h.dict.Record(anon, val)
+	return anon
+}
+
 // HashName returns a deterministic, Kubernetes-valid HMAC-SHA256 digest ("h-" + 32 hex chars,
 // 34 chars total <= 63-char Kubernetes DNS/label limit) used consistently for both resource names
 // and label values.
@@ -522,8 +866,9 @@ func (h hmacSensitiveDataHasher) HashName(val string) string {
 	if val == "" {
 		return ""
 	}
-	sum := h.hmacSum(val)
-	return "h-" + hex.EncodeToString(sum[:16])
+	anon := h.hashNameUnrecorded(val)
+	h.dict.Record(anon, val)
+	return anon
 }
 
 func isLowerHex8(s string) bool {
@@ -550,14 +895,30 @@ func (h hmacSensitiveDataHasher) HashPodSetName(val string) string {
 		return val
 	}
 	sum := h.hmacSum("podset:" + val)
-	return "r-" + hex.EncodeToString(sum[:4])
+	anon := "r-" + hex.EncodeToString(sum[:4])
+	h.dict.Record(anon, val)
+	return anon
 }
 
-// HashNameForKind hashes name only if kind is a workload/pod/job/jobset/etc.
-// Names of namespaces, nodes, queues, cohorts, resource flavors, topologies, workload priority classes,
-// priority classes, runtime classes, admission checks, MultiKueueConfigs, and MultiKueueClusters are never hashed.
+// HashNameForKind hashes name according to kind: workloads/pods/jobs/jobsets/etc. are always
+// hashed; ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system Namespaces are
+// hashed when full anonymization is enabled.
 func (h hmacSensitiveDataHasher) HashNameForKind(kind, name string) string {
-	if name == "" || nonHashedKinds[kind] {
+	if name == "" {
+		return ""
+	}
+	if h.fullAnonymization {
+		switch kind {
+		case "Namespace":
+			if IsPreservedSystemNamespace(name) {
+				return name
+			}
+			return h.HashName(name)
+		case "ClusterQueue", "Cohort", "LocalQueue", "ResourceFlavor":
+			return h.HashName(name)
+		}
+	}
+	if nonHashedKinds[kind] {
 		return name
 	}
 	return h.HashName(name)
@@ -625,14 +986,41 @@ func ShouldKeepAnnotation(key string) bool {
 	return shouldKeepAnnotationLower(strings.ToLower(key))
 }
 
+func isProtectedValueMatchingDisabledKey(lowerKey string) bool {
+	if protectedLabelKeys[lowerKey] {
+		return true
+	}
+	switch lowerKey {
+	case "kubernetes.io/arch", "kubernetes.io/os", "kubernetes.io/role", "kubernetes.io/hostname",
+		"beta.kubernetes.io/arch", "beta.kubernetes.io/os", "control-plane",
+		"node.kubernetes.io/instance-type", "beta.kubernetes.io/instance-type",
+		"topology.kubernetes.io/region", "topology.kubernetes.io/zone",
+		"failure-domain.beta.kubernetes.io/region", "failure-domain.beta.kubernetes.io/zone",
+		"cloud.google.com/gke-nodepool",
+		"kueue.x-k8s.io/pod-suspending-parent", "kueue.x-k8s.io/role-hash", "kwok.x-k8s.io/node":
+		return true
+	}
+	return strings.HasPrefix(lowerKey, "node-role.kubernetes.io/") ||
+		(strings.HasPrefix(lowerKey, "kueue-optimizer.gke.io/") && lowerKey != KueueOptimizerDeploymentNameAnnot)
+}
+
+func shouldHashKeyOrProtectedValue(hasher SensitiveDataHasher, lowerKey, val string, fullAnon bool) bool {
+	if hasher.ShouldHashLabel(lowerKey) {
+		return true
+	}
+	return fullAnon && !isProtectedValueMatchingDisabledKey(lowerKey) && isProtectedValue(hasher, val)
+}
+
 // FilterAnnotations retains only allowed Kubernetes, SIG (x-k8s.io / k8s.io), and kueue-optimizer
 // domain annotations (excluding sensitive keys like kubectl.kubernetes.io/last-applied-configuration),
-// and hashes any annotation value that holds a workload/job/pod or PodSet name via hasher.
+// and hashes any annotation value that holds a workload/job/pod, PodSet, or (under --full-anonymization)
+// queue or protected infrastructure/namespace name via hasher.
 func FilterAnnotations(annotations map[string]string, hasher SensitiveDataHasher) map[string]string {
 	if len(annotations) == 0 {
 		return nil
 	}
 	hasher = effectiveHasher(hasher)
+	fullAnon := isFullAnonymization(hasher)
 	filtered := make(map[string]string, len(annotations))
 	for k, v := range annotations {
 		lowerKey := strings.ToLower(k)
@@ -643,6 +1031,17 @@ func FilterAnnotations(annotations map[string]string, hasher SensitiveDataHasher
 			v = hasher.HashPodSetName(v)
 		} else if annotationKeysHoldingWorkloadNames[lowerKey] && v != "" {
 			v = hasher.HashName(v)
+		} else if fullAnon && v != "" {
+			switch lowerKey {
+			case KueueQueueLabel, "kueue.x-k8s.io/local-queue-name":
+				v = hashKindName(hasher, "LocalQueue", v)
+			case "kueue.x-k8s.io/cluster-queue-name":
+				v = hashKindName(hasher, "ClusterQueue", v)
+			default:
+				if !isProtectedValueMatchingDisabledKey(lowerKey) && isProtectedValue(hasher, v) {
+					v = hasher.HashName(v)
+				}
+			}
 		}
 		filtered[k] = v
 	}
@@ -674,11 +1073,31 @@ func FilterLabels(labels map[string]string, deniedKeys []string) map[string]stri
 	return out
 }
 
-func sanitizeLabelsFunc(labels map[string]string, shouldHash func(string) bool, hashPodSets bool, hasher SensitiveDataHasher) map[string]string {
+func sanitizeFullAnonLabelValue(hasher SensitiveDataHasher, lowerKey, val string, matchNamespaceKeys bool) (string, bool) {
+	if val == "" {
+		return "", false
+	}
+	switch lowerKey {
+	case KueueQueueLabel, "kueue.x-k8s.io/local-queue-name":
+		return hashKindName(hasher, "LocalQueue", val), true
+	case "kueue.x-k8s.io/cluster-queue-name":
+		return hashKindName(hasher, "ClusterQueue", val), true
+	case "kubernetes.io/metadata.name", "kustomize.toolkit.fluxcd.io/namespace":
+		return hashKindName(hasher, "Namespace", val), true
+	case "name", "app.kubernetes.io/name":
+		if matchNamespaceKeys {
+			return hashKindName(hasher, "Namespace", val), true
+		}
+	}
+	return "", false
+}
+
+func sanitizeLabelsFunc(labels map[string]string, shouldHash func(string) bool, hashPodSets, matchNamespaceKeys bool, hasher SensitiveDataHasher) map[string]string {
 	if len(labels) == 0 {
 		return nil
 	}
 	hasher = effectiveHasher(hasher)
+	fullAnon := isFullAnonymization(hasher)
 	out := make(map[string]string, len(labels))
 	for k, v := range labels {
 		lowerKey := strings.ToLower(k)
@@ -686,11 +1105,17 @@ func sanitizeLabelsFunc(labels map[string]string, shouldHash func(string) bool, 
 		if deniedNodeLabelKeys[lowerKey] {
 			continue
 		}
+		if fullAnon {
+			if anonVal, handled := sanitizeFullAnonLabelValue(hasher, lowerKey, v, matchNamespaceKeys); handled {
+				out[k] = anonVal
+				continue
+			}
+		}
 		if hashPodSets && labelKeysHoldingPodSetNames[lowerKey] {
 			out[k] = hasher.HashPodSetName(v)
 			continue
 		}
-		if shouldHash(lowerKey) {
+		if shouldHash(lowerKey) || (fullAnon && !isProtectedValueMatchingDisabledKey(lowerKey) && isProtectedValue(hasher, v)) {
 			out[k] = hasher.HashName(v)
 			continue
 		}
@@ -705,17 +1130,18 @@ func sanitizeLabelsFunc(labels map[string]string, shouldHash func(string) bool, 
 // SanitizeLabels strips cloud/cluster-identifying labels (deniedNodeLabelKeys) and hashes sensitive
 // label values (hashedLabelKeys plus any --extra-hash-labels patterns) and workload/job/pod/deployment-
 // referencing label values via hasher while keeping all remaining label keys intact.
-// Queue names (kueue.x-k8s.io/queue-name) are never hashed.
+// Under --full-anonymization, queue and namespace labels and repeated protected names are anonymized as well.
 func SanitizeLabels(labels map[string]string, hasher SensitiveDataHasher) map[string]string {
 	hasher = effectiveHasher(hasher)
-	return sanitizeLabelsFunc(labels, hasher.ShouldHashWorkloadLabel, true, hasher)
+	return sanitizeLabelsFunc(labels, hasher.ShouldHashWorkloadLabel, true, false, hasher)
 }
 
-func sanitizeLabelSelectorInPlace(sel *metav1.LabelSelector, shouldHash func(string) bool, hashPodSets bool, hasher SensitiveDataHasher) {
+func sanitizeLabelSelectorInPlace(sel *metav1.LabelSelector, shouldHash func(string) bool, hashPodSets, matchNamespaceKeys bool, hasher SensitiveDataHasher) {
 	if sel == nil {
 		return
 	}
-	sel.MatchLabels = sanitizeLabelsFunc(sel.MatchLabels, shouldHash, hashPodSets, hasher)
+	fullAnon := isFullAnonymization(hasher)
+	sel.MatchLabels = sanitizeLabelsFunc(sel.MatchLabels, shouldHash, hashPodSets, matchNamespaceKeys, hasher)
 	if len(sel.MatchExpressions) > 0 {
 		kept := make([]metav1.LabelSelectorRequirement, 0, len(sel.MatchExpressions))
 		for i := range sel.MatchExpressions {
@@ -732,6 +1158,18 @@ func sanitizeLabelSelectorInPlace(sel *metav1.LabelSelector, shouldHash func(str
 				for j, v := range expr.Values {
 					expr.Values[j] = hasher.HashName(v)
 				}
+			} else {
+				for j, v := range expr.Values {
+					if fullAnon {
+						if anonVal, handled := sanitizeFullAnonLabelValue(hasher, lowerKey, v, matchNamespaceKeys); handled {
+							expr.Values[j] = anonVal
+							continue
+						}
+						if !isProtectedValueMatchingDisabledKey(lowerKey) && isProtectedValue(hasher, v) {
+							expr.Values[j] = hasher.HashName(v)
+						}
+					}
+				}
 			}
 			kept = append(kept, expr)
 		}
@@ -743,13 +1181,13 @@ func sanitizeLabelSelectorInPlace(sel *metav1.LabelSelector, shouldHash func(str
 	}
 }
 
-func sanitizeLabelSelectorFunc(sel *metav1.LabelSelector, shouldHash func(string) bool, hashPodSets bool, hasher SensitiveDataHasher) *metav1.LabelSelector {
+func sanitizeLabelSelectorFunc(sel *metav1.LabelSelector, shouldHash func(string) bool, hashPodSets, matchNamespaceKeys bool, hasher SensitiveDataHasher) *metav1.LabelSelector {
 	if sel == nil {
 		return nil
 	}
 	hasher = effectiveHasher(hasher)
 	cp := sel.DeepCopy()
-	sanitizeLabelSelectorInPlace(cp, shouldHash, hashPodSets, hasher)
+	sanitizeLabelSelectorInPlace(cp, shouldHash, hashPodSets, matchNamespaceKeys, hasher)
 	return cp
 }
 
@@ -757,22 +1195,30 @@ func sanitizeLabelSelectorFunc(sel *metav1.LabelSelector, shouldHash func(string
 // values on a LabelSelector via hasher so sensitive and workload-referencing label selectors remain consistent.
 func SanitizeLabelSelector(sel *metav1.LabelSelector, hasher SensitiveDataHasher) *metav1.LabelSelector {
 	hasher = effectiveHasher(hasher)
-	return sanitizeLabelSelectorFunc(sel, hasher.ShouldHashWorkloadLabel, true, hasher)
+	return sanitizeLabelSelectorFunc(sel, hasher.ShouldHashWorkloadLabel, true, false, hasher)
 }
 
 // SanitizeInfraLabels strips cloud/cluster-identifying labels (deniedNodeLabelKeys) and hashes
 // sensitive label values (hashedLabelKeys plus --extra-hash-labels) on infrastructure objects via hasher.
 func SanitizeInfraLabels(labels map[string]string, hasher SensitiveDataHasher) map[string]string {
 	hasher = effectiveHasher(hasher)
-	return sanitizeLabelsFunc(labels, hasher.ShouldHashLabel, false, hasher)
+	return sanitizeLabelsFunc(labels, hasher.ShouldHashLabel, false, false, hasher)
 }
 
 // SanitizeInfraLabelSelector strips denied cloud/cluster keys and hashes sensitive MatchLabels and
-// MatchExpressions values on an infrastructure LabelSelector (such as ClusterQueue.spec.namespaceSelector
-// or PodAffinityTerm.namespaceSelector) via hasher.
+// MatchExpressions values on an infrastructure LabelSelector via hasher.
 func SanitizeInfraLabelSelector(sel *metav1.LabelSelector, hasher SensitiveDataHasher) *metav1.LabelSelector {
 	hasher = effectiveHasher(hasher)
-	return sanitizeLabelSelectorFunc(sel, hasher.ShouldHashLabel, false, hasher)
+	return sanitizeLabelSelectorFunc(sel, hasher.ShouldHashLabel, false, false, hasher)
+}
+
+// SanitizeNamespaceLabelSelector sanitizes a LabelSelector targeting Namespaces (such as
+// ClusterQueue.spec.namespaceSelector or PodAffinityTerm.namespaceSelector), additionally hashing
+// legacy/GitOps namespace-identifying keys (name, app.kubernetes.io/name, kustomize.toolkit.fluxcd.io/namespace)
+// consistently with Namespace metadata under --full-anonymization.
+func SanitizeNamespaceLabelSelector(sel *metav1.LabelSelector, hasher SensitiveDataHasher) *metav1.LabelSelector {
+	hasher = effectiveHasher(hasher)
+	return sanitizeLabelSelectorFunc(sel, hasher.ShouldHashLabel, false, true, hasher)
 }
 
 // SanitizeNodeLabels strips cloud/cluster-identifying node labels (deniedNodeLabelKeys) and hashes
@@ -784,15 +1230,18 @@ func SanitizeNodeLabels(labels map[string]string, hasher SensitiveDataHasher) ma
 
 func sanitizeNodeSelectorTermInPlace(term *corev1.NodeSelectorTerm, hasher SensitiveDataHasher) bool {
 	if len(term.MatchExpressions) > 0 {
+		fullAnon := isFullAnonymization(hasher)
 		kept := term.MatchExpressions[:0]
 		for _, expr := range term.MatchExpressions {
 			lowerKey := strings.ToLower(expr.Key)
 			if deniedNodeLabelKeys[lowerKey] {
 				continue
 			}
-			if hasher.ShouldHashLabel(lowerKey) && len(expr.Values) > 0 {
+			if len(expr.Values) > 0 {
 				for i, v := range expr.Values {
-					expr.Values[i] = hasher.HashName(v)
+					if shouldHashKeyOrProtectedValue(hasher, lowerKey, v, fullAnon) {
+						expr.Values[i] = hasher.HashName(v)
+					}
 				}
 			}
 			kept = append(kept, expr)
@@ -807,8 +1256,13 @@ func sanitizeNodeSelectorTermInPlace(term *corev1.NodeSelectorTerm, hasher Sensi
 }
 
 func sanitizePodAffinityTermInPlace(term *corev1.PodAffinityTerm, hasher SensitiveDataHasher) {
-	sanitizeLabelSelectorInPlace(term.LabelSelector, hasher.ShouldHashWorkloadLabel, true, hasher)
-	sanitizeLabelSelectorInPlace(term.NamespaceSelector, hasher.ShouldHashLabel, false, hasher)
+	sanitizeLabelSelectorInPlace(term.LabelSelector, hasher.ShouldHashWorkloadLabel, true, false, hasher)
+	sanitizeLabelSelectorInPlace(term.NamespaceSelector, hasher.ShouldHashLabel, false, true, hasher)
+	if len(term.Namespaces) > 0 && isFullAnonymization(hasher) {
+		for i, ns := range term.Namespaces {
+			term.Namespaces[i] = hashKindName(hasher, "Namespace", ns)
+		}
+	}
 }
 
 // SanitizeAffinity sanitizes NodeAffinity, PodAffinity, and PodAntiAffinity terms consistently with
@@ -880,13 +1334,14 @@ func SanitizeTaints(taints []corev1.Taint, hasher SensitiveDataHasher) []corev1.
 		return nil
 	}
 	hasher = effectiveHasher(hasher)
+	fullAnon := isFullAnonymization(hasher)
 	out := make([]corev1.Taint, len(taints))
 	for i, t := range taints {
 		if t.TimeAdded != nil {
 			ta := *t.TimeAdded
 			t.TimeAdded = &ta
 		}
-		if hasher.ShouldHashLabel(t.Key) && t.Value != "" {
+		if t.Value != "" && shouldHashKeyOrProtectedValue(hasher, strings.ToLower(t.Key), t.Value, fullAnon) {
 			t.Value = hasher.HashName(t.Value)
 		}
 		out[i] = t
@@ -895,19 +1350,20 @@ func SanitizeTaints(taints []corev1.Taint, hasher SensitiveDataHasher) []corev1.
 }
 
 // SanitizeTolerations returns a copy of tolerations with any toleration Value whose Key matches
-// hasher.ShouldHashLabel hashed consistently with Node/ResourceFlavor taints and labels.
+// hasher.ShouldHashLabel (or a protected value under --full-anonymization) hashed consistently with Node/ResourceFlavor taints and labels.
 func SanitizeTolerations(tols []corev1.Toleration, hasher SensitiveDataHasher) []corev1.Toleration {
 	if len(tols) == 0 {
 		return nil
 	}
 	hasher = effectiveHasher(hasher)
+	fullAnon := isFullAnonymization(hasher)
 	out := make([]corev1.Toleration, len(tols))
 	for i, tol := range tols {
 		if tol.TolerationSeconds != nil {
 			sec := *tol.TolerationSeconds
 			tol.TolerationSeconds = &sec
 		}
-		if hasher.ShouldHashLabel(tol.Key) && tol.Value != "" {
+		if tol.Value != "" && shouldHashKeyOrProtectedValue(hasher, strings.ToLower(tol.Key), tol.Value, fullAnon) {
 			tol.Value = hasher.HashName(tol.Value)
 		}
 		out[i] = tol
@@ -998,6 +1454,10 @@ func sanitizeTemplateObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHas
 	if meta.Name != "" {
 		meta.Name = hasher.HashName(meta.Name)
 	}
+	if meta.Namespace != "" {
+		registerProtectedName(hasher, "Namespace", meta.Namespace)
+		meta.Namespace = hashKindName(hasher, "Namespace", meta.Namespace)
+	}
 	if meta.GenerateName != "" {
 		meta.GenerateName = hasher.HashName(meta.GenerateName)
 	}
@@ -1015,6 +1475,10 @@ func SanitizeWorkflowObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHas
 		meta.UID = ""
 	}
 	meta.Name = hasher.HashName(meta.Name)
+	if meta.Namespace != "" {
+		registerProtectedName(hasher, "Namespace", meta.Namespace)
+		meta.Namespace = hashKindName(hasher, "Namespace", meta.Namespace)
+	}
 	if meta.GenerateName != "" {
 		meta.GenerateName = hasher.HashName(meta.GenerateName)
 	}
@@ -1494,12 +1958,20 @@ func SanitizePodSetAssignmentsForPodGroup(in []kueuev1beta2.PodSetAssignment, is
 		return nil
 	}
 	hasher = effectiveHasher(hasher)
+	fullAnon := isFullAnonymization(hasher)
 	out := make([]kueuev1beta2.PodSetAssignment, len(in))
 	for i := range in {
 		out[i] = *in[i].DeepCopy()
 		rawName := string(out[i].Name)
 		if !(isPodGroup && isLowerHex8(rawName)) {
 			out[i].Name = kueuev1beta2.PodSetReference(hasher.HashPodSetName(rawName))
+		}
+		if fullAnon && len(out[i].Flavors) > 0 {
+			for resName, flvName := range out[i].Flavors {
+				if flvName != "" {
+					out[i].Flavors[resName] = kueuev1beta2.ResourceFlavorReference(hashKindName(hasher, "ResourceFlavor", string(flvName)))
+				}
+			}
 		}
 		ta := out[i].TopologyAssignment
 		if ta == nil {
@@ -1539,11 +2011,12 @@ func SanitizePodSetAssignmentsForPodGroup(in []kueuev1beta2.PodSetAssignment, is
 		for sIdx := range ta.Slices {
 			sl := &ta.Slices[sIdx]
 			for lIdx := range sl.ValuesPerLevel {
-				if lIdx >= len(ta.Levels) || !hasher.ShouldHashLabel(ta.Levels[lIdx]) {
+				if lIdx >= len(ta.Levels) {
 					continue
 				}
+				lowerLvl := strings.ToLower(ta.Levels[lIdx])
 				lv := &sl.ValuesPerLevel[lIdx]
-				if lv.Universal != nil {
+				if lv.Universal != nil && shouldHashKeyOrProtectedValue(hasher, lowerLvl, *lv.Universal, fullAnon) {
 					hashed := hasher.HashName(*lv.Universal)
 					lv.Universal = &hashed
 				}
@@ -1555,13 +2028,30 @@ func SanitizePodSetAssignmentsForPodGroup(in []kueuev1beta2.PodSetAssignment, is
 					if lv.Individual.Suffix != nil {
 						sfx = *lv.Individual.Suffix
 					}
-					hashedRoots := make([]string, len(lv.Individual.Roots))
-					for rIdx, r := range lv.Individual.Roots {
-						hashedRoots[rIdx] = hasher.HashName(pfx + r + sfx)
+					keyMatches := hasher.ShouldHashLabel(lowerLvl)
+					anyMatched := keyMatches
+					if !keyMatches && fullAnon && !isProtectedValueMatchingDisabledKey(lowerLvl) {
+						for _, r := range lv.Individual.Roots {
+							if isProtectedValue(hasher, pfx+r+sfx) {
+								anyMatched = true
+								break
+							}
+						}
 					}
-					lv.Individual.Prefix = nil
-					lv.Individual.Suffix = nil
-					lv.Individual.Roots = hashedRoots
+					if anyMatched {
+						hashedRoots := make([]string, len(lv.Individual.Roots))
+						for rIdx, r := range lv.Individual.Roots {
+							full := pfx + r + sfx
+							if keyMatches || isProtectedValue(hasher, full) {
+								hashedRoots[rIdx] = hasher.HashName(full)
+							} else {
+								hashedRoots[rIdx] = full
+							}
+						}
+						lv.Individual.Prefix = nil
+						lv.Individual.Suffix = nil
+						lv.Individual.Roots = hashedRoots
+					}
 				}
 			}
 		}
@@ -1607,7 +2097,7 @@ func BuildScrapedPodPayloadWithLinkage(
 		APIVersion:       "v1",
 		Kind:             "Pod",
 		Name:             hasher.HashName(pod.Name),
-		Namespace:        pod.Namespace,
+		Namespace:        hashKindName(hasher, "Namespace", pod.Namespace),
 		Placement:        pod.Spec.NodeName,
 		ResourceRequest:  ComputePodResourceRequest(pod),
 		SchedulingTime:   ExtractPodSchedulingTime(pod),
@@ -1620,6 +2110,18 @@ func BuildScrapedPodPayloadWithLinkage(
 		IsTAS:            linkage.IsTAS,
 		MultiKueueOrigin: linkage.MultiKueueOrigin,
 	}
+}
+
+func sanitizeNamespaceObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
+	hasher = effectiveHasher(hasher)
+	meta.ManagedFields = nil
+	meta.Finalizers = nil
+	if hasher.IsEnabled() {
+		meta.UID = ""
+	}
+	meta.Annotations = FilterAnnotations(meta.Annotations, hasher)
+	meta.Labels = sanitizeLabelsFunc(meta.Labels, hasher.ShouldHashLabel, false, true, hasher)
+	meta.OwnerReferences = SanitizeOwnerReferences(meta.OwnerReferences, hasher)
 }
 
 func sanitizeInfraObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
@@ -1680,68 +2182,151 @@ func SanitizeNode(node *corev1.Node, hasher SensitiveDataHasher) map[string]any 
 }
 
 // SanitizeNamespace prepares a Namespace for infra.json (filtering annotations, stripping cloud labels
-// and spec.finalizers, hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
+// and spec.finalizers, hashing sensitive/--extra-hash-labels values via hasher, anonymizing non-system
+// namespace names under --full-anonymization, and omitting status).
 func SanitizeNamespace(ns *corev1.Namespace, hasher SensitiveDataHasher) map[string]any {
 	if ns == nil {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	cp := ns.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}
-	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
+	registerProtectedName(hasher, "Namespace", cp.Name)
+	cp.Name = hashKindName(hasher, "Namespace", cp.Name)
+	sanitizeNamespaceObjectMeta(&cp.ObjectMeta, hasher)
 	cp.Spec.Finalizers = nil
 	cp.Status = corev1.NamespaceStatus{}
 	return toMapWithoutStatus(cp)
 }
 
 // SanitizeClusterQueue prepares a ClusterQueue for infra.json (filtering annotations, stripping cloud labels,
-// hashing sensitive/--extra-hash-labels values including spec.namespaceSelector via hasher, and omitting status).
+// hashing sensitive/--extra-hash-labels values including spec.namespaceSelector via hasher, anonymizing
+// ClusterQueue/Cohort/ResourceFlavor references under --full-anonymization, and omitting status).
 func SanitizeClusterQueue(cq *kueuev1beta2.ClusterQueue, hasher SensitiveDataHasher) map[string]any {
 	if cq == nil {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	cp := cq.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "ClusterQueue"}
+	registerProtectedName(hasher, "ClusterQueue", cp.Name)
+	if cp.Spec.CohortName != "" {
+		registerProtectedName(hasher, "Cohort", string(cp.Spec.CohortName))
+	}
+	for i := range cp.Spec.ResourceGroups {
+		for j := range cp.Spec.ResourceGroups[i].Flavors {
+			registerProtectedName(hasher, "ResourceFlavor", string(cp.Spec.ResourceGroups[i].Flavors[j].Name))
+		}
+	}
+	cp.Name = hashKindName(hasher, "ClusterQueue", cp.Name)
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
-	cp.Spec.NamespaceSelector = SanitizeInfraLabelSelector(cp.Spec.NamespaceSelector, hasher)
+	cp.Spec.NamespaceSelector = SanitizeNamespaceLabelSelector(cp.Spec.NamespaceSelector, hasher)
+	if isFullAnonymization(hasher) {
+		if cp.Spec.CohortName != "" {
+			cp.Spec.CohortName = kueuev1beta2.CohortReference(hashKindName(hasher, "Cohort", string(cp.Spec.CohortName)))
+		}
+		for i := range cp.Spec.ResourceGroups {
+			for j := range cp.Spec.ResourceGroups[i].Flavors {
+				flvName := string(cp.Spec.ResourceGroups[i].Flavors[j].Name)
+				if flvName != "" {
+					cp.Spec.ResourceGroups[i].Flavors[j].Name = kueuev1beta2.ResourceFlavorReference(hashKindName(hasher, "ResourceFlavor", flvName))
+				}
+			}
+		}
+		if cp.Spec.AdmissionChecksStrategy != nil {
+			for i := range cp.Spec.AdmissionChecksStrategy.AdmissionChecks {
+				acRule := &cp.Spec.AdmissionChecksStrategy.AdmissionChecks[i]
+				for j := range acRule.OnFlavors {
+					flvName := string(acRule.OnFlavors[j])
+					if flvName != "" {
+						registerProtectedName(hasher, "ResourceFlavor", flvName)
+						acRule.OnFlavors[j] = kueuev1beta2.ResourceFlavorReference(hashKindName(hasher, "ResourceFlavor", flvName))
+					}
+				}
+			}
+		}
+	}
 	cp.Status = kueuev1beta2.ClusterQueueStatus{}
 	return toMapWithoutStatus(cp)
 }
 
 // SanitizeCohort prepares a Cohort for infra.json (filtering annotations, stripping cloud labels,
-// hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
+// hashing sensitive/--extra-hash-labels values via hasher, anonymizing Cohort/ResourceFlavor
+// names under --full-anonymization, and omitting status).
 func SanitizeCohort(cohort *kueuev1beta2.Cohort, hasher SensitiveDataHasher) map[string]any {
 	if cohort == nil {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	cp := cohort.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "Cohort"}
+	registerProtectedName(hasher, "Cohort", cp.Name)
+	if cp.Spec.ParentName != "" {
+		registerProtectedName(hasher, "Cohort", string(cp.Spec.ParentName))
+	}
+	for i := range cp.Spec.ResourceGroups {
+		for j := range cp.Spec.ResourceGroups[i].Flavors {
+			registerProtectedName(hasher, "ResourceFlavor", string(cp.Spec.ResourceGroups[i].Flavors[j].Name))
+		}
+	}
+	cp.Name = hashKindName(hasher, "Cohort", cp.Name)
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
+	if isFullAnonymization(hasher) {
+		if cp.Spec.ParentName != "" {
+			cp.Spec.ParentName = kueuev1beta2.CohortReference(hashKindName(hasher, "Cohort", string(cp.Spec.ParentName)))
+		}
+		for i := range cp.Spec.ResourceGroups {
+			for j := range cp.Spec.ResourceGroups[i].Flavors {
+				flvName := string(cp.Spec.ResourceGroups[i].Flavors[j].Name)
+				if flvName != "" {
+					cp.Spec.ResourceGroups[i].Flavors[j].Name = kueuev1beta2.ResourceFlavorReference(hashKindName(hasher, "ResourceFlavor", flvName))
+				}
+			}
+		}
+	}
 	cp.Status = kueuev1beta2.CohortStatus{}
 	return toMapWithoutStatus(cp)
 }
 
 // SanitizeLocalQueue prepares a LocalQueue for infra.json (filtering annotations, stripping cloud labels,
-// hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
+// hashing sensitive/--extra-hash-labels values via hasher, anonymizing LocalQueue/Namespace/ClusterQueue
+// references under --full-anonymization, and omitting status).
 func SanitizeLocalQueue(lq *kueuev1beta2.LocalQueue, hasher SensitiveDataHasher) map[string]any {
 	if lq == nil {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	cp := lq.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "LocalQueue"}
+	registerProtectedName(hasher, "LocalQueue", cp.Name)
+	registerProtectedName(hasher, "Namespace", cp.Namespace)
+	if cp.Spec.ClusterQueue != "" {
+		registerProtectedName(hasher, "ClusterQueue", string(cp.Spec.ClusterQueue))
+	}
+	cp.Name = hashKindName(hasher, "LocalQueue", cp.Name)
+	if cp.Namespace != "" {
+		cp.Namespace = hashKindName(hasher, "Namespace", cp.Namespace)
+	}
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
+	if isFullAnonymization(hasher) && cp.Spec.ClusterQueue != "" {
+		cp.Spec.ClusterQueue = kueuev1beta2.ClusterQueueReference(hashKindName(hasher, "ClusterQueue", string(cp.Spec.ClusterQueue)))
+	}
 	cp.Status = kueuev1beta2.LocalQueueStatus{}
 	return toMapWithoutStatus(cp)
 }
 
 // SanitizeResourceFlavor prepares a ResourceFlavor for infra.json (filtering annotations, stripping cloud labels,
 // hashing sensitive/--extra-hash-labels values including spec.nodeLabels, spec.nodeTaints, and spec.tolerations
-// via hasher, and omitting status).
+// via hasher, anonymizing ResourceFlavor names under --full-anonymization, and omitting status).
 func SanitizeResourceFlavor(rf *kueuev1beta2.ResourceFlavor, hasher SensitiveDataHasher) map[string]any {
 	if rf == nil {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	cp := rf.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "ResourceFlavor"}
+	registerProtectedName(hasher, "ResourceFlavor", cp.Name)
+	cp.Name = hashKindName(hasher, "ResourceFlavor", cp.Name)
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
 	cp.Spec.NodeLabels = SanitizeNodeLabels(cp.Spec.NodeLabels, hasher)
 	cp.Spec.NodeTaints = SanitizeTaints(cp.Spec.NodeTaints, hasher)
@@ -1943,7 +2528,7 @@ func SanitizeJobSet(js *jobsetv1alpha2.JobSet, pauseImage string, hasher Sensiti
 			rule.OnJobFailureMessagePatterns = nil
 			if hasher.IsEnabled() && rule.Name != "" {
 				// JobSet FailurePolicyRule.Name requires ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$ (no hyphens).
-				rule.Name = strings.ReplaceAll(hasher.HashName(rule.Name), "-", "_")
+				rule.Name = hashFailurePolicyRuleName(hasher, rule.Name)
 			}
 			for j, name := range rule.TargetReplicatedJobs {
 				rule.TargetReplicatedJobs[j] = hasher.HashPodSetName(name)
@@ -1990,8 +2575,8 @@ func SanitizeLeaderWorkerSet(lws *leaderworkersetv1.LeaderWorkerSet, pauseImage 
 // ("th-<16-hex>") of a PodTemplateSpec prior to image/command/env sanitization so Deployment
 // rolling upgrades remain observable in workflows.json and trigger authentic ReplicaSet rollouts
 // during chamber replay without leaking container images, arguments, or environment variables.
-// When any enabled SensitiveDataHasher is provided, the digest is derived through hasher.HashName
-// (never falling back to unsalted SHA-256).
+// When any enabled SensitiveDataHasher is provided, the digest is derived through an unrecorded
+// keyed hash (never falling back to unsalted SHA-256 and never polluting the dictionary).
 func ComputePodTemplateRevisionHash(tpl *corev1.PodTemplateSpec, hasher SensitiveDataHasher) string {
 	if tpl == nil {
 		return ""
@@ -2006,7 +2591,7 @@ func ComputePodTemplateRevisionHash(tpl *corev1.PodTemplateSpec, hasher Sensitiv
 	}
 	sum := sha256.Sum256(rawBytes)
 	if hasher.IsEnabled() {
-		hashed := hasher.HashName("deployment-template:" + hex.EncodeToString(sum[:]))
+		hashed := hashUnrecordedName(hasher, "deployment-template:"+hex.EncodeToString(sum[:]))
 		if trimmed, ok := strings.CutPrefix(hashed, "h-"); ok && len(trimmed) >= 16 {
 			return "th-" + trimmed[:16]
 		}

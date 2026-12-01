@@ -64,20 +64,51 @@ def shared_hash_salt_env(base_env: Mapping[str, str] | None = None) -> dict[str,
     return env
 
 
+def resolve_and_validate_dictionary_path(dictionary_file: str | Path, output_dir: Path) -> Path:
+    """Resolve `dictionary_file` relative to cwd and ensure it does not reside inside `output_dir`."""
+    raw = str(dictionary_file).strip()
+    if not raw:
+        raise ValueError("dictionary_file must not be empty")
+    dict_path = Path(raw).resolve()
+    out_resolved = output_dir.resolve()
+    if dict_path.is_relative_to(out_resolved):
+        raise ValueError(
+            f"--scrape-dictionary-file ({dict_path}) must not reside inside --scrape-output-dir ({out_resolved})"
+        )
+    return dict_path
+
+
+def multikueue_cluster_dictionary_path(base_dictionary: str | Path, cluster_key: str) -> Path:
+    """Derive a per-cluster dictionary path next to `base_dictionary` (resolved relative to cwd)."""
+    resolved = Path(str(base_dictionary).strip()).resolve()
+    return resolved.with_name(f"{resolved.stem}.{cluster_key}{resolved.suffix}")
+
+
 def start_cluster_scraper(
     scraper_bin: Path,
     kubeconfig_path: str | Path,
     output_dir: Path,
     *,
     interval_sec: float | str,
-    hash_names: bool,
+    hash_names: bool = False,
+    full_anonymization: bool = False,
+    dictionary_file: str | Path | None = None,
     cluster_name: str = "",
     env: Mapping[str, str] | None = None,
 ) -> ClusterScraper:
     """Clear stale trace files in `output_dir` and start one `cluster-scraper` writing into it."""
+    dict_path: Path | None = None
+    if dictionary_file is not None and str(dictionary_file).strip():
+        if not (hash_names or full_anonymization):
+            raise ValueError("--scrape-dictionary-file requires --scrape-hash-names or --scrape-full-anonymization")
+        dict_path = resolve_and_validate_dictionary_path(dictionary_file, output_dir)
+
     output_dir.mkdir(parents=True, exist_ok=True)
     for stale_name in SCRAPER_OUTPUT_FILES:
         (output_dir / stale_name).unlink(missing_ok=True)
+    if dict_path is not None:
+        dict_path.parent.mkdir(parents=True, exist_ok=True)
+        dict_path.unlink(missing_ok=True)
     cmd = [
         str(scraper_bin),
         "--kubeconfig",
@@ -93,8 +124,12 @@ def start_cluster_scraper(
     ]
     if cluster_name:
         cmd.extend(["--cluster-name", cluster_name])
-    if hash_names:
+    if full_anonymization:
+        cmd.append("--full-anonymization")
+    elif hash_names:
         cmd.append("--hash-names")
+    if dict_path is not None:
+        cmd.extend(["--dictionary-file", str(dict_path)])
     ready_fd, ready_raw = tempfile.mkstemp(
         prefix="kueue-optimizer-scraper-ready-",
         suffix=".ready",
