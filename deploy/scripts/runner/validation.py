@@ -143,6 +143,16 @@ MULTIKUEUE_WORKLOAD_META_KEYS: tuple[str, ...] = (
 )
 
 
+# Labels in `RESERVED_POD_LABELS` that are valid/required on a standalone `Pod`'s top-level metadata
+# (whereas inner Job/JobSet/Deployment pod templates should not carry them).
+_STANDALONE_POD_KEEP_LABELS: frozenset[str] = frozenset(
+    {
+        "kueue.x-k8s.io/queue-name",
+        "kueue.x-k8s.io/priority-class",
+    }
+)
+
+
 def _require_event_epoch(ev: dict[str, Any], source_file: Path, event_index: int) -> float:
     """Parse a required RFC3339 event timestamp strictly, raising ValueError with file & event index on failure."""
     raw_ts = ev.get("timestamp")
@@ -985,6 +995,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         t_meta["annotations"] = t_ann
         for r_lbl in RESERVED_POD_LABELS:
             t_labels.pop(r_lbl, None)
+        t_labels.pop("kueue-optimizer.gke.io/initial-pod", None)
         if t_labels:
             t_meta["labels"] = t_labels
         elif "labels" in t_meta:
@@ -1004,7 +1015,34 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         max_js_comp_dur = compressed_duration_sec
         for rj in spec.get("replicatedJobs") or []:
             replicas = max(1, int(rj.get("replicas") or 1))
-            job_tpl_spec = (rj.setdefault("template", {})).setdefault("spec", {})
+            job_tpl = rj.setdefault("template", {})
+            if isinstance(job_tpl, dict) and isinstance(job_tpl.get("metadata"), dict):
+                j_meta = _clean_metadata(job_tpl["metadata"], copy_meta=False)
+                j_ann = dict(j_meta.get("annotations") or {})
+                for leaked_key in LEAKED_RUNTIME_ANNOTATIONS:
+                    j_ann.pop(leaked_key, None)
+                for adm_key in KUEUE_ADMISSION_INJECTED_ANNOTATIONS:
+                    j_ann.pop(adm_key, None)
+                for non_dep_key in NON_DEPLOYMENT_LEAKED_ANNOTATIONS:
+                    j_ann.pop(non_dep_key, None)
+                j_labels = dict(j_meta.get("labels") or {})
+                if not preserve_multikueue:
+                    for mk_key in MULTIKUEUE_WORKLOAD_META_KEYS:
+                        j_ann.pop(mk_key, None)
+                        j_labels.pop(mk_key, None)
+                for r_lbl in RESERVED_POD_LABELS:
+                    j_labels.pop(r_lbl, None)
+                j_labels.pop("kueue-optimizer.gke.io/initial-pod", None)
+                if j_ann:
+                    j_meta["annotations"] = j_ann
+                elif "annotations" in j_meta:
+                    j_meta.pop("annotations", None)
+                if j_labels:
+                    j_meta["labels"] = j_labels
+                elif "labels" in j_meta:
+                    j_meta.pop("labels", None)
+                job_tpl["metadata"] = j_meta
+            job_tpl_spec = job_tpl.setdefault("spec", {})
             job_tpl_spec.pop("ttlSecondsAfterFinished", None)
             parallelism = max(1, int(job_tpl_spec.get("parallelism") or job_tpl_spec.get("completions") or 1))
             completions = max(parallelism, int(job_tpl_spec.get("completions") or parallelism))
@@ -1124,6 +1162,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             meta["labels"] = labels
         for r_lbl in RESERVED_POD_LABELS:
             t_labels.pop(r_lbl, None)
+        t_labels.pop("kueue-optimizer.gke.io/initial-pod", None)
         if t_labels:
             t_meta["labels"] = t_labels
         elif "labels" in t_meta:
@@ -1176,6 +1215,10 @@ def _inject_pod_execution_time_and_sanitize_workflow(
 
     elif kind == "Pod":
         total_pods += 1
+        for r_lbl in RESERVED_POD_LABELS - _STANDALONE_POD_KEEP_LABELS:
+            labels.pop(r_lbl, None)
+        labels.pop("kueue-optimizer.gke.io/initial-pod", None)
+        meta["labels"] = labels
         spec.pop("nodeName", None)
         _patch_pod_spec(spec, dl_raw_dur=raw_duration_sec, dl_comp_dur=compressed_duration_sec)
 

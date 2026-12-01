@@ -236,6 +236,7 @@ class InitialWorkloadPodGroup:
     original_age_sec: float = 0.0
     assigned_cluster_name: str = ""
     multi_kueue_origin: str = ""
+    multi_kueue_origin_uid: str = ""
     prebuilt_workload_name: str = ""
     scraped_workload_name: str = ""
     chunk_index: int = 0
@@ -264,6 +265,7 @@ class _AdmittedInitialCandidate:
     ready_replicas: int | None = None
     assigned_cluster_name: str = ""
     multi_kueue_origin: str = ""
+    multi_kueue_origin_uid: str = ""
     prebuilt_workload_name: str = ""
     scraped_workload_name: str = ""
 
@@ -431,6 +433,18 @@ def _compute_timeline_bounds(
 
 
 @dataclass
+class _PendingNotAdmitted:
+    ev_epoch: float
+    ev_ts_str: str
+    raw_obj: dict[str, Any]
+    lq_name: str
+    creation_epoch: float | None
+    trigger_reason: str
+    pg_name: str
+    seq: int
+
+
+@dataclass
 class _WorkflowIncarnation:
     inc_id: int
     ns: str
@@ -444,6 +458,7 @@ class _WorkflowIncarnation:
     raw_obj: dict[str, Any]
     lq_name: str
     scheduled_item: ScheduledWorkflowItem | None = None
+    pending_not_admitted: _PendingNotAdmitted | None = None
     deleted_epoch: float | None = None
     deleted_ts_str: str = ""
     member_objs: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -453,6 +468,7 @@ class _WorkflowIncarnation:
     updates: list[ScheduledWorkflowUpdate] = field(default_factory=list)
     assigned_cluster_name: str = ""
     multi_kueue_origin: str = ""
+    multi_kueue_origin_uid: str = ""
     prebuilt_workload_name: str = ""
     scraped_workload_name: str = ""
 
@@ -460,8 +476,8 @@ class _WorkflowIncarnation:
 def _extract_multikueue_workflow_fields(
     pl: dict[str, Any],
     raw_obj: dict[str, Any] | None,
-) -> tuple[str, str, str, str]:
-    """Return `(assigned_cluster_name, multi_kueue_origin, prebuilt_workload_name, scraped_workload_name)`."""
+) -> tuple[str, str, str, str, str]:
+    """Return `(assigned_cluster_name, multi_kueue_origin, prebuilt_workload_name, scraped_workload_name, multi_kueue_origin_uid)`."""
     meta = (raw_obj.get("metadata") or {}) if isinstance(raw_obj, dict) else {}
     lbls = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
     anns = meta.get("annotations") if isinstance(meta.get("annotations"), dict) else {}
@@ -480,7 +496,12 @@ def _extract_multikueue_workflow_fields(
         str(pl.get("workloadName") or "").strip()
         or str(anns.get("kueue.x-k8s.io/workload") or "").strip()
     )
-    return assigned, origin, prebuilt, wl_name
+    origin_uid = (
+        str(pl.get("multiKueueOriginUID") or "").strip()
+        or str(lbls.get("kueue.x-k8s.io/multikueue-origin-uid") or "").strip()
+        or str(anns.get("kueue.x-k8s.io/multikueue-origin-uid") or "").strip()
+    )
+    return assigned, origin, prebuilt, wl_name, origin_uid
 
 
 def _build_scheduled_workflow_item(
@@ -690,6 +711,7 @@ def _schedule_workflows(
     exec_index: ExecutionTimeIndex,
     *,
     t0_epoch: float,
+    local_t0_epoch: float | None = None,
     speedup: float,
     min_pod_duration_sec: float,
     default_exec_sec: float,
@@ -707,10 +729,13 @@ def _schedule_workflows(
     list[_AdmittedInitialCandidate],
     list[tuple[str, str, str]],
     int,
+    set[tuple[str, str]],
+    dict[str, set[str]],
 ]:
     """Track workflow lifecycles (including Deployment updates, deletions, and re-creations) chronologically."""
     from chamber.parsers import parse_rfc3339_epoch
 
+    local_t0_anchor = local_t0_epoch if local_t0_epoch is not None else t0_epoch
     incarnations_by_key: dict[tuple[str, str, str], list[_WorkflowIncarnation]] = {}
     active_inc_by_key: dict[tuple[str, str, str], _WorkflowIncarnation] = {}
     not_admitted_pg_members: dict[tuple[str, str], set[str]] = {}
@@ -718,7 +743,14 @@ def _schedule_workflows(
     seq = 0
     upd_seq = 0
 
-    def _merge_mk_fields(inc_obj: _WorkflowIncarnation, assigned: str, origin: str, prebuilt: str, wl_n: str) -> None:
+    def _merge_mk_fields(
+        inc_obj: _WorkflowIncarnation,
+        assigned: str,
+        origin: str,
+        prebuilt: str,
+        wl_n: str,
+        origin_uid: str,
+    ) -> None:
         if assigned and not inc_obj.assigned_cluster_name:
             inc_obj.assigned_cluster_name = assigned
         if origin and not inc_obj.multi_kueue_origin:
@@ -727,6 +759,8 @@ def _schedule_workflows(
             inc_obj.prebuilt_workload_name = prebuilt
         if wl_n and not inc_obj.scraped_workload_name:
             inc_obj.scraped_workload_name = wl_n
+        if origin_uid and not inc_obj.multi_kueue_origin_uid:
+            inc_obj.multi_kueue_origin_uid = origin_uid
 
     for idx_wf, ev in enumerate(workflow_events):
         ev_type = str(ev.get("eventType") or "")
@@ -744,7 +778,9 @@ def _schedule_workflows(
         raw_meta.setdefault("name", name)
         raw_meta.setdefault("namespace", orig_ns)
         raw_obj["metadata"] = raw_meta
-        ev_assigned, ev_mk_origin, ev_prebuilt, ev_scraped_wl = _extract_multikueue_workflow_fields(pl, raw_obj)
+        ev_assigned, ev_mk_origin, ev_prebuilt, ev_scraped_wl, ev_mk_origin_uid = _extract_multikueue_workflow_fields(
+            pl, raw_obj
+        )
 
         ev_creation_ep = parse_rfc3339_epoch(pl.get("creationTime") or raw_meta.get("creationTimestamp"))
 
@@ -779,7 +815,7 @@ def _schedule_workflows(
             base_key_del = (ns, kind, name)
             cur_del = active_inc_by_key.get(base_key_del)
             if cur_del is not None:
-                _merge_mk_fields(cur_del, ev_assigned, ev_mk_origin, ev_prebuilt, ev_scraped_wl)
+                _merge_mk_fields(cur_del, ev_assigned, ev_mk_origin, ev_prebuilt, ev_scraped_wl, ev_mk_origin_uid)
                 cur_del.deleted_epoch = ev_epoch
                 cur_del.deleted_ts_str = ev_ts_str
                 active_inc_by_key.pop(base_key_del, None)
@@ -837,7 +873,7 @@ def _schedule_workflows(
                     active_inc_by_key[pg_key] = cur_pg
                 cur_pg.raw_obj = raw_obj
                 cur_pg.lq_name = lq_name or cur_pg.lq_name
-                _merge_mk_fields(cur_pg, ev_assigned, ev_mk_origin, ev_prebuilt, ev_scraped_wl)
+                _merge_mk_fields(cur_pg, ev_assigned, ev_mk_origin, ev_prebuilt, ev_scraped_wl, ev_mk_origin_uid)
                 cur_pg.member_objs[name] = raw_obj
                 continue
 
@@ -875,6 +911,7 @@ def _schedule_workflows(
                 ready_replicas=init_rr,
                 assigned_cluster_name=ev_assigned,
                 multi_kueue_origin=ev_mk_origin,
+                multi_kueue_origin_uid=ev_mk_origin_uid,
                 prebuilt_workload_name=ev_prebuilt,
                 scraped_workload_name=ev_scraped_wl,
             )
@@ -904,7 +941,7 @@ def _schedule_workflows(
             if cur_inc.creation_epoch is None and ev_creation_ep is not None:
                 cur_inc.creation_epoch = ev_creation_ep
             cur_inc.lq_name = lq_name or cur_inc.lq_name
-            _merge_mk_fields(cur_inc, ev_assigned, ev_mk_origin, ev_prebuilt, ev_scraped_wl)
+            _merge_mk_fields(cur_inc, ev_assigned, ev_mk_origin, ev_prebuilt, ev_scraped_wl, ev_mk_origin_uid)
             if kind == "Deployment":
                 upd_doc, _ = _inject_pod_execution_time_and_sanitize_workflow(
                     raw_obj=raw_obj,
@@ -924,7 +961,7 @@ def _schedule_workflows(
                         upd_labels["kueue.x-k8s.io/queue-name"] = cur_inc.lq_name
                         upd_meta["labels"] = upd_labels
                 upd_digest = _deployment_spec_digest(upd_doc)
-                if ev_epoch <= t0_epoch + 1e-6 and cur_inc.scheduled_item is None:
+                if ev_epoch <= local_t0_anchor + 1e-6 and cur_inc.pending_not_admitted is None:
                     cur_inc.raw_obj = raw_obj
                     cur_inc.last_prepared_manifest = upd_doc
                     cur_inc.last_spec_digest = upd_digest
@@ -972,7 +1009,7 @@ def _schedule_workflows(
             else:
                 cur_inc.raw_obj = raw_obj
 
-        if cur_inc.scheduled_item is not None:
+        if cur_inc.pending_not_admitted is not None:
             continue
 
         if wl_state == "NotAdmitted":
@@ -981,64 +1018,17 @@ def _schedule_workflows(
                 if cur_inc.first_seen_state == "NotAdmitted"
                 else "preempted_after_initial_admission"
             )
-            existing_pod_ann = _extract_existing_pod_exec_seconds(raw_obj)
-            has_explicit_pod_ann = existing_pod_ann is not None
-            fallback_dur = existing_pod_ann or default_exec_sec
-            wf_true_dur, wf_mult = _extract_workflow_true_duration_and_multiplier(raw_obj)
-            found_in_idx = False
-            raw_dur = fallback_dur
-            if pg_name:
-                raw_dur, found_in_idx = exec_index.resolve_duration_sec(
-                    namespace=orig_ns,
-                    object_kind="PodGroup",
-                    name=pg_name,
-                    fallback_sec=fallback_dur,
-                    interrupted_duration_multiplier=interrupted_duration_multiplier,
-                    interrupted_duration_override=interrupted_duration_override,
-                    workflow_true_duration_sec=wf_true_dur,
-                    workflow_missing_multiplier=wf_mult,
-                    creation_epoch=cur_inc.creation_epoch,
-                    incarnation_index=cur_inc.inc_id,
-                )
-            if not found_in_idx:
-                raw_dur, found_in_idx = exec_index.resolve_duration_sec(
-                    namespace=orig_ns,
-                    object_kind=kind,
-                    name=name,
-                    fallback_sec=fallback_dur,
-                    parent_jobset_name=parent_js,
-                    interrupted_duration_multiplier=interrupted_duration_multiplier,
-                    interrupted_duration_override=interrupted_duration_override,
-                    workflow_true_duration_sec=wf_true_dur,
-                    workflow_missing_multiplier=wf_mult,
-                    creation_epoch=cur_inc.creation_epoch,
-                    incarnation_index=cur_inc.inc_id,
-                )
-            raw_off = max(0.0, ev_epoch - t0_epoch)
-            eff_creation_ep = cur_inc.creation_epoch if cur_inc.creation_epoch is not None else ev_epoch
-            cur_inc.scheduled_item = _build_scheduled_workflow_item(
+            # Defer duration lookup & manifest sanitization until the lifecycle pass so discarded
+            # post-t0 MultiKueue worker remote copies and pre-t0-deleted incarnations skip that work.
+            cur_inc.pending_not_admitted = _PendingNotAdmitted(
+                ev_epoch=ev_epoch,
+                ev_ts_str=ev_ts_str,
                 raw_obj=raw_obj,
-                kind=kind,
-                name=name,
-                namespace=ns,
-                local_queue_name=cur_inc.lq_name,
-                workload_state=wl_state,
+                lq_name=cur_inc.lq_name,
+                creation_epoch=cur_inc.creation_epoch,
                 trigger_reason=trigger_reason,
-                event_timestamp=ev_ts_str,
-                raw_offset_sec=raw_off,
-                raw_offset_from_t0_sec=raw_off,
+                pg_name=pg_name,
                 seq=seq,
-                raw_duration_sec=raw_dur,
-                indexed_from_execution_time=found_in_idx,
-                creation_epoch=eff_creation_ep,
-                incarnation_index=cur_inc.inc_id,
-                has_explicit_pod_exec_annotation=has_explicit_pod_ann,
-                speedup=speedup,
-                min_pod_duration_sec=min_pod_duration_sec,
-                pause_image_override=pause_image_override,
-                override_workload_namespace=override_workload_namespace,
-                preserve_multikueue=preserve_multikueue,
-                scale_by_waves=bool(found_in_idx or not has_explicit_pod_ann),
             )
             seq += 1
 
@@ -1047,12 +1037,14 @@ def _schedule_workflows(
     scheduled_deletions: list[ScheduledWorkflowDeletion] = []
     admitted_candidates: list[_AdmittedInitialCandidate] = []
     skipped_admitted: list[tuple[str, str, str]] = []
+    suppressed_worker_mk_keys: set[tuple[str, str]] = set()
+    suppressed_worker_mk_names_by_ns: dict[str, set[str]] = {}
     del_seq = 0
 
     for key, incs in incarnations_by_key.items():
         for inc in incs:
-            # Drop any incarnation that was both created and deleted at or before t0.
-            if inc.deleted_epoch is not None and inc.deleted_epoch <= t0_epoch + 1e-6:
+            # Drop any incarnation that was both created and deleted at or before local t0.
+            if inc.deleted_epoch is not None and inc.deleted_epoch <= local_t0_anchor + 1e-6:
                 continue
 
             info = exec_index.lookup(
@@ -1064,15 +1056,23 @@ def _schedule_workflows(
                 incarnation_index=inc.inc_id,
             )
 
-            # On MultiKueue worker clusters, mirrored remote copies (`multiKueueOrigin` or
-            # `prebuiltWorkloadName`) are dispatched and managed by the management cluster during
-            # replay. Keep t0-admitted copies in `admitted_candidates` so `_match_initial_links` can
-            # pair them with management, but never replay post-t0 arrivals, updates, or deletions
-            # directly against the worker.
+            # On MultiKueue worker clusters, mirrored remote copies (`multiKueueOrigin`,
+            # `prebuiltWorkloadName`, or `multiKueueOriginUID`) are dispatched and managed by the
+            # management cluster during replay. Keep t0-admitted copies in `admitted_candidates` so
+            # `_match_initial_links` can pair them with management, but never replay post-t0 arrivals,
+            # updates, or deletions directly against the worker.
             is_worker_mk_copy = is_multikueue_worker and bool(
                 inc.multi_kueue_origin
                 or inc.prebuilt_workload_name
-                or (info is not None and (info.multi_kueue_origin or info.prebuilt_workload_name))
+                or inc.multi_kueue_origin_uid
+                or (
+                    info is not None
+                    and (
+                        info.multi_kueue_origin
+                        or info.prebuilt_workload_name
+                        or getattr(info, "multi_kueue_origin_uid", "")
+                    )
+                )
             )
             if is_worker_mk_copy:
                 if inc.first_seen_state != "NotAdmitted":
@@ -1096,11 +1096,92 @@ def _schedule_workflows(
                             ready_replicas=inc.ready_replicas,
                             assigned_cluster_name=inc.assigned_cluster_name,
                             multi_kueue_origin=inc.multi_kueue_origin,
+                            multi_kueue_origin_uid=inc.multi_kueue_origin_uid,
                             prebuilt_workload_name=inc.prebuilt_workload_name,
                             scraped_workload_name=inc.scraped_workload_name,
                         )
                     )
+                else:
+                    suppressed_worker_mk_keys.add((inc.ns, inc.name))
+                    suppressed_worker_mk_names_by_ns.setdefault(inc.ns, set()).add(inc.name)
+                    if inc.scraped_workload_name:
+                        suppressed_worker_mk_keys.add((inc.ns, inc.scraped_workload_name))
+                    if inc.prebuilt_workload_name:
+                        suppressed_worker_mk_keys.add((inc.ns, inc.prebuilt_workload_name))
+                    if inc.pending_not_admitted and inc.pending_not_admitted.pg_name:
+                        suppressed_worker_mk_keys.add((inc.ns, inc.pending_not_admitted.pg_name))
+                        suppressed_worker_mk_names_by_ns.setdefault(inc.ns, set()).add(
+                            inc.pending_not_admitted.pg_name
+                        )
+                    if info is not None:
+                        if info.workload_name:
+                            suppressed_worker_mk_keys.add((inc.ns, info.workload_name))
+                        if info.owner_name:
+                            suppressed_worker_mk_keys.add((inc.ns, info.owner_name))
+                            suppressed_worker_mk_names_by_ns.setdefault(inc.ns, set()).add(info.owner_name)
                 continue
+
+            if inc.pending_not_admitted is not None:
+                pna = inc.pending_not_admitted
+                existing_pod_ann = _extract_existing_pod_exec_seconds(pna.raw_obj)
+                has_explicit_pod_ann = existing_pod_ann is not None
+                fallback_dur = existing_pod_ann or default_exec_sec
+                wf_true_dur, wf_mult = _extract_workflow_true_duration_and_multiplier(pna.raw_obj)
+                found_in_idx = False
+                raw_dur = fallback_dur
+                if pna.pg_name:
+                    raw_dur, found_in_idx = exec_index.resolve_duration_sec(
+                        namespace=inc.orig_ns,
+                        object_kind="PodGroup",
+                        name=pna.pg_name,
+                        fallback_sec=fallback_dur,
+                        interrupted_duration_multiplier=interrupted_duration_multiplier,
+                        interrupted_duration_override=interrupted_duration_override,
+                        workflow_true_duration_sec=wf_true_dur,
+                        workflow_missing_multiplier=wf_mult,
+                        creation_epoch=pna.creation_epoch,
+                        incarnation_index=inc.inc_id,
+                    )
+                if not found_in_idx:
+                    raw_dur, found_in_idx = exec_index.resolve_duration_sec(
+                        namespace=inc.orig_ns,
+                        object_kind=inc.kind,
+                        name=inc.name,
+                        fallback_sec=fallback_dur,
+                        parent_jobset_name=inc.parent_js,
+                        interrupted_duration_multiplier=interrupted_duration_multiplier,
+                        interrupted_duration_override=interrupted_duration_override,
+                        workflow_true_duration_sec=wf_true_dur,
+                        workflow_missing_multiplier=wf_mult,
+                        creation_epoch=pna.creation_epoch,
+                        incarnation_index=inc.inc_id,
+                    )
+                raw_off = max(0.0, pna.ev_epoch - t0_epoch)
+                eff_creation_ep = pna.creation_epoch if pna.creation_epoch is not None else pna.ev_epoch
+                inc.scheduled_item = _build_scheduled_workflow_item(
+                    raw_obj=pna.raw_obj,
+                    kind=inc.kind,
+                    name=inc.name,
+                    namespace=inc.ns,
+                    local_queue_name=pna.lq_name,
+                    workload_state="NotAdmitted",
+                    trigger_reason=pna.trigger_reason,
+                    event_timestamp=pna.ev_ts_str,
+                    raw_offset_sec=raw_off,
+                    raw_offset_from_t0_sec=raw_off,
+                    seq=pna.seq,
+                    raw_duration_sec=raw_dur,
+                    indexed_from_execution_time=found_in_idx,
+                    creation_epoch=eff_creation_ep,
+                    incarnation_index=inc.inc_id,
+                    has_explicit_pod_exec_annotation=has_explicit_pod_ann,
+                    speedup=speedup,
+                    min_pod_duration_sec=min_pod_duration_sec,
+                    pause_image_override=pause_image_override,
+                    override_workload_namespace=override_workload_namespace,
+                    preserve_multikueue=preserve_multikueue,
+                    scale_by_waves=bool(found_in_idx or not has_explicit_pod_ann),
+                )
 
             if inc.updates:
                 scheduled_updates.extend(inc.updates)
@@ -1180,6 +1261,7 @@ def _schedule_workflows(
                         ready_replicas=inc.ready_replicas,
                         assigned_cluster_name=inc.assigned_cluster_name,
                         multi_kueue_origin=inc.multi_kueue_origin,
+                        multi_kueue_origin_uid=inc.multi_kueue_origin_uid,
                         prebuilt_workload_name=inc.prebuilt_workload_name,
                         scraped_workload_name=inc.scraped_workload_name,
                     )
@@ -1190,12 +1272,12 @@ def _schedule_workflows(
             eff_del_ts_str = inc.deleted_ts_str
             if eff_del_epoch is None and has_later_incarnation:
                 next_ep = incs[inc.inc_id + 1].first_seen_epoch
-                eff_del_epoch = max(t0_epoch + 0.01, next_ep - 0.05)
+                eff_del_epoch = max(local_t0_anchor + 0.01, next_ep - 0.05)
                 eff_del_ts_str = datetime.fromtimestamp(eff_del_epoch, tz=timezone.utc).strftime(
                     "%Y-%m-%dT%H:%M:%S.%fZ"
                 )
 
-            if eff_del_epoch is not None and eff_del_epoch > t0_epoch + 1e-6:
+            if eff_del_epoch is not None and eff_del_epoch > local_t0_anchor + 1e-6:
                 completed_cleanly = bool(
                     info is not None
                     and info.full_duration_sec is not None
@@ -1272,6 +1354,8 @@ def _schedule_workflows(
         admitted_candidates,
         skipped_admitted,
         skipped_child_count,
+        suppressed_worker_mk_keys,
+        suppressed_worker_mk_names_by_ns,
     )
 
 
@@ -1537,6 +1621,8 @@ def _parse_infra_resources(
                 if in_initial_window:
                     if ev_type == "Deleted":
                         target_map.pop(mk_name, None)
+                        if kind == "AdmissionCheck":
+                            multikueue_ac_names.discard(mk_name)
                     else:
                         target_map[mk_name] = _prepare_kueue_or_ns_doc(pl, preserve_multikueue=True)
                 else:
@@ -2292,21 +2378,36 @@ def _partition_admitted_candidates(
     *,
     next_post_t0_seq: int,
     opts: _InitialBuildOptions,
+    suppressed_worker_mk_keys: set[tuple[str, str]] | None = None,
+    suppressed_worker_mk_names_out: dict[str, set[str]] | None = None,
 ) -> tuple[list[_AdmittedInitialCandidate], list[ScheduledWorkflowItem], set[int]]:
     """Split admitted candidates into t0-active candidates, post-t0 fast-admitted arrivals, and superseded preempt seqs."""
     active_candidates: list[_AdmittedInitialCandidate] = []
     post_t0_items: list[ScheduledWorkflowItem] = []
     known_wl_keys: set[tuple[str, str]] = set()
     known_owner_keys: set[tuple[str, str]] = set()
+    suppressed_mk_keys: set[tuple[str, str]] = set(suppressed_worker_mk_keys or ())
     superseded_preempt_seqs: set[int] = set()
 
-    jumped_past_t0 = opts.effective_start_epoch > (opts.t0_epoch + 1e-6)
+    def _record_known(cand_obj: _AdmittedInitialCandidate) -> None:
+        known_owner_keys.add((cand_obj.namespace, cand_obj.name))
+        if cand_obj.exec_info:
+            if cand_obj.exec_info.workload_name:
+                known_wl_keys.add((cand_obj.namespace, cand_obj.exec_info.workload_name))
+            if cand_obj.exec_info.owner_name:
+                known_owner_keys.add((cand_obj.namespace, cand_obj.exec_info.owner_name))
+        if cand_obj.scraped_workload_name:
+            known_wl_keys.add((cand_obj.namespace, cand_obj.scraped_workload_name))
+        if cand_obj.prebuilt_workload_name:
+            known_wl_keys.add((cand_obj.namespace, cand_obj.prebuilt_workload_name))
+
+    jumped_past_t0 = opts.effective_start_epoch > (opts.window_anchor_epoch + 1e-6)
     local_anchor = max(opts.effective_start_epoch, opts.window_anchor_epoch)
     for cand in admitted_candidates:
         if jumped_past_t0:
-            # When effective_start_epoch jumped past t0, a workflow created at or after effective_start_epoch
-            # (or first seen at/after effective_start_epoch without an earlier admission strictly before it)
-            # is a post-t0 arrival at effective_start_epoch, not a pre-existing running workload.
+            # When effective_start_epoch jumped past this cluster's local t0 anchor, a workflow created at
+            # or after effective_start_epoch (or first seen at/after effective_start_epoch without an
+            # earlier admission strictly before it) is a post-t0 arrival, not a pre-existing running workload.
             created_after_eff_start = (
                 cand.creation_epoch is not None and cand.creation_epoch >= (opts.effective_start_epoch - 1e-6)
             )
@@ -2343,8 +2444,20 @@ def _partition_admitted_candidates(
             is_worker_mk_copy = opts.is_multikueue_worker and bool(
                 cand.multi_kueue_origin
                 or cand.prebuilt_workload_name
-                or (cand.exec_info is not None and (cand.exec_info.multi_kueue_origin or cand.exec_info.prebuilt_workload_name))
+                or cand.multi_kueue_origin_uid
+                or (
+                    cand.exec_info is not None
+                    and (
+                        cand.exec_info.multi_kueue_origin
+                        or cand.exec_info.prebuilt_workload_name
+                        or getattr(cand.exec_info, "multi_kueue_origin_uid", "")
+                    )
+                )
             )
+            if is_worker_mk_copy and suppressed_worker_mk_names_out is not None:
+                suppressed_worker_mk_names_out.setdefault(cand.namespace, set()).add(cand.name)
+                if cand.exec_info and cand.exec_info.owner_name:
+                    suppressed_worker_mk_names_out.setdefault(cand.namespace, set()).add(cand.exec_info.owner_name)
             if (
                 not is_worker_mk_copy
                 and cand.from_workflows_json
@@ -2408,16 +2521,20 @@ def _partition_admitted_candidates(
                     )
                 )
                 next_post_t0_seq += 1
+            _record_known(cand)
             continue
         if cand.deleted_epoch is not None and cand.deleted_epoch <= opts.effective_start_epoch + 1e-6:
+            _record_known(cand)
             continue
         if cand.preempt_item is not None:
             preempt_abs_ep = opts.t0_epoch + cand.preempt_item.raw_offset_from_t0_sec
             if preempt_abs_ep <= opts.effective_start_epoch + 1e-6:
                 # Already preempted before or at `effective_start_epoch`: leave in `scheduled_workflows`.
+                _record_known(cand)
                 continue
         if cand.exec_info and cand.exec_info.full_end_epoch is not None:
             if cand.exec_info.full_end_epoch <= opts.effective_start_epoch + 1e-6:
+                _record_known(cand)
                 continue
         if (
             cand.exec_info
@@ -2428,11 +2545,10 @@ def _partition_admitted_candidates(
                 and max(cand.exec_info.admitted_epochs) > cand.exec_info.terminal_end_epoch + 1e-6
             )
         ):
+            _record_known(cand)
             continue
         active_candidates.append(cand)
-        known_owner_keys.add((cand.namespace, cand.name))
-        if cand.exec_info and cand.exec_info.workload_name:
-            known_wl_keys.add((cand.namespace, cand.exec_info.workload_name))
+        _record_known(cand)
 
     # Also discover any t0-admitted Workloads in execution-time.json (or PodGroup pods in infra.json)
     # whose parent object was not recorded in workflows.json (e.g. PodGroup or custom CRDs).
@@ -2441,8 +2557,22 @@ def _partition_admitted_candidates(
         if (
             (eff_ns, wl_name) in known_wl_keys
             or (eff_ns, wl_name) in scheduled_not_admitted_owners
+            or (eff_ns, wl_name) in suppressed_mk_keys
+            or (w_info.prebuilt_workload_name and (eff_ns, w_info.prebuilt_workload_name) in suppressed_mk_keys)
             or (w_info.owner_name and (eff_ns, w_info.owner_name) in known_owner_keys)
             or (w_info.owner_name and (eff_ns, w_info.owner_name) in scheduled_not_admitted_owners)
+            or (w_info.owner_name and (eff_ns, w_info.owner_name) in suppressed_mk_keys)
+        ):
+            continue
+        if (
+            opts.is_multikueue_worker
+            and (
+                w_info.multi_kueue_origin
+                or w_info.prebuilt_workload_name
+                or getattr(w_info, "multi_kueue_origin_uid", "")
+            )
+            and w_info.creation_epoch is not None
+            and w_info.creation_epoch > local_anchor + 1e-6
         ):
             continue
         if not w_info.admitted_epochs or min(w_info.admitted_epochs) > local_anchor + opts.initial_window_sec:
@@ -2597,7 +2727,8 @@ def _match_initial_pods_to_candidates(
         )
 
         # Pre-index unclaimed pods by (namespace, full_profile) and (namespace, accel_profile)
-        # once in topology-contiguous order so Tier 3 runs in O(P log P + W*K) instead of O(W*P^2).
+        # once in topology-contiguous order, with per-bucket cursors so homogeneous profiles run
+        # in amortized O(P log P + W*K) instead of O(W^2).
         unclaimed_by_ns_full: dict[tuple[str, tuple[tuple[str, float], ...]], list[int]] = {}
         unclaimed_by_ns_accel: dict[tuple[str, tuple[tuple[str, float], ...]], list[int]] = {}
         for p_idx in unclaimed_sorted:
@@ -2608,6 +2739,9 @@ def _match_initial_pods_to_candidates(
             accel_prof = _canonical_accel_profile(p_reqs_i)
             if accel_prof:
                 unclaimed_by_ns_accel.setdefault((p_ns_i, accel_prof), []).append(p_idx)
+
+        full_cursor: dict[tuple[str, tuple[tuple[str, float], ...]], int] = {}
+        accel_cursor: dict[tuple[str, tuple[tuple[str, float], ...]], int] = {}
 
         # Tier 3: Resource-profile + topology-contiguous matching for hashed/translated traces.
         for c_idx, cand in enumerate(candidates):
@@ -2629,23 +2763,39 @@ def _match_initial_pods_to_candidates(
                 want_full = _canonical_resource_profile(want_reqs)
                 want_accel = _canonical_accel_profile(want_reqs)
                 chosen: list[int] = []
-                for p_idx in unclaimed_by_ns_full.get((cand.namespace, want_full), ()):
-                    if p_idx not in claimed_pod_indices and p_idx not in tentative_set:
-                        chosen.append(p_idx)
-                        if len(chosen) >= want_cnt:
-                            break
-                if len(chosen) < want_cnt and want_accel:
-                    chosen_set = set(chosen)
-                    for p_idx in unclaimed_by_ns_accel.get((cand.namespace, want_accel), ()):
-                        if (
-                            p_idx not in claimed_pod_indices
-                            and p_idx not in tentative_set
-                            and p_idx not in chosen_set
-                        ):
+                full_key = (cand.namespace, want_full)
+                f_bucket = unclaimed_by_ns_full.get(full_key)
+                if f_bucket:
+                    cur = full_cursor.get(full_key, 0)
+                    while cur < len(f_bucket) and f_bucket[cur] in claimed_pod_indices:
+                        cur += 1
+                    full_cursor[full_key] = cur
+                    scan = cur
+                    while scan < len(f_bucket) and len(chosen) < want_cnt:
+                        p_idx = f_bucket[scan]
+                        scan += 1
+                        if p_idx not in claimed_pod_indices and p_idx not in tentative_set:
                             chosen.append(p_idx)
-                            chosen_set.add(p_idx)
-                            if len(chosen) >= want_cnt:
-                                break
+                if len(chosen) < want_cnt and want_accel:
+                    accel_key = (cand.namespace, want_accel)
+                    a_bucket = unclaimed_by_ns_accel.get(accel_key)
+                    if a_bucket:
+                        chosen_set = set(chosen)
+                        cur = accel_cursor.get(accel_key, 0)
+                        while cur < len(a_bucket) and a_bucket[cur] in claimed_pod_indices:
+                            cur += 1
+                        accel_cursor[accel_key] = cur
+                        scan = cur
+                        while scan < len(a_bucket) and len(chosen) < want_cnt:
+                            p_idx = a_bucket[scan]
+                            scan += 1
+                            if (
+                                p_idx not in claimed_pod_indices
+                                and p_idx not in tentative_set
+                                and p_idx not in chosen_set
+                            ):
+                                chosen.append(p_idx)
+                                chosen_set.add(p_idx)
                 if not chosen:
                     all_groups_matched = False
                     break
@@ -3327,12 +3477,29 @@ def _materialize_initial_workload_chunks(
         exec_inf = cand.exec_info
         raw_lbls = (cand.raw_obj.get("metadata") or {}).get("labels") or {} if isinstance(cand.raw_obj, dict) else {}
         raw_anns = (cand.raw_obj.get("metadata") or {}).get("annotations") or {} if isinstance(cand.raw_obj, dict) else {}
-        assigned_cluster = (exec_inf.assigned_cluster_name if exec_inf else "") or cand.assigned_cluster_name
+        # Use the initial (t0) assigned cluster from assigned_cluster_history[0] rather than
+        # last-write-wins assigned_cluster_name so t0 failover workloads bootstrap on their t0 worker.
+        exec_initial_cluster = (
+            (
+                exec_inf.assigned_cluster_history[0]
+                if getattr(exec_inf, "assigned_cluster_history", None)
+                else exec_inf.assigned_cluster_name
+            )
+            if exec_inf
+            else ""
+        )
+        assigned_cluster = exec_initial_cluster or cand.assigned_cluster_name
         mk_origin = (
             (exec_inf.multi_kueue_origin if exec_inf else "")
             or cand.multi_kueue_origin
             or str(raw_lbls.get("kueue.x-k8s.io/multikueue-origin") or "")
             or str(raw_anns.get("kueue.x-k8s.io/multikueue-origin") or "")
+        )
+        mk_origin_uid = (
+            str(getattr(exec_inf, "multi_kueue_origin_uid", "") or "")
+            or cand.multi_kueue_origin_uid
+            or str(raw_lbls.get("kueue.x-k8s.io/multikueue-origin-uid") or "")
+            or str(raw_anns.get("kueue.x-k8s.io/multikueue-origin-uid") or "")
         )
         prebuilt_wl = (
             (exec_inf.prebuilt_workload_name if exec_inf else "")
@@ -3363,6 +3530,7 @@ def _materialize_initial_workload_chunks(
                 original_age_sec=orig_age_sec,
                 assigned_cluster_name=assigned_cluster,
                 multi_kueue_origin=mk_origin,
+                multi_kueue_origin_uid=mk_origin_uid,
                 prebuilt_workload_name=prebuilt_wl,
                 scraped_workload_name=scraped_wl,
                 chunk_index=chunk_idx,
@@ -3439,6 +3607,8 @@ def _build_initial_workloads_and_pods(
     exec_index: ExecutionTimeIndex,
     *,
     opts: _InitialBuildOptions,
+    suppressed_worker_mk_keys: set[tuple[str, str]] | None = None,
+    suppressed_worker_mk_names_by_ns: dict[str, set[str]] | None = None,
 ) -> tuple[
     list[InitialWorkloadPodGroup],
     list[InitialDeploymentBootstrap],
@@ -3450,6 +3620,10 @@ def _build_initial_workloads_and_pods(
     not_admitted_wf_names = [
         (w.namespace, w.name) for w in scheduled_workflows if w.trigger_reason == "initial_not_admitted"
     ]
+    if suppressed_worker_mk_names_by_ns:
+        for s_ns, s_names in suppressed_worker_mk_names_by_ns.items():
+            for s_name in s_names:
+                not_admitted_wf_names.append((s_ns, s_name))
     qualifying_initial_pods, expired_initial_pods_count = filter_initial_running_pods(
         parsed_infra.pod_new_events,
         parsed_infra.pod_delete_epochs,
@@ -3463,6 +3637,8 @@ def _build_initial_workloads_and_pods(
     )
 
     scheduled_not_admitted_owners: set[tuple[str, str]] = set()
+    if suppressed_worker_mk_keys:
+        scheduled_not_admitted_owners.update(suppressed_worker_mk_keys)
     for sw in scheduled_workflows:
         if sw.trigger_reason == "initial_not_admitted":
             scheduled_not_admitted_owners.add((sw.namespace, sw.name))
@@ -3481,6 +3657,8 @@ def _build_initial_workloads_and_pods(
         exec_index,
         next_post_t0_seq=next_post_t0_seq,
         opts=opts,
+        suppressed_worker_mk_keys=suppressed_worker_mk_keys,
+        suppressed_worker_mk_names_out=suppressed_worker_mk_names_by_ns,
     )
     if post_t0_items:
         scheduled_workflows.extend(post_t0_items)
@@ -3628,6 +3806,7 @@ def _schedule_post_t0_non_kueue_pods(
     *,
     opts: _InitialBuildOptions,
     initial_pods: list[InitialPodSpec] | None = None,
+    suppressed_worker_mk_names_by_ns: dict[str, set[str]] | None = None,
 ) -> None:
     """Schedule post-t0 non-Kueue pods into infra_pods_namespace without duplicating Kueue workflow pods."""
     pod_entries: list[tuple[str, str, float, dict[str, Any], float | None]] = (
@@ -3653,6 +3832,9 @@ def _schedule_post_t0_non_kueue_pods(
             kueue_wf_names_by_ns.setdefault(idep.namespace, set()).add(idep.name)
         if idep.applied_name:
             kueue_wf_names_by_ns.setdefault(idep.namespace, set()).add(idep.applied_name)
+    for s_ns, s_names in (suppressed_worker_mk_names_by_ns or {}).items():
+        if s_names:
+            kueue_wf_names_by_ns.setdefault(s_ns, set()).update(s_names)
 
     kueue_prefixes_by_ns: dict[str, tuple[str, ...]] = {
         ns: tuple(
@@ -4221,12 +4403,15 @@ def load_scenario_bundle(
         admitted_candidates,
         skipped_admitted,
         skipped_child_count,
+        suppressed_worker_mk_keys,
+        base_suppressed_worker_mk_names_by_ns,
     ) = _schedule_workflows(
         workflow_events,
         workflow_event_epochs,
         known_parents,
         exec_index,
         t0_epoch=t0_epoch,
+        local_t0_epoch=local_t0_epoch,
         speedup=speedup,
         min_pod_duration_sec=min_pod_duration_sec,
         default_exec_sec=default_exec_sec,
@@ -4309,6 +4494,9 @@ def load_scenario_bundle(
             preserve_multikueue=preserve_multikueue,
             is_multikueue_worker=is_multikueue_worker,
         )
+        suppressed_mk_names_run: dict[str, set[str]] = {
+            k: set(v) for k, v in base_suppressed_worker_mk_names_by_ns.items()
+        }
         init_wls, init_deps, init_pods, sched_wfs_out, expired_cnt = _build_initial_workloads_and_pods(
             parsed_infra,
             admitted_candidates,
@@ -4317,6 +4505,8 @@ def load_scenario_bundle(
             earliest_admit_by_ns,
             exec_index,
             opts=build_opts,
+            suppressed_worker_mk_keys=suppressed_worker_mk_keys,
+            suppressed_worker_mk_names_by_ns=suppressed_mk_names_run,
         )
         live_dep_incarnations = {
             (w.namespace, w.name, w.incarnation_index)
@@ -4347,6 +4537,7 @@ def load_scenario_bundle(
             init_deps,
             opts=build_opts,
             initial_pods=init_pods,
+            suppressed_worker_mk_names_by_ns=suppressed_mk_names_run,
         )
         sched_wfs_out.sort(
             key=lambda item: (

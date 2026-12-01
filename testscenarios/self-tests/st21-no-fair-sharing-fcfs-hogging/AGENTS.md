@@ -85,7 +85,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --namespace kueue-optimizer-chamber-st22 --port 16422`
 - **Cross-Examination Assertion**: In `st21`, first-mover `cq-hog` monopolizes `32/32` TPUs while `cq-victim` waits `~24s`; in `st22`, both teams split the `32`-TPU pool `50/50` (`16` vs. `16` TPUs) across every wave.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `Cohort ~80%–92%` (`st21`) vs. `Cohort 92%–100% (50/50 split)` (`st22`)
+  - `Sec 5.1 Quota Util`: `Cohort ~75%–80% (80.4% ceiling)` (`st21`) vs. `Cohort 92%–100% (50/50 split)` (`st22`)
   - `Sec 5.2 Wait Time`: `cq-victim waits ~24s` (`st21`) vs. `Symmetric across both CQs (AVG ~16s)` (`st22`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st21`) vs. `0 evictions` (`st22`)
   - `Sec 5.4 Effective Sat`: `~75%–81% (80.4% theoretical: 1,184 / 1,472 TPU-s)` (`st21`) vs. `90%–99%` (`st22`)
@@ -101,14 +101,14 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `Cohort ~80%–92%` |
+| **Section `5.1` Quota Utilization** | `Cohort ~75%–80% (80.4% ceiling)` |
 | **Section `5.2` Queue Wait Time** | `cq-victim waits ~24s` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `~75%–81% (80.4% theoretical: 1,184 / 1,472 TPU-s)` |
 
 ### Detailed Metric Checkpoints
 
-- `Section 5.1 (Cohort: cohort-nofs)`: `AVG ≈ 80%–95%` (`32/32` from `0s–28s`, `16/32` from `28s–46s`).
+- `Section 5.1 (Cohort: cohort-nofs)`: `AVG ≈ 75%–80%` (`80.4%` ceiling: `32/32` from `0s–28s`, `16/32` from `28s–46s`).
 - `Section 5.2`: `cq-victim` jobs wait **`~24s`** while `cq-hog` jobs wait `~0s`.
 - `Section 5.3`: **`0`** evictions.
 

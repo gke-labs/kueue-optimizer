@@ -29,7 +29,6 @@ from chamber.constants import (
     BINARY_SI_FACTORS,
     DECIMAL_SI_FACTORS,
     DEFAULT_APISERVER_PORT,
-    DEFAULT_CHAMBER_NAMESPACE,
     DEFAULT_PROMETHEUS_BASE_PORT,
     DEFAULT_REGISTRY_BASE_PORT,
     DEFAULT_SCRAPE_INTERVAL,
@@ -709,7 +708,7 @@ def resolve_kubeconfig_path(
     env_kc = os.environ.get("KUBECONFIG_OUT", "").strip()
     if env_kc:
         base = Path(env_kc)
-        if scope_env_by_namespace or chamber_namespace != DEFAULT_CHAMBER_NAMESPACE:
+        if scope_env_by_namespace:
             return derive_per_chamber_kubeconfig_path(base, chamber_namespace)
         return base
     return ROOT_DIR / f"kwok-{chamber_namespace}.kubeconfig"

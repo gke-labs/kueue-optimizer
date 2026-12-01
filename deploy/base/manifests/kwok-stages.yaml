@@ -378,9 +378,11 @@ spec:
       containerStatuses:
       {{ range $index, $item := .spec.containers }}
       {{ $startedAt := $now }}
-      {{ if lt $index (len $root.status.containerStatuses) }}
-      {{ with index $root.status.containerStatuses $index }}
+      {{ with $root.status.containerStatuses }}
+      {{ if lt $index (len .) }}
+      {{ with index . $index }}
       {{ with .state }}{{ with .running }}{{ with .startedAt }}{{ $startedAt = . }}{{ end }}{{ end }}{{ end }}
+      {{ end }}
       {{ end }}
       {{ end }}
       - image: {{ $item.image | Quote }}

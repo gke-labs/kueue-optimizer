@@ -810,7 +810,6 @@ def _add_workflow(
             "clusterName": cluster.name,
             "workloadState": state,
             "payload": {
-                "clusterName": cluster.name,
                 "objectKind": obj["kind"],
                 "name": obj["metadata"]["name"],
                 "namespace": DEFAULT_NS,
@@ -909,7 +908,6 @@ def add_scheduled_workflow(
         ts_end = fmt_ts(arrival_sec + partial_dur)
         pl: JsonObj = {
             "executionType": "Partial",
-            "clusterName": cluster.name,
             **_owner_fields(object_kind, name, lq, cq),
             "creationTime": ts_create,
             "admittedTime": ts_create,
@@ -931,7 +929,6 @@ def add_scheduled_workflow(
         "FullExecution",
         {
             "executionType": "Full",
-            "clusterName": cluster.name,
             **_owner_fields(object_kind, name, lq, cq),
             "creationTime": ts_create,
             "admittedTime": ts_create,
@@ -1032,7 +1029,6 @@ def add_t0_multikueue_workload(
     m_obj = _workflow_object(**owner_kwargs, managed_by_multikueue=True, suspend=(object_kind == "Pod"))
     _add_workflow(management, m_obj, state="Admitted", lq=lq, event_ts=t_event)
     m_adm: JsonObj = {
-        "clusterName": management.name,
         **_owner_fields(object_kind, name, lq, cq),
         "assignedClusterName": worker.name,
         "multiKueueOrigin": DEFAULT_ORIGIN,
@@ -1052,7 +1048,7 @@ def add_t0_multikueue_workload(
     w_obj["metadata"]["labels"]["kueue.x-k8s.io/prebuilt-workload-name"] = wl_name
     w_obj["metadata"]["annotations"]["kueue.x-k8s.io/prebuilt-workload-name"] = wl_name
     _add_workflow(worker, w_obj, state="Admitted", lq=lq, event_ts=t_event)
-    w_adm = {**m_adm, "clusterName": worker.name, "prebuiltWorkloadName": wl_name}
+    w_adm = {**m_adm, "prebuiltWorkloadName": wl_name}
     del w_adm["assignedClusterName"]
     _add_t0_exec_records(worker, w_adm, finish_sec)
 

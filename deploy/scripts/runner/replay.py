@@ -31,6 +31,7 @@ from typing import Any, NamedTuple
 import urllib.parse
 
 from chamber.constants import validate_dns_label
+from chamber.k8s_client import resource_rest_path
 from chamber.lifecycle import (
     ChamberHealthSnapshot,
     ChamberManager,
@@ -238,7 +239,12 @@ def _workload_name_matches_owner(wl_name: str, kind: str, owner_name: str) -> bo
 
 
 def _pod_tolerates_taint(pod_spec: dict[str, Any] | None, taint: dict[str, Any]) -> bool:
-    """Return True if pod_spec's tolerations tolerate the given taint indefinitely (or with positive tolerationSeconds)."""
+    """Return True if pod_spec's tolerations tolerate the given taint indefinitely (`tolerationSeconds is None`).
+
+    Finite `tolerationSeconds` (including Kubernetes's auto-injected `DefaultTolerationSeconds: 300` for
+    `node.kubernetes.io/{not-ready,unreachable}:NoExecute`) does NOT grant immunity during immediate
+    `NoExecute` eviction simulation under compressed replay time.
+    """
     if not isinstance(pod_spec, dict) or not isinstance(taint, dict):
         return False
     t_key = str(taint.get("key") or "")
@@ -260,13 +266,8 @@ def _pod_tolerates_taint(pod_spec: dict[str, Any] | None, taint: dict[str, Any])
             key_val_ok = (tol_key == t_key) and (tol_val == t_val)
         if not key_val_ok:
             continue
-        tol_sec = tol.get("tolerationSeconds")
-        if tol_sec is not None:
-            try:
-                if float(tol_sec) <= 0:
-                    continue
-            except (TypeError, ValueError):
-                pass
+        if tol.get("tolerationSeconds") is not None:
+            continue
         return True
     return False
 
@@ -279,40 +280,7 @@ def _pod_tolerates_all_no_execute_taints(
 
 
 def _delete_rest_path(api_version: str, kind: str, namespace: str, name: str) -> str:
-    plural_map = {
-        "Node": ("v1", "nodes", True),
-        "Namespace": ("v1", "namespaces", True),
-        "Secret": ("v1", "secrets", False),
-        "Pod": ("v1", "pods", False),
-        "Job": ("batch/v1", "jobs", False),
-        "Deployment": ("apps/v1", "deployments", False),
-        "ReplicaSet": ("apps/v1", "replicasets", False),
-        "JobSet": ("jobset.x-k8s.io/v1alpha2", "jobsets", False),
-        "LeaderWorkerSet": ("leaderworkerset.x-k8s.io/v1", "leaderworkersets", False),
-        "RayJob": ("ray.io/v1", "rayjobs", False),
-        "RayCluster": ("ray.io/v1", "rayclusters", False),
-        "Workload": ("kueue.x-k8s.io/v1beta2", "workloads", False),
-        "ClusterQueue": ("kueue.x-k8s.io/v1beta2", "clusterqueues", True),
-        "Cohort": ("kueue.x-k8s.io/v1beta2", "cohorts", True),
-        "LocalQueue": ("kueue.x-k8s.io/v1beta2", "localqueues", False),
-        "ResourceFlavor": ("kueue.x-k8s.io/v1beta2", "resourceflavors", True),
-        "Topology": ("kueue.x-k8s.io/v1beta2", "topologies", True),
-        "AdmissionCheck": ("kueue.x-k8s.io/v1beta2", "admissionchecks", True),
-        "MultiKueueConfig": ("kueue.x-k8s.io/v1beta2", "multikueueconfigs", True),
-        "MultiKueueCluster": ("kueue.x-k8s.io/v1beta2", "multikueueclusters", True),
-        "WorkloadPriorityClass": ("kueue.x-k8s.io/v1beta2", "workloadpriorityclasses", True),
-        "PriorityClass": ("scheduling.k8s.io/v1", "priorityclasses", True),
-        "RuntimeClass": ("node.k8s.io/v1", "runtimeclasses", True),
-        "Stage": ("kwok.x-k8s.io/v1alpha1", "stages", True),
-    }
-    kind_lower = kind.lower()
-    default_plural = f"{kind_lower}es" if kind_lower.endswith("s") else f"{kind_lower}s"
-    default_api, plural, cluster_scoped = plural_map.get(kind, (api_version or "v1", default_plural, False))
-    eff_api = api_version or default_api
-    prefix = "/api/v1" if eff_api == "v1" else f"/apis/{eff_api}"
-    if cluster_scoped or not namespace:
-        return f"{prefix}/{plural}/{name}"
-    return f"{prefix}/namespaces/{namespace}/{plural}/{name}"
+    return resource_rest_path(api_version, kind, name, namespace, default_namespace="")
 
 
 def _fail_pods_bound_to_node(
@@ -1325,7 +1293,10 @@ def _hold_finite_t0_pod_completion(
             manifests.append(p.manifest)
             continue
         doc = copy.deepcopy(p.manifest)
-        meta = doc.setdefault("metadata", {})
+        meta = doc.get("metadata")
+        if not isinstance(meta, dict):
+            meta = {}
+            doc["metadata"] = meta
         anns = meta.get("annotations")
         if not isinstance(anns, dict):
             anns = {}
@@ -1365,43 +1336,34 @@ def release_t0_completion_hold(mgr: ChamberManager) -> int:
         )
         return key, st_code
 
+    def _drain_pool(pool: ThreadPoolExecutor) -> None:
+        nonlocal released_count
+        futs = [pool.submit(_release, k) for k in held]
+        first_exc: BaseException | None = None
+        for fut in futs:
+            try:
+                k_done, st_code = fut.result()
+                remaining.discard(k_done)
+                if st_code != 404:
+                    released_count += 1
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
     get_exec = getattr(mgr, "_get_executor", None)
     try:
-        if callable(get_exec) and len(held) > 1:
-            pool = get_exec()
-            futs = [pool.submit(_release, k) for k in held]
-            first_exc: BaseException | None = None
-            for fut in futs:
-                try:
-                    k_done, st_code = fut.result()
-                    remaining.discard(k_done)
-                    if st_code != 404:
-                        released_count += 1
-                except BaseException as exc:
-                    if first_exc is None:
-                        first_exc = exc
-            if first_exc is not None:
-                raise first_exc
-        elif len(held) == 1:
+        if len(held) == 1:
             k_done, st_code = _release(held[0])
             remaining.discard(k_done)
             if st_code != 404:
                 released_count += 1
+        elif callable(get_exec):
+            _drain_pool(get_exec())
         else:
             with ThreadPoolExecutor(max_workers=min(32, len(held))) as pool:
-                futs = [pool.submit(_release, k) for k in held]
-                first_exc = None
-                for fut in futs:
-                    try:
-                        k_done, st_code = fut.result()
-                        remaining.discard(k_done)
-                        if st_code != 404:
-                            released_count += 1
-                    except BaseException as exc:
-                        if first_exc is None:
-                            first_exc = exc
-                if first_exc is not None:
-                    raise first_exc
+                _drain_pool(pool)
     finally:
         mgr._t0_completion_held_pods = [k for k in held if k in remaining]
         if not mgr._t0_completion_held_pods:

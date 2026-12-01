@@ -45,11 +45,14 @@ and replays the scenario inside a kueue-optimizer KWOK + JobSet + Kueue chamber:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dc_replace
 import os
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any
+
+import yaml
 
 from chamber_common import (
     AdmissionFairSharingConfig,
@@ -527,6 +530,28 @@ class _SingleChamberPlan:
     auto_scrape_planned_sec: float | None
 
 
+def _argv_before_double_dash(raw_argv: list[str]) -> list[str]:
+    out: list[str] = []
+    for tok in raw_argv:
+        if tok == "--":
+            break
+        out.append(tok)
+    return out
+
+
+def _load_default_chamber_kwok_nodes() -> list[dict[str, Any]]:
+    """Load default chamber KWOK Node manifests from `deploy/base/manifests/kwok-nodes.yaml`."""
+    nodes_path = ROOT_DIR / "deploy" / "base" / "manifests" / "kwok-nodes.yaml"
+    if not nodes_path.is_file():
+        return []
+    docs = [
+        d
+        for d in yaml.safe_load_all(nodes_path.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and d.get("kind") == "Node"
+    ]
+    return docs
+
+
 def _validate_mode_and_cleanup_flags(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
@@ -537,7 +562,7 @@ def _validate_mode_and_cleanup_flags(
     """Reject contradictory cleanup flags and MultiKueue-only flags passed in single-chamber mode."""
     if args.cleanup and args.cleanup_workloads:
         parser.error("--cleanup and --cleanup-workloads cannot be combined.")
-    explicit_no_cleanup = any(tok in ("--no-cleanup", "--keep") for tok in raw_argv)
+    explicit_no_cleanup = any(tok in ("--no-cleanup", "--keep") for tok in _argv_before_double_dash(raw_argv))
     if args.cleanup_after and explicit_no_cleanup:
         parser.error("--cleanup-after and --no-cleanup / --keep cannot be combined.")
     raw_dict = str(getattr(args, "scrape_dictionary_file", "") or "").strip()
@@ -795,11 +820,14 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
     deploy_initial_nodes = None if use_default_nodes_fallback else bundle.nodes
 
     should_cleanup_chamber = not args.no_cleanup
-    with managed_chamber(
-        mgr,
-        skip_deploy=args.skip_chamber_deploy,
-        should_cleanup=should_cleanup_chamber,
-        initial_nodes=deploy_initial_nodes,
+    with (
+        termination_signal_handlers(),
+        managed_chamber(
+            mgr,
+            skip_deploy=args.skip_chamber_deploy,
+            should_cleanup=should_cleanup_chamber,
+            initial_nodes=deploy_initial_nodes,
+        ),
     ):
         if args.skip_chamber_deploy and (args.kueue_build_dir or args.kueue_image):
             if args.kueue_build_dir:
@@ -833,15 +861,29 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
         if bundle.nodes:
             print(f"==> Syncing {len(bundle.nodes)} KWOK Node(s) from infra.json...", flush=True)
             mgr.sync_kwok_nodes(bundle.nodes, remove_stale=True)
-        elif has_dynamic_node_add and args.skip_chamber_deploy:
-            print("==> Clearing stale KWOK Node(s) for 0-node scale-from-zero scenario...", flush=True)
+        elif (not use_default_nodes_fallback) and args.skip_chamber_deploy:
+            print("==> Clearing stale KWOK Node(s) for 0-node scenario...", flush=True)
             mgr.sync_kwok_nodes([], remove_stale=True)
+        elif use_default_nodes_fallback:
+            live_nodes = mgr.list_items("/api/v1/nodes")
+            if isinstance(live_nodes, list) and not live_nodes:
+                default_nodes = _load_default_chamber_kwok_nodes()
+                if default_nodes:
+                    print(
+                        f"==> Restoring {len(default_nodes)} default chamber KWOK Node(s) on 0-node reused chamber...",
+                        flush=True,
+                    )
+                    mgr.sync_kwok_nodes(default_nodes, remove_stale=False)
+                    live_nodes = default_nodes
+            if isinstance(live_nodes, list) and live_nodes:
+                bundle = dc_replace(bundle, nodes=live_nodes)
 
         print(
             f"==> Applying Namespaces, ResourceFlavors, initial t0 state, ClusterQueues ({', '.join(bundle.cluster_queue_names)}), "
             f"and LocalQueues from infra.json...",
             flush=True,
         )
+
         scrapers: list[ClusterScraper] = []
         replay_started = False
         try:
@@ -1017,7 +1059,11 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
     print("  Note: background port-forwards stopped on exit; restart port-forwarding before running kubectl.")
     print(
         f"  make port-forward NAMESPACE={args.namespace} "
-        f"LOCAL_APISERVER_PORT={args.port} LOCAL_PROMETHEUS_PORT={mgr.prometheus_port}"
+        f"LOCAL_APISERVER_PORT={args.port}"
+    )
+    print(
+        f"  make port-forward-prometheus NAMESPACE={args.namespace} "
+        f"LOCAL_PROMETHEUS_PORT={mgr.prometheus_port}"
     )
     print(f"  export KUBECONFIG={mgr.kubeconfig_path}")
     print(f"  kubectl -n {bundle.primary_workload_namespace} get clusterqueues,localqueues,jobsets,workloads,pods")
@@ -1036,7 +1082,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.scenario_pos:
         args.scenario_dir = Path(args.scenario_pos)
 
-    if args.speedup <= 0:
+    if not args.cleanup and args.speedup <= 0:
         parser.error("--speedup / --time-compression must be > 0")
 
     # A directory with management/ + worker subdirectories is replayed (or torn down) as a MultiKueue
@@ -1056,16 +1102,6 @@ def main(argv: list[str] | None = None) -> int:
         return run_multikueue_testrunner(args, parser, raw_argv=raw_argv)
 
     override_wl_ns = args.workload_namespace.strip() if args.workload_namespace else None
-    try:
-        override_q_strategy = normalize_queueing_strategy(args.queueing_mode) if args.queueing_mode else None
-        status_interval_sec = parse_duration_seconds(args.status_interval) or 3.0
-        min_pod_duration_sec = parse_duration_seconds(args.min_pod_duration) or 0.1
-        default_exec_sec = parse_duration_seconds(args.default_exec_seconds) or DEFAULT_FALLBACK_EXEC_SEC
-        infinite_pod_sec = parse_duration_seconds(args.infinite_pod_duration) or DEFAULT_INFINITE_POD_DURATION_SEC
-        initial_window_sec = parse_duration_seconds(args.initial_window) or 1.0
-        max_run_seconds = parse_duration_seconds(args.duration)
-    except ValueError as exc:
-        parser.error(str(exc))
 
     if args.cleanup:
         if args.dry_run:
@@ -1078,7 +1114,6 @@ def main(argv: list[str] | None = None) -> int:
                     workload_namespace=override_wl_ns or "default",
                     apiserver_port=args.port,
                     prometheus_port=args.prometheus_port,
-                    scrape_interval=normalize_scrape_interval(args.scrape_interval),
                     registry_port=args.registry_port,
                     registry_memory_limit=args.registry_memory_limit,
                     kueue_image=args.kueue_image,
@@ -1091,6 +1126,17 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 mgr.close()
         return 0
+
+    try:
+        override_q_strategy = normalize_queueing_strategy(args.queueing_mode) if args.queueing_mode else None
+        status_interval_sec = parse_duration_seconds(args.status_interval) or 3.0
+        min_pod_duration_sec = parse_duration_seconds(args.min_pod_duration) or 0.1
+        default_exec_sec = parse_duration_seconds(args.default_exec_seconds) or DEFAULT_FALLBACK_EXEC_SEC
+        infinite_pod_sec = parse_duration_seconds(args.infinite_pod_duration) or DEFAULT_INFINITE_POD_DURATION_SEC
+        initial_window_sec = parse_duration_seconds(args.initial_window) or 1.0
+        max_run_seconds = parse_duration_seconds(args.duration)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     plan = _plan_single_chamber_run(
         args,

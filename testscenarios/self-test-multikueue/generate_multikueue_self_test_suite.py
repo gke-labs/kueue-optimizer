@@ -33,7 +33,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime
+import io
 import json
 from pathlib import Path
 import re
@@ -48,6 +50,7 @@ for _p in (SUITE_DIR, DEPLOY_SCRIPTS_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from chamber.manifests import parse_kueue_configuration_payload  # noqa: E402
 from mk_advanced_scenarios import build_advanced_15_scenarios  # noqa: E402
 from mk_helpers import (  # noqa: E402
     DEFAULT_NS,
@@ -81,13 +84,17 @@ from mk_helpers import (  # noqa: E402
 
 EXPECTED_SCENARIO_IDS = [f"mk{i:02d}" for i in range(1, 31)]
 SLUG_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
-DURATION_RE = re.compile(r"^\d+(?:\.\d+)?(ns|us|µs|ms|s|m|h)$")
-VALID_FS_STRATEGY_SETS = {
-    ("LessThanOrEqualToFinalShare",),
-    ("LessThanInitialShare",),
-    ("LessThanOrEqualToFinalShare", "LessThanInitialShare"),
-}
 MAX_REPORTED_ERRORS = 25
+_TESTRUNNER_ARG_PARSER: argparse.ArgumentParser | None = None
+
+
+def _get_testrunner_arg_parser() -> argparse.ArgumentParser:
+    global _TESTRUNNER_ARG_PARSER
+    if _TESTRUNNER_ARG_PARSER is None:
+        import testrunner  # noqa: E402
+
+        _TESTRUNNER_ARG_PARSER = testrunner.build_arg_parser()
+    return _TESTRUNNER_ARG_PARSER
 
 # =============================================================================
 # CATEGORY 1 (mk01 - mk05): Greenfield MultiKueue Dispatch & Queueing
@@ -728,50 +735,21 @@ def _queue_and_priority_problems(cluster: ClusterEvents) -> list[str]:
 
     priorities = {pc["metadata"]["name"]: pc["value"] for pc in _infra_objects(cluster, "WorkloadPriorityClass")}
 
-    # Configuration payload validation.
+    # Configuration payload validation (reusing chamber.manifests.parse_kueue_configuration_payload).
     for cfg in _infra_objects(cluster, "Configuration"):
-        api_ver = str(cfg.get("apiVersion") or "")
-        if api_ver not in ("config.kueue.x-k8s.io/v1beta2", "config.kueue.x-k8s.io/v1beta1"):
-            problems.append(f"Configuration has unsupported apiVersion '{api_ver}'")
-        fs = cfg.get("fairSharing")
-        if fs is not None:
-            if not isinstance(fs, dict):
-                problems.append("Configuration.fairSharing must be a mapping")
-            elif fs.get("enable") is not False and "preemptionStrategies" in fs:
-                strats = tuple(fs["preemptionStrategies"])
-                if strats not in VALID_FS_STRATEGY_SETS:
-                    problems.append(f"Configuration.fairSharing.preemptionStrategies invalid: {list(strats)!r}")
+        try:
+            parse_kueue_configuration_payload(cfg, source_desc=f"{cluster.name} Configuration")
+        except ValueError as exc:
+            problems.append(str(exc))
         afs = cfg.get("admissionFairSharing")
-        if afs is not None:
-            if not isinstance(afs, dict):
-                problems.append("Configuration.admissionFairSharing must be a mapping")
-            else:
-                for dk in ("usageHalfLifeTime", "usageSamplingInterval"):
-                    if dk in afs and not DURATION_RE.fullmatch(str(afs[dk])):
-                        problems.append(f"Configuration.admissionFairSharing.{dk} invalid duration: {afs[dk]!r}")
-                for rk, rv in (afs.get("resourceWeights") or {}).items():
-                    if not isinstance(rv, (int, float)) or rv < 0:
-                        problems.append(f"Configuration.admissionFairSharing.resourceWeights[{rk!r}] invalid: {rv!r}")
-        wfpr = cfg.get("waitForPodsReady")
-        if wfpr is not None:
-            if not isinstance(wfpr, dict):
-                problems.append("Configuration.waitForPodsReady must be a mapping")
-            else:
-                for dk in ("timeout", "recoveryTimeout"):
-                    if dk in wfpr and not DURATION_RE.fullmatch(str(wfpr[dk])):
-                        problems.append(f"Configuration.waitForPodsReady.{dk} invalid duration: {wfpr[dk]!r}")
-        mk_cfg = cfg.get("multiKueue")
-        if mk_cfg is not None:
-            if not isinstance(mk_cfg, dict):
-                problems.append("Configuration.multiKueue must be a mapping")
-            else:
-                for dk in ("workerLostTimeout", "gcInterval"):
-                    if dk in mk_cfg and not DURATION_RE.fullmatch(str(mk_cfg[dk])):
-                        problems.append(f"Configuration.multiKueue.{dk} invalid duration: {mk_cfg[dk]!r}")
-        fgs = cfg.get("featureGates")
-        if fgs is not None:
-            if not isinstance(fgs, dict) or not all(isinstance(k, str) and isinstance(v, bool) for k, v in fgs.items()):
-                problems.append("Configuration.featureGates must be a mapping of str -> bool")
+        if isinstance(afs, dict):
+            rw = afs.get("resourceWeights")
+            if isinstance(rw, dict):
+                for rk, rv in rw.items():
+                    if isinstance(rv, bool):
+                        problems.append(
+                            f"Configuration.admissionFairSharing.resourceWeights[{rk!r}] must be numeric, not bool: {rv!r}"
+                        )
 
     wf_keys: set[tuple[str, str, str]] = set()
     for ev in cluster.workflows:
@@ -958,9 +936,18 @@ def _scenario_problems(spec: MultiKueueScenarioSpec, by_id: dict[str, MultiKueue
 
     if spec.cmd_flags:
         try:
-            shlex.split(spec.cmd_flags)
+            tokens = shlex.split(spec.cmd_flags)
         except ValueError as exc:
             problems.append(f"invalid cmd_flags {spec.cmd_flags!r}: {exc}")
+        else:
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                try:
+                    _get_testrunner_arg_parser().parse_args(tokens)
+                except SystemExit:
+                    err_lines = err_buf.getvalue().strip().splitlines()
+                    detail = err_lines[-1] if err_lines else "unrecognized CLI flags"
+                    problems.append(f"invalid cmd_flags {spec.cmd_flags!r}: {detail}")
 
     worker_names = list(spec.workers)
     if not 2 <= len(worker_names) <= 4:
@@ -1126,10 +1113,17 @@ def _render_suite_readme_md(scenarios: list[MultiKueueScenarioSpec]) -> str:
     return "\n".join(lines)
 
 
+def _clean_pair_property(title: str) -> str:
+    """Strip redundant 'Twin of mkXX' suffixes already represented by the Experimental column."""
+    cleaned = re.sub(r"\s*\(Twin of mk\d+\)\s*$", "", title)
+    cleaned = re.sub(r"\s*[—–-]\s*Twin of mk\d+(?=\))", "", cleaned)
+    return cleaned.strip()
+
+
 def _render_suite_agents_md(scenarios: list[MultiKueueScenarioSpec]) -> str:
     # Each pair is listed once, from its lower-numbered (control) scenario.
     pairs = [
-        (s.scenario_id, s.paired_with, s.title)
+        (s.scenario_id, s.paired_with, _clean_pair_property(s.title))
         for s in scenarios
         if s.paired_with and s.scenario_id < s.paired_with
     ]
@@ -1143,7 +1137,7 @@ def _render_suite_agents_md(scenarios: list[MultiKueueScenarioSpec]) -> str:
         "3. After any change to `generate_multikueue_self_test_suite.py`, `mk_advanced_scenarios.py`, or `mk_helpers.py`, regenerate and verify:",
         "   ```bash",
         "   make self-tests-multikueue",
-        "   make self-tests-multikue-check",
+        "   make self-tests-multikueue-check",
         "   ```",
         "",
         "## Paired A/B Control Verification Pairs",
@@ -1256,6 +1250,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Verify generated scenario files, per-cluster READMEs, and directory hygiene with zero drift.",
     )
+    parser.add_argument(
+        "--skip-readmes",
+        action="store_true",
+        help="With --check, skip per-cluster README.md verification (e.g. when generate_scenario_readme.py --all --check runs separately).",
+    )
     args = parser.parse_args(argv)
 
     specs = build_all_30_scenarios()
@@ -1265,7 +1264,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         errors = [f"Unexpected directory: {d.relative_to(SUITE_DIR).as_posix()}" for d in stale_dirs]
         errors += _find_drift(files)
-        errors += _find_cluster_readme_drift(specs)
+        if not args.skip_readmes:
+            errors += _find_cluster_readme_drift(specs)
         errors += _find_stray_files(specs, files)
         if errors:
             print(f"ERROR: Found {len(errors)} drift/consistency issue(s) in MultiKueue suite:", file=sys.stderr)

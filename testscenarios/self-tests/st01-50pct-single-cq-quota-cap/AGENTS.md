@@ -101,9 +101,9 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: Single `16`-TPU CQ (`st01`) vs. two isolated `16`-TPU CQs (`cq-alpha`, `cq-beta`, no cohort) where only `cq-alpha` receives load (`st16`).
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416`
-- **Cross-Examination Assertion**: Both runs execute the exact same 2 waves of 4 jobs (`40s` total) and MUST yield virtually identical `Sec 5.4 EFFECTIVE SAT ≈ 50.0%` and `Sec 5.2 AVG ≈ 10s`.
+- **Cross-Examination Assertion**: Both runs execute the exact same 2 waves of 4 jobs (`40s` total) and MUST yield virtually identical `Sec 5.4 EFFECTIVE SAT ≈ 47%–50%` (`50.0%` theoretical) and `Sec 5.2 AVG ≈ 10s`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `94%–100% (16/16 TPUs)` (`st01`) vs. `ClusterQueue: cq-alpha ~100%, cq-beta 0%, All ~50%` (`st16`)
+  - `Sec 5.1 Quota Util`: `94%–100% (16/16 TPUs)` (`st01`) vs. `ClusterQueue: cq-alpha ~94%–100%, cq-beta 0%, All ~50%` (`st16`)
   - `Sec 5.2 Wait Time`: `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st01`) vs. `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st16`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st01`) vs. `0 evictions` (`st16`)
   - `Sec 5.4 Effective Sat`: `~47%–50% (50.0% theoretical: 640 / 1,280 TPU-s)` (`st01`) vs. `~47%–50% (50.0% theoretical)` (`st16`)

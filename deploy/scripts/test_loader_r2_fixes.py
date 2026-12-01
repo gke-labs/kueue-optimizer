@@ -1,0 +1,1430 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Regression tests for PR #28 Round 2 loader, MultiKueue loader, validation, controller config & scrape interval fixes."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+from typing import Any
+import unittest
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from chamber.manifests import KueueScenarioConfiguration  # noqa: E402
+from chamber.parsers import normalize_scrape_interval as parser_normalize_scrape_interval  # noqa: E402
+from chamber.scenario import ExecutionTimeIndex  # noqa: E402
+from runner import loader as loader_mod  # noqa: E402
+from runner import multikueue_loader as mk_loader_mod  # noqa: E402
+from runner.controller_config import (  # noqa: E402
+    has_cli_controller_override,
+    resolve_chamber_controller_config,
+)
+from runner.loader import (  # noqa: E402
+    InitialPodSpec,
+    InitialWorkloadPodGroup,
+    _AdmittedInitialCandidate,
+    _InitialBuildOptions,
+    _ParsedInfra,
+    _extract_multikueue_workflow_fields,
+    _match_initial_pods_to_candidates,
+    load_scenario_bundle,
+)
+from runner.multikueue_loader import (  # noqa: E402
+    _manager_chamber_namespace,
+    _match_initial_links,
+    _worker_chamber_namespace,
+    ensure_multikueue_cluster_kubeconfig,
+    load_multikueue_scenario_bundle,
+    plan_multikueue_chambers,
+)
+from runner.scrape_interval import (  # noqa: E402
+    default_scrape_interval,
+    normalize_scrape_interval,
+    planned_active_raw_span_sec,
+    planned_replay_seconds,
+    scrape_interval_explicitly_set,
+)
+from runner.validation import (  # noqa: E402
+    MULTIKUEUE_CONTROLLER_NAME,
+    _inject_pod_execution_time_and_sanitize_workflow,
+)
+import testrunner  # noqa: E402
+
+_T0 = datetime(2026, 3, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+
+def _ts(offset_sec: float) -> str:
+    dt = _T0 + timedelta(seconds=offset_sec)
+    if dt.microsecond:
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _write_jsonl(path: Path, events: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev) + "\n")
+
+
+def _node_ev(name: str, cpu: str = "8", mem: str = "32Gi", offset: float = 0.0) -> dict[str, Any]:
+    return {
+        "timestamp": _ts(offset),
+        "eventType": "New",
+        "payload": {
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": name, "labels": {"kubernetes.io/hostname": name}},
+            "status": {
+                "capacity": {"cpu": cpu, "memory": mem, "pods": "110"},
+                "allocatable": {"cpu": cpu, "memory": mem, "pods": "110"},
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        },
+    }
+
+
+def _ns_ev(name: str, offset: float = 0.0) -> dict[str, Any]:
+    return {
+        "timestamp": _ts(offset),
+        "eventType": "New",
+        "payload": {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}},
+    }
+
+
+def _rf_ev(name: str = "rf1", offset: float = 0.0) -> dict[str, Any]:
+    return {
+        "timestamp": _ts(offset),
+        "eventType": "New",
+        "payload": {"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ResourceFlavor", "metadata": {"name": name}, "spec": {}},
+    }
+
+
+def _cq_ev(name: str, *, rf: str = "rf1", admission_checks: list[str] | None = None, offset: float = 0.0) -> dict[str, Any]:
+    spec: dict[str, Any] = {
+        "resourceGroups": [
+            {
+                "coveredResources": ["cpu", "memory", "pods"],
+                "flavors": [
+                    {
+                        "name": rf,
+                        "resources": [
+                            {"name": "cpu", "nominalQuota": "64"},
+                            {"name": "memory", "nominalQuota": "256Gi"},
+                            {"name": "pods", "nominalQuota": "100"},
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    if admission_checks:
+        spec["admissionChecksStrategy"] = {"admissionChecks": [{"name": ac} for ac in admission_checks]}
+    return {
+        "timestamp": _ts(offset),
+        "eventType": "New",
+        "payload": {"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": {"name": name}, "spec": spec},
+    }
+
+
+def _lq_ev(name: str, ns: str, cq: str, offset: float = 0.0) -> dict[str, Any]:
+    return {
+        "timestamp": _ts(offset),
+        "eventType": "New",
+        "payload": {
+            "apiVersion": "kueue.x-k8s.io/v1beta2",
+            "kind": "LocalQueue",
+            "metadata": {"name": name, "namespace": ns},
+            "spec": {"clusterQueue": cq},
+        },
+    }
+
+
+def _mk_ac_ev(name: str = "mk-ac", offset: float = 0.0, ev_type: str = "New") -> dict[str, Any]:
+    return {
+        "timestamp": _ts(offset),
+        "eventType": ev_type,
+        "payload": {
+            "apiVersion": "kueue.x-k8s.io/v1beta2",
+            "kind": "AdmissionCheck",
+            "metadata": {"name": name},
+            "spec": {
+                "controllerName": MULTIKUEUE_CONTROLLER_NAME,
+                "parameters": {"apiGroup": "kueue.x-k8s.io", "kind": "MultiKueueConfig", "name": "mk-cfg"},
+            },
+        },
+    }
+
+
+def _mk_cfg_ev(clusters: list[str], name: str = "mk-cfg", offset: float = 0.0) -> dict[str, Any]:
+    return {
+        "timestamp": _ts(offset),
+        "eventType": "New",
+        "payload": {
+            "apiVersion": "kueue.x-k8s.io/v1beta2",
+            "kind": "MultiKueueConfig",
+            "metadata": {"name": name},
+            "spec": {"clusters": clusters},
+        },
+    }
+
+
+def _mk_cluster_ev(
+    name: str,
+    *,
+    secret_name: str | None = None,
+    offset: float = 0.0,
+    ev_type: str = "New",
+) -> dict[str, Any]:
+    spec: dict[str, Any] = {}
+    if secret_name is not None:
+        spec = {"clusterSource": {"kubeConfig": {"locationType": "Secret", "location": secret_name}}}
+    return {
+        "timestamp": _ts(offset),
+        "eventType": ev_type,
+        "payload": {
+            "apiVersion": "kueue.x-k8s.io/v1beta2",
+            "kind": "MultiKueueCluster",
+            "metadata": {"name": name},
+            "spec": spec,
+        },
+    }
+
+
+def _job_obj(
+    name: str,
+    *,
+    ns: str = "ns1",
+    lq: str = "lq1",
+    suspend: bool = False,
+    creation_off: float = -10.0,
+    labels: dict[str, str] | None = None,
+    annotations: dict[str, str] | None = None,
+    managed_by: str | None = None,
+    cpu: str = "2",
+) -> dict[str, Any]:
+    lbls = {"kueue.x-k8s.io/queue-name": lq}
+    if labels:
+        lbls.update(labels)
+    spec: dict[str, Any] = {
+        "suspend": suspend,
+        "parallelism": 1,
+        "completions": 1,
+        "template": {
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": cpu, "memory": "4Gi"}}}],
+            }
+        },
+    }
+    if managed_by:
+        spec["managedBy"] = managed_by
+    meta: dict[str, Any] = {"name": name, "namespace": ns, "creationTimestamp": _ts(creation_off), "labels": lbls}
+    if annotations:
+        meta["annotations"] = dict(annotations)
+    return {"apiVersion": "batch/v1", "kind": "Job", "metadata": meta, "spec": spec}
+
+
+def _pod_infra_ev(
+    name: str,
+    *,
+    ns: str = "ns1",
+    placement: str = "w1-n0",
+    offset: float = 0.0,
+    cpu: str = "2",
+    workload_name: str = "",
+    owner_kind: str = "",
+    owner_name: str = "",
+    labels: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": name,
+        "namespace": ns,
+        "placement": placement,
+        "resourceRequest": {"cpu": cpu, "memory": "4Gi"},
+    }
+    if workload_name:
+        payload["workloadName"] = workload_name
+    if owner_kind:
+        payload["ownerKind"] = owner_kind
+    if owner_name:
+        payload["ownerName"] = owner_name
+    if labels:
+        payload["metadata"] = {"name": name, "namespace": ns, "labels": dict(labels)}
+    return {"timestamp": _ts(offset), "eventType": "New", "payload": payload}
+
+
+def _wf_ev(
+    obj: dict[str, Any],
+    *,
+    offset: float = 0.0,
+    ev_type: str = "New",
+    wl_state: str = "Admitted",
+    lq: str = "lq1",
+    extra_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    meta = obj.get("metadata") or {}
+    payload: dict[str, Any] = {
+        "objectKind": obj["kind"],
+        "name": meta["name"],
+        "namespace": meta.get("namespace", "ns1"),
+        "localQueueName": lq,
+        "creationTime": meta.get("creationTimestamp", _ts(offset)),
+        "object": obj,
+    }
+    if extra_payload:
+        payload.update(extra_payload)
+    return {"timestamp": _ts(offset), "eventType": ev_type, "workloadState": wl_state, "payload": payload}
+
+
+def _exec_ev(
+    wl_name: str,
+    owner_name: str,
+    *,
+    ns: str = "ns1",
+    owner_kind: str = "Job",
+    lq: str = "lq1",
+    cq: str = "cq1",
+    ev_type: str = "Admitted",
+    offset: float = 0.0,
+    creation_off: float | None = -10.0,
+    assigned_cluster: str = "",
+    mk_origin: str = "",
+    prebuilt_wl: str = "",
+    duration_sec: float | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "workloadName": wl_name,
+        "namespace": ns,
+        "ownerKind": owner_kind,
+        "ownerName": owner_name,
+        "localQueueName": lq,
+        "clusterQueueName": cq,
+    }
+    if creation_off is not None:
+        payload["creationTime"] = _ts(creation_off)
+    if assigned_cluster:
+        payload["assignedClusterName"] = assigned_cluster
+    if mk_origin:
+        payload["multiKueueOrigin"] = mk_origin
+    if prebuilt_wl:
+        payload["prebuiltWorkloadName"] = prebuilt_wl
+    if duration_sec is not None:
+        payload["durationSeconds"] = duration_sec
+        payload["trueDurationSeconds"] = duration_sec
+    return {"timestamp": _ts(offset), "eventType": ev_type, "payload": payload}
+
+
+class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
+    """Covers #7, #15, #25, #26, and #28 from the PR #28 Round 2 review."""
+
+    # --- #7 Blocking: t0 failover assigned_cluster_history[0] ---
+
+    def test_t0_failover_uses_initial_assigned_cluster_history_not_last_write(self) -> None:
+        """#7: A t0 workload failing over worker-01 -> worker-02 must bootstrap & link on worker-01 at t0."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Management cluster: t0 workload admitted on worker-01 at t0, fails over to worker-02 at t+10s.
+            _write_jsonl(
+                root / "management" / "infra.json",
+                [
+                    _ns_ev("ns1"),
+                    _rf_ev("rf1"),
+                    _mk_ac_ev("mk-ac"),
+                    _mk_cfg_ev(["worker-01", "worker-02"]),
+                    _mk_cluster_ev("worker-01", secret_name="sec-w1"),
+                    _mk_cluster_ev("worker-02", secret_name="sec-w2"),
+                    _cq_ev("cq1", admission_checks=["mk-ac"]),
+                    _lq_ev("lq1", "ns1", "cq1"),
+                ],
+            )
+            _write_jsonl(
+                root / "management" / "workflows.json",
+                [
+                    _wf_ev(
+                        _job_obj("failover-job", managed_by=MULTIKUEUE_CONTROLLER_NAME),
+                        offset=0.0,
+                        wl_state="Admitted",
+                        extra_payload={"workloadName": "job-failover-job-11111"},
+                    )
+                ],
+            )
+            _write_jsonl(
+                root / "management" / "execution-time.json",
+                [
+                    _exec_ev(
+                        "job-failover-job-11111",
+                        "failover-job",
+                        offset=-5.0,
+                        assigned_cluster="worker-01",
+                    ),
+                    _exec_ev(
+                        "job-failover-job-11111",
+                        "failover-job",
+                        ev_type="PartialExecution",
+                        offset=10.0,
+                        assigned_cluster="worker-01",
+                        duration_sec=15.0,
+                    ),
+                    _exec_ev(
+                        "job-failover-job-11111",
+                        "failover-job",
+                        ev_type="Admitted",
+                        offset=12.0,
+                        assigned_cluster="worker-02",
+                    ),
+                    _exec_ev(
+                        "job-failover-job-11111",
+                        "failover-job",
+                        ev_type="FullExecution",
+                        offset=30.0,
+                        assigned_cluster="worker-02",
+                        duration_sec=35.0,
+                    ),
+                ],
+            )
+            # worker-01 has the t0 running copy & pod.
+            _write_jsonl(
+                root / "worker-01" / "infra.json",
+                [
+                    _node_ev("w1-n0"),
+                    _ns_ev("ns1"),
+                    _rf_ev("rf1"),
+                    _cq_ev("cq1"),
+                    _lq_ev("lq1", "ns1", "cq1"),
+                    _pod_infra_ev(
+                        "failover-job-pod-0",
+                        placement="w1-n0",
+                        workload_name="job-failover-job-11111",
+                        owner_kind="Job",
+                        owner_name="failover-job",
+                    ),
+                ],
+            )
+            _write_jsonl(
+                root / "worker-01" / "workflows.json",
+                [
+                    _wf_ev(
+                        _job_obj(
+                            "failover-job",
+                            labels={
+                                "kueue.x-k8s.io/multikueue-origin": "multikueue",
+                                "kueue.x-k8s.io/prebuilt-workload-name": "job-failover-job-11111",
+                            },
+                        ),
+                        offset=0.0,
+                        wl_state="Admitted",
+                    )
+                ],
+            )
+            _write_jsonl(
+                root / "worker-01" / "execution-time.json",
+                [
+                    _exec_ev(
+                        "job-failover-job-11111",
+                        "failover-job",
+                        offset=-5.0,
+                        mk_origin="multikueue",
+                        prebuilt_wl="job-failover-job-11111",
+                    )
+                ],
+            )
+            # worker-02 is idle at t0.
+            _write_jsonl(
+                root / "worker-02" / "infra.json",
+                [_node_ev("w2-n0"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(root / "worker-02" / "workflows.json", [])
+            _write_jsonl(root / "worker-02" / "execution-time.json", [])
+
+            mk_b = load_multikueue_scenario_bundle(root, skip_initial_offset=False)
+            self.assertEqual(len(mk_b.management.initial_workloads), 1)
+            self.assertEqual(mk_b.management.initial_workloads[0].assigned_cluster_name, "worker-01")
+            self.assertEqual(len(mk_b.initial_links), 1)
+            link = mk_b.initial_links[0]
+            self.assertEqual(link.worker_cluster_name, "worker-01")
+            self.assertIsNotNone(link.worker_iwl)
+            assert link.worker_iwl is not None
+            self.assertEqual([p.placement for p in link.worker_iwl.pods], ["w1-n0"])
+
+    # --- #25 MultiKueue Loader fixes ---
+
+    def test_match_initial_links_management_local_never_steals_worker_local(self) -> None:
+        """#25a: is_mk_managed runs before scanning workers so mgmt-local t0 never steals worker-local t0."""
+        def _iwl(
+            wl_name: str,
+            owner: str,
+            cq: str,
+            *,
+            scraped: str = "",
+            prebuilt: str = "",
+            origin: str = "",
+        ) -> InitialWorkloadPodGroup:
+            return InitialWorkloadPodGroup(
+                workload_name=wl_name,
+                namespace="ns1",
+                local_queue_name="lq1",
+                cluster_queue_name=cq,
+                owner_kind="Job",
+                owner_name=owner,
+                priority_class_name="",
+                priority=None,
+                is_tas=False,
+                pods=[],
+                workload_manifest={},
+                workload_status={},
+                multi_kueue_origin=origin,
+                prebuilt_workload_name=prebuilt,
+                scraped_workload_name=scraped,
+            )
+
+        mgr_stub = SimpleNamespace(
+            initial_workloads=[_iwl("t0pg-job-0", "job-0", "cq-mgmt-local", scraped="job-job-0-aaaaa")],
+            admission_checks={"mk-ac": _mk_ac_ev("mk-ac")["payload"]},
+            prereq_and_queue_docs=[
+                _cq_ev("cq-mk", admission_checks=["mk-ac"])["payload"],
+                _cq_ev("cq-mgmt-local")["payload"],
+            ],
+        )
+        w1_stub = SimpleNamespace(
+            initial_workloads=[_iwl("t0pg-job-0", "job-0", "cq-w1", scraped="job-job-0-bbbbb")]
+        )
+        links, linked_keys = _match_initial_links(
+            mgr_stub,  # type: ignore[arg-type]
+            {"worker-01": w1_stub},  # type: ignore[dict-item]
+            ["worker-01"],
+            default_origin="multikueue",
+        )
+        self.assertEqual(links, [])
+        self.assertEqual(linked_keys["worker-01"], set())
+
+    def test_match_initial_links_excludes_synthetic_t0pg_and_prefers_exact_across_workers(self) -> None:
+        """#25b/c: Synthetic t0pg-* never bypasses MK-marker guard; exact name pass scans all workers first."""
+        def _iwl(
+            wl_name: str,
+            owner: str,
+            cq: str,
+            *,
+            scraped: str = "",
+            prebuilt: str = "",
+            origin: str = "",
+        ) -> InitialWorkloadPodGroup:
+            return InitialWorkloadPodGroup(
+                workload_name=wl_name,
+                namespace="ns1",
+                local_queue_name="lq1",
+                cluster_queue_name=cq,
+                owner_kind="Job",
+                owner_name=owner,
+                priority_class_name="",
+                priority=None,
+                is_tas=False,
+                pods=[],
+                workload_manifest={},
+                workload_status={},
+                multi_kueue_origin=origin,
+                prebuilt_workload_name=prebuilt,
+                scraped_workload_name=scraped,
+            )
+
+        mgr_stub = SimpleNamespace(
+            initial_workloads=[_iwl("t0pg-shared-job", "shared-job", "cq-mk", scraped="job-shared-job-11111")],
+            admission_checks={"mk-ac": _mk_ac_ev("mk-ac")["payload"]},
+            prereq_and_queue_docs=[_cq_ev("cq-mk", admission_checks=["mk-ac"])["payload"]],
+        )
+        # worker-01 has an unrelated local job with the same owner_name & synthetic t0pg-shared-job.
+        w1_stub = SimpleNamespace(
+            initial_workloads=[_iwl("t0pg-shared-job", "shared-job", "cq-w1", scraped="job-shared-job-22222")]
+        )
+        # worker-02 has the exact MultiKueue copy.
+        w2_stub = SimpleNamespace(
+            initial_workloads=[
+                _iwl(
+                    "t0pg-shared-job",
+                    "shared-job",
+                    "cq-w2",
+                    scraped="job-shared-job-11111",
+                    prebuilt="job-shared-job-11111",
+                    origin="multikueue",
+                )
+            ]
+        )
+        links, linked_keys = _match_initial_links(
+            mgr_stub,  # type: ignore[arg-type]
+            {"worker-01": w1_stub, "worker-02": w2_stub},  # type: ignore[dict-item]
+            ["worker-01", "worker-02"],
+            default_origin="multikueue",
+        )
+        self.assertEqual(len(links), 1)
+        self.assertEqual(links[0].worker_cluster_name, "worker-02")
+        assert links[0].worker_iwl is not None
+        self.assertEqual(links[0].worker_iwl.prebuilt_workload_name, "job-shared-job-11111")
+        self.assertEqual(linked_keys["worker-01"], set())
+        self.assertEqual(linked_keys["worker-02"], {("ns1", "t0pg-shared-job")})
+
+    def test_plan_multikueue_chambers_port_collisions_streaming_and_registry_port_explicit(self) -> None:
+        """#25: Cross-port collision validation, O(1) streaming on cleanup, and registry_port_explicit propagation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_jsonl(
+                root / "management" / "infra.json",
+                [
+                    _ns_ev("ns1"),
+                    _rf_ev("rf1"),
+                    _mk_ac_ev("mk-ac"),
+                    _mk_cfg_ev(["worker-01", "worker-02"]),
+                    _mk_cluster_ev("worker-01", secret_name="sec-w1"),
+                    _mk_cluster_ev("worker-02", secret_name="sec-w2"),
+                    _cq_ev("cq1", admission_checks=["mk-ac"]),
+                    _lq_ev("lq1", "ns1", "cq1"),
+                ],
+            )
+            _write_jsonl(root / "management" / "workflows.json", [])
+            _write_jsonl(root / "management" / "execution-time.json", [])
+            for w in ("worker-01", "worker-02"):
+                _write_jsonl(
+                    root / w / "infra.json",
+                    [_node_ev(f"{w}-n0"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+                )
+                _write_jsonl(root / w / "workflows.json", [])
+                _write_jsonl(root / w / "execution-time.json", [])
+
+            # Overlapping apiserver and prometheus ports fail fast.
+            with self.assertRaisesRegex(ValueError, "Port collision"):
+                plan_multikueue_chambers(root, base_port=9090, base_prometheus_port=9091)
+            # Overlapping apiserver and registry ports fail fast.
+            with self.assertRaisesRegex(ValueError, "Port collision"):
+                plan_multikueue_chambers(root, base_port=30500, base_prometheus_port=19090, base_registry_port=30501)
+
+            # Streaming path does not call load_jsonl_events on NDJSON infra.json.
+            with mock.patch.object(
+                mk_loader_mod, "load_jsonl_events", side_effect=AssertionError("must stream infra.json")
+            ):
+                addrs = plan_multikueue_chambers(root, base_port=16500)
+            self.assertEqual([a.cluster_key for a in addrs], ["management", "worker-01", "worker-02"])
+            self.assertEqual(addrs[1].secret_name, "sec-w1")
+            self.assertEqual(addrs[2].secret_name, "sec-w2")
+
+            # registry_port_explicit is forwarded onto MultiKueueTopology.
+            mk_default = load_multikueue_scenario_bundle(root, base_port=16500, base_registry_port=None)
+            self.assertFalse(mk_default.topology.registry_port_explicit)
+            mk_explicit = load_multikueue_scenario_bundle(root, base_port=16500, base_registry_port=30600)
+            self.assertTrue(mk_explicit.topology.registry_port_explicit)
+            self.assertEqual(mk_explicit.topology.manager_registry_port, 30600)
+
+    def test_ensure_multikueue_cluster_kubeconfig_pops_cluster_profile_ref_and_aligns_updates(self) -> None:
+        """#25: clusterProfileRef is popped (CEL ExactlyOneOf) and post-t0 Update location changes stay aligned."""
+        prof_doc = {
+            "apiVersion": "kueue.x-k8s.io/v1beta2",
+            "kind": "MultiKueueCluster",
+            "metadata": {"name": "worker-01"},
+            "spec": {"clusterSource": {"clusterProfileRef": {"name": "fleet-prof"}}},
+        }
+        ensure_multikueue_cluster_kubeconfig(prof_doc, "multikueue-worker-01-kubeconfig")
+        cs = prof_doc["spec"]["clusterSource"]
+        self.assertNotIn("clusterProfileRef", cs)
+        self.assertEqual(cs["kubeConfig"], {"locationType": "Secret", "location": "multikueue-worker-01-kubeconfig"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_jsonl(
+                root / "management" / "infra.json",
+                [
+                    _ns_ev("ns1"),
+                    _rf_ev("rf1"),
+                    _mk_ac_ev("mk-ac"),
+                    _mk_cfg_ev(["worker-01"]),
+                    _mk_cluster_ev("worker-01", secret_name="secret-a", offset=0.0, ev_type="New"),
+                    _mk_cluster_ev("worker-01", secret_name="secret-b", offset=5.0, ev_type="Update"),
+                    _cq_ev("cq1", admission_checks=["mk-ac"]),
+                    _lq_ev("lq1", "ns1", "cq1"),
+                ],
+            )
+            _write_jsonl(root / "management" / "workflows.json", [])
+            _write_jsonl(root / "management" / "execution-time.json", [])
+            _write_jsonl(
+                root / "worker-01" / "infra.json",
+                [_node_ev("w1-n0"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(root / "worker-01" / "workflows.json", [])
+            _write_jsonl(root / "worker-01" / "execution-time.json", [])
+
+            mk_b = load_multikueue_scenario_bundle(root, skip_initial_offset=False)
+            expected_sec = mk_b.workers["worker-01"].secret_name
+            self.assertEqual(expected_sec, "secret-b")
+            self.assertEqual(
+                mk_b.management.multikueue_clusters["worker-01"]["spec"]["clusterSource"]["kubeConfig"]["location"],
+                expected_sec,
+            )
+            post_mkc = next(
+                ie for ie in mk_b.management.scheduled_infra_events if ie.object_kind == "MultiKueueCluster"
+            )
+            self.assertEqual(
+                post_mkc.manifest["spec"]["clusterSource"]["kubeConfig"]["location"],
+                expected_sec,
+            )
+
+    def test_multikueue_effective_start_convergence_reanchors_on_earlier_promoted_event(self) -> None:
+        """#25: Pass 2 detects an earlier post-t0 arrival revealed when reloading a cluster at target_eff_start."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Management has its first post-t0 workflow at t0 + 10.0s.
+            _write_jsonl(
+                root / "management" / "infra.json",
+                [
+                    _ns_ev("ns1"),
+                    _rf_ev("rf1"),
+                    _mk_ac_ev("mk-ac"),
+                    _mk_cfg_ev(["worker-01"]),
+                    _mk_cluster_ev("worker-01", secret_name="sec-w1"),
+                    _cq_ev("cq1", admission_checks=["mk-ac"]),
+                    _lq_ev("lq1", "ns1", "cq1"),
+                ],
+            )
+            _write_jsonl(
+                root / "management" / "workflows.json",
+                [
+                    _wf_ev(
+                        _job_obj("mgr-late", suspend=True, creation_off=10.0, managed_by=MULTIKUEUE_CONTROLLER_NAME),
+                        offset=10.0,
+                        wl_state="NotAdmitted",
+                    )
+                ],
+            )
+            _write_jsonl(root / "management" / "execution-time.json", [])
+
+            # worker-01 has NO initial_not_admitted events, but has a local workflow first seen Admitted at
+            # t0 + 0.5s with creation_off=8.0? Better: created at t0+8.0s, first seen Admitted at t0+8.0s ->
+            # On Pass 0 worker-01 has a single job created at t0+8.0s (first seen Admitted at t0+8.0s),
+            # wait: at eff_start=0.0, creation=8.0 > 0.0 -> promoted to post_t0_fast_admitted at 8.0 on Pass 0.
+            # To make Pass 1 reveal an EARLIER event at 8.0 when jumped to 10.0:
+            # Put a worker-01 local job created at t0+8.0s? No: a job with creation_off=0.0, first_seen=0.0,
+            # preempted at t0+8.0s? If preempted at t0+8.0s and NOT in initial_not_admitted:
+            # At eff_start=0.0, candidate is active at t0 (superseded preempt). Wait: at eff_start=10.0,
+            # preempt at 8.0 <= 10.0 leaves it in scheduled_workflows with raw_offset_from_t0_sec=8.0!
+            _write_jsonl(
+                root / "worker-01" / "infra.json",
+                [
+                    _node_ev("w1-n0"),
+                    _ns_ev("ns1"),
+                    _rf_ev("rf1"),
+                    _cq_ev("cq1"),
+                    _lq_ev("lq1", "ns1", "cq1"),
+                    _pod_infra_ev(
+                        "w-pre-0",
+                        placement="w1-n0",
+                        offset=0.0,
+                        workload_name="job-w-pre-11111",
+                        owner_kind="Job",
+                        owner_name="w-pre",
+                    ),
+                ],
+            )
+            _write_jsonl(
+                root / "worker-01" / "workflows.json",
+                [
+                    _wf_ev(
+                        _job_obj("w-pre", suspend=False, creation_off=-5.0),
+                        offset=0.0,
+                        wl_state="Admitted",
+                    ),
+                    _wf_ev(
+                        _job_obj("w-pre", suspend=True, creation_off=-5.0),
+                        offset=8.0,
+                        ev_type="Update",
+                        wl_state="NotAdmitted",
+                    ),
+                ],
+            )
+            _write_jsonl(
+                root / "worker-01" / "execution-time.json",
+                [
+                    _exec_ev("job-w-pre-11111", "w-pre", offset=-5.0, creation_off=-5.0),
+                    _exec_ev(
+                        "job-w-pre-11111",
+                        "w-pre",
+                        ev_type="PartialExecution",
+                        offset=8.0,
+                        creation_off=-5.0,
+                        duration_sec=13.0,
+                    ),
+                ],
+            )
+
+            mk_b = load_multikueue_scenario_bundle(root, skip_initial_offset=True)
+            # Pass 0: management starts at t0+10.0, worker-01 has no unsuperseded post-t0 events (stays at t0+0.0).
+            # Pass 1 reloads worker-01 at t0+10.0 -> `w-pre` preempt at t0+8.0 is no longer superseded -> revealed at t0+8.0!
+            # Pass 2 detects earliest scheduled event at t0+8.0 via _earliest_post_t0_epoch and re-anchors BOTH to t0+8.0.
+            self.assertAlmostEqual(mk_b.global_effective_start_epoch - mk_b.global_t0_epoch, 8.0, places=5)
+            self.assertAlmostEqual(mk_b.management.effective_start_epoch - mk_b.global_t0_epoch, 8.0, places=5)
+            self.assertAlmostEqual(mk_b.workers["worker-01"].bundle.effective_start_epoch - mk_b.global_t0_epoch, 8.0, places=5)
+
+    def test_namespace_prefix_length_guards_keep_dns_labels_le_63(self) -> None:
+        """#25: _worker_chamber_namespace (>52) and _manager_chamber_namespace (>59) always yield <=63-char DNS labels."""
+        for pfx_len in (52, 53, 59, 60, 63):
+            prefix = "a" * pfx_len
+            mgr_ns = _manager_chamber_namespace(prefix)
+            wrk_ns = _worker_chamber_namespace(prefix, "worker-01-very-long-cluster.example.com")
+            self.assertLessEqual(len(mgr_ns), 63)
+            self.assertLessEqual(len(wrk_ns), 63)
+            self.assertTrue(mgr_ns.endswith("-mgr"))
+        # Distinct >52-char prefixes with same first 40 chars do not collide.
+        ns_a = _worker_chamber_namespace("p" * 52 + "a", "worker-01-long-name")
+        ns_b = _worker_chamber_namespace("p" * 52 + "b", "worker-01-long-name")
+        self.assertNotEqual(ns_a, ns_b)
+
+    # --- #26 Loader fixes ---
+
+    def test_partition_admitted_candidates_does_not_duplicate_fast_admitted_in_loop2(self) -> None:
+        """#26: Single-chamber post_t0_fast_admitted within initial_window_sec must not duplicate into initial_workloads."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n0"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(
+                        _job_obj("fast-local", suspend=False, creation_off=0.5),
+                        offset=0.6,
+                        wl_state="Admitted",
+                    )
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev(
+                        "job-fast-local-12345",
+                        "fast-local",
+                        offset=0.6,
+                        creation_off=0.5,
+                    ),
+                    _exec_ev(
+                        "job-fast-local-12345",
+                        "fast-local",
+                        ev_type="FullExecution",
+                        offset=10.6,
+                        creation_off=0.5,
+                        duration_sec=10.0,
+                    ),
+                ],
+            )
+
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=False, initial_window_sec=1.0)
+            self.assertEqual(bundle.initial_workloads, [])
+            self.assertEqual([(w.name, w.trigger_reason) for w in bundle.scheduled_workflows], [("fast-local", "post_t0_fast_admitted")])
+
+    def test_post_t0_worker_mk_copy_within_initial_window_not_resurrected_and_no_infra_pod_leak(self) -> None:
+        """#26: Post-t0 worker MK copies admitted inside initial_window_sec neither resurrect in Loop 2 nor leak pods into infra-pods."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [
+                    _node_ev("w1-n0"),
+                    _ns_ev("ns1"),
+                    _rf_ev("rf1"),
+                    _cq_ev("cq1"),
+                    _lq_ev("lq1", "ns1", "cq1"),
+                    # Unenriched post-t0 pod belonging to filtered remote copy `late-mk-job` (no workloadName / queue label).
+                    _pod_infra_ev("late-mk-job-abcde", placement="w1-n0", offset=5.0),
+                    # Genuine unmanaged pod should still be scheduled as an infra pod.
+                    _pod_infra_ev("standalone-daemon-0", placement="w1-n0", offset=6.0),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    # Fast post-t0 worker remote copy (within initial_window_sec=1.0s), MK markers ONLY on workflows.json.
+                    _wf_ev(
+                        _job_obj(
+                            "fast-mk-job",
+                            suspend=True,
+                            creation_off=0.4,
+                            labels={
+                                "kueue.x-k8s.io/multikueue-origin": "multikueue",
+                                "kueue.x-k8s.io/prebuilt-workload-name": "job-fast-mk-job-abcde",
+                            },
+                        ),
+                        offset=0.5,
+                        wl_state="NotAdmitted",
+                    ),
+                    # Later post-t0 worker remote copy whose pod appears at t0+5.0s.
+                    _wf_ev(
+                        _job_obj(
+                            "late-mk-job",
+                            suspend=True,
+                            creation_off=4.5,
+                            labels={
+                                "kueue.x-k8s.io/multikueue-origin": "multikueue",
+                                "kueue.x-k8s.io/prebuilt-workload-name": "job-late-mk-job-99999",
+                            },
+                        ),
+                        offset=4.6,
+                        wl_state="NotAdmitted",
+                    ),
+                ],
+            )
+            # execution-time.json intentionally omits multiKueueOrigin/prebuiltWorkloadName to test Loop 2 suppression!
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("job-fast-mk-job-abcde", "fast-mk-job", offset=0.6, creation_off=0.4),
+                    _exec_ev("job-late-mk-job-99999", "late-mk-job", offset=4.9, creation_off=4.5),
+                ],
+            )
+
+            with mock.patch.object(
+                loader_mod, "_build_scheduled_workflow_item", wraps=loader_mod._build_scheduled_workflow_item
+            ) as spy_build:
+                bundle = load_scenario_bundle(
+                    sc_dir,
+                    preserve_multikueue=True,
+                    is_multikueue_worker=True,
+                    skip_initial_offset=False,
+                    initial_window_sec=1.0,
+                )
+            # Discarded post-t0 worker NotAdmitted remote copies skip _build_scheduled_workflow_item completely.
+            spy_build.assert_not_called()
+            self.assertEqual(bundle.initial_workloads, [])
+            self.assertEqual(bundle.scheduled_workflows, [])
+            post_t0_infra_pods = [ie.name for ie in bundle.scheduled_infra_events if ie.object_kind == "Pod"]
+            self.assertNotIn("late-mk-job-abcde", post_t0_infra_pods)
+            self.assertIn("standalone-daemon-0", post_t0_infra_pods)
+
+    def test_skewed_worker_jumped_past_t0_preserves_t0_workloads_raw_parent_and_deployment_updates(self) -> None:
+        """#26: Skewed worker (local_t0=2.5s > eff_start=1.5s) preserves raw_parent_manifest, avoids duplication, and folds Deployment t0 updates."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Management starts at T=0.0 and jumps to T=1.5s.
+            _write_jsonl(
+                root / "management" / "infra.json",
+                [
+                    _ns_ev("ns1", offset=0.0),
+                    _rf_ev("rf1", offset=0.0),
+                    _mk_ac_ev("mk-ac", offset=0.0),
+                    _mk_cfg_ev(["worker-01"], offset=0.0),
+                    _mk_cluster_ev("worker-01", secret_name="sec-w1", offset=0.0),
+                    _cq_ev("cq1", admission_checks=["mk-ac"], offset=0.0),
+                    _lq_ev("lq1", "ns1", "cq1", offset=0.0),
+                ],
+            )
+            _write_jsonl(
+                root / "management" / "workflows.json",
+                [
+                    _wf_ev(
+                        _job_obj("t0-mk-job", suspend=False, creation_off=-5.0, managed_by=MULTIKUEUE_CONTROLLER_NAME),
+                        offset=0.0,
+                        wl_state="Admitted",
+                        extra_payload={"workloadName": "job-t0-mk-job-11111"},
+                    ),
+                    _wf_ev(
+                        _job_obj("mgr-post", suspend=True, creation_off=1.5, managed_by=MULTIKUEUE_CONTROLLER_NAME),
+                        offset=1.5,
+                        wl_state="NotAdmitted",
+                    ),
+                ],
+            )
+            _write_jsonl(
+                root / "management" / "execution-time.json",
+                [_exec_ev("job-t0-mk-job-11111", "t0-mk-job", offset=-4.0, assigned_cluster="worker-01")],
+            )
+
+            # Worker starts scraping at local_t0 = T+2.5s (> global eff_start 1.5s).
+            dep_r1 = {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "web", "namespace": "ns1", "creationTimestamp": _ts(-10.0), "labels": {"kueue.x-k8s.io/queue-name": "lq1"}},
+                "spec": {
+                    "replicas": 1,
+                    "selector": {"matchLabels": {"app": "web"}},
+                    "template": {
+                        "metadata": {"labels": {"app": "web", "kueue.x-k8s.io/queue-name": "lq1"}},
+                        "spec": {"containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}]},
+                    },
+                },
+            }
+            dep_r2 = json.loads(json.dumps(dep_r1))
+            dep_r2["spec"]["replicas"] = 2
+
+            _write_jsonl(
+                root / "worker-01" / "infra.json",
+                [
+                    _node_ev("w1-n0", offset=2.5),
+                    _ns_ev("ns1", offset=2.5),
+                    _rf_ev("rf1", offset=2.5),
+                    _cq_ev("cq1", offset=2.5),
+                    _lq_ev("lq1", "ns1", "cq1", offset=2.5),
+                    _pod_infra_ev("t0-mk-job-0", placement="w1-n0", offset=2.5, workload_name="job-t0-mk-job-11111", owner_kind="Job", owner_name="t0-mk-job"),
+                    _pod_infra_ev("t0-wlocal-0", placement="w1-n0", offset=2.5, workload_name="job-t0-wlocal-22222", owner_kind="Job", owner_name="t0-wlocal"),
+                    _pod_infra_ev("web-pod-0", placement="w1-n0", offset=2.5, owner_kind="Deployment", owner_name="web"),
+                ],
+            )
+            # Notice creationTimestamp omitted/None on worker-local & MK copy to reproduce skewed t0 window!
+            mk_job_w = _job_obj(
+                "t0-mk-job",
+                suspend=False,
+                labels={
+                    "kueue.x-k8s.io/multikueue-origin": "multikueue",
+                    "kueue.x-k8s.io/prebuilt-workload-name": "job-t0-mk-job-11111",
+                },
+            )
+            mk_job_w["metadata"].pop("creationTimestamp", None)
+            wlocal_job = _job_obj("t0-wlocal", suspend=False)
+            wlocal_job["metadata"].pop("creationTimestamp", None)
+            ephemeral_t0 = _job_obj("t0-ephem", suspend=False)
+            ephemeral_t0["metadata"].pop("creationTimestamp", None)
+
+            _write_jsonl(
+                root / "worker-01" / "workflows.json",
+                [
+                    {
+                        "timestamp": _ts(2.5),
+                        "eventType": "New",
+                        "workloadState": "Admitted",
+                        "payload": {"objectKind": "Job", "name": "t0-mk-job", "namespace": "ns1", "localQueueName": "lq1", "object": mk_job_w},
+                    },
+                    {
+                        "timestamp": _ts(2.5),
+                        "eventType": "New",
+                        "workloadState": "Admitted",
+                        "payload": {"objectKind": "Job", "name": "t0-wlocal", "namespace": "ns1", "localQueueName": "lq1", "object": wlocal_job},
+                    },
+                    # Created and deleted at local_t0=2.5s -> must be dropped cleanly.
+                    {
+                        "timestamp": _ts(2.5),
+                        "eventType": "New",
+                        "workloadState": "Admitted",
+                        "payload": {"objectKind": "Job", "name": "t0-ephem", "namespace": "ns1", "localQueueName": "lq1", "object": ephemeral_t0},
+                    },
+                    {
+                        "timestamp": _ts(2.5),
+                        "eventType": "Deleted",
+                        "workloadState": "Admitted",
+                        "payload": {"objectKind": "Job", "name": "t0-ephem", "namespace": "ns1", "localQueueName": "lq1", "object": ephemeral_t0},
+                    },
+                    _wf_ev(dep_r1, offset=2.5, ev_type="New", wl_state="Admitted"),
+                    _wf_ev(dep_r2, offset=2.5, ev_type="Update", wl_state="Admitted"),
+                ],
+            )
+            _write_jsonl(
+                root / "worker-01" / "execution-time.json",
+                [
+                    _exec_ev("job-t0-mk-job-11111", "t0-mk-job", offset=2.5, creation_off=None, mk_origin="multikueue", prebuilt_wl="job-t0-mk-job-11111"),
+                    _exec_ev("job-t0-wlocal-22222", "t0-wlocal", offset=2.5, creation_off=None),
+                ],
+            )
+
+            mk_b = load_multikueue_scenario_bundle(root, skip_initial_offset=True)
+            wb = mk_b.workers["worker-01"].bundle
+            # Worker-local t0 job is NOT duplicated into scheduled_workflows.
+            self.assertEqual(wb.scheduled_workflows, [])
+            self.assertEqual([w.owner_name for w in mk_b.workers["worker-01"].local_initial_workloads], ["t0-wlocal"])
+            # Worker MK t0 copy preserved raw_parent_manifest (from Loop 1, not Loop 2!).
+            self.assertEqual(len(mk_b.initial_links), 1)
+            assert mk_b.initial_links[0].worker_iwl is not None
+            self.assertTrue(bool(mk_b.initial_links[0].worker_iwl.raw_parent_manifest))
+            # Deployment t0 update folded into initial_deployments (replicas=2), 0 spurious updates.
+            self.assertEqual(len(wb.initial_deployments), 1)
+            self.assertEqual(wb.initial_deployments[0].desired_replicas, 2)
+            self.assertEqual(wb.scheduled_workflow_updates, [])
+            # Ephemeral job deleted at local_t0=2.5s was dropped (no scheduled deletion).
+            self.assertEqual(wb.scheduled_workflow_deletions, [])
+
+    def test_admission_check_deleted_in_t0_window_removed_from_cq_filter(self) -> None:
+        """#26: AdmissionCheck created and deleted inside t0 initial_window_sec is removed from ClusterQueue."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [
+                    _node_ev("n0"),
+                    _ns_ev("ns1"),
+                    _rf_ev("rf1"),
+                    _mk_ac_ev("mk-ac-gone", offset=0.0, ev_type="New"),
+                    _mk_ac_ev("mk-ac-gone", offset=0.4, ev_type="Deleted"),
+                    _mk_ac_ev("mk-ac-live", offset=0.0, ev_type="New"),
+                    _cq_ev("cq1", admission_checks=["mk-ac-gone", "mk-ac-live"]),
+                    _lq_ev("lq1", "ns1", "cq1"),
+                ],
+            )
+            _write_jsonl(sc_dir / "workflows.json", [])
+            _write_jsonl(sc_dir / "execution-time.json", [])
+
+            bundle = load_scenario_bundle(sc_dir, preserve_multikueue=True, initial_window_sec=1.0)
+            self.assertEqual(list(bundle.admission_checks.keys()), ["mk-ac-live"])
+            cq_doc = next(d for d in bundle.prereq_and_queue_docs if d["kind"] == "ClusterQueue")
+            self.assertEqual(
+                cq_doc["spec"]["admissionChecksStrategy"]["admissionChecks"],
+                [{"name": "mk-ac-live"}],
+            )
+
+    def test_extract_multikueue_origin_uid_identifies_worker_remote_copy(self) -> None:
+        """#26: _extract_multikueue_workflow_fields extracts multiKueueOriginUID and filters worker remote copies."""
+        assigned, origin, prebuilt, wl_name, origin_uid = _extract_multikueue_workflow_fields(
+            {"multiKueueOriginUID": "uid-12345", "workloadName": "pod-p1-abc"},
+            {"metadata": {"name": "p1", "namespace": "ns1"}},
+        )
+        self.assertEqual((assigned, origin, prebuilt, wl_name, origin_uid), ("", "", "", "pod-p1-abc", "uid-12345"))
+
+        # End-to-end: worker post-t0 standalone Pod carrying only multiKueueOriginUID is suppressed.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("w1-n0"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            pod_obj = {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "remote-pod", "namespace": "ns1", "labels": {"kueue.x-k8s.io/queue-name": "lq1"}},
+                "spec": {"containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1"}}}]},
+            }
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(
+                        pod_obj,
+                        offset=3.0,
+                        wl_state="NotAdmitted",
+                        extra_payload={"multiKueueOriginUID": "mgr-uid-999"},
+                    )
+                ],
+            )
+            _write_jsonl(sc_dir / "execution-time.json", [])
+
+            wb = load_scenario_bundle(sc_dir, preserve_multikueue=True, is_multikueue_worker=True)
+            self.assertEqual(wb.scheduled_workflows, [])
+
+    def test_tier3_homogeneous_bucket_cursor_and_multi_podset_rollback(self) -> None:
+        """#26: Tier-3 per-bucket cursor advances past claimed pods while preserving rollback on partial multi-PodSet miss."""
+        infra = _ParsedInfra(
+            nodes_by_name={"n0": _node_ev("n0")["payload"]},
+            namespaces_by_name={"ns1": _ns_ev("ns1")["payload"]},
+            runtime_classes_by_name={},
+            k8s_priority_classes_by_name={},
+            topologies_by_name={},
+            flavors_by_name={"rf1": _rf_ev("rf1")["payload"]},
+            cohorts_by_name={},
+            cqs_by_name={"cq1": _cq_ev("cq1")["payload"]},
+            lqs_by_key={("ns1", "lq1"): _lq_ev("lq1", "ns1", "cq1")["payload"]},
+            priority_classes_by_name={},
+            admission_checks_by_name={},
+            multikueue_configs_by_name={},
+            multikueue_clusters_by_name={},
+            post_t0_cq_names=set(),
+            post_t0_lq_keys=set(),
+            scheduled_infra_events=[],
+            pod_new_events={},
+            pod_delete_epochs={},
+            pod_incarnations=[],
+            kueue_configuration=None,
+        )
+        # Candidate 0 is a 2-PodSet JobSet where PodSet 0 needs cpu=2 (matches) and PodSet 1 needs cpu=99 (misses -> rollback!).
+        js_rollback = {
+            "apiVersion": "jobset.x-k8s.io/v1alpha2",
+            "kind": "JobSet",
+            "metadata": {"name": "h-" + "0" * 32, "namespace": "ns1", "labels": {"kueue.x-k8s.io/queue-name": "lq1"}},
+            "spec": {
+                "replicatedJobs": [
+                    {
+                        "name": "a",
+                        "replicas": 1,
+                        "template": {
+                            "spec": {
+                                "parallelism": 1,
+                                "template": {"spec": {"containers": [{"name": "c", "resources": {"requests": {"cpu": "2", "memory": "4Gi"}}}]}},
+                            }
+                        },
+                    },
+                    {
+                        "name": "b",
+                        "replicas": 1,
+                        "template": {
+                            "spec": {
+                                "parallelism": 1,
+                                "template": {"spec": {"containers": [{"name": "c", "resources": {"requests": {"cpu": "99", "memory": "4Gi"}}}]}},
+                            }
+                        },
+                    },
+                ]
+            },
+        }
+        cands = [
+            _AdmittedInitialCandidate(
+                namespace="ns1",
+                orig_namespace="ns1",
+                kind="JobSet",
+                name="h-" + "0" * 32,
+                local_queue_name="lq1",
+                raw_obj=js_rollback,
+                exec_info=None,
+                preempt_item=None,
+            ),
+            *[
+                _AdmittedInitialCandidate(
+                    namespace="ns1",
+                    orig_namespace="ns1",
+                    kind="Job",
+                    name=f"h-{i:032x}",
+                    local_queue_name="lq1",
+                    raw_obj=_job_obj(f"h-{i:032x}", cpu="2"),
+                    exec_info=None,
+                    preempt_item=None,
+                )
+                for i in range(1, 6)
+            ],
+        ]
+        pods = [
+            ("ns1", f"h-pod-{i:02d}", 0.0, {"placement": "n0", "resourceRequest": {"cpu": "2", "memory": "4Gi"}}, None)
+            for i in range(5)
+        ]
+        _updated, matched, claimed = _match_initial_pods_to_candidates(
+            cands,
+            pods,
+            infra,
+            ExecutionTimeIndex(),
+            set(),
+            opts=_InitialBuildOptions(effective_start_epoch=0.0),
+        )
+        # Candidate 0 rolled back; candidates 1..5 each received one distinct pod cleanly.
+        self.assertEqual(matched[0], [])
+        for idx in range(1, 6):
+            self.assertEqual(len(matched[idx]), 1)
+        self.assertEqual(claimed, {0, 1, 2, 3, 4})
+
+    # --- #28 Validation & Controller Config fixes ---
+
+    def test_validation_strips_jobset_replicated_job_template_metadata_and_pod_reserved_labels(self) -> None:
+        """#28: JobSet replicatedJobs[].template.metadata & standalone Pod reserved/initial-pod labels are stripped."""
+        js_raw = {
+            "apiVersion": "jobset.x-k8s.io/v1alpha2",
+            "kind": "JobSet",
+            "metadata": {"name": "js-clean", "namespace": "ns1", "labels": {"kueue.x-k8s.io/queue-name": "lq1"}},
+            "spec": {
+                "replicatedJobs": [
+                    {
+                        "name": "w",
+                        "replicas": 1,
+                        "template": {
+                            "metadata": {
+                                "annotations": {
+                                    "kueue-optimizer.gke.io/t0-completion-hold": "true",
+                                    "kueue-optimizer.gke.io/long-running-pod": "true",
+                                    "kueue.x-k8s.io/workload": "old-wl",
+                                    "user.io/keep": "yes",
+                                },
+                                "labels": {
+                                    "kueue.x-k8s.io/prebuilt-workload-name": "old-pb",
+                                    "kueue.x-k8s.io/multikueue-origin": "mk",
+                                    "kueue-optimizer.gke.io/initial-pod": "true",
+                                    "controller-uid": "deadbeef",
+                                    "app": "train",
+                                },
+                            },
+                            "spec": {
+                                "parallelism": 1,
+                                "template": {"spec": {"containers": [{"name": "c", "image": "pause"}]}},
+                            },
+                        },
+                    }
+                ]
+            },
+        }
+        sanitized_js, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            raw_obj=js_raw,
+            exec_str="5",
+            raw_duration_sec=5.0,
+            compressed_duration_sec=5.0,
+            preserve_multikueue=False,
+        )
+        rj_meta = sanitized_js["spec"]["replicatedJobs"][0]["template"]["metadata"]
+        self.assertEqual(rj_meta.get("annotations"), {"user.io/keep": "yes"})
+        self.assertEqual(rj_meta.get("labels"), {"app": "train"})
+
+        pod_raw = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "standalone-p",
+                "namespace": "ns1",
+                "labels": {
+                    "kueue.x-k8s.io/queue-name": "lq1",
+                    "kueue.x-k8s.io/priority-class": "high-prio",
+                    "controller-uid": "deadbeef",
+                    "job-name": "old-job",
+                    "batch.kubernetes.io/job-name": "old-job",
+                    "kueue-optimizer.gke.io/initial-pod": "true",
+                },
+            },
+            "spec": {"nodeName": "old-node", "containers": [{"name": "c", "image": "pause"}]},
+        }
+        sanitized_pod, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            raw_obj=pod_raw,
+            exec_str="5",
+            raw_duration_sec=5.0,
+            compressed_duration_sec=5.0,
+            preserve_multikueue=False,
+        )
+        pod_labels = sanitized_pod["metadata"]["labels"]
+        self.assertNotIn("controller-uid", pod_labels)
+        self.assertNotIn("job-name", pod_labels)
+        self.assertNotIn("batch.kubernetes.io/job-name", pod_labels)
+        self.assertNotIn("kueue-optimizer.gke.io/initial-pod", pod_labels)
+        self.assertEqual(pod_labels["kueue.x-k8s.io/queue-name"], "lq1")
+        self.assertEqual(pod_labels["kueue.x-k8s.io/priority-class"], "high-prio")
+        self.assertEqual(pod_labels["kueue-optimizer.gke.io/testrunner"], "true")
+
+    def test_controller_config_disable_wfpr_gate_worker_lost_timeout_eviction_and_fair_sharing_env(self) -> None:
+        """#28: DisableWaitForPodsReady=true gate override, worker-lost-timeout validation, Eviction parity, FAIR_SHARING env."""
+        clean_env = {
+            "FAIR_SHARING": "",
+            "FAIR_SHARING_STRATEGIES": "",
+            "AFS_USAGE_HALF_LIFE": "",
+            "AFS_SAMPLING_INTERVAL": "",
+            "AFS_RESOURCE_WEIGHTS": "",
+            "KUEUE_FEATURE_GATES": "",
+        }
+        sc_wfpr = KueueScenarioConfiguration(
+            fair_sharing_enabled=True,
+            wfpr_raw={"timeout": "30s", "recoveryTimeout": "20s", "unscheduledTimeout": "15s"},
+            raw_feature_gates={"WaitForPodsReadyUnscheduledTimeout": True, "TopologyAwareScheduling": True},
+        )
+        with mock.patch.dict(os.environ, clean_env, clear=False):
+            parser = testrunner.build_arg_parser()
+
+            # 1) --kueue-feature-gates DisableWaitForPodsReady=true cleanly overrides scenario WFPR without crashing.
+            args_disable = parser.parse_args(["--kueue-feature-gates", "DisableWaitForPodsReady=true"])
+            cfg_disable = resolve_chamber_controller_config(args_disable, sc_wfpr, max_run_seconds=None)
+            self.assertIsNotNone(cfg_disable.wait_for_pods_ready)
+            assert cfg_disable.wait_for_pods_ready is not None
+            self.assertFalse(cfg_disable.wait_for_pods_ready.enabled)
+            self.assertTrue(cfg_disable.kueue_feature_gates.get("DisableWaitForPodsReady"))
+            self.assertNotIn("WaitForPodsReadyUnscheduledTimeout", cfg_disable.kueue_feature_gates)
+
+            # Explicit CLI WFPR subflag + DisableWaitForPodsReady=true still raises ValueError.
+            args_conflict = parser.parse_args(
+                ["--wait-for-pods-ready-timeout", "10s", "--kueue-feature-gates", "DisableWaitForPodsReady=true"]
+            )
+            with self.assertRaises(ValueError):
+                resolve_chamber_controller_config(args_conflict, sc_wfpr, max_run_seconds=None)
+
+            # 2) Single-chamber validates --worker-lost-timeout consistently.
+            args_bad_wlt = parser.parse_args(["--worker-lost-timeout", "badval"])
+            with self.assertRaises(ValueError):
+                resolve_chamber_controller_config(args_bad_wlt, None, max_run_seconds=None, multikueue_manager=False)
+
+            # 3) "Eviction" subflag parity with chamber/manifests.py:405.
+            sc_disabled_wfpr = KueueScenarioConfiguration(
+                raw_feature_gates={"DisableWaitForPodsReady": True},
+            )
+            args_eviction = parser.parse_args(["--wait-for-pods-ready-requeue-timestamp", "Eviction"])
+            cfg_eviction = resolve_chamber_controller_config(args_eviction, sc_disabled_wfpr, max_run_seconds=None)
+            assert cfg_eviction.wait_for_pods_ready is not None
+            self.assertFalse(cfg_eviction.wait_for_pods_ready.enabled)
+
+            args_creation = parser.parse_args(["--wait-for-pods-ready-requeue-timestamp", "Creation"])
+            cfg_creation = resolve_chamber_controller_config(args_creation, sc_disabled_wfpr, max_run_seconds=None)
+            assert cfg_creation.wait_for_pods_ready is not None
+            self.assertTrue(cfg_creation.wait_for_pods_ready.enabled)
+            self.assertTrue(cfg_creation.wait_for_pods_ready.configured)
+
+        # 4) FAIR_SHARING env var parity with --skip-chamber-deploy / has_cli_controller_override.
+        with mock.patch.dict(os.environ, {**clean_env, "FAIR_SHARING": "false"}, clear=False):
+            parser = testrunner.build_arg_parser()
+            args_skip = parser.parse_args(["--skip-chamber-deploy"])
+            self.assertTrue(has_cli_controller_override(args_skip))
+            with self.assertRaisesRegex(ValueError, "--skip-chamber-deploy"):
+                resolve_chamber_controller_config(args_skip, None, max_run_seconds=None)
+
+    # --- #15 Scrape Interval fixes ---
+
+    def test_scrape_interval_reexport_double_dash_and_finite_t0_only_bundle(self) -> None:
+        """#15: Re-export normalize_scrape_interval ('5'->'5s'), stop argv scan at '--', and handle finite t0-only bundle."""
+        self.assertIs(normalize_scrape_interval, parser_normalize_scrape_interval)
+        self.assertEqual(normalize_scrape_interval("5"), "5s")
+        self.assertEqual(normalize_scrape_interval("   "), "10s")
+
+        # Stop scanning argv at `--`.
+        self.assertFalse(scrape_interval_explicitly_set(["--", "--scrape-interval", "5s"], {}))
+        self.assertFalse(scrape_interval_explicitly_set(["--", "--scrape-interval=5s"], {}))
+        self.assertTrue(scrape_interval_explicitly_set(["--scrape-interval", "5s", "--", "pos"], {}))
+
+        # Synthetic finite-t0-only bundle with t_end == eff_start and empty exec_index.
+        finite_pod = InitialPodSpec(
+            name="p0",
+            namespace="ns1",
+            placement="n0",
+            resource_request={"cpu": "2"},
+            remaining_duration_sec=22.5,  # wall seconds at speedup=2.0 (raw=45.0s)
+            is_infinite=False,
+            manifest={},
+        )
+        infinite_pod = InitialPodSpec(
+            name="p-inf",
+            namespace="ns1",
+            placement="n0",
+            resource_request={"cpu": "2"},
+            remaining_duration_sec=86400.0,
+            is_infinite=True,
+            manifest={},
+        )
+        iwl = InitialWorkloadPodGroup(
+            workload_name="t0pg-fin",
+            namespace="ns1",
+            local_queue_name="lq1",
+            cluster_queue_name="cq1",
+            owner_kind="Job",
+            owner_name="fin",
+            priority_class_name="",
+            priority=None,
+            is_tas=False,
+            pods=[finite_pod, infinite_pod],
+            workload_manifest={},
+            workload_status={},
+        )
+        synth_bundle = SimpleNamespace(
+            t_end_epoch=1000.0,
+            effective_start_epoch=1000.0,
+            exec_index=ExecutionTimeIndex(),
+            scheduled_workflows=[],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_pods=[],
+            initial_workloads=[iwl],
+        )
+        self.assertAlmostEqual(planned_active_raw_span_sec(synth_bundle), 22.5, places=6)  # type: ignore[arg-type]
+        self.assertAlmostEqual(planned_active_raw_span_sec(synth_bundle, speedup=2.0), 45.0, places=6)  # type: ignore[arg-type]
+        planned_wall = planned_replay_seconds(synth_bundle, speedup=2.0, max_run_seconds=None)  # type: ignore[arg-type]
+        self.assertAlmostEqual(planned_wall, 22.5, places=6)
+        self.assertEqual(default_scrape_interval(planned_wall, "10s"), "2s")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,6 +20,7 @@ from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
+import inspect
 import json
 from pathlib import Path
 import subprocess
@@ -46,7 +47,12 @@ from chamber.constants import (
     RESERVED_WORKER_CLUSTER_NAMES,
     validate_dns_label,
 )
-from chamber.lifecycle import ChamberManager, ClusterStatusSnapshot, query_cluster_status
+from chamber.lifecycle import (
+    ChamberDeployCancelledError,
+    ChamberManager,
+    ClusterStatusSnapshot,
+    query_cluster_status,
+)
 from chamber.manifests import (
     build_cluster_queue_manifest,
     build_kwok_node_manifest,
@@ -539,14 +545,19 @@ def create_multikueue_federation(
     clean_shared_img = (kueue_image or "").strip() or None
     clean_mgr_img = (manager_kueue_image or "").strip() or None
     clean_wrk_img = (worker_kueue_image or "").strip() or None
+    clean_build_dir: Path | str | None = (
+        (str(kueue_build_dir).strip() or None)
+        if isinstance(kueue_build_dir, str)
+        else (kueue_build_dir if (kueue_build_dir is not None and str(kueue_build_dir).strip()) else None)
+    )
 
     # Precedence matches single-chamber (registry.py / testrunner.py): kueue_build_dir beats shared kueue_image,
     # while explicit role-specific images (--manager-kueue-image / --worker-kueue-image) override kueue_build_dir.
-    if kueue_build_dir is not None:
+    if clean_build_dir is not None:
         mgr_img = clean_mgr_img
-        mgr_build_dir = None if clean_mgr_img else kueue_build_dir
+        mgr_build_dir = None if clean_mgr_img else clean_build_dir
         wrk_img = clean_wrk_img
-        wrk_build_dir = None if clean_wrk_img else kueue_build_dir
+        wrk_build_dir = None if clean_wrk_img else clean_build_dir
     else:
         mgr_img = clean_mgr_img or clean_shared_img
         mgr_build_dir = None
@@ -590,34 +601,53 @@ def create_multikueue_federation(
             kwargs["kueue_image"] = clean_ovr_img
             if clean_ovr_img:
                 kwargs["kueue_build_dir"] = None
-        elif "kueue_build_dir" in ovr and "kueue_image" not in ovr and ovr["kueue_build_dir"] is not None:
-            kwargs["kueue_image"] = None
+        elif "kueue_build_dir" in ovr and "kueue_image" not in ovr:
+            raw_ovr_dir = ovr["kueue_build_dir"]
+            clean_ovr_dir = (
+                (str(raw_ovr_dir).strip() or None)
+                if isinstance(raw_ovr_dir, str)
+                else (raw_ovr_dir if (raw_ovr_dir is not None and str(raw_ovr_dir).strip()) else None)
+            )
+            kwargs["kueue_build_dir"] = clean_ovr_dir
+            if clean_ovr_dir is not None:
+                kwargs["kueue_image"] = None
         mgr_obj = ChamberManager(**kwargs)
         if not topology.registry_port_explicit and "registry_port" not in ovr:
             mgr_obj._explicit_registry_port = None
         return mgr_obj
 
-    manager = _chamber(
-        topology.manager_namespace,
-        topology.manager_apiserver_port,
-        topology.manager_prometheus_port,
-        topology.manager_registry_port,
-        mgr_img,
-        mgr_build_dir,
-        manager_chamber_kwargs,
-    )
-    workers = {
-        w_spec.cluster_name: _chamber(
-            w_spec.chamber_namespace,
-            w_spec.apiserver_port,
-            w_spec.prometheus_port,
-            w_spec.registry_port,
-            wrk_img,
-            wrk_build_dir,
-            worker_overrides.get(w_spec.cluster_name),
+    created: list[ChamberManager] = []
+    try:
+        manager = _chamber(
+            topology.manager_namespace,
+            topology.manager_apiserver_port,
+            topology.manager_prometheus_port,
+            topology.manager_registry_port,
+            mgr_img,
+            mgr_build_dir,
+            manager_chamber_kwargs,
         )
-        for w_spec in topology.workers
-    }
+        created.append(manager)
+        workers: dict[str, ChamberManager] = {}
+        for w_spec in topology.workers:
+            w_mgr = _chamber(
+                w_spec.chamber_namespace,
+                w_spec.apiserver_port,
+                w_spec.prometheus_port,
+                w_spec.registry_port,
+                wrk_img,
+                wrk_build_dir,
+                worker_overrides.get(w_spec.cluster_name),
+            )
+            created.append(w_mgr)
+            workers[w_spec.cluster_name] = w_mgr
+    except Exception:
+        for cm in created:
+            try:
+                cm.close()
+            except Exception:
+                pass
+        raise
     return MultiKueueFederation(topology=topology, manager=manager, workers=workers)
 
 
@@ -679,7 +709,7 @@ def _assign_free_registry_ports(federation: MultiKueueFederation) -> None:
         mgr._registry_port_resolved = True
 
 
-def _ensure_shared_kueue_build_tag(federation: MultiKueueFederation) -> None:
+def _ensure_shared_kueue_build_tag(federation: MultiKueueFederation) -> list[str]:
     """When multiple chambers use --kueue-build-dir without an existing image tag, build once up front."""
     build_mgrs = [
         m
@@ -687,13 +717,14 @@ def _ensure_shared_kueue_build_tag(federation: MultiKueueFederation) -> None:
         if getattr(m, "kueue_build_dir", None) is not None and not getattr(m, "kueue_image", None)
     ]
     if len(build_mgrs) <= 1:
-        return
+        return []
     by_dir: dict[Path, list[ChamberManager]] = {}
     for m in build_mgrs:
         assert m.kueue_build_dir is not None
         by_dir.setdefault(m.kueue_build_dir, []).append(m)
     # Tag per federation (and per source directory) so concurrent federations built from different
     # checkouts (for example A/B arms) never push each other's image.
+    built_tags: list[str] = []
     shared_dirs = [(src_dir, mgrs) for src_dir, mgrs in by_dir.items() if len(mgrs) > 1]
     for dir_idx, (src_dir, mgrs) in enumerate(shared_dirs):
         if not src_dir.is_dir():
@@ -709,10 +740,22 @@ def _ensure_shared_kueue_build_tag(federation: MultiKueueFederation) -> None:
             flush=True,
         )
         subprocess.run(cmd, check=True, timeout=900.0)
+        built_tags.append(local_tag)
         for m in mgrs:
             m.kueue_image = local_tag
             # Keep m.kueue_build_dir intact so prepare_tmp_deploy_dir still discovers source-tree feature gates.
             m._skip_kueue_build = True
+    return built_tags
+
+
+def _deploy_chamber_accepts_cancel_event(mgr: Any) -> bool:
+    try:
+        sig = inspect.signature(mgr.deploy_chamber)
+    except (TypeError, ValueError):
+        return False
+    return "cancel_event" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 
 @contextmanager
@@ -732,6 +775,7 @@ def managed_multikueue_chambers(
         when `should_cleanup` is True, preserving any pre-existing namespaces.
     """
     run_succeeded = False
+    built_local_tags: list[str] = []
     try:
         if not skip_deploy:
             # Fail fast on foreign namespace collisions before spending time on a docker build.
@@ -739,7 +783,7 @@ def managed_multikueue_chambers(
                 if hasattr(mgr, "_ensure_namespace_safe_for_apply"):
                     mgr._ensure_namespace_safe_for_apply(record_creation=False)
 
-            _ensure_shared_kueue_build_tag(federation)
+            built_local_tags = _ensure_shared_kueue_build_tag(federation) or []
             # Assign registry NodePorts after any build finishes to avoid a multi-minute TOCTOU window.
             _assign_free_registry_ports(federation)
 
@@ -759,9 +803,14 @@ def managed_multikueue_chambers(
                 f"workers={[w.chamber_namespace for w in federation.topology.workers]})...",
                 flush=True,
             )
+            cancel_event = threading.Event()
             pool = ThreadPoolExecutor(max_workers=pool_size)
             pending = {
-                pool.submit(mgr.deploy_chamber, initial_nodes=init_nodes): mgr
+                (
+                    pool.submit(mgr.deploy_chamber, initial_nodes=init_nodes, cancel_event=cancel_event)
+                    if _deploy_chamber_accepts_cancel_event(mgr)
+                    else pool.submit(mgr.deploy_chamber, initial_nodes=init_nodes)
+                ): mgr
                 for mgr, init_nodes in deploy_targets
             }
             deploy_errors: list[tuple[str, BaseException]] = []
@@ -770,21 +819,26 @@ def managed_multikueue_chambers(
                     done, _ = wait(pending.keys(), return_when=FIRST_COMPLETED)
                     for fut in done:
                         mgr_obj = pending.pop(fut)
+                        if fut.cancelled():
+                            continue
                         exc = fut.exception()
-                        if exc is not None:
+                        if exc is not None and not isinstance(exc, ChamberDeployCancelledError):
                             deploy_errors.append((mgr_obj.chamber_namespace, exc))
-                    if deploy_errors:
+                    if deploy_errors and not cancel_event.is_set():
+                        cancel_event.set()
                         for rem_fut in list(pending.keys()):
                             rem_fut.cancel()
-                        # Collect any other futures that already finished with errors without blocking on slow ones.
-                        for rem_fut in list(pending.keys()):
-                            if rem_fut.done() and not rem_fut.cancelled():
-                                rem_exc = rem_fut.exception()
-                                if rem_exc is not None:
-                                    deploy_errors.append((pending[rem_fut].chamber_namespace, rem_exc))
-                        break
             finally:
-                pool.shutdown(wait=not bool(deploy_errors), cancel_futures=bool(deploy_errors))
+                # Signal cooperative abort to any still-running siblings and ALWAYS wait for every
+                # deploy thread to finish BEFORE entering cleanup_chambers(only_created=True).
+                if pending or deploy_errors:
+                    cancel_event.set()
+                pool.shutdown(wait=True, cancel_futures=True)
+                for rem_fut, mgr_obj in list(pending.items()):
+                    if rem_fut.done() and not rem_fut.cancelled():
+                        rem_exc = rem_fut.exception()
+                        if rem_exc is not None and not isinstance(rem_exc, ChamberDeployCancelledError):
+                            deploy_errors.append((mgr_obj.chamber_namespace, rem_exc))
 
             if deploy_errors:
                 if len(deploy_errors) == 1:
@@ -798,6 +852,17 @@ def managed_multikueue_chambers(
         yield federation
         run_succeeded = True
     finally:
+        for tag in built_local_tags:
+            try:
+                subprocess.run(
+                    ["docker", "rmi", tag],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30.0,
+                )
+            except Exception:
+                pass
         if should_cleanup and run_succeeded:
             print("", flush=True)
             errs = federation.cleanup_chambers(only_created=False, max_workers=max_workers)
@@ -900,8 +965,10 @@ def verify_multikueue_connectivity(
         ok, detail = _summarize_condition(obj, "Active") if obj is not None else (False, error)
         report[key] = {"name": name, "active": ok, "detail": detail}
 
-    report["allReady"] = all(c["active"] for c in clusters.values()) and all(
-        report[key]["active"] for key, _name, _path in singletons
+    report["allReady"] = (
+        bool(clusters)
+        and all(c["active"] for c in clusters.values())
+        and all(report[key]["active"] for key, _name, _path in singletons)
     )
     return report
 
@@ -947,6 +1014,11 @@ def _wait_collection_empty(
         time.sleep(0.25)
 
 
+_CLEANUP_EXCLUDED_SYSTEM_NAMESPACES: frozenset[str] = frozenset(
+    {"kube-system", "kube-public", "kube-node-lease", "kueue-system", "jobset-system"}
+)
+
+
 def cleanup_chamber_kueue_resources_via_api(
     mgr: ChamberManager,
     *,
@@ -967,22 +1039,40 @@ def cleanup_chamber_kueue_resources_via_api(
     api = "/apis/kueue.x-k8s.io/v1beta2"
     wl_ns = workload_namespace
 
-    # 1. Delete workload owners & pods in workload namespace
-    for col_path in (
-        f"/apis/jobset.x-k8s.io/v1alpha2/namespaces/{wl_ns}/jobsets",
-        f"/apis/batch/v1/namespaces/{wl_ns}/jobs",
-        f"/apis/apps/v1/namespaces/{wl_ns}/deployments",
-        f"/api/v1/namespaces/{wl_ns}/pods",
-    ):
-        mgr.api_delete(col_path, ignore_not_found=True)
+    # When delete_all_queues=True, clear workloads/owners/LocalQueues in every non-system namespace
+    # currently holding Kueue Workloads or LocalQueues so stale workloads in other namespaces from an
+    # earlier reused chamber run cannot hold ClusterQueue finalizers.
+    target_namespaces: set[str] = {wl_ns}
+    if delete_all_queues:
+        for col in ("workloads", "localqueues"):
+            for item in mgr.list_items(f"{api}/{col}") or []:
+                ns_val = str(((item.get("metadata") or {}).get("namespace")) or "").strip()
+                if ns_val and ns_val not in _CLEANUP_EXCLUDED_SYSTEM_NAMESPACES:
+                    target_namespaces.add(ns_val)
+
+    # 1. Delete workload owners & pods in target namespace(s)
+    for target_ns in sorted(target_namespaces):
+        for col_path in (
+            f"/apis/jobset.x-k8s.io/v1alpha2/namespaces/{target_ns}/jobsets",
+            f"/apis/batch/v1/namespaces/{target_ns}/jobs",
+            f"/apis/apps/v1/namespaces/{target_ns}/deployments",
+            f"/apis/apps/v1/namespaces/{target_ns}/statefulsets",
+            f"/api/v1/namespaces/{target_ns}/pods",
+        ):
+            mgr.api_delete(col_path, ignore_not_found=True)
 
     # 2. Delete Workloads and wait briefly so Kueue removes resource-in-use finalizers on queues/checks
-    mgr.api_delete(f"{api}/namespaces/{wl_ns}/workloads", ignore_not_found=True)
-    _wait_collection_empty(mgr, f"{api}/namespaces/{wl_ns}/workloads", timeout_sec=min(wait_timeout_sec, 15.0))
+    for target_ns in sorted(target_namespaces):
+        mgr.api_delete(f"{api}/namespaces/{target_ns}/workloads", ignore_not_found=True)
+    if delete_all_queues:
+        _wait_collection_empty(mgr, f"{api}/workloads", timeout_sec=min(wait_timeout_sec, 15.0))
+    else:
+        _wait_collection_empty(mgr, f"{api}/namespaces/{wl_ns}/workloads", timeout_sec=min(wait_timeout_sec, 15.0))
 
     # 3. Delete LocalQueues -> ClusterQueues -> wait for ClusterQueues to drain before AdmissionChecks/RFs
     if delete_all_queues:
-        mgr.api_delete(f"{api}/namespaces/{wl_ns}/localqueues", ignore_not_found=True)
+        for target_ns in sorted(target_namespaces):
+            mgr.api_delete(f"{api}/namespaces/{target_ns}/localqueues", ignore_not_found=True)
         cqs = mgr.list_items(f"{api}/clusterqueues") or []
         for cq in cqs:
             cq_n = str((cq.get("metadata") or {}).get("name") or "")
@@ -1056,7 +1146,10 @@ def cleanup_multikueue_workloads_via_api(
     errors: list[str] = []
 
     def _clean_one(chamber_mgr: ChamberManager, is_mgr: bool) -> None:
-        chamber_mgr.ensure_kwok_connection()
+        if isinstance(chamber_mgr, ChamberManager):
+            chamber_mgr.ensure_kwok_connection(allow_adhoc_fallback=False)
+        else:
+            chamber_mgr.ensure_kwok_connection()
         cleanup_chamber_kueue_resources_via_api(
             chamber_mgr,
             workload_namespace=topo.workload_namespace,
@@ -1093,13 +1186,17 @@ def configure_multikueue_federation(
     cleanup_existing_workloads: bool = True,
     readiness_timeout_sec: float = 120.0,
     worker_manifests_by_cluster: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    allow_adhoc_fallback: bool = False,
 ) -> dict[str, Any]:
     """Connect, initialize CRDs/stages, configure workers + manager, and verify MultiKueue connectivity."""
     topo = federation.topology
     mgr = federation.manager
 
     def _init_chamber(chamber_mgr: ChamberManager, *, is_manager: bool) -> None:
-        chamber_mgr.ensure_kwok_connection()
+        if isinstance(chamber_mgr, ChamberManager):
+            chamber_mgr.ensure_kwok_connection(allow_adhoc_fallback=allow_adhoc_fallback)
+        else:
+            chamber_mgr.ensure_kwok_connection()
         crds = REQUIRED_KWOK_CRDS + MULTIKUEUE_CRDS if is_manager else REQUIRED_KWOK_CRDS
         chamber_mgr.wait_for_crds(required_crds=crds, timeout_sec=readiness_timeout_sec)
         chamber_mgr.apply_kwok_stages()
@@ -1144,7 +1241,11 @@ def configure_multikueue_federation(
             )
         w_mgr.sync_kwok_nodes(node_docs, remove_stale=True)
         w_mgr.apply_and_wait_queues(queue_docs, timeout_sec=readiness_timeout_sec)
-        kc_text = extract_worker_external_kubeconfig(w_mgr, prefer_cluster=True, allow_adhoc_fallback=False)
+        kc_text = extract_worker_external_kubeconfig(
+            w_mgr,
+            prefer_cluster=True,
+            allow_adhoc_fallback=allow_adhoc_fallback,
+        )
         return w_spec.cluster_name, kc_text
 
     geom_set = {(w.node_count, w.node_cpu, w.node_memory_gb) for w in topo.workers}
@@ -1218,7 +1319,22 @@ class MultiKueueStatusSnapshot:
     finished_by_worker: dict[str, int]
 
 
-_WORKLOAD_FAILED_FINISH_TOKENS: tuple[str, ...] = ("fail", "error", "timeout", "ownernotfound", "outofsync")
+_WORKLOAD_FAILED_FINISH_TOKENS: tuple[str, ...] = (
+    "fail",
+    "failed",
+    "error",
+    "timeout",
+    "ownernotfound",
+    "outofsync",
+    "backofflimitexceeded",
+    "backoff limit",
+    "deadlineexceeded",
+    "deadline",
+    "exceeded",
+    "cancel",
+    "abort",
+    "podfailurepolicy",
+)
 
 
 def query_multikueue_status(

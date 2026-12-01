@@ -435,9 +435,11 @@ spec:
       containerStatuses:
       {{ range $index, $item := .spec.containers }}
       {{ $startedAt := $now }}
-      {{ if lt $index (len $root.status.containerStatuses) }}
-      {{ with index $root.status.containerStatuses $index }}
+      {{ with $root.status.containerStatuses }}
+      {{ if lt $index (len .) }}
+      {{ with index . $index }}
       {{ with .state }}{{ with .running }}{{ with .startedAt }}{{ $startedAt = . }}{{ end }}{{ end }}{{ end }}
+      {{ end }}
       {{ end }}
       {{ end }}
       - image: {{ $item.image | Quote }}
@@ -649,7 +651,22 @@ for doc in docs:
                 },
             ]
         }
-        manager_config_str = yaml.safe_dump(cfg_obj, sort_keys=False)
+        apache_header = (
+            "# Copyright 2026 Google LLC\n"
+            "#\n"
+            "# Licensed under the Apache License, Version 2.0 (the \"License\");\n"
+            "# you may not use this file except in compliance with the License.\n"
+            "# You may obtain a copy of the License at\n"
+            "#\n"
+            "#     http://www.apache.org/licenses/LICENSE-2.0\n"
+            "#\n"
+            "# Unless required by applicable law or agreed to in writing, software\n"
+            "# distributed under the License is distributed on an \"AS IS\" BASIS,\n"
+            "# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n"
+            "# See the License for the specific language governing permissions and\n"
+            "# limitations under the License.\n\n"
+        )
+        manager_config_str = apache_header + yaml.safe_dump(cfg_obj, sort_keys=False)
         continue
 
     if kind == "CustomResourceDefinition" and api_version == "apiextensions.k8s.io/v1":
@@ -827,7 +844,22 @@ for doc in docs:
         cfg_obj["leaderElection"].setdefault("resourceName", "6d4f6a47.jobset.x-k8s.io")
         cfg_obj["clientConnection"] = {"qps": 1000, "burst": 2000}
         cfg_obj.setdefault("internalCertManagement", {})["enable"] = False
-        manager_config_str = yaml.safe_dump(cfg_obj, sort_keys=False)
+        apache_header = (
+            "# Copyright 2026 Google LLC\n"
+            "#\n"
+            "# Licensed under the Apache License, Version 2.0 (the \"License\");\n"
+            "# you may not use this file except in compliance with the License.\n"
+            "# You may obtain a copy of the License at\n"
+            "#\n"
+            "#     http://www.apache.org/licenses/LICENSE-2.0\n"
+            "#\n"
+            "# Unless required by applicable law or agreed to in writing, software\n"
+            "# distributed under the License is distributed on an \"AS IS\" BASIS,\n"
+            "# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n"
+            "# See the License for the specific language governing permissions and\n"
+            "# limitations under the License.\n\n"
+        )
+        manager_config_str = apache_header + yaml.safe_dump(cfg_obj, sort_keys=False)
         continue
 
     if kind == "CustomResourceDefinition" and api_version == "apiextensions.k8s.io/v1":

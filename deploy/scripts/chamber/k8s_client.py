@@ -34,6 +34,7 @@ from chamber.constants import (
     DEPLOY_DIR,
     REQUIRED_KWOK_CRDS,
 )
+from chamber.registry import _wait_localhost_port_free
 from chamber.yaml_utils import describe_k8s_obj_header, obj_to_pretty_yaml
 
 # Unified Kind -> (default_api_version, plural_resource_name, is_cluster_scoped) mapping shared across
@@ -94,13 +95,21 @@ def resource_rest_path(
     default_namespace: str = "default",
 ) -> str:
     """Build the Kubernetes REST API path for an object using unified GVK/plural/scope metadata."""
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        raise ValueError(f"Resource name must be non-empty for kind {kind!r}.")
     info = RESOURCE_API_INFO.get(kind)
     if info is not None:
         default_api, plural, is_cluster_scoped = info
         known_kind = True
     else:
         kind_lower = kind.lower()
-        plural = f"{kind_lower}es" if kind_lower.endswith("s") else f"{kind_lower}s"
+        if kind_lower.endswith("y") and len(kind_lower) > 1 and kind_lower[-2] not in "aeiou":
+            plural = f"{kind_lower[:-1]}ies"
+        elif kind_lower.endswith(("s", "x", "z", "ch", "sh")):
+            plural = f"{kind_lower}es"
+        else:
+            plural = f"{kind_lower}s"
         default_api = api_version or "v1"
         is_cluster_scoped = False
         known_kind = False
@@ -108,13 +117,13 @@ def resource_rest_path(
     eff_api = (api_version or "").strip() or default_api
     prefix = "/api/v1" if eff_api == "v1" else f"/apis/{eff_api}"
     if is_cluster_scoped:
-        return f"{prefix}/{plural}/{name}"
+        return f"{prefix}/{plural}/{clean_name}"
     eff_ns = str(namespace or "").strip()
     if not eff_ns and known_kind:
         eff_ns = str(default_namespace or "").strip()
     if eff_ns:
-        return f"{prefix}/namespaces/{eff_ns}/{plural}/{name}"
-    return f"{prefix}/{plural}/{name}"
+        return f"{prefix}/namespaces/{eff_ns}/{plural}/{clean_name}"
+    return f"{prefix}/{plural}/{clean_name}"
 
 
 def _is_secret_path(path: str) -> bool:
@@ -124,10 +133,11 @@ def _is_secret_path(path: str) -> bool:
 
 def _redact_secret_dict(doc: dict[str, Any], *, force_secret: bool = False) -> dict[str, Any]:
     kind = str(doc.get("kind") or "")
-    if kind == "List" and isinstance(doc.get("items"), list):
+    if (kind == "List" or kind.endswith("List")) and isinstance(doc.get("items"), list):
+        item_force_secret = force_secret or kind == "SecretList"
         out = dict(doc)
         out["items"] = [
-            _redact_secret_dict(it, force_secret=force_secret) if isinstance(it, dict) else it
+            _redact_secret_dict(it, force_secret=item_force_secret) if isinstance(it, dict) else it
             for it in doc["items"]
         ]
         return out
@@ -140,6 +150,15 @@ def _redact_secret_dict(doc: dict[str, Any], *, force_secret: bool = False) -> d
             redacted[secret_field] = {k: "<REDACTED>" for k in val}
         elif val is not None:
             redacted[secret_field] = "<REDACTED>"
+    meta = redacted.get("metadata")
+    if isinstance(meta, dict):
+        anns = meta.get("annotations")
+        if isinstance(anns, dict) and "kubectl.kubernetes.io/last-applied-configuration" in anns:
+            new_meta = dict(meta)
+            new_anns = dict(anns)
+            new_anns["kubectl.kubernetes.io/last-applied-configuration"] = "<REDACTED>"
+            new_meta["annotations"] = new_anns
+            redacted["metadata"] = new_meta
     return redacted
 
 
@@ -247,11 +266,11 @@ def wait_for_kubectl_port_forward(
         except Exception:
             pass
         finally:
-            stdout_done.set()
             try:
                 stream.close()
             except Exception:
                 pass
+            stdout_done.set()
 
     def _drain_stderr() -> None:
         stream = getattr(proc, "stderr", None)
@@ -268,11 +287,11 @@ def wait_for_kubectl_port_forward(
         except Exception:
             pass
         finally:
-            stderr_done.set()
             try:
                 stream.close()
             except Exception:
                 pass
+            stderr_done.set()
 
     threading.Thread(target=_drain_stdout, daemon=True, name="kubectl-pf-stdout").start()
     threading.Thread(target=_drain_stderr, daemon=True, name="kubectl-pf-stderr").start()
@@ -389,9 +408,9 @@ class ChamberK8sClientMixin:
         """
         ns = re.escape(self.chamber_namespace)
         svc = re.escape(service)
-        pattern = rf"(^|/)kubectl -n {ns} port-forward svc/{svc}"
+        pattern = rf"(^|/)kubectl -n {ns} port-forward (?:--address [^ ]+ )?svc/{svc}"
         if port_mapping:
-            pattern += rf" {re.escape(port_mapping)}$"
+            pattern += rf" {re.escape(port_mapping)}(?: --address [^ ]+)?$"
         else:
             pattern += r"( |$)"
         try:
@@ -423,6 +442,13 @@ class ChamberK8sClientMixin:
 
         self._pkill_chamber_port_forward("kwok-kube-apiserver", f"{self.apiserver_port}:6443")
 
+        if not _wait_localhost_port_free(self.apiserver_port, wait_sec=1.5):
+            raise RuntimeError(
+                f"Local apiserver port 127.0.0.1:{self.apiserver_port} is already in use by another "
+                f"process/chamber; refusing to connect to an unverified listener for namespace "
+                f"'{self.chamber_namespace}'."
+            )
+
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
             if self._apiserver_pf_proc is None or self._apiserver_pf_proc.poll() is not None:
@@ -432,6 +458,8 @@ class ChamberK8sClientMixin:
                         "-n",
                         self.chamber_namespace,
                         "port-forward",
+                        "--address",
+                        "127.0.0.1",
                         "svc/kwok-kube-apiserver",
                         f"{self.apiserver_port}:6443",
                     ],
@@ -445,6 +473,17 @@ class ChamberK8sClientMixin:
                     break
                 time.sleep(0.3)
             time.sleep(0.5)
+
+        if self._apiserver_pf_proc is not None:
+            try:
+                self._apiserver_pf_proc.terminate()
+                self._apiserver_pf_proc.wait(timeout=2)
+            except Exception:
+                try:
+                    self._apiserver_pf_proc.kill()
+                except Exception:
+                    pass
+            self._apiserver_pf_proc = None
 
         raise RuntimeError(
             f"Timed out waiting to connect to KWOK kube-apiserver in namespace '{self.chamber_namespace}' "
@@ -1075,8 +1114,9 @@ class ChamberK8sClientMixin:
         timeout_sec: float = 180.0,
     ) -> None:
         """Apply simulated KWOK nodes concurrently, remove stale nodes, and wait until healthy nodes are Ready."""
-        # Inspect existing nodes up front so SSA never patches immutable spec.podCIDR/podCIDRs onto existing nodes
-        # (Kubernetes rejects changing a non-empty podCIDR with HTTP 422 FieldValueForbidden).
+        # Inspect existing nodes up front so SSA preserves immutable spec.podCIDR/podCIDRs on existing
+        # nodes (Kubernetes rejects both changing a non-empty podCIDR and clearing SSA-owned podCIDRs
+        # with HTTP 422).
         existing_nodes_by_name: dict[str, dict[str, Any]] = {}
         try:
             st_pre, raw_pre = self.api_request("GET", "/api/v1/nodes")
@@ -1102,11 +1142,21 @@ class ChamberK8sClientMixin:
             spec_blk: dict[str, Any] | None = dict(spec_raw) if isinstance(spec_raw, dict) else None
 
             existing_nd = existing_nodes_by_name.get(nname)
-            if existing_nd is not None and spec_blk is not None:
+            if existing_nd is not None:
                 ex_spec = existing_nd.get("spec") or {}
-                if ex_spec.get("podCIDR") or ex_spec.get("podCIDRs"):
-                    spec_blk.pop("podCIDR", None)
-                    spec_blk.pop("podCIDRs", None)
+                ex_cidr = ex_spec.get("podCIDR")
+                ex_cidrs = ex_spec.get("podCIDRs")
+                if ex_cidr or ex_cidrs:
+                    if spec_blk is None:
+                        spec_blk = {}
+                    if ex_cidr:
+                        spec_blk["podCIDR"] = ex_cidr
+                    else:
+                        spec_blk.pop("podCIDR", None)
+                    if ex_cidrs:
+                        spec_blk["podCIDRs"] = list(ex_cidrs)
+                    else:
+                        spec_blk.pop("podCIDRs", None)
 
             if str(ann.get("kueue-optimizer.gke.io/node-failed") or "").lower() == "true":
                 unhealthy_t0_names.add(nname)
@@ -1269,6 +1319,9 @@ class ChamberK8sClientMixin:
         if cq_lq_docs:
             self.apply_manifests_parallel(cq_lq_docs, max_workers=16)
 
+        if not cq_names and not lq_keys:
+            return
+
         last_cq_items: dict[str, dict[str, Any]] = {}
         last_lq_items: dict[tuple[str, str], dict[str, Any]] = {}
         deadline = time.monotonic() + timeout_sec
@@ -1363,14 +1416,16 @@ class ChamberK8sClientMixin:
                 "pods": [],
             }
             st_n, raw_n = self.api_request("GET", "/api/v1/nodes", **req_kwargs)
-            if st_n == 200 and raw_n:
-                snapshot["nodes"] = (json.loads(raw_n.decode("utf-8")) or {}).get("items") or []
+            if st_n != 200 or not raw_n:
+                return None
+            snapshot["nodes"] = (json.loads(raw_n.decode("utf-8")) or {}).get("items") or []
 
             st_w, raw_w = self.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/workloads", **req_kwargs)
             if st_w != 200 or not raw_w:
                 st_w, raw_w = self.api_request("GET", "/apis/kueue.x-k8s.io/v1beta1/workloads", **req_kwargs)
-            if st_w == 200 and raw_w:
-                snapshot["workloads"] = (json.loads(raw_w.decode("utf-8")) or {}).get("items") or []
+            if st_w != 200 or not raw_w:
+                return None
+            snapshot["workloads"] = (json.loads(raw_w.decode("utf-8")) or {}).get("items") or []
 
             retired_wls: dict[tuple[str, str], dict[str, Any]] = getattr(self, "_retired_serving_workloads", None) or {}
             if retired_wls:
@@ -1404,8 +1459,9 @@ class ChamberK8sClientMixin:
                 snapshot["workloads"] = merged_wls
 
             st_p, raw_p = self.api_request("GET", "/api/v1/pods", **req_kwargs)
-            if st_p == 200 and raw_p:
-                snapshot["pods"] = (json.loads(raw_p.decode("utf-8")) or {}).get("items") or []
+            if st_p != 200 or not raw_p:
+                return None
+            snapshot["pods"] = (json.loads(raw_p.decode("utf-8")) or {}).get("items") or []
 
             node_timeline = getattr(self, "_node_capacity_timeline", None) or []
             if len(node_timeline) > 1:

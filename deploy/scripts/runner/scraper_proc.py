@@ -54,13 +54,12 @@ def resolve_scraper_binary(raw_path: str | Path) -> Path:
 def shared_hash_salt_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Return a child environment in which several scrapers emit matching `--hash-names` digests.
 
-    An operator-provided `KUEUE_OPTIMIZER_HASH_SALT` is kept. Otherwise a random salt is generated for this
-    run only; it lives in the child process environment and is never written to disk or logs, so hashed
-    names cannot be recovered by a dictionary attack or correlated across runs.
+    An operator-provided non-empty `KUEUE_OPTIMIZER_HASH_SALT` is stripped and kept. Whitespace-only or
+    missing salts are replaced with a fresh random per-run salt so `cluster-scraper` never crashes post-deploy.
     """
     env = dict(os.environ if base_env is None else base_env)
-    if not env.get(HASH_SALT_ENV):
-        env[HASH_SALT_ENV] = secrets.token_hex(32)
+    stripped_salt = str(env.get(HASH_SALT_ENV) or "").strip()
+    env[HASH_SALT_ENV] = stripped_salt if stripped_salt else secrets.token_hex(32)
     return env
 
 
@@ -138,9 +137,16 @@ def start_cluster_scraper(
     os.close(ready_fd)
     ready_file = Path(ready_raw)
     child_env = dict(os.environ if env is None else env)
+    if HASH_SALT_ENV in child_env:
+        stripped_salt = str(child_env.get(HASH_SALT_ENV) or "").strip()
+        if stripped_salt:
+            child_env[HASH_SALT_ENV] = stripped_salt
+        else:
+            child_env.pop(HASH_SALT_ENV, None)
     child_env[READY_FILE_ENV] = str(ready_file)
-    log_fh = (output_dir / "scraper.log").open("w", encoding="utf-8")
+    log_fh: IO[str] | None = None
     try:
+        log_fh = (output_dir / "scraper.log").open("w", encoding="utf-8")
         proc = subprocess.Popen(
             cmd,
             stdout=log_fh,
@@ -149,7 +155,11 @@ def start_cluster_scraper(
             env=child_env,
         )
     except BaseException:
-        log_fh.close()
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except OSError:
+                pass
         ready_file.unlink(missing_ok=True)
         raise
     return ClusterScraper(output_dir=output_dir, proc=proc, log_fh=log_fh, ready_file=ready_file)
@@ -191,9 +201,9 @@ def wait_for_scraper_t0_barrier(
     total_events = 0
     file_offset = 0
     last_growth_mono = time.monotonic()
-    # When `ready_file` is provided, give a modern `cluster-scraper` binary time to finish
-    # ScrapeOnce + watch-stream open and write the ready marker before falling back to JSONL.
-    jsonl_fallback_quiescence_sec = 1.0
+    # When `ready_file` is provided, wait strictly longer than Go cluster-scraper's 5.0s watch-open
+    # readyTimer so slow watchers finish opening and write the ready marker before legacy JSONL fallback trips.
+    jsonl_fallback_quiescence_sec = 7.5
 
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
@@ -280,31 +290,53 @@ def stop_cluster_scrapers(
         except KeyboardInterrupt:
             pass
 
-    for scraper in targets:
-        try:
-            if scraper.proc.poll() is None:
-                scraper.proc.send_signal(signal.SIGTERM)
-        except (ProcessLookupError, OSError):
-            pass
+    needs_kill: list[ClusterScraper] = []
+    try:
+        for scraper in targets:
+            try:
+                if scraper.proc.poll() is None:
+                    scraper.proc.send_signal(signal.SIGTERM)
+            except (ProcessLookupError, OSError):
+                pass
 
-    deadline = time.monotonic() + max(0.0, grace_sec)
-    for scraper in targets:
-        try:
-            if scraper.proc.poll() is None:
-                remaining = max(0.0, deadline - time.monotonic())
+        deadline = time.monotonic() + max(0.0, grace_sec)
+        for scraper in targets:
+            if scraper.proc.poll() is not None:
+                continue
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                scraper.proc.wait(timeout=remaining)
+            except KeyboardInterrupt:
+                # Double Ctrl-C collapses remaining grace time and escalates all remaining scrapers immediately.
+                deadline = time.monotonic()
+                needs_kill.append(scraper)
+            except (subprocess.TimeoutExpired, OSError):
+                needs_kill.append(scraper)
+    except BaseException:
+        # Ensure any scrapers that were not yet awaited are escalated before unwinding.
+        for scraper in targets:
+            if scraper not in needs_kill and scraper.proc.poll() is None:
+                needs_kill.append(scraper)
+        raise
+    finally:
+        # Parallel SIGKILL escalation + single shared reap deadline (O(5s) total instead of O(N*5s)).
+        killed: list[ClusterScraper] = []
+        for scraper in needs_kill:
+            try:
+                if scraper.proc.poll() is None:
+                    scraper.proc.kill()
+                    killed.append(scraper)
+            except (ProcessLookupError, OSError):
+                pass
+        if killed:
+            kill_deadline = time.monotonic() + 5.0
+            for scraper in killed:
+                remaining = max(0.0, kill_deadline - time.monotonic())
                 try:
                     scraper.proc.wait(timeout=remaining)
                 except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError):
-                    try:
-                        if scraper.proc.poll() is None:
-                            scraper.proc.kill()
-                    except (ProcessLookupError, OSError):
-                        pass
-                    try:
-                        scraper.proc.wait(timeout=5.0)
-                    except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError):
-                        pass
-        finally:
+                    kill_deadline = time.monotonic()
+        for scraper in targets:
             try:
                 scraper.log_fh.close()
             except OSError:

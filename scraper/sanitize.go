@@ -72,25 +72,26 @@ const (
 	KueueOptimizerTemplateHashAnnot       = "kueue-optimizer.gke.io/template-hash"
 	KueueOptimizerLongRunningPodAnnot     = "kueue-optimizer.gke.io/long-running-pod"
 	KueueOptimizerDeploymentNameAnnot     = "kueue-optimizer.gke.io/deployment-name"
+	KueueOptimizerInfiniteDurationAnnot   = "kueue-optimizer.gke.io/infinite-duration"
 )
 
-// nonHashedKinds lists object kinds whose names are preserved under plain --hash-names
+// nonHashedKinds lists object kinds (lowercase) whose names are preserved under plain --hash-names
 // (without --full-anonymization). Under --full-anonymization, ClusterQueue, Cohort,
 // LocalQueue, ResourceFlavor, and non-system Namespaces are anonymized as well.
 var nonHashedKinds = map[string]bool{
-	"Namespace":             true,
-	"Node":                  true,
-	"ClusterQueue":          true,
-	"Cohort":                true,
-	"LocalQueue":            true,
-	"ResourceFlavor":        true,
-	"Topology":              true,
-	"WorkloadPriorityClass": true,
-	"PriorityClass":         true,
-	"RuntimeClass":          true,
-	"AdmissionCheck":        true,
-	"MultiKueueConfig":      true,
-	"MultiKueueCluster":     true,
+	"namespace":             true,
+	"node":                  true,
+	"clusterqueue":          true,
+	"cohort":                true,
+	"localqueue":            true,
+	"resourceflavor":        true,
+	"topology":              true,
+	"workloadpriorityclass": true,
+	"priorityclass":         true,
+	"runtimeclass":          true,
+	"admissioncheck":        true,
+	"multikueueconfig":      true,
+	"multikueuecluster":     true,
 }
 
 // preservedSystemNamespaces lists built-in Kubernetes, controller, and `kueue-optimizer` chamber
@@ -115,26 +116,29 @@ func IsPreservedSystemNamespace(ns string) bool {
 // labelKeysHoldingWorkloadNames lists label keys (all lowercase) whose values represent
 // workload/job/pod/cluster/deployment names that should be hashed when SHA-256 name replacement is enabled.
 var labelKeysHoldingWorkloadNames = map[string]bool{
-	"app":                                     true,
-	"app.kubernetes.io/name":                  true,
-	"app.kubernetes.io/instance":              true,
-	"job-name":                                true,
-	"batch.kubernetes.io/job-name":            true,
-	"controller-uid":                          true,
-	"batch.kubernetes.io/controller-uid":      true,
-	"jobset.sigs.k8s.io/jobset-name":          true,
-	"jobset.sigs.k8s.io/jobset-uid":           true,
-	"jobset.sigs.k8s.io/job-key":              true,
-	"jobset.sigs.k8s.io/coordinator":          true,
-	"alpha.jobset.sigs.k8s.io/namespaced-job": true,
-	"leaderworkerset.sigs.k8s.io/name":        true,
-	"leaderworkerset.sigs.k8s.io/leader-name": true,
-	"ray.io/cluster":                          true,
-	"ray.io/originated-from-cr-name":          true,
-	KueuePrebuiltWorkloadLabel:                true,
-	KueuePodGroupNameLabel:                    true,
-	KueueJobUIDLabel:                          true,
-	KueueMultiKueueOriginUIDAnnotation:        true,
+	"app":                                      true,
+	"app.kubernetes.io/name":                   true,
+	"app.kubernetes.io/instance":               true,
+	"job-name":                                 true,
+	"batch.kubernetes.io/job-name":             true,
+	"controller-uid":                           true,
+	"batch.kubernetes.io/controller-uid":       true,
+	"jobset.sigs.k8s.io/jobset-name":           true,
+	"jobset.sigs.k8s.io/jobset-uid":            true,
+	"jobset.sigs.k8s.io/job-key":               true,
+	"jobset.sigs.k8s.io/coordinator":           true,
+	"alpha.jobset.sigs.k8s.io/namespaced-job":  true,
+	"leaderworkerset.sigs.k8s.io/name":         true,
+	"leaderworkerset.sigs.k8s.io/leader-name":  true,
+	"leaderworkerset.sigs.k8s.io/group-key":    true,
+	"leaderworkerset.sigs.k8s.io/subgroup-key": true,
+	"ray.io/cluster":                           true,
+	"ray.io/originated-from-cr-name":           true,
+	KueuePrebuiltWorkloadLabel:                 true,
+	KueuePodGroupNameLabel:                     true,
+	KueueWorkloadAnnot:                         true,
+	KueueJobUIDLabel:                           true,
+	KueueMultiKueueOriginUIDAnnotation:         true,
 }
 
 // labelKeysHoldingPodSetNames lists label keys (all lowercase) whose values hold user-chosen
@@ -225,26 +229,26 @@ var deniedAnnotationDomains = []string{
 // cloud project/volume identifiers, internal node IPs, chamber-internal hold/original-name markers,
 // or raw JSON workload maps.
 var deniedAnnotationKeys = map[string]bool{
-	strings.ToLower(corev1.LastAppliedConfigAnnotation): true, // kubectl.kubernetes.io/last-applied-configuration
-	"kubectl.kubernetes.io/default-container":           true,
-	"kubectl.kubernetes.io/default-logs-container":      true,
-	"deployment.kubernetes.io/revision":                 true,
-	"kubernetes.io/change-cause":                        true,
-	"kubernetes.io/created-by":                          true,
-	"kubernetes.io/description":                         true,
-	"kubernetes.io/service-account.name":                true,
-	"kubernetes.io/service-account.uid":                 true,
-	"pod.alpha.kubernetes.io/init-containers":           true,
-	"pod.beta.kubernetes.io/init-containers":            true,
-	"pod.alpha.kubernetes.io/init-container-statuses":   true,
-	"pod.beta.kubernetes.io/init-container-statuses":    true,
-	"csi.volume.kubernetes.io/nodeid":                   true,
-	"alpha.kubernetes.io/provided-node-ip":              true,
-	"seccomp.security.alpha.kubernetes.io/pod":          true,
-	"kueue.x-k8s.io/multikueue-origin-uid":              true,
-	"kueue.x-k8s.io/podset-topology-spreading":          true,
-	"scheduler.alpha.kubernetes.io/node-selector":       true,
-	"leaderworkerset.sigs.k8s.io/group-restart-counts":  true,
+	strings.ToLower(corev1.LastAppliedConfigAnnotation):  true, // kubectl.kubernetes.io/last-applied-configuration
+	"kubectl.kubernetes.io/default-container":            true,
+	"kubectl.kubernetes.io/default-logs-container":       true,
+	"deployment.kubernetes.io/revision":                  true,
+	"kubernetes.io/change-cause":                         true,
+	"kubernetes.io/created-by":                           true,
+	"kubernetes.io/description":                          true,
+	"kubernetes.io/service-account.name":                 true,
+	"kubernetes.io/service-account.uid":                  true,
+	"pod.alpha.kubernetes.io/init-containers":            true,
+	"pod.beta.kubernetes.io/init-containers":             true,
+	"pod.alpha.kubernetes.io/init-container-statuses":    true,
+	"pod.beta.kubernetes.io/init-container-statuses":     true,
+	"csi.volume.kubernetes.io/nodeid":                    true,
+	"alpha.kubernetes.io/provided-node-ip":               true,
+	"seccomp.security.alpha.kubernetes.io/pod":           true,
+	"kueue.x-k8s.io/multikueue-origin-uid":               true,
+	"kueue.x-k8s.io/podset-topology-spreading":           true,
+	"scheduler.alpha.kubernetes.io/node-selector":        true,
+	"leaderworkerset.sigs.k8s.io/group-restart-counts":   true,
 	"leaderworkerset.sigs.k8s.io/group-recreate-pending": true,
 	// Chamber-internal runtime hold & replay metadata annotations (must never leak into scraped traces).
 	"kueue-optimizer.gke.io/t0-completion-hold":    true,
@@ -275,16 +279,16 @@ var deniedAnnotationPrefixes = []string{
 // while preserving scheduling, hardware, and topology labels needed by ResourceFlavor, Topology,
 // and Pod nodeSelector/nodeAffinity.
 var deniedNodeLabelKeys = map[string]bool{
-	"cloud.google.com/gke-cluster-name":   true,
-	"cloud.google.com/gke-boot-disk":      true,
-	"cloud.google.com/project":            true,
-	"project.cloud.google.com/id":         true,
-	"iam.gke.io/node-service-account":     true,
-	"topology.gke.io/cluster":             true,
-	"alpha.eksctl.io/cluster-name":        true,
-	"alpha.eksctl.io/instance-id":         true,
-	"eks.amazonaws.com/nodegroup-image":   true,
-	"kubernetes.azure.com/cluster":        true,
+	"cloud.google.com/gke-cluster-name":    true,
+	"cloud.google.com/gke-boot-disk":       true,
+	"cloud.google.com/project":             true,
+	"project.cloud.google.com/id":          true,
+	"iam.gke.io/node-service-account":      true,
+	"topology.gke.io/cluster":              true,
+	"alpha.eksctl.io/cluster-name":         true,
+	"alpha.eksctl.io/instance-id":          true,
+	"eks.amazonaws.com/nodegroup-image":    true,
+	"kubernetes.azure.com/cluster":         true,
 	"kubernetes.azure.com/subscription-id": true,
 }
 
@@ -376,13 +380,15 @@ var allowedAdmissionCheckParamRefs = map[admissionCheckParamKey]bool{
 }
 
 var (
-	condURLPattern   = regexp.MustCompile(`https?://[^\s"'` + "`" + `<>]+`)
-	condIPv4Pattern  = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b`)
-	condTokenPattern = regexp.MustCompile(`(?i)\b(?:bearer\s+[A-Za-z0-9._~+/=-]+|token[=:]\s*[A-Za-z0-9._~+/=-]+)`)
+	condURLPattern         = regexp.MustCompile(`(?i)(?:https?|wss?|grpc|tcp|s3|gs|redis)://[^\s"'` + "`" + `<>]+`)
+	condIPv4Pattern        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b`)
+	condIPv6BracketPattern = regexp.MustCompile(`\[[0-9a-fA-F:]*:[0-9a-fA-F:]+\](?::\d+)?`)
+	condIPv6PlainPattern   = regexp.MustCompile(`(?i)(?:^|[\s(@=,])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5}|::(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4})(?:\b|$)`)
+	condTokenPattern       = regexp.MustCompile(`(?i)\b(?:(?:bearer|basic|token)\s+(?:["'][^"'\s]+["']|[A-Za-z0-9._~+/=-]+)|(?:token|password|passwd|secret|api[_-]?key)\s*[=:]\s*(?:["'][^"'\s]+["']|[A-Za-z0-9._~+/=-]+))`)
 )
 
 // scrubConditionMessage redacts free-form condition messages completely when --hash-names is enabled,
-// and scrubs URLs, IPv4 endpoints, and bearer/token literals even when --hash-names is disabled.
+// and scrubs URLs, IPv4/IPv6 endpoints, and bearer/basic/key/password/token literals even when --hash-names is disabled.
 func scrubConditionMessage(msg string, hasher SensitiveDataHasher) string {
 	if msg == "" {
 		return ""
@@ -392,6 +398,16 @@ func scrubConditionMessage(msg string, hasher SensitiveDataHasher) string {
 	}
 	cleaned := condURLPattern.ReplaceAllString(msg, "[REDACTED]")
 	cleaned = condTokenPattern.ReplaceAllString(cleaned, "[REDACTED]")
+	cleaned = condIPv6BracketPattern.ReplaceAllString(cleaned, "[REDACTED]")
+	cleaned = condIPv6PlainPattern.ReplaceAllStringFunc(cleaned, func(match string) string {
+		if len(match) > 0 {
+			switch match[0] {
+			case ' ', '\t', '\n', '\r', '(', '@', '=', ',':
+				return match[:1] + "[REDACTED]"
+			}
+		}
+		return "[REDACTED]"
+	})
 	cleaned = condIPv4Pattern.ReplaceAllString(cleaned, "[REDACTED]")
 	return cleaned
 }
@@ -907,18 +923,19 @@ func (h hmacSensitiveDataHasher) HashNameForKind(kind, name string) string {
 	if name == "" {
 		return ""
 	}
+	lowerKind := strings.ToLower(strings.TrimSpace(kind))
 	if h.fullAnonymization {
-		switch kind {
-		case "Namespace":
+		switch lowerKind {
+		case "namespace":
 			if IsPreservedSystemNamespace(name) {
 				return name
 			}
 			return h.HashName(name)
-		case "ClusterQueue", "Cohort", "LocalQueue", "ResourceFlavor":
+		case "clusterqueue", "cohort", "localqueue", "resourceflavor":
 			return h.HashName(name)
 		}
 	}
-	if nonHashedKinds[kind] {
+	if nonHashedKinds[lowerKind] {
 		return name
 	}
 	return h.HashName(name)
@@ -1389,12 +1406,16 @@ func SanitizeOwnerReferences(refs []metav1.OwnerReference, hasher SensitiveDataH
 	return out
 }
 
+func isNonDeploymentLeakedAnnotation(lowerKey string) bool {
+	return lowerKey == KueueOptimizerLongRunningPodAnnot || lowerKey == KueueOptimizerInfiniteDurationAnnot
+}
+
 func stripLongRunningAnnotation(meta *metav1.ObjectMeta) {
 	if meta == nil || len(meta.Annotations) == 0 {
 		return
 	}
 	for k := range meta.Annotations {
-		if strings.ToLower(k) == KueueOptimizerLongRunningPodAnnot {
+		if isNonDeploymentLeakedAnnotation(strings.ToLower(k)) {
 			delete(meta.Annotations, k)
 		}
 	}
@@ -1403,45 +1424,51 @@ func stripLongRunningAnnotation(meta *metav1.ObjectMeta) {
 	}
 }
 
-func stripKueueAdmissionInjectedTemplateFields(tpl *corev1.PodTemplateSpec, stripLongRunning bool) {
-	if tpl == nil {
-		return
-	}
-	if len(tpl.Annotations) > 0 {
-		for k := range tpl.Annotations {
-			lk := strings.ToLower(k)
-			if kueueAdmissionInjectedTemplateKeys[lk] || (stripLongRunning && lk == KueueOptimizerLongRunningPodAnnot) {
-				delete(tpl.Annotations, k)
+func stripKueueAdmissionInjectedFields(meta *metav1.ObjectMeta, spec *corev1.PodSpec, stripLongRunning bool) {
+	if meta != nil {
+		if len(meta.Annotations) > 0 {
+			for k := range meta.Annotations {
+				lk := strings.ToLower(k)
+				if kueueAdmissionInjectedTemplateKeys[lk] || (stripLongRunning && isNonDeploymentLeakedAnnotation(lk)) {
+					delete(meta.Annotations, k)
+				}
+			}
+			if len(meta.Annotations) == 0 {
+				meta.Annotations = nil
 			}
 		}
-		if len(tpl.Annotations) == 0 {
-			tpl.Annotations = nil
-		}
-	}
-	if len(tpl.Labels) > 0 {
-		for k := range tpl.Labels {
-			if kueueAdmissionInjectedTemplateKeys[strings.ToLower(k)] {
-				delete(tpl.Labels, k)
+		if len(meta.Labels) > 0 {
+			for k := range meta.Labels {
+				if kueueAdmissionInjectedTemplateKeys[strings.ToLower(k)] {
+					delete(meta.Labels, k)
+				}
+			}
+			if len(meta.Labels) == 0 {
+				meta.Labels = nil
 			}
 		}
-		if len(tpl.Labels) == 0 {
-			tpl.Labels = nil
-		}
 	}
-	if len(tpl.Spec.SchedulingGates) > 0 {
-		kept := tpl.Spec.SchedulingGates[:0]
-		for _, g := range tpl.Spec.SchedulingGates {
+	if spec != nil && len(spec.SchedulingGates) > 0 {
+		kept := spec.SchedulingGates[:0]
+		for _, g := range spec.SchedulingGates {
 			if strings.ToLower(g.Name) == KueueTopologyGateName {
 				continue
 			}
 			kept = append(kept, g)
 		}
 		if len(kept) > 0 {
-			tpl.Spec.SchedulingGates = kept
+			spec.SchedulingGates = kept
 		} else {
-			tpl.Spec.SchedulingGates = nil
+			spec.SchedulingGates = nil
 		}
 	}
+}
+
+func stripKueueAdmissionInjectedTemplateFields(tpl *corev1.PodTemplateSpec, stripLongRunning bool) {
+	if tpl == nil {
+		return
+	}
+	stripKueueAdmissionInjectedFields(&tpl.ObjectMeta, &tpl.Spec, stripLongRunning)
 }
 
 func sanitizeTemplateObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
@@ -2142,41 +2169,64 @@ func sanitizeInfraObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher
 // cloud/cluster-identifying node labels, hashing sensitive/--extra-hash-labels label & taint values
 // via hasher, sanitizing ownerReferences/finalizers, scrubbing URLs/IPs/tokens from condition messages,
 // and redacting free-form Node condition messages and metadata UID when --hash-names is enabled.
+type sanitizedNodeStatus struct {
+	Capacity    corev1.ResourceList    `json:"capacity,omitempty"`
+	Allocatable corev1.ResourceList    `json:"allocatable,omitempty"`
+	Phase       corev1.NodePhase       `json:"phase,omitempty"`
+	Conditions  []corev1.NodeCondition `json:"conditions,omitempty"`
+}
+
+type sanitizedNodeObject struct {
+	metav1.TypeMeta `json:",inline"`
+	ObjectMeta      metav1.ObjectMeta   `json:"metadata,omitempty"`
+	Spec            corev1.NodeSpec     `json:"spec,omitempty"`
+	Status          sanitizedNodeStatus `json:"status"`
+}
+
 func SanitizeNode(node *corev1.Node, hasher SensitiveDataHasher) map[string]any {
 	if node == nil {
 		return nil
 	}
 	hasher = effectiveHasher(hasher)
-	cp := node.DeepCopy()
-	cp.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Node"}
-	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
-	cp.Spec = corev1.NodeSpec{
-		Taints:        SanitizeTaints(cp.Spec.Taints, hasher),
-		Unschedulable: cp.Spec.Unschedulable,
+	// Shallow-copy ObjectMeta and drop ManagedFields before DeepCopy to avoid cloning
+	// large ManagedFields/Status.Images/Addresses/Volumes arrays that are immediately discarded.
+	metaShallow := node.ObjectMeta
+	metaShallow.ManagedFields = nil
+	metaCopy := metaShallow.DeepCopy()
+	sanitizeInfraObjectMeta(metaCopy, hasher)
+
+	var conds []corev1.NodeCondition
+	if len(node.Status.Conditions) > 0 {
+		conds = make([]corev1.NodeCondition, len(node.Status.Conditions))
+		copy(conds, node.Status.Conditions)
+		for i := range conds {
+			conds[i].Message = scrubConditionMessage(conds[i].Message, hasher)
+		}
 	}
-	conds := cp.Status.Conditions
-	for i := range conds {
-		conds[i].Message = scrubConditionMessage(conds[i].Message, hasher)
-	}
-	cp.Status = corev1.NodeStatus{
-		Capacity:    cp.Status.Capacity,
-		Allocatable: cp.Status.Allocatable,
-		Conditions:  conds,
-		Phase:       cp.Status.Phase,
+
+	cp := sanitizedNodeObject{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Node"},
+		ObjectMeta: *metaCopy,
+		Spec: corev1.NodeSpec{
+			Taints:        SanitizeTaints(node.Spec.Taints, hasher),
+			Unschedulable: node.Spec.Unschedulable,
+		},
+		Status: sanitizedNodeStatus{
+			Capacity:    node.Status.Capacity,
+			Allocatable: node.Status.Allocatable,
+			Conditions:  conds,
+			Phase:       node.Status.Phase,
+		},
 	}
 	raw, err := json.Marshal(cp)
 	if err != nil {
-		log.Printf("WARN failed to marshal sanitized Node %q: %v", cp.Name, err)
+		log.Printf("WARN failed to marshal sanitized Node %q: %v", cp.ObjectMeta.Name, err)
 		return nil
 	}
 	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil {
-		log.Printf("WARN failed to unmarshal sanitized Node %q: %v", cp.Name, err)
+		log.Printf("WARN failed to unmarshal sanitized Node %q: %v", cp.ObjectMeta.Name, err)
 		return nil
-	}
-	if status, ok := m["status"].(map[string]any); ok {
-		delete(status, "nodeInfo")
-		delete(status, "daemonEndpoints")
 	}
 	return m
 }
@@ -2381,7 +2431,11 @@ func SanitizeAdmissionCheck(ac *kueuev1beta2.AdmissionCheck, hasher SensitiveDat
 		if !allowedAdmissionCheckParamRefs[key] {
 			cp.Spec.Parameters = nil
 		} else {
-			cp.Spec.Parameters.Name = hasher.HashNameForKind(cp.Spec.Parameters.Kind, cp.Spec.Parameters.Name)
+			paramKind := cp.Spec.Parameters.Kind
+			if key.kind == "multikueueconfig" {
+				paramKind = "MultiKueueConfig"
+			}
+			cp.Spec.Parameters.Name = hasher.HashNameForKind(paramKind, cp.Spec.Parameters.Name)
 		}
 	}
 	cp.Status = kueuev1beta2.AdmissionCheckStatus{}
@@ -2757,8 +2811,8 @@ func SanitizeStandaloneKueuePod(pod *corev1.Pod, pauseImage string, hasher Sensi
 	cp := pod.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}
 	SanitizeWorkflowObjectMeta(&cp.ObjectMeta, hasher)
-	stripLongRunningAnnotation(&cp.ObjectMeta)
 	SanitizePodSpec(&cp.Spec, pauseImage, hasher)
+	stripKueueAdmissionInjectedFields(&cp.ObjectMeta, &cp.Spec, true)
 	cp.Status = corev1.PodStatus{}
 	return toMapWithoutStatus(cp)
 }

@@ -163,6 +163,13 @@ class WorkloadExecutionInfo:
     missing_duration_multiplier: float | None = None
 
     @property
+    def initial_assigned_cluster_name(self) -> str:
+        """Return the earliest observed assigned cluster (t0 cluster across MultiKueue failovers)."""
+        if self.assigned_cluster_history:
+            return self.assigned_cluster_history[0]
+        return self.assigned_cluster_name
+
+    @property
     def is_interrupted_only(self) -> bool:
         """True when the workload recorded PartialExecution(s) without completing FullExecution."""
         return (self.full_duration_sec is None or self.full_duration_sec < 0) and bool(self.partial_durations_sec)

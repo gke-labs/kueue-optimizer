@@ -1150,12 +1150,13 @@ _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
 def _resolve_agents_md_for_warning(scenario_dir: Path) -> Path | None:
     """Locate the scenario `AGENTS.md`, falling back to a MultiKueue scenario root."""
-    agents_md = scenario_dir / "AGENTS.md"
+    resolved_dir = scenario_dir.resolve()
+    agents_md = resolved_dir / "AGENTS.md"
     if agents_md.is_file():
         return agents_md
-    parent = scenario_dir.parent
+    parent = resolved_dir.parent
     if (
-        parent != scenario_dir
+        parent != resolved_dir
         and (parent / "management" / "infra.json").is_file()
         and (parent / "AGENTS.md").is_file()
     ):
@@ -1166,7 +1167,7 @@ def _resolve_agents_md_for_warning(scenario_dir: Path) -> Path | None:
 def extract_chamber_length_warning(scenario_dir: Path) -> str | None:
     """Return the marked chamber-length warning block of `AGENTS.md` (markers included), if any.
 
-    Matches only standalone marker lines (outside fenced or 4-space-indented code blocks) so inline
+    Matches only standalone marker lines (outside fenced or 4-space/tab-indented code blocks) so inline
     prose or code examples cannot trigger extraction. An unclosed begin marker never swallows text
     into a later valid block, and an empty/whitespace-only block between markers returns ``None``.
     For MultiKueue cluster subdirectories (e.g. ``management/`` or ``worker-01/`` inside a scenario
@@ -1198,8 +1199,8 @@ def extract_chamber_length_warning(scenario_dir: Path) -> str | None:
                 fence_char = marker_run[0]
                 fence_len = len(marker_run)
                 continue
-        lead_spaces = len(line) - len(line.lstrip(" "))
-        if lead_spaces > 3:
+        leading_ws = line[: len(line) - len(line.lstrip(" \t"))]
+        if "\t" in leading_ws or len(leading_ws) > 3:
             continue
         stripped = line.strip()
         if stripped == CHAMBER_LENGTH_WARNING_BEGIN:

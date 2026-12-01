@@ -39,22 +39,41 @@ from chamber.parsers import (
 
 
 def _is_localhost_port_open(port: int, timeout: float = 0.25) -> bool:
-    """Return True if 127.0.0.1:<port> is currently bound by an active listener."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", int(port)))
-        return False
-    except OSError as exc:
-        if exc.errno in (errno.EADDRINUSE, errno.EACCES):
-            return True
+    """Return True if localhost:<port> (IPv4 127.0.0.1 or IPv6 ::1) is currently bound/listening."""
+    port_int = int(port)
+    probe_hosts: list[tuple[int, str]] = [(socket.AF_INET, "127.0.0.1")]
+    if socket.has_ipv6:
+        probe_hosts.append((socket.AF_INET6, "::1"))
+
+    # 1. Active connect probe reliably detects listeners on 127.0.0.1, 0.0.0.0, ::1, or ::.
+    for _family, host in probe_hosts:
         try:
-            with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            with socket.create_connection((host, port_int), timeout=timeout):
                 return True
         except OSError:
-            return False
-    finally:
-        sock.close()
+            pass
+
+    # 2. Bind probe with SO_REUSEADDR so residual TIME_WAIT sockets from a just-closed
+    # port-forward do not false-positive as in-use, while active listeners were already
+    # caught by Step 1 across 127.0.0.1, 0.0.0.0, ::1, and ::.
+    for family, host in probe_hosts:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+                try:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                except OSError:
+                    pass
+            sock.bind((host, port_int))
+        except OSError as exc:
+            if exc.errno in (errno.EADDRINUSE, errno.EACCES):
+                return True
+        finally:
+            if sock is not None:
+                sock.close()
+    return False
 
 
 def _wait_localhost_port_free(port: int, wait_sec: float = 1.5) -> bool:
@@ -231,6 +250,8 @@ class ChamberRegistryMixin:
                             "-n",
                             self.chamber_namespace,
                             "port-forward",
+                            "--address",
+                            "127.0.0.1",
                             "svc/kwok-registry",
                             f"{self.registry_port}:5000",
                         ],

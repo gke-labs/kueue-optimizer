@@ -457,6 +457,7 @@ func TestSanitizationListsAreLowercase(t *testing.T) {
 		{"annotationKeysHoldingPodSetNames", annotationKeysHoldingPodSetNames},
 		{"fixedPodSetNames", fixedPodSetNames},
 		{"kueueAdmissionInjectedTemplateKeys", kueueAdmissionInjectedTemplateKeys},
+		{"nonHashedKinds", nonHashedKinds},
 	} {
 		for k := range m.keys {
 			if k != strings.ToLower(k) {
@@ -6129,13 +6130,13 @@ func TestSensitiveDataHardeningL1ToL8(t *testing.T) {
 
 	// L3: Denied annotations (created-by, seccomp/apparmor prefixes) + hashed kueue.x-k8s.io/podset-group-name.
 	filteredAnn := FilterAnnotations(map[string]string{
-		"kubernetes.io/created-by":                                `{"kind":"CronJob","name":"canary-cron"}`,
-		"seccomp.security.alpha.kubernetes.io/pod":                "localhost/canary-seccomp",
-		"container.seccomp.security.alpha.kubernetes.io/my-ctr":   "localhost/canary-ctr-seccomp",
-		"container.apparmor.security.beta.kubernetes.io/my-ctr":   "localhost/canary-apparmor",
-		KueuePodSetGroupNameAnnot:                                 "canary-ps-group",
-		"jobset.sigs.k8s.io/replicatedjob-name":                   "canary-rj-trainer",
-		"kueue-optimizer.gke.io/pod-execution-time-seconds":       "10",
+		"kubernetes.io/created-by":                              `{"kind":"CronJob","name":"canary-cron"}`,
+		"seccomp.security.alpha.kubernetes.io/pod":              "localhost/canary-seccomp",
+		"container.seccomp.security.alpha.kubernetes.io/my-ctr": "localhost/canary-ctr-seccomp",
+		"container.apparmor.security.beta.kubernetes.io/my-ctr": "localhost/canary-apparmor",
+		KueuePodSetGroupNameAnnot:                               "canary-ps-group",
+		"jobset.sigs.k8s.io/replicatedjob-name":                 "canary-rj-trainer",
+		"kueue-optimizer.gke.io/pod-execution-time-seconds":     "10",
 	}, hasher)
 	for _, k := range []string{
 		"kubernetes.io/created-by",
@@ -7830,12 +7831,12 @@ func TestPR28SanitizationHardeningC1AndC54(t *testing.T) {
 			Name:      "lws-secret",
 			Namespace: "ai-lab",
 			Annotations: map[string]string{
-				KueueJobUIDLabel:                                    "raw-job-uid-1234",
-				"leaderworkerset.sigs.k8s.io/group-key":             "raw-group-key-1234",
-				"leaderworkerset.sigs.k8s.io/subgroup-key":          "raw-subgroup-key-1234",
-				"leaderworkerset.sigs.k8s.io/group-restart-counts":  `{"lws-secret-0":2}`,
+				KueueJobUIDLabel:                                     "raw-job-uid-1234",
+				"leaderworkerset.sigs.k8s.io/group-key":              "raw-group-key-1234",
+				"leaderworkerset.sigs.k8s.io/subgroup-key":           "raw-subgroup-key-1234",
+				"leaderworkerset.sigs.k8s.io/group-restart-counts":   `{"lws-secret-0":2}`,
 				"leaderworkerset.sigs.k8s.io/group-recreate-pending": "true",
-				"kueue-optimizer.gke.io/long-running-pod":           "true",
+				"kueue-optimizer.gke.io/long-running-pod":            "true",
 			},
 		},
 		Spec: leaderworkersetv1.LeaderWorkerSetSpec{
@@ -7900,7 +7901,7 @@ func TestPR28SanitizationHardeningC1AndC54(t *testing.T) {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Annotations: map[string]string{
-						"kueue-optimizer.gke.io/long-running-pod": "true",
+						"kueue-optimizer.gke.io/long-running-pod":   "true",
 						"kueue-optimizer.gke.io/t0-completion-hold": "true",
 					},
 				},
@@ -7921,12 +7922,12 @@ func TestPR28SanitizationHardeningC1AndC54(t *testing.T) {
 			Name:      "t0-js",
 			Namespace: "ai-lab",
 			Annotations: map[string]string{
-				"kueue-optimizer.gke.io/t0-completion-hold":          "true",
-				"kueue-optimizer.gke.io/t0-bootstrap-hold":           "true",
-				"kueue-optimizer.gke.io/long-running-pod":            "true",
-				"kueue-optimizer.gke.io/original-name":               "secret-orig-name",
-				"kueue-optimizer.gke.io/original-namespace":          "secret-orig-ns",
-				"kueue-optimizer.gke.io/pod-execution-time-seconds":  "42",
+				"kueue-optimizer.gke.io/t0-completion-hold":         "true",
+				"kueue-optimizer.gke.io/t0-bootstrap-hold":          "true",
+				"kueue-optimizer.gke.io/long-running-pod":           "true",
+				"kueue-optimizer.gke.io/original-name":              "secret-orig-name",
+				"kueue-optimizer.gke.io/original-namespace":         "secret-orig-ns",
+				"kueue-optimizer.gke.io/pod-execution-time-seconds": "42",
 			},
 		},
 		Spec: jobsetv1alpha2.JobSetSpec{
@@ -8101,7 +8102,7 @@ managedJobsNamespaceSelector:
 					KueuePrebuiltWorkloadLabel: "jobset-mk-t0-js-12345",
 				},
 				Annotations: map[string]string{
-					KueueMultiKueueOriginUIDAnnotation:             "mgr-js-uid-9999",
+					KueueMultiKueueOriginUIDAnnotation:                   "mgr-js-uid-9999",
 					"kueue-optimizer.gke.io/true-execution-time-seconds": "120",
 					"kueue-optimizer.gke.io/missing-duration-multiplier": "2.5",
 				},
@@ -10277,6 +10278,94 @@ func TestStaleTerminalPodSnapshotDoesNotDeleteNewerSameNamePod(t *testing.T) {
 	}
 }
 
+func TestPR28R2DelayedPodOldUIDGuards(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// Scenario A: podV1 -> Succeeded -> recreated podV2 -> delayed watch.Deleted(podV1) must NOT wipe podV2.
+	s := newTestScraper(t, Config{}, nil, nil, nil)
+	mkPod := func(uid k8stypes.UID, phase corev1.PodPhase, node string, gated bool) *corev1.Pod {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "web-0",
+				Namespace:         "ai-lab",
+				UID:               uid,
+				CreationTimestamp: metav1.NewTime(t0),
+				Labels:            map[string]string{KueueQueueLabel: "lq-a"},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   node,
+				Containers: []corev1.Container{{Name: "c", Image: "img:1"}},
+			},
+			Status: corev1.PodStatus{Phase: phase},
+		}
+		if gated {
+			p.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}}
+		}
+		return p
+	}
+	s.handlePodWatchEventAt(watch.Added, mkPod("uid-v1", corev1.PodRunning, "node-0", false), t0, false)
+	s.handlePodWatchEventAt(watch.Modified, mkPod("uid-v1", corev1.PodSucceeded, "node-0", false), t0.Add(2*time.Second), false)
+	s.handlePodWatchEventAt(watch.Added, mkPod("uid-v2", corev1.PodRunning, "node-1", false), t0.Add(5*time.Second), false)
+	// Delayed watch.Deleted for old uid-v1 arrives AFTER uid-v2 is active.
+	s.handlePodWatchEventAt(watch.Deleted, mkPod("uid-v1", corev1.PodSucceeded, "node-0", false), t0.Add(6*time.Second), false)
+	// Delayed terminal watch.Modified for old uid-v1 also must be ignored.
+	s.handlePodWatchEventAt(watch.Modified, mkPod("uid-v1", corev1.PodFailed, "node-0", false), t0.Add(7*time.Second), false)
+	// Subsequent harmless watch.Modified for uid-v2 must NOT emit a duplicate EventNew.
+	s.handlePodWatchEventAt(watch.Modified, mkPod("uid-v2", corev1.PodRunning, "node-1", false), t0.Add(8*time.Second), false)
+
+	s.mu.Lock()
+	st, ok := s.podStates["ai-lab/web-0"]
+	wfSt, wfOK := s.workflowStates["Pod/ai-lab/web-0"]
+	s.mu.Unlock()
+	if !ok || st.uid != "uid-v2" {
+		t.Fatalf("expected active podStates to retain uid-v2 after delayed uid-v1 events, got ok=%v st=%+v", ok, st)
+	}
+	if !wfOK || wfSt.rawUID != "uid-v2" {
+		t.Fatalf("expected active workflowStates to retain uid-v2 after delayed uid-v1 delete, got ok=%v st=%+v", wfOK, wfSt)
+	}
+	infraEvs := readJSONLines[InfraEvent](t, mustReadFile(t, s.cfg.InfraFile))
+	var newCount, delCount int
+	for _, ev := range infraEvs {
+		switch ev.EventType {
+		case EventNew:
+			newCount++
+		case EventDeleted:
+			delCount++
+		}
+	}
+	if newCount != 2 || delCount != 1 {
+		t.Errorf("expected exactly 2 New (v1, v2) and 1 Deleted (v1), got new=%d del=%d (%+v)", newCount, delCount, infraEvs)
+	}
+
+	// Scenario B: force-deleted uid-A replaced directly by uid-B (never hit Succeeded) -> uid-B
+	// replacement cleanly closes uid-A (1 Deleted using uid-A's firstNoticeTime), and delayed
+	// watch.Deleted(uid-A) must NOT emit a second Deleted or wipe uid-B.
+	s2 := newTestScraper(t, Config{}, nil, nil, nil)
+	s2.handlePodWatchEventAt(watch.Added, mkPod("uid-A", corev1.PodRunning, "node-0", false), t0, false)
+	s2.handlePodWatchEventAt(watch.Added, mkPod("uid-B", corev1.PodRunning, "node-1", false), t0.Add(3*time.Second), false)
+	s2.handlePodWatchEventAt(watch.Deleted, mkPod("uid-A", corev1.PodRunning, "node-0", false), t0.Add(4*time.Second), false)
+	s2.mu.Lock()
+	st2, ok2 := s2.podStates["ai-lab/web-0"]
+	s2.mu.Unlock()
+	if !ok2 || st2.deleted || st2.uid != "uid-B" {
+		t.Fatalf("expected active podStates to retain uid-B after delayed uid-A delete, got ok=%v st=%+v", ok2, st2)
+	}
+	infraEvs2 := readJSONLines[InfraEvent](t, mustReadFile(t, s2.cfg.InfraFile))
+	var delCount2 int
+	for _, ev := range infraEvs2 {
+		if ev.EventType == EventDeleted {
+			delCount2++
+			pl := ev.Payload.(map[string]any)
+			if pl["placement"] != "node-0" {
+				t.Errorf("expected single EventDeleted to belong to old uid-A (node-0), got %+v", pl)
+			}
+		}
+	}
+	if delCount2 != 1 {
+		t.Errorf("expected exactly 1 EventDeleted (for replaced uid-A, none for delayed watch.Deleted), got %d (%+v)", delCount2, infraEvs2)
+	}
+}
+
 func TestStalePodWatchDeletedDoesNotClobberNewerSameNamePod(t *testing.T) {
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 	s := newTestScraper(t, Config{}, nil, nil, nil)
@@ -10352,11 +10441,11 @@ func TestReconcileInfraKindAtPreservesPrevRVOnZeroListRVTombstone(t *testing.T) 
 func TestUnrecordedLatchedPreemptionDoesNotMaskLaterFinishedEvent(t *testing.T) {
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 	cases := []struct {
-		name               string
-		finishedReason     string
-		wantInterruption   string
-		finishedAtOffset   time.Duration
-		preemptedAtOffset  time.Duration
+		name              string
+		finishedReason    string
+		wantInterruption  string
+		finishedAtOffset  time.Duration
+		preemptedAtOffset time.Duration
 	}{
 		{
 			name:              "WorkloadSliceReplaced overrides unrecorded earlier Preempted",
@@ -10703,12 +10792,12 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		ObjectMeta: metav1.ObjectMeta{
 			Name: rawNSAlpha,
 			Labels: map[string]string{
-				"kubernetes.io/metadata.name":       rawNSAlpha,
-				"name":                              rawNSAlpha,
-				"app.kubernetes.io/name":            rawNSAlpha,
+				"kubernetes.io/metadata.name":           rawNSAlpha,
+				"name":                                  rawNSAlpha,
+				"app.kubernetes.io/name":                rawNSAlpha,
 				"kustomize.toolkit.fluxcd.io/namespace": rawNSAlpha,
-				"team":                              rawSensitiveTeam,
-				"cloud.google.com/gke-cluster-name": "internal-prod-cluster",
+				"team":                                  rawSensitiveTeam,
+				"cloud.google.com/gke-cluster-name":     "internal-prod-cluster",
 			},
 		},
 	}
@@ -10785,11 +10874,11 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 			CohortName: kueuev1beta2.CohortReference(rawCohort),
 			NamespaceSelector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{
-					"kubernetes.io/metadata.name":         rawNSAlpha,
-					"name":                                rawNSAlpha,
-					"app.kubernetes.io/name":              rawNSAlpha,
+					"kubernetes.io/metadata.name":           rawNSAlpha,
+					"name":                                  rawNSAlpha,
+					"app.kubernetes.io/name":                rawNSAlpha,
 					"kustomize.toolkit.fluxcd.io/namespace": rawNSAlpha,
-					"team":                                rawSensitiveTeam,
+					"team":                                  rawSensitiveTeam,
 				},
 				MatchExpressions: []metav1.LabelSelectorRequirement{
 					{
@@ -11790,14 +11879,14 @@ func TestSanitizeLabelsSelectorsAnnotationsAcrossModes(t *testing.T) {
 	for _, tc := range modes {
 		t.Run(tc.name, func(t *testing.T) {
 			inLabels := map[string]string{
-				"kueue.x-k8s.io/queue-name":              rawLQ,
-				"kueue.x-k8s.io/local-queue-name":        rawLQ,
-				"kueue.x-k8s.io/cluster-queue-name":      rawCQ,
-				"kubernetes.io/metadata.name":            rawNS,
-				"kustomize.toolkit.fluxcd.io/namespace":  rawNS,
-				"ray.io/originated-from-cr-name":         rawRayJob,
-				"dedicated":                              rawTenantV,
-				"topology.kubernetes.io/zone":            rawCQ, // protectedValueMatchingDisabledKey keeps hardware/zone plain
+				"kueue.x-k8s.io/queue-name":             rawLQ,
+				"kueue.x-k8s.io/local-queue-name":       rawLQ,
+				"kueue.x-k8s.io/cluster-queue-name":     rawCQ,
+				"kubernetes.io/metadata.name":           rawNS,
+				"kustomize.toolkit.fluxcd.io/namespace": rawNS,
+				"ray.io/originated-from-cr-name":        rawRayJob,
+				"dedicated":                             rawTenantV,
+				"topology.kubernetes.io/zone":           rawCQ, // protectedValueMatchingDisabledKey keeps hardware/zone plain
 			}
 			gotLabels := SanitizeLabels(inLabels, tc.hasher)
 			if gotLabels["kueue.x-k8s.io/queue-name"] != wantVal(tc.hasher, rawLQ, tc.expectQueueHashed) {
@@ -12049,5 +12138,858 @@ func TestDictionaryWriterPermissionsNewlineRejectionAndIncrementalAppend(t *test
 	}
 	if targetData, _ := os.ReadFile(realTarget); string(targetData) != "untouched\n" {
 		t.Errorf("symlink target was modified: %q", string(targetData))
+	}
+}
+
+func TestPR28R2DeletedInfraTombstoneAndScrapeOnceSkipping(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. Watch-deleted MultiKueueCluster must NOT be resurrected by a stale concurrent List(),
+	//    and genuine recreation with a newer RV MUST emit EventNew.
+	s := newTestScraper(t, Config{}, nil, nil, nil)
+	mkPayload := func(name, rv string) map[string]any {
+		return SanitizeMultiKueueCluster(&kueuev1beta2.MultiKueueCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, ResourceVersion: rv},
+		}, NoopHasher{})
+	}
+	pl100 := mkPayload("worker-02", "100")
+	s.handleInfraObjectWatchEventAt(watch.Added, "MultiKueueCluster", "worker-02", "worker-02", "", pl100, t0)
+	s.handleInfraObjectWatchEventAt(watch.Deleted, "MultiKueueCluster", "worker-02", "worker-02", "", mkPayload("worker-02", "101"), t0.Add(50*time.Millisecond))
+
+	// Stale ScrapeOnce List started at t0 (before deletion) returns worker-02 at RV=100.
+	s.reconcileInfraKindAt("MultiKueueCluster", t0, t0, 100, map[string]cachedObject{
+		"worker-02": {name: "worker-02", digest: canonicalDigest(pl100), resourceVersion: "100", observedAt: t0, payload: pl100},
+	})
+	// Late duplicate watch.Deleted at RV=101 must also be suppressed.
+	s.handleInfraObjectWatchEventAt(watch.Deleted, "MultiKueueCluster", "worker-02", "worker-02", "", mkPayload("worker-02", "101"), t0.Add(60*time.Millisecond))
+
+	// Genuine recreation at RV=105 MUST succeed.
+	pl105 := mkPayload("worker-02", "105")
+	s.reconcileInfraKindAt("MultiKueueCluster", t0.Add(2*time.Second), t0.Add(2*time.Second), 105, map[string]cachedObject{
+		"worker-02": {name: "worker-02", digest: canonicalDigest(pl105), resourceVersion: "105", observedAt: t0.Add(2 * time.Second), payload: pl105},
+	})
+
+	evs := readJSONLines[InfraEvent](t, mustReadFile(t, s.cfg.InfraFile))
+	if len(evs) != 3 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted || evs[2].EventType != EventNew {
+		t.Fatalf("expected [New, Deleted, New] without resurrection or duplicate Deleted, got %+v", evs)
+	}
+
+	// 2. ScrapeOnce-deleted Node (listRV=201) followed by late watch.Deleted(RV=201) must emit only ONE EventDeleted.
+	sNode := newTestScraper(t, Config{}, nil, nil, nil)
+	n200 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", ResourceVersion: "200"}}
+	sNode.handleNodeWatchEventAt(watch.Added, n200, t0)
+	sNode.reconcileInfraKindAt("Node", t0.Add(time.Second), t0.Add(time.Second), 201, map[string]cachedObject{})
+	n201 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", ResourceVersion: "201"}}
+	sNode.handleNodeWatchEventAt(watch.Deleted, n201, t0.Add(1100*time.Millisecond))
+	nodeEvs := readJSONLines[InfraEvent](t, mustReadFile(t, sNode.cfg.InfraFile))
+	if len(nodeEvs) != 2 || nodeEvs[0].EventType != EventNew || nodeEvs[1].EventType != EventDeleted {
+		t.Fatalf("expected [New, Deleted] without duplicate watch.Deleted, got %+v", nodeEvs)
+	}
+
+	// 3. ScrapeOnce skips active healthy watched kinds AND respects watchUnavailableBackoff on 403/404.
+	kubeClient := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n-0"}})
+	kueueClient := kueuefake.NewSimpleClientset(&kueuev1beta2.ClusterQueue{ObjectMeta: metav1.ObjectMeta{Name: "cq-0"}})
+	var cohortLists int
+	kueueClient.PrependReactor("list", "cohorts", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		cohortLists++
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "cohorts"}, "")
+	})
+	sSkip := newTestScraper(t, Config{DisableKueueConfig: true}, kubeClient, kueueClient, nil)
+	sSkip.setWatchActive("Node", true)
+	sSkip.setWatchActive("ClusterQueue", true)
+	sSkip.setWatchActive("Pod", true)
+	sSkip.ScrapeOnce(context.Background())
+	sSkip.ScrapeOnce(context.Background())
+
+	for _, a := range kubeClient.Actions() {
+		if a.GetVerb() == "list" && (a.GetResource().Resource == "nodes" || a.GetResource().Resource == "pods") {
+			t.Errorf("expected ScrapeOnce to skip actively watched %s, saw action %+v", a.GetResource().Resource, a)
+		}
+	}
+	for _, a := range kueueClient.Actions() {
+		if a.GetVerb() == "list" && a.GetResource().Resource == "clusterqueues" {
+			t.Errorf("expected ScrapeOnce to skip actively watched clusterqueues, saw action %+v", a)
+		}
+	}
+	if cohortLists != 1 {
+		t.Errorf("expected 404 Cohort list to be backed off after 1st ScrapeOnce, got %d list calls", cohortLists)
+	}
+}
+
+func TestPR28R2PhaseAPodGroupAndManagementOriginUID(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. Phase A PodGroup indexing: duration hints + prebuiltWorkloadToOwner indexed under PodGroup,
+	//    and deleting one member Pod preserves PodGroup prebuiltWorkloadToOwner for remaining siblings.
+	pgPod0 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pg-member-0",
+			Namespace:         "ai-lab",
+			UID:               "pg-pod-uid-0",
+			CreationTimestamp: metav1.NewTime(t0.Add(-10 * time.Second)),
+			Labels: map[string]string{
+				KueueQueueLabel:            "lq-a",
+				KueuePodGroupNameLabel:     "pg-alpha",
+				KueuePrebuiltWorkloadLabel: "wl-pg-alpha",
+			},
+			Annotations: map[string]string{
+				"kueue-optimizer.gke.io/true-execution-time-seconds": "90",
+				"kueue-optimizer.gke.io/missing-duration-multiplier": "1.5",
+			},
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-0", Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	pgPod1 := pgPod0.DeepCopy()
+	pgPod1.Name = "pg-member-1"
+	pgPod1.UID = "pg-pod-uid-1"
+
+	pgWl := &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "wl-pg-alpha",
+			Namespace:         "ai-lab",
+			UID:               "wl-pg-uid-1",
+			CreationTimestamp: metav1.NewTime(t0.Add(-10 * time.Second)),
+			Labels:            map[string]string{KueueMultiKueueOriginLabel: "multikueue"},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
+		Status: kueuev1beta2.WorkloadStatus{
+			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
+			Conditions: []metav1.Condition{
+				{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(-8 * time.Second))},
+				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(-8 * time.Second))},
+			},
+		},
+	}
+
+	// 2. Management LWS and standalone Pod (managedBy == "") admitted to worker-01 must emit
+	//    non-empty multiKueueOriginUID on execution-time.json Admitted events.
+	mgrPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "mgr-standalone-pod",
+			Namespace:         "ai-lab",
+			UID:               "mgr-pod-uid-777",
+			CreationTimestamp: metav1.NewTime(t0.Add(-10 * time.Second)),
+			Labels:            map[string]string{KueueQueueLabel: "lq-a"},
+		},
+		Spec: corev1.PodSpec{
+			SchedulingGates: []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}},
+			Containers:      []corev1.Container{{Name: "c", Image: "img"}},
+		},
+	}
+	mgrPodWl := &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pod-mgr-standalone-pod-abcde",
+			Namespace:         "ai-lab",
+			UID:               "wl-mgr-pod-uid",
+			CreationTimestamp: metav1.NewTime(t0.Add(-9 * time.Second)),
+			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "mgr-standalone-pod", UID: "mgr-pod-uid-777", Controller: ptr.To(true)}},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
+		Status: kueuev1beta2.WorkloadStatus{
+			ClusterName: ptr.To("worker-01"),
+			Admission:   &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
+			Conditions: []metav1.Condition{
+				{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(-7 * time.Second))},
+				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(-7 * time.Second))},
+			},
+		},
+	}
+
+	mgrLWS := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": leaderworkersetv1.GroupVersion.String(),
+			"kind":       "LeaderWorkerSet",
+			"metadata": map[string]any{
+				"name":              "mgr-lws",
+				"namespace":         "ai-lab",
+				"uid":               "mgr-lws-uid-888",
+				"creationTimestamp": t0.Add(-10 * time.Second).Format(time.RFC3339),
+				"labels":            map[string]any{KueueQueueLabel: "lq-a"},
+			},
+			"spec": map[string]any{
+				"replicas": int64(1),
+				"leaderWorkerTemplate": map[string]any{
+					"size": int64(2),
+					"workerTemplate": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{map[string]any{"name": "c", "image": "img"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	mgrLWSWl := &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "lws-mgr-lws-0-abcde",
+			Namespace:         "ai-lab",
+			UID:               "wl-mgr-lws-uid",
+			CreationTimestamp: metav1.NewTime(t0.Add(-9 * time.Second)),
+			OwnerReferences:   []metav1.OwnerReference{{APIVersion: leaderworkersetv1.GroupVersion.String(), Kind: "LeaderWorkerSet", Name: "mgr-lws", Controller: ptr.To(true)}},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
+		Status: kueuev1beta2.WorkloadStatus{
+			ClusterName: ptr.To("worker-01"),
+			Admission:   &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
+			Conditions: []metav1.Condition{
+				{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(-6 * time.Second))},
+				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(-6 * time.Second))},
+			},
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		lwsGVR:        "LeaderWorkerSetList",
+		rayJobGVR:     "RayJobList",
+		rayClusterGVR: "RayClusterList",
+	}, mgrLWS)
+	kubeClient := kubefake.NewSimpleClientset(pgPod0, pgPod1, mgrPod)
+	kueueClient := kueuefake.NewSimpleClientset(pgWl, mgrPodWl, mgrLWSWl)
+
+	readyPath := filepath.Join(t.TempDir(), "ready.json")
+	s := newTestScraper(t, Config{
+		DisableKueueConfig: true,
+		ReadyFile:          readyPath,
+	}, kubeClient, kueueClient, dynClient)
+
+	snap := s.collectInitialStartupPhaseA(context.Background())
+	s.emitInitialWorkloads(snap.workloads, t0)
+	for i := range snap.pods {
+		s.handleStandalonePodWorkflowEventAt(watch.Added, &snap.pods[i], t0, true)
+	}
+
+	// Verify execution-time.json Admitted events have PodGroup duration hints + management LWS/Pod multiKueueOriginUID.
+	execEvs := readJSONLines[ExecutionTimeEvent](t, mustReadFile(t, s.cfg.ExecutionTimeFile))
+	byWl := make(map[string]ExecutionTimePayload)
+	for _, ev := range execEvs {
+		if ev.EventType == ExecutionEventAdmitted {
+			byWl[ev.Payload.WorkloadName] = ev.Payload
+		}
+	}
+	if pl, ok := byWl["wl-pg-alpha"]; !ok {
+		t.Fatalf("missing Admitted event for wl-pg-alpha: %+v", execEvs)
+	} else {
+		if pl.OwnerKind != "PodGroup" || pl.OwnerName != "pg-alpha" {
+			t.Errorf("expected PodGroup/pg-alpha owner, got %s/%s", pl.OwnerKind, pl.OwnerName)
+		}
+		if pl.TrueDurationSeconds == nil || *pl.TrueDurationSeconds != 90 || pl.MissingDurationMultiplier == nil || *pl.MissingDurationMultiplier != 1.5 {
+			t.Errorf("expected PodGroup duration hints (90, 1.5) from Phase A, got %+v", pl)
+		}
+	}
+	if pl, ok := byWl["pod-mgr-standalone-pod-abcde"]; !ok || pl.MultiKueueOriginUID != "mgr-pod-uid-777" {
+		t.Errorf("expected management standalone Pod Admitted multiKueueOriginUID=mgr-pod-uid-777, got %+v", pl)
+	}
+	if pl, ok := byWl["lws-mgr-lws-0-abcde"]; !ok || pl.MultiKueueOriginUID != "mgr-lws-uid-888" {
+		t.Errorf("expected management LWS Admitted multiKueueOriginUID=mgr-lws-uid-888, got %+v", pl)
+	}
+
+	// Deleting ONE PodGroup member Pod must NOT wipe prebuiltWorkloadToOwner for the remaining sibling.
+	s.handleStandalonePodWorkflowEventAt(watch.Deleted, pgPod0, t0.Add(time.Second), false)
+	s.mu.Lock()
+	ow, stillMapped := s.prebuiltWorkloadToOwner["ai-lab/wl-pg-alpha"]
+	s.mu.Unlock()
+	if !stillMapped || ow.kind != "PodGroup" || ow.name != "pg-alpha" {
+		t.Errorf("expected prebuiltWorkloadToOwner to survive single PodGroup member delete, got ok=%v ow=%+v", stillMapped, ow)
+	}
+	// Deleting the LAST member Pod cleans up prebuiltWorkloadToOwner.
+	s.handleStandalonePodWorkflowEventAt(watch.Deleted, pgPod1, t0.Add(2*time.Second), false)
+	s.mu.Lock()
+	_, stillMappedAfterAll := s.prebuiltWorkloadToOwner["ai-lab/wl-pg-alpha"]
+	s.mu.Unlock()
+	if stillMappedAfterAll {
+		t.Errorf("expected prebuiltWorkloadToOwner to be cleaned after last PodGroup member delete")
+	}
+
+	// 3. Ready marker file must use 0600 permissions.
+	if err := writeReadyMarkerFile(readyPath, t0, "management"); err != nil {
+		t.Fatalf("writeReadyMarkerFile: %v", err)
+	}
+	info, err := os.Stat(readyPath)
+	if err != nil {
+		t.Fatalf("os.Stat(readyPath): %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("expected ready marker permissions 0600, got %04o", perm)
+	}
+
+	// 4. 0-pod cluster Phase A initializes non-nil empty snap.pods so scrapeInitialInfraAt does not re-list Pods.
+	emptyKube := kubefake.NewSimpleClientset()
+	sEmpty := newTestScraper(t, Config{DisableKueueConfig: true}, emptyKube, nil, nil)
+	snapEmpty := sEmpty.collectInitialStartupPhaseA(context.Background())
+	if snapEmpty.pods == nil {
+		t.Fatalf("expected non-nil empty snap.pods on 0-pod cluster")
+	}
+	sEmpty.scrapeInitialInfraAt(context.Background(), t0, snapEmpty)
+	var podLists int
+	for _, a := range emptyKube.Actions() {
+		if a.GetVerb() == "list" && a.GetResource().Resource == "pods" {
+			podLists++
+		}
+	}
+	if podLists != 1 {
+		t.Errorf("expected exactly 1 Pods.List() on 0-pod startup (no redundant re-list), got %d", podLists)
+	}
+}
+
+func TestPR28R2MultiKueueEvictionClearingGracefulAndUIDMismatch(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. Management standalone Pod graceful eviction (Evicted=True with ClusterName still set,
+	//    followed by Evicted=False, Admitted=False, ClusterName=nil, Nominated=nil):
+	//    clears assignedClusterName & nominatedClusterNames AND emits synthetic workflows.json Update.
+	s := newTestScraper(t, Config{}, nil, nil, nil)
+	mgrPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "mk-pod",
+			Namespace:         "ai-lab",
+			UID:               "mk-pod-uid-1",
+			CreationTimestamp: metav1.NewTime(t0),
+			Labels:            map[string]string{KueueQueueLabel: "lq-a"},
+		},
+		Spec: corev1.PodSpec{
+			SchedulingGates: []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}},
+			Containers:      []corev1.Container{{Name: "c", Image: "img"}},
+		},
+	}
+	s.handlePodWatchEventAt(watch.Added, mgrPod, t0, false)
+
+	wl := &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pod-mk-pod-12345",
+			Namespace:         "ai-lab",
+			UID:               "wl-mk-pod-uid-1",
+			CreationTimestamp: metav1.NewTime(t0),
+			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "mk-pod", UID: "mk-pod-uid-1", Controller: ptr.To(true)}},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
+		Status: kueuev1beta2.WorkloadStatus{
+			ClusterName:           ptr.To("worker-01"),
+			NominatedClusterNames: []string{"worker-01"},
+			Admission:             &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
+			Conditions: []metav1.Condition{
+				{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
+				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
+			},
+		},
+	}
+	s.handleWorkloadWatchEventAt(watch.Added, wl, t0.Add(time.Second))
+
+	// Step 2 (graceful eviction start): Evicted=True while ClusterName is still "worker-01".
+	wlEvicting := wl.DeepCopy()
+	wlEvicting.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(5 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlEvicting, t0.Add(5*time.Second))
+
+	// Step 3 (graceful eviction complete): ClusterName=nil, Nominated=nil, Evicted=False, Admitted=False.
+	wlCleared := wl.DeepCopy()
+	wlCleared.Status.ClusterName = nil
+	wlCleared.Status.NominatedClusterNames = nil
+	wlCleared.Status.Admission = nil
+	wlCleared.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionFalse, Reason: "Pending", LastTransitionTime: metav1.NewTime(t0.Add(6 * time.Second))},
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "NoReservation", LastTransitionTime: metav1.NewTime(t0.Add(6 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionFalse, Reason: "Pending", LastTransitionTime: metav1.NewTime(t0.Add(6 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlCleared, t0.Add(6*time.Second))
+
+	s.mu.Lock()
+	mkOwner := s.ownerMultiKueue["Pod/ai-lab/mk-pod"]
+	wlState := s.workloadStates["ai-lab/pod-mk-pod-12345"]
+	s.mu.Unlock()
+	if wlState.assignedClusterName != "" || mkOwner.assignedClusterName != "" || !mkOwner.assignedClusterCleared || len(mkOwner.nominatedClusterNames) != 0 {
+		t.Errorf("expected graceful eviction to clear assignedClusterName & nominatedClusterNames, got wlSt=%+v mkOwner=%+v", wlState, mkOwner)
+	}
+
+	wfEvs := readJSONLines[WorkflowEvent](t, mustReadFile(t, s.cfg.WorkflowsFile))
+	lastWf := wfEvs[len(wfEvs)-1]
+	if lastWf.EventType != EventUpdate || lastWf.WorkloadState != WorkloadStateNotAdmitted || lastWf.Payload.AssignedClusterName != "" || len(lastWf.Payload.NominatedClusterNames) != 0 {
+		t.Errorf("expected synthetic Update for evicted management standalone Pod clearing cluster & nominations, got %+v", lastWf)
+	}
+
+	// 2. PodGroup eviction: subsequent member Pod watch.Modified must NOT resurrect stale AssignedClusterName.
+	sPG := newTestScraper(t, Config{}, nil, nil, nil)
+	pgPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pg-w-0",
+			Namespace:         "ai-lab",
+			UID:               "pg-w-uid-0",
+			CreationTimestamp: metav1.NewTime(t0),
+			Labels: map[string]string{
+				KueueQueueLabel:        "lq-a",
+				KueuePodGroupNameLabel: "pg-evict",
+			},
+		},
+		Spec: corev1.PodSpec{
+			SchedulingGates: []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}},
+			Containers:      []corev1.Container{{Name: "c", Image: "img"}},
+		},
+	}
+	sPG.handlePodWatchEventAt(watch.Added, pgPod, t0, false)
+	pgWl := &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pg-evict",
+			Namespace:         "ai-lab",
+			UID:               "pg-evict-wl-uid",
+			CreationTimestamp: metav1.NewTime(t0),
+			Annotations:       map[string]string{KueueIsGroupWorkloadAnnotation: "true"},
+			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "pg-w-0", UID: "pg-w-uid-0"}},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
+		Status: kueuev1beta2.WorkloadStatus{
+			ClusterName:           ptr.To("worker-01"),
+			NominatedClusterNames: []string{"worker-01"},
+			Admission:             &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
+			Conditions: []metav1.Condition{
+				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
+			},
+		},
+	}
+	sPG.handleWorkloadWatchEventAt(watch.Added, pgWl, t0.Add(time.Second))
+	pgWlEvicted := pgWl.DeepCopy()
+	pgWlEvicted.Status.ClusterName = nil
+	pgWlEvicted.Status.NominatedClusterNames = nil
+	pgWlEvicted.Status.Admission = nil
+	pgWlEvicted.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "NoReservation", LastTransitionTime: metav1.NewTime(t0.Add(5 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(5 * time.Second))},
+	}
+	sPG.handleWorkloadWatchEventAt(watch.Modified, pgWlEvicted, t0.Add(5*time.Second))
+	// Trigger a Pod Modified event (e.g., annotation touch) after eviction.
+	pgPodMod := pgPod.DeepCopy()
+	pgPodMod.Annotations = map[string]string{"k8s.io/touch": "1"}
+	sPG.handlePodWatchEventAt(watch.Modified, pgPodMod, t0.Add(6*time.Second), false)
+	pgWfEvs := readJSONLines[WorkflowEvent](t, mustReadFile(t, sPG.cfg.WorkflowsFile))
+	lastPGWf := pgWfEvs[len(pgWfEvs)-1]
+	if lastPGWf.Payload.AssignedClusterName != "" || len(lastPGWf.Payload.NominatedClusterNames) != 0 {
+		t.Errorf("expected PodGroup member Pod update after eviction to keep AssignedClusterName & NominatedClusterNames empty, got %+v", lastPGWf.Payload)
+	}
+
+	// 3. Workload UID mismatch must NOT inherit existing.rawOwnerKind/rawOwnerName before reset.
+	sUID := newTestScraper(t, Config{}, nil, nil, nil)
+	wlOld := &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "wl-reused",
+			Namespace:         "ai-lab",
+			UID:               "wl-uid-1",
+			CreationTimestamp: metav1.NewTime(t0),
+			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "old-job", Controller: ptr.To(true)}},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
+		Status: kueuev1beta2.WorkloadStatus{
+			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
+			Conditions: []metav1.Condition{
+				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
+			},
+		},
+	}
+	sUID.handleWorkloadWatchEventAt(watch.Added, wlOld, t0.Add(time.Second))
+	wlNewNoOwner := &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "wl-reused",
+			Namespace:         "ai-lab",
+			UID:               "wl-uid-2",
+			CreationTimestamp: metav1.NewTime(t0.Add(5 * time.Second)),
+			Labels:            map[string]string{KueueMultiKueueOriginLabel: "multikueue"},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
+		Status: kueuev1beta2.WorkloadStatus{
+			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
+			Conditions: []metav1.Condition{
+				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(6 * time.Second))},
+			},
+		},
+	}
+	sUID.handleWorkloadWatchEventAt(watch.Added, wlNewNoOwner, t0.Add(6*time.Second))
+	uidEvs := readJSONLines[ExecutionTimeEvent](t, mustReadFile(t, sUID.cfg.ExecutionTimeFile))
+	if len(uidEvs) != 2 {
+		t.Fatalf("expected 2 Admitted events across UID reuse, got %d (%+v)", len(uidEvs), uidEvs)
+	}
+	if uidEvs[1].Payload.OwnerKind != "" || uidEvs[1].Payload.OwnerName != "" {
+		t.Errorf("expected new Workload UID without OwnerReferences NOT to inherit old-job, got %s/%s", uidEvs[1].Payload.OwnerKind, uidEvs[1].Payload.OwnerName)
+	}
+}
+
+func TestPR28R2SanitizationHardeningAndNodeEfficiency(t *testing.T) {
+	hasher := NewSensitiveDataHasher(nil, []byte("0123456789abcdef0123456789abcdef"))
+	noop := NewNoopHasher()
+
+	// 1. SanitizeAdmissionCheck preserves plain MultiKueueConfig name even with lowercase/mixed-case Kind.
+	ac := &kueuev1beta2.AdmissionCheck{
+		ObjectMeta: metav1.ObjectMeta{Name: "mk-ac"},
+		Spec: kueuev1beta2.AdmissionCheckSpec{
+			ControllerName: KueueMultiKueueControllerName,
+			Parameters: &kueuev1beta2.AdmissionCheckParametersReference{
+				APIGroup: "kueue.x-k8s.io",
+				Kind:     "multikueueconfig",
+				Name:     "mk-cfg-plain",
+			},
+		},
+	}
+	acMap := SanitizeAdmissionCheck(ac, hasher)
+	specMap := acMap["spec"].(map[string]any)
+	paramsMap := specMap["parameters"].(map[string]any)
+	if paramsMap["name"] != "mk-cfg-plain" {
+		t.Errorf("expected non-canonical kind multikueueconfig to keep plain parameter name, got %v", paramsMap["name"])
+	}
+
+	// 2. SanitizeStandaloneKueuePod strips admission-injected labels/annotations, topology gate,
+	//    long-running-pod, and infinite-duration; LWS group-key/subgroup-key & kueue.x-k8s.io/workload labels are hashed.
+	standalonePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "raw-pod-name",
+			Namespace: "ai-lab",
+			Labels: map[string]string{
+				KueueQueueLabel:                            "lq-a",
+				KueueWorkloadAnnot:                         "raw-wl-secret",
+				"kueue.x-k8s.io/cluster-queue-name":        "cq-a",
+				"kueue.x-k8s.io/local-queue-name":          "lq-a",
+				"kueue.x-k8s.io/podset":                    "main",
+				"leaderworkerset.sigs.k8s.io/group-key":    "raw-lws-group-key",
+				"leaderworkerset.sigs.k8s.io/subgroup-key": "raw-lws-subgroup-key",
+			},
+			Annotations: map[string]string{
+				KueueWorkloadAnnot:                  "raw-wl-secret",
+				KueueOptimizerLongRunningPodAnnot:   "true",
+				KueueOptimizerInfiniteDurationAnnot: "true",
+			},
+		},
+		Spec: corev1.PodSpec{
+			SchedulingGates: []corev1.PodSchedulingGate{
+				{Name: KueueAdmissionGateName},
+				{Name: KueueTopologyGateName},
+			},
+			Containers: []corev1.Container{{Name: "c", Image: "secret/img:1"}},
+		},
+	}
+	podMap := SanitizeStandaloneKueuePod(standalonePod, DefaultPauseImage, hasher)
+	podJSONBytes, err := json.Marshal(podMap)
+	if err != nil {
+		t.Fatalf("marshal sanitized standalone pod: %v", err)
+	}
+	podJSON := string(podJSONBytes)
+	for _, forbidden := range []string{
+		"raw-wl-secret",
+		"raw-lws-group-key",
+		"raw-lws-subgroup-key",
+		KueueTopologyGateName,
+		"kueue.x-k8s.io/cluster-queue-name",
+		KueueOptimizerLongRunningPodAnnot,
+		KueueOptimizerInfiniteDurationAnnot,
+	} {
+		if strings.Contains(podJSON, forbidden) {
+			t.Errorf("SanitizeStandaloneKueuePod leaked/retained %q in %s", forbidden, podJSON)
+		}
+	}
+	if !strings.Contains(podJSON, KueueAdmissionGateName) {
+		t.Errorf("expected SanitizeStandaloneKueuePod to keep %q scheduling gate", KueueAdmissionGateName)
+	}
+	// Verify labelKeysHoldingWorkloadNames hashes kueue.x-k8s.io/workload and LWS group/subgroup keys as labels.
+	sanLabels := SanitizeLabels(map[string]string{
+		KueueWorkloadAnnot:                         "wl-raw-name",
+		"leaderworkerset.sigs.k8s.io/group-key":    "lws-gk-raw",
+		"leaderworkerset.sigs.k8s.io/subgroup-key": "lws-sgk-raw",
+	}, hasher)
+	for k, rawVal := range map[string]string{
+		KueueWorkloadAnnot:                         "wl-raw-name",
+		"leaderworkerset.sigs.k8s.io/group-key":    "lws-gk-raw",
+		"leaderworkerset.sigs.k8s.io/subgroup-key": "lws-sgk-raw",
+	} {
+		if sanLabels[k] != hasher.HashName(rawVal) {
+			t.Errorf("expected label %q to be hashed to %q, got %q", k, hasher.HashName(rawVal), sanLabels[k])
+		}
+	}
+
+	// Verify infinite-duration is also stripped from Job (non-Deployment) metadata & template.
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "j-inf",
+			Namespace:   "ai-lab",
+			Annotations: map[string]string{KueueOptimizerInfiniteDurationAnnot: "true"},
+		},
+		Spec: batchv1.JobSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{KueueOptimizerInfiniteDurationAnnot: "true"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+			},
+		},
+	}
+	jobBytes, err := json.Marshal(SanitizeJob(job, DefaultPauseImage, noop))
+	if err != nil {
+		t.Fatalf("marshal sanitized job: %v", err)
+	}
+	if strings.Contains(string(jobBytes), KueueOptimizerInfiniteDurationAnnot) {
+		t.Errorf("expected SanitizeJob to strip %s, got %s", KueueOptimizerInfiniteDurationAnnot, string(jobBytes))
+	}
+
+	// 3. scrubConditionMessage scrubs quoted tokens, space-delimited token, Basic, password/secret/apikey,
+	//    IPv6 endpoints, and non-HTTP URLs under --hash-names=false (both Node and ExecutionTimePayload).
+	msg := `dial failed at 12:34:56: token="tok_double" token='tok_single' token tok_space Basic dXNlcjpwYXNz password=pw123 secret="s_val" api_key=k999 [2001:db8:1::10]:6443 fd00::5 grpc://ctrl.corp:443 tcp://10.0.0.1:6443 wss://internal.corp/watch gs://priv-bkt/obj s3://corp-bkt/ckpt`
+	scrubbed := scrubConditionMessage(msg, noop)
+	for _, leak := range []string{
+		"tok_double", "tok_single", "tok_space", "dXNlcjpwYXNz", "pw123", "s_val", "k999",
+		"2001:db8:1::10", "fd00::5", "grpc://ctrl.corp:443", "tcp://10.0.0.1:6443",
+		"wss://internal.corp/watch", "gs://priv-bkt/obj", "s3://corp-bkt/ckpt",
+	} {
+		if strings.Contains(scrubbed, leak) {
+			t.Errorf("scrubConditionMessage leaked %q in %q", leak, scrubbed)
+		}
+	}
+	if !strings.Contains(scrubbed, "12:34:56") {
+		t.Errorf("expected scrubConditionMessage to preserve benign timestamp 12:34:56, got %q", scrubbed)
+	}
+
+	// Verify ExecutionTimePayload scrubbing under --hash-names=false.
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	sExec := newTestScraper(t, Config{HashNames: false}, nil, nil, nil)
+	sExec.handleWorkloadWatchEventAt(watch.Added, &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "wl-scrub",
+			Namespace:         "ai-lab",
+			CreationTimestamp: metav1.NewTime(t0),
+			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "j-scrub", Controller: ptr.To(true)}},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq"},
+		Status: kueuev1beta2.WorkloadStatus{
+			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq"},
+			Conditions: []metav1.Condition{
+				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", Message: `connected grpc://internal.corp:443 token="secret_jwt" [2001:db8::1]:6443`, LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
+			},
+		},
+	}, t0.Add(time.Second))
+	execEvs := readJSONLines[ExecutionTimeEvent](t, mustReadFile(t, sExec.cfg.ExecutionTimeFile))
+	if len(execEvs) != 1 {
+		t.Fatalf("expected 1 exec event, got %d", len(execEvs))
+	}
+	for _, leak := range []string{"grpc://internal.corp:443", "secret_jwt", "2001:db8::1"} {
+		if strings.Contains(execEvs[0].Payload.Message, leak) {
+			t.Errorf("ExecutionTimePayload.Message leaked %q: %q", leak, execEvs[0].Payload.Message)
+		}
+	}
+
+	// 4. SanitizeNode omits images/managedFields/nodeInfo/daemonEndpoints without mutating input Node.
+	origNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:          "node-clean",
+			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
+		},
+		Status: corev1.NodeStatus{
+			Capacity:        corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+			Allocatable:     corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+			Images:          []corev1.ContainerImage{{Names: []string{"secret.registry/model:v1"}}},
+			NodeInfo:        corev1.NodeSystemInfo{KernelVersion: "6.6.0-secret"},
+			DaemonEndpoints: corev1.NodeDaemonEndpoints{KubeletEndpoint: corev1.DaemonEndpoint{Port: 10250}},
+			Conditions:      []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Message: "ready at [fd00::1]:10250"}},
+		},
+	}
+	nodeMap := SanitizeNode(origNode, noop)
+	if len(origNode.ManagedFields) != 1 || origNode.Status.Conditions[0].Message != "ready at [fd00::1]:10250" {
+		t.Errorf("SanitizeNode mutated caller's Node struct")
+	}
+	nodeStatus := nodeMap["status"].(map[string]any)
+	for _, forbiddenKey := range []string{"nodeInfo", "daemonEndpoints", "images"} {
+		if _, exists := nodeStatus[forbiddenKey]; exists {
+			t.Errorf("expected SanitizeNode status to omit %q", forbiddenKey)
+		}
+	}
+}
+
+func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
+	// 1. applyEnvConfig ignores whitespace-only salt with WARN when --hash-names=false,
+	//    parseFlags rejects NaN/Inf --qps, and runMain guards empty args.
+	envFrom := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	var warnBuf bytes.Buffer
+	cNoHash := Config{HashNames: false}
+	if err := applyEnvConfig(&cNoHash, envFrom(map[string]string{EnvHashSalt: "   \t "}), &warnBuf); err != nil {
+		t.Fatalf("expected whitespace-only salt with --hash-names=false to warn (not error), got %v", err)
+	}
+	if !strings.Contains(warnBuf.String(), "WARN") {
+		t.Errorf("expected WARN output for ignored whitespace salt, got %q", warnBuf.String())
+	}
+	for _, badQPS := range []string{"NaN", "+Inf", "-Inf"} {
+		var errBuf bytes.Buffer
+		if _, _, _, err := parseFlags("cluster-scraper", []string{"--qps", badQPS}, &errBuf); err == nil {
+			t.Errorf("expected parseFlags to reject --qps %s", badQPS)
+		}
+	}
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "nonexistent-kubeconfig"))
+	var outBuf, errBuf bytes.Buffer
+	if code := runMain(nil, &outBuf, &errBuf, envFrom(nil)); code != 1 {
+		t.Errorf("expected runMain(nil) with missing kubeconfig to exit 1 cleanly without panic, got %d (stderr=%q)", code, errBuf.String())
+	}
+	var bannerBuf bytes.Buffer
+	PrintStartupBanner(&bannerBuf, Config{HashNames: true, UsingSharedHashSalt: true, Interval: time.Minute})
+	if !strings.Contains(bannerBuf.String(), "shared KUEUE_OPTIMIZER_HASH_SALT") {
+		t.Errorf("expected startup banner to mention shared KUEUE_OPTIMIZER_HASH_SALT")
+	}
+
+	// 2. scrapeScheduledAndRunningPodsWithList clamps DeletionTime & EventDeleted timestamp >= FirstNoticeTime.
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	sPod := newTestScraper(t, Config{}, nil, nil, nil)
+	runningPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p-clamp", Namespace: "ai-lab", UID: "p-clamp-uid"},
+		Spec:       corev1.PodSpec{NodeName: "node-0", Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	// Pod noticed by watch at t0 + 100ms, then scrape runs with stale now=t0 and prelistedPods=[] (pod deleted).
+	sPod.handlePodWatchEventAt(watch.Added, runningPod, t0.Add(100*time.Millisecond), false)
+	sPod.scrapeScheduledAndRunningPodsWithList(context.Background(), t0.Add(200*time.Millisecond), []corev1.Pod{})
+	// Simulate stale pre-List now < firstNoticeTime with a newer listStartedAt snapshot.
+	sPod2 := newTestScraper(t, Config{}, nil, nil, nil)
+	firstNotice := t0.Add(2 * time.Second)
+	sPod2.handlePodWatchEventAt(watch.Added, runningPod, firstNotice, false)
+	termPod := runningPod.DeepCopy()
+	termPod.Status.Phase = corev1.PodSucceeded
+	sPod2.scrapeScheduledAndRunningPodsWithSnapshot(context.Background(), t0, firstNotice.Add(time.Second), 0, []corev1.Pod{*termPod})
+	podEvs := readJSONLines[InfraEvent](t, mustReadFile(t, sPod2.cfg.InfraFile))
+	if len(podEvs) != 2 || podEvs[1].EventType != EventDeleted {
+		t.Fatalf("expected [New, Deleted] for clamped pod, got %+v", podEvs)
+	}
+	if podEvs[1].Timestamp.Before(firstNotice) {
+		t.Errorf("expected EventDeleted timestamp >= firstNoticeTime (%v), got %v", firstNotice, podEvs[1].Timestamp)
+	}
+	delMap := podEvs[1].Payload.(map[string]any)
+	delTS, err := time.Parse(time.RFC3339Nano, delMap["deletionTime"].(string))
+	if err != nil || delTS.Before(firstNotice) {
+		t.Errorf("expected deletionTime >= firstNoticeTime (%v), got %v (err=%v)", firstNotice, delMap["deletionTime"], err)
+	}
+
+	// 3. handleStandalonePodWorkflowEventAt relist updates already-tracked Pod reaching Succeeded,
+	//    and isPreT0Object truncates startupTime to 1s.
+	sRelist := newTestScraper(t, Config{}, nil, nil, nil)
+	sRelist.mu.Lock()
+	sRelist.startupTime = t0.Add(750 * time.Millisecond)
+	sRelist.mu.Unlock()
+	subSecObj := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(t0)}}
+	if sRelist.isPreT0Object(subSecObj) {
+		t.Errorf("expected object created in same second as startupTime (1s RFC3339 truncation) NOT to be pre-t0")
+	}
+	olderObj := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(t0.Add(-time.Second))}}
+	if !sRelist.isPreT0Object(olderObj) {
+		t.Errorf("expected object created 1s before startupTime to be pre-t0")
+	}
+	trackedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "t0-standalone",
+			Namespace:         "ai-lab",
+			UID:               "t0-sa-uid",
+			CreationTimestamp: metav1.NewTime(t0.Add(-5 * time.Second)),
+			Labels:            map[string]string{KueueQueueLabel: "lq"},
+		},
+		Spec: corev1.PodSpec{
+			SchedulingGates: []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}},
+			Containers:      []corev1.Container{{Name: "c", Image: "img"}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	sRelist.handleStandalonePodWorkflowEventAt(watch.Added, trackedPod, t0, true)
+	trackedPodDone := trackedPod.DeepCopy()
+	trackedPodDone.Spec.SchedulingGates = nil
+	trackedPodDone.Status.Phase = corev1.PodSucceeded
+	// Relist with isInitialSync=true MUST still update already-tracked pod to Admitted!
+	sRelist.handleStandalonePodWorkflowEventAt(watch.Added, trackedPodDone, t0.Add(10*time.Second), true)
+	relistWfEvs := readJSONLines[WorkflowEvent](t, mustReadFile(t, sRelist.cfg.WorkflowsFile))
+	if len(relistWfEvs) != 2 || relistWfEvs[1].EventType != EventUpdate {
+		t.Errorf("expected relist of already-tracked terminal standalone Pod to emit Update, got %+v", relistWfEvs)
+	}
+
+	// 4. Residual map cleanup (clearDeploymentOwnershipLocked, child ownerToWorkload, RS relist, preFinishedWorkloads).
+	sClean := newTestScraper(t, Config{}, nil, nil, nil)
+	sClean.mu.Lock()
+	sClean.ownerMultiKueue["Deployment/ns/d1"] = workflowLinkMeta{assignedClusterName: "w1"}
+	sClean.ownerDurationHints["Deployment/ns/d1"] = durationHints{trueDurationSeconds: ptr.To(10.0)}
+	sClean.ownerUIDs["Deployment/ns/d1"] = "dep-uid-1"
+	sClean.clearDeploymentOwnershipLocked("Deployment/ns/d1", "ns", "d1", "dep-uid-1")
+	if _, ok := sClean.ownerMultiKueue["Deployment/ns/d1"]; ok {
+		t.Errorf("clearDeploymentOwnershipLocked leaked ownerMultiKueue")
+	}
+	if _, ok := sClean.ownerDurationHints["Deployment/ns/d1"]; ok {
+		t.Errorf("clearDeploymentOwnershipLocked leaked ownerDurationHints")
+	}
+	if _, ok := sClean.ownerUIDs["Deployment/ns/d1"]; ok {
+		t.Errorf("clearDeploymentOwnershipLocked leaked ownerUIDs")
+	}
+	sClean.ownerToWorkload["Job/ns/child-j"] = "wl-js"
+	lm := workflowLinkMeta{}
+	sClean.enrichChildWorkflowMultiKueueLocked("Job", "ns", "child-j", "JobSet", "js-1", nil, watch.Deleted, &lm)
+	if _, ok := sClean.ownerToWorkload["Job/ns/child-j"]; ok {
+		t.Errorf("enrichChildWorkflowMultiKueueLocked leaked child ownerToWorkload on delete")
+	}
+	sClean.setReplicaSetDeploymentLocked("ns/rs-stale", "ns", "rs-stale", "d1", "dep-uid-1")
+	sClean.nonDeploymentReplicaSets["ns/rs-standalone"] = true
+	sClean.preFinishedWorkloads["ns/wl-prefin"] = "uid-pf"
+	sClean.mu.Unlock()
+	sClean.reconcileReplicaSetDeletionsOnRelist(map[string]bool{})
+	sClean.reconcileWorkloadDeletionsOnRelist(map[string]bool{}, t0)
+	sClean.mu.Lock()
+	if len(sClean.replicaSetToDeployment) != 0 || len(sClean.nonDeploymentReplicaSets) != 0 || len(sClean.replicaSetsByNS) != 0 {
+		t.Errorf("reconcileReplicaSetDeletionsOnRelist leaked RS maps: %v %v %v", sClean.replicaSetToDeployment, sClean.nonDeploymentReplicaSets, sClean.replicaSetsByNS)
+	}
+	if len(sClean.preFinishedWorkloads) != 0 {
+		t.Errorf("reconcileWorkloadDeletionsOnRelist leaked preFinishedWorkloads: %v", sClean.preFinishedWorkloads)
+	}
+	sClean.mu.Unlock()
+
+	// 5. NaN / ±Inf annotations are rejected so ExecutionTimeEvent marshaling never fails silently.
+	for _, bad := range []string{"NaN", "nan", "+Inf", "-Inf", "Inf", "0", "-5"} {
+		if v := parsePositiveFloatAnnotation(map[string]string{"k": bad}, "k"); v != nil {
+			t.Errorf("parsePositiveFloatAnnotation(%q) = %v, want nil", bad, *v)
+		}
+		pl := map[string]any{"metadata": map[string]any{"annotations": map[string]any{"k": bad}}}
+		if v := extractPositiveFloatAnnotationFromPayload(pl, "k"); v != nil {
+			t.Errorf("extractPositiveFloatAnnotationFromPayload(%q) = %v, want nil", bad, *v)
+		}
+	}
+	sNaN := newTestScraper(t, Config{}, nil, nil, nil)
+	sNaN.handleWorkloadWatchEventAt(watch.Added, &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "wl-nan",
+			Namespace:         "ai-lab",
+			CreationTimestamp: metav1.NewTime(t0),
+			Annotations: map[string]string{
+				"kueue-optimizer.gke.io/true-execution-time-seconds": "NaN",
+				"kueue-optimizer.gke.io/missing-duration-multiplier": "+Inf",
+			},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "j-nan", Controller: ptr.To(true)}},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq"},
+		Status: kueuev1beta2.WorkloadStatus{
+			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq"},
+			Conditions: []metav1.Condition{
+				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
+			},
+		},
+	}, t0.Add(time.Second))
+	nanEvs := readJSONLines[ExecutionTimeEvent](t, mustReadFile(t, sNaN.cfg.ExecutionTimeFile))
+	if len(nanEvs) != 1 || nanEvs[0].Payload.TrueDurationSeconds != nil || nanEvs[0].Payload.MissingDurationMultiplier != nil {
+		t.Errorf("expected NaN/+Inf annotations ignored and Admitted event emitted cleanly, got %+v", nanEvs)
+	}
+
+	// 6. orderedLogWriter advances sequence cleanly when committing an empty/nil batch (no deadlock).
+	tmpLog, err := NewJSONEventLog(filepath.Join(t.TempDir(), "ordered.json"))
+	if err != nil {
+		t.Fatalf("NewJSONEventLog: %v", err)
+	}
+	defer func() { _ = tmpLog.Close() }()
+	w := newOrderedLogWriter(&tmpLog, "ordered.json", nil)
+	doneCh := make(chan struct{})
+	go func() {
+		w.commit(1, "second", [][]byte{[]byte(`{"seq":1}`)})
+		close(doneCh)
+	}()
+	w.commit(0, "empty-first", nil)
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("orderedLogWriter deadlocked on empty seq=0 commit")
+	}
+	if tmpLog.Count() != 1 {
+		t.Errorf("expected 1 line written after empty seq=0 + non-empty seq=1, got %d", tmpLog.Count())
 	}
 }

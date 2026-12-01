@@ -10,7 +10,7 @@
 
 ## Expected Behavior
 
-Management `FairSharing` evicts **`9` of `12`** `cq-silver` `t0` workloads (`9` `FairSharing` evictions), giving `cq-gold` `36/48` TPUs (`75%`) in Wave 1 while `lq-gold-a` accumulates AFS usage. When Wave 1 finishes (`~t=10s`), `UsageBasedAdmissionFairSharing` prioritizes zero-usage `lq-gold-b` ahead of `lq-gold-a`'s `9` older queued jobs, running all `4` `lq-gold-b` jobs in Wave 2 (`wait ≈ 5s–8s` vs. `lq-gold-a`'s Wave 3 tail `~16s`), and all `34/34` workloads finish cleanly.
+Management `FairSharing` evicts **`9` of `12`** `cq-silver` `t0` workloads (`9` `FairSharing` evictions), giving `cq-gold` `36/48` TPUs (`75%`) in Wave 1 while `lq-gold-a` accumulates AFS usage. When Wave 1 finishes (`~t=10s` trace time / `~8s` wall after default `+2s` `--skip-initial-offset` jump), `UsageBasedAdmissionFairSharing` prioritizes zero-usage `lq-gold-b` ahead of `lq-gold-a`'s `9` older queued jobs, running all `4` `lq-gold-b` jobs in Wave 2 (`wait ≈ 5s–8s` vs. `lq-gold-a`'s Wave 3 tail `~16s`), and all `34/34` workloads finish cleanly.
 
 ## Quick Run
 

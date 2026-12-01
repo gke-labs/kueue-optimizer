@@ -55,9 +55,12 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │       ├── generate_scenario_readme.py            # Auto-generates & drift-checks per-scenario README.md summaries (--all, --check, or single cluster dir)
 │       ├── generate.sh                            # Regenerates embedded manifests from ./kwok, ./kueue, and ./jobset
 │       ├── test_chamber_orchestration.py          # Unit tests for chamber orchestration, PKI, YAML, signals & registry checks
+│       ├── test_chamber_r2_fixes.py               # Regression tests for chamber lifecycle, k8s client, PKI, registry & MultiKueue demo fixes
 │       ├── test_chamber_registry.py               # Unit tests for per-chamber OCI registry & NodePort allocation
 │       ├── test_kueue_metrics_report.py           # Unit tests for Sections 5.1–5.4 metrics & saturation accounting
 │       ├── test_loader.py                         # Focused unit tests for scenario loader invariants & time scaling
+│       ├── test_loader_r2_fixes.py                # Regression tests for loader, MultiKueue loader, bootstrap, validation & controller config fixes
+│       ├── test_metrics_r2_fixes.py               # Regression tests for saturation, aggregations, MultiKueue metrics & report CLI fixes
 │       ├── test_multikueue.py                     # Unit tests for MultiKueue federation wiring, demo CLI & worker stats aggregation
 │       ├── test_multikueue_testrunner.py          # Unit tests for MultiKueue testrunner loader, t0 bootstrap, replay & 30-scenario suite
 │       ├── test_refactor_packages.py              # Unit tests for chamber, metrics, runner & scenario_readme package boundaries
@@ -110,8 +113,8 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 ## Prerequisites
 
 - **`kubectl`** (`v1.30+` with built-in `kubectl kustomize`) configured against a host Kubernetes cluster (each chamber requests `6,885m` / `6.89 vCPU` and `10,366Mi` / `10.12 GiB` in `deploy/base/*.yaml`; budget `~8` vCPUs and `~12 GiB` free per concurrent chamber and keep at most `8` concurrent active chambers total).
-- **`python3`** (`3.12+`, standard library only — no third-party pip packages required) and **`openssl`** (used to generate ephemeral per-chamber TLS PKI at deploy time).
-- **`go`** (`1.27.3+`, optional — required only when building `scraper/` or custom Kueue binaries) and **`docker`** (optional — required only when pushing custom Kueue images to a chamber's in-memory `kwok-registry`).
+- **`python3`** (`3.12+`) with **`PyYAML`** (`pip install pyyaml`, required by `deploy/scripts/`), and **`openssl`** (used to generate ephemeral per-chamber TLS PKI at deploy time).
+- **`go`** (`1.27.3+`, optional — required when building/testing/vetting `scraper/` or building custom Kueue binaries), **`ruff`** (optional — used by `make lint` / `make check` for Python linting under `deploy/scripts/`, `pip install ruff`), and **`docker`** (optional — required only when pushing custom Kueue images to a chamber's in-memory `kwok-registry`).
 
 ---
 
@@ -167,6 +170,8 @@ make demo NAMESPACE=kueue-optimizer-chamber-01
 ```
 
 ### 4. Run a MultiKueue Multi-Chamber Federation (`deploy/scripts/multikueue_demo.py`)
+
+See [`skills/multikueue-chambers/SKILL.md`](skills/multikueue-chambers/SKILL.md) for the full MultiKueue federation setup, cross-chamber networking, standalone metrics aggregation, and troubleshooting guide:
 
 ```bash
 # Deploy 1 management chamber + 3 worker chambers (8x 4 CPU / 16Gi nodes each),

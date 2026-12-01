@@ -29,6 +29,7 @@ NODES ?= $(NODE_COUNT)
 JOBSET_COUNT ?= 60
 JOBSETS ?= $(JOBSET_COUNT)
 
+NAMESPACE_FLAG = $(if $(filter command line environment,$(origin NAMESPACE)),--namespace "$(NAMESPACE)")
 SCRAPE_INTERVAL_FLAG = $(if $(strip $(PROMETHEUS_SCRAPE_INTERVAL)),--scrape-interval $(strip $(PROMETHEUS_SCRAPE_INTERVAL)))
 EFFECTIVE_SCRAPE_INTERVAL = $(or $(strip $(PROMETHEUS_SCRAPE_INTERVAL)),10s)
 
@@ -113,11 +114,11 @@ demo-clean: ## Tear down the chamber deployed by the demo in NAMESPACE
 	NAMESPACE=$(NAMESPACE) LOCAL_APISERVER_PORT=$(LOCAL_APISERVER_PORT) ./deploy/scripts/demo.py --cleanup $(DEMO_ARGS)
 
 .PHONY: multikueue-demo
-multikueue-demo: ## Deploy 1 management + WORKER_COUNT/WORKERS workers (default 3 x 8x4 CPU), run JOBSET_COUNT/JOBSETS JobSets, and aggregate stats
+multikueue-demo: ## Deploy 1 management + WORKER_COUNT/WORKERS workers (NODE_COUNT/NODES x 4 CPU each, default 3 x 8), run JOBSET_COUNT/JOBSETS JobSets, and aggregate stats
 	./deploy/scripts/multikueue_demo.py --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --nodes $(NODES) --jobsets $(JOBSETS) --base-port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) $(MULTIKUEUE_ARGS)
 
 .PHONY: multikueue-setup
-multikueue-setup: ## Spin up and connect 1 management + WORKER_COUNT/WORKERS worker chambers (--setup-only, leaves chambers running)
+multikueue-setup: ## Spin up and connect 1 management + WORKER_COUNT/WORKERS worker chambers (NODE_COUNT/NODES nodes each, --setup-only, leaves chambers running)
 	./deploy/scripts/multikueue_demo.py --setup-only --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --nodes $(NODES) --base-port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) $(MULTIKUEUE_ARGS)
 
 .PHONY: multikueue-demo-clean
@@ -125,12 +126,12 @@ multikueue-demo-clean: ## Tear down MultiKueue federation chambers for MULTIKUEU
 	./deploy/scripts/multikueue_demo.py --cleanup --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --base-port $(LOCAL_APISERVER_PORT) $(MULTIKUEUE_ARGS)
 
 .PHONY: testrunner
-testrunner: ## Replay a scraped test scenario (default: testscenarios/demo) in NAMESPACE per SCRAPER-SCHEMA.md
-	./deploy/scripts/testrunner.py --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) $(TESTRUNNER_ARGS)
+testrunner: ## Replay a scraped test scenario (default: testscenarios/demo) per SCRAPER-SCHEMA.md (passes --namespace only when NAMESPACE is explicitly set)
+	./deploy/scripts/testrunner.py $(NAMESPACE_FLAG) --port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) $(TESTRUNNER_ARGS)
 
 .PHONY: testrunner-clean
 testrunner-clean: ## Tear down chamber(s) deployed by testrunner (for MultiKueue scenarios, pass TESTRUNNER_ARGS="<mk-scenario-dir> --namespace-prefix <prefix> --base-port <port>")
-	./deploy/scripts/testrunner.py --cleanup --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(TESTRUNNER_ARGS)
+	./deploy/scripts/testrunner.py --cleanup $(NAMESPACE_FLAG) --port $(LOCAL_APISERVER_PORT) $(TESTRUNNER_ARGS)
 
 .PHONY: scraper-build
 scraper-build: ## Build the Go Kubernetes & Kueue cluster scraper binary (./scraper/cluster-scraper)
@@ -148,7 +149,6 @@ self-tests: ## Deterministically generate all 95 self-test scenario directories 
 .PHONY: self-tests-check
 self-tests-check: ## Verify generated self-test scenarios, top-level docs, and per-scenario READMEs are 100% in sync with zero drift
 	python3 ./testscenarios/self-tests/generate_self_test_suite.py --check
-	python3 ./deploy/scripts/generate_scenario_readme.py --all --check --root ./testscenarios/self-tests
 
 .PHONY: self-tests-multikueue
 self-tests-multikueue: ## Deterministically generate all 30 MultiKueue self-test scenario directories (mk01-mk30 JSONs, READMEs, and AGENTS.md)
@@ -158,7 +158,6 @@ self-tests-multikueue: ## Deterministically generate all 30 MultiKueue self-test
 .PHONY: self-tests-multikueue-check
 self-tests-multikueue-check: ## Verify generated MultiKueue self-test scenarios, suite docs, and all per-cluster READMEs are 100% in sync with zero drift
 	python3 ./testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py --check
-	python3 ./deploy/scripts/generate_scenario_readme.py --all --check --root ./testscenarios/self-test-multikueue
 
 .PHONY: scenario-readmes-check
 scenario-readmes-check: ## Verify all auto-generated scenario README.md summaries under testscenarios/ match their JSONL inputs
@@ -176,4 +175,8 @@ python-test: ## Run Python unit tests
 test: python-test scraper-test ## Run all Python and Go unit tests
 
 .PHONY: check
-check: test lint self-tests-check self-tests-multikueue-check scenario-readmes-check ## Run all unit tests, Python lint, self-test drift checks, and scenario README checks
+check: test lint ## Run all unit tests, Ruff lint, Go vet, self-test drift checks, and a single scenario README check pass
+	cd ./scraper && go vet ./...
+	python3 ./testscenarios/self-tests/generate_self_test_suite.py --check --skip-readmes
+	python3 ./testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py --check --skip-readmes
+	python3 ./deploy/scripts/generate_scenario_readme.py --all --check

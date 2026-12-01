@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import shlex
 import sys
 
 from chamber.constants import ROOT_DIR as REPO_ROOT, SCRIPT_DIR
@@ -166,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         if out_path.is_file() and out_path.read_text(encoding="utf-8") == content:
             print(f"[{idx:>2}/{len(unique_targets):>2}] Unchanged {rel_out} ({len(content):,} bytes)")
         else:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(content, encoding="utf-8")
             print(f"[{idx:>2}/{len(unique_targets):>2}] Wrote {rel_out} ({len(content):,} bytes)")
 
@@ -174,7 +176,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {len(drifted)} scenario README file(s) out of sync:", file=sys.stderr)
             for item in drifted:
                 print(f"  {item}", file=sys.stderr)
-            print("Run: python3 deploy/scripts/generate_scenario_readme.py --all", file=sys.stderr)
+            regen_parts = ["python3", "deploy/scripts/generate_scenario_readme.py"]
+            if args.all or not args.scenarios:
+                regen_parts.append("--all")
+                if args.root.resolve() != (REPO_ROOT / "testscenarios").resolve():
+                    regen_parts.extend(["--root", str(args.root)])
+            for s in args.scenarios:
+                regen_parts.append(str(s))
+            if args.filename != "README.md":
+                regen_parts.extend(["--filename", args.filename])
+            if args.output is not None:
+                regen_parts.extend(["--output", str(args.output)])
+            print(f"Run: {shlex.join(regen_parts)}", file=sys.stderr)
             return 1
         print(f"OK: All {len(unique_targets)} scenario README file(s) are in sync with zero drift.")
     return 0
