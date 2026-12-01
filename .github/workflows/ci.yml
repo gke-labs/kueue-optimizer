@@ -1,0 +1,177 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Tier 1 CI presubmits for kueue-optimizer:
+#   - Python unit tests (deploy/scripts/test_*.py)
+#   - Ruff linting over deploy/scripts/
+#   - Go scraper vet, race-enabled unit tests, and binary build
+#   - Self-test suite (single-cluster + MultiKueue), scenario README drift checks,
+#     and offline Kustomize manifest render validation (make build / build-base)
+#
+# All third-party actions are pinned by full commit SHA with least-privilege
+# permissions and persist-credentials: false to satisfy org zizmor audits.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  python-test:
+    name: Python unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --disable-pip-version-check --no-input pyyaml==6.0.3
+
+      - name: Verify host CLI prerequisites
+        run: |
+          kubectl version --client
+          openssl version
+
+      - name: Run Python unit tests
+        env:
+          KUBECONFIG: /dev/null
+        run: make python-test
+
+  python-lint:
+    name: Python lint (Ruff)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Ruff and lint deploy/scripts
+        run: |
+          python3 -m pip install --disable-pip-version-check --no-input ruff==0.17.5
+          make lint
+
+  go-scraper:
+    name: Go scraper vet, race tests, and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: scraper/go.mod
+          cache-dependency-path: scraper/go.sum
+
+      - name: Vet and run race-enabled unit tests
+        working-directory: scraper
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build cluster-scraper binary
+        run: |
+          make scraper-build
+          ./scraper/cluster-scraper --help >/dev/null 2>&1
+
+  drift-and-manifests:
+    name: Self-test drift, READMEs, and Kustomize render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: python3 -m pip install --disable-pip-version-check --no-input pyyaml==6.0.3
+
+      - name: Verify host CLI prerequisites
+        run: |
+          kubectl version --client
+          openssl version
+
+      - name: Check self-test suites and scenario READMEs for drift
+        env:
+          KUBECONFIG: /dev/null
+        run: |
+          make self-tests-check
+          make self-tests-multikueue-check
+          make scenario-readmes-check
+
+      - name: Verify offline Kustomize renders pure valid YAML
+        env:
+          KUBECONFIG: /dev/null
+        run: |
+          make build ADHOC_ONLY=1 > /tmp/kueue-optimizer-full.yaml
+          make build-base ADHOC_ONLY=1 > /tmp/kueue-optimizer-base.yaml
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          for label, path in (
+              ("build", Path("/tmp/kueue-optimizer-full.yaml")),
+              ("build-base", Path("/tmp/kueue-optimizer-base.yaml")),
+          ):
+              raw = path.read_text(encoding="utf-8")
+              assert "Note:" not in raw, f"Unexpected non-YAML Note: line on stdout of make {label}"
+              docs = [d for d in yaml.safe_load_all(raw) if d is not None]
+              assert len(docs) >= 20, f"Expected >=20 rendered YAML docs from make {label}, got {len(docs)}"
+              for doc in docs:
+                  assert isinstance(doc, dict) and doc.get("apiVersion") and doc.get("kind"), (
+                      f"Malformed manifest document in make {label}: {doc!r}"
+                  )
+              print(f"OK: make {label} ADHOC_ONLY=1 rendered {len(docs)} valid YAML documents.")
+          PY
