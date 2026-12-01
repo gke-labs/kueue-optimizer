@@ -8634,5 +8634,579 @@ class ReadmeGeneratorAndSelfTestIntegrityTests(unittest.TestCase):
             self.assertNotEqual(str(tpu_quota), "0")
 
 
+class TestFullAnonymizationAndDictionary(unittest.TestCase):
+    """Tests for --full-anonymization, --dictionary-file, and the 3 round-trip scenarios."""
+
+    def test_start_cluster_scraper_and_cli_flags_for_full_anonymization_and_dictionary(self) -> None:
+        import contextlib
+        import io
+        from runner import scraper_proc
+
+        parser = testrunner.build_arg_parser()
+        parsed = parser.parse_args(
+            [
+                "testscenarios/demo",
+                "--scrape-output-dir",
+                "/tmp/out-dir",
+                "--scrape-full-anonymization",
+                "--scrape-dictionary-file",
+                "dict.txt",
+            ]
+        )
+        self.assertTrue(parsed.scrape_full_anonymization)
+        self.assertEqual(parsed.scrape_dictionary_file, "dict.txt")
+
+        # Dictionary without --scrape-output-dir or without hashing is rejected pre-deploy.
+        bad_no_out_argv = ["testscenarios/demo", "--scrape-full-anonymization", "--scrape-dictionary-file", "d.txt"]
+        bad_no_out = parser.parse_args(bad_no_out_argv)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            testrunner._validate_mode_and_cleanup_flags(
+                bad_no_out, parser, bad_no_out_argv, is_multikueue=False
+            )
+
+        bad_no_hash_argv = ["testscenarios/demo", "--scrape-output-dir", "/tmp/out", "--scrape-dictionary-file", "d.txt"]
+        bad_no_hash = parser.parse_args(bad_no_hash_argv)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            testrunner._validate_mode_and_cleanup_flags(
+                bad_no_hash, parser, bad_no_hash_argv, is_multikueue=False
+            )
+
+        good_hash_only_argv = [
+            "testscenarios/demo",
+            "--scrape-output-dir",
+            "/tmp/out",
+            "--scrape-hash-names",
+            "--scrape-dictionary-file",
+            "d.txt",
+        ]
+        good_hash_only = parser.parse_args(good_hash_only_argv)
+        testrunner._validate_mode_and_cleanup_flags(
+            good_hash_only, parser, good_hash_only_argv, is_multikueue=False
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "scrape-out"
+            out_dir.mkdir()
+            stale_rel = out_dir / "dict.txt"
+            stale_rel.write_text("stale", encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "--scrape-dictionary-file requires"):
+                scraper_proc.start_cluster_scraper(
+                    Path("cluster-scraper"),
+                    Path("kwok.kubeconfig"),
+                    out_dir,
+                    interval_sec="10s",
+                    dictionary_file="dict.txt",
+                )
+
+            captured_cmds: list[list[str]] = []
+
+            def fake_popen(cmd: list[str], **_kwargs: object) -> mock.MagicMock:
+                captured_cmds.append(list(cmd))
+                proc = mock.MagicMock()
+                proc.poll.return_value = None
+                return proc
+
+            with mock.patch("runner.scraper_proc.subprocess.Popen", side_effect=fake_popen):
+                cs_handle = scraper_proc.start_cluster_scraper(
+                    Path("cluster-scraper"),
+                    Path("kwok.kubeconfig"),
+                    out_dir,
+                    interval_sec="10s",
+                    full_anonymization=True,
+                    dictionary_file="dict.txt",
+                )
+            try:
+                self.assertFalse(stale_rel.exists())
+                cmd = captured_cmds[-1]
+                self.assertIn("--full-anonymization", cmd)
+                self.assertNotIn("--hash-names", cmd)
+                d_idx = cmd.index("--dictionary-file")
+                self.assertEqual(cmd[d_idx + 1], str(out_dir / "dict.txt"))
+            finally:
+                cs_handle.log_fh.close()
+                if cs_handle.ready_file is not None:
+                    cs_handle.ready_file.unlink(missing_ok=True)
+
+    def test_full_anonymization_round_trip_scenarios_and_anonymized_bundle(self) -> None:
+        scenarios_root = REPO_ROOT / "testscenarios"
+
+        s1 = scenarios_root / "full-anonymization-cohort-reclaim"
+        s2 = scenarios_root / "full-anonymization-dual-flavor-tas-t0"
+        s3 = scenarios_root / "full-anonymization-deployment-ns-selector"
+
+        for sdir in (s1, s2, s3):
+            self.assertTrue((sdir / "AGENTS.md").is_file(), f"missing AGENTS.md in {sdir}")
+            self.assertTrue((sdir / "README.md").is_file(), f"missing README.md in {sdir}")
+
+        b1 = testrunner.load_scenario_bundle(s1, skip_initial_offset=False, missing_duration_policy="error")
+        self.assertEqual(len(b1.nodes), 8)
+        self.assertEqual(sorted(b1.cluster_queue_names), ["cq-ads-serving", "cq-research-gpu"])
+        self.assertEqual(len(b1.scheduled_workflows), 12)
+        self.assertFalse(any(w.has_explicit_pod_exec_annotation for w in b1.scheduled_workflows))
+
+        b2 = testrunner.load_scenario_bundle(s2, skip_initial_offset=False, missing_duration_policy="error")
+        self.assertEqual(len(b2.nodes), 8)
+        self.assertEqual(sorted(b2.cluster_queue_names), ["cq-cpu-etl", "cq-vision-tas"])
+        self.assertEqual(len(b2.initial_workloads), 1)
+        self.assertTrue(b2.initial_workloads[0].is_tas)
+        self.assertEqual(len(b2.initial_workloads[0].pods), 2)
+        self.assertEqual(len(b2.initial_pods), 1)
+        self.assertEqual(b2.initial_pods[0].namespace, "infra-pods")
+        self.assertEqual(len(b2.scheduled_workflows), 6)
+
+        b3 = testrunner.load_scenario_bundle(s3, skip_initial_offset=False, missing_duration_policy="error")
+        self.assertEqual(len(b3.nodes), 4)
+        self.assertEqual(b3.cluster_queue_names, ["cq-finance-prod"])
+        self.assertEqual([w.object_kind for w in b3.scheduled_workflows], ["Deployment", "Job"])
+        self.assertEqual(len(b3.scheduled_workflow_updates), 3)
+        cq_doc = next(d for d in b3.prereq_and_queue_docs if d.get("kind") == "ClusterQueue")
+        self.assertEqual(cq_doc["spec"]["namespaceSelector"]["matchLabels"], {"team": "finance-core"})
+
+        # Verify a fully anonymized bundle (anonymized CQ, Cohort, LQ, RF, non-system NS,
+        # namespaceSelector, PodSetAssignments[].flavors, workloads, and preserved infra-pods)
+        # loads and validates cleanly through load_scenario_bundle.
+        h_cq = "h-" + "a" * 32
+        h_cohort = "h-" + "b" * 32
+        h_rf = "h-" + "c" * 32
+        h_ns = "h-" + "d" * 32
+        h_lq = "h-" + "e" * 32
+        h_team = "h-" + "f" * 32
+        h_pg = "h-" + "1" * 32
+        h_pod = "h-" + "2" * 32
+        h_infra_pod = "h-" + "3" * 32
+        h_js = "h-" + "4" * 32
+        h_wl = "h-" + "5" * 32
+        t0 = "2026-08-01T00:00:00Z"
+        t1 = "2026-08-01T00:00:02Z"
+        t10 = "2026-08-01T00:00:10Z"
+        t12 = "2026-08-01T00:00:12Z"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            anon_dir = Path(tmp) / "anon-bundle"
+            anon_dir.mkdir()
+            (anon_dir / "infra.json").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {
+                                    "apiVersion": "v1",
+                                    "kind": "Node",
+                                    "metadata": {
+                                        "name": "kwok-node-0",
+                                        "labels": {
+                                            "kubernetes.io/hostname": "kwok-node-0",
+                                            "type": "kwok",
+                                        },
+                                    },
+                                    "status": {
+                                        "phase": "Running",
+                                        "capacity": {"cpu": "16", "memory": "64Gi", "pods": "110", "google.com/tpu": "4"},
+                                        "allocatable": {"cpu": "16", "memory": "64Gi", "pods": "110", "google.com/tpu": "4"},
+                                    },
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {
+                                    "apiVersion": "v1",
+                                    "kind": "Node",
+                                    "metadata": {
+                                        "name": "kwok-node-1",
+                                        "labels": {
+                                            "kubernetes.io/hostname": "kwok-node-1",
+                                            "type": "kwok",
+                                        },
+                                    },
+                                    "status": {
+                                        "phase": "Running",
+                                        "capacity": {"cpu": "16", "memory": "64Gi", "pods": "110", "google.com/tpu": "4"},
+                                        "allocatable": {"cpu": "16", "memory": "64Gi", "pods": "110", "google.com/tpu": "4"},
+                                    },
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {
+                                    "apiVersion": "v1",
+                                    "kind": "Namespace",
+                                    "metadata": {
+                                        "name": h_ns,
+                                        "labels": {"kubernetes.io/metadata.name": h_ns, "team": h_team},
+                                    },
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {
+                                    "apiVersion": "v1",
+                                    "kind": "Namespace",
+                                    "metadata": {
+                                        "name": "infra-pods",
+                                        "labels": {"kubernetes.io/metadata.name": "infra-pods"},
+                                    },
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {
+                                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                                    "kind": "ResourceFlavor",
+                                    "metadata": {"name": h_rf},
+                                    "spec": {"nodeLabels": {"type": "kwok"}},
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {
+                                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                                    "kind": "Cohort",
+                                    "metadata": {"name": h_cohort},
+                                    "spec": {
+                                        "resourceGroups": [
+                                            {
+                                                "coveredResources": ["cpu", "memory", "google.com/tpu"],
+                                                "flavors": [
+                                                    {
+                                                        "name": h_rf,
+                                                        "resources": [
+                                                            {"name": "cpu", "nominalQuota": "0"},
+                                                            {"name": "memory", "nominalQuota": "0Gi"},
+                                                            {"name": "google.com/tpu", "nominalQuota": "0"},
+                                                        ],
+                                                    }
+                                                ],
+                                            }
+                                        ]
+                                    },
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {
+                                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                                    "kind": "ClusterQueue",
+                                    "metadata": {"name": h_cq},
+                                    "spec": {
+                                        "cohortName": h_cohort,
+                                        "namespaceSelector": {
+                                            "matchLabels": {"team": h_team},
+                                            "matchExpressions": [
+                                                {"key": "kubernetes.io/metadata.name", "operator": "In", "values": [h_ns]}
+                                            ],
+                                        },
+                                        "queueingStrategy": "StrictFIFO",
+                                        "resourceGroups": [
+                                            {
+                                                "coveredResources": ["cpu", "memory", "google.com/tpu"],
+                                                "flavors": [
+                                                    {
+                                                        "name": h_rf,
+                                                        "resources": [
+                                                            {"name": "cpu", "nominalQuota": "32"},
+                                                            {"name": "memory", "nominalQuota": "128Gi"},
+                                                            {"name": "google.com/tpu", "nominalQuota": "8"},
+                                                        ],
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {
+                                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                                    "kind": "LocalQueue",
+                                    "metadata": {"name": h_lq, "namespace": h_ns},
+                                    "spec": {"clusterQueue": h_cq},
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {
+                                    "apiVersion": "v1",
+                                    "kind": "Pod",
+                                    "name": h_pod,
+                                    "namespace": h_ns,
+                                    "placement": "kwok-node-0",
+                                    "schedulingTime": t0,
+                                    "firstNoticeTime": t0,
+                                    "resourceRequest": {"cpu": "8", "memory": "32Gi", "google.com/tpu": "4"},
+                                    "workloadName": h_pg,
+                                    "ownerKind": "PodGroup",
+                                    "ownerName": h_pg,
+                                    "podSetName": "main",
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {
+                                    "apiVersion": "v1",
+                                    "kind": "Pod",
+                                    "name": h_infra_pod,
+                                    "namespace": "infra-pods",
+                                    "placement": "kwok-node-1",
+                                    "schedulingTime": t0,
+                                    "firstNoticeTime": t0,
+                                    "resourceRequest": {"cpu": "4", "memory": "16Gi"},
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (anon_dir / "workflows.json").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "workloadState": "Admitted",
+                                "payload": {
+                                    "objectKind": "Pod",
+                                    "name": h_pod,
+                                    "namespace": h_ns,
+                                    "creationTime": t0,
+                                    "localQueueName": h_lq,
+                                    "object": {
+                                        "apiVersion": "v1",
+                                        "kind": "Pod",
+                                        "metadata": {
+                                            "name": h_pod,
+                                            "namespace": h_ns,
+                                            "labels": {"kueue.x-k8s.io/queue-name": h_lq},
+                                            "annotations": {
+                                                "kueue.x-k8s.io/pod-group-name": h_pg,
+                                                "kueue.x-k8s.io/pod-group-total-count": "1",
+                                            },
+                                        },
+                                        "spec": {
+                                            "containers": [
+                                                {
+                                                    "name": "worker",
+                                                    "image": "registry.k8s.io/pause:3.10",
+                                                    "resources": {
+                                                        "requests": {"cpu": "8", "memory": "32Gi", "google.com/tpu": "4"}
+                                                    },
+                                                }
+                                            ]
+                                        },
+                                    },
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t1,
+                                "eventType": "New",
+                                "workloadState": "NotAdmitted",
+                                "payload": {
+                                    "objectKind": "JobSet",
+                                    "name": h_js,
+                                    "namespace": h_ns,
+                                    "creationTime": t1,
+                                    "localQueueName": h_lq,
+                                    "object": {
+                                        "apiVersion": "jobset.x-k8s.io/v1alpha2",
+                                        "kind": "JobSet",
+                                        "metadata": {
+                                            "name": h_js,
+                                            "namespace": h_ns,
+                                            "labels": {"kueue.x-k8s.io/queue-name": h_lq, "team": h_team},
+                                        },
+                                        "spec": {
+                                            "suspend": True,
+                                            "replicatedJobs": [
+                                                {
+                                                    "name": "r-deadbeef",
+                                                    "replicas": 1,
+                                                    "template": {
+                                                        "spec": {
+                                                            "parallelism": 1,
+                                                            "completions": 1,
+                                                            "template": {
+                                                                "spec": {
+                                                                    "containers": [
+                                                                        {
+                                                                            "name": "worker",
+                                                                            "image": "registry.k8s.io/pause:3.10",
+                                                                            "resources": {
+                                                                                "requests": {
+                                                                                    "cpu": "8",
+                                                                                    "memory": "32Gi",
+                                                                                    "google.com/tpu": "4",
+                                                                                }
+                                                                            },
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            },
+                                                        }
+                                                    },
+                                                }
+                                            ],
+                                        },
+                                    },
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (anon_dir / "execution-time.json").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "Admitted",
+                                "workloadState": "Admitted",
+                                "payload": {
+                                    "workloadName": h_pg,
+                                    "namespace": h_ns,
+                                    "ownerKind": "PodGroup",
+                                    "ownerName": h_pg,
+                                    "localQueueName": h_lq,
+                                    "clusterQueueName": h_cq,
+                                    "podSetAssignments": [
+                                        {
+                                            "name": "main",
+                                            "count": 1,
+                                            "flavors": {"cpu": h_rf, "memory": h_rf, "google.com/tpu": h_rf},
+                                            "resourceUsage": {"cpu": "8", "memory": "32Gi", "google.com/tpu": "4"},
+                                        }
+                                    ],
+                                    "creationTime": t0,
+                                    "admittedTime": t0,
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t10,
+                                "eventType": "FullExecution",
+                                "workloadState": "Admitted",
+                                "payload": {
+                                    "executionType": "Full",
+                                    "workloadName": h_pg,
+                                    "namespace": h_ns,
+                                    "ownerKind": "PodGroup",
+                                    "ownerName": h_pg,
+                                    "localQueueName": h_lq,
+                                    "clusterQueueName": h_cq,
+                                    "podSetAssignments": [
+                                        {
+                                            "name": "main",
+                                            "count": 1,
+                                            "flavors": {"cpu": h_rf, "memory": h_rf, "google.com/tpu": h_rf},
+                                            "resourceUsage": {"cpu": "8", "memory": "32Gi", "google.com/tpu": "4"},
+                                        }
+                                    ],
+                                    "creationTime": t0,
+                                    "admittedTime": t0,
+                                    "endTime": t10,
+                                    "executionDurationSeconds": 10.0,
+                                    "executionDuration": "10s",
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t1,
+                                "eventType": "Admitted",
+                                "workloadState": "Admitted",
+                                "payload": {
+                                    "workloadName": h_wl,
+                                    "namespace": h_ns,
+                                    "ownerKind": "JobSet",
+                                    "ownerName": h_js,
+                                    "localQueueName": h_lq,
+                                    "clusterQueueName": h_cq,
+                                    "creationTime": t1,
+                                    "admittedTime": t1,
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t12,
+                                "eventType": "FullExecution",
+                                "workloadState": "Admitted",
+                                "payload": {
+                                    "executionType": "Full",
+                                    "workloadName": h_wl,
+                                    "namespace": h_ns,
+                                    "ownerKind": "JobSet",
+                                    "ownerName": h_js,
+                                    "localQueueName": h_lq,
+                                    "clusterQueueName": h_cq,
+                                    "creationTime": t1,
+                                    "admittedTime": t1,
+                                    "endTime": t12,
+                                    "executionDurationSeconds": 11.0,
+                                    "executionDuration": "11s",
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ab = testrunner.load_scenario_bundle(anon_dir, skip_initial_offset=False, missing_duration_policy="error")
+            self.assertEqual(ab.cluster_queue_names, [h_cq])
+            self.assertEqual(ab.primary_workload_namespace, h_ns)
+            self.assertEqual(ab.infra_pods_namespace, "infra-pods")
+            self.assertEqual(len(ab.initial_workloads), 1)
+            self.assertEqual(ab.initial_workloads[0].cluster_queue_name, h_cq)
+            self.assertEqual(ab.initial_workloads[0].local_queue_name, h_lq)
+            self.assertEqual(
+                ab.initial_workloads[0].workload_status["admission"]["podSetAssignments"][0]["flavors"]["google.com/tpu"],
+                h_rf,
+            )
+            self.assertEqual(len(ab.initial_pods), 1)
+            self.assertEqual(ab.initial_pods[0].name, h_infra_pod)
+            self.assertEqual(len(ab.scheduled_workflows), 1)
+            self.assertEqual(ab.scheduled_workflows[0].namespace, h_ns)
+            self.assertEqual(round(ab.scheduled_workflows[0].execution_duration_sec, 1), 11.0)
+
+
 if __name__ == "__main__":
     unittest.main()

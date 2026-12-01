@@ -1550,20 +1550,33 @@ def _start_scrapers(
         return []
     scrape_root = Path(scrape_root_raw).resolve()
     scraper_bin = resolve_scraper_binary(args.scraper_bin)
+    hash_names = bool(getattr(args, "scrape_hash_names", False))
+    full_anon = bool(getattr(args, "scrape_full_anonymization", False))
+    raw_dict = str(getattr(args, "scrape_dictionary_file", "") or "").strip()
     # Every chamber of one run hashes names with the same salt so worker workloads link back to management.
-    env = shared_hash_salt_env() if args.scrape_hash_names else None
+    env = shared_hash_salt_env() if (hash_names or full_anon) else None
     scrapers: list[ClusterScraper] = []
     cluster_items = list(mk_bundle.cluster_bundles())
     try:
         for key, _bundle in cluster_items:
             c_mgr = federation.manager if key == MANAGEMENT_CLUSTER_KEY else federation.workers[key]
+            dict_for_cluster: Path | None = None
+            if raw_dict:
+                base_dict = Path(raw_dict)
+                if base_dict.is_absolute() or len(base_dict.parts) > 1:
+                    resolved_base = base_dict.resolve()
+                    dict_for_cluster = resolved_base.with_name(f"{resolved_base.stem}.{key}{resolved_base.suffix}")
+                else:
+                    dict_for_cluster = (scrape_root / key) / base_dict
             scrapers.append(
                 start_cluster_scraper(
                     scraper_bin,
                     c_mgr.kubeconfig_path,
                     scrape_root / key,
                     interval_sec=args.scrape_interval_sec,
-                    hash_names=args.scrape_hash_names,
+                    hash_names=hash_names,
+                    full_anonymization=full_anon,
+                    dictionary_file=dict_for_cluster,
                     cluster_name=key,
                     env=env,
                 )

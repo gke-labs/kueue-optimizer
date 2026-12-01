@@ -70,14 +70,27 @@ def start_cluster_scraper(
     output_dir: Path,
     *,
     interval_sec: float | str,
-    hash_names: bool,
+    hash_names: bool = False,
+    full_anonymization: bool = False,
+    dictionary_file: str | Path | None = None,
     cluster_name: str = "",
     env: Mapping[str, str] | None = None,
 ) -> ClusterScraper:
     """Clear stale trace files in `output_dir` and start one `cluster-scraper` writing into it."""
+    dict_path: Path | None = None
+    if dictionary_file is not None and str(dictionary_file).strip():
+        dict_path = Path(dictionary_file)
+        if not dict_path.is_absolute():
+            dict_path = output_dir / dict_path
+        if not (hash_names or full_anonymization):
+            raise ValueError("--scrape-dictionary-file requires --scrape-hash-names or --scrape-full-anonymization")
+
     output_dir.mkdir(parents=True, exist_ok=True)
     for stale_name in SCRAPER_OUTPUT_FILES:
         (output_dir / stale_name).unlink(missing_ok=True)
+    if dict_path is not None:
+        dict_path.parent.mkdir(parents=True, exist_ok=True)
+        dict_path.unlink(missing_ok=True)
     cmd = [
         str(scraper_bin),
         "--kubeconfig",
@@ -93,8 +106,12 @@ def start_cluster_scraper(
     ]
     if cluster_name:
         cmd.extend(["--cluster-name", cluster_name])
-    if hash_names:
+    if full_anonymization:
+        cmd.append("--full-anonymization")
+    elif hash_names:
         cmd.append("--hash-names")
+    if dict_path is not None:
+        cmd.extend(["--dictionary-file", str(dict_path)])
     ready_fd, ready_raw = tempfile.mkstemp(
         prefix="kueue-optimizer-scraper-ready-",
         suffix=".ready",

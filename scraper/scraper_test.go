@@ -285,6 +285,8 @@ func TestShouldKeepAnnotation(t *testing.T) {
 		{key: "kueue-optimizer.gke.io/preempted-t0-resubmit", want: false},
 		{key: "kueue-optimizer.gke.io/original-name", want: false},
 		{key: "kueue-optimizer.gke.io/original-namespace", want: false},
+		{key: "kueue-optimizer.gke.io/original-owner-name", want: false},
+		{key: "kueue-optimizer.gke.io/original-owner-kind", want: false},
 		{key: "cluster.x-k8s.io/cluster-name", want: false},
 		{key: "infrastructure.cluster.x-k8s.io/cluster-id", want: false},
 		{key: "multicluster.x-k8s.io/cluster-profile", want: false},
@@ -748,6 +750,10 @@ func TestSelectorAndPodAffinityLabelHashingConsistency(t *testing.T) {
 						"corp.io/service": testSecretValue,
 						"corp.io/tier":    testSecretValue,
 					},
+					Annotations: map[string]string{
+						KueueOptimizerDeploymentNameAnnot:            rawDeployName,
+						"kueue-optimizer.gke.io/original-owner-name": testSecretValue,
+					},
 				},
 				Spec: corev1.PodSpec{
 					Affinity: &corev1.Affinity{
@@ -805,6 +811,12 @@ func TestSelectorAndPodAffinityLabelHashingConsistency(t *testing.T) {
 	}
 	if roundTrip.Name != wantDeployHash || roundTrip.Spec.Template.Labels["app"] != wantDeployHash {
 		t.Errorf("expected sanitized Deployment.Name and template app label to equal %q; got name=%q app=%q", wantDeployHash, roundTrip.Name, roundTrip.Spec.Template.Labels["app"])
+	}
+	if got := roundTrip.Spec.Template.Annotations[KueueOptimizerDeploymentNameAnnot]; got != wantDeployHash {
+		t.Errorf("expected sanitized %s=%q, got %q", KueueOptimizerDeploymentNameAnnot, wantDeployHash, got)
+	}
+	if _, ok := roundTrip.Spec.Template.Annotations["kueue-optimizer.gke.io/original-owner-name"]; ok {
+		t.Errorf("expected sanitized Deployment template to strip kueue-optimizer.gke.io/original-owner-name")
 	}
 	// Explicitly verify exact hashed selector values so a tautological/always-true selector cannot pass silently.
 	for _, key := range []string{"team", "project", "corp.io/service"} {
@@ -10528,5 +10540,950 @@ func TestPrintStartupBannerIncludesPriorityClassesAndKueueConfig(t *testing.T) {
 		if !strings.Contains(banner, want) {
 			t.Fatalf("expected startup banner to contain %q, got:\n%s", want, banner)
 		}
+	}
+}
+
+func TestParseFlagsAndEnvFullAnonymizationAndDictionary(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. --full-anonymization implies HashNames=true and resolves relative --dictionary-file in --output-dir.
+	var stderr bytes.Buffer
+	cfg, _, _, err := parseFlags("cluster-scraper", []string{
+		"--full-anonymization",
+		"--output-dir", tmpDir,
+		"--dictionary-file", "mapping.dict",
+	}, &stderr)
+	if err != nil {
+		t.Fatalf("parseFlags failed: %v (stderr=%s)", err, stderr.String())
+	}
+	if !cfg.HashNames || !cfg.FullAnonymization {
+		t.Fatalf("expected HashNames=true and FullAnonymization=true, got %+v", cfg)
+	}
+	wantDictPath := filepath.Join(tmpDir, "mapping.dict")
+	if cfg.DictionaryFile != wantDictPath {
+		t.Fatalf("expected DictionaryFile=%q, got %q", wantDictPath, cfg.DictionaryFile)
+	}
+
+	// Shared salt env var works when only --full-anonymization was passed.
+	const sharedSalt = "full-anonymization-shared-salt-0123456789"
+	if err := applyEnvConfig(&cfg, func(k string) string {
+		if k == EnvHashSalt {
+			return sharedSalt
+		}
+		return ""
+	}, &stderr); err != nil {
+		t.Fatalf("applyEnvConfig failed: %v", err)
+	}
+	if !cfg.UsingSharedHashSalt || len(cfg.HashSalt) != 32 {
+		t.Fatalf("expected UsingSharedHashSalt=true and 32-byte salt, got %+v", cfg)
+	}
+
+	var bannerBuf bytes.Buffer
+	PrintStartupBanner(&bannerBuf, cfg)
+	banner := bannerBuf.String()
+	for _, want := range []string{
+		"Enabled                            : true",
+		"Full Anonymization                 : true",
+		"ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system Namespaces",
+		"Deanonymization Dictionary         : " + wantDictPath,
+	} {
+		if !strings.Contains(banner, want) {
+			t.Errorf("expected startup banner to contain %q, got:\n%s", want, banner)
+		}
+	}
+	if strings.Contains(banner, sharedSalt) {
+		t.Fatalf("startup banner leaked hash salt!")
+	}
+
+	// 2. Absolute --dictionary-file path is preserved even with --output-dir.
+	absDict := filepath.Join(t.TempDir(), "abs.dict")
+	cfgAbs, _, _, err := parseFlags("cluster-scraper", []string{
+		"--hash-names",
+		"--output-dir", tmpDir,
+		"--dictionary-file", absDict,
+	}, &stderr)
+	if err != nil {
+		t.Fatalf("parseFlags with --hash-names and absolute --dictionary-file failed: %v", err)
+	}
+	if cfgAbs.FullAnonymization || !cfgAbs.HashNames || cfgAbs.DictionaryFile != absDict {
+		t.Fatalf("unexpected config for --hash-names + abs --dictionary-file: %+v", cfgAbs)
+	}
+
+	// 3. --dictionary-file without hashing is rejected.
+	stderr.Reset()
+	if _, _, _, err := parseFlags("cluster-scraper", []string{
+		"--dictionary-file", "dict.txt",
+	}, &stderr); err == nil {
+		t.Fatalf("expected error when --dictionary-file is set without --hash-names or --full-anonymization")
+	}
+
+	// 4. --dictionary-file overlapping an output trace JSON path is rejected.
+	stderr.Reset()
+	if _, _, _, err := parseFlags("cluster-scraper", []string{
+		"--full-anonymization",
+		"--output-dir", tmpDir,
+		"--dictionary-file", "infra.json",
+	}, &stderr); err == nil {
+		t.Fatalf("expected error when --dictionary-file overlaps infra.json")
+	}
+}
+
+func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) {
+	t0 := time.Date(2026, 8, 1, 9, 0, 0, 0, time.UTC)
+	tmpDir := t.TempDir()
+	dictPath := filepath.Join(tmpDir, "anon.dict")
+
+	const (
+		rawNSAlpha        = testSecretNamePrefix + "ns-alpha"
+		rawNSBeta         = testSecretNamePrefix + "ns-beta"
+		rawCQAlpha        = testSecretNamePrefix + "cq-alpha"
+		rawCQBeta         = testSecretNamePrefix + "cq-beta"
+		rawCohort         = testSecretNamePrefix + "cohort-ml"
+		rawParentCohort   = testSecretNamePrefix + "cohort-root"
+		rawLQAlpha        = testSecretNamePrefix + "lq-alpha"
+		rawLQBeta         = testSecretNamePrefix + "lq-beta"
+		rawFlavorGPU      = testSecretNamePrefix + "flavor-h100"
+		rawFlavorTPU      = testSecretNamePrefix + "flavor-tpu7x"
+		rawJobSetName     = testSecretNamePrefix + "js-train"
+		rawJobSetRJ       = testSecretNamePrefix + "trainer"
+		rawFailRule       = testSecretNamePrefix + "failrule"
+		rawJobSetWl       = testSecretNamePrefix + "wl-js-train"
+		rawJobSetPod      = testSecretNamePrefix + "pod-js-0"
+		rawJobName        = testSecretNamePrefix + "job-eval"
+		rawJobWl          = testSecretNamePrefix + "wl-job-eval"
+		rawJobPod         = testSecretNamePrefix + "pod-eval-0"
+		rawDeployName     = testSecretNamePrefix + "deploy-serve"
+		rawDeployRS       = testSecretNamePrefix + "deploy-serve-rs1"
+		rawDeployWl       = testSecretNamePrefix + "wl-deploy-serve"
+		rawDeployPod      = testSecretNamePrefix + "pod-serve-0"
+		rawSysInfraPod    = testSecretNamePrefix + "infra-bg-pod"
+		rawKubeSysPod     = testSecretNamePrefix + "coredns-0"
+		rawSensitiveTeam  = testSecretNamePrefix + "org-team-alpha"
+		rawSharedSaltSeed = "shared-full-anonymization-unit-test-salt-987654321"
+	)
+
+	// Namespaces (both tenant and preserved system namespaces).
+	nsAlpha := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: rawNSAlpha,
+			Labels: map[string]string{
+				"kubernetes.io/metadata.name":       rawNSAlpha,
+				"team":                              rawSensitiveTeam,
+				"cloud.google.com/gke-cluster-name": "internal-prod-cluster",
+			},
+		},
+	}
+	nsBeta := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: rawNSBeta,
+			Labels: map[string]string{
+				"kubernetes.io/metadata.name": rawNSBeta,
+			},
+		},
+	}
+	nsInfra := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "infra-pods"}}
+	nsDefault := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+	nsKubeSys := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system"}}
+
+	node0 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "kwok-node-0",
+			Labels: map[string]string{
+				"type":                        "kwok",
+				"accelerator":                 "h100",
+				"topology.kubernetes.io/zone": "us-central1-a",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Capacity: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("256Gi"),
+				"nvidia.com/gpu":      resource.MustParse("8"),
+			},
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("256Gi"),
+				"nvidia.com/gpu":      resource.MustParse("8"),
+			},
+		},
+	}
+
+	rfGPU := &kueuev1beta2.ResourceFlavor{
+		ObjectMeta: metav1.ObjectMeta{Name: rawFlavorGPU, Labels: map[string]string{"owner": rawSensitiveTeam}},
+		Spec:       kueuev1beta2.ResourceFlavorSpec{NodeLabels: map[string]string{"accelerator": "h100"}},
+	}
+	rfTPU := &kueuev1beta2.ResourceFlavor{
+		ObjectMeta: metav1.ObjectMeta{Name: rawFlavorTPU},
+		Spec:       kueuev1beta2.ResourceFlavorSpec{NodeLabels: map[string]string{"accelerator": "tpu7x"}},
+	}
+	cohort := &kueuev1beta2.Cohort{
+		ObjectMeta: metav1.ObjectMeta{Name: rawCohort},
+		Spec: kueuev1beta2.CohortSpec{
+			ParentName: kueuev1beta2.CohortReference(rawParentCohort),
+			ResourceGroups: []kueuev1beta2.ResourceGroup{{
+				CoveredResources: []corev1.ResourceName{"cpu"},
+				Flavors: []kueuev1beta2.FlavorQuotas{{
+					Name: kueuev1beta2.ResourceFlavorReference(rawFlavorGPU),
+					Resources: []kueuev1beta2.ResourceQuota{{
+						Name:         "cpu",
+						NominalQuota: resource.MustParse("16"),
+					}},
+				}},
+			}},
+		},
+	}
+	cqAlpha := &kueuev1beta2.ClusterQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: rawCQAlpha},
+		Spec: kueuev1beta2.ClusterQueueSpec{
+			CohortName: kueuev1beta2.CohortReference(rawCohort),
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"kubernetes.io/metadata.name": rawNSAlpha,
+					"team":                        rawSensitiveTeam,
+				},
+				MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key:      "kubernetes.io/metadata.name",
+					Operator: metav1.LabelSelectorOpIn,
+					Values:   []string{rawNSAlpha, rawNSBeta, "default"},
+				}},
+			},
+			ResourceGroups: []kueuev1beta2.ResourceGroup{{
+				CoveredResources: []corev1.ResourceName{"cpu", "nvidia.com/gpu"},
+				Flavors: []kueuev1beta2.FlavorQuotas{{
+					Name: kueuev1beta2.ResourceFlavorReference(rawFlavorGPU),
+					Resources: []kueuev1beta2.ResourceQuota{
+						{Name: "cpu", NominalQuota: resource.MustParse("32")},
+						{Name: "nvidia.com/gpu", NominalQuota: resource.MustParse("4")},
+					},
+				}},
+			}},
+			AdmissionChecksStrategy: &kueuev1beta2.AdmissionChecksStrategy{
+				AdmissionChecks: []kueuev1beta2.AdmissionCheckStrategyRule{{
+					Name:      "mk-check",
+					OnFlavors: []kueuev1beta2.ResourceFlavorReference{kueuev1beta2.ResourceFlavorReference(rawFlavorGPU)},
+				}},
+			},
+		},
+	}
+	cqBeta := &kueuev1beta2.ClusterQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: rawCQBeta},
+		Spec: kueuev1beta2.ClusterQueueSpec{
+			CohortName:        kueuev1beta2.CohortReference(rawCohort),
+			NamespaceSelector: &metav1.LabelSelector{},
+			ResourceGroups: []kueuev1beta2.ResourceGroup{{
+				CoveredResources: []corev1.ResourceName{"cpu", "google.com/tpu"},
+				Flavors: []kueuev1beta2.FlavorQuotas{{
+					Name: kueuev1beta2.ResourceFlavorReference(rawFlavorTPU),
+					Resources: []kueuev1beta2.ResourceQuota{
+						{Name: "cpu", NominalQuota: resource.MustParse("32")},
+						{Name: "google.com/tpu", NominalQuota: resource.MustParse("4")},
+					},
+				}},
+			}},
+		},
+	}
+	lqAlpha := &kueuev1beta2.LocalQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: rawLQAlpha, Namespace: rawNSAlpha},
+		Spec:       kueuev1beta2.LocalQueueSpec{ClusterQueue: kueuev1beta2.ClusterQueueReference(rawCQAlpha)},
+	}
+	lqBeta := &kueuev1beta2.LocalQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: rawLQBeta, Namespace: rawNSBeta},
+		Spec:       kueuev1beta2.LocalQueueSpec{ClusterQueue: kueuev1beta2.ClusterQueueReference(rawCQBeta)},
+	}
+
+	jsObj := &jobsetv1alpha2.JobSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              rawJobSetName,
+			Namespace:         rawNSAlpha,
+			CreationTimestamp: metav1.NewTime(t0.Add(-5 * time.Second)),
+			Labels: map[string]string{
+				KueueQueueLabel: rawLQAlpha,
+				"team":          rawSensitiveTeam,
+			},
+			Annotations: map[string]string{
+				KueueQueueLabel: rawLQAlpha,
+			},
+		},
+		Spec: jobsetv1alpha2.JobSetSpec{
+			Suspend: ptr.To(false),
+			SuccessPolicy: &jobsetv1alpha2.SuccessPolicy{
+				Operator:             jobsetv1alpha2.OperatorAll,
+				TargetReplicatedJobs: []string{rawJobSetRJ, "worker"},
+			},
+			FailurePolicy: &jobsetv1alpha2.FailurePolicy{
+				MaxRestarts: 1,
+				Rules: []jobsetv1alpha2.FailurePolicyRule{{
+					Name:                 rawFailRule,
+					Action:               jobsetv1alpha2.FailJobSet,
+					TargetReplicatedJobs: []string{rawJobSetRJ},
+				}},
+			},
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+				Name:     rawJobSetRJ,
+				Replicas: 1,
+				Template: batchv1.JobTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{KueueQueueLabel: rawLQAlpha},
+					},
+					Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Labels: map[string]string{"app": rawJobSetName, KueueQueueLabel: rawLQAlpha},
+							},
+							Spec: corev1.PodSpec{
+								RestartPolicy: corev1.RestartPolicyNever,
+								Affinity: &corev1.Affinity{
+									PodAffinity: &corev1.PodAffinity{
+										RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+											TopologyKey: "kubernetes.io/hostname",
+											Namespaces:  []string{rawNSAlpha, "default"},
+											NamespaceSelector: &metav1.LabelSelector{
+												MatchLabels: map[string]string{"kubernetes.io/metadata.name": rawNSAlpha},
+											},
+											LabelSelector: &metav1.LabelSelector{
+												MatchLabels: map[string]string{KueueQueueLabel: rawLQAlpha},
+											},
+										}},
+									},
+								},
+								Containers: []corev1.Container{{
+									Name:    "trainer-ctr",
+									Image:   testSecretImage,
+									Command: []string{"python", "-c", testSecretValue},
+									Resources: corev1.ResourceRequirements{
+										Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+									},
+								}},
+							},
+						},
+					},
+				},
+			}},
+		},
+	}
+	jsWl := &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              rawJobSetWl,
+			Namespace:         rawNSAlpha,
+			UID:               "uid-js-wl",
+			CreationTimestamp: metav1.NewTime(t0.Add(-5 * time.Second)),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "jobset.x-k8s.io/v1alpha2",
+				Kind:       "JobSet",
+				Name:       rawJobSetName,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{
+			QueueName: kueuev1beta2.LocalQueueName(rawLQAlpha),
+			PodSets:   []kueuev1beta2.PodSet{{Name: kueuev1beta2.PodSetReference(rawJobSetRJ), Count: 1}},
+		},
+		Status: kueuev1beta2.WorkloadStatus{
+			Admission: &kueuev1beta2.Admission{
+				ClusterQueue: kueuev1beta2.ClusterQueueReference(rawCQAlpha),
+				PodSetAssignments: []kueuev1beta2.PodSetAssignment{{
+					Name:  kueuev1beta2.PodSetReference(rawJobSetRJ),
+					Count: ptr.To(int32(1)),
+					Flavors: map[corev1.ResourceName]kueuev1beta2.ResourceFlavorReference{
+						"cpu":            kueuev1beta2.ResourceFlavorReference(rawFlavorGPU),
+						"nvidia.com/gpu": kueuev1beta2.ResourceFlavorReference(rawFlavorGPU),
+					},
+				}},
+			},
+			Conditions: []metav1.Condition{{
+				Type:               kueuev1beta2.WorkloadAdmitted,
+				Status:             metav1.ConditionTrue,
+				Reason:             "Admitted",
+				Message:            "admitted in " + rawCQAlpha,
+				LastTransitionTime: metav1.NewTime(t0.Add(-4 * time.Second)),
+			}},
+		},
+	}
+	jsPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rawJobSetPod,
+			Namespace: rawNSAlpha,
+			Labels: map[string]string{
+				"jobset.sigs.k8s.io/jobset-name":        rawJobSetName,
+				"jobset.sigs.k8s.io/replicatedjob-name": rawJobSetRJ,
+				KueueQueueLabel:                         rawLQAlpha,
+			},
+			Annotations: map[string]string{
+				KueueWorkloadAnnot: rawJobSetWl,
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "kwok-node-0",
+			Containers: []corev1.Container{{
+				Name:  "trainer-ctr",
+				Image: testSecretImage,
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	jobObj := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              rawJobName,
+			Namespace:         rawNSBeta,
+			CreationTimestamp: metav1.NewTime(t0.Add(2 * time.Second)),
+			Annotations: map[string]string{
+				KueueQueueLabel: rawLQBeta,
+			},
+		},
+		Spec: batchv1.JobSpec{
+			Suspend: ptr.To(true),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					RestartPolicy: corev1.RestartPolicyNever,
+					Containers: []corev1.Container{{
+						Name:  "eval",
+						Image: testSecretImage,
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+						},
+					}},
+				},
+			},
+		},
+	}
+	jobWl := &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              rawJobWl,
+			Namespace:         rawNSBeta,
+			UID:               "uid-job-wl",
+			CreationTimestamp: metav1.NewTime(t0.Add(2 * time.Second)),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1",
+				Kind:       "Job",
+				Name:       rawJobName,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{
+			QueueName: kueuev1beta2.LocalQueueName(rawLQBeta),
+			PodSets:   []kueuev1beta2.PodSet{{Name: "main", Count: 1}},
+		},
+		Status: kueuev1beta2.WorkloadStatus{
+			Admission: &kueuev1beta2.Admission{
+				ClusterQueue: kueuev1beta2.ClusterQueueReference(rawCQBeta),
+				PodSetAssignments: []kueuev1beta2.PodSetAssignment{{
+					Name:  "main",
+					Count: ptr.To(int32(1)),
+					Flavors: map[corev1.ResourceName]kueuev1beta2.ResourceFlavorReference{
+						"cpu": kueuev1beta2.ResourceFlavorReference(rawFlavorTPU),
+					},
+				}},
+			},
+			Conditions: []metav1.Condition{
+				{
+					Type:               kueuev1beta2.WorkloadAdmitted,
+					Status:             metav1.ConditionTrue,
+					Reason:             "Admitted",
+					Message:            "admitted",
+					LastTransitionTime: metav1.NewTime(t0.Add(3 * time.Second)),
+				},
+			},
+		},
+	}
+	jobPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rawJobPod,
+			Namespace: rawNSBeta,
+			Labels:    map[string]string{"batch.kubernetes.io/job-name": rawJobName},
+			Annotations: map[string]string{
+				KueueWorkloadAnnot: rawJobWl,
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "kwok-node-0",
+			Containers: []corev1.Container{{
+				Name:  "eval",
+				Image: testSecretImage,
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	deployObj := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              rawDeployName,
+			Namespace:         rawNSBeta,
+			UID:               "uid-deploy",
+			CreationTimestamp: metav1.NewTime(t0.Add(-2 * time.Second)),
+			Labels:            map[string]string{KueueQueueLabel: rawLQBeta, "app": rawDeployName},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Selector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"app": rawDeployName, KueueQueueLabel: rawLQBeta},
+			},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{"app": rawDeployName, KueueQueueLabel: rawLQBeta},
+					Annotations: map[string]string{
+						KueueOptimizerDeploymentNameAnnot:            rawDeployName,
+						"kueue-optimizer.gke.io/original-owner-name": rawJobName,
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:    "srv",
+						Image:   testSecretImage,
+						Command: []string{"serve", testSecretValue},
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+						},
+					}},
+				},
+			},
+		},
+	}
+	deployRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rawDeployRS,
+			Namespace: rawNSBeta,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "Deployment",
+				Name:       rawDeployName,
+				UID:        "uid-deploy",
+				Controller: ptr.To(true),
+			}},
+		},
+	}
+	deployPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rawDeployPod,
+			Namespace: rawNSBeta,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       rawDeployRS,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "kwok-node-0",
+			Containers: []corev1.Container{{
+				Name:  "srv",
+				Image: testSecretImage,
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	deployWl := &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              rawDeployWl,
+			Namespace:         rawNSBeta,
+			UID:               "uid-deploy-wl",
+			CreationTimestamp: metav1.NewTime(t0.Add(-2 * time.Second)),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Name:       rawDeployPod,
+			}},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{
+			QueueName: kueuev1beta2.LocalQueueName(rawLQBeta),
+			PodSets:   []kueuev1beta2.PodSet{{Name: "main", Count: 1}},
+		},
+		Status: kueuev1beta2.WorkloadStatus{
+			Admission: &kueuev1beta2.Admission{
+				ClusterQueue: kueuev1beta2.ClusterQueueReference(rawCQBeta),
+				PodSetAssignments: []kueuev1beta2.PodSetAssignment{{
+					Name:  "main",
+					Count: ptr.To(int32(1)),
+					Flavors: map[corev1.ResourceName]kueuev1beta2.ResourceFlavorReference{
+						"cpu": kueuev1beta2.ResourceFlavorReference(rawFlavorTPU),
+					},
+				}},
+			},
+			Conditions: []metav1.Condition{{
+				Type:               kueuev1beta2.WorkloadAdmitted,
+				Status:             metav1.ConditionTrue,
+				Reason:             "Admitted",
+				LastTransitionTime: metav1.NewTime(t0.Add(-1 * time.Second)),
+			}},
+		},
+	}
+
+	infraBgPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: rawSysInfraPod, Namespace: "infra-pods"},
+		Spec: corev1.PodSpec{
+			NodeName:   "kwok-node-0",
+			Containers: []corev1.Container{{Name: "pause", Image: DefaultPauseImage}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	kubeSysPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: rawKubeSysPod, Namespace: "kube-system"},
+		Spec: corev1.PodSpec{
+			NodeName:   "kwok-node-0",
+			Containers: []corev1.Container{{Name: "coredns", Image: testSecretImage}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	kubeClient := kubefake.NewSimpleClientset(
+		nsAlpha, nsBeta, nsInfra, nsDefault, nsKubeSys,
+		node0, deployObj, deployRS, deployPod, jsPod, jobObj, jobPod, infraBgPod, kubeSysPod,
+	)
+	kueueClient := kueuefake.NewSimpleClientset(rfGPU, rfTPU, cohort, cqAlpha, cqBeta, lqAlpha, lqBeta, jsWl, jobWl, deployWl)
+	jobsetClient := jobsetfake.NewSimpleClientset(jsObj)
+
+	infraLog, err := NewJSONEventLog(filepath.Join(tmpDir, "infra.json"))
+	if err != nil {
+		t.Fatalf("NewJSONEventLog infra: %v", err)
+	}
+	wfLog, err := NewJSONEventLog(filepath.Join(tmpDir, "workflows.json"))
+	if err != nil {
+		t.Fatalf("NewJSONEventLog workflows: %v", err)
+	}
+	execLog, err := NewJSONEventLog(filepath.Join(tmpDir, "execution-time.json"))
+	if err != nil {
+		t.Fatalf("NewJSONEventLog exec: %v", err)
+	}
+
+	saltSum := sha256.Sum256([]byte(rawSharedSaltSeed))
+	cfg := Config{
+		Interval:           time.Hour,
+		HashNames:          true,
+		FullAnonymization:  true,
+		DictionaryFile:     dictPath,
+		HashSalt:           saltSum[:],
+		InfraFile:          filepath.Join(tmpDir, "infra.json"),
+		WorkflowsFile:      filepath.Join(tmpDir, "workflows.json"),
+		ExecutionTimeFile:  filepath.Join(tmpDir, "execution-time.json"),
+		DisableKueueConfig: true,
+	}
+	scraper := NewScraper(cfg, kubeClient, kueueClient, jobsetClient, nil, infraLog, wfLog, execLog)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- scraper.Run(ctx) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if scraper.infraLog.Count() >= 10 && scraper.workflowsLog.Count() >= 3 && scraper.execTimeLog.Count() >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	finishedJobWl := jobWl.DeepCopy()
+	finishedJobWl.Status.Conditions = append(finishedJobWl.Status.Conditions, metav1.Condition{
+		Type:               kueuev1beta2.WorkloadFinished,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Succeeded",
+		Message:            "job " + rawJobName + " finished",
+		LastTransitionTime: metav1.NewTime(t0.Add(11 * time.Second)),
+	})
+	if _, err := kueueClient.KueueV1beta2().Workloads(rawNSBeta).UpdateStatus(ctx, finishedJobWl, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("UpdateStatus finished jobWl: %v", err)
+	}
+	deadlineFull := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadlineFull) {
+		if scraper.execTimeLog.Count() >= 4 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("scraper.Run returned error: %v", err)
+	}
+	if err := errors.Join(infraLog.Close(), wfLog.Close(), execLog.Close()); err != nil {
+		t.Fatalf("closing event logs: %v", err)
+	}
+
+	rawInfra, _ := os.ReadFile(cfg.InfraFile)
+	rawWf, _ := os.ReadFile(cfg.WorkflowsFile)
+	rawExec, _ := os.ReadFile(cfg.ExecutionTimeFile)
+	rawDict, err := os.ReadFile(dictPath)
+	if err != nil {
+		t.Fatalf("read dictionary file: %v", err)
+	}
+
+	// Verify 0600 permissions on dictionary file.
+	dictInfo, err := os.Stat(dictPath)
+	if err != nil {
+		t.Fatalf("stat dictionary file: %v", err)
+	}
+	if dictInfo.Mode().Perm() != 0o600 {
+		t.Errorf("expected dictionary permissions 0600, got %o", dictInfo.Mode().Perm())
+	}
+
+	// 1. Assert zero plaintext leakage across all 3 NDJSON logs (every testSecret* & raw infra identifier).
+	secretTokens := []string{
+		rawNSAlpha, rawNSBeta, rawCQAlpha, rawCQBeta, rawCohort, rawParentCohort,
+		rawLQAlpha, rawLQBeta, rawFlavorGPU, rawFlavorTPU,
+		rawJobSetName, rawJobSetRJ, rawFailRule, rawJobSetWl, rawJobSetPod,
+		rawJobName, rawJobWl, rawJobPod, rawDeployName, rawDeployRS, rawDeployWl, rawDeployPod,
+		rawSysInfraPod, rawKubeSysPod, rawSensitiveTeam, testSecretValue, testSecretImage,
+		"internal-prod-cluster",
+	}
+	for fname, content := range map[string]string{
+		"infra.json":          string(rawInfra),
+		"workflows.json":      string(rawWf),
+		"execution-time.json": string(rawExec),
+	} {
+		for _, tok := range secretTokens {
+			if strings.Contains(content, tok) {
+				t.Errorf("%s leaked plaintext token %q\n%s", fname, tok, content)
+			}
+		}
+	}
+
+	// 2. Assert dictionary format and completeness for deanonymization.
+	if strings.Contains(string(rawDict), "deployment-template:") {
+		t.Errorf("dictionary file polluted with internal deployment-template digest key:\n%s", string(rawDict))
+	}
+	anonToOrig := make(map[string]string)
+	origToAnon := make(map[string]string)
+	for _, line := range strings.Split(strings.TrimSuffix(string(rawDict), "\n"), "\n") {
+		fields := strings.SplitN(line, " ", 2)
+		if len(fields) != 2 || fields[0] == "" || fields[1] == "" {
+			t.Fatalf("invalid dictionary line %q", line)
+		}
+		anonToOrig[fields[0]] = fields[1]
+		origToAnon[fields[1]] = fields[0]
+	}
+	mustMapped := []string{
+		rawNSAlpha, rawNSBeta, rawCQAlpha, rawCQBeta, rawCohort, rawParentCohort,
+		rawLQAlpha, rawLQBeta, rawFlavorGPU, rawFlavorTPU,
+		rawJobSetName, rawJobSetRJ, rawFailRule, rawJobSetWl, rawJobSetPod,
+		rawJobName, rawJobWl, rawJobPod, rawDeployName, rawDeployWl, rawDeployPod,
+		rawSysInfraPod, rawKubeSysPod, rawSensitiveTeam,
+	}
+	for _, orig := range mustMapped {
+		anon, ok := origToAnon[orig]
+		if !ok || anon == "" || anon == orig {
+			t.Errorf("dictionary missing mapping for %q (got %q)", orig, anon)
+			continue
+		}
+		if len(validation.IsDNS1123Label(anon)) > 0 && !strings.HasPrefix(anon, "h_") && !strings.HasPrefix(anon, "r-") {
+			t.Errorf("anonymized name %q for %q is not a valid DNS label", anon, orig)
+		}
+	}
+	for _, preserved := range []string{"default", "infra-pods", "kube-system", "worker", "main"} {
+		if _, leaked := origToAnon[preserved]; leaked {
+			t.Errorf("preserved token %q should NOT appear anonymized in dictionary", preserved)
+		}
+	}
+
+	// 3. Assert cross-file referential integrity across infra.json, workflows.json, execution-time.json.
+	infraEvs := readJSONLines[map[string]any](t, rawInfra)
+	seenNS := make(map[string]map[string]any)
+	seenCQ := make(map[string]map[string]any)
+	seenLQ := make(map[string]map[string]any)
+	seenRF := make(map[string]map[string]any)
+	seenCohort := make(map[string]map[string]any)
+	seenPods := make(map[string]map[string]any)
+	for _, ev := range infraEvs {
+		pl := ev["payload"].(map[string]any)
+		kind, _ := pl["kind"].(string)
+		switch kind {
+		case "Namespace":
+			meta := pl["metadata"].(map[string]any)
+			seenNS[meta["name"].(string)] = pl
+		case "ClusterQueue":
+			meta := pl["metadata"].(map[string]any)
+			seenCQ[meta["name"].(string)] = pl
+		case "LocalQueue":
+			meta := pl["metadata"].(map[string]any)
+			seenLQ[meta["namespace"].(string)+"/"+meta["name"].(string)] = pl
+		case "ResourceFlavor":
+			meta := pl["metadata"].(map[string]any)
+			seenRF[meta["name"].(string)] = pl
+		case "Cohort":
+			meta := pl["metadata"].(map[string]any)
+			seenCohort[meta["name"].(string)] = pl
+		case "Pod":
+			if ev["eventType"] == string(EventNew) {
+				seenPods[pl["name"].(string)] = pl
+			}
+		}
+	}
+
+	// Tenant namespaces anonymized; system namespaces preserved.
+	for _, sysNS := range []string{"default", "infra-pods", "kube-system"} {
+		if seenNS[sysNS] == nil {
+			t.Errorf("expected preserved system Namespace %q in infra.json", sysNS)
+		}
+	}
+	anonNSAlpha := origToAnon[rawNSAlpha]
+	anonNSBeta := origToAnon[rawNSBeta]
+	nsAlphaLabels := (seenNS[anonNSAlpha]["metadata"].(map[string]any))["labels"].(map[string]any)
+	if nsAlphaLabels["kubernetes.io/metadata.name"] != anonNSAlpha {
+		t.Errorf("Namespace label kubernetes.io/metadata.name = %v, want %q", nsAlphaLabels["kubernetes.io/metadata.name"], anonNSAlpha)
+	}
+	if nsAlphaLabels["team"] != origToAnon[rawSensitiveTeam] {
+		t.Errorf("Namespace label team = %v, want %q", nsAlphaLabels["team"], origToAnon[rawSensitiveTeam])
+	}
+
+	// ResourceFlavors, Cohort, ClusterQueues, and LocalQueues cross-reference identically.
+	anonRFGPU := origToAnon[rawFlavorGPU]
+	anonRFTPU := origToAnon[rawFlavorTPU]
+	if seenRF[anonRFGPU] == nil || seenRF[anonRFTPU] == nil {
+		t.Fatalf("missing anonymized ResourceFlavors in infra.json: seen=%v", seenRF)
+	}
+	anonCohort := origToAnon[rawCohort]
+	cohortDoc := seenCohort[anonCohort]
+	if cohortDoc == nil {
+		t.Fatalf("missing anonymized Cohort %q", anonCohort)
+	}
+	cohortSpec := cohortDoc["spec"].(map[string]any)
+	if cohortSpec["parentName"] != origToAnon[rawParentCohort] {
+		t.Errorf("Cohort parentName = %v, want %q", cohortSpec["parentName"], origToAnon[rawParentCohort])
+	}
+	anonCQAlpha := origToAnon[rawCQAlpha]
+	cqAlphaSpec := seenCQ[anonCQAlpha]["spec"].(map[string]any)
+	if cqAlphaSpec["cohortName"] != anonCohort {
+		t.Errorf("ClusterQueue cohortName = %v, want %q", cqAlphaSpec["cohortName"], anonCohort)
+	}
+	nsSel := cqAlphaSpec["namespaceSelector"].(map[string]any)
+	if ml := nsSel["matchLabels"].(map[string]any); ml["kubernetes.io/metadata.name"] != anonNSAlpha || ml["team"] != origToAnon[rawSensitiveTeam] {
+		t.Errorf("ClusterQueue namespaceSelector matchLabels = %v", ml)
+	}
+	me := nsSel["matchExpressions"].([]any)[0].(map[string]any)["values"].([]any)
+	if me[0] != anonNSAlpha || me[1] != anonNSBeta || me[2] != "default" {
+		t.Errorf("ClusterQueue namespaceSelector matchExpressions values = %v", me)
+	}
+	cqFlavors := (((cqAlphaSpec["resourceGroups"].([]any)[0].(map[string]any))["flavors"].([]any))[0].(map[string]any))["name"]
+	if cqFlavors != anonRFGPU {
+		t.Errorf("ClusterQueue ResourceGroup flavor = %v, want %q", cqFlavors, anonRFGPU)
+	}
+	acOnFlavors := (((cqAlphaSpec["admissionChecksStrategy"].(map[string]any))["admissionChecks"].([]any)[0].(map[string]any))["onFlavors"].([]any))[0]
+	if acOnFlavors != anonRFGPU {
+		t.Errorf("ClusterQueue AdmissionChecksStrategy onFlavors[0] = %v, want %q", acOnFlavors, anonRFGPU)
+	}
+
+	anonCQBeta := origToAnon[rawCQBeta]
+	anonLQAlpha := origToAnon[rawLQAlpha]
+	anonLQBeta := origToAnon[rawLQBeta]
+	lqAlphaDoc := seenLQ[anonNSAlpha+"/"+anonLQAlpha]
+	if lqAlphaDoc == nil || (lqAlphaDoc["spec"].(map[string]any))["clusterQueue"] != anonCQAlpha {
+		t.Errorf("LocalQueue lqAlpha cross-reference mismatch: %+v", lqAlphaDoc)
+	}
+
+	// Pods in infra.json: tenant pods in anonymized namespaces; infra-pods & kube-system preserved.
+	if p := seenPods[origToAnon[rawJobSetPod]]; p == nil || p["namespace"] != anonNSAlpha || p["workloadName"] != origToAnon[rawJobSetWl] {
+		t.Errorf("JobSet pod payload mismatch: %+v", p)
+	}
+	if p := seenPods[origToAnon[rawSysInfraPod]]; p == nil || p["namespace"] != "infra-pods" {
+		t.Errorf("infra-pods pod namespace should remain 'infra-pods': %+v", p)
+	}
+	if p := seenPods[origToAnon[rawKubeSysPod]]; p == nil || p["namespace"] != "kube-system" {
+		t.Errorf("kube-system pod namespace should remain 'kube-system': %+v", p)
+	}
+
+	// Workflows in workflows.json reference anonymized queues, namespaces, selectors, and affinities.
+	wfEvs := readJSONLines[map[string]any](t, rawWf)
+	wfByKind := make(map[string]map[string]any)
+	for _, ev := range wfEvs {
+		pl := ev["payload"].(map[string]any)
+		wfByKind[pl["objectKind"].(string)] = pl
+	}
+	gotJS := wfByKind["JobSet"]
+	if gotJS["namespace"] != anonNSAlpha || gotJS["localQueueName"] != anonLQAlpha || gotJS["name"] != origToAnon[rawJobSetName] {
+		t.Errorf("JobSet WorkflowPayload mismatch: %+v", gotJS)
+	}
+	jsRawObj := gotJS["object"].(map[string]any)
+	jsMeta := jsRawObj["metadata"].(map[string]any)
+	if jsMeta["namespace"] != anonNSAlpha {
+		t.Errorf("JobSet object.metadata.namespace = %v, want %q", jsMeta["namespace"], anonNSAlpha)
+	}
+	if jsLbl := jsMeta["labels"].(map[string]any); jsLbl[KueueQueueLabel] != anonLQAlpha {
+		t.Errorf("JobSet queue label = %v, want %q", jsLbl[KueueQueueLabel], anonLQAlpha)
+	}
+	if jsAnn := jsMeta["annotations"].(map[string]any); jsAnn[KueueQueueLabel] != anonLQAlpha {
+		t.Errorf("JobSet queue annotation = %v, want %q", jsAnn[KueueQueueLabel], anonLQAlpha)
+	}
+	jsSpecMap := jsRawObj["spec"].(map[string]any)
+	failRule := (((jsSpecMap["failurePolicy"].(map[string]any))["rules"].([]any))[0]).(map[string]any)
+	if failRule["name"] != origToAnon[rawFailRule] {
+		t.Errorf("JobSet failurePolicy rule name = %v, want %q", failRule["name"], origToAnon[rawFailRule])
+	}
+	rj0 := (jsSpecMap["replicatedJobs"].([]any))[0].(map[string]any)
+	if rj0["name"] != origToAnon[rawJobSetRJ] {
+		t.Errorf("JobSet replicatedJob name = %v, want %q", rj0["name"], origToAnon[rawJobSetRJ])
+	}
+	podTerm := (((((((rj0["template"].(map[string]any))["spec"].(map[string]any))["template"].(map[string]any))["spec"].(map[string]any))["affinity"].(map[string]any))["podAffinity"].(map[string]any))["requiredDuringSchedulingIgnoredDuringExecution"].([]any))[0].(map[string]any)
+	termNS := podTerm["namespaces"].([]any)
+	if termNS[0] != anonNSAlpha || termNS[1] != "default" {
+		t.Errorf("PodAffinityTerm.Namespaces = %v, want [%q, \"default\"]", termNS, anonNSAlpha)
+	}
+	termNSSel := (podTerm["namespaceSelector"].(map[string]any))["matchLabels"].(map[string]any)
+	if termNSSel["kubernetes.io/metadata.name"] != anonNSAlpha {
+		t.Errorf("PodAffinityTerm.NamespaceSelector = %v, want %q", termNSSel, anonNSAlpha)
+	}
+	termLblSel := (podTerm["labelSelector"].(map[string]any))["matchLabels"].(map[string]any)
+	if termLblSel[KueueQueueLabel] != anonLQAlpha {
+		t.Errorf("PodAffinityTerm.LabelSelector = %v, want %q", termLblSel, anonLQAlpha)
+	}
+
+	gotDep := wfByKind["Deployment"]
+	depObjMap := gotDep["object"].(map[string]any)
+	depSel := (((depObjMap["spec"].(map[string]any))["selector"].(map[string]any))["matchLabels"].(map[string]any))
+	if depSel[KueueQueueLabel] != anonLQBeta || depSel["app"] != origToAnon[rawDeployName] {
+		t.Errorf("Deployment selector mismatch: %v", depSel)
+	}
+	depTplAnn := (((depObjMap["spec"].(map[string]any))["template"].(map[string]any))["metadata"].(map[string]any))["annotations"].(map[string]any)
+	if depTplAnn[KueueOptimizerDeploymentNameAnnot] != origToAnon[rawDeployName] {
+		t.Errorf("Deployment template annotation %s = %v, want %q", KueueOptimizerDeploymentNameAnnot, depTplAnn[KueueOptimizerDeploymentNameAnnot], origToAnon[rawDeployName])
+	}
+	if _, leaked := depTplAnn["kueue-optimizer.gke.io/original-owner-name"]; leaked {
+		t.Errorf("Deployment template leaked original-owner-name annotation: %v", depTplAnn)
+	}
+
+	// ExecutionTimeEvents reference anonymized namespaces, localQueues, clusterQueues, and flavors.
+	execEvs := readJSONLines[ExecutionTimeEvent](t, rawExec)
+	var sawJSExec, sawJobFullExec bool
+	for _, ev := range execEvs {
+		switch ev.Payload.WorkloadName {
+		case origToAnon[rawJobSetWl]:
+			sawJSExec = true
+			if ev.Payload.Namespace != anonNSAlpha ||
+				ev.Payload.LocalQueueName != anonLQAlpha ||
+				ev.Payload.ClusterQueueName != anonCQAlpha ||
+				ev.Payload.PodSetAssignments[0].Flavors["nvidia.com/gpu"] != kueuev1beta2.ResourceFlavorReference(anonRFGPU) {
+				t.Errorf("JobSet ExecutionTimePayload mismatch: %+v", ev.Payload)
+			}
+		case origToAnon[rawJobWl]:
+			if ev.EventType == ExecutionEventFull {
+				sawJobFullExec = true
+			}
+			if ev.Payload.Namespace != anonNSBeta ||
+				ev.Payload.LocalQueueName != anonLQBeta ||
+				ev.Payload.ClusterQueueName != anonCQBeta ||
+				ev.Payload.PodSetAssignments[0].Flavors["cpu"] != kueuev1beta2.ResourceFlavorReference(anonRFTPU) {
+				t.Errorf("Job ExecutionTimePayload mismatch: %+v", ev.Payload)
+			}
+		}
+	}
+	if !sawJSExec || !sawJobFullExec {
+		t.Fatalf("missing expected ExecutionTimeEvents: sawJSExec=%v sawJobFullExec=%v", sawJSExec, sawJobFullExec)
+	}
+
+	// 4. Plain --hash-names (FullAnonymization=false) MUST leave CQ/LQ/RF/Cohort/NS plaintext.
+	plainInfraHasher := NewSensitiveDataHasherWithOptions(HasherOptions{
+		Salt:              saltSum[:],
+		FullAnonymization: false,
+	})
+	plainCQ := SanitizeClusterQueue(cqAlpha, plainInfraHasher)
+	if (plainCQ["metadata"].(map[string]any))["name"] != rawCQAlpha {
+		t.Errorf("plain --hash-names must NOT hash ClusterQueue name: got %v", plainCQ["metadata"])
+	}
+	plainLQ := SanitizeLocalQueue(lqAlpha, plainInfraHasher)
+	if meta := plainLQ["metadata"].(map[string]any); meta["name"] != rawLQAlpha || meta["namespace"] != rawNSAlpha {
+		t.Errorf("plain --hash-names must NOT hash LocalQueue name/ns: got %v", meta)
 	}
 }

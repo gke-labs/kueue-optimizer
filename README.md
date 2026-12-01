@@ -66,6 +66,9 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │       └── test_testrunner_and_readme.py          # Unit tests for testrunner, generate_scenario_readme & shared helpers
 ├── testscenarios/
 │   ├── demo/                                      # Baseline 3-file scenario bundle (infra.json, workflows.json, execution-time.json, README.md, AGENTS.md)
+│   ├── full-anonymization-cohort-reclaim/         # Full-anonymization round-trip scenario: multi-NS Cohort borrowing & reclaim
+│   ├── full-anonymization-deployment-ns-selector/ # Full-anonymization round-trip scenario: ClusterQueue namespaceSelector, Deployment Upgrade & batch Job
+│   ├── full-anonymization-dual-flavor-tas-t0/     # Full-anonymization round-trip scenario: dual ResourceFlavors, 7-level TAS, t0 PodGroup & infra-pods
 │   ├── self-tests/                                # 95-scenario deterministic self-test suite (st01–st95) & generators
 │   │   ├── AGENTS.md                              # Paired cross-examination instructions for st01–st95
 │   │   ├── README.md                              # Catalog & pairing matrix for all 95 self-test scenarios
@@ -197,6 +200,9 @@ See [`scraper/README.md`](scraper/README.md) and [`scraper/SCRAPER-SCHEMA.md`](s
 ```bash
 make scraper-build
 ./scraper/cluster-scraper --duration 30m --hash-names --output-dir ./testscenarios/captured-run
+# Or anonymize ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and tenant Namespaces too,
+# saving a local confidential deanonymization dictionary:
+./scraper/cluster-scraper --duration 30m --full-anonymization --dictionary-file /tmp/anon-dict.txt --output-dir ./testscenarios/captured-run
 python3 deploy/scripts/generate_scenario_readme.py ./testscenarios/captured-run
 ```
 

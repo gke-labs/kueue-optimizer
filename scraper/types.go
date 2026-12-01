@@ -73,6 +73,8 @@ type Config struct {
 	Interval            time.Duration
 	Duration            time.Duration
 	HashNames           bool
+	FullAnonymization   bool
+	DictionaryFile      string
 	PauseImage          string
 	ExtraHashLabels     []string
 	HashSalt            []byte

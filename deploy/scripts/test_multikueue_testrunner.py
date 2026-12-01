@@ -2376,6 +2376,42 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
         plan = plan_creation_batch(_items([float(i) for i in range(30)]), None)
         self.assertEqual((len(plan.create_now), plan.deferred, plan.max_workers), (30, [], 24))
 
+    def test_scrapers_propagate_full_anonymization_and_per_cluster_dictionary_file(self) -> None:
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utmkfa", base_port=16560)
+        fake_chamber = SimpleNamespace(kubeconfig_path=Path("/nonexistent/kubeconfig"))
+        federation = SimpleNamespace(manager=fake_chamber, workers={w: fake_chamber for w in mk_b.worker_order})
+        dict_base = root / "dict" / "anon-map.txt"
+        args = SimpleNamespace(
+            scrape_output_dir=str(root / "scrapes"),
+            scraper_bin="cluster-scraper",
+            scrape_hash_names=False,
+            scrape_full_anonymization=True,
+            scrape_dictionary_file=str(dict_base),
+            scrape_interval_sec=30,
+        )
+        started: list[dict[str, Any]] = []
+
+        def _fake_start(_bin: Path, _kubeconfig: Path, out_dir: Path, **kwargs: Any) -> Any:
+            started.append({"dir": out_dir.name, **kwargs})
+            return SimpleNamespace(output_dir=out_dir, proc=mock.MagicMock(), log_fh=mock.MagicMock())
+
+        with (
+            mock.patch.object(multikueue_replay, "resolve_scraper_binary", return_value=Path("cluster-scraper")),
+            mock.patch.object(multikueue_replay, "start_cluster_scraper", side_effect=_fake_start),
+            mock.patch.object(multikueue_replay, "wait_for_scraper_t0_barrier"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            scrapers = multikueue_replay._start_scrapers(args, federation, mk_b)
+
+        self.assertEqual(len(scrapers), 3)
+        self.assertTrue(all(c["full_anonymization"] is True for c in started))
+        self.assertEqual(len({c["env"][HASH_SALT_ENV] for c in started}), 1)
+        self.assertEqual(
+            [Path(c["dictionary_file"]).name for c in started],
+            ["anon-map.management.txt", "anon-map.worker-01.txt", "anon-map.worker-02.txt"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

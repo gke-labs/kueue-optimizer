@@ -401,6 +401,10 @@ type Scraper struct {
 	manageJobsWithoutQueueName   bool                                // cached from Kueue Configuration
 	managedJobsNamespaceSelector labels.Selector                     // optional managedJobsNamespaceSelector from Kueue Configuration
 	namespaceLabels              map[string]map[string]string        // namespace name -> labels (including kubernetes.io/metadata.name)
+
+	dictMu          sync.Mutex
+	lastDictCount   int
+	dictWrittenOnce bool
 }
 
 // NewScraper initializes a new Scraper with the given clients and configuration.
@@ -429,8 +433,13 @@ func NewScraper(
 		}
 	}
 	var hasher SensitiveDataHasher = NoopHasher{}
-	if cfg.HashNames {
-		hasher = NewSensitiveDataHasher(cfg.ExtraHashLabels, cfg.HashSalt)
+	if cfg.HashNames || cfg.FullAnonymization {
+		hasher = NewSensitiveDataHasherWithOptions(HasherOptions{
+			ExtraLabels:       cfg.ExtraHashLabels,
+			Salt:              cfg.HashSalt,
+			FullAnonymization: cfg.FullAnonymization,
+			RecordDictionary:  cfg.DictionaryFile != "",
+		})
 	}
 	s := &Scraper{
 		cfg:                       cfg,
@@ -1227,6 +1236,63 @@ func (s *Scraper) Run(ctx context.Context) error {
 	}
 }
 
+func writeDictionaryFileAtomic(path string, entries []DictionaryEntry) error {
+	if path == "" {
+		return nil
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create directory for dictionary file %s: %w", path, err)
+		}
+	}
+	var b strings.Builder
+	for _, entry := range entries {
+		_, _ = fmt.Fprintf(&b, "%s %s\n", entry.Anonymized, entry.Original)
+	}
+	tmpPath := path + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open temp dictionary file %s: %w", tmpPath, err)
+	}
+	if _, err := f.WriteString(b.String()); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("write temp dictionary file %s: %w", tmpPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("sync temp dictionary file %s: %w", tmpPath, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp dictionary file %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename dictionary file %s -> %s: %w", tmpPath, path, err)
+	}
+	return nil
+}
+
+func (s *Scraper) syncDictionary() error {
+	if s.cfg.DictionaryFile == "" {
+		return nil
+	}
+	entries := DictionaryEntries(s.hasher)
+	s.dictMu.Lock()
+	defer s.dictMu.Unlock()
+	if s.dictWrittenOnce && len(entries) == s.lastDictCount {
+		return nil
+	}
+	if err := writeDictionaryFileAtomic(s.cfg.DictionaryFile, entries); err != nil {
+		return err
+	}
+	s.lastDictCount = len(entries)
+	s.dictWrittenOnce = true
+	return nil
+}
+
 func (s *Scraper) syncLogs() error {
 	var errs []error
 	for _, l := range []*JSONEventLog{s.infraLog, s.workflowsLog, s.execTimeLog} {
@@ -1237,6 +1303,11 @@ func (s *Scraper) syncLogs() error {
 				errs = append(errs, err)
 			}
 		}
+	}
+	if err := s.syncDictionary(); err != nil {
+		log.Printf("ERROR writing dictionary %s: %v", s.cfg.DictionaryFile, err)
+		s.recordIOError(err)
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
@@ -2685,7 +2756,7 @@ func buildScrapedPodPayloadPrecomputed(
 		APIVersion:       "v1",
 		Kind:             "Pod",
 		Name:             hasher.HashName(pod.Name),
-		Namespace:        pod.Namespace,
+		Namespace:        hashNamespace(hasher, pod.Namespace),
 		Placement:        pod.Spec.NodeName,
 		ResourceRequest:  pm.reqs,
 		SchedulingTime:   pm.schedTime,
@@ -3819,9 +3890,9 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 			wfPayload := WorkflowPayload{
 				ObjectKind:     p.kind,
 				Name:           p.displayName,
-				Namespace:      p.namespace,
+				Namespace:      hashNamespace(s.hasher, p.namespace),
 				CreationTime:   p.creationTime,
-				LocalQueueName: p.localQueueName,
+				LocalQueueName: hashLocalQueueName(s.hasher, p.localQueueName),
 				Object:         p.payload,
 			}
 			s.applyWorkflowLinkMeta(&wfPayload, clonedLink)
@@ -3897,9 +3968,9 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 				wfPayload := WorkflowPayload{
 					ObjectKind:     p.kind,
 					Name:           p.displayName,
-					Namespace:      p.namespace,
+					Namespace:      hashNamespace(s.hasher, p.namespace),
 					CreationTime:   p.creationTime,
-					LocalQueueName: lq,
+					LocalQueueName: hashLocalQueueName(s.hasher, lq),
 					Object:         p.payload,
 				}
 				s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
@@ -3946,9 +4017,9 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 		wfPayload := WorkflowPayload{
 			ObjectKind:     p.kind,
 			Name:           p.displayName,
-			Namespace:      p.namespace,
+			Namespace:      hashNamespace(s.hasher, p.namespace),
 			CreationTime:   p.creationTime,
-			LocalQueueName: lq,
+			LocalQueueName: hashLocalQueueName(s.hasher, lq),
 			Object:         p.payload,
 		}
 		s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
@@ -5143,12 +5214,12 @@ func (s *Scraper) buildExecTimeEventLocked(p execTimeEventParams) ExecutionTimeE
 			ExecutionType:             p.execType,
 			WorkloadName:              s.hasher.HashName(st.rawWorkloadName),
 			WorkloadUID:               s.hasher.HashName(st.rawWorkloadUID),
-			Namespace:                 st.namespace,
+			Namespace:                 hashNamespace(s.hasher, st.namespace),
 			OwnerKind:                 st.rawOwnerKind,
 			OwnerName:                 s.hasher.HashNameForKind(st.rawOwnerKind, st.rawOwnerName),
 			OwnerAPIVersion:           st.rawOwnerAPIVersion,
-			LocalQueueName:            st.localQueueName,
-			ClusterQueueName:          st.clusterQueueName,
+			LocalQueueName:            hashLocalQueueName(s.hasher, st.localQueueName),
+			ClusterQueueName:          hashClusterQueueName(s.hasher, st.clusterQueueName),
 			AssignedClusterName:       st.assignedClusterName,
 			NominatedClusterNames:     nominated,
 			MultiKueueOrigin:          st.multiKueueOrigin,
@@ -5386,9 +5457,9 @@ func (s *Scraper) emitSyntheticWorkflowUpdatesLocked(ownerKey, rawOwnerKind, raw
 		wfPayload := WorkflowPayload{
 			ObjectKind:     wfSt.kind,
 			Name:           wfSt.name,
-			Namespace:      wfSt.namespace,
+			Namespace:      hashNamespace(s.hasher, wfSt.namespace),
 			CreationTime:   wfSt.creationTime,
-			LocalQueueName: wfSt.localQueueName,
+			LocalQueueName: hashLocalQueueName(s.hasher, wfSt.localQueueName),
 			Object:         wfSt.lastPayload,
 		}
 		s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
@@ -6555,9 +6626,9 @@ func (s *Scraper) reconcileWorkflowDeletionsOnRelist(kind string, presentRawKeys
 		wfPayload := WorkflowPayload{
 			ObjectKind:     st.kind,
 			Name:           st.name,
-			Namespace:      st.namespace,
+			Namespace:      hashNamespace(s.hasher, st.namespace),
 			CreationTime:   st.creationTime,
-			LocalQueueName: st.localQueueName,
+			LocalQueueName: hashLocalQueueName(s.hasher, st.localQueueName),
 			Object:         st.lastPayload,
 		}
 		s.applyWorkflowLinkMeta(&wfPayload, st.linkMeta)

@@ -130,6 +130,8 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		duration          time.Duration
 		hashNames         bool
 		sha256Names       bool
+		fullAnonymization bool
+		dictionaryFile    string
 		pauseImage        string
 		extraHashLabels   csvLabelsFlag
 		outputDir         string
@@ -156,8 +158,10 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	fs.DurationVar(&duration, "duration", 0, "Optional total run duration (e.g. 5m; 0 runs until interrupted)")
 	fs.BoolVar(&hashNames, "hash-names", false, "Replace names of workloads, pods, jobs, jobsets, etc. and sensitive/workload label values with per-run HMAC-SHA256 hashes")
 	fs.BoolVar(&sha256Names, "sha256-names", false, "Alias for --hash-names")
+	fs.BoolVar(&fullAnonymization, "full-anonymization", false, "Implies --hash-names and also anonymizes ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system Namespaces (updating all workload/queue/selector references)")
+	fs.StringVar(&dictionaryFile, "dictionary-file", "", "Optional output path (or filename in --output-dir) writing '<anonymized> <original>' mappings for later deanonymization (requires --hash-names or --full-anonymization)")
 	fs.StringVar(&pauseImage, "pause-image", DefaultPauseImage, "Pause container image used to replace container command lines")
-	fs.Var(&extraHashLabels, "extra-hash-labels", "Comma-separated additional list of label keys or <domain>/* patterns to hash when --hash-names is enabled (may be repeated)")
+	fs.Var(&extraHashLabels, "extra-hash-labels", "Comma-separated additional list of label keys or <domain>/* patterns to hash when --hash-names or --full-anonymization is enabled (may be repeated)")
 	fs.StringVar(&outputDir, "output-dir", ".", "Directory where infra.json, workflows.json, and execution-time.json are created")
 	fs.StringVar(&infraFile, "infra-file", "infra.json", "Path (or filename in --output-dir) for infrastructure & pod scrape events")
 	fs.StringVar(&workflowsFile, "workflows-file", "workflows.json", "Path (or filename in --output-dir) for workflow creation/update events")
@@ -186,12 +190,20 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		return Config{}, 0, 0, fmt.Errorf("invalid --duration %s: must be >= 0", duration)
 	}
 
-	hashEnabled := hashNames || sha256Names
+	hashEnabled := hashNames || sha256Names || fullAnonymization
 	if len(extraHashLabels) > 0 && !hashEnabled {
 		if errOut != nil {
-			_, _ = fmt.Fprintln(errOut, "--extra-hash-labels requires --hash-names (or --sha256-names) to be enabled")
+			_, _ = fmt.Fprintln(errOut, "--extra-hash-labels requires --hash-names (or --full-anonymization) to be enabled")
 		}
-		return Config{}, 0, 0, fmt.Errorf("--extra-hash-labels requires --hash-names to be enabled")
+		return Config{}, 0, 0, fmt.Errorf("--extra-hash-labels requires --hash-names (or --full-anonymization) to be enabled")
+	}
+
+	trimmedDict := strings.TrimSpace(dictionaryFile)
+	if trimmedDict != "" && !hashEnabled {
+		if errOut != nil {
+			_, _ = fmt.Fprintln(errOut, "--dictionary-file requires --hash-names (or --sha256-names) or --full-anonymization to be enabled")
+		}
+		return Config{}, 0, 0, fmt.Errorf("--dictionary-file requires --hash-names or --full-anonymization to be enabled")
 	}
 
 	resolveOutputPath := func(dir, file string) string {
@@ -199,6 +211,22 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 			return file
 		}
 		return filepath.Join(dir, file)
+	}
+
+	infraPath := resolveOutputPath(outputDir, infraFile)
+	workflowsPath := resolveOutputPath(outputDir, workflowsFile)
+	execTimePath := resolveOutputPath(outputDir, executionTimeFile)
+	resolvedDict := ""
+	if trimmedDict != "" {
+		resolvedDict = resolveOutputPath(outputDir, trimmedDict)
+		if filepath.Clean(resolvedDict) == filepath.Clean(infraPath) ||
+			filepath.Clean(resolvedDict) == filepath.Clean(workflowsPath) ||
+			filepath.Clean(resolvedDict) == filepath.Clean(execTimePath) {
+			if errOut != nil {
+				_, _ = fmt.Fprintf(errOut, "--dictionary-file (%s) must not overlap trace output JSON files\n", resolvedDict)
+			}
+			return Config{}, 0, 0, fmt.Errorf("--dictionary-file (%s) must not overlap trace output JSON files", resolvedDict)
+		}
 	}
 
 	trimmedKueueNS := strings.TrimSpace(kueueNamespace)
@@ -211,11 +239,13 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		Interval:           interval,
 		Duration:           duration,
 		HashNames:          hashEnabled,
+		FullAnonymization:  fullAnonymization,
+		DictionaryFile:     resolvedDict,
 		PauseImage:         pauseImage,
 		ExtraHashLabels:    []string(extraHashLabels),
-		InfraFile:          resolveOutputPath(outputDir, infraFile),
-		WorkflowsFile:      resolveOutputPath(outputDir, workflowsFile),
-		ExecutionTimeFile:  resolveOutputPath(outputDir, executionTimeFile),
+		InfraFile:          infraPath,
+		WorkflowsFile:      workflowsPath,
+		ExecutionTimeFile:  execTimePath,
 		KueueNamespace:     trimmedKueueNS,
 		KueueConfigMapName: trimmedKueueCM,
 		DisableKueueConfig: disableKueueConfig,
@@ -234,9 +264,9 @@ func applyEnvConfig(cfg *Config, getenv func(string) string, errOut io.Writer) e
 		if trimmed == "" {
 			return fmt.Errorf("%s must not be whitespace-only", EnvHashSalt)
 		}
-		if !cfg.HashNames {
+		if !cfg.HashNames && !cfg.FullAnonymization {
 			if errOut != nil {
-				_, _ = fmt.Fprintf(errOut, "WARN %s is set while --hash-names is disabled; ignoring shared salt\n", EnvHashSalt)
+				_, _ = fmt.Fprintf(errOut, "WARN %s is set while --hash-names/--full-anonymization is disabled; ignoring shared salt\n", EnvHashSalt)
 			}
 		} else if len(cfg.HashSalt) == 0 {
 			if len(trimmed) < minHashSaltLength {
@@ -281,6 +311,9 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	b.WriteString(fmt.Sprintf("  1. %-22s : Nodes, Namespaces, RuntimeClasses, PriorityClasses, Kueue Configuration, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters (name/metadata only), and Scheduled/Running Pods\n", cfg.InfraFile))
 	b.WriteString(fmt.Sprintf("  2. %-22s : Jobs, JobSets, LeaderWorkerSets, Kueue-managed Deployments, RayJobs, RayClusters, and standalone Kueue-managed Pods\n", cfg.WorkflowsFile))
 	b.WriteString(fmt.Sprintf("  3. %-22s : Kueue Workload admission, partial execution (interrupted), and full execution (completed cleanly)\n", cfg.ExecutionTimeFile))
+	if cfg.DictionaryFile != "" {
+		b.WriteString(fmt.Sprintf("  *  %-22s : Deanonymization dictionary (<anonymized> <original> per line)\n", cfg.DictionaryFile))
+	}
 	b.WriteString("\n")
 	b.WriteString("Objects Being Scraped:\n")
 	b.WriteString("  - Nodes (v1/Node)                                        : Sanitized scheduling-relevant spec & status (watch)\n")
@@ -304,7 +337,7 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	b.WriteString("Information Omitted / Sanitized:\n")
 	b.WriteString("  - Nodes (in infra.json):\n")
 	b.WriteString("      * Retained spec/status: spec.{taints, unschedulable} and status.{capacity, allocatable, conditions, phase}\n")
-	b.WriteString("      * Omitted: status.{images, addresses, nodeInfo, volumesInUse, volumesAttached, daemonEndpoints, config, runtimeHandlers, features}, spec.{providerID, podCIDR, podCIDRs, configSource}, metadata.managedFields, cloud/cluster-identifying labels, and disallowed/sensitive annotations (sensitive/--extra-hash-labels label values hashed when --hash-names is enabled)\n")
+	b.WriteString("      * Omitted: status.{images, addresses, nodeInfo, volumesInUse, volumesAttached, daemonEndpoints, config, runtimeHandlers, features}, spec.{providerID, podCIDR, podCIDRs, configSource}, metadata.managedFields, cloud/cluster-identifying labels, and disallowed/sensitive annotations (sensitive/--extra-hash-labels label values hashed when --hash-names or --full-anonymization is enabled)\n")
 	b.WriteString("  - Queues, Topologies, MultiKueue CRs & Configuration (in infra.json):\n")
 	b.WriteString("      * Omitted: all .status subresources, WorkloadPriorityClass/PriorityClass descriptions, Namespace spec.finalizers, metadata.managedFields, cloud/cluster-identifying labels, and disallowed/sensitive annotations\n")
 	b.WriteString("      * MultiKueueCluster credentials/connections: spec.clusterSource (kubeConfig location/type & clusterProfileRef) and .status are ALWAYS stripped; Secrets, ClusterProfiles, tokens, and connection ConfigMaps are NEVER read, watched, or stored\n")
@@ -321,20 +354,30 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	b.WriteString("      * Secrets                        : Omitted (imagePullSecrets, secret volumes/env)\n")
 	b.WriteString("      * Environment variables          : Omitted (env, envFrom)\n")
 	b.WriteString("      * Annotations                    : Omitted unless domain is kubernetes.io, k8s.io, x-k8s.io, or kueue-optimizer.gke.io (excluding cluster.x-k8s.io/*, multicluster.x-k8s.io/*, chamber-internal hold/original-name keys, kubectl.kubernetes.io/last-applied-configuration, and raw kueue.x-k8s.io/multikueue-origin-uid)\n")
-	b.WriteString("      * Labels                         : Cloud/cluster-identifying labels stripped; values hashed with per-run HMAC-SHA256 when --hash-names is enabled if key matches sensitive user label list (owner, team, customer, ...), workload-name labels, or --extra-hash-labels (across metadata, selectors, and pod/node affinities)\n")
+	b.WriteString("      * Labels                         : Cloud/cluster-identifying labels stripped; values hashed with per-run HMAC-SHA256 when --hash-names or --full-anonymization is enabled if key matches sensitive user label list (owner, team, customer, ...), workload-name labels, or --extra-hash-labels (across metadata, selectors, and pod/node affinities)\n")
 	b.WriteString("      * Status & managedFields         : Omitted (stored as submitted to the cluster)\n")
 	b.WriteString("\n")
 	b.WriteString("SHA-256 Name Replacement & Label Hashing (HMAC-SHA256):\n")
-	b.WriteString(fmt.Sprintf("  - Enabled                            : %t\n", cfg.HashNames))
-	if cfg.HashNames {
+	hashEnabled := cfg.HashNames || cfg.FullAnonymization
+	b.WriteString(fmt.Sprintf("  - Enabled                            : %t\n", hashEnabled))
+	b.WriteString(fmt.Sprintf("  - Full Anonymization                 : %t\n", cfg.FullAnonymization))
+	if hashEnabled {
 		if cfg.UsingSharedHashSalt {
 			b.WriteString("  - Hash Salt Source                   : shared (KUEUE_OPTIMIZER_HASH_SALT)\n")
 		} else {
 			b.WriteString("  - Hash Salt Source                   : ephemeral per-run CSPRNG (256-bit)\n")
 		}
 	}
-	b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters\n")
-	b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, Nodes, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
+	if cfg.DictionaryFile != "" {
+		b.WriteString(fmt.Sprintf("  - Deanonymization Dictionary         : %s (mode 0600; NOT printed to logs)\n", cfg.DictionaryFile))
+	}
+	if cfg.FullAnonymization {
+		b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system Namespaces (plus queue/namespace labels & selectors)\n")
+		b.WriteString("  - Objects NEVER hashed (plain names) : Nodes, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters, and built-in system Namespaces (default, kube-system, kube-public, kube-node-lease, kueue-system, jobset-system, infra-pods)\n")
+	} else {
+		b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters\n")
+		b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, Nodes, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
+	}
 	b.WriteString("  - Plaintext topology/infra fields    : Node.metadata.name, cloud.google.com/gke-nodepool, topology.kubernetes.io/{region,zone}, and MultiKueueCluster.metadata.name stay plaintext (use --extra-hash-labels to hash additional labels)\n")
 	b.WriteString("  - Hashed label values (when enabled) : Sensitive organizational labels (owner, team, customer, ...), workload-referencing labels, and --extra-hash-labels\n")
 	b.WriteString("================================================================================\n")
@@ -436,13 +479,25 @@ func runMain(args []string, stdout, stderr io.Writer, getenv func(string) string
 		return 1
 	}
 
-	_, _ = fmt.Fprintf(
-		stdout,
-		"\nScraper finished cleanly. Events recorded: %s=%d, %s=%d, %s=%d\n",
-		cfg.InfraFile, infraLog.Count(),
-		cfg.WorkflowsFile, workflowsLog.Count(),
-		cfg.ExecutionTimeFile, execTimeLog.Count(),
-	)
+	if cfg.DictionaryFile != "" {
+		dictCount := len(DictionaryEntries(scraper.hasher))
+		_, _ = fmt.Fprintf(
+			stdout,
+			"\nScraper finished cleanly. Events recorded: %s=%d, %s=%d, %s=%d (dictionary=%s, entries=%d)\n",
+			cfg.InfraFile, infraLog.Count(),
+			cfg.WorkflowsFile, workflowsLog.Count(),
+			cfg.ExecutionTimeFile, execTimeLog.Count(),
+			cfg.DictionaryFile, dictCount,
+		)
+	} else {
+		_, _ = fmt.Fprintf(
+			stdout,
+			"\nScraper finished cleanly. Events recorded: %s=%d, %s=%d, %s=%d\n",
+			cfg.InfraFile, infraLog.Count(),
+			cfg.WorkflowsFile, workflowsLog.Count(),
+			cfg.ExecutionTimeFile, execTimeLog.Count(),
+		)
+	}
 	return 0
 }
 
