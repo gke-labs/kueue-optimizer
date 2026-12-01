@@ -404,6 +404,10 @@ spec:
       operator: NotIn
       values:
       - "true"
+    - key: .metadata.annotations["kueue-optimizer.gke.io/hold-pod-completion"]
+      operator: NotIn
+      values:
+      - "true"
   delay:
     durationMilliseconds: 10000
     durationFrom:
