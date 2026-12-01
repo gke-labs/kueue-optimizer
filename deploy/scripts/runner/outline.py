@@ -24,6 +24,7 @@ from chamber.manifests import AdmissionFairSharingConfig, WaitForPodsReadyConfig
 from chamber.parsers import calc_summary_stats, format_duration_hms, parse_k8s_quantity
 from chamber.scenario import DEFAULT_INTERRUPTED_DURATION_MULTIPLIER, extract_workflow_pods_and_requests
 from runner.loader import InitialPodSpec, ScenarioBundle, ScheduledWorkflowItem
+from runner.scrape_interval import planned_active_raw_span_sec
 
 
 _IGNORE_NODE_LABEL_KEYS: frozenset[str] = frozenset(
@@ -268,15 +269,7 @@ def _print_timeline_and_index(
     arrival_window_raw = max(0.0, last_raw_off - first_raw_off)
     arrival_window_wall = max(0.0, last_wall_off - first_wall_off)
 
-    est_min_finish_raw = max(
-        (w.raw_offset_sec + w.execution_duration_sec for w in bundle.scheduled_workflows),
-        default=0.0,
-    )
-    raw_exec_span = (
-        max(0.0, idx.last_event_epoch - bundle.effective_start_epoch)
-        if idx.last_event_epoch is not None
-        else est_min_finish_raw
-    )
+    raw_exec_span = planned_active_raw_span_sec(bundle)
     comp_exec_span = raw_exec_span / speedup
 
     print("")
@@ -367,8 +360,17 @@ def _print_timeline_and_index(
             f"[{reasons_desc}] -> replay policy: {pol_desc}"
         )
     if bundle.scheduled_infra_events:
+        kind_counts: dict[str, int] = {}
+        for ie in bundle.scheduled_infra_events:
+            k_lbl = ie.object_kind or "Infra"
+            kind_counts[k_lbl] = kind_counts.get(k_lbl, 0) + 1
+        if len(kind_counts) == 1 and "Node" in kind_counts:
+            kind_desc = "Node lifecycle event(s)"
+        else:
+            breakdown = ", ".join(f"{k}={v}" for k, v in sorted(kind_counts.items()))
+            kind_desc = f"infrastructure lifecycle event(s) ({breakdown})"
         print(
-            f"      Dynamic Infra Events  : {len(bundle.scheduled_infra_events)} post-t0 Node lifecycle event(s) scheduled"
+            f"      Dynamic Infra Events  : {len(bundle.scheduled_infra_events)} post-t0 {kind_desc} scheduled"
         )
 
 
@@ -377,7 +379,9 @@ def _print_nodes_and_initial_usage(
     node_summary: _ClusterNodeSummary,
     init_usage: _InitialUsageSummary,
 ) -> None:
-    total_init_pods = bundle.initial_workload_pods_count + len(bundle.initial_pods)
+    pg_init_pods = sum(len(w.pods) for w in bundle.initial_workloads)
+    dep_init_pods = sum(d.admitted_replicas for d in bundle.initial_deployments)
+    total_init_pods = pg_init_pods + dep_init_pods + len(bundle.initial_pods)
     cpu_util_pct = (100.0 * init_usage.cpu_used / node_summary.total_cpu) if node_summary.total_cpu > 0 else 0.0
     mem_util_pct = (
         (100.0 * init_usage.mem_used_gi / node_summary.total_mem_gi) if node_summary.total_mem_gi > 0 else 0.0
@@ -431,12 +435,22 @@ def _print_nodes_and_initial_usage(
         if bundle.expired_initial_pods_count > 0
         else ""
     )
-    if bundle.initial_workloads:
+    if bundle.initial_workloads or bundle.initial_deployments:
+        breakdown_parts: list[str] = []
+        if bundle.initial_workloads:
+            breakdown_parts.append(
+                f"{len(bundle.initial_workloads)} pre-admitted Kueue PodGroup workload(s) [{pg_init_pods} pod(s)]"
+            )
+        if bundle.initial_deployments:
+            breakdown_parts.append(
+                f"{len(bundle.initial_deployments)} pre-admitted Deployment(s) [{dep_init_pods} pod(s)]"
+            )
+        breakdown_parts.append(
+            f"{len(bundle.initial_pods)} non-Kueue pod(s) in '{bundle.infra_pods_namespace}'"
+        )
         print(
             f"      Initial Usage at Start: {total_init_pods} running pod(s) "
-            f"({len(bundle.initial_workloads)} pre-admitted Kueue PodGroup workload(s) "
-            f"[{bundle.initial_workload_pods_count} pod(s)] + {len(bundle.initial_pods)} non-Kueue pod(s) in "
-            f"'{bundle.infra_pods_namespace}') across {active_init_nodes}/{len(bundle.nodes)} active node(s) "
+            f"({' + '.join(breakdown_parts)}) across {active_init_nodes}/{len(bundle.nodes)} active node(s) "
             f"({len(bundle.nodes) - active_init_nodes} idle){expired_note}"
         )
     else:

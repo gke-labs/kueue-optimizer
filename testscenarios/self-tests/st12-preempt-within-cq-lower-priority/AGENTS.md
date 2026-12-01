@@ -15,7 +15,7 @@
 - **Title**: Immediate Intra-CQ Preemption (`withinClusterQueue: LowerPriority` — Twin of st11)
 - **Primary Verification Target**: Direct A/B twin of `st11` enabling `withinClusterQueue: LowerPriority`: verifies eviction counters, `p-high` near-zero wait, and requeued completion
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st12` (`--namespace kueue-optimizer-chamber-st12`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16412` | Prometheus `19059` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16412` | Prometheus `19059` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st11-preempt-within-cq-never`](../st11-preempt-within-cq-never/AGENTS.md), [`st37-t0-preempt-within-cq-lower-priority-resubmit`](../st37-t0-preempt-within-cq-lower-priority-resubmit/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST12 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st12' (API port 16412, Prom port 19059):
@@ -76,10 +76,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st11-preempt-within-cq-never --namespace kueue-optimizer-chamber-st11 --port 16411`
 - **Cross-Examination Assertion**: `st12` MUST emit exact `4` evictions (`Unique workloads evicted once = 4`) and `< 2.0s` wait for `p-high` vs. `0` evictions and `~22s` wait in `st11`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `80%–95%` (`st12`) vs. `~77%–82% (1,280/1,600 TPU-s)` (`st11`)
+  - `Sec 5.1 Quota Util`: `~70%–80% (75.9% theoretical incl. the 4 aborted 8s runs)` (`st12`) vs. `~77%–82% (1,280/1,600 TPU-s)` (`st11`)
   - `Sec 5.2 Wait Time`: `p-high wait < 2.0s` (`st12`) vs. `p-high wait ~22s` (`st11`)
   - `Sec 5.3 Evictions`: `4 evictions (4 unique)` (`st12`) vs. `0 evictions` (`st11`)
-  - `Sec 5.4 Effective Sat`: `~68%–88% (after requeue)` (`st12`) vs. `~77%–82% (Excluded: 0)` (`st11`)
+  - `Sec 5.4 Effective Sat`: `~62%–69% (69.0% theoretical: 1,280 / 1,856 TPU-s after requeue)` (`st12`) vs. `~77%–82% (Excluded: 0)` (`st11`)
 
 ### Pair: `st12-preempt-within-cq-lower-priority` (`kueue-optimizer-chamber-st12`) ↔ [`st37-t0-preempt-within-cq-lower-priority-resubmit`](../st37-t0-preempt-within-cq-lower-priority-resubmit/AGENTS.md) (`kueue-optimizer-chamber-st37`) — Scheduled `JobSet` Preemption (`st12`) vs. Bootstrapped `t0` `PodGroup` Preemption + Resubmit (`st37`) Pair
 
@@ -87,10 +87,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st37-t0-preempt-within-cq-lower-priority-resubmit --no-skip-initial-offset --namespace kueue-optimizer-chamber-st37 --port 16437`
 - **Cross-Examination Assertion**: Both `st12` and `st37` record exact `4` `InClusterQueue` evictions, `< 2.5s` `p-high` wait, and `12` completed workloads (`Excluded: 0`).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `80%–95%` (`st12`) vs. `~82%–96%` (`st37`)
+  - `Sec 5.1 Quota Util`: `~70%–80% (75.9% theoretical incl. the 4 aborted 8s runs)` (`st12`) vs. `~75%–81% (78.3% theoretical incl. the 4 aborted 11s runs)` (`st37`)
   - `Sec 5.2 Wait Time`: `p-high wait < 2.0s` (`st12`) vs. `p-high wait < 2.5s` (`st37`)
   - `Sec 5.3 Evictions`: `4 evictions (4 unique)` (`st12`) vs. `4 evictions (InClusterQueue, p-low)` (`st37`)
-  - `Sec 5.4 Effective Sat`: `~68%–88% (after requeue)` (`st12`) vs. `~70%–86% (12 completed after resubmit)` (`st37`)
+  - `Sec 5.4 Effective Sat`: `~62%–69% (69.0% theoretical: 1,280 / 1,856 TPU-s after requeue)` (`st12`) vs. `~62%–68% (67.9% theoretical: 1,152 / 1,696 TPU-s; 12 completed after resubmit)` (`st37`)
 
 ---
 
@@ -103,10 +103,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `80%–95%` |
+| **Section `5.1` Quota Utilization** | `~70%–80% (75.9% theoretical incl. the 4 aborted 8s runs)` |
 | **Section `5.2` Queue Wait Time** | `p-high wait < 2.0s` |
 | **Section `5.3` Evictions & Reclaims** | `4 evictions (4 unique)` |
-| **Section `5.4` Effective Saturation** | `~68%–88% (after requeue)` |
+| **Section `5.4` Effective Saturation** | `~62%–69% (69.0% theoretical: 1,280 / 1,856 TPU-s after requeue)` |
 
 ### Detailed Metric Checkpoints
 
@@ -114,6 +114,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - `Section 3 Histogram (kueue_pods_ready_to_evicted_time_seconds)`: `P50 ≈ 8s` (evicted `8s` after starting at `t=0s`).
 - `Section 5.2 (Wait Time)`: `p-high` wait drops from `~22s` (`st11`) down to **`< 2.0s`**.
 - `Section 5.3 (Total Evictions and Reclaims)`: `Total Evictions = 4`, `Unique workloads evicted once = 4` (no thrashing).
+- `Section 5.4`: **`~62%–69%`**. The 4 preempted `p-low` jobs restart their full `30s` at `t=28s`, so the makespan is `58s` and the ceiling is `1,280 / (32 × 58) = 69.0%`.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

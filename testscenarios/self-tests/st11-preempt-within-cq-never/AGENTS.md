@@ -8,6 +8,22 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `55s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `105s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~77%–82% (Excluded: 0)` | `73.5%` | `77.0%` |
+>
+> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st11-preempt-within-cq-never --speedup 0.5 --namespace kueue-optimizer-chamber-st11 --port 16411`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st11-preempt-within-cq-never`
@@ -15,7 +31,7 @@
 - **Title**: Intra-CQ Preemption Disabled Control (`withinClusterQueue: Never`)
 - **Primary Verification Target**: Baseline control for `st12`: high-priority arrivals wait patiently without preempting running low-priority jobs
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st11` (`--namespace kueue-optimizer-chamber-st11`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16411` | Prometheus `19058` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16411` | Prometheus `19058` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st12-preempt-within-cq-lower-priority`](../st12-preempt-within-cq-lower-priority/AGENTS.md), [`st36-t0-preempt-within-cq-never`](../st36-t0-preempt-within-cq-never/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST11 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st11' (API port 16411, Prom port 19058):
@@ -76,10 +92,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412`
 - **Cross-Examination Assertion**: `Sec 5.3 Evictions` flips from `0` (`st11`) to `4` (`st12`), and `Sec 5.2` wait time for `p-high (1000)` drops from `~22s` (`st11`) to `< 2.0s` (`st12`).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~77%–82% (1,280/1,600 TPU-s)` (`st11`) vs. `80%–95%` (`st12`)
+  - `Sec 5.1 Quota Util`: `~77%–82% (1,280/1,600 TPU-s)` (`st11`) vs. `~70%–80% (75.9% theoretical incl. the 4 aborted 8s runs)` (`st12`)
   - `Sec 5.2 Wait Time`: `p-high wait ~22s` (`st11`) vs. `p-high wait < 2.0s` (`st12`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st11`) vs. `4 evictions (4 unique)` (`st12`)
-  - `Sec 5.4 Effective Sat`: `~77%–82% (Excluded: 0)` (`st11`) vs. `~68%–88% (after requeue)` (`st12`)
+  - `Sec 5.4 Effective Sat`: `~77%–82% (Excluded: 0)` (`st11`) vs. `~62%–69% (69.0% theoretical: 1,280 / 1,856 TPU-s after requeue)` (`st12`)
 
 ### Pair: `st11-preempt-within-cq-never` (`kueue-optimizer-chamber-st11`) ↔ [`st36-t0-preempt-within-cq-never`](../st36-t0-preempt-within-cq-never/AGENTS.md) (`kueue-optimizer-chamber-st36`) — Fresh `t=0s` Non-Preemptive Control (`st11`) vs. Bootstrapped `t0` `PodGroup` Control (`st36`) Pair
 

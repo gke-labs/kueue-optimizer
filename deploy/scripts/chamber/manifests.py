@@ -16,17 +16,27 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import re
 from typing import Any
 
+import yaml
+
 from chamber.constants import (
     DEFAULT_FAIR_SHARING_PREEMPTION_STRATEGIES,
     DEFAULT_FLAVOR_NAME,
+    DEFAULT_MULTIKUEUE_DISPATCHER_NAME,
+    DEFAULT_MULTIKUEUE_GC_INTERVAL_SEC,
+    DEFAULT_MULTIKUEUE_MIN_GC_INTERVAL_WALL_SEC,
+    DEFAULT_MULTIKUEUE_MIN_WORKER_LOST_WALL_SEC,
+    DEFAULT_MULTIKUEUE_ORIGIN,
+    DEFAULT_MULTIKUEUE_WORKER_LOST_TIMEOUT_SEC,
+    MULTIKUEUE_PART_OF_LABEL_VALUE,
 )
 from chamber.parsers import parse_duration_seconds, parse_k8s_quantity
-from chamber.yaml_utils import to_clean_yaml
 
 
 DEFAULT_WAIT_FOR_PODS_READY_TIMEOUT_SEC = 1800.0  # 30m default in Kueue > v0.19
@@ -34,6 +44,8 @@ DEFAULT_WAIT_FOR_PODS_READY_MIN_WALL_SEC = 2.0
 DEFAULT_WAIT_FOR_PODS_READY_MAX_DURATION_FRACTION = 0.5
 DEFAULT_AFS_SAMPLING_INTERVAL_SEC = 300.0
 DEFAULT_AFS_MIN_SAMPLING_WALL_SEC = 0.5
+
+_UNSET: Any = object()
 
 VALID_FAIR_SHARING_STRATEGY_SETS: tuple[tuple[str, ...], ...] = (
     ("LessThanOrEqualToFinalShare",),
@@ -931,6 +943,155 @@ def resolve_admission_fair_sharing_config(
 
 
 @dataclass
+class MultiKueueConfigSettings:
+    """Resolved Kueue `multiKueue` Configuration section adjusted for --speedup."""
+
+    configured: bool = False
+    origin: str | None = None
+    raw_gc_interval_sec: float | None = None
+    effective_gc_interval_sec: float | None = None
+    raw_worker_lost_timeout_sec: float | None = None
+    effective_worker_lost_timeout_sec: float | None = None
+    dispatcher_name: str | None = None
+    external_frameworks: list[dict[str, Any]] | None = None
+    incremental_dispatcher_config: dict[str, Any] | None = None
+
+    def summary_str(self) -> str:
+        if not self.configured:
+            return "default"
+        parts: list[str] = []
+        if self.effective_worker_lost_timeout_sec is not None:
+            parts.append(
+                f"workerLostTimeout={format_go_duration_seconds(self.effective_worker_lost_timeout_sec)}"
+                + (
+                    f" (raw {format_go_duration_seconds(self.raw_worker_lost_timeout_sec)})"
+                    if self.raw_worker_lost_timeout_sec is not None
+                    else ""
+                )
+            )
+        if self.effective_gc_interval_sec is not None:
+            parts.append(
+                f"gcInterval={format_go_duration_seconds(self.effective_gc_interval_sec)}"
+                + (
+                    f" (raw {format_go_duration_seconds(self.raw_gc_interval_sec)})"
+                    if self.raw_gc_interval_sec is not None
+                    else ""
+                )
+            )
+        if self.origin:
+            parts.append(f"origin={self.origin}")
+        if self.dispatcher_name:
+            parts.append(f"dispatcher={self.dispatcher_name}")
+        if self.incremental_dispatcher_config:
+            step_size = self.incremental_dispatcher_config.get("stepSize")
+            if step_size is not None:
+                parts.append(f"incrementalStepSize={step_size}")
+        return ", ".join(parts) if parts else "default"
+
+
+def resolve_multikueue_config(
+    *,
+    scenario_multikueue: dict[str, Any] | None = None,
+    raw_worker_lost_timeout: str | float | None = None,
+    raw_gc_interval: str | float | None = None,
+    origin: str | None = None,
+    dispatcher_name: str | None = None,
+    speedup: float = 1.0,
+    min_worker_lost_wall_sec: float = DEFAULT_MULTIKUEUE_MIN_WORKER_LOST_WALL_SEC,
+    min_gc_interval_wall_sec: float = DEFAULT_MULTIKUEUE_MIN_GC_INTERVAL_WALL_SEC,
+) -> MultiKueueConfigSettings:
+    """Resolve `Configuration.multiKueue` with --speedup scaling for timeouts/intervals."""
+    base_mk = scenario_multikueue or {}
+    has_any = any(
+        x is not None
+        for x in (raw_worker_lost_timeout, raw_gc_interval, origin, dispatcher_name)
+    ) or bool(base_mk)
+    if not has_any:
+        return MultiKueueConfigSettings(configured=False)
+
+    eff_speedup = max(1e-6, float(speedup))
+
+    def _parse_dur_field(val: Any, field_name: str) -> float | None:
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            raise ValueError(f"Invalid multiKueue.{field_name}: boolean {val!r} is not a duration")
+        if isinstance(val, (int, float)):
+            fval = float(val)
+        else:
+            parsed = parse_duration_seconds(str(val))
+            if parsed is None:
+                raise ValueError(f"Invalid multiKueue.{field_name}: {val!r}")
+            fval = parsed
+        if not math.isfinite(fval) or fval < 0:
+            raise ValueError(f"multiKueue.{field_name} must be a finite duration >= 0, got {val!r}")
+        return fval
+
+    wlt_src = raw_worker_lost_timeout if raw_worker_lost_timeout is not None else base_mk.get("workerLostTimeout")
+    raw_wlt = _parse_dur_field(wlt_src, "workerLostTimeout")
+    if raw_wlt is None:
+        eff_wlt = None
+    elif raw_wlt == 0.0:
+        eff_wlt = 0.0
+    else:
+        eff_wlt = max(float(min_worker_lost_wall_sec), raw_wlt / eff_speedup)
+
+    gc_src = raw_gc_interval if raw_gc_interval is not None else base_mk.get("gcInterval")
+    raw_gc = _parse_dur_field(gc_src, "gcInterval")
+    if raw_gc is None:
+        eff_gc = None
+    elif raw_gc == 0.0:
+        eff_gc = 0.0
+    else:
+        eff_gc = max(float(min_gc_interval_wall_sec), raw_gc / eff_speedup)
+
+    eff_origin = origin if origin is not None else (str(base_mk["origin"]).strip() if base_mk.get("origin") else None)
+    eff_disp = (
+        dispatcher_name
+        if dispatcher_name is not None
+        else (str(base_mk["dispatcherName"]).strip() if base_mk.get("dispatcherName") else None)
+    )
+    ext_fws = base_mk.get("externalFrameworks")
+    parsed_ext_fws: list[dict[str, Any]] | None = None
+    if ext_fws is not None:
+        if not isinstance(ext_fws, list):
+            raise ValueError("multiKueue.externalFrameworks must be a list of objects")
+        for idx, item in enumerate(ext_fws):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"multiKueue.externalFrameworks[{idx}] must be a mapping/object, got {type(item).__name__}"
+                )
+        parsed_ext_fws = [dict(x) for x in ext_fws] if ext_fws else None
+
+    inc_disp_raw = base_mk.get("incrementalDispatcherConfig")
+    parsed_inc_disp: dict[str, Any] | None = None
+    if inc_disp_raw is not None:
+        if not isinstance(inc_disp_raw, dict):
+            raise ValueError(
+                f"multiKueue.incrementalDispatcherConfig must be a mapping, got {type(inc_disp_raw).__name__}"
+            )
+        if "stepSize" in inc_disp_raw and inc_disp_raw["stepSize"] is not None:
+            ss = inc_disp_raw["stepSize"]
+            if isinstance(ss, bool) or not isinstance(ss, int) or ss < 1:
+                raise ValueError(
+                    f"multiKueue.incrementalDispatcherConfig.stepSize must be an integer >= 1, got {ss!r}"
+                )
+        parsed_inc_disp = dict(inc_disp_raw) if inc_disp_raw else None
+
+    return MultiKueueConfigSettings(
+        configured=True,
+        origin=eff_origin,
+        raw_gc_interval_sec=raw_gc,
+        effective_gc_interval_sec=eff_gc,
+        raw_worker_lost_timeout_sec=raw_wlt,
+        effective_worker_lost_timeout_sec=eff_wlt,
+        dispatcher_name=eff_disp,
+        external_frameworks=parsed_ext_fws,
+        incremental_dispatcher_config=parsed_inc_disp,
+    )
+
+
+@dataclass
 class KueueScenarioConfiguration:
     """Validated Kueue `Configuration` statement extracted from a test scenario (`infra.json` or `kueue-config.json`)."""
 
@@ -938,6 +1099,7 @@ class KueueScenarioConfiguration:
     fair_sharing_strategies: tuple[str, ...] = DEFAULT_FAIR_SHARING_PREEMPTION_STRATEGIES
     afs_raw: dict[str, Any] | None = None
     wfpr_raw: dict[str, Any] | None = None
+    multikueue_raw: dict[str, Any] | None = None
     feature_gates: dict[str, bool] = field(default_factory=dict)
     raw_feature_gates: dict[str, bool] = field(default_factory=dict)
     feature_gate_warnings: tuple[str, ...] = ()
@@ -1051,11 +1213,18 @@ def parse_kueue_configuration_payload(
     if mjwqn_raw is not None and not isinstance(mjwqn_raw, bool):
         raise ValueError(f"{source_desc}: manageJobsWithoutQueueName must be a boolean")
 
+    mk_raw = doc.get("multiKueue")
+    if mk_raw is not None:
+        if not isinstance(mk_raw, dict):
+            raise ValueError(f"{source_desc}: multiKueue must be a mapping or null")
+        resolve_multikueue_config(scenario_multikueue=mk_raw, speedup=1.0)
+
     return KueueScenarioConfiguration(
         fair_sharing_enabled=fs_enabled,
         fair_sharing_strategies=fs_strategies,
         afs_raw=dict(afs_raw) if isinstance(afs_raw, dict) and afs_raw else None,
         wfpr_raw=wfpr_clean,
+        multikueue_raw=dict(mk_raw) if isinstance(mk_raw, dict) and mk_raw else None,
         feature_gates=fg_sanitized,
         raw_feature_gates=raw_fg_copy,
         feature_gate_warnings=tuple(fg_warnings),
@@ -1210,6 +1379,7 @@ def build_cluster_queue_manifest(
     enable_preemption: bool = True,
     enable_fair_sharing: bool = True,
     fair_sharing_weight: int | str | None = None,
+    admission_checks: list[str] | tuple[str, ...] | str | None = None,
 ) -> dict[str, Any]:
     covered = [r["name"] for r in resources]
     spec: dict[str, Any] = {
@@ -1243,6 +1413,24 @@ def build_cluster_queue_manifest(
                 "policy": "LowerPriority",
             }
         spec["preemption"] = preemption_spec
+    if admission_checks:
+        raw_checks = [admission_checks] if isinstance(admission_checks, str) else list(admission_checks)
+        seen_checks: set[str] = set()
+        checks: list[dict[str, str]] = []
+        for ac in raw_checks:
+            ac_name = str(ac).strip()
+            if not ac_name:
+                continue
+            if ac_name in seen_checks:
+                raise ValueError(f"Duplicate AdmissionCheck name in ClusterQueue '{name}': '{ac_name}'")
+            seen_checks.add(ac_name)
+            checks.append({"name": ac_name})
+        if len(checks) > 64:
+            raise ValueError(
+                f"ClusterQueue '{name}' specifies {len(checks)} admissionChecks (Kueue CRD maximum is 64)"
+            )
+        if checks:
+            spec["admissionChecksStrategy"] = {"admissionChecks": checks}
     return {
         "apiVersion": "kueue.x-k8s.io/v1beta2",
         "kind": "ClusterQueue",
@@ -1261,6 +1449,101 @@ def build_local_queue_manifest(name: str, namespace: str, cluster_queue: str) ->
         },
         "spec": {
             "clusterQueue": cluster_queue,
+        },
+    }
+
+
+def build_multikueue_kubeconfig_secret_manifest(
+    name: str,
+    kubeconfig_yaml: str,
+    namespace: str = "kueue-system",
+) -> dict[str, Any]:
+    """Build a Secret storing a MultiKueue worker kubeconfig under key 'kubeconfig'."""
+    encoded = base64.b64encode(kubeconfig_yaml.encode("utf-8")).decode("ascii")
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {
+                "app.kubernetes.io/part-of": MULTIKUEUE_PART_OF_LABEL_VALUE,
+            },
+        },
+        "type": "Opaque",
+        "data": {
+            "kubeconfig": encoded,
+        },
+    }
+
+
+def build_multikueue_cluster_manifest(name: str, secret_name: str) -> dict[str, Any]:
+    """Build a Kueue MultiKueueCluster manifest pointing at a kubeconfig Secret."""
+    return {
+        "apiVersion": "kueue.x-k8s.io/v1beta2",
+        "kind": "MultiKueueCluster",
+        "metadata": {
+            "name": name,
+        },
+        "spec": {
+            "clusterSource": {
+                "kubeConfig": {
+                    "locationType": "Secret",
+                    "location": secret_name,
+                }
+            }
+        },
+    }
+
+
+def build_multikueue_config_manifest(name: str, clusters: list[str] | tuple[str, ...] | str) -> dict[str, Any]:
+    """Build a Kueue MultiKueueConfig manifest enumerating worker MultiKueueCluster names (1..20 unique)."""
+    raw_clusters = [clusters] if isinstance(clusters, str) else list(clusters)
+    clean_clusters: list[str] = []
+    seen: set[str] = set()
+    for c in raw_clusters:
+        cname = str(c).strip()
+        if not cname:
+            continue
+        if cname in seen:
+            raise ValueError(f"Duplicate cluster name in MultiKueueConfig '{name}': '{cname}'")
+        seen.add(cname)
+        clean_clusters.append(cname)
+    if not (1 <= len(clean_clusters) <= 20):
+        raise ValueError(
+            f"MultiKueueConfig '{name}' must specify between 1 and 20 unique clusters, got {len(clean_clusters)}"
+        )
+    return {
+        "apiVersion": "kueue.x-k8s.io/v1beta2",
+        "kind": "MultiKueueConfig",
+        "metadata": {
+            "name": name,
+        },
+        "spec": {
+            "clusters": clean_clusters,
+        },
+    }
+
+
+def build_multikueue_admission_check_manifest(
+    name: str,
+    config_name: str,
+    controller_name: str = "kueue.x-k8s.io/multikueue",
+) -> dict[str, Any]:
+    """Build a Kueue AdmissionCheck configured for MultiKueue."""
+    return {
+        "apiVersion": "kueue.x-k8s.io/v1beta2",
+        "kind": "AdmissionCheck",
+        "metadata": {
+            "name": name,
+        },
+        "spec": {
+            "controllerName": controller_name,
+            "parameters": {
+                "apiGroup": "kueue.x-k8s.io",
+                "kind": "MultiKueueConfig",
+                "name": config_name,
+            },
         },
     }
 
@@ -1311,17 +1594,166 @@ def patch_registry_manifest(base_dst: Path, node_port: int, memory_limit: str) -
     reg_yaml.write_text(reg_text, encoding="utf-8")
 
 
-def _insert_top_level_kueue_config_block(cfg_text: str, block_lines: list[str]) -> str:
-    block = "\n".join(block_lines) + "\n"
-    if re.search(r"^internalCertManagement:", cfg_text, flags=re.MULTILINE):
-        return re.sub(
-            r"^internalCertManagement:",
-            f"{block}internalCertManagement:",
-            cfg_text,
-            count=1,
-            flags=re.MULTILINE,
+def render_kueue_controller_config(
+    base_dst: Path,
+    *,
+    enable_fair_sharing: bool | Any = _UNSET,
+    fair_sharing_strategies: tuple[str, ...] | list[str] | None = None,
+    afs_cfg: AdmissionFairSharingConfig | None | Any = _UNSET,
+    wfpr_cfg: WaitForPodsReadyConfig | None | Any = _UNSET,
+    mk_cfg: MultiKueueConfigSettings | None | Any = _UNSET,
+    feature_gates: dict[str, bool] | None | Any = _UNSET,
+    kueue_build_dir: Path | str | None = None,
+    allow_unknown_feature_gates: bool = False,
+    emit_feature_gate_warnings: bool = True,
+    resources_block: dict[str, Any] | None | Any = _UNSET,
+    manage_jobs_without_queue_name: bool | None | Any = _UNSET,
+    integrations_frameworks: list[str] | tuple[str, ...] | str | None | Any = _UNSET,
+) -> tuple[str | None, dict[str, bool]]:
+    """Render Kueue `controller_manager_config.yaml` in a single structured YAML pass.
+
+    Only sections whose arguments are passed (not `_UNSET`) are modified; sibling keys
+    (such as `integrations.podOptions`) and any extra YAML documents are preserved cleanly.
+    Returns `(rendered_yaml_text_or_none, sanitized_feature_gates)`.
+    """
+    sanitized_fg: dict[str, bool] = {}
+    if feature_gates is not _UNSET:
+        sanitized_fg, fg_warnings = sanitize_kueue_feature_gates(
+            feature_gates,
+            kueue_build_dir=kueue_build_dir,
+            allow_unknown=allow_unknown_feature_gates,
         )
-    return cfg_text.rstrip("\n") + "\n" + block
+        if emit_feature_gate_warnings:
+            for warn_msg in fg_warnings:
+                print(f"WARN: {warn_msg}", flush=True)
+
+    cfg_yaml = base_dst / "config" / "controller_manager_config.yaml"
+    if not cfg_yaml.exists():
+        return None, sanitized_fg
+
+    raw_text = cfg_yaml.read_text(encoding="utf-8")
+    docs = [d for d in yaml.safe_load_all(raw_text) if d is not None]
+    if not docs:
+        docs = [{}]
+
+    target_idx = 0
+    for i, d in enumerate(docs):
+        if isinstance(d, dict) and d.get("kind") == "Configuration":
+            target_idx = i
+            break
+    cfg: dict[str, Any] = dict(docs[target_idx]) if isinstance(docs[target_idx], dict) else {}
+
+    # Keep internalCertManagement at the bottom if present, matching the default file layout.
+    has_internal_cert = "internalCertManagement" in cfg
+    internal_cert_val = cfg.pop("internalCertManagement", None) if has_internal_cert else None
+
+    if enable_fair_sharing is not _UNSET:
+        cfg.pop("fairSharing", None)
+        if enable_fair_sharing:
+            resolved_strats = parse_fair_sharing_strategies(fair_sharing_strategies)
+            cfg["fairSharing"] = {"preemptionStrategies": list(resolved_strats)}
+
+    if afs_cfg is not _UNSET:
+        cfg.pop("admissionFairSharing", None)
+        if afs_cfg is not None and afs_cfg.enabled:
+            afs_block: dict[str, Any] = {
+                "usageHalfLifeTime": format_go_duration_seconds(afs_cfg.effective_usage_half_life_sec),
+                "usageSamplingInterval": format_go_duration_seconds(afs_cfg.effective_usage_sampling_interval_sec),
+            }
+            if afs_cfg.resource_weights:
+                afs_block["resourceWeights"] = {
+                    rk: (int(round(rv)) if abs(rv - round(rv)) < 1e-9 else float(rv))
+                    for rk, rv in sorted(afs_cfg.resource_weights.items())
+                }
+            cfg["admissionFairSharing"] = afs_block
+
+    if wfpr_cfg is not _UNSET:
+        cfg.pop("waitForPodsReady", None)
+        if wfpr_cfg is not None and wfpr_cfg.enabled and wfpr_cfg.configured:
+            wfpr_block: dict[str, Any] = {
+                "timeout": format_go_duration_seconds(wfpr_cfg.effective_timeout_sec),
+            }
+            if wfpr_cfg.effective_recovery_timeout_sec is not None:
+                wfpr_block["recoveryTimeout"] = format_go_duration_seconds(wfpr_cfg.effective_recovery_timeout_sec)
+            if wfpr_cfg.effective_unscheduled_timeout_sec is not None:
+                wfpr_block["unscheduledTimeout"] = format_go_duration_seconds(wfpr_cfg.effective_unscheduled_timeout_sec)
+            if wfpr_cfg.block_admission is not None:
+                wfpr_block["blockAdmission"] = bool(wfpr_cfg.block_admission)
+            has_req = (
+                wfpr_cfg.requeuing_timestamp != "Eviction"
+                or wfpr_cfg.backoff_limit_count is not None
+                or wfpr_cfg.effective_backoff_base_sec is not None
+                or wfpr_cfg.effective_backoff_max_sec is not None
+            )
+            if has_req:
+                req_block: dict[str, Any] = {"timestamp": wfpr_cfg.requeuing_timestamp}
+                if wfpr_cfg.backoff_limit_count is not None:
+                    req_block["backoffLimitCount"] = int(wfpr_cfg.backoff_limit_count)
+                if wfpr_cfg.effective_backoff_base_sec is not None:
+                    req_block["backoffBaseSeconds"] = int(wfpr_cfg.effective_backoff_base_sec)
+                if wfpr_cfg.effective_backoff_max_sec is not None:
+                    req_block["backoffMaxSeconds"] = int(wfpr_cfg.effective_backoff_max_sec)
+                wfpr_block["requeuingStrategy"] = req_block
+            cfg["waitForPodsReady"] = wfpr_block
+
+    if mk_cfg is not _UNSET:
+        cfg.pop("multiKueue", None)
+        if mk_cfg is not None and mk_cfg.configured:
+            mk_block: dict[str, Any] = {}
+            if mk_cfg.effective_gc_interval_sec is not None:
+                mk_block["gcInterval"] = format_go_duration_seconds(mk_cfg.effective_gc_interval_sec)
+            if mk_cfg.origin:
+                mk_block["origin"] = mk_cfg.origin
+            if mk_cfg.effective_worker_lost_timeout_sec is not None:
+                mk_block["workerLostTimeout"] = format_go_duration_seconds(mk_cfg.effective_worker_lost_timeout_sec)
+            if mk_cfg.dispatcher_name:
+                mk_block["dispatcherName"] = mk_cfg.dispatcher_name
+            if mk_cfg.external_frameworks:
+                mk_block["externalFrameworks"] = [dict(x) for x in mk_cfg.external_frameworks]
+            if mk_cfg.incremental_dispatcher_config:
+                mk_block["incrementalDispatcherConfig"] = dict(mk_cfg.incremental_dispatcher_config)
+            if mk_block:
+                cfg["multiKueue"] = mk_block
+
+    if feature_gates is not _UNSET:
+        cfg.pop("featureGates", None)
+        if sanitized_fg:
+            cfg["featureGates"] = {k: bool(sanitized_fg[k]) for k in sorted(sanitized_fg)}
+
+    if resources_block is not _UNSET:
+        cfg.pop("resources", None)
+        if resources_block:
+            cfg["resources"] = dict(resources_block)
+
+    if manage_jobs_without_queue_name is not _UNSET:
+        cfg.pop("manageJobsWithoutQueueName", None)
+        if manage_jobs_without_queue_name is not None:
+            cfg["manageJobsWithoutQueueName"] = bool(manage_jobs_without_queue_name)
+
+    if integrations_frameworks is not _UNSET and integrations_frameworks:
+        raw_fws = (
+            [integrations_frameworks]
+            if isinstance(integrations_frameworks, str)
+            else list(integrations_frameworks)
+        )
+        clean_fws = [str(fw).strip() for fw in raw_fws if str(fw).strip()]
+        if clean_fws:
+            existing_int = cfg.get("integrations")
+            int_block = dict(existing_int) if isinstance(existing_int, dict) else {}
+            int_block["frameworks"] = clean_fws
+            cfg["integrations"] = int_block
+
+    if has_internal_cert:
+        cfg["internalCertManagement"] = internal_cert_val
+
+    docs[target_idx] = cfg
+    rendered = (
+        yaml.safe_dump(docs[0], sort_keys=False)
+        if len(docs) == 1
+        else yaml.safe_dump_all(docs, sort_keys=False)
+    )
+    cfg_yaml.write_text(rendered, encoding="utf-8")
+    return rendered, sanitized_fg
 
 
 def patch_kueue_fair_sharing_config(
@@ -1330,25 +1762,11 @@ def patch_kueue_fair_sharing_config(
     strategies: tuple[str, ...] | list[str] | None = None,
 ) -> None:
     """Enable (with configurable preemptionStrategies) or disable global FairSharing in controller_manager_config.yaml."""
-    cfg_yaml = base_dst / "config" / "controller_manager_config.yaml"
-    if not cfg_yaml.exists():
-        return
-    cfg_text = cfg_yaml.read_text(encoding="utf-8")
-    cfg_text = re.sub(
-        r"^fairSharing:[ \t]*(?:#[^\n]*)?\n(?:[ \t]+[^\n]*\n|-+[ \t]*[^\n]*\n)*",
-        "",
-        cfg_text,
-        flags=re.MULTILINE,
+    render_kueue_controller_config(
+        base_dst,
+        enable_fair_sharing=enable_fair_sharing,
+        fair_sharing_strategies=strategies,
     )
-    if enable_fair_sharing:
-        resolved_strats = parse_fair_sharing_strategies(strategies)
-        fs_lines = [
-            "fairSharing:",
-            "  preemptionStrategies:",
-            *[f"  - {s}" for s in resolved_strats],
-        ]
-        cfg_text = _insert_top_level_kueue_config_block(cfg_text, fs_lines)
-    cfg_yaml.write_text(cfg_text, encoding="utf-8")
 
 
 def patch_kueue_admission_fair_sharing_config(
@@ -1356,29 +1774,7 @@ def patch_kueue_admission_fair_sharing_config(
     afs_cfg: AdmissionFairSharingConfig | None,
 ) -> None:
     """Configure or remove admissionFairSharing in controller_manager_config.yaml."""
-    cfg_yaml = base_dst / "config" / "controller_manager_config.yaml"
-    if not cfg_yaml.exists():
-        return
-    cfg_text = cfg_yaml.read_text(encoding="utf-8")
-    cfg_text = re.sub(
-        r"^admissionFairSharing:[ \t]*(?:#[^\n]*)?\n(?:[ \t]+[^\n]*\n|-+[ \t]*[^\n]*\n)*",
-        "",
-        cfg_text,
-        flags=re.MULTILINE,
-    )
-    if afs_cfg is not None and afs_cfg.enabled:
-        afs_lines = [
-            "admissionFairSharing:",
-            f"  usageHalfLifeTime: {format_go_duration_seconds(afs_cfg.effective_usage_half_life_sec)}",
-            f"  usageSamplingInterval: {format_go_duration_seconds(afs_cfg.effective_usage_sampling_interval_sec)}",
-        ]
-        if afs_cfg.resource_weights:
-            afs_lines.append("  resourceWeights:")
-            for rk, rv in sorted(afs_cfg.resource_weights.items()):
-                val_str = str(int(rv)) if abs(rv - round(rv)) < 1e-9 else f"{rv:g}"
-                afs_lines.append(f"    {rk}: {val_str}")
-        cfg_text = _insert_top_level_kueue_config_block(cfg_text, afs_lines)
-    cfg_yaml.write_text(cfg_text, encoding="utf-8")
+    render_kueue_controller_config(base_dst, afs_cfg=afs_cfg)
 
 
 def patch_kueue_extra_configuration_fields(
@@ -1388,31 +1784,21 @@ def patch_kueue_extra_configuration_fields(
     manage_jobs_without_queue_name: bool | None = None,
 ) -> None:
     """Apply optional `resources` and `manageJobsWithoutQueueName` fields into controller_manager_config.yaml."""
-    cfg_yaml = base_dst / "config" / "controller_manager_config.yaml"
-    if not cfg_yaml.exists():
+    render_kueue_controller_config(
+        base_dst,
+        resources_block=resources_block,
+        manage_jobs_without_queue_name=manage_jobs_without_queue_name,
+    )
+
+
+def patch_kueue_integrations_frameworks_config(
+    base_dst: Path,
+    frameworks: list[str] | tuple[str, ...] | str | None,
+) -> None:
+    """Replace `integrations.frameworks` in controller_manager_config.yaml when explicit frameworks are set."""
+    if not frameworks:
         return
-    cfg_text = cfg_yaml.read_text(encoding="utf-8")
-    cfg_text = re.sub(
-        r"^resources:[ \t]*(?:#[^\n]*)?\n(?:[ \t]+[^\n]*\n|-+[ \t]*[^\n]*\n)*",
-        "",
-        cfg_text,
-        flags=re.MULTILINE,
-    )
-    cfg_text = re.sub(
-        r"^manageJobsWithoutQueueName:[ \t]*[^\n]*\n",
-        "",
-        cfg_text,
-        flags=re.MULTILINE,
-    )
-    if resources_block:
-        res_yaml = to_clean_yaml({"resources": resources_block})
-        cfg_text = _insert_top_level_kueue_config_block(cfg_text, res_yaml.splitlines())
-    if manage_jobs_without_queue_name is not None:
-        cfg_text = _insert_top_level_kueue_config_block(
-            cfg_text,
-            [f"manageJobsWithoutQueueName: {str(bool(manage_jobs_without_queue_name)).lower()}"],
-        )
-    cfg_yaml.write_text(cfg_text, encoding="utf-8")
+    render_kueue_controller_config(base_dst, integrations_frameworks=frameworks)
 
 
 def patch_kueue_wait_for_pods_ready_config(
@@ -1420,48 +1806,15 @@ def patch_kueue_wait_for_pods_ready_config(
     wfpr_cfg: WaitForPodsReadyConfig | None,
 ) -> None:
     """Configure or remove waitForPodsReady in controller_manager_config.yaml."""
-    cfg_yaml = base_dst / "config" / "controller_manager_config.yaml"
-    if not cfg_yaml.exists():
-        return
-    cfg_text = cfg_yaml.read_text(encoding="utf-8")
-    cfg_text = re.sub(
-        r"^waitForPodsReady:[ \t]*(?:#[^\n]*)?\n(?:[ \t]+[^\n]*\n|-+[ \t]*[^\n]*\n)*",
-        "",
-        cfg_text,
-        flags=re.MULTILINE,
-    )
-    if wfpr_cfg is not None and wfpr_cfg.enabled and wfpr_cfg.configured:
-        lines = [
-            "waitForPodsReady:",
-            f"  timeout: {format_go_duration_seconds(wfpr_cfg.effective_timeout_sec)}",
-        ]
-        if wfpr_cfg.effective_recovery_timeout_sec is not None:
-            lines.append(
-                f"  recoveryTimeout: {format_go_duration_seconds(wfpr_cfg.effective_recovery_timeout_sec)}"
-            )
-        if wfpr_cfg.effective_unscheduled_timeout_sec is not None:
-            lines.append(
-                f"  unscheduledTimeout: {format_go_duration_seconds(wfpr_cfg.effective_unscheduled_timeout_sec)}"
-            )
-        if wfpr_cfg.block_admission is not None:
-            lines.append(f"  blockAdmission: {str(bool(wfpr_cfg.block_admission)).lower()}")
-        has_req = (
-            wfpr_cfg.requeuing_timestamp != "Eviction"
-            or wfpr_cfg.backoff_limit_count is not None
-            or wfpr_cfg.effective_backoff_base_sec is not None
-            or wfpr_cfg.effective_backoff_max_sec is not None
-        )
-        if has_req:
-            lines.append("  requeuingStrategy:")
-            lines.append(f"    timestamp: {wfpr_cfg.requeuing_timestamp}")
-            if wfpr_cfg.backoff_limit_count is not None:
-                lines.append(f"    backoffLimitCount: {int(wfpr_cfg.backoff_limit_count)}")
-            if wfpr_cfg.effective_backoff_base_sec is not None:
-                lines.append(f"    backoffBaseSeconds: {int(wfpr_cfg.effective_backoff_base_sec)}")
-            if wfpr_cfg.effective_backoff_max_sec is not None:
-                lines.append(f"    backoffMaxSeconds: {int(wfpr_cfg.effective_backoff_max_sec)}")
-        cfg_text = _insert_top_level_kueue_config_block(cfg_text, lines)
-    cfg_yaml.write_text(cfg_text, encoding="utf-8")
+    render_kueue_controller_config(base_dst, wfpr_cfg=wfpr_cfg)
+
+
+def patch_kueue_multikueue_config(
+    base_dst: Path,
+    mk_cfg: MultiKueueConfigSettings | None,
+) -> None:
+    """Configure or remove `multiKueue` block in controller_manager_config.yaml."""
+    render_kueue_controller_config(base_dst, mk_cfg=mk_cfg)
 
 
 def patch_kueue_feature_gates_config(
@@ -1473,30 +1826,13 @@ def patch_kueue_feature_gates_config(
     emit_warnings: bool = True,
 ) -> dict[str, bool]:
     """Validate, sanitize, and write (or remove) featureGates in controller_manager_config.yaml."""
-    sanitized_fg, fg_warnings = sanitize_kueue_feature_gates(
-        feature_gates,
+    _, sanitized_fg = render_kueue_controller_config(
+        base_dst,
+        feature_gates=feature_gates,
         kueue_build_dir=kueue_build_dir,
-        allow_unknown=allow_unknown,
+        allow_unknown_feature_gates=allow_unknown,
+        emit_feature_gate_warnings=emit_warnings,
     )
-    if emit_warnings:
-        for warn_msg in fg_warnings:
-            print(f"WARN: {warn_msg}", flush=True)
-    cfg_yaml = base_dst / "config" / "controller_manager_config.yaml"
-    if not cfg_yaml.exists():
-        return sanitized_fg
-    cfg_text = cfg_yaml.read_text(encoding="utf-8")
-    cfg_text = re.sub(
-        r"^featureGates:[ \t]*(?:#[^\n]*)?\n(?:[ \t]+[^\n]*\n|-+[ \t]*[^\n]*\n)*",
-        "",
-        cfg_text,
-        flags=re.MULTILINE,
-    )
-    if sanitized_fg:
-        lines = ["featureGates:"]
-        for k in sorted(sanitized_fg):
-            lines.append(f"  {k}: {str(bool(sanitized_fg[k])).lower()}")
-        cfg_text = _insert_top_level_kueue_config_block(cfg_text, lines)
-    cfg_yaml.write_text(cfg_text, encoding="utf-8")
     return sanitized_fg
 
 

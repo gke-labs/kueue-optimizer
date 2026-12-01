@@ -15,7 +15,7 @@
 - **Title**: 160-Node, 1,140-Workload 4-CQ TAS Preemption-Based Fair Sharing
 - **Primary Verification Target**: TAS counterpart to `st49`: verifies `InCohortFairSharing` + TAS domain eviction & reassignment across `160` nodes (`40` racks, `1,280` TPUs) and `1,140` TAS workloads
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st58` (`--namespace kueue-optimizer-chamber-st58`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16458` | Prometheus `19105` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16458` | Prometheus `19105` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st49-scale-quota-fair-sharing-160n-1160w`](../st49-scale-quota-fair-sharing-160n-1160w/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST58 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st58' (API port 16458, Prom port 19105):
@@ -67,11 +67,11 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: 7-level TAS (`st58`, `1,140` workloads) vs. quota-only (`st49`, `1,160` workloads) on `160` nodes (`1,280` TPUs).
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st49-scale-quota-fair-sharing-160n-1160w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st49 --port 16449`
-- **Cross-Examination Assertion**: Both trigger `~120` `InCohortFairSharing` evictions against `t0` monopolizer `PodGroup`s so all 4 CQs converge to `320` TPUs (`25%` each).
+- **Cross-Examination Assertion**: Both trigger `>= 120` `InCohortFairSharing` evictions (`120` `t0` monopolizer `PodGroup`s at `t=3s`) so all 4 CQs converge to `320` TPUs (`25%` each).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort ~75%–95%, 4 TAS CQs equalized ~320 TPUs` (`st58`) vs. `Cohort ~75%–95%, 4 CQs equalized ~320 TPUs` (`st49`)
   - `Sec 5.2 Wait Time`: `fs2..fs4 burst waits < 6s` (`st58`) vs. `q2..q4 burst waits < 6s` (`st49`)
-  - `Sec 5.3 Evictions`: `~120 InCohortFairSharing TAS evictions` (`st58`) vs. `~120 InCohortFairSharing evictions` (`st49`)
+  - `Sec 5.3 Evictions`: `>= 120 InCohortFairSharing TAS evictions (120 t0 PodGroups at t=3s)` (`st58`) vs. `>= 120 InCohortFairSharing evictions (120 t0 PodGroups at t=3s)` (`st49`)
   - `Sec 5.4 Effective Sat`: `~60%–88% (1,140 completed)` (`st58`) vs. `~60%–88% (1,160 completed)` (`st49`)
 
 ---
@@ -87,13 +87,13 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | :--- | :--- |
 | **Section `5.1` Quota Utilization** | `Cohort ~75%–95%, 4 TAS CQs equalized ~320 TPUs` |
 | **Section `5.2` Queue Wait Time** | `fs2..fs4 burst waits < 6s` |
-| **Section `5.3` Evictions & Reclaims** | `~120 InCohortFairSharing TAS evictions` |
+| **Section `5.3` Evictions & Reclaims** | `>= 120 InCohortFairSharing TAS evictions (120 t0 PodGroups at t=3s)` |
 | **Section `5.4` Effective Saturation** | `~60%–88% (1,140 completed)` |
 
 ### Detailed Metric Checkpoints
 
-- `Section 5.3`: **`~120`** `InCohortFairSharing` TAS evictions.
-- `Section 5.4`: `Qualifying Workloads: 1140 (completed=1140)`.
+- `Section 5.3`: **`>= 120`** `InCohortFairSharing` TAS evictions: exactly `120` `t0` TAS `PodGroup`s of `cq-tas-fs1` at `t=3s`, then further Fair Sharing preemptions between the four queues while the later arrival waves rebalance (total `~170–195` at the documented length, `248` in a 15-minute chamber).
+- `Section 5.4`: `Qualifying Workloads: 1140 (completed=1140)`. At the documented length, `1–4` of the workloads were reported as `Excluded` in some validation runs although every workload finished; this did not occur in the 15-minute runs.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

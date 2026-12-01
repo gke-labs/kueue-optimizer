@@ -15,7 +15,7 @@
 - **Title**: 144-Node, 1,116-Workload Quota-Only Cohort Borrowing (`200%`) & Instant Reclamation
 - **Primary Verification Target**: Verifies Cohort borrowing (`1,152/576 = 200%`) at `t0` across `144` nodes and exact `72`-workload (`576`-TPU) reclamation when `cq-scale-lender` arrives at `t=3s`
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st48` (`--namespace kueue-optimizer-chamber-st48`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16448` | Prometheus `19095` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16448` | Prometheus `19095` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st57-scale-tas-cohort-borrow-reclaim-128n-1088w`](../st57-scale-tas-cohort-borrow-reclaim-128n-1088w/AGENTS.md), [`st49-scale-quota-fair-sharing-160n-1160w`](../st49-scale-quota-fair-sharing-160n-1160w/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST48 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st48' (API port 16448, Prom port 19095):
@@ -72,24 +72,24 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ### Pair: `st48-scale-quota-cohort-reclaim-144n-1116w` (`kueue-optimizer-chamber-st48`) ↔ [`st57-scale-tas-cohort-borrow-reclaim-128n-1088w`](../st57-scale-tas-cohort-borrow-reclaim-128n-1088w/AGENTS.md) (`kueue-optimizer-chamber-st57`) — Quota-Only (`144` Nodes) vs. TAS (`128` Nodes) Cohort Borrowing & Reclamation Pair
 
-- **Controlled Variable Changed**: Quota-only Cohort borrowing (`1,152/576 = 200%`, `72` reclaims in `st48`) vs. TAS Cohort borrowing (`1,024/512 = 200%`, `64` reclaims in `st57`).
+- **Controlled Variable Changed**: Quota-only Cohort borrowing (`1,152/576 = 200%`, `>= 72` reclaims in `st48`) vs. TAS Cohort borrowing (`1,024/512 = 200%`, `>= 64` reclaims in `st57`).
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st57-scale-tas-cohort-borrow-reclaim-128n-1088w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st57 --port 16457`
-- **Cross-Examination Assertion**: Both hit `200.0%` borrower `Sec 5.1` at `t0` and reclaim exact `50%` of cluster TPUs (`72` vs. `64` `8`-TPU `t0` `PodGroup`s) within `< 5s` of lender arrival.
+- **Cross-Examination Assertion**: Both hit `200.0%` borrower `Sec 5.1` at `t0` and reclaim at least `50%` of cluster TPUs (`>= 72` vs. `>= 64` `8`-TPU `t0` `PodGroup`s at `t=3s`, plus any later-wave reclaims) within `< 5s` of lender arrival.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-scale-borrower P90/P99=200%, Cohort ~75%–95%` (`st48`) vs. `cq-tas-borrower P90/P99=200%, Cohort ~75%–95%` (`st57`)
+  - `Sec 5.1 Quota Util`: `cq-scale-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st48`) vs. `cq-tas-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st57`)
   - `Sec 5.2 Wait Time`: `t=3s lender burst waits < 5s` (`st48`) vs. `t=3s lender TAS burst waits < 5s` (`st57`)
-  - `Sec 5.3 Evictions`: `72 Cohort reclaims (72 unique)` (`st48`) vs. `64 TAS Cohort reclaims (64 unique)` (`st57`)
-  - `Sec 5.4 Effective Sat`: `~62%–90% (1,116 completed)` (`st48`) vs. `~62%–90% (1,088 completed)` (`st57`)
+  - `Sec 5.3 Evictions`: `>= 72 Cohort reclaims (72 t0 PodGroups at t=3s)` (`st48`) vs. `>= 64 TAS Cohort reclaims (64 t0 PodGroups at t=3s)` (`st57`)
+  - `Sec 5.4 Effective Sat`: `~62%–90% (1,116 completed)` (`st48`) vs. `~62%–92% (1,088 completed)` (`st57`)
 
 ### Pair: `st48-scale-quota-cohort-reclaim-144n-1116w` (`kueue-optimizer-chamber-st48`) ↔ [`st49-scale-quota-fair-sharing-160n-1160w`](../st49-scale-quota-fair-sharing-160n-1160w/AGENTS.md) (`kueue-optimizer-chamber-st49`) — Nominal Cohort Reclamation (`st48`) vs. Zero-Nominal 4-CQ Fair Sharing (`st49`)
 
 - **Controlled Variable Changed**: 2 CQs with `576` nominal TPUs each (`st48`) vs. 4 CQs with `0` nominal TPUs and `1:1:1:1` `fairSharing.weight` (`st49`).
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st49-scale-quota-fair-sharing-160n-1160w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st49 --port 16449`
-- **Cross-Examination Assertion**: `st48` reclaims `72` `t0` `PodGroup`s (`50%` of `144`), whereas `st49` preempts `~120` `t0` `PodGroup`s (`75%` of `160`) via `InCohortFairSharing`.
+- **Cross-Examination Assertion**: `st48` reclaims `>= 72` `t0` `PodGroup`s (`50%` of `144` at `t=3s`), whereas `st49` preempts `>= 120` `t0` `PodGroup`s (`75%` of `160` at `t=3s`) via `InCohortFairSharing`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-scale-borrower P90/P99=200%, Cohort ~75%–95%` (`st48`) vs. `Cohort ~75%–95%, 4 CQs equalized ~320 TPUs` (`st49`)
+  - `Sec 5.1 Quota Util`: `cq-scale-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st48`) vs. `Cohort ~75%–95%, 4 CQs equalized ~320 TPUs` (`st49`)
   - `Sec 5.2 Wait Time`: `t=3s lender burst waits < 5s` (`st48`) vs. `q2..q4 burst waits < 6s` (`st49`)
-  - `Sec 5.3 Evictions`: `72 Cohort reclaims (72 unique)` (`st48`) vs. `~120 InCohortFairSharing evictions` (`st49`)
+  - `Sec 5.3 Evictions`: `>= 72 Cohort reclaims (72 t0 PodGroups at t=3s)` (`st48`) vs. `>= 120 InCohortFairSharing evictions (120 t0 PodGroups at t=3s)` (`st49`)
   - `Sec 5.4 Effective Sat`: `~62%–90% (1,116 completed)` (`st48`) vs. `~60%–88% (1,160 completed)` (`st49`)
 
 ---
@@ -103,16 +103,16 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `cq-scale-borrower P90/P99=200%, Cohort ~75%–95%` |
+| **Section `5.1` Quota Utilization** | `cq-scale-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` |
 | **Section `5.2` Queue Wait Time** | `t=3s lender burst waits < 5s` |
-| **Section `5.3` Evictions & Reclaims** | `72 Cohort reclaims (72 unique)` |
+| **Section `5.3` Evictions & Reclaims** | `>= 72 Cohort reclaims (72 t0 PodGroups at t=3s)` |
 | **Section `5.4` Effective Saturation** | `~62%–90% (1,116 completed)` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.1`: `cq-scale-borrower` hits **`200.0%`** before `t=3s`, then settles to `~100%` alongside `cq-scale-lender`.
-- `Section 5.3`: **`72`** Cohort reclamation evictions (`72` unique).
-- `Section 5.4`: `Qualifying Workloads: 1116 (completed=1116)`, `Excluded: 72`.
+- `Section 5.3`: **`>= 72`** Cohort reclamation evictions: exactly `72` `t0` `PodGroup`s at `t=3s`, then further reclaims in both directions while the two queues' arrival waves alternately borrow each other's idle quota and are reclaimed (total `~100–130` at the documented length, `161` in a 15-minute chamber).
+- `Section 5.4`: `Qualifying Workloads: 1116 (completed=1116)`, `Excluded: 0` (every reclaimed workload is resubmitted or re-admitted and completes). At the documented length, `1–4` of the workloads were reported as `Excluded` in some validation runs although every workload finished; this did not occur in the 15-minute runs.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

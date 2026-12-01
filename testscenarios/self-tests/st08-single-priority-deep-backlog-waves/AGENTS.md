@@ -8,6 +8,25 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `55s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `105s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.2` | `AVG ~18s, P90 ~36s` | `AVG 21.7s` | `AVG 19.8s` |
+> | `Section 5.4` | `91%–99%` | `85.0%` | `91.8%` |
+>
+> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
+>
+> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st08-single-priority-deep-backlog-waves --speedup 0.5 --namespace kueue-optimizer-chamber-st08 --port 16408`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st08-single-priority-deep-backlog-waves`
@@ -15,7 +34,7 @@
 - **Title**: Deterministic 4-Wave Backlog Wait-Time Staircase (`0s, 12s, 24s, 36s`)
 - **Primary Verification Target**: Histogram percentile accuracy (`P50`, `P90`, `P99`, `AVG`) in Section 5.2 across 4 discrete admission waves
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st08` (`--namespace kueue-optimizer-chamber-st08`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16408` | Prometheus `19055` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16408` | Prometheus `19055` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st09-multi-priority-non-preemptive-ordering`](../st09-multi-priority-non-preemptive-ordering/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +46,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST08 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st08' (API port 16408, Prom port 19055):

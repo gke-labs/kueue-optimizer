@@ -21,8 +21,10 @@ import hashlib
 import hmac
 import io
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -541,6 +543,50 @@ class ChamberLifecycleAndManifestSafetyTests(unittest.TestCase):
         finally:
             mgr_owned.close()
 
+    def test_short_replays_default_to_a_finer_prometheus_scrape_interval(self) -> None:
+        """A replay planned for at most 120s is scraped every 2s unless the caller chose an interval."""
+        from runner import scrape_interval as si
+
+        self.assertEqual(si.default_scrape_interval(35.0, "10s"), "2s")
+        self.assertEqual(si.default_scrape_interval(120.0, "10s"), "2s")
+        self.assertEqual(si.default_scrape_interval(120.5, "10s"), "10s")
+        # An unknown or empty plan keeps the chamber default.
+        self.assertEqual(si.default_scrape_interval(0.0, "10s"), "10s")
+
+        self.assertTrue(si.scrape_interval_explicitly_set(["sc", "--scrape-interval", "5s"], {}))
+        self.assertTrue(si.scrape_interval_explicitly_set(["sc", "--scrape-interval=5s"], {}))
+        self.assertTrue(si.scrape_interval_explicitly_set(["sc"], {"PROMETHEUS_SCRAPE_INTERVAL": "7s"}))
+        # --scrape-interval-sec is the cluster-scraper reconciliation interval, a different flag.
+        self.assertFalse(si.scrape_interval_explicitly_set(["sc", "--scrape-interval-sec", "5s"], {}))
+        self.assertFalse(si.scrape_interval_explicitly_set(["sc"], {"PROMETHEUS_SCRAPE_INTERVAL": " "}))
+
+        st02 = str(REPO_ROOT / "testscenarios/self-tests/st02-100pct-full-cluster-saturation")
+        st05 = str(REPO_ROOT / "testscenarios/self-tests/st05-mixed-completed-and-active-at-end")
+
+        def chamber_scrape_interval(argv: list[str], env: dict[str, str] | None = None) -> str:
+            base_env = {k: v for k, v in os.environ.items() if k != "PROMETHEUS_SCRAPE_INTERVAL"}
+            with (
+                mock.patch.dict(os.environ, {**base_env, **(env or {})}, clear=True),
+                mock.patch.object(testrunner, "ChamberManager") as m_mgr,
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                self.assertEqual(testrunner.main(argv), 0)
+            return m_mgr.call_args.kwargs["scrape_interval"]
+
+        cases = [
+            ("35s trace at 1x", [st02, "--dry-run"], None, "2s"),
+            ("--duration caps the plan", [st05, "--dry-run", "--duration", "42s"], None, "2s"),
+            ("350s after slow-down", [st02, "--dry-run", "--speedup", "0.1"], None, "10s"),
+            ("explicit flag wins", [st02, "--dry-run", "--scrape-interval", "10s"], None, "10s"),
+            ("explicit flag with =", [st02, "--dry-run", "--scrape-interval=7s"], None, "7s"),
+            ("environment wins", [st02, "--dry-run"], {"PROMETHEUS_SCRAPE_INTERVAL": "7s"}, "7s"),
+            # A reused chamber keeps the interval it was deployed with, so the runner must not assume 2s.
+            ("reused chamber", [st02, "--dry-run", "--skip-chamber-deploy"], None, "10s"),
+        ]
+        for name, argv, env, want in cases:
+            with self.subTest(case=name):
+                self.assertEqual(chamber_scrape_interval(argv, env), want)
+
     def test_testrunner_cli_dry_run_precedes_cleanup_and_reuse_preserves_chamber(self) -> None:
         # 1. --cleanup --dry-run must NOT call cleanup_chamber
         with (
@@ -810,6 +856,38 @@ class ScenarioParsingAndReadmeConsistencyTests(unittest.TestCase):
         self.assertIn("**20** `NotAdmitted` arrivals (154 total pods;", generated_md)
         committed_md = (demo_dir / "README.md").read_text(encoding="utf-8")
         self.assertEqual(generated_md, committed_md)
+
+    def test_readme_mirrors_chamber_length_warning_block_from_agents_md(self) -> None:
+        """README.md repeats the marked warning block of AGENTS.md verbatim and nothing else from that file."""
+        from scenario_readme import CHAMBER_LENGTH_WARNING_BEGIN, CHAMBER_LENGTH_WARNING_END
+
+        demo_dir = REPO_ROOT / "testscenarios/demo"
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "demo-copy"
+            sc_dir.mkdir()
+            for name in ("infra.json", "workflows.json", "execution-time.json"):
+                shutil.copy(demo_dir / name, sc_dir / name)
+
+            plain_md = generate_scenario_readme.generate_readme_for_scenario(sc_dir)
+            self.assertNotIn(CHAMBER_LENGTH_WARNING_BEGIN, plain_md)
+
+            block = (
+                f"{CHAMBER_LENGTH_WARNING_BEGIN}\n"
+                "> [!WARNING]\n"
+                "> **Not reliable in a ~1 min chamber.** Use the longer command.\n"
+                f"{CHAMBER_LENGTH_WARNING_END}"
+            )
+            (sc_dir / "AGENTS.md").write_text(f"# Guide\n\nunrelated text\n\n{block}\n\n## 1. Identity\n", encoding="utf-8")
+            warned_md = generate_scenario_readme.generate_readme_for_scenario(sc_dir)
+            self.assertEqual(warned_md.count(block), 1)
+            self.assertNotIn("unrelated text", warned_md)
+            # The block sits between the header note and the first section; the rest is unchanged.
+            self.assertLess(warned_md.index(block), warned_md.index("## 1. Scenario Overview"))
+            self.assertEqual(warned_md.replace(block + "\n\n", "", 1), plain_md)
+
+            # An unterminated block is ignored instead of swallowing the rest of AGENTS.md.
+            (sc_dir / "AGENTS.md").write_text(f"{CHAMBER_LENGTH_WARNING_BEGIN}\nno end marker\n", encoding="utf-8")
+            self.assertEqual(generate_scenario_readme.generate_readme_for_scenario(sc_dir), plain_md)
 
     def test_hash_names_anonymized_scenario_filters_workflow_pods_and_keeps_true_t0_pods(self) -> None:
         """Simulate cluster-scraper --hash-names (independent HMAC-SHA256 h-<32hex> names) + 1s floor truncation."""
@@ -1541,9 +1619,16 @@ class StartupPodGroupAndQuotaSyncTests(unittest.TestCase):
                 ),
             ]
             resubmitted_docs: list[dict] = []
+            replay_api_calls: list[tuple[str, str]] = []
+
+            def fake_replay_api(method: str, path: str, **kw: object) -> tuple[int, bytes]:
+                replay_api_calls.append((method, path))
+                return 200, b"{}"
+
             with (
                 mock.patch.object(mgr, "apply_manifests_parallel"),
                 mock.patch.object(mgr, "ssa_apply_doc", side_effect=resubmitted_docs.append),
+                mock.patch.object(mgr, "api_request", side_effect=fake_replay_api),
                 mock.patch("runner.replay.query_cluster_status", side_effect=snaps) as m_qcs,
                 mock.patch("sys.stdout", new_callable=io.StringIO),
             ):
@@ -1556,6 +1641,8 @@ class StartupPodGroupAndQuotaSyncTests(unittest.TestCase):
                     wait_for_completion=True,
                 )
 
+            # The finite t0 Pod held during bootstrap is released exactly once, when the replay clock starts.
+            self.assertEqual(replay_api_calls, [("PATCH", "/api/v1/namespaces/ai-lab/pods/pg-init-0-p0")])
             self.assertEqual(len(resubmitted_docs), 1)
             self.assertEqual(resubmitted_docs[0]["metadata"]["name"], "init-js")
             self.assertEqual(sub_cnt, 2)
@@ -5422,7 +5509,17 @@ class DeploymentScrapingAndReplayTests(unittest.TestCase):
                             }
                         ).encode("utf-8")
                     return 200, b'{"items": []}'
-                if method == "GET" and path.endswith("/namespaces/ai-lab/pods"):
+                if method == "GET" and (path.endswith("/namespaces/ai-lab/pods") or path == "/api/v1/pods"):
+                    if patch_timestamps:
+                        pod_get_calls[0] += 1
+                        # First wait poll: Running but Ready=False (must NOT return yet!); second poll: Ready=True.
+                        ready_status = "True" if pod_get_calls[0] >= 2 else "False"
+                        pod_status: dict = {
+                            "phase": "Running",
+                            "conditions": [{"type": "Ready", "status": ready_status}],
+                        }
+                    else:
+                        pod_status = {"phase": "Pending"}
                     return 200, json.dumps(
                         {
                             "items": [
@@ -5431,24 +5528,8 @@ class DeploymentScrapingAndReplayTests(unittest.TestCase):
                                         "name": "web-rs1-p0",
                                         "namespace": "ai-lab",
                                         "ownerReferences": [{"kind": "ReplicaSet", "name": "web-rs1"}],
-                                    }
-                                }
-                            ]
-                        }
-                    ).encode("utf-8")
-                if method == "GET" and path == "/api/v1/pods":
-                    pod_get_calls[0] += 1
-                    # First poll: Running but Ready=False (must NOT return yet!); second poll: Ready=True.
-                    ready_status = "True" if pod_get_calls[0] >= 2 else "False"
-                    return 200, json.dumps(
-                        {
-                            "items": [
-                                {
-                                    "metadata": {"name": "web-rs1-p0", "namespace": "ai-lab"},
-                                    "status": {
-                                        "phase": "Running",
-                                        "conditions": [{"type": "Ready", "status": ready_status}],
                                     },
+                                    "status": pod_status,
                                 }
                             ]
                         }
@@ -6761,6 +6842,241 @@ class DeploymentScrapingAndReplayTests(unittest.TestCase):
                 raw = (suite_dir / slug / fname).read_text(encoding="utf-8")
                 for tok in forbidden_tokens:
                     self.assertNotIn(tok, raw, f"Sensitive token {tok!r} leaked into {slug}/{fname}")
+
+
+class TestC42C30C59ReadmeAndCliValidation(unittest.TestCase):
+    """Regression tests for C42 (chamber-length warning / README CLI) and C30/C59 (testrunner CLI guards)."""
+
+    def test_C42_extract_chamber_length_warning_and_readme_cli_check(self) -> None:
+        """C42: Line-anchored warning extraction, MultiKueue parent fallback, root fail-fast, and --check mode."""
+        import contextlib
+
+        begin = generate_scenario_readme.CHAMBER_LENGTH_WARNING_BEGIN
+        end = generate_scenario_readme.CHAMBER_LENGTH_WARNING_END
+        extract = generate_scenario_readme.extract_chamber_length_warning
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Inline prose, fenced code blocks (``` and ~~~), and 4-space indented code blocks are ignored.
+            sc_ignore = tmp_path / "sc-ignore"
+            sc_ignore.mkdir()
+            (sc_ignore / "AGENTS.md").write_text(
+                "\n".join(
+                    [
+                        f"Inline prose mentions {begin} and {end} on one line.",
+                        "```markdown",
+                        begin,
+                        "Inside backtick fence — must be ignored.",
+                        end,
+                        "```",
+                        "~~~",
+                        begin,
+                        "Inside tilde fence — must be ignored.",
+                        end,
+                        "~~~",
+                        f"    {begin}",
+                        "    Inside 4-space indented code block — must be ignored.",
+                        f"    {end}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(extract(sc_ignore))
+
+            # 2. Unclosed earlier begin marker does not swallow text into a later valid block.
+            sc_unclosed = tmp_path / "sc-unclosed"
+            sc_unclosed.mkdir()
+            (sc_unclosed / "AGENTS.md").write_text(
+                "\n".join(
+                    [
+                        begin,
+                        "Dangling unclosed section that must NOT be swallowed.",
+                        "## Real Section",
+                        begin,
+                        "> [!WARNING]",
+                        "> Actual chamber-length caveat.",
+                        end,
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            extracted = extract(sc_unclosed)
+            self.assertIsNotNone(extracted)
+            assert extracted is not None
+            self.assertNotIn("Dangling unclosed", extracted)
+            self.assertIn("Actual chamber-length caveat.", extracted)
+            self.assertTrue(extracted.startswith(begin))
+            self.assertTrue(extracted.endswith(end))
+
+            # 3. Empty or whitespace-only block between markers returns None.
+            sc_empty = tmp_path / "sc-empty"
+            sc_empty.mkdir()
+            (sc_empty / "AGENTS.md").write_text(f"{begin}\n   \n\t\n{end}\n", encoding="utf-8")
+            self.assertIsNone(extract(sc_empty))
+
+            # 4. MultiKueue parent AGENTS.md fallback for management/ and worker-01/.
+            mk_root = tmp_path / "mk-parent-fallback"
+            (mk_root / "management").mkdir(parents=True)
+            (mk_root / "worker-01").mkdir(parents=True)
+            (mk_root / "management" / "infra.json").write_text("", encoding="utf-8")
+            (mk_root / "worker-01" / "infra.json").write_text("", encoding="utf-8")
+            (mk_root / "README.md").write_text("# Keep intact\n", encoding="utf-8")
+            (mk_root / "AGENTS.md").write_text(
+                f"{begin}\n> MultiKueue parent warning.\n{end}\n", encoding="utf-8"
+            )
+            for sub in (mk_root / "management", mk_root / "worker-01"):
+                mk_warn = extract(sub)
+                self.assertIsNotNone(mk_warn)
+                assert mk_warn is not None
+                self.assertIn("MultiKueue parent warning.", mk_warn)
+
+            # 5. generate_scenario_readme.py fails fast on MultiKueue root lacking infra.json without overwriting README.md.
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_mk = generate_scenario_readme.main([str(mk_root)])
+            self.assertEqual(rc_mk, 1)
+            self.assertIn("MultiKueue scenario root", err_buf.getvalue())
+            self.assertEqual((mk_root / "README.md").read_text(encoding="utf-8"), "# Keep intact\n")
+
+            # Also fails fast on a plain directory lacking infra.json.
+            plain_empty = tmp_path / "plain-no-infra"
+            plain_empty.mkdir()
+            err_plain = io.StringIO()
+            with contextlib.redirect_stderr(err_plain):
+                rc_plain = generate_scenario_readme.main([str(plain_empty)])
+            self.assertEqual(rc_plain, 1)
+            self.assertIn("missing 'infra.json'", err_plain.getvalue())
+
+            # 6. generate_scenario_readme.py --check detects missing, synced, and drifted README.md.
+            sc_check = tmp_path / "demo-copy"
+            shutil.copytree(REPO_ROOT / "testscenarios" / "demo", sc_check)
+            readme_p = sc_check / "README.md"
+            readme_p.unlink(missing_ok=True)
+
+            err_miss = io.StringIO()
+            with contextlib.redirect_stderr(err_miss):
+                rc_miss = generate_scenario_readme.main(["--check", str(sc_check)])
+            self.assertEqual(rc_miss, 1)
+            self.assertIn("MISSING:", err_miss.getvalue())
+            self.assertFalse(readme_p.exists())
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_gen = generate_scenario_readme.main([str(sc_check)])
+            self.assertEqual(rc_gen, 0)
+            self.assertTrue(readme_p.is_file())
+
+            out_ok = io.StringIO()
+            with contextlib.redirect_stdout(out_ok):
+                rc_ok = generate_scenario_readme.main(["--check", str(sc_check)])
+            self.assertEqual(rc_ok, 0)
+            self.assertIn("zero drift", out_ok.getvalue())
+
+            readme_p.write_text("# manually drifted\n", encoding="utf-8")
+            err_drift = io.StringIO()
+            with contextlib.redirect_stderr(err_drift):
+                rc_drift = generate_scenario_readme.main(["--check", str(sc_check)])
+            self.assertEqual(rc_drift, 1)
+            self.assertIn("DRIFT:", err_drift.getvalue())
+            # --check must not modify the file.
+            self.assertEqual(readme_p.read_text(encoding="utf-8"), "# manually drifted\n")
+
+    def test_C30_C59_testrunner_cli_cleanup_multikueue_guards_and_base_port_aliases(self) -> None:
+        """C30/C59: Reject destructive fallback on --cleanup, single-chamber MultiKueue flags, conflicting cleanup flags, and accept base port aliases."""
+        import contextlib
+
+        demo_dir = str(REPO_ROOT / "testscenarios" / "demo")
+        mk01_dir = str(REPO_ROOT / "testscenarios" / "self-test-multikueue" / "mk01-greenfield-2w-symmetric-baseline")
+
+        # 1. --cleanup --namespace-prefix mk01 --base-port 16450 without scenario dir must be rejected (no silent fallback to demo).
+        err_cleanup = io.StringIO()
+        with (
+            mock.patch.object(ChamberManager, "cleanup_chamber") as m_cleanup,
+            contextlib.redirect_stderr(err_cleanup),
+        ):
+            with self.assertRaises(SystemExit) as ctx_c:
+                testrunner.main(["--cleanup", "--namespace-prefix", "mk01", "--base-port", "16450"])
+        self.assertNotEqual(ctx_c.exception.code, 0)
+        self.assertIn("MultiKueue scenario directory", err_cleanup.getvalue())
+        m_cleanup.assert_not_called()
+
+        # 2. MultiKueue-only flags are rejected in single-chamber mode.
+        mk_only_cases = [
+            ["--namespace-prefix", "mk01"],
+            ["--base-port", "16450"],
+            ["--base-prometheus-port", "19500"],
+            ["--base-registry-port", "30600"],
+            ["--worker-lost-timeout", "30s"],
+            ["--multikueue-gc-interval", "10s"],
+            ["--metrics-json-out", "/tmp/out.json"],
+        ]
+        for flag_args in mk_only_cases:
+            with self.subTest(single_chamber_flag=flag_args[0]):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx_f:
+                        testrunner.main([demo_dir, "--dry-run", *flag_args])
+                self.assertNotEqual(ctx_f.exception.code, 0)
+                self.assertIn(flag_args[0], err_buf.getvalue())
+
+        # 3. Conflicting --cleanup/--cleanup-workloads and --cleanup-after/--no-cleanup (--keep) are rejected.
+        conflict_cases = [
+            ([demo_dir, "--cleanup", "--cleanup-workloads"], "--cleanup and --cleanup-workloads"),
+            ([demo_dir, "--cleanup-after", "--no-cleanup"], "--cleanup-after and --no-cleanup"),
+            ([demo_dir, "--cleanup-after", "--keep"], "--cleanup-after and --no-cleanup"),
+        ]
+        for argv, exp_msg in conflict_cases:
+            with self.subTest(conflict=argv[1:]):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx_x:
+                        testrunner.main(argv)
+                self.assertNotEqual(ctx_x.exception.code, 0)
+                self.assertIn(exp_msg, err_buf.getvalue())
+
+        # 4. C59: --base-prometheus-port and --base-registry-port are accepted and forwarded in MultiKueue mode.
+        from runner.multikueue_replay import _chamber_address_args
+
+        parser = testrunner.build_arg_parser()
+        parsed = parser.parse_args(
+            [mk01_dir, "--dry-run", "--base-prometheus-port", "19500", "--base-registry-port", "30600"]
+        )
+        self.assertEqual(parsed.base_prometheus_port, 19500)
+        self.assertEqual(parsed.base_registry_port, 30600)
+        topo_in = _chamber_address_args(parsed)
+        self.assertEqual(topo_in["base_prometheus_port"], 19500)
+        self.assertEqual(topo_in["base_registry_port"], 30600)
+
+        out_mk = io.StringIO()
+        with contextlib.redirect_stdout(out_mk):
+            rc_mk = testrunner.main(
+                [
+                    mk01_dir,
+                    "--dry-run",
+                    "--namespace-prefix",
+                    "mk01-alias-test",
+                    "--base-port",
+                    "16460",
+                    "--base-prometheus-port",
+                    "19500",
+                    "--base-registry-port",
+                    "30600",
+                ]
+            )
+        self.assertEqual(rc_mk, 0)
+        self.assertIn("mk01-alias-test-mgr (port 16460)", out_mk.getvalue())
+
+        # Conflicting --base-prometheus-port and --prometheus-port is rejected.
+        err_prom_conf = io.StringIO()
+        with contextlib.redirect_stderr(err_prom_conf):
+            with self.assertRaises(SystemExit) as ctx_pc:
+                testrunner.main(
+                    [mk01_dir, "--dry-run", "--base-prometheus-port", "19500", "--prometheus-port", "19501"]
+                )
+        self.assertNotEqual(ctx_pc.exception.code, 0)
+        self.assertIn("Conflicting --base-prometheus-port", err_prom_conf.getvalue())
 
 
 if __name__ == "__main__":

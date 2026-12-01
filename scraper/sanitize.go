@@ -20,7 +20,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -31,7 +33,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	resourcehelper "k8s.io/component-helpers/resource"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
@@ -62,7 +63,12 @@ const (
 	KueuePodSetSliceConstraintsAnnot      = "kueue.x-k8s.io/podset-slice-required-topology-constraints"
 	KueuePodSetGroupNameAnnot             = "kueue.x-k8s.io/podset-group-name"
 	KueueJobUIDLabel                      = "kueue.x-k8s.io/job-uid"
+	KueueMultiKueueControllerName         = kueuev1beta2.MultiKueueControllerName
+	KueueMultiKueueOriginLabel            = kueuev1beta2.MultiKueueOriginLabel
+	KueueMultiKueueOriginUIDAnnotation    = kueuev1beta2.MultiKueueOriginUIDAnnotation
+	KueueMultiKueueWorkerPodLabel         = kueuev1beta2.MultiKueueWorkerWorkloadPodLabel
 	KueueOptimizerTemplateHashAnnot       = "kueue-optimizer.gke.io/template-hash"
+	KueueOptimizerLongRunningPodAnnot     = "kueue-optimizer.gke.io/long-running-pod"
 )
 
 // nonHashedKinds lists object kinds whose names must NEVER be hashed even when --hash-names is enabled.
@@ -75,7 +81,11 @@ var nonHashedKinds = map[string]bool{
 	"ResourceFlavor":        true,
 	"Topology":              true,
 	"WorkloadPriorityClass": true,
+	"PriorityClass":         true,
 	"RuntimeClass":          true,
+	"AdmissionCheck":        true,
+	"MultiKueueConfig":      true,
+	"MultiKueueCluster":     true,
 }
 
 // labelKeysHoldingWorkloadNames lists label keys (all lowercase) whose values represent
@@ -86,8 +96,11 @@ var labelKeysHoldingWorkloadNames = map[string]bool{
 	"app.kubernetes.io/instance":              true,
 	"job-name":                                true,
 	"batch.kubernetes.io/job-name":            true,
+	"controller-uid":                          true,
+	"batch.kubernetes.io/controller-uid":      true,
 	"jobset.sigs.k8s.io/jobset-name":          true,
 	"jobset.sigs.k8s.io/jobset-uid":           true,
+	"jobset.sigs.k8s.io/job-key":              true,
 	"jobset.sigs.k8s.io/coordinator":          true,
 	"alpha.jobset.sigs.k8s.io/namespaced-job": true,
 	"leaderworkerset.sigs.k8s.io/name":        true,
@@ -96,6 +109,7 @@ var labelKeysHoldingWorkloadNames = map[string]bool{
 	KueuePrebuiltWorkloadLabel:                true,
 	KueuePodGroupNameLabel:                    true,
 	KueueJobUIDLabel:                          true,
+	KueueMultiKueueOriginUIDAnnotation:        true,
 }
 
 // labelKeysHoldingPodSetNames lists label keys (all lowercase) whose values hold user-chosen
@@ -137,12 +151,16 @@ var annotationKeysHoldingWorkloadNames = map[string]bool{
 	KueueWorkloadSliceNameAnnot:                  true,
 	KueueWorkloadSliceReplacementForAnnot:        true,
 	KueuePodSetGroupNameAnnot:                    true,
+	KueueJobUIDLabel:                             true,
 	"jobset.sigs.k8s.io/jobset-name":             true,
 	"jobset.sigs.k8s.io/jobset-uid":              true,
+	"jobset.sigs.k8s.io/job-key":                 true,
 	"jobset.sigs.k8s.io/coordinator":             true,
 	"alpha.jobset.sigs.k8s.io/namespaced-job":    true,
 	"leaderworkerset.sigs.k8s.io/leader-name":    true,
 	"leaderworkerset.sigs.k8s.io/leader-address": true,
+	"leaderworkerset.sigs.k8s.io/group-key":      true,
+	"leaderworkerset.sigs.k8s.io/subgroup-key":   true,
 }
 
 // parentWorkflowKinds lists Kubernetes/CRD kinds for the workflow APIs tracked separately from standalone Pods.
@@ -158,7 +176,7 @@ var parentWorkflowKinds = map[string]bool{
 }
 
 // allowedAnnotationDomains lists the official DNS domains (matched exactly or as a dot-separated
-// subdomain suffix) whose annotations are retained on sanitized workflow objects.
+// subdomain suffix) whose annotations are retained on sanitized objects.
 var allowedAnnotationDomains = []string{
 	"kubernetes.io",
 	"k8s.io",
@@ -166,29 +184,49 @@ var allowedAnnotationDomains = []string{
 	"kueue-optimizer.gke.io",
 }
 
-// deniedAnnotationKeys lists specific annotation keys within allowed domains that must always
-// be stripped because they can embed unsanitized manifests, CLI commands, container specs,
-// container names, serialized owner references, raw UIDs, raw node selectors, host security
-// profiles, cloud project/volume identifiers, or internal node IPs.
-var deniedAnnotationKeys = []string{
-	strings.ToLower(corev1.LastAppliedConfigAnnotation), // kubectl.kubernetes.io/last-applied-configuration
-	"kubectl.kubernetes.io/default-container",
-	"kubectl.kubernetes.io/default-logs-container",
-	"deployment.kubernetes.io/revision",
-	"kubernetes.io/change-cause",
-	"kubernetes.io/created-by",
-	"kubernetes.io/description",
-	"kubernetes.io/service-account.name",
-	"kubernetes.io/service-account.uid",
-	"pod.alpha.kubernetes.io/init-containers",
-	"pod.beta.kubernetes.io/init-containers",
-	"pod.alpha.kubernetes.io/init-container-statuses",
-	"pod.beta.kubernetes.io/init-container-statuses",
-	"csi.volume.kubernetes.io/nodeid",
-	"alpha.kubernetes.io/provided-node-ip",
-	"seccomp.security.alpha.kubernetes.io/pod",
-	"kueue.x-k8s.io/multikueue-origin-uid",
-	"scheduler.alpha.kubernetes.io/node-selector",
+// deniedAnnotationDomains lists sub-domains within allowedAnnotationDomains (matched exact or as a
+// dot-separated subdomain) whose annotations carry cluster-management or multicluster metadata that
+// must always be stripped.
+var deniedAnnotationDomains = []string{
+	"cluster.x-k8s.io",
+	"multicluster.x-k8s.io",
+}
+
+// deniedAnnotationKeys lists specific annotation keys (all lowercase) within allowed domains that
+// must always be stripped because they can embed unsanitized manifests, CLI commands, container specs,
+// container names, serialized owner references, raw UIDs, raw node selectors, host security profiles,
+// cloud project/volume identifiers, internal node IPs, chamber-internal hold/original-name markers,
+// or raw JSON workload maps.
+var deniedAnnotationKeys = map[string]bool{
+	strings.ToLower(corev1.LastAppliedConfigAnnotation): true, // kubectl.kubernetes.io/last-applied-configuration
+	"kubectl.kubernetes.io/default-container":           true,
+	"kubectl.kubernetes.io/default-logs-container":      true,
+	"deployment.kubernetes.io/revision":                 true,
+	"kubernetes.io/change-cause":                        true,
+	"kubernetes.io/created-by":                          true,
+	"kubernetes.io/description":                         true,
+	"kubernetes.io/service-account.name":                true,
+	"kubernetes.io/service-account.uid":                 true,
+	"pod.alpha.kubernetes.io/init-containers":           true,
+	"pod.beta.kubernetes.io/init-containers":            true,
+	"pod.alpha.kubernetes.io/init-container-statuses":   true,
+	"pod.beta.kubernetes.io/init-container-statuses":    true,
+	"csi.volume.kubernetes.io/nodeid":                   true,
+	"alpha.kubernetes.io/provided-node-ip":              true,
+	"seccomp.security.alpha.kubernetes.io/pod":          true,
+	"kueue.x-k8s.io/multikueue-origin-uid":              true,
+	"kueue.x-k8s.io/podset-topology-spreading":          true,
+	"scheduler.alpha.kubernetes.io/node-selector":       true,
+	"leaderworkerset.sigs.k8s.io/group-restart-counts":  true,
+	"leaderworkerset.sigs.k8s.io/group-recreate-pending": true,
+	// Chamber-internal runtime hold & replay metadata annotations (must never leak into scraped traces).
+	"kueue-optimizer.gke.io/t0-completion-hold":    true,
+	"kueue-optimizer.gke.io/t0-released":           true,
+	"kueue-optimizer.gke.io/t0-bootstrap-hold":     true,
+	"kueue-optimizer.gke.io/testrunner":            true,
+	"kueue-optimizer.gke.io/preempted-t0-resubmit": true,
+	"kueue-optimizer.gke.io/original-name":         true,
+	"kueue-optimizer.gke.io/original-namespace":    true,
 }
 
 // deniedAnnotationPrefixes lists annotation key prefixes (all lowercase) within allowed domains
@@ -202,50 +240,51 @@ var deniedAnnotationPrefixes = []string{
 	"provreq.kueue.x-k8s.io/",
 }
 
-// deniedNodeLabelKeys lists cloud-provider and cluster-identifying Node label keys (all lowercase)
+// deniedNodeLabelKeys lists cloud-provider and cluster-identifying label keys (all lowercase)
 // that can leak cluster names, cloud project/subscription IDs, VM instance IDs, or node service
-// accounts, while preserving scheduling, hardware, and topology labels needed by ResourceFlavor,
-// Topology, and Pod nodeSelector/nodeAffinity.
-var deniedNodeLabelKeys = []string{
-	"cloud.google.com/gke-cluster-name",
-	"cloud.google.com/gke-boot-disk",
-	"cloud.google.com/project",
-	"project.cloud.google.com/id",
-	"iam.gke.io/node-service-account",
-	"topology.gke.io/cluster",
-	"alpha.eksctl.io/cluster-name",
-	"alpha.eksctl.io/instance-id",
-	"eks.amazonaws.com/nodegroup-image",
-	"kubernetes.azure.com/cluster",
-	"kubernetes.azure.com/subscription-id",
+// accounts across Nodes, infrastructure CRs, workflows, selectors, and TopologyAssignments,
+// while preserving scheduling, hardware, and topology labels needed by ResourceFlavor, Topology,
+// and Pod nodeSelector/nodeAffinity.
+var deniedNodeLabelKeys = map[string]bool{
+	"cloud.google.com/gke-cluster-name":   true,
+	"cloud.google.com/gke-boot-disk":      true,
+	"cloud.google.com/project":            true,
+	"project.cloud.google.com/id":         true,
+	"iam.gke.io/node-service-account":     true,
+	"topology.gke.io/cluster":             true,
+	"alpha.eksctl.io/cluster-name":        true,
+	"alpha.eksctl.io/instance-id":         true,
+	"eks.amazonaws.com/nodegroup-image":   true,
+	"kubernetes.azure.com/cluster":        true,
+	"kubernetes.azure.com/subscription-id": true,
 }
 
 // hashedLabelKeys lists default organizational/identity metadata label keys (all lowercase)
 // matched both unprefixed and as "<domain>/<name>" across infrastructure (Nodes, Namespaces,
 // ResourceFlavors, Taints, Tolerations) and workflow objects when hashing is enabled.
 // Users can extend this list via --extra-hash-labels.
-var hashedLabelKeys = []string{
-	"owner",
-	"team",
-	"customer",
-	"client",
-	"user",
-	"username",
-	"author",
-	"creator",
-	"maintainer",
-	"contact",
-	"email",
-	"department",
-	"org",
-	"organization",
-	"cost-center",
-	"cost_center",
-	"costcenter",
-	"billing",
-	"project",
-	"account",
-	"tenant",
+var hashedLabelKeys = map[string]bool{
+	"owner":        true,
+	"team":         true,
+	"customer":     true,
+	"client":       true,
+	"user":         true,
+	"username":     true,
+	"author":       true,
+	"creator":      true,
+	"maintainer":   true,
+	"contact":      true,
+	"email":        true,
+	"department":   true,
+	"org":          true,
+	"organization": true,
+	"cost-center":  true,
+	"cost_center":  true,
+	"costcenter":   true,
+	"billing":      true,
+	"project":      true,
+	"account":      true,
+	"tenant":       true,
 }
 
 // workflowHashedLabelKeys lists exact application/service/ML metadata label keys (all lowercase)
@@ -274,24 +313,84 @@ var workflowHashedLabelKeys = map[string]bool{
 // protectedLabelKeys lists Kueue control-plane label keys (all lowercase) whose values must never
 // be hashed even if matched by user-supplied --extra-hash-labels patterns.
 var protectedLabelKeys = map[string]bool{
-	KueueQueueLabel:                 true,
-	KueueManagedLabel:               true,
-	KueuePriorityClassLabel:         true,
-	"kueue.x-k8s.io/exclude":        true,
+	KueueQueueLabel:                     true,
+	KueueManagedLabel:                   true,
+	KueuePriorityClassLabel:             true,
+	KueueMultiKueueOriginLabel:          true,
+	KueueMultiKueueWorkerPodLabel:       true,
+	"kueue.x-k8s.io/exclude":            true,
 	"kueue.x-k8s.io/cluster-queue-name": true,
 	"kueue.x-k8s.io/local-queue-name":   true,
 }
 
-func isAllowedDomain(domain string) bool {
+// kueueAdmissionInjectedTemplateKeys lists runtime keys injected by Kueue onto workflow
+// PodTemplateSpec metadata upon admission that should not be persisted on scraped templates.
+var kueueAdmissionInjectedTemplateKeys = map[string]bool{
+	KueueWorkloadAnnot:                  true,
+	"kueue.x-k8s.io/cluster-queue-name": true,
+	"kueue.x-k8s.io/local-queue-name":   true,
+	"kueue.x-k8s.io/podset":             true,
+}
+
+type admissionCheckParamKey struct {
+	apiGroup string
+	kind     string
+}
+
+// allowedAdmissionCheckParamRefs is the fail-closed allowlist of scheduling-only
+// AdmissionCheck.spec.parameters (apiGroup, kind) pairs (all lowercase). Every other
+// parameter reference (Secret, ConfigMap, ClusterProfile, third-party credential CRDs, etc.)
+// is unconditionally stripped.
+var allowedAdmissionCheckParamRefs = map[admissionCheckParamKey]bool{
+	{apiGroup: "kueue.x-k8s.io", kind: "multikueueconfig"}:          true,
+	{apiGroup: "kueue.x-k8s.io", kind: "provisioningrequestconfig"}: true,
+}
+
+var (
+	condURLPattern   = regexp.MustCompile(`https?://[^\s"'` + "`" + `<>]+`)
+	condIPv4Pattern  = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b`)
+	condTokenPattern = regexp.MustCompile(`(?i)\b(?:bearer\s+[A-Za-z0-9._~+/=-]+|token[=:]\s*[A-Za-z0-9._~+/=-]+)`)
+)
+
+// scrubConditionMessage redacts free-form condition messages completely when --hash-names is enabled,
+// and scrubs URLs, IPv4 endpoints, and bearer/token literals even when --hash-names is disabled.
+func scrubConditionMessage(msg string, hasher SensitiveDataHasher) string {
+	if msg == "" {
+		return ""
+	}
+	if effectiveHasher(hasher).IsEnabled() {
+		return ""
+	}
+	cleaned := condURLPattern.ReplaceAllString(msg, "[REDACTED]")
+	cleaned = condTokenPattern.ReplaceAllString(cleaned, "[REDACTED]")
+	cleaned = condIPv4Pattern.ReplaceAllString(cleaned, "[REDACTED]")
+	return cleaned
+}
+
+func matchesDomainList(domain string, list []string) bool {
 	if domain == "" || strings.HasPrefix(domain, ".") {
 		return false
 	}
-	for _, allowed := range allowedAnnotationDomains {
+	for _, allowed := range list {
 		if domain == allowed || strings.HasSuffix(domain, "."+allowed) {
 			return true
 		}
 	}
 	return false
+}
+
+func isAllowedDomain(domain string) bool {
+	if matchesDomainList(domain, deniedAnnotationDomains) {
+		return false
+	}
+	return matchesDomainList(domain, allowedAnnotationDomains)
+}
+
+func effectiveHasher(h SensitiveDataHasher) SensitiveDataHasher {
+	if h == nil {
+		return NoopHasher{}
+	}
+	return h
 }
 
 // defaultProcessSalt is a 256-bit ephemeral CSPRNG key used as a fail-safe if an uninitialized
@@ -406,9 +505,9 @@ func (h hmacSensitiveDataHasher) effectiveSalt() []byte {
 
 func (h hmacSensitiveDataHasher) hmacSum(val string) [32]byte {
 	mac := hmac.New(sha256.New, h.effectiveSalt())
-	_, _ = mac.Write([]byte(val))
+	_, _ = io.WriteString(mac, val)
 	var sum [32]byte
-	copy(sum[:], mac.Sum(nil))
+	mac.Sum(sum[:0])
 	return sum
 }
 
@@ -455,7 +554,8 @@ func (h hmacSensitiveDataHasher) HashPodSetName(val string) string {
 }
 
 // HashNameForKind hashes name only if kind is a workload/pod/job/jobset/etc.
-// Names of namespaces, nodes, queues, cohorts, resource flavors, topologies, workload priority classes, and runtime classes are never hashed.
+// Names of namespaces, nodes, queues, cohorts, resource flavors, topologies, workload priority classes,
+// priority classes, runtime classes, admission checks, MultiKueueConfigs, and MultiKueueClusters are never hashed.
 func (h hmacSensitiveDataHasher) HashNameForKind(kind, name string) string {
 	if name == "" || nonHashedKinds[kind] {
 		return name
@@ -463,15 +563,15 @@ func (h hmacSensitiveDataHasher) HashNameForKind(kind, name string) string {
 	return h.HashName(name)
 }
 
-func (h hmacSensitiveDataHasher) shouldHashLabel(lowerKey string) bool {
-	if h.extraExactLabels[lowerKey] || slices.Contains(hashedLabelKeys, lowerKey) {
+func (h hmacSensitiveDataHasher) shouldHashLabelLower(lowerKey string) bool {
+	if h.extraExactLabels[lowerKey] || hashedLabelKeys[lowerKey] {
 		return true
 	}
 	domain, name, hasSlash := strings.Cut(lowerKey, "/")
 	if !hasSlash {
 		return false
 	}
-	if slices.Contains(hashedLabelKeys, name) {
+	if hashedLabelKeys[name] {
 		return true
 	}
 	for _, prefix := range h.extraLabelPatterns {
@@ -487,7 +587,7 @@ func (h hmacSensitiveDataHasher) ShouldHashLabel(key string) bool {
 	if protectedLabelKeys[lowerKey] {
 		return false
 	}
-	return h.shouldHashLabel(lowerKey)
+	return h.shouldHashLabelLower(lowerKey)
 }
 
 func (h hmacSensitiveDataHasher) ShouldHashWorkloadLabel(key string) bool {
@@ -498,15 +598,11 @@ func (h hmacSensitiveDataHasher) ShouldHashWorkloadLabel(key string) bool {
 	if labelKeysHoldingWorkloadNames[lowerKey] || workflowHashedLabelKeys[lowerKey] {
 		return true
 	}
-	return h.ShouldHashLabel(lowerKey)
+	return h.shouldHashLabelLower(lowerKey)
 }
 
-// ShouldKeepAnnotation returns true iff key is a domain-prefixed annotation ("<domain>/<name>")
-// whose domain is kubernetes.io, k8s.io, x-k8s.io, or kueue-optimizer.gke.io (or a subdomain thereof),
-// and key is not on the sensitive annotation denylist or denied prefix list.
-func ShouldKeepAnnotation(key string) bool {
-	lower := strings.ToLower(key)
-	if slices.Contains(deniedAnnotationKeys, lower) {
+func shouldKeepAnnotationLower(lower string) bool {
+	if deniedAnnotationKeys[lower] {
 		return false
 	}
 	for _, pfx := range deniedAnnotationPrefixes {
@@ -521,6 +617,14 @@ func ShouldKeepAnnotation(key string) bool {
 	return isAllowedDomain(domain)
 }
 
+// ShouldKeepAnnotation returns true iff key is a domain-prefixed annotation ("<domain>/<name>")
+// whose domain is kubernetes.io, k8s.io, x-k8s.io, or kueue-optimizer.gke.io (or a subdomain thereof,
+// excluding denied sub-domains such as cluster.x-k8s.io and multicluster.x-k8s.io), and key is not
+// on the sensitive annotation denylist or denied prefix list.
+func ShouldKeepAnnotation(key string) bool {
+	return shouldKeepAnnotationLower(strings.ToLower(key))
+}
+
 // FilterAnnotations retains only allowed Kubernetes, SIG (x-k8s.io / k8s.io), and kueue-optimizer
 // domain annotations (excluding sensitive keys like kubectl.kubernetes.io/last-applied-configuration),
 // and hashes any annotation value that holds a workload/job/pod or PodSet name via hasher.
@@ -528,12 +632,13 @@ func FilterAnnotations(annotations map[string]string, hasher SensitiveDataHasher
 	if len(annotations) == 0 {
 		return nil
 	}
-	filtered := make(map[string]string)
+	hasher = effectiveHasher(hasher)
+	filtered := make(map[string]string, len(annotations))
 	for k, v := range annotations {
-		if !ShouldKeepAnnotation(k) {
+		lowerKey := strings.ToLower(k)
+		if !shouldKeepAnnotationLower(lowerKey) {
 			continue
 		}
-		lowerKey := strings.ToLower(k)
 		if annotationKeysHoldingPodSetNames[lowerKey] && v != "" {
 			v = hasher.HashPodSetName(v)
 		} else if annotationKeysHoldingWorkloadNames[lowerKey] && v != "" {
@@ -552,9 +657,13 @@ func FilterLabels(labels map[string]string, deniedKeys []string) map[string]stri
 	if len(labels) == 0 {
 		return nil
 	}
+	deniedSet := make(map[string]bool, len(deniedKeys))
+	for _, dk := range deniedKeys {
+		deniedSet[dk] = true
+	}
 	out := make(map[string]string, len(labels))
 	for k, v := range labels {
-		if slices.Contains(deniedKeys, strings.ToLower(k)) {
+		if deniedSet[strings.ToLower(k)] {
 			continue
 		}
 		out[k] = v
@@ -569,83 +678,23 @@ func sanitizeLabelsFunc(labels map[string]string, shouldHash func(string) bool, 
 	if len(labels) == 0 {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	out := make(map[string]string, len(labels))
 	for k, v := range labels {
-		if hashPodSets && labelKeysHoldingPodSetNames[strings.ToLower(k)] {
+		lowerKey := strings.ToLower(k)
+		// Always strip cloud/cluster-identifying labels before hashing.
+		if deniedNodeLabelKeys[lowerKey] {
+			continue
+		}
+		if hashPodSets && labelKeysHoldingPodSetNames[lowerKey] {
 			out[k] = hasher.HashPodSetName(v)
 			continue
 		}
-		if shouldHash(k) {
+		if shouldHash(lowerKey) {
 			out[k] = hasher.HashName(v)
 			continue
 		}
 		out[k] = v
-	}
-	return out
-}
-
-// SanitizeLabels hashes sensitive label values (hashedLabelKeys plus any --extra-hash-labels patterns) and
-// workload/job/pod/deployment-referencing label values via hasher while keeping all label keys intact.
-// Queue names (kueue.x-k8s.io/queue-name) are never hashed.
-func SanitizeLabels(labels map[string]string, hasher SensitiveDataHasher) map[string]string {
-	return sanitizeLabelsFunc(labels, hasher.ShouldHashWorkloadLabel, true, hasher)
-}
-
-func sanitizeLabelSelectorFunc(sel *metav1.LabelSelector, shouldHash func(string) bool, hashPodSets bool, hasher SensitiveDataHasher) *metav1.LabelSelector {
-	if sel == nil {
-		return nil
-	}
-	cp := sel.DeepCopy()
-	cp.MatchLabels = sanitizeLabelsFunc(cp.MatchLabels, shouldHash, hashPodSets, hasher)
-	for i := range cp.MatchExpressions {
-		expr := &cp.MatchExpressions[i]
-		if hashPodSets && labelKeysHoldingPodSetNames[strings.ToLower(expr.Key)] {
-			for j, v := range expr.Values {
-				expr.Values[j] = hasher.HashPodSetName(v)
-			}
-			continue
-		}
-		if shouldHash(expr.Key) {
-			for j, v := range expr.Values {
-				expr.Values[j] = hasher.HashName(v)
-			}
-		}
-	}
-	return cp
-}
-
-// SanitizeLabelSelector hashes MatchLabels and MatchExpressions values on a LabelSelector via hasher so
-// sensitive and workload-referencing label selectors remain non-empty and consistent.
-func SanitizeLabelSelector(sel *metav1.LabelSelector, hasher SensitiveDataHasher) *metav1.LabelSelector {
-	return sanitizeLabelSelectorFunc(sel, hasher.ShouldHashWorkloadLabel, true, hasher)
-}
-
-// SanitizeInfraLabels hashes sensitive label values (hashedLabelKeys plus --extra-hash-labels) on infrastructure objects via hasher.
-func SanitizeInfraLabels(labels map[string]string, hasher SensitiveDataHasher) map[string]string {
-	return sanitizeLabelsFunc(labels, hasher.ShouldHashLabel, false, hasher)
-}
-
-// SanitizeInfraLabelSelector hashes sensitive MatchLabels and MatchExpressions values on an infrastructure
-// LabelSelector (such as ClusterQueue.spec.namespaceSelector or PodAffinityTerm.namespaceSelector) via hasher.
-func SanitizeInfraLabelSelector(sel *metav1.LabelSelector, hasher SensitiveDataHasher) *metav1.LabelSelector {
-	return sanitizeLabelSelectorFunc(sel, hasher.ShouldHashLabel, false, hasher)
-}
-
-// SanitizeNodeLabels strips cloud/cluster-identifying node labels (deniedNodeLabelKeys) and hashes
-// sensitive label values (hashedLabelKeys plus --extra-hash-labels) via hasher so Node, ResourceFlavor, and Pod nodeSelector stay consistent.
-func SanitizeNodeLabels(labels map[string]string, hasher SensitiveDataHasher) map[string]string {
-	return SanitizeInfraLabels(FilterLabels(labels, deniedNodeLabelKeys), hasher)
-}
-
-func sanitizeSlice[T any](items []T, hasher SensitiveDataHasher, sanitize func(T, SensitiveDataHasher) *T) []T {
-	if len(items) == 0 {
-		return nil
-	}
-	out := make([]T, 0, len(items))
-	for _, item := range items {
-		if clean := sanitize(item, hasher); clean != nil {
-			out = append(out, *clean)
-		}
 	}
 	if len(out) == 0 {
 		return nil
@@ -653,100 +702,170 @@ func sanitizeSlice[T any](items []T, hasher SensitiveDataHasher, sanitize func(T
 	return out
 }
 
-func sanitizeNodeSelectorTerm(term corev1.NodeSelectorTerm, hasher SensitiveDataHasher) *corev1.NodeSelectorTerm {
-	out := corev1.NodeSelectorTerm{
-		MatchFields: slices.Clone(term.MatchFields),
+// SanitizeLabels strips cloud/cluster-identifying labels (deniedNodeLabelKeys) and hashes sensitive
+// label values (hashedLabelKeys plus any --extra-hash-labels patterns) and workload/job/pod/deployment-
+// referencing label values via hasher while keeping all remaining label keys intact.
+// Queue names (kueue.x-k8s.io/queue-name) are never hashed.
+func SanitizeLabels(labels map[string]string, hasher SensitiveDataHasher) map[string]string {
+	hasher = effectiveHasher(hasher)
+	return sanitizeLabelsFunc(labels, hasher.ShouldHashWorkloadLabel, true, hasher)
+}
+
+func sanitizeLabelSelectorInPlace(sel *metav1.LabelSelector, shouldHash func(string) bool, hashPodSets bool, hasher SensitiveDataHasher) {
+	if sel == nil {
+		return
 	}
-	if len(term.MatchExpressions) > 0 {
-		exprs := make([]corev1.NodeSelectorRequirement, 0, len(term.MatchExpressions))
-		for _, expr := range term.MatchExpressions {
+	sel.MatchLabels = sanitizeLabelsFunc(sel.MatchLabels, shouldHash, hashPodSets, hasher)
+	if len(sel.MatchExpressions) > 0 {
+		kept := make([]metav1.LabelSelectorRequirement, 0, len(sel.MatchExpressions))
+		for i := range sel.MatchExpressions {
+			expr := sel.MatchExpressions[i]
 			lowerKey := strings.ToLower(expr.Key)
-			if slices.Contains(deniedNodeLabelKeys, lowerKey) {
+			if deniedNodeLabelKeys[lowerKey] {
 				continue
 			}
-			cleanExpr := expr
-			if hasher.ShouldHashLabel(expr.Key) && len(expr.Values) > 0 {
-				vals := make([]string, len(expr.Values))
-				for i, v := range expr.Values {
-					vals[i] = hasher.HashName(v)
+			if hashPodSets && labelKeysHoldingPodSetNames[lowerKey] {
+				for j, v := range expr.Values {
+					expr.Values[j] = hasher.HashPodSetName(v)
 				}
-				cleanExpr.Values = vals
-			} else if len(expr.Values) > 0 {
-				cleanExpr.Values = slices.Clone(expr.Values)
+			} else if shouldHash(lowerKey) {
+				for j, v := range expr.Values {
+					expr.Values[j] = hasher.HashName(v)
+				}
 			}
-			exprs = append(exprs, cleanExpr)
+			kept = append(kept, expr)
 		}
-		if len(exprs) > 0 {
-			out.MatchExpressions = exprs
+		if len(kept) > 0 {
+			sel.MatchExpressions = kept
+		} else {
+			sel.MatchExpressions = nil
 		}
 	}
-	if len(out.MatchExpressions) == 0 && len(out.MatchFields) == 0 {
+}
+
+func sanitizeLabelSelectorFunc(sel *metav1.LabelSelector, shouldHash func(string) bool, hashPodSets bool, hasher SensitiveDataHasher) *metav1.LabelSelector {
+	if sel == nil {
 		return nil
 	}
-	return &out
+	hasher = effectiveHasher(hasher)
+	cp := sel.DeepCopy()
+	sanitizeLabelSelectorInPlace(cp, shouldHash, hashPodSets, hasher)
+	return cp
 }
 
-func sanitizePreferredSchedulingTerm(pref corev1.PreferredSchedulingTerm, hasher SensitiveDataHasher) *corev1.PreferredSchedulingTerm {
-	clean := sanitizeNodeSelectorTerm(pref.Preference, hasher)
-	if clean == nil {
-		return nil
+// SanitizeLabelSelector strips denied cloud/cluster keys and hashes MatchLabels and MatchExpressions
+// values on a LabelSelector via hasher so sensitive and workload-referencing label selectors remain consistent.
+func SanitizeLabelSelector(sel *metav1.LabelSelector, hasher SensitiveDataHasher) *metav1.LabelSelector {
+	hasher = effectiveHasher(hasher)
+	return sanitizeLabelSelectorFunc(sel, hasher.ShouldHashWorkloadLabel, true, hasher)
+}
+
+// SanitizeInfraLabels strips cloud/cluster-identifying labels (deniedNodeLabelKeys) and hashes
+// sensitive label values (hashedLabelKeys plus --extra-hash-labels) on infrastructure objects via hasher.
+func SanitizeInfraLabels(labels map[string]string, hasher SensitiveDataHasher) map[string]string {
+	hasher = effectiveHasher(hasher)
+	return sanitizeLabelsFunc(labels, hasher.ShouldHashLabel, false, hasher)
+}
+
+// SanitizeInfraLabelSelector strips denied cloud/cluster keys and hashes sensitive MatchLabels and
+// MatchExpressions values on an infrastructure LabelSelector (such as ClusterQueue.spec.namespaceSelector
+// or PodAffinityTerm.namespaceSelector) via hasher.
+func SanitizeInfraLabelSelector(sel *metav1.LabelSelector, hasher SensitiveDataHasher) *metav1.LabelSelector {
+	hasher = effectiveHasher(hasher)
+	return sanitizeLabelSelectorFunc(sel, hasher.ShouldHashLabel, false, hasher)
+}
+
+// SanitizeNodeLabels strips cloud/cluster-identifying node labels (deniedNodeLabelKeys) and hashes
+// sensitive label values (hashedLabelKeys plus --extra-hash-labels) via hasher so Node, ResourceFlavor,
+// and Pod nodeSelector stay consistent.
+func SanitizeNodeLabels(labels map[string]string, hasher SensitiveDataHasher) map[string]string {
+	return SanitizeInfraLabels(labels, hasher)
+}
+
+func sanitizeNodeSelectorTermInPlace(term *corev1.NodeSelectorTerm, hasher SensitiveDataHasher) bool {
+	if len(term.MatchExpressions) > 0 {
+		kept := term.MatchExpressions[:0]
+		for _, expr := range term.MatchExpressions {
+			lowerKey := strings.ToLower(expr.Key)
+			if deniedNodeLabelKeys[lowerKey] {
+				continue
+			}
+			if hasher.ShouldHashLabel(lowerKey) && len(expr.Values) > 0 {
+				for i, v := range expr.Values {
+					expr.Values[i] = hasher.HashName(v)
+				}
+			}
+			kept = append(kept, expr)
+		}
+		if len(kept) > 0 {
+			term.MatchExpressions = kept
+		} else {
+			term.MatchExpressions = nil
+		}
 	}
-	return &corev1.PreferredSchedulingTerm{
-		Weight:     pref.Weight,
-		Preference: *clean,
-	}
+	return len(term.MatchExpressions) > 0 || len(term.MatchFields) > 0
 }
 
-func sanitizePodAffinityTerm(term corev1.PodAffinityTerm, hasher SensitiveDataHasher) *corev1.PodAffinityTerm {
-	out := term.DeepCopy()
-	out.LabelSelector = SanitizeLabelSelector(out.LabelSelector, hasher)
-	out.NamespaceSelector = SanitizeInfraLabelSelector(out.NamespaceSelector, hasher)
-	return out
-}
-
-func sanitizeWeightedPodAffinityTerm(term corev1.WeightedPodAffinityTerm, hasher SensitiveDataHasher) *corev1.WeightedPodAffinityTerm {
-	out := term
-	out.PodAffinityTerm = *sanitizePodAffinityTerm(term.PodAffinityTerm, hasher)
-	return &out
+func sanitizePodAffinityTermInPlace(term *corev1.PodAffinityTerm, hasher SensitiveDataHasher) {
+	sanitizeLabelSelectorInPlace(term.LabelSelector, hasher.ShouldHashWorkloadLabel, true, hasher)
+	sanitizeLabelSelectorInPlace(term.NamespaceSelector, hasher.ShouldHashLabel, false, hasher)
 }
 
 // SanitizeAffinity sanitizes NodeAffinity, PodAffinity, and PodAntiAffinity terms consistently with
-// Node, Namespace, and Pod label sanitization.
+// Node, Namespace, and Pod label sanitization using a single top-level DeepCopy.
 func SanitizeAffinity(aff *corev1.Affinity, hasher SensitiveDataHasher) *corev1.Affinity {
 	if aff == nil {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	cp := aff.DeepCopy()
 	if cp.NodeAffinity != nil {
 		if req := cp.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution; req != nil {
-			req.NodeSelectorTerms = sanitizeSlice(req.NodeSelectorTerms, hasher, sanitizeNodeSelectorTerm)
-			if len(req.NodeSelectorTerms) == 0 {
+			kept := req.NodeSelectorTerms[:0]
+			for i := range req.NodeSelectorTerms {
+				if sanitizeNodeSelectorTermInPlace(&req.NodeSelectorTerms[i], hasher) {
+					kept = append(kept, req.NodeSelectorTerms[i])
+				}
+			}
+			if len(kept) > 0 {
+				req.NodeSelectorTerms = kept
+			} else {
 				cp.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = nil
 			}
 		}
-		cp.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = sanitizeSlice(
-			cp.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution, hasher, sanitizePreferredSchedulingTerm,
-		)
+		if prefs := cp.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution; len(prefs) > 0 {
+			kept := prefs[:0]
+			for i := range prefs {
+				if sanitizeNodeSelectorTermInPlace(&prefs[i].Preference, hasher) {
+					kept = append(kept, prefs[i])
+				}
+			}
+			if len(kept) > 0 {
+				cp.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = kept
+			} else {
+				cp.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = nil
+			}
+		}
 		if cp.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil &&
 			len(cp.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution) == 0 {
 			cp.NodeAffinity = nil
 		}
 	}
 	if cp.PodAffinity != nil {
-		cp.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution = sanitizeSlice(
-			cp.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution, hasher, sanitizePodAffinityTerm,
-		)
-		cp.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution = sanitizeSlice(
-			cp.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution, hasher, sanitizeWeightedPodAffinityTerm,
-		)
+		for i := range cp.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+			sanitizePodAffinityTermInPlace(&cp.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution[i], hasher)
+		}
+		for i := range cp.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
+			sanitizePodAffinityTermInPlace(&cp.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution[i].PodAffinityTerm, hasher)
+		}
 	}
 	if cp.PodAntiAffinity != nil {
-		cp.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution = sanitizeSlice(
-			cp.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution, hasher, sanitizePodAffinityTerm,
-		)
-		cp.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution = sanitizeSlice(
-			cp.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution, hasher, sanitizeWeightedPodAffinityTerm,
-		)
+		for i := range cp.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+			sanitizePodAffinityTermInPlace(&cp.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[i], hasher)
+		}
+		for i := range cp.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
+			sanitizePodAffinityTermInPlace(&cp.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[i].PodAffinityTerm, hasher)
+		}
 	}
 	if cp.NodeAffinity == nil && cp.PodAffinity == nil && cp.PodAntiAffinity == nil {
 		return nil
@@ -754,36 +873,44 @@ func SanitizeAffinity(aff *corev1.Affinity, hasher SensitiveDataHasher) *corev1.
 	return cp
 }
 
-// SanitizeTaints returns a deep copy of taints with any taint Value whose Key matches
+// SanitizeTaints returns a copy of taints with any taint Value whose Key matches
 // hasher.ShouldHashLabel hashed consistently with Node/ResourceFlavor/Pod labels and tolerations.
 func SanitizeTaints(taints []corev1.Taint, hasher SensitiveDataHasher) []corev1.Taint {
 	if len(taints) == 0 {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	out := make([]corev1.Taint, len(taints))
 	for i, t := range taints {
-		cp := *t.DeepCopy()
-		if hasher.ShouldHashLabel(cp.Key) && cp.Value != "" {
-			cp.Value = hasher.HashName(cp.Value)
+		if t.TimeAdded != nil {
+			ta := *t.TimeAdded
+			t.TimeAdded = &ta
 		}
-		out[i] = cp
+		if hasher.ShouldHashLabel(t.Key) && t.Value != "" {
+			t.Value = hasher.HashName(t.Value)
+		}
+		out[i] = t
 	}
 	return out
 }
 
-// SanitizeTolerations returns a deep copy of tolerations with any toleration Value whose Key matches
+// SanitizeTolerations returns a copy of tolerations with any toleration Value whose Key matches
 // hasher.ShouldHashLabel hashed consistently with Node/ResourceFlavor taints and labels.
 func SanitizeTolerations(tols []corev1.Toleration, hasher SensitiveDataHasher) []corev1.Toleration {
 	if len(tols) == 0 {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	out := make([]corev1.Toleration, len(tols))
 	for i, tol := range tols {
-		cp := *tol.DeepCopy()
-		if hasher.ShouldHashLabel(cp.Key) && cp.Value != "" {
-			cp.Value = hasher.HashName(cp.Value)
+		if tol.TolerationSeconds != nil {
+			sec := *tol.TolerationSeconds
+			tol.TolerationSeconds = &sec
 		}
-		out[i] = cp
+		if hasher.ShouldHashLabel(tol.Key) && tol.Value != "" {
+			tol.Value = hasher.HashName(tol.Value)
+		}
+		out[i] = tol
 	}
 	return out
 }
@@ -794,6 +921,7 @@ func SanitizeOwnerReferences(refs []metav1.OwnerReference, hasher SensitiveDataH
 	if len(refs) == 0 {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	out := make([]metav1.OwnerReference, len(refs))
 	for i, r := range refs {
 		out[i] = r
@@ -805,7 +933,63 @@ func SanitizeOwnerReferences(refs []metav1.OwnerReference, hasher SensitiveDataH
 	return out
 }
 
+func stripLongRunningAnnotation(meta *metav1.ObjectMeta) {
+	if meta == nil || len(meta.Annotations) == 0 {
+		return
+	}
+	for k := range meta.Annotations {
+		if strings.ToLower(k) == KueueOptimizerLongRunningPodAnnot {
+			delete(meta.Annotations, k)
+		}
+	}
+	if len(meta.Annotations) == 0 {
+		meta.Annotations = nil
+	}
+}
+
+func stripKueueAdmissionInjectedTemplateFields(tpl *corev1.PodTemplateSpec, stripLongRunning bool) {
+	if tpl == nil {
+		return
+	}
+	if len(tpl.Annotations) > 0 {
+		for k := range tpl.Annotations {
+			lk := strings.ToLower(k)
+			if kueueAdmissionInjectedTemplateKeys[lk] || (stripLongRunning && lk == KueueOptimizerLongRunningPodAnnot) {
+				delete(tpl.Annotations, k)
+			}
+		}
+		if len(tpl.Annotations) == 0 {
+			tpl.Annotations = nil
+		}
+	}
+	if len(tpl.Labels) > 0 {
+		for k := range tpl.Labels {
+			if kueueAdmissionInjectedTemplateKeys[strings.ToLower(k)] {
+				delete(tpl.Labels, k)
+			}
+		}
+		if len(tpl.Labels) == 0 {
+			tpl.Labels = nil
+		}
+	}
+	if len(tpl.Spec.SchedulingGates) > 0 {
+		kept := tpl.Spec.SchedulingGates[:0]
+		for _, g := range tpl.Spec.SchedulingGates {
+			if strings.ToLower(g.Name) == KueueTopologyGateName {
+				continue
+			}
+			kept = append(kept, g)
+		}
+		if len(kept) > 0 {
+			tpl.Spec.SchedulingGates = kept
+		} else {
+			tpl.Spec.SchedulingGates = nil
+		}
+	}
+}
+
 func sanitizeTemplateObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
+	hasher = effectiveHasher(hasher)
 	meta.ManagedFields = nil
 	meta.Finalizers = nil
 	if hasher.IsEnabled() {
@@ -824,6 +1008,7 @@ func sanitizeTemplateObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHas
 
 // SanitizeWorkflowObjectMeta sanitizes top-level ObjectMeta on workflow objects.
 func SanitizeWorkflowObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
+	hasher = effectiveHasher(hasher)
 	meta.ManagedFields = nil
 	meta.Finalizers = nil
 	if hasher.IsEnabled() {
@@ -881,6 +1066,7 @@ func SanitizePodSpec(spec *corev1.PodSpec, pauseImage string, hasher SensitiveDa
 	if spec == nil {
 		return
 	}
+	hasher = effectiveHasher(hasher)
 	if pauseImage == "" {
 		pauseImage = DefaultPauseImage
 	}
@@ -978,13 +1164,20 @@ func sanitizeEphemeralContainer(c *corev1.EphemeralContainer, pauseImage string,
 	sanitizeContainerSecurityContext(c.SecurityContext)
 }
 
-// SanitizePodTemplateSpec sanitizes both the template ObjectMeta and PodSpec.
-func SanitizePodTemplateSpec(tpl *corev1.PodTemplateSpec, pauseImage string, hasher SensitiveDataHasher) {
+func sanitizePodTemplateSpec(tpl *corev1.PodTemplateSpec, pauseImage string, hasher SensitiveDataHasher, stripLongRunning bool) {
 	if tpl == nil {
 		return
 	}
 	sanitizeTemplateObjectMeta(&tpl.ObjectMeta, hasher)
 	SanitizePodSpec(&tpl.Spec, pauseImage, hasher)
+	stripKueueAdmissionInjectedTemplateFields(tpl, stripLongRunning)
+}
+
+// SanitizePodTemplateSpec sanitizes both the template ObjectMeta and PodSpec, and strips
+// Kueue admission-injected runtime fields (kueue.x-k8s.io/topology gate, workload/queue/podset
+// template metadata) and non-Deployment chamber hold markers.
+func SanitizePodTemplateSpec(tpl *corev1.PodTemplateSpec, pauseImage string, hasher SensitiveDataHasher) {
+	sanitizePodTemplateSpec(tpl, pauseImage, hasher, true)
 }
 
 func toMapWithoutStatus(obj any) map[string]any {
@@ -1002,22 +1195,26 @@ func toMapWithoutStatus(obj any) map[string]any {
 	return m
 }
 
-// ExtractLocalQueueName returns the Kueue LocalQueue name from labels or annotations on obj.
-func ExtractLocalQueueName(obj metav1.Object) string {
+func extractLabelOrAnnotation(obj metav1.Object, key string) string {
 	if obj == nil {
 		return ""
 	}
 	if labels := obj.GetLabels(); labels != nil {
-		if q := labels[KueueQueueLabel]; q != "" {
-			return q
+		if v := strings.TrimSpace(labels[key]); v != "" {
+			return v
 		}
 	}
 	if ann := obj.GetAnnotations(); ann != nil {
-		if q := ann[KueueQueueLabel]; q != "" {
-			return q
+		if v := strings.TrimSpace(ann[key]); v != "" {
+			return v
 		}
 	}
 	return ""
+}
+
+// ExtractLocalQueueName returns the Kueue LocalQueue name from labels or annotations on obj.
+func ExtractLocalQueueName(obj metav1.Object) string {
+	return extractLabelOrAnnotation(obj, KueueQueueLabel)
 }
 
 // ExtractDeploymentLocalQueueName returns the Kueue LocalQueue name from a Deployment's
@@ -1030,6 +1227,52 @@ func ExtractDeploymentLocalQueueName(deploy *appsv1.Deployment) string {
 		return lq
 	}
 	return ExtractLocalQueueName(&deploy.Spec.Template.ObjectMeta)
+}
+
+// ExtractPrebuiltWorkloadName returns kueue.x-k8s.io/prebuilt-workload-name from labels or annotations.
+func ExtractPrebuiltWorkloadName(obj metav1.Object) string {
+	return extractLabelOrAnnotation(obj, KueuePrebuiltWorkloadLabel)
+}
+
+// ExtractMultiKueueOrigin returns kueue.x-k8s.io/multikueue-origin from labels or annotations.
+func ExtractMultiKueueOrigin(obj metav1.Object) string {
+	return extractLabelOrAnnotation(obj, KueueMultiKueueOriginLabel)
+}
+
+// ExtractMultiKueueOriginUID returns kueue.x-k8s.io/multikueue-origin-uid from annotations or labels.
+func ExtractMultiKueueOriginUID(obj metav1.Object) string {
+	if obj == nil {
+		return ""
+	}
+	if ann := obj.GetAnnotations(); ann != nil {
+		if v := strings.TrimSpace(ann[KueueMultiKueueOriginUIDAnnotation]); v != "" {
+			return v
+		}
+	}
+	if labels := obj.GetLabels(); labels != nil {
+		if v := strings.TrimSpace(labels[KueueMultiKueueOriginUIDAnnotation]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// ExtractPodGroupName returns kueue.x-k8s.io/pod-group-name from annotations first (Kueue v0.18+) then labels.
+func ExtractPodGroupName(obj metav1.Object) string {
+	if obj == nil {
+		return ""
+	}
+	if ann := obj.GetAnnotations(); ann != nil {
+		if v := strings.TrimSpace(ann[KueuePodGroupNameLabel]); v != "" {
+			return v
+		}
+	}
+	if labels := obj.GetLabels(); labels != nil {
+		if v := strings.TrimSpace(labels[KueuePodGroupNameLabel]); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // IsKueueManagedDeployment returns true if the Deployment (or its PodTemplateSpec)
@@ -1067,20 +1310,17 @@ func IsKueueManagedPod(pod *corev1.Pod) bool {
 	return false
 }
 
-// IsStandaloneKueuePod returns true if the Pod is marked to be scheduled with Kueue
-// AND does not belong to any of the higher-level workflow APIs (Job, JobSet,
-// LeaderWorkerSet, Deployment, RayJob, RayCluster).
-func IsStandaloneKueuePod(pod *corev1.Pod) bool {
-	if !IsKueueManagedPod(pod) {
+func hasParentWorkflowOwner(pod *corev1.Pod) bool {
+	if pod == nil {
 		return false
 	}
 	for _, ref := range pod.OwnerReferences {
 		if parentWorkflowKinds[ref.Kind] {
-			return false
+			return true
 		}
 	}
 	if pod.Annotations != nil && pod.Annotations[KueueSuspendedByParentAnnot] != "" {
-		return false
+		return true
 	}
 	if pod.Labels != nil {
 		if pod.Labels["job-name"] != "" ||
@@ -1088,10 +1328,20 @@ func IsStandaloneKueuePod(pod *corev1.Pod) bool {
 			pod.Labels["jobset.sigs.k8s.io/jobset-name"] != "" ||
 			pod.Labels["leaderworkerset.sigs.k8s.io/name"] != "" ||
 			pod.Labels["ray.io/cluster"] != "" {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// IsStandaloneKueuePod returns true if the Pod is marked to be scheduled with Kueue
+// AND does not belong to any of the higher-level workflow APIs (Job, JobSet,
+// LeaderWorkerSet, Deployment, RayJob, RayCluster).
+func IsStandaloneKueuePod(pod *corev1.Pod) bool {
+	if !IsKueueManagedPod(pod) {
+		return false
+	}
+	return !hasParentWorkflowOwner(pod)
 }
 
 // IsTerminalPod returns true if the Pod has reached a terminal phase (Succeeded or Failed).
@@ -1153,6 +1403,9 @@ func ComputePodResourceRequest(pod *corev1.Pod) corev1.ResourceList {
 		return corev1.ResourceList{}
 	}
 	reqs := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{ExcludeOverhead: true})
+	if reqs == nil {
+		reqs = corev1.ResourceList{}
+	}
 
 	// Add the overhead here so zero entries are skipped. reqs may hold the pod's own
 	// pod-level quantities, so add to a copy rather than to them.
@@ -1163,13 +1416,7 @@ func ComputePodResourceRequest(pod *corev1.Pod) corev1.ResourceList {
 			reqs[rName] = cur
 		}
 	}
-
-	// Normalize quantities to clean canonical string representations.
-	normalized := make(corev1.ResourceList, len(reqs))
-	for rName, qty := range reqs {
-		normalized[rName] = resource.MustParse(qty.String())
-	}
-	return normalized
+	return reqs
 }
 
 // ExtractPodSchedulingTime extracts the timestamp when the Pod was scheduled (from the PodScheduled condition),
@@ -1198,11 +1445,12 @@ func ExtractPodSchedulingTime(pod *corev1.Pod) *metav1.Time {
 // PodWorkloadLinkage holds raw (unhashed) Kueue workload and workflow owner identifiers
 // resolved for a scheduled/running Pod before HMAC-SHA256 name hashing is applied.
 type PodWorkloadLinkage struct {
-	RawWorkloadName string
-	OwnerKind       string
-	RawOwnerName    string
-	PodSetName      string
-	IsTAS           bool
+	RawWorkloadName  string
+	OwnerKind        string
+	RawOwnerName     string
+	PodSetName       string
+	IsTAS            bool
+	MultiKueueOrigin string
 }
 
 // IsTASPod returns true if the Pod carries any Kueue Topology-Aware Scheduling annotation or gate.
@@ -1232,8 +1480,9 @@ func IsTASPod(pod *corev1.Pod) bool {
 }
 
 // SanitizePodSetAssignments returns a deep copy of Kueue PodSetAssignments with user-chosen
-// PodSet names hashed via HashPodSetName and any sensitive topology domain label values hashed
-// via hasher so node labels, JobSet/Ray specs, and topology assignments stay consistent.
+// PodSet names hashed via HashPodSetName, denied cloud/cluster topology levels stripped, and
+// any sensitive topology domain label values hashed via hasher so node labels, JobSet/Ray specs,
+// and topology assignments stay consistent.
 func SanitizePodSetAssignments(in []kueuev1beta2.PodSetAssignment, hasher SensitiveDataHasher) []kueuev1beta2.PodSetAssignment {
 	return SanitizePodSetAssignmentsForPodGroup(in, false, hasher)
 }
@@ -1244,6 +1493,7 @@ func SanitizePodSetAssignmentsForPodGroup(in []kueuev1beta2.PodSetAssignment, is
 	if len(in) == 0 {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	out := make([]kueuev1beta2.PodSetAssignment, len(in))
 	for i := range in {
 		out[i] = *in[i].DeepCopy()
@@ -1254,6 +1504,37 @@ func SanitizePodSetAssignmentsForPodGroup(in []kueuev1beta2.PodSetAssignment, is
 		ta := out[i].TopologyAssignment
 		if ta == nil {
 			continue
+		}
+		// Strip any denied cloud/cluster topology levels while maintaining len(valuesPerLevel) == len(levels).
+		keptIndices := make([]int, 0, len(ta.Levels))
+		hasDeniedLevel := false
+		for lIdx, lvl := range ta.Levels {
+			if deniedNodeLabelKeys[strings.ToLower(lvl)] {
+				hasDeniedLevel = true
+				continue
+			}
+			keptIndices = append(keptIndices, lIdx)
+		}
+		if hasDeniedLevel {
+			if len(keptIndices) == 0 {
+				out[i].TopologyAssignment = nil
+				continue
+			}
+			newLevels := make([]string, len(keptIndices))
+			for ni, oi := range keptIndices {
+				newLevels[ni] = ta.Levels[oi]
+			}
+			ta.Levels = newLevels
+			for sIdx := range ta.Slices {
+				sl := &ta.Slices[sIdx]
+				newVals := make([]kueuev1beta2.TopologyAssignmentSliceLevelValues, 0, len(keptIndices))
+				for _, oi := range keptIndices {
+					if oi < len(sl.ValuesPerLevel) {
+						newVals = append(newVals, sl.ValuesPerLevel[oi])
+					}
+				}
+				sl.ValuesPerLevel = newVals
+			}
 		}
 		for sIdx := range ta.Slices {
 			sl := &ta.Slices[sIdx]
@@ -1302,6 +1583,10 @@ func BuildScrapedPodPayloadWithLinkage(
 	linkage PodWorkloadLinkage,
 	hasher SensitiveDataHasher,
 ) ScrapedPodPayload {
+	if pod == nil {
+		return ScrapedPodPayload{}
+	}
+	hasher = effectiveHasher(hasher)
 	var delTime *metav1.Time
 	if deletionTime != nil && !deletionTime.IsZero() {
 		t := metav1.NewTime(deletionTime.UTC())
@@ -1319,24 +1604,26 @@ func BuildScrapedPodPayloadWithLinkage(
 		podSetName = hasher.HashPodSetName(podSetName)
 	}
 	return ScrapedPodPayload{
-		APIVersion:      "v1",
-		Kind:            "Pod",
-		Name:            hasher.HashName(pod.Name),
-		Namespace:       pod.Namespace,
-		Placement:       pod.Spec.NodeName,
-		ResourceRequest: ComputePodResourceRequest(pod),
-		SchedulingTime:  ExtractPodSchedulingTime(pod),
-		FirstNoticeTime: metav1.NewTime(firstNoticeTime.UTC()),
-		DeletionTime:    delTime,
-		WorkloadName:    wlName,
-		OwnerKind:       linkage.OwnerKind,
-		OwnerName:       ownerName,
-		PodSetName:      podSetName,
-		IsTAS:           linkage.IsTAS,
+		APIVersion:       "v1",
+		Kind:             "Pod",
+		Name:             hasher.HashName(pod.Name),
+		Namespace:        pod.Namespace,
+		Placement:        pod.Spec.NodeName,
+		ResourceRequest:  ComputePodResourceRequest(pod),
+		SchedulingTime:   ExtractPodSchedulingTime(pod),
+		FirstNoticeTime:  metav1.NewTime(firstNoticeTime.UTC()),
+		DeletionTime:     delTime,
+		WorkloadName:     wlName,
+		OwnerKind:        linkage.OwnerKind,
+		OwnerName:        ownerName,
+		PodSetName:       podSetName,
+		IsTAS:            linkage.IsTAS,
+		MultiKueueOrigin: linkage.MultiKueueOrigin,
 	}
 }
 
 func sanitizeInfraObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
+	hasher = effectiveHasher(hasher)
 	meta.ManagedFields = nil
 	meta.Finalizers = nil
 	if hasher.IsEnabled() {
@@ -1351,31 +1638,23 @@ func sanitizeInfraObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher
 // (taints, unschedulable) and status fields (capacity, allocatable, conditions, phase), stripping
 // zero-valued nodeInfo and daemonEndpoints from status, filtering annotations, stripping
 // cloud/cluster-identifying node labels, hashing sensitive/--extra-hash-labels label & taint values
-// via hasher, sanitizing ownerReferences/finalizers, and redacting free-form Node condition messages
-// and metadata UID when --hash-names is enabled.
+// via hasher, sanitizing ownerReferences/finalizers, scrubbing URLs/IPs/tokens from condition messages,
+// and redacting free-form Node condition messages and metadata UID when --hash-names is enabled.
 func SanitizeNode(node *corev1.Node, hasher SensitiveDataHasher) map[string]any {
 	if node == nil {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	cp := node.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Node"}
-	cp.ManagedFields = nil
-	cp.Finalizers = nil
-	if hasher.IsEnabled() {
-		cp.UID = ""
-	}
-	cp.Annotations = FilterAnnotations(cp.Annotations, hasher)
-	cp.Labels = SanitizeNodeLabels(cp.Labels, hasher)
-	cp.OwnerReferences = SanitizeOwnerReferences(cp.OwnerReferences, hasher)
+	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
 	cp.Spec = corev1.NodeSpec{
 		Taints:        SanitizeTaints(cp.Spec.Taints, hasher),
 		Unschedulable: cp.Spec.Unschedulable,
 	}
 	conds := cp.Status.Conditions
-	if hasher.IsEnabled() && len(conds) > 0 {
-		for i := range conds {
-			conds[i].Message = ""
-		}
+	for i := range conds {
+		conds[i].Message = scrubConditionMessage(conds[i].Message, hasher)
 	}
 	cp.Status = corev1.NodeStatus{
 		Capacity:    cp.Status.Capacity,
@@ -1400,7 +1679,8 @@ func SanitizeNode(node *corev1.Node, hasher SensitiveDataHasher) map[string]any 
 	return m
 }
 
-// SanitizeNamespace prepares a Namespace for infra.json (filtering annotations, hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
+// SanitizeNamespace prepares a Namespace for infra.json (filtering annotations, stripping cloud labels
+// and spec.finalizers, hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
 func SanitizeNamespace(ns *corev1.Namespace, hasher SensitiveDataHasher) map[string]any {
 	if ns == nil {
 		return nil
@@ -1408,11 +1688,13 @@ func SanitizeNamespace(ns *corev1.Namespace, hasher SensitiveDataHasher) map[str
 	cp := ns.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
+	cp.Spec.Finalizers = nil
+	cp.Status = corev1.NamespaceStatus{}
 	return toMapWithoutStatus(cp)
 }
 
-// SanitizeClusterQueue prepares a ClusterQueue for infra.json (filtering annotations, hashing sensitive/--extra-hash-labels
-// values including spec.namespaceSelector via hasher, and omitting status).
+// SanitizeClusterQueue prepares a ClusterQueue for infra.json (filtering annotations, stripping cloud labels,
+// hashing sensitive/--extra-hash-labels values including spec.namespaceSelector via hasher, and omitting status).
 func SanitizeClusterQueue(cq *kueuev1beta2.ClusterQueue, hasher SensitiveDataHasher) map[string]any {
 	if cq == nil {
 		return nil
@@ -1421,10 +1703,12 @@ func SanitizeClusterQueue(cq *kueuev1beta2.ClusterQueue, hasher SensitiveDataHas
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "ClusterQueue"}
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
 	cp.Spec.NamespaceSelector = SanitizeInfraLabelSelector(cp.Spec.NamespaceSelector, hasher)
+	cp.Status = kueuev1beta2.ClusterQueueStatus{}
 	return toMapWithoutStatus(cp)
 }
 
-// SanitizeCohort prepares a Cohort for infra.json (filtering annotations, hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
+// SanitizeCohort prepares a Cohort for infra.json (filtering annotations, stripping cloud labels,
+// hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
 func SanitizeCohort(cohort *kueuev1beta2.Cohort, hasher SensitiveDataHasher) map[string]any {
 	if cohort == nil {
 		return nil
@@ -1432,10 +1716,12 @@ func SanitizeCohort(cohort *kueuev1beta2.Cohort, hasher SensitiveDataHasher) map
 	cp := cohort.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "Cohort"}
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
+	cp.Status = kueuev1beta2.CohortStatus{}
 	return toMapWithoutStatus(cp)
 }
 
-// SanitizeLocalQueue prepares a LocalQueue for infra.json (filtering annotations, hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
+// SanitizeLocalQueue prepares a LocalQueue for infra.json (filtering annotations, stripping cloud labels,
+// hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
 func SanitizeLocalQueue(lq *kueuev1beta2.LocalQueue, hasher SensitiveDataHasher) map[string]any {
 	if lq == nil {
 		return nil
@@ -1443,11 +1729,13 @@ func SanitizeLocalQueue(lq *kueuev1beta2.LocalQueue, hasher SensitiveDataHasher)
 	cp := lq.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "LocalQueue"}
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
+	cp.Status = kueuev1beta2.LocalQueueStatus{}
 	return toMapWithoutStatus(cp)
 }
 
-// SanitizeResourceFlavor prepares a ResourceFlavor for infra.json (filtering annotations, hashing sensitive/--extra-hash-labels
-// values including spec.nodeLabels, spec.nodeTaints, and spec.tolerations via hasher, and omitting status).
+// SanitizeResourceFlavor prepares a ResourceFlavor for infra.json (filtering annotations, stripping cloud labels,
+// hashing sensitive/--extra-hash-labels values including spec.nodeLabels, spec.nodeTaints, and spec.tolerations
+// via hasher, and omitting status).
 func SanitizeResourceFlavor(rf *kueuev1beta2.ResourceFlavor, hasher SensitiveDataHasher) map[string]any {
 	if rf == nil {
 		return nil
@@ -1461,7 +1749,8 @@ func SanitizeResourceFlavor(rf *kueuev1beta2.ResourceFlavor, hasher SensitiveDat
 	return toMapWithoutStatus(cp)
 }
 
-// SanitizeTopology prepares a Topology for infra.json (filtering annotations, hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
+// SanitizeTopology prepares a Topology for infra.json (filtering annotations, stripping cloud labels,
+// hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
 func SanitizeTopology(topo *kueuev1beta2.Topology, hasher SensitiveDataHasher) map[string]any {
 	if topo == nil {
 		return nil
@@ -1473,7 +1762,8 @@ func SanitizeTopology(topo *kueuev1beta2.Topology, hasher SensitiveDataHasher) m
 }
 
 // SanitizeWorkloadPriorityClass prepares a WorkloadPriorityClass for infra.json (filtering annotations,
-// hashing sensitive/--extra-hash-labels values via hasher, clearing free-form description, and omitting status).
+// stripping cloud labels, hashing sensitive/--extra-hash-labels values via hasher, clearing free-form
+// description, and omitting status).
 func SanitizeWorkloadPriorityClass(wpc *kueuev1beta2.WorkloadPriorityClass, hasher SensitiveDataHasher) map[string]any {
 	if wpc == nil {
 		return nil
@@ -1485,8 +1775,75 @@ func SanitizeWorkloadPriorityClass(wpc *kueuev1beta2.WorkloadPriorityClass, hash
 	return toMapWithoutStatus(cp)
 }
 
+// SanitizeAdmissionCheck prepares an AdmissionCheck for infra.json using a fail-closed allowlist for
+// spec.parameters: only known Kueue scheduling parameter refs (kueue.x-k8s.io/MultiKueueConfig and
+// kueue.x-k8s.io/ProvisioningRequestConfig) are preserved (with ProvisioningRequestConfig names hashed
+// under --hash-names). Secret, ConfigMap, ClusterProfile, and all third-party/unknown parameter refs
+// as well as .status are unconditionally stripped.
+func SanitizeAdmissionCheck(ac *kueuev1beta2.AdmissionCheck, hasher SensitiveDataHasher) map[string]any {
+	if ac == nil {
+		return nil
+	}
+	hasher = effectiveHasher(hasher)
+	cp := ac.DeepCopy()
+	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "AdmissionCheck"}
+	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
+	if cp.Spec.Parameters != nil {
+		key := admissionCheckParamKey{
+			apiGroup: strings.ToLower(strings.TrimSpace(cp.Spec.Parameters.APIGroup)),
+			kind:     strings.ToLower(strings.TrimSpace(cp.Spec.Parameters.Kind)),
+		}
+		if !allowedAdmissionCheckParamRefs[key] {
+			cp.Spec.Parameters = nil
+		} else {
+			cp.Spec.Parameters.Name = hasher.HashNameForKind(cp.Spec.Parameters.Kind, cp.Spec.Parameters.Name)
+		}
+	}
+	cp.Status = kueuev1beta2.AdmissionCheckStatus{}
+	return toMapWithoutStatus(cp)
+}
+
+// SanitizeMultiKueueConfig prepares a MultiKueueConfig for infra.json, retaining the scheduling
+// cluster list (spec.clusters) and omitting status.
+func SanitizeMultiKueueConfig(cfg *kueuev1beta2.MultiKueueConfig, hasher SensitiveDataHasher) map[string]any {
+	if cfg == nil {
+		return nil
+	}
+	cp := cfg.DeepCopy()
+	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "MultiKueueConfig"}
+	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
+	return toMapWithoutStatus(cp)
+}
+
+// SanitizeMultiKueueCluster prepares a MultiKueueCluster for infra.json, retaining only the
+// worker cluster name and sanitized metadata while strictly removing all cluster connection and
+// credential fields (spec.clusterSource.kubeConfig, clusterProfileRef, and .status).
+func SanitizeMultiKueueCluster(mc *kueuev1beta2.MultiKueueCluster, hasher SensitiveDataHasher) map[string]any {
+	if mc == nil {
+		return nil
+	}
+	meta := mc.ObjectMeta.DeepCopy()
+	sanitizeInfraObjectMeta(meta, hasher)
+	rawMeta, err := json.Marshal(meta)
+	if err != nil {
+		log.Printf("WARN failed to marshal sanitized MultiKueueCluster metadata %q: %v", mc.Name, err)
+		return nil
+	}
+	var metaMap map[string]any
+	if err := json.Unmarshal(rawMeta, &metaMap); err != nil {
+		log.Printf("WARN failed to unmarshal sanitized MultiKueueCluster metadata %q: %v", mc.Name, err)
+		return nil
+	}
+	return map[string]any{
+		"apiVersion": kueuev1beta2.SchemeGroupVersion.String(),
+		"kind":       "MultiKueueCluster",
+		"metadata":   metaMap,
+	}
+}
+
 // SanitizePriorityClass prepares a Kubernetes scheduling.k8s.io/v1 PriorityClass for infra.json
-// (filtering annotations, hashing sensitive/--extra-hash-labels values via hasher, clearing description, and omitting status).
+// (filtering annotations, stripping cloud labels, hashing sensitive/--extra-hash-labels values via hasher,
+// clearing description, and omitting status).
 func SanitizePriorityClass(pc *schedulingv1.PriorityClass, hasher SensitiveDataHasher) map[string]any {
 	if pc == nil {
 		return nil
@@ -1498,8 +1855,8 @@ func SanitizePriorityClass(pc *schedulingv1.PriorityClass, hasher SensitiveDataH
 	return toMapWithoutStatus(cp)
 }
 
-// SanitizeRuntimeClass prepares a RuntimeClass for infra.json (filtering annotations, sanitizing
-// scheduling.nodeSelector, scheduling.tolerations, and metadata.labels via hasher, and omitting status).
+// SanitizeRuntimeClass prepares a RuntimeClass for infra.json (filtering annotations, stripping cloud labels,
+// sanitizing scheduling.nodeSelector, scheduling.tolerations, and metadata.labels via hasher, and omitting status).
 func SanitizeRuntimeClass(rc *nodev1.RuntimeClass, hasher SensitiveDataHasher) map[string]any {
 	if rc == nil {
 		return nil
@@ -1523,6 +1880,7 @@ func sanitizeJobSpec(spec *batchv1.JobSpec, pauseImage string, hasher SensitiveD
 	if spec == nil {
 		return
 	}
+	hasher = effectiveHasher(hasher)
 	spec.Selector = SanitizeLabelSelector(spec.Selector, hasher)
 	if spec.PodFailurePolicy != nil {
 		for i := range spec.PodFailurePolicy.Rules {
@@ -1538,18 +1896,29 @@ func sanitizeJobSpec(spec *batchv1.JobSpec, pauseImage string, hasher SensitiveD
 
 // SanitizeJob sanitizes a batch/v1 Job for workflows.json.
 func SanitizeJob(job *batchv1.Job, pauseImage string, hasher SensitiveDataHasher) map[string]any {
+	if job == nil {
+		return nil
+	}
+	hasher = effectiveHasher(hasher)
 	cp := job.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: "batch/v1", Kind: "Job"}
 	SanitizeWorkflowObjectMeta(&cp.ObjectMeta, hasher)
+	stripLongRunningAnnotation(&cp.ObjectMeta)
 	sanitizeJobSpec(&cp.Spec, pauseImage, hasher)
+	cp.Status = batchv1.JobStatus{}
 	return toMapWithoutStatus(cp)
 }
 
 // SanitizeJobSet sanitizes a jobset.x-k8s.io/v1alpha2 JobSet for workflows.json.
 func SanitizeJobSet(js *jobsetv1alpha2.JobSet, pauseImage string, hasher SensitiveDataHasher) map[string]any {
+	if js == nil {
+		return nil
+	}
+	hasher = effectiveHasher(hasher)
 	cp := js.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: jobsetv1alpha2.GroupVersion.String(), Kind: "JobSet"}
 	SanitizeWorkflowObjectMeta(&cp.ObjectMeta, hasher)
+	stripLongRunningAnnotation(&cp.ObjectMeta)
 	cp.Spec.VolumeClaimPolicies = nil
 	if cp.Spec.Network != nil {
 		cp.Spec.Network.Subdomain = ""
@@ -1591,21 +1960,29 @@ func SanitizeJobSet(js *jobsetv1alpha2.JobSet, pauseImage string, hasher Sensiti
 			rj.DependsOn[j].Name = hasher.HashPodSetName(rj.DependsOn[j].Name)
 		}
 		sanitizeTemplateObjectMeta(&rj.Template.ObjectMeta, hasher)
+		stripLongRunningAnnotation(&rj.Template.ObjectMeta)
 		sanitizeJobSpec(&rj.Template.Spec, pauseImage, hasher)
 	}
+	cp.Status = jobsetv1alpha2.JobSetStatus{}
 	return toMapWithoutStatus(cp)
 }
 
 // SanitizeLeaderWorkerSet sanitizes a leaderworkerset.x-k8s.io/v1 LeaderWorkerSet for workflows.json.
 func SanitizeLeaderWorkerSet(lws *leaderworkersetv1.LeaderWorkerSet, pauseImage string, hasher SensitiveDataHasher) map[string]any {
+	if lws == nil {
+		return nil
+	}
+	hasher = effectiveHasher(hasher)
 	cp := lws.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: leaderworkersetv1.GroupVersion.String(), Kind: "LeaderWorkerSet"}
 	SanitizeWorkflowObjectMeta(&cp.ObjectMeta, hasher)
+	stripLongRunningAnnotation(&cp.ObjectMeta)
 	cp.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = nil
 	if cp.Spec.LeaderWorkerTemplate.LeaderTemplate != nil {
 		SanitizePodTemplateSpec(cp.Spec.LeaderWorkerTemplate.LeaderTemplate, pauseImage, hasher)
 	}
 	SanitizePodTemplateSpec(&cp.Spec.LeaderWorkerTemplate.WorkerTemplate, pauseImage, hasher)
+	cp.Status = leaderworkersetv1.LeaderWorkerSetStatus{}
 	return toMapWithoutStatus(cp)
 }
 
@@ -1613,11 +1990,13 @@ func SanitizeLeaderWorkerSet(lws *leaderworkersetv1.LeaderWorkerSet, pauseImage 
 // ("th-<16-hex>") of a PodTemplateSpec prior to image/command/env sanitization so Deployment
 // rolling upgrades remain observable in workflows.json and trigger authentic ReplicaSet rollouts
 // during chamber replay without leaking container images, arguments, or environment variables.
-// When --hash-names is enabled, the digest is keyed with the per-run HMAC-SHA256 salt.
+// When any enabled SensitiveDataHasher is provided, the digest is derived through hasher.HashName
+// (never falling back to unsalted SHA-256).
 func ComputePodTemplateRevisionHash(tpl *corev1.PodTemplateSpec, hasher SensitiveDataHasher) string {
 	if tpl == nil {
 		return ""
 	}
+	hasher = effectiveHasher(hasher)
 	cp := tpl.DeepCopy()
 	cp.ObjectMeta.ManagedFields = nil
 	cp.ObjectMeta.CreationTimestamp = metav1.Time{}
@@ -1625,23 +2004,15 @@ func ComputePodTemplateRevisionHash(tpl *corev1.PodTemplateSpec, hasher Sensitiv
 	if err != nil {
 		return ""
 	}
-	var salt []byte
-	switch hm := hasher.(type) {
-	case hmacSensitiveDataHasher:
-		salt = hm.effectiveSalt()
-	case *hmacSensitiveDataHasher:
-		if hm != nil {
-			salt = hm.effectiveSalt()
-		}
-	}
-	if len(salt) > 0 {
-		mac := hmac.New(sha256.New, salt)
-		_, _ = mac.Write([]byte("deployment-template:"))
-		_, _ = mac.Write(rawBytes)
-		sum := mac.Sum(nil)
-		return "th-" + hex.EncodeToString(sum[:8])
-	}
 	sum := sha256.Sum256(rawBytes)
+	if hasher.IsEnabled() {
+		hashed := hasher.HashName("deployment-template:" + hex.EncodeToString(sum[:]))
+		if trimmed, ok := strings.CutPrefix(hashed, "h-"); ok && len(trimmed) >= 16 {
+			return "th-" + trimmed[:16]
+		}
+		finalSum := sha256.Sum256([]byte(hashed))
+		return "th-" + hex.EncodeToString(finalSum[:8])
+	}
 	return "th-" + hex.EncodeToString(sum[:8])
 }
 
@@ -1649,18 +2020,24 @@ func ComputePodTemplateRevisionHash(tpl *corev1.PodTemplateSpec, hasher Sensitiv
 // kueue-optimizer.gke.io/template-hash on spec.template.metadata.annotations so rolling
 // upgrades across image/command/env changes survive sanitization.
 func SanitizeDeployment(deploy *appsv1.Deployment, pauseImage string, hasher SensitiveDataHasher) map[string]any {
+	if deploy == nil {
+		return nil
+	}
+	hasher = effectiveHasher(hasher)
 	cp := deploy.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}
 	tplHash := ComputePodTemplateRevisionHash(&cp.Spec.Template, hasher)
 	SanitizeWorkflowObjectMeta(&cp.ObjectMeta, hasher)
 	cp.Spec.Selector = SanitizeLabelSelector(cp.Spec.Selector, hasher)
-	SanitizePodTemplateSpec(&cp.Spec.Template, pauseImage, hasher)
+	// Preserve kueue-optimizer.gke.io/long-running-pod on Deployments while stripping admission-injected Kueue fields.
+	sanitizePodTemplateSpec(&cp.Spec.Template, pauseImage, hasher, false)
 	if tplHash != "" {
 		if cp.Spec.Template.Annotations == nil {
 			cp.Spec.Template.Annotations = make(map[string]string, 1)
 		}
 		cp.Spec.Template.Annotations[KueueOptimizerTemplateHashAnnot] = tplHash
 	}
+	cp.Status = appsv1.DeploymentStatus{}
 	return toMapWithoutStatus(cp)
 }
 
@@ -1679,6 +2056,7 @@ func sanitizeServiceSpec(spec *corev1.ServiceSpec, hasher SensitiveDataHasher) {
 	spec.ExternalIPs = nil
 	spec.LoadBalancerIP = ""
 	spec.LoadBalancerSourceRanges = nil
+	spec.LoadBalancerClass = nil
 	spec.ExternalName = ""
 	if spec.Type == corev1.ServiceTypeExternalName {
 		spec.Type = corev1.ServiceTypeClusterIP
@@ -1689,6 +2067,7 @@ func sanitizeRayClusterSpec(spec *rayv1.RayClusterSpec, pauseImage string, hashe
 	if spec == nil {
 		return
 	}
+	hasher = effectiveHasher(hasher)
 	if pauseImage == "" {
 		pauseImage = DefaultPauseImage
 	}
@@ -1715,6 +2094,9 @@ func sanitizeRayClusterSpec(spec *rayv1.RayClusterSpec, pauseImage string, hashe
 			co.Image = &img
 		}
 		co.Env = nil
+		if co.Resources != nil {
+			co.Resources.Claims = nil
+		}
 	}
 	spec.GcsFaultToleranceOptions = nil
 	if spec.AuthOptions != nil {
@@ -1736,6 +2118,7 @@ func sanitizeRayClusterSpec(spec *rayv1.RayClusterSpec, pauseImage string, hashe
 		w.GroupName = hasher.HashPodSetName(w.GroupName)
 		w.RayStartParams = nil
 		w.Resources = nil
+		w.ScaleStrategy.WorkersToDelete = nil
 		w.Labels = SanitizeLabels(w.Labels, hasher)
 		SanitizePodTemplateSpec(&w.Template, pauseImage, hasher)
 	}
@@ -1743,9 +2126,14 @@ func sanitizeRayClusterSpec(spec *rayv1.RayClusterSpec, pauseImage string, hashe
 
 // SanitizeRayJob sanitizes a ray.io/v1 RayJob for workflows.json.
 func SanitizeRayJob(rj *rayv1.RayJob, pauseImage string, hasher SensitiveDataHasher) map[string]any {
+	if rj == nil {
+		return nil
+	}
+	hasher = effectiveHasher(hasher)
 	cp := rj.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: rayv1.GroupVersion.String(), Kind: "RayJob"}
 	SanitizeWorkflowObjectMeta(&cp.ObjectMeta, hasher)
+	stripLongRunningAnnotation(&cp.ObjectMeta)
 	cp.Spec.Entrypoint = ""
 	cp.Spec.EntrypointResources = ""
 	cp.Spec.RuntimeEnvYAML = ""
@@ -1756,23 +2144,36 @@ func SanitizeRayJob(rj *rayv1.RayJob, pauseImage string, hasher SensitiveDataHas
 		SanitizePodTemplateSpec(cp.Spec.SubmitterPodTemplate, pauseImage, hasher)
 	}
 	sanitizeRayClusterSpec(cp.Spec.RayClusterSpec, pauseImage, hasher)
+	cp.Status = rayv1.RayJobStatus{}
 	return toMapWithoutStatus(cp)
 }
 
 // SanitizeRayCluster sanitizes a ray.io/v1 RayCluster for workflows.json.
 func SanitizeRayCluster(rc *rayv1.RayCluster, pauseImage string, hasher SensitiveDataHasher) map[string]any {
+	if rc == nil {
+		return nil
+	}
+	hasher = effectiveHasher(hasher)
 	cp := rc.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: rayv1.GroupVersion.String(), Kind: "RayCluster"}
 	SanitizeWorkflowObjectMeta(&cp.ObjectMeta, hasher)
+	stripLongRunningAnnotation(&cp.ObjectMeta)
 	sanitizeRayClusterSpec(&cp.Spec, pauseImage, hasher)
+	cp.Status = rayv1.RayClusterStatus{}
 	return toMapWithoutStatus(cp)
 }
 
 // SanitizeStandaloneKueuePod sanitizes a standalone Kueue-managed v1/Pod for workflows.json.
 func SanitizeStandaloneKueuePod(pod *corev1.Pod, pauseImage string, hasher SensitiveDataHasher) map[string]any {
+	if pod == nil {
+		return nil
+	}
+	hasher = effectiveHasher(hasher)
 	cp := pod.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}
 	SanitizeWorkflowObjectMeta(&cp.ObjectMeta, hasher)
+	stripLongRunningAnnotation(&cp.ObjectMeta)
 	SanitizePodSpec(&cp.Spec, pauseImage, hasher)
+	cp.Status = corev1.PodStatus{}
 	return toMapWithoutStatus(cp)
 }

@@ -2,6 +2,22 @@
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/infra.json`](./infra.json), [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `30s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `3 min`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~27%–31% (31.0% @21s: 208 / 672 TPU-s; 29.5% @22s: 208 / 704 TPU-s)` | `21.7%` | `27.3%` |
+>
+> Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit --speedup 0.125 --namespace kueue-optimizer-chamber-st64 --port 16464`
+>
+> Workload completion counts (`1/1`) did not depend on the chamber length in validation. Note on `Section 5.3`: slowing `st64` to `--speedup 0.125` stretches the `4s` gap between the `st-node-00` and `st-node-01` failures to `32s >> 10s` `Job` pod-failure back-off, so the first hot-swap completes before the second fault arrives and the longer run takes the `0`-eviction path (within the documented `0–1 evictions` range).
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Overview
 
 | Dimension | Summary |

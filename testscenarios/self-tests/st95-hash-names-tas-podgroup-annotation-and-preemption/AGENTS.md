@@ -15,7 +15,7 @@
 - **Title**: `--hash-names` 7-Level TAS, Annotation-Only `t0` `PodGroup` & `LowerPriority` Preemption
 - **Primary Verification Target**: Verifies `--hash-names` works end-to-end with 7-level TAS topology placement, annotation-only `kueue.x-k8s.io/pod-group-name: h-<32hex>` `t0` `PodGroup`s, and `LowerPriority` preemption of hashed workloads
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st95` (`--namespace kueue-optimizer-chamber-st95`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16495` | Prometheus `19142` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16495` | Prometheus `19142` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st40-t0-tas-topology-domain-occupancy`](../st40-t0-tas-topology-domain-occupancy/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST95 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st95' (API port 16495, Prom port 19142):
@@ -69,7 +69,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st40-t0-tas-topology-domain-occupancy --namespace kueue-optimizer-chamber-st40 --port 16440`
 - **Cross-Examination Assertion**: `st95` groups both annotation-only hashed `PodGroup`s into `[TAS]` `InitialWorkloadPodGroup`s (`Initial Infra Pods: 0`) and triggers `1` `Preempted` eviction so `p-high` admits in `< 2.5s`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~85%–100% (16/16 TAS TPUs)` (`st95`) vs. `~72%–82% (100% during 0s–20s)` (`st40`)
+  - `Sec 5.1 Quota Util`: `~58%–64% (60.7% theoretical; P90 100% = 16/16 TAS TPUs)` (`st95`) vs. `~72%–82% (100% during 0s–20s)` (`st40`)
   - `Sec 5.2 Wait Time`: `p-high < 2.5s; p-low re-admits` (`st95`) vs. `4n < 1.5s, 8n ~26s (AVG ~13s)` (`st40`)
   - `Sec 5.3 Evictions`: `1 Preempted (p-low)` (`st95`) vs. `0 evictions` (`st40`)
   - `Sec 5.4 Effective Sat`: `5 completed (TAS + annotation PG)` (`st95`) vs. `~70%–82% (4 TAS workloads, 24 pods)` (`st40`)
@@ -85,7 +85,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `~85%–100% (16/16 TAS TPUs)` |
+| **Section `5.1` Quota Utilization** | `~58%–64% (60.7% theoretical; P90 100% = 16/16 TAS TPUs)` |
 | **Section `5.2` Queue Wait Time** | `p-high < 2.5s; p-low re-admits` |
 | **Section `5.3` Evictions & Reclaims** | `1 Preempted (p-low)` |
 | **Section `5.4` Effective Saturation** | `5 completed (TAS + annotation PG)` |
@@ -93,7 +93,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Detailed Metric Checkpoints
 
 - `Pre-Run Outline`: `Initial Kueue Workloads: 2 (2 pods)` (both `[TAS]`), `Initial Infra Pods: 0`.
-- `Section 5.1`: `AVG ~85%–100%` (`16/16` TPUs).
+- `Section 5.1`: `P90 = 100%` (`16/16` TPUs while the preemption plays out) and `AVG ≈ 58%–64%` over the whole `28s` run (`272 / 448` TPU-s = `60.7%`: `16/16` until `t=12s`, `8/16` until `t=16s`, then `4/16` while the re-admitted `p-low` workload finishes).
 - `Section 5.2`: `p-high` `wait < 2.5s` (1 WL); `p-low` records the 2 initial arrivals + 1 re-admission.
 - `Section 5.3`: **`1`** `Preempted` eviction (`p-low`).
 - `Section 5.4`: all `5` hashed workloads complete (`0` unadmitted).

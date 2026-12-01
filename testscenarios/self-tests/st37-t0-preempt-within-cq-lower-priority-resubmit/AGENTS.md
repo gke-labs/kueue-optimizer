@@ -15,7 +15,7 @@
 - **Title**: Active Intra-CQ Preemption of `t0` `PodGroup`s & Dynamic Parent `JobSet` Resubmission (Twin of st36)
 - **Primary Verification Target**: Direct A/B twin of `st36` with `withinClusterQueue: LowerPriority`: verifies Kueue preempts 4 `t0` `PodGroup`s, `testrunner.py` dynamically resubmits their 4 parent `JobSet`s without name collisions, and all 12 complete
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st37` (`--namespace kueue-optimizer-chamber-st37`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16437` | Prometheus `19084` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16437` | Prometheus `19084` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st36-t0-preempt-within-cq-never`](../st36-t0-preempt-within-cq-never/AGENTS.md), [`st12-preempt-within-cq-lower-priority`](../st12-preempt-within-cq-lower-priority/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST37 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st37' (API port 16437, Prom port 19084):
@@ -76,10 +76,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st36-t0-preempt-within-cq-never --no-skip-initial-offset --namespace kueue-optimizer-chamber-st36 --port 16436`
 - **Cross-Examination Assertion**: `st37` preempts exact `4` `t0` `PodGroup`s at `t=11s`, dynamically resubmits all 4 parent `JobSet`s with zero `Workload` name collisions, and completes all `12` workloads.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~82%–96%` (`st37`) vs. `~75%–82%` (`st36`)
+  - `Sec 5.1 Quota Util`: `~75%–81% (78.3% theoretical incl. the 4 aborted 11s runs)` (`st37`) vs. `~75%–82%` (`st36`)
   - `Sec 5.2 Wait Time`: `p-high wait < 2.5s` (`st37`) vs. `p-high wait ~18s–20s` (`st36`)
   - `Sec 5.3 Evictions`: `4 evictions (InClusterQueue, p-low)` (`st37`) vs. `0 evictions` (`st36`)
-  - `Sec 5.4 Effective Sat`: `~70%–86% (12 completed after resubmit)` (`st37`) vs. `~74%–82% (12 completed, Excluded: 0)` (`st36`)
+  - `Sec 5.4 Effective Sat`: `~62%–68% (67.9% theoretical: 1,152 / 1,696 TPU-s; 12 completed after resubmit)` (`st37`) vs. `~74%–82% (12 completed, Excluded: 0)` (`st36`)
 
 ### Pair: `st37-t0-preempt-within-cq-lower-priority-resubmit` (`kueue-optimizer-chamber-st37`) ↔ [`st12-preempt-within-cq-lower-priority`](../st12-preempt-within-cq-lower-priority/AGENTS.md) (`kueue-optimizer-chamber-st12`) — `t0` `PodGroup` Preemption (`st37`) vs. Scheduled `JobSet` Preemption (`st12`) Pair
 
@@ -87,10 +87,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412`
 - **Cross-Examination Assertion**: Both emit `4` `InClusterQueue` evictions, `< 2.5s` `p-high` wait, and `12` completed workloads.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~82%–96%` (`st37`) vs. `80%–95%` (`st12`)
+  - `Sec 5.1 Quota Util`: `~75%–81% (78.3% theoretical incl. the 4 aborted 11s runs)` (`st37`) vs. `~70%–80% (75.9% theoretical incl. the 4 aborted 8s runs)` (`st12`)
   - `Sec 5.2 Wait Time`: `p-high wait < 2.5s` (`st37`) vs. `p-high wait < 2.0s` (`st12`)
   - `Sec 5.3 Evictions`: `4 evictions (InClusterQueue, p-low)` (`st37`) vs. `4 evictions (4 unique)` (`st12`)
-  - `Sec 5.4 Effective Sat`: `~70%–86% (12 completed after resubmit)` (`st37`) vs. `~68%–88% (after requeue)` (`st12`)
+  - `Sec 5.4 Effective Sat`: `~62%–68% (67.9% theoretical: 1,152 / 1,696 TPU-s; 12 completed after resubmit)` (`st37`) vs. `~62%–69% (69.0% theoretical: 1,280 / 1,856 TPU-s after requeue)` (`st12`)
 
 ---
 
@@ -103,17 +103,17 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `~82%–96%` |
+| **Section `5.1` Quota Utilization** | `~75%–81% (78.3% theoretical incl. the 4 aborted 11s runs)` |
 | **Section `5.2` Queue Wait Time** | `p-high wait < 2.5s` |
 | **Section `5.3` Evictions & Reclaims** | `4 evictions (InClusterQueue, p-low)` |
-| **Section `5.4` Effective Saturation** | `~70%–86% (12 completed after resubmit)` |
+| **Section `5.4` Effective Saturation** | `~62%–68% (67.9% theoretical: 1,152 / 1,696 TPU-s; 12 completed after resubmit)` |
 
 ### Detailed Metric Checkpoints
 
 - `Execution Summary`: `Workflows Submitted: 8/8 [+4 preempted-t0 resubmit]`, `KWOK Pods Status: ... failed=0`.
 - `Section 5.2`: `p-high` wait drops from `~19s` (`st36`) down to **`< 2.5s`**.
 - `Section 5.3`: `Total Evictions = 4`, `InClusterQueue = 4` (`priority_class=p-low`).
-- `Section 5.4`: `Qualifying Workloads: 12 (completed=12 [12 pods])`, `Excluded: 0` (the 4 aborted `0s–11s` `PodGroup` runs are GC'd with zero credit while their 4 uninterrupted resubmitted `JobSet` runs complete).
+- `Section 5.4`: `Qualifying Workloads: 12 (completed=12 [12 pods])`, `Excluded: 0` (the 4 aborted `0s–11s` `PodGroup` runs are GC'd with zero credit while their 4 uninterrupted resubmitted `JobSet` runs complete), yielding **`EFFECTIVE SAT ≈ 62%–68%`** (the 4 resubmitted `JobSet`s restart their full `24s` at `t=29s`, giving a `53s` makespan and `1,152 / (32 × 53) = 67.9%` ceiling; about `62.5%` at the documented length).
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

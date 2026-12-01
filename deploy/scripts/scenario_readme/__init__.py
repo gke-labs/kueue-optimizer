@@ -33,12 +33,17 @@ from scenario_readme.histograms import (
     render_timeline_arrival_histogram,
 )
 from scenario_readme.render import (
+    CHAMBER_LENGTH_WARNING_BEGIN,
+    CHAMBER_LENGTH_WARNING_END,
+    extract_chamber_length_warning,
     fmt_quantity,
     generate_readme_for_scenario,
     render_scenario_readme,
 )
 
 __all__ = [
+    "CHAMBER_LENGTH_WARNING_BEGIN",
+    "CHAMBER_LENGTH_WARNING_END",
     "COMMON_TOPOLOGY_LABEL_CANDIDATES",
     "DEFAULT_SIX_HOUR_SEC",
     "DURATION_BINS",
@@ -48,6 +53,7 @@ __all__ = [
     "UNIQUE_NODE_LABEL_SUBSTRINGS",
     "analyze_scenario",
     "describe_node_group",
+    "extract_chamber_length_warning",
     "extract_rg_totals",
     "fmt_quantity",
     "format_speedup_val",

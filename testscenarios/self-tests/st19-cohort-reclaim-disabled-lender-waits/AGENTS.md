@@ -8,6 +8,22 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `55s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `105s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~77%–82% (Excluded: 0)` | `74.1%` | `77.0%` |
+>
+> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st19-cohort-reclaim-disabled-lender-waits --speedup 0.5 --namespace kueue-optimizer-chamber-st19 --port 16419`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st19-cohort-reclaim-disabled-lender-waits`
@@ -15,7 +31,7 @@
 - **Title**: Non-Preemptive Cohort Borrowing (`reclaimWithinCohort: Never` — Twin of st18)
 - **Primary Verification Target**: Direct A/B twin of `st18` with `reclaimWithinCohort: Never`: zero evictions, lender waits for borrowed leases to finish naturally
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st19` (`--namespace kueue-optimizer-chamber-st19`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16419` | Prometheus `19066` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16419` | Prometheus `19066` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st18-cohort-reclaim-on-lender-arrival`](../st18-cohort-reclaim-on-lender-arrival/AGENTS.md), [`st42-t0-cohort-borrowing-reclaim-never`](../st42-t0-cohort-borrowing-reclaim-never/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST19 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st19' (API port 16419, Prom port 19066):
@@ -76,10 +92,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418`
 - **Cross-Examination Assertion**: `Sec 5.3 Evictions` MUST be strictly `0` in `st19` vs. `4` in `st18`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~77%–82% across 50s makespan` (`st19`) vs. `Cohort 85%–100% throughout` (`st18`)
+  - `Sec 5.1 Quota Util`: `~77%–82% across 50s makespan` (`st19`) vs. `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` (`st18`)
   - `Sec 5.2 Wait Time`: `cq-lender wait ~21s` (`st19`) vs. `cq-lender wait < 2.0s` (`st18`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st19`) vs. `4 reclaims (4 unique)` (`st18`)
-  - `Sec 5.4 Effective Sat`: `~77%–82% (Excluded: 0)` (`st19`) vs. `~72%–90%` (`st18`)
+  - `Sec 5.4 Effective Sat`: `~77%–82% (Excluded: 0)` (`st19`) vs. `~64%–71% (70.3% theoretical: 1,440 / 2,048 TPU-s)` (`st18`)
 
 ### Pair: `st19-cohort-reclaim-disabled-lender-waits` (`kueue-optimizer-chamber-st19`) ↔ [`st42-t0-cohort-borrowing-reclaim-never`](../st42-t0-cohort-borrowing-reclaim-never/AGENTS.md) (`kueue-optimizer-chamber-st42`) — Scheduled Non-Preemptive Borrowing (`st19`) vs. `t0` Non-Preemptive Borrowing (`st42`) Pair
 

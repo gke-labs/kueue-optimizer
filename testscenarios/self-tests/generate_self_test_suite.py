@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Deterministic generator for the 60-scenario kueue-optimizer Self-Test Suite (`testscenarios/self-tests/`).
+"""Deterministic generator for the 95-scenario kueue-optimizer Self-Test Suite (`testscenarios/self-tests/`).
 
 Generates:
-1. Sixty self-contained, live-runnable benchmark scenario directories (`st01-...` .. `st60-...`),
+1. Ninety-five self-contained, live-runnable benchmark scenario directories (`st01-...` .. `st95-...`),
    each containing schema-compliant `infra.json`, `workflows.json`, and `execution-time.json` files
    designed with clean integer capacities and durations so that every Kueue Prometheus metric and
    every aggregated report section (`5.1`, `5.2`, `5.3`, `5.4`) has a closed-form mathematical ground truth.
@@ -31,13 +31,18 @@ Generates:
      workloads, all with `t0` in-flight workloads; `st46`–`st50` quota-only without TAS and `st51`–`st60` with
      7-level TAS) validating chamber throughput, summary metrics, and live `cluster-scraper` fidelity across
      both vanilla Kubernetes deployments/APIs and `kueue-optimizer` chambers.
-2. Per-scenario `AGENTS.md` execution and side-by-side paired cross-examination guides (`st01`–`st60`),
+   - `st61`–`st75`: Mid-scenario node failures & TAS placement hot-swap, `waitForPodsReady` `--speedup` /
+     `--duration` scaling, and interrupted-workload `PartialExecution` multiplier/override replay.
+   - `st76`–`st80`: Declarative Kueue controller `Configuration` (`FairSharing` and `AdmissionFairSharing`).
+   - `st81`–`st90`: `Deployment` scaling, rolling upgrades, pauses, `t0` readiness status, and lifecycle.
+   - `st91`–`st95`: `--hash-names` anonymization and sensitive-data hashing across `JobSet`, `t0` `infra-pods`,
+     salted `Deployment` upgrades, and TAS `PodGroup` preemption.
+2. Per-scenario `AGENTS.md` execution and side-by-side paired cross-examination guides (`st01`–`st95`),
    plus the suite-level `testscenarios/self-tests/AGENTS.md` and `testscenarios/self-tests/README.md`.
 
 Usage:
-    python3 testscenarios/self-tests/generate_self_test_suite.py
-    python3 deploy/scripts/generate_scenario_readme.py --all
-    python3 testscenarios/self-tests/generate_self_test_suite.py --check
+    make self-tests
+    make self-tests-check
 """
 
 from __future__ import annotations
@@ -51,15 +56,24 @@ import sys
 from typing import Any
 
 SUITE_DIR = Path(__file__).resolve().parent
-if str(SUITE_DIR) not in sys.path:
-    sys.path.insert(0, str(SUITE_DIR))
+REPO_ROOT = SUITE_DIR.parent.parent
+DEPLOY_SCRIPTS_DIR = REPO_ROOT / "deploy" / "scripts"
+for _p in (SUITE_DIR, DEPLOY_SCRIPTS_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from deployment_scenarios import DEPLOYMENT_SCENARIO_PAIRINGS, build_deployment_10_scenarios
 from failure_preemption_scenarios import FAILURE_PREEMPTION_PAIRINGS, build_failure_preemption_15_scenarios
 from hashing_scenarios import HASHING_SCENARIO_PAIRINGS, build_hashing_5_scenarios
 from kueue_config_scenarios import KUEUE_CONFIG_PAIRINGS, build_kueue_config_5_scenarios
 from scale_scenarios import SCALE_SCENARIO_PAIRINGS, build_scale_15_scenarios
-REPO_ROOT = SUITE_DIR.parent.parent
+from scenario_readme import (
+    CHAMBER_LENGTH_WARNING_BEGIN,
+    CHAMBER_LENGTH_WARNING_END,
+    extract_chamber_length_warning,
+    generate_readme_for_scenario,
+)
+
 BASE_TIME = datetime(2026, 6, 1, 0, 0, 0, tzinfo=timezone.utc)
 
 DEFAULT_FLAVOR = "st-tpu-flavor"
@@ -952,7 +966,7 @@ def base_cluster_infra(
     return events
 
 
-def build_all_45_scenarios() -> list[ScenarioSpec]:
+def build_all_95_scenarios() -> list[ScenarioSpec]:
     scenarios: list[ScenarioSpec] = []
 
     def add_job(
@@ -1063,20 +1077,20 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             expected_behavior="Wave 1 (4 jobs = `16` TPUs) admits at `t=0s` and runs from `0s` to `20s` while 4 physical nodes sit completely idle due to the CQ quota ceiling. Wave 2 (remaining 4 jobs = `16` TPUs) waits `20s` in queue, admits at `t=20s`, and finishes at `t=40s`.",
             expected_metrics=[
                 "`Execution Summary`: `Workflows Submitted: 8/8`, `Workloads Status: ... finished=8`, `KWOK Pods Status: ... succeeded=8, failed=0`.",
-                "`Section 5.1 (ClusterQueue: cq-half / All)`: `P50 = P90 = P99 = 100.00%`, `AVG ≈ 95%–100%` (`16 / 16` TPUs) because the CQ's own `16`-TPU quota is 100% full across both waves.",
+                "`Section 5.1 (ClusterQueue: cq-half / All)`: `P50 = P90 = P99 = 100.00%`, `AVG ≈ 94%–100%` (`16 / 16` TPUs) because the CQ's own `16`-TPU quota is 100% full across both waves.",
                 "`Section 5.2 (Wait Time)`: Exact 4+4 bimodal wave split (`<=1s: 4` from Wave 1, `~T_wave` for Wave 2 where `T_wave = 20s / speedup`): Prometheus `P50 <= 1.00s` (exact `4/8 = 50%` cumulative count at `le=\"1.0\"`), while `AVG ≈ 0.5 * T_wave` (`~10s` at `1.0x`) and `P90 ≈ 0.9 * T_wave` (`~19s` at `1.0x`).",
                 "`Section 5.3 (Evictions)`: `0` total evictions, `0` unique workloads evicted.",
-                "`Section 5.4 (Effective Saturation)`: `8 jobs × 4 TPUs × T_wave` divided by `32 cluster TPUs × 2 * T_wave` → **`EFFECTIVE SAT ≈ 50.0%` (`46%–52%` across any `--speedup`)**, proving `Sec 5.1` (quota-relative = `100%`) and `Sec 5.4` (cluster-relative = `50%`) use their distinct denominators accurately.",
+                "`Section 5.4 (Effective Saturation)`: `8 jobs × 4 TPUs × T_wave` divided by `32 cluster TPUs × 2 * T_wave` → **`EFFECTIVE SAT ≈ 47%–50%`** (`50.0%` zero-overhead ceiling; ~`45.5%` in a `45s` run because wave-transition latency is a larger share of a short chamber), proving `Sec 5.1` (quota-relative = `100%`) and `Sec 5.4` (cluster-relative = `50%`) use their distinct denominators accurately.",
             ],
             must_not_happen=[
                 "`Section 5.4 EFFECTIVE SAT` MUST NOT report `100%` (which would mean dividing by CQ quota `16` instead of physical cluster capacity `32`).",
                 "`Section 5.1 AVG` MUST NOT report `50%` (which would mean dividing CQ usage `16` by cluster capacity `32` instead of `cq-half` nominal quota `16`).",
                 "Zero workloads may be preempted or fail (`Evictions == 0`, `failed == 0`).",
             ],
-            sec51_target="95%–100% (16/16 TPUs)",
+            sec51_target="94%–100% (16/16 TPUs)",
             sec52_target="P50 <=1s, AVG ~0.5*T_wave (~10s @1x)",
             sec53_target="0 evictions",
-            sec54_target="~50.0% (640 / 1,280 TPU-s)",
+            sec54_target="~47%–50% (50.0% theoretical: 640 / 1,280 TPU-s)",
             infra_events=inf,
             workflow_events=wf,
             exec_events=ex,
@@ -1100,7 +1114,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             setup_summary="8-node cluster (`32` TPUs). Single `ClusterQueue` `cq-full` with full `32`-TPU quota. 8 single-node (`4`-TPU, `35s`) workloads submitted at `t=0s`.",
             expected_behavior="All 8 workloads admit immediately at `t=0s`, occupy all 8 nodes (`32/32` TPUs) continuously for `35s`, and finish together at `t=35s`.",
             expected_metrics=[
-                "`Section 5.1 (cq-full)`: `AVG ≈ 95%–100%` (`32 / 32` TPUs).",
+                "`Section 5.1 (cq-full)`: `P50 = P90 = P99 = 100%` and `AVG ≈ 94%–100%` (`32 / 32` TPUs; the first `~2s` of the run are sampled before Kueue has published the first admissions).",
                 "`Section 5.2 (Wait Time)`: `P50 < 0.5s`, `P99 < 1.5s` (pure controller admission latency).",
                 "`Section 5.3 (Evictions)`: `0`.",
                 "`Section 5.4 (Effective Saturation)`: `8 × 4 × 35 = 1,120 TPU-s` over `~35s` → **`EFFECTIVE SAT ≈ 93%–100%`** (`COMPLETED ONLY ≈ 93%–100%`, `ACTIVE AT END = 0.00%`).",
@@ -1109,7 +1123,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
                 "`EFFECTIVE SAT` exceeding `100.00%` (would indicate wall-clock evaluation window under-measurement or duplicate pod counting).",
                 "Any workload waiting in `kueue_pending_workloads` after initial admission cycle.",
             ],
-            sec51_target="95%–100% (32/32 TPUs)",
+            sec51_target="94%–100% (32/32 TPUs)",
             sec52_target="< 1.0s (immediate)",
             sec53_target="0 evictions",
             sec54_target="93%–100%",
@@ -1173,14 +1187,14 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             expected_behavior="All 3 multi-pod JobSets admit together at `t=0s`, launching `2 + 2 + 4 = 8` pods that fill all 8 nodes (`32/32` TPUs) at 100% saturation.",
             expected_metrics=[
                 "`Execution Summary`: `Workflows Submitted: 3/3`, `Workloads Status: ... finished=3`, `KWOK Pods Status: ... succeeded=8`.",
-                "`Section 5.1 (cq-mpod)`: `AVG ≈ 95%–100%` (`32 / 32` TPUs).",
+                "`Section 5.1 (cq-mpod)`: `P50 = P90 = P99 = 100%` and `AVG ≈ 94%–100%` (`32 / 32` TPUs; the first `~2s` of the run are sampled before Kueue has published the first admissions).",
                 "`Section 5.4 (Effective Saturation)`: Subtitle reports `Qualifying Workloads: 3 (completed=3 [8 pods] ...)`. `EFFECTIVE SAT` for `google.com/tpu` MUST be **`93%–100%`** (`1,120 / 1,120 TPU-s`).",
             ],
             must_not_happen=[
                 "`Section 5.4` reporting `37.5%` (`12/32` TPUs — classic bug of counting 1 pod per JobSet instead of `num_pods × per_pod_tpu`).",
                 "`Section 5.4` reporting `>100%` / `200%` (classic bug of double-counting both parent `JobSet` Workload and child `batch/v1 Job` Workload).",
             ],
-            sec51_target="95%–100% (32/32 TPUs)",
+            sec51_target="94%–100% (32/32 TPUs)",
             sec52_target="< 1.0s",
             sec53_target="0 evictions",
             sec54_target="93%–100% (3 workloads, 8 pods)",
@@ -1218,7 +1232,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
                 "Long jobs still actively running at `t_end` being misclassified as `Excluded` (`ACTIVE AT END == 0%`).",
                 "Active jobs credited with their full `120s` declared duration in `EFFECTIVE SAT` instead of elapsed runtime `t_end - admit_time` (`42s`), which would falsely push `EFFECTIVE SAT` above `100%`.",
             ],
-            sec51_target="95%–100%",
+            sec51_target="94%–100%",
             sec52_target="< 1.5s",
             sec53_target="0 evictions",
             sec54_target="COMPLETED ~47% + ACTIVE ~49% = ~96%",
@@ -1256,7 +1270,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             expected_behavior="Because `js-blocker-7n` needs `28` TPUs and only `24` are free, `StrictFIFO` keeps `js-blocker-7n` AND all 6 small jobs behind it pending for `29s` while 6 out of 8 cluster nodes sit idle. At `t=30s`, `js-anchor-2n` completes, `js-blocker-7n` + one 1-node job run (`30s–45s`), and the remaining 5 small jobs finish (`45s–60s`).",
             expected_metrics=[
                 "`Section 5.1 (cq-strict)` & `Section 5.4`: Low utilization **`~49%–58%`** (`25%` during the first `30s` due to HoL blocking, then `100%` for `15s`, then `62.5%` for `15s`).",
-                "`Section 5.2 (Wait Time)`: High wait time on the small jobs (`~28s–43s`), `P50 ≈ 35s`.",
+                "`Section 5.2 (Wait Time)`: High wait time on the small jobs (`~28s–43s`), `AVG ≈ 34s–37s` (`(0 + 28 + 29 + 5 × 43) / 8 = 34s`). `P50` is interpolated from histogram buckets and reads anywhere in `33s–48s`.",
                 "`Section 1 Gauge (kueue_pending_workloads)`: Remains `7` for almost `30s`.",
             ],
             must_not_happen=[
@@ -1264,7 +1278,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
                 "Cluster utilization exceeding `65%` in this trace (which would mean out-of-order backfilling occurred despite `StrictFIFO`).",
             ],
             sec51_target="~49%–58% (HoL blocked)",
-            sec52_target="P50 ~30s–40s",
+            sec52_target="AVG ~34s–37s (P50 33s–48s, histogram estimate)",
             sec53_target="0 evictions",
             sec54_target="~49%–58%",
             infra_events=inf,
@@ -1297,13 +1311,13 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             expected_behavior="When `js-blocker-7n` cannot fit at `t=1s`, `BestEffortFIFO` immediately admits all 6 small 1-node jobs (`24` TPUs) at `t=2s` into the 6 free nodes (`100%` cluster fill from `t=2s` to `t=17s`), completes them all before `js-anchor-2n` finishes at `t=30s`, and then runs `js-blocker-7n` from `t=30s` to `t=45s` — cutting total makespan from `60s` (`st06`) down to `45s`.",
             expected_metrics=[
                 "`Section 5.1` & `Section 5.4`: Higher utilization **`~66%–75%`** (vs `~52%` in `st06`) because total makespan shrinks by `25%` (`45s` vs `60s`) for the exact same total TPU-seconds (`1,020 TPU-s`).",
-                "`Section 5.2 (Wait Time)`: Median wait time drops from `~35s` (`st06`) to **`< 2.0s`** because 7 of the 8 jobs (`js-anchor-2n` + all 6 `js-small-*`) start immediately upon arrival.",
+                "`Section 5.2 (Wait Time)`: Median wait time drops from `33s–48s` (`st06`) to **`< 2.0s`** because 7 of the 8 jobs (`js-anchor-2n` + all 6 `js-small-*`) start immediately upon arrival.",
             ],
             must_not_happen=[
                 "`P50` wait time matching `st06` (`>20s`) — would mean `BestEffortFIFO` failed to backfill past `js-blocker-7n`.",
             ],
             sec51_target="~66%–75% (+16pp over st06)",
-            sec52_target="P50 < 2.0s (vs ~35s in st06)",
+            sec52_target="P50 < 2.0s (vs 33s–48s in st06)",
             sec53_target="0 evictions",
             sec54_target="~66%–75%",
             infra_events=inf,
@@ -1522,16 +1536,17 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
                 "`Section 3 Histogram (kueue_pods_ready_to_evicted_time_seconds)`: `P50 ≈ 8s` (evicted `8s` after starting at `t=0s`).",
                 "`Section 5.2 (Wait Time)`: `p-high` wait drops from `~22s` (`st11`) down to **`< 2.0s`**.",
                 "`Section 5.3 (Total Evictions and Reclaims)`: `Total Evictions = 4`, `Unique workloads evicted once = 4` (no thrashing).",
+                "`Section 5.4`: **`~62%–69%`**. The 4 preempted `p-low` jobs restart their full `30s` at `t=28s`, so the makespan is `58s` and the ceiling is `1,280 / (32 × 58) = 69.0%`.",
             ],
             must_not_happen=[
                 "`Section 5.3 Total Evictions == 0` (would mean intra-CQ preemption failed to trigger).",
                 "`p-high` waiting `> 5s` while `p-low` jobs occupy the queue.",
                 "`Total Evictions > 6` (would indicate spurious extra evictions beyond the 4 required slots).",
             ],
-            sec51_target="80%–95%",
+            sec51_target="~70%–80% (75.9% theoretical incl. the 4 aborted 8s runs)",
             sec52_target="p-high wait < 2.0s",
             sec53_target="4 evictions (4 unique)",
-            sec54_target="~68%–88% (after requeue)",
+            sec54_target="~62%–69% (69.0% theoretical: 1,280 / 1,856 TPU-s after requeue)",
             infra_events=inf,
             workflow_events=wf,
             exec_events=ex,
@@ -1570,16 +1585,16 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             expected_behavior="`t=0s` older incumbents are protected at `t=2s`; `t=5s` newer jobs backfill the `8` free TPUs (`t=5s..12s`); at `t=12s` the older `t=2s` job preempts the 2 newer `t=5s` jobs (`InClusterQueue = 2` evictions) with zero counter-preemption ping-pong loop, and all `9/9` jobs complete cleanly.",
             expected_metrics=[
                 "`Section 5.3 (Evictions)`: **`2`** (`InClusterQueue = 2` evictions of the newer `t=5s` jobs by the older `t=2s` job; `0` evictions of `t=0s` incumbents; `0` ping-pong re-evictions).",
-                "`Section 5.4 (Effective Saturation)`: **`~65%–88%`** with `100%` (`9/9`) job completion.",
+                "`Section 5.4 (Effective Saturation)`: **`~54%–59%`** with `100%` (`9/9`) job completion. The 2 preempted `t=5s` jobs restart their full `30s` at `t=30s`, so the makespan is `60s` and the ceiling is `1,128 / (32 × 60) = 58.8%`.",
             ],
             must_not_happen=[
                 "Ping-pong preemption loop (`Total Evictions >> 4`) between equal-priority workloads.",
                 "Preemption of any older `t=0s` incumbent by a newer equal-priority arrival.",
             ],
-            sec51_target="~75%–95%",
+            sec51_target="~55%–68% (61.7% theoretical incl. the 2 aborted 7s runs)",
             sec52_target="Older 12-TPU job waits ~10s",
             sec53_target="2 evictions (InClusterQueue, newer-equal)",
-            sec54_target="~65%–88%",
+            sec54_target="~54%–59% (58.8% theoretical: 1,128 / 1,920 TPU-s)",
             infra_events=inf,
             workflow_events=wf,
             exec_events=ex,
@@ -1701,9 +1716,9 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             setup_summary="8-node (`32`-TPU) cluster partitioned into two standalone `ClusterQueue`s (`cq-alpha`: `16` TPUs, `cq-beta`: `16` TPUs, **no `cohortName`**). 8 jobs (`32` TPUs total, `20s` each) arrive in `cq-alpha`; `0` jobs arrive in `cq-beta`.",
             expected_behavior="Because `cq-alpha` and `cq-beta` do not belong to a cohort, `cq-alpha` CANNOT borrow a single TPU from idle `cq-beta`. `cq-alpha` runs 2 waves of 4 jobs (`16` TPUs) over `40s` while `cq-beta` sits at `0%`.",
             expected_metrics=[
-                "`Section 5.1`: Named rows `ClusterQueue: cq-alpha` = **`95%–100%`** (`16/16` TPUs) and `ClusterQueue: cq-beta` = **`0.00%`** (`0/16` TPUs), alongside `ClusterQueue Quotas (All)` = **`~50%`** (`16/32` TPUs).",
+                "`Section 5.1`: Named rows `ClusterQueue: cq-alpha` = **`94%–100%`** (`16/16` TPUs) and `ClusterQueue: cq-beta` = **`0.00%`** (`0/16` TPUs), alongside `ClusterQueue Quotas (All)` = **`~50%`** (`16/32` TPUs).",
                 "`Section 5.2`: Exact 4+4 bimodal wave split (`<=1s: 4` for Wave 1, `~T_wave` for Wave 2 where `T_wave = 20s / speedup`): `P50 <= 1.00s`, `AVG ≈ 0.5 * T_wave` (`~10s` at `1.0x`), `P90 ≈ 0.9 * T_wave` — matching `st01` identically because zero borrowing occurs.",
-                "`Section 5.4`: **`EFFECTIVE SAT ≈ 50.0%`** (`46%–52%` across any `--speedup`).",
+                "`Section 5.4`: **`EFFECTIVE SAT ≈ 47%–50%`** (`50.0%` zero-overhead ceiling; ~`45.5%` in a `45s` run because of wave-transition latency).",
             ],
             must_not_happen=[
                 "`cq-alpha` using `> 16` TPUs (`> 100%` of its nominal quota) without a Cohort.",
@@ -1712,7 +1727,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             sec51_target="ClusterQueue: cq-alpha ~100%, cq-beta 0%, All ~50%",
             sec52_target="P50 <=1s, AVG ~0.5*T_wave (~10s @1x)",
             sec53_target="0 evictions",
-            sec54_target="~50.0%",
+            sec54_target="~47%–50% (50.0% theoretical)",
             infra_events=inf,
             workflow_events=wf,
             exec_events=ex,
@@ -1747,7 +1762,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             setup_summary="Identical two `16`-TPU CQs (`cq-alpha`, `cq-beta`) as `st16`, now joined in `cohort-shared`. 8 jobs (`32` TPUs total, `30s`) arrive in `cq-alpha` at `t=0s`; `0` jobs in `cq-beta`.",
             expected_behavior="`cq-alpha` immediately uses its own `16` nominal TPUs PLUS borrows all `16` idle TPUs from `cq-beta` (`32` TPUs total), admitting all 8 jobs at `t=0s` in a single `30s` wave with zero waiting and zero evictions.",
             expected_metrics=[
-                "`Section 5.1`: `cq-alpha` = **`~190%–200%`** (`32 / 16` nominal TPUs — proves `Section 5.1` does NOT falsely clamp individual borrowing CQs at `100%`), `cq-beta` = **`0.00%`**, and `Cohort: cohort-shared` / `ClusterQueue Quotas (All)` = **`~95%–100%`** (`32 / 32` TPUs).",
+                "`Section 5.1`: `cq-alpha` = **`~190%–200%`** (`32 / 16` nominal TPUs — proves `Section 5.1` does NOT falsely clamp individual borrowing CQs at `100%`), `cq-beta` = **`0.00%`**, and `Cohort: cohort-shared` / `ClusterQueue Quotas (All)` = **`~94%–100%`** (`32 / 32` TPUs).",
                 "`Section 5.2`: `< 1.0s` (all 8 jobs admit immediately).",
                 "`Section 5.4`: **`EFFECTIVE SAT ≈ 93%–100%`** (double `st16`'s `50%`).",
             ],
@@ -1812,15 +1827,16 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
                 "`Section 5.3 (Total Evictions and Reclaims)`: **`4`** evictions (`Unique workloads evicted once = 4`).",
                 "`Section 5.1`: From `0s–9s`, `cq-borrower = 200%, cq-lender = 0%`; from `9s–29s`, `cq-borrower = 100% (16/16), cq-lender = 100% (16/16)`.",
                 "`Section 5.2`: `cq-lender` jobs wait **`< 2.0s`**.",
+                "`Section 5.4`: **`~64%–71%`**. The 4 reclaimed `cq-borrower` jobs restart their full `35s` at `t=29s`, so the makespan is `64s` and the ceiling is `1,440 / (32 × 64) = 70.3%`.",
             ],
             must_not_happen=[
                 "More than 4 `cq-borrower` workloads evicted (`cq-lender` may only reclaim its own `16` nominal TPUs, never invade `cq-borrower`'s `16` nominal TPUs).",
                 "`cq-lender` jobs waiting until `t=35s` when `reclaimWithinCohort: Any`.",
             ],
-            sec51_target="Cohort 85%–100% throughout",
+            sec51_target="Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)",
             sec52_target="cq-lender wait < 2.0s",
             sec53_target="4 reclaims (4 unique)",
-            sec54_target="~72%–90%",
+            sec54_target="~64%–71% (70.3% theoretical: 1,440 / 2,048 TPU-s)",
             infra_events=inf,
             workflow_events=wf,
             exec_events=ex,
@@ -1939,7 +1955,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             sec51_target="cq-capped P90/P99 = 150.0% (24/16 TPUs)",
             sec52_target="6 jobs ~0s, 2 jobs ~22s",
             sec53_target="0 evictions",
-            sec54_target="~50.0% (Wave 1: 75%, Wave 2: 25%)",
+            sec54_target="~47%–50% (50.0% theoretical; Wave 1: 75%, Wave 2: 25%)",
             infra_events=inf,
             workflow_events=wf,
             exec_events=ex,
@@ -1982,7 +1998,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             sec51_target="Cohort ~80%–92%",
             sec52_target="cq-victim waits ~24s",
             sec53_target="0 evictions",
-            sec54_target="~78%–88%",
+            sec54_target="~75%–81% (80.4% theoretical: 1,184 / 1,472 TPU-s)",
             infra_events=inf,
             workflow_events=wf,
             exec_events=ex,
@@ -2236,15 +2252,16 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
                 "`Section 5.1 (ClusterQueue: cq-main)`: Reaches **`P90 / P99 = 200.00%`** (`16/8` TPUs = `8` nominal + `8` borrowed via preemption).",
                 "`Section 5.2`: `p-vip (900)` wait `< 3.0s` across all 4 jobs, whereas `p-high (800)` waits `~15s–19s` behind threshold-protected `p-mid (600)`.",
                 "`Section 5.3 (Evictions)`: **`4`** evictions of `p-low` (`2` `InCohortReclamation` + `2` `InCohortReclaimWhileBorrowing`) and **`0`** evictions of `p-mid`.",
+                "`Section 5.4`: **`~67%–75%`**. The 4 evicted `p-low` jobs restart their full `28s` at `t=26s–28s`, so the makespan is `56s` and the ceiling is `1,328 / (32 × 56) = 74.1%`.",
             ],
             must_not_happen=[
                 "`cq-main` capped at `100%` (`8` TPUs) failing to emit `InCohortReclaimWhileBorrowing` against `p-low (100)`.",
                 "Any `p-mid (600 > 500)` workload being evicted while `cq-main` is borrowing.",
             ],
-            sec51_target="cq-main P90/P99 = 200%, Cohort ~85%–100%",
+            sec51_target="cq-main P90/P99 = 200%, Cohort ~78%–88%",
             sec52_target="p-vip < 3.0s vs p-high ~16s",
             sec53_target="4 p-low evictions (2 Reclaim + 2 ReclaimWhileBorrowing), 0 p-mid",
-            sec54_target="~75%–92%",
+            sec54_target="~67%–75% (74.1% theoretical: 1,328 / 1,792 TPU-s)",
             infra_events=inf,
             workflow_events=wf,
             exec_events=ex,
@@ -2283,14 +2300,14 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             expected_behavior="`testrunner.py` creates namespace `infra-pods` with label `kueue.x-k8s.io/exclude: 'true'`, places all 4 `legacy-pod-*` onto `st-node-00..03` (`Initial Infra Pods: 4`), and schedules all 4 Kueue `JobSet` pods onto `st-node-04..07` with zero node resource collisions. In `Section 5.4`, both the 4 Kueue-managed workloads (`Qualifying Workloads: 4`) and the 4 pre-existing `infra-pods` (`Initial Infra Pods: 4`) are accounted for (`32/32` TPUs = **`~88%–96%`** effective uninterrupted cluster saturation).",
             expected_metrics=[
                 "`Execution Summary`: `Initial Infra Pods: 4` and `KWOK Pods Status: ... succeeded=8` (`4` initial + `4` JobSet pods).",
-                "`Section 5.1 (cq-coexist)`: **`95%–100%`** (`16/16` TPUs).",
+                "`Section 5.1 (cq-coexist)`: **`94%–100%`** (`16/16` TPUs; the first `~2s` of the run are sampled before Kueue has published the first admissions).",
                 "`Section 5.4 (Effective Saturation)`: **`~88%–96%`** (`8` total pods × `4` TPUs / `32` cluster TPUs = `4` Kueue workloads + `4` initial `infra-pods`), with `Qualifying Workloads: 4` and `Initial Infra Pods: 4` confirming zero rogue Kueue `Workload` objects were created for `infra-pods` while full physical cluster occupancy is captured.",
             ],
             must_not_happen=[
                 "`Initial Infra Pods: 0` or Kueue pods colliding onto `st-node-00..03` while `legacy-pod-*` hold all `4` TPUs on those nodes.",
                 "Kueue creating rogue `Workload` objects for pods in `infra-pods`.",
             ],
-            sec51_target="95%–100% (16/16 CQ TPUs)",
+            sec51_target="94%–100% (16/16 CQ TPUs)",
             sec52_target="< 1.0s",
             sec53_target="0 evictions",
             sec54_target="~88%–96% (4 Kueue + 4 infra-pods = 32/32 TPUs)",
@@ -2335,7 +2352,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
                 "`memory` (binary `Gi` IEC units: `512Gi = 549,755,813,888` bytes) or `cpu` mis-scaled by `1000x` or `1024/1000` unit conversion bugs.",
                 "All resource rows reporting identical percentages when `cpu/memory = 100%` and `tpu = 25%`.",
             ],
-            sec51_target="cpu/mem ~100%, tpu ~25%",
+            sec51_target="cpu/mem ~93%–100%, tpu ~23%–26%",
             sec52_target="< 1.0s",
             sec53_target="0 evictions",
             sec54_target="cpu/mem ~96%, tpu ~24%–25%",
@@ -2391,7 +2408,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
                 "`Section 5.4` ignoring `initContainers` and reporting only `50%` TPU saturation (`16/32` from main container alone) while `Section 5.1` reports `100%`.",
                 "`Section 5.4` summing `initContainer + container` (`4 + 2 = 6` TPUs = `150%`) instead of taking `max(4, 2) = 4`.",
             ],
-            sec51_target="tpu ~100%, cpu ~50%",
+            sec51_target="tpu ~93%–100%, cpu ~46%–50%",
             sec52_target="< 1.0s",
             sec53_target="0 evictions",
             sec54_target="tpu ~96% (32/32), cpu ~48% (64/128)",
@@ -2437,7 +2454,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
                 "`Section 5.4` reading only `podSets[0]` (`coord` = `0` TPUs) and reporting **`0.00%` TPU saturation**.",
                 "`Section 5.4` multiplying `coord` resources by `10` pods (`0` TPUs) or `w` resources by `10` pods (`40` TPUs > `32` cluster cap = `125%`).",
             ],
-            sec51_target="tpu ~100%, cpu ~31.25%",
+            sec51_target="tpu ~93%–100%, cpu ~29%–31.25%",
             sec52_target="< 1.0s",
             sec53_target="0 evictions",
             sec54_target="tpu ~96% (2 workloads, 10 pods)",
@@ -2863,16 +2880,16 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
                 "`Execution Summary`: `Workflows Submitted: 8/8 [+4 preempted-t0 resubmit]`, `KWOK Pods Status: ... failed=0`.",
                 "`Section 5.2`: `p-high` wait drops from `~19s` (`st36`) down to **`< 2.5s`**.",
                 "`Section 5.3`: `Total Evictions = 4`, `InClusterQueue = 4` (`priority_class=p-low`).",
-                "`Section 5.4`: `Qualifying Workloads: 12 (completed=12 [12 pods])`, `Excluded: 0` (the 4 aborted `0s–11s` `PodGroup` runs are GC'd with zero credit while their 4 uninterrupted resubmitted `JobSet` runs complete).",
+                "`Section 5.4`: `Qualifying Workloads: 12 (completed=12 [12 pods])`, `Excluded: 0` (the 4 aborted `0s–11s` `PodGroup` runs are GC'd with zero credit while their 4 uninterrupted resubmitted `JobSet` runs complete), yielding **`EFFECTIVE SAT ≈ 62%–68%`** (the 4 resubmitted `JobSet`s restart their full `24s` at `t=29s`, giving a `53s` makespan and `1,152 / (32 × 53) = 67.9%` ceiling; about `62.5%` at the documented length).",
             ],
             must_not_happen=[
                 "`Section 5.3 Total Evictions == 0` (would mean `t0` `PodGroup`s were immune to preemption or missing `priority: 100`).",
                 "Workload name collision or hang when resubmitting `JobSet/init-low-*` after `PodGroup` eviction.",
             ],
-            sec51_target="~82%–96%",
+            sec51_target="~75%–81% (78.3% theoretical incl. the 4 aborted 11s runs)",
             sec52_target="p-high wait < 2.5s",
             sec53_target="4 evictions (InClusterQueue, p-low)",
-            sec54_target="~70%–86% (12 completed after resubmit)",
+            sec54_target="~62%–68% (67.9% theoretical: 1,152 / 1,696 TPU-s; 12 completed after resubmit)",
             infra_events=inf,
             workflow_events=wf,
             exec_events=ex,
@@ -2944,15 +2961,15 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             expected_metrics=[
                 "`Execution Summary`: `Workflows Submitted: 3/3` (zero `[+N preempted-t0 resubmit]`).",
                 "`Section 5.3`: **`2`** evictions (`InClusterQueue = 2` against `arr-eq-newer-*`; `0` evictions of `t0` incumbents).",
-                "`Section 5.4`: `Qualifying Workloads: 9 (completed=9 [11 pods])`, **`EFFECTIVE SAT ≈ 65%–88%`**.",
+                "`Section 5.4`: `Qualifying Workloads: 9 (completed=9 [11 pods])`, **`EFFECTIVE SAT ≈ 55%–60%`**: the 2 preempted backfills restart their full `28s` at `t=32s`, so the makespan is `60s` and the ceiling is `1,136 / (32 × 60) = 59.2%`.",
             ],
             must_not_happen=[
                 "Any `t0` `PodGroup` (`init-eq-*`) being preempted by an equal-priority `t > 0` arrival.",
             ],
-            sec51_target="~75%–95%",
+            sec51_target="~60%–66% (62.5% theoretical incl. the 2 aborted 8s runs)",
             sec52_target="arr-eq-older-3n waits ~10s–12s",
             sec53_target="2 evictions (0 t0 incumbents evicted)",
-            sec54_target="~65%–88% (9 completed)",
+            sec54_target="~55%–60% (59.2% theoretical: 1,136 / 1,920 TPU-s; 9 completed)",
             infra_events=inf,
             workflow_events=wf,
             exec_events=ex,
@@ -3156,7 +3173,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
                 "`Section 5.1`: `cq-borrower` hits **`200.0%`** during `0s–11s`, then `100.0%` alongside `cq-lender = 100.0%` during `11s–29s`.",
                 "`Section 5.2`: `arr-lend-*` wait **`< 2.5s`**.",
                 "`Section 5.3`: **`4`** evictions (`4` unique) reclaiming `cq-lender`'s nominal quota.",
-                "`Section 5.4`: `Qualifying Workloads: 12 (completed=12 [12 pods])`, **`EFFECTIVE SAT ≈ 70%–88%`**.",
+                "`Section 5.4`: `Qualifying Workloads: 12 (completed=12 [12 pods])`, **`EFFECTIVE SAT ≈ 68%–73%`** (`1,184 / (32 × 51) = 72.5%` zero-overhead ceiling; ~`67.2%` at the documented length).",
             ],
             must_not_happen=[
                 "More than 4 `init-bor-*` `t0` `PodGroup`s evicted (`cq-borrower`'s 4 nominal slots are untouchable).",
@@ -3165,7 +3182,7 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
             sec51_target="cq-borrower P90/P99=200%, Cohort ~85%–98%",
             sec52_target="cq-lender wait < 2.5s",
             sec53_target="4 reclaims (4 unique)",
-            sec54_target="~70%–88% (12 completed)",
+            sec54_target="~68%–73% (72.5% theoretical: 1,184 / 1,632 TPU-s; 12 completed)",
             infra_events=inf,
             workflow_events=wf,
             exec_events=ex,
@@ -3533,12 +3550,267 @@ def build_all_45_scenarios() -> list[ScenarioSpec]:
     return scenarios
 
 
-build_all_60_scenarios = build_all_45_scenarios
-build_all_75_scenarios = build_all_45_scenarios
-build_all_80_scenarios = build_all_45_scenarios
-build_all_90_scenarios = build_all_45_scenarios
-build_all_95_scenarios = build_all_45_scenarios
-
+# Scenarios whose documented result is not reliable at the documented chamber length (about 1 min or less).
+# Every entry was measured live: `findings` lists `(report_section, value_at_documented_length, value_in_longer_chamber)`;
+# the documented target band is derived dynamically from `ScenarioSpec` (`sec51_target`..`sec54_target`) so it cannot
+# drift from the scenario scorecard; `longer_flags` is the complete flag set of the longer run; `causes` are keys of
+# CHAMBER_LENGTH_CAUSES.
+SHORT_CHAMBER_FINDINGS: dict[str, dict[str, Any]] = {
+    "st01": {
+        "short_wall": "45s",
+        "longer_wall": "85s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "45.5%", "47.6%"),
+        ],
+    },
+    "st08": {
+        "short_wall": "55s",
+        "longer_wall": "105s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.2", "AVG 21.7s", "AVG 19.8s"),
+            ("5.4", "85.0%", "91.8%"),
+        ],
+    },
+    "st09": {
+        "short_wall": "60s",
+        "longer_wall": "110s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "85.8%", "92.2%"),
+        ],
+    },
+    "st11": {
+        "short_wall": "55s",
+        "longer_wall": "105s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "73.5%", "77.0%"),
+        ],
+    },
+    "st16": {
+        "short_wall": "45s",
+        "longer_wall": "85s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "45.5%", "47.4%"),
+        ],
+    },
+    "st19": {
+        "short_wall": "55s",
+        "longer_wall": "105s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "74.1%", "77.0%"),
+        ],
+    },
+    "st20": {
+        "short_wall": "50s",
+        "longer_wall": "90s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "45.7%", "47.6%"),
+        ],
+    },
+    "st21": {
+        "short_wall": "50s",
+        "longer_wall": "95s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "73.3%", "76.9%"),
+        ],
+    },
+    "st22": {
+        "short_wall": "55s",
+        "longer_wall": "100s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "87.4%", "93.9%"),
+        ],
+    },
+    "st23": {
+        "short_wall": "55s",
+        "longer_wall": "105s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "73.4%", "78.0%"),
+        ],
+    },
+    "st24": {
+        "short_wall": "50s",
+        "longer_wall": "95s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "65.3%", "70.0%"),
+        ],
+    },
+    "st25": {
+        "short_wall": "60s",
+        "longer_wall": "115s",
+        "longer_flags": "--no-fair-sharing --speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.2", "AVG p-vip 1.4s, p-high 19.3s", "AVG p-vip 0.7s, p-high 17.7s"),
+        ],
+    },
+    "st32": {
+        "short_wall": "30s",
+        "longer_wall": "60s",
+        "longer_flags": "--speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "87.1%", "91.3%"),
+        ],
+    },
+    "st41": {
+        "short_wall": "55s",
+        "longer_wall": "105s",
+        "longer_flags": "--no-skip-initial-offset --speedup 0.5",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "67.2%", "69.5%"),
+        ],
+    },
+    "st46": {
+        "short_wall": "60s",
+        "longer_wall": "105s",
+        "longer_flags": "--no-skip-initial-offset --speedup 0.5",
+        "causes": ["load"],
+        "findings": [
+            ("5.4", "62.8%", "73.6%"),
+        ],
+    },
+    "st51": {
+        "short_wall": "70s",
+        "longer_wall": "115s",
+        "longer_flags": "--no-skip-initial-offset --speedup 0.5",
+        "causes": ["load"],
+        "findings": [
+            ("5.4", "61.6%", "71.8%"),
+        ],
+    },
+    "st52": {
+        "short_wall": "70s",
+        "longer_wall": "105s",
+        "longer_flags": "--no-skip-initial-offset --speedup 0.5",
+        "causes": ["load"],
+        "findings": [
+            ("5.4", "49.2%", "69.2%"),
+        ],
+    },
+    "st53": {
+        "short_wall": "70s",
+        "longer_wall": "11 min",
+        "longer_flags": "--no-skip-initial-offset --speedup 0.08",
+        "causes": ["load"],
+        "findings": [
+            ("5.4", "53.5%", "72.1%"),
+        ],
+    },
+    "st54": {
+        "short_wall": "60s",
+        "longer_wall": "90s",
+        "longer_flags": "--no-skip-initial-offset --speedup 0.5",
+        "causes": ["load"],
+        "findings": [
+            ("5.4", "56.3%", "73.6%"),
+        ],
+    },
+    "st55": {
+        "short_wall": "50s",
+        "longer_wall": "75s",
+        "longer_flags": "--no-skip-initial-offset --speedup 0.5",
+        "causes": ["load"],
+        "findings": [
+            ("5.4", "47.2%", "66.6%"),
+        ],
+    },
+    "st61": {
+        "short_wall": "35s",
+        "longer_wall": "3 min",
+        "longer_flags": "--speedup 0.125 --scrape-interval 2s",
+        "causes": ["backoff"],
+        "findings": [
+            ("5.1", "AVG 43.1%", "AVG 55.6%"),
+            ("5.4", "34.3%", "50.9%"),
+        ],
+    },
+    "st62": {
+        "short_wall": "45s",
+        "longer_wall": "4 min",
+        "longer_flags": "--speedup 0.125 --scrape-interval 2s",
+        "causes": ["backoff"],
+        "findings": [
+            ("5.1", "AVG 70.0%", "AVG 75.2%"),
+            ("5.4", "46.7%", "67.9%"),
+        ],
+    },
+    "st63": {
+        "short_wall": "35s",
+        "longer_wall": "4 min",
+        "longer_flags": "--speedup 0.125",
+        "causes": ["backoff"],
+        "findings": [
+            ("5.2", "AVG 2.8s", "AVG 2.4s"),
+            ("5.4", "42.5%", "50.7%"),
+        ],
+    },
+    "st64": {
+        "short_wall": "30s",
+        "longer_wall": "3 min",
+        "longer_flags": "--speedup 0.125",
+        "causes": ["backoff"],
+        "findings": [
+            ("5.4", "21.7%", "27.3%"),
+        ],
+        "counts_note": (
+            "> Workload completion counts (`1/1`) did not depend on the chamber length in validation. "
+            "Note on `Section 5.3`: slowing `st64` to `--speedup 0.125` stretches the `4s` gap between the "
+            "`st-node-00` and `st-node-01` failures to `32s >> 10s` `Job` pod-failure back-off, so the first "
+            "hot-swap completes before the second fault arrives and the longer run takes the `0`-eviction path "
+            "(within the documented `0–1 evictions` range)."
+        ),
+    },
+    "st65": {
+        "short_wall": "35s",
+        "longer_wall": "13 min",
+        "longer_flags": "--speedup 0.04",
+        "causes": ["backoff"],
+        "findings": [
+            ("5.4", "48.7%", "54.4%"),
+        ],
+    },
+    "st68": {
+        "short_wall": "20s",
+        "longer_wall": "40s",
+        "longer_flags": "--duration 48s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0 --speedup 0.5",
+        "causes": ["scrape"],
+        "findings": [
+            ("5.1", "AVG 81.0%", "AVG 100.0%"),
+        ],
+    },
+    "st70": {
+        "short_wall": "20s",
+        "longer_wall": "12 min",
+        "longer_flags": "--wait-for-pods-ready-timeout 25s --wait-for-pods-ready-block-admission --speedup 0.025",
+        "causes": ["wave"],
+        "findings": [
+            ("5.4", "34.1%", "41.4%"),
+        ],
+    },
+}
 
 SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
     "st01": [
@@ -3546,7 +3818,7 @@ SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st02",
             "relationship": "Quota Ceiling vs. Full Cluster Capacity Pair",
             "knob_changed": "`cq-half` nominal quota (`16` TPUs = `50%` of cluster) in `st01` vs. `cq-full` (`32` TPUs = `100%` of cluster) in `st02`.",
-            "cross_check": "`Sec 5.1 AVG` MUST be `~100%` in BOTH `st01` (`16/16`) and `st02` (`32/32`), whereas `Sec 5.4 EFFECTIVE SAT` MUST drop by half from `~96%–100%` (`st02`) to `~50.0%` (`st01`), proving `Sec 5.1` normalizes by CQ nominal quota while `Sec 5.4` normalizes by physical cluster capacity.",
+            "cross_check": "`Sec 5.1 AVG` MUST be `~94%–100%` in BOTH `st01` (`16/16`) and `st02` (`32/32`), whereas `Sec 5.4 EFFECTIVE SAT` MUST drop by half from `~93%–100%` (`st02`) to `~47%–50%` (`st01`), proving `Sec 5.1` normalizes by CQ nominal quota while `Sec 5.4` normalizes by physical cluster capacity.",
         },
         {
             "peer_id": "st16",
@@ -3616,7 +3888,7 @@ SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st07",
             "relationship": "Exact A/B Twin (`StrictFIFO` vs. `BestEffortFIFO`)",
             "knob_changed": "ONLY `ClusterQueue.spec.queueingStrategy` changes (`StrictFIFO` in `st06` vs. `BestEffortFIFO` in `st07`); nodes, job sizes, durations, and arrival times are 100% identical.",
-            "cross_check": "`st06` MUST show severe head-of-line blocking behind `js-blocker-7n`: total wall duration `~60s` (vs. `~45s` in `st07`), `Sec 5.4 EFFECTIVE SAT ≈ 49%–58%` (vs. `~66%–75%` in `st07`), and `Sec 5.2 P50 Wait Time ≈ 30s–40s` (vs. `< 2.0s` in `st07`).",
+            "cross_check": "`st06` MUST show severe head-of-line blocking behind `js-blocker-7n`: total wall duration `~60s` (vs. `~45s` in `st07`), `Sec 5.4 EFFECTIVE SAT ≈ 49%–58%` (vs. `~66%–75%` in `st07`), and `Sec 5.2 AVG Wait Time ≈ 34s–37s` (vs. `< 6s` in `st07`; `P50` reads `33s–48s` vs. `< 2.0s`).",
         },
     ],
     "st07": [
@@ -3624,7 +3896,7 @@ SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st06",
             "relationship": "Exact A/B Twin (`BestEffortFIFO` Backfill vs. `StrictFIFO` HoL Blocking)",
             "knob_changed": "ONLY `ClusterQueue.spec.queueingStrategy` changes (`BestEffortFIFO` in `st07` vs. `StrictFIFO` in `st06`).",
-            "cross_check": "`st07` MUST backfill all 6 small 1-node jobs ahead of `js-blocker-7n` at `t=2s`, reducing wall-clock makespan by `~15s` (`~45s` vs. `~60s`), boosting `Sec 5.4 EFFECTIVE SAT` by `+15pp..+20pp`, and collapsing `Sec 5.2 P50 Wait Time` from `~35s` to `< 2.0s`.",
+            "cross_check": "`st07` MUST backfill all 6 small 1-node jobs ahead of `js-blocker-7n` at `t=2s`, reducing wall-clock makespan by `~15s` (`~45s` vs. `~60s`), boosting `Sec 5.4 EFFECTIVE SAT` by `+15pp..+20pp`, and collapsing `Sec 5.2 P50 Wait Time` from `33s–48s` to `< 2.0s`.",
         },
     ],
     "st08": [
@@ -3836,7 +4108,7 @@ SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st01",
             "relationship": "Unmanaged `t0` `infra-pods` Coexistence (`st26`) vs. Half-Cluster CQ Cap (`st01`) Pair",
             "knob_changed": "`st26` occupies `st-node-00..03` with 4 `infra-pods` (`16` TPUs) while `cq-coexist` (`16` TPUs) runs 4 jobs on `st-node-04..07`; `st01` leaves 4 nodes idle.",
-            "cross_check": "`Sec 5.1 AVG` is `~100%` (`16/16`) in both, while `Sec 5.4 EFFECTIVE SAT` jumps from `~50%` (`st01`) to `~88%–96%` (`st26`) because `saturation.py` accounts for `Initial Infra Pods: 4`.",
+            "cross_check": "`Sec 5.1 AVG` is `~94%–100%` (`16/16`) in both, while `Sec 5.4 EFFECTIVE SAT` jumps from `~47%–50%` (`st01`) to `~88%–96%` (`st26`) because `saturation.py` accounts for `Initial Infra Pods: 4`.",
         },
     ],
     "st27": [
@@ -3844,7 +4116,7 @@ SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st03",
             "relationship": "Host CPU/Memory `100%` Bottleneck (`st27`) vs. Unconstrained `25%` TPU Load (`st03`) Pair",
             "knob_changed": "Both `st27` (`16/64` TPUs) and `st03` (`8/32` TPUs) use exact `25.0%` of cluster TPUs, but `st27` consumes `100%` of node `cpu` (`128/128`) and `memory` (`512Gi/512Gi`).",
-            "cross_check": "`google.com/tpu` is `~24%–26%` in BOTH `st27` and `st03`, while `cpu` and `memory` jump from `~25%` (`st03`) to `~95%–100%` (`st27`), proving independent per-resource normalization.",
+            "cross_check": "`google.com/tpu` is `~24%–26%` in BOTH `st27` and `st03`, while `cpu` and `memory` jump from `~25%` (`st03`) to `~93%–100%` (`st27`), proving independent per-resource normalization.",
         },
     ],
     "st28": [
@@ -4029,6 +4301,173 @@ SCENARIO_PAIRINGS.update(DEPLOYMENT_SCENARIO_PAIRINGS)
 SCENARIO_PAIRINGS.update(HASHING_SCENARIO_PAIRINGS)
 
 
+# Why a result measured at the documented chamber length (about 1 min or less) differs from the same
+# scenario run longer. Every cause is a fixed wall-clock cost that does not shrink with the run.
+CHAMBER_LENGTH_CAUSES: dict[str, str] = {
+    "wave": (
+        "each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> "
+        "`JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run"
+    ),
+    "scrape": (
+        "`Section 5.1` repeats the last Prometheus sample between two scrapes; the documented command scrapes "
+        "every `2s`, so the first one or two samples of the run (`2s`-`4s`, taken before Kueue has published "
+        "the first admissions) are counted as empty, and a state that lasts less than `2s` may not be sampled "
+        "at all"
+    ),
+    "backoff": (
+        "the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a "
+        "second failure), and that delay is not compressed by `--speedup`"
+    ),
+    "load": (
+        "with about `1,000` workloads the control plane needs several seconds per admission wave, and that "
+        "time also varies with how busy the host cluster is"
+    ),
+}
+
+# Short labels of the causes for the suite-level overview tables.
+CHAMBER_LENGTH_CAUSE_LABELS: dict[str, str] = {
+    "wave": "admission-wave latency",
+    "scrape": "Prometheus sampling",
+    "backoff": "`Job` pod-failure back-off",
+    "load": "control-plane load",
+}
+
+
+def _documented_target_for_section(sc: ScenarioSpec, section: str) -> str:
+    """Derive the documented target band string directly from `ScenarioSpec` so warnings never drift."""
+    mapping = {
+        "5.1": sc.sec51_target,
+        "5.2": sc.sec52_target,
+        "5.3": sc.sec53_target,
+        "5.4": sc.sec54_target,
+    }
+    if section not in mapping:
+        raise ValueError(f"{sc.scenario_id}: unknown report section {section!r} in SHORT_CHAMBER_FINDINGS")
+    return mapping[section]
+
+
+def chamber_length_warning_lines(sc: ScenarioSpec) -> list[str]:
+    """Return the marked warning block for scenarios that are not reliable at the documented chamber length."""
+    info = SHORT_CHAMBER_FINDINGS.get(sc.scenario_id)
+    if not info:
+        return []
+    longer_cmd = (
+        f"python3 deploy/scripts/testrunner.py testscenarios/self-tests/{sc.dir_name} {info['longer_flags']} "
+        f"--namespace {sc.chamber_namespace} --port {sc.apiserver_port}"
+    )
+    lines = [
+        CHAMBER_LENGTH_WARNING_BEGIN,
+        "> [!WARNING]",
+        f"> **Not reliable in a ~1 min chamber.** The documented command runs for about `{info['short_wall']}`. "
+        "In live validation the result(s) below fell outside or at the edge of the documented band at that "
+        f"length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `{info['longer_wall']}`:",
+        ">",
+        "> | Report section | Documented | Documented length | Longer chamber |",
+        "> | :--- | :--- | :--- | :--- |",
+    ]
+    has_sec52 = False
+    for section, short_val, longer_val in info["findings"]:
+        if section == "5.2":
+            has_sec52 = True
+        documented = _documented_target_for_section(sc, section)
+        lines.append(f"> | `Section {section}` | `{documented}` | `{short_val}` | `{longer_val}` |")
+    causes = [CHAMBER_LENGTH_CAUSES[c] for c in info["causes"]]
+    counts_note = info.get(
+        "counts_note",
+        "> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber "
+        "length in validation.",
+    )
+    lines.extend(
+        [
+            ">",
+            "> Cause: " + "; ".join(causes) + ".",
+        ]
+    )
+    if has_sec52:
+        lines.extend(
+            [
+                ">",
+                "> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock "
+                "seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.",
+            ]
+        )
+    lines.extend(
+        [
+            ">",
+            "> When you check these sections, run the longer command in its own isolated chamber instead:",
+            f"> `{longer_cmd}`",
+            ">",
+            counts_note,
+            CHAMBER_LENGTH_WARNING_END,
+            "",
+        ]
+    )
+    return lines
+
+
+def chamber_length_overview_lines(scenarios: list[ScenarioSpec], link_file: str) -> list[str]:
+    """Return the suite-level section listing every scenario with a chamber-length warning."""
+    flagged = [sc for sc in scenarios if sc.scenario_id in SHORT_CHAMBER_FINDINGS]
+    lines = [
+        "## Chamber Length: Scenarios That Are Not Reliable in a ~1 min Chamber",
+        "",
+        "Most documented commands replay at native `1.0x` speed, which gives chambers of about `20s`–`90s` "
+        "(`st67` uses `--speedup 5`, and `st68`/`st70` run `~20s`). Some wall-clock costs do not shrink with "
+        "the run: about `2s` of control-plane latency per admission wave, the `Job` controller's `10s` "
+        "pod-failure back-off, the spacing of Prometheus samples, and apiserver load with about `1,000` "
+        "workloads.",
+        "",
+        f"For the **{len(flagged)}** scenario(s) below, live validation measured at least one report section "
+        "outside (or at the edge of) its documented band at the documented length and inside (or within timing "
+        f"jitter of) the band in a longer chamber. Each of them repeats the measured values and the exact longer "
+        f"command in a warning block at the top of its `AGENTS.md` and `README.md`. Check the listed sections "
+        "with the longer command, each run in its own isolated chamber.",
+        "",
+        "| Scenario | Sections affected | Documented length | Validated longer length | Cause |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for sc in flagged:
+        info = SHORT_CHAMBER_FINDINGS[sc.scenario_id]
+        sections = ", ".join(f"`{f[0]}`" for f in info["findings"])
+        causes = "; ".join(CHAMBER_LENGTH_CAUSE_LABELS[c] for c in info["causes"])
+        lines.append(
+            f"| [`{sc.dir_name}`]({sc.dir_name}/{link_file}) | {sections} | `{info['short_wall']}` | "
+            f"`{info['longer_wall']}` | {causes} |"
+        )
+    lines.extend(
+        [
+            "",
+            "Additional validation notes and coverage status:",
+            "",
+            "- **Short-chamber `Excluded` accounting flakes (`st47`–`st49`, `st56`–`st58`)**: At the documented "
+            "chamber length, `1`–`4` of the `>1,000` workloads were occasionally reported as `Excluded` in "
+            "`Section 5.4` even though every workload finished; this did not occur in `15 min` slowed-down runs "
+            "(see each scenario's `AGENTS.md`).",
+            "- **Known-failing / recalibrated scenarios (`st59`, `st67`, `st73`, `st75`)**: `st59`, `st67`, and "
+            "`st73` exhibited open validation issues in the prior sweep and remain tracked separately; `st75`'s "
+            "`Section 5.4` band has been recalibrated to `~46%–55%` against its `58.9%` theoretical ceiling "
+            "(`1,168 / 1,984` TPU-s; live GKE run measured `49.52%`).",
+            "- **Scenarios not yet covered by the chamber-length sweep (`st80`–`st95`)**: Categories 17–19 "
+            "(`Deployment` lifecycle and `--hash-names` anonymization) and `st80` have not yet been swept at "
+            "multiple chamber lengths (in particular, `st91`/`st92` retain `95%–100%` targets pending live "
+            "chamber-length verification).",
+            "",
+            "Two limits apply to every scenario, listed or not:",
+            "",
+            "- `Section 5.1` repeats the last Prometheus sample between two scrapes. `testrunner.py` scrapes every "
+            "`2s` when the replay is planned to last at most `120s` (every documented command of this suite) and "
+            "every `10s` otherwise, so `Section 5.1 AVG` of a short run can be low by about `2s / run length`. A "
+            "short run made with `--scrape-interval 10s`, or in a chamber reused through `--skip-chamber-deploy`, "
+            "can hold an empty first sample for a full `10s`: in validation this reported `100%` as `73%` in a "
+            "`37s` run.",
+            "- `Section 5.2` `P50`/`P90`/`P99` are interpolated from histogram buckets and can be off by one "
+            "bucket; `AVG` is exact.",
+            "",
+        ]
+    )
+    return lines
+
+
 def generate_scenario_agents_md(sc: ScenarioSpec, by_id: dict[str, ScenarioSpec]) -> str:
     """Auto-generate the per-scenario `AGENTS.md` inside `testscenarios/self-tests/<sc.dir_name>/`."""
     pairs = SCENARIO_PAIRINGS.get(sc.scenario_id, [])
@@ -4046,6 +4485,7 @@ def generate_scenario_agents_md(sc: ScenarioSpec, by_id: dict[str, ScenarioSpec]
         "> make self-tests-check",
         "> ```",
         "",
+        *chamber_length_warning_lines(sc),
         "## 1. Scenario Identity & Dedicated Chamber Isolation",
         "",
         f"- **Scenario ID / Directory**: `{sc.dir_name}`",
@@ -4053,7 +4493,7 @@ def generate_scenario_agents_md(sc: ScenarioSpec, by_id: dict[str, ScenarioSpec]
         f"- **Title**: {sc.title}",
         f"- **Primary Verification Target**: {sc.feature_focus}",
         f"- **Dedicated `kueue-optimizer` Chamber Namespace**: `{sc.chamber_namespace}` (`--namespace {sc.chamber_namespace}`)",
-        f"- **Dedicated Local Port Allocation**: KWOK API `--port {sc.apiserver_port}` | Prometheus `{sc.prometheus_port}` (collision-free across all 45 scenarios `st01`–`st45`)",
+        f"- **Dedicated Local Port Allocation**: KWOK API `--port {sc.apiserver_port}` | Prometheus `{sc.prometheus_port}` (collision-free across all 95 scenarios `st01`–`st95`)",
         f"- **Mandatory Paired Counterpart(s)**: {pair_badges}",
         f"- **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).",
         "",
@@ -4065,7 +4505,7 @@ def generate_scenario_agents_md(sc: ScenarioSpec, by_id: dict[str, ScenarioSpec]
         "",
         "### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers",
         "",
-        "Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:",
+        "Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:",
         "",
         "```bash",
         f"# Launch {sc.scenario_id.upper()} in dedicated kueue-optimizer chamber '{sc.chamber_namespace}' (API port {sc.apiserver_port}, Prom port {sc.prometheus_port}):",
@@ -4248,9 +4688,9 @@ def generate_suite_agents_md(scenarios: list[ScenarioSpec], by_id: dict[str, Sce
             f"| **{sc.scenario_id.upper()}** | [`{sc.dir_name}`]({sc.dir_name}/AGENTS.md) | `{sc.chamber_namespace}` (`{sc.apiserver_port}/{sc.prometheus_port}`) | {peer_links} | `{sc.isolated_cmd}` | {primary_check} |"
         )
 
+    lines.extend(["", "---", "", *chamber_length_overview_lines(scenarios, "AGENTS.md")])
     lines.extend(
         [
-            "",
             "---",
             "",
             "## Mandatory Rule 3: Zero-Drift Synchronization & Full Auto-Regeneration",
@@ -4353,9 +4793,9 @@ def generate_master_readme(scenarios: list[ScenarioSpec]) -> str:
             f"| **{sc.scenario_id.upper()}** | [`{sc.dir_name}`]({sc.dir_name}/README.md) ([`AGENTS`]({sc.dir_name}/AGENTS.md)) | `{sc.chamber_namespace}` (`{sc.apiserver_port}`) | {peer_str} | {sc.sec51_target} | {sc.sec52_target} | {sc.sec53_target} | {sc.sec54_target} |"
         )
 
+    lines.extend(["", "---", "", *chamber_length_overview_lines(scenarios, "README.md")])
     lines.extend(
         [
-            "",
             "---",
             "",
             "## 3. Detailed Per-Scenario Reference (`st01` through `st95`)",
@@ -4453,7 +4893,7 @@ def _format_jsonl(records: list[dict[str, Any]]) -> str:
 
 def build_expected_suite_files() -> dict[Path, str]:
     """Return exact `{path: expected_utf8_content}` for all 382 generator-owned suite artifacts."""
-    scenarios = build_all_90_scenarios()
+    scenarios = build_all_95_scenarios()
     by_id = {sc.scenario_id: sc for sc in scenarios}
     assert set(SCENARIO_PAIRINGS.keys()) == set(by_id.keys()), (
         f"SCENARIO_PAIRINGS keys mismatch: {set(SCENARIO_PAIRINGS.keys()) ^ set(by_id.keys())}"
@@ -4486,6 +4926,7 @@ def main() -> None:
     args = parser.parse_args()
 
     expected = build_expected_suite_files()
+    expected_scenario_dirs = {p.parent for p in expected if p.parent != SUITE_DIR}
     num_scenarios = (len(expected) - 2) // 4
     rel_suite = SUITE_DIR.relative_to(REPO_ROOT)
 
@@ -4497,9 +4938,23 @@ def main() -> None:
             elif path.read_text(encoding="utf-8") != exp_text:
                 drifted.append(f"DRIFTED: {path.relative_to(REPO_ROOT)}")
         for sc_dir in sorted(p for p in SUITE_DIR.iterdir() if p.is_dir() and p.name.startswith("st")):
+            if sc_dir not in expected_scenario_dirs:
+                drifted.append(f"UNEXPECTED SCENARIO DIR: {sc_dir.relative_to(REPO_ROOT)}")
+                continue
             rm = sc_dir / "README.md"
             if not rm.is_file():
                 drifted.append(f"MISSING SCENARIO README: {rm.relative_to(REPO_ROOT)}")
+                continue
+            rm_text = rm.read_text(encoding="utf-8")
+            exp_rm = generate_readme_for_scenario(sc_dir)
+            if rm_text != exp_rm:
+                drifted.append(f"DRIFTED SCENARIO README: {rm.relative_to(REPO_ROOT)}")
+            warning_block = extract_chamber_length_warning(sc_dir)
+            if warning_block is not None:
+                if warning_block not in rm_text:
+                    drifted.append(f"WARNING PARITY DRIFT: {rm.relative_to(REPO_ROOT)} missing AGENTS.md warning block")
+            elif CHAMBER_LENGTH_WARNING_BEGIN in rm_text:
+                drifted.append(f"WARNING PARITY DRIFT: {rm.relative_to(REPO_ROOT)} has stray warning block")
         if drifted:
             print("Self-test suite synchronization check FAILED:", file=sys.stderr)
             for item in drifted:
@@ -4512,17 +4967,22 @@ def main() -> None:
             )
             sys.exit(1)
         print(
-            f"OK: All {len(expected)} generated files + {num_scenarios} per-scenario README.md files in "
-            f"{rel_suite} are 100% in sync."
+            f"OK: All {len(expected)} generated files + {num_scenarios} per-scenario README.md files "
+            f"(with chamber-length warning parity) in {rel_suite} are 100% in sync."
         )
         return
 
+    written = 0
     for path, content in expected.items():
         path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file() and path.read_text(encoding="utf-8") == content:
+            continue
         path.write_text(content, encoding="utf-8")
+        written += 1
 
     print(
-        f"Generated {len(expected)} suite artifacts across {num_scenarios} scenarios in {rel_suite}:\n"
+        f"Generated {len(expected)} suite artifacts across {num_scenarios} scenarios in {rel_suite} "
+        f"({written} updated, {len(expected) - written} unchanged):\n"
         f"  - {num_scenarios * 3} trace files (infra.json, workflows.json, execution-time.json)\n"
         f"  - {num_scenarios} per-scenario AGENTS.md guides\n"
         f"  - 1 top-level AGENTS.md ({rel_suite / 'AGENTS.md'})\n"

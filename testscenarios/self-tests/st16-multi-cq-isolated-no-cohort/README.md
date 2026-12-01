@@ -2,6 +2,22 @@
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-tests/st16-multi-cq-isolated-no-cohort/infra.json`](./infra.json), [`testscenarios/self-tests/st16-multi-cq-isolated-no-cohort/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st16-multi-cq-isolated-no-cohort/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `45s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `85s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~47%–50% (50.0% theoretical)` | `45.5%` | `47.4%` |
+>
+> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --speedup 0.5 --namespace kueue-optimizer-chamber-st16 --port 16416`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Overview
 
 | Dimension | Summary |

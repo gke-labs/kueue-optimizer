@@ -16,8 +16,19 @@
 
 NAMESPACE ?= kueue-optimizer-chamber-01
 LOCAL_APISERVER_PORT ?= 16443
-LOCAL_PROMETHEUS_PORT ?= 9090
-PROMETHEUS_SCRAPE_INTERVAL ?= 10s
+LOCAL_PROMETHEUS_PORT ?= 19090
+PROMETHEUS_SCRAPE_INTERVAL ?=
+MULTIKUEUE_NAMESPACE_PREFIX ?= kueue-optimizer-mk
+MULTIKUEUE_PREFIX ?= $(MULTIKUEUE_NAMESPACE_PREFIX)
+WORKER_COUNT ?= 3
+WORKERS ?= $(WORKER_COUNT)
+NODE_COUNT ?= 8
+NODES ?= $(NODE_COUNT)
+JOBSET_COUNT ?= 60
+JOBSETS ?= $(JOBSET_COUNT)
+
+SCRAPE_INTERVAL_FLAG = $(if $(strip $(PROMETHEUS_SCRAPE_INTERVAL)),--scrape-interval $(strip $(PROMETHEUS_SCRAPE_INTERVAL)))
+EFFECTIVE_SCRAPE_INTERVAL = $(or $(strip $(PROMETHEUS_SCRAPE_INTERVAL)),10s)
 
 .PHONY: help
 help: ## Show available targets
@@ -25,32 +36,36 @@ help: ## Show available targets
 
 .PHONY: set-namespace
 set-namespace: ## Update the target namespace and Prometheus scrape interval in Kustomize manifests
-	@sed -i "s/^  name: .*/  name: $(NAMESPACE)/" ./deploy/base/namespace.yaml
-	@sed -i "s/^namespace: .*/namespace: $(NAMESPACE)/" \
-		./deploy/base/kustomization.yaml \
-		./deploy/overlays/with-sample-queues/kustomization.yaml \
-		./deploy/kustomization.yaml
-	@sed -i -E "s/^([[:space:]]*(scrape|evaluation)_interval:).*/\1 $(PROMETHEUS_SCRAPE_INTERVAL)/" ./deploy/base/config/prometheus.yaml
+	@python3 -c 'import pathlib, re, sys; ns, iv = sys.argv[1], sys.argv[2]; \
+		edits = [ \
+			("./deploy/base/namespace.yaml", r"(?m)^  name: .*", lambda m: f"  name: {ns}"), \
+			("./deploy/base/kustomization.yaml", r"(?m)^namespace: .*", lambda m: f"namespace: {ns}"), \
+			("./deploy/overlays/with-sample-queues/kustomization.yaml", r"(?m)^namespace: .*", lambda m: f"namespace: {ns}"), \
+			("./deploy/kustomization.yaml", r"(?m)^namespace: .*", lambda m: f"namespace: {ns}"), \
+			("./deploy/base/config/prometheus.yaml", r"(?m)^([ \t]*(?:scrape|evaluation)_interval:).*", lambda m: f"{m.group(1)} {iv}"), \
+		]; \
+		[pathlib.Path(p).write_text(re.sub(pat, fn, pathlib.Path(p).read_text(encoding="utf-8")), encoding="utf-8") for p, pat, fn in edits]' \
+		"$(NAMESPACE)" "$(EFFECTIVE_SCRAPE_INTERVAL)"
 
 .PHONY: generate
 generate: ## Regenerate manifests and configs from ./kwok, ./kueue, and ./jobset for NAMESPACE (PKI is generated ad-hoc at deploy time)
-	NAMESPACE=$(NAMESPACE) PROMETHEUS_SCRAPE_INTERVAL=$(PROMETHEUS_SCRAPE_INTERVAL) ./deploy/scripts/generate.sh
+	NAMESPACE=$(NAMESPACE) PROMETHEUS_SCRAPE_INTERVAL=$(EFFECTIVE_SCRAPE_INTERVAL) ./deploy/scripts/generate.sh
 
 .PHONY: build
 build: ## Render the full Kustomize manifest to stdout (picks PKI from cluster or generates ad-hoc)
-	./deploy/scripts/chamber_common.py render --namespace $(NAMESPACE) --scrape-interval $(PROMETHEUS_SCRAPE_INTERVAL) --with-sample-queues
+	./deploy/scripts/chamber_common.py render --namespace $(NAMESPACE) $(SCRAPE_INTERVAL_FLAG) --with-sample-queues
 
 .PHONY: build-base
 build-base: ## Render the base Kustomize manifest (without sample queues) to stdout (picks PKI from cluster or generates ad-hoc)
-	./deploy/scripts/chamber_common.py render --namespace $(NAMESPACE) --scrape-interval $(PROMETHEUS_SCRAPE_INTERVAL)
+	./deploy/scripts/chamber_common.py render --namespace $(NAMESPACE) $(SCRAPE_INTERVAL_FLAG)
 
 .PHONY: deploy
 deploy: ## Deploy the kueue-optimizer chamber (with sample queues) into NAMESPACE
-	./deploy/scripts/chamber_common.py apply --namespace $(NAMESPACE) --scrape-interval $(PROMETHEUS_SCRAPE_INTERVAL) --with-sample-queues
+	./deploy/scripts/chamber_common.py apply --namespace $(NAMESPACE) $(SCRAPE_INTERVAL_FLAG) --with-sample-queues
 
 .PHONY: deploy-base
 deploy-base: ## Deploy only the base kueue-optimizer chamber into NAMESPACE
-	./deploy/scripts/chamber_common.py apply --namespace $(NAMESPACE) --scrape-interval $(PROMETHEUS_SCRAPE_INTERVAL)
+	./deploy/scripts/chamber_common.py apply --namespace $(NAMESPACE) $(SCRAPE_INTERVAL_FLAG)
 
 .PHONY: wait
 wait: ## Wait for all chamber control-plane components to become Available in NAMESPACE
@@ -83,18 +98,30 @@ port-forward-prometheus: ## Port-forward the chamber Prometheus HTTP query inter
 
 .PHONY: demo
 demo: ## Run the synthetic demo (deploy chamber, 10x 4CPU/16Gi nodes, StrictFIFO ClusterQueue, and 20 JobSets)
-	NAMESPACE=$(NAMESPACE) LOCAL_APISERVER_PORT=$(LOCAL_APISERVER_PORT) PROMETHEUS_SCRAPE_INTERVAL=$(PROMETHEUS_SCRAPE_INTERVAL) ./deploy/scripts/demo.py $(DEMO_ARGS)
+	NAMESPACE=$(NAMESPACE) LOCAL_APISERVER_PORT=$(LOCAL_APISERVER_PORT) $(if $(strip $(PROMETHEUS_SCRAPE_INTERVAL)),PROMETHEUS_SCRAPE_INTERVAL=$(strip $(PROMETHEUS_SCRAPE_INTERVAL))) ./deploy/scripts/demo.py $(DEMO_ARGS)
 
 .PHONY: demo-clean
 demo-clean: ## Tear down the chamber deployed by the demo in NAMESPACE
 	NAMESPACE=$(NAMESPACE) LOCAL_APISERVER_PORT=$(LOCAL_APISERVER_PORT) ./deploy/scripts/demo.py --cleanup $(DEMO_ARGS)
 
+.PHONY: multikueue-demo
+multikueue-demo: ## Deploy 1 management + WORKER_COUNT/WORKERS workers (default 3 x 8x4 CPU), run JOBSET_COUNT/JOBSETS JobSets, and aggregate stats
+	./deploy/scripts/multikueue_demo.py --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --nodes $(NODES) --jobsets $(JOBSETS) --base-port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) $(MULTIKUEUE_ARGS)
+
+.PHONY: multikueue-setup
+multikueue-setup: ## Spin up and connect 1 management + WORKER_COUNT/WORKERS worker chambers (--setup-only, leaves chambers running)
+	./deploy/scripts/multikueue_demo.py --setup-only --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --nodes $(NODES) --base-port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) $(MULTIKUEUE_ARGS)
+
+.PHONY: multikueue-demo-clean
+multikueue-demo-clean: ## Tear down MultiKueue federation chambers for MULTIKUEUE_NAMESPACE_PREFIX/MULTIKUEUE_PREFIX, WORKER_COUNT/WORKERS, and LOCAL_APISERVER_PORT
+	./deploy/scripts/multikueue_demo.py --cleanup --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --base-port $(LOCAL_APISERVER_PORT) $(MULTIKUEUE_ARGS)
+
 .PHONY: testrunner
 testrunner: ## Replay a scraped test scenario (default: testscenarios/demo) in NAMESPACE per SCRAPER-SCHEMA.md
-	./deploy/scripts/testrunner.py --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) --scrape-interval $(PROMETHEUS_SCRAPE_INTERVAL) $(TESTRUNNER_ARGS)
+	./deploy/scripts/testrunner.py --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) $(TESTRUNNER_ARGS)
 
 .PHONY: testrunner-clean
-testrunner-clean: ## Tear down the chamber deployed by testrunner in NAMESPACE
+testrunner-clean: ## Tear down chamber(s) deployed by testrunner (for MultiKueue scenarios, pass TESTRUNNER_ARGS="<mk-scenario-dir> --namespace-prefix <prefix> --base-port <port>")
 	./deploy/scripts/testrunner.py --cleanup --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(TESTRUNNER_ARGS)
 
 .PHONY: scraper-build
@@ -111,8 +138,27 @@ self-tests: ## Deterministically generate all 95 self-test scenario directories 
 	python3 ./deploy/scripts/generate_scenario_readme.py --all --root ./testscenarios/self-tests
 
 .PHONY: self-tests-check
-self-tests-check: ## Verify generated self-test scenarios and top-level docs are 100% in sync with zero drift
+self-tests-check: ## Verify generated self-test scenarios, top-level docs, and per-scenario READMEs are 100% in sync with zero drift
 	python3 ./testscenarios/self-tests/generate_self_test_suite.py --check
+	python3 ./deploy/scripts/generate_scenario_readme.py --all --check --root ./testscenarios/self-tests
+
+.PHONY: self-tests-multikueue
+self-tests-multikueue: ## Deterministically generate all 30 MultiKueue self-test scenario directories (mk01-mk30 JSONs, READMEs, and AGENTS.md)
+	python3 ./testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py
+	python3 ./deploy/scripts/generate_scenario_readme.py --all --root ./testscenarios/self-test-multikueue
+
+.PHONY: self-tests-multikueue-check
+self-tests-multikueue-check: ## Verify generated MultiKueue self-test scenarios, suite docs, and all per-cluster READMEs are 100% in sync with zero drift
+	python3 ./testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py --check
+	python3 ./deploy/scripts/generate_scenario_readme.py --all --check --root ./testscenarios/self-test-multikueue
+
+.PHONY: scenario-readmes-check
+scenario-readmes-check: ## Verify all auto-generated scenario README.md summaries under testscenarios/ match their JSONL inputs
+	python3 ./deploy/scripts/generate_scenario_readme.py --all --check
+
+.PHONY: lint
+lint: ## Run Ruff lint checks over Python tooling under deploy/scripts/
+	ruff check deploy/scripts
 
 .PHONY: python-test
 python-test: ## Run Python unit tests
@@ -120,3 +166,6 @@ python-test: ## Run Python unit tests
 
 .PHONY: test
 test: python-test scraper-test ## Run all Python and Go unit tests
+
+.PHONY: check
+check: test lint self-tests-check self-tests-multikueue-check scenario-readmes-check ## Run all unit tests, Python lint, self-test drift checks, and scenario README checks

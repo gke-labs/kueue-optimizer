@@ -15,7 +15,7 @@
 - **Title**: 100% Full Cluster Saturation in a Single Immediate Wave
 - **Primary Verification Target**: Full `32/32` TPU saturation with zero queueing delay and zero evictions
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st02` (`--namespace kueue-optimizer-chamber-st02`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16402` | Prometheus `19049` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16402` | Prometheus `19049` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st01-50pct-single-cq-quota-cap`](../st01-50pct-single-cq-quota-cap/AGENTS.md), [`st03-25pct-light-underloaded-cluster`](../st03-25pct-light-underloaded-cluster/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST02 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st02' (API port 16402, Prom port 19049):
@@ -76,10 +76,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401`
 - **Cross-Examination Assertion**: `Sec 5.4(st02) / Sec 5.4(st01) ≈ 2.0x` (`~96%` vs. `~50%`) with `0` evictions in both.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100% (32/32 TPUs)` (`st02`) vs. `95%–100% (16/16 TPUs)` (`st01`)
+  - `Sec 5.1 Quota Util`: `94%–100% (32/32 TPUs)` (`st02`) vs. `94%–100% (16/16 TPUs)` (`st01`)
   - `Sec 5.2 Wait Time`: `< 1.0s (immediate)` (`st02`) vs. `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st01`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st02`) vs. `0 evictions` (`st01`)
-  - `Sec 5.4 Effective Sat`: `93%–100%` (`st02`) vs. `~50.0% (640 / 1,280 TPU-s)` (`st01`)
+  - `Sec 5.4 Effective Sat`: `93%–100%` (`st02`) vs. `~47%–50% (50.0% theoretical: 640 / 1,280 TPU-s)` (`st01`)
 
 ### Pair: `st02-100pct-full-cluster-saturation` (`kueue-optimizer-chamber-st02`) ↔ [`st03-25pct-light-underloaded-cluster`](../st03-25pct-light-underloaded-cluster/AGENTS.md) (`kueue-optimizer-chamber-st03`) — Linear Saturation Scaling Ladder (`100%` vs. `25%`)
 
@@ -87,7 +87,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st03-25pct-light-underloaded-cluster --namespace kueue-optimizer-chamber-st03 --port 16403`
 - **Cross-Examination Assertion**: `Sec 5.4(st02) / Sec 5.4(st03) ≈ 4.0x` (`~96%` vs. `~24%`) and `Sec 5.1(st02) / Sec 5.1(st03) ≈ 4.0x`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100% (32/32 TPUs)` (`st02`) vs. `23%–26% (8/32 TPUs)` (`st03`)
+  - `Sec 5.1 Quota Util`: `94%–100% (32/32 TPUs)` (`st02`) vs. `23%–26% (8/32 TPUs)` (`st03`)
   - `Sec 5.2 Wait Time`: `< 1.0s (immediate)` (`st02`) vs. `< 1.0s` (`st03`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st02`) vs. `0 evictions` (`st03`)
   - `Sec 5.4 Effective Sat`: `93%–100%` (`st02`) vs. `23%–25%` (`st03`)
@@ -103,14 +103,14 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `95%–100% (32/32 TPUs)` |
+| **Section `5.1` Quota Utilization** | `94%–100% (32/32 TPUs)` |
 | **Section `5.2` Queue Wait Time** | `< 1.0s (immediate)` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `93%–100%` |
 
 ### Detailed Metric Checkpoints
 
-- `Section 5.1 (cq-full)`: `AVG ≈ 95%–100%` (`32 / 32` TPUs).
+- `Section 5.1 (cq-full)`: `P50 = P90 = P99 = 100%` and `AVG ≈ 94%–100%` (`32 / 32` TPUs; the first `~2s` of the run are sampled before Kueue has published the first admissions).
 - `Section 5.2 (Wait Time)`: `P50 < 0.5s`, `P99 < 1.5s` (pure controller admission latency).
 - `Section 5.3 (Evictions)`: `0`.
 - `Section 5.4 (Effective Saturation)`: `8 × 4 × 35 = 1,120 TPU-s` over `~35s` → **`EFFECTIVE SAT ≈ 93%–100%`** (`COMPLETED ONLY ≈ 93%–100%`, `ACTIVE AT END = 0.00%`).

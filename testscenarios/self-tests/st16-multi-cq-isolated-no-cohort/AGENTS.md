@@ -8,6 +8,22 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `45s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `85s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~47%–50% (50.0% theoretical)` | `45.5%` | `47.4%` |
+>
+> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --speedup 0.5 --namespace kueue-optimizer-chamber-st16 --port 16416`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st16-multi-cq-isolated-no-cohort`
@@ -15,7 +31,7 @@
 - **Title**: Multi-ClusterQueue Strict Quota Isolation Without a Cohort
 - **Primary Verification Target**: Per-CQ breakdown in `Section 5.1` when `cq-alpha` is 200% overloaded and `cq-beta` is 0% idle with no shared Cohort
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st16` (`--namespace kueue-optimizer-chamber-st16`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16416` | Prometheus `19063` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16416` | Prometheus `19063` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st17-cohort-borrowing-idle-peer-no-reclaim`](../st17-cohort-borrowing-idle-peer-no-reclaim/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST16 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st16' (API port 16416, Prom port 19063):
@@ -72,7 +88,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
   - `Sec 5.1 Quota Util`: `ClusterQueue: cq-alpha ~100%, cq-beta 0%, All ~50%` (`st16`) vs. `cq-alpha ~200%, Cohort ~100%` (`st17`)
   - `Sec 5.2 Wait Time`: `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st16`) vs. `< 1.0s` (`st17`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st16`) vs. `0 evictions` (`st17`)
-  - `Sec 5.4 Effective Sat`: `~50.0%` (`st16`) vs. `93%–100%` (`st17`)
+  - `Sec 5.4 Effective Sat`: `~47%–50% (50.0% theoretical)` (`st16`) vs. `93%–100%` (`st17`)
 
 ---
 
@@ -88,13 +104,13 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | **Section `5.1` Quota Utilization** | `ClusterQueue: cq-alpha ~100%, cq-beta 0%, All ~50%` |
 | **Section `5.2` Queue Wait Time** | `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
-| **Section `5.4` Effective Saturation** | `~50.0%` |
+| **Section `5.4` Effective Saturation** | `~47%–50% (50.0% theoretical)` |
 
 ### Detailed Metric Checkpoints
 
-- `Section 5.1`: Named rows `ClusterQueue: cq-alpha` = **`95%–100%`** (`16/16` TPUs) and `ClusterQueue: cq-beta` = **`0.00%`** (`0/16` TPUs), alongside `ClusterQueue Quotas (All)` = **`~50%`** (`16/32` TPUs).
+- `Section 5.1`: Named rows `ClusterQueue: cq-alpha` = **`94%–100%`** (`16/16` TPUs) and `ClusterQueue: cq-beta` = **`0.00%`** (`0/16` TPUs), alongside `ClusterQueue Quotas (All)` = **`~50%`** (`16/32` TPUs).
 - `Section 5.2`: Exact 4+4 bimodal wave split (`<=1s: 4` for Wave 1, `~T_wave` for Wave 2 where `T_wave = 20s / speedup`): `P50 <= 1.00s`, `AVG ≈ 0.5 * T_wave` (`~10s` at `1.0x`), `P90 ≈ 0.9 * T_wave` — matching `st01` identically because zero borrowing occurs.
-- `Section 5.4`: **`EFFECTIVE SAT ≈ 50.0%`** (`46%–52%` across any `--speedup`).
+- `Section 5.4`: **`EFFECTIVE SAT ≈ 47%–50%`** (`50.0%` zero-overhead ceiling; ~`45.5%` in a `45s` run because of wave-transition latency).
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

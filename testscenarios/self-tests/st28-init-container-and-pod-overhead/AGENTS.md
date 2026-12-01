@@ -15,7 +15,7 @@
 - **Title**: Kubernetes `initContainers` High-Water Mark & `spec.overhead` Resource Formula
 - **Primary Verification Target**: Verifies `effective_req = max(max(initContainers), sum(containers)) + overhead` in `Section 5.4` matches Kueue `Section 5.1`
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st28` (`--namespace kueue-optimizer-chamber-st28`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16428` | Prometheus `19075` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16428` | Prometheus `19075` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st02-100pct-full-cluster-saturation`](../st02-100pct-full-cluster-saturation/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST28 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st28' (API port 16428, Prom port 19075):
@@ -69,7 +69,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402`
 - **Cross-Examination Assertion**: `Sec 5.4` TPU saturation MUST be `93%–100%` in BOTH `st28` and `st02` (`max(4, 2) = 4` TPUs, never `50%` and never `150%`), and `cpu` in `st28` MUST be `~46%–50%` (`64 / 128` CPUs).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `tpu ~100%, cpu ~50%` (`st28`) vs. `95%–100% (32/32 TPUs)` (`st02`)
+  - `Sec 5.1 Quota Util`: `tpu ~93%–100%, cpu ~46%–50%` (`st28`) vs. `94%–100% (32/32 TPUs)` (`st02`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st28`) vs. `< 1.0s (immediate)` (`st02`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st28`) vs. `0 evictions` (`st02`)
   - `Sec 5.4 Effective Sat`: `tpu ~96% (32/32), cpu ~48% (64/128)` (`st28`) vs. `93%–100%` (`st02`)
@@ -85,7 +85,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `tpu ~100%, cpu ~50%` |
+| **Section `5.1` Quota Utilization** | `tpu ~93%–100%, cpu ~46%–50%` |
 | **Section `5.2` Queue Wait Time** | `< 1.0s` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `tpu ~96% (32/32), cpu ~48% (64/128)` |

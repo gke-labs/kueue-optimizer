@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+import copy
 from dataclasses import dataclass, replace as dc_replace
 from datetime import datetime, timezone
 import heapq
@@ -24,7 +26,7 @@ import json
 import re
 import signal
 import time
-from typing import Any
+from typing import Any, NamedTuple
 import urllib.parse
 
 from chamber.constants import validate_dns_label
@@ -125,6 +127,60 @@ class _SubmittedBatchRecord:
     last_probe_mono: float = 0.0
 
 
+class CreationBatchPlan(NamedTuple):
+    """How to create one batch of due workflows (see `plan_creation_batch`)."""
+
+    create_now: list[ScheduledWorkflowItem]
+    deferred: list[ScheduledWorkflowItem]  # later creation-epoch tiers; re-queue them unchanged
+    max_workers: int  # 1 = sequential creation to keep order without spacing
+    wait_next_second: bool  # hold further creations until the next wall-clock second
+
+
+def plan_creation_batch(
+    due_batch: list[ScheduledWorkflowItem],
+    max_run_seconds: float | None,
+    *,
+    elapsed_wall_sec: float = 0.0,
+) -> CreationBatchPlan:
+    """Decide how to create a due batch while preserving exact creationTime FIFO order.
+
+    Kubernetes creationTimestamps have one-second resolution, so a small batch (<= 24 workflows) spanning
+    2..12 distinct creation epochs is spaced one epoch tier per wall-clock second: only the earliest tier
+    is created now. When the remaining run time is too short to afford that spacing the batch is created
+    sequentially, and a single-epoch or large batch is created in parallel. Sorts `due_batch` in place.
+    """
+    due_batch.sort(key=lambda x: (round(x.target_wall_offset_sec, 6), x.creation_epoch, x.seq))
+    groups: list[list[ScheduledWorkflowItem]] = []
+    for x in due_batch:
+        if not groups or abs(float(x.creation_epoch) - float(groups[-1][0].creation_epoch)) > 1e-3:
+            groups.append([x])
+        else:
+            groups[-1].append(x)
+
+    num_tiers = len(groups)
+    has_wall_cap = max_run_seconds is not None and max_run_seconds > 0
+    remaining_run_sec = (
+        max(0.0, float(max_run_seconds) - max(0.0, float(elapsed_wall_sec))) if has_wall_cap else None
+    )
+    can_space_fifo = (
+        1 < num_tiers <= 12
+        and len(due_batch) <= 24
+        and (remaining_run_sec is None or remaining_run_sec >= num_tiers * 2.5)
+    )
+    if can_space_fifo:
+        first_grp = groups[0]
+        deferred = [it_g for grp in groups[1:] for it_g in grp]
+        return CreationBatchPlan(first_grp, deferred, min(24, max(1, len(first_grp))), bool(deferred))
+    if num_tiers > 1 and len(due_batch) <= 24:
+        return CreationBatchPlan(due_batch, [], 1, False)
+    return CreationBatchPlan(due_batch, [], 24, False)
+
+
+def seconds_until_next_creation_second() -> float:
+    """Wall seconds to wait so the next created object gets a strictly later creationTimestamp second."""
+    return max(0.05, 1.02 - (time.time() % 1.0))
+
+
 def _workload_name_matches_owner(wl_name: str, kind: str, owner_name: str) -> bool:
     """Return True if Kueue Workload name `wl_name` matches owner `(kind, owner_name)`.
 
@@ -209,21 +265,32 @@ def _delete_rest_path(api_version: str, kind: str, namespace: str, name: str) ->
     plural_map = {
         "Node": ("v1", "nodes", True),
         "Namespace": ("v1", "namespaces", True),
+        "Secret": ("v1", "secrets", False),
         "Pod": ("v1", "pods", False),
         "Job": ("batch/v1", "jobs", False),
         "Deployment": ("apps/v1", "deployments", False),
+        "ReplicaSet": ("apps/v1", "replicasets", False),
         "JobSet": ("jobset.x-k8s.io/v1alpha2", "jobsets", False),
+        "LeaderWorkerSet": ("leaderworkerset.x-k8s.io/v1", "leaderworkersets", False),
+        "RayJob": ("ray.io/v1", "rayjobs", False),
+        "RayCluster": ("ray.io/v1", "rayclusters", False),
         "Workload": ("kueue.x-k8s.io/v1beta2", "workloads", False),
         "ClusterQueue": ("kueue.x-k8s.io/v1beta2", "clusterqueues", True),
         "Cohort": ("kueue.x-k8s.io/v1beta2", "cohorts", True),
         "LocalQueue": ("kueue.x-k8s.io/v1beta2", "localqueues", False),
         "ResourceFlavor": ("kueue.x-k8s.io/v1beta2", "resourceflavors", True),
         "Topology": ("kueue.x-k8s.io/v1beta2", "topologies", True),
+        "AdmissionCheck": ("kueue.x-k8s.io/v1beta2", "admissionchecks", True),
+        "MultiKueueConfig": ("kueue.x-k8s.io/v1beta2", "multikueueconfigs", True),
+        "MultiKueueCluster": ("kueue.x-k8s.io/v1beta2", "multikueueclusters", True),
         "WorkloadPriorityClass": ("kueue.x-k8s.io/v1beta2", "workloadpriorityclasses", True),
         "PriorityClass": ("scheduling.k8s.io/v1", "priorityclasses", True),
         "RuntimeClass": ("node.k8s.io/v1", "runtimeclasses", True),
+        "Stage": ("kwok.x-k8s.io/v1alpha1", "stages", True),
     }
-    default_api, plural, cluster_scoped = plural_map.get(kind, (api_version or "v1", f"{kind.lower()}s", False))
+    kind_lower = kind.lower()
+    default_plural = f"{kind_lower}es" if kind_lower.endswith("s") else f"{kind_lower}s"
+    default_api, plural, cluster_scoped = plural_map.get(kind, (api_version or "v1", default_plural, False))
     eff_api = api_version or default_api
     prefix = "/api/v1" if eff_api == "v1" else f"/apis/{eff_api}"
     if cluster_scoped or not namespace:
@@ -846,6 +913,152 @@ def _execute_scheduled_infra_event(
     return False, ""
 
 
+def compute_t0_admission_age_offsets(raw_ages: list[float]) -> list[float]:
+    """Resolve non-negative admission seniority age offsets for a batch of t0 workloads.
+
+    When every workload lacks an explicit age (`all <= 0`), falls back to decreasing trace-order offsets
+    so earlier workloads remain strictly senior. When at least one workload has a positive age, zero-age
+    workloads stay at `0.0` so they never overtake explicitly older workloads.
+    """
+    cleaned = [max(0.0, float(a or 0.0)) for a in raw_ages]
+    if len(cleaned) > 1 and not any(a > 0.0 for a in cleaned):
+        return [float(len(cleaned) - idx) for idx in range(len(cleaned))]
+    return cleaned
+
+
+def extract_node_alloc(node_doc: dict[str, Any] | None) -> dict[str, float]:
+    """Extract positive non-ephemeral allocatable/capacity quantities from a Node manifest."""
+    if not isinstance(node_doc, dict):
+        return {}
+    st_blk = node_doc.get("status") or {}
+    alloc_blk = st_blk.get("allocatable") or st_blk.get("capacity") or {}
+    if not isinstance(alloc_blk, dict):
+        return {}
+    out: dict[str, float] = {}
+    for rk, rv in alloc_blk.items():
+        if rk == "ephemeral-storage":
+            continue
+        val = parse_k8s_quantity(rv, rk)
+        if val > 0.0:
+            out[str(rk)] = val
+    return out
+
+
+def delete_workflow_and_children(
+    mgr: ChamberManager,
+    del_ev: ScheduledWorkflowDeletion,
+    *,
+    wait_gone: bool = False,
+) -> None:
+    """Foreground-delete a workflow object, its owned Jobs/ReplicaSets/Pods, and optionally wait for 404."""
+    del_path = _delete_rest_path(
+        del_ev.manifest_api_version,
+        del_ev.manifest_kind,
+        del_ev.namespace,
+        del_ev.applied_name,
+    )
+    del_opts = json.dumps(
+        {"apiVersion": "meta/v1", "kind": "DeleteOptions", "propagationPolicy": "Foreground"}
+    ).encode("utf-8")
+
+    owned_job_names: set[str] = set()
+    owned_rs_names: set[str] = set()
+    if del_ev.manifest_kind == "JobSet":
+        st_j, raw_j = mgr.api_request("GET", f"/apis/batch/v1/namespaces/{del_ev.namespace}/jobs")
+        if st_j == 200 and raw_j:
+            try:
+                for j_it in json.loads(raw_j.decode("utf-8")).get("items") or []:
+                    jm = j_it.get("metadata") or {}
+                    jn = str(jm.get("name") or "")
+                    if not jn:
+                        continue
+                    jlbls = jm.get("labels") or {}
+                    j_owners = jm.get("ownerReferences") or []
+                    if jlbls.get("jobset.sigs.k8s.io/jobset-name") == del_ev.applied_name or any(
+                        isinstance(ref, dict)
+                        and ref.get("kind") == "JobSet"
+                        and ref.get("name") == del_ev.applied_name
+                        for ref in j_owners
+                    ):
+                        owned_job_names.add(jn)
+            except Exception:
+                pass
+    elif del_ev.manifest_kind == "Deployment":
+        st_rs, raw_rs = mgr.api_request("GET", f"/apis/apps/v1/namespaces/{del_ev.namespace}/replicasets")
+        if st_rs == 200 and raw_rs:
+            try:
+                for rs_it in json.loads(raw_rs.decode("utf-8")).get("items") or []:
+                    rsm = rs_it.get("metadata") or {}
+                    rsn = str(rsm.get("name") or "")
+                    if not rsn:
+                        continue
+                    if any(
+                        isinstance(ref, dict)
+                        and ref.get("kind") == "Deployment"
+                        and ref.get("name") == del_ev.applied_name
+                        for ref in (rsm.get("ownerReferences") or [])
+                    ):
+                        owned_rs_names.add(rsn)
+            except Exception:
+                pass
+
+    _checked_api_request(
+        mgr,
+        "DELETE",
+        del_path,
+        body=del_opts,
+        headers={"Content-Type": "application/json"},
+        ignore_not_found=True,
+        context=f"Delete {del_ev.manifest_kind} '{del_ev.namespace}/{del_ev.applied_name}'",
+    )
+    for jn in sorted(owned_job_names):
+        _checked_api_request(
+            mgr,
+            "DELETE",
+            f"/apis/batch/v1/namespaces/{del_ev.namespace}/jobs/{jn}",
+            body=del_opts,
+            headers={"Content-Type": "application/json"},
+            ignore_not_found=True,
+            context=f"Delete owned Job '{del_ev.namespace}/{jn}'",
+        )
+    for rsn in sorted(owned_rs_names):
+        _checked_api_request(
+            mgr,
+            "DELETE",
+            f"/apis/apps/v1/namespaces/{del_ev.namespace}/replicasets/{rsn}",
+            body=del_opts,
+            headers={"Content-Type": "application/json"},
+            ignore_not_found=True,
+            context=f"Delete owned ReplicaSet '{del_ev.namespace}/{rsn}'",
+        )
+
+    st_p, raw_p = mgr.api_request("GET", f"/api/v1/namespaces/{del_ev.namespace}/pods")
+    if st_p == 200 and raw_p:
+        for p_it in json.loads(raw_p.decode("utf-8")).get("items") or []:
+            pm = p_it.get("metadata") or {}
+            pn = str(pm.get("name") or "")
+            if pn and _pod_belongs_to_workflow(
+                p_it,
+                del_ev,
+                owned_job_names=owned_job_names,
+                owned_rs_names=owned_rs_names,
+            ):
+                _checked_api_request(
+                    mgr,
+                    "DELETE",
+                    f"/api/v1/namespaces/{del_ev.namespace}/pods/{pn}?gracePeriodSeconds=0",
+                    ignore_not_found=True,
+                    context=f"Delete owned Pod '{del_ev.namespace}/{pn}'",
+                )
+    if wait_gone:
+        wait_deadline = time.monotonic() + 5.0
+        while time.monotonic() < wait_deadline:
+            st_chk, _ = mgr.api_request("GET", del_path)
+            if st_chk == 404:
+                break
+            time.sleep(0.1)
+
+
 def _stamp_initial_workloads_for_bootstrap(
     initial_workloads: list[InitialWorkloadPodGroup],
     *,
@@ -857,11 +1070,11 @@ def _stamp_initial_workloads_for_bootstrap(
     pre-admitted t0 Workloads whose back-dated `Admitted` timestamp is older than `waitForPodsReady.timeout`.
     """
     ref_now = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    age_offsets = compute_t0_admission_age_offsets(
+        [float(getattr(w, "original_age_sec", 0.0) or 0.0) for w in initial_workloads]
+    )
     stamped_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    for idx_w, w in enumerate(initial_workloads):
-        age_offset = max(0.0, float(getattr(w, "original_age_sec", 0.0) or 0.0))
-        if age_offset == 0.0 and len(initial_workloads) > 1:
-            age_offset = float(len(initial_workloads) - idx_w)
+    for age_offset, w in zip(age_offsets, initial_workloads):
         wl_ts = datetime.fromtimestamp(ref_now.timestamp() - age_offset, tz=timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
@@ -1074,13 +1287,111 @@ def _build_single_pod_deployment_workload_status(
     }
 
 
+# Finite t0 Pods carry this annotation from bootstrap until the replay clock starts, and
+# `Stage/pod-complete` skips Pods that have it. Without the hold a t0 Pod's remaining lifetime starts
+# counting when the Pod becomes Running during bootstrap, which is several wall seconds before the
+# replay clock starts (queue activation, optional scraper attach), so the Pod finishes that much early.
+T0_COMPLETION_HOLD_ANNOTATION = "kueue-optimizer.gke.io/t0-completion-hold"
+
+
+def _hold_finite_t0_pod_completion(
+    pods: list[InitialPodSpec],
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
+    """Return `(manifests_to_apply, held_pod_keys)` with the completion hold set on every finite t0 Pod.
+
+    The manifests are copies, so the scenario bundle itself is left unchanged.
+    """
+    manifests: list[dict[str, Any]] = []
+    held: list[tuple[str, str]] = []
+    for p in pods:
+        if p.is_infinite:
+            manifests.append(p.manifest)
+            continue
+        doc = copy.deepcopy(p.manifest)
+        meta = doc.setdefault("metadata", {})
+        anns = meta.get("annotations")
+        if not isinstance(anns, dict):
+            anns = {}
+            meta["annotations"] = anns
+        anns[T0_COMPLETION_HOLD_ANNOTATION] = "true"
+        manifests.append(doc)
+        held.append((p.namespace, str(meta.get("name") or p.name)))
+    return manifests, held
+
+
+def release_t0_completion_hold(mgr: ChamberManager) -> int:
+    """Start the completion countdown of every held finite t0 Pod; returns how many existing Pods were released.
+
+    Removing the annotation updates the Pod, which makes KWOK match `Stage/pod-complete` and wait the
+    Pod's full remaining lifetime from this moment. Held keys are popped only after their PATCH succeeds
+    (2xx or 404) so retries after partial failure still release remaining pods.
+    """
+    held: list[tuple[str, str]] = list(getattr(mgr, "_t0_completion_held_pods", None) or [])
+    if not held:
+        return 0
+    body = json.dumps({"metadata": {"annotations": {T0_COMPLETION_HOLD_ANNOTATION: None}}}).encode("utf-8")
+    remaining = set(held)
+    released_count = 0
+
+    def _release(key: tuple[str, str]) -> tuple[tuple[str, str], int]:
+        st_code, _ = _checked_api_request(
+            mgr,
+            "PATCH",
+            f"/api/v1/namespaces/{key[0]}/pods/{key[1]}",
+            body=body,
+            headers={"Content-Type": "application/merge-patch+json"},
+            ignore_not_found=True,
+            context=f"Release t0 completion hold on Pod '{key[0]}/{key[1]}'",
+        )
+        return key, st_code
+
+    get_exec = getattr(mgr, "_get_executor", None)
+    try:
+        if callable(get_exec) and len(held) > 1:
+            pool = get_exec()
+            futs = [pool.submit(_release, k) for k in held]
+            first_exc: BaseException | None = None
+            for fut in futs:
+                try:
+                    k_done, st_code = fut.result()
+                    remaining.discard(k_done)
+                    if st_code != 404:
+                        released_count += 1
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+            if first_exc is not None:
+                raise first_exc
+        elif len(held) == 1:
+            k_done, st_code = _release(held[0])
+            remaining.discard(k_done)
+            if st_code != 404:
+                released_count += 1
+        else:
+            with ThreadPoolExecutor(max_workers=min(32, len(held))) as pool:
+                futs = [pool.submit(_release, k) for k in held]
+                first_exc = None
+                for fut in futs:
+                    try:
+                        k_done, st_code = fut.result()
+                        remaining.discard(k_done)
+                        if st_code != 404:
+                            released_count += 1
+                    except BaseException as exc:
+                        if first_exc is None:
+                            first_exc = exc
+                if first_exc is not None:
+                    raise first_exc
+    finally:
+        mgr._t0_completion_held_pods = [k for k in held if k in remaining]
+    return released_count
+
+
 def _bootstrap_initial_deployments(
     mgr: ChamberManager,
     initial_deployments: list[InitialDeploymentBootstrap],
 ) -> None:
     """Bootstrap t0 apps/v1 Deployments (full or partial readiness) before queue activation."""
-    from concurrent.futures import ThreadPoolExecutor
-
     if not initial_deployments:
         return
     total_admitted = sum(d.admitted_replicas for d in initial_deployments)
@@ -1284,6 +1595,8 @@ def apply_scenario_queues_and_wait(
         if len(initial_workloads) > 8:
             print(f"    ... and {len(initial_workloads) - 8} more initial Kueue workloads.", flush=True)
 
+    # Always reset held-pod tracking before applying t0 pods so reused chambers never carry stale keys.
+    mgr._t0_completion_held_pods = []
     all_bootstrap_pods: list[InitialPodSpec] = [
         p for w in (initial_workloads or []) for p in w.pods
     ] + list(initial_pods or [])
@@ -1304,7 +1617,10 @@ def apply_scenario_queues_and_wait(
             if len(initial_pods) > 8:
                 print(f"    ... and {len(initial_pods) - 8} more initial infra pods.", flush=True)
 
-        mgr.apply_manifests_parallel([p.manifest for p in all_bootstrap_pods], max_workers=16)
+        # Finite t0 Pods must not start their completion countdown before the replay clock does.
+        bootstrap_manifests, held_pod_keys = _hold_finite_t0_pod_completion(all_bootstrap_pods)
+        mgr._t0_completion_held_pods = held_pod_keys
+        mgr.apply_manifests_parallel(bootstrap_manifests, max_workers=16)
         mgr.wait_for_pods_running(
             [(p.namespace, str((p.manifest.get("metadata") or {}).get("name") or p.name)) for p in all_bootstrap_pods]
         )
@@ -1938,11 +2254,7 @@ def run_scenario_replay(
         received_signal = signum
         stop_reason = "interrupted"
 
-    old_sigint = signal.signal(signal.SIGINT, _sig_handler)
-    old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
-
     start_epoch = time.time()
-    _record_node_capacity_snapshot(start_epoch)
     t0_mono = time.monotonic()
     fast_poll_floor = 1.5 if (total_planned + len(initial_wl_keys)) > 200 else 0.5
     poll_interval_sec = min(status_interval_sec, fast_poll_floor)
@@ -2119,111 +2431,7 @@ def run_scenario_replay(
         return True
 
     def _delete_workflow_and_children(del_ev: ScheduledWorkflowDeletion, wait_gone: bool) -> None:
-        del_path = _delete_rest_path(
-            del_ev.manifest_api_version,
-            del_ev.manifest_kind,
-            del_ev.namespace,
-            del_ev.applied_name,
-        )
-        del_opts = json.dumps({"apiVersion": "meta/v1", "kind": "DeleteOptions", "propagationPolicy": "Foreground"}).encode("utf-8")
-
-        owned_job_names: set[str] = set()
-        owned_rs_names: set[str] = set()
-        if del_ev.manifest_kind == "JobSet":
-            st_j, raw_j = mgr.api_request("GET", f"/apis/batch/v1/namespaces/{del_ev.namespace}/jobs")
-            if st_j == 200 and raw_j:
-                try:
-                    for j_it in json.loads(raw_j.decode("utf-8")).get("items") or []:
-                        jm = j_it.get("metadata") or {}
-                        jn = str(jm.get("name") or "")
-                        if not jn:
-                            continue
-                        jlbls = jm.get("labels") or {}
-                        j_owners = jm.get("ownerReferences") or []
-                        if jlbls.get("jobset.sigs.k8s.io/jobset-name") == del_ev.applied_name or any(
-                            isinstance(ref, dict)
-                            and ref.get("kind") == "JobSet"
-                            and ref.get("name") == del_ev.applied_name
-                            for ref in j_owners
-                        ):
-                            owned_job_names.add(jn)
-                except Exception:
-                    pass
-        elif del_ev.manifest_kind == "Deployment":
-            st_rs, raw_rs = mgr.api_request("GET", f"/apis/apps/v1/namespaces/{del_ev.namespace}/replicasets")
-            if st_rs == 200 and raw_rs:
-                try:
-                    for rs_it in json.loads(raw_rs.decode("utf-8")).get("items") or []:
-                        rsm = rs_it.get("metadata") or {}
-                        rsn = str(rsm.get("name") or "")
-                        if not rsn:
-                            continue
-                        if any(
-                            isinstance(ref, dict)
-                            and ref.get("kind") == "Deployment"
-                            and ref.get("name") == del_ev.applied_name
-                            for ref in (rsm.get("ownerReferences") or [])
-                        ):
-                            owned_rs_names.add(rsn)
-                except Exception:
-                    pass
-
-        _checked_api_request(
-            mgr,
-            "DELETE",
-            del_path,
-            body=del_opts,
-            headers={"Content-Type": "application/json"},
-            ignore_not_found=True,
-            context=f"Delete {del_ev.manifest_kind} '{del_ev.namespace}/{del_ev.applied_name}'",
-        )
-        for jn in sorted(owned_job_names):
-            _checked_api_request(
-                mgr,
-                "DELETE",
-                f"/apis/batch/v1/namespaces/{del_ev.namespace}/jobs/{jn}",
-                body=del_opts,
-                headers={"Content-Type": "application/json"},
-                ignore_not_found=True,
-                context=f"Delete owned Job '{del_ev.namespace}/{jn}'",
-            )
-        for rsn in sorted(owned_rs_names):
-            _checked_api_request(
-                mgr,
-                "DELETE",
-                f"/apis/apps/v1/namespaces/{del_ev.namespace}/replicasets/{rsn}",
-                body=del_opts,
-                headers={"Content-Type": "application/json"},
-                ignore_not_found=True,
-                context=f"Delete owned ReplicaSet '{del_ev.namespace}/{rsn}'",
-            )
-
-        # Remove pods strictly owned by this workflow so KWOK pods release nodes immediately without touching sibling jobs.
-        st_p, raw_p = mgr.api_request("GET", f"/api/v1/namespaces/{del_ev.namespace}/pods")
-        if st_p == 200 and raw_p:
-            for p_it in json.loads(raw_p.decode("utf-8")).get("items") or []:
-                pm = p_it.get("metadata") or {}
-                pn = str(pm.get("name") or "")
-                if pn and _pod_belongs_to_workflow(
-                    p_it,
-                    del_ev,
-                    owned_job_names=owned_job_names,
-                    owned_rs_names=owned_rs_names,
-                ):
-                    _checked_api_request(
-                        mgr,
-                        "DELETE",
-                        f"/api/v1/namespaces/{del_ev.namespace}/pods/{pn}?gracePeriodSeconds=0",
-                        ignore_not_found=True,
-                        context=f"Delete owned Pod '{del_ev.namespace}/{pn}'",
-                    )
-        if wait_gone:
-            wait_deadline = time.monotonic() + 5.0
-            while time.monotonic() < wait_deadline:
-                st_chk, _ = mgr.api_request("GET", del_path)
-                if st_chk == 404:
-                    break
-                time.sleep(0.1)
+        delete_workflow_and_children(mgr, del_ev, wait_gone=wait_gone)
 
     def _execute_workflow_deletion(del_ev: ScheduledWorkflowDeletion, wall_elapsed: float) -> None:
         nonlocal cancelled_workflow_count, finite_batch_cancelled, total_planned
@@ -2511,7 +2719,21 @@ def run_scenario_replay(
         _print_status_line(snap, now_mono, note=note)
         return snap
 
+    old_sigint = signal.signal(signal.SIGINT, _sig_handler)
+    old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
     try:
+        # The replay clock starts here, and so does the remaining lifetime of every finite t0 Pod.
+        released_t0_pods = release_t0_completion_hold(mgr)
+        if released_t0_pods:
+            print(
+                f"==> Released the completion hold of {released_t0_pods} finite t0 Pod(s) at replay start.",
+                flush=True,
+            )
+        start_epoch = time.time()
+        _record_node_capacity_snapshot(start_epoch)
+        t0_mono = time.monotonic()
+        next_status_mono = t0_mono
+        next_poll_mono = t0_mono
         while not stop_requested:
             now_mono = time.monotonic()
             wall_elapsed = now_mono - t0_mono
@@ -2663,46 +2885,25 @@ def run_scenario_replay(
                 due_batch = []
 
             if due_batch:
-                # Preserve exact creationTime FIFO order across small batches: group by creation_epoch
-                # and space distinct creation_epoch tiers across whole RFC3339 seconds when small (<= 12).
-                due_batch.sort(key=lambda x: (round(x.target_wall_offset_sec, 6), x.creation_epoch, x.seq))
-                distinct_c_epochs: list[float] = []
-                for x in due_batch:
-                    c_sec = round(float(x.creation_epoch), 3)
-                    if not distinct_c_epochs or abs(c_sec - distinct_c_epochs[-1]) > 1e-3:
-                        distinct_c_epochs.append(c_sec)
-
-                can_space_fifo = (
-                    1 < len(distinct_c_epochs) <= 12
-                    and len(due_batch) <= 24
-                    and (max_run_seconds is None or max_run_seconds >= len(distinct_c_epochs) * 2.5)
+                # Create only the earliest creation_epoch tier now. Later tiers go back onto event_heap
+                # unchanged and wait behind fifo_gate_wall_sec, which is set from the moment this tier
+                # was actually created. Infra/delete events, --duration and SIGINT stay responsive, a
+                # slow status poll cannot put two tiers into the same second, and a workflow that
+                # becomes due meanwhile is sorted behind the waiting tiers instead of passing them.
+                batch_plan = plan_creation_batch(
+                    due_batch,
+                    max_run_seconds,
+                    elapsed_wall_sec=time.monotonic() - t0_mono,
                 )
-                if can_space_fifo:
-                    groups: list[list[ScheduledWorkflowItem]] = []
-                    for x in due_batch:
-                        if not groups or abs(float(x.creation_epoch) - float(groups[-1][0].creation_epoch)) > 1e-3:
-                            groups.append([x])
-                        else:
-                            groups[-1].append(x)
-                    # Create only the earliest creation_epoch tier now. Later tiers go back onto event_heap
-                    # unchanged and wait behind fifo_gate_wall_sec, which is set from the moment this tier
-                    # was actually created. Infra/delete events, --duration and SIGINT stay responsive, a
-                    # slow status poll cannot put two tiers into the same second, and a workflow that
-                    # becomes due meanwhile is sorted behind the waiting tiers instead of passing them.
-                    first_grp = groups[0]
-                    mgr.apply_manifests_parallel(
-                        [it_g.manifest for it_g in first_grp],
-                        max_workers=min(24, max(1, len(first_grp))),
-                    )
-                    for grp in groups[1:]:
-                        for it_g in grp:
-                            heapq.heappush(event_heap, it_g)
-                    fifo_gate_wall_sec = (time.monotonic() - t0_mono) + max(0.05, 1.02 - (time.time() % 1.0))
-                    due_batch = first_grp
-                elif len(distinct_c_epochs) > 1 and len(due_batch) <= 24:
-                    mgr.apply_manifests_parallel([item.manifest for item in due_batch], max_workers=1)
-                else:
-                    mgr.apply_manifests_parallel([item.manifest for item in due_batch], max_workers=24)
+                mgr.apply_manifests_parallel(
+                    [it_g.manifest for it_g in batch_plan.create_now],
+                    max_workers=batch_plan.max_workers,
+                )
+                for it_g in batch_plan.deferred:
+                    heapq.heappush(event_heap, it_g)
+                if batch_plan.wait_next_second:
+                    fifo_gate_wall_sec = (time.monotonic() - t0_mono) + seconds_until_next_creation_second()
+                due_batch = batch_plan.create_now
 
                 now_off = time.monotonic() - t0_mono
                 for item in due_batch:
@@ -2899,3 +3100,14 @@ def run_scenario_replay(
         stop_reason="interrupted" if stop_requested else stop_reason,
         signal_num=received_signal if stop_requested else None,
     )
+
+
+# Public aliases for shared replay primitives (kept alongside legacy `_`-prefixed names for tests).
+checked_api_request = _checked_api_request
+delete_rest_path = _delete_rest_path
+execute_scheduled_infra_event = _execute_scheduled_infra_event
+extract_cq_flavors_and_cohort = _extract_cq_flavors_and_cohort
+bootstrap_initial_deployments = _bootstrap_initial_deployments
+stamp_initial_workloads_for_bootstrap = _stamp_initial_workloads_for_bootstrap
+workload_name_matches_owner = _workload_name_matches_owner
+pod_belongs_to_workflow = _pod_belongs_to_workflow

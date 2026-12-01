@@ -15,7 +15,7 @@
 - **Title**: Multi-Resource Bottleneck Inversion (`cpu` & `memory` at `100%`, `google.com/tpu` at `25%`)
 - **Primary Verification Target**: Per-resource reporting across `cpu`, `memory`, `pods`, and `google.com/tpu` in Sections `5.1` and `5.4` when non-TPU host memory/CPU saturates the cluster
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st27` (`--namespace kueue-optimizer-chamber-st27`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16427` | Prometheus `19074` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16427` | Prometheus `19074` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st03-25pct-light-underloaded-cluster`](../st03-25pct-light-underloaded-cluster/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST27 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st27' (API port 16427, Prom port 19074):
@@ -67,9 +67,9 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: Both `st27` (`16/64` TPUs) and `st03` (`8/32` TPUs) use exact `25.0%` of cluster TPUs, but `st27` consumes `100%` of node `cpu` (`128/128`) and `memory` (`512Gi/512Gi`).
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st03-25pct-light-underloaded-cluster --namespace kueue-optimizer-chamber-st03 --port 16403`
-- **Cross-Examination Assertion**: `google.com/tpu` is `~24%–26%` in BOTH `st27` and `st03`, while `cpu` and `memory` jump from `~25%` (`st03`) to `~95%–100%` (`st27`), proving independent per-resource normalization.
+- **Cross-Examination Assertion**: `google.com/tpu` is `~24%–26%` in BOTH `st27` and `st03`, while `cpu` and `memory` jump from `~25%` (`st03`) to `~93%–100%` (`st27`), proving independent per-resource normalization.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cpu/mem ~100%, tpu ~25%` (`st27`) vs. `23%–26% (8/32 TPUs)` (`st03`)
+  - `Sec 5.1 Quota Util`: `cpu/mem ~93%–100%, tpu ~23%–26%` (`st27`) vs. `23%–26% (8/32 TPUs)` (`st03`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st27`) vs. `< 1.0s` (`st03`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st27`) vs. `0 evictions` (`st03`)
   - `Sec 5.4 Effective Sat`: `cpu/mem ~96%, tpu ~24%–25%` (`st27`) vs. `23%–25%` (`st03`)
@@ -85,7 +85,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `cpu/mem ~100%, tpu ~25%` |
+| **Section `5.1` Quota Utilization** | `cpu/mem ~93%–100%, tpu ~23%–26%` |
 | **Section `5.2` Queue Wait Time** | `< 1.0s` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `cpu/mem ~96%, tpu ~24%–25%` |

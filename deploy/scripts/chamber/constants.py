@@ -28,6 +28,15 @@ DEPLOY_DIR = SCRIPT_DIR.parent
 ROOT_DIR = DEPLOY_DIR.parent
 
 DEFAULT_CHAMBER_NAMESPACE = "kueue-optimizer-chamber-01"
+DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX = "kueue-optimizer-mk"
+DEFAULT_MULTIKUEUE_ADMISSION_CHECK_NAME = "multikueue-ac"
+DEFAULT_MULTIKUEUE_CONFIG_NAME = "multikueue-cfg"
+DEFAULT_MULTIKUEUE_WORKER_LOST_TIMEOUT_SEC = 900.0  # 15m default in Kueue
+DEFAULT_MULTIKUEUE_GC_INTERVAL_SEC = 60.0
+DEFAULT_MULTIKUEUE_MIN_WORKER_LOST_WALL_SEC = 1.0
+DEFAULT_MULTIKUEUE_MIN_GC_INTERVAL_WALL_SEC = 1.0
+DEFAULT_MULTIKUEUE_ORIGIN = "multikueue"
+DEFAULT_MULTIKUEUE_DISPATCHER_NAME = "kueue.x-k8s.io/multikueue-dispatcher-all-at-once"
 DEFAULT_INFRA_PODS_NAMESPACE = "infra-pods"
 DEFAULT_FLAVOR_NAME = "default-flavor"
 DEFAULT_TOPOLOGY_NAME = "default-topology"
@@ -49,6 +58,11 @@ DEFAULT_FAIR_SHARING_PREEMPTION_STRATEGIES: tuple[str, ...] = (
 CHAMBER_NAMESPACE_LABEL_KEY = "kueue-optimizer.gke.io/chamber"
 CHAMBER_NAMESPACE_LABEL_VALUE = "true"
 CHAMBER_PART_OF_LABEL_VALUE = "kueue-optimizer"
+MULTIKUEUE_PART_OF_LABEL_VALUE = "kueue-optimizer-multikueue"
+
+# Worker cluster names that would collide with the keys used for the management cluster in scenario
+# directories (`management/`) and in aggregated metrics snapshots (`manager`).
+RESERVED_WORKER_CLUSTER_NAMES: frozenset[str] = frozenset({"management", "manager"})
 
 DNS_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 DNS_SUBDOMAIN_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
@@ -100,7 +114,8 @@ DECIMAL_SI_FACTORS: dict[str, float] = {
 }
 
 CA_BUNDLE_PLACEHOLDER = "__KWOK_CA_BUNDLE__"
-METRICS_TOKEN_CSV = 'kwok-metrics-reader-token,kwok-metrics-reader,1001,"system:masters"\n'
+# Bound strictly to read-only nonResourceURLs /metrics via ClusterRole/kueue-metrics-reader in kueue-bootstrap.yaml.
+METRICS_TOKEN_CSV = 'kwok-metrics-reader-token,kwok-metrics-reader,1001,"kwok-metrics-readers"\n'
 PKI_SECRET_NAME = "kwok-pki"
 PKI_REQUIRED_KEYS: tuple[str, ...] = (
     "ca.crt",
@@ -140,6 +155,20 @@ REQUIRED_KWOK_CRDS: tuple[str, ...] = (
     "cohorts.kueue.x-k8s.io",
     "topologies.kueue.x-k8s.io",
     "workloadpriorityclasses.kueue.x-k8s.io",
+)
+
+MULTIKUEUE_CRDS: tuple[str, ...] = (
+    "admissionchecks.kueue.x-k8s.io",
+    "multikueueconfigs.kueue.x-k8s.io",
+    "multikueueclusters.kueue.x-k8s.io",
+)
+
+CHAMBER_INSTALLED_INTEGRATION_FRAMEWORKS: tuple[str, ...] = (
+    "batch/job",
+    "jobset.x-k8s.io/jobset",
+    "pod",
+    "deployment",
+    "statefulset",
 )
 
 RESERVED_POD_LABELS: frozenset[str] = frozenset(

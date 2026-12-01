@@ -15,7 +15,7 @@
 - **Title**: 128-Node, 1,060-Workload TAS Intra-CQ Preemption (`2x2x2-id` Evicting `64` `t0` TAS Jobs)
 - **Primary Verification Target**: Verifies TAS topology-aware preemption evicts `64` `t0` `p-low` TAS `PodGroup`s (`32` node-pairs = `512` TPUs) for `32` arriving `2`-node `p-high` TAS jobs and dynamically resubmits all `64` victims
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st56` (`--namespace kueue-optimizer-chamber-st56`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16456` | Prometheus `19103` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16456` | Prometheus `19103` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st47-scale-quota-preemption-128n-1080w`](../st47-scale-quota-preemption-128n-1080w/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST56 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st56' (API port 16456, Prom port 19103):
@@ -70,9 +70,9 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Cross-Examination Assertion**: Both evict `>= 64` `t0` `p-low` `PodGroup`s (`512` TPUs) at `t=3s` and dynamically resubmit all `64` victims.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), AVG ~68%–90%` (`st56`) vs. `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st47`)
-  - `Sec 5.2 Wait Time`: `p-high 2-node TAS burst waits < 5s` (`st56`) vs. `p-high < p-low wait` (`st47`)
+  - `Sec 5.2 Wait Time`: `p-high < p-low wait (the t=3s burst admits right after the preemption)` (`st56`) vs. `p-high < p-low wait` (`st47`)
   - `Sec 5.3 Evictions`: `>= 64 InClusterQueue TAS evictions` (`st56`) vs. `>= 64 InClusterQueue evictions` (`st47`)
-  - `Sec 5.4 Effective Sat`: `~60%–88% (1,060 completed)` (`st56`) vs. `~60%–90% (1,080 completed, 64 excluded)` (`st47`)
+  - `Sec 5.4 Effective Sat`: `~60%–88% (1,060 completed)` (`st56`) vs. `~60%–90% (1,080 completed)` (`st47`)
 
 ---
 
@@ -86,7 +86,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
 | **Section `5.1` Quota Utilization** | `Peak 100% (1,024/1,024 TPUs), AVG ~68%–90%` |
-| **Section `5.2` Queue Wait Time** | `p-high 2-node TAS burst waits < 5s` |
+| **Section `5.2` Queue Wait Time** | `p-high < p-low wait (the t=3s burst admits right after the preemption)` |
 | **Section `5.3` Evictions & Reclaims** | `>= 64 InClusterQueue TAS evictions` |
 | **Section `5.4` Effective Saturation** | `~60%–88% (1,060 completed)` |
 
@@ -94,7 +94,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - `Execution Summary`: `Initial Kueue Workloads: 128 PodGroup(s)`, `[+64 preempted-t0 resubmit]`.
 - `Section 5.3`: **`>= 64`** `InClusterQueue` TAS evictions.
-- `Section 5.4`: `Qualifying Workloads: 1060 (completed=1060)`, `Excluded: 64`.
+- `Section 5.4`: `Qualifying Workloads: 1060 (completed=1060)`, `Excluded: 0` (the `64` preempted `t0` workloads are resubmitted and complete). At the documented length, `1–4` of the workloads were reported as `Excluded` in some validation runs although every workload finished; this did not occur in the 15-minute runs.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

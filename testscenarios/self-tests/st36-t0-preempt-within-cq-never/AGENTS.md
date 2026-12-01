@@ -15,7 +15,7 @@
 - **Title**: Non-Preemptive Protection of `t0` `PodGroup` Incumbents (`withinClusterQueue: Never`)
 - **Primary Verification Target**: Baseline control twin of `st37`: high-priority arrivals wait for `t0` low-priority `PodGroup`s to finish without eviction
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st36` (`--namespace kueue-optimizer-chamber-st36`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16436` | Prometheus `19083` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16436` | Prometheus `19083` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st37-t0-preempt-within-cq-lower-priority-resubmit`](../st37-t0-preempt-within-cq-lower-priority-resubmit/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST36 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st36' (API port 16436, Prom port 19083):
@@ -69,10 +69,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st37-t0-preempt-within-cq-lower-priority-resubmit --no-skip-initial-offset --namespace kueue-optimizer-chamber-st37 --port 16437`
 - **Cross-Examination Assertion**: `Sec 5.3 Evictions` flips from `0` (`st36`) to `4` (`st37`, `[+4 preempted-t0 resubmit]`), and `p-high` wait drops from `~19s` (`st36`) to `< 2.5s` (`st37`).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~75%–82%` (`st36`) vs. `~82%–96%` (`st37`)
+  - `Sec 5.1 Quota Util`: `~75%–82%` (`st36`) vs. `~75%–81% (78.3% theoretical incl. the 4 aborted 11s runs)` (`st37`)
   - `Sec 5.2 Wait Time`: `p-high wait ~18s–20s` (`st36`) vs. `p-high wait < 2.5s` (`st37`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st36`) vs. `4 evictions (InClusterQueue, p-low)` (`st37`)
-  - `Sec 5.4 Effective Sat`: `~74%–82% (12 completed, Excluded: 0)` (`st36`) vs. `~70%–86% (12 completed after resubmit)` (`st37`)
+  - `Sec 5.4 Effective Sat`: `~74%–82% (12 completed, Excluded: 0)` (`st36`) vs. `~62%–68% (67.9% theoretical: 1,152 / 1,696 TPU-s; 12 completed after resubmit)` (`st37`)
 
 ---
 

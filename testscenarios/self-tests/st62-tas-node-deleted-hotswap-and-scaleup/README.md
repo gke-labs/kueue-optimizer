@@ -2,6 +2,23 @@
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup/infra.json`](./infra.json), [`testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `45s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `4 min`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.1` | `~75%–88%` | `AVG 70.0%` | `AVG 75.2%` |
+> | `Section 5.4` | `~67%–72% (70.1% over 30s: 656 / 936 TPU-s; 4 completed)` | `46.7%` | `67.9%` |
+>
+> Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st62 --port 16462`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Overview
 
 | Dimension | Summary |

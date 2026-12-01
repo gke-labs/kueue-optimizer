@@ -2,6 +2,22 @@
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-tests/st52-scale-tas-mixed-slices-160n-1120w/infra.json`](./infra.json), [`testscenarios/self-tests/st52-scale-tas-mixed-slices-160n-1120w/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st52-scale-tas-mixed-slices-160n-1120w/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `70s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `105s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~62%–90% (1,120 completed)` | `49.2%` | `69.2%` |
+>
+> Cause: with about `1,000` workloads the control plane needs several seconds per admission wave, and that time also varies with how busy the host cluster is.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st52-scale-tas-mixed-slices-160n-1120w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st52 --port 16452`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Overview
 
 | Dimension | Summary |

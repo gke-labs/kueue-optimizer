@@ -45,16 +45,16 @@ and replays the scenario inside a kueue-optimizer KWOK + JobSet + Kueue chamber:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
+import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
-import time
 
 from chamber_common import (
     AdmissionFairSharingConfig,
     ChamberManager,
-    DEFAULT_FAIR_SHARING_PREEMPTION_STRATEGIES,
+    ClusterStatusSnapshot,
     DEFAULT_FALLBACK_EXEC_SEC,
     DEFAULT_INFRA_PODS_NAMESPACE,
     DEFAULT_INTERRUPTED_DURATION_MULTIPLIER,
@@ -72,13 +72,9 @@ from chamber_common import (
     managed_chamber,
     normalize_queueing_strategy,
     parse_duration_seconds,
-    parse_fair_sharing_strategies,
-    parse_feature_gates_arg,
     parse_interrupted_duration_override,
     query_cluster_status,
-    reconcile_wait_for_pods_ready_feature_gates,
     resolve_admission_fair_sharing_config,
-    resolve_fair_sharing_arg,
     resolve_wait_for_pods_ready_config,
 )
 from runner.loader import (
@@ -92,12 +88,34 @@ from runner.loader import (
     ScheduledWorkflowItem,
     load_scenario_bundle,
 )
+from runner.controller_config import (
+    ChamberControllerConfig,
+    has_cli_controller_override,
+    resolve_chamber_controller_config,
+)
+from runner.multikueue_loader import is_multikueue_scenario_dir
+from runner.multikueue_replay import run_multikueue_testrunner
 from runner.outline import print_scenario_outline
 from runner.replay import (
     ReplayResult,
     apply_scenario_queues_and_wait,
     cleanup_scenario_workloads,
+    release_t0_completion_hold,
     run_scenario_replay,
+)
+from runner.scrape_interval import (
+    SHORT_RUN_MAX_PLANNED_SEC,
+    default_scrape_interval,
+    normalize_scrape_interval,
+    planned_replay_seconds,
+    scrape_interval_explicitly_set,
+)
+from runner.scraper_proc import (
+    ClusterScraper,
+    resolve_scraper_binary,
+    start_cluster_scraper,
+    stop_cluster_scrapers,
+    wait_for_scraper_t0_barrier as _wait_for_scraper_t0_barrier,
 )
 from runner.validation import (
     ALLOWED_INFRA_GVKS,
@@ -433,93 +451,136 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=env_str("CLUSTER_SCRAPER_BIN", str(ROOT_DIR / "scraper" / "cluster-scraper")),
         help="Path to compiled cluster-scraper binary used when --scrape-output-dir is set",
     )
+    parser.add_argument(
+        "--namespace-prefix",
+        default=None,
+        help="Chamber namespace prefix when running a multi-cluster MultiKueue scenario directory",
+    )
+    parser.add_argument(
+        "--base-port",
+        type=int,
+        default=None,
+        help="Base localhost API-server port when running a multi-cluster MultiKueue scenario directory",
+    )
+    parser.add_argument(
+        "--base-prometheus-port",
+        type=int,
+        default=None,
+        help="Base localhost Prometheus port when running a multi-cluster MultiKueue scenario directory (alias for --prometheus-port)",
+    )
+    parser.add_argument(
+        "--base-registry-port",
+        type=int,
+        default=None,
+        help="Base localhost in-memory registry port when running a multi-cluster MultiKueue scenario directory (alias for --registry-port)",
+    )
+    parser.add_argument(
+        "--worker-lost-timeout",
+        default=None,
+        help="Override Configuration.multiKueue.workerLostTimeout on MultiKueue manager (scaled by 1/--speedup)",
+    )
+    parser.add_argument(
+        "--multikueue-gc-interval",
+        default=None,
+        help="Override Configuration.multiKueue.gcInterval on MultiKueue manager (scaled by 1/--speedup)",
+    )
+    parser.add_argument(
+        "--metrics-json-out",
+        default=None,
+        help="Optional output path to save structured JSON metrics report when running a MultiKueue scenario",
+    )
     return parser
 
 
-def _wait_for_scraper_t0_barrier(
-    scrape_dir: Path,
-    proc: subprocess.Popen[str],
+@dataclass
+class _SingleChamberPlan:
+    """Validated inputs, loaded bundle, controller config, and ChamberManager for single-chamber mode."""
+
+    bundle: ScenarioBundle
+    controller_cfg: ChamberControllerConfig
+    mgr: ChamberManager
+    max_run_seconds: float | None
+    status_interval_sec: float
+    auto_scrape_planned_sec: float | None
+
+
+def _validate_mode_and_cleanup_flags(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    raw_argv: list[str],
     *,
-    expected_nodes: int,
-    expected_cqs: int,
-    timeout_sec: float = 45.0,
+    is_multikueue: bool,
 ) -> None:
-    """Wait until cluster-scraper completes its initial t0 List+ScrapeOnce sync before replay starts."""
-    infra_path = scrape_dir / "infra.json"
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(
-                f"cluster-scraper exited prematurely with code {proc.returncode}; inspect {scrape_dir / 'scraper.log'}"
-            )
-        if infra_path.is_file():
-            try:
-                text = infra_path.read_text(encoding="utf-8")
-            except OSError:
-                text = ""
-            node_hits = text.count('"kind":"Node"')
-            cq_hits = text.count('"kind":"ClusterQueue"')
-            # ScrapeOnce writes Nodes first and RuntimeClasses/ClusterQueues/Pods before flushing logs at t0.
-            if node_hits >= expected_nodes and cq_hits >= expected_cqs:
-                # Give watch goroutines 0.25s to open Watch streams after ScrapeOnce finishes.
-                time.sleep(0.25)
-                return
-        time.sleep(0.1)
-    raise RuntimeError(
-        f"Timed out after {timeout_sec:.0f}s waiting for cluster-scraper t0 barrier in {scrape_dir}"
+    """Reject contradictory cleanup flags and MultiKueue-only flags passed in single-chamber mode."""
+    if args.cleanup and args.cleanup_workloads:
+        parser.error("--cleanup and --cleanup-workloads cannot be combined.")
+    explicit_no_cleanup = any(tok in ("--no-cleanup", "--keep") for tok in raw_argv)
+    if args.cleanup_after and explicit_no_cleanup:
+        parser.error("--cleanup-after and --no-cleanup / --keep cannot be combined.")
+
+    if is_multikueue:
+        return
+
+    mk_address_flags = [
+        flag
+        for flag, val in (
+            ("--namespace-prefix", args.namespace_prefix),
+            ("--base-port", args.base_port),
+            ("--base-prometheus-port", args.base_prometheus_port),
+            ("--base-registry-port", args.base_registry_port),
+        )
+        if val is not None
+    ]
+    mk_other_flags = [
+        flag
+        for flag, val in (
+            ("--worker-lost-timeout", args.worker_lost_timeout),
+            ("--multikueue-gc-interval", args.multikueue_gc_interval),
+            ("--metrics-json-out", args.metrics_json_out),
+        )
+        if val is not None
+    ]
+    if args.cleanup and mk_address_flags:
+        parser.error(
+            f"{', '.join(mk_address_flags)} requires a MultiKueue scenario directory "
+            f"(resolved '{args.scenario_dir}' is not a MultiKueue scenario directory); "
+            "refusing to fall back to single-chamber --cleanup. Pass the MultiKueue scenario directory "
+            "explicitly, e.g. `testrunner.py --cleanup <multikueue-scenario-dir> --namespace-prefix ...`."
+        )
+    all_mk_flags = mk_address_flags + mk_other_flags
+    if all_mk_flags:
+        parser.error(
+            f"{', '.join(all_mk_flags)} can only be used with a MultiKueue scenario directory "
+            f"('{args.scenario_dir}' is a single-chamber scenario)."
+        )
+
+
+def _announce_auto_scrape(scrape_interval: str, planned_sec: float | None) -> None:
+    if planned_sec is None:
+        return
+    print(
+        f"==> Prometheus scrape interval: {scrape_interval} (auto-selected: the replay is planned to "
+        f"last {planned_sec:.0f}s, which is at most {SHORT_RUN_MAX_PLANNED_SEC:.0f}s; pass "
+        "--scrape-interval to override)",
+        flush=True,
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
-
-    if args.scenario_pos:
-        args.scenario_dir = Path(args.scenario_pos)
-
-    if args.speedup <= 0:
-        parser.error("--speedup / --time-compression must be > 0")
-
-    if args.cleanup_after:
-        args.no_cleanup = False
-    elif args.skip_chamber_deploy:
-        args.no_cleanup = True
-    elif not args.wait_for_completion:
-        args.no_cleanup = True
-
-    override_q_strategy = normalize_queueing_strategy(args.queueing_mode) if args.queueing_mode else None
-    override_wl_ns = args.workload_namespace.strip() if args.workload_namespace else None
-
-    try:
-        status_interval_sec = parse_duration_seconds(args.status_interval) or 3.0
-        min_pod_duration_sec = parse_duration_seconds(args.min_pod_duration) or 0.1
-        default_exec_sec = parse_duration_seconds(args.default_exec_seconds) or DEFAULT_FALLBACK_EXEC_SEC
-        infinite_pod_sec = parse_duration_seconds(args.infinite_pod_duration) or DEFAULT_INFINITE_POD_DURATION_SEC
-        initial_window_sec = parse_duration_seconds(args.initial_window) or 1.0
-        max_run_seconds = parse_duration_seconds(args.duration)
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    if args.cleanup:
-        if args.dry_run:
-            print(f"[dry-run] Would tear down chamber in host namespace '{args.namespace}'.")
-            return 0
-        mgr = ChamberManager(
-            chamber_namespace=args.namespace,
-            workload_namespace=override_wl_ns or "default",
-            apiserver_port=args.port,
-            prometheus_port=args.prometheus_port,
-            scrape_interval=args.scrape_interval,
-            registry_port=args.registry_port,
-            registry_memory_limit=args.registry_memory_limit,
-            kueue_image=args.kueue_image,
-            kueue_build_dir=args.kueue_build_dir,
-        )
-        mgr.cleanup_chamber()
-        return 0
-
+def _plan_single_chamber_run(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    raw_argv: list[str],
+    *,
+    override_q_strategy: str | None,
+    override_wl_ns: str | None,
+    status_interval_sec: float,
+    min_pod_duration_sec: float,
+    default_exec_sec: float,
+    infinite_pod_sec: float,
+    initial_window_sec: float,
+    max_run_seconds: float | None,
+) -> _SingleChamberPlan:
     infra_pods_ns = args.infra_pods_namespace.strip() or DEFAULT_INFRA_PODS_NAMESPACE
-
     try:
         bundle = load_scenario_bundle(
             scenario_dir=args.scenario_dir,
@@ -541,237 +602,165 @@ def main(argv: list[str] | None = None) -> int:
             interrupted_duration_override=args.interrupted_duration_override,
             missing_duration_policy=args.missing_duration_policy,
         )
+        sc_cfg = bundle.kueue_configuration
+        controller_cfg = resolve_chamber_controller_config(
+            args, sc_cfg, parser=parser, max_run_seconds=max_run_seconds
+        )
+        if (
+            args.skip_chamber_deploy
+            and not args.cleanup_workloads
+            and (has_cli_controller_override(args) or sc_cfg is not None)
+        ):
+            raise ValueError(
+                "Scenario Kueue Configuration statements and controller config CLI flags (--fair-sharing-strategies, "
+                "--admission-fair-sharing*, --wait-for-pods-ready*, --kueue-feature-gates) cannot be combined with "
+                "--skip-chamber-deploy because Kueue's controller configuration is only applied when deploying a chamber."
+            )
+
+        args.scrape_interval = normalize_scrape_interval(args.scrape_interval)
+        # A short replay is scraped more often so Section 5.1 gets enough Prometheus samples. The caller's
+        # explicit choice wins, and a reused chamber keeps the interval it was deployed with.
+        auto_scrape_planned_sec: float | None = None
+        if not args.skip_chamber_deploy and not scrape_interval_explicitly_set(raw_argv, os.environ):
+            planned_sec = planned_replay_seconds(bundle, args.speedup, max_run_seconds)
+            chosen_scrape_interval = default_scrape_interval(planned_sec, args.scrape_interval)
+            if chosen_scrape_interval != args.scrape_interval:
+                args.scrape_interval = chosen_scrape_interval
+                auto_scrape_planned_sec = planned_sec
+
+        mgr = ChamberManager(
+            chamber_namespace=args.namespace,
+            workload_namespace=bundle.primary_workload_namespace,
+            apiserver_port=args.port,
+            prometheus_port=args.prometheus_port,
+            scrape_interval=args.scrape_interval,
+            registry_port=args.registry_port,
+            registry_memory_limit=args.registry_memory_limit,
+            kueue_image=args.kueue_image,
+            kueue_build_dir=args.kueue_build_dir,
+            **controller_cfg.chamber_kwargs(),
+        )
     except ValueError as exc:
         parser.error(str(exc))
 
+    return _SingleChamberPlan(
+        bundle=bundle,
+        controller_cfg=controller_cfg,
+        mgr=mgr,
+        max_run_seconds=max_run_seconds,
+        status_interval_sec=status_interval_sec,
+        auto_scrape_planned_sec=auto_scrape_planned_sec,
+    )
+
+
+def _print_single_chamber_dry_run(args: argparse.Namespace, plan: _SingleChamberPlan) -> int:
+    bundle = plan.bundle
+    controller_cfg = plan.controller_cfg
     sc_cfg = bundle.kueue_configuration
-    enable_fair_sharing = resolve_fair_sharing_arg(
-        args.fair_sharing,
-        args.skip_chamber_deploy and not args.cleanup_workloads,
-        parser,
-        scenario_default=sc_cfg.fair_sharing_enabled if sc_cfg is not None else None,
+    plan.mgr.close()
+    outline_fs = None if args.skip_chamber_deploy else controller_cfg.enable_fair_sharing
+    print_scenario_outline(
+        bundle,
+        speedup=args.speedup,
+        enable_fair_sharing=outline_fs,
+        reused_chamber=args.skip_chamber_deploy,
+        wait_for_pods_ready=controller_cfg.wait_for_pods_ready,
+        fair_sharing_strategies=controller_cfg.fair_sharing_strategies,
+        admission_fair_sharing=controller_cfg.admission_fair_sharing,
+        config_from_scenario=sc_cfg is not None,
     )
-
-    try:
-        if args.fair_sharing_strategies is not None:
-            fair_sharing_strategies = parse_fair_sharing_strategies(args.fair_sharing_strategies)
-        elif sc_cfg is not None:
-            fair_sharing_strategies = sc_cfg.fair_sharing_strategies
-        else:
-            fair_sharing_strategies = DEFAULT_FAIR_SHARING_PREEMPTION_STRATEGIES
-
-        afs_cfg = resolve_admission_fair_sharing_config(
-            enabled=args.admission_fair_sharing,
-            raw_usage_half_life=args.afs_usage_half_life,
-            raw_usage_sampling_interval=args.afs_sampling_interval,
-            resource_weights=args.afs_resource_weights,
-            scenario_afs=sc_cfg.afs_raw if sc_cfg is not None else None,
-            speedup=args.speedup,
-            max_run_seconds=max_run_seconds,
-        )
-
-        sc_wfpr = sc_cfg.wfpr_raw if sc_cfg is not None else None
-        sc_wfpr_req = (sc_wfpr.get("requeuingStrategy") or {}) if isinstance(sc_wfpr, dict) else {}
-        eff_wfpr_enabled = (
-            args.wait_for_pods_ready
-            if args.wait_for_pods_ready is not None
-            else (True if sc_wfpr is not None else None)
-        )
-        wfpr_cfg = resolve_wait_for_pods_ready_config(
-            enabled=eff_wfpr_enabled,
-            raw_timeout=(
-                args.wait_for_pods_ready_timeout
-                if args.wait_for_pods_ready_timeout is not None
-                else (sc_wfpr.get("timeout") if sc_wfpr else None)
-            ),
-            raw_recovery_timeout=(
-                args.wait_for_pods_ready_recovery_timeout
-                if args.wait_for_pods_ready_recovery_timeout is not None
-                else (sc_wfpr.get("recoveryTimeout") if sc_wfpr else None)
-            ),
-            raw_unscheduled_timeout=(
-                args.wait_for_pods_ready_unscheduled_timeout
-                if args.wait_for_pods_ready_unscheduled_timeout is not None
-                else (sc_wfpr.get("unscheduledTimeout") if sc_wfpr else None)
-            ),
-            block_admission=(
-                args.wait_for_pods_ready_block_admission
-                if args.wait_for_pods_ready_block_admission is not None
-                else (sc_wfpr.get("blockAdmission") if sc_wfpr else None)
-            ),
-            requeuing_timestamp=(
-                args.wait_for_pods_ready_requeue_timestamp
-                if args.wait_for_pods_ready_requeue_timestamp is not None
-                else sc_wfpr_req.get("timestamp")
-            ),
-            backoff_limit_count=(
-                args.wait_for_pods_ready_backoff_limit
-                if args.wait_for_pods_ready_backoff_limit is not None
-                else sc_wfpr_req.get("backoffLimitCount")
-            ),
-            raw_backoff_base=(
-                args.wait_for_pods_ready_backoff_base
-                if args.wait_for_pods_ready_backoff_base is not None
-                else sc_wfpr_req.get("backoffBaseSeconds")
-            ),
-            raw_backoff_max=(
-                args.wait_for_pods_ready_backoff_max
-                if args.wait_for_pods_ready_backoff_max is not None
-                else sc_wfpr_req.get("backoffMaxSeconds")
-            ),
-            speedup=args.speedup,
-            max_run_seconds=max_run_seconds,
-            min_wall_timeout=args.wait_for_pods_ready_min_timeout,
-            cap_to_duration=args.wait_for_pods_ready_cap_to_duration,
-        )
-        cli_feature_gates = parse_feature_gates_arg(args.kueue_feature_gates)
-        merged_feature_gates: dict[str, bool] = {}
-        if sc_cfg is not None and sc_cfg.raw_feature_gates:
-            merged_feature_gates.update(sc_cfg.raw_feature_gates)
-        elif sc_cfg is not None and sc_cfg.feature_gates:
-            merged_feature_gates.update(sc_cfg.feature_gates)
-        merged_feature_gates.update(cli_feature_gates)
-        wfpr_cfg, merged_feature_gates = reconcile_wait_for_pods_ready_feature_gates(
-            wfpr_cfg,
-            merged_feature_gates,
-            cli_wfpr_override=args.wait_for_pods_ready,
-            cli_feature_gates=cli_feature_gates,
-        )
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    has_cli_controller_override = any(
-        x is not None
-        for x in (
-            args.fair_sharing_strategies,
-            args.admission_fair_sharing,
-            args.afs_usage_half_life,
-            args.afs_sampling_interval,
-            args.afs_resource_weights,
-            args.wait_for_pods_ready,
-            args.wait_for_pods_ready_timeout,
-            args.wait_for_pods_ready_recovery_timeout,
-            args.wait_for_pods_ready_unscheduled_timeout,
-            args.wait_for_pods_ready_block_admission,
-            args.wait_for_pods_ready_requeue_timestamp,
-            args.wait_for_pods_ready_backoff_limit,
-            args.wait_for_pods_ready_backoff_base,
-            args.wait_for_pods_ready_backoff_max,
-            args.kueue_feature_gates,
-        )
-    )
-    if args.skip_chamber_deploy and not args.cleanup_workloads and (has_cli_controller_override or sc_cfg is not None):
-        parser.error(
-            "Scenario Kueue Configuration statements and controller config CLI flags (--fair-sharing-strategies, "
-            "--admission-fair-sharing*, --wait-for-pods-ready*, --kueue-feature-gates) cannot be combined with "
-            "--skip-chamber-deploy because Kueue's controller configuration is only applied when deploying a chamber."
-        )
-
-    mgr = ChamberManager(
-        chamber_namespace=args.namespace,
-        workload_namespace=bundle.primary_workload_namespace,
-        apiserver_port=args.port,
-        prometheus_port=args.prometheus_port,
-        scrape_interval=args.scrape_interval,
-        registry_port=args.registry_port,
-        registry_memory_limit=args.registry_memory_limit,
-        kueue_image=args.kueue_image,
-        kueue_build_dir=args.kueue_build_dir,
-        enable_fair_sharing=enable_fair_sharing,
-        fair_sharing_strategies=fair_sharing_strategies,
-        admission_fair_sharing=afs_cfg,
-        wait_for_pods_ready=wfpr_cfg,
-        kueue_feature_gates=merged_feature_gates,
-        kueue_resources_config=sc_cfg.resources_block if sc_cfg is not None else None,
-        manage_jobs_without_queue_name=sc_cfg.manage_jobs_without_queue_name if sc_cfg is not None else None,
-    )
-
-    if args.cleanup_workloads:
-        if args.dry_run:
-            print(
-                f"[dry-run] Would delete workloads and queues in chamber '{args.namespace}' "
-                f"(namespaces: {', '.join(bundle.workload_namespaces)})."
-            )
-            return 0
-        try:
-            cleanup_scenario_workloads(mgr, bundle)
-        finally:
-            mgr.close()
-        return 0
-
-    if args.dry_run:
-        mgr.close()
-        outline_fs = None if args.skip_chamber_deploy else enable_fair_sharing
-        print_scenario_outline(
-            bundle,
-            speedup=args.speedup,
-            enable_fair_sharing=outline_fs,
-            reused_chamber=args.skip_chamber_deploy,
-            wait_for_pods_ready=wfpr_cfg,
-            fair_sharing_strategies=fair_sharing_strategies,
-            admission_fair_sharing=afs_cfg,
-            config_from_scenario=sc_cfg is not None,
-        )
-        limit = args.dry_run_limit
-        sample_nodes = bundle.nodes[:limit] if limit > 0 else bundle.nodes
-        sample_pods = bundle.initial_pods[:limit] if limit > 0 else bundle.initial_pods
-        sample_wfs = bundle.scheduled_workflows[:limit] if limit > 0 else bundle.scheduled_workflows
-        if sc_cfg is not None:
-            print("# === Kueue Controller Configuration (from scenario infra.json) ===")
-            print(docs_to_pretty_yaml([sc_cfg.raw_doc]), end="")
-            print("---")
-        print(f"# === KWOK Nodes (showing {len(sample_nodes)} of {len(bundle.nodes)}) ===")
-        print(docs_to_pretty_yaml(sample_nodes), end="")
-        print("---\n# === Namespaces, ResourceFlavors, Topologies, ClusterQueues, LocalQueues ===")
-        print(docs_to_pretty_yaml(bundle.prereq_and_queue_docs), end="")
-        if bundle.initial_deployments:
-            sample_ideps = bundle.initial_deployments[:limit] if limit > 0 else bundle.initial_deployments
-            print(
-                f"---\n# === Initial Pre-Admitted Deployments at t0 "
-                f"(showing {len(sample_ideps)} of {len(bundle.initial_deployments)}) ==="
-            )
-            print(docs_to_pretty_yaml([d.manifest for d in sample_ideps]), end="")
-        if bundle.initial_workloads:
-            sample_iwls = bundle.initial_workloads[:limit] if limit > 0 else bundle.initial_workloads
-            print(
-                f"---\n# === Initial Pre-Admitted Kueue PodGroup Workloads at t0 "
-                f"(showing {len(sample_iwls)} of {len(bundle.initial_workloads)}) ==="
-            )
-            print(
-                docs_to_pretty_yaml(
-                    [{**w.workload_manifest, "status": w.workload_status} for w in sample_iwls]
-                ),
-                end="",
-            )
-        if bundle.initial_pods:
-            print(
-                f"---\n# === Initial Non-Kueue Running Pods at t0 (showing {len(sample_pods)} of {len(bundle.initial_pods)}) ==="
-            )
-            print(docs_to_pretty_yaml([p.manifest for p in sample_pods]), end="")
+    _announce_auto_scrape(args.scrape_interval, plan.auto_scrape_planned_sec)
+    limit = args.dry_run_limit
+    sample_nodes = bundle.nodes[:limit] if limit > 0 else bundle.nodes
+    sample_pods = bundle.initial_pods[:limit] if limit > 0 else bundle.initial_pods
+    sample_wfs = bundle.scheduled_workflows[:limit] if limit > 0 else bundle.scheduled_workflows
+    if sc_cfg is not None:
+        print("# === Kueue Controller Configuration (from scenario infra.json) ===")
+        print(docs_to_pretty_yaml([sc_cfg.raw_doc]), end="")
+        print("---")
+    print(f"# === KWOK Nodes (showing {len(sample_nodes)} of {len(bundle.nodes)}) ===")
+    print(docs_to_pretty_yaml(sample_nodes), end="")
+    print("---\n# === Namespaces, ResourceFlavors, Topologies, ClusterQueues, LocalQueues ===")
+    print(docs_to_pretty_yaml(bundle.prereq_and_queue_docs), end="")
+    if bundle.initial_deployments:
+        sample_ideps = bundle.initial_deployments[:limit] if limit > 0 else bundle.initial_deployments
         print(
-            f"---\n# === Scheduled Workflows (showing {len(sample_wfs)} of {len(bundle.scheduled_workflows)}) ==="
+            f"---\n# === Initial Pre-Admitted Deployments at t0 "
+            f"(showing {len(sample_ideps)} of {len(bundle.initial_deployments)}) ==="
         )
-        print(docs_to_pretty_yaml([w.manifest for w in sample_wfs]), end="")
-        return 0
+        print(docs_to_pretty_yaml([d.manifest for d in sample_ideps]), end="")
+    if bundle.initial_workloads:
+        sample_iwls = bundle.initial_workloads[:limit] if limit > 0 else bundle.initial_workloads
+        print(
+            f"---\n# === Initial Pre-Admitted Kueue PodGroup Workloads at t0 "
+            f"(showing {len(sample_iwls)} of {len(bundle.initial_workloads)}) ==="
+        )
+        print(
+            docs_to_pretty_yaml(
+                [{**w.workload_manifest, "status": w.workload_status} for w in sample_iwls]
+            ),
+            end="",
+        )
+    if bundle.initial_pods:
+        print(
+            f"---\n# === Initial Non-Kueue Running Pods at t0 (showing {len(sample_pods)} of {len(bundle.initial_pods)}) ==="
+        )
+        print(docs_to_pretty_yaml([p.manifest for p in sample_pods]), end="")
+    print(
+        f"---\n# === Scheduled Workflows (showing {len(sample_wfs)} of {len(bundle.scheduled_workflows)}) ==="
+    )
+    print(docs_to_pretty_yaml([w.manifest for w in sample_wfs]), end="")
+    return 0
 
-    banner_fs = mgr.detect_live_fair_sharing_enabled() if args.skip_chamber_deploy else enable_fair_sharing
+
+def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPlan) -> int:
+    bundle = plan.bundle
+    controller_cfg = plan.controller_cfg
+    mgr = plan.mgr
+    sc_cfg = bundle.kueue_configuration
+
+    scraper_bin: Path | None = None
+    scrape_out_raw = str(args.scrape_output_dir or "").strip()
+    if scrape_out_raw:
+        scraper_bin = resolve_scraper_binary(args.scraper_bin)
+
+    banner_fs = mgr.detect_live_fair_sharing_enabled() if args.skip_chamber_deploy else controller_cfg.enable_fair_sharing
     print_scenario_outline(
         bundle,
         speedup=args.speedup,
         enable_fair_sharing=banner_fs,
         reused_chamber=args.skip_chamber_deploy,
-        wait_for_pods_ready=wfpr_cfg,
-        fair_sharing_strategies=fair_sharing_strategies,
-        admission_fair_sharing=afs_cfg,
+        wait_for_pods_ready=controller_cfg.wait_for_pods_ready,
+        fair_sharing_strategies=controller_cfg.fair_sharing_strategies,
+        admission_fair_sharing=controller_cfg.admission_fair_sharing,
         config_from_scenario=sc_cfg is not None,
     )
+    _announce_auto_scrape(args.scrape_interval, plan.auto_scrape_planned_sec)
+
+    has_dynamic_node_add = any(
+        ie.object_kind == "Node" and ie.event_type == "New" for ie in bundle.scheduled_infra_events
+    )
+    has_workloads = bool(
+        bundle.scheduled_workflows or bundle.initial_workloads or bundle.initial_deployments or bundle.initial_pods
+    )
+    # A 0-node trace with workloads and no post-t0 Node creation (for example replaying a MultiKueue
+    # management/ subdir directly in single-chamber mode) needs default KWOK nodes so pods can schedule.
+    use_default_nodes_fallback = (not bundle.nodes) and (not has_dynamic_node_add) and has_workloads
+    if use_default_nodes_fallback:
+        print(
+            "WARNING: infra.json defines 0 KWOK Nodes and no post-t0 Node creation events; "
+            "keeping default chamber KWOK Nodes so local workloads can schedule.",
+            file=sys.stderr,
+            flush=True,
+        )
+    deploy_initial_nodes = None if use_default_nodes_fallback else bundle.nodes
 
     should_cleanup_chamber = not args.no_cleanup
     with managed_chamber(
         mgr,
         skip_deploy=args.skip_chamber_deploy,
         should_cleanup=should_cleanup_chamber,
-        initial_nodes=bundle.nodes,
+        initial_nodes=deploy_initial_nodes,
     ):
         if args.skip_chamber_deploy and (args.kueue_build_dir or args.kueue_image):
             if args.kueue_build_dir:
@@ -797,77 +786,58 @@ def main(argv: list[str] | None = None) -> int:
         mgr.ensure_kueue_webhook_namespace_exclusions(excluded_namespaces=(bundle.infra_pods_namespace,))
         mgr.sync_kueue_configuration_to_kwok_apiserver()
 
-        for ns in bundle.workload_namespaces:
+        for idx, ns in enumerate(bundle.workload_namespaces):
             mgr.workload_namespace = ns
-            mgr.clear_workload_namespace(delete_sample_cq=True)
+            mgr.clear_workload_namespace(delete_sample_cq=(idx == 0))
         mgr.workload_namespace = bundle.primary_workload_namespace
 
         if bundle.nodes:
             print(f"==> Syncing {len(bundle.nodes)} KWOK Node(s) from infra.json...", flush=True)
             mgr.sync_kwok_nodes(bundle.nodes, remove_stale=True)
+        elif has_dynamic_node_add and args.skip_chamber_deploy:
+            print("==> Clearing stale KWOK Node(s) for 0-node scale-from-zero scenario...", flush=True)
+            mgr.sync_kwok_nodes([], remove_stale=True)
 
         print(
             f"==> Applying Namespaces, ResourceFlavors, initial t0 state, ClusterQueues ({', '.join(bundle.cluster_queue_names)}), "
             f"and LocalQueues from infra.json...",
             flush=True,
         )
-        apply_scenario_queues_and_wait(
-            mgr,
-            bundle.prereq_and_queue_docs,
-            initial_workloads=bundle.initial_workloads,
-            initial_deployments=bundle.initial_deployments,
-            initial_pods=bundle.initial_pods,
-        )
 
-        scraper_proc: subprocess.Popen[str] | None = None
-        scraper_log_fh = None
-        scrape_out_dir: Path | None = None
+        scrapers: list[ClusterScraper] = []
         replay_started = False
         try:
-            if args.scrape_output_dir.strip():
-                scrape_out_dir = Path(args.scrape_output_dir.strip()).resolve()
-                scrape_out_dir.mkdir(parents=True, exist_ok=True)
-                for stale_name in ("infra.json", "workflows.json", "execution-time.json", "scraper.log"):
-                    stale_file = scrape_out_dir / stale_name
-                    if stale_file.exists():
-                        stale_file.unlink()
-                scraper_bin = Path(args.scraper_bin).resolve()
-                if not scraper_bin.is_file():
-                    raise RuntimeError(
-                        f"cluster-scraper binary not found at {scraper_bin}; build it with 'make scraper-build'"
-                    )
-                scraper_cmd = [
-                    str(scraper_bin),
-                    "--kubeconfig",
-                    str(mgr.kubeconfig_path),
-                    "--output-dir",
-                    str(scrape_out_dir),
-                    "--interval",
-                    str(args.scrape_interval_sec),
-                    "--qps",
-                    "500",
-                    "--burst",
-                    "1000",
-                ]
-                if args.scrape_hash_names:
-                    scraper_cmd.append("--hash-names")
-                scraper_log_fh = (scrape_out_dir / "scraper.log").open("w", encoding="utf-8")
+            apply_scenario_queues_and_wait(
+                mgr,
+                bundle.prereq_and_queue_docs,
+                initial_workloads=bundle.initial_workloads,
+                initial_deployments=bundle.initial_deployments,
+                initial_pods=bundle.initial_pods,
+            )
+
+            if scrape_out_raw and scraper_bin is not None:
+                scrape_out_dir = Path(scrape_out_raw).resolve()
                 print(
                     f"==> Starting cluster-scraper at exact chamber t0 -> {scrape_out_dir} "
                     f"(hash_names={args.scrape_hash_names}, interval={args.scrape_interval_sec})...",
                     flush=True,
                 )
-                scraper_proc = subprocess.Popen(
-                    scraper_cmd,
-                    stdout=scraper_log_fh,
-                    stderr=subprocess.STDOUT,
-                    text=True,
+                scrapers.append(
+                    start_cluster_scraper(
+                        scraper_bin,
+                        mgr.kubeconfig_path,
+                        scrape_out_dir,
+                        interval_sec=args.scrape_interval_sec,
+                        hash_names=args.scrape_hash_names,
+                    )
                 )
+                t0_cq_count = sum(1 for d in bundle.prereq_and_queue_docs if d.get("kind") == "ClusterQueue")
                 _wait_for_scraper_t0_barrier(
                     scrape_out_dir,
-                    scraper_proc,
+                    scrapers[0].proc,
                     expected_nodes=len(bundle.nodes),
-                    expected_cqs=len(bundle.cluster_queue_names),
+                    expected_cqs=t0_cq_count,
+                    ready_file=getattr(scrapers[0], "ready_file", None),
                 )
 
             replay_started = True
@@ -875,39 +845,43 @@ def main(argv: list[str] | None = None) -> int:
                 mgr=mgr,
                 bundle=bundle,
                 speedup=args.speedup,
-                max_run_seconds=max_run_seconds,
-                status_interval_sec=status_interval_sec,
+                max_run_seconds=plan.max_run_seconds,
+                status_interval_sec=plan.status_interval_sec,
                 wait_for_completion=args.wait_for_completion,
             )
             start_epoch, end_epoch, submitted_count, total_pods = replay_result
         finally:
-            if scraper_proc is not None:
-                if replay_started:
-                    # Allow watch streams to deliver final Succeeded/Finished events before graceful SIGTERM flush.
-                    time.sleep(1.5)
-                if scraper_proc.poll() is None:
-                    scraper_proc.send_signal(signal.SIGTERM)
+            try:
+                if not replay_started:
                     try:
-                        scraper_proc.wait(timeout=15.0)
-                    except subprocess.TimeoutExpired:
-                        scraper_proc.kill()
-                        scraper_proc.wait(timeout=5.0)
-                print(f"==> Flushed and stopped cluster-scraper ({scrape_out_dir}).", flush=True)
-            if scraper_log_fh is not None:
-                scraper_log_fh.close()
+                        release_t0_completion_hold(mgr)
+                    except Exception as exc:
+                        print(
+                            f"WARNING: could not release t0 completion holds after pre-replay failure: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+            finally:
+                if scrapers:
+                    # Allow watch streams to deliver final Succeeded/Finished events before graceful SIGTERM flush.
+                    stop_cluster_scrapers(scrapers, settle_sec=1.5 if replay_started else 0.0)
+                    print(f"==> Flushed and stopped cluster-scraper ({scrapers[0].output_dir}).", flush=True)
 
-        final_snap = query_cluster_status(
-            mgr,
-            workload_namespaces=bundle.workload_namespaces,
-            include_kueue_workloads=True,
-        )
-        observed_pods = (
-            final_snap.pods_running
-            + final_snap.pods_pending
-            + final_snap.pods_succeeded
-            + final_snap.pods_failed
-        )
-        total_pods = max(total_pods, observed_pods)
+        if replay_result.interrupted:
+            final_snap = ClusterStatusSnapshot()
+        else:
+            final_snap = query_cluster_status(
+                mgr,
+                workload_namespaces=bundle.workload_namespaces,
+                include_kueue_workloads=True,
+            )
+            observed_pods = (
+                final_snap.pods_running
+                + final_snap.pods_pending
+                + final_snap.pods_succeeded
+                + final_snap.pods_failed
+            )
+            total_pods = max(total_pods, observed_pods)
 
         print("")
         print("================================================================================")
@@ -942,16 +916,17 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"  Workflows Submitted     : {submitted_count}/{planned_denom}{resub_note} ({total_pods} total pods)"
         )
-        print(
-            f"  Workloads Status        : admitted={final_snap.workloads_admitted}, "
-            f"pending={final_snap.workloads_pending}, finished={final_snap.workloads_finished}"
-        )
-        print(
-            f"  KWOK Pods Status        : running={final_snap.pods_running}, "
-            f"pending={final_snap.pods_pending}, succeeded={final_snap.pods_succeeded}, "
-            f"failed={final_snap.pods_failed}"
-        )
-        print(f"  ClusterQueues Status    : {' '.join(final_snap.cq_summary)}")
+        if not replay_result.interrupted:
+            print(
+                f"  Workloads Status        : admitted={final_snap.workloads_admitted}, "
+                f"pending={final_snap.workloads_pending}, finished={final_snap.workloads_finished}"
+            )
+            print(
+                f"  KWOK Pods Status        : running={final_snap.pods_running}, "
+                f"pending={final_snap.pods_pending}, succeeded={final_snap.pods_succeeded}, "
+                f"failed={final_snap.pods_failed}"
+            )
+            print(f"  ClusterQueues Status    : {' '.join(final_snap.cq_summary)}")
         if replay_result.stop_reason != "completed":
             sig_note = f" (signal {replay_result.signal_num})" if replay_result.signal_num is not None else ""
             print(f"  Stop Reason             : {replay_result.stop_reason}{sig_note}")
@@ -972,6 +947,11 @@ def main(argv: list[str] | None = None) -> int:
         return exit_code
 
     print(f"\nChamber '{args.namespace}' left running (--no-cleanup).")
+    print("  Note: background port-forwards stopped on exit; restart port-forwarding before running kubectl.")
+    print(
+        f"  make port-forward NAMESPACE={args.namespace} "
+        f"LOCAL_APISERVER_PORT={args.port} LOCAL_PROMETHEUS_PORT={mgr.prometheus_port}"
+    )
     print(f"  export KUBECONFIG={mgr.kubeconfig_path}")
     print(f"  kubectl -n {bundle.primary_workload_namespace} get clusterqueues,localqueues,jobsets,workloads,pods")
     print(
@@ -979,6 +959,100 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"To tear down the chamber  : python3 deploy/scripts/testrunner.py --cleanup --namespace {args.namespace}")
     return exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    if args.scenario_pos:
+        args.scenario_dir = Path(args.scenario_pos)
+
+    if args.speedup <= 0:
+        parser.error("--speedup / --time-compression must be > 0")
+
+    # A directory with management/ + worker subdirectories is replayed (or torn down) as a MultiKueue
+    # federation, unless explicit single-cluster trace files were passed.
+    explicit_trace_files = (args.infra_file, args.workflows_file, args.execution_time_file)
+    is_multikueue = all(f is None for f in explicit_trace_files) and is_multikueue_scenario_dir(args.scenario_dir)
+    _validate_mode_and_cleanup_flags(args, parser, raw_argv, is_multikueue=is_multikueue)
+
+    if args.cleanup_after:
+        args.no_cleanup = False
+    elif args.skip_chamber_deploy:
+        args.no_cleanup = True
+    elif not args.wait_for_completion:
+        args.no_cleanup = True
+
+    if is_multikueue:
+        return run_multikueue_testrunner(args, parser, raw_argv=raw_argv)
+
+    override_wl_ns = args.workload_namespace.strip() if args.workload_namespace else None
+    try:
+        override_q_strategy = normalize_queueing_strategy(args.queueing_mode) if args.queueing_mode else None
+        status_interval_sec = parse_duration_seconds(args.status_interval) or 3.0
+        min_pod_duration_sec = parse_duration_seconds(args.min_pod_duration) or 0.1
+        default_exec_sec = parse_duration_seconds(args.default_exec_seconds) or DEFAULT_FALLBACK_EXEC_SEC
+        infinite_pod_sec = parse_duration_seconds(args.infinite_pod_duration) or DEFAULT_INFINITE_POD_DURATION_SEC
+        initial_window_sec = parse_duration_seconds(args.initial_window) or 1.0
+        max_run_seconds = parse_duration_seconds(args.duration)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if args.cleanup:
+        if args.dry_run:
+            print(f"[dry-run] Would tear down chamber in host namespace '{args.namespace}'.")
+            return 0
+        try:
+            mgr = ChamberManager(
+                chamber_namespace=args.namespace,
+                workload_namespace=override_wl_ns or "default",
+                apiserver_port=args.port,
+                prometheus_port=args.prometheus_port,
+                scrape_interval=normalize_scrape_interval(args.scrape_interval),
+                registry_port=args.registry_port,
+                registry_memory_limit=args.registry_memory_limit,
+                kueue_image=args.kueue_image,
+                kueue_build_dir=args.kueue_build_dir,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        mgr.cleanup_chamber()
+        return 0
+
+    plan = _plan_single_chamber_run(
+        args,
+        parser,
+        raw_argv,
+        override_q_strategy=override_q_strategy,
+        override_wl_ns=override_wl_ns,
+        status_interval_sec=status_interval_sec,
+        min_pod_duration_sec=min_pod_duration_sec,
+        default_exec_sec=default_exec_sec,
+        infinite_pod_sec=infinite_pod_sec,
+        initial_window_sec=initial_window_sec,
+        max_run_seconds=max_run_seconds,
+    )
+
+    if args.cleanup_workloads:
+        if args.dry_run:
+            plan.mgr.close()
+            print(
+                f"[dry-run] Would delete workloads and queues in chamber '{args.namespace}' "
+                f"(namespaces: {', '.join(plan.bundle.workload_namespaces)})."
+            )
+            return 0
+        try:
+            cleanup_scenario_workloads(plan.mgr, plan.bundle)
+        finally:
+            plan.mgr.close()
+        return 0
+
+    if args.dry_run:
+        return _print_single_chamber_dry_run(args, plan)
+
+    return _execute_single_chamber_run(args, plan)
 
 
 if __name__ == "__main__":

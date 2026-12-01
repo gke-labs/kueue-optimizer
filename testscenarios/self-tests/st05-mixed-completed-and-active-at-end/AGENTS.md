@@ -15,7 +15,7 @@
 - **Title**: 50% Completed Workloads + 50% Active-at-End Workloads Decomposition
 - **Primary Verification Target**: Exact additive split `COMPLETED ONLY (~48%) + ACTIVE AT END (~50%) = EFFECTIVE SAT (~98%)` in Section 5.4
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st05` (`--namespace kueue-optimizer-chamber-st05`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16405` | Prometheus `19052` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16405` | Prometheus `19052` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st35-t0-infinite-workload-and-active-at-end`](../st35-t0-infinite-workload-and-active-at-end/AGENTS.md), [`st15-preemption-badput-collapse-stress`](../st15-preemption-badput-collapse-stress/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST05 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st05' (API port 16405, Prom port 19052):
@@ -76,7 +76,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --duration 40s --namespace kueue-optimizer-chamber-st35 --port 16435`
 - **Cross-Examination Assertion**: Both scenarios split `Sec 5.4` into `COMPLETED ONLY ~45%–48% + ACTIVE AT END ~48%–50% ≈ 95%–98%`, while `st35` additionally keeps `FULL-DUR SAT ≈ 95%` without `864000s` inflation.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100%` (`st05`) vs. `~92%–100%` (`st35`)
+  - `Sec 5.1 Quota Util`: `94%–100%` (`st05`) vs. `~92%–100%` (`st35`)
   - `Sec 5.2 Wait Time`: `< 1.5s` (`st05`) vs. `< 1.5s` (`st35`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st05`) vs. `0 evictions` (`st35`)
   - `Sec 5.4 Effective Sat`: `COMPLETED ~47% + ACTIVE ~49% = ~96%` (`st05`) vs. `COMPLETED ~45% + ACTIVE ~50% = ~95% (FULL-DUR ~95%)` (`st35`)
@@ -87,7 +87,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415`
 - **Cross-Examination Assertion**: `Sec 5.4(st05) ≈ 93%–100%` vs. `Sec 5.4(st15) ≈ 32%–40%` (`>50pp` delta), proving `Sec 5.4` cleanly separates healthy in-flight work at test end from aborted/preempted work.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100%` (`st05`) vs. `93%–99% (raw occupancy)` (`st15`)
+  - `Sec 5.1 Quota Util`: `94%–100%` (`st05`) vs. `93%–99% (raw occupancy)` (`st15`)
   - `Sec 5.2 Wait Time`: `< 1.5s` (`st05`) vs. `p-urgent wait < 1.5s` (`st15`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st05`) vs. `8 evictions` (`st15`)
   - `Sec 5.4 Effective Sat`: `COMPLETED ~47% + ACTIVE ~49% = ~96%` (`st05`) vs. `~32%–40% (~60pp badput gap)` (`st15`)
@@ -103,7 +103,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `95%–100%` |
+| **Section `5.1` Quota Utilization** | `94%–100%` |
 | **Section `5.2` Queue Wait Time** | `< 1.5s` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
 | **Section `5.4` Effective Saturation** | `COMPLETED ~47% + ACTIVE ~49% = ~96%` |

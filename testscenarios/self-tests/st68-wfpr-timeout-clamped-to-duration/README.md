@@ -2,6 +2,22 @@
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration/infra.json`](./infra.json), [`testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `20s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `40s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.1` | `~85%–100%` | `AVG 81.0%` | `AVG 100.0%` |
+>
+> Cause: `Section 5.1` repeats the last Prometheus sample between two scrapes; the documented command scrapes every `2s`, so the first one or two samples of the run (`2s`-`4s`, taken before Kueue has published the first admissions) are counted as empty, and a state that lasts less than `2s` may not be sampled at all.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --duration 48s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0 --speedup 0.5 --namespace kueue-optimizer-chamber-st68 --port 16468`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Overview
 
 | Dimension | Summary |

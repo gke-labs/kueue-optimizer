@@ -11,15 +11,23 @@ Every test scenario directory under `testscenarios/` (any directory containing `
 3. **Summary script changes:** You modify `deploy/scripts/generate_scenario_readme.py` or its implementation package `deploy/scripts/scenario_readme/` (in this case, always re-run with `--all` so all scenario `README.md` files stay consistent).
 4. **New scenarios or drift detected:** You add a new scenario directory, notice a missing `README.md`, or have any reason to suspect a scenario's `README.md` is out of sync with its JSON inputs.
 
-### How to Regenerate
+### How to Regenerate & Verify
 
-- **Single scenario directory** (when only one scenario's JSONs changed):
+- **Single cluster scenario directory** (must directly contain `infra.json` — for a MultiKueue scenario root whose `infra.json` files live under `management/` and `<worker>/`, `generate_scenario_readme.py` fails fast; pass a cluster subdirectory or use `--all --root`):
   ```bash
+  # Single-cluster scenario:
   python3 deploy/scripts/generate_scenario_readme.py testscenarios/<path/to/scenario>
+
+  # MultiKueue multi-cluster scenario (regenerates management/README.md + every <worker>/README.md):
+  python3 deploy/scripts/generate_scenario_readme.py --all --root testscenarios/<path/to/mk-scenario>
   ```
 - **All scenario directories across the repository** (when multiple scenarios, `deploy/scripts/generate_scenario_readme.py`, or `deploy/scripts/scenario_readme/` changed):
   ```bash
   python3 deploy/scripts/generate_scenario_readme.py --all
+  ```
+- **Drift verification (`--check`)**:
+  ```bash
+  python3 deploy/scripts/generate_scenario_readme.py --all --check   # or: make scenario-readmes-check / make check
   ```
 
 Always include the updated `README.md` file(s) alongside your scenario or script changes (and in the same commit when committing). Never hand-edit the auto-generated sections of a scenario `README.md` without updating the generator (`deploy/scripts/generate_scenario_readme.py` and `deploy/scripts/scenario_readme/`) and re-running it.
@@ -30,11 +38,24 @@ Always include the updated `README.md` file(s) alongside your scenario or script
 
 All 95 scenarios in `testscenarios/self-tests/` (`st01`–`st95`, covering baseline calibration, queueing & TAS, intra-CQ preemption, Cohort borrowing/reclaim, Fair Sharing, resource/admission edge cases, `t0` initial-workload bootstrap/preemption/Fair Sharing/Cohort reclaims, `>100`-node `>1,000`-workload scale + live `cluster-scraper` validation, mid-scenario node failures & TAS placement hot-swap, `waitForPodsReady` `--speedup`/`--duration` scaling, interrupted-workload `PartialExecution` multiplier/override replay, declarative Kueue controller `Configuration` statements covering `FairSharing` and `AdmissionFairSharing`, `Deployment` scraping and replaying across scale-up, scale-down, rolling upgrades, pauses, `t0` readiness status, and deletion/re-creation, and `--hash-names` anonymization and sensitive-data hashing across `JobSet`, `t0` mixed `infra-pods`, salted `Deployment` upgrades, and TAS `PodGroup` preemption) are deterministically generated via `make self-tests` from `testscenarios/self-tests/generate_self_test_suite.py` (with `st46`–`st60` in `testscenarios/self-tests/scale_scenarios.py`, `st61`–`st75` in `testscenarios/self-tests/failure_preemption_scenarios.py`, `st76`–`st80` in `testscenarios/self-tests/kueue_config_scenarios.py`, `st81`–`st90` in `testscenarios/self-tests/deployment_scenarios.py`, and `st91`–`st95` in `testscenarios/self-tests/hashing_scenarios.py`).
 
-1. **Always pair and cross-examine runs in separate isolated chambers**: Follow `testscenarios/self-tests/AGENTS.md` and each scenario's local `AGENTS.md` — execute each test side-by-side with its designated paired counterpart(s) in **separate isolated `kueue-optimizer` chambers** (`--namespace kueue-optimizer-chamber-stXX --port 164XX` per scenario, up to 7 parallel chambers; never reuse a single chamber across scenarios with `--skip-chamber-deploy`) and cross-check the expected directional and numerical shifts across Sections `5.1`–`5.4`.
+1. **Always pair and cross-examine runs in separate isolated chambers**: Follow `testscenarios/self-tests/AGENTS.md` and each scenario's local `AGENTS.md` — execute each test side-by-side with its designated paired counterpart(s) in **separate isolated `kueue-optimizer` chambers** (`--namespace kueue-optimizer-chamber-stXX --port 164XX` per scenario, keeping at most `8` total concurrent active chambers across single-cluster and MultiKueue runs; see [`README.md#prerequisites`](README.md#prerequisites) for per-chamber `6.89 vCPU / 10.12 GiB` sizing) and cross-check the expected directional and numerical shifts across Sections `5.1`–`5.4`.
 2. **Never allow drift**: Whenever `generate_self_test_suite.py`, any scenario definition, or any pairing rule is modified (or suspected of drift), run the full synchronization and check pipeline:
    ```bash
    make self-tests
    make self-tests-check
+   ```
+
+---
+
+## Keep the 30-Scenario MultiKueue Self-Test Suite (`testscenarios/self-test-multikueue/`) Synchronized & Cross-Examined
+
+All 30 multi-cluster scenarios in `testscenarios/self-test-multikueue/` (`mk01`–`mk30`, each pairing `1` management chamber with `2`–`4` worker chambers and covering greenfield dispatch, heterogeneous pools, `StrictFIFO` vs. `BestEffortFIFO`, consistent `t0` MultiKueue/`infra-pods`/TAS rack bootstrap, worker-level preemption and cohort reclamation, management-level preemption and seniority, 7-level TAS vs. No-TAS, Fair Sharing + `AdmissionFairSharing`, total worker cluster outages via `workerLostTimeout`, accelerated `waitForPodsReady`, and live 5-chamber `cluster-scraper` plain & `--hash-names` capture) are deterministically generated via `make self-tests-multikueue` from `testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py`, `mk_advanced_scenarios.py`, and `mk_helpers.py`.
+
+1. **Always isolate multi-chamber runs**: Follow `testscenarios/self-test-multikueue/AGENTS.md` — assign each run a disjoint `--namespace-prefix` and `--base-port` (stride `>= 1 + workers`, keeping at most `8` total concurrent `kueue-optimizer` chambers active across single-cluster and MultiKueue runs; see [`README.md#prerequisites`](README.md#prerequisites)).
+2. **Never allow drift**: Whenever the MultiKueue suite generators change or drift is suspected, regenerate and check:
+   ```bash
+   make self-tests-multikueue
+   make self-tests-multikueue-check
    ```
 
 ---
@@ -45,7 +66,7 @@ All 95 scenarios in `testscenarios/self-tests/` (`st01`–`st95`, covering basel
 
 - **Whole environment:** Always call the isolated evaluation namespace/environment a **`kueue-optimizer` chamber** (`kueue-optimizer-chamber-<id>`).
 - **Individual components only:** Use `KWOK` strictly when referring to specific KWOK components or CRDs inside a `kueue-optimizer` chamber — such as `kwok-kube-apiserver`, `kwok-etcd`, `kwok-controller`, `kwok-kube-scheduler`, `kwok-kube-controller-manager`, `kwok-registry`, KWOK `Stage` rules, or simulated KWOK `Node` objects.
-- **Strict per-run isolation:** Always execute scenarios and A/B arms in **separate isolated chambers** (`--namespace kueue-optimizer-chamber-<id> --port 164XX` per run; never reuse a single chamber across runs with `--skip-chamber-deploy` so Prometheus counters, histogram buckets, and TSDB series from one run never contaminate another run).
+- **Strict per-run isolation:** Always execute scenarios, self-tests, and A/B arms in **separate isolated chambers** (`--namespace kueue-optimizer-chamber-<id> --port 164XX` per run). Although `kueue_metrics_report.py` subtracts pre-run baselines for Counters and Histograms (see [`TESTRUNNER.md`](TESTRUNNER.md#block-b-kueue-optimizer-chamber-summary-report-header)), reusing a chamber via `--skip-chamber-deploy` does **not** isolate Kueue controller `Configuration`, Prometheus scrape intervals, or residual Gauge/TSDB series from prior runs — reserve `--skip-chamber-deploy` strictly for iterative debugging of the exact same queue/controller setup. Check for leftover chambers across all prefixes via `kubectl get ns -l kueue-optimizer.gke.io/chamber=true`.
 
 ---
 
@@ -90,25 +111,25 @@ Every isolated evaluation chamber (`--namespace kueue-optimizer-chamber-<id>`) r
 
 ## Keep Repository Documentation & Project Structure in Sync (`README.md`, `TESTRUNNER.md`, `scraper/`)
 
-**Mandatory rule:** Whenever you add, move, rename, or remove files, directories, packages, Make targets, CLI flags, chamber components, or test scenario suites, you MUST update the repository documentation — **especially `README.md` and its `Directory Structure` / project layout sections** — in the same change/commit so documentation never drifts from the codebase:
+**Mandatory rule:** Whenever you add, move, rename, or remove files, directories, packages, Make targets, CLI flags, chamber components, or test scenario suites, you MUST update the repository documentation — **especially `README.md` and its `Directory Structure` / project layout sections** — in the same change/commit so documentation never drifts from the codebase. Keep each topic in its **canonical doc home** and link across documents rather than duplicating CLI flag tables, host sizing numbers, or chamber-reuse rules across multiple files:
 
-1. **`README.md` (`Directory Structure`, `Architecture`, `Prerequisites`, `Quick Start`):**
-   - Always update the `Directory Structure` tree whenever top-level files, packages under `deploy/scripts/`, `scraper/` source/doc files, `testscenarios/` suites or generators, `skills/`, or `docs/` entries are added, moved, renamed, or deleted.
-   - Keep the chamber `Architecture` table, image versions, `Prerequisites` (including `scraper/.go-version`), and `Quick Start` / test commands aligned with `deploy/base/`, `Makefile`, and `deploy/scripts/`.
+1. **`README.md` (Canonical home for architecture, `Directory Structure`, host prerequisites/per-chamber sizing, and Quick Start):**
+   - Always update the `Directory Structure` tree whenever top-level files, packages under `deploy/scripts/`, `scraper/` source/doc/module files, `testscenarios/` suites or generators, `skills/`, or `docs/` entries are added, moved, renamed, or deleted.
+   - Keep the chamber `Architecture` table, image versions, `Prerequisites` (exact `deploy/base/*.yaml` resource requests `6,885m` / `6.89 vCPU`, `10,366Mi` / `10.12 GiB`, and `scraper/.go-version`), and `Quick Start` / test commands aligned with `deploy/base/`, `Makefile`, and `deploy/scripts/`.
    - Before committing, cross-check the `Directory Structure` tree in `README.md` against tracked files (`git ls-files`) to confirm nothing new is omitted and no removed paths remain listed.
-2. **`TESTRUNNER.md`:** Update CLI flags, replay mechanics, or output section descriptions (`1`–`4`, `5.1`–`5.4`) whenever `deploy/scripts/testrunner.py`, `deploy/scripts/runner/`, `deploy/scripts/kueue_metrics_report.py`, or `deploy/scripts/metrics/` change user-facing behavior.
-3. **`scraper/README.md` & `scraper/SCRAPER-SCHEMA.md`:** Update CLI flags, RBAC permissions, sanitization rules, and JSON Lines payload schemas whenever `scraper/` changes.
+2. **`TESTRUNNER.md` (Canonical home for `testrunner.py` CLI flags, controller-config precedence, `2s` auto-scrape rules, `--skip-chamber-deploy` reuse semantics, and metrics interpretation):** Update CLI flags, replay mechanics, or output section descriptions (`1`–`4`, `5.1`–`5.4`, and MultiKueue differences) whenever `deploy/scripts/testrunner.py`, `deploy/scripts/runner/`, `deploy/scripts/kueue_metrics_report.py`, `deploy/scripts/multikueue_demo.py`, `deploy/scripts/multikueue_metrics_report.py`, or `deploy/scripts/metrics/` change user-facing behavior.
+3. **`scraper/README.md` & `scraper/SCRAPER-SCHEMA.md` (Canonical home for `cluster-scraper` CLI flags, RBAC, sanitization, and NDJSON schemas):** Update whenever `scraper/` changes.
 
 ---
 
 ## Keep Repository Agent Skills (`skills/*/SKILL.md`) in Sync
 
-**Mandatory rule:** Whenever you make significant changes to chamber orchestration, scenario schemas, scenario generation/README tooling, or metrics evaluation, you MUST review and update both `skills/chamber-evaluation/SKILL.md` and `skills/generate-testscenario/SKILL.md` in the same change/commit so all repository skills stay 100% accurate and current:
+**Mandatory rule:** Whenever you make significant changes to chamber orchestration, MultiKueue federation, scenario schemas, scenario generation/README tooling, or metrics evaluation, you MUST review and update **all three** repository skills — `skills/chamber-evaluation/SKILL.md`, `skills/multikueue-chambers/SKILL.md`, and `skills/generate-testscenario/SKILL.md` — in the same change/commit (linking to `README.md` and `TESTRUNNER.md` for canonical sizing/flag tables rather than duplicating them):
 
-1. **Testrunner or Chamber Manager changes:** CLI flags, time-compression/duration logic, port-forwarding rules, prerequisite CR synthesis (`RuntimeClass`, `Topology`, `ResourceFlavor`, `Cohort`, `WorkloadPriorityClass`), or `infra-pods` handling in `deploy/scripts/testrunner.py`, `deploy/scripts/runner/`, `deploy/scripts/chamber_common.py`, or `deploy/scripts/chamber/`.
+1. **Testrunner, MultiKueue, or Chamber Manager changes:** CLI flags, time-compression/duration logic, port-forwarding rules, prerequisite CR synthesis (`RuntimeClass`, `Topology`, `ResourceFlavor`, `Cohort`, `WorkloadPriorityClass`), `infra-pods` handling, or MultiKueue federation orchestration in `deploy/scripts/testrunner.py`, `deploy/scripts/multikueue_demo.py`, `deploy/scripts/runner/`, `deploy/scripts/chamber_common.py`, or `deploy/scripts/chamber/`.
 2. **Chamber deployment or manifest changes:** Control-plane topology, component versions, KWOK stage rules, or bootstrap manifests in `deploy/base/`, `deploy/overlays/`, or `deploy/scripts/generate.sh`.
-3. **Metrics report changes:** Formulas, columns, sections (`5.1`–`5.4`), subtitles, or workload classification rules in `deploy/scripts/kueue_metrics_report.py` or `deploy/scripts/metrics/`.
-4. **Scenario schema, generator, or methodology changes:** `scraper/SCRAPER-SCHEMA.md`, `deploy/scripts/generate_scenario_readme.py`, `deploy/scripts/scenario_readme/`, scenario directory conventions, or per-scenario `AGENTS.md` requirements.
+3. **Metrics report changes:** Formulas, columns, single-chamber sections (`5.1`–`5.4`), MultiKueue fleet/management sections (`1`–`5`, including `3d` / `4b`), subtitles, or workload classification rules in `deploy/scripts/kueue_metrics_report.py`, `deploy/scripts/multikueue_metrics_report.py`, or `deploy/scripts/metrics/`.
+4. **Scenario schema, generator, or methodology changes:** `scraper/SCRAPER-SCHEMA.md`, `deploy/scripts/generate_scenario_readme.py`, `deploy/scripts/scenario_readme/`, scenario directory conventions, per-scenario `AGENTS.md` requirements, `testscenarios/self-tests/`, or `testscenarios/self-test-multikueue/`.
 
 ---
 

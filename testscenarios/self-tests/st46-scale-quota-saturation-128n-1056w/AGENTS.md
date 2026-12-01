@@ -8,6 +8,22 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `60s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `105s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~65%–92% (1,056 completed)` | `62.8%` | `73.6%` |
+>
+> Cause: with about `1,000` workloads the control plane needs several seconds per admission wave, and that time also varies with how busy the host cluster is.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st46-scale-quota-saturation-128n-1056w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st46 --port 16446`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st46-scale-quota-saturation-128n-1056w`
@@ -15,7 +31,7 @@
 - **Title**: 128-Node, 1,056-Workload Quota-Only Full Saturation with 128 In-Flight `t0` Jobs
 - **Primary Verification Target**: Validates chamber throughput, `t0` quota accounting (`512/1,024` TPUs), and live `cluster-scraper` parity at >100 nodes and >1,000 workloads without TAS
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st46` (`--namespace kueue-optimizer-chamber-st46`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16446` | Prometheus `19093` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16446` | Prometheus `19093` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st51-scale-tas-rack-packing-128n-1088w`](../st51-scale-tas-rack-packing-128n-1088w/AGENTS.md), [`st47-scale-quota-preemption-128n-1080w`](../st47-scale-quota-preemption-128n-1080w/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST46 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st46' (API port 16446, Prom port 19093):
@@ -90,7 +106,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st46`) vs. `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st47`)
   - `Sec 5.2 Wait Time`: `Staircase waves (AVG ~12s–26s)` (`st46`) vs. `p-high < p-low wait` (`st47`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st46`) vs. `>= 64 InClusterQueue evictions` (`st47`)
-  - `Sec 5.4 Effective Sat`: `~65%–92% (1,056 completed)` (`st46`) vs. `~60%–90% (1,080 completed, 64 excluded)` (`st47`)
+  - `Sec 5.4 Effective Sat`: `~65%–92% (1,056 completed)` (`st46`) vs. `~60%–90% (1,080 completed)` (`st47`)
 
 ---
 

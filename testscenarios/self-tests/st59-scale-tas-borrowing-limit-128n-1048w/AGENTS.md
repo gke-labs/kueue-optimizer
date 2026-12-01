@@ -15,7 +15,7 @@
 - **Title**: 128-Node, 1,048-Workload TAS `borrowingLimit: 256` & `lendingLimit: 256` (`150.0%` Ceiling)
 - **Primary Verification Target**: Verifies `cq-tas-capped` (`512` nominal + `256` `borrowingLimit`) never exceeds **`768` TPUs (`150.0%`)** across `128` TAS nodes even with `64` `t0` TAS jobs (`512` TPUs) + `984` queued TAS arrivals
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st59` (`--namespace kueue-optimizer-chamber-st59`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16459` | Prometheus `19106` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16459` | Prometheus `19106` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st57-scale-tas-cohort-borrow-reclaim-128n-1088w`](../st57-scale-tas-cohort-borrow-reclaim-128n-1088w/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST59 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st59' (API port 16459, Prom port 19106):
@@ -69,10 +69,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st57-scale-tas-cohort-borrow-reclaim-128n-1088w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st57 --port 16457`
 - **Cross-Examination Assertion**: `cq-tas-capped` `Sec 5.1 P90/P99` stays `<= 150.0%` (`768/512`) and `Sec 5.4 <= 75.0%` in `st59`, vs. `200.0%` peak in `st57`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-tas-capped P90/P99 = 150.0% (768/512 TPUs)` (`st59`) vs. `cq-tas-borrower P90/P99=200%, Cohort ~75%–95%` (`st57`)
+  - `Sec 5.1 Quota Util`: `cq-tas-capped P90/P99 = 150.0% (768/512 TPUs)` (`st59`) vs. `cq-tas-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st57`)
   - `Sec 5.2 Wait Time`: `Capped at 768 TPUs (32 nodes idle)` (`st59`) vs. `t=3s lender TAS burst waits < 5s` (`st57`)
-  - `Sec 5.3 Evictions`: `0 evictions` (`st59`) vs. `64 TAS Cohort reclaims (64 unique)` (`st57`)
-  - `Sec 5.4 Effective Sat`: `~50%–75% (<= 75% physical cap, 1,048 completed)` (`st59`) vs. `~62%–90% (1,088 completed)` (`st57`)
+  - `Sec 5.3 Evictions`: `0 evictions` (`st59`) vs. `>= 64 TAS Cohort reclaims (64 t0 PodGroups at t=3s)` (`st57`)
+  - `Sec 5.4 Effective Sat`: `~50%–75% (<= 75% physical cap, 1,048 completed)` (`st59`) vs. `~62%–92% (1,088 completed)` (`st57`)
 
 ---
 

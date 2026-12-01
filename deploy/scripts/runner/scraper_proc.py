@@ -1,0 +1,282 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Start, synchronize, and stop `cluster-scraper` subprocesses attached to chambers at replay t0."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import tempfile
+import time
+from typing import IO
+
+SCRAPER_OUTPUT_FILES: tuple[str, ...] = ("infra.json", "workflows.json", "execution-time.json", "scraper.log")
+HASH_SALT_ENV = "KUEUE_OPTIMIZER_HASH_SALT"
+READY_FILE_ENV = "KUEUE_OPTIMIZER_READY_FILE"
+
+
+@dataclass
+class ClusterScraper:
+    """One running `cluster-scraper` subprocess and the files it writes."""
+
+    output_dir: Path
+    proc: subprocess.Popen[str]
+    log_fh: IO[str]
+    ready_file: Path | None = None
+
+
+def resolve_scraper_binary(raw_path: str | Path) -> Path:
+    """Return the resolved `cluster-scraper` binary path, failing with build instructions when it is missing."""
+    scraper_bin = Path(raw_path).resolve()
+    if not scraper_bin.is_file():
+        raise RuntimeError(f"cluster-scraper binary not found at {scraper_bin}; build it with 'make scraper-build'")
+    return scraper_bin
+
+
+def shared_hash_salt_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a child environment in which several scrapers emit matching `--hash-names` digests.
+
+    An operator-provided `KUEUE_OPTIMIZER_HASH_SALT` is kept. Otherwise a random salt is generated for this
+    run only; it lives in the child process environment and is never written to disk or logs, so hashed
+    names cannot be recovered by a dictionary attack or correlated across runs.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    if not env.get(HASH_SALT_ENV):
+        env[HASH_SALT_ENV] = secrets.token_hex(32)
+    return env
+
+
+def start_cluster_scraper(
+    scraper_bin: Path,
+    kubeconfig_path: str | Path,
+    output_dir: Path,
+    *,
+    interval_sec: float | str,
+    hash_names: bool,
+    cluster_name: str = "",
+    env: Mapping[str, str] | None = None,
+) -> ClusterScraper:
+    """Clear stale trace files in `output_dir` and start one `cluster-scraper` writing into it."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for stale_name in SCRAPER_OUTPUT_FILES:
+        (output_dir / stale_name).unlink(missing_ok=True)
+    cmd = [
+        str(scraper_bin),
+        "--kubeconfig",
+        str(kubeconfig_path),
+        "--output-dir",
+        str(output_dir),
+        "--interval",
+        str(interval_sec),
+        "--qps",
+        "500",
+        "--burst",
+        "1000",
+    ]
+    if cluster_name:
+        cmd.extend(["--cluster-name", cluster_name])
+    if hash_names:
+        cmd.append("--hash-names")
+    ready_fd, ready_raw = tempfile.mkstemp(
+        prefix="kueue-optimizer-scraper-ready-",
+        suffix=".ready",
+        dir=tempfile.gettempdir(),
+    )
+    os.close(ready_fd)
+    ready_file = Path(ready_raw)
+    child_env = dict(os.environ if env is None else env)
+    child_env[READY_FILE_ENV] = str(ready_file)
+    log_fh = (output_dir / "scraper.log").open("w", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=child_env,
+        )
+    except BaseException:
+        log_fh.close()
+        ready_file.unlink(missing_ok=True)
+        raise
+    return ClusterScraper(output_dir=output_dir, proc=proc, log_fh=log_fh, ready_file=ready_file)
+
+
+def _is_ready_file_populated(ready_file: Path | None) -> bool:
+    if ready_file is None:
+        return False
+    try:
+        return ready_file.is_file() and ready_file.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def wait_for_scraper_t0_barrier(
+    scrape_dir: Path,
+    proc: subprocess.Popen[str],
+    *,
+    expected_nodes: int,
+    expected_cqs: int,
+    expected_multikueue_clusters: int = 0,
+    ready_file: Path | None = None,
+    timeout_sec: float = 45.0,
+) -> None:
+    """Wait until cluster-scraper completes its initial t0 List+ScrapeOnce sync before replay starts.
+
+    Prefers the explicit post-sync/post-watch ready marker file (`KUEUE_OPTIMIZER_READY_FILE`) when
+    provided and populated by `cluster-scraper`, falling back to incremental JSONL parsing of `infra.json`
+    (`eventType == "New"` or minimal omitted-eventType fixtures) for compatibility with older binaries.
+    """
+    infra_path = scrape_dir / "infra.json"
+    expected_by_kind = {
+        "Node": max(0, int(expected_nodes)),
+        "ClusterQueue": max(0, int(expected_cqs)),
+        "MultiKueueCluster": max(0, int(expected_multikueue_clusters)),
+    }
+    all_zero_expected = all(v == 0 for v in expected_by_kind.values())
+    counts: dict[str, int] = {k: 0 for k in expected_by_kind}
+    total_events = 0
+    file_offset = 0
+    last_growth_mono = time.monotonic()
+    # When `ready_file` is provided, give a modern `cluster-scraper` binary time to finish
+    # ScrapeOnce + watch-stream open and write the ready marker before falling back to JSONL.
+    jsonl_fallback_quiescence_sec = 1.0
+
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"cluster-scraper exited prematurely with code {proc.returncode}; inspect {scrape_dir / 'scraper.log'}"
+            )
+        if _is_ready_file_populated(ready_file):
+            return
+        if infra_path.is_file():
+            try:
+                cur_size = infra_path.stat().st_size
+                if cur_size < file_offset:
+                    file_offset = 0
+                    counts = {k: 0 for k in expected_by_kind}
+                    total_events = 0
+                if cur_size > file_offset:
+                    last_growth_mono = time.monotonic()
+                    with infra_path.open("rb") as fh:
+                        fh.seek(file_offset)
+                        raw_chunk = fh.read()
+                    consumed = 0
+                    for raw_line in raw_chunk.splitlines(keepends=True):
+                        line_txt = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line_txt:
+                            consumed += len(raw_line)
+                            continue
+                        try:
+                            ev = json.loads(line_txt)
+                        except json.JSONDecodeError:
+                            if raw_line.endswith((b"\n", b"\r")):
+                                # Malformed completed line; advance past it so we never stall forever.
+                                consumed += len(raw_line)
+                                continue
+                            # Incomplete trailing line still being flushed; retry on next poll.
+                            break
+                        consumed += len(raw_line)
+                        if not isinstance(ev, dict):
+                            continue
+                        ev_type = ev.get("eventType")
+                        if ev_type not in (None, "", "New"):
+                            continue
+                        total_events += 1
+                        payload = ev.get("payload")
+                        if isinstance(payload, dict):
+                            kind = str(payload.get("kind") or "")
+                            if kind in counts:
+                                counts[kind] += 1
+                    file_offset += consumed
+            except OSError:
+                pass
+
+            if (not all_zero_expected or total_events > 0) and all(
+                counts[k] >= expected for k, expected in expected_by_kind.items()
+            ):
+                if ready_file is None:
+                    # Direct JSONL fallback (e.g. unit tests without a ready marker file).
+                    time.sleep(0.25)
+                    return
+                if (time.monotonic() - last_growth_mono) >= jsonl_fallback_quiescence_sec:
+                    # Legacy binary that never populates `KUEUE_OPTIMIZER_READY_FILE`: infra.json
+                    # has satisfied all expected counts and stayed quiescent after ScrapeOnce.
+                    return
+        time.sleep(0.1)
+    raise RuntimeError(f"Timed out after {timeout_sec:.0f}s waiting for cluster-scraper t0 barrier in {scrape_dir}")
+
+
+def stop_cluster_scrapers(
+    scrapers: Iterable[ClusterScraper],
+    *,
+    settle_sec: float = 0.0,
+    grace_sec: float = 15.0,
+) -> None:
+    """Send SIGTERM to every scraper so it flushes its traces, escalating to SIGKILL after `grace_sec`.
+
+    `settle_sec` delays the signal so watch streams can deliver the final Succeeded/Finished events.
+    """
+    targets = list(scrapers)
+    if not targets:
+        return
+    if settle_sec > 0:
+        try:
+            time.sleep(settle_sec)
+        except KeyboardInterrupt:
+            pass
+
+    for scraper in targets:
+        try:
+            if scraper.proc.poll() is None:
+                scraper.proc.send_signal(signal.SIGTERM)
+        except (ProcessLookupError, OSError):
+            pass
+
+    deadline = time.monotonic() + max(0.0, grace_sec)
+    for scraper in targets:
+        try:
+            if scraper.proc.poll() is None:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    scraper.proc.wait(timeout=remaining)
+                except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError):
+                    try:
+                        if scraper.proc.poll() is None:
+                            scraper.proc.kill()
+                    except (ProcessLookupError, OSError):
+                        pass
+                    try:
+                        scraper.proc.wait(timeout=5.0)
+                    except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError):
+                        pass
+        finally:
+            try:
+                scraper.log_fh.close()
+            except OSError:
+                pass
+            ready_file = getattr(scraper, "ready_file", None)
+            if ready_file is not None:
+                try:
+                    ready_file.unlink(missing_ok=True)
+                except OSError:
+                    pass

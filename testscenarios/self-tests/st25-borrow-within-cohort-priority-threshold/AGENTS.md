@@ -8,6 +8,24 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `60s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `115s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.2` | `p-vip < 3.0s vs p-high ~16s` | `AVG p-vip 1.4s, p-high 19.3s` | `AVG p-vip 0.7s, p-high 17.7s` |
+>
+> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
+>
+> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --no-fair-sharing --speedup 0.5 --namespace kueue-optimizer-chamber-st25 --port 16425`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st25-borrow-within-cohort-priority-threshold`
@@ -15,7 +33,7 @@
 - **Title**: Classical Cohort Borrowing Preemption With `maxPriorityThreshold: 500` (`--no-fair-sharing`)
 - **Primary Verification Target**: Tests Classical Preemption (`--no-fair-sharing`) `InCohortReclaimWhileBorrowing` + `maxPriorityThreshold: 500` ceiling across peer ClusterQueues
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st25` (`--namespace kueue-optimizer-chamber-st25`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16425` | Prometheus `19072` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16425` | Prometheus `19072` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st18-cohort-reclaim-on-lender-arrival`](../st18-cohort-reclaim-on-lender-arrival/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +45,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST25 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st25' (API port 16425, Prom port 19072):
@@ -69,10 +87,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418`
 - **Cross-Examination Assertion**: `cq-main` reaches `P90/P99 = 200.00%` (`16/8` TPUs), `p-vip (900)` achieves `< 3.0s` wait (`4` jobs) while `p-high (800)` waits `~16s` (`2` jobs), and `p-mid (600)` suffers `0` evictions.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-main P90/P99 = 200%, Cohort ~85%–100%` (`st25`) vs. `Cohort 85%–100% throughout` (`st18`)
+  - `Sec 5.1 Quota Util`: `cq-main P90/P99 = 200%, Cohort ~78%–88%` (`st25`) vs. `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` (`st18`)
   - `Sec 5.2 Wait Time`: `p-vip < 3.0s vs p-high ~16s` (`st25`) vs. `cq-lender wait < 2.0s` (`st18`)
   - `Sec 5.3 Evictions`: `4 p-low evictions (2 Reclaim + 2 ReclaimWhileBorrowing), 0 p-mid` (`st25`) vs. `4 reclaims (4 unique)` (`st18`)
-  - `Sec 5.4 Effective Sat`: `~75%–92%` (`st25`) vs. `~72%–90%` (`st18`)
+  - `Sec 5.4 Effective Sat`: `~67%–75% (74.1% theoretical: 1,328 / 1,792 TPU-s)` (`st25`) vs. `~64%–71% (70.3% theoretical: 1,440 / 2,048 TPU-s)` (`st18`)
 
 ---
 
@@ -85,16 +103,17 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `cq-main P90/P99 = 200%, Cohort ~85%–100%` |
+| **Section `5.1` Quota Utilization** | `cq-main P90/P99 = 200%, Cohort ~78%–88%` |
 | **Section `5.2` Queue Wait Time** | `p-vip < 3.0s vs p-high ~16s` |
 | **Section `5.3` Evictions & Reclaims** | `4 p-low evictions (2 Reclaim + 2 ReclaimWhileBorrowing), 0 p-mid` |
-| **Section `5.4` Effective Saturation** | `~75%–92%` |
+| **Section `5.4` Effective Saturation** | `~67%–75% (74.1% theoretical: 1,328 / 1,792 TPU-s)` |
 
 ### Detailed Metric Checkpoints
 
 - `Section 5.1 (ClusterQueue: cq-main)`: Reaches **`P90 / P99 = 200.00%`** (`16/8` TPUs = `8` nominal + `8` borrowed via preemption).
 - `Section 5.2`: `p-vip (900)` wait `< 3.0s` across all 4 jobs, whereas `p-high (800)` waits `~15s–19s` behind threshold-protected `p-mid (600)`.
 - `Section 5.3 (Evictions)`: **`4`** evictions of `p-low` (`2` `InCohortReclamation` + `2` `InCohortReclaimWhileBorrowing`) and **`0`** evictions of `p-mid`.
+- `Section 5.4`: **`~67%–75%`**. The 4 evicted `p-low` jobs restart their full `28s` at `t=26s–28s`, so the makespan is `56s` and the ceiling is `1,328 / (32 × 56) = 74.1%`.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

@@ -8,6 +8,22 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `20s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `12 min`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~39%–42% (41.7% theoretical: 240 / 576 TPU-s; 3 completed)` | `34.1%` | `41.4%` |
+>
+> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st70-wfpr-block-admission-startup-gate --wait-for-pods-ready-timeout 25s --wait-for-pods-ready-block-admission --speedup 0.025 --namespace kueue-optimizer-chamber-st70 --port 16470`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st70-wfpr-block-admission-startup-gate`
@@ -15,7 +31,7 @@
 - **Title**: `waitForPodsReady.blockAdmission` Serializes Follower Admissions Behind `8s` Pod Startup Delay
 - **Primary Verification Target**: `--wait-for-pods-ready-block-admission` holding follower `JobSet` admissions for `~7s` until `js-slow-startup-head` (`pod-startup-delay-seconds: 8`) reaches `PodsReady=True` despite `75%` free cluster quota
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st70` (`--namespace kueue-optimizer-chamber-st70`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16470` | Prometheus `19117` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16470` | Prometheus `19117` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st66-wfpr-timeout-evicts-stuck-pods-native`](../st66-wfpr-timeout-evicts-stuck-pods-native/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST70 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st70' (API port 16470, Prom port 19117):
@@ -67,12 +83,12 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: `8s` pod startup delay `< 25s` timeout with `--wait-for-pods-ready-block-admission` (`st70`) vs. `60s` startup delay `> 8s` timeout (`st66`).
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st66-wfpr-timeout-evicts-stuck-pods-native --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 2s --namespace kueue-optimizer-chamber-st66 --port 16466`
-- **Cross-Examination Assertion**: `st70` records **`0` evictions** while holding followers for `~7s` (`Sec 5.2 P50 >= 5s` despite `75%` free quota), whereas `st66` records `1` eviction.
+- **Cross-Examination Assertion**: `st70` records **`0` evictions** while holding followers for `~7s` (`Sec 5.2 AVG >= 4.5s` despite `75%` free quota), whereas `st66` records `1` eviction.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `~55%–75% (24/32 TPUs peak)` (`st70`) vs. `~85%–98% (quota reserved during stuck + healthy)` (`st66`)
-  - `Sec 5.2 Wait Time`: `P50/P90 ~6.5s–8.5s (followers gated)` (`st70`) vs. `AVG ~5s–7s (healthy wait ~7.5s)` (`st66`)
+  - `Sec 5.1 Quota Util`: `~50%–55% (52.8% theoretical: 304 / 576 TPU-s; 24/32 TPUs peak)` (`st70`) vs. `~85%–98% (quota reserved during stuck + healthy)` (`st66`)
+  - `Sec 5.2 Wait Time`: `followers gated ~7s (AVG over all 3 jobs ~4.7s–6.5s)` (`st70`) vs. `AVG ~5s–7s (healthy wait ~7.5s)` (`st66`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st70`) vs. `1 eviction (PodsReadyTimeout/Deactivated)` (`st66`)
-  - `Sec 5.4 Effective Sat`: `~42%–58% (3 completed)` (`st70`) vs. `~48%–62% (only healthy 10s wave counts)` (`st66`)
+  - `Sec 5.4 Effective Sat`: `~39%–42% (41.7% theoretical: 240 / 576 TPU-s; 3 completed)` (`st70`) vs. `~48%–62% (only healthy 10s wave counts)` (`st66`)
 
 ---
 
@@ -85,14 +101,15 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `~55%–75% (24/32 TPUs peak)` |
-| **Section `5.2` Queue Wait Time** | `P50/P90 ~6.5s–8.5s (followers gated)` |
+| **Section `5.1` Quota Utilization** | `~50%–55% (52.8% theoretical: 304 / 576 TPU-s; 24/32 TPUs peak)` |
+| **Section `5.2` Queue Wait Time** | `followers gated ~7s (AVG over all 3 jobs ~4.7s–6.5s)` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
-| **Section `5.4` Effective Saturation** | `~42%–58% (3 completed)` |
+| **Section `5.4` Effective Saturation** | `~39%–42% (41.7% theoretical: 240 / 576 TPU-s; 3 completed)` |
 
 ### Detailed Metric Checkpoints
 
-- `Section 5.2 (Wait Time)`: Follower jobs wait **`~6.5s–8.5s`** (`P50/P90 >= 5s` despite `24/32` idle TPUs!).
+- `Section 5.2 (Wait Time)`: Follower jobs wait **`~7s`** despite `24/32` idle TPUs (`AVG` over all 3 jobs `≈ 4.7s–6.5s`; `P50/P90` are interpolated from histogram buckets and read `5s–9s`).
+- `Section 5.4`: **`~39%–42%`** in a long chamber (`3 × 8 × 10 = 240` TPU-s over the `18s` makespan = `41.7%` ceiling); about `34%` at the documented length.
 - `Section 5.3 (Total Evictions)`: Strictly **`0`** (`8s` startup delay `< 25s` timeout).
 - `Execution Summary`: All **`3/3` `JobSet`s** succeed.
 

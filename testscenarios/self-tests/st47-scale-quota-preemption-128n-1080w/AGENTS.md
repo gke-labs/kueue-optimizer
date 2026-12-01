@@ -15,7 +15,7 @@
 - **Title**: 128-Node, 1,080-Workload Quota-Only Intra-CQ Preemption & `t0` Resubmission
 - **Primary Verification Target**: Stress-tests `withinClusterQueue: LowerPriority` evicting `64` `t0` `p-low` `PodGroup`s (`512` TPUs) at `t=3s` and dynamically resubmitting all `64` parent `Job`s alongside `888` arrivals
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st47` (`--namespace kueue-optimizer-chamber-st47`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16447` | Prometheus `19094` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16447` | Prometheus `19094` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st46-scale-quota-saturation-128n-1056w`](../st46-scale-quota-saturation-128n-1056w/AGENTS.md), [`st56-scale-tas-preempt-within-cq-128n-1060w`](../st56-scale-tas-preempt-within-cq-128n-1060w/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST47 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st47' (API port 16447, Prom port 19094):
@@ -74,12 +74,12 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: `withinClusterQueue: LowerPriority` with `64` `t0` `p-low` victims (`st47`) vs. `withinClusterQueue: Never` (`st46`).
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st46-scale-quota-saturation-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st46 --port 16446`
-- **Cross-Examination Assertion**: `st47` records `>= 64` `InClusterQueue` evictions and excludes the `64` aborted `t0` `PodGroup` runs from `Sec 5.4`, whereas `st46` has `0` evictions and `0` excluded.
+- **Cross-Examination Assertion**: `st47` records `>= 64` `InClusterQueue` evictions and gives zero credit to the `64` aborted `t0` `PodGroup` runs while their resubmitted `Job`s complete (`Excluded: 0`), whereas `st46` has `0` evictions and `0` excluded.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st47`) vs. `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st46`)
   - `Sec 5.2 Wait Time`: `p-high < p-low wait` (`st47`) vs. `Staircase waves (AVG ~12s–26s)` (`st46`)
   - `Sec 5.3 Evictions`: `>= 64 InClusterQueue evictions` (`st47`) vs. `0 evictions` (`st46`)
-  - `Sec 5.4 Effective Sat`: `~60%–90% (1,080 completed, 64 excluded)` (`st47`) vs. `~65%–92% (1,056 completed)` (`st46`)
+  - `Sec 5.4 Effective Sat`: `~60%–90% (1,080 completed)` (`st47`) vs. `~65%–92% (1,056 completed)` (`st46`)
 
 ### Pair: `st47-scale-quota-preemption-128n-1080w` (`kueue-optimizer-chamber-st47`) ↔ [`st56-scale-tas-preempt-within-cq-128n-1060w`](../st56-scale-tas-preempt-within-cq-128n-1060w/AGENTS.md) (`kueue-optimizer-chamber-st56`) — Quota-Only vs. TAS 128-Node Intra-CQ Preemption Pair
 
@@ -88,9 +88,9 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Cross-Examination Assertion**: Both evict `>= 64` `t0` `p-low` `PodGroup`s (`512` TPUs) and dynamically resubmit all `64` parent `Job`s to full completion.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st47`) vs. `Peak 100% (1,024/1,024 TPUs), AVG ~68%–90%` (`st56`)
-  - `Sec 5.2 Wait Time`: `p-high < p-low wait` (`st47`) vs. `p-high 2-node TAS burst waits < 5s` (`st56`)
+  - `Sec 5.2 Wait Time`: `p-high < p-low wait` (`st47`) vs. `p-high < p-low wait (the t=3s burst admits right after the preemption)` (`st56`)
   - `Sec 5.3 Evictions`: `>= 64 InClusterQueue evictions` (`st47`) vs. `>= 64 InClusterQueue TAS evictions` (`st56`)
-  - `Sec 5.4 Effective Sat`: `~60%–90% (1,080 completed, 64 excluded)` (`st47`) vs. `~60%–88% (1,060 completed)` (`st56`)
+  - `Sec 5.4 Effective Sat`: `~60%–90% (1,080 completed)` (`st47`) vs. `~60%–88% (1,060 completed)` (`st56`)
 
 ---
 
@@ -106,13 +106,13 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 | **Section `5.1` Quota Utilization** | `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` |
 | **Section `5.2` Queue Wait Time** | `p-high < p-low wait` |
 | **Section `5.3` Evictions & Reclaims** | `>= 64 InClusterQueue evictions` |
-| **Section `5.4` Effective Saturation** | `~60%–90% (1,080 completed, 64 excluded)` |
+| **Section `5.4` Effective Saturation** | `~60%–90% (1,080 completed)` |
 
 ### Detailed Metric Checkpoints
 
 - `Execution Summary`: `Initial Kueue Workloads: 192 PodGroup(s)`, `[+64 preempted-t0 resubmit]`.
 - `Section 5.3`: **`>= 64`** evictions (`InClusterQueue` on `p-low`).
-- `Section 5.4`: `Qualifying Workloads: 1080 (completed=1080)`, `Excluded (Preempted/Unadmitted): 64` (aborted `t0` `PodGroup` runs excluded as badput).
+- `Section 5.4`: `Qualifying Workloads: 1080 (completed=1080)`, `Excluded: 0`. The `64` aborted `t0` `PodGroup` runs earn no credit, but their resubmitted `Job`s complete, so no workload stays excluded. At the documented length, `1–4` of the workloads were reported as `Excluded` in some validation runs although every workload finished; this did not occur in the 15-minute runs.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 

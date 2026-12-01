@@ -59,6 +59,10 @@ spec:
         - --force-conflicts
         - -f
         - /etc/kwok-manifests/crds/kwok-crds.yaml
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
         volumeMounts:
         - name: pki
           mountPath: /etc/kubernetes/pki
@@ -79,6 +83,10 @@ spec:
         - --timeout=120s
         - -f
         - /etc/kwok-manifests/crds/kwok-crds.yaml
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
         volumeMounts:
         - name: pki
           mountPath: /etc/kubernetes/pki
@@ -99,6 +107,10 @@ spec:
         - --force-conflicts
         - -f
         - /etc/kwok-manifests/bootstrap/
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
         volumeMounts:
         - name: pki
           mountPath: /etc/kubernetes/pki

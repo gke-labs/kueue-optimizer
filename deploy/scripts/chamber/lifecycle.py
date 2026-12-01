@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import atexit
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -31,6 +31,8 @@ import threading
 import time
 from typing import Any
 import urllib.request
+
+import yaml
 
 from chamber.constants import (
     CHAMBER_DEPLOYMENTS,
@@ -47,6 +49,7 @@ from chamber.constants import (
 from chamber.k8s_client import ChamberK8sClientMixin
 from chamber.manifests import (
     AdmissionFairSharingConfig,
+    MultiKueueConfigSettings,
     WaitForPodsReadyConfig,
     match_yaml_section_field,
     parse_fair_sharing_strategies,
@@ -55,21 +58,24 @@ from chamber.manifests import (
     patch_kueue_extra_configuration_fields,
     patch_kueue_fair_sharing_config,
     patch_kueue_feature_gates_config,
+    patch_kueue_integrations_frameworks_config,
+    patch_kueue_multikueue_config,
     patch_kueue_wait_for_pods_ready_config,
     patch_kustomize_kueue_image,
     patch_registry_manifest,
     reconcile_wait_for_pods_ready_feature_gates,
+    render_kueue_controller_config,
     replace_yaml_section_field,
-    sanitize_kueue_feature_gates,
 )
 from chamber.parsers import (
     compute_prometheus_port,
     compute_registry_port,
     normalize_scrape_interval,
+    parse_duration_seconds,
     resolve_kubeconfig_path,
 )
-from chamber.pki import ensure_pki_dir, inject_ca_bundle_into_manifests
-from chamber.registry import ChamberRegistryMixin
+from chamber.pki import _write_file_mode, ensure_pki_dir, inject_ca_bundle_into_manifests
+from chamber.registry import ChamberRegistryMixin, _wait_localhost_port_free
 from chamber.yaml_utils import docs_to_pretty_yaml
 
 
@@ -82,8 +88,10 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
     _patch_kueue_fair_sharing_config = staticmethod(patch_kueue_fair_sharing_config)
     _patch_kueue_admission_fair_sharing_config = staticmethod(patch_kueue_admission_fair_sharing_config)
     _patch_kueue_wait_for_pods_ready_config = staticmethod(patch_kueue_wait_for_pods_ready_config)
+    _patch_kueue_multikueue_config = staticmethod(patch_kueue_multikueue_config)
     _patch_kueue_feature_gates_config = staticmethod(patch_kueue_feature_gates_config)
     _patch_kueue_extra_configuration_fields = staticmethod(patch_kueue_extra_configuration_fields)
+    _patch_kueue_integrations_frameworks_config = staticmethod(patch_kueue_integrations_frameworks_config)
     _patch_kustomize_kueue_image = staticmethod(patch_kustomize_kueue_image)
 
     def __init__(
@@ -102,9 +110,11 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         fair_sharing_strategies: tuple[str, ...] | list[str] | str | None = None,
         admission_fair_sharing: AdmissionFairSharingConfig | None = None,
         wait_for_pods_ready: WaitForPodsReadyConfig | None = None,
+        multi_kueue_config: MultiKueueConfigSettings | None = None,
         kueue_feature_gates: dict[str, bool] | str | None = None,
         kueue_resources_config: dict[str, Any] | None = None,
         manage_jobs_without_queue_name: bool | None = None,
+        kueue_integrations_frameworks: list[str] | tuple[str, ...] | str | None = None,
     ) -> None:
         self.chamber_namespace = validate_dns_label(chamber_namespace, "chamber namespace")
         self.workload_namespace = validate_dns_label(workload_namespace, "workload namespace")
@@ -116,22 +126,38 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         self.kueue_image = (kueue_image or "").strip() or None
         self.kueue_build_dir = Path(kueue_build_dir).resolve() if kueue_build_dir else None
         self._resolved_kueue_image: str | None = None
+        self._skip_kueue_build: bool = False
+        self._registry_port_resolved: bool = False
         self.enable_fair_sharing = bool(enable_fair_sharing)
         self.fair_sharing_strategies = parse_fair_sharing_strategies(fair_sharing_strategies)
         self.admission_fair_sharing = admission_fair_sharing
         self.wait_for_pods_ready = wait_for_pods_ready
+        self.multi_kueue_config = multi_kueue_config
         self.kueue_feature_gates = parse_feature_gates_arg(kueue_feature_gates)
         self.kueue_resources_config = dict(kueue_resources_config) if kueue_resources_config else None
         self.manage_jobs_without_queue_name = manage_jobs_without_queue_name
+        if isinstance(kueue_integrations_frameworks, str):
+            raw_fws = [kueue_integrations_frameworks]
+        elif kueue_integrations_frameworks:
+            raw_fws = list(kueue_integrations_frameworks)
+        else:
+            raw_fws = []
+        clean_fws = tuple(str(fw).strip() for fw in raw_fws if str(fw).strip())
+        self.kueue_integrations_frameworks = clean_fws or None
         self._rendered_controller_manager_config_yaml: str | None = None
+        self._effective_wfpr_config: WaitForPodsReadyConfig | None = None
+        self._effective_feature_gates: dict[str, bool] = {}
         self.scrape_interval = normalize_scrape_interval(scrape_interval)
         self.kubeconfig_path = resolve_kubeconfig_path(self.chamber_namespace, kubeconfig_out)
         self._created_namespace_in_this_run: bool = False
 
         self._apiserver_pf_proc: subprocess.Popen[bytes] | None = None
         self._prom_pf_proc: subprocess.Popen[bytes] | None = None
+        self._prom_pf_port: int | None = None
         self._registry_pf_proc: subprocess.Popen[bytes] | None = None
+        self._registry_pf_port: int | None = None
         self._pf_lock = threading.Lock()
+        self._init_lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
         self._tmp_deploy_dir: Path | None = None
         self._tmp_pki_dir: Path | None = None
@@ -204,7 +230,18 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         cfg_yaml = self.read_live_kueue_config_yaml()
         if not cfg_yaml:
             return None
-        return bool(re.search(r"^fairSharing\s*:", cfg_yaml, flags=re.MULTILINE))
+        try:
+            cfg = yaml.safe_load(cfg_yaml)
+        except Exception:
+            return None
+        if not isinstance(cfg, dict):
+            return None
+        fs = cfg.get("fairSharing")
+        if fs is None:
+            return False
+        if isinstance(fs, dict):
+            return fs.get("enable") is not False
+        return False
 
     def sync_kueue_configuration_to_kwok_apiserver(self) -> None:
         """Mirror active ConfigMap/kueue-manager-config into `kueue-system` inside the chamber KWOK apiserver.
@@ -218,44 +255,77 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         ns_doc = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "kueue-system"}}
         st_ns, _ = self.api_request("GET", "/api/v1/namespaces/kueue-system")
         if st_ns == 404:
-            self.api_request(
+            st_post_ns, raw_post_ns = self.api_request(
                 "POST",
                 "/api/v1/namespaces",
                 body=json.dumps(ns_doc).encode("utf-8"),
                 content_type="application/json",
             )
+            if not (200 <= st_post_ns < 300 or st_post_ns == 409):
+                raise RuntimeError(
+                    self._format_k8s_api_error("POST", "/api/v1/namespaces", st_post_ns, raw_post_ns, obj=ns_doc)
+                )
         cm_doc = {
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": {"name": "kueue-manager-config", "namespace": "kueue-system"},
             "data": {"controller_manager_config.yaml": cfg_yaml},
         }
-        body = json.dumps(cm_doc).encode("utf-8")
-        st_get, raw_get = self.api_request("GET", "/api/v1/namespaces/kueue-system/configmaps/kueue-manager-config")
+        cm_path = "/api/v1/namespaces/kueue-system/configmaps/kueue-manager-config"
+        cm_collection_path = "/api/v1/namespaces/kueue-system/configmaps"
+        st_get, raw_get = self.api_request("GET", cm_path)
         if st_get == 200 and raw_get:
             try:
                 existing = json.loads(raw_get.decode("utf-8"))
                 rv = (existing.get("metadata") or {}).get("resourceVersion")
                 if rv:
                     cm_doc["metadata"]["resourceVersion"] = rv
-                    body = json.dumps(cm_doc).encode("utf-8")
             except Exception:
                 pass
-            self.api_request(
+            st_put, raw_put = self.api_request(
                 "PUT",
-                "/api/v1/namespaces/kueue-system/configmaps/kueue-manager-config",
-                body=body,
+                cm_path,
+                body=json.dumps(cm_doc).encode("utf-8"),
                 content_type="application/json",
             )
+            if not (200 <= st_put < 300):
+                raise RuntimeError(self._format_k8s_api_error("PUT", cm_path, st_put, raw_put, obj=cm_doc))
         else:
-            self.api_request(
+            st_post, raw_post = self.api_request(
                 "POST",
-                "/api/v1/namespaces/kueue-system/configmaps",
-                body=body,
+                cm_collection_path,
+                body=json.dumps(cm_doc).encode("utf-8"),
                 content_type="application/json",
             )
+            if st_post == 409:
+                # Concurrent create race: refetch resourceVersion and PUT.
+                st_get2, raw_get2 = self.api_request("GET", cm_path)
+                if st_get2 == 200 and raw_get2:
+                    try:
+                        rv = (json.loads(raw_get2.decode("utf-8")).get("metadata") or {}).get("resourceVersion")
+                        if rv:
+                            cm_doc["metadata"]["resourceVersion"] = rv
+                    except Exception:
+                        pass
+                st_put2, raw_put2 = self.api_request(
+                    "PUT",
+                    cm_path,
+                    body=json.dumps(cm_doc).encode("utf-8"),
+                    content_type="application/json",
+                )
+                if not (200 <= st_put2 < 300):
+                    raise RuntimeError(self._format_k8s_api_error("PUT", cm_path, st_put2, raw_put2, obj=cm_doc))
+            elif not (200 <= st_post < 300):
+                raise RuntimeError(
+                    self._format_k8s_api_error("POST", cm_collection_path, st_post, raw_post, obj=cm_doc)
+                )
 
-    def ensure_pki(self, prefer_cluster: bool = True) -> Path:
+    def ensure_pki(
+        self,
+        prefer_cluster: bool = True,
+        *,
+        allow_adhoc_fallback: bool = True,
+    ) -> Path:
         """Obtain PKI from Secret/kwok-pki in the cluster if present, or generate ad-hoc."""
         if self._tmp_pki_dir is None or not self._tmp_pki_dir.exists():
             self._tmp_pki_dir = Path(tempfile.mkdtemp(prefix="kueue-optimizer-pki-"))
@@ -264,12 +334,14 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             chamber_namespace=self.chamber_namespace,
             target_pki_dir=self._tmp_pki_dir,
             prefer_cluster=prefer_cluster,
+            allow_adhoc_fallback=allow_adhoc_fallback,
         )
         if self._pki_source is None:
             self._pki_source = source
         return self._tmp_pki_dir
 
     def close(self) -> None:
+        atexit.unregister(self.close)
         if self._executor is not None:
             try:
                 self._executor.shutdown(wait=False, cancel_futures=True)
@@ -288,7 +360,9 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                         pass
         self._apiserver_pf_proc = None
         self._prom_pf_proc = None
+        self._prom_pf_port = None
         self._registry_pf_proc = None
+        self._registry_pf_port = None
         for tmp_d in (self._tmp_deploy_dir, self._tmp_pki_dir):
             if tmp_d and tmp_d.exists():
                 shutil.rmtree(tmp_d, ignore_errors=True)
@@ -364,24 +438,25 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         )
         allow_unknown_fg = bool(self.kueue_image and not self.kueue_build_dir)
         self._patch_registry_manifest(base_dst, self.registry_port, self.registry_memory_limit)
-        self._patch_kueue_fair_sharing_config(base_dst, self.enable_fair_sharing, self.fair_sharing_strategies)
-        self._patch_kueue_admission_fair_sharing_config(base_dst, self.admission_fair_sharing)
-        self._patch_kueue_wait_for_pods_ready_config(base_dst, eff_wfpr)
-        self._patch_kueue_feature_gates_config(
+        rendered_cfg, sanitized_fg = render_kueue_controller_config(
             base_dst,
-            eff_fg,
+            enable_fair_sharing=self.enable_fair_sharing,
+            fair_sharing_strategies=self.fair_sharing_strategies,
+            afs_cfg=self.admission_fair_sharing,
+            wfpr_cfg=eff_wfpr,
+            mk_cfg=self.multi_kueue_config,
+            feature_gates=eff_fg,
             kueue_build_dir=self.kueue_build_dir,
-            allow_unknown=allow_unknown_fg,
-            emit_warnings=True,
-        )
-        self._patch_kueue_extra_configuration_fields(
-            base_dst,
+            allow_unknown_feature_gates=allow_unknown_fg,
+            emit_feature_gate_warnings=True,
             resources_block=self.kueue_resources_config,
             manage_jobs_without_queue_name=self.manage_jobs_without_queue_name,
+            integrations_frameworks=self.kueue_integrations_frameworks,
         )
-        cfg_file = base_dst / "config" / "controller_manager_config.yaml"
-        if cfg_file.is_file():
-            self._rendered_controller_manager_config_yaml = cfg_file.read_text(encoding="utf-8")
+        self._effective_wfpr_config = eff_wfpr
+        self._effective_feature_gates = sanitized_fg
+        if rendered_cfg is not None:
+            self._rendered_controller_manager_config_yaml = rendered_cfg
 
         active_kueue_img = self._resolved_kueue_image or self.kueue_image
         if active_kueue_img:
@@ -515,11 +590,27 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                     )
                     cfg_file = base_dst / "config" / "controller_manager_config.yaml"
                     if cfg_file.is_file():
-                        self._rendered_controller_manager_config_yaml = cfg_file.read_text(encoding="utf-8")
-                    self.host_kubectl(
-                        ["apply", "--server-side", "--force-conflicts", "-k", str(base_dst)],
-                        stream_output=True,
-                    )
+                        updated_cfg = cfg_file.read_text(encoding="utf-8")
+                        self._rendered_controller_manager_config_yaml = updated_cfg
+                        cm_patch = json.dumps({"data": {"controller_manager_config.yaml": updated_cfg}})
+                        self.host_kubectl(
+                            [
+                                "-n",
+                                self.chamber_namespace,
+                                "patch",
+                                "configmap",
+                                "kueue-manager-config",
+                                "--type=merge",
+                                "-p",
+                                cm_patch,
+                            ],
+                            stream_output=True,
+                        )
+                    else:
+                        self.host_kubectl(
+                            ["apply", "--server-side", "--force-conflicts", "-k", str(base_dst)],
+                            stream_output=True,
+                        )
                     self.host_kubectl(
                         ["-n", self.chamber_namespace, "rollout", "restart", "deployment/kueue-controller-manager"],
                         stream_output=True,
@@ -542,7 +633,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
 
     def deploy_chamber(self, initial_nodes: list[dict[str, Any]] | None = None) -> None:
         self._ensure_namespace_safe_for_apply(record_creation=False)
-        self._resolve_cluster_registry_port(check_cluster=True)
+        self._resolve_cluster_registry_port(check_cluster=not self._registry_port_resolved)
         self._prepare_adhoc_kueue_image_before_deploy()
         base_dst = self.prepare_tmp_deploy_dir(initial_nodes=initial_nodes, check_cluster_ports=False)
         pki_note = "cluster Secret/kwok-pki" if self._pki_source == "cluster" else "ad-hoc generated PKI"
@@ -557,18 +648,16 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             if self.admission_fair_sharing and self.admission_fair_sharing.enabled
             else ""
         )
-        eff_wfpr_log, raw_fg_log = reconcile_wait_for_pods_ready_feature_gates(
-            self.wait_for_pods_ready,
-            self.kueue_feature_gates,
-        )
-        eff_fg_log, _ = sanitize_kueue_feature_gates(
-            raw_fg_log,
-            kueue_build_dir=self.kueue_build_dir,
-            allow_unknown=bool(self.kueue_image and not self.kueue_build_dir),
-        )
+        eff_wfpr_log = self._effective_wfpr_config
+        eff_fg_log = self._effective_feature_gates
         wfpr_note = (
             f", WaitForPodsReady: [{eff_wfpr_log.summary_str()}]"
             if eff_wfpr_log and (not eff_wfpr_log.enabled or eff_wfpr_log.configured)
+            else ""
+        )
+        mk_note = (
+            f", MultiKueue: [{self.multi_kueue_config.summary_str()}]"
+            if self.multi_kueue_config and self.multi_kueue_config.configured
             else ""
         )
         fg_note = (
@@ -579,7 +668,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         print(
             f"==> Preparing & deploying chamber into host cluster namespace '{self.chamber_namespace}' "
             f"(PKI: {pki_note}, Registry: localhost:{self.registry_port} [RAM {self.registry_memory_limit}], "
-            f"Kueue: {kueue_img_note}, FairSharing: {fs_note}{afs_note}{wfpr_note}{fg_note}, Prometheus scrape: {self.scrape_interval})...",
+            f"Kueue: {kueue_img_note}, FairSharing: {fs_note}{afs_note}{wfpr_note}{mk_note}{fg_note}, Prometheus scrape: {self.scrape_interval})...",
             flush=True,
         )
         self._ensure_namespace_safe_for_apply(record_creation=True)
@@ -592,10 +681,11 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             f"==> Waiting for chamber control-plane Deployments in '{self.chamber_namespace}' to become Available...",
             flush=True,
         )
-        for dep in CHAMBER_DEPLOYMENTS:
+
+        def _wait_one_deployment(dep: str) -> None:
             if dep == "deployment/kueue-controller-manager" and eff_fg_log:
                 self._wait_for_kueue_rollout_with_fg_recovery(base_dst, eff_fg_log)
-                continue
+                return
             self.host_kubectl(
                 [
                     "-n",
@@ -608,18 +698,11 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 timeout=320.0,
                 stream_output=True,
             )
-        self.host_kubectl(
-            [
-                "-n",
-                self.chamber_namespace,
-                "wait",
-                "--for=condition=Available",
-                "--timeout=300s",
-                *CHAMBER_DEPLOYMENTS,
-            ],
-            timeout=320.0,
-            stream_output=True,
-        )
+
+        with ThreadPoolExecutor(max_workers=len(CHAMBER_DEPLOYMENTS)) as pool:
+            futs = [pool.submit(_wait_one_deployment, dep) for dep in CHAMBER_DEPLOYMENTS]
+            for fut in as_completed(futs):
+                fut.result()
 
     def write_local_kubeconfig(self, prefer_cluster: bool = True) -> Path:
         pki_dir = self.ensure_pki(prefer_cluster=prefer_cluster)
@@ -628,7 +711,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             "https://kwok-kube-apiserver:6443",
             f"https://127.0.0.1:{self.apiserver_port}",
         )
-        self.kubeconfig_path.write_text(kc_text, encoding="utf-8")
+        _write_file_mode(self.kubeconfig_path, kc_text.encode("utf-8"), 0o600)
         return self.kubeconfig_path
 
     def ensure_kwok_connection(self) -> None:
@@ -636,52 +719,97 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         with self._pf_lock:
             self._start_or_restart_apiserver_pf_locked(timeout_sec=60.0)
 
-    def ensure_prometheus_connection(self) -> None:
+    def ensure_prometheus_connection(self, timeout_sec: float = 15.0) -> None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         url = f"http://127.0.0.1:{self.prometheus_port}/-/ready"
-        try:
-            with opener.open(url, timeout=1.5):
-                return
-        except Exception:
-            pass
-
-        if self._prom_pf_proc is not None:
-            try:
-                self._prom_pf_proc.terminate()
-                self._prom_pf_proc.wait(timeout=2)
-            except Exception:
+        with self._pf_lock:
+            # Never reuse an unverified localhost listener owned by another chamber/process.
+            if (
+                self._prom_pf_proc is not None
+                and self._prom_pf_proc.poll() is None
+                and self._prom_pf_port == self.prometheus_port
+            ):
                 try:
-                    self._prom_pf_proc.kill()
+                    with opener.open(url, timeout=1.5) as resp:
+                        resp.read()
+                        if 200 <= resp.status < 300:
+                            return
                 except Exception:
                     pass
-            self._prom_pf_proc = None
 
-        self._pkill_chamber_port_forward("prometheus", f"{self.prometheus_port}:9090")
+            if self._prom_pf_proc is not None:
+                try:
+                    self._prom_pf_proc.terminate()
+                    self._prom_pf_proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        self._prom_pf_proc.kill()
+                    except Exception:
+                        pass
+                self._prom_pf_proc = None
+                self._prom_pf_port = None
 
-        self._prom_pf_proc = subprocess.Popen(
-            [
-                "kubectl",
-                "-n",
-                self.chamber_namespace,
-                "port-forward",
-                "svc/prometheus",
-                f"{self.prometheus_port}:9090",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            self._pkill_chamber_port_forward("prometheus", f"{self.prometheus_port}:9090")
+
+            if not _wait_localhost_port_free(self.prometheus_port, wait_sec=1.5):
+                raise RuntimeError(
+                    f"Local Prometheus port 127.0.0.1:{self.prometheus_port} is already in use by another process/chamber; "
+                    f"refusing to read metrics from an unverified listener for namespace '{self.chamber_namespace}'."
+                )
+
+            self._prom_pf_proc = subprocess.Popen(
+                [
+                    "kubectl",
+                    "-n",
+                    self.chamber_namespace,
+                    "port-forward",
+                    "svc/prometheus",
+                    f"{self.prometheus_port}:9090",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._prom_pf_port = self.prometheus_port
+
+            deadline = time.monotonic() + max(1.0, float(timeout_sec))
+            while time.monotonic() < deadline:
+                if self._prom_pf_proc.poll() is not None:
+                    break
+                try:
+                    with opener.open(url, timeout=1.5) as resp:
+                        resp.read()
+                        if 200 <= resp.status < 300 and self._prom_pf_proc.poll() is None:
+                            return
+                except Exception:
+                    pass
+                time.sleep(0.5)
+
+            if self._prom_pf_proc is not None:
+                try:
+                    self._prom_pf_proc.terminate()
+                    self._prom_pf_proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        self._prom_pf_proc.kill()
+                    except Exception:
+                        pass
+                self._prom_pf_proc = None
+                self._prom_pf_port = None
+
+        raise RuntimeError(
+            f"Timed out waiting to connect to Prometheus svc/prometheus in chamber namespace "
+            f"'{self.chamber_namespace}' on localhost:{self.prometheus_port}"
         )
-        for _ in range(15):
-            try:
-                with opener.open(url, timeout=1.5):
-                    return
-            except Exception:
-                time.sleep(1.0)
 
     def wait_for_prometheus_scrape(self, target_epoch: float) -> int:
         """Wait for at least one Prometheus scrape of kueue-metrics at or after target_epoch."""
         self.ensure_prometheus_connection()
-        m = re.match(r"^(\d+)", self.scrape_interval)
-        max_wait = (int(m.group(1)) if m else 10) + 5
+        try:
+            parsed_interval = parse_duration_seconds(self.scrape_interval)
+        except ValueError:
+            parsed_interval = None
+        interval_sec = parsed_interval if (parsed_interval is not None and parsed_interval > 0.0) else 10.0
+        max_wait = max(3.0, interval_sec + 5.0)
         path = "/api/v1/query?query=timestamp(up%7Bjob%3D%22kueue-metrics%22%7D)"
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -694,8 +822,11 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 proc = self.host_kubectl(["get", "--raw", raw], check=False, timeout=10.0)
                 if proc.returncode != 0 or not proc.stdout:
                     return 0.0
-                data = json.loads(proc.stdout)
-            res = data.get("data", {}).get("result", [])
+                try:
+                    data = json.loads(proc.stdout)
+                except (ValueError, TypeError):
+                    return 0.0
+            res = (data.get("data") or {}).get("result") or [] if isinstance(data, dict) else []
             if res:
                 return float(res[0]["value"][1])
             return 0.0
@@ -780,8 +911,22 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 except Exception:
                     pass
 
-    def cleanup_chamber(self) -> None:
-        print(f"==> Cleaning up chamber in host cluster namespace '{self.chamber_namespace}'...", flush=True)
+    def cleanup_chamber(self, *, print_lock: threading.Lock | None = None) -> None:
+        def _say(msg: str) -> None:
+            if print_lock is not None:
+                with print_lock:
+                    print(msg, flush=True)
+            else:
+                print(msg, flush=True)
+
+        def _remove_kubeconfig() -> None:
+            try:
+                self.kubeconfig_path.unlink()
+                _say(f"    Removed {self.kubeconfig_path}")
+            except FileNotFoundError:
+                pass
+
+        _say(f"==> Cleaning up chamber in host cluster namespace '{self.chamber_namespace}'...")
         self.close()
         for svc in ("kwok-kube-apiserver", "prometheus", "kwok-registry"):
             self._pkill_chamber_port_forward(svc)
@@ -794,13 +939,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         if get_proc.returncode != 0:
             err_msg = (get_proc.stderr or "").strip()
             if "notfound" in err_msg.lower() or "not found" in err_msg.lower():
-                if self.kubeconfig_path.exists():
-                    self.kubeconfig_path.unlink()
-                    print(f"    Removed {self.kubeconfig_path}", flush=True)
-                print(
-                    f"==> Chamber namespace '{self.chamber_namespace}' does not exist; cleanup complete.",
-                    flush=True,
-                )
+                _remove_kubeconfig()
+                _say(f"==> Chamber namespace '{self.chamber_namespace}' does not exist; cleanup complete.")
                 return
             raise RuntimeError(
                 f"Failed to inspect namespace '{self.chamber_namespace}' before cleanup "
@@ -832,10 +972,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 f"(exit {del_proc.returncode}): {err_msg}"
             )
 
-        if self.kubeconfig_path.exists():
-            self.kubeconfig_path.unlink()
-            print(f"    Removed {self.kubeconfig_path}", flush=True)
-        print(f"==> Chamber '{self.chamber_namespace}' cleanup complete.", flush=True)
+        _remove_kubeconfig()
+        _say(f"==> Chamber '{self.chamber_namespace}' cleanup complete.")
 
 
 @dataclass
@@ -850,13 +988,16 @@ class ClusterStatusSnapshot:
     completed_job_ids: set[str] = field(default_factory=set)
 
     workloads_admitted: int = 0
+    workloads_quota_reserved: int = 0
     workloads_pending: int = 0
     workloads_finished: int = 0
     workloads_evicted: int = 0
     workloads_query_ok: bool = False
+    reachable: bool = True
     present_workload_keys: set[tuple[str, str]] = field(default_factory=set)
     finished_workload_keys: set[tuple[str, str]] = field(default_factory=set)
     evicted_workload_keys: set[tuple[str, str]] = field(default_factory=set)
+    raw_workloads: list[dict[str, Any]] = field(default_factory=list)
 
     pods_running: int = 0
     pods_pending: int = 0
@@ -874,15 +1015,24 @@ def query_cluster_status(
     *,
     workload_namespaces: list[str] | tuple[str, ...] | set[str] | None = None,
     include_kueue_workloads: bool = False,
+    fast_fail: bool = False,
+    request_timeout: float = 3.0,
 ) -> ClusterStatusSnapshot:
     """Query current JobSets, Kueue Workloads, ClusterQueues, and Pods from the KWOK cluster via HTTPS."""
     snap = ClusterStatusSnapshot()
     ns_filter = set(workload_namespaces) if workload_namespaces else None
+    req_kwargs: dict[str, Any] = (
+        {"max_attempts": 1, "timeout": request_timeout, "allow_reconnect": False}
+        if fast_fail
+        else {}
+    )
+    any_query_ok = False
 
     # 1. ClusterQueues status
     try:
-        st_code, cq_raw = mgr.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/clusterqueues")
+        st_code, cq_raw = mgr.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", **req_kwargs)
         if st_code == 200 and cq_raw:
+            any_query_ok = True
             cq_data = json.loads(cq_raw.decode("utf-8"))
             for item in cq_data.get("items", []):
                 name = item.get("metadata", {}).get("name", "?")
@@ -902,7 +1052,9 @@ def query_cluster_status(
                                 accel_used = f",{accel_resource.split('/')[-1]}={res.get('total', '0')}"
                 snap.cq_summary.append(f"{name}[adm={adm},pend={pend}{accel_used}]")
     except Exception:
-        pass
+        if fast_fail:
+            snap.reachable = False
+            return snap
 
     # 2. JobSets status
     try:
@@ -910,8 +1062,9 @@ def query_cluster_status(
             js_path = "/apis/jobset.x-k8s.io/v1alpha2/jobsets"
         else:
             js_path = f"/apis/jobset.x-k8s.io/v1alpha2/namespaces/{mgr.workload_namespace}/jobsets"
-        st_code, js_raw = mgr.api_request("GET", js_path)
+        st_code, js_raw = mgr.api_request("GET", js_path, **req_kwargs)
         if st_code == 200 and js_raw:
+            any_query_ok = True
             js_data = json.loads(js_raw.decode("utf-8"))
             items = [
                 it
@@ -942,16 +1095,19 @@ def query_cluster_status(
                 else:
                     snap.jobsets_active += 1
     except Exception:
-        pass
+        if fast_fail and not any_query_ok:
+            snap.reachable = False
+            return snap
 
     # 3. Optional Kueue Workloads status (counts non-JobSet workflows such as Job, Deployment, LWS, Ray, Pod)
     if include_kueue_workloads:
         try:
-            st_wl, raw_wl = mgr.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/workloads")
+            st_wl, raw_wl = mgr.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/workloads", **req_kwargs)
             if st_wl == 200 and raw_wl:
+                any_query_ok = True
                 snap.workloads_query_ok = True
                 items = json.loads(raw_wl.decode("utf-8")).get("items", [])
-                adm_cnt = pend_cnt = finished_cnt = evicted_cnt = 0
+                adm_cnt = quota_res_cnt = pend_cnt = finished_cnt = evicted_cnt = 0
                 scoped_items = [
                     it
                     for it in items
@@ -966,6 +1122,7 @@ def query_cluster_status(
                     for oref in ((it.get("metadata") or {}).get("ownerReferences") or [])
                     if isinstance(oref, dict) and str(oref.get("kind") or "") == "JobSet" and oref.get("name")
                 }
+                top_level_workloads: list[dict[str, Any]] = []
                 for it in scoped_items:
                     meta = it.get("metadata") or {}
                     ns = meta.get("namespace", "default")
@@ -977,6 +1134,7 @@ def query_cluster_status(
                         parent_js = (meta.get("labels") or {}).get("jobset.sigs.k8s.io/jobset-name")
                         if parent_js and (ns, str(parent_js)) in js_wl_owners:
                             continue
+                    top_level_workloads.append(it)
                     raw_conds = (it.get("status") or {}).get("conditions") or []
                     conds = {c.get("type"): c.get("status") for c in raw_conds}
                     fin_cond = next((c for c in raw_conds if c.get("type") == "Finished"), None)
@@ -998,17 +1156,23 @@ def query_cluster_status(
                     elif is_evicted_or_preempted:
                         evicted_cnt += 1
                         pend_cnt += 1
-                    elif conds.get("Admitted") == "True" or conds.get("QuotaReserved") == "True":
+                    elif conds.get("Admitted") == "True":
                         adm_cnt += 1
+                    elif conds.get("QuotaReserved") == "True":
+                        quota_res_cnt += 1
                     else:
                         pend_cnt += 1
+                snap.raw_workloads = top_level_workloads
                 if scoped_items:
                     snap.workloads_admitted = adm_cnt
+                    snap.workloads_quota_reserved = quota_res_cnt
                     snap.workloads_pending = pend_cnt
                     snap.workloads_finished = max(snap.workloads_finished, finished_cnt)
                     snap.workloads_evicted = evicted_cnt
         except Exception:
-            pass
+            if fast_fail and not any_query_ok:
+                snap.reachable = False
+                return snap
 
     # 4. Pods phase summary
     try:
@@ -1016,8 +1180,9 @@ def query_cluster_status(
             pod_path = "/api/v1/pods"
         else:
             pod_path = f"/api/v1/namespaces/{mgr.workload_namespace}/pods"
-        st_code, pod_raw = mgr.api_request("GET", pod_path)
+        st_code, pod_raw = mgr.api_request("GET", pod_path, **req_kwargs)
         if st_code == 200 and pod_raw:
+            any_query_ok = True
             pod_data = json.loads(pod_raw.decode("utf-8"))
             for item in pod_data.get("items", []):
                 if ns_filter and (item.get("metadata") or {}).get("namespace", "default") not in ns_filter:
@@ -1034,4 +1199,5 @@ def query_cluster_status(
     except Exception:
         pass
 
+    snap.reachable = any_query_ok
     return snap

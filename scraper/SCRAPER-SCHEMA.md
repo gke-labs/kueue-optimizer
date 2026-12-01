@@ -10,15 +10,16 @@ This document specifies the exact JSON Lines (NDJSON) file format, event envelop
 
 | File | Default Flag | Purpose |
 | :--- | :--- | :--- |
-| `infra.json` | `--infra-file` | Periodic state & real-time watch changes of sanitized `Node`s (scheduling-relevant spec & status), `Namespace`s, `RuntimeClass`es, `PriorityClass`es (`scheduling.k8s.io/v1`), Kueue controller `Configuration` (`ConfigMap/kueue-manager-config` + `Deployment/kueue-controller-manager` `--feature-gates` CLI overrides), `ClusterQueue`s, `Cohort`s, `LocalQueue`s, `ResourceFlavor`s, `Topology` objects, `WorkloadPriorityClass`es, and scheduled/running `Pod` placements, resource requests, and real-time lifecycle timestamps. |
-| `workflows.json` | `--workflows-file` | Watch-driven creation, update, and deletion events of Kueue-managed `Job`s, `JobSet`s, `LeaderWorkerSet`s, `Deployment`s, `RayJob`s, `RayCluster`s, and standalone Kueue-managed `Pod`s (sorted by `creationTime` at `t0` and retaining watch `ResourceVersion`s across reconnects), with top-level `workloadState` admission metadata (`"NotAdmitted"`, `"AdmissionInProgress"`, `"Admitted"`) and payloads sanitized of all business-specific details. |
-| `execution-time.json` | `--execution-time-file` | Watch-driven Kueue `Workload` admission timestamps (`Admitted`), interrupted/deleted runs (`PartialExecution`), and non-interrupted completions (`FullExecution`), with top-level `workloadState` metadata. |
+| `infra.json` | `--infra-file` | Periodic state & real-time watch changes of sanitized `Node`s (scheduling-relevant spec & status), `Namespace`s, `RuntimeClass`es, `PriorityClass`es (`scheduling.k8s.io/v1`), Kueue controller `Configuration` (`ConfigMap/kueue-manager-config` + `Deployment/kueue-controller-manager` `--feature-gates` CLI overrides, including sanitized scheduling-only `multiKueue` policy), `ClusterQueue`s, `Cohort`s, `LocalQueue`s, `ResourceFlavor`s, `Topology` objects, `WorkloadPriorityClass`es, `AdmissionCheck`s, `MultiKueueConfig`s, `MultiKueueCluster`s (worker cluster name & sanitized metadata only; credentials/endpoints stripped), and scheduled/running `Pod` placements, resource requests, and real-time lifecycle timestamps. |
+| `workflows.json` | `--workflows-file` | Watch-driven creation, update, and deletion events of Kueue-managed `Job`s, `JobSet`s, `LeaderWorkerSet`s, `Deployment`s, `RayJob`s, `RayCluster`s, and standalone Kueue-managed `Pod`s (sorted by `creationTime` at `t0` and retaining watch `ResourceVersion`s across reconnects), with top-level `workloadState` admission metadata (`"NotAdmitted"`, `"AdmissionInProgress"`, `"Admitted"`), optional `clusterName` & MultiKueue linkage metadata, and payloads sanitized of all business-specific and credential details. |
+| `execution-time.json` | `--execution-time-file` | Watch-driven Kueue `Workload` admission timestamps (`Admitted`), interrupted/deleted runs (`PartialExecution`), and non-interrupted completions (`FullExecution`), with top-level `workloadState` metadata and optional MultiKueue assignment/nomination/origin linkage. |
 
 ### On-Disk File Format (One Event Per Line / JSON Lines)
 Each output file is written in **JSON Lines (NDJSON)** format:
 - **One event per line**: Every line in `infra.json`, `workflows.json`, and `execution-time.json` is an independent, compact (non-pretty-printed) UTF-8 JSON object terminated by a single newline (`\n`).
 - **No outer array wrapper**: Files do **not** wrap events in `[` ... `]`, so consumers never need to load or parse the entire file in memory.
-- **Append-only streaming**: As each event arrives, `JSONEventLog` serializes the event on a single line (`json.Marshal(event)` + `\n`), appends it to the file (`O_APPEND`), and `fsync`s.
+- **Append-only streaming**: As each event arrives, `JSONEventLog.Append` marshals the event outside the file lock into a single compact JSON line (`json.Marshal(event)` + `\n`) and appends it (`O_APPEND`), while `Scraper.syncLogs()` flushes buffered data via `fsync` at the startup `t0` barrier, each periodic scrape tick, and graceful shutdown (`Close()`).
+- **Optional readiness marker (`KUEUE_OPTIMIZER_READY_FILE`)**: When `KUEUE_OPTIMIZER_READY_FILE` is set, `cluster-scraper` atomically writes a small JSON readiness marker (`{"ready":true,"t0":"...","clusterName":"..."}`) via temp-file + `fsync` + `rename` after completing startup Phase A/B sync, calling `syncLogs()`, and opening initial watch streams (never writing extra files into `--output-dir`).
 - **$O(1)$-memory line-by-line parsing**: Consumers can stream and parse arbitrarily large trace files one line at a time (`bufio.Scanner` / `json.Unmarshal` in Go, `for line in f: json.loads(line)` in Python, `jq -c`, etc.).
 
 #### On-Disk Single-Line Format Examples
@@ -72,6 +73,7 @@ Expanded view (for schema readability only):
 | :--- | :--- | :--- | :--- |
 | `timestamp` | `string` (RFC3339Nano UTC) | All 3 files (**Required**) | Wall-clock UTC timestamp when the scraper observed and recorded the event (e.g., `"2026-10-30T12:06:01.494857597Z"`). |
 | `eventType` | `string` (PascalCase) | All 3 files (**Required**) | Type of event. Always starts with an uppercase letter:<ul><li>In `infra.json` and `workflows.json`: `"New"`, `"Update"`, `"Deleted"`</li><li>In `execution-time.json`: `"Admitted"`, `"PartialExecution"`, `"FullExecution"`</li></ul> |
+| `clusterName` | `string` | All 3 files (**Optional**) | Logical cluster identifier set explicitly via `--cluster-name` (e.g., `"management"`, `"worker-01"`). Omitted when `--cluster-name` is unset for backward compatibility; never inferred from cloud labels, hostnames, or kubeconfigs. |
 | `workloadState` | `string` (PascalCase) | `workflows.json` & `execution-time.json` (**Required**) | Current admission state of the workload at the moment the event was recorded. Always one of:<ul><li>`"NotAdmitted"` — Workload is queued/suspended waiting for quota or has been preempted/evicted.</li><li>`"AdmissionInProgress"` — Quota is reserved (`QuotaReserved=True`) or parent `JobSet` is admitted while child resources (`Job`, pod group) are still being unsuspended/admitted.</li><li>`"Admitted"` — Workload has been admitted by Kueue (`Admitted=True`) and unsuspended (`spec.suspend=false`).</li></ul> |
 | `payload` | `object` | All 3 files (**Required**) | Event-specific payload object whose schema depends on the file and resource kind (detailed in Sections 3, 4, and 5). |
 
@@ -80,12 +82,13 @@ flowchart LR
     subgraph Envelope["Single-Line JSON Event Envelope"]
         TS["timestamp: RFC3339Nano UTC"]
         ET["eventType: 'New' | 'Update' | 'Deleted' | 'Admitted' | 'PartialExecution' | 'FullExecution'"]
+        CN["clusterName?: string (--cluster-name)"]
         WS["workloadState: 'NotAdmitted' | 'AdmissionInProgress' | 'Admitted'\n(in workflows.json & execution-time.json)"]
         PL["payload: { ... }"]
     end
-    PL --> Infra["infra.json Payload\n(Node, Namespace, RuntimeClass, ClusterQueue, Cohort, LocalQueue,\nResourceFlavor, Topology, WorkloadPriorityClass, ScrapedPodPayload)"]
+    PL --> Infra["infra.json Payload\n(Node, Namespace, RuntimeClass, PriorityClass, Configuration, ClusterQueue,\nCohort, LocalQueue, ResourceFlavor, Topology, WorkloadPriorityClass,\nAdmissionCheck, MultiKueueConfig, MultiKueueCluster, ScrapedPodPayload)"]
     PL --> Workflows["workflows.json Payload\n(WorkflowPayload wrapping sanitized\nJob, JobSet, LWS, Deployment, RayJob, RayCluster, Pod)"]
-    PL --> ExecTime["execution-time.json Payload\n(ExecutionTimePayload for Kueue Workload\nadmission & partial/full execution)"]
+    PL --> ExecTime["execution-time.json Payload\n(ExecutionTimePayload for Kueue Workload\nadmission, partial/full execution & MultiKueue linkage)"]
 ```
 
 ---
@@ -98,9 +101,9 @@ flowchart LR
 
 | `eventType` | Emission Trigger |
 | :--- | :--- |
-| `"New"` | Emitted the first time an object (`Node`, `Namespace`, `RuntimeClass`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`, or scheduled/running `Pod`) is observed by the scraper (including post-`t0` replacement/scale-up `Node`s via the real-time `Node` watch). |
-| `"Update"` | Emitted immediately via the real-time `Node` watch or on a periodic scrape tick when a tracked object's canonical SHA-256 digest (ignoring volatile `metadata.resourceVersion`, `metadata.generation`, and `status.conditions[].lastHeartbeatTime` so periodic kubelet heartbeats do not produce spurious diffs) changes compared to its previously recorded state (e.g., `Ready: True -> False` node failure, `NoExecute`/`NoSchedule` taints, `spec.unschedulable: true`, or `Ready: False -> True` node recovery). |
-| `"Deleted"` | Emitted immediately when a tracked `Node` or `Pod` receives a `DELETED` watch event (or transitions to terminal `Succeeded`/`Failed` for Pods), or when a previously observed infrastructure object disappears between periodic scrapes. |
+| `"New"` | Emitted the first time an object (`Node`, `Namespace`, `RuntimeClass`, `PriorityClass`, `Configuration`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`, `AdmissionCheck`, `MultiKueueConfig`, `MultiKueueCluster`, or scheduled/running `Pod`) is observed by the scraper (including post-`t0` replacement/scale-up `Node`s via the real-time `Node` watch). |
+| `"Update"` | Emitted immediately via real-time watch (`Node`, `Pod`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`, `AdmissionCheck`, `MultiKueueConfig`, `MultiKueueCluster`) or on a periodic scrape tick when a tracked object's canonical SHA-256 digest (ignoring volatile `metadata.resourceVersion`, `metadata.generation`, `status.conditions[].lastHeartbeatTime`, `status.conditions[].lastTransitionTime`, `Node.spec.taints[].timeAdded`, and condition/taint ordering so periodic heartbeats and controller timestamp churn do not produce spurious diffs) changes compared to its previously recorded state. |
+| `"Deleted"` | Emitted immediately when a tracked watch object disappears or receives a `DELETED` watch event (or transitions to terminal `Succeeded`/`Failed` for Pods), or when a previously observed infrastructure object disappears between periodic scrapes. |
 
 ### 3.2 Discriminating Payload Types in `infra.json`
 
@@ -118,7 +121,10 @@ Every `payload` object in `infra.json` contains top-level `"apiVersion"` and `"k
 | `"ResourceFlavor"` | `"kueue.x-k8s.io/v1beta2"` | **No** (status omitted) | **No** (plain name) |
 | `"Topology"` | `"kueue.x-k8s.io/v1beta2"` | **No** (status omitted) | **No** (plain name) |
 | `"WorkloadPriorityClass"` | `"kueue.x-k8s.io/v1beta2"` | **No** (status & description omitted) | **No** (plain name) |
-| `"Configuration"` | `"config.kueue.x-k8s.io/v1beta2"` (or `"v1beta1"`) | **No** (sanitized scheduling policy fields only) | **No** (cluster-singleton policy) |
+| `"AdmissionCheck"` | `"kueue.x-k8s.io/v1beta2"` | **No** (status & non-allowlisted `spec.parameters` refs omitted) | **No** (plain name; `ProvisioningRequestConfig` parameter ref name hashed when `--hash-names` is set) |
+| `"MultiKueueConfig"` | `"kueue.x-k8s.io/v1beta2"` | **No** (`spec.clusters` & `spec.quotaManagement` only) | **No** (plain name) |
+| `"MultiKueueCluster"` | `"kueue.x-k8s.io/v1beta2"` | **No** (strictly cluster name & sanitized metadata only; `spec.clusterSource` & `.status` stripped) | **No** (plain worker cluster name) |
+| `"Configuration"` | `"config.kueue.x-k8s.io/v1beta2"` | **No** (sanitized scheduling policy fields only, including safe `multiKueue` dispatcher/origin policy; `v1beta1` inputs normalized to `v1beta2`) | **No** (cluster-singleton policy) |
 | `"Pod"` | `"v1"` | **No** (`ScrapedPodPayload` only) | **Yes** (SHA-256 hex when `--hash-names` is set) |
 
 ---
@@ -128,7 +134,7 @@ Every `payload` object in `infra.json` contains top-level `"apiVersion"` and `"k
 Stores a sanitized Kubernetes `v1/Node` object retaining only scheduling-relevant fields:
 - `metadata`: `metadata.managedFields` and `metadata.finalizers` are stripped, `metadata.ownerReferences` are sanitized (and `metadata.uid` / `ownerReferences[].uid` are omitted when `--hash-names` is enabled), `metadata.annotations` retains only keys under the `kubernetes.io`, `k8s.io`, `x-k8s.io`, and `kueue-optimizer.gke.io` domains and their subdomains (excluding sensitive keys and prefixes such as `kubectl.kubernetes.io/last-applied-configuration`, `kubectl.kubernetes.io/default-*container`, `kubernetes.io/created-by`, `csi.volume.kubernetes.io/nodeid`, `alpha.kubernetes.io/provided-node-ip`, `kueue.x-k8s.io/multikueue-origin-uid`, `scheduler.alpha.kubernetes.io/node-selector`, `provreq.kueue.x-k8s.io/*`, `seccomp.security.alpha.kubernetes.io/*`, and `apparmor.security.beta.kubernetes.io/*`), and `metadata.labels` preserves scheduling/topology/hardware labels (including vendor hardware labels such as `gpu.nvidia.com/model`) while stripping cloud/cluster-identifying keys (such as `cloud.google.com/gke-cluster-name`, `cloud.google.com/project`, `iam.gke.io/node-service-account`, `alpha.eksctl.io/cluster-name`, and `kubernetes.azure.com/cluster`) and (when `--hash-names` is enabled) deterministically hashing values for organizational keys (`owner`, `team`, `customer`, `project`, `cost-center`, `tenant`, ...) and `--extra-hash-labels`.
 - `spec`: retains only `taints` (with taint `value` hashed whenever `key` matches organizational keys or `--extra-hash-labels`) and `unschedulable` (omitting `providerID`, `podCIDR`, `podCIDRs`, and `configSource`).
-- `status`: retains only `capacity`, `allocatable`, `conditions`, and `phase` (omitting `images`, `addresses`, `nodeInfo`, `volumesInUse`, `volumesAttached`, `daemonEndpoints`, `config`, `runtimeHandlers`, and `features`; when `--hash-names` is enabled, free-form `status.conditions[].message` strings are redacted while structured `type`, `status`, and `reason` remain intact).
+- `status`: retains only `capacity`, `allocatable`, `conditions`, and `phase` (omitting `images`, `addresses`, `nodeInfo`, `volumesInUse`, `volumesAttached`, `daemonEndpoints`, `config`, `runtimeHandlers`, and `features`; URLs, IPv4 addresses, and bearer/token literals are scrubbed from `status.conditions[].message` even when `--hash-names=false`, and when `--hash-names` is enabled free-form `status.conditions[].message` strings are completely redacted while structured `type`, `status`, and `reason` remain intact).
 
 On disk (single line in `infra.json`):
 ```json
@@ -137,13 +143,28 @@ On disk (single line in `infra.json`):
 
 ---
 
-### 3.4 `Namespace`, `RuntimeClass`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Topology`, and `WorkloadPriorityClass` Payloads
+### 3.4 `Namespace`, `RuntimeClass`, `PriorityClass`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`, `AdmissionCheck`, `MultiKueueConfig`, and `MultiKueueCluster` Payloads
 
-Stores the Kubernetes/Kueue object (`apiVersion`, `kind`, `metadata`, plus `spec` or top-level `RuntimeClass`/`WorkloadPriorityClass` scheduling fields), **excluding `.status`**, `WorkloadPriorityClass.description`, `metadata.managedFields`, and any `metadata.annotations` outside the allowed `kubernetes.io`, `k8s.io`, `x-k8s.io`, and `kueue-optimizer.gke.io` domains (and their subdomains) or on the sensitive annotation denylist. When `--hash-names` is enabled, values for sensitive label keys (`owner`, `team`, `customer`, `project`, `cost-center`, ...) and `--extra-hash-labels` (including `ClusterQueue.spec.namespaceSelector`, `ResourceFlavor.spec.nodeLabels`, and `RuntimeClass.scheduling.nodeSelector`) are deterministically hashed (`h-<32-hex>`) identically to workflow objects.
+Stores the Kubernetes/Kueue object (`apiVersion`, `kind`, `metadata`, plus scheduling-only `spec` or top-level scheduling fields), **excluding `.status`**, `WorkloadPriorityClass.description`, `PriorityClass.description`, `Namespace.spec.finalizers`, `metadata.managedFields`, `metadata.finalizers`, cloud/cluster-identifying labels (`deniedNodeLabelKeys`, stripped before hashing across all infra CRs and label selectors), and any `metadata.annotations` outside the allowed `kubernetes.io`, `k8s.io`, `x-k8s.io`, and `kueue-optimizer.gke.io` domains (or within denied sub-domains `cluster.x-k8s.io` / `multicluster.x-k8s.io` or on the sensitive annotation denylist). When `--hash-names` is enabled, values for sensitive label keys (`owner`, `team`, `customer`, `project`, `cost-center`, ...) and `--extra-hash-labels` (including `ClusterQueue.spec.namespaceSelector`, `ResourceFlavor.spec.nodeLabels`, and `RuntimeClass.scheduling.nodeSelector`) are deterministically hashed (`h-<32-hex>`) identically to workflow objects.
+
+#### Strict MultiKueue Credential & Connection Removal Rules
+To guarantee zero leakage of cluster access credentials, endpoints, or connection methods:
+- **`cluster-scraper` never lists, gets, watches, or reads Kubernetes `Secret`s, `ClusterProfile`s, tokens, or connection `ConfigMap`s.**
+- **`MultiKueueCluster` (`kueue.x-k8s.io/v1beta2`)**: Retains **only** `apiVersion`, `kind`, and sanitized `metadata` (keeping the plain worker cluster `metadata.name` while stripping cloud/cluster-identifying labels). `spec.clusterSource` (`kubeConfig.location`, `kubeConfig.locationType`, `clusterProfileRef`) and `.status` (including connection errors, IPs, URLs, or TLS diagnostics) are **unconditionally stripped**.
+- **`MultiKueueConfig` (`kueue.x-k8s.io/v1beta2`)**: Retains `spec.clusters` (the ordered list of worker `MultiKueueCluster` names used by dispatchers) and `spec.quotaManagement`; strips cloud/cluster-identifying labels and `.status`.
+- **`AdmissionCheck` (`kueue.x-k8s.io/v1beta2`)**: Retains `spec.controllerName` (e.g., `"kueue.x-k8s.io/multikueue"`) and uses a **fail-closed `(apiGroup, kind)` allowlist** for `spec.parameters`: only `kueue.x-k8s.io/MultiKueueConfig` (kept plain) and `kueue.x-k8s.io/ProvisioningRequestConfig` (`name` hashed when `--hash-names` is enabled) are preserved; `Secret`, `ConfigMap`, `ClusterProfile`, and all third-party/unknown parameter CRDs are stripped along with `.status`.
+- **`Configuration` (`config.kueue.x-k8s.io/v1beta2`)**: Retains scheduling-policy fields `fairSharing`, `admissionFairSharing`, `waitForPodsReady`, `featureGates`, `resources`, `manageJobsWithoutQueueName`, and an allowlisted `multiKueue` scheduling subset (`gcInterval`, `origin`, `workerLostTimeout`, `dispatcherName`, `externalFrameworks`, `incrementalDispatcherConfig`), strictly stripping `multiKueue.clusterProfile` (`accessProviders`, `credentialsProviders`, `execConfig`) and all TLS/webhook/metrics/leaderElection/clientConnection fields.
 
 On disk (single line in `infra.json` for `ClusterQueue`):
 ```json
-{"timestamp":"2026-10-30T12:05:53.443652256Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"ClusterQueue","metadata":{"creationTimestamp":"2026-10-30T12:05:14Z","finalizers":["kueue.x-k8s.io/resource-in-use"],"generation":1,"name":"ai-lab-cq","resourceVersion":"249","uid":"68ce46db-48b0-4271-903a-d6eb4819ab56"},"spec":{"namespaceSelector":{},"preemption":{"reclaimWithinCohort":"Never","withinClusterQueue":"Never"},"queueingStrategy":"StrictFIFO","resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"default-flavor","resources":[{"name":"cpu","nominalQuota":"40"},{"name":"memory","nominalQuota":"160Gi"}]}]}]}}}
+{"timestamp":"2026-10-30T12:05:53.443652256Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"ClusterQueue","metadata":{"creationTimestamp":"2026-10-30T12:05:14Z","generation":1,"name":"ai-lab-cq","resourceVersion":"249","uid":"68ce46db-48b0-4271-903a-d6eb4819ab56"},"spec":{"namespaceSelector":{},"preemption":{"reclaimWithinCohort":"Never","withinClusterQueue":"Never"},"queueingStrategy":"StrictFIFO","resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"default-flavor","resources":[{"name":"cpu","nominalQuota":"40"},{"name":"memory","nominalQuota":"160Gi"}]}]}]}}}
+```
+
+On disk (single line in `infra.json` for `AdmissionCheck`, `MultiKueueConfig`, and credential-free `MultiKueueCluster`):
+```json
+{"timestamp":"2026-10-30T12:05:53.445000000Z","eventType":"New","clusterName":"management","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"AdmissionCheck","metadata":{"name":"multikueue-ac"},"spec":{"controllerName":"kueue.x-k8s.io/multikueue","parameters":{"apiGroup":"kueue.x-k8s.io","kind":"MultiKueueConfig","name":"multikueue-cfg"}}}}
+{"timestamp":"2026-10-30T12:05:53.446000000Z","eventType":"New","clusterName":"management","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"MultiKueueConfig","metadata":{"name":"multikueue-cfg"},"spec":{"clusters":["worker-01","worker-02","worker-03"]}}}
+{"timestamp":"2026-10-30T12:05:53.447000000Z","eventType":"New","clusterName":"management","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"MultiKueueCluster","metadata":{"name":"worker-01"}}}
 ```
 
 On disk (single line in `infra.json` for `Cohort`):
@@ -151,7 +172,7 @@ On disk (single line in `infra.json` for `Cohort`):
 {"timestamp":"2026-10-30T12:05:53.450112904Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"Cohort","metadata":{"creationTimestamp":"2026-10-30T12:05:14Z","generation":1,"name":"main-cohort","resourceVersion":"245","uid":"9f2b1b24-1b7d-4e54-8f31-18e62f9a3d10"},"spec":{"fairSharing":{"weight":"2"},"parentName":"root-cohort","resourceGroups":[{"coveredResources":["cpu"],"flavors":[{"name":"default-flavor","resources":[{"borrowingLimit":"8","lendingLimit":"4","name":"cpu","nominalQuota":"16"}]}]}]}}}
 ```
 
-On disk (single line in `infra.json` for sanitized Kueue controller `Configuration`, scraped from `ConfigMap/kueue-manager-config` in `--kueue-namespace` `kueue-system` retaining strictly scheduling-policy fields `fairSharing`, `admissionFairSharing`, `waitForPodsReady`, `featureGates`, `resources`, and `manageJobsWithoutQueueName` while stripping all internal TLS/webhook/metrics/leaderElection/clientConnection fields; omitting `fairSharing` signifies global Fair Sharing disabled / Classical Preemption):
+On disk (single line in `infra.json` for sanitized Kueue controller `Configuration`, scraped from `ConfigMap/kueue-manager-config` in `--kueue-namespace` `kueue-system` retaining strictly scheduling-policy fields `fairSharing`, `admissionFairSharing`, `waitForPodsReady`, `featureGates`, `resources`, `manageJobsWithoutQueueName`, and allowlisted `multiKueue` while stripping all internal TLS/webhook/metrics/leaderElection/clientConnection fields; omitting `fairSharing` signifies global Fair Sharing disabled / Classical Preemption):
 ```json
 {"timestamp":"2026-10-30T12:05:53.455000000Z","eventType":"New","payload":{"admissionFairSharing":{"resourceWeights":{"cpu":0,"google.com/tpu":1,"memory":0},"usageHalfLifeTime":"20s","usageSamplingInterval":"1s"},"apiVersion":"config.kueue.x-k8s.io/v1beta2","fairSharing":{"preemptionStrategies":["LessThanOrEqualToFinalShare","LessThanInitialShare"]},"kind":"Configuration"}}
 ```
@@ -160,9 +181,9 @@ On disk (single line in `infra.json` for sanitized Kueue controller `Configurati
 
 ### 3.5 Scheduled & Active `Pod` Payload (`ScrapedPodPayload`, `payload.kind == "Pod"`)
 
-Pods that have been scheduled onto a node (`spec.nodeName != ""`), have not yet terminated (`status.phase` in `"Running"` or `"Pending"`, e.g. `ContainerCreating` at $t_0$ in vanilla Kubernetes), and have no `metadata.deletionTimestamp` emit `"New"`/`"Update"` events in `infra.json`. When a tracked pod transitions to a terminal phase (`"Succeeded"` or `"Failed"`) or is deleted (`watch.Deleted` / missing on reconciliation), `cluster-scraper` emits at-most-once `"Deleted"` with `deletionTime` set to the maximum container `terminated.finishedAt` timestamp (falling back to `metadata.deletionTimestamp` or observation time).
+Pods that have been scheduled onto a node (`spec.nodeName != ""`), have not yet terminated (`status.phase` in `"Running"` or `"Pending"`, e.g. `ContainerCreating` at $t_0$ in vanilla Kubernetes), and have no `metadata.deletionTimestamp` emit `"New"`/`"Update"` events in `infra.json`. When a tracked pod transitions to a terminal phase (`"Succeeded"` or `"Failed"`) or is deleted (`watch.Deleted` / missing on reconciliation), `cluster-scraper` emits at-most-once `"Deleted"` with `deletionTime` set to the maximum main-container `terminated.finishedAt` timestamp once all main containers have terminated, falling back to the watch/scrape observation time (explicitly ignoring `initContainerStatuses` and `metadata.deletionTimestamp`, which Kubernetes sets to request time + `terminationGracePeriodSeconds`).
 
-To guarantee strict data hygiene, **no other pod fields are ever written to `infra.json`**. Specifically, container specs, container statuses, images, execution arguments, commands, environment variables, secrets, volumes, annotations, and labels are completely omitted.
+To guarantee strict data hygiene, **no other pod fields are ever written to `infra.json`**. Specifically, container specs, container statuses, images, execution arguments, commands, environment variables, secrets, volumes, annotations, and labels are completely omitted. (`clusterName` lives on the common event envelope in Section 2 rather than inside `ScrapedPodPayload`.)
 
 #### `ScrapedPodPayload` Fields
 
@@ -176,12 +197,13 @@ To guarantee strict data hygiene, **no other pod fields are ever written to `inf
 | `resourceRequest` | `map[string]Quantity` | **Yes** | Effective pod resource requests (e.g., `{"cpu": "1", "memory": "11Gi"}`). Computed from the pod spec with `resource.PodRequests` from `k8s.io/component-helpers`, the helper kube-scheduler uses to fit a pending pod:<br>$\text{Request}(r) = \max\Big(\sum_{c \in \text{Containers}} \text{Container}_c(r) + \sum_{s \in \text{Sidecars}} \text{Sidecar}_s(r),\; \max_{i \in \text{Init}}\big(\text{Init}_i(r) + \sum_{s \in \text{Sidecars listed before } i} \text{Sidecar}_s(r)\big)\Big) + \text{PodOverhead}(r)$<br>$\text{Sidecars}$ are the init containers with `restartPolicy: Always`, and $\text{Init}$ are the other init containers, in `spec.initContainers` order. When pod-level `spec.resources.requests` sets a resource, that value replaces the $\max$ term for it. |
 | `schedulingTime` | `string` (RFC3339 UTC) | Optional | Timestamp when the pod was scheduled onto its node, extracted from the `PodScheduled` condition's `lastTransitionTime` (falling back to `status.startTime` or `metadata.creationTimestamp`). Preserved across later pod status updates. |
 | `firstNoticeTime` | `string` (RFC3339 UTC) | **Yes** | Timestamp when the scraper first observed the scheduled pod (via watch or periodic scrape). |
-| `deletionTime` | `string` (RFC3339 UTC) | Optional | Present on `"Deleted"` events. Timestamp when the pod was deleted (`metadata.deletionTimestamp` if set on the watch event, or watch `DELETED` arrival time). |
+| `deletionTime` | `string` (RFC3339 UTC) | Optional | Present on `"Deleted"` events. Timestamp when the pod released its node resources: the latest main-container `terminated.finishedAt` once all main containers have terminated, falling back to watch/scrape observation time (ignoring `initContainerStatuses` and `metadata.deletionTimestamp`). |
 | `workloadName` | `string` | Optional | Kueue `Workload` object name backing this pod (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). Present only for pods belonging to a Kueue-managed workflow or `PodGroup`; omitted for non-Kueue system/DaemonSet/unmanaged pods so `testrunner.py` separates $t_0$ Kueue `PodGroup` workloads from `infra-pods`. |
 | `ownerKind` | `string` | Optional | Top-level Kueue workflow owner kind (`"JobSet"`, `"Job"`, `"LeaderWorkerSet"`, `"Deployment"`, `"RayJob"`, `"RayCluster"`, `"Pod"`, or `"PodGroup"`). Omitted for non-Kueue pods. |
 | `ownerName` | `string` | Optional | Top-level Kueue workflow owner name (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). Omitted for non-Kueue pods. |
 | `podSetName` | `string` | Optional | Kueue `PodSet` / `replicatedJob` / `role-hash` identifier within the parent workflow or `PodGroup` (user-chosen `replicatedJob` / Ray worker-group names are hashed to `r-<8-hex>` when `--hash-names` is enabled, while fixed controller names `main`/`head`/`leader`/`worker`/`submitter`/`default` and 8-char hex role-hashes stay plain). |
 | `isTAS` | `boolean` | Optional | `true` when the pod or its backing Kueue `Workload` uses Topology-Aware Scheduling (`TAS`); omitted when `false`. |
+| `multiKueueOrigin` | `string` | Optional | MultiKueue origin tag (`kueue.x-k8s.io/multikueue-origin`) inherited from the Pod or its backing worker `Workload`. |
 
 #### On-Disk Single-Line Examples (`New` and `Deleted` Pod Events in `infra.json`):
 ```json
@@ -226,13 +248,22 @@ stateDiagram-v2
 
 ### 4.2 `WorkflowPayload` Schema (`payload` in `workflows.json`)
 
+(`clusterName` lives on the common event envelope in Section 2 rather than inside `WorkflowPayload`.)
+
 | Field | JSON Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `objectKind` | `string` | **Yes** | One of `"Job"`, `"JobSet"`, `"LeaderWorkerSet"`, `"Deployment"`, `"RayJob"`, `"RayCluster"`, `"Pod"`. |
 | `name` | `string` | **Yes** | Workflow object name (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). |
 | `namespace` | `string` | **Yes** | Plain (unhashed) namespace name. |
 | `creationTime` | `string` (RFC3339 UTC) | **Yes** | `metadata.creationTimestamp` of the workflow object. |
-| `localQueueName` | `string` | **Yes** | Plain (unhashed) Kueue `LocalQueue` name extracted from `kueue.x-k8s.io/queue-name` (on the object's labels/annotations, pod template labels, or inherited from the parent `JobSet` for child `Job`s). Empty string `""` if the object is not associated with a Kueue queue. |
+| `localQueueName` | `string` | **Yes** | Plain (unhashed) Kueue `LocalQueue` name extracted from `kueue.x-k8s.io/queue-name` (on the object's labels/annotations, pod template labels, or inherited from the parent `JobSet`/`RayJob` for child `Job`s/`RayCluster`s). Empty string `""` if the object is not associated with a Kueue queue. |
+| `workloadName` | `string` | Optional | Kueue `Workload` name backing this workflow (from `kueue.x-k8s.io/prebuilt-workload-name` on MultiKueue worker objects, or resolved from observed `Workload`s; hashed to `h-<32-hex>` when `--hash-names` is enabled). |
+| `prebuiltWorkloadName` | `string` | Optional | Prebuilt `Workload` name referenced via `kueue.x-k8s.io/prebuilt-workload-name` on worker cluster objects (hashed when `--hash-names` is enabled). Matches the management `Workload`'s `workloadName`. |
+| `managedBy` | `string` | Optional | External controller delegation field (`spec.managedBy` on `Job`, `JobSet`, `RayJob`, `RayCluster`, e.g., `"kueue.x-k8s.io/multikueue"` on management cluster submissions). |
+| `assignedClusterName` | `string` | Optional | Plain worker cluster name (`workload.status.clusterName`) where the backing management `Workload` was admitted via MultiKueue, once observed on the management cluster (cleared after eviction when `status.clusterName` is cleared for failover). |
+| `nominatedClusterNames` | `string[]` | Optional | Candidate worker cluster names (`workload.status.nominatedClusterNames`) nominated by MultiKueue on the management cluster. |
+| `multiKueueOrigin` | `string` | Optional | Controller origin label (`kueue.x-k8s.io/multikueue-origin`, e.g., `"multikueue"`) stamped on worker objects by MultiKueue. |
+| `multiKueueOriginUID` | `string` | Optional | Cross-cluster workflow UID correlation token: on MultiKueue worker objects carrying `kueue.x-k8s.io/multikueue-origin-uid` (e.g., `LeaderWorkerSet`), records that origin UID; on management MultiKueue objects, records `metadata.uid`. Always `h-<32-hex>` hashed via HMAC-SHA256 when `--hash-names` is enabled (and raw `kueue.x-k8s.io/multikueue-origin-uid` annotation is still stripped from `payload.object.metadata.annotations`). |
 | `replicas` | `integer` | Optional (`Deployment`) | Desired replica count (`spec.replicas`, defaulting to `1` when unset; `0` on scale-to-zero) recorded on `Deployment` events (`"New"`, `"Update"`, `"Deleted"`). Omitted for non-`Deployment` kinds. |
 | `readyReplicas` | `integer` | Optional (`Deployment`) | Observed `status.readyReplicas` at the event timestamp. At $t_0$ (`"New"`), this captures full vs. partial $t_0$ admission (for example `readyReplicas: 4` with `replicas: 6` when 4 pods are running and 2 remain Kueue-gated). Omitted for non-`Deployment` kinds. |
 | `paused` | `boolean` | Optional (`Deployment`) | Observed `spec.paused` flag on `Deployment` events (`true` when rollouts are paused; `false` otherwise). Omitted for non-`Deployment` kinds. |
@@ -245,43 +276,45 @@ stateDiagram-v2
 Every workflow object in `workflows.json` is sanitized before being hashed for change detection or written to disk:
 
 1. **Container Image, Command, WorkingDir, Ports & Names**:
-   - All `containers`, `initContainers`, and `ephemeralContainers` (as well as `RayCluster` `autoscalerOptions.image` and `historyServerOptions.collectorOptions.image` when set) have their `image` replaced with the pause container image (`registry.k8s.io/pause:3.10` by default, configurable via `--pause-image`), and `command`, `workingDir`, `ports`, `terminationMessagePath`, and container/pod DRA `resources.claims` cleared.
+   - All `containers`, `initContainers`, and `ephemeralContainers` (as well as `RayCluster` `autoscalerOptions.image` and `historyServerOptions.collectorOptions.image` when set) have their `image` replaced with the pause container image (`registry.k8s.io/pause:3.10` by default, configurable via `--pause-image`), and `command`, `workingDir`, `ports`, `terminationMessagePath`, and container/pod/`historyServerOptions.collectorOptions` DRA `resources.claims` cleared.
    - When `--hash-names` is enabled, container names (and `ephemeralContainers[].targetContainerName` plus `Job`/`JobSet` `podFailurePolicy.rules[].onExitCodes.containerName`) are deterministically hashed (`h-<32-hex>`).
-   - For `Deployment` objects, before sanitizing `spec.template`, `cluster-scraper` computes a deterministic `th-<16-hex>` digest of `spec.template` (keyed with the per-run HMAC-SHA256 salt when `--hash-names` is enabled) and writes it to `spec.template.metadata.annotations["kueue-optimizer.gke.io/template-hash"]` (and `payload.templateHash`) so rolling upgrades that only change container images, arguments, or environment variables remain distinct in `workflows.json` without leaking sensitive container metadata.
+   - For `Deployment` objects, before sanitizing `spec.template`, `cluster-scraper` computes a deterministic `th-<16-hex>` digest of `spec.template` (keyed with `SensitiveDataHasher` when `--hash-names` is enabled) and writes it to `spec.template.metadata.annotations["kueue-optimizer.gke.io/template-hash"]` (and `payload.templateHash`) so rolling upgrades that only change container images, arguments, or environment variables remain distinct in `workflows.json` without leaking sensitive container metadata.
 2. **Command-Line Arguments & Job Metadata Stripped**:
    - Container and `RayCluster.spec.autoscalerOptions` `args` are set to `nil`.
    - `RayJob.spec.entrypoint`, `RayJob.spec.entrypointResources`, `RayJob.spec.runtimeEnvYAML`, and `RayJob.spec.jobId` are cleared (`""`), and `RayJob.spec.metadata` is set to `nil`.
-   - `RayCluster` head and worker group `rayStartParams` and custom Ray logical `resources` maps are cleared (`nil`).
+   - `RayCluster` head and worker group `rayStartParams`, custom Ray logical `resources` maps, and `workerGroupSpecs[].scaleStrategy.workersToDelete` (raw pod names) are cleared (`nil`).
    - `JobSet` `failurePolicy.rules[].onJobFailureMessagePatterns` is always cleared (`nil`).
 3. **Volumes & ResourceClaims Stripped**:
-   - `spec.volumes`, `spec.resourceClaims`, `spec.resources.claims`, container/`autoscalerOptions` `volumeMounts`, `volumeDevices`, and `resources.claims` are set to `nil`.
+   - `spec.volumes`, `spec.resourceClaims`, `spec.resources.claims`, container/`autoscalerOptions`/`historyServerOptions.collectorOptions` `volumeMounts`, `volumeDevices`, and `resources.claims` are set to `nil`.
    - `LeaderWorkerSet.spec.leaderWorkerTemplate.volumeClaimTemplates` and `JobSet.spec.volumeClaimPolicies` are set to `nil`.
 4. **Secrets, Credentials & Endpoints Stripped**:
-   - `spec.imagePullSecrets`, secret volumes, secret environment references, `RayCluster.spec.gcsFaultToleranceOptions`, `RayCluster.spec.authOptions.secretName`, `RayCluster.spec.networkPolicy`, `HeadGroupSpec.ingressOptions`/`enableIngress`, and `HeadService.spec` `ports`/static IPs/CIDRs/`externalName` (preserving `clusterIP: "None"` for headless services) are cleared.
+   - `spec.imagePullSecrets`, secret volumes, secret environment references, `RayCluster.spec.gcsFaultToleranceOptions`, `RayCluster.spec.authOptions.secretName`, `RayCluster.spec.networkPolicy`, `HeadGroupSpec.ingressOptions`/`enableIngress`, and `HeadService.spec` `ports`/static IPs/CIDRs/`externalName`/`loadBalancerClass` (preserving `clusterIP: "None"` for headless services) are cleared.
 5. **Environment Variables Stripped**:
    - `env` and `envFrom` are omitted across all containers (`containers`, `initContainers`, `ephemeralContainers`), as well as `RayCluster` `autoscalerOptions` (`env`, `envFrom`) and `historyServerOptions.collectorOptions` (`env`).
-6. **Probes, Lifecycle Hooks, Gates, Host Security Profiles, and Pod/JobSet Identity & Network Fields Stripped**:
+6. **Probes, Lifecycle Hooks, Gates, Admission-Injected Template Metadata, Host Security Profiles, and Pod/JobSet Identity & Network Fields Stripped**:
    - Container `livenessProbe`, `readinessProbe`, `startupProbe`, and `lifecycle` (`postStart` / `preStop`) fields are omitted across `containers`, `initContainers`, and `ephemeralContainers`.
    - `spec.readinessGates` and non-Kueue `spec.schedulingGates` (outside `kueue.x-k8s.io/`) are stripped; `spec.schedulingGroup.podGroupName` is hashed under `--hash-names`.
+   - On workflow `PodTemplateSpec`s (for `Job`, `JobSet`, `LeaderWorkerSet`, `Deployment`, `RayJob`, `RayCluster`), Kueue admission-injected template fields (`kueue.x-k8s.io/topology` scheduling gate and `kueue.x-k8s.io/{workload,cluster-queue-name,local-queue-name,podset}` template metadata) are stripped so replayed $t_0$ workflows do not retain stale prior admission state. On non-`Deployment` workflows and standalone `Pod`s, `kueue-optimizer.gke.io/long-running-pod` is also stripped (while preserved on `Deployment`s where it denotes long-running service semantics).
    - Localhost `seccompProfile` / `appArmorProfile` paths, `seLinuxOptions`, `sysctls`, and `windowsOptions` (`gmsaCredentialSpec*`, `runAsUserName`) are cleared on `PodSecurityContext`, container `SecurityContext`, and `RayCluster.spec.autoscalerOptions.securityContext`.
    - Pod `serviceAccountName` (and legacy `serviceAccount`), `hostname`, `hostnameOverride`, `subdomain`, `hostAliases`, and `dnsConfig` fields, as well as `JobSet.spec.network.subdomain`, are omitted.
 7. **Annotation Filtering**:
    - Applied to top-level `metadata.annotations` and nested `JobTemplateSpec`, `PodTemplateSpec`, and `Service` `metadata.annotations`.
-   - **Allowed domains** (exact or subdomain, case-insensitive): `kubernetes.io`, `k8s.io`, `x-k8s.io`, `kueue-optimizer.gke.io`. Custom domains (even if containing `k8s` or `kubernetes` as substrings) and unprefixed keys are stripped.
-   - **Sensitive denylist** (always stripped even under allowed domains): `kubectl.kubernetes.io/last-applied-configuration`, `kubectl.kubernetes.io/default-container`, `kubectl.kubernetes.io/default-logs-container`, `deployment.kubernetes.io/revision`, `kubernetes.io/change-cause`, `kubernetes.io/created-by`, `kubernetes.io/description`, `kubernetes.io/service-account.name`, `kubernetes.io/service-account.uid`, `pod.alpha.kubernetes.io/init-containers`, `pod.beta.kubernetes.io/init-containers`, `pod.alpha.kubernetes.io/init-container-statuses`, `pod.beta.kubernetes.io/init-container-statuses`, `csi.volume.kubernetes.io/nodeid`, `alpha.kubernetes.io/provided-node-ip`, `kueue.x-k8s.io/multikueue-origin-uid`, `scheduler.alpha.kubernetes.io/node-selector`, `provreq.kueue.x-k8s.io/*`, `seccomp.security.alpha.kubernetes.io/*`, `container.seccomp.security.alpha.kubernetes.io/*`, `apparmor.security.beta.kubernetes.io/*`, `container.apparmor.security.beta.kubernetes.io/*`.
-   - **Hashed annotation values (when `--hash-names` is enabled)**: Workload-referencing annotations (including `kueue.x-k8s.io/podset-group-name`) use `h-<32-hex>`, and `jobset.sigs.k8s.io/replicatedjob-name`, `jobset.sigs.k8s.io/group-name`, and `kueue.x-k8s.io/podset` use `r-<8-hex>`.
-8. **Salted Deterministic Label Value, Taint/Toleration & PodSet Name Hashing (When `--hash-names` Is Enabled)**:
-   - **Only label & taint/toleration values are hashed**: Matching labels, taints, and tolerations have their **values** replaced with `h-<first-32-hex-chars>` (34 characters `<= 63`-char Kubernetes label limit) — or `r-<8-hex>` for `jobset.sigs.k8s.io/replicatedjob-name`, `jobset.sigs.k8s.io/group-name`, `kueue.x-k8s.io/podset`, and `ray.io/group`; **keys** are never hashed.
-   - **Key management**: When `--hash-names` is enabled, `Scraper` initializes `SensitiveDataHasher` with a fresh in-memory 256-bit `crypto/rand` key (never logged or written to disk) to compute `HMAC-SHA256` digests. When `--hash-names` is disabled, `NoopHasher` leaves names and label values unchanged.
+   - **Allowed domains** (exact or subdomain, case-insensitive): `kubernetes.io`, `k8s.io`, `x-k8s.io`, `kueue-optimizer.gke.io`, excluding denied domains `cluster.x-k8s.io` and `multicluster.x-k8s.io`. Custom domains (even if containing `k8s` or `kubernetes` as substrings) and unprefixed keys are stripped.
+   - **Sensitive & chamber-internal denylist** (always stripped even under allowed domains): `kubectl.kubernetes.io/last-applied-configuration`, `kubectl.kubernetes.io/default-container`, `kubectl.kubernetes.io/default-logs-container`, `deployment.kubernetes.io/revision`, `kubernetes.io/change-cause`, `kubernetes.io/created-by`, `kubernetes.io/description`, `kubernetes.io/service-account.name`, `kubernetes.io/service-account.uid`, `pod.alpha.kubernetes.io/init-containers`, `pod.beta.kubernetes.io/init-containers`, `pod.alpha.kubernetes.io/init-container-statuses`, `pod.beta.kubernetes.io/init-container-statuses`, `csi.volume.kubernetes.io/nodeid`, `alpha.kubernetes.io/provided-node-ip`, `kueue.x-k8s.io/multikueue-origin-uid`, `kueue.x-k8s.io/podset-topology-spreading`, `leaderworkerset.sigs.k8s.io/group-restart-counts`, `leaderworkerset.sigs.k8s.io/group-recreate-pending`, `kueue-optimizer.gke.io/t0-completion-hold`, `kueue-optimizer.gke.io/t0-released`, `kueue-optimizer.gke.io/t0-bootstrap-hold`, `kueue-optimizer.gke.io/testrunner`, `kueue-optimizer.gke.io/preempted-t0-resubmit`, `kueue-optimizer.gke.io/original-name`, `kueue-optimizer.gke.io/original-namespace`, `scheduler.alpha.kubernetes.io/node-selector`, `provreq.kueue.x-k8s.io/*`, `seccomp.security.alpha.kubernetes.io/*`, `container.seccomp.security.alpha.kubernetes.io/*`, `apparmor.security.beta.kubernetes.io/*`, `container.apparmor.security.beta.kubernetes.io/*`.
+   - **Hashed annotation values (when `--hash-names` is enabled)**: Workload-referencing annotations (including `kueue.x-k8s.io/podset-group-name`, `kueue.x-k8s.io/job-uid`, `leaderworkerset.sigs.k8s.io/group-key`, `leaderworkerset.sigs.k8s.io/subgroup-key`) use `h-<32-hex>`, and `jobset.sigs.k8s.io/replicatedjob-name`, `jobset.sigs.k8s.io/group-name`, and `kueue.x-k8s.io/podset` use `r-<8-hex>`.
+8. **Cloud/Cluster Label Stripping & Salted Deterministic Label Value, Taint/Toleration & PodSet Name Hashing**:
+   - **Cloud/cluster-identifying labels always stripped (before hashing)**: Keys such as `cloud.google.com/gke-cluster-name`, `topology.gke.io/cluster`, `project.cloud.google.com/id`, `cloud.google.com/project`, `iam.gke.io/node-service-account`, `alpha.eksctl.io/cluster-name`, and `kubernetes.azure.com/cluster` are stripped across **all** infrastructure objects (`Node`, `Namespace`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`, `RuntimeClass`, `PriorityClass`, `AdmissionCheck`, `MultiKueueConfig`, `MultiKueueCluster`), all workflow metadata/templates/selectors, and `ExecutionTimePayload.podSetAssignments[].topologyAssignment` (preserving `len(valuesPerLevel) == len(levels)`).
+   - **Only label & taint/toleration values are hashed (when `--hash-names` is enabled)**: Matching labels, taints, and tolerations have their **values** replaced with `h-<first-32-hex-chars>` (34 characters `<= 63`-char Kubernetes label limit) — or `r-<8-hex>` for `jobset.sigs.k8s.io/replicatedjob-name`, `jobset.sigs.k8s.io/group-name`, `kueue.x-k8s.io/podset`, and `ray.io/group`; **keys** are never hashed.
+   - **Key management**: When `--hash-names` is enabled, `Scraper` initializes `SensitiveDataHasher` with either a fresh in-memory 256-bit `crypto/rand` key (default) or the explicit shared salt from `KUEUE_OPTIMIZER_HASH_SALT` (see Section 6.1; minimum 16 non-whitespace characters, never logged or written to disk) to compute `HMAC-SHA256` digests. When `--hash-names` is disabled, `NoopHasher` leaves names and label values unchanged.
    - **Where applied (values only)**: Top-level `metadata.labels`, nested `JobTemplateSpec` / `PodTemplateSpec` / `Ray` group `labels`, `spec.selector` (`matchLabels` values and `matchExpressions[].values`), `HeadService.spec.selector`, `RayJob.spec.clusterSelector`, `PodSpec` scheduling constraints (`nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`), and infrastructure taints/tolerations (`Node.spec.taints`, `ResourceFlavor.spec.nodeTaints`/`tolerations`, `RuntimeClass.scheduling.tolerations`).
    - **Matched keys**:
      - Organizational/identity keys (unprefixed or `<domain>/<name>`, applied to both infrastructure and workflows): `owner`, `team`, `customer`, `client`, `user`, `username`, `author`, `creator`, `maintainer`, `contact`, `email`, `department`, `org`, `organization`, `cost-center`, `cost_center`, `costcenter`, `billing`, `project`, `account`, `tenant`.
      - Exact workflow-only app/service/ML keys (applied strictly on workflow metadata/templates/selectors so Node/hardware labels like `gpu.nvidia.com/model` stay plain): `app.kubernetes.io/part-of`, `app.kubernetes.io/component`, `app.kubernetes.io/managed-by`, `helm.sh/chart`, `service`, `part-of`, `component`, `managed-by`, `chart`, `release`, `model`, `experiment`, `workload`, `run`, `run-id`, `run_id`.
-     - Workload-referencing label keys and PodSet-referencing label keys (see Section 6 table).
+     - Workload-referencing label keys (including `kueue.x-k8s.io/multikueue-origin-uid`) and PodSet-referencing label keys (see Section 6 table).
      - Any additional keys or `<domain>/*` patterns passed via `--extra-hash-labels` (applied to both infrastructure and workflows, including taints and tolerations).
    - **User-chosen PodSet / ReplicatedJob / Ray Worker-Group names**: Hashed consistently to `r-<8-hex>` (10 chars, preserving JobSet 63-char child Pod DNS limits) across `JobSet` (`replicatedJobs[].name`, `groupName`, `dependsOn[].name`, `successPolicy.targetReplicatedJobs`, `failurePolicy.rules[].targetReplicatedJobs`), `RayCluster`/`RayJob` (`workerGroupSpecs[].groupName`), `PodSetAssignments[].name`, and `ScrapedPodPayload.podSetName`. `JobSet.spec.coordinator` is cleared under `--hash-names` (its `<jobset>-<rj>-<j>-<p>.<jobset>` label would exceed 63 bytes with 34-char hashed JobSet names and is unused by Kueue scheduling), and `FailurePolicyRule.name` is hashed to hyphen-free `h_<32-hex>`. Fixed controller role names (`main`, `head`, `leader`, `worker`, `submitter`, `default`) remain plain everywhere; 8-char hex Kueue `PodGroup` role-hashes remain plain strictly on `PodGroup` workloads (not on user-chosen `JobSet`/`Ray` names).
 9. **Status, ManagedFields, Finalizers & UIDs Stripped**:
-   - `.status`, `metadata.managedFields`, and `metadata.finalizers` are always removed so only the submitted specification is stored. When `--hash-names` is enabled, `metadata.uid` and `ownerReferences[].uid` (across both workflow and infrastructure objects) are also cleared so traces cannot be correlated back to live cluster audit logs.
+   - `.status`, `metadata.managedFields`, `metadata.finalizers`, and `Namespace.spec.finalizers` are always removed so only the submitted specification is stored. When `--hash-names` is enabled, `metadata.uid` and `ownerReferences[].uid` (across both workflow and infrastructure objects) are also cleared so traces cannot be correlated back to live cluster audit logs.
 
 ### 4.4 On-Disk Single-Line Examples (`New` and `Update` `JobSet` Events in `workflows.json`)
 
@@ -317,19 +350,28 @@ stateDiagram-v2
 
 ### 5.2 `ExecutionTimePayload` Schema (`payload` in `execution-time.json`)
 
+(`clusterName` lives on the common event envelope in Section 2 rather than inside `ExecutionTimePayload`.)
+
 | Field | JSON Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `executionType` | `string` | On execution completion | `"Partial"` on `"PartialExecution"` events; `"Full"` on `"FullExecution"` events; omitted on `"Admitted"` events. |
-| `workloadName` | `string` | **Yes** | Kueue `Workload` object name (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). |
+| `workloadName` | `string` | **Yes** | Kueue `Workload` object name (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). In MultiKueue, management and worker `Workload`s share the exact same `(namespace, workloadName)`. |
+| `workloadUID` | `string` | Optional | Kueue `Workload` `metadata.uid` (hashed to `h-<32-hex>` when `--hash-names` is enabled). |
 | `namespace` | `string` | **Yes** | Plain (unhashed) namespace name. |
-| `ownerKind` | `string` | Optional | Kind of the owning workflow object (e.g., `"JobSet"`, `"Job"`, `"LeaderWorkerSet"`, `"Deployment"`, `"RayJob"`, `"RayCluster"`, `"Pod"`). |
+| `ownerKind` | `string` | Optional | Kind of the owning workflow object (e.g., `"JobSet"`, `"Job"`, `"LeaderWorkerSet"`, `"Deployment"`, `"RayJob"`, `"RayCluster"`, `"Pod"`). Note: on MultiKueue worker clusters before the remote owner object is synced by `SyncJob`, owner fields are optional and automatically backfilled when the remote owner appears. |
 | `ownerName` | `string` | Optional | Name of the owning workflow object (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). |
 | `ownerAPIVersion` | `string` | Optional | API group/version of the owning workflow object (e.g., `"jobset.x-k8s.io/v1alpha2"`). |
 | `localQueueName` | `string` | Optional | Plain (unhashed) `LocalQueue` name (`workload.spec.queueName`). |
 | `clusterQueueName` | `string` | Optional | Plain (unhashed) `ClusterQueue` name (`workload.status.admission.clusterQueue`). |
+| `assignedClusterName` | `string` | Optional | Plain worker cluster name (`workload.status.clusterName`) selected by MultiKueue on the management cluster. Preserved on the eviction `PartialExecution` event itself, then cleared once eviction is recorded and `workload.status.clusterName` is cleared for failover (so `assignedClusterName` and `nominatedClusterNames` are never stale-co-emitted). |
+| `nominatedClusterNames` | `string[]` | Optional | Plain candidate worker cluster names (`workload.status.nominatedClusterNames`) nominated by MultiKueue on the management cluster. |
+| `multiKueueOrigin` | `string` | Optional | Controller origin label (`kueue.x-k8s.io/multikueue-origin`) present on MultiKueue worker `Workload`s. |
+| `multiKueueOriginUID` | `string` | Optional | Cross-cluster origin UID token (`kueue.x-k8s.io/multikueue-origin-uid` when present on the `Workload` or inherited from its worker owner object; hashed to `h-<32-hex>` when `--hash-names` is enabled). |
+| `prebuiltWorkloadName` | `string` | Optional | Prebuilt `Workload` name (`kueue.x-k8s.io/prebuilt-workload-name` when observed on the `Workload` or its worker owner workflow; hashed when `--hash-names` is enabled). |
+| `admissionChecks` | `array<ScrapedAdmissionCheckState>` | Optional | Scheduling-relevant summary of `workload.status.admissionChecks[]` (`{name, state, lastTransitionTime}` — omits free-form `message` strings). |
 | `priorityClassName` | `string` | Optional | Plain (unhashed) `WorkloadPriorityClass` / `PriorityClass` name (`workload.spec.priorityClassRef.name` or `kueue.x-k8s.io/priority-class`). |
 | `priority` | `integer` (`int32`) | Optional | Effective integer priority (`workload.spec.priority`). |
-| `podSetAssignments` | `array<PodSetAssignment>` | Optional | Kueue `status.admission.podSetAssignments` (flavors, exact `resourceUsage`, and sanitized `topologyAssignment` with sensitive topology label values hashed when `--hash-names` is enabled). |
+| `podSetAssignments` | `array<PodSetAssignment>` | Optional | Kueue `status.admission.podSetAssignments` (flavors, exact `resourceUsage`, and sanitized `topologyAssignment` with denied cloud/cluster topology labels stripped and sensitive topology label values hashed when `--hash-names` is enabled). |
 | `unhealthyNodes` | `array<string>` | Optional | Node names observed in `workload.status.unhealthyNodes` during Kueue TAS failed-node replacement or eviction. |
 | `creationTime` | `string` (RFC3339 UTC) | **Yes** | `metadata.creationTimestamp` of the Kueue `Workload`. |
 | `admittedTime` | `string` (RFC3339 UTC) | **Yes** | Timestamp when the `Workload` was admitted (`Admitted` condition `lastTransitionTime`). |
@@ -343,7 +385,7 @@ stateDiagram-v2
 | `trueDurationSeconds` | `number` (`float64`) | Optional | Explicit true uninterrupted execution duration in seconds (populated from `kueue-optimizer.gke.io/true-execution-time-seconds` or trace post-processing). Used by `testrunner.py` when replaying workloads that only recorded `PartialExecution` (`trueDurationSeconds > observed partial duration`). |
 | `missingDurationMultiplier` | `number` (`float64`) | Optional | Per-workload multiplier (`> 1.0`, populated from `kueue-optimizer.gke.io/missing-duration-multiplier` or trace post-processing) applied to `max(partial_durations_sec)` when `FullExecution` and `trueDurationSeconds` are absent. |
 | `reason` | `string` | Optional | Kubernetes condition `reason` (e.g., `"Admitted"`, `"InClusterQueue"`, `"NodeFailures"`, `"PodsReadyTimeout"`, `"ScrapeEnded"`, `"Succeeded"`). |
-| `message` | `string` | Optional | Human-readable Kubernetes condition `message` (omitted for condition-derived events when `--hash-names` is enabled to prevent leaking raw UIDs, JobUIDs, or free-form error strings; structured `reason` and `interruptionReason` remain intact). |
+| `message` | `string` | Optional | Human-readable Kubernetes condition `message`: fully redacted (omitted) when `--hash-names` is enabled; under `--hash-names=false`, embedded URLs, IPv4 addresses, and bearer/key tokens are scrubbed to `[REDACTED]` (structured `reason` and `interruptionReason` always remain intact; always use `--hash-names` before external trace sharing). |
 
 ### 5.3 Replay Duration Resolution for Interrupted (`PartialExecution`-Only) Workloads
 
@@ -369,15 +411,15 @@ Workloads that recorded a `FullExecution` always use `FullExecution` (`full_dura
 
 ## 6. Salted HMAC-SHA256 Name & Label Anonymization (`--hash-names` / `--sha256-names`)
 
-- **Disabled (`--hash-names=false`, default)**: `Scraper` uses `NoopHasher`; names and label values remain in plain text (`--extra-hash-labels` requires `--hash-names`).
-- **Enabled (`--hash-names` / `--sha256-names`)**: `Scraper` uses a per-run 256-bit CSPRNG `HMAC-SHA256` key (`HashName`) to deterministically hash both resource names and label values into the same `h-<32-hex>` format (34 characters `<= 63`-char Kubernetes DNS/label limit) so cross-references between object names and label values match 1-to-1:
+- **Disabled (`--hash-names=false`, default)**: `Scraper` uses `NoopHasher`; names and label values remain in plain text (`--extra-hash-labels` requires `--hash-names`). Always enable `--hash-names` before sharing scraped traces externally.
+- **Enabled (`--hash-names` / `--sha256-names`)**: `Scraper` uses a per-run 256-bit CSPRNG `HMAC-SHA256` key (or an explicit shared `KUEUE_OPTIMIZER_HASH_SALT` >= 16 non-whitespace chars for cross-cluster captures; see Section 6.1) to deterministically hash both resource names and label values into the same `h-<32-hex>` format (34 characters `<= 63`-char Kubernetes DNS/label limit) so cross-references between object names and label values match 1-to-1:
   - **Workload/workflow/pod names** (plus `ownerReferences` and name-holding annotations).
   - **Sensitive, workload-referencing, and `--extra-hash-labels` label values** (label keys are never hashed).
-- **Infrastructure names**: Always kept in plain text so cluster topology and queue hierarchy remain directly inspectable.
+- **Infrastructure & topology names (intentionally plaintext under `--hash-names=true`)**: Infrastructure object names (`Node.metadata.name`, `Namespace`, queues, cohorts, flavors, topologies, priority/runtime classes, `AdmissionCheck`, `MultiKueueConfig`, and `MultiKueueCluster.metadata.name`) and nodepool/region/zone labels (`cloud.google.com/gke-nodepool`, `topology.kubernetes.io/region`, `topology.kubernetes.io/zone`) remain in plain text so cluster topology, nodepool layout, queue hierarchy, and MultiKueue federation links stay directly inspectable. Cloud/cluster-identifying labels (`cloud.google.com/gke-cluster-name`, `topology.gke.io/cluster`, `project.cloud.google.com/id`, `iam.gke.io/node-service-account`, etc.) are always stripped regardless of `--hash-names`.
 
 | Object Kind | Hashed When `--hash-names` Is Enabled? | Cross-References Also Hashed |
 | :--- | :--- | :--- |
-| `Node` | **Never hashed** (plain name) | `ScrapedPodPayload.placement` (`spec.nodeName`) is also kept plain |
+| `Node` | **Never hashed** (plain name) | `ScrapedPodPayload.placement` (`spec.nodeName`) is also kept plain; `cloud.google.com/gke-nodepool` and `topology.kubernetes.io/{region,zone}` remain plain |
 | `Namespace` | **Never hashed** (plain name) | `metadata.namespace` across all events is kept plain |
 | `ClusterQueue` | **Never hashed** (plain name) | `ExecutionTimePayload.clusterQueueName` is kept plain |
 | `Cohort` | **Never hashed** (plain name) | `ClusterQueue.spec.cohortName` and `Cohort.spec.parentName` are kept plain |
@@ -386,14 +428,44 @@ Workloads that recorded a `FullExecution` always use `FullExecution` (`full_dura
 | `Topology` | **Never hashed** (plain name) | Topology references in `ResourceFlavor` are kept plain |
 | `WorkloadPriorityClass` | **Never hashed** (plain name) | `kueue.x-k8s.io/priority-class` label values on workflows/pods are kept plain |
 | `RuntimeClass` | **Never hashed** (plain name) | `spec.runtimeClassName` references in pod templates are kept plain |
-| `Workload` | **SHA-256 hashed** | `ExecutionTimePayload.workloadName`, `kueue.x-k8s.io/workload`, `kueue.x-k8s.io/workload-slice-name`, `kueue.x-k8s.io/workload-slice-replacement-for`, `kueue.x-k8s.io/podset-group-name` (free-form condition `message` redacted) |
+| `PriorityClass` | **Never hashed** (plain name) | `spec.priorityClassName` references in pod templates are kept plain |
+| `AdmissionCheck` | **Never hashed** (plain name) | `ClusterQueue.spec.admissionChecksStrategy` and `ExecutionTimePayload.admissionChecks[].name` are kept plain; `parameters.name` is kept plain for `MultiKueueConfig` and hashed for `ProvisioningRequestConfig` (all other parameter kinds are stripped) |
+| `MultiKueueConfig` | **Never hashed** (plain name) | `AdmissionCheck.spec.parameters.name` is kept plain |
+| `MultiKueueCluster` | **Never hashed** (plain name) | `MultiKueueConfig.spec.clusters`, `assignedClusterName`, and `nominatedClusterNames` keep plain worker cluster names |
+| `Workload` | **SHA-256 hashed** | `ExecutionTimePayload.workloadName`, `ExecutionTimePayload.workloadUID`, `ExecutionTimePayload.prebuiltWorkloadName`, `ExecutionTimePayload.multiKueueOriginUID`, `WorkflowPayload.workloadName`, `WorkflowPayload.prebuiltWorkloadName`, `WorkflowPayload.multiKueueOriginUID`, `kueue.x-k8s.io/workload`, `kueue.x-k8s.io/prebuilt-workload-name`, `kueue.x-k8s.io/workload-slice-name`, `kueue.x-k8s.io/workload-slice-replacement-for`, `kueue.x-k8s.io/podset-group-name`, `kueue.x-k8s.io/job-uid`, `kueue.x-k8s.io/job-owner-name`, `kueue.x-k8s.io/multikueue-origin-uid` (free-form condition `message` redacted) |
 | `Pod` | **SHA-256 hashed** | `ScrapedPodPayload.name`, `WorkflowPayload.name`, `metadata.name`, `metadata.generateName`, container/init/ephemeral `name` & `targetContainerName` |
-| `Job` | **SHA-256 hashed** | `WorkflowPayload.name`, `ExecutionTimePayload.ownerName`, `metadata.ownerReferences`, `job-name`, `batch.kubernetes.io/job-name` |
-| `JobSet` | **SHA-256 hashed** | `WorkflowPayload.name`, `ExecutionTimePayload.ownerName`, `metadata.ownerReferences`, `jobset.sigs.k8s.io/jobset-name`, `jobset.sigs.k8s.io/jobset-uid`, `jobset.sigs.k8s.io/coordinator`, `alpha.jobset.sigs.k8s.io/namespaced-job`; user-chosen `replicatedJobs[].name`/`groupName`, `dependsOn[].name`, `successPolicy`/`failurePolicy` targets, `jobset.sigs.k8s.io/replicatedjob-name`, `jobset.sigs.k8s.io/group-name`, `kueue.x-k8s.io/podset`, `PodSetAssignments[].name`, and `ScrapedPodPayload.podSetName` hashed to `r-<8-hex>` (`spec.coordinator` cleared) |
-| `LeaderWorkerSet` | **SHA-256 hashed** | `WorkflowPayload.name`, `ExecutionTimePayload.ownerName`, `metadata.ownerReferences`, `leaderworkerset.sigs.k8s.io/name`, `leaderworkerset.sigs.k8s.io/leader-name`, `leaderworkerset.sigs.k8s.io/leader-address` |
+| `Job` | **SHA-256 hashed** | `WorkflowPayload.name`, `ExecutionTimePayload.ownerName`, `metadata.ownerReferences`, `job-name`, `batch.kubernetes.io/job-name`, `controller-uid`, `batch.kubernetes.io/controller-uid` |
+| `JobSet` | **SHA-256 hashed** | `WorkflowPayload.name`, `ExecutionTimePayload.ownerName`, `metadata.ownerReferences`, `jobset.sigs.k8s.io/jobset-name`, `jobset.sigs.k8s.io/jobset-uid`, `jobset.sigs.k8s.io/job-key`, `jobset.sigs.k8s.io/coordinator`, `alpha.jobset.sigs.k8s.io/namespaced-job`; user-chosen `replicatedJobs[].name`/`groupName`, `dependsOn[].name`, `successPolicy`/`failurePolicy` targets, `jobset.sigs.k8s.io/replicatedjob-name`, `jobset.sigs.k8s.io/group-name`, `kueue.x-k8s.io/podset`, `PodSetAssignments[].name`, and `ScrapedPodPayload.podSetName` hashed to `r-<8-hex>` (`spec.coordinator` cleared) |
+| `LeaderWorkerSet` | **SHA-256 hashed** | `WorkflowPayload.name`, `ExecutionTimePayload.ownerName`, `metadata.ownerReferences`, `leaderworkerset.sigs.k8s.io/name`, `leaderworkerset.sigs.k8s.io/leader-name`, `leaderworkerset.sigs.k8s.io/leader-address`, `leaderworkerset.sigs.k8s.io/group-key`, `leaderworkerset.sigs.k8s.io/subgroup-key` |
 | `Deployment` | **SHA-256 hashed** | `WorkflowPayload.name`, `ExecutionTimePayload.ownerName`, `metadata.ownerReferences`, `app`, `app.kubernetes.io/name`, `app.kubernetes.io/instance` |
 | `RayJob` | **SHA-256 hashed** | `WorkflowPayload.name`, `ExecutionTimePayload.ownerName`, `metadata.ownerReferences`, `ray.io/cluster`; `workerGroupSpecs[].groupName` & `ray.io/group` hashed to `r-<8-hex>` |
 | `RayCluster` | **SHA-256 hashed** | `WorkflowPayload.name`, `ExecutionTimePayload.ownerName`, `metadata.ownerReferences`, `ray.io/cluster`; `workerGroupSpecs[].groupName` & `ray.io/group` hashed to `r-<8-hex>` |
+
+### 6.1 Connecting Worker Cluster Workloads to Management Cluster Representations
+
+When running `cluster-scraper` against both the **management** cluster (`--cluster-name management`) and **worker** clusters (`--cluster-name worker-01`, ...), traces join deterministically without exposing any secrets or connection endpoints:
+
+```mermaid
+flowchart LR
+    MgrWF["Management Workflow (workflows.json)\nclusterName='management', managedBy='kueue.x-k8s.io/multikueue'\nname=js-01, workloadName=jobset-js-01-3165a,\nassignedClusterName='worker-01'"]
+    MgrWL["Management Workload (execution-time.json)\nclusterName='management'\nnamespace='ai-lab', workloadName='jobset-js-01-3165a'\nassignedClusterName='worker-01', nominatedClusterNames=[...]"]
+    WrkWL["Worker Workload (execution-time.json)\nclusterName='worker-01', multiKueueOrigin='multikueue'\nnamespace='ai-lab', workloadName='jobset-js-01-3165a'"]
+    WrkWF["Worker Workflow (workflows.json)\nclusterName='worker-01', multiKueueOrigin='multikueue'\nname=js-01, prebuiltWorkloadName='jobset-js-01-3165a'"]
+
+    MgrWF <-->|"namespace + name / workloadName"| MgrWL
+    MgrWL <-->|"namespace + workloadName +\nMgr.assignedClusterName == Wrk.clusterName"| WrkWL
+    WrkWL <-->|"namespace + workloadName == prebuiltWorkloadName"| WrkWF
+```
+
+1. **Primary Join Key (Works Across All Supported APIs)**:
+   - `manager_exec.payload.namespace == worker_exec.payload.namespace` AND `manager_exec.payload.workloadName == worker_exec.payload.workloadName`
+   - `manager_exec.payload.assignedClusterName == worker_exec.clusterName` (and equals `MultiKueueCluster.metadata.name` in management `infra.json`)
+   - In `workflows.json`: `worker_wf.payload.prebuiltWorkloadName == manager_wf.payload.workloadName == manager_exec.payload.workloadName` and `(worker_wf.payload.namespace, worker_wf.payload.objectKind, worker_wf.payload.name) == (manager_wf.payload.namespace, manager_wf.payload.objectKind, manager_wf.payload.name)`
+2. **Origin & UID Verification**:
+   - Worker objects carry `multiKueueOrigin` matching the management controller's `Configuration.multiKueue.origin` (default `"multikueue"`).
+   - For APIs where Kueue stamps `kueue.x-k8s.io/multikueue-origin-uid` (such as `LeaderWorkerSet`), `worker_wf.payload.multiKueueOriginUID == manager_wf.payload.multiKueueOriginUID`.
+3. **Correlating Cross-Cluster Traces Under `--hash-names`**:
+   - By default each `cluster-scraper` invocation generates an independent ephemeral 256-bit `crypto/rand` salt. To link worker and management traces when `--hash-names` is enabled across separate processes without writing keys to logs or traces, set the same `KUEUE_OPTIMIZER_HASH_SALT` environment variable (at least 16 non-whitespace characters, e.g. 32+ random hex bytes from `openssl rand -hex 32`) across the capture processes so `h-<32-hex>` digests match 1-to-1.
 
 ---
 

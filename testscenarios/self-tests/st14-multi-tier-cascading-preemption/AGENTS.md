@@ -15,7 +15,7 @@
 - **Title**: 4-Tier Cascading Preemption Chain (`tier-1 -> tier-2 -> tier-3 -> tier-4`)
 - **Primary Verification Target**: Multi-wave cascading preemptions (`12` total evictions across 3 distinct priority transitions) and time-to-eviction histogram accuracy
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st14` (`--namespace kueue-optimizer-chamber-st14`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16414` | Prometheus `19061` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16414` | Prometheus `19061` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st12-preempt-within-cq-lower-priority`](../st12-preempt-within-cq-lower-priority/AGENTS.md), [`st15-preemption-badput-collapse-stress`](../st15-preemption-badput-collapse-stress/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST14 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st14' (API port 16414, Prom port 19061):
@@ -76,10 +76,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412`
 - **Cross-Examination Assertion**: `Sec 5.3 Total Evictions` scales `3x` from `4` (`st12`) to `~12` (`3` cascades × `4` jobs in `st14`), while `Sec 5.4 EFFECTIVE SAT` drops to `~48%` (`st14`) as aborted intermediate tiers are excluded.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `90%–99% (cluster busy all run)` (`st14`) vs. `80%–95%` (`st12`)
+  - `Sec 5.1 Quota Util`: `90%–99% (cluster busy all run)` (`st14`) vs. `~70%–80% (75.9% theoretical incl. the 4 aborted 8s runs)` (`st12`)
   - `Sec 5.2 Wait Time`: `tier-4 wait < 2.0s` (`st14`) vs. `p-high wait < 2.0s` (`st12`)
   - `Sec 5.3 Evictions`: `~12 evictions (3 cascades x 4)` (`st14`) vs. `4 evictions (4 unique)` (`st12`)
-  - `Sec 5.4 Effective Sat`: `~44%–54% (only tier-4 + active t=42s)` (`st14`) vs. `~68%–88% (after requeue)` (`st12`)
+  - `Sec 5.4 Effective Sat`: `~44%–54% (only tier-4 + active t=42s)` (`st14`) vs. `~62%–69% (69.0% theoretical: 1,280 / 1,856 TPU-s after requeue)` (`st12`)
 
 ### Pair: `st14-multi-tier-cascading-preemption` (`kueue-optimizer-chamber-st14`) ↔ [`st15-preemption-badput-collapse-stress`](../st15-preemption-badput-collapse-stress/AGENTS.md) (`kueue-optimizer-chamber-st15`) — Cascading Mid-Life Preemptions (`st14`) vs. Late 87%-Complete Preemption Collapse (`st15`) Pair
 

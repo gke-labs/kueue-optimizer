@@ -141,6 +141,10 @@ class WorkloadExecutionInfo:
     owner_name: str
     local_queue_name: str = ""
     cluster_queue_name: str = ""
+    assigned_cluster_name: str = ""
+    assigned_cluster_history: list[str] = field(default_factory=list)
+    multi_kueue_origin: str = ""
+    prebuilt_workload_name: str = ""
     priority_class_name: str = ""
     priority: int | None = None
     pod_set_assignments: list[dict[str, Any]] = field(default_factory=list)
@@ -282,6 +286,7 @@ class ExecutionTimeIndex:
     by_owner_kind_name: dict[tuple[str, str, str], WorkloadExecutionInfo] = field(default_factory=dict)
     by_owner_name: dict[tuple[str, str], WorkloadExecutionInfo] = field(default_factory=dict)
     by_workload_name: dict[tuple[str, str], WorkloadExecutionInfo] = field(default_factory=dict)
+    by_prebuilt_workload_name: dict[tuple[str, str], WorkloadExecutionInfo] = field(default_factory=dict)
     by_owner_kind_name_list: dict[tuple[str, str, str], list[WorkloadExecutionInfo]] = field(default_factory=dict)
     by_owner_name_list: dict[tuple[str, str], list[WorkloadExecutionInfo]] = field(default_factory=dict)
     all_workloads: list[WorkloadExecutionInfo] = field(default_factory=list)
@@ -316,6 +321,9 @@ class ExecutionTimeIndex:
         if info is not None:
             return info
         info = self.by_workload_name.get((namespace, name))
+        if info is not None:
+            return info
+        info = self.by_prebuilt_workload_name.get((namespace, name))
         if info is not None:
             return info
         if parent_jobset_name:
@@ -382,6 +390,17 @@ def index_execution_times(
     idx = ExecutionTimeIndex()
     events = load_jsonl_events(execution_time_path, missing_ok=missing_ok)
     idx.total_events = len(events)
+    info_order: dict[int, int] = {}
+
+    def _insert_in_order(bucket: list[WorkloadExecutionInfo], item: WorkloadExecutionInfo) -> None:
+        if any(existing is item for existing in bucket):
+            return
+        item_pos = info_order.get(id(item), len(idx.all_workloads))
+        for i, existing in enumerate(bucket):
+            if info_order.get(id(existing), len(idx.all_workloads)) > item_pos:
+                bucket.insert(i, item)
+                return
+        bucket.append(item)
 
     for ev_idx, ev in enumerate(events):
         ev_type = str(ev.get("eventType") or "")
@@ -424,10 +443,27 @@ def index_execution_times(
         elif wl_name and not info.workload_name:
             info.workload_name = wl_name
 
+        if owner_name and not info.owner_name:
+            info.owner_name = owner_name
+        if owner_kind and not info.owner_kind:
+            info.owner_kind = owner_kind
+
         if lq_name and not info.local_queue_name:
             info.local_queue_name = lq_name
         if cq_name and not info.cluster_queue_name:
             info.cluster_queue_name = cq_name
+        assigned_cluster = str(pl.get("assignedClusterName") or "").strip()
+        if assigned_cluster:
+            # Record latest cluster across MultiKueue failovers while retaining the transition history.
+            info.assigned_cluster_name = assigned_cluster
+            if not info.assigned_cluster_history or info.assigned_cluster_history[-1] != assigned_cluster:
+                info.assigned_cluster_history.append(assigned_cluster)
+        mk_origin = str(pl.get("multiKueueOrigin") or "")
+        if mk_origin and not info.multi_kueue_origin:
+            info.multi_kueue_origin = mk_origin
+        prebuilt_wl = str(pl.get("prebuiltWorkloadName") or "").strip()
+        if prebuilt_wl and not info.prebuilt_workload_name:
+            info.prebuilt_workload_name = prebuilt_wl
         pc_name = str(pl.get("priorityClassName") or "")
         if pc_name and not info.priority_class_name:
             info.priority_class_name = pc_name
@@ -511,17 +547,22 @@ def index_execution_times(
                 info.full_end_epoch = end_ts
 
         if is_new_info:
+            info_order[id(info)] = len(idx.all_workloads)
             idx.all_workloads.append(info)
-            if owner_name:
-                idx.by_owner_name_list.setdefault((ns, owner_name), []).append(info)
-                if owner_kind:
-                    idx.by_owner_kind_name_list.setdefault((ns, owner_kind, owner_name), []).append(info)
         if wl_name:
             idx.by_workload_name[(ns, wl_name)] = info
-        if owner_name:
-            idx.by_owner_name.setdefault((ns, owner_name), info)
-            if owner_kind:
-                idx.by_owner_kind_name.setdefault((ns, owner_kind, owner_name), info)
+        if info.prebuilt_workload_name:
+            idx.by_prebuilt_workload_name[(ns, info.prebuilt_workload_name)] = info
+        eff_owner_name = info.owner_name or owner_name
+        eff_owner_kind = info.owner_kind or owner_kind
+        if eff_owner_name:
+            bucket_by_name = idx.by_owner_name_list.setdefault((ns, eff_owner_name), [])
+            _insert_in_order(bucket_by_name, info)
+            idx.by_owner_name[(ns, eff_owner_name)] = bucket_by_name[0]
+            if eff_owner_kind:
+                bucket_by_kind = idx.by_owner_kind_name_list.setdefault((ns, eff_owner_kind, eff_owner_name), [])
+                _insert_in_order(bucket_by_kind, info)
+                idx.by_owner_kind_name[(ns, eff_owner_kind, eff_owner_name)] = bucket_by_kind[0]
 
     return idx
 

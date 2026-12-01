@@ -29,8 +29,10 @@ from chamber.constants import (
     BINARY_SI_FACTORS,
     DECIMAL_SI_FACTORS,
     DEFAULT_APISERVER_PORT,
+    DEFAULT_CHAMBER_NAMESPACE,
     DEFAULT_PROMETHEUS_BASE_PORT,
     DEFAULT_REGISTRY_BASE_PORT,
+    DEFAULT_SCRAPE_INTERVAL,
     NODEPORT_MAX,
     NODEPORT_MIN,
     ROOT_DIR,
@@ -39,7 +41,18 @@ from chamber.constants import (
 
 def env_str(name: str, default: str) -> str:
     val = os.environ.get(name)
-    return val if val is not None and val != "" else default
+    if val is None:
+        return default
+    stripped = val.strip()
+    return stripped if stripped != "" else default
+
+
+def split_csv_arg(val: str | None) -> list[str] | None:
+    """Split a comma-separated CLI/env value into stripped non-empty entries, or None if empty."""
+    if not val:
+        return None
+    parts = [p.strip() for p in str(val).split(",") if p.strip()]
+    return parts or None
 
 
 def env_int(name: str, default: int) -> int:
@@ -124,8 +137,10 @@ def parse_duration_seconds(raw: str | float | int | None) -> float | None:
     return total
 
 
-def normalize_scrape_interval(raw: str) -> str:
-    s = str(raw).strip()
+def normalize_scrape_interval(raw: str | None) -> str:
+    s = str(raw if raw is not None else "").strip()
+    if not s:
+        return DEFAULT_SCRAPE_INTERVAL
     if re.fullmatch(r"\d+", s):
         return f"{s}s"
     return s
@@ -581,10 +596,27 @@ def docker_image_exists_locally(image_ref: str) -> bool:
         return False
 
 
-def resolve_kubeconfig_path(chamber_namespace: str, explicit_path: str | Path | None = None) -> Path:
+def derive_per_chamber_kubeconfig_path(base_path: Path, chamber_namespace: str) -> Path:
+    """Derive a namespace-scoped kubeconfig path `<stem>-<ns><suffix>` unless already scoped."""
+    suffix = base_path.suffix
+    stem = base_path.stem if suffix else base_path.name
+    if stem == chamber_namespace or stem.endswith(f"-{chamber_namespace}"):
+        return base_path
+    return base_path.with_name(f"{stem}-{chamber_namespace}{suffix}")
+
+
+def resolve_kubeconfig_path(
+    chamber_namespace: str,
+    explicit_path: str | Path | None = None,
+    *,
+    scope_env_by_namespace: bool = False,
+) -> Path:
     if explicit_path:
         return Path(explicit_path)
     env_kc = os.environ.get("KUBECONFIG_OUT", "").strip()
     if env_kc:
-        return Path(env_kc)
+        base = Path(env_kc)
+        if scope_env_by_namespace or chamber_namespace != DEFAULT_CHAMBER_NAMESPACE:
+            return derive_per_chamber_kubeconfig_path(base, chamber_namespace)
+        return base
     return ROOT_DIR / f"kwok-{chamber_namespace}.kubeconfig"

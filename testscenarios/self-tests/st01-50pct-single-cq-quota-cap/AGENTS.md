@@ -8,6 +8,22 @@
 > make self-tests-check
 > ```
 
+<!-- chamber-length-warning:begin -->
+> [!WARNING]
+> **Not reliable in a ~1 min chamber.** The documented command runs for about `45s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `85s`:
+>
+> | Report section | Documented | Documented length | Longer chamber |
+> | :--- | :--- | :--- | :--- |
+> | `Section 5.4` | `~47%–50% (50.0% theoretical: 640 / 1,280 TPU-s)` | `45.5%` | `47.6%` |
+>
+> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
+>
+> When you check these sections, run the longer command in its own isolated chamber instead:
+> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --speedup 0.5 --namespace kueue-optimizer-chamber-st01 --port 16401`
+>
+> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+<!-- chamber-length-warning:end -->
+
 ## 1. Scenario Identity & Dedicated Chamber Isolation
 
 - **Scenario ID / Directory**: `st01-50pct-single-cq-quota-cap`
@@ -15,7 +31,7 @@
 - **Title**: 50% Cluster Saturation Limited by Single ClusterQueue Quota
 - **Primary Verification Target**: Single CQ quota ceiling (`16/32` TPUs = 50% of physical cluster) across 2 back-to-back waves
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st01` (`--namespace kueue-optimizer-chamber-st01`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16401` | Prometheus `19048` (collision-free across all 45 scenarios `st01`–`st45`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16401` | Prometheus `19048` (collision-free across all 95 scenarios `st01`–`st95`)
 - **Mandatory Paired Counterpart(s)**: [`st02-100pct-full-cluster-saturation`](../st02-100pct-full-cluster-saturation/AGENTS.md), [`st16-multi-cq-isolated-no-cohort`](../st16-multi-cq-isolated-no-cohort/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st45`) and non-overlapping port pair (`16401/19048` .. `16445/19092`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st95`) and non-overlapping port pair (`16401/19048` .. `16495/19142`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST01 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st01' (API port 16401, Prom port 19048):
@@ -74,12 +90,12 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 - **Controlled Variable Changed**: `cq-half` nominal quota (`16` TPUs = `50%` of cluster) in `st01` vs. `cq-full` (`32` TPUs = `100%` of cluster) in `st02`.
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402`
-- **Cross-Examination Assertion**: `Sec 5.1 AVG` MUST be `~100%` in BOTH `st01` (`16/16`) and `st02` (`32/32`), whereas `Sec 5.4 EFFECTIVE SAT` MUST drop by half from `~96%–100%` (`st02`) to `~50.0%` (`st01`), proving `Sec 5.1` normalizes by CQ nominal quota while `Sec 5.4` normalizes by physical cluster capacity.
+- **Cross-Examination Assertion**: `Sec 5.1 AVG` MUST be `~94%–100%` in BOTH `st01` (`16/16`) and `st02` (`32/32`), whereas `Sec 5.4 EFFECTIVE SAT` MUST drop by half from `~93%–100%` (`st02`) to `~47%–50%` (`st01`), proving `Sec 5.1` normalizes by CQ nominal quota while `Sec 5.4` normalizes by physical cluster capacity.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100% (16/16 TPUs)` (`st01`) vs. `95%–100% (32/32 TPUs)` (`st02`)
+  - `Sec 5.1 Quota Util`: `94%–100% (16/16 TPUs)` (`st01`) vs. `94%–100% (32/32 TPUs)` (`st02`)
   - `Sec 5.2 Wait Time`: `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st01`) vs. `< 1.0s (immediate)` (`st02`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st01`) vs. `0 evictions` (`st02`)
-  - `Sec 5.4 Effective Sat`: `~50.0% (640 / 1,280 TPU-s)` (`st01`) vs. `93%–100%` (`st02`)
+  - `Sec 5.4 Effective Sat`: `~47%–50% (50.0% theoretical: 640 / 1,280 TPU-s)` (`st01`) vs. `93%–100%` (`st02`)
 
 ### Pair: `st01-50pct-single-cq-quota-cap` (`kueue-optimizer-chamber-st01`) ↔ [`st16-multi-cq-isolated-no-cohort`](../st16-multi-cq-isolated-no-cohort/AGENTS.md) (`kueue-optimizer-chamber-st16`) — Single Quota-Capped CQ vs. Two Isolated CQs Equivalence Pair
 
@@ -87,10 +103,10 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416`
 - **Cross-Examination Assertion**: Both runs execute the exact same 2 waves of 4 jobs (`40s` total) and MUST yield virtually identical `Sec 5.4 EFFECTIVE SAT ≈ 50.0%` and `Sec 5.2 AVG ≈ 10s`.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `95%–100% (16/16 TPUs)` (`st01`) vs. `ClusterQueue: cq-alpha ~100%, cq-beta 0%, All ~50%` (`st16`)
+  - `Sec 5.1 Quota Util`: `94%–100% (16/16 TPUs)` (`st01`) vs. `ClusterQueue: cq-alpha ~100%, cq-beta 0%, All ~50%` (`st16`)
   - `Sec 5.2 Wait Time`: `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st01`) vs. `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st16`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st01`) vs. `0 evictions` (`st16`)
-  - `Sec 5.4 Effective Sat`: `~50.0% (640 / 1,280 TPU-s)` (`st01`) vs. `~50.0%` (`st16`)
+  - `Sec 5.4 Effective Sat`: `~47%–50% (50.0% theoretical: 640 / 1,280 TPU-s)` (`st01`) vs. `~47%–50% (50.0% theoretical)` (`st16`)
 
 ---
 
@@ -103,18 +119,18 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `95%–100% (16/16 TPUs)` |
+| **Section `5.1` Quota Utilization** | `94%–100% (16/16 TPUs)` |
 | **Section `5.2` Queue Wait Time** | `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` |
 | **Section `5.3` Evictions & Reclaims** | `0 evictions` |
-| **Section `5.4` Effective Saturation** | `~50.0% (640 / 1,280 TPU-s)` |
+| **Section `5.4` Effective Saturation** | `~47%–50% (50.0% theoretical: 640 / 1,280 TPU-s)` |
 
 ### Detailed Metric Checkpoints
 
 - `Execution Summary`: `Workflows Submitted: 8/8`, `Workloads Status: ... finished=8`, `KWOK Pods Status: ... succeeded=8, failed=0`.
-- `Section 5.1 (ClusterQueue: cq-half / All)`: `P50 = P90 = P99 = 100.00%`, `AVG ≈ 95%–100%` (`16 / 16` TPUs) because the CQ's own `16`-TPU quota is 100% full across both waves.
+- `Section 5.1 (ClusterQueue: cq-half / All)`: `P50 = P90 = P99 = 100.00%`, `AVG ≈ 94%–100%` (`16 / 16` TPUs) because the CQ's own `16`-TPU quota is 100% full across both waves.
 - `Section 5.2 (Wait Time)`: Exact 4+4 bimodal wave split (`<=1s: 4` from Wave 1, `~T_wave` for Wave 2 where `T_wave = 20s / speedup`): Prometheus `P50 <= 1.00s` (exact `4/8 = 50%` cumulative count at `le="1.0"`), while `AVG ≈ 0.5 * T_wave` (`~10s` at `1.0x`) and `P90 ≈ 0.9 * T_wave` (`~19s` at `1.0x`).
 - `Section 5.3 (Evictions)`: `0` total evictions, `0` unique workloads evicted.
-- `Section 5.4 (Effective Saturation)`: `8 jobs × 4 TPUs × T_wave` divided by `32 cluster TPUs × 2 * T_wave` → **`EFFECTIVE SAT ≈ 50.0%` (`46%–52%` across any `--speedup`)**, proving `Sec 5.1` (quota-relative = `100%`) and `Sec 5.4` (cluster-relative = `50%`) use their distinct denominators accurately.
+- `Section 5.4 (Effective Saturation)`: `8 jobs × 4 TPUs × T_wave` divided by `32 cluster TPUs × 2 * T_wave` → **`EFFECTIVE SAT ≈ 47%–50%`** (`50.0%` zero-overhead ceiling; ~`45.5%` in a `45s` run because wave-transition latency is a larger share of a short chamber), proving `Sec 5.1` (quota-relative = `100%`) and `Sec 5.4` (cluster-relative = `50%`) use their distinct denominators accurately.
 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 
