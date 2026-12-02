@@ -274,7 +274,16 @@ def report_counter(
     return sorted(rows, key=lambda r: r[0])
 
 
-def _parse_histogram_bucket_map(items: list[dict]) -> dict[RawSeriesId, dict[float, float]]:
+def _parse_histogram_bucket_map(
+    items: list[dict],
+    *,
+    group_key_fn: Callable[[dict[str, str]], str] | None = None,
+    raw_group: dict[RawSeriesId, str] | None = None,
+) -> dict[RawSeriesId, dict[float, float]]:
+    """Parse `_bucket` series into `{raw series: {le: count}}`.
+
+    When `group_key_fn` and `raw_group` are given, also record each raw series' group key in `raw_group`.
+    """
     out: dict[RawSeriesId, dict[float, float]] = {}
     for item in items:
         m = item.get("metric", {})
@@ -285,6 +294,8 @@ def _parse_histogram_bucket_map(items: list[dict]) -> dict[RawSeriesId, dict[flo
             if math.isnan(cnt):
                 continue
             raw_id = raw_series_identity(m, extra_exclude={"le"})
+            if group_key_fn is not None and raw_group is not None:
+                raw_group.setdefault(raw_id, group_key_fn(m))
             out.setdefault(raw_id, {})[le_val] = cnt
         except (ValueError, KeyError, IndexError, TypeError):
             pass
@@ -305,6 +316,30 @@ def _parse_histogram_scalar_map(items: list[dict]) -> dict[RawSeriesId, tuple[di
     return out
 
 
+def _histogram_series_was_reset(
+    raw_id: RawSeriesId,
+    *,
+    end_b_map: dict[float, float] | None,
+    start_b_map: dict[float, float],
+    end_cnt_by_raw: dict[RawSeriesId, tuple[dict[str, str], float]],
+    start_cnt_by_raw: dict[RawSeriesId, tuple[dict[str, str], float]],
+    end_sum_by_raw: dict[RawSeriesId, tuple[dict[str, str], float]],
+    start_sum_by_raw: dict[RawSeriesId, tuple[dict[str, str], float]],
+) -> bool:
+    """A decrease in `_count`, `_sum`, or any bucket of this raw series proves a counter reset."""
+    if raw_id in end_cnt_by_raw and raw_id in start_cnt_by_raw:
+        if end_cnt_by_raw[raw_id][1] < start_cnt_by_raw[raw_id][1] - 1e-9:
+            return True
+    if raw_id in end_sum_by_raw and raw_id in start_sum_by_raw:
+        if end_sum_by_raw[raw_id][1] < start_sum_by_raw[raw_id][1] - 1e-9:
+            return True
+    if end_b_map and start_b_map:
+        for le_val, end_c in end_b_map.items():
+            if le_val in start_b_map and end_c < start_b_map[le_val] - 1e-9:
+                return True
+    return False
+
+
 def detect_histogram_resets(
     end_by_name: dict[str, list[dict]],
     start_by_name: dict[str, list[dict]],
@@ -319,21 +354,8 @@ def detect_histogram_resets(
         return
 
     start_b_by_raw = _parse_histogram_bucket_map(start_by_name.get(f"{metric_name}_bucket", []))
-    end_b_by_raw: dict[RawSeriesId, dict[float, float]] = {}
     raw_group: dict[RawSeriesId, str] = {}
-    for item in end_buckets:
-        m = item.get("metric", {})
-        le_str = m.get("le", "")
-        try:
-            le_val = math.inf if le_str == "+Inf" else float(le_str)
-            cnt = float(item["value"][1])
-            if math.isnan(cnt):
-                continue
-            raw_id = raw_series_identity(m, extra_exclude={"le"})
-            raw_group.setdefault(raw_id, group_key_fn(m))
-            end_b_by_raw.setdefault(raw_id, {})[le_val] = cnt
-        except (ValueError, KeyError, IndexError, TypeError):
-            pass
+    end_b_by_raw = _parse_histogram_bucket_map(end_buckets, group_key_fn=group_key_fn, raw_group=raw_group)
 
     end_sum_by_raw = _parse_histogram_scalar_map(end_by_name.get(f"{metric_name}_sum", []))
     start_sum_by_raw = _parse_histogram_scalar_map(start_by_name.get(f"{metric_name}_sum", []))
@@ -347,25 +369,19 @@ def detect_histogram_resets(
 
     all_raw_ids = set(end_b_by_raw.keys()) | set(end_sum_by_raw.keys()) | set(end_cnt_by_raw.keys())
     for raw_id in all_raw_ids:
-        is_reset = False
-        if raw_id in end_cnt_by_raw and raw_id in start_cnt_by_raw:
-            if end_cnt_by_raw[raw_id][1] < start_cnt_by_raw[raw_id][1] - 1e-9:
-                is_reset = True
-        if not is_reset and raw_id in end_sum_by_raw and raw_id in start_sum_by_raw:
-            if end_sum_by_raw[raw_id][1] < start_sum_by_raw[raw_id][1] - 1e-9:
-                is_reset = True
-        if not is_reset:
-            end_b_map = end_b_by_raw.get(raw_id)
-            start_b_map = start_b_by_raw.get(raw_id, {})
-            if end_b_map and start_b_map:
-                for le_val, end_c in end_b_map.items():
-                    if le_val in start_b_map and end_c < start_b_map[le_val] - 1e-9:
-                        is_reset = True
-                        break
-        if is_reset:
-            desc = f"{metric_name} ({raw_group[raw_id]})"
-            if desc not in reset_warnings:
-                reset_warnings.append(desc)
+        if not _histogram_series_was_reset(
+            raw_id,
+            end_b_map=end_b_by_raw.get(raw_id),
+            start_b_map=start_b_by_raw.get(raw_id, {}),
+            end_cnt_by_raw=end_cnt_by_raw,
+            start_cnt_by_raw=start_cnt_by_raw,
+            end_sum_by_raw=end_sum_by_raw,
+            start_sum_by_raw=start_sum_by_raw,
+        ):
+            continue
+        desc = f"{metric_name} ({raw_group[raw_id]})"
+        if desc not in reset_warnings:
+            reset_warnings.append(desc)
 
 
 def compute_histogram_deltas_by_group(
@@ -407,21 +423,8 @@ def compute_histogram_deltas_by_group(
     start_counts = start_by_name.get(f"{metric_name}_count", [])
 
     start_b_by_raw = _parse_histogram_bucket_map(start_buckets)
-    end_b_by_raw: dict[RawSeriesId, dict[float, float]] = {}
     raw_group: dict[RawSeriesId, str] = {}
-    for item in end_buckets:
-        m = item.get("metric", {})
-        le_str = m.get("le", "")
-        try:
-            le_val = math.inf if le_str == "+Inf" else float(le_str)
-            cnt = float(item["value"][1])
-            if math.isnan(cnt):
-                continue
-            raw_id = raw_series_identity(m, extra_exclude={"le"})
-            raw_group.setdefault(raw_id, group_key_fn(m))
-            end_b_by_raw.setdefault(raw_id, {})[le_val] = cnt
-        except (ValueError, KeyError, IndexError, TypeError):
-            pass
+    end_b_by_raw = _parse_histogram_bucket_map(end_buckets, group_key_fn=group_key_fn, raw_group=raw_group)
 
     end_sum_by_raw = _parse_histogram_scalar_map(end_sums)
     start_sum_by_raw = _parse_histogram_scalar_map(start_sums)
@@ -445,19 +448,15 @@ def compute_histogram_deltas_by_group(
         end_b_map = end_b_by_raw.get(raw_id)
         start_b_map = start_b_by_raw.get(raw_id, {})
 
-        # A decrease in any bucket, _count, or _sum for this raw series proves a counter reset.
-        is_reset = False
-        if raw_id in end_cnt_by_raw and raw_id in start_cnt_by_raw:
-            if end_cnt_by_raw[raw_id][1] < start_cnt_by_raw[raw_id][1] - 1e-9:
-                is_reset = True
-        if not is_reset and raw_id in end_sum_by_raw and raw_id in start_sum_by_raw:
-            if end_sum_by_raw[raw_id][1] < start_sum_by_raw[raw_id][1] - 1e-9:
-                is_reset = True
-        if not is_reset and end_b_map and start_b_map:
-            for le_val, end_c in end_b_map.items():
-                if le_val in start_b_map and end_c < start_b_map[le_val] - 1e-9:
-                    is_reset = True
-                    break
+        is_reset = _histogram_series_was_reset(
+            raw_id,
+            end_b_map=end_b_map,
+            start_b_map=start_b_map,
+            end_cnt_by_raw=end_cnt_by_raw,
+            start_cnt_by_raw=start_cnt_by_raw,
+            end_sum_by_raw=end_sum_by_raw,
+            start_sum_by_raw=start_sum_by_raw,
+        )
 
         if is_reset and reset_warnings is not None:
             desc = f"{metric_name} ({gkey})"

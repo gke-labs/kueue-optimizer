@@ -6842,20 +6842,21 @@ func (s *Scraper) sanitizeConditionMessage(msg string) string {
 	return scrubConditionMessage(msg, s.hasher)
 }
 
-func parsePositiveFloatAnnotation(ann map[string]string, key string) *float64 {
-	if len(ann) == 0 {
-		return nil
-	}
-	raw := strings.TrimSpace(ann[key])
-	if raw == "" {
-		return nil
-	}
-	raw = strings.TrimSuffix(raw, "s")
+// parsePositiveFloat parses a positive, finite float with an optional trailing "s"; it returns nil otherwise.
+func parsePositiveFloat(raw string) *float64 {
+	raw = strings.TrimSuffix(strings.TrimSpace(raw), "s")
 	v, err := strconv.ParseFloat(raw, 64)
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
 		return nil
 	}
 	return &v
+}
+
+func parsePositiveFloatAnnotation(ann map[string]string, key string) *float64 {
+	if len(ann) == 0 {
+		return nil
+	}
+	return parsePositiveFloat(ann[key])
 }
 
 func extractPositiveFloatAnnotationFromPayload(payload any, key string) *float64 {
@@ -6879,12 +6880,7 @@ func extractPositiveFloatAnnotationFromPayload(payload any, key string) *float64
 	if !ok {
 		return nil
 	}
-	strVal = strings.TrimSuffix(strings.TrimSpace(strVal), "s")
-	f, err := strconv.ParseFloat(strVal, 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
-		return nil
-	}
-	return &f
+	return parsePositiveFloat(strVal)
 }
 
 // flushInFlightWorkloadsAsPartial emits PartialExecution (interruptionReason="ScrapeEnded")
@@ -7512,11 +7508,17 @@ func (s *Scraper) watchNodesLoop(ctx context.Context, initialRV string, onReady 
 	)
 }
 
+// shouldWarnListErr reports whether a failed List call deserves a WARN log line. A cancelled context
+// (shutdown), 404 (resource or CRD not installed) and 403 (RBAC) are expected and stay quiet.
+func shouldWarnListErr(ctx context.Context, err error) bool {
+	return ctx.Err() == nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err)
+}
+
 func (s *Scraper) relistPodsAt(ctx context.Context, relistNow time.Time) (string, error) {
 	listStartedAt := relistNow
 	list, err := s.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
 	if err != nil {
-		if ctx.Err() == nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+		if shouldWarnListErr(ctx, err) {
 			log.Printf("WARN failed to list Pods for watch relist: %v", err)
 		}
 		return "", err
@@ -7576,7 +7578,7 @@ func (s *Scraper) watchJobsLoop(ctx context.Context, initialRV string, onReady f
 			relistNow := time.Now().UTC()
 			list, err := s.kubeClient.BatchV1().Jobs("").List(ctx, metav1.ListOptions{})
 			if err != nil {
-				if ctx.Err() == nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+				if shouldWarnListErr(ctx, err) {
 					log.Printf("WARN failed to list Jobs: %v", err)
 				}
 				return "", err
@@ -7615,7 +7617,7 @@ func (s *Scraper) watchDeploymentsLoop(ctx context.Context, initialRV string, on
 			relistNow := time.Now().UTC()
 			list, err := s.kubeClient.AppsV1().Deployments("").List(ctx, metav1.ListOptions{})
 			if err != nil {
-				if ctx.Err() == nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+				if shouldWarnListErr(ctx, err) {
 					log.Printf("WARN failed to list Deployments: %v", err)
 				}
 				return "", err
@@ -7652,7 +7654,7 @@ func (s *Scraper) watchReplicaSetsLoop(ctx context.Context, initialRV string, on
 		func(ctx context.Context) (string, error) {
 			list, err := s.kubeClient.AppsV1().ReplicaSets("").List(ctx, metav1.ListOptions{})
 			if err != nil {
-				if ctx.Err() == nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+				if shouldWarnListErr(ctx, err) {
 					log.Printf("WARN failed to list ReplicaSets: %v", err)
 				}
 				return "", err
@@ -7690,7 +7692,7 @@ func (s *Scraper) watchJobSetsLoop(ctx context.Context, initialRV string, onRead
 			relistNow := time.Now().UTC()
 			list, err := s.jobsetClient.JobsetV1alpha2().JobSets("").List(ctx, metav1.ListOptions{})
 			if err != nil {
-				if ctx.Err() == nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+				if shouldWarnListErr(ctx, err) {
 					log.Printf("WARN failed to list JobSets: %v", err)
 				}
 				return "", err
@@ -7729,7 +7731,7 @@ func (s *Scraper) watchWorkloadsLoop(ctx context.Context, initialRV string, onRe
 			relistNow := time.Now().UTC()
 			list, err := s.kueueClient.KueueV1beta2().Workloads("").List(ctx, metav1.ListOptions{})
 			if err != nil {
-				if ctx.Err() == nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+				if shouldWarnListErr(ctx, err) {
 					log.Printf("WARN failed to list Kueue Workloads: %v", err)
 				}
 				return "", err
@@ -7914,7 +7916,7 @@ func (s *Scraper) watchDynamicResourceLoop(
 			relistNow := time.Now().UTC()
 			list, err := s.dynamicClient.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 			if err != nil {
-				if ctx.Err() == nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+				if shouldWarnListErr(ctx, err) {
 					log.Printf("WARN failed to list %s: %v", kindName, err)
 				}
 				return "", err
