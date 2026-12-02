@@ -35,6 +35,22 @@ DURATION_BINS: list[tuple[str, float, float]] = [
 ]
 
 
+def _format_bar_row(
+    label: str,
+    count: int,
+    total: int,
+    peak: int,
+    max_bar_width: int,
+) -> str:
+    """Format a single aligned ASCII histogram bar row."""
+    pct = (100.0 * count / total) if total > 0 else 0.0
+    bar_len = int(round((count / peak) * max_bar_width)) if (peak > 0 and count > 0) else 0
+    if count > 0 and bar_len == 0:
+        bar_len = 1
+    bar = "█" * bar_len
+    return f"  {label} | {count:>5,} ({pct:>5.1f}%) | {bar}"
+
+
 def render_duration_histogram(
     title: str,
     durations: list[float],
@@ -76,13 +92,7 @@ def render_duration_histogram(
 
     for i in range(visible_end):
         label, _, _ = bins[i]
-        cnt = bin_counts[i]
-        pct = (100.0 * cnt / n) if n > 0 else 0.0
-        bar_len = int(round((cnt / peak) * max_bar_width)) if (peak > 0 and cnt > 0) else 0
-        if cnt > 0 and bar_len == 0:
-            bar_len = 1
-        bar = "█" * bar_len
-        lines.append(f"  {label:<20} | {cnt:>5,} ({pct:>5.1f}%) | {bar}")
+        lines.append(_format_bar_row(f"{label:<20}", bin_counts[i], n, peak, max_bar_width))
 
     return "\n".join(lines)
 
@@ -115,15 +125,9 @@ def render_timeline_arrival_histogram(
     for b in range(num_buckets):
         lo = b * bucket_width
         hi = (b + 1) * bucket_width
-        cnt = counts[b]
-        pct = 100.0 * cnt / n
-        bar_len = int(round((cnt / peak) * max_bar_width)) if (peak > 0 and cnt > 0) else 0
-        if cnt > 0 and bar_len == 0:
-            bar_len = 1
-        bar = "█" * bar_len
         if test_duration_sec >= 3600:
             lbl = f"{lo/3600.0:>5.2f}h - {hi/3600.0:>5.2f}h"
         else:
             lbl = f"{lo:>6.1f}s - {hi:>6.1f}s"
-        lines.append(f"  [{lbl}] | {cnt:>5,} ({pct:>5.1f}%) | {bar}")
+        lines.append(_format_bar_row(f"[{lbl}]", counts[b], n, peak, max_bar_width))
     return "\n".join(lines)

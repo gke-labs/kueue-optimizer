@@ -29,6 +29,7 @@ from chamber.parsers import (
     parse_k8s_quantity,
     parse_positive_duration_annotation,
     parse_rfc3339_epoch,
+    sanitize_k8s_name,
 )
 from chamber.scenario import (
     ExecutionTimeIndex,
@@ -43,7 +44,7 @@ from chamber.scenario import (
     is_child_workflow_owned_by_tracked_parent,
 )
 from chamber.yaml_utils import load_jsonl_events
-from runner.validation import SYSTEM_NAMESPACES, _extract_existing_pod_exec_seconds
+from runner.validation import MAX_K8S_NAME_LEN, SYSTEM_NAMESPACES, _extract_existing_pod_exec_seconds
 
 
 DEFAULT_SIX_HOUR_SEC = 21600.0
@@ -433,6 +434,87 @@ def _merge_node_update(existing: dict[str, Any], update_pl: dict[str, Any]) -> d
     return merged
 
 
+def _apply_infra_map_event(
+    target_map: dict[Any, dict[str, Any]],
+    key: Any,
+    ev_type: str,
+    payload: dict[str, Any],
+    *,
+    in_initial_window: bool,
+) -> None:
+    if not key:
+        return
+    if in_initial_window:
+        if ev_type == "Deleted":
+            target_map.pop(key, None)
+        elif ev_type in ("New", "Update", ""):
+            target_map[key] = payload
+    elif ev_type in ("New", "Update", "") and key not in target_map:
+        # Preserve t0 snapshots from post-t0 Update mutations (matching loader.py),
+        # while still indexing newly-created post-t0 objects for Section 5.3/7.2 lookup.
+        target_map[key] = payload
+
+
+def _handle_infra_node_event(
+    nodes_by_name: dict[str, dict[str, Any]],
+    post_t0_node_events: list[tuple[str, str, float | None]],
+    name: str,
+    ev_type: str,
+    payload: dict[str, Any],
+    ep: float | None,
+    *,
+    in_initial_window: bool,
+) -> None:
+    if not name:
+        return
+    if not in_initial_window:
+        post_t0_node_events.append((ev_type or "Update", name, ep))
+        return
+    if ev_type == "Deleted":
+        nodes_by_name.pop(name, None)
+    elif ev_type == "Update" and name in nodes_by_name:
+        nodes_by_name[name] = _merge_node_update(nodes_by_name[name], payload)
+    elif ev_type in ("New", "Update", ""):
+        nodes_by_name[name] = payload
+
+
+def _handle_infra_pod_event(
+    pod_new_events: dict[tuple[str, str], tuple[float, dict[str, Any]]],
+    pod_delete_epochs: dict[tuple[str, str], float],
+    pod_incarnations_mut: list[list[Any]],
+    active_pod_inc_by_key: dict[tuple[str, str], list[Any]],
+    ns: str,
+    name: str,
+    ev_type: str,
+    payload: dict[str, Any],
+    ep: float | None,
+) -> None:
+    p_key = (ns, name)
+    if ev_type == "New":
+        sched_ts = parse_rfc3339_epoch(payload.get("schedulingTime"))
+        ev_ep_val = ep if ep is not None else 0.0
+        if p_key not in pod_new_events:
+            pod_new_events[p_key] = (ev_ep_val, payload)
+        cur_pod_inc = active_pod_inc_by_key.get(p_key)
+        if cur_pod_inc is not None:
+            prev_sched_ts = cur_pod_inc[5]
+            if prev_sched_ts is not None and sched_ts is not None and sched_ts > prev_sched_ts + 0.5:
+                cur_pod_inc[4] = ev_ep_val
+                cur_pod_inc = None
+        if cur_pod_inc is None:
+            new_pod_inc: list[Any] = [ns, name, ev_ep_val, payload, None, sched_ts]
+            pod_incarnations_mut.append(new_pod_inc)
+            active_pod_inc_by_key[p_key] = new_pod_inc
+    elif ev_type == "Deleted":
+        del_ep = parse_rfc3339_epoch(payload.get("deletionTime")) or ep
+        if del_ep is not None:
+            if p_key not in pod_delete_epochs:
+                pod_delete_epochs[p_key] = del_ep
+            cur_pod_inc = active_pod_inc_by_key.pop(p_key, None)
+            if cur_pod_inc is not None:
+                cur_pod_inc[4] = del_ep
+
+
 def _parse_infra_events(
     infra_events: list[dict[str, Any]],
     *,
@@ -455,24 +537,14 @@ def _parse_infra_events(
     active_pod_inc_by_key: dict[tuple[str, str], list[Any]] = {}
     infra_timestamps: list[float] = []
 
-    def _apply_infra_map_event(
-        target_map: dict[Any, dict[str, Any]],
-        key: Any,
-        ev_type_val: str,
-        payload_val: dict[str, Any],
-        is_initial: bool,
-    ) -> None:
-        if not key:
-            return
-        if is_initial:
-            if ev_type_val == "Deleted":
-                target_map.pop(key, None)
-            elif ev_type_val in ("New", "Update", ""):
-                target_map[key] = payload_val
-        elif ev_type_val in ("New", "Update", "") and key not in target_map:
-            # Preserve t0 snapshots from post-t0 Update mutations (matching loader.py),
-            # while still indexing newly-created post-t0 objects for Section 5.3/7.2 lookup.
-            target_map[key] = payload_val
+    named_kind_maps: dict[str, dict[str, dict[str, Any]]] = {
+        "Topology": topologies_by_name,
+        "ResourceFlavor": flavors_by_name,
+        "WorkloadPriorityClass": wpc_by_name,
+        "Cohort": cohorts_by_name,
+        "ClusterQueue": cqs_by_name,
+        "Namespace": namespaces_by_name,
+    }
 
     for ev in infra_events:
         ep = parse_rfc3339_epoch(ev.get("timestamp"))
@@ -493,60 +565,32 @@ def _parse_infra_events(
         ns = str(meta.get("namespace") or pl.get("namespace") or "default")
 
         if kind == "Node":
-            if in_initial_window:
-                if ev_type == "Deleted":
-                    if name:
-                        nodes_by_name.pop(name, None)
-                elif ev_type == "Update" and name and name in nodes_by_name:
-                    nodes_by_name[name] = _merge_node_update(nodes_by_name[name], pl)
-                elif ev_type in ("New", "Update", "") and name:
-                    nodes_by_name[name] = pl
-            elif name:
-                post_t0_node_events.append((ev_type or "Update", name, ep))
-        elif kind == "Topology":
-            _apply_infra_map_event(topologies_by_name, name, ev_type, pl, in_initial_window)
-        elif kind == "ResourceFlavor":
-            _apply_infra_map_event(flavors_by_name, name, ev_type, pl, in_initial_window)
-        elif kind == "WorkloadPriorityClass":
-            _apply_infra_map_event(wpc_by_name, name, ev_type, pl, in_initial_window)
-        elif kind == "Cohort":
-            _apply_infra_map_event(cohorts_by_name, name, ev_type, pl, in_initial_window)
-        elif kind == "ClusterQueue":
-            _apply_infra_map_event(cqs_by_name, name, ev_type, pl, in_initial_window)
+            _handle_infra_node_event(
+                nodes_by_name, post_t0_node_events, name, ev_type, pl, ep, in_initial_window=in_initial_window
+            )
+        elif kind in named_kind_maps:
+            _apply_infra_map_event(named_kind_maps[kind], name, ev_type, pl, in_initial_window=in_initial_window)
         elif kind == "LocalQueue":
-            _apply_infra_map_event(lqs_by_key, (ns, name) if name else None, ev_type, pl, in_initial_window)
-        elif kind == "Namespace":
-            _apply_infra_map_event(namespaces_by_name, name, ev_type, pl, in_initial_window)
+            _apply_infra_map_event(
+                lqs_by_key, (ns, name) if name else None, ev_type, pl, in_initial_window=in_initial_window
+            )
         elif kind == "Configuration":
             if ev_type == "Deleted":
                 kueue_configuration = None
             elif ev_type in ("New", "Update", ""):
                 kueue_configuration = pl
         elif kind == "Pod" and name:
-            p_key = (ns, name)
-            sched_ts = parse_rfc3339_epoch(pl.get("schedulingTime"))
-            ev_ep_val = ep if ep is not None else 0.0
-            if ev_type == "New":
-                if p_key not in pod_new_events:
-                    pod_new_events[p_key] = (ev_ep_val, pl)
-                cur_pod_inc = active_pod_inc_by_key.get(p_key)
-                if cur_pod_inc is not None:
-                    prev_sched_ts = cur_pod_inc[5]
-                    if prev_sched_ts is not None and sched_ts is not None and sched_ts > prev_sched_ts + 0.5:
-                        cur_pod_inc[4] = ev_ep_val
-                        cur_pod_inc = None
-                if cur_pod_inc is None:
-                    new_pod_inc: list[Any] = [ns, name, ev_ep_val, pl, None, sched_ts]
-                    pod_incarnations_mut.append(new_pod_inc)
-                    active_pod_inc_by_key[p_key] = new_pod_inc
-            elif ev_type == "Deleted":
-                del_ep = parse_rfc3339_epoch(pl.get("deletionTime")) or ep
-                if del_ep is not None:
-                    if p_key not in pod_delete_epochs:
-                        pod_delete_epochs[p_key] = del_ep
-                    cur_pod_inc = active_pod_inc_by_key.pop(p_key, None)
-                    if cur_pod_inc is not None:
-                        cur_pod_inc[4] = del_ep
+            _handle_infra_pod_event(
+                pod_new_events,
+                pod_delete_epochs,
+                pod_incarnations_mut,
+                active_pod_inc_by_key,
+                ns,
+                name,
+                ev_type,
+                pl,
+                ep,
+            )
 
     pod_incarnations: list[tuple[str, str, float, dict[str, Any], float | None]] = [
         (inc[0], inc[1], inc[2], inc[3], inc[4]) for inc in pod_incarnations_mut
@@ -691,353 +735,334 @@ def _merge_podset_shapes(
     return out
 
 
-def _parse_workflows(
-    workflow_events: list[dict[str, Any]],
-    wpc_by_name: dict[str, dict[str, Any]],
-    exec_index: ExecutionTimeIndex,
-    t0_epoch: float | None,
+@dataclass
+class _WorkflowParseState:
+    all_incarnations: list[ParsedWorkload] = field(default_factory=list)
+    active_top_workflows: dict[tuple[str, str, str], float | None] = field(default_factory=dict)
+    active_parsed_by_key: dict[tuple[str, str, str], ParsedWorkload] = field(default_factory=dict)
+    incarnation_counts: Counter[tuple[str, str, str]] = field(default_factory=Counter)
+    podgroups_by_key: dict[tuple[str, str], ParsedWorkload] = field(default_factory=dict)
+    active_podgroup_members: dict[tuple[str, str], set[str]] = field(default_factory=lambda: defaultdict(set))
+    pod_to_pg_key: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+
+
+def _handle_workflow_deleted_event(
+    state: _WorkflowParseState,
     *,
-    kueue_configuration: dict[str, Any] | None = None,
-) -> tuple[dict[str, int], list[ParsedWorkload], list[ParsedWorkload], dict[str, float]]:
-    priority_value_by_name: dict[str, int] = {}
-    for wpc_name, wpc_obj in wpc_by_name.items():
-        try:
-            priority_value_by_name[wpc_name] = int(wpc_obj.get("value") or 0)
-        except (ValueError, TypeError):
-            priority_value_by_name[wpc_name] = 0
-
-    manage_jobs_without_queue_name = bool(
-        isinstance(kueue_configuration, dict) and kueue_configuration.get("manageJobsWithoutQueueName") is True
+    wf_ns: str,
+    kind: str,
+    wf_name: str,
+    pg_name: str,
+    del_ep: float | None,
+) -> None:
+    wf_key = (wf_ns, kind, wf_name)
+    state.active_top_workflows.pop(wf_key, None)
+    pg_key_del: tuple[str, str] | None = (
+        (wf_ns, pg_name)
+        if pg_name
+        else (state.pod_to_pg_key.pop((wf_ns, wf_name), None) if kind == "Pod" else None)
     )
-    known_parents = collect_known_parent_workflows(workflow_events)
-    earliest_admit_by_ns = collect_not_admitted_workflow_admit_epochs(workflow_events, known_parents)
+    if pg_key_del is not None:
+        state.pod_to_pg_key.pop((wf_ns, wf_name), None)
+        if pg_key_del in state.active_podgroup_members:
+            state.active_podgroup_members[pg_key_del].discard(wf_name)
+            if not state.active_podgroup_members[pg_key_del]:
+                state.active_podgroup_members.pop(pg_key_del, None)
+                del_pg = state.podgroups_by_key.pop(pg_key_del, None)
+                if del_pg is not None and del_ep is not None:
+                    del_pg.deleted_epoch = del_ep
+    else:
+        del_wf = state.active_parsed_by_key.pop(wf_key, None)
+        if del_wf is not None and del_ep is not None:
+            del_wf.deleted_epoch = del_ep
 
-    all_incarnations: list[ParsedWorkload] = []
-    active_top_workflows: dict[tuple[str, str, str], float | None] = {}
-    active_parsed_by_key: dict[tuple[str, str, str], ParsedWorkload] = {}
-    incarnation_counts: Counter[tuple[str, str, str]] = Counter()
-    podgroups_by_key: dict[tuple[str, str], ParsedWorkload] = {}
-    active_podgroup_members: dict[tuple[str, str], set[str]] = defaultdict(set)
-    pod_to_pg_key: dict[tuple[str, str], tuple[str, str]] = {}
 
-    for ev in workflow_events:
-        ev_type = str(ev.get("eventType") or "")
-        if ev_type not in ("New", "Deleted", ""):
-            continue
-        wl_state = str(ev.get("workloadState") or "NotAdmitted")
-        pl = ev.get("payload") or {}
-        obj = pl.get("object") or {}
-        if not isinstance(obj, dict):
-            obj = {}
-        kind = str(pl.get("objectKind") or obj.get("kind") or "JobSet")
-        meta = obj.get("metadata") or {}
-        wf_name = str(pl.get("name") or meta.get("name") or "")
-        wf_ns = str(pl.get("namespace") or meta.get("namespace") or "default")
-        if not wf_name:
-            continue
+def _extract_workflow_priority(
+    obj: dict[str, Any],
+    labels: dict[str, Any],
+    annotations: dict[str, Any],
+    priority_value_by_name: dict[str, int],
+) -> tuple[str, int]:
+    pc_name = str(
+        labels.get("kueue.x-k8s.io/priority-class")
+        or annotations.get("kueue.x-k8s.io/priority-class")
+        or ""
+    ).strip()
+    if not pc_name:
+        spec = obj.get("spec") or {}
+        for rj in spec.get("replicatedJobs") or []:
+            p_spec = (((rj.get("template") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}
+            if p_spec.get("priorityClassName"):
+                pc_name = str(p_spec["priorityClassName"])
+                break
+    if not pc_name:
+        pc_name = "<default>"
 
-        is_child, parent_js = is_child_workflow_owned_by_tracked_parent(obj, kind, wf_ns, known_parents)
-        if is_child:
-            continue
-
-        labels = dict(meta.get("labels") or {})
-        annotations = dict(meta.get("annotations") or {})
-        pg_name = (
-            str(
-                annotations.get("kueue.x-k8s.io/pod-group-name")
-                or labels.get("kueue.x-k8s.io/pod-group-name")
-                or ""
-            ).strip()
-            if kind == "Pod"
-            else ""
-        )
-
-        wf_key = (wf_ns, kind, wf_name)
-        if ev_type == "Deleted":
-            del_ep = parse_rfc3339_epoch(ev.get("timestamp"))
-            active_top_workflows.pop(wf_key, None)
-            pg_key_del: tuple[str, str] | None = (
-                (wf_ns, pg_name)
-                if pg_name
-                else (pod_to_pg_key.pop((wf_ns, wf_name), None) if kind == "Pod" else None)
-            )
-            if pg_key_del is not None:
-                pod_to_pg_key.pop((wf_ns, wf_name), None)
-                if pg_key_del in active_podgroup_members:
-                    active_podgroup_members[pg_key_del].discard(wf_name)
-                    if not active_podgroup_members[pg_key_del]:
-                        active_podgroup_members.pop(pg_key_del, None)
-                        del_pg = podgroups_by_key.pop(pg_key_del, None)
-                        if del_pg is not None and del_ep is not None:
-                            del_pg.deleted_epoch = del_ep
-            else:
-                del_wf = active_parsed_by_key.pop(wf_key, None)
-                if del_wf is not None and del_ep is not None:
-                    del_wf.deleted_epoch = del_ep
-            continue
-
-        if not obj:
-            continue
-
-        ev_creation_ep = parse_rfc3339_epoch(pl.get("creationTime")) or parse_rfc3339_epoch(
-            meta.get("creationTimestamp")
-        )
-        arr_ep = (
-            parse_rfc3339_epoch(ev.get("timestamp"))
-            or ev_creation_ep
-            or (t0_epoch or 0.0)
-        )
-        lq_name = str(
-            pl.get("localQueueName")
-            or labels.get("kueue.x-k8s.io/queue-name")
-            or annotations.get("kueue.x-k8s.io/queue-name")
-            or "<none>"
-        )
-
-        pc_name = str(
-            labels.get("kueue.x-k8s.io/priority-class")
-            or annotations.get("kueue.x-k8s.io/priority-class")
-            or ""
-        ).strip()
-        if not pc_name:
-            spec = obj.get("spec") or {}
-            for rj in spec.get("replicatedJobs") or []:
-                p_spec = (((rj.get("template") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}
-                if p_spec.get("priorityClassName"):
-                    pc_name = str(p_spec["priorityClassName"])
-                    break
-        if not pc_name:
-            pc_name = "<default>"
-
-        if pc_name in priority_value_by_name:
-            pc_val = priority_value_by_name[pc_name]
-        elif "kueue-optimizer.gke.io/priority" in annotations:
-            try:
-                pc_val = int(float(annotations["kueue-optimizer.gke.io/priority"]))
-            except ValueError:
-                pc_val = 0
-            if pc_name != "<default>":
-                priority_value_by_name.setdefault(pc_name, pc_val)
-        else:
+    if pc_name in priority_value_by_name:
+        return pc_name, priority_value_by_name[pc_name]
+    if "kueue-optimizer.gke.io/priority" in annotations:
+        try:
+            pc_val = int(float(annotations["kueue-optimizer.gke.io/priority"]))
+        except ValueError:
             pc_val = 0
+        if pc_name != "<default>":
+            priority_value_by_name.setdefault(pc_name, pc_val)
+        return pc_name, pc_val
+    return pc_name, 0
 
-        podset_shapes = extract_workflow_podset_shapes(obj, kind)
-        total_pods, total_reqs, per_pod_reqs = extract_workflow_pods_and_requests(obj, kind)
-        desired_replicas: int | None = None
-        if kind in ("Deployment", "StatefulSet", "ReplicaSet"):
-            raw_rep = (obj.get("spec") or {}).get("replicas")
-            try:
-                desired_replicas = max(0, int(raw_rep)) if raw_rep is not None else 1
-            except (TypeError, ValueError):
-                desired_replicas = 1
-            if not per_pod_reqs:
-                per_pod_reqs = extract_pod_spec_resources(
-                    ((obj.get("spec") or {}).get("template") or {}).get("spec")
-                )
-        ready_replicas: int | None = None
-        if kind == "Deployment" and pl.get("readyReplicas") is not None:
-            try:
-                ready_replicas = max(0, int(pl["readyReplicas"]))
-            except (TypeError, ValueError):
-                ready_replicas = None
 
-        ann_dur = _extract_existing_pod_exec_seconds(obj)
-        wf_true_dur = parse_positive_duration_annotation(
-            annotations,
-            "kueue-optimizer.gke.io/true-execution-time-seconds",
-            "kueue-optimizer.gke.io/expected-execution-time-seconds",
-        )
-        wf_mult: float | None = None
-        if annotations.get("kueue-optimizer.gke.io/missing-duration-multiplier") is not None:
-            try:
-                cand_m = float(str(annotations["kueue-optimizer.gke.io/missing-duration-multiplier"]).strip())
-                if cand_m > 1.0:
-                    wf_mult = cand_m
-            except (TypeError, ValueError):
-                pass
-        fallback_dur = ann_dur if ann_dur is not None else 10.0
-
-        if pg_name:
-            pg_key = (wf_ns, pg_name)
-            pg_inc_key = (wf_ns, "PodGroup", pg_name)
-            existing_pg = podgroups_by_key.get(pg_key)
-            if existing_pg is not None and ev_creation_ep is not None:
-                members = active_podgroup_members[pg_key]
-                ref_pg_creation = (
-                    existing_pg.creation_epoch
-                    if existing_pg.creation_epoch is not None
-                    else active_top_workflows.get(wf_key)
-                )
-                same_member_recreated = False
-                if wf_name in members:
-                    prev_member_creation = active_top_workflows.get(wf_key)
-                    member_ref = prev_member_creation if prev_member_creation is not None else ref_pg_creation
-                    if member_ref is not None and ev_creation_ep > member_ref + 0.5:
-                        same_member_recreated = True
-                full_group_recreated = (
-                    existing_pg.pg_total_count is not None
-                    and len(members) >= existing_pg.pg_total_count
-                    and ref_pg_creation is not None
-                    and ev_creation_ep > ref_pg_creation + 0.5
-                )
-                if same_member_recreated or full_group_recreated:
-                    old_members = active_podgroup_members.pop(pg_key, set())
-                    for old_m in old_members:
-                        active_top_workflows.pop((wf_ns, "Pod", old_m), None)
-                        pod_to_pg_key.pop((wf_ns, old_m), None)
-                    podgroups_by_key.pop(pg_key, None)
-                    existing_pg = None
-
-            if existing_pg is not None:
-                if wf_name in active_podgroup_members[pg_key]:
-                    continue
-                active_podgroup_members[pg_key].add(wf_name)
-                pod_to_pg_key[(wf_ns, wf_name)] = pg_key
-                active_top_workflows[wf_key] = ev_creation_ep
-                if ev_creation_ep is not None and (
-                    existing_pg.creation_epoch is None or ev_creation_ep < existing_pg.creation_epoch
-                ):
-                    existing_pg.creation_epoch = ev_creation_ep
-                if existing_pg.explicit_ann_duration_sec is None and ann_dur is not None:
-                    existing_pg.explicit_ann_duration_sec = ann_dur
-                existing_pg.total_pods += total_pods
-                for rk, rv in total_reqs.items():
-                    existing_pg.total_requests[rk] = existing_pg.total_requests.get(rk, 0.0) + rv
-                existing_pg.podset_shapes = _merge_podset_shapes(existing_pg.podset_shapes, podset_shapes)
-                if arr_ep < existing_pg.arrival_epoch:
-                    existing_pg.arrival_epoch = arr_ep
-                if existing_pg.local_queue == "<none>" and lq_name != "<none>":
-                    existing_pg.local_queue = lq_name
-                continue
-
-            inc_idx = incarnation_counts[pg_inc_key]
-            incarnation_counts[pg_inc_key] += 1
-            active_podgroup_members[pg_key].add(wf_name)
-            pod_to_pg_key[(wf_ns, wf_name)] = pg_key
-            active_top_workflows[wf_key] = ev_creation_ep
-
-            pg_tot_raw = str(
-                annotations.get("kueue.x-k8s.io/pod-group-total-count")
-                or labels.get("kueue.x-k8s.io/pod-group-total-count")
-                or ""
-            ).strip()
-            try:
-                pg_tot_cnt: int | None = int(pg_tot_raw) if pg_tot_raw else None
-            except ValueError:
-                pg_tot_cnt = None
-
-            pg_exec_info = exec_index.lookup(
-                wf_ns,
-                "PodGroup",
-                pg_name,
-                creation_epoch=ev_creation_ep,
-                incarnation_index=inc_idx,
+def _extract_replica_counts(
+    obj: dict[str, Any],
+    pl: dict[str, Any],
+    kind: str,
+    per_pod_reqs: dict[str, float],
+) -> tuple[int | None, int | None, dict[str, float]]:
+    desired_replicas: int | None = None
+    if kind in ("Deployment", "StatefulSet", "ReplicaSet"):
+        raw_rep = (obj.get("spec") or {}).get("replicas")
+        try:
+            desired_replicas = max(0, int(raw_rep)) if raw_rep is not None else 1
+        except (TypeError, ValueError):
+            desired_replicas = 1
+        if not per_pod_reqs:
+            per_pod_reqs = extract_pod_spec_resources(
+                ((obj.get("spec") or {}).get("template") or {}).get("spec")
             )
-            dur_sec, found_in_idx = exec_index.resolve_duration_sec(
-                namespace=wf_ns,
-                object_kind="PodGroup",
-                name=pg_name,
-                fallback_sec=fallback_dur,
-                workflow_true_duration_sec=wf_true_dur,
-                workflow_missing_multiplier=wf_mult,
-                creation_epoch=ev_creation_ep,
-                incarnation_index=inc_idx,
-            )
-            found_dur = found_in_idx or (ann_dur is not None)
-            parsed_pg = ParsedWorkload(
-                name=pg_name,
-                namespace=wf_ns,
-                kind="PodGroup",
-                workload_state=wl_state,
-                arrival_epoch=arr_ep,
-                local_queue=lq_name,
-                priority_class=pc_name,
-                priority_value=pc_val,
-                total_pods=total_pods,
-                total_requests=dict(total_reqs),
-                per_pod_requests=dict(per_pod_reqs),
-                duration_sec=dur_sec,
-                found_duration=found_dur,
-                annotations=annotations,
-                labels=labels,
-                incarnation_index=inc_idx,
-                podset_shapes=list(podset_shapes),
-                creation_epoch=ev_creation_ep,
-                exec_info=pg_exec_info,
-                has_kueue_signal=True,
-                pg_total_count=pg_tot_cnt,
-                explicit_ann_duration_sec=ann_dur,
-            )
-            podgroups_by_key[pg_key] = parsed_pg
-            all_incarnations.append(parsed_pg)
-            continue
+    ready_replicas: int | None = None
+    if kind == "Deployment" and pl.get("readyReplicas") is not None:
+        try:
+            ready_replicas = max(0, int(pl["readyReplicas"]))
+        except (TypeError, ValueError):
+            ready_replicas = None
+    return desired_replicas, ready_replicas, per_pod_reqs
 
-        if wf_key in active_top_workflows:
-            prev_creation_ep = active_top_workflows[wf_key]
-            if (
-                prev_creation_ep is not None
-                and ev_creation_ep is not None
-                and ev_creation_ep > prev_creation_ep + 0.5
-            ):
-                active_top_workflows.pop(wf_key, None)
-                active_parsed_by_key.pop(wf_key, None)
-            else:
-                continue
 
-        inc_idx = incarnation_counts[wf_key]
-        incarnation_counts[wf_key] += 1
-        active_top_workflows[wf_key] = ev_creation_ep
+def _extract_duration_hints(
+    obj: dict[str, Any],
+    annotations: dict[str, Any],
+) -> tuple[float | None, float | None, float | None, float]:
+    ann_dur = _extract_existing_pod_exec_seconds(obj)
+    wf_true_dur = parse_positive_duration_annotation(
+        annotations,
+        "kueue-optimizer.gke.io/true-execution-time-seconds",
+        "kueue-optimizer.gke.io/expected-execution-time-seconds",
+    )
+    wf_mult: float | None = None
+    if annotations.get("kueue-optimizer.gke.io/missing-duration-multiplier") is not None:
+        try:
+            cand_m = float(str(annotations["kueue-optimizer.gke.io/missing-duration-multiplier"]).strip())
+            if cand_m > 1.0:
+                wf_mult = cand_m
+        except (TypeError, ValueError):
+            pass
+    fallback_dur = ann_dur if ann_dur is not None else 10.0
+    return ann_dur, wf_true_dur, wf_mult, fallback_dur
 
-        wf_exec_info = exec_index.lookup(
-            wf_ns,
-            kind,
-            wf_name,
-            parent_jobset_name=parent_js,
-            creation_epoch=ev_creation_ep,
-            incarnation_index=inc_idx,
+
+def _build_parsed_workload(
+    exec_index: ExecutionTimeIndex,
+    *,
+    name: str,
+    namespace: str,
+    kind: str,
+    workload_state: str,
+    arrival_epoch: float,
+    local_queue: str,
+    priority_class: str,
+    priority_value: int,
+    total_pods: int,
+    total_requests: dict[str, float],
+    per_pod_requests: dict[str, float],
+    annotations: dict[str, Any],
+    labels: dict[str, Any],
+    incarnation_index: int,
+    podset_shapes: list[tuple[str, int, dict[str, float]]],
+    creation_epoch: float | None,
+    has_kueue_signal: bool,
+    ann_dur: float | None,
+    wf_true_dur: float | None,
+    wf_mult: float | None,
+    fallback_dur: float,
+    parent_jobset_name: str | None = None,
+    ready_replicas: int | None = None,
+    desired_replicas: int | None = None,
+    pg_total_count: int | None = None,
+) -> ParsedWorkload:
+    exec_info = exec_index.lookup(
+        namespace,
+        kind,
+        name,
+        parent_jobset_name=parent_jobset_name,
+        creation_epoch=creation_epoch,
+        incarnation_index=incarnation_index,
+    )
+    dur_sec, found_in_idx = exec_index.resolve_duration_sec(
+        namespace=namespace,
+        object_kind=kind,
+        name=name,
+        fallback_sec=fallback_dur,
+        parent_jobset_name=parent_jobset_name,
+        workflow_true_duration_sec=wf_true_dur,
+        workflow_missing_multiplier=wf_mult,
+        creation_epoch=creation_epoch,
+        incarnation_index=incarnation_index,
+    )
+    return ParsedWorkload(
+        name=name,
+        namespace=namespace,
+        kind=kind,
+        workload_state=workload_state,
+        arrival_epoch=arrival_epoch,
+        local_queue=local_queue,
+        priority_class=priority_class,
+        priority_value=priority_value,
+        total_pods=total_pods,
+        total_requests=dict(total_requests),
+        per_pod_requests=dict(per_pod_requests),
+        duration_sec=dur_sec,
+        found_duration=found_in_idx or (ann_dur is not None),
+        annotations=annotations,
+        labels=labels,
+        ready_replicas=ready_replicas,
+        desired_replicas=desired_replicas,
+        incarnation_index=incarnation_index,
+        podset_shapes=list(podset_shapes),
+        creation_epoch=creation_epoch,
+        exec_info=exec_info,
+        has_kueue_signal=has_kueue_signal,
+        pg_total_count=pg_total_count,
+        explicit_ann_duration_sec=ann_dur,
+    )
+
+
+def _handle_podgroup_member_event(
+    state: _WorkflowParseState,
+    exec_index: ExecutionTimeIndex,
+    *,
+    wf_ns: str,
+    wf_name: str,
+    pg_name: str,
+    wf_key: tuple[str, str, str],
+    wl_state: str,
+    arr_ep: float,
+    ev_creation_ep: float | None,
+    lq_name: str,
+    pc_name: str,
+    pc_val: int,
+    total_pods: int,
+    total_reqs: dict[str, float],
+    per_pod_reqs: dict[str, float],
+    podset_shapes: list[tuple[str, int, dict[str, float]]],
+    annotations: dict[str, Any],
+    labels: dict[str, Any],
+    ann_dur: float | None,
+    wf_true_dur: float | None,
+    wf_mult: float | None,
+    fallback_dur: float,
+) -> None:
+    pg_key = (wf_ns, pg_name)
+    pg_inc_key = (wf_ns, "PodGroup", pg_name)
+    existing_pg = state.podgroups_by_key.get(pg_key)
+    if existing_pg is not None and ev_creation_ep is not None:
+        members = state.active_podgroup_members[pg_key]
+        ref_pg_creation = (
+            existing_pg.creation_epoch
+            if existing_pg.creation_epoch is not None
+            else state.active_top_workflows.get(wf_key)
         )
-        dur_sec, found_in_idx = exec_index.resolve_duration_sec(
-            namespace=wf_ns,
-            object_kind=kind,
-            name=wf_name,
-            fallback_sec=fallback_dur,
-            parent_jobset_name=parent_js,
-            workflow_true_duration_sec=wf_true_dur,
-            workflow_missing_multiplier=wf_mult,
-            creation_epoch=ev_creation_ep,
-            incarnation_index=inc_idx,
+        same_member_recreated = False
+        if wf_name in members:
+            prev_member_creation = state.active_top_workflows.get(wf_key)
+            member_ref = prev_member_creation if prev_member_creation is not None else ref_pg_creation
+            if member_ref is not None and ev_creation_ep > member_ref + 0.5:
+                same_member_recreated = True
+        full_group_recreated = (
+            existing_pg.pg_total_count is not None
+            and len(members) >= existing_pg.pg_total_count
+            and ref_pg_creation is not None
+            and ev_creation_ep > ref_pg_creation + 0.5
         )
-        found_dur = found_in_idx or (ann_dur is not None)
-        has_sig = _has_kueue_queue_or_domain(obj, "" if lq_name == "<none>" else lq_name)
+        if same_member_recreated or full_group_recreated:
+            old_members = state.active_podgroup_members.pop(pg_key, set())
+            for old_m in old_members:
+                state.active_top_workflows.pop((wf_ns, "Pod", old_m), None)
+                state.pod_to_pg_key.pop((wf_ns, old_m), None)
+            state.podgroups_by_key.pop(pg_key, None)
+            existing_pg = None
 
-        parsed_wf = ParsedWorkload(
-            name=wf_name,
-            namespace=wf_ns,
-            kind=kind,
-            workload_state=wl_state,
-            arrival_epoch=arr_ep,
-            local_queue=lq_name,
-            priority_class=pc_name,
-            priority_value=pc_val,
-            total_pods=total_pods,
-            total_requests=total_reqs,
-            per_pod_requests=per_pod_reqs,
-            duration_sec=dur_sec,
-            found_duration=found_dur,
-            annotations=annotations,
-            labels=labels,
-            ready_replicas=ready_replicas,
-            desired_replicas=desired_replicas,
-            incarnation_index=inc_idx,
-            podset_shapes=list(podset_shapes),
-            creation_epoch=ev_creation_ep,
-            exec_info=wf_exec_info,
-            has_kueue_signal=has_sig,
-            explicit_ann_duration_sec=ann_dur,
-        )
-        active_parsed_by_key[wf_key] = parsed_wf
-        all_incarnations.append(parsed_wf)
+    if existing_pg is not None:
+        if wf_name in state.active_podgroup_members[pg_key]:
+            return
+        state.active_podgroup_members[pg_key].add(wf_name)
+        state.pod_to_pg_key[(wf_ns, wf_name)] = pg_key
+        state.active_top_workflows[wf_key] = ev_creation_ep
+        if ev_creation_ep is not None and (
+            existing_pg.creation_epoch is None or ev_creation_ep < existing_pg.creation_epoch
+        ):
+            existing_pg.creation_epoch = ev_creation_ep
+        if existing_pg.explicit_ann_duration_sec is None and ann_dur is not None:
+            existing_pg.explicit_ann_duration_sec = ann_dur
+        existing_pg.total_pods += total_pods
+        for rk, rv in total_reqs.items():
+            existing_pg.total_requests[rk] = existing_pg.total_requests.get(rk, 0.0) + rv
+        existing_pg.podset_shapes = _merge_podset_shapes(existing_pg.podset_shapes, podset_shapes)
+        if arr_ep < existing_pg.arrival_epoch:
+            existing_pg.arrival_epoch = arr_ep
+        if existing_pg.local_queue == "<none>" and lq_name != "<none>":
+            existing_pg.local_queue = lq_name
+        return
 
+    inc_idx = state.incarnation_counts[pg_inc_key]
+    state.incarnation_counts[pg_inc_key] += 1
+    state.active_podgroup_members[pg_key].add(wf_name)
+    state.pod_to_pg_key[(wf_ns, wf_name)] = pg_key
+    state.active_top_workflows[wf_key] = ev_creation_ep
+
+    pg_tot_raw = str(
+        annotations.get("kueue.x-k8s.io/pod-group-total-count")
+        or labels.get("kueue.x-k8s.io/pod-group-total-count")
+        or ""
+    ).strip()
+    try:
+        pg_tot_cnt: int | None = int(pg_tot_raw) if pg_tot_raw else None
+    except ValueError:
+        pg_tot_cnt = None
+
+    parsed_pg = _build_parsed_workload(
+        exec_index,
+        name=pg_name,
+        namespace=wf_ns,
+        kind="PodGroup",
+        workload_state=wl_state,
+        arrival_epoch=arr_ep,
+        local_queue=lq_name,
+        priority_class=pc_name,
+        priority_value=pc_val,
+        total_pods=total_pods,
+        total_requests=total_reqs,
+        per_pod_requests=per_pod_reqs,
+        annotations=annotations,
+        labels=labels,
+        incarnation_index=inc_idx,
+        podset_shapes=podset_shapes,
+        creation_epoch=ev_creation_ep,
+        has_kueue_signal=True,
+        ann_dur=ann_dur,
+        wf_true_dur=wf_true_dur,
+        wf_mult=wf_mult,
+        fallback_dur=fallback_dur,
+        pg_total_count=pg_tot_cnt,
+    )
+    state.podgroups_by_key[pg_key] = parsed_pg
+    state.all_incarnations.append(parsed_pg)
+
+
+def _partition_admitted_vs_unadmitted(
+    all_incarnations: list[ParsedWorkload],
+    *,
+    t0_epoch: float | None,
+    manage_jobs_without_queue_name: bool,
+) -> tuple[list[ParsedWorkload], list[ParsedWorkload]]:
     admitted_at_start_wfs: list[ParsedWorkload] = []
     unadmitted_wfs: list[ParsedWorkload] = []
     for wf in all_incarnations:
@@ -1080,6 +1105,176 @@ def _parse_workflows(
             unadmitted_wfs.append(wf)
 
     unadmitted_wfs.sort(key=lambda w: (w.arrival_epoch, w.name, w.incarnation_index))
+    return admitted_at_start_wfs, unadmitted_wfs
+
+
+def _parse_workflows(
+    workflow_events: list[dict[str, Any]],
+    wpc_by_name: dict[str, dict[str, Any]],
+    exec_index: ExecutionTimeIndex,
+    t0_epoch: float | None,
+    *,
+    kueue_configuration: dict[str, Any] | None = None,
+) -> tuple[dict[str, int], list[ParsedWorkload], list[ParsedWorkload], dict[str, float]]:
+    priority_value_by_name: dict[str, int] = {}
+    for wpc_name, wpc_obj in wpc_by_name.items():
+        try:
+            priority_value_by_name[wpc_name] = int(wpc_obj.get("value") or 0)
+        except (ValueError, TypeError):
+            priority_value_by_name[wpc_name] = 0
+
+    manage_jobs_without_queue_name = bool(
+        isinstance(kueue_configuration, dict) and kueue_configuration.get("manageJobsWithoutQueueName") is True
+    )
+    known_parents = collect_known_parent_workflows(workflow_events)
+    earliest_admit_by_ns = collect_not_admitted_workflow_admit_epochs(workflow_events, known_parents)
+    state = _WorkflowParseState()
+
+    for ev in workflow_events:
+        ev_type = str(ev.get("eventType") or "")
+        if ev_type not in ("New", "Deleted", ""):
+            continue
+        wl_state = str(ev.get("workloadState") or "NotAdmitted")
+        pl = ev.get("payload") or {}
+        obj = pl.get("object") or {}
+        if not isinstance(obj, dict):
+            obj = {}
+        kind = str(pl.get("objectKind") or obj.get("kind") or "JobSet")
+        meta = obj.get("metadata") or {}
+        wf_name = str(pl.get("name") or meta.get("name") or "")
+        wf_ns = str(pl.get("namespace") or meta.get("namespace") or "default")
+        if not wf_name:
+            continue
+
+        is_child, parent_js = is_child_workflow_owned_by_tracked_parent(obj, kind, wf_ns, known_parents)
+        if is_child:
+            continue
+
+        labels = dict(meta.get("labels") or {})
+        annotations = dict(meta.get("annotations") or {})
+        pg_name = (
+            str(
+                annotations.get("kueue.x-k8s.io/pod-group-name")
+                or labels.get("kueue.x-k8s.io/pod-group-name")
+                or ""
+            ).strip()
+            if kind == "Pod"
+            else ""
+        )
+
+        wf_key = (wf_ns, kind, wf_name)
+        if ev_type == "Deleted":
+            _handle_workflow_deleted_event(
+                state,
+                wf_ns=wf_ns,
+                kind=kind,
+                wf_name=wf_name,
+                pg_name=pg_name,
+                del_ep=parse_rfc3339_epoch(ev.get("timestamp")),
+            )
+            continue
+
+        if not obj:
+            continue
+
+        ev_creation_ep = parse_rfc3339_epoch(pl.get("creationTime")) or parse_rfc3339_epoch(
+            meta.get("creationTimestamp")
+        )
+        arr_ep = (
+            parse_rfc3339_epoch(ev.get("timestamp"))
+            or ev_creation_ep
+            or (t0_epoch or 0.0)
+        )
+        lq_name = str(
+            pl.get("localQueueName")
+            or labels.get("kueue.x-k8s.io/queue-name")
+            or annotations.get("kueue.x-k8s.io/queue-name")
+            or "<none>"
+        )
+        pc_name, pc_val = _extract_workflow_priority(obj, labels, annotations, priority_value_by_name)
+        podset_shapes = extract_workflow_podset_shapes(obj, kind)
+        total_pods, total_reqs, per_pod_reqs = extract_workflow_pods_and_requests(obj, kind)
+        desired_replicas, ready_replicas, per_pod_reqs = _extract_replica_counts(obj, pl, kind, per_pod_reqs)
+        ann_dur, wf_true_dur, wf_mult, fallback_dur = _extract_duration_hints(obj, annotations)
+
+        if pg_name:
+            _handle_podgroup_member_event(
+                state,
+                exec_index,
+                wf_ns=wf_ns,
+                wf_name=wf_name,
+                pg_name=pg_name,
+                wf_key=wf_key,
+                wl_state=wl_state,
+                arr_ep=arr_ep,
+                ev_creation_ep=ev_creation_ep,
+                lq_name=lq_name,
+                pc_name=pc_name,
+                pc_val=pc_val,
+                total_pods=total_pods,
+                total_reqs=total_reqs,
+                per_pod_reqs=per_pod_reqs,
+                podset_shapes=podset_shapes,
+                annotations=annotations,
+                labels=labels,
+                ann_dur=ann_dur,
+                wf_true_dur=wf_true_dur,
+                wf_mult=wf_mult,
+                fallback_dur=fallback_dur,
+            )
+            continue
+
+        if wf_key in state.active_top_workflows:
+            prev_creation_ep = state.active_top_workflows[wf_key]
+            if (
+                prev_creation_ep is not None
+                and ev_creation_ep is not None
+                and ev_creation_ep > prev_creation_ep + 0.5
+            ):
+                state.active_top_workflows.pop(wf_key, None)
+                state.active_parsed_by_key.pop(wf_key, None)
+            else:
+                continue
+
+        inc_idx = state.incarnation_counts[wf_key]
+        state.incarnation_counts[wf_key] += 1
+        state.active_top_workflows[wf_key] = ev_creation_ep
+
+        parsed_wf = _build_parsed_workload(
+            exec_index,
+            name=wf_name,
+            namespace=wf_ns,
+            kind=kind,
+            workload_state=wl_state,
+            arrival_epoch=arr_ep,
+            local_queue=lq_name,
+            priority_class=pc_name,
+            priority_value=pc_val,
+            total_pods=total_pods,
+            total_requests=total_reqs,
+            per_pod_requests=per_pod_reqs,
+            annotations=annotations,
+            labels=labels,
+            incarnation_index=inc_idx,
+            podset_shapes=podset_shapes,
+            creation_epoch=ev_creation_ep,
+            has_kueue_signal=_has_kueue_queue_or_domain(obj, "" if lq_name == "<none>" else lq_name),
+            ann_dur=ann_dur,
+            wf_true_dur=wf_true_dur,
+            wf_mult=wf_mult,
+            fallback_dur=fallback_dur,
+            parent_jobset_name=parent_js,
+            ready_replicas=ready_replicas,
+            desired_replicas=desired_replicas,
+        )
+        state.active_parsed_by_key[wf_key] = parsed_wf
+        state.all_incarnations.append(parsed_wf)
+
+    admitted_at_start_wfs, unadmitted_wfs = _partition_admitted_vs_unadmitted(
+        state.all_incarnations,
+        t0_epoch=t0_epoch,
+        manage_jobs_without_queue_name=manage_jobs_without_queue_name,
+    )
     return priority_value_by_name, admitted_at_start_wfs, unadmitted_wfs, earliest_admit_by_ns
 
 
@@ -1184,7 +1379,7 @@ def _resolve_t0_lq_cq(
         return "", ""
 
     if cq_name and cq_name in cqs_by_name and not lq_name:
-        lq_name = f"{cq_name}-init-lq"
+        lq_name = sanitize_k8s_name(f"{cq_name}-init-lq", max_len=MAX_K8S_NAME_LEN)
 
     if not lq_name or not cq_name or cq_name not in cqs_by_name:
         return "", ""
@@ -1231,111 +1426,199 @@ def _resolve_synthesized_t0_end_epoch(
     return eff_del_ep
 
 
-def _summarize_initial_pods(
-    pod_new_events: dict[tuple[str, str], tuple[float, dict[str, Any]]],
-    pod_delete_epochs: dict[tuple[str, str], float],
-    pod_incarnations: list[tuple[str, str, float, dict[str, Any], float | None]],
-    t0_epoch: float | None,
-    t_first_unadmitted: float | None,
-    admitted_at_start_wfs: list[ParsedWorkload],
-    unadmitted_wfs: list[ParsedWorkload],
-    earliest_admit_by_ns: dict[str, float],
-    *,
-    lqs_by_key: dict[tuple[str, str], dict[str, Any]] | None = None,
-    cqs_by_name: dict[str, dict[str, Any]] | None = None,
-    kueue_configuration: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    effective_start_ep = (
-        t0_epoch
-        if t0_epoch is not None
-        else (t_first_unadmitted if t_first_unadmitted is not None else 0.0)
-    )
-    manage_without_queue = bool(
-        isinstance(kueue_configuration, dict) and kueue_configuration.get("manageJobsWithoutQueueName") is True
-    )
-    lqs_map = lqs_by_key or {}
-    cqs_map = cqs_by_name or {}
-
-    def _is_active_t0_wf(wf: ParsedWorkload) -> bool:
-        if wf.deleted_epoch is not None and wf.deleted_epoch <= effective_start_ep + 1e-6:
+def _is_active_t0_workload(wf: ParsedWorkload, effective_start_ep: float) -> bool:
+    if wf.deleted_epoch is not None and wf.deleted_epoch <= effective_start_ep + 1e-6:
+        return False
+    if wf.exec_info is not None:
+        if wf.exec_info.full_end_epoch is not None and wf.exec_info.full_end_epoch <= effective_start_ep + 1e-6:
             return False
-        if wf.exec_info is not None:
-            if wf.exec_info.full_end_epoch is not None and wf.exec_info.full_end_epoch <= effective_start_ep + 1e-6:
-                return False
-            if (
-                wf.exec_info.terminal_end_epoch is not None
-                and wf.exec_info.terminal_end_epoch <= effective_start_ep + 1e-6
-                and not (
-                    wf.exec_info.admitted_epochs
-                    and max(wf.exec_info.admitted_epochs) > wf.exec_info.terminal_end_epoch + 1e-6
-                )
-            ):
-                return False
-        return True
+        if (
+            wf.exec_info.terminal_end_epoch is not None
+            and wf.exec_info.terminal_end_epoch <= effective_start_ep + 1e-6
+            and not (
+                wf.exec_info.admitted_epochs
+                and max(wf.exec_info.admitted_epochs) > wf.exec_info.terminal_end_epoch + 1e-6
+            )
+        ):
+            return False
+    return True
 
-    active_t0_indices = [i for i, wf in enumerate(admitted_at_start_wfs) if _is_active_t0_wf(wf)]
 
-    admitted_at_start_owners: set[tuple[str, str]] = set()
-    for w_idx in active_t0_indices:
-        w = admitted_at_start_wfs[w_idx]
-        admitted_at_start_owners.add((w.namespace, w.name))
-        if w.exec_info is not None and w.exec_info.workload_name:
-            admitted_at_start_owners.add((w.namespace, w.exec_info.workload_name))
-    not_admitted_wf_names = [
-        (w.namespace, w.name)
-        for w in unadmitted_wfs
-        if (w.namespace, w.name) not in admitted_at_start_owners
-    ]
-    qualifying_initial_pods, _expired_init_pods = filter_initial_running_pods(
-        pod_new_events,
-        pod_delete_epochs,
-        t0_epoch=effective_start_ep,
-        effective_start_epoch=effective_start_ep,
-        initial_window_sec=1.0,
-        not_admitted_workflow_names=not_admitted_wf_names,
-        earliest_admit_by_ns=earliest_admit_by_ns,
-        pod_incarnations=pod_incarnations or None,
-    )
+@dataclass
+class _InitialPodStats:
+    requests_sum: dict[str, float] = field(default_factory=lambda: defaultdict(float))
+    lifetimes: list[float] = field(default_factory=list)
+    infinite_count: int = 0
+    nodes_used: Counter[str] = field(default_factory=Counter)
+    ns_counts: Counter[str] = field(default_factory=Counter)
+    pod_profiles: Counter[tuple[tuple[str, str], ...]] = field(default_factory=Counter)
+    pod_parsed_reqs: list[dict[str, float]] = field(default_factory=list)
+    synthesized_count: int = 0
 
-    init_pod_requests_sum: dict[str, float] = defaultdict(float)
-    init_pod_lifetimes: list[float] = []
-    init_pod_infinite_count = 0
-    init_nodes_used: Counter[str] = Counter()
-    init_ns_counts: Counter[str] = Counter()
-    init_pod_profiles: Counter[tuple[tuple[str, str], ...]] = Counter()
-    pod_parsed_reqs: list[dict[str, float]] = []
+    def record_synthesized(
+        self,
+        wf_ns: str,
+        count: int,
+        reqs: dict[str, float],
+        end_ep: float | None,
+        effective_start_ep: float,
+    ) -> None:
+        if count <= 0:
+            return
+        self.synthesized_count += count
+        self.ns_counts[wf_ns] += count
+        self.requests_sum["pods"] += float(count)
+        for rk, rv in reqs.items():
+            if rk != "pods":
+                self.requests_sum[rk] += rv * count
+        synth_prof = tuple(
+            sorted(
+                (str(rk), _format_profile_value(str(rk), rv))
+                for rk, rv in reqs.items()
+                if rk != "pods" and rv > 0.0
+            )
+        )
+        self.pod_profiles[synth_prof] += count
+        if end_ep is not None:
+            rem_life = max(0.0, end_ep - effective_start_ep)
+            self.lifetimes.extend([rem_life] * count)
+        else:
+            self.infinite_count += count
 
+
+def _collect_initial_pod_stats(
+    qualifying_initial_pods: list[tuple[str, str, float, dict[str, Any], float | None]],
+    effective_start_ep: float,
+) -> _InitialPodStats:
+    stats = _InitialPodStats()
     for p_ns, _p_name, _p_ep, pl, del_ep in qualifying_initial_pods:
-        init_ns_counts[p_ns] += 1
+        stats.ns_counts[p_ns] += 1
         placement = str(pl.get("placement") or ((pl.get("spec") or {}).get("nodeName")) or "")
         if placement:
-            init_nodes_used[placement] += 1
+            stats.nodes_used[placement] += 1
 
         raw_req = pl.get("resourceRequest")
         parsed_single: dict[str, float] = {}
         if isinstance(raw_req, dict) and raw_req:
             prof = tuple(sorted((str(k), str(v)) for k, v in raw_req.items()))
-            init_pod_profiles[prof] += 1
+            stats.pod_profiles[prof] += 1
             for rk, rv in raw_req.items():
                 q_val = parse_k8s_quantity(rv, rk)
                 parsed_single[str(rk)] = q_val
-                init_pod_requests_sum[rk] += q_val
+                stats.requests_sum[rk] += q_val
         else:
             p_reqs = extract_pod_spec_resources(pl.get("spec") if isinstance(pl, dict) else None)
             prof = tuple(sorted((str(k), f"{v:g}") for k, v in p_reqs.items()))
-            init_pod_profiles[prof] += 1
+            stats.pod_profiles[prof] += 1
             for rk, rv in p_reqs.items():
                 parsed_single[str(rk)] = rv
-                init_pod_requests_sum[rk] += rv
-        pod_parsed_reqs.append(parsed_single)
-        init_pod_requests_sum["pods"] += 1.0
+                stats.requests_sum[rk] += rv
+        stats.pod_parsed_reqs.append(parsed_single)
+        stats.requests_sum["pods"] += 1.0
 
         if del_ep is not None:
-            init_pod_lifetimes.append(max(0.0, del_ep - effective_start_ep))
+            stats.lifetimes.append(max(0.0, del_ep - effective_start_ep))
         else:
-            init_pod_infinite_count += 1
+            stats.infinite_count += 1
+    return stats
 
-    # Align with loader Tier-1..4 matching and synthesis for pre-admitted t0 workloads.
+
+def _match_t0_pods_legacy_prefix(
+    qualifying_initial_pods: list[tuple[str, str, float, dict[str, Any], float | None]],
+    pod_parsed_reqs: list[dict[str, float]],
+    admitted_at_start_wfs: list[ParsedWorkload],
+    active_t0_indices: list[int],
+    matched_pods_by_wf: dict[int, list[tuple[dict[str, Any], dict[str, float]]]],
+    claimed_pod_indices: set[int],
+) -> None:
+    """Tier 2 fallback: match unclaimed t0 pods by plain workflow name prefix (`<wf_name>-*`)."""
+    for w_idx in active_t0_indices:
+        if matched_pods_by_wf[w_idx]:
+            continue
+        wf = admitted_at_start_wfs[w_idx]
+        if not wf.name or (wf.name.startswith("h-") and len(wf.name) == 34):
+            continue
+        max_pods = _max_match_pods(wf)
+        if max_pods <= 0:
+            continue
+        prefix = f"{wf.name}-"
+        for p_idx, (p_ns, p_name, _p_ep, pl, _del_ep) in enumerate(qualifying_initial_pods):
+            if p_idx in claimed_pod_indices:
+                continue
+            if p_ns == wf.namespace and (p_name == wf.name or p_name.startswith(prefix)):
+                matched_pods_by_wf[w_idx].append((pl, pod_parsed_reqs[p_idx]))
+                claimed_pod_indices.add(p_idx)
+                if len(matched_pods_by_wf[w_idx]) >= max_pods:
+                    break
+
+
+def _match_t0_pods_legacy_profile(
+    qualifying_initial_pods: list[tuple[str, str, float, dict[str, Any], float | None]],
+    pod_parsed_reqs: list[dict[str, float]],
+    admitted_at_start_wfs: list[ParsedWorkload],
+    active_t0_indices: list[int],
+    wf_lq_cq: dict[int, tuple[str, str]],
+    matched_pods_by_wf: dict[int, list[tuple[dict[str, Any], dict[str, float]]]],
+    claimed_pod_indices: set[int],
+) -> None:
+    """Tier 3 fallback: match remaining unclaimed t0 pods by per-PodSet resource/accelerator profile."""
+    for w_idx in active_t0_indices:
+        if matched_pods_by_wf[w_idx]:
+            continue
+        lq_chk, cq_chk = wf_lq_cq[w_idx]
+        if not lq_chk or not cq_chk:
+            continue
+        wf = admitted_at_start_wfs[w_idx]
+        ps_groups = _effective_t0_podset_shapes(wf)
+        if not ps_groups:
+            continue
+        tentative_indices: list[int] = []
+        all_groups_matched = True
+        for _ps_name, want_cnt, want_reqs in ps_groups:
+            want_full = _canonical_profile_from_reqs(want_reqs)
+            want_accel = _canonical_accel_profile_from_reqs(want_reqs)
+            chosen: list[int] = []
+            if want_full:
+                exact_matches = [
+                    p_idx
+                    for p_idx in range(len(qualifying_initial_pods))
+                    if p_idx not in claimed_pod_indices
+                    and p_idx not in tentative_indices
+                    and qualifying_initial_pods[p_idx][0] == wf.namespace
+                    and _canonical_profile_from_reqs(pod_parsed_reqs[p_idx]) == want_full
+                ]
+                chosen = exact_matches[:want_cnt]
+            if len(chosen) < want_cnt and want_accel:
+                accel_matches = [
+                    p_idx
+                    for p_idx in range(len(qualifying_initial_pods))
+                    if p_idx not in claimed_pod_indices
+                    and p_idx not in tentative_indices
+                    and p_idx not in chosen
+                    and qualifying_initial_pods[p_idx][0] == wf.namespace
+                    and _canonical_accel_profile_from_reqs(pod_parsed_reqs[p_idx]) == want_accel
+                ]
+                chosen.extend(accel_matches[: want_cnt - len(chosen)])
+            if not chosen:
+                all_groups_matched = False
+                break
+            tentative_indices.extend(chosen)
+        if all_groups_matched and tentative_indices:
+            for p_idx in tentative_indices:
+                matched_pods_by_wf[w_idx].append(
+                    (qualifying_initial_pods[p_idx][3], pod_parsed_reqs[p_idx])
+                )
+                claimed_pod_indices.add(p_idx)
+
+
+def _match_t0_pods_to_workloads(
+    qualifying_initial_pods: list[tuple[str, str, float, dict[str, Any], float | None]],
+    pod_parsed_reqs: list[dict[str, float]],
+    admitted_at_start_wfs: list[ParsedWorkload],
+    active_t0_indices: list[int],
+    wf_lq_cq: dict[int, tuple[str, str]],
+) -> dict[int, list[tuple[dict[str, Any], dict[str, float]]]]:
+    """Match observed t0 pods to pre-admitted workloads across Tiers 1..3 (mirroring runner/loader.py)."""
     has_enriched_pod_linkage = any(
         bool(pl.get("workloadName") or pl.get("ownerName"))
         for _p_ns, _p_name, _p_ep, pl, _del_ep in qualifying_initial_pods
@@ -1344,15 +1627,6 @@ def _summarize_initial_pods(
         i: [] for i in range(len(admitted_at_start_wfs))
     }
     claimed_pod_indices: set[int] = set()
-    wf_lq_cq: dict[int, tuple[str, str]] = {
-        w_idx: _resolve_t0_lq_cq(
-            admitted_at_start_wfs[w_idx],
-            lqs_map,
-            cqs_map,
-            manage_jobs_without_queue_name=manage_without_queue,
-        )
-        for w_idx in active_t0_indices
-    }
 
     wfs_by_wl: dict[tuple[str, str], list[int]] = defaultdict(list)
     wfs_by_owner_kind: dict[tuple[str, str, str], list[int]] = defaultdict(list)
@@ -1394,107 +1668,73 @@ def _summarize_initial_pods(
 
     # Pass 2 (Tiers 2 & 3): Legacy fallbacks strictly when trace lacks enriched pod-workload linkage.
     if not has_enriched_pod_linkage and active_t0_indices and qualifying_initial_pods:
-        # Tier 2: Plain-name prefix matching (`<wf_name>-*` or `== <wf_name>`).
-        for w_idx in active_t0_indices:
-            if matched_pods_by_wf[w_idx]:
-                continue
-            wf = admitted_at_start_wfs[w_idx]
-            if not wf.name or (wf.name.startswith("h-") and len(wf.name) == 34):
-                continue
-            max_pods = _max_match_pods(wf)
-            if max_pods <= 0:
-                continue
-            prefix = f"{wf.name}-"
-            for p_idx, (p_ns, p_name, _p_ep, pl, _del_ep) in enumerate(qualifying_initial_pods):
-                if p_idx in claimed_pod_indices:
-                    continue
-                if p_ns == wf.namespace and (p_name == wf.name or p_name.startswith(prefix)):
-                    matched_pods_by_wf[w_idx].append((pl, pod_parsed_reqs[p_idx]))
-                    claimed_pod_indices.add(p_idx)
-                    if len(matched_pods_by_wf[w_idx]) >= max_pods:
-                        break
+        _match_t0_pods_legacy_prefix(
+            qualifying_initial_pods,
+            pod_parsed_reqs,
+            admitted_at_start_wfs,
+            active_t0_indices,
+            matched_pods_by_wf,
+            claimed_pod_indices,
+        )
+        _match_t0_pods_legacy_profile(
+            qualifying_initial_pods,
+            pod_parsed_reqs,
+            admitted_at_start_wfs,
+            active_t0_indices,
+            wf_lq_cq,
+            matched_pods_by_wf,
+            claimed_pod_indices,
+        )
+    return matched_pods_by_wf
 
-        # Tier 3: Per-PodSet resource-profile matching (with accelerator fallback).
-        for w_idx in active_t0_indices:
-            if matched_pods_by_wf[w_idx]:
-                continue
-            lq_chk, cq_chk = wf_lq_cq[w_idx]
-            if not lq_chk or not cq_chk:
-                continue
-            wf = admitted_at_start_wfs[w_idx]
-            ps_groups = _effective_t0_podset_shapes(wf)
-            if not ps_groups:
-                continue
-            tentative_indices: list[int] = []
-            all_groups_matched = True
-            for _ps_name, want_cnt, want_reqs in ps_groups:
-                want_full = _canonical_profile_from_reqs(want_reqs)
-                want_accel = _canonical_accel_profile_from_reqs(want_reqs)
-                chosen: list[int] = []
-                if want_full:
-                    exact_matches = [
-                        p_idx
-                        for p_idx in range(len(qualifying_initial_pods))
-                        if p_idx not in claimed_pod_indices
-                        and p_idx not in tentative_indices
-                        and qualifying_initial_pods[p_idx][0] == wf.namespace
-                        and _canonical_profile_from_reqs(pod_parsed_reqs[p_idx]) == want_full
-                    ]
-                    chosen = exact_matches[:want_cnt]
-                if len(chosen) < want_cnt and want_accel:
-                    accel_matches = [
-                        p_idx
-                        for p_idx in range(len(qualifying_initial_pods))
-                        if p_idx not in claimed_pod_indices
-                        and p_idx not in tentative_indices
-                        and p_idx not in chosen
-                        and qualifying_initial_pods[p_idx][0] == wf.namespace
-                        and _canonical_accel_profile_from_reqs(pod_parsed_reqs[p_idx]) == want_accel
-                    ]
-                    chosen.extend(accel_matches[: want_cnt - len(chosen)])
-                if not chosen:
-                    all_groups_matched = False
-                    break
-                tentative_indices.extend(chosen)
-            if all_groups_matched and tentative_indices:
-                for p_idx in tentative_indices:
-                    matched_pods_by_wf[w_idx].append(
-                        (qualifying_initial_pods[p_idx][3], pod_parsed_reqs[p_idx])
-                    )
-                    claimed_pod_indices.add(p_idx)
 
-    # Pass 3 (Tier 4): Account for missing pods synthesized by the loader for pre-admitted t0 workloads.
-    synthesized_initial_pods = 0
-
-    def _record_synthesized_pods(
-        wf_ns: str,
-        count: int,
-        reqs: dict[str, float],
-        end_ep: float | None,
-    ) -> None:
-        nonlocal synthesized_initial_pods, init_pod_infinite_count
-        if count <= 0:
-            return
-        synthesized_initial_pods += count
-        init_ns_counts[wf_ns] += count
-        init_pod_requests_sum["pods"] += float(count)
-        for rk, rv in reqs.items():
-            if rk != "pods":
-                init_pod_requests_sum[rk] += rv * count
-        synth_prof = tuple(
-            sorted(
-                (str(rk), _format_profile_value(str(rk), rv))
-                for rk, rv in reqs.items()
-                if rk != "pods" and rv > 0.0
+def _allocate_matched_pods_to_podsets(
+    ps_groups: list[tuple[str, int, dict[str, float]]],
+    matched_pods: list[tuple[dict[str, Any], dict[str, float]]],
+) -> tuple[list[int], list[dict[str, float] | None]]:
+    """Allocate already-matched pods across PodSets in two passes (exact profile, then hint/accel)."""
+    unmatched_existing = list(matched_pods)
+    group_have = [0] * len(ps_groups)
+    group_matched_reqs: list[dict[str, float] | None] = [None] * len(ps_groups)
+    for g_i, (_ps_name, cnt, reqs) in enumerate(ps_groups):
+        prof_grp = _canonical_profile_from_reqs(reqs)
+        still_unmatched: list[tuple[dict[str, Any], dict[str, float]]] = []
+        for pt_pl, pt_reqs in unmatched_existing:
+            if group_have[g_i] < cnt and _canonical_profile_from_reqs(pt_reqs) == prof_grp:
+                group_have[g_i] += 1
+            else:
+                still_unmatched.append((pt_pl, pt_reqs))
+        unmatched_existing = still_unmatched
+    for g_i, (ps_name, cnt, reqs) in enumerate(ps_groups):
+        if not unmatched_existing or group_have[g_i] >= cnt:
+            continue
+        accel_grp = _canonical_accel_profile_from_reqs(reqs)
+        unmatched_existing.sort(
+            key=lambda item: (
+                0 if str(item[0].get("podSetName") or "") == ps_name else 1,
+                0
+                if accel_grp and _canonical_accel_profile_from_reqs(item[1]) == accel_grp
+                else 1,
             )
         )
-        init_pod_profiles[synth_prof] += count
-        if end_ep is not None:
-            rem_life = max(0.0, end_ep - effective_start_ep)
-            init_pod_lifetimes.extend([rem_life] * count)
-        else:
-            init_pod_infinite_count += count
+        take_cnt = min(cnt - group_have[g_i], len(unmatched_existing))
+        if take_cnt > 0:
+            if unmatched_existing[0][1]:
+                group_matched_reqs[g_i] = unmatched_existing[0][1]
+            group_have[g_i] += take_cnt
+            del unmatched_existing[:take_cnt]
+    return group_have, group_matched_reqs
 
+
+def _account_synthesized_t0_pods(
+    stats: _InitialPodStats,
+    admitted_at_start_wfs: list[ParsedWorkload],
+    active_t0_indices: list[int],
+    wf_lq_cq: dict[int, tuple[str, str]],
+    matched_pods_by_wf: dict[int, list[tuple[dict[str, Any], dict[str, float]]]],
+    effective_start_ep: float,
+) -> None:
+    """Pass 3 (Tier 4): Account for missing pods synthesized by the loader for pre-admitted t0 workloads."""
     for w_idx in active_t0_indices:
         wf = admitted_at_start_wfs[w_idx]
         lq_name, cq_name = wf_lq_cq[w_idx]
@@ -1515,7 +1755,7 @@ def _summarize_initial_pods(
                 k_admitted = desired
             missing = max(0, k_admitted - matched_cnt)
             if missing > 0:
-                _record_synthesized_pods(wf.namespace, missing, wf.per_pod_requests, None)
+                stats.record_synthesized(wf.namespace, missing, wf.per_pod_requests, None, effective_start_ep)
             continue
 
         ps_groups = _effective_t0_podset_shapes(wf)
@@ -1528,55 +1768,101 @@ def _summarize_initial_pods(
             t0_epoch=effective_start_ep,
             effective_start_ep=effective_start_ep,
         )
-
-        # Allocate already-matched pods across ps_groups in two passes (exact profile, then hint/accel).
-        unmatched_existing = list(matched_pods)
-        group_have = [0] * len(ps_groups)
-        group_matched_reqs: list[dict[str, float] | None] = [None] * len(ps_groups)
-        for g_i, (_ps_name, cnt, reqs) in enumerate(ps_groups):
-            prof_grp = _canonical_profile_from_reqs(reqs)
-            still_unmatched: list[tuple[dict[str, Any], dict[str, float]]] = []
-            for pt_pl, pt_reqs in unmatched_existing:
-                if group_have[g_i] < cnt and _canonical_profile_from_reqs(pt_reqs) == prof_grp:
-                    group_have[g_i] += 1
-                else:
-                    still_unmatched.append((pt_pl, pt_reqs))
-            unmatched_existing = still_unmatched
-        for g_i, (ps_name, cnt, reqs) in enumerate(ps_groups):
-            if not unmatched_existing or group_have[g_i] >= cnt:
-                continue
-            accel_grp = _canonical_accel_profile_from_reqs(reqs)
-            unmatched_existing.sort(
-                key=lambda item: (
-                    0 if str(item[0].get("podSetName") or "") == ps_name else 1,
-                    0
-                    if accel_grp and _canonical_accel_profile_from_reqs(item[1]) == accel_grp
-                    else 1,
-                )
-            )
-            take_cnt = min(cnt - group_have[g_i], len(unmatched_existing))
-            if take_cnt > 0:
-                if unmatched_existing[0][1]:
-                    group_matched_reqs[g_i] = unmatched_existing[0][1]
-                group_have[g_i] += take_cnt
-                del unmatched_existing[:take_cnt]
-
+        group_have, group_matched_reqs = _allocate_matched_pods_to_podsets(ps_groups, matched_pods)
         for g_i, (_ps_name, cnt, reqs) in enumerate(ps_groups):
             missing_cnt = max(0, cnt - group_have[g_i])
             if missing_cnt <= 0:
                 continue
             eff_reqs = group_matched_reqs[g_i] if group_matched_reqs[g_i] is not None else reqs
-            _record_synthesized_pods(wf.namespace, missing_cnt, eff_reqs, synth_end_ep)
+            stats.record_synthesized(wf.namespace, missing_cnt, eff_reqs, synth_end_ep, effective_start_ep)
+
+
+def _summarize_initial_pods(
+    pod_new_events: dict[tuple[str, str], tuple[float, dict[str, Any]]],
+    pod_delete_epochs: dict[tuple[str, str], float],
+    pod_incarnations: list[tuple[str, str, float, dict[str, Any], float | None]],
+    t0_epoch: float | None,
+    t_first_unadmitted: float | None,
+    admitted_at_start_wfs: list[ParsedWorkload],
+    unadmitted_wfs: list[ParsedWorkload],
+    earliest_admit_by_ns: dict[str, float],
+    *,
+    lqs_by_key: dict[tuple[str, str], dict[str, Any]] | None = None,
+    cqs_by_name: dict[str, dict[str, Any]] | None = None,
+    kueue_configuration: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    effective_start_ep = (
+        t0_epoch
+        if t0_epoch is not None
+        else (t_first_unadmitted if t_first_unadmitted is not None else 0.0)
+    )
+    manage_without_queue = bool(
+        isinstance(kueue_configuration, dict) and kueue_configuration.get("manageJobsWithoutQueueName") is True
+    )
+    lqs_map = lqs_by_key or {}
+    cqs_map = cqs_by_name or {}
+
+    active_t0_indices = [
+        i for i, wf in enumerate(admitted_at_start_wfs) if _is_active_t0_workload(wf, effective_start_ep)
+    ]
+
+    admitted_at_start_owners: set[tuple[str, str]] = set()
+    for w_idx in active_t0_indices:
+        w = admitted_at_start_wfs[w_idx]
+        admitted_at_start_owners.add((w.namespace, w.name))
+        if w.exec_info is not None and w.exec_info.workload_name:
+            admitted_at_start_owners.add((w.namespace, w.exec_info.workload_name))
+    not_admitted_wf_names = [
+        (w.namespace, w.name)
+        for w in unadmitted_wfs
+        if (w.namespace, w.name) not in admitted_at_start_owners
+    ]
+    qualifying_initial_pods, _expired_init_pods = filter_initial_running_pods(
+        pod_new_events,
+        pod_delete_epochs,
+        t0_epoch=effective_start_ep,
+        effective_start_epoch=effective_start_ep,
+        initial_window_sec=1.0,
+        not_admitted_workflow_names=not_admitted_wf_names,
+        earliest_admit_by_ns=earliest_admit_by_ns,
+        pod_incarnations=pod_incarnations or None,
+    )
+
+    stats = _collect_initial_pod_stats(qualifying_initial_pods, effective_start_ep)
+    wf_lq_cq: dict[int, tuple[str, str]] = {
+        w_idx: _resolve_t0_lq_cq(
+            admitted_at_start_wfs[w_idx],
+            lqs_map,
+            cqs_map,
+            manage_jobs_without_queue_name=manage_without_queue,
+        )
+        for w_idx in active_t0_indices
+    }
+    matched_pods_by_wf = _match_t0_pods_to_workloads(
+        qualifying_initial_pods,
+        stats.pod_parsed_reqs,
+        admitted_at_start_wfs,
+        active_t0_indices,
+        wf_lq_cq,
+    )
+    _account_synthesized_t0_pods(
+        stats,
+        admitted_at_start_wfs,
+        active_t0_indices,
+        wf_lq_cq,
+        matched_pods_by_wf,
+        effective_start_ep,
+    )
 
     return {
-        "total_initial_pods": len(qualifying_initial_pods) + synthesized_initial_pods,
-        "synthesized_initial_pods": synthesized_initial_pods,
-        "init_pod_requests_sum": dict(init_pod_requests_sum),
-        "init_pod_lifetimes": init_pod_lifetimes,
-        "init_pod_infinite_count": init_pod_infinite_count,
-        "init_nodes_used": init_nodes_used,
-        "init_ns_counts": init_ns_counts,
-        "init_pod_profiles": init_pod_profiles,
+        "total_initial_pods": len(qualifying_initial_pods) + stats.synthesized_count,
+        "synthesized_initial_pods": stats.synthesized_count,
+        "init_pod_requests_sum": dict(stats.requests_sum),
+        "init_pod_lifetimes": stats.lifetimes,
+        "init_pod_infinite_count": stats.infinite_count,
+        "init_nodes_used": stats.nodes_used,
+        "init_ns_counts": stats.ns_counts,
+        "init_pod_profiles": stats.pod_profiles,
     }
 
 
