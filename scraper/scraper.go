@@ -2389,9 +2389,14 @@ func (s *Scraper) scrapeNamespaces(ctx context.Context, now time.Time) {
 	listStartedAt := snapshotStartTime(now)
 	list, err := s.kubeClient.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		log.Printf("WARN failed to list Namespaces: %v", err)
+		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+			s.logUnavailableOnce("Namespace", "listing", err)
+		} else {
+			log.Printf("WARN failed to list Namespaces: %v", err)
+		}
 		return
 	}
+	s.clearUnavailable("Namespace")
 	s.reconcileNamespacesList(list.Items, now, listStartedAt, parseResourceVersion(list.ResourceVersion))
 }
 
@@ -2656,6 +2661,7 @@ func (s *Scraper) fetchKueueConfiguration(ctx context.Context) (map[string]any, 
 	}
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			s.clearUnavailable("Configuration")
 			s.mu.Lock()
 			s.manageJobsWithoutQueueName = false
 			s.managedJobsNamespaceSelector = nil
@@ -2674,12 +2680,13 @@ func (s *Scraper) fetchKueueConfiguration(ctx context.Context) (map[string]any, 
 			return nil, true
 		}
 		if apierrors.IsForbidden(err) {
-			s.logUnavailableOnce("ConfigMap/"+s.cfg.KueueNamespace+"/"+targetCM, "getting", err)
+			s.logUnavailableOnce("Configuration", "getting ConfigMap "+s.cfg.KueueNamespace+"/"+targetCM+" for", err)
 		} else {
 			log.Printf("WARN failed to get ConfigMap %s/%s: %v", s.cfg.KueueNamespace, s.cfg.KueueConfigMapName, err)
 		}
 		return nil, false
 	}
+	s.clearUnavailable("Configuration")
 	rawYAML := cm.Data["controller_manager_config.yaml"]
 	if strings.TrimSpace(rawYAML) == "" {
 		keys := make([]string, 0, len(cm.Data))
@@ -3903,7 +3910,10 @@ func (s *Scraper) handleStandalonePodWorkflowEventAt(eventType watch.EventType, 
 		s.mu.Unlock()
 		return
 	}
-	if eventType == watch.Deleted && alreadyTracked && pod.UID != "" && existingWf.rawUID != "" && string(pod.UID) != existingWf.rawUID {
+	if (eventType == watch.Deleted || IsTerminalPod(pod) || (pod.DeletionTimestamp != nil && !pod.DeletionTimestamp.IsZero())) &&
+		alreadyTracked && pod.UID != "" && existingWf.rawUID != "" && string(pod.UID) != existingWf.rawUID {
+		// A delayed Deleted, terminal, or deleting event of an older Pod incarnation must not overwrite or
+		// delete the live replacement that is tracked under the same name.
 		s.mu.Unlock()
 		return
 	}
@@ -4733,7 +4743,9 @@ func mergeWorkflowLinkMeta(cur, prev workflowLinkMeta) workflowLinkMeta {
 	} else {
 		out.assignedClusterCleared = false
 	}
-	if len(out.nominatedClusterNames) == 0 && len(prev.nominatedClusterNames) > 0 && (!out.assignedClusterCleared || prev.assignedClusterCleared) {
+	// Inherit prev nominations only when cur does not explicitly report a cleared cluster: an explicit
+	// clear without nominations means that Kueue withdrew them.
+	if len(out.nominatedClusterNames) == 0 && len(prev.nominatedClusterNames) > 0 && !cur.assignedClusterCleared {
 		out.nominatedClusterNames = slices.Clone(prev.nominatedClusterNames)
 	}
 	if out.multiKueueOrigin == "" {
@@ -6777,7 +6789,8 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 			st.assignedClusterName = ""
 			clearedAssignedCluster = true
 		}
-		if len(nominatedClusters) == 0 && (clearedAssignedCluster || evictionActive) {
+		if len(nominatedClusters) == 0 {
+			// Kueue withdrew NominatedClusterNames: drop the stale copy kept from an earlier event.
 			st.nominatedClusterNames = nil
 		}
 	}

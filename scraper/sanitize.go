@@ -382,8 +382,8 @@ var allowedAdmissionCheckParamRefs = map[admissionCheckParamKey]bool{
 var (
 	condURLPattern         = regexp.MustCompile(`(?i)(?:https?|wss?|grpc|tcp|s3|gs|redis)://[^\s"'` + "`" + `<>]+`)
 	condIPv4Pattern        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b`)
-	condIPv6BracketPattern = regexp.MustCompile(`\[[0-9a-fA-F:]*:[0-9a-fA-F:]+\](?::\d+)?`)
-	condIPv6PlainPattern   = regexp.MustCompile(`(?i)(?:^|[\s(@=,])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5}|::(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4})(?:\b|$)`)
+	condIPv6BracketPattern = regexp.MustCompile(`\[[0-9a-fA-F:]*:(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]+)\](?::\d+)?`)
+	condIPv6PlainPattern   = regexp.MustCompile(`(?i)(?:^|[\s(@=,])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,6}:(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5})|::(?:[0-9a-f]{1,4}:){0,5}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{1,4}))(?:\b|$)`)
 	condTokenPattern       = regexp.MustCompile(`(?i)\b(?:(?:bearer|basic|token)\s+(?:["'][^"'\s]+["']|[A-Za-z0-9._~+/=-]+)|(?:token|password|passwd|secret|api[_-]?key)\s*[=:]\s*(?:["'][^"'\s]+["']|[A-Za-z0-9._~+/=-]+))`)
 )
 

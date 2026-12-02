@@ -10310,6 +10310,18 @@ func TestPR28R2DelayedPodOldUIDGuards(t *testing.T) {
 	s.handlePodWatchEventAt(watch.Deleted, mkPod("uid-v1", corev1.PodSucceeded, "node-0", false), t0.Add(6*time.Second), false)
 	// Delayed terminal watch.Modified for old uid-v1 also must be ignored.
 	s.handlePodWatchEventAt(watch.Modified, mkPod("uid-v1", corev1.PodFailed, "node-0", false), t0.Add(7*time.Second), false)
+	// PR #32: the delayed terminal Modified(uid-v1) must not rewrite the workflow identity back to uid-v1
+	// (checked before the next Modified(uid-v2) can restore it).
+	s.mu.Lock()
+	midRawUID := ""
+	if midWf, midOK := s.workflowStates["Pod/ai-lab/web-0"]; midOK && midWf != nil {
+		midRawUID = midWf.rawUID
+	}
+	midOwnerUID := s.ownerUIDs["Pod/ai-lab/web-0"]
+	s.mu.Unlock()
+	if midRawUID != "uid-v2" || midOwnerUID != "uid-v2" {
+		t.Fatalf("expected workflow identity to stay uid-v2 right after delayed terminal Modified(uid-v1), got rawUID=%q ownerUID=%q", midRawUID, midOwnerUID)
+	}
 	// Subsequent harmless watch.Modified for uid-v2 must NOT emit a duplicate EventNew.
 	s.handlePodWatchEventAt(watch.Modified, mkPod("uid-v2", corev1.PodRunning, "node-1", false), t0.Add(8*time.Second), false)
 
@@ -12787,6 +12799,25 @@ func TestPR28R2SanitizationHardeningAndNodeEfficiency(t *testing.T) {
 	if !strings.Contains(scrubbed, "12:34:56") {
 		t.Errorf("expected scrubConditionMessage to preserve benign timestamp 12:34:56, got %q", scrubbed)
 	}
+	// PR #32: IPv4-mapped / IPv4-embedded IPv6 endpoints are redacted as a whole (no leaked IPv4 tail or prefix).
+	for _, tc := range []struct {
+		msg   string
+		leaks []string
+	}{
+		{msg: "peer ::ffff:10.20.30.40 failed", leaks: []string{"10.20.30.40", ".20.30.40", "ffff"}},
+		{msg: "dial [::ffff:10.20.30.40]:6443 refused", leaks: []string{"10.20.30.40", "ffff", "6443"}},
+		{msg: "nat64 64:ff9b::10.20.30.40 unreachable", leaks: []string{"10.20.30.40", ".20.30.40", "ff9b"}},
+	} {
+		got := scrubConditionMessage(tc.msg, noop)
+		for _, leak := range tc.leaks {
+			if strings.Contains(got, leak) {
+				t.Errorf("scrubConditionMessage(%q) leaked %q in %q", tc.msg, leak, got)
+			}
+		}
+	}
+	if got := scrubConditionMessage("ratio [0.5:1.0] at 12:34:56", noop); !strings.Contains(got, "[0.5:1.0]") || !strings.Contains(got, "12:34:56") {
+		t.Errorf("expected benign ratio and timestamp to be preserved, got %q", got)
+	}
 
 	// Verify ExecutionTimePayload scrubbing under --hash-names=false.
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
@@ -13050,4 +13081,150 @@ func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
 	if tmpLog.Count() != 1 {
 		t.Errorf("expected 1 line written after empty seq=0 + non-empty seq=1, got %d", tmpLog.Count())
 	}
+}
+
+func TestPR32NominationWithdrawalAndPeriodicScrapeBackoff(t *testing.T) {
+	t0 := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+
+	t.Run("mergeWorkflowLinkMeta keeps withdrawn nominations cleared", func(t *testing.T) {
+		prevMeta := workflowLinkMeta{assignedClusterCleared: true, nominatedClusterNames: []string{"worker-02"}}
+		// Explicit "cluster cleared" update without nominations: Kueue withdrew them.
+		if got := mergeWorkflowLinkMeta(workflowLinkMeta{assignedClusterCleared: true}, prevMeta); len(got.nominatedClusterNames) != 0 {
+			t.Errorf("expected withdrawn nominations to stay cleared, got %v", got.nominatedClusterNames)
+		}
+		// An unrelated update with empty linkage still inherits prev nominations and the cleared flag.
+		got := mergeWorkflowLinkMeta(workflowLinkMeta{}, prevMeta)
+		if !slices.Equal(got.nominatedClusterNames, []string{"worker-02"}) || !got.assignedClusterCleared {
+			t.Errorf("expected empty update to inherit prev nominations and cleared flag, got %+v", got)
+		}
+	})
+
+	t.Run("withdrawn nominations of a never-assigned Workload are dropped", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		mgrPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "mk-nom",
+				Namespace:         "ai-lab",
+				UID:               "mk-nom-uid-1",
+				CreationTimestamp: metav1.NewTime(t0),
+				Labels:            map[string]string{KueueQueueLabel: "lq-a"},
+			},
+			Spec: corev1.PodSpec{
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}},
+				Containers:      []corev1.Container{{Name: "c", Image: "img"}},
+			},
+		}
+		s.handlePodWatchEventAt(watch.Added, mgrPod, t0, false)
+
+		wl := &kueuev1beta2.Workload{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "pod-mk-nom-12345",
+				Namespace:         "ai-lab",
+				UID:               "wl-mk-nom-uid-1",
+				CreationTimestamp: metav1.NewTime(t0),
+				OwnerReferences:   []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "mk-nom", UID: "mk-nom-uid-1", Controller: ptr.To(true)}},
+			},
+			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
+			Status: kueuev1beta2.WorkloadStatus{
+				NominatedClusterNames: []string{"worker-01", "worker-02"},
+				Conditions: []metav1.Condition{
+					{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionFalse, Reason: "Pending", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
+				},
+			},
+		}
+		nominatedOf := func() ([]string, []string) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			var wlNominated []string
+			if st := s.workloadStates["ai-lab/pod-mk-nom-12345"]; st != nil {
+				wlNominated = slices.Clone(st.nominatedClusterNames)
+			}
+			return wlNominated, slices.Clone(s.ownerMultiKueue["Pod/ai-lab/mk-nom"].nominatedClusterNames)
+		}
+
+		s.handleWorkloadWatchEventAt(watch.Added, wl, t0.Add(time.Second))
+		wlNom, ownerNom := nominatedOf()
+		want := []string{"worker-01", "worker-02"}
+		if !slices.Equal(wlNom, want) || !slices.Equal(ownerNom, want) {
+			t.Fatalf("setup: expected nominations to be recorded, got workload=%v owner=%v", wlNom, ownerNom)
+		}
+
+		// Kueue withdraws NominatedClusterNames while the Workload is still pending and unassigned.
+		wlWithdrawn := wl.DeepCopy()
+		wlWithdrawn.Status.NominatedClusterNames = nil
+		s.handleWorkloadWatchEventAt(watch.Modified, wlWithdrawn, t0.Add(2*time.Second))
+
+		wlNom, ownerNom = nominatedOf()
+		if len(wlNom) != 0 || len(ownerNom) != 0 {
+			t.Errorf("expected withdrawn nominations to be cleared, got workload=%v owner=%v", wlNom, ownerNom)
+		}
+		wfEvs := readJSONLines[WorkflowEvent](t, mustReadFile(t, s.cfg.WorkflowsFile))
+		lastWf := wfEvs[len(wfEvs)-1]
+		if lastWf.EventType != EventUpdate || len(lastWf.Payload.NominatedClusterNames) != 0 {
+			t.Errorf("expected synthetic Update without nominations after withdrawal, got %+v", lastWf)
+		}
+
+		// A later Pod event must not copy stale nominations back from the Workload state.
+		podTouched := mgrPod.DeepCopy()
+		podTouched.Annotations = map[string]string{"k8s.io/touch": "1"}
+		s.handlePodWatchEventAt(watch.Modified, podTouched, t0.Add(3*time.Second), false)
+		wfEvs = readJSONLines[WorkflowEvent](t, mustReadFile(t, s.cfg.WorkflowsFile))
+		lastWf = wfEvs[len(wfEvs)-1]
+		if len(lastWf.Payload.NominatedClusterNames) != 0 {
+			t.Errorf("expected Pod update after withdrawal to carry no nominations, got %+v", lastWf.Payload)
+		}
+	})
+
+	t.Run("periodic Namespace and Configuration scrapes back off on 403 and clear on recovery", func(t *testing.T) {
+		kubeClient := kubefake.NewSimpleClientset(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
+			Data:       map[string]string{"controller_manager_config.yaml": "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\n"},
+		})
+		forbidden := true
+		var nsLists, cmGets int
+		kubeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			nsLists++
+			if forbidden {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", errors.New("rbac denied"))
+			}
+			return false, nil, nil
+		})
+		kubeClient.PrependReactor("get", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			cmGets++
+			if forbidden {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, DefaultKueueConfigMapName, errors.New("rbac denied"))
+			}
+			return false, nil, nil
+		})
+		s := newTestScraper(t, Config{}, kubeClient, nil, nil)
+		nsLists, cmGets = 0, 0
+
+		s.scrapePeriodicOnly(context.Background(), t0)
+		s.scrapePeriodicOnly(context.Background(), t0.Add(time.Second))
+		if nsLists != 1 || cmGets != 1 {
+			t.Errorf("expected one forbidden Namespace list and one ConfigMap get before backoff, got nsLists=%d cmGets=%d", nsLists, cmGets)
+		}
+		if s.shouldPeriodicScrapeKind("Namespace") || s.shouldPeriodicScrapeKind("Configuration") {
+			t.Errorf("expected Namespace and Configuration periodic scrapes to be backed off after 403")
+		}
+
+		// Recovery: once the backoff deadline has passed and the calls succeed, the unavailable state is cleared.
+		forbidden = false
+		s.mu.Lock()
+		s.unavailableUntil["Namespace"] = time.Now().UTC().Add(-time.Second)
+		s.unavailableUntil["Configuration"] = time.Now().UTC().Add(-time.Second)
+		s.mu.Unlock()
+		s.scrapePeriodicOnly(context.Background(), t0.Add(2*time.Second))
+		s.mu.Lock()
+		_, nsBackoff := s.unavailableUntil["Namespace"]
+		_, cfgBackoff := s.unavailableUntil["Configuration"]
+		nsLogged, cfgLogged := s.loggedUnavailable["Namespace"], s.loggedUnavailable["Configuration"]
+		s.mu.Unlock()
+		if nsBackoff || cfgBackoff || nsLogged || cfgLogged {
+			t.Errorf("expected recovery to clear unavailable state, got nsBackoff=%v cfgBackoff=%v nsLogged=%v cfgLogged=%v", nsBackoff, cfgBackoff, nsLogged, cfgLogged)
+		}
+		if nsLists != 2 || cmGets != 2 {
+			t.Errorf("expected exactly one more Namespace list and ConfigMap get after recovery, got nsLists=%d cmGets=%d", nsLists, cmGets)
+		}
+	})
 }
