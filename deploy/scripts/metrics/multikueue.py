@@ -139,6 +139,7 @@ class WorkerTarget:
     snapshot_json_path: str = ""
     kubeconfig_path: str = ""
     snapshot: dict[str, Any] | None = field(default=None, hash=False)
+    prometheus_error: str = ""
 
 
 @dataclass
@@ -257,6 +258,9 @@ def _fetch_single_chamber_payload(
 
     if is_offline and not target.prometheus_url:
         prometheus_error = "worker chamber offline"
+    elif target.prometheus_error:
+        # Caller already determined this chamber's Prometheus is unreachable: record the gap without retrying.
+        prometheus_error = target.prometheus_error
     elif target.prometheus_url or target.chamber_namespace:
         client: PrometheusClient | None = None
         try:
@@ -681,6 +685,31 @@ def _merge_worker_quota_series(
     worker_live_sorted: dict[str, list[float]] = {
         w_name: sorted(ts_set) for w_name, ts_set in worker_live_scrape_ts.items()
     }
+    worker_down_ts_sorted: dict[str, list[float]] = {
+        w_name: sorted(ts for ts, up_val in up_map.items() if up_val < 0.5)
+        for w_name, up_map in up_by_worker.items()
+    }
+
+    def _outage_between(w_name: str, ts_a: float, ts_b: float) -> bool:
+        """Return True when `w_name` had an outage between the two grid timestamps."""
+        lo, hi = min(ts_a, ts_b), max(ts_a, ts_b)
+        if hi - lo <= 1e-6:
+            return False
+        for down_at, rec_at in outage_intervals_by_worker.get(w_name, ()):
+            if rec_at is None:
+                # Open-ended outage: only its start is known. A worker that is still down never reaches this
+                # check, and for a recovered one the `up < 0.5` samples below bound the outage, so block only
+                # a carry that crosses the outage start.
+                if lo - 1e-6 <= down_at < hi - 1e-6:
+                    return True
+            elif down_at < hi - 1e-6 and rec_at > lo + 1e-6:
+                return True
+        down_list = worker_down_ts_sorted.get(w_name, ())
+        if down_list:
+            idx = bisect_right(down_list, lo - 1e-6)
+            if idx < len(down_list) and down_list[idx] < hi - 1e-6:
+                return True
+        return False
 
     for w_name, mname, metric_copy, pts_by_ts, pre_start_val in parsed_static:
         obs_ts_sorted = sorted(pts_by_ts.keys())
@@ -713,7 +742,7 @@ def _merge_worker_quota_series(
                 filled_vals.append([g_ts, carry])
                 continue
             if not obs_ts_sorted:
-                if pre_start_val is not None:
+                if pre_start_val is not None and not w_live_list:
                     filled_vals.append([g_ts, pre_start_val])
                 continue
             if g_ts in w_live_set:
@@ -750,17 +779,21 @@ def _merge_worker_quota_series(
             if g_ts in w_live_set:
                 # Worker had a live scrape at g_ts with no usage gauge for this series (0 usage).
                 continue
-            # Online worker was not scraped at g_ts (async phase offset): align identically to nominal quota.
+            # Online worker was not scraped at g_ts (async phase offset): align identically to nominal quota,
+            # unless an outage occurred between the source timestamp and g_ts.
             if g_ts < w_first:
                 if pre_start_val is not None:
-                    filled_vals.append([g_ts, pre_start_val])
+                    if not _outage_between(w_name, start_f, g_ts):
+                        filled_vals.append([g_ts, pre_start_val])
                 elif w_first in pts_by_ts:
-                    filled_vals.append([g_ts, pts_by_ts[w_first]])
+                    if not _outage_between(w_name, g_ts, w_first):
+                        filled_vals.append([g_ts, pts_by_ts[w_first]])
             else:
                 prev_w_idx = bisect_right(w_live_list, g_ts) - 1
                 if prev_w_idx >= 0:
-                    carry = pts_by_ts.get(w_live_list[prev_w_idx])
-                    if carry is not None:
+                    src_ts = w_live_list[prev_w_idx]
+                    carry = pts_by_ts.get(src_ts)
+                    if carry is not None and not _outage_between(w_name, src_ts, g_ts):
                         filled_vals.append([g_ts, carry])
         merged.setdefault(mname, []).append({"metric": metric_copy, "values": filled_vals})
 
@@ -1435,6 +1468,64 @@ def _synthesize_fleet_node_capacity_timeline(
     return fleet_timeline or None
 
 
+def _worker_snapshot_staleness(
+    bundle: MultiKueueMetricsBundle,
+    w_name: str,
+    outage_intervals_by_worker: Mapping[str, tuple[tuple[float, float | None], ...]],
+) -> tuple[bool, float | None]:
+    """Return `(is_worker_stale, captured_at_epoch)` for `w_name`."""
+    payload = bundle.workers[w_name]
+    raw_snap = payload.snapshot or {}
+    captured_raw = raw_snap.get("capturedAtEpoch")
+    captured_at = float(captured_raw) if captured_raw is not None else None
+    outage_iv_list = outage_intervals_by_worker.get(w_name, ())
+    captured_pre_or_in_outage = any(
+        (rec_at is None and (captured_at is None or captured_at <= down_at + 2.0))
+        or (
+            rec_at is not None
+            and captured_at is not None
+            and down_at - 1e-6 <= captured_at < rec_at - 1e-6
+        )
+        for down_at, rec_at in outage_iv_list
+    )
+    is_worker_stale = bool(
+        w_name in bundle.offline_workers
+        or payload.snapshot_is_stale
+        or raw_snap.get("snapshotIsStale")
+        or captured_pre_or_in_outage
+        or (captured_at is not None and captured_at < bundle.end_epoch - 2.0)
+    )
+    return is_worker_stale, captured_at
+
+
+def _mk_origin_copy_rank(w_wl: dict[str, Any], *, is_worker_stale: bool) -> int:
+    """Rank remote worker copies for managerless `multikueue-origin` deduplication (higher wins)."""
+    finished_ok = False
+    evicted = (
+        _workload_has_true_condition(w_wl, "Evicted")
+        or _workload_has_true_condition(w_wl, "Preempted")
+    )
+    for cond in (w_wl.get("status") or {}).get("conditions") or []:
+        if not isinstance(cond, dict):
+            continue
+        if cond.get("type") == "Finished" and str(cond.get("status") or "").lower() == "true":
+            reason = str(cond.get("reason") or "").lower()
+            msg = str(cond.get("message") or "").lower()
+            if not any(tok in reason or tok in msg for tok in _FAILED_FINISH_TOKENS):
+                finished_ok = True
+                break
+    if finished_ok and not evicted:
+        return 3
+    if (
+        not is_worker_stale
+        and _workload_has_true_condition(w_wl, "Admitted")
+        and not _workload_has_true_condition(w_wl, "Finished")
+        and not evicted
+    ):
+        return 2
+    return 0 if is_worker_stale else 1
+
+
 def _synthesize_multikueue_worker_snapshots_detailed(
     bundle: MultiKueueMetricsBundle,
     *,
@@ -1477,11 +1568,14 @@ def _synthesize_multikueue_worker_snapshots_detailed(
                     "routed to fleet-level unassigned."
                 )
 
+    outage_intervals_by_worker = _collect_worker_outage_intervals(bundle)
+
     # When manager.snapshot is absent, deduplicate speculative AllAtOnce remote copies across workers
-    # carrying `kueue.x-k8s.io/multikueue-origin` (prefer an admitted/finished copy, else keep once).
-    mk_origin_owner: dict[tuple[str, str, str], tuple[bool, str]] = {}
+    # carrying `kueue.x-k8s.io/multikueue-origin` using outcome/staleness rank (higher rank wins).
+    mk_origin_owner: dict[tuple[str, str, str], tuple[int, str]] = {}
     if mgr_snap is None:
         for w_name in sorted(bundle.workers.keys()):
+            w_is_stale, _ = _worker_snapshot_staleness(bundle, w_name, outage_intervals_by_worker)
             raw_snap = bundle.workers[w_name].snapshot or {}
             for w_wl in raw_snap.get("workloads") or []:
                 if not isinstance(w_wl, dict):
@@ -1493,15 +1587,10 @@ def _synthesize_multikueue_worker_snapshots_detailed(
                     continue
                 w_ns = str(w_meta_d.get("namespace") or "default")
                 okey = (origin, w_ns, w_wl_name)
-                is_active_or_done = (
-                    _workload_has_true_condition(w_wl, "Admitted")
-                    or _workload_has_true_condition(w_wl, "Finished")
-                )
+                rank = _mk_origin_copy_rank(w_wl, is_worker_stale=w_is_stale)
                 prev = mk_origin_owner.get(okey)
-                if prev is None or (is_active_or_done and not prev[0]):
-                    mk_origin_owner[okey] = (is_active_or_done, w_name)
-
-    outage_intervals_by_worker = _collect_worker_outage_intervals(bundle)
+                if prev is None or rank > prev[0]:
+                    mk_origin_owner[okey] = (rank, w_name)
 
     worker_snaps: dict[str, dict[str, Any]] = {}
     provenance: dict[str, dict[str, int]] = {}
@@ -1516,24 +1605,8 @@ def _synthesize_multikueue_worker_snapshots_detailed(
         raw_live_wls = [wl for wl in (raw_snap.get("workloads") or []) if isinstance(wl, dict)]
         raw_pods = [p for p in (raw_snap.get("pods") or []) if isinstance(p, dict)]
 
-        captured_raw = raw_snap.get("capturedAtEpoch")
-        captured_at = float(captured_raw) if captured_raw is not None else None
-        outage_iv_list = outage_intervals_by_worker.get(w_name, ())
-        captured_pre_or_in_outage = any(
-            (rec_at is None and (captured_at is None or captured_at <= down_at + 2.0))
-            or (
-                rec_at is not None
-                and captured_at is not None
-                and down_at - 1e-6 <= captured_at < rec_at - 1e-6
-            )
-            for down_at, rec_at in outage_iv_list
-        )
-        is_worker_stale = bool(
-            w_name in bundle.offline_workers
-            or payload.snapshot_is_stale
-            or raw_snap.get("snapshotIsStale")
-            or captured_pre_or_in_outage
-            or (captured_at is not None and captured_at < bundle.end_epoch - 2.0)
+        is_worker_stale, captured_at = _worker_snapshot_staleness(
+            bundle, w_name, outage_intervals_by_worker
         )
 
         # Never credit stale pre-outage `infra-pods` from an offline worker's snapshot.

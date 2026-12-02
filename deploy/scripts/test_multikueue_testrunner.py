@@ -3302,7 +3302,7 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
             self.assertIsNotNone(intervals["worker-01"][0][1])
             self.assertGreaterEqual(intervals["worker-01"][0][1], intervals["worker-01"][0][0])
 
-        # 4. Online-chamber Prometheus scrape failure clears chamber_namespace alongside prometheus_url=None.
+        # 4. Online-chamber Prometheus scrape failure preserves chamber_namespace and records prometheus_error.
         captured_targets: list[WorkerTarget] = []
         w1_c.wait_for_prometheus_scrape = mock.MagicMock(side_effect=RuntimeError("prom down"))  # type: ignore[method-assign]
         w2_c.wait_for_prometheus_scrape = mock.MagicMock(return_value=200.0)  # type: ignore[method-assign]
@@ -3328,8 +3328,10 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
             )
         wt_by_name = {t.cluster_name: t for t in captured_targets}
         self.assertIsNone(wt_by_name["worker-01"].prometheus_url)
-        self.assertEqual(wt_by_name["worker-01"].chamber_namespace, "")
+        self.assertEqual(wt_by_name["worker-01"].chamber_namespace, w1_c.chamber_namespace)
+        self.assertIn("prom down", wt_by_name["worker-01"].prometheus_error)
         self.assertEqual(wt_by_name["worker-02"].chamber_namespace, "uthot-worker-02")
+        self.assertEqual(wt_by_name["worker-02"].prometheus_error, "")
 
         # 5. _namespace_explicitly_set stops at "--".
         self.assertFalse(_namespace_explicitly_set(["--", "--namespace", "foo"]))

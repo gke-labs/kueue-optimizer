@@ -2108,7 +2108,7 @@ def _report_metrics(
     ) -> tuple[str, WorkerTarget, float]:
         snap_key, cluster_label, c_mgr, is_offline = entry
         prometheus_url: str | None = None
-        eff_chamber_ns = c_mgr.chamber_namespace
+        prom_error = ""
         scrape_epoch = replay_result.end_epoch
         try:
             if is_offline:
@@ -2126,16 +2126,15 @@ def _report_metrics(
                 flush=True,
             )
             prometheus_url = None
-            # Clear chamber_namespace alongside prometheus_url=None so collect_multikueue_metrics does not
-            # spend ~90s retrying Prometheus port-forward/proxy against an already-unreachable chamber.
-            eff_chamber_ns = ""
+            prom_error = f"{type(exc).__name__}: {exc}"
         return (
             snap_key,
             WorkerTarget(
                 cluster_name=cluster_label,
-                chamber_namespace=eff_chamber_ns,
+                chamber_namespace=c_mgr.chamber_namespace,
                 prometheus_url=prometheus_url,
                 kubeconfig_path=str(c_mgr.kubeconfig_path),
+                prometheus_error=prom_error,
             ),
             scrape_epoch,
         )
@@ -2194,6 +2193,7 @@ def _report_metrics(
                 snapshot_json_path="",
                 kubeconfig_path="" if in_mem_snap is not None else base_target.kubeconfig_path,
                 snapshot=in_mem_snap,  # type: ignore[call-arg]
+                prometheus_error=base_target.prometheus_error,
             )
             if snap_key == "__manager__":
                 manager_target = final_target
@@ -2222,6 +2222,7 @@ def _report_metrics(
                     prometheus_url=base_target.prometheus_url,
                     snapshot_json_path=snap_path_str,
                     kubeconfig_path=base_target.kubeconfig_path,
+                    prometheus_error=base_target.prometheus_error,
                 )
                 if snap_key == "__manager__":
                     manager_target = final_target

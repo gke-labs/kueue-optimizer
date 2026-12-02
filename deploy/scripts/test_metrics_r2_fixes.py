@@ -966,6 +966,202 @@ class TestMultiKueueAndAggregationsRound2Fixes(unittest.TestCase):
         help_text = mk_cli.build_arg_parser().format_help()
         self.assertIn('""', help_text)
 
+    def test_24_pr32_prometheus_error_origin_dedup_and_outage_carry_forward(self) -> None:
+        """PR #32: honor prometheus_error, rank managerless origin copies, skip usage carry across outages."""
+        # 1. WorkerTarget.prometheus_error skips PrometheusClient creation and records error.
+        wt_err = mk.WorkerTarget(
+            cluster_name="worker-01",
+            chamber_namespace="ch-w1",
+            prometheus_url=None,
+            snapshot={"nodes": [], "workloads": [], "pods": []},
+            prometheus_error="RuntimeError: prom down",
+        )
+        with mock.patch.object(mk, "PrometheusClient") as prom_cls:
+            payload = mk._fetch_single_chamber_payload(
+                wt_err, baseline_time=100.0, query_end=200.0, step=15.0, is_offline=False
+            )
+        prom_cls.assert_not_called()
+        self.assertEqual(payload.prometheus_error, "RuntimeError: prom down")
+
+        # 2. Rank ordering for managerless multikueue-origin dedup & stale failover attribution.
+        t0 = 1700000000.0
+        tpu = "google.com/tpu"
+        wl_finished_ok = _wl(
+            "wl-origin",
+            [_podset("main", 1, {tpu: "4"}, dur=30)],
+            [_cond("Admitted", "True", t0), _cond("Finished", "True", t0 + 30, "Succeeded")],
+            labels={"kueue.x-k8s.io/multikueue-origin": "manager"},
+        )
+        wl_finished_fail = _wl(
+            "wl-origin",
+            [_podset("main", 1, {tpu: "4"}, dur=30)],
+            [_cond("Admitted", "True", t0), _cond("Finished", "True", t0 + 30, "JobFinished", "BackoffLimitExceeded")],
+            labels={"kueue.x-k8s.io/multikueue-origin": "manager"},
+        )
+        wl_evicted = _wl(
+            "wl-origin",
+            [_podset("main", 1, {tpu: "4"}, dur=30)],
+            [_cond("Admitted", "True", t0), _cond("Evicted", "True", t0 + 10, "Preempted")],
+            labels={"kueue.x-k8s.io/multikueue-origin": "manager"},
+        )
+        wl_admitted = _wl(
+            "wl-origin",
+            [_podset("main", 1, {tpu: "4"}, dur=30)],
+            [_cond("Admitted", "True", t0)],
+            labels={"kueue.x-k8s.io/multikueue-origin": "manager"},
+        )
+        wl_pending = _wl(
+            "wl-origin",
+            [_podset("main", 1, {tpu: "4"}, dur=30)],
+            [_cond("QuotaReserved", "False", t0)],
+            labels={"kueue.x-k8s.io/multikueue-origin": "manager"},
+        )
+        self.assertEqual(mk._mk_origin_copy_rank(wl_finished_ok, is_worker_stale=False), 3)
+        self.assertEqual(mk._mk_origin_copy_rank(wl_finished_fail, is_worker_stale=False), 1)
+        self.assertEqual(mk._mk_origin_copy_rank(wl_evicted, is_worker_stale=False), 1)
+        self.assertEqual(mk._mk_origin_copy_rank(wl_admitted, is_worker_stale=False), 2)
+        self.assertEqual(mk._mk_origin_copy_rank(wl_pending, is_worker_stale=False), 1)
+        self.assertEqual(mk._mk_origin_copy_rank(wl_admitted, is_worker_stale=True), 0)
+
+        # End-to-end managerless failover: stale offline worker-01 holds Admitted copy, online worker-02 Finished.
+        failover_bundle = mk.MultiKueueMetricsBundle(
+            manager=None,
+            workers={
+                "worker-01": mk.ChamberMetricsPayload(
+                    name="worker-01",
+                    namespace="ch-w1",
+                    snapshot={"capturedAtEpoch": 108.0, "nodes": [], "workloads": [wl_admitted], "pods": []},
+                    snapshot_is_stale=True,
+                ),
+                "worker-02": mk.ChamberMetricsPayload(
+                    name="worker-02",
+                    namespace="ch-w2",
+                    snapshot={"capturedAtEpoch": 200.0, "nodes": [], "workloads": [wl_finished_ok], "pods": []},
+                    snapshot_is_stale=False,
+                ),
+            },
+            start_epoch=100.0,
+            end_epoch=200.0,
+            query_end_epoch=200.0,
+            offline_workers=("worker-01",),
+            worker_outage_intervals={"worker-01": ((110.0, None),)},
+        )
+        w_snaps, _, _, _, _ = mk._synthesize_multikueue_worker_snapshots_detailed(failover_bundle)
+        self.assertEqual([w["metadata"]["name"] for w in w_snaps["worker-01"]["workloads"]], [])
+        self.assertEqual([w["metadata"]["name"] for w in w_snaps["worker-02"]["workloads"]], ["wl-origin"])
+
+        # 3. _merge_worker_quota_series must NOT carry pre-outage usage across closed outage (110, 120) onto 120.
+        def _series(metric: dict[str, str], values: list[list]) -> dict:
+            return {"metric": metric, "values": values}
+
+        usage_bundle = mk.MultiKueueMetricsBundle(
+            workers={
+                "worker-01": mk.ChamberMetricsPayload(
+                    name="worker-01",
+                    namespace="ch-w1",
+                    range_by_name={
+                        "up": [_series({}, [[100.0, "1"], [110.0, "0"], [120.0, "1"]])],
+                        "kueue_cluster_queue_nominal_quota": [
+                            _series(
+                                {"cluster_queue": "cq-a", "flavor": "f1", "resource": "cpu"},
+                                [[100.0, "32"], [125.0, "32"]],
+                            )
+                        ],
+                        "kueue_cluster_queue_resource_usage": [
+                            _series(
+                                {"cluster_queue": "cq-a", "flavor": "f1", "resource": "cpu"},
+                                [[100.0, "32"], [125.0, "0"]],
+                            )
+                        ],
+                    },
+                ),
+                "worker-02": mk.ChamberMetricsPayload(
+                    name="worker-02",
+                    namespace="ch-w2",
+                    range_by_name={
+                        "kueue_cluster_queue_nominal_quota": [
+                            _series(
+                                {"cluster_queue": "cq-a", "flavor": "f1", "resource": "cpu"},
+                                [[100.0, "32"], [110.0, "32"], [120.0, "32"], [125.0, "32"]],
+                            )
+                        ],
+                    },
+                ),
+            },
+            start_epoch=100.0,
+            end_epoch=125.0,
+            query_end_epoch=125.0,
+            step=5.0,
+            worker_outage_intervals={"worker-01": ((110.0, 120.0),)},
+        )
+        merged = mk._merge_worker_quota_series(usage_bundle)
+        w1_usage = [
+            s for s in merged.get("kueue_cluster_queue_resource_usage", [])
+            if s["metric"].get("kueue_optimizer_worker") == "worker-01"
+        ][0]["values"]
+        by_ts = {float(ts): val for ts, val in w1_usage}
+        self.assertEqual(by_ts.get(100.0), "32")
+        self.assertNotIn(120.0, by_ts)
+        self.assertEqual(by_ts.get(125.0), "0")
+
+        # Also verify `up < 0.5` without explicit worker_outage_intervals blocks carry-forward onto 120.0.
+        up_only_bundle = mk.MultiKueueMetricsBundle(
+            workers=usage_bundle.workers,
+            start_epoch=100.0,
+            end_epoch=125.0,
+            query_end_epoch=125.0,
+            step=5.0,
+            worker_outage_intervals={},
+        )
+        merged_up_only = mk._merge_worker_quota_series(up_only_bundle)
+        w1_up_usage = [
+            s for s in merged_up_only.get("kueue_cluster_queue_resource_usage", [])
+            if s["metric"].get("kueue_optimizer_worker") == "worker-01"
+        ][0]["values"]
+        self.assertNotIn(120.0, {float(ts): val for ts, val in w1_up_usage})
+
+        # Open-ended outage epoch of a worker that later recovered: the carry is blocked across the outage
+        # start (100 -> 120), but post-recovery samples still align onto later grid points (125 -> 130).
+        recovered_bundle = mk.MultiKueueMetricsBundle(
+            workers={
+                "worker-01": mk.ChamberMetricsPayload(
+                    name="worker-01",
+                    namespace="ch-w1",
+                    range_by_name={
+                        "up": [_series({}, [[100.0, "1"], [110.0, "0"], [120.0, "1"], [130.0, "1"]])],
+                        "kueue_cluster_queue_nominal_quota": [
+                            _series(
+                                {"cluster_queue": "cq-a", "flavor": "f1", "resource": "cpu"},
+                                [[100.0, "32"], [125.0, "32"]],
+                            )
+                        ],
+                        "kueue_cluster_queue_resource_usage": [
+                            _series(
+                                {"cluster_queue": "cq-a", "flavor": "f1", "resource": "cpu"},
+                                [[100.0, "32"], [125.0, "8"]],
+                            )
+                        ],
+                    },
+                ),
+                "worker-02": usage_bundle.workers["worker-02"],
+            },
+            start_epoch=100.0,
+            end_epoch=130.0,
+            query_end_epoch=130.0,
+            step=5.0,
+            worker_outage_epochs={"worker-01": 110.0},
+        )
+        merged_recovered = mk._merge_worker_quota_series(recovered_bundle)
+        w1_rec_usage = [
+            s for s in merged_recovered.get("kueue_cluster_queue_resource_usage", [])
+            if s["metric"].get("kueue_optimizer_worker") == "worker-01"
+        ][0]["values"]
+        rec_by_ts = {float(ts): val for ts, val in w1_rec_usage}
+        self.assertEqual(rec_by_ts.get(100.0), "32")
+        self.assertNotIn(120.0, rec_by_ts)
+        self.assertEqual(rec_by_ts.get(125.0), "8")
+        self.assertEqual(rec_by_ts.get(130.0), "8")
+
 
 if __name__ == "__main__":
     unittest.main()
