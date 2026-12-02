@@ -1628,21 +1628,25 @@ def _clear_chamber_objects_https(
     target_nss.add("default")
     sorted_nss = sorted(target_nss)
 
-    # 1. Delete workload parents (including StatefulSets) and Pods concurrently across every candidate namespace,
-    # then wait for Pods to disappear so Kueue drops Workload finalizers promptly.
-    parent_delete_paths = [
-        path
-        for ns in sorted_nss
-        for path in (
-            f"/apis/jobset.x-k8s.io/v1alpha2/namespaces/{ns}/jobsets",
-            f"/apis/batch/v1/namespaces/{ns}/jobs",
-            f"/apis/apps/v1/namespaces/{ns}/deployments",
-            f"/apis/apps/v1/namespaces/{ns}/statefulsets",
-            f"/apis/apps/v1/namespaces/{ns}/replicasets",
-            f"/api/v1/namespaces/{ns}/pods",
+    # 1. Delete workload objects in strict parent-before-child waves (parallel across namespaces within
+    # each wave) so live controllers cannot recreate child Jobs/Pods, and pass propagationPolicy=Background
+    # on parent collections so batch/v1 Jobs do not default to Orphan propagation. Then wait for Pods
+    # to disappear so Kueue drops Workload finalizers promptly.
+    bg = "?propagationPolicy=Background"
+    delete_waves: tuple[tuple[str, ...], ...] = (
+        (
+            "/apis/jobset.x-k8s.io/v1alpha2/namespaces/{ns}/jobsets" + bg,
+            "/apis/apps/v1/namespaces/{ns}/deployments" + bg,
+            "/apis/apps/v1/namespaces/{ns}/statefulsets" + bg,
+        ),
+        ("/apis/batch/v1/namespaces/{ns}/jobs" + bg, "/apis/apps/v1/namespaces/{ns}/replicasets" + bg),
+        ("/api/v1/namespaces/{ns}/pods",),
+    )
+    for wave in delete_waves:
+        _run_parallel(
+            lambda p: mgr.api_delete(p, ignore_not_found=True),
+            [tmpl.format(ns=ns) for ns in sorted_nss for tmpl in wave],
         )
-    ]
-    _run_parallel(lambda p: mgr.api_delete(p, ignore_not_found=True), parent_delete_paths)
     _wait_collection_empty_or_warn(
         mgr,
         "/api/v1/pods",

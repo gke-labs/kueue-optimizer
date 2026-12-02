@@ -426,6 +426,8 @@ def _simulate_worker_cluster_outage(
             fn()
 
     ns = w_mgr.chamber_namespace
+    if is_stop_requested is not None and is_stop_requested():
+        return
     if not down:
         w_mgr.host_kubectl(["-n", ns, "scale", "deployment/kwok-kube-apiserver", "--replicas=1"], timeout=30.0)
         rollout_proc = _run_interruptible_kubectl(
@@ -477,6 +479,18 @@ def _simulate_worker_cluster_outage(
                 if not ivs or ivs[-1][1] is not None:
                     ivs.append((outage_epoch, None))
 
+    def _abort_outage() -> None:
+        if was_offline:
+            return
+        if worker_outage_epochs is not None and worker_outage_epochs.get(cluster_name) == outage_epoch:
+            worker_outage_epochs.pop(cluster_name, None)
+        if worker_outage_intervals is not None:
+            ivs = worker_outage_intervals.get(cluster_name) or []
+            if ivs and ivs[-1] == (outage_epoch, None):
+                ivs.pop()
+            if not ivs:
+                worker_outage_intervals.pop(cluster_name, None)
+
     _with_lock(_begin_outage)
     if not was_offline:
         # Capture the last reachable in-process view of the worker (including capturedAtEpoch and
@@ -485,6 +499,12 @@ def _simulate_worker_cluster_outage(
         if snap is not None:
             snap.setdefault("capturedAtEpoch", outage_epoch)
             _with_lock(lambda: cached_snapshots.__setitem__(cluster_name, snap))
+    if is_stop_requested is not None and is_stop_requested():
+        _with_lock(_abort_outage)
+        return
+    # Mark the worker offline before its apiserver goes away so the replay loop stops issuing
+    # reconnecting API calls against it while it is scaled down.
+    _with_lock(lambda: offline_workers.add(cluster_name))
     w_mgr.host_kubectl(["-n", ns, "scale", "deployment/kwok-kube-apiserver", "--replicas=0"], timeout=30.0)
     _close_apiserver_pf(w_mgr)
     # Wait for the kwok-kube-apiserver Pod to terminate so remote watches close cleanly.
@@ -504,7 +524,6 @@ def _simulate_worker_cluster_outage(
             file=sys.stderr,
             flush=True,
         )
-    _with_lock(lambda: offline_workers.add(cluster_name))
     print(
         f"  ! [t={wall_elapsed:.2f}s wall] Simulated TOTAL WORKER CLUSTER FAILURE on '{cluster_name}' "
         f"(scaled {ns}/deployment/kwok-kube-apiserver to 0 replicas)",
@@ -521,7 +540,11 @@ def _strip_post_t0_template_holds_on_worker(
     """Clear `t0-completion-hold` from replacement/next-wave Pods spawned by finite t0 templates."""
     ns_filter = set(namespaces)
     path = f"/api/v1/namespaces/{namespaces[0]}/pods" if len(namespaces) == 1 else "/api/v1/pods"
-    pods = w_mgr.list_items(path, max_attempts=1, timeout=timeout, allow_reconnect=False)
+    try:
+        pods = w_mgr.list_items(path, max_attempts=1, timeout=timeout, allow_reconnect=False)
+    except Exception:
+        # An unreachable worker is skipped this round, matching the PATCH loop below.
+        return 0
     if not pods:
         return 0
     to_release: list[tuple[str, str]] = []
@@ -559,6 +582,13 @@ def _strip_post_t0_template_holds_on_worker(
         except Exception:
             continue
     return released
+
+
+def _replayed_initial_deployments(key: str, bundle: ScenarioBundle) -> list[Any]:
+    """Initial Deployments that are actually bootstrapped for a chamber (none on a 0-node management cluster)."""
+    if key == MANAGEMENT_CLUSTER_KEY and not bundle.nodes:
+        return []
+    return list(bundle.initial_deployments)
 
 
 def _count_t0_workloads_and_pods(
@@ -684,7 +714,7 @@ class _MultiKueueReplaySession:
         self.submitted_non_cancelled: dict[str, dict[tuple[str, str], tuple[str, str, str]]] = {
             key: {
                 (idep.namespace, idep.applied_name): (idep.namespace, idep.local_queue_name, idep.applied_name)
-                for idep in bundle.initial_deployments
+                for idep in _replayed_initial_deployments(key, bundle)
                 if idep.desired_replicas > 0
             }
             for key, bundle in self.bundles.items()
@@ -722,12 +752,12 @@ class _MultiKueueReplaySession:
         self.poll_interval_sec = 0.5 if self.total_planned <= 120 else 1.5
 
         self.has_serving_deployments = any(
-            bool(b.initial_deployments)
+            bool(_replayed_initial_deployments(k, b))
             or any(
                 str((w.manifest.get("kind") or w.object_kind)) == "Deployment"
                 for w in b.scheduled_workflows
             )
-            for b in self.bundles.values()
+            for k, b in self.bundles.items()
         )
         raw_span = max(0.0, float(mk_bundle.global_t_end_epoch) - float(mk_bundle.global_effective_start_epoch))
         self.default_serving_settle_wall_sec = max(5.0, raw_span / max(1e-6, float(speedup)) + 5.0)
@@ -735,6 +765,7 @@ class _MultiKueueReplaySession:
         self._poll_pool: ThreadPoolExecutor | None = None
         self._state_lock = threading.Lock()
         self._worker_outage_locks: dict[str, threading.Lock] = {}
+        self._last_outage_thread_by_worker: dict[str, threading.Thread] = {}
         self._outage_threads: list[threading.Thread] = []
         self._outage_errors: list[BaseException] = []
         self._loop_exited = False
@@ -773,6 +804,10 @@ class _MultiKueueReplaySession:
         if err is not None:
             raise err
 
+    def _has_wall_cap(self) -> bool:
+        """True when --duration sets a positive wall-clock cap (None and 0 both mean uncapped)."""
+        return self.max_run_seconds is not None and self.max_run_seconds > 0
+
     def _has_active_serving_deployments(self) -> bool:
         if not self.has_serving_deployments:
             return False
@@ -780,7 +815,7 @@ class _MultiKueueReplaySession:
             prog = self.progress[key]
             if any(
                 (idep.namespace, idep.applied_name) in self.submitted_non_cancelled[key]
-                for idep in bundle.initial_deployments
+                for idep in _replayed_initial_deployments(key, bundle)
                 if idep.desired_replicas > 0
             ):
                 return True
@@ -936,6 +971,16 @@ class _MultiKueueReplaySession:
                 vanished_wl = f"__vanished__/{owner[1]}/{owner[2]}#{inc}"
                 prog.workload_of[owner] = vanished_wl
                 prog.finished.add((owner[0], vanished_wl))
+                name_key = (owner[0], owner[2])
+                still_live = any(
+                    other != owner
+                    and (other[0], other[2]) == name_key
+                    and other not in prog.cancelled
+                    and not (other in prog.workload_of and (other[0], prog.workload_of[other]) in prog.finished)
+                    for other in (*prog.submitted, *prog.submitted_deployments)
+                )
+                if not still_live:
+                    self.submitted_non_cancelled[key].pop(name_key, None)
 
     def _observe_progress(self) -> None:
         now = time.monotonic()
@@ -1091,9 +1136,14 @@ class _MultiKueueReplaySession:
             )
             return
         w_lock = self._worker_outage_locks.setdefault(cluster_name, threading.Lock())
+        prev_thread = self._last_outage_thread_by_worker.get(cluster_name)
 
         def _worker_task() -> None:
             try:
+                if prev_thread is not None:
+                    # threading.Lock gives no acquisition order, so each transition waits for the
+                    # previously launched one of the same worker.
+                    prev_thread.join()
                 with w_lock:
                     _simulate_worker_cluster_outage(
                         self.federation,
@@ -1117,6 +1167,7 @@ class _MultiKueueReplaySession:
             name=f"mk-outage-{cluster_name}-{'down' if down else 'up'}",
             daemon=True,
         )
+        self._last_outage_thread_by_worker[cluster_name] = t
         t.start()
         self._outage_threads.append(t)
 
@@ -1400,7 +1451,7 @@ class _MultiKueueReplaySession:
             while not self.stop_requested:
                 self._raise_if_outage_error()
                 wall_elapsed = self._elapsed()
-                if self.max_run_seconds is not None and self.max_run_seconds > 0 and wall_elapsed >= self.max_run_seconds:
+                if self._has_wall_cap() and wall_elapsed >= self.max_run_seconds:  # type: ignore[operator]
                     self._observe_progress()
                     self._print_status(note="run duration reached")
                     self.stop_reason = "duration_reached"
@@ -1508,7 +1559,7 @@ class _MultiKueueReplaySession:
                             )
                             break
                         has_active_serving = self._has_active_serving_deployments()
-                        if has_active_serving and self.max_run_seconds is None:
+                        if has_active_serving and not self._has_wall_cap():
                             if (now_mono - self.t0_mono) >= self.default_serving_settle_wall_sec:
                                 if not due_status:
                                     self._print_status()
@@ -1552,15 +1603,26 @@ class _MultiKueueReplaySession:
                     ]
                     if free_del_ts:
                         wake_candidates.append(min(free_del_ts) - wall_elapsed)
-                if self.max_run_seconds is not None and self.max_run_seconds > 0:
-                    wake_candidates.append(self.max_run_seconds - wall_elapsed)
+                if self._has_wall_cap():
+                    wake_candidates.append(self.max_run_seconds - wall_elapsed)  # type: ignore[operator]
                 elif self.wait_for_completion and self._has_active_serving_deployments():
-                    wake_candidates.append(self.default_serving_settle_wall_sec - wall_elapsed)
+                    settle_remaining = self.default_serving_settle_wall_sec - wall_elapsed
+                    if settle_remaining > 0:
+                        wake_candidates.append(settle_remaining)
                 time.sleep(min(max(0.01, min(wake_candidates)), 1.0))
         finally:
             self._loop_exited = True
+            join_deadline = time.monotonic() + 65.0
             for t in list(self._outage_threads):
-                t.join(timeout=5.0)
+                t.join(timeout=max(0.0, join_deadline - time.monotonic()))
+            still_running = [t.name for t in self._outage_threads if t.is_alive()]
+            if still_running:
+                print(
+                    f"  ! WARNING: {len(still_running)} worker outage transition(s) still running at replay exit: "
+                    f"{', '.join(still_running)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             self._outage_threads.clear()
             self.close()
             signal.signal(signal.SIGINT, old_sigint)
