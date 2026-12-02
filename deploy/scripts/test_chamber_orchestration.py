@@ -48,6 +48,11 @@ from chamber.lifecycle import (
     restore_termination_signal_handlers,
     termination_signal_handlers,
 )
+from chamber.manifests import (
+    resolve_admission_fair_sharing_config,
+    resolve_multikueue_config,
+    resolve_wait_for_pods_ready_config,
+)
 from chamber.parsers import (
     DockerUnavailableError,
     compute_prometheus_port,
@@ -1719,6 +1724,107 @@ class DockerLocalImageDistinctionTests(unittest.TestCase):
                     m_kubectl.assert_not_called()
             finally:
                 mgr_build.close()
+
+
+class ManifestConfigAndYamlRefactorTests(unittest.TestCase):
+    def test_config_to_kueue_dict_active_and_inactive_modes(self) -> None:
+        self.assertIsNone(resolve_wait_for_pods_ready_config().to_kueue_dict())
+        self.assertIsNone(resolve_wait_for_pods_ready_config(enabled=False).to_kueue_dict())
+        wfpr = resolve_wait_for_pods_ready_config(
+            raw_timeout="120s",
+            raw_recovery_timeout="60s",
+            raw_unscheduled_timeout="30s",
+            block_admission=True,
+            requeuing_timestamp="Creation",
+            backoff_limit_count=3,
+            speedup=10.0,
+        )
+        self.assertEqual(
+            wfpr.to_kueue_dict(),
+            {
+                "timeout": "12s",
+                "recoveryTimeout": "6s",
+                "unscheduledTimeout": "3s",
+                "blockAdmission": True,
+                "requeuingStrategy": {
+                    "timestamp": "Creation",
+                    "backoffLimitCount": 3,
+                    "backoffBaseSeconds": 6,
+                    "backoffMaxSeconds": 360,
+                },
+            },
+        )
+
+        self.assertIsNone(resolve_admission_fair_sharing_config().to_kueue_dict())
+        afs = resolve_admission_fair_sharing_config(
+            raw_usage_half_life="100s",
+            raw_usage_sampling_interval="20s",
+            resource_weights={"cpu": 1.0, "memory": 0.5},
+            speedup=10.0,
+        )
+        self.assertEqual(
+            afs.to_kueue_dict(),
+            {
+                "usageHalfLifeTime": "10s",
+                "usageSamplingInterval": "2s",
+                "resourceWeights": {"cpu": 1, "memory": 0.5},
+            },
+        )
+
+        self.assertIsNone(resolve_multikueue_config().to_kueue_dict())
+        mk = resolve_multikueue_config(
+            raw_worker_lost_timeout="60s",
+            raw_gc_interval="20s",
+            origin="mk-origin",
+            speedup=10.0,
+        )
+        self.assertEqual(
+            mk.to_kueue_dict(),
+            {
+                "gcInterval": "2s",
+                "origin": "mk-origin",
+                "workerLostTimeout": "6s",
+            },
+        )
+
+    def test_duration_resolvers_reject_booleans_and_non_finite_values(self) -> None:
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            resolve_wait_for_pods_ready_config(raw_timeout=True)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "finite duration"):
+            resolve_wait_for_pods_ready_config(raw_timeout=float("nan"))
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            resolve_admission_fair_sharing_config(raw_usage_sampling_interval=False)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "finite duration"):
+            resolve_multikueue_config(raw_gc_interval=float("inf"))
+
+    def test_to_clean_yaml_nested_list_of_dicts_and_empty_containers(self) -> None:
+        doc = {
+            "apiVersion": "v1",
+            "kind": "List",
+            "items": [
+                {"emptyMap": {}, "emptyList": [], "nested": {"k": "v"}, "arr": ["a", "b"]},
+                {},
+            ],
+        }
+        rendered = to_clean_yaml(doc)
+        self.assertEqual(
+            rendered,
+            "\n".join(
+                [
+                    "apiVersion: v1",
+                    "kind: List",
+                    "items:",
+                    "- emptyMap: {}",
+                    "  emptyList: []",
+                    "  nested:",
+                    "    k: v",
+                    "  arr:",
+                    "  - a",
+                    "  - b",
+                    "- {}",
+                ]
+            ),
+        )
 
 
 if __name__ == "__main__":
