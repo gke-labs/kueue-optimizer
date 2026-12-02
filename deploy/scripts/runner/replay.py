@@ -238,10 +238,16 @@ def _workload_name_matches_owner(wl_name: str, kind: str, owner_name: str) -> bo
     return False
 
 
-def _pod_tolerates_taint(pod_spec: dict[str, Any] | None, taint: dict[str, Any]) -> bool:
-    """Return True if pod_spec's tolerations tolerate the given taint indefinitely (`tolerationSeconds is None`).
+def _pod_tolerates_taint(
+    pod_spec: dict[str, Any] | None,
+    taint: dict[str, Any],
+    *,
+    require_indefinite_no_execute: bool = True,
+) -> bool:
+    """Return True if pod_spec's tolerations match the given taint.
 
-    Finite `tolerationSeconds` (including Kubernetes's auto-injected `DefaultTolerationSeconds: 300` for
+    When `require_indefinite_no_execute` is True and `taint` has `effect == "NoExecute"`, finite
+    `tolerationSeconds` (including Kubernetes's auto-injected `DefaultTolerationSeconds: 300` for
     `node.kubernetes.io/{not-ready,unreachable}:NoExecute`) does NOT grant immunity during immediate
     `NoExecute` eviction simulation under compressed replay time.
     """
@@ -266,7 +272,7 @@ def _pod_tolerates_taint(pod_spec: dict[str, Any] | None, taint: dict[str, Any])
             key_val_ok = (tol_key == t_key) and (tol_val == t_val)
         if not key_val_ok:
             continue
-        if tol.get("tolerationSeconds") is not None:
+        if require_indefinite_no_execute and t_eff == "NoExecute" and tol.get("tolerationSeconds") is not None:
             continue
         return True
     return False

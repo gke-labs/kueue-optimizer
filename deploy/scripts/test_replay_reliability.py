@@ -45,6 +45,7 @@ from chamber.lifecycle import ChamberManager, ClusterStatusSnapshot
 from chamber.parsers import parse_duration_seconds, parse_positive_duration_annotation
 from chamber.scenario import index_execution_times
 from runner.loader import ScheduledWorkflowDeletion, load_scenario_bundle
+from runner.multikueue_bootstrap import _flavor_fits_node
 import runner.replay as replay
 from runner.replay import ReplayResult, _execute_scheduled_infra_event, run_scenario_replay
 from runner.validation import _prepare_node_manifest
@@ -1764,6 +1765,23 @@ class C29C22C23RegressionTests(unittest.TestCase):
             ]
         }
         self.assertTrue(replay._pod_tolerates_taint(mixed_pod_spec, unreachable_taint))
+
+        # 3b. ResourceFlavor matching admits tolerations with finite tolerationSeconds (NoSchedule & spot NoExecute).
+        nosched_taint = {"key": "spot", "value": "true", "effect": "NoSchedule"}
+        spot_noexec_taint = {"key": "spot", "value": "true", "effect": "NoExecute"}
+        spot_pod_spec = {
+            "tolerations": [
+                {"key": "spot", "operator": "Equal", "value": "true", "effect": "NoSchedule", "tolerationSeconds": 30},
+                {"key": "spot", "operator": "Equal", "value": "true", "effect": "NoExecute", "tolerationSeconds": 30},
+            ]
+        }
+        self.assertTrue(replay._pod_tolerates_taint(spot_pod_spec, nosched_taint))
+        self.assertFalse(replay._pod_tolerates_taint(spot_pod_spec, spot_noexec_taint))
+        self.assertTrue(
+            replay._pod_tolerates_taint(spot_pod_spec, spot_noexec_taint, require_indefinite_no_execute=False)
+        )
+        spot_flavor = {"spec": {"nodeTaints": [spot_noexec_taint]}}
+        self.assertTrue(_flavor_fits_node(None, spot_flavor, spot_pod_spec))
 
         # 4. End-to-end _fail_pods_bound_to_node evicts DefaultTolerationSeconds pod and spares indefinite pod.
         pods_payload = {

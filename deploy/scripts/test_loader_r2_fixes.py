@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -32,9 +34,10 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from chamber.manifests import KueueScenarioConfiguration  # noqa: E402
 from chamber.parsers import normalize_scrape_interval as parser_normalize_scrape_interval  # noqa: E402
-from chamber.scenario import ExecutionTimeIndex  # noqa: E402
+from chamber.scenario import ExecutionTimeIndex, index_execution_times  # noqa: E402
 from runner import loader as loader_mod  # noqa: E402
 from runner import multikueue_loader as mk_loader_mod  # noqa: E402
+from runner import outline as outline_mod  # noqa: E402
 from runner.controller_config import (  # noqa: E402
     has_cli_controller_override,
     resolve_chamber_controller_config,
@@ -45,6 +48,7 @@ from runner.loader import (  # noqa: E402
     _AdmittedInitialCandidate,
     _InitialBuildOptions,
     _ParsedInfra,
+    _build_initial_workloads_and_pods,
     _extract_multikueue_workflow_fields,
     _match_initial_pods_to_candidates,
     load_scenario_bundle,
@@ -1424,6 +1428,102 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
         planned_wall = planned_replay_seconds(synth_bundle, speedup=2.0, max_run_seconds=None)  # type: ignore[arg-type]
         self.assertAlmostEqual(planned_wall, 22.5, places=6)
         self.assertEqual(default_scrape_interval(planned_wall, "10s"), "2s")
+
+        # outline._print_timeline_and_index passes speedup= to planned_active_raw_span_sec.
+        outline_bundle = SimpleNamespace(
+            t0_epoch=1000.0,
+            t_end_epoch=1000.0,
+            effective_start_epoch=1000.0,
+            t0_iso="2026-01-01T00:00:00Z",
+            effective_start_iso="2026-01-01T00:00:00Z",
+            t_end_iso="2026-01-01T00:00:00Z",
+            initial_jump_raw_sec=0.0,
+            initial_jump_wall_sec=0.0,
+            scenario_dir=Path("demo"),
+            infra_event_count=0,
+            workflow_event_count=0,
+            exec_index=ExecutionTimeIndex(),
+            scheduled_workflows=[],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_pods=[],
+            initial_workloads=[iwl],
+            interrupted_duration_multiplier=None,
+            interrupted_duration_override=None,
+        )
+        with (
+            mock.patch.object(outline_mod, "planned_active_raw_span_sec", return_value=45.0) as m_span,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            outline_mod._print_timeline_and_index(outline_bundle, 2.0, True, False)  # type: ignore[arg-type]
+        m_span.assert_called_once_with(outline_bundle, speedup=2.0)
+
+    def test_index_execution_times_populates_multi_kueue_origin_uid_and_loader_suppresses_before_filter(self) -> None:
+        # 1. index_execution_times populates WorkloadExecutionInfo.multi_kueue_origin_uid.
+        with tempfile.TemporaryDirectory() as td:
+            exec_file = Path(td) / "execution-time.json"
+            ev = {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "type": "Admitted",
+                "payload": {
+                    "workloadName": "wl-mk-uid",
+                    "namespace": "team",
+                    "ownerKind": "Job",
+                    "ownerName": "j-mk",
+                    "multiKueueOriginUID": "origin-uid-42",
+                },
+            }
+            exec_file.write_text(json.dumps(ev) + "\n", encoding="utf-8")
+            idx = index_execution_times(exec_file)
+            self.assertEqual(idx.by_workload_name[("team", "wl-mk-uid")].multi_kueue_origin_uid, "origin-uid-42")
+
+        # 2. _build_initial_workloads_and_pods runs _partition_admitted_candidates BEFORE filter_initial_running_pods
+        #    and propagates suppressed worker MK keys/names to both filter_initial_running_pods and matchers.
+        class _StopSentinel(Exception):
+            pass
+
+        call_order: list[str] = []
+        captured_filter_names: list[tuple[str, str]] = []
+        captured_owners: set[tuple[str, str]] = set()
+
+        def _fake_partition(*_args: Any, **kwargs: Any):
+            call_order.append("partition")
+            kwargs["suppressed_worker_mk_names_out"].setdefault("ns-a", set()).add("mk-copy")
+            kwargs["suppressed_worker_mk_keys_out"].add(("ns-a", "wl-mk-copy"))
+            return [], [], set()
+
+        def _fake_filter(*_args: Any, **kwargs: Any):
+            call_order.append("filter")
+            captured_filter_names.extend(kwargs["not_admitted_workflow_names"])
+            return [], 0
+
+        def _fake_match(_cands: Any, _qp: Any, _infra: Any, _idx: Any, scheduled_owners: set[tuple[str, str]], **_kw: Any):
+            captured_owners.update(scheduled_owners)
+            raise _StopSentinel()
+
+        with (
+            mock.patch.object(loader_mod, "_partition_admitted_candidates", side_effect=_fake_partition),
+            mock.patch.object(loader_mod, "filter_initial_running_pods", side_effect=_fake_filter),
+            mock.patch.object(loader_mod, "_match_initial_pods_to_candidates", side_effect=_fake_match),
+        ):
+            with self.assertRaises(_StopSentinel):
+                _build_initial_workloads_and_pods(
+                    SimpleNamespace(pod_new_events={}, pod_delete_epochs={}, pod_incarnations=[]),  # type: ignore[arg-type]
+                    [],
+                    [],
+                    [],
+                    {},
+                    SimpleNamespace(),  # type: ignore[arg-type]
+                    opts=SimpleNamespace(window_anchor_epoch=0.0, effective_start_epoch=0.0, initial_window_sec=1.0),  # type: ignore[arg-type]
+                    suppressed_worker_mk_keys={("ns-a", "wl-pre")},
+                )
+        self.assertEqual(call_order, ["partition", "filter"])
+        self.assertIn(("ns-a", "mk-copy"), captured_filter_names)
+        self.assertIn(("ns-a", "wl-mk-copy"), captured_filter_names)
+        self.assertIn(("ns-a", "wl-pre"), captured_filter_names)
+        self.assertIn(("ns-a", "wl-mk-copy"), captured_owners)
+        self.assertIn(("ns-a", "wl-pre"), captured_owners)
 
 
 if __name__ == "__main__":

@@ -161,6 +161,7 @@ class WorkloadExecutionInfo:
     interruption_reasons: list[str] = field(default_factory=list)
     true_duration_sec: float | None = None
     missing_duration_multiplier: float | None = None
+    multi_kueue_origin_uid: str = ""
 
     @property
     def initial_assigned_cluster_name(self) -> str:
@@ -471,6 +472,9 @@ def index_execution_times(
         prebuilt_wl = str(pl.get("prebuiltWorkloadName") or "").strip()
         if prebuilt_wl and not info.prebuilt_workload_name:
             info.prebuilt_workload_name = prebuilt_wl
+        mk_origin_uid = str(pl.get("multiKueueOriginUID") or "").strip()
+        if mk_origin_uid and not info.multi_kueue_origin_uid:
+            info.multi_kueue_origin_uid = mk_origin_uid
         pc_name = str(pl.get("priorityClassName") or "")
         if pc_name and not info.priority_class_name:
             info.priority_class_name = pc_name

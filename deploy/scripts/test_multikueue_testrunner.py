@@ -2500,6 +2500,22 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
             self.assertFalse(rf1.exists())
             self.assertFalse(rf2.exists())
 
+            # 5) SystemExit during settle_sec sleep still triggers SIGKILL + log_fh close cleanup.
+            p_sys = mock.MagicMock()
+            p_sys.poll.return_value = None
+            fh_sys = mock.MagicMock()
+            with (
+                mock.patch("runner.scraper_proc.time.sleep", side_effect=SystemExit(143)),
+                self.assertRaises(SystemExit),
+            ):
+                stop_cluster_scrapers(
+                    [ClusterScraper(output_dir=scrape_dir, proc=p_sys, log_fh=fh_sys)],
+                    settle_sec=1.0,
+                    grace_sec=0.1,
+                )
+            p_sys.kill.assert_called_once()
+            fh_sys.close.assert_called_once()
+
     def test_t0_pod_matching_and_placement_hosts(self) -> None:
         def _meta(name: str, labels: dict[str, str] | None = None, wl: str = "") -> dict[str, Any]:
             return {"name": name, "labels": labels or {}, "annotations": {"kueue.x-k8s.io/workload": wl} if wl else {}}

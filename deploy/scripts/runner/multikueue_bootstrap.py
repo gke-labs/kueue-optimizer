@@ -397,7 +397,9 @@ def _flavor_fits_node(
     if pod_spec is not None:
         node_taints = flv_spec.get("nodeTaints") or []
         for taint in node_taints:
-            if isinstance(taint, dict) and not _pod_tolerates_taint(pod_spec, taint):
+            if isinstance(taint, dict) and not _pod_tolerates_taint(
+                pod_spec, taint, require_indefinite_no_execute=False
+            ):
                 return False
     return True
 

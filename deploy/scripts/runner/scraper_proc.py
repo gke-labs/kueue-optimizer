@@ -284,14 +284,14 @@ def stop_cluster_scrapers(
     targets = list(scrapers)
     if not targets:
         return
-    if settle_sec > 0:
-        try:
-            time.sleep(settle_sec)
-        except KeyboardInterrupt:
-            pass
 
     needs_kill: list[ClusterScraper] = []
     try:
+        if settle_sec > 0:
+            try:
+                time.sleep(settle_sec)
+            except KeyboardInterrupt:
+                pass
         for scraper in targets:
             try:
                 if scraper.proc.poll() is None:

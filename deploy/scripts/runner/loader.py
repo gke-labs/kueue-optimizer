@@ -2380,6 +2380,7 @@ def _partition_admitted_candidates(
     opts: _InitialBuildOptions,
     suppressed_worker_mk_keys: set[tuple[str, str]] | None = None,
     suppressed_worker_mk_names_out: dict[str, set[str]] | None = None,
+    suppressed_worker_mk_keys_out: set[tuple[str, str]] | None = None,
 ) -> tuple[list[_AdmittedInitialCandidate], list[ScheduledWorkflowItem], set[int]]:
     """Split admitted candidates into t0-active candidates, post-t0 fast-admitted arrivals, and superseded preempt seqs."""
     active_candidates: list[_AdmittedInitialCandidate] = []
@@ -2454,10 +2455,26 @@ def _partition_admitted_candidates(
                     )
                 )
             )
-            if is_worker_mk_copy and suppressed_worker_mk_names_out is not None:
-                suppressed_worker_mk_names_out.setdefault(cand.namespace, set()).add(cand.name)
+            if is_worker_mk_copy:
+                mk_names = {cand.name}
                 if cand.exec_info and cand.exec_info.owner_name:
-                    suppressed_worker_mk_names_out.setdefault(cand.namespace, set()).add(cand.exec_info.owner_name)
+                    mk_names.add(cand.exec_info.owner_name)
+                if suppressed_worker_mk_names_out is not None:
+                    suppressed_worker_mk_names_out.setdefault(cand.namespace, set()).update(mk_names)
+                mk_ids = set(mk_names)
+                mk_ids.update(
+                    n
+                    for n in (
+                        cand.scraped_workload_name,
+                        cand.prebuilt_workload_name,
+                        cand.exec_info.workload_name if cand.exec_info else "",
+                    )
+                    if n
+                )
+                new_mk_keys = {(cand.namespace, n) for n in mk_ids if n}
+                suppressed_mk_keys.update(new_mk_keys)
+                if suppressed_worker_mk_keys_out is not None:
+                    suppressed_worker_mk_keys_out.update(new_mk_keys)
             if (
                 not is_worker_mk_copy
                 and cand.from_workflows_json
@@ -3620,21 +3637,6 @@ def _build_initial_workloads_and_pods(
     not_admitted_wf_names = [
         (w.namespace, w.name) for w in scheduled_workflows if w.trigger_reason == "initial_not_admitted"
     ]
-    if suppressed_worker_mk_names_by_ns:
-        for s_ns, s_names in suppressed_worker_mk_names_by_ns.items():
-            for s_name in s_names:
-                not_admitted_wf_names.append((s_ns, s_name))
-    qualifying_initial_pods, expired_initial_pods_count = filter_initial_running_pods(
-        parsed_infra.pod_new_events,
-        parsed_infra.pod_delete_epochs,
-        t0_epoch=opts.window_anchor_epoch,
-        effective_start_epoch=opts.effective_start_epoch,
-        initial_window_sec=opts.initial_window_sec,
-        not_admitted_workflow_names=not_admitted_wf_names,
-        earliest_admit_by_ns=earliest_admit_by_ns,
-        strict_timestamps=True,
-        pod_incarnations=parsed_infra.pod_incarnations or None,
-    )
 
     scheduled_not_admitted_owners: set[tuple[str, str]] = set()
     if suppressed_worker_mk_keys:
@@ -3650,6 +3652,8 @@ def _build_initial_workloads_and_pods(
                 if pg_n:
                     scheduled_not_admitted_owners.add((sw.namespace, pg_n))
 
+    mk_names_by_ns = suppressed_worker_mk_names_by_ns if suppressed_worker_mk_names_by_ns is not None else {}
+    post_t0_suppressed_mk_keys: set[tuple[str, str]] = set()
     next_post_t0_seq = max((w.seq for w in scheduled_workflows), default=0) + 1
     active_candidates, post_t0_items, superseded_preempt_seqs = _partition_admitted_candidates(
         admitted_candidates,
@@ -3658,10 +3662,34 @@ def _build_initial_workloads_and_pods(
         next_post_t0_seq=next_post_t0_seq,
         opts=opts,
         suppressed_worker_mk_keys=suppressed_worker_mk_keys,
-        suppressed_worker_mk_names_out=suppressed_worker_mk_names_by_ns,
+        suppressed_worker_mk_names_out=mk_names_by_ns,
+        suppressed_worker_mk_keys_out=post_t0_suppressed_mk_keys,
     )
     if post_t0_items:
         scheduled_workflows.extend(post_t0_items)
+    scheduled_not_admitted_owners.update(post_t0_suppressed_mk_keys)
+
+    seen_not_admitted = set(not_admitted_wf_names)
+    for pair in (
+        *((s_ns, s_name) for s_ns, s_names in mk_names_by_ns.items() for s_name in s_names),
+        *sorted(suppressed_worker_mk_keys or ()),
+        *sorted(post_t0_suppressed_mk_keys),
+    ):
+        if pair not in seen_not_admitted:
+            not_admitted_wf_names.append(pair)
+            seen_not_admitted.add(pair)
+
+    qualifying_initial_pods, expired_initial_pods_count = filter_initial_running_pods(
+        parsed_infra.pod_new_events,
+        parsed_infra.pod_delete_epochs,
+        t0_epoch=opts.window_anchor_epoch,
+        effective_start_epoch=opts.effective_start_epoch,
+        initial_window_sec=opts.initial_window_sec,
+        not_admitted_workflow_names=not_admitted_wf_names,
+        earliest_admit_by_ns=earliest_admit_by_ns,
+        strict_timestamps=True,
+        pod_incarnations=parsed_infra.pod_incarnations or None,
+    )
 
     active_candidates, matched_pods_by_cand, claimed_pod_indices = _match_initial_pods_to_candidates(
         active_candidates,
