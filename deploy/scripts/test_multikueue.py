@@ -2013,6 +2013,43 @@ class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):
         _, skew = aggregate_multikueue_dispatch_and_load_balance(bundle)
         self.assertEqual(skew["totalWorkerFinished"], 10)
 
+    def test_manager_unreachable_error_enforces_stall_and_watch_deadlines(self) -> None:
+        # Stall timeout fires even when watch_timeout_sec is None (e.g., /readyz succeeds while Kueue lists fail).
+        msg_stall = multikueue_demo._manager_unreachable_error(
+            130.0,
+            watch_start_mono=0.0,
+            watch_timeout_sec=None,
+            last_progress_mono=10.0,
+            stall_timeout_sec=120.0,
+            manager_namespace="mk-mgr",
+        )
+        self.assertIsNotNone(msg_stall)
+        assert msg_stall is not None
+        self.assertIn("remains unreachable", msg_stall)
+
+        msg_timeout = multikueue_demo._manager_unreachable_error(
+            60.0,
+            watch_start_mono=0.0,
+            watch_timeout_sec=60.0,
+            last_progress_mono=0.0,
+            stall_timeout_sec=120.0,
+            manager_namespace="mk-mgr",
+        )
+        self.assertIsNotNone(msg_timeout)
+        assert msg_timeout is not None
+        self.assertIn("Timed out", msg_timeout)
+
+        self.assertIsNone(
+            multikueue_demo._manager_unreachable_error(
+                50.0,
+                watch_start_mono=0.0,
+                watch_timeout_sec=60.0,
+                last_progress_mono=0.0,
+                stall_timeout_sec=120.0,
+                manager_namespace="mk-mgr",
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -791,6 +791,29 @@ def _resolve_worker_count(
     return env_int("WORKER_COUNT", 3)
 
 
+def _manager_unreachable_error(
+    now_mono: float,
+    *,
+    watch_start_mono: float,
+    watch_timeout_sec: float | None,
+    last_progress_mono: float,
+    stall_timeout_sec: float,
+    manager_namespace: str,
+) -> str | None:
+    """Return the error to raise when the manager chamber is unreachable past a watch deadline, else None."""
+    if watch_timeout_sec is not None and (now_mono - watch_start_mono) >= watch_timeout_sec:
+        return (
+            f"Timed out after {watch_timeout_sec:.0f}s waiting for MultiKueue JobSets to finish "
+            f"(manager chamber '{manager_namespace}' unreachable)."
+        )
+    if (now_mono - last_progress_mono) >= stall_timeout_sec:
+        return (
+            f"MultiKueue demo watch stalled for {now_mono - last_progress_mono:.0f}s: "
+            f"manager chamber '{manager_namespace}' remains unreachable."
+        )
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -1035,11 +1058,17 @@ def main(argv: list[str] | None = None) -> int:
                                     file=sys.stderr,
                                     flush=True,
                                 )
-                            if not reconnect_ok and (now_mono - last_progress_mono) >= stall_timeout_sec:
-                                raise RuntimeError(
-                                    f"MultiKueue demo watch stalled for {now_mono - last_progress_mono:.0f}s: "
-                                    f"manager chamber '{topology.manager_namespace}' remains unreachable."
-                                )
+                            now_mono = time.monotonic()
+                            err_msg = _manager_unreachable_error(
+                                now_mono,
+                                watch_start_mono=watch_start_mono,
+                                watch_timeout_sec=watch_timeout_sec,
+                                last_progress_mono=last_progress_mono,
+                                stall_timeout_sec=stall_timeout_sec,
+                                manager_namespace=topology.manager_namespace,
+                            )
+                            if err_msg is not None:
+                                raise RuntimeError(err_msg)
                             time.sleep(1.0 if reconnect_ok else 3.0)
                             continue
 

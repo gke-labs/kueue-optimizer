@@ -408,9 +408,9 @@ class ChamberK8sClientMixin:
         """
         ns = re.escape(self.chamber_namespace)
         svc = re.escape(service)
-        pattern = rf"(^|/)kubectl -n {ns} port-forward (?:--address [^ ]+ )?svc/{svc}"
+        pattern = rf"(^|/)kubectl -n {ns} port-forward (--address [^ ]+ )?svc/{svc}"
         if port_mapping:
-            pattern += rf" {re.escape(port_mapping)}(?: --address [^ ]+)?$"
+            pattern += rf" {re.escape(port_mapping)}( --address [^ ]+)?$"
         else:
             pattern += r"( |$)"
         try:

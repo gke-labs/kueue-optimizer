@@ -168,14 +168,22 @@ class ChamberDeployCancelledError(RuntimeError):
 def _is_deployment_ready(dep_obj: dict[str, Any]) -> bool:
     if not dep_obj:
         return False
-    spec_reps = int(((dep_obj.get("spec") or {}).get("replicas")) or 1)
+    raw_spec_reps = (dep_obj.get("spec") or {}).get("replicas")
+    spec_reps = 1 if raw_spec_reps is None else int(raw_spec_reps)
     dep_st = dep_obj.get("status") or {}
     obs_gen = int(dep_st.get("observedGeneration") or 0)
     meta_gen = int(((dep_obj.get("metadata") or {}).get("generation")) or 1)
+    total_reps = int(dep_st.get("replicas") or 0)
     upd_reps = int(dep_st.get("updatedReplicas") or 0)
     avail_reps = int(dep_st.get("availableReplicas") or 0)
     ready_reps = int(dep_st.get("readyReplicas") or 0)
-    return obs_gen >= meta_gen and upd_reps >= spec_reps and avail_reps >= spec_reps and ready_reps >= spec_reps
+    return (
+        obs_gen >= meta_gen
+        and upd_reps >= spec_reps
+        and total_reps <= upd_reps  # no old-revision pods left (surge rollout still in progress otherwise)
+        and avail_reps >= max(spec_reps, upd_reps)
+        and ready_reps >= spec_reps
+    )
 
 
 class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):

@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -39,7 +40,12 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from chamber.k8s_client import _redact_secret_dict, resource_rest_path
-from chamber.lifecycle import ChamberDeployCancelledError, ChamberManager, ClusterStatusSnapshot
+from chamber.lifecycle import (
+    ChamberDeployCancelledError,
+    ChamberManager,
+    ClusterStatusSnapshot,
+    _is_deployment_ready,
+)
 from chamber.manifests import build_kwok_node_manifest
 from chamber.multikueue import (
     MultiKueueFederation,
@@ -177,6 +183,71 @@ class K8sClientR2FixesTests(_ScrubbedEnvTestCase):
                 "kubectl -n kueue-optimizer-chamber-10 port-forward --address 127.0.0.1 svc/kwok-kube-apiserver 16504:6443"
             )
         )
+
+    @unittest.skipUnless(shutil.which("pgrep"), "pgrep not installed")
+    def test_pkill_chamber_port_forward_pattern_is_valid_posix_ere(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-chamber-ere-check", apiserver_port=16504)
+        self.addCleanup(mgr.close)
+        patterns: list[str] = []
+        with patch(
+            "chamber.k8s_client.subprocess.run",
+            side_effect=lambda cmd, **_kw: patterns.append(cmd[2]) or subprocess.CompletedProcess(cmd, 1),
+        ):
+            mgr._pkill_chamber_port_forward("kwok-kube-apiserver", "16504:6443")
+            mgr._pkill_chamber_port_forward("prometheus")
+
+        self.assertEqual(len(patterns), 2)
+        for pat in patterns:
+            self.assertNotIn("(?", pat)
+            proc = subprocess.run(["pgrep", "-f", pat], capture_output=True, text=True, check=False)
+            self.assertIn(proc.returncode, (0, 1), msg=f"pgrep rejected ERE pattern {pat!r}: {proc.stderr}")
+
+    def test_is_deployment_ready_checks_surge_and_zero_replicas(self) -> None:
+        # Surge RollingUpdate with old pod still ready while new surge pod is pending -> not ready.
+        surge_dep = {
+            "metadata": {"generation": 2},
+            "spec": {"replicas": 1},
+            "status": {
+                "observedGeneration": 2,
+                "replicas": 2,
+                "updatedReplicas": 1,
+                "availableReplicas": 1,
+                "readyReplicas": 1,
+            },
+        }
+        self.assertFalse(_is_deployment_ready(surge_dep))
+
+        steady_dep = {
+            "metadata": {"generation": 2},
+            "spec": {"replicas": 1},
+            "status": {
+                "observedGeneration": 2,
+                "replicas": 1,
+                "updatedReplicas": 1,
+                "availableReplicas": 1,
+                "readyReplicas": 1,
+            },
+        }
+        self.assertTrue(_is_deployment_ready(steady_dep))
+
+        zero_dep = {
+            "metadata": {"generation": 1},
+            "spec": {"replicas": 0},
+            "status": {"observedGeneration": 1},
+        }
+        self.assertTrue(_is_deployment_ready(zero_dep))
+
+        no_total_dep = {
+            "metadata": {"generation": 1},
+            "spec": {"replicas": 1},
+            "status": {
+                "observedGeneration": 1,
+                "updatedReplicas": 1,
+                "availableReplicas": 1,
+                "readyReplicas": 1,
+            },
+        }
+        self.assertTrue(_is_deployment_ready(no_total_dep))
 
     def test_redact_secret_dict_handles_secret_list_and_last_applied_annotation(self) -> None:
         secret_list = {
