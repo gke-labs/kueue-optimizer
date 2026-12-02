@@ -56,103 +56,6 @@ spec:
         app.kubernetes.io/part-of: kueue-optimizer
     spec:
       automountServiceAccountToken: false
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        seccompProfile:
-          type: RuntimeDefault
-      initContainers:
-      - name: apply-jobset-crds
-        image: registry.k8s.io/kubectl:v1.36.4
-        imagePullPolicy: IfNotPresent
-        args:
-        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --cache-dir=/tmp/kube-cache
-        - apply
-        - --server-side
-        - --force-conflicts
-        - -f
-        - /etc/jobset-manifests/crds/
-        securityContext:
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities:
-            drop:
-            - ALL
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-        volumeMounts:
-        - name: pki
-          mountPath: /etc/kubernetes/pki
-          readOnly: true
-        - name: jobset-crds
-          mountPath: /etc/jobset-manifests/crds
-          readOnly: true
-        - name: tmp
-          mountPath: /tmp
-      - name: wait-jobset-crds
-        image: registry.k8s.io/kubectl:v1.36.4
-        imagePullPolicy: IfNotPresent
-        args:
-        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --cache-dir=/tmp/kube-cache
-        - wait
-        - --for=condition=Established
-        - --timeout=120s
-        - -f
-        - /etc/jobset-manifests/crds/
-        securityContext:
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities:
-            drop:
-            - ALL
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-        volumeMounts:
-        - name: pki
-          mountPath: /etc/kubernetes/pki
-          readOnly: true
-        - name: jobset-crds
-          mountPath: /etc/jobset-manifests/crds
-          readOnly: true
-        - name: tmp
-          mountPath: /tmp
-      - name: apply-jobset-bootstrap
-        image: registry.k8s.io/kubectl:v1.36.4
-        imagePullPolicy: IfNotPresent
-        args:
-        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --cache-dir=/tmp/kube-cache
-        - apply
-        - --server-side
-        - --force-conflicts
-        - -f
-        - /etc/jobset-manifests/bootstrap/jobset-bootstrap.yaml
-        securityContext:
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities:
-            drop:
-            - ALL
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-        volumeMounts:
-        - name: pki
-          mountPath: /etc/kubernetes/pki
-          readOnly: true
-        - name: jobset-bootstrap
-          mountPath: /etc/jobset-manifests/bootstrap
-          readOnly: true
-        - name: tmp
-          mountPath: /tmp
       containers:
       - name: manager
         image: us-central1-docker.pkg.dev/k8s-staging-images/jobset/jobset:main
@@ -215,21 +118,17 @@ spec:
         - name: pki
           mountPath: /etc/kubernetes/pki
           readOnly: true
-        - name: webhook-certs
+        - name: tls-certs
           mountPath: /tmp/k8s-webhook-server/serving-certs
           readOnly: true
-        - name: metrics-certs
+        - name: tls-certs
           mountPath: /tmp/k8s-metrics-server/serving-certs
           readOnly: true
       volumes:
       - name: manager-config
         configMap:
           name: jobset-manager-config
-      - name: pki
-        secret:
-          secretName: kwok-pki
-          defaultMode: 0444
-      - name: webhook-certs
+      - name: tls-certs
         secret:
           secretName: kwok-pki
           defaultMode: 0444
@@ -240,23 +139,10 @@ spec:
             path: tls.crt
           - key: admin.key
             path: tls.key
-      - name: metrics-certs
-        secret:
-          secretName: kwok-pki
-          defaultMode: 0444
-          items:
-          - key: ca.crt
-            path: ca.crt
-          - key: admin.crt
-            path: tls.crt
-          - key: admin.key
-            path: tls.key
-      - name: jobset-crds
+      - name: crds
         configMap:
           name: jobset-crds
-      - name: jobset-bootstrap
+      - name: bootstrap
         configMap:
           name: jobset-bootstrap
-      - name: tmp
-        emptyDir: {}
       terminationGracePeriodSeconds: 10

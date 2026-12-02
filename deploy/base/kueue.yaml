@@ -60,103 +60,6 @@ spec:
         app.kubernetes.io/part-of: kueue-optimizer
     spec:
       automountServiceAccountToken: false
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        seccompProfile:
-          type: RuntimeDefault
-      initContainers:
-      - name: apply-kueue-crds
-        image: registry.k8s.io/kubectl:v1.36.4
-        imagePullPolicy: IfNotPresent
-        args:
-        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --cache-dir=/tmp/kube-cache
-        - apply
-        - --server-side
-        - --force-conflicts
-        - -f
-        - /etc/kueue-manifests/crds/
-        securityContext:
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities:
-            drop:
-            - ALL
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-        volumeMounts:
-        - name: pki
-          mountPath: /etc/kubernetes/pki
-          readOnly: true
-        - name: kueue-crds
-          mountPath: /etc/kueue-manifests/crds
-          readOnly: true
-        - name: tmp
-          mountPath: /tmp
-      - name: wait-kueue-crds
-        image: registry.k8s.io/kubectl:v1.36.4
-        imagePullPolicy: IfNotPresent
-        args:
-        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --cache-dir=/tmp/kube-cache
-        - wait
-        - --for=condition=Established
-        - --timeout=120s
-        - -f
-        - /etc/kueue-manifests/crds/
-        securityContext:
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities:
-            drop:
-            - ALL
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-        volumeMounts:
-        - name: pki
-          mountPath: /etc/kubernetes/pki
-          readOnly: true
-        - name: kueue-crds
-          mountPath: /etc/kueue-manifests/crds
-          readOnly: true
-        - name: tmp
-          mountPath: /tmp
-      - name: apply-kueue-bootstrap
-        image: registry.k8s.io/kubectl:v1.36.4
-        imagePullPolicy: IfNotPresent
-        args:
-        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --cache-dir=/tmp/kube-cache
-        - apply
-        - --server-side
-        - --force-conflicts
-        - -f
-        - /etc/kueue-manifests/bootstrap/kueue-bootstrap.yaml
-        securityContext:
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities:
-            drop:
-            - ALL
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-        volumeMounts:
-        - name: pki
-          mountPath: /etc/kubernetes/pki
-          readOnly: true
-        - name: kueue-bootstrap
-          mountPath: /etc/kueue-manifests/bootstrap
-          readOnly: true
-        - name: tmp
-          mountPath: /tmp
       containers:
       - name: manager
         image: us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:main
@@ -222,24 +125,20 @@ spec:
         - name: pki
           mountPath: /etc/kubernetes/pki
           readOnly: true
-        - name: webhook-certs
+        - name: tls-certs
           mountPath: /tmp/k8s-webhook-server/serving-certs
           readOnly: true
-        - name: metrics-certs
+        - name: tls-certs
           mountPath: /etc/kueue/metrics/certs
           readOnly: true
-        - name: visibility-certs
+        - name: tls-certs
           mountPath: /visibility
           readOnly: true
       volumes:
       - name: manager-config
         configMap:
           name: kueue-manager-config
-      - name: pki
-        secret:
-          secretName: kwok-pki
-          defaultMode: 0444
-      - name: webhook-certs
+      - name: tls-certs
         secret:
           secretName: kwok-pki
           defaultMode: 0444
@@ -250,29 +149,7 @@ spec:
             path: tls.crt
           - key: admin.key
             path: tls.key
-      - name: metrics-certs
-        secret:
-          secretName: kwok-pki
-          defaultMode: 0444
-          items:
-          - key: ca.crt
-            path: ca.crt
-          - key: admin.crt
-            path: tls.crt
-          - key: admin.key
-            path: tls.key
-      - name: visibility-certs
-        secret:
-          secretName: kwok-pki
-          defaultMode: 0444
-          items:
-          - key: ca.crt
-            path: ca.crt
-          - key: admin.crt
-            path: tls.crt
-          - key: admin.key
-            path: tls.key
-      - name: kueue-crds
+      - name: crds
         projected:
           sources:
           - configMap:
@@ -281,9 +158,7 @@ spec:
               name: kueue-workloads-crd
           - configMap:
               name: jobset-crds
-      - name: kueue-bootstrap
+      - name: bootstrap
         configMap:
           name: kueue-bootstrap
-      - name: tmp
-        emptyDir: {}
       terminationGracePeriodSeconds: 10

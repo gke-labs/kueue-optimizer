@@ -81,8 +81,3 @@ spec:
         - name: pki
           mountPath: /etc/kubernetes/pki
           readOnly: true
-      volumes:
-      - name: pki
-        secret:
-          secretName: kwok-pki
-          defaultMode: 0444
