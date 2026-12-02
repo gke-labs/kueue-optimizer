@@ -79,34 +79,135 @@ configMapGenerator:
   files:
   - config/prometheus.yaml
 
-images:
-- name: mirror.gcr.io/library/registry
-  newName: mirror.gcr.io/library/registry
-  newTag: "2"
-- name: registry.k8s.io/etcd
-  newName: registry.k8s.io/etcd
-  newTag: 3.6.10-0
-- name: registry.k8s.io/kube-apiserver
-  newName: registry.k8s.io/kube-apiserver
-  newTag: v1.36.4
-- name: registry.k8s.io/kube-controller-manager
-  newName: registry.k8s.io/kube-controller-manager
-  newTag: v1.36.4
-- name: registry.k8s.io/kube-scheduler
-  newName: registry.k8s.io/kube-scheduler
-  newTag: v1.36.4
-- name: registry.k8s.io/kubectl
-  newName: registry.k8s.io/kubectl
-  newTag: v1.36.4
-- name: registry.k8s.io/kwok/kwok
-  newName: registry.k8s.io/kwok/kwok
-  newTag: v0.8.0
-- name: us-central1-docker.pkg.dev/k8s-staging-images/jobset/jobset
-  newName: us-central1-docker.pkg.dev/k8s-staging-images/jobset/jobset
-  newTag: main
-- name: us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue
-  newName: us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue
-  newTag: main
-- name: quay.io/prometheus/prometheus
-  newName: quay.io/prometheus/prometheus
-  newTag: v3.15.1
+patches:
+- target:
+    kind: Deployment
+    name: ^(kwok-controller|jobset-controller-manager|kueue-controller-manager)$
+  patch: |-
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: crd-bootstrap-workload
+    spec:
+      template:
+        spec:
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+          - name: apply-crds
+            image: registry.k8s.io/kubectl:v1.36.4
+            imagePullPolicy: IfNotPresent
+            args:
+            - --kubeconfig=/etc/kubernetes/pki/kubeconfig
+            - --cache-dir=/tmp/kube-cache
+            - apply
+            - --server-side
+            - --force-conflicts
+            - -f
+            - /etc/manifests/crds/
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+            volumeMounts:
+            - name: pki
+              mountPath: /etc/kubernetes/pki
+              readOnly: true
+            - name: crds
+              mountPath: /etc/manifests/crds
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          - name: wait-crds
+            image: registry.k8s.io/kubectl:v1.36.4
+            imagePullPolicy: IfNotPresent
+            args:
+            - --kubeconfig=/etc/kubernetes/pki/kubeconfig
+            - --cache-dir=/tmp/kube-cache
+            - wait
+            - --for=condition=Established
+            - --timeout=120s
+            - -f
+            - /etc/manifests/crds/
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+            volumeMounts:
+            - name: pki
+              mountPath: /etc/kubernetes/pki
+              readOnly: true
+            - name: crds
+              mountPath: /etc/manifests/crds
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          - name: apply-bootstrap
+            image: registry.k8s.io/kubectl:v1.36.4
+            imagePullPolicy: IfNotPresent
+            args:
+            - --kubeconfig=/etc/kubernetes/pki/kubeconfig
+            - --cache-dir=/tmp/kube-cache
+            - apply
+            - --server-side
+            - --force-conflicts
+            - -f
+            - /etc/manifests/bootstrap/
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+            volumeMounts:
+            - name: pki
+              mountPath: /etc/kubernetes/pki
+              readOnly: true
+            - name: bootstrap
+              mountPath: /etc/manifests/bootstrap
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          volumes:
+          - name: pki
+            secret:
+              secretName: kwok-pki
+              defaultMode: 0444
+          - name: tmp
+            emptyDir: {}
+- target:
+    kind: Deployment
+    name: ^(kwok-kube-apiserver|kwok-kube-controller-manager|kwok-kube-scheduler)$
+  patch: |-
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: pki-consumer
+    spec:
+      template:
+        spec:
+          volumes:
+          - name: pki
+            secret:
+              secretName: kwok-pki
+              defaultMode: 0444

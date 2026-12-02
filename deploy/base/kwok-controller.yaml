@@ -47,79 +47,6 @@ spec:
         app.kubernetes.io/part-of: kueue-optimizer
     spec:
       automountServiceAccountToken: false
-      initContainers:
-      - name: apply-kwok-crds
-        image: registry.k8s.io/kubectl:v1.36.4
-        imagePullPolicy: IfNotPresent
-        args:
-        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --cache-dir=/tmp/kube-cache
-        - apply
-        - --server-side
-        - --force-conflicts
-        - -f
-        - /etc/kwok-manifests/crds/kwok-crds.yaml
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-        volumeMounts:
-        - name: pki
-          mountPath: /etc/kubernetes/pki
-          readOnly: true
-        - name: kwok-crds
-          mountPath: /etc/kwok-manifests/crds
-          readOnly: true
-        - name: tmp
-          mountPath: /tmp
-      - name: wait-kwok-crds
-        image: registry.k8s.io/kubectl:v1.36.4
-        imagePullPolicy: IfNotPresent
-        args:
-        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --cache-dir=/tmp/kube-cache
-        - wait
-        - --for=condition=Established
-        - --timeout=120s
-        - -f
-        - /etc/kwok-manifests/crds/kwok-crds.yaml
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-        volumeMounts:
-        - name: pki
-          mountPath: /etc/kubernetes/pki
-          readOnly: true
-        - name: kwok-crds
-          mountPath: /etc/kwok-manifests/crds
-          readOnly: true
-        - name: tmp
-          mountPath: /tmp
-      - name: apply-kwok-bootstrap
-        image: registry.k8s.io/kubectl:v1.36.4
-        imagePullPolicy: IfNotPresent
-        args:
-        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --cache-dir=/tmp/kube-cache
-        - apply
-        - --server-side
-        - --force-conflicts
-        - -f
-        - /etc/kwok-manifests/bootstrap/
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-        volumeMounts:
-        - name: pki
-          mountPath: /etc/kubernetes/pki
-          readOnly: true
-        - name: kwok-bootstrap
-          mountPath: /etc/kwok-manifests/bootstrap
-          readOnly: true
-        - name: tmp
-          mountPath: /tmp
       containers:
       - name: kwok-controller
         image: registry.k8s.io/kwok/kwok:v0.8.0
@@ -128,7 +55,7 @@ spec:
         - kwok
         args:
         - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --config=/root/.kwok/kwok.yaml
+        - --config=/etc/kwok/kwok.yaml
         - --manage-nodes-with-annotation-selector=kwok.x-k8s.io/node=fake
         - --tls-cert-file=/etc/kubernetes/pki/admin.crt
         - --tls-private-key-file=/etc/kubernetes/pki/admin.key
@@ -146,6 +73,12 @@ spec:
         - name: http
           containerPort: 10247
           protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
         readinessProbe:
           httpGet:
             path: /healthz
@@ -176,22 +109,16 @@ spec:
           mountPath: /etc/kubernetes/pki
           readOnly: true
         - name: kwok-config
-          mountPath: /root/.kwok/kwok.yaml
+          mountPath: /etc/kwok/kwok.yaml
           subPath: kwok.yaml
           readOnly: true
       volumes:
-      - name: pki
-        secret:
-          secretName: kwok-pki
-          defaultMode: 0444
       - name: kwok-config
         configMap:
           name: kwok-config
-      - name: kwok-crds
+      - name: crds
         configMap:
           name: kwok-crds
-      - name: kwok-bootstrap
+      - name: bootstrap
         configMap:
           name: kwok-bootstrap
-      - name: tmp
-        emptyDir: {}
