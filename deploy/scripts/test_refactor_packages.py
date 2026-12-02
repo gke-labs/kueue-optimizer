@@ -37,13 +37,24 @@ from metrics.saturation import (
     _index_pods_by_owner,
     completed_effective_duration,
 )
+from chamber.parsers import sanitize_k8s_name
 from runner.validation import (
+    MAX_K8S_NAME_LEN,
     _max_workflow_name_len,
     _prepare_kueue_or_ns_doc,
     _prepare_node_manifest,
     validate_workflow_events,
 )
-from scenario_readme.analysis import ScenarioAnalysis, analyze_scenario
+from scenario_readme.analysis import (
+    ParsedWorkload,
+    ScenarioAnalysis,
+    _resolve_t0_lq_cq,
+    analyze_scenario,
+)
+from scenario_readme.histograms import (
+    render_duration_histogram,
+    render_timeline_arrival_histogram,
+)
 from scenario_readme.render import render_scenario_readme
 
 
@@ -209,6 +220,41 @@ class ScenarioReadmePackageBoundaryTests(unittest.TestCase):
         rendered = render_scenario_readme(analysis)
         committed = (demo_dir / "README.md").read_text(encoding="utf-8")
         self.assertEqual(rendered, committed)
+
+    def test_resolve_t0_lq_cq_sanitizes_long_synthetic_local_queue_name(self) -> None:
+        long_cq = "cluster-queue-" + "a" * 44  # 58 chars; appending "-init-lq" would be 66 > 62
+        wf = ParsedWorkload(
+            name="init-job",
+            namespace="team-ns",
+            kind="Job",
+            workload_state="Admitted",
+            arrival_epoch=100.0,
+            local_queue="<none>",
+            priority_class="<default>",
+            priority_value=0,
+            total_pods=1,
+            total_requests={"cpu": 1.0},
+            per_pod_requests={"cpu": 1.0},
+            duration_sec=60.0,
+            found_duration=True,
+            annotations={},
+            labels={},
+            has_kueue_signal=True,
+        )
+        lq_name, cq_name = _resolve_t0_lq_cq(wf, lqs_by_key={}, cqs_by_name={long_cq: {}})
+        expected_lq = sanitize_k8s_name(f"{long_cq}-init-lq", max_len=MAX_K8S_NAME_LEN)
+        self.assertEqual(cq_name, long_cq)
+        self.assertEqual(lq_name, expected_lq)
+        self.assertLessEqual(len(lq_name), MAX_K8S_NAME_LEN)
+
+    def test_histogram_renderers_align_bars_consistently(self) -> None:
+        dur = render_duration_histogram("Exec", [30.0, 120.0, 180.0], max_bar_width=10)
+        self.assertIn("  < 1m   (0-60s)       |     1 ( 33.3%) | █████", dur)
+        self.assertIn("  1-5m   (60-300s)     |     2 ( 66.7%) | ██████████", dur)
+
+        arr = render_timeline_arrival_histogram([0.0, 50.0, 99.0], 100.0, num_buckets=2, max_bar_width=10)
+        self.assertIn("  [   0.0s -   50.0s] |     1 ( 33.3%) | █████", arr)
+        self.assertIn("  [  50.0s -  100.0s] |     2 ( 66.7%) | ██████████", arr)
 
 
 class MetricsSaturationHelperTests(unittest.TestCase):
