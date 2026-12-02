@@ -704,6 +704,24 @@ class ChamberLifecycleAndManifestSafetyTests(unittest.TestCase):
         finally:
             mgr.close()
 
+    def test_fair_sharing_env_rejected_with_skip_chamber_deploy_by_demo_resolver(self) -> None:
+        from chamber.cli import resolve_fair_sharing_arg
+
+        parser = testrunner.build_arg_parser()
+        with mock.patch.dict(os.environ, {"FAIR_SHARING": "false"}):
+            # Without --skip-chamber-deploy the env var beats the scenario default.
+            self.assertFalse(resolve_fair_sharing_arg(None, False, parser, scenario_default=True))
+            # With --skip-chamber-deploy the env var is rejected exactly like the CLI flag.
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err_buf:
+                with self.assertRaises(SystemExit) as ctx:
+                    resolve_fair_sharing_arg(None, True, parser)
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("FAIR_SHARING env var", err_buf.getvalue())
+            self.assertIn("cannot be combined with --skip-chamber-deploy", err_buf.getvalue())
+        # A blank env var counts as unset.
+        with mock.patch.dict(os.environ, {"FAIR_SHARING": "  "}):
+            self.assertTrue(resolve_fair_sharing_arg(None, True, parser))
+
     def test_trace_gvk_allowlist_dns_labels_strict_timestamps_and_delete_dash_dash(self) -> None:
         demo_dir = REPO_ROOT / "testscenarios/demo"
 
@@ -6858,7 +6876,7 @@ class TestC42C30C59ReadmeAndCliValidation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
 
-            # 1. Inline prose, fenced code blocks (``` and ~~~), and 4-space indented code blocks are ignored.
+            # 1. Inline prose, fenced code blocks (``` and ~~~), 4-space indented, and tab-indented code blocks are ignored.
             sc_ignore = tmp_path / "sc-ignore"
             sc_ignore.mkdir()
             (sc_ignore / "AGENTS.md").write_text(
@@ -6878,6 +6896,12 @@ class TestC42C30C59ReadmeAndCliValidation(unittest.TestCase):
                         f"    {begin}",
                         "    Inside 4-space indented code block — must be ignored.",
                         f"    {end}",
+                        f"\t{begin}",
+                        "\tInside tab-indented code block — must be ignored.",
+                        f"\t{end}",
+                        f"  \t{begin}",
+                        "  \tInside space+tab indented code block — must be ignored.",
+                        f"  \t{end}",
                     ]
                 )
                 + "\n",
@@ -6933,6 +6957,17 @@ class TestC42C30C59ReadmeAndCliValidation(unittest.TestCase):
                 assert mk_warn is not None
                 self.assertIn("MultiKueue parent warning.", mk_warn)
 
+            # 4b. MultiKueue parent AGENTS.md fallback also works with relative Path(".") from inside a cluster subdir.
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(mk_root / "worker-01")
+                mk_rel_warn = extract(Path("."))
+                self.assertIsNotNone(mk_rel_warn)
+                assert mk_rel_warn is not None
+                self.assertIn("MultiKueue parent warning.", mk_rel_warn)
+            finally:
+                os.chdir(prev_cwd)
+
             # 5. generate_scenario_readme.py fails fast on MultiKueue root lacking infra.json without overwriting README.md.
             err_buf = io.StringIO()
             with contextlib.redirect_stderr(err_buf):
@@ -6980,8 +7015,18 @@ class TestC42C30C59ReadmeAndCliValidation(unittest.TestCase):
                 rc_drift = generate_scenario_readme.main(["--check", str(sc_check)])
             self.assertEqual(rc_drift, 1)
             self.assertIn("DRIFT:", err_drift.getvalue())
+            # --check remediation hint matches the checked target instead of hardcoding --all.
+            self.assertIn(str(sc_check), err_drift.getvalue())
+            self.assertNotIn("--all", err_drift.getvalue())
             # --check must not modify the file.
             self.assertEqual(readme_p.read_text(encoding="utf-8"), "# manually drifted\n")
+
+            # 7. --output creates missing parent directories automatically.
+            nested_out = tmp_path / "nested" / "sub" / "CUSTOM.md"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_out = generate_scenario_readme.main([str(sc_check), "--output", str(nested_out)])
+            self.assertEqual(rc_out, 0)
+            self.assertTrue(nested_out.is_file())
 
     def test_C30_C59_testrunner_cli_cleanup_multikueue_guards_and_base_port_aliases(self) -> None:
         """C30/C59: Reject destructive fallback on --cleanup, single-chamber MultiKueue flags, conflicting cleanup flags, and accept base port aliases."""

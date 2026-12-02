@@ -161,6 +161,31 @@ def termination_signal_handlers() -> Iterator[dict[signal.Signals, Any]]:
         restore_termination_signal_handlers(previous)
 
 
+class ChamberDeployCancelledError(RuntimeError):
+    """Raised when a chamber deployment aborts cooperatively because a sibling chamber failed."""
+
+
+def _is_deployment_ready(dep_obj: dict[str, Any]) -> bool:
+    if not dep_obj:
+        return False
+    raw_spec_reps = (dep_obj.get("spec") or {}).get("replicas")
+    spec_reps = 1 if raw_spec_reps is None else int(raw_spec_reps)
+    dep_st = dep_obj.get("status") or {}
+    obs_gen = int(dep_st.get("observedGeneration") or 0)
+    meta_gen = int(((dep_obj.get("metadata") or {}).get("generation")) or 1)
+    total_reps = int(dep_st.get("replicas") or 0)
+    upd_reps = int(dep_st.get("updatedReplicas") or 0)
+    avail_reps = int(dep_st.get("availableReplicas") or 0)
+    ready_reps = int(dep_st.get("readyReplicas") or 0)
+    return (
+        obs_gen >= meta_gen
+        and upd_reps >= spec_reps
+        and total_reps <= upd_reps  # no old-revision pods left (surge rollout still in progress otherwise)
+        and avail_reps >= max(spec_reps, upd_reps)
+        and ready_reps >= spec_reps
+    )
+
+
 class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
     """Manages connection to the kueue-optimizer chamber in the host cluster and its KWOK apiserver."""
 
@@ -591,48 +616,58 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         self,
         base_dst: Path,
         active_fg: dict[str, bool],
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Wait for deployment/kueue-controller-manager, auto-stripping any gate rejected by a newer Kueue image."""
         fg_state = dict(active_fg)
         deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
-            dep_proc = self.host_kubectl(
-                ["-n", self.chamber_namespace, "get", "deployment", "kueue-controller-manager", "-o", "json"],
-                check=False,
-                timeout=20.0,
-            )
-            if dep_proc.returncode == 0 and dep_proc.stdout:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ChamberDeployCancelledError(
+                    f"Chamber deployment in '{self.chamber_namespace}' cancelled during Kueue rollout wait."
+                )
+            try:
+                dep_proc = self.host_kubectl(
+                    ["-n", self.chamber_namespace, "get", "deployment", "kueue-controller-manager", "-o", "json"],
+                    check=False,
+                    timeout=20.0,
+                )
+            except subprocess.TimeoutExpired:
+                dep_proc = None
+            if dep_proc is not None and dep_proc.returncode == 0 and dep_proc.stdout:
                 try:
                     dep_obj = json.loads(dep_proc.stdout)
                 except json.JSONDecodeError:
                     dep_obj = {}
-                spec_reps = int(((dep_obj.get("spec") or {}).get("replicas")) or 1)
-                dep_st = dep_obj.get("status") or {}
-                obs_gen = int(dep_st.get("observedGeneration") or 0)
-                meta_gen = int(((dep_obj.get("metadata") or {}).get("generation")) or 1)
-                upd_reps = int(dep_st.get("updatedReplicas") or 0)
-                avail_reps = int(dep_st.get("availableReplicas") or 0)
-                ready_reps = int(dep_st.get("readyReplicas") or 0)
-                if obs_gen >= meta_gen and upd_reps >= spec_reps and avail_reps >= spec_reps and ready_reps >= spec_reps:
+                if _is_deployment_ready(dep_obj):
                     return
 
-            if fg_state:
-                pods_proc = self.host_kubectl(
-                    [
-                        "-n",
-                        self.chamber_namespace,
-                        "get",
-                        "pods",
-                        "-l",
-                        "app.kubernetes.io/component=kueue-controller-manager",
-                        "-o",
-                        "json",
-                    ],
-                    check=False,
-                    timeout=20.0,
+            if cancel_event is not None and cancel_event.is_set():
+                raise ChamberDeployCancelledError(
+                    f"Chamber deployment in '{self.chamber_namespace}' cancelled during Kueue rollout wait."
                 )
+
+            if fg_state:
+                try:
+                    pods_proc = self.host_kubectl(
+                        [
+                            "-n",
+                            self.chamber_namespace,
+                            "get",
+                            "pods",
+                            "-l",
+                            "app.kubernetes.io/component=kueue-controller-manager",
+                            "-o",
+                            "json",
+                        ],
+                        check=False,
+                        timeout=20.0,
+                    )
+                except subprocess.TimeoutExpired:
+                    pods_proc = None
                 rejected_gates: set[str] = set()
-                if pods_proc.returncode == 0 and pods_proc.stdout:
+                if pods_proc is not None and pods_proc.returncode == 0 and pods_proc.stdout:
                     try:
                         pod_items = json.loads(pods_proc.stdout).get("items") or []
                     except json.JSONDecodeError:
@@ -660,7 +695,10 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                         log_args = ["-n", self.chamber_namespace, "logs", p_name, "-c", "manager", "--tail=80"]
                         if use_prev:
                             log_args.append("--previous")
-                        log_proc = self.host_kubectl(log_args, check=False, timeout=15.0)
+                        try:
+                            log_proc = self.host_kubectl(log_args, check=False, timeout=15.0)
+                        except subprocess.TimeoutExpired:
+                            continue
                         log_txt = f"{log_proc.stdout or ''}\n{log_proc.stderr or ''}"
                         for m_unrec in re.finditer(r"unrecognized feature gate:\s*([A-Za-z0-9_]+)", log_txt):
                             if m_unrec.group(1) in fg_state:
@@ -711,7 +749,18 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                         ["-n", self.chamber_namespace, "rollout", "restart", "deployment/kueue-controller-manager"],
                         stream_output=True,
                     )
-            time.sleep(2.0)
+            if cancel_event is not None:
+                if cancel_event.wait(2.0):
+                    raise ChamberDeployCancelledError(
+                        f"Chamber deployment in '{self.chamber_namespace}' cancelled during Kueue rollout wait."
+                    )
+            else:
+                time.sleep(2.0)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise ChamberDeployCancelledError(
+                f"Chamber deployment in '{self.chamber_namespace}' cancelled during Kueue rollout wait."
+            )
 
         # Final standard rollout check to surface kubectl's exact status error on timeout.
         self.host_kubectl(
@@ -727,11 +776,77 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             stream_output=True,
         )
 
-    def deploy_chamber(self, initial_nodes: list[dict[str, Any]] | None = None) -> None:
+    def _wait_for_deployment_rollout_cancellable(
+        self,
+        dep: str,
+        *,
+        cancel_event: threading.Event,
+        timeout_sec: float = 300.0,
+    ) -> None:
+        dep_name = dep.split("/", 1)[1] if "/" in dep else dep
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if cancel_event.is_set():
+                raise ChamberDeployCancelledError(
+                    f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for {dep}."
+                )
+            try:
+                dep_proc = self.host_kubectl(
+                    ["-n", self.chamber_namespace, "get", "deployment", dep_name, "-o", "json"],
+                    check=False,
+                    timeout=20.0,
+                )
+            except subprocess.TimeoutExpired:
+                dep_proc = None
+            if dep_proc is not None and dep_proc.returncode == 0 and dep_proc.stdout:
+                try:
+                    dep_obj = json.loads(dep_proc.stdout)
+                except json.JSONDecodeError:
+                    dep_obj = {}
+                if _is_deployment_ready(dep_obj):
+                    return
+            if cancel_event.is_set() or cancel_event.wait(2.0):
+                raise ChamberDeployCancelledError(
+                    f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for {dep}."
+                )
+        if cancel_event.is_set():
+            raise ChamberDeployCancelledError(
+                f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for {dep}."
+            )
+        self.host_kubectl(
+            [
+                "-n",
+                self.chamber_namespace,
+                "rollout",
+                "status",
+                "--timeout=30s",
+                dep,
+            ],
+            timeout=45.0,
+            stream_output=True,
+        )
+
+    def deploy_chamber(
+        self,
+        initial_nodes: list[dict[str, Any]] | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        def _check_cancelled() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ChamberDeployCancelledError(
+                    f"Chamber deployment in '{self.chamber_namespace}' cancelled."
+                )
+
+        _check_cancelled()
         self._ensure_namespace_safe_for_apply(record_creation=False)
+        _check_cancelled()
         self._resolve_cluster_registry_port(check_cluster=not self._registry_port_resolved)
+        _check_cancelled()
         self._prepare_adhoc_kueue_image_before_deploy()
+        _check_cancelled()
         base_dst = self.prepare_tmp_deploy_dir(initial_nodes=initial_nodes, check_cluster_ports=False)
+        _check_cancelled()
         pki_note = "cluster Secret/kwok-pki" if self._pki_source == "cluster" else "ad-hoc generated PKI"
         kueue_img_note = self._resolved_kueue_image or DEFAULT_KUEUE_IMAGE
         fs_note = (
@@ -767,11 +882,13 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             f"Kueue: {kueue_img_note}, FairSharing: {fs_note}{afs_note}{wfpr_note}{mk_note}{fg_note}, Prometheus scrape: {self.scrape_interval})...",
             flush=True,
         )
+        _check_cancelled()
         self._ensure_namespace_safe_for_apply(record_creation=True)
         self.host_kubectl(
             ["apply", "--server-side", "--force-conflicts", "-k", str(base_dst)],
             stream_output=True,
         )
+        _check_cancelled()
 
         print(
             f"==> Waiting for chamber control-plane Deployments in '{self.chamber_namespace}' to become Available...",
@@ -779,8 +896,12 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         )
 
         def _wait_one_deployment(dep: str) -> None:
+            _check_cancelled()
             if dep == "deployment/kueue-controller-manager" and eff_fg_log:
-                self._wait_for_kueue_rollout_with_fg_recovery(base_dst, eff_fg_log)
+                self._wait_for_kueue_rollout_with_fg_recovery(base_dst, eff_fg_log, cancel_event=cancel_event)
+                return
+            if cancel_event is not None:
+                self._wait_for_deployment_rollout_cancellable(dep, cancel_event=cancel_event, timeout_sec=300.0)
                 return
             self.host_kubectl(
                 [
@@ -800,8 +921,16 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             for fut in as_completed(futs):
                 fut.result()
 
-    def write_local_kubeconfig(self, prefer_cluster: bool = True) -> Path:
-        pki_dir = self.ensure_pki(prefer_cluster=prefer_cluster)
+    def write_local_kubeconfig(
+        self,
+        prefer_cluster: bool = True,
+        *,
+        allow_adhoc_fallback: bool = True,
+    ) -> Path:
+        pki_dir = self.ensure_pki(
+            prefer_cluster=prefer_cluster,
+            allow_adhoc_fallback=allow_adhoc_fallback,
+        )
         raw_kc = (pki_dir / "kubeconfig").read_text(encoding="utf-8")
         kc_text = raw_kc.replace(
             "https://kwok-kube-apiserver:6443",
@@ -810,8 +939,11 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         _write_file_mode(self.kubeconfig_path, kc_text.encode("utf-8"), 0o600)
         return self.kubeconfig_path
 
-    def ensure_kwok_connection(self) -> None:
-        self.write_local_kubeconfig(prefer_cluster=True)
+    def ensure_kwok_connection(self, *, allow_adhoc_fallback: bool = True) -> None:
+        self.write_local_kubeconfig(
+            prefer_cluster=True,
+            allow_adhoc_fallback=allow_adhoc_fallback,
+        )
         with self._pf_lock:
             self._start_or_restart_apiserver_pf_locked(timeout_sec=60.0)
 
@@ -897,6 +1029,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                         "-n",
                         self.chamber_namespace,
                         "port-forward",
+                        "--address",
+                        "127.0.0.1",
                         "svc/prometheus",
                         f"{requested_port}:9090",
                     ],

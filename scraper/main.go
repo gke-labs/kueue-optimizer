@@ -193,7 +193,7 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	fs.StringVar(&intervalStr, "interval", "60s", "Periodic scrape interval (e.g. 60s or 60; default 60s)")
 	fs.StringVar(&intervalStr, "n", "60s", "Shorthand for --interval (periodic scrape interval, default 60s)")
 	fs.DurationVar(&duration, "duration", 0, "Optional total run duration (e.g. 5m; 0 runs until interrupted)")
-	fs.BoolVar(&hashNames, "hash-names", false, "Replace names of workloads, pods, jobs, jobsets, etc. and sensitive/workload label values with per-run HMAC-SHA256 hashes")
+	fs.BoolVar(&hashNames, "hash-names", false, "Replace names of workloads, pods, jobs, jobsets, etc. and sensitive/workload label values with HMAC-SHA256 hashes (ephemeral per-run key or shared KUEUE_OPTIMIZER_HASH_SALT)")
 	fs.BoolVar(&sha256Names, "sha256-names", false, "Alias for --hash-names")
 	fs.BoolVar(&fullAnonymization, "full-anonymization", false, "Implies --hash-names and also anonymizes ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system Namespaces (updating all workload/queue/selector references)")
 	fs.StringVar(&dictionaryFile, "dictionary-file", "", "Optional output path writing '<anonymized> <original>' mappings for later deanonymization; resolved relative to the current working directory and must not reside inside --output-dir (requires --hash-names or --full-anonymization)")
@@ -225,6 +225,13 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 			_, _ = fmt.Fprintf(errOut, "Invalid --duration %s: must be >= 0\n", duration)
 		}
 		return Config{}, 0, 0, fmt.Errorf("invalid --duration %s: must be >= 0", duration)
+	}
+
+	if math.IsNaN(qps) || math.IsInf(qps, 0) {
+		if errOut != nil {
+			_, _ = fmt.Fprintf(errOut, "Invalid --qps %v: must be a finite number\n", qps)
+		}
+		return Config{}, 0, 0, fmt.Errorf("invalid --qps %v: must be a finite number", qps)
 	}
 
 	hashEnabled := hashNames || sha256Names || fullAnonymization
@@ -302,15 +309,15 @@ func applyEnvConfig(cfg *Config, getenv func(string) string, errOut io.Writer) e
 		return nil
 	}
 	if rawSalt := getenv(EnvHashSalt); rawSalt != "" {
-		trimmed := strings.TrimSpace(rawSalt)
-		if trimmed == "" {
-			return fmt.Errorf("%s must not be whitespace-only", EnvHashSalt)
-		}
 		if !cfg.HashNames && !cfg.FullAnonymization {
 			if errOut != nil {
 				_, _ = fmt.Fprintf(errOut, "WARN %s is set while --hash-names/--full-anonymization is disabled; ignoring shared salt\n", EnvHashSalt)
 			}
 		} else if len(cfg.HashSalt) == 0 {
+			trimmed := strings.TrimSpace(rawSalt)
+			if trimmed == "" {
+				return fmt.Errorf("%s must not be whitespace-only", EnvHashSalt)
+			}
 			if len(trimmed) < minHashSaltLength {
 				return fmt.Errorf("%s must be at least %d non-whitespace characters (e.g. openssl rand -hex 32)", EnvHashSalt, minHashSaltLength)
 			}
@@ -396,7 +403,7 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	b.WriteString("      * Secrets                        : Omitted (imagePullSecrets, secret volumes/env)\n")
 	b.WriteString("      * Environment variables          : Omitted (env, envFrom)\n")
 	b.WriteString("      * Annotations                    : Omitted unless domain is kubernetes.io, k8s.io, x-k8s.io, or kueue-optimizer.gke.io (excluding cluster.x-k8s.io/*, multicluster.x-k8s.io/*, chamber-internal hold/original-name keys, kubectl.kubernetes.io/last-applied-configuration, and raw kueue.x-k8s.io/multikueue-origin-uid)\n")
-	b.WriteString("      * Labels                         : Cloud/cluster-identifying labels stripped; values hashed with per-run HMAC-SHA256 when --hash-names or --full-anonymization is enabled if key matches sensitive user label list (owner, team, customer, ...), workload-name labels, or --extra-hash-labels (across metadata, selectors, and pod/node affinities)\n")
+	b.WriteString("      * Labels                         : Cloud/cluster-identifying labels stripped; values hashed with HMAC-SHA256 (per-run key or shared KUEUE_OPTIMIZER_HASH_SALT) when --hash-names or --full-anonymization is enabled if key matches sensitive user label list (owner, team, customer, ...), workload-name labels, or --extra-hash-labels (across metadata, selectors, and pod/node affinities)\n")
 	b.WriteString("      * Status & managedFields         : Omitted (stored as submitted to the cluster)\n")
 	b.WriteString("\n")
 	b.WriteString("SHA-256 Name Replacement & Label Hashing (HMAC-SHA256):\n")
@@ -427,7 +434,13 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 }
 
 func runMain(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
-	cfg, qps, burst, err := parseFlags(args[0], args[1:], stderr)
+	progName := "cluster-scraper"
+	var flagArgs []string
+	if len(args) > 0 {
+		progName = args[0]
+		flagArgs = args[1:]
+	}
+	cfg, qps, burst, err := parseFlags(progName, flagArgs, stderr)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0

@@ -34,11 +34,14 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import dataclasses
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -86,6 +89,38 @@ from metrics.multikueue import (
     compute_multikueue_report,
     print_multikueue_report,
 )
+
+
+class _ExplicitStoreTrueAction(argparse.Action):
+    """store_true action that also records whether the flag was explicitly supplied on CLI argv."""
+
+    def __init__(
+        self,
+        option_strings: list[str],
+        dest: str,
+        default: Any = False,
+        required: bool = False,
+        help: str | None = None,
+    ) -> None:
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            nargs=0,
+            const=True,
+            default=default,
+            required=required,
+            help=help,
+        )
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, True)
+        setattr(namespace, f"_{self.dest}_explicit", True)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -381,7 +416,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dry-run",
-        action="store_true",
+        action=_ExplicitStoreTrueAction,
         default=env_bool("DRY_RUN", False),
         help="Print generated topology, worker/manager manifests, and JobSets without cluster access",
     )
@@ -404,11 +439,8 @@ def _max_concurrent_pods_across_workers(topology: MultiKueueTopology, cpu: int, 
     )
 
 
-def _build_demo_jobsets_for_topology(
-    topology: MultiKueueTopology,
-    args: argparse.Namespace,
-) -> tuple[list[dict[str, Any]], int]:
-    """Generate JobSets sized to fit every worker's quota AND discrete node bin-packing in a single wave."""
+def _validate_jobset_args(args: argparse.Namespace) -> float:
+    """Validate JobSet sizing and execution duration flags before dry-run rendering or chamber deploy."""
     if args.jobsets < 0:
         raise ValueError(f"--jobsets must be >= 0, got {args.jobsets}")
     for flag_name, val in (
@@ -431,6 +463,15 @@ def _build_demo_jobsets_for_topology(
     exec_seconds = parse_duration_seconds(args.exec_seconds)
     if exec_seconds is None or exec_seconds <= 0.0:
         raise ValueError(f"--exec-seconds must be > 0, got {args.exec_seconds!r}")
+    return exec_seconds
+
+
+def _build_demo_jobsets_for_topology(
+    topology: MultiKueueTopology,
+    args: argparse.Namespace,
+) -> tuple[list[dict[str, Any]], int]:
+    """Generate JobSets sized to fit every worker's quota AND discrete node bin-packing in a single wave."""
+    exec_seconds = _validate_jobset_args(args)
     exec_str = format_kwok_pod_duration(exec_seconds, min_seconds=0.1)
 
     if args.jobsets == 0:
@@ -672,13 +713,25 @@ def _capture_and_run_report(
 
     query_end_epoch = max([int(end_epoch) + 1, *scrape_ends])
 
+    wt_field_names = {f.name for f in dataclasses.fields(WorkerTarget)}
+
     def _make_target(key: str, cluster_name: str, cm: Any) -> WorkerTarget:
-        return WorkerTarget(
-            cluster_name=cluster_name,
-            chamber_namespace=cm.chamber_namespace,
-            prometheus_url=f"http://127.0.0.1:{cm.prometheus_port}" if prom_ok.get(key) else None,
-            kubeconfig_path=str(cm.kubeconfig_path) if cm.kubeconfig_path.is_file() else "",
-        )
+        pre_snap = snapshots.get(key)
+        supports_inline_snapshot = "snapshot" in wt_field_names
+        target_kwargs: dict[str, Any] = {
+            "cluster_name": cluster_name,
+            "chamber_namespace": cm.chamber_namespace,
+            "prometheus_url": f"http://127.0.0.1:{cm.prometheus_port}" if prom_ok.get(key) else None,
+            # Skip kubeconfig fallback when WorkerTarget carries the pre-captured snapshot inline.
+            "kubeconfig_path": (
+                ""
+                if (supports_inline_snapshot and pre_snap is not None)
+                else (str(cm.kubeconfig_path) if cm.kubeconfig_path.is_file() else "")
+            ),
+        }
+        if supports_inline_snapshot and pre_snap is not None:
+            target_kwargs["snapshot"] = pre_snap
+        return WorkerTarget(**target_kwargs)
 
     worker_targets = [_make_target(w.cluster_name, w.cluster_name, wm) for w, wm in ordered]
     manager_target = _make_target("__manager__", "manager", federation.manager)
@@ -738,6 +791,29 @@ def _resolve_worker_count(
     return env_int("WORKER_COUNT", 3)
 
 
+def _manager_unreachable_error(
+    now_mono: float,
+    *,
+    watch_start_mono: float,
+    watch_timeout_sec: float | None,
+    last_progress_mono: float,
+    stall_timeout_sec: float,
+    manager_namespace: str,
+) -> str | None:
+    """Return the error to raise when the manager chamber is unreachable past a watch deadline, else None."""
+    if watch_timeout_sec is not None and (now_mono - watch_start_mono) >= watch_timeout_sec:
+        return (
+            f"Timed out after {watch_timeout_sec:.0f}s waiting for MultiKueue JobSets to finish "
+            f"(manager chamber '{manager_namespace}' unreachable)."
+        )
+    if (now_mono - last_progress_mono) >= stall_timeout_sec:
+        return (
+            f"MultiKueue demo watch stalled for {now_mono - last_progress_mono:.0f}s: "
+            f"manager chamber '{manager_namespace}' remains unreachable."
+        )
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -745,6 +821,8 @@ def main(argv: list[str] | None = None) -> int:
     worker_namespaces = split_csv_arg(args.worker_namespaces)
     worker_cluster_names = split_csv_arg(args.worker_cluster_names)
     worker_count = _resolve_worker_count(args, worker_namespaces, worker_cluster_names)
+    explicit_dry_run = bool(getattr(args, "_dry_run_explicit", False))
+    is_cleanup_mode = bool(args.cleanup or args.cleanup_workloads)
 
     topology = build_multikueue_topology(
         worker_count=worker_count,
@@ -755,22 +833,26 @@ def main(argv: list[str] | None = None) -> int:
         base_port=args.base_port,
         base_prometheus_port=args.base_prometheus_port,
         base_registry_port=args.base_registry_port,
-        nodes_per_worker=args.nodes,
-        node_cpu=args.node_cpu,
-        node_memory_gb=args.node_memory_gb,
-        node_pods=args.node_pods,
+        nodes_per_worker=1 if is_cleanup_mode else args.nodes,
+        node_cpu=1 if is_cleanup_mode else args.node_cpu,
+        node_memory_gb=1 if is_cleanup_mode else args.node_memory_gb,
+        node_pods=1 if is_cleanup_mode else args.node_pods,
         workload_namespace=args.workload_namespace,
         resource_flavor_name=args.resource_flavor,
         cluster_queue_name=args.cluster_queue,
         local_queue_name=args.local_queue,
         admission_check_name=args.admission_check,
         multikueue_config_name=args.multikueue_config,
-        queueing_strategy=normalize_queueing_strategy(args.queueing_mode),
+        queueing_strategy="StrictFIFO" if is_cleanup_mode else normalize_queueing_strategy(args.queueing_mode),
     )
 
-    # Evaluate --cleanup and --cleanup-workloads before --dry-run and before deploy-only controller checks
-    # so cleanup works even when DRY_RUN=true or unrelated controller env vars are set.
+    # Evaluate --cleanup and --cleanup-workloads before deploy-only controller checks and DRY_RUN=true env var,
+    # while honoring an explicit CLI --dry-run as a non-destructive cleanup preview.
     if args.cleanup:
+        if explicit_dry_run:
+            ns_list = [topology.manager_namespace, *(w.chamber_namespace for w in topology.workers)]
+            print(f"[dry-run] Would tear down MultiKueue chambers: {', '.join(ns_list)}")
+            return 0
         federation = create_multikueue_federation(topology)
         errs = federation.cleanup_chambers(only_created=False)
         if errs:
@@ -778,6 +860,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cleanup_workloads:
+        if explicit_dry_run:
+            ns_list = [topology.manager_namespace, *(w.chamber_namespace for w in topology.workers)]
+            print(
+                f"[dry-run] Would delete workloads and MultiKueue objects across "
+                f"{len(ns_list)} chamber(s) (workload namespace '{topology.workload_namespace}'): "
+                f"{', '.join(ns_list)}"
+            )
+            return 0
         federation = create_multikueue_federation(topology)
         try:
             _cleanup_multikueue_workloads(federation)
@@ -822,18 +912,19 @@ def main(argv: list[str] | None = None) -> int:
     elif args.setup_only or args.skip_chamber_deploy or not args.watch:
         args.no_cleanup = True
 
-    if args.dry_run:
-        return _render_dry_run(topology, args, enable_fair_sharing=enable_fair_sharing)
-
+    # Validate watch-timeout and JobSet sizing/duration flags BEFORE --dry-run and BEFORE deploying chambers.
     watch_timeout_sec: float | None = None
     if args.watch_timeout is not None and str(args.watch_timeout).strip():
         watch_timeout_sec = parse_duration_seconds(args.watch_timeout)
         if watch_timeout_sec is None or watch_timeout_sec <= 0.0:
             raise ValueError(f"--watch-timeout must be > 0, got {args.watch_timeout!r}")
 
-    exec_seconds = parse_duration_seconds(args.exec_seconds)
-    if not args.setup_only and args.jobsets > 0 and (exec_seconds is None or exec_seconds <= 0.0):
-        raise ValueError(f"--exec-seconds must be > 0, got {args.exec_seconds!r}")
+    exec_seconds: float | None = None
+    if not args.setup_only:
+        exec_seconds = _validate_jobset_args(args)
+
+    if args.dry_run:
+        return _render_dry_run(topology, args, enable_fair_sharing=enable_fair_sharing)
 
     federation = create_multikueue_federation(
         topology,
@@ -867,136 +958,213 @@ def main(argv: list[str] | None = None) -> int:
     failed_jobsets = 0
     report_exit_code = 0
 
-    with managed_multikueue_chambers(
-        federation,
-        skip_deploy=args.skip_chamber_deploy,
-        should_cleanup=should_cleanup,
-        worker_initial_nodes=worker_node_docs,
-    ):
-        if args.skip_chamber_deploy:
-            live_fs = federation.manager.detect_live_fair_sharing_enabled()
-            if live_fs is not None:
-                enable_fair_sharing = live_fs
-            worker_manifests_by_cluster = {
-                w_spec.cluster_name: build_worker_chamber_manifests(
-                    topology,
-                    w_spec,
-                    enable_fair_sharing=enable_fair_sharing,
-                )
-                for w_spec in topology.workers
-            }
+    # Convert SIGTERM into KeyboardInterrupt so managed_multikueue_chambers finally cleanup always runs.
+    def _outer_sigterm(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt("Received SIGTERM")
 
-        conn_status = configure_multikueue_federation(
+    old_outer_sigterm = (
+        signal.signal(signal.SIGTERM, _outer_sigterm)
+        if threading.current_thread() is threading.main_thread()
+        else None
+    )
+    try:
+        with managed_multikueue_chambers(
             federation,
-            enable_fair_sharing=enable_fair_sharing,
-            cleanup_existing_workloads=True,
-            worker_manifests_by_cluster=worker_manifests_by_cluster,
-        )
-        print("==> MultiKueue Connectivity Status:", flush=True)
-        for c_name, c_info in conn_status["clusters"].items():
-            print(f"    MultiKueueCluster/{c_name}: {c_info['detail']}", flush=True)
-        print(
-            f"    AdmissionCheck/{topology.admission_check_name}: {conn_status['admissionCheck']['detail']}",
-            flush=True,
-        )
+            skip_deploy=args.skip_chamber_deploy,
+            should_cleanup=should_cleanup,
+            worker_initial_nodes=worker_node_docs,
+        ):
+            if args.skip_chamber_deploy:
+                live_fs = federation.manager.detect_live_fair_sharing_enabled()
+                if live_fs is not None:
+                    enable_fair_sharing = live_fs
+                worker_manifests_by_cluster = {
+                    w_spec.cluster_name: build_worker_chamber_manifests(
+                        topology,
+                        w_spec,
+                        enable_fair_sharing=enable_fair_sharing,
+                    )
+                    for w_spec in topology.workers
+                }
 
-        if args.setup_only:
-            print("", flush=True)
-            print("==> Setup complete (--setup-only). Federation chambers left running.", flush=True)
-        else:
-            jobset_docs, total_pods = _build_demo_jobsets_for_topology(topology, args)
-            if jobset_docs:
-                print(
-                    f"==> Submitting {len(jobset_docs)} JobSets ({total_pods} total pods) to management cluster "
-                    f"'{topology.manager_namespace}' namespace '{topology.workload_namespace}' "
-                    f"(LocalQueue: '{topology.local_queue_name}' -> MultiKueue -> {topology.worker_count} workers)...",
-                    flush=True,
-                )
+            conn_status = configure_multikueue_federation(
+                federation,
+                enable_fair_sharing=enable_fair_sharing,
+                cleanup_existing_workloads=True,
+                worker_manifests_by_cluster=worker_manifests_by_cluster,
+            )
+            print("==> MultiKueue Connectivity Status:", flush=True)
+            for c_name, c_info in conn_status["clusters"].items():
+                print(f"    MultiKueueCluster/{c_name}: {c_info['detail']}", flush=True)
+            print(
+                f"    AdmissionCheck/{topology.admission_check_name}: {conn_status['admissionCheck']['detail']}",
+                flush=True,
+            )
+
+            if args.setup_only:
+                print("", flush=True)
+                print("==> Setup complete (--setup-only). Federation chambers left running.", flush=True)
             else:
-                print("==> 0 JobSets requested (--jobsets 0); skipping submission and metrics report.", flush=True)
-            demo_start_epoch = time.time()
-            if jobset_docs:
-                federation.manager.apply_manifests_parallel(jobset_docs, max_workers=16)
-
-            if args.watch and jobset_docs:
-                print(
-                    f"\n==> Watching {len(jobset_docs)} JobSets across manager + {topology.worker_count} workers...",
-                    flush=True,
-                )
-                watch_start_mono = time.monotonic()
-                eff_exec = float(exec_seconds or 10.0)
-                stall_timeout_sec = max(120.0, eff_exec * 4.0)
-                last_progress_mono = watch_start_mono
-                last_done_count = -1
-
-                while True:
-                    st_snap = query_multikueue_status(federation, include_kueue_workloads=True, fast_fail=True)
-                    m_st = st_snap.manager_status
-                    m_adm = m_st.cq_admitted_by_name.get(topology.cluster_queue_name, m_st.workloads_admitted)
-                    m_pend = m_st.cq_pending_by_name.get(topology.cluster_queue_name, m_st.workloads_pending)
-                    res_part = f",res={m_st.workloads_quota_reserved}" if m_st.workloads_quota_reserved else ""
-                    worker_parts = []
-                    total_running_pods = 0
-                    for w in topology.workers:
-                        w_st = st_snap.worker_statuses.get(w.cluster_name)
-                        if w_st is not None:
-                            total_running_pods += w_st.pods_running
-                            pods_part = f"{w_st.pods_running}r/{w_st.pods_pending}p"
-                        else:
-                            pods_part = "unreachable"
-                        worker_parts.append(
-                            f"{w.cluster_name}:"
-                            f"disp={st_snap.dispatched_by_worker.get(w.cluster_name, 0)}/"
-                            f"fin={st_snap.finished_by_worker.get(w.cluster_name, 0)},"
-                            f"pods={pods_part}"
-                        )
-                    done_count = m_st.jobsets_completed + m_st.jobsets_failed
+                jobset_docs, total_pods = _build_demo_jobsets_for_topology(topology, args)
+                if jobset_docs:
                     print(
-                        f"  [MultiKueue] Mgr JobSets Done: "
-                        f"{done_count:2d}/{len(jobset_docs):2d} "
-                        f"(ok={m_st.jobsets_completed}, fail={m_st.jobsets_failed}) | "
-                        f"Mgr CQ[adm={m_adm:2d}{res_part},pend={m_pend:2d}] | "
-                        + " | ".join(worker_parts),
+                        f"==> Submitting {len(jobset_docs)} JobSets ({total_pods} total pods) to management cluster "
+                        f"'{topology.manager_namespace}' namespace '{topology.workload_namespace}' "
+                        f"(LocalQueue: '{topology.local_queue_name}' -> MultiKueue -> {topology.worker_count} workers)...",
                         flush=True,
                     )
-                    if done_count >= len(jobset_docs):
-                        failed_jobsets = m_st.jobsets_failed
+                else:
+                    print("==> 0 JobSets requested (--jobsets 0); skipping submission and metrics report.", flush=True)
+                demo_start_epoch = time.time()
+                if jobset_docs:
+                    federation.manager.apply_manifests_parallel(jobset_docs, max_workers=16)
+
+                if args.watch and jobset_docs:
+                    print(
+                        f"\n==> Watching {len(jobset_docs)} JobSets across manager + {topology.worker_count} workers...",
+                        flush=True,
+                    )
+                    watch_start_mono = time.monotonic()
+                    eff_exec = float(exec_seconds or 10.0)
+                    stall_timeout_sec = max(120.0, eff_exec * 4.0)
+                    last_progress_mono = watch_start_mono
+                    last_done_count = -1
+                    worker_unreachable_polls: dict[str, int] = {w.cluster_name: 0 for w in topology.workers}
+                    worker_reconnect_attempts: dict[str, int] = {w.cluster_name: 0 for w in topology.workers}
+                    max_worker_reconnect_attempts = 5
+
+                    while True:
+                        st_snap = query_multikueue_status(federation, include_kueue_workloads=False, fast_fail=True)
+                        m_st = st_snap.manager_status
+                        if not m_st.reachable:
+                            now_mono = time.monotonic()
+                            if watch_timeout_sec is not None and (now_mono - watch_start_mono) >= watch_timeout_sec:
+                                raise RuntimeError(
+                                    f"Timed out after {watch_timeout_sec:.0f}s waiting for MultiKueue JobSets to finish "
+                                    f"(manager chamber '{topology.manager_namespace}' unreachable)."
+                                )
+                            print(
+                                f"  [MultiKueue] Manager chamber '{topology.manager_namespace}' unreachable; "
+                                "reconnecting port-forward...",
+                                flush=True,
+                            )
+                            reconnect_ok = False
+                            try:
+                                federation.manager.ensure_kwok_connection()
+                                reconnect_ok = True
+                            except Exception as exc:
+                                print(
+                                    f"  [MultiKueue] Manager reconnect failed: {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            now_mono = time.monotonic()
+                            err_msg = _manager_unreachable_error(
+                                now_mono,
+                                watch_start_mono=watch_start_mono,
+                                watch_timeout_sec=watch_timeout_sec,
+                                last_progress_mono=last_progress_mono,
+                                stall_timeout_sec=stall_timeout_sec,
+                                manager_namespace=topology.manager_namespace,
+                            )
+                            if err_msg is not None:
+                                raise RuntimeError(err_msg)
+                            time.sleep(1.0 if reconnect_ok else 3.0)
+                            continue
+
+                        m_adm = m_st.cq_admitted_by_name.get(topology.cluster_queue_name, m_st.workloads_admitted)
+                        m_pend = m_st.cq_pending_by_name.get(topology.cluster_queue_name, m_st.workloads_pending)
+                        res_part = f",res={m_st.workloads_quota_reserved}" if m_st.workloads_quota_reserved else ""
+                        worker_parts = []
+                        total_running_pods = 0
+                        workers_to_reconnect: list[str] = []
+                        for w in topology.workers:
+                            w_st = st_snap.worker_statuses.get(w.cluster_name)
+                            if w_st is not None:
+                                worker_unreachable_polls[w.cluster_name] = 0
+                                worker_reconnect_attempts[w.cluster_name] = 0
+                                total_running_pods += w_st.pods_running
+                                pods_part = f"{w_st.pods_running}r/{w_st.pods_pending}p"
+                            else:
+                                worker_unreachable_polls[w.cluster_name] = (
+                                    worker_unreachable_polls.get(w.cluster_name, 0) + 1
+                                )
+                                streak = worker_unreachable_polls[w.cluster_name]
+                                attempts = worker_reconnect_attempts.get(w.cluster_name, 0)
+                                if attempts < max_worker_reconnect_attempts and (streak == 1 or streak % 3 == 0):
+                                    workers_to_reconnect.append(w.cluster_name)
+                                pods_part = "unreachable"
+                            worker_parts.append(
+                                f"{w.cluster_name}:"
+                                f"disp={st_snap.dispatched_by_worker.get(w.cluster_name, 0)}/"
+                                f"fin={st_snap.finished_by_worker.get(w.cluster_name, 0)},"
+                                f"pods={pods_part}"
+                            )
+                        done_count = m_st.jobsets_completed + m_st.jobsets_failed
                         print(
-                            f"==> All {len(jobset_docs)} JobSets reached terminal state "
-                            f"(completed={m_st.jobsets_completed}, failed={m_st.jobsets_failed})!",
+                            f"  [MultiKueue] Mgr JobSets Done: "
+                            f"{done_count:2d}/{len(jobset_docs):2d} "
+                            f"(ok={m_st.jobsets_completed}, fail={m_st.jobsets_failed}) | "
+                            f"Mgr CQ[adm={m_adm:2d}{res_part},pend={m_pend:2d}] | "
+                            + " | ".join(worker_parts),
                             flush=True,
                         )
-                        break
+                        if done_count >= len(jobset_docs):
+                            failed_jobsets = m_st.jobsets_failed
+                            print(
+                                f"==> All {len(jobset_docs)} JobSets reached terminal state "
+                                f"(completed={m_st.jobsets_completed}, failed={m_st.jobsets_failed})!",
+                                flush=True,
+                            )
+                            break
 
-                    now_mono = time.monotonic()
-                    if done_count > last_done_count or total_running_pods > 0:
-                        last_done_count = done_count
-                        last_progress_mono = now_mono
-                    elif (now_mono - last_progress_mono) >= stall_timeout_sec:
-                        raise RuntimeError(
-                            f"MultiKueue demo watch stalled for {now_mono - last_progress_mono:.0f}s with "
-                            f"{done_count}/{len(jobset_docs)} JobSets completed, 0 running worker pods, "
-                            f"and {len(st_snap.worker_statuses)}/{topology.worker_count} reachable worker(s)."
-                        )
+                        for c_name in workers_to_reconnect:
+                            w_mgr = federation.workers.get(c_name)
+                            if w_mgr is None:
+                                continue
+                            worker_reconnect_attempts[c_name] = worker_reconnect_attempts.get(c_name, 0) + 1
+                            try:
+                                w_mgr.ensure_kwok_connection()
+                            except Exception as exc:
+                                print(
+                                    f"  [MultiKueue] Worker '{c_name}' reconnect attempt "
+                                    f"{worker_reconnect_attempts[c_name]}/{max_worker_reconnect_attempts} failed: {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
 
-                    if watch_timeout_sec is not None and (now_mono - watch_start_mono) >= watch_timeout_sec:
-                        raise RuntimeError(
-                            f"Timed out after {watch_timeout_sec:.0f}s waiting for MultiKueue JobSets to finish "
-                            f"({done_count}/{len(jobset_docs)} completed)."
-                        )
+                        now_mono = time.monotonic()
+                        if done_count > last_done_count or total_running_pods > 0:
+                            last_done_count = done_count
+                            last_progress_mono = now_mono
+                        elif (now_mono - last_progress_mono) >= stall_timeout_sec:
+                            raise RuntimeError(
+                                f"MultiKueue demo watch stalled for {now_mono - last_progress_mono:.0f}s with "
+                                f"{done_count}/{len(jobset_docs)} JobSets completed, 0 running worker pods, "
+                                f"and {len(st_snap.worker_statuses)}/{topology.worker_count} reachable worker(s)."
+                            )
 
-                    time.sleep(3.0)
+                        if watch_timeout_sec is not None and (now_mono - watch_start_mono) >= watch_timeout_sec:
+                            raise RuntimeError(
+                                f"Timed out after {watch_timeout_sec:.0f}s waiting for MultiKueue JobSets to finish "
+                                f"({done_count}/{len(jobset_docs)} completed)."
+                            )
 
-            demo_end_epoch = time.time()
-            if args.watch and jobset_docs:
-                report_exit_code = _capture_and_run_report(
-                    federation,
-                    start_epoch=demo_start_epoch,
-                    end_epoch=demo_end_epoch,
-                    jobset_count=len(jobset_docs),
-                    total_pods=total_pods,
-                    json_out=args.metrics_json_out,
-                )
+                        time.sleep(3.0)
+
+                demo_end_epoch = time.time()
+                if args.watch and jobset_docs:
+                    report_exit_code = _capture_and_run_report(
+                        federation,
+                        start_epoch=demo_start_epoch,
+                        end_epoch=demo_end_epoch,
+                        jobset_count=len(jobset_docs),
+                        total_pods=total_pods,
+                        json_out=args.metrics_json_out,
+                    )
+    finally:
+        if old_outer_sigterm is not None:
+            signal.signal(signal.SIGTERM, old_outer_sigterm)
 
     if failed_jobsets > 0:
         print(
@@ -1045,6 +1213,9 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr, flush=True)
+        sys.exit(130)
     except subprocess.TimeoutExpired as exc:
         print(f"ERROR: Subprocess timed out after {exc.timeout}s: {exc.cmd}", file=sys.stderr, flush=True)
         sys.exit(1)

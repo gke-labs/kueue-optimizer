@@ -19,8 +19,9 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace as dc_replace
+from dataclasses import dataclass, field, fields as dc_fields, replace as dc_replace
 import heapq
+import inspect
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -69,6 +71,7 @@ from runner.loader import (
 from runner.multikueue_bootstrap import (
     KUEUE_API,
     FederationT0State,
+    ensure_worker_apiserver_running_if_scaled_down,
     has_true_condition,
     release_t0_pod_completion_hold,
     restore_pod_complete_stages,
@@ -86,6 +89,7 @@ from runner.replay import (
     T0_COMPLETION_HOLD_ANNOTATION,
     ReplayResult,
     checked_api_request,
+    delete_rest_path,
     delete_workflow_and_children,
     execute_scheduled_infra_event,
     extract_cq_flavors_and_cohort,
@@ -143,6 +147,9 @@ class _ClusterProgress:
     seen: set[_WorkloadKey] = field(default_factory=set, repr=False)
     absent_since: dict[_WorkloadKey, float] = field(default_factory=dict, repr=False)
     vanished_assumed_finished: set[_WorkloadKey] = field(default_factory=set, repr=False)
+    submitted_mono: dict[_OwnerKey, float] = field(default_factory=dict, repr=False)
+    last_probe_mono: dict[_OwnerKey, float] = field(default_factory=dict, repr=False)
+    owner_api_version: dict[_OwnerKey, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         # Finite t0 Workloads already existed before replay started, so if one finishes/GCs or is
@@ -222,15 +229,20 @@ def _poll_workloads_detailed(
     timeout: float = 5.0,
 ) -> tuple[set[_WorkloadKey], dict[tuple[str, str, str], str], set[_WorkloadKey], set[_WorkloadKey]] | None:
     """List a chamber's Workloads as `(finished, workload_by_owner, present, evicted)`; None on failure."""
+    wl_list_path = (
+        f"{KUEUE_API}/namespaces/{namespaces[0]}/workloads"
+        if len(namespaces) == 1
+        else f"{KUEUE_API}/workloads"
+    )
     if fast_fail:
         workloads = c_mgr.list_items(
-            f"{KUEUE_API}/workloads",
+            wl_list_path,
             max_attempts=1,
             timeout=timeout,
             allow_reconnect=False,
         )
     else:
-        workloads = c_mgr.list_items(f"{KUEUE_API}/workloads")
+        workloads = c_mgr.list_items(wl_list_path)
     if workloads is None:
         return None
     ns_filter = set(namespaces)
@@ -392,8 +404,10 @@ def _simulate_worker_cluster_outage(
     cached_snapshots: dict[str, dict[str, Any] | None],
     offline_workers: set[str],
     worker_outage_epochs: dict[str, float] | None = None,
+    worker_outage_intervals: dict[str, list[tuple[float, float | None]]] | None = None,
     unreachable_workers: set[str] | None = None,
     is_stop_requested: Callable[[], bool] | None = None,
+    state_lock: threading.Lock | None = None,
 ) -> None:
     """Scale a worker's `kwok-kube-apiserver` to 0 (total cluster outage) or back to 1 (recovery)."""
     w_mgr = federation.workers.get(cluster_name)
@@ -403,7 +417,17 @@ def _simulate_worker_cluster_outage(
             flush=True,
         )
         return
+
+    def _with_lock(fn: Callable[[], None]) -> None:
+        if state_lock is not None:
+            with state_lock:
+                fn()
+        else:
+            fn()
+
     ns = w_mgr.chamber_namespace
+    if is_stop_requested is not None and is_stop_requested():
+        return
     if not down:
         w_mgr.host_kubectl(["-n", ns, "scale", "deployment/kwok-kube-apiserver", "--replicas=1"], timeout=30.0)
         rollout_proc = _run_interruptible_kubectl(
@@ -419,11 +443,21 @@ def _simulate_worker_cluster_outage(
                 f"{(rollout_proc.stderr or rollout_proc.stdout or '').strip()}"
             )
         w_mgr.ensure_kwok_connection()
-        offline_workers.discard(cluster_name)
-        if unreachable_workers is not None:
-            unreachable_workers.discard(cluster_name)
-        if worker_outage_epochs is not None:
-            worker_outage_epochs.pop(cluster_name, None)
+        recovery_epoch = time.time()
+
+        def _mark_recovered() -> None:
+            offline_workers.discard(cluster_name)
+            if unreachable_workers is not None:
+                unreachable_workers.discard(cluster_name)
+            start_ep = worker_outage_epochs.pop(cluster_name, None) if worker_outage_epochs is not None else None
+            if worker_outage_intervals is not None:
+                ivs = worker_outage_intervals.setdefault(cluster_name, [])
+                if ivs and ivs[-1][1] is None:
+                    ivs[-1] = (ivs[-1][0], recovery_epoch)
+                elif start_ep is not None:
+                    ivs.append((start_ep, recovery_epoch))
+
+        _with_lock(_mark_recovered)
         print(
             f"  * [t={wall_elapsed:.2f}s wall] Recovered worker cluster '{cluster_name}' "
             f"(scaled {ns}/deployment/kwok-kube-apiserver back to 1 replica)",
@@ -432,24 +466,64 @@ def _simulate_worker_cluster_outage(
         return
 
     outage_epoch = time.time()
-    if cluster_name not in offline_workers:
-        if worker_outage_epochs is not None:
-            worker_outage_epochs[cluster_name] = outage_epoch
+    was_offline = False
+
+    def _begin_outage() -> None:
+        nonlocal was_offline
+        was_offline = cluster_name in offline_workers
+        if not was_offline:
+            if worker_outage_epochs is not None:
+                worker_outage_epochs[cluster_name] = outage_epoch
+            if worker_outage_intervals is not None:
+                ivs = worker_outage_intervals.setdefault(cluster_name, [])
+                if not ivs or ivs[-1][1] is not None:
+                    ivs.append((outage_epoch, None))
+
+    def _abort_outage() -> None:
+        if was_offline:
+            return
+        if worker_outage_epochs is not None and worker_outage_epochs.get(cluster_name) == outage_epoch:
+            worker_outage_epochs.pop(cluster_name, None)
+        if worker_outage_intervals is not None:
+            ivs = worker_outage_intervals.get(cluster_name) or []
+            if ivs and ivs[-1] == (outage_epoch, None):
+                ivs.pop()
+            if not ivs:
+                worker_outage_intervals.pop(cluster_name, None)
+
+    _with_lock(_begin_outage)
+    if not was_offline:
         # Capture the last reachable in-process view of the worker (including capturedAtEpoch and
         # nodeCapacityTimeline) before terminating its API server.
         snap = w_mgr.capture_cluster_saturation_snapshot(eval_epoch=outage_epoch, fast_fail=True, timeout=10.0)
         if snap is not None:
             snap.setdefault("capturedAtEpoch", outage_epoch)
-            cached_snapshots[cluster_name] = snap
+            _with_lock(lambda: cached_snapshots.__setitem__(cluster_name, snap))
+    if is_stop_requested is not None and is_stop_requested():
+        _with_lock(_abort_outage)
+        return
+    # Mark the worker offline before its apiserver goes away so the replay loop stops issuing
+    # reconnecting API calls against it while it is scaled down.
+    _with_lock(lambda: offline_workers.add(cluster_name))
     w_mgr.host_kubectl(["-n", ns, "scale", "deployment/kwok-kube-apiserver", "--replicas=0"], timeout=30.0)
     _close_apiserver_pf(w_mgr)
     # Wait for the kwok-kube-apiserver Pod to terminate so remote watches close cleanly.
-    _run_interruptible_kubectl(
+    wait_proc = _run_interruptible_kubectl(
         ["kubectl", "-n", ns, "wait", "--for=delete", "pod", "-l", "app=kwok-kube-apiserver", "--timeout=25s"],
         timeout_sec=28.0,
         is_stop_requested=is_stop_requested,
     )
-    offline_workers.add(cluster_name)
+    if (
+        wait_proc.returncode != 0
+        and not (is_stop_requested is not None and is_stop_requested())
+        and "no matching resources found" not in (wait_proc.stderr or "").lower()
+    ):
+        print(
+            f"  ! [t={wall_elapsed:.2f}s wall] WARNING: waiting for {ns}/kwok-kube-apiserver pod termination "
+            f"exited with rc={wait_proc.returncode}: {(wait_proc.stderr or wait_proc.stdout or '').strip()}",
+            file=sys.stderr,
+            flush=True,
+        )
     print(
         f"  ! [t={wall_elapsed:.2f}s wall] Simulated TOTAL WORKER CLUSTER FAILURE on '{cluster_name}' "
         f"(scaled {ns}/deployment/kwok-kube-apiserver to 0 replicas)",
@@ -466,7 +540,11 @@ def _strip_post_t0_template_holds_on_worker(
     """Clear `t0-completion-hold` from replacement/next-wave Pods spawned by finite t0 templates."""
     ns_filter = set(namespaces)
     path = f"/api/v1/namespaces/{namespaces[0]}/pods" if len(namespaces) == 1 else "/api/v1/pods"
-    pods = w_mgr.list_items(path, max_attempts=1, timeout=timeout, allow_reconnect=False)
+    try:
+        pods = w_mgr.list_items(path, max_attempts=1, timeout=timeout, allow_reconnect=False)
+    except Exception:
+        # An unreachable worker is skipped this round, matching the PATCH loop below.
+        return 0
     if not pods:
         return 0
     to_release: list[tuple[str, str]] = []
@@ -506,6 +584,13 @@ def _strip_post_t0_template_holds_on_worker(
     return released
 
 
+def _replayed_initial_deployments(key: str, bundle: ScenarioBundle) -> list[Any]:
+    """Initial Deployments that are actually bootstrapped for a chamber (none on a 0-node management cluster)."""
+    if key == MANAGEMENT_CLUSTER_KEY and not bundle.nodes:
+        return []
+    return list(bundle.initial_deployments)
+
+
 def _count_t0_workloads_and_pods(
     mk_bundle: MultiKueueScenarioBundle,
     t0_state: FederationT0State | None,
@@ -513,17 +598,18 @@ def _count_t0_workloads_and_pods(
     """Compute `(t0_workload_count, t0_pod_count)` across management and all workers."""
     if t0_state is not None and (t0_state.t0_workload_count > 0 or t0_state.t0_pod_count > 0):
         return t0_state.t0_workload_count, t0_state.t0_pod_count
-    wl_count = len(mk_bundle.initial_links) + len(mk_bundle.management.initial_deployments)
+    has_mgr_nodes = bool(mk_bundle.management.nodes)
+    wl_count = len(mk_bundle.initial_links) + (len(mk_bundle.management.initial_deployments) if has_mgr_nodes else 0)
     pod_count = (
         sum(len(lk.source_iwl.pods) for lk in mk_bundle.initial_links)
-        + sum(d.desired_replicas for d in mk_bundle.management.initial_deployments)
-        + len(mk_bundle.management.initial_pods)
+        + (sum(d.admitted_replicas for d in mk_bundle.management.initial_deployments) if has_mgr_nodes else 0)
+        + (len(mk_bundle.management.initial_pods) if has_mgr_nodes else 0)
     )
     for wb in mk_bundle.workers.values():
         wl_count += len(wb.local_initial_workloads) + len(wb.bundle.initial_deployments)
         pod_count += (
             sum(len(w.pods) for w in wb.local_initial_workloads)
-            + sum(d.desired_replicas for d in wb.bundle.initial_deployments)
+            + sum(d.admitted_replicas for d in wb.bundle.initial_deployments)
             + len(wb.bundle.initial_pods)
         )
     return wl_count, pod_count
@@ -545,7 +631,9 @@ class _MultiKueueReplaySession:
         offline_workers: set[str],
         t0_state: FederationT0State | None = None,
         worker_outage_epochs: dict[str, float] | None = None,
+        worker_outage_intervals: dict[str, list[tuple[float, float | None]]] | None = None,
         unreachable_workers: set[str] | None = None,
+        speedup: float = 1.0,
     ) -> None:
         self.federation = federation
         self.mk_bundle = mk_bundle
@@ -555,9 +643,22 @@ class _MultiKueueReplaySession:
         self.cached_snapshots = cached_snapshots
         self.offline_workers = offline_workers
         self.worker_outage_epochs = worker_outage_epochs if worker_outage_epochs is not None else {}
+        self.worker_outage_intervals = worker_outage_intervals if worker_outage_intervals is not None else {}
         self.unreachable_workers = unreachable_workers if unreachable_workers is not None else set()
         self.t0_held_template_workers: set[str] = (
             set(t0_state.t0_held_template_workers) if t0_state is not None else set()
+        )
+        self.t0_held_template_workloads_by_worker: dict[str, set[_WorkloadKey]] = (
+            {w: set(keys) for w, keys in t0_state.t0_held_template_workloads_by_worker.items() if keys}
+            if t0_state is not None
+            else {}
+        )
+        self.t0_held_template_workers |= set(self.t0_held_template_workloads_by_worker)
+        self.mgr_t0_live_workload_by_synthetic: dict[_WorkloadKey, _WorkloadKey] = (
+            dict(t0_state.mgr_t0_live_workload_by_synthetic) if t0_state is not None else {}
+        )
+        self.mgr_t0_parent_by_synthetic: dict[_WorkloadKey, tuple[str, str]] = (
+            dict(t0_state.mgr_t0_parent_by_synthetic) if t0_state is not None else {}
         )
 
         self.bundles: dict[str, ScenarioBundle] = dict(mk_bundle.cluster_bundles())
@@ -613,7 +714,7 @@ class _MultiKueueReplaySession:
         self.submitted_non_cancelled: dict[str, dict[tuple[str, str], tuple[str, str, str]]] = {
             key: {
                 (idep.namespace, idep.applied_name): (idep.namespace, idep.local_queue_name, idep.applied_name)
-                for idep in bundle.initial_deployments
+                for idep in _replayed_initial_deployments(key, bundle)
                 if idep.desired_replicas > 0
             }
             for key, bundle in self.bundles.items()
@@ -649,6 +750,78 @@ class _MultiKueueReplaySession:
         self.start_epoch = 0.0
         self.t0_mono = 0.0
         self.poll_interval_sec = 0.5 if self.total_planned <= 120 else 1.5
+
+        self.has_serving_deployments = any(
+            bool(_replayed_initial_deployments(k, b))
+            or any(
+                str((w.manifest.get("kind") or w.object_kind)) == "Deployment"
+                for w in b.scheduled_workflows
+            )
+            for k, b in self.bundles.items()
+        )
+        raw_span = max(0.0, float(mk_bundle.global_t_end_epoch) - float(mk_bundle.global_effective_start_epoch))
+        self.default_serving_settle_wall_sec = max(5.0, raw_span / max(1e-6, float(speedup)) + 5.0)
+
+        self._poll_pool: ThreadPoolExecutor | None = None
+        self._state_lock = threading.Lock()
+        self._worker_outage_locks: dict[str, threading.Lock] = {}
+        self._last_outage_thread_by_worker: dict[str, threading.Thread] = {}
+        self._outage_threads: list[threading.Thread] = []
+        self._outage_errors: list[BaseException] = []
+        self._loop_exited = False
+
+    def _get_poll_pool(self) -> ThreadPoolExecutor:
+        if self._poll_pool is None:
+            self._poll_pool = ThreadPoolExecutor(max_workers=max(2, len(self.chambers)))
+        return self._poll_pool
+
+    def close(self) -> None:
+        pool = self._poll_pool
+        self._poll_pool = None
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    def _resolve_init_wl_key(self, key: str, wl_key: _WorkloadKey) -> _WorkloadKey:
+        if key == MANAGEMENT_CLUSTER_KEY:
+            return self.mgr_t0_live_workload_by_synthetic.get(wl_key, wl_key)
+        return wl_key
+
+    def _offline_snapshot(self) -> set[str]:
+        with self._state_lock:
+            return set(self.offline_workers)
+
+    def _down_snapshot(self) -> set[str]:
+        with self._state_lock:
+            return set(self.offline_workers) | set(self.unreachable_workers)
+
+    def _has_in_flight_outages(self) -> bool:
+        self._outage_threads = [t for t in self._outage_threads if t.is_alive()]
+        return bool(self._outage_threads)
+
+    def _raise_if_outage_error(self) -> None:
+        with self._state_lock:
+            err = self._outage_errors.pop(0) if self._outage_errors else None
+        if err is not None:
+            raise err
+
+    def _has_wall_cap(self) -> bool:
+        """True when --duration sets a positive wall-clock cap (None and 0 both mean uncapped)."""
+        return self.max_run_seconds is not None and self.max_run_seconds > 0
+
+    def _has_active_serving_deployments(self) -> bool:
+        if not self.has_serving_deployments:
+            return False
+        for key, bundle in self.bundles.items():
+            prog = self.progress[key]
+            if any(
+                (idep.namespace, idep.applied_name) in self.submitted_non_cancelled[key]
+                for idep in _replayed_initial_deployments(key, bundle)
+                if idep.desired_replicas > 0
+            ):
+                return True
+            if any(owner not in prog.cancelled for owner in prog.submitted_deployments):
+                return True
+        return False
 
     def _merged_heap(self, attr: str) -> list[tuple[float, str, int, Any]]:
         heap = [
@@ -701,7 +874,7 @@ class _MultiKueueReplaySession:
             return False
         full_k = (key, del_ev.namespace, del_ev.object_kind, del_ev.name, del_ev.incarnation_index)
         create_ts = overdue_creates.get(full_k)
-        return create_ts is not None and create_ts <= del_ev.target_wall_offset_sec + 1e-9
+        return create_ts is not None and create_ts < del_ev.target_wall_offset_sec - 1e-9
 
     def _resubmit_evicted_local_t0(
         self,
@@ -721,12 +894,13 @@ class _MultiKueueReplaySession:
         # PodGroup preemption can GC the Workload between polls before Finished=True is ever observed.
         detected |= (local_keys - present - finished - already_done)
         for wl_key in sorted(detected):
-            prog.resubmitted_init.add(wl_key)
             iwl = resubmit_map[wl_key]
             it = iwl.resubmit_item
             if it is None:
+                prog.resubmitted_init.add(wl_key)
                 continue
             self.chambers[key].ssa_apply_doc(it.manifest)
+            prog.resubmitted_init.add(wl_key)
             applied_name = str((it.manifest.get("metadata") or {}).get("name") or it.name)
             applied_kind = str(it.manifest.get("kind") or it.object_kind)
             self.submitted_non_cancelled[key][(it.namespace, applied_name)] = (
@@ -742,6 +916,8 @@ class _MultiKueueReplaySession:
                 prog.submitted_deployments.append(owner_key)
             else:
                 prog.submitted.append(owner_key)
+                prog.submitted_mono[owner_key] = time.monotonic()
+                prog.owner_api_version[owner_key] = str(it.manifest.get("apiVersion") or "")
             print(
                 f"  ~ [t={wall_elapsed:.2f}s wall / {key}] Initial worker-local t0 PodGroup "
                 f"'{iwl.namespace}/{iwl.workload_name}' evicted -> dynamically re-submitted "
@@ -750,13 +926,70 @@ class _MultiKueueReplaySession:
                 flush=True,
             )
 
+    def _probe_vanished_unseen_workflows(
+        self,
+        key: str,
+        prog: _ClusterProgress,
+        now: float,
+        *,
+        is_worker: bool,
+    ) -> None:
+        """Detect submitted batch workflows (e.g. ttlSecondsAfterFinished=0) whose parent & Workload vanished pre-poll."""
+        grace_sec = max(2.0, self.poll_interval_sec * 2.0)
+        probe_cooldown_sec = max(5.0, self.poll_interval_sec * 4.0)
+        candidates: list[tuple[float, _OwnerKey]] = []
+        for owner in prog.submitted:
+            if owner in prog.workload_of or owner in prog.cancelled:
+                continue
+            sub_t = prog.submitted_mono.setdefault(owner, now)
+            if (now - sub_t) < grace_sec:
+                continue
+            last_p = prog.last_probe_mono.get(owner, 0.0)
+            if last_p > 0.0 and (now - last_p) < probe_cooldown_sec:
+                continue
+            candidates.append((last_p, owner))
+        if not candidates:
+            return
+        candidates.sort(key=lambda item: item[0])
+        c_mgr = self.chambers[key]
+        for _last_p, owner in candidates[:16]:
+            prog.last_probe_mono[owner] = now
+            api_ver = prog.owner_api_version.get(owner, "")
+            parent_path = delete_rest_path(api_ver, owner[1], owner[0], owner[2])
+            try:
+                st_parent, _ = c_mgr.api_request(
+                    "GET",
+                    parent_path,
+                    max_attempts=1,
+                    timeout=5.0,
+                    allow_reconnect=not is_worker,
+                )
+            except Exception:
+                continue
+            if st_parent == 404:
+                inc = owner[3] if len(owner) > 3 else 0
+                vanished_wl = f"__vanished__/{owner[1]}/{owner[2]}#{inc}"
+                prog.workload_of[owner] = vanished_wl
+                prog.finished.add((owner[0], vanished_wl))
+                name_key = (owner[0], owner[2])
+                still_live = any(
+                    other != owner
+                    and (other[0], other[2]) == name_key
+                    and other not in prog.cancelled
+                    and not (other in prog.workload_of and (other[0], prog.workload_of[other]) in prog.finished)
+                    for other in (*prog.submitted, *prog.submitted_deployments)
+                )
+                if not still_live:
+                    self.submitted_non_cancelled[key].pop(name_key, None)
+
     def _observe_progress(self) -> None:
         now = time.monotonic()
         wall_elapsed = now - self.t0_mono
+        offline_now = self._offline_snapshot()
         targets: list[tuple[str, _ClusterProgress, bool]] = []
         for key, prog in self.progress.items():
             is_worker = key != MANAGEMENT_CLUSTER_KEY
-            if key in self.offline_workers:
+            if key in offline_now:
                 continue
             has_local_resubmit = bool(self.local_resubmit_wl_by_key.get(key))
             if is_worker and not prog.submitted and not prog.finite_init and not has_local_resubmit:
@@ -784,8 +1017,7 @@ class _MultiKueueReplaySession:
             return key, is_worker, observed, None
 
         if len(targets) > 1:
-            with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-                results = list(pool.map(_poll_one, targets))
+            results = list(self._get_poll_pool().map(_poll_one, targets))
         else:
             results = [_poll_one(t) for t in targets]
 
@@ -793,31 +1025,51 @@ class _MultiKueueReplaySession:
             if exc is not None:
                 if not is_worker:
                     raise exc
-                if key not in self.unreachable_workers:
-                    print(f"  ! Worker '{key}' is unreachable for progress polling: {exc}", flush=True)
+                with self._state_lock:
+                    first_unreach = key not in self.unreachable_workers
                     self.unreachable_workers.add(key)
+                if first_unreach:
+                    print(f"  ! Worker '{key}' is unreachable for progress polling: {exc}", flush=True)
                 continue
             if observed is None:
                 if is_worker:
-                    if key not in self.unreachable_workers:
-                        print(f"  ! Worker '{key}' is unreachable for progress polling (empty/error response)", flush=True)
+                    with self._state_lock:
+                        first_unreach = key not in self.unreachable_workers
                         self.unreachable_workers.add(key)
+                    if first_unreach:
+                        print(f"  ! Worker '{key}' is unreachable for progress polling (empty/error response)", flush=True)
                 continue
-            self.unreachable_workers.discard(key)
+            with self._state_lock:
+                self.unreachable_workers.discard(key)
             finished, by_owner, present, evicted = observed
-            self.progress[key].observe(finished, by_owner, present, now)
+            prog = self.progress[key]
+            prog.observe(finished, by_owner, present, now)
+            self._probe_vanished_unseen_workflows(key, prog, now, is_worker=is_worker)
             if is_worker:
                 self._resubmit_evicted_local_t0(key, present, finished, evicted, wall_elapsed)
 
         # Strip t0-completion-hold from any replacement or next-wave Pod spawned after t0 by a
-        # finite paired t0 Job/JobSet template (e.g., mk28 TAS hot-swap replacement pods).
-        active_template_workers = [
-            w
-            for w in sorted(self.t0_held_template_workers)
-            if w not in self.offline_workers
-            and w not in self.unreachable_workers
-            and not (self.progress[w].finite_init - self.progress[w].cancelled_init <= self.progress[w].finished)
-        ]
+        # finite paired t0 Job/JobSet template (e.g., mk28/mk30 TAS hot-swap replacement pods).
+        down_now = self._down_snapshot()
+        mgr_prog = self.progress[MANAGEMENT_CLUSTER_KEY]
+        mgr_done_init = mgr_prog.finished | mgr_prog.cancelled_init | mgr_prog.resubmitted_init
+        active_template_workers: list[str] = []
+        for w in sorted(self.t0_held_template_workers):
+            if w in down_now or w not in self.progress:
+                continue
+            w_prog = self.progress[w]
+            local_active = not (w_prog.finite_init - w_prog.cancelled_init - w_prog.resubmitted_init <= w_prog.finished)
+            paired_keys = self.t0_held_template_workloads_by_worker.get(w)
+            if paired_keys:
+                paired_active = not (paired_keys <= mgr_done_init)
+            elif not local_active:
+                paired_active = not (
+                    mgr_prog.finite_init - mgr_prog.cancelled_init - mgr_prog.resubmitted_init <= mgr_prog.finished
+                )
+            else:
+                paired_active = False
+            if local_active or paired_active:
+                active_template_workers.append(w)
         if active_template_workers:
             def _unhold_one(w_name: str) -> None:
                 _strip_post_t0_template_holds_on_worker(
@@ -826,18 +1078,18 @@ class _MultiKueueReplaySession:
                 )
 
             if len(active_template_workers) > 1:
-                with ThreadPoolExecutor(max_workers=len(active_template_workers)) as pool:
-                    list(pool.map(_unhold_one, active_template_workers))
+                list(self._get_poll_pool().map(_unhold_one, active_template_workers))
             else:
                 _unhold_one(active_template_workers[0])
 
     def _all_workloads_finished(self) -> bool:
-        down_set = self.offline_workers | self.unreachable_workers
+        down_set = self._down_snapshot()
         return all(prog.all_done() for key, prog in self.progress.items() if key not in down_set)
 
     def _print_status(self, note: str = "") -> None:
         wall_elapsed = self._elapsed()
-        down_set = self.offline_workers | self.unreachable_workers
+        offline_set = self._offline_snapshot()
+        down_set = self._down_snapshot()
         try:
             snap = query_multikueue_status(
                 self.federation,
@@ -856,7 +1108,7 @@ class _MultiKueueReplaySession:
             detail = f"disp={snap.dispatched_by_worker.get(w_name, 0)}"
             if ws is not None:
                 detail += f",adm={ws.workloads_admitted},pods={ws.pods_running}r"
-            tag = "[DOWN]" if w_name in self.offline_workers else ("[UNREACH]" if w_name in self.unreachable_workers else "")
+            tag = "[DOWN]" if w_name in offline_set else ("[UNREACH]" if w_name in down_set else "")
             w_parts.append(f"{w_name}{tag}({detail})")
         ms = snap.manager_status
         print(
@@ -865,6 +1117,59 @@ class _MultiKueueReplaySession:
             f"{' '.join(w_parts)}{f' | {note}' if note else ''}",
             flush=True,
         )
+
+    def _launch_worker_outage_async(self, cluster_name: str, *, down: bool, wall_elapsed: float) -> None:
+        """Run simulated worker outage/recovery on a per-worker serialized background thread."""
+        if cluster_name not in self.federation.workers:
+            _simulate_worker_cluster_outage(
+                self.federation,
+                cluster_name,
+                down=down,
+                wall_elapsed=wall_elapsed,
+                cached_snapshots=self.cached_snapshots,
+                offline_workers=self.offline_workers,
+                worker_outage_epochs=self.worker_outage_epochs,
+                worker_outage_intervals=self.worker_outage_intervals,
+                unreachable_workers=self.unreachable_workers,
+                is_stop_requested=lambda: self.stop_requested or self._loop_exited,
+                state_lock=self._state_lock,
+            )
+            return
+        w_lock = self._worker_outage_locks.setdefault(cluster_name, threading.Lock())
+        prev_thread = self._last_outage_thread_by_worker.get(cluster_name)
+
+        def _worker_task() -> None:
+            try:
+                if prev_thread is not None:
+                    # threading.Lock gives no acquisition order, so each transition waits for the
+                    # previously launched one of the same worker.
+                    prev_thread.join()
+                with w_lock:
+                    _simulate_worker_cluster_outage(
+                        self.federation,
+                        cluster_name,
+                        down=down,
+                        wall_elapsed=wall_elapsed,
+                        cached_snapshots=self.cached_snapshots,
+                        offline_workers=self.offline_workers,
+                        worker_outage_epochs=self.worker_outage_epochs,
+                        worker_outage_intervals=self.worker_outage_intervals,
+                        unreachable_workers=self.unreachable_workers,
+                        is_stop_requested=lambda: self.stop_requested or self._loop_exited,
+                        state_lock=self._state_lock,
+                    )
+            except BaseException as exc:
+                with self._state_lock:
+                    self._outage_errors.append(exc)
+
+        t = threading.Thread(
+            target=_worker_task,
+            name=f"mk-outage-{cluster_name}-{'down' if down else 'up'}",
+            daemon=True,
+        )
+        self._last_outage_thread_by_worker[cluster_name] = t
+        t.start()
+        self._outage_threads.append(t)
 
     def _execute_infra_event(
         self,
@@ -878,23 +1183,17 @@ class _MultiKueueReplaySession:
                 annotations = (ie.manifest.get("metadata") or {}).get("annotations") or {}
                 outage = str(annotations.get(CLUSTER_OUTAGE_ANNOTATION) or "").strip().lower()
                 if outage in ("true", "1", "yes", "false", "0", "no"):
-                    _simulate_worker_cluster_outage(
-                        self.federation,
+                    self._launch_worker_outage_async(
                         ie.name,
                         down=outage in ("true", "1", "yes"),
                         wall_elapsed=wall_elapsed,
-                        cached_snapshots=self.cached_snapshots,
-                        offline_workers=self.offline_workers,
-                        worker_outage_epochs=self.worker_outage_epochs,
-                        unreachable_workers=self.unreachable_workers,
-                        is_stop_requested=lambda: self.stop_requested,
                     )
                     return None
                 wb = self.mk_bundle.workers.get(ie.name)
                 if wb is not None and ie.manifest:
                     ensure_multikueue_cluster_kubeconfig(ie.manifest, wb.secret_name)
 
-        if key in self.offline_workers:
+        if key in self._offline_snapshot():
             print(
                 f"  ! [t={wall_elapsed:.2f}s wall / {key}] Skipped {ie.event_type} {ie.object_kind} "
                 f"'{ie.name}' (worker cluster is down)",
@@ -908,7 +1207,9 @@ class _MultiKueueReplaySession:
         active_init = [
             w
             for w in self.active_initial_wls[key]
-            if (w.namespace, w.workload_name) not in prog.finished
+            if self._resolve_init_wl_key(key, (w.namespace, w.workload_name)) not in prog.finished
+            and self._resolve_init_wl_key(key, (w.namespace, w.workload_name)) not in prog.cancelled_init
+            and (w.namespace, w.workload_name) not in prog.finished
             and (w.namespace, w.workload_name) not in prog.cancelled_init
         ]
         deferred, defer_reason = execute_scheduled_infra_event(
@@ -936,27 +1237,33 @@ class _MultiKueueReplaySession:
                 )
             return dc_replace(ie, target_wall_offset_sec=wall_elapsed + max(1.0, self.poll_interval_sec))
 
-        # Keep live_node_alloc_by_cluster and _node_capacity_timeline updated for Section 5.4.
-        if ie.object_kind == "Node" and defer_reason != "not_found":
+        # Keep live_node_alloc_by_cluster and _node_capacity_timeline updated for Section 5.4
+        # (matches replay.py:2790-2812: physical installed capacity never drops on NotReady/taint updates).
+        if ie.object_kind == "Node" and ie.name:
             live_alloc = self.live_node_alloc_by_cluster[key]
-            if ie.event_type == "Deleted" or ie.is_not_ready:
+            if defer_reason == "not_found":
                 live_alloc.pop(ie.name, None)
-            else:
-                if (
-                    ie.event_type == "New"
-                    or getattr(ie, "has_explicit_capacity", False)
-                    or ie.name not in live_alloc
-                ):
+            elif ie.event_type == "Deleted":
+                if live_alloc.pop(ie.name, None) is not None:
+                    self._record_node_capacity_snapshot(key, time.time())
+            elif ie.event_type == "New" and isinstance(ie.manifest, dict):
+                new_alloc = extract_node_alloc(ie.manifest)
+                if new_alloc and new_alloc != live_alloc.get(ie.name):
+                    live_alloc[ie.name] = new_alloc
+                    self._record_node_capacity_snapshot(key, time.time())
+            elif ie.event_type == "Update":
+                if getattr(ie, "has_explicit_capacity", False) and isinstance(ie.manifest, dict):
                     new_alloc = extract_node_alloc(ie.manifest)
-                    if new_alloc:
+                    if new_alloc and new_alloc != live_alloc.get(ie.name):
                         live_alloc[ie.name] = new_alloc
-                    elif ie.name in self.initial_node_alloc_by_cluster[key]:
-                        live_alloc[ie.name] = dict(self.initial_node_alloc_by_cluster[key][ie.name])
-            self._record_node_capacity_snapshot(key, time.time())
+                        self._record_node_capacity_snapshot(key, time.time())
+                elif ie.name not in live_alloc and ie.name in self.initial_node_alloc_by_cluster[key]:
+                    live_alloc[ie.name] = dict(self.initial_node_alloc_by_cluster[key][ie.name])
+                    self._record_node_capacity_snapshot(key, time.time())
         return None
 
     def _execute_delete(self, key: str, del_ev: ScheduledWorkflowDeletion, wall_elapsed: float) -> None:
-        if key in self.offline_workers:
+        if key in self._offline_snapshot():
             print(
                 f"  ! [t={wall_elapsed:.2f}s wall / {key}] Skipped deleting {del_ev.object_kind} "
                 f"'{del_ev.namespace}/{del_ev.applied_name}' (worker cluster is down)",
@@ -965,31 +1272,59 @@ class _MultiKueueReplaySession:
             return
 
         if del_ev.initial_workload_name:
-            wl_key = (del_ev.namespace, del_ev.initial_workload_name)
+            synth_key = (del_ev.namespace, del_ev.initial_workload_name)
+            live_key = self._resolve_init_wl_key(key, synth_key)
             prog = self.progress[key]
-            prog.cancelled_init.add(wl_key)
-            prog.resubmitted_init.add(wl_key)
-            iwl = self.initial_wl_by_key[key].get(wl_key)
-            if iwl is not None:
-                for p_spec in iwl.pods:
-                    pm_name = str((p_spec.manifest.get("metadata") or {}).get("name") or p_spec.name)
-                    checked_api_request(
-                        self.chambers[key],
-                        "DELETE",
-                        f"/api/v1/namespaces/{del_ev.namespace}/pods/{pm_name}?gracePeriodSeconds=0",
-                        ignore_not_found=True,
-                        context=f"Delete t0 Pod '{del_ev.namespace}/{pm_name}'",
-                    )
+            prog.cancelled_init.add(live_key)
+            prog.resubmitted_init.add(live_key)
+            if live_key != synth_key:
+                prog.cancelled_init.add(synth_key)
+                prog.resubmitted_init.add(synth_key)
+            parent_info = self.mgr_t0_parent_by_synthetic.get(synth_key) if key == MANAGEMENT_CLUSTER_KEY else None
+            if parent_info is not None:
+                parent_kind, parent_name = parent_info
+                has_future_parent = any(
+                    item.namespace == del_ev.namespace
+                    and str((item.manifest.get("metadata") or {}).get("name") or item.name) == parent_name
+                    for _off, _seq, item in self.create_heaps[key]
+                )
+                parent_del_ev = dc_replace(
+                    del_ev,
+                    object_kind=parent_kind,
+                    manifest_kind=parent_kind,
+                    manifest_api_version="",
+                    applied_name=parent_name,
+                    name=parent_name,
+                )
+                delete_workflow_and_children(
+                    self.chambers[key],
+                    parent_del_ev,
+                    wait_gone=(del_ev.delete_reason == "before_recreate" or has_future_parent),
+                )
+            else:
+                iwl = self.initial_wl_by_key[key].get(synth_key)
+                if iwl is not None:
+                    for p_spec in iwl.pods:
+                        pm_name = str((p_spec.manifest.get("metadata") or {}).get("name") or p_spec.name)
+                        checked_api_request(
+                            self.chambers[key],
+                            "DELETE",
+                            f"/api/v1/namespaces/{del_ev.namespace}/pods/{pm_name}?gracePeriodSeconds=0",
+                            ignore_not_found=True,
+                            context=f"Delete t0 Pod '{del_ev.namespace}/{pm_name}'",
+                        )
             self.chambers[key].api_delete(
-                f"{KUEUE_API}/namespaces/{del_ev.namespace}/workloads/{del_ev.initial_workload_name}",
+                f"{KUEUE_API}/namespaces/{live_key[0]}/workloads/{live_key[1]}",
                 ignore_not_found=True,
             )
             self.active_initial_wls[key] = [
-                w for w in self.active_initial_wls[key] if (w.namespace, w.workload_name) != wl_key
+                w
+                for w in self.active_initial_wls[key]
+                if (w.namespace, w.workload_name) not in (synth_key, live_key)
             ]
             print(
                 f"  - [t={wall_elapsed:.2f}s wall / {key}] Deleted t0 initial Workload "
-                f"'{del_ev.namespace}/{del_ev.initial_workload_name}'",
+                f"'{live_key[0]}/{live_key[1]}'",
                 flush=True,
             )
             return
@@ -1036,7 +1371,7 @@ class _MultiKueueReplaySession:
         )
 
     def _create_batch(self, key: str, batch: list[ScheduledWorkflowItem], wall_elapsed: float) -> None:
-        if key in self.offline_workers:
+        if key in self._offline_snapshot():
             self.skipped_count += len(batch)
             print(
                 f"  ! [t={wall_elapsed:.2f}s wall / {key}] Skipped creating {len(batch)} workflow(s) "
@@ -1045,17 +1380,24 @@ class _MultiKueueReplaySession:
             )
             return
         plan = plan_creation_batch(batch, self.max_run_seconds, elapsed_wall_sec=wall_elapsed)
-        created = plan.create_now
-        for idx in range(0, len(created), _MAX_APPLY_BATCH_CHUNK):
-            chunk = created[idx : idx + _MAX_APPLY_BATCH_CHUNK]
+        created: list[ScheduledWorkflowItem] = []
+        for idx in range(0, len(plan.create_now), _MAX_APPLY_BATCH_CHUNK):
+            if self.stop_requested:
+                break
+            chunk = plan.create_now[idx : idx + _MAX_APPLY_BATCH_CHUNK]
             self.chambers[key].apply_manifests_parallel(
                 [x.manifest for x in chunk],
                 max_workers=plan.max_workers,
             )
-        for x in plan.deferred:
-            heapq.heappush(self.create_heaps[key], (x.target_wall_offset_sec, x.seq, x))
-        if plan.wait_next_second:
-            self.fifo_gate_by_cluster[key] = self._elapsed() + seconds_until_next_creation_second()
+            created.extend(chunk)
+        if not self.stop_requested:
+            for x in plan.deferred:
+                heapq.heappush(self.create_heaps[key], (x.target_wall_offset_sec, x.seq, x))
+            if plan.wait_next_second:
+                self.fifo_gate_by_cluster[key] = self._elapsed() + seconds_until_next_creation_second()
+        if not created:
+            return
+        now_sub_mono = time.monotonic()
         self.submitted_count += len(created)
         self.total_pods_submitted += sum(x.pod_count for x in created)
         prog = self.progress[key]
@@ -1072,6 +1414,8 @@ class _MultiKueueReplaySession:
                 prog.submitted_deployments.append(owner_key)
             else:
                 prog.submitted.append(owner_key)
+                prog.submitted_mono[owner_key] = now_sub_mono
+                prog.owner_api_version[owner_key] = str(x.manifest.get("apiVersion") or "")
         prefix = f"  + [t={self._elapsed():.2f}s wall / {key}]"
         if len(created) == 1:
             first = created[0]
@@ -1105,8 +1449,9 @@ class _MultiKueueReplaySession:
             next_status_mono = self.t0_mono
 
             while not self.stop_requested:
+                self._raise_if_outage_error()
                 wall_elapsed = self._elapsed()
-                if self.max_run_seconds is not None and self.max_run_seconds > 0 and wall_elapsed >= self.max_run_seconds:
+                if self._has_wall_cap() and wall_elapsed >= self.max_run_seconds:  # type: ignore[operator]
                     self._observe_progress()
                     self._print_status(note="run duration reached")
                     self.stop_reason = "duration_reached"
@@ -1128,12 +1473,12 @@ class _MultiKueueReplaySession:
                     if ran_any_infra:
                         continue
 
-                # Execute due deletes that are not held behind a due/overdue create of the same incarnation.
-                if self.delete_heap and self.delete_heap[0][0] <= wall_elapsed:
+                # Execute due deletes that are not held behind a strictly-earlier due/overdue create.
+                if self.delete_heap and self.delete_heap[0][0] <= wall_elapsed + 1e-9:
                     overdue_creates = self._overdue_create_ts_by_key(wall_elapsed) if self._has_pending_creates() else {}
                     held_deletes: list[tuple[float, str, int, ScheduledWorkflowDeletion]] = []
                     ran_delete = False
-                    while not self.stop_requested and self.delete_heap and self.delete_heap[0][0] <= wall_elapsed:
+                    while not self.stop_requested and self.delete_heap and self.delete_heap[0][0] <= wall_elapsed + 1e-9:
                         entry = heapq.heappop(self.delete_heap)
                         if self._delete_held_behind_create(entry[1], entry[3], overdue_creates):
                             held_deletes.append(entry)
@@ -1146,15 +1491,30 @@ class _MultiKueueReplaySession:
                     if ran_delete:
                         continue
 
+                # Cap each cluster's create-batch drain at its earliest due delete_heap timestamp so wall
+                # lag spanning create(inc=0) -> delete(inc=0, before_recreate) -> create(inc=1) never merges
+                # both incarnations into one batch.
+                earliest_del_by_cluster: dict[str, float] = {}
+                for d_off, d_key, _d_seq, _d_ev in self.delete_heap:
+                    if d_off <= wall_elapsed + 1e-9:
+                        prev_d = earliest_del_by_cluster.get(d_key)
+                        if prev_d is None or d_off < prev_d:
+                            earliest_del_by_cluster[d_key] = d_off
+
                 # Drain due, non-FIFO-gated creates per cluster without repushing gated clusters.
                 due_by_cluster: dict[str, list[ScheduledWorkflowItem]] = {}
                 for key in sorted(self.create_heaps):
                     heap = self.create_heaps[key]
                     if not heap or wall_elapsed < self.fifo_gate_by_cluster.get(key, 0.0):
                         continue
+                    del_cutoff = earliest_del_by_cluster.get(key)
                     cancelled = self.cancelled_unsubmitted_keys[key]
                     batch: list[ScheduledWorkflowItem] = []
-                    while heap and heap[0][0] <= wall_elapsed + 1e-9:
+                    while heap and (
+                        heap[0][0] < del_cutoff - 1e-9
+                        if del_cutoff is not None
+                        else heap[0][0] <= wall_elapsed + 1e-9
+                    ):
                         _off, _seq, item = heapq.heappop(heap)
                         inc_k = (item.namespace, item.object_kind, item.name, item.incarnation_index)
                         if inc_k in cancelled:
@@ -1187,24 +1547,38 @@ class _MultiKueueReplaySession:
                     while next_poll_mono <= now_mono:
                         next_poll_mono += self.poll_interval_sec
 
-                    if all_submitted and (
+                    if all_submitted and not self._has_in_flight_outages() and (
                         not self.wait_for_completion or (not self.infra_heap and self._all_workloads_finished())
                     ):
-                        if not due_status:
-                            self._print_status()
-                        if self.wait_for_completion:
+                        if not self.wait_for_completion:
+                            if not due_status:
+                                self._print_status()
+                            print(
+                                "==> All MultiKueue scenario workflows submitted (--no-wait-for-completion).",
+                                flush=True,
+                            )
+                            break
+                        has_active_serving = self._has_active_serving_deployments()
+                        if has_active_serving and not self._has_wall_cap():
+                            if (now_mono - self.t0_mono) >= self.default_serving_settle_wall_sec:
+                                if not due_status:
+                                    self._print_status()
+                                print(
+                                    f"==> All MultiKueue scheduled events replayed and serving Deployments settled "
+                                    f"({self.default_serving_settle_wall_sec:.1f}s window reached).",
+                                    flush=True,
+                                )
+                                break
+                        elif not has_active_serving:
+                            if not due_status:
+                                self._print_status()
                             finite_t0 = sum(len(prog.finite_init) for prog in self.progress.values())
                             print(
                                 f"==> All MultiKueue federation workloads completed ({self.submitted_count} submitted, "
                                 f"{finite_t0} finite t0).",
                                 flush=True,
                             )
-                        else:
-                            print(
-                                "==> All MultiKueue scenario workflows submitted (--no-wait-for-completion).",
-                                flush=True,
-                            )
-                        break
+                            break
 
                 now_mono = time.monotonic()
                 wall_elapsed = now_mono - self.t0_mono
@@ -1229,10 +1603,28 @@ class _MultiKueueReplaySession:
                     ]
                     if free_del_ts:
                         wake_candidates.append(min(free_del_ts) - wall_elapsed)
-                if self.max_run_seconds is not None and self.max_run_seconds > 0:
-                    wake_candidates.append(self.max_run_seconds - wall_elapsed)
+                if self._has_wall_cap():
+                    wake_candidates.append(self.max_run_seconds - wall_elapsed)  # type: ignore[operator]
+                elif self.wait_for_completion and self._has_active_serving_deployments():
+                    settle_remaining = self.default_serving_settle_wall_sec - wall_elapsed
+                    if settle_remaining > 0:
+                        wake_candidates.append(settle_remaining)
                 time.sleep(min(max(0.01, min(wake_candidates)), 1.0))
         finally:
+            self._loop_exited = True
+            join_deadline = time.monotonic() + 65.0
+            for t in list(self._outage_threads):
+                t.join(timeout=max(0.0, join_deadline - time.monotonic()))
+            still_running = [t.name for t in self._outage_threads if t.is_alive()]
+            if still_running:
+                print(
+                    f"  ! WARNING: {len(still_running)} worker outage transition(s) still running at replay exit: "
+                    f"{', '.join(still_running)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            self._outage_threads.clear()
+            self.close()
             signal.signal(signal.SIGINT, old_sigint)
             signal.signal(signal.SIGTERM, old_sigterm)
 
@@ -1263,12 +1655,14 @@ def run_multikueue_scenario_replay(
     offline_workers: set[str],
     t0_state: FederationT0State | None = None,
     worker_outage_epochs: dict[str, float] | None = None,
+    worker_outage_intervals: dict[str, list[tuple[float, float | None]]] | None = None,
     unreachable_workers: set[str] | None = None,
+    speedup: float = 1.0,
 ) -> ReplayResult:
     """Execute synchronized MultiKueue arrivals, failures, and completion polling across 1+N chambers.
 
-    `offline_workers`, `unreachable_workers`, `worker_outage_epochs`, and `cached_snapshots` are updated
-    in place as worker outages or reachability failures occur.
+    `offline_workers`, `unreachable_workers`, `worker_outage_epochs`, `worker_outage_intervals`,
+    and `cached_snapshots` are updated in place as worker outages or reachability failures occur.
     """
     session = _MultiKueueReplaySession(
         federation,
@@ -1281,7 +1675,9 @@ def run_multikueue_scenario_replay(
         offline_workers=offline_workers,
         t0_state=t0_state,
         worker_outage_epochs=worker_outage_epochs,
+        worker_outage_intervals=worker_outage_intervals,
         unreachable_workers=unreachable_workers,
+        speedup=speedup,
     )
     return session.run()
 
@@ -1307,10 +1703,12 @@ def _namespace_explicitly_set(raw_argv: list[str] | None) -> bool:
         return True
     if not raw_argv:
         return False
-    return any(
-        tok in ("--namespace", "-n") or tok.startswith("--namespace=")
-        for tok in raw_argv
-    )
+    for tok in raw_argv:
+        if tok == "--":
+            break
+        if tok in ("--namespace", "-n") or tok.startswith("--namespace="):
+            return True
+    return False
 
 
 def _validate_tcp_port(port: int, label: str) -> int:
@@ -1613,8 +2011,10 @@ def _hot_swap_reused_chambers_kueue_image(
 ) -> None:
     """Push and hot-swap an ad-hoc `--kueue-build-dir` / `--kueue-image` across reused kueue-optimizer chambers."""
     managers = list(federation.all_managers)
-    if args.kueue_build_dir:
-        src_dir = Path(args.kueue_build_dir).resolve()
+    kueue_build_dir = str(getattr(args, "kueue_build_dir", "") or "").strip()
+    kueue_image = str(getattr(args, "kueue_image", "") or "").strip()
+    if kueue_build_dir:
+        src_dir = Path(kueue_build_dir).resolve()
         if not src_dir.is_dir():
             raise RuntimeError(f"Kueue build directory does not exist: {src_dir}")
         local_tag = f"kueue-optimizer-multikueue-local:{federation.topology.manager_namespace}"
@@ -1629,11 +2029,20 @@ def _hot_swap_reused_chambers_kueue_image(
         subprocess.run(cmd, check=True, timeout=900.0)
         image_to_push = local_tag
         target_tag: str | None = "adhoc"
-    elif args.kueue_image:
-        image_to_push = args.kueue_image
+    elif kueue_image:
+        image_to_push = kueue_image
         target_tag = None
     else:
         return
+
+    # Ensure any worker apiserver left scaled to 0 by a prior `--no-cleanup` outage run is restored
+    # BEFORE restarting Kueue, otherwise `kueue-controller-manager` rollout times out after 180s.
+    worker_mgrs = list(federation.workers.values())
+    if worker_mgrs:
+        with ThreadPoolExecutor(max_workers=len(worker_mgrs)) as pool:
+            futs_up = [pool.submit(ensure_worker_apiserver_running_if_scaled_down, wm) for wm in worker_mgrs]
+            for fut in futs_up:
+                fut.result()
 
     with ThreadPoolExecutor(max_workers=max(1, len(managers))) as pool:
         futs = [
@@ -1685,6 +2094,7 @@ def _report_metrics(
     end_snapshots: dict[str, dict[str, Any] | None] | None = None,
     offline_workers: set[str] | frozenset[str] | None = None,
     worker_outage_epochs: dict[str, float] | None = None,
+    worker_outage_intervals: dict[str, list[tuple[float, float | None]]] | None = None,
     t0_workload_count: int = 0,
 ) -> None:
     """Wait concurrently for final Prometheus scrapes, then collect, print, and save the MultiKueue report."""
@@ -1698,6 +2108,7 @@ def _report_metrics(
     ) -> tuple[str, WorkerTarget, float]:
         snap_key, cluster_label, c_mgr, is_offline = entry
         prometheus_url: str | None = None
+        prom_error = ""
         scrape_epoch = replay_result.end_epoch
         try:
             if is_offline:
@@ -1715,6 +2126,7 @@ def _report_metrics(
                 flush=True,
             )
             prometheus_url = None
+            prom_error = f"{type(exc).__name__}: {exc}"
         return (
             snap_key,
             WorkerTarget(
@@ -1722,6 +2134,7 @@ def _report_metrics(
                 chamber_namespace=c_mgr.chamber_namespace,
                 prometheus_url=prometheus_url,
                 kubeconfig_path=str(c_mgr.kubeconfig_path),
+                prometheus_error=prom_error,
             ),
             scrape_epoch,
         )
@@ -1738,35 +2151,18 @@ def _report_metrics(
 
     query_end_epoch = max([replay_result.end_epoch, time.time(), *(ep for _k, _t, ep in prepared)])
 
-    # Persist exact end_epoch snapshots to temporary JSON files so collect_multikueue_metrics reads
-    # the un-drifted in-process snapshots (including nodeCapacityTimeline) without spawning kubectl.
-    with tempfile.TemporaryDirectory(prefix="kueue-optimizer-mk-snaps-") as snap_dir:
-        snap_root = Path(snap_dir)
-        manager_target: WorkerTarget | None = None
-        worker_targets: list[WorkerTarget] = []
-        merged_pre_snapshots: dict[str, dict[str, Any] | None] = dict(cached_snapshots)
-        for snap_key, base_target, _ep in prepared:
-            snap_path_str = ""
-            snap_obj = end_snaps.get(snap_key)
-            if snap_obj is not None and snap_key not in offline_set:
-                snap_file = snap_root / f"{snap_key}.json"
-                snap_file.write_text(json.dumps(snap_obj), encoding="utf-8")
-                snap_path_str = str(snap_file)
-            elif snap_obj is not None and snap_key not in merged_pre_snapshots:
-                merged_pre_snapshots[snap_key] = snap_obj
-            final_target = WorkerTarget(
-                cluster_name=base_target.cluster_name,
-                chamber_namespace=base_target.chamber_namespace,
-                prometheus_url=base_target.prometheus_url,
-                snapshot_json_path=snap_path_str,
-                kubeconfig_path=base_target.kubeconfig_path,
-            )
-            if snap_key == "__manager__":
-                manager_target = final_target
-            else:
-                worker_targets.append(final_target)
+    wt_supports_snapshot = any(f.name == "snapshot" for f in dc_fields(WorkerTarget))
+    collect_params = inspect.signature(collect_multikueue_metrics).parameters
+    collect_extra_kwargs: dict[str, Any] = {}
+    if worker_outage_intervals is not None and "worker_outage_intervals" in collect_params:
+        collect_extra_kwargs["worker_outage_intervals"] = worker_outage_intervals
 
-        metrics = collect_multikueue_metrics(
+    def _run_collect(
+        manager_target: WorkerTarget | None,
+        worker_targets: list[WorkerTarget],
+        merged_pre_snapshots: dict[str, dict[str, Any] | None],
+    ) -> Any:
+        return collect_multikueue_metrics(
             worker_targets=worker_targets,
             manager_target=manager_target,
             start_epoch=replay_result.start_epoch,
@@ -1776,7 +2172,63 @@ def _report_metrics(
             pre_collected_snapshots=merged_pre_snapshots,
             offline_workers=offline_set,
             worker_outage_epochs=worker_outage_epochs,
+            **collect_extra_kwargs,
         )
+
+    merged_pre_snapshots: dict[str, dict[str, Any] | None] = dict(cached_snapshots)
+    if wt_supports_snapshot:
+        manager_target: WorkerTarget | None = None
+        worker_targets: list[WorkerTarget] = []
+        for snap_key, base_target, _ep in prepared:
+            snap_obj = end_snaps.get(snap_key)
+            in_mem_snap: dict[str, Any] | None = None
+            if snap_obj is not None and snap_key not in offline_set:
+                in_mem_snap = snap_obj
+            elif snap_obj is not None and snap_key not in merged_pre_snapshots:
+                merged_pre_snapshots[snap_key] = snap_obj
+            final_target = WorkerTarget(
+                cluster_name=base_target.cluster_name,
+                chamber_namespace=base_target.chamber_namespace,
+                prometheus_url=base_target.prometheus_url,
+                snapshot_json_path="",
+                kubeconfig_path="" if in_mem_snap is not None else base_target.kubeconfig_path,
+                snapshot=in_mem_snap,  # type: ignore[call-arg]
+                prometheus_error=base_target.prometheus_error,
+            )
+            if snap_key == "__manager__":
+                manager_target = final_target
+            else:
+                worker_targets.append(final_target)
+        metrics = _run_collect(manager_target, worker_targets, merged_pre_snapshots)
+    else:
+        # Pre-merge compatibility: persist exact end_epoch snapshots to temporary JSON files when
+        # WorkerTarget does not yet accept an in-memory `snapshot` field.
+        with tempfile.TemporaryDirectory(prefix="kueue-optimizer-mk-snaps-") as snap_dir:
+            snap_root = Path(snap_dir)
+            manager_target = None
+            worker_targets = []
+            for snap_key, base_target, _ep in prepared:
+                snap_path_str = ""
+                snap_obj = end_snaps.get(snap_key)
+                if snap_obj is not None and snap_key not in offline_set:
+                    snap_file = snap_root / f"{snap_key}.json"
+                    snap_file.write_text(json.dumps(snap_obj), encoding="utf-8")
+                    snap_path_str = str(snap_file)
+                elif snap_obj is not None and snap_key not in merged_pre_snapshots:
+                    merged_pre_snapshots[snap_key] = snap_obj
+                final_target = WorkerTarget(
+                    cluster_name=base_target.cluster_name,
+                    chamber_namespace=base_target.chamber_namespace,
+                    prometheus_url=base_target.prometheus_url,
+                    snapshot_json_path=snap_path_str,
+                    kubeconfig_path=base_target.kubeconfig_path,
+                    prometheus_error=base_target.prometheus_error,
+                )
+                if snap_key == "__manager__":
+                    manager_target = final_target
+                else:
+                    worker_targets.append(final_target)
+            metrics = _run_collect(manager_target, worker_targets, merged_pre_snapshots)
 
     report = compute_multikueue_report(
         metrics,
@@ -1803,24 +2255,36 @@ def _restore_simulated_outage_workers(
     to_restore = [w for w in sorted(offline_workers) if w in federation.workers]
     if not to_restore:
         return
+    restored: list[str] = []
     for w_name in to_restore:
         w_mgr = federation.workers[w_name]
         try:
-            w_mgr.host_kubectl(
+            proc = w_mgr.host_kubectl(
                 ["-n", w_mgr.chamber_namespace, "scale", "deployment/kwok-kube-apiserver", "--replicas=1"],
                 check=False,
                 timeout=30.0,
             )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+                print(
+                    f"WARNING: could not restore {w_mgr.chamber_namespace}/deployment/kwok-kube-apiserver "
+                    f"to 1 replica: {detail}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            restored.append(w_name)
         except Exception as exc:
             print(
                 f"WARNING: could not restore {w_mgr.chamber_namespace}/deployment/kwok-kube-apiserver to 1 replica: {exc}",
                 file=sys.stderr,
                 flush=True,
             )
-    print(
-        f"==> Scaled simulated-outage worker(s) {', '.join(to_restore)} back to 1 replica before exit (--no-cleanup).",
-        flush=True,
-    )
+    if restored:
+        print(
+            f"==> Scaled simulated-outage worker(s) {', '.join(restored)} back to 1 replica before exit (--no-cleanup).",
+            flush=True,
+        )
 
 
 def _execute_run(
@@ -1857,6 +2321,7 @@ def _execute_run(
     offline_workers: set[str] = set()
     unreachable_workers: set[str] = set()
     worker_outage_epochs: dict[str, float] = {}
+    worker_outage_intervals: dict[str, list[tuple[float, float | None]]] = {}
 
     # Convert SIGTERM outside the replay loop into KeyboardInterrupt so finally blocks always run.
     def _outer_sigterm(_signum: int, _frame: Any) -> None:
@@ -1870,74 +2335,81 @@ def _execute_run(
             should_cleanup=not args.no_cleanup,
             worker_initial_nodes={w: mk_bundle.workers[w].bundle.nodes for w in mk_bundle.worker_order},
         ):
-            if args.skip_chamber_deploy and (args.kueue_build_dir or args.kueue_image):
-                _hot_swap_reused_chambers_kueue_image(args, federation)
-
-            t0_state: FederationT0State | None = None
-            scrapers: list[ClusterScraper] = []
-            replay_started = False
             try:
-                t0_state = setup_and_activate_federation(
-                    federation,
-                    mk_bundle,
-                    skip_deploy=args.skip_chamber_deploy,
-                )
-                scrapers = _start_scrapers(args, federation, mk_bundle)
-                release_t0_pod_completion_hold(federation, t0_state)
-                replay_started = True
-                replay_result = run_multikueue_scenario_replay(
-                    federation,
-                    mk_bundle,
-                    max_run_seconds=plan.max_run_seconds,
-                    status_interval_sec=plan.status_interval_sec,
-                    wait_for_completion=args.wait_for_completion,
-                    finite_initial_workload_keys=t0_state.finite_workload_keys,
-                    cached_snapshots=cached_snapshots,
-                    offline_workers=offline_workers,
-                    t0_state=t0_state,
-                    worker_outage_epochs=worker_outage_epochs,
-                    unreachable_workers=unreachable_workers,
-                )
-                if args.metrics_report and not replay_result.interrupted:
-                    # Capture live end_epoch snapshots immediately before waiting for trailing scrapes.
-                    end_snapshots = _capture_end_snapshots(
+                if args.skip_chamber_deploy and (
+                    str(getattr(args, "kueue_build_dir", "") or "").strip()
+                    or str(getattr(args, "kueue_image", "") or "").strip()
+                ):
+                    _hot_swap_reused_chambers_kueue_image(args, federation)
+
+                t0_state: FederationT0State | None = None
+                scrapers: list[ClusterScraper] = []
+                replay_started = False
+                try:
+                    t0_state = setup_and_activate_federation(
                         federation,
-                        eval_epoch=replay_result.end_epoch,
+                        mk_bundle,
+                        skip_deploy=args.skip_chamber_deploy,
+                    )
+                    scrapers = _start_scrapers(args, federation, mk_bundle)
+                    release_t0_pod_completion_hold(federation, t0_state)
+                    replay_started = True
+                    replay_result = run_multikueue_scenario_replay(
+                        federation,
+                        mk_bundle,
+                        max_run_seconds=plan.max_run_seconds,
+                        status_interval_sec=plan.status_interval_sec,
+                        wait_for_completion=args.wait_for_completion,
+                        finite_initial_workload_keys=t0_state.finite_workload_keys,
+                        cached_snapshots=cached_snapshots,
                         offline_workers=offline_workers,
+                        t0_state=t0_state,
+                        worker_outage_epochs=worker_outage_epochs,
+                        worker_outage_intervals=worker_outage_intervals,
                         unreachable_workers=unreachable_workers,
+                        speedup=args.speedup,
+                    )
+                    if args.metrics_report and not replay_result.interrupted:
+                        # Capture live end_epoch snapshots immediately before waiting for trailing scrapes.
+                        end_snapshots = _capture_end_snapshots(
+                            federation,
+                            eval_epoch=replay_result.end_epoch,
+                            offline_workers=offline_workers,
+                            unreachable_workers=unreachable_workers,
+                        )
+                finally:
+                    try:
+                        if t0_state is not None:
+                            try:
+                                restore_pod_complete_stages(federation, t0_state)
+                            except Exception as exc:
+                                print(
+                                    f"WARNING: could not release t0 holds / restore stages: {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                    finally:
+                        if scrapers:
+                            stop_cluster_scrapers(scrapers, settle_sec=1.5 if replay_started else 0.0)
+                            print(f"==> Stopped and flushed {len(scrapers)} cluster-scraper instance(s).", flush=True)
+
+                if args.metrics_report and not replay_result.interrupted:
+                    t0_wls, _t0_pods = _count_t0_workloads_and_pods(mk_bundle, t0_state)
+                    _report_metrics(
+                        args,
+                        federation,
+                        mk_bundle,
+                        replay_result,
+                        cached_snapshots,
+                        end_snapshots=end_snapshots,
+                        offline_workers=offline_workers | unreachable_workers,
+                        worker_outage_epochs=worker_outage_epochs,
+                        worker_outage_intervals=worker_outage_intervals,
+                        t0_workload_count=t0_wls,
                     )
             finally:
-                try:
-                    if t0_state is not None:
-                        try:
-                            restore_pod_complete_stages(federation, t0_state)
-                        except Exception as exc:
-                            print(
-                                f"WARNING: could not release t0 holds / restore stages: {exc}",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                finally:
-                    if scrapers:
-                        stop_cluster_scrapers(scrapers, settle_sec=1.5 if replay_started else 0.0)
-                        print(f"==> Stopped and flushed {len(scrapers)} cluster-scraper instance(s).", flush=True)
-
-            if args.metrics_report and not replay_result.interrupted:
-                t0_wls, _t0_pods = _count_t0_workloads_and_pods(mk_bundle, t0_state)
-                _report_metrics(
-                    args,
-                    federation,
-                    mk_bundle,
-                    replay_result,
-                    cached_snapshots,
-                    end_snapshots=end_snapshots,
-                    offline_workers=offline_workers | unreachable_workers,
-                    worker_outage_epochs=worker_outage_epochs,
-                    t0_workload_count=t0_wls,
-                )
-
-            if args.no_cleanup and offline_workers:
-                _restore_simulated_outage_workers(federation, offline_workers)
+                if args.no_cleanup and offline_workers:
+                    _restore_simulated_outage_workers(federation, offline_workers)
     finally:
         signal.signal(signal.SIGTERM, old_outer_sigterm)
 
@@ -1950,14 +2422,18 @@ def _execute_run(
         print(f"  export KUBECONFIG={federation.manager.kubeconfig_path}  # management cluster")
         print(
             f"  make port-forward NAMESPACE={topo.manager_namespace} "
-            f"LOCAL_APISERVER_PORT={topo.manager_apiserver_port} "
+            f"LOCAL_APISERVER_PORT={topo.manager_apiserver_port}"
+        )
+        print(
+            f"  make port-forward-prometheus NAMESPACE={topo.manager_namespace} "
             f"LOCAL_PROMETHEUS_PORT={topo.manager_prometheus_port}"
         )
         for w_spec, w_mgr in federation.ordered_workers:
             print(
                 f"  Worker '{w_spec.cluster_name}': KUBECONFIG={w_mgr.kubeconfig_path} | "
                 f"make port-forward NAMESPACE={w_spec.chamber_namespace} "
-                f"LOCAL_APISERVER_PORT={w_spec.apiserver_port} "
+                f"LOCAL_APISERVER_PORT={w_spec.apiserver_port} | "
+                f"make port-forward-prometheus NAMESPACE={w_spec.chamber_namespace} "
                 f"LOCAL_PROMETHEUS_PORT={w_spec.prometheus_port}"
             )
         print(

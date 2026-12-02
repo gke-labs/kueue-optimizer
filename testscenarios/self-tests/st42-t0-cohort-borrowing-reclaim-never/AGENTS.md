@@ -69,7 +69,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441`
 - **Cross-Examination Assertion**: `Sec 5.3` is strictly `0` in `st42` vs. `4` in `st41`, and `cq-lender` waits `~19s` (`st42`) vs. `< 2.5s` (`st41`).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-borrower 200% in 0s–30s, Cohort ~78%` (`st42`) vs. `cq-borrower P90/P99=200%, Cohort ~85%–98%` (`st41`)
+  - `Sec 5.1 Quota Util`: `cq-borrower 200% in 0s–30s, Cohort ~78%` (`st42`) vs. `cq-borrower P90/P99=200%, Cohort ~78%–83% (83.3% ceiling)` (`st41`)
   - `Sec 5.2 Wait Time`: `cq-lender wait ~18s–20s` (`st42`) vs. `cq-lender wait < 2.5s` (`st41`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st42`) vs. `4 reclaims (4 unique)` (`st41`)
   - `Sec 5.4 Effective Sat`: `~74%–82% (Excluded: 0)` (`st42`) vs. `~68%–73% (72.5% theoretical: 1,184 / 1,632 TPU-s; 12 completed)` (`st41`)

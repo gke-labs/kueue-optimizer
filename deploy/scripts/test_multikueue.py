@@ -380,8 +380,9 @@ class MultiKueueManifestsAndClientTests(_ScrubbedEnvTestCase):
             mgr.sync_kwok_nodes([desired_existing, desired_new], remove_stale=False)
 
         by_name = {d["metadata"]["name"]: d for d in applied_docs}
-        # Existing node had immutable podCIDR/podCIDRs stripped (and empty spec removed).
-        self.assertNotIn("spec", by_name["kwok-node-0"])
+        # Existing node preserves its live immutable podCIDR/podCIDRs so SSA never clears owned podCIDRs.
+        self.assertEqual(by_name["kwok-node-0"]["spec"]["podCIDR"], existing_node["spec"]["podCIDR"])
+        self.assertEqual(by_name["kwok-node-0"]["spec"]["podCIDRs"], existing_node["spec"]["podCIDRs"])
         # Brand-new node retains its podCIDR/podCIDRs.
         self.assertEqual(by_name["kwok-node-1"]["spec"]["podCIDR"], desired_new["spec"]["podCIDR"])
         self.assertEqual(by_name["kwok-node-1"]["spec"]["podCIDRs"], desired_new["spec"]["podCIDRs"])
@@ -1039,7 +1040,7 @@ class MultiKueueDemoTests(_ScrubbedEnvTestCase):
         self.assertNotIn("kind: JobSet", out)
 
     def test_demo_cleanup_precedes_dry_run_and_exec_seconds_validation(self) -> None:
-        # --cleanup --dry-run (and DRY_RUN=true) evaluates cleanup BEFORE dry-run.
+        # Explicit CLI --cleanup --dry-run prints a non-destructive preview without deleting chambers.
         fake_fed = MagicMock()
         fake_fed.cleanup_chambers.return_value = []
         buf = io.StringIO()
@@ -1050,8 +1051,21 @@ class MultiKueueDemoTests(_ScrubbedEnvTestCase):
         ):
             rc = multikueue_demo.main(["--cleanup", "--dry-run", "--workers", "2"])
         self.assertEqual(rc, 0)
+        fake_fed.cleanup_chambers.assert_not_called()
+        self.assertIn("[dry-run] Would tear down MultiKueue chambers:", buf.getvalue())
+        self.assertIn("kueue-optimizer-mk-mgr", buf.getvalue())
+        self.assertIn("kueue-optimizer-mk-worker-02", buf.getvalue())
+
+        # DRY_RUN=true env var alone (without CLI --dry-run) does NOT silently neuter --cleanup.
+        buf2 = io.StringIO()
+        with (
+            patch.dict(os.environ, {"DRY_RUN": "true"}),
+            patch.object(multikueue_demo, "create_multikueue_federation", return_value=fake_fed),
+            redirect_stdout(buf2),
+        ):
+            rc2 = multikueue_demo.main(["--cleanup", "--workers", "2"])
+        self.assertEqual(rc2, 0)
         fake_fed.cleanup_chambers.assert_called_once_with(only_created=False)
-        self.assertEqual(buf.getvalue(), "")
 
         # --exec-seconds 0 (and non-positive) must be rejected.
         with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "--exec-seconds must be > 0"):
@@ -1648,7 +1662,12 @@ class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):
         )
         async_rows = aggregate_worker_quota_utilization(async_bundle)
         async_fleet = next(r for r in async_rows if r[0] == "Worker Fleet Total (All)" and r[1] == "cpu")
-        self.assertTrue(async_fleet[6].endswith("/ 64.00"), f"Expected full 64.00 nominal quota, got {async_fleet[6]}")
+        self.assertEqual(async_fleet[5], "50.00%")
+        self.assertEqual(async_fleet[6], "32.00 / 64.00")
+        for w_label in ("Worker: worker-01/cq", "Worker: worker-02/cq"):
+            w_row = next(r for r in async_rows if r[0] == w_label and r[1] == "cpu")
+            self.assertEqual(w_row[5], "50.00%")
+            self.assertEqual(w_row[6], "16.00 / 32.00")
 
     def test_section5_outage_failover_timeline_allatonce_dedup_and_nominated_guard(self) -> None:
         t0 = parse_rfc3339_epoch("2026-11-27T00:01:40Z")
@@ -1993,6 +2012,43 @@ class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):
         )
         _, skew = aggregate_multikueue_dispatch_and_load_balance(bundle)
         self.assertEqual(skew["totalWorkerFinished"], 10)
+
+    def test_manager_unreachable_error_enforces_stall_and_watch_deadlines(self) -> None:
+        # Stall timeout fires even when watch_timeout_sec is None (e.g., /readyz succeeds while Kueue lists fail).
+        msg_stall = multikueue_demo._manager_unreachable_error(
+            130.0,
+            watch_start_mono=0.0,
+            watch_timeout_sec=None,
+            last_progress_mono=10.0,
+            stall_timeout_sec=120.0,
+            manager_namespace="mk-mgr",
+        )
+        self.assertIsNotNone(msg_stall)
+        assert msg_stall is not None
+        self.assertIn("remains unreachable", msg_stall)
+
+        msg_timeout = multikueue_demo._manager_unreachable_error(
+            60.0,
+            watch_start_mono=0.0,
+            watch_timeout_sec=60.0,
+            last_progress_mono=0.0,
+            stall_timeout_sec=120.0,
+            manager_namespace="mk-mgr",
+        )
+        self.assertIsNotNone(msg_timeout)
+        assert msg_timeout is not None
+        self.assertIn("Timed out", msg_timeout)
+
+        self.assertIsNone(
+            multikueue_demo._manager_unreachable_error(
+                50.0,
+                watch_start_mono=0.0,
+                watch_timeout_sec=60.0,
+                last_progress_mono=0.0,
+                stall_timeout_sec=120.0,
+                manager_namespace="mk-mgr",
+            )
+        )
 
 
 if __name__ == "__main__":

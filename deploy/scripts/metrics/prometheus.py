@@ -180,6 +180,12 @@ class PrometheusClient:
                     proc.wait(timeout=1)
                 except Exception:
                     pass
+            for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
     def _get_json(self, path: str, params: dict[str, str]) -> dict:
         query_string = urllib.parse.urlencode(params)

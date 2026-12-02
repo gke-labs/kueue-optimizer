@@ -43,14 +43,12 @@ def _write_file_mode(path: Path, data: bytes, mode: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
+        fh = os.fdopen(fd, "wb")
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
         raise
+    with fh:
+        fh.write(data)
     os.chmod(path, mode)
 
 

@@ -76,7 +76,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416`
 - **Cross-Examination Assertion**: `cq-alpha` in `Sec 5.1` MUST report `~200%` (`32/16` nominal TPUs — never clamped to `100%`), while `Sec 5.4` reports `~96%` (`32/32` physical cluster TPUs — never `200%`).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-alpha ~200%, Cohort ~100%` (`st17`) vs. `ClusterQueue: cq-alpha ~100%, cq-beta 0%, All ~50%` (`st16`)
+  - `Sec 5.1 Quota Util`: `cq-alpha ~200%, Cohort ~100%` (`st17`) vs. `ClusterQueue: cq-alpha ~94%–100%, cq-beta 0%, All ~50%` (`st16`)
   - `Sec 5.2 Wait Time`: `< 1.0s` (`st17`) vs. `P50 <=1s, AVG ~0.5*T_wave (~10s @1x)` (`st16`)
   - `Sec 5.3 Evictions`: `0 evictions` (`st17`) vs. `0 evictions` (`st16`)
   - `Sec 5.4 Effective Sat`: `93%–100%` (`st17`) vs. `~47%–50% (50.0% theoretical)` (`st16`)

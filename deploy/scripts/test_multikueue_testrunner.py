@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 from typing import Any
 import unittest
@@ -63,17 +64,21 @@ from runner.loader import (  # noqa: E402
     InitialPodSpec,
     InitialWorkloadPodGroup,
     ScheduledInfraEvent,
+    ScheduledWorkflowDeletion,
+    ScheduledWorkflowItem,
     load_scenario_bundle,
 )
 from runner.multikueue_bootstrap import (  # noqa: E402
     FederationT0State,
+    _PairedT0BootstrapResult,
     _T0Link,
     _build_mgr_t0_parent,
     _build_pod_set_assignments,
     _build_worker_t0_parent,
     _clear_chamber_objects_https,
     _format_request_quantities,
-    _gate_worker_pod_complete_stage,
+    _iwl_is_finite,
+    _match_pod_placements_for_podsets,
     _normalize_kueue_pod_gates,
     _pin_parent_manifest_to_hosts,
     _pod_belongs_to_parent,
@@ -81,6 +86,7 @@ from runner.multikueue_bootstrap import (  # noqa: E402
     _t0_placement_hosts,
     _wait_for_worker_adoption,
     release_t0_pod_completion_hold,
+    restore_pod_complete_stages,
     setup_and_activate_federation,
 )
 from runner.multikueue_loader import (  # noqa: E402
@@ -97,9 +103,14 @@ from runner.multikueue_replay import (  # noqa: E402
     VANISHED_WORKLOAD_GRACE_SEC,
     _ClusterProgress,
     _MultiKueueReplaySession,
+    _hot_swap_reused_chambers_kueue_image,
+    _namespace_explicitly_set,
     _poll_workloads_detailed,
+    _replayed_initial_deployments,
     _report_metrics,
+    _restore_simulated_outage_workers,
     _simulate_worker_cluster_outage,
+    _strip_post_t0_template_holds_on_worker,
 )
 from runner.replay import (  # noqa: E402
     T0_COMPLETION_HOLD_ANNOTATION,
@@ -111,6 +122,7 @@ from runner.scraper_proc import (  # noqa: E402
     HASH_SALT_ENV,
     ClusterScraper,
     shared_hash_salt_env,
+    start_cluster_scraper,
     stop_cluster_scrapers,
     wait_for_scraper_t0_barrier,
 )
@@ -1416,7 +1428,14 @@ class MultiKueueRegressionUnitTests(_ScrubbedEnvTestCase):
             if path == "/api/v1/namespaces/kueue-system/secrets":
                 return [{"metadata": {"name": "multikueue-worker-01-kubeconfig"}}]
             if path.endswith("/resourceflavors"):
-                return [{"metadata": {"name": "default-flavor"}}]
+                return [] if any("/resourceflavors/default-flavor" in p for p in deleted_paths) else [{"metadata": {"name": "default-flavor"}}]
+            if path.endswith("/topologies"):
+                return [{"metadata": {"name": "tas-topo"}}]
+            if path.endswith("/priorityclasses"):
+                return [
+                    {"metadata": {"name": "system-cluster-critical"}},
+                    {"metadata": {"name": "custom-high"}},
+                ]
             return []
 
         with (
@@ -1432,6 +1451,11 @@ class MultiKueueRegressionUnitTests(_ScrubbedEnvTestCase):
             )
 
         idx = {
+            "jobsets": next(i for i, p in enumerate(deleted_paths) if "/namespaces/team/jobsets?" in p),
+            "deployments": next(i for i, p in enumerate(deleted_paths) if "/namespaces/team/deployments?" in p),
+            "statefulsets": next(i for i, p in enumerate(deleted_paths) if "/namespaces/team/statefulsets?" in p),
+            "jobs": next(i for i, p in enumerate(deleted_paths) if "/namespaces/team/jobs?" in p),
+            "replicasets": next(i for i, p in enumerate(deleted_paths) if "/namespaces/team/replicasets?" in p),
             "pods": next(i for i, p in enumerate(deleted_paths) if p.endswith("/namespaces/team/pods")),
             "workloads": next(i for i, p in enumerate(deleted_paths) if p.endswith("/namespaces/team/workloads")),
             "localqueues": next(i for i, p in enumerate(deleted_paths) if p.endswith("/namespaces/team/localqueues")),
@@ -1441,8 +1465,22 @@ class MultiKueueRegressionUnitTests(_ScrubbedEnvTestCase):
             "multikueueclusters": next(i for i, p in enumerate(deleted_paths) if p.endswith("/multikueueclusters/worker-01")),
             "secrets": next(i for i, p in enumerate(deleted_paths) if p.endswith("/secrets/multikueue-worker-01-kubeconfig")),
             "resourceflavors": next(i for i, p in enumerate(deleted_paths) if p.endswith("/resourceflavors/default-flavor")),
+            "topologies": next(i for i, p in enumerate(deleted_paths) if p.endswith("/topologies/tas-topo")),
+            "priorityclasses": next(i for i, p in enumerate(deleted_paths) if p.endswith("/priorityclasses/custom-high")),
         }
+        self.assertLess(idx["jobsets"], idx["jobs"])
+        self.assertLess(idx["jobs"], idx["pods"])
+        self.assertLess(idx["deployments"], idx["replicasets"])
+        self.assertLess(idx["replicasets"], idx["pods"])
+        self.assertLess(idx["statefulsets"], idx["pods"])
+        self.assertLess(idx["statefulsets"], idx["workloads"])
         self.assertLess(idx["pods"], idx["workloads"])
+        parent_markers = ("/jobsets", "/deployments", "/statefulsets", "/jobs", "/replicasets")
+        for p in deleted_paths:
+            if any(m in p for m in parent_markers):
+                self.assertIn("propagationPolicy=Background", p)
+            if p.endswith("/pods") or "/pods?" in p:
+                self.assertNotIn("propagationPolicy=Background", p)
         self.assertLess(idx["workloads"], idx["localqueues"])
         self.assertLess(idx["localqueues"], idx["clusterqueues"])
         self.assertLess(idx["clusterqueues"], idx["admissionchecks"])
@@ -1450,14 +1488,10 @@ class MultiKueueRegressionUnitTests(_ScrubbedEnvTestCase):
         self.assertLess(idx["multikueueconfigs"], idx["multikueueclusters"])
         self.assertLess(idx["multikueueclusters"], idx["secrets"])
         self.assertLess(idx["secrets"], idx["resourceflavors"])
+        self.assertLess(idx["resourceflavors"], idx["topologies"])
+        self.assertFalse(any("system-cluster-critical" in p for p in deleted_paths))
 
-    def test_gate_and_release_worker_pod_complete_stage(self) -> None:
-        orig_stage = {
-            "apiVersion": "kwok.x-k8s.io/v1alpha1",
-            "kind": "Stage",
-            "metadata": {"name": "pod-complete", "resourceVersion": "12"},
-            "spec": {"selector": {"matchExpressions": [{"key": ".status.phase", "operator": "In", "values": ["Running"]}]}},
-        }
+    def test_release_and_restore_t0_pod_completion_holds_prunes_partial_failures(self) -> None:
         w_mgr = ChamberManager(chamber_namespace="kueue-optimizer-chamber-unit-w1", apiserver_port=16481)
         try:
             call_seq: list[tuple[str, Any]] = []
@@ -1467,42 +1501,43 @@ class MultiKueueRegressionUnitTests(_ScrubbedEnvTestCase):
                 call_seq.append((method, path))
                 if method == "PATCH" and kwargs.get("body"):
                     patch_bodies.append(json.loads(kwargs["body"].decode("utf-8")))
-                if method == "GET" and path.endswith("/stages/pod-complete"):
-                    return 200, json.dumps(orig_stage).encode("utf-8")
                 return 200, b"{}"
 
-            def _fake_ssa(doc: dict[str, Any]) -> None:
-                exprs = (doc.get("spec") or {}).get("selector", {}).get("matchExpressions") or []
-                call_seq.append(("SSA", len(exprs)))
-
-            with (
-                mock.patch.object(w_mgr, "api_request", side_effect=_fake_api),
-                mock.patch.object(w_mgr, "ssa_apply_doc", side_effect=_fake_ssa),
-            ):
-                saved = _gate_worker_pod_complete_stage(w_mgr)
+            with mock.patch.object(w_mgr, "api_request", side_effect=_fake_api):
                 fed = MultiKueueFederation(manager=w_mgr, workers={"worker-01": w_mgr}, topology=mock.MagicMock())
                 state = FederationT0State(
                     held_pods_by_manager=[("mk-workloads", "mgr-p0")],
                     held_pods_by_worker={"worker-01": [("mk-workloads", "p0")]},
-                    saved_stages_by_worker={"worker-01": saved},
                 )
                 release_t0_pod_completion_hold(fed, state)
-                # Legacy saved stages and held pod lists are cleared once released.
-                self.assertEqual(state.saved_stages_by_worker, {})
                 self.assertEqual(state.held_pods_by_manager, [])
                 self.assertEqual(state.held_pods_by_worker["worker-01"], [])
-            # Verify T0_COMPLETION_HOLD_ANNOTATION is removed via merge-patch without touching long-running-pod.
+            # Verify T0_COMPLETION_HOLD_ANNOTATION is removed via merge-patch without touching Stage/pod-complete.
             self.assertEqual(len(patch_bodies), 2)
             for pb in patch_bodies:
                 self.assertEqual(pb, {"metadata": {"annotations": {T0_COMPLETION_HOLD_ANNOTATION: None}}})
-            self.assertEqual(call_seq[:3], [("GET", "/apis/kwok.x-k8s.io/v1alpha1/stages/pod-complete"), ("SSA", 2), ("SSA", 1)])
             self.assertCountEqual(
-                call_seq[3:],
+                call_seq,
                 [
                     ("PATCH", "/api/v1/namespaces/mk-workloads/pods/mgr-p0"),
                     ("PATCH", "/api/v1/namespaces/mk-workloads/pods/p0"),
                 ],
             )
+
+            # Partial failure in restore_pod_complete_stages MUST prune already-released pods before raising.
+            def _partial_fail(method: str, path: str, **_kwargs: Any) -> tuple[int, bytes]:
+                if path.endswith("/pods/p-fail"):
+                    return 503, b'{"message":"apiserver busy"}'
+                return 200, b"{}"
+
+            with mock.patch.object(w_mgr, "api_request", side_effect=_partial_fail):
+                fed2 = MultiKueueFederation(manager=w_mgr, workers={"worker-01": w_mgr}, topology=mock.MagicMock())
+                state2 = FederationT0State(
+                    held_pods_by_worker={"worker-01": [("mk-workloads", "p-ok"), ("mk-workloads", "p-fail")]},
+                )
+                with self.assertRaises(RuntimeError):
+                    restore_pod_complete_stages(fed2, state2)
+                self.assertEqual(state2.held_pods_by_worker["worker-01"], [("mk-workloads", "p-fail")])
         finally:
             w_mgr.close()
 
@@ -1535,9 +1570,16 @@ class MultiKueueRegressionUnitTests(_ScrubbedEnvTestCase):
         wrk_c = {w: _make_fake_mgr(f"ordtest-{w}") for w in mk_b.worker_order}
         fed = MultiKueueFederation(manager=mgr_c, workers=wrk_c, topology=mk_b.topology)
         try:
-            def _fake_t0_mk(*_args: Any, **_kwargs: Any) -> tuple[set[Any], dict[Any, Any], set[str]]:
+            def _fake_t0_mk(*_args: Any, **_kwargs: Any) -> _PairedT0BootstrapResult:
                 timeline.append("bootstrap_multikueue_t0")
-                return {("mk-workloads", "wl-t0")}, {"worker-01": [("mk-workloads", "pod-t0")]}, {"worker-01"}
+                return _PairedT0BootstrapResult(
+                    finite_mgr_keys={("mk-workloads", "wl-t0")},
+                    held_pods_by_worker={"worker-01": [("mk-workloads", "pod-t0")]},
+                    held_template_workers={"worker-01"},
+                    held_template_workloads_by_worker={"worker-01": {("mk-workloads", "wl-t0")}},
+                    mgr_live_workload_by_synthetic={("mk-workloads", "t0pg-wl-t0"): ("mk-workloads", "wl-t0")},
+                    mgr_parent_by_synthetic={("mk-workloads", "t0pg-wl-t0"): ("JobSet", "wl-t0")},
+                )
 
             boot = "runner.multikueue_bootstrap."
             with (
@@ -1552,11 +1594,22 @@ class MultiKueueRegressionUnitTests(_ScrubbedEnvTestCase):
                 t0_state = setup_and_activate_federation(fed, mk_b)
 
             # Under unified T0_COMPLETION_HOLD_ANNOTATION (C25), Stage/pod-complete is never mutated;
-            # finite t0 pods are tracked in held_pods_by_worker and template workers in t0_held_template_workers.
+            # finite t0 pods, paired template workloads, and synthetic->live mappings are populated cleanly.
             self.assertEqual(t0_state.finite_workload_keys[MANAGEMENT_CLUSTER_KEY], {("mk-workloads", "wl-t0")})
             self.assertEqual(t0_state.held_pods_by_worker["worker-01"], [("mk-workloads", "pod-t0")])
             self.assertEqual(t0_state.t0_held_template_workers, {"worker-01"})
-            self.assertEqual(t0_state.saved_stages_by_worker, {})
+            self.assertEqual(
+                t0_state.t0_held_template_workloads_by_worker["worker-01"],
+                {("mk-workloads", "wl-t0")},
+            )
+            self.assertEqual(
+                t0_state.mgr_t0_live_workload_by_synthetic[("mk-workloads", "t0pg-wl-t0")],
+                ("mk-workloads", "wl-t0"),
+            )
+            self.assertEqual(
+                t0_state.mgr_t0_parent_by_synthetic[("mk-workloads", "t0pg-wl-t0")],
+                ("JobSet", "wl-t0"),
+            )
 
             t0_idx = timeline.index("bootstrap_multikueue_t0")
             before_t0 = "\n".join(timeline[:t0_idx])
@@ -2008,6 +2061,152 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
             self.assertIn("--replicas=1", m_hk.call_args.args[0])
             m_conn.assert_called_once()
 
+            # Outage must mark offline_workers BEFORE scale --replicas=0, and abort cleanly on stop.
+            offline_at_scale: list[bool] = []
+            with (
+                mock.patch.object(w1_c, "capture_cluster_saturation_snapshot", return_value=dict(snap_pre)),
+                mock.patch.object(
+                    w1_c,
+                    "host_kubectl",
+                    side_effect=lambda cmd, **_kw: (
+                        offline_at_scale.append("worker-01" in offline_2) if "--replicas=0" in cmd else None,
+                        ok_proc,
+                    )[1],
+                ),
+                mock.patch.object(multikueue_replay, "_run_interruptible_kubectl", return_value=ok_proc),
+            ):
+                offline_2: set[str] = set()
+                epochs_2: dict[str, float] = {}
+                ivs_2: dict[str, list[tuple[float, float | None]]] = {}
+                _simulate_worker_cluster_outage(
+                    fed,
+                    "worker-01",
+                    down=True,
+                    wall_elapsed=1.0,
+                    cached_snapshots={},
+                    offline_workers=offline_2,
+                    worker_outage_epochs=epochs_2,
+                    worker_outage_intervals=ivs_2,
+                )
+                self.assertEqual(offline_at_scale, [True])
+
+            # Stop requested before outage starts -> no host_kubectl, no offline/epoch/interval mutations.
+            offline_stop: set[str] = set()
+            epochs_stop: dict[str, float] = {}
+            ivs_stop: dict[str, list[tuple[float, float | None]]] = {}
+            with mock.patch.object(w1_c, "host_kubectl") as m_hk_stop:
+                _simulate_worker_cluster_outage(
+                    fed,
+                    "worker-01",
+                    down=True,
+                    wall_elapsed=1.0,
+                    cached_snapshots={},
+                    offline_workers=offline_stop,
+                    worker_outage_epochs=epochs_stop,
+                    worker_outage_intervals=ivs_stop,
+                    is_stop_requested=lambda: True,
+                )
+            m_hk_stop.assert_not_called()
+            self.assertEqual(offline_stop, set())
+            self.assertEqual(epochs_stop, {})
+            self.assertEqual(ivs_stop, {})
+
+            # Stop flips True only after snapshot -> no --replicas=0 and open interval/epoch rolled back.
+            stop_flag = [False]
+            offline_mid: set[str] = set()
+            epochs_mid: dict[str, float] = {}
+            ivs_mid: dict[str, list[tuple[float, float | None]]] = {}
+
+            def _snap_then_stop(**_kw: Any) -> dict[str, Any]:
+                stop_flag[0] = True
+                return dict(snap_pre)
+
+            with (
+                mock.patch.object(w1_c, "capture_cluster_saturation_snapshot", side_effect=_snap_then_stop),
+                mock.patch.object(w1_c, "host_kubectl") as m_hk_mid,
+            ):
+                _simulate_worker_cluster_outage(
+                    fed,
+                    "worker-01",
+                    down=True,
+                    wall_elapsed=1.0,
+                    cached_snapshots={},
+                    offline_workers=offline_mid,
+                    worker_outage_epochs=epochs_mid,
+                    worker_outage_intervals=ivs_mid,
+                    is_stop_requested=lambda: stop_flag[0],
+                )
+            m_hk_mid.assert_not_called()
+            self.assertEqual(offline_mid, set())
+            self.assertEqual(epochs_mid, {})
+            self.assertEqual(ivs_mid, {})
+
+            # Per-worker FIFO outage ordering even when multiple transitions launch while first blocks.
+            fifo_session = _MultiKueueReplaySession(
+                fed,
+                mk_b,
+                max_run_seconds=10.0,
+                status_interval_sec=30.0,
+                wait_for_completion=True,
+                finite_initial_workload_keys={},
+                cached_snapshots={},
+                offline_workers=set(),
+            )
+            self.addCleanup(fifo_session.close)
+            first_started = threading.Event()
+            release_first = threading.Event()
+            seen_downs: list[bool] = []
+
+            def _ordered_outage(_fed: Any, _cname: str, *, down: bool, **_kw: Any) -> None:
+                is_first = not seen_downs
+                seen_downs.append(down)
+                if is_first:
+                    first_started.set()
+                    release_first.wait(timeout=5.0)
+
+            with mock.patch.object(multikueue_replay, "_simulate_worker_cluster_outage", side_effect=_ordered_outage):
+                seq = [True, False, True, False, True]
+                for idx_o, d_flag in enumerate(seq):
+                    fifo_session._launch_worker_outage_async("worker-01", down=d_flag, wall_elapsed=float(idx_o))
+                self.assertTrue(first_started.wait(timeout=5.0))
+                self.assertEqual(seen_downs, [True])
+                release_first.set()
+                for th in list(fifo_session._outage_threads):
+                    th.join(timeout=5.0)
+            self.assertEqual(seen_downs, seq)
+
+            # 0-node management initial Deployments and _has_wall_cap(--duration 0).
+            self.assertEqual(
+                _replayed_initial_deployments(
+                    MANAGEMENT_CLUSTER_KEY,
+                    SimpleNamespace(nodes=[], initial_deployments=[SimpleNamespace(desired_replicas=1)]),  # type: ignore[arg-type]
+                ),
+                [],
+            )
+            fifo_session.bundles[MANAGEMENT_CLUSTER_KEY].nodes = []
+            fifo_session.bundles[MANAGEMENT_CLUSTER_KEY].initial_deployments = [
+                SimpleNamespace(namespace="team", applied_name="web", local_queue_name="lq", desired_replicas=1)  # type: ignore[list-item]
+            ]
+            rebuilt_zero_mgr = _MultiKueueReplaySession(
+                fed,
+                mk_b,
+                max_run_seconds=0.0,
+                status_interval_sec=30.0,
+                wait_for_completion=True,
+                finite_initial_workload_keys={},
+                cached_snapshots={},
+                offline_workers=set(),
+            )
+            self.addCleanup(rebuilt_zero_mgr.close)
+            self.assertFalse(rebuilt_zero_mgr.has_serving_deployments)
+            self.assertFalse(rebuilt_zero_mgr._has_active_serving_deployments())
+            self.assertEqual(rebuilt_zero_mgr.submitted_non_cancelled[MANAGEMENT_CLUSTER_KEY], {})
+            self.assertFalse(rebuilt_zero_mgr._has_wall_cap())
+            rebuilt_zero_mgr.max_run_seconds = None
+            self.assertFalse(rebuilt_zero_mgr._has_wall_cap())
+            rebuilt_zero_mgr.max_run_seconds = 5.0
+            self.assertTrue(rebuilt_zero_mgr._has_wall_cap())
+
     def test_report_metrics_concurrent_scrape_and_outage_t0_handoff(self) -> None:
         root = self._mk_dir()
         mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utmet", base_port=16590)
@@ -2148,8 +2347,12 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
         self.assertEqual(rc, 0)
         keep_txt = out_keep.getvalue()
         self.assertIn("make port-forward NAMESPACE=utkeep-mgr LOCAL_APISERVER_PORT=16610", keep_txt)
+        self.assertIn("make port-forward-prometheus NAMESPACE=utkeep-mgr LOCAL_PROMETHEUS_PORT=", keep_txt)
+        self.assertNotIn("LOCAL_APISERVER_PORT=16610 LOCAL_PROMETHEUS_PORT=", keep_txt)
         self.assertIn("make port-forward NAMESPACE=utkeep-worker-01 LOCAL_APISERVER_PORT=16611", keep_txt)
+        self.assertIn("make port-forward-prometheus NAMESPACE=utkeep-worker-01 LOCAL_PROMETHEUS_PORT=", keep_txt)
         self.assertIn("make port-forward NAMESPACE=utkeep-worker-02 LOCAL_APISERVER_PORT=16612", keep_txt)
+        self.assertIn("make port-forward-prometheus NAMESPACE=utkeep-worker-02 LOCAL_PROMETHEUS_PORT=", keep_txt)
 
     def test_scrapers_share_one_random_per_run_hash_salt(self) -> None:
         env_a = shared_hash_salt_env({})
@@ -2296,6 +2499,22 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
             fh2.close.assert_called_once()
             self.assertFalse(rf1.exists())
             self.assertFalse(rf2.exists())
+
+            # 5) SystemExit during settle_sec sleep still triggers SIGKILL + log_fh close cleanup.
+            p_sys = mock.MagicMock()
+            p_sys.poll.return_value = None
+            fh_sys = mock.MagicMock()
+            with (
+                mock.patch("runner.scraper_proc.time.sleep", side_effect=SystemExit(143)),
+                self.assertRaises(SystemExit),
+            ):
+                stop_cluster_scrapers(
+                    [ClusterScraper(output_dir=scrape_dir, proc=p_sys, log_fh=fh_sys)],
+                    settle_sec=1.0,
+                    grace_sec=0.1,
+                )
+            p_sys.kill.assert_called_once()
+            fh_sys.close.assert_called_once()
 
     def test_t0_pod_matching_and_placement_hosts(self) -> None:
         def _meta(name: str, labels: dict[str, str] | None = None, wl: str = "") -> dict[str, Any]:
@@ -2467,6 +2686,844 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
             self.assertRaisesRegex(ValueError, "must not reside inside"),
         ):
             multikueue_replay._start_scrapers(args_bad, federation, mk_b)
+
+    def test_mk28_paired_t0_template_hold_stripper_runs_when_worker_finite_init_empty(self) -> None:
+        """PR #28 R2 #1: _observe_progress must strip t0-completion-hold on workers hosting paired mgmt t0 workloads."""
+        mk28_dir = (
+            SCRIPT_DIR.parents[1]
+            / "testscenarios"
+            / "self-test-multikueue"
+            / "mk28-failure-3w-node-failure-accelerated-wfpr-tas"
+        )
+        mk28_b = load_multikueue_scenario_bundle(mk28_dir, namespace_prefix="utmk28h", base_port=16710)
+        # Confirm mk28 has 0 worker-local finite t0 workloads (the exact condition that broke Round 2).
+        for w in mk28_b.worker_order:
+            self.assertEqual(len(mk28_b.workers[w].local_initial_workloads), 0)
+
+        mgr_c = ChamberManager(chamber_namespace="utmk28h-mgr", apiserver_port=16710)
+        workers_c = {
+            w: ChamberManager(chamber_namespace=f"utmk28h-{w}", apiserver_port=16711 + i)
+            for i, w in enumerate(mk28_b.worker_order)
+        }
+        for c in (mgr_c, *workers_c.values()):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk28_b.topology, manager=mgr_c, workers=workers_c)
+
+        live_wl = ("mk-workloads", "jobset-js-hotswap-w2-abc12")
+        t0_state = FederationT0State(
+            finite_workload_keys={
+                MANAGEMENT_CLUSTER_KEY: {live_wl},
+                **{w: set() for w in mk28_b.worker_order},
+            },
+            t0_held_template_workers={"worker-02"},
+            t0_held_template_workloads_by_worker={"worker-02": {live_wl}},
+        )
+        session = _MultiKueueReplaySession(
+            fed,
+            mk28_b,
+            max_run_seconds=10.0,
+            status_interval_sec=30.0,
+            wait_for_completion=True,
+            finite_initial_workload_keys=t0_state.finite_workload_keys,
+            cached_snapshots={},
+            offline_workers=set(),
+            t0_state=t0_state,
+        )
+        self.addCleanup(session.close)
+        self.assertEqual(session.progress["worker-02"].finite_init, set())
+
+        # Direct unit test of _strip_post_t0_template_holds_on_worker (patches Running held pod, skips Succeeded/unheld).
+        patched_pods: list[tuple[str, dict[str, Any]]] = []
+        w2_pods = [
+            {
+                "metadata": {
+                    "name": "js-hotswap-w2-w-0-0-repl",
+                    "namespace": "mk-workloads",
+                    "annotations": {T0_COMPLETION_HOLD_ANNOTATION: "true"},
+                },
+                "status": {"phase": "Running"},
+            },
+            {
+                "metadata": {
+                    "name": "js-hotswap-w2-w-0-1-done",
+                    "namespace": "mk-workloads",
+                    "annotations": {T0_COMPLETION_HOLD_ANNOTATION: "true"},
+                },
+                "status": {"phase": "Succeeded"},
+            },
+            {
+                "metadata": {"name": "js-hotswap-w2-w-0-2-plain", "namespace": "mk-workloads", "annotations": {}},
+                "status": {"phase": "Running"},
+            },
+        ]
+
+        def _fake_api(method: str, path: str, **kw: Any) -> tuple[int, bytes]:
+            if method == "PATCH":
+                patched_pods.append((path, json.loads(kw["body"].decode("utf-8"))))
+                return 200, b"{}"
+            return 200, b"{}"
+
+        with (
+            mock.patch.object(workers_c["worker-02"], "list_items", return_value=w2_pods),
+            mock.patch.object(workers_c["worker-02"], "api_request", side_effect=_fake_api),
+        ):
+            released = _strip_post_t0_template_holds_on_worker(workers_c["worker-02"], ["mk-workloads"])
+        self.assertEqual(released, 1)
+        with mock.patch.object(workers_c["worker-02"], "list_items", side_effect=RuntimeError("conn refused")):
+            self.assertEqual(_strip_post_t0_template_holds_on_worker(workers_c["worker-02"], ["mk-workloads"]), 0)
+        self.assertEqual(
+            patched_pods,
+            [
+                (
+                    "/api/v1/namespaces/mk-workloads/pods/js-hotswap-w2-w-0-0-repl",
+                    {"metadata": {"annotations": {T0_COMPLETION_HOLD_ANNOTATION: None}}},
+                )
+            ],
+        )
+
+        # Exercise _observe_progress(): stripper MUST run while live_wl is unfinished on management,
+        # and MUST stop once live_wl finishes on management.
+        with (
+            mock.patch.object(
+                multikueue_replay,
+                "_poll_workloads_detailed",
+                return_value=(set(), {}, {live_wl}, set()),
+            ),
+            mock.patch.object(
+                multikueue_replay, "_strip_post_t0_template_holds_on_worker", return_value=1
+            ) as m_strip,
+        ):
+            session._observe_progress()
+            self.assertEqual(m_strip.call_count, 1)
+            self.assertIs(m_strip.call_args.args[0], workers_c["worker-02"])
+
+        with (
+            mock.patch.object(
+                multikueue_replay,
+                "_poll_workloads_detailed",
+                return_value=({live_wl}, {}, {live_wl}, set()),
+            ),
+            mock.patch.object(
+                multikueue_replay, "_strip_post_t0_template_holds_on_worker", return_value=0
+            ) as m_strip_done,
+        ):
+            session._observe_progress()
+            m_strip_done.assert_not_called()
+
+    def test_synthetic_t0pg_resolution_unblocks_infra_delete_and_deletes_live_mgr_parent(self) -> None:
+        """PR #28 R2 #2: synthetic t0pg-* maps to live management Workload + parent in infra defer and _execute_delete."""
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utt0pg", base_port=16720)
+        synth_key = ("team", "t0pg-js-failover-w1")
+        live_key = ("team", "jobset-js-failover-w1-a1b2c")
+        synth_iwl = InitialWorkloadPodGroup(
+            workload_name=synth_key[1],
+            namespace=synth_key[0],
+            local_queue_name="lq-main",
+            cluster_queue_name="cq-main",
+            owner_kind="JobSet",
+            owner_name="js-failover-w1",
+            priority_class_name="",
+            priority=None,
+            is_tas=False,
+            pods=[],
+            workload_manifest={},
+            workload_status={},
+        )
+        mk_b.management.initial_workloads = [synth_iwl]
+        mgr_c = ChamberManager(chamber_namespace="utt0pg-mgr", apiserver_port=16720)
+        w1_c = ChamberManager(chamber_namespace="utt0pg-worker-01", apiserver_port=16721)
+        w2_c = ChamberManager(chamber_namespace="utt0pg-worker-02", apiserver_port=16722)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+
+        t0_state = FederationT0State(
+            finite_workload_keys={MANAGEMENT_CLUSTER_KEY: {live_key}, "worker-01": set(), "worker-02": set()},
+            mgr_t0_live_workload_by_synthetic={synth_key: live_key},
+            mgr_t0_parent_by_synthetic={synth_key: ("JobSet", "js-failover-w1")},
+        )
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=10.0,
+            status_interval_sec=30.0,
+            wait_for_completion=True,
+            finite_initial_workload_keys=t0_state.finite_workload_keys,
+            cached_snapshots={},
+            offline_workers=set(),
+            t0_state=t0_state,
+        )
+        self.addCleanup(session.close)
+
+        # 1. When live_key finishes on management, active_initial_wls passed to execute_scheduled_infra_event is empty.
+        session.progress[MANAGEMENT_CLUSTER_KEY].finished.add(live_key)
+        seen_active_init: list[Any] = []
+
+        def _cap_infra(_c_mgr, _b, _ie, _we, **kw: Any) -> tuple[bool, str]:
+            seen_active_init.append(kw["active_initial_wls"])
+            return False, ""
+
+        cq_del = ScheduledInfraEvent(
+            target_wall_offset_sec=1.0,
+            seq=1,
+            raw_offset_sec=1.0,
+            raw_offset_from_t0_sec=1.0,
+            event_timestamp=_ts(1),
+            event_type="Deleted",
+            object_kind="ClusterQueue",
+            name="cq-main",
+            manifest={},
+        )
+        with mock.patch.object(multikueue_replay, "execute_scheduled_infra_event", side_effect=_cap_infra):
+            resched = session._execute_infra_event(MANAGEMENT_CLUSTER_KEY, cq_del, 1.0)
+        self.assertIsNone(resched)
+        self.assertEqual(seen_active_init, [[]])
+
+        # 2. _execute_delete on synthetic t0pg-* deletes the live management parent + live Workload and cancels live_key.
+        session.progress[MANAGEMENT_CLUSTER_KEY].finished.clear()
+        del_ev = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=2.0,
+            seq=2,
+            raw_offset_sec=2.0,
+            raw_offset_from_t0_sec=2.0,
+            event_timestamp=_ts(2),
+            object_kind="JobSet",
+            manifest_kind="JobSet",
+            manifest_api_version="jobset.x-k8s.io/v1alpha2",
+            namespace="team",
+            name="js-failover-w1",
+            applied_name="js-failover-w1",
+            incarnation_index=0,
+            delete_reason="cancelled",
+            initial_workload_name=synth_key[1],
+        )
+        with (
+            mock.patch.object(multikueue_replay, "delete_workflow_and_children") as m_del_wf,
+            mock.patch.object(mgr_c, "api_delete") as m_api_del,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            session._execute_delete(MANAGEMENT_CLUSTER_KEY, del_ev, 2.0)
+
+        m_del_wf.assert_called_once()
+        del_arg = m_del_wf.call_args.args[1]
+        self.assertEqual((del_arg.manifest_kind, del_arg.applied_name), ("JobSet", "js-failover-w1"))
+        m_api_del.assert_called_once_with(
+            f"/apis/kueue.x-k8s.io/v1beta2/namespaces/team/workloads/{live_key[1]}",
+            ignore_not_found=True,
+        )
+        self.assertIn(live_key, session.progress[MANAGEMENT_CLUSTER_KEY].cancelled_init)
+        self.assertTrue(session.progress[MANAGEMENT_CLUSTER_KEY].all_done())
+
+    def test_create_delete_same_timestamp_cancel_and_multi_incarnation_batch_cutoff(self) -> None:
+        """PR #28 R2 #3: strict < delete-behind-create & batch_cutoff across inc=0 -> delete -> inc=1 under wall lag."""
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utord", base_port=16730)
+
+        def _make_item(name: str, off: float, seq: int, inc: int) -> ScheduledWorkflowItem:
+            return ScheduledWorkflowItem(
+                target_wall_offset_sec=off,
+                seq=seq,
+                raw_offset_sec=off,
+                raw_offset_from_t0_sec=off,
+                event_timestamp=_ts(int(off)),
+                object_kind="Job",
+                name=name,
+                namespace="team",
+                local_queue_name="lq-main",
+                workload_state="NotAdmitted",
+                trigger_reason="not_admitted",
+                execution_duration_sec=1.0,
+                compressed_duration_sec=1.0,
+                indexed_from_execution_time=True,
+                pod_count=1,
+                manifest={
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {"name": name, "namespace": "team"},
+                    "spec": {},
+                },
+                creation_epoch=100.0 + off,
+                incarnation_index=inc,
+            )
+
+        def _make_del(name: str, off: float, seq: int, inc: int, reason: str) -> ScheduledWorkflowDeletion:
+            return ScheduledWorkflowDeletion(
+                target_wall_offset_sec=off,
+                seq=seq,
+                raw_offset_sec=off,
+                raw_offset_from_t0_sec=off,
+                event_timestamp=_ts(int(off)),
+                object_kind="Job",
+                manifest_kind="Job",
+                manifest_api_version="batch/v1",
+                namespace="team",
+                name=name,
+                applied_name=name,
+                incarnation_index=inc,
+                delete_reason=reason,
+            )
+
+        # Scenario:
+        # - j-same: create at t=0.5 AND delete at t=0.5 -> must cancel unsubmitted without applying!
+        # - j-recreate: create(inc=0, t=1.0) -> delete(inc=0, before_recreate, t=3.0) -> create(inc=1, t=3.5)
+        #   under wall lag (clock starts at 5.0 right after t0): must run strictly create(0) -> delete(0) -> create(1)!
+        mk_b.management.scheduled_workflows = [
+            _make_item("j-same", 0.5, 1, 0),
+            _make_item("j-recreate", 1.0, 2, 0),
+            _make_item("j-recreate", 3.5, 4, 1),
+        ]
+        mk_b.management.scheduled_workflow_deletions = [
+            _make_del("j-same", 0.5, 1, 0, "cancelled"),
+            _make_del("j-recreate", 3.0, 3, 0, "before_recreate"),
+        ]
+        mgr_c = ChamberManager(chamber_namespace="utord-mgr", apiserver_port=16730)
+        w1_c = ChamberManager(chamber_namespace="utord-worker-01", apiserver_port=16731)
+        w2_c = ChamberManager(chamber_namespace="utord-worker-02", apiserver_port=16732)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+
+        ops: list[tuple[str, str, int | None]] = []
+
+        def _fake_apply(docs: list[dict[str, Any]], **_kw: Any) -> None:
+            for d in docs:
+                ops.append(("create", str(d["metadata"]["name"]), None))
+
+        def _fake_del(_c_mgr: Any, del_ev: ScheduledWorkflowDeletion, *, wait_gone: bool = False) -> None:
+            ops.append(("delete", del_ev.applied_name, del_ev.incarnation_index))
+            self.assertTrue(wait_gone)
+
+        # Clock jumps to 5.0s immediately after t0_mono=0.0 to simulate severe wall lag spanning all events.
+        mono_calls = [0]
+
+        def _fake_mono() -> float:
+            mono_calls[0] += 1
+            return 0.0 if mono_calls[0] == 1 else 5.0 + mono_calls[0] * 0.01
+
+        with (
+            mock.patch.object(mgr_c, "apply_manifests_parallel", side_effect=_fake_apply),
+            mock.patch.object(multikueue_replay, "delete_workflow_and_children", side_effect=_fake_del),
+            mock.patch.object(
+                multikueue_replay,
+                "_poll_workloads_detailed",
+                return_value=({("team", "job-j-recreate-11111")}, {("team", "Job", "j-recreate"): "job-j-recreate-11111"}, set(), set()),
+            ),
+            mock.patch.object(multikueue_replay, "query_multikueue_status", side_effect=RuntimeError("skip")),
+            mock.patch("runner.multikueue_replay.time.monotonic", side_effect=_fake_mono),
+            mock.patch("runner.multikueue_replay.time.sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            session = _MultiKueueReplaySession(
+                fed,
+                mk_b,
+                max_run_seconds=30.0,
+                status_interval_sec=60.0,
+                wait_for_completion=True,
+                finite_initial_workload_keys={},
+                cached_snapshots={},
+                offline_workers=set(),
+            )
+            res = session.run()
+
+        self.assertEqual(res.stop_reason, "completed")
+        # j-same was cancelled unsubmitted (never applied); j-recreate ran strictly create(0) -> delete(0) -> create(1).
+        self.assertEqual(
+            ops,
+            [
+                ("create", "j-recreate", None),
+                ("delete", "j-recreate", 0),
+                ("create", "j-recreate", None),
+            ],
+        )
+
+    def test_unmocked_execute_infra_event_preserves_not_ready_and_recovery_node_capacity(self) -> None:
+        """PR #28 R2 #4: NotReady / taint-only updates never pop capacity; recovery never overwrites with KWOK defaults."""
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utcap", base_port=16740)
+        tpu_node = {
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "w01-node-00"},
+            "status": {"allocatable": {"cpu": "64", "memory": "256Gi", "google.com/tpu": "8", "pods": "110"}},
+        }
+        mk_b.workers["worker-01"].bundle.nodes = [tpu_node]
+        mgr_c = ChamberManager(chamber_namespace="utcap-mgr", apiserver_port=16740)
+        w1_c = ChamberManager(chamber_namespace="utcap-worker-01", apiserver_port=16741)
+        w2_c = ChamberManager(chamber_namespace="utcap-worker-02", apiserver_port=16742)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=10.0,
+            status_interval_sec=30.0,
+            wait_for_completion=True,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=set(),
+        )
+        self.addCleanup(session.close)
+        session._record_node_capacity_snapshot("worker-01", 100.0)
+        self.assertEqual(len(w1_c._node_capacity_timeline), 1)
+        self.assertEqual(w1_c._node_capacity_timeline[0]["capacity"]["google.com/tpu"], 8.0)
+
+        # Stub w1_c HTTPS calls so execute_scheduled_infra_event runs unmocked end-to-end!
+        def _fake_w1_api(method: str, path: str, **_kw: Any) -> tuple[int, bytes]:
+            if method == "GET" and path.startswith("/api/v1/pods"):
+                return 200, b'{"items":[]}'
+            if method == "GET" and path == "/api/v1/nodes/w01-node-00":
+                return 200, json.dumps(tpu_node).encode("utf-8")
+            return 200, b"{}"
+
+        # 1) NotReady node failure update (with KWOK defaults injected onto manifest, has_explicit_capacity=False)
+        ie_not_ready = ScheduledInfraEvent(
+            target_wall_offset_sec=1.0,
+            seq=1,
+            raw_offset_sec=1.0,
+            raw_offset_from_t0_sec=1.0,
+            event_timestamp=_ts(1),
+            event_type="Update",
+            object_kind="Node",
+            name="w01-node-00",
+            is_not_ready=True,
+            ready_status="False",
+            has_explicit_capacity=False,
+            manifest={
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "w01-node-00"},
+                "spec": {"unschedulable": True},
+                "status": {"allocatable": {"cpu": "4", "memory": "16Gi", "pods": "110"}},
+            },
+        )
+        # 2) Taint-only NoExecute update (mk29)
+        ie_taint = ScheduledInfraEvent(
+            target_wall_offset_sec=2.0,
+            seq=2,
+            raw_offset_sec=2.0,
+            raw_offset_from_t0_sec=2.0,
+            event_timestamp=_ts(2),
+            event_type="Update",
+            object_kind="Node",
+            name="w01-node-00",
+            is_not_ready=False,
+            has_no_execute_taint=True,
+            ready_status="True",
+            has_explicit_capacity=False,
+            manifest={
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "w01-node-00"},
+                "spec": {"taints": [{"key": "node.kubernetes.io/unreachable", "effect": "NoExecute"}]},
+                "status": {"allocatable": {"cpu": "4", "memory": "16Gi", "pods": "110"}},
+            },
+        )
+        # 3) Recovery update omitting explicit capacity (manifest carries KWOK 4CPU/16Gi defaults!)
+        ie_recover = ScheduledInfraEvent(
+            target_wall_offset_sec=3.0,
+            seq=3,
+            raw_offset_sec=3.0,
+            raw_offset_from_t0_sec=3.0,
+            event_timestamp=_ts(3),
+            event_type="Update",
+            object_kind="Node",
+            name="w01-node-00",
+            is_not_ready=False,
+            ready_status="True",
+            has_explicit_capacity=False,
+            manifest={
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "w01-node-00"},
+                "spec": {"unschedulable": False, "taints": []},
+                "status": {"allocatable": {"cpu": "4", "memory": "16Gi", "pods": "110"}},
+            },
+        )
+        # 4) Actual Node deletion
+        ie_del = ScheduledInfraEvent(
+            target_wall_offset_sec=4.0,
+            seq=4,
+            raw_offset_sec=4.0,
+            raw_offset_from_t0_sec=4.0,
+            event_timestamp=_ts(4),
+            event_type="Deleted",
+            object_kind="Node",
+            name="w01-node-00",
+            manifest={},
+        )
+        with (
+            mock.patch.object(w1_c, "api_request", side_effect=_fake_w1_api),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            session._execute_infra_event("worker-01", ie_not_ready, 1.0)
+            self.assertEqual(session.live_node_alloc_by_cluster["worker-01"]["w01-node-00"]["google.com/tpu"], 8.0)
+            self.assertEqual(len(w1_c._node_capacity_timeline), 1, "NotReady must not record spurious snapshot")
+
+            session._execute_infra_event("worker-01", ie_taint, 2.0)
+            self.assertEqual(session.live_node_alloc_by_cluster["worker-01"]["w01-node-00"]["google.com/tpu"], 8.0)
+            self.assertEqual(len(w1_c._node_capacity_timeline), 1, "Taint-only update must not record spurious snapshot")
+
+            session._execute_infra_event("worker-01", ie_recover, 3.0)
+            self.assertEqual(session.live_node_alloc_by_cluster["worker-01"]["w01-node-00"]["cpu"], 64.0)
+            self.assertEqual(session.live_node_alloc_by_cluster["worker-01"]["w01-node-00"]["google.com/tpu"], 8.0)
+            self.assertEqual(len(w1_c._node_capacity_timeline), 1)
+
+            session._execute_infra_event("worker-01", ie_del, 4.0)
+            self.assertNotIn("w01-node-00", session.live_node_alloc_by_cluster["worker-01"])
+            self.assertEqual(len(w1_c._node_capacity_timeline), 2)
+            self.assertEqual(w1_c._node_capacity_timeline[-1]["capacity"], {})
+
+    def test_hot_swap_restore_outage_workers_intervals_prom_fail_and_vanished_404_probe(self) -> None:
+        """PR #28 R2 #5: hot-swap ordering & strip, restore rc/finally, outage intervals, prom failure, -- stop, 404 probe."""
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="uthot", base_port=16750)
+        mgr_c = ChamberManager(chamber_namespace="uthot-mgr", apiserver_port=16750, prometheus_port=19750)
+        w1_c = ChamberManager(chamber_namespace="uthot-worker-01", apiserver_port=16751, prometheus_port=19751)
+        w2_c = ChamberManager(chamber_namespace="uthot-worker-02", apiserver_port=16752, prometheus_port=19752)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+
+        # 1. _hot_swap_reused_chambers_kueue_image restores scaled-to-0 worker apiservers BEFORE update_kueue_image,
+        #    strips args.kueue_image, and ignores whitespace-only image.
+        order: list[str] = []
+        with (
+            mock.patch.object(
+                multikueue_replay,
+                "ensure_worker_apiserver_running_if_scaled_down",
+                side_effect=lambda wm: order.append(f"restore:{wm.chamber_namespace}"),
+            ),
+            mock.patch.object(
+                mgr_c, "update_kueue_image", side_effect=lambda img, **_kw: order.append(f"swap:mgr:{img}")
+            ),
+            mock.patch.object(
+                w1_c, "update_kueue_image", side_effect=lambda img, **_kw: order.append(f"swap:w1:{img}")
+            ),
+            mock.patch.object(
+                w2_c, "update_kueue_image", side_effect=lambda img, **_kw: order.append(f"swap:w2:{img}")
+            ),
+        ):
+            _hot_swap_reused_chambers_kueue_image(SimpleNamespace(kueue_build_dir="  ", kueue_image="  "), fed)
+            self.assertEqual(order, [])
+            _hot_swap_reused_chambers_kueue_image(SimpleNamespace(kueue_build_dir="", kueue_image="  my/kueue:v1  "), fed)
+
+        restore_indices = [i for i, e in enumerate(order) if e.startswith("restore:")]
+        swap_indices = [i for i, e in enumerate(order) if e.startswith("swap:")]
+        self.assertEqual(len(restore_indices), 2)
+        self.assertEqual(len(swap_indices), 3)
+        self.assertLess(max(restore_indices), min(swap_indices))
+        self.assertIn("swap:mgr:my/kueue:v1", order)
+
+        # 2. _restore_simulated_outage_workers checks kubectl rc and warns on failure.
+        fail_proc = subprocess.CompletedProcess(["kubectl"], 1, "", "RBAC denied")
+        ok_proc = subprocess.CompletedProcess(["kubectl"], 0, "", "")
+        err_buf, out_buf = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(w1_c, "host_kubectl", return_value=fail_proc),
+            mock.patch.object(w2_c, "host_kubectl", return_value=ok_proc),
+            contextlib.redirect_stderr(err_buf),
+            contextlib.redirect_stdout(out_buf),
+        ):
+            _restore_simulated_outage_workers(fed, {"worker-01", "worker-02"})
+        self.assertIn("RBAC denied", err_buf.getvalue())
+        self.assertIn("worker-02", out_buf.getvalue())
+        self.assertNotIn("worker-01", out_buf.getvalue())
+
+        # 2b. _execute_run runs _restore_simulated_outage_workers in finally: even if _report_metrics raises!
+        parser = testrunner.build_arg_parser()
+        argv_fin = ["--no-cleanup", "--namespace-prefix", "uthot", "--base-port", "16750", str(root)]
+        args_fin = parser.parse_args(argv_fin)
+        args_fin.scenario_dir = Path(args_fin.scenario_pos)
+        plan_fin = multikueue_replay._plan_run(args_fin, parser, raw_argv=argv_fin)
+
+        @contextlib.contextmanager
+        def _fake_managed_fin(fed_obj: Any, **_kw: Any):
+            yield fed_obj
+
+        def _fake_replay_with_outage(_fed: Any, _mk_b: Any, **kw: Any) -> ReplayResult:
+            kw["offline_workers"].add("worker-01")
+            return ReplayResult(start_epoch=10.0, end_epoch=12.0, submitted_count=1, total_pods=1)
+
+        with (
+            mock.patch.object(multikueue_replay, "create_multikueue_federation", return_value=fed),
+            mock.patch.object(multikueue_replay, "managed_multikueue_chambers", side_effect=_fake_managed_fin),
+            mock.patch.object(multikueue_replay, "setup_and_activate_federation", return_value=FederationT0State()),
+            mock.patch.object(multikueue_replay, "release_t0_pod_completion_hold"),
+            mock.patch.object(multikueue_replay, "restore_pod_complete_stages"),
+            mock.patch.object(
+                multikueue_replay, "run_multikueue_scenario_replay", side_effect=_fake_replay_with_outage
+            ),
+            mock.patch.object(multikueue_replay, "_capture_end_snapshots", return_value={}),
+            mock.patch.object(multikueue_replay, "_report_metrics", side_effect=RuntimeError("metrics boom")),
+            mock.patch.object(multikueue_replay, "_restore_simulated_outage_workers") as m_restore_fin,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "metrics boom"):
+                multikueue_replay._execute_run(args_fin, plan_fin, raw_argv=argv_fin)
+        m_restore_fin.assert_called_once_with(fed, {"worker-01"})
+
+        # 3. _simulate_worker_cluster_outage records closed worker_outage_intervals on recovery.
+        intervals: dict[str, list[tuple[float, float | None]]] = {}
+        outage_epochs: dict[str, float] = {}
+        offline: set[str] = set()
+        with (
+            mock.patch.object(w1_c, "capture_cluster_saturation_snapshot", return_value=None),
+            mock.patch.object(w1_c, "host_kubectl", return_value=ok_proc),
+            mock.patch.object(w1_c, "ensure_kwok_connection"),
+            mock.patch.object(multikueue_replay, "_run_interruptible_kubectl", return_value=ok_proc),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            _simulate_worker_cluster_outage(
+                fed,
+                "worker-01",
+                down=True,
+                wall_elapsed=1.0,
+                cached_snapshots={},
+                offline_workers=offline,
+                worker_outage_epochs=outage_epochs,
+                worker_outage_intervals=intervals,
+            )
+            self.assertEqual(len(intervals["worker-01"]), 1)
+            self.assertIsNone(intervals["worker-01"][0][1])
+            _simulate_worker_cluster_outage(
+                fed,
+                "worker-01",
+                down=False,
+                wall_elapsed=5.0,
+                cached_snapshots={},
+                offline_workers=offline,
+                worker_outage_epochs=outage_epochs,
+                worker_outage_intervals=intervals,
+            )
+            self.assertEqual(len(intervals["worker-01"]), 1)
+            self.assertIsNotNone(intervals["worker-01"][0][1])
+            self.assertGreaterEqual(intervals["worker-01"][0][1], intervals["worker-01"][0][0])
+
+        # 4. Online-chamber Prometheus scrape failure preserves chamber_namespace and records prometheus_error.
+        captured_targets: list[WorkerTarget] = []
+        w1_c.wait_for_prometheus_scrape = mock.MagicMock(side_effect=RuntimeError("prom down"))  # type: ignore[method-assign]
+        w2_c.wait_for_prometheus_scrape = mock.MagicMock(return_value=200.0)  # type: ignore[method-assign]
+        mgr_c.wait_for_prometheus_scrape = mock.MagicMock(return_value=200.0)  # type: ignore[method-assign]
+
+        def _cap_collect(**kw: Any) -> MultiKueueMetricsBundle:
+            captured_targets.extend(kw["worker_targets"])
+            return MultiKueueMetricsBundle(workers={}, start_epoch=100.0, end_epoch=200.0, query_end_epoch=200.0)
+
+        with (
+            mock.patch.object(multikueue_replay, "collect_multikueue_metrics", side_effect=_cap_collect),
+            mock.patch.object(multikueue_replay, "compute_multikueue_report", return_value={}),
+            mock.patch.object(multikueue_replay, "print_multikueue_report"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            _report_metrics(
+                SimpleNamespace(metrics_json_out=""),  # type: ignore[arg-type]
+                fed,
+                mk_b,
+                ReplayResult(start_epoch=100.0, end_epoch=200.0, submitted_count=0, total_pods=0),
+                cached_snapshots={},
+            )
+        wt_by_name = {t.cluster_name: t for t in captured_targets}
+        self.assertIsNone(wt_by_name["worker-01"].prometheus_url)
+        self.assertEqual(wt_by_name["worker-01"].chamber_namespace, w1_c.chamber_namespace)
+        self.assertIn("prom down", wt_by_name["worker-01"].prometheus_error)
+        self.assertEqual(wt_by_name["worker-02"].chamber_namespace, "uthot-worker-02")
+        self.assertEqual(wt_by_name["worker-02"].prometheus_error, "")
+
+        # 5. _namespace_explicitly_set stops at "--".
+        self.assertFalse(_namespace_explicitly_set(["--", "--namespace", "foo"]))
+        self.assertTrue(_namespace_explicitly_set(["--namespace", "foo", "--", "bar"]))
+
+        # 6. Vanished-unseen parent-404 probe marks ttlSecondsAfterFinished=0 workflow finished.
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=10.0,
+            status_interval_sec=30.0,
+            wait_for_completion=True,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=set(),
+        )
+        self.addCleanup(session.close)
+        prog = session.progress[MANAGEMENT_CLUSTER_KEY]
+        owner = ("team", "Job", "fast-ttl-job", 0)
+        prog.submitted.append(owner)
+        prog.submitted_mono[owner] = 10.0
+        prog.owner_api_version[owner] = "batch/v1"
+        session.submitted_non_cancelled[MANAGEMENT_CLUSTER_KEY][("team", "fast-ttl-job")] = (
+            "team",
+            "lq-team",
+            "fast-ttl-job",
+        )
+        self.assertFalse(prog.all_done())
+        with mock.patch.object(mgr_c, "api_request", return_value=(404, b"{}")) as m_get:
+            session._probe_vanished_unseen_workflows(MANAGEMENT_CLUSTER_KEY, prog, now=15.0, is_worker=False)
+        m_get.assert_called_once()
+        self.assertEqual(m_get.call_args.args[:2], ("GET", "/apis/batch/v1/namespaces/team/jobs/fast-ttl-job"))
+        self.assertTrue(prog.all_done())
+        self.assertNotIn(("team", "fast-ttl-job"), session.submitted_non_cancelled[MANAGEMENT_CLUSTER_KEY])
+
+        # Sibling live incarnation sharing (ns, name) keeps submitted_non_cancelled intact after 404.
+        owner_old = ("team", "Job", "shared-job", 0)
+        owner_new = ("team", "Job", "shared-job", 1)
+        prog.submitted.extend([owner_old, owner_new])
+        prog.submitted_mono[owner_old] = 10.0
+        prog.submitted_mono[owner_new] = 16.0
+        prog.owner_api_version[owner_old] = "batch/v1"
+        session.submitted_non_cancelled[MANAGEMENT_CLUSTER_KEY][("team", "shared-job")] = (
+            "team",
+            "lq-team",
+            "shared-job",
+        )
+        with mock.patch.object(mgr_c, "api_request", return_value=(404, b"{}")):
+            session._probe_vanished_unseen_workflows(MANAGEMENT_CLUSTER_KEY, prog, now=17.0, is_worker=False)
+        self.assertIn(("team", "shared-job"), session.submitted_non_cancelled[MANAGEMENT_CLUSTER_KEY])
+
+    def test_scraper_slow_watcher_barrier_salt_strip_and_open_error_cleanup(self) -> None:
+        """PR #28 R2 #24: ready_file quiescence > 5s Go readyTimer, salt stripping, and ready_file cleanup on open error."""
+        # 1. Whitespace-only salt replaced with random 64-hex; surrounding whitespace stripped.
+        ws_env = shared_hash_salt_env({HASH_SALT_ENV: "   "})
+        self.assertRegex(ws_env[HASH_SALT_ENV], r"^[0-9a-f]{64}$")
+        self.assertEqual(shared_hash_salt_env({HASH_SALT_ENV: "  op-salt  "})[HASH_SALT_ENV], "op-salt")
+
+        # 2. Slow-watcher wait_for_scraper_t0_barrier: infra.json satisfied at t=0, ready_file empty until t=5.5s ->
+        #    MUST NOT return early at 1.0s..5.0s; returns immediately once ready_file is populated at t=5.5s!
+        with tempfile.TemporaryDirectory() as tmp:
+            scrape_dir = Path(tmp)
+            ready_file = scrape_dir / "slow.ready"
+            ready_file.write_text("", encoding="utf-8")
+            (scrape_dir / "infra.json").write_text(
+                '{"eventType":"New","payload":{"kind":"Node"}}\n'
+                '{"eventType":"New","payload":{"kind":"ClusterQueue"}}\n',
+                encoding="utf-8",
+            )
+            proc = mock.MagicMock()
+            proc.poll.return_value = None
+            fake_now = [0.0]
+
+            def _fake_sleep(sec: float) -> None:
+                fake_now[0] += max(sec, 0.5)
+                if fake_now[0] >= 5.5 and ready_file.stat().st_size == 0:
+                    ready_file.write_text("ready\n", encoding="utf-8")
+
+            with (
+                mock.patch("runner.scraper_proc.time.monotonic", side_effect=lambda: fake_now[0]),
+                mock.patch("runner.scraper_proc.time.sleep", side_effect=_fake_sleep),
+            ):
+                wait_for_scraper_t0_barrier(
+                    scrape_dir,
+                    proc,
+                    expected_nodes=1,
+                    expected_cqs=1,
+                    ready_file=ready_file,
+                    timeout_sec=30.0,
+                )
+            self.assertGreaterEqual(fake_now[0], 5.5, "Must wait past Go's 5s readyTimer for ready_file")
+
+            # 3. start_cluster_scraper unlinks ready_file when scraper.log open raises OSError.
+            created_ready: list[Path] = []
+            orig_mkstemp = tempfile.mkstemp
+
+            def _track_mkstemp(*a: Any, **kw: Any) -> tuple[int, str]:
+                fd, raw = orig_mkstemp(*a, **kw)
+                created_ready.append(Path(raw))
+                return fd, raw
+
+            with (
+                mock.patch("runner.scraper_proc.tempfile.mkstemp", side_effect=_track_mkstemp),
+                mock.patch.object(Path, "open", side_effect=OSError("disk full")),
+            ):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    start_cluster_scraper(
+                        Path("/bin/true"),
+                        Path("/tmp/kc"),
+                        scrape_dir / "out",
+                        interval_sec=10,
+                        hash_names=False,
+                    )
+            self.assertEqual(len(created_ready), 1)
+            self.assertFalse(created_ready[0].exists(), "ready_file must be unlinked on log open OSError")
+
+    def test_bootstrap_podset_matching_3_outer_loops_and_iwl_is_finite_empty_pods(self) -> None:
+        """PR #28 R2 #27: PodSet 0 deficit must not steal PodSet 1's exact pod; empty-pod finite Job stays finite."""
+        pod_sets = [
+            {
+                "name": "gpu-workers",
+                "count": 2,
+                "template": {"spec": {"containers": [{"name": "c", "resources": {"requests": {"cpu": "4", "nvidia.com/gpu": "1"}}}]}},
+            },
+            {
+                "name": "cpu-driver",
+                "count": 1,
+                "template": {"spec": {"containers": [{"name": "c", "resources": {"requests": {"cpu": "1"}}}]}},
+            },
+        ]
+        pods = [
+            InitialPodSpec(
+                name="p-gpu",
+                namespace="team",
+                placement="gpu-0",
+                remaining_duration_sec=10.0,
+                is_infinite=False,
+                resource_request={"cpu": "4", "nvidia.com/gpu": "1"},
+                manifest={"metadata": {"name": "p-gpu"}},
+            ),
+            InitialPodSpec(
+                name="p-cpu",
+                namespace="team",
+                placement="cpu-0",
+                remaining_duration_sec=10.0,
+                is_infinite=False,
+                resource_request={"cpu": "1"},
+                manifest={"metadata": {"name": "p-cpu"}},
+            ),
+        ]
+        matched = _match_pod_placements_for_podsets(pod_sets, placements=["gpu-0", "cpu-0"], pods=pods)
+        self.assertEqual(matched, [["gpu-0"], ["cpu-0"]])
+
+        # _iwl_is_finite with empty pods + finite Job raw_parent_manifest returns True; infinite returns False.
+        finite_iwl = InitialWorkloadPodGroup(
+            workload_name="t0pg-empty-pods",
+            namespace="team",
+            local_queue_name="lq",
+            cluster_queue_name="cq",
+            owner_kind="Job",
+            owner_name="j1",
+            priority_class_name="",
+            priority=None,
+            is_tas=False,
+            pods=[],
+            workload_manifest={},
+            workload_status={},
+            raw_parent_manifest={
+                "kind": "Job",
+                "spec": {"template": {"metadata": {"annotations": {"kueue-optimizer.gke.io/pod-execution-time-seconds": "10"}}}},
+            },
+        )
+        self.assertTrue(_iwl_is_finite(finite_iwl))
+        inf_iwl = InitialWorkloadPodGroup(
+            workload_name="t0pg-inf",
+            namespace="team",
+            local_queue_name="lq",
+            cluster_queue_name="cq",
+            owner_kind="Job",
+            owner_name="j2",
+            priority_class_name="",
+            priority=None,
+            is_tas=False,
+            pods=[],
+            workload_manifest={},
+            workload_status={},
+            raw_parent_manifest={
+                "kind": "Job",
+                "spec": {"template": {"metadata": {"annotations": {"kueue-optimizer.gke.io/infinite-duration": "true"}}}},
+            },
+        )
+        self.assertFalse(_iwl_is_finite(inf_iwl))
 
 
 if __name__ == "__main__":

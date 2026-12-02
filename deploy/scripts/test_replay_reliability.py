@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Any
 import unittest
 from unittest import mock
 import yaml
@@ -44,6 +45,7 @@ from chamber.lifecycle import ChamberManager, ClusterStatusSnapshot
 from chamber.parsers import parse_duration_seconds, parse_positive_duration_annotation
 from chamber.scenario import index_execution_times
 from runner.loader import ScheduledWorkflowDeletion, load_scenario_bundle
+from runner.multikueue_bootstrap import _flavor_fits_node
 import runner.replay as replay
 from runner.replay import ReplayResult, _execute_scheduled_infra_event, run_scenario_replay
 from runner.validation import _prepare_node_manifest
@@ -584,14 +586,33 @@ class NodeUpdateAndFailFastTests(unittest.TestCase):
                 )
                 self.assertEqual(pod_term["spec"]["next"], {})
 
-                # pod-ready and pod-complete must stay disjoint from terminal phases.
-                for other in ("pod-ready", "pod-complete"):
-                    other_exprs = stages[other]["spec"]["selector"]["matchExpressions"]
-                    for expr in other_exprs:
-                        if expr.get("key") == ".status.phase":
-                            vals = expr.get("values") or []
-                            self.assertNotIn("Failed", vals)
-                            self.assertNotIn("Succeeded", vals)
+                # pod-ready and pod-complete must match ONLY their exact non-terminal phases.
+                pod_ready_exprs = stages["pod-ready"]["spec"]["selector"]["matchExpressions"]
+                self.assertIn(
+                    {"key": ".status.phase", "operator": "In", "values": ["", "Pending"]},
+                    pod_ready_exprs,
+                )
+                pod_complete_exprs = stages["pod-complete"]["spec"]["selector"]["matchExpressions"]
+                self.assertIn(
+                    {"key": ".status.phase", "operator": "In", "values": ["Running"]},
+                    pod_complete_exprs,
+                )
+                self.assertIn(
+                    {
+                        "key": '.metadata.annotations["kueue-optimizer.gke.io/t0-completion-hold"]',
+                        "operator": "NotIn",
+                        "values": ["true"],
+                    },
+                    pod_complete_exprs,
+                )
+                self.assertIn(
+                    {
+                        "key": '.metadata.annotations["kueue-optimizer.gke.io/long-running-pod"]',
+                        "operator": "NotIn",
+                        "values": ["true"],
+                    },
+                    pod_complete_exprs,
+                )
 
                 # Stage/pod-delete: requires both deletionTimestamp Exists and .spec.nodeName Exists.
                 pod_del = stages["pod-delete"]
@@ -610,17 +631,45 @@ class NodeUpdateAndFailFastTests(unittest.TestCase):
                 self.assertEqual(node_failed["spec"]["next"], {})
 
                 # Stage/node-heartbeat-with-lease (C09): excludes node-failed="true" Nodes.
+                expected_hb_expr = {"key": node_failed_key, "operator": "NotIn", "values": ["true"]}
                 if rel.endswith(".yaml"):
                     hb = stages["node-heartbeat-with-lease"]
-                    self.assertIn(
-                        {"key": node_failed_key, "operator": "NotIn", "values": ["true"]},
-                        hb["spec"]["selector"]["matchExpressions"],
-                    )
+                    self.assertIn(expected_hb_expr, hb["spec"]["selector"]["matchExpressions"])
                 else:
+                    # Execute the embedded Python patcher in generate.sh against a sample
+                    # Stage/node-heartbeat-with-lease YAML doc and verify the exact YAML structure.
                     gen_text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-                    self.assertIn("node-heartbeat-with-lease", gen_text)
-                    self.assertIn('kueue-optimizer.gke.io/node-failed', gen_text)
-                    self.assertIn('"operator": "NotIn"', gen_text)
+                    marker = 'kustomize/stage/node/heartbeat-with-lease" | python3 -c \''
+                    start_idx = gen_text.index(marker) + len(marker)
+                    end_idx = gen_text.index("\n'", start_idx)
+                    py_snippet = gen_text[start_idx:end_idx]
+                    sample_hb = (
+                        "apiVersion: kwok.x-k8s.io/v1alpha1\n"
+                        "kind: Stage\n"
+                        "metadata:\n"
+                        "  name: node-heartbeat-with-lease\n"
+                        "spec:\n"
+                        "  selector:\n"
+                        "    matchExpressions:\n"
+                        "    - key: .status.phase\n"
+                        "      operator: In\n"
+                        "      values: [Running]\n"
+                    )
+                    import subprocess as _sub
+
+                    res = _sub.run(
+                        [sys.executable, "-c", py_snippet],
+                        input=sample_hb,
+                        text=True,
+                        capture_output=True,
+                        check=True,
+                    )
+                    patched_docs = [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
+                    self.assertEqual(len(patched_docs), 1)
+                    self.assertIn(
+                        expected_hb_expr,
+                        patched_docs[0]["spec"]["selector"]["matchExpressions"],
+                    )
 
     def test_node_patch_and_delete_fail_fast_on_non_2xx(self) -> None:
         b61 = _load_bundle("st61-tas-single-node-failure-hotswap-same-rack")
@@ -1659,6 +1708,272 @@ class C29C22C23RegressionTests(unittest.TestCase):
                 self.assertEqual(mgr.scrape_interval, "10s")
             finally:
                 mgr.close()
+
+    def test_pod_tolerates_taint_default_toleration_seconds_not_immune_and_delete_rest_path(self) -> None:
+        """PR #28 R2 #6: Kubernetes DefaultTolerationSeconds (300s) must NOT grant NoExecute eviction immunity."""
+        unreachable_taint = {"key": "node.kubernetes.io/unreachable", "effect": "NoExecute"}
+        not_ready_taint = {"key": "node.kubernetes.io/not-ready", "effect": "NoExecute"}
+
+        # 1. Pod with Kubernetes auto-injected DefaultTolerationSeconds: 300 is NOT immune -> returns False.
+        default_pod_spec = {
+            "tolerations": [
+                {
+                    "key": "node.kubernetes.io/not-ready",
+                    "operator": "Exists",
+                    "effect": "NoExecute",
+                    "tolerationSeconds": 300,
+                },
+                {
+                    "key": "node.kubernetes.io/unreachable",
+                    "operator": "Exists",
+                    "effect": "NoExecute",
+                    "tolerationSeconds": 300,
+                },
+            ]
+        }
+        self.assertFalse(replay._pod_tolerates_taint(default_pod_spec, unreachable_taint))
+        self.assertFalse(replay._pod_tolerates_taint(default_pod_spec, not_ready_taint))
+
+        # 2. Pod with explicit indefinite toleration (tolerationSeconds omitted / None) IS immune -> returns True.
+        indefinite_pod_spec = {
+            "tolerations": [
+                {
+                    "key": "node.kubernetes.io/unreachable",
+                    "operator": "Exists",
+                    "effect": "NoExecute",
+                }
+            ]
+        }
+        self.assertTrue(replay._pod_tolerates_taint(indefinite_pod_spec, unreachable_taint))
+        self.assertFalse(replay._pod_tolerates_taint(indefinite_pod_spec, not_ready_taint))
+
+        # 3. Pod with both a finite toleration AND an explicit indefinite toleration IS immune -> returns True.
+        mixed_pod_spec = {
+            "tolerations": [
+                {
+                    "key": "node.kubernetes.io/unreachable",
+                    "operator": "Exists",
+                    "effect": "NoExecute",
+                    "tolerationSeconds": 300,
+                },
+                {
+                    "key": "node.kubernetes.io/unreachable",
+                    "operator": "Exists",
+                    "effect": "NoExecute",
+                    "tolerationSeconds": None,
+                },
+            ]
+        }
+        self.assertTrue(replay._pod_tolerates_taint(mixed_pod_spec, unreachable_taint))
+
+        # 3b. ResourceFlavor matching admits tolerations with finite tolerationSeconds (NoSchedule & spot NoExecute).
+        nosched_taint = {"key": "spot", "value": "true", "effect": "NoSchedule"}
+        spot_noexec_taint = {"key": "spot", "value": "true", "effect": "NoExecute"}
+        spot_pod_spec = {
+            "tolerations": [
+                {"key": "spot", "operator": "Equal", "value": "true", "effect": "NoSchedule", "tolerationSeconds": 30},
+                {"key": "spot", "operator": "Equal", "value": "true", "effect": "NoExecute", "tolerationSeconds": 30},
+            ]
+        }
+        self.assertTrue(replay._pod_tolerates_taint(spot_pod_spec, nosched_taint))
+        self.assertFalse(replay._pod_tolerates_taint(spot_pod_spec, spot_noexec_taint))
+        self.assertTrue(
+            replay._pod_tolerates_taint(spot_pod_spec, spot_noexec_taint, require_indefinite_no_execute=False)
+        )
+        spot_flavor = {"spec": {"nodeTaints": [spot_noexec_taint]}}
+        self.assertTrue(_flavor_fits_node(None, spot_flavor, spot_pod_spec))
+
+        # 4. End-to-end _fail_pods_bound_to_node evicts DefaultTolerationSeconds pod and spares indefinite pod.
+        pods_payload = {
+            "items": [
+                {
+                    "metadata": {"name": "victim-default-tol", "namespace": "mk-workloads"},
+                    "spec": {"nodeName": "w01-node-00", **default_pod_spec},
+                    "status": {"phase": "Running"},
+                },
+                {
+                    "metadata": {"name": "immune-indefinite-tol", "namespace": "mk-workloads"},
+                    "spec": {"nodeName": "w01-node-00", **indefinite_pod_spec},
+                    "status": {"phase": "Running"},
+                },
+            ]
+        }
+        mgr = _FakeMgr(
+            responder=lambda m, p, _b: (200, json.dumps(pods_payload).encode("utf-8"))
+            if m == "GET" and p.startswith("/api/v1/pods?")
+            else None
+        )
+        failed_cnt = replay._fail_pods_bound_to_node(
+            mgr,
+            {"mk-workloads"},
+            "w01-node-00",
+            reason="TaintManagerEviction",
+            message="Simulated NoExecute taint eviction",
+            no_execute_taints=[unreachable_taint],
+        )
+        self.assertEqual(failed_cnt, 1)
+        patched_paths = [p for m, p, _b, _st in mgr.requests if m == "PATCH" and p.endswith("/status")]
+        self.assertEqual(patched_paths, ["/api/v1/namespaces/mk-workloads/pods/victim-default-tol/status"])
+
+        # 5. _delete_rest_path delegates to chamber.k8s_client.resource_rest_path (all 9 previously drifted kinds).
+        expected_paths = [
+            ("ClusterRole", "ignored", "cr-1", "/apis/rbac.authorization.k8s.io/v1/clusterroles/cr-1"),
+            ("ClusterRoleBinding", "ignored", "crb-1", "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/crb-1"),
+            (
+                "MutatingWebhookConfiguration",
+                "ignored",
+                "mwc-1",
+                "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/mwc-1",
+            ),
+            (
+                "ProvisioningRequestConfig",
+                "ignored",
+                "prc-1",
+                "/apis/kueue.x-k8s.io/v1beta2/provisioningrequestconfigs/prc-1",
+            ),
+            ("RayService", "team", "rs-1", "/apis/ray.io/v1/namespaces/team/rayservices/rs-1"),
+            ("Role", "team", "r-1", "/apis/rbac.authorization.k8s.io/v1/namespaces/team/roles/r-1"),
+            ("RoleBinding", "team", "rb-1", "/apis/rbac.authorization.k8s.io/v1/namespaces/team/rolebindings/rb-1"),
+            ("StatefulSet", "team", "ss-1", "/apis/apps/v1/namespaces/team/statefulsets/ss-1"),
+            (
+                "ValidatingWebhookConfiguration",
+                "ignored",
+                "vwc-1",
+                "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/vwc-1",
+            ),
+        ]
+        for kind, ns, name, want in expected_paths:
+            self.assertEqual(replay._delete_rest_path("", kind, ns, name), want)
+
+        # 6. _mark_finite_t0_pods_with_hold handles "metadata": None cleanly.
+        from runner.loader import InitialPodSpec
+
+        p_none_meta = InitialPodSpec(
+            name="pod-none-meta",
+            namespace="team",
+            placement="n0",
+            remaining_duration_sec=5.0,
+            is_infinite=False,
+            resource_request={},
+            manifest={"apiVersion": "v1", "kind": "Pod", "metadata": None, "spec": {}},
+        )
+        docs, held = replay._hold_finite_t0_pod_completion([p_none_meta])
+        self.assertEqual(held, [("team", "pod-none-meta")])
+        self.assertEqual(docs[0]["metadata"]["annotations"][replay.T0_COMPLETION_HOLD_ANNOTATION], "true")
+
+    def test_testrunner_default_nodes_fallback_cleanup_and_no_cleanup_hints(self) -> None:
+        """PR #28 R2 Companion §2: testrunner.py default-nodes fallback, --cleanup ordering, -- stop, and port-forward-prometheus."""
+        # 1. --cleanup skips replay duration/queueing validation.
+        with (
+            mock.patch.object(ChamberManager, "cleanup_chamber") as m_clean,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = testrunner.main(["--cleanup", "--duration", "not-a-duration", "--queueing-mode", "invalid-mode"])
+        self.assertEqual(rc, 0)
+        m_clean.assert_called_once()
+
+        # 2. argv scan for --no-cleanup / --keep stops at "--".
+        parser = testrunner.build_arg_parser()
+        args = parser.parse_args(["--cleanup-after", "--", "--no-cleanup"])
+        testrunner._validate_mode_and_cleanup_flags(
+            args, parser, ["--cleanup-after", "--", "--no-cleanup"], is_multikueue=False
+        )
+
+        # 3. 0-node has_workloads=False clears stale nodes on --skip-chamber-deploy;
+        #    0-node has_workloads=True on 0-node reused chamber restores default KWOK nodes & populates bundle.nodes;
+        #    --no-cleanup prints make port-forward-prometheus.
+        base_bundle = _load_bundle("st02-100pct-full-cluster-saturation")
+        empty_no_wl = dataclasses.replace(
+            base_bundle,
+            nodes=[],
+            scheduled_workflows=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+            scheduled_infra_events=[],
+        )
+        empty_with_wl = dataclasses.replace(
+            base_bundle,
+            nodes=[],
+            scheduled_infra_events=[],
+        )
+
+        def _run_exec(bundle_in: Any, *, live_nodes: list[dict[str, Any]]) -> tuple[list[Any], Any, str]:
+            mgr = ChamberManager("kueue-optimizer-chamber-r2-ut", apiserver_port=16491, prometheus_port=19491)
+            self.addCleanup(mgr.close)
+            synced_calls: list[tuple[list[Any], bool]] = []
+            captured_bundle: list[Any] = []
+
+            @contextlib.contextmanager
+            def _fake_mc(*_a: Any, **_kw: Any):
+                yield mgr
+
+            def _fake_replay(*, bundle: Any, **_kw: Any) -> ReplayResult:
+                captured_bundle.append(bundle)
+                return ReplayResult(start_epoch=1.0, end_epoch=2.0, submitted_count=0, total_pods=0)
+
+            args_run = parser.parse_args(
+                ["--skip-chamber-deploy", "--no-cleanup", "--no-metrics-report", "--port", "16491"]
+            )
+            plan = testrunner._SingleChamberPlan(
+                bundle=bundle_in,
+                controller_cfg=testrunner.ChamberControllerConfig(
+                    enable_fair_sharing=True,
+                    fair_sharing_strategies=(),
+                    admission_fair_sharing=None,
+                    wait_for_pods_ready=None,
+                    kueue_feature_gates={},
+                    kueue_resources_config=None,
+                    manage_jobs_without_queue_name=None,
+                    multi_kueue_config=None,
+                ),
+                mgr=mgr,
+                max_run_seconds=None,
+                status_interval_sec=3.0,
+                auto_scrape_planned_sec=None,
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(testrunner, "managed_chamber", side_effect=_fake_mc),
+                mock.patch.object(mgr, "detect_live_fair_sharing_enabled", return_value=True),
+                mock.patch.object(mgr, "ensure_kwok_connection"),
+                mock.patch.object(mgr, "wait_for_crds"),
+                mock.patch.object(mgr, "apply_kwok_stages"),
+                mock.patch.object(mgr, "ensure_kueue_webhook_namespace_exclusions"),
+                mock.patch.object(mgr, "sync_kueue_configuration_to_kwok_apiserver"),
+                mock.patch.object(mgr, "clear_workload_namespace"),
+                mock.patch.object(
+                    mgr,
+                    "sync_kwok_nodes",
+                    side_effect=lambda nodes, remove_stale=True: synced_calls.append((list(nodes), remove_stale)),
+                ),
+                mock.patch.object(mgr, "list_items", return_value=live_nodes),
+                mock.patch.object(testrunner, "apply_scenario_queues_and_wait"),
+                mock.patch.object(testrunner, "run_scenario_replay", side_effect=_fake_replay),
+                mock.patch.object(testrunner, "query_cluster_status", return_value=ClusterStatusSnapshot()),
+                contextlib.redirect_stdout(buf),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc_run = testrunner._execute_single_chamber_run(args_run, plan)
+            self.assertEqual(rc_run, 0)
+            return synced_calls, captured_bundle[0], buf.getvalue()
+
+        # Case A: 0-node has_workloads=False clears stale nodes on --skip-chamber-deploy.
+        synced_a, _b_a, out_a = _run_exec(empty_no_wl, live_nodes=[])
+        self.assertEqual(synced_a, [([], True)])
+        self.assertIn("make port-forward NAMESPACE=kueue-optimizer-chamber-01 LOCAL_APISERVER_PORT=16491", out_a)
+        self.assertNotIn("LOCAL_APISERVER_PORT=16491 LOCAL_PROMETHEUS_PORT=", out_a)
+        self.assertIn(
+            "make port-forward-prometheus NAMESPACE=kueue-optimizer-chamber-01 LOCAL_PROMETHEUS_PORT=19491",
+            out_a,
+        )
+
+        # Case B: 0-node has_workloads=True on 0-node reused chamber restores default KWOK nodes & populates bundle.nodes.
+        synced_b, b_b, _out_b = _run_exec(empty_with_wl, live_nodes=[])
+        self.assertEqual(len(synced_b), 1)
+        self.assertGreater(len(synced_b[0][0]), 0)
+        self.assertFalse(synced_b[0][1])
+        self.assertEqual(len(b_b.nodes), len(synced_b[0][0]))
 
 
 if __name__ == "__main__":

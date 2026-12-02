@@ -92,7 +92,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st42-t0-cohort-borrowing-reclaim-never --no-skip-initial-offset --namespace kueue-optimizer-chamber-st42 --port 16442`
 - **Cross-Examination Assertion**: `Sec 5.3 Evictions` flips from `4` (`st41`, reclaiming `cq-lender`'s `16` TPUs while protecting `cq-borrower`'s `16` nominal TPUs) to `0` (`st42`), and `cq-lender` wait jumps from `< 2.5s` (`st41`) to `~19s` (`st42`).
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-borrower P90/P99=200%, Cohort ~85%–98%` (`st41`) vs. `cq-borrower 200% in 0s–30s, Cohort ~78%` (`st42`)
+  - `Sec 5.1 Quota Util`: `cq-borrower P90/P99=200%, Cohort ~78%–83% (83.3% ceiling)` (`st41`) vs. `cq-borrower 200% in 0s–30s, Cohort ~78%` (`st42`)
   - `Sec 5.2 Wait Time`: `cq-lender wait < 2.5s` (`st41`) vs. `cq-lender wait ~18s–20s` (`st42`)
   - `Sec 5.3 Evictions`: `4 reclaims (4 unique)` (`st41`) vs. `0 evictions` (`st42`)
   - `Sec 5.4 Effective Sat`: `~68%–73% (72.5% theoretical: 1,184 / 1,632 TPU-s; 12 completed)` (`st41`) vs. `~74%–82% (Excluded: 0)` (`st42`)
@@ -103,7 +103,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418`
 - **Cross-Examination Assertion**: Both hit `200%` borrower nominal utilization before reclaim, emit `4` reclaims, and complete all 12 workloads.
 - **Expected Target Shift**:
-  - `Sec 5.1 Quota Util`: `cq-borrower P90/P99=200%, Cohort ~85%–98%` (`st41`) vs. `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` (`st18`)
+  - `Sec 5.1 Quota Util`: `cq-borrower P90/P99=200%, Cohort ~78%–83% (83.3% ceiling)` (`st41`) vs. `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` (`st18`)
   - `Sec 5.2 Wait Time`: `cq-lender wait < 2.5s` (`st41`) vs. `cq-lender wait < 2.0s` (`st18`)
   - `Sec 5.3 Evictions`: `4 reclaims (4 unique)` (`st41`) vs. `4 reclaims (4 unique)` (`st18`)
   - `Sec 5.4 Effective Sat`: `~68%–73% (72.5% theoretical: 1,184 / 1,632 TPU-s; 12 completed)` (`st41`) vs. `~64%–71% (70.3% theoretical: 1,440 / 2,048 TPU-s)` (`st18`)
@@ -119,7 +119,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 | Report Section | Expected Healthy Band |
 | :--- | :--- |
-| **Section `5.1` Quota Utilization** | `cq-borrower P90/P99=200%, Cohort ~85%–98%` |
+| **Section `5.1` Quota Utilization** | `cq-borrower P90/P99=200%, Cohort ~78%–83% (83.3% ceiling)` |
 | **Section `5.2` Queue Wait Time** | `cq-lender wait < 2.5s` |
 | **Section `5.3` Evictions & Reclaims** | `4 reclaims (4 unique)` |
 | **Section `5.4` Effective Saturation** | `~68%–73% (72.5% theoretical: 1,184 / 1,632 TPU-s; 12 completed)` |

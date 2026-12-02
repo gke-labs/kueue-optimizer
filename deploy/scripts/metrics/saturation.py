@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
-import math
 import os
 import subprocess
 import time
@@ -63,17 +62,27 @@ LABEL_POD_GROUP_POD_INDEX = "kueue.x-k8s.io/pod-group-pod-index"
 
 _FAILED_FINISH_TOKENS: tuple[str, ...] = (
     "fail",
+    "failed",
     "error",
     "timeout",
     "ownernotfound",
     "outofsync",
     "backofflimitexceeded",
+    "backoff limit",
     "deadlineexceeded",
+    "deadline",
+    "exceeded",
     "cancel",
     "abort",
     "podfailurepolicy",
+    "pods succeeded: 0/",
 )
-_SUCCEEDED_FINISH_REASONS: frozenset[str] = frozenset({"succeeded", "jobfinished"})
+_SUCCEEDED_FINISH_REASONS: frozenset[str] = frozenset({"succeeded"})
+_SUCCEEDED_FINISH_MSG_TOKENS: tuple[str, ...] = (
+    "successfully",
+    "succeeded",
+    "completed",
+)
 _POD_OWNER_REF_KINDS: frozenset[str] = frozenset(
     {"Job", "JobSet", "StatefulSet", "RayCluster", "RayJob", "LeaderWorkerSet"}
 )
@@ -205,6 +214,14 @@ def _pod_matches_podset(pod: dict, ps_name: str) -> bool:
             return True
         if ps_name == "worker" and idx_str and idx_str != "0":
             return True
+    kf_replica = str(
+        p_labels.get("training.kubeflow.org/replica-type")
+        or p_labels.get("kubeflow.org/replica-type")
+        or p_anns.get("training.kubeflow.org/replica-type")
+        or ""
+    ).strip()
+    if kf_replica and kf_replica.lower() == ps_name.lower():
+        return True
     return False
 
 
@@ -235,7 +252,7 @@ def _distinct_podset_pods(
     allowed_phases: tuple[str, ...],
 ) -> list[dict]:
     """Return distinct pods in `allowed_phases` for one PodSet, deduplicating Indexed/PodGroup retries."""
-    by_key: dict[tuple[str, ...], tuple[tuple[int, int, float, float, str], dict]] = {}
+    by_key: dict[tuple[str, ...], tuple[tuple[int, int, float, float, str] | None, dict]] = {}
     for pod in assoc_pods:
         if not isinstance(pod, dict):
             continue
@@ -277,10 +294,18 @@ def _distinct_podset_pods(
             )
         else:
             key = ("pod", str(p_meta.get("uid") or p_meta.get("name") or id(pod)))
-        cand_rank = _pod_dedup_preference_key(pod)
         prev = by_key.get(key)
-        if prev is None or cand_rank > prev[0]:
-            by_key[key] = (cand_rank, pod)
+        if prev is None:
+            by_key[key] = (None, pod)
+        else:
+            prev_rank, prev_pod = prev
+            if prev_rank is None:
+                prev_rank = _pod_dedup_preference_key(prev_pod)
+            cand_rank = _pod_dedup_preference_key(pod)
+            if cand_rank > prev_rank:
+                by_key[key] = (cand_rank, pod)
+            elif prev[0] is None:
+                by_key[key] = (prev_rank, prev_pod)
     return [entry[1] for entry in by_key.values()]
 
 
@@ -296,35 +321,6 @@ def _pod_terminated_finish_epoch(pod: dict) -> float | None:
     if term_fin_epochs:
         return max(term_fin_epochs)
     return parse_rfc3339_epoch(p_meta.get("deletionTimestamp"))
-
-
-def _wave_adjusted_cfg_dur(
-    ps: PodSetSlice,
-    assoc_pods: list[dict],
-    *,
-    is_single_podset: bool,
-    allowed_phases: tuple[str, ...],
-) -> float | None:
-    """Scale per-pod `cfg_dur_sec` when a PodSet ran multiple sequential completion waves (e.g. partial admission Jobs)."""
-    if (
-        ps.cfg_dur_sec is None
-        or ps.cfg_dur_sec <= 0.0
-        or ps.pod_count <= 0
-        or not assoc_pods
-        or len(assoc_pods) <= ps.pod_count
-    ):
-        return ps.cfg_dur_sec
-    distinct_cnt = len(
-        _distinct_podset_pods(
-            assoc_pods,
-            ps.name,
-            is_single_podset=is_single_podset,
-            allowed_phases=allowed_phases,
-        )
-    )
-    if distinct_cnt > ps.pod_count:
-        return float(ps.cfg_dur_sec) * (float(distinct_cnt) / float(ps.pod_count))
-    return ps.cfg_dur_sec
 
 
 def _pod_spec_has_missing_resource_key(pod_spec: dict | None, existing_totals: dict[str, float]) -> bool:
@@ -811,9 +807,10 @@ def _integrate_cluster_capacity(
 
 def _partition_and_index_pods(
     pods: list[dict],
-) -> tuple[dict[tuple[str, str], list[dict]], list[dict]]:
-    """Single-pass pod indexer returning `(pods_by_wl_key, infra_pods)`."""
+) -> tuple[dict[tuple[str, str], list[dict]], dict[tuple[str, str], list[dict]], list[dict]]:
+    """Single-pass pod indexer returning `(pods_by_wl_key, pods_by_pod_name, infra_pods)`."""
     pods_by_wl_key: dict[tuple[str, str], list[dict]] = {}
+    pods_by_pod_name: dict[tuple[str, str], list[dict]] = {}
     infra_pods: list[dict] = []
     for pod in pods:
         if not isinstance(pod, dict):
@@ -825,11 +822,13 @@ def _partition_and_index_pods(
             continue
         if p_ns in SAT_SYSTEM_NAMESPACES:
             continue
+        p_name = p_meta.get("name")
+        if p_name:
+            pods_by_pod_name.setdefault((p_ns, str(p_name)), []).append(pod)
         p_labels = p_meta.get("labels") or {}
         p_anns = p_meta.get("annotations") or {}
         candidate_keys: set[str] = set()
         for k_name in (
-            p_meta.get("name"),
             p_anns.get("kueue.x-k8s.io/pod-group-name"),
             p_labels.get("kueue.x-k8s.io/pod-group-name"),
             p_anns.get("kueue.x-k8s.io/prebuilt-workload-name"),
@@ -843,6 +842,8 @@ def _partition_and_index_pods(
             p_labels.get("leaderworkerset.sigs.k8s.io/name"),
             p_labels.get("ray.io/cluster"),
             p_labels.get("ray.io/job"),
+            p_labels.get("training.kubeflow.org/job-name"),
+            p_labels.get("kubeflow.org/job-name"),
         ):
             if k_name:
                 candidate_keys.add(str(k_name))
@@ -855,12 +856,17 @@ def _partition_and_index_pods(
                 candidate_keys.add(str(oref["name"]))
         for k_name in candidate_keys:
             pods_by_wl_key.setdefault((p_ns, k_name), []).append(pod)
-    return pods_by_wl_key, infra_pods
+    return pods_by_wl_key, pods_by_pod_name, infra_pods
 
 
 def _index_pods_by_owner(pods: list[dict]) -> dict[tuple[str, str], list[dict]]:
-    pods_by_wl_key, _ = _partition_and_index_pods(pods)
-    return pods_by_wl_key
+    pods_by_wl_key, pods_by_pod_name, _ = _partition_and_index_pods(pods)
+    combined = {k: list(v) for k, v in pods_by_wl_key.items()}
+    for k, v in pods_by_pod_name.items():
+        bucket = combined.setdefault(k, [])
+        existing_ids = {id(p) for p in bucket}
+        bucket.extend(p for p in v if id(p) not in existing_ids)
+    return combined
 
 
 def _running_effective_duration(
@@ -880,6 +886,19 @@ def _running_effective_duration(
     return elapsed, elapsed
 
 
+def _pod_container_start_epoch(p_status: dict) -> float | None:
+    cs_starts: list[float] = []
+    for cs in p_status.get("containerStatuses") or ():
+        if not isinstance(cs, dict):
+            continue
+        state = cs.get("state") or {}
+        for phase_key in ("running", "terminated"):
+            t_cs = parse_rfc3339_epoch((state.get(phase_key) or {}).get("startedAt"))
+            if t_cs is not None:
+                cs_starts.append(t_cs)
+    return min(cs_starts) if cs_starts else None
+
+
 def _resolve_pod_start_epoch(
     pod: dict,
     *,
@@ -890,6 +909,8 @@ def _resolve_pod_start_epoch(
     p_meta = pod.get("metadata") or {}
     p_status = pod.get("status") or {}
     pod_start_raw = parse_rfc3339_epoch(p_status.get("startTime"))
+    if pod_start_raw is None:
+        pod_start_raw = _pod_container_start_epoch(p_status)
     if pod_start_raw is not None:
         pod_start = pod_start_raw
     else:
@@ -926,8 +947,14 @@ def _credit_podset_per_pod(
         if p_phase == "Succeeded":
             pod_fin = _pod_terminated_finish_epoch(pod)
             t_pfin = pod_fin if pod_fin is not None else default_finish_epoch
-            # Skip out-of-window Succeeded pods before completed_effective_duration so d_full is not inflated.
-            if t_pfin <= start_f or pod_start >= end_f:
+            # Skip out-of-window and pre-eviction Succeeded pods (clamped pod_start > t_pfin or
+            # t_pfin <= t_admit on a requeued attempt) before completed_effective_duration so d_full is not inflated.
+            if (
+                t_pfin <= start_f
+                or pod_start >= end_f
+                or pod_start > t_pfin
+                or (requeue_cnt > 0 and t_pfin <= t_admit)
+            ):
                 continue
             d_eff_pod, d_full_pod = completed_effective_duration(
                 pod_start, t_pfin, start_f, end_f, ps.cfg_dur_sec
@@ -972,6 +999,32 @@ def _is_resubmitted_t0_preemption(wl: dict, meta: dict) -> bool:
     )
 
 
+def _all_podsets_recovered(
+    slices: list[PodSetSlice],
+    pods: list[dict],
+    pods_by_ps: dict[str, list[dict]] | None,
+) -> bool:
+    """Return True iff every non-empty PodSet has at least `ps.pod_count` distinct Succeeded pods."""
+    is_single_ps = len(slices) == 1
+    has_podset_matches = is_single_ps or bool(pods_by_ps and any(pods_by_ps.values()))
+    if not has_podset_matches:
+        total_req = sum(s.pod_count for s in slices)
+        total_succ = sum(
+            1 for p in pods if str((p.get("status") or {}).get("phase") or "") == "Succeeded"
+        )
+        return total_req > 0 and total_succ >= total_req
+    for ps in slices:
+        if ps.pod_count <= 0:
+            continue
+        ps_pods = pods if is_single_ps else (pods_by_ps.get(ps.name, []) if pods_by_ps is not None else [])
+        distinct_succ = _distinct_podset_pods(
+            ps_pods, ps.name, is_single_podset=True, allowed_phases=("Succeeded",)
+        )
+        if len(distinct_succ) < ps.pod_count:
+            return False
+    return any(ps.pod_count > 0 for ps in slices)
+
+
 def classify_workload_for_saturation(
     wl: dict,
     assoc_pods: list[dict] | None,
@@ -1007,9 +1060,35 @@ def classify_workload_for_saturation(
     is_failed_finish = any(tok in fin_reason or tok in fin_msg for tok in _FAILED_FINISH_TOKENS)
     has_failed_pods = "Failed" in pod_phases
     has_pending_pods = "Pending" in pod_phases
-    # Finished with an explicit success reason: any failed Pod was replaced (node failure, TAS hot-swap)
-    # and the replacement completed, so the Workload itself was never interrupted.
-    is_succeeded_finish = is_finished_true and fin_reason in _SUCCEEDED_FINISH_REASONS
+    succeeded_pods = sum(1 for ph in pod_phases if ph == "Succeeded")
+    all_pods_succeeded = bool(pod_phases) and succeeded_pods == len(pod_phases)
+    is_single_ps = len(slices) == 1
+    pods_by_ps: dict[str, list[dict]] | None = None
+
+    # Kueue emits `reason="JobFinished"` for both succeeded and failed Jobs; treat it as positive success
+    # only when the message explicitly indicates success (without failure tokens) or live pods show recovery.
+    is_succeeded_finish = is_finished_true and not is_failed_finish and (
+        fin_reason in _SUCCEEDED_FINISH_REASONS
+        or (
+            fin_reason == "jobfinished"
+            and (
+                any(tok in fin_msg for tok in _SUCCEEDED_FINISH_MSG_TOKENS)
+                or all_pods_succeeded
+            )
+        )
+    )
+    if (
+        not is_succeeded_finish
+        and is_finished_true
+        and not is_failed_finish
+        and fin_reason == "jobfinished"
+        and has_failed_pods
+        and succeeded_pods >= 1
+    ):
+        if pods and not is_single_ps:
+            pods_by_ps = _partition_pods_by_podset(pods, slices)
+        if _all_podsets_recovered(slices, pods, pods_by_ps):
+            is_succeeded_finish = True
 
     is_evicted_true = bool(c_evicted and str(c_evicted.get("status")) == "True")
     is_preempted_true = bool(c_preempted and str(c_preempted.get("status")) == "True")
@@ -1044,7 +1123,6 @@ def classify_workload_for_saturation(
         t_admit = t_evicted
 
     c_finished_ts = parse_rfc3339_epoch((c_finished or {}).get("lastTransitionTime"))
-    all_pods_succeeded = bool(pod_phases) and all(ph == "Succeeded" for ph in pod_phases)
     if c_finished_ts is not None:
         t_finish = c_finished_ts
     elif all_pods_succeeded:
@@ -1064,6 +1142,7 @@ def classify_workload_for_saturation(
         and not is_preempted_true
         and not is_failed_finish
         and (is_succeeded_finish or not has_failed_pods)
+        and (not pods or succeeded_pods >= 1)
         and t_finish <= eval_end_with_tol
     ) or (
         all_pods_succeeded
@@ -1076,20 +1155,26 @@ def classify_workload_for_saturation(
             return WorkloadSaturationClassification(outcome="out_of_window", pod_count=wl_pod_count)
         eff_res_sec: dict[str, float] = {}
         full_res_sec: dict[str, float] = {}
-        is_single_ps = len(slices) == 1
-        pods_by_ps = _partition_pods_by_podset(pods, slices) if (pods and not is_single_ps) else None
+        if pods and not is_single_ps and pods_by_ps is None:
+            pods_by_ps = _partition_pods_by_podset(pods, slices)
+        has_podset_matches = is_single_ps or bool(pods_by_ps and any(pods_by_ps.values()))
+        unmatched_succ_scale = (
+            min(1.0, float(succeeded_pods) / float(wl_pod_count))
+            if (pods and not has_podset_matches and has_failed_pods and wl_pod_count > 0)
+            else 1.0
+        )
         for ps in slices:
             if not ps.resources:
                 continue
             ps_pods = pods if is_single_ps else (pods_by_ps.get(ps.name, []) if pods_by_ps is not None else [])
-            distinct_succ_pods = (
-                _distinct_podset_pods(
+            need_per_pod = False
+            distinct_succ_pods: list[dict] = []
+            if ps.pod_count > 0 and pods and has_podset_matches and (has_failed_pods or len(ps_pods) > ps.pod_count):
+                distinct_succ_pods = _distinct_podset_pods(
                     ps_pods, ps.name, is_single_podset=True, allowed_phases=("Succeeded",)
                 )
-                if ps.pod_count > 0 and pods
-                else []
-            )
-            if ps.pod_count > 0 and pods and (has_failed_pods or len(distinct_succ_pods) > ps.pod_count):
+                need_per_pod = has_failed_pods or len(distinct_succ_pods) > ps.pod_count
+            if need_per_pod:
                 _credit_podset_per_pod(
                     ps,
                     distinct_succ_pods,
@@ -1112,15 +1197,18 @@ def classify_workload_for_saturation(
                 ):
                     wall_dur = max(0.0, t_finish - t_admit)
                     if wall_dur >= ps_cfg_dur * 1.5:
-                        max_waves = math.ceil(ps.requested_pod_count / ps.pod_count)
-                        est_waves = min(max_waves, max(1, int(round(wall_dur / ps_cfg_dur))))
-                        ps_cfg_dur = ps_cfg_dur * float(est_waves)
+                        max_wave_factor = float(ps.requested_pod_count) / float(ps.pod_count)
+                        est_wave_factor = min(
+                            max_wave_factor,
+                            float(max(1, int(round(wall_dur / ps_cfg_dur)))),
+                        )
+                        ps_cfg_dur = ps_cfg_dur * est_wave_factor
                 d_eff, d_full = completed_effective_duration(
                     t_admit, t_finish, start_f, end_f, ps_cfg_dur
                 )
                 for rk, r_amt in ps.resources.items():
-                    eff_res_sec[rk] = eff_res_sec.get(rk, 0.0) + r_amt * d_eff
-                    full_res_sec[rk] = full_res_sec.get(rk, 0.0) + r_amt * d_full
+                    eff_res_sec[rk] = eff_res_sec.get(rk, 0.0) + r_amt * d_eff * unmatched_succ_scale
+                    full_res_sec[rk] = full_res_sec.get(rk, 0.0) + r_amt * d_full * unmatched_succ_scale
         return WorkloadSaturationClassification(
             outcome="completed",
             pod_count=wl_pod_count,
@@ -1129,7 +1217,8 @@ def classify_workload_for_saturation(
         )
 
     # Case 2: Actively running uninterrupted at the very end of the test (t_eval = end_epoch)
-    has_active_pods = (not pod_phases) or any(ph in ("Running", "Succeeded") for ph in pod_phases)
+    active_pod_cnt = sum(1 for ph in pod_phases if ph in ("Running", "Succeeded"))
+    has_active_pods = (not pod_phases) or active_pod_cnt > 0
     # A Workload that Kueue kept admitted while a failed Pod was replaced is still running uninterrupted
     # from Kueue's perspective; its Pods are then credited one by one (see below) so the replacement
     # only counts from its own start time and the failed Pod's lost work is not counted at all.
@@ -1144,8 +1233,14 @@ def classify_workload_for_saturation(
     ):
         eff_res_sec = {}
         full_res_sec = {}
-        is_single_ps = len(slices) == 1
-        pods_by_ps = _partition_pods_by_podset(pods, slices) if (pods and not is_single_ps) else None
+        if pods and not is_single_ps and pods_by_ps is None:
+            pods_by_ps = _partition_pods_by_podset(pods, slices)
+        has_podset_matches = is_single_ps or bool(pods_by_ps and any(pods_by_ps.values()))
+        unmatched_active_scale = (
+            min(1.0, float(active_pod_cnt) / float(wl_pod_count))
+            if (pods and not has_podset_matches and wl_pod_count > 0)
+            else 1.0
+        )
         for ps in slices:
             if not ps.resources:
                 continue
@@ -1154,12 +1249,25 @@ def classify_workload_for_saturation(
                 _distinct_podset_pods(
                     ps_pods, ps.name, is_single_podset=True, allowed_phases=("Running", "Succeeded")
                 )
-                if ps.pod_count > 0 and pods
+                if ps.pod_count > 0 and pods and has_podset_matches
                 else []
             )
-            if ps.pod_count > 0 and pods and (
-                has_failed_pods or has_pending_pods or len(distinct_active_pods) >= ps.pod_count
+            # If a requeued workload only has a partial set of pre-eviction stale pods (no current-attempt
+            # pods and no failed/pending pods), fall back to workload-level post-eviction runtime.
+            only_stale_pre_requeue_pods = False
+            if (
+                requeue_cnt > 0
+                and not has_failed_pods
+                and not has_pending_pods
+                and 0 < len(distinct_active_pods) < ps.pod_count
             ):
+                raw_starts = [
+                    parse_rfc3339_epoch((p.get("status") or {}).get("startTime"))
+                    or _pod_container_start_epoch(p.get("status") or {})
+                    for p in distinct_active_pods
+                ]
+                only_stale_pre_requeue_pods = all(rs is not None and rs < t_admit for rs in raw_starts)
+            if ps.pod_count > 0 and pods and has_podset_matches and not only_stale_pre_requeue_pods:
                 _credit_podset_per_pod(
                     ps,
                     distinct_active_pods,
@@ -1174,8 +1282,8 @@ def classify_workload_for_saturation(
             else:
                 d_eff, d_full = _running_effective_duration(t_admit, start_f, end_f, ps.cfg_dur_sec)
                 for rk, r_amt in ps.resources.items():
-                    eff_res_sec[rk] = eff_res_sec.get(rk, 0.0) + r_amt * d_eff
-                    full_res_sec[rk] = full_res_sec.get(rk, 0.0) + r_amt * d_full
+                    eff_res_sec[rk] = eff_res_sec.get(rk, 0.0) + r_amt * d_eff * unmatched_active_scale
+                    full_res_sec[rk] = full_res_sec.get(rk, 0.0) + r_amt * d_full * unmatched_active_scale
         return WorkloadSaturationClassification(
             outcome="active_at_end",
             pod_count=wl_pod_count,
@@ -1210,6 +1318,8 @@ def _accumulate_kueue_workloads(
     pods_by_wl_key: dict[tuple[str, str], list[dict]],
     start_epoch: float,
     end_epoch: float,
+    *,
+    pods_by_pod_name: dict[tuple[str, str], list[dict]] | None = None,
 ) -> None:
     # Identify top-level JobSet owners so any duplicate child Job Workloads for the same JobSet are skipped
     jobset_wl_owners: set[tuple[str, str]] = set()
@@ -1231,7 +1341,6 @@ def _accumulate_kueue_workloads(
             continue
         wl_name = str(meta.get("name") or "")
         orefs = [oref for oref in (meta.get("ownerReferences") or []) if isinstance(oref, dict)]
-        owner_names = [str(oref.get("name") or "") for oref in orefs if oref.get("name")]
 
         # If a parent JobSet Workload already exists in this namespace, skip duplicate child Job Workloads
         if jobset_wl_owners and not any(str(o.get("kind") or "") == "JobSet" for o in orefs):
@@ -1248,10 +1357,20 @@ def _accumulate_kueue_workloads(
                 continue
 
         raw_assoc_pods: list[dict] = list(pods_by_wl_key.get((wl_ns, wl_name), []))
-        if not raw_assoc_pods:
-            for oname in owner_names:
-                if (wl_ns, oname) in pods_by_wl_key:
+        for oref in orefs:
+            oname = str(oref.get("name") or "")
+            if not oname:
+                continue
+            okind = str(oref.get("kind") or "")
+            if okind == "Pod":
+                if pods_by_pod_name is not None:
+                    raw_assoc_pods.extend(pods_by_pod_name.get((wl_ns, oname), []))
+                elif (wl_ns, oname) in pods_by_wl_key:
                     raw_assoc_pods.extend(pods_by_wl_key[(wl_ns, oname)])
+            elif (wl_ns, oname) in pods_by_wl_key:
+                raw_assoc_pods.extend(pods_by_wl_key[(wl_ns, oname)])
+        if not orefs and not raw_assoc_pods and pods_by_pod_name is not None:
+            raw_assoc_pods.extend(pods_by_pod_name.get((wl_ns, wl_name), []))
         seen_pod_ids: set[str] = set()
         assoc_pods: list[dict] = []
         for p in raw_assoc_pods:
@@ -1462,9 +1581,16 @@ def compute_saturation_components(
     if not cap_res_sec:
         return None
 
-    pods_by_wl_key, infra_pods = _partition_and_index_pods(pods)
+    pods_by_wl_key, pods_by_pod_name, infra_pods = _partition_and_index_pods(pods)
     acc = _SaturationAccumulator()
-    _accumulate_kueue_workloads(acc, workloads, pods_by_wl_key, start_epoch, end_epoch)
+    _accumulate_kueue_workloads(
+        acc,
+        workloads,
+        pods_by_wl_key,
+        start_epoch,
+        end_epoch,
+        pods_by_pod_name=pods_by_pod_name,
+    )
     _accumulate_infra_pods(acc, infra_pods, start_epoch, end_epoch)
     return cap_res_sec, avg_cap, acc
 

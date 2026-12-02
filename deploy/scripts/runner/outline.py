@@ -269,7 +269,7 @@ def _print_timeline_and_index(
     arrival_window_raw = max(0.0, last_raw_off - first_raw_off)
     arrival_window_wall = max(0.0, last_wall_off - first_wall_off)
 
-    raw_exec_span = planned_active_raw_span_sec(bundle)
+    raw_exec_span = planned_active_raw_span_sec(bundle, speedup=speedup)
     comp_exec_span = raw_exec_span / speedup
 
     print("")

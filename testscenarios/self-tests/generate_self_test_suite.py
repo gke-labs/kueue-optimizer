@@ -1724,7 +1724,7 @@ def build_all_95_scenarios() -> list[ScenarioSpec]:
                 "`cq-alpha` using `> 16` TPUs (`> 100%` of its nominal quota) without a Cohort.",
                 "`cq-beta` showing non-zero resource usage.",
             ],
-            sec51_target="ClusterQueue: cq-alpha ~100%, cq-beta 0%, All ~50%",
+            sec51_target="ClusterQueue: cq-alpha ~94%–100%, cq-beta 0%, All ~50%",
             sec52_target="P50 <=1s, AVG ~0.5*T_wave (~10s @1x)",
             sec53_target="0 evictions",
             sec54_target="~47%–50% (50.0% theoretical)",
@@ -1947,7 +1947,7 @@ def build_all_95_scenarios() -> list[ScenarioSpec]:
             expected_behavior="Wave 1 admits **6 jobs** (`24` TPUs = `16` nominal + `8` borrowed = `150%` of nominal quota) because `cq-capped`'s `borrowingLimit: 8` binds strictly below `cq-donor`'s `lendingLimit: 12`, leaving 2 physical nodes (`8` TPUs) idle and keeping 2 jobs queued for `22s`. Wave 2 runs those last 2 jobs (`8` TPUs) from `22s` to `44s`.",
             expected_metrics=[
                 "`Section 5.1 (cq-capped)`: Peak utilization hits **exact `150.0%`** (`24 / 16` TPUs) during Wave 1 and never exceeds `150%`.",
-                "`Section 5.4 (Effective Saturation)`: `8 × 4 × 22 = 704 TPU-s` over `44s × 32 = 1,408 TPU-s` → **`EFFECTIVE SAT ≈ 47%–52%`** (Wave 1 = `75%`, Wave 2 = `25%`, average = `50%`).",
+                "`Section 5.4 (Effective Saturation)`: `8 × 4 × 22 = 704 TPU-s` over `44s × 32 = 1,408 TPU-s` → **`EFFECTIVE SAT ≈ 47%–50%`** (Wave 1 = `75%`, Wave 2 = `25%`, average = `50%`).",
             ],
             must_not_happen=[
                 "`cq-capped` utilization exceeding `150%` (`> 24` TPUs) in `Section 5.1` (would mean `borrowingLimit: 8` was ignored in favor of `lendingLimit: 12`).",
@@ -1997,14 +1997,14 @@ def build_all_95_scenarios() -> list[ScenarioSpec]:
             setup_summary="8-node (`32`-TPU) cluster with global Fair Sharing disabled (`kind: Configuration` omitting `fairSharing` + `--no-fair-sharing`). All `32` TPUs live on `Cohort: cohort-nofs`; both `cq-hog` and `cq-victim` have `nominalQuota: 0` and `reclaimWithinCohort: Never`. `cq-hog` submits 8 jobs (`32` TPUs, `28s`) at `t=0s`; `cq-victim` submits 4 jobs (`16` TPUs, `18s`) at `t=4s`.",
             expected_behavior="`testrunner.py` deploys `kueue-controller-manager` with Fair Sharing disabled. `cq-hog` grabs 100% of the shared `32`-TPU cohort pool at `t=0s`. When `cq-victim` arrives at `t=4s`, both disabled Fair Sharing and `reclaimWithinCohort: Never` prevent cohort preemption, so `cq-victim` waits (`0` TPUs) for `24s` until `cq-hog` finishes at `t=28s`.",
             expected_metrics=[
-                "`Section 5.1 (Cohort: cohort-nofs)`: `AVG ≈ 80%–95%` (`32/32` from `0s–28s`, `16/32` from `28s–46s`).",
+                "`Section 5.1 (Cohort: cohort-nofs)`: `AVG ≈ 75%–80%` (`80.4%` ceiling: `32/32` from `0s–28s`, `16/32` from `28s–46s`).",
                 "`Section 5.2`: `cq-victim` jobs wait **`~24s`** while `cq-hog` jobs wait `~0s`.",
                 "`Section 5.3`: **`0`** evictions.",
             ],
             must_not_happen=[
                 "`cq-victim` preempting `cq-hog` when global Fair Sharing is disabled and both CQs have `0` nominal quota and `reclaimWithinCohort: Never`.",
             ],
-            sec51_target="Cohort ~80%–92%",
+            sec51_target="Cohort ~75%–80% (80.4% ceiling)",
             sec52_target="cq-victim waits ~24s",
             sec53_target="0 evictions",
             sec54_target="~75%–81% (80.4% theoretical: 1,184 / 1,472 TPU-s)",
@@ -3188,7 +3188,7 @@ def build_all_95_scenarios() -> list[ScenarioSpec]:
                 "More than 4 `init-bor-*` `t0` `PodGroup`s evicted (`cq-borrower`'s 4 nominal slots are untouchable).",
                 "`arr-lend-*` waiting `23s` until `t=34s` when `reclaimWithinCohort: Any`.",
             ],
-            sec51_target="cq-borrower P90/P99=200%, Cohort ~85%–98%",
+            sec51_target="cq-borrower P90/P99=200%, Cohort ~78%–83% (83.3% ceiling)",
             sec52_target="cq-lender wait < 2.5s",
             sec53_target="4 reclaims (4 unique)",
             sec54_target="~68%–73% (72.5% theoretical: 1,184 / 1,632 TPU-s; 12 completed)",
@@ -3833,7 +3833,7 @@ SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st16",
             "relationship": "Single Quota-Capped CQ vs. Two Isolated CQs Equivalence Pair",
             "knob_changed": "Single `16`-TPU CQ (`st01`) vs. two isolated `16`-TPU CQs (`cq-alpha`, `cq-beta`, no cohort) where only `cq-alpha` receives load (`st16`).",
-            "cross_check": "Both runs execute the exact same 2 waves of 4 jobs (`40s` total) and MUST yield virtually identical `Sec 5.4 EFFECTIVE SAT ≈ 50.0%` and `Sec 5.2 AVG ≈ 10s`.",
+            "cross_check": "Both runs execute the exact same 2 waves of 4 jobs (`40s` total) and MUST yield virtually identical `Sec 5.4 EFFECTIVE SAT ≈ 47%–50%` (`50.0%` theoretical) and `Sec 5.2 AVG ≈ 10s`.",
         },
     ],
     "st02": [
@@ -4283,7 +4283,7 @@ SCENARIO_PAIRINGS: dict[str, list[dict[str, str]]] = {
             "peer_id": "st20",
             "relationship": "`t0`-Loaded `lendingLimit: 8` (`st43`, `borrowingLimit: 12`) vs. Fresh `borrowingLimit: 8` (`st20`, `lendingLimit: 12`) Pair",
             "knob_changed": "`st43` binds on `lendingLimit: 8` (`< borrowingLimit: 12`) with 4 `t0` `PodGroup`s pre-filling `cq-capped`'s `16` nominal TPUs before 4 arrivals submit at `t=0s`, whereas `st20` binds on `borrowingLimit: 8` (`< lendingLimit: 12`) with all 8 jobs submitted as `NotAdmitted` at `t=0s`.",
-            "cross_check": "Both enforce the exact `24`-TPU (`150.0%`) ceiling in `Sec 5.1` and yield `Sec 5.4 EFFECTIVE SAT ≈ 50.0%` (`2` arrivals admitted immediately + `2` queued `~22s` in `st43`), verifying independent enforcement of both `lendingLimit` and `borrowingLimit`.",
+            "cross_check": "Both enforce the exact `24`-TPU (`150.0%`) ceiling in `Sec 5.1` and yield `Sec 5.4 EFFECTIVE SAT ≈ 47%–50%` (`50.0%` theoretical; `2` arrivals admitted immediately + `2` queued `~22s` in `st43`), verifying independent enforcement of both `lendingLimit` and `borrowingLimit`.",
         },
     ],
     "st44": [
@@ -4911,6 +4911,14 @@ def build_expected_suite_files() -> dict[Path, str]:
     assert set(SCENARIO_PAIRINGS.keys()) == set(by_id.keys()), (
         f"SCENARIO_PAIRINGS keys mismatch: {set(SCENARIO_PAIRINGS.keys()) ^ set(by_id.keys())}"
     )
+    assert set(SHORT_CHAMBER_FINDINGS.keys()) <= set(by_id.keys()), (
+        f"SHORT_CHAMBER_FINDINGS has unknown scenario IDs: {set(SHORT_CHAMBER_FINDINGS.keys()) - set(by_id.keys())}"
+    )
+    for sid, info in SHORT_CHAMBER_FINDINGS.items():
+        unknown_causes = set(info.get("causes", ())) - set(CHAMBER_LENGTH_CAUSES.keys())
+        assert not unknown_causes, f"SHORT_CHAMBER_FINDINGS[{sid!r}] has unknown causes: {unknown_causes}"
+        unknown_labels = set(info.get("causes", ())) - set(CHAMBER_LENGTH_CAUSE_LABELS.keys())
+        assert not unknown_labels, f"SHORT_CHAMBER_FINDINGS[{sid!r}] has unknown cause labels: {unknown_labels}"
 
     expected: dict[Path, str] = {}
     for sc in scenarios:
@@ -4925,7 +4933,7 @@ def build_expected_suite_files() -> dict[Path, str]:
     return expected
 
 
-def check_suite_sync(suite_dir: Path | None = None) -> list[str]:
+def check_suite_sync(suite_dir: Path | None = None, *, skip_readmes: bool = False) -> list[str]:
     """Return list of missing/drifted/extra suite files, including exact per-scenario README.md content and warning-parity checks."""
     target_suite_dir = suite_dir.resolve() if suite_dir is not None else SUITE_DIR
 
@@ -4959,21 +4967,22 @@ def check_suite_sync(suite_dir: Path | None = None) -> list[str]:
 
     expected_sc_files = {"infra.json", "workflows.json", "execution-time.json", "AGENTS.md", "README.md"}
     for sc_dir in sorted(expected_sc_dirs):
-        rm = sc_dir / "README.md"
-        disp_rm = _disp_path(rm)
-        if not rm.is_file():
-            drifted.append(f"MISSING SCENARIO README: {disp_rm}")
-        elif (sc_dir / "infra.json").is_file():
-            expected_rm = generate_readme_for_scenario(sc_dir)
-            actual_rm = rm.read_text(encoding="utf-8")
-            if actual_rm != expected_rm:
-                drifted.append(f"DRIFTED SCENARIO README: {disp_rm}")
-            warning_block = extract_chamber_length_warning(sc_dir)
-            if warning_block is not None:
-                if warning_block not in actual_rm:
-                    drifted.append(f"WARNING PARITY DRIFT: {disp_rm} missing AGENTS.md warning block")
-            elif CHAMBER_LENGTH_WARNING_BEGIN in actual_rm:
-                drifted.append(f"WARNING PARITY DRIFT: {disp_rm} has stray warning block")
+        if not skip_readmes:
+            rm = sc_dir / "README.md"
+            disp_rm = _disp_path(rm)
+            if not rm.is_file():
+                drifted.append(f"MISSING SCENARIO README: {disp_rm}")
+            elif (sc_dir / "infra.json").is_file():
+                expected_rm = generate_readme_for_scenario(sc_dir)
+                actual_rm = rm.read_text(encoding="utf-8")
+                if actual_rm != expected_rm:
+                    drifted.append(f"DRIFTED SCENARIO README: {disp_rm}")
+                warning_block = extract_chamber_length_warning(sc_dir)
+                if warning_block is not None:
+                    if warning_block not in actual_rm:
+                        drifted.append(f"WARNING PARITY DRIFT: {disp_rm} missing AGENTS.md warning block")
+                elif CHAMBER_LENGTH_WARNING_BEGIN in actual_rm:
+                    drifted.append(f"WARNING PARITY DRIFT: {disp_rm} has stray warning block")
         if sc_dir.is_dir():
             for child in sorted(sc_dir.iterdir()):
                 if child.name not in expected_sc_files:
@@ -4992,6 +5001,11 @@ def main() -> None:
         action="store_true",
         help="Verify that all generated JSONL, AGENTS.md, and README.md files match the generator with zero drift.",
     )
+    parser.add_argument(
+        "--skip-readmes",
+        action="store_true",
+        help="With --check, skip per-scenario README.md verification (e.g. when generate_scenario_readme.py --all --check runs separately).",
+    )
     args = parser.parse_args()
 
     expected = build_expected_suite_files()
@@ -4999,7 +5013,7 @@ def main() -> None:
     rel_suite = SUITE_DIR.relative_to(REPO_ROOT)
 
     if args.check:
-        drifted = check_suite_sync(SUITE_DIR)
+        drifted = check_suite_sync(SUITE_DIR, skip_readmes=args.skip_readmes)
         if drifted:
             print("Self-test suite synchronization check FAILED:", file=sys.stderr)
             for item in drifted:
@@ -5011,10 +5025,13 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
-        print(
-            f"OK: All {len(expected)} generated files + {num_scenarios} per-scenario README.md files "
-            f"(with chamber-length warning parity) in {rel_suite} are 100% in sync."
-        )
+        if args.skip_readmes:
+            print(f"OK: All {len(expected)} generated files in {rel_suite} are 100% in sync (README check skipped).")
+        else:
+            print(
+                f"OK: All {len(expected)} generated files + {num_scenarios} per-scenario README.md files "
+                f"(with chamber-length warning parity) in {rel_suite} are 100% in sync."
+            )
         return
 
     written = 0

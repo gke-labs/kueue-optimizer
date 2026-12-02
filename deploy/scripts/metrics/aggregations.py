@@ -274,7 +274,16 @@ def report_counter(
     return sorted(rows, key=lambda r: r[0])
 
 
-def _parse_histogram_bucket_map(items: list[dict]) -> dict[RawSeriesId, dict[float, float]]:
+def _parse_histogram_bucket_map(
+    items: list[dict],
+    *,
+    group_key_fn: Callable[[dict[str, str]], str] | None = None,
+    raw_group: dict[RawSeriesId, str] | None = None,
+) -> dict[RawSeriesId, dict[float, float]]:
+    """Parse `_bucket` series into `{raw series: {le: count}}`.
+
+    When `group_key_fn` and `raw_group` are given, also record each raw series' group key in `raw_group`.
+    """
     out: dict[RawSeriesId, dict[float, float]] = {}
     for item in items:
         m = item.get("metric", {})
@@ -285,6 +294,8 @@ def _parse_histogram_bucket_map(items: list[dict]) -> dict[RawSeriesId, dict[flo
             if math.isnan(cnt):
                 continue
             raw_id = raw_series_identity(m, extra_exclude={"le"})
+            if group_key_fn is not None and raw_group is not None:
+                raw_group.setdefault(raw_id, group_key_fn(m))
             out.setdefault(raw_id, {})[le_val] = cnt
         except (ValueError, KeyError, IndexError, TypeError):
             pass
@@ -303,6 +314,74 @@ def _parse_histogram_scalar_map(items: list[dict]) -> dict[RawSeriesId, tuple[di
         except (ValueError, KeyError, IndexError, TypeError):
             pass
     return out
+
+
+def _histogram_series_was_reset(
+    raw_id: RawSeriesId,
+    *,
+    end_b_map: dict[float, float] | None,
+    start_b_map: dict[float, float],
+    end_cnt_by_raw: dict[RawSeriesId, tuple[dict[str, str], float]],
+    start_cnt_by_raw: dict[RawSeriesId, tuple[dict[str, str], float]],
+    end_sum_by_raw: dict[RawSeriesId, tuple[dict[str, str], float]],
+    start_sum_by_raw: dict[RawSeriesId, tuple[dict[str, str], float]],
+) -> bool:
+    """A decrease in `_count`, `_sum`, or any bucket of this raw series proves a counter reset."""
+    if raw_id in end_cnt_by_raw and raw_id in start_cnt_by_raw:
+        if end_cnt_by_raw[raw_id][1] < start_cnt_by_raw[raw_id][1] - 1e-9:
+            return True
+    if raw_id in end_sum_by_raw and raw_id in start_sum_by_raw:
+        if end_sum_by_raw[raw_id][1] < start_sum_by_raw[raw_id][1] - 1e-9:
+            return True
+    if end_b_map and start_b_map:
+        for le_val, end_c in end_b_map.items():
+            if le_val in start_b_map and end_c < start_b_map[le_val] - 1e-9:
+                return True
+    return False
+
+
+def detect_histogram_resets(
+    end_by_name: dict[str, list[dict]],
+    start_by_name: dict[str, list[dict]],
+    metric_name: str,
+    group_key_fn: Callable[[dict[str, str]], str],
+    *,
+    reset_warnings: list[str],
+) -> None:
+    """Detect histogram counter resets between start and end snapshots without computing quantiles."""
+    end_buckets = end_by_name.get(f"{metric_name}_bucket", [])
+    if not end_buckets:
+        return
+
+    start_b_by_raw = _parse_histogram_bucket_map(start_by_name.get(f"{metric_name}_bucket", []))
+    raw_group: dict[RawSeriesId, str] = {}
+    end_b_by_raw = _parse_histogram_bucket_map(end_buckets, group_key_fn=group_key_fn, raw_group=raw_group)
+
+    end_sum_by_raw = _parse_histogram_scalar_map(end_by_name.get(f"{metric_name}_sum", []))
+    start_sum_by_raw = _parse_histogram_scalar_map(start_by_name.get(f"{metric_name}_sum", []))
+    end_cnt_by_raw = _parse_histogram_scalar_map(end_by_name.get(f"{metric_name}_count", []))
+    start_cnt_by_raw = _parse_histogram_scalar_map(start_by_name.get(f"{metric_name}_count", []))
+
+    for raw_id, (m, _val) in end_sum_by_raw.items():
+        raw_group.setdefault(raw_id, group_key_fn(m))
+    for raw_id, (m, _val) in end_cnt_by_raw.items():
+        raw_group.setdefault(raw_id, group_key_fn(m))
+
+    all_raw_ids = set(end_b_by_raw.keys()) | set(end_sum_by_raw.keys()) | set(end_cnt_by_raw.keys())
+    for raw_id in all_raw_ids:
+        if not _histogram_series_was_reset(
+            raw_id,
+            end_b_map=end_b_by_raw.get(raw_id),
+            start_b_map=start_b_by_raw.get(raw_id, {}),
+            end_cnt_by_raw=end_cnt_by_raw,
+            start_cnt_by_raw=start_cnt_by_raw,
+            end_sum_by_raw=end_sum_by_raw,
+            start_sum_by_raw=start_sum_by_raw,
+        ):
+            continue
+        desc = f"{metric_name} ({raw_group[raw_id]})"
+        if desc not in reset_warnings:
+            reset_warnings.append(desc)
 
 
 def compute_histogram_deltas_by_group(
@@ -344,21 +423,8 @@ def compute_histogram_deltas_by_group(
     start_counts = start_by_name.get(f"{metric_name}_count", [])
 
     start_b_by_raw = _parse_histogram_bucket_map(start_buckets)
-    end_b_by_raw: dict[RawSeriesId, dict[float, float]] = {}
     raw_group: dict[RawSeriesId, str] = {}
-    for item in end_buckets:
-        m = item.get("metric", {})
-        le_str = m.get("le", "")
-        try:
-            le_val = math.inf if le_str == "+Inf" else float(le_str)
-            cnt = float(item["value"][1])
-            if math.isnan(cnt):
-                continue
-            raw_id = raw_series_identity(m, extra_exclude={"le"})
-            raw_group.setdefault(raw_id, group_key_fn(m))
-            end_b_by_raw.setdefault(raw_id, {})[le_val] = cnt
-        except (ValueError, KeyError, IndexError, TypeError):
-            pass
+    end_b_by_raw = _parse_histogram_bucket_map(end_buckets, group_key_fn=group_key_fn, raw_group=raw_group)
 
     end_sum_by_raw = _parse_histogram_scalar_map(end_sums)
     start_sum_by_raw = _parse_histogram_scalar_map(start_sums)
@@ -382,19 +448,15 @@ def compute_histogram_deltas_by_group(
         end_b_map = end_b_by_raw.get(raw_id)
         start_b_map = start_b_by_raw.get(raw_id, {})
 
-        # A decrease in any bucket, _count, or _sum for this raw series proves a counter reset.
-        is_reset = False
-        if raw_id in end_cnt_by_raw and raw_id in start_cnt_by_raw:
-            if end_cnt_by_raw[raw_id][1] < start_cnt_by_raw[raw_id][1] - 1e-9:
-                is_reset = True
-        if not is_reset and raw_id in end_sum_by_raw and raw_id in start_sum_by_raw:
-            if end_sum_by_raw[raw_id][1] < start_sum_by_raw[raw_id][1] - 1e-9:
-                is_reset = True
-        if not is_reset and end_b_map and start_b_map:
-            for le_val, end_c in end_b_map.items():
-                if le_val in start_b_map and end_c < start_b_map[le_val] - 1e-9:
-                    is_reset = True
-                    break
+        is_reset = _histogram_series_was_reset(
+            raw_id,
+            end_b_map=end_b_map,
+            start_b_map=start_b_map,
+            end_cnt_by_raw=end_cnt_by_raw,
+            start_cnt_by_raw=start_cnt_by_raw,
+            end_sum_by_raw=end_sum_by_raw,
+            start_sum_by_raw=start_sum_by_raw,
+        )
 
         if is_reset and reset_warnings is not None:
             desc = f"{metric_name} ({gkey})"
@@ -835,6 +897,25 @@ def _build_cohort_quota_rows(
     )
 
 
+def _series_has_in_window_sample(series: dict, start: float, end: float | None) -> bool:
+    for pt in series.get("values") or ():
+        if len(pt) < 2:
+            continue
+        try:
+            ts = float(pt[0])
+            val = float(pt[1])
+        except (ValueError, TypeError):
+            continue
+        if (
+            ts >= start
+            and (end is None or ts <= end + 1e-9)
+            and not math.isnan(val)
+            and not math.isinf(val)
+        ):
+            return True
+    return False
+
+
 def report_aggregated_quota_utilization(
     range_by_name: dict[str, list[dict]],
     start: float,
@@ -844,34 +925,37 @@ def report_aggregated_quota_utilization(
     cq_quota_series = range_by_name.get("kueue_cluster_queue_nominal_quota", [])
     cq_usage_raw = range_by_name.get("kueue_cluster_queue_resource_usage", [])
     cq_resv_raw = range_by_name.get("kueue_cluster_queue_resource_reservation", [])
-    if not cq_usage_raw:
-        cq_usage_series = cq_resv_raw
-    elif not cq_resv_raw:
-        cq_usage_series = cq_usage_raw
-    else:
-        # Fall back per (cluster_queue, resource) instead of fleet-wide emptiness so a worker/CQ
-        # emitting only `resource_reservation` is not dropped when another emits `resource_usage`.
-        covered_cq_res = {
-            (
-                str((s.get("metric") or {}).get("cluster_queue") or "").strip(),
-                str((s.get("metric") or {}).get("resource") or "").strip(),
-            )
-            for s in cq_usage_raw
-        }
-        cq_usage_series = list(cq_usage_raw)
-        for s in cq_resv_raw:
-            m = s.get("metric") or {}
-            key = (
-                str(m.get("cluster_queue") or "").strip(),
-                str(m.get("resource") or "").strip(),
-            )
-            if key not in covered_cq_res:
-                cq_usage_series.append(s)
 
     cohort_quota_series = range_by_name.get("kueue_cohort_subtree_quota", [])
     cohort_usage_series = range_by_name.get("kueue_cohort_subtree_resource_reservations", [])
 
     def _index_all(upper_end: float | None):
+        if not cq_usage_raw:
+            cq_usage_series = cq_resv_raw
+        elif not cq_resv_raw:
+            cq_usage_series = cq_usage_raw
+        else:
+            # Fall back per (cluster_queue, flavor, resource) when usage has no finite in-window sample.
+            covered_cq_res = {
+                (
+                    str((s.get("metric") or {}).get("cluster_queue") or "").strip(),
+                    str((s.get("metric") or {}).get("flavor") or "").strip(),
+                    str((s.get("metric") or {}).get("resource") or "").strip(),
+                )
+                for s in cq_usage_raw
+                if _series_has_in_window_sample(s, start, upper_end)
+            }
+            cq_usage_series = list(cq_usage_raw)
+            for s in cq_resv_raw:
+                m = s.get("metric") or {}
+                key = (
+                    str(m.get("cluster_queue") or "").strip(),
+                    str(m.get("flavor") or "").strip(),
+                    str(m.get("resource") or "").strip(),
+                )
+                if key not in covered_cq_res:
+                    cq_usage_series.append(s)
+
         cohort_by_name: dict[str, str] = {}
         cqq, _ = _index_quota_series_by_resource(
             cq_quota_series,
@@ -892,29 +976,36 @@ def report_aggregated_quota_utilization(
         if cohort_quota_series:
             cohq, cohs_q = _index_quota_series_by_resource(cohort_quota_series, start, "cohort", end=upper_end)
             cohu, cohs_u = _index_quota_series_by_resource(cohort_usage_series, start, "cohort", end=upper_end)
-            # Supplement any (cohort, resource) present only on CQ series (e.g. mixed-version workers).
-            cq_cohq, cq_cohs_q = _index_quota_series_by_resource(
-                cq_quota_series, start, "cohort", end=upper_end, secondary_from_cq_flavor=True
+            # Only re-index CQ series for cohorts if any (cohort, resource) in CQ series is missing from cohs_q.
+            has_missing_cohort = any(
+                (c_lbl := str((s.get("metric") or {}).get("cohort") or "").strip())
+                and (r_lbl := str((s.get("metric") or {}).get("resource") or "").strip())
+                and c_lbl not in cohs_q.get(r_lbl, ())
+                for s in cq_quota_series
             )
-            cq_cohu, _cq_cohs_u = _index_quota_series_by_resource(
-                cq_usage_series, start, "cohort", end=upper_end, secondary_from_cq_flavor=True
-            )
-            for res, c_names in cq_cohs_q.items():
-                missing_c = c_names - cohs_q.get(res, set())
-                if not missing_c:
-                    continue
-                cohs_q.setdefault(res, set()).update(missing_c)
-                res_ts_q = cohq.setdefault(res, {})
-                for ts, entries in cq_cohq.get(res, {}).items():
-                    for (c_name, sub_k), val in entries.items():
-                        if c_name in missing_c:
-                            _put_max_sample(res_ts_q.setdefault(ts, {}), (c_name, sub_k), val)
-                res_ts_u = cohu.setdefault(res, {})
-                for ts, entries in cq_cohu.get(res, {}).items():
-                    for (c_name, sub_k), val in entries.items():
-                        if c_name in missing_c:
-                            cohs_u.setdefault(res, set()).add(c_name)
-                            _put_max_sample(res_ts_u.setdefault(ts, {}), (c_name, sub_k), val)
+            if has_missing_cohort:
+                cq_cohq, cq_cohs_q = _index_quota_series_by_resource(
+                    cq_quota_series, start, "cohort", end=upper_end, secondary_from_cq_flavor=True
+                )
+                cq_cohu, _cq_cohs_u = _index_quota_series_by_resource(
+                    cq_usage_series, start, "cohort", end=upper_end, secondary_from_cq_flavor=True
+                )
+                for res, c_names in cq_cohs_q.items():
+                    missing_c = c_names - cohs_q.get(res, set())
+                    if not missing_c:
+                        continue
+                    cohs_q.setdefault(res, set()).update(missing_c)
+                    res_ts_q = cohq.setdefault(res, {})
+                    for ts, entries in cq_cohq.get(res, {}).items():
+                        for (c_name, sub_k), val in entries.items():
+                            if c_name in missing_c:
+                                _put_max_sample(res_ts_q.setdefault(ts, {}), (c_name, sub_k), val)
+                    res_ts_u = cohu.setdefault(res, {})
+                    for ts, entries in cq_cohu.get(res, {}).items():
+                        for (c_name, sub_k), val in entries.items():
+                            if c_name in missing_c:
+                                cohs_u.setdefault(res, set()).add(c_name)
+                                _put_max_sample(res_ts_u.setdefault(ts, {}), (c_name, sub_k), val)
         else:
             cohq, cohs_q = _index_quota_series_by_resource(
                 cq_quota_series, start, "cohort", end=upper_end, secondary_from_cq_flavor=True

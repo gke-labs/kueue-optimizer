@@ -67,7 +67,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--manager-namespace",
         default=None,
-        help="Host namespace of the MultiKueue management chamber (default: <namespace-prefix>-mgr)",
+        help='Host namespace of the MultiKueue management chamber (default: <namespace-prefix>-mgr; pass "" to omit the management chamber)',
     )
     parser.add_argument(
         "--worker-namespaces",
@@ -167,6 +167,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.worker_namespaces is not None and not args.worker_namespaces.strip():
+        raise ValueError(
+            "--worker-namespaces cannot be empty; omit the flag to use default worker namespaces."
+        )
     explicit_worker_ns = _split_csv_arg(args.worker_namespaces, preserve_empty=True)
     explicit_cluster_names = _split_csv_arg(args.worker_cluster_names, preserve_empty=True)
     explicit_prom_urls = _split_csv_arg(args.worker_prometheus_urls, preserve_empty=True)

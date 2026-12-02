@@ -157,8 +157,8 @@ python3 deploy/scripts/multikueue_metrics_report.py \
 ```
 
 Report sections produced:
-1. **Section 1 — MultiKueue Dispatch & Per-Worker Load Balance**: per-worker dispatched (`multikueue_workloads_dispatched_total`), manager-admitted (`multikueue_workloads_admitted_total`), worker-admitted (`kueue_admitted_workloads_total`), worker-finished (`kueue_finished_workloads_total`), evictions, percentage share, and min/avg/max skew across workers.
-2. **Section 2 — Aggregated Worker ClusterQueue & Cohort Quota Utilization**: aligns timestamps across all worker Prometheus instances onto a shared step grid, reporting `Worker Fleet Total (All)`, per-queue distribution (`Worker ClusterQueues (Per-CQ, n=N)`), and per-worker rows (`Worker: <cluster>/<cq>`).
+1. **Section 1 — MultiKueue Dispatch & Per-Worker Load Balance**: per-worker dispatched (`multikueue_workloads_dispatched_total`), manager-admitted (`multikueue_workloads_admitted_total`), worker-admitted (`kueue_admitted_workloads_total`), worker-finished (`kueue_finished_workloads_total`), evictions, percentage `SHARE`, and min/avg/max skew across workers. Because `WRK ADMITTED` includes speculative `AllAtOnce` worker admissions later deleted by MultiKueue, `SHARE` and min/avg/max skew use manager-confirmed admissions (`MGR ADM`, falling back to `WRK FINISHED`, then `WRK ADMITTED`) when available.
+2. **Section 2 — Aggregated Worker & Management ClusterQueue & Cohort Quota Utilization**: aligns timestamps across all worker Prometheus instances onto a shared step grid, reporting `Worker Fleet Total (All)`, per-queue distribution (`Worker ClusterQueues (Per-CQ, n=N)`), and per-worker rows (`Worker: <cluster>/<cq>`), followed by **Section `2b` — Management Cluster ClusterQueue & Cohort Quota Utilization** (JSON key `managerQuotaRows`) whenever management quota series are recorded.
 3. **Section 3 — Aggregated Wait & Execution Latency Across Workers & Manager**: merges worker histogram delta buckets (`3a` worker admission wait `kueue_admission_wait_time_seconds`, `3b` worker execution time `kueue_execution_time_seconds`, and `3c` per-worker admission wait) alongside `3d` management MultiKueue dispatch wait (`kueue_admission_checks_wait_time_seconds`) and management total admission wait (`kueue_admission_wait_time_seconds`, JSON key `managerAdmissionWait`).
 4. **Section 4 — Aggregated Worker & Management Evictions, Reclaims & Preemptions**: sums `kueue_evicted_workloads_total`, `kueue_evicted_workloads_once_total`, and `kueue_preempted_workloads_total` across all workers (fleet total, per-worker table, and label breakdown) plus **Section `4b` — Management Cluster Evictions, Reclaims & Preemptions** (`managerEvictionsSummary` / `managerEvictionsBreakdown`).
 5. **Section 5 — Fleet & Per-Worker Effective Uninterrupted Physical Saturation**: combines each worker's physical KWOK `Node` capacities with live worker workloads/pods AND manager `Workload`s matched by `status.clusterName` (recovering workloads that MultiKueue deleted from worker clusters upon completion without double-counting live workloads).
@@ -183,8 +183,7 @@ Pass any multi-cluster scenario directory (containing `management/infra.json` pl
 ```bash
 python3 deploy/scripts/testrunner.py \
   testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures \
-  --namespace-prefix mk30 --base-port 16740 --speedup 2 \
-  --worker-lost-timeout 36s --multikueue-gc-interval 8s \
+  --namespace-prefix mk30 --base-port 16740 --speedup 2 --no-skip-initial-offset \
   --scrape-output-dir /tmp/mk30-scrape --scrape-hash-names \
   --metrics-json-out /tmp/mk30-report.json
 
@@ -226,4 +225,4 @@ For full CLI flags, controller-config precedence, `--no-cleanup` port-forwarding
 | `MultiKueueCluster` `Active=False` (`ClientConnectionFailed`) | Secret `kubeconfig` missing/malformed or points to `127.0.0.1` instead of service DNS | Confirm worker `external-kubeconfig` targets `https://kwok-kube-apiserver.<worker-ns>.svc:6443` and Secret key is `kubeconfig` in `kueue-system` |
 | Workloads admitted on manager then stuck / evicted remotely | Missing mirrored `Namespace` or `LocalQueue` name mismatch on worker | Ensure worker chamber defines identical `--workload-namespace` (`ai-lab`) and `--local-queue` (`ai-lab-lq`) |
 | JobSets remain `Pending` on all workers | Single JobSet requests exceed a worker's total CPU/RAM or single-node capacity | Keep each JobSet `<= min(worker_total_cpu, ...)` and each pod `<= node_cpu` / `node_memory_gb` |
-| Section 5 saturation shows `mgr_gc_recovered=0` and empty completed count | Missing `--manager-snapshot-json` or manager kubeconfig after MultiKueue deleted remote worker workloads | Pass both `--manager-snapshot-json` / `--manager-kubeconfig` and worker snapshots/kubeconfigs to `multikueue_metrics_report.py` |
+| Section 5 saturation shows `mgr_gc_recovered=0` and empty completed count | Missing `--manager-snapshot-json` / `--manager-kubeconfig` after MultiKueue deleted remote worker workloads, or closed port-forwards after `--setup-only` / `--no-cleanup` | Pass both `--manager-snapshot-json` / `--manager-kubeconfig` and worker snapshots/kubeconfigs to `multikueue_metrics_report.py`; when using `--*-kubeconfig`, first restart `make port-forward` for the management and every worker chamber (`NAMESPACE=<ns> LOCAL_APISERVER_PORT=<port>`) |
