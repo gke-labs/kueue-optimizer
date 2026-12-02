@@ -5162,6 +5162,9 @@ func (s *Scraper) clearLWSOwnershipLocked(oKey, lwsNS, lwsName, deletedUID strin
 	delete(s.lwsWlStates, oKey)
 	delete(s.ownerStates, oKey)
 	delete(s.ownerToWorkload, oKey)
+	delete(s.ownerMultiKueue, oKey)
+	delete(s.ownerDurationHints, oKey)
+	delete(s.ownerUIDs, oKey)
 }
 
 func (s *Scraper) handleLeaderWorkerSetWatchEventAt(eventType watch.EventType, lws *leaderworkersetv1.LeaderWorkerSet, now time.Time) {

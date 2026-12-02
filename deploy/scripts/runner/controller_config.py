@@ -41,7 +41,7 @@ from chamber.manifests import (
     resolve_multikueue_config,
     resolve_wait_for_pods_ready_config,
 )
-from chamber.parsers import env_bool
+from chamber.parsers import resolve_fair_sharing_setting
 
 # (resolve_wait_for_pods_ready_config keyword, argparse dest, scenario key, key lives under `requeuingStrategy`)
 _WFPR_FIELDS: tuple[tuple[str, str, str, bool], ...] = (
@@ -114,28 +114,6 @@ def has_cli_controller_override(args: argparse.Namespace, *, include_multikueue:
     return _normalize_override_value(os.environ.get("FAIR_SHARING")) is not None
 
 
-def _resolve_fair_sharing_setting(
-    cli_fair_sharing: bool | None,
-    *,
-    skip_chamber_deploy: bool,
-    scenario_default: bool | None = None,
-) -> bool:
-    """Resolve effective Fair Sharing boolean (CLI > non-empty FAIR_SHARING env > scenario > True)."""
-    has_env_fs = _normalize_override_value(os.environ.get("FAIR_SHARING")) is not None
-    if skip_chamber_deploy and (cli_fair_sharing is not None or has_env_fs):
-        raise ValueError(
-            "--fair-sharing / --no-fair-sharing (and FAIR_SHARING env var) cannot be combined with "
-            "--skip-chamber-deploy because Kueue's controller configuration is only applied when deploying a chamber."
-        )
-    if cli_fair_sharing is not None:
-        return bool(cli_fair_sharing)
-    if has_env_fs:
-        return env_bool("FAIR_SHARING", True)
-    if scenario_default is not None:
-        return bool(scenario_default)
-    return True
-
-
 def resolve_chamber_controller_config(
     args: argparse.Namespace,
     sc_cfg: KueueScenarioConfiguration | None,
@@ -152,7 +130,7 @@ def resolve_chamber_controller_config(
     `--multikueue-gc-interval`).
     """
     del parser  # Kept only for backward compatibility with callers passing parser=...
-    enable_fair_sharing = _resolve_fair_sharing_setting(
+    enable_fair_sharing = resolve_fair_sharing_setting(
         args.fair_sharing,
         skip_chamber_deploy=bool(args.skip_chamber_deploy and not args.cleanup_workloads),
         scenario_default=sc_cfg.fair_sharing_enabled if sc_cfg is not None else None,

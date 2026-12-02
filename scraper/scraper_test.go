@@ -10533,6 +10533,51 @@ func TestUnrecordedLatchedPreemptionDoesNotMaskLaterFinishedEvent(t *testing.T) 
 	}
 }
 
+func TestLeaderWorkerSetUIDReplacementDropsPreviousIncarnationDurationHints(t *testing.T) {
+	t0 := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	mkLWS := func(ann map[string]string) *leaderworkersetv1.LeaderWorkerSet {
+		return &leaderworkersetv1.LeaderWorkerSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "serve",
+				Namespace:         "ai-lab",
+				CreationTimestamp: metav1.NewTime(t0),
+				Labels:            map[string]string{KueueQueueLabel: "lq-main"},
+				Annotations:       ann,
+			},
+			Spec:   leaderworkersetv1.LeaderWorkerSetSpec{Replicas: ptr.To[int32](1)},
+			Status: leaderworkersetv1.LeaderWorkerSetStatus{Replicas: 1, ReadyReplicas: 1},
+		}
+	}
+
+	s := newTestScraper(t, Config{}, nil, nil, nil)
+	oKey := "LeaderWorkerSet/ai-lab/serve"
+
+	// 1. The first incarnation carries a true-execution-time hint.
+	first := mkLWS(map[string]string{"kueue-optimizer.gke.io/true-execution-time-seconds": "10"})
+	first.UID = "lws-uid-1"
+	s.handleLeaderWorkerSetWatchEventAt(watch.Added, first, t0)
+	s.mu.Lock()
+	_, hadHint := s.ownerDurationHints[oKey]
+	s.mu.Unlock()
+	if !hadHint {
+		t.Fatalf("expected ownerDurationHints[%s] recorded for the first LWS incarnation", oKey)
+	}
+
+	// 2. The same name reappears with a new UID and no hint before any Deleted event is observed.
+	second := mkLWS(nil)
+	second.UID = "lws-uid-2"
+	s.handleLeaderWorkerSetWatchEventAt(watch.Added, second, t0.Add(10*time.Second))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if h, ok := s.ownerDurationHints[oKey]; ok {
+		t.Errorf("expected the previous incarnation's duration hints dropped on LWS UID replacement, got %+v", h)
+	}
+	if got := s.ownerUIDs[oKey]; got != "lws-uid-2" {
+		t.Errorf("ownerUIDs[%s] = %q, want lws-uid-2", oKey, got)
+	}
+}
+
 func TestTrailingNonOwnerNotFoundLWSWorkloadDoesNotRepopulateDeletedLWS(t *testing.T) {
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 	s := newTestScraper(t, Config{}, nil, nil, nil)
@@ -12899,7 +12944,7 @@ func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
 		t.Errorf("expected relist of already-tracked terminal standalone Pod to emit Update, got %+v", relistWfEvs)
 	}
 
-	// 4. Residual map cleanup (clearDeploymentOwnershipLocked, child ownerToWorkload, RS relist, preFinishedWorkloads).
+	// 4. Residual map cleanup (clearDeploymentOwnershipLocked, clearLWSOwnershipLocked, child ownerToWorkload, RS relist, preFinishedWorkloads).
 	sClean := newTestScraper(t, Config{}, nil, nil, nil)
 	sClean.mu.Lock()
 	sClean.ownerMultiKueue["Deployment/ns/d1"] = workflowLinkMeta{assignedClusterName: "w1"}
@@ -12914,6 +12959,19 @@ func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
 	}
 	if _, ok := sClean.ownerUIDs["Deployment/ns/d1"]; ok {
 		t.Errorf("clearDeploymentOwnershipLocked leaked ownerUIDs")
+	}
+	sClean.ownerMultiKueue["LeaderWorkerSet/ns/l1"] = workflowLinkMeta{assignedClusterName: "w1"}
+	sClean.ownerDurationHints["LeaderWorkerSet/ns/l1"] = durationHints{trueDurationSeconds: ptr.To(10.0)}
+	sClean.ownerUIDs["LeaderWorkerSet/ns/l1"] = "lws-uid-1"
+	sClean.clearLWSOwnershipLocked("LeaderWorkerSet/ns/l1", "ns", "l1", "lws-uid-1")
+	if _, ok := sClean.ownerMultiKueue["LeaderWorkerSet/ns/l1"]; ok {
+		t.Errorf("clearLWSOwnershipLocked leaked ownerMultiKueue")
+	}
+	if _, ok := sClean.ownerDurationHints["LeaderWorkerSet/ns/l1"]; ok {
+		t.Errorf("clearLWSOwnershipLocked leaked ownerDurationHints")
+	}
+	if _, ok := sClean.ownerUIDs["LeaderWorkerSet/ns/l1"]; ok {
+		t.Errorf("clearLWSOwnershipLocked leaked ownerUIDs")
 	}
 	sClean.ownerToWorkload["Job/ns/child-j"] = "wl-js"
 	lm := workflowLinkMeta{}

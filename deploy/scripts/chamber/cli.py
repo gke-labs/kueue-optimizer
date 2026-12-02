@@ -35,7 +35,7 @@ from chamber.constants import (
     NODEPORT_MIN,
 )
 from chamber.lifecycle import ChamberManager, termination_signal_handlers
-from chamber.parsers import env_bool, env_int, env_str
+from chamber.parsers import env_bool, env_int, env_str, resolve_fair_sharing_setting
 
 
 def add_queueing_and_fair_sharing_args(
@@ -250,20 +250,18 @@ def resolve_fair_sharing_arg(
     *,
     scenario_default: bool | None = None,
 ) -> bool:
-    """Resolve effective --fair-sharing boolean (CLI > FAIR_SHARING env > scenario Configuration > True)."""
-    if skip_chamber_deploy and cli_fair_sharing is not None:
-        parser.error(
-            "--fair-sharing / --no-fair-sharing cannot be combined with --skip-chamber-deploy "
-            "because Kueue's controller configuration is only applied when deploying a chamber."
+    """Resolve effective --fair-sharing boolean (CLI > FAIR_SHARING env > scenario Configuration > True).
+
+    Argparse wrapper over `chamber.parsers.resolve_fair_sharing_setting`: reports its `ValueError` through `parser.error`.
+    """
+    try:
+        return resolve_fair_sharing_setting(
+            cli_fair_sharing,
+            skip_chamber_deploy=skip_chamber_deploy,
+            scenario_default=scenario_default,
         )
-    if cli_fair_sharing is not None:
-        return bool(cli_fair_sharing)
-    env_fs = os.environ.get("FAIR_SHARING")
-    if env_fs is not None and env_fs.strip() != "":
-        return env_bool("FAIR_SHARING", True)
-    if scenario_default is not None:
-        return bool(scenario_default)
-    return True
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 @contextmanager

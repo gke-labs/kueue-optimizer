@@ -68,6 +68,33 @@ def env_bool(name: str, default: bool = False) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "y", "on")
 
 
+def resolve_fair_sharing_setting(
+    cli_fair_sharing: bool | None,
+    *,
+    skip_chamber_deploy: bool,
+    scenario_default: bool | None = None,
+) -> bool:
+    """Resolve effective Fair Sharing boolean (CLI > non-empty FAIR_SHARING env > scenario > True).
+
+    Raises `ValueError` when `--skip-chamber-deploy` is combined with the CLI flag or a non-empty
+    `FAIR_SHARING` environment variable: Kueue's controller configuration is only applied on deploy.
+    """
+    env_fs = os.environ.get("FAIR_SHARING")
+    has_env_fs = env_fs is not None and env_fs.strip() != ""
+    if skip_chamber_deploy and (cli_fair_sharing is not None or has_env_fs):
+        raise ValueError(
+            "--fair-sharing / --no-fair-sharing (and FAIR_SHARING env var) cannot be combined with "
+            "--skip-chamber-deploy because Kueue's controller configuration is only applied when deploying a chamber."
+        )
+    if cli_fair_sharing is not None:
+        return bool(cli_fair_sharing)
+    if has_env_fs:
+        return env_bool("FAIR_SHARING", True)
+    if scenario_default is not None:
+        return bool(scenario_default)
+    return True
+
+
 _DURATION_UNIT_SECONDS: dict[str, float] = {
     "ns": 1e-9,
     "us": 1e-6,

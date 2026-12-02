@@ -704,6 +704,24 @@ class ChamberLifecycleAndManifestSafetyTests(unittest.TestCase):
         finally:
             mgr.close()
 
+    def test_fair_sharing_env_rejected_with_skip_chamber_deploy_by_demo_resolver(self) -> None:
+        from chamber.cli import resolve_fair_sharing_arg
+
+        parser = testrunner.build_arg_parser()
+        with mock.patch.dict(os.environ, {"FAIR_SHARING": "false"}):
+            # Without --skip-chamber-deploy the env var beats the scenario default.
+            self.assertFalse(resolve_fair_sharing_arg(None, False, parser, scenario_default=True))
+            # With --skip-chamber-deploy the env var is rejected exactly like the CLI flag.
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err_buf:
+                with self.assertRaises(SystemExit) as ctx:
+                    resolve_fair_sharing_arg(None, True, parser)
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("FAIR_SHARING env var", err_buf.getvalue())
+            self.assertIn("cannot be combined with --skip-chamber-deploy", err_buf.getvalue())
+        # A blank env var counts as unset.
+        with mock.patch.dict(os.environ, {"FAIR_SHARING": "  "}):
+            self.assertTrue(resolve_fair_sharing_arg(None, True, parser))
+
     def test_trace_gvk_allowlist_dns_labels_strict_timestamps_and_delete_dash_dash(self) -> None:
         demo_dir = REPO_ROOT / "testscenarios/demo"
 
