@@ -1,6 +1,6 @@
 # `kueue-optimizer` Technical Details & Manual Reference
 
-> Looking for a high-level overview, use cases, diagrams, and prompt-driven usage with Gemini CLI, Antigravity, or Claude Code? Start with [`README.md`](README.md).
+> Looking for a high-level overview, use cases, and prompt-driven usage with Gemini CLI, Antigravity, or Claude Code? Start with [`README.md`](README.md).
 
 This document is the canonical reference for `kueue-optimizer`'s chamber architecture, container images, repository directory structure, host cluster prerequisites and per-chamber resource sizing, and manual CLI / `Makefile` workflows.
 
@@ -28,9 +28,13 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 
 ```text
 .
+├── .github/                                       # GitHub Actions CI & dependency automation
+│   ├── dependabot.yml                             # Dependabot update configuration
+│   └── workflows/ci.yml                           # CI pipeline (tests, lint, vet & drift checks)
+├── .gitignore                                     # Ignore rules (local checkouts, PKI, kubeconfigs, my-experiments/*, my-scrapes/*)
 ├── AGENTS.md                                      # Repository engineering & AI agent instructions
 ├── DETAILS.md                                     # Architecture, directory structure, prerequisites & manual CLI reference
-├── README.md                                      # Plain-language overview, use cases, diagrams & prompt-driven guide
+├── README.md                                      # Plain-language overview, use cases & prompt-driven guide
 ├── TESTRUNNER.md                                  # Reference guide for testrunner.py & kueue_metrics_report.py (Sections 5.1–5.4)
 ├── Makefile                                       # Chamber deployment, scenario replay, demo, scraper & test targets
 ├── LICENSE                                        # Apache 2.0 license
@@ -107,12 +111,15 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   ├── AGENTS.md                                  # Experiment naming, patch isolation, version-pinning & critical reporting standard
 │   ├── README.md                                  # Standard experiment folder structure, template index & reproduction workflow
 │   └── _template/                                 # Starter skeleton copied into my-experiments/<YYYYMMDD>-<short-kebab-slug>/
+│       ├── DETAILED_REPORT.md                     # Complete technical & quantitative report stub
+│       ├── ENGINEER_SUMMARY.md                    # Technical guide & failed-ideas summary stub
+│       ├── EXECUTIVE_SUMMARY.md                   # Leadership plain-language summary & scorecard stub
 │       ├── README.md                              # Experiment overview & report-suite hub template
 │       ├── SETUP.md                               # Step-by-step chamber reproduction runbook template
 │       ├── kueue.patch                            # Patch header template against pinned upstream Kueue commit
 │       └── config/
 │           ├── experiment-config.yaml             # Example Kueue manifest template
-│           └── versions.env                       # Pinned commit SHAs, container images & testrunner parameters template
+│           └── versions.env                       # Pinned commit SHAs, container images/digests & testrunner parameters template
 ├── my-scrapes/                                    # Local gitignored space for scraped cluster traces (only README.md tracked)
 │   └── README.md                                  # Placeholder documenting gitignore isolation
 └── docs/
@@ -219,11 +226,11 @@ See [`scraper/README.md`](scraper/README.md) and [`scraper/SCRAPER-SCHEMA.md`](s
 
 ```bash
 make scraper-build
-./scraper/cluster-scraper --duration 30m --hash-names --output-dir ./testscenarios/captured-run
+./scraper/cluster-scraper --duration 30m --hash-names --output-dir ./my-scrapes/captured-run
 # Or anonymize ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and tenant Namespaces too,
-# saving a local confidential deanonymization dictionary:
-./scraper/cluster-scraper --duration 30m --full-anonymization --dictionary-file /tmp/anon-dict.txt --output-dir ./testscenarios/captured-run
-python3 deploy/scripts/generate_scenario_readme.py ./testscenarios/captured-run
+# saving a local confidential deanonymization dictionary outside --output-dir:
+./scraper/cluster-scraper --duration 30m --full-anonymization --dictionary-file ./my-experiments/captured-run-dict.txt --output-dir ./my-scrapes/captured-run
+python3 deploy/scripts/generate_scenario_readme.py ./my-scrapes/captured-run
 ```
 
 ### 6. Run Unit Tests, Lint & Drift Checks
@@ -248,7 +255,7 @@ make check
 
 ## Further Reading
 
-- [`README.md`](README.md) — Project overview, use cases, diagrams, and prompt-driven agent workflow.
+- [`README.md`](README.md) — Project overview, use cases, and prompt-driven agent workflow.
 - [`TESTRUNNER.md`](TESTRUNNER.md) — `testrunner.py` flags, controller-config precedence, `2s` auto-scrape rules, and Sections `5.1`–`5.4` metric formulas.
 - [`scraper/README.md`](scraper/README.md) & [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) — `cluster-scraper` flags, read-only RBAC, sanitization, anonymization, and NDJSON schemas.
 - [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) — 98-scenario deterministic single-cluster self-test suite (`st01`–`st98`).

@@ -204,6 +204,7 @@ For full CLI flags, controller-config precedence, `--no-cleanup` port-forwarding
 
 - **Host Cluster Resource Budget**: Each `kueue-optimizer` chamber requests exact **`6,885m` (`6.89 vCPU`)** and **`10,366Mi` (`10.12 GiB`)** in `deploy/base/*.yaml` (`1` manager + `3` workers = `4` chambers = `27.54 vCPU` / `40.49 GiB` requested; see [`DETAILS.md#prerequisites`](../../DETAILS.md#prerequisites)). Keep at most **`8` total concurrent active chambers** across single-cluster and MultiKueue runs within host allocatable CPU/memory.
 - **Registry Port Range**: Ensure **both** Kubernetes `NodePort` bounds hold: `30000 <= 30500 + (base_port - 16443)` and `30500 + (base_port - 16443) + workers <= 32767` so every chamber receives a unique `NodePort` for `svc/kwok-registry`.
+- **Local Workspaces (`my-scrapes/` & `my-experiments/`)**: Store local multi-cluster captures in gitignored [`my-scrapes/`](../../my-scrapes/README.md) (with per-cluster `--scrape-dictionary-file` outputs placed outside `--scrape-output-dir`, e.g. in `my-experiments/`), and stage multi-cluster experiment reports, configs, and patches under `my-experiments/<YYYYMMDD>-<short-kebab-slug>/` following [`my-experiments/AGENTS.md`](../../my-experiments/AGENTS.md).
 - **Mandatory Post-Run Hygiene**:
 
   ```bash

@@ -1,10 +1,13 @@
 # kueue-optimizer Experiment Template Patch
 # Base Repository : https://github.com/kubernetes-sigs/kueue
 # Base Commit SHA : <KUEUE_BASE_COMMIT_SHA> (<git -C kueue describe --tags --always>)
-# Apply Command   : git -C kueue apply ../my-experiments/<YYYYMMDD>-<slug>/kueue.patch
-# Verify Command  : git -C kueue apply --check ../my-experiments/<YYYYMMDD>-<slug>/kueue.patch
+# Apply Command   : git -C <kueue-worktree> apply --allow-empty "<repo-root>/my-experiments/<YYYYMMDD>-<slug>/kueue.patch"
+# Verify Command  : git -C <kueue-worktree> apply --check --allow-empty "<repo-root>/my-experiments/<YYYYMMDD>-<slug>/kueue.patch"
 #
 # Replace this file with the unified output of `git -C kueue diff HEAD` (plus any
 # untracked files via `git -C kueue diff --no-index -- /dev/null <path>`).
 # For pure configuration/policy experiments with zero Kueue Go source edits, keep
-# this metadata header documenting the exact tested upstream commit SHA.
+# this metadata header documenting the exact tested upstream commit SHA (pass
+# `--allow-empty` with Git >= 2.35, or skip `git apply` when no `diff --git ` hunks exist).
+# For multi-option experiments under `artifacts/`, place option-specific patches at
+# `artifacts/option-<N>-<slug>/kueue.patch` instead of duplicating them at the root.

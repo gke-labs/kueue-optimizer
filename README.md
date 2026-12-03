@@ -25,7 +25,7 @@ Instead of experimenting on a live GPU/TPU cluster or waiting hours for real job
 
 | Use Case | What It Covers |
 | :--- | :--- |
-| **Compare Kueue policies (side-by-side testing)** | Test different configurations in parallel isolated chambers — quota allocation, preemption settings, configurable preemptions, fair-sharing weights, `borrowingLimit` / `lendingLimit`, queueing strategies, and other queue or controller settings. |
+| **Compare Kueue policies (side-by-side testing)** | Test different configurations in parallel isolated chambers — quota allocation, preemption settings, fair-sharing weights, `borrowingLimit` / `lendingLimit`, queueing strategies, and other queue or controller settings. |
 | **Scrape and replay production traces** | Use the built-in read-only `cluster-scraper` to capture a live cluster into a 3-file trace bundle (`infra.json`, `workflows.json`, `execution-time.json`). Keep all scheduling details intact for internal analysis, or enable anonymization (`--hash-names` / `--full-anonymization`) when sharing traces externally. Replay accelerated without real accelerators — for example, a **12-hour trace in ~20 minutes** (`--speedup`). |
 | **Iteratively optimize a target metric with agents** | Let an AI agent explore what improves a specific metric on your cluster — for example, lowering the preemption rate by proposing multiple configuration options and evaluating each of them against your production scrape in isolated chambers. |
 | **Certify a new version of Kueue** | Validate an upcoming Kueue release against your own environment and traffic trace to confirm it introduces no regressions compared to your previously used version. |
@@ -36,7 +36,7 @@ Instead of experimenting on a live GPU/TPU cluster or waiting hours for real job
 
 ## Traces & Experiments (Safe Local Workspaces)
 
-Two top-level directories are ignored by Git (via [`.gitignore`](.gitignore)) so captured production data, private metrics, dictionaries, and experiment outputs do not leak accidentally:
+Two top-level directories are ignored by Git (via [`.gitignore`](.gitignore)) so captured production data, private metrics, dictionaries, and experiment outputs do not leak accidentally. Note that `.gitignore` only prevents accidental Git commits: in the prompt-driven flow, the AI coding agent reads the trace files, so plaintext workload, queue, and namespace names and labels are sent to the configured model provider. Scrape with `--full-anonymization` (keeping the local dictionary file outside `--output-dir`) whenever you do not want those identifiers sent to the model provider.
 
 - **[`my-scrapes/`](my-scrapes/README.md) — Captured cluster traces:** A trace is a portable directory of three JSON Lines files captured by the read-only Go `cluster-scraper` (or generated synthetically):
   - **`infra.json`** — Nodes, namespaces, topologies, resource flavors, cohorts, queues, optional Kueue `Configuration`, node failures, and initial `t0` running pods.
@@ -102,13 +102,13 @@ Create or select a **separate, CPU-only host Kubernetes cluster** (do not run ch
 
 ### 4. Launch Your Agent & Prompt It
 
-Start **Gemini CLI**, **Antigravity**, or **Claude Code** inside `kueue-optimizer/`. The agent automatically reads [`AGENTS.md`](AGENTS.md), [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md), and the workflows under [`skills/`](skills/).
+Start **Gemini CLI**, **Antigravity**, or **Claude Code** inside `kueue-optimizer/`. Auto-discovery varies by tool (for example, Claude Code defaults to `CLAUDE.md`, Gemini CLI defaults to `GEMINI.md`, and nested `my-experiments/AGENTS.md` or top-level `skills/` may not load automatically at session start). If your agent does not load them automatically, tell it in your first message to read [`AGENTS.md`](AGENTS.md), [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md), and the relevant workflow under [`skills/`](skills/).
 
 Then describe your optimization goal in plain English — for example:
 
-> "Using `my-scrapes/my-trace`, reduce the number of preemptions by changing the Kueue configuration (such as quota allocation, borrowing/lending limits, fair-sharing weights, or preemption settings) or introducing a preemption configuration, while keeping or lowering the wait time for the highest-priority jobs and keeping cluster saturation. Run up to 3 parallel chambers lasting 10 minutes each, spend up to 2 hours on optimization, and report progress every 15 minutes."
+> "Using `my-scrapes/my-trace`, reduce the number of preemptions by changing the Kueue configuration (such as quota allocation, borrowing/lending limits, fair-sharing weights, or preemption settings), while keeping or lowering the wait time for the highest-priority jobs and keeping cluster saturation. Run up to 3 parallel chambers lasting 10 minutes each, spend up to 2 hours on optimization, and report progress every 15 minutes."
 
-You don't need to spell out the evaluation plumbing in your prompt — guided by [`AGENTS.md`](AGENTS.md), [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md), and [`skills/`](skills/), the agent automatically evaluates each candidate side by side against the baseline in separate isolated chambers, stages the full experiment (reports, failed attempts, trade-offs, pinned versions, and ready-to-apply YAML diffs) under `my-experiments/`, and cleans up the chamber namespaces when done.
+Once those instruction files are loaded, you don't need to spell out the evaluation plumbing in your prompt — guided by [`AGENTS.md`](AGENTS.md), [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md), and [`skills/`](skills/), the agent automatically evaluates each candidate side by side against the baseline in separate isolated chambers, stages the full experiment (reports, failed attempts, trade-offs, pinned versions, and ready-to-apply YAML diffs) under `my-experiments/`, and cleans up the chamber namespaces when done.
 
 ### 5. Review the Experiment Output
 

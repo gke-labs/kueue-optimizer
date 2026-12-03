@@ -140,6 +140,9 @@ Run up to **`8` total concurrent isolated chambers** across single-cluster and M
 4. **`Section 5.4` — Effective Uninterrupted Physical Cluster Saturation**: Compare `Sec 5.4 EFFECTIVE SAT` against `Sec 5.1 AVG`; in heavy preemption runs, `Sec 5.1 - Sec 5.4` measures wasted compute (badput) from aborted executions.
 5. **Post-Run Hygiene**: Confirm `kubectl get ns -l kueue-optimizer.gke.io/chamber=true` returns no leftover chambers across any prefix, and run `make test` (or `make check`) when modifying scripts.
 
+### Step 6: Stage the Experiment Under `my-experiments/`
+Save local captured traces in the gitignored [`my-scrapes/`](../../my-scrapes/README.md) workspace (and any confidential `--dictionary-file` outside the trace directory, e.g. in `my-experiments/`). Stage every experiment's reports, pinned `config/versions.env`, `SETUP.md`, deployable YAML `artifacts/`, and self-contained patches under `my-experiments/<YYYYMMDD>-<short-kebab-slug>/` (also gitignored) following [`my-experiments/AGENTS.md`](../../my-experiments/AGENTS.md) and [`my-experiments/_template/`](../../my-experiments/_template/README.md).
+
 ---
 
 ## 5. Multi-Cluster / MultiKueue Evaluations Across Chambers

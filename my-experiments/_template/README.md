@@ -1,6 +1,6 @@
 # Experiment `<YYYYMMDD>`: `<Title of Experiment>`
 
-> **Status / Verdict**: `EFFECTIVE WITH TRADE-OFFS` | `CONDITIONAL / MIXED` | `MARGINAL / INCONCLUSIVE` | `NEGATIVE RESULT` | `IN PROGRESS`
+> **Status / Verdict**: `Effective with trade-offs` | `Conditional improvement` | `Mixed / inconclusive` | `Negative result` | `In progress`
 > **Date Staged**: `YYYY-MM-DD`
 > **Primary Author(s)**: `<name>`
 > **Summary**: `<2–3 plain-language sentences stating the observed metric changes, main trade-offs or regressions, and scenario/simulation limitations>`
@@ -73,7 +73,7 @@ See [`SETUP.md`](SETUP.md) for the complete step-by-step reproduction guide, uni
 | Metric (`kueue_metrics_report.py` Section) | Control (`Arm A`) | Treatment (`Arm B`) | Delta (`Arm B` vs. `Arm A`) |
 | :--- | ---: | ---: | ---: |
 | `Sec 5.1` Quota Utilization (`AVG / P50 / P90`) | `...` | `...` | `...` |
-| `Sec 5.2` Admission Wait Time (`P50 / P90 / AVG`) | `...` | `...` | `...` |
+| `Sec 5.2` Admission Wait Time (`P50 / P90 / P99 / AVG`) | `...` | `...` | `...` |
 | `Sec 5.3` Total Evictions & Unique Evicted Workloads | `...` | `...` | `...` |
 | `Sec 5.4` Effective Uninterrupted Physical Saturation | `...` | `...` | `...` |
 | Custom Experiment Telemetry *(if applicable)* | `...` | `...` | `...` |

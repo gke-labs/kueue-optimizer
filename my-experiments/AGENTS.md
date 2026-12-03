@@ -25,15 +25,16 @@ my-experiments/<YYYYMMDD>-<short-kebab-slug>/
 ├── DETAILED_REPORT.md     # Complete technical & quantitative report (formulation, code map, all chamber runs & validity limits)
 ├── README.md              # Top-level experiment overview & navigation hub linking all three reports + artifacts
 ├── SETUP.md               # Copy-paste step-by-step reproduction guide with exact pinned versions & kueue-optimizer chamber commands
+├── kueue.patch            # Single-variant unified git patch against pinned upstream Kueue commit SHA (omit here when using per-option patches under artifacts/)
 ├── kueue-optimizer.patch  # Optional single unified git patch when any deploy/ script or manifest was modified for the experiment
 ├── config/
 │   ├── versions.env       # Machine-readable exact commit SHAs, container image tags/digests, Go version, and testrunner parameters
-│   └── *.yaml             # Complete, zero-ellipsis Kubernetes / Kueue / PreemptionConfig / ClusterQueue / Cohort / controller configuration manifests
+│   └── *.yaml             # Complete, zero-ellipsis Kubernetes / Kueue / ClusterQueue / Cohort / controller configuration manifests
 └── artifacts/             # Required whenever an experiment or report recommends deployable configuration options/profiles or YAML changes:
     ├── README.md          # Comparison table, trade-offs, rollout order, and links across all recommended options
     └── option-<N>-<slug>/
         ├── 01-*.yaml      # Numbered, standalone, zero-ellipsis `kubectl apply`-ready YAML manifests for that option
-        ├── kueue.patch    # Option-specific unified git patch against exact pinned upstream Kueue commit SHA (for options requiring Kueue code changes; place here rather than in the core root of the experiment folder)
+        ├── kueue.patch    # Option-specific unified git patch against pinned upstream Kueue commit SHA (use here for multi-option experiments instead of duplicating at the root)
         └── config-diff-vs-default.md  # Field-by-field diff table comparing baseline vs. this option
 ```
 
@@ -47,22 +48,22 @@ Use `my-experiments/_template/` as the starting skeleton whenever creating a new
 
 ## Mandatory Rule 2: Self-Contained Patch Isolation (`kueue.patch` & `kueue-optimizer.patch` — Never Commit Experiment Code Outside `my-experiments/`)
 
-1. **Zero experiment-specific code outside `my-experiments/<YYYYMMDD>-<slug>/`:** Never leave or commit experiment-specific code, flags, custom report sections, or ad-hoc hooks in `deploy/`, `kueue/`, or any shared repository script outside the experiment's own folder. Always capture all experiment-specific changes as unified git patch files inside `my-experiments/<YYYYMMDD>-<slug>/` and restore both `kueue/` and `deploy/` to clean baseline state before finishing or committing:
+1. **Zero experiment-specific code outside `my-experiments/<YYYYMMDD>-<slug>/`:** Never leave or commit experiment-specific code, flags, custom report sections, or ad-hoc hooks in `deploy/`, `kueue/`, or any shared repository script outside the experiment's own folder. Always capture all experiment-specific changes as unified git patch files inside `my-experiments/<YYYYMMDD>-<slug>/` — place `kueue.patch` at the experiment root for single-variant experiments, or at `artifacts/option-<N>-<slug>/kueue.patch` when recommending multiple options — and isolate or revert only your own changes so unrelated user work is never lost:
+   - **Check status first & prefer temporary worktrees:** Before modifying `kueue/` or `deploy/`, run `git status --short` and `git -C kueue status --short` to record any pre-existing user edits. For `kueue/`, prefer temporary detached `git worktree` checkouts (`WT_ROOT="$(mktemp -d)"`, `git -C kueue worktree add --detach "${WT_ROOT}/kueue-base" <KUEUE_BASE_COMMIT_SHA>`, and a second worktree for the patched arm) so both arms are pinned to the same base commit and the user's primary `./kueue` checkout is never overwritten.
    - **`kueue.patch`** — Single unified git patch against the exact pinned `KUEUE_BASE_COMMIT_SHA` in `kueue/` (including both modified tracked files and any newly created files via `git diff --no-index /dev/null <new-file>`):
      ```bash
-     git -C kueue checkout <KUEUE_BASE_COMMIT_SHA>
-     git -C kueue apply --check ../my-experiments/<YYYYMMDD>-<slug>/kueue.patch
-     git -C kueue apply ../my-experiments/<YYYYMMDD>-<slug>/kueue.patch
+     git -C "${WT_ROOT}/kueue-patched" apply --check --allow-empty "${REPO_ROOT}/my-experiments/<YYYYMMDD>-<slug>/kueue.patch"
+     git -C "${WT_ROOT}/kueue-patched" apply --allow-empty "${REPO_ROOT}/my-experiments/<YYYYMMDD>-<slug>/kueue.patch"
      ```
-     *(When recommending multiple options under `artifacts/`, place option-specific patches at `artifacts/option-<N>-<slug>/kueue.patch`.)*
+     *(Use `--allow-empty` with Git `>= 2.35` so header-only pure-config patches succeed; on older Git, skip `git apply` when the patch has no `diff --git ` hunks.)*
    - **`kueue-optimizer.patch`** *(whenever any `deploy/` script, test, or manifest was modified for the experiment)* — Single unified git patch against `KUEUE_OPTIMIZER_COMMIT_SHA` capturing all experiment-specific `deploy/` changes:
      ```bash
-     git apply --check my-experiments/<YYYYMMDD>-<slug>/kueue-optimizer.patch
-     git apply my-experiments/<YYYYMMDD>-<slug>/kueue-optimizer.patch
+     git apply --check --allow-empty my-experiments/<YYYYMMDD>-<slug>/kueue-optimizer.patch
+     git apply --allow-empty my-experiments/<YYYYMMDD>-<slug>/kueue-optimizer.patch
      ```
-   - After generating the patch(es), immediately restore `deploy/` (`git checkout -- deploy/...`) and `kueue/` (`git -C kueue checkout -- . && git -C kueue clean -fd`) to clean baseline state and re-verify both patches with `git apply --check`.
-2. **Verify patch applicability before finishing:** Always run `git apply --check` on every patch file in the experiment folder to guarantee zero corrupt hunks or missing context lines.
-3. **Pure configuration / policy experiments:** If an experiment modifies zero lines of Kueue Go source code (testing pure `ClusterQueue`, `Cohort`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`, or `PreemptionConfig` manifests against upstream Kueue), `kueue.patch` MUST still exist with a structured metadata header recording the exact tested `KUEUE_BASE_COMMIT_SHA` (`git describe` version) and any `deploy/base/kueue.yaml` flag/env overrides.
+   - **Safe cleanup (never wipe unrelated user work):** After generating and verifying the patch(es), remove only the temporary worktrees (`git -C kueue worktree remove --force "${WT_ROOT}/..."`) or revert **only** the specific files the agent itself modified (for example via `git apply -R` of the generated patch or `git stash push` on explicit paths). Never run blanket `git -C kueue checkout -- .`, `git -C kueue clean -fd`, or `git checkout -- deploy/` when unrelated uncommitted or untracked files may exist.
+2. **Verify patch applicability before finishing:** Always run `git apply --check --allow-empty` (or skip when comment-only on Git `< 2.35`) on every patch file in the experiment folder to guarantee zero corrupt hunks or missing context lines.
+3. **Pure configuration / policy experiments:** If an experiment modifies zero lines of Kueue Go source code (testing pure `ClusterQueue`, `Cohort`, `ResourceFlavor`, `Topology`, or `WorkloadPriorityClass` manifests against upstream Kueue), `kueue.patch` MUST still exist with a structured metadata header recording the exact tested `KUEUE_BASE_COMMIT_SHA` (`git describe` version) or immutable image `@sha256:` digest and any `deploy/base/kueue.yaml` flag/env overrides. Pass `--allow-empty` when checking/applying header-only patches (Git `>= 2.35`), or exempt comment-only files containing no `diff --git ` hunks from `git apply`.
 
 ---
 
@@ -71,11 +72,11 @@ Use `my-experiments/_template/` as the starting skeleton whenever creating a new
 Every experiment's `config/versions.env` and `SETUP.md` MUST record the exact software versions used during evaluation so anyone can recreate the identical environment months or years later:
 
 - `KUEUE_OPTIMIZER_COMMIT_SHA` — Git commit SHA of this repository at evaluation time.
-- `KUEUE_BASE_COMMIT_SHA` & `KUEUE_GIT_DESCRIBE` — Exact upstream `kubernetes-sigs/kueue` base commit SHA and `git describe --tags --always` string against which `kueue.patch` applies cleanly.
+- `KUEUE_BASE_COMMIT_SHA` & `KUEUE_GIT_DESCRIBE` — Exact upstream `kubernetes-sigs/kueue` base commit SHA and `git describe --tags --always` string against which `kueue.patch` applies cleanly. Pin **both** Control (`Arm A`) and Treatment (`Arm B`) to this exact base commit (via `--kueue-build-dir` from clean worktrees) or to the same immutable `@sha256:` image digest (`--kueue-image`) — never compare a patched local build against a floating `:main` tag.
 - `JOBSET_COMMIT_SHA` & `JOBSET_GIT_DESCRIBE` — Exact upstream `kubernetes-sigs/jobset` commit SHA and version.
-- `K8S_APISERVER_IMAGE`, `ETCD_IMAGE`, `KWOK_CONTROLLER_IMAGE`, `PROMETHEUS_IMAGE`, `REGISTRY_IMAGE` — Exact control-plane container image tags used in the `kueue-optimizer` chamber (`deploy/base/*.yaml`).
+- `K8S_APISERVER_IMAGE`, `ETCD_IMAGE`, `KWOK_CONTROLLER_IMAGE`, `PROMETHEUS_IMAGE`, `REGISTRY_IMAGE`, `UPSTREAM_KUEUE_IMAGE`, `UPSTREAM_JOBSET_IMAGE` — Exact control-plane container image refs used in the `kueue-optimizer` chamber (`deploy/base/*.yaml`); resolve floating `:main` tags to immutable `@sha256:` digests in `config/versions.env`.
 - `GO_VERSION` — Exact Go compiler version (`go version`) used when building custom Kueue binaries/images.
-- `SCENARIO_PATHS`, `SPEEDUP`, `DURATION`, `SCRAPE_INTERVAL` — Exact `deploy/scripts/testrunner.py` invocation flags.
+- `SCENARIO_PATH` *(or a `SCENARIO_PATHS` array when evaluating multiple scenarios)*, `SPEEDUP`, `DURATION`, `SCRAPE_INTERVAL` — Exact `deploy/scripts/testrunner.py` invocation flags (always pass `--scrape-interval "${SCRAPE_INTERVAL}"` explicitly on every arm).
 
 ---
 
@@ -88,7 +89,7 @@ Every experiment MUST generate three distinct, standalone audience-tailored Mark
    - Write in a neutral, direct, matter-of-fact engineering tone. Never write reports like a sales pitch or press release.
    - Do **not** use promotional buzzwords, inflated labels, or superlatives such as `"breakthrough"`, `"champion"`, `"universal"`, `"massive"`, `"dramatic"`, `"revolutionary"`, `"unbreakable"`, `"flawless"`, `"zero-trust"`, `"100% proven"`, `"unanimous win"`, `"forensic dossier"`, or exclamation marks (`!`) in prose, headings, or metric tables.
    - Do **not** call empirical observations, heuristics, or basic accounting properties `"Theorems"` or `"Laws"` — refer to them plainly as observations, properties, or mechanisms.
-   - Use measured status/verdict labels (`Effective with trade-offs`, `Conditional improvement`, `Mixed / inconclusive`, `Negative result`) rather than `"PROVEN — CHAMPION"`.
+   - Use measured status/verdict labels (`Effective with trade-offs`, `Conditional improvement`, `Mixed / inconclusive`, `Negative result`, plus `In progress` for drafts) rather than `"PROVEN — CHAMPION"`.
 2. **Mandatory critical scrutiny of trade-offs, regressions, and complexity:**
    - Give negative effects and caveats equal prominence to positive metrics. In every report, explicitly identify what regressed or traded off when another metric improved — such as tail wait times (`P90`/`P99`/`MAX`), starvation of specific job sizes or priority tiers, eviction churn and wasted compute from preempted jobs, fairness drift across queues, parameter sensitivity, or controller CPU/memory overhead.
    - Weigh the size of the improvement against the maintenance and operational cost (custom Kueue patch size, alpha feature flags, fragile threshold tuning, or extra CRDs/queues). If a simpler declarative configuration achieves most of the benefit without code changes, state that plainly.

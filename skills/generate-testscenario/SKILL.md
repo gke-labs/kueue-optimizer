@@ -135,7 +135,7 @@ make self-tests-check
 make self-tests-multikueue
 make self-tests-multikueue-check
 
-# 4. Verify zero hardcoded machine- or user-specific absolute paths in tracked/new scenario, skill, and guide files
-#    (excludes root AGENTS.md, which cites example paths in prose when stating the rule):
-git grep -nE "/(usr/local|home)/" -- testscenarios/ skills/ README.md DETAILS.md TESTRUNNER.md || true
+# 4. Verify zero hardcoded machine- or user-specific absolute paths in tracked/new scenario, experiment template, skill, and guide files
+#    (excludes root AGENTS.md, which cites example paths in prose when stating the rule; store local private captures under gitignored my-scrapes/):
+git grep -nE "/(usr/local|home)/" -- testscenarios/ my-experiments/ my-scrapes/ skills/ README.md DETAILS.md TESTRUNNER.md || true
 ```
