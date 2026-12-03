@@ -1895,6 +1895,106 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
         self.assertTrue(translated["metadata"]["name"].startswith("w-"))
         self.assertEqual(translated["metadata"]["annotations"]["kueue-optimizer.gke.io/original-name"], "é-ray-job")
 
+    def test_rayjob_translation_includes_submitter_and_promotes_queue_labels(self) -> None:
+        raw_rayjob = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayJob",
+            "metadata": {"name": "rj-submitter-only", "namespace": "ns1"},
+            "spec": {
+                "submitterPodTemplate": {
+                    "metadata": {
+                        "labels": {
+                            "kueue.x-k8s.io/queue-name": "lq-b",
+                            "kueue.x-k8s.io/priority-class": "pc-ray-custom",
+                        }
+                    },
+                    "spec": {
+                        "priorityClassName": "pc-ray-custom",
+                        "runtimeClassName": "rc-ray-custom",
+                        "containers": [{"name": "submitter", "image": "pause"}],
+                    },
+                },
+                "rayClusterSpec": {
+                    "headGroupSpec": {
+                        "template": {"spec": {"containers": [{"name": "head", "image": "pause"}]}}
+                    },
+                    "workerGroupSpecs": [
+                        {
+                            "groupName": "w",
+                            "replicas": 1,
+                            "template": {"spec": {"containers": [{"name": "worker", "image": "pause"}]}},
+                        }
+                    ],
+                },
+            },
+        }
+        translated, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            raw_rayjob, "10", 10.0, 10.0, translate_unsupported_crds=True
+        )
+        self.assertEqual(translated["kind"], "JobSet")
+        rj_names = [rj["name"] for rj in translated["spec"]["replicatedJobs"]]
+        self.assertIn("submitter", rj_names)
+        self.assertEqual(translated["metadata"]["labels"]["kueue.x-k8s.io/queue-name"], "lq-b")
+        self.assertEqual(translated["metadata"]["labels"]["kueue.x-k8s.io/priority-class"], "pc-ray-custom")
+
+        # HTTPMode skips submitter pod, while local_queue_name fallback still populates JobSet labels.
+        http_rayjob = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayJob",
+            "metadata": {"name": "rj-http", "namespace": "ns1"},
+            "spec": {
+                "submissionMode": "HTTPMode",
+                "submitterPodTemplate": {
+                    "spec": {"containers": [{"name": "submitter", "image": "pause"}]},
+                },
+                "rayClusterSpec": raw_rayjob["spec"]["rayClusterSpec"],
+            },
+        }
+        translated_http, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            http_rayjob, "10", 10.0, 10.0, translate_unsupported_crds=True, local_queue_name="lq-fallback"
+        )
+        self.assertNotIn("submitter", [rj["name"] for rj in translated_http["spec"]["replicatedJobs"]])
+        self.assertEqual(translated_http["metadata"]["labels"]["kueue.x-k8s.io/queue-name"], "lq-fallback")
+
+        # Empty submitterPodTemplate does not emit a bogus submitter replicatedJob when headGroupSpec exists.
+        empty_sub_rayjob = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayJob",
+            "metadata": {"name": "rj-empty-sub", "namespace": "ns1"},
+            "spec": {
+                "submitterPodTemplate": {},
+                "rayClusterSpec": raw_rayjob["spec"]["rayClusterSpec"],
+            },
+        }
+        translated_empty, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            empty_sub_rayjob, "10", 10.0, 10.0, translate_unsupported_crds=True
+        )
+        self.assertNotIn("submitter", [rj["name"] for rj in translated_empty["spec"]["replicatedJobs"]])
+
+        # Full load_scenario_bundle admits submitter-only RayJob and synthesizes submitter PriorityClass/RuntimeClass.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq-b", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [_wf_ev(raw_rayjob, offset=5.0, wl_state="NotAdmitted", lq="")],
+            )
+            _write_jsonl(sc_dir / "execution-time.json", [])
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(len(bundle.scheduled_workflows), 1)
+            wf_manifest = bundle.scheduled_workflows[0].manifest
+            self.assertEqual(wf_manifest["kind"], "JobSet")
+            self.assertIn("submitter", [rj["name"] for rj in wf_manifest["spec"]["replicatedJobs"]])
+            self.assertEqual(wf_manifest["metadata"]["labels"]["kueue.x-k8s.io/queue-name"], "lq-b")
+            self.assertEqual(wf_manifest["metadata"]["labels"]["kueue.x-k8s.io/priority-class"], "pc-ray-custom")
+            prereq_pcs = {d["metadata"]["name"] for d in bundle.prereq_and_queue_docs if d.get("kind") == "PriorityClass"}
+            prereq_rcs = {d["metadata"]["name"] for d in bundle.prereq_and_queue_docs if d.get("kind") == "RuntimeClass"}
+            self.assertIn("pc-ray-custom", prereq_pcs)
+            self.assertIn("rc-ray-custom", prereq_rcs)
+
 
 if __name__ == "__main__":
     unittest.main()

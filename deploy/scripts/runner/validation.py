@@ -560,13 +560,41 @@ def _translate_unsupported_workflow_to_jobset(
     pause_image: str,
     *,
     preserve_multikueue: bool = False,
+    local_queue_name: str = "",
 ) -> dict[str, Any]:
     """Translate a LeaderWorkerSet, RayJob, or RayCluster into an equivalent gang-scheduled JobSet."""
     spec = obj.get("spec") or {}
     meta = dict(obj.get("metadata") or {})
+    labels = dict(meta.get("labels") or {})
     ann = dict(meta.get("annotations") or {})
     ann["kueue-optimizer.gke.io/translated-from-kind"] = kind
     meta["annotations"] = ann
+    meta["labels"] = labels
+
+    def _find_kueue_meta_value(key: str) -> str:
+        top_ann_val = str(ann.get(key) or "").strip()
+        if top_ann_val:
+            return top_ann_val
+        for wf_tpl in iter_workflow_pod_templates(obj, kind):
+            t_meta = wf_tpl.template.get("metadata")
+            if not isinstance(t_meta, dict):
+                continue
+            for mapping_key in ("labels", "annotations"):
+                mapping = t_meta.get(mapping_key)
+                if isinstance(mapping, dict):
+                    val = str(mapping.get(key) or "").strip()
+                    if val:
+                        return val
+        return ""
+
+    if not str(labels.get("kueue.x-k8s.io/queue-name") or "").strip():
+        resolved_lq = _find_kueue_meta_value("kueue.x-k8s.io/queue-name") or str(local_queue_name or "").strip()
+        if resolved_lq:
+            labels["kueue.x-k8s.io/queue-name"] = resolved_lq
+    if not str(labels.get("kueue.x-k8s.io/priority-class") or "").strip():
+        resolved_pc = _find_kueue_meta_value("kueue.x-k8s.io/priority-class")
+        if resolved_pc:
+            labels["kueue.x-k8s.io/priority-class"] = resolved_pc
 
     def _ensure_pod_tpl(raw_tpl: dict[str, Any] | None) -> dict[str, Any]:
         tpl = copy.deepcopy(raw_tpl or {})
@@ -666,9 +694,14 @@ def _translate_unsupported_workflow_to_jobset(
                         },
                     }
                 )
-        sub_mode = str(spec.get("submissionMode") or "")
+        sub_mode = str(spec.get("submissionMode") or "").strip()
         sub_tpl = spec.get("submitterPodTemplate")
-        if kind == "RayJob" and isinstance(sub_tpl, dict) and (sub_mode == "K8sJobMode" or not replicated_jobs):
+        if (
+            kind == "RayJob"
+            and isinstance(sub_tpl, dict)
+            and bool(sub_tpl)
+            and (sub_mode in ("", "K8sJobMode") or not replicated_jobs)
+        ):
             replicated_jobs.append(
                 {
                     "name": "submitter",
@@ -792,6 +825,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
     min_pod_duration_sec: float = 0.05,
     translate_unsupported_crds: bool = True,
     preserve_multikueue: bool = False,
+    local_queue_name: str = "",
 ) -> tuple[dict[str, Any], int]:
     """Prepare a workflow object for submission and inject pod execution duration into all pod templates.
 
@@ -857,6 +891,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             kind=kind,
             pause_image=pause_image_override or DEFAULT_PAUSE_IMAGE,
             preserve_multikueue=preserve_multikueue,
+            local_queue_name=local_queue_name,
         )
         kind = "JobSet"
         meta = obj["metadata"]

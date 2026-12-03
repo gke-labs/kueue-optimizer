@@ -844,6 +844,68 @@ class ChamberLifecycleAndManifestSafetyTests(unittest.TestCase):
         finally:
             mgr.close()
 
+    def test_cleanup_scenario_workloads_discovers_all_non_system_namespaces_and_orders_deletes(self) -> None:
+        demo_dir = REPO_ROOT / "testscenarios/demo"
+        bundle = testrunner.load_scenario_bundle(scenario_dir=demo_dir)
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-chamber-clean", apiserver_port=16494)
+        live_namespaces = (
+            "default kube-system kube-public kube-node-lease "
+            "kueue-system jobset-system infra-pods st-workloads tenant-vision-tas\n"
+        )
+
+        def _fake_kwok(
+            args: list[str],
+            input_text: str | None = None,
+            check: bool = True,
+            timeout: float = 120.0,
+            stream_output: bool = False,
+        ) -> subprocess.CompletedProcess[str]:
+            if args == ["get", "namespaces", "-o", "jsonpath={.items[*].metadata.name}"]:
+                return subprocess.CompletedProcess(args, 0, stdout=live_namespaces, stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        try:
+            with (
+                mock.patch.object(mgr, "ensure_kwok_connection"),
+                mock.patch.object(mgr, "kwok_kubectl", side_effect=_fake_kwok) as m_kwok,
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                testrunner.cleanup_scenario_workloads(mgr, bundle)
+        finally:
+            mgr.close()
+
+        calls = [c.args[0] for c in m_kwok.call_args_list]
+        namespaced_deletes = [
+            args for args in calls if "-n" in args and "delete" in args
+        ]
+        deleted_in_namespaces = {args[args.index("-n") + 1] for args in namespaced_deletes}
+        self.assertEqual(
+            deleted_in_namespaces,
+            {"ai-lab", "default", "infra-pods", "st-workloads", "tenant-vision-tas"},
+        )
+        for sys_ns in ("kube-system", "kube-public", "kube-node-lease", "kueue-system", "jobset-system"):
+            self.assertNotIn(sys_ns, deleted_in_namespaces)
+
+        for args in calls:
+            if args[:2] not in (["get", "namespaces"], ["delete", "namespace"]):
+                self.assertIn("--timeout=30s", args)
+
+        wl_all_idx = calls.index(
+            ["delete", "workloads", "--all-namespaces", "--all", "--ignore-not-found", "--timeout=30s"]
+        )
+        cq_idx = calls.index(["delete", "clusterqueues", "--all", "--ignore-not-found", "--timeout=30s"])
+        rf_idx = calls.index(["delete", "resourceflavors", "--all", "--ignore-not-found", "--timeout=30s"])
+        self.assertLess(wl_all_idx, cq_idx)
+        self.assertLess(wl_all_idx, rf_idx)
+
+        ns_del_calls = [args for args in calls if args[:2] == ["delete", "namespace"]]
+        self.assertEqual(
+            {args[4] for args in ns_del_calls},
+            {"ai-lab", "infra-pods", "st-workloads", "tenant-vision-tas"},
+        )
+        for args in ns_del_calls:
+            self.assertEqual(args[:4], ["delete", "namespace", "--ignore-not-found", "--"])
+
 
 class ScenarioParsingAndReadmeConsistencyTests(unittest.TestCase):
     def test_demo_scenario_readme_matches_testrunner_and_committed_file(self) -> None:
