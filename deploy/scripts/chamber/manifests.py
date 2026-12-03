@@ -31,8 +31,9 @@ from chamber.constants import (
     DEFAULT_MULTIKUEUE_MIN_GC_INTERVAL_WALL_SEC,
     DEFAULT_MULTIKUEUE_MIN_WORKER_LOST_WALL_SEC,
     MULTIKUEUE_PART_OF_LABEL_VALUE,
+    SMALL_CHAMBER_RESOURCE_REQUESTS,
 )
-from chamber.parsers import parse_duration_seconds, parse_k8s_quantity
+from chamber.parsers import normalize_resource_profile, parse_duration_seconds, parse_k8s_quantity
 
 
 DEFAULT_WAIT_FOR_PODS_READY_TIMEOUT_SEC = 1800.0  # 30m default in Kueue > v0.19
@@ -1620,6 +1621,65 @@ def replace_yaml_section_field(yaml_text: str, section_key: str, field_key: str,
         rf"(?P=indent)[ \t]+{re.escape(field_key)}:[ \t]*)['\"]?[0-9A-Za-z._+-]+['\"]?"
     )
     return re.sub(pattern, rf"\g<1>{new_value}", yaml_text, flags=re.MULTILINE)
+
+
+def patch_chamber_resource_profile(base_dst: Path, resource_profile: str) -> None:
+    """Apply container CPU/memory request overrides for the requested chamber resource profile.
+
+    Under `'default'` this is a no-op so `deploy/base/*.yaml` stays verbatim. Under `'small'`,
+    each chamber Deployment's container `resources.requests` are scaled to `SMALL_CHAMBER_RESOURCE_REQUESTS`
+    (summing to `750m` CPU / `1,216Mi` RAM per chamber) while preserving existing limits and clamping
+    requests whenever a smaller limit was configured (for example via `--registry-memory-limit`).
+    """
+    profile = normalize_resource_profile(resource_profile)
+    if profile == "default":
+        return
+
+    for yaml_path in sorted(base_dst.glob("*.yaml")):
+        if yaml_path.name in ("kustomization.yaml", "namespace.yaml"):
+            continue
+        docs = [d for d in yaml.safe_load_all(yaml_path.read_text(encoding="utf-8")) if d is not None]
+        if not docs:
+            continue
+        changed = False
+        for doc in docs:
+            if not isinstance(doc, dict) or doc.get("kind") != "Deployment":
+                continue
+            dep_name = str(((doc.get("metadata") or {}).get("name")) or "")
+            target_req = SMALL_CHAMBER_RESOURCE_REQUESTS.get(dep_name)
+            if not target_req:
+                continue
+            pod_spec = (((doc.get("spec") or {}).get("template") or {}).get("spec")) or {}
+            containers = pod_spec.get("containers")
+            if not isinstance(containers, list):
+                continue
+            for container in containers:
+                if not isinstance(container, dict):
+                    continue
+                resources = container.get("resources")
+                if not isinstance(resources, dict):
+                    resources = {}
+                    container["resources"] = resources
+                limits = resources.get("limits") if isinstance(resources.get("limits"), dict) else {}
+                requests = dict(resources.get("requests")) if isinstance(resources.get("requests"), dict) else {}
+                for res_key, desired_val in target_req.items():
+                    eff_val = desired_val
+                    lim_val = limits.get(res_key)
+                    if lim_val is not None:
+                        desired_num = parse_k8s_quantity(desired_val, res_key)
+                        lim_num = parse_k8s_quantity(str(lim_val), res_key)
+                        if lim_num > 0 and desired_num > lim_num:
+                            eff_val = str(lim_val)
+                    requests[res_key] = eff_val
+                resources["requests"] = requests
+                changed = True
+        if changed:
+            rendered = (
+                yaml.safe_dump(docs[0], sort_keys=False)
+                if len(docs) == 1
+                else yaml.safe_dump_all(docs, sort_keys=False)
+            )
+            yaml_path.write_text(rendered, encoding="utf-8")
 
 
 def patch_registry_manifest(base_dst: Path, node_port: int, memory_limit: str) -> None:

@@ -31,10 +31,12 @@ from chamber.constants import (
     DEFAULT_APISERVER_PORT,
     DEFAULT_PROMETHEUS_BASE_PORT,
     DEFAULT_REGISTRY_BASE_PORT,
+    DEFAULT_RESOURCE_PROFILE,
     DEFAULT_SCRAPE_INTERVAL,
     NODEPORT_MAX,
     NODEPORT_MIN,
     ROOT_DIR,
+    VALID_RESOURCE_PROFILES,
 )
 
 
@@ -739,3 +741,16 @@ def resolve_kubeconfig_path(
             return derive_per_chamber_kubeconfig_path(base, chamber_namespace)
         return base
     return ROOT_DIR / f"kwok-{chamber_namespace}.kubeconfig"
+
+
+def normalize_resource_profile(value: str | None) -> str:
+    """Validate and normalize a chamber resource profile ('default' or 'small')."""
+    if value is None:
+        return DEFAULT_RESOURCE_PROFILE
+    norm = str(value).strip().lower()
+    if not norm:
+        return DEFAULT_RESOURCE_PROFILE
+    if norm not in VALID_RESOURCE_PROFILES:
+        allowed = ", ".join(repr(p) for p in VALID_RESOURCE_PROFILES)
+        raise ValueError(f"Invalid chamber resource profile {value!r}: expected one of {allowed}.")
+    return norm

@@ -29,9 +29,13 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 ```text
 .
 ├── .github/                                       # GitHub Actions CI & dependency automation
-│   ├── actions/setup-python-env/action.yml        # Composite action for Python 3.12 & pinned script dependencies
+│   ├── actions/
+│   │   ├── setup-kind/action.yml                  # Composite action installing pinned kind (SHA256-verified) & creating a cluster
+│   │   └── setup-python-env/action.yml            # Composite action for Python 3.12 & pinned script dependencies
 │   ├── dependabot.yml                             # Dependabot update configuration
-│   └── workflows/ci.yml                           # CI pipeline (tests, lint, vet & drift checks)
+│   └── workflows/
+│       ├── ci.yml                                 # Tier 1 CI pipeline (unit tests, lint, vet & drift checks)
+│       └── e2e-kind.yml                           # Tier 2 E2E CI pipeline on kind (single-cluster + scraper & MultiKueue 1+2)
 ├── .gitignore                                     # Ignore rules (local checkouts, PKI, kubeconfigs, my-experiments/*, my-scrapes/*)
 ├── AGENTS.md                                      # Repository engineering & AI agent instructions
 ├── DETAILS.md                                     # Architecture, directory structure, prerequisites & manual CLI reference
@@ -131,7 +135,7 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 
 ## Prerequisites
 
-- **`kubectl`** (`v1.30+` with built-in `kubectl kustomize`) configured against a host Kubernetes cluster (each chamber requests `6,885m` / `6.89 vCPU` and `10,366Mi` / `10.12 GiB` in `deploy/base/*.yaml`; budget `~8` vCPUs and `~12 GiB` free per concurrent chamber and keep at most `8` concurrent active chambers total).
+- **`kubectl`** (`v1.30+` with built-in `kubectl kustomize`) configured against a host Kubernetes cluster (each chamber requests `6,885m` / `6.89 vCPU` and `10,366Mi` / `10.12 GiB` in `deploy/base/*.yaml`; budget `~8` vCPUs and `~12 GiB` free per concurrent chamber and keep at most `8` concurrent active chambers total. On smaller host clusters such as local `kind` or 4-vCPU CI runners, pass `--resource-profile small` or set `CHAMBER_RESOURCE_PROFILE=small` to scale per-chamber requests down to `750m` / `0.75 vCPU` and `1,216Mi` / `1.19 GiB` while keeping full container limits).
 - **`python3`** (`3.12+`) with **`PyYAML`** (`pip install pyyaml`, required by `deploy/scripts/`), and **`openssl`** (used to generate ephemeral per-chamber TLS PKI at deploy time).
 - **`go`** (`1.27.3+`, optional — required when building/testing/vetting `scraper/` or building custom Kueue binaries), **`ruff`** (optional — used by `make lint` / `make check` for Python linting under `deploy/scripts/`, `pip install ruff`), and **`docker`** (optional — required only when pushing custom Kueue images to a chamber's in-memory `kwok-registry`).
 

@@ -42,6 +42,8 @@ from chamber_common import (
     DEFAULT_APISERVER_PORT,
     DEFAULT_CHAMBER_NAMESPACE,
     DEFAULT_REGISTRY_MEMORY_LIMIT,
+    DEFAULT_RESOURCE_PROFILE,
+    VALID_RESOURCE_PROFILES,
     ChamberManager,
     env_int,
     env_str,
@@ -73,6 +75,16 @@ def _add_target_args(parser: argparse.ArgumentParser) -> None:
         "--registry-memory-limit",
         default=env_str("REGISTRY_MEMORY_LIMIT", DEFAULT_REGISTRY_MEMORY_LIMIT),
         help=f"RAM limit for tmpfs & container memory (default: {DEFAULT_REGISTRY_MEMORY_LIMIT})",
+    )
+    parser.add_argument(
+        "--resource-profile",
+        type=str.lower,
+        choices=VALID_RESOURCE_PROFILES,
+        default=env_str("CHAMBER_RESOURCE_PROFILE", DEFAULT_RESOURCE_PROFILE),
+        help=(
+            "Host-cluster container request profile for staged kwok-registry: 'default' or 'small' "
+            f"(default: {DEFAULT_RESOURCE_PROFILE}, or CHAMBER_RESOURCE_PROFILE env)"
+        ),
     )
 
 
@@ -229,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
             apiserver_port=args.port,
             registry_port=args.registry_port,
             registry_memory_limit=args.registry_memory_limit,
+            resource_profile=args.resource_profile,
         )
         try:
             if args.cmd == "status":

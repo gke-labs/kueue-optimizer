@@ -554,6 +554,7 @@ def main(argv: list[str] | None = None) -> int:
         scrape_interval=args.scrape_interval,
         registry_port=args.registry_port,
         registry_memory_limit=args.registry_memory_limit,
+        resource_profile=args.resource_profile,
         kueue_image=args.kueue_image,
         kueue_build_dir=args.kueue_build_dir,
         enable_fair_sharing=enable_fair_sharing,

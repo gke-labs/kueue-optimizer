@@ -163,6 +163,7 @@ class ChamberRegistryMixin:
                 encoding="utf-8",
             )
             self._patch_registry_manifest(stage_dir, self.registry_port, self.registry_memory_limit)
+            self._patch_chamber_resource_profile(stage_dir, self.resource_profile)
             (stage_dir / "kustomization.yaml").write_text(
                 f"apiVersion: kustomize.config.k8s.io/v1beta1\n"
                 f"kind: Kustomization\n"

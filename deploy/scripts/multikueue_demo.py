@@ -54,7 +54,9 @@ from chamber.constants import (
     DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX,
     DEFAULT_PAUSE_IMAGE,
     DEFAULT_REGISTRY_MEMORY_LIMIT,
+    DEFAULT_RESOURCE_PROFILE,
     DEFAULT_SCRAPE_INTERVAL,
+    VALID_RESOURCE_PROFILES,
 )
 from chamber.multikueue import (
     MultiKueueFederation,
@@ -328,6 +330,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--registry-memory-limit",
         default=env_str("REGISTRY_MEMORY_LIMIT", DEFAULT_REGISTRY_MEMORY_LIMIT),
         help=f"RAM limit for each chamber's kwok-registry (default: {DEFAULT_REGISTRY_MEMORY_LIMIT})",
+    )
+    parser.add_argument(
+        "--resource-profile",
+        type=str.lower,
+        choices=VALID_RESOURCE_PROFILES,
+        default=env_str("CHAMBER_RESOURCE_PROFILE", DEFAULT_RESOURCE_PROFILE),
+        help=(
+            "Host-cluster container request profile for manager & worker chambers: "
+            "'default' (6.89 vCPU / 10.12 GiB per chamber) or 'small' (0.75 vCPU / 1.19 GiB per chamber "
+            f"for local kind and CI runners; default: {DEFAULT_RESOURCE_PROFILE}, or CHAMBER_RESOURCE_PROFILE env)"
+        ),
     )
     parser.add_argument(
         "--scrape-interval",
@@ -930,6 +943,7 @@ def main(argv: list[str] | None = None) -> int:
         topology,
         scrape_interval=args.scrape_interval,
         registry_memory_limit=args.registry_memory_limit,
+        resource_profile=args.resource_profile,
         kueue_image=args.kueue_image,
         kueue_build_dir=args.kueue_build_dir,
         manager_kueue_image=args.manager_kueue_image,

@@ -30,9 +30,11 @@ from chamber.constants import (
     DEFAULT_PAUSE_IMAGE,
     DEFAULT_REGISTRY_BASE_PORT,
     DEFAULT_REGISTRY_MEMORY_LIMIT,
+    DEFAULT_RESOURCE_PROFILE,
     DEFAULT_SCRAPE_INTERVAL,
     NODEPORT_MAX,
     NODEPORT_MIN,
+    VALID_RESOURCE_PROFILES,
 )
 from chamber.lifecycle import ChamberManager, termination_signal_handlers
 from chamber.parsers import env_bool, env_int, env_str, resolve_fair_sharing_setting
@@ -187,6 +189,18 @@ def add_common_chamber_args(
         help=(
             "RAM limit (tmpfs sizeLimit & container memory limit, e.g. '4Gi', '8Gi') for the per-chamber "
             f"in-memory image registry (default: {DEFAULT_REGISTRY_MEMORY_LIMIT})"
+        ),
+    )
+    parser.add_argument(
+        "--resource-profile",
+        type=str.lower,
+        choices=VALID_RESOURCE_PROFILES,
+        default=env_str("CHAMBER_RESOURCE_PROFILE", DEFAULT_RESOURCE_PROFILE),
+        help=(
+            "Host-cluster container request profile for chamber control-plane Deployments: "
+            "'default' (6.89 vCPU / 10.12 GiB per chamber for large GKE benchmarks) or "
+            "'small' (0.75 vCPU / 1.19 GiB per chamber for local kind and CI runners; "
+            f"default: {DEFAULT_RESOURCE_PROFILE}, or CHAMBER_RESOURCE_PROFILE env)"
         ),
     )
     parser.add_argument(

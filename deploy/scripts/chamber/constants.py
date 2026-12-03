@@ -48,6 +48,23 @@ DEFAULT_REGISTRY_BASE_PORT = 30500
 NODEPORT_MIN = 30000
 NODEPORT_MAX = 32767
 DEFAULT_REGISTRY_MEMORY_LIMIT = "4Gi"
+DEFAULT_RESOURCE_PROFILE = "default"
+VALID_RESOURCE_PROFILES: tuple[str, ...] = ("default", "small")
+# Compact per-deployment container resource requests for constrained host clusters
+# (such as local kind setups and 4-vCPU CI runners): sums to 750m CPU / 1,216Mi RAM
+# per chamber (vs. 6,885m CPU / 10,366Mi RAM in deploy/base/*.yaml) while preserving
+# generous upstream limits so control-plane binaries never OOMKill during bootstrap.
+SMALL_CHAMBER_RESOURCE_REQUESTS: dict[str, dict[str, str]] = {
+    "kwok-etcd": {"cpu": "100m", "memory": "128Mi"},
+    "kwok-kube-apiserver": {"cpu": "150m", "memory": "256Mi"},
+    "kwok-kube-controller-manager": {"cpu": "75m", "memory": "128Mi"},
+    "kwok-kube-scheduler": {"cpu": "75m", "memory": "128Mi"},
+    "kwok-controller": {"cpu": "75m", "memory": "128Mi"},
+    "jobset-controller-manager": {"cpu": "100m", "memory": "128Mi"},
+    "kueue-controller-manager": {"cpu": "100m", "memory": "128Mi"},
+    "prometheus": {"cpu": "50m", "memory": "128Mi"},
+    "kwok-registry": {"cpu": "25m", "memory": "64Mi"},
+}
 DEFAULT_SCRAPE_INTERVAL = "10s"
 DEFAULT_FALLBACK_EXEC_SEC = 10.0
 DEFAULT_FAIR_SHARING_PREEMPTION_STRATEGIES: tuple[str, ...] = (

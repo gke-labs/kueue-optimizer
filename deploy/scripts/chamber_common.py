@@ -37,7 +37,9 @@ from chamber import (
     DEFAULT_APISERVER_PORT,
     DEFAULT_CHAMBER_NAMESPACE,
     DEFAULT_REGISTRY_MEMORY_LIMIT,
+    DEFAULT_RESOURCE_PROFILE,
     DEFAULT_SCRAPE_INTERVAL,
+    VALID_RESOURCE_PROFILES,
     ChamberManager,
     env_bool,
     env_int,
@@ -66,6 +68,12 @@ def _cli_main(argv: list[str] | None = None) -> int:
         p.add_argument(
             "--registry-memory-limit",
             default=env_str("REGISTRY_MEMORY_LIMIT", DEFAULT_REGISTRY_MEMORY_LIMIT),
+        )
+        p.add_argument(
+            "--resource-profile",
+            type=str.lower,
+            choices=VALID_RESOURCE_PROFILES,
+            default=env_str("CHAMBER_RESOURCE_PROFILE", DEFAULT_RESOURCE_PROFILE),
         )
         p.add_argument("--scrape-interval", default=env_str("PROMETHEUS_SCRAPE_INTERVAL", DEFAULT_SCRAPE_INTERVAL))
         p.add_argument("--with-sample-queues", action="store_true", default=False)
@@ -113,6 +121,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
             apiserver_port=args.port,
             registry_port=args.registry_port,
             registry_memory_limit=args.registry_memory_limit,
+            resource_profile=args.resource_profile,
             scrape_interval=args.scrape_interval,
             enable_fair_sharing=args.fair_sharing,
         )

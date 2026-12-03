@@ -1,0 +1,347 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Tier 2 E2E CI for kueue-optimizer using ephemeral kind clusters:
+#   - e2e-single-cluster: deploys isolated chambers with --resource-profile small,
+#     replays st02 (saturation + live plain cluster-scraper + README generation) and
+#     st96 (explicit Kueue Configuration + Cohort borrowing/reclaim + live
+#     --scrape-full-anonymization + mode-0600 dictionary verification), and confirms
+#     clean chamber teardown.
+#   - e2e-multikueue: deploys a 1-manager + 2-worker MultiKueue federation with
+#     --resource-profile small, replays mk01, validates structured fleet JSON metrics,
+#     and confirms clean multi-namespace teardown.
+#
+# All third-party actions are pinned by full commit SHA with least-privilege
+# permissions and persist-credentials: false to satisfy org zizmor audits.
+name: E2E (kind)
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/e2e-kind.yml"
+      - ".github/actions/**"
+      - "deploy/**"
+      - "scraper/**"
+      - "Makefile"
+      - "pyproject.toml"
+  schedule:
+    # Daily run catches regressions in floating upstream kueue:main / jobset:main images.
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  e2e-single-cluster:
+    name: "E2E: Single-cluster chamber & scraper"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      KIND_CLUSTER_NAME: kueue-opt-e2e-single
+      DIAG_DIR: /tmp/e2e-diagnostics-single
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python environment
+        uses: ./.github/actions/setup-python-env
+        with:
+          install-pyyaml: "true"
+          verify-cli: "true"
+
+      - name: Setup Go and build cluster-scraper
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: scraper/go.mod
+          cache-dependency-path: scraper/go.sum
+
+      - name: Build cluster-scraper binary
+        run: make scraper-build
+
+      - name: Create kind cluster
+        uses: ./.github/actions/setup-kind
+        with:
+          cluster-name: kueue-opt-e2e-single
+
+      - name: Run st02 single-cluster saturation & plain scraper round-trip
+        run: |
+          set -euo pipefail
+          mkdir -p "${DIAG_DIR}"
+          rm -rf /tmp/e2e-st02-scrape
+
+          python3 deploy/scripts/testrunner.py \
+            testscenarios/self-tests/st02-100pct-full-cluster-saturation \
+            --resource-profile small \
+            --speedup 2 \
+            --namespace kueue-optimizer-e2e-st02 \
+            --port 16402 \
+            --scrape-output-dir /tmp/e2e-st02-scrape \
+            --scraper-bin ./scraper/cluster-scraper \
+            2>&1 | tee "${DIAG_DIR}/st02.log"
+
+          python3 deploy/scripts/generate_scenario_readme.py /tmp/e2e-st02-scrape
+
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          log_text = Path(os.environ["DIAG_DIR"], "st02.log").read_text(encoding="utf-8")
+          assert "Workflows Submitted     : 8/8" in log_text, "Expected 8/8 submitted workflows in st02"
+          assert "finished=8" in log_text, "Expected finished=8 workloads in st02"
+          assert "succeeded=8, failed=0" in log_text, "Expected succeeded=8, failed=0 pods in st02"
+          assert "Control Plane Health" not in log_text, "Unexpected control plane health issue in st02"
+          assert "5.4" in log_text, "Expected Section 5.4 metrics report in st02"
+          m_ev = re.search(r"Total Evictions\s*\|\s*kueue_evicted_workloads_total\s*\|\s*(\d+)", log_text)
+          assert m_ev and int(m_ev.group(1)) == 0, f"Expected 0 evictions in st02, match={m_ev}"
+
+          scrape_dir = Path("/tmp/e2e-st02-scrape")
+          infra = [json.loads(l) for l in (scrape_dir / "infra.json").read_text(encoding="utf-8").splitlines() if l.strip()]
+          wfs = [json.loads(l) for l in (scrape_dir / "workflows.json").read_text(encoding="utf-8").splitlines() if l.strip()]
+          execs = [json.loads(l) for l in (scrape_dir / "execution-time.json").read_text(encoding="utf-8").splitlines() if l.strip()]
+          assert sum(
+              1 for e in infra if (e.get("payload") or {}).get("kind") == "Node" and e.get("eventType") == "New"
+          ) == 8, "Expected 8 scraped Nodes"
+          assert any((e.get("payload") or {}).get("kind") == "ClusterQueue" for e in infra), "Expected scraped ClusterQueue"
+          assert any((e.get("payload") or {}).get("objectKind") == "JobSet" for e in wfs), "Expected scraped JobSets"
+          full_exec = [e for e in execs if e.get("eventType") == "FullExecution"]
+          assert len(full_exec) >= 8, f"Expected >=8 FullExecution entries, got {len(full_exec)}"
+          readme = scrape_dir / "README.md"
+          assert readme.is_file() and "## 1. Scenario Overview" in readme.read_text(encoding="utf-8")
+
+          ns_check = subprocess.run(
+              ["kubectl", "get", "ns", "-l", "kueue-optimizer.gke.io/chamber=true", "-o", "name"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          assert not ns_check.stdout.strip(), f"Leftover chamber namespace(s) after st02: {ns_check.stdout}"
+          print(f"OK: st02 verified (infra={len(infra)}, workflows={len(wfs)}, full_exec={len(full_exec)}).")
+          PY
+
+      - name: Run st96 Cohort reclaim & full-anonymization scraper round-trip
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/e2e-st96-scrape /tmp/e2e-st96-dict.txt
+
+          python3 deploy/scripts/testrunner.py \
+            testscenarios/self-tests/st96-full-anonymization-cohort-reclaim \
+            --resource-profile small \
+            --namespace kueue-optimizer-e2e-st96 \
+            --port 16496 \
+            --scrape-output-dir /tmp/e2e-st96-scrape \
+            --scrape-full-anonymization \
+            --scrape-dictionary-file /tmp/e2e-st96-dict.txt \
+            --scraper-bin ./scraper/cluster-scraper \
+            2>&1 | tee "${DIAG_DIR}/st96.log"
+
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import stat
+          import subprocess
+
+          log_text = Path(os.environ["DIAG_DIR"], "st96.log").read_text(encoding="utf-8")
+          assert "Workflows Submitted     : 12/12" in log_text, "Expected 12/12 submitted workflows in st96"
+          assert "finished=12" in log_text, "Expected finished=12 workloads in st96"
+          assert "failed=0" in log_text, "Expected failed=0 pods in st96"
+          assert "Control Plane Health" not in log_text, "Unexpected control plane health issue in st96"
+          m_ev = re.search(r"Total Evictions\s*\|\s*kueue_evicted_workloads_total\s*\|\s*(\d+)", log_text)
+          assert m_ev and int(m_ev.group(1)) >= 1, f"Expected Cohort reclaim eviction(s) in st96, match={m_ev}"
+          m_rec = re.search(r"Total Reclaims\s*\|\s*kueue_preempted_workloads_total\s*\|\s*(\d+)", log_text)
+          assert m_rec and int(m_rec.group(1)) >= 1, f"Expected >=1 Cohort reclaim in st96, match={m_rec}"
+
+          scrape_dir = Path("/tmp/e2e-st96-scrape")
+          forbidden_tokens = (
+              "cohort-enterprise-ai",
+              "cq-research-gpu",
+              "cq-ads-serving",
+              "org-ml-research",
+              "org-ads-ranking",
+              "lq-research-main",
+              "lq-ads-prod",
+              "rf-v7x-shared",
+              "res-pretrain",
+              "ads-eval",
+              "rj-pretrain-worker",
+              "rj-ads-eval",
+          )
+          for fname in ("infra.json", "workflows.json", "execution-time.json"):
+              raw = (scrape_dir / fname).read_text(encoding="utf-8")
+              lines = [l for l in raw.splitlines() if l.strip()]
+              assert lines, f"Expected non-empty {fname}"
+              for line in lines:
+                  json.loads(line)
+              for tok in forbidden_tokens:
+                  assert tok not in raw, f"Plaintext token {tok!r} leaked into anonymized {fname}"
+
+          dict_path = Path("/tmp/e2e-st96-dict.txt")
+          assert dict_path.is_file(), "Expected dictionary file to be created"
+          mode = stat.S_IMODE(dict_path.stat().st_mode)
+          assert mode == 0o600, f"Expected dictionary mode 0600, got {oct(mode)}"
+          dict_text = dict_path.read_text(encoding="utf-8")
+          for expected_orig in ("cohort-enterprise-ai", "cq-research-gpu", "cq-ads-serving", "org-ml-research"):
+              assert expected_orig in dict_text, f"Expected {expected_orig!r} mapping in dictionary"
+
+          ns_check = subprocess.run(
+              ["kubectl", "get", "ns", "-l", "kueue-optimizer.gke.io/chamber=true", "-o", "name"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          assert not ns_check.stdout.strip(), f"Leftover chamber namespace(s) after st96: {ns_check.stdout}"
+          print(f"OK: st96 verified (evictions={m_ev.group(1)}, zero leaks, dictionary mode 0600).")
+          PY
+
+      - name: Collect cluster diagnostics on failure
+        if: failure()
+        run: |
+          set +e
+          mkdir -p "${DIAG_DIR}"
+          kubectl get nodes -o wide > "${DIAG_DIR}/nodes.txt" 2>&1
+          kubectl get ns -o wide > "${DIAG_DIR}/namespaces.txt" 2>&1
+          kubectl get pods -A -o wide > "${DIAG_DIR}/pods.txt" 2>&1
+          kubectl get events -A --sort-by=.lastTimestamp > "${DIAG_DIR}/events.txt" 2>&1
+          for ns in $(kubectl get ns -l kueue-optimizer.gke.io/chamber=true -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+            kubectl -n "${ns}" describe pods > "${DIAG_DIR}/describe-${ns}.txt" 2>&1
+            for pod in $(kubectl -n "${ns}" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+              kubectl -n "${ns}" logs "${pod}" --all-containers --tail=200 > "${DIAG_DIR}/logs-${ns}-${pod}.txt" 2>&1
+            done
+          done
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-single-cluster-diagnostics
+          path: /tmp/e2e-diagnostics-single
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Delete kind cluster
+        if: always()
+        run: kind delete cluster --name "${KIND_CLUSTER_NAME}" || true
+
+  e2e-multikueue:
+    name: "E2E: MultiKueue 1+2 federation"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      KIND_CLUSTER_NAME: kueue-opt-e2e-mk
+      DIAG_DIR: /tmp/e2e-diagnostics-mk
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python environment
+        uses: ./.github/actions/setup-python-env
+        with:
+          install-pyyaml: "true"
+          verify-cli: "true"
+
+      - name: Create kind cluster
+        uses: ./.github/actions/setup-kind
+        with:
+          cluster-name: kueue-opt-e2e-mk
+
+      - name: Run mk01 MultiKueue 1+2 federation E2E
+        run: |
+          set -euo pipefail
+          mkdir -p "${DIAG_DIR}"
+
+          python3 deploy/scripts/testrunner.py \
+            testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline \
+            --resource-profile small \
+            --namespace-prefix ci-mk01 \
+            --base-port 16450 \
+            --metrics-json-out "${DIAG_DIR}/mk01-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/mk01.log"
+
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          report = json.loads(Path(os.environ["DIAG_DIR"], "mk01-metrics.json").read_text(encoding="utf-8"))
+          meta = report["metadata"]
+          dispatch = report["dispatchSummary"]
+
+          assert meta["workerCount"] == 2, f"Expected 2 workers, got {meta['workerCount']}"
+          assert meta["jobsetCount"] == 12, f"Expected 12 JobSets, got {meta['jobsetCount']}"
+          assert not meta.get("collectionWarnings"), f"Unexpected collectionWarnings: {meta.get('collectionWarnings')}"
+          assert dispatch["totalNodes"] == 8, f"Expected 8 total simulated worker nodes, got {dispatch['totalNodes']}"
+          assert dispatch["totalWorkerFinished"] == 12, f"Expected 12 finished on workers, got {dispatch['totalWorkerFinished']}"
+          assert dispatch["totalEvicted"] == 0, f"Expected 0 worker evictions, got {dispatch['totalEvicted']}"
+          assert dispatch["minWorkerAdmitted"] >= 1, (
+              f"Expected both workers to receive admissions, got dispatchSummary={dispatch}"
+          )
+
+          ns_check = subprocess.run(
+              ["kubectl", "get", "ns", "-l", "kueue-optimizer.gke.io/chamber=true", "-o", "name"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          assert not ns_check.stdout.strip(), f"Leftover chamber namespace(s) after mk01: {ns_check.stdout}"
+          print(
+              f"OK: mk01 verified (workers={meta['workerCount']}, finished={dispatch['totalWorkerFinished']}, "
+              f"min_worker_adm={dispatch['minWorkerAdmitted']}, evicted={dispatch['totalEvicted']})."
+          )
+          PY
+
+      - name: Collect cluster diagnostics on failure
+        if: failure()
+        run: |
+          set +e
+          mkdir -p "${DIAG_DIR}"
+          kubectl get nodes -o wide > "${DIAG_DIR}/nodes.txt" 2>&1
+          kubectl get ns -o wide > "${DIAG_DIR}/namespaces.txt" 2>&1
+          kubectl get pods -A -o wide > "${DIAG_DIR}/pods.txt" 2>&1
+          kubectl get events -A --sort-by=.lastTimestamp > "${DIAG_DIR}/events.txt" 2>&1
+          for ns in $(kubectl get ns -l kueue-optimizer.gke.io/chamber=true -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+            kubectl -n "${ns}" describe pods > "${DIAG_DIR}/describe-${ns}.txt" 2>&1
+            for pod in $(kubectl -n "${ns}" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+              kubectl -n "${ns}" logs "${pod}" --all-containers --tail=200 > "${DIAG_DIR}/logs-${ns}-${pod}.txt" 2>&1
+            done
+          done
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-multikueue-diagnostics
+          path: /tmp/e2e-diagnostics-mk
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Delete kind cluster
+        if: always()
+        run: kind delete cluster --name "${KIND_CLUSTER_NAME}" || true
