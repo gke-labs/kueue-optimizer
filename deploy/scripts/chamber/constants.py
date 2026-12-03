@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 from typing import Any
@@ -27,6 +28,19 @@ SCRIPT_PATH = SCRIPT_DIR / "chamber_common.py"
 DEPLOY_DIR = SCRIPT_DIR.parent
 ROOT_DIR = DEPLOY_DIR.parent
 
+SCHEMA_CONTRACT_PATH = ROOT_DIR / "scraper" / "contract.json"
+SCHEMA_CONTRACT: dict[str, Any] = json.loads(SCHEMA_CONTRACT_PATH.read_text(encoding="utf-8"))
+
+CORE_SYSTEM_NAMESPACES: frozenset[str] = frozenset(SCHEMA_CONTRACT["coreSystemNamespaces"])
+CHAMBER_INFRA_NAMESPACE: str = str(SCHEMA_CONTRACT["chamberInfraNamespace"])
+SYSTEM_NAMESPACES: frozenset[str] = CORE_SYSTEM_NAMESPACES | frozenset({str(SCHEMA_CONTRACT["defaultNamespace"])})
+SAT_SYSTEM_NAMESPACES: frozenset[str] = CORE_SYSTEM_NAMESPACES | frozenset({CHAMBER_INFRA_NAMESPACE})
+LEAKED_RUNTIME_ANNOTATIONS: frozenset[str] = frozenset(SCHEMA_CONTRACT["leakedRuntimeAnnotations"])
+CONTRACT_EVENT_TYPES: frozenset[str] = frozenset(SCHEMA_CONTRACT["eventTypes"])
+CONTRACT_EXECUTION_EVENT_TYPES: frozenset[str] = frozenset(SCHEMA_CONTRACT["executionEventTypes"])
+CONTRACT_WORKLOAD_STATES: frozenset[str] = frozenset(SCHEMA_CONTRACT["workloadStates"])
+CONTRACT_INTERRUPTION_REASONS: frozenset[str] = frozenset(SCHEMA_CONTRACT["interruptionReasons"])
+
 DEFAULT_CHAMBER_NAMESPACE = "kueue-optimizer-chamber-01"
 DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX = "kueue-optimizer-mk"
 DEFAULT_MULTIKUEUE_ADMISSION_CHECK_NAME = "multikueue-ac"
@@ -37,7 +51,7 @@ DEFAULT_MULTIKUEUE_MIN_WORKER_LOST_WALL_SEC = 1.0
 DEFAULT_MULTIKUEUE_MIN_GC_INTERVAL_WALL_SEC = 1.0
 DEFAULT_MULTIKUEUE_ORIGIN = "multikueue"
 DEFAULT_MULTIKUEUE_DISPATCHER_NAME = "kueue.x-k8s.io/multikueue-dispatcher-all-at-once"
-DEFAULT_INFRA_PODS_NAMESPACE = "infra-pods"
+DEFAULT_INFRA_PODS_NAMESPACE = CHAMBER_INFRA_NAMESPACE
 DEFAULT_FLAVOR_NAME = "default-flavor"
 DEFAULT_TOPOLOGY_NAME = "default-topology"
 DEFAULT_PAUSE_IMAGE = "registry.k8s.io/pause:3.10"

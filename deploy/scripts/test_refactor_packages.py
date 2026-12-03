@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -29,17 +30,21 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from chamber.cli import managed_chamber
+from chamber import constants as chamber_constants
 from chamber.lifecycle import ChamberManager
 import demo
 from metrics.aggregations import _index_quota_series_by_resource
+from metrics import saturation as metrics_saturation
 from metrics.saturation import (
     _aggregate_cluster_capacity,
     _index_pods_by_owner,
     completed_effective_duration,
 )
 from chamber.parsers import sanitize_k8s_name
+from runner import validation as runner_validation
 from runner.validation import (
     MAX_K8S_NAME_LEN,
+    _inject_pod_execution_time_and_sanitize_workflow,
     _max_workflow_name_len,
     _prepare_kueue_or_ns_doc,
     _prepare_node_manifest,
@@ -435,6 +440,85 @@ class MetricsQuotaIndexTests(unittest.TestCase):
             {"cpu": {10.0: {("org", "cq-a:f1"): 4.0}, 20.0: {("org", "cq-a:f1"): 8.0}}},
         )
         self.assertEqual(cohort_names, {"cpu": {"org"}})
+
+
+class SchemaContractParityTests(unittest.TestCase):
+    def test_chamber_constants_match_scraper_contract_json(self) -> None:
+        raw_contract = json.loads((REPO_ROOT / "scraper" / "contract.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(chamber_constants.SCHEMA_CONTRACT, raw_contract)
+        self.assertEqual(chamber_constants.CORE_SYSTEM_NAMESPACES, frozenset(raw_contract["coreSystemNamespaces"]))
+        self.assertEqual(chamber_constants.CHAMBER_INFRA_NAMESPACE, raw_contract["chamberInfraNamespace"])
+        self.assertEqual(chamber_constants.DEFAULT_INFRA_PODS_NAMESPACE, raw_contract["chamberInfraNamespace"])
+        self.assertEqual(chamber_constants.LEAKED_RUNTIME_ANNOTATIONS, frozenset(raw_contract["leakedRuntimeAnnotations"]))
+        self.assertEqual(chamber_constants.CONTRACT_EVENT_TYPES, frozenset(raw_contract["eventTypes"]))
+        self.assertEqual(chamber_constants.CONTRACT_EXECUTION_EVENT_TYPES, frozenset(raw_contract["executionEventTypes"]))
+        self.assertEqual(chamber_constants.CONTRACT_WORKLOAD_STATES, frozenset(raw_contract["workloadStates"]))
+        self.assertEqual(chamber_constants.CONTRACT_INTERRUPTION_REASONS, frozenset(raw_contract["interruptionReasons"]))
+
+        # Verify module-level re-exports stay wired to chamber.constants
+        self.assertIs(runner_validation.SYSTEM_NAMESPACES, chamber_constants.SYSTEM_NAMESPACES)
+        self.assertIs(runner_validation.LEAKED_RUNTIME_ANNOTATIONS, chamber_constants.LEAKED_RUNTIME_ANNOTATIONS)
+        self.assertIs(metrics_saturation.SAT_SYSTEM_NAMESPACES, chamber_constants.SAT_SYSTEM_NAMESPACES)
+
+    def test_system_namespace_set_memberships(self) -> None:
+        expected_core = frozenset({"kube-system", "kube-public", "kube-node-lease", "kueue-system", "jobset-system"})
+        self.assertEqual(chamber_constants.CORE_SYSTEM_NAMESPACES, expected_core)
+        self.assertEqual(chamber_constants.SYSTEM_NAMESPACES, expected_core | {"default"})
+        self.assertEqual(chamber_constants.SAT_SYSTEM_NAMESPACES, expected_core | {"infra-pods"})
+        self.assertIn("default", chamber_constants.SYSTEM_NAMESPACES)
+        self.assertNotIn("infra-pods", chamber_constants.SYSTEM_NAMESPACES)
+        self.assertIn("infra-pods", chamber_constants.SAT_SYSTEM_NAMESPACES)
+        self.assertNotIn("default", chamber_constants.SAT_SYSTEM_NAMESPACES)
+
+    def test_validation_strips_original_owner_runtime_annotations(self) -> None:
+        drifted_keys = (
+            "kueue-optimizer.gke.io/original-owner-name",
+            "kueue-optimizer.gke.io/original-owner-kind",
+        )
+        for key in drifted_keys:
+            self.assertIn(key, runner_validation.LEAKED_RUNTIME_ANNOTATIONS)
+
+        raw_job = {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {
+                "name": "contract-job",
+                "namespace": "team-a",
+                "labels": {"kueue.x-k8s.io/queue-name": "lq"},
+                "annotations": {
+                    "kueue-optimizer.gke.io/original-owner-name": "leaked-job",
+                    "kueue-optimizer.gke.io/original-owner-kind": "Job",
+                    "kueue.x-k8s.io/podset-required-topology": "rack",
+                },
+            },
+            "spec": {
+                "suspend": True,
+                "parallelism": 1,
+                "completions": 1,
+                "template": {
+                    "metadata": {
+                        "annotations": {
+                            "kueue-optimizer.gke.io/original-owner-name": "leaked-job",
+                            "kueue-optimizer.gke.io/original-owner-kind": "Job",
+                            "kueue.x-k8s.io/podset-required-topology": "rack",
+                        },
+                    },
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [{"name": "c", "resources": {"requests": {"cpu": "1"}}}],
+                    },
+                },
+            },
+        }
+        sanitized, _ = _inject_pod_execution_time_and_sanitize_workflow(raw_job, "10", 10.0, 10.0)
+        top_ann = sanitized["metadata"]["annotations"]
+        tpl_ann = sanitized["spec"]["template"]["metadata"]["annotations"]
+        for key in drifted_keys:
+            self.assertNotIn(key, top_ann)
+            self.assertNotIn(key, tpl_ann)
+        self.assertEqual(top_ann.get("kueue.x-k8s.io/podset-required-topology"), "rack")
+        self.assertEqual(tpl_ann.get("kueue.x-k8s.io/podset-required-topology"), "rack")
 
 
 if __name__ == "__main__":

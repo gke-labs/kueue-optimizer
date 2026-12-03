@@ -100,6 +100,9 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   ├── scraper.go                                 # Periodic + watch recorder, t0 barrier & workload/Deployment tracking
 │   ├── sanitize.go                                # Spec/config sanitization & per-run HMAC-SHA256 anonymization
 │   ├── types.go                                   # NDJSON event envelopes & payload types
+│   ├── contract.json                              # Shared Go/Python schema contract (enums, system namespaces & leaked annotations)
+│   ├── contract.go                                # Embedded contract.json loader for the Go scraper & sanitizer
+│   ├── contract_test.go                           # Go parity tests against contract.json
 │   ├── scraper_test.go                            # Go unit tests for scraping, sanitization & anonymization
 │   ├── README.md                                  # Scraper usage, CLI flags & read-only RBAC guide
 │   └── SCRAPER-SCHEMA.md                          # Field-by-field JSON Lines schema specification
