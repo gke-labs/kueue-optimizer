@@ -1,12 +1,12 @@
-# Test Scenario Summary: `full-anonymization-cohort-reclaim`
+# Test Scenario Summary: `st96-full-anonymization-cohort-reclaim`
 
-> **Auto-generated scenario analysis** from [`testscenarios/full-anonymization-cohort-reclaim/infra.json`](./infra.json), [`testscenarios/full-anonymization-cohort-reclaim/workflows.json`](./workflows.json), and [`testscenarios/full-anonymization-cohort-reclaim/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st96-full-anonymization-cohort-reclaim/infra.json`](./infra.json), [`testscenarios/self-tests/st96-full-anonymization-cohort-reclaim/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st96-full-anonymization-cohort-reclaim/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
 
 ## 1. Scenario Overview
 
 | Dimension | Summary |
 | :--- | :--- |
-| **Scenario Directory** | `testscenarios/full-anonymization-cohort-reclaim` |
+| **Scenario Directory** | `testscenarios/self-tests/st96-full-anonymization-cohort-reclaim` |
 | **Raw Event Counts** | `infra.json`: **19** events · `workflows.json`: **12** events · `execution-time.json`: **24** events |
 | **Cluster Capacity** | **8 nodes** · `128 cores` · `512 GiB` · `32` `google.com/tpu` (1 distinct node group) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
@@ -212,10 +212,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py --scenario testscenarios/full-anonymization-cohort-reclaim --speedup 0.097 --duration 5m
+python3 deploy/scripts/testrunner.py --scenario testscenarios/self-tests/st96-full-anonymization-cohort-reclaim --speedup 0.097 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py --scenario testscenarios/full-anonymization-cohort-reclaim --speedup 0.048 --duration 10m
+python3 deploy/scripts/testrunner.py --scenario testscenarios/self-tests/st96-full-anonymization-cohort-reclaim --speedup 0.048 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

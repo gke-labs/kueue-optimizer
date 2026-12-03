@@ -1,233 +1,156 @@
 # kueue-optimizer
 
-Agentic evolutionary optimization and deterministic replay evaluation chambers for Kubernetes [Kueue](https://kueue.sigs.k8s.io/), [JobSet](https://jobset.sigs.k8s.io/), and Workload-Aware Scheduling (WAS).
+A fast, isolated sandbox for testing, benchmarking, and optimizing Kubernetes [Kueue](https://kueue.sigs.k8s.io/), [JobSet](https://jobset.sigs.k8s.io/), Topology-Aware Scheduling (TAS), and MultiKueue — **built to be driven by an AI coding agent such as Gemini CLI, Antigravity, or Claude Code**.
 
-`kueue-optimizer` deploys self-contained **`kueue-optimizer` evaluation chambers** (`--namespace kueue-optimizer-chamber-<id>`) inside an existing host Kubernetes cluster to replay sanitized cluster traces and synthetic scenarios against real Kueue and JobSet controllers, evaluate custom Kueue builds via an isolated per-chamber in-memory container registry, and compute aggregated Prometheus and physical cluster saturation metrics.
+Instead of experimenting on a live GPU/TPU cluster or waiting hours for real jobs to finish, `kueue-optimizer` spins up self-contained **`kueue-optimizer` chambers** inside an existing Kubernetes cluster. Each chamber runs **real** Kueue and JobSet controllers on top of simulated KWOK nodes, replays real (optionally anonymized) or synthetic cluster traffic in accelerated time, and measures quota utilization, wait times, evictions, and effective saturation (goodput).
 
----
-
-## Architecture
-
-Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster control plane inside a single host Kubernetes namespace (default: `kueue-optimizer-chamber-01`):
-
-| Host Cluster Resource | Image | Role |
-| :--- | :--- | :--- |
-| `Deployment/kwok-registry` & `Service/kwok-registry` (`Service/registry`) | `mirror.gcr.io/library/registry:2` | Ephemeral per-chamber OCI Distribution v2 registry backed by kernel `tmpfs` RAM (`emptyDir: { medium: Memory, sizeLimit: 4Gi }`) on `NodePort 30500 + (port - 16443)` for isolated ad-hoc Kueue builds |
-| `Deployment/kwok-etcd` & `Service/kwok-etcd` | `registry.k8s.io/etcd:3.6.10-0` | Backing datastore for `kwok-kube-apiserver` |
-| `Deployment/kwok-kube-apiserver` & `Service/kwok-kube-apiserver` | `registry.k8s.io/kube-apiserver:v1.36.4` | Virtual cluster API server (`:6443`) |
-| `Deployment/kwok-kube-controller-manager` | `registry.k8s.io/kube-controller-manager:v1.36.4` | Reconciles Deployments, ReplicaSets, Jobs, Pods, Namespaces, ServiceAccounts, and garbage collection inside the chamber |
-| `Deployment/kwok-kube-scheduler` | `registry.k8s.io/kube-scheduler:v1.36.4` | Schedules Pods onto simulated KWOK `Node`s inside the chamber |
-| `Deployment/kwok-controller` & `Service/kwok-controller` | `registry.k8s.io/kwok/kwok:v0.8.0` | Bootstraps KWOK CRDs, Node/Pod `Stage` rules (finite pods run for `kueue-optimizer.gke.io/pod-execution-time-seconds` and exit with code `0`; pods that fail first, for example on a failed node, stay `Failed`; finite `t0` pods start their countdown when the replay clock starts; serving pods carrying `kueue-optimizer.gke.io/long-running-pod: "true"` stay running until scaled down, upgraded, preempted, or deleted), and simulated `Node`s |
-| `Deployment/jobset-controller-manager` & `Service/kwok-jobset` | `us-central1-docker.pkg.dev/k8s-staging-images/jobset/jobset:main` | Bootstraps JobSet CRDs and webhooks into `kwok-kube-apiserver`, then runs JobSet `/manager` |
-| `Deployment/kueue-controller-manager` & `Service/kwok-kueue` | `us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:main` | Bootstraps Kueue CRDs, visibility `APIService`, and webhooks into `kwok-kube-apiserver`, then runs Kueue `/manager` with Preemption-Based Fair Sharing enabled by default (`--no-fair-sharing` to switch to Classical Preemption, or any custom image pushed into the chamber's `kwok-registry`) |
-| `Deployment/prometheus` & `Service/prometheus` (`Service/kwok-prometheus`) | `quay.io/prometheus/prometheus:v3.15.1` | Scrapes Kueue metrics (`https://kwok-kueue:8443/metrics`) every `10s` by default into an in-memory TSDB and exposes an HTTP query API (`:9090`). `testrunner.py` auto-selects `2s` for planned replays `<= 120s` on both single-chamber and MultiKueue scenario directories when neither `--scrape-interval` nor `PROMETHEUS_SCRAPE_INTERVAL` is set and `--skip-chamber-deploy` is not used (reused chambers keep their deployed interval; longer replays, `demo.py`, and `multikueue_demo.py` keep `10s`; see [`TESTRUNNER.md`](TESTRUNNER.md)) |
+> **Looking for architecture specs, exact container images, directory layout, per-chamber sizing, or manual CLI flags?** See [`DETAILS.md`](DETAILS.md) and [`TESTRUNNER.md`](TESTRUNNER.md).
 
 ---
 
-## Directory Structure
+## Built for AI Coding Agents (Prompt-Driven Workflow)
 
-```text
-.
-├── AGENTS.md                                      # Repository engineering & AI agent instructions
-├── README.md                                      # Architecture overview, directory map & quick-start guide
-├── TESTRUNNER.md                                  # Reference guide for testrunner.py & kueue_metrics_report.py (Sections 5.1–5.4)
-├── Makefile                                       # Chamber deployment, scenario replay, demo, scraper & test targets
-├── LICENSE                                        # Apache 2.0 license
-├── go.work                                        # Go workspace configuration (scraper/)
-├── go.work.sum                                    # Go workspace dependency checksums
-├── pyproject.toml                                 # Ruff lint & Python 3.12+ configuration
-├── deploy/                                        # Chamber Kustomize manifests & Python orchestration tooling
-│   ├── kustomization.yaml                         # Default entrypoint (namespace: kueue-optimizer-chamber-01 + sample queues)
-│   ├── base/                                      # Core per-chamber control-plane manifests, configs & bootstrap CRDs
-│   ├── overlays/with-sample-queues/               # Sample Namespace, ResourceFlavor, ClusterQueue & LocalQueue
-│   └── scripts/
-│       ├── chamber/                               # Shared chamber package (constants, parsers, YAML, PKI, manifests, k8s client, registry, lifecycle, multikueue, scenario helpers, CLI)
-│       ├── metrics/                               # Prometheus client, catalog, table formatting, Sections 5.1–5.3 aggregations, Section 5.4 saturation & MultiKueue fleet aggregation
-│       ├── runner/                                # Scenario validation, single/MultiKueue loaders, per-chamber controller config, MultiKueue t0 bootstrap, cluster-scraper control, terminal outlines & timed replay engines
-│       ├── scenario_readme/                       # Scenario analysis, histograms & Markdown README section renderers
-│       ├── chamber_common.py                      # CLI entrypoint & backwards-compatible re-export facade for chamber/
-│       ├── chamber_registry.py                    # Per-chamber in-memory OCI registry CLI (status/push/build-kueue/delete/gc)
-│       ├── testrunner.py                          # End-to-end single & MultiKueue scenario replay & evaluation CLI entrypoint
-│       ├── kueue_metrics_report.py                # Aggregated Prometheus & physical saturation reporter CLI (Sections 5.1–5.4)
-│       ├── multikueue_metrics_report.py           # Aggregated MultiKueue worker fleet & management metrics reporter CLI
-│       ├── demo.py                                # Synthetic 10-node, 20-JobSet smoke test & demo runner
-│       ├── multikueue_demo.py                     # MultiKueue federation orchestrator & demo (1 manager + N workers x 8 nodes, 60 JobSets)
-│       ├── generate_scenario_readme.py            # Auto-generates & drift-checks per-scenario README.md summaries (--all, --check, or single cluster dir)
-│       ├── generate.sh                            # Regenerates embedded manifests from ./kwok, ./kueue, and ./jobset
-│       ├── test_chamber_orchestration.py          # Unit tests for chamber orchestration, PKI, YAML, signals & registry checks
-│       ├── test_chamber_r2_fixes.py               # Regression tests for chamber lifecycle, k8s client, PKI, registry & MultiKueue demo fixes
-│       ├── test_chamber_registry.py               # Unit tests for per-chamber OCI registry & NodePort allocation
-│       ├── test_kueue_metrics_report.py           # Unit tests for Sections 5.1–5.4 metrics & saturation accounting
-│       ├── test_loader.py                         # Focused unit tests for scenario loader invariants & time scaling
-│       ├── test_loader_r2_fixes.py                # Regression tests for loader, MultiKueue loader, bootstrap, validation & controller config fixes
-│       ├── test_metrics_r2_fixes.py               # Regression tests for saturation, aggregations, MultiKueue metrics & report CLI fixes
-│       ├── test_multikueue.py                     # Unit tests for MultiKueue federation wiring, demo CLI & worker stats aggregation
-│       ├── test_multikueue_testrunner.py          # Unit tests for MultiKueue testrunner loader, t0 bootstrap, replay & 30-scenario suite
-│       ├── test_refactor_packages.py              # Unit tests for chamber, metrics, runner & scenario_readme package boundaries
-│       ├── test_replay_reliability.py             # Unit tests for replay reliability, Node updates, fail-fast HTTP, signals & duration parsing
-│       ├── test_replay_timing_and_health.py       # Unit tests for TTL/deadline scaling, FIFO tier spacing, t0 lag compensation & control-plane health
-│       └── test_testrunner_and_readme.py          # Unit tests for testrunner, generate_scenario_readme & shared helpers
-├── testscenarios/
-│   ├── demo/                                      # Baseline 3-file scenario bundle (infra.json, workflows.json, execution-time.json, README.md, AGENTS.md)
-│   ├── full-anonymization-cohort-reclaim/         # Full-anonymization round-trip scenario: multi-NS Cohort borrowing & reclaim
-│   ├── full-anonymization-deployment-ns-selector/ # Full-anonymization round-trip scenario: ClusterQueue namespaceSelector, Deployment Upgrade & batch Job
-│   ├── full-anonymization-dual-flavor-tas-t0/     # Full-anonymization round-trip scenario: dual ResourceFlavors, 7-level TAS, t0 PodGroup & infra-pods
-│   ├── self-tests/                                # 95-scenario deterministic self-test suite (st01–st95) & generators
-│   │   ├── AGENTS.md                              # Paired cross-examination instructions for st01–st95
-│   │   ├── README.md                              # Catalog & pairing matrix for all 95 self-test scenarios
-│   │   ├── generate_self_test_suite.py            # Main generator & --check drift verifier (make self-tests / make self-tests-check)
-│   │   ├── scale_scenarios.py                     # Scale & live-scraper scenario definitions (st46–st60)
-│   │   ├── failure_preemption_scenarios.py        # Node failure, waitForPodsReady & partial-execution definitions (st61–st75)
-│   │   ├── kueue_config_scenarios.py              # Declarative Kueue Configuration scenario definitions (st76–st80)
-│   │   ├── deployment_scenarios.py                # Deployment lifecycle scraping/replay scenario definitions (st81–st90)
-│   │   ├── hashing_scenarios.py                   # Anonymization & sensitive-data hashing (--hash-names) definitions (st91–st95)
-│   │   └── st01-... .. st95-.../                  # Generated 3-file bundles + README.md + AGENTS.md per scenario
-│   └── self-test-multikueue/                      # 30-scenario deterministic MultiKueue self-test suite (mk01–mk30) & generators
-│       ├── AGENTS.md                              # Paired cross-examination instructions & 8-chamber concurrency guide for mk01–mk30
-│       ├── README.md                              # Catalog & cluster topology index for all 30 MultiKueue scenarios
-│       ├── generate_multikueue_self_test_suite.py # Main MultiKueue generator & --check drift verifier (make self-tests-multikueue)
-│       ├── mk_advanced_scenarios.py               # Management preemption, TAS vs No-TAS, Fair Sharing & failure/scraper definitions (mk16–mk30)
-│       ├── mk_helpers.py                          # Deterministic MultiKueue event builders (management/worker/t0/Pod/TAS/Configuration)
-│       └── mk01-... .. mk30-.../                  # Generated 1+N cluster subdirectories + README.md + AGENTS.md per scenario
-├── scraper/                                       # Live Kubernetes & Kueue cluster trace scraper & sanitizer (Go)
-│   ├── .go-version                                # Pinned Go toolchain version for scraper/
-│   ├── go.mod                                     # Go module definition & dependencies
-│   ├── go.sum                                     # Go module dependency checksums
-│   ├── main.go                                    # CLI flags & entrypoint for cluster-scraper
-│   ├── scraper.go                                 # Periodic + watch recorder, t0 barrier & workload/Deployment tracking
-│   ├── sanitize.go                                # Spec/config sanitization & per-run HMAC-SHA256 anonymization
-│   ├── types.go                                   # NDJSON event envelopes & payload types
-│   ├── scraper_test.go                            # Go unit tests for scraping, sanitization & anonymization
-│   ├── README.md                                  # Scraper usage, CLI flags & read-only RBAC guide
-│   └── SCRAPER-SCHEMA.md                          # Field-by-field JSON Lines schema specification
-├── skills/                                        # Repository agent skills
-│   ├── chamber-evaluation/SKILL.md                # Chamber execution, per-chamber registry & controlled A/B testing protocol
-│   ├── generate-testscenario/SKILL.md             # Parametric scenario authoring & validation workflow
-│   └── multikueue-chambers/SKILL.md               # MultiKueue multi-chamber federation setup & worker metrics aggregation
-└── docs/
-    └── contributing.md                            # Contribution guidelines & CLA instructions
-```
+`kueue-optimizer` is meant to be used with **Gemini CLI**, **Antigravity**, or **Claude Code** running on top of this repository. You describe what you want to test or optimize in plain English; the agent uses the repository's built-in [`AGENTS.md`](AGENTS.md) instructions and [`skills/`](skills/) (`chamber-evaluation`, `generate-testscenario`, `multikueue-chambers`) to:
+
+1. Stand up separate, isolated `kueue-optimizer` chambers for each arm so Prometheus counters and controller state never bleed between runs.
+2. Replay your scenario with controlled single-variable changes.
+3. Build and load experimental Kueue source patches into each chamber's ephemeral in-memory registry (`kwok-registry`) without pushing to external registries.
+4. Read and compare the aggregated metrics report (quota utilization, queue wait times by priority, evictions/reclaims, and uninterrupted effective saturation), highlight regressions and trade-offs, and propose the next iteration.
+5. Stage the results under gitignored [`my-experiments/`](my-experiments/README.md) (`my-experiments/<YYYYMMDD>-<slug>/`) with audience-tailored reports, failed-iteration notes, pinned versions, deployable YAML artifacts, and self-contained patches (leaving `deploy/` and `kueue/` clean).
+6. Clean up every chamber namespace when finished.
 
 ---
 
-## Prerequisites
+## What You Can Do
 
-- **`kubectl`** (`v1.30+` with built-in `kubectl kustomize`) configured against a host Kubernetes cluster (each chamber requests `6,885m` / `6.89 vCPU` and `10,366Mi` / `10.12 GiB` in `deploy/base/*.yaml`; budget `~8` vCPUs and `~12 GiB` free per concurrent chamber and keep at most `8` concurrent active chambers total).
-- **`python3`** (`3.12+`) with **`PyYAML`** (`pip install pyyaml`, required by `deploy/scripts/`), and **`openssl`** (used to generate ephemeral per-chamber TLS PKI at deploy time).
-- **`go`** (`1.27.3+`, optional — required when building/testing/vetting `scraper/` or building custom Kueue binaries), **`ruff`** (optional — used by `make lint` / `make check` for Python linting under `deploy/scripts/`, `pip install ruff`), and **`docker`** (optional — required only when pushing custom Kueue images to a chamber's in-memory `kwok-registry`).
+| Use Case | What It Covers |
+| :--- | :--- |
+| **Compare Kueue policies (side-by-side testing)** | Test different configurations in parallel isolated chambers — quota allocation, preemption settings, fair-sharing weights, `borrowingLimit` / `lendingLimit`, queueing strategies, and other queue or controller settings. |
+| **Scrape and replay production traces** | Use the built-in read-only `cluster-scraper` to capture a live cluster into a 3-file trace bundle (`infra.json`, `workflows.json`, `execution-time.json`). Keep all scheduling details intact for internal analysis, or enable anonymization (`--hash-names` / `--full-anonymization`) when sharing traces externally. Replay accelerated without real accelerators — for example, a **12-hour trace in ~20 minutes** (`--speedup`). |
+| **Iteratively optimize a target metric with agents** | Let an AI agent explore what improves a specific metric on your cluster — for example, lowering the preemption rate by proposing multiple configuration options and evaluating each of them against your production scrape in isolated chambers. |
+| **Certify a new version of Kueue** | Validate an upcoming Kueue release against your own environment and traffic trace to confirm it introduces no regressions compared to your previously used version. |
+| **Test custom Kueue code changes** | Prototype a scheduler or preemption patch in a local `./kueue` checkout and benchmark it head-to-head against upstream Kueue using the per-chamber in-memory registry. |
+| **Evaluate MultiKueue federations** | Spin up 1 management chamber + `N` worker chambers in the same host cluster to test cross-cluster dispatching, heterogeneous worker pools, preemption, and worker outages. |
 
 ---
 
-## Quick Start
+## Traces & Experiments (Safe Local Workspaces)
 
-### 1. Replay a 3-File Scenario Bundle (`deploy/scripts/testrunner.py`)
+Two top-level directories are ignored by Git (via [`.gitignore`](.gitignore)) so captured production data, private metrics, dictionaries, and experiment outputs do not leak accidentally. Note that `.gitignore` only prevents accidental Git commits: in the prompt-driven flow, the AI coding agent reads the trace files, so plaintext workload, queue, and namespace names and labels are sent to the configured model provider. Scrape with `--full-anonymization` (keeping the local dictionary file outside `--output-dir`) whenever you do not want those identifiers sent to the model provider.
 
-`deploy/scripts/testrunner.py` deploys an isolated **`kueue-optimizer` chamber**, recreates the cluster topology and queues from `infra.json`, replays `workflows.json` with durations from `execution-time.json`, prints the **Sections `5.1`–`5.4`** evaluation report via `deploy/scripts/kueue_metrics_report.py`, and cleans up the chamber namespace automatically:
+- **[`my-scrapes/`](my-scrapes/README.md) — Captured cluster traces:** A trace is a portable directory of three JSON Lines files captured by the read-only Go `cluster-scraper` (or generated synthetically):
+  - **`infra.json`** — Nodes, namespaces, topologies, resource flavors, cohorts, queues, optional Kueue `Configuration`, node failures, and initial `t0` running pods.
+  - **`workflows.json`** — Workload arrivals and lifecycle updates (`JobSet`, `Job`, `Deployment`, `PodGroup`, `RayJob`, `RayCluster`, `LeaderWorkerSet`, `Pod`).
+  - **`execution-time.json`** — Observed admission and full or interrupted execution durations so simulated pods run for realistic lengths.
+- **[`my-experiments/`](my-experiments/README.md) — Structured, reproducible experiments:** By default, agents stage every investigation in `my-experiments/<YYYYMMDD>-<short-kebab-slug>/` following [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md) and [`my-experiments/_template/`](my-experiments/_template/README.md). Each experiment folder contains:
+  - **Plain-language, critical reports** — `EXECUTIVE_SUMMARY.md` (leadership scorecard & trade-offs), `ENGINEER_SUMMARY.md` (mechanism, failed ideas & Day-2 ops), `DETAILED_REPORT.md` (full run tables & threats to validity), and a navigation `README.md`. Negative and inconclusive results are preserved alongside improvements.
+  - **Reproducibility files** — `SETUP.md`, pinned commits/images/flags in `config/versions.env`, complete manifests in `config/`, and self-contained patches (`kueue.patch` and optional `kueue-optimizer.patch`) so the main repository stays clean.
+  - **Deployable `artifacts/`** — When recommending configuration options, numbered `kubectl apply`-ready YAML bundles (`artifacts/option-<N>-<slug>/`) and field-by-field `config-diff-vs-default.md` tables.
+
+---
+
+## Getting Started (Prompt-Driven)
+
+### 1. Prepare Your Tools
+
+- **`kubectl`**, **`python3` (3.12+)** with **`PyYAML`**, **`openssl`**, and **`go`** (to build `cluster-scraper`). See [`DETAILS.md#prerequisites`](DETAILS.md#prerequisites) for exact versions and optional tools (`docker`, `ruff`).
+- **An AI coding agent** — **Gemini CLI**, **Antigravity**, or **Claude Code**.
+
+### 2. Clone the Repo & Scrape a Cluster Trace
+
+Clone the repository, point `kubectl` at the cluster you want to analyze (read-only RBAC is sufficient; see [`scraper/README.md`](scraper/README.md)), and capture a trace into gitignored `my-scrapes/my-trace/` (or skip this step and start with `testscenarios/demo`):
 
 ```bash
-# Inspect scenario timeline, node capacity, and queue hierarchy offline (no cluster needed):
+git clone <repo-url>
+cd kueue-optimizer
+
+make scraper-build
+
+# Run detached in the background so the capture survives SSH/terminal disconnects
+# (log and PID files stay outside --output-dir; increase --duration, e.g. 12h, for longer traces):
+nohup ./scraper/cluster-scraper \
+  --duration 1h \
+  --output-dir ./my-scrapes/my-trace \
+  > /tmp/cluster-scraper.log 2>&1 < /dev/null &
+echo $! > /tmp/cluster-scraper.pid
+
+# Optional: anonymize workloads, queues, cohorts, flavors, and tenant namespaces for external sharing
+# (keep the local dictionary file outside --output-dir, e.g. in gitignored my-experiments/):
+# nohup ./scraper/cluster-scraper \
+#   --duration 1h \
+#   --full-anonymization \
+#   --dictionary-file ./my-experiments/my-trace-dict.txt \
+#   --output-dir ./my-scrapes/my-trace \
+#   > /tmp/cluster-scraper.log 2>&1 < /dev/null &
+# echo $! > /tmp/cluster-scraper.pid
+
+# Monitor progress or check status (to stop early and flush cleanly, use SIGTERM — not kill -9):
+tail -f /tmp/cluster-scraper.log
+# ps -p "$(cat /tmp/cluster-scraper.pid)"
+# kill -TERM "$(cat /tmp/cluster-scraper.pid)"
+
+# Once the scraper exits, generate the scenario summary README:
+python3 deploy/scripts/generate_scenario_readme.py ./my-scrapes/my-trace
+```
+
+### 3. Set Up a Host Cluster for Chambers
+
+Create or select a **separate, CPU-only host Kubernetes cluster** (do not run chambers on your production cluster; no real GPUs or TPUs are needed) and switch your `kubectl` context to it:
+
+- Ensure your user/context can create and delete namespaces and workloads on the host cluster.
+- Size the host cluster for the number of chambers you want to run in parallel — budget **`~8 vCPU` and `~12 GiB` RAM per concurrent chamber** (up to `8` concurrent chambers; exact `deploy/base/*.yaml` requests are listed in [`DETAILS.md#prerequisites`](DETAILS.md#prerequisites)). For example, running 4 parallel chambers works well on a `32+ vCPU / 48+ GiB` cluster (or an autoscaling node pool).
+
+### 4. Launch Your Agent & Prompt It
+
+Start **Gemini CLI**, **Antigravity**, or **Claude Code** inside `kueue-optimizer/`. Auto-discovery varies by tool (for example, Claude Code defaults to `CLAUDE.md`, Gemini CLI defaults to `GEMINI.md`, and nested `my-experiments/AGENTS.md` or top-level `skills/` may not load automatically at session start). If your agent does not load them automatically, tell it in your first message to read [`AGENTS.md`](AGENTS.md), [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md), and the relevant workflow under [`skills/`](skills/).
+
+Then describe your optimization goal in plain English — for example:
+
+> "Using `my-scrapes/my-trace`, reduce the number of preemptions by changing the Kueue configuration (such as quota allocation, borrowing/lending limits, fair-sharing weights, or preemption settings), while keeping or lowering the wait time for the highest-priority jobs and keeping cluster saturation. Run up to 3 parallel chambers lasting 10 minutes each, spend up to 2 hours on optimization, and report progress every 15 minutes."
+
+Once those instruction files are loaded, you don't need to spell out the evaluation plumbing in your prompt — guided by [`AGENTS.md`](AGENTS.md), [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md), and [`skills/`](skills/), the agent automatically evaluates each candidate side by side against the baseline in separate isolated chambers, stages the full experiment (reports, failed attempts, trade-offs, pinned versions, and ready-to-apply YAML diffs) under `my-experiments/`, and cleans up the chamber namespaces when done.
+
+### 5. Review the Experiment Output
+
+When the agent finishes, open `my-experiments/<YYYYMMDD>-<slug>/`:
+
+- Start with `README.md` and `EXECUTIVE_SUMMARY.md` for the metric scorecard, trade-offs, and simulation caveats.
+- Read `ENGINEER_SUMMARY.md` for how the winning option works, what failed and why, and Day-2 operational notes (or `DETAILED_REPORT.md` for every chamber run).
+- Inspect `artifacts/option-<N>-<slug>/` for standalone YAML manifests, `config-diff-vs-default.md`, and any option-specific `kueue.patch`.
+- Use `SETUP.md` and `config/versions.env` to reproduce any run later.
+
+Because both `my-scrapes/` and `my-experiments/<YYYYMMDD>-<slug>/` are gitignored, your traces, metrics, and dictionaries remain local and are protected from accidental commits.
+
+### Optional: Running Directly Without an Agent
+
+Every underlying script also works directly from the command line. For example:
+
+```bash
+# Offline structural check (no cluster needed):
 python3 deploy/scripts/testrunner.py testscenarios/demo --dry-run
 
-# Deploy an isolated chamber, replay testscenarios/demo at 2x speedup, evaluate, and clean up:
-python3 deploy/scripts/testrunner.py testscenarios/demo \
-  --namespace kueue-optimizer-chamber-demo \
-  --port 16450 \
-  --speedup 2
-
-# Compare StrictFIFO (Arm A) vs. BestEffortFIFO (Arm B) in separate isolated chambers:
-python3 deploy/scripts/testrunner.py testscenarios/demo \
-  --namespace kueue-optimizer-chamber-arm-a --port 16451 --speedup 2 --strict-fifo
-
-python3 deploy/scripts/testrunner.py testscenarios/demo \
-  --namespace kueue-optimizer-chamber-arm-b --port 16452 --speedup 2 --best-effort-fifo
+# Deploy a chamber, replay at 2x speed, print Sections 5.1–5.4, and clean up:
+python3 deploy/scripts/testrunner.py testscenarios/demo --namespace kueue-optimizer-chamber-demo --port 16450 --speedup 2
 ```
 
-### 2. Evaluate Custom or Patched Kueue Builds via Per-Chamber In-Memory Registry
+See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefile-workflows) for custom Kueue builds, MultiKueue runs, live scraping, and test/drift-check commands.
 
-Every chamber includes an ephemeral in-memory OCI registry (`kwok-registry`) backed by kernel `tmpfs` RAM so custom Kueue images never need to be pushed to external registries:
+---
 
-```bash
-# Evaluate a local Docker image in an isolated chamber:
-python3 deploy/scripts/testrunner.py testscenarios/demo \
-  --namespace kueue-optimizer-chamber-exp1 --port 16453 \
-  --kueue-image my-local-kueue:dev --speedup 2
+## Documentation Map
 
-# Or build Kueue directly from a local ./kueue checkout, push to kwok-registry, and evaluate:
-python3 deploy/scripts/testrunner.py testscenarios/demo \
-  --namespace kueue-optimizer-chamber-exp2 --port 16454 \
-  --kueue-build-dir ./kueue --speedup 2
-```
-
-### 3. Run the Standalone Synthetic Demo (`deploy/scripts/demo.py`)
-
-```bash
-# Deploy a chamber, create 10 simulated KWOK nodes (4 CPU / 16Gi), submit 20 JobSets,
-# print the Kueue metrics report, and tear down the chamber:
-python3 deploy/scripts/demo.py
-
-# Or via Make:
-make demo NAMESPACE=kueue-optimizer-chamber-01
-```
-
-### 4. Run a MultiKueue Multi-Chamber Federation (`deploy/scripts/multikueue_demo.py`)
-
-See [`skills/multikueue-chambers/SKILL.md`](skills/multikueue-chambers/SKILL.md) for the full MultiKueue federation setup, cross-chamber networking, standalone metrics aggregation, and troubleshooting guide:
-
-```bash
-# Deploy 1 management chamber + 3 worker chambers (8x 4 CPU / 16Gi nodes each),
-# wire cross-chamber MultiKueue connectivity, submit 60 JobSets to management for worker execution,
-# aggregate fleet & per-worker statistics via multikueue_metrics_report.py, and clean up:
-python3 deploy/scripts/multikueue_demo.py
-
-# Or via Make:
-make multikueue-demo WORKERS=3 NODES=8 JOBSETS=60
-
-# Spin up & connect 1 manager + N worker chambers only (keeps chambers running for custom JobSets):
-python3 deploy/scripts/multikueue_demo.py --setup-only --workers 3 --nodes 8
-
-# Both multikueue_demo.py --setup-only and testrunner.py --no-cleanup close their background
-# port-forwards on exit; restart port-forwarding in another terminal before running kubectl:
-make port-forward NAMESPACE=kueue-optimizer-mk-mgr LOCAL_APISERVER_PORT=16443
-
-# Tear down the federation chambers when finished:
-make multikueue-demo-clean WORKERS=3
-
-# Replay a multi-cluster MultiKueue scenario bundle (auto-detected via management/infra.json + workers):
-python3 deploy/scripts/testrunner.py \
-  testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline \
-  --namespace-prefix mk01 --base-port 16450
-```
-
-### 5. Scrape a Live Cluster into a Replayable Scenario (`scraper/`)
-
-See [`scraper/README.md`](scraper/README.md) and [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) for capturing sanitized `infra.json`, `workflows.json`, and `execution-time.json` traces from an existing Kubernetes + Kueue cluster:
-
-```bash
-make scraper-build
-./scraper/cluster-scraper --duration 30m --hash-names --output-dir ./testscenarios/captured-run
-# Or anonymize ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and tenant Namespaces too,
-# saving a local confidential deanonymization dictionary:
-./scraper/cluster-scraper --duration 30m --full-anonymization --dictionary-file /tmp/anon-dict.txt --output-dir ./testscenarios/captured-run
-python3 deploy/scripts/generate_scenario_readme.py ./testscenarios/captured-run
-```
-
-### 6. Run Unit Tests, Lint & Drift Checks
-
-```bash
-# Run all Python and Go unit tests:
-make test
-
-# Run Ruff lint checks over deploy/scripts/:
-make lint
-
-# Verify the 95-scenario single-cluster suite, 30-scenario MultiKueue suite, and all scenario READMEs:
-make self-tests-check
-make self-tests-multikueue-check
-make scenario-readmes-check
-
-# Or run the full aggregate verification pipeline (test + lint + all drift checks):
-make check
-```
+| Document | Contents |
+| :--- | :--- |
+| [`DETAILS.md`](DETAILS.md) | Chamber architecture & container images, full directory layout, exact host prerequisites & per-chamber sizing, and full manual CLI / `Makefile` workflows |
+| [`TESTRUNNER.md`](TESTRUNNER.md) | Complete `testrunner.py` CLI flags, controller-config precedence, `2s` auto-scrape behavior, and how to read report Sections `5.1`–`5.4` |
+| [`scraper/README.md`](scraper/README.md) | Live cluster trace scraper usage, CLI flags, anonymization options, and read-only RBAC |
+| [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) | Field-by-field JSON Lines specification for `infra.json`, `workflows.json`, and `execution-time.json` |
+| [`AGENTS.md`](AGENTS.md) | Repository engineering rules and AI agent guidelines |
+| [`skills/`](skills/) | Agent workflows: [`chamber-evaluation`](skills/chamber-evaluation/SKILL.md), [`generate-testscenario`](skills/generate-testscenario/SKILL.md), and [`multikueue-chambers`](skills/multikueue-chambers/SKILL.md) |
+| [`my-experiments/README.md`](my-experiments/README.md) | Default gitignored workspace, reproducibility standard ([`AGENTS.md`](my-experiments/AGENTS.md)), and `_template/` skeleton for staging experiments |
+| [`my-scrapes/README.md`](my-scrapes/README.md) | Local gitignored workspace for captured cluster traces |
+| [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) | 98-scenario deterministic single-cluster self-test suite (`st01`–`st98`) |
+| [`testscenarios/self-test-multikueue/README.md`](testscenarios/self-test-multikueue/README.md) | 30-scenario deterministic MultiKueue self-test suite (`mk01`–`mk30`) |
 
 ---
 

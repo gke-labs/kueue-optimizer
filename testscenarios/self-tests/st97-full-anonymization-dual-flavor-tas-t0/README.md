@@ -1,12 +1,12 @@
-# Test Scenario Summary: `full-anonymization-dual-flavor-tas-t0`
+# Test Scenario Summary: `st97-full-anonymization-dual-flavor-tas-t0`
 
-> **Auto-generated scenario analysis** from [`testscenarios/full-anonymization-dual-flavor-tas-t0/infra.json`](./infra.json), [`testscenarios/full-anonymization-dual-flavor-tas-t0/workflows.json`](./workflows.json), and [`testscenarios/full-anonymization-dual-flavor-tas-t0/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0/infra.json`](./infra.json), [`testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
 
 ## 1. Scenario Overview
 
 | Dimension | Summary |
 | :--- | :--- |
-| **Scenario Directory** | `testscenarios/full-anonymization-dual-flavor-tas-t0` |
+| **Scenario Directory** | `testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0` |
 | **Raw Event Counts** | `infra.json`: **25** events · `workflows.json`: **8** events · `execution-time.json`: **14** events |
 | **Cluster Capacity** | **8 nodes** · `192 cores` · `768 GiB` · `16` `google.com/tpu` (2 distinct node groups) |
 | **Topology Configuration** | **1** `Topology` CRD(s) (`tas-7level-tree`) |
@@ -309,10 +309,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py --scenario testscenarios/full-anonymization-dual-flavor-tas-t0 --speedup 0.040 --duration 5m
+python3 deploy/scripts/testrunner.py --scenario testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --speedup 0.040 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py --scenario testscenarios/full-anonymization-dual-flavor-tas-t0 --speedup 0.020 --duration 10m
+python3 deploy/scripts/testrunner.py --scenario testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --speedup 0.020 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

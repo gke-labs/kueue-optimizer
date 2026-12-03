@@ -83,8 +83,10 @@ At startup, `cluster-scraper` prints a configuration banner summarizing the scra
 
 ### Basic Run (Default Kubeconfig, Run Until `Ctrl+C`)
 
+Write captures under the repository's gitignored [`../my-scrapes/`](../my-scrapes/README.md) directory so production cluster data is not accidentally committed:
+
 ```bash
-./cluster-scraper --output-dir ./traces/run-01
+./cluster-scraper --output-dir ../my-scrapes/run-01
 ```
 
 ### Bounded Scrape with Custom Interval and Anonymized Names
@@ -97,7 +99,7 @@ Scrape every `30s` for `1h` using a specific kubeconfig and anonymize all worklo
   --interval 30s \
   --duration 1h \
   --hash-names \
-  --output-dir ./traces/prod-capture
+  --output-dir ../my-scrapes/prod-capture
 ```
 
 ### Running Directly via `go run`
