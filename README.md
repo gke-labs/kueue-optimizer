@@ -13,10 +13,11 @@ Instead of experimenting on a live GPU/TPU cluster or waiting hours for real job
 `kueue-optimizer` is meant to be used with **Gemini CLI**, **Antigravity**, or **Claude Code** running on top of this repository. You describe what you want to test or optimize in plain English; the agent uses the repository's built-in [`AGENTS.md`](AGENTS.md) instructions and [`skills/`](skills/) (`chamber-evaluation`, `generate-testscenario`, `multikueue-chambers`) to:
 
 1. Stand up separate, isolated `kueue-optimizer` chambers for each arm so Prometheus counters and controller state never bleed between runs.
-2. Replay your scenario (single-cluster or MultiKueue) with controlled single-variable changes.
+2. Replay your scenario with controlled single-variable changes.
 3. Build and load experimental Kueue source patches into each chamber's ephemeral in-memory registry (`kwok-registry`) without pushing to external registries.
 4. Read and compare the aggregated metrics report (quota utilization, queue wait times by priority, evictions/reclaims, and uninterrupted effective saturation), highlight regressions and trade-offs, and propose the next iteration.
-5. Clean up every chamber namespace when finished.
+5. Stage the results under gitignored [`my-experiments/`](my-experiments/README.md) (`my-experiments/<YYYYMMDD>-<slug>/`) with audience-tailored reports, failed-iteration notes, pinned versions, deployable YAML artifacts, and self-contained patches (leaving `deploy/` and `kueue/` clean).
+6. Clean up every chamber namespace when finished.
 
 ---
 
@@ -33,13 +34,18 @@ Instead of experimenting on a live GPU/TPU cluster or waiting hours for real job
 
 ---
 
-## From Production Cluster to Replayable Chamber
+## Traces & Experiments (Safe Local Workspaces)
 
-A trace is a portable directory of three JSON Lines files captured by the read-only Go `cluster-scraper` (or generated synthetically):
+Two top-level directories are ignored by Git (via [`.gitignore`](.gitignore)) so captured production data, private metrics, dictionaries, and experiment outputs do not leak accidentally:
 
-- **`infra.json`** — Nodes, namespaces, topologies, resource flavors, cohorts, queues, optional Kueue `Configuration`, node failures, and initial `t0` running pods.
-- **`workflows.json`** — Workload arrivals and lifecycle updates (`JobSet`, `Job`, `Deployment`, `PodGroup`, `RayJob`, `RayCluster`, `LeaderWorkerSet`, `Pod`).
-- **`execution-time.json`** — Observed admission and full or interrupted execution durations so simulated pods run for realistic lengths.
+- **[`my-scrapes/`](my-scrapes/README.md) — Captured cluster traces:** A trace is a portable directory of three JSON Lines files captured by the read-only Go `cluster-scraper` (or generated synthetically):
+  - **`infra.json`** — Nodes, namespaces, topologies, resource flavors, cohorts, queues, optional Kueue `Configuration`, node failures, and initial `t0` running pods.
+  - **`workflows.json`** — Workload arrivals and lifecycle updates (`JobSet`, `Job`, `Deployment`, `PodGroup`, `RayJob`, `RayCluster`, `LeaderWorkerSet`, `Pod`).
+  - **`execution-time.json`** — Observed admission and full or interrupted execution durations so simulated pods run for realistic lengths.
+- **[`my-experiments/`](my-experiments/README.md) — Structured, reproducible experiments:** By default, agents stage every investigation in `my-experiments/<YYYYMMDD>-<short-kebab-slug>/` following [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md) and [`my-experiments/_template/`](my-experiments/_template/README.md). Each experiment folder contains:
+  - **Plain-language, critical reports** — `EXECUTIVE_SUMMARY.md` (leadership scorecard & trade-offs), `ENGINEER_SUMMARY.md` (mechanism, failed ideas & Day-2 ops), `DETAILED_REPORT.md` (full run tables & threats to validity), and a navigation `README.md`. Negative and inconclusive results are preserved alongside improvements.
+  - **Reproducibility files** — `SETUP.md`, pinned commits/images/flags in `config/versions.env`, complete manifests in `config/`, and self-contained patches (`kueue.patch` and optional `kueue-optimizer.patch`) so the main repository stays clean.
+  - **Deployable `artifacts/`** — When recommending configuration options, numbered `kubectl apply`-ready YAML bundles (`artifacts/option-<N>-<slug>/`) and field-by-field `config-diff-vs-default.md` tables.
 
 ---
 
@@ -52,7 +58,7 @@ A trace is a portable directory of three JSON Lines files captured by the read-o
 
 ### 2. Clone the Repo & Scrape a Cluster Trace
 
-Clone the repository, point `kubectl` at the cluster you want to analyze (read-only RBAC is sufficient; see [`scraper/README.md`](scraper/README.md)), and capture a trace into `testscenarios/my-trace/` (or skip this step and start with `testscenarios/demo`):
+Clone the repository, point `kubectl` at the cluster you want to analyze (read-only RBAC is sufficient; see [`scraper/README.md`](scraper/README.md)), and capture a trace into gitignored `my-scrapes/my-trace/` (or skip this step and start with `testscenarios/demo`):
 
 ```bash
 git clone <repo-url>
@@ -64,17 +70,17 @@ make scraper-build
 # (log and PID files stay outside --output-dir; increase --duration, e.g. 12h, for longer traces):
 nohup ./scraper/cluster-scraper \
   --duration 1h \
-  --output-dir ./testscenarios/my-trace \
+  --output-dir ./my-scrapes/my-trace \
   > /tmp/cluster-scraper.log 2>&1 < /dev/null &
 echo $! > /tmp/cluster-scraper.pid
 
 # Optional: anonymize workloads, queues, cohorts, flavors, and tenant namespaces for external sharing
-# (keep the local dictionary file outside --output-dir):
+# (keep the local dictionary file outside --output-dir, e.g. in gitignored my-experiments/):
 # nohup ./scraper/cluster-scraper \
 #   --duration 1h \
 #   --full-anonymization \
-#   --dictionary-file /tmp/anon-dict.txt \
-#   --output-dir ./testscenarios/my-trace \
+#   --dictionary-file ./my-experiments/my-trace-dict.txt \
+#   --output-dir ./my-scrapes/my-trace \
 #   > /tmp/cluster-scraper.log 2>&1 < /dev/null &
 # echo $! > /tmp/cluster-scraper.pid
 
@@ -84,7 +90,7 @@ tail -f /tmp/cluster-scraper.log
 # kill -TERM "$(cat /tmp/cluster-scraper.pid)"
 
 # Once the scraper exits, generate the scenario summary README:
-python3 deploy/scripts/generate_scenario_readme.py ./testscenarios/my-trace
+python3 deploy/scripts/generate_scenario_readme.py ./my-scrapes/my-trace
 ```
 
 ### 3. Set Up a Host Cluster for Chambers
@@ -96,11 +102,24 @@ Create or select a **separate, CPU-only host Kubernetes cluster** (do not run ch
 
 ### 4. Launch Your Agent & Prompt It
 
-Start **Gemini CLI**, **Antigravity**, or **Claude Code** inside `kueue-optimizer/`. The agent automatically reads [`AGENTS.md`](AGENTS.md) and discovers the workflows under [`skills/`](skills/).
+Start **Gemini CLI**, **Antigravity**, or **Claude Code** inside `kueue-optimizer/`. The agent automatically reads [`AGENTS.md`](AGENTS.md), [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md), and the workflows under [`skills/`](skills/).
 
 Then describe your optimization goal in plain English — for example:
 
-> "Using `testscenarios/my-trace`, reduce the number of preemptions by changing the Kueue configuration (such as quota allocation, borrowing/lending limits, fair-sharing weights, or preemption settings) or introducing a preemption configuration, while keeping or lowering the wait time for the highest-priority jobs and keeping cluster saturation. Evaluate each candidate side by side against the baseline in separate isolated chambers, summarize the metrics and trade-offs, and provide the resulting YAML diff."
+> "Using `my-scrapes/my-trace`, reduce the number of preemptions by changing the Kueue configuration (such as quota allocation, borrowing/lending limits, fair-sharing weights, or preemption settings) or introducing a preemption configuration, while keeping or lowering the wait time for the highest-priority jobs and keeping cluster saturation. Run up to 3 parallel chambers lasting 10 minutes each, spend up to 2 hours on optimization, and report progress every 15 minutes."
+
+You don't need to spell out the evaluation plumbing in your prompt — guided by [`AGENTS.md`](AGENTS.md), [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md), and [`skills/`](skills/), the agent automatically evaluates each candidate side by side against the baseline in separate isolated chambers, stages the full experiment (reports, failed attempts, trade-offs, pinned versions, and ready-to-apply YAML diffs) under `my-experiments/`, and cleans up the chamber namespaces when done.
+
+### 5. Review the Experiment Output
+
+When the agent finishes, open `my-experiments/<YYYYMMDD>-<slug>/`:
+
+- Start with `README.md` and `EXECUTIVE_SUMMARY.md` for the metric scorecard, trade-offs, and simulation caveats.
+- Read `ENGINEER_SUMMARY.md` for how the winning option works, what failed and why, and Day-2 operational notes (or `DETAILED_REPORT.md` for every chamber run).
+- Inspect `artifacts/option-<N>-<slug>/` for standalone YAML manifests, `config-diff-vs-default.md`, and any option-specific `kueue.patch`.
+- Use `SETUP.md` and `config/versions.env` to reproduce any run later.
+
+Because both `my-scrapes/` and `my-experiments/<YYYYMMDD>-<slug>/` are gitignored, your traces, metrics, and dictionaries remain local and are protected from accidental commits.
 
 ### Optional: Running Directly Without an Agent
 
@@ -128,6 +147,8 @@ See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefil
 | [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) | Field-by-field JSON Lines specification for `infra.json`, `workflows.json`, and `execution-time.json` |
 | [`AGENTS.md`](AGENTS.md) | Repository engineering rules and AI agent guidelines |
 | [`skills/`](skills/) | Agent workflows: [`chamber-evaluation`](skills/chamber-evaluation/SKILL.md), [`generate-testscenario`](skills/generate-testscenario/SKILL.md), and [`multikueue-chambers`](skills/multikueue-chambers/SKILL.md) |
+| [`my-experiments/README.md`](my-experiments/README.md) | Default gitignored workspace, reproducibility standard ([`AGENTS.md`](my-experiments/AGENTS.md)), and `_template/` skeleton for staging experiments |
+| [`my-scrapes/README.md`](my-scrapes/README.md) | Local gitignored workspace for captured cluster traces |
 | [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) | 98-scenario deterministic single-cluster self-test suite (`st01`–`st98`) |
 | [`testscenarios/self-test-multikueue/README.md`](testscenarios/self-test-multikueue/README.md) | 30-scenario deterministic MultiKueue self-test suite (`mk01`–`mk30`) |
 

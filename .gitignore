@@ -8,3 +8,9 @@
 /scraper/vendor/
 __pycache__/
 *.py[cod]
+/my-experiments/*
+!/my-experiments/README.md
+!/my-experiments/AGENTS.md
+!/my-experiments/_template/
+/my-scrapes/*
+!/my-scrapes/README.md

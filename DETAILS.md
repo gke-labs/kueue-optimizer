@@ -103,6 +103,18 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   ├── chamber-evaluation/SKILL.md                # Chamber execution, per-chamber registry & controlled A/B testing protocol
 │   ├── generate-testscenario/SKILL.md             # Parametric scenario authoring & validation workflow
 │   └── multikueue-chambers/SKILL.md               # MultiKueue multi-chamber federation setup & worker metrics aggregation
+├── my-experiments/                                # Default gitignored workspace for user experiments & dictionaries (only README.md, AGENTS.md & _template/ tracked)
+│   ├── AGENTS.md                                  # Experiment naming, patch isolation, version-pinning & critical reporting standard
+│   ├── README.md                                  # Standard experiment folder structure, template index & reproduction workflow
+│   └── _template/                                 # Starter skeleton copied into my-experiments/<YYYYMMDD>-<short-kebab-slug>/
+│       ├── README.md                              # Experiment overview & report-suite hub template
+│       ├── SETUP.md                               # Step-by-step chamber reproduction runbook template
+│       ├── kueue.patch                            # Patch header template against pinned upstream Kueue commit
+│       └── config/
+│           ├── experiment-config.yaml             # Example Kueue manifest template
+│           └── versions.env                       # Pinned commit SHAs, container images & testrunner parameters template
+├── my-scrapes/                                    # Local gitignored space for scraped cluster traces (only README.md tracked)
+│   └── README.md                                  # Placeholder documenting gitignore isolation
 └── docs/
     └── contributing.md                            # Contribution guidelines & CLA instructions
 ```
