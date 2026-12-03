@@ -42,6 +42,8 @@ import json
 import math
 from pathlib import Path
 import random
+import sys
+import tempfile
 from typing import Any
 
 
@@ -890,14 +892,45 @@ def main() -> None:
         default=Path(__file__).resolve().parent,
         help="Destination directory for infra.json, workflows.json, and execution-time.json.",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Generate into a temporary directory and fail if any committed JSONL file differs.",
+    )
     args = parser.parse_args()
 
     out_dir: Path = args.output_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     infra_events = build_infra()
     wf_events, exec_events, specs = build_workloads()
 
+    if args.check:
+        expected_files = (
+            ("infra.json", infra_events),
+            ("workflows.json", wf_events),
+            ("execution-time.json", exec_events),
+        )
+        drifted: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for fname, records in expected_files:
+                gen_path = tmp_dir / fname
+                _write_jsonl(gen_path, records)
+                cur_path = out_dir / fname
+                if not cur_path.exists():
+                    drifted.append(f"{fname} (missing)")
+                elif cur_path.read_bytes() != gen_path.read_bytes():
+                    drifted.append(f"{fname} (content mismatch)")
+        if drifted:
+            print(
+                f"DRIFT DETECTED in {out_dir}: {', '.join(drifted)}. "
+                "Re-run: python3 testscenarios/sample-scrape/generate_scenario.py",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(f"OK: {out_dir} matches generate_scenario.py byte-for-byte (3/3 JSONL files).")
+        return
+
+    out_dir.mkdir(parents=True, exist_ok=True)
     _write_jsonl(out_dir / "infra.json", infra_events)
     _write_jsonl(out_dir / "workflows.json", wf_events)
     _write_jsonl(out_dir / "execution-time.json", exec_events)

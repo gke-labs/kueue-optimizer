@@ -18,6 +18,6 @@ Compares `artifacts/option-3-rebalanced-fair-sharing-befifo/` against the unmodi
 | All `20` `ClusterQueue`s | `spec.fairSharing.weight` | `"0.5"` (hero) / `"2"` (non-hero) | `"1"` | Removes anti-hero weighting inside cohorts. |
 | All `20` `ClusterQueue`s | `spec.preemption.withinClusterQueue` | `LowerPriority` | `LowerPriority` | Unchanged. |
 | All `20` `ClusterQueue`s | `spec.preemption.reclaimWithinCohort` | `Any` | `LowerPriority` | Prevents lower-priority arrivals from reclaiming quota out from under `high` and `herojob` workloads. |
-| All `20` `ClusterQueue`s | `spec.preemption.borrowWithinCohort.policy` | `LowerPriority` | `Never` | Avoids cross-queue borrow preemption churn. |
+| All `20` `ClusterQueue`s | `spec.preemption.borrowWithinCohort.policy` | `LowerPriority` | `Never` | **No effect under Preemption-Based Fair Sharing** (Kueue only reads `borrowWithinCohort` in Classical Preemption; set to `Never` for config hygiene in case Fair Sharing is later disabled). |
 | All `20` `ClusterQueue`s | `lendingLimit` & `borrowingLimit` | `0%`–`50%` lending; `50%` borrowing on non-hero CQs | *(removed / unbounded)* | Unlocks cohort-wide idle capacity. |
 | All `20` `ClusterQueue`s | `nominalQuota` | `128n` / `112n` / `80n` | `200n` / `82n` / `38n` (exact per-CQ table in Option 2 diff) | Gives `cq-alpha-01..03` `56n / 56n / 40n` (`>= 32n`) so `32`-node `herojob`s can reclaim their own nominal quota under `BestEffortFIFO`. |

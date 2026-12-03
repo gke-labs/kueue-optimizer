@@ -19,7 +19,7 @@ Synthetic, 100% generic 320-node TPU v7x benchmark trace designed as a realistic
 - **Offered Load**: Exact `55,296,000` TPU-seconds = **`200.00%`** of `1,280 TPUs × 21,600s` (`13,824,000` node-seconds). Demand is intentionally skewed across cohorts: `cohort-alpha` `63.8%`, `cohort-beta` `25.4%`, `cohort-gamma` `10.9%`.
 - **Intentionally Suboptimal Baseline Settings**:
   - `queueingStrategy: StrictFIFO` on all `20` `ClusterQueue`s (large queued `herojob`s cause head-of-line blocking on `cq-alpha-01..03`, `cq-beta-01..02`, and `cq-gamma-01`).
-  - `preemption`: `withinClusterQueue: LowerPriority`, `reclaimWithinCohort: Any`, `borrowWithinCohort: {policy: LowerPriority}` (borrowing workloads, including `herojob`s, are frequently reclaimed by lower-priority arrivals in lender queues).
+  - `preemption`: `withinClusterQueue: LowerPriority`, `reclaimWithinCohort: Any`, `borrowWithinCohort: {policy: LowerPriority}` (borrowing workloads, including `herojob`s, are frequently reclaimed by lower-priority arrivals in lender queues; note that Kueue ignores `borrowWithinCohort` while Preemption-Based Fair Sharing is enabled, so that field only takes effect if a run switches to Classical Preemption via `--no-fair-sharing`).
   - Inverted Fair Sharing weights: `cohort-alpha: 0.5`, `cohort-beta: 1`, `cohort-gamma: 4`; hero-bearing `ClusterQueue`s use weight `0.5` while non-hero queues use weight `2`.
   - Asymmetric `lendingLimit` / `borrowingLimit` caps: `cohort-gamma` caps lending at `0%` (`cq-gamma-05..06`) or `25%` (`cq-gamma-01..04`); `cohort-alpha` and `cohort-beta` cap lending at `50%`; non-hero queues cap borrowing at `50%` (total lendable quota is `544` TPUs, keeping even `128`-node / `512`-TPU `herojob`s admissible).
   - Mismatched nominal quotas relative to offered load (`cohort-alpha` holds `40.0%` of nominal quota vs. `63.8%` of offered TPU-seconds; `cohort-gamma` holds `25.0%` vs. `10.9%`).
@@ -67,7 +67,7 @@ Reference values captured in a single isolated `kueue-optimizer` chamber coverin
   - `google.com/tpu`: **`EFFECTIVE SAT 53.48%`** (`COMPLETED ONLY 51.01%`, `ACTIVE AT END 2.47%`, `FULL-DUR SAT 57.57%`, `4,205 / 7,861 tpu-h` [`15.14M / 28.30M tpu-s`] original trace time; raw chamber `420.46k / 786.14k tpu-s`).
   - `cpu`: `EFFECTIVE SAT 52.53%` (`COMPLETED ONLY 50.10%`).
   - `memory`: `EFFECTIVE SAT 50.14%` (`COMPLETED ONLY 47.82%`).
-  - The `~23.3 pp` gap between raw allocated quota (`76.82%`) and uninterrupted effective saturation (`53.48%`) reflects compute lost to preemption churn (`784` evictions, especially `60` `herojob` preemptions).
+  - The `~23.3 pp` gap between raw allocated quota (`76.82%`) and uninterrupted effective saturation (`53.48%`) combines **both** preemption churn (`784` evictions, including `60` `herojob` preemptions) **and** compressed pod-lifecycle overhead (`~13 pp` of the `Section 5.1`–`5.4` gap remains even with `0` evictions at `--speedup 36`, so not all `23.3 pp` is recoverable by preemption tuning).
 
 ## 4. Diagnostic Red Flags
 
@@ -85,6 +85,7 @@ All three JSON files are deterministically generated from `testscenarios/sample-
 
 ```bash
 python3 testscenarios/sample-scrape/generate_scenario.py
+python3 testscenarios/sample-scrape/generate_scenario.py --check
 python3 deploy/scripts/generate_scenario_readme.py testscenarios/sample-scrape
 python3 deploy/scripts/generate_scenario_readme.py --all --check
 python3 deploy/scripts/testrunner.py testscenarios/sample-scrape --speedup 36 --duration 600s --dry-run

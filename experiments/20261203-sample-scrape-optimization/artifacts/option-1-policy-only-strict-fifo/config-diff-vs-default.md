@@ -22,7 +22,7 @@ Compares `artifacts/option-1-policy-only-strict-fifo/` against the unmodified ba
 | All `20` `ClusterQueue`s | `spec.fairSharing.weight` | `"0.5"` (hero CQs) / `"2"` (non-hero CQs) | `"1"` | Removes anti-hero queue weighting inside each cohort. |
 | All `20` `ClusterQueue`s | `spec.preemption.withinClusterQueue` | `LowerPriority` | `LowerPriority` | Unchanged. |
 | All `20` `ClusterQueue`s | `spec.preemption.reclaimWithinCohort` | `Any` | `LowerPriority` | Prevents lower-priority arrivals from reclaiming quota out from under borrowing `high` and `herojob` workloads. |
-| All `20` `ClusterQueue`s | `spec.preemption.borrowWithinCohort.policy` | `LowerPriority` | `Never` | Disables cross-queue preemption while borrowing to reduce cascade evictions. |
+| All `20` `ClusterQueue`s | `spec.preemption.borrowWithinCohort.policy` | `LowerPriority` | `Never` | **No effect under Preemption-Based Fair Sharing** (Kueue only reads `borrowWithinCohort` in Classical Preemption; set to `Never` for config hygiene in case Fair Sharing is later disabled). |
 | `cq-alpha-01..07`, `cq-beta-01..07` | `resourceGroups[0].flavors[0].resources[*].lendingLimit` | `50%` of `nominalQuota` | *(removed / unbounded)* | Unlocks idle quota held by head-of-line-blocked queues. |
 | `cq-gamma-01..04` | `resourceGroups[0].flavors[0].resources[*].lendingLimit` | `25%` of `nominalQuota` | *(removed / unbounded)* | Eliminates stranded idle capacity in lightly loaded `cohort-gamma`. |
 | `cq-gamma-05..06` | `resourceGroups[0].flavors[0].resources[*].lendingLimit` | `0` | *(removed / unbounded)* | Eliminates fully locked quota in `cq-gamma-05..06`. |

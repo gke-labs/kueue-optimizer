@@ -33,7 +33,7 @@ Compares `artifacts/option-2-rebalanced-classical-befifo/` against the unmodifie
 | `cq-alpha-05` | `cohort-alpha` | 4.77% | 16 (64) | 16 (64) | 0 |
 | `cq-alpha-06` | `cohort-alpha` | 3.04% | 12 (48) | 10 (40) | -2 |
 | `cq-alpha-07` | `cohort-alpha` | 1.89% | 12 (48) | 6 (24) | -6 |
-| *`cohort-alpha` subtotal* | | *63.77%* | *128 (512)* | *200 (800)* | *+72* |
+| *`cohort-alpha` subtotal* | | *63.75%* | *128 (512)* | *200 (800)* | *+72* |
 | `cq-beta-01` | `cohort-beta` | 7.68% | 24 (96) | 24 (96) | 0 |
 | `cq-beta-02` | `cohort-beta` | 7.70% | 20 (80) | 24 (96) | +4 |
 | `cq-beta-03` | `cohort-beta` | 3.21% | 16 (64) | 10 (40) | -6 |
@@ -49,6 +49,6 @@ Compares `artifacts/option-2-rebalanced-classical-befifo/` against the unmodifie
 | `cq-gamma-05` | `cohort-gamma` | 1.24% | 8 (32) | 4 (16) | -4 |
 | `cq-gamma-06` | `cohort-gamma` | 0.47% | 8 (32) | 4 (16) | -4 |
 | *`cohort-gamma` subtotal* | | *10.89%* | *80 (320)* | *38 (152)* | *-42* |
-| **Total** | | **100.0%** | **320 (1,280)** | **320 (1,280)** | **0** |
+| **Total** | | **100.00%** | **320 (1,280)** | **320 (1,280)** | **0** |
 
-Note: Giving `cq-alpha-01` (`56n`), `cq-alpha-02` (`56n`), and `cq-alpha-03` (`40n`) nominal quota `>= 32` nodes (`128` TPUs) allows `32`-node (`4x4x8`) `herojob` superslices in those queues to reclaim their own nominal quota instead of relying solely on cross-queue borrowing.
+Note: Cohort subtotals (`63.75%`, `25.36%`, `10.89%`) are computed directly from unrounded TPU-seconds and sum to `100.00%`; the independently rounded per-queue values in `cohort-alpha` sum to `63.77%` (`+0.02%` rounding difference). Giving `cq-alpha-01` (`56n`), `cq-alpha-02` (`56n`), and `cq-alpha-03` (`40n`) nominal quota `>= 32` nodes (`128` TPUs) allows `32`-node (`4x4x8`) `herojob` superslices in those queues to reclaim their own nominal quota instead of relying solely on cross-queue borrowing.

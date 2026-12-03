@@ -70,10 +70,12 @@ See [`SETUP.md`](SETUP.md) for the complete step-by-step reproduction guide, uni
 
 ## 5. Quantitative Results (`Sections 5.1`–`5.4`)
 
-| Metric (`kueue_metrics_report.py` Section) | Control (`Arm A`) | Treatment (`Arm B`) | Delta (`Arm B` vs. `Arm A`) |
+*Report all times, evaluation windows, throughput intervals (e.g., completions over `<original trace window>`), and `Sec 5.2` admission wait times in **original (uncompressed) trace time** (`raw_chamber_time × speedup`), stating the `--speedup` factor clearly.*
+
+| Metric (`kueue_metrics_report.py` Section, `<original trace window>`) | Control (`Arm A`) | Treatment (`Arm B`) | Delta (`Arm B` vs. `Arm A`) |
 | :--- | ---: | ---: | ---: |
 | `Sec 5.1` Quota Utilization (`AVG / P50 / P90`) | `...` | `...` | `...` |
-| `Sec 5.2` Admission Wait Time (`P50 / P90 / P99 / AVG`) | `...` | `...` | `...` |
+| `Sec 5.2` Admission Wait Time (`P50 / P90 / P99 / AVG`, original time) | `...` | `...` | `...` |
 | `Sec 5.3` Total Evictions & Unique Evicted Workloads | `...` | `...` | `...` |
 | `Sec 5.4` Effective Uninterrupted Physical Saturation | `...` | `...` | `...` |
 | Custom Experiment Telemetry *(if applicable)* | `...` | `...` | `...` |

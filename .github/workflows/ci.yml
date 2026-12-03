@@ -134,6 +134,7 @@ jobs:
         run: |
           make self-tests-check
           make self-tests-multikueue-check
+          make sample-scrape-check
           make scenario-readmes-check
 
       - name: Verify offline Kustomize renders pure valid YAML

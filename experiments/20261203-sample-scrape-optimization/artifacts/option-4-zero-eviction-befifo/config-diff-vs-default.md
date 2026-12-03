@@ -18,6 +18,6 @@ Compares `artifacts/option-4-zero-eviction-befifo/` against the unmodified basel
 | All `20` `ClusterQueue`s | `spec.fairSharing.weight` | `"0.5"` (hero) / `"2"` (non-hero) | `"1"` | Uniform queue weighting. |
 | All `20` `ClusterQueue`s | `spec.preemption.withinClusterQueue` | `LowerPriority` | `Never` | Disables in-queue preemption; eliminates wasted partial runs at the cost of higher `high`-priority wait time. |
 | All `20` `ClusterQueue`s | `spec.preemption.reclaimWithinCohort` | `Any` | `Never` | Disables cross-queue reclamation preemption. |
-| All `20` `ClusterQueue`s | `spec.preemption.borrowWithinCohort.policy` | `LowerPriority` | `Never` | Disables cross-queue borrow preemption. |
+| All `20` `ClusterQueue`s | `spec.preemption.borrowWithinCohort.policy` | `LowerPriority` | `Never` | **No effect under Preemption-Based Fair Sharing** (and inactive with `reclaimWithinCohort: Never`; set to `Never` for hygiene if Fair Sharing is later disabled). |
 | All `20` `ClusterQueue`s | `lendingLimit` & `borrowingLimit` | `0%`–`50%` lending; `50%` borrowing on non-hero CQs | *(removed / unbounded)* | Enables full work-conserving sharing across all `20` queues. |
 | All `20` `ClusterQueue`s | `nominalQuota` | Baseline (`128n` / `112n` / `80n`) | Unchanged (`128n` / `112n` / `80n`) | No tenant quota renegotiation required. |

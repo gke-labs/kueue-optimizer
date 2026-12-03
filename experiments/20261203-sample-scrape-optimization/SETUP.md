@@ -112,14 +112,38 @@ wait
 
 Note: Because the baseline `hybrid` profile experiences heavy eviction churn (`~622–784` evictions per `6h` trace window), run at least `2`–`3` replicates when evaluating small deltas (`<= 5 pp`). If a chamber encounters a transient `mjobset.kb.io` webhook `connection refused` error immediately after `jobset-controller-manager` rollout, retry that arm in a fresh namespace.
 
+### Reproducing the 11 Exploratory / Ablation Arms (`config/arms/`)
+
+Exact YAML overlays for all `11` non-option arms (`w1-befifo`, `w1-preempt`, `w1-nocaps`, `w1-weights`, `w2-combo-befifo`, `w2-hero-borrow`, `w2-rebal-strict`, `w3-rebal-icqonly`, `w3-hybrid-qs-rebal`, `w3-rebal-afs`, and `w4-befifo-icqonly`) are staged under [`config/arms/`](./config/arms/README.md). Every arm merges onto `testscenarios/sample-scrape/infra.json` using the same helper:
+
+```bash
+ARM="w1-nocaps"  # see config/arms/README.md for all 11 arm IDs
+python3 "${EXP_DIR}/config/apply_option_to_infra.py" \
+  --base-infra "${SCENARIO_PATH}/infra.json" \
+  --option-dir "${EXP_DIR}/config/arms/${ARM}" \
+  --output "${WORK_DIR}/${ARM}.json"
+
+python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+  --infra-file "${WORK_DIR}/${ARM}.json" \
+  --namespace "kueue-optimizer-chamber-${ARM}" \
+  --port 16470 \
+  --kueue-image "${UPSTREAM_KUEUE_IMAGE}" \
+  --speedup "${SPEEDUP}" --duration "${DURATION}" --scrape-interval "${SCRAPE_INTERVAL}"
+
+# For w3-rebal-afs specifically, append the exact AFS flags used during the study
+# (note: testrunner.py divides these original-time flags by --speedup 36, resulting in
+# usageHalfLifeTime=1667ms [raw 60s] and usageSamplingInterval=500ms floor [raw 10s]):
+#   --admission-fair-sharing --afs-usage-half-life 60s --afs-sampling-interval 10s
+```
+
 ## 4. Direct Cluster Application of a Chosen Option (Live Kubernetes Cluster)
 
-Each option directory under `artifacts/` contains complete, zero-ellipsis YAML manifests:
+Each option directory under `artifacts/` contains complete, zero-ellipsis YAML manifests using the synthetic names and nominal quotas of `testscenarios/sample-scrape` (`cq-alpha-01`..`cq-gamma-06`, `cohort-root`/`cohort-alpha`/`cohort-beta`/`cohort-gamma`, `tpu-v7x-flavor`). **Direct `kubectl apply` below applies only to a cluster that mirrors `sample-scrape`.** On any other cluster, running `kubectl apply` directly will create `4` new `Cohort`s and `20` new `ClusterQueue`s without modifying your existing queues — instead, port the relevant policy fields from each option's `config-diff-vs-default.md` onto your own manifests.
 
 ```bash
 OPT_DIR="experiments/20261203-sample-scrape-optimization/artifacts/option-1-policy-only-strict-fifo"
 
-# Dry-run server-side before applying
+# Dry-run server-side before applying (only on a cluster mirroring sample-scrape)
 kubectl apply --dry-run=server -f "${OPT_DIR}/02-cohorts.yaml"
 kubectl apply --dry-run=server -f "${OPT_DIR}/03-clusterqueues.yaml"
 
@@ -128,7 +152,7 @@ kubectl apply -f "${OPT_DIR}/02-cohorts.yaml"
 kubectl apply -f "${OPT_DIR}/03-clusterqueues.yaml"
 ```
 
-Controller-level `Configuration` changes (`01-kueue-configuration.yaml`) must be updated in the Kueue controller manager `ConfigMap` (typically `kueue-manager-config` in `kueue-system`) followed by a rolling restart of `deployment/kueue-controller-manager`. Roll back by re-applying `config/03-baseline-cohorts.yaml`, `config/04-baseline-clusterqueues.yaml`, and `config/01-kueue-configuration.yaml`.
+Controller-level `Configuration` changes (`01-kueue-configuration.yaml`) contain **only** the `fairSharing` stanza (or omit it for Option 2). **Merge** that stanza into your existing Kueue controller manager `ConfigMap` (typically `kueue-manager-config` in `kueue-system`) rather than replacing the entire file — replacing it resets all other fields (such as `integrations.frameworks`, which defaults to `batch/job` only) back to defaults. Follow the `ConfigMap` update with a rolling restart of `deployment/kueue-controller-manager`. Roll back by re-applying `config/03-baseline-cohorts.yaml` and `config/04-baseline-clusterqueues.yaml`, and restoring the previous `fairSharing` stanza from `config/01-kueue-configuration.yaml` (then restarting `deployment/kueue-controller-manager`).
 
 ## 5. Cleanup Verification
 
