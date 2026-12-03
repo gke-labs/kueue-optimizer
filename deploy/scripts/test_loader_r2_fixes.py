@@ -34,10 +34,18 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from chamber.manifests import KueueScenarioConfiguration  # noqa: E402
 from chamber.parsers import normalize_scrape_interval as parser_normalize_scrape_interval  # noqa: E402
-from chamber.scenario import ExecutionTimeIndex, index_execution_times  # noqa: E402
+from chamber.scenario import (  # noqa: E402
+    ExecutionTimeIndex,
+    WorkflowPodTemplate,
+    extract_workflow_podset_shapes,
+    has_kueue_queue_or_domain,
+    index_execution_times,
+    iter_workflow_pod_templates,
+)
 from runner import loader as loader_mod  # noqa: E402
 from runner import multikueue_loader as mk_loader_mod  # noqa: E402
 from runner import outline as outline_mod  # noqa: E402
+from scenario_readme import analysis as readme_analysis_mod  # noqa: E402
 from runner.controller_config import (  # noqa: E402
     has_cli_controller_override,
     resolve_chamber_controller_config,
@@ -70,6 +78,7 @@ from runner.scrape_interval import (  # noqa: E402
 )
 from runner.validation import (  # noqa: E402
     MULTIKUEUE_CONTROLLER_NAME,
+    _extract_existing_pod_exec_seconds,
     _inject_pod_execution_time_and_sanitize_workflow,
 )
 import testrunner  # noqa: E402
@@ -1524,6 +1533,367 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
         self.assertIn(("ns-a", "wl-pre"), captured_filter_names)
         self.assertIn(("ns-a", "wl-mk-copy"), captured_owners)
         self.assertIn(("ns-a", "wl-pre"), captured_owners)
+
+    def test_iter_workflow_pod_templates_covers_all_kinds_and_zero_replicas(self) -> None:
+        pod_tpl = {
+            "metadata": {"annotations": {"kueue-optimizer.gke.io/pod-execution-time-seconds": "25"}},
+            "spec": {"containers": [{"name": "c", "resources": {"requests": {"cpu": "2", "memory": "4Gi"}}}]},
+        }
+        worker_tpl = {
+            "spec": {"containers": [{"name": "w", "resources": {"requests": {"cpu": "1", "memory": "2Gi"}}}]},
+        }
+
+        # JobSet
+        js = {
+            "kind": "JobSet",
+            "spec": {
+                "replicatedJobs": [
+                    {
+                        "name": "driver",
+                        "replicas": 2,
+                        "template": {"spec": {"parallelism": 1, "template": pod_tpl}},
+                    },
+                    {
+                        "name": "worker",
+                        "replicas": 2,
+                        "template": {"spec": {"completions": 3, "template": worker_tpl}},
+                    },
+                ]
+            },
+        }
+        self.assertEqual(
+            [(t.podset_name, t.replicas) for t in iter_workflow_pod_templates(js)],
+            [("driver", 2), ("worker", 6)],
+        )
+
+        # Job
+        job = {"kind": "Job", "spec": {"parallelism": 4, "template": pod_tpl}}
+        self.assertEqual(
+            iter_workflow_pod_templates(job),
+            [WorkflowPodTemplate("main", 4, pod_tpl)],
+        )
+
+        # Deployment (including replicas=0), StatefulSet, ReplicaSet
+        dep_zero = {"kind": "Deployment", "spec": {"replicas": 0, "template": pod_tpl}}
+        self.assertEqual(
+            iter_workflow_pod_templates(dep_zero),
+            [WorkflowPodTemplate("main", 0, pod_tpl)],
+        )
+        self.assertEqual(extract_workflow_podset_shapes(dep_zero), [])
+        self.assertEqual(loader_mod._extract_workflow_podset_templates(dep_zero, "Deployment"), [])
+        self.assertEqual(_extract_existing_pod_exec_seconds(dep_zero), 25.0)
+
+        for kind_name, rep_cnt in (("Deployment", 3), ("StatefulSet", 2), ("ReplicaSet", 5)):
+            obj = {"kind": kind_name, "spec": {"replicas": rep_cnt, "template": worker_tpl}}
+            self.assertEqual(
+                iter_workflow_pod_templates(obj),
+                [WorkflowPodTemplate("main", rep_cnt, worker_tpl)],
+            )
+
+        # LeaderWorkerSet with and without leaderTemplate
+        lws_with_leader = {
+            "kind": "LeaderWorkerSet",
+            "spec": {
+                "replicas": 2,
+                "leaderWorkerTemplate": {
+                    "size": 3,
+                    "leaderTemplate": pod_tpl,
+                    "workerTemplate": worker_tpl,
+                },
+            },
+        }
+        self.assertEqual(
+            iter_workflow_pod_templates(lws_with_leader),
+            [
+                WorkflowPodTemplate("leader", 2, pod_tpl),
+                WorkflowPodTemplate("worker", 4, worker_tpl),
+            ],
+        )
+        lws_without_leader = {
+            "kind": "LeaderWorkerSet",
+            "spec": {
+                "replicas": 2,
+                "leaderWorkerTemplate": {"size": 3, "workerTemplate": worker_tpl},
+            },
+        }
+        self.assertEqual(
+            iter_workflow_pod_templates(lws_without_leader),
+            [WorkflowPodTemplate("main", 6, worker_tpl)],
+        )
+
+        # RayJob with submitterPodTemplate + RayCluster
+        rayjob = {
+            "kind": "RayJob",
+            "spec": {
+                "submitterPodTemplate": pod_tpl,
+                "rayClusterSpec": {
+                    "headGroupSpec": {"template": pod_tpl},
+                    "workerGroupSpecs": [{"groupName": "gpu-workers", "replicas": 3, "template": worker_tpl}],
+                },
+            },
+        }
+        self.assertEqual(
+            iter_workflow_pod_templates(rayjob),
+            [
+                WorkflowPodTemplate("submitter", 1, pod_tpl),
+                WorkflowPodTemplate("head", 1, pod_tpl),
+                WorkflowPodTemplate("gpu-workers", 3, worker_tpl),
+            ],
+        )
+        raycluster = {
+            "kind": "RayCluster",
+            "spec": {
+                "headGroupSpec": {"template": pod_tpl},
+                "workerGroupSpecs": [{"groupName": "cpu-workers", "replicas": 2, "template": worker_tpl}],
+            },
+        }
+        self.assertEqual(
+            iter_workflow_pod_templates(raycluster),
+            [
+                WorkflowPodTemplate("head", 1, pod_tpl),
+                WorkflowPodTemplate("cpu-workers", 2, worker_tpl),
+            ],
+        )
+
+        # Workload
+        wl = {
+            "kind": "Workload",
+            "spec": {
+                "podSets": [
+                    {"name": "train", "count": 4, "template": pod_tpl},
+                    {"template": worker_tpl},
+                ]
+            },
+        }
+        self.assertEqual(
+            iter_workflow_pod_templates(wl),
+            [
+                WorkflowPodTemplate("train", 4, pod_tpl),
+                WorkflowPodTemplate("ps-1", 1, worker_tpl),
+            ],
+        )
+
+        # Pod
+        pod = {"kind": "Pod", "metadata": {"name": "p1"}, "spec": worker_tpl["spec"]}
+        self.assertEqual(
+            iter_workflow_pod_templates(pod),
+            [WorkflowPodTemplate("main", 1, {"metadata": {"name": "p1"}, "spec": worker_tpl["spec"]})],
+        )
+
+        # Kindless dict still yields template annotations for _extract_existing_pod_exec_seconds
+        kindless = {"spec": {"template": pod_tpl}}
+        self.assertEqual(_extract_existing_pod_exec_seconds(kindless), 25.0)
+
+    def test_has_kueue_queue_or_domain_covers_rayjob_submitter_pod_template(self) -> None:
+        rayjob_submitter_only = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayJob",
+            "metadata": {"name": "rj-submitter", "namespace": "team"},
+            "spec": {
+                "submitterPodTemplate": {
+                    "metadata": {"labels": {"kueue.x-k8s.io/queue-name": "lq-main"}},
+                    "spec": {"containers": [{"name": "submitter", "image": "pause"}]},
+                },
+                "rayClusterSpec": {
+                    "headGroupSpec": {"template": {"metadata": {}, "spec": {}}},
+                    "workerGroupSpecs": [{"groupName": "w", "replicas": 1, "template": {"metadata": {}, "spec": {}}}],
+                },
+            },
+        }
+        self.assertTrue(loader_mod._has_kueue_queue_or_domain(rayjob_submitter_only, ""))
+        self.assertTrue(readme_analysis_mod._has_kueue_queue_or_domain(rayjob_submitter_only, "<none>"))
+        self.assertTrue(has_kueue_queue_or_domain(rayjob_submitter_only, ""))
+
+        plain_rayjob = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayJob",
+            "metadata": {"name": "rj-plain", "namespace": "team"},
+            "spec": {
+                "submitterPodTemplate": {"metadata": {"labels": {"app": "ray"}}, "spec": {}},
+                "rayClusterSpec": {"headGroupSpec": {"template": {"metadata": {}, "spec": {}}}},
+            },
+        }
+        self.assertFalse(loader_mod._has_kueue_queue_or_domain(plain_rayjob, ""))
+        self.assertFalse(readme_analysis_mod._has_kueue_queue_or_domain(plain_rayjob, "<none>"))
+        self.assertTrue(loader_mod._has_kueue_queue_or_domain(plain_rayjob, "lq-a"))
+
+    def test_synthesize_referenced_objects_covers_lws_rayjob_and_raycluster(self) -> None:
+        parsed_infra = _ParsedInfra(
+            nodes_by_name={},
+            namespaces_by_name={},
+            runtime_classes_by_name={},
+            topologies_by_name={},
+            flavors_by_name={},
+            cohorts_by_name={},
+            priority_classes_by_name={},
+            cqs_by_name={},
+            lqs_by_key={},
+            pod_new_events={},
+            pod_delete_epochs={},
+        )
+
+        def _sw(kind: str, name: str, manifest: dict[str, Any]) -> Any:
+            return SimpleNamespace(namespace="team", object_kind=kind, name=name, manifest=manifest)
+
+        lws_manifest = {
+            "apiVersion": "leaderworkerset.x-k8s.io/v1",
+            "kind": "LeaderWorkerSet",
+            "metadata": {"name": "lws-1", "namespace": "team"},
+            "spec": {
+                "replicas": 1,
+                "leaderWorkerTemplate": {
+                    "size": 2,
+                    "leaderTemplate": {
+                        "spec": {
+                            "runtimeClassName": "rc-lws-leader",
+                            "overhead": {"cpu": "250m"},
+                            "priorityClassName": "pc-lws-leader",
+                        }
+                    },
+                    "workerTemplate": {
+                        "spec": {
+                            "runtimeClassName": "rc-lws-worker",
+                            "priorityClassName": "pc-lws-worker",
+                        }
+                    },
+                },
+            },
+        }
+        rayjob_manifest = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayJob",
+            "metadata": {"name": "rj-1", "namespace": "team"},
+            "spec": {
+                "submitterPodTemplate": {
+                    "spec": {
+                        "runtimeClassName": "rc-ray-sub",
+                        "priorityClassName": "pc-ray-sub",
+                    }
+                },
+                "rayClusterSpec": {
+                    "headGroupSpec": {
+                        "template": {
+                            "spec": {
+                                "runtimeClassName": "rc-ray-head",
+                                "priorityClassName": "pc-ray-head",
+                            }
+                        }
+                    },
+                    "workerGroupSpecs": [
+                        {
+                            "groupName": "gpu",
+                            "replicas": 2,
+                            "template": {
+                                "spec": {
+                                    "runtimeClassName": "rc-ray-worker",
+                                    "priorityClassName": "pc-ray-worker",
+                                }
+                            },
+                        }
+                    ],
+                },
+            },
+        }
+        raycluster_manifest = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayCluster",
+            "metadata": {"name": "rc-1", "namespace": "team"},
+            "spec": {
+                "headGroupSpec": {
+                    "template": {
+                        "spec": {
+                            "runtimeClassName": "rc-cluster-head",
+                            "priorityClassName": "pc-cluster-head",
+                        }
+                    }
+                },
+                "workerGroupSpecs": [
+                    {
+                        "groupName": "cpu",
+                        "replicas": 1,
+                        "template": {
+                            "spec": {
+                                "runtimeClassName": "rc-cluster-worker",
+                                "priorityClassName": "pc-cluster-worker",
+                            }
+                        },
+                    }
+                ],
+            },
+        }
+
+        prereq_docs, _ = loader_mod._synthesize_referenced_objects(
+            parsed_infra=parsed_infra,
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+            scheduled_workflows=[
+                _sw("LeaderWorkerSet", "lws-1", lws_manifest),
+                _sw("RayJob", "rj-1", rayjob_manifest),
+                _sw("RayCluster", "rc-1", raycluster_manifest),
+            ],
+            scheduled_updates=[],
+            infra_pods_namespace="infra-pods",
+        )
+
+        expected_rcs = {
+            "rc-lws-leader",
+            "rc-lws-worker",
+            "rc-ray-sub",
+            "rc-ray-head",
+            "rc-ray-worker",
+            "rc-cluster-head",
+            "rc-cluster-worker",
+        }
+        expected_pcs = {
+            "pc-lws-leader",
+            "pc-lws-worker",
+            "pc-ray-sub",
+            "pc-ray-head",
+            "pc-ray-worker",
+            "pc-cluster-head",
+            "pc-cluster-worker",
+        }
+        self.assertEqual(set(parsed_infra.runtime_classes_by_name.keys()), expected_rcs)
+        self.assertEqual(set(parsed_infra.k8s_priority_classes_by_name.keys()), expected_pcs)
+        self.assertEqual(
+            parsed_infra.runtime_classes_by_name["rc-lws-leader"]["overhead"],
+            {"podFixed": {"cpu": "250m"}},
+        )
+        synthesized_rc_names = {d["metadata"]["name"] for d in prereq_docs if d.get("kind") == "RuntimeClass"}
+        synthesized_pc_names = {d["metadata"]["name"] for d in prereq_docs if d.get("kind") == "PriorityClass"}
+        self.assertTrue(expected_rcs.issubset(synthesized_rc_names))
+        self.assertTrue(expected_pcs.issubset(synthesized_pc_names))
+
+    def test_normalize_workflow_name_handles_non_ascii_alpha_prefix(self) -> None:
+        raw_job = {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {"name": "é-job", "namespace": "team"},
+            "spec": {"template": {"spec": {"containers": [{"name": "c", "image": "pause"}]}}},
+        }
+        sanitized, _ = _inject_pod_execution_time_and_sanitize_workflow(raw_job, "10", 10.0, 10.0)
+        new_name = sanitized["metadata"]["name"]
+        self.assertTrue(new_name.startswith("w-"))
+        self.assertTrue(new_name[0].isascii() and new_name[0].isalpha())
+        self.assertEqual(sanitized["metadata"]["annotations"]["kueue-optimizer.gke.io/original-name"], "é-job")
+
+        # Translated RayJob starting with non-ASCII alpha also preserves original-name across translation.
+        raw_rayjob = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayJob",
+            "metadata": {"name": "é-ray-job", "namespace": "team"},
+            "spec": {
+                "rayClusterSpec": {
+                    "headGroupSpec": {"template": {"spec": {"containers": [{"name": "h", "image": "pause"}]}}},
+                }
+            },
+        }
+        translated, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            raw_rayjob, "10", 10.0, 10.0, translate_unsupported_crds=True
+        )
+        self.assertTrue(translated["metadata"]["name"].startswith("w-"))
+        self.assertEqual(translated["metadata"]["annotations"]["kueue-optimizer.gke.io/original-name"], "é-ray-job")
 
 
 if __name__ == "__main__":

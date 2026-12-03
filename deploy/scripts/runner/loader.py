@@ -58,8 +58,10 @@ from chamber.scenario import (
     collect_not_admitted_workflow_admit_epochs,
     extract_pod_spec_resources,
     filter_initial_running_pods,
+    has_kueue_queue_or_domain,
     index_execution_times,
     is_child_workflow_owned_by_tracked_parent,
+    iter_workflow_pod_templates,
     parse_interrupted_duration_override,
 )
 from chamber.yaml_utils import load_jsonl_events
@@ -569,48 +571,8 @@ def _build_scheduled_workflow_item(
     )
 
 
-def _dict_has_kueue_domain(d: Any) -> bool:
-    if not isinstance(d, dict):
-        return False
-    return any("kueue.x-k8s.io/" in str(k) for k in d)
-
-
 def _has_kueue_queue_or_domain(raw_obj: dict[str, Any] | None, lq_name: str) -> bool:
-    if lq_name:
-        return True
-    if not isinstance(raw_obj, dict):
-        return False
-    meta = raw_obj.get("metadata") or {}
-    if _dict_has_kueue_domain(meta.get("labels")) or _dict_has_kueue_domain(meta.get("annotations")):
-        return True
-    spec = raw_obj.get("spec") or {}
-    if not isinstance(spec, dict):
-        return False
-    tpl_meta = (spec.get("template") or {}).get("metadata") or {}
-    if _dict_has_kueue_domain(tpl_meta.get("labels")) or _dict_has_kueue_domain(tpl_meta.get("annotations")):
-        return True
-    for rj in spec.get("replicatedJobs") or []:
-        if isinstance(rj, dict):
-            rj_p_meta = (((rj.get("template") or {}).get("spec") or {}).get("template") or {}).get("metadata") or {}
-            if _dict_has_kueue_domain(rj_p_meta.get("labels")) or _dict_has_kueue_domain(rj_p_meta.get("annotations")):
-                return True
-    lwt = spec.get("leaderWorkerTemplate")
-    if isinstance(lwt, dict):
-        for tk in ("leaderTemplate", "workerTemplate"):
-            tm = (lwt.get(tk) or {}).get("metadata") or {}
-            if _dict_has_kueue_domain(tm.get("labels")) or _dict_has_kueue_domain(tm.get("annotations")):
-                return True
-    for r_root in (spec, spec.get("rayClusterSpec") or {}):
-        if isinstance(r_root, dict):
-            hm = ((r_root.get("headGroupSpec") or {}).get("template") or {}).get("metadata") or {}
-            if _dict_has_kueue_domain(hm.get("labels")) or _dict_has_kueue_domain(hm.get("annotations")):
-                return True
-            for wg in r_root.get("workerGroupSpecs") or []:
-                if isinstance(wg, dict):
-                    wm = ((wg.get("template") or {}).get("metadata")) or {}
-                    if _dict_has_kueue_domain(wm.get("labels")) or _dict_has_kueue_domain(wm.get("annotations")):
-                        return True
-    return False
+    return has_kueue_queue_or_domain(raw_obj, lq_name)
 
 
 def _default_manifest_gvk_for_kind(kind: str) -> tuple[str, str]:
@@ -1884,12 +1846,12 @@ def _extract_workflow_podset_templates(
     kind: str,
 ) -> list[tuple[str, int, dict[str, str], bool]]:
     """Extract `(podset_name, count, string_requests, is_tas)` groups from a sanitized workflow object."""
-    spec = obj.get("spec") or {}
     groups: list[tuple[str, int, dict[str, str], bool]] = []
 
-    def _pod_tpl_to_entry(ps_name: str, count: int, tpl: dict[str, Any]) -> None:
-        if count <= 0:
-            return
+    for wf_tpl in iter_workflow_pod_templates(obj, kind):
+        if wf_tpl.replicas <= 0:
+            continue
+        tpl = wf_tpl.template
         t_meta = tpl.get("metadata") or {}
         t_anns = t_meta.get("annotations") or {}
         is_tas = any(
@@ -1940,50 +1902,7 @@ def _extract_workflow_podset_templates(
                     raw_reqs[rk] = str(int(round(val)))
         if not raw_reqs:
             raw_reqs = {"cpu": "1", "memory": "1Gi"}
-        groups.append((ps_name, count, raw_reqs, is_tas))
-
-    if kind == "JobSet":
-        for rj in spec.get("replicatedJobs") or []:
-            if not isinstance(rj, dict):
-                continue
-            rj_name = str(rj.get("name") or "main")
-            replicas = max(1, int(rj.get("replicas") or 1))
-            j_spec = ((rj.get("template") or {}).get("spec")) or {}
-            parallelism = max(1, int(j_spec.get("parallelism") or j_spec.get("completions") or 1))
-            _pod_tpl_to_entry(rj_name, replicas * parallelism, j_spec.get("template") or {})
-    elif kind == "Job":
-        parallelism = max(1, int(spec.get("parallelism") or spec.get("completions") or 1))
-        _pod_tpl_to_entry("main", parallelism, spec.get("template") or {})
-    elif kind in ("Deployment", "StatefulSet", "ReplicaSet"):
-        raw_rep = spec.get("replicas")
-        replicas = max(0, int(raw_rep)) if raw_rep is not None else 1
-        _pod_tpl_to_entry("main", replicas, spec.get("template") or {})
-    elif kind == "LeaderWorkerSet":
-        replicas = max(1, int(spec.get("replicas") or 1))
-        lwt = spec.get("leaderWorkerTemplate") or {}
-        size = max(1, int(lwt.get("size") or 1))
-        leader_tpl = lwt.get("leaderTemplate")
-        worker_tpl = lwt.get("workerTemplate") or {}
-        if isinstance(leader_tpl, dict) and leader_tpl:
-            _pod_tpl_to_entry("leader", replicas, leader_tpl)
-            _pod_tpl_to_entry("worker", replicas * max(0, size - 1), worker_tpl)
-        else:
-            _pod_tpl_to_entry("main", replicas * size, worker_tpl)
-    elif kind in ("RayJob", "RayCluster"):
-        rcs = (spec.get("rayClusterSpec") or {}) if kind == "RayJob" else spec
-        if kind == "RayJob" and isinstance(spec.get("submitterPodTemplate"), dict):
-            _pod_tpl_to_entry("submitter", 1, spec["submitterPodTemplate"])
-        if isinstance(rcs.get("headGroupSpec"), dict):
-            _pod_tpl_to_entry("head", 1, rcs["headGroupSpec"].get("template") or {})
-        for idx_wg, wg in enumerate(rcs.get("workerGroupSpecs") or []):
-            if isinstance(wg, dict):
-                wg_name = str(wg.get("groupName") or f"worker-{idx_wg}")
-                _pod_tpl_to_entry(wg_name, max(1, int(wg.get("replicas") or 1)), wg.get("template") or {})
-    elif kind == "Pod":
-        _pod_tpl_to_entry("main", 1, {"metadata": obj.get("metadata") or {}, "spec": spec})
-    else:
-        replicas = max(1, int(spec.get("replicas") or 1))
-        _pod_tpl_to_entry("main", replicas, spec.get("template") or {})
+        groups.append((wf_tpl.podset_name, wf_tpl.replicas, raw_reqs, is_tas))
 
     return groups
 
@@ -4243,19 +4162,9 @@ def _synthesize_referenced_objects(
                     pc_name_clean, value=prio_val
                 )
         # Synthesize RuntimeClass and scheduling.k8s.io/v1 PriorityClass referenced by pod templates
-        w_spec = wf_manifest.get("spec") or {}
         m_kind = str(wf_manifest.get("kind") or wf_obj_kind)
-        candidate_pod_specs: list[dict[str, Any]] = []
-        if m_kind == "JobSet":
-            for rj in w_spec.get("replicatedJobs") or []:
-                candidate_pod_specs.append(
-                    (((rj.get("template") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}
-                )
-        elif m_kind in ("Job", "Deployment"):
-            candidate_pod_specs.append(((w_spec.get("template") or {}).get("spec")) or {})
-        elif m_kind == "Pod":
-            candidate_pod_specs.append(w_spec)
-        for p_sp in candidate_pod_specs:
+        for tpl in iter_workflow_pod_templates(wf_manifest, m_kind):
+            p_sp = tpl.template.get("spec")
             if not isinstance(p_sp, dict):
                 continue
             rc_raw = str(p_sp.get("runtimeClassName") or "").strip()
