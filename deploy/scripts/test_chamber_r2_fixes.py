@@ -31,8 +31,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 from unittest.mock import MagicMock, patch
+
+import yaml
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent.parent
@@ -62,6 +65,7 @@ from chamber.parsers import resolve_kubeconfig_path
 from chamber.pki import _write_file_mode
 from chamber.registry import _is_localhost_port_open
 from chamber.scenario import WorkloadExecutionInfo, index_execution_times
+from chamber import upstream_manifests
 import multikueue_demo
 from test_multikueue import _ScrubbedEnvTestCase
 
@@ -912,9 +916,14 @@ class LifecyclePkiRegistryParsersScenarioManifestTests(_ScrubbedEnvTestCase):
         gen_text = (REPO_ROOT / "deploy" / "scripts" / "generate.sh").read_text(encoding="utf-8")
         guard_snippet = "{{ with $root.status.containerStatuses }}\n      {{ if lt $index (len .) }}"
         self.assertIn(guard_snippet, stages_text)
-        self.assertIn(guard_snippet, gen_text)
         self.assertNotIn("len $root.status.containerStatuses", stages_text)
-        self.assertNotIn("len $root.status.containerStatuses", gen_text)
+        self.assertIn("# Licensed under the Apache License, Version 2.0", stages_text)
+        # generate.sh preserves kwok-stages.yaml as the single source of truth via chamber.upstream_manifests.
+        self.assertNotIn("name: pod-complete", gen_text)
+        self.assertNotIn("sed -i", gen_text)
+        self.assertNotIn("APISERVER_SVC", gen_text)
+        self.assertNotIn("CONTROLLER_SVC", gen_text)
+        self.assertIn("update-kwok-heartbeat", gen_text)
         self.assertIn("# Licensed under the Apache License, Version 2.0", gen_text)
 
     def test_workload_execution_info_initial_assigned_cluster_name(self) -> None:
@@ -1156,6 +1165,545 @@ class MultiKueueDemoR2FixesTests(_ScrubbedEnvTestCase):
         self.assertEqual(captured_targets["manager"].kubeconfig_path, "")
         self.assertEqual(captured_targets["workers"][0].snapshot, fake_snap)
         self.assertEqual(captured_targets["workers"][0].kubeconfig_path, "")
+
+
+class UpstreamManifestsAndCiPinsTests(_ScrubbedEnvTestCase):
+    def test_patch_namespace_and_scrape_interval_portable_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            deploy_dir = Path(td) / "deploy"
+            (deploy_dir / "base" / "config").mkdir(parents=True)
+            (deploy_dir / "overlays" / "with-sample-queues").mkdir(parents=True)
+            for rel in (
+                "base/namespace.yaml",
+                "base/kustomization.yaml",
+                "overlays/with-sample-queues/kustomization.yaml",
+                "kustomization.yaml",
+                "base/config/prometheus.yaml",
+            ):
+                shutil.copy2(REPO_ROOT / "deploy" / rel, deploy_dir / rel)
+
+            # Namespace-only edit leaves prometheus.yaml unchanged.
+            orig_prom = (deploy_dir / "base" / "config" / "prometheus.yaml").read_text(encoding="utf-8")
+            upstream_manifests.patch_namespace_and_scrape_interval(deploy_dir, "kueue-optimizer-chamber-42")
+            self.assertIn(
+                "  name: kueue-optimizer-chamber-42",
+                (deploy_dir / "base" / "namespace.yaml").read_text(encoding="utf-8"),
+            )
+            for rel in (
+                "base/kustomization.yaml",
+                "overlays/with-sample-queues/kustomization.yaml",
+                "kustomization.yaml",
+            ):
+                self.assertIn(
+                    "namespace: kueue-optimizer-chamber-42",
+                    (deploy_dir / rel).read_text(encoding="utf-8"),
+                )
+            self.assertEqual(
+                (deploy_dir / "base" / "config" / "prometheus.yaml").read_text(encoding="utf-8"),
+                orig_prom,
+            )
+
+            # CLI subcommand with numeric scrape interval normalizes "5" -> "5s".
+            rc = upstream_manifests.main(
+                [
+                    "set-namespace",
+                    "--deploy-dir",
+                    str(deploy_dir),
+                    "--namespace",
+                    "kueue-optimizer-chamber-99",
+                    "--scrape-interval",
+                    "5",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            prom_cfg = yaml.safe_load((deploy_dir / "base" / "config" / "prometheus.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(prom_cfg["global"]["scrape_interval"], "5s")
+            self.assertEqual(prom_cfg["global"]["evaluation_interval"], "5s")
+            self.assertEqual(prom_cfg["scrape_configs"][0]["scrape_interval"], "5s")
+            self.assertIn(
+                "namespace: kueue-optimizer-chamber-99",
+                (deploy_dir / "kustomization.yaml").read_text(encoding="utf-8"),
+            )
+
+    def test_patch_kwok_config_sets_parallelism_options(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "kwok.yaml"
+            cfg_path.write_text(
+                "apiVersion: config.kwok.x-k8s.io/v1alpha1\n"
+                "kind: KwokConfiguration\n"
+                "options:\n"
+                "  nodeLeaseParallelism: 1\n"
+                "  podPlayStageParallelism: 1\n"
+                "  nodePlayStageParallelism: 1\n"
+                "  nodePort: 10247\n",
+                encoding="utf-8",
+            )
+            rc = upstream_manifests.main(["patch-kwok-config", "--config-path", str(cfg_path)])
+            self.assertEqual(rc, 0)
+            text = cfg_path.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith(upstream_manifests.APACHE_HEADER))
+            parsed = yaml.safe_load(text)
+            self.assertEqual(parsed["options"]["nodeLeaseParallelism"], 32)
+            self.assertEqual(parsed["options"]["podPlayStageParallelism"], 64)
+            self.assertEqual(parsed["options"]["nodePlayStageParallelism"], 32)
+            self.assertEqual(parsed["options"]["nodePort"], 10247)
+
+    def test_render_kwok_nodes_yaml_matches_committed_manifest(self) -> None:
+        committed_path = REPO_ROOT / "deploy" / "base" / "manifests" / "kwok-nodes.yaml"
+        committed_docs = [d for d in yaml.safe_load_all(committed_path.read_text(encoding="utf-8")) if d]
+
+        rendered = upstream_manifests.render_kwok_nodes_yaml(node_count=10, node_cpu=4, node_memory_gb=16)
+        self.assertTrue(rendered.startswith(upstream_manifests.APACHE_HEADER))
+        rendered_docs = [d for d in yaml.safe_load_all(rendered) if d]
+        self.assertEqual(rendered_docs, committed_docs)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "nodes.yaml"
+            rc = upstream_manifests.main(
+                [
+                    "render-kwok-nodes",
+                    "--node-count",
+                    "2",
+                    "--node-cpu",
+                    "8",
+                    "--node-memory-gb",
+                    "32",
+                    "--out",
+                    str(out_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            two_docs = [d for d in yaml.safe_load_all(out_path.read_text(encoding="utf-8")) if d]
+            self.assertEqual(len(two_docs), 2)
+            self.assertEqual(two_docs[1]["metadata"]["name"], "kwok-node-1")
+            self.assertEqual(two_docs[1]["spec"]["podCIDR"], "10.244.1.0/24")
+            self.assertEqual(two_docs[1]["status"]["capacity"]["cpu"], "8")
+            self.assertEqual(two_docs[1]["status"]["capacity"]["memory"], "32Gi")
+
+    def test_update_kwok_stages_heartbeat_preserves_custom_stages_and_injects_node_failed_selector(self) -> None:
+        committed_stages = REPO_ROOT / "deploy" / "base" / "manifests" / "kwok-stages.yaml"
+        upstream_hb = (
+            "apiVersion: kwok.x-k8s.io/v1alpha1\n"
+            "kind: Stage\n"
+            "metadata:\n"
+            "  name: node-heartbeat-with-lease\n"
+            "spec:\n"
+            "  delay:\n"
+            "    durationMilliseconds: 600000\n"
+            "  next:\n"
+            "    statusTemplate: |\n"
+            "      conditions:\n"
+            "      - type: Ready\n"
+            '        status: "True"\n'
+            "  resourceRef:\n"
+            "    apiGroup: v1\n"
+            "    kind: Node\n"
+            "  selector:\n"
+            "    matchExpressions:\n"
+            "    - key: .status.phase\n"
+            "      operator: In\n"
+            "      values:\n"
+            "      - Running\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            stages_copy = Path(td) / "kwok-stages.yaml"
+            shutil.copy2(committed_stages, stages_copy)
+            hb_file = Path(td) / "hb.yaml"
+            hb_file.write_text(upstream_hb, encoding="utf-8")
+
+            rc = upstream_manifests.main(
+                [
+                    "update-kwok-heartbeat",
+                    "--stages-path",
+                    str(stages_copy),
+                    "--heartbeat-path",
+                    str(hb_file),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            updated_text = stages_copy.read_text(encoding="utf-8")
+            self.assertTrue(updated_text.startswith(upstream_manifests.APACHE_HEADER))
+            self.assertIn("{{ with $root.status.containerStatuses }}\n      {{ if lt $index (len .) }}", updated_text)
+            self.assertIn("statusTemplate: |", updated_text)
+
+            docs = [d for d in yaml.safe_load_all(updated_text) if isinstance(d, dict)]
+            by_name = {d["metadata"]["name"]: d for d in docs}
+            self.assertEqual(
+                list(by_name.keys()),
+                [
+                    "node-initialize",
+                    "node-heartbeat-with-lease",
+                    "node-failed",
+                    "pod-ready",
+                    "pod-complete",
+                    "pod-delete",
+                    "pod-terminal",
+                ],
+            )
+            hb_exprs = by_name["node-heartbeat-with-lease"]["spec"]["selector"]["matchExpressions"]
+            expected_expr = {
+                "key": upstream_manifests.NODE_FAILED_SELECTOR_KEY,
+                "operator": "NotIn",
+                "values": ["true"],
+            }
+            self.assertIn(expected_expr, hb_exprs)
+
+            # Re-running against already-patched YAML must remain idempotent (no duplicate selector).
+            upstream_manifests.update_kwok_stages_heartbeat(
+                stages_copy,
+                yaml.safe_dump(by_name["node-heartbeat-with-lease"], sort_keys=False),
+            )
+            docs_again = [d for d in yaml.safe_load_all(stages_copy.read_text(encoding="utf-8")) if isinstance(d, dict)]
+            hb_again = [d for d in docs_again if d["metadata"]["name"] == "node-heartbeat-with-lease"][0]
+            self.assertEqual(hb_again["spec"]["selector"]["matchExpressions"].count(expected_expr), 1)
+
+            with self.assertRaisesRegex(ValueError, "No Stage/node-heartbeat-with-lease"):
+                upstream_manifests.update_kwok_stages_heartbeat(stages_copy, "apiVersion: v1\nkind: ConfigMap\n")
+
+    def test_transform_kueue_manifests_preserves_full_contract(self) -> None:
+        raw_docs = [
+            {
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {"name": "kueue-system"},
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "kueue-manager-config", "namespace": "kueue-system"},
+                "data": {
+                    "controller_manager_config.yaml": (
+                        "apiVersion: config.kueue.x-k8s.io/v1beta2\n"
+                        "kind: Configuration\n"
+                        "leaderElection:\n"
+                        "  leaderElect: true\n"
+                        "controller:\n"
+                        "  groupKindConcurrency:\n"
+                        "    Job.batch: 5\n"
+                        "    ClusterQueue.kueue.x-k8s.io: 5\n"
+                    )
+                },
+            },
+            {
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {
+                    "name": "workloads.kueue.x-k8s.io",
+                    "annotations": {"cert-manager.io/inject-ca-from": "kueue-system/cert"},
+                },
+                "spec": {
+                    "conversion": {
+                        "strategy": "Webhook",
+                        "webhook": {"clientConfig": {"service": {"name": "kueue-webhook-service", "port": 443}}},
+                    },
+                    "versions": [
+                        {
+                            "name": "v1beta2",
+                            "schema": {
+                                "openAPIV3Schema": {
+                                    "description": "Root description to strip",
+                                    "properties": {"spec": {"description": "Nested description"}},
+                                }
+                            },
+                        }
+                    ],
+                },
+            },
+            {
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "clusterqueues.kueue.x-k8s.io"},
+                "spec": {
+                    "versions": [{"name": "v1beta2", "schema": {"openAPIV3Schema": {"description": "Strip me"}}}]
+                },
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "kueue-webhook-service", "namespace": "kueue-system"},
+                "spec": {"ports": [{"port": 443, "targetPort": 9443}], "selector": {"app": "kueue"}},
+            },
+            {
+                "apiVersion": "apiregistration.k8s.io/v1",
+                "kind": "APIService",
+                "metadata": {
+                    "name": "v1beta2.visibility.kueue.x-k8s.io",
+                    "annotations": {"cert-manager.io/inject-ca-from": "kueue-system/cert"},
+                },
+                "spec": {"group": "visibility.kueue.x-k8s.io", "service": {"name": "kueue-visibility", "port": 443}},
+            },
+            {
+                "apiVersion": "apiregistration.k8s.io/v1",
+                "kind": "APIService",
+                "metadata": {"name": "v1beta2.other.kueue.x-k8s.io"},
+                "spec": {"group": "other.kueue.x-k8s.io", "service": {"name": "kueue-other", "port": 443}},
+            },
+            {
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingWebhookConfiguration",
+                "metadata": {
+                    "name": "kueue-mutating-webhook-configuration",
+                    "annotations": {"cert-manager.io/inject-ca-from": "kueue-system/cert"},
+                },
+                "webhooks": [
+                    {
+                        "name": "mpod.kb.io",
+                        "clientConfig": {"service": {"name": "kueue-webhook-service", "port": 443}},
+                    },
+                    {
+                        "name": "mjob.kb.io",
+                        "clientConfig": {"service": {"name": "kueue-webhook-service", "port": 443}},
+                    },
+                ],
+            },
+            {
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingWebhookConfiguration",
+                "metadata": {"name": "kueue-validating-webhook-configuration"},
+                "webhooks": [
+                    {
+                        "name": "vjob.kb.io",
+                        "clientConfig": {"service": {"name": "kueue-webhook-service", "port": 443}},
+                    }
+                ],
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw_path = root / "kueue-raw.yaml"
+            raw_path.write_text(yaml.safe_dump_all(raw_docs, sort_keys=False), encoding="utf-8")
+            out_cfg = root / "controller_manager_config.yaml"
+            out_crds = root / "kueue-crds.yaml"
+            out_wl_crd = root / "kueue-workloads-crd.json"
+            out_boot = root / "kueue-bootstrap.yaml"
+
+            rc = upstream_manifests.main(
+                [
+                    "transform-kueue",
+                    "--raw-manifest",
+                    str(raw_path),
+                    "--ca-bundle",
+                    "__KWOK_CA_BUNDLE__",
+                    "--external-name",
+                    "kwok-kueue",
+                    "--out-config",
+                    str(out_cfg),
+                    "--out-crds",
+                    str(out_crds),
+                    "--out-workloads-crd",
+                    str(out_wl_crd),
+                    "--out-bootstrap",
+                    str(out_boot),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            cfg_text = out_cfg.read_text(encoding="utf-8")
+            self.assertTrue(cfg_text.startswith(upstream_manifests.APACHE_HEADER))
+            cfg = yaml.safe_load(cfg_text)
+            self.assertEqual(cfg["namespace"], "kueue-system")
+            self.assertTrue(cfg["metrics"]["enableClusterQueueResources"])
+            self.assertFalse(cfg["leaderElection"]["leaderElect"])
+            self.assertFalse(cfg["internalCertManagement"]["enable"])
+            self.assertEqual(
+                cfg["fairSharing"]["preemptionStrategies"],
+                ["LessThanOrEqualToFinalShare", "LessThanInitialShare"],
+            )
+            self.assertEqual(cfg["controller"]["groupKindConcurrency"]["Job.batch"], 20)
+            self.assertEqual(cfg["controller"]["groupKindConcurrency"]["JobSet.jobset.x-k8s.io"], 20)
+            self.assertEqual(cfg["controller"]["groupKindConcurrency"]["ClusterQueue.kueue.x-k8s.io"], 5)
+            self.assertEqual(cfg["clientConnection"], {"qps": 1000, "burst": 2000})
+
+            wl_crd = json.loads(out_wl_crd.read_text(encoding="utf-8"))
+            self.assertNotIn("cert-manager.io/inject-ca-from", wl_crd["metadata"].get("annotations", {}))
+            self.assertEqual(wl_crd["spec"]["conversion"]["webhook"]["clientConfig"]["caBundle"], "__KWOK_CA_BUNDLE__")
+            self.assertEqual(wl_crd["spec"]["conversion"]["webhook"]["clientConfig"]["service"]["port"], 9443)
+            self.assertNotIn("description", wl_crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"])
+            self.assertNotIn(
+                "description",
+                wl_crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"],
+            )
+
+            other_crds = [d for d in yaml.safe_load_all(out_crds.read_text(encoding="utf-8")) if d]
+            self.assertEqual(len(other_crds), 1)
+            self.assertNotIn("description", other_crds[0]["spec"]["versions"][0]["schema"]["openAPIV3Schema"])
+
+            boot_docs = [d for d in yaml.safe_load_all(out_boot.read_text(encoding="utf-8")) if d]
+            by_kind_name = {(d["kind"], d["metadata"]["name"]): d for d in boot_docs}
+
+            svc = by_kind_name[("Service", "kueue-webhook-service")]
+            self.assertEqual(svc["spec"], {"type": "ExternalName", "externalName": "kwok-kueue"})
+
+            vis_api = by_kind_name[("APIService", "v1beta2.visibility.kueue.x-k8s.io")]
+            self.assertEqual(vis_api["spec"]["service"]["port"], 8082)
+            self.assertNotIn("cert-manager.io/inject-ca-from", vis_api["metadata"].get("annotations", {}))
+            other_api = by_kind_name[("APIService", "v1beta2.other.kueue.x-k8s.io")]
+            self.assertEqual(other_api["spec"]["service"]["port"], 9443)
+
+            mwc = by_kind_name[("MutatingWebhookConfiguration", "kueue-mutating-webhook-configuration")]
+            self.assertNotIn("cert-manager.io/inject-ca-from", mwc["metadata"].get("annotations", {}))
+            mpod = [w for w in mwc["webhooks"] if w["name"] == "mpod.kb.io"][0]
+            self.assertEqual(mpod["clientConfig"]["caBundle"], "__KWOK_CA_BUNDLE__")
+            self.assertEqual(mpod["clientConfig"]["service"]["port"], 9443)
+            self.assertIn(
+                {"key": "kueue-optimizer.gke.io/initial-pod", "operator": "NotIn", "values": ["true"]},
+                mpod["objectSelector"]["matchExpressions"],
+            )
+            mjob = [w for w in mwc["webhooks"] if w["name"] == "mjob.kb.io"][0]
+            self.assertNotIn("objectSelector", mjob)
+
+            vwc = by_kind_name[("ValidatingWebhookConfiguration", "kueue-validating-webhook-configuration")]
+            self.assertEqual(vwc["webhooks"][0]["clientConfig"]["caBundle"], "__KWOK_CA_BUNDLE__")
+            self.assertEqual(vwc["webhooks"][0]["clientConfig"]["service"]["port"], 9443)
+
+            self.assertIn(("ClusterRole", "kueue-metrics-reader"), by_kind_name)
+            self.assertIn(("ClusterRoleBinding", "kueue-metrics-reader-binding"), by_kind_name)
+
+    def test_transform_jobset_manifests_preserves_full_contract(self) -> None:
+        raw_docs = [
+            {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "jobset-system"}},
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "jobset-manager-config", "namespace": "jobset-system"},
+                "data": {
+                    "controller_manager_config.yaml": (
+                        "apiVersion: config.jobset.x-k8s.io/v1alpha1\n"
+                        "kind: Configuration\n"
+                        "leaderElection:\n"
+                        "  leaderElect: true\n"
+                    )
+                },
+            },
+            {
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {
+                    "name": "jobsets.jobset.x-k8s.io",
+                    "annotations": {"cert-manager.io/inject-ca-from": "jobset-system/cert"},
+                },
+                "spec": {
+                    "conversion": {
+                        "strategy": "Webhook",
+                        "webhook": {"clientConfig": {"service": {"name": "jobset-webhook-service", "port": 443}}},
+                    },
+                    "versions": [
+                        {
+                            "name": "v1alpha2",
+                            "schema": {"openAPIV3Schema": {"description": "Strip jobset description"}},
+                        }
+                    ],
+                },
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "jobset-webhook-service", "namespace": "jobset-system"},
+                "spec": {"ports": [{"port": 443}], "selector": {"app": "jobset"}},
+            },
+            {
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingWebhookConfiguration",
+                "metadata": {
+                    "name": "jobset-mutating-webhook-configuration",
+                    "annotations": {"cert-manager.io/inject-ca-from": "jobset-system/cert"},
+                },
+                "webhooks": [
+                    {
+                        "name": "mjobset.kb.io",
+                        "clientConfig": {"service": {"name": "jobset-webhook-service", "port": 443}},
+                    }
+                ],
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw_path = root / "jobset-raw.yaml"
+            raw_path.write_text(yaml.safe_dump_all(raw_docs, sort_keys=False), encoding="utf-8")
+            out_cfg = root / "jobset_controller_manager_config.yaml"
+            out_crds = root / "jobset-crds.json"
+            out_boot = root / "jobset-bootstrap.yaml"
+
+            rc = upstream_manifests.main(
+                [
+                    "transform-jobset",
+                    "--raw-manifest",
+                    str(raw_path),
+                    "--ca-bundle",
+                    "__KWOK_CA_BUNDLE__",
+                    "--external-name",
+                    "kwok-jobset",
+                    "--out-config",
+                    str(out_cfg),
+                    "--out-crds",
+                    str(out_crds),
+                    "--out-bootstrap",
+                    str(out_boot),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            cfg_text = out_cfg.read_text(encoding="utf-8")
+            self.assertTrue(cfg_text.startswith(upstream_manifests.APACHE_HEADER))
+            cfg = yaml.safe_load(cfg_text)
+            self.assertEqual(cfg["health"]["healthProbeBindAddress"], ":8081")
+            self.assertEqual(cfg["metrics"]["bindAddress"], ":8443")
+            self.assertEqual(cfg["webhook"]["port"], 9443)
+            self.assertFalse(cfg["leaderElection"]["leaderElect"])
+            self.assertEqual(cfg["leaderElection"]["resourceName"], "6d4f6a47.jobset.x-k8s.io")
+            self.assertEqual(cfg["clientConnection"], {"qps": 1000, "burst": 2000})
+            self.assertFalse(cfg["internalCertManagement"]["enable"])
+
+            crd = json.loads(out_crds.read_text(encoding="utf-8"))
+            self.assertNotIn("cert-manager.io/inject-ca-from", crd["metadata"].get("annotations", {}))
+            self.assertEqual(crd["spec"]["conversion"]["webhook"]["clientConfig"]["caBundle"], "__KWOK_CA_BUNDLE__")
+            self.assertEqual(crd["spec"]["conversion"]["webhook"]["clientConfig"]["service"]["port"], 9443)
+            self.assertNotIn("description", crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"])
+
+            boot_docs = [d for d in yaml.safe_load_all(out_boot.read_text(encoding="utf-8")) if d]
+            by_kind = {d["kind"]: d for d in boot_docs}
+            self.assertEqual(by_kind["Service"]["spec"], {"type": "ExternalName", "externalName": "kwok-jobset"})
+            mwc = by_kind["MutatingWebhookConfiguration"]
+            self.assertNotIn("cert-manager.io/inject-ca-from", mwc["metadata"].get("annotations", {}))
+            self.assertEqual(mwc["webhooks"][0]["clientConfig"]["caBundle"], "__KWOK_CA_BUNDLE__")
+            self.assertEqual(mwc["webhooks"][0]["clientConfig"]["service"]["port"], 9443)
+
+    def test_pyproject_dependency_pins_and_ci_composite_action_hygiene(self) -> None:
+        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        project = pyproject["project"]
+        self.assertEqual(project["name"], "kueue-optimizer-scripts")
+        self.assertEqual(project["requires-python"], ">=3.12")
+        self.assertIn("pyyaml==6.0.3", project["dependencies"])
+        self.assertIn("ruff==0.17.5", project["optional-dependencies"]["lint"])
+
+        action_path = REPO_ROOT / ".github" / "actions" / "setup-python-env" / "action.yml"
+        action_raw = action_path.read_text(encoding="utf-8")
+        self.assertIn("# Licensed under the Apache License, Version 2.0", action_raw)
+        action_doc = yaml.safe_load(action_raw)
+        self.assertEqual(action_doc["runs"]["using"], "composite")
+        steps = action_doc["runs"]["steps"]
+        setup_step = steps[0]
+        self.assertEqual(
+            setup_step["uses"],
+            "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+        )
+        for step in steps:
+            if "run" in step:
+                self.assertEqual(step.get("shell"), "bash")
+                self.assertNotIn("${{ inputs.", step["run"])
+
+        ci_doc = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+        self.assertEqual(ci_doc["permissions"], {})
+        for job_name in ("python-test", "python-lint", "drift-and-manifests"):
+            job = ci_doc["jobs"][job_name]
+            self.assertEqual(job["permissions"], {"contents": "read"})
+            uses_list = [s.get("uses") for s in job["steps"] if "uses" in s]
+            self.assertIn("./.github/actions/setup-python-env", uses_list)
+            for s in job["steps"]:
+                if str(s.get("uses", "")).startswith("actions/checkout@"):
+                    self.assertIs(s.get("with", {}).get("persist-credentials"), False)
 
 
 if __name__ == "__main__":

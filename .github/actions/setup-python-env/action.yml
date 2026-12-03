@@ -1,0 +1,80 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Setup Python environment
+description: Configure Python 3.12 and install pinned script dependencies from pyproject.toml
+
+inputs:
+  install-pyyaml:
+    description: Install pinned runtime dependencies from [project].dependencies (PyYAML)
+    required: false
+    default: "true"
+  install-ruff:
+    description: Install pinned lint dependencies from [project.optional-dependencies].lint (Ruff)
+    required: false
+    default: "false"
+  verify-cli:
+    description: Verify host kubectl and openssl CLI prerequisites
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.12"
+
+    - name: Install pinned Python dependencies from pyproject.toml
+      shell: bash
+      env:
+        INSTALL_PYYAML: ${{ inputs.install-pyyaml }}
+        INSTALL_RUFF: ${{ inputs.install-ruff }}
+      run: |
+        set -euo pipefail
+        pkgs_output="$(python3 - <<'PY'
+        import os
+        from pathlib import Path
+        import tomllib
+
+        data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+        project = data.get("project", {})
+        pkgs: list[str] = []
+        if os.environ.get("INSTALL_PYYAML") == "true":
+            pkgs.extend(project.get("dependencies", []))
+        if os.environ.get("INSTALL_RUFF") == "true":
+            pkgs.extend(project.get("optional-dependencies", {}).get("lint", []))
+        for pkg in pkgs:
+            print(pkg)
+        PY
+        )"
+        pkgs=()
+        while IFS= read -r line; do
+          [[ -n "${line}" ]] && pkgs+=("${line}")
+        done <<< "${pkgs_output}"
+        if (( ${#pkgs[@]} > 0 )); then
+          python3 -m pip install --disable-pip-version-check --no-input "${pkgs[@]}"
+        fi
+
+    - name: Verify host CLI prerequisites
+      shell: bash
+      env:
+        VERIFY_CLI: ${{ inputs.verify-cli }}
+      run: |
+        set -euo pipefail
+        if [[ "${VERIFY_CLI}" == "true" ]]; then
+          kubectl version --client
+          openssl version
+        fi

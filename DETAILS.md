@@ -29,6 +29,7 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 ```text
 .
 ├── .github/                                       # GitHub Actions CI & dependency automation
+│   ├── actions/setup-python-env/action.yml        # Composite action for Python 3.12 & pinned script dependencies
 │   ├── dependabot.yml                             # Dependabot update configuration
 │   └── workflows/ci.yml                           # CI pipeline (tests, lint, vet & drift checks)
 ├── .gitignore                                     # Ignore rules (local checkouts, PKI, kubeconfigs, my-experiments/*, my-scrapes/*)
@@ -46,7 +47,7 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   ├── base/                                      # Core per-chamber control-plane manifests, configs & bootstrap CRDs
 │   ├── overlays/with-sample-queues/               # Sample Namespace, ResourceFlavor, ClusterQueue & LocalQueue
 │   └── scripts/
-│       ├── chamber/                               # Shared chamber package (constants, parsers, YAML, PKI, manifests, k8s client, registry, lifecycle, multikueue, scenario helpers, CLI)
+│       ├── chamber/                               # Shared chamber package (constants, parsers, YAML, PKI, manifests, upstream manifests, k8s client, registry, lifecycle, multikueue, scenario helpers, CLI)
 │       ├── metrics/                               # Prometheus client, catalog, table formatting, Sections 5.1–5.3 aggregations, Section 5.4 saturation & MultiKueue fleet aggregation
 │       ├── runner/                                # Scenario validation, single/MultiKueue loaders, per-chamber controller config, MultiKueue t0 bootstrap, cluster-scraper control, terminal outlines & timed replay engines
 │       ├── scenario_readme/                       # Scenario analysis, histograms & Markdown README section renderers
