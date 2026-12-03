@@ -1,12 +1,12 @@
-# Test Scenario Summary: `full-anonymization-deployment-ns-selector`
+# Test Scenario Summary: `st98-full-anonymization-deployment-ns-selector`
 
-> **Auto-generated scenario analysis** from [`testscenarios/full-anonymization-deployment-ns-selector/infra.json`](./infra.json), [`testscenarios/full-anonymization-deployment-ns-selector/workflows.json`](./workflows.json), and [`testscenarios/full-anonymization-deployment-ns-selector/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector/infra.json`](./infra.json), [`testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
 
 ## 1. Scenario Overview
 
 | Dimension | Summary |
 | :--- | :--- |
-| **Scenario Directory** | `testscenarios/full-anonymization-deployment-ns-selector` |
+| **Scenario Directory** | `testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector` |
 | **Raw Event Counts** | `infra.json`: **11** events · `workflows.json`: **5** events · `execution-time.json`: **2** events |
 | **Cluster Capacity** | **4 nodes** · `64 cores` · `256 GiB` · `16` `google.com/tpu` (1 distinct node group) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
@@ -193,10 +193,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py --scenario testscenarios/full-anonymization-deployment-ns-selector --speedup 0.022 --duration 5m
+python3 deploy/scripts/testrunner.py --scenario testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --speedup 0.022 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py --scenario testscenarios/full-anonymization-deployment-ns-selector --speedup 0.011 --duration 10m
+python3 deploy/scripts/testrunner.py --scenario testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --speedup 0.011 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

@@ -7351,7 +7351,7 @@ class ReadmeGeneratorAndSelfTestIntegrityTests(unittest.TestCase):
     def test_g5_g6_g7_self_test_agents_count_st21_no_fair_sharing_and_asymmetric_limits(self) -> None:
         suite_dir = REPO_ROOT / "testscenarios" / "self-tests"
         sc_dirs = sorted(p for p in suite_dir.iterdir() if p.is_dir() and p.name.startswith("st"))
-        self.assertEqual(len(sc_dirs), 95)
+        self.assertEqual(len(sc_dirs), 98)
 
         # G5: No hardcoded "all 45 scenarios" or "st01–st45" in generated per-scenario AGENTS.md files.
         for sc_dir in sc_dirs:
@@ -7359,7 +7359,7 @@ class ReadmeGeneratorAndSelfTestIntegrityTests(unittest.TestCase):
             self.assertNotIn("all 45 scenarios", agents_txt, sc_dir.name)
             self.assertNotIn("`st01`–`st45`", agents_txt, sc_dir.name)
             self.assertNotIn("16445/19092", agents_txt, sc_dir.name)
-            self.assertIn("all 95 scenarios `st01`–`st95`", agents_txt, sc_dir.name)
+            self.assertIn("all 98 scenarios `st01`–`st98`", agents_txt, sc_dir.name)
 
         # G6: st21 explicitly disables global Fair Sharing via Configuration + --no-fair-sharing.
         st21_dir = suite_dir / "st21-no-fair-sharing-fcfs-hogging"
@@ -8816,11 +8816,11 @@ class TestFullAnonymizationAndDictionary(unittest.TestCase):
                 os.chdir(old_cwd)
 
     def test_full_anonymization_round_trip_scenarios_and_anonymized_bundle(self) -> None:
-        scenarios_root = REPO_ROOT / "testscenarios"
+        scenarios_root = REPO_ROOT / "testscenarios" / "self-tests"
 
-        s1 = scenarios_root / "full-anonymization-cohort-reclaim"
-        s2 = scenarios_root / "full-anonymization-dual-flavor-tas-t0"
-        s3 = scenarios_root / "full-anonymization-deployment-ns-selector"
+        s1 = scenarios_root / "st96-full-anonymization-cohort-reclaim"
+        s2 = scenarios_root / "st97-full-anonymization-dual-flavor-tas-t0"
+        s3 = scenarios_root / "st98-full-anonymization-deployment-ns-selector"
 
         for sdir in (s1, s2, s3):
             self.assertTrue((sdir / "AGENTS.md").is_file(), f"missing AGENTS.md in {sdir}")

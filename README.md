@@ -69,19 +69,17 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │       └── test_testrunner_and_readme.py          # Unit tests for testrunner, generate_scenario_readme & shared helpers
 ├── testscenarios/
 │   ├── demo/                                      # Baseline 3-file scenario bundle (infra.json, workflows.json, execution-time.json, README.md, AGENTS.md)
-│   ├── full-anonymization-cohort-reclaim/         # Full-anonymization round-trip scenario: multi-NS Cohort borrowing & reclaim
-│   ├── full-anonymization-deployment-ns-selector/ # Full-anonymization round-trip scenario: ClusterQueue namespaceSelector, Deployment Upgrade & batch Job
-│   ├── full-anonymization-dual-flavor-tas-t0/     # Full-anonymization round-trip scenario: dual ResourceFlavors, 7-level TAS, t0 PodGroup & infra-pods
-│   ├── self-tests/                                # 95-scenario deterministic self-test suite (st01–st95) & generators
-│   │   ├── AGENTS.md                              # Paired cross-examination instructions for st01–st95
-│   │   ├── README.md                              # Catalog & pairing matrix for all 95 self-test scenarios
+│   ├── self-tests/                                # 98-scenario deterministic self-test suite (st01–st98) & generators
+│   │   ├── AGENTS.md                              # Paired cross-examination instructions for st01–st98
+│   │   ├── README.md                              # Catalog & pairing matrix for all 98 self-test scenarios
 │   │   ├── generate_self_test_suite.py            # Main generator & --check drift verifier (make self-tests / make self-tests-check)
 │   │   ├── scale_scenarios.py                     # Scale & live-scraper scenario definitions (st46–st60)
 │   │   ├── failure_preemption_scenarios.py        # Node failure, waitForPodsReady & partial-execution definitions (st61–st75)
 │   │   ├── kueue_config_scenarios.py              # Declarative Kueue Configuration scenario definitions (st76–st80)
 │   │   ├── deployment_scenarios.py                # Deployment lifecycle scraping/replay scenario definitions (st81–st90)
 │   │   ├── hashing_scenarios.py                   # Anonymization & sensitive-data hashing (--hash-names) definitions (st91–st95)
-│   │   └── st01-... .. st95-.../                  # Generated 3-file bundles + README.md + AGENTS.md per scenario
+│   │   ├── full_anonymization_scenarios.py        # Full infrastructure & queue anonymization (--full-anonymization) round-trip definitions (st96–st98)
+│   │   └── st01-... .. st98-.../                  # Generated 3-file bundles + README.md + AGENTS.md per scenario
 │   └── self-test-multikueue/                      # 30-scenario deterministic MultiKueue self-test suite (mk01–mk30) & generators
 │       ├── AGENTS.md                              # Paired cross-examination instructions & 8-chamber concurrency guide for mk01–mk30
 │       ├── README.md                              # Catalog & cluster topology index for all 30 MultiKueue scenarios
@@ -220,7 +218,7 @@ make test
 # Run Ruff lint checks over deploy/scripts/:
 make lint
 
-# Verify the 95-scenario single-cluster suite, 30-scenario MultiKueue suite, and all scenario READMEs:
+# Verify the 98-scenario single-cluster suite, 30-scenario MultiKueue suite, and all scenario READMEs:
 make self-tests-check
 make self-tests-multikueue-check
 make scenario-readmes-check
