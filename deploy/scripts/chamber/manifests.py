@@ -284,6 +284,65 @@ def format_go_duration_seconds(seconds: float) -> str:
     return f"{max(100, int(round(seconds * 1000)))}ms"
 
 
+def _parse_duration_field(
+    val: Any,
+    field_name: str,
+    *,
+    allow_zero: bool = True,
+    blank_as_none: bool = False,
+) -> float | None:
+    """Parse and validate a finite non-negative (or strictly positive) duration field in seconds."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid {field_name}: boolean {val!r} is not a duration")
+    if isinstance(val, (int, float)):
+        fval = float(val)
+    else:
+        s = str(val).strip()
+        if not s:
+            if blank_as_none:
+                return None
+            raise ValueError(f"Invalid {field_name}: {val!r}")
+        parsed = parse_duration_seconds(s)
+        if parsed is None:
+            raise ValueError(f"Invalid {field_name}: {val!r}")
+        fval = parsed
+    if not math.isfinite(fval) or (fval < 0 if allow_zero else fval <= 0):
+        cmp_str = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"{field_name} must be a finite duration {cmp_str} (got {val!r})")
+    return fval
+
+
+def _scale_wall_duration(
+    raw_sec: float | None,
+    speedup: float,
+    *,
+    min_wall_sec: float,
+    max_wall_sec: float | None = None,
+    preserve_zero: bool = True,
+) -> tuple[float | None, bool, bool]:
+    """Scale a simulated duration by `speedup` with wall-clock floor and optional cap.
+
+    Returns `(effective_sec, was_floored, was_clamped)`.
+    """
+    if raw_sec is None:
+        return None, False, False
+    if preserve_zero and raw_sec == 0.0:
+        return 0.0, False, False
+    eff = raw_sec / speedup
+    floored = False
+    if eff < min_wall_sec:
+        eff = min_wall_sec
+        floored = True
+    clamped = False
+    if max_wall_sec is not None and eff > max_wall_sec:
+        eff = max_wall_sec
+        clamped = True
+        floored = False
+    return eff, floored, clamped
+
+
 @dataclass
 class WaitForPodsReadyConfig:
     """Resolved Kueue waitForPodsReady configuration adjusted for --speedup and --duration.
@@ -368,6 +427,36 @@ class WaitForPodsReadyConfig:
             notes.append(f"backoffLimit={self.backoff_limit_count}")
         return ", ".join(notes)
 
+    def to_kueue_dict(self) -> dict[str, Any] | None:
+        """Render the `waitForPodsReady` Kueue Configuration mapping, or None when inactive/default."""
+        if not (self.enabled and self.configured):
+            return None
+        wfpr_block: dict[str, Any] = {
+            "timeout": format_go_duration_seconds(self.effective_timeout_sec),
+        }
+        if self.effective_recovery_timeout_sec is not None:
+            wfpr_block["recoveryTimeout"] = format_go_duration_seconds(self.effective_recovery_timeout_sec)
+        if self.effective_unscheduled_timeout_sec is not None:
+            wfpr_block["unscheduledTimeout"] = format_go_duration_seconds(self.effective_unscheduled_timeout_sec)
+        if self.block_admission is not None:
+            wfpr_block["blockAdmission"] = bool(self.block_admission)
+        has_req = (
+            self.requeuing_timestamp != "Eviction"
+            or self.backoff_limit_count is not None
+            or self.effective_backoff_base_sec is not None
+            or self.effective_backoff_max_sec is not None
+        )
+        if has_req:
+            req_block: dict[str, Any] = {"timestamp": self.requeuing_timestamp}
+            if self.backoff_limit_count is not None:
+                req_block["backoffLimitCount"] = int(self.backoff_limit_count)
+            if self.effective_backoff_base_sec is not None:
+                req_block["backoffBaseSeconds"] = int(self.effective_backoff_base_sec)
+            if self.effective_backoff_max_sec is not None:
+                req_block["backoffMaxSeconds"] = int(self.effective_backoff_max_sec)
+            wfpr_block["requeuingStrategy"] = req_block
+        return wfpr_block
+
 
 def resolve_wait_for_pods_ready_config(
     *,
@@ -412,101 +501,59 @@ def resolve_wait_for_pods_ready_config(
         return WaitForPodsReadyConfig(enabled=True, configured=False)
 
     eff_speedup = max(1e-6, float(speedup))
-    min_floor = (
-        float(min_wall_timeout)
-        if isinstance(min_wall_timeout, (int, float))
-        else (parse_duration_seconds(str(min_wall_timeout)) or DEFAULT_WAIT_FOR_PODS_READY_MIN_WALL_SEC)
+    parsed_floor = _parse_duration_field(
+        min_wall_timeout, "min_wall_timeout", allow_zero=True, blank_as_none=True
     )
-    min_floor = max(0.5, min_floor)
+    min_floor = max(0.5, parsed_floor if parsed_floor is not None and parsed_floor > 0 else DEFAULT_WAIT_FOR_PODS_READY_MIN_WALL_SEC)
 
-    raw_t = (
-        float(raw_timeout)
-        if isinstance(raw_timeout, (int, float))
-        else (
-            parse_duration_seconds(str(raw_timeout))
-            if raw_timeout is not None and str(raw_timeout).strip()
-            else DEFAULT_WAIT_FOR_PODS_READY_TIMEOUT_SEC
-        )
+    parsed_t = _parse_duration_field(
+        raw_timeout, "--wait-for-pods-ready-timeout", allow_zero=False, blank_as_none=True
     )
-    if raw_t is None or raw_t <= 0:
-        raise ValueError(f"--wait-for-pods-ready-timeout must be > 0 (got {raw_timeout!r})")
+    raw_t = parsed_t if parsed_t is not None else DEFAULT_WAIT_FOR_PODS_READY_TIMEOUT_SEC
 
-    scaled_t = raw_t / eff_speedup
-    floored_t = False
-    if scaled_t < min_floor:
-        scaled_t = min_floor
-        floored_t = True
-
-    clamped_t = False
     duration_cap: float | None = None
     if cap_to_duration and max_run_seconds is not None and max_run_seconds > 0:
         frac = max(0.1, min(0.9, float(max_duration_fraction)))
         duration_cap = max(min(min_floor, max_run_seconds * 0.8), max_run_seconds * frac)
-        if scaled_t > duration_cap:
-            scaled_t = duration_cap
-            clamped_t = True
-            floored_t = False
 
-    raw_rec_sec: float | None = None
-    eff_rec_sec: float | None = None
-    clamped_rec = False
-    if raw_recovery_timeout is not None and str(raw_recovery_timeout).strip() != "":
-        raw_rec_sec = (
-            float(raw_recovery_timeout)
-            if isinstance(raw_recovery_timeout, (int, float))
-            else parse_duration_seconds(str(raw_recovery_timeout))
+    scaled_t_opt, floored_t, clamped_t = _scale_wall_duration(
+        raw_t, eff_speedup, min_wall_sec=min_floor, max_wall_sec=duration_cap, preserve_zero=False
+    )
+    assert scaled_t_opt is not None
+    scaled_t = scaled_t_opt
+
+    raw_rec_sec = _parse_duration_field(
+        raw_recovery_timeout, "--wait-for-pods-ready-recovery-timeout", allow_zero=True, blank_as_none=True
+    )
+    eff_rec_sec, _, clamped_rec = _scale_wall_duration(
+        raw_rec_sec, eff_speedup, min_wall_sec=min_floor, max_wall_sec=duration_cap
+    )
+
+    raw_unsch_sec = _parse_duration_field(
+        raw_unscheduled_timeout,
+        "--wait-for-pods-ready-unscheduled-timeout",
+        allow_zero=True,
+        blank_as_none=True,
+    )
+    if raw_unsch_sec is not None and raw_unsch_sec > raw_t + 1e-6:
+        raise ValueError(
+            f"waitForPodsReady.unscheduledTimeout ({raw_unscheduled_timeout!r}) must not exceed "
+            f"waitForPodsReady.timeout ({format_go_duration_seconds(raw_t)})"
         )
-        if raw_rec_sec is None or raw_rec_sec < 0:
-            raise ValueError(
-                f"--wait-for-pods-ready-recovery-timeout must be >= 0 (got {raw_recovery_timeout!r})"
-            )
-        if raw_rec_sec == 0:
-            eff_rec_sec = 0.0
-        else:
-            eff_rec_sec = max(min_floor, raw_rec_sec / eff_speedup)
-            if duration_cap is not None and eff_rec_sec > duration_cap:
-                eff_rec_sec = duration_cap
-                clamped_rec = True
-
-    raw_unsch_sec: float | None = None
-    eff_unsch_sec: float | None = None
-    clamped_unsch_dur = False
+    eff_unsch_sec, _, clamped_unsch_dur = _scale_wall_duration(
+        raw_unsch_sec, eff_speedup, min_wall_sec=min_floor, max_wall_sec=duration_cap
+    )
     clamped_unsch_timeout = False
-    if raw_unscheduled_timeout is not None and str(raw_unscheduled_timeout).strip() != "":
-        raw_unsch_sec = (
-            float(raw_unscheduled_timeout)
-            if isinstance(raw_unscheduled_timeout, (int, float))
-            else parse_duration_seconds(str(raw_unscheduled_timeout))
-        )
-        if raw_unsch_sec is None or raw_unsch_sec < 0:
-            raise ValueError(
-                f"--wait-for-pods-ready-unscheduled-timeout must be >= 0 (got {raw_unscheduled_timeout!r})"
-            )
-        if raw_unsch_sec > raw_t + 1e-6:
-            raise ValueError(
-                f"waitForPodsReady.unscheduledTimeout ({raw_unscheduled_timeout!r}) must not exceed "
-                f"waitForPodsReady.timeout ({format_go_duration_seconds(raw_t)})"
-            )
-        if raw_unsch_sec == 0:
-            eff_unsch_sec = 0.0
-        else:
-            eff_unsch_sec = max(min_floor, raw_unsch_sec / eff_speedup)
-            if duration_cap is not None and eff_unsch_sec > duration_cap:
-                eff_unsch_sec = duration_cap
-                clamped_unsch_dur = True
-            if eff_unsch_sec > scaled_t:
-                eff_unsch_sec = scaled_t
-                clamped_unsch_timeout = True
+    if eff_unsch_sec is not None and eff_unsch_sec > scaled_t:
+        eff_unsch_sec = scaled_t
+        clamped_unsch_timeout = True
 
-    raw_bb_sec: float | None = None
+    raw_bb_sec = _parse_duration_field(
+        raw_backoff_base, "--wait-for-pods-ready-backoff-base", allow_zero=True, blank_as_none=True
+    )
     eff_bb_sec: int | None = None
-    if raw_backoff_base is not None and str(raw_backoff_base).strip() != "":
-        raw_bb_sec = (
-            float(raw_backoff_base)
-            if isinstance(raw_backoff_base, (int, float))
-            else parse_duration_seconds(str(raw_backoff_base))
-        )
-        if raw_bb_sec is not None and raw_bb_sec > 0:
+    if raw_bb_sec is not None:
+        if raw_bb_sec > 0:
             scaled_bb = max(1, int(round(raw_bb_sec / eff_speedup)))
             if cap_to_duration and max_run_seconds is not None and max_run_seconds > 0:
                 scaled_bb = min(scaled_bb, max(1, int(max_run_seconds * 0.25)))
@@ -519,15 +566,12 @@ def resolve_wait_for_pods_ready_config(
             scaled_bb = min(scaled_bb, max(1, int(max_run_seconds * 0.25)))
         eff_bb_sec = scaled_bb
 
-    raw_bm_sec: float | None = None
+    raw_bm_sec = _parse_duration_field(
+        raw_backoff_max, "--wait-for-pods-ready-backoff-max", allow_zero=True, blank_as_none=True
+    )
     eff_bm_sec: int | None = None
-    if raw_backoff_max is not None and str(raw_backoff_max).strip() != "":
-        raw_bm_sec = (
-            float(raw_backoff_max)
-            if isinstance(raw_backoff_max, (int, float))
-            else parse_duration_seconds(str(raw_backoff_max))
-        )
-        if raw_bm_sec is not None and raw_bm_sec > 0:
+    if raw_bm_sec is not None:
+        if raw_bm_sec > 0:
             scaled_bm = max(1, int(round(raw_bm_sec / eff_speedup)))
             if cap_to_duration and max_run_seconds is not None and max_run_seconds > 0:
                 scaled_bm = min(scaled_bm, max(1, int(max_run_seconds * 0.5)))
@@ -863,6 +907,21 @@ class AdmissionFairSharingConfig:
             parts.append(f"resourceWeights={{{rw_str}}}")
         return ", ".join(parts)
 
+    def to_kueue_dict(self) -> dict[str, Any] | None:
+        """Render the `admissionFairSharing` Kueue Configuration mapping, or None when disabled."""
+        if not self.enabled:
+            return None
+        afs_block: dict[str, Any] = {
+            "usageHalfLifeTime": format_go_duration_seconds(self.effective_usage_half_life_sec),
+            "usageSamplingInterval": format_go_duration_seconds(self.effective_usage_sampling_interval_sec),
+        }
+        if self.resource_weights:
+            afs_block["resourceWeights"] = {
+                rk: (int(round(rv)) if abs(rv - round(rv)) < 1e-9 else float(rv))
+                for rk, rv in sorted(self.resource_weights.items())
+            }
+        return afs_block
+
 
 def resolve_admission_fair_sharing_config(
     *,
@@ -899,41 +958,42 @@ def resolve_admission_fair_sharing_config(
     )
     rw_src = resource_weights if resource_weights is not None else base_afs.get("resourceWeights")
 
-    if isinstance(hl_src, (int, float)):
-        raw_hl = float(hl_src)
-    elif str(hl_src).strip() in ("0", "0s", "0ms", ""):
-        raw_hl = 0.0
-    else:
-        parsed_hl = parse_duration_seconds(str(hl_src))
-        if parsed_hl is None:
-            raise ValueError(f"Invalid admissionFairSharing.usageHalfLifeTime {hl_src!r}")
-        raw_hl = parsed_hl
-    if raw_hl < 0:
-        raise ValueError(f"admissionFairSharing.usageHalfLifeTime must be >= 0 (got {hl_src!r})")
+    parsed_hl = _parse_duration_field(
+        hl_src, "admissionFairSharing.usageHalfLifeTime", allow_zero=True, blank_as_none=True
+    )
+    raw_hl = parsed_hl if parsed_hl is not None else 0.0
 
-    if isinstance(si_src, (int, float)):
-        raw_si = float(si_src)
-    else:
-        parsed_si = parse_duration_seconds(str(si_src))
-        if parsed_si is None:
-            raise ValueError(f"Invalid admissionFairSharing.usageSamplingInterval {si_src!r}")
-        raw_si = parsed_si
-    if raw_si <= 0:
-        raise ValueError(f"admissionFairSharing.usageSamplingInterval must be > 0 (got {si_src!r})")
+    raw_si = _parse_duration_field(
+        si_src, "admissionFairSharing.usageSamplingInterval", allow_zero=False
+    )
+    if raw_si is None:
+        raise ValueError(f"Invalid admissionFairSharing.usageSamplingInterval {si_src!r}")
 
     parsed_weights = parse_afs_resource_weights(rw_src)
     eff_speedup = max(1e-6, float(speedup))
-    eff_hl = 0.0 if raw_hl == 0.0 else max(DEFAULT_AFS_MIN_SAMPLING_WALL_SEC, raw_hl / eff_speedup)
-    eff_si = max(DEFAULT_AFS_MIN_SAMPLING_WALL_SEC, raw_si / eff_speedup)
-    if max_run_seconds is not None and max_run_seconds > 0:
-        eff_si = min(eff_si, max(DEFAULT_AFS_MIN_SAMPLING_WALL_SEC, max_run_seconds * 0.25))
+    eff_hl_opt, _, _ = _scale_wall_duration(
+        raw_hl, eff_speedup, min_wall_sec=DEFAULT_AFS_MIN_SAMPLING_WALL_SEC
+    )
+    si_cap = (
+        max(DEFAULT_AFS_MIN_SAMPLING_WALL_SEC, max_run_seconds * 0.25)
+        if max_run_seconds is not None and max_run_seconds > 0
+        else None
+    )
+    eff_si_opt, _, _ = _scale_wall_duration(
+        raw_si,
+        eff_speedup,
+        min_wall_sec=DEFAULT_AFS_MIN_SAMPLING_WALL_SEC,
+        max_wall_sec=si_cap,
+        preserve_zero=False,
+    )
+    assert eff_hl_opt is not None and eff_si_opt is not None
 
     return AdmissionFairSharingConfig(
         enabled=True,
         raw_usage_half_life_sec=raw_hl,
-        effective_usage_half_life_sec=eff_hl,
+        effective_usage_half_life_sec=eff_hl_opt,
         raw_usage_sampling_interval_sec=raw_si,
-        effective_usage_sampling_interval_sec=eff_si,
+        effective_usage_sampling_interval_sec=eff_si_opt,
         resource_weights=parsed_weights,
     )
 
@@ -984,6 +1044,25 @@ class MultiKueueConfigSettings:
                 parts.append(f"incrementalStepSize={step_size}")
         return ", ".join(parts) if parts else "default"
 
+    def to_kueue_dict(self) -> dict[str, Any] | None:
+        """Render the `multiKueue` Kueue Configuration mapping, or None when unconfigured/empty."""
+        if not self.configured:
+            return None
+        mk_block: dict[str, Any] = {}
+        if self.effective_gc_interval_sec is not None:
+            mk_block["gcInterval"] = format_go_duration_seconds(self.effective_gc_interval_sec)
+        if self.origin:
+            mk_block["origin"] = self.origin
+        if self.effective_worker_lost_timeout_sec is not None:
+            mk_block["workerLostTimeout"] = format_go_duration_seconds(self.effective_worker_lost_timeout_sec)
+        if self.dispatcher_name:
+            mk_block["dispatcherName"] = self.dispatcher_name
+        if self.external_frameworks:
+            mk_block["externalFrameworks"] = [dict(x) for x in self.external_frameworks]
+        if self.incremental_dispatcher_config:
+            mk_block["incrementalDispatcherConfig"] = dict(self.incremental_dispatcher_config)
+        return mk_block or None
+
 
 def resolve_multikueue_config(
     *,
@@ -1007,39 +1086,17 @@ def resolve_multikueue_config(
 
     eff_speedup = max(1e-6, float(speedup))
 
-    def _parse_dur_field(val: Any, field_name: str) -> float | None:
-        if val is None:
-            return None
-        if isinstance(val, bool):
-            raise ValueError(f"Invalid multiKueue.{field_name}: boolean {val!r} is not a duration")
-        if isinstance(val, (int, float)):
-            fval = float(val)
-        else:
-            parsed = parse_duration_seconds(str(val))
-            if parsed is None:
-                raise ValueError(f"Invalid multiKueue.{field_name}: {val!r}")
-            fval = parsed
-        if not math.isfinite(fval) or fval < 0:
-            raise ValueError(f"multiKueue.{field_name} must be a finite duration >= 0, got {val!r}")
-        return fval
-
     wlt_src = raw_worker_lost_timeout if raw_worker_lost_timeout is not None else base_mk.get("workerLostTimeout")
-    raw_wlt = _parse_dur_field(wlt_src, "workerLostTimeout")
-    if raw_wlt is None:
-        eff_wlt = None
-    elif raw_wlt == 0.0:
-        eff_wlt = 0.0
-    else:
-        eff_wlt = max(float(min_worker_lost_wall_sec), raw_wlt / eff_speedup)
+    raw_wlt = _parse_duration_field(wlt_src, "multiKueue.workerLostTimeout", allow_zero=True)
+    eff_wlt, _, _ = _scale_wall_duration(
+        raw_wlt, eff_speedup, min_wall_sec=float(min_worker_lost_wall_sec)
+    )
 
     gc_src = raw_gc_interval if raw_gc_interval is not None else base_mk.get("gcInterval")
-    raw_gc = _parse_dur_field(gc_src, "gcInterval")
-    if raw_gc is None:
-        eff_gc = None
-    elif raw_gc == 0.0:
-        eff_gc = 0.0
-    else:
-        eff_gc = max(float(min_gc_interval_wall_sec), raw_gc / eff_speedup)
+    raw_gc = _parse_duration_field(gc_src, "multiKueue.gcInterval", allow_zero=True)
+    eff_gc, _, _ = _scale_wall_duration(
+        raw_gc, eff_speedup, min_wall_sec=float(min_gc_interval_wall_sec)
+    )
 
     eff_origin = origin if origin is not None else (str(base_mk["origin"]).strip() if base_mk.get("origin") else None)
     eff_disp = (
@@ -1651,65 +1708,21 @@ def render_kueue_controller_config(
 
     if afs_cfg is not _UNSET:
         cfg.pop("admissionFairSharing", None)
-        if afs_cfg is not None and afs_cfg.enabled:
-            afs_block: dict[str, Any] = {
-                "usageHalfLifeTime": format_go_duration_seconds(afs_cfg.effective_usage_half_life_sec),
-                "usageSamplingInterval": format_go_duration_seconds(afs_cfg.effective_usage_sampling_interval_sec),
-            }
-            if afs_cfg.resource_weights:
-                afs_block["resourceWeights"] = {
-                    rk: (int(round(rv)) if abs(rv - round(rv)) < 1e-9 else float(rv))
-                    for rk, rv in sorted(afs_cfg.resource_weights.items())
-                }
+        afs_block = afs_cfg.to_kueue_dict() if afs_cfg is not None else None
+        if afs_block:
             cfg["admissionFairSharing"] = afs_block
 
     if wfpr_cfg is not _UNSET:
         cfg.pop("waitForPodsReady", None)
-        if wfpr_cfg is not None and wfpr_cfg.enabled and wfpr_cfg.configured:
-            wfpr_block: dict[str, Any] = {
-                "timeout": format_go_duration_seconds(wfpr_cfg.effective_timeout_sec),
-            }
-            if wfpr_cfg.effective_recovery_timeout_sec is not None:
-                wfpr_block["recoveryTimeout"] = format_go_duration_seconds(wfpr_cfg.effective_recovery_timeout_sec)
-            if wfpr_cfg.effective_unscheduled_timeout_sec is not None:
-                wfpr_block["unscheduledTimeout"] = format_go_duration_seconds(wfpr_cfg.effective_unscheduled_timeout_sec)
-            if wfpr_cfg.block_admission is not None:
-                wfpr_block["blockAdmission"] = bool(wfpr_cfg.block_admission)
-            has_req = (
-                wfpr_cfg.requeuing_timestamp != "Eviction"
-                or wfpr_cfg.backoff_limit_count is not None
-                or wfpr_cfg.effective_backoff_base_sec is not None
-                or wfpr_cfg.effective_backoff_max_sec is not None
-            )
-            if has_req:
-                req_block: dict[str, Any] = {"timestamp": wfpr_cfg.requeuing_timestamp}
-                if wfpr_cfg.backoff_limit_count is not None:
-                    req_block["backoffLimitCount"] = int(wfpr_cfg.backoff_limit_count)
-                if wfpr_cfg.effective_backoff_base_sec is not None:
-                    req_block["backoffBaseSeconds"] = int(wfpr_cfg.effective_backoff_base_sec)
-                if wfpr_cfg.effective_backoff_max_sec is not None:
-                    req_block["backoffMaxSeconds"] = int(wfpr_cfg.effective_backoff_max_sec)
-                wfpr_block["requeuingStrategy"] = req_block
+        wfpr_block = wfpr_cfg.to_kueue_dict() if wfpr_cfg is not None else None
+        if wfpr_block:
             cfg["waitForPodsReady"] = wfpr_block
 
     if mk_cfg is not _UNSET:
         cfg.pop("multiKueue", None)
-        if mk_cfg is not None and mk_cfg.configured:
-            mk_block: dict[str, Any] = {}
-            if mk_cfg.effective_gc_interval_sec is not None:
-                mk_block["gcInterval"] = format_go_duration_seconds(mk_cfg.effective_gc_interval_sec)
-            if mk_cfg.origin:
-                mk_block["origin"] = mk_cfg.origin
-            if mk_cfg.effective_worker_lost_timeout_sec is not None:
-                mk_block["workerLostTimeout"] = format_go_duration_seconds(mk_cfg.effective_worker_lost_timeout_sec)
-            if mk_cfg.dispatcher_name:
-                mk_block["dispatcherName"] = mk_cfg.dispatcher_name
-            if mk_cfg.external_frameworks:
-                mk_block["externalFrameworks"] = [dict(x) for x in mk_cfg.external_frameworks]
-            if mk_cfg.incremental_dispatcher_config:
-                mk_block["incrementalDispatcherConfig"] = dict(mk_cfg.incremental_dispatcher_config)
-            if mk_block:
-                cfg["multiKueue"] = mk_block
+        mk_block = mk_cfg.to_kueue_dict() if mk_cfg is not None else None
+        if mk_block:
+            cfg["multiKueue"] = mk_block
 
     if feature_gates is not _UNSET:
         cfg.pop("featureGates", None)

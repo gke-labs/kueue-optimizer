@@ -154,6 +154,20 @@ def _ordered_dict_items(d: dict[Any, Any], level: int = 0, parent_key: str = "")
     return list(d.items())
 
 
+def _format_yaml_kv(prefix: str, key: Any, value: Any, *, child_indent: int) -> list[str]:
+    """Format a single YAML mapping entry with consistent handling for nested dicts, lists, and scalars."""
+    key_str = _yaml_key(key)
+    if isinstance(value, dict):
+        if not value:
+            return [f"{prefix}{key_str}: {{}}"]
+        return [f"{prefix}{key_str}:", to_clean_yaml(value, child_indent + 1, parent_key=str(key))]
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return [f"{prefix}{key_str}: []"]
+        return [f"{prefix}{key_str}:", to_clean_yaml(value, child_indent, parent_key=str(key))]
+    return [f"{prefix}{key_str}: {_yaml_scalar(value)}"]
+
+
 def to_clean_yaml(obj: Any, indent: int = 0, parent_key: str = "") -> str:
     """Serialize a Python dict/list/scalar into clean, zero-dependency Kubernetes YAML."""
     pad = "  " * indent
@@ -162,21 +176,7 @@ def to_clean_yaml(obj: Any, indent: int = 0, parent_key: str = "") -> str:
             return f"{pad}{{}}" if indent > 0 else "{}"
         lines: list[str] = []
         for k, v in _ordered_dict_items(obj, level=indent, parent_key=parent_key):
-            key_str = _yaml_key(k)
-            if isinstance(v, dict):
-                if not v:
-                    lines.append(f"{pad}{key_str}: {{}}")
-                else:
-                    lines.append(f"{pad}{key_str}:")
-                    lines.append(to_clean_yaml(v, indent + 1, parent_key=str(k)))
-            elif isinstance(v, (list, tuple)):
-                if not v:
-                    lines.append(f"{pad}{key_str}: []")
-                else:
-                    lines.append(f"{pad}{key_str}:")
-                    lines.append(to_clean_yaml(v, indent, parent_key=str(k)))
-            else:
-                lines.append(f"{pad}{key_str}: {_yaml_scalar(v)}")
+            lines.extend(_format_yaml_kv(pad, k, v, child_indent=indent))
         return "\n".join(lines)
 
     if isinstance(obj, (list, tuple)):
@@ -188,39 +188,9 @@ def to_clean_yaml(obj: Any, indent: int = 0, parent_key: str = "") -> str:
                 if not item:
                     lines.append(f"{pad}- {{}}")
                     continue
-                items_kv = _ordered_dict_items(item, level=indent + 1)
-                first_k, first_v = items_kv[0]
-                fk_str = _yaml_key(first_k)
-                if isinstance(first_v, dict):
-                    if not first_v:
-                        lines.append(f"{pad}- {fk_str}: {{}}")
-                    else:
-                        lines.append(f"{pad}- {fk_str}:")
-                        lines.append(to_clean_yaml(first_v, indent + 2, parent_key=str(first_k)))
-                elif isinstance(first_v, (list, tuple)):
-                    if not first_v:
-                        lines.append(f"{pad}- {fk_str}: []")
-                    else:
-                        lines.append(f"{pad}- {fk_str}:")
-                        lines.append(to_clean_yaml(first_v, indent + 1, parent_key=str(first_k)))
-                else:
-                    lines.append(f"{pad}- {fk_str}: {_yaml_scalar(first_v)}")
-                for rk, rv in items_kv[1:]:
-                    rk_str = _yaml_key(rk)
-                    if isinstance(rv, dict):
-                        if not rv:
-                            lines.append(f"{pad}  {rk_str}: {{}}")
-                        else:
-                            lines.append(f"{pad}  {rk_str}:")
-                            lines.append(to_clean_yaml(rv, indent + 2, parent_key=str(rk)))
-                    elif isinstance(rv, (list, tuple)):
-                        if not rv:
-                            lines.append(f"{pad}  {rk_str}: []")
-                        else:
-                            lines.append(f"{pad}  {rk_str}:")
-                            lines.append(to_clean_yaml(rv, indent + 1, parent_key=str(rk)))
-                    else:
-                        lines.append(f"{pad}  {rk_str}: {_yaml_scalar(rv)}")
+                for idx, (k, v) in enumerate(_ordered_dict_items(item, level=indent + 1)):
+                    prefix = f"{pad}- " if idx == 0 else f"{pad}  "
+                    lines.extend(_format_yaml_kv(prefix, k, v, child_indent=indent + 1))
             elif isinstance(item, (list, tuple)):
                 if not item:
                     lines.append(f"{pad}- []")
