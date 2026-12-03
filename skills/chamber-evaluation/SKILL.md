@@ -131,7 +131,7 @@ Follow this 5-step protocol for every investigation, bug fix, scheduler tuning e
 Hold `infra.json`, `workflows.json`, `execution-time.json`, `--speedup`, `--duration`, and `--scrape-interval` (pass it explicitly when the two arms could fall on different sides of the `120s` auto-selection threshold) constant across `Arm A` and `Arm B`, varying only the single policy or Kueue image under test.
 
 ### Step 4: Execute Chambers in Parallel & Guarantee Cleanup
-Run up to **`8` total concurrent isolated chambers** across single-cluster and MultiKueue runs on distinct `--namespace` and `--port` values (each chamber requests `6,885m` / `6.89 vCPU` and `10,366Mi` / `10.12 GiB` in `deploy/base/*.yaml`; see [`README.md#prerequisites`](../../README.md#prerequisites)), and wrap runs so chamber namespaces are always cleaned up (`kubectl delete ns <ns> --ignore-not-found`).
+Run up to **`8` total concurrent isolated chambers** across single-cluster and MultiKueue runs on distinct `--namespace` and `--port` values (each chamber requests `6,885m` / `6.89 vCPU` and `10,366Mi` / `10.12 GiB` in `deploy/base/*.yaml`; see [`DETAILS.md#prerequisites`](../../DETAILS.md#prerequisites)), and wrap runs so chamber namespaces are always cleaned up (`kubectl delete ns <ns> --ignore-not-found`).
 
 ### Step 5: Cross-Examine Sections `5.1`–`5.4`
 1. **`Section 5.1` — ClusterQueue & Cohort Quota Utilization**: Inspect aggregate and per-queue/cohort `P50 / P90 / P99 / AVG` and `AVG USED / QUOTA`.

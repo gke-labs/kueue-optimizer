@@ -202,7 +202,7 @@ For full CLI flags, controller-config precedence, `--no-cleanup` port-forwarding
 
 ## 4. Host Resource Sizing, Cleanup & Troubleshooting
 
-- **Host Cluster Resource Budget**: Each `kueue-optimizer` chamber requests exact **`6,885m` (`6.89 vCPU`)** and **`10,366Mi` (`10.12 GiB`)** in `deploy/base/*.yaml` (`1` manager + `3` workers = `4` chambers = `27.54 vCPU` / `40.49 GiB` requested; see [`README.md#prerequisites`](../../README.md#prerequisites)). Keep at most **`8` total concurrent active chambers** across single-cluster and MultiKueue runs within host allocatable CPU/memory.
+- **Host Cluster Resource Budget**: Each `kueue-optimizer` chamber requests exact **`6,885m` (`6.89 vCPU`)** and **`10,366Mi` (`10.12 GiB`)** in `deploy/base/*.yaml` (`1` manager + `3` workers = `4` chambers = `27.54 vCPU` / `40.49 GiB` requested; see [`DETAILS.md#prerequisites`](../../DETAILS.md#prerequisites)). Keep at most **`8` total concurrent active chambers** across single-cluster and MultiKueue runs within host allocatable CPU/memory.
 - **Registry Port Range**: Ensure **both** Kubernetes `NodePort` bounds hold: `30000 <= 30500 + (base_port - 16443)` and `30500 + (base_port - 16443) + workers <= 32767` so every chamber receives a unique `NodePort` for `svc/kwok-registry`.
 - **Mandatory Post-Run Hygiene**:
 
