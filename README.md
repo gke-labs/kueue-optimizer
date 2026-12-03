@@ -43,9 +43,21 @@ Two top-level directories are ignored by Git (via [`.gitignore`](.gitignore)) so
   - **`workflows.json`** — Workload arrivals and lifecycle updates (`JobSet`, `Job`, `Deployment`, `PodGroup`, `RayJob`, `RayCluster`, `LeaderWorkerSet`, `Pod`).
   - **`execution-time.json`** — Observed admission and full or interrupted execution durations so simulated pods run for realistic lengths.
 - **[`my-experiments/`](my-experiments/README.md) — Structured, reproducible experiments:** By default, agents stage every investigation in `my-experiments/<YYYYMMDD>-<short-kebab-slug>/` following [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md) and [`my-experiments/_template/`](my-experiments/_template/README.md). Each experiment folder contains:
-  - **Plain-language, critical reports** — `EXECUTIVE_SUMMARY.md` (leadership scorecard & trade-offs), `ENGINEER_SUMMARY.md` (mechanism, failed ideas & Day-2 ops), `DETAILED_REPORT.md` (full run tables & threats to validity), and a navigation `README.md`. Negative and inconclusive results are preserved alongside improvements.
+  - **Plain-language, critical reports** — `EXECUTIVE_SUMMARY.md` (leadership scorecard & trade-offs), `ENGINEER_SUMMARY.md` (mechanism, failed ideas & Day-2 ops), `DETAILED_REPORT.md` (full run tables & threats to validity), and a navigation `README.md`. Negative and inconclusive results are preserved alongside improvements, and all reported times, durations, and evaluation windows are published in **original (uncompressed) trace time** (`chamber_time × speedup` — e.g., completions over `6h` rather than `10 min`, and a `100s` wait rather than `1s` at `100x` speedup).
   - **Reproducibility files** — `SETUP.md`, pinned commits/images/flags in `config/versions.env`, complete manifests in `config/`, and self-contained patches (`kueue.patch` and optional `kueue-optimizer.patch`) so the main repository stays clean.
   - **Deployable `artifacts/`** — When recommending configuration options, numbered `kubectl apply`-ready YAML bundles (`artifacts/option-<N>-<slug>/`) and field-by-field `config-diff-vs-default.md` tables.
+
+---
+
+## Sample Experiment (End-to-End Example)
+
+To see what a completed agent-driven optimization looks like without scraping a cluster first, browse the tracked example in **[`experiments/20261203-sample-scrape-optimization/`](experiments/20261203-sample-scrape-optimization/README.md)**, run against the synthetic 320-node (`20 × 16` cube, `1,280`-TPU v7x) benchmark in **[`testscenarios/sample-scrape/`](testscenarios/sample-scrape/README.md)** (`4,000` workloads over `6h` at `200%` offered load, `4` priority classes including multi-cube superslicing `herojob`s, `20` `ClusterQueue`s across `3` cohorts under `1` root cohort with Fair Sharing enabled).
+
+Over `20` isolated `kueue-optimizer` chambers — each evaluating the full **`6h` trace** (`4` waves × `5` parallel runs, compressed to `~10m` wall clock per chamber at `36x` speedup; pure declarative YAML changes with zero Kueue Go code edits) — the experiment documented four Pareto options (`n=2` means for Baseline and Options 1, 2, and 4; `n=1` for Option 3) alongside exploratory single-run ablations, an unintentional A/A repeat (`borrowWithinCohort` under Fair Sharing), and an `AdmissionFairSharing` run with a misconfigured timer. All metrics below are reported on the original `6h` trace timescale:
+
+- **Baseline (`testscenarios/sample-scrape`):** `50.06%` effective TPU saturation, `1,270` completed workloads (in `6h`), `633.5` evictions (`50.5` on `herojob`), `14.1m` (`847s`) `high`-priority average wait.
+- **Recommended default — [Option 1 (policy-only `StrictFIFO`)](experiments/20261203-sample-scrape-optimization/artifacts/option-1-policy-only-strict-fifo/config-diff-vs-default.md):** `74.65%` effective TPU saturation (`+24.6 pp`, `1.52 pp` spread), `1,820` completed workloads (`+43%` in `6h`), `57.0` evictions (`-91%`, `0` on `herojob`), `7.7m` (`464s`) `high` average wait (`-45%`), and no nominal quota renegotiation — trading off `3` head-of-line-blocked hero queues (`P50 = 0%`) and higher `low`-priority average wait (`+36%`).
+- **Start reading:** [`README.md`](experiments/20261203-sample-scrape-optimization/README.md) · [`EXECUTIVE_SUMMARY.md`](experiments/20261203-sample-scrape-optimization/EXECUTIVE_SUMMARY.md) · [`ENGINEER_SUMMARY.md`](experiments/20261203-sample-scrape-optimization/ENGINEER_SUMMARY.md) · [`DETAILED_REPORT.md`](experiments/20261203-sample-scrape-optimization/DETAILED_REPORT.md) · [`SETUP.md`](experiments/20261203-sample-scrape-optimization/SETUP.md) · [`artifacts/`](experiments/20261203-sample-scrape-optimization/artifacts/README.md)
 
 ---
 
@@ -149,6 +161,8 @@ See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefil
 | [`skills/`](skills/) | Agent workflows: [`chamber-evaluation`](skills/chamber-evaluation/SKILL.md), [`generate-testscenario`](skills/generate-testscenario/SKILL.md), and [`multikueue-chambers`](skills/multikueue-chambers/SKILL.md) |
 | [`my-experiments/README.md`](my-experiments/README.md) | Default gitignored workspace, reproducibility standard ([`AGENTS.md`](my-experiments/AGENTS.md)), and `_template/` skeleton for staging experiments |
 | [`my-scrapes/README.md`](my-scrapes/README.md) | Local gitignored workspace for captured cluster traces |
+| [`experiments/20261203-sample-scrape-optimization/README.md`](experiments/20261203-sample-scrape-optimization/README.md) | Tracked end-to-end sample optimization experiment (`20` chambers, 3-tier reports, failed ablations & ready-to-apply YAML options) |
+| [`testscenarios/sample-scrape/README.md`](testscenarios/sample-scrape/README.md) | Synthetic 320-node (`20 × 16`) TPU v7x benchmark trace used by the sample experiment (`4,000` workloads, `6h`, `200%` load) |
 | [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) | 98-scenario deterministic single-cluster self-test suite (`st01`–`st98`) |
 | [`testscenarios/self-test-multikueue/README.md`](testscenarios/self-test-multikueue/README.md) | 30-scenario deterministic MultiKueue self-test suite (`mk01`–`mk30`) |
 

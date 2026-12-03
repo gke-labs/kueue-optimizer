@@ -1,7 +1,8 @@
 # Engineer Summary — Experiment `<YYYYMMDD>`: `<Title of Experiment>`
 
 > **Status / Verdict**: `Effective with trade-offs` | `Conditional improvement` | `Mixed / inconclusive` | `Negative result` | `In progress`
-> **Scenario Type**: `Production-scraped trace` | `Synthetic scenario` (`<path>`, `<duration>`, `--speedup <S>`)
+> **Scenario Type**: `Production-scraped trace` | `Synthetic scenario` (`<path>`, `<original trace duration>`, replayed at `--speedup <S>`)
+> **Time Scale**: Express all reported times, windows, throughput intervals, wait/execution durations, and effective controller timers in original (uncompressed) trace time (`raw_chamber_time × speedup`). Keep compressed wall-clock values strictly for CLI flags and `--speedup` fidelity caveats.
 
 ---
 

@@ -152,6 +152,10 @@ self-tests-multikueue: ## Deterministically generate all 30 MultiKueue self-test
 self-tests-multikueue-check: ## Verify generated MultiKueue self-test scenarios, suite docs, and all per-cluster READMEs are 100% in sync with zero drift
 	python3 ./testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py --check
 
+.PHONY: sample-scrape-check
+sample-scrape-check: ## Verify testscenarios/sample-scrape JSONL files match generate_scenario.py byte-for-byte
+	python3 ./testscenarios/sample-scrape/generate_scenario.py --check
+
 .PHONY: scenario-readmes-check
 scenario-readmes-check: ## Verify all auto-generated scenario README.md summaries under testscenarios/ match their JSONL inputs
 	python3 ./deploy/scripts/generate_scenario_readme.py --all --check
@@ -172,4 +176,5 @@ check: test lint ## Run all unit tests, Ruff lint, Go vet, self-test drift check
 	cd ./scraper && go vet ./...
 	python3 ./testscenarios/self-tests/generate_self_test_suite.py --check --skip-readmes
 	python3 ./testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py --check --skip-readmes
+	python3 ./testscenarios/sample-scrape/generate_scenario.py --check
 	python3 ./deploy/scripts/generate_scenario_readme.py --all --check

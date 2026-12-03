@@ -75,6 +75,7 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │       └── test_testrunner_and_readme.py          # Unit tests for testrunner, generate_scenario_readme & shared helpers
 ├── testscenarios/
 │   ├── demo/                                      # Baseline 3-file scenario bundle (infra.json, workflows.json, execution-time.json, README.md, AGENTS.md)
+│   ├── sample-scrape/                             # Synthetic 320-node (20x16) TPU v7x benchmark trace (4,000 workloads, 6h, 200% load, 20 CQs / 3 cohorts / 1 root cohort, Fair Sharing, superslicing) + generator, README.md & AGENTS.md
 │   ├── self-tests/                                # 98-scenario deterministic self-test suite (st01–st98) & generators
 │   │   ├── AGENTS.md                              # Paired cross-examination instructions for st01–st98
 │   │   ├── README.md                              # Catalog & pairing matrix for all 98 self-test scenarios
@@ -108,6 +109,8 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   ├── chamber-evaluation/SKILL.md                # Chamber execution, per-chamber registry & controlled A/B testing protocol
 │   ├── generate-testscenario/SKILL.md             # Parametric scenario authoring & validation workflow
 │   └── multikueue-chambers/SKILL.md               # MultiKueue multi-chamber federation setup & worker metrics aggregation
+├── experiments/                                   # Tracked public sample experiments
+│   └── 20261203-sample-scrape-optimization/       # End-to-end 20-chamber pure-config optimization of testscenarios/sample-scrape/ (3-tier reports, SETUP.md, config/ & artifacts/)
 ├── my-experiments/                                # Default gitignored workspace for user experiments & dictionaries (only README.md, AGENTS.md & _template/ tracked)
 │   ├── AGENTS.md                                  # Experiment naming, patch isolation, version-pinning & critical reporting standard
 │   ├── README.md                                  # Standard experiment folder structure, template index & reproduction workflow

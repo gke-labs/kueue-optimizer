@@ -37,7 +37,7 @@ Record every disproven idea, exact regression metrics, and root-cause analysis.
 
 ## 6. Complete Per-Chamber & Per-Reason Quantitative Dataset
 
-Include per-chamber and per-reason tables covering Sections `5.1`–`5.4` across all isolated `kueue-optimizer` chamber runs.
+Include per-chamber and per-reason tables covering Sections `5.1`–`5.4` across all isolated `kueue-optimizer` chamber runs. Express **all** reported time values — evaluation window lengths, throughput intervals (e.g., completions over the original trace hours rather than compressed chamber minutes), Section `5.2` admission wait times, execution durations, makespans, and effective controller timers — in original (uncompressed) trace time (`raw_chamber_time × speedup`), stating the `--speedup` factor clearly. Keep compressed wall-clock values strictly for CLI flags, chamber runtime budgets, and `--speedup` fidelity notes (or in parentheses for Prometheus cross-checking).
 
 ---
 
