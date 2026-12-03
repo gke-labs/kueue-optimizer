@@ -32,6 +32,8 @@ JOBSETS ?= $(JOBSET_COUNT)
 NAMESPACE_FLAG = $(if $(filter command line environment,$(origin NAMESPACE)),--namespace "$(NAMESPACE)")
 SCRAPE_INTERVAL_FLAG = $(if $(strip $(PROMETHEUS_SCRAPE_INTERVAL)),--scrape-interval $(strip $(PROMETHEUS_SCRAPE_INTERVAL)))
 EFFECTIVE_SCRAPE_INTERVAL = $(or $(strip $(PROMETHEUS_SCRAPE_INTERVAL)),10s)
+_CHAMBER_FLAGS := --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG)
+_MK_COMMON_FLAGS := --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --base-port $(LOCAL_APISERVER_PORT)
 
 ifeq ($(ADHOC_ONLY),1)
 _RENDER_ADHOC_FLAG := --adhoc-only
@@ -45,16 +47,7 @@ help: ## Show available targets
 
 .PHONY: set-namespace
 set-namespace: ## Update the target namespace and Prometheus scrape interval in Kustomize manifests
-	@python3 -c 'import pathlib, re, sys; ns, iv = sys.argv[1], sys.argv[2]; \
-		edits = [ \
-			("./deploy/base/namespace.yaml", r"(?m)^  name: .*", lambda m: f"  name: {ns}"), \
-			("./deploy/base/kustomization.yaml", r"(?m)^namespace: .*", lambda m: f"namespace: {ns}"), \
-			("./deploy/overlays/with-sample-queues/kustomization.yaml", r"(?m)^namespace: .*", lambda m: f"namespace: {ns}"), \
-			("./deploy/kustomization.yaml", r"(?m)^namespace: .*", lambda m: f"namespace: {ns}"), \
-			("./deploy/base/config/prometheus.yaml", r"(?m)^([ \t]*(?:scrape|evaluation)_interval:).*", lambda m: f"{m.group(1)} {iv}"), \
-		]; \
-		[pathlib.Path(p).write_text(re.sub(pat, fn, pathlib.Path(p).read_text(encoding="utf-8")), encoding="utf-8") for p, pat, fn in edits]' \
-		"$(NAMESPACE)" "$(EFFECTIVE_SCRAPE_INTERVAL)"
+	@PYTHONPATH=./deploy/scripts python3 -m chamber.upstream_manifests set-namespace --deploy-dir ./deploy --namespace "$(NAMESPACE)" --scrape-interval "$(EFFECTIVE_SCRAPE_INTERVAL)"
 
 .PHONY: generate
 generate: ## Regenerate manifests and configs from ./kwok, ./kueue, and ./jobset for NAMESPACE (PKI is generated ad-hoc at deploy time)
@@ -62,19 +55,19 @@ generate: ## Regenerate manifests and configs from ./kwok, ./kueue, and ./jobset
 
 .PHONY: build
 build: ## Render the full Kustomize manifest to stdout (reads cluster PKI/ports; set ADHOC_ONLY=1 for offline render)
-	@./deploy/scripts/chamber_common.py render --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) --with-sample-queues $(_RENDER_ADHOC_FLAG) $(BUILD_ARGS)
+	@./deploy/scripts/chamber_common.py render $(_CHAMBER_FLAGS) --with-sample-queues $(_RENDER_ADHOC_FLAG) $(BUILD_ARGS)
 
 .PHONY: build-base
 build-base: ## Render the base Kustomize manifest (without sample queues) to stdout (set ADHOC_ONLY=1 for offline render)
-	@./deploy/scripts/chamber_common.py render --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) $(_RENDER_ADHOC_FLAG) $(BUILD_ARGS)
+	@./deploy/scripts/chamber_common.py render $(_CHAMBER_FLAGS) $(_RENDER_ADHOC_FLAG) $(BUILD_ARGS)
 
 .PHONY: deploy
 deploy: ## Deploy the kueue-optimizer chamber (with sample queues) into NAMESPACE
-	./deploy/scripts/chamber_common.py apply --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) --with-sample-queues
+	./deploy/scripts/chamber_common.py apply $(_CHAMBER_FLAGS) --with-sample-queues
 
 .PHONY: deploy-base
 deploy-base: ## Deploy only the base kueue-optimizer chamber into NAMESPACE
-	./deploy/scripts/chamber_common.py apply --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG)
+	./deploy/scripts/chamber_common.py apply $(_CHAMBER_FLAGS)
 
 .PHONY: wait
 wait: ## Wait for all chamber control-plane components to become Available in NAMESPACE
@@ -107,23 +100,23 @@ port-forward-prometheus: ## Port-forward the chamber Prometheus HTTP query inter
 
 .PHONY: demo
 demo: ## Run the synthetic demo (deploy chamber, 10x 4CPU/16Gi nodes, StrictFIFO ClusterQueue, and 20 JobSets)
-	NAMESPACE=$(NAMESPACE) LOCAL_APISERVER_PORT=$(LOCAL_APISERVER_PORT) $(if $(strip $(PROMETHEUS_SCRAPE_INTERVAL)),PROMETHEUS_SCRAPE_INTERVAL=$(strip $(PROMETHEUS_SCRAPE_INTERVAL))) ./deploy/scripts/demo.py $(DEMO_ARGS)
+	./deploy/scripts/demo.py $(_CHAMBER_FLAGS) $(DEMO_ARGS)
 
 .PHONY: demo-clean
 demo-clean: ## Tear down the chamber deployed by the demo in NAMESPACE
-	NAMESPACE=$(NAMESPACE) LOCAL_APISERVER_PORT=$(LOCAL_APISERVER_PORT) ./deploy/scripts/demo.py --cleanup $(DEMO_ARGS)
+	./deploy/scripts/demo.py --cleanup --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(DEMO_ARGS)
 
 .PHONY: multikueue-demo
 multikueue-demo: ## Deploy 1 management + WORKER_COUNT/WORKERS workers (NODE_COUNT/NODES x 4 CPU each, default 3 x 8), run JOBSET_COUNT/JOBSETS JobSets, and aggregate stats
-	./deploy/scripts/multikueue_demo.py --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --nodes $(NODES) --jobsets $(JOBSETS) --base-port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) $(MULTIKUEUE_ARGS)
+	./deploy/scripts/multikueue_demo.py $(_MK_COMMON_FLAGS) --nodes $(NODES) --jobsets $(JOBSETS) $(SCRAPE_INTERVAL_FLAG) $(MULTIKUEUE_ARGS)
 
 .PHONY: multikueue-setup
 multikueue-setup: ## Spin up and connect 1 management + WORKER_COUNT/WORKERS worker chambers (NODE_COUNT/NODES nodes each, --setup-only, leaves chambers running)
-	./deploy/scripts/multikueue_demo.py --setup-only --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --nodes $(NODES) --base-port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG) $(MULTIKUEUE_ARGS)
+	./deploy/scripts/multikueue_demo.py --setup-only $(_MK_COMMON_FLAGS) --nodes $(NODES) $(SCRAPE_INTERVAL_FLAG) $(MULTIKUEUE_ARGS)
 
 .PHONY: multikueue-demo-clean
 multikueue-demo-clean: ## Tear down MultiKueue federation chambers for MULTIKUEUE_NAMESPACE_PREFIX/MULTIKUEUE_PREFIX, WORKER_COUNT/WORKERS, and LOCAL_APISERVER_PORT
-	./deploy/scripts/multikueue_demo.py --cleanup --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --base-port $(LOCAL_APISERVER_PORT) $(MULTIKUEUE_ARGS)
+	./deploy/scripts/multikueue_demo.py --cleanup $(_MK_COMMON_FLAGS) $(MULTIKUEUE_ARGS)
 
 .PHONY: testrunner
 testrunner: ## Replay a scraped test scenario (default: testscenarios/demo) per SCRAPER-SCHEMA.md (passes --namespace only when NAMESPACE is explicitly set)

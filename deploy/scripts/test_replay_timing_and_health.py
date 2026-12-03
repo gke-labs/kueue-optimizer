@@ -1188,10 +1188,12 @@ class BootstrapSetupLagCompensationTests(unittest.TestCase):
         self.assertNotIn("kueue-optimizer.gke.io/hold-pod-completion", inf_anns)
         self.assertEqual(inf_anns["kueue-optimizer.gke.io/pod-execution-time-seconds"], "864000")
 
-        # Verify both kwok-stages.yaml and generate.sh exclude hold-pod-completion="true" in Stage/pod-complete.
-        for rel in ("deploy/base/manifests/kwok-stages.yaml", "deploy/scripts/generate.sh"):
-            stage_txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            self.assertIn('.metadata.annotations["kueue-optimizer.gke.io/hold-pod-completion"]', stage_txt, rel)
+        # Verify kwok-stages.yaml (single source of truth) excludes hold-pod-completion="true" in Stage/pod-complete,
+        # and generate.sh updates only the heartbeat stage rather than overwriting custom stages.
+        stage_txt = (REPO_ROOT / "deploy/base/manifests/kwok-stages.yaml").read_text(encoding="utf-8")
+        self.assertIn('.metadata.annotations["kueue-optimizer.gke.io/hold-pod-completion"]', stage_txt)
+        gen_txt = (REPO_ROOT / "deploy/scripts/generate.sh").read_text(encoding="utf-8")
+        self.assertIn("update-kwok-heartbeat", gen_txt)
 
     def test_run_scenario_replay_hold_and_release_preserves_exact_remaining_duration(self) -> None:
         base = _load_bundle()

@@ -44,6 +44,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from chamber.lifecycle import ChamberManager, ClusterStatusSnapshot
 from chamber.parsers import parse_duration_seconds, parse_positive_duration_annotation
 from chamber.scenario import index_execution_times
+from chamber.upstream_manifests import patch_kwok_heartbeat_stage_docs
 from runner.loader import ScheduledWorkflowDeletion, load_scenario_bundle
 from runner.multikueue_bootstrap import _flavor_fits_node
 import runner.replay as replay
@@ -90,17 +91,10 @@ class _FakeMgr:
         return self.api_request("DELETE", path)
 
 
-def _load_kwok_stage_docs(rel: str) -> dict[str, dict]:
-    """Parse Stage manifests from kwok-stages.yaml or generate.sh using yaml.safe_load_all."""
+def _load_kwok_stage_docs(rel: str = "deploy/base/manifests/kwok-stages.yaml") -> dict[str, dict]:
+    """Parse Stage manifests from kwok-stages.yaml using yaml.safe_load_all."""
     text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-    if rel.endswith(".yaml"):
-        docs = [d for d in yaml.safe_load_all(text) if isinstance(d, dict)]
-    else:
-        docs = []
-        for marker_begin, marker_end in (("cat <<'NODE_INIT_EOF'\n", "\nNODE_INIT_EOF\n"), ("cat <<'STAGE_EOF'\n", "\nSTAGE_EOF\n")):
-            if marker_begin in text:
-                chunk = text.split(marker_begin, 1)[1].split(marker_end, 1)[0]
-                docs.extend(d for d in yaml.safe_load_all(chunk) if isinstance(d, dict))
+    docs = [d for d in yaml.safe_load_all(text) if isinstance(d, dict)]
     by_name: dict[str, dict] = {}
     for d in docs:
         if d.get("kind") == "Stage":
@@ -510,11 +504,13 @@ class NodeUpdateAndFailFastTests(unittest.TestCase):
             "operator": "NotIn",
             "values": ["true"],
         }
-        for rel in ("deploy/base/manifests/kwok-stages.yaml", "deploy/scripts/generate.sh"):
-            stages = _load_kwok_stage_docs(rel)
-            pod_complete = stages["pod-complete"]
-            exprs = (pod_complete.get("spec") or {}).get("selector", {}).get("matchExpressions") or []
-            self.assertIn(expected_hold_expr, exprs)
+        stages = _load_kwok_stage_docs("deploy/base/manifests/kwok-stages.yaml")
+        pod_complete = stages["pod-complete"]
+        exprs = (pod_complete.get("spec") or {}).get("selector", {}).get("matchExpressions") or []
+        self.assertIn(expected_hold_expr, exprs)
+        gen_text = (REPO_ROOT / "deploy/scripts/generate.sh").read_text(encoding="utf-8")
+        self.assertIn("update-kwok-heartbeat", gen_text)
+        self.assertNotIn("name: pod-complete", gen_text)
 
         # run_scenario_replay releases the hold strictly BEFORE recording start_epoch.
         bundle = dataclasses.replace(
@@ -569,107 +565,88 @@ class NodeUpdateAndFailFastTests(unittest.TestCase):
         self.assertEqual(replay.release_t0_completion_hold(mgr), 0)
 
     def test_terminal_pods_match_a_noop_kwok_stage_so_stale_stage_jobs_are_cancelled(self) -> None:
-        """C46/C09: Verify kwok-stages.yaml and generate.sh via YAML parsing (pod-terminal, node-failed, heartbeat, pod-delete)."""
+        """C46/C09: Verify kwok-stages.yaml (single source of truth) and heartbeat patcher via YAML parsing."""
         node_failed_key = '.metadata.annotations["kueue-optimizer.gke.io/node-failed"]'
-        for rel in ("deploy/base/manifests/kwok-stages.yaml", "deploy/scripts/generate.sh"):
-            with self.subTest(file=rel):
-                stages = _load_kwok_stage_docs(rel)
+        stages = _load_kwok_stage_docs("deploy/base/manifests/kwok-stages.yaml")
 
-                # Stage/pod-terminal: matches non-deleting Failed/Succeeded Pods with no-op next: {}.
-                pod_term = stages["pod-terminal"]
-                self.assertEqual(pod_term["spec"]["resourceRef"]["kind"], "Pod")
-                term_exprs = pod_term["spec"]["selector"]["matchExpressions"]
-                self.assertIn({"key": ".metadata.deletionTimestamp", "operator": "DoesNotExist"}, term_exprs)
-                self.assertIn(
-                    {"key": ".status.phase", "operator": "In", "values": ["Failed", "Succeeded"]},
-                    term_exprs,
-                )
-                self.assertEqual(pod_term["spec"]["next"], {})
+        # Stage/pod-terminal: matches non-deleting Failed/Succeeded Pods with no-op next: {}.
+        pod_term = stages["pod-terminal"]
+        self.assertEqual(pod_term["spec"]["resourceRef"]["kind"], "Pod")
+        term_exprs = pod_term["spec"]["selector"]["matchExpressions"]
+        self.assertIn({"key": ".metadata.deletionTimestamp", "operator": "DoesNotExist"}, term_exprs)
+        self.assertIn(
+            {"key": ".status.phase", "operator": "In", "values": ["Failed", "Succeeded"]},
+            term_exprs,
+        )
+        self.assertEqual(pod_term["spec"]["next"], {})
 
-                # pod-ready and pod-complete must match ONLY their exact non-terminal phases.
-                pod_ready_exprs = stages["pod-ready"]["spec"]["selector"]["matchExpressions"]
-                self.assertIn(
-                    {"key": ".status.phase", "operator": "In", "values": ["", "Pending"]},
-                    pod_ready_exprs,
-                )
-                pod_complete_exprs = stages["pod-complete"]["spec"]["selector"]["matchExpressions"]
-                self.assertIn(
-                    {"key": ".status.phase", "operator": "In", "values": ["Running"]},
-                    pod_complete_exprs,
-                )
-                self.assertIn(
-                    {
-                        "key": '.metadata.annotations["kueue-optimizer.gke.io/t0-completion-hold"]',
-                        "operator": "NotIn",
-                        "values": ["true"],
-                    },
-                    pod_complete_exprs,
-                )
-                self.assertIn(
-                    {
-                        "key": '.metadata.annotations["kueue-optimizer.gke.io/long-running-pod"]',
-                        "operator": "NotIn",
-                        "values": ["true"],
-                    },
-                    pod_complete_exprs,
-                )
+        # pod-ready and pod-complete must match ONLY their exact non-terminal phases.
+        pod_ready_exprs = stages["pod-ready"]["spec"]["selector"]["matchExpressions"]
+        self.assertIn(
+            {"key": ".status.phase", "operator": "In", "values": ["", "Pending"]},
+            pod_ready_exprs,
+        )
+        pod_complete_exprs = stages["pod-complete"]["spec"]["selector"]["matchExpressions"]
+        self.assertIn(
+            {"key": ".status.phase", "operator": "In", "values": ["Running"]},
+            pod_complete_exprs,
+        )
+        self.assertIn(
+            {
+                "key": '.metadata.annotations["kueue-optimizer.gke.io/t0-completion-hold"]',
+                "operator": "NotIn",
+                "values": ["true"],
+            },
+            pod_complete_exprs,
+        )
+        self.assertIn(
+            {
+                "key": '.metadata.annotations["kueue-optimizer.gke.io/long-running-pod"]',
+                "operator": "NotIn",
+                "values": ["true"],
+            },
+            pod_complete_exprs,
+        )
 
-                # Stage/pod-delete: requires both deletionTimestamp Exists and .spec.nodeName Exists.
-                pod_del = stages["pod-delete"]
-                del_exprs = pod_del["spec"]["selector"]["matchExpressions"]
-                self.assertIn({"key": ".metadata.deletionTimestamp", "operator": "Exists"}, del_exprs)
-                self.assertIn({"key": ".spec.nodeName", "operator": "Exists"}, del_exprs)
-                self.assertEqual(pod_del["spec"]["next"], {"delete": True})
+        # Stage/pod-delete: requires both deletionTimestamp Exists and .spec.nodeName Exists.
+        pod_del = stages["pod-delete"]
+        del_exprs = pod_del["spec"]["selector"]["matchExpressions"]
+        self.assertIn({"key": ".metadata.deletionTimestamp", "operator": "Exists"}, del_exprs)
+        self.assertIn({"key": ".spec.nodeName", "operator": "Exists"}, del_exprs)
+        self.assertEqual(pod_del["spec"]["next"], {"delete": True})
 
-                # Stage/node-failed (C09): matches node-failed="true" Nodes with no-op next: {}.
-                node_failed = stages["node-failed"]
-                self.assertEqual(node_failed["spec"]["resourceRef"]["kind"], "Node")
-                self.assertIn(
-                    {"key": node_failed_key, "operator": "In", "values": ["true"]},
-                    node_failed["spec"]["selector"]["matchExpressions"],
-                )
-                self.assertEqual(node_failed["spec"]["next"], {})
+        # Stage/node-failed (C09): matches node-failed="true" Nodes with no-op next: {}.
+        node_failed = stages["node-failed"]
+        self.assertEqual(node_failed["spec"]["resourceRef"]["kind"], "Node")
+        self.assertIn(
+            {"key": node_failed_key, "operator": "In", "values": ["true"]},
+            node_failed["spec"]["selector"]["matchExpressions"],
+        )
+        self.assertEqual(node_failed["spec"]["next"], {})
 
-                # Stage/node-heartbeat-with-lease (C09): excludes node-failed="true" Nodes.
-                expected_hb_expr = {"key": node_failed_key, "operator": "NotIn", "values": ["true"]}
-                if rel.endswith(".yaml"):
-                    hb = stages["node-heartbeat-with-lease"]
-                    self.assertIn(expected_hb_expr, hb["spec"]["selector"]["matchExpressions"])
-                else:
-                    # Execute the embedded Python patcher in generate.sh against a sample
-                    # Stage/node-heartbeat-with-lease YAML doc and verify the exact YAML structure.
-                    gen_text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-                    marker = 'kustomize/stage/node/heartbeat-with-lease" | python3 -c \''
-                    start_idx = gen_text.index(marker) + len(marker)
-                    end_idx = gen_text.index("\n'", start_idx)
-                    py_snippet = gen_text[start_idx:end_idx]
-                    sample_hb = (
-                        "apiVersion: kwok.x-k8s.io/v1alpha1\n"
-                        "kind: Stage\n"
-                        "metadata:\n"
-                        "  name: node-heartbeat-with-lease\n"
-                        "spec:\n"
-                        "  selector:\n"
-                        "    matchExpressions:\n"
-                        "    - key: .status.phase\n"
-                        "      operator: In\n"
-                        "      values: [Running]\n"
-                    )
-                    import subprocess as _sub
+        # Stage/node-heartbeat-with-lease (C09): excludes node-failed="true" Nodes both in
+        # kwok-stages.yaml and when refreshed via chamber.upstream_manifests.
+        expected_hb_expr = {"key": node_failed_key, "operator": "NotIn", "values": ["true"]}
+        hb = stages["node-heartbeat-with-lease"]
+        self.assertIn(expected_hb_expr, hb["spec"]["selector"]["matchExpressions"])
 
-                    res = _sub.run(
-                        [sys.executable, "-c", py_snippet],
-                        input=sample_hb,
-                        text=True,
-                        capture_output=True,
-                        check=True,
-                    )
-                    patched_docs = [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
-                    self.assertEqual(len(patched_docs), 1)
-                    self.assertIn(
-                        expected_hb_expr,
-                        patched_docs[0]["spec"]["selector"]["matchExpressions"],
-                    )
+        gen_text = (REPO_ROOT / "deploy/scripts/generate.sh").read_text(encoding="utf-8")
+        self.assertIn("update-kwok-heartbeat", gen_text)
+        sample_hb = (
+            "apiVersion: kwok.x-k8s.io/v1alpha1\n"
+            "kind: Stage\n"
+            "metadata:\n"
+            "  name: node-heartbeat-with-lease\n"
+            "spec:\n"
+            "  selector:\n"
+            "    matchExpressions:\n"
+            "    - key: .status.phase\n"
+            "      operator: In\n"
+            "      values: [Running]\n"
+        )
+        patched_docs = patch_kwok_heartbeat_stage_docs(sample_hb)
+        self.assertEqual(len(patched_docs), 1)
+        self.assertIn(expected_hb_expr, patched_docs[0]["spec"]["selector"]["matchExpressions"])
 
     def test_node_patch_and_delete_fail_fast_on_non_2xx(self) -> None:
         b61 = _load_bundle("st61-tas-single-node-failure-hotswap-same-rack")

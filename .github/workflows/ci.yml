@@ -49,18 +49,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Python environment
+        uses: ./.github/actions/setup-python-env
         with:
-          python-version: "3.12"
-
-      - name: Install Python test dependencies
-        run: python3 -m pip install --disable-pip-version-check --no-input pyyaml==6.0.3
-
-      - name: Verify host CLI prerequisites
-        run: |
-          kubectl version --client
-          openssl version
+          install-pyyaml: "true"
+          verify-cli: "true"
 
       - name: Run Python unit tests
         env:
@@ -79,15 +72,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Python environment
+        uses: ./.github/actions/setup-python-env
         with:
-          python-version: "3.12"
+          install-pyyaml: "false"
+          install-ruff: "true"
 
-      - name: Install Ruff and lint deploy/scripts
-        run: |
-          python3 -m pip install --disable-pip-version-check --no-input ruff==0.17.5
-          make lint
+      - name: Lint deploy/scripts
+        run: make lint
 
   go-scraper:
     name: Go scraper vet, race tests, and build
@@ -130,18 +122,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Python environment
+        uses: ./.github/actions/setup-python-env
         with:
-          python-version: "3.12"
-
-      - name: Install PyYAML
-        run: python3 -m pip install --disable-pip-version-check --no-input pyyaml==6.0.3
-
-      - name: Verify host CLI prerequisites
-        run: |
-          kubectl version --client
-          openssl version
+          install-pyyaml: "true"
+          verify-cli: "true"
 
       - name: Check self-test suites and scenario READMEs for drift
         env:
