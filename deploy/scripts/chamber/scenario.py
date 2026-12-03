@@ -669,6 +669,162 @@ def extract_pod_spec_resources(
     return per_pod
 
 
+@dataclass(frozen=True)
+class WorkflowPodTemplate:
+    """Normalized PodSet template entry extracted from a Kubernetes workflow manifest."""
+
+    podset_name: str
+    replicas: int
+    template: dict[str, Any]
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def iter_workflow_pod_templates(
+    obj: dict[str, Any],
+    kind: str | None = None,
+) -> list[WorkflowPodTemplate]:
+    """Return normalized `WorkflowPodTemplate` entries across supported Kubernetes workflow kinds.
+
+    Zero-replica PodSets (for example a scaled-to-zero Deployment or a `size=1` LeaderWorkerSet
+    worker template) are still yielded so metadata/annotation inspection and referenced-object
+    synthesis see them; callers computing active pod counts should filter `tpl.replicas > 0`.
+    """
+    if not isinstance(obj, dict):
+        return []
+    spec = _as_dict(obj.get("spec"))
+    resolved_kind = str(kind or obj.get("kind") or "").strip()
+    templates: list[WorkflowPodTemplate] = []
+
+    def _append_jobset_templates(replicated_jobs: Any) -> None:
+        for rj in replicated_jobs or []:
+            if not isinstance(rj, dict):
+                continue
+            rj_name = str(rj.get("name") or "main")
+            replicas = max(1, int(rj.get("replicas") or 1))
+            j_spec = _as_dict(_as_dict(rj.get("template")).get("spec"))
+            parallelism = max(1, int(j_spec.get("parallelism") or j_spec.get("completions") or 1))
+            templates.append(WorkflowPodTemplate(rj_name, replicas * parallelism, _as_dict(j_spec.get("template"))))
+
+    def _append_lws_templates(lwt: dict[str, Any], replicas: int) -> None:
+        size = max(1, int(lwt.get("size") or 1))
+        leader_tpl = lwt.get("leaderTemplate")
+        worker_tpl = _as_dict(lwt.get("workerTemplate"))
+        if isinstance(leader_tpl, dict) and leader_tpl:
+            templates.append(WorkflowPodTemplate("leader", replicas, leader_tpl))
+            templates.append(WorkflowPodTemplate("worker", replicas * max(0, size - 1), worker_tpl))
+        else:
+            templates.append(WorkflowPodTemplate("main", replicas * size, worker_tpl))
+
+    def _append_ray_cluster_templates(ray_spec: dict[str, Any]) -> None:
+        head = ray_spec.get("headGroupSpec")
+        if isinstance(head, dict):
+            templates.append(WorkflowPodTemplate("head", 1, _as_dict(head.get("template"))))
+        for idx_wg, wg in enumerate(ray_spec.get("workerGroupSpecs") or []):
+            if isinstance(wg, dict):
+                wg_name = str(wg.get("groupName") or f"worker-{idx_wg}")
+                templates.append(
+                    WorkflowPodTemplate(wg_name, max(1, int(wg.get("replicas") or 1)), _as_dict(wg.get("template")))
+                )
+
+    def _append_workload_templates(pod_sets: Any) -> None:
+        for idx_ps, ps in enumerate(pod_sets or []):
+            if isinstance(ps, dict):
+                ps_name = str(ps.get("name") or f"ps-{idx_ps}")
+                ps_count = max(1, int(ps.get("count") if ps.get("count") is not None else 1))
+                templates.append(WorkflowPodTemplate(ps_name, ps_count, _as_dict(ps.get("template"))))
+
+    if resolved_kind == "JobSet":
+        _append_jobset_templates(spec.get("replicatedJobs"))
+    elif resolved_kind == "Job":
+        parallelism = max(1, int(spec.get("parallelism") or spec.get("completions") or 1))
+        templates.append(WorkflowPodTemplate("main", parallelism, _as_dict(spec.get("template"))))
+    elif resolved_kind in ("Deployment", "StatefulSet", "ReplicaSet"):
+        raw_rep = spec.get("replicas")
+        replicas = max(0, int(raw_rep)) if raw_rep is not None else 1
+        templates.append(WorkflowPodTemplate("main", replicas, _as_dict(spec.get("template"))))
+    elif resolved_kind == "LeaderWorkerSet":
+        replicas = max(1, int(spec.get("replicas") or 1))
+        _append_lws_templates(_as_dict(spec.get("leaderWorkerTemplate")), replicas)
+    elif resolved_kind == "RayJob":
+        sub_tpl = spec.get("submitterPodTemplate")
+        if isinstance(sub_tpl, dict) and sub_tpl:
+            templates.append(WorkflowPodTemplate("submitter", 1, sub_tpl))
+        _append_ray_cluster_templates(_as_dict(spec.get("rayClusterSpec")))
+    elif resolved_kind == "RayCluster":
+        _append_ray_cluster_templates(spec)
+    elif resolved_kind == "Workload":
+        _append_workload_templates(spec.get("podSets"))
+    elif resolved_kind == "Pod":
+        templates.append(
+            WorkflowPodTemplate("main", 1, {"metadata": _as_dict(obj.get("metadata")), "spec": spec})
+        )
+    elif not resolved_kind:
+        if spec.get("replicatedJobs"):
+            _append_jobset_templates(spec.get("replicatedJobs"))
+        if isinstance(spec.get("leaderWorkerTemplate"), dict):
+            replicas = max(1, int(spec.get("replicas") or 1))
+            _append_lws_templates(spec["leaderWorkerTemplate"], replicas)
+        sub_tpl = spec.get("submitterPodTemplate")
+        if isinstance(sub_tpl, dict) and sub_tpl:
+            templates.append(WorkflowPodTemplate("submitter", 1, sub_tpl))
+        rcs = spec.get("rayClusterSpec")
+        if isinstance(rcs, dict):
+            rcs_sub = rcs.get("submitterPodTemplate")
+            if isinstance(rcs_sub, dict) and rcs_sub:
+                templates.append(WorkflowPodTemplate("submitter", 1, rcs_sub))
+            _append_ray_cluster_templates(rcs)
+        _append_ray_cluster_templates(spec)
+        if spec.get("podSets"):
+            _append_workload_templates(spec.get("podSets"))
+        if isinstance(spec.get("template"), dict):
+            raw_rep = spec.get("replicas")
+            if raw_rep is not None:
+                replicas = max(0, int(raw_rep))
+            else:
+                replicas = max(1, int(spec.get("parallelism") or spec.get("completions") or 1))
+            templates.append(WorkflowPodTemplate("main", replicas, spec["template"]))
+    else:
+        replicas = max(1, int(spec.get("replicas") or 1))
+        templates.append(WorkflowPodTemplate("main", replicas, _as_dict(spec.get("template"))))
+
+    return templates
+
+
+def dict_has_kueue_domain(d: Any) -> bool:
+    """Return True if mapping `d` contains any key in the `kueue.x-k8s.io/` domain."""
+    if not isinstance(d, dict):
+        return False
+    return any("kueue.x-k8s.io/" in str(k) for k in d)
+
+
+def has_kueue_queue_or_domain(
+    raw_obj: dict[str, Any] | None,
+    lq_name: str,
+    *,
+    ignore_none_sentinel: bool = False,
+) -> bool:
+    """Return True if a workflow specifies a Kueue queue name or carries any `kueue.x-k8s.io/` metadata key."""
+    if lq_name and (not ignore_none_sentinel or lq_name != "<none>"):
+        return True
+    if not isinstance(raw_obj, dict):
+        return False
+    meta = raw_obj.get("metadata")
+    if isinstance(meta, dict) and (
+        dict_has_kueue_domain(meta.get("labels")) or dict_has_kueue_domain(meta.get("annotations"))
+    ):
+        return True
+    for tpl in iter_workflow_pod_templates(raw_obj):
+        t_meta = tpl.template.get("metadata")
+        if isinstance(t_meta, dict) and (
+            dict_has_kueue_domain(t_meta.get("labels")) or dict_has_kueue_domain(t_meta.get("annotations"))
+        ):
+            return True
+    return False
+
+
 def extract_workflow_podset_shapes(
     obj: dict[str, Any],
     kind: str | None = None,
@@ -676,84 +832,12 @@ def extract_workflow_podset_shapes(
     """Return per-PodSet `(podset_name, pod_count, per_pod_requests)` entries with `pod_count > 0`
     across JobSet, Job, Deployment, StatefulSet, ReplicaSet, LeaderWorkerSet, RayJob, RayCluster,
     Workload, and Pod."""
-    resolved_kind = str(kind or obj.get("kind") or "JobSet")
-    spec = obj.get("spec") or {}
     shapes: list[tuple[str, int, dict[str, float]]] = []
-
-    def _add_shape(ps_name: str, p_spec: dict[str, Any] | None, count: int) -> None:
-        if count <= 0:
-            return
-        shapes.append((ps_name, count, extract_pod_spec_resources(p_spec)))
-
-    if resolved_kind == "JobSet":
-        for rj in spec.get("replicatedJobs") or []:
-            if not isinstance(rj, dict):
-                continue
-            rj_name = str(rj.get("name") or "main")
-            replicas = max(1, int(rj.get("replicas") or 1))
-            j_spec = ((rj.get("template") or {}).get("spec")) or {}
-            parallelism = max(1, int(j_spec.get("parallelism") or j_spec.get("completions") or 1))
-            pod_spec = ((j_spec.get("template") or {}).get("spec")) or {}
-            _add_shape(rj_name, pod_spec, replicas * parallelism)
-    elif resolved_kind == "Job":
-        parallelism = max(1, int(spec.get("parallelism") or spec.get("completions") or 1))
-        _add_shape("main", ((spec.get("template") or {}).get("spec")) or {}, parallelism)
-    elif resolved_kind in ("Deployment", "StatefulSet", "ReplicaSet"):
-        raw_rep = spec.get("replicas")
-        replicas = max(0, int(raw_rep)) if raw_rep is not None else 1
-        _add_shape("main", ((spec.get("template") or {}).get("spec")) or {}, replicas)
-    elif resolved_kind == "LeaderWorkerSet":
-        replicas = max(1, int(spec.get("replicas") or 1))
-        lwt = spec.get("leaderWorkerTemplate") or {}
-        size = max(1, int(lwt.get("size") or 1))
-        worker_tpl_spec = ((lwt.get("workerTemplate") or {}).get("spec")) or {}
-        leader_tpl = lwt.get("leaderTemplate")
-        if isinstance(leader_tpl, dict) and leader_tpl:
-            _add_shape("leader", leader_tpl.get("spec") or {}, replicas)
-            _add_shape("worker", worker_tpl_spec, replicas * max(0, size - 1))
-        else:
-            _add_shape("main", worker_tpl_spec, replicas * size)
-    elif resolved_kind == "RayJob":
-        sub_tpl = spec.get("submitterPodTemplate")
-        if isinstance(sub_tpl, dict) and sub_tpl:
-            _add_shape("submitter", sub_tpl.get("spec") or {}, 1)
-        rcs = spec.get("rayClusterSpec") or {}
-        if isinstance(rcs, dict):
-            head = rcs.get("headGroupSpec")
-            if isinstance(head, dict):
-                _add_shape("head", ((head.get("template") or {}).get("spec")) or {}, 1)
-            for idx_wg, wg in enumerate(rcs.get("workerGroupSpecs") or []):
-                if isinstance(wg, dict):
-                    wg_name = str(wg.get("groupName") or f"worker-{idx_wg}")
-                    _add_shape(
-                        wg_name,
-                        ((wg.get("template") or {}).get("spec")) or {},
-                        max(1, int(wg.get("replicas") or 1)),
-                    )
-    elif resolved_kind == "RayCluster":
-        head = spec.get("headGroupSpec")
-        if isinstance(head, dict):
-            _add_shape("head", ((head.get("template") or {}).get("spec")) or {}, 1)
-        for idx_wg, wg in enumerate(spec.get("workerGroupSpecs") or []):
-            if isinstance(wg, dict):
-                wg_name = str(wg.get("groupName") or f"worker-{idx_wg}")
-                _add_shape(
-                    wg_name,
-                    ((wg.get("template") or {}).get("spec")) or {},
-                    max(1, int(wg.get("replicas") or 1)),
-                )
-    elif resolved_kind == "Workload":
-        for idx_ps, ps in enumerate(spec.get("podSets") or []):
-            if isinstance(ps, dict):
-                ps_name = str(ps.get("name") or f"ps-{idx_ps}")
-                ps_count = max(1, int(ps.get("count") if ps.get("count") is not None else 1))
-                _add_shape(ps_name, ((ps.get("template") or {}).get("spec")) or {}, ps_count)
-    elif resolved_kind == "Pod":
-        _add_shape("main", spec, 1)
-    else:
-        replicas = max(1, int(spec.get("replicas") or 1))
-        _add_shape("main", ((spec.get("template") or {}).get("spec")) or {}, replicas)
-
+    for tpl in iter_workflow_pod_templates(obj, kind):
+        if tpl.replicas <= 0:
+            continue
+        p_spec = tpl.template.get("spec") if isinstance(tpl.template.get("spec"), dict) else {}
+        shapes.append((tpl.podset_name, tpl.replicas, extract_pod_spec_resources(p_spec)))
     return shapes
 
 

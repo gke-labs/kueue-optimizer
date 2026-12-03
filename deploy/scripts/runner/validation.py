@@ -34,6 +34,7 @@ from chamber.parsers import (
     parse_rfc3339_epoch,
     sanitize_k8s_name,
 )
+from chamber.scenario import iter_workflow_pod_templates
 
 
 ALLOWED_WORKFLOW_GVKS: frozenset[tuple[str, str]] = frozenset(
@@ -481,49 +482,20 @@ def _prepare_kueue_or_ns_doc(
 
 def _extract_existing_pod_exec_seconds(obj: dict[str, Any]) -> float | None:
     """Extract kueue-optimizer.gke.io/pod-execution-time-seconds from an object or its pod templates if present."""
+    if not isinstance(obj, dict):
+        return None
     dur_keys = ("kueue-optimizer.gke.io/pod-execution-time-seconds", "kueue-optimizer.gke.io/real-duration-sec")
     top = parse_positive_duration_annotation((obj.get("metadata") or {}).get("annotations"), *dur_keys)
     if top is not None:
         return top
 
-    spec = obj.get("spec") or {}
-    for rj in spec.get("replicatedJobs") or []:
-        pod_ann = (((rj.get("template") or {}).get("spec") or {}).get("template") or {}).get(
-            "metadata", {}
-        ).get("annotations")
-        val = parse_positive_duration_annotation(pod_ann, *dur_keys)
+    for tpl in iter_workflow_pod_templates(obj):
+        tpl_meta = tpl.template.get("metadata")
+        tpl_ann = tpl_meta.get("annotations") if isinstance(tpl_meta, dict) else None
+        val = parse_positive_duration_annotation(tpl_ann, *dur_keys)
         if val is not None:
             return val
-
-    lwt = spec.get("leaderWorkerTemplate") or {}
-    if isinstance(lwt, dict):
-        for tpl_key in ("leaderTemplate", "workerTemplate"):
-            tpl_ann = ((lwt.get(tpl_key) or {}).get("metadata") or {}).get("annotations")
-            val = parse_positive_duration_annotation(tpl_ann, *dur_keys)
-            if val is not None:
-                return val
-
-    for ray_root in (spec, spec.get("rayClusterSpec") or {}):
-        if isinstance(ray_root, dict):
-            sub_ann = ((ray_root.get("submitterPodTemplate") or {}).get("metadata") or {}).get("annotations")
-            val = parse_positive_duration_annotation(sub_ann, *dur_keys)
-            if val is not None:
-                return val
-            head_ann = (((ray_root.get("headGroupSpec") or {}).get("template") or {}).get("metadata") or {}).get(
-                "annotations"
-            )
-            val = parse_positive_duration_annotation(head_ann, *dur_keys)
-            if val is not None:
-                return val
-            for wg in ray_root.get("workerGroupSpecs") or []:
-                if isinstance(wg, dict):
-                    wg_ann = (((wg.get("template") or {}).get("metadata")) or {}).get("annotations")
-                    val = parse_positive_duration_annotation(wg_ann, *dur_keys)
-                    if val is not None:
-                        return val
-
-    tpl_ann = ((spec.get("template") or {}).get("metadata") or {}).get("annotations")
-    return parse_positive_duration_annotation(tpl_ann, *dur_keys)
+    return None
 
 
 def _extract_workflow_true_duration_and_multiplier(raw_obj: dict[str, Any] | None) -> tuple[float | None, float | None]:
@@ -546,6 +518,17 @@ def _extract_workflow_true_duration_and_multiplier(raw_obj: dict[str, Any] | Non
         except (TypeError, ValueError):
             pass
     return true_dur, mult
+
+
+def _normalize_workflow_name(meta: dict[str, Any], ann: dict[str, Any], max_name_len: int) -> str:
+    """Normalize a workflow name to start with an ASCII letter and fit within max_name_len."""
+    cur_name = str(meta.get("name") or "workflow")
+    if len(cur_name) > max_name_len or not (cur_name[0].isascii() and cur_name[0].isalpha()):
+        orig = ann.get("kueue-optimizer.gke.io/original-name") or cur_name
+        ann["kueue-optimizer.gke.io/original-name"] = str(orig)
+        base = cur_name[2:] if cur_name.startswith("w-") else cur_name
+        meta["name"] = f"w-{sanitize_k8s_name(base, max_len=max_name_len - 2)}"
+    return str(meta.get("name") or cur_name)
 
 
 def _max_workflow_name_len(obj: dict[str, Any], kind: str) -> int:
@@ -746,12 +729,7 @@ def _translate_unsupported_workflow_to_jobset(
         "spec": js_spec,
     }
     max_js_len = _max_workflow_name_len(js_doc, "JobSet")
-    cur_name = str(meta.get("name") or "workflow")
-    if len(cur_name) > max_js_len or not cur_name[0].isalpha():
-        orig = ann.get("kueue-optimizer.gke.io/original-name") or cur_name
-        ann["kueue-optimizer.gke.io/original-name"] = str(orig)
-        base = cur_name[2:] if cur_name.startswith("w-") else cur_name
-        meta["name"] = f"w-{sanitize_k8s_name(base, max_len=max_js_len - 2)}"
+    _normalize_workflow_name(meta, ann, max_js_len)
     return js_doc
 
 
@@ -826,11 +804,6 @@ def _inject_pod_execution_time_and_sanitize_workflow(
     orig_managed_by = str((obj.get("spec") or {}).get("managedBy") or "")
 
     meta = _clean_metadata(obj.get("metadata") or {}, copy_meta=False)
-    orig_name = str(meta.get("name") or "workflow")
-    max_name_len = _max_workflow_name_len(obj, kind)
-    if len(orig_name) > max_name_len or not orig_name[0].isalpha():
-        base = orig_name[2:] if orig_name.startswith("w-") else orig_name
-        meta["name"] = f"w-{sanitize_k8s_name(base, max_len=max_name_len - 2)}"
     if override_namespace and meta.get("namespace"):
         meta["namespace"] = override_namespace
     ann = dict(meta.get("annotations") or {})
@@ -841,8 +814,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
     if kind != "Deployment":
         for non_dep_key in NON_DEPLOYMENT_LEAKED_ANNOTATIONS:
             ann.pop(non_dep_key, None)
-    if meta.get("name") != orig_name:
-        ann["kueue-optimizer.gke.io/original-name"] = orig_name
+    _normalize_workflow_name(meta, ann, _max_workflow_name_len(obj, kind))
     if kind == "Deployment":
         ann.pop("kueue-optimizer.gke.io/pod-execution-time-seconds", None)
         ann["kueue-optimizer.gke.io/long-running-pod"] = "true"

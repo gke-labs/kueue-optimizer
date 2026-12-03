@@ -40,6 +40,7 @@ from chamber.scenario import (
     extract_workflow_pods_and_requests,
     extract_workflow_podset_shapes,
     filter_initial_running_pods,
+    has_kueue_queue_or_domain,
     index_execution_times,
     is_child_workflow_owned_by_tracked_parent,
 )
@@ -671,48 +672,8 @@ def _classify_nodes(nodes_by_name: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _dict_has_kueue_domain(d: Any) -> bool:
-    if not isinstance(d, dict):
-        return False
-    return any("kueue.x-k8s.io/" in str(k) for k in d)
-
-
 def _has_kueue_queue_or_domain(raw_obj: dict[str, Any] | None, lq_name: str) -> bool:
-    if lq_name and lq_name != "<none>":
-        return True
-    if not isinstance(raw_obj, dict):
-        return False
-    meta = raw_obj.get("metadata") or {}
-    if _dict_has_kueue_domain(meta.get("labels")) or _dict_has_kueue_domain(meta.get("annotations")):
-        return True
-    spec = raw_obj.get("spec") or {}
-    if not isinstance(spec, dict):
-        return False
-    tpl_meta = (spec.get("template") or {}).get("metadata") or {}
-    if _dict_has_kueue_domain(tpl_meta.get("labels")) or _dict_has_kueue_domain(tpl_meta.get("annotations")):
-        return True
-    for rj in spec.get("replicatedJobs") or []:
-        if isinstance(rj, dict):
-            rj_p_meta = (((rj.get("template") or {}).get("spec") or {}).get("template") or {}).get("metadata") or {}
-            if _dict_has_kueue_domain(rj_p_meta.get("labels")) or _dict_has_kueue_domain(rj_p_meta.get("annotations")):
-                return True
-    lwt = spec.get("leaderWorkerTemplate")
-    if isinstance(lwt, dict):
-        for tk in ("leaderTemplate", "workerTemplate"):
-            tm = (lwt.get(tk) or {}).get("metadata") or {}
-            if _dict_has_kueue_domain(tm.get("labels")) or _dict_has_kueue_domain(tm.get("annotations")):
-                return True
-    for r_root in (spec, spec.get("rayClusterSpec") or {}):
-        if isinstance(r_root, dict):
-            hm = ((r_root.get("headGroupSpec") or {}).get("template") or {}).get("metadata") or {}
-            if _dict_has_kueue_domain(hm.get("labels")) or _dict_has_kueue_domain(hm.get("annotations")):
-                return True
-            for wg in r_root.get("workerGroupSpecs") or []:
-                if isinstance(wg, dict):
-                    wm = ((wg.get("template") or {}).get("metadata")) or {}
-                    if _dict_has_kueue_domain(wm.get("labels")) or _dict_has_kueue_domain(wm.get("annotations")):
-                        return True
-    return False
+    return has_kueue_queue_or_domain(raw_obj, lq_name, ignore_none_sentinel=True)
 
 
 def _merge_podset_shapes(
