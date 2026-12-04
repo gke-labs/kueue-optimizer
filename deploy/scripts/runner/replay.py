@@ -1820,30 +1820,80 @@ def apply_scenario_queues_and_wait(
 
 
 def cleanup_scenario_workloads(mgr: ChamberManager, bundle: ScenarioBundle) -> None:
-    """Delete scenario workloads, pods, queues, flavors, topologies, and nodes from the KWOK cluster."""
-    print(
-        f"==> Cleaning up scenario workloads and queues in KWOK cluster "
-        f"(chamber: '{mgr.chamber_namespace}', namespaces: {', '.join(bundle.workload_namespaces)})...",
-        flush=True,
-    )
+    """Delete scenario workloads, pods, queues, flavors, topologies, and namespaces from the KWOK cluster."""
     mgr.ensure_kwok_connection()
+    core_system_namespaces = SYSTEM_NAMESPACES - {"default"}
+    cleanup_namespaces: list[str] = []
+    seen_ns: set[str] = set()
     for ns in bundle.workload_namespaces:
         ns_valid = validate_dns_label(ns, "workload namespace")
-        for resource in ("jobsets", "jobs", "deployments", "pods", "workloads", "localqueues"):
+        if ns_valid not in seen_ns:
+            seen_ns.add(ns_valid)
+            cleanup_namespaces.append(ns_valid)
+
+    discovered_namespaces: list[str] = []
+    ns_res = mgr.kwok_kubectl(
+        ["get", "namespaces", "-o", "jsonpath={.items[*].metadata.name}"],
+        check=False,
+    )
+    ns_stdout = getattr(ns_res, "stdout", None)
+    if getattr(ns_res, "returncode", 1) == 0 and isinstance(ns_stdout, str):
+        for raw_ns in ns_stdout.split():
+            if not raw_ns or raw_ns in core_system_namespaces:
+                continue
+            try:
+                ns_valid = validate_dns_label(raw_ns, "live workload namespace")
+            except ValueError:
+                continue
+            discovered_namespaces.append(ns_valid)
+            if ns_valid not in seen_ns:
+                seen_ns.add(ns_valid)
+                cleanup_namespaces.append(ns_valid)
+
+    print(
+        f"==> Cleaning up scenario workloads and queues in KWOK cluster "
+        f"(chamber: '{mgr.chamber_namespace}', namespaces: {', '.join(cleanup_namespaces)})...",
+        flush=True,
+    )
+    for ns_valid in cleanup_namespaces:
+        for resource in ("jobsets", "jobs", "deployments", "statefulsets", "pods", "workloads", "localqueues"):
             mgr.kwok_kubectl(
-                ["-n", ns_valid, "delete", resource, "--all", "--ignore-not-found"],
+                ["-n", ns_valid, "delete", resource, "--all", "--ignore-not-found", "--timeout=30s"],
                 check=False,
             )
-    mgr.kwok_kubectl(["delete", "clusterqueues", "--all", "--ignore-not-found"], check=False)
-    mgr.kwok_kubectl(["delete", "resourceflavors", "--all", "--ignore-not-found"], check=False)
-    mgr.kwok_kubectl(["delete", "topologies", "--all", "--ignore-not-found"], check=False)
-    mgr.kwok_kubectl(["delete", "cohorts", "--all", "--ignore-not-found"], check=False)
-    mgr.kwok_kubectl(["delete", "workloadpriorityclasses", "--all", "--ignore-not-found"], check=False)
-    mgr.kwok_kubectl(["delete", "runtimeclasses", "--all", "--ignore-not-found"], check=False)
+    mgr.kwok_kubectl(
+        ["delete", "workloads", "--all-namespaces", "--all", "--ignore-not-found", "--timeout=30s"],
+        check=False,
+    )
+    for cluster_resource in (
+        "clusterqueues",
+        "resourceflavors",
+        "topologies",
+        "cohorts",
+        "workloadpriorityclasses",
+        "admissionchecks",
+        "multikueueconfigs",
+        "multikueueclusters",
+        "runtimeclasses",
+    ):
+        mgr.kwok_kubectl(
+            ["delete", cluster_resource, "--all", "--ignore-not-found", "--timeout=30s"],
+            check=False,
+        )
+
+    ns_to_delete: list[str] = []
+    seen_del_ns: set[str] = set()
     for ns_doc in bundle.namespaces:
         ns_name = validate_dns_label(ns_doc["metadata"]["name"], "scenario namespace")
-        if ns_name not in SYSTEM_NAMESPACES:
-            mgr.kwok_kubectl(["delete", "namespace", "--ignore-not-found", "--", ns_name], check=False)
+        if ns_name not in SYSTEM_NAMESPACES and ns_name not in seen_del_ns:
+            seen_del_ns.add(ns_name)
+            ns_to_delete.append(ns_name)
+    for ns_name in discovered_namespaces:
+        if ns_name not in SYSTEM_NAMESPACES and ns_name not in seen_del_ns:
+            seen_del_ns.add(ns_name)
+            ns_to_delete.append(ns_name)
+    for ns_name in ns_to_delete:
+        mgr.kwok_kubectl(["delete", "namespace", "--ignore-not-found", "--", ns_name], check=False)
     print("==> Scenario workload & queue cleanup complete.", flush=True)
 
 

@@ -547,6 +547,7 @@ def _build_scheduled_workflow_item(
         scale_by_waves=scale_by_waves,
         min_pod_duration_sec=min_pod_duration_sec,
         preserve_multikueue=preserve_multikueue,
+        local_queue_name=local_queue_name,
     )
     return ScheduledWorkflowItem(
         target_wall_offset_sec=raw_offset_sec / speedup,
@@ -1269,6 +1270,7 @@ def _schedule_workflows(
                             override_namespace=override_workload_namespace,
                             speedup=speedup,
                             preserve_multikueue=preserve_multikueue,
+                            local_queue_name=inc.lq_name,
                         ) if inc.raw_obj and inc.kind != "PodGroup" else ({}, 1)
                         if tmp_doc:
                             m_api = str(tmp_doc.get("apiVersion") or m_api)
@@ -3408,6 +3410,7 @@ def _materialize_initial_workload_chunks(
                 scale_by_waves=not all_pods_infinite,
                 min_pod_duration_sec=opts.min_pod_duration_sec,
                 preserve_multikueue=True,
+                local_queue_name=cand.local_queue_name,
             )
 
         exec_inf = cand.exec_info
