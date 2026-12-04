@@ -1827,5 +1827,125 @@ class ManifestConfigAndYamlRefactorTests(unittest.TestCase):
         )
 
 
+class ResourceProfileTests(unittest.TestCase):
+    """Tests for --resource-profile ('default' vs 'small') request scaling and CLI wiring."""
+
+    def test_normalize_resource_profile(self) -> None:
+        from chamber.parsers import normalize_resource_profile
+
+        self.assertEqual(normalize_resource_profile(None), "default")
+        self.assertEqual(normalize_resource_profile(""), "default")
+        self.assertEqual(normalize_resource_profile("default"), "default")
+        self.assertEqual(normalize_resource_profile("  SMALL "), "small")
+        with self.assertRaisesRegex(ValueError, "Invalid chamber resource profile"):
+            normalize_resource_profile("tiny")
+
+    def test_small_resource_profile_scales_all_chamber_deployments_and_renders_valid_kustomize(self) -> None:
+        import yaml
+
+        from chamber.constants import SMALL_CHAMBER_RESOURCE_REQUESTS
+        from chamber.parsers import parse_k8s_quantity
+
+        mgr_small = ChamberManager(
+            chamber_namespace="kueue-optimizer-chamber-small-ut",
+            apiserver_port=16491,
+            resource_profile="small",
+        )
+        mgr_default = ChamberManager(
+            chamber_namespace="kueue-optimizer-chamber-def-ut",
+            apiserver_port=16492,
+            resource_profile="default",
+        )
+        try:
+            small_dir = mgr_small.prepare_tmp_deploy_dir(prefer_cluster_pki=False)
+            def_dir = mgr_default.prepare_tmp_deploy_dir(prefer_cluster_pki=False)
+
+            proc_small = subprocess.run(
+                ["kubectl", "--kubeconfig=/dev/null", "kustomize", str(small_dir)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            proc_def = subprocess.run(
+                ["kubectl", "--kubeconfig=/dev/null", "kustomize", str(def_dir)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            small_deps: dict[str, dict[str, object]] = {}
+            for doc in yaml.safe_load_all(proc_small.stdout):
+                if isinstance(doc, dict) and doc.get("kind") == "Deployment":
+                    small_deps[doc["metadata"]["name"]] = doc
+            def_deps: dict[str, dict[str, object]] = {}
+            for doc in yaml.safe_load_all(proc_def.stdout):
+                if isinstance(doc, dict) and doc.get("kind") == "Deployment":
+                    def_deps[doc["metadata"]["name"]] = doc
+
+            self.assertEqual(set(small_deps.keys()), set(SMALL_CHAMBER_RESOURCE_REQUESTS.keys()))
+            total_small_cpu = 0.0
+            total_small_mem_gib = 0.0
+            for dep_name, expected_req in SMALL_CHAMBER_RESOURCE_REQUESTS.items():
+                small_c = small_deps[dep_name]["spec"]["template"]["spec"]["containers"][0]  # type: ignore[index]
+                def_c = def_deps[dep_name]["spec"]["template"]["spec"]["containers"][0]  # type: ignore[index]
+                self.assertEqual(small_c["resources"]["requests"], expected_req, dep_name)
+                # Existing limits must stay intact so Go binaries can burst without OOMKill.
+                self.assertEqual(small_c["resources"]["limits"], def_c["resources"]["limits"], dep_name)
+                total_small_cpu += parse_k8s_quantity(expected_req["cpu"], "cpu")
+                total_small_mem_gib += parse_k8s_quantity(expected_req["memory"], "memory")
+
+            self.assertAlmostEqual(total_small_cpu, 0.75, places=6)
+            self.assertAlmostEqual(total_small_mem_gib, 1216.0 / 1024.0, places=6)
+        finally:
+            mgr_small.close()
+            mgr_default.close()
+
+    def test_small_resource_profile_clamps_registry_request_to_smaller_memory_limit(self) -> None:
+        import yaml
+
+        mgr = ChamberManager(
+            chamber_namespace="kueue-optimizer-chamber-clamp-ut",
+            apiserver_port=16493,
+            registry_memory_limit="32Mi",
+            resource_profile="small",
+        )
+        try:
+            base_dst = mgr.prepare_tmp_deploy_dir(prefer_cluster_pki=False)
+            docs = [d for d in yaml.safe_load_all((base_dst / "registry.yaml").read_text(encoding="utf-8")) if d]
+            dep = next(d for d in docs if d.get("kind") == "Deployment")
+            res = dep["spec"]["template"]["spec"]["containers"][0]["resources"]
+            self.assertEqual(res["limits"]["memory"], "32Mi")
+            self.assertEqual(res["requests"]["memory"], "32Mi")
+            self.assertEqual(res["requests"]["cpu"], "25m")
+        finally:
+            mgr.close()
+
+    def test_multikueue_federation_and_cli_parsers_propagate_resource_profile(self) -> None:
+        import chamber_registry
+        from chamber.multikueue import build_multikueue_topology, create_multikueue_federation
+        import demo
+        import multikueue_demo
+        import testrunner
+
+        topo = build_multikueue_topology(worker_count=2, namespace_prefix="ut-rp", base_port=16550)
+        fed = create_multikueue_federation(topo, resource_profile="small")
+        try:
+            for mgr in fed.all_managers:
+                self.assertEqual(mgr.resource_profile, "small")
+        finally:
+            fed.close()
+
+        with mock.patch.dict(os.environ, {"CHAMBER_RESOURCE_PROFILE": "small"}, clear=False):
+            self.assertEqual(testrunner.build_arg_parser().parse_args([]).resource_profile, "small")
+            self.assertEqual(demo.build_arg_parser().parse_args([]).resource_profile, "small")
+            self.assertEqual(multikueue_demo.build_arg_parser().parse_args([]).resource_profile, "small")
+            self.assertEqual(chamber_registry.build_parser().parse_args(["status"]).resource_profile, "small")
+
+        self.assertEqual(
+            testrunner.build_arg_parser().parse_args(["--resource-profile", "SMALL"]).resource_profile,
+            "small",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

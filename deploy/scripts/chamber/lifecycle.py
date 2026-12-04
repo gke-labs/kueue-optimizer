@@ -47,6 +47,7 @@ from chamber.constants import (
     DEFAULT_APISERVER_PORT,
     DEFAULT_KUEUE_IMAGE,
     DEFAULT_REGISTRY_MEMORY_LIMIT,
+    DEFAULT_RESOURCE_PROFILE,
     DEFAULT_SCRAPE_INTERVAL,
     DEPLOY_DIR,
     SCRIPT_DIR,
@@ -60,6 +61,7 @@ from chamber.manifests import (
     match_yaml_section_field,
     parse_fair_sharing_strategies,
     parse_feature_gates_arg,
+    patch_chamber_resource_profile,
     patch_kueue_admission_fair_sharing_config,
     patch_kueue_extra_configuration_fields,
     patch_kueue_fair_sharing_config,
@@ -76,6 +78,7 @@ from chamber.manifests import (
 from chamber.parsers import (
     compute_prometheus_port,
     compute_registry_port,
+    normalize_resource_profile,
     normalize_scrape_interval,
     parse_duration_seconds,
     resolve_kubeconfig_path,
@@ -191,6 +194,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
 
     _match_yaml_section_field = staticmethod(match_yaml_section_field)
     _replace_yaml_section_field = staticmethod(replace_yaml_section_field)
+    _patch_chamber_resource_profile = staticmethod(patch_chamber_resource_profile)
     _patch_registry_manifest = staticmethod(patch_registry_manifest)
     _patch_kueue_fair_sharing_config = staticmethod(patch_kueue_fair_sharing_config)
     _patch_kueue_admission_fair_sharing_config = staticmethod(patch_kueue_admission_fair_sharing_config)
@@ -211,6 +215,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         kubeconfig_out: Path | str | None = None,
         registry_port: int | None = None,
         registry_memory_limit: str = DEFAULT_REGISTRY_MEMORY_LIMIT,
+        resource_profile: str = DEFAULT_RESOURCE_PROFILE,
         kueue_image: str | None = None,
         kueue_build_dir: Path | str | None = None,
         enable_fair_sharing: bool = True,
@@ -231,6 +236,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         self._explicit_registry_port = registry_port
         self.registry_port = compute_registry_port(apiserver_port, registry_port)
         self.registry_memory_limit = (registry_memory_limit or DEFAULT_REGISTRY_MEMORY_LIMIT).strip()
+        self.resource_profile = normalize_resource_profile(resource_profile)
         self.kueue_image = (kueue_image or "").strip() or None
         self.kueue_build_dir = Path(kueue_build_dir).resolve() if kueue_build_dir else None
         self._resolved_kueue_image: str | None = None
@@ -582,6 +588,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         active_kueue_img = self._resolved_kueue_image or self.kueue_image
         if active_kueue_img:
             self._patch_kustomize_kueue_image(base_dst, active_kueue_img)
+
+        self._patch_chamber_resource_profile(base_dst, self.resource_profile)
 
         if include_overlays:
             overlays_dst = self._tmp_deploy_dir / "overlays"

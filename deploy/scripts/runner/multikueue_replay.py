@@ -2311,6 +2311,7 @@ def _execute_run(
         mk_bundle.topology,
         scrape_interval=args.scrape_interval,
         registry_memory_limit=args.registry_memory_limit,
+        resource_profile=args.resource_profile,
         kueue_image=args.kueue_image,
         kueue_build_dir=args.kueue_build_dir,
         manager_chamber_kwargs=configs[MANAGEMENT_CLUSTER_KEY].chamber_kwargs(),
