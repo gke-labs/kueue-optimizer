@@ -35,6 +35,9 @@ on:
       - "scraper/**"
       - "Makefile"
       - "pyproject.toml"
+      - "testscenarios/self-tests/st02-100pct-full-cluster-saturation/**"
+      - "testscenarios/self-tests/st96-full-anonymization-cohort-reclaim/**"
+      - "testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline/**"
   schedule:
     # Daily run catches regressions in floating upstream kueue:main / jobset:main images.
     - cron: "0 4 * * *"
