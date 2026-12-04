@@ -26,7 +26,7 @@ import sys
 import time
 from typing import Any
 
-from chamber.constants import validate_dns_label
+from chamber.constants import CHAMBER_INFRA_NAMESPACE, validate_dns_label
 from chamber.multikueue import RESERVED_WORKER_CLUSTER_NAMES
 from chamber.parsers import format_num, parse_rfc3339_epoch
 from metrics.aggregations import (
@@ -1614,7 +1614,7 @@ def _synthesize_multikueue_worker_snapshots_detailed(
             [
                 p
                 for p in raw_pods
-                if str((p.get("metadata") or {}).get("namespace") or "default") != "infra-pods"
+                if str((p.get("metadata") or {}).get("namespace") or "default") != CHAMBER_INFRA_NAMESPACE
             ]
             if is_worker_stale
             else raw_pods

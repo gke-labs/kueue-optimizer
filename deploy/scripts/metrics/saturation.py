@@ -22,7 +22,11 @@ import os
 import subprocess
 import time
 
-from chamber.constants import ROOT_DIR
+from chamber.constants import (
+    CHAMBER_INFRA_NAMESPACE,
+    ROOT_DIR,
+    SAT_SYSTEM_NAMESPACES as SAT_SYSTEM_NAMESPACES,
+)
 from chamber.parsers import (
     format_compact_si,
     format_resource_quantity,
@@ -32,17 +36,6 @@ from chamber.parsers import (
 )
 from chamber.scenario import extract_pod_spec_resources
 
-
-SAT_SYSTEM_NAMESPACES: frozenset[str] = frozenset(
-    {
-        "kube-system",
-        "kube-public",
-        "kube-node-lease",
-        "kueue-system",
-        "jobset-system",
-        "infra-pods",
-    }
-)
 
 SATURATION_TABLE_HEADERS: tuple[str, ...] = (
     "RESOURCE",
@@ -817,7 +810,7 @@ def _partition_and_index_pods(
             continue
         p_meta = pod.get("metadata") or {}
         p_ns = str(p_meta.get("namespace") or "default")
-        if p_ns == "infra-pods":
+        if p_ns == CHAMBER_INFRA_NAMESPACE:
             infra_pods.append(pod)
             continue
         if p_ns in SAT_SYSTEM_NAMESPACES:
@@ -1422,7 +1415,7 @@ def _accumulate_infra_pods(
             continue
         p_meta = pod.get("metadata") or {}
         p_ns = str(p_meta.get("namespace") or "default")
-        if p_ns != "infra-pods":
+        if p_ns != CHAMBER_INFRA_NAMESPACE:
             continue
         p_spec = pod.get("spec") or {}
         p_status = pod.get("status") or {}

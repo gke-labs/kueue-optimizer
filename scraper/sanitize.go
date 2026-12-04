@@ -97,15 +97,8 @@ var nonHashedKinds = map[string]bool{
 // preservedSystemNamespaces lists built-in Kubernetes, controller, and `kueue-optimizer` chamber
 // system namespaces that carry no tenant identity and must remain plaintext even under
 // --full-anonymization so replay and saturation accounting distinguish system/infra pods cleanly.
-var preservedSystemNamespaces = map[string]bool{
-	"default":         true,
-	"kube-system":     true,
-	"kube-public":     true,
-	"kube-node-lease": true,
-	"kueue-system":    true,
-	"jobset-system":   true,
-	"infra-pods":      true,
-}
+// Populated from scraper/contract.json (coreSystemNamespaces + defaultNamespace + chamberInfraNamespace).
+var preservedSystemNamespaces = schemaContract.PreservedSystemNamespaces()
 
 // IsPreservedSystemNamespace returns true if ns is empty or one of the standard built-in
 // system/chamber namespaces kept plaintext under --full-anonymization.
@@ -250,16 +243,14 @@ var deniedAnnotationKeys = map[string]bool{
 	"scheduler.alpha.kubernetes.io/node-selector":        true,
 	"leaderworkerset.sigs.k8s.io/group-restart-counts":   true,
 	"leaderworkerset.sigs.k8s.io/group-recreate-pending": true,
-	// Chamber-internal runtime hold & replay metadata annotations (must never leak into scraped traces).
-	"kueue-optimizer.gke.io/t0-completion-hold":    true,
-	"kueue-optimizer.gke.io/t0-released":           true,
-	"kueue-optimizer.gke.io/t0-bootstrap-hold":     true,
-	"kueue-optimizer.gke.io/testrunner":            true,
-	"kueue-optimizer.gke.io/preempted-t0-resubmit": true,
-	"kueue-optimizer.gke.io/original-name":         true,
-	"kueue-optimizer.gke.io/original-namespace":    true,
-	"kueue-optimizer.gke.io/original-owner-name":   true,
-	"kueue-optimizer.gke.io/original-owner-kind":   true,
+	// Chamber-internal runtime hold & replay metadata annotations are merged from
+	// scraper/contract.json during init() below so Go and Python stay in sync.
+}
+
+func init() {
+	for key := range schemaContract.LeakedRuntimeAnnotationKeys() {
+		deniedAnnotationKeys[key] = true
+	}
 }
 
 // deniedAnnotationPrefixes lists annotation key prefixes (all lowercase) within allowed domains

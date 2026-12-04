@@ -32,6 +32,7 @@ from urllib.parse import quote
 
 from chamber.constants import (
     CHAMBER_INSTALLED_INTEGRATION_FRAMEWORKS,
+    CORE_SYSTEM_NAMESPACES,
     DEFAULT_APISERVER_PORT,
     DEFAULT_FLAVOR_NAME,
     DEFAULT_MULTIKUEUE_ADMISSION_CHECK_NAME,
@@ -1014,9 +1015,7 @@ def _wait_collection_empty(
         time.sleep(0.25)
 
 
-_CLEANUP_EXCLUDED_SYSTEM_NAMESPACES: frozenset[str] = frozenset(
-    {"kube-system", "kube-public", "kube-node-lease", "kueue-system", "jobset-system"}
-)
+_CLEANUP_EXCLUDED_SYSTEM_NAMESPACES: frozenset[str] = CORE_SYSTEM_NAMESPACES
 
 
 def cleanup_chamber_kueue_resources_via_api(

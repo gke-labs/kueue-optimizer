@@ -34,7 +34,7 @@ import sys
 import time
 from typing import Any, TypeVar
 
-from chamber.constants import DEFAULT_PAUSE_IMAGE, MULTIKUEUE_CRDS, REQUIRED_KWOK_CRDS
+from chamber.constants import CORE_SYSTEM_NAMESPACES, DEFAULT_PAUSE_IMAGE, MULTIKUEUE_CRDS, REQUIRED_KWOK_CRDS
 from chamber.lifecycle import ChamberManager
 from chamber.manifests import build_multikueue_kubeconfig_secret_manifest
 from chamber.multikueue import MultiKueueFederation, extract_worker_external_kubeconfig
@@ -1622,7 +1622,7 @@ def _clear_chamber_objects_https(
     for finalizers to clear so reusing a chamber (`--skip-chamber-deploy`) never deadlocks on
     `kueue.x-k8s.io/resource-in-use`.
     """
-    target_nss: set[str] = {ns for ns in extra_namespaces if ns and ns not in ("kube-system", "kube-public", "kube-node-lease", "kueue-system", "jobset-system")}
+    target_nss: set[str] = {ns for ns in extra_namespaces if ns and ns not in CORE_SYSTEM_NAMESPACES}
     for ns_obj in mgr.list_items("/api/v1/namespaces") or []:
         ns_name = _meta_name(ns_obj)
         if ns_name and ns_name not in SYSTEM_NAMESPACES:

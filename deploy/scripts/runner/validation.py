@@ -23,7 +23,9 @@ from typing import Any
 
 from chamber.constants import (
     DEFAULT_PAUSE_IMAGE,
+    LEAKED_RUNTIME_ANNOTATIONS as LEAKED_RUNTIME_ANNOTATIONS,
     RESERVED_POD_LABELS,
+    SYSTEM_NAMESPACES as SYSTEM_NAMESPACES,
     validate_dns_label,
     validate_dns_subdomain,
 )
@@ -71,16 +73,8 @@ ALLOWED_INFRA_GVKS: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
-SYSTEM_NAMESPACES: frozenset[str] = frozenset(
-    {
-        "default",
-        "kube-system",
-        "kube-public",
-        "kube-node-lease",
-        "kueue-system",
-        "jobset-system",
-    }
-)
+# SYSTEM_NAMESPACES and LEAKED_RUNTIME_ANNOTATIONS are imported from chamber.constants
+# (sourced from scraper/contract.json) and re-exported on this module for callers.
 
 SERVER_METADATA_FIELDS: tuple[str, ...] = (
     "uid",
@@ -98,22 +92,6 @@ SERVER_METADATA_FIELDS: tuple[str, ...] = (
 MAX_K8S_NAME_LEN = 62  # Strictly shorter than 63 characters (< 63)
 
 MULTIKUEUE_CONTROLLER_NAME = "kueue.x-k8s.io/multikueue"
-
-# Runtime annotations injected by a chamber/testrunner run that must be stripped if a scenario
-# is re-scraped from a live chamber and replayed later.
-LEAKED_RUNTIME_ANNOTATIONS: frozenset[str] = frozenset(
-    {
-        "kueue-optimizer.gke.io/t0-completion-hold",
-        "kueue-optimizer.gke.io/hold-pod-completion",
-        "kueue-optimizer.gke.io/bootstrap-lag-compensation-sec",
-        "kueue-optimizer.gke.io/t0-bootstrap-hold",
-        "kueue-optimizer.gke.io/t0-released",
-        "kueue-optimizer.gke.io/original-name",
-        "kueue-optimizer.gke.io/original-namespace",
-        "kueue-optimizer.gke.io/testrunner",
-        "kueue-optimizer.gke.io/preempted-t0-resubmit",
-    }
-)
 
 # Long-running/infinite annotations are legitimate on Deployments (or when explicitly re-injected via
 # `extra_pod_annotations` for infinite t0 workloads), but leaked copies on finite batch workflows
