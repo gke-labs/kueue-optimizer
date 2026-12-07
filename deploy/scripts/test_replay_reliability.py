@@ -1723,6 +1723,106 @@ class ReplayResultSignalAndCleanupTests(unittest.TestCase):
             )
         self.assertEqual(res.stop_reason, "completed")
 
+    def test_run_scenario_replay_non_main_thread_and_interrupt_paths(self) -> None:
+        base = _load_bundle()
+        b_dep = load_scenario_bundle(
+            scenario_dir=REPO_ROOT / "testscenarios" / "self-tests" / "st89-deployment-t0-partial-status-and-preemption",
+            speedup=1.0,
+            skip_initial_offset=True,
+        )
+        # 1. Non-main thread invocation must not raise ValueError from signal.signal().
+        bundle_empty = dataclasses.replace(
+            base,
+            scheduled_workflows=[],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        thread_out: list[Any] = []
+
+        def _worker() -> None:
+            try:
+                with (
+                    mock.patch.object(
+                        replay,
+                        "query_cluster_status",
+                        return_value=ClusterStatusSnapshot(workloads_query_ok=True),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    res_t = run_scenario_replay(
+                        mgr=_FakeMgr(),
+                        bundle=bundle_empty,
+                        speedup=1.0,
+                        max_run_seconds=0.1,
+                        status_interval_sec=0.05,
+                        wait_for_completion=False,
+                    )
+                thread_out.append(res_t)
+            except BaseException as exc:
+                thread_out.append(exc)
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join(timeout=5.0)
+        self.assertEqual(len(thread_out), 1)
+        self.assertIsInstance(thread_out[0], ReplayResult, f"Thread failed: {thread_out[0]!r}")
+
+        # 2. Interrupt during first due infra event stops remaining due_infra events and skips finally _sync_serving_workloads.
+        b61 = _load_bundle("st61-tas-single-node-failure-hotswap-same-rack")
+        ie_tmpl = b61.scheduled_infra_events[0]
+        ie0 = dataclasses.replace(ie_tmpl, target_wall_offset_sec=0.0, seq=1)
+        ie1 = dataclasses.replace(ie_tmpl, target_wall_offset_sec=0.0, seq=2, name="second-node")
+        bundle_infra = dataclasses.replace(
+            b_dep,
+            scheduled_workflows=[],
+            scheduled_infra_events=[ie0, ie1],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_pods=[],
+        )
+        executed_infra: list[int] = []
+        wl_gets_after_sig: list[str] = []
+        sig_sent = {"flag": False}
+
+        def _fake_exec_infra(_mgr, _bundle, ie, _wall_elapsed, **_kw):
+            executed_infra.append(ie.seq)
+            if not sig_sent["flag"]:
+                sig_sent["flag"] = True
+                os.kill(os.getpid(), signal.SIGINT)
+            return False, ""
+
+        def _resp(m, p, _b):
+            if sig_sent["flag"] and m == "GET" and "/workloads" in p:
+                wl_gets_after_sig.append(p)
+            return None
+
+        mgr_i = _FakeMgr(responder=_resp)
+        with (
+            mock.patch.object(replay, "_execute_scheduled_infra_event", side_effect=_fake_exec_infra),
+            mock.patch.object(
+                replay,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(workloads_query_ok=True),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res_i = run_scenario_replay(
+                mgr=mgr_i,
+                bundle=bundle_infra,
+                speedup=1.0,
+                max_run_seconds=2.0,
+                status_interval_sec=0.05,
+                wait_for_completion=False,
+            )
+        self.assertEqual(res_i.stop_reason, "interrupted")
+        self.assertEqual(executed_infra, [1])
+        self.assertEqual(wl_gets_after_sig, [])
+
 
 class C29C22C23RegressionTests(unittest.TestCase):
     """Regression tests for C29 (hold/signal/batching), C22 (controller_config), and C23 (scrape_interval)."""

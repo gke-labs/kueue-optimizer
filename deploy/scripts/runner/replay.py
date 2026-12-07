@@ -26,6 +26,7 @@ import json
 import math
 import re
 import signal
+import threading
 import time
 from typing import Any, NamedTuple
 import urllib.parse
@@ -2973,12 +2974,16 @@ def run_scenario_replay(
         _print_status_line(snap, now_mono, note=note)
         return snap
 
-    old_sigint = signal.signal(signal.SIGINT, _sig_handler)
-    try:
-        old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
-    except BaseException:
-        signal.signal(signal.SIGINT, old_sigint)
-        raise
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    old_sigint: Any = None
+    old_sigterm: Any = None
+    if is_main_thread:
+        old_sigint = signal.signal(signal.SIGINT, _sig_handler)
+        try:
+            old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
+        except BaseException:
+            signal.signal(signal.SIGINT, old_sigint)
+            raise
 
     try:
         if eff_health_check and not stop_requested:
@@ -3049,6 +3054,8 @@ def run_scenario_replay(
                     if wl_k not in resubmitted_initial_wls and wl_k not in ever_finished_init_wl_keys
                 ]
                 for ie in due_infra:
+                    if stop_requested:
+                        break
                     now_el = time.monotonic() - t0_mono
                     deferred, defer_reason = _execute_scheduled_infra_event(
                         mgr,
@@ -3493,13 +3500,14 @@ def run_scenario_replay(
                 )
 
     finally:
-        if stop_reason != "control_plane_unhealthy":
+        if not stop_requested and stop_reason != "control_plane_unhealthy":
             try:
                 _sync_serving_workloads()
             except Exception:
                 pass
-        signal.signal(signal.SIGINT, old_sigint)
-        signal.signal(signal.SIGTERM, old_sigterm)
+        if is_main_thread:
+            signal.signal(signal.SIGINT, old_sigint)
+            signal.signal(signal.SIGTERM, old_sigterm)
 
     end_epoch = time.time()
     return ReplayResult(
