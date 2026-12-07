@@ -48,6 +48,29 @@ def fmt_quantity(val: float, resource_name: str = "") -> str:
     return format_resource_quantity(val, resource_name, show_tib_paren=True)
 
 
+def _format_window_sat_parts(a: ScenarioAnalysis, window_sec: float) -> list[str]:
+    """Render offered-saturation pills across primary, CPU, memory, and accelerator resources."""
+    parts: list[str] = []
+    headline_sat = a.saturation_over_window_pct(a.unadmitted_wfs, a.primary_sat_resource, window_sec)
+    cpu_sat = a.saturation_over_window_pct(a.unadmitted_wfs, "cpu", window_sec)
+    mem_sat = a.saturation_over_window_pct(a.unadmitted_wfs, "memory", window_sec)
+    if headline_sat is not None:
+        parts.append(f"{a.primary_sat_label}: **{headline_sat:.2f}%**")
+    if a.primary_sat_resource != "cpu" and cpu_sat is not None:
+        parts.append(f"`cpu`: **{cpu_sat:.2f}%**")
+    if a.primary_sat_resource != "memory" and mem_sat is not None:
+        parts.append(f"`memory`: **{mem_sat:.2f}%**")
+    if (
+        a.primary_accel_resource
+        and a.primary_accel_resource != a.primary_sat_resource
+        and a.total_wf_accel > 0
+    ):
+        acc_sat = a.saturation_over_window_pct(a.unadmitted_wfs, a.primary_accel_resource, window_sec)
+        if acc_sat is not None:
+            parts.append(f"`{a.primary_accel_resource}`: **{acc_sat:.2f}%**")
+    return parts
+
+
 def _render_overview_section(
     a: ScenarioAnalysis,
     plan_5m: dict[str, Any] | None,
@@ -57,9 +80,6 @@ def _render_overview_section(
 
     total_wf_dur_stats = calc_summary_stats([w.duration_sec for w in a.unadmitted_wfs])
     total_wf_pod_stats = calc_summary_stats([float(w.total_pods) for w in a.unadmitted_wfs])
-    headline_sat = a.saturation_pct(a.unadmitted_wfs, a.primary_sat_resource)
-    cpu_sat_all = a.saturation_pct(a.unadmitted_wfs, "cpu")
-    mem_sat_all = a.saturation_pct(a.unadmitted_wfs, "memory")
 
     cap_summary_parts = [
         f"**{a.total_node_count:,} nodes**",
@@ -154,42 +174,8 @@ def _render_overview_section(
         f"`max={format_duration_short(total_wf_dur_stats['max'])}` |"
     )
 
-    sat_parts = []
-    if headline_sat is not None:
-        sat_parts.append(f"{a.primary_sat_label}: **{headline_sat:.2f}%**")
-    if a.primary_sat_resource != "cpu" and cpu_sat_all is not None:
-        sat_parts.append(f"`cpu`: **{cpu_sat_all:.2f}%**")
-    if a.primary_sat_resource != "memory" and mem_sat_all is not None:
-        sat_parts.append(f"`memory`: **{mem_sat_all:.2f}%**")
-    if (
-        a.primary_accel_resource
-        and a.primary_accel_resource != a.primary_sat_resource
-        and a.total_wf_accel > 0
-    ):
-        acc_sat_all = a.saturation_pct(a.unadmitted_wfs, a.primary_accel_resource)
-        if acc_sat_all is not None:
-            sat_parts.append(f"`{a.primary_accel_resource}`: **{acc_sat_all:.2f}%**")
-
-    headline_sat_6h = a.saturation_over_window_pct(a.unadmitted_wfs, a.primary_sat_resource, DEFAULT_SIX_HOUR_SEC)
-    cpu_sat_6h = a.saturation_over_window_pct(a.unadmitted_wfs, "cpu", DEFAULT_SIX_HOUR_SEC)
-    mem_sat_6h = a.saturation_over_window_pct(a.unadmitted_wfs, "memory", DEFAULT_SIX_HOUR_SEC)
-    sat_6h_parts = []
-    if headline_sat_6h is not None:
-        sat_6h_parts.append(f"{a.primary_sat_label}: **{headline_sat_6h:.2f}%**")
-    if a.primary_sat_resource != "cpu" and cpu_sat_6h is not None:
-        sat_6h_parts.append(f"`cpu`: **{cpu_sat_6h:.2f}%**")
-    if a.primary_sat_resource != "memory" and mem_sat_6h is not None:
-        sat_6h_parts.append(f"`memory`: **{mem_sat_6h:.2f}%**")
-    if (
-        a.primary_accel_resource
-        and a.primary_accel_resource != a.primary_sat_resource
-        and a.total_wf_accel > 0
-    ):
-        acc_sat_6h = a.saturation_over_window_pct(
-            a.unadmitted_wfs, a.primary_accel_resource, DEFAULT_SIX_HOUR_SEC
-        )
-        if acc_sat_6h is not None:
-            sat_6h_parts.append(f"`{a.primary_accel_resource}`: **{acc_sat_6h:.2f}%**")
+    sat_parts = _format_window_sat_parts(a, a.test_length_sec)
+    sat_6h_parts = _format_window_sat_parts(a, DEFAULT_SIX_HOUR_SEC)
 
     empty_sat_note = "n/a (instantaneous $t=0$ burst: $T_{\\text{test}} = 0$)"
     sat_window_summary = " · ".join(sat_parts) if sat_parts else empty_sat_note
