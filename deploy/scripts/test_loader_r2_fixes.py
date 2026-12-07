@@ -2325,6 +2325,8 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
                 {"min_pod_duration_sec": 0.0},
                 {"default_exec_sec": -1.0},
                 {"initial_window_sec": -0.5},
+                {"interrupted_duration_multiplier": float("nan")},
+                {"interrupted_duration_multiplier": float("inf")},
             ):
                 with self.assertRaises(ValueError):
                     load_scenario_bundle(sc_dir, **bad_kwargs)  # type: ignore[arg-type]
@@ -2398,6 +2400,54 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
             scraped_psas=[],
         )
         self.assertEqual(psa["flavors"]["cpu"], "rf-b")
+
+    def test_partition_admitted_candidates_loop1_multi_preemption_pre_start_readmission(self) -> None:
+        """Loop 1 must retain a candidate readmitted after multiple pre-start preemptions, and drop if re-preempted."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="8", mem="32Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            # Pre-start timeline: admit@10, preempt@20, admit@30, preempt@40, admit@50 -> active at effective_start=60.
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(_job_obj("j-multi", suspend=False, creation_off=5.0), offset=10.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=60.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-multi", "j-multi", offset=10.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("wl-multi", "j-multi", offset=20.0, ev_type="PartialExecution", duration_sec=5.0),
+                    _exec_ev("wl-multi", "j-multi", offset=30.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("wl-multi", "j-multi", offset=40.0, ev_type="PartialExecution", duration_sec=5.0),
+                    _exec_ev("wl-multi", "j-multi", offset=50.0, ev_type="Admitted", duration_sec=30.0),
+                ],
+            )
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual({w.workload_name for w in bundle.initial_workloads}, {"t0pg-j-multi"})
+
+            # Add one more pre-start preemption at 55 (not followed by admission) -> must NOT stay in initial_workloads.
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-multi", "j-multi", offset=10.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("wl-multi", "j-multi", offset=20.0, ev_type="PartialExecution", duration_sec=5.0),
+                    _exec_ev("wl-multi", "j-multi", offset=30.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("wl-multi", "j-multi", offset=40.0, ev_type="PartialExecution", duration_sec=5.0),
+                    _exec_ev("wl-multi", "j-multi", offset=50.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("wl-multi", "j-multi", offset=55.0, ev_type="PartialExecution", duration_sec=5.0),
+                ],
+            )
+            bundle_preempted = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(bundle_preempted.initial_workloads, [])
+            self.assertEqual(
+                [w.name for w in bundle_preempted.scheduled_workflows if w.name == "j-multi"],
+                ["j-multi"],
+            )
 
 
 if __name__ == "__main__":

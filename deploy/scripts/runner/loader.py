@@ -2416,6 +2416,33 @@ def _resolve_t0_pod_end_epoch(
     return eff_del_ep
 
 
+def _was_readmitted_after_pre_start_interruptions(
+    exec_info: WorkloadExecutionInfo | None,
+    effective_start_epoch: float,
+    *,
+    extra_int_epoch: float | None = None,
+) -> bool:
+    """Return True unless a pre-start interruption lacks a strictly later pre-start re-admission."""
+    pre_start_ints: list[float] = []
+    if exec_info is not None:
+        pre_start_ints.extend(
+            ep
+            for ep in (*exec_info.preempted_epochs, *exec_info.requeueable_interrupted_epochs)
+            if ep <= effective_start_epoch + 1e-6
+        )
+    if extra_int_epoch is not None and extra_int_epoch <= effective_start_epoch + 1e-6:
+        pre_start_ints.append(extra_int_epoch)
+    if not pre_start_ints:
+        return True
+    max_pre_int = max(pre_start_ints)
+    pre_start_adms = [
+        ep
+        for ep in (exec_info.admitted_epochs if exec_info is not None else ())
+        if ep <= effective_start_epoch + 1e-6
+    ]
+    return bool(pre_start_adms and max(pre_start_adms) > max_pre_int + 1e-6)
+
+
 def _partition_admitted_candidates(
     admitted_candidates: list[_AdmittedInitialCandidate],
     scheduled_not_admitted_owners: set[tuple[str, str]],
@@ -2577,21 +2604,10 @@ def _partition_admitted_candidates(
         if cand.preempt_item is not None:
             preempt_abs_ep = opts.t0_epoch + cand.preempt_item.raw_offset_from_t0_sec
             if preempt_abs_ep <= opts.effective_start_epoch + 1e-6:
-                readmitted_pre_start = bool(
-                    cand.exec_info
-                    and cand.exec_info.admitted_epochs
-                    and max(
-                        (ep for ep in cand.exec_info.admitted_epochs if ep <= opts.effective_start_epoch + 1e-6),
-                        default=-1.0,
-                    )
-                    > preempt_abs_ep + 1e-6
-                    and not any(
-                        preempt_abs_ep + 1e-6 < int_ep <= opts.effective_start_epoch + 1e-6
-                        for int_ep in (
-                            *cand.exec_info.preempted_epochs,
-                            *cand.exec_info.requeueable_interrupted_epochs,
-                        )
-                    )
+                readmitted_pre_start = _was_readmitted_after_pre_start_interruptions(
+                    cand.exec_info,
+                    opts.effective_start_epoch,
+                    extra_int_epoch=preempt_abs_ep,
                 )
                 if not readmitted_pre_start:
                     # Already preempted before or at `effective_start_epoch`: leave in `scheduled_workflows`.
@@ -2653,16 +2669,8 @@ def _partition_admitted_candidates(
             and not (w_info.admitted_epochs and max(w_info.admitted_epochs) > w_info.terminal_end_epoch + 1e-6)
         ):
             continue
-        pre_start_ints = [
-            ep
-            for ep in (*w_info.preempted_epochs, *w_info.requeueable_interrupted_epochs)
-            if ep <= opts.effective_start_epoch + 1e-6
-        ]
-        if pre_start_ints:
-            max_pre_int = max(pre_start_ints)
-            pre_start_adms = [ep for ep in w_info.admitted_epochs if ep <= opts.effective_start_epoch + 1e-6]
-            if not (pre_start_adms and max(pre_start_adms) > max_pre_int + 1e-6):
-                continue
+        if not _was_readmitted_after_pre_start_interruptions(w_info, opts.effective_start_epoch):
+            continue
         active_candidates.append(
             _AdmittedInitialCandidate(
                 namespace=eff_ns,
@@ -4357,7 +4365,9 @@ def load_scenario_bundle(
         )
     if not math.isfinite(initial_window_sec) or initial_window_sec < 0:
         raise ValueError(f"initial_window_sec must be finite and >= 0 (got {initial_window_sec!r}).")
-    if interrupted_duration_multiplier is not None and interrupted_duration_multiplier <= 1.0:
+    if interrupted_duration_multiplier is not None and (
+        not math.isfinite(interrupted_duration_multiplier) or interrupted_duration_multiplier <= 1.0
+    ):
         raise ValueError(
             f"--interrupted-duration-multiplier must be > 1.0 so interrupted workloads replay longer "
             f"than their interrupted recording (got {interrupted_duration_multiplier!r})."
