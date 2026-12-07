@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dc_fields
 import inspect
 import json
 from pathlib import Path
@@ -1674,3 +1674,206 @@ def query_multikueue_status(
         dispatched_by_worker=dispatched_by_worker,
         finished_by_worker=finished_by_worker,
     )
+
+
+def capture_federation_end_snapshots(
+    federation: MultiKueueFederation,
+    *,
+    eval_epoch: float,
+    offline_workers: Iterable[str] = (),
+    unreachable_workers: Iterable[str] = (),
+    timeout: float = 15.0,
+) -> dict[str, dict[str, Any] | None]:
+    """Capture immediate end-of-run snapshots concurrently across management and online workers."""
+    down_set = set(offline_workers) | set(unreachable_workers)
+    targets: list[tuple[str, ChamberManager, bool]] = [("__manager__", federation.manager, False)]
+    for w_spec, w_mgr in federation.ordered_workers:
+        if w_spec.cluster_name not in down_set:
+            targets.append((w_spec.cluster_name, w_mgr, True))
+
+    def _cap(entry: tuple[str, ChamberManager, bool]) -> tuple[str, dict[str, Any] | None]:
+        key, c_mgr, is_worker = entry
+        try:
+            snap = c_mgr.capture_cluster_saturation_snapshot(
+                eval_epoch=eval_epoch,
+                fast_fail=is_worker,
+                timeout=timeout,
+            )
+        except Exception:
+            snap = None
+        if snap is not None:
+            snap.setdefault("capturedAtEpoch", eval_epoch)
+        return key, snap
+
+    if len(targets) > 1:
+        pool_size = max(1, min(len(targets), _MAX_FEDERATION_POOL_WORKERS))
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
+            return dict(pool.map(_cap, targets))
+    return dict([_cap(t) for t in targets])
+
+
+def collect_and_report_multikueue_metrics(
+    federation: MultiKueueFederation,
+    *,
+    start_epoch: float,
+    end_epoch: float,
+    workload_namespace: str,
+    queueing_strategy: str,
+    jobset_count: int,
+    total_pods: int,
+    json_out: str | None = None,
+    end_snapshots: dict[str, dict[str, Any] | None] | None = None,
+    cached_snapshots: dict[str, dict[str, Any] | None] | None = None,
+    offline_workers: Iterable[str] = (),
+    worker_outage_epochs: dict[str, float] | None = None,
+    worker_outage_intervals: dict[str, list[tuple[float, float | None]]] | None = None,
+    worker_target_cls: type[Any] | None = None,
+    collect_fn: Callable[..., Any] | None = None,
+    compute_fn: Callable[..., dict[str, Any]] | None = None,
+    print_fn: Callable[[dict[str, Any]], Any] | None = None,
+) -> dict[str, Any]:
+    """Wait concurrently for final Prometheus scrapes, then collect, compute, print, and optionally save metrics."""
+    if worker_target_cls is None or collect_fn is None or compute_fn is None or print_fn is None:
+        # Lazy import breaks the module cycle with metrics.multikueue (which imports constants from here).
+        from metrics.multikueue import (
+            WorkerTarget as _DefaultWorkerTarget,
+            collect_multikueue_metrics as _default_collect,
+            compute_multikueue_report as _default_compute,
+            print_multikueue_report as _default_print,
+        )
+
+        worker_target_cls = worker_target_cls or _DefaultWorkerTarget
+        collect_fn = collect_fn or _default_collect
+        compute_fn = compute_fn or _default_compute
+        print_fn = print_fn or _default_print
+
+    offline_set = frozenset(offline_workers)
+    end_snaps = dict(end_snapshots or {})
+    merged_pre_snapshots: dict[str, dict[str, Any] | None] = dict(cached_snapshots or {})
+
+    ordered = federation.ordered_workers
+    prep_entries: list[tuple[str, str, Any, bool]] = [
+        ("__manager__", "manager", federation.manager, False),
+        *((w.cluster_name, w.cluster_name, wm, w.cluster_name in offline_set) for w, wm in ordered),
+    ]
+
+    print("==> Waiting concurrently for final Prometheus scrapes across chambers...", flush=True)
+
+    def _prepare(entry: tuple[str, str, Any, bool]) -> tuple[str, str, Any, str | None, str, float]:
+        snap_key, cluster_label, c_mgr, is_offline = entry
+        prom_url: str | None = None
+        prom_error = ""
+        scrape_epoch = float(end_epoch)
+        try:
+            if is_offline:
+                # Host-side Prometheus stays up while kwok-kube-apiserver is scaled to 0; attach with a
+                # short timeout to read pre-outage series without waiting for a new scrape.
+                c_mgr.ensure_prometheus_connection(timeout_sec=5.0)
+                prom_url = f"http://127.0.0.1:{c_mgr.prometheus_port}"
+            else:
+                scrape_epoch = float(c_mgr.wait_for_prometheus_scrape(end_epoch))
+                prom_url = f"http://127.0.0.1:{c_mgr.prometheus_port}"
+        except Exception as exc:
+            print(
+                f"WARNING: Prometheus scrape wait failed for chamber '{c_mgr.chamber_namespace}' ({snap_key}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            prom_url = None
+            prom_error = f"{type(exc).__name__}: {exc}"
+        return snap_key, cluster_label, c_mgr, prom_url, prom_error, scrape_epoch
+
+    pool_size = max(1, min(len(prep_entries), _MAX_FEDERATION_POOL_WORKERS))
+    with ThreadPoolExecutor(max_workers=pool_size) as pool:
+        prepared = list(pool.map(_prepare, prep_entries))
+
+    query_end_epoch = max([float(end_epoch) + 1.0, float(int(end_epoch) + 1), *(row[5] for row in prepared)])
+
+    wt_field_names = {f.name for f in dc_fields(worker_target_cls)}
+    supports_inline_snapshot = "snapshot" in wt_field_names
+    supports_prom_error = "prometheus_error" in wt_field_names
+    supports_snap_json_path = "snapshot_json_path" in wt_field_names
+
+    manager_target: Any = None
+    worker_targets: list[Any] = []
+    for snap_key, cluster_label, c_mgr, prom_url, prom_error, _ep in prepared:
+        snap_obj = end_snaps.get(snap_key)
+        in_mem_snap: dict[str, Any] | None = None
+        if snap_obj is not None and snap_key not in offline_set and supports_inline_snapshot:
+            in_mem_snap = snap_obj
+        elif snap_obj is not None and snap_key not in merged_pre_snapshots:
+            merged_pre_snapshots[snap_key] = snap_obj
+
+        target_kwargs: dict[str, Any] = {
+            "cluster_name": cluster_label,
+            "chamber_namespace": c_mgr.chamber_namespace,
+            "prometheus_url": prom_url,
+            "kubeconfig_path": (
+                ""
+                if in_mem_snap is not None
+                else (str(c_mgr.kubeconfig_path) if c_mgr.kubeconfig_path.is_file() else "")
+            ),
+        }
+        if supports_snap_json_path:
+            target_kwargs["snapshot_json_path"] = ""
+        if in_mem_snap is not None:
+            target_kwargs["snapshot"] = in_mem_snap
+        if supports_prom_error:
+            target_kwargs["prometheus_error"] = prom_error
+
+        target = worker_target_cls(**target_kwargs)
+        if snap_key == "__manager__":
+            manager_target = target
+        else:
+            worker_targets.append(target)
+
+    collect_params = inspect.signature(collect_fn).parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in collect_params.values())
+    collect_kwargs: dict[str, Any] = {
+        "worker_targets": worker_targets,
+        "manager_target": manager_target,
+        "start_epoch": start_epoch,
+        "end_epoch": end_epoch,
+        "query_end_epoch": query_end_epoch,
+        "step": 1.0,
+        "pre_collected_snapshots": merged_pre_snapshots,
+    }
+    if "offline_workers" in collect_params or has_varkw:
+        collect_kwargs["offline_workers"] = offline_set
+    if worker_outage_epochs is not None and ("worker_outage_epochs" in collect_params or has_varkw):
+        collect_kwargs["worker_outage_epochs"] = worker_outage_epochs
+    if worker_outage_intervals is not None and ("worker_outage_intervals" in collect_params or has_varkw):
+        collect_kwargs["worker_outage_intervals"] = worker_outage_intervals
+
+    bundle = collect_fn(**collect_kwargs)
+
+    # Preserve immediate end snapshots (with capturedAtEpoch) for manager and every online worker that
+    # succeeded, clearing stale-fallback flags since these snapshots were captured live at end_epoch.
+    mgr_snap = end_snaps.get("__manager__")
+    if mgr_snap is not None and getattr(bundle, "manager", None) is not None:
+        bundle.manager.snapshot = mgr_snap
+        bundle.manager.snapshot_is_stale = False
+    bundle_workers = getattr(bundle, "workers", None) or {}
+    for w_spec, _ in ordered:
+        pre_snap = end_snaps.get(w_spec.cluster_name)
+        if pre_snap is not None and w_spec.cluster_name in bundle_workers and w_spec.cluster_name not in offline_set:
+            bundle_workers[w_spec.cluster_name].snapshot = pre_snap
+            bundle_workers[w_spec.cluster_name].snapshot_is_stale = False
+
+    report = compute_fn(
+        bundle,
+        manager_namespace=federation.topology.manager_namespace,
+        workload_namespace=workload_namespace,
+        queueing_strategy=queueing_strategy,
+        jobset_count=jobset_count,
+        total_pods=total_pods,
+    )
+    print_fn(report)
+
+    clean_json_out = str(json_out or "").strip()
+    if clean_json_out:
+        out_path = Path(clean_json_out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"Wrote MultiKueue metrics JSON to {out_path}", flush=True)
+    return report

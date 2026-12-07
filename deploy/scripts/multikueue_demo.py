@@ -33,9 +33,6 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import dataclasses
-import json
 import os
 from pathlib import Path
 import signal
@@ -65,7 +62,9 @@ from chamber.multikueue import (
     build_manager_chamber_manifests,
     build_multikueue_topology,
     build_worker_chamber_manifests,
+    capture_federation_end_snapshots,
     cleanup_multikueue_workloads_via_api,
+    collect_and_report_multikueue_metrics,
     configure_multikueue_federation,
     create_multikueue_federation,
     managed_multikueue_chambers,
@@ -682,112 +681,22 @@ def _capture_and_run_report(
 ) -> int:
     """Capture immediate snapshots + wait for Prometheus scrapes concurrently, then run report in-process."""
     topo = federation.topology
-    ordered = federation.ordered_workers
-    all_mgrs = [("__manager__", federation.manager), *((w.cluster_name, wm) for w, wm in ordered)]
-    pool_size = max(1, min(len(all_mgrs), 8))
-
-    snapshots: dict[str, dict[str, Any] | None] = {}
-    scrape_ends: list[int] = []
-    prom_ok: dict[str, bool] = {}
-
-    def _wait_scrape_safe(key: str, cm: Any) -> tuple[str, int, bool]:
-        try:
-            ts = cm.wait_for_prometheus_scrape(end_epoch)
-            return key, int(ts), True
-        except Exception as exc:
-            print(
-                f"WARNING: Prometheus scrape wait failed for chamber '{cm.chamber_namespace}' ({key}): {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
-            return key, int(end_epoch) + 1, False
-
-    with ThreadPoolExecutor(max_workers=pool_size) as pool:
-        snap_futs = {
-            pool.submit(
-                cm.capture_cluster_saturation_snapshot,
-                eval_epoch=end_epoch,
-                fast_fail=True,
-                timeout=15.0,
-            ): key
-            for key, cm in all_mgrs
-        }
-        for fut, key in snap_futs.items():
-            try:
-                snapshots[key] = fut.result()
-            except Exception:
-                snapshots[key] = None
-
-        print("==> Waiting for final Prometheus scrapes across manager and worker chambers...", flush=True)
-        scrape_futs = [pool.submit(_wait_scrape_safe, key, cm) for key, cm in all_mgrs]
-        for fut in as_completed(scrape_futs):
-            key, ts, ok = fut.result()
-            scrape_ends.append(ts)
-            prom_ok[key] = ok
-
-    query_end_epoch = max([int(end_epoch) + 1, *scrape_ends])
-
-    wt_field_names = {f.name for f in dataclasses.fields(WorkerTarget)}
-
-    def _make_target(key: str, cluster_name: str, cm: Any) -> WorkerTarget:
-        pre_snap = snapshots.get(key)
-        supports_inline_snapshot = "snapshot" in wt_field_names
-        target_kwargs: dict[str, Any] = {
-            "cluster_name": cluster_name,
-            "chamber_namespace": cm.chamber_namespace,
-            "prometheus_url": f"http://127.0.0.1:{cm.prometheus_port}" if prom_ok.get(key) else None,
-            # Skip kubeconfig fallback when WorkerTarget carries the pre-captured snapshot inline.
-            "kubeconfig_path": (
-                ""
-                if (supports_inline_snapshot and pre_snap is not None)
-                else (str(cm.kubeconfig_path) if cm.kubeconfig_path.is_file() else "")
-            ),
-        }
-        if supports_inline_snapshot and pre_snap is not None:
-            target_kwargs["snapshot"] = pre_snap
-        return WorkerTarget(**target_kwargs)
-
-    worker_targets = [_make_target(w.cluster_name, w.cluster_name, wm) for w, wm in ordered]
-    manager_target = _make_target("__manager__", "manager", federation.manager)
-
-    bundle = collect_multikueue_metrics(
-        worker_targets=worker_targets,
-        manager_target=manager_target,
+    snapshots = capture_federation_end_snapshots(federation, eval_epoch=end_epoch, timeout=15.0)
+    collect_and_report_multikueue_metrics(
+        federation,
         start_epoch=start_epoch,
         end_epoch=end_epoch,
-        query_end_epoch=query_end_epoch,
-        step=1.0,
-        pre_collected_snapshots=snapshots,
-    )
-    # Preserve immediate test-end snapshots (with capturedAtEpoch) for manager and every worker that
-    # succeeded, even when another chamber failed snapshot capture, and clear stale-fallback flags
-    # since these snapshots were captured live at end_epoch.
-    mgr_snap = snapshots.get("__manager__")
-    if mgr_snap is not None and bundle.manager is not None:
-        bundle.manager.snapshot = mgr_snap
-        bundle.manager.snapshot_is_stale = False
-    for w_spec, _ in ordered:
-        pre_snap = snapshots.get(w_spec.cluster_name)
-        if pre_snap is not None and w_spec.cluster_name in bundle.workers:
-            bundle.workers[w_spec.cluster_name].snapshot = pre_snap
-            bundle.workers[w_spec.cluster_name].snapshot_is_stale = False
-
-    report = compute_multikueue_report(
-        bundle,
-        manager_namespace=topo.manager_namespace,
         workload_namespace=topo.workload_namespace,
         queueing_strategy=topo.queueing_strategy,
         jobset_count=jobset_count,
         total_pods=total_pods,
+        json_out=json_out,
+        end_snapshots=snapshots,
+        worker_target_cls=WorkerTarget,
+        collect_fn=collect_multikueue_metrics,
+        compute_fn=compute_multikueue_report,
+        print_fn=print_multikueue_report,
     )
-    print_multikueue_report(report)
-
-    clean_json_out = str(json_out or "").strip()
-    if clean_json_out:
-        out_path = Path(clean_json_out).resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-        print(f"Wrote MultiKueue metrics JSON to {out_path}", flush=True)
     return 0
 
 

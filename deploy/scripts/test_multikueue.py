@@ -1270,6 +1270,61 @@ class MultiKueueDemoTests(_ScrubbedEnvTestCase):
                 self.assertEqual(len(fed.manager.apply_manifests_parallel.call_args.args[0]), 2)
                 m_rep.assert_called_once()
 
+    def test_capture_and_run_report_propagates_prometheus_error_and_manager_fast_fail_false(self) -> None:
+        topo = build_multikueue_topology(worker_count=1)
+        fed = create_multikueue_federation(topo)
+        self.addCleanup(fed.close)
+
+        mgr_snap_calls: list[bool] = []
+        wrk_snap_calls: list[bool] = []
+        fake_snap = {"capturedAtEpoch": 100.0, "nodes": [], "workloads": [], "pods": []}
+
+        def _mgr_snap(*, fast_fail: bool = False, **_kw):
+            mgr_snap_calls.append(fast_fail)
+            return dict(fake_snap)
+
+        def _wrk_snap(*, fast_fail: bool = False, **_kw):
+            wrk_snap_calls.append(fast_fail)
+            return dict(fake_snap)
+
+        fed.manager.capture_cluster_saturation_snapshot = MagicMock(side_effect=_mgr_snap)  # type: ignore[method-assign]
+        fed.workers["worker-01"].capture_cluster_saturation_snapshot = MagicMock(side_effect=_wrk_snap)  # type: ignore[method-assign]
+        fed.manager.wait_for_prometheus_scrape = MagicMock(return_value=101)  # type: ignore[method-assign]
+        fed.workers["worker-01"].wait_for_prometheus_scrape = MagicMock(side_effect=RuntimeError("prom dead"))  # type: ignore[method-assign]
+
+        captured: dict = {}
+
+        def _fake_collect(*, worker_targets, manager_target, **_kw):
+            captured["worker"] = worker_targets[0]
+            captured["manager"] = manager_target
+            bundle = MagicMock()
+            bundle.manager = MagicMock()
+            bundle.workers = {"worker-01": MagicMock()}
+            return bundle
+
+        with (
+            patch.object(multikueue_demo, "collect_multikueue_metrics", side_effect=_fake_collect),
+            patch.object(multikueue_demo, "compute_multikueue_report", return_value={"ok": True}),
+            patch.object(multikueue_demo, "print_multikueue_report"),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            rc = multikueue_demo._capture_and_run_report(
+                fed,
+                start_epoch=90.0,
+                end_epoch=100.0,
+                jobset_count=1,
+                total_pods=1,
+                json_out=None,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(mgr_snap_calls, [False])
+        self.assertEqual(wrk_snap_calls, [True])
+        self.assertIsNone(captured["worker"].prometheus_url)
+        self.assertIn("RuntimeError: prom dead", captured["worker"].prometheus_error)
+        self.assertEqual(captured["manager"].prometheus_error, "")
+
 
 class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):
     @staticmethod
