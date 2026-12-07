@@ -13809,3 +13809,253 @@ func TestDeletedLWSUIDCapAndEmptyClusterNameClearing(t *testing.T) {
 		}
 	})
 }
+
+func TestParseKueueConfigurationYAMLTableDriven(t *testing.T) {
+	tests := []struct {
+		name           string
+		rawYAML        string
+		wantOK         bool
+		wantFairShare  bool
+		wantDisableWPR bool
+		wantHasSelector bool
+		wantMKKeys     []string
+		forbidMKKeys   []string
+	}{
+		{
+			name:    "empty or non-Configuration rejected",
+			rawYAML: "apiVersion: v1\nkind: ConfigMap\n",
+			wantOK:  false,
+		},
+		{
+			name: "v1beta1 omitted enable flags default off",
+			rawYAML: `
+apiVersion: config.kueue.x-k8s.io/v1beta1
+kind: Configuration
+fairSharing: {}
+`,
+			wantOK:         true,
+			wantFairShare:  false,
+			wantDisableWPR: true,
+		},
+		{
+			name: "v1beta2 fairSharing and waitForPodsReady active without enable field and strips clusterProfile",
+			rawYAML: `
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+fairSharing: {}
+waitForPodsReady:
+  timeout: 30s
+managedJobsNamespaceSelector:
+  matchLabels:
+    team: ml
+multiKueue:
+  gcInterval: 10s
+  origin: mk-prod
+  clusterProfile:
+    credentialsProviders:
+      - name: secret-provider
+clientConnection:
+  qps: 100
+`,
+			wantOK:          true,
+			wantFairShare:   true,
+			wantDisableWPR:  false,
+			wantHasSelector: true,
+			wantMKKeys:      []string{"gcInterval", "origin"},
+			forbidMKKeys:    []string{"clusterProfile"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, sel, ok := parseKueueConfigurationYAML(tc.rawYAML)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v (got=%v)", ok, tc.wantOK, got)
+			}
+			if !ok {
+				return
+			}
+			_, hasFS := got["fairSharing"]
+			if hasFS != tc.wantFairShare {
+				t.Errorf("has fairSharing = %v, want %v (%+v)", hasFS, tc.wantFairShare, got)
+			}
+			fg, _ := got["featureGates"].(map[string]any)
+			disWPR, _ := fg["DisableWaitForPodsReady"].(bool)
+			if disWPR != tc.wantDisableWPR {
+				t.Errorf("DisableWaitForPodsReady = %v, want %v (fg=%+v)", disWPR, tc.wantDisableWPR, fg)
+			}
+			if (sel != nil) != tc.wantHasSelector {
+				t.Errorf("selector non-nil = %v, want %v", sel != nil, tc.wantHasSelector)
+			}
+			mk, _ := got["multiKueue"].(map[string]any)
+			for _, k := range tc.wantMKKeys {
+				if _, exists := mk[k]; !exists {
+					t.Errorf("expected multiKueue key %q in %+v", k, mk)
+				}
+			}
+			for _, k := range tc.forbidMKKeys {
+				if _, exists := mk[k]; exists {
+					t.Errorf("forbidden multiKueue key %q leaked in %+v", k, mk)
+				}
+			}
+			if _, hasClientConn := got["clientConnection"]; hasClientConn {
+				t.Errorf("expected clientConnection stripped, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestRunShutdownFlushDictionaryAndReadyMarkerRace(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	tmpDir := t.TempDir()
+	outDir := filepath.Join(tmpDir, "out")
+	dictPath := filepath.Join(tmpDir, "dict.txt")
+	readyPath := filepath.Join(tmpDir, "ready.json")
+
+	kubeClient := kubefake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-alpha"}},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node-0"},
+			Status:     corev1.NodeStatus{Capacity: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}},
+		},
+	)
+	kueueClient := kueuefake.NewSimpleClientset(
+		&kueuev1beta2.Workload{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "wl-t0",
+				Namespace:         "team-alpha",
+				UID:               "wl-uid-t0",
+				CreationTimestamp: metav1.NewTime(t0),
+				OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "job-t0", Controller: ptr.To(true)}},
+			},
+			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-alpha"},
+			Status: kueuev1beta2.WorkloadStatus{
+				Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-alpha"},
+				Conditions: []metav1.Condition{{
+					Type:               kueuev1beta2.WorkloadAdmitted,
+					Status:             metav1.ConditionTrue,
+					Reason:             "Admitted",
+					LastTransitionTime: metav1.NewTime(t0),
+				}},
+			},
+		},
+	)
+
+	wlWatcher := watch.NewFake()
+	kueueClient.PrependWatchReactor("workloads", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		return true, wlWatcher, nil
+	})
+
+	cfg := Config{
+		ClusterName:        "cluster-a",
+		Interval:           time.Hour,
+		FullAnonymization:  true,
+		HashNames:          true,
+		HashSalt:           bytes.Repeat([]byte{0x55}, 32),
+		DictionaryFile:     dictPath,
+		ReadyFile:          readyPath,
+		InfraFile:          filepath.Join(outDir, "infra.json"),
+		WorkflowsFile:      filepath.Join(outDir, "workflows.json"),
+		ExecutionTimeFile:  filepath.Join(outDir, "execution-time.json"),
+		DisableKueueConfig: true,
+	}
+	s := newTestScraper(t, cfg, kubeClient, kueueClient, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- s.Run(ctx)
+	}()
+
+	// Wait for ReadyFile to be written once Phase A/B sync and initial watchers are ready.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyPath); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	readyBytes, err := os.ReadFile(readyPath)
+	if err != nil {
+		cancel()
+		<-runErrCh
+		t.Fatalf("expected ReadyFile %s to be written: %v", readyPath, err)
+	}
+	var readyDoc struct {
+		Ready       bool   `json:"ready"`
+		ClusterName string `json:"clusterName"`
+	}
+	if err := json.Unmarshal(readyBytes, &readyDoc); err != nil || !readyDoc.Ready || readyDoc.ClusterName != "cluster-a" {
+		cancel()
+		<-runErrCh
+		t.Fatalf("unexpected ReadyFile content: %s (err=%v)", readyBytes, err)
+	}
+
+	// Inject a post-t0 Admitted Workload via the live watch stream, then shut down.
+	wlWatcher.Add(&kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "wl-live",
+			Namespace:         "team-alpha",
+			UID:               "wl-uid-live",
+			CreationTimestamp: metav1.NewTime(t0.Add(time.Second)),
+			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "job-live", Controller: ptr.To(true)}},
+		},
+		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-alpha"},
+		Status: kueuev1beta2.WorkloadStatus{
+			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-alpha"},
+			Conditions: []metav1.Condition{{
+				Type:               kueuev1beta2.WorkloadAdmitted,
+				Status:             metav1.ConditionTrue,
+				Reason:             "Admitted",
+				LastTransitionTime: metav1.NewTime(t0.Add(time.Second)),
+			}},
+		},
+	})
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		_, seenLive := s.workloadStates["team-alpha/wl-live"]
+		s.mu.Unlock()
+		if seenLive {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("Scraper.Run returned error on clean shutdown: %v", err)
+	}
+
+	execEvs := readJSONLines[ExecutionTimeEvent](t, mustReadFile(t, cfg.ExecutionTimeFile))
+	var admittedCount, scrapeEndedCount int
+	for _, ev := range execEvs {
+		switch ev.EventType {
+		case ExecutionEventAdmitted:
+			admittedCount++
+		case ExecutionEventPartial:
+			if ev.Payload.InterruptionReason == InterruptionReasonScrapeEnded {
+				scrapeEndedCount++
+			}
+		}
+	}
+	if admittedCount != 2 || scrapeEndedCount != 2 {
+		t.Fatalf("expected 2 Admitted and 2 ScrapeEnded PartialExecution events on shutdown, got admitted=%d scrapeEnded=%d (%+v)",
+			admittedCount, scrapeEndedCount, execEvs)
+	}
+
+	info, err := os.Stat(dictPath)
+	if err != nil {
+		t.Fatalf("stat dictionary file: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("dictionary file mode = %o, want 0600", info.Mode().Perm())
+	}
+	dictStr := string(mustReadFile(t, dictPath))
+	for _, wantOriginal := range []string{"team-alpha", "wl-t0", "wl-live"} {
+		if !strings.Contains(dictStr, wantOriginal) {
+			t.Errorf("expected dictionary to contain %q, got:\n%s", wantOriginal, dictStr)
+		}
+	}
+}
