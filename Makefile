@@ -131,8 +131,8 @@ scraper-build: ## Build the Go Kubernetes & Kueue cluster scraper binary (./scra
 	cd ./scraper && go build -o cluster-scraper .
 
 .PHONY: scraper-test
-scraper-test: ## Run unit tests for the Go Kubernetes & Kueue cluster scraper
-	cd ./scraper && go test -v ./...
+scraper-test: ## Run race-enabled unit tests for the Go Kubernetes & Kueue cluster scraper
+	cd ./scraper && go test -race -count=1 -v ./...
 
 .PHONY: self-tests
 self-tests: ## Deterministically generate all 98 self-test scenario directories (st01-st98 JSONs, READMEs, and AGENTS.md)
@@ -165,16 +165,19 @@ lint: ## Run Ruff lint checks over Python tooling under deploy/scripts/ and test
 	ruff check deploy/scripts testscenarios
 
 .PHONY: python-test
-python-test: ## Run Python unit tests
-	python3 -m unittest discover -s deploy/scripts -p "test_*.py" -v
+python-test: ## Run Python unit tests cleanly without touching any ambient kubeconfig
+	KUBECONFIG=/dev/null python3 -m unittest discover -s deploy/scripts -p "test_*.py" -v
 
 .PHONY: test
 test: python-test scraper-test ## Run all Python and Go unit tests
 
+.PHONY: drift-check
+drift-check: ## Verify generated self-test, MultiKueue, and sample-scrape suites plus a single scenario README check pass
+	KUBECONFIG=/dev/null python3 ./testscenarios/self-tests/generate_self_test_suite.py --check --skip-readmes
+	KUBECONFIG=/dev/null python3 ./testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py --check --skip-readmes
+	KUBECONFIG=/dev/null python3 ./testscenarios/sample-scrape/generate_scenario.py --check
+	KUBECONFIG=/dev/null python3 ./deploy/scripts/generate_scenario_readme.py --all --check
+
 .PHONY: check
-check: test lint ## Run all unit tests, Ruff lint, Go vet, self-test drift checks, and a single scenario README check pass
+check: test lint drift-check ## Run all unit tests, Ruff lint, Go vet, and single-pass suite/README drift checks
 	cd ./scraper && go vet ./...
-	python3 ./testscenarios/self-tests/generate_self_test_suite.py --check --skip-readmes
-	python3 ./testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py --check --skip-readmes
-	python3 ./testscenarios/sample-scrape/generate_scenario.py --check
-	python3 ./deploy/scripts/generate_scenario_readme.py --all --check
