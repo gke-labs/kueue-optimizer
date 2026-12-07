@@ -2070,7 +2070,8 @@ def _resolve_podset_assignment_for_group(
         for cr in rg.get("coveredResources") or []:
             covered_to_flavors[str(cr)] = flvs
 
-    sample_node = parsed_infra.nodes_by_name.get(placements[0]) if placements else None
+    first_placed = next((p for p in placements if p), "")
+    sample_node = parsed_infra.nodes_by_name.get(first_placed) if first_placed else None
 
     def _pick_flavor(candidates: list[str]) -> str:
         for fn in candidates:
@@ -4400,10 +4401,8 @@ def load_scenario_bundle(
     if kueue_cfg is None:
         standalone_cfg_json = resolved_dir / "kueue-config.json"
         if standalone_cfg_json.is_file():
-            import json as _json
-
             kueue_cfg = parse_kueue_configuration_payload(
-                _json.loads(standalone_cfg_json.read_text(encoding="utf-8")),
+                json.loads(standalone_cfg_json.read_text(encoding="utf-8")),
                 source_desc=str(standalone_cfg_json),
             )
     manage_without_queue = bool(kueue_cfg and kueue_cfg.manage_jobs_without_queue_name)

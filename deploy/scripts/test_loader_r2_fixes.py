@@ -2354,6 +2354,51 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "eventType"):
                 index_execution_times(bad_exec, strict_timestamps=True)
 
+    def test_resolve_podset_assignment_uses_first_non_empty_placement(self) -> None:
+        """F11: _resolve_podset_assignment_for_group must skip leading empty placements when matching flavor."""
+        parsed_infra = _ParsedInfra(
+            nodes_by_name={
+                "node-b": {
+                    "apiVersion": "v1",
+                    "kind": "Node",
+                    "metadata": {"name": "node-b", "labels": {"pool": "b"}},
+                }
+            },
+            namespaces_by_name={},
+            runtime_classes_by_name={},
+            topologies_by_name={},
+            flavors_by_name={
+                "rf-a": {"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ResourceFlavor", "metadata": {"name": "rf-a"}, "spec": {"nodeLabels": {"pool": "a"}}},
+                "rf-b": {"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ResourceFlavor", "metadata": {"name": "rf-b"}, "spec": {"nodeLabels": {"pool": "b"}}},
+            },
+            cohorts_by_name={},
+            priority_classes_by_name={},
+            cqs_by_name={},
+            lqs_by_key={},
+            pod_new_events={},
+            pod_delete_epochs={},
+        )
+        cq_doc = {
+            "spec": {
+                "resourceGroups": [
+                    {
+                        "coveredResources": ["cpu"],
+                        "flavors": [{"name": "rf-a"}, {"name": "rf-b"}],
+                    }
+                ]
+            }
+        }
+        psa, _ = loader_mod._resolve_podset_assignment_for_group(
+            role_hash="abcd1234",
+            count=2,
+            reqs={"cpu": "1"},
+            placements=["", "node-b"],
+            cq_doc=cq_doc,
+            parsed_infra=parsed_infra,
+            scraped_psas=[],
+        )
+        self.assertEqual(psa["flavors"]["cpu"], "rf-b")
+
 
 if __name__ == "__main__":
     unittest.main()
