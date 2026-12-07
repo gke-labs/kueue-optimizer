@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import math
 import sys
 
 from chamber.parsers import (  # noqa: F401
@@ -123,6 +124,17 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+
+    if not math.isfinite(args.start_epoch) or not math.isfinite(args.end_epoch):
+        raise ValueError(
+            f"start_epoch ({args.start_epoch}) and end_epoch ({args.end_epoch}) must be finite."
+        )
+    if args.end_epoch < args.start_epoch:
+        raise ValueError(
+            f"end_epoch ({args.end_epoch}) must be >= start_epoch ({args.start_epoch})."
+        )
+    if not math.isfinite(args.step) or args.step <= 0.0:
+        raise ValueError(f"step ({args.step}) must be > 0.")
 
     start_dt = datetime.fromtimestamp(args.start_epoch, tz=timezone.utc)
     end_dt = datetime.fromtimestamp(args.end_epoch, tz=timezone.utc)
@@ -395,4 +407,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)

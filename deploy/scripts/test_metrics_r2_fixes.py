@@ -1378,6 +1378,55 @@ class TestMetricsRound3Fixes(unittest.TestCase):
         self.assertEqual(by_prio["ALL (Across All Priorities)"][5], "8")
         self.assertEqual(by_prio["ALL (Across All Priorities)"][4], "10.00s")
 
+    def test_F5_lower_bound_tolerance_neg_inf_gauge_and_cli_validation(self) -> None:
+        """F5: start-1e-9 lower-bound tolerance, -Inf gauge sign, and kueue_metrics_report window/step guards."""
+        import kueue_metrics_report as kmr
+
+        # 1. Sample 1e-11 below fractional start_epoch is retained (symmetric to end + 1e-9).
+        t_start = 1700000000.123
+        gauge_series = [
+            {
+                "metric": {"__name__": "kueue_pending_workloads", "cluster_queue": "cq-a", "status": "active"},
+                "values": [[t_start - 1e-11, "10"], [t_start + 1.0, "20"]],
+            }
+        ]
+        g_rows = agg.report_gauge(gauge_series, start=t_start, end=t_start + 1.0)
+        self.assertEqual(g_rows[0][1], "15.00")
+
+        # 2. -Inf gauge preserves sign instead of rendering "+Inf".
+        neg_inf_series = [
+            {
+                "metric": {"__name__": "kueue_cluster_queue_weighted_share", "cluster_queue": "cq-a"},
+                "values": [[1000.0, "-Inf"]],
+            }
+        ]
+        neg_rows = agg.report_gauge(neg_inf_series, start=1000.0, end=1000.0)
+        self.assertEqual(neg_rows[0][1:], ("-Inf", "-Inf", "-Inf", "-Inf"))
+
+        # 3. kueue_metrics_report validates end_epoch >= start_epoch and step > 0 before querying Prometheus.
+        for bad_args in (
+            ["--start-epoch", "200", "--end-epoch", "100"],
+            ["--start-epoch", "100", "--end-epoch", "200", "--step", "0"],
+        ):
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "kueue_metrics_report.py",
+                        "--namespace",
+                        "kueue-optimizer-unit",
+                        "--jobset-count",
+                        "1",
+                        "--total-pods",
+                        "1",
+                        *bad_args,
+                    ],
+                ),
+                self.assertRaises(ValueError),
+            ):
+                kmr.main()
+
 
 if __name__ == "__main__":
     unittest.main()

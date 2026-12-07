@@ -87,7 +87,7 @@ def _collect_timestamps_for_metrics(
                     ts_val = float(ts)
                 except (ValueError, TypeError):
                     continue
-                if ts_val >= start and (end is None or ts_val <= end + 1e-9):
+                if ts_val >= start - 1e-9 and (end is None or ts_val <= end + 1e-9):
                     ts_set.add(ts_val)
     return ts_set
 
@@ -133,7 +133,7 @@ def report_gauge(
     anchor_ts: set[float] = set()
     if observed_timestamps:
         anchor_ts = {
-            ts for ts in observed_timestamps if ts >= start and (end is None or ts <= end + 1e-9)
+            ts for ts in observed_timestamps if ts >= start - 1e-9 and (end is None or ts <= end + 1e-9)
         }
 
     # Merge raw series with identical formatted labels across controller restarts / HA replicas.
@@ -163,7 +163,7 @@ def report_gauge(
         for ts, v_str in series.get("values", []):
             try:
                 ts_val = float(ts)
-                if ts_val >= start:
+                if ts_val >= start - 1e-9:
                     v_val = float(v_str)
                     if math.isnan(v_val):
                         continue
@@ -190,7 +190,13 @@ def report_gauge(
 
         raw_vals = list(vals_by_ts.values())
         if all(math.isinf(v) for v in raw_vals):
-            rows.append((lbl_str, "+Inf", "+Inf", "+Inf", "+Inf"))
+            if all(v > 0 for v in raw_vals):
+                inf_lbl = "+Inf"
+            elif all(v < 0 for v in raw_vals):
+                inf_lbl = "-Inf"
+            else:
+                inf_lbl = "n/a"
+            rows.append((lbl_str, inf_lbl, inf_lbl, inf_lbl, inf_lbl))
             continue
 
         effective_name = entry["metric_name"]
@@ -636,7 +642,7 @@ def _index_quota_series_by_resource(
                 ts = float(ts_raw)
                 val = float(v_str)
                 if (
-                    ts >= start
+                    ts >= start - 1e-9
                     and (end is None or ts <= end + 1e-9)
                     and not math.isnan(val)
                     and not math.isinf(val)
@@ -920,7 +926,7 @@ def _series_has_in_window_sample(series: dict, start: float, end: float | None) 
         except (ValueError, TypeError):
             continue
         if (
-            ts >= start
+            ts >= start - 1e-9
             and (end is None or ts <= end + 1e-9)
             and not math.isnan(val)
             and not math.isinf(val)
