@@ -1158,6 +1158,109 @@ class VanishedWorkloadAndInitialResubmitTests(unittest.TestCase):
             )
         self.assertEqual(res.stop_reason, "completed")
 
+    def test_scheduled_deletion_ignores_finished_t0_initial_podgroup_workload(self) -> None:
+        """A Finished t0 InitialWorkload sharing a name with a cancelled scheduled JobSet must not mask cancellation."""
+        from runner.loader import InitialWorkloadPodGroup
+
+        base = _load_bundle()
+        tmpl = base.scheduled_workflows[0]
+        ns = tmpl.namespace
+        man0 = copy.deepcopy(tmpl.manifest)
+        man0.setdefault("metadata", {})["name"] = "wf-000"
+        sched_item = dataclasses.replace(
+            tmpl,
+            target_wall_offset_sec=0.05,
+            seq=0,
+            raw_offset_sec=0.05,
+            raw_offset_from_t0_sec=0.05,
+            name="wf-000",
+            manifest=man0,
+            incarnation_index=0,
+        )
+        del_ev = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=0.14,
+            seq=0,
+            raw_offset_sec=0.14,
+            raw_offset_from_t0_sec=0.14,
+            event_timestamp="",
+            object_kind="JobSet",
+            manifest_kind="JobSet",
+            manifest_api_version="jobset.x-k8s.io/v1alpha2",
+            name="wf-000",
+            applied_name="wf-000",
+            namespace=ns,
+            delete_reason="cancelled",
+            incarnation_index=0,
+        )
+        init_wl = InitialWorkloadPodGroup(
+            workload_name="jobset-wf-000-aaaaa",
+            namespace=ns,
+            local_queue_name=tmpl.local_queue_name,
+            cluster_queue_name="cq",
+            owner_kind="JobSet",
+            owner_name="wf-000",
+            priority_class_name="med",
+            priority=500,
+            is_tas=False,
+            pods=[],
+            workload_manifest={
+                "apiVersion": "kueue.x-k8s.io/v1beta2",
+                "kind": "Workload",
+                "metadata": {"name": "jobset-wf-000-aaaaa", "namespace": ns},
+            },
+            workload_status={"conditions": [{"type": "Admitted", "status": "True"}]},
+        )
+        bundle = dataclasses.replace(
+            base,
+            scheduled_workflows=[sched_item],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[del_ev],
+            initial_workloads=[init_wl],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        k_init = (ns, "jobset-wf-000-aaaaa")
+        wls_payload = json.dumps(
+            {
+                "items": [
+                    {
+                        "metadata": {"name": "jobset-wf-000-aaaaa", "namespace": ns},
+                        "status": {"conditions": [{"type": "Finished", "status": "True"}]},
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        def _resp(m, p, _b):
+            if m == "GET" and p == f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns}/workloads":
+                return (200, wls_payload)
+            return None
+
+        mgr = _FakeMgr(responder=_resp)
+        with (
+            mock.patch.object(
+                replay,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(
+                    workloads_query_ok=True,
+                    present_workload_keys={k_init},
+                    finished_workload_keys={k_init},
+                    workloads_finished=1,
+                ),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res = run_scenario_replay(
+                mgr=mgr,
+                bundle=bundle,
+                speedup=1.0,
+                max_run_seconds=2.0,
+                status_interval_sec=0.05,
+                wait_for_completion=True,
+            )
+        self.assertEqual(res.stop_reason, "completed")
+
     def test_vanished_before_first_poll_checks_parent_404_after_grace(self) -> None:
         base = _load_bundle()
         tmpl = base.scheduled_workflows[0]

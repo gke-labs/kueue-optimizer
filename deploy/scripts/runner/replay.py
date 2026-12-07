@@ -2725,7 +2725,7 @@ def run_scenario_replay(
                     w_m = wl_it.get("metadata") or {}
                     wl_n = str(w_m.get("name") or "")
                     wl_key = (del_ev.namespace, wl_n)
-                    if wl_n and wl_key in pre_existing:
+                    if wl_n and (wl_key in pre_existing or wl_key in initial_wl_keys):
                         continue
                     owners = [
                         str(o.get("name") or "")
