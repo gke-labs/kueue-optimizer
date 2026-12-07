@@ -27,6 +27,7 @@ import urllib.parse
 import urllib.request
 
 from chamber.k8s_client import wait_for_kubectl_port_forward
+from metrics.catalog import raw_series_identity
 
 
 DEFAULT_MAX_QUERY_RANGE_POINTS = 10_000
@@ -304,3 +305,63 @@ def histogram_quantile_from_buckets(q: float, buckets: list[tuple[float, float]]
                 return upper
             return prev_upper + ((rank - prev_count) / bucket_count) * (upper - prev_upper)
     return sorted_b[-1][0]
+
+
+def index_series_by_name(series: list[dict]) -> dict[str, list[dict]]:
+    """Group Prometheus range or instant series dictionaries by their `__name__` label."""
+    by_name: dict[str, list[dict]] = {}
+    for item in series:
+        mname = str((item.get("metric") or {}).get("__name__") or "")
+        if mname:
+            by_name.setdefault(mname, []).append(item)
+    return by_name
+
+
+def merge_instant_counter_samples(
+    range_by_name: dict[str, list[dict]],
+    instant_series: list[dict],
+) -> None:
+    """Append instant end-boundary counter samples onto range series so step-aligned grid tails never clip totals."""
+    if not instant_series:
+        return
+    instant_names = {
+        str((item.get("metric") or {}).get("__name__") or "")
+        for item in instant_series
+        if isinstance(item, dict)
+    }
+    instant_names.discard("")
+    if not instant_names:
+        return
+    by_key: dict[tuple[str, tuple[tuple[str, str], ...]], dict] = {}
+    for mname in instant_names:
+        for s in range_by_name.get(mname, ()):
+            by_key[(mname, raw_series_identity(s.get("metric") or {}))] = s
+
+    for item in instant_series:
+        metric = item.get("metric") or {}
+        mname = str(metric.get("__name__") or "")
+        val_pair = item.get("value")
+        if not mname or not isinstance(val_pair, (list, tuple)) or len(val_pair) < 2:
+            continue
+        try:
+            ts = float(val_pair[0])
+        except (TypeError, ValueError):
+            continue
+        pt = [ts, str(val_pair[1])]
+        key = (mname, raw_series_identity(metric))
+        existing = by_key.get(key)
+        if existing is None:
+            new_s = {"metric": dict(metric), "values": [pt]}
+            range_by_name.setdefault(mname, []).append(new_s)
+            by_key[key] = new_s
+            continue
+        vals = existing.setdefault("values", [])
+        if not vals:
+            vals.append(pt)
+            continue
+        try:
+            last_ts = float(vals[-1][0])
+        except (TypeError, ValueError):
+            last_ts = float("-inf")
+        if ts > last_ts + 1e-6:
+            vals.append(pt)

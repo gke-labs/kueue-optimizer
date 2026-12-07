@@ -1212,6 +1212,116 @@ class TestMetricsRound3Fixes(unittest.TestCase):
         self.assertEqual(len(rows_float), 1)
         self.assertEqual(rows_float[0][3], "4.85")
 
+    def test_F2_single_cluster_report_merges_trailing_instant_counters(self) -> None:
+        """F2: kueue_metrics_report merges query_end instant counter samples when effective_step > 1 clips range tail."""
+        import io
+        from contextlib import redirect_stdout
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import json
+        import threading
+        from urllib.parse import parse_qs, urlparse
+        import kueue_metrics_report as kmr
+
+        t_start = 1700000000.0
+        t_end = 1700020002.0
+        seen_queries: list[tuple[str, str]] = []
+
+        class _PromStub(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                qs = parse_qs(parsed.query)
+                if parsed.path == "/-/ready":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                    return
+                if parsed.path == "/api/v1/query_range":
+                    q_start = float(qs["start"][0])
+                    q_end = float(qs["end"][0])
+                    q_step = float(qs["step"][0])
+                    seen_queries.append(("query_range", qs["query"][0]))
+                    last_grid = q_start + int((q_end - q_start) // q_step) * q_step
+                    if last_grid >= q_end - 1e-6:
+                        last_grid = q_end - 1.0
+                    result = [
+                        {
+                            "metric": {
+                                "__name__": "kueue_admitted_workloads_total",
+                                "cluster_queue": "cq-a",
+                                "priority_class": "high",
+                            },
+                            "values": [[q_start, "0"], [last_grid, "4"]],
+                        }
+                    ]
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"status": "success", "data": {"result": result}}).encode())
+                    return
+                if parsed.path == "/api/v1/query":
+                    eval_ts = float(qs["time"][0])
+                    q_expr = qs["query"][0]
+                    seen_queries.append(("query", q_expr))
+                    res = []
+                    if eval_ts >= t_end - 1e-3 and "_total" in q_expr:
+                        res.append(
+                            {
+                                "metric": {
+                                    "__name__": "kueue_admitted_workloads_total",
+                                    "cluster_queue": "cq-a",
+                                    "priority_class": "high",
+                                },
+                                "value": [t_end, "7"],
+                            }
+                        )
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"status": "success", "data": {"result": res}}).encode())
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), _PromStub)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "kueue_metrics_report.py",
+                        "--namespace",
+                        "kueue-optimizer-unit",
+                        "--prometheus-url",
+                        f"http://127.0.0.1:{srv.server_address[1]}",
+                        "--start-epoch",
+                        f"{t_start:.3f}",
+                        "--end-epoch",
+                        f"{t_end:.3f}",
+                        "--query-end-epoch",
+                        f"{t_end:.3f}",
+                        "--jobset-count",
+                        "7",
+                        "--total-pods",
+                        "7",
+                    ],
+                ),
+                redirect_stdout(buf),
+            ):
+                rc = kmr.main()
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertEqual(len(seen_queries), 3)
+            self.assertIn("7.00", out)
+            self.assertNotIn("4.00", out)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

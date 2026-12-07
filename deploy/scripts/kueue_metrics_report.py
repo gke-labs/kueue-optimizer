@@ -64,7 +64,9 @@ from metrics import (  # noqa: F401
     format_histogram_reset_warning,
     format_labels,
     histogram_quantile_from_buckets,
+    index_series_by_name,
     load_or_fetch_cluster_snapshot,
+    merge_instant_counter_samples,
     print_table,
     priority_sort_key as _priority_sort_key,
     raw_series_identity as _raw_series_identity,
@@ -175,32 +177,29 @@ def main() -> int:
             query_end,
             step=effective_step,
         )
-        range_by_name: dict[str, list[dict]] = {}
-        for s in all_range_series:
-            mname = s.get("metric", {}).get("__name__", "")
-            if mname:
-                range_by_name.setdefault(mname, []).append(s)
+        range_by_name = index_series_by_name(all_range_series)
 
         print("  [3/4] Fetching Histogram buckets & counts from Prometheus...", flush=True)
-        end_hist_series = client.query_instant(
-            '{__name__=~"kueue_.*_(bucket|sum|count)"}',
+        end_instant_series = client.query_instant(
+            '{__name__=~"kueue_.*_(bucket|sum|count)|(?:kueue|multikueue)_.*_total"}',
             query_end,
         )
-        end_hist_by_name: dict[str, list[dict]] = {}
-        for s in end_hist_series:
-            mname = s.get("metric", {}).get("__name__", "")
-            if mname:
-                end_hist_by_name.setdefault(mname, []).append(s)
+        end_hist_series: list[dict] = []
+        end_counter_series: list[dict] = []
+        for s in end_instant_series:
+            mname = str((s.get("metric") or {}).get("__name__") or "")
+            if mname.endswith(("_bucket", "_sum", "_count")):
+                end_hist_series.append(s)
+            elif mname.endswith("_total"):
+                end_counter_series.append(s)
+        end_hist_by_name = index_series_by_name(end_hist_series)
+        merge_instant_counter_samples(range_by_name, end_counter_series)
 
         start_hist_series = client.query_instant(
             '{__name__=~"kueue_.*_(bucket|sum|count)"}',
             baseline_time,
         )
-        start_hist_by_name: dict[str, list[dict]] = {}
-        for s in start_hist_series:
-            mname = s.get("metric", {}).get("__name__", "")
-            if mname:
-                start_hist_by_name.setdefault(mname, []).append(s)
+        start_hist_by_name = index_series_by_name(start_hist_series)
     finally:
         client.close()
 

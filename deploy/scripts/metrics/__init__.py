@@ -66,6 +66,8 @@ from metrics.prometheus import (
     compute_effective_step,
     counter_series_total_increase,
     histogram_quantile_from_buckets,
+    index_series_by_name,
+    merge_instant_counter_samples,
 )
 from metrics.saturation import (
     PodSetSlice,
@@ -119,8 +121,10 @@ __all__ = [
     "format_histogram_reset_warning",
     "format_labels",
     "histogram_quantile_from_buckets",
+    "index_series_by_name",
     "load_or_fetch_cluster_snapshot",
     "merge_evictions_and_reclaims_stats",
+    "merge_instant_counter_samples",
     "print_multikueue_report",
     "print_table",
     "priority_sort_key",
