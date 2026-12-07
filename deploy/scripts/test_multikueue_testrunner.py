@@ -3943,6 +3943,112 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
             res = session._execute_infra_event(MANAGEMENT_CLUSTER_KEY, ie_none, 0.5)
         self.assertIsNone(res)
 
+    def test_observe_progress_preserves_mid_drain_deferred_deletes_and_skips_offline_skipped(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        import time
+        from runner.loader import ScheduledWorkflowDeletion, ScheduledWorkflowItem
+
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utdef", base_port=16612)
+        mgr_c = ChamberManager(chamber_namespace="utdef-mgr", apiserver_port=16612)
+        w1_c = ChamberManager(chamber_namespace="utdef-worker-01", apiserver_port=16613)
+        w2_c = ChamberManager(chamber_namespace="utdef-worker-02", apiserver_port=16614)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=10.0,
+            status_interval_sec=30.0,
+            wait_for_completion=False,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=set(),
+        )
+        self.addCleanup(session.close)
+        session.t0_mono = time.monotonic()
+
+        # 1. Worker goes offline while draining d1 out of [d1, d2] -> BOTH d1 and d2 remain in order.
+        def _del(name: str) -> ScheduledWorkflowDeletion:
+            return ScheduledWorkflowDeletion(
+                target_wall_offset_sec=1.0,
+                seq=1,
+                raw_offset_sec=1.0,
+                raw_offset_from_t0_sec=1.0,
+                event_timestamp="2026-01-01T00:00:01Z",
+                object_kind="Job",
+                manifest_kind="Job",
+                manifest_api_version="batch/v1",
+                name=name,
+                applied_name=name,
+                namespace="team",
+                delete_reason="cancelled",
+            )
+
+        d1 = _del("job-1")
+        d2 = _del("job-2")
+        session.progress["worker-01"].submitted.append(("team", "Job", "job-1", 0))
+        session.deferred_offline_deletes["worker-01"] = [d1, d2]
+        orig_exec_del = session._execute_delete
+
+        def _flap_on_d1(key: str, del_ev: ScheduledWorkflowDeletion, wall_elapsed: float) -> None:
+            if key == "worker-01" and del_ev is d1:
+                with session._state_lock:
+                    session.offline_workers.add("worker-01")
+            orig_exec_del(key, del_ev, wall_elapsed)
+
+        with (
+            mock.patch.object(
+                multikueue_replay,
+                "_poll_workloads_detailed",
+                return_value=(set(), {}, set(), set()),
+            ),
+            mock.patch.object(session, "_execute_delete", side_effect=_flap_on_d1),
+            redirect_stdout(io.StringIO()),
+        ):
+            session._observe_progress()
+
+        self.assertEqual(session.deferred_offline_deletes["worker-01"], [d1, d2])
+
+        # 2. Item skipped during _create_batch while worker is offline -> its deletion never defers,
+        # never deletes on recovery, and never pollutes progress.cancelled.
+        session.deferred_offline_deletes["worker-01"].clear()
+        with session._state_lock:
+            session.offline_workers.add("worker-01")
+        skipped_item = ScheduledWorkflowItem(
+            target_wall_offset_sec=1.0,
+            seq=2,
+            raw_offset_sec=1.0,
+            raw_offset_from_t0_sec=1.0,
+            event_timestamp="2026-01-01T00:00:01Z",
+            object_kind="Job",
+            name="job-skipped",
+            namespace="team",
+            local_queue_name="lq",
+            workload_state="NotAdmitted",
+            trigger_reason="initial_not_admitted",
+            execution_duration_sec=1.0,
+            compressed_duration_sec=1.0,
+            indexed_from_execution_time=False,
+            pod_count=1,
+            manifest={"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "job-skipped", "namespace": "team"}},
+            creation_epoch=1.0,
+            incarnation_index=0,
+        )
+        session._create_batch("worker-01", [skipped_item], 1.0)
+        d_skipped = _del("job-skipped")
+        with mock.patch.object(multikueue_replay, "delete_workflow_and_children") as m_del_wf:
+            session._execute_delete("worker-01", d_skipped, 1.5)
+            self.assertEqual(session.deferred_offline_deletes["worker-01"], [])
+            self.assertEqual(session.progress["worker-01"].cancelled, set())
+            with session._state_lock:
+                session.offline_workers.discard("worker-01")
+            session._execute_delete("worker-01", _del("job-skipped"), 2.0)
+            m_del_wf.assert_called_once()  # First delete consumed the skipped entry; a fresh unskipped call would delete.
+        self.assertNotIn(("team", "Job", "job-skipped", 0), session.skipped_offline_keys["worker-01"])
+
 
 if __name__ == "__main__":
     unittest.main()

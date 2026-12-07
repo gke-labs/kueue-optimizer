@@ -784,6 +784,7 @@ class _MultiKueueReplaySession:
         self._outage_errors: list[BaseException] = []
         self._loop_exited = False
         self.deferred_offline_deletes: dict[str, list[ScheduledWorkflowDeletion]] = {key: [] for key in self.bundles}
+        self.skipped_offline_keys: dict[str, set[tuple[str, str, str, int]]] = {key: set() for key in self.bundles}
 
     def _get_poll_pool(self) -> ThreadPoolExecutor:
         if self._poll_pool is None:
@@ -1066,7 +1067,7 @@ class _MultiKueueReplaySession:
             pending_deletes = self.deferred_offline_deletes.pop(key, [])
             for idx_d, d_ev in enumerate(pending_deletes):
                 if key in self._offline_snapshot():
-                    self.deferred_offline_deletes[key] = pending_deletes[idx_d:]
+                    self.deferred_offline_deletes.setdefault(key, []).extend(pending_deletes[idx_d:])
                     break
                 self._execute_delete(key, d_ev, wall_elapsed)
 
@@ -1287,6 +1288,15 @@ class _MultiKueueReplaySession:
     def _execute_delete(self, key: str, del_ev: ScheduledWorkflowDeletion, wall_elapsed: float) -> None:
         if not del_ev.initial_workload_name:
             inc_key = (del_ev.namespace, del_ev.object_kind, del_ev.name, del_ev.incarnation_index)
+            skipped_set = self.skipped_offline_keys.get(key)
+            if skipped_set and inc_key in skipped_set:
+                skipped_set.discard(inc_key)
+                print(
+                    f"  - [t={wall_elapsed:.2f}s wall / {key}] Skipped delete for never-created offline {del_ev.object_kind} "
+                    f"'{del_ev.namespace}/{del_ev.name}' (incarnation={del_ev.incarnation_index})",
+                    flush=True,
+                )
+                return
             unsubmitted_match = any(
                 item.namespace == del_ev.namespace
                 and item.object_kind == del_ev.object_kind
@@ -1397,6 +1407,9 @@ class _MultiKueueReplaySession:
     def _create_batch(self, key: str, batch: list[ScheduledWorkflowItem], wall_elapsed: float) -> None:
         if key in self._offline_snapshot():
             self.skipped_count += len(batch)
+            skipped_set = self.skipped_offline_keys.setdefault(key, set())
+            for x in batch:
+                skipped_set.add((x.namespace, x.object_kind, x.name, x.incarnation_index))
             print(
                 f"  ! [t={wall_elapsed:.2f}s wall / {key}] Skipped creating {len(batch)} workflow(s) "
                 "(worker cluster is down)",
