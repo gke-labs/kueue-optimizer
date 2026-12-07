@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import dataclasses
 import io
 import json
@@ -1038,6 +1038,91 @@ class MultiKueueTopologyAndLifecycleTests(_ScrubbedEnvTestCase):
         self.assertIn("/api/v1/namespaces/kueue-system/secrets/multikueue-stale-kubeconfig", deleted_paths)
         self.assertNotIn("/api/v1/namespaces/kueue-system/secrets/unrelated-secret", deleted_paths)
         self.assertFalse(any("kube-system" in p for p in deleted_paths))
+
+    def test_cleanup_chambers_closes_all_managers_on_keyboard_interrupt(self) -> None:
+        topo = build_multikueue_topology(worker_count=2)
+        fed = create_multikueue_federation(topo)
+        fed.manager._created_namespace_in_this_run = True
+        fed.workers["worker-01"]._created_namespace_in_this_run = False
+        fed.workers["worker-02"]._created_namespace_in_this_run = True
+
+        closed: list[str] = []
+        for m in fed.all_managers:
+            m.close = MagicMock(side_effect=lambda ns=m.chamber_namespace: closed.append(ns))
+
+        with (
+            patch.object(fed.manager, "cleanup_chamber", side_effect=KeyboardInterrupt("sigint")),
+            patch.object(fed.workers["worker-02"], "cleanup_chamber"),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                fed.cleanup_chambers(only_created=True)
+
+        self.assertEqual(set(closed), {m.chamber_namespace for m in fed.all_managers})
+
+    def test_managed_multikueue_chambers_tears_down_chambers_before_docker_rmi(self) -> None:
+        topo = build_multikueue_topology(worker_count=1)
+        events: list[str] = []
+
+        def _fake_subprocess(cmd, **_kw):
+            if cmd[:2] == ["docker", "build"]:
+                events.append("docker_build")
+                return MagicMock(returncode=0, stdout="", stderr="")
+            if cmd[:2] == ["docker", "rmi"]:
+                events.append("docker_rmi")
+                raise KeyboardInterrupt("interrupted during docker rmi")
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fed = create_multikueue_federation(topo, kueue_build_dir=Path(tmpdir))
+            self.addCleanup(fed.close)
+            with (
+                patch("chamber.multikueue.ChamberManager._ensure_namespace_safe_for_apply"),
+                patch("chamber.multikueue._assign_free_registry_ports"),
+                patch("chamber.multikueue.subprocess.run", side_effect=_fake_subprocess),
+                patch("chamber.multikueue.ChamberManager.deploy_chamber"),
+                patch.object(
+                    fed,
+                    "cleanup_chambers",
+                    side_effect=lambda **_kw: events.append("cleanup_chambers") or [],
+                ),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    with managed_multikueue_chambers(
+                        fed,
+                        skip_deploy=False,
+                        should_cleanup=True,
+                    ):
+                        pass
+
+        self.assertEqual(events, ["docker_build", "cleanup_chambers", "docker_rmi"])
+
+    def test_demo_cleanup_closes_federation_and_uses_termination_handlers(self) -> None:
+        closed = False
+        handler_entered = False
+
+        @contextmanager
+        def _fake_handlers():
+            nonlocal handler_entered
+            handler_entered = True
+            yield {}
+
+        class _FakeFed:
+            def cleanup_chambers(self, **_kw) -> list[str]:
+                return ["boom"]
+
+            def close(self) -> None:
+                nonlocal closed
+                closed = True
+
+        with (
+            patch("multikueue_demo.termination_signal_handlers", side_effect=_fake_handlers, create=True),
+            patch("multikueue_demo.create_multikueue_federation", return_value=_FakeFed()),
+        ):
+            with self.assertRaises(RuntimeError):
+                multikueue_demo.main(["--cleanup", "--workers", "1"])
+
+        self.assertTrue(handler_entered)
+        self.assertTrue(closed)
 
 
 class MultiKueueDemoTests(_ScrubbedEnvTestCase):

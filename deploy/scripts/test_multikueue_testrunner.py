@@ -1713,6 +1713,38 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
         self.assertIn("utmk-worker-02: forbidden deleting namespace", err_msg)
         self.assertEqual(sorted(attempted), ["utmk-mgr", "utmk-worker-01", "utmk-worker-02"])
 
+    def test_cleanup_installs_termination_handlers_and_closes_every_chamber(self) -> None:
+        root = self._mk_dir()
+        closed: list[str] = []
+        handler_entered = False
+
+        @contextlib.contextmanager
+        def _fake_handlers():
+            nonlocal handler_entered
+            handler_entered = True
+            yield {}
+
+        class _CloseableChamber:
+            def __init__(self, chamber_namespace: str, **_kwargs: Any) -> None:
+                self.chamber_namespace = chamber_namespace
+
+            def cleanup_chamber(self) -> None:
+                if self.chamber_namespace.endswith("worker-01"):
+                    raise RuntimeError("cleanup boom")
+
+            def close(self) -> None:
+                closed.append(self.chamber_namespace)
+
+        with (
+            mock.patch.object(multikueue_replay, "ChamberManager", _CloseableChamber),
+            mock.patch.object(multikueue_replay, "termination_signal_handlers", side_effect=_fake_handlers, create=True),
+        ):
+            with self.assertRaises(RuntimeError):
+                testrunner.main(["--cleanup", "--namespace-prefix", "utmk", "--base-port", "16550", str(root)])
+
+        self.assertTrue(handler_entered)
+        self.assertEqual(sorted(closed), ["utmk-mgr", "utmk-worker-01", "utmk-worker-02"])
+
     def test_plan_multikueue_chambers_addresses_and_reserved_worker_names(self) -> None:
         root = self._mk_dir()
         addrs = plan_multikueue_chambers(root, namespace_prefix="utmk", base_port=16550)

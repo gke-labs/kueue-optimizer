@@ -40,9 +40,10 @@ from chamber.constants import (
     DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX,
     validate_dns_label,
 )
-from chamber.lifecycle import ChamberManager
+from chamber.lifecycle import ChamberManager, termination_signal_handlers
 from chamber.multikueue import (
     MultiKueueFederation,
+    cleanup_chamber_targets,
     create_multikueue_federation,
     managed_multikueue_chambers,
     query_multikueue_status,
@@ -80,7 +81,6 @@ from runner.multikueue_bootstrap import (
 )
 from runner.multikueue_loader import (
     MANAGEMENT_CLUSTER_KEY,
-    ChamberAddress,
     MultiKueueScenarioBundle,
     ensure_multikueue_cluster_kubeconfig,
     load_multikueue_scenario_bundle,
@@ -1912,21 +1912,28 @@ def cleanup_multikueue_chambers(
         )
         return 0
 
-    def _cleanup(addr: ChamberAddress) -> str:
-        """Tear down one chamber; returns an error description instead of raising so every chamber is tried."""
+    with termination_signal_handlers():
+        managers: list[Any] = []
         try:
-            ChamberManager(
-                chamber_namespace=addr.chamber_namespace,
-                apiserver_port=addr.apiserver_port,
-                prometheus_port=addr.prometheus_port,
-                registry_port=addr.registry_port,
-            ).cleanup_chamber()
-        except Exception as exc:
-            return f"{addr.chamber_namespace}: {exc}"
-        return ""
-
-    with ThreadPoolExecutor(max_workers=len(addresses)) as pool:
-        errors = [err for err in pool.map(_cleanup, addresses) if err]
+            for addr in addresses:
+                managers.append(
+                    ChamberManager(
+                        chamber_namespace=addr.chamber_namespace,
+                        apiserver_port=addr.apiserver_port,
+                        prometheus_port=addr.prometheus_port,
+                        registry_port=addr.registry_port,
+                    )
+                )
+            errors = cleanup_chamber_targets(managers)
+        except BaseException:
+            for mgr in managers:
+                close_fn = getattr(mgr, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+            raise
     if errors:
         raise RuntimeError("Failed cleaning up MultiKueue chambers:\n  - " + "\n  - ".join(errors))
     return 0

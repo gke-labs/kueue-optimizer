@@ -228,6 +228,47 @@ class MultiKueueTopology:
         return min((w.total_pods for w in self.workers), default=0)
 
 
+def cleanup_chamber_targets(
+    targets: Iterable[Any],
+    *,
+    max_workers: int | None = None,
+) -> list[str]:
+    """Tear down `targets` concurrently, closing every handle even on failure or interrupt."""
+    target_list = list(targets)
+    if not target_list:
+        return []
+    errors: list[str] = []
+    print_lock = threading.Lock()
+    default_limit = min(len(target_list), _MAX_FEDERATION_POOL_WORKERS)
+    pool_size = max(1, min(len(target_list), max_workers or default_limit))
+
+    def _cleanup_one(mgr: Any) -> None:
+        if isinstance(mgr, ChamberManager):
+            mgr.cleanup_chamber(print_lock=print_lock)
+        else:
+            with print_lock:
+                mgr.cleanup_chamber()
+
+    try:
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
+            futs = {pool.submit(_cleanup_one, mgr): mgr for mgr in target_list}
+            for fut in as_completed(futs):
+                mgr = futs[fut]
+                try:
+                    fut.result()
+                except Exception as exc:
+                    errors.append(f"{mgr.chamber_namespace}: {exc}")
+    finally:
+        for mgr in target_list:
+            close_fn = getattr(mgr, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    return errors
+
+
 @dataclass
 class MultiKueueFederation:
     """Runtime handles for 1 MultiKueue management chamber and N worker chambers."""
@@ -263,33 +304,10 @@ class MultiKueueFederation:
             for mgr in self.all_managers
             if not only_created or mgr.created_namespace_in_this_run
         ]
-        if not targets:
+        try:
+            return cleanup_chamber_targets(targets, max_workers=max_workers)
+        finally:
             self.close()
-            return []
-
-        errors: list[str] = []
-        print_lock = threading.Lock()
-        default_limit = min(len(targets), _MAX_FEDERATION_POOL_WORKERS)
-        pool_size = max(1, min(len(targets), max_workers or default_limit))
-
-        def _cleanup_one(mgr: ChamberManager) -> None:
-            if isinstance(mgr, ChamberManager):
-                mgr.cleanup_chamber(print_lock=print_lock)
-            else:
-                with print_lock:
-                    mgr.cleanup_chamber()
-
-        with ThreadPoolExecutor(max_workers=pool_size) as pool:
-            futs = {pool.submit(_cleanup_one, mgr): mgr for mgr in targets}
-            for fut in as_completed(futs):
-                mgr = futs[fut]
-                try:
-                    fut.result()
-                except Exception as exc:
-                    errors.append(f"{mgr.chamber_namespace}: {exc}")
-
-        self.close()
-        return errors
 
 
 def build_multikueue_topology(
@@ -885,36 +903,38 @@ def managed_multikueue_chambers(
         yield federation
         run_succeeded = True
     finally:
-        for tag in built_local_tags:
-            try:
-                subprocess.run(
-                    ["docker", "rmi", tag],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=30.0,
-                )
-            except Exception:
-                pass
-        if should_cleanup and run_succeeded:
-            print("", flush=True)
-            errs = federation.cleanup_chambers(only_created=False, max_workers=max_workers)
-            if errs:
-                raise RuntimeError(
-                    "MultiKueue chamber cleanup failed:\n  - " + "\n  - ".join(errs)
-                )
-        elif should_cleanup:
-            print("", flush=True)
-            errs = federation.cleanup_chambers(only_created=True, max_workers=max_workers)
-            if errs:
-                print(
-                    "WARNING: Partial MultiKueue chamber cleanup after error failed:\n  - "
-                    + "\n  - ".join(errs),
-                    file=sys.stderr,
-                    flush=True,
-                )
-        else:
-            federation.close()
+        try:
+            if should_cleanup and run_succeeded:
+                print("", flush=True)
+                errs = federation.cleanup_chambers(only_created=False, max_workers=max_workers)
+                if errs:
+                    raise RuntimeError(
+                        "MultiKueue chamber cleanup failed:\n  - " + "\n  - ".join(errs)
+                    )
+            elif should_cleanup:
+                print("", flush=True)
+                errs = federation.cleanup_chambers(only_created=True, max_workers=max_workers)
+                if errs:
+                    print(
+                        "WARNING: Partial MultiKueue chamber cleanup after error failed:\n  - "
+                        + "\n  - ".join(errs),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            else:
+                federation.close()
+        finally:
+            for tag in built_local_tags:
+                try:
+                    subprocess.run(
+                        ["docker", "rmi", tag],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=30.0,
+                    )
+                except Exception:
+                    pass
 
 
 def extract_worker_external_kubeconfig(

@@ -58,6 +58,7 @@ from chamber.constants import (
     DEFAULT_SCRAPE_INTERVAL,
     VALID_RESOURCE_PROFILES,
 )
+from chamber.lifecycle import termination_signal_handlers
 from chamber.multikueue import (
     MultiKueueFederation,
     MultiKueueTopology,
@@ -866,10 +867,14 @@ def main(argv: list[str] | None = None) -> int:
             ns_list = [topology.manager_namespace, *(w.chamber_namespace for w in topology.workers)]
             print(f"[dry-run] Would tear down MultiKueue chambers: {', '.join(ns_list)}")
             return 0
-        federation = create_multikueue_federation(topology)
-        errs = federation.cleanup_chambers(only_created=False)
-        if errs:
-            raise RuntimeError("MultiKueue chamber cleanup failed:\n  - " + "\n  - ".join(errs))
+        with termination_signal_handlers():
+            federation = create_multikueue_federation(topology)
+            try:
+                errs = federation.cleanup_chambers(only_created=False)
+            finally:
+                federation.close()
+            if errs:
+                raise RuntimeError("MultiKueue chamber cleanup failed:\n  - " + "\n  - ".join(errs))
         return 0
 
     if args.cleanup_workloads:
@@ -881,11 +886,12 @@ def main(argv: list[str] | None = None) -> int:
                 f"{', '.join(ns_list)}"
             )
             return 0
-        federation = create_multikueue_federation(topology)
-        try:
-            _cleanup_multikueue_workloads(federation)
-        finally:
-            federation.close()
+        with termination_signal_handlers():
+            federation = create_multikueue_federation(topology)
+            try:
+                _cleanup_multikueue_workloads(federation)
+            finally:
+                federation.close()
         return 0
 
     if args.setup_only and args.cleanup_after:
