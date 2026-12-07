@@ -3691,6 +3691,44 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
         self.assertNotIn("worker-01", outage_epochs)
         self.assertNotIn("worker-01", intervals)
 
+    def test_hot_swap_reused_chambers_builds_via_shared_helper_and_cleans_local_tag(self) -> None:
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="uthotswap", base_port=16600)
+        mgr_c = ChamberManager(chamber_namespace="uthotswap-mgr", apiserver_port=16600)
+        w1_c = ChamberManager(chamber_namespace="uthotswap-worker-01", apiserver_port=16601)
+        w2_c = ChamberManager(chamber_namespace="uthotswap-worker-02", apiserver_port=16602)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+
+        cmds: list[list[str]] = []
+
+        def _fake_run(cmd, **_kw):
+            cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as src_dir:
+            (Path(src_dir) / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            with (
+                mock.patch("chamber.multikueue.ensure_docker_available", create=True) as m_docker_ok,
+                mock.patch("chamber.multikueue.subprocess.run", side_effect=_fake_run),
+                mock.patch.object(multikueue_replay, "ensure_worker_apiserver_running_if_scaled_down"),
+                mock.patch.object(mgr_c, "update_kueue_image"),
+                mock.patch.object(w1_c, "update_kueue_image", side_effect=RuntimeError("push failed")),
+                mock.patch.object(w2_c, "update_kueue_image"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "push failed"):
+                    _hot_swap_reused_chambers_kueue_image(
+                        SimpleNamespace(kueue_build_dir=src_dir, kueue_image=""),
+                        fed,
+                    )
+
+        expected_tag = "kueue-optimizer-multikueue-local:uthotswap-mgr"
+        m_docker_ok.assert_called_once()
+        self.assertTrue(any(c[:4] == ["docker", "build", "-t", expected_tag] for c in cmds))
+        self.assertTrue(any(c == ["docker", "rmi", expected_tag] for c in cmds))
+
 
 if __name__ == "__main__":
     unittest.main()

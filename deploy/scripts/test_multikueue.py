@@ -689,6 +689,7 @@ class MultiKueueTopologyAndLifecycleTests(_ScrubbedEnvTestCase):
             self.addCleanup(fed.close)
 
             with (
+                patch("chamber.multikueue.ensure_docker_available"),
                 patch("chamber.multikueue.subprocess.run") as m_run,
                 redirect_stdout(io.StringIO()),
             ):
@@ -1076,6 +1077,7 @@ class MultiKueueTopologyAndLifecycleTests(_ScrubbedEnvTestCase):
             fed = create_multikueue_federation(topo, kueue_build_dir=Path(tmpdir))
             self.addCleanup(fed.close)
             with (
+                patch("chamber.multikueue.ensure_docker_available"),
                 patch("chamber.multikueue.ChamberManager._ensure_namespace_safe_for_apply"),
                 patch("chamber.multikueue._assign_free_registry_ports"),
                 patch("chamber.multikueue.subprocess.run", side_effect=_fake_subprocess),

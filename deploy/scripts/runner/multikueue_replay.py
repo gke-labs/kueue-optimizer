@@ -41,12 +41,14 @@ from chamber.constants import (
 from chamber.lifecycle import ChamberManager, termination_signal_handlers
 from chamber.multikueue import (
     MultiKueueFederation,
+    build_shared_kueue_local_image,
     capture_federation_end_snapshots,
     cleanup_chamber_targets,
     collect_and_report_multikueue_metrics,
     create_multikueue_federation,
     managed_multikueue_chambers,
     query_multikueue_status,
+    remove_local_docker_tags,
     validate_tcp_port,
 )
 from chamber.parsers import normalize_queueing_strategy, parse_duration_seconds
@@ -2033,44 +2035,42 @@ def _hot_swap_reused_chambers_kueue_image(
     managers = list(federation.all_managers)
     kueue_build_dir = str(getattr(args, "kueue_build_dir", "") or "").strip()
     kueue_image = str(getattr(args, "kueue_image", "") or "").strip()
+    built_local_tags: list[str] = []
     if kueue_build_dir:
-        src_dir = Path(kueue_build_dir).resolve()
-        if not src_dir.is_dir():
-            raise RuntimeError(f"Kueue build directory does not exist: {src_dir}")
         local_tag = f"kueue-optimizer-multikueue-local:{federation.topology.manager_namespace}"
-        cmd = ["docker", "build", "-t", local_tag]
-        if (src_dir / "Dockerfile").is_file():
-            cmd.extend(["-f", str(src_dir / "Dockerfile")])
-        cmd.append(str(src_dir))
-        print(
-            f"==> Building shared Kueue image '{local_tag}' from '{src_dir}' for {len(managers)} reused chamber(s)...",
-            flush=True,
+        build_shared_kueue_local_image(
+            kueue_build_dir,
+            local_tag,
+            context_desc=f"for {len(managers)} reused chamber(s)",
         )
-        subprocess.run(cmd, check=True, timeout=900.0)
         image_to_push = local_tag
         target_tag: str | None = "adhoc"
+        built_local_tags.append(local_tag)
     elif kueue_image:
         image_to_push = kueue_image
         target_tag = None
     else:
         return
 
-    # Ensure any worker apiserver left scaled to 0 by a prior `--no-cleanup` outage run is restored
-    # BEFORE restarting Kueue, otherwise `kueue-controller-manager` rollout times out after 180s.
-    worker_mgrs = list(federation.workers.values())
-    if worker_mgrs:
-        with ThreadPoolExecutor(max_workers=len(worker_mgrs)) as pool:
-            futs_up = [pool.submit(ensure_worker_apiserver_running_if_scaled_down, wm) for wm in worker_mgrs]
-            for fut in futs_up:
-                fut.result()
+    try:
+        # Ensure any worker apiserver left scaled to 0 by a prior `--no-cleanup` outage run is restored
+        # BEFORE restarting Kueue, otherwise `kueue-controller-manager` rollout times out after 180s.
+        worker_mgrs = list(federation.workers.values())
+        if worker_mgrs:
+            with ThreadPoolExecutor(max_workers=len(worker_mgrs)) as pool:
+                futs_up = [pool.submit(ensure_worker_apiserver_running_if_scaled_down, wm) for wm in worker_mgrs]
+                for fut in futs_up:
+                    fut.result()
 
-    with ThreadPoolExecutor(max_workers=max(1, len(managers))) as pool:
-        futs = [
-            pool.submit(c_mgr.update_kueue_image, image_to_push, tag=target_tag, push_if_local=True)
-            for c_mgr in managers
-        ]
-        for fut in futs:
-            fut.result()
+        with ThreadPoolExecutor(max_workers=max(1, len(managers))) as pool:
+            futs = [
+                pool.submit(c_mgr.update_kueue_image, image_to_push, tag=target_tag, push_if_local=True)
+                for c_mgr in managers
+            ]
+            for fut in futs:
+                fut.result()
+    finally:
+        remove_local_docker_tags(built_local_tags)
 
 
 def _capture_end_snapshots(

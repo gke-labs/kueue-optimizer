@@ -70,6 +70,7 @@ from chamber.manifests import (
 from chamber.parsers import (
     compute_prometheus_port,
     compute_registry_port,
+    ensure_docker_available,
     normalize_queueing_strategy,
     resolve_kubeconfig_path,
 )
@@ -760,6 +761,42 @@ def _assign_free_registry_ports(federation: MultiKueueFederation) -> None:
         mgr._registry_port_resolved = True
 
 
+def build_shared_kueue_local_image(
+    src_dir: Path | str,
+    local_tag: str,
+    *,
+    context_desc: str = "",
+) -> str:
+    """Build a shared local Kueue image once after verifying Docker CLI/daemon availability."""
+    resolved_src = Path(src_dir).resolve()
+    if not resolved_src.is_dir():
+        raise RuntimeError(f"Kueue build directory does not exist: {resolved_src}")
+    ensure_docker_available(f"build Kueue image from {resolved_src}")
+    cmd = ["docker", "build", "-t", local_tag]
+    if (resolved_src / "Dockerfile").is_file():
+        cmd.extend(["-f", str(resolved_src / "Dockerfile")])
+    cmd.append(str(resolved_src))
+    desc = f" {context_desc}" if context_desc else ""
+    print(f"==> Building shared Kueue image '{local_tag}' from '{resolved_src}'{desc}...", flush=True)
+    subprocess.run(cmd, check=True, timeout=900.0)
+    return local_tag
+
+
+def remove_local_docker_tags(tags: Iterable[str]) -> None:
+    """Best-effort removal of temporary local Docker image tags (never masks primary errors)."""
+    for tag in tags:
+        try:
+            subprocess.run(
+                ["docker", "rmi", tag],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30.0,
+            )
+        except Exception:
+            pass
+
+
 def _ensure_shared_kueue_build_tag(federation: MultiKueueFederation) -> list[str]:
     """When multiple chambers use --kueue-build-dir without an existing image tag, build once up front."""
     build_mgrs = [
@@ -778,19 +815,9 @@ def _ensure_shared_kueue_build_tag(federation: MultiKueueFederation) -> list[str
     built_tags: list[str] = []
     shared_dirs = [(src_dir, mgrs) for src_dir, mgrs in by_dir.items() if len(mgrs) > 1]
     for dir_idx, (src_dir, mgrs) in enumerate(shared_dirs):
-        if not src_dir.is_dir():
-            raise RuntimeError(f"Kueue build directory does not exist: {src_dir}")
         suffix = f"-{dir_idx}" if len(shared_dirs) > 1 else ""
         local_tag = f"kueue-optimizer-multikueue-local:{federation.topology.manager_namespace}{suffix}"
-        cmd = ["docker", "build", "-t", local_tag]
-        if (src_dir / "Dockerfile").is_file():
-            cmd.extend(["-f", str(src_dir / "Dockerfile")])
-        cmd.append(str(src_dir))
-        print(
-            f"==> Pre-building shared Kueue image '{local_tag}' from '{src_dir}' for {len(mgrs)} chambers...",
-            flush=True,
-        )
-        subprocess.run(cmd, check=True, timeout=900.0)
+        build_shared_kueue_local_image(src_dir, local_tag, context_desc=f"for {len(mgrs)} chambers")
         built_tags.append(local_tag)
         for m in mgrs:
             m.kueue_image = local_tag
@@ -924,17 +951,7 @@ def managed_multikueue_chambers(
             else:
                 federation.close()
         finally:
-            for tag in built_local_tags:
-                try:
-                    subprocess.run(
-                        ["docker", "rmi", tag],
-                        check=False,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=30.0,
-                    )
-                except Exception:
-                    pass
+            remove_local_docker_tags(built_local_tags)
 
 
 def extract_worker_external_kubeconfig(
