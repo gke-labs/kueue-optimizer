@@ -1163,12 +1163,12 @@ class TestMultiKueueAndAggregationsRound2Fixes(unittest.TestCase):
         self.assertEqual(rec_by_ts.get(130.0), "8")
 
 
-class TestMetricsRound3Fixes(unittest.TestCase):
+class TestMetricsAggregationAndSaturationFixes(unittest.TestCase):
     T0 = 1700000000.0
     TPU = "google.com/tpu"
 
-    def test_F1_report_counter_merges_restarted_series_guards_step_and_float_grid(self) -> None:
-        """F1: report_counter merges series sharing formatted labels, guards step<=0, and tolerates float grid rounding."""
+    def test_report_counter_merges_restarted_series_guards_step_and_float_grid(self) -> None:
+        """report_counter merges series sharing formatted labels, guards step<=0, and tolerates float grid rounding."""
         # Controller Pod restarted at t=1020: pod-0 had baseline 10 -> 15; pod-1 started at 0 -> 4.
         series = [
             {
@@ -1215,8 +1215,8 @@ class TestMetricsRound3Fixes(unittest.TestCase):
         self.assertEqual(len(rows_float), 1)
         self.assertEqual(rows_float[0][3], "4.85")
 
-    def test_F2_single_cluster_report_merges_trailing_instant_counters(self) -> None:
-        """F2: kueue_metrics_report merges query_end instant counter samples when effective_step > 1 clips range tail."""
+    def test_single_cluster_report_merges_trailing_instant_counters(self) -> None:
+        """kueue_metrics_report merges query_end instant counter samples when effective_step > 1 clips range tail."""
         import io
         from contextlib import redirect_stdout
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1325,8 +1325,8 @@ class TestMetricsRound3Fixes(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_F3_all_pods_succeeded_requires_all_podsets_recovered(self) -> None:
-        """F3: Unfinished Workload with only 1/3 pods Succeeded must not score completed for all 3 pods."""
+    def test_all_pods_succeeded_requires_all_podsets_recovered(self) -> None:
+        """Unfinished Workload with only 1/3 pods Succeeded must not score completed for all 3 pods."""
         wl = _wl(
             "wl-partial-created",
             [_podset("main", 3, {self.TPU: "4"}, dur=50)],
@@ -1353,8 +1353,8 @@ class TestMetricsRound3Fixes(unittest.TestCase):
         self.assertAlmostEqual(res_multi.eff_res_sec[self.TPU], 200.0, places=6)
         self.assertAlmostEqual(res_multi.full_res_sec[self.TPU], 200.0, places=6)
 
-    def test_F4_histogram_missing_count_falls_back_to_inf_bucket_in_all_row(self) -> None:
-        """F4: Section 5.2 ALL row falls back to +Inf bucket delta when a series lacks _count."""
+    def test_histogram_missing_count_falls_back_to_inf_bucket_in_all_row(self) -> None:
+        """Section 5.2 ALL row falls back to +Inf bucket delta when a series lacks _count."""
         end_by_name = {
             "kueue_admission_wait_time_seconds_bucket": [
                 {"metric": {"priority_class": "high", "le": "10"}, "value": [100, "5"]},
@@ -1378,8 +1378,8 @@ class TestMetricsRound3Fixes(unittest.TestCase):
         self.assertEqual(by_prio["ALL (Across All Priorities)"][5], "8")
         self.assertEqual(by_prio["ALL (Across All Priorities)"][4], "10.00s")
 
-    def test_F5_lower_bound_tolerance_neg_inf_gauge_and_cli_validation(self) -> None:
-        """F5: start-1e-9 lower-bound tolerance, -Inf gauge sign, and kueue_metrics_report window/step guards."""
+    def test_lower_bound_tolerance_neg_inf_gauge_and_cli_validation(self) -> None:
+        """start-1e-9 lower-bound tolerance, -Inf gauge sign, and kueue_metrics_report window/step guards."""
         import kueue_metrics_report as kmr
 
         # 1. Sample 1e-11 below fractional start_epoch is retained (symmetric to end + 1e-9).
@@ -1427,8 +1427,8 @@ class TestMetricsRound3Fixes(unittest.TestCase):
             ):
                 kmr.main()
 
-    def test_F6_prometheus_client_closes_port_forward_on_startup_exception(self) -> None:
-        """F6: PrometheusClient._ensure_connection terminates/closes _pf_proc if startup raises."""
+    def test_prometheus_client_closes_port_forward_on_startup_exception(self) -> None:
+        """PrometheusClient._ensure_connection terminates/closes _pf_proc if startup raises."""
         fake_proc = mock.MagicMock()
         fake_proc.poll.return_value = None
         with (
