@@ -1804,7 +1804,7 @@ def collect_and_report_multikueue_metrics(
     with ThreadPoolExecutor(max_workers=pool_size) as pool:
         prepared = list(pool.map(_prepare, prep_entries))
 
-    query_end_epoch = max([float(end_epoch) + 1.0, float(int(end_epoch) + 1), *(row[5] for row in prepared)])
+    query_end_epoch = max([float(end_epoch) + 1.0, *(row[5] + 1.0 for row in prepared)])
 
     wt_field_names = {f.name for f in dc_fields(worker_target_cls)}
     supports_inline_snapshot = "snapshot" in wt_field_names

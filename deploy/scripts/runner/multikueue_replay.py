@@ -1064,12 +1064,7 @@ class _MultiKueueReplaySession:
             self._probe_vanished_unseen_workflows(key, prog, now, is_worker=is_worker)
             if is_worker:
                 self._resubmit_evicted_local_t0(key, present, finished, evicted, wall_elapsed)
-            pending_deletes = self.deferred_offline_deletes.pop(key, [])
-            for idx_d, d_ev in enumerate(pending_deletes):
-                if key in self._offline_snapshot():
-                    self.deferred_offline_deletes.setdefault(key, []).extend(pending_deletes[idx_d:])
-                    break
-                self._execute_delete(key, d_ev, wall_elapsed)
+            self._drain_deferred_offline_deletes(wall_elapsed, only_key=key)
 
         # Strip t0-completion-hold from any replacement or next-wave Pod spawned after t0 by a
         # finite paired t0 Job/JobSet template (e.g., mk28/mk30 TAS hot-swap replacement pods).
@@ -1105,7 +1100,44 @@ class _MultiKueueReplaySession:
             else:
                 _unhold_one(active_template_workers[0])
 
+    def _has_online_deferred_deletes(self) -> bool:
+        offline_now = self._offline_snapshot()
+        return any(
+            bool(deletes) and key not in offline_now
+            for key, deletes in self.deferred_offline_deletes.items()
+        )
+
+    def _drain_deferred_offline_deletes(
+        self,
+        wall_elapsed: float,
+        *,
+        only_key: str | None = None,
+        pending_create_names: set[str] | None = None,
+    ) -> bool:
+        keys = [only_key] if only_key is not None else sorted(self.deferred_offline_deletes)
+        drained_any = False
+        for key in keys:
+            if key in self._offline_snapshot():
+                continue
+            pending_deletes = self.deferred_offline_deletes.get(key)
+            if not pending_deletes:
+                continue
+            self.deferred_offline_deletes[key] = []
+            for idx_d, d_ev in enumerate(pending_deletes):
+                if key in self._offline_snapshot():
+                    self.deferred_offline_deletes.setdefault(key, []).extend(pending_deletes[idx_d:])
+                    break
+                if pending_create_names is None:
+                    self._execute_delete(key, d_ev, wall_elapsed)
+                else:
+                    self._execute_delete(key, d_ev, wall_elapsed, pending_create_names=pending_create_names)
+                if key not in self._offline_snapshot():
+                    drained_any = True
+        return drained_any
+
     def _all_workloads_finished(self) -> bool:
+        if self._has_online_deferred_deletes():
+            return False
         down_set = self._down_snapshot()
         return all(prog.all_done() for key, prog in self.progress.items() if key not in down_set)
 
@@ -1285,7 +1317,14 @@ class _MultiKueueReplaySession:
                     self._record_node_capacity_snapshot(key, time.time())
         return None
 
-    def _execute_delete(self, key: str, del_ev: ScheduledWorkflowDeletion, wall_elapsed: float) -> None:
+    def _execute_delete(
+        self,
+        key: str,
+        del_ev: ScheduledWorkflowDeletion,
+        wall_elapsed: float,
+        *,
+        pending_create_names: set[str] | None = None,
+    ) -> None:
         if not del_ev.initial_workload_name:
             inc_key = (del_ev.namespace, del_ev.object_kind, del_ev.name, del_ev.incarnation_index)
             skipped_set = self.skipped_offline_keys.get(key)
@@ -1340,7 +1379,7 @@ class _MultiKueueReplaySession:
                     item.namespace == del_ev.namespace
                     and str((item.manifest.get("metadata") or {}).get("name") or item.name) == parent_name
                     for _off, _seq, item in self.create_heaps[key]
-                )
+                ) or bool(pending_create_names and parent_name in pending_create_names)
                 parent_del_ev = dc_replace(
                     del_ev,
                     object_kind=parent_kind,
@@ -1386,7 +1425,7 @@ class _MultiKueueReplaySession:
             item.namespace == del_ev.namespace
             and str((item.manifest.get("metadata") or {}).get("name") or item.name) == del_ev.applied_name
             for _off, _seq, item in self.create_heaps[key]
-        )
+        ) or bool(pending_create_names and del_ev.applied_name in pending_create_names)
         delete_workflow_and_children(
             self.chambers[key],
             del_ev,
@@ -1405,7 +1444,7 @@ class _MultiKueueReplaySession:
         )
 
     def _create_batch(self, key: str, batch: list[ScheduledWorkflowItem], wall_elapsed: float) -> None:
-        if key in self._offline_snapshot():
+        def _record_skipped() -> None:
             self.skipped_count += len(batch)
             skipped_set = self.skipped_offline_keys.setdefault(key, set())
             for x in batch:
@@ -1415,7 +1454,16 @@ class _MultiKueueReplaySession:
                 "(worker cluster is down)",
                 flush=True,
             )
+
+        if key in self._offline_snapshot():
+            _record_skipped()
             return
+        if self.deferred_offline_deletes.get(key):
+            pending_names = {str((x.manifest.get("metadata") or {}).get("name") or x.name) for x in batch}
+            self._drain_deferred_offline_deletes(wall_elapsed, only_key=key, pending_create_names=pending_names)
+            if key in self._offline_snapshot():
+                _record_skipped()
+                return
         plan = plan_creation_batch(batch, self.max_run_seconds, elapsed_wall_sec=wall_elapsed)
         created: list[ScheduledWorkflowItem] = []
         for idx in range(0, len(plan.create_now), _MAX_APPLY_BATCH_CHUNK):
@@ -1522,6 +1570,9 @@ class _MultiKueueReplaySession:
                     if ran_any_infra:
                         continue
 
+                if self._drain_deferred_offline_deletes(wall_elapsed):
+                    continue
+
                 # Execute due deletes that are not held behind a strictly-earlier due/overdue create.
                 if self.delete_heap and self.delete_heap[0][0] <= wall_elapsed + 1e-9:
                     overdue_creates = self._overdue_create_ts_by_key(wall_elapsed) if self._has_pending_creates() else {}
@@ -1579,10 +1630,12 @@ class _MultiKueueReplaySession:
                     continue
 
                 now_mono = time.monotonic()
-                all_submitted = not self._has_pending_creates() and not self.delete_heap
+                has_online_deferred_deletes = self._has_online_deferred_deletes()
+                all_submitted = not self._has_pending_creates() and not self.delete_heap and not has_online_deferred_deletes
                 has_active_work = (
                     all_submitted
                     or self.any_finite_init
+                    or has_online_deferred_deletes
                     or any(bool(prog.submitted) for prog in self.progress.values())
                 )
                 due_status = now_mono >= next_status_mono
@@ -1596,8 +1649,11 @@ class _MultiKueueReplaySession:
                     while next_poll_mono <= now_mono:
                         next_poll_mono += self.poll_interval_sec
 
-                    if all_submitted and not self._has_in_flight_outages() and (
-                        not self.wait_for_completion or (not self.infra_heap and self._all_workloads_finished())
+                    if (
+                        all_submitted
+                        and not self._has_in_flight_outages()
+                        and not self._has_online_deferred_deletes()
+                        and (not self.wait_for_completion or (not self.infra_heap and self._all_workloads_finished()))
                     ):
                         if not self.wait_for_completion:
                             if not due_status:
@@ -1628,6 +1684,9 @@ class _MultiKueueReplaySession:
                                 flush=True,
                             )
                             break
+
+                if self._has_online_deferred_deletes():
+                    continue
 
                 now_mono = time.monotonic()
                 wall_elapsed = now_mono - self.t0_mono
