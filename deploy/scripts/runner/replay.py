@@ -3424,7 +3424,12 @@ def run_scenario_replay(
                             and init_done
                             and (
                                 finite_initial_wl_keys
-                                or (not infra_heap and snap.pods_running == 0 and snap.workloads_admitted == 0)
+                                or (
+                                    not infra_heap
+                                    and snap.reachable
+                                    and snap.pods_running == 0
+                                    and snap.workloads_admitted == 0
+                                )
                             )
                         ):
                             if not status_printed:

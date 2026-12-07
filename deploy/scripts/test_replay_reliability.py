@@ -1823,6 +1823,41 @@ class ReplayResultSignalAndCleanupTests(unittest.TestCase):
         self.assertEqual(executed_infra, [1])
         self.assertEqual(wl_gets_after_sig, [])
 
+    def test_submitted_zero_early_exit_requires_reachable_cluster_snapshot(self) -> None:
+        base = _load_bundle()
+        bundle = dataclasses.replace(
+            base,
+            scheduled_workflows=[],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        calls = [0]
+
+        def _snap(*_a, **_kw):
+            calls[0] += 1
+            if calls[0] <= 2:
+                return ClusterStatusSnapshot(reachable=False, workloads_query_ok=False)
+            return ClusterStatusSnapshot(reachable=True, workloads_query_ok=True, pods_running=1, workloads_admitted=1)
+
+        with (
+            mock.patch.object(replay, "query_cluster_status", side_effect=_snap),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res = run_scenario_replay(
+                mgr=_FakeMgr(),
+                bundle=bundle,
+                speedup=1.0,
+                max_run_seconds=0.25,
+                status_interval_sec=0.05,
+                wait_for_completion=True,
+            )
+        self.assertEqual(res.stop_reason, "duration_reached")
+        self.assertGreaterEqual(calls[0], 3)
+
 
 class C29C22C23RegressionTests(unittest.TestCase):
     """Regression tests for C29 (hold/signal/batching), C22 (controller_config), and C23 (scrape_interval)."""
