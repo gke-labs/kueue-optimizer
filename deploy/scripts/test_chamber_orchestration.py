@@ -2079,5 +2079,47 @@ class DeployChamberFastCancelTests(unittest.TestCase):
                         mgr.close()
 
 
+class HttpsConnectionCleanupTests(unittest.TestCase):
+    """F3: ChamberManager.close() closes cached keep-alive HTTPSConnection sockets across threads."""
+
+    def test_close_closes_cached_https_connections_across_threads(self) -> None:
+        import http.client
+        import threading
+
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-conn-close", apiserver_port=16561)
+        orig_https_cls = http.client.HTTPSConnection
+        created_conns: list[mock.Mock] = []
+
+        def _fake_https_conn(*_args: object, **_kwargs: object) -> mock.Mock:
+            c = mock.Mock(spec=orig_https_cls)
+            c.sock = None
+            created_conns.append(c)
+            return c
+
+        try:
+            with (
+                mock.patch.object(mgr, "_get_ssl_ctx", return_value=mock.Mock()),
+                mock.patch("chamber.k8s_client.http.client.HTTPSConnection", side_effect=_fake_https_conn),
+            ):
+                c_main = mgr._get_https_conn()
+                worker_conns: list[object] = []
+
+                def _worker() -> None:
+                    worker_conns.append(mgr._get_https_conn())
+
+                t = threading.Thread(target=_worker)
+                t.start()
+                t.join(timeout=2.0)
+
+            self.assertEqual(len(created_conns), 2)
+            self.assertIs(c_main, created_conns[0])
+            self.assertEqual(len(worker_conns), 1)
+            mgr.close()
+            for conn in created_conns:
+                conn.close.assert_called_once()
+        finally:
+            mgr.close()
+
+
 if __name__ == "__main__":
     unittest.main()

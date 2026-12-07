@@ -307,6 +307,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         self._pki_source: str | None = None
         self._ssl_ctx: ssl.SSLContext | None = None
         self._tls_local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._https_conns: set[Any] = set()
         atexit.register(self.close)
 
     @property
@@ -491,6 +493,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             except Exception:
                 pass
             self._executor = None
+        self._close_https_conns()
         for proc in (self._apiserver_pf_proc, self._prom_pf_proc, self._registry_pf_proc):
             self._terminate_and_reap_proc(proc, wait_timeout=3.0)
         self._apiserver_pf_proc = None

@@ -360,6 +360,32 @@ class ChamberK8sClientMixin:
                 self._ssl_ctx = new_ctx
             return self._ssl_ctx
 
+    def _get_https_conns_state(self) -> tuple[threading.Lock, set[http.client.HTTPSConnection]]:
+        lock = getattr(self, "_conns_lock", None)
+        conns = getattr(self, "_https_conns", None)
+        if lock is None or conns is None:
+            with self._get_init_lock():
+                if getattr(self, "_conns_lock", None) is None:
+                    self._conns_lock = threading.Lock()
+                if getattr(self, "_https_conns", None) is None:
+                    self._https_conns = set()
+                lock = self._conns_lock
+                conns = self._https_conns
+        return lock, conns
+
+    def _close_https_conns(self) -> None:
+        """Close and clear all tracked keep-alive HTTPSConnection sockets."""
+        conns_lock, conns_set = self._get_https_conns_state()
+        with conns_lock:
+            to_close = list(conns_set)
+            conns_set.clear()
+        for conn in to_close:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._tls_local = threading.local()
+
     def _get_https_conn(self, timeout: float = 30.0) -> http.client.HTTPSConnection:
         conn: http.client.HTTPSConnection | None = getattr(self._tls_local, "conn", None)
         if conn is None:
@@ -369,6 +395,9 @@ class ChamberK8sClientMixin:
                 context=self._get_ssl_ctx(),
                 timeout=timeout,
             )
+            conns_lock, conns_set = self._get_https_conns_state()
+            with conns_lock:
+                conns_set.add(conn)
             self._tls_local.conn = conn
         else:
             conn.timeout = timeout
@@ -593,6 +622,10 @@ class ChamberK8sClientMixin:
                         conn.close()
                     except Exception:
                         pass
+                    if not dedicated_conn:
+                        conns_lock, conns_set = self._get_https_conns_state()
+                        with conns_lock:
+                            conns_set.discard(conn)
                 if not dedicated_conn:
                     self._tls_local.conn = None
                 if attempt == attempts - 1:
