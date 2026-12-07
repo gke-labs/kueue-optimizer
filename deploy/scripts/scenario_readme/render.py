@@ -305,6 +305,16 @@ def _render_nodes_section(a: ScenarioAnalysis) -> list[str]:
     return md
 
 
+def _count_nonempty_node_labels(nodes: list[dict[str, Any]], label_key: str) -> Counter[str]:
+    """Count non-empty node label values across nodes for `label_key`."""
+    counts: Counter[str] = Counter()
+    for n_obj in nodes:
+        val = ((n_obj.get("metadata") or {}).get("labels") or {}).get(label_key)
+        if val is not None and str(val) != "":
+            counts[str(val)] += 1
+    return counts
+
+
 def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
     md: list[str] = ["---", "", "## 3. Cluster Topology & Node Distribution", ""]
 
@@ -334,11 +344,7 @@ def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
             md.append("| :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |")
 
             for lv_idx, lbl_key in enumerate(levels, start=1):
-                dom_counts: Counter[str] = Counter()
-                for n_obj in a.all_nodes:
-                    val = ((n_obj.get("metadata") or {}).get("labels") or {}).get(lbl_key)
-                    if val is not None and str(val) != "":
-                        dom_counts[str(val)] += 1
+                dom_counts = _count_nonempty_node_labels(a.all_nodes, lbl_key)
                 if not dom_counts:
                     md.append(
                         f"| `L{lv_idx}` | `{lbl_key}` | `0` | `0 / {a.total_node_count:,}` | — | — | — | — | Unused | *(label absent on nodes)* |"
@@ -372,11 +378,7 @@ def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
                 md.append("```text")
                 md.append(f"Cluster Total: {a.total_node_count:,} nodes")
                 for lv_idx, lbl_key in enumerate(levels, start=1):
-                    dom_counts = Counter(
-                        str(((n.get("metadata") or {}).get("labels") or {}).get(lbl_key))
-                        for n in a.all_nodes
-                        if ((n.get("metadata") or {}).get("labels") or {}).get(lbl_key) is not None
-                    )
+                    dom_counts = _count_nonempty_node_labels(a.all_nodes, lbl_key)
                     indent_str = "  " * lv_idx
                     if not dom_counts:
                         md.append(f"{indent_str}└── L{lv_idx} [{lbl_key}]: 0 domains (not labeled on nodes)")
@@ -419,11 +421,9 @@ def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
         md.append("| Node Label Key | Distinct Values | Min Nodes/Value | Median (P50) | Mean Nodes/Value | Max Nodes/Value | Distribution Summary |")
         md.append("| :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
         for lk in extra_topo_keys:
-            dom_counts = Counter(
-                str(((n.get("metadata") or {}).get("labels") or {}).get(lk))
-                for n in a.all_nodes
-                if ((n.get("metadata") or {}).get("labels") or {}).get(lk) is not None
-            )
+            dom_counts = _count_nonempty_node_labels(a.all_nodes, lk)
+            if not dom_counts:
+                continue
             st_c = calc_summary_stats([float(c) for c in dom_counts.values()])
             size_hist = Counter(dom_counts.values())
             hist_desc = ", ".join(

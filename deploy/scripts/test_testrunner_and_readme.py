@@ -9598,6 +9598,93 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
             self.assertEqual(prios["j-prio"], ("high-prio", 1000))
             self.assertEqual(prios["dep-prio"], ("med-prio", 500))
 
+    def test_F5_empty_string_topology_label_excluded_from_tree_summary(self) -> None:
+        from scenario_readme import generate_readme_for_scenario
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "empty-topo-label"
+            sc_dir.mkdir()
+            t0 = "2026-10-30T12:00:00Z"
+            topo_obj = {
+                "apiVersion": "kueue.x-k8s.io/v1alpha1",
+                "kind": "Topology",
+                "metadata": {"name": "tpu-topo"},
+                "spec": {
+                    "levels": [
+                        {"nodeLabel": "topo/rack"},
+                        {"nodeLabel": "topo/block"},
+                    ]
+                },
+            }
+            n0 = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": "n0",
+                    "labels": {
+                        "kubernetes.io/hostname": "n0",
+                        "topo/rack": "r0",
+                        "topo/block": "",
+                        "extra-topology-group": "g0",
+                    },
+                },
+                "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
+            }
+            n1 = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": "n1",
+                    "labels": {
+                        "kubernetes.io/hostname": "n1",
+                        "topo/rack": "r1",
+                        "topo/block": "",
+                        "extra-topology-group": "g1",
+                    },
+                },
+                "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
+            }
+            n2 = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": "n2",
+                    "labels": {
+                        "kubernetes.io/hostname": "n2",
+                        "topo/rack": "r2",
+                        "topo/block": "",
+                        "extra-topology-group": "",
+                    },
+                },
+                "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
+            }
+            n3 = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": "n3",
+                    "labels": {
+                        "kubernetes.io/hostname": "n3",
+                        "topo/rack": "r3",
+                        "topo/block": "",
+                        "extra-topology-group": "g0",
+                    },
+                },
+                "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
+            }
+            (sc_dir / "infra.json").write_text(
+                "\n".join(json.dumps({"timestamp": t0, "eventType": "New", "payload": o}) for o in (topo_obj, n0, n1, n2, n3))
+                + "\n",
+                encoding="utf-8",
+            )
+            (sc_dir / "workflows.json").write_text("", encoding="utf-8")
+            (sc_dir / "execution-time.json").write_text("", encoding="utf-8")
+
+            md = generate_readme_for_scenario(sc_dir)
+            self.assertIn("L2 [topo/block]: 0 domains (not labeled on nodes)", md)
+            # Additional placement label table excludes empty-string value ("g0" x2, "g1" x1 -> 2 distinct values)
+            self.assertIn("| `extra-topology-group` | **2** |", md)
+
 
 if __name__ == "__main__":
     unittest.main()
