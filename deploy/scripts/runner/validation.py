@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from chamber.constants import (
+    CONTRACT_EVENT_TYPES,
+    CONTRACT_WORKLOAD_STATES,
     DEFAULT_PAUSE_IMAGE,
     LEAKED_RUNTIME_ANNOTATIONS as LEAKED_RUNTIME_ANNOTATIONS,
     RESERVED_POD_LABELS,
@@ -169,6 +171,19 @@ def validate_workflow_events(workflow_events: list[dict[str, Any]], wf_file: Pat
     """Validate workflow event payloads, GVK allowlists, DNS labels, and metadata consistency."""
     for idx_wf, ev in enumerate(workflow_events):
         ev_type = str(ev.get("eventType") or "")
+        if ev_type not in CONTRACT_EVENT_TYPES:
+            raise ValueError(
+                f"{wf_file} event #{idx_wf}: disallowed workflow eventType {ev_type!r}; "
+                f"allowed: {sorted(CONTRACT_EVENT_TYPES)}."
+            )
+        raw_wl_state = ev.get("workloadState")
+        if raw_wl_state is not None and str(raw_wl_state) != "":
+            wl_state = str(raw_wl_state)
+            if wl_state not in CONTRACT_WORKLOAD_STATES:
+                raise ValueError(
+                    f"{wf_file} event #{idx_wf}: disallowed workflow workloadState {wl_state!r}; "
+                    f"allowed: {sorted(CONTRACT_WORKLOAD_STATES)}."
+                )
         pl = ev.get("payload")
         if not isinstance(pl, dict):
             raise ValueError(f"{wf_file} event #{idx_wf}: missing or non-object 'payload'.")
@@ -206,6 +221,9 @@ def validate_workflow_events(workflow_events: list[dict[str, Any]], wf_file: Pat
             meta = raw_obj.get("metadata")
             if meta is not None and not isinstance(meta, dict):
                 raise ValueError(f"{wf_file} event #{idx_wf}: 'payload.object.metadata' must be a JSON object.")
+            raw_spec = raw_obj.get("spec")
+            if raw_spec is not None and not isinstance(raw_spec, dict):
+                raise ValueError(f"{wf_file} event #{idx_wf}: 'payload.object.spec' must be a JSON object.")
             meta_dict = meta or {}
             if meta_dict.get("name"):
                 meta_name = validate_dns_subdomain(

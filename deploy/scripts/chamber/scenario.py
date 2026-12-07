@@ -23,7 +23,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from chamber.constants import DEFAULT_FALLBACK_EXEC_SEC
+from chamber.constants import CONTRACT_EXECUTION_EVENT_TYPES, DEFAULT_FALLBACK_EXEC_SEC
 from chamber.parsers import parse_duration_seconds, parse_k8s_quantity, parse_rfc3339_epoch
 from chamber.yaml_utils import load_jsonl_events
 
@@ -412,6 +412,11 @@ def index_execution_times(
 
     for ev_idx, ev in enumerate(events):
         ev_type = str(ev.get("eventType") or "")
+        if strict_timestamps and ev_type not in CONTRACT_EXECUTION_EVENT_TYPES:
+            raise ValueError(
+                f"{execution_time_path} event #{ev_idx}: disallowed execution eventType {ev_type!r}; "
+                f"allowed: {sorted(CONTRACT_EXECUTION_EVENT_TYPES)}."
+            )
         raw_ev_ts = ev.get("timestamp")
         if strict_timestamps and (raw_ev_ts is None or not str(raw_ev_ts).strip()):
             raise ValueError(f"{execution_time_path} event #{ev_idx}: missing required 'timestamp' field.")

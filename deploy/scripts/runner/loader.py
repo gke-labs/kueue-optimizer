@@ -20,12 +20,14 @@ from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import statistics
 import time
 from typing import Any
 
 from chamber.constants import (
+    CONTRACT_EVENT_TYPES,
     DEFAULT_FALLBACK_EXEC_SEC,
     DEFAULT_INFRA_PODS_NAMESPACE,
     DEFAULT_PAUSE_IMAGE,
@@ -1418,6 +1420,11 @@ def _parse_infra_resources(
 
     for idx_inf, ev in enumerate(infra_events):
         ev_type = str(ev.get("eventType") or "")
+        if ev_type not in CONTRACT_EVENT_TYPES:
+            raise ValueError(
+                f"{inf_file} event #{idx_inf}: disallowed infra eventType {ev_type!r}; "
+                f"allowed: {sorted(CONTRACT_EVENT_TYPES)}."
+            )
         ev_epoch = infra_event_epochs[idx_inf]
         ev_ts_str = str(ev.get("timestamp") or "")
         in_initial_window = ev_epoch <= (window_anchor + initial_window_sec + 1e-6)
@@ -2185,10 +2192,20 @@ class _InitialBuildOptions:
     is_multikueue_worker: bool = False
 
     def __post_init__(self) -> None:
-        if self.speedup <= 0:
-            raise ValueError(f"speedup must be > 0 (got {self.speedup!r}).")
-        if self.min_pod_duration_sec <= 0:
-            raise ValueError(f"min_pod_duration_sec must be > 0 (got {self.min_pod_duration_sec!r}).")
+        if not math.isfinite(self.speedup) or self.speedup <= 0:
+            raise ValueError(f"speedup must be finite and > 0 (got {self.speedup!r}).")
+        if not math.isfinite(self.min_pod_duration_sec) or self.min_pod_duration_sec <= 0:
+            raise ValueError(
+                f"min_pod_duration_sec must be finite and > 0 (got {self.min_pod_duration_sec!r})."
+            )
+        if not math.isfinite(self.default_exec_sec) or self.default_exec_sec <= 0:
+            raise ValueError(f"default_exec_sec must be finite and > 0 (got {self.default_exec_sec!r}).")
+        if not math.isfinite(self.infinite_pod_duration_sec) or self.infinite_pod_duration_sec <= 0:
+            raise ValueError(
+                f"infinite_pod_duration_sec must be finite and > 0 (got {self.infinite_pod_duration_sec!r})."
+            )
+        if not math.isfinite(self.initial_window_sec) or self.initial_window_sec < 0:
+            raise ValueError(f"initial_window_sec must be finite and >= 0 (got {self.initial_window_sec!r}).")
 
     @property
     def pause_img(self) -> str:
@@ -4309,6 +4326,18 @@ def load_scenario_bundle(
     preloaded_inputs: PreloadedScenarioInputs | None = None,
 ) -> ScenarioBundle:
     """Index execution-time.json first, then load infra.json and workflows.json into a ScenarioBundle."""
+    if not math.isfinite(speedup) or speedup <= 0:
+        raise ValueError(f"speedup must be finite and > 0 (got {speedup!r}).")
+    if not math.isfinite(min_pod_duration_sec) or min_pod_duration_sec <= 0:
+        raise ValueError(f"min_pod_duration_sec must be finite and > 0 (got {min_pod_duration_sec!r}).")
+    if not math.isfinite(default_exec_sec) or default_exec_sec <= 0:
+        raise ValueError(f"default_exec_sec must be finite and > 0 (got {default_exec_sec!r}).")
+    if not math.isfinite(infinite_pod_duration_sec) or infinite_pod_duration_sec <= 0:
+        raise ValueError(
+            f"infinite_pod_duration_sec must be finite and > 0 (got {infinite_pod_duration_sec!r})."
+        )
+    if not math.isfinite(initial_window_sec) or initial_window_sec < 0:
+        raise ValueError(f"initial_window_sec must be finite and >= 0 (got {initial_window_sec!r}).")
     if interrupted_duration_multiplier is not None and interrupted_duration_multiplier <= 1.0:
         raise ValueError(
             f"--interrupted-duration-multiplier must be > 1.0 so interrupted workloads replay longer "

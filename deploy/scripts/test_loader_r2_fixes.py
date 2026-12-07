@@ -2308,6 +2308,52 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
             self.assertEqual(idep.priority_class_name, "pc-high")
             self.assertEqual(idep.priority, 500)
 
+    def test_validation_enforces_contract_enums_spec_dict_and_numeric_bounds(self) -> None:
+        """F7: Contract eventType/workloadState enums, dict spec, and positive finite numeric options are enforced."""
+        from runner.validation import validate_workflow_events
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(sc_dir / "infra.json", [_node_ev("n1"), _ns_ev("ns1")])
+            _write_jsonl(sc_dir / "workflows.json", [_wf_ev(_job_obj("j1", suspend=True), offset=1.0, wl_state="NotAdmitted")])
+            _write_jsonl(sc_dir / "execution-time.json", [])
+
+            for bad_kwargs in (
+                {"speedup": 0.0},
+                {"speedup": -2.0},
+                {"speedup": float("nan")},
+                {"min_pod_duration_sec": 0.0},
+                {"default_exec_sec": -1.0},
+                {"initial_window_sec": -0.5},
+            ):
+                with self.assertRaises(ValueError):
+                    load_scenario_bundle(sc_dir, **bad_kwargs)  # type: ignore[arg-type]
+
+            # Invalid workflow eventType, workloadState, and non-dict spec fail validation.
+            bad_wf_ev = _wf_ev(_job_obj("j1"), ev_type="Modified")
+            with self.assertRaisesRegex(ValueError, "eventType"):
+                validate_workflow_events([bad_wf_ev], sc_dir / "workflows.json")
+
+            bad_state_ev = _wf_ev(_job_obj("j1"), wl_state="Pending")
+            with self.assertRaisesRegex(ValueError, "workloadState"):
+                validate_workflow_events([bad_state_ev], sc_dir / "workflows.json")
+
+            bad_spec_obj = _job_obj("j1")
+            bad_spec_obj["spec"] = ["not-a-dict"]
+            with self.assertRaisesRegex(ValueError, "payload\\.object\\.spec"):
+                validate_workflow_events([_wf_ev(bad_spec_obj)], sc_dir / "workflows.json")
+
+            # Invalid infra eventType fails load_scenario_bundle.
+            _write_jsonl(sc_dir / "infra.json", [{**_node_ev("n1"), "eventType": "Added"}])
+            with self.assertRaisesRegex(ValueError, "eventType"):
+                load_scenario_bundle(sc_dir)
+
+            # Invalid execution-time eventType fails strict indexing.
+            bad_exec = sc_dir / "bad-exec.json"
+            _write_jsonl(bad_exec, [_exec_ev("wl1", "j1", ev_type="Queued")])
+            with self.assertRaisesRegex(ValueError, "eventType"):
+                index_execution_times(bad_exec, strict_timestamps=True)
+
 
 if __name__ == "__main__":
     unittest.main()
