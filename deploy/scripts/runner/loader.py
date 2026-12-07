@@ -578,6 +578,141 @@ def _has_kueue_queue_or_domain(raw_obj: dict[str, Any] | None, lq_name: str) -> 
     return has_kueue_queue_or_domain(raw_obj, lq_name)
 
 
+def _sort_scheduled_workflows(items: list[ScheduledWorkflowItem]) -> None:
+    """Sort scheduled workflow items chronologically by rounded wall offset, creation time, raw offset, and seq."""
+    items.sort(
+        key=lambda item: (
+            round(item.target_wall_offset_sec, 6),
+            item.creation_epoch,
+            item.raw_offset_from_t0_sec,
+            item.seq,
+        )
+    )
+
+
+def _is_worker_multikueue_copy(
+    obj_meta: Any,
+    exec_info: WorkloadExecutionInfo | None,
+    *,
+    is_multikueue_worker: bool,
+) -> bool:
+    """Return True when a workflow candidate on a MultiKueue worker carries remote-copy linkage metadata."""
+    return is_multikueue_worker and bool(
+        getattr(obj_meta, "multi_kueue_origin", "")
+        or getattr(obj_meta, "prebuilt_workload_name", "")
+        or getattr(obj_meta, "multi_kueue_origin_uid", "")
+        or (
+            exec_info is not None
+            and (
+                exec_info.multi_kueue_origin
+                or exec_info.prebuilt_workload_name
+                or getattr(exec_info, "multi_kueue_origin_uid", "")
+            )
+        )
+    )
+
+
+def _prepare_deployment_manifest(
+    raw_obj: dict[str, Any],
+    *,
+    lq_name: str,
+    pause_image_override: str | None,
+    override_workload_namespace: str | None,
+    speedup: float,
+    min_pod_duration_sec: float,
+    preserve_multikueue: bool,
+) -> dict[str, Any]:
+    """Sanitize a Deployment manifest and ensure its LocalQueue label is populated."""
+    dep_doc, _ = _inject_pod_execution_time_and_sanitize_workflow(
+        raw_obj=raw_obj,
+        exec_str="1",
+        raw_duration_sec=1.0,
+        compressed_duration_sec=1.0,
+        pause_image_override=pause_image_override,
+        override_namespace=override_workload_namespace,
+        speedup=speedup,
+        min_pod_duration_sec=min_pod_duration_sec,
+        preserve_multikueue=preserve_multikueue,
+    )
+    if lq_name:
+        dep_meta = dep_doc.setdefault("metadata", {})
+        dep_labels = dict(dep_meta.get("labels") or {})
+        if not dep_labels.get("kueue.x-k8s.io/queue-name"):
+            dep_labels["kueue.x-k8s.io/queue-name"] = lq_name
+            dep_meta["labels"] = dep_labels
+    return dep_doc
+
+
+def _resolve_workflow_exec_duration(
+    raw_obj: dict[str, Any],
+    exec_index: ExecutionTimeIndex,
+    *,
+    orig_namespace: str,
+    kind: str,
+    name: str,
+    default_exec_sec: float,
+    interrupted_duration_multiplier: float | None,
+    interrupted_duration_override: InterruptedDurationOverride | None,
+    creation_epoch: float | None,
+    incarnation_index: int,
+    parent_jobset_name: str | None = None,
+    pg_name: str = "",
+) -> tuple[float, bool, bool]:
+    """Resolve `(raw_duration_sec, indexed_from_execution_time, has_explicit_pod_ann)` for a workflow."""
+    existing_pod_ann = _extract_existing_pod_exec_seconds(raw_obj)
+    has_explicit_pod_ann = existing_pod_ann is not None
+    fallback_dur = existing_pod_ann or default_exec_sec
+    wf_true_dur, wf_mult = _extract_workflow_true_duration_and_multiplier(raw_obj)
+    found_in_idx = False
+    raw_dur = fallback_dur
+    if pg_name:
+        raw_dur, found_in_idx = exec_index.resolve_duration_sec(
+            namespace=orig_namespace,
+            object_kind="PodGroup",
+            name=pg_name,
+            fallback_sec=fallback_dur,
+            interrupted_duration_multiplier=interrupted_duration_multiplier,
+            interrupted_duration_override=interrupted_duration_override,
+            workflow_true_duration_sec=wf_true_dur,
+            workflow_missing_multiplier=wf_mult,
+            creation_epoch=creation_epoch,
+            incarnation_index=incarnation_index,
+        )
+    if not found_in_idx:
+        raw_dur, found_in_idx = exec_index.resolve_duration_sec(
+            namespace=orig_namespace,
+            object_kind=kind,
+            name=name,
+            fallback_sec=fallback_dur,
+            parent_jobset_name=parent_jobset_name,
+            interrupted_duration_multiplier=interrupted_duration_multiplier,
+            interrupted_duration_override=interrupted_duration_override,
+            workflow_true_duration_sec=wf_true_dur,
+            workflow_missing_multiplier=wf_mult,
+            creation_epoch=creation_epoch,
+            incarnation_index=incarnation_index,
+        )
+    return raw_dur, found_in_idx, has_explicit_pod_ann
+
+
+def _compute_compressed_pod_duration(
+    start_epoch: float,
+    end_epoch: float | None,
+    *,
+    opts: _InitialBuildOptions,
+) -> tuple[float, bool, str]:
+    """Return `(compressed_duration_sec, is_infinite, exec_str)` for a pod relative to `start_epoch`."""
+    if end_epoch is not None and end_epoch > start_epoch:
+        rem_raw = end_epoch - start_epoch
+        rem_compressed = max(opts.min_pod_duration_sec, rem_raw / opts.speedup)
+        is_inf = False
+    else:
+        rem_compressed = max(opts.min_pod_duration_sec, opts.infinite_pod_duration_sec / opts.speedup)
+        is_inf = True
+    exec_str = format_pod_execution_seconds(rem_compressed, min_seconds=opts.min_pod_duration_sec)
+    return rem_compressed, is_inf, exec_str
+
+
 def _default_manifest_gvk_for_kind(kind: str) -> tuple[str, str]:
     if kind in ("JobSet", "LeaderWorkerSet", "RayJob", "RayCluster"):
         return ("jobset.x-k8s.io/v1alpha2", "JobSet")
@@ -888,23 +1023,15 @@ def _schedule_workflows(
                 scraped_workload_name=ev_scraped_wl,
             )
             if kind == "Deployment":
-                init_dep_doc, _ = _inject_pod_execution_time_and_sanitize_workflow(
-                    raw_obj=raw_obj,
-                    exec_str="1",
-                    raw_duration_sec=1.0,
-                    compressed_duration_sec=1.0,
+                init_dep_doc = _prepare_deployment_manifest(
+                    raw_obj,
+                    lq_name=cur_inc.lq_name,
                     pause_image_override=pause_image_override,
-                    override_namespace=override_workload_namespace,
+                    override_workload_namespace=override_workload_namespace,
                     speedup=speedup,
                     min_pod_duration_sec=min_pod_duration_sec,
                     preserve_multikueue=preserve_multikueue,
                 )
-                if cur_inc.lq_name:
-                    init_meta = init_dep_doc.setdefault("metadata", {})
-                    init_labels = dict(init_meta.get("labels") or {})
-                    if not init_labels.get("kueue.x-k8s.io/queue-name"):
-                        init_labels["kueue.x-k8s.io/queue-name"] = cur_inc.lq_name
-                        init_meta["labels"] = init_labels
                 cur_inc.last_prepared_manifest = init_dep_doc
                 cur_inc.last_spec_digest = _deployment_spec_digest(init_dep_doc)
             inc_list.append(cur_inc)
@@ -915,23 +1042,15 @@ def _schedule_workflows(
             cur_inc.lq_name = lq_name or cur_inc.lq_name
             _merge_mk_fields(cur_inc, ev_assigned, ev_mk_origin, ev_prebuilt, ev_scraped_wl, ev_mk_origin_uid)
             if kind == "Deployment":
-                upd_doc, _ = _inject_pod_execution_time_and_sanitize_workflow(
-                    raw_obj=raw_obj,
-                    exec_str="1",
-                    raw_duration_sec=1.0,
-                    compressed_duration_sec=1.0,
+                upd_doc = _prepare_deployment_manifest(
+                    raw_obj,
+                    lq_name=cur_inc.lq_name,
                     pause_image_override=pause_image_override,
-                    override_namespace=override_workload_namespace,
+                    override_workload_namespace=override_workload_namespace,
                     speedup=speedup,
                     min_pod_duration_sec=min_pod_duration_sec,
                     preserve_multikueue=preserve_multikueue,
                 )
-                if cur_inc.lq_name:
-                    upd_meta = upd_doc.setdefault("metadata", {})
-                    upd_labels = dict(upd_meta.get("labels") or {})
-                    if not upd_labels.get("kueue.x-k8s.io/queue-name"):
-                        upd_labels["kueue.x-k8s.io/queue-name"] = cur_inc.lq_name
-                        upd_meta["labels"] = upd_labels
                 upd_digest = _deployment_spec_digest(upd_doc)
                 if ev_epoch <= local_t0_anchor + 1e-6 and cur_inc.pending_not_admitted is None:
                     cur_inc.raw_obj = raw_obj
@@ -1033,18 +1152,8 @@ def _schedule_workflows(
             # management cluster during replay. Keep t0-admitted copies in `admitted_candidates` so
             # `_match_initial_links` can pair them with management, but never replay post-t0 arrivals,
             # updates, or deletions directly against the worker.
-            is_worker_mk_copy = is_multikueue_worker and bool(
-                inc.multi_kueue_origin
-                or inc.prebuilt_workload_name
-                or inc.multi_kueue_origin_uid
-                or (
-                    info is not None
-                    and (
-                        info.multi_kueue_origin
-                        or info.prebuilt_workload_name
-                        or getattr(info, "multi_kueue_origin_uid", "")
-                    )
-                )
+            is_worker_mk_copy = _is_worker_multikueue_copy(
+                inc, info, is_multikueue_worker=is_multikueue_worker
             )
             if is_worker_mk_copy:
                 if inc.first_seen_state != "NotAdmitted":
@@ -1095,39 +1204,20 @@ def _schedule_workflows(
 
             if inc.pending_not_admitted is not None:
                 pna = inc.pending_not_admitted
-                existing_pod_ann = _extract_existing_pod_exec_seconds(pna.raw_obj)
-                has_explicit_pod_ann = existing_pod_ann is not None
-                fallback_dur = existing_pod_ann or default_exec_sec
-                wf_true_dur, wf_mult = _extract_workflow_true_duration_and_multiplier(pna.raw_obj)
-                found_in_idx = False
-                raw_dur = fallback_dur
-                if pna.pg_name:
-                    raw_dur, found_in_idx = exec_index.resolve_duration_sec(
-                        namespace=inc.orig_ns,
-                        object_kind="PodGroup",
-                        name=pna.pg_name,
-                        fallback_sec=fallback_dur,
-                        interrupted_duration_multiplier=interrupted_duration_multiplier,
-                        interrupted_duration_override=interrupted_duration_override,
-                        workflow_true_duration_sec=wf_true_dur,
-                        workflow_missing_multiplier=wf_mult,
-                        creation_epoch=pna.creation_epoch,
-                        incarnation_index=inc.inc_id,
-                    )
-                if not found_in_idx:
-                    raw_dur, found_in_idx = exec_index.resolve_duration_sec(
-                        namespace=inc.orig_ns,
-                        object_kind=inc.kind,
-                        name=inc.name,
-                        fallback_sec=fallback_dur,
-                        parent_jobset_name=inc.parent_js,
-                        interrupted_duration_multiplier=interrupted_duration_multiplier,
-                        interrupted_duration_override=interrupted_duration_override,
-                        workflow_true_duration_sec=wf_true_dur,
-                        workflow_missing_multiplier=wf_mult,
-                        creation_epoch=pna.creation_epoch,
-                        incarnation_index=inc.inc_id,
-                    )
+                raw_dur, found_in_idx, has_explicit_pod_ann = _resolve_workflow_exec_duration(
+                    pna.raw_obj,
+                    exec_index,
+                    orig_namespace=inc.orig_ns,
+                    kind=inc.kind,
+                    name=inc.name,
+                    default_exec_sec=default_exec_sec,
+                    interrupted_duration_multiplier=interrupted_duration_multiplier,
+                    interrupted_duration_override=interrupted_duration_override,
+                    creation_epoch=pna.creation_epoch,
+                    incarnation_index=inc.inc_id,
+                    parent_jobset_name=inc.parent_js,
+                    pg_name=pna.pg_name,
+                )
                 raw_off = max(0.0, pna.ev_epoch - t0_epoch)
                 eff_creation_ep = pna.creation_epoch if pna.creation_epoch is not None else pna.ev_epoch
                 inc.scheduled_item = _build_scheduled_workflow_item(
@@ -1309,15 +1399,8 @@ def _schedule_workflows(
                     )
                     del_seq += 1
 
-    scheduled_workflows = sorted(
-        all_scheduled_items,
-        key=lambda item: (
-            round(item.target_wall_offset_sec, 6),
-            item.creation_epoch,
-            item.raw_offset_from_t0_sec,
-            item.seq,
-        ),
-    )
+    scheduled_workflows = list(all_scheduled_items)
+    _sort_scheduled_workflows(scheduled_workflows)
     scheduled_updates.sort(key=lambda u: (u.target_wall_offset_sec, u.seq))
     scheduled_deletions.sort(key=lambda d: (d.target_wall_offset_sec, d.seq))
     return (
@@ -2404,18 +2487,8 @@ def _partition_admitted_candidates(
                 )
             )
         if not admitted_by_t0:
-            is_worker_mk_copy = opts.is_multikueue_worker and bool(
-                cand.multi_kueue_origin
-                or cand.prebuilt_workload_name
-                or cand.multi_kueue_origin_uid
-                or (
-                    cand.exec_info is not None
-                    and (
-                        cand.exec_info.multi_kueue_origin
-                        or cand.exec_info.prebuilt_workload_name
-                        or getattr(cand.exec_info, "multi_kueue_origin_uid", "")
-                    )
-                )
+            is_worker_mk_copy = _is_worker_multikueue_copy(
+                cand, cand.exec_info, is_multikueue_worker=opts.is_multikueue_worker
             )
             if is_worker_mk_copy:
                 mk_names = {cand.name}
@@ -2455,19 +2528,15 @@ def _partition_admitted_candidates(
                     if (cand.creation_epoch is not None and cand.creation_epoch >= opts.t0_epoch)
                     else cand.first_seen_epoch
                 )
-                existing_ann = _extract_existing_pod_exec_seconds(cand.raw_obj)
-                has_explicit_ann = existing_ann is not None
-                fb_dur = existing_ann or opts.default_exec_sec
-                wf_td, wf_mm = _extract_workflow_true_duration_and_multiplier(cand.raw_obj)
-                raw_dur_late, found_late = exec_index.resolve_duration_sec(
-                    namespace=cand.orig_namespace,
-                    object_kind=cand.kind,
+                raw_dur_late, found_late, has_explicit_ann = _resolve_workflow_exec_duration(
+                    cand.raw_obj,
+                    exec_index,
+                    orig_namespace=cand.orig_namespace,
+                    kind=cand.kind,
                     name=cand.name,
-                    fallback_sec=fb_dur,
+                    default_exec_sec=opts.default_exec_sec,
                     interrupted_duration_multiplier=opts.interrupted_duration_multiplier,
                     interrupted_duration_override=opts.interrupted_duration_override,
-                    workflow_true_duration_sec=wf_td,
-                    workflow_missing_multiplier=wf_mm,
                     creation_epoch=cand.creation_epoch,
                     incarnation_index=cand.incarnation_index,
                 )
@@ -2561,12 +2630,7 @@ def _partition_admitted_candidates(
         ):
             continue
         if (
-            opts.is_multikueue_worker
-            and (
-                w_info.multi_kueue_origin
-                or w_info.prebuilt_workload_name
-                or getattr(w_info, "multi_kueue_origin_uid", "")
-            )
+            _is_worker_multikueue_copy(None, w_info, is_multikueue_worker=opts.is_multikueue_worker)
             and w_info.creation_epoch is not None
             and w_info.creation_epoch > local_anchor + 1e-6
         ):
@@ -2873,21 +2937,17 @@ def _bootstrap_initial_deployment(
         )
         dep_placements.append(chosen_node_dep)
 
-    dep_manifest, _ = _inject_pod_execution_time_and_sanitize_workflow(
-        raw_obj=cand.raw_obj,
-        exec_str="1",
-        raw_duration_sec=1.0,
-        compressed_duration_sec=1.0,
+    dep_manifest = _prepare_deployment_manifest(
+        cand.raw_obj,
+        lq_name=lq_name,
         pause_image_override=opts.pause_image_override,
-        override_namespace=opts.override_workload_namespace,
+        override_workload_namespace=opts.override_workload_namespace,
         speedup=opts.speedup,
         min_pod_duration_sec=opts.min_pod_duration_sec,
+        preserve_multikueue=opts.preserve_multikueue,
     )
     dep_meta = dep_manifest.setdefault("metadata", {})
     dep_labels = dict(dep_meta.get("labels") or {})
-    if lq_name and not dep_labels.get("kueue.x-k8s.io/queue-name"):
-        dep_labels["kueue.x-k8s.io/queue-name"] = lq_name
-    dep_meta["labels"] = dep_labels
     applied_dep_name = str(dep_meta.get("name") or cand.name)
 
     raw_anns_dep = (cand.raw_obj.get("metadata") or {}).get("annotations") or {}
@@ -3100,19 +3160,15 @@ def _build_t0_resubmit_item(
     """Build the dynamic `spec.suspend = True` resubmission manifest for a preemptable t0 workflow."""
     if not (cand.from_workflows_json and cand.raw_obj and cand.kind != "PodGroup"):
         return None
-    cand_wf_true_dur, cand_wf_mult = _extract_workflow_true_duration_and_multiplier(cand.raw_obj)
-    existing_resub_ann = _extract_existing_pod_exec_seconds(cand.raw_obj)
-    has_explicit_resub_ann = existing_resub_ann is not None
-    fallback_dur = existing_resub_ann or opts.default_exec_sec
-    raw_dur_full, found_idx = exec_index.resolve_duration_sec(
-        namespace=cand.orig_namespace,
-        object_kind=cand.kind,
+    raw_dur_full, found_idx, has_explicit_resub_ann = _resolve_workflow_exec_duration(
+        cand.raw_obj,
+        exec_index,
+        orig_namespace=cand.orig_namespace,
+        kind=cand.kind,
         name=cand.name,
-        fallback_sec=fallback_dur,
+        default_exec_sec=opts.default_exec_sec,
         interrupted_duration_multiplier=opts.interrupted_duration_multiplier,
         interrupted_duration_override=opts.interrupted_duration_override,
-        workflow_true_duration_sec=cand_wf_true_dur,
-        workflow_missing_multiplier=cand_wf_mult,
         creation_epoch=cand.creation_epoch,
         incarnation_index=cand.incarnation_index,
     )
@@ -3200,15 +3256,9 @@ def _build_podset_spec_and_members(
             wf_true_dur=ctx.wf_true_dur,
             wf_mult=ctx.wf_mult,
         )
-        if eff_del_ep is not None and eff_del_ep > opts.effective_start_epoch:
-            rem_raw = eff_del_ep - opts.effective_start_epoch
-            rem_compressed = max(opts.min_pod_duration_sec, rem_raw / opts.speedup)
-            is_inf = False
-        else:
-            rem_compressed = max(opts.min_pod_duration_sec, opts.infinite_pod_duration_sec / opts.speedup)
-            is_inf = True
-
-        exec_str = format_pod_execution_seconds(rem_compressed, min_seconds=opts.min_pod_duration_sec)
+        rem_compressed, is_inf, exec_str = _compute_compressed_pod_duration(
+            opts.effective_start_epoch, eff_del_ep, opts=opts
+        )
         placement = str(pl.get("placement") or "")
         k8s_pod_name = _allocate_k8s_name(p_name, ns_used_pods)
 
@@ -3568,15 +3618,9 @@ def _build_initial_infra_pods(
     for p_idx, (p_ns, p_name, _ev_epoch, pl, del_ep) in enumerate(qualifying_initial_pods):
         if p_idx in claimed_pod_indices:
             continue
-        if del_ep is not None and del_ep > opts.effective_start_epoch:
-            rem_raw = del_ep - opts.effective_start_epoch
-            rem_compressed = max(opts.min_pod_duration_sec, rem_raw / opts.speedup)
-            is_inf = False
-        else:
-            rem_compressed = max(opts.min_pod_duration_sec, opts.infinite_pod_duration_sec / opts.speedup)
-            is_inf = True
-
-        exec_str = format_pod_execution_seconds(rem_compressed, min_seconds=opts.min_pod_duration_sec)
+        rem_compressed, is_inf, exec_str = _compute_compressed_pod_duration(
+            opts.effective_start_epoch, del_ep, opts=opts
+        )
         placement = str(pl.get("placement") or "")
         reqs = _extract_pod_resource_requests(pl)
         k8s_pod_name = _allocate_k8s_name(p_name, used_infra_pod_names)
@@ -3798,14 +3842,7 @@ def _build_initial_workloads_and_pods(
     # and keep scheduled_workflows sorted by (target_wall_offset_sec, creation_epoch, raw_offset_from_t0_sec, seq).
     if superseded_preempt_seqs:
         scheduled_workflows = [w for w in scheduled_workflows if w.seq not in superseded_preempt_seqs]
-    scheduled_workflows.sort(
-        key=lambda item: (
-            round(item.target_wall_offset_sec, 6),
-            item.creation_epoch,
-            item.raw_offset_from_t0_sec,
-            item.seq,
-        )
-    )
+    _sort_scheduled_workflows(scheduled_workflows)
 
     initial_infra_pods = _build_initial_infra_pods(
         qualifying_initial_pods,
@@ -3915,14 +3952,7 @@ def _schedule_post_t0_non_kueue_pods(
 
         if del_ep is not None and del_ep <= ev_ep:
             continue
-        if del_ep is not None and del_ep > ev_ep:
-            raw_pod_dur = del_ep - ev_ep
-            comp_pod_dur = max(opts.min_pod_duration_sec, raw_pod_dur / opts.speedup)
-            is_inf = False
-        else:
-            comp_pod_dur = max(opts.min_pod_duration_sec, opts.infinite_pod_duration_sec / opts.speedup)
-            is_inf = True
-        exec_str = format_pod_execution_seconds(comp_pod_dur, min_seconds=opts.min_pod_duration_sec)
+        _comp_pod_dur, is_inf, exec_str = _compute_compressed_pod_duration(ev_ep, del_ep, opts=opts)
         placement = str(pl.get("placement") or "")
         reqs = _extract_pod_resource_requests(pl)
         k8s_pod_name = _allocate_k8s_name(p_name, used_names)
@@ -4068,9 +4098,10 @@ def _apply_missing_duration_policy(
             m_ann["kueue-optimizer.gke.io/compressed-duration-sec"] = f"{sw.compressed_duration_sec:.3f}"
             m_ann["kueue-optimizer.gke.io/imputed-duration"] = "true"
             m_spec = sw.manifest.get("spec") or {}
-            if m_kind == "Job":
-                par = max(1, int(m_spec.get("parallelism") or m_spec.get("completions") or 1))
-                comp = max(par, int(m_spec.get("completions") or par))
+
+            def _stamp_job_waves(job_spec: dict[str, Any]) -> tuple[int, str]:
+                par = max(1, int(job_spec.get("parallelism") or job_spec.get("completions") or 1))
+                comp = max(par, int(job_spec.get("completions") or par))
                 waves = (comp + par - 1) // par
                 per_wave = (
                     format_pod_execution_seconds(
@@ -4080,33 +4111,20 @@ def _apply_missing_duration_policy(
                     if waves > 1
                     else new_exec_str
                 )
-                m_ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = per_wave
-                (((m_spec.setdefault("template", {})).setdefault("metadata", {})).setdefault("annotations", {}))[
+                (((job_spec.setdefault("template", {})).setdefault("metadata", {})).setdefault("annotations", {}))[
                     "kueue-optimizer.gke.io/pod-execution-time-seconds"
                 ] = per_wave
+                return waves, per_wave
+
+            if m_kind == "Job":
+                waves, per_wave = _stamp_job_waves(m_spec)
+                m_ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = per_wave
+                if waves > 1:
+                    m_ann["kueue-optimizer.gke.io/pod-waves"] = str(waves)
             elif m_kind == "JobSet":
                 m_ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = new_exec_str
                 for rj in m_spec.get("replicatedJobs") or []:
-                    j_sp = (rj.setdefault("template", {})).setdefault("spec", {})
-                    par = max(1, int(j_sp.get("parallelism") or j_sp.get("completions") or 1))
-                    comp = max(par, int(j_sp.get("completions") or par))
-                    waves = (comp + par - 1) // par
-                    per_wave = (
-                        format_pod_execution_seconds(
-                            max(min_pod_duration_sec, sw.compressed_duration_sec / waves),
-                            min_seconds=min_pod_duration_sec,
-                        )
-                        if waves > 1
-                        else new_exec_str
-                    )
-                    (((j_sp.setdefault("template", {})).setdefault("metadata", {})).setdefault("annotations", {}))[
-                        "kueue-optimizer.gke.io/pod-execution-time-seconds"
-                    ] = per_wave
-            elif m_kind == "Deployment":
-                m_ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = new_exec_str
-                (((m_spec.setdefault("template", {})).setdefault("metadata", {})).setdefault("annotations", {}))[
-                    "kueue-optimizer.gke.io/pod-execution-time-seconds"
-                ] = new_exec_str
+                    _stamp_job_waves((rj.setdefault("template", {})).setdefault("spec", {}))
             else:
                 m_ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = new_exec_str
         else:
@@ -4654,14 +4672,7 @@ def load_scenario_bundle(
             speedup,
         )
 
-    scheduled_workflows.sort(
-        key=lambda item: (
-            round(item.target_wall_offset_sec, 6),
-            item.creation_epoch,
-            item.raw_offset_from_t0_sec,
-            item.seq,
-        )
-    )
+    _sort_scheduled_workflows(scheduled_workflows)
     promoted_fast_keys = {
         (w.namespace, w.object_kind, w.name)
         for w in scheduled_workflows
