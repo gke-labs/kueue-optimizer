@@ -903,14 +903,14 @@ def _render_workload_analysis_section(
             f"# Run at 100% offered {a.primary_sat_resource} saturation in a 5-minute (300s) wall-clock window:"
         )
         md.append(
-            f"python3 deploy/scripts/testrunner.py --scenario {a.rel_dir} --speedup {plan_5m['speedup_str']} --duration {plan_5m['rec_duration_flag']}"
+            f"python3 deploy/scripts/testrunner.py {a.rel_dir} --speedup {plan_5m['speedup_str']} --duration {plan_5m['rec_duration_flag']}"
         )
         md.append("")
         md.append(
             f"# Run at 100% offered {a.primary_sat_resource} saturation in a 10-minute (600s) wall-clock window:"
         )
         md.append(
-            f"python3 deploy/scripts/testrunner.py --scenario {a.rel_dir} --speedup {plan_10m['speedup_str']} --duration {plan_10m['rec_duration_flag']}"
+            f"python3 deploy/scripts/testrunner.py {a.rel_dir} --speedup {plan_10m['speedup_str']} --duration {plan_10m['rec_duration_flag']}"
         )
         md.append("```")
         md.append("")

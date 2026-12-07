@@ -9685,6 +9685,28 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
             # Additional placement label table excludes empty-string value ("g0" x2, "g1" x1 -> 2 distinct values)
             self.assertIn("| `extra-topology-group` | **2** |", md)
 
+    def test_F1_generated_readme_commands_avoid_nonexistent_scenario_flag(self) -> None:
+        import shlex
+
+        from scenario_readme import generate_readme_for_scenario
+
+        md = generate_readme_for_scenario(REPO_ROOT / "testscenarios" / "demo")
+        self.assertNotIn("--scenario ", md)
+
+        cmds = [
+            line.strip()
+            for line in md.splitlines()
+            if line.strip().startswith("python3 deploy/scripts/testrunner.py ")
+        ]
+        self.assertGreaterEqual(len(cmds), 2)
+
+        parser = testrunner.build_arg_parser()
+        parser.allow_abbrev = False
+        for cmd in cmds:
+            tokens = shlex.split(cmd)[2:]
+            parsed = parser.parse_args(tokens)
+            self.assertEqual(parsed.scenario_pos, "testscenarios/demo")
+
 
 if __name__ == "__main__":
     unittest.main()
