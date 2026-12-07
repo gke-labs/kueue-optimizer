@@ -1129,6 +1129,19 @@ def classify_workload_for_saturation(
     if is_finished_true and (t_finish <= start_f or t_admit >= end_f):
         return WorkloadSaturationClassification(outcome="out_of_window", pod_count=wl_pod_count)
 
+    all_pods_recovered = False
+    if (
+        not is_finished_true
+        and all_pods_succeeded
+        and not is_evicted_true
+        and not is_preempted_true
+        and not is_failed_finish
+        and t_finish <= eval_end_with_tol
+    ):
+        if pods and not is_single_ps and pods_by_ps is None:
+            pods_by_ps = _partition_pods_by_podset(pods, slices)
+        all_pods_recovered = _all_podsets_recovered(slices, pods, pods_by_ps)
+
     # Case 1: Fully completed (succeeded) during the evaluation window
     if (
         is_finished_true
@@ -1138,13 +1151,7 @@ def classify_workload_for_saturation(
         and (is_succeeded_finish or not has_failed_pods)
         and (not pods or succeeded_pods >= 1)
         and t_finish <= eval_end_with_tol
-    ) or (
-        all_pods_succeeded
-        and not is_evicted_true
-        and not is_preempted_true
-        and not is_failed_finish
-        and t_finish <= eval_end_with_tol
-    ):
+    ) or all_pods_recovered:
         if t_finish <= start_f or t_admit >= end_f:
             return WorkloadSaturationClassification(outcome="out_of_window", pod_count=wl_pod_count)
         eff_res_sec: dict[str, float] = {}

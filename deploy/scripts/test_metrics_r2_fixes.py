@@ -1164,6 +1164,9 @@ class TestMultiKueueAndAggregationsRound2Fixes(unittest.TestCase):
 
 
 class TestMetricsRound3Fixes(unittest.TestCase):
+    T0 = 1700000000.0
+    TPU = "google.com/tpu"
+
     def test_F1_report_counter_merges_restarted_series_guards_step_and_float_grid(self) -> None:
         """F1: report_counter merges series sharing formatted labels, guards step<=0, and tolerates float grid rounding."""
         # Controller Pod restarted at t=1020: pod-0 had baseline 10 -> 15; pod-1 started at 0 -> 4.
@@ -1321,6 +1324,34 @@ class TestMetricsRound3Fixes(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_F3_all_pods_succeeded_requires_all_podsets_recovered(self) -> None:
+        """F3: Unfinished Workload with only 1/3 pods Succeeded must not score completed for all 3 pods."""
+        wl = _wl(
+            "wl-partial-created",
+            [_podset("main", 3, {self.TPU: "4"}, dur=50)],
+            [_cond("QuotaReserved", "True", self.T0), _cond("Admitted", "True", self.T0)],
+        )
+        pods = [_pod("p0", "Succeeded", self.T0, self.T0 + 50)]
+        res = sat.classify_workload_for_saturation(wl, pods, self.T0, self.T0 + 100)
+        self.assertEqual(res.outcome, "active_at_end")
+        # Only the 1 Succeeded pod (4 TPUs * 50s = 200 TPU-s) is credited, not all 3 pods (600 TPU-s).
+        self.assertAlmostEqual(res.eff_res_sec[self.TPU], 200.0, places=6)
+        self.assertAlmostEqual(res.full_res_sec[self.TPU], 200.0, places=6)
+
+        # Multi-PodSet: leader (1/1 Succeeded) + worker (0/2 created yet), Finished=False -> credits only leader.
+        wl_multi = _wl(
+            "wl-multi-partial-created",
+            [_podset("leader", 1, {self.TPU: "4"}, dur=50), _podset("worker", 2, {self.TPU: "4"}, dur=50)],
+            [_cond("QuotaReserved", "True", self.T0), _cond("Admitted", "True", self.T0)],
+        )
+        pods_multi = [
+            _pod("l0", "Succeeded", self.T0, self.T0 + 50, labels={"kueue.x-k8s.io/podset": "leader"}),
+        ]
+        res_multi = sat.classify_workload_for_saturation(wl_multi, pods_multi, self.T0, self.T0 + 100)
+        self.assertEqual(res_multi.outcome, "active_at_end")
+        self.assertAlmostEqual(res_multi.eff_res_sec[self.TPU], 200.0, places=6)
+        self.assertAlmostEqual(res_multi.full_res_sec[self.TPU], 200.0, places=6)
 
 
 if __name__ == "__main__":
