@@ -3874,6 +3874,75 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
                 offline_workers=set(),
             )
 
+    def test_defensive_t0_parent_metadata_and_infra_none_manifest_guards(self) -> None:
+        # 1. _build_worker_t0_parent fills missing/empty metadata.name and metadata.namespace from item.
+        mgr_parent = {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {"name": "t0-job", "namespace": "team"},
+            "spec": {"template": {"metadata": {"annotations": {}}, "spec": {"containers": [{"name": "c", "image": "pause"}]}}},
+        }
+        empty_meta_worker_raw = {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {"name": ""},
+            "spec": {"template": {"metadata": {"annotations": {}}, "spec": {"containers": [{"name": "c", "image": "pause"}]}}},
+        }
+        m_iwl = SimpleNamespace(namespace="team", pods=[], local_queue_name="lq")
+        w_iwl = SimpleNamespace(pods=[], raw_parent_manifest=empty_meta_worker_raw, local_queue_name="lq")
+        link = InitialMultiKueueWorkloadLink(
+            manager_iwl=m_iwl,  # type: ignore[arg-type]
+            worker_cluster_name="worker-01",
+            worker_iwl=w_iwl,  # type: ignore[arg-type]
+            origin="mk-origin",
+        )
+        item = _T0Link(
+            link=link,
+            kind="Job",
+            name="t0-job",
+            mgr_parent=mgr_parent,
+            age_offset_sec=0.0,
+            mgr_workload={"metadata": {"name": "job-t0-job-abc12"}},
+        )
+        doc = _build_worker_t0_parent(item)
+        self.assertEqual(doc["metadata"]["name"], "t0-job")
+        self.assertEqual(doc["metadata"]["namespace"], "team")
+
+        # 2. _execute_infra_event on MultiKueueCluster with manifest=None does not crash with AttributeError.
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utnone", base_port=16608)
+        mgr_c = ChamberManager(chamber_namespace="utnone-mgr", apiserver_port=16608)
+        w1_c = ChamberManager(chamber_namespace="utnone-worker-01", apiserver_port=16609)
+        w2_c = ChamberManager(chamber_namespace="utnone-worker-02", apiserver_port=16610)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=1.0,
+            status_interval_sec=30.0,
+            wait_for_completion=False,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=set(),
+        )
+        self.addCleanup(session.close)
+        ie_none = ScheduledInfraEvent(
+            target_wall_offset_sec=0.5,
+            seq=1,
+            raw_offset_sec=0.5,
+            raw_offset_from_t0_sec=0.5,
+            event_timestamp="2026-01-01T00:00:00Z",
+            event_type="New",
+            object_kind="MultiKueueCluster",
+            name="worker-01",
+            manifest=None,  # type: ignore[arg-type]
+        )
+        with mock.patch.object(multikueue_replay, "execute_scheduled_infra_event", return_value=(False, "")):
+            res = session._execute_infra_event(MANAGEMENT_CLUSTER_KEY, ie_none, 0.5)
+        self.assertIsNone(res)
+
 
 if __name__ == "__main__":
     unittest.main()

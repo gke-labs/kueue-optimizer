@@ -1202,7 +1202,7 @@ class _MultiKueueReplaySession:
         """Apply one infra event; returns a rescheduled event if deletion must be deferred."""
         if key == MANAGEMENT_CLUSTER_KEY and ie.object_kind == "MultiKueueCluster":
             if ie.event_type != "Deleted":
-                annotations = (ie.manifest.get("metadata") or {}).get("annotations") or {}
+                annotations = ((ie.manifest or {}).get("metadata") or {}).get("annotations") or {}
                 outage = str(annotations.get(CLUSTER_OUTAGE_ANNOTATION) or "").strip().lower()
                 if outage in ("true", "1", "yes", "false", "0", "no"):
                     self._launch_worker_outage_async(

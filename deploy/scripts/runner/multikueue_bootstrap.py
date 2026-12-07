@@ -950,6 +950,10 @@ def _build_worker_t0_parent(item: _T0Link) -> dict[str, Any]:
     )
     doc = copy.deepcopy(w_raw if use_worker_raw else item.mgr_parent)
     meta = doc.setdefault("metadata", {})
+    if not str(meta.get("name") or "").strip():
+        meta["name"] = item.name
+    if not str(meta.get("namespace") or "").strip():
+        meta["namespace"] = item.namespace
     labels = dict(meta.get("labels") or {})
     labels[MULTIKUEUE_ORIGIN_LABEL] = item.link.origin
     labels[PREBUILT_WORKLOAD_KEY] = item.workload_name
@@ -1306,18 +1310,26 @@ def _bootstrap_worker_t0_links(
 
     pods_by_item = _wait_for_worker_adoption(w_mgr, wb.cluster_name, items, timeout_sec)
     w_mgr.wait_for_pods_running(
-        [(it.namespace, str(meta["name"])) for pos, it in enumerate(items) for meta in pods_by_item[pos]],
+        [
+            (it.namespace, pod_name)
+            for pos, it in enumerate(items)
+            for meta in pods_by_item[pos]
+            if (pod_name := str(meta.get("name") or ""))
+        ],
         require_ready=True,
     )
     held_pods = [
-        (it.namespace, str(meta["name"]))
+        (it.namespace, pod_name)
         for pos, it in enumerate(items)
         if it.is_finite
         for meta in pods_by_item[pos]
-        if str((meta.get("annotations") or {}).get(T0_COMPLETION_HOLD_ANNOTATION) or "").lower() == "true"
-        or (
-            str((meta.get("annotations") or {}).get(INFINITE_DURATION_ANNOTATION) or "").lower() != "true"
-            and str((meta.get("annotations") or {}).get(LONG_RUNNING_ANNOTATION) or "").lower() != "true"
+        if (pod_name := str(meta.get("name") or ""))
+        and (
+            str((meta.get("annotations") or {}).get(T0_COMPLETION_HOLD_ANNOTATION) or "").lower() == "true"
+            or (
+                str((meta.get("annotations") or {}).get(INFINITE_DURATION_ANNOTATION) or "").lower() != "true"
+                and str((meta.get("annotations") or {}).get(LONG_RUNNING_ANNOTATION) or "").lower() != "true"
+            )
         )
     ]
 
