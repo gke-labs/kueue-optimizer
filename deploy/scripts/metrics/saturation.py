@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 import json
 import os
@@ -1128,6 +1129,19 @@ def classify_workload_for_saturation(
     if is_finished_true and (t_finish <= start_f or t_admit >= end_f):
         return WorkloadSaturationClassification(outcome="out_of_window", pod_count=wl_pod_count)
 
+    all_pods_recovered = False
+    if (
+        not is_finished_true
+        and all_pods_succeeded
+        and not is_evicted_true
+        and not is_preempted_true
+        and not is_failed_finish
+        and t_finish <= eval_end_with_tol
+    ):
+        if pods and not is_single_ps and pods_by_ps is None:
+            pods_by_ps = _partition_pods_by_podset(pods, slices)
+        all_pods_recovered = _all_podsets_recovered(slices, pods, pods_by_ps)
+
     # Case 1: Fully completed (succeeded) during the evaluation window
     if (
         is_finished_true
@@ -1137,13 +1151,7 @@ def classify_workload_for_saturation(
         and (is_succeeded_finish or not has_failed_pods)
         and (not pods or succeeded_pods >= 1)
         and t_finish <= eval_end_with_tol
-    ) or (
-        all_pods_succeeded
-        and not is_evicted_true
-        and not is_preempted_true
-        and not is_failed_finish
-        and t_finish <= eval_end_with_tol
-    ):
+    ) or all_pods_recovered:
         if t_finish <= start_f or t_admit >= end_f:
             return WorkloadSaturationClassification(outcome="out_of_window", pod_count=wl_pod_count)
         eff_res_sec: dict[str, float] = {}
@@ -1305,16 +1313,8 @@ def classify_workload_for_saturation(
     )
 
 
-def _accumulate_kueue_workloads(
-    acc: _SaturationAccumulator,
-    workloads: list[dict],
-    pods_by_wl_key: dict[tuple[str, str], list[dict]],
-    start_epoch: float,
-    end_epoch: float,
-    *,
-    pods_by_pod_name: dict[tuple[str, str], list[dict]] | None = None,
-) -> None:
-    # Identify top-level JobSet owners so any duplicate child Job Workloads for the same JobSet are skipped
+def iter_deduplicated_kueue_workloads(workloads: list[dict]) -> Iterator[dict]:
+    """Yield non-system Kueue Workload dicts, skipping duplicate child Job Workloads owned by a JobSet."""
     jobset_wl_owners: set[tuple[str, str]] = set()
     for wl in workloads:
         if not isinstance(wl, dict):
@@ -1323,7 +1323,7 @@ def _accumulate_kueue_workloads(
         wl_ns = str(meta.get("namespace") or "default")
         for oref in meta.get("ownerReferences") or []:
             if isinstance(oref, dict) and str(oref.get("kind") or "") == "JobSet" and oref.get("name"):
-                jobset_wl_owners.add((wl_ns, str(oref.get("name"))))
+                jobset_wl_owners.add((wl_ns, str(oref["name"])))
 
     for wl in workloads:
         if not isinstance(wl, dict):
@@ -1332,7 +1332,6 @@ def _accumulate_kueue_workloads(
         wl_ns = str(meta.get("namespace") or "default")
         if wl_ns in SAT_SYSTEM_NAMESPACES:
             continue
-        wl_name = str(meta.get("name") or "")
         orefs = [oref for oref in (meta.get("ownerReferences") or []) if isinstance(oref, dict)]
 
         # If a parent JobSet Workload already exists in this namespace, skip duplicate child Job Workloads
@@ -1348,6 +1347,23 @@ def _accumulate_kueue_workloads(
                             break
             if parent_js and (wl_ns, str(parent_js)) in jobset_wl_owners:
                 continue
+        yield wl
+
+
+def _accumulate_kueue_workloads(
+    acc: _SaturationAccumulator,
+    workloads: list[dict],
+    pods_by_wl_key: dict[tuple[str, str], list[dict]],
+    start_epoch: float,
+    end_epoch: float,
+    *,
+    pods_by_pod_name: dict[tuple[str, str], list[dict]] | None = None,
+) -> None:
+    for wl in iter_deduplicated_kueue_workloads(workloads):
+        meta = wl.get("metadata") or {}
+        wl_ns = str(meta.get("namespace") or "default")
+        wl_name = str(meta.get("name") or "")
+        orefs = [oref for oref in (meta.get("ownerReferences") or []) if isinstance(oref, dict)]
 
         raw_assoc_pods: list[dict] = list(pods_by_wl_key.get((wl_ns, wl_name), []))
         for oref in orefs:

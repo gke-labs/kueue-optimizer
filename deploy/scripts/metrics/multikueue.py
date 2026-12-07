@@ -39,9 +39,14 @@ from metrics.aggregations import (
     report_aggregated_quota_utilization,
     report_aggregated_wait_time_by_priority,
 )
-from metrics.catalog import raw_series_identity
-from metrics.formatting import print_table
-from metrics.prometheus import PrometheusClient, compute_effective_step, counter_series_total_increase
+from metrics.formatting import format_histogram_reset_warning, print_table
+from metrics.prometheus import (
+    PrometheusClient,
+    compute_effective_step,
+    counter_series_total_increase,
+    index_series_by_name,
+    merge_instant_counter_samples,
+)
 from metrics.saturation import (
     _FAILED_FINISH_TOKENS,
     SAT_SYSTEM_NAMESPACES,
@@ -53,6 +58,7 @@ from metrics.saturation import (
     _parse_capacity_mapping,
     _partition_and_index_pods,
     compute_saturation_components,
+    iter_deduplicated_kueue_workloads,
     load_or_fetch_cluster_snapshot,
 )
 
@@ -184,65 +190,6 @@ def _sanitize_error_summary(err: str, *, max_len: int = 180) -> str:
     return text
 
 
-def _index_series_by_name(series: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    by_name: dict[str, list[dict[str, Any]]] = {}
-    for item in series:
-        mname = str((item.get("metric") or {}).get("__name__") or "")
-        if mname:
-            by_name.setdefault(mname, []).append(item)
-    return by_name
-
-
-def _merge_instant_counter_samples(
-    range_by_name: dict[str, list[dict[str, Any]]],
-    instant_series: list[dict[str, Any]],
-) -> None:
-    """Append instant end-boundary counter samples onto range series so step-aligned grid tails never clip totals."""
-    if not instant_series:
-        return
-    instant_names = {
-        str((item.get("metric") or {}).get("__name__") or "")
-        for item in instant_series
-        if isinstance(item, dict)
-    }
-    instant_names.discard("")
-    if not instant_names:
-        return
-    by_key: dict[tuple[str, tuple[tuple[str, str], ...]], dict[str, Any]] = {}
-    for mname in instant_names:
-        for s in range_by_name.get(mname, ()):
-            by_key[(mname, raw_series_identity(s.get("metric") or {}))] = s
-
-    for item in instant_series:
-        metric = item.get("metric") or {}
-        mname = str(metric.get("__name__") or "")
-        val_pair = item.get("value")
-        if not mname or not isinstance(val_pair, (list, tuple)) or len(val_pair) < 2:
-            continue
-        try:
-            ts = float(val_pair[0])
-        except (TypeError, ValueError):
-            continue
-        pt = [ts, str(val_pair[1])]
-        key = (mname, raw_series_identity(metric))
-        existing = by_key.get(key)
-        if existing is None:
-            new_s = {"metric": dict(metric), "values": [pt]}
-            range_by_name.setdefault(mname, []).append(new_s)
-            by_key[key] = new_s
-            continue
-        vals = existing.setdefault("values", [])
-        if not vals:
-            vals.append(pt)
-            continue
-        try:
-            last_ts = float(vals[-1][0])
-        except (TypeError, ValueError):
-            last_ts = float("-inf")
-        if ts > last_ts + 1e-6:
-            vals.append(pt)
-
-
 def _fetch_single_chamber_payload(
     target: WorkerTarget,
     *,
@@ -271,15 +218,15 @@ def _fetch_single_chamber_payload(
             prom_ns = "" if is_offline else target.chamber_namespace
             client = PrometheusClient(target.prometheus_url, prom_ns, probe_default_ports=False)
             # query_range starts at exact baseline_time, so a separate instant baseline query is redundant.
-            range_by_name = _index_series_by_name(
+            range_by_name = index_series_by_name(
                 client.query_range(PROM_RANGE_EXPR, baseline_time, query_end, step=step)
             )
-            _merge_instant_counter_samples(
+            merge_instant_counter_samples(
                 range_by_name,
                 client.query_instant(PROM_COUNTER_INSTANT_EXPR, query_end),
             )
-            fetched_end_hist = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, query_end))
-            fetched_start_hist = _index_series_by_name(client.query_instant(PROM_HIST_EXPR, baseline_time))
+            fetched_end_hist = index_series_by_name(client.query_instant(PROM_HIST_EXPR, query_end))
+            fetched_start_hist = index_series_by_name(client.query_instant(PROM_HIST_EXPR, baseline_time))
             # Assign atomically so partial failures never leak unsubtracted pre-run cumulative histograms.
             end_hist_by_name = fetched_end_hist
             start_hist_by_name = fetched_start_hist
@@ -877,35 +824,8 @@ def _count_snapshot_workloads_by_cluster(
     if not manager_snapshot:
         return admitted, finished
 
-    raw_wls = [wl for wl in (manager_snapshot.get("workloads") or []) if isinstance(wl, dict)]
-    # Identify top-level JobSet owners so duplicate child Job Workloads are never double-counted.
-    jobset_wl_owners: set[tuple[str, str]] = set()
-    for wl in raw_wls:
+    for wl in iter_deduplicated_kueue_workloads(manager_snapshot.get("workloads") or []):
         meta = wl.get("metadata") or {}
-        wl_ns = str(meta.get("namespace") or "default")
-        for oref in meta.get("ownerReferences") or []:
-            if isinstance(oref, dict) and str(oref.get("kind") or "") == "JobSet" and oref.get("name"):
-                jobset_wl_owners.add((wl_ns, str(oref["name"])))
-
-    for wl in raw_wls:
-        meta = wl.get("metadata") or {}
-        ns = str(meta.get("namespace") or "default")
-        if ns in SAT_SYSTEM_NAMESPACES:
-            continue
-        orefs = [oref for oref in (meta.get("ownerReferences") or []) if isinstance(oref, dict)]
-        if jobset_wl_owners and not any(str(o.get("kind") or "") == "JobSet" for o in orefs):
-            parent_js: str | None = (meta.get("labels") or {}).get("jobset.sigs.k8s.io/jobset-name")
-            if not parent_js:
-                for ps in (wl.get("spec") or {}).get("podSets") or []:
-                    if isinstance(ps, dict):
-                        parent_js = (((ps.get("template") or {}).get("metadata") or {}).get("labels") or {}).get(
-                            "jobset.sigs.k8s.io/jobset-name"
-                        )
-                        if parent_js:
-                            break
-            if parent_js and (ns, str(parent_js)) in jobset_wl_owners:
-                continue
-
         st = wl.get("status") or {}
         c_name = str(st.get("clusterName") or "").strip()
         if not c_name:
@@ -1968,13 +1888,7 @@ def print_multikueue_report(report: dict[str, Any]) -> None:
     print("=== 3. Aggregated Wait & Execution Latency Across Workers & Manager ===")
     reset_warnings = latencies.get("resetWarnings") or []
     if reset_warnings:
-        preview = ", ".join(reset_warnings[:3])
-        more = ", ..." if len(reset_warnings) > 3 else ""
-        print(
-            f"    WARNING: Counter reset detected between baseline and end snapshots for "
-            f"{len(reset_warnings)} priority series ({preview}{more}); "
-            "pre-restart observations after start_epoch are omitted (2-snapshot instant query)."
-        )
+        print(format_histogram_reset_warning(reset_warnings, "priority series"))
     print("")
     if latencies["workerAdmissionWait"]:
         print("  -- 3a. Worker Cluster Admission Wait Time (kueue_admission_wait_time_seconds across all workers) --")

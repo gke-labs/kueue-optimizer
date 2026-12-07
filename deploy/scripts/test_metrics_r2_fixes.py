@@ -1163,5 +1163,286 @@ class TestMultiKueueAndAggregationsRound2Fixes(unittest.TestCase):
         self.assertEqual(rec_by_ts.get(130.0), "8")
 
 
+class TestMetricsAggregationAndSaturationFixes(unittest.TestCase):
+    T0 = 1700000000.0
+    TPU = "google.com/tpu"
+
+    def test_report_counter_merges_restarted_series_guards_step_and_float_grid(self) -> None:
+        """report_counter merges series sharing formatted labels, guards step<=0, and tolerates float grid rounding."""
+        # Controller Pod restarted at t=1020: pod-0 had baseline 10 -> 15; pod-1 started at 0 -> 4.
+        series = [
+            {
+                "metric": {
+                    "__name__": "kueue_admitted_workloads_total",
+                    "cluster_queue": "cq-a",
+                    "instance": "pod-0:8080",
+                    "replica_role": "leader",
+                },
+                "values": [[999.0, "10"], [1010.0, "15"]],
+            },
+            {
+                "metric": {
+                    "__name__": "kueue_admitted_workloads_total",
+                    "cluster_queue": "cq-a",
+                    "instance": "pod-1:8080",
+                    "replica_role": "leader",
+                },
+                "values": [[1020.0, "2"], [1030.0, "4"]],
+            },
+        ]
+        rows = agg.report_counter(series, start=1000.0, end=1030.0, step=10.0, window_sec=30.0)
+        self.assertEqual(len(rows), 1)
+        lbl, p50, _p90, p99, _avg, total_inc = rows[0]
+        self.assertEqual(lbl, "cluster_queue=cq-a")
+        self.assertEqual(total_inc, "9.00")
+        # eval_times=[1000,1010,1020,1030] -> increases=[0,5,7,9]; P50=6.00, P99=8.94
+        self.assertEqual(p50, "6.00")
+        self.assertEqual(p99, "8.94")
+
+        # step <= 0 must not raise ZeroDivisionError.
+        rows_zero_step = agg.report_counter(series, start=1000.0, end=1030.0, step=0.0, window_sec=30.0)
+        self.assertEqual(len(rows_zero_step), 1)
+        self.assertEqual(rows_zero_step[0][5], "9.00")
+
+        # Float grid rounding: 1000.1 + 3 * 0.3 == 1000.9999999999999 < 1001.0 in IEEE 754.
+        float_series = [
+            {
+                "metric": {"cluster_queue": "cq-f"},
+                "values": [[999.0, "0"], [1001.0, "5"]],
+            }
+        ]
+        rows_float = agg.report_counter(float_series, start=1000.1, end=1001.0, step=0.3, window_sec=30.0)
+        self.assertEqual(len(rows_float), 1)
+        self.assertEqual(rows_float[0][3], "4.85")
+
+    def test_single_cluster_report_merges_trailing_instant_counters(self) -> None:
+        """kueue_metrics_report merges query_end instant counter samples when effective_step > 1 clips range tail."""
+        import io
+        from contextlib import redirect_stdout
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import json
+        import threading
+        from urllib.parse import parse_qs, urlparse
+        import kueue_metrics_report as kmr
+
+        t_start = 1700000000.0
+        t_end = 1700020002.0
+        seen_queries: list[tuple[str, str]] = []
+
+        class _PromStub(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                qs = parse_qs(parsed.query)
+                if parsed.path == "/-/ready":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                    return
+                if parsed.path == "/api/v1/query_range":
+                    q_start = float(qs["start"][0])
+                    q_end = float(qs["end"][0])
+                    q_step = float(qs["step"][0])
+                    seen_queries.append(("query_range", qs["query"][0]))
+                    last_grid = q_start + int((q_end - q_start) // q_step) * q_step
+                    if last_grid >= q_end - 1e-6:
+                        last_grid = q_end - 1.0
+                    result = [
+                        {
+                            "metric": {
+                                "__name__": "kueue_admitted_workloads_total",
+                                "cluster_queue": "cq-a",
+                                "priority_class": "high",
+                            },
+                            "values": [[q_start, "0"], [last_grid, "4"]],
+                        }
+                    ]
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"status": "success", "data": {"result": result}}).encode())
+                    return
+                if parsed.path == "/api/v1/query":
+                    eval_ts = float(qs["time"][0])
+                    q_expr = qs["query"][0]
+                    seen_queries.append(("query", q_expr))
+                    res = []
+                    if eval_ts >= t_end - 1e-3 and "_total" in q_expr:
+                        res.append(
+                            {
+                                "metric": {
+                                    "__name__": "kueue_admitted_workloads_total",
+                                    "cluster_queue": "cq-a",
+                                    "priority_class": "high",
+                                },
+                                "value": [t_end, "7"],
+                            }
+                        )
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"status": "success", "data": {"result": res}}).encode())
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), _PromStub)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "kueue_metrics_report.py",
+                        "--namespace",
+                        "kueue-optimizer-unit",
+                        "--prometheus-url",
+                        f"http://127.0.0.1:{srv.server_address[1]}",
+                        "--start-epoch",
+                        f"{t_start:.3f}",
+                        "--end-epoch",
+                        f"{t_end:.3f}",
+                        "--query-end-epoch",
+                        f"{t_end:.3f}",
+                        "--jobset-count",
+                        "7",
+                        "--total-pods",
+                        "7",
+                    ],
+                ),
+                redirect_stdout(buf),
+            ):
+                rc = kmr.main()
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertEqual(len(seen_queries), 3)
+            self.assertIn("7.00", out)
+            self.assertNotIn("4.00", out)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_all_pods_succeeded_requires_all_podsets_recovered(self) -> None:
+        """Unfinished Workload with only 1/3 pods Succeeded must not score completed for all 3 pods."""
+        wl = _wl(
+            "wl-partial-created",
+            [_podset("main", 3, {self.TPU: "4"}, dur=50)],
+            [_cond("QuotaReserved", "True", self.T0), _cond("Admitted", "True", self.T0)],
+        )
+        pods = [_pod("p0", "Succeeded", self.T0, self.T0 + 50)]
+        res = sat.classify_workload_for_saturation(wl, pods, self.T0, self.T0 + 100)
+        self.assertEqual(res.outcome, "active_at_end")
+        # Only the 1 Succeeded pod (4 TPUs * 50s = 200 TPU-s) is credited, not all 3 pods (600 TPU-s).
+        self.assertAlmostEqual(res.eff_res_sec[self.TPU], 200.0, places=6)
+        self.assertAlmostEqual(res.full_res_sec[self.TPU], 200.0, places=6)
+
+        # Multi-PodSet: leader (1/1 Succeeded) + worker (0/2 created yet), Finished=False -> credits only leader.
+        wl_multi = _wl(
+            "wl-multi-partial-created",
+            [_podset("leader", 1, {self.TPU: "4"}, dur=50), _podset("worker", 2, {self.TPU: "4"}, dur=50)],
+            [_cond("QuotaReserved", "True", self.T0), _cond("Admitted", "True", self.T0)],
+        )
+        pods_multi = [
+            _pod("l0", "Succeeded", self.T0, self.T0 + 50, labels={"kueue.x-k8s.io/podset": "leader"}),
+        ]
+        res_multi = sat.classify_workload_for_saturation(wl_multi, pods_multi, self.T0, self.T0 + 100)
+        self.assertEqual(res_multi.outcome, "active_at_end")
+        self.assertAlmostEqual(res_multi.eff_res_sec[self.TPU], 200.0, places=6)
+        self.assertAlmostEqual(res_multi.full_res_sec[self.TPU], 200.0, places=6)
+
+    def test_histogram_missing_count_falls_back_to_inf_bucket_in_all_row(self) -> None:
+        """Section 5.2 ALL row falls back to +Inf bucket delta when a series lacks _count."""
+        end_by_name = {
+            "kueue_admission_wait_time_seconds_bucket": [
+                {"metric": {"priority_class": "high", "le": "10"}, "value": [100, "5"]},
+                {"metric": {"priority_class": "high", "le": "+Inf"}, "value": [100, "5"]},
+                {"metric": {"priority_class": "low", "le": "10"}, "value": [100, "3"]},
+                {"metric": {"priority_class": "low", "le": "+Inf"}, "value": [100, "3"]},
+            ],
+            "kueue_admission_wait_time_seconds_sum": [
+                {"metric": {"priority_class": "high"}, "value": [100, "50"]},
+                {"metric": {"priority_class": "low"}, "value": [100, "30"]},
+            ],
+            # Intentionally omit _count for "low" while keeping _count for "high".
+            "kueue_admission_wait_time_seconds_count": [
+                {"metric": {"priority_class": "high"}, "value": [100, "5"]},
+            ],
+        }
+        rows = agg.report_aggregated_wait_time_by_priority(end_by_name, {})
+        by_prio = {r[0]: r for r in rows}
+        self.assertEqual(by_prio["high"][5], "5")
+        self.assertEqual(by_prio["low"][5], "3")
+        self.assertEqual(by_prio["ALL (Across All Priorities)"][5], "8")
+        self.assertEqual(by_prio["ALL (Across All Priorities)"][4], "10.00s")
+
+    def test_lower_bound_tolerance_neg_inf_gauge_and_cli_validation(self) -> None:
+        """start-1e-9 lower-bound tolerance, -Inf gauge sign, and kueue_metrics_report window/step guards."""
+        import kueue_metrics_report as kmr
+
+        # 1. Sample 1e-11 below fractional start_epoch is retained (symmetric to end + 1e-9).
+        t_start = 1700000000.123
+        gauge_series = [
+            {
+                "metric": {"__name__": "kueue_pending_workloads", "cluster_queue": "cq-a", "status": "active"},
+                "values": [[t_start - 1e-11, "10"], [t_start + 1.0, "20"]],
+            }
+        ]
+        g_rows = agg.report_gauge(gauge_series, start=t_start, end=t_start + 1.0)
+        self.assertEqual(g_rows[0][1], "15.00")
+
+        # 2. -Inf gauge preserves sign instead of rendering "+Inf".
+        neg_inf_series = [
+            {
+                "metric": {"__name__": "kueue_cluster_queue_weighted_share", "cluster_queue": "cq-a"},
+                "values": [[1000.0, "-Inf"]],
+            }
+        ]
+        neg_rows = agg.report_gauge(neg_inf_series, start=1000.0, end=1000.0)
+        self.assertEqual(neg_rows[0][1:], ("-Inf", "-Inf", "-Inf", "-Inf"))
+
+        # 3. kueue_metrics_report validates end_epoch >= start_epoch and step > 0 before querying Prometheus.
+        for bad_args in (
+            ["--start-epoch", "200", "--end-epoch", "100"],
+            ["--start-epoch", "100", "--end-epoch", "200", "--step", "0"],
+        ):
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "kueue_metrics_report.py",
+                        "--namespace",
+                        "kueue-optimizer-unit",
+                        "--jobset-count",
+                        "1",
+                        "--total-pods",
+                        "1",
+                        *bad_args,
+                    ],
+                ),
+                self.assertRaises(ValueError),
+            ):
+                kmr.main()
+
+    def test_prometheus_client_closes_port_forward_on_startup_exception(self) -> None:
+        """PrometheusClient._ensure_connection terminates/closes _pf_proc if startup raises."""
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        with (
+            mock.patch("metrics.prometheus.subprocess.Popen", return_value=fake_proc),
+            mock.patch(
+                "metrics.prometheus.wait_for_kubectl_port_forward",
+                side_effect=RuntimeError("port-forward handshake crashed"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "port-forward handshake crashed"):
+                PrometheusClient(prometheus_url=None, namespace="ch-f6")
+        fake_proc.terminate.assert_called_once()
+        fake_proc.wait.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

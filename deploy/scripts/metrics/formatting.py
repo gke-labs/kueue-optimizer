@@ -22,6 +22,17 @@ import re
 MAX_TERMINAL_WIDTH = 120
 
 
+def format_histogram_reset_warning(warnings: list[str], subject: str = "histogram series") -> str:
+    """Format a concise multi-series counter-reset warning line for 2-snapshot histogram queries."""
+    preview = ", ".join(warnings[:3])
+    more = ", ..." if len(warnings) > 3 else ""
+    return (
+        f"    WARNING: Counter reset detected between baseline and end snapshots for "
+        f"{len(warnings)} {subject} ({preview}{more}); "
+        "pre-restart observations after start_epoch are omitted (2-snapshot instant query)."
+    )
+
+
 def _wrap_single_line(line: str, width: int) -> list[str]:
     """Wraps a single line to at most `width` characters at natural boundaries."""
     if len(line) <= width or width <= 0:

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import math
 import sys
 
 from chamber.parsers import (  # noqa: F401
@@ -61,9 +62,12 @@ from metrics import (  # noqa: F401
     extract_observed_gauge_timestamps,
     extract_workload_podset_slices,
     extract_workload_resource_size_and_cfg_duration as _extract_workload_resource_size_and_cfg_duration,
+    format_histogram_reset_warning,
     format_labels,
     histogram_quantile_from_buckets,
+    index_series_by_name,
     load_or_fetch_cluster_snapshot,
+    merge_instant_counter_samples,
     print_table,
     priority_sort_key as _priority_sort_key,
     raw_series_identity as _raw_series_identity,
@@ -121,6 +125,17 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if not math.isfinite(args.start_epoch) or not math.isfinite(args.end_epoch):
+        raise ValueError(
+            f"start_epoch ({args.start_epoch}) and end_epoch ({args.end_epoch}) must be finite."
+        )
+    if args.end_epoch < args.start_epoch:
+        raise ValueError(
+            f"end_epoch ({args.end_epoch}) must be >= start_epoch ({args.start_epoch})."
+        )
+    if not math.isfinite(args.step) or args.step <= 0.0:
+        raise ValueError(f"step ({args.step}) must be > 0.")
+
     start_dt = datetime.fromtimestamp(args.start_epoch, tz=timezone.utc)
     end_dt = datetime.fromtimestamp(args.end_epoch, tz=timezone.utc)
     duration_sec = max(0.0, args.end_epoch - args.start_epoch)
@@ -174,32 +189,29 @@ def main() -> int:
             query_end,
             step=effective_step,
         )
-        range_by_name: dict[str, list[dict]] = {}
-        for s in all_range_series:
-            mname = s.get("metric", {}).get("__name__", "")
-            if mname:
-                range_by_name.setdefault(mname, []).append(s)
+        range_by_name = index_series_by_name(all_range_series)
 
         print("  [3/4] Fetching Histogram buckets & counts from Prometheus...", flush=True)
-        end_hist_series = client.query_instant(
-            '{__name__=~"kueue_.*_(bucket|sum|count)"}',
+        end_instant_series = client.query_instant(
+            '{__name__=~"kueue_.*_(bucket|sum|count)|(?:kueue|multikueue)_.*_total"}',
             query_end,
         )
-        end_hist_by_name: dict[str, list[dict]] = {}
-        for s in end_hist_series:
-            mname = s.get("metric", {}).get("__name__", "")
-            if mname:
-                end_hist_by_name.setdefault(mname, []).append(s)
+        end_hist_series: list[dict] = []
+        end_counter_series: list[dict] = []
+        for s in end_instant_series:
+            mname = str((s.get("metric") or {}).get("__name__") or "")
+            if mname.endswith(("_bucket", "_sum", "_count")):
+                end_hist_series.append(s)
+            elif mname.endswith("_total"):
+                end_counter_series.append(s)
+        end_hist_by_name = index_series_by_name(end_hist_series)
+        merge_instant_counter_samples(range_by_name, end_counter_series)
 
         start_hist_series = client.query_instant(
             '{__name__=~"kueue_.*_(bucket|sum|count)"}',
             baseline_time,
         )
-        start_hist_by_name: dict[str, list[dict]] = {}
-        for s in start_hist_series:
-            mname = s.get("metric", {}).get("__name__", "")
-            if mname:
-                start_hist_by_name.setdefault(mname, []).append(s)
+        start_hist_by_name = index_series_by_name(start_hist_series)
     finally:
         client.close()
 
@@ -293,13 +305,7 @@ def main() -> int:
     print("=== 3. Kueue Histogram Metrics (P50, P90, MAX, AVG, COUNT, Bucket Distribution) ===")
     print("    Ref: https://kueue.sigs.k8s.io/docs/reference/metrics/")
     if histogram_reset_warnings:
-        preview = ", ".join(histogram_reset_warnings[:3])
-        more = ", ..." if len(histogram_reset_warnings) > 3 else ""
-        print(
-            f"    WARNING: Counter reset detected between baseline and end snapshots for "
-            f"{len(histogram_reset_warnings)} histogram series ({preview}{more}); "
-            "pre-restart observations after start_epoch are omitted (2-snapshot instant query)."
-        )
+        print(format_histogram_reset_warning(histogram_reset_warnings, "histogram series"))
     print("")
     if histogram_rows:
         print_table(
@@ -359,13 +365,7 @@ def main() -> int:
     print("=== 5.2 Wait Time Across All ClusterQueues per Workload Priority (P50, P90, P99, AVG) ===")
     print("    Note: ADMISSIONS counts every admission observation (including re-admissions after preemption/eviction), not unique workloads.")
     if wait_time_reset_warnings:
-        preview = ", ".join(wait_time_reset_warnings[:3])
-        more = ", ..." if len(wait_time_reset_warnings) > 3 else ""
-        print(
-            f"    WARNING: Counter reset detected between baseline and end snapshots for "
-            f"{len(wait_time_reset_warnings)} priority series ({preview}{more}); "
-            "pre-restart observations after start_epoch are omitted (2-snapshot instant query)."
-        )
+        print(format_histogram_reset_warning(wait_time_reset_warnings, "priority series"))
     print("")
     if wait_time_prio_rows:
         print_table(
@@ -407,4 +407,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
