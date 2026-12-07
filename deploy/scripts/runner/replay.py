@@ -1926,28 +1926,12 @@ def run_scenario_replay(
     mgr._retired_serving_workloads = {}
     mgr._node_capacity_timeline = []
 
-    def _extract_node_alloc(node_doc: dict[str, Any] | None) -> dict[str, float]:
-        if not isinstance(node_doc, dict):
-            return {}
-        st_blk = node_doc.get("status") or {}
-        alloc_blk = st_blk.get("allocatable") or st_blk.get("capacity") or {}
-        if not isinstance(alloc_blk, dict):
-            return {}
-        out: dict[str, float] = {}
-        for rk, rv in alloc_blk.items():
-            if rk == "ephemeral-storage":
-                continue
-            val = parse_k8s_quantity(rv, rk)
-            if val > 0.0:
-                out[str(rk)] = val
-        return out
-
     live_node_alloc: dict[str, dict[str, float]] = {}
     for n_doc in bundle.nodes:
         if not isinstance(n_doc, dict):
             continue
         n_name = str((n_doc.get("metadata") or {}).get("name") or "")
-        n_alloc = _extract_node_alloc(n_doc)
+        n_alloc = extract_node_alloc(n_doc)
         if n_name and n_alloc:
             live_node_alloc[n_name] = n_alloc
 
@@ -3078,7 +3062,7 @@ def run_scenario_replay(
                         ):
                             # An Update changes the timeline only when its raw payload carried capacity,
                             # which is also the only case where replay patches it onto the node.
-                            new_alloc = _extract_node_alloc(ie.manifest)
+                            new_alloc = extract_node_alloc(ie.manifest)
                             if new_alloc and new_alloc != live_node_alloc.get(ie.name):
                                 live_node_alloc[ie.name] = new_alloc
                                 _record_node_capacity_snapshot(time.time())
