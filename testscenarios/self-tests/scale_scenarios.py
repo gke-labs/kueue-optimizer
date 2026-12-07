@@ -29,29 +29,20 @@ Covers:
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
+import sys
 from typing import Any
+
+_TESTSCENARIOS_DIR = Path(__file__).resolve().parent.parent
+if str(_TESTSCENARIOS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTSCENARIOS_DIR))
+
+from scenario_gen_common import KWOK_FAKE_TOLERATION, TOPOLOGY_LEVELS, make_kwok_node  # noqa: E402
 
 DEFAULT_FLAVOR = "st-tpu-flavor"
 DEFAULT_TOPOLOGY = "st-slice-topology"
 DEFAULT_NS = "st-workloads"
 DEFAULT_ACCEL_LABEL = "tpu-v7x-st"
-
-TOPOLOGY_LEVELS = [
-    "cloud.google.com/gce-topology-block",
-    "cloud.google.com/gke-tpu-partition-4x4x4-id",
-    "cloud.google.com/gke-tpu-partition-2x4x4-id",
-    "cloud.google.com/gke-tpu-partition-2x2x4-id",
-    "cloud.google.com/gke-tpu-partition-2x2x2-id",
-    "cloud.google.com/gke-tpu-partition-2x2x1-id",
-    "kubernetes.io/hostname",
-]
-
-KWOK_FAKE_TOLERATION = {
-    "key": "kwok.x-k8s.io/node",
-    "operator": "Equal",
-    "value": "fake",
-    "effect": "NoSchedule",
-}
 
 
 def _scale_node_labels(idx: int, *, with_topology: bool, accel_label: str = DEFAULT_ACCEL_LABEL) -> dict[str, str]:
@@ -96,44 +87,15 @@ def _make_scale_node(
 ) -> dict[str, Any]:
     node_name = f"st-node-{idx:03d}"
     labels = _scale_node_labels(idx, with_topology=with_topology, accel_label=accel_label)
-    cap: dict[str, str] = {
-        "cpu": str(cpu_per_node),
-        "memory": f"{mem_gi_per_node}Gi",
-        "pods": str(pods_per_node),
-        "google.com/tpu": str(tpu_per_node),
-    }
-    annotations: dict[str, str] = {
-        "kwok.x-k8s.io/node": "fake",
-        "node.alpha.kubernetes.io/ttl": "0",
-        "kueue-optimizer.gke.io/node-cpu": str(cpu_per_node),
-        "kueue-optimizer.gke.io/node-memory": f"{mem_gi_per_node}Gi",
-        "kueue-optimizer.gke.io/node-pods": str(pods_per_node),
-        "kueue-optimizer.gke.io/node-accel-resource": "google.com/tpu",
-        "kueue-optimizer.gke.io/node-accel-count": str(tpu_per_node),
-    }
-    return {
-        "apiVersion": "v1",
-        "kind": "Node",
-        "metadata": {
-            "name": node_name,
-            "uid": det_uid_fn(f"node:{node_name}"),
-            "labels": labels,
-            "annotations": annotations,
-        },
-        "spec": {},
-        "status": {
-            "capacity": dict(cap),
-            "allocatable": dict(cap),
-            "conditions": [
-                {
-                    "type": "Ready",
-                    "status": "True",
-                    "reason": "KubeletReady",
-                    "message": "kwok kubelet is posting ready status",
-                }
-            ],
-        },
-    }
+    return make_kwok_node(
+        name=node_name,
+        uid=det_uid_fn(f"node:{node_name}"),
+        labels=labels,
+        cpu=cpu_per_node,
+        mem_gi=mem_gi_per_node,
+        pods=pods_per_node,
+        accel_count=tpu_per_node,
+    )
 
 
 def _build_tas_podset_assignment(

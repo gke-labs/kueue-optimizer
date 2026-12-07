@@ -34,7 +34,15 @@ Covers Categories 17 & 18 (`st81`–`st90`):
 
 from __future__ import annotations
 
+from pathlib import Path
+import sys
 from typing import Any, Callable
+
+_TESTSCENARIOS_DIR = Path(__file__).resolve().parent.parent
+if str(_TESTSCENARIOS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTSCENARIOS_DIR))
+
+from scenario_gen_common import KWOK_FAKE_TOLERATION, make_kwok_node  # noqa: E402
 
 
 DEFAULT_NS = "st-workloads"
@@ -52,54 +60,28 @@ def _make_node(
     mem_gi_per_node: int = 64,
 ) -> dict[str, Any]:
     name = f"st-node-{idx:02d}"
-    return {
-        "apiVersion": "v1",
-        "kind": "Node",
-        "metadata": {
-            "name": name,
-            "uid": det_uid_fn(f"node:{name}"),
-            "labels": {
-                "beta.kubernetes.io/arch": "amd64",
-                "beta.kubernetes.io/os": "linux",
-                "kubernetes.io/arch": "amd64",
-                "kubernetes.io/hostname": name,
-                "kubernetes.io/os": "linux",
-                "kubernetes.io/role": "agent",
-                "node-role.kubernetes.io/agent": "",
-                "type": "kwok",
-                "kueue-optimizer.gke.io/node-role": "agent",
-                "cloud.google.com/gke-tpu-accelerator": DEFAULT_ACCEL_LABEL,
-            },
-            "annotations": {
-                "kwok.x-k8s.io/node": "fake",
-                "node.alpha.kubernetes.io/ttl": "0",
-            },
+    return make_kwok_node(
+        name=name,
+        uid=det_uid_fn(f"node:{name}"),
+        labels={
+            "beta.kubernetes.io/arch": "amd64",
+            "beta.kubernetes.io/os": "linux",
+            "kubernetes.io/arch": "amd64",
+            "kubernetes.io/hostname": name,
+            "kubernetes.io/os": "linux",
+            "kubernetes.io/role": "agent",
+            "node-role.kubernetes.io/agent": "",
+            "type": "kwok",
+            "kueue-optimizer.gke.io/node-role": "agent",
+            "cloud.google.com/gke-tpu-accelerator": DEFAULT_ACCEL_LABEL,
         },
-        "spec": {},
-        "status": {
-            "phase": "Running",
-            "capacity": {
-                "cpu": str(cpu_per_node),
-                "memory": f"{mem_gi_per_node}Gi",
-                "pods": "110",
-                "google.com/tpu": str(tpu_per_node),
-            },
-            "allocatable": {
-                "cpu": str(cpu_per_node),
-                "memory": f"{mem_gi_per_node}Gi",
-                "pods": "110",
-                "google.com/tpu": str(tpu_per_node),
-            },
-            "conditions": [
-                {
-                    "type": "Ready",
-                    "status": "True",
-                    "reason": "KubeletReady",
-                    "message": "kubelet is posting ready status",
-                }
-            ],
-        },
-    }
+        cpu=cpu_per_node,
+        mem_gi=mem_gi_per_node,
+        accel_count=tpu_per_node,
+        include_node_resource_annotations=False,
+        include_phase=True,
+        ready_message="kubelet is posting ready status",
+    )
 
 
 def _make_deployment_obj(
@@ -159,14 +141,7 @@ def _make_deployment_obj(
             },
             "spec": {
                 "restartPolicy": "Always",
-                "tolerations": [
-                    {
-                        "key": "kwok.x-k8s.io/node",
-                        "operator": "Equal",
-                        "value": "fake",
-                        "effect": "NoSchedule",
-                    }
-                ],
+                "tolerations": [dict(KWOK_FAKE_TOLERATION)],
                 "containers": [
                     {
                         "name": "serving",

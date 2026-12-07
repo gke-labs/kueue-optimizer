@@ -25,9 +25,28 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 import copy
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
+from pathlib import Path
+import sys
 from typing import Any, NamedTuple
+
+_TESTSCENARIOS_DIR = Path(__file__).resolve().parent.parent
+if str(_TESTSCENARIOS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTSCENARIOS_DIR))
+
+from scenario_gen_common import (  # noqa: E402
+    KWOK_FAKE_TOLERATION,
+    TOPOLOGY_LEVELS,
+    det_uid,
+    fmt_ts as _common_fmt_ts,
+    fmt_ts_offset as _common_fmt_ts_offset,
+    make_kueue_configuration,
+    make_kwok_node,
+    ready_condition as _ready_condition,
+)
+
+make_configuration = make_kueue_configuration
 
 JsonObj = dict[str, Any]
 
@@ -70,34 +89,15 @@ MANAGER_CQ_MEM_GI_QUOTA = 2048
 INFINITE_DURATION_SEC = 864000.0
 
 RACK_LEVEL = "cloud.google.com/gke-tpu-partition-2x2x4-id"  # One 4-node rack: the level TAS scenarios pack against.
-TOPOLOGY_LEVELS = [
-    "cloud.google.com/gce-topology-block",
-    "cloud.google.com/gke-tpu-partition-4x4x4-id",
-    "cloud.google.com/gke-tpu-partition-2x4x4-id",
-    RACK_LEVEL,
-    "cloud.google.com/gke-tpu-partition-2x2x2-id",
-    "cloud.google.com/gke-tpu-partition-2x2x1-id",
-    "kubernetes.io/hostname",
-]
-
-KWOK_FAKE_TOLERATION = {
-    "key": "kwok.x-k8s.io/node",
-    "operator": "Equal",
-    "value": "fake",
-    "effect": "NoSchedule",
-}
 
 
 def fmt_ts(offset_sec: float) -> str:
-    return fmt_ts_offset(max(0.0, float(offset_sec)))
+    return _common_fmt_ts(BASE_TIME, offset_sec)
 
 
 def fmt_ts_offset(offset_sec: float) -> str:
     """Format `BASE_TIME + offset_sec` as RFC3339 UTC, allowing negative offsets for pre-t0 timestamps."""
-    dt = BASE_TIME + timedelta(seconds=float(offset_sec))
-    if dt.microsecond:
-        return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _common_fmt_ts_offset(BASE_TIME, offset_sec)
 
 
 def _fmt_dur_str(duration_sec: float) -> str:
@@ -105,11 +105,6 @@ def _fmt_dur_str(duration_sec: float) -> str:
     if val.is_integer():
         return str(int(val))
     return f"{val:g}"
-
-
-def det_uid(seed_str: str) -> str:
-    h = hashlib.sha256(seed_str.encode("utf-8")).hexdigest()[:32]
-    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
 
 
 @dataclass
@@ -197,46 +192,11 @@ def _kueue_object(kind: str, uid_prefix: str, name: str, **body: Any) -> JsonObj
     }
 
 
-def make_configuration(
-    *,
-    fair_sharing_strategies: Iterable[str] | None = None,
-    admission_fair_sharing: JsonObj | None = None,
-    wait_for_pods_ready: JsonObj | None = None,
-    multi_kueue: JsonObj | None = None,
-    feature_gates: dict[str, bool] | None = None,
-) -> JsonObj:
-    """Build a `config.kueue.x-k8s.io/v1beta2` `Configuration` object for `infra.json`."""
-    cfg: JsonObj = {
-        "apiVersion": "config.kueue.x-k8s.io/v1beta2",
-        "kind": "Configuration",
-    }
-    if fair_sharing_strategies is not None:
-        cfg["fairSharing"] = {"preemptionStrategies": list(fair_sharing_strategies)}
-    if admission_fair_sharing is not None:
-        cfg["admissionFairSharing"] = dict(admission_fair_sharing)
-    if wait_for_pods_ready is not None:
-        cfg["waitForPodsReady"] = dict(wait_for_pods_ready)
-    if multi_kueue is not None:
-        cfg["multiKueue"] = dict(multi_kueue)
-    if feature_gates:
-        cfg["featureGates"] = dict(feature_gates)
-    return cfg
-
-
 def make_namespace() -> JsonObj:
     return {
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": DEFAULT_NS, "uid": det_uid(f"ns:{DEFAULT_NS}")},
-    }
-
-
-def _ready_condition(ready: bool) -> JsonObj:
-    return {
-        "type": "Ready",
-        "status": "True" if ready else "False",
-        "reason": "KubeletReady" if ready else "KubeletNotReady",
-        "message": "kwok kubelet is posting ready status" if ready else "simulated node failure",
     }
 
 
@@ -276,36 +236,16 @@ def make_node(
                 "cloud.google.com/gke-tpu-partition-2x2x1-id": f"{c_tag}-p221-{node:02d}",
             }
         )
-    capacity = {
-        "cpu": str(NODE_CPU),
-        "memory": f"{NODE_MEM_GI}Gi",
-        "pods": str(NODE_PODS),
-        TPU_RESOURCE: str(NODE_TPU),
-    }
-    return {
-        "apiVersion": "v1",
-        "kind": "Node",
-        "metadata": {
-            "name": name,
-            "uid": det_uid(f"{worker.name}:node:{name}"),
-            "labels": labels,
-            "annotations": {
-                "kwok.x-k8s.io/node": "fake",
-                "node.alpha.kubernetes.io/ttl": "0",
-                "kueue-optimizer.gke.io/node-cpu": str(NODE_CPU),
-                "kueue-optimizer.gke.io/node-memory": f"{NODE_MEM_GI}Gi",
-                "kueue-optimizer.gke.io/node-pods": str(NODE_PODS),
-                "kueue-optimizer.gke.io/node-accel-resource": TPU_RESOURCE,
-                "kueue-optimizer.gke.io/node-accel-count": str(NODE_TPU),
-            },
-        },
-        "spec": {},
-        "status": {
-            "capacity": dict(capacity),
-            "allocatable": dict(capacity),
-            "conditions": [_ready_condition(True)],
-        },
-    }
+    return make_kwok_node(
+        name=name,
+        uid=det_uid(f"{worker.name}:node:{name}"),
+        labels=labels,
+        cpu=NODE_CPU,
+        mem_gi=NODE_MEM_GI,
+        pods=NODE_PODS,
+        accel_resource=TPU_RESOURCE,
+        accel_count=NODE_TPU,
+    )
 
 
 def make_topology() -> JsonObj:

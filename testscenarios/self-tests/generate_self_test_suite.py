@@ -51,9 +51,8 @@ Usage:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
-import json
 from pathlib import Path
 import sys
 from typing import Any
@@ -61,7 +60,7 @@ from typing import Any
 SUITE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SUITE_DIR.parent.parent
 DEPLOY_SCRIPTS_DIR = REPO_ROOT / "deploy" / "scripts"
-for _p in (SUITE_DIR, DEPLOY_SCRIPTS_DIR):
+for _p in (SUITE_DIR, SUITE_DIR.parent, DEPLOY_SCRIPTS_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
@@ -71,6 +70,15 @@ from full_anonymization_scenarios import FULL_ANONYMIZATION_PAIRINGS, build_full
 from hashing_scenarios import HASHING_SCENARIO_PAIRINGS, build_hashing_5_scenarios
 from kueue_config_scenarios import KUEUE_CONFIG_PAIRINGS, build_kueue_config_5_scenarios
 from scale_scenarios import SCALE_SCENARIO_PAIRINGS, build_scale_15_scenarios
+from scenario_gen_common import (  # noqa: E402
+    KWOK_FAKE_TOLERATION,
+    TOPOLOGY_LEVELS,
+    det_uid,
+    fmt_ts as _common_fmt_ts,
+    format_jsonl,
+    make_kwok_node,
+    write_text_if_changed,
+)
 from scenario_readme import (
     CHAMBER_LENGTH_WARNING_BEGIN,
     CHAMBER_LENGTH_WARNING_END,
@@ -85,27 +93,9 @@ DEFAULT_TOPOLOGY = "st-slice-topology"
 DEFAULT_NS = "st-workloads"
 DEFAULT_ACCEL_LABEL = "tpu-v7x-st"
 
-TOPOLOGY_LEVELS = [
-    "cloud.google.com/gce-topology-block",
-    "cloud.google.com/gke-tpu-partition-4x4x4-id",
-    "cloud.google.com/gke-tpu-partition-2x4x4-id",
-    "cloud.google.com/gke-tpu-partition-2x2x4-id",
-    "cloud.google.com/gke-tpu-partition-2x2x2-id",
-    "cloud.google.com/gke-tpu-partition-2x2x1-id",
-    "kubernetes.io/hostname",
-]
-
 
 def fmt_ts(offset_sec: float) -> str:
-    dt = BASE_TIME + timedelta(seconds=max(0.0, float(offset_sec)))
-    if dt.microsecond:
-        return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def det_uid(seed_str: str) -> str:
-    h = hashlib.sha256(seed_str.encode("utf-8")).hexdigest()[:32]
-    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+    return _common_fmt_ts(BASE_TIME, offset_sec)
 
 
 def make_infra_event(obj: dict[str, Any], offset_sec: float = 0.0, event_type: str = "New") -> dict[str, Any]:
@@ -150,46 +140,15 @@ def make_node(
                 "cloud.google.com/gke-tpu-partition-2x2x1-id": f"b{block_idx:02d}-c{cube_idx:02d}-p221-{local_idx:02d}",
             }
         )
-    cap: dict[str, str] = {
-        "cpu": str(cpu_per_node),
-        "memory": f"{mem_gi_per_node}Gi",
-        "pods": str(pods_per_node),
-    }
-    annotations: dict[str, str] = {
-        "kwok.x-k8s.io/node": "fake",
-        "node.alpha.kubernetes.io/ttl": "0",
-        "kueue-optimizer.gke.io/node-cpu": str(cpu_per_node),
-        "kueue-optimizer.gke.io/node-memory": f"{mem_gi_per_node}Gi",
-        "kueue-optimizer.gke.io/node-pods": str(pods_per_node),
-    }
-    if tpu_per_node > 0:
-        cap["google.com/tpu"] = str(tpu_per_node)
-        annotations["kueue-optimizer.gke.io/node-accel-resource"] = "google.com/tpu"
-        annotations["kueue-optimizer.gke.io/node-accel-count"] = str(tpu_per_node)
-
-    return {
-        "apiVersion": "v1",
-        "kind": "Node",
-        "metadata": {
-            "name": node_name,
-            "uid": det_uid(f"node:{node_name}"),
-            "labels": labels,
-            "annotations": annotations,
-        },
-        "spec": {},
-        "status": {
-            "capacity": dict(cap),
-            "allocatable": dict(cap),
-            "conditions": [
-                {
-                    "type": "Ready",
-                    "status": "True",
-                    "reason": "KubeletReady",
-                    "message": "kwok kubelet is posting ready status",
-                }
-            ],
-        },
-    }
+    return make_kwok_node(
+        name=node_name,
+        uid=det_uid(f"node:{node_name}"),
+        labels=labels,
+        cpu=cpu_per_node,
+        mem_gi=mem_gi_per_node,
+        pods=pods_per_node,
+        accel_count=tpu_per_node if tpu_per_node > 0 else None,
+    )
 
 
 def make_namespace(name: str = DEFAULT_NS) -> dict[str, Any]:
@@ -391,14 +350,6 @@ def make_local_queue(name: str, cluster_queue: str, namespace: str = DEFAULT_NS)
             "clusterQueue": cluster_queue,
         },
     }
-
-
-KWOK_FAKE_TOLERATION = {
-    "key": "kwok.x-k8s.io/node",
-    "operator": "Equal",
-    "value": "fake",
-    "effect": "NoSchedule",
-}
 
 
 def _build_jobset_object(
@@ -4916,8 +4867,7 @@ def generate_master_readme(scenarios: list[ScenarioSpec]) -> str:
 
 
 def _format_jsonl(records: list[dict[str, Any]]) -> str:
-    lines = [json.dumps(r, separators=(",", ":"), sort_keys=False) for r in records]
-    return "\n".join(lines) + ("\n" if lines else "")
+    return format_jsonl(records)
 
 
 def build_expected_suite_files() -> dict[Path, str]:
@@ -5052,11 +5002,8 @@ def main() -> None:
 
     written = 0
     for path, content in expected.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.is_file() and path.read_text(encoding="utf-8") == content:
-            continue
-        path.write_text(content, encoding="utf-8")
-        written += 1
+        if write_text_if_changed(path, content):
+            written += 1
 
     print(
         f"Generated {len(expected)} suite artifacts across {num_scenarios} scenarios in {rel_suite} "

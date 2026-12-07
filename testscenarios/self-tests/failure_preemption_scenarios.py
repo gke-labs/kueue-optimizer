@@ -32,19 +32,20 @@ Covers:
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import sys
 from typing import Any
+
+_TESTSCENARIOS_DIR = Path(__file__).resolve().parent.parent
+if str(_TESTSCENARIOS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTSCENARIOS_DIR))
+
+from scenario_gen_common import KWOK_FAKE_TOLERATION, make_kwok_node  # noqa: E402
 
 DEFAULT_FLAVOR = "st-tpu-flavor"
 DEFAULT_TOPOLOGY = "st-slice-topology"
 DEFAULT_NS = "st-workloads"
 DEFAULT_ACCEL_LABEL = "tpu-v7x-st"
-
-KWOK_FAKE_TOLERATION = {
-    "key": "kwok.x-k8s.io/node",
-    "operator": "Equal",
-    "value": "fake",
-    "effect": "NoSchedule",
-}
 
 
 def _make_tas_or_plain_node(
@@ -87,55 +88,18 @@ def _make_tas_or_plain_node(
                 "cloud.google.com/gke-tpu-partition-2x2x1-id": f"b{block_idx:02d}-c{cube_idx:02d}-p221-{idx:02d}",
             }
         )
-    cap: dict[str, str] = {
-        "cpu": str(cpu_per_node),
-        "memory": f"{mem_gi_per_node}Gi",
-        "pods": str(pods_per_node),
-        "google.com/tpu": str(tpu_per_node),
-    }
-    annotations: dict[str, str] = {
-        "kwok.x-k8s.io/node": "fake",
-        "node.alpha.kubernetes.io/ttl": "0",
-        "kueue-optimizer.gke.io/node-cpu": str(cpu_per_node),
-        "kueue-optimizer.gke.io/node-memory": f"{mem_gi_per_node}Gi",
-        "kueue-optimizer.gke.io/node-pods": str(pods_per_node),
-        "kueue-optimizer.gke.io/node-accel-resource": "google.com/tpu",
-        "kueue-optimizer.gke.io/node-accel-count": str(tpu_per_node),
-    }
-    if ready_status != "True":
-        annotations["kueue-optimizer.gke.io/node-failed"] = "true"
-    spec: dict[str, Any] = {}
-    if unschedulable:
-        spec["unschedulable"] = True
-    if extra_taints:
-        spec["taints"] = [dict(t) for t in extra_taints]
-    return {
-        "apiVersion": "v1",
-        "kind": "Node",
-        "metadata": {
-            "name": node_name,
-            "uid": det_uid_fn(f"node:{node_name}"),
-            "labels": labels,
-            "annotations": annotations,
-        },
-        "spec": spec,
-        "status": {
-            "capacity": dict(cap),
-            "allocatable": dict(cap),
-            "conditions": [
-                {
-                    "type": "Ready",
-                    "status": ready_status,
-                    "reason": "KubeletReady" if ready_status == "True" else "KubeletNotReady",
-                    "message": (
-                        "kwok kubelet is posting ready status"
-                        if ready_status == "True"
-                        else "simulated node failure"
-                    ),
-                }
-            ],
-        },
-    }
+    return make_kwok_node(
+        name=node_name,
+        uid=det_uid_fn(f"node:{node_name}"),
+        labels=labels,
+        cpu=cpu_per_node,
+        mem_gi=mem_gi_per_node,
+        pods=pods_per_node,
+        accel_count=tpu_per_node,
+        ready_status=ready_status,
+        unschedulable=unschedulable,
+        extra_taints=extra_taints,
+    )
 
 
 def _make_batch_job_and_exec_events(

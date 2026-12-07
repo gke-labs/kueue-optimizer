@@ -29,35 +29,27 @@ Covers Category 20 (`st96`–`st98`):
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
 from typing import Any, Callable
 
+_TESTSCENARIOS_DIR = Path(__file__).resolve().parent.parent
+if str(_TESTSCENARIOS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTSCENARIOS_DIR))
+
+from scenario_gen_common import (  # noqa: E402
+    KWOK_FAKE_TOLERATION as KWOK_TOLERATION,
+    TOPOLOGY_LEVELS,
+    fmt_ts as _common_fmt_ts,
+    make_kwok_node as _common_make_kwok_node,
+)
 
 FULL_ANON_BASE_TIME = datetime(2026, 8, 1, 0, 0, 0, tzinfo=timezone.utc)
 
-TOPOLOGY_LEVELS = [
-    "cloud.google.com/gce-topology-block",
-    "cloud.google.com/gke-tpu-partition-4x4x4-id",
-    "cloud.google.com/gke-tpu-partition-2x4x4-id",
-    "cloud.google.com/gke-tpu-partition-2x2x4-id",
-    "cloud.google.com/gke-tpu-partition-2x2x2-id",
-    "cloud.google.com/gke-tpu-partition-2x2x1-id",
-    "kubernetes.io/hostname",
-]
-
-KWOK_TOLERATION = {
-    "key": "kwok.x-k8s.io/node",
-    "operator": "Equal",
-    "value": "fake",
-    "effect": "NoSchedule",
-}
-
 
 def _fmt_ts(offset_sec: float) -> str:
-    dt = FULL_ANON_BASE_TIME + timedelta(seconds=max(0.0, float(offset_sec)))
-    if dt.microsecond:
-        return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _common_fmt_ts(FULL_ANON_BASE_TIME, offset_sec)
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -98,47 +90,15 @@ def _make_kwok_node(
     if extra_labels:
         labels.update(extra_labels)
 
-    annotations: dict[str, str] = {
-        "kwok.x-k8s.io/node": "fake",
-        "node.alpha.kubernetes.io/ttl": "0",
-        "kueue-optimizer.gke.io/node-cpu": str(cpu),
-        "kueue-optimizer.gke.io/node-memory": f"{mem_gi}Gi",
-        "kueue-optimizer.gke.io/node-pods": "110",
-    }
-    resources: dict[str, str] = {
-        "cpu": str(cpu),
-        "memory": f"{mem_gi}Gi",
-        "pods": "110",
-    }
-    if tpu is not None:
-        annotations["kueue-optimizer.gke.io/node-accel-resource"] = "google.com/tpu"
-        annotations["kueue-optimizer.gke.io/node-accel-count"] = str(tpu)
-        resources["google.com/tpu"] = str(tpu)
-
-    return {
-        "apiVersion": "v1",
-        "kind": "Node",
-        "metadata": {
-            "name": name,
-            "uid": det_uid_fn(f"node:{name}"),
-            "labels": labels,
-            "annotations": annotations,
-        },
-        "spec": {},
-        "status": {
-            "phase": "Running",
-            "capacity": dict(resources),
-            "allocatable": dict(resources),
-            "conditions": [
-                {
-                    "type": "Ready",
-                    "status": "True",
-                    "reason": "KubeletReady",
-                    "message": "kwok kubelet is posting ready status",
-                }
-            ],
-        },
-    }
+    return _common_make_kwok_node(
+        name=name,
+        uid=det_uid_fn(f"node:{name}"),
+        labels=labels,
+        cpu=cpu,
+        mem_gi=mem_gi,
+        accel_count=tpu,
+        include_phase=True,
+    )
 
 
 def _make_ns(det_uid_fn: Callable[[str], str], name: str, extra_labels: dict[str, str] | None = None) -> dict[str, Any]:
