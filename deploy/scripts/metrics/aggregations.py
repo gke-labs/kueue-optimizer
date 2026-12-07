@@ -227,17 +227,19 @@ def report_counter(
     step: float,
     window_sec: float = 30.0,
 ) -> list[tuple[str, str, str, str, str, str]]:
-    """Computes P50, P90, P99, and AVG of the 30-second sliding-window counter increase."""
-    rows: list[tuple[str, str, str, str, str, str]] = []
+    """Computes P50, P90, P99, and AVG of the sliding-window counter increase."""
+    eff_step = step if step > 0 and math.isfinite(step) else 1.0
+    num_steps = max(1, int(round((end - start) / eff_step)) + 1)
+    eval_times = [start + i * eff_step for i in range(num_steps)]
 
-    num_steps = max(1, int(round((end - start) / step)) + 1)
-    eval_times = [start + i * step for i in range(num_steps)]
-
+    group_increases: dict[str, list[float]] = {}
+    group_totals: dict[str, float] = {}
     for series in series_list:
-        lbl_str = format_labels(series.get("metric", {}))
         pts = build_monotonic_counter_points(series.get("values", []))
         if not pts:
             continue
+        lbl_str = format_labels(series.get("metric", {}))
+        increases = group_increases.setdefault(lbl_str, [0.0] * len(eval_times))
 
         # Determine baseline strictly before `start`: if the series was only created
         # at or after `start`, its pre-creation value is 0.0.
@@ -246,20 +248,26 @@ def report_counter(
         start_idx = bisect_right(ts_list, start - 1e-9) - 1
         baseline_at_start = val_list[start_idx] if start_idx >= 0 else 0.0
 
-        def value_at(t: float) -> float:
-            idx = bisect_right(ts_list, t) - 1
-            return val_list[idx] if idx >= 0 else baseline_at_start
+        def _value_at(
+            t: float,
+            _ts: list[float] = ts_list,
+            _vals: list[float] = val_list,
+            _base: float = baseline_at_start,
+        ) -> float:
+            idx = bisect_right(_ts, t + 1e-9) - 1
+            return _vals[idx] if idx >= 0 else _base
 
-        increases_30s: list[float] = []
-        for t in eval_times:
-            cur_val = value_at(t)
+        for idx_t, t in enumerate(eval_times):
+            cur_val = _value_at(t)
             prev_t = t - window_sec
-            prev_val = baseline_at_start if prev_t < start else value_at(prev_t)
-            inc = max(0.0, cur_val - prev_val)
-            increases_30s.append(inc)
+            prev_val = baseline_at_start if prev_t < start - 1e-9 else _value_at(prev_t)
+            increases[idx_t] += max(0.0, cur_val - prev_val)
 
-        total_inc = max(0.0, val_list[-1] - baseline_at_start)
-        stats = summarize_samples(increases_30s)
+        group_totals[lbl_str] = group_totals.get(lbl_str, 0.0) + max(0.0, val_list[-1] - baseline_at_start)
+
+    rows: list[tuple[str, str, str, str, str, str]] = []
+    for lbl_str in sorted(group_increases.keys()):
+        stats = summarize_samples(group_increases[lbl_str])
         if stats is None:
             continue
         p50, p90, p99, avg = stats
@@ -269,9 +277,9 @@ def report_counter(
             format_num(p90),
             format_num(p99),
             format_num(avg),
-            format_num(total_inc),
+            format_num(group_totals[lbl_str]),
         ))
-    return sorted(rows, key=lambda r: r[0])
+    return rows
 
 
 def _parse_histogram_bucket_map(

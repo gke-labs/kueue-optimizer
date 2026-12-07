@@ -1163,5 +1163,55 @@ class TestMultiKueueAndAggregationsRound2Fixes(unittest.TestCase):
         self.assertEqual(rec_by_ts.get(130.0), "8")
 
 
+class TestMetricsRound3Fixes(unittest.TestCase):
+    def test_F1_report_counter_merges_restarted_series_guards_step_and_float_grid(self) -> None:
+        """F1: report_counter merges series sharing formatted labels, guards step<=0, and tolerates float grid rounding."""
+        # Controller Pod restarted at t=1020: pod-0 had baseline 10 -> 15; pod-1 started at 0 -> 4.
+        series = [
+            {
+                "metric": {
+                    "__name__": "kueue_admitted_workloads_total",
+                    "cluster_queue": "cq-a",
+                    "instance": "pod-0:8080",
+                    "replica_role": "leader",
+                },
+                "values": [[999.0, "10"], [1010.0, "15"]],
+            },
+            {
+                "metric": {
+                    "__name__": "kueue_admitted_workloads_total",
+                    "cluster_queue": "cq-a",
+                    "instance": "pod-1:8080",
+                    "replica_role": "leader",
+                },
+                "values": [[1020.0, "2"], [1030.0, "4"]],
+            },
+        ]
+        rows = agg.report_counter(series, start=1000.0, end=1030.0, step=10.0, window_sec=30.0)
+        self.assertEqual(len(rows), 1)
+        lbl, p50, _p90, p99, _avg, total_inc = rows[0]
+        self.assertEqual(lbl, "cluster_queue=cq-a")
+        self.assertEqual(total_inc, "9.00")
+        # eval_times=[1000,1010,1020,1030] -> increases=[0,5,7,9]; P50=6.00, P99=8.94
+        self.assertEqual(p50, "6.00")
+        self.assertEqual(p99, "8.94")
+
+        # step <= 0 must not raise ZeroDivisionError.
+        rows_zero_step = agg.report_counter(series, start=1000.0, end=1030.0, step=0.0, window_sec=30.0)
+        self.assertEqual(len(rows_zero_step), 1)
+        self.assertEqual(rows_zero_step[0][5], "9.00")
+
+        # Float grid rounding: 1000.1 + 3 * 0.3 == 1000.9999999999999 < 1001.0 in IEEE 754.
+        float_series = [
+            {
+                "metric": {"cluster_queue": "cq-f"},
+                "values": [[999.0, "0"], [1001.0, "5"]],
+            }
+        ]
+        rows_float = agg.report_counter(float_series, start=1000.1, end=1001.0, step=0.3, window_sec=30.0)
+        self.assertEqual(len(rows_float), 1)
+        self.assertEqual(rows_float[0][3], "4.85")
+
+
 if __name__ == "__main__":
     unittest.main()
