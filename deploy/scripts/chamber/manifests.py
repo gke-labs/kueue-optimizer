@@ -32,8 +32,14 @@ from chamber.constants import (
     DEFAULT_MULTIKUEUE_MIN_WORKER_LOST_WALL_SEC,
     MULTIKUEUE_PART_OF_LABEL_VALUE,
     SMALL_CHAMBER_RESOURCE_REQUESTS,
+    validate_dns_label,
 )
-from chamber.parsers import normalize_resource_profile, parse_duration_seconds, parse_k8s_quantity
+from chamber.parsers import (
+    normalize_resource_profile,
+    normalize_scrape_interval,
+    parse_duration_seconds,
+    parse_k8s_quantity,
+)
 
 
 DEFAULT_WAIT_FOR_PODS_READY_TIMEOUT_SEC = 1800.0  # 30m default in Kueue > v0.19
@@ -1632,6 +1638,72 @@ def _dump_yaml_docs(docs: list[Any]) -> str:
         if len(docs) == 1
         else yaml.safe_dump_all(docs, sort_keys=False)
     )
+
+
+def _leading_yaml_header(raw_text: str) -> str:
+    """Return leading comment/blank lines before the first YAML content line."""
+    lines: list[str] = []
+    for line in raw_text.splitlines(keepends=True):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            lines.append(line)
+        else:
+            break
+    return "".join(lines)
+
+
+def patch_namespace_manifest(ns_path: Path, namespace: str) -> None:
+    """Structurally set metadata.name in a Kubernetes Namespace YAML file, preserving leading comments."""
+    ns = validate_dns_label(namespace, "namespace")
+    raw_text = ns_path.read_text(encoding="utf-8")
+    header = _leading_yaml_header(raw_text)
+    docs = [d for d in yaml.safe_load_all(raw_text) if d is not None]
+    updated = False
+    for doc in docs:
+        if isinstance(doc, dict) and doc.get("kind") == "Namespace":
+            meta = doc.get("metadata")
+            if not isinstance(meta, dict):
+                meta = {}
+                doc["metadata"] = meta
+            meta["name"] = ns
+            updated = True
+    if not updated:
+        raise ValueError(f"No Namespace manifest found in {ns_path}")
+    ns_path.write_text(header + _dump_yaml_docs(docs), encoding="utf-8")
+
+
+def patch_kustomization_namespace(kust_path: Path, namespace: str) -> None:
+    """Structurally set top-level namespace in a Kustomization YAML file, preserving leading comments."""
+    ns = validate_dns_label(namespace, "namespace")
+    raw_text = kust_path.read_text(encoding="utf-8")
+    header = _leading_yaml_header(raw_text)
+    doc = yaml.safe_load(raw_text)
+    if not isinstance(doc, dict):
+        raise ValueError(f"Expected YAML mapping in {kust_path}, got {type(doc).__name__}")
+    doc["namespace"] = ns
+    kust_path.write_text(header + yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+
+def patch_prometheus_scrape_interval(prom_path: Path, scrape_interval: str) -> None:
+    """Structurally update Prometheus global and job scrape_interval / evaluation_interval settings."""
+    interval = normalize_scrape_interval(scrape_interval)
+    raw_text = prom_path.read_text(encoding="utf-8")
+    header = _leading_yaml_header(raw_text)
+    cfg = yaml.safe_load(raw_text)
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Expected YAML mapping in {prom_path}, got {type(cfg).__name__}")
+    global_blk = cfg.get("global")
+    if not isinstance(global_blk, dict):
+        global_blk = {}
+        cfg["global"] = global_blk
+    global_blk["scrape_interval"] = interval
+    global_blk["evaluation_interval"] = interval
+    scrape_cfgs = cfg.get("scrape_configs")
+    if isinstance(scrape_cfgs, list):
+        for sc in scrape_cfgs:
+            if isinstance(sc, dict) and "scrape_interval" in sc:
+                sc["scrape_interval"] = interval
+    prom_path.write_text(header + yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 
 
 def patch_chamber_resource_profile(base_dst: Path, resource_profile: str) -> None:

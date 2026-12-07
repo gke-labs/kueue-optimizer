@@ -70,6 +70,9 @@ from chamber.manifests import (
     patch_kueue_multikueue_config,
     patch_kueue_wait_for_pods_ready_config,
     patch_kustomize_kueue_image,
+    patch_kustomization_namespace,
+    patch_namespace_manifest,
+    patch_prometheus_scrape_interval,
     patch_registry_manifest,
     reconcile_wait_for_pods_ready_feature_gates,
     render_kueue_controller_config,
@@ -542,33 +545,9 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             else:
                 nodes_file.write_text("# Managed by ChamberManager\n", encoding="utf-8")
 
-        prom_cfg = base_dst / "config" / "prometheus.yaml"
-        prom_text = prom_cfg.read_text(encoding="utf-8")
-        prom_text = re.sub(
-            r"^(\s*(?:scrape|evaluation)_interval:).*",
-            rf"\1 {self.scrape_interval}",
-            prom_text,
-            flags=re.MULTILINE,
-        )
-        prom_cfg.write_text(prom_text, encoding="utf-8")
-
-        ns_yaml = base_dst / "namespace.yaml"
-        ns_text = re.sub(
-            r"^(\s*name:\s*).*",
-            rf"\g<1>{self.chamber_namespace}",
-            ns_yaml.read_text(encoding="utf-8"),
-            flags=re.MULTILINE,
-        )
-        ns_yaml.write_text(ns_text, encoding="utf-8")
-
-        kust_yaml = base_dst / "kustomization.yaml"
-        kust_text = re.sub(
-            r"^(namespace:\s*).*",
-            rf"\g<1>{self.chamber_namespace}",
-            kust_yaml.read_text(encoding="utf-8"),
-            flags=re.MULTILINE,
-        )
-        kust_yaml.write_text(kust_text, encoding="utf-8")
+        patch_prometheus_scrape_interval(base_dst / "config" / "prometheus.yaml", self.scrape_interval)
+        patch_namespace_manifest(base_dst / "namespace.yaml", self.chamber_namespace)
+        patch_kustomization_namespace(base_dst / "kustomization.yaml", self.chamber_namespace)
 
         eff_wfpr, eff_fg = reconcile_wait_for_pods_ready_feature_gates(
             self.wait_for_pods_ready,
@@ -609,26 +588,10 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             shutil.copytree(DEPLOY_DIR / "overlays", overlays_dst)
             ov_kust = overlays_dst / "with-sample-queues" / "kustomization.yaml"
             if ov_kust.exists():
-                ov_kust.write_text(
-                    re.sub(
-                        r"^(namespace:\s*).*",
-                        rf"\g<1>{self.chamber_namespace}",
-                        ov_kust.read_text(encoding="utf-8"),
-                        flags=re.MULTILINE,
-                    ),
-                    encoding="utf-8",
-                )
+                patch_kustomization_namespace(ov_kust, self.chamber_namespace)
             root_kust = self._tmp_deploy_dir / "kustomization.yaml"
             shutil.copy2(DEPLOY_DIR / "kustomization.yaml", root_kust)
-            root_kust.write_text(
-                re.sub(
-                    r"^(namespace:\s*).*",
-                    rf"\g<1>{self.chamber_namespace}",
-                    root_kust.read_text(encoding="utf-8"),
-                    flags=re.MULTILINE,
-                ),
-                encoding="utf-8",
-            )
+            patch_kustomization_namespace(root_kust, self.chamber_namespace)
         return base_dst
 
     def _wait_for_kueue_rollout_with_fg_recovery(

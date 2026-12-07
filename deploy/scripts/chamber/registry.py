@@ -30,6 +30,7 @@ from typing import Any
 import urllib.request
 
 from chamber.constants import DEPLOY_DIR, NODEPORT_MAX, NODEPORT_MIN
+from chamber.manifests import patch_namespace_manifest
 from chamber.parsers import (
     DockerUnavailableError,
     docker_image_exists_locally,
@@ -152,16 +153,7 @@ class ChamberRegistryMixin:
         try:
             shutil.copy2(DEPLOY_DIR / "base" / "namespace.yaml", stage_dir / "namespace.yaml")
             shutil.copy2(DEPLOY_DIR / "base" / "registry.yaml", stage_dir / "registry.yaml")
-            ns_yaml = stage_dir / "namespace.yaml"
-            ns_yaml.write_text(
-                re.sub(
-                    r"^(\s*name:\s*).*",
-                    rf"\g<1>{self.chamber_namespace}",
-                    ns_yaml.read_text(encoding="utf-8"),
-                    flags=re.MULTILINE,
-                ),
-                encoding="utf-8",
-            )
+            patch_namespace_manifest(stage_dir / "namespace.yaml", self.chamber_namespace)
             self._patch_registry_manifest(stage_dir, self.registry_port, self.registry_memory_limit)
             self._patch_chamber_resource_profile(stage_dir, self.resource_profile)
             (stage_dir / "kustomization.yaml").write_text(
