@@ -1141,10 +1141,14 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         if extra_pod_annotations:
             t_ann.update({str(k): str(v) for k, v in extra_pod_annotations.items()})
         t_meta["annotations"] = t_ann
-        tpl_lq = str(t_labels.get("kueue.x-k8s.io/queue-name") or "").strip()
-        if tpl_lq and not labels.get("kueue.x-k8s.io/queue-name"):
-            labels["kueue.x-k8s.io/queue-name"] = tpl_lq
-            meta["labels"] = labels
+        for k_lbl in ("kueue.x-k8s.io/queue-name", "kueue.x-k8s.io/priority-class"):
+            if not str(labels.get(k_lbl) or "").strip():
+                promoted = str(
+                    t_labels.get(k_lbl) or t_ann.get(k_lbl) or ann.get(k_lbl) or ""
+                ).strip()
+                if promoted:
+                    labels[k_lbl] = promoted
+                    meta["labels"] = labels
         for r_lbl in RESERVED_POD_LABELS:
             t_labels.pop(r_lbl, None)
         t_labels.pop("kueue-optimizer.gke.io/initial-pod", None)

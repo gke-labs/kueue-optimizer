@@ -2252,6 +2252,62 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
         self.assertEqual(rc_pods, 9)
         self.assertEqual(rj_pods, 10)
 
+    def test_deployment_promotes_template_priority_class_and_candidate_resolves_template_queue_name(self) -> None:
+        """F6: Deployment preserves template priority-class and t0 candidate resolves template queue-name across multi-LQ."""
+        dep = {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "dep-tpl-meta", "namespace": "ns1"},
+            "spec": {
+                "replicas": 1,
+                "template": {
+                    "metadata": {
+                        "labels": {
+                            "kueue.x-k8s.io/queue-name": "lq-b",
+                            "kueue.x-k8s.io/priority-class": "pc-high",
+                        }
+                    },
+                    "spec": {
+                        "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}]
+                    },
+                },
+            },
+        }
+        sanitized, _ = _inject_pod_execution_time_and_sanitize_workflow(dep, "1", 1.0, 1.0)
+        self.assertEqual(sanitized["metadata"]["labels"]["kueue.x-k8s.io/queue-name"], "lq-b")
+        self.assertEqual(sanitized["metadata"]["labels"]["kueue.x-k8s.io/priority-class"], "pc-high")
+        self.assertNotIn("kueue.x-k8s.io/priority-class", sanitized["spec"]["template"]["metadata"].get("labels", {}))
+
+        # With two LocalQueues and two ClusterQueues in ns1, _resolve_cq_and_lq_for_candidate must still find lq-b/cq-b.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [
+                    _node_ev("n1"),
+                    _ns_ev("ns1"),
+                    _rf_ev("rf1"),
+                    _cq_ev("cq-a"),
+                    _cq_ev("cq-b"),
+                    _lq_ev("lq-a", "ns1", "cq-a"),
+                    _lq_ev("lq-b", "ns1", "cq-b"),
+                    {
+                        "timestamp": _ts(0.0),
+                        "eventType": "New",
+                        "payload": {"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "WorkloadPriorityClass", "metadata": {"name": "pc-high"}, "value": 500},
+                    },
+                ],
+            )
+            _write_jsonl(sc_dir / "workflows.json", [_wf_ev(dep, offset=0.0, wl_state="Admitted", lq="")])
+            _write_jsonl(sc_dir / "execution-time.json", [])
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=False)
+            self.assertEqual(len(bundle.initial_deployments), 1)
+            idep = bundle.initial_deployments[0]
+            self.assertEqual(idep.local_queue_name, "lq-b")
+            self.assertEqual(idep.cluster_queue_name, "cq-b")
+            self.assertEqual(idep.priority_class_name, "pc-high")
+            self.assertEqual(idep.priority, 500)
+
 
 if __name__ == "__main__":
     unittest.main()

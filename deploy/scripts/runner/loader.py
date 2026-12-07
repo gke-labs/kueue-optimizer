@@ -1938,10 +1938,26 @@ def _resolve_cq_and_lq_for_candidate(
     raw_labels = raw_meta.get("labels") or {}
     raw_anns = raw_meta.get("annotations") or {}
 
+    tpl_lq = ""
+    if isinstance(cand.raw_obj, dict) and cand.raw_obj:
+        for wf_tpl in iter_workflow_pod_templates(cand.raw_obj, cand.kind):
+            t_meta = wf_tpl.template.get("metadata")
+            if isinstance(t_meta, dict):
+                t_lbls = t_meta.get("labels")
+                t_anns = t_meta.get("annotations")
+                tpl_lq = str(
+                    (t_lbls.get("kueue.x-k8s.io/queue-name") if isinstance(t_lbls, dict) else "")
+                    or (t_anns.get("kueue.x-k8s.io/queue-name") if isinstance(t_anns, dict) else "")
+                    or ""
+                ).strip()
+                if tpl_lq:
+                    break
+
     lq_name = (
         cand.local_queue_name
         or (cand.exec_info.local_queue_name if cand.exec_info else "")
         or str(raw_labels.get("kueue.x-k8s.io/queue-name") or raw_anns.get("kueue.x-k8s.io/queue-name") or "")
+        or tpl_lq
     )
     cq_name = cand.exec_info.cluster_queue_name if cand.exec_info else ""
 
