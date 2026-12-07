@@ -13812,14 +13812,14 @@ func TestDeletedLWSUIDCapAndEmptyClusterNameClearing(t *testing.T) {
 
 func TestParseKueueConfigurationYAMLTableDriven(t *testing.T) {
 	tests := []struct {
-		name           string
-		rawYAML        string
-		wantOK         bool
-		wantFairShare  bool
-		wantDisableWPR bool
+		name            string
+		rawYAML         string
+		wantOK          bool
+		wantFairShare   bool
+		wantDisableWPR  bool
 		wantHasSelector bool
-		wantMKKeys     []string
-		forbidMKKeys   []string
+		wantMKKeys      []string
+		forbidMKKeys    []string
 	}{
 		{
 			name:    "empty or non-Configuration rejected",
