@@ -175,17 +175,10 @@ class ChamberRegistryMixin:
                 ["apply", "--server-side", "--force-conflicts", "-k", str(stage_dir)],
                 stream_output=True,
             )
-            self.host_kubectl(
-                [
-                    "-n",
-                    self.chamber_namespace,
-                    "rollout",
-                    "status",
-                    f"--timeout={int(timeout_sec)}s",
-                    "deployment/kwok-registry",
-                ],
-                timeout=timeout_sec + 20.0,
-                stream_output=True,
+            self._wait_rollout_status(
+                "deployment/kwok-registry",
+                timeout_sec=timeout_sec,
+                kubectl_timeout_padding=20.0,
             )
         finally:
             shutil.rmtree(stage_dir, ignore_errors=True)
@@ -505,17 +498,10 @@ class ChamberRegistryMixin:
             ],
             stream_output=True,
         )
-        self.host_kubectl(
-            [
-                "-n",
-                self.chamber_namespace,
-                "rollout",
-                "status",
-                f"--timeout={int(timeout_sec)}s",
-                "deployment/kueue-controller-manager",
-            ],
-            timeout=timeout_sec + 20.0,
-            stream_output=True,
+        self._wait_rollout_status(
+            "deployment/kueue-controller-manager",
+            timeout_sec=timeout_sec,
+            kubectl_timeout_padding=20.0,
         )
         return resolved
 

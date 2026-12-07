@@ -319,13 +319,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         """True only when this ChamberManager instance created a previously absent namespace during apply."""
         return self._created_namespace_in_this_run
 
-    def _ensure_namespace_safe_for_apply(self, *, record_creation: bool = True) -> bool:
-        """Verify target host namespace before server-side apply.
-
-        Returns True if the namespace already existed (and already carries the chamber ownership label),
-        False if the namespace does not yet exist (recording creation when record_creation=True).
-        Raises RuntimeError if the namespace already exists without `kueue-optimizer.gke.io/chamber=true`.
-        """
+    def _inspect_chamber_namespace(self, *, action: str, refuse_prefix: str) -> dict[str, Any] | None:
+        """Fetch target host namespace JSON and verify chamber ownership; return None if NotFound."""
         get_proc = self.host_kubectl(
             ["get", "namespace", "-o", "json", "--", self.chamber_namespace],
             check=False,
@@ -334,27 +329,41 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         if get_proc.returncode != 0:
             err_msg = (get_proc.stderr or "").strip()
             if "notfound" in err_msg.lower() or "not found" in err_msg.lower():
-                if record_creation:
-                    self._created_namespace_in_this_run = True
-                return False
+                return None
             raise RuntimeError(
-                f"Failed to inspect namespace '{self.chamber_namespace}' before apply "
+                f"Failed to inspect namespace '{self.chamber_namespace}' {action} "
                 f"(exit {get_proc.returncode}): {err_msg}"
             )
-
         try:
             ns_obj = json.loads(get_proc.stdout or "{}")
         except json.JSONDecodeError as exc:
             raise RuntimeError(
-                f"Failed to parse namespace '{self.chamber_namespace}' JSON before apply: {exc}"
+                f"Failed to parse namespace '{self.chamber_namespace}' JSON {action}: {exc}"
             ) from exc
 
         labels = ((ns_obj.get("metadata") or {}).get("labels")) or {}
         if labels.get(CHAMBER_NAMESPACE_LABEL_KEY) != CHAMBER_NAMESPACE_LABEL_VALUE:
             raise RuntimeError(
-                f"Refusing to deploy chamber into existing namespace '{self.chamber_namespace}': "
+                f"{refuse_prefix} '{self.chamber_namespace}': "
                 f"missing chamber ownership label ('{CHAMBER_NAMESPACE_LABEL_KEY}={CHAMBER_NAMESPACE_LABEL_VALUE}')."
             )
+        return ns_obj
+
+    def _ensure_namespace_safe_for_apply(self, *, record_creation: bool = True) -> bool:
+        """Verify target host namespace before server-side apply.
+
+        Returns True if the namespace already existed (and already carries the chamber ownership label),
+        False if the namespace does not yet exist (recording creation when record_creation=True).
+        Raises RuntimeError if the namespace already exists without `kueue-optimizer.gke.io/chamber=true`.
+        """
+        ns_obj = self._inspect_chamber_namespace(
+            action="before apply",
+            refuse_prefix="Refusing to deploy chamber into existing namespace",
+        )
+        if ns_obj is None:
+            if record_creation:
+                self._created_namespace_in_this_run = True
+            return False
         return True
 
     def read_live_kueue_config_yaml(self) -> str | None:
@@ -594,6 +603,43 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             patch_kustomization_namespace(root_kust, self.chamber_namespace)
         return base_dst
 
+    def _is_host_deployment_ready(self, dep_name: str) -> bool:
+        try:
+            dep_proc = self.host_kubectl(
+                ["-n", self.chamber_namespace, "get", "deployment", dep_name, "-o", "json"],
+                check=False,
+                timeout=20.0,
+            )
+        except subprocess.TimeoutExpired:
+            return False
+        if dep_proc is None or dep_proc.returncode != 0 or not dep_proc.stdout:
+            return False
+        try:
+            dep_obj = json.loads(dep_proc.stdout)
+        except json.JSONDecodeError:
+            return False
+        return _is_deployment_ready(dep_obj)
+
+    def _wait_rollout_status(
+        self,
+        dep: str,
+        *,
+        timeout_sec: float = 30.0,
+        kubectl_timeout_padding: float = 15.0,
+    ) -> None:
+        self.host_kubectl(
+            [
+                "-n",
+                self.chamber_namespace,
+                "rollout",
+                "status",
+                f"--timeout={int(timeout_sec)}s",
+                dep,
+            ],
+            timeout=timeout_sec + kubectl_timeout_padding,
+            stream_output=True,
+        )
+
     def _wait_for_kueue_rollout_with_fg_recovery(
         self,
         base_dst: Path,
@@ -609,21 +655,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 raise ChamberDeployCancelledError(
                     f"Chamber deployment in '{self.chamber_namespace}' cancelled during Kueue rollout wait."
                 )
-            try:
-                dep_proc = self.host_kubectl(
-                    ["-n", self.chamber_namespace, "get", "deployment", "kueue-controller-manager", "-o", "json"],
-                    check=False,
-                    timeout=20.0,
-                )
-            except subprocess.TimeoutExpired:
-                dep_proc = None
-            if dep_proc is not None and dep_proc.returncode == 0 and dep_proc.stdout:
-                try:
-                    dep_obj = json.loads(dep_proc.stdout)
-                except json.JSONDecodeError:
-                    dep_obj = {}
-                if _is_deployment_ready(dep_obj):
-                    return
+            if self._is_host_deployment_ready("kueue-controller-manager"):
+                return
 
             if cancel_event is not None and cancel_event.is_set():
                 raise ChamberDeployCancelledError(
@@ -745,18 +778,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             )
 
         # Final standard rollout check to surface kubectl's exact status error on timeout.
-        self.host_kubectl(
-            [
-                "-n",
-                self.chamber_namespace,
-                "rollout",
-                "status",
-                "--timeout=30s",
-                "deployment/kueue-controller-manager",
-            ],
-            timeout=45.0,
-            stream_output=True,
-        )
+        self._wait_rollout_status("deployment/kueue-controller-manager", timeout_sec=30.0)
 
     def _wait_for_deployment_rollout_cancellable(
         self,
@@ -772,21 +794,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 raise ChamberDeployCancelledError(
                     f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for {dep}."
                 )
-            try:
-                dep_proc = self.host_kubectl(
-                    ["-n", self.chamber_namespace, "get", "deployment", dep_name, "-o", "json"],
-                    check=False,
-                    timeout=20.0,
-                )
-            except subprocess.TimeoutExpired:
-                dep_proc = None
-            if dep_proc is not None and dep_proc.returncode == 0 and dep_proc.stdout:
-                try:
-                    dep_obj = json.loads(dep_proc.stdout)
-                except json.JSONDecodeError:
-                    dep_obj = {}
-                if _is_deployment_ready(dep_obj):
-                    return
+            if self._is_host_deployment_ready(dep_name):
+                return
             if cancel_event.is_set() or cancel_event.wait(2.0):
                 raise ChamberDeployCancelledError(
                     f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for {dep}."
@@ -795,18 +804,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             raise ChamberDeployCancelledError(
                 f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for {dep}."
             )
-        self.host_kubectl(
-            [
-                "-n",
-                self.chamber_namespace,
-                "rollout",
-                "status",
-                "--timeout=30s",
-                dep,
-            ],
-            timeout=45.0,
-            stream_output=True,
-        )
+        self._wait_rollout_status(dep, timeout_sec=30.0)
 
     def deploy_chamber(
         self,
@@ -1279,35 +1277,14 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         for svc in ("kwok-kube-apiserver", "prometheus", "kwok-registry"):
             self._pkill_chamber_port_forward(svc)
 
-        get_proc = self.host_kubectl(
-            ["get", "namespace", "-o", "json", "--", self.chamber_namespace],
-            check=False,
-            timeout=30.0,
+        ns_obj = self._inspect_chamber_namespace(
+            action="before cleanup",
+            refuse_prefix="Refusing to delete namespace",
         )
-        if get_proc.returncode != 0:
-            err_msg = (get_proc.stderr or "").strip()
-            if "notfound" in err_msg.lower() or "not found" in err_msg.lower():
-                _remove_kubeconfig()
-                _say(f"==> Chamber namespace '{self.chamber_namespace}' does not exist; cleanup complete.")
-                return
-            raise RuntimeError(
-                f"Failed to inspect namespace '{self.chamber_namespace}' before cleanup "
-                f"(exit {get_proc.returncode}): {err_msg}"
-            )
-
-        try:
-            ns_obj = json.loads(get_proc.stdout or "{}")
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                f"Failed to parse namespace '{self.chamber_namespace}' JSON during cleanup: {exc}"
-            ) from exc
-
-        labels = ((ns_obj.get("metadata") or {}).get("labels")) or {}
-        if labels.get(CHAMBER_NAMESPACE_LABEL_KEY) != CHAMBER_NAMESPACE_LABEL_VALUE:
-            raise RuntimeError(
-                f"Refusing to delete namespace '{self.chamber_namespace}': missing chamber ownership label "
-                f"('{CHAMBER_NAMESPACE_LABEL_KEY}={CHAMBER_NAMESPACE_LABEL_VALUE}')."
-            )
+        if ns_obj is None:
+            _remove_kubeconfig()
+            _say(f"==> Chamber namespace '{self.chamber_namespace}' does not exist; cleanup complete.")
+            return
 
         del_proc = self.host_kubectl(
             ["delete", "namespace", "--ignore-not-found", "--", self.chamber_namespace],
