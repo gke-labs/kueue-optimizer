@@ -22,7 +22,7 @@ scenario fixtures.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
@@ -30,8 +30,6 @@ from typing import Any
 
 
 JsonObj = dict[str, Any]
-
-DEFAULT_UTC_BASE_TIME = datetime(2026, 6, 1, 0, 0, 0, tzinfo=timezone.utc)
 
 TOPOLOGY_LEVELS: list[str] = [
     "cloud.google.com/gce-topology-block",

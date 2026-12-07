@@ -9357,10 +9357,10 @@ class TestFullAnonymizationAndDictionary(unittest.TestCase):
             self.assertEqual(round(ab.scheduled_workflows[0].execution_duration_sec, 1), 11.0)
 
 
-class ReviewR3ToolingRegressionTests(unittest.TestCase):
-    """Regression tests for review-r3 tooling fixes across scenario_readme, demo, and TESTRUNNER.md."""
+class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
+    """Regression tests for scenario_readme, demo CLI validation, and TESTRUNNER.md coverage."""
 
-    def test_F2_hugepages_excluded_from_accelerator_classification(self) -> None:
+    def test_hugepages_excluded_from_accelerator_classification(self) -> None:
         from scenario_readme import analyze_scenario, describe_node_group
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -9400,7 +9400,7 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
             self.assertEqual(analysis.primary_sat_resource, "cpu")
             self.assertNotIn("hugepages", describe_node_group(node_obj, 0))
 
-    def test_F3_legacy_missing_workload_state_matches_loader_suspend_rule(self) -> None:
+    def test_legacy_missing_workload_state_matches_loader_suspend_rule(self) -> None:
         from scenario_readme import analyze_scenario
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -9500,7 +9500,7 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
             self.assertEqual([w.name for w in analysis.admitted_at_start_wfs], ["t0-running-job"])
             self.assertEqual([w.name for w in analysis.unadmitted_wfs], ["queued-job"])
 
-    def test_F4_extract_workflow_priority_supports_job_deployment_and_pod(self) -> None:
+    def test_extract_workflow_priority_supports_job_deployment_and_pod(self) -> None:
         from scenario_readme import analyze_scenario
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -9598,7 +9598,7 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
             self.assertEqual(prios["j-prio"], ("high-prio", 1000))
             self.assertEqual(prios["dep-prio"], ("med-prio", 500))
 
-    def test_F5_empty_string_topology_label_excluded_from_tree_summary(self) -> None:
+    def test_empty_string_topology_label_excluded_from_tree_summary(self) -> None:
         from scenario_readme import generate_readme_for_scenario
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -9685,7 +9685,7 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
             # Additional placement label table excludes empty-string value ("g0" x2, "g1" x1 -> 2 distinct values)
             self.assertIn("| `extra-topology-group` | **2** |", md)
 
-    def test_F1_generated_readme_commands_avoid_nonexistent_scenario_flag(self) -> None:
+    def test_generated_readme_commands_avoid_nonexistent_scenario_flag(self) -> None:
         import shlex
 
         from scenario_readme import generate_readme_for_scenario
@@ -9707,7 +9707,7 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
             parsed = parser.parse_args(tokens)
             self.assertEqual(parsed.scenario_pos, "testscenarios/demo")
 
-    def test_F6_demo_cli_validation_rejects_bad_flags_with_system_exit(self) -> None:
+    def test_demo_cli_validation_rejects_bad_flags_with_system_exit(self) -> None:
         import contextlib
 
         import demo
@@ -9741,7 +9741,7 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
                 self.assertIn(expected_substr, err_buf.getvalue())
                 m_clean.assert_not_called()
 
-    def test_F10_testrunner_md_documents_all_primary_cli_flags(self) -> None:
+    def test_testrunner_md_documents_all_primary_cli_flags(self) -> None:
         doc_text = (REPO_ROOT / "TESTRUNNER.md").read_text(encoding="utf-8")
         parser = testrunner.build_arg_parser()
         missing = [
