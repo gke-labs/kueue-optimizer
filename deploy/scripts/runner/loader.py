@@ -2474,9 +2474,26 @@ def _partition_admitted_candidates(
         if cand.preempt_item is not None:
             preempt_abs_ep = opts.t0_epoch + cand.preempt_item.raw_offset_from_t0_sec
             if preempt_abs_ep <= opts.effective_start_epoch + 1e-6:
-                # Already preempted before or at `effective_start_epoch`: leave in `scheduled_workflows`.
-                _record_known(cand)
-                continue
+                readmitted_pre_start = bool(
+                    cand.exec_info
+                    and cand.exec_info.admitted_epochs
+                    and max(
+                        (ep for ep in cand.exec_info.admitted_epochs if ep <= opts.effective_start_epoch + 1e-6),
+                        default=-1.0,
+                    )
+                    > preempt_abs_ep + 1e-6
+                    and not any(
+                        preempt_abs_ep + 1e-6 < int_ep <= opts.effective_start_epoch + 1e-6
+                        for int_ep in (
+                            *cand.exec_info.preempted_epochs,
+                            *cand.exec_info.requeueable_interrupted_epochs,
+                        )
+                    )
+                )
+                if not readmitted_pre_start:
+                    # Already preempted before or at `effective_start_epoch`: leave in `scheduled_workflows`.
+                    _record_known(cand)
+                    continue
         if cand.exec_info and cand.exec_info.full_end_epoch is not None:
             if cand.exec_info.full_end_epoch <= opts.effective_start_epoch + 1e-6:
                 _record_known(cand)
@@ -2520,8 +2537,16 @@ def _partition_admitted_candidates(
             and w_info.creation_epoch > local_anchor + 1e-6
         ):
             continue
-        if not w_info.admitted_epochs or min(w_info.admitted_epochs) > local_anchor + opts.initial_window_sec:
-            continue
+        if jumped_past_t0:
+            if w_info.creation_epoch is not None and w_info.creation_epoch >= (opts.effective_start_epoch - 1e-6):
+                continue
+            if not w_info.admitted_epochs or min(w_info.admitted_epochs) >= (opts.effective_start_epoch - 1e-6):
+                continue
+        else:
+            if w_info.creation_epoch is not None and w_info.creation_epoch > (local_anchor + 1e-6):
+                continue
+            if not w_info.admitted_epochs or min(w_info.admitted_epochs) > local_anchor + opts.initial_window_sec:
+                continue
         if w_info.full_end_epoch is not None and w_info.full_end_epoch <= opts.effective_start_epoch + 1e-6:
             continue
         if (
@@ -2530,8 +2555,16 @@ def _partition_admitted_candidates(
             and not (w_info.admitted_epochs and max(w_info.admitted_epochs) > w_info.terminal_end_epoch + 1e-6)
         ):
             continue
-        if w_info.preempted_epochs and min(w_info.preempted_epochs) <= opts.effective_start_epoch + 1e-6:
-            continue
+        pre_start_ints = [
+            ep
+            for ep in (*w_info.preempted_epochs, *w_info.requeueable_interrupted_epochs)
+            if ep <= opts.effective_start_epoch + 1e-6
+        ]
+        if pre_start_ints:
+            max_pre_int = max(pre_start_ints)
+            pre_start_adms = [ep for ep in w_info.admitted_epochs if ep <= opts.effective_start_epoch + 1e-6]
+            if not (pre_start_adms and max(pre_start_adms) > max_pre_int + 1e-6):
+                continue
         active_candidates.append(
             _AdmittedInitialCandidate(
                 namespace=eff_ns,

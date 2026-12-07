@@ -36,6 +36,7 @@ from chamber.manifests import KueueScenarioConfiguration  # noqa: E402
 from chamber.parsers import normalize_scrape_interval as parser_normalize_scrape_interval  # noqa: E402
 from chamber.scenario import (  # noqa: E402
     ExecutionTimeIndex,
+    WorkloadExecutionInfo,
     WorkflowPodTemplate,
     extract_workflow_podset_shapes,
     has_kueue_queue_or_domain,
@@ -2148,6 +2149,65 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
             _write_jsonl(sc_dir / "execution-time.json", [])
             bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
             self.assertEqual(bundle.initial_workloads, [])
+
+    def test_partition_admitted_candidates_loop2_aligns_jump_and_interruptions(self) -> None:
+        """F4: Loop 2 must reject workloads created/admitted after jumped effective_start_epoch and requeueable-interrupted workloads."""
+        t0 = _T0.timestamp()
+        opts = _InitialBuildOptions(
+            t0_epoch=t0,
+            effective_start_epoch=t0 + 100.0,
+            speedup=1.0,
+            min_pod_duration_sec=0.5,
+        )
+        # 1) Created/admitted after jumped effective_start_epoch (within +0.5s window) -> must NOT become t0 active.
+        post_jump = WorkloadExecutionInfo(
+            workload_name="pg-post-jump",
+            namespace="ns1",
+            owner_kind="PodGroup",
+            owner_name="pg-post-jump",
+            local_queue_name="lq1",
+            creation_epoch=t0 + 100.2,
+            admitted_epochs=[t0 + 100.4],
+        )
+        # 2) Interrupted via NodeFailure/Evicted before effective_start_epoch without re-admission -> must NOT become t0 active.
+        evicted_pre_start = WorkloadExecutionInfo(
+            workload_name="pg-evicted-pre-start",
+            namespace="ns1",
+            owner_kind="PodGroup",
+            owner_name="pg-evicted-pre-start",
+            local_queue_name="lq1",
+            creation_epoch=t0 - 10.0,
+            admitted_epochs=[t0 - 5.0],
+            requeueable_interrupted_epochs=[t0 + 20.0],
+            interruption_reasons=["NodeFailure"],
+        )
+        # 3) Interrupted at +20s, re-admitted at +50s before effective_start_epoch=+100s -> STILL active at +100s.
+        readmitted_pre_start = WorkloadExecutionInfo(
+            workload_name="pg-readmitted-pre-start",
+            namespace="ns1",
+            owner_kind="PodGroup",
+            owner_name="pg-readmitted-pre-start",
+            local_queue_name="lq1",
+            creation_epoch=t0 - 10.0,
+            admitted_epochs=[t0 - 5.0, t0 + 50.0],
+            preempted_epochs=[t0 + 20.0],
+            interruption_reasons=["Preempted"],
+        )
+        exec_index = ExecutionTimeIndex(
+            by_workload_name={
+                ("ns1", "pg-post-jump"): post_jump,
+                ("ns1", "pg-evicted-pre-start"): evicted_pre_start,
+                ("ns1", "pg-readmitted-pre-start"): readmitted_pre_start,
+            }
+        )
+        active, _, _ = loader_mod._partition_admitted_candidates(
+            [],
+            scheduled_not_admitted_owners=set(),
+            exec_index=exec_index,
+            next_post_t0_seq=1,
+            opts=opts,
+        )
+        self.assertEqual([c.name for c in active], ["pg-readmitted-pre-start"])
 
 
 if __name__ == "__main__":
