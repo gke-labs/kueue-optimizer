@@ -1028,6 +1028,7 @@ def filter_initial_running_pods(
         sched_ep = parse_rfc3339_epoch(pl.get("schedulingTime"), strict=strict_timestamps)
         first_notice_ep = parse_rfc3339_epoch(pl.get("firstNoticeTime"), strict=strict_timestamps)
         ns_first_admit = admit_map.get(p_ns)
+        window_end = max(t0_epoch + initial_window_sec, effective_start_epoch)
 
         if ns_first_admit is not None:
             # A NotAdmitted workflow in this namespace became Admitted during the scrape at `ns_first_admit`.
@@ -1035,9 +1036,13 @@ def filter_initial_running_pods(
             #   - InfraEvent.timestamp (nanosecond precision) >= ns_first_admit (or at the next periodic scrape),
             #   - schedulingTime / firstNoticeTime (1s-truncated metav1.Time) >= floor(ns_first_admit).
             sec_floor_admit = float(math.floor(ns_first_admit))
-            ev_cutoff = min(t0_epoch + initial_window_sec, ns_first_admit)
+            ev_initial = (
+                ev_epoch <= window_end
+                if window_end < ns_first_admit
+                else ev_epoch < ns_first_admit
+            )
             is_initial = (
-                ev_epoch < ev_cutoff
+                ev_initial
                 or (sched_ep is not None and sched_ep < sec_floor_admit and sched_ep <= effective_start_epoch)
                 or (
                     first_notice_ep is not None
@@ -1048,7 +1053,7 @@ def filter_initial_running_pods(
         else:
             # No NotAdmitted workflow in this namespace transitioned to Admitted in workflows.json
             is_initial = (
-                ev_epoch <= t0_epoch + initial_window_sec
+                ev_epoch <= window_end
                 or (sched_ep is not None and sched_ep <= effective_start_epoch)
                 or (first_notice_ep is not None and first_notice_ep <= effective_start_epoch)
             )

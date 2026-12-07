@@ -2046,6 +2046,60 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
         self.assertAlmostEqual(float(summary.wf_stats_by_cq["cq1"]["cpu"]), 10.0)
         self.assertAlmostEqual(float(summary.wf_stats_by_cq["cq1"]["mem_gi"]), 20.0)
 
+    def test_filter_initial_running_pods_preserves_pre_jump_pods_without_scheduling_time(self) -> None:
+        """F2: Pods created between t0+initial_window and effective_start_epoch without schedulingTime must not vanish."""
+        from chamber.scenario import filter_initial_running_pods
+
+        pod_new_events = {
+            ("infra-extra", "pre-jump-no-sched"): (
+                50.0,
+                {"apiVersion": "v1", "kind": "Pod", "name": "pre-jump-no-sched", "namespace": "infra-extra", "placement": "n1", "resourceRequest": {"cpu": "1", "memory": "1Gi"}},
+            ),
+            ("ns1", "pre-jump-before-admit"): (
+                50.0,
+                {"apiVersion": "v1", "kind": "Pod", "name": "pre-jump-before-admit", "namespace": "ns1", "placement": "n1", "resourceRequest": {"cpu": "1", "memory": "1Gi"}},
+            ),
+            ("ns1", "post-admit-pod"): (
+                105.0,
+                {"apiVersion": "v1", "kind": "Pod", "name": "post-admit-pod", "namespace": "ns1", "placement": "n1", "resourceRequest": {"cpu": "1", "memory": "1Gi"}},
+            ),
+        }
+        qualifying, expired = filter_initial_running_pods(
+            pod_new_events,
+            {},
+            t0_epoch=0.0,
+            effective_start_epoch=100.0,
+            initial_window_sec=1.0,
+            earliest_admit_by_ns={"ns1": 105.0},
+        )
+        self.assertEqual(expired, 0)
+        self.assertEqual(
+            {(p_ns, p_name) for p_ns, p_name, *_ in qualifying},
+            {("infra-extra", "pre-jump-no-sched"), ("ns1", "pre-jump-before-admit")},
+        )
+
+        # Full load_scenario_bundle check: pod at t=+50s (jump to t=+100s) is retained in initial_pods rather than dropped.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [
+                    _node_ev("n1", cpu="8", mem="32Gi", offset=0.0),
+                    _ns_ev("ns1", offset=0.0),
+                    _rf_ev("rf1", offset=0.0),
+                    _cq_ev("cq1", offset=0.0),
+                    _lq_ev("lq1", "ns1", "cq1", offset=0.0),
+                    _pod_infra_ev("daemon-midgap", ns="kube-system", placement="n1", offset=50.0, cpu="1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [_wf_ev(_job_obj("j1", suspend=True), offset=100.0, wl_state="NotAdmitted", lq="lq1")],
+            )
+            _write_jsonl(sc_dir / "execution-time.json", [])
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual([p.manifest["metadata"]["annotations"]["kueue-optimizer.gke.io/original-name"] for p in bundle.initial_pods], ["daemon-midgap"])
+
 
 if __name__ == "__main__":
     unittest.main()
