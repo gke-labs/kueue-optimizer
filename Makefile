@@ -161,8 +161,8 @@ scenario-readmes-check: ## Verify all auto-generated scenario README.md summarie
 	python3 ./deploy/scripts/generate_scenario_readme.py --all --check
 
 .PHONY: lint
-lint: ## Run Ruff lint checks over Python tooling under deploy/scripts/
-	ruff check deploy/scripts
+lint: ## Run Ruff lint checks over Python tooling under deploy/scripts/ and testscenarios/
+	ruff check deploy/scripts testscenarios
 
 .PHONY: python-test
 python-test: ## Run Python unit tests

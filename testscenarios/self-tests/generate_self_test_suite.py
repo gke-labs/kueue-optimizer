@@ -64,12 +64,12 @@ for _p in (SUITE_DIR, SUITE_DIR.parent, DEPLOY_SCRIPTS_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from deployment_scenarios import DEPLOYMENT_SCENARIO_PAIRINGS, build_deployment_10_scenarios
-from failure_preemption_scenarios import FAILURE_PREEMPTION_PAIRINGS, build_failure_preemption_15_scenarios
-from full_anonymization_scenarios import FULL_ANONYMIZATION_PAIRINGS, build_full_anonymization_3_scenarios
-from hashing_scenarios import HASHING_SCENARIO_PAIRINGS, build_hashing_5_scenarios
-from kueue_config_scenarios import KUEUE_CONFIG_PAIRINGS, build_kueue_config_5_scenarios
-from scale_scenarios import SCALE_SCENARIO_PAIRINGS, build_scale_15_scenarios
+from deployment_scenarios import DEPLOYMENT_SCENARIO_PAIRINGS, build_deployment_10_scenarios  # noqa: E402
+from failure_preemption_scenarios import FAILURE_PREEMPTION_PAIRINGS, build_failure_preemption_15_scenarios  # noqa: E402
+from full_anonymization_scenarios import FULL_ANONYMIZATION_PAIRINGS, build_full_anonymization_3_scenarios  # noqa: E402
+from hashing_scenarios import HASHING_SCENARIO_PAIRINGS, build_hashing_5_scenarios  # noqa: E402
+from kueue_config_scenarios import KUEUE_CONFIG_PAIRINGS, build_kueue_config_5_scenarios  # noqa: E402
+from scale_scenarios import SCALE_SCENARIO_PAIRINGS, build_scale_15_scenarios  # noqa: E402
 from scenario_gen_common import (  # noqa: E402
     KWOK_FAKE_TOLERATION,
     TOPOLOGY_LEVELS,
@@ -79,7 +79,7 @@ from scenario_gen_common import (  # noqa: E402
     make_kwok_node,
     write_text_if_changed,
 )
-from scenario_readme import (
+from scenario_readme import (  # noqa: E402
     CHAMBER_LENGTH_WARNING_BEGIN,
     CHAMBER_LENGTH_WARNING_END,
     extract_chamber_length_warning,
@@ -4471,7 +4471,7 @@ def generate_scenario_agents_md(sc: ScenarioSpec, by_id: dict[str, ScenarioSpec]
         f"- **Dedicated `kueue-optimizer` Chamber Namespace**: `{sc.chamber_namespace}` (`--namespace {sc.chamber_namespace}`)",
         f"- **Dedicated Local Port Allocation**: KWOK API `--port {sc.apiserver_port}` | Prometheus `{sc.prometheus_port}` (collision-free across all {total_scenarios} scenarios `{first_sc.scenario_id}`–`{last_sc.scenario_id}`)",
         f"- **Mandatory Paired Counterpart(s)**: {pair_badges}",
-        f"- **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).",
+        "- **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).",
         "",
         "---",
         "",
@@ -4556,7 +4556,7 @@ def generate_scenario_agents_md(sc: ScenarioSpec, by_id: dict[str, ScenarioSpec]
                 f"- **Controlled Variable Changed**: {p['knob_changed']}",
                 f"- **Isolated Peer Command**: `{peer.isolated_cmd}`",
                 f"- **Cross-Examination Assertion**: {p['cross_check']}",
-                f"- **Expected Target Shift**:",
+                "- **Expected Target Shift**:",
                 f"  - `Sec 5.1 Quota Util`: `{sc.sec51_target}` (`{sc.scenario_id}`) vs. `{peer.sec51_target}` (`{peer.scenario_id}`)",
                 f"  - `Sec 5.2 Wait Time`: `{sc.sec52_target}` (`{sc.scenario_id}`) vs. `{peer.sec52_target}` (`{peer.scenario_id}`)",
                 f"  - `Sec 5.3 Evictions`: `{sc.sec53_target}` (`{sc.scenario_id}`) vs. `{peer.sec53_target}` (`{peer.scenario_id}`)",
