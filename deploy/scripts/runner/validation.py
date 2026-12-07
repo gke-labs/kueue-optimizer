@@ -1185,7 +1185,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
                 total_pods += 1
             for wg in rcs.get("workerGroupSpecs") or []:
                 if isinstance(wg, dict):
-                    total_pods += max(1, int(wg.get("replicas") or 1))
+                    total_pods += max(1, int(wg.get("replicas") or 1)) * max(1, int(wg.get("numOfHosts") or 1))
                     _patch_pod_template(wg.setdefault("template", {}))
 
     elif kind == "RayCluster":
@@ -1195,7 +1195,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             total_pods += 1
         for wg in spec.get("workerGroupSpecs") or []:
             if isinstance(wg, dict):
-                total_pods += max(1, int(wg.get("replicas") or 1))
+                total_pods += max(1, int(wg.get("replicas") or 1)) * max(1, int(wg.get("numOfHosts") or 1))
                 _patch_pod_template(wg.setdefault("template", {}))
 
     elif kind == "Pod":

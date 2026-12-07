@@ -2209,6 +2209,49 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
         )
         self.assertEqual([c.name for c in active], ["pg-readmitted-pre-start"])
 
+    def test_ray_workergroup_num_of_hosts_counted_in_templates_and_untranslated_sanitize(self) -> None:
+        """F5: iter_workflow_pod_templates and untranslated RayJob/RayCluster sanitization must multiply by numOfHosts."""
+        raycluster = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayCluster",
+            "metadata": {"name": "rc-multihost", "namespace": "ns1"},
+            "spec": {
+                "headGroupSpec": {
+                    "template": {"spec": {"containers": [{"name": "head", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "4Gi"}}}]}}
+                },
+                "workerGroupSpecs": [
+                    {
+                        "groupName": "tpu-wg",
+                        "replicas": 2,
+                        "numOfHosts": 4,
+                        "template": {"spec": {"containers": [{"name": "w", "image": "pause", "resources": {"requests": {"cpu": "4", "memory": "8Gi"}}}]}}
+                    }
+                ],
+            },
+        }
+        rayjob = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayJob",
+            "metadata": {"name": "rj-multihost", "namespace": "ns1"},
+            "spec": {
+                "submitterPodTemplate": {"spec": {"containers": [{"name": "sub", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}]}},
+                "rayClusterSpec": raycluster["spec"],
+            },
+        }
+        rc_shapes = extract_workflow_podset_shapes(raycluster, "RayCluster")
+        self.assertEqual([(n, c) for n, c, _ in rc_shapes], [("head", 1), ("tpu-wg", 8)])
+        rj_shapes = extract_workflow_podset_shapes(rayjob, "RayJob")
+        self.assertEqual([(n, c) for n, c, _ in rj_shapes], [("submitter", 1), ("head", 1), ("tpu-wg", 8)])
+
+        _, rc_pods = _inject_pod_execution_time_and_sanitize_workflow(
+            raycluster, "10", 10.0, 10.0, translate_unsupported_crds=False
+        )
+        _, rj_pods = _inject_pod_execution_time_and_sanitize_workflow(
+            rayjob, "10", 10.0, 10.0, translate_unsupported_crds=False
+        )
+        self.assertEqual(rc_pods, 9)
+        self.assertEqual(rj_pods, 10)
+
 
 if __name__ == "__main__":
     unittest.main()

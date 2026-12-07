@@ -725,8 +725,9 @@ def iter_workflow_pod_templates(
         for idx_wg, wg in enumerate(ray_spec.get("workerGroupSpecs") or []):
             if isinstance(wg, dict):
                 wg_name = str(wg.get("groupName") or f"worker-{idx_wg}")
+                wg_pods = max(1, int(wg.get("replicas") or 1)) * max(1, int(wg.get("numOfHosts") or 1))
                 templates.append(
-                    WorkflowPodTemplate(wg_name, max(1, int(wg.get("replicas") or 1)), _as_dict(wg.get("template")))
+                    WorkflowPodTemplate(wg_name, wg_pods, _as_dict(wg.get("template")))
                 )
 
     def _append_workload_templates(pod_sets: Any) -> None:
