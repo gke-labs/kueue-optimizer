@@ -4794,6 +4794,14 @@ type simpleWorkflowEventSpec struct {
 	now             time.Time
 }
 
+func (s *Scraper) isStaleWorkflowDeleteLocked(wfKey, rawUID string) bool {
+	if rawUID == "" {
+		return false
+	}
+	st, ok := s.workflowStates[wfKey]
+	return ok && st.rawUID != "" && st.rawUID != rawUID
+}
+
 func (s *Scraper) ingestSimpleWorkflowEvent(spec simpleWorkflowEventSpec) {
 	if spec.meta == nil {
 		return
@@ -4802,8 +4810,13 @@ func (s *Scraper) ingestSimpleWorkflowEvent(spec simpleWorkflowEventSpec) {
 	name := spec.meta.Name
 	lq := spec.localQueueName
 	wfKey := spec.kind + "/" + ns + "/" + name
+	rawUID := string(spec.meta.UID)
 
 	s.mu.Lock()
+	if spec.watchType == watch.Deleted && s.isStaleWorkflowDeleteLocked(wfKey, rawUID) {
+		s.mu.Unlock()
+		return
+	}
 	if spec.onLocked != nil {
 		spec.onLocked()
 	}
@@ -5064,6 +5077,10 @@ func (s *Scraper) handleDeploymentWatchEventAt(eventType watch.EventType, deploy
 		hasSeq bool
 	)
 	s.mu.Lock()
+	if eventType == watch.Deleted && s.isStaleWorkflowDeleteLocked(oKey, depUID) {
+		s.mu.Unlock()
+		return
+	}
 	if eventType != watch.Deleted && depUID != "" {
 		if prevUID := s.activeDeploymentUID[oKey]; prevUID != "" && prevUID != depUID {
 			s.clearDeploymentOwnershipLocked(oKey, deploy.Namespace, deploy.Name, prevUID)
@@ -5164,6 +5181,10 @@ func (s *Scraper) handleLeaderWorkerSetWatchEventAt(eventType watch.EventType, l
 		hasSeq bool
 	)
 	s.mu.Lock()
+	if eventType == watch.Deleted && s.isStaleWorkflowDeleteLocked(wfKey, lwsUID) {
+		s.mu.Unlock()
+		return
+	}
 	if !s.isKueueManagedWorkflowLocked("LeaderWorkerSet", lws.Namespace, lws.Name, lq, false, &lws.ObjectMeta, extraMaps...) {
 		s.mu.Unlock()
 		return

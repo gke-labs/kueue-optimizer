@@ -13438,3 +13438,165 @@ func TestRefactorGenericInfraWatchAndNodeDelegation(t *testing.T) {
 		}
 	})
 }
+
+func TestStaleWorkflowDeleteDoesNotWipeLiveMaps(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	t.Run("JobSet and child Job", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		mkJS := func(uid string) *jobsetv1alpha2.JobSet {
+			return &jobsetv1alpha2.JobSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "js-1",
+					Namespace:   "ai-lab",
+					UID:         k8stypes.UID(uid),
+					Labels:      map[string]string{KueueQueueLabel: "lq-main"},
+					Annotations: map[string]string{"kueue-optimizer.gke.io/true-execution-time-seconds": "42"},
+				},
+				Spec: jobsetv1alpha2.JobSetSpec{
+					Suspend: ptr.To(true),
+					ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+						Name: "workers",
+						Template: batchv1.JobTemplateSpec{
+							Spec: batchv1.JobSpec{
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+								},
+							},
+						},
+					}},
+				},
+			}
+		}
+		mkJob := func(uid string) *batchv1.Job {
+			return &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "js-1-workers-0",
+					Namespace:       "ai-lab",
+					UID:             k8stypes.UID(uid),
+					OwnerReferences: []metav1.OwnerReference{{APIVersion: "jobset.x-k8s.io/v1alpha2", Kind: "JobSet", Name: "js-1"}},
+				},
+				Spec: batchv1.JobSpec{
+					Suspend: ptr.To(true),
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+					},
+				},
+			}
+		}
+
+		// Live incarnation 2 is tracked with active owner/linkage maps.
+		s.handleJobSetWatchEventAt(watch.Added, mkJS("js-uid-2"), t0, false)
+		s.handleJobWatchEventAt(watch.Added, mkJob("job-uid-2"), t0, false)
+
+		// Delayed watch.Deleted for old incarnation 1 arrives for both JobSet and Job.
+		s.handleJobSetWatchEventAt(watch.Deleted, mkJS("js-uid-1"), t0.Add(time.Second), false)
+		s.handleJobWatchEventAt(watch.Deleted, mkJob("job-uid-1"), t0.Add(time.Second), false)
+
+		s.mu.Lock()
+		_, jsTracked := s.workflowStates["JobSet/ai-lab/js-1"]
+		_, jobTracked := s.workflowStates["Job/ai-lab/js-1-workers-0"]
+		lq := s.jobSetQueues["ai-lab/js-1"]
+		parentJS := s.jobToJobSet["ai-lab/js-1-workers-0"]
+		_, hasHints := s.ownerDurationHints["JobSet/ai-lab/js-1"]
+		jsUID := s.ownerUIDs["JobSet/ai-lab/js-1"]
+		s.mu.Unlock()
+
+		if !jsTracked || !jobTracked {
+			t.Fatalf("expected live JobSet/Job workflowStates preserved, got js=%v job=%v", jsTracked, jobTracked)
+		}
+		if lq != "lq-main" || parentJS != "js-1" || !hasHints || jsUID != "js-uid-2" {
+			t.Fatalf("stale watch.Deleted wiped live maps: lq=%q parentJS=%q hasHints=%v jsUID=%q", lq, parentJS, hasHints, jsUID)
+		}
+	})
+
+	t.Run("Deployment", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		mkDep := func(uid string) *appsv1.Deployment {
+			return &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "web",
+					Namespace: "ai-lab",
+					UID:       k8stypes.UID(uid),
+					Labels:    map[string]string{KueueQueueLabel: "lq-main"},
+				},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: ptr.To[int32](1),
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
+						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+					},
+				},
+				Status: appsv1.DeploymentStatus{Replicas: 1, ReadyReplicas: 1},
+			}
+		}
+
+		s.handleDeploymentWatchEventAt(watch.Added, mkDep("dep-uid-2"), t0)
+		s.mu.Lock()
+		s.deploymentWlStates["Deployment/ai-lab/web"] = map[string]WorkloadState{"wl-2": WorkloadStateAdmitted}
+		s.ownerStates["Deployment/ai-lab/web"] = WorkloadStateAdmitted
+		s.ownerToWorkload["Deployment/ai-lab/web"] = "wl-2"
+		s.mu.Unlock()
+
+		s.handleDeploymentWatchEventAt(watch.Deleted, mkDep("dep-uid-1"), t0.Add(time.Second))
+
+		s.mu.Lock()
+		_, tracked := s.workflowStates["Deployment/ai-lab/web"]
+		activeUID := s.activeDeploymentUID["Deployment/ai-lab/web"]
+		wlMap := s.deploymentWlStates["Deployment/ai-lab/web"]
+		ownerSt := s.ownerStates["Deployment/ai-lab/web"]
+		ownerWl := s.ownerToWorkload["Deployment/ai-lab/web"]
+		s.mu.Unlock()
+
+		if !tracked || activeUID != "dep-uid-2" || wlMap["wl-2"] != WorkloadStateAdmitted || ownerSt != WorkloadStateAdmitted || ownerWl != "wl-2" {
+			t.Fatalf("stale Deployment watch.Deleted wiped live state: tracked=%v activeUID=%q wlMap=%v ownerSt=%q ownerWl=%q",
+				tracked, activeUID, wlMap, ownerSt, ownerWl)
+		}
+	})
+
+	t.Run("LeaderWorkerSet", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		mkLWS := func(uid string) *leaderworkersetv1.LeaderWorkerSet {
+			return &leaderworkersetv1.LeaderWorkerSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "lws-1",
+					Namespace: "ai-lab",
+					UID:       k8stypes.UID(uid),
+					Labels:    map[string]string{KueueQueueLabel: "lq-main"},
+				},
+				Spec: leaderworkersetv1.LeaderWorkerSetSpec{
+					Replicas: ptr.To[int32](1),
+					LeaderWorkerTemplate: leaderworkersetv1.LeaderWorkerTemplate{
+						WorkerTemplate: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+						},
+					},
+				},
+				Status: leaderworkersetv1.LeaderWorkerSetStatus{Replicas: 1, ReadyReplicas: 1},
+			}
+		}
+
+		s.handleLeaderWorkerSetWatchEventAt(watch.Added, mkLWS("lws-uid-2"), t0)
+		s.mu.Lock()
+		s.lwsWlStates["LeaderWorkerSet/ai-lab/lws-1"] = map[string]WorkloadState{"wl-2": WorkloadStateAdmitted}
+		s.ownerStates["LeaderWorkerSet/ai-lab/lws-1"] = WorkloadStateAdmitted
+		s.ownerToWorkload["LeaderWorkerSet/ai-lab/lws-1"] = "wl-2"
+		s.mu.Unlock()
+
+		s.handleLeaderWorkerSetWatchEventAt(watch.Deleted, mkLWS("lws-uid-1"), t0.Add(time.Second))
+
+		s.mu.Lock()
+		_, tracked := s.workflowStates["LeaderWorkerSet/ai-lab/lws-1"]
+		activeUID := s.activeLWSUID["LeaderWorkerSet/ai-lab/lws-1"]
+		wlMap := s.lwsWlStates["LeaderWorkerSet/ai-lab/lws-1"]
+		ownerSt := s.ownerStates["LeaderWorkerSet/ai-lab/lws-1"]
+		ownerWl := s.ownerToWorkload["LeaderWorkerSet/ai-lab/lws-1"]
+		s.mu.Unlock()
+
+		if !tracked || activeUID != "lws-uid-2" || wlMap["wl-2"] != WorkloadStateAdmitted || ownerSt != WorkloadStateAdmitted || ownerWl != "wl-2" {
+			t.Fatalf("stale LWS watch.Deleted wiped live state: tracked=%v activeUID=%q wlMap=%v ownerSt=%q ownerWl=%q",
+				tracked, activeUID, wlMap, ownerSt, ownerWl)
+		}
+	})
+}
