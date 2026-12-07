@@ -3557,6 +3557,140 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
         )
         self.assertFalse(_iwl_is_finite(inf_iwl))
 
+    def test_offline_worker_delete_cancels_unsubmitted_and_defers_submitted_until_recovery(self) -> None:
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utoffdel", base_port=16595)
+        mgr_c = ChamberManager(chamber_namespace="utoffdel-mgr", apiserver_port=16595)
+        w1_c = ChamberManager(chamber_namespace="utoffdel-worker-01", apiserver_port=16596)
+        w2_c = ChamberManager(chamber_namespace="utoffdel-worker-02", apiserver_port=16597)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+        offline = {"worker-01"}
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=20.0,
+            status_interval_sec=30.0,
+            wait_for_completion=True,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=offline,
+        )
+        self.addCleanup(session.close)
+        session.t0_mono = 1.0
+
+        unsub_item = ScheduledWorkflowItem(
+            target_wall_offset_sec=5.0,
+            seq=10,
+            raw_offset_sec=5.0,
+            raw_offset_from_t0_sec=5.0,
+            event_timestamp="2026-01-01T00:00:05Z",
+            object_kind="Job",
+            name="pending-offline-job",
+            namespace="team",
+            local_queue_name="lq",
+            workload_state="pending",
+            trigger_reason="created",
+            execution_duration_sec=5.0,
+            compressed_duration_sec=5.0,
+            indexed_from_execution_time=False,
+            pod_count=1,
+            manifest={"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "pending-offline-job", "namespace": "team"}},
+            creation_epoch=1005.0,
+            incarnation_index=0,
+            has_explicit_pod_exec_annotation=True,
+        )
+        session.create_heaps["worker-01"].append((5.0, 10, unsub_item))
+        session.total_planned += 1
+        unsub_del = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=1.0,
+            seq=11,
+            raw_offset_sec=1.0,
+            raw_offset_from_t0_sec=1.0,
+            event_timestamp="2026-01-01T00:00:01Z",
+            object_kind="Job",
+            manifest_kind="Job",
+            manifest_api_version="batch/v1",
+            namespace="team",
+            name="pending-offline-job",
+            applied_name="pending-offline-job",
+            incarnation_index=0,
+            delete_reason="cancelled",
+        )
+        sub_del = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=1.5,
+            seq=12,
+            raw_offset_sec=1.5,
+            raw_offset_from_t0_sec=1.5,
+            event_timestamp="2026-01-01T00:00:01Z",
+            object_kind="Job",
+            manifest_kind="Job",
+            manifest_api_version="batch/v1",
+            namespace="team",
+            name="already-running-job",
+            applied_name="already-running-job",
+            incarnation_index=0,
+            delete_reason="cancelled",
+        )
+        session.progress["worker-01"].submitted.append(("team", "Job", "already-running-job", 0))
+
+        with (
+            mock.patch.object(multikueue_replay, "delete_workflow_and_children") as m_del,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            planned_before = session.total_planned
+            session._execute_delete("worker-01", unsub_del, 1.0)
+            self.assertIn(("team", "Job", "pending-offline-job", 0), session.cancelled_unsubmitted_keys["worker-01"])
+            self.assertEqual(session.total_planned, planned_before - 1)
+            session._execute_delete("worker-01", sub_del, 1.5)
+            m_del.assert_not_called()
+
+            # Simulate worker-01 recovering: _observe_progress drains deferred deletions once reachable.
+            offline.discard("worker-01")
+            with mock.patch.object(
+                multikueue_replay,
+                "_poll_workloads_detailed",
+                return_value=(set(), {}, set(), set()),
+            ):
+                session._observe_progress()
+            m_del.assert_called_once()
+            self.assertEqual(m_del.call_args.args[1].applied_name, "already-running-job")
+            self.assertIn(("team", "Job", "already-running-job", 0), session.progress["worker-01"].cancelled)
+
+    def test_simulate_worker_cluster_outage_rolls_back_state_on_scale_failure(self) -> None:
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utrollback", base_port=16598)
+        mgr_c = ChamberManager(chamber_namespace="utrollback-mgr", apiserver_port=16598)
+        w1_c = ChamberManager(chamber_namespace="utrollback-worker-01", apiserver_port=16599)
+        for c in (mgr_c, w1_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c})
+
+        offline: set[str] = set()
+        outage_epochs: dict[str, float] = {}
+        intervals: dict[str, list[tuple[float, float | None]]] = {}
+        with (
+            mock.patch.object(w1_c, "capture_cluster_saturation_snapshot", return_value=None),
+            mock.patch.object(w1_c, "host_kubectl", side_effect=RuntimeError("kubectl scale boom")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "kubectl scale boom"):
+                _simulate_worker_cluster_outage(
+                    fed,
+                    "worker-01",
+                    down=True,
+                    wall_elapsed=1.0,
+                    cached_snapshots={},
+                    offline_workers=offline,
+                    worker_outage_epochs=outage_epochs,
+                    worker_outage_intervals=intervals,
+                )
+
+        self.assertNotIn("worker-01", offline)
+        self.assertNotIn("worker-01", outage_epochs)
+        self.assertNotIn("worker-01", intervals)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -491,20 +491,30 @@ def _simulate_worker_cluster_outage(
                 worker_outage_intervals.pop(cluster_name, None)
 
     _with_lock(_begin_outage)
-    if not was_offline:
-        # Capture the last reachable in-process view of the worker (including capturedAtEpoch and
-        # nodeCapacityTimeline) before terminating its API server.
-        snap = w_mgr.capture_cluster_saturation_snapshot(eval_epoch=outage_epoch, fast_fail=True, timeout=10.0)
-        if snap is not None:
-            snap.setdefault("capturedAtEpoch", outage_epoch)
-            _with_lock(lambda: cached_snapshots.__setitem__(cluster_name, snap))
-    if is_stop_requested is not None and is_stop_requested():
-        _with_lock(_abort_outage)
-        return
-    # Mark the worker offline before its apiserver goes away so the replay loop stops issuing
-    # reconnecting API calls against it while it is scaled down.
-    _with_lock(lambda: offline_workers.add(cluster_name))
-    w_mgr.host_kubectl(["-n", ns, "scale", "deployment/kwok-kube-apiserver", "--replicas=0"], timeout=30.0)
+
+    def _rollback_outage() -> None:
+        if not was_offline:
+            offline_workers.discard(cluster_name)
+        _abort_outage()
+
+    try:
+        if not was_offline:
+            # Capture the last reachable in-process view of the worker (including capturedAtEpoch and
+            # nodeCapacityTimeline) before terminating its API server.
+            snap = w_mgr.capture_cluster_saturation_snapshot(eval_epoch=outage_epoch, fast_fail=True, timeout=10.0)
+            if snap is not None:
+                snap.setdefault("capturedAtEpoch", outage_epoch)
+                _with_lock(lambda: cached_snapshots.__setitem__(cluster_name, snap))
+        if is_stop_requested is not None and is_stop_requested():
+            _with_lock(_abort_outage)
+            return
+        # Mark the worker offline before its apiserver goes away so the replay loop stops issuing
+        # reconnecting API calls against it while it is scaled down.
+        _with_lock(lambda: offline_workers.add(cluster_name))
+        w_mgr.host_kubectl(["-n", ns, "scale", "deployment/kwok-kube-apiserver", "--replicas=0"], timeout=30.0)
+    except BaseException:
+        _with_lock(_rollback_outage)
+        raise
     _close_apiserver_pf(w_mgr)
     # Wait for the kwok-kube-apiserver Pod to terminate so remote watches close cleanly.
     wait_proc = _run_interruptible_kubectl(
@@ -768,6 +778,7 @@ class _MultiKueueReplaySession:
         self._outage_threads: list[threading.Thread] = []
         self._outage_errors: list[BaseException] = []
         self._loop_exited = False
+        self.deferred_offline_deletes: dict[str, list[ScheduledWorkflowDeletion]] = {key: [] for key in self.bundles}
 
     def _get_poll_pool(self) -> ThreadPoolExecutor:
         if self._poll_pool is None:
@@ -991,7 +1002,8 @@ class _MultiKueueReplaySession:
             if key in offline_now:
                 continue
             has_local_resubmit = bool(self.local_resubmit_wl_by_key.get(key))
-            if is_worker and not prog.submitted and not prog.finite_init and not has_local_resubmit:
+            has_deferred_deletes = bool(self.deferred_offline_deletes.get(key))
+            if is_worker and not prog.submitted and not prog.finite_init and not has_local_resubmit and not has_deferred_deletes:
                 continue
             targets.append((key, prog, is_worker))
 
@@ -1046,6 +1058,12 @@ class _MultiKueueReplaySession:
             self._probe_vanished_unseen_workflows(key, prog, now, is_worker=is_worker)
             if is_worker:
                 self._resubmit_evicted_local_t0(key, present, finished, evicted, wall_elapsed)
+            pending_deletes = self.deferred_offline_deletes.pop(key, [])
+            for idx_d, d_ev in enumerate(pending_deletes):
+                if key in self._offline_snapshot():
+                    self.deferred_offline_deletes[key] = pending_deletes[idx_d:]
+                    break
+                self._execute_delete(key, d_ev, wall_elapsed)
 
         # Strip t0-completion-hold from any replacement or next-wave Pod spawned after t0 by a
         # finite paired t0 Job/JobSet template (e.g., mk28/mk30 TAS hot-swap replacement pods).
@@ -1262,10 +1280,31 @@ class _MultiKueueReplaySession:
         return None
 
     def _execute_delete(self, key: str, del_ev: ScheduledWorkflowDeletion, wall_elapsed: float) -> None:
+        if not del_ev.initial_workload_name:
+            inc_key = (del_ev.namespace, del_ev.object_kind, del_ev.name, del_ev.incarnation_index)
+            unsubmitted_match = any(
+                item.namespace == del_ev.namespace
+                and item.object_kind == del_ev.object_kind
+                and item.name == del_ev.name
+                and item.incarnation_index == del_ev.incarnation_index
+                for _off, _seq, item in self.create_heaps[key]
+            )
+            if unsubmitted_match:
+                self.cancelled_unsubmitted_keys[key].add(inc_key)
+                self.total_planned = max(0, self.total_planned - 1)
+                print(
+                    f"  - [t={wall_elapsed:.2f}s wall / {key}] Cancelled pending unsubmitted {del_ev.object_kind} "
+                    f"'{del_ev.namespace}/{del_ev.name}' (incarnation={del_ev.incarnation_index}, "
+                    f"reason={del_ev.delete_reason})",
+                    flush=True,
+                )
+                return
+
         if key in self._offline_snapshot():
+            self.deferred_offline_deletes.setdefault(key, []).append(del_ev)
             print(
-                f"  ! [t={wall_elapsed:.2f}s wall / {key}] Skipped deleting {del_ev.object_kind} "
-                f"'{del_ev.namespace}/{del_ev.applied_name}' (worker cluster is down)",
+                f"  ~ [t={wall_elapsed:.2f}s wall / {key}] Deferred deleting {del_ev.object_kind} "
+                f"'{del_ev.namespace}/{del_ev.applied_name}' until worker recovers",
                 flush=True,
             )
             return
@@ -1324,25 +1363,6 @@ class _MultiKueueReplaySession:
             print(
                 f"  - [t={wall_elapsed:.2f}s wall / {key}] Deleted t0 initial Workload "
                 f"'{live_key[0]}/{live_key[1]}'",
-                flush=True,
-            )
-            return
-
-        inc_key = (del_ev.namespace, del_ev.object_kind, del_ev.name, del_ev.incarnation_index)
-        unsubmitted_match = any(
-            item.namespace == del_ev.namespace
-            and item.object_kind == del_ev.object_kind
-            and item.name == del_ev.name
-            and item.incarnation_index == del_ev.incarnation_index
-            for _off, _seq, item in self.create_heaps[key]
-        )
-        if unsubmitted_match:
-            self.cancelled_unsubmitted_keys[key].add(inc_key)
-            self.total_planned = max(0, self.total_planned - 1)
-            print(
-                f"  - [t={wall_elapsed:.2f}s wall / {key}] Cancelled pending unsubmitted {del_ev.object_kind} "
-                f"'{del_ev.namespace}/{del_ev.name}' (incarnation={del_ev.incarnation_index}, "
-                f"reason={del_ev.delete_reason})",
                 flush=True,
             )
             return
