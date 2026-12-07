@@ -206,6 +206,99 @@ class PerChamberRegistryUnitTests(unittest.TestCase):
             mgr._registry_pf_proc = None
             mgr.close()
 
+    def test_patch_kustomize_kueue_image_handles_reordered_fields_and_images_override(self) -> None:
+        import tempfile
+        import yaml
+        from chamber.manifests import patch_kustomize_kueue_image
+
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-f4-") as td:
+            base_dst = Path(td)
+            (base_dst / "kueue.yaml").write_text(
+                "apiVersion: apps/v1\n"
+                "kind: Deployment\n"
+                "metadata:\n"
+                "  name: kueue-controller-manager\n"
+                "spec:\n"
+                "  template:\n"
+                "    spec:\n"
+                "      containers:\n"
+                "      - name: manager\n"
+                "        image: us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:main\n"
+                "        command: ['/manager']\n",
+                encoding="utf-8",
+            )
+            (base_dst / "kustomization.yaml").write_text(
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "resources:\n"
+                "- kueue.yaml\n"
+                "images:\n"
+                "- name: us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue\n"
+                "  digest: sha256:deadbeef\n"
+                "  newName: example.io/other/kueue\n",
+                encoding="utf-8",
+            )
+            custom = "localhost:30500/kueue:custom@sha256:0123456789abcdef"
+            patch_kustomize_kueue_image(base_dst, custom)
+
+            dep = yaml.safe_load((base_dst / "kueue.yaml").read_text(encoding="utf-8"))
+            mgr_c = dep["spec"]["template"]["spec"]["containers"][0]
+            self.assertEqual(mgr_c["image"], custom)
+            self.assertEqual(mgr_c["imagePullPolicy"], "Always")
+
+            kust = yaml.safe_load((base_dst / "kustomization.yaml").read_text(encoding="utf-8"))
+            self.assertNotIn("images", kust)
+
+    def test_patch_registry_manifest_sets_missing_sizelimit_and_limits_structurally(self) -> None:
+        import tempfile
+        import yaml
+        from chamber.manifests import patch_registry_manifest
+
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-f6-") as td:
+            base_dst = Path(td)
+            (base_dst / "registry.yaml").write_text(
+                "apiVersion: v1\n"
+                "kind: Service\n"
+                "metadata:\n"
+                "  name: kwok-registry\n"
+                "spec:\n"
+                "  type: NodePort\n"
+                "  ports:\n"
+                "  - name: http\n"
+                "    port: 5000\n"
+                "    nodePort: 30500\n"
+                "---\n"
+                "apiVersion: apps/v1\n"
+                "kind: Deployment\n"
+                "metadata:\n"
+                "  name: kwok-registry\n"
+                "spec:\n"
+                "  template:\n"
+                "    spec:\n"
+                "      containers:\n"
+                "      - name: registry\n"
+                "        resources:\n"
+                "          requests:\n"
+                "            cpu: 270m\n"
+                "            memory: 691Mi\n"
+                "          limits:\n"
+                "            cpu: 2700m\n"
+                "      volumes:\n"
+                "      - name: storage\n"
+                "        emptyDir:\n"
+                "          medium: Memory\n",
+                encoding="utf-8",
+            )
+            patch_registry_manifest(base_dst, 30619, "256Mi")
+            docs = [d for d in yaml.safe_load_all((base_dst / "registry.yaml").read_text(encoding="utf-8")) if d]
+            svc, dep = docs
+            self.assertEqual(svc["spec"]["ports"][0]["nodePort"], 30619)
+            pod_spec = dep["spec"]["template"]["spec"]
+            res = pod_spec["containers"][0]["resources"]
+            self.assertEqual(res["limits"]["memory"], "256Mi")
+            self.assertEqual(res["requests"]["memory"], "256Mi")
+            self.assertEqual(pod_spec["volumes"][0]["emptyDir"]["sizeLimit"], "256Mi")
+
 
 if __name__ == "__main__":
     unittest.main()
