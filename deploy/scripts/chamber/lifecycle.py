@@ -53,7 +53,7 @@ from chamber.constants import (
     SCRIPT_DIR,
     validate_dns_label,
 )
-from chamber.k8s_client import ChamberK8sClientMixin, wait_for_kubectl_port_forward
+from chamber.k8s_client import ChamberK8sClientMixin
 from chamber.manifests import (
     AdmissionFairSharingConfig,
     MultiKueueConfigSettings,
@@ -453,27 +453,6 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         if self._pki_source is None:
             self._pki_source = source
         return self._tmp_pki_dir
-
-    @staticmethod
-    def _terminate_and_reap_proc(proc: subprocess.Popen[bytes] | None, *, wait_timeout: float = 2.0) -> None:
-        """Terminate (if still running) and reap a child subprocess."""
-        if proc is None:
-            return
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=wait_timeout)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=wait_timeout)
-                except Exception:
-                    pass
-        else:
-            try:
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
 
     def close(self) -> None:
         atexit.unregister(self.close)
@@ -1031,54 +1010,33 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             for attempt in range(max_attempts):
                 requested_port = 0 if (use_ephemeral_port or attempt > 0) else self.prometheus_port
                 last_target_port = requested_port
-                self._prom_pf_proc = subprocess.Popen(
-                    [
-                        "kubectl",
-                        "-n",
-                        self.chamber_namespace,
-                        "port-forward",
-                        "--address",
-                        "127.0.0.1",
-                        "svc/prometheus",
-                        f"{requested_port}:9090",
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                proc, bound_port, attempt_stderr = self._spawn_and_probe_port_forward(
+                    service="prometheus",
+                    requested_port=requested_port,
+                    target_port=9090,
+                    probe_fn=lambda p: self._probe_prometheus_ready(p, timeout=1.5),
+                    probe_attempts=max_probes,
+                    probe_step_sec=1.0,
+                    probe_deadline=time.monotonic() + effective_timeout,
+                    bind_timeout_sec=min(10.0, effective_timeout),
+                    popen_fn=subprocess.Popen,
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
                 )
-                monitor = wait_for_kubectl_port_forward(
-                    self._prom_pf_proc,
-                    timeout_sec=min(10.0, effective_timeout),
-                )
-                bound_port = monitor.bound_port
-                if (
-                    bound_port is not None
-                    and self._prom_pf_proc.poll() is None
-                    and (requested_port == 0 or bound_port == requested_port)
-                ):
-                    probe_deadline = time.monotonic() + effective_timeout
-                    for _ in range(max_probes):
-                        if self._prom_pf_proc.poll() is not None:
-                            break
-                        if self._probe_prometheus_ready(bound_port, timeout=1.5):
-                            if self._prom_pf_proc.poll() is None:
-                                self.prometheus_port = bound_port
-                                self._prom_pf_port = bound_port
-                                if bound_port != prev_port:
-                                    print(
-                                        f"    Note: Bound chamber '{self.chamber_namespace}' Prometheus "
-                                        f"port-forward on localhost:{bound_port}.",
-                                        flush=True,
-                                    )
-                                return
-                            break
-                        if time.monotonic() >= probe_deadline:
-                            break
-                        time.sleep(1.0)
+                if proc is not None and bound_port is not None:
+                    self._prom_pf_proc = proc
+                    self.prometheus_port = bound_port
+                    self._prom_pf_port = bound_port
+                    if bound_port != prev_port:
+                        print(
+                            f"    Note: Bound chamber '{self.chamber_namespace}' Prometheus "
+                            f"port-forward on localhost:{bound_port}.",
+                            flush=True,
+                        )
+                    return
 
-                self._terminate_and_reap_proc(self._prom_pf_proc)
                 self._prom_pf_proc = None
                 self._prom_pf_port = None
-                attempt_stderr = monitor.stderr_text(join_timeout=0.5)
                 if attempt_stderr:
                     last_stderr = attempt_stderr
                 if attempt + 1 < max_attempts:

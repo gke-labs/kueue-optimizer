@@ -139,6 +139,73 @@ class PerChamberRegistryUnitTests(unittest.TestCase):
         finally:
             mgr.close()
 
+    def test_ensure_registry_connection_rejects_toctou_foreign_listener_and_surfaces_stderr(self) -> None:
+        import io
+
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-chamber-reg-toctou", apiserver_port=16556)
+        mgr._registry_port_resolved = True
+        try:
+            # Foreign registry answers 200 OK on localhost while kubectl port-forward fails to bind
+            # and never emits "Forwarding from" -> must NOT probe or adopt foreign registry, and must surface stderr.
+            toctou_proc = mock.Mock()
+            toctou_proc.poll.return_value = None
+            toctou_proc.stdout = io.BytesIO(b"")
+            toctou_proc.stderr = io.BytesIO(b"Unable to listen on port 30613: bind: address already in use\n")
+            probe_calls: list[int] = []
+
+            def spy_probe(port: int | None = None, timeout: float = 1.5) -> bool:
+                probe_calls.append(int(port or mgr.registry_port))
+                return True
+
+            mono_vals = iter([0.0, 0.1, 2.0])
+            with (
+                mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
+                mock.patch("chamber.registry._wait_localhost_port_free", return_value=True),
+                mock.patch.object(mgr, "_probe_registry_ready", side_effect=spy_probe),
+                mock.patch("chamber.registry.subprocess.Popen", return_value=toctou_proc) as m_popen,
+                mock.patch("chamber.registry.time.monotonic", side_effect=lambda: next(mono_vals, 5.0)),
+                mock.patch("chamber.registry.time.sleep"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "address already in use"):
+                    mgr.ensure_registry_connection(timeout_sec=1.0)
+            m_popen.assert_called_once()
+            self.assertEqual(probe_calls, [])
+            toctou_proc.terminate.assert_called_once()
+            toctou_proc.wait.assert_called()
+            self.assertIsNone(mgr._registry_pf_proc)
+        finally:
+            mgr.close()
+
+    def test_ensure_registry_connection_reaps_early_exit_proc_before_retry(self) -> None:
+        import io
+
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-chamber-reg-reap", apiserver_port=16557)
+        mgr._registry_port_resolved = True
+        try:
+            dead_proc = mock.Mock()
+            dead_proc.poll.return_value = 1
+            dead_proc.stdout = io.BytesIO(b"")
+            dead_proc.stderr = io.BytesIO(b"transient error\n")
+            live_proc = mock.Mock()
+            live_proc.poll.return_value = None
+            live_proc.stdout = io.BytesIO(f"Forwarding from 127.0.0.1:{mgr.registry_port} -> 5000\n".encode("utf-8"))
+            live_proc.stderr = io.BytesIO(b"")
+            with (
+                mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
+                mock.patch("chamber.registry._wait_localhost_port_free", return_value=True),
+                mock.patch.object(mgr, "_probe_registry_ready", return_value=True),
+                mock.patch("chamber.registry.subprocess.Popen", side_effect=[dead_proc, live_proc]) as m_popen,
+                mock.patch("chamber.registry.time.sleep"),
+            ):
+                endpoint = mgr.ensure_registry_connection(timeout_sec=5.0)
+            self.assertEqual(endpoint, f"localhost:{mgr.registry_port}")
+            self.assertEqual(m_popen.call_count, 2)
+            dead_proc.wait.assert_called_once()
+            self.assertIs(mgr._registry_pf_proc, live_proc)
+        finally:
+            mgr._registry_pf_proc = None
+            mgr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

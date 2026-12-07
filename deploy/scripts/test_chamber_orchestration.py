@@ -1947,5 +1947,66 @@ class ResourceProfileTests(unittest.TestCase):
         )
 
 
+class ApiserverPortForwardHardeningTests(unittest.TestCase):
+    """F1: _start_or_restart_apiserver_pf_locked verifies bind handshake, reaps exited procs, and surfaces stderr."""
+
+    def test_apiserver_pf_rejects_toctou_foreign_listener_and_surfaces_stderr(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-api-toctou", apiserver_port=16558)
+        try:
+            toctou_proc = _make_fake_pf_proc(
+                stdout=b"",
+                stderr=b"Unable to listen on port 16558: bind: address already in use\n",
+                poll_return=None,
+            )
+            probe_calls: list[int] = []
+
+            def spy_probe(timeout: float = 2.0) -> bool:
+                probe_calls.append(1)
+                # Initial pre-check returns False; later foreign listener would return True.
+                return len(probe_calls) > 1
+
+            mono_vals = iter([0.0, 0.1, 2.0])
+            with (
+                mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
+                mock.patch("chamber.k8s_client._wait_localhost_port_free", return_value=True),
+                mock.patch.object(mgr, "_probe_apiserver_ready", side_effect=spy_probe),
+                mock.patch("chamber.k8s_client.subprocess.Popen", return_value=toctou_proc) as m_popen,
+                mock.patch("chamber.k8s_client.time.monotonic", side_effect=lambda: next(mono_vals, 5.0)),
+                mock.patch("chamber.k8s_client.time.sleep"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "address already in use"):
+                    mgr._start_or_restart_apiserver_pf_locked(timeout_sec=1.0)
+            m_popen.assert_called_once()
+            self.assertEqual(len(probe_calls), 1)
+            toctou_proc.terminate.assert_called_once()
+            toctou_proc.wait.assert_called()
+            self.assertIsNone(mgr._apiserver_pf_proc)
+        finally:
+            mgr.close()
+
+    def test_apiserver_pf_reaps_early_exit_proc_before_retry(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-api-reap", apiserver_port=16559)
+        try:
+            dead_proc = _make_fake_pf_proc(stdout=b"", stderr=b"transient bind error\n", poll_return=1)
+            live_proc = _make_fake_pf_proc(
+                stdout=b"Forwarding from 127.0.0.1:16559 -> 6443\n",
+                poll_return=None,
+            )
+            with (
+                mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
+                mock.patch("chamber.k8s_client._wait_localhost_port_free", return_value=True),
+                mock.patch.object(mgr, "_probe_apiserver_ready", side_effect=[False, True]),
+                mock.patch("chamber.k8s_client.subprocess.Popen", side_effect=[dead_proc, live_proc]) as m_popen,
+                mock.patch("chamber.k8s_client.time.sleep"),
+            ):
+                mgr._start_or_restart_apiserver_pf_locked(timeout_sec=5.0)
+            self.assertEqual(m_popen.call_count, 2)
+            dead_proc.wait.assert_called_once()
+            self.assertIs(mgr._apiserver_pf_proc, live_proc)
+        finally:
+            mgr._apiserver_pf_proc = None
+            mgr.close()
+
+
 if __name__ == "__main__":
     unittest.main()

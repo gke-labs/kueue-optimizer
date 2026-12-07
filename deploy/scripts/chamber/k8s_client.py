@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import http.client
@@ -424,20 +425,89 @@ class ChamberK8sClientMixin:
         except FileNotFoundError:
             return False
 
+    @staticmethod
+    def _terminate_and_reap_proc(proc: subprocess.Popen[Any] | None, *, wait_timeout: float = 2.0) -> None:
+        """Terminate (if still running) and reap a child subprocess."""
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=wait_timeout)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=wait_timeout)
+                except Exception:
+                    pass
+        else:
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    def _spawn_and_probe_port_forward(
+        self,
+        *,
+        service: str,
+        requested_port: int,
+        target_port: int,
+        probe_fn: Callable[[int], bool],
+        probe_attempts: int = 10,
+        probe_step_sec: float = 0.3,
+        probe_deadline: float | None = None,
+        bind_timeout_sec: float = 10.0,
+        popen_fn: Callable[..., subprocess.Popen[Any]] = subprocess.Popen,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> tuple[subprocess.Popen[bytes] | None, int | None, str]:
+        """Spawn `kubectl port-forward`, wait for 127.0.0.1 bind confirmation, and probe readiness."""
+        proc = popen_fn(
+            [
+                "kubectl",
+                "-n",
+                self.chamber_namespace,
+                "port-forward",
+                "--address",
+                "127.0.0.1",
+                f"svc/{service}",
+                f"{requested_port}:{target_port}",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        monitor = wait_for_kubectl_port_forward(proc, timeout_sec=bind_timeout_sec)
+        bound_port = monitor.bound_port
+        if (
+            bound_port is not None
+            and proc.poll() is None
+            and (requested_port == 0 or bound_port == requested_port)
+        ):
+            for _ in range(max(1, int(probe_attempts))):
+                if proc.poll() is not None:
+                    break
+                if probe_fn(bound_port):
+                    if proc.poll() is None:
+                        return proc, bound_port, ""
+                    break
+                if probe_deadline is not None and monotonic_fn() >= probe_deadline:
+                    break
+                sleep_fn(probe_step_sec)
+
+        self._terminate_and_reap_proc(proc)
+        return None, None, monitor.stderr_text(join_timeout=0.5)
+
     def _start_or_restart_apiserver_pf_locked(self, timeout_sec: float = 60.0) -> None:
         """Start (or restart) kubectl port-forward to svc/kwok-kube-apiserver. Caller must hold _pf_lock."""
+        if self._apiserver_pf_proc is not None and self._apiserver_pf_proc.poll() is not None:
+            self._terminate_and_reap_proc(self._apiserver_pf_proc)
+            self._apiserver_pf_proc = None
+
         if self._probe_apiserver_ready(timeout=1.5):
             return
 
         if self._apiserver_pf_proc is not None:
-            try:
-                self._apiserver_pf_proc.terminate()
-                self._apiserver_pf_proc.wait(timeout=2)
-            except Exception:
-                try:
-                    self._apiserver_pf_proc.kill()
-                except Exception:
-                    pass
+            self._terminate_and_reap_proc(self._apiserver_pf_proc)
             self._apiserver_pf_proc = None
 
         self._pkill_chamber_port_forward("kwok-kube-apiserver", f"{self.apiserver_port}:6443")
@@ -450,44 +520,32 @@ class ChamberK8sClientMixin:
             )
 
         deadline = time.monotonic() + timeout_sec
+        bind_timeout = min(10.0, max(1.0, float(timeout_sec)))
+        last_stderr = ""
         while time.monotonic() < deadline:
-            if self._apiserver_pf_proc is None or self._apiserver_pf_proc.poll() is not None:
-                self._apiserver_pf_proc = subprocess.Popen(
-                    [
-                        "kubectl",
-                        "-n",
-                        self.chamber_namespace,
-                        "port-forward",
-                        "--address",
-                        "127.0.0.1",
-                        "svc/kwok-kube-apiserver",
-                        f"{self.apiserver_port}:6443",
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            for _ in range(10):
-                if self._probe_apiserver_ready(timeout=1.5):
-                    return
-                if self._apiserver_pf_proc.poll() is not None:
-                    break
-                time.sleep(0.3)
+            proc, _, attempt_stderr = self._spawn_and_probe_port_forward(
+                service="kwok-kube-apiserver",
+                requested_port=self.apiserver_port,
+                target_port=6443,
+                probe_fn=lambda _p: self._probe_apiserver_ready(timeout=1.5),
+                probe_attempts=10,
+                probe_step_sec=0.3,
+                bind_timeout_sec=bind_timeout,
+                popen_fn=subprocess.Popen,
+                sleep_fn=time.sleep,
+                monotonic_fn=time.monotonic,
+            )
+            if proc is not None:
+                self._apiserver_pf_proc = proc
+                return
+            if attempt_stderr:
+                last_stderr = attempt_stderr
             time.sleep(0.5)
 
-        if self._apiserver_pf_proc is not None:
-            try:
-                self._apiserver_pf_proc.terminate()
-                self._apiserver_pf_proc.wait(timeout=2)
-            except Exception:
-                try:
-                    self._apiserver_pf_proc.kill()
-                except Exception:
-                    pass
-            self._apiserver_pf_proc = None
-
+        err_detail = f": {last_stderr}" if last_stderr else ""
         raise RuntimeError(
             f"Timed out waiting to connect to KWOK kube-apiserver in namespace '{self.chamber_namespace}' "
-            f"on localhost:{self.apiserver_port}"
+            f"on localhost:{self.apiserver_port}{err_detail}"
         )
 
     def api_request(

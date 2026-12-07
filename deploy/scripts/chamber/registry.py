@@ -223,14 +223,7 @@ class ChamberRegistryMixin:
                 return f"localhost:{self.registry_port}"
 
             if self._registry_pf_proc is not None:
-                try:
-                    self._registry_pf_proc.terminate()
-                    self._registry_pf_proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        self._registry_pf_proc.kill()
-                    except Exception:
-                        pass
+                self._terminate_and_reap_proc(self._registry_pf_proc)
                 self._registry_pf_proc = None
                 self._registry_pf_port = None
 
@@ -243,48 +236,33 @@ class ChamberRegistryMixin:
                 )
 
             deadline = time.monotonic() + timeout_sec
+            bind_timeout = min(10.0, max(1.0, float(timeout_sec)))
+            last_stderr = ""
             while time.monotonic() < deadline:
-                if self._registry_pf_proc is None or self._registry_pf_proc.poll() is not None:
-                    self._registry_pf_proc = subprocess.Popen(
-                        [
-                            "kubectl",
-                            "-n",
-                            self.chamber_namespace,
-                            "port-forward",
-                            "--address",
-                            "127.0.0.1",
-                            "svc/kwok-registry",
-                            f"{self.registry_port}:5000",
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    self._registry_pf_port = self.registry_port
-                for _ in range(10):
-                    if self._registry_pf_proc.poll() is not None:
-                        break
-                    if self._probe_registry_ready(self.registry_port, timeout=1.5):
-                        if self._registry_pf_proc.poll() is None:
-                            return f"localhost:{self.registry_port}"
-                        break
-                    time.sleep(0.3)
+                proc, bound_port, attempt_stderr = self._spawn_and_probe_port_forward(
+                    service="kwok-registry",
+                    requested_port=self.registry_port,
+                    target_port=5000,
+                    probe_fn=lambda p: self._probe_registry_ready(p, timeout=1.5),
+                    probe_attempts=10,
+                    probe_step_sec=0.3,
+                    bind_timeout_sec=bind_timeout,
+                    popen_fn=subprocess.Popen,
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
+                )
+                if proc is not None:
+                    self._registry_pf_proc = proc
+                    self._registry_pf_port = bound_port
+                    return f"localhost:{self.registry_port}"
+                if attempt_stderr:
+                    last_stderr = attempt_stderr
                 time.sleep(0.5)
 
-            if self._registry_pf_proc is not None:
-                try:
-                    self._registry_pf_proc.terminate()
-                    self._registry_pf_proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        self._registry_pf_proc.kill()
-                    except Exception:
-                        pass
-                self._registry_pf_proc = None
-                self._registry_pf_port = None
-
+        err_detail = f": {last_stderr}" if last_stderr else ""
         raise RuntimeError(
             f"Timed out waiting to connect to per-chamber registry svc/kwok-registry in namespace "
-            f"'{self.chamber_namespace}' on localhost:{self.registry_port}"
+            f"'{self.chamber_namespace}' on localhost:{self.registry_port}{err_detail}"
         )
 
     def fetch_registry_manifest_digest(self, repo: str, tag: str) -> str:
