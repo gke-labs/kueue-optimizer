@@ -9400,6 +9400,106 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
             self.assertEqual(analysis.primary_sat_resource, "cpu")
             self.assertNotIn("hugepages", describe_node_group(node_obj, 0))
 
+    def test_F3_legacy_missing_workload_state_matches_loader_suspend_rule(self) -> None:
+        from scenario_readme import analyze_scenario
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "legacy-wlstate"
+            sc_dir.mkdir()
+            t0 = "2026-10-30T12:00:00Z"
+            t1 = "2026-10-30T12:00:10Z"
+            node_obj = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "n0", "labels": {"kubernetes.io/hostname": "n0"}},
+                "status": {"capacity": {"cpu": "8", "memory": "16Gi", "pods": "110"}},
+            }
+            ns_obj = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "ai-lab"}}
+            rf_obj = {"apiVersion": "kueue.x-k8s.io/v1beta1", "kind": "ResourceFlavor", "metadata": {"name": "rf"}}
+            cq_obj = {
+                "apiVersion": "kueue.x-k8s.io/v1beta1",
+                "kind": "ClusterQueue",
+                "metadata": {"name": "cq"},
+                "spec": {"resourceGroups": [{"coveredResources": ["cpu"], "flavors": [{"name": "rf", "resources": [{"name": "cpu", "nominalQuota": "8"}]}]}]},
+            }
+            lq_obj = {
+                "apiVersion": "kueue.x-k8s.io/v1beta1",
+                "kind": "LocalQueue",
+                "metadata": {"name": "lq", "namespace": "ai-lab"},
+                "spec": {"clusterQueue": "cq"},
+            }
+            (sc_dir / "infra.json").write_text(
+                "\n".join(
+                    json.dumps({"timestamp": t0, "eventType": "New", "payload": obj})
+                    for obj in (node_obj, ns_obj, rf_obj, cq_obj, lq_obj)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            running_job = {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "t0-running-job",
+                    "namespace": "ai-lab",
+                    "labels": {"kueue.x-k8s.io/queue-name": "lq"},
+                },
+                "spec": {
+                    "suspend": False,
+                    "template": {
+                        "spec": {
+                            "restartPolicy": "Never",
+                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "1Gi"}}}],
+                        }
+                    },
+                },
+            }
+            queued_job = {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "queued-job",
+                    "namespace": "ai-lab",
+                    "labels": {"kueue.x-k8s.io/queue-name": "lq"},
+                },
+                "spec": {
+                    "suspend": True,
+                    "template": {
+                        "spec": {
+                            "restartPolicy": "Never",
+                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "1Gi"}}}],
+                        }
+                    },
+                },
+            }
+            (sc_dir / "workflows.json").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {"objectKind": "Job", "name": "t0-running-job", "namespace": "ai-lab", "object": running_job},
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t1,
+                                "eventType": "New",
+                                "payload": {"objectKind": "Job", "name": "queued-job", "namespace": "ai-lab", "object": queued_job},
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (sc_dir / "execution-time.json").write_text("", encoding="utf-8")
+
+            analysis = analyze_scenario(sc_dir)
+            self.assertEqual([w.name for w in analysis.admitted_at_start_wfs], ["t0-running-job"])
+            self.assertEqual([w.name for w in analysis.unadmitted_wfs], ["queued-job"])
+
 
 if __name__ == "__main__":
     unittest.main()

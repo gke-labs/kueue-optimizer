@@ -1104,11 +1104,16 @@ def _parse_workflows(
         ev_type = str(ev.get("eventType") or "")
         if ev_type not in ("New", "Deleted", ""):
             continue
-        wl_state = str(ev.get("workloadState") or "NotAdmitted")
         pl = ev.get("payload") or {}
         obj = pl.get("object") or {}
         if not isinstance(obj, dict):
             obj = {}
+        raw_wl_state = str(ev.get("workloadState") or "").strip()
+        if raw_wl_state:
+            wl_state = raw_wl_state
+        else:
+            suspend_val = (obj.get("spec") or {}).get("suspend")
+            wl_state = "NotAdmitted" if suspend_val is True else "Admitted"
         kind = str(pl.get("objectKind") or obj.get("kind") or "JobSet")
         meta = obj.get("metadata") or {}
         wf_name = str(pl.get("name") or meta.get("name") or "")
