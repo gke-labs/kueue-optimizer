@@ -135,23 +135,27 @@ class PrometheusClient:
         atexit.register(self.close)
         self._atexit_registered = True
 
-        deadline = time.monotonic() + 10.0
-        monitor = wait_for_kubectl_port_forward(self._pf_proc, timeout_sec=10.0)
-        bound_port = monitor.bound_port
-        if bound_port is not None and self._pf_proc.poll() is None:
-            candidate_url = f"http://127.0.0.1:{bound_port}"
-            while True:
-                if self._pf_proc.poll() is not None:
-                    break
-                if self._is_url_ready(candidate_url, timeout=1.0):
-                    if self._pf_proc.poll() is None:
-                        self.prometheus_url = candidate_url
-                        self._url_ready = True
-                        return
-                    break
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.2)
+        try:
+            deadline = time.monotonic() + 10.0
+            monitor = wait_for_kubectl_port_forward(self._pf_proc, timeout_sec=10.0)
+            bound_port = monitor.bound_port
+            if bound_port is not None and self._pf_proc.poll() is None:
+                candidate_url = f"http://127.0.0.1:{bound_port}"
+                while True:
+                    if self._pf_proc.poll() is not None:
+                        break
+                    if self._is_url_ready(candidate_url, timeout=1.0):
+                        if self._pf_proc.poll() is None:
+                            self.prometheus_url = candidate_url
+                            self._url_ready = True
+                            return
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.2)
+        except BaseException:
+            self.close()
+            raise
 
         # Clean up hung or failed port-forward subprocesses immediately rather than leaking them.
         self.close()

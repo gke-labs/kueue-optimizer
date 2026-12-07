@@ -1427,6 +1427,22 @@ class TestMetricsRound3Fixes(unittest.TestCase):
             ):
                 kmr.main()
 
+    def test_F6_prometheus_client_closes_port_forward_on_startup_exception(self) -> None:
+        """F6: PrometheusClient._ensure_connection terminates/closes _pf_proc if startup raises."""
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        with (
+            mock.patch("metrics.prometheus.subprocess.Popen", return_value=fake_proc),
+            mock.patch(
+                "metrics.prometheus.wait_for_kubectl_port_forward",
+                side_effect=RuntimeError("port-forward handshake crashed"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "port-forward handshake crashed"):
+                PrometheusClient(prometheus_url=None, namespace="ch-f6")
+        fake_proc.terminate.assert_called_once()
+        fake_proc.wait.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
