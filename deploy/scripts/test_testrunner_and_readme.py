@@ -9741,6 +9741,18 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
                 self.assertIn(expected_substr, err_buf.getvalue())
                 m_clean.assert_not_called()
 
+    def test_F10_testrunner_md_documents_all_primary_cli_flags(self) -> None:
+        doc_text = (REPO_ROOT / "TESTRUNNER.md").read_text(encoding="utf-8")
+        parser = testrunner.build_arg_parser()
+        missing = [
+            action.option_strings[0]
+            for action in parser._actions
+            if action.option_strings
+            and action.dest != "help"
+            and action.option_strings[0] not in doc_text
+        ]
+        self.assertEqual(missing, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -78,8 +78,9 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │       ├── test_replay_timing_and_health.py       # Unit tests for TTL/deadline scaling, FIFO tier spacing, t0 lag compensation & control-plane health
 │       └── test_testrunner_and_readme.py          # Unit tests for testrunner, generate_scenario_readme & shared helpers
 ├── testscenarios/
+│   ├── scenario_gen_common.py                     # Shared deterministic node, configuration, timestamp & JSONL builders across generators
 │   ├── demo/                                      # Baseline 3-file scenario bundle (infra.json, workflows.json, execution-time.json, README.md, AGENTS.md)
-│   ├── sample-scrape/                             # Synthetic 320-node (20x16) TPU v7x benchmark trace (4,000 workloads, 6h, 200% load, 20 CQs / 3 cohorts / 1 root cohort, Fair Sharing, superslicing) + generator, README.md & AGENTS.md
+│   ├── sample-scrape/                             # Synthetic 320-node (20x16) TPU v7x benchmark trace (4,000 workloads, 6h, 200% load, 20 CQs / 3 cohorts / 1 root cohort, Fair Sharing, superslicing) + generate_scenario.py, README.md & AGENTS.md
 │   ├── self-tests/                                # 98-scenario deterministic self-test suite (st01–st98) & generators
 │   │   ├── AGENTS.md                              # Paired cross-examination instructions for st01–st98
 │   │   ├── README.md                              # Catalog & pairing matrix for all 98 self-test scenarios
@@ -250,15 +251,17 @@ python3 deploy/scripts/generate_scenario_readme.py ./my-scrapes/captured-run
 # Run all Python and Go unit tests:
 make test
 
-# Run Ruff lint checks over deploy/scripts/:
+# Run Ruff lint checks over deploy/scripts/ and testscenarios/:
 make lint
 
-# Verify the 98-scenario single-cluster suite, 30-scenario MultiKueue suite, and all scenario READMEs:
+# Verify the 98-scenario single-cluster suite, 30-scenario MultiKueue suite, sample-scrape trace, and all scenario READMEs:
 make self-tests-check
 make self-tests-multikueue-check
+make sample-scrape-check
 make scenario-readmes-check
 
-# Or run the full aggregate verification pipeline (test + lint + all drift checks):
+# Or run single-pass suite/README drift verification, or the full aggregate pipeline:
+make drift-check
 make check
 ```
 
