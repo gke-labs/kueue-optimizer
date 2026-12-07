@@ -2456,8 +2456,13 @@ def run_scenario_replay(
     t0_mono = 0.0
     bootstrap_lag_sec = 0.0
     compensated_t0_pods = 0
+    eff_status_interval = float(status_interval_sec)
+    if not math.isfinite(eff_status_interval) or eff_status_interval <= 0.0:
+        eff_status_interval = 0.01
+    else:
+        eff_status_interval = max(0.01, eff_status_interval)
     fast_poll_floor = 1.5 if (total_planned + len(initial_wl_keys)) > 200 else 0.5
-    poll_interval_sec = min(status_interval_sec, fast_poll_floor)
+    poll_interval_sec = max(0.01, min(eff_status_interval, fast_poll_floor))
     next_status_mono = 0.0
     next_poll_mono = 0.0
     next_health_mono = 0.0
@@ -3368,7 +3373,7 @@ def run_scenario_replay(
                     _print_status_line(snap, now_mono)
                     status_printed = True
                     while next_status_mono <= now_mono:
-                        next_status_mono += status_interval_sec
+                        next_status_mono += eff_status_interval
                 while next_poll_mono <= now_mono:
                     next_poll_mono += poll_interval_sec
 

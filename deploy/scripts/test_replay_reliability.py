@@ -1692,6 +1692,37 @@ class ReplayResultSignalAndCleanupTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, 143)
         self.assertEqual(events, [f"signal:{signal.SIGTERM}"])
 
+    def test_run_scenario_replay_clamps_nonpositive_status_interval(self) -> None:
+        base = _load_bundle()
+        bundle = dataclasses.replace(
+            base,
+            scheduled_workflows=[],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        mgr = _FakeMgr()
+        with (
+            mock.patch.object(
+                replay,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(workloads_query_ok=True),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res = run_scenario_replay(
+                mgr=mgr,
+                bundle=bundle,
+                speedup=1.0,
+                max_run_seconds=0.1,
+                status_interval_sec=0.0,
+                wait_for_completion=False,
+            )
+        self.assertEqual(res.stop_reason, "completed")
+
 
 class C29C22C23RegressionTests(unittest.TestCase):
     """Regression tests for C29 (hold/signal/batching), C22 (controller_config), and C23 (scrape_interval)."""

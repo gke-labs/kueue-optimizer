@@ -7185,6 +7185,41 @@ class TestC42C30C59ReadmeAndCliValidation(unittest.TestCase):
         self.assertNotEqual(ctx_pc.exception.code, 0)
         self.assertIn("Conflicting --base-prometheus-port", err_prom_conf.getvalue())
 
+    def test_testrunner_rejects_nonfinite_speedup_zero_positive_durations_and_preserves_zero_initial_window(self) -> None:
+        import contextlib
+
+        demo_dir = str(REPO_ROOT / "testscenarios" / "demo")
+        for bad_speedup in ("nan", "inf", "-inf", "0", "-1"):
+            with self.subTest(speedup=bad_speedup):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx_s:
+                        testrunner.main([demo_dir, "--dry-run", "--speedup", bad_speedup])
+                self.assertNotEqual(ctx_s.exception.code, 0)
+
+        for flag in ("--status-interval", "--min-pod-duration", "--default-exec-seconds", "--infinite-pod-duration"):
+            with self.subTest(zero_flag=flag):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx_d:
+                        testrunner.main([demo_dir, "--dry-run", flag, "0s"])
+                self.assertNotEqual(ctx_d.exception.code, 0)
+
+        captured_initial_window: list[float] = []
+        orig_load = testrunner.load_scenario_bundle
+
+        def _spy_load(*args, **kwargs):
+            captured_initial_window.append(float(kwargs["initial_window_sec"]))
+            return orig_load(*args, **kwargs)
+
+        with (
+            mock.patch.object(testrunner, "load_scenario_bundle", side_effect=_spy_load),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = testrunner.main([demo_dir, "--dry-run", "--initial-window", "0s"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured_initial_window, [0.0])
+
 
 class ReadmeGeneratorAndSelfTestIntegrityTests(unittest.TestCase):
     """Regression tests for README analysis (G1, G3, G4) and self-test suite generation/checks (G2, G5, G6, G7)."""
