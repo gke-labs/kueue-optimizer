@@ -9707,6 +9707,40 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
             parsed = parser.parse_args(tokens)
             self.assertEqual(parsed.scenario_pos, "testscenarios/demo")
 
+    def test_F6_demo_cli_validation_rejects_bad_flags_with_system_exit(self) -> None:
+        import contextlib
+
+        import demo
+
+        bad_argvs = [
+            (["--queueing-mode", "InvalidMode"], "InvalidMode"),
+            (["--exec-seconds", "bogus"], "bogus"),
+            (["--exec-seconds", "0"], "--exec-seconds"),
+            (["--exec-seconds", "-5s"], "--exec-seconds"),
+            (["--exec-seconds", "nan"], "--exec-seconds"),
+            (["--nodes", "0"], "--nodes"),
+            (["--node-cpu", "0"], "--node-cpu"),
+            (["--min-pods", "10", "--max-pods", "5"], "--min-pods"),
+            (["--min-cpu", "5", "--max-cpu", "2"], "--min-cpu"),
+            (["--min-mem-gb", "8", "--max-mem-gb", "4"], "--min-mem-gb"),
+            (["--nodes", "1", "--node-cpu", "2", "--min-pods", "4", "--max-pods", "4", "--min-cpu", "1"], "total cluster CPU"),
+            (["--jobsets", "-1"], "--jobsets"),
+            (["--cleanup", "--cleanup-workloads"], "--cleanup"),
+        ]
+        for argv, expected_substr in bad_argvs:
+            with self.subTest(argv=argv):
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(ChamberManager, "cleanup_chamber") as m_clean,
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        demo.main([*argv, "--dry-run"])
+                self.assertNotEqual(ctx.exception.code, 0)
+                self.assertIn(expected_substr, err_buf.getvalue())
+                m_clean.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
