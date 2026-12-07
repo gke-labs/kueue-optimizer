@@ -53,6 +53,7 @@ from metrics.saturation import (
     _parse_capacity_mapping,
     _partition_and_index_pods,
     compute_saturation_components,
+    iter_deduplicated_kueue_workloads,
     load_or_fetch_cluster_snapshot,
 )
 
@@ -877,35 +878,8 @@ def _count_snapshot_workloads_by_cluster(
     if not manager_snapshot:
         return admitted, finished
 
-    raw_wls = [wl for wl in (manager_snapshot.get("workloads") or []) if isinstance(wl, dict)]
-    # Identify top-level JobSet owners so duplicate child Job Workloads are never double-counted.
-    jobset_wl_owners: set[tuple[str, str]] = set()
-    for wl in raw_wls:
+    for wl in iter_deduplicated_kueue_workloads(manager_snapshot.get("workloads") or []):
         meta = wl.get("metadata") or {}
-        wl_ns = str(meta.get("namespace") or "default")
-        for oref in meta.get("ownerReferences") or []:
-            if isinstance(oref, dict) and str(oref.get("kind") or "") == "JobSet" and oref.get("name"):
-                jobset_wl_owners.add((wl_ns, str(oref["name"])))
-
-    for wl in raw_wls:
-        meta = wl.get("metadata") or {}
-        ns = str(meta.get("namespace") or "default")
-        if ns in SAT_SYSTEM_NAMESPACES:
-            continue
-        orefs = [oref for oref in (meta.get("ownerReferences") or []) if isinstance(oref, dict)]
-        if jobset_wl_owners and not any(str(o.get("kind") or "") == "JobSet" for o in orefs):
-            parent_js: str | None = (meta.get("labels") or {}).get("jobset.sigs.k8s.io/jobset-name")
-            if not parent_js:
-                for ps in (wl.get("spec") or {}).get("podSets") or []:
-                    if isinstance(ps, dict):
-                        parent_js = (((ps.get("template") or {}).get("metadata") or {}).get("labels") or {}).get(
-                            "jobset.sigs.k8s.io/jobset-name"
-                        )
-                        if parent_js:
-                            break
-            if parent_js and (ns, str(parent_js)) in jobset_wl_owners:
-                continue
-
         st = wl.get("status") or {}
         c_name = str(st.get("clusterName") or "").strip()
         if not c_name:

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 import json
 import os
@@ -1305,16 +1306,8 @@ def classify_workload_for_saturation(
     )
 
 
-def _accumulate_kueue_workloads(
-    acc: _SaturationAccumulator,
-    workloads: list[dict],
-    pods_by_wl_key: dict[tuple[str, str], list[dict]],
-    start_epoch: float,
-    end_epoch: float,
-    *,
-    pods_by_pod_name: dict[tuple[str, str], list[dict]] | None = None,
-) -> None:
-    # Identify top-level JobSet owners so any duplicate child Job Workloads for the same JobSet are skipped
+def iter_deduplicated_kueue_workloads(workloads: list[dict]) -> Iterator[dict]:
+    """Yield non-system Kueue Workload dicts, skipping duplicate child Job Workloads owned by a JobSet."""
     jobset_wl_owners: set[tuple[str, str]] = set()
     for wl in workloads:
         if not isinstance(wl, dict):
@@ -1323,7 +1316,7 @@ def _accumulate_kueue_workloads(
         wl_ns = str(meta.get("namespace") or "default")
         for oref in meta.get("ownerReferences") or []:
             if isinstance(oref, dict) and str(oref.get("kind") or "") == "JobSet" and oref.get("name"):
-                jobset_wl_owners.add((wl_ns, str(oref.get("name"))))
+                jobset_wl_owners.add((wl_ns, str(oref["name"])))
 
     for wl in workloads:
         if not isinstance(wl, dict):
@@ -1332,7 +1325,6 @@ def _accumulate_kueue_workloads(
         wl_ns = str(meta.get("namespace") or "default")
         if wl_ns in SAT_SYSTEM_NAMESPACES:
             continue
-        wl_name = str(meta.get("name") or "")
         orefs = [oref for oref in (meta.get("ownerReferences") or []) if isinstance(oref, dict)]
 
         # If a parent JobSet Workload already exists in this namespace, skip duplicate child Job Workloads
@@ -1348,6 +1340,23 @@ def _accumulate_kueue_workloads(
                             break
             if parent_js and (wl_ns, str(parent_js)) in jobset_wl_owners:
                 continue
+        yield wl
+
+
+def _accumulate_kueue_workloads(
+    acc: _SaturationAccumulator,
+    workloads: list[dict],
+    pods_by_wl_key: dict[tuple[str, str], list[dict]],
+    start_epoch: float,
+    end_epoch: float,
+    *,
+    pods_by_pod_name: dict[tuple[str, str], list[dict]] | None = None,
+) -> None:
+    for wl in iter_deduplicated_kueue_workloads(workloads):
+        meta = wl.get("metadata") or {}
+        wl_ns = str(meta.get("namespace") or "default")
+        wl_name = str(meta.get("name") or "")
+        orefs = [oref for oref in (meta.get("ownerReferences") or []) if isinstance(oref, dict)]
 
         raw_assoc_pods: list[dict] = list(pods_by_wl_key.get((wl_ns, wl_name), []))
         for oref in orefs:
