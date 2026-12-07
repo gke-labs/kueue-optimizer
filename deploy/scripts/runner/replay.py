@@ -2442,6 +2442,7 @@ def run_scenario_replay(
         5.0,
         (bundle.t_end_epoch - bundle.effective_start_epoch) / max(1e-6, speedup) + 5.0,
     )
+    has_wall_cap = max_run_seconds is not None and max_run_seconds > 0
 
     stop_requested = False
     received_signal: int | None = None
@@ -2995,7 +2996,7 @@ def run_scenario_replay(
             now_mono = time.monotonic()
             wall_elapsed = now_mono - t0_mono
 
-            if max_run_seconds is not None and max_run_seconds > 0 and wall_elapsed >= max_run_seconds:
+            if has_wall_cap and max_run_seconds is not None and wall_elapsed >= max_run_seconds:
                 _emit_status(now_mono, note="run duration reached")
                 print(
                     f"==> Configured test run duration ({max_run_seconds:.1f}s) reached after submitting "
@@ -3168,10 +3169,15 @@ def run_scenario_replay(
                 lead_is_draining = any(it_c.seq in fifo_deferred_seqs for it_c in leading_cluster)
 
                 if lead_is_colliding or lead_is_draining:
+                    remaining_run_sec = (
+                        max(0.0, float(max_run_seconds) - max(0.0, now_el_ev))
+                        if has_wall_cap and max_run_seconds is not None
+                        else None
+                    )
                     can_space_leading = (
                         len(lead_tiers) <= 12
                         and len(leading_cluster) <= 24
-                        and (max_run_seconds is None or max_run_seconds >= len(lead_tiers) * 2.5)
+                        and (remaining_run_sec is None or remaining_run_sec >= len(lead_tiers) * 2.5)
                     )
                     if can_space_leading:
                         # Create only the earliest creation_epoch tier of the leading cluster now.
@@ -3389,7 +3395,7 @@ def run_scenario_replay(
                                 stop_reason = "completed"
                             break
                     elif (
-                        max_run_seconds is None
+                        not has_wall_cap
                         and not infra_heap
                         and finite_batch_done >= finite_batch_submitted
                         and init_done
@@ -3430,7 +3436,7 @@ def run_scenario_replay(
                     wake_candidates.append(min(free_ts) - wall_elapsed)
             if infra_heap:
                 wake_candidates.append(infra_heap[0].target_wall_offset_sec - wall_elapsed)
-            if max_run_seconds is not None and max_run_seconds > 0:
+            if has_wall_cap and max_run_seconds is not None:
                 wake_candidates.append(max_run_seconds - wall_elapsed)
             sleep_sec = max(0.01, min(wake_candidates))
             time.sleep(min(sleep_sec, 1.0))

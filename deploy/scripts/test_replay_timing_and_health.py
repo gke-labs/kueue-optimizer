@@ -1055,6 +1055,141 @@ class FifoTierSpacingTests(unittest.TestCase):
         self.assertEqual(created[0][2], created[-1][2])
         self.assertLess(created[-1][1] - 1000.0, 0.1)
 
+    def test_zero_duration_uncapped_and_remaining_wall_time_fifo_and_serving_settle(self) -> None:
+        """max_run_seconds<=0 is uncapped for FIFO spacing and serving settle, and capped runs check remaining time."""
+        base = _load_bundle(speedup=1.0)
+        tmpl = base.scheduled_workflows[0]
+
+        # 1. max_run_seconds=0.0 must be treated as uncapped, spacing 3 colliding tiers across 3 seconds.
+        t0_tiers = _synth_items(tmpl, count=3, wall_gap=0.0, creation_gap=5.0, prefix="zero")
+        bundle_zero = dataclasses.replace(
+            base,
+            scheduled_workflows=t0_tiers,
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        fake_now = [1000.1]
+        created_secs: list[int] = []
+        mgr = _FakeMgr()
+        with (
+            mock.patch.object(
+                mgr,
+                "apply_manifests_parallel",
+                side_effect=lambda docs, max_workers=24: created_secs.extend(int(fake_now[0]) for _ in docs),
+            ),
+            mock.patch.object(
+                replay,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(workloads_query_ok=True),
+            ),
+            mock.patch("runner.replay.time.monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch("runner.replay.time.time", side_effect=lambda: fake_now[0]),
+            mock.patch(
+                "runner.replay.time.sleep",
+                side_effect=lambda s: fake_now.__setitem__(0, fake_now[0] + max(0.0, float(s))),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res_zero = run_scenario_replay(
+                mgr=mgr,
+                bundle=bundle_zero,
+                speedup=1.0,
+                max_run_seconds=0.0,
+                status_interval_sec=5.0,
+                wait_for_completion=False,
+            )
+        self.assertEqual(res_zero.stop_reason, "completed")
+        self.assertEqual(created_secs, [1000, 1001, 1002])
+
+        # 2. Capped run (10s) with 3 colliding tiers arriving at t=8.5s (1.5s remaining < 7.5s) submits all 3 sequentially.
+        late_tiers = [
+            dataclasses.replace(it, target_wall_offset_sec=8.5)
+            for it in _synth_items(tmpl, count=3, wall_gap=0.0, creation_gap=5.0, prefix="late")
+        ]
+        bundle_late = dataclasses.replace(bundle_zero, scheduled_workflows=late_tiers)
+        fake_now[0] = 1000.0
+        submitted_late: list[str] = []
+        mgr2 = _FakeMgr()
+        with (
+            mock.patch.object(
+                mgr2,
+                "apply_manifests_parallel",
+                side_effect=lambda docs, max_workers=24: submitted_late.extend(
+                    d["metadata"]["name"] for d in docs
+                ),
+            ),
+            mock.patch.object(
+                replay,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(workloads_query_ok=True),
+            ),
+            mock.patch("runner.replay.time.monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch("runner.replay.time.time", side_effect=lambda: fake_now[0]),
+            mock.patch(
+                "runner.replay.time.sleep",
+                side_effect=lambda s: fake_now.__setitem__(0, fake_now[0] + max(0.0, float(s))),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res_late = run_scenario_replay(
+                mgr=mgr2,
+                bundle=bundle_late,
+                speedup=1.0,
+                max_run_seconds=10.0,
+                status_interval_sec=5.0,
+                wait_for_completion=False,
+            )
+        self.assertEqual(res_late.stop_reason, "completed")
+        self.assertEqual(submitted_late, ["late-000", "late-001", "late-002"])
+
+        # 3. max_run_seconds=0.0 with an active serving Deployment settles after default_serving_settle_wall_sec.
+        b_dep = _load_bundle("st89-deployment-t0-partial-status-and-preemption")
+        self.assertTrue(b_dep.initial_deployments)
+        bundle_srv = dataclasses.replace(
+            b_dep,
+            scheduled_workflows=[],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_pods=[],
+            t_end_epoch=b_dep.effective_start_epoch + 1.0,
+        )
+        fake_now[0] = 1000.0
+        sleeps = [0]
+
+        def bounded_sleep(sec: float) -> None:
+            sleeps[0] += 1
+            if sleeps[0] > 500:
+                raise AssertionError("run_scenario_replay spun indefinitely with max_run_seconds=0.0")
+            fake_now[0] += max(0.0, float(sec))
+
+        mgr3 = _FakeMgr()
+        with (
+            mock.patch.object(
+                replay,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(workloads_query_ok=True),
+            ),
+            mock.patch("runner.replay.time.monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch("runner.replay.time.time", side_effect=lambda: fake_now[0]),
+            mock.patch("runner.replay.time.sleep", side_effect=bounded_sleep),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res_srv = run_scenario_replay(
+                mgr=mgr3,
+                bundle=bundle_srv,
+                speedup=1.0,
+                max_run_seconds=0.0,
+                status_interval_sec=1.0,
+                wait_for_completion=True,
+            )
+        self.assertEqual(res_srv.stop_reason, "completed")
+
 
 class BootstrapSetupLagCompensationTests(unittest.TestCase):
     """R8: measure finite t0 bootstrap setup lag and compensate finite t0 pods before replay starts."""
