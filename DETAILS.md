@@ -144,7 +144,7 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 
 - **`kubectl`** (`v1.30+` with built-in `kubectl kustomize`) configured against a host Kubernetes cluster (each chamber requests `6,885m` / `6.89 vCPU` and `10,366Mi` / `10.12 GiB` in `deploy/base/*.yaml`; budget `~8` vCPUs and `~12 GiB` free per concurrent chamber and keep at most `8` concurrent active chambers total. On smaller host clusters such as local `kind` or 4-vCPU CI runners, pass `--resource-profile small` or set `CHAMBER_RESOURCE_PROFILE=small` to scale per-chamber requests down to `750m` / `0.75 vCPU` and `1,216Mi` / `1.19 GiB` while keeping full container limits).
 - **`python3`** (`3.12+`) with **`PyYAML`** (`pip install pyyaml`, required by `deploy/scripts/`), and **`openssl`** (used to generate ephemeral per-chamber TLS PKI at deploy time).
-- **`go`** (`1.27.3+`, optional — required when building/testing/vetting `scraper/` or building custom Kueue binaries), **`ruff`** (optional — used by `make lint` / `make check` for Python linting under `deploy/scripts/`, `pip install ruff`), and **`docker`** (optional — required only when pushing custom Kueue images to a chamber's in-memory `kwok-registry`).
+- **`go`** (`1.27.3+`, optional — required when building/testing/vetting `scraper/` or building custom Kueue binaries), **`ruff`** (optional — used by `make lint` / `make check` for Python linting under `deploy/scripts/` and `testscenarios/`, `pip install ruff`), and **`docker`** (optional — required only when pushing custom Kueue images to a chamber's in-memory `kwok-registry`).
 
 ---
 

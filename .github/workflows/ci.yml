@@ -14,7 +14,7 @@
 
 # Tier 1 CI presubmits for kueue-optimizer:
 #   - Python unit tests (deploy/scripts/test_*.py)
-#   - Ruff linting over deploy/scripts/
+#   - Ruff linting over deploy/scripts/ and testscenarios/
 #   - Go scraper vet, race-enabled unit tests, and binary build
 #   - Self-test suite (single-cluster + MultiKueue), scenario README drift checks,
 #     and offline Kustomize manifest render validation (make build / build-base)

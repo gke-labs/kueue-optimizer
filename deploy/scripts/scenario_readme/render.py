@@ -20,6 +20,7 @@ from collections import Counter, defaultdict
 import os
 from pathlib import Path
 import re
+import shlex
 from typing import Any
 
 from chamber.constants import SCRIPT_DIR
@@ -399,7 +400,7 @@ def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
             lk in COMMON_TOPOLOGY_LABEL_CANDIDATES
             or any(sub in lk.lower() for sub in ("topology", "partition", "rack", "island", "cube", "zone", "block", "switch"))
         )
-        and 1 < len(a.label_val_sets[lk]) < a.total_node_count
+        and 1 < len({v for v in a.label_val_sets[lk] if v != ""}) < a.total_node_count
     ]
     if extra_topo_keys:
         md.append("### Additional Node Placement / Topology Labels on Nodes")
@@ -903,14 +904,14 @@ def _render_workload_analysis_section(
             f"# Run at 100% offered {a.primary_sat_resource} saturation in a 5-minute (300s) wall-clock window:"
         )
         md.append(
-            f"python3 deploy/scripts/testrunner.py {a.rel_dir} --speedup {plan_5m['speedup_str']} --duration {plan_5m['rec_duration_flag']}"
+            f"python3 deploy/scripts/testrunner.py {shlex.quote(a.rel_dir)} --speedup {plan_5m['speedup_str']} --duration {plan_5m['rec_duration_flag']}"
         )
         md.append("")
         md.append(
             f"# Run at 100% offered {a.primary_sat_resource} saturation in a 10-minute (600s) wall-clock window:"
         )
         md.append(
-            f"python3 deploy/scripts/testrunner.py {a.rel_dir} --speedup {plan_10m['speedup_str']} --duration {plan_10m['rec_duration_flag']}"
+            f"python3 deploy/scripts/testrunner.py {shlex.quote(a.rel_dir)} --speedup {plan_10m['speedup_str']} --duration {plan_10m['rec_duration_flag']}"
         )
         md.append("```")
         md.append("")

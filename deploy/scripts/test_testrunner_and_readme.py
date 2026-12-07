@@ -9528,10 +9528,16 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
                 "metadata": {"name": "med-prio"},
                 "value": 500,
             }
+            wpc_low = {
+                "apiVersion": "kueue.x-k8s.io/v1beta1",
+                "kind": "WorkloadPriorityClass",
+                "metadata": {"name": "low-prio"},
+                "value": 100,
+            }
             (sc_dir / "infra.json").write_text(
                 "\n".join(
                     json.dumps({"timestamp": t0, "eventType": "New", "payload": obj})
-                    for obj in (node_obj, ns_obj, wpc_high, wpc_med)
+                    for obj in (node_obj, ns_obj, wpc_high, wpc_med, wpc_low)
                 )
                 + "\n",
                 encoding="utf-8",
@@ -9567,6 +9573,16 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
                     },
                 },
             }
+            pod_obj = {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "pod-prio", "namespace": "ai-lab", "labels": {"kueue.x-k8s.io/queue-name": "lq"}},
+                "spec": {
+                    "priorityClassName": "low-prio",
+                    "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}],
+                },
+            }
+            t3 = "2026-10-30T12:00:30Z"
             (sc_dir / "workflows.json").write_text(
                 "\n".join(
                     [
@@ -9586,6 +9602,14 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
                                 "payload": {"objectKind": "Deployment", "name": "dep-prio", "namespace": "ai-lab", "object": dep_obj},
                             }
                         ),
+                        json.dumps(
+                            {
+                                "timestamp": t3,
+                                "eventType": "New",
+                                "workloadState": "NotAdmitted",
+                                "payload": {"objectKind": "Pod", "name": "pod-prio", "namespace": "ai-lab", "object": pod_obj},
+                            }
+                        ),
                     ]
                 )
                 + "\n",
@@ -9597,6 +9621,7 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
             prios = {w.name: (w.priority_class, w.priority_value) for w in analysis.unadmitted_wfs}
             self.assertEqual(prios["j-prio"], ("high-prio", 1000))
             self.assertEqual(prios["dep-prio"], ("med-prio", 500))
+            self.assertEqual(prios["pod-prio"], ("low-prio", 100))
 
     def test_empty_string_topology_label_excluded_from_tree_summary(self) -> None:
         from scenario_readme import generate_readme_for_scenario
@@ -9626,6 +9651,8 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
                         "topo/rack": "r0",
                         "topo/block": "",
                         "extra-topology-group": "g0",
+                        "cloud.google.com/gke-nodepool-zone": "z0",
+                        "topology.k8s.io/single-nonempty-switch": "s0",
                     },
                 },
                 "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
@@ -9640,6 +9667,8 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
                         "topo/rack": "r1",
                         "topo/block": "",
                         "extra-topology-group": "g1",
+                        "cloud.google.com/gke-nodepool-zone": "z1",
+                        "topology.k8s.io/single-nonempty-switch": "",
                     },
                 },
                 "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
@@ -9654,6 +9683,8 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
                         "topo/rack": "r2",
                         "topo/block": "",
                         "extra-topology-group": "",
+                        "cloud.google.com/gke-nodepool-zone": "z2",
+                        "topology.k8s.io/single-nonempty-switch": "",
                     },
                 },
                 "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
@@ -9668,6 +9699,8 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
                         "topo/rack": "r3",
                         "topo/block": "",
                         "extra-topology-group": "g0",
+                        "cloud.google.com/gke-nodepool-zone": "",
+                        "topology.k8s.io/single-nonempty-switch": "",
                     },
                 },
                 "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
@@ -9682,8 +9715,11 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
 
             md = generate_readme_for_scenario(sc_dir)
             self.assertIn("L2 [topo/block]: 0 domains (not labeled on nodes)", md)
-            # Additional placement label table excludes empty-string value ("g0" x2, "g1" x1 -> 2 distinct values)
+            # Additional placement label table excludes empty-string value ("g0" x2, "g1" x1 -> 2 distinct values),
+            # retains 3 non-empty values + "" across 4 nodes, and drops 1 non-empty value + "".
             self.assertIn("| `extra-topology-group` | **2** |", md)
+            self.assertIn("| `cloud.google.com/gke-nodepool-zone` | **3** |", md)
+            self.assertNotIn("| `topology.k8s.io/single-nonempty-switch` |", md)
 
     def test_generated_readme_commands_avoid_nonexistent_scenario_flag(self) -> None:
         import shlex
@@ -9707,6 +9743,74 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
             parsed = parser.parse_args(tokens)
             self.assertEqual(parsed.scenario_pos, "testscenarios/demo")
 
+        # Directory path containing spaces must be shell-quoted so shlex.split recovers a single scenario_pos.
+        from scenario_readme import analyze_scenario, render_scenario_readme
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced_dir = Path(tmp) / "my scenario"
+            spaced_dir.mkdir()
+            (spaced_dir / "infra.json").write_text(
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-30T12:00:00Z",
+                        "eventType": "New",
+                        "payload": {
+                            "apiVersion": "v1",
+                            "kind": "Node",
+                            "metadata": {"name": "n0", "labels": {"kubernetes.io/hostname": "n0"}},
+                            "status": {"capacity": {"cpu": "8", "memory": "16Gi", "pods": "110"}},
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (spaced_dir / "workflows.json").write_text(
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-30T12:00:10Z",
+                        "eventType": "New",
+                        "workloadState": "NotAdmitted",
+                        "payload": {
+                            "objectKind": "Job",
+                            "name": "j0",
+                            "namespace": "ns0",
+                            "localQueueName": "lq0",
+                            "object": {
+                                "apiVersion": "batch/v1",
+                                "kind": "Job",
+                                "metadata": {"name": "j0", "namespace": "ns0", "labels": {"kueue.x-k8s.io/queue-name": "lq0"}},
+                                "spec": {
+                                    "suspend": True,
+                                    "template": {
+                                        "spec": {
+                                            "restartPolicy": "Never",
+                                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "1Gi"}}}],
+                                        }
+                                    },
+                                },
+                            },
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (spaced_dir / "execution-time.json").write_text("", encoding="utf-8")
+            analysis_sp = analyze_scenario(spaced_dir)
+            analysis_sp.rel_dir = "testscenarios/my scenario"
+            md_sp = render_scenario_readme(analysis_sp)
+            cmds_sp = [
+                line.strip()
+                for line in md_sp.splitlines()
+                if line.strip().startswith("python3 deploy/scripts/testrunner.py ")
+            ]
+            self.assertGreaterEqual(len(cmds_sp), 2)
+            for cmd in cmds_sp:
+                self.assertIn("'testscenarios/my scenario'", cmd)
+                parsed_sp = parser.parse_args(shlex.split(cmd)[2:])
+                self.assertEqual(parsed_sp.scenario_pos, "testscenarios/my scenario")
+
     def test_demo_cli_validation_rejects_bad_flags_with_system_exit(self) -> None:
         import contextlib
 
@@ -9714,18 +9818,18 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
 
         bad_argvs = [
             (["--queueing-mode", "InvalidMode"], "InvalidMode"),
-            (["--exec-seconds", "bogus"], "bogus"),
-            (["--exec-seconds", "0"], "--exec-seconds"),
-            (["--exec-seconds", "-5s"], "--exec-seconds"),
-            (["--exec-seconds", "nan"], "--exec-seconds"),
-            (["--nodes", "0"], "--nodes"),
-            (["--node-cpu", "0"], "--node-cpu"),
-            (["--min-pods", "10", "--max-pods", "5"], "--min-pods"),
-            (["--min-cpu", "5", "--max-cpu", "2"], "--min-cpu"),
-            (["--min-mem-gb", "8", "--max-mem-gb", "4"], "--min-mem-gb"),
+            (["--exec-seconds", "bogus"], "Invalid duration 'bogus'"),
+            (["--exec-seconds", "0"], "must be finite and > 0"),
+            (["--exec-seconds=-5s"], "Invalid duration '-5s'"),
+            (["--exec-seconds", "nan"], "Invalid duration 'nan'"),
+            (["--nodes", "0"], "--nodes must be > 0"),
+            (["--node-cpu", "0"], "--node-cpu must be > 0"),
+            (["--min-pods", "10", "--max-pods", "5"], "--min-pods (10) must be <= --max-pods (5)"),
+            (["--min-cpu", "5", "--max-cpu", "2"], "--min-cpu (5) must be <= --max-cpu (2)"),
+            (["--min-mem-gb", "8", "--max-mem-gb", "4"], "--min-mem-gb (8) must be <= --max-mem-gb (4)"),
             (["--nodes", "1", "--node-cpu", "2", "--min-pods", "4", "--max-pods", "4", "--min-cpu", "1"], "total cluster CPU"),
-            (["--jobsets", "-1"], "--jobsets"),
-            (["--cleanup", "--cleanup-workloads"], "--cleanup"),
+            (["--jobsets", "-1"], "--jobsets must be >= 0"),
+            (["--cleanup", "--cleanup-workloads"], "Cannot combine --cleanup and --cleanup-workloads"),
         ]
         for argv, expected_substr in bad_argvs:
             with self.subTest(argv=argv):
@@ -9738,7 +9842,10 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as ctx:
                         demo.main([*argv, "--dry-run"])
                 self.assertNotEqual(ctx.exception.code, 0)
-                self.assertIn(expected_substr, err_buf.getvalue())
+                error_lines = "\n".join(
+                    ln for ln in err_buf.getvalue().splitlines() if ": error: " in ln
+                )
+                self.assertIn(expected_substr, error_lines)
                 m_clean.assert_not_called()
 
     def test_testrunner_md_documents_all_primary_cli_flags(self) -> None:
