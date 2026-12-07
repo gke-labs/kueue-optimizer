@@ -2601,18 +2601,22 @@ def _partition_admitted_candidates(
         if cand.deleted_epoch is not None and cand.deleted_epoch <= opts.effective_start_epoch + 1e-6:
             _record_known(cand)
             continue
-        if cand.preempt_item is not None:
-            preempt_abs_ep = opts.t0_epoch + cand.preempt_item.raw_offset_from_t0_sec
-            if preempt_abs_ep <= opts.effective_start_epoch + 1e-6:
-                readmitted_pre_start = _was_readmitted_after_pre_start_interruptions(
-                    cand.exec_info,
-                    opts.effective_start_epoch,
-                    extra_int_epoch=preempt_abs_ep,
-                )
-                if not readmitted_pre_start:
-                    # Already preempted before or at `effective_start_epoch`: leave in `scheduled_workflows`.
-                    _record_known(cand)
-                    continue
+        preempt_abs_ep = (
+            opts.t0_epoch + cand.preempt_item.raw_offset_from_t0_sec
+            if cand.preempt_item is not None
+            else None
+        )
+        if (
+            cand.kind != "Deployment"
+            or (preempt_abs_ep is not None and preempt_abs_ep <= opts.effective_start_epoch + 1e-6)
+        ) and not _was_readmitted_after_pre_start_interruptions(
+            cand.exec_info,
+            opts.effective_start_epoch,
+            extra_int_epoch=preempt_abs_ep,
+        ):
+            # Already interrupted before or at `effective_start_epoch` without pre-start re-admission.
+            _record_known(cand)
+            continue
         if cand.exec_info and cand.exec_info.full_end_epoch is not None:
             if cand.exec_info.full_end_epoch <= opts.effective_start_epoch + 1e-6:
                 _record_known(cand)

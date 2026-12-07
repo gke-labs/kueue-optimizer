@@ -2449,6 +2449,129 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
                 ["j-multi"],
             )
 
+    def test_partition_admitted_candidates_loop1_blocks_podgroup_worker_copy_and_evicted_pre_start(self) -> None:
+        """Loop 1 must exclude pre-start-interrupted PodGroups, MK worker copies, and Evicted->post-start Preempted Jobs."""
+        # 1. PodGroup from workflows.json preempted before effective_start_epoch without pre-start re-admission.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="8", mem="32Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            pg_pod = {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "pg-pod-0",
+                    "namespace": "ns1",
+                    "creationTimestamp": _ts(5.0),
+                    "labels": {
+                        "kueue.x-k8s.io/queue-name": "lq1",
+                        "kueue.x-k8s.io/pod-group-name": "pg-pre",
+                        "kueue.x-k8s.io/pod-group-total-count": "1",
+                    },
+                },
+                "spec": {"containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "4Gi"}}}]},
+            }
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(pg_pod, offset=10.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=60.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("pg-pre", "pg-pre", owner_kind="PodGroup", offset=10.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("pg-pre", "pg-pre", owner_kind="PodGroup", offset=20.0, ev_type="PartialExecution", duration_sec=5.0),
+                ],
+            )
+            pg_bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(pg_bundle.initial_workloads, [])
+
+        # 2. MultiKueue worker remote copy interrupted before effective_start_epoch without pre-start re-admission.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="8", mem="32Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(
+                        _job_obj("j-mk-worker", suspend=False, creation_off=5.0, managed_by="kueue.x-k8s.io/multikueue"),
+                        offset=10.0,
+                        wl_state="Admitted",
+                        lq="lq1",
+                    ),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=60.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev(
+                        "wl-mk-worker",
+                        "j-mk-worker",
+                        offset=10.0,
+                        ev_type="Admitted",
+                        duration_sec=30.0,
+                        mk_origin="mk-origin",
+                    ),
+                    _exec_ev(
+                        "wl-mk-worker",
+                        "j-mk-worker",
+                        offset=20.0,
+                        ev_type="PartialExecution",
+                        duration_sec=5.0,
+                        mk_origin="mk-origin",
+                    ),
+                ],
+            )
+            mk_worker_bundle = load_scenario_bundle(
+                sc_dir,
+                skip_initial_offset=True,
+                is_multikueue_worker=True,
+                preserve_multikueue=True,
+            )
+            self.assertEqual(mk_worker_bundle.initial_workloads, [])
+
+        # 3. Pre-start Evicted interruption (t=20) followed by post-start Preempted event (t=80 > effective_start=60).
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="8", mem="32Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(_job_obj("j-evicted-pre", suspend=False, creation_off=5.0), offset=10.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=60.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            evicted_ev = _exec_ev("wl-evpre", "j-evicted-pre", offset=20.0, ev_type="PartialExecution", duration_sec=5.0)
+            evicted_ev["payload"]["interruptionReason"] = "NodeFailure"
+            evicted_ev["payload"]["preempted"] = False
+            post_preempt_ev = _exec_ev("wl-evpre", "j-evicted-pre", offset=80.0, ev_type="PartialExecution", duration_sec=10.0)
+            post_preempt_ev["payload"]["interruptionReason"] = "Preempted"
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-evpre", "j-evicted-pre", offset=10.0, ev_type="Admitted", duration_sec=30.0),
+                    evicted_ev,
+                    post_preempt_ev,
+                ],
+            )
+            evicted_bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(evicted_bundle.initial_workloads, [])
+            self.assertEqual(
+                [w.name for w in evicted_bundle.scheduled_workflows if w.name == "j-evicted-pre"],
+                ["j-evicted-pre"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
