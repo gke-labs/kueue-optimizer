@@ -2121,5 +2121,39 @@ class HttpsConnectionCleanupTests(unittest.TestCase):
             mgr.close()
 
 
+class ChamberPackageReexportTests(unittest.TestCase):
+    """F9: chamber/__init__.py and chamber_common.__all__ re-export all public chamber submodule symbols."""
+
+    def test_chamber_init_and_chamber_common_reexport_all_public_symbols(self) -> None:
+        import ast
+        import chamber
+
+        pkg_dir = SCRIPT_DIR / "chamber"
+        expected_symbols: set[str] = set()
+        for py in sorted(pkg_dir.glob("*.py")):
+            if py.name in ("__init__.py", "upstream_manifests.py"):
+                continue
+            tree = ast.parse(py.read_text(encoding="utf-8"))
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if not node.name.startswith("_"):
+                        expected_symbols.add(node.name)
+                elif isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name) and not t.id.startswith("_"):
+                            expected_symbols.add(t.id)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    if not node.target.id.startswith("_"):
+                        expected_symbols.add(node.target.id)
+
+        init_all = set(chamber.__all__)
+        self.assertEqual(sorted(expected_symbols - init_all), [], "chamber.__init__ is missing public exports")
+        self.assertEqual(sorted(init_all - expected_symbols), [], "chamber.__all__ has unexpected/stale exports")
+        for sym in expected_symbols:
+            self.assertTrue(hasattr(chamber, sym), f"chamber missing attribute {sym}")
+            self.assertTrue(hasattr(chamber_common, sym), f"chamber_common missing attribute {sym}")
+        self.assertEqual(set(chamber_common.__all__), init_all)
+
+
 if __name__ == "__main__":
     unittest.main()
