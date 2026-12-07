@@ -63,15 +63,23 @@ def planned_active_raw_span_sec(bundle: ScenarioBundle, *, speedup: float = 1.0)
     return max(candidates, default=0.0)
 
 
+def _clamp_planned_replay_seconds(raw_span_sec: float, speedup: float, max_run_seconds: float | None) -> float:
+    planned = max(0.0, float(raw_span_sec)) / max(1e-6, float(speedup))
+    if max_run_seconds is not None and max_run_seconds > 0:
+        planned = min(planned, max_run_seconds) if planned > 0 else max_run_seconds
+    return planned
+
+
 def planned_replay_seconds(bundle: ScenarioBundle, speedup: float, max_run_seconds: float | None) -> float:
     """Planned wall-clock length of the replay: the compressed trace span, capped by --duration when set.
 
     Queueing can make the real run longer than the trace span, so this is a lower bound.
     """
-    planned = planned_active_raw_span_sec(bundle, speedup=speedup) / speedup
-    if max_run_seconds is not None and max_run_seconds > 0:
-        planned = min(planned, max_run_seconds) if planned > 0 else max_run_seconds
-    return planned
+    return _clamp_planned_replay_seconds(
+        planned_active_raw_span_sec(bundle, speedup=speedup),
+        speedup,
+        max_run_seconds,
+    )
 
 
 def planned_multikueue_replay_seconds(
@@ -81,10 +89,7 @@ def planned_multikueue_replay_seconds(
 ) -> float:
     """Planned wall-clock length of a MultiKueue replay across management and worker bundles."""
     raw_span = max((planned_active_raw_span_sec(b, speedup=speedup) for b in bundles), default=0.0)
-    planned = raw_span / speedup
-    if max_run_seconds is not None and max_run_seconds > 0:
-        planned = min(planned, max_run_seconds) if planned > 0 else max_run_seconds
-    return planned
+    return _clamp_planned_replay_seconds(raw_span, speedup, max_run_seconds)
 
 
 def scrape_interval_explicitly_set(argv: Sequence[str], environ: Mapping[str, str]) -> bool:
