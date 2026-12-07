@@ -1100,6 +1100,21 @@ func sanitizeFullAnonLabelValue(hasher SensitiveDataHasher, lowerKey, val string
 	return "", false
 }
 
+func sanitizeSingleLabelValue(lowerKey, v string, shouldHash func(string) bool, hashPodSets, matchNamespaceKeys, fullAnon bool, hasher SensitiveDataHasher) string {
+	if fullAnon {
+		if anonVal, handled := sanitizeFullAnonLabelValue(hasher, lowerKey, v, matchNamespaceKeys); handled {
+			return anonVal
+		}
+	}
+	if hashPodSets && labelKeysHoldingPodSetNames[lowerKey] {
+		return hasher.HashPodSetName(v)
+	}
+	if shouldHash(lowerKey) || (fullAnon && !isProtectedValueMatchingDisabledKey(lowerKey) && isProtectedValue(hasher, v)) {
+		return hasher.HashName(v)
+	}
+	return v
+}
+
 func sanitizeLabelsFunc(labels map[string]string, shouldHash func(string) bool, hashPodSets, matchNamespaceKeys bool, hasher SensitiveDataHasher) map[string]string {
 	if len(labels) == 0 {
 		return nil
@@ -1113,21 +1128,7 @@ func sanitizeLabelsFunc(labels map[string]string, shouldHash func(string) bool, 
 		if deniedNodeLabelKeys[lowerKey] {
 			continue
 		}
-		if fullAnon {
-			if anonVal, handled := sanitizeFullAnonLabelValue(hasher, lowerKey, v, matchNamespaceKeys); handled {
-				out[k] = anonVal
-				continue
-			}
-		}
-		if hashPodSets && labelKeysHoldingPodSetNames[lowerKey] {
-			out[k] = hasher.HashPodSetName(v)
-			continue
-		}
-		if shouldHash(lowerKey) || (fullAnon && !isProtectedValueMatchingDisabledKey(lowerKey) && isProtectedValue(hasher, v)) {
-			out[k] = hasher.HashName(v)
-			continue
-		}
-		out[k] = v
+		out[k] = sanitizeSingleLabelValue(lowerKey, v, shouldHash, hashPodSets, matchNamespaceKeys, fullAnon, hasher)
 	}
 	if len(out) == 0 {
 		return nil
@@ -1158,26 +1159,8 @@ func sanitizeLabelSelectorInPlace(sel *metav1.LabelSelector, shouldHash func(str
 			if deniedNodeLabelKeys[lowerKey] {
 				continue
 			}
-			if hashPodSets && labelKeysHoldingPodSetNames[lowerKey] {
-				for j, v := range expr.Values {
-					expr.Values[j] = hasher.HashPodSetName(v)
-				}
-			} else if shouldHash(lowerKey) {
-				for j, v := range expr.Values {
-					expr.Values[j] = hasher.HashName(v)
-				}
-			} else {
-				for j, v := range expr.Values {
-					if fullAnon {
-						if anonVal, handled := sanitizeFullAnonLabelValue(hasher, lowerKey, v, matchNamespaceKeys); handled {
-							expr.Values[j] = anonVal
-							continue
-						}
-						if !isProtectedValueMatchingDisabledKey(lowerKey) && isProtectedValue(hasher, v) {
-							expr.Values[j] = hasher.HashName(v)
-						}
-					}
-				}
+			for j, v := range expr.Values {
+				expr.Values[j] = sanitizeSingleLabelValue(lowerKey, v, shouldHash, hashPodSets, matchNamespaceKeys, fullAnon, hasher)
 			}
 			kept = append(kept, expr)
 		}

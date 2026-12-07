@@ -13696,3 +13696,46 @@ func TestSchedulingFieldSanitization(t *testing.T) {
 		t.Fatalf("SanitizeLeaderWorkerSet leaked scheduling resourceClaims: %s", lwsBytes)
 	}
 }
+
+func TestNamespaceSelectorMatchExpressionsPreservesSystemNamespacesWithExtraHashLabels(t *testing.T) {
+	salt := bytes.Repeat([]byte{0x44}, 32)
+	fullAnon := NewSensitiveDataHasherWithOptions(HasherOptions{
+		ExtraLabels:       []string{"kubernetes.io/*", "app.kubernetes.io/name"},
+		Salt:              salt,
+		FullAnonymization: true,
+	})
+	registerProtectedName(fullAnon, "Namespace", "tenant-a")
+
+	sel := &metav1.LabelSelector{
+		MatchLabels: map[string]string{
+			"kubernetes.io/metadata.name": "kube-system",
+			"app.kubernetes.io/name":      "default",
+		},
+		MatchExpressions: []metav1.LabelSelectorRequirement{
+			{
+				Key:      "kubernetes.io/metadata.name",
+				Operator: metav1.LabelSelectorOpIn,
+				Values:   []string{"kube-system", "infra-pods", "tenant-a"},
+			},
+			{
+				Key:      "app.kubernetes.io/name",
+				Operator: metav1.LabelSelectorOpIn,
+				Values:   []string{"default", "tenant-a"},
+			},
+		},
+	}
+
+	got := SanitizeNamespaceLabelSelector(sel, fullAnon)
+	if got.MatchLabels["kubernetes.io/metadata.name"] != "kube-system" || got.MatchLabels["app.kubernetes.io/name"] != "default" {
+		t.Fatalf("MatchLabels did not preserve system namespaces: %+v", got.MatchLabels)
+	}
+	wantTenant := fullAnon.HashName("tenant-a")
+	wantExpr0 := []string{"kube-system", "infra-pods", wantTenant}
+	if !slices.Equal(got.MatchExpressions[0].Values, wantExpr0) {
+		t.Fatalf("MatchExpressions[0] = %v, want %v", got.MatchExpressions[0].Values, wantExpr0)
+	}
+	wantExpr1 := []string{"default", wantTenant}
+	if !slices.Equal(got.MatchExpressions[1].Values, wantExpr1) {
+		t.Fatalf("MatchExpressions[1] = %v, want %v", got.MatchExpressions[1].Values, wantExpr1)
+	}
+}
