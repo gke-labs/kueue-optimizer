@@ -221,9 +221,9 @@ class ChamberRegistryMixin:
                 )
 
             deadline = time.monotonic() + timeout_sec
-            bind_timeout = min(10.0, max(1.0, float(timeout_sec)))
             last_stderr = ""
             while time.monotonic() < deadline:
+                rem = deadline - time.monotonic()
                 proc, bound_port, attempt_stderr = self._spawn_and_probe_port_forward(
                     service="kwok-registry",
                     requested_port=self.registry_port,
@@ -231,7 +231,8 @@ class ChamberRegistryMixin:
                     probe_fn=lambda p: self._probe_registry_ready(p, timeout=1.5),
                     probe_attempts=10,
                     probe_step_sec=0.3,
-                    bind_timeout_sec=bind_timeout,
+                    probe_deadline=deadline,
+                    bind_timeout_sec=min(10.0, max(0.5, rem)),
                     popen_fn=subprocess.Popen,
                     sleep_fn=time.sleep,
                     monotonic_fn=time.monotonic,
@@ -242,6 +243,8 @@ class ChamberRegistryMixin:
                     return f"localhost:{self.registry_port}"
                 if attempt_stderr:
                     last_stderr = attempt_stderr
+                if time.monotonic() >= deadline:
+                    break
                 time.sleep(0.5)
 
         err_detail = f": {last_stderr}" if last_stderr else ""

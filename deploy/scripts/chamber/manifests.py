@@ -1629,14 +1629,27 @@ def replace_yaml_section_field(yaml_text: str, section_key: str, field_key: str,
     return re.sub(pattern, rf"\g<1>{new_value}", yaml_text, flags=re.MULTILINE)
 
 
+class _BlockStyleSafeDumper(yaml.SafeDumper):
+    """SafeDumper that preserves multiline strings (such as Kustomize patches) as literal block scalars."""
+
+
+def _represent_multiline_str(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+    if "\n" in data:
+        return dumper.represent_scalar("tag:yaml.org,2002:str", data, style="|")
+    return dumper.represent_scalar("tag:yaml.org,2002:str", data)
+
+
+_BlockStyleSafeDumper.add_representer(str, _represent_multiline_str)
+
+
 def _dump_yaml_docs(docs: list[Any]) -> str:
-    """Serialize one or more YAML documents preserving key order."""
+    """Serialize one or more YAML documents preserving key order and multiline block scalars."""
     if not docs:
         return ""
     return (
-        yaml.safe_dump(docs[0], sort_keys=False)
+        yaml.dump(docs[0], Dumper=_BlockStyleSafeDumper, sort_keys=False)
         if len(docs) == 1
-        else yaml.safe_dump_all(docs, sort_keys=False)
+        else yaml.dump_all(docs, Dumper=_BlockStyleSafeDumper, sort_keys=False)
     )
 
 
@@ -1681,7 +1694,7 @@ def patch_kustomization_namespace(kust_path: Path, namespace: str) -> None:
     if not isinstance(doc, dict):
         raise ValueError(f"Expected YAML mapping in {kust_path}, got {type(doc).__name__}")
     doc["namespace"] = ns
-    kust_path.write_text(header + yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    kust_path.write_text(header + _dump_yaml_docs([doc]), encoding="utf-8")
 
 
 def patch_prometheus_scrape_interval(prom_path: Path, scrape_interval: str) -> None:
@@ -1703,7 +1716,7 @@ def patch_prometheus_scrape_interval(prom_path: Path, scrape_interval: str) -> N
         for sc in scrape_cfgs:
             if isinstance(sc, dict) and "scrape_interval" in sc:
                 sc["scrape_interval"] = interval
-    prom_path.write_text(header + yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    prom_path.write_text(header + _dump_yaml_docs([cfg]), encoding="utf-8")
 
 
 def patch_chamber_resource_profile(base_dst: Path, resource_profile: str) -> None:

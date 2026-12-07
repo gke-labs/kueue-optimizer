@@ -181,6 +181,10 @@ class _CompositeCancelEvent:
         return any(ev.is_set() for ev in self._events)
 
     def wait(self, timeout: float | None = None) -> bool:
+        if not self._events:
+            if timeout is not None and timeout > 0:
+                time.sleep(timeout)
+            return False
         if self.is_set():
             return True
         if len(self._events) == 1:

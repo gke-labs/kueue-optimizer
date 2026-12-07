@@ -206,6 +206,33 @@ class PerChamberRegistryUnitTests(unittest.TestCase):
             mgr._registry_pf_proc = None
             mgr.close()
 
+    def test_ensure_registry_connection_passes_probe_deadline_and_clamps_bind_timeout(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-reg-deadline", registry_port=30560)
+        mgr._registry_port_resolved = True
+        seen_kwargs: list[dict[str, object]] = []
+
+        def fake_spawn(**kwargs: object) -> tuple[object, int | None, str]:
+            seen_kwargs.append(kwargs)
+            return None, None, "err"
+
+        mono_vals = iter([10.0, 10.1, 10.1, 11.5])
+        try:
+            with (
+                mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
+                mock.patch("chamber.registry._wait_localhost_port_free", return_value=True),
+                mock.patch.object(mgr, "_probe_registry_ready", return_value=False),
+                mock.patch.object(mgr, "_spawn_and_probe_port_forward", side_effect=fake_spawn),
+                mock.patch("chamber.registry.time.monotonic", side_effect=lambda: next(mono_vals, 20.0)),
+                mock.patch("chamber.registry.time.sleep"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    mgr.ensure_registry_connection(timeout_sec=1.2)
+            self.assertEqual(len(seen_kwargs), 1)
+            self.assertAlmostEqual(float(seen_kwargs[0]["probe_deadline"]), 11.2, places=6)  # type: ignore[arg-type]
+            self.assertAlmostEqual(float(seen_kwargs[0]["bind_timeout_sec"]), 1.1, places=6)  # type: ignore[arg-type]
+        finally:
+            mgr.close()
+
     def test_patch_kustomize_kueue_image_handles_reordered_fields_and_images_override(self) -> None:
         import tempfile
         import yaml

@@ -505,23 +505,27 @@ class ChamberK8sClientMixin:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        monitor = wait_for_kubectl_port_forward(proc, timeout_sec=bind_timeout_sec)
-        bound_port = monitor.bound_port
-        if (
-            bound_port is not None
-            and proc.poll() is None
-            and (requested_port == 0 or bound_port == requested_port)
-        ):
-            for _ in range(max(1, int(probe_attempts))):
-                if proc.poll() is not None:
-                    break
-                if probe_fn(bound_port):
-                    if proc.poll() is None:
-                        return proc, bound_port, ""
-                    break
-                if probe_deadline is not None and monotonic_fn() >= probe_deadline:
-                    break
-                sleep_fn(probe_step_sec)
+        try:
+            monitor = wait_for_kubectl_port_forward(proc, timeout_sec=bind_timeout_sec)
+            bound_port = monitor.bound_port
+            if (
+                bound_port is not None
+                and proc.poll() is None
+                and (requested_port == 0 or bound_port == requested_port)
+            ):
+                for _ in range(max(1, int(probe_attempts))):
+                    if proc.poll() is not None:
+                        break
+                    if probe_fn(bound_port):
+                        if proc.poll() is None:
+                            return proc, bound_port, ""
+                        break
+                    if probe_deadline is not None and monotonic_fn() >= probe_deadline:
+                        break
+                    sleep_fn(probe_step_sec)
+        except BaseException:
+            self._terminate_and_reap_proc(proc)
+            raise
 
         self._terminate_and_reap_proc(proc)
         return None, None, monitor.stderr_text(join_timeout=0.5)
@@ -549,9 +553,9 @@ class ChamberK8sClientMixin:
             )
 
         deadline = time.monotonic() + timeout_sec
-        bind_timeout = min(10.0, max(1.0, float(timeout_sec)))
         last_stderr = ""
         while time.monotonic() < deadline:
+            rem = deadline - time.monotonic()
             proc, _, attempt_stderr = self._spawn_and_probe_port_forward(
                 service="kwok-kube-apiserver",
                 requested_port=self.apiserver_port,
@@ -559,7 +563,8 @@ class ChamberK8sClientMixin:
                 probe_fn=lambda _p: self._probe_apiserver_ready(timeout=1.5),
                 probe_attempts=10,
                 probe_step_sec=0.3,
-                bind_timeout_sec=bind_timeout,
+                probe_deadline=deadline,
+                bind_timeout_sec=min(10.0, max(0.5, rem)),
                 popen_fn=subprocess.Popen,
                 sleep_fn=time.sleep,
                 monotonic_fn=time.monotonic,
@@ -569,6 +574,8 @@ class ChamberK8sClientMixin:
                 return
             if attempt_stderr:
                 last_stderr = attempt_stderr
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.5)
 
         err_detail = f": {last_stderr}" if last_stderr else ""

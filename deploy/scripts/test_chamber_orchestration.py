@@ -2032,6 +2032,67 @@ class ApiserverPortForwardHardeningTests(unittest.TestCase):
             mgr._apiserver_pf_proc = None
             mgr.close()
 
+    def test_spawn_and_probe_reaps_proc_on_unexpected_exception_and_passes_probe_deadline(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-api-exc", apiserver_port=16560)
+        try:
+            proc = _make_fake_pf_proc(
+                stdout=b"Forwarding from 127.0.0.1:16560 -> 6443\n",
+                poll_return=None,
+            )
+            with mock.patch("chamber.k8s_client.wait_for_kubectl_port_forward", side_effect=RuntimeError("boom")):
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    mgr._spawn_and_probe_port_forward(
+                        service="kwok-kube-apiserver",
+                        requested_port=16560,
+                        target_port=6443,
+                        probe_fn=lambda _p: True,
+                        popen_fn=lambda *_a, **_kw: proc,
+                    )
+            proc.terminate.assert_called_once()
+            proc.wait.assert_called()
+
+            seen_kwargs: list[dict[str, object]] = []
+
+            def fake_spawn(**kwargs: object) -> tuple[object, int, str]:
+                seen_kwargs.append(kwargs)
+                return None, None, "err"
+
+            mono_vals = iter([10.0, 10.1, 10.1, 11.5])
+            with (
+                mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
+                mock.patch("chamber.k8s_client._wait_localhost_port_free", return_value=True),
+                mock.patch.object(mgr, "_probe_apiserver_ready", return_value=False),
+                mock.patch.object(mgr, "_spawn_and_probe_port_forward", side_effect=fake_spawn),
+                mock.patch("chamber.k8s_client.time.monotonic", side_effect=lambda: next(mono_vals, 20.0)),
+                mock.patch("chamber.k8s_client.time.sleep"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    mgr._start_or_restart_apiserver_pf_locked(timeout_sec=1.2)
+            self.assertEqual(len(seen_kwargs), 1)
+            self.assertAlmostEqual(float(seen_kwargs[0]["probe_deadline"]), 11.2, places=6)  # type: ignore[arg-type]
+            self.assertAlmostEqual(float(seen_kwargs[0]["bind_timeout_sec"]), 1.1, places=6)  # type: ignore[arg-type]
+        finally:
+            mgr.close()
+
+    def test_patch_kustomization_namespace_preserves_block_scalars(self) -> None:
+        import shutil
+        import yaml
+        from chamber.constants import DEPLOY_DIR
+        from chamber.manifests import patch_kustomization_namespace
+        from chamber.lifecycle import _CompositeCancelEvent
+
+        self.assertFalse(_CompositeCancelEvent().wait(0.0))
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-kust-") as td:
+            kust = Path(td) / "kustomization.yaml"
+            shutil.copy2(DEPLOY_DIR / "base" / "kustomization.yaml", kust)
+            patch_kustomization_namespace(kust, "kueue-optimizer-block-test")
+            rendered = kust.read_text(encoding="utf-8")
+            self.assertIn("patch: |-", rendered)
+            self.assertNotIn("\\nkind: Deployment\\n", rendered)
+            parsed = yaml.safe_load(rendered)
+            self.assertEqual(parsed["namespace"], "kueue-optimizer-block-test")
+            self.assertGreaterEqual(len(parsed["patches"]), 2)
+
 
 class DeployChamberFastCancelTests(unittest.TestCase):
     """F2: deploy_chamber cancels sibling rollout waits immediately when any deployment fails."""
