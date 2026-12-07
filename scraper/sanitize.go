@@ -2512,6 +2512,9 @@ func sanitizeJobSpec(spec *batchv1.JobSpec, pauseImage string, hasher SensitiveD
 	}
 	hasher = effectiveHasher(hasher)
 	spec.Selector = SanitizeLabelSelector(spec.Selector, hasher)
+	if spec.Scheduling != nil {
+		spec.Scheduling.ResourceClaims = nil
+	}
 	if spec.PodFailurePolicy != nil {
 		for i := range spec.PodFailurePolicy.Rules {
 			rule := &spec.PodFailurePolicy.Rules[i]
@@ -2580,6 +2583,17 @@ func SanitizeJobSet(js *jobsetv1alpha2.JobSet, pauseImage string, hasher Sensiti
 			}
 		}
 	}
+	if cp.Spec.Scheduling != nil {
+		for i := range cp.Spec.Scheduling.ReplicatedJobs {
+			rjs := &cp.Spec.Scheduling.ReplicatedJobs[i]
+			for j, name := range rjs.TargetReplicatedJobs {
+				rjs.TargetReplicatedJobs[j] = hasher.HashPodSetName(name)
+			}
+			if rjs.Job != nil {
+				rjs.Job.ResourceClaims = nil
+			}
+		}
+	}
 	for i := range cp.Spec.ReplicatedJobs {
 		rj := &cp.Spec.ReplicatedJobs[i]
 		rj.Name = hasher.HashPodSetName(rj.Name)
@@ -2608,6 +2622,14 @@ func SanitizeLeaderWorkerSet(lws *leaderworkersetv1.LeaderWorkerSet, pauseImage 
 	SanitizeWorkflowObjectMeta(&cp.ObjectMeta, hasher)
 	stripLongRunningAnnotation(&cp.ObjectMeta)
 	cp.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = nil
+	if cp.Spec.Scheduling != nil && cp.Spec.Scheduling.Replica != nil {
+		if cp.Spec.Scheduling.Replica.Leader != nil {
+			cp.Spec.Scheduling.Replica.Leader.ResourceClaims = nil
+		}
+		if cp.Spec.Scheduling.Replica.Worker != nil {
+			cp.Spec.Scheduling.Replica.Worker.ResourceClaims = nil
+		}
+	}
 	if cp.Spec.LeaderWorkerTemplate.LeaderTemplate != nil {
 		SanitizePodTemplateSpec(cp.Spec.LeaderWorkerTemplate.LeaderTemplate, pauseImage, hasher)
 	}

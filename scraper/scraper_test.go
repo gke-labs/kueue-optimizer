@@ -41,6 +41,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	nodev1 "k8s.io/api/node/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -13599,4 +13600,99 @@ func TestStaleWorkflowDeleteDoesNotWipeLiveMaps(t *testing.T) {
 				tracked, activeUID, wlMap, ownerSt, ownerWl)
 		}
 	})
+}
+
+func TestSchedulingFieldSanitization(t *testing.T) {
+	hasher := NewSensitiveDataHasher(nil, bytes.Repeat([]byte{0x33}, 32))
+
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: testSecretNamePrefix + "job", Namespace: "ai-lab"},
+		Spec: batchv1.JobSpec{
+			Scheduling: &batchv1.JobSchedulingConfiguration{
+				SchedulingPolicy: &schedulingv1alpha3.WorkloadPodGroupSchedulingPolicy{
+					Gang: &schedulingv1alpha3.WorkloadPodGroupGangSchedulingPolicy{MinCount: ptr.To[int32](2)},
+				},
+				ResourceClaims: []schedulingv1alpha3.WorkloadPodGroupResourceClaim{
+					{Name: testSecretNamePrefix + "claim", ResourceClaimTemplateName: ptr.To(testSecretNamePrefix + "tpl")},
+				},
+			},
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: testSecretImage}}},
+			},
+		},
+	}
+	sanJob := SanitizeJob(job, DefaultPauseImage, hasher)
+	jobBytes, _ := json.Marshal(sanJob)
+	if strings.Contains(string(jobBytes), testSecretNamePrefix) {
+		t.Fatalf("SanitizeJob leaked scheduling resourceClaims: %s", jobBytes)
+	}
+
+	js := &jobsetv1alpha2.JobSet{
+		ObjectMeta: metav1.ObjectMeta{Name: testSecretNamePrefix + "js", Namespace: "ai-lab"},
+		Spec: jobsetv1alpha2.JobSetSpec{
+			Scheduling: &jobsetv1alpha2.JobSetScheduling{
+				ReplicatedJobs: []jobsetv1alpha2.ReplicatedJobScheduling{{
+					TargetReplicatedJobs: []string{testSecretNamePrefix + "rj"},
+					Job: &jobsetv1alpha2.JobScheduling{
+						ResourceClaims: []schedulingv1alpha3.WorkloadPodGroupResourceClaim{
+							{Name: testSecretNamePrefix + "js-claim", ResourceClaimName: ptr.To(testSecretNamePrefix + "rc")},
+						},
+					},
+				}},
+			},
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+				Name: testSecretNamePrefix + "rj",
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: testSecretImage}}},
+						},
+					},
+				},
+			}},
+		},
+	}
+	sanJS := SanitizeJobSet(js, DefaultPauseImage, hasher)
+	jsBytes, _ := json.Marshal(sanJS)
+	if strings.Contains(string(jsBytes), testSecretNamePrefix) {
+		t.Fatalf("SanitizeJobSet leaked scheduling targetReplicatedJobs or resourceClaims: %s", jsBytes)
+	}
+	wantRJ := hasher.HashPodSetName(testSecretNamePrefix + "rj")
+	specMap := sanJS["spec"].(map[string]any)
+	schedMap := specMap["scheduling"].(map[string]any)
+	rjSched := schedMap["replicatedJobs"].([]any)[0].(map[string]any)
+	gotTarget := rjSched["targetReplicatedJobs"].([]any)[0].(string)
+	if gotTarget != wantRJ {
+		t.Fatalf("SanitizeJobSet scheduling targetReplicatedJobs[0] = %q, want %q", gotTarget, wantRJ)
+	}
+
+	lws := &leaderworkersetv1.LeaderWorkerSet{
+		ObjectMeta: metav1.ObjectMeta{Name: testSecretNamePrefix + "lws", Namespace: "ai-lab"},
+		Spec: leaderworkersetv1.LeaderWorkerSetSpec{
+			Scheduling: &leaderworkersetv1.LeaderWorkerSetScheduling{
+				Replica: &leaderworkersetv1.LeaderWorkerSetReplicaScheduling{
+					Leader: &leaderworkersetv1.LeaderWorkerSetLeaderScheduling{
+						ResourceClaims: []schedulingv1alpha3.WorkloadPodGroupResourceClaim{
+							{Name: testSecretNamePrefix + "leader-claim", ResourceClaimTemplateName: ptr.To(testSecretNamePrefix + "leader-tpl")},
+						},
+					},
+					Worker: &leaderworkersetv1.LeaderWorkerSetWorkerScheduling{
+						ResourceClaims: []schedulingv1alpha3.WorkloadPodGroupResourceClaim{
+							{Name: testSecretNamePrefix + "worker-claim", ResourceClaimName: ptr.To(testSecretNamePrefix + "worker-rc")},
+						},
+					},
+				},
+			},
+			LeaderWorkerTemplate: leaderworkersetv1.LeaderWorkerTemplate{
+				WorkerTemplate: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: testSecretImage}}},
+				},
+			},
+		},
+	}
+	sanLWS := SanitizeLeaderWorkerSet(lws, DefaultPauseImage, hasher)
+	lwsBytes, _ := json.Marshal(sanLWS)
+	if strings.Contains(string(lwsBytes), testSecretNamePrefix) {
+		t.Fatalf("SanitizeLeaderWorkerSet leaked scheduling resourceClaims: %s", lwsBytes)
+	}
 }
