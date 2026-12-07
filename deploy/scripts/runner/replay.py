@@ -1969,6 +1969,7 @@ def run_scenario_replay(
     vanished_assumed_finished: set[tuple[str, str]] = set()
     absent_poll_counts: dict[tuple[str, str], int] = {}
     submitted_batch_records: dict[tuple[str, str, str, int], _SubmittedBatchRecord] = {}
+    pre_existing_wl_keys_by_inc: dict[tuple[str, str, str, int], frozenset[tuple[str, str]]] = {}
     cancelled_workflow_count = 0
     cancelled_unsubmitted_keys: set[tuple[str, str, str, int]] = set()
     recreated_names: set[tuple[str, str]] = {
@@ -2597,14 +2598,17 @@ def run_scenario_replay(
                 finite_batch_submitted += 1
                 resub_api = str(it.manifest.get("apiVersion") or "")
                 resub_kind = str(it.manifest.get("kind") or it.object_kind)
-                submitted_batch_records[(it.namespace, it.object_kind, it.name, it.incarnation_index)] = (
+                resub_inc_key = (it.namespace, it.object_kind, it.name, it.incarnation_index)
+                resub_pre_existing = _snapshot_matching_wl_keys(it.namespace, resub_kind, resub_applied)
+                pre_existing_wl_keys_by_inc[resub_inc_key] = resub_pre_existing
+                submitted_batch_records[resub_inc_key] = (
                     _SubmittedBatchRecord(
                         api_version=resub_api,
                         kind=resub_kind,
                         namespace=it.namespace,
                         applied_name=resub_applied,
                         submitted_mono=time.monotonic(),
-                        pre_existing_wl_keys=_snapshot_matching_wl_keys(it.namespace, resub_kind, resub_applied),
+                        pre_existing_wl_keys=resub_pre_existing,
                     )
                 )
             total_pods_submitted += it.pod_count
@@ -2701,6 +2705,8 @@ def run_scenario_replay(
         #   increment cancelled_workflow_count (avoiding double-counting).
         # - If NOT Finished=True (for BOTH `cancelled` and `before_recreate` deletions that cut short a still-running
         #   or still-pending incarnation), increment cancelled_workflow_count so `done` never stalls below total_planned.
+        pre_existing = pre_existing_wl_keys_by_inc.pop(inc_key, frozenset())
+        del_kind = del_ev.manifest_kind or del_ev.object_kind
         already_finished_in_chamber = False
         matched_wl_keys: set[tuple[str, str]] = set()
         st_wls, raw_wls = mgr.api_request(
@@ -2712,14 +2718,23 @@ def run_scenario_replay(
                 for wl_it in json.loads(raw_wls.decode("utf-8")).get("items") or []:
                     w_m = wl_it.get("metadata") or {}
                     wl_n = str(w_m.get("name") or "")
+                    wl_key = (del_ev.namespace, wl_n)
+                    if wl_n and wl_key in pre_existing:
+                        continue
                     owners = [
                         str(o.get("name") or "")
                         for o in (w_m.get("ownerReferences") or [])
                         if isinstance(o, dict)
                     ]
-                    if del_ev.applied_name in owners or wl_n == del_ev.applied_name:
-                        if wl_n and (del_ev.namespace, wl_n) not in initial_wl_keys:
-                            matched_wl_keys.add((del_ev.namespace, wl_n))
+                    if del_ev.applied_name in owners or (
+                        wl_n
+                        and (
+                            wl_n == del_ev.applied_name
+                            or _workload_name_matches_owner(wl_n, del_kind, del_ev.applied_name)
+                        )
+                    ):
+                        if wl_n and wl_key not in initial_wl_keys:
+                            matched_wl_keys.add(wl_key)
                         conds = ((wl_it.get("status") or {}).get("conditions")) or []
                         if any(
                             isinstance(c, dict)
@@ -2728,11 +2743,21 @@ def run_scenario_replay(
                             for c in conds
                         ):
                             already_finished_in_chamber = True
-                            if wl_n and (del_ev.namespace, wl_n) not in initial_wl_keys:
-                                ever_finished_sched_wl_keys.add((del_ev.namespace, wl_n))
+                            if wl_n and wl_key not in initial_wl_keys:
+                                ever_finished_sched_wl_keys.add(wl_key)
                             break
             except Exception:
                 pass
+
+        if not already_finished_in_chamber:
+            for wk_fin in ever_finished_sched_wl_keys:
+                if (
+                    wk_fin not in pre_existing
+                    and wk_fin[0] == del_ev.namespace
+                    and _workload_name_matches_owner(wk_fin[1], del_kind, del_ev.applied_name)
+                ):
+                    already_finished_in_chamber = True
+                    break
 
         if del_ev.object_kind == "Deployment" or del_ev.manifest_kind == "Deployment":
             dep_del_key = (del_ev.namespace, del_ev.applied_name)
@@ -2757,10 +2782,11 @@ def run_scenario_replay(
             if del_ev.object_kind != "Deployment" and del_ev.manifest_kind != "Deployment":
                 finite_batch_cancelled += 1
             cancelled_sched_wl_keys.update(matched_wl_keys)
-            del_kind = del_ev.manifest_kind or del_ev.object_kind
             for wk_seen in list(ever_seen_sched_wl_keys - ever_finished_sched_wl_keys):
-                if wk_seen[0] == del_ev.namespace and _workload_name_matches_owner(
-                    wk_seen[1], del_kind, del_ev.applied_name
+                if (
+                    wk_seen not in pre_existing
+                    and wk_seen[0] == del_ev.namespace
+                    and _workload_name_matches_owner(wk_seen[1], del_kind, del_ev.applied_name)
                 ):
                     cancelled_sched_wl_keys.add(wk_seen)
         print(
@@ -3272,15 +3298,16 @@ def run_scenario_replay(
                             it_applied,
                         )
                         it_kind = str(item.manifest.get("kind") or item.object_kind)
-                        submitted_batch_records[
-                            (item.namespace, item.object_kind, item.name, item.incarnation_index)
-                        ] = _SubmittedBatchRecord(
+                        it_inc_key = (item.namespace, item.object_kind, item.name, item.incarnation_index)
+                        it_pre_existing = _snapshot_matching_wl_keys(item.namespace, it_kind, it_applied)
+                        pre_existing_wl_keys_by_inc[it_inc_key] = it_pre_existing
+                        submitted_batch_records[it_inc_key] = _SubmittedBatchRecord(
                             api_version=str(item.manifest.get("apiVersion") or ""),
                             kind=it_kind,
                             namespace=item.namespace,
                             applied_name=it_applied,
                             submitted_mono=t0_mono + now_off,
-                            pre_existing_wl_keys=_snapshot_matching_wl_keys(item.namespace, it_kind, it_applied),
+                            pre_existing_wl_keys=it_pre_existing,
                         )
                     submitted_count += 1
                     total_pods_submitted += item.pod_count
