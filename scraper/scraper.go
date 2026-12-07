@@ -759,22 +759,26 @@ func (s *Scraper) cleanupPodOwnershipLocked(podKey string) {
 	delete(s.nonDeploymentPods, podKey)
 }
 
-func (s *Scraper) recordDeletedDeploymentUIDLocked(uid, depNSName string) {
-	if uid == "" {
+func recordDeletedUIDLocked(dst map[string]string, uid, nsName string) {
+	if dst == nil || uid == "" {
 		return
 	}
-	if len(s.deletedDeploymentUIDs) >= maxDeletedDeploymentUID {
+	if len(dst) >= maxDeletedDeploymentUID {
 		// Evict oldest arbitrary chunk to keep memory bounded on long-lived clusters.
 		removed := 0
-		for k := range s.deletedDeploymentUIDs {
-			delete(s.deletedDeploymentUIDs, k)
+		for k := range dst {
+			delete(dst, k)
 			removed++
 			if removed >= maxDeletedDeploymentUID/4 {
 				break
 			}
 		}
 	}
-	s.deletedDeploymentUIDs[uid] = depNSName
+	dst[uid] = nsName
+}
+
+func (s *Scraper) recordDeletedDeploymentUIDLocked(uid, depNSName string) {
+	recordDeletedUIDLocked(s.deletedDeploymentUIDs, uid, depNSName)
 }
 
 func (s *Scraper) pruneDeletedPodUIDsLocked(now time.Time) {
@@ -5138,13 +5142,13 @@ func (s *Scraper) handleLeaderWorkerSetWatchEvent(eventType watch.EventType, lws
 func (s *Scraper) clearLWSOwnershipLocked(oKey, lwsNS, lwsName, deletedUID string) {
 	lwsNSName := lwsNS + "/" + lwsName
 	if deletedUID != "" {
-		s.deletedLWSUIDs[deletedUID] = lwsNSName
+		recordDeletedUIDLocked(s.deletedLWSUIDs, deletedUID, lwsNSName)
 		if s.activeLWSUID[oKey] == deletedUID {
 			delete(s.activeLWSUID, oKey)
 		}
 	} else {
 		if curUID := s.activeLWSUID[oKey]; curUID != "" {
-			s.deletedLWSUIDs[curUID] = lwsNSName
+			recordDeletedUIDLocked(s.deletedLWSUIDs, curUID, lwsNSName)
 		}
 		delete(s.activeLWSUID, oKey)
 	}
@@ -6732,7 +6736,7 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 	// Status.ClusterName (covering both immediate eviction and graceful eviction where
 	// ClusterName clears in a follow-up event after Evicted=True).
 	clearedAssignedCluster := false
-	if wl.Status.ClusterName == nil && !st.recordedFull && (recordedInterruption || evictionActive || !conds.isAdmitted) {
+	if assignedCluster == "" && !st.recordedFull && (recordedInterruption || evictionActive || !conds.isAdmitted) {
 		if st.assignedClusterName != "" {
 			st.assignedClusterName = ""
 			clearedAssignedCluster = true
@@ -6749,7 +6753,7 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 		if assignedCluster != "" {
 			mkOwner.assignedClusterName = assignedCluster
 			mkOwner.assignedClusterCleared = false
-		} else if clearedAssignedCluster || (wl.Status.ClusterName == nil && !conds.isAdmitted && !st.recordedFull && (len(nominatedClusters) > 0 || mkOwner.assignedClusterName != "")) {
+		} else if clearedAssignedCluster || (assignedCluster == "" && !conds.isAdmitted && !st.recordedFull && (len(nominatedClusters) > 0 || mkOwner.assignedClusterName != "")) {
 			mkOwner.assignedClusterName = ""
 			mkOwner.assignedClusterCleared = true
 		} else if st.assignedClusterName != "" {

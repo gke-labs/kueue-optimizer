@@ -13739,3 +13739,73 @@ func TestNamespaceSelectorMatchExpressionsPreservesSystemNamespacesWithExtraHash
 		t.Fatalf("MatchExpressions[1] = %v, want %v", got.MatchExpressions[1].Values, wantExpr1)
 	}
 }
+
+func TestDeletedLWSUIDCapAndEmptyClusterNameClearing(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	t.Run("deletedLWSUIDs is bounded at maxDeletedDeploymentUID", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		s.mu.Lock()
+		for i := range maxDeletedDeploymentUID + 5 {
+			s.clearLWSOwnershipLocked("LeaderWorkerSet/ai-lab/lws", "ai-lab", "lws", fmt.Sprintf("uid-%d", i))
+		}
+		gotLen := len(s.deletedLWSUIDs)
+		s.mu.Unlock()
+		if gotLen >= maxDeletedDeploymentUID {
+			t.Fatalf("expected deletedLWSUIDs length to be bounded below %d, got %d", maxDeletedDeploymentUID, gotLen)
+		}
+	})
+
+	t.Run("non-nil empty Status.ClusterName clears assignedClusterName on eviction", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		wl := &kueuev1beta2.Workload{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "wl-mk",
+				Namespace: "ai-lab",
+				UID:       "wl-uid-1",
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "batch/v1", Kind: "Job", Name: "job-mk", Controller: ptr.To(true)},
+				},
+			},
+			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-main"},
+			Status: kueuev1beta2.WorkloadStatus{
+				ClusterName: ptr.To("worker-01"),
+				Admission:   &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
+				Conditions: []metav1.Condition{{
+					Type:               kueuev1beta2.WorkloadAdmitted,
+					Status:             metav1.ConditionTrue,
+					Reason:             "Admitted",
+					LastTransitionTime: metav1.NewTime(t0),
+				}},
+			},
+		}
+		s.handleWorkloadWatchEventAt(watch.Added, wl, t0)
+
+		evicted := wl.DeepCopy()
+		evicted.Status.ClusterName = ptr.To("")
+		evicted.Status.NominatedClusterNames = []string{"worker-02"}
+		evicted.Status.Conditions = []metav1.Condition{
+			{
+				Type:               kueuev1beta2.WorkloadAdmitted,
+				Status:             metav1.ConditionFalse,
+				Reason:             "EvictedByPreemption",
+				LastTransitionTime: metav1.NewTime(t0.Add(5 * time.Second)),
+			},
+			{
+				Type:               kueuev1beta2.WorkloadEvicted,
+				Status:             metav1.ConditionTrue,
+				Reason:             kueuev1beta2.WorkloadEvictedByPreemption,
+				LastTransitionTime: metav1.NewTime(t0.Add(5 * time.Second)),
+			},
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, evicted, t0.Add(5*time.Second))
+
+		s.mu.Lock()
+		st := s.workloadStates["ai-lab/wl-mk"]
+		mk := s.ownerMultiKueue["Job/ai-lab/job-mk"]
+		s.mu.Unlock()
+		if st.assignedClusterName != "" || mk.assignedClusterName != "" || !mk.assignedClusterCleared {
+			t.Fatalf("expected assignedClusterName cleared on empty Status.ClusterName pointer, got st=%q mk=%+v", st.assignedClusterName, mk)
+		}
+	})
+}
