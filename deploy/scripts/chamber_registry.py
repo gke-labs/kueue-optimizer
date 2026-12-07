@@ -43,8 +43,8 @@ from chamber_common import (
     DEFAULT_CHAMBER_NAMESPACE,
     DEFAULT_REGISTRY_MEMORY_LIMIT,
     DEFAULT_RESOURCE_PROFILE,
-    VALID_RESOURCE_PROFILES,
     ChamberManager,
+    add_resource_profile_arg,
     env_int,
     env_str,
     parse_image_ref,
@@ -76,12 +76,9 @@ def _add_target_args(parser: argparse.ArgumentParser) -> None:
         default=env_str("REGISTRY_MEMORY_LIMIT", DEFAULT_REGISTRY_MEMORY_LIMIT),
         help=f"RAM limit for tmpfs & container memory (default: {DEFAULT_REGISTRY_MEMORY_LIMIT})",
     )
-    parser.add_argument(
-        "--resource-profile",
-        type=str.lower,
-        choices=VALID_RESOURCE_PROFILES,
-        default=env_str("CHAMBER_RESOURCE_PROFILE", DEFAULT_RESOURCE_PROFILE),
-        help=(
+    add_resource_profile_arg(
+        parser,
+        help_text=(
             "Host-cluster container request profile for staged kwok-registry: 'default' or 'small' "
             f"(default: {DEFAULT_RESOURCE_PROFILE}, or CHAMBER_RESOURCE_PROFILE env)"
         ),
@@ -319,6 +316,6 @@ if __name__ == "__main__":
         sys.exit(0)
     except subprocess.CalledProcessError as exc:
         sys.exit(exc.returncode or 1)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         sys.exit(1)

@@ -32,8 +32,14 @@ from chamber.constants import (
     DEFAULT_MULTIKUEUE_MIN_WORKER_LOST_WALL_SEC,
     MULTIKUEUE_PART_OF_LABEL_VALUE,
     SMALL_CHAMBER_RESOURCE_REQUESTS,
+    validate_dns_label,
 )
-from chamber.parsers import normalize_resource_profile, parse_duration_seconds, parse_k8s_quantity
+from chamber.parsers import (
+    normalize_resource_profile,
+    normalize_scrape_interval,
+    parse_duration_seconds,
+    parse_k8s_quantity,
+)
 
 
 DEFAULT_WAIT_FOR_PODS_READY_TIMEOUT_SEC = 1800.0  # 30m default in Kueue > v0.19
@@ -1623,6 +1629,96 @@ def replace_yaml_section_field(yaml_text: str, section_key: str, field_key: str,
     return re.sub(pattern, rf"\g<1>{new_value}", yaml_text, flags=re.MULTILINE)
 
 
+class _BlockStyleSafeDumper(yaml.SafeDumper):
+    """SafeDumper that preserves multiline strings (such as Kustomize patches) as literal block scalars."""
+
+
+def _represent_multiline_str(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+    if "\n" in data:
+        return dumper.represent_scalar("tag:yaml.org,2002:str", data, style="|")
+    return dumper.represent_scalar("tag:yaml.org,2002:str", data)
+
+
+_BlockStyleSafeDumper.add_representer(str, _represent_multiline_str)
+
+
+def _dump_yaml_docs(docs: list[Any]) -> str:
+    """Serialize one or more YAML documents preserving key order and multiline block scalars."""
+    if not docs:
+        return ""
+    return (
+        yaml.dump(docs[0], Dumper=_BlockStyleSafeDumper, sort_keys=False)
+        if len(docs) == 1
+        else yaml.dump_all(docs, Dumper=_BlockStyleSafeDumper, sort_keys=False)
+    )
+
+
+def _leading_yaml_header(raw_text: str) -> str:
+    """Return leading comment/blank lines before the first YAML content line."""
+    lines: list[str] = []
+    for line in raw_text.splitlines(keepends=True):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            lines.append(line)
+        else:
+            break
+    return "".join(lines)
+
+
+def patch_namespace_manifest(ns_path: Path, namespace: str) -> None:
+    """Structurally set metadata.name in a Kubernetes Namespace YAML file, preserving leading comments."""
+    ns = validate_dns_label(namespace, "namespace")
+    raw_text = ns_path.read_text(encoding="utf-8")
+    header = _leading_yaml_header(raw_text)
+    docs = [d for d in yaml.safe_load_all(raw_text) if d is not None]
+    updated = False
+    for doc in docs:
+        if isinstance(doc, dict) and doc.get("kind") == "Namespace":
+            meta = doc.get("metadata")
+            if not isinstance(meta, dict):
+                meta = {}
+                doc["metadata"] = meta
+            meta["name"] = ns
+            updated = True
+    if not updated:
+        raise ValueError(f"No Namespace manifest found in {ns_path}")
+    ns_path.write_text(header + _dump_yaml_docs(docs), encoding="utf-8")
+
+
+def patch_kustomization_namespace(kust_path: Path, namespace: str) -> None:
+    """Structurally set top-level namespace in a Kustomization YAML file, preserving leading comments."""
+    ns = validate_dns_label(namespace, "namespace")
+    raw_text = kust_path.read_text(encoding="utf-8")
+    header = _leading_yaml_header(raw_text)
+    doc = yaml.safe_load(raw_text)
+    if not isinstance(doc, dict):
+        raise ValueError(f"Expected YAML mapping in {kust_path}, got {type(doc).__name__}")
+    doc["namespace"] = ns
+    kust_path.write_text(header + _dump_yaml_docs([doc]), encoding="utf-8")
+
+
+def patch_prometheus_scrape_interval(prom_path: Path, scrape_interval: str) -> None:
+    """Structurally update Prometheus global and job scrape_interval / evaluation_interval settings."""
+    interval = normalize_scrape_interval(scrape_interval)
+    raw_text = prom_path.read_text(encoding="utf-8")
+    header = _leading_yaml_header(raw_text)
+    cfg = yaml.safe_load(raw_text)
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Expected YAML mapping in {prom_path}, got {type(cfg).__name__}")
+    global_blk = cfg.get("global")
+    if not isinstance(global_blk, dict):
+        global_blk = {}
+        cfg["global"] = global_blk
+    global_blk["scrape_interval"] = interval
+    global_blk["evaluation_interval"] = interval
+    scrape_cfgs = cfg.get("scrape_configs")
+    if isinstance(scrape_cfgs, list):
+        for sc in scrape_cfgs:
+            if isinstance(sc, dict) and "scrape_interval" in sc:
+                sc["scrape_interval"] = interval
+    prom_path.write_text(header + _dump_yaml_docs([cfg]), encoding="utf-8")
+
+
 def patch_chamber_resource_profile(base_dst: Path, resource_profile: str) -> None:
     """Apply container CPU/memory request overrides for the requested chamber resource profile.
 
@@ -1674,12 +1770,52 @@ def patch_chamber_resource_profile(base_dst: Path, resource_profile: str) -> Non
                 resources["requests"] = requests
                 changed = True
         if changed:
-            rendered = (
-                yaml.safe_dump(docs[0], sort_keys=False)
-                if len(docs) == 1
-                else yaml.safe_dump_all(docs, sort_keys=False)
-            )
-            yaml_path.write_text(rendered, encoding="utf-8")
+            yaml_path.write_text(_dump_yaml_docs(docs), encoding="utf-8")
+
+
+def _patch_registry_manifest_docs(docs: list[dict[str, Any]], node_port: int, mem_lim: str) -> None:
+    """Apply nodePort and memory limit/request clamping to parsed Kubernetes registry manifests."""
+    for doc in docs:
+        kind = doc.get("kind")
+        name = str(((doc.get("metadata") or {}).get("name")) or "")
+        if kind == "Service" and name == "kwok-registry":
+            ports = (doc.get("spec") or {}).get("ports")
+            if isinstance(ports, list):
+                for port_entry in ports:
+                    if isinstance(port_entry, dict) and (
+                        "nodePort" in port_entry or port_entry.get("port") == 5000
+                    ):
+                        port_entry["nodePort"] = int(node_port)
+                        break
+        elif kind == "Deployment" and name == "kwok-registry" and mem_lim:
+            pod_spec = ((doc.get("spec") or {}).get("template") or {}).get("spec")
+            if not isinstance(pod_spec, dict):
+                continue
+            volumes = pod_spec.get("volumes")
+            if isinstance(volumes, list):
+                for vol in volumes:
+                    if isinstance(vol, dict) and isinstance(vol.get("emptyDir"), dict):
+                        vol["emptyDir"]["sizeLimit"] = mem_lim
+            containers = pod_spec.get("containers")
+            if isinstance(containers, list):
+                lim_gib = parse_k8s_quantity(mem_lim, "memory")
+                for container in containers:
+                    if not isinstance(container, dict):
+                        continue
+                    resources = container.get("resources")
+                    if not isinstance(resources, dict):
+                        resources = {}
+                        container["resources"] = resources
+                    limits = resources.get("limits")
+                    if not isinstance(limits, dict):
+                        limits = {}
+                        resources["limits"] = limits
+                    limits["memory"] = mem_lim
+                    requests = resources.get("requests")
+                    if isinstance(requests, dict) and "memory" in requests:
+                        req_gib = parse_k8s_quantity(requests["memory"], "memory")
+                        if lim_gib > 0 and req_gib > lim_gib:
+                            requests["memory"] = mem_lim
 
 
 def patch_registry_manifest(base_dst: Path, node_port: int, memory_limit: str) -> None:
@@ -1687,13 +1823,24 @@ def patch_registry_manifest(base_dst: Path, node_port: int, memory_limit: str) -
     if not reg_yaml.exists():
         return
     reg_text = reg_yaml.read_text(encoding="utf-8")
+    mem_lim = (memory_limit or "").strip()
+    try:
+        loaded = [d for d in yaml.safe_load_all(reg_text) if d is not None]
+    except yaml.YAMLError:
+        loaded = []
+
+    if loaded and all(isinstance(d, dict) and d.get("kind") and d.get("apiVersion") for d in loaded):
+        _patch_registry_manifest_docs(loaded, node_port, mem_lim)
+        reg_yaml.write_text(_dump_yaml_docs(loaded), encoding="utf-8")
+        return
+
+    # Fragment fallback for partial YAML snippets lacking full Kubernetes document headers.
     reg_text = re.sub(
         r"^([ \t]*nodePort:[ \t]*)\d+",
         rf"\g<1>{node_port}",
         reg_text,
         flags=re.MULTILINE,
     )
-    mem_lim = (memory_limit or "").strip()
     if mem_lim:
         reg_text = replace_yaml_section_field(reg_text, "emptyDir", "sizeLimit", mem_lim)
         reg_text = replace_yaml_section_field(reg_text, "limits", "memory", mem_lim)
@@ -1816,11 +1963,7 @@ def render_kueue_controller_config(
         cfg["internalCertManagement"] = internal_cert_val
 
     docs[target_idx] = cfg
-    rendered = (
-        yaml.safe_dump(docs[0], sort_keys=False)
-        if len(docs) == 1
-        else yaml.safe_dump_all(docs, sort_keys=False)
-    )
+    rendered = _dump_yaml_docs(docs)
     cfg_yaml.write_text(rendered, encoding="utf-8")
     return rendered, sanitized_fg
 
@@ -1911,24 +2054,37 @@ def patch_kustomize_kueue_image(base_dst: Path, image_ref: str) -> None:
         return
     kueue_yaml = base_dst / "kueue.yaml"
     if kueue_yaml.exists():
-        k_text = kueue_yaml.read_text(encoding="utf-8")
-        k_text = re.sub(
-            r"(-\s+name:\s+manager\s*\n\s+image:\s*)\S+(\s*\n\s+imagePullPolicy:\s*)\S+",
-            rf"\g<1>{ref}\g<2>Always",
-            k_text,
-            count=1,
-        )
-        kueue_yaml.write_text(k_text, encoding="utf-8")
+        docs = [d for d in yaml.safe_load_all(kueue_yaml.read_text(encoding="utf-8")) if d is not None]
+        changed = False
+        for doc in docs:
+            if not isinstance(doc, dict) or doc.get("kind") != "Deployment":
+                continue
+            containers = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers")
+            if not isinstance(containers, list):
+                continue
+            for container in containers:
+                if isinstance(container, dict) and container.get("name") == "manager":
+                    container["image"] = ref
+                    container["imagePullPolicy"] = "Always"
+                    changed = True
+        if changed:
+            kueue_yaml.write_text(_dump_yaml_docs(docs), encoding="utf-8")
 
     kust_yaml = base_dst / "kustomization.yaml"
     if kust_yaml.exists():
-        kust_text = kust_yaml.read_text(encoding="utf-8")
-        # Remove the default kueue images override block so the explicit image in kueue.yaml wins verbatim
-        kust_text = re.sub(
-            r"-\s+name:\s+us-central1-docker\.pkg\.dev/k8s-staging-images/kueue/kueue\s*\n"
-            r"\s+newName:\s+\S+\s*\n"
-            r"\s+newTag:\s+\S+\s*\n?",
-            "",
-            kust_text,
-        )
-        kust_yaml.write_text(kust_text, encoding="utf-8")
+        kust_doc = yaml.safe_load(kust_yaml.read_text(encoding="utf-8"))
+        if isinstance(kust_doc, dict) and isinstance(kust_doc.get("images"), list):
+            filtered_images = [
+                img
+                for img in kust_doc["images"]
+                if not (
+                    isinstance(img, dict)
+                    and img.get("name") == "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue"
+                )
+            ]
+            if len(filtered_images) != len(kust_doc["images"]):
+                if filtered_images:
+                    kust_doc["images"] = filtered_images
+                else:
+                    kust_doc.pop("images", None)
+                kust_yaml.write_text(_dump_yaml_docs([kust_doc]), encoding="utf-8")

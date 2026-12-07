@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
 import json
 from pathlib import Path
 import re
@@ -27,7 +26,12 @@ from typing import Any
 import yaml
 
 from chamber.constants import validate_dns_label
-from chamber.parsers import normalize_scrape_interval
+from chamber.manifests import (
+    _leading_yaml_header,
+    patch_kustomization_namespace,
+    patch_namespace_manifest,
+    patch_prometheus_scrape_interval,
+)
 
 APACHE_HEADER = (
     "# Copyright 2026 Google LLC\n"
@@ -99,31 +103,15 @@ def patch_namespace_and_scrape_interval(
     """Portably update target namespace across Kustomize manifests and optional Prometheus scrape interval."""
     deploy_dir = Path(deploy_dir)
     ns = validate_dns_label(namespace, "namespace")
-    edits: list[tuple[Path, str, Callable[[re.Match[str]], str]]] = [
-        (deploy_dir / "base" / "namespace.yaml", r"(?m)^  name: .*", lambda _m: f"  name: {ns}"),
-        (deploy_dir / "base" / "kustomization.yaml", r"(?m)^namespace: .*", lambda _m: f"namespace: {ns}"),
-        (
-            deploy_dir / "overlays" / "with-sample-queues" / "kustomization.yaml",
-            r"(?m)^namespace: .*",
-            lambda _m: f"namespace: {ns}",
-        ),
-        (deploy_dir / "kustomization.yaml", r"(?m)^namespace: .*", lambda _m: f"namespace: {ns}"),
-    ]
+    patch_namespace_manifest(deploy_dir / "base" / "namespace.yaml", ns)
+    for rel in (
+        Path("base") / "kustomization.yaml",
+        Path("overlays") / "with-sample-queues" / "kustomization.yaml",
+        Path("kustomization.yaml"),
+    ):
+        patch_kustomization_namespace(deploy_dir / rel, ns)
     if scrape_interval is not None and str(scrape_interval).strip():
-        interval = normalize_scrape_interval(scrape_interval)
-        edits.append(
-            (
-                deploy_dir / "base" / "config" / "prometheus.yaml",
-                r"(?m)^([ \t]*(?:scrape|evaluation)_interval:).*",
-                lambda m, iv=interval: f"{m.group(1)} {iv}",
-            )
-        )
-    for path, pattern, repl in edits:
-        raw = path.read_text(encoding="utf-8")
-        updated, count = re.subn(pattern, repl, raw)
-        if count == 0:
-            raise ValueError(f"Pattern {pattern!r} matched 0 lines in {path}")
-        path.write_text(updated, encoding="utf-8")
+        patch_prometheus_scrape_interval(deploy_dir / "base" / "config" / "prometheus.yaml", scrape_interval)
 
 
 def patch_kwok_config(config_path: Path) -> None:
@@ -230,18 +218,6 @@ def patch_kwok_heartbeat_stage_docs(raw_yaml: str) -> list[dict[str, Any]]:
     return docs
 
 
-def _leading_comment_prefix(chunk: str) -> str:
-    """Return leading comment/blank lines before the first YAML content line."""
-    prefix_lines: list[str] = []
-    for line in chunk.splitlines(keepends=True):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            prefix_lines.append(line)
-        else:
-            break
-    return "".join(prefix_lines)
-
-
 def update_kwok_stages_heartbeat(stages_path: Path, upstream_heartbeat_yaml: str) -> None:
     """Replace only Stage/node-heartbeat-with-lease in kwok-stages.yaml, preserving all custom stages."""
     stages_path = Path(stages_path)
@@ -263,7 +239,7 @@ def update_kwok_stages_heartbeat(stages_path: Path, upstream_heartbeat_yaml: str
         parsed = yaml.safe_load(chunk)
         if _is_heartbeat_stage_doc(parsed):
             if not replaced:
-                prefix = _leading_comment_prefix(chunk)
+                prefix = _leading_yaml_header(chunk)
                 first = prefix + rendered_hb_chunks[0] if prefix else rendered_hb_chunks[0]
                 out_chunks.append(first)
                 out_chunks.extend(rendered_hb_chunks[1:])

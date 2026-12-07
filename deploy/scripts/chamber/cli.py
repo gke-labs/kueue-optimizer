@@ -120,6 +120,28 @@ def add_queueing_and_fair_sharing_args(
         )
 
 
+def add_resource_profile_arg(
+    parser: argparse.ArgumentParser,
+    *,
+    help_text: str | None = None,
+) -> None:
+    """Register the shared --resource-profile CLI flag backed by CHAMBER_RESOURCE_PROFILE."""
+    default_profile = env_str("CHAMBER_RESOURCE_PROFILE", DEFAULT_RESOURCE_PROFILE).lower()
+    parser.add_argument(
+        "--resource-profile",
+        type=str.lower,
+        choices=VALID_RESOURCE_PROFILES,
+        default=default_profile,
+        help=help_text
+        or (
+            "Host-cluster container request profile for chamber control-plane Deployments: "
+            "'default' (6.89 vCPU / 10.12 GiB per chamber for large GKE benchmarks) or "
+            "'small' (0.75 vCPU / 1.19 GiB per chamber for local kind and CI runners; "
+            f"default: {DEFAULT_RESOURCE_PROFILE}, or CHAMBER_RESOURCE_PROFILE env)"
+        ),
+    )
+
+
 def add_common_chamber_args(
     parser: argparse.ArgumentParser,
     default_workload_namespace: str,
@@ -191,18 +213,7 @@ def add_common_chamber_args(
             f"in-memory image registry (default: {DEFAULT_REGISTRY_MEMORY_LIMIT})"
         ),
     )
-    parser.add_argument(
-        "--resource-profile",
-        type=str.lower,
-        choices=VALID_RESOURCE_PROFILES,
-        default=env_str("CHAMBER_RESOURCE_PROFILE", DEFAULT_RESOURCE_PROFILE),
-        help=(
-            "Host-cluster container request profile for chamber control-plane Deployments: "
-            "'default' (6.89 vCPU / 10.12 GiB per chamber for large GKE benchmarks) or "
-            "'small' (0.75 vCPU / 1.19 GiB per chamber for local kind and CI runners; "
-            f"default: {DEFAULT_RESOURCE_PROFILE}, or CHAMBER_RESOURCE_PROFILE env)"
-        ),
-    )
+    add_resource_profile_arg(parser)
     parser.add_argument(
         "--kueue-image",
         default=os.environ.get("KUEUE_IMAGE"),

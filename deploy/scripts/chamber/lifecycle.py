@@ -53,7 +53,7 @@ from chamber.constants import (
     SCRIPT_DIR,
     validate_dns_label,
 )
-from chamber.k8s_client import ChamberK8sClientMixin, wait_for_kubectl_port_forward
+from chamber.k8s_client import ChamberK8sClientMixin
 from chamber.manifests import (
     AdmissionFairSharingConfig,
     MultiKueueConfigSettings,
@@ -70,6 +70,9 @@ from chamber.manifests import (
     patch_kueue_multikueue_config,
     patch_kueue_wait_for_pods_ready_config,
     patch_kustomize_kueue_image,
+    patch_kustomization_namespace,
+    patch_namespace_manifest,
+    patch_prometheus_scrape_interval,
     patch_registry_manifest,
     reconcile_wait_for_pods_ready_feature_gates,
     render_kueue_controller_config,
@@ -166,6 +169,39 @@ def termination_signal_handlers() -> Iterator[dict[signal.Signals, Any]]:
 
 class ChamberDeployCancelledError(RuntimeError):
     """Raised when a chamber deployment aborts cooperatively because a sibling chamber failed."""
+
+
+class _CompositeCancelEvent:
+    """Cancellation view combining an optional external threading.Event with a local abort Event."""
+
+    def __init__(self, *events: threading.Event | None) -> None:
+        self._events = [ev for ev in events if ev is not None]
+
+    def is_set(self) -> bool:
+        return any(ev.is_set() for ev in self._events)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if not self._events:
+            if timeout is not None and timeout > 0:
+                time.sleep(timeout)
+            return False
+        if self.is_set():
+            return True
+        if len(self._events) == 1:
+            return self._events[0].wait(timeout)
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
+        while True:
+            if self.is_set():
+                return True
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return self.is_set()
+                step = min(0.05, rem)
+            else:
+                step = 0.05
+            if self._events[0].wait(step):
+                return True
 
 
 def _is_deployment_ready(dep_obj: dict[str, Any]) -> bool:
@@ -278,6 +314,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         self._pki_source: str | None = None
         self._ssl_ctx: ssl.SSLContext | None = None
         self._tls_local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._https_conns: set[Any] = set()
         atexit.register(self.close)
 
     @property
@@ -285,13 +323,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         """True only when this ChamberManager instance created a previously absent namespace during apply."""
         return self._created_namespace_in_this_run
 
-    def _ensure_namespace_safe_for_apply(self, *, record_creation: bool = True) -> bool:
-        """Verify target host namespace before server-side apply.
-
-        Returns True if the namespace already existed (and already carries the chamber ownership label),
-        False if the namespace does not yet exist (recording creation when record_creation=True).
-        Raises RuntimeError if the namespace already exists without `kueue-optimizer.gke.io/chamber=true`.
-        """
+    def _inspect_chamber_namespace(self, *, action: str, refuse_prefix: str) -> dict[str, Any] | None:
+        """Fetch target host namespace JSON and verify chamber ownership; return None if NotFound."""
         get_proc = self.host_kubectl(
             ["get", "namespace", "-o", "json", "--", self.chamber_namespace],
             check=False,
@@ -300,27 +333,41 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         if get_proc.returncode != 0:
             err_msg = (get_proc.stderr or "").strip()
             if "notfound" in err_msg.lower() or "not found" in err_msg.lower():
-                if record_creation:
-                    self._created_namespace_in_this_run = True
-                return False
+                return None
             raise RuntimeError(
-                f"Failed to inspect namespace '{self.chamber_namespace}' before apply "
+                f"Failed to inspect namespace '{self.chamber_namespace}' {action} "
                 f"(exit {get_proc.returncode}): {err_msg}"
             )
-
         try:
             ns_obj = json.loads(get_proc.stdout or "{}")
         except json.JSONDecodeError as exc:
             raise RuntimeError(
-                f"Failed to parse namespace '{self.chamber_namespace}' JSON before apply: {exc}"
+                f"Failed to parse namespace '{self.chamber_namespace}' JSON {action}: {exc}"
             ) from exc
 
         labels = ((ns_obj.get("metadata") or {}).get("labels")) or {}
         if labels.get(CHAMBER_NAMESPACE_LABEL_KEY) != CHAMBER_NAMESPACE_LABEL_VALUE:
             raise RuntimeError(
-                f"Refusing to deploy chamber into existing namespace '{self.chamber_namespace}': "
+                f"{refuse_prefix} '{self.chamber_namespace}': "
                 f"missing chamber ownership label ('{CHAMBER_NAMESPACE_LABEL_KEY}={CHAMBER_NAMESPACE_LABEL_VALUE}')."
             )
+        return ns_obj
+
+    def _ensure_namespace_safe_for_apply(self, *, record_creation: bool = True) -> bool:
+        """Verify target host namespace before server-side apply.
+
+        Returns True if the namespace already existed (and already carries the chamber ownership label),
+        False if the namespace does not yet exist (recording creation when record_creation=True).
+        Raises RuntimeError if the namespace already exists without `kueue-optimizer.gke.io/chamber=true`.
+        """
+        ns_obj = self._inspect_chamber_namespace(
+            action="before apply",
+            refuse_prefix="Refusing to deploy chamber into existing namespace",
+        )
+        if ns_obj is None:
+            if record_creation:
+                self._created_namespace_in_this_run = True
+            return False
         return True
 
     def read_live_kueue_config_yaml(self) -> str | None:
@@ -454,27 +501,6 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             self._pki_source = source
         return self._tmp_pki_dir
 
-    @staticmethod
-    def _terminate_and_reap_proc(proc: subprocess.Popen[bytes] | None, *, wait_timeout: float = 2.0) -> None:
-        """Terminate (if still running) and reap a child subprocess."""
-        if proc is None:
-            return
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=wait_timeout)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=wait_timeout)
-                except Exception:
-                    pass
-        else:
-            try:
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
-
     def close(self) -> None:
         atexit.unregister(self.close)
         if self._executor is not None:
@@ -483,6 +509,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             except Exception:
                 pass
             self._executor = None
+        self._close_https_conns()
         for proc in (self._apiserver_pf_proc, self._prom_pf_proc, self._registry_pf_proc):
             self._terminate_and_reap_proc(proc, wait_timeout=3.0)
         self._apiserver_pf_proc = None
@@ -531,33 +558,9 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             else:
                 nodes_file.write_text("# Managed by ChamberManager\n", encoding="utf-8")
 
-        prom_cfg = base_dst / "config" / "prometheus.yaml"
-        prom_text = prom_cfg.read_text(encoding="utf-8")
-        prom_text = re.sub(
-            r"^(\s*(?:scrape|evaluation)_interval:).*",
-            rf"\1 {self.scrape_interval}",
-            prom_text,
-            flags=re.MULTILINE,
-        )
-        prom_cfg.write_text(prom_text, encoding="utf-8")
-
-        ns_yaml = base_dst / "namespace.yaml"
-        ns_text = re.sub(
-            r"^(\s*name:\s*).*",
-            rf"\g<1>{self.chamber_namespace}",
-            ns_yaml.read_text(encoding="utf-8"),
-            flags=re.MULTILINE,
-        )
-        ns_yaml.write_text(ns_text, encoding="utf-8")
-
-        kust_yaml = base_dst / "kustomization.yaml"
-        kust_text = re.sub(
-            r"^(namespace:\s*).*",
-            rf"\g<1>{self.chamber_namespace}",
-            kust_yaml.read_text(encoding="utf-8"),
-            flags=re.MULTILINE,
-        )
-        kust_yaml.write_text(kust_text, encoding="utf-8")
+        patch_prometheus_scrape_interval(base_dst / "config" / "prometheus.yaml", self.scrape_interval)
+        patch_namespace_manifest(base_dst / "namespace.yaml", self.chamber_namespace)
+        patch_kustomization_namespace(base_dst / "kustomization.yaml", self.chamber_namespace)
 
         eff_wfpr, eff_fg = reconcile_wait_for_pods_ready_feature_gates(
             self.wait_for_pods_ready,
@@ -598,27 +601,48 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             shutil.copytree(DEPLOY_DIR / "overlays", overlays_dst)
             ov_kust = overlays_dst / "with-sample-queues" / "kustomization.yaml"
             if ov_kust.exists():
-                ov_kust.write_text(
-                    re.sub(
-                        r"^(namespace:\s*).*",
-                        rf"\g<1>{self.chamber_namespace}",
-                        ov_kust.read_text(encoding="utf-8"),
-                        flags=re.MULTILINE,
-                    ),
-                    encoding="utf-8",
-                )
+                patch_kustomization_namespace(ov_kust, self.chamber_namespace)
             root_kust = self._tmp_deploy_dir / "kustomization.yaml"
             shutil.copy2(DEPLOY_DIR / "kustomization.yaml", root_kust)
-            root_kust.write_text(
-                re.sub(
-                    r"^(namespace:\s*).*",
-                    rf"\g<1>{self.chamber_namespace}",
-                    root_kust.read_text(encoding="utf-8"),
-                    flags=re.MULTILINE,
-                ),
-                encoding="utf-8",
-            )
+            patch_kustomization_namespace(root_kust, self.chamber_namespace)
         return base_dst
+
+    def _is_host_deployment_ready(self, dep_name: str) -> bool:
+        try:
+            dep_proc = self.host_kubectl(
+                ["-n", self.chamber_namespace, "get", "deployment", dep_name, "-o", "json"],
+                check=False,
+                timeout=20.0,
+            )
+        except subprocess.TimeoutExpired:
+            return False
+        if dep_proc is None or dep_proc.returncode != 0 or not dep_proc.stdout:
+            return False
+        try:
+            dep_obj = json.loads(dep_proc.stdout)
+        except json.JSONDecodeError:
+            return False
+        return _is_deployment_ready(dep_obj)
+
+    def _wait_rollout_status(
+        self,
+        dep: str,
+        *,
+        timeout_sec: float = 30.0,
+        kubectl_timeout_padding: float = 15.0,
+    ) -> None:
+        self.host_kubectl(
+            [
+                "-n",
+                self.chamber_namespace,
+                "rollout",
+                "status",
+                f"--timeout={int(timeout_sec)}s",
+                dep,
+            ],
+            timeout=timeout_sec + kubectl_timeout_padding,
+            stream_output=True,
+        )
 
     def _wait_for_kueue_rollout_with_fg_recovery(
         self,
@@ -635,21 +659,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 raise ChamberDeployCancelledError(
                     f"Chamber deployment in '{self.chamber_namespace}' cancelled during Kueue rollout wait."
                 )
-            try:
-                dep_proc = self.host_kubectl(
-                    ["-n", self.chamber_namespace, "get", "deployment", "kueue-controller-manager", "-o", "json"],
-                    check=False,
-                    timeout=20.0,
-                )
-            except subprocess.TimeoutExpired:
-                dep_proc = None
-            if dep_proc is not None and dep_proc.returncode == 0 and dep_proc.stdout:
-                try:
-                    dep_obj = json.loads(dep_proc.stdout)
-                except json.JSONDecodeError:
-                    dep_obj = {}
-                if _is_deployment_ready(dep_obj):
-                    return
+            if self._is_host_deployment_ready("kueue-controller-manager"):
+                return
 
             if cancel_event is not None and cancel_event.is_set():
                 raise ChamberDeployCancelledError(
@@ -771,18 +782,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             )
 
         # Final standard rollout check to surface kubectl's exact status error on timeout.
-        self.host_kubectl(
-            [
-                "-n",
-                self.chamber_namespace,
-                "rollout",
-                "status",
-                "--timeout=30s",
-                "deployment/kueue-controller-manager",
-            ],
-            timeout=45.0,
-            stream_output=True,
-        )
+        self._wait_rollout_status("deployment/kueue-controller-manager", timeout_sec=30.0)
 
     def _wait_for_deployment_rollout_cancellable(
         self,
@@ -798,21 +798,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 raise ChamberDeployCancelledError(
                     f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for {dep}."
                 )
-            try:
-                dep_proc = self.host_kubectl(
-                    ["-n", self.chamber_namespace, "get", "deployment", dep_name, "-o", "json"],
-                    check=False,
-                    timeout=20.0,
-                )
-            except subprocess.TimeoutExpired:
-                dep_proc = None
-            if dep_proc is not None and dep_proc.returncode == 0 and dep_proc.stdout:
-                try:
-                    dep_obj = json.loads(dep_proc.stdout)
-                except json.JSONDecodeError:
-                    dep_obj = {}
-                if _is_deployment_ready(dep_obj):
-                    return
+            if self._is_host_deployment_ready(dep_name):
+                return
             if cancel_event.is_set() or cancel_event.wait(2.0):
                 raise ChamberDeployCancelledError(
                     f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for {dep}."
@@ -821,18 +808,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             raise ChamberDeployCancelledError(
                 f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for {dep}."
             )
-        self.host_kubectl(
-            [
-                "-n",
-                self.chamber_namespace,
-                "rollout",
-                "status",
-                "--timeout=30s",
-                dep,
-            ],
-            timeout=45.0,
-            stream_output=True,
-        )
+        self._wait_rollout_status(dep, timeout_sec=30.0)
 
     def deploy_chamber(
         self,
@@ -884,10 +860,16 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             if eff_fg_log
             else ""
         )
+        rp_note = (
+            f", ResourceProfile: {self.resource_profile}"
+            if self.resource_profile != DEFAULT_RESOURCE_PROFILE
+            else ""
+        )
         print(
             f"==> Preparing & deploying chamber into host cluster namespace '{self.chamber_namespace}' "
             f"(PKI: {pki_note}, Registry: localhost:{self.registry_port} [RAM {self.registry_memory_limit}], "
-            f"Kueue: {kueue_img_note}, FairSharing: {fs_note}{afs_note}{wfpr_note}{mk_note}{fg_note}, Prometheus scrape: {self.scrape_interval})...",
+            f"Kueue: {kueue_img_note}, FairSharing: {fs_note}{afs_note}{wfpr_note}{mk_note}{fg_note}{rp_note}, "
+            f"Prometheus scrape: {self.scrape_interval})...",
             flush=True,
         )
         _check_cancelled()
@@ -903,31 +885,31 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             flush=True,
         )
 
+        local_cancel = threading.Event()
+        eff_cancel: Any = (
+            _CompositeCancelEvent(cancel_event, local_cancel)
+            if cancel_event is not None
+            else local_cancel
+        )
+
         def _wait_one_deployment(dep: str) -> None:
-            _check_cancelled()
+            if eff_cancel.is_set():
+                raise ChamberDeployCancelledError(
+                    f"Chamber deployment in '{self.chamber_namespace}' cancelled."
+                )
             if dep == "deployment/kueue-controller-manager" and eff_fg_log:
-                self._wait_for_kueue_rollout_with_fg_recovery(base_dst, eff_fg_log, cancel_event=cancel_event)
+                self._wait_for_kueue_rollout_with_fg_recovery(base_dst, eff_fg_log, cancel_event=eff_cancel)
                 return
-            if cancel_event is not None:
-                self._wait_for_deployment_rollout_cancellable(dep, cancel_event=cancel_event, timeout_sec=300.0)
-                return
-            self.host_kubectl(
-                [
-                    "-n",
-                    self.chamber_namespace,
-                    "rollout",
-                    "status",
-                    "--timeout=300s",
-                    dep,
-                ],
-                timeout=320.0,
-                stream_output=True,
-            )
+            self._wait_for_deployment_rollout_cancellable(dep, cancel_event=eff_cancel, timeout_sec=300.0)
 
         with ThreadPoolExecutor(max_workers=len(CHAMBER_DEPLOYMENTS)) as pool:
             futs = [pool.submit(_wait_one_deployment, dep) for dep in CHAMBER_DEPLOYMENTS]
-            for fut in as_completed(futs):
-                fut.result()
+            try:
+                for fut in as_completed(futs):
+                    fut.result()
+            except BaseException:
+                local_cancel.set()
+                raise
 
     def write_local_kubeconfig(
         self,
@@ -1031,54 +1013,33 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             for attempt in range(max_attempts):
                 requested_port = 0 if (use_ephemeral_port or attempt > 0) else self.prometheus_port
                 last_target_port = requested_port
-                self._prom_pf_proc = subprocess.Popen(
-                    [
-                        "kubectl",
-                        "-n",
-                        self.chamber_namespace,
-                        "port-forward",
-                        "--address",
-                        "127.0.0.1",
-                        "svc/prometheus",
-                        f"{requested_port}:9090",
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                proc, bound_port, attempt_stderr = self._spawn_and_probe_port_forward(
+                    service="prometheus",
+                    requested_port=requested_port,
+                    target_port=9090,
+                    probe_fn=lambda p: self._probe_prometheus_ready(p, timeout=1.5),
+                    probe_attempts=max_probes,
+                    probe_step_sec=1.0,
+                    probe_deadline=time.monotonic() + effective_timeout,
+                    bind_timeout_sec=min(10.0, effective_timeout),
+                    popen_fn=subprocess.Popen,
+                    sleep_fn=time.sleep,
+                    monotonic_fn=time.monotonic,
                 )
-                monitor = wait_for_kubectl_port_forward(
-                    self._prom_pf_proc,
-                    timeout_sec=min(10.0, effective_timeout),
-                )
-                bound_port = monitor.bound_port
-                if (
-                    bound_port is not None
-                    and self._prom_pf_proc.poll() is None
-                    and (requested_port == 0 or bound_port == requested_port)
-                ):
-                    probe_deadline = time.monotonic() + effective_timeout
-                    for _ in range(max_probes):
-                        if self._prom_pf_proc.poll() is not None:
-                            break
-                        if self._probe_prometheus_ready(bound_port, timeout=1.5):
-                            if self._prom_pf_proc.poll() is None:
-                                self.prometheus_port = bound_port
-                                self._prom_pf_port = bound_port
-                                if bound_port != prev_port:
-                                    print(
-                                        f"    Note: Bound chamber '{self.chamber_namespace}' Prometheus "
-                                        f"port-forward on localhost:{bound_port}.",
-                                        flush=True,
-                                    )
-                                return
-                            break
-                        if time.monotonic() >= probe_deadline:
-                            break
-                        time.sleep(1.0)
+                if proc is not None and bound_port is not None:
+                    self._prom_pf_proc = proc
+                    self.prometheus_port = bound_port
+                    self._prom_pf_port = bound_port
+                    if bound_port != prev_port:
+                        print(
+                            f"    Note: Bound chamber '{self.chamber_namespace}' Prometheus "
+                            f"port-forward on localhost:{bound_port}.",
+                            flush=True,
+                        )
+                    return
 
-                self._terminate_and_reap_proc(self._prom_pf_proc)
                 self._prom_pf_proc = None
                 self._prom_pf_port = None
-                attempt_stderr = monitor.stderr_text(join_timeout=0.5)
                 if attempt_stderr:
                     last_stderr = attempt_stderr
                 if attempt + 1 < max_attempts:
@@ -1326,35 +1287,14 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         for svc in ("kwok-kube-apiserver", "prometheus", "kwok-registry"):
             self._pkill_chamber_port_forward(svc)
 
-        get_proc = self.host_kubectl(
-            ["get", "namespace", "-o", "json", "--", self.chamber_namespace],
-            check=False,
-            timeout=30.0,
+        ns_obj = self._inspect_chamber_namespace(
+            action="before cleanup",
+            refuse_prefix="Refusing to delete namespace",
         )
-        if get_proc.returncode != 0:
-            err_msg = (get_proc.stderr or "").strip()
-            if "notfound" in err_msg.lower() or "not found" in err_msg.lower():
-                _remove_kubeconfig()
-                _say(f"==> Chamber namespace '{self.chamber_namespace}' does not exist; cleanup complete.")
-                return
-            raise RuntimeError(
-                f"Failed to inspect namespace '{self.chamber_namespace}' before cleanup "
-                f"(exit {get_proc.returncode}): {err_msg}"
-            )
-
-        try:
-            ns_obj = json.loads(get_proc.stdout or "{}")
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                f"Failed to parse namespace '{self.chamber_namespace}' JSON during cleanup: {exc}"
-            ) from exc
-
-        labels = ((ns_obj.get("metadata") or {}).get("labels")) or {}
-        if labels.get(CHAMBER_NAMESPACE_LABEL_KEY) != CHAMBER_NAMESPACE_LABEL_VALUE:
-            raise RuntimeError(
-                f"Refusing to delete namespace '{self.chamber_namespace}': missing chamber ownership label "
-                f"('{CHAMBER_NAMESPACE_LABEL_KEY}={CHAMBER_NAMESPACE_LABEL_VALUE}')."
-            )
+        if ns_obj is None:
+            _remove_kubeconfig()
+            _say(f"==> Chamber namespace '{self.chamber_namespace}' does not exist; cleanup complete.")
+            return
 
         del_proc = self.host_kubectl(
             ["delete", "namespace", "--ignore-not-found", "--", self.chamber_namespace],

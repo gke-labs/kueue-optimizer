@@ -1225,6 +1225,46 @@ class UpstreamManifestsAndCiPinsTests(_ScrubbedEnvTestCase):
                 (deploy_dir / "kustomization.yaml").read_text(encoding="utf-8"),
             )
 
+    def test_prepare_tmp_deploy_dir_preserves_nested_name_fields_and_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_deploy = Path(td) / "deploy"
+            shutil.copytree(REPO_ROOT / "deploy" / "base", fake_deploy / "base")
+            shutil.copytree(REPO_ROOT / "deploy" / "overlays", fake_deploy / "overlays")
+            shutil.copy2(REPO_ROOT / "deploy" / "kustomization.yaml", fake_deploy / "kustomization.yaml")
+            # Add a nested label named 'name' and omit top-level namespace in overlay kustomization.
+            ns_path = fake_deploy / "base" / "namespace.yaml"
+            ns_doc = yaml.safe_load(ns_path.read_text(encoding="utf-8"))
+            ns_doc["metadata"]["labels"]["name"] = "keep-this-label"
+            ns_path.write_text(yaml.safe_dump(ns_doc, sort_keys=False), encoding="utf-8")
+
+            ov_kust = fake_deploy / "overlays" / "with-sample-queues" / "kustomization.yaml"
+            ov_doc = yaml.safe_load(ov_kust.read_text(encoding="utf-8"))
+            ov_doc.pop("namespace", None)
+            ov_kust.write_text(yaml.safe_dump(ov_doc, sort_keys=False), encoding="utf-8")
+
+            mgr = ChamberManager(
+                chamber_namespace="kueue-optimizer-f5",
+                apiserver_port=16562,
+                scrape_interval="5s",
+            )
+            self.addCleanup(mgr.close)
+            with (
+                patch("chamber.lifecycle.DEPLOY_DIR", fake_deploy),
+                patch("chamber.registry.DEPLOY_DIR", fake_deploy),
+            ):
+                base_dst = mgr.prepare_tmp_deploy_dir(include_overlays=True, prefer_cluster_pki=False)
+
+            patched_ns = yaml.safe_load((base_dst / "namespace.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(patched_ns["metadata"]["name"], "kueue-optimizer-f5")
+            self.assertEqual(patched_ns["metadata"]["labels"]["name"], "keep-this-label")
+            patched_ov = yaml.safe_load(
+                (base_dst.parent / "overlays" / "with-sample-queues" / "kustomization.yaml").read_text(encoding="utf-8")
+            )
+            self.assertEqual(patched_ov["namespace"], "kueue-optimizer-f5")
+            patched_prom = yaml.safe_load((base_dst / "config" / "prometheus.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(patched_prom["global"]["scrape_interval"], "5s")
+            self.assertEqual(patched_prom["scrape_configs"][0]["scrape_interval"], "5s")
+
     def test_patch_kwok_config_sets_parallelism_options(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "kwok.yaml"

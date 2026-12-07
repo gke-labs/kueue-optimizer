@@ -1935,7 +1935,7 @@ class ResourceProfileTests(unittest.TestCase):
         finally:
             fed.close()
 
-        with mock.patch.dict(os.environ, {"CHAMBER_RESOURCE_PROFILE": "small"}, clear=False):
+        with mock.patch.dict(os.environ, {"CHAMBER_RESOURCE_PROFILE": "  SMALL  "}, clear=False):
             self.assertEqual(testrunner.build_arg_parser().parse_args([]).resource_profile, "small")
             self.assertEqual(demo.build_arg_parser().parse_args([]).resource_profile, "small")
             self.assertEqual(multikueue_demo.build_arg_parser().parse_args([]).resource_profile, "small")
@@ -1945,6 +1945,300 @@ class ResourceProfileTests(unittest.TestCase):
             testrunner.build_arg_parser().parse_args(["--resource-profile", "SMALL"]).resource_profile,
             "small",
         )
+
+    def test_chamber_common_render_supports_resource_profile_small(self) -> None:
+        import yaml
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = chamber_common._cli_main(
+                [
+                    "render",
+                    "--namespace",
+                    "kueue-optimizer-chamber-rp-cli",
+                    "--port",
+                    "16494",
+                    "--resource-profile",
+                    "small",
+                    "--adhoc-only",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        docs = [d for d in yaml.safe_load_all(out.getvalue()) if isinstance(d, dict) and d.get("kind") == "Deployment"]
+        by_name = {d["metadata"]["name"]: d for d in docs}
+        self.assertEqual(
+            by_name["kwok-kube-apiserver"]["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"],
+            {"cpu": "150m", "memory": "256Mi"},
+        )
+
+
+class ApiserverPortForwardHardeningTests(unittest.TestCase):
+    """F1: _start_or_restart_apiserver_pf_locked verifies bind handshake, reaps exited procs, and surfaces stderr."""
+
+    def test_apiserver_pf_rejects_toctou_foreign_listener_and_surfaces_stderr(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-api-toctou", apiserver_port=16558)
+        try:
+            toctou_proc = _make_fake_pf_proc(
+                stdout=b"",
+                stderr=b"Unable to listen on port 16558: bind: address already in use\n",
+                poll_return=None,
+            )
+            probe_calls: list[int] = []
+
+            def spy_probe(timeout: float = 2.0) -> bool:
+                probe_calls.append(1)
+                # Initial pre-check returns False; later foreign listener would return True.
+                return len(probe_calls) > 1
+
+            mono_vals = iter([0.0, 0.1, 2.0])
+            with (
+                mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
+                mock.patch("chamber.k8s_client._wait_localhost_port_free", return_value=True),
+                mock.patch.object(mgr, "_probe_apiserver_ready", side_effect=spy_probe),
+                mock.patch("chamber.k8s_client.subprocess.Popen", return_value=toctou_proc) as m_popen,
+                mock.patch("chamber.k8s_client.time.monotonic", side_effect=lambda: next(mono_vals, 5.0)),
+                mock.patch("chamber.k8s_client.time.sleep"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "address already in use"):
+                    mgr._start_or_restart_apiserver_pf_locked(timeout_sec=1.0)
+            m_popen.assert_called_once()
+            self.assertEqual(len(probe_calls), 1)
+            toctou_proc.terminate.assert_called_once()
+            toctou_proc.wait.assert_called()
+            self.assertIsNone(mgr._apiserver_pf_proc)
+        finally:
+            mgr.close()
+
+    def test_apiserver_pf_reaps_early_exit_proc_before_retry(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-api-reap", apiserver_port=16559)
+        try:
+            dead_proc = _make_fake_pf_proc(stdout=b"", stderr=b"transient bind error\n", poll_return=1)
+            live_proc = _make_fake_pf_proc(
+                stdout=b"Forwarding from 127.0.0.1:16559 -> 6443\n",
+                poll_return=None,
+            )
+            with (
+                mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
+                mock.patch("chamber.k8s_client._wait_localhost_port_free", return_value=True),
+                mock.patch.object(mgr, "_probe_apiserver_ready", side_effect=[False, True]),
+                mock.patch("chamber.k8s_client.subprocess.Popen", side_effect=[dead_proc, live_proc]) as m_popen,
+                mock.patch("chamber.k8s_client.time.sleep"),
+            ):
+                mgr._start_or_restart_apiserver_pf_locked(timeout_sec=5.0)
+            self.assertEqual(m_popen.call_count, 2)
+            dead_proc.wait.assert_called_once()
+            self.assertIs(mgr._apiserver_pf_proc, live_proc)
+        finally:
+            mgr._apiserver_pf_proc = None
+            mgr.close()
+
+    def test_spawn_and_probe_reaps_proc_on_unexpected_exception_and_passes_probe_deadline(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-api-exc", apiserver_port=16560)
+        try:
+            proc = _make_fake_pf_proc(
+                stdout=b"Forwarding from 127.0.0.1:16560 -> 6443\n",
+                poll_return=None,
+            )
+            with mock.patch("chamber.k8s_client.wait_for_kubectl_port_forward", side_effect=RuntimeError("boom")):
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    mgr._spawn_and_probe_port_forward(
+                        service="kwok-kube-apiserver",
+                        requested_port=16560,
+                        target_port=6443,
+                        probe_fn=lambda _p: True,
+                        popen_fn=lambda *_a, **_kw: proc,
+                    )
+            proc.terminate.assert_called_once()
+            proc.wait.assert_called()
+
+            seen_kwargs: list[dict[str, object]] = []
+
+            def fake_spawn(**kwargs: object) -> tuple[object, int, str]:
+                seen_kwargs.append(kwargs)
+                return None, None, "err"
+
+            mono_vals = iter([10.0, 10.1, 10.1, 11.5])
+            with (
+                mock.patch.object(mgr, "_pkill_chamber_port_forward", return_value=False),
+                mock.patch("chamber.k8s_client._wait_localhost_port_free", return_value=True),
+                mock.patch.object(mgr, "_probe_apiserver_ready", return_value=False),
+                mock.patch.object(mgr, "_spawn_and_probe_port_forward", side_effect=fake_spawn),
+                mock.patch("chamber.k8s_client.time.monotonic", side_effect=lambda: next(mono_vals, 20.0)),
+                mock.patch("chamber.k8s_client.time.sleep"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    mgr._start_or_restart_apiserver_pf_locked(timeout_sec=1.2)
+            self.assertEqual(len(seen_kwargs), 1)
+            self.assertAlmostEqual(float(seen_kwargs[0]["probe_deadline"]), 11.2, places=6)  # type: ignore[arg-type]
+            self.assertAlmostEqual(float(seen_kwargs[0]["bind_timeout_sec"]), 1.1, places=6)  # type: ignore[arg-type]
+        finally:
+            mgr.close()
+
+    def test_patch_kustomization_namespace_preserves_block_scalars(self) -> None:
+        import shutil
+        import yaml
+        from chamber.constants import DEPLOY_DIR
+        from chamber.manifests import patch_kustomization_namespace
+        from chamber.lifecycle import _CompositeCancelEvent
+
+        self.assertFalse(_CompositeCancelEvent().wait(0.0))
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-kust-") as td:
+            kust = Path(td) / "kustomization.yaml"
+            shutil.copy2(DEPLOY_DIR / "base" / "kustomization.yaml", kust)
+            patch_kustomization_namespace(kust, "kueue-optimizer-block-test")
+            rendered = kust.read_text(encoding="utf-8")
+            self.assertIn("patch: |-", rendered)
+            self.assertNotIn("\\nkind: Deployment\\n", rendered)
+            parsed = yaml.safe_load(rendered)
+            self.assertEqual(parsed["namespace"], "kueue-optimizer-block-test")
+            self.assertGreaterEqual(len(parsed["patches"]), 2)
+
+
+class DeployChamberFastCancelTests(unittest.TestCase):
+    """F2: deploy_chamber cancels sibling rollout waits immediately when any deployment fails."""
+
+    def test_deploy_chamber_cancels_siblings_on_early_failure_with_and_without_cancel_event(self) -> None:
+        import threading
+
+        for use_external_cancel in (False, True):
+            with self.subTest(use_external_cancel=use_external_cancel):
+                with tempfile.TemporaryDirectory(prefix="kueue-opt-f2-") as tmp_str:
+                    mgr = ChamberManager(
+                        chamber_namespace="kueue-optimizer-f2",
+                        apiserver_port=16560,
+                        kubeconfig_out=Path(tmp_str) / "kc",
+                    )
+                    release_siblings = threading.Event()
+                    sibling_polls = 0
+                    poll_lock = threading.Lock()
+                    seen_blocking_rollout = False
+
+                    def fake_host_kubectl(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                        nonlocal sibling_polls, seen_blocking_rollout
+                        if args[:2] == ["get", "namespace"]:
+                            return subprocess.CompletedProcess(args, 1, stdout="", stderr="NotFound")
+                        if args[:3] == ["get", "svc", "-A"]:
+                            return subprocess.CompletedProcess(args, 0, stdout='{"items":[]}', stderr="")
+                        if args[0] == "apply":
+                            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                        if args[2:4] == ["rollout", "status"] and "--timeout=300s" in args:
+                            seen_blocking_rollout = True
+                            if args[-1] == "deployment/kwok-etcd":
+                                raise RuntimeError("etcd failed fast")
+                            release_siblings.wait(timeout=0.5)
+                            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                        if args[2:4] == ["get", "deployment"]:
+                            dep_name = args[4]
+                            if dep_name == "kwok-etcd":
+                                raise RuntimeError("etcd failed fast")
+                            with poll_lock:
+                                sibling_polls += 1
+                            not_ready = json.dumps(
+                                {"metadata": {"generation": 1}, "spec": {"replicas": 1}, "status": {"readyReplicas": 0}}
+                            )
+                            return subprocess.CompletedProcess(args, 0, stdout=not_ready, stderr="")
+                        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+                    ext_cancel = threading.Event() if use_external_cancel else None
+                    safety_timer = threading.Timer(0.5, ext_cancel.set) if ext_cancel is not None else None
+                    if safety_timer is not None:
+                        safety_timer.start()
+                    try:
+                        with (
+                            mock.patch.object(mgr, "ensure_pki", return_value=Path(tmp_str)),
+                            mock.patch.object(mgr, "prepare_tmp_deploy_dir", return_value=Path(tmp_str)),
+                            mock.patch.object(mgr, "host_kubectl", side_effect=fake_host_kubectl),
+                            redirect_stdout(io.StringIO()),
+                        ):
+                            t0 = time.monotonic()
+                            with self.assertRaisesRegex(RuntimeError, "etcd failed fast"):
+                                mgr.deploy_chamber(cancel_event=ext_cancel)
+                            elapsed = time.monotonic() - t0
+                        self.assertFalse(seen_blocking_rollout, "deploy_chamber used non-cancellable rollout status")
+                        self.assertLess(elapsed, 0.4, f"sibling waits did not cancel promptly ({elapsed:.2f}s)")
+                        if ext_cancel is not None:
+                            self.assertFalse(ext_cancel.is_set())
+                    finally:
+                        if safety_timer is not None:
+                            safety_timer.cancel()
+                        release_siblings.set()
+                        mgr.close()
+
+
+class HttpsConnectionCleanupTests(unittest.TestCase):
+    """F3: ChamberManager.close() closes cached keep-alive HTTPSConnection sockets across threads."""
+
+    def test_close_closes_cached_https_connections_across_threads(self) -> None:
+        import http.client
+        import threading
+
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-conn-close", apiserver_port=16561)
+        orig_https_cls = http.client.HTTPSConnection
+        created_conns: list[mock.Mock] = []
+
+        def _fake_https_conn(*_args: object, **_kwargs: object) -> mock.Mock:
+            c = mock.Mock(spec=orig_https_cls)
+            c.sock = None
+            created_conns.append(c)
+            return c
+
+        try:
+            with (
+                mock.patch.object(mgr, "_get_ssl_ctx", return_value=mock.Mock()),
+                mock.patch("chamber.k8s_client.http.client.HTTPSConnection", side_effect=_fake_https_conn),
+            ):
+                c_main = mgr._get_https_conn()
+                worker_conns: list[object] = []
+
+                def _worker() -> None:
+                    worker_conns.append(mgr._get_https_conn())
+
+                t = threading.Thread(target=_worker)
+                t.start()
+                t.join(timeout=2.0)
+
+            self.assertEqual(len(created_conns), 2)
+            self.assertIs(c_main, created_conns[0])
+            self.assertEqual(len(worker_conns), 1)
+            mgr.close()
+            for conn in created_conns:
+                conn.close.assert_called_once()
+        finally:
+            mgr.close()
+
+
+class ChamberPackageReexportTests(unittest.TestCase):
+    """F9: chamber/__init__.py and chamber_common.__all__ re-export all public chamber submodule symbols."""
+
+    def test_chamber_init_and_chamber_common_reexport_all_public_symbols(self) -> None:
+        import ast
+        import chamber
+
+        pkg_dir = SCRIPT_DIR / "chamber"
+        expected_symbols: set[str] = set()
+        for py in sorted(pkg_dir.glob("*.py")):
+            if py.name in ("__init__.py", "upstream_manifests.py"):
+                continue
+            tree = ast.parse(py.read_text(encoding="utf-8"))
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if not node.name.startswith("_"):
+                        expected_symbols.add(node.name)
+                elif isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name) and not t.id.startswith("_"):
+                            expected_symbols.add(t.id)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    if not node.target.id.startswith("_"):
+                        expected_symbols.add(node.target.id)
+
+        init_all = set(chamber.__all__)
+        self.assertEqual(sorted(expected_symbols - init_all), [], "chamber.__init__ is missing public exports")
+        self.assertEqual(sorted(init_all - expected_symbols), [], "chamber.__all__ has unexpected/stale exports")
+        for sym in expected_symbols:
+            self.assertTrue(hasattr(chamber, sym), f"chamber missing attribute {sym}")
+            self.assertTrue(hasattr(chamber_common, sym), f"chamber_common missing attribute {sym}")
+        self.assertEqual(set(chamber_common.__all__), init_all)
 
 
 if __name__ == "__main__":
