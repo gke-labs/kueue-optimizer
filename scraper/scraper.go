@@ -3193,43 +3193,7 @@ func buildScrapedPodPayloadPrecomputed(
 	linkage PodWorkloadLinkage,
 	hasher SensitiveDataHasher,
 ) ScrapedPodPayload {
-	if pod == nil {
-		return ScrapedPodPayload{}
-	}
-	hasher = effectiveHasher(hasher)
-	var delTime *metav1.Time
-	if deletionTime != nil && !deletionTime.IsZero() {
-		t := metav1.NewTime(deletionTime.UTC())
-		delTime = &t
-	}
-	var wlName, ownerName string
-	if linkage.RawWorkloadName != "" {
-		wlName = hasher.HashName(linkage.RawWorkloadName)
-	}
-	if linkage.RawOwnerName != "" {
-		ownerName = hasher.HashNameForKind(linkage.OwnerKind, linkage.RawOwnerName)
-	}
-	podSetName := linkage.PodSetName
-	if !(linkage.OwnerKind == "PodGroup" && isLowerHex8(podSetName)) {
-		podSetName = hasher.HashPodSetName(podSetName)
-	}
-	return ScrapedPodPayload{
-		APIVersion:       "v1",
-		Kind:             "Pod",
-		Name:             hasher.HashName(pod.Name),
-		Namespace:        hashKindName(hasher, "Namespace", pod.Namespace),
-		Placement:        pod.Spec.NodeName,
-		ResourceRequest:  pm.reqs,
-		SchedulingTime:   pm.schedTime,
-		FirstNoticeTime:  metav1.NewTime(firstNoticeTime.UTC()),
-		DeletionTime:     delTime,
-		WorkloadName:     wlName,
-		OwnerKind:        linkage.OwnerKind,
-		OwnerName:        ownerName,
-		PodSetName:       podSetName,
-		IsTAS:            linkage.IsTAS,
-		MultiKueueOrigin: linkage.MultiKueueOrigin,
-	}
+	return buildScrapedPodPayloadWithMetrics(pod, pm.reqs, pm.schedTime, firstNoticeTime, deletionTime, linkage, hasher)
 }
 
 func (s *Scraper) scrapeScheduledAndRunningPodsWithList(ctx context.Context, now time.Time, prelistedPods []corev1.Pod) {
@@ -4436,6 +4400,54 @@ func (s *Scraper) applyWorkflowLinkMeta(dst *WorkflowPayload, lm workflowLinkMet
 	dst.MultiKueueOriginUID = s.hasher.HashName(lm.multiKueueOriginUID)
 }
 
+func (st *trackedWorkflowState) deployEventMeta() *deploymentEventMeta {
+	if st == nil || !st.hasReplicas {
+		return nil
+	}
+	return &deploymentEventMeta{
+		replicas:      st.replicas,
+		readyReplicas: st.readyReplicas,
+		paused:        st.paused,
+		templateHash:  st.templateHash,
+		strategySig:   st.strategySig,
+	}
+}
+
+func (s *Scraper) buildWorkflowPayload(
+	kind string,
+	displayName string,
+	namespace string,
+	creationTime metav1.Time,
+	localQueueName string,
+	object any,
+	linkMeta workflowLinkMeta,
+	deployMeta *deploymentEventMeta,
+	updateTypes []string,
+) WorkflowPayload {
+	wfPayload := WorkflowPayload{
+		ObjectKind:     kind,
+		Name:           displayName,
+		Namespace:      hashKindName(s.hasher, "Namespace", namespace),
+		CreationTime:   creationTime,
+		LocalQueueName: hashKindName(s.hasher, "LocalQueue", localQueueName),
+		Object:         object,
+	}
+	s.applyWorkflowLinkMeta(&wfPayload, linkMeta)
+	if deployMeta != nil {
+		r := deployMeta.replicas
+		rr := deployMeta.readyReplicas
+		ps := deployMeta.paused
+		wfPayload.Replicas = &r
+		wfPayload.ReadyReplicas = &rr
+		wfPayload.Paused = &ps
+		wfPayload.TemplateHash = deployMeta.templateHash
+		if len(updateTypes) > 0 {
+			wfPayload.UpdateTypes = updateTypes
+		}
+	}
+	return wfPayload
+}
+
 func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *WorkflowEvent {
 	key := p.kind + "/" + p.namespace + "/" + p.rawName
 	var ev *WorkflowEvent
@@ -4458,30 +4470,15 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 				lastPayload:    p.payload,
 				linkMeta:       clonedLink,
 			}
-			wfPayload := WorkflowPayload{
-				ObjectKind:     p.kind,
-				Name:           p.displayName,
-				Namespace:      hashKindName(s.hasher, "Namespace", p.namespace),
-				CreationTime:   p.creationTime,
-				LocalQueueName: hashKindName(s.hasher, "LocalQueue", p.localQueueName),
-				Object:         p.payload,
-			}
-			s.applyWorkflowLinkMeta(&wfPayload, clonedLink)
 			if p.deployMeta != nil {
-				r := p.deployMeta.replicas
-				rr := p.deployMeta.readyReplicas
-				ps := p.deployMeta.paused
-				newSt.replicas = r
+				newSt.replicas = p.deployMeta.replicas
 				newSt.hasReplicas = true
-				newSt.readyReplicas = rr
-				newSt.paused = ps
+				newSt.readyReplicas = p.deployMeta.readyReplicas
+				newSt.paused = p.deployMeta.paused
 				newSt.templateHash = p.deployMeta.templateHash
 				newSt.strategySig = p.deployMeta.strategySig
-				wfPayload.Replicas = &r
-				wfPayload.ReadyReplicas = &rr
-				wfPayload.Paused = &ps
-				wfPayload.TemplateHash = p.deployMeta.templateHash
 			}
+			wfPayload := s.buildWorkflowPayload(p.kind, p.displayName, p.namespace, p.creationTime, p.localQueueName, p.payload, clonedLink, p.deployMeta, nil)
 			s.workflowStates[key] = newSt
 			if p.kind == "Pod" && p.podGroupName != "" {
 				s.addPodGroupMemberLocked(p.namespace, p.podGroupName, p.rawName)
@@ -4542,25 +4539,7 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 				st.localQueueName = lq
 				st.workloadState = p.workloadState
 				st.linkMeta = cloneWorkflowLinkMeta(mergedLink)
-				wfPayload := WorkflowPayload{
-					ObjectKind:     p.kind,
-					Name:           p.displayName,
-					Namespace:      hashKindName(s.hasher, "Namespace", p.namespace),
-					CreationTime:   p.creationTime,
-					LocalQueueName: hashKindName(s.hasher, "LocalQueue", lq),
-					Object:         p.payload,
-				}
-				s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
-				if p.deployMeta != nil {
-					r := p.deployMeta.replicas
-					rr := p.deployMeta.readyReplicas
-					ps := p.deployMeta.paused
-					wfPayload.Replicas = &r
-					wfPayload.ReadyReplicas = &rr
-					wfPayload.Paused = &ps
-					wfPayload.TemplateHash = p.deployMeta.templateHash
-					wfPayload.UpdateTypes = updateTypes
-				}
+				wfPayload := s.buildWorkflowPayload(p.kind, p.displayName, p.namespace, p.creationTime, lq, p.payload, mergedLink, p.deployMeta, updateTypes)
 				ev = &WorkflowEvent{
 					Timestamp:     p.now,
 					EventType:     EventUpdate,
@@ -4597,32 +4576,11 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 		if wlState == "" {
 			wlState = WorkloadStateNotAdmitted
 		}
-		wfPayload := WorkflowPayload{
-			ObjectKind:     p.kind,
-			Name:           p.displayName,
-			Namespace:      hashKindName(s.hasher, "Namespace", p.namespace),
-			CreationTime:   p.creationTime,
-			LocalQueueName: hashKindName(s.hasher, "LocalQueue", lq),
-			Object:         p.payload,
+		delDeployMeta := p.deployMeta
+		if delDeployMeta == nil {
+			delDeployMeta = st.deployEventMeta()
 		}
-		s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
-		if p.deployMeta != nil {
-			r := p.deployMeta.replicas
-			rr := p.deployMeta.readyReplicas
-			ps := p.deployMeta.paused
-			wfPayload.Replicas = &r
-			wfPayload.ReadyReplicas = &rr
-			wfPayload.Paused = &ps
-			wfPayload.TemplateHash = p.deployMeta.templateHash
-		} else if existed && st.hasReplicas {
-			r := st.replicas
-			rr := st.readyReplicas
-			ps := st.paused
-			wfPayload.Replicas = &r
-			wfPayload.ReadyReplicas = &rr
-			wfPayload.Paused = &ps
-			wfPayload.TemplateHash = st.templateHash
-		}
+		wfPayload := s.buildWorkflowPayload(p.kind, p.displayName, p.namespace, p.creationTime, lq, p.payload, mergedLink, delDeployMeta, nil)
 		ev = &WorkflowEvent{
 			Timestamp:     p.now,
 			EventType:     EventDeleted,
@@ -4703,13 +4661,10 @@ func isTerminalRayJob(rj *rayv1.RayJob) bool {
 		rj.Status.JobDeploymentStatus == rayv1.JobDeploymentStatusFailed
 }
 
+var managedExcludedSystemNamespaces = schemaContract.SystemNamespacesWithoutDefault()
+
 func isSystemNamespaceName(ns string) bool {
-	switch ns {
-	case "kube-system", "kube-public", "kube-node-lease", "kueue-system", "jobset-system", "infra-pods":
-		return true
-	default:
-		return false
-	}
+	return managedExcludedSystemNamespaces[ns]
 }
 
 func (s *Scraper) isNamespaceManagedWithoutQueueLocked(ns string) bool {
@@ -6096,15 +6051,7 @@ func (s *Scraper) emitSyntheticWorkflowUpdatesLocked(ownerKey, rawOwnerKind, raw
 		}
 		wfSt.workloadState = newWlState
 		wfSt.linkMeta = cloneWorkflowLinkMeta(mergedLink)
-		wfPayload := WorkflowPayload{
-			ObjectKind:     wfSt.kind,
-			Name:           wfSt.name,
-			Namespace:      hashKindName(s.hasher, "Namespace", wfSt.namespace),
-			CreationTime:   wfSt.creationTime,
-			LocalQueueName: hashKindName(s.hasher, "LocalQueue", wfSt.localQueueName),
-			Object:         wfSt.lastPayload,
-		}
-		s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
+		wfPayload := s.buildWorkflowPayload(wfSt.kind, wfSt.name, wfSt.namespace, wfSt.creationTime, wfSt.localQueueName, wfSt.lastPayload, mergedLink, nil, nil)
 		updates = append(updates, WorkflowEvent{
 			Timestamp:     now,
 			EventType:     EventUpdate,
@@ -7319,24 +7266,7 @@ func (s *Scraper) reconcileWorkflowDeletionsOnRelist(kind string, presentRawKeys
 		if wlState == "" {
 			wlState = WorkloadStateNotAdmitted
 		}
-		wfPayload := WorkflowPayload{
-			ObjectKind:     st.kind,
-			Name:           st.name,
-			Namespace:      hashKindName(s.hasher, "Namespace", st.namespace),
-			CreationTime:   st.creationTime,
-			LocalQueueName: hashKindName(s.hasher, "LocalQueue", st.localQueueName),
-			Object:         st.lastPayload,
-		}
-		s.applyWorkflowLinkMeta(&wfPayload, st.linkMeta)
-		if st.hasReplicas {
-			r := st.replicas
-			rr := st.readyReplicas
-			p := st.paused
-			wfPayload.Replicas = &r
-			wfPayload.ReadyReplicas = &rr
-			wfPayload.Paused = &p
-			wfPayload.TemplateHash = st.templateHash
-		}
+		wfPayload := s.buildWorkflowPayload(st.kind, st.name, st.namespace, st.creationTime, st.localQueueName, st.lastPayload, st.linkMeta, st.deployEventMeta(), nil)
 		deletedEvents = append(deletedEvents, WorkflowEvent{
 			Timestamp:     now,
 			EventType:     EventDeleted,

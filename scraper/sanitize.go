@@ -1446,25 +1446,7 @@ func stripKueueAdmissionInjectedTemplateFields(tpl *corev1.PodTemplateSpec, stri
 }
 
 func sanitizeTemplateObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
-	hasher = effectiveHasher(hasher)
-	meta.ManagedFields = nil
-	meta.Finalizers = nil
-	if hasher.IsEnabled() {
-		meta.UID = ""
-	}
-	if meta.Name != "" {
-		meta.Name = hasher.HashName(meta.Name)
-	}
-	if meta.Namespace != "" {
-		registerProtectedName(hasher, "Namespace", meta.Namespace)
-		meta.Namespace = hashKindName(hasher, "Namespace", meta.Namespace)
-	}
-	if meta.GenerateName != "" {
-		meta.GenerateName = hasher.HashName(meta.GenerateName)
-	}
-	meta.Annotations = FilterAnnotations(meta.Annotations, hasher)
-	meta.Labels = SanitizeLabels(meta.Labels, hasher)
-	meta.OwnerReferences = SanitizeOwnerReferences(meta.OwnerReferences, hasher)
+	SanitizeWorkflowObjectMeta(meta, hasher)
 }
 
 // SanitizeWorkflowObjectMeta sanitizes top-level ObjectMeta on workflow objects.
@@ -2065,10 +2047,10 @@ func BuildScrapedPodPayload(pod *corev1.Pod, firstNoticeTime time.Time, deletion
 	return BuildScrapedPodPayloadWithLinkage(pod, firstNoticeTime, deletionTime, PodWorkloadLinkage{}, hasher)
 }
 
-// BuildScrapedPodPayloadWithLinkage constructs ScrapedPodPayload including optional sanitized
-// Kueue Workload and top-level workflow owner linkage for t0 pod-to-quota synchronization.
-func BuildScrapedPodPayloadWithLinkage(
+func buildScrapedPodPayloadWithMetrics(
 	pod *corev1.Pod,
+	reqs corev1.ResourceList,
+	schedTime *metav1.Time,
 	firstNoticeTime time.Time,
 	deletionTime *time.Time,
 	linkage PodWorkloadLinkage,
@@ -2100,8 +2082,8 @@ func BuildScrapedPodPayloadWithLinkage(
 		Name:             hasher.HashName(pod.Name),
 		Namespace:        hashKindName(hasher, "Namespace", pod.Namespace),
 		Placement:        pod.Spec.NodeName,
-		ResourceRequest:  ComputePodResourceRequest(pod),
-		SchedulingTime:   ExtractPodSchedulingTime(pod),
+		ResourceRequest:  reqs,
+		SchedulingTime:   schedTime,
 		FirstNoticeTime:  metav1.NewTime(firstNoticeTime.UTC()),
 		DeletionTime:     delTime,
 		WorkloadName:     wlName,
@@ -2111,6 +2093,29 @@ func BuildScrapedPodPayloadWithLinkage(
 		IsTAS:            linkage.IsTAS,
 		MultiKueueOrigin: linkage.MultiKueueOrigin,
 	}
+}
+
+// BuildScrapedPodPayloadWithLinkage constructs ScrapedPodPayload including optional sanitized
+// Kueue Workload and top-level workflow owner linkage for t0 pod-to-quota synchronization.
+func BuildScrapedPodPayloadWithLinkage(
+	pod *corev1.Pod,
+	firstNoticeTime time.Time,
+	deletionTime *time.Time,
+	linkage PodWorkloadLinkage,
+	hasher SensitiveDataHasher,
+) ScrapedPodPayload {
+	if pod == nil {
+		return ScrapedPodPayload{}
+	}
+	return buildScrapedPodPayloadWithMetrics(
+		pod,
+		ComputePodResourceRequest(pod),
+		ExtractPodSchedulingTime(pod),
+		firstNoticeTime,
+		deletionTime,
+		linkage,
+		hasher,
+	)
 }
 
 func sanitizeNamespaceObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
