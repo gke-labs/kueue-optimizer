@@ -37,10 +37,9 @@ from chamber import (
     DEFAULT_APISERVER_PORT,
     DEFAULT_CHAMBER_NAMESPACE,
     DEFAULT_REGISTRY_MEMORY_LIMIT,
-    DEFAULT_RESOURCE_PROFILE,
     DEFAULT_SCRAPE_INTERVAL,
-    VALID_RESOURCE_PROFILES,
     ChamberManager,
+    add_resource_profile_arg,
     env_bool,
     env_int,
     env_str,
@@ -69,12 +68,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
             "--registry-memory-limit",
             default=env_str("REGISTRY_MEMORY_LIMIT", DEFAULT_REGISTRY_MEMORY_LIMIT),
         )
-        p.add_argument(
-            "--resource-profile",
-            type=str.lower,
-            choices=VALID_RESOURCE_PROFILES,
-            default=env_str("CHAMBER_RESOURCE_PROFILE", DEFAULT_RESOURCE_PROFILE),
-        )
+        add_resource_profile_arg(p)
         p.add_argument("--scrape-interval", default=env_str("PROMETHEUS_SCRAPE_INTERVAL", DEFAULT_SCRAPE_INTERVAL))
         p.add_argument("--with-sample-queues", action="store_true", default=False)
         p.add_argument("--adhoc-only", action="store_true", default=False)
@@ -159,6 +153,6 @@ if __name__ == "__main__":
         sys.exit(_cli_main())
     except BrokenPipeError:
         sys.exit(0)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         sys.exit(1)

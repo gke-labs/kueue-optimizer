@@ -17,6 +17,7 @@
 from chamber.cli import (
     add_common_chamber_args,
     add_queueing_and_fair_sharing_args,
+    add_resource_profile_arg,
     managed_chamber,
     resolve_fair_sharing_arg,
 )
@@ -371,6 +372,7 @@ __all__ = [
     "YAML_TIMESTAMP_RE",
     "add_common_chamber_args",
     "add_queueing_and_fair_sharing_args",
+    "add_resource_profile_arg",
     "build_cluster_queue_manifest",
     "build_cohort_manifest",
     "build_kwok_node_manifest",

@@ -299,6 +299,46 @@ class PerChamberRegistryUnitTests(unittest.TestCase):
             self.assertEqual(res["requests"]["memory"], "256Mi")
             self.assertEqual(pod_spec["volumes"][0]["emptyDir"]["sizeLimit"], "256Mi")
 
+    def test_stage_registry_only_applies_small_resource_profile_and_clamps_memory_limit(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        import yaml
+
+        mgr = ChamberManager(
+            chamber_namespace="kueue-optimizer-stage-small",
+            apiserver_port=16558,
+            registry_memory_limit="32Mi",
+            resource_profile="small",
+        )
+        applied_docs: list[dict[str, object]] = []
+        try:
+            def fake_host_kubectl(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                if args[:2] == ["get", "namespace"]:
+                    return subprocess.CompletedProcess(args, 1, stdout="", stderr="NotFound")
+                if args[:3] == ["get", "svc", "-A"]:
+                    return subprocess.CompletedProcess(args, 0, stdout='{"items":[]}', stderr="")
+                if args[0] == "apply" and "-k" in args:
+                    k_dir = Path(args[args.index("-k") + 1])
+                    reg_docs = [
+                        d for d in yaml.safe_load_all((k_dir / "registry.yaml").read_text(encoding="utf-8")) if d
+                    ]
+                    applied_docs.extend(reg_docs)
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(mgr, "host_kubectl", side_effect=fake_host_kubectl),
+                mock.patch.object(mgr, "ensure_registry_connection", return_value=f"localhost:{mgr.registry_port}"),
+                redirect_stdout(io.StringIO()),
+            ):
+                endpoint = mgr.stage_registry_only()
+            self.assertEqual(endpoint, f"localhost:{mgr.registry_port}")
+            dep = next(d for d in applied_docs if d.get("kind") == "Deployment")
+            res = dep["spec"]["template"]["spec"]["containers"][0]["resources"]  # type: ignore[index]
+            self.assertEqual(res["requests"], {"cpu": "25m", "memory": "32Mi"})
+            self.assertEqual(res["limits"]["memory"], "32Mi")
+        finally:
+            mgr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

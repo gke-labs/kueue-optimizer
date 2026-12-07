@@ -856,10 +856,16 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             if eff_fg_log
             else ""
         )
+        rp_note = (
+            f", ResourceProfile: {self.resource_profile}"
+            if self.resource_profile != DEFAULT_RESOURCE_PROFILE
+            else ""
+        )
         print(
             f"==> Preparing & deploying chamber into host cluster namespace '{self.chamber_namespace}' "
             f"(PKI: {pki_note}, Registry: localhost:{self.registry_port} [RAM {self.registry_memory_limit}], "
-            f"Kueue: {kueue_img_note}, FairSharing: {fs_note}{afs_note}{wfpr_note}{mk_note}{fg_note}, Prometheus scrape: {self.scrape_interval})...",
+            f"Kueue: {kueue_img_note}, FairSharing: {fs_note}{afs_note}{wfpr_note}{mk_note}{fg_note}{rp_note}, "
+            f"Prometheus scrape: {self.scrape_interval})...",
             flush=True,
         )
         _check_cancelled()

@@ -1935,7 +1935,7 @@ class ResourceProfileTests(unittest.TestCase):
         finally:
             fed.close()
 
-        with mock.patch.dict(os.environ, {"CHAMBER_RESOURCE_PROFILE": "small"}, clear=False):
+        with mock.patch.dict(os.environ, {"CHAMBER_RESOURCE_PROFILE": "  SMALL  "}, clear=False):
             self.assertEqual(testrunner.build_arg_parser().parse_args([]).resource_profile, "small")
             self.assertEqual(demo.build_arg_parser().parse_args([]).resource_profile, "small")
             self.assertEqual(multikueue_demo.build_arg_parser().parse_args([]).resource_profile, "small")
@@ -1944,6 +1944,31 @@ class ResourceProfileTests(unittest.TestCase):
         self.assertEqual(
             testrunner.build_arg_parser().parse_args(["--resource-profile", "SMALL"]).resource_profile,
             "small",
+        )
+
+    def test_chamber_common_render_supports_resource_profile_small(self) -> None:
+        import yaml
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = chamber_common._cli_main(
+                [
+                    "render",
+                    "--namespace",
+                    "kueue-optimizer-chamber-rp-cli",
+                    "--port",
+                    "16494",
+                    "--resource-profile",
+                    "small",
+                    "--adhoc-only",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        docs = [d for d in yaml.safe_load_all(out.getvalue()) if isinstance(d, dict) and d.get("kind") == "Deployment"]
+        by_name = {d["metadata"]["name"]: d for d in docs}
+        self.assertEqual(
+            by_name["kwok-kube-apiserver"]["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"],
+            {"cpu": "150m", "memory": "256Mi"},
         )
 
 
