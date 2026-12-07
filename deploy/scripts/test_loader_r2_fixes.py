@@ -1995,6 +1995,57 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
             self.assertIn("pc-ray-custom", prereq_pcs)
             self.assertIn("rc-ray-custom", prereq_rcs)
 
+    def test_outline_summarize_queue_load_uses_translated_manifest_kind(self) -> None:
+        """F1: outline.py must summarize translated LWS/RayJob/RayCluster JobSet manifests without zeroing resources."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="32", mem="128Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            rayjob = {
+                "apiVersion": "ray.io/v1",
+                "kind": "RayJob",
+                "metadata": {"name": "rj-outline", "namespace": "ns1", "labels": {"kueue.x-k8s.io/queue-name": "lq1"}},
+                "spec": {
+                    "rayClusterSpec": {
+                        "headGroupSpec": {
+                            "template": {
+                                "spec": {
+                                    "containers": [
+                                        {"name": "head", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "4Gi"}}}
+                                    ]
+                                }
+                            }
+                        },
+                        "workerGroupSpecs": [
+                            {
+                                "groupName": "wg",
+                                "replicas": 2,
+                                "template": {
+                                    "spec": {
+                                        "containers": [
+                                            {"name": "w", "image": "pause", "resources": {"requests": {"cpu": "4", "memory": "8Gi"}}}
+                                        ]
+                                    }
+                                },
+                            }
+                        ],
+                    }
+                },
+            }
+            _write_jsonl(sc_dir / "workflows.json", [_wf_ev(rayjob, offset=5.0, wl_state="NotAdmitted", lq="lq1")])
+            _write_jsonl(sc_dir / "execution-time.json", [])
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+
+        lq_docs = [d for d in bundle.prereq_and_queue_docs if d.get("kind") == "LocalQueue"]
+        summary = outline_mod._summarize_queue_load(lq_docs, bundle.scheduled_workflows)
+        self.assertEqual(summary.total_wf_pods, 3)
+        self.assertAlmostEqual(summary.total_wf_cpu, 10.0)
+        self.assertAlmostEqual(summary.total_wf_mem_gi, 20.0)
+        self.assertAlmostEqual(float(summary.wf_stats_by_cq["cq1"]["cpu"]), 10.0)
+        self.assertAlmostEqual(float(summary.wf_stats_by_cq["cq1"]["mem_gi"]), 20.0)
+
 
 if __name__ == "__main__":
     unittest.main()

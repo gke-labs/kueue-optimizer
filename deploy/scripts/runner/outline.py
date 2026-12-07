@@ -207,7 +207,8 @@ def _summarize_queue_load(
     for sw in scheduled_workflows:
         wf_counts_by_kind[sw.object_kind] = wf_counts_by_kind.get(sw.object_kind, 0) + 1
         wf_counts_by_reason[sw.trigger_reason] = wf_counts_by_reason.get(sw.trigger_reason, 0) + 1
-        _, wf_tot_reqs, _ = extract_workflow_pods_and_requests(sw.manifest, sw.object_kind)
+        manifest_kind = str(sw.manifest.get("kind") or sw.object_kind)
+        _, wf_tot_reqs, _ = extract_workflow_pods_and_requests(sw.manifest, manifest_kind)
         w_cpu = wf_tot_reqs.get("cpu", 0.0)
         w_mem = wf_tot_reqs.get("memory", 0.0)
         total_wf_pods += sw.pod_count
