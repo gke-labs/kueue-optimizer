@@ -286,12 +286,15 @@ def stop_cluster_scrapers(
         return
 
     needs_kill: list[ClusterScraper] = []
+    pending_system_exit: SystemExit | None = None
     try:
         if settle_sec > 0:
             try:
                 time.sleep(settle_sec)
             except KeyboardInterrupt:
                 pass
+            except SystemExit as exc:
+                pending_system_exit = exc
         for scraper in targets:
             try:
                 if scraper.proc.poll() is None:
@@ -312,6 +315,8 @@ def stop_cluster_scrapers(
                 needs_kill.append(scraper)
             except (subprocess.TimeoutExpired, OSError):
                 needs_kill.append(scraper)
+        if pending_system_exit is not None:
+            raise pending_system_exit
     except BaseException:
         # Ensure any scrapers that were not yet awaited are escalated before unwinding.
         for scraper in targets:

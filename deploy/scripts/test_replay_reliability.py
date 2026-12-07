@@ -1657,6 +1657,41 @@ class ReplayResultSignalAndCleanupTests(unittest.TestCase):
                     m_metrics.assert_not_called()
                     self.assertIn("Stop Reason", out_buf.getvalue())
 
+    def test_stop_cluster_scrapers_sends_sigterm_when_system_exit_hits_settle_sleep(self) -> None:
+        from runner.scraper_proc import ClusterScraper, stop_cluster_scrapers
+
+        events: list[str] = []
+        state = {"exited": False}
+
+        class _FakeProc:
+            returncode = None
+
+            def poll(self):
+                return 0 if state["exited"] else None
+
+            def send_signal(self, sig):
+                events.append(f"signal:{sig}")
+                if sig == signal.SIGTERM:
+                    state["exited"] = True
+                    self.returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                events.append("kill")
+                state["exited"] = True
+                self.returncode = -9
+
+        with tempfile.TemporaryDirectory() as td:
+            log_fh = (Path(td) / "scraper.log").open("w", encoding="utf-8")
+            scraper = ClusterScraper(output_dir=Path(td), proc=_FakeProc(), log_fh=log_fh, ready_file=None)  # type: ignore[arg-type]
+            with mock.patch("runner.scraper_proc.time.sleep", side_effect=SystemExit(143)):
+                with self.assertRaises(SystemExit) as cm:
+                    stop_cluster_scrapers([scraper], settle_sec=1.5, grace_sec=5.0)
+        self.assertEqual(cm.exception.code, 143)
+        self.assertEqual(events, [f"signal:{signal.SIGTERM}"])
+
 
 class C29C22C23RegressionTests(unittest.TestCase):
     """Regression tests for C29 (hold/signal/batching), C22 (controller_config), and C23 (scrape_interval)."""
