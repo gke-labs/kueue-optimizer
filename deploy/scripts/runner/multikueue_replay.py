@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace as dc_replace
 import heapq
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -649,7 +650,9 @@ class _MultiKueueReplaySession:
         self.federation = federation
         self.mk_bundle = mk_bundle
         self.max_run_seconds = max_run_seconds
-        self.status_interval_sec = status_interval_sec
+        if not math.isfinite(float(status_interval_sec)) or float(status_interval_sec) <= 0.0:
+            raise ValueError(f"status_interval_sec must be finite and > 0 (got {status_interval_sec!r})")
+        self.status_interval_sec = float(status_interval_sec)
         self.wait_for_completion = wait_for_completion
         self.cached_snapshots = cached_snapshots
         self.offline_workers = offline_workers
@@ -1789,6 +1792,23 @@ def _chamber_address_args(
     }
 
 
+def _parse_duration_flag(
+    raw: Any,
+    flag_name: str,
+    *,
+    default: float,
+    allow_zero: bool = False,
+) -> float:
+    """Parse a duration CLI flag without coercing `0s` to `default`; validate positive bounds."""
+    parsed = parse_duration_seconds(raw)
+    if parsed is None:
+        return default
+    if parsed < 0.0 or (not allow_zero and parsed <= 0.0):
+        op = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"{flag_name} must be {op} (got {raw!r})")
+    return parsed
+
+
 def _plan_run(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
@@ -1797,15 +1817,21 @@ def _plan_run(
 ) -> _RunPlan:
     """Parse flags, load the scenario, and resolve per-chamber controller settings (raises ValueError)."""
     max_run_seconds = parse_duration_seconds(args.duration)
+    status_interval_sec = _parse_duration_flag(args.status_interval, "--status-interval", default=3.0)
     mk_bundle = load_multikueue_scenario_bundle(
         scenario_dir=args.scenario_dir,
         **_chamber_address_args(args, raw_argv=raw_argv),
         speedup=args.speedup,
-        min_pod_duration_sec=parse_duration_seconds(args.min_pod_duration) or 0.1,
-        infinite_pod_duration_sec=parse_duration_seconds(args.infinite_pod_duration)
-        or DEFAULT_INFINITE_POD_DURATION_SEC,
-        default_exec_sec=parse_duration_seconds(args.default_exec_seconds) or DEFAULT_FALLBACK_EXEC_SEC,
-        initial_window_sec=parse_duration_seconds(args.initial_window) or 1.0,
+        min_pod_duration_sec=_parse_duration_flag(args.min_pod_duration, "--min-pod-duration", default=0.1),
+        infinite_pod_duration_sec=_parse_duration_flag(
+            args.infinite_pod_duration, "--infinite-pod-duration", default=DEFAULT_INFINITE_POD_DURATION_SEC
+        ),
+        default_exec_sec=_parse_duration_flag(
+            args.default_exec_seconds, "--default-exec-seconds", default=DEFAULT_FALLBACK_EXEC_SEC
+        ),
+        initial_window_sec=_parse_duration_flag(
+            args.initial_window, "--initial-window", default=1.0, allow_zero=True
+        ),
         skip_initial_offset=args.skip_initial_offset,
         pause_image_override=args.pause_image,
         override_workload_namespace=args.workload_namespace.strip() if args.workload_namespace else None,
@@ -1844,7 +1870,7 @@ def _plan_run(
     return _RunPlan(
         mk_bundle=mk_bundle,
         max_run_seconds=max_run_seconds,
-        status_interval_sec=parse_duration_seconds(args.status_interval) or 3.0,
+        status_interval_sec=status_interval_sec,
         controller_configs={
             key: resolve_chamber_controller_config(
                 args,

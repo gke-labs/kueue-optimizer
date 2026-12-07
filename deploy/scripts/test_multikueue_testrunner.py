@@ -3823,6 +3823,57 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
         self.assertFalse(t2.is_alive())
         self.assertEqual(exec_errors, [])
 
+    def test_plan_run_preserves_zero_initial_window_and_rejects_zero_positive_durations(self) -> None:
+        root = self._mk_dir()
+        parser = testrunner.build_arg_parser()
+
+        # 1. --initial-window 0s must be preserved as 0.0 (not coerced to default 1.0).
+        seen_init_windows: list[float] = []
+        orig_load = multikueue_replay.load_multikueue_scenario_bundle
+
+        def _cap_load(*args: Any, **kwargs: Any) -> Any:
+            seen_init_windows.append(kwargs["initial_window_sec"])
+            return orig_load(*args, **kwargs)
+
+        argv_zero = ["--initial-window", "0s", str(root)]
+        args_zero = parser.parse_args(argv_zero)
+        args_zero.scenario_dir = Path(args_zero.scenario_pos)
+        with mock.patch.object(multikueue_replay, "load_multikueue_scenario_bundle", side_effect=_cap_load):
+            multikueue_replay._plan_run(args_zero, parser, raw_argv=argv_zero)
+        self.assertEqual(seen_init_windows, [0.0])
+
+        # 2. Positive-only duration flags must reject 0s instead of coercing to defaults.
+        for flag in (
+            "--min-pod-duration",
+            "--infinite-pod-duration",
+            "--default-exec-seconds",
+            "--status-interval",
+        ):
+            argv_bad = [flag, "0s", "--dry-run", str(root)]
+            args_bad = parser.parse_args(argv_bad)
+            args_bad.scenario_dir = Path(args_bad.scenario_pos)
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                multikueue_replay._plan_run(args_bad, parser, raw_argv=argv_bad)
+
+        # 3. Direct session construction rejects status_interval_sec <= 0.
+        mk_b = orig_load(root, namespace_prefix="utdur", base_port=16606)
+        mgr_c = ChamberManager(chamber_namespace="utdur-mgr", apiserver_port=16606)
+        w1_c = ChamberManager(chamber_namespace="utdur-worker-01", apiserver_port=16607)
+        self.addCleanup(mgr_c.close)
+        self.addCleanup(w1_c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c})
+        with self.assertRaises(ValueError):
+            _MultiKueueReplaySession(
+                fed,
+                mk_b,
+                max_run_seconds=1.0,
+                status_interval_sec=0.0,
+                wait_for_completion=False,
+                finite_initial_workload_keys={},
+                cached_snapshots={},
+                offline_workers=set(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
