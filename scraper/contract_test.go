@@ -92,6 +92,18 @@ func TestSchemaContractParity(t *testing.T) {
 				t.Errorf("IsPreservedSystemNamespace(%q) = true, want false", tenantNS)
 			}
 		}
+
+		if isSystemNamespaceName(schemaContract.DefaultNamespace) {
+			t.Errorf("isSystemNamespaceName(%q) = true, want false (default must remain queue-eligible)", schemaContract.DefaultNamespace)
+		}
+		for _, sysNS := range schemaContract.CoreSystemNamespaces {
+			if !isSystemNamespaceName(sysNS) {
+				t.Errorf("isSystemNamespaceName(%q) = false, want true", sysNS)
+			}
+		}
+		if !isSystemNamespaceName(schemaContract.ChamberInfraNamespace) {
+			t.Errorf("isSystemNamespaceName(%q) = false, want true", schemaContract.ChamberInfraNamespace)
+		}
 	})
 
 	t.Run("leaked_runtime_annotations_stripped", func(t *testing.T) {

@@ -759,22 +759,26 @@ func (s *Scraper) cleanupPodOwnershipLocked(podKey string) {
 	delete(s.nonDeploymentPods, podKey)
 }
 
-func (s *Scraper) recordDeletedDeploymentUIDLocked(uid, depNSName string) {
-	if uid == "" {
+func recordDeletedUIDLocked(dst map[string]string, uid, nsName string) {
+	if dst == nil || uid == "" {
 		return
 	}
-	if len(s.deletedDeploymentUIDs) >= maxDeletedDeploymentUID {
+	if len(dst) >= maxDeletedDeploymentUID {
 		// Evict oldest arbitrary chunk to keep memory bounded on long-lived clusters.
 		removed := 0
-		for k := range s.deletedDeploymentUIDs {
-			delete(s.deletedDeploymentUIDs, k)
+		for k := range dst {
+			delete(dst, k)
 			removed++
 			if removed >= maxDeletedDeploymentUID/4 {
 				break
 			}
 		}
 	}
-	s.deletedDeploymentUIDs[uid] = depNSName
+	dst[uid] = nsName
+}
+
+func (s *Scraper) recordDeletedDeploymentUIDLocked(uid, depNSName string) {
+	recordDeletedUIDLocked(s.deletedDeploymentUIDs, uid, depNSName)
 }
 
 func (s *Scraper) pruneDeletedPodUIDsLocked(now time.Time) {
@@ -1868,30 +1872,6 @@ func isOlderRV(candRV, cachedRV string) bool {
 		return false
 	}
 	return candNum < cachedNum
-}
-
-func isOlderOrEqualRV(candRV, refRV string) bool {
-	if candRV == "" || refRV == "" || candRV == "0" || refRV == "0" {
-		return false
-	}
-	candNum, err1 := strconv.ParseUint(candRV, 10, 64)
-	refNum, err2 := strconv.ParseUint(refRV, 10, 64)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return candNum <= refNum
-}
-
-func isNewerRV(candRV, refRV string) bool {
-	if candRV == "" || refRV == "" || candRV == "0" || refRV == "0" {
-		return false
-	}
-	candNum, err1 := strconv.ParseUint(candRV, 10, 64)
-	refNum, err2 := strconv.ParseUint(refRV, 10, 64)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return candNum > refNum
 }
 
 func extractResourceVersionFromPayload(payload any) string {
@@ -3189,43 +3169,7 @@ func buildScrapedPodPayloadPrecomputed(
 	linkage PodWorkloadLinkage,
 	hasher SensitiveDataHasher,
 ) ScrapedPodPayload {
-	if pod == nil {
-		return ScrapedPodPayload{}
-	}
-	hasher = effectiveHasher(hasher)
-	var delTime *metav1.Time
-	if deletionTime != nil && !deletionTime.IsZero() {
-		t := metav1.NewTime(deletionTime.UTC())
-		delTime = &t
-	}
-	var wlName, ownerName string
-	if linkage.RawWorkloadName != "" {
-		wlName = hasher.HashName(linkage.RawWorkloadName)
-	}
-	if linkage.RawOwnerName != "" {
-		ownerName = hasher.HashNameForKind(linkage.OwnerKind, linkage.RawOwnerName)
-	}
-	podSetName := linkage.PodSetName
-	if !(linkage.OwnerKind == "PodGroup" && isLowerHex8(podSetName)) {
-		podSetName = hasher.HashPodSetName(podSetName)
-	}
-	return ScrapedPodPayload{
-		APIVersion:       "v1",
-		Kind:             "Pod",
-		Name:             hasher.HashName(pod.Name),
-		Namespace:        hashKindName(hasher, "Namespace", pod.Namespace),
-		Placement:        pod.Spec.NodeName,
-		ResourceRequest:  pm.reqs,
-		SchedulingTime:   pm.schedTime,
-		FirstNoticeTime:  metav1.NewTime(firstNoticeTime.UTC()),
-		DeletionTime:     delTime,
-		WorkloadName:     wlName,
-		OwnerKind:        linkage.OwnerKind,
-		OwnerName:        ownerName,
-		PodSetName:       podSetName,
-		IsTAS:            linkage.IsTAS,
-		MultiKueueOrigin: linkage.MultiKueueOrigin,
-	}
+	return buildScrapedPodPayloadWithMetrics(pod, pm.reqs, pm.schedTime, firstNoticeTime, deletionTime, linkage, hasher)
 }
 
 func (s *Scraper) scrapeScheduledAndRunningPodsWithList(ctx context.Context, now time.Time, prelistedPods []corev1.Pod) {
@@ -4432,6 +4376,54 @@ func (s *Scraper) applyWorkflowLinkMeta(dst *WorkflowPayload, lm workflowLinkMet
 	dst.MultiKueueOriginUID = s.hasher.HashName(lm.multiKueueOriginUID)
 }
 
+func (st *trackedWorkflowState) deployEventMeta() *deploymentEventMeta {
+	if st == nil || !st.hasReplicas {
+		return nil
+	}
+	return &deploymentEventMeta{
+		replicas:      st.replicas,
+		readyReplicas: st.readyReplicas,
+		paused:        st.paused,
+		templateHash:  st.templateHash,
+		strategySig:   st.strategySig,
+	}
+}
+
+func (s *Scraper) buildWorkflowPayload(
+	kind string,
+	displayName string,
+	namespace string,
+	creationTime metav1.Time,
+	localQueueName string,
+	object any,
+	linkMeta workflowLinkMeta,
+	deployMeta *deploymentEventMeta,
+	updateTypes []string,
+) WorkflowPayload {
+	wfPayload := WorkflowPayload{
+		ObjectKind:     kind,
+		Name:           displayName,
+		Namespace:      hashKindName(s.hasher, "Namespace", namespace),
+		CreationTime:   creationTime,
+		LocalQueueName: hashKindName(s.hasher, "LocalQueue", localQueueName),
+		Object:         object,
+	}
+	s.applyWorkflowLinkMeta(&wfPayload, linkMeta)
+	if deployMeta != nil {
+		r := deployMeta.replicas
+		rr := deployMeta.readyReplicas
+		ps := deployMeta.paused
+		wfPayload.Replicas = &r
+		wfPayload.ReadyReplicas = &rr
+		wfPayload.Paused = &ps
+		wfPayload.TemplateHash = deployMeta.templateHash
+		if len(updateTypes) > 0 {
+			wfPayload.UpdateTypes = updateTypes
+		}
+	}
+	return wfPayload
+}
+
 func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *WorkflowEvent {
 	key := p.kind + "/" + p.namespace + "/" + p.rawName
 	var ev *WorkflowEvent
@@ -4454,30 +4446,15 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 				lastPayload:    p.payload,
 				linkMeta:       clonedLink,
 			}
-			wfPayload := WorkflowPayload{
-				ObjectKind:     p.kind,
-				Name:           p.displayName,
-				Namespace:      hashKindName(s.hasher, "Namespace", p.namespace),
-				CreationTime:   p.creationTime,
-				LocalQueueName: hashKindName(s.hasher, "LocalQueue", p.localQueueName),
-				Object:         p.payload,
-			}
-			s.applyWorkflowLinkMeta(&wfPayload, clonedLink)
 			if p.deployMeta != nil {
-				r := p.deployMeta.replicas
-				rr := p.deployMeta.readyReplicas
-				ps := p.deployMeta.paused
-				newSt.replicas = r
+				newSt.replicas = p.deployMeta.replicas
 				newSt.hasReplicas = true
-				newSt.readyReplicas = rr
-				newSt.paused = ps
+				newSt.readyReplicas = p.deployMeta.readyReplicas
+				newSt.paused = p.deployMeta.paused
 				newSt.templateHash = p.deployMeta.templateHash
 				newSt.strategySig = p.deployMeta.strategySig
-				wfPayload.Replicas = &r
-				wfPayload.ReadyReplicas = &rr
-				wfPayload.Paused = &ps
-				wfPayload.TemplateHash = p.deployMeta.templateHash
 			}
+			wfPayload := s.buildWorkflowPayload(p.kind, p.displayName, p.namespace, p.creationTime, p.localQueueName, p.payload, clonedLink, p.deployMeta, nil)
 			s.workflowStates[key] = newSt
 			if p.kind == "Pod" && p.podGroupName != "" {
 				s.addPodGroupMemberLocked(p.namespace, p.podGroupName, p.rawName)
@@ -4538,25 +4515,7 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 				st.localQueueName = lq
 				st.workloadState = p.workloadState
 				st.linkMeta = cloneWorkflowLinkMeta(mergedLink)
-				wfPayload := WorkflowPayload{
-					ObjectKind:     p.kind,
-					Name:           p.displayName,
-					Namespace:      hashKindName(s.hasher, "Namespace", p.namespace),
-					CreationTime:   p.creationTime,
-					LocalQueueName: hashKindName(s.hasher, "LocalQueue", lq),
-					Object:         p.payload,
-				}
-				s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
-				if p.deployMeta != nil {
-					r := p.deployMeta.replicas
-					rr := p.deployMeta.readyReplicas
-					ps := p.deployMeta.paused
-					wfPayload.Replicas = &r
-					wfPayload.ReadyReplicas = &rr
-					wfPayload.Paused = &ps
-					wfPayload.TemplateHash = p.deployMeta.templateHash
-					wfPayload.UpdateTypes = updateTypes
-				}
+				wfPayload := s.buildWorkflowPayload(p.kind, p.displayName, p.namespace, p.creationTime, lq, p.payload, mergedLink, p.deployMeta, updateTypes)
 				ev = &WorkflowEvent{
 					Timestamp:     p.now,
 					EventType:     EventUpdate,
@@ -4593,32 +4552,11 @@ func (s *Scraper) recordWorkflowEventWithParamsLocked(p workflowRecordParams) *W
 		if wlState == "" {
 			wlState = WorkloadStateNotAdmitted
 		}
-		wfPayload := WorkflowPayload{
-			ObjectKind:     p.kind,
-			Name:           p.displayName,
-			Namespace:      hashKindName(s.hasher, "Namespace", p.namespace),
-			CreationTime:   p.creationTime,
-			LocalQueueName: hashKindName(s.hasher, "LocalQueue", lq),
-			Object:         p.payload,
+		delDeployMeta := p.deployMeta
+		if delDeployMeta == nil {
+			delDeployMeta = st.deployEventMeta()
 		}
-		s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
-		if p.deployMeta != nil {
-			r := p.deployMeta.replicas
-			rr := p.deployMeta.readyReplicas
-			ps := p.deployMeta.paused
-			wfPayload.Replicas = &r
-			wfPayload.ReadyReplicas = &rr
-			wfPayload.Paused = &ps
-			wfPayload.TemplateHash = p.deployMeta.templateHash
-		} else if existed && st.hasReplicas {
-			r := st.replicas
-			rr := st.readyReplicas
-			ps := st.paused
-			wfPayload.Replicas = &r
-			wfPayload.ReadyReplicas = &rr
-			wfPayload.Paused = &ps
-			wfPayload.TemplateHash = st.templateHash
-		}
+		wfPayload := s.buildWorkflowPayload(p.kind, p.displayName, p.namespace, p.creationTime, lq, p.payload, mergedLink, delDeployMeta, nil)
 		ev = &WorkflowEvent{
 			Timestamp:     p.now,
 			EventType:     EventDeleted,
@@ -4699,13 +4637,10 @@ func isTerminalRayJob(rj *rayv1.RayJob) bool {
 		rj.Status.JobDeploymentStatus == rayv1.JobDeploymentStatusFailed
 }
 
+var managedExcludedSystemNamespaces = schemaContract.SystemNamespacesWithoutDefault()
+
 func isSystemNamespaceName(ns string) bool {
-	switch ns {
-	case "kube-system", "kube-public", "kube-node-lease", "kueue-system", "jobset-system", "infra-pods":
-		return true
-	default:
-		return false
-	}
+	return managedExcludedSystemNamespaces[ns]
 }
 
 func (s *Scraper) isNamespaceManagedWithoutQueueLocked(ns string) bool {
@@ -4794,6 +4729,14 @@ type simpleWorkflowEventSpec struct {
 	now             time.Time
 }
 
+func (s *Scraper) isStaleWorkflowDeleteLocked(wfKey, rawUID string) bool {
+	if rawUID == "" {
+		return false
+	}
+	st, ok := s.workflowStates[wfKey]
+	return ok && st.rawUID != "" && st.rawUID != rawUID
+}
+
 func (s *Scraper) ingestSimpleWorkflowEvent(spec simpleWorkflowEventSpec) {
 	if spec.meta == nil {
 		return
@@ -4802,8 +4745,13 @@ func (s *Scraper) ingestSimpleWorkflowEvent(spec simpleWorkflowEventSpec) {
 	name := spec.meta.Name
 	lq := spec.localQueueName
 	wfKey := spec.kind + "/" + ns + "/" + name
+	rawUID := string(spec.meta.UID)
 
 	s.mu.Lock()
+	if spec.watchType == watch.Deleted && s.isStaleWorkflowDeleteLocked(wfKey, rawUID) {
+		s.mu.Unlock()
+		return
+	}
 	if spec.onLocked != nil {
 		spec.onLocked()
 	}
@@ -4970,19 +4918,36 @@ func (s *Scraper) shouldSkipDeployment(deploy *appsv1.Deployment) bool {
 	return !alreadyTracked && !hasOwnerState
 }
 
+func (s *Scraper) clearCommonGroupOwnershipLocked(
+	oKey, ns, name, deletedUID string,
+	wlStates map[string]map[string]WorkloadState,
+	activeUIDs, deletedUIDs map[string]string,
+) {
+	nsName := ns + "/" + name
+	if deletedUID != "" {
+		recordDeletedUIDLocked(deletedUIDs, deletedUID, nsName)
+		if activeUIDs[oKey] == deletedUID {
+			delete(activeUIDs, oKey)
+		}
+	} else {
+		if curUID := activeUIDs[oKey]; curUID != "" {
+			recordDeletedUIDLocked(deletedUIDs, curUID, nsName)
+		}
+		delete(activeUIDs, oKey)
+	}
+	delete(wlStates, oKey)
+	delete(s.ownerStates, oKey)
+	delete(s.ownerToWorkload, oKey)
+	delete(s.ownerMultiKueue, oKey)
+	delete(s.ownerDurationHints, oKey)
+	delete(s.ownerUIDs, oKey)
+}
+
 func (s *Scraper) clearDeploymentOwnershipLocked(oKey, depNS, depName, deletedUID string) {
 	depNSName := depNS + "/" + depName
 	if deletedUID != "" {
-		s.recordDeletedDeploymentUIDLocked(deletedUID, depNSName)
 		delete(s.deploymentUIDToKey, deletedUID)
-		if s.activeDeploymentUID[oKey] == deletedUID {
-			delete(s.activeDeploymentUID, oKey)
-		}
 	} else {
-		if curUID := s.activeDeploymentUID[oKey]; curUID != "" {
-			s.recordDeletedDeploymentUIDLocked(curUID, depNSName)
-		}
-		delete(s.activeDeploymentUID, oKey)
 		for uid, v := range s.deploymentUIDToKey {
 			if v == depNSName {
 				s.recordDeletedDeploymentUIDLocked(uid, v)
@@ -4990,12 +4955,7 @@ func (s *Scraper) clearDeploymentOwnershipLocked(oKey, depNS, depName, deletedUI
 			}
 		}
 	}
-	delete(s.deploymentWlStates, oKey)
-	delete(s.ownerStates, oKey)
-	delete(s.ownerToWorkload, oKey)
-	delete(s.ownerMultiKueue, oKey)
-	delete(s.ownerDurationHints, oKey)
-	delete(s.ownerUIDs, oKey)
+	s.clearCommonGroupOwnershipLocked(oKey, depNS, depName, deletedUID, s.deploymentWlStates, s.activeDeploymentUID, s.deletedDeploymentUIDs)
 
 	nsPrefix := depNS + "/"
 	for rsKey, dn := range s.replicaSetToDeployment {
@@ -5028,6 +4988,94 @@ func extractDeploymentTemplateHashFromPayload(payload map[string]any) string {
 	return h
 }
 
+type groupWorkflowEventSpec struct {
+	watchType      watch.EventType
+	kind           string
+	apiVersion     string
+	meta           *metav1.ObjectMeta
+	localQueueName string
+	readyReplicas  int32
+	totalReplicas  int32
+	payload        any
+	digest         string
+	deployMeta     *deploymentEventMeta
+	activeUIDs     map[string]string
+	onActivateUID  func(oKey, uid string)
+	clearOwnership func(oKey, uid string)
+}
+
+func (s *Scraper) determineGroupWorkflowStateWithQueueOverrideLocked(kind, ns, rawName, lq string, readyReplicas, totalReplicas int32) WorkloadState {
+	oKey := kind + "/" + ns + "/" + rawName
+	wlState := s.determineGroupWorkloadStateLocked(kind, ns, rawName, readyReplicas, totalReplicas)
+	queueManaged := lq != "" || s.isNamespaceManagedWithoutQueueLocked(ns)
+	if queueManaged && wlState == WorkloadStateAdmissionInProgress && readyReplicas == 0 {
+		if _, hasOwnerWl := s.ownerStates[oKey]; !hasOwnerWl {
+			wlState = WorkloadStateNotAdmitted
+		}
+	}
+	return wlState
+}
+
+func (s *Scraper) ingestGroupWorkflowEvent(spec groupWorkflowEventSpec, now time.Time) {
+	if spec.meta == nil {
+		return
+	}
+	ns := spec.meta.Namespace
+	rawName := spec.meta.Name
+	oKey := spec.kind + "/" + ns + "/" + rawName
+	uid := string(spec.meta.UID)
+	displayName := s.hasher.HashNameForKind(spec.kind, rawName)
+
+	var (
+		ev  *WorkflowEvent
+		seq uint64
+	)
+	s.mu.Lock()
+	if spec.watchType == watch.Deleted && s.isStaleWorkflowDeleteLocked(oKey, uid) {
+		s.mu.Unlock()
+		return
+	}
+	if spec.watchType != watch.Deleted && uid != "" {
+		if prevUID := spec.activeUIDs[oKey]; prevUID != "" && prevUID != uid {
+			spec.clearOwnership(oKey, prevUID)
+		}
+		if spec.onActivateUID != nil {
+			spec.onActivateUID(oKey, uid)
+		}
+		spec.activeUIDs[oKey] = uid
+	}
+	// Read linkMeta BEFORE clearOwnership removes ownerToWorkload on delete.
+	linkMeta := s.registerWorkflowMultiKueueLocked(spec.kind, rawName, ns, spec.apiVersion, spec.watchType, spec.meta, "")
+	wlState := s.determineGroupWorkflowStateWithQueueOverrideLocked(spec.kind, ns, rawName, spec.localQueueName, spec.readyReplicas, spec.totalReplicas)
+	if spec.watchType == watch.Deleted {
+		spec.clearOwnership(oKey, uid)
+	}
+	ev = s.recordWorkflowEventWithParamsLocked(workflowRecordParams{
+		watchType:      spec.watchType,
+		kind:           spec.kind,
+		rawName:        rawName,
+		displayName:    displayName,
+		namespace:      ns,
+		rawUID:         uid,
+		creationTime:   spec.meta.CreationTimestamp,
+		localQueueName: spec.localQueueName,
+		workloadState:  wlState,
+		payload:        spec.payload,
+		digest:         spec.digest,
+		deployMeta:     spec.deployMeta,
+		linkMeta:       linkMeta,
+		now:            now,
+	})
+	if ev != nil {
+		seq = s.allocWorkflowSeqLocked()
+	}
+	s.mu.Unlock()
+
+	if ev != nil {
+		s.commitWorkflowEvents(seq, spec.kind+" workflow event", []WorkflowEvent{*ev})
+	}
+}
+
 func (s *Scraper) handleDeploymentWatchEvent(eventType watch.EventType, deploy *appsv1.Deployment) {
 	s.handleDeploymentWatchEventAt(eventType, deploy, time.Now().UTC())
 }
@@ -5053,65 +5101,25 @@ func (s *Scraper) handleDeploymentWatchEventAt(eventType watch.EventType, deploy
 		templateHash:  tplHash,
 		strategySig:   canonicalDigest(deploy.Spec.Strategy),
 	}
-	displayName := s.hasher.HashNameForKind("Deployment", deploy.Name)
-	digest := canonicalDigest(payload)
-
-	oKey := "Deployment/" + deploy.Namespace + "/" + deploy.Name
-	depUID := string(deploy.UID)
-	var (
-		ev     *WorkflowEvent
-		seq    uint64
-		hasSeq bool
-	)
-	s.mu.Lock()
-	if eventType != watch.Deleted && depUID != "" {
-		if prevUID := s.activeDeploymentUID[oKey]; prevUID != "" && prevUID != depUID {
-			s.clearDeploymentOwnershipLocked(oKey, deploy.Namespace, deploy.Name, prevUID)
-		}
-		s.deploymentUIDToKey[depUID] = deploy.Namespace + "/" + deploy.Name
-		s.activeDeploymentUID[oKey] = depUID
-	}
-	// Read linkMeta BEFORE clearDeploymentOwnershipLocked removes ownerToWorkload on delete.
-	linkMeta := s.registerWorkflowMultiKueueLocked("Deployment", deploy.Name, deploy.Namespace, "apps/v1", eventType, &deploy.ObjectMeta, "")
-	wlState := s.determineGroupWorkloadStateLocked("Deployment", deploy.Namespace, deploy.Name, deploy.Status.ReadyReplicas, deploy.Status.Replicas)
-	queueManaged := lq != "" || s.isNamespaceManagedWithoutQueueLocked(deploy.Namespace)
-	if queueManaged && wlState == WorkloadStateAdmissionInProgress && deploy.Status.ReadyReplicas == 0 {
-		if _, hasOwnerWl := s.ownerStates[oKey]; !hasOwnerWl {
-			wlState = WorkloadStateNotAdmitted
-		}
-	}
-	if eventType == watch.Deleted {
-		s.clearDeploymentOwnershipLocked(oKey, deploy.Namespace, deploy.Name, depUID)
-	}
-	ev = s.recordWorkflowEventWithParamsLocked(workflowRecordParams{
+	s.ingestGroupWorkflowEvent(groupWorkflowEventSpec{
 		watchType:      eventType,
 		kind:           "Deployment",
-		rawName:        deploy.Name,
-		displayName:    displayName,
-		namespace:      deploy.Namespace,
-		rawUID:         depUID,
-		creationTime:   deploy.CreationTimestamp,
+		apiVersion:     "apps/v1",
+		meta:           &deploy.ObjectMeta,
 		localQueueName: lq,
-		workloadState:  wlState,
+		readyReplicas:  deploy.Status.ReadyReplicas,
+		totalReplicas:  deploy.Status.Replicas,
 		payload:        payload,
-		digest:         digest,
+		digest:         canonicalDigest(payload),
 		deployMeta:     meta,
-		linkMeta:       linkMeta,
-		now:            now,
-	})
-	if ev != nil {
-		seq = s.allocWorkflowSeqLocked()
-		hasSeq = true
-	}
-	s.mu.Unlock()
-
-	if hasSeq {
-		var batch []WorkflowEvent
-		if ev != nil {
-			batch = []WorkflowEvent{*ev}
-		}
-		s.commitWorkflowEvents(seq, "Deployment workflow event", batch)
-	}
+		activeUIDs:     s.activeDeploymentUID,
+		onActivateUID: func(_ string, uid string) {
+			s.deploymentUIDToKey[uid] = deploy.Namespace + "/" + deploy.Name
+		},
+		clearOwnership: func(oKey, uid string) {
+			s.clearDeploymentOwnershipLocked(oKey, deploy.Namespace, deploy.Name, uid)
+		},
+	}, now)
 }
 
 func (s *Scraper) handleLeaderWorkerSetWatchEvent(eventType watch.EventType, lws *leaderworkersetv1.LeaderWorkerSet) {
@@ -5119,24 +5127,7 @@ func (s *Scraper) handleLeaderWorkerSetWatchEvent(eventType watch.EventType, lws
 }
 
 func (s *Scraper) clearLWSOwnershipLocked(oKey, lwsNS, lwsName, deletedUID string) {
-	lwsNSName := lwsNS + "/" + lwsName
-	if deletedUID != "" {
-		s.deletedLWSUIDs[deletedUID] = lwsNSName
-		if s.activeLWSUID[oKey] == deletedUID {
-			delete(s.activeLWSUID, oKey)
-		}
-	} else {
-		if curUID := s.activeLWSUID[oKey]; curUID != "" {
-			s.deletedLWSUIDs[curUID] = lwsNSName
-		}
-		delete(s.activeLWSUID, oKey)
-	}
-	delete(s.lwsWlStates, oKey)
-	delete(s.ownerStates, oKey)
-	delete(s.ownerToWorkload, oKey)
-	delete(s.ownerMultiKueue, oKey)
-	delete(s.ownerDurationHints, oKey)
-	delete(s.ownerUIDs, oKey)
+	s.clearCommonGroupOwnershipLocked(oKey, lwsNS, lwsName, deletedUID, s.lwsWlStates, s.activeLWSUID, s.deletedLWSUIDs)
 }
 
 func (s *Scraper) handleLeaderWorkerSetWatchEventAt(eventType watch.EventType, lws *leaderworkersetv1.LeaderWorkerSet, now time.Time) {
@@ -5152,63 +5143,28 @@ func (s *Scraper) handleLeaderWorkerSetWatchEventAt(eventType watch.EventType, l
 	if lws.Spec.LeaderWorkerTemplate.LeaderTemplate != nil {
 		extraMaps = append(extraMaps, lws.Spec.LeaderWorkerTemplate.LeaderTemplate.Labels, lws.Spec.LeaderWorkerTemplate.LeaderTemplate.Annotations)
 	}
-	payload := SanitizeLeaderWorkerSet(lws, s.cfg.PauseImage, s.hasher)
-	displayName := s.hasher.HashNameForKind("LeaderWorkerSet", lws.Name)
-	digest := canonicalDigest(payload)
-
-	wfKey := "LeaderWorkerSet/" + lws.Namespace + "/" + lws.Name
-	lwsUID := string(lws.UID)
-	var (
-		ev     *WorkflowEvent
-		seq    uint64
-		hasSeq bool
-	)
 	s.mu.Lock()
-	if !s.isKueueManagedWorkflowLocked("LeaderWorkerSet", lws.Namespace, lws.Name, lq, false, &lws.ObjectMeta, extraMaps...) {
-		s.mu.Unlock()
+	managed := s.isKueueManagedWorkflowLocked("LeaderWorkerSet", lws.Namespace, lws.Name, lq, false, &lws.ObjectMeta, extraMaps...)
+	s.mu.Unlock()
+	if !managed {
 		return
 	}
-	if eventType != watch.Deleted && lwsUID != "" {
-		if prevUID := s.activeLWSUID[wfKey]; prevUID != "" && prevUID != lwsUID {
-			s.clearLWSOwnershipLocked(wfKey, lws.Namespace, lws.Name, prevUID)
-		}
-		s.activeLWSUID[wfKey] = lwsUID
-	}
-	linkMeta := s.registerWorkflowMultiKueueLocked("LeaderWorkerSet", lws.Name, lws.Namespace, leaderworkersetv1.GroupVersion.String(), eventType, &lws.ObjectMeta, "")
-	wlState := s.determineGroupWorkloadStateLocked("LeaderWorkerSet", lws.Namespace, lws.Name, lws.Status.ReadyReplicas, lws.Status.Replicas)
-	queueManaged := lq != "" || s.isNamespaceManagedWithoutQueueLocked(lws.Namespace)
-	if queueManaged && wlState == WorkloadStateAdmissionInProgress && lws.Status.ReadyReplicas == 0 {
-		if _, hasOwnerWl := s.ownerStates[wfKey]; !hasOwnerWl {
-			wlState = WorkloadStateNotAdmitted
-		}
-	}
-	if eventType == watch.Deleted {
-		s.clearLWSOwnershipLocked(wfKey, lws.Namespace, lws.Name, lwsUID)
-	}
-	ev = s.recordWorkflowEventWithParamsLocked(workflowRecordParams{
+	payload := SanitizeLeaderWorkerSet(lws, s.cfg.PauseImage, s.hasher)
+	s.ingestGroupWorkflowEvent(groupWorkflowEventSpec{
 		watchType:      eventType,
 		kind:           "LeaderWorkerSet",
-		rawName:        lws.Name,
-		displayName:    displayName,
-		namespace:      lws.Namespace,
-		rawUID:         lwsUID,
-		creationTime:   lws.CreationTimestamp,
+		apiVersion:     leaderworkersetv1.GroupVersion.String(),
+		meta:           &lws.ObjectMeta,
 		localQueueName: lq,
-		workloadState:  wlState,
+		readyReplicas:  lws.Status.ReadyReplicas,
+		totalReplicas:  lws.Status.Replicas,
 		payload:        payload,
-		digest:         digest,
-		linkMeta:       linkMeta,
-		now:            now,
-	})
-	if ev != nil {
-		seq = s.allocWorkflowSeqLocked()
-		hasSeq = true
-	}
-	s.mu.Unlock()
-
-	if hasSeq && ev != nil {
-		s.commitWorkflowEvents(seq, "LeaderWorkerSet workflow event", []WorkflowEvent{*ev})
-	}
+		digest:         canonicalDigest(payload),
+		activeUIDs:     s.activeLWSUID,
+		clearOwnership: func(oKey, uid string) {
+			s.clearLWSOwnershipLocked(oKey, lws.Namespace, lws.Name, uid)
+		},
+	}, now)
 }
 
 func (s *Scraper) handleRayJobWatchEvent(eventType watch.EventType, rj *rayv1.RayJob) {
@@ -6071,15 +6027,7 @@ func (s *Scraper) emitSyntheticWorkflowUpdatesLocked(ownerKey, rawOwnerKind, raw
 		}
 		wfSt.workloadState = newWlState
 		wfSt.linkMeta = cloneWorkflowLinkMeta(mergedLink)
-		wfPayload := WorkflowPayload{
-			ObjectKind:     wfSt.kind,
-			Name:           wfSt.name,
-			Namespace:      hashKindName(s.hasher, "Namespace", wfSt.namespace),
-			CreationTime:   wfSt.creationTime,
-			LocalQueueName: hashKindName(s.hasher, "LocalQueue", wfSt.localQueueName),
-			Object:         wfSt.lastPayload,
-		}
-		s.applyWorkflowLinkMeta(&wfPayload, mergedLink)
+		wfPayload := s.buildWorkflowPayload(wfSt.kind, wfSt.name, wfSt.namespace, wfSt.creationTime, wfSt.localQueueName, wfSt.lastPayload, mergedLink, nil, nil)
 		updates = append(updates, WorkflowEvent{
 			Timestamp:     now,
 			EventType:     EventUpdate,
@@ -6711,7 +6659,7 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 	// Status.ClusterName (covering both immediate eviction and graceful eviction where
 	// ClusterName clears in a follow-up event after Evicted=True).
 	clearedAssignedCluster := false
-	if wl.Status.ClusterName == nil && !st.recordedFull && (recordedInterruption || evictionActive || !conds.isAdmitted) {
+	if assignedCluster == "" && !st.recordedFull && (recordedInterruption || evictionActive || !conds.isAdmitted) {
 		if st.assignedClusterName != "" {
 			st.assignedClusterName = ""
 			clearedAssignedCluster = true
@@ -6728,7 +6676,7 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 		if assignedCluster != "" {
 			mkOwner.assignedClusterName = assignedCluster
 			mkOwner.assignedClusterCleared = false
-		} else if clearedAssignedCluster || (wl.Status.ClusterName == nil && !conds.isAdmitted && !st.recordedFull && (len(nominatedClusters) > 0 || mkOwner.assignedClusterName != "")) {
+		} else if clearedAssignedCluster || (assignedCluster == "" && !conds.isAdmitted && !st.recordedFull && (len(nominatedClusters) > 0 || mkOwner.assignedClusterName != "")) {
 			mkOwner.assignedClusterName = ""
 			mkOwner.assignedClusterCleared = true
 		} else if st.assignedClusterName != "" {
@@ -7294,24 +7242,7 @@ func (s *Scraper) reconcileWorkflowDeletionsOnRelist(kind string, presentRawKeys
 		if wlState == "" {
 			wlState = WorkloadStateNotAdmitted
 		}
-		wfPayload := WorkflowPayload{
-			ObjectKind:     st.kind,
-			Name:           st.name,
-			Namespace:      hashKindName(s.hasher, "Namespace", st.namespace),
-			CreationTime:   st.creationTime,
-			LocalQueueName: hashKindName(s.hasher, "LocalQueue", st.localQueueName),
-			Object:         st.lastPayload,
-		}
-		s.applyWorkflowLinkMeta(&wfPayload, st.linkMeta)
-		if st.hasReplicas {
-			r := st.replicas
-			rr := st.readyReplicas
-			p := st.paused
-			wfPayload.Replicas = &r
-			wfPayload.ReadyReplicas = &rr
-			wfPayload.Paused = &p
-			wfPayload.TemplateHash = st.templateHash
-		}
+		wfPayload := s.buildWorkflowPayload(st.kind, st.name, st.namespace, st.creationTime, st.localQueueName, st.lastPayload, st.linkMeta, st.deployEventMeta(), nil)
 		deletedEvents = append(deletedEvents, WorkflowEvent{
 			Timestamp:     now,
 			EventType:     EventDeleted,

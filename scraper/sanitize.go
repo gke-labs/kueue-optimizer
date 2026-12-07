@@ -1100,6 +1100,21 @@ func sanitizeFullAnonLabelValue(hasher SensitiveDataHasher, lowerKey, val string
 	return "", false
 }
 
+func sanitizeSingleLabelValue(lowerKey, v string, shouldHash func(string) bool, hashPodSets, matchNamespaceKeys, fullAnon bool, hasher SensitiveDataHasher) string {
+	if fullAnon {
+		if anonVal, handled := sanitizeFullAnonLabelValue(hasher, lowerKey, v, matchNamespaceKeys); handled {
+			return anonVal
+		}
+	}
+	if hashPodSets && labelKeysHoldingPodSetNames[lowerKey] {
+		return hasher.HashPodSetName(v)
+	}
+	if shouldHash(lowerKey) || (fullAnon && !isProtectedValueMatchingDisabledKey(lowerKey) && isProtectedValue(hasher, v)) {
+		return hasher.HashName(v)
+	}
+	return v
+}
+
 func sanitizeLabelsFunc(labels map[string]string, shouldHash func(string) bool, hashPodSets, matchNamespaceKeys bool, hasher SensitiveDataHasher) map[string]string {
 	if len(labels) == 0 {
 		return nil
@@ -1113,21 +1128,7 @@ func sanitizeLabelsFunc(labels map[string]string, shouldHash func(string) bool, 
 		if deniedNodeLabelKeys[lowerKey] {
 			continue
 		}
-		if fullAnon {
-			if anonVal, handled := sanitizeFullAnonLabelValue(hasher, lowerKey, v, matchNamespaceKeys); handled {
-				out[k] = anonVal
-				continue
-			}
-		}
-		if hashPodSets && labelKeysHoldingPodSetNames[lowerKey] {
-			out[k] = hasher.HashPodSetName(v)
-			continue
-		}
-		if shouldHash(lowerKey) || (fullAnon && !isProtectedValueMatchingDisabledKey(lowerKey) && isProtectedValue(hasher, v)) {
-			out[k] = hasher.HashName(v)
-			continue
-		}
-		out[k] = v
+		out[k] = sanitizeSingleLabelValue(lowerKey, v, shouldHash, hashPodSets, matchNamespaceKeys, fullAnon, hasher)
 	}
 	if len(out) == 0 {
 		return nil
@@ -1158,26 +1159,8 @@ func sanitizeLabelSelectorInPlace(sel *metav1.LabelSelector, shouldHash func(str
 			if deniedNodeLabelKeys[lowerKey] {
 				continue
 			}
-			if hashPodSets && labelKeysHoldingPodSetNames[lowerKey] {
-				for j, v := range expr.Values {
-					expr.Values[j] = hasher.HashPodSetName(v)
-				}
-			} else if shouldHash(lowerKey) {
-				for j, v := range expr.Values {
-					expr.Values[j] = hasher.HashName(v)
-				}
-			} else {
-				for j, v := range expr.Values {
-					if fullAnon {
-						if anonVal, handled := sanitizeFullAnonLabelValue(hasher, lowerKey, v, matchNamespaceKeys); handled {
-							expr.Values[j] = anonVal
-							continue
-						}
-						if !isProtectedValueMatchingDisabledKey(lowerKey) && isProtectedValue(hasher, v) {
-							expr.Values[j] = hasher.HashName(v)
-						}
-					}
-				}
+			for j, v := range expr.Values {
+				expr.Values[j] = sanitizeSingleLabelValue(lowerKey, v, shouldHash, hashPodSets, matchNamespaceKeys, fullAnon, hasher)
 			}
 			kept = append(kept, expr)
 		}
@@ -1463,25 +1446,7 @@ func stripKueueAdmissionInjectedTemplateFields(tpl *corev1.PodTemplateSpec, stri
 }
 
 func sanitizeTemplateObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
-	hasher = effectiveHasher(hasher)
-	meta.ManagedFields = nil
-	meta.Finalizers = nil
-	if hasher.IsEnabled() {
-		meta.UID = ""
-	}
-	if meta.Name != "" {
-		meta.Name = hasher.HashName(meta.Name)
-	}
-	if meta.Namespace != "" {
-		registerProtectedName(hasher, "Namespace", meta.Namespace)
-		meta.Namespace = hashKindName(hasher, "Namespace", meta.Namespace)
-	}
-	if meta.GenerateName != "" {
-		meta.GenerateName = hasher.HashName(meta.GenerateName)
-	}
-	meta.Annotations = FilterAnnotations(meta.Annotations, hasher)
-	meta.Labels = SanitizeLabels(meta.Labels, hasher)
-	meta.OwnerReferences = SanitizeOwnerReferences(meta.OwnerReferences, hasher)
+	SanitizeWorkflowObjectMeta(meta, hasher)
 }
 
 // SanitizeWorkflowObjectMeta sanitizes top-level ObjectMeta on workflow objects.
@@ -2082,10 +2047,10 @@ func BuildScrapedPodPayload(pod *corev1.Pod, firstNoticeTime time.Time, deletion
 	return BuildScrapedPodPayloadWithLinkage(pod, firstNoticeTime, deletionTime, PodWorkloadLinkage{}, hasher)
 }
 
-// BuildScrapedPodPayloadWithLinkage constructs ScrapedPodPayload including optional sanitized
-// Kueue Workload and top-level workflow owner linkage for t0 pod-to-quota synchronization.
-func BuildScrapedPodPayloadWithLinkage(
+func buildScrapedPodPayloadWithMetrics(
 	pod *corev1.Pod,
+	reqs corev1.ResourceList,
+	schedTime *metav1.Time,
 	firstNoticeTime time.Time,
 	deletionTime *time.Time,
 	linkage PodWorkloadLinkage,
@@ -2117,8 +2082,8 @@ func BuildScrapedPodPayloadWithLinkage(
 		Name:             hasher.HashName(pod.Name),
 		Namespace:        hashKindName(hasher, "Namespace", pod.Namespace),
 		Placement:        pod.Spec.NodeName,
-		ResourceRequest:  ComputePodResourceRequest(pod),
-		SchedulingTime:   ExtractPodSchedulingTime(pod),
+		ResourceRequest:  reqs,
+		SchedulingTime:   schedTime,
 		FirstNoticeTime:  metav1.NewTime(firstNoticeTime.UTC()),
 		DeletionTime:     delTime,
 		WorkloadName:     wlName,
@@ -2128,6 +2093,29 @@ func BuildScrapedPodPayloadWithLinkage(
 		IsTAS:            linkage.IsTAS,
 		MultiKueueOrigin: linkage.MultiKueueOrigin,
 	}
+}
+
+// BuildScrapedPodPayloadWithLinkage constructs ScrapedPodPayload including optional sanitized
+// Kueue Workload and top-level workflow owner linkage for t0 pod-to-quota synchronization.
+func BuildScrapedPodPayloadWithLinkage(
+	pod *corev1.Pod,
+	firstNoticeTime time.Time,
+	deletionTime *time.Time,
+	linkage PodWorkloadLinkage,
+	hasher SensitiveDataHasher,
+) ScrapedPodPayload {
+	if pod == nil {
+		return ScrapedPodPayload{}
+	}
+	return buildScrapedPodPayloadWithMetrics(
+		pod,
+		ComputePodResourceRequest(pod),
+		ExtractPodSchedulingTime(pod),
+		firstNoticeTime,
+		deletionTime,
+		linkage,
+		hasher,
+	)
 }
 
 func sanitizeNamespaceObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
@@ -2512,6 +2500,9 @@ func sanitizeJobSpec(spec *batchv1.JobSpec, pauseImage string, hasher SensitiveD
 	}
 	hasher = effectiveHasher(hasher)
 	spec.Selector = SanitizeLabelSelector(spec.Selector, hasher)
+	if spec.Scheduling != nil {
+		spec.Scheduling.ResourceClaims = nil
+	}
 	if spec.PodFailurePolicy != nil {
 		for i := range spec.PodFailurePolicy.Rules {
 			rule := &spec.PodFailurePolicy.Rules[i]
@@ -2580,6 +2571,17 @@ func SanitizeJobSet(js *jobsetv1alpha2.JobSet, pauseImage string, hasher Sensiti
 			}
 		}
 	}
+	if cp.Spec.Scheduling != nil {
+		for i := range cp.Spec.Scheduling.ReplicatedJobs {
+			rjs := &cp.Spec.Scheduling.ReplicatedJobs[i]
+			for j, name := range rjs.TargetReplicatedJobs {
+				rjs.TargetReplicatedJobs[j] = hasher.HashPodSetName(name)
+			}
+			if rjs.Job != nil {
+				rjs.Job.ResourceClaims = nil
+			}
+		}
+	}
 	for i := range cp.Spec.ReplicatedJobs {
 		rj := &cp.Spec.ReplicatedJobs[i]
 		rj.Name = hasher.HashPodSetName(rj.Name)
@@ -2608,6 +2610,14 @@ func SanitizeLeaderWorkerSet(lws *leaderworkersetv1.LeaderWorkerSet, pauseImage 
 	SanitizeWorkflowObjectMeta(&cp.ObjectMeta, hasher)
 	stripLongRunningAnnotation(&cp.ObjectMeta)
 	cp.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = nil
+	if cp.Spec.Scheduling != nil && cp.Spec.Scheduling.Replica != nil {
+		if cp.Spec.Scheduling.Replica.Leader != nil {
+			cp.Spec.Scheduling.Replica.Leader.ResourceClaims = nil
+		}
+		if cp.Spec.Scheduling.Replica.Worker != nil {
+			cp.Spec.Scheduling.Replica.Worker.ResourceClaims = nil
+		}
+	}
 	if cp.Spec.LeaderWorkerTemplate.LeaderTemplate != nil {
 		SanitizePodTemplateSpec(cp.Spec.LeaderWorkerTemplate.LeaderTemplate, pauseImage, hasher)
 	}

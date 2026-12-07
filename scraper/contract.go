@@ -67,6 +67,21 @@ func (c SchemaContract) PreservedSystemNamespaces() map[string]bool {
 	return ns
 }
 
+// SystemNamespacesWithoutDefault returns the built-in system and `kueue-optimizer`
+// chamber namespaces (excluding defaultNamespace) skipped by manageJobsWithoutQueueName.
+func (c SchemaContract) SystemNamespacesWithoutDefault() map[string]bool {
+	ns := make(map[string]bool, len(c.CoreSystemNamespaces)+1)
+	for _, name := range c.CoreSystemNamespaces {
+		if name != "" && name != c.DefaultNamespace {
+			ns[name] = true
+		}
+	}
+	if c.ChamberInfraNamespace != "" && c.ChamberInfraNamespace != c.DefaultNamespace {
+		ns[c.ChamberInfraNamespace] = true
+	}
+	return ns
+}
+
 // LeakedRuntimeAnnotationKeys returns the lowercase set of `kueue-optimizer` chamber
 // runtime annotation keys that must always be stripped from scraped manifests.
 func (c SchemaContract) LeakedRuntimeAnnotationKeys() map[string]bool {
