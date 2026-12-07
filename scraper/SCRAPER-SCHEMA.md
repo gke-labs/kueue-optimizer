@@ -282,7 +282,7 @@ Every workflow object in `workflows.json` is sanitized before being hashed for c
 2. **Command-Line Arguments & Job Metadata Stripped**:
    - Container and `RayCluster.spec.autoscalerOptions` `args` are set to `nil`.
    - `RayJob.spec.entrypoint`, `RayJob.spec.entrypointResources`, `RayJob.spec.runtimeEnvYAML`, and `RayJob.spec.jobId` are cleared (`""`), and `RayJob.spec.metadata` is set to `nil`.
-   - `RayCluster` head and worker group `rayStartParams`, custom Ray logical `resources` maps, and `workerGroupSpecs[].scaleStrategy.workersToDelete` (raw pod names) are cleared (`nil`).
+   - `RayCluster` head and worker group `rayStartParams`, custom Ray logical `resources` maps, and the whole `workerGroupSpecs[].scaleStrategy` (`workersToDelete` pod names and `scaleGate` types) plus `workerGroupSpecs[].labelRefs` (node label keys) are cleared (`nil` / empty).
    - `JobSet` `failurePolicy.rules[].onJobFailureMessagePatterns` is always cleared (`nil`).
 3. **Volumes & ResourceClaims Stripped**:
    - `spec.volumes`, `spec.resourceClaims`, `spec.resources.claims`, `Job`/`JobSet`/`LeaderWorkerSet` `spec.scheduling` DRA `resourceClaims`, and container/`autoscalerOptions`/`historyServerOptions.collectorOptions` `volumeMounts`, `volumeDevices`, and `resources.claims` are set to `nil`.
@@ -295,7 +295,7 @@ Every workflow object in `workflows.json` is sanitized before being hashed for c
    - Container `livenessProbe`, `readinessProbe`, `startupProbe`, and `lifecycle` (`postStart` / `preStop`) fields are omitted across `containers`, `initContainers`, and `ephemeralContainers`.
    - `spec.readinessGates` and non-Kueue `spec.schedulingGates` (outside `kueue.x-k8s.io/`) are stripped; `spec.schedulingGroup.podGroupName` is hashed under `--hash-names`.
    - On workflow `PodTemplateSpec`s (for `Job`, `JobSet`, `LeaderWorkerSet`, `Deployment`, `RayJob`, `RayCluster`), Kueue admission-injected template fields (`kueue.x-k8s.io/topology` scheduling gate and `kueue.x-k8s.io/{workload,cluster-queue-name,local-queue-name,podset}` template metadata) are stripped so replayed $t_0$ workflows do not retain stale prior admission state. On non-`Deployment` workflows and standalone `Pod`s, `kueue-optimizer.gke.io/long-running-pod` is also stripped (while preserved on `Deployment`s where it denotes long-running service semantics).
-   - Localhost `seccompProfile` / `appArmorProfile` paths, `seLinuxOptions`, `sysctls`, and `windowsOptions` (`gmsaCredentialSpec*`, `runAsUserName`) are cleared on `PodSecurityContext`, container `SecurityContext`, and `RayCluster.spec.autoscalerOptions.securityContext`.
+   - Localhost `seccompProfile` / `appArmorProfile` paths, `seLinuxOptions`, `sysctls`, and `windowsOptions` (`gmsaCredentialSpec*`, `runAsUserName`) are cleared on `PodSecurityContext`, container `SecurityContext`, `RayCluster.spec.autoscalerOptions.securityContext`, and `RayCluster.spec.historyServerOptions.collectorOptions.securityContext`.
    - Pod `serviceAccountName` (and legacy `serviceAccount`), `hostname`, `hostnameOverride`, `subdomain`, `hostAliases`, and `dnsConfig` fields, as well as `JobSet.spec.network.subdomain`, are omitted.
 7. **Annotation Filtering**:
    - Applied to top-level `metadata.annotations` and nested `JobTemplateSpec`, `PodTemplateSpec`, and `Service` `metadata.annotations`.

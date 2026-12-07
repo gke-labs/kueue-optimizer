@@ -2734,6 +2734,7 @@ func sanitizeRayClusterSpec(spec *rayv1.RayClusterSpec, pauseImage string, hashe
 			co.Image = &img
 		}
 		co.Env = nil
+		sanitizeContainerSecurityContext(co.SecurityContext)
 		if co.Resources != nil {
 			co.Resources.Claims = nil
 		}
@@ -2758,7 +2759,8 @@ func sanitizeRayClusterSpec(spec *rayv1.RayClusterSpec, pauseImage string, hashe
 		w.GroupName = hasher.HashPodSetName(w.GroupName)
 		w.RayStartParams = nil
 		w.Resources = nil
-		w.ScaleStrategy.WorkersToDelete = nil
+		w.ScaleStrategy = rayv1.ScaleStrategy{}
+		w.LabelRefs = nil
 		w.Labels = SanitizeLabels(w.Labels, hasher)
 		SanitizePodTemplateSpec(&w.Template, pauseImage, hasher)
 	}

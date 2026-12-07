@@ -28,7 +28,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -14057,5 +14059,295 @@ func TestRunShutdownFlushDictionaryAndReadyMarkerRace(t *testing.T) {
 		if !strings.Contains(dictStr, wantOriginal) {
 			t.Errorf("expected dictionary to contain %q, got:\n%s", wantOriginal, dictStr)
 		}
+	}
+}
+
+func TestSanitizeRayClusterSpecClearsKubeRayV18Fields(t *testing.T) {
+	newSpec := func() rayv1.RayClusterSpec {
+		return rayv1.RayClusterSpec{
+			IdleTerminationOptions: &rayv1.IdleTerminationOptions{
+				TimeoutSeconds: ptr.To(int32(300)),
+			},
+			HeadGroupSpec: rayv1.HeadGroupSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "head", Image: testSecretImage}},
+					},
+				},
+			},
+			WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+				{
+					GroupName: "workers",
+					ScaleStrategy: rayv1.ScaleStrategy{
+						WorkersToDelete: []string{"leak-worker-pod-0"},
+						ScaleGate:       []rayv1.ScaleGate{{Type: "leak-gate.example.com/hold"}},
+					},
+					LabelRefs: []rayv1.LabelRef{
+						{
+							Name: "leak-ray-label",
+							ValueFrom: rayv1.LabelRefSource{
+								NodeRef: rayv1.NodeFieldRef{
+									FieldPath: "metadata.labels['leak-topology.example.com/rack']",
+								},
+							},
+						},
+					},
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "worker", Image: testSecretImage}},
+						},
+					},
+				},
+			},
+			HistoryServerOptions: &rayv1.HistoryServerOptions{
+				CollectorOptions: &rayv1.CollectorOptions{
+					Image: ptr.To(testSecretImage),
+					SecurityContext: &corev1.SecurityContext{
+						RunAsNonRoot: ptr.To(true),
+						SELinuxOptions: &corev1.SELinuxOptions{
+							User:  "leak_selinux_u",
+							Level: "s0:c123,c456",
+						},
+						SeccompProfile: &corev1.SeccompProfile{
+							Type:             corev1.SeccompProfileTypeLocalhost,
+							LocalhostProfile: ptr.To("profiles/leak-seccomp.json"),
+						},
+						WindowsOptions: &corev1.WindowsSecurityContextOptions{
+							GMSACredentialSpecName: ptr.To("leak-gmsa-spec"),
+						},
+					},
+				},
+			},
+		}
+	}
+
+	cases := []struct {
+		name     string
+		sanitize func() map[string]any
+	}{
+		{
+			name: "RayCluster",
+			sanitize: func() map[string]any {
+				spec := newSpec()
+				return SanitizeRayCluster(&rayv1.RayCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "rc-v18", Namespace: "ai-lab"},
+					Spec:       spec,
+				}, DefaultPauseImage, nil)
+			},
+		},
+		{
+			name: "RayJob",
+			sanitize: func() map[string]any {
+				spec := newSpec()
+				return SanitizeRayJob(&rayv1.RayJob{
+					ObjectMeta: metav1.ObjectMeta{Name: "rj-v18", Namespace: "ai-lab"},
+					Spec:       rayv1.RayJobSpec{RayClusterSpec: &spec},
+				}, DefaultPauseImage, nil)
+			},
+		},
+	}
+
+	forbidden := []string{
+		"leak-",
+		"leak_selinux",
+		"scaleGate",
+		"labelRefs",
+		"seLinuxOptions",
+		"windowsOptions",
+		"localhostProfile",
+	}
+	required := []string{
+		`"runAsNonRoot":true`,
+		`"timeoutSeconds":300`,
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.sanitize())
+			if err != nil {
+				t.Fatalf("json.Marshal(%s): %v", tc.name, err)
+			}
+			got := string(raw)
+			for _, f := range forbidden {
+				if strings.Contains(got, f) {
+					t.Errorf("%s leaked %q in %s", tc.name, f, got)
+				}
+			}
+			for _, req := range required {
+				if !strings.Contains(got, req) {
+					t.Errorf("%s missing expected %q in %s", tc.name, req, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRayAPIFieldSetReviewedForSanitization(t *testing.T) {
+	checks := []struct {
+		typ  reflect.Type
+		want []string
+	}{
+		{
+			typ: reflect.TypeOf(rayv1.RayClusterSpec{}),
+			want: []string{
+				"AuthOptions",
+				"AutoscalerOptions",
+				"EnableInTreeAutoscaling",
+				"GcsFaultToleranceOptions",
+				"HeadGroupSpec",
+				"HeadServiceAnnotations",
+				"HistoryServerOptions",
+				"IdleSuspend",
+				"IdleTerminationOptions",
+				"ManagedBy",
+				"NetworkPolicy",
+				"RayVersion",
+				"Suspend",
+				"TLSOptions",
+				"UpgradeStrategy",
+				"WorkerGroupSpecs",
+			},
+		},
+		{
+			typ: reflect.TypeOf(rayv1.HeadGroupSpec{}),
+			want: []string{
+				"EnableIngress",
+				"HeadService",
+				"IngressOptions",
+				"Labels",
+				"RayStartParams",
+				"Resources",
+				"ServiceType",
+				"Template",
+			},
+		},
+		{
+			typ: reflect.TypeOf(rayv1.WorkerGroupSpec{}),
+			want: []string{
+				"GroupName",
+				"IdleTimeoutSeconds",
+				"LabelRefs",
+				"Labels",
+				"MaxReplicas",
+				"MinReplicas",
+				"NumOfHosts",
+				"Priority",
+				"RayStartParams",
+				"Replicas",
+				"Resources",
+				"ScaleStrategy",
+				"Suspend",
+				"Template",
+			},
+		},
+		{
+			typ: reflect.TypeOf(rayv1.ScaleStrategy{}),
+			want: []string{
+				"ScaleGate",
+				"WorkersToDelete",
+			},
+		},
+		{
+			typ: reflect.TypeOf(rayv1.AutoscalerOptions{}),
+			want: []string{
+				"Args",
+				"Command",
+				"Env",
+				"EnvFrom",
+				"IdleTimeoutSeconds",
+				"Image",
+				"ImagePullPolicy",
+				"Resources",
+				"SecurityContext",
+				"UpscalingMode",
+				"Version",
+				"VolumeMounts",
+			},
+		},
+		{
+			typ:  reflect.TypeOf(rayv1.HistoryServerOptions{}),
+			want: []string{"CollectorOptions"},
+		},
+		{
+			typ: reflect.TypeOf(rayv1.CollectorOptions{}),
+			want: []string{
+				"Env",
+				"Image",
+				"ImagePullPolicy",
+				"Resources",
+				"SecurityContext",
+			},
+		},
+		{
+			typ: reflect.TypeOf(rayv1.AuthOptions{}),
+			want: []string{
+				"EnableK8sTokenAuth",
+				"Mode",
+				"SecretName",
+			},
+		},
+		{
+			typ:  reflect.TypeOf(rayv1.TLSOptions{}),
+			want: []string{"Enabled"},
+		},
+		{
+			typ: reflect.TypeOf(rayv1.IdleTerminationOptions{}),
+			want: []string{
+				"Policy",
+				"TimeoutSeconds",
+			},
+		},
+		{
+			typ: reflect.TypeOf(rayv1.RayJobSpec{}),
+			want: []string{
+				"ActiveDeadlineSeconds",
+				"BackoffLimit",
+				"ClusterSelector",
+				"DeletionStrategy",
+				"Entrypoint",
+				"EntrypointNumCpus",
+				"EntrypointNumGpus",
+				"EntrypointResources",
+				"JobId",
+				"ManagedBy",
+				"Metadata",
+				"PreRunningDeadlineSeconds",
+				"RayClusterSpec",
+				"RuntimeEnvYAML",
+				"ShutdownAfterJobFinishes",
+				"SubmissionMode",
+				"SubmitterConfig",
+				"SubmitterPodTemplate",
+				"Suspend",
+				"TTLSecondsAfterFinished",
+			},
+		},
+		{
+			typ:  reflect.TypeOf(rayv1.SubmitterConfig{}),
+			want: []string{"BackoffLimit"},
+		},
+		{
+			typ: reflect.TypeOf(rayv1.DeletionStrategy{}),
+			want: []string{
+				"DeletionRules",
+				"OnFailure",
+				"OnSuccess",
+			},
+		},
+	}
+
+	for _, tc := range checks {
+		t.Run(tc.typ.Name(), func(t *testing.T) {
+			got := make([]string, 0, tc.typ.NumField())
+			for i := 0; i < tc.typ.NumField(); i++ {
+				got = append(got, tc.typ.Field(i).Name)
+			}
+			sort.Strings(got)
+			want := append([]string(nil), tc.want...)
+			sort.Strings(want)
+			if !slices.Equal(got, want) {
+				t.Errorf("KubeRay API changed: review the new fields in sanitizeRayClusterSpec / SanitizeRayJob for sensitive content, then update this list (got=%v want=%v)", got, want)
+			}
+		})
 	}
 }
