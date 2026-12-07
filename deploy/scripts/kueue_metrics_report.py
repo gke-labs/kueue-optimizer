@@ -61,6 +61,7 @@ from metrics import (  # noqa: F401
     extract_observed_gauge_timestamps,
     extract_workload_podset_slices,
     extract_workload_resource_size_and_cfg_duration as _extract_workload_resource_size_and_cfg_duration,
+    format_histogram_reset_warning,
     format_labels,
     histogram_quantile_from_buckets,
     load_or_fetch_cluster_snapshot,
@@ -293,13 +294,7 @@ def main() -> int:
     print("=== 3. Kueue Histogram Metrics (P50, P90, MAX, AVG, COUNT, Bucket Distribution) ===")
     print("    Ref: https://kueue.sigs.k8s.io/docs/reference/metrics/")
     if histogram_reset_warnings:
-        preview = ", ".join(histogram_reset_warnings[:3])
-        more = ", ..." if len(histogram_reset_warnings) > 3 else ""
-        print(
-            f"    WARNING: Counter reset detected between baseline and end snapshots for "
-            f"{len(histogram_reset_warnings)} histogram series ({preview}{more}); "
-            "pre-restart observations after start_epoch are omitted (2-snapshot instant query)."
-        )
+        print(format_histogram_reset_warning(histogram_reset_warnings, "histogram series"))
     print("")
     if histogram_rows:
         print_table(
@@ -359,13 +354,7 @@ def main() -> int:
     print("=== 5.2 Wait Time Across All ClusterQueues per Workload Priority (P50, P90, P99, AVG) ===")
     print("    Note: ADMISSIONS counts every admission observation (including re-admissions after preemption/eviction), not unique workloads.")
     if wait_time_reset_warnings:
-        preview = ", ".join(wait_time_reset_warnings[:3])
-        more = ", ..." if len(wait_time_reset_warnings) > 3 else ""
-        print(
-            f"    WARNING: Counter reset detected between baseline and end snapshots for "
-            f"{len(wait_time_reset_warnings)} priority series ({preview}{more}); "
-            "pre-restart observations after start_epoch are omitted (2-snapshot instant query)."
-        )
+        print(format_histogram_reset_warning(wait_time_reset_warnings, "priority series"))
     print("")
     if wait_time_prio_rows:
         print_table(

@@ -37,7 +37,12 @@ from metrics.catalog import (
     priority_sort_key,
     raw_series_identity,
 )
-from metrics.formatting import MAX_TERMINAL_WIDTH, print_table, wrap_cell
+from metrics.formatting import (
+    MAX_TERMINAL_WIDTH,
+    format_histogram_reset_warning,
+    print_table,
+    wrap_cell,
+)
 from metrics.multikueue import (
     ChamberMetricsPayload,
     MultiKueueMetricsBundle,
@@ -111,6 +116,7 @@ __all__ = [
     "extract_workload_podset_slices",
     "extract_workload_resource_size_and_cfg_duration",
     "format_evictions_and_reclaims_rows",
+    "format_histogram_reset_warning",
     "format_labels",
     "histogram_quantile_from_buckets",
     "load_or_fetch_cluster_snapshot",

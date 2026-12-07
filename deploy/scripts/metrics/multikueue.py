@@ -40,7 +40,7 @@ from metrics.aggregations import (
     report_aggregated_wait_time_by_priority,
 )
 from metrics.catalog import raw_series_identity
-from metrics.formatting import print_table
+from metrics.formatting import format_histogram_reset_warning, print_table
 from metrics.prometheus import PrometheusClient, compute_effective_step, counter_series_total_increase
 from metrics.saturation import (
     _FAILED_FINISH_TOKENS,
@@ -1942,13 +1942,7 @@ def print_multikueue_report(report: dict[str, Any]) -> None:
     print("=== 3. Aggregated Wait & Execution Latency Across Workers & Manager ===")
     reset_warnings = latencies.get("resetWarnings") or []
     if reset_warnings:
-        preview = ", ".join(reset_warnings[:3])
-        more = ", ..." if len(reset_warnings) > 3 else ""
-        print(
-            f"    WARNING: Counter reset detected between baseline and end snapshots for "
-            f"{len(reset_warnings)} priority series ({preview}{more}); "
-            "pre-restart observations after start_epoch are omitted (2-snapshot instant query)."
-        )
+        print(format_histogram_reset_warning(reset_warnings, "priority series"))
     print("")
     if latencies["workerAdmissionWait"]:
         print("  -- 3a. Worker Cluster Admission Wait Time (kueue_admission_wait_time_seconds across all workers) --")
