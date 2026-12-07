@@ -2008,5 +2008,76 @@ class ApiserverPortForwardHardeningTests(unittest.TestCase):
             mgr.close()
 
 
+class DeployChamberFastCancelTests(unittest.TestCase):
+    """F2: deploy_chamber cancels sibling rollout waits immediately when any deployment fails."""
+
+    def test_deploy_chamber_cancels_siblings_on_early_failure_with_and_without_cancel_event(self) -> None:
+        import threading
+
+        for use_external_cancel in (False, True):
+            with self.subTest(use_external_cancel=use_external_cancel):
+                with tempfile.TemporaryDirectory(prefix="kueue-opt-f2-") as tmp_str:
+                    mgr = ChamberManager(
+                        chamber_namespace="kueue-optimizer-f2",
+                        apiserver_port=16560,
+                        kubeconfig_out=Path(tmp_str) / "kc",
+                    )
+                    release_siblings = threading.Event()
+                    sibling_polls = 0
+                    poll_lock = threading.Lock()
+                    seen_blocking_rollout = False
+
+                    def fake_host_kubectl(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                        nonlocal sibling_polls, seen_blocking_rollout
+                        if args[:2] == ["get", "namespace"]:
+                            return subprocess.CompletedProcess(args, 1, stdout="", stderr="NotFound")
+                        if args[:3] == ["get", "svc", "-A"]:
+                            return subprocess.CompletedProcess(args, 0, stdout='{"items":[]}', stderr="")
+                        if args[0] == "apply":
+                            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                        if args[2:4] == ["rollout", "status"] and "--timeout=300s" in args:
+                            seen_blocking_rollout = True
+                            if args[-1] == "deployment/kwok-etcd":
+                                raise RuntimeError("etcd failed fast")
+                            release_siblings.wait(timeout=0.5)
+                            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                        if args[2:4] == ["get", "deployment"]:
+                            dep_name = args[4]
+                            if dep_name == "kwok-etcd":
+                                raise RuntimeError("etcd failed fast")
+                            with poll_lock:
+                                sibling_polls += 1
+                            not_ready = json.dumps(
+                                {"metadata": {"generation": 1}, "spec": {"replicas": 1}, "status": {"readyReplicas": 0}}
+                            )
+                            return subprocess.CompletedProcess(args, 0, stdout=not_ready, stderr="")
+                        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+                    ext_cancel = threading.Event() if use_external_cancel else None
+                    safety_timer = threading.Timer(0.5, ext_cancel.set) if ext_cancel is not None else None
+                    if safety_timer is not None:
+                        safety_timer.start()
+                    try:
+                        with (
+                            mock.patch.object(mgr, "ensure_pki", return_value=Path(tmp_str)),
+                            mock.patch.object(mgr, "prepare_tmp_deploy_dir", return_value=Path(tmp_str)),
+                            mock.patch.object(mgr, "host_kubectl", side_effect=fake_host_kubectl),
+                            redirect_stdout(io.StringIO()),
+                        ):
+                            t0 = time.monotonic()
+                            with self.assertRaisesRegex(RuntimeError, "etcd failed fast"):
+                                mgr.deploy_chamber(cancel_event=ext_cancel)
+                            elapsed = time.monotonic() - t0
+                        self.assertFalse(seen_blocking_rollout, "deploy_chamber used non-cancellable rollout status")
+                        self.assertLess(elapsed, 0.4, f"sibling waits did not cancel promptly ({elapsed:.2f}s)")
+                        if ext_cancel is not None:
+                            self.assertFalse(ext_cancel.is_set())
+                    finally:
+                        if safety_timer is not None:
+                            safety_timer.cancel()
+                        release_siblings.set()
+                        mgr.close()
+
+
 if __name__ == "__main__":
     unittest.main()

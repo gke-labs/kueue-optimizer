@@ -168,6 +168,35 @@ class ChamberDeployCancelledError(RuntimeError):
     """Raised when a chamber deployment aborts cooperatively because a sibling chamber failed."""
 
 
+class _CompositeCancelEvent:
+    """Cancellation view combining an optional external threading.Event with a local abort Event."""
+
+    def __init__(self, *events: threading.Event | None) -> None:
+        self._events = [ev for ev in events if ev is not None]
+
+    def is_set(self) -> bool:
+        return any(ev.is_set() for ev in self._events)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if len(self._events) == 1:
+            return self._events[0].wait(timeout)
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
+        while True:
+            if self.is_set():
+                return True
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return self.is_set()
+                step = min(0.05, rem)
+            else:
+                step = 0.05
+            if self._events[0].wait(step):
+                return True
+
+
 def _is_deployment_ready(dep_obj: dict[str, Any]) -> bool:
     if not dep_obj:
         return False
@@ -882,31 +911,31 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             flush=True,
         )
 
+        local_cancel = threading.Event()
+        eff_cancel: Any = (
+            _CompositeCancelEvent(cancel_event, local_cancel)
+            if cancel_event is not None
+            else local_cancel
+        )
+
         def _wait_one_deployment(dep: str) -> None:
-            _check_cancelled()
+            if eff_cancel.is_set():
+                raise ChamberDeployCancelledError(
+                    f"Chamber deployment in '{self.chamber_namespace}' cancelled."
+                )
             if dep == "deployment/kueue-controller-manager" and eff_fg_log:
-                self._wait_for_kueue_rollout_with_fg_recovery(base_dst, eff_fg_log, cancel_event=cancel_event)
+                self._wait_for_kueue_rollout_with_fg_recovery(base_dst, eff_fg_log, cancel_event=eff_cancel)
                 return
-            if cancel_event is not None:
-                self._wait_for_deployment_rollout_cancellable(dep, cancel_event=cancel_event, timeout_sec=300.0)
-                return
-            self.host_kubectl(
-                [
-                    "-n",
-                    self.chamber_namespace,
-                    "rollout",
-                    "status",
-                    "--timeout=300s",
-                    dep,
-                ],
-                timeout=320.0,
-                stream_output=True,
-            )
+            self._wait_for_deployment_rollout_cancellable(dep, cancel_event=eff_cancel, timeout_sec=300.0)
 
         with ThreadPoolExecutor(max_workers=len(CHAMBER_DEPLOYMENTS)) as pool:
             futs = [pool.submit(_wait_one_deployment, dep) for dep in CHAMBER_DEPLOYMENTS]
-            for fut in as_completed(futs):
-                fut.result()
+            try:
+                for fut in as_completed(futs):
+                    fut.result()
+            except BaseException:
+                local_cancel.set()
+                raise
 
     def write_local_kubeconfig(
         self,
