@@ -98,11 +98,58 @@ PLACEHOLDER_WORKER_KUBECONFIG_TEMPLATE = (
 _MAX_FEDERATION_POOL_WORKERS = 8
 
 
-def _validate_tcp_port(port: int, desc: str) -> int:
+def validate_tcp_port(port: int, desc: str) -> int:
+    """Validate that `port` is a valid TCP port (1..65535) and return it as an int."""
     p = int(port)
     if not (1 <= p <= 65535):
         raise ValueError(f"{desc} port {p} is outside valid TCP range (1..65535).")
     return p
+
+
+def allocate_federation_ports(
+    *,
+    manager_namespace: str,
+    worker_namespaces: list[str] | tuple[str, ...],
+    base_port: int = DEFAULT_APISERVER_PORT,
+    base_prometheus_port: int | None = None,
+    base_registry_port: int | None = None,
+) -> tuple[tuple[int, int, int], list[tuple[int, int, int]]]:
+    """Derive and collision-check `(apiserver_port, prometheus_port, registry_port)` for manager and workers."""
+    mgr_api_port = validate_tcp_port(base_port, "Manager apiserver")
+    mgr_prom_port = validate_tcp_port(
+        compute_prometheus_port(mgr_api_port, base_prometheus_port),
+        "Manager Prometheus",
+    )
+    mgr_reg_port = compute_registry_port(mgr_api_port, base_registry_port)
+
+    seen_ports: dict[int, str] = {}
+
+    def _claim_port(port: int, owner: str) -> None:
+        if port in seen_ports:
+            raise ValueError(
+                f"Port collision across MultiKueue federation: port {port} is assigned to both "
+                f"'{seen_ports[port]}' and '{owner}'. Adjust --base-port / --base-prometheus-port / --base-registry-port."
+            )
+        seen_ports[port] = owner
+
+    _claim_port(mgr_api_port, f"{manager_namespace} apiserver")
+    _claim_port(mgr_prom_port, f"{manager_namespace} prometheus")
+    _claim_port(mgr_reg_port, f"{manager_namespace} registry")
+
+    worker_ports: list[tuple[int, int, int]] = []
+    for idx, w_ns in enumerate(worker_namespaces, start=1):
+        w_api_port = validate_tcp_port(mgr_api_port + idx, f"Worker {idx} apiserver")
+        w_prom_port = validate_tcp_port(
+            compute_prometheus_port(w_api_port, mgr_prom_port + idx),
+            f"Worker {idx} Prometheus",
+        )
+        w_reg_port = compute_registry_port(w_api_port, mgr_reg_port + idx)
+        _claim_port(w_api_port, f"{w_ns} apiserver")
+        _claim_port(w_prom_port, f"{w_ns} prometheus")
+        _claim_port(w_reg_port, f"{w_ns} registry")
+        worker_ports.append((w_api_port, w_prom_port, w_reg_port))
+
+    return (mgr_api_port, mgr_prom_port, mgr_reg_port), worker_ports
 
 
 @dataclass(frozen=True)
@@ -296,26 +343,8 @@ def build_multikueue_topology(
             f"Expected {worker_count} worker cluster name(s), got {len(worker_cluster_names)}: {list(worker_cluster_names)}"
         )
 
-    mgr_api_port = _validate_tcp_port(base_port, "Manager apiserver")
-    mgr_prom_port = _validate_tcp_port(compute_prometheus_port(mgr_api_port, base_prometheus_port), "Manager Prometheus")
-    mgr_reg_port = compute_registry_port(mgr_api_port, base_registry_port)
-
-    seen_ports: dict[int, str] = {}
-
-    def _claim_port(port: int, owner: str) -> None:
-        if port in seen_ports:
-            raise ValueError(
-                f"Port collision across MultiKueue federation: port {port} is assigned to both "
-                f"'{seen_ports[port]}' and '{owner}'. Adjust --base-port / --base-prometheus-port / --base-registry-port."
-            )
-        seen_ports[port] = owner
-
-    _claim_port(mgr_api_port, f"{mgr_ns} apiserver")
-    _claim_port(mgr_prom_port, f"{mgr_ns} prometheus")
-    _claim_port(mgr_reg_port, f"{mgr_ns} registry")
-
     pad_width = 3 if worker_count >= 100 else 2
-    workers: list[MultiKueueWorkerSpec] = []
+    worker_meta: list[tuple[str, str, str]] = []
     seen_ns: set[str] = {mgr_ns}
     seen_clusters: set[str] = set()
     for idx in range(1, worker_count + 1):
@@ -336,32 +365,31 @@ def build_multikueue_topology(
         if w_ns in seen_ns:
             raise ValueError(f"Duplicate chamber namespace across federation: '{w_ns}'")
         seen_ns.add(w_ns)
-
-        w_api_port = _validate_tcp_port(mgr_api_port + idx, f"Worker {idx} apiserver")
-        w_prom_port = _validate_tcp_port(
-            compute_prometheus_port(w_api_port, mgr_prom_port + idx),
-            f"Worker {idx} Prometheus",
-        )
-        w_reg_port = compute_registry_port(w_api_port, mgr_reg_port + idx)
-        _claim_port(w_api_port, f"{w_ns} apiserver")
-        _claim_port(w_prom_port, f"{w_ns} prometheus")
-        _claim_port(w_reg_port, f"{w_ns} registry")
-
         sec_name = validate_dns_label(f"multikueue-{c_name}-kubeconfig", f"worker-{idx} secret name")
-        workers.append(
-            MultiKueueWorkerSpec(
-                cluster_name=c_name,
-                chamber_namespace=w_ns,
-                apiserver_port=w_api_port,
-                prometheus_port=w_prom_port,
-                registry_port=w_reg_port,
-                secret_name=sec_name,
-                node_count=int(nodes_per_worker),
-                node_cpu=int(node_cpu),
-                node_memory_gb=int(node_memory_gb),
-                node_pods=int(node_pods),
-            )
+        worker_meta.append((c_name, w_ns, sec_name))
+
+    (mgr_api_port, mgr_prom_port, mgr_reg_port), worker_ports = allocate_federation_ports(
+        manager_namespace=mgr_ns,
+        worker_namespaces=[w_ns for _c, w_ns, _sec in worker_meta],
+        base_port=base_port,
+        base_prometheus_port=base_prometheus_port,
+        base_registry_port=base_registry_port,
+    )
+    workers = [
+        MultiKueueWorkerSpec(
+            cluster_name=c_name,
+            chamber_namespace=w_ns,
+            apiserver_port=w_api_port,
+            prometheus_port=w_prom_port,
+            registry_port=w_reg_port,
+            secret_name=sec_name,
+            node_count=int(nodes_per_worker),
+            node_cpu=int(node_cpu),
+            node_memory_gb=int(node_memory_gb),
+            node_pods=int(node_pods),
         )
+        for (c_name, w_ns, sec_name), (w_api_port, w_prom_port, w_reg_port) in zip(worker_meta, worker_ports)
+    ]
 
     return MultiKueueTopology(
         manager_namespace=mgr_ns,

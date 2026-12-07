@@ -46,6 +46,7 @@ from chamber.multikueue import (
     create_multikueue_federation,
     managed_multikueue_chambers,
     query_multikueue_status,
+    validate_tcp_port,
 )
 from chamber.parsers import normalize_queueing_strategy, parse_duration_seconds
 from chamber.yaml_utils import docs_to_pretty_yaml
@@ -121,8 +122,6 @@ CLUSTER_OUTAGE_ANNOTATION = "kueue-optimizer.gke.io/cluster-outage"
 # when Kueue deletes and re-creates a Workload under the same name and must not end the replay early.
 VANISHED_WORKLOAD_GRACE_SEC = 10.0
 _MAX_APPLY_BATCH_CHUNK = 200
-_MIN_TCP_PORT = 1
-_MAX_TCP_PORT = 65535
 
 # (namespace, kind, applied name, incarnation_index); legacy 3-tuples without incarnation are also accepted.
 _OwnerKey = tuple[str, str, str, int] | tuple[str, str, str]
@@ -1711,12 +1710,6 @@ def _namespace_explicitly_set(raw_argv: list[str] | None) -> bool:
     return False
 
 
-def _validate_tcp_port(port: int, label: str) -> int:
-    if port < _MIN_TCP_PORT or port > _MAX_TCP_PORT:
-        raise ValueError(f"{label} must be between {_MIN_TCP_PORT} and {_MAX_TCP_PORT}, got {port}.")
-    return port
-
-
 def _chamber_address_args(
     args: argparse.Namespace,
     *,
@@ -1732,7 +1725,7 @@ def _chamber_address_args(
         prefix = DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX
 
     raw_base_port = args.base_port if args.base_port is not None else args.port
-    base_port = _validate_tcp_port(int(raw_base_port), "--base-port / --port")
+    base_port = validate_tcp_port(int(raw_base_port), "--base-port / --port")
 
     base_prom_alias = getattr(args, "base_prometheus_port", None)
     if base_prom_alias is not None and args.prometheus_port is not None and int(base_prom_alias) != int(args.prometheus_port):
@@ -1741,7 +1734,7 @@ def _chamber_address_args(
         )
     eff_prom = base_prom_alias if base_prom_alias is not None else args.prometheus_port
     if eff_prom is not None:
-        eff_prom = _validate_tcp_port(int(eff_prom), "--base-prometheus-port / --prometheus-port")
+        eff_prom = validate_tcp_port(int(eff_prom), "--base-prometheus-port / --prometheus-port")
 
     base_reg_alias = getattr(args, "base_registry_port", None)
     if base_reg_alias is not None and args.registry_port is not None and int(base_reg_alias) != int(args.registry_port):
@@ -1750,7 +1743,7 @@ def _chamber_address_args(
         )
     eff_reg = base_reg_alias if base_reg_alias is not None else args.registry_port
     if eff_reg is not None:
-        eff_reg = _validate_tcp_port(int(eff_reg), "--base-registry-port / --registry-port")
+        eff_reg = validate_tcp_port(int(eff_reg), "--base-registry-port / --registry-port")
 
     return {
         "namespace_prefix": validate_dns_label(prefix, "namespace prefix"),
