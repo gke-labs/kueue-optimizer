@@ -471,6 +471,7 @@ def compute_histogram_deltas_by_group(
             if desc not in reset_warnings:
                 reset_warnings.append(desc)
 
+        delta_le_map: dict[float, float] | None = None
         if end_b_map:
             base_b_map = {} if is_reset else start_b_map
             delta_le_map = {
@@ -492,6 +493,10 @@ def compute_histogram_deltas_by_group(
             delta_c = max(0.0, end_c - start_c)
             group_cnts[gkey] = group_cnts.get(gkey, 0.0) + delta_c
             all_cnt += delta_c
+        elif delta_le_map:
+            fallback_c = delta_le_map.get(math.inf, max(delta_le_map.values(), default=0.0))
+            group_cnts[gkey] = group_cnts.get(gkey, 0.0) + fallback_c
+            all_cnt += fallback_c
 
     def _sum_monotonic_series(
         series_maps: list[dict[float, float]],

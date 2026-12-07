@@ -1353,6 +1353,31 @@ class TestMetricsRound3Fixes(unittest.TestCase):
         self.assertAlmostEqual(res_multi.eff_res_sec[self.TPU], 200.0, places=6)
         self.assertAlmostEqual(res_multi.full_res_sec[self.TPU], 200.0, places=6)
 
+    def test_F4_histogram_missing_count_falls_back_to_inf_bucket_in_all_row(self) -> None:
+        """F4: Section 5.2 ALL row falls back to +Inf bucket delta when a series lacks _count."""
+        end_by_name = {
+            "kueue_admission_wait_time_seconds_bucket": [
+                {"metric": {"priority_class": "high", "le": "10"}, "value": [100, "5"]},
+                {"metric": {"priority_class": "high", "le": "+Inf"}, "value": [100, "5"]},
+                {"metric": {"priority_class": "low", "le": "10"}, "value": [100, "3"]},
+                {"metric": {"priority_class": "low", "le": "+Inf"}, "value": [100, "3"]},
+            ],
+            "kueue_admission_wait_time_seconds_sum": [
+                {"metric": {"priority_class": "high"}, "value": [100, "50"]},
+                {"metric": {"priority_class": "low"}, "value": [100, "30"]},
+            ],
+            # Intentionally omit _count for "low" while keeping _count for "high".
+            "kueue_admission_wait_time_seconds_count": [
+                {"metric": {"priority_class": "high"}, "value": [100, "5"]},
+            ],
+        }
+        rows = agg.report_aggregated_wait_time_by_priority(end_by_name, {})
+        by_prio = {r[0]: r for r in rows}
+        self.assertEqual(by_prio["high"][5], "5")
+        self.assertEqual(by_prio["low"][5], "3")
+        self.assertEqual(by_prio["ALL (Across All Priorities)"][5], "8")
+        self.assertEqual(by_prio["ALL (Across All Priorities)"][4], "10.00s")
+
 
 if __name__ == "__main__":
     unittest.main()
