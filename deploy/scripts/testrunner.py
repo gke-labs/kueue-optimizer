@@ -785,41 +785,45 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
     mgr = plan.mgr
     sc_cfg = bundle.kueue_configuration
 
-    scraper_bin: Path | None = None
-    scrape_out_raw = str(args.scrape_output_dir or "").strip()
-    if scrape_out_raw:
-        scraper_bin = resolve_scraper_binary(args.scraper_bin)
+    try:
+        scraper_bin: Path | None = None
+        scrape_out_raw = str(args.scrape_output_dir or "").strip()
+        if scrape_out_raw:
+            scraper_bin = resolve_scraper_binary(args.scraper_bin)
 
-    banner_fs = mgr.detect_live_fair_sharing_enabled() if args.skip_chamber_deploy else controller_cfg.enable_fair_sharing
-    print_scenario_outline(
-        bundle,
-        speedup=args.speedup,
-        enable_fair_sharing=banner_fs,
-        reused_chamber=args.skip_chamber_deploy,
-        wait_for_pods_ready=controller_cfg.wait_for_pods_ready,
-        fair_sharing_strategies=controller_cfg.fair_sharing_strategies,
-        admission_fair_sharing=controller_cfg.admission_fair_sharing,
-        config_from_scenario=sc_cfg is not None,
-    )
-    _announce_auto_scrape(args.scrape_interval, plan.auto_scrape_planned_sec)
-
-    has_dynamic_node_add = any(
-        ie.object_kind == "Node" and ie.event_type == "New" for ie in bundle.scheduled_infra_events
-    )
-    has_workloads = bool(
-        bundle.scheduled_workflows or bundle.initial_workloads or bundle.initial_deployments or bundle.initial_pods
-    )
-    # A 0-node trace with workloads and no post-t0 Node creation (for example replaying a MultiKueue
-    # management/ subdir directly in single-chamber mode) needs default KWOK nodes so pods can schedule.
-    use_default_nodes_fallback = (not bundle.nodes) and (not has_dynamic_node_add) and has_workloads
-    if use_default_nodes_fallback:
-        print(
-            "WARNING: infra.json defines 0 KWOK Nodes and no post-t0 Node creation events; "
-            "keeping default chamber KWOK Nodes so local workloads can schedule.",
-            file=sys.stderr,
-            flush=True,
+        banner_fs = mgr.detect_live_fair_sharing_enabled() if args.skip_chamber_deploy else controller_cfg.enable_fair_sharing
+        print_scenario_outline(
+            bundle,
+            speedup=args.speedup,
+            enable_fair_sharing=banner_fs,
+            reused_chamber=args.skip_chamber_deploy,
+            wait_for_pods_ready=controller_cfg.wait_for_pods_ready,
+            fair_sharing_strategies=controller_cfg.fair_sharing_strategies,
+            admission_fair_sharing=controller_cfg.admission_fair_sharing,
+            config_from_scenario=sc_cfg is not None,
         )
-    deploy_initial_nodes = None if use_default_nodes_fallback else bundle.nodes
+        _announce_auto_scrape(args.scrape_interval, plan.auto_scrape_planned_sec)
+
+        has_dynamic_node_add = any(
+            ie.object_kind == "Node" and ie.event_type == "New" for ie in bundle.scheduled_infra_events
+        )
+        has_workloads = bool(
+            bundle.scheduled_workflows or bundle.initial_workloads or bundle.initial_deployments or bundle.initial_pods
+        )
+        # A 0-node trace with workloads and no post-t0 Node creation (for example replaying a MultiKueue
+        # management/ subdir directly in single-chamber mode) needs default KWOK nodes so pods can schedule.
+        use_default_nodes_fallback = (not bundle.nodes) and (not has_dynamic_node_add) and has_workloads
+        if use_default_nodes_fallback:
+            print(
+                "WARNING: infra.json defines 0 KWOK Nodes and no post-t0 Node creation events; "
+                "keeping default chamber KWOK Nodes so local workloads can schedule.",
+                file=sys.stderr,
+                flush=True,
+            )
+        deploy_initial_nodes = None if use_default_nodes_fallback else bundle.nodes
+    except BaseException:
+        mgr.close()
+        raise
 
     should_cleanup_chamber = not args.no_cleanup
     with (

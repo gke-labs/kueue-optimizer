@@ -7220,6 +7220,21 @@ class TestC42C30C59ReadmeAndCliValidation(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(captured_initial_window, [0.0])
 
+    def test_execute_single_chamber_run_closes_manager_on_pre_chamber_failure(self) -> None:
+        demo_dir = str(REPO_ROOT / "testscenarios" / "demo")
+        with mock.patch.object(ChamberManager, "close") as m_close:
+            with self.assertRaisesRegex(RuntimeError, "cluster-scraper binary not found"):
+                testrunner.main(
+                    [
+                        demo_dir,
+                        "--scrape-output-dir",
+                        "/tmp/unused-scrape-out",
+                        "--scraper-bin",
+                        "/nonexistent/cluster-scraper-bin",
+                    ]
+                )
+        m_close.assert_called_once()
+
 
 class ReadmeGeneratorAndSelfTestIntegrityTests(unittest.TestCase):
     """Regression tests for README analysis (G1, G3, G4) and self-test suite generation/checks (G2, G5, G6, G7)."""
