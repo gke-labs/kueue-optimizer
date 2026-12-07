@@ -9500,6 +9500,104 @@ class ReviewR3ToolingRegressionTests(unittest.TestCase):
             self.assertEqual([w.name for w in analysis.admitted_at_start_wfs], ["t0-running-job"])
             self.assertEqual([w.name for w in analysis.unadmitted_wfs], ["queued-job"])
 
+    def test_F4_extract_workflow_priority_supports_job_deployment_and_pod(self) -> None:
+        from scenario_readme import analyze_scenario
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "mixed-kind-priorities"
+            sc_dir.mkdir()
+            t0 = "2026-10-30T12:00:00Z"
+            t1 = "2026-10-30T12:00:10Z"
+            t2 = "2026-10-30T12:00:20Z"
+            node_obj = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "n0", "labels": {"kubernetes.io/hostname": "n0"}},
+                "status": {"capacity": {"cpu": "16", "memory": "32Gi", "pods": "110"}},
+            }
+            ns_obj = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "ai-lab"}}
+            wpc_high = {
+                "apiVersion": "kueue.x-k8s.io/v1beta1",
+                "kind": "WorkloadPriorityClass",
+                "metadata": {"name": "high-prio"},
+                "value": 1000,
+            }
+            wpc_med = {
+                "apiVersion": "kueue.x-k8s.io/v1beta1",
+                "kind": "WorkloadPriorityClass",
+                "metadata": {"name": "med-prio"},
+                "value": 500,
+            }
+            (sc_dir / "infra.json").write_text(
+                "\n".join(
+                    json.dumps({"timestamp": t0, "eventType": "New", "payload": obj})
+                    for obj in (node_obj, ns_obj, wpc_high, wpc_med)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            job_obj = {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {"name": "j-prio", "namespace": "ai-lab", "labels": {"kueue.x-k8s.io/queue-name": "lq"}},
+                "spec": {
+                    "suspend": True,
+                    "template": {
+                        "spec": {
+                            "priorityClassName": "high-prio",
+                            "restartPolicy": "Never",
+                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "1Gi"}}}],
+                        }
+                    },
+                },
+            }
+            dep_obj = {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "dep-prio", "namespace": "ai-lab", "labels": {"kueue.x-k8s.io/queue-name": "lq"}},
+                "spec": {
+                    "replicas": 2,
+                    "selector": {"matchLabels": {"app": "dep-prio"}},
+                    "template": {
+                        "metadata": {"labels": {"app": "dep-prio"}},
+                        "spec": {
+                            "priorityClassName": "med-prio",
+                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}],
+                        },
+                    },
+                },
+            }
+            (sc_dir / "workflows.json").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "timestamp": t1,
+                                "eventType": "New",
+                                "workloadState": "NotAdmitted",
+                                "payload": {"objectKind": "Job", "name": "j-prio", "namespace": "ai-lab", "object": job_obj},
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t2,
+                                "eventType": "New",
+                                "workloadState": "NotAdmitted",
+                                "payload": {"objectKind": "Deployment", "name": "dep-prio", "namespace": "ai-lab", "object": dep_obj},
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (sc_dir / "execution-time.json").write_text("", encoding="utf-8")
+
+            analysis = analyze_scenario(sc_dir)
+            prios = {w.name: (w.priority_class, w.priority_value) for w in analysis.unadmitted_wfs}
+            self.assertEqual(prios["j-prio"], ("high-prio", 1000))
+            self.assertEqual(prios["dep-prio"], ("med-prio", 500))
+
 
 if __name__ == "__main__":
     unittest.main()

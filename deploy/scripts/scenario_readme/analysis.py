@@ -43,6 +43,7 @@ from chamber.scenario import (
     has_kueue_queue_or_domain,
     index_execution_times,
     is_child_workflow_owned_by_tracked_parent,
+    iter_workflow_pod_templates,
 )
 from chamber.yaml_utils import load_jsonl_events
 from runner.validation import MAX_K8S_NAME_LEN, SYSTEM_NAMESPACES, _extract_existing_pod_exec_seconds
@@ -752,6 +753,7 @@ def _extract_workflow_priority(
     labels: dict[str, Any],
     annotations: dict[str, Any],
     priority_value_by_name: dict[str, int],
+    kind: str | None = None,
 ) -> tuple[str, int]:
     pc_name = str(
         labels.get("kueue.x-k8s.io/priority-class")
@@ -759,11 +761,10 @@ def _extract_workflow_priority(
         or ""
     ).strip()
     if not pc_name:
-        spec = obj.get("spec") or {}
-        for rj in spec.get("replicatedJobs") or []:
-            p_spec = (((rj.get("template") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}
+        for tpl in iter_workflow_pod_templates(obj, kind):
+            p_spec = (tpl.template.get("spec") or {}) if isinstance(tpl.template, dict) else {}
             if p_spec.get("priorityClassName"):
-                pc_name = str(p_spec["priorityClassName"])
+                pc_name = str(p_spec["priorityClassName"]).strip()
                 break
     if not pc_name:
         pc_name = "<default>"
@@ -1166,7 +1167,7 @@ def _parse_workflows(
             or annotations.get("kueue.x-k8s.io/queue-name")
             or "<none>"
         )
-        pc_name, pc_val = _extract_workflow_priority(obj, labels, annotations, priority_value_by_name)
+        pc_name, pc_val = _extract_workflow_priority(obj, labels, annotations, priority_value_by_name, kind)
         podset_shapes = extract_workflow_podset_shapes(obj, kind)
         total_pods, total_reqs, per_pod_reqs = extract_workflow_pods_and_requests(obj, kind)
         desired_replicas, ready_replicas, per_pod_reqs = _extract_replica_counts(obj, pl, kind, per_pod_reqs)
