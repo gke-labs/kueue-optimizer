@@ -9357,5 +9357,49 @@ class TestFullAnonymizationAndDictionary(unittest.TestCase):
             self.assertEqual(round(ab.scheduled_workflows[0].execution_duration_sec, 1), 11.0)
 
 
+class ReviewR3ToolingRegressionTests(unittest.TestCase):
+    """Regression tests for review-r3 tooling fixes across scenario_readme, demo, and TESTRUNNER.md."""
+
+    def test_F2_hugepages_excluded_from_accelerator_classification(self) -> None:
+        from scenario_readme import analyze_scenario, describe_node_group
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "hugepages-cpu"
+            sc_dir.mkdir()
+            node_obj = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "hp-node-0", "labels": {"kubernetes.io/hostname": "hp-node-0"}},
+                "status": {
+                    "capacity": {
+                        "cpu": "16",
+                        "memory": "64Gi",
+                        "pods": "110",
+                        "ephemeral-storage": "100Gi",
+                        "hugepages-2Mi": "1Gi",
+                        "hugepages-1Gi": "0",
+                    },
+                    "allocatable": {
+                        "cpu": "15",
+                        "memory": "60Gi",
+                        "pods": "110",
+                        "hugepages-2Mi": "1Gi",
+                    },
+                },
+            }
+            (sc_dir / "infra.json").write_text(
+                json.dumps({"timestamp": "2026-10-30T12:00:00Z", "eventType": "New", "payload": node_obj}) + "\n",
+                encoding="utf-8",
+            )
+            (sc_dir / "workflows.json").write_text("", encoding="utf-8")
+            (sc_dir / "execution-time.json").write_text("", encoding="utf-8")
+
+            analysis = analyze_scenario(sc_dir)
+            self.assertEqual(analysis.accel_resources, [])
+            self.assertIsNone(analysis.primary_accel_resource)
+            self.assertEqual(analysis.primary_sat_resource, "cpu")
+            self.assertNotIn("hugepages", describe_node_group(node_obj, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

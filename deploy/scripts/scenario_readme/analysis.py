@@ -200,7 +200,7 @@ def describe_node_group(
         accel_res = [
             f"{v}x {k}"
             for k, v in sorted(cap.items())
-            if k not in ("cpu", "memory", "pods", "ephemeral-storage")
+            if not _is_non_accel_resource(k)
         ]
         cpu_s = cap.get("cpu", "?")
         mem_s = cap.get("memory", "?")
@@ -209,6 +209,15 @@ def describe_node_group(
         else:
             parts.append(f"CPU Node ({cpu_s} CPU, {mem_s} RAM)")
     return f"Group {group_idx + 1}: " + " / ".join(parts)
+
+
+_BASE_NODE_RESOURCE_KEYS: tuple[str, ...] = ("cpu", "memory", "pods", "ephemeral-storage")
+
+
+def _is_non_accel_resource(resource_key: str) -> bool:
+    """Return True for base scalar node resources and Linux hugepages capacity keys."""
+    rk = str(resource_key)
+    return rk in _BASE_NODE_RESOURCE_KEYS or rk.startswith("hugepages-")
 
 
 def extract_rg_totals(obj_spec: dict[str, Any]) -> tuple[dict[str, float], dict[str, str], dict[str, str], list[str]]:
@@ -652,7 +661,7 @@ def _classify_nodes(nodes_by_name: dict[str, dict[str, Any]]) -> dict[str, Any]:
             cluster_alloc[rk] += parse_k8s_quantity(rv, rk)
 
     accel_resources = sorted(
-        rk for rk in cluster_cap.keys() if rk not in ("cpu", "memory", "pods", "ephemeral-storage")
+        rk for rk in cluster_cap.keys() if not _is_non_accel_resource(rk)
     )
     primary_accel_resource = accel_resources[0] if accel_resources else None
     ordered_res_keys = ["cpu", "memory", "pods"] + [
@@ -1253,7 +1262,7 @@ def _canonical_profile_from_reqs(reqs: dict[str, float]) -> tuple[tuple[str, flo
 def _canonical_accel_profile_from_reqs(reqs: dict[str, float]) -> tuple[tuple[str, float], ...]:
     items: list[tuple[str, float]] = []
     for rk, rv in sorted(reqs.items()):
-        if rk in ("cpu", "memory", "pods", "ephemeral-storage") or str(rk).startswith("hugepages-"):
+        if _is_non_accel_resource(rk):
             continue
         val = round(float(rv), 6)
         if val > 0.0:
