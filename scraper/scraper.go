@@ -1874,30 +1874,6 @@ func isOlderRV(candRV, cachedRV string) bool {
 	return candNum < cachedNum
 }
 
-func isOlderOrEqualRV(candRV, refRV string) bool {
-	if candRV == "" || refRV == "" || candRV == "0" || refRV == "0" {
-		return false
-	}
-	candNum, err1 := strconv.ParseUint(candRV, 10, 64)
-	refNum, err2 := strconv.ParseUint(refRV, 10, 64)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return candNum <= refNum
-}
-
-func isNewerRV(candRV, refRV string) bool {
-	if candRV == "" || refRV == "" || candRV == "0" || refRV == "0" {
-		return false
-	}
-	candNum, err1 := strconv.ParseUint(candRV, 10, 64)
-	refNum, err2 := strconv.ParseUint(refRV, 10, 64)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return candNum > refNum
-}
-
 func extractResourceVersionFromPayload(payload any) string {
 	m, ok := payload.(map[string]any)
 	if !ok {

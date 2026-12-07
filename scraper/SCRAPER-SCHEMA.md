@@ -192,7 +192,7 @@ To guarantee strict data hygiene, **no other pod fields are ever written to `inf
 | `apiVersion` | `string` | **Yes** | Always `"v1"`. |
 | `kind` | `string` | **Yes** | Always `"Pod"`. |
 | `name` | `string` | **Yes** | Pod name (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). |
-| `namespace` | `string` | **Yes** | Plain (unhashed) namespace name. |
+| `namespace` | `string` | **Yes** | Namespace name (plain under `--hash-names`; `h-<32-hex>` HMAC-SHA256 hash for non-system namespaces under `--full-anonymization`). |
 | `placement` | `string` | **Yes** | Plain (unhashed) node name (`spec.nodeName`) where the pod is scheduled and running. |
 | `resourceRequest` | `map[string]Quantity` | **Yes** | Effective pod resource requests (e.g., `{"cpu": "1", "memory": "11Gi"}`). Computed from the pod spec with `resource.PodRequests` from `k8s.io/component-helpers`, the helper kube-scheduler uses to fit a pending pod:<br>$\text{Request}(r) = \max\Big(\sum_{c \in \text{Containers}} \text{Container}_c(r) + \sum_{s \in \text{Sidecars}} \text{Sidecar}_s(r),\; \max_{i \in \text{Init}}\big(\text{Init}_i(r) + \sum_{s \in \text{Sidecars listed before } i} \text{Sidecar}_s(r)\big)\Big) + \text{PodOverhead}(r)$<br>$\text{Sidecars}$ are the init containers with `restartPolicy: Always`, and $\text{Init}$ are the other init containers, in `spec.initContainers` order. When pod-level `spec.resources.requests` sets a resource, that value replaces the $\max$ term for it. |
 | `schedulingTime` | `string` (RFC3339 UTC) | Optional | Timestamp when the pod was scheduled onto its node, extracted from the `PodScheduled` condition's `lastTransitionTime` (falling back to `status.startTime` or `metadata.creationTimestamp`). Preserved across later pod status updates. |
@@ -254,9 +254,9 @@ stateDiagram-v2
 | :--- | :--- | :--- | :--- |
 | `objectKind` | `string` | **Yes** | One of `"Job"`, `"JobSet"`, `"LeaderWorkerSet"`, `"Deployment"`, `"RayJob"`, `"RayCluster"`, `"Pod"`. |
 | `name` | `string` | **Yes** | Workflow object name (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). |
-| `namespace` | `string` | **Yes** | Plain (unhashed) namespace name. |
+| `namespace` | `string` | **Yes** | Namespace name (plain under `--hash-names`; `h-<32-hex>` HMAC-SHA256 hash for non-system namespaces under `--full-anonymization`). |
 | `creationTime` | `string` (RFC3339 UTC) | **Yes** | `metadata.creationTimestamp` of the workflow object. |
-| `localQueueName` | `string` | **Yes** | Plain (unhashed) Kueue `LocalQueue` name extracted from `kueue.x-k8s.io/queue-name` (on the object's labels/annotations, pod template labels, or inherited from the parent `JobSet`/`RayJob` for child `Job`s/`RayCluster`s). Empty string `""` if the object is not associated with a Kueue queue. |
+| `localQueueName` | `string` | **Yes** | Kueue `LocalQueue` name extracted from `kueue.x-k8s.io/queue-name` (on the object's labels/annotations, pod template labels, or inherited from the parent `JobSet`/`RayJob` for child `Job`s/`RayCluster`s; plain under `--hash-names`, `h-<32-hex>` hashed under `--full-anonymization`). Empty string `""` if the object is not associated with a Kueue queue. |
 | `workloadName` | `string` | Optional | Kueue `Workload` name backing this workflow (from `kueue.x-k8s.io/prebuilt-workload-name` on MultiKueue worker objects, or resolved from observed `Workload`s; hashed to `h-<32-hex>` when `--hash-names` is enabled). |
 | `prebuiltWorkloadName` | `string` | Optional | Prebuilt `Workload` name referenced via `kueue.x-k8s.io/prebuilt-workload-name` on worker cluster objects (hashed when `--hash-names` is enabled). Matches the management `Workload`'s `workloadName`. |
 | `managedBy` | `string` | Optional | External controller delegation field (`spec.managedBy` on `Job`, `JobSet`, `RayJob`, `RayCluster`, e.g., `"kueue.x-k8s.io/multikueue"` on management cluster submissions). |
@@ -357,12 +357,12 @@ stateDiagram-v2
 | `executionType` | `string` | On execution completion | `"Partial"` on `"PartialExecution"` events; `"Full"` on `"FullExecution"` events; omitted on `"Admitted"` events. |
 | `workloadName` | `string` | **Yes** | Kueue `Workload` object name (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). In MultiKueue, management and worker `Workload`s share the exact same `(namespace, workloadName)`. |
 | `workloadUID` | `string` | Optional | Kueue `Workload` `metadata.uid` (hashed to `h-<32-hex>` when `--hash-names` is enabled). |
-| `namespace` | `string` | **Yes** | Plain (unhashed) namespace name. |
+| `namespace` | `string` | **Yes** | Namespace name (plain under `--hash-names`; `h-<32-hex>` HMAC-SHA256 hash for non-system namespaces under `--full-anonymization`). |
 | `ownerKind` | `string` | Optional | Kind of the owning workflow object (e.g., `"JobSet"`, `"Job"`, `"LeaderWorkerSet"`, `"Deployment"`, `"RayJob"`, `"RayCluster"`, `"Pod"`). Note: on MultiKueue worker clusters before the remote owner object is synced by `SyncJob`, owner fields are optional and automatically backfilled when the remote owner appears. |
 | `ownerName` | `string` | Optional | Name of the owning workflow object (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). |
 | `ownerAPIVersion` | `string` | Optional | API group/version of the owning workflow object (e.g., `"jobset.x-k8s.io/v1alpha2"`). |
-| `localQueueName` | `string` | Optional | Plain (unhashed) `LocalQueue` name (`workload.spec.queueName`). |
-| `clusterQueueName` | `string` | Optional | Plain (unhashed) `ClusterQueue` name (`workload.status.admission.clusterQueue`). |
+| `localQueueName` | `string` | Optional | Kueue `LocalQueue` name (`workload.spec.queueName`; plain under `--hash-names`, `h-<32-hex>` hashed under `--full-anonymization`). |
+| `clusterQueueName` | `string` | Optional | Kueue `ClusterQueue` name (`workload.status.admission.clusterQueue`; plain under `--hash-names`, `h-<32-hex>` hashed under `--full-anonymization`). |
 | `assignedClusterName` | `string` | Optional | Plain worker cluster name (`workload.status.clusterName`) selected by MultiKueue on the management cluster. Preserved on the eviction `PartialExecution` event itself, then cleared once eviction is recorded and `workload.status.clusterName` is cleared for failover (so `assignedClusterName` and `nominatedClusterNames` are never stale-co-emitted). |
 | `nominatedClusterNames` | `string[]` | Optional | Plain candidate worker cluster names (`workload.status.nominatedClusterNames`) nominated by MultiKueue on the management cluster. |
 | `multiKueueOrigin` | `string` | Optional | Controller origin label (`kueue.x-k8s.io/multikueue-origin`) present on MultiKueue worker `Workload`s. |
