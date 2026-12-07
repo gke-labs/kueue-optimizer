@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -47,6 +47,7 @@ from chamber.constants import (
     NODEPORT_MIN,
     REQUIRED_KWOK_CRDS,
     RESERVED_WORKER_CLUSTER_NAMES,
+    SYSTEM_NAMESPACES,
     validate_dns_label,
 )
 from chamber.lifecycle import (
@@ -1029,30 +1030,150 @@ def wait_for_multikueue_ready(
     )
 
 
-def _wait_collection_empty(
+def _meta_name(doc: dict[str, Any]) -> str:
+    return str((doc.get("metadata") or {}).get("name") or "")
+
+
+def _run_parallel(fn: Callable[[Any], Any], items: Iterable[Any]) -> list[Any]:
+    """Run `fn` concurrently over `items`; preserves input order and propagates the first exception."""
+    todo = list(items)
+    if not todo:
+        return []
+    if len(todo) == 1:
+        return [fn(todo[0])]
+    with ThreadPoolExecutor(max_workers=min(24, len(todo))) as pool:
+        return list(pool.map(fn, todo))
+
+
+def _delete_collection_by_path(
+    mgr: ChamberManager,
+    list_path: str,
+    delete_path_fn: Callable[[dict[str, Any]], str | None],
+) -> int:
+    """List items at `list_path` and delete each matching object over HTTPS; returns deleted count."""
+    items = mgr.list_items(list_path)
+    if not items:
+        return 0
+    paths = [p for obj in items if (p := delete_path_fn(obj))]
+    if not paths:
+        return 0
+    _run_parallel(lambda p: mgr.api_delete(p, ignore_not_found=True), paths)
+    return len(paths)
+
+
+def wait_collection_empty(
     mgr: ChamberManager,
     list_path: str,
     *,
-    timeout_sec: float = 20.0,
-) -> None:
-    """Poll until a Kubernetes collection returns 0 items (allowing Kueue finalizer removal)."""
+    predicate: Callable[[dict[str, Any]], bool] | None = None,
+    timeout_sec: float = 15.0,
+    warn_label: str | None = None,
+) -> bool:
+    """Poll until `list_path` has no items matching `predicate` (or `timeout_sec` expires)."""
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
     while True:
         items = mgr.list_items(list_path)
-        if items is None or len(items) == 0:
-            return
+        if items is not None:
+            matched = [it for it in items if (predicate(it) if predicate is not None else True)]
+            if not matched:
+                return True
         if time.monotonic() >= deadline:
-            return
+            if warn_label:
+                print(
+                    f"    WARNING: Timed out after {timeout_sec:.0f}s waiting for {warn_label} to clear in chamber "
+                    f"'{mgr.chamber_namespace}'; remaining objects may block downstream deletion.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return False
         time.sleep(0.25)
 
 
 _CLEANUP_EXCLUDED_SYSTEM_NAMESPACES: frozenset[str] = CORE_SYSTEM_NAMESPACES
 
 
+def clear_manager_multikueue_crs(
+    mgr: ChamberManager,
+    *,
+    known_secret_names: Iterable[str] = (),
+    delete_all_queues: bool = True,
+    admission_check_name: str | None = None,
+    multikueue_config_name: str | None = None,
+    worker_cluster_names: Iterable[str] = (),
+    wait_timeout_sec: float = 15.0,
+    delete_cluster_queues_first: bool = False,
+) -> None:
+    """Delete MultiKueue CRs and worker kubeconfig Secrets on a management chamber via HTTPS."""
+    api = "/apis/kueue.x-k8s.io/v1beta2"
+    if delete_all_queues:
+        if delete_cluster_queues_first:
+            cq_path = f"{api}/clusterqueues"
+            if _delete_collection_by_path(
+                mgr,
+                cq_path,
+                lambda o: f"{cq_path}/{_meta_name(o)}" if _meta_name(o) else None,
+            ):
+                wait_collection_empty(
+                    mgr,
+                    cq_path,
+                    timeout_sec=min(wait_timeout_sec, 15.0),
+                    warn_label="ClusterQueues",
+                )
+        for col in ("admissionchecks", "multikueueconfigs", "multikueueclusters"):
+            list_path = f"{api}/{col}"
+            if _delete_collection_by_path(
+                mgr,
+                list_path,
+                lambda o, lp=list_path: f"{lp}/{_meta_name(o)}" if _meta_name(o) else None,
+            ):
+                wait_collection_empty(
+                    mgr,
+                    list_path,
+                    timeout_sec=min(wait_timeout_sec, 10.0),
+                    warn_label=col,
+                )
+
+        secret_names: set[str] = {str(s) for s in known_secret_names if s}
+        for secret in mgr.list_items("/api/v1/namespaces/kueue-system/secrets") or []:
+            meta = secret.get("metadata") or {}
+            name = str(meta.get("name") or "")
+            if not name:
+                continue
+            part_of = (meta.get("labels") or {}).get("app.kubernetes.io/part-of")
+            if (
+                name in secret_names
+                or part_of in (MULTIKUEUE_PART_OF_LABEL_VALUE, "kueue-optimizer-testrunner")
+                or name.startswith("multikueue-")
+                or name.endswith("-kubeconfig")
+                or (name.startswith("mk-") and name.endswith("-kc"))
+            ):
+                secret_names.add(name)
+        for sn in sorted(secret_names):
+            mgr.api_delete(f"/api/v1/namespaces/kueue-system/secrets/{sn}", ignore_not_found=True)
+        return
+
+    if admission_check_name:
+        mgr.api_delete(f"{api}/admissionchecks/{admission_check_name}", ignore_not_found=True)
+    if multikueue_config_name:
+        mgr.api_delete(f"{api}/multikueueconfigs/{multikueue_config_name}", ignore_not_found=True)
+    for cname in worker_cluster_names:
+        mgr.api_delete(f"{api}/multikueueclusters/{cname}", ignore_not_found=True)
+
+    scoped_secrets: set[str] = {str(s) for s in known_secret_names if s}
+    lbl_sel = quote(f"app.kubernetes.io/part-of={MULTIKUEUE_PART_OF_LABEL_VALUE}", safe="")
+    for sec in mgr.list_items(f"/api/v1/namespaces/kueue-system/secrets?labelSelector={lbl_sel}") or []:
+        sn = _meta_name(sec)
+        if sn:
+            scoped_secrets.add(sn)
+    for sn in sorted(scoped_secrets):
+        mgr.api_delete(f"/api/v1/namespaces/kueue-system/secrets/{sn}", ignore_not_found=True)
+
+
 def cleanup_chamber_kueue_resources_via_api(
     mgr: ChamberManager,
     *,
     workload_namespace: str,
+    extra_namespaces: Iterable[str] = (),
     is_manager: bool = False,
     delete_all_queues: bool = False,
     cluster_queue_name: str | None = None,
@@ -1063,52 +1184,113 @@ def cleanup_chamber_kueue_resources_via_api(
     worker_cluster_names: tuple[str, ...] | list[str] = (),
     worker_secret_names: tuple[str, ...] | list[str] = (),
     delete_namespace: bool = False,
+    background_propagation: bool = False,
+    include_default_namespace: bool = False,
     wait_timeout_sec: float = 30.0,
 ) -> None:
     """Dependency-ordered HTTPS API cleanup of workloads, queues, and MultiKueue CRs (avoids finalizer deadlocks)."""
     api = "/apis/kueue.x-k8s.io/v1beta2"
     wl_ns = workload_namespace
 
-    # When delete_all_queues=True, clear workloads/owners/LocalQueues in every non-system namespace
-    # currently holding Kueue Workloads or LocalQueues so stale workloads in other namespaces from an
-    # earlier reused chamber run cannot hold ClusterQueue finalizers.
-    target_namespaces: set[str] = {wl_ns}
+    # When delete_all_queues=True, discover every non-system namespace in the chamber as well as any
+    # namespaces holding Kueue Workloads/LocalQueues so stale objects from prior reused-chamber runs
+    # cannot hold ClusterQueue or Topology finalizers.
+    target_namespaces: set[str] = set()
+    if wl_ns and wl_ns not in _CLEANUP_EXCLUDED_SYSTEM_NAMESPACES:
+        target_namespaces.add(wl_ns)
+    for ns in extra_namespaces:
+        if ns and ns not in _CLEANUP_EXCLUDED_SYSTEM_NAMESPACES:
+            target_namespaces.add(ns)
     if delete_all_queues:
+        for ns_obj in mgr.list_items("/api/v1/namespaces") or []:
+            ns_name = _meta_name(ns_obj)
+            if ns_name and ns_name not in SYSTEM_NAMESPACES:
+                target_namespaces.add(ns_name)
         for col in ("workloads", "localqueues"):
             for item in mgr.list_items(f"{api}/{col}") or []:
                 ns_val = str(((item.get("metadata") or {}).get("namespace")) or "").strip()
                 if ns_val and ns_val not in _CLEANUP_EXCLUDED_SYSTEM_NAMESPACES:
                     target_namespaces.add(ns_val)
+        if include_default_namespace:
+            target_namespaces.add("default")
+    sorted_nss = sorted(target_namespaces)
 
-    # 1. Delete workload owners & pods in target namespace(s)
-    for target_ns in sorted(target_namespaces):
-        for col_path in (
-            f"/apis/jobset.x-k8s.io/v1alpha2/namespaces/{target_ns}/jobsets",
-            f"/apis/batch/v1/namespaces/{target_ns}/jobs",
-            f"/apis/apps/v1/namespaces/{target_ns}/deployments",
-            f"/apis/apps/v1/namespaces/{target_ns}/statefulsets",
-            f"/api/v1/namespaces/{target_ns}/pods",
+    # 1. Delete workload objects in parent-before-child waves so controllers cannot recreate Jobs/Pods,
+    # then wait briefly for Pods to clear so Kueue drops Workload finalizers promptly.
+    bg = "?propagationPolicy=Background" if background_propagation else ""
+    delete_waves: tuple[tuple[str, ...], ...] = (
+        (
+            "/apis/jobset.x-k8s.io/v1alpha2/namespaces/{ns}/jobsets" + bg,
+            "/apis/apps/v1/namespaces/{ns}/deployments" + bg,
+            "/apis/apps/v1/namespaces/{ns}/statefulsets" + bg,
+        ),
+        (
+            "/apis/batch/v1/namespaces/{ns}/jobs" + bg,
+            "/apis/apps/v1/namespaces/{ns}/replicasets" + bg,
+        ),
+        ("/api/v1/namespaces/{ns}/pods",),
+    )
+    for wave in delete_waves:
+        _run_parallel(
+            lambda p: mgr.api_delete(p, ignore_not_found=True),
+            [tmpl.format(ns=ns) for ns in sorted_nss for tmpl in wave],
+        )
+    if delete_all_queues:
+        wait_collection_empty(
+            mgr,
+            "/api/v1/pods",
+            predicate=lambda p: str((p.get("metadata") or {}).get("namespace") or "default") in target_namespaces,
+            timeout_sec=min(wait_timeout_sec, 10.0),
+            warn_label="workload Pods",
+        )
+    elif wl_ns:
+        wait_collection_empty(mgr, f"/api/v1/namespaces/{wl_ns}/pods", timeout_sec=min(wait_timeout_sec, 10.0))
+
+    # 2. Delete Workloads and wait briefly so Kueue removes resource-in-use finalizers on queues/checks.
+    _run_parallel(
+        lambda ns: mgr.api_delete(f"{api}/namespaces/{ns}/workloads", ignore_not_found=True),
+        sorted_nss,
+    )
+    if delete_all_queues:
+        wait_collection_empty(
+            mgr,
+            f"{api}/workloads",
+            predicate=lambda w: str((w.get("metadata") or {}).get("namespace") or "default") in target_namespaces,
+            timeout_sec=min(wait_timeout_sec, 15.0),
+            warn_label="Workloads",
+        )
+    elif wl_ns:
+        wait_collection_empty(
+            mgr,
+            f"{api}/namespaces/{wl_ns}/workloads",
+            timeout_sec=min(wait_timeout_sec, 15.0),
+        )
+
+    # 3. Delete LocalQueues -> ClusterQueues -> wait for ClusterQueues to drain before AdmissionChecks/RFs.
+    if delete_all_queues:
+        _run_parallel(
+            lambda ns: mgr.api_delete(f"{api}/namespaces/{ns}/localqueues", ignore_not_found=True),
+            sorted_nss,
+        )
+        if background_propagation:
+            wait_collection_empty(
+                mgr,
+                f"{api}/localqueues",
+                predicate=lambda lq: str((lq.get("metadata") or {}).get("namespace") or "default") in target_namespaces,
+                timeout_sec=min(wait_timeout_sec, 10.0),
+                warn_label="LocalQueues",
+            )
+        if _delete_collection_by_path(
+            mgr,
+            f"{api}/clusterqueues",
+            lambda o: f"{api}/clusterqueues/{_meta_name(o)}" if _meta_name(o) else None,
         ):
-            mgr.api_delete(col_path, ignore_not_found=True)
-
-    # 2. Delete Workloads and wait briefly so Kueue removes resource-in-use finalizers on queues/checks
-    for target_ns in sorted(target_namespaces):
-        mgr.api_delete(f"{api}/namespaces/{target_ns}/workloads", ignore_not_found=True)
-    if delete_all_queues:
-        _wait_collection_empty(mgr, f"{api}/workloads", timeout_sec=min(wait_timeout_sec, 15.0))
-    else:
-        _wait_collection_empty(mgr, f"{api}/namespaces/{wl_ns}/workloads", timeout_sec=min(wait_timeout_sec, 15.0))
-
-    # 3. Delete LocalQueues -> ClusterQueues -> wait for ClusterQueues to drain before AdmissionChecks/RFs
-    if delete_all_queues:
-        for target_ns in sorted(target_namespaces):
-            mgr.api_delete(f"{api}/namespaces/{target_ns}/localqueues", ignore_not_found=True)
-        cqs = mgr.list_items(f"{api}/clusterqueues") or []
-        for cq in cqs:
-            cq_n = str((cq.get("metadata") or {}).get("name") or "")
-            if cq_n:
-                mgr.api_delete(f"{api}/clusterqueues/{cq_n}", ignore_not_found=True)
-        _wait_collection_empty(mgr, f"{api}/clusterqueues", timeout_sec=min(wait_timeout_sec, 15.0))
+            wait_collection_empty(
+                mgr,
+                f"{api}/clusterqueues",
+                timeout_sec=min(wait_timeout_sec, 15.0),
+                warn_label="ClusterQueues",
+            )
     else:
         if local_queue_name:
             mgr.api_delete(f"{api}/namespaces/{wl_ns}/localqueues/{local_queue_name}", ignore_not_found=True)
@@ -1121,43 +1303,58 @@ def cleanup_chamber_kueue_resources_via_api(
                     break
                 time.sleep(0.25)
 
-    # 4. On manager: delete MultiKueue AdmissionCheck -> MultiKueueConfig -> MultiKueueCluster -> kubeconfig Secrets
+    # 4. On manager: delete MultiKueue AdmissionCheck -> MultiKueueConfig -> MultiKueueCluster -> kubeconfig Secrets.
     if is_manager:
-        if delete_all_queues:
-            for col in ("admissionchecks", "multikueueconfigs", "multikueueclusters"):
-                for item in mgr.list_items(f"{api}/{col}") or []:
-                    nm = str((item.get("metadata") or {}).get("name") or "")
-                    if nm:
-                        mgr.api_delete(f"{api}/{col}/{nm}", ignore_not_found=True)
-                _wait_collection_empty(mgr, f"{api}/{col}", timeout_sec=min(wait_timeout_sec, 10.0))
-        else:
-            if admission_check_name:
-                mgr.api_delete(f"{api}/admissionchecks/{admission_check_name}", ignore_not_found=True)
-            if multikueue_config_name:
-                mgr.api_delete(f"{api}/multikueueconfigs/{multikueue_config_name}", ignore_not_found=True)
-            for cname in worker_cluster_names:
-                mgr.api_delete(f"{api}/multikueueclusters/{cname}", ignore_not_found=True)
+        clear_manager_multikueue_crs(
+            mgr,
+            known_secret_names=worker_secret_names,
+            delete_all_queues=delete_all_queues,
+            admission_check_name=admission_check_name,
+            multikueue_config_name=multikueue_config_name,
+            worker_cluster_names=worker_cluster_names,
+            wait_timeout_sec=wait_timeout_sec,
+            delete_cluster_queues_first=False,
+        )
 
-        # Delete explicit worker secrets AND any Secret labeled app.kubernetes.io/part-of=kueue-optimizer-multikueue
-        secret_names: set[str] = {str(s) for s in worker_secret_names if s}
-        lbl_sel = quote(f"app.kubernetes.io/part-of={MULTIKUEUE_PART_OF_LABEL_VALUE}", safe="")
-        for sec in mgr.list_items(f"/api/v1/namespaces/kueue-system/secrets?labelSelector={lbl_sel}") or []:
-            sn = str((sec.get("metadata") or {}).get("name") or "")
-            if sn:
-                secret_names.add(sn)
-        for sn in sorted(secret_names):
-            mgr.api_delete(f"/api/v1/namespaces/kueue-system/secrets/{sn}", ignore_not_found=True)
-
-    # 5. Delete ResourceFlavor(s) and optional workload Namespace
+    # 5. Delete ResourceFlavor(s), cluster-scoped scheduling/TAS prerequisites, and optional workload Namespace.
     if delete_all_queues:
-        for rf in mgr.list_items(f"{api}/resourceflavors") or []:
-            rf_n = str((rf.get("metadata") or {}).get("name") or "")
-            if rf_n:
-                mgr.api_delete(f"{api}/resourceflavors/{rf_n}", ignore_not_found=True)
+        rf_path = f"{api}/resourceflavors"
+        if _delete_collection_by_path(
+            mgr,
+            rf_path,
+            lambda o: f"{rf_path}/{_meta_name(o)}" if _meta_name(o) else None,
+        ):
+            wait_collection_empty(
+                mgr,
+                rf_path,
+                timeout_sec=min(wait_timeout_sec, 10.0),
+                warn_label="ResourceFlavors",
+            )
+        for list_path in (
+            f"{api}/topologies",
+            f"{api}/cohorts",
+            f"{api}/workloadpriorityclasses",
+            "/apis/node.k8s.io/v1/runtimeclasses",
+        ):
+            _delete_collection_by_path(
+                mgr,
+                list_path,
+                lambda o, lp=list_path: f"{lp}/{_meta_name(o)}" if _meta_name(o) else None,
+            )
+        pc_path = "/apis/scheduling.k8s.io/v1/priorityclasses"
+        _delete_collection_by_path(
+            mgr,
+            pc_path,
+            lambda o: (
+                f"{pc_path}/{_meta_name(o)}"
+                if _meta_name(o) and not _meta_name(o).startswith("system-")
+                else None
+            ),
+        )
     elif resource_flavor_name:
         mgr.api_delete(f"{api}/resourceflavors/{resource_flavor_name}", ignore_not_found=True)
 
-    if delete_namespace and wl_ns != "default":
+    if delete_namespace and wl_ns and wl_ns != "default":
         mgr.api_delete(f"/api/v1/namespaces/{wl_ns}", ignore_not_found=True)
 
 
@@ -1241,6 +1438,7 @@ def configure_multikueue_federation(
                     delete_all_queues=True,
                     worker_secret_names=[w.secret_name for w in topo.workers] if is_manager else (),
                     delete_namespace=False,
+                    background_propagation=True,
                     wait_timeout_sec=min(readiness_timeout_sec, 30.0),
                 )
             else:

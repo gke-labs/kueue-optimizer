@@ -64,6 +64,7 @@ from chamber.multikueue import (  # noqa: E402
     build_manager_chamber_manifests,
     build_multikueue_topology,
     build_worker_chamber_manifests,
+    cleanup_chamber_kueue_resources_via_api,
     configure_multikueue_federation,
     create_multikueue_federation,
     managed_multikueue_chambers,
@@ -979,6 +980,64 @@ class MultiKueueTopologyAndLifecycleTests(_ScrubbedEnvTestCase):
         diag = verify_multikueue_connectivity(MultiKueueFederation(topology=other_topo, manager=mgr, workers={}))
         self.assertEqual(diag["clusterQueue"], {"name": "no-such-cq", "active": False, "detail": "GET HTTP 404"})
         self.assertFalse(diag["allReady"])
+
+    def test_cleanup_chamber_kueue_resources_via_api_wave_order_and_prereqs(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-clean-waves", apiserver_port=16482)
+        self.addCleanup(mgr.close)
+        deleted_paths: list[str] = []
+
+        def _fake_list(path: str):
+            if path == "/api/v1/namespaces":
+                return [
+                    {"metadata": {"name": "stale-pod-ns"}},
+                    {"metadata": {"name": "kube-system"}},
+                ]
+            if path == "/apis/kueue.x-k8s.io/v1beta2/resourceflavors":
+                return [] if any("/resourceflavors/default-flavor" in p for p in deleted_paths) else [{"metadata": {"name": "default-flavor"}}]
+            if path == "/apis/kueue.x-k8s.io/v1beta2/topologies":
+                return [{"metadata": {"name": "tas-topo"}}]
+            if path == "/apis/kueue.x-k8s.io/v1beta2/cohorts":
+                return [{"metadata": {"name": "team-cohort"}}]
+            if path == "/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses":
+                return [{"metadata": {"name": "wpc-high"}}]
+            if path == "/apis/node.k8s.io/v1/runtimeclasses":
+                return [{"metadata": {"name": "kwok-rc"}}]
+            if path == "/apis/scheduling.k8s.io/v1/priorityclasses":
+                return [{"metadata": {"name": "system-node-critical"}}, {"metadata": {"name": "custom-high"}}]
+            if path == "/api/v1/namespaces/kueue-system/secrets":
+                return [
+                    {"metadata": {"name": "multikueue-stale-kubeconfig"}},
+                    {"metadata": {"name": "unrelated-secret"}},
+                ]
+            return []
+
+        with (
+            patch.object(mgr, "list_items", side_effect=_fake_list),
+            patch.object(mgr, "api_delete", side_effect=lambda p, **_kw: deleted_paths.append(p)),
+            patch("chamber.multikueue.time.sleep"),
+        ):
+            cleanup_chamber_kueue_resources_via_api(
+                mgr,
+                workload_namespace="ai-lab",
+                is_manager=True,
+                delete_all_queues=True,
+                wait_timeout_sec=5.0,
+            )
+
+        idx_deploy = deleted_paths.index("/apis/apps/v1/namespaces/stale-pod-ns/deployments")
+        idx_rs = deleted_paths.index("/apis/apps/v1/namespaces/stale-pod-ns/replicasets")
+        idx_pods = deleted_paths.index("/api/v1/namespaces/stale-pod-ns/pods")
+        self.assertLess(idx_deploy, idx_rs)
+        self.assertLess(idx_rs, idx_pods)
+        self.assertIn("/apis/kueue.x-k8s.io/v1beta2/topologies/tas-topo", deleted_paths)
+        self.assertIn("/apis/kueue.x-k8s.io/v1beta2/cohorts/team-cohort", deleted_paths)
+        self.assertIn("/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses/wpc-high", deleted_paths)
+        self.assertIn("/apis/node.k8s.io/v1/runtimeclasses/kwok-rc", deleted_paths)
+        self.assertIn("/apis/scheduling.k8s.io/v1/priorityclasses/custom-high", deleted_paths)
+        self.assertNotIn("/apis/scheduling.k8s.io/v1/priorityclasses/system-node-critical", deleted_paths)
+        self.assertIn("/api/v1/namespaces/kueue-system/secrets/multikueue-stale-kubeconfig", deleted_paths)
+        self.assertNotIn("/api/v1/namespaces/kueue-system/secrets/unrelated-secret", deleted_paths)
+        self.assertFalse(any("kube-system" in p for p in deleted_paths))
 
 
 class MultiKueueDemoTests(_ScrubbedEnvTestCase):
