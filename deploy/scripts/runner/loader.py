@@ -702,6 +702,7 @@ def _schedule_workflows(
     incarnations_by_key: dict[tuple[str, str, str], list[_WorkflowIncarnation]] = {}
     active_inc_by_key: dict[tuple[str, str, str], _WorkflowIncarnation] = {}
     not_admitted_pg_members: dict[tuple[str, str], set[str]] = {}
+    pod_to_pg_name: dict[tuple[str, str], str] = {}
     skipped_child_count = 0
     seq = 0
     upd_seq = 0
@@ -760,6 +761,11 @@ def _schedule_workflows(
         )
 
         if ev_type == "Deleted":
+            if kind == "Pod":
+                if not pg_name:
+                    pg_name = pod_to_pg_name.pop((ns, name), "")
+                else:
+                    pod_to_pg_name.pop((ns, name), None)
             if pg_name:
                 pg_ns_key = (ns, pg_name)
                 if pg_ns_key in not_admitted_pg_members:
@@ -802,6 +808,7 @@ def _schedule_workflows(
                 continue
 
         if pg_name:
+            pod_to_pg_name[(ns, name)] = pg_name
             pg_ns_key = (ns, pg_name)
             if wl_state == "NotAdmitted":
                 not_admitted_pg_members.setdefault(pg_ns_key, set()).add(name)

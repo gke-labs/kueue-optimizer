@@ -2100,6 +2100,55 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
             bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
             self.assertEqual([p.manifest["metadata"]["annotations"]["kueue-optimizer.gke.io/original-name"] for p in bundle.initial_pods], ["daemon-midgap"])
 
+    def test_podgroup_deleted_without_object_marks_podgroup_deleted(self) -> None:
+        """F3: Pod Deleted event with payload.object=None must still clear PodGroup membership."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            pg_pod_1 = {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "pg-pod-1",
+                    "namespace": "ns1",
+                    "creationTimestamp": _ts(-10.0),
+                    "labels": {"kueue.x-k8s.io/queue-name": "lq1"},
+                    "annotations": {"kueue.x-k8s.io/pod-group-name": "pg1"},
+                },
+                "spec": {"containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}]},
+            }
+            pg_pod_2 = {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "pg-pod-2",
+                    "namespace": "ns1",
+                    "creationTimestamp": _ts(-10.0),
+                    "labels": {"kueue.x-k8s.io/queue-name": "lq1"},
+                    "annotations": {"kueue.x-k8s.io/pod-group-name": "pg1"},
+                },
+                "spec": {"containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}]},
+            }
+            del_1 = {"timestamp": _ts(0.2), "eventType": "Deleted", "payload": {"objectKind": "Pod", "name": "pg-pod-1", "namespace": "ns1"}}
+            del_2 = {"timestamp": _ts(0.3), "eventType": "Deleted", "payload": {"objectKind": "Pod", "name": "pg-pod-2", "namespace": "ns1"}}
+            # Post-t0 job anchors effective_start_epoch at t=+5s, well after pg1 was deleted at t=+0.3s.
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(pg_pod_1, offset=0.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(pg_pod_2, offset=0.0, wl_state="Admitted", lq="lq1"),
+                    del_1,
+                    del_2,
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=5.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(sc_dir / "execution-time.json", [])
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(bundle.initial_workloads, [])
+
 
 if __name__ == "__main__":
     unittest.main()
