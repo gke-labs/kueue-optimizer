@@ -3729,6 +3729,100 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
         self.assertTrue(any(c[:4] == ["docker", "build", "-t", expected_tag] for c in cmds))
         self.assertTrue(any(c == ["docker", "rmi", expected_tag] for c in cmds))
 
+    def test_replay_and_execute_run_guard_signals_off_main_thread_and_restore_sigint(self) -> None:
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utsig", base_port=16603)
+        mgr_c = ChamberManager(chamber_namespace="utsig-mgr", apiserver_port=16603)
+        w1_c = ChamberManager(chamber_namespace="utsig-worker-01", apiserver_port=16604)
+        w2_c = ChamberManager(chamber_namespace="utsig-worker-02", apiserver_port=16605)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=1.0,
+            status_interval_sec=30.0,
+            wait_for_completion=False,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=set(),
+        )
+        session.create_heaps = {k: [] for k in session.bundles}
+        session.delete_heap = []
+        session.infra_heap = []
+        self.addCleanup(session.close)
+
+        # 1. Running _MultiKueueReplaySession.run() off the main thread must not raise ValueError from signal.signal.
+        thread_errors: list[BaseException] = []
+
+        def _run_in_thread() -> None:
+            try:
+                with (
+                    mock.patch.object(
+                        multikueue_replay,
+                        "_poll_workloads_detailed",
+                        return_value=(set(), {}, set(), set()),
+                    ),
+                    mock.patch.object(multikueue_replay, "query_multikueue_status", side_effect=RuntimeError("skip")),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    session.run()
+            except BaseException as exc:
+                thread_errors.append(exc)
+
+        t = threading.Thread(target=_run_in_thread)
+        t.start()
+        t.join(timeout=10.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(thread_errors, [])
+
+        # 2. If installing SIGTERM fails after SIGINT is installed, SIGINT must be restored cleanly.
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        fake_calls: list[tuple[int, Any]] = []
+
+        def _flaky_signal(sig: int, handler: Any) -> Any:
+            fake_calls.append((sig, handler))
+            if sig == signal.SIGTERM:
+                raise OSError("sigterm disallowed")
+            return orig_sigint
+
+        with mock.patch("runner.multikueue_replay.signal.signal", side_effect=_flaky_signal):
+            with self.assertRaisesRegex(OSError, "sigterm disallowed"):
+                session.run()
+        self.assertEqual(fake_calls[0][0], signal.SIGINT)
+        self.assertEqual(fake_calls[-1], (signal.SIGINT, orig_sigint))
+
+        # 3. _execute_run off the main thread must also skip signal.signal(SIGTERM, ...).
+        parser = testrunner.build_arg_parser()
+        argv_t = ["--no-metrics-report", str(root)]
+        args_t = parser.parse_args(argv_t)
+        args_t.scenario_dir = Path(args_t.scenario_pos)
+        plan_t = multikueue_replay._plan_run(args_t, parser, raw_argv=argv_t)
+        exec_errors: list[BaseException] = []
+
+        def _exec_in_thread() -> None:
+            try:
+                with (
+                    mock.patch.object(multikueue_replay, "create_multikueue_federation", return_value=fed),
+                    mock.patch.object(
+                        multikueue_replay,
+                        "managed_multikueue_chambers",
+                        side_effect=RuntimeError("abort-early"),
+                    ),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "abort-early"):
+                        multikueue_replay._execute_run(args_t, plan_t, raw_argv=argv_t)
+            except BaseException as exc:
+                exec_errors.append(exc)
+
+        t2 = threading.Thread(target=_exec_in_thread)
+        t2.start()
+        t2.join(timeout=10.0)
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(exec_errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

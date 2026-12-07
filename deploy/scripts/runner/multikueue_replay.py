@@ -1458,8 +1458,20 @@ class _MultiKueueReplaySession:
             self.stop_requested = True
             self.received_signal = signum
 
-        old_sigint = signal.signal(signal.SIGINT, _handle_signal)
-        old_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+        is_main = threading.current_thread() is threading.main_thread()
+        old_sigint: Any = None
+        old_sigterm: Any = None
+        installed_sigint = False
+        installed_sigterm = False
+        if is_main:
+            old_sigint = signal.signal(signal.SIGINT, _handle_signal)
+            installed_sigint = True
+            try:
+                old_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+                installed_sigterm = True
+            except BaseException:
+                signal.signal(signal.SIGINT, old_sigint)
+                raise
 
         try:
             self.start_epoch = time.time()
@@ -1646,8 +1658,10 @@ class _MultiKueueReplaySession:
                 )
             self._outage_threads.clear()
             self.close()
-            signal.signal(signal.SIGINT, old_sigint)
-            signal.signal(signal.SIGTERM, old_sigterm)
+            if installed_sigint:
+                signal.signal(signal.SIGINT, old_sigint)
+            if installed_sigterm:
+                signal.signal(signal.SIGTERM, old_sigterm)
 
         if self.skipped_count:
             print(
@@ -2206,7 +2220,10 @@ def _execute_run(
     def _outer_sigterm(_signum: int, _frame: Any) -> None:
         raise KeyboardInterrupt("Received SIGTERM")
 
-    old_outer_sigterm = signal.signal(signal.SIGTERM, _outer_sigterm)
+    is_main = threading.current_thread() is threading.main_thread()
+    old_outer_sigterm: Any = None
+    if is_main:
+        old_outer_sigterm = signal.signal(signal.SIGTERM, _outer_sigterm)
     try:
         with managed_multikueue_chambers(
             federation,
@@ -2290,7 +2307,8 @@ def _execute_run(
                 if args.no_cleanup and offline_workers:
                     _restore_simulated_outage_workers(federation, offline_workers)
     finally:
-        signal.signal(signal.SIGTERM, old_outer_sigterm)
+        if is_main:
+            signal.signal(signal.SIGTERM, old_outer_sigterm)
 
     if args.no_cleanup:
         address_args = _chamber_address_args(args, raw_argv=raw_argv)
