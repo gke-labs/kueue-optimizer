@@ -705,53 +705,8 @@ def _release_held_pod(c_mgr: ChamberManager, namespace: str, pod_name: str) -> i
     return st_code
 
 
-def _release_pod_list(
-    c_mgr: ChamberManager,
-    pod_keys: list[tuple[str, str]],
-) -> tuple[list[tuple[str, str]], BaseException | None]:
-    """Release holds on `pod_keys` in parallel; returns `(failed_keys, first_exc)` so callers can prune successes."""
-    if not pod_keys:
-        return [], None
-    remaining = set(pod_keys)
-
-    def _one(key: tuple[str, str]) -> tuple[str, str]:
-        _release_held_pod(c_mgr, key[0], key[1])
-        return key
-
-    first_exc: BaseException | None = None
-    with ThreadPoolExecutor(max_workers=min(24, len(pod_keys))) as pool:
-        futs = [pool.submit(_one, k) for k in pod_keys]
-        for fut in futs:
-            try:
-                remaining.discard(fut.result())
-            except BaseException as exc:
-                if first_exc is None:
-                    first_exc = exc
-    leftover = [k for k in pod_keys if k in remaining]
-    return leftover, first_exc
-
-
-def restore_pod_complete_stages(federation: MultiKueueFederation, t0_state: FederationT0State) -> None:
-    """Release any remaining held t0 Pods across management and workers (safe no-op if clean)."""
-    first_exc: BaseException | None = None
-    if t0_state.held_pods_by_manager:
-        leftover, exc = _release_pod_list(federation.manager, t0_state.held_pods_by_manager)
-        t0_state.held_pods_by_manager = leftover
-        if exc is not None and first_exc is None:
-            first_exc = exc
-    for w_name, pod_keys in list(t0_state.held_pods_by_worker.items()):
-        if not pod_keys or w_name not in federation.workers:
-            continue
-        leftover, exc = _release_pod_list(federation.workers[w_name], pod_keys)
-        t0_state.held_pods_by_worker[w_name] = leftover
-        if exc is not None and first_exc is None:
-            first_exc = exc
-    if first_exc is not None:
-        raise first_exc
-
-
-def release_t0_pod_completion_hold(federation: MultiKueueFederation, t0_state: FederationT0State) -> None:
-    """Start the completion countdown of every held finite t0 Pod across workers and management."""
+def _release_held_pod_targets(federation: MultiKueueFederation, t0_state: FederationT0State) -> None:
+    """Release remaining held finite t0 Pods across management and workers in parallel, pruning successes."""
     tasks: list[tuple[str, ChamberManager, str, str]] = [
         (MANAGEMENT_CLUSTER_KEY, federation.manager, ns, pod_name)
         for ns, pod_name in t0_state.held_pods_by_manager
@@ -789,6 +744,16 @@ def release_t0_pod_completion_hold(federation: MultiKueueFederation, t0_state: F
         ]
     if first_exc is not None:
         raise first_exc
+
+
+def restore_pod_complete_stages(federation: MultiKueueFederation, t0_state: FederationT0State) -> None:
+    """Release any remaining held t0 Pods across management and workers (safe no-op if clean)."""
+    _release_held_pod_targets(federation, t0_state)
+
+
+def release_t0_pod_completion_hold(federation: MultiKueueFederation, t0_state: FederationT0State) -> None:
+    """Start the completion countdown of every held finite t0 Pod across workers and management."""
+    _release_held_pod_targets(federation, t0_state)
 
 
 # --------------------------------------------------------------------------------------------------
