@@ -19,16 +19,15 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, fields as dc_fields, replace as dc_replace
+from dataclasses import dataclass, field, replace as dc_replace
 import heapq
-import inspect
 import json
+import math
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any
@@ -40,12 +39,18 @@ from chamber.constants import (
     DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX,
     validate_dns_label,
 )
-from chamber.lifecycle import ChamberManager
+from chamber.lifecycle import ChamberManager, termination_signal_handlers
 from chamber.multikueue import (
     MultiKueueFederation,
+    build_shared_kueue_local_image,
+    capture_federation_end_snapshots,
+    cleanup_chamber_targets,
+    collect_and_report_multikueue_metrics,
     create_multikueue_federation,
     managed_multikueue_chambers,
     query_multikueue_status,
+    remove_local_docker_tags,
+    validate_tcp_port,
 )
 from chamber.parsers import normalize_queueing_strategy, parse_duration_seconds
 from chamber.yaml_utils import docs_to_pretty_yaml
@@ -79,7 +84,6 @@ from runner.multikueue_bootstrap import (
 )
 from runner.multikueue_loader import (
     MANAGEMENT_CLUSTER_KEY,
-    ChamberAddress,
     MultiKueueScenarioBundle,
     ensure_multikueue_cluster_kubeconfig,
     load_multikueue_scenario_bundle,
@@ -121,8 +125,6 @@ CLUSTER_OUTAGE_ANNOTATION = "kueue-optimizer.gke.io/cluster-outage"
 # when Kueue deletes and re-creates a Workload under the same name and must not end the replay early.
 VANISHED_WORKLOAD_GRACE_SEC = 10.0
 _MAX_APPLY_BATCH_CHUNK = 200
-_MIN_TCP_PORT = 1
-_MAX_TCP_PORT = 65535
 
 # (namespace, kind, applied name, incarnation_index); legacy 3-tuples without incarnation are also accepted.
 _OwnerKey = tuple[str, str, str, int] | tuple[str, str, str]
@@ -492,20 +494,30 @@ def _simulate_worker_cluster_outage(
                 worker_outage_intervals.pop(cluster_name, None)
 
     _with_lock(_begin_outage)
-    if not was_offline:
-        # Capture the last reachable in-process view of the worker (including capturedAtEpoch and
-        # nodeCapacityTimeline) before terminating its API server.
-        snap = w_mgr.capture_cluster_saturation_snapshot(eval_epoch=outage_epoch, fast_fail=True, timeout=10.0)
-        if snap is not None:
-            snap.setdefault("capturedAtEpoch", outage_epoch)
-            _with_lock(lambda: cached_snapshots.__setitem__(cluster_name, snap))
-    if is_stop_requested is not None and is_stop_requested():
-        _with_lock(_abort_outage)
-        return
-    # Mark the worker offline before its apiserver goes away so the replay loop stops issuing
-    # reconnecting API calls against it while it is scaled down.
-    _with_lock(lambda: offline_workers.add(cluster_name))
-    w_mgr.host_kubectl(["-n", ns, "scale", "deployment/kwok-kube-apiserver", "--replicas=0"], timeout=30.0)
+
+    def _rollback_outage() -> None:
+        if not was_offline:
+            offline_workers.discard(cluster_name)
+        _abort_outage()
+
+    try:
+        if not was_offline:
+            # Capture the last reachable in-process view of the worker (including capturedAtEpoch and
+            # nodeCapacityTimeline) before terminating its API server.
+            snap = w_mgr.capture_cluster_saturation_snapshot(eval_epoch=outage_epoch, fast_fail=True, timeout=10.0)
+            if snap is not None:
+                snap.setdefault("capturedAtEpoch", outage_epoch)
+                _with_lock(lambda: cached_snapshots.__setitem__(cluster_name, snap))
+        if is_stop_requested is not None and is_stop_requested():
+            _with_lock(_abort_outage)
+            return
+        # Mark the worker offline before its apiserver goes away so the replay loop stops issuing
+        # reconnecting API calls against it while it is scaled down.
+        _with_lock(lambda: offline_workers.add(cluster_name))
+        w_mgr.host_kubectl(["-n", ns, "scale", "deployment/kwok-kube-apiserver", "--replicas=0"], timeout=30.0)
+    except BaseException:
+        _with_lock(_rollback_outage)
+        raise
     _close_apiserver_pf(w_mgr)
     # Wait for the kwok-kube-apiserver Pod to terminate so remote watches close cleanly.
     wait_proc = _run_interruptible_kubectl(
@@ -638,7 +650,9 @@ class _MultiKueueReplaySession:
         self.federation = federation
         self.mk_bundle = mk_bundle
         self.max_run_seconds = max_run_seconds
-        self.status_interval_sec = status_interval_sec
+        if not math.isfinite(float(status_interval_sec)) or float(status_interval_sec) <= 0.0:
+            raise ValueError(f"status_interval_sec must be finite and > 0 (got {status_interval_sec!r})")
+        self.status_interval_sec = float(status_interval_sec)
         self.wait_for_completion = wait_for_completion
         self.cached_snapshots = cached_snapshots
         self.offline_workers = offline_workers
@@ -769,6 +783,8 @@ class _MultiKueueReplaySession:
         self._outage_threads: list[threading.Thread] = []
         self._outage_errors: list[BaseException] = []
         self._loop_exited = False
+        self.deferred_offline_deletes: dict[str, list[ScheduledWorkflowDeletion]] = {key: [] for key in self.bundles}
+        self.skipped_offline_keys: dict[str, set[tuple[str, str, str, int]]] = {key: set() for key in self.bundles}
 
     def _get_poll_pool(self) -> ThreadPoolExecutor:
         if self._poll_pool is None:
@@ -992,7 +1008,8 @@ class _MultiKueueReplaySession:
             if key in offline_now:
                 continue
             has_local_resubmit = bool(self.local_resubmit_wl_by_key.get(key))
-            if is_worker and not prog.submitted and not prog.finite_init and not has_local_resubmit:
+            has_deferred_deletes = bool(self.deferred_offline_deletes.get(key))
+            if is_worker and not prog.submitted and not prog.finite_init and not has_local_resubmit and not has_deferred_deletes:
                 continue
             targets.append((key, prog, is_worker))
 
@@ -1047,6 +1064,7 @@ class _MultiKueueReplaySession:
             self._probe_vanished_unseen_workflows(key, prog, now, is_worker=is_worker)
             if is_worker:
                 self._resubmit_evicted_local_t0(key, present, finished, evicted, wall_elapsed)
+            self._drain_deferred_offline_deletes(wall_elapsed, only_key=key)
 
         # Strip t0-completion-hold from any replacement or next-wave Pod spawned after t0 by a
         # finite paired t0 Job/JobSet template (e.g., mk28/mk30 TAS hot-swap replacement pods).
@@ -1082,7 +1100,44 @@ class _MultiKueueReplaySession:
             else:
                 _unhold_one(active_template_workers[0])
 
+    def _has_online_deferred_deletes(self) -> bool:
+        offline_now = self._offline_snapshot()
+        return any(
+            bool(deletes) and key not in offline_now
+            for key, deletes in self.deferred_offline_deletes.items()
+        )
+
+    def _drain_deferred_offline_deletes(
+        self,
+        wall_elapsed: float,
+        *,
+        only_key: str | None = None,
+        pending_create_names: set[str] | None = None,
+    ) -> bool:
+        keys = [only_key] if only_key is not None else sorted(self.deferred_offline_deletes)
+        drained_any = False
+        for key in keys:
+            if key in self._offline_snapshot():
+                continue
+            pending_deletes = self.deferred_offline_deletes.get(key)
+            if not pending_deletes:
+                continue
+            self.deferred_offline_deletes[key] = []
+            for idx_d, d_ev in enumerate(pending_deletes):
+                if key in self._offline_snapshot():
+                    self.deferred_offline_deletes.setdefault(key, []).extend(pending_deletes[idx_d:])
+                    break
+                if pending_create_names is None:
+                    self._execute_delete(key, d_ev, wall_elapsed)
+                else:
+                    self._execute_delete(key, d_ev, wall_elapsed, pending_create_names=pending_create_names)
+                if key not in self._offline_snapshot():
+                    drained_any = True
+        return drained_any
+
     def _all_workloads_finished(self) -> bool:
+        if self._has_online_deferred_deletes():
+            return False
         down_set = self._down_snapshot()
         return all(prog.all_done() for key, prog in self.progress.items() if key not in down_set)
 
@@ -1180,7 +1235,7 @@ class _MultiKueueReplaySession:
         """Apply one infra event; returns a rescheduled event if deletion must be deferred."""
         if key == MANAGEMENT_CLUSTER_KEY and ie.object_kind == "MultiKueueCluster":
             if ie.event_type != "Deleted":
-                annotations = (ie.manifest.get("metadata") or {}).get("annotations") or {}
+                annotations = ((ie.manifest or {}).get("metadata") or {}).get("annotations") or {}
                 outage = str(annotations.get(CLUSTER_OUTAGE_ANNOTATION) or "").strip().lower()
                 if outage in ("true", "1", "yes", "false", "0", "no"):
                     self._launch_worker_outage_async(
@@ -1262,11 +1317,48 @@ class _MultiKueueReplaySession:
                     self._record_node_capacity_snapshot(key, time.time())
         return None
 
-    def _execute_delete(self, key: str, del_ev: ScheduledWorkflowDeletion, wall_elapsed: float) -> None:
+    def _execute_delete(
+        self,
+        key: str,
+        del_ev: ScheduledWorkflowDeletion,
+        wall_elapsed: float,
+        *,
+        pending_create_names: set[str] | None = None,
+    ) -> None:
+        if not del_ev.initial_workload_name:
+            inc_key = (del_ev.namespace, del_ev.object_kind, del_ev.name, del_ev.incarnation_index)
+            skipped_set = self.skipped_offline_keys.get(key)
+            if skipped_set and inc_key in skipped_set:
+                skipped_set.discard(inc_key)
+                print(
+                    f"  - [t={wall_elapsed:.2f}s wall / {key}] Skipped delete for never-created offline {del_ev.object_kind} "
+                    f"'{del_ev.namespace}/{del_ev.name}' (incarnation={del_ev.incarnation_index})",
+                    flush=True,
+                )
+                return
+            unsubmitted_match = any(
+                item.namespace == del_ev.namespace
+                and item.object_kind == del_ev.object_kind
+                and item.name == del_ev.name
+                and item.incarnation_index == del_ev.incarnation_index
+                for _off, _seq, item in self.create_heaps[key]
+            )
+            if unsubmitted_match:
+                self.cancelled_unsubmitted_keys[key].add(inc_key)
+                self.total_planned = max(0, self.total_planned - 1)
+                print(
+                    f"  - [t={wall_elapsed:.2f}s wall / {key}] Cancelled pending unsubmitted {del_ev.object_kind} "
+                    f"'{del_ev.namespace}/{del_ev.name}' (incarnation={del_ev.incarnation_index}, "
+                    f"reason={del_ev.delete_reason})",
+                    flush=True,
+                )
+                return
+
         if key in self._offline_snapshot():
+            self.deferred_offline_deletes.setdefault(key, []).append(del_ev)
             print(
-                f"  ! [t={wall_elapsed:.2f}s wall / {key}] Skipped deleting {del_ev.object_kind} "
-                f"'{del_ev.namespace}/{del_ev.applied_name}' (worker cluster is down)",
+                f"  ~ [t={wall_elapsed:.2f}s wall / {key}] Deferred deleting {del_ev.object_kind} "
+                f"'{del_ev.namespace}/{del_ev.applied_name}' until worker recovers",
                 flush=True,
             )
             return
@@ -1287,7 +1379,7 @@ class _MultiKueueReplaySession:
                     item.namespace == del_ev.namespace
                     and str((item.manifest.get("metadata") or {}).get("name") or item.name) == parent_name
                     for _off, _seq, item in self.create_heaps[key]
-                )
+                ) or bool(pending_create_names and parent_name in pending_create_names)
                 parent_del_ev = dc_replace(
                     del_ev,
                     object_kind=parent_kind,
@@ -1329,30 +1421,11 @@ class _MultiKueueReplaySession:
             )
             return
 
-        inc_key = (del_ev.namespace, del_ev.object_kind, del_ev.name, del_ev.incarnation_index)
-        unsubmitted_match = any(
-            item.namespace == del_ev.namespace
-            and item.object_kind == del_ev.object_kind
-            and item.name == del_ev.name
-            and item.incarnation_index == del_ev.incarnation_index
-            for _off, _seq, item in self.create_heaps[key]
-        )
-        if unsubmitted_match:
-            self.cancelled_unsubmitted_keys[key].add(inc_key)
-            self.total_planned = max(0, self.total_planned - 1)
-            print(
-                f"  - [t={wall_elapsed:.2f}s wall / {key}] Cancelled pending unsubmitted {del_ev.object_kind} "
-                f"'{del_ev.namespace}/{del_ev.name}' (incarnation={del_ev.incarnation_index}, "
-                f"reason={del_ev.delete_reason})",
-                flush=True,
-            )
-            return
-
         has_future_same_name = any(
             item.namespace == del_ev.namespace
             and str((item.manifest.get("metadata") or {}).get("name") or item.name) == del_ev.applied_name
             for _off, _seq, item in self.create_heaps[key]
-        )
+        ) or bool(pending_create_names and del_ev.applied_name in pending_create_names)
         delete_workflow_and_children(
             self.chambers[key],
             del_ev,
@@ -1371,14 +1444,26 @@ class _MultiKueueReplaySession:
         )
 
     def _create_batch(self, key: str, batch: list[ScheduledWorkflowItem], wall_elapsed: float) -> None:
-        if key in self._offline_snapshot():
+        def _record_skipped() -> None:
             self.skipped_count += len(batch)
+            skipped_set = self.skipped_offline_keys.setdefault(key, set())
+            for x in batch:
+                skipped_set.add((x.namespace, x.object_kind, x.name, x.incarnation_index))
             print(
                 f"  ! [t={wall_elapsed:.2f}s wall / {key}] Skipped creating {len(batch)} workflow(s) "
                 "(worker cluster is down)",
                 flush=True,
             )
+
+        if key in self._offline_snapshot():
+            _record_skipped()
             return
+        if self.deferred_offline_deletes.get(key):
+            pending_names = {str((x.manifest.get("metadata") or {}).get("name") or x.name) for x in batch}
+            self._drain_deferred_offline_deletes(wall_elapsed, only_key=key, pending_create_names=pending_names)
+            if key in self._offline_snapshot():
+                _record_skipped()
+                return
         plan = plan_creation_batch(batch, self.max_run_seconds, elapsed_wall_sec=wall_elapsed)
         created: list[ScheduledWorkflowItem] = []
         for idx in range(0, len(plan.create_now), _MAX_APPLY_BATCH_CHUNK):
@@ -1437,8 +1522,20 @@ class _MultiKueueReplaySession:
             self.stop_requested = True
             self.received_signal = signum
 
-        old_sigint = signal.signal(signal.SIGINT, _handle_signal)
-        old_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+        is_main = threading.current_thread() is threading.main_thread()
+        old_sigint: Any = None
+        old_sigterm: Any = None
+        installed_sigint = False
+        installed_sigterm = False
+        if is_main:
+            old_sigint = signal.signal(signal.SIGINT, _handle_signal)
+            installed_sigint = True
+            try:
+                old_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+                installed_sigterm = True
+            except BaseException:
+                signal.signal(signal.SIGINT, old_sigint)
+                raise
 
         try:
             self.start_epoch = time.time()
@@ -1472,6 +1569,9 @@ class _MultiKueueReplaySession:
                         heapq.heappush(self.infra_heap, item)
                     if ran_any_infra:
                         continue
+
+                if self._drain_deferred_offline_deletes(wall_elapsed):
+                    continue
 
                 # Execute due deletes that are not held behind a strictly-earlier due/overdue create.
                 if self.delete_heap and self.delete_heap[0][0] <= wall_elapsed + 1e-9:
@@ -1530,10 +1630,12 @@ class _MultiKueueReplaySession:
                     continue
 
                 now_mono = time.monotonic()
-                all_submitted = not self._has_pending_creates() and not self.delete_heap
+                has_online_deferred_deletes = self._has_online_deferred_deletes()
+                all_submitted = not self._has_pending_creates() and not self.delete_heap and not has_online_deferred_deletes
                 has_active_work = (
                     all_submitted
                     or self.any_finite_init
+                    or has_online_deferred_deletes
                     or any(bool(prog.submitted) for prog in self.progress.values())
                 )
                 due_status = now_mono >= next_status_mono
@@ -1547,8 +1649,11 @@ class _MultiKueueReplaySession:
                     while next_poll_mono <= now_mono:
                         next_poll_mono += self.poll_interval_sec
 
-                    if all_submitted and not self._has_in_flight_outages() and (
-                        not self.wait_for_completion or (not self.infra_heap and self._all_workloads_finished())
+                    if (
+                        all_submitted
+                        and not self._has_in_flight_outages()
+                        and not self._has_online_deferred_deletes()
+                        and (not self.wait_for_completion or (not self.infra_heap and self._all_workloads_finished()))
                     ):
                         if not self.wait_for_completion:
                             if not due_status:
@@ -1579,6 +1684,9 @@ class _MultiKueueReplaySession:
                                 flush=True,
                             )
                             break
+
+                if self._has_online_deferred_deletes():
+                    continue
 
                 now_mono = time.monotonic()
                 wall_elapsed = now_mono - self.t0_mono
@@ -1625,8 +1733,10 @@ class _MultiKueueReplaySession:
                 )
             self._outage_threads.clear()
             self.close()
-            signal.signal(signal.SIGINT, old_sigint)
-            signal.signal(signal.SIGTERM, old_sigterm)
+            if installed_sigint:
+                signal.signal(signal.SIGINT, old_sigint)
+            if installed_sigterm:
+                signal.signal(signal.SIGTERM, old_sigterm)
 
         if self.skipped_count:
             print(
@@ -1711,12 +1821,6 @@ def _namespace_explicitly_set(raw_argv: list[str] | None) -> bool:
     return False
 
 
-def _validate_tcp_port(port: int, label: str) -> int:
-    if port < _MIN_TCP_PORT or port > _MAX_TCP_PORT:
-        raise ValueError(f"{label} must be between {_MIN_TCP_PORT} and {_MAX_TCP_PORT}, got {port}.")
-    return port
-
-
 def _chamber_address_args(
     args: argparse.Namespace,
     *,
@@ -1732,7 +1836,7 @@ def _chamber_address_args(
         prefix = DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX
 
     raw_base_port = args.base_port if args.base_port is not None else args.port
-    base_port = _validate_tcp_port(int(raw_base_port), "--base-port / --port")
+    base_port = validate_tcp_port(int(raw_base_port), "--base-port / --port")
 
     base_prom_alias = getattr(args, "base_prometheus_port", None)
     if base_prom_alias is not None and args.prometheus_port is not None and int(base_prom_alias) != int(args.prometheus_port):
@@ -1741,7 +1845,7 @@ def _chamber_address_args(
         )
     eff_prom = base_prom_alias if base_prom_alias is not None else args.prometheus_port
     if eff_prom is not None:
-        eff_prom = _validate_tcp_port(int(eff_prom), "--base-prometheus-port / --prometheus-port")
+        eff_prom = validate_tcp_port(int(eff_prom), "--base-prometheus-port / --prometheus-port")
 
     base_reg_alias = getattr(args, "base_registry_port", None)
     if base_reg_alias is not None and args.registry_port is not None and int(base_reg_alias) != int(args.registry_port):
@@ -1750,7 +1854,7 @@ def _chamber_address_args(
         )
     eff_reg = base_reg_alias if base_reg_alias is not None else args.registry_port
     if eff_reg is not None:
-        eff_reg = _validate_tcp_port(int(eff_reg), "--base-registry-port / --registry-port")
+        eff_reg = validate_tcp_port(int(eff_reg), "--base-registry-port / --registry-port")
 
     return {
         "namespace_prefix": validate_dns_label(prefix, "namespace prefix"),
@@ -1758,6 +1862,23 @@ def _chamber_address_args(
         "base_prometheus_port": eff_prom,
         "base_registry_port": eff_reg,
     }
+
+
+def _parse_duration_flag(
+    raw: Any,
+    flag_name: str,
+    *,
+    default: float,
+    allow_zero: bool = False,
+) -> float:
+    """Parse a duration CLI flag without coercing `0s` to `default`; validate positive bounds."""
+    parsed = parse_duration_seconds(raw)
+    if parsed is None:
+        return default
+    if parsed < 0.0 or (not allow_zero and parsed <= 0.0):
+        op = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"{flag_name} must be {op} (got {raw!r})")
+    return parsed
 
 
 def _plan_run(
@@ -1768,15 +1889,21 @@ def _plan_run(
 ) -> _RunPlan:
     """Parse flags, load the scenario, and resolve per-chamber controller settings (raises ValueError)."""
     max_run_seconds = parse_duration_seconds(args.duration)
+    status_interval_sec = _parse_duration_flag(args.status_interval, "--status-interval", default=3.0)
     mk_bundle = load_multikueue_scenario_bundle(
         scenario_dir=args.scenario_dir,
         **_chamber_address_args(args, raw_argv=raw_argv),
         speedup=args.speedup,
-        min_pod_duration_sec=parse_duration_seconds(args.min_pod_duration) or 0.1,
-        infinite_pod_duration_sec=parse_duration_seconds(args.infinite_pod_duration)
-        or DEFAULT_INFINITE_POD_DURATION_SEC,
-        default_exec_sec=parse_duration_seconds(args.default_exec_seconds) or DEFAULT_FALLBACK_EXEC_SEC,
-        initial_window_sec=parse_duration_seconds(args.initial_window) or 1.0,
+        min_pod_duration_sec=_parse_duration_flag(args.min_pod_duration, "--min-pod-duration", default=0.1),
+        infinite_pod_duration_sec=_parse_duration_flag(
+            args.infinite_pod_duration, "--infinite-pod-duration", default=DEFAULT_INFINITE_POD_DURATION_SEC
+        ),
+        default_exec_sec=_parse_duration_flag(
+            args.default_exec_seconds, "--default-exec-seconds", default=DEFAULT_FALLBACK_EXEC_SEC
+        ),
+        initial_window_sec=_parse_duration_flag(
+            args.initial_window, "--initial-window", default=1.0, allow_zero=True
+        ),
         skip_initial_offset=args.skip_initial_offset,
         pause_image_override=args.pause_image,
         override_workload_namespace=args.workload_namespace.strip() if args.workload_namespace else None,
@@ -1815,7 +1942,7 @@ def _plan_run(
     return _RunPlan(
         mk_bundle=mk_bundle,
         max_run_seconds=max_run_seconds,
-        status_interval_sec=parse_duration_seconds(args.status_interval) or 3.0,
+        status_interval_sec=status_interval_sec,
         controller_configs={
             key: resolve_chamber_controller_config(
                 args,
@@ -1919,21 +2046,28 @@ def cleanup_multikueue_chambers(
         )
         return 0
 
-    def _cleanup(addr: ChamberAddress) -> str:
-        """Tear down one chamber; returns an error description instead of raising so every chamber is tried."""
+    with termination_signal_handlers():
+        managers: list[Any] = []
         try:
-            ChamberManager(
-                chamber_namespace=addr.chamber_namespace,
-                apiserver_port=addr.apiserver_port,
-                prometheus_port=addr.prometheus_port,
-                registry_port=addr.registry_port,
-            ).cleanup_chamber()
-        except Exception as exc:
-            return f"{addr.chamber_namespace}: {exc}"
-        return ""
-
-    with ThreadPoolExecutor(max_workers=len(addresses)) as pool:
-        errors = [err for err in pool.map(_cleanup, addresses) if err]
+            for addr in addresses:
+                managers.append(
+                    ChamberManager(
+                        chamber_namespace=addr.chamber_namespace,
+                        apiserver_port=addr.apiserver_port,
+                        prometheus_port=addr.prometheus_port,
+                        registry_port=addr.registry_port,
+                    )
+                )
+            errors = cleanup_chamber_targets(managers)
+        except BaseException:
+            for mgr in managers:
+                close_fn = getattr(mgr, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+            raise
     if errors:
         raise RuntimeError("Failed cleaning up MultiKueue chambers:\n  - " + "\n  - ".join(errors))
     return 0
@@ -2013,44 +2147,42 @@ def _hot_swap_reused_chambers_kueue_image(
     managers = list(federation.all_managers)
     kueue_build_dir = str(getattr(args, "kueue_build_dir", "") or "").strip()
     kueue_image = str(getattr(args, "kueue_image", "") or "").strip()
+    built_local_tags: list[str] = []
     if kueue_build_dir:
-        src_dir = Path(kueue_build_dir).resolve()
-        if not src_dir.is_dir():
-            raise RuntimeError(f"Kueue build directory does not exist: {src_dir}")
         local_tag = f"kueue-optimizer-multikueue-local:{federation.topology.manager_namespace}"
-        cmd = ["docker", "build", "-t", local_tag]
-        if (src_dir / "Dockerfile").is_file():
-            cmd.extend(["-f", str(src_dir / "Dockerfile")])
-        cmd.append(str(src_dir))
-        print(
-            f"==> Building shared Kueue image '{local_tag}' from '{src_dir}' for {len(managers)} reused chamber(s)...",
-            flush=True,
+        build_shared_kueue_local_image(
+            kueue_build_dir,
+            local_tag,
+            context_desc=f"for {len(managers)} reused chamber(s)",
         )
-        subprocess.run(cmd, check=True, timeout=900.0)
         image_to_push = local_tag
         target_tag: str | None = "adhoc"
+        built_local_tags.append(local_tag)
     elif kueue_image:
         image_to_push = kueue_image
         target_tag = None
     else:
         return
 
-    # Ensure any worker apiserver left scaled to 0 by a prior `--no-cleanup` outage run is restored
-    # BEFORE restarting Kueue, otherwise `kueue-controller-manager` rollout times out after 180s.
-    worker_mgrs = list(federation.workers.values())
-    if worker_mgrs:
-        with ThreadPoolExecutor(max_workers=len(worker_mgrs)) as pool:
-            futs_up = [pool.submit(ensure_worker_apiserver_running_if_scaled_down, wm) for wm in worker_mgrs]
-            for fut in futs_up:
-                fut.result()
+    try:
+        # Ensure any worker apiserver left scaled to 0 by a prior `--no-cleanup` outage run is restored
+        # BEFORE restarting Kueue, otherwise `kueue-controller-manager` rollout times out after 180s.
+        worker_mgrs = list(federation.workers.values())
+        if worker_mgrs:
+            with ThreadPoolExecutor(max_workers=len(worker_mgrs)) as pool:
+                futs_up = [pool.submit(ensure_worker_apiserver_running_if_scaled_down, wm) for wm in worker_mgrs]
+                for fut in futs_up:
+                    fut.result()
 
-    with ThreadPoolExecutor(max_workers=max(1, len(managers))) as pool:
-        futs = [
-            pool.submit(c_mgr.update_kueue_image, image_to_push, tag=target_tag, push_if_local=True)
-            for c_mgr in managers
-        ]
-        for fut in futs:
-            fut.result()
+        with ThreadPoolExecutor(max_workers=max(1, len(managers))) as pool:
+            futs = [
+                pool.submit(c_mgr.update_kueue_image, image_to_push, tag=target_tag, push_if_local=True)
+                for c_mgr in managers
+            ]
+            for fut in futs:
+                fut.result()
+    finally:
+        remove_local_docker_tags(built_local_tags)
 
 
 def _capture_end_snapshots(
@@ -2061,27 +2193,13 @@ def _capture_end_snapshots(
     unreachable_workers: set[str],
 ) -> dict[str, dict[str, Any] | None]:
     """Capture immediate end-of-replay snapshots concurrently across management and online workers."""
-    down_set = offline_workers | unreachable_workers
-    targets: list[tuple[str, ChamberManager, bool]] = [("__manager__", federation.manager, False)]
-    for w_spec, w_mgr in federation.ordered_workers:
-        if w_spec.cluster_name not in down_set:
-            targets.append((w_spec.cluster_name, w_mgr, True))
-
-    def _cap(entry: tuple[str, ChamberManager, bool]) -> tuple[str, dict[str, Any] | None]:
-        key, c_mgr, is_worker = entry
-        snap = c_mgr.capture_cluster_saturation_snapshot(
-            eval_epoch=eval_epoch,
-            fast_fail=is_worker,
-            timeout=15.0,
-        )
-        if snap is not None:
-            snap.setdefault("capturedAtEpoch", eval_epoch)
-        return key, snap
-
-    if len(targets) > 1:
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            return dict(pool.map(_cap, targets))
-    return dict([_cap(t) for t in targets])
+    return capture_federation_end_snapshots(
+        federation,
+        eval_epoch=eval_epoch,
+        offline_workers=offline_workers,
+        unreachable_workers=unreachable_workers,
+        timeout=15.0,
+    )
 
 
 def _report_metrics(
@@ -2098,153 +2216,25 @@ def _report_metrics(
     t0_workload_count: int = 0,
 ) -> None:
     """Wait concurrently for final Prometheus scrapes, then collect, print, and save the MultiKueue report."""
-    offline_set = frozenset(offline_workers or ())
-    end_snaps = end_snapshots or {}
-
-    print("==> Waiting concurrently for final Prometheus scrapes across online chambers...", flush=True)
-
-    def _prepare_target(
-        entry: tuple[str, str, ChamberManager, bool],
-    ) -> tuple[str, WorkerTarget, float]:
-        snap_key, cluster_label, c_mgr, is_offline = entry
-        prometheus_url: str | None = None
-        prom_error = ""
-        scrape_epoch = replay_result.end_epoch
-        try:
-            if is_offline:
-                # Host-side Prometheus remains reachable when kwok-kube-apiserver is scaled to 0;
-                # connect with a short timeout and read pre-outage series without waiting for a new scrape.
-                c_mgr.ensure_prometheus_connection(timeout_sec=5.0)
-                prometheus_url = f"http://127.0.0.1:{c_mgr.prometheus_port}"
-            else:
-                scrape_epoch = float(c_mgr.wait_for_prometheus_scrape(replay_result.end_epoch))
-                prometheus_url = f"http://127.0.0.1:{c_mgr.prometheus_port}"
-        except Exception as exc:
-            print(
-                f"WARNING: Prometheus of chamber '{c_mgr.chamber_namespace}' is unreachable: {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
-            prometheus_url = None
-            prom_error = f"{type(exc).__name__}: {exc}"
-        return (
-            snap_key,
-            WorkerTarget(
-                cluster_name=cluster_label,
-                chamber_namespace=c_mgr.chamber_namespace,
-                prometheus_url=prometheus_url,
-                kubeconfig_path=str(c_mgr.kubeconfig_path),
-                prometheus_error=prom_error,
-            ),
-            scrape_epoch,
-        )
-
-    prep_entries: list[tuple[str, str, ChamberManager, bool]] = [
-        ("__manager__", "manager", federation.manager, False),
-        *(
-            (w_spec.cluster_name, w_spec.cluster_name, w_mgr, w_spec.cluster_name in offline_set)
-            for w_spec, w_mgr in federation.ordered_workers
-        ),
-    ]
-    with ThreadPoolExecutor(max_workers=max(1, len(prep_entries))) as pool:
-        prepared = list(pool.map(_prepare_target, prep_entries))
-
-    query_end_epoch = max([replay_result.end_epoch, time.time(), *(ep for _k, _t, ep in prepared)])
-
-    wt_supports_snapshot = any(f.name == "snapshot" for f in dc_fields(WorkerTarget))
-    collect_params = inspect.signature(collect_multikueue_metrics).parameters
-    collect_extra_kwargs: dict[str, Any] = {}
-    if worker_outage_intervals is not None and "worker_outage_intervals" in collect_params:
-        collect_extra_kwargs["worker_outage_intervals"] = worker_outage_intervals
-
-    def _run_collect(
-        manager_target: WorkerTarget | None,
-        worker_targets: list[WorkerTarget],
-        merged_pre_snapshots: dict[str, dict[str, Any] | None],
-    ) -> Any:
-        return collect_multikueue_metrics(
-            worker_targets=worker_targets,
-            manager_target=manager_target,
-            start_epoch=replay_result.start_epoch,
-            end_epoch=replay_result.end_epoch,
-            query_end_epoch=query_end_epoch,
-            step=1.0,
-            pre_collected_snapshots=merged_pre_snapshots,
-            offline_workers=offline_set,
-            worker_outage_epochs=worker_outage_epochs,
-            **collect_extra_kwargs,
-        )
-
-    merged_pre_snapshots: dict[str, dict[str, Any] | None] = dict(cached_snapshots)
-    if wt_supports_snapshot:
-        manager_target: WorkerTarget | None = None
-        worker_targets: list[WorkerTarget] = []
-        for snap_key, base_target, _ep in prepared:
-            snap_obj = end_snaps.get(snap_key)
-            in_mem_snap: dict[str, Any] | None = None
-            if snap_obj is not None and snap_key not in offline_set:
-                in_mem_snap = snap_obj
-            elif snap_obj is not None and snap_key not in merged_pre_snapshots:
-                merged_pre_snapshots[snap_key] = snap_obj
-            final_target = WorkerTarget(
-                cluster_name=base_target.cluster_name,
-                chamber_namespace=base_target.chamber_namespace,
-                prometheus_url=base_target.prometheus_url,
-                snapshot_json_path="",
-                kubeconfig_path="" if in_mem_snap is not None else base_target.kubeconfig_path,
-                snapshot=in_mem_snap,  # type: ignore[call-arg]
-                prometheus_error=base_target.prometheus_error,
-            )
-            if snap_key == "__manager__":
-                manager_target = final_target
-            else:
-                worker_targets.append(final_target)
-        metrics = _run_collect(manager_target, worker_targets, merged_pre_snapshots)
-    else:
-        # Pre-merge compatibility: persist exact end_epoch snapshots to temporary JSON files when
-        # WorkerTarget does not yet accept an in-memory `snapshot` field.
-        with tempfile.TemporaryDirectory(prefix="kueue-optimizer-mk-snaps-") as snap_dir:
-            snap_root = Path(snap_dir)
-            manager_target = None
-            worker_targets = []
-            for snap_key, base_target, _ep in prepared:
-                snap_path_str = ""
-                snap_obj = end_snaps.get(snap_key)
-                if snap_obj is not None and snap_key not in offline_set:
-                    snap_file = snap_root / f"{snap_key}.json"
-                    snap_file.write_text(json.dumps(snap_obj), encoding="utf-8")
-                    snap_path_str = str(snap_file)
-                elif snap_obj is not None and snap_key not in merged_pre_snapshots:
-                    merged_pre_snapshots[snap_key] = snap_obj
-                final_target = WorkerTarget(
-                    cluster_name=base_target.cluster_name,
-                    chamber_namespace=base_target.chamber_namespace,
-                    prometheus_url=base_target.prometheus_url,
-                    snapshot_json_path=snap_path_str,
-                    kubeconfig_path=base_target.kubeconfig_path,
-                    prometheus_error=base_target.prometheus_error,
-                )
-                if snap_key == "__manager__":
-                    manager_target = final_target
-                else:
-                    worker_targets.append(final_target)
-            metrics = _run_collect(manager_target, worker_targets, merged_pre_snapshots)
-
-    report = compute_multikueue_report(
-        metrics,
-        manager_namespace=federation.topology.manager_namespace,
+    collect_and_report_multikueue_metrics(
+        federation,
+        start_epoch=replay_result.start_epoch,
+        end_epoch=replay_result.end_epoch,
         workload_namespace=mk_bundle.management.primary_workload_namespace,
         queueing_strategy=mk_bundle.topology.queueing_strategy,
         jobset_count=replay_result.submitted_count + t0_workload_count,
         total_pods=replay_result.total_pods,
+        json_out=str(args.metrics_json_out or ""),
+        end_snapshots=end_snapshots,
+        cached_snapshots=cached_snapshots,
+        offline_workers=offline_workers or (),
+        worker_outage_epochs=worker_outage_epochs,
+        worker_outage_intervals=worker_outage_intervals,
+        worker_target_cls=WorkerTarget,
+        collect_fn=collect_multikueue_metrics,
+        compute_fn=compute_multikueue_report,
+        print_fn=print_multikueue_report,
     )
-    print_multikueue_report(report)
-    json_out = str(args.metrics_json_out or "").strip()
-    if json_out:
-        out_path = Path(json_out).resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-        print(f"Wrote MultiKueue metrics JSON to {out_path}", flush=True)
 
 
 def _restore_simulated_outage_workers(
@@ -2328,7 +2318,10 @@ def _execute_run(
     def _outer_sigterm(_signum: int, _frame: Any) -> None:
         raise KeyboardInterrupt("Received SIGTERM")
 
-    old_outer_sigterm = signal.signal(signal.SIGTERM, _outer_sigterm)
+    is_main = threading.current_thread() is threading.main_thread()
+    old_outer_sigterm: Any = None
+    if is_main:
+        old_outer_sigterm = signal.signal(signal.SIGTERM, _outer_sigterm)
     try:
         with managed_multikueue_chambers(
             federation,
@@ -2412,7 +2405,8 @@ def _execute_run(
                 if args.no_cleanup and offline_workers:
                     _restore_simulated_outage_workers(federation, offline_workers)
     finally:
-        signal.signal(signal.SIGTERM, old_outer_sigterm)
+        if is_main:
+            signal.signal(signal.SIGTERM, old_outer_sigterm)
 
     if args.no_cleanup:
         address_args = _chamber_address_args(args, raw_argv=raw_argv)

@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import dataclasses
 import io
 import json
@@ -64,6 +64,7 @@ from chamber.multikueue import (  # noqa: E402
     build_manager_chamber_manifests,
     build_multikueue_topology,
     build_worker_chamber_manifests,
+    cleanup_chamber_kueue_resources_via_api,
     configure_multikueue_federation,
     create_multikueue_federation,
     managed_multikueue_chambers,
@@ -688,6 +689,7 @@ class MultiKueueTopologyAndLifecycleTests(_ScrubbedEnvTestCase):
             self.addCleanup(fed.close)
 
             with (
+                patch("chamber.multikueue.ensure_docker_available"),
                 patch("chamber.multikueue.subprocess.run") as m_run,
                 redirect_stdout(io.StringIO()),
             ):
@@ -980,6 +982,150 @@ class MultiKueueTopologyAndLifecycleTests(_ScrubbedEnvTestCase):
         self.assertEqual(diag["clusterQueue"], {"name": "no-such-cq", "active": False, "detail": "GET HTTP 404"})
         self.assertFalse(diag["allReady"])
 
+    def test_cleanup_chamber_kueue_resources_via_api_wave_order_and_prereqs(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-clean-waves", apiserver_port=16482)
+        self.addCleanup(mgr.close)
+        deleted_paths: list[str] = []
+
+        def _fake_list(path: str):
+            if path == "/api/v1/namespaces":
+                return [
+                    {"metadata": {"name": "stale-pod-ns"}},
+                    {"metadata": {"name": "kube-system"}},
+                ]
+            if path == "/apis/kueue.x-k8s.io/v1beta2/resourceflavors":
+                return [] if any("/resourceflavors/default-flavor" in p for p in deleted_paths) else [{"metadata": {"name": "default-flavor"}}]
+            if path == "/apis/kueue.x-k8s.io/v1beta2/topologies":
+                return [{"metadata": {"name": "tas-topo"}}]
+            if path == "/apis/kueue.x-k8s.io/v1beta2/cohorts":
+                return [{"metadata": {"name": "team-cohort"}}]
+            if path == "/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses":
+                return [{"metadata": {"name": "wpc-high"}}]
+            if path == "/apis/node.k8s.io/v1/runtimeclasses":
+                return [{"metadata": {"name": "kwok-rc"}}]
+            if path == "/apis/scheduling.k8s.io/v1/priorityclasses":
+                return [{"metadata": {"name": "system-node-critical"}}, {"metadata": {"name": "custom-high"}}]
+            if path == "/api/v1/namespaces/kueue-system/secrets":
+                return [
+                    {"metadata": {"name": "multikueue-stale-kubeconfig"}},
+                    {"metadata": {"name": "unrelated-secret"}},
+                ]
+            return []
+
+        with (
+            patch.object(mgr, "list_items", side_effect=_fake_list),
+            patch.object(mgr, "api_delete", side_effect=lambda p, **_kw: deleted_paths.append(p)),
+            patch("chamber.multikueue.time.sleep"),
+        ):
+            cleanup_chamber_kueue_resources_via_api(
+                mgr,
+                workload_namespace="ai-lab",
+                is_manager=True,
+                delete_all_queues=True,
+                wait_timeout_sec=5.0,
+            )
+
+        idx_deploy = deleted_paths.index("/apis/apps/v1/namespaces/stale-pod-ns/deployments")
+        idx_rs = deleted_paths.index("/apis/apps/v1/namespaces/stale-pod-ns/replicasets")
+        idx_pods = deleted_paths.index("/api/v1/namespaces/stale-pod-ns/pods")
+        self.assertLess(idx_deploy, idx_rs)
+        self.assertLess(idx_rs, idx_pods)
+        self.assertIn("/apis/kueue.x-k8s.io/v1beta2/topologies/tas-topo", deleted_paths)
+        self.assertIn("/apis/kueue.x-k8s.io/v1beta2/cohorts/team-cohort", deleted_paths)
+        self.assertIn("/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses/wpc-high", deleted_paths)
+        self.assertIn("/apis/node.k8s.io/v1/runtimeclasses/kwok-rc", deleted_paths)
+        self.assertIn("/apis/scheduling.k8s.io/v1/priorityclasses/custom-high", deleted_paths)
+        self.assertNotIn("/apis/scheduling.k8s.io/v1/priorityclasses/system-node-critical", deleted_paths)
+        self.assertIn("/api/v1/namespaces/kueue-system/secrets/multikueue-stale-kubeconfig", deleted_paths)
+        self.assertNotIn("/api/v1/namespaces/kueue-system/secrets/unrelated-secret", deleted_paths)
+        self.assertFalse(any("kube-system" in p for p in deleted_paths))
+
+    def test_cleanup_chambers_closes_all_managers_on_keyboard_interrupt(self) -> None:
+        topo = build_multikueue_topology(worker_count=2)
+        fed = create_multikueue_federation(topo)
+        fed.manager._created_namespace_in_this_run = True
+        fed.workers["worker-01"]._created_namespace_in_this_run = False
+        fed.workers["worker-02"]._created_namespace_in_this_run = True
+
+        closed: list[str] = []
+        for m in fed.all_managers:
+            m.close = MagicMock(side_effect=lambda ns=m.chamber_namespace: closed.append(ns))
+
+        with (
+            patch.object(fed.manager, "cleanup_chamber", side_effect=KeyboardInterrupt("sigint")),
+            patch.object(fed.workers["worker-02"], "cleanup_chamber"),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                fed.cleanup_chambers(only_created=True)
+
+        self.assertEqual(set(closed), {m.chamber_namespace for m in fed.all_managers})
+
+    def test_managed_multikueue_chambers_tears_down_chambers_before_docker_rmi(self) -> None:
+        topo = build_multikueue_topology(worker_count=1)
+        events: list[str] = []
+
+        def _fake_subprocess(cmd, **_kw):
+            if cmd[:2] == ["docker", "build"]:
+                events.append("docker_build")
+                return MagicMock(returncode=0, stdout="", stderr="")
+            if cmd[:2] == ["docker", "rmi"]:
+                events.append("docker_rmi")
+                raise KeyboardInterrupt("interrupted during docker rmi")
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fed = create_multikueue_federation(topo, kueue_build_dir=Path(tmpdir))
+            self.addCleanup(fed.close)
+            with (
+                patch("chamber.multikueue.ensure_docker_available"),
+                patch("chamber.multikueue.ChamberManager._ensure_namespace_safe_for_apply"),
+                patch("chamber.multikueue._assign_free_registry_ports"),
+                patch("chamber.multikueue.subprocess.run", side_effect=_fake_subprocess),
+                patch("chamber.multikueue.ChamberManager.deploy_chamber"),
+                patch.object(
+                    fed,
+                    "cleanup_chambers",
+                    side_effect=lambda **_kw: events.append("cleanup_chambers") or [],
+                ),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    with managed_multikueue_chambers(
+                        fed,
+                        skip_deploy=False,
+                        should_cleanup=True,
+                    ):
+                        pass
+
+        self.assertEqual(events, ["docker_build", "cleanup_chambers", "docker_rmi"])
+
+    def test_demo_cleanup_closes_federation_and_uses_termination_handlers(self) -> None:
+        closed = False
+        handler_entered = False
+
+        @contextmanager
+        def _fake_handlers():
+            nonlocal handler_entered
+            handler_entered = True
+            yield {}
+
+        class _FakeFed:
+            def cleanup_chambers(self, **_kw) -> list[str]:
+                return ["boom"]
+
+            def close(self) -> None:
+                nonlocal closed
+                closed = True
+
+        with (
+            patch("multikueue_demo.termination_signal_handlers", side_effect=_fake_handlers, create=True),
+            patch("multikueue_demo.create_multikueue_federation", return_value=_FakeFed()),
+        ):
+            with self.assertRaises(RuntimeError):
+                multikueue_demo.main(["--cleanup", "--workers", "1"])
+
+        self.assertTrue(handler_entered)
+        self.assertTrue(closed)
+
 
 class MultiKueueDemoTests(_ScrubbedEnvTestCase):
     def _assert_jobsets_fit_single_wave_bin_packing(self, topo, jobsets: list[dict]) -> None:
@@ -1125,6 +1271,61 @@ class MultiKueueDemoTests(_ScrubbedEnvTestCase):
                 self.assertEqual(rc, expected_rc)
                 self.assertEqual(len(fed.manager.apply_manifests_parallel.call_args.args[0]), 2)
                 m_rep.assert_called_once()
+
+    def test_capture_and_run_report_propagates_prometheus_error_and_manager_fast_fail_false(self) -> None:
+        topo = build_multikueue_topology(worker_count=1)
+        fed = create_multikueue_federation(topo)
+        self.addCleanup(fed.close)
+
+        mgr_snap_calls: list[bool] = []
+        wrk_snap_calls: list[bool] = []
+        fake_snap = {"capturedAtEpoch": 100.0, "nodes": [], "workloads": [], "pods": []}
+
+        def _mgr_snap(*, fast_fail: bool = False, **_kw):
+            mgr_snap_calls.append(fast_fail)
+            return dict(fake_snap)
+
+        def _wrk_snap(*, fast_fail: bool = False, **_kw):
+            wrk_snap_calls.append(fast_fail)
+            return dict(fake_snap)
+
+        fed.manager.capture_cluster_saturation_snapshot = MagicMock(side_effect=_mgr_snap)  # type: ignore[method-assign]
+        fed.workers["worker-01"].capture_cluster_saturation_snapshot = MagicMock(side_effect=_wrk_snap)  # type: ignore[method-assign]
+        fed.manager.wait_for_prometheus_scrape = MagicMock(return_value=101)  # type: ignore[method-assign]
+        fed.workers["worker-01"].wait_for_prometheus_scrape = MagicMock(side_effect=RuntimeError("prom dead"))  # type: ignore[method-assign]
+
+        captured: dict = {}
+
+        def _fake_collect(*, worker_targets, manager_target, **_kw):
+            captured["worker"] = worker_targets[0]
+            captured["manager"] = manager_target
+            bundle = MagicMock()
+            bundle.manager = MagicMock()
+            bundle.workers = {"worker-01": MagicMock()}
+            return bundle
+
+        with (
+            patch.object(multikueue_demo, "collect_multikueue_metrics", side_effect=_fake_collect),
+            patch.object(multikueue_demo, "compute_multikueue_report", return_value={"ok": True}),
+            patch.object(multikueue_demo, "print_multikueue_report"),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            rc = multikueue_demo._capture_and_run_report(
+                fed,
+                start_epoch=90.0,
+                end_epoch=100.0,
+                jobset_count=1,
+                total_pods=1,
+                json_out=None,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(mgr_snap_calls, [False])
+        self.assertEqual(wrk_snap_calls, [True])
+        self.assertIsNone(captured["worker"].prometheus_url)
+        self.assertIn("RuntimeError: prom dead", captured["worker"].prometheus_error)
+        self.assertEqual(captured["manager"].prometheus_error, "")
 
 
 class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):

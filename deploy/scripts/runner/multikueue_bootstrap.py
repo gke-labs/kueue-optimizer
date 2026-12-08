@@ -34,10 +34,15 @@ import sys
 import time
 from typing import Any, TypeVar
 
-from chamber.constants import CORE_SYSTEM_NAMESPACES, DEFAULT_PAUSE_IMAGE, MULTIKUEUE_CRDS, REQUIRED_KWOK_CRDS
+from chamber.constants import DEFAULT_PAUSE_IMAGE, MULTIKUEUE_CRDS, REQUIRED_KWOK_CRDS
 from chamber.lifecycle import ChamberManager
 from chamber.manifests import build_multikueue_kubeconfig_secret_manifest
-from chamber.multikueue import MultiKueueFederation, extract_worker_external_kubeconfig
+from chamber.multikueue import (
+    MultiKueueFederation,
+    cleanup_chamber_kueue_resources_via_api,
+    clear_manager_multikueue_crs,
+    extract_worker_external_kubeconfig,
+)
 from chamber.parsers import multiply_k8s_quantity_exact, parse_k8s_quantity
 from chamber.scenario import build_topology_assignment, extract_pod_spec_resources
 from runner.loader import InitialPodSpec, InitialWorkloadPodGroup, ScenarioBundle
@@ -58,7 +63,6 @@ from runner.replay import (
     stamp_initial_workloads_for_bootstrap,
     workload_name_matches_owner,
 )
-from runner.validation import SYSTEM_NAMESPACES
 
 KUEUE_API = "/apis/kueue.x-k8s.io/v1beta2"
 QUEUE_NAME_LABEL = "kueue.x-k8s.io/queue-name"
@@ -705,53 +709,8 @@ def _release_held_pod(c_mgr: ChamberManager, namespace: str, pod_name: str) -> i
     return st_code
 
 
-def _release_pod_list(
-    c_mgr: ChamberManager,
-    pod_keys: list[tuple[str, str]],
-) -> tuple[list[tuple[str, str]], BaseException | None]:
-    """Release holds on `pod_keys` in parallel; returns `(failed_keys, first_exc)` so callers can prune successes."""
-    if not pod_keys:
-        return [], None
-    remaining = set(pod_keys)
-
-    def _one(key: tuple[str, str]) -> tuple[str, str]:
-        _release_held_pod(c_mgr, key[0], key[1])
-        return key
-
-    first_exc: BaseException | None = None
-    with ThreadPoolExecutor(max_workers=min(24, len(pod_keys))) as pool:
-        futs = [pool.submit(_one, k) for k in pod_keys]
-        for fut in futs:
-            try:
-                remaining.discard(fut.result())
-            except BaseException as exc:
-                if first_exc is None:
-                    first_exc = exc
-    leftover = [k for k in pod_keys if k in remaining]
-    return leftover, first_exc
-
-
-def restore_pod_complete_stages(federation: MultiKueueFederation, t0_state: FederationT0State) -> None:
-    """Release any remaining held t0 Pods across management and workers (safe no-op if clean)."""
-    first_exc: BaseException | None = None
-    if t0_state.held_pods_by_manager:
-        leftover, exc = _release_pod_list(federation.manager, t0_state.held_pods_by_manager)
-        t0_state.held_pods_by_manager = leftover
-        if exc is not None and first_exc is None:
-            first_exc = exc
-    for w_name, pod_keys in list(t0_state.held_pods_by_worker.items()):
-        if not pod_keys or w_name not in federation.workers:
-            continue
-        leftover, exc = _release_pod_list(federation.workers[w_name], pod_keys)
-        t0_state.held_pods_by_worker[w_name] = leftover
-        if exc is not None and first_exc is None:
-            first_exc = exc
-    if first_exc is not None:
-        raise first_exc
-
-
-def release_t0_pod_completion_hold(federation: MultiKueueFederation, t0_state: FederationT0State) -> None:
-    """Start the completion countdown of every held finite t0 Pod across workers and management."""
+def _release_held_pod_targets(federation: MultiKueueFederation, t0_state: FederationT0State) -> None:
+    """Release remaining held finite t0 Pods across management and workers in parallel, pruning successes."""
     tasks: list[tuple[str, ChamberManager, str, str]] = [
         (MANAGEMENT_CLUSTER_KEY, federation.manager, ns, pod_name)
         for ns, pod_name in t0_state.held_pods_by_manager
@@ -789,6 +748,16 @@ def release_t0_pod_completion_hold(federation: MultiKueueFederation, t0_state: F
         ]
     if first_exc is not None:
         raise first_exc
+
+
+def restore_pod_complete_stages(federation: MultiKueueFederation, t0_state: FederationT0State) -> None:
+    """Release any remaining held t0 Pods across management and workers (safe no-op if clean)."""
+    _release_held_pod_targets(federation, t0_state)
+
+
+def release_t0_pod_completion_hold(federation: MultiKueueFederation, t0_state: FederationT0State) -> None:
+    """Start the completion countdown of every held finite t0 Pod across workers and management."""
+    _release_held_pod_targets(federation, t0_state)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -981,6 +950,10 @@ def _build_worker_t0_parent(item: _T0Link) -> dict[str, Any]:
     )
     doc = copy.deepcopy(w_raw if use_worker_raw else item.mgr_parent)
     meta = doc.setdefault("metadata", {})
+    if not str(meta.get("name") or "").strip():
+        meta["name"] = item.name
+    if not str(meta.get("namespace") or "").strip():
+        meta["namespace"] = item.namespace
     labels = dict(meta.get("labels") or {})
     labels[MULTIKUEUE_ORIGIN_LABEL] = item.link.origin
     labels[PREBUILT_WORKLOAD_KEY] = item.workload_name
@@ -1337,18 +1310,26 @@ def _bootstrap_worker_t0_links(
 
     pods_by_item = _wait_for_worker_adoption(w_mgr, wb.cluster_name, items, timeout_sec)
     w_mgr.wait_for_pods_running(
-        [(it.namespace, str(meta["name"])) for pos, it in enumerate(items) for meta in pods_by_item[pos]],
+        [
+            (it.namespace, pod_name)
+            for pos, it in enumerate(items)
+            for meta in pods_by_item[pos]
+            if (pod_name := str(meta.get("name") or ""))
+        ],
         require_ready=True,
     )
     held_pods = [
-        (it.namespace, str(meta["name"]))
+        (it.namespace, pod_name)
         for pos, it in enumerate(items)
         if it.is_finite
         for meta in pods_by_item[pos]
-        if str((meta.get("annotations") or {}).get(T0_COMPLETION_HOLD_ANNOTATION) or "").lower() == "true"
-        or (
-            str((meta.get("annotations") or {}).get(INFINITE_DURATION_ANNOTATION) or "").lower() != "true"
-            and str((meta.get("annotations") or {}).get(LONG_RUNNING_ANNOTATION) or "").lower() != "true"
+        if (pod_name := str(meta.get("name") or ""))
+        and (
+            str((meta.get("annotations") or {}).get(T0_COMPLETION_HOLD_ANNOTATION) or "").lower() == "true"
+            or (
+                str((meta.get("annotations") or {}).get(INFINITE_DURATION_ANNOTATION) or "").lower() != "true"
+                and str((meta.get("annotations") or {}).get(LONG_RUNNING_ANNOTATION) or "").lower() != "true"
+            )
         )
     ]
 
@@ -1553,61 +1534,6 @@ def _bootstrap_multikueue_initial_workloads(
 # --------------------------------------------------------------------------------------------------
 
 
-def _delete_collection_by_path(
-    mgr: ChamberManager,
-    list_path: str,
-    delete_path_fn: Callable[[dict[str, Any]], str | None],
-) -> int:
-    """List items at `list_path` and delete each matching object over HTTPS; returns deleted count."""
-    items = mgr.list_items(list_path)
-    if not items:
-        return 0
-    paths = [p for obj in items if (p := delete_path_fn(obj))]
-    if not paths:
-        return 0
-    _run_parallel(lambda p: mgr.api_delete(p, ignore_not_found=True), paths)
-    return len(paths)
-
-
-def _wait_collection_empty(
-    mgr: ChamberManager,
-    list_path: str,
-    *,
-    predicate: Callable[[dict[str, Any]], bool] | None = None,
-    timeout_sec: float = 15.0,
-) -> bool:
-    """Poll until `list_path` has no items matching `predicate` (or `timeout_sec` expires)."""
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline:
-        items = mgr.list_items(list_path)
-        if items is not None:
-            matched = [it for it in items if (predicate(it) if predicate is not None else True)]
-            if not matched:
-                return True
-        time.sleep(0.25)
-    return False
-
-
-def _wait_collection_empty_or_warn(
-    mgr: ChamberManager,
-    list_path: str,
-    label: str,
-    *,
-    predicate: Callable[[dict[str, Any]], bool] | None = None,
-    timeout_sec: float = 15.0,
-) -> bool:
-    """Wait for `list_path` to clear and emit a visible warning if finalizers/objects remain at timeout."""
-    ok = _wait_collection_empty(mgr, list_path, predicate=predicate, timeout_sec=timeout_sec)
-    if not ok:
-        print(
-            f"    WARNING: Timed out after {timeout_sec:.0f}s waiting for {label} to clear in chamber "
-            f"'{mgr.chamber_namespace}'; remaining objects may block downstream deletion.",
-            file=sys.stderr,
-            flush=True,
-        )
-    return ok
-
-
 def _clear_chamber_objects_https(
     mgr: ChamberManager,
     *,
@@ -1615,113 +1541,18 @@ def _clear_chamber_objects_https(
     is_manager: bool = False,
     known_secret_names: set[str] = frozenset(),
 ) -> None:
-    """Dependency-ordered HTTPS reset of all workloads, queues, and Kueue/MultiKueue CRs in a chamber.
-
-    Deletes objects strictly from leaves to roots (workloads/parents -> Workloads -> LocalQueues ->
-    ClusterQueues -> MultiKueue CRs -> ResourceFlavors -> Topologies/Cohorts/PriorityClasses) waiting
-    for finalizers to clear so reusing a chamber (`--skip-chamber-deploy`) never deadlocks on
-    `kueue.x-k8s.io/resource-in-use`.
-    """
-    target_nss: set[str] = {ns for ns in extra_namespaces if ns and ns not in CORE_SYSTEM_NAMESPACES}
-    for ns_obj in mgr.list_items("/api/v1/namespaces") or []:
-        ns_name = _meta_name(ns_obj)
-        if ns_name and ns_name not in SYSTEM_NAMESPACES:
-            target_nss.add(ns_name)
-    target_nss.add("default")
-    sorted_nss = sorted(target_nss)
-
-    # 1. Delete workload objects in strict parent-before-child waves (parallel across namespaces within
-    # each wave) so live controllers cannot recreate child Jobs/Pods, and pass propagationPolicy=Background
-    # on parent collections so batch/v1 Jobs do not default to Orphan propagation. Then wait for Pods
-    # to disappear so Kueue drops Workload finalizers promptly.
-    bg = "?propagationPolicy=Background"
-    delete_waves: tuple[tuple[str, ...], ...] = (
-        (
-            "/apis/jobset.x-k8s.io/v1alpha2/namespaces/{ns}/jobsets" + bg,
-            "/apis/apps/v1/namespaces/{ns}/deployments" + bg,
-            "/apis/apps/v1/namespaces/{ns}/statefulsets" + bg,
-        ),
-        ("/apis/batch/v1/namespaces/{ns}/jobs" + bg, "/apis/apps/v1/namespaces/{ns}/replicasets" + bg),
-        ("/api/v1/namespaces/{ns}/pods",),
-    )
-    for wave in delete_waves:
-        _run_parallel(
-            lambda p: mgr.api_delete(p, ignore_not_found=True),
-            [tmpl.format(ns=ns) for ns in sorted_nss for tmpl in wave],
-        )
-    _wait_collection_empty_or_warn(
+    """Dependency-ordered HTTPS reset of all workloads, queues, and Kueue/MultiKueue CRs in a chamber."""
+    cleanup_chamber_kueue_resources_via_api(
         mgr,
-        "/api/v1/pods",
-        "workload Pods",
-        predicate=lambda p: str((p.get("metadata") or {}).get("namespace") or "default") in target_nss,
-        timeout_sec=10.0,
-    )
-
-    # 2. Delete Workloads and wait briefly for Kueue to release Workload finalizers.
-    _run_parallel(
-        lambda ns: mgr.api_delete(f"{KUEUE_API}/namespaces/{ns}/workloads", ignore_not_found=True),
-        sorted_nss,
-    )
-    _wait_collection_empty_or_warn(
-        mgr,
-        f"{KUEUE_API}/workloads",
-        "Workloads",
-        predicate=lambda w: str((w.get("metadata") or {}).get("namespace") or "default") in target_nss,
-        timeout_sec=15.0,
-    )
-
-    # 3. Delete LocalQueues, then ClusterQueues, waiting for `resource-in-use` finalizers to drop.
-    _run_parallel(
-        lambda ns: mgr.api_delete(f"{KUEUE_API}/namespaces/{ns}/localqueues", ignore_not_found=True),
-        sorted_nss,
-    )
-    _wait_collection_empty_or_warn(
-        mgr,
-        f"{KUEUE_API}/localqueues",
-        "LocalQueues",
-        predicate=lambda lq: str((lq.get("metadata") or {}).get("namespace") or "default") in target_nss,
-        timeout_sec=10.0,
-    )
-    if _delete_collection_by_path(
-        mgr,
-        f"{KUEUE_API}/clusterqueues",
-        lambda o: f"{KUEUE_API}/clusterqueues/{_meta_name(o)}" if _meta_name(o) else None,
-    ):
-        _wait_collection_empty_or_warn(mgr, f"{KUEUE_API}/clusterqueues", "ClusterQueues", timeout_sec=15.0)
-
-    # 4. Manager MultiKueue CRs (now unreferenced by any ClusterQueue) & kubeconfig Secrets.
-    if is_manager:
-        _clear_manager_multikueue_crs(mgr, known_secret_names=known_secret_names)
-
-    # 5. Remaining cluster-scoped Kueue & scheduling prerequisites.
-    # Delete ResourceFlavors and wait before Topologies so Topology finalizers release cleanly.
-    rf_path = f"{KUEUE_API}/resourceflavors"
-    if _delete_collection_by_path(
-        mgr,
-        rf_path,
-        lambda o: f"{rf_path}/{_meta_name(o)}" if _meta_name(o) else None,
-    ):
-        _wait_collection_empty_or_warn(mgr, rf_path, "ResourceFlavors", timeout_sec=10.0)
-    for list_path in (
-        f"{KUEUE_API}/topologies",
-        f"{KUEUE_API}/cohorts",
-        f"{KUEUE_API}/workloadpriorityclasses",
-        "/apis/node.k8s.io/v1/runtimeclasses",
-    ):
-        _delete_collection_by_path(
-            mgr,
-            list_path,
-            lambda o, lp=list_path: f"{lp}/{_meta_name(o)}" if _meta_name(o) else None,
-        )
-    pc_path = "/apis/scheduling.k8s.io/v1/priorityclasses"
-    _delete_collection_by_path(
-        mgr,
-        pc_path,
-        lambda o: (
-            f"{pc_path}/{_meta_name(o)}"
-            if _meta_name(o) and not _meta_name(o).startswith("system-")
-            else None
-        ),
+        workload_namespace="",
+        extra_namespaces=extra_namespaces,
+        is_manager=is_manager,
+        delete_all_queues=True,
+        worker_secret_names=sorted(known_secret_names),
+        delete_namespace=False,
+        background_propagation=True,
+        include_default_namespace=True,
+        wait_timeout_sec=15.0,
     )
 
 
@@ -1731,34 +1562,13 @@ def _clear_manager_multikueue_crs(
     known_secret_names: set[str] = frozenset(),
 ) -> None:
     """Remove leftover MultiKueue CRs and kubeconfig Secrets over HTTPS when reusing a management chamber."""
-    # Non-skip-deploy re-applies can leave non-sample ClusterQueues referencing AdmissionChecks; clear first.
-    cq_path = f"{KUEUE_API}/clusterqueues"
-    if _delete_collection_by_path(
+    clear_manager_multikueue_crs(
         mgr,
-        cq_path,
-        lambda o: f"{cq_path}/{_meta_name(o)}" if _meta_name(o) else None,
-    ):
-        _wait_collection_empty_or_warn(mgr, cq_path, "ClusterQueues", timeout_sec=15.0)
-    for res in ("admissionchecks", "multikueueconfigs", "multikueueclusters"):
-        list_path = f"{KUEUE_API}/{res}"
-        if _delete_collection_by_path(
-            mgr,
-            list_path,
-            lambda o, lp=list_path: f"{lp}/{_meta_name(o)}" if _meta_name(o) else None,
-        ):
-            _wait_collection_empty_or_warn(mgr, list_path, res, timeout_sec=10.0)
-    for secret in mgr.list_items("/api/v1/namespaces/kueue-system/secrets") or []:
-        meta = secret.get("metadata") or {}
-        name = str(meta.get("name") or "")
-        part_of = (meta.get("labels") or {}).get("app.kubernetes.io/part-of")
-        if (
-            name in known_secret_names
-            or part_of in ("kueue-optimizer-multikueue", "kueue-optimizer-testrunner")
-            or name.startswith("multikueue-")
-            or name.endswith("-kubeconfig")
-            or (name.startswith("mk-") and name.endswith("-kc"))
-        ):
-            mgr.api_delete(f"/api/v1/namespaces/kueue-system/secrets/{name}", ignore_not_found=True)
+        known_secret_names=known_secret_names,
+        delete_all_queues=True,
+        wait_timeout_sec=15.0,
+        delete_cluster_queues_first=True,
+    )
 
 
 def ensure_worker_apiserver_running_if_scaled_down(chamber_mgr: ChamberManager) -> None:

@@ -1713,6 +1713,38 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
         self.assertIn("utmk-worker-02: forbidden deleting namespace", err_msg)
         self.assertEqual(sorted(attempted), ["utmk-mgr", "utmk-worker-01", "utmk-worker-02"])
 
+    def test_cleanup_installs_termination_handlers_and_closes_every_chamber(self) -> None:
+        root = self._mk_dir()
+        closed: list[str] = []
+        handler_entered = False
+
+        @contextlib.contextmanager
+        def _fake_handlers():
+            nonlocal handler_entered
+            handler_entered = True
+            yield {}
+
+        class _CloseableChamber:
+            def __init__(self, chamber_namespace: str, **_kwargs: Any) -> None:
+                self.chamber_namespace = chamber_namespace
+
+            def cleanup_chamber(self) -> None:
+                if self.chamber_namespace.endswith("worker-01"):
+                    raise RuntimeError("cleanup boom")
+
+            def close(self) -> None:
+                closed.append(self.chamber_namespace)
+
+        with (
+            mock.patch.object(multikueue_replay, "ChamberManager", _CloseableChamber),
+            mock.patch.object(multikueue_replay, "termination_signal_handlers", side_effect=_fake_handlers, create=True),
+        ):
+            with self.assertRaises(RuntimeError):
+                testrunner.main(["--cleanup", "--namespace-prefix", "utmk", "--base-port", "16550", str(root)])
+
+        self.assertTrue(handler_entered)
+        self.assertEqual(sorted(closed), ["utmk-mgr", "utmk-worker-01", "utmk-worker-02"])
+
     def test_plan_multikueue_chambers_addresses_and_reserved_worker_names(self) -> None:
         root = self._mk_dir()
         addrs = plan_multikueue_chambers(root, namespace_prefix="utmk", base_port=16550)
@@ -3524,6 +3556,660 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
             },
         )
         self.assertFalse(_iwl_is_finite(inf_iwl))
+
+    def test_offline_worker_delete_cancels_unsubmitted_and_defers_submitted_until_recovery(self) -> None:
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utoffdel", base_port=16595)
+        mgr_c = ChamberManager(chamber_namespace="utoffdel-mgr", apiserver_port=16595)
+        w1_c = ChamberManager(chamber_namespace="utoffdel-worker-01", apiserver_port=16596)
+        w2_c = ChamberManager(chamber_namespace="utoffdel-worker-02", apiserver_port=16597)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+        offline = {"worker-01"}
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=20.0,
+            status_interval_sec=30.0,
+            wait_for_completion=True,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=offline,
+        )
+        self.addCleanup(session.close)
+        session.t0_mono = 1.0
+
+        unsub_item = ScheduledWorkflowItem(
+            target_wall_offset_sec=5.0,
+            seq=10,
+            raw_offset_sec=5.0,
+            raw_offset_from_t0_sec=5.0,
+            event_timestamp="2026-01-01T00:00:05Z",
+            object_kind="Job",
+            name="pending-offline-job",
+            namespace="team",
+            local_queue_name="lq",
+            workload_state="pending",
+            trigger_reason="created",
+            execution_duration_sec=5.0,
+            compressed_duration_sec=5.0,
+            indexed_from_execution_time=False,
+            pod_count=1,
+            manifest={"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "pending-offline-job", "namespace": "team"}},
+            creation_epoch=1005.0,
+            incarnation_index=0,
+            has_explicit_pod_exec_annotation=True,
+        )
+        session.create_heaps["worker-01"].append((5.0, 10, unsub_item))
+        session.total_planned += 1
+        unsub_del = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=1.0,
+            seq=11,
+            raw_offset_sec=1.0,
+            raw_offset_from_t0_sec=1.0,
+            event_timestamp="2026-01-01T00:00:01Z",
+            object_kind="Job",
+            manifest_kind="Job",
+            manifest_api_version="batch/v1",
+            namespace="team",
+            name="pending-offline-job",
+            applied_name="pending-offline-job",
+            incarnation_index=0,
+            delete_reason="cancelled",
+        )
+        sub_del = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=1.5,
+            seq=12,
+            raw_offset_sec=1.5,
+            raw_offset_from_t0_sec=1.5,
+            event_timestamp="2026-01-01T00:00:01Z",
+            object_kind="Job",
+            manifest_kind="Job",
+            manifest_api_version="batch/v1",
+            namespace="team",
+            name="already-running-job",
+            applied_name="already-running-job",
+            incarnation_index=0,
+            delete_reason="cancelled",
+        )
+        session.progress["worker-01"].submitted.append(("team", "Job", "already-running-job", 0))
+
+        with (
+            mock.patch.object(multikueue_replay, "delete_workflow_and_children") as m_del,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            planned_before = session.total_planned
+            session._execute_delete("worker-01", unsub_del, 1.0)
+            self.assertIn(("team", "Job", "pending-offline-job", 0), session.cancelled_unsubmitted_keys["worker-01"])
+            self.assertEqual(session.total_planned, planned_before - 1)
+            session._execute_delete("worker-01", sub_del, 1.5)
+            m_del.assert_not_called()
+
+            # Simulate worker-01 recovering: _observe_progress drains deferred deletions once reachable.
+            offline.discard("worker-01")
+            with mock.patch.object(
+                multikueue_replay,
+                "_poll_workloads_detailed",
+                return_value=(set(), {}, set(), set()),
+            ):
+                session._observe_progress()
+            m_del.assert_called_once()
+            self.assertEqual(m_del.call_args.args[1].applied_name, "already-running-job")
+            self.assertIn(("team", "Job", "already-running-job", 0), session.progress["worker-01"].cancelled)
+
+    def test_simulate_worker_cluster_outage_rolls_back_state_on_scale_failure(self) -> None:
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utrollback", base_port=16598)
+        mgr_c = ChamberManager(chamber_namespace="utrollback-mgr", apiserver_port=16598)
+        w1_c = ChamberManager(chamber_namespace="utrollback-worker-01", apiserver_port=16599)
+        for c in (mgr_c, w1_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c})
+
+        offline: set[str] = set()
+        outage_epochs: dict[str, float] = {}
+        intervals: dict[str, list[tuple[float, float | None]]] = {}
+        with (
+            mock.patch.object(w1_c, "capture_cluster_saturation_snapshot", return_value=None),
+            mock.patch.object(w1_c, "host_kubectl", side_effect=RuntimeError("kubectl scale boom")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "kubectl scale boom"):
+                _simulate_worker_cluster_outage(
+                    fed,
+                    "worker-01",
+                    down=True,
+                    wall_elapsed=1.0,
+                    cached_snapshots={},
+                    offline_workers=offline,
+                    worker_outage_epochs=outage_epochs,
+                    worker_outage_intervals=intervals,
+                )
+
+        self.assertNotIn("worker-01", offline)
+        self.assertNotIn("worker-01", outage_epochs)
+        self.assertNotIn("worker-01", intervals)
+
+    def test_hot_swap_reused_chambers_builds_via_shared_helper_and_cleans_local_tag(self) -> None:
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="uthotswap", base_port=16600)
+        mgr_c = ChamberManager(chamber_namespace="uthotswap-mgr", apiserver_port=16600)
+        w1_c = ChamberManager(chamber_namespace="uthotswap-worker-01", apiserver_port=16601)
+        w2_c = ChamberManager(chamber_namespace="uthotswap-worker-02", apiserver_port=16602)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+
+        cmds: list[list[str]] = []
+
+        def _fake_run(cmd, **_kw):
+            cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as src_dir:
+            (Path(src_dir) / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            with (
+                mock.patch("chamber.multikueue.ensure_docker_available", create=True) as m_docker_ok,
+                mock.patch("chamber.multikueue.subprocess.run", side_effect=_fake_run),
+                mock.patch.object(multikueue_replay, "ensure_worker_apiserver_running_if_scaled_down"),
+                mock.patch.object(mgr_c, "update_kueue_image"),
+                mock.patch.object(w1_c, "update_kueue_image", side_effect=RuntimeError("push failed")),
+                mock.patch.object(w2_c, "update_kueue_image"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "push failed"):
+                    _hot_swap_reused_chambers_kueue_image(
+                        SimpleNamespace(kueue_build_dir=src_dir, kueue_image=""),
+                        fed,
+                    )
+
+        expected_tag = "kueue-optimizer-multikueue-local:uthotswap-mgr"
+        m_docker_ok.assert_called_once()
+        self.assertTrue(any(c[:4] == ["docker", "build", "-t", expected_tag] for c in cmds))
+        self.assertTrue(any(c == ["docker", "rmi", expected_tag] for c in cmds))
+
+    def test_replay_and_execute_run_guard_signals_off_main_thread_and_restore_sigint(self) -> None:
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utsig", base_port=16603)
+        mgr_c = ChamberManager(chamber_namespace="utsig-mgr", apiserver_port=16603)
+        w1_c = ChamberManager(chamber_namespace="utsig-worker-01", apiserver_port=16604)
+        w2_c = ChamberManager(chamber_namespace="utsig-worker-02", apiserver_port=16605)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=1.0,
+            status_interval_sec=30.0,
+            wait_for_completion=False,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=set(),
+        )
+        session.create_heaps = {k: [] for k in session.bundles}
+        session.delete_heap = []
+        session.infra_heap = []
+        self.addCleanup(session.close)
+
+        # 1. Running _MultiKueueReplaySession.run() off the main thread must not raise ValueError from signal.signal.
+        thread_errors: list[BaseException] = []
+
+        def _run_in_thread() -> None:
+            try:
+                with (
+                    mock.patch.object(
+                        multikueue_replay,
+                        "_poll_workloads_detailed",
+                        return_value=(set(), {}, set(), set()),
+                    ),
+                    mock.patch.object(multikueue_replay, "query_multikueue_status", side_effect=RuntimeError("skip")),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    session.run()
+            except BaseException as exc:
+                thread_errors.append(exc)
+
+        t = threading.Thread(target=_run_in_thread)
+        t.start()
+        t.join(timeout=10.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(thread_errors, [])
+
+        # 2. If installing SIGTERM fails after SIGINT is installed, SIGINT must be restored cleanly.
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        fake_calls: list[tuple[int, Any]] = []
+
+        def _flaky_signal(sig: int, handler: Any) -> Any:
+            fake_calls.append((sig, handler))
+            if sig == signal.SIGTERM:
+                raise OSError("sigterm disallowed")
+            return orig_sigint
+
+        with mock.patch("runner.multikueue_replay.signal.signal", side_effect=_flaky_signal):
+            with self.assertRaisesRegex(OSError, "sigterm disallowed"):
+                session.run()
+        self.assertEqual(fake_calls[0][0], signal.SIGINT)
+        self.assertEqual(fake_calls[-1], (signal.SIGINT, orig_sigint))
+
+        # 3. _execute_run off the main thread must also skip signal.signal(SIGTERM, ...).
+        parser = testrunner.build_arg_parser()
+        argv_t = ["--no-metrics-report", str(root)]
+        args_t = parser.parse_args(argv_t)
+        args_t.scenario_dir = Path(args_t.scenario_pos)
+        plan_t = multikueue_replay._plan_run(args_t, parser, raw_argv=argv_t)
+        exec_errors: list[BaseException] = []
+
+        def _exec_in_thread() -> None:
+            try:
+                with (
+                    mock.patch.object(multikueue_replay, "create_multikueue_federation", return_value=fed),
+                    mock.patch.object(
+                        multikueue_replay,
+                        "managed_multikueue_chambers",
+                        side_effect=RuntimeError("abort-early"),
+                    ),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "abort-early"):
+                        multikueue_replay._execute_run(args_t, plan_t, raw_argv=argv_t)
+            except BaseException as exc:
+                exec_errors.append(exc)
+
+        t2 = threading.Thread(target=_exec_in_thread)
+        t2.start()
+        t2.join(timeout=10.0)
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(exec_errors, [])
+
+    def test_plan_run_preserves_zero_initial_window_and_rejects_zero_positive_durations(self) -> None:
+        root = self._mk_dir()
+        parser = testrunner.build_arg_parser()
+
+        # 1. --initial-window 0s must be preserved as 0.0 (not coerced to default 1.0).
+        seen_init_windows: list[float] = []
+        orig_load = multikueue_replay.load_multikueue_scenario_bundle
+
+        def _cap_load(*args: Any, **kwargs: Any) -> Any:
+            seen_init_windows.append(kwargs["initial_window_sec"])
+            return orig_load(*args, **kwargs)
+
+        argv_zero = ["--initial-window", "0s", str(root)]
+        args_zero = parser.parse_args(argv_zero)
+        args_zero.scenario_dir = Path(args_zero.scenario_pos)
+        with mock.patch.object(multikueue_replay, "load_multikueue_scenario_bundle", side_effect=_cap_load):
+            multikueue_replay._plan_run(args_zero, parser, raw_argv=argv_zero)
+        self.assertEqual(seen_init_windows, [0.0])
+
+        # 2. Positive-only duration flags must reject 0s instead of coercing to defaults.
+        for flag in (
+            "--min-pod-duration",
+            "--infinite-pod-duration",
+            "--default-exec-seconds",
+            "--status-interval",
+        ):
+            argv_bad = [flag, "0s", "--dry-run", str(root)]
+            args_bad = parser.parse_args(argv_bad)
+            args_bad.scenario_dir = Path(args_bad.scenario_pos)
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                multikueue_replay._plan_run(args_bad, parser, raw_argv=argv_bad)
+
+        # 3. Direct session construction rejects status_interval_sec <= 0.
+        mk_b = orig_load(root, namespace_prefix="utdur", base_port=16606)
+        mgr_c = ChamberManager(chamber_namespace="utdur-mgr", apiserver_port=16606)
+        w1_c = ChamberManager(chamber_namespace="utdur-worker-01", apiserver_port=16607)
+        self.addCleanup(mgr_c.close)
+        self.addCleanup(w1_c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c})
+        with self.assertRaises(ValueError):
+            _MultiKueueReplaySession(
+                fed,
+                mk_b,
+                max_run_seconds=1.0,
+                status_interval_sec=0.0,
+                wait_for_completion=False,
+                finite_initial_workload_keys={},
+                cached_snapshots={},
+                offline_workers=set(),
+            )
+
+    def test_defensive_t0_parent_metadata_and_infra_none_manifest_guards(self) -> None:
+        # 1. _build_worker_t0_parent fills missing/empty metadata.name and metadata.namespace from item.
+        mgr_parent = {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {"name": "t0-job", "namespace": "team"},
+            "spec": {"template": {"metadata": {"annotations": {}}, "spec": {"containers": [{"name": "c", "image": "pause"}]}}},
+        }
+        empty_meta_worker_raw = {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {"name": ""},
+            "spec": {"template": {"metadata": {"annotations": {}}, "spec": {"containers": [{"name": "c", "image": "pause"}]}}},
+        }
+        m_iwl = SimpleNamespace(namespace="team", pods=[], local_queue_name="lq")
+        w_iwl = SimpleNamespace(pods=[], raw_parent_manifest=empty_meta_worker_raw, local_queue_name="lq")
+        link = InitialMultiKueueWorkloadLink(
+            manager_iwl=m_iwl,  # type: ignore[arg-type]
+            worker_cluster_name="worker-01",
+            worker_iwl=w_iwl,  # type: ignore[arg-type]
+            origin="mk-origin",
+        )
+        item = _T0Link(
+            link=link,
+            kind="Job",
+            name="t0-job",
+            mgr_parent=mgr_parent,
+            age_offset_sec=0.0,
+            mgr_workload={"metadata": {"name": "job-t0-job-abc12"}},
+        )
+        doc = _build_worker_t0_parent(item)
+        self.assertEqual(doc["metadata"]["name"], "t0-job")
+        self.assertEqual(doc["metadata"]["namespace"], "team")
+
+        # 2. _execute_infra_event on MultiKueueCluster with manifest=None does not crash with AttributeError.
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utnone", base_port=16608)
+        mgr_c = ChamberManager(chamber_namespace="utnone-mgr", apiserver_port=16608)
+        w1_c = ChamberManager(chamber_namespace="utnone-worker-01", apiserver_port=16609)
+        w2_c = ChamberManager(chamber_namespace="utnone-worker-02", apiserver_port=16610)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=1.0,
+            status_interval_sec=30.0,
+            wait_for_completion=False,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=set(),
+        )
+        self.addCleanup(session.close)
+        ie_none = ScheduledInfraEvent(
+            target_wall_offset_sec=0.5,
+            seq=1,
+            raw_offset_sec=0.5,
+            raw_offset_from_t0_sec=0.5,
+            event_timestamp="2026-01-01T00:00:00Z",
+            event_type="New",
+            object_kind="MultiKueueCluster",
+            name="worker-01",
+            manifest=None,  # type: ignore[arg-type]
+        )
+        with mock.patch.object(multikueue_replay, "execute_scheduled_infra_event", return_value=(False, "")):
+            res = session._execute_infra_event(MANAGEMENT_CLUSTER_KEY, ie_none, 0.5)
+        self.assertIsNone(res)
+
+    def test_observe_progress_preserves_mid_drain_deferred_deletes_and_skips_offline_skipped(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        import time
+        from runner.loader import ScheduledWorkflowDeletion, ScheduledWorkflowItem
+
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utdef", base_port=16612)
+        mgr_c = ChamberManager(chamber_namespace="utdef-mgr", apiserver_port=16612)
+        w1_c = ChamberManager(chamber_namespace="utdef-worker-01", apiserver_port=16613)
+        w2_c = ChamberManager(chamber_namespace="utdef-worker-02", apiserver_port=16614)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=10.0,
+            status_interval_sec=30.0,
+            wait_for_completion=False,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=set(),
+        )
+        self.addCleanup(session.close)
+        session.t0_mono = time.monotonic()
+
+        # 1. Worker goes offline while draining d1 out of [d1, d2] -> BOTH d1 and d2 remain in order.
+        def _del(name: str) -> ScheduledWorkflowDeletion:
+            return ScheduledWorkflowDeletion(
+                target_wall_offset_sec=1.0,
+                seq=1,
+                raw_offset_sec=1.0,
+                raw_offset_from_t0_sec=1.0,
+                event_timestamp="2026-01-01T00:00:01Z",
+                object_kind="Job",
+                manifest_kind="Job",
+                manifest_api_version="batch/v1",
+                name=name,
+                applied_name=name,
+                namespace="team",
+                delete_reason="cancelled",
+            )
+
+        d1 = _del("job-1")
+        d2 = _del("job-2")
+        session.progress["worker-01"].submitted.append(("team", "Job", "job-1", 0))
+        session.deferred_offline_deletes["worker-01"] = [d1, d2]
+        orig_exec_del = session._execute_delete
+
+        def _flap_on_d1(key: str, del_ev: ScheduledWorkflowDeletion, wall_elapsed: float) -> None:
+            if key == "worker-01" and del_ev is d1:
+                with session._state_lock:
+                    session.offline_workers.add("worker-01")
+            orig_exec_del(key, del_ev, wall_elapsed)
+
+        with (
+            mock.patch.object(
+                multikueue_replay,
+                "_poll_workloads_detailed",
+                return_value=(set(), {}, set(), set()),
+            ),
+            mock.patch.object(session, "_execute_delete", side_effect=_flap_on_d1),
+            redirect_stdout(io.StringIO()),
+        ):
+            session._observe_progress()
+
+        self.assertEqual(session.deferred_offline_deletes["worker-01"], [d1, d2])
+
+        # 2. Item skipped during _create_batch while worker is offline -> its deletion never defers,
+        # never deletes on recovery, and never pollutes progress.cancelled.
+        session.deferred_offline_deletes["worker-01"].clear()
+        with session._state_lock:
+            session.offline_workers.add("worker-01")
+        skipped_item = ScheduledWorkflowItem(
+            target_wall_offset_sec=1.0,
+            seq=2,
+            raw_offset_sec=1.0,
+            raw_offset_from_t0_sec=1.0,
+            event_timestamp="2026-01-01T00:00:01Z",
+            object_kind="Job",
+            name="job-skipped",
+            namespace="team",
+            local_queue_name="lq",
+            workload_state="NotAdmitted",
+            trigger_reason="initial_not_admitted",
+            execution_duration_sec=1.0,
+            compressed_duration_sec=1.0,
+            indexed_from_execution_time=False,
+            pod_count=1,
+            manifest={"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "job-skipped", "namespace": "team"}},
+            creation_epoch=1.0,
+            incarnation_index=0,
+        )
+        session._create_batch("worker-01", [skipped_item], 1.0)
+        d_skipped = _del("job-skipped")
+        with mock.patch.object(multikueue_replay, "delete_workflow_and_children") as m_del_wf:
+            session._execute_delete("worker-01", d_skipped, 1.5)
+            self.assertEqual(session.deferred_offline_deletes["worker-01"], [])
+            self.assertEqual(session.progress["worker-01"].cancelled, set())
+            with session._state_lock:
+                session.offline_workers.discard("worker-01")
+            session._execute_delete("worker-01", _del("job-skipped"), 2.0)
+            m_del_wf.assert_called_once()  # First delete consumed the skipped entry; a fresh unskipped call would delete.
+        self.assertNotIn(("team", "Job", "job-skipped", 0), session.skipped_offline_keys["worker-01"])
+
+    def test_collect_and_report_multikueue_metrics_pads_truncated_scrape_epoch(self) -> None:
+        from chamber.multikueue import collect_and_report_multikueue_metrics
+
+        mgr_c = ChamberManager(chamber_namespace="utqend-mgr", apiserver_port=16620, prometheus_port=19020)
+        w1_c = ChamberManager(chamber_namespace="utqend-worker-01", apiserver_port=16621, prometheus_port=19021)
+        for c in (mgr_c, w1_c):
+            self.addCleanup(c.close)
+        mgr_c.wait_for_prometheus_scrape = mock.MagicMock(return_value=1700000101)  # type: ignore[method-assign]
+        w1_c.wait_for_prometheus_scrape = mock.MagicMock(return_value=1700000103)  # type: ignore[method-assign]
+        fed = SimpleNamespace(
+            manager=mgr_c,
+            ordered_workers=[(SimpleNamespace(cluster_name="worker-01"), w1_c)],
+            topology=SimpleNamespace(manager_namespace="utqend-mgr"),
+        )
+        captured: dict[str, Any] = {}
+
+        def _fake_collect(**kw: Any) -> str:
+            captured.update(kw)
+            return "bundle"
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            collect_and_report_multikueue_metrics(
+                federation=fed,
+                start_epoch=1700000000.0,
+                end_epoch=1700000100.2,
+                workload_namespace="team",
+                queueing_strategy="StrictFIFO",
+                jobset_count=1,
+                total_pods=1,
+                offline_workers=set(),
+                collect_fn=_fake_collect,
+                compute_fn=lambda _b, **_kw: {},
+                print_fn=lambda _r: None,
+            )
+        self.assertEqual(captured["query_end_epoch"], 1700000104.0)
+
+    def test_run_drains_deferred_deletes_before_create_and_before_completion_exit(self) -> None:
+        import dataclasses
+        import heapq
+        import time
+        from runner.loader import ScheduledWorkflowDeletion, ScheduledWorkflowItem
+
+        def _mk_session(port_base: int) -> _MultiKueueReplaySession:
+            root = self._mk_dir()
+            mk_b = load_multikueue_scenario_bundle(root, namespace_prefix=f"utrun{port_base}", base_port=port_base)
+            mgr_c = ChamberManager(chamber_namespace=f"utrun{port_base}-mgr", apiserver_port=port_base)
+            w1_c = ChamberManager(chamber_namespace=f"utrun{port_base}-w1", apiserver_port=port_base + 1)
+            w2_c = ChamberManager(chamber_namespace=f"utrun{port_base}-w2", apiserver_port=port_base + 2)
+            for c in (mgr_c, w1_c, w2_c):
+                self.addCleanup(c.close)
+            fed = MultiKueueFederation(
+                topology=mk_b.topology,
+                manager=mgr_c,
+                workers={"worker-01": w1_c, "worker-02": w2_c},
+            )
+            sess = _MultiKueueReplaySession(
+                fed,
+                mk_b,
+                max_run_seconds=5.0,
+                status_interval_sec=30.0,
+                wait_for_completion=False,
+                finite_initial_workload_keys={},
+                cached_snapshots={},
+                offline_workers=set(),
+            )
+            sess.poll_interval_sec = 30.0
+            for h in sess.create_heaps.values():
+                h.clear()
+            sess.delete_heap.clear()
+            sess.infra_heap.clear()
+            self.addCleanup(sess.close)
+            return sess
+
+        # 1. Post-recovery run() executes deferred before_recreate delete(inc=0) BEFORE due create(inc=1).
+        sess1 = _mk_session(16630)
+        d0 = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=0.0,
+            seq=1,
+            raw_offset_sec=0.0,
+            raw_offset_from_t0_sec=0.0,
+            event_timestamp="2026-01-01T00:00:00Z",
+            object_kind="Job",
+            manifest_kind="Job",
+            manifest_api_version="batch/v1",
+            name="wf-recreate",
+            applied_name="wf-recreate",
+            namespace="team",
+            delete_reason="before_recreate",
+            incarnation_index=0,
+        )
+        c1 = ScheduledWorkflowItem(
+            target_wall_offset_sec=0.0,
+            seq=2,
+            raw_offset_sec=0.0,
+            raw_offset_from_t0_sec=0.0,
+            event_timestamp="2026-01-01T00:00:00Z",
+            object_kind="Job",
+            name="wf-recreate",
+            namespace="team",
+            local_queue_name="lq",
+            workload_state="NotAdmitted",
+            trigger_reason="initial_not_admitted",
+            execution_duration_sec=1.0,
+            compressed_duration_sec=1.0,
+            indexed_from_execution_time=False,
+            pod_count=1,
+            manifest={"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "wf-recreate", "namespace": "team"}},
+            creation_epoch=1.0,
+            incarnation_index=1,
+        )
+        sess1.deferred_offline_deletes["worker-01"] = [d0]
+        sess1.create_heaps["worker-01"] = [(0.0, c1.seq, c1)]
+        heapq.heapify(sess1.create_heaps["worker-01"])
+        events_order: list[tuple[str, Any]] = []
+
+        def _rec_del(del_ev: ScheduledWorkflowDeletion, wait_gone: bool) -> None:
+            events_order.append(("delete", del_ev.incarnation_index, wait_gone))
+
+        def _rec_apply(docs: list[dict[str, Any]], max_workers: int = 24) -> None:  # noqa: ARG001
+            events_order.extend(("create", d["metadata"]["name"]) for d in docs)
+
+        with (
+            mock.patch.object(multikueue_replay, "delete_workflow_and_children", side_effect=lambda _mgr, de, wait_gone=False: _rec_del(de, wait_gone)),
+            mock.patch.object(sess1.chambers["worker-01"], "apply_manifests_parallel", side_effect=_rec_apply),
+            mock.patch.object(sess1, "_observe_progress"),
+            mock.patch.object(sess1, "_print_status"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res1 = sess1.run()
+        self.assertEqual(res1.stop_reason, "completed")
+        self.assertEqual(events_order, [("delete", 0, True), ("create", "wf-recreate")])
+
+        # 2. Recovery finishing right as _observe_progress runs must NOT let run() exit with unexecuted deferred deletes.
+        sess2 = _mk_session(16640)
+        sess2.poll_interval_sec = 0.05
+        d_tail = dataclasses.replace(d0, name="wf-tail", applied_name="wf-tail", delete_reason="cancelled")
+        with sess2._state_lock:
+            sess2.offline_workers.add("worker-01")
+        sess2.deferred_offline_deletes["worker-01"] = [d_tail]
+        deleted_tail: list[str] = []
+
+        def _observe_then_recover() -> None:
+            # Worker recovers just as _observe_progress finishes (after its offline snapshot).
+            with sess2._state_lock:
+                sess2.offline_workers.discard("worker-01")
+
+        def _rec_tail(_mgr: Any, de: ScheduledWorkflowDeletion, **_kw: Any) -> None:
+            deleted_tail.append(de.applied_name)
+
+        t_start = time.monotonic()
+        with (
+            mock.patch.object(sess2, "_observe_progress", side_effect=_observe_then_recover),
+            mock.patch.object(sess2, "_print_status"),
+            mock.patch.object(multikueue_replay, "delete_workflow_and_children", side_effect=_rec_tail),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res2 = sess2.run()
+        self.assertEqual(res2.stop_reason, "completed")
+        self.assertEqual(deleted_tail, ["wf-tail"])
+        self.assertEqual(sess2.deferred_offline_deletes["worker-01"], [])
+        self.assertLess(time.monotonic() - t_start, 2.0)
 
 
 if __name__ == "__main__":

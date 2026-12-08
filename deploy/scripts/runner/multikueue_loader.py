@@ -37,10 +37,13 @@ from chamber.constants import (
     validate_dns_label,
     validate_dns_subdomain,
 )
-from chamber.multikueue import RESERVED_WORKER_CLUSTER_NAMES, MultiKueueTopology, MultiKueueWorkerSpec
+from chamber.multikueue import (
+    RESERVED_WORKER_CLUSTER_NAMES,
+    MultiKueueTopology,
+    MultiKueueWorkerSpec,
+    allocate_federation_ports,
+)
 from chamber.parsers import (
-    compute_prometheus_port,
-    compute_registry_port,
     parse_k8s_quantity,
     sanitize_k8s_name,
 )
@@ -148,12 +151,6 @@ def _worker_chamber_namespace(prefix: str, cluster_name: str) -> str:
     max_cluster_part = max(1, 63 - len(eff_prefix) - 1 - 1 - len(digest))
     short_c = sanitize_k8s_name(cluster_name, max_len=max_cluster_part)
     return validate_dns_label(f"{eff_prefix}-{short_c}-{digest}", f"worker '{cluster_name}' chamber namespace")
-
-
-def _validate_tcp_port(port: int, desc: str) -> int:
-    if not (1 <= port <= 65535):
-        raise ValueError(f"{desc} must be within 1..65535 (got {port}).")
-    return port
 
 
 @dataclass(frozen=True)
@@ -349,27 +346,23 @@ def plan_multikueue_chambers(
     mgr_dir, worker_entries = _discover_cluster_dirs(Path(scenario_dir), mgr_infra_events=mgr_infra_events)
     prefix = validate_dns_label(namespace_prefix, "namespace prefix")
     mgr_ns = _manager_chamber_namespace(prefix)
-    mgr_api_port = _validate_tcp_port(int(base_port), "--base-port")
-    mgr_prom_port = _validate_tcp_port(
-        compute_prometheus_port(mgr_api_port, base_prometheus_port), "manager prometheus port"
-    )
-    mgr_reg_port = compute_registry_port(mgr_api_port, base_registry_port)
-
-    seen_ports: dict[int, str] = {}
-
-    def _claim_port(port: int, owner: str) -> None:
-        if port in seen_ports:
-            raise ValueError(
-                f"Port collision across MultiKueue federation: port {port} is assigned to both "
-                f"'{seen_ports[port]}' and '{owner}'. Adjust --base-port / --base-prometheus-port / --base-registry-port."
-            )
-        seen_ports[port] = owner
-
-    _claim_port(mgr_api_port, f"{mgr_ns} apiserver")
-    _claim_port(mgr_prom_port, f"{mgr_ns} prometheus")
-    _claim_port(mgr_reg_port, f"{mgr_ns} registry")
 
     seen_ns: set[str] = {mgr_ns}
+    worker_nss: list[str] = []
+    for c_name, _w_dir, _secret_name in worker_entries:
+        w_ns = _worker_chamber_namespace(prefix, c_name)
+        if w_ns in seen_ns:
+            raise ValueError(f"Duplicate chamber namespace across federation: '{w_ns}'")
+        seen_ns.add(w_ns)
+        worker_nss.append(w_ns)
+
+    (mgr_api_port, mgr_prom_port, mgr_reg_port), worker_ports = allocate_federation_ports(
+        manager_namespace=mgr_ns,
+        worker_namespaces=worker_nss,
+        base_port=int(base_port),
+        base_prometheus_port=base_prometheus_port,
+        base_registry_port=base_registry_port,
+    )
     addresses = [
         ChamberAddress(
             cluster_key=MANAGEMENT_CLUSTER_KEY,
@@ -380,19 +373,9 @@ def plan_multikueue_chambers(
             registry_port=mgr_reg_port,
         )
     ]
-    for idx, (c_name, w_dir, secret_name) in enumerate(worker_entries, start=1):
-        w_ns = _worker_chamber_namespace(prefix, c_name)
-        if w_ns in seen_ns:
-            raise ValueError(f"Duplicate chamber namespace across federation: '{w_ns}'")
-        seen_ns.add(w_ns)
-        w_api_port = _validate_tcp_port(mgr_api_port + idx, f"worker '{c_name}' API server port")
-        w_prom_port = _validate_tcp_port(
-            compute_prometheus_port(w_api_port, mgr_prom_port + idx), f"worker '{c_name}' prometheus port"
-        )
-        w_reg_port = compute_registry_port(w_api_port, mgr_reg_port + idx)
-        _claim_port(w_api_port, f"{w_ns} apiserver")
-        _claim_port(w_prom_port, f"{w_ns} prometheus")
-        _claim_port(w_reg_port, f"{w_ns} registry")
+    for (c_name, w_dir, secret_name), w_ns, (w_api_port, w_prom_port, w_reg_port) in zip(
+        worker_entries, worker_nss, worker_ports
+    ):
         addresses.append(
             ChamberAddress(
                 cluster_key=c_name,

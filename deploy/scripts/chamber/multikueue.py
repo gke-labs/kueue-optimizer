@@ -16,10 +16,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dc_fields
 import inspect
 import json
 from pathlib import Path
@@ -47,6 +47,7 @@ from chamber.constants import (
     NODEPORT_MIN,
     REQUIRED_KWOK_CRDS,
     RESERVED_WORKER_CLUSTER_NAMES,
+    SYSTEM_NAMESPACES,
     validate_dns_label,
 )
 from chamber.lifecycle import (
@@ -69,6 +70,7 @@ from chamber.manifests import (
 from chamber.parsers import (
     compute_prometheus_port,
     compute_registry_port,
+    ensure_docker_available,
     normalize_queueing_strategy,
     resolve_kubeconfig_path,
 )
@@ -98,11 +100,58 @@ PLACEHOLDER_WORKER_KUBECONFIG_TEMPLATE = (
 _MAX_FEDERATION_POOL_WORKERS = 8
 
 
-def _validate_tcp_port(port: int, desc: str) -> int:
+def validate_tcp_port(port: int, desc: str) -> int:
+    """Validate that `port` is a valid TCP port (1..65535) and return it as an int."""
     p = int(port)
     if not (1 <= p <= 65535):
         raise ValueError(f"{desc} port {p} is outside valid TCP range (1..65535).")
     return p
+
+
+def allocate_federation_ports(
+    *,
+    manager_namespace: str,
+    worker_namespaces: list[str] | tuple[str, ...],
+    base_port: int = DEFAULT_APISERVER_PORT,
+    base_prometheus_port: int | None = None,
+    base_registry_port: int | None = None,
+) -> tuple[tuple[int, int, int], list[tuple[int, int, int]]]:
+    """Derive and collision-check `(apiserver_port, prometheus_port, registry_port)` for manager and workers."""
+    mgr_api_port = validate_tcp_port(base_port, "Manager apiserver")
+    mgr_prom_port = validate_tcp_port(
+        compute_prometheus_port(mgr_api_port, base_prometheus_port),
+        "Manager Prometheus",
+    )
+    mgr_reg_port = compute_registry_port(mgr_api_port, base_registry_port)
+
+    seen_ports: dict[int, str] = {}
+
+    def _claim_port(port: int, owner: str) -> None:
+        if port in seen_ports:
+            raise ValueError(
+                f"Port collision across MultiKueue federation: port {port} is assigned to both "
+                f"'{seen_ports[port]}' and '{owner}'. Adjust --base-port / --base-prometheus-port / --base-registry-port."
+            )
+        seen_ports[port] = owner
+
+    _claim_port(mgr_api_port, f"{manager_namespace} apiserver")
+    _claim_port(mgr_prom_port, f"{manager_namespace} prometheus")
+    _claim_port(mgr_reg_port, f"{manager_namespace} registry")
+
+    worker_ports: list[tuple[int, int, int]] = []
+    for idx, w_ns in enumerate(worker_namespaces, start=1):
+        w_api_port = validate_tcp_port(mgr_api_port + idx, f"Worker {idx} apiserver")
+        w_prom_port = validate_tcp_port(
+            compute_prometheus_port(w_api_port, mgr_prom_port + idx),
+            f"Worker {idx} Prometheus",
+        )
+        w_reg_port = compute_registry_port(w_api_port, mgr_reg_port + idx)
+        _claim_port(w_api_port, f"{w_ns} apiserver")
+        _claim_port(w_prom_port, f"{w_ns} prometheus")
+        _claim_port(w_reg_port, f"{w_ns} registry")
+        worker_ports.append((w_api_port, w_prom_port, w_reg_port))
+
+    return (mgr_api_port, mgr_prom_port, mgr_reg_port), worker_ports
 
 
 @dataclass(frozen=True)
@@ -180,6 +229,47 @@ class MultiKueueTopology:
         return min((w.total_pods for w in self.workers), default=0)
 
 
+def cleanup_chamber_targets(
+    targets: Iterable[Any],
+    *,
+    max_workers: int | None = None,
+) -> list[str]:
+    """Tear down `targets` concurrently, closing every handle even on failure or interrupt."""
+    target_list = list(targets)
+    if not target_list:
+        return []
+    errors: list[str] = []
+    print_lock = threading.Lock()
+    default_limit = min(len(target_list), _MAX_FEDERATION_POOL_WORKERS)
+    pool_size = max(1, min(len(target_list), max_workers or default_limit))
+
+    def _cleanup_one(mgr: Any) -> None:
+        if isinstance(mgr, ChamberManager):
+            mgr.cleanup_chamber(print_lock=print_lock)
+        else:
+            with print_lock:
+                mgr.cleanup_chamber()
+
+    try:
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
+            futs = {pool.submit(_cleanup_one, mgr): mgr for mgr in target_list}
+            for fut in as_completed(futs):
+                mgr = futs[fut]
+                try:
+                    fut.result()
+                except Exception as exc:
+                    errors.append(f"{mgr.chamber_namespace}: {exc}")
+    finally:
+        for mgr in target_list:
+            close_fn = getattr(mgr, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    return errors
+
+
 @dataclass
 class MultiKueueFederation:
     """Runtime handles for 1 MultiKueue management chamber and N worker chambers."""
@@ -215,33 +305,10 @@ class MultiKueueFederation:
             for mgr in self.all_managers
             if not only_created or mgr.created_namespace_in_this_run
         ]
-        if not targets:
+        try:
+            return cleanup_chamber_targets(targets, max_workers=max_workers)
+        finally:
             self.close()
-            return []
-
-        errors: list[str] = []
-        print_lock = threading.Lock()
-        default_limit = min(len(targets), _MAX_FEDERATION_POOL_WORKERS)
-        pool_size = max(1, min(len(targets), max_workers or default_limit))
-
-        def _cleanup_one(mgr: ChamberManager) -> None:
-            if isinstance(mgr, ChamberManager):
-                mgr.cleanup_chamber(print_lock=print_lock)
-            else:
-                with print_lock:
-                    mgr.cleanup_chamber()
-
-        with ThreadPoolExecutor(max_workers=pool_size) as pool:
-            futs = {pool.submit(_cleanup_one, mgr): mgr for mgr in targets}
-            for fut in as_completed(futs):
-                mgr = futs[fut]
-                try:
-                    fut.result()
-                except Exception as exc:
-                    errors.append(f"{mgr.chamber_namespace}: {exc}")
-
-        self.close()
-        return errors
 
 
 def build_multikueue_topology(
@@ -296,26 +363,8 @@ def build_multikueue_topology(
             f"Expected {worker_count} worker cluster name(s), got {len(worker_cluster_names)}: {list(worker_cluster_names)}"
         )
 
-    mgr_api_port = _validate_tcp_port(base_port, "Manager apiserver")
-    mgr_prom_port = _validate_tcp_port(compute_prometheus_port(mgr_api_port, base_prometheus_port), "Manager Prometheus")
-    mgr_reg_port = compute_registry_port(mgr_api_port, base_registry_port)
-
-    seen_ports: dict[int, str] = {}
-
-    def _claim_port(port: int, owner: str) -> None:
-        if port in seen_ports:
-            raise ValueError(
-                f"Port collision across MultiKueue federation: port {port} is assigned to both "
-                f"'{seen_ports[port]}' and '{owner}'. Adjust --base-port / --base-prometheus-port / --base-registry-port."
-            )
-        seen_ports[port] = owner
-
-    _claim_port(mgr_api_port, f"{mgr_ns} apiserver")
-    _claim_port(mgr_prom_port, f"{mgr_ns} prometheus")
-    _claim_port(mgr_reg_port, f"{mgr_ns} registry")
-
     pad_width = 3 if worker_count >= 100 else 2
-    workers: list[MultiKueueWorkerSpec] = []
+    worker_meta: list[tuple[str, str, str]] = []
     seen_ns: set[str] = {mgr_ns}
     seen_clusters: set[str] = set()
     for idx in range(1, worker_count + 1):
@@ -336,32 +385,31 @@ def build_multikueue_topology(
         if w_ns in seen_ns:
             raise ValueError(f"Duplicate chamber namespace across federation: '{w_ns}'")
         seen_ns.add(w_ns)
-
-        w_api_port = _validate_tcp_port(mgr_api_port + idx, f"Worker {idx} apiserver")
-        w_prom_port = _validate_tcp_port(
-            compute_prometheus_port(w_api_port, mgr_prom_port + idx),
-            f"Worker {idx} Prometheus",
-        )
-        w_reg_port = compute_registry_port(w_api_port, mgr_reg_port + idx)
-        _claim_port(w_api_port, f"{w_ns} apiserver")
-        _claim_port(w_prom_port, f"{w_ns} prometheus")
-        _claim_port(w_reg_port, f"{w_ns} registry")
-
         sec_name = validate_dns_label(f"multikueue-{c_name}-kubeconfig", f"worker-{idx} secret name")
-        workers.append(
-            MultiKueueWorkerSpec(
-                cluster_name=c_name,
-                chamber_namespace=w_ns,
-                apiserver_port=w_api_port,
-                prometheus_port=w_prom_port,
-                registry_port=w_reg_port,
-                secret_name=sec_name,
-                node_count=int(nodes_per_worker),
-                node_cpu=int(node_cpu),
-                node_memory_gb=int(node_memory_gb),
-                node_pods=int(node_pods),
-            )
+        worker_meta.append((c_name, w_ns, sec_name))
+
+    (mgr_api_port, mgr_prom_port, mgr_reg_port), worker_ports = allocate_federation_ports(
+        manager_namespace=mgr_ns,
+        worker_namespaces=[w_ns for _c, w_ns, _sec in worker_meta],
+        base_port=base_port,
+        base_prometheus_port=base_prometheus_port,
+        base_registry_port=base_registry_port,
+    )
+    workers = [
+        MultiKueueWorkerSpec(
+            cluster_name=c_name,
+            chamber_namespace=w_ns,
+            apiserver_port=w_api_port,
+            prometheus_port=w_prom_port,
+            registry_port=w_reg_port,
+            secret_name=sec_name,
+            node_count=int(nodes_per_worker),
+            node_cpu=int(node_cpu),
+            node_memory_gb=int(node_memory_gb),
+            node_pods=int(node_pods),
         )
+        for (c_name, w_ns, sec_name), (w_api_port, w_prom_port, w_reg_port) in zip(worker_meta, worker_ports)
+    ]
 
     return MultiKueueTopology(
         manager_namespace=mgr_ns,
@@ -713,6 +761,42 @@ def _assign_free_registry_ports(federation: MultiKueueFederation) -> None:
         mgr._registry_port_resolved = True
 
 
+def build_shared_kueue_local_image(
+    src_dir: Path | str,
+    local_tag: str,
+    *,
+    context_desc: str = "",
+) -> str:
+    """Build a shared local Kueue image once after verifying Docker CLI/daemon availability."""
+    resolved_src = Path(src_dir).resolve()
+    if not resolved_src.is_dir():
+        raise RuntimeError(f"Kueue build directory does not exist: {resolved_src}")
+    ensure_docker_available(f"build Kueue image from {resolved_src}")
+    cmd = ["docker", "build", "-t", local_tag]
+    if (resolved_src / "Dockerfile").is_file():
+        cmd.extend(["-f", str(resolved_src / "Dockerfile")])
+    cmd.append(str(resolved_src))
+    desc = f" {context_desc}" if context_desc else ""
+    print(f"==> Building shared Kueue image '{local_tag}' from '{resolved_src}'{desc}...", flush=True)
+    subprocess.run(cmd, check=True, timeout=900.0)
+    return local_tag
+
+
+def remove_local_docker_tags(tags: Iterable[str]) -> None:
+    """Best-effort removal of temporary local Docker image tags (never masks primary errors)."""
+    for tag in tags:
+        try:
+            subprocess.run(
+                ["docker", "rmi", tag],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30.0,
+            )
+        except Exception:
+            pass
+
+
 def _ensure_shared_kueue_build_tag(federation: MultiKueueFederation) -> list[str]:
     """When multiple chambers use --kueue-build-dir without an existing image tag, build once up front."""
     build_mgrs = [
@@ -731,19 +815,9 @@ def _ensure_shared_kueue_build_tag(federation: MultiKueueFederation) -> list[str
     built_tags: list[str] = []
     shared_dirs = [(src_dir, mgrs) for src_dir, mgrs in by_dir.items() if len(mgrs) > 1]
     for dir_idx, (src_dir, mgrs) in enumerate(shared_dirs):
-        if not src_dir.is_dir():
-            raise RuntimeError(f"Kueue build directory does not exist: {src_dir}")
         suffix = f"-{dir_idx}" if len(shared_dirs) > 1 else ""
         local_tag = f"kueue-optimizer-multikueue-local:{federation.topology.manager_namespace}{suffix}"
-        cmd = ["docker", "build", "-t", local_tag]
-        if (src_dir / "Dockerfile").is_file():
-            cmd.extend(["-f", str(src_dir / "Dockerfile")])
-        cmd.append(str(src_dir))
-        print(
-            f"==> Pre-building shared Kueue image '{local_tag}' from '{src_dir}' for {len(mgrs)} chambers...",
-            flush=True,
-        )
-        subprocess.run(cmd, check=True, timeout=900.0)
+        build_shared_kueue_local_image(src_dir, local_tag, context_desc=f"for {len(mgrs)} chambers")
         built_tags.append(local_tag)
         for m in mgrs:
             m.kueue_image = local_tag
@@ -856,36 +930,28 @@ def managed_multikueue_chambers(
         yield federation
         run_succeeded = True
     finally:
-        for tag in built_local_tags:
-            try:
-                subprocess.run(
-                    ["docker", "rmi", tag],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=30.0,
-                )
-            except Exception:
-                pass
-        if should_cleanup and run_succeeded:
-            print("", flush=True)
-            errs = federation.cleanup_chambers(only_created=False, max_workers=max_workers)
-            if errs:
-                raise RuntimeError(
-                    "MultiKueue chamber cleanup failed:\n  - " + "\n  - ".join(errs)
-                )
-        elif should_cleanup:
-            print("", flush=True)
-            errs = federation.cleanup_chambers(only_created=True, max_workers=max_workers)
-            if errs:
-                print(
-                    "WARNING: Partial MultiKueue chamber cleanup after error failed:\n  - "
-                    + "\n  - ".join(errs),
-                    file=sys.stderr,
-                    flush=True,
-                )
-        else:
-            federation.close()
+        try:
+            if should_cleanup and run_succeeded:
+                print("", flush=True)
+                errs = federation.cleanup_chambers(only_created=False, max_workers=max_workers)
+                if errs:
+                    raise RuntimeError(
+                        "MultiKueue chamber cleanup failed:\n  - " + "\n  - ".join(errs)
+                    )
+            elif should_cleanup:
+                print("", flush=True)
+                errs = federation.cleanup_chambers(only_created=True, max_workers=max_workers)
+                if errs:
+                    print(
+                        "WARNING: Partial MultiKueue chamber cleanup after error failed:\n  - "
+                        + "\n  - ".join(errs),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            else:
+                federation.close()
+        finally:
+            remove_local_docker_tags(built_local_tags)
 
 
 def extract_worker_external_kubeconfig(
@@ -1001,30 +1067,150 @@ def wait_for_multikueue_ready(
     )
 
 
-def _wait_collection_empty(
+def _meta_name(doc: dict[str, Any]) -> str:
+    return str((doc.get("metadata") or {}).get("name") or "")
+
+
+def _run_parallel(fn: Callable[[Any], Any], items: Iterable[Any]) -> list[Any]:
+    """Run `fn` concurrently over `items`; preserves input order and propagates the first exception."""
+    todo = list(items)
+    if not todo:
+        return []
+    if len(todo) == 1:
+        return [fn(todo[0])]
+    with ThreadPoolExecutor(max_workers=min(24, len(todo))) as pool:
+        return list(pool.map(fn, todo))
+
+
+def _delete_collection_by_path(
+    mgr: ChamberManager,
+    list_path: str,
+    delete_path_fn: Callable[[dict[str, Any]], str | None],
+) -> int:
+    """List items at `list_path` and delete each matching object over HTTPS; returns deleted count."""
+    items = mgr.list_items(list_path)
+    if not items:
+        return 0
+    paths = [p for obj in items if (p := delete_path_fn(obj))]
+    if not paths:
+        return 0
+    _run_parallel(lambda p: mgr.api_delete(p, ignore_not_found=True), paths)
+    return len(paths)
+
+
+def wait_collection_empty(
     mgr: ChamberManager,
     list_path: str,
     *,
-    timeout_sec: float = 20.0,
-) -> None:
-    """Poll until a Kubernetes collection returns 0 items (allowing Kueue finalizer removal)."""
+    predicate: Callable[[dict[str, Any]], bool] | None = None,
+    timeout_sec: float = 15.0,
+    warn_label: str | None = None,
+) -> bool:
+    """Poll until `list_path` has no items matching `predicate` (or `timeout_sec` expires)."""
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
     while True:
         items = mgr.list_items(list_path)
-        if items is None or len(items) == 0:
-            return
+        if items is not None:
+            matched = [it for it in items if (predicate(it) if predicate is not None else True)]
+            if not matched:
+                return True
         if time.monotonic() >= deadline:
-            return
+            if warn_label:
+                print(
+                    f"    WARNING: Timed out after {timeout_sec:.0f}s waiting for {warn_label} to clear in chamber "
+                    f"'{mgr.chamber_namespace}'; remaining objects may block downstream deletion.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return False
         time.sleep(0.25)
 
 
 _CLEANUP_EXCLUDED_SYSTEM_NAMESPACES: frozenset[str] = CORE_SYSTEM_NAMESPACES
 
 
+def clear_manager_multikueue_crs(
+    mgr: ChamberManager,
+    *,
+    known_secret_names: Iterable[str] = (),
+    delete_all_queues: bool = True,
+    admission_check_name: str | None = None,
+    multikueue_config_name: str | None = None,
+    worker_cluster_names: Iterable[str] = (),
+    wait_timeout_sec: float = 15.0,
+    delete_cluster_queues_first: bool = False,
+) -> None:
+    """Delete MultiKueue CRs and worker kubeconfig Secrets on a management chamber via HTTPS."""
+    api = "/apis/kueue.x-k8s.io/v1beta2"
+    if delete_all_queues:
+        if delete_cluster_queues_first:
+            cq_path = f"{api}/clusterqueues"
+            if _delete_collection_by_path(
+                mgr,
+                cq_path,
+                lambda o: f"{cq_path}/{_meta_name(o)}" if _meta_name(o) else None,
+            ):
+                wait_collection_empty(
+                    mgr,
+                    cq_path,
+                    timeout_sec=min(wait_timeout_sec, 15.0),
+                    warn_label="ClusterQueues",
+                )
+        for col in ("admissionchecks", "multikueueconfigs", "multikueueclusters"):
+            list_path = f"{api}/{col}"
+            if _delete_collection_by_path(
+                mgr,
+                list_path,
+                lambda o, lp=list_path: f"{lp}/{_meta_name(o)}" if _meta_name(o) else None,
+            ):
+                wait_collection_empty(
+                    mgr,
+                    list_path,
+                    timeout_sec=min(wait_timeout_sec, 10.0),
+                    warn_label=col,
+                )
+
+        secret_names: set[str] = {str(s) for s in known_secret_names if s}
+        for secret in mgr.list_items("/api/v1/namespaces/kueue-system/secrets") or []:
+            meta = secret.get("metadata") or {}
+            name = str(meta.get("name") or "")
+            if not name:
+                continue
+            part_of = (meta.get("labels") or {}).get("app.kubernetes.io/part-of")
+            if (
+                name in secret_names
+                or part_of in (MULTIKUEUE_PART_OF_LABEL_VALUE, "kueue-optimizer-testrunner")
+                or name.startswith("multikueue-")
+                or name.endswith("-kubeconfig")
+                or (name.startswith("mk-") and name.endswith("-kc"))
+            ):
+                secret_names.add(name)
+        for sn in sorted(secret_names):
+            mgr.api_delete(f"/api/v1/namespaces/kueue-system/secrets/{sn}", ignore_not_found=True)
+        return
+
+    if admission_check_name:
+        mgr.api_delete(f"{api}/admissionchecks/{admission_check_name}", ignore_not_found=True)
+    if multikueue_config_name:
+        mgr.api_delete(f"{api}/multikueueconfigs/{multikueue_config_name}", ignore_not_found=True)
+    for cname in worker_cluster_names:
+        mgr.api_delete(f"{api}/multikueueclusters/{cname}", ignore_not_found=True)
+
+    scoped_secrets: set[str] = {str(s) for s in known_secret_names if s}
+    lbl_sel = quote(f"app.kubernetes.io/part-of={MULTIKUEUE_PART_OF_LABEL_VALUE}", safe="")
+    for sec in mgr.list_items(f"/api/v1/namespaces/kueue-system/secrets?labelSelector={lbl_sel}") or []:
+        sn = _meta_name(sec)
+        if sn:
+            scoped_secrets.add(sn)
+    for sn in sorted(scoped_secrets):
+        mgr.api_delete(f"/api/v1/namespaces/kueue-system/secrets/{sn}", ignore_not_found=True)
+
+
 def cleanup_chamber_kueue_resources_via_api(
     mgr: ChamberManager,
     *,
     workload_namespace: str,
+    extra_namespaces: Iterable[str] = (),
     is_manager: bool = False,
     delete_all_queues: bool = False,
     cluster_queue_name: str | None = None,
@@ -1035,52 +1221,113 @@ def cleanup_chamber_kueue_resources_via_api(
     worker_cluster_names: tuple[str, ...] | list[str] = (),
     worker_secret_names: tuple[str, ...] | list[str] = (),
     delete_namespace: bool = False,
+    background_propagation: bool = False,
+    include_default_namespace: bool = False,
     wait_timeout_sec: float = 30.0,
 ) -> None:
     """Dependency-ordered HTTPS API cleanup of workloads, queues, and MultiKueue CRs (avoids finalizer deadlocks)."""
     api = "/apis/kueue.x-k8s.io/v1beta2"
     wl_ns = workload_namespace
 
-    # When delete_all_queues=True, clear workloads/owners/LocalQueues in every non-system namespace
-    # currently holding Kueue Workloads or LocalQueues so stale workloads in other namespaces from an
-    # earlier reused chamber run cannot hold ClusterQueue finalizers.
-    target_namespaces: set[str] = {wl_ns}
+    # When delete_all_queues=True, discover every non-system namespace in the chamber as well as any
+    # namespaces holding Kueue Workloads/LocalQueues so stale objects from prior reused-chamber runs
+    # cannot hold ClusterQueue or Topology finalizers.
+    target_namespaces: set[str] = set()
+    if wl_ns and wl_ns not in _CLEANUP_EXCLUDED_SYSTEM_NAMESPACES:
+        target_namespaces.add(wl_ns)
+    for ns in extra_namespaces:
+        if ns and ns not in _CLEANUP_EXCLUDED_SYSTEM_NAMESPACES:
+            target_namespaces.add(ns)
     if delete_all_queues:
+        for ns_obj in mgr.list_items("/api/v1/namespaces") or []:
+            ns_name = _meta_name(ns_obj)
+            if ns_name and ns_name not in SYSTEM_NAMESPACES:
+                target_namespaces.add(ns_name)
         for col in ("workloads", "localqueues"):
             for item in mgr.list_items(f"{api}/{col}") or []:
                 ns_val = str(((item.get("metadata") or {}).get("namespace")) or "").strip()
                 if ns_val and ns_val not in _CLEANUP_EXCLUDED_SYSTEM_NAMESPACES:
                     target_namespaces.add(ns_val)
+        if include_default_namespace:
+            target_namespaces.add("default")
+    sorted_nss = sorted(target_namespaces)
 
-    # 1. Delete workload owners & pods in target namespace(s)
-    for target_ns in sorted(target_namespaces):
-        for col_path in (
-            f"/apis/jobset.x-k8s.io/v1alpha2/namespaces/{target_ns}/jobsets",
-            f"/apis/batch/v1/namespaces/{target_ns}/jobs",
-            f"/apis/apps/v1/namespaces/{target_ns}/deployments",
-            f"/apis/apps/v1/namespaces/{target_ns}/statefulsets",
-            f"/api/v1/namespaces/{target_ns}/pods",
+    # 1. Delete workload objects in parent-before-child waves so controllers cannot recreate Jobs/Pods,
+    # then wait briefly for Pods to clear so Kueue drops Workload finalizers promptly.
+    bg = "?propagationPolicy=Background" if background_propagation else ""
+    delete_waves: tuple[tuple[str, ...], ...] = (
+        (
+            "/apis/jobset.x-k8s.io/v1alpha2/namespaces/{ns}/jobsets" + bg,
+            "/apis/apps/v1/namespaces/{ns}/deployments" + bg,
+            "/apis/apps/v1/namespaces/{ns}/statefulsets" + bg,
+        ),
+        (
+            "/apis/batch/v1/namespaces/{ns}/jobs" + bg,
+            "/apis/apps/v1/namespaces/{ns}/replicasets" + bg,
+        ),
+        ("/api/v1/namespaces/{ns}/pods",),
+    )
+    for wave in delete_waves:
+        _run_parallel(
+            lambda p: mgr.api_delete(p, ignore_not_found=True),
+            [tmpl.format(ns=ns) for ns in sorted_nss for tmpl in wave],
+        )
+    if delete_all_queues:
+        wait_collection_empty(
+            mgr,
+            "/api/v1/pods",
+            predicate=lambda p: str((p.get("metadata") or {}).get("namespace") or "default") in target_namespaces,
+            timeout_sec=min(wait_timeout_sec, 10.0),
+            warn_label="workload Pods",
+        )
+    elif wl_ns:
+        wait_collection_empty(mgr, f"/api/v1/namespaces/{wl_ns}/pods", timeout_sec=min(wait_timeout_sec, 10.0))
+
+    # 2. Delete Workloads and wait briefly so Kueue removes resource-in-use finalizers on queues/checks.
+    _run_parallel(
+        lambda ns: mgr.api_delete(f"{api}/namespaces/{ns}/workloads", ignore_not_found=True),
+        sorted_nss,
+    )
+    if delete_all_queues:
+        wait_collection_empty(
+            mgr,
+            f"{api}/workloads",
+            predicate=lambda w: str((w.get("metadata") or {}).get("namespace") or "default") in target_namespaces,
+            timeout_sec=min(wait_timeout_sec, 15.0),
+            warn_label="Workloads",
+        )
+    elif wl_ns:
+        wait_collection_empty(
+            mgr,
+            f"{api}/namespaces/{wl_ns}/workloads",
+            timeout_sec=min(wait_timeout_sec, 15.0),
+        )
+
+    # 3. Delete LocalQueues -> ClusterQueues -> wait for ClusterQueues to drain before AdmissionChecks/RFs.
+    if delete_all_queues:
+        _run_parallel(
+            lambda ns: mgr.api_delete(f"{api}/namespaces/{ns}/localqueues", ignore_not_found=True),
+            sorted_nss,
+        )
+        if background_propagation:
+            wait_collection_empty(
+                mgr,
+                f"{api}/localqueues",
+                predicate=lambda lq: str((lq.get("metadata") or {}).get("namespace") or "default") in target_namespaces,
+                timeout_sec=min(wait_timeout_sec, 10.0),
+                warn_label="LocalQueues",
+            )
+        if _delete_collection_by_path(
+            mgr,
+            f"{api}/clusterqueues",
+            lambda o: f"{api}/clusterqueues/{_meta_name(o)}" if _meta_name(o) else None,
         ):
-            mgr.api_delete(col_path, ignore_not_found=True)
-
-    # 2. Delete Workloads and wait briefly so Kueue removes resource-in-use finalizers on queues/checks
-    for target_ns in sorted(target_namespaces):
-        mgr.api_delete(f"{api}/namespaces/{target_ns}/workloads", ignore_not_found=True)
-    if delete_all_queues:
-        _wait_collection_empty(mgr, f"{api}/workloads", timeout_sec=min(wait_timeout_sec, 15.0))
-    else:
-        _wait_collection_empty(mgr, f"{api}/namespaces/{wl_ns}/workloads", timeout_sec=min(wait_timeout_sec, 15.0))
-
-    # 3. Delete LocalQueues -> ClusterQueues -> wait for ClusterQueues to drain before AdmissionChecks/RFs
-    if delete_all_queues:
-        for target_ns in sorted(target_namespaces):
-            mgr.api_delete(f"{api}/namespaces/{target_ns}/localqueues", ignore_not_found=True)
-        cqs = mgr.list_items(f"{api}/clusterqueues") or []
-        for cq in cqs:
-            cq_n = str((cq.get("metadata") or {}).get("name") or "")
-            if cq_n:
-                mgr.api_delete(f"{api}/clusterqueues/{cq_n}", ignore_not_found=True)
-        _wait_collection_empty(mgr, f"{api}/clusterqueues", timeout_sec=min(wait_timeout_sec, 15.0))
+            wait_collection_empty(
+                mgr,
+                f"{api}/clusterqueues",
+                timeout_sec=min(wait_timeout_sec, 15.0),
+                warn_label="ClusterQueues",
+            )
     else:
         if local_queue_name:
             mgr.api_delete(f"{api}/namespaces/{wl_ns}/localqueues/{local_queue_name}", ignore_not_found=True)
@@ -1093,43 +1340,58 @@ def cleanup_chamber_kueue_resources_via_api(
                     break
                 time.sleep(0.25)
 
-    # 4. On manager: delete MultiKueue AdmissionCheck -> MultiKueueConfig -> MultiKueueCluster -> kubeconfig Secrets
+    # 4. On manager: delete MultiKueue AdmissionCheck -> MultiKueueConfig -> MultiKueueCluster -> kubeconfig Secrets.
     if is_manager:
-        if delete_all_queues:
-            for col in ("admissionchecks", "multikueueconfigs", "multikueueclusters"):
-                for item in mgr.list_items(f"{api}/{col}") or []:
-                    nm = str((item.get("metadata") or {}).get("name") or "")
-                    if nm:
-                        mgr.api_delete(f"{api}/{col}/{nm}", ignore_not_found=True)
-                _wait_collection_empty(mgr, f"{api}/{col}", timeout_sec=min(wait_timeout_sec, 10.0))
-        else:
-            if admission_check_name:
-                mgr.api_delete(f"{api}/admissionchecks/{admission_check_name}", ignore_not_found=True)
-            if multikueue_config_name:
-                mgr.api_delete(f"{api}/multikueueconfigs/{multikueue_config_name}", ignore_not_found=True)
-            for cname in worker_cluster_names:
-                mgr.api_delete(f"{api}/multikueueclusters/{cname}", ignore_not_found=True)
+        clear_manager_multikueue_crs(
+            mgr,
+            known_secret_names=worker_secret_names,
+            delete_all_queues=delete_all_queues,
+            admission_check_name=admission_check_name,
+            multikueue_config_name=multikueue_config_name,
+            worker_cluster_names=worker_cluster_names,
+            wait_timeout_sec=wait_timeout_sec,
+            delete_cluster_queues_first=False,
+        )
 
-        # Delete explicit worker secrets AND any Secret labeled app.kubernetes.io/part-of=kueue-optimizer-multikueue
-        secret_names: set[str] = {str(s) for s in worker_secret_names if s}
-        lbl_sel = quote(f"app.kubernetes.io/part-of={MULTIKUEUE_PART_OF_LABEL_VALUE}", safe="")
-        for sec in mgr.list_items(f"/api/v1/namespaces/kueue-system/secrets?labelSelector={lbl_sel}") or []:
-            sn = str((sec.get("metadata") or {}).get("name") or "")
-            if sn:
-                secret_names.add(sn)
-        for sn in sorted(secret_names):
-            mgr.api_delete(f"/api/v1/namespaces/kueue-system/secrets/{sn}", ignore_not_found=True)
-
-    # 5. Delete ResourceFlavor(s) and optional workload Namespace
+    # 5. Delete ResourceFlavor(s), cluster-scoped scheduling/TAS prerequisites, and optional workload Namespace.
     if delete_all_queues:
-        for rf in mgr.list_items(f"{api}/resourceflavors") or []:
-            rf_n = str((rf.get("metadata") or {}).get("name") or "")
-            if rf_n:
-                mgr.api_delete(f"{api}/resourceflavors/{rf_n}", ignore_not_found=True)
+        rf_path = f"{api}/resourceflavors"
+        if _delete_collection_by_path(
+            mgr,
+            rf_path,
+            lambda o: f"{rf_path}/{_meta_name(o)}" if _meta_name(o) else None,
+        ):
+            wait_collection_empty(
+                mgr,
+                rf_path,
+                timeout_sec=min(wait_timeout_sec, 10.0),
+                warn_label="ResourceFlavors",
+            )
+        for list_path in (
+            f"{api}/topologies",
+            f"{api}/cohorts",
+            f"{api}/workloadpriorityclasses",
+            "/apis/node.k8s.io/v1/runtimeclasses",
+        ):
+            _delete_collection_by_path(
+                mgr,
+                list_path,
+                lambda o, lp=list_path: f"{lp}/{_meta_name(o)}" if _meta_name(o) else None,
+            )
+        pc_path = "/apis/scheduling.k8s.io/v1/priorityclasses"
+        _delete_collection_by_path(
+            mgr,
+            pc_path,
+            lambda o: (
+                f"{pc_path}/{_meta_name(o)}"
+                if _meta_name(o) and not _meta_name(o).startswith("system-")
+                else None
+            ),
+        )
     elif resource_flavor_name:
         mgr.api_delete(f"{api}/resourceflavors/{resource_flavor_name}", ignore_not_found=True)
 
-    if delete_namespace and wl_ns != "default":
+    if delete_namespace and wl_ns and wl_ns != "default":
         mgr.api_delete(f"/api/v1/namespaces/{wl_ns}", ignore_not_found=True)
 
 
@@ -1213,6 +1475,7 @@ def configure_multikueue_federation(
                     delete_all_queues=True,
                     worker_secret_names=[w.secret_name for w in topo.workers] if is_manager else (),
                     delete_namespace=False,
+                    background_propagation=True,
                     wait_timeout_sec=min(readiness_timeout_sec, 30.0),
                 )
             else:
@@ -1428,3 +1691,206 @@ def query_multikueue_status(
         dispatched_by_worker=dispatched_by_worker,
         finished_by_worker=finished_by_worker,
     )
+
+
+def capture_federation_end_snapshots(
+    federation: MultiKueueFederation,
+    *,
+    eval_epoch: float,
+    offline_workers: Iterable[str] = (),
+    unreachable_workers: Iterable[str] = (),
+    timeout: float = 15.0,
+) -> dict[str, dict[str, Any] | None]:
+    """Capture immediate end-of-run snapshots concurrently across management and online workers."""
+    down_set = set(offline_workers) | set(unreachable_workers)
+    targets: list[tuple[str, ChamberManager, bool]] = [("__manager__", federation.manager, False)]
+    for w_spec, w_mgr in federation.ordered_workers:
+        if w_spec.cluster_name not in down_set:
+            targets.append((w_spec.cluster_name, w_mgr, True))
+
+    def _cap(entry: tuple[str, ChamberManager, bool]) -> tuple[str, dict[str, Any] | None]:
+        key, c_mgr, is_worker = entry
+        try:
+            snap = c_mgr.capture_cluster_saturation_snapshot(
+                eval_epoch=eval_epoch,
+                fast_fail=is_worker,
+                timeout=timeout,
+            )
+        except Exception:
+            snap = None
+        if snap is not None:
+            snap.setdefault("capturedAtEpoch", eval_epoch)
+        return key, snap
+
+    if len(targets) > 1:
+        pool_size = max(1, min(len(targets), _MAX_FEDERATION_POOL_WORKERS))
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
+            return dict(pool.map(_cap, targets))
+    return dict([_cap(t) for t in targets])
+
+
+def collect_and_report_multikueue_metrics(
+    federation: MultiKueueFederation,
+    *,
+    start_epoch: float,
+    end_epoch: float,
+    workload_namespace: str,
+    queueing_strategy: str,
+    jobset_count: int,
+    total_pods: int,
+    json_out: str | None = None,
+    end_snapshots: dict[str, dict[str, Any] | None] | None = None,
+    cached_snapshots: dict[str, dict[str, Any] | None] | None = None,
+    offline_workers: Iterable[str] = (),
+    worker_outage_epochs: dict[str, float] | None = None,
+    worker_outage_intervals: dict[str, list[tuple[float, float | None]]] | None = None,
+    worker_target_cls: type[Any] | None = None,
+    collect_fn: Callable[..., Any] | None = None,
+    compute_fn: Callable[..., dict[str, Any]] | None = None,
+    print_fn: Callable[[dict[str, Any]], Any] | None = None,
+) -> dict[str, Any]:
+    """Wait concurrently for final Prometheus scrapes, then collect, compute, print, and optionally save metrics."""
+    if worker_target_cls is None or collect_fn is None or compute_fn is None or print_fn is None:
+        # Lazy import breaks the module cycle with metrics.multikueue (which imports constants from here).
+        from metrics.multikueue import (
+            WorkerTarget as _DefaultWorkerTarget,
+            collect_multikueue_metrics as _default_collect,
+            compute_multikueue_report as _default_compute,
+            print_multikueue_report as _default_print,
+        )
+
+        worker_target_cls = worker_target_cls or _DefaultWorkerTarget
+        collect_fn = collect_fn or _default_collect
+        compute_fn = compute_fn or _default_compute
+        print_fn = print_fn or _default_print
+
+    offline_set = frozenset(offline_workers)
+    end_snaps = dict(end_snapshots or {})
+    merged_pre_snapshots: dict[str, dict[str, Any] | None] = dict(cached_snapshots or {})
+
+    ordered = federation.ordered_workers
+    prep_entries: list[tuple[str, str, Any, bool]] = [
+        ("__manager__", "manager", federation.manager, False),
+        *((w.cluster_name, w.cluster_name, wm, w.cluster_name in offline_set) for w, wm in ordered),
+    ]
+
+    print("==> Waiting concurrently for final Prometheus scrapes across chambers...", flush=True)
+
+    def _prepare(entry: tuple[str, str, Any, bool]) -> tuple[str, str, Any, str | None, str, float]:
+        snap_key, cluster_label, c_mgr, is_offline = entry
+        prom_url: str | None = None
+        prom_error = ""
+        scrape_epoch = float(end_epoch)
+        try:
+            if is_offline:
+                # Host-side Prometheus stays up while kwok-kube-apiserver is scaled to 0; attach with a
+                # short timeout to read pre-outage series without waiting for a new scrape.
+                c_mgr.ensure_prometheus_connection(timeout_sec=5.0)
+                prom_url = f"http://127.0.0.1:{c_mgr.prometheus_port}"
+            else:
+                scrape_epoch = float(c_mgr.wait_for_prometheus_scrape(end_epoch))
+                prom_url = f"http://127.0.0.1:{c_mgr.prometheus_port}"
+        except Exception as exc:
+            print(
+                f"WARNING: Prometheus scrape wait failed for chamber '{c_mgr.chamber_namespace}' ({snap_key}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            prom_url = None
+            prom_error = f"{type(exc).__name__}: {exc}"
+        return snap_key, cluster_label, c_mgr, prom_url, prom_error, scrape_epoch
+
+    pool_size = max(1, min(len(prep_entries), _MAX_FEDERATION_POOL_WORKERS))
+    with ThreadPoolExecutor(max_workers=pool_size) as pool:
+        prepared = list(pool.map(_prepare, prep_entries))
+
+    query_end_epoch = max([float(end_epoch) + 1.0, *(row[5] + 1.0 for row in prepared)])
+
+    wt_field_names = {f.name for f in dc_fields(worker_target_cls)}
+    supports_inline_snapshot = "snapshot" in wt_field_names
+    supports_prom_error = "prometheus_error" in wt_field_names
+    supports_snap_json_path = "snapshot_json_path" in wt_field_names
+
+    manager_target: Any = None
+    worker_targets: list[Any] = []
+    for snap_key, cluster_label, c_mgr, prom_url, prom_error, _ep in prepared:
+        snap_obj = end_snaps.get(snap_key)
+        in_mem_snap: dict[str, Any] | None = None
+        if snap_obj is not None and snap_key not in offline_set and supports_inline_snapshot:
+            in_mem_snap = snap_obj
+        elif snap_obj is not None and snap_key not in merged_pre_snapshots:
+            merged_pre_snapshots[snap_key] = snap_obj
+
+        target_kwargs: dict[str, Any] = {
+            "cluster_name": cluster_label,
+            "chamber_namespace": c_mgr.chamber_namespace,
+            "prometheus_url": prom_url,
+            "kubeconfig_path": (
+                ""
+                if in_mem_snap is not None
+                else (str(c_mgr.kubeconfig_path) if c_mgr.kubeconfig_path.is_file() else "")
+            ),
+        }
+        if supports_snap_json_path:
+            target_kwargs["snapshot_json_path"] = ""
+        if in_mem_snap is not None:
+            target_kwargs["snapshot"] = in_mem_snap
+        if supports_prom_error:
+            target_kwargs["prometheus_error"] = prom_error
+
+        target = worker_target_cls(**target_kwargs)
+        if snap_key == "__manager__":
+            manager_target = target
+        else:
+            worker_targets.append(target)
+
+    collect_params = inspect.signature(collect_fn).parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in collect_params.values())
+    collect_kwargs: dict[str, Any] = {
+        "worker_targets": worker_targets,
+        "manager_target": manager_target,
+        "start_epoch": start_epoch,
+        "end_epoch": end_epoch,
+        "query_end_epoch": query_end_epoch,
+        "step": 1.0,
+        "pre_collected_snapshots": merged_pre_snapshots,
+    }
+    if "offline_workers" in collect_params or has_varkw:
+        collect_kwargs["offline_workers"] = offline_set
+    if worker_outage_epochs is not None and ("worker_outage_epochs" in collect_params or has_varkw):
+        collect_kwargs["worker_outage_epochs"] = worker_outage_epochs
+    if worker_outage_intervals is not None and ("worker_outage_intervals" in collect_params or has_varkw):
+        collect_kwargs["worker_outage_intervals"] = worker_outage_intervals
+
+    bundle = collect_fn(**collect_kwargs)
+
+    # Preserve immediate end snapshots (with capturedAtEpoch) for manager and every online worker that
+    # succeeded, clearing stale-fallback flags since these snapshots were captured live at end_epoch.
+    mgr_snap = end_snaps.get("__manager__")
+    if mgr_snap is not None and getattr(bundle, "manager", None) is not None:
+        bundle.manager.snapshot = mgr_snap
+        bundle.manager.snapshot_is_stale = False
+    bundle_workers = getattr(bundle, "workers", None) or {}
+    for w_spec, _ in ordered:
+        pre_snap = end_snaps.get(w_spec.cluster_name)
+        if pre_snap is not None and w_spec.cluster_name in bundle_workers and w_spec.cluster_name not in offline_set:
+            bundle_workers[w_spec.cluster_name].snapshot = pre_snap
+            bundle_workers[w_spec.cluster_name].snapshot_is_stale = False
+
+    report = compute_fn(
+        bundle,
+        manager_namespace=federation.topology.manager_namespace,
+        workload_namespace=workload_namespace,
+        queueing_strategy=queueing_strategy,
+        jobset_count=jobset_count,
+        total_pods=total_pods,
+    )
+    print_fn(report)
+
+    clean_json_out = str(json_out or "").strip()
+    if clean_json_out:
+        out_path = Path(clean_json_out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"Wrote MultiKueue metrics JSON to {out_path}", flush=True)
+    return report
