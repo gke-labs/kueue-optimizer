@@ -10893,6 +10893,7 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 				"cloud.google.com/reservation-name": rawReservation,
 				"topology.kubernetes.io/zone":       "us-central1-a",
 				"dedicated":                         rawNSAlpha,
+				"dedicated-host":                    rawNode0,
 				"topo-hint":                         rawUnrefTopology,
 			},
 		},
@@ -11192,12 +11193,16 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 						"kueue.x-k8s.io/local-queue-name":   rawLQBeta,
 						"dedicated":                         rawNSAlpha,
 					},
+					Annotations: map[string]string{
+						"k8s.io/pinned-host": rawNode0,
+					},
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
 					NodeSelector: map[string]string{
 						"kubernetes.io/hostname":        rawNode0,
 						"cloud.google.com/gke-nodepool": rawNodePool,
+						"dedicated-host":                rawNode0,
 					},
 					Affinity: &corev1.Affinity{
 						NodeAffinity: &corev1.NodeAffinity{
@@ -11746,6 +11751,9 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	if nodeLabels["dedicated"] != anonNSAlpha {
 		t.Errorf("Node label dedicated = %v, want %q", nodeLabels["dedicated"], anonNSAlpha)
 	}
+	if nodeLabels["dedicated-host"] != anonNode0 {
+		t.Errorf("Node label dedicated-host = %v, want %q", nodeLabels["dedicated-host"], anonNode0)
+	}
 	anonUnrefTopology := origToAnon[rawUnrefTopology]
 	if nodeLabels["topo-hint"] != anonUnrefTopology {
 		t.Errorf("Node label topo-hint = %v, want %q (Phase A Topology pre-registration)", nodeLabels["topo-hint"], anonUnrefTopology)
@@ -11927,9 +11935,15 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	if jobTplLbls["dedicated"] != anonNSAlpha {
 		t.Errorf("Job PodTemplate labels mismatch: %+v", jobTplLbls)
 	}
+	jobTplAnns := jobTplMeta["annotations"].(map[string]any)
+	if jobTplAnns["k8s.io/pinned-host"] != anonNode0 {
+		t.Errorf("Job PodTemplate annotation k8s.io/pinned-host = %v, want %q", jobTplAnns["k8s.io/pinned-host"], anonNode0)
+	}
 	jobTplSpec := jobTpl["spec"].(map[string]any)
 	jobTplNodeSel := jobTplSpec["nodeSelector"].(map[string]any)
-	if jobTplNodeSel["kubernetes.io/hostname"] != anonNode0 || jobTplNodeSel["cloud.google.com/gke-nodepool"] != anonNodePool {
+	if jobTplNodeSel["kubernetes.io/hostname"] != anonNode0 ||
+		jobTplNodeSel["cloud.google.com/gke-nodepool"] != anonNodePool ||
+		jobTplNodeSel["dedicated-host"] != anonNode0 {
 		t.Errorf("Job PodTemplate nodeSelector mismatch: %+v", jobTplNodeSel)
 	}
 	jobMatchFields := ((((((jobTplSpec["affinity"].(map[string]any))["nodeAffinity"].(map[string]any))["requiredDuringSchedulingIgnoredDuringExecution"].(map[string]any))["nodeSelectorTerms"].([]any))[0].(map[string]any))["matchFields"].([]any))[0].(map[string]any)
@@ -12373,6 +12387,73 @@ func TestNodeAndTopologyAnonymizationAcrossModes(t *testing.T) {
 			gotAnn := FilterAnnotations(map[string]string{"kubernetes.io/hostname": rawNode}, tc.hasher)
 			if gotAnn["kubernetes.io/hostname"] != wantNodeName {
 				t.Errorf("FilterAnnotations kubernetes.io/hostname = %q, want %q", gotAnn["kubernetes.io/hostname"], wantNodeName)
+			}
+		})
+	}
+}
+
+func TestTASLabelKeyAnnotationsStayPlainWhenProtectedNameMatches(t *testing.T) {
+	salt := bytes.Repeat([]byte{0x61}, 32)
+	const topoAndLabelKey = "rack"
+
+	type modeCase struct {
+		name       string
+		hasher     SensitiveDataHasher
+		expectFull bool
+	}
+	modes := []modeCase{
+		{name: "noop", hasher: NewNoopHasher()},
+		{name: "hash-names", hasher: NewSensitiveDataHasherWithOptions(HasherOptions{Salt: salt, FullAnonymization: false})},
+		{name: "full-anonymization", hasher: NewSensitiveDataHasherWithOptions(HasherOptions{Salt: salt, FullAnonymization: true}), expectFull: true},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			topo := &kueuev1beta2.Topology{
+				ObjectMeta: metav1.ObjectMeta{Name: topoAndLabelKey},
+				Spec: kueuev1beta2.TopologySpec{
+					Levels: []kueuev1beta2.TopologyLevel{
+						{NodeLabel: topoAndLabelKey},
+						{NodeLabel: "kubernetes.io/hostname"},
+					},
+				},
+			}
+			sanTopo := SanitizeTopology(topo, tc.hasher)
+			levels := (sanTopo["spec"].(map[string]any))["levels"].([]any)
+			if got := (levels[0].(map[string]any))["nodeLabel"]; got != topoAndLabelKey {
+				t.Errorf("Topology.spec.levels[0].nodeLabel = %v, want plain %q", got, topoAndLabelKey)
+			}
+
+			gotAnn := FilterAnnotations(map[string]string{
+				KueuePodSetRequiredTopologyAnnot:      topoAndLabelKey,
+				KueuePodSetPreferredTopologyAnnot:     topoAndLabelKey,
+				KueuePodSetUnconstrainedTopologyAnnot: "true",
+				KueuePodSetSliceRequiredTopologyAnnot: topoAndLabelKey,
+				KueuePodSetSliceConstraintsAnnot:      topoAndLabelKey,
+				"kueue.x-k8s.io/pod-group-pod-index-label": topoAndLabelKey,
+				"k8s.io/topo-hint":                         topoAndLabelKey,
+			}, tc.hasher)
+
+			for _, key := range []string{
+				KueuePodSetRequiredTopologyAnnot,
+				KueuePodSetPreferredTopologyAnnot,
+				KueuePodSetSliceRequiredTopologyAnnot,
+				KueuePodSetSliceConstraintsAnnot,
+				"kueue.x-k8s.io/pod-group-pod-index-label",
+			} {
+				if gotAnn[key] != topoAndLabelKey {
+					t.Errorf("annotation %s = %q, want plain %q", key, gotAnn[key], topoAndLabelKey)
+				}
+			}
+			if gotAnn[KueuePodSetUnconstrainedTopologyAnnot] != "true" {
+				t.Errorf("annotation %s = %q, want \"true\"", KueuePodSetUnconstrainedTopologyAnnot, gotAnn[KueuePodSetUnconstrainedTopologyAnnot])
+			}
+			wantControl := topoAndLabelKey
+			if tc.expectFull {
+				wantControl = tc.hasher.HashName(topoAndLabelKey)
+			}
+			if gotAnn["k8s.io/topo-hint"] != wantControl {
+				t.Errorf("control annotation k8s.io/topo-hint = %q, want %q", gotAnn["k8s.io/topo-hint"], wantControl)
 			}
 		})
 	}

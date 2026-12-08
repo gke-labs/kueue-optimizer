@@ -1012,13 +1012,18 @@ func isProtectedValueMatchingDisabledKey(lowerKey string) bool {
 	if protectedLabelKeys[lowerKey] {
 		return true
 	}
+	// Exempt keys whose values are node/pod label keys (never hashed), hardware/region metadata,
+	// or controller-internal markers so value-based protected matching never corrupts them.
 	switch lowerKey {
 	case "kubernetes.io/arch", "kubernetes.io/os", "kubernetes.io/role",
 		"beta.kubernetes.io/arch", "beta.kubernetes.io/os", "control-plane",
 		"node.kubernetes.io/instance-type", "beta.kubernetes.io/instance-type",
 		"topology.kubernetes.io/region", "topology.kubernetes.io/zone",
 		"failure-domain.beta.kubernetes.io/region", "failure-domain.beta.kubernetes.io/zone",
-		"kueue.x-k8s.io/pod-suspending-parent", "kueue.x-k8s.io/role-hash", "kwok.x-k8s.io/node":
+		"kueue.x-k8s.io/pod-suspending-parent", "kueue.x-k8s.io/role-hash", "kwok.x-k8s.io/node",
+		KueuePodSetRequiredTopologyAnnot, KueuePodSetPreferredTopologyAnnot,
+		KueuePodSetUnconstrainedTopologyAnnot, KueuePodSetSliceRequiredTopologyAnnot,
+		KueuePodSetSliceConstraintsAnnot, "kueue.x-k8s.io/pod-group-pod-index-label":
 		return true
 	}
 	return strings.HasPrefix(lowerKey, "node-role.kubernetes.io/") ||

@@ -793,6 +793,10 @@ func (s *Scraper) pruneDeletedPodUIDsLocked(now time.Time) {
 type initialStartupSnapshot struct {
 	configPayload      map[string]any
 	hasConfig          bool
+	nodes              []corev1.Node
+	nodesStart         time.Time
+	nodesRV            string
+	hasNodes           bool
 	namespaces         []corev1.Namespace
 	namespacesStart    time.Time
 	namespacesRV       uint64
@@ -956,6 +960,15 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 			s.mu.Unlock()
 		} else if err != nil {
 			log.Printf("WARN failed to list Namespaces at startup: %v", err)
+		}
+
+		snap.nodesStart = time.Now().UTC()
+		if nodeList, err := s.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{}); err == nil && nodeList != nil {
+			snap.nodes = nodeList.Items
+			snap.nodesRV = nodeList.ResourceVersion
+			snap.hasNodes = true
+		} else if err != nil {
+			log.Printf("WARN failed to list Nodes at startup: %v", err)
 		}
 	}
 
@@ -1233,6 +1246,9 @@ func (s *Scraper) registerProtectedNamesFromStartup(snap *initialStartupSnapshot
 	if snap == nil || !isFullAnonymization(s.hasher) {
 		return
 	}
+	for i := range snap.nodes {
+		registerProtectedName(s.hasher, "Node", snap.nodes[i].Name)
+	}
 	for i := range snap.namespaces {
 		registerProtectedName(s.hasher, "Namespace", snap.namespaces[i].Name)
 	}
@@ -1384,8 +1400,9 @@ func (s *Scraper) Run(ctx context.Context) error {
 	}
 
 	// Emit initial infrastructure + scheduled pods once at startupTime (reusing pre-listed
-	// Namespaces, pre-fetched Kueue Configuration, and pre-listed Pods).
+	// Nodes, Namespaces, pre-fetched Kueue Configuration, and pre-listed Pods).
 	rVs := s.scrapeInitialInfraAt(runCtx, startupTime, snap)
+	snap.nodes = nil // Release pre-listed Node objects before watchers start.
 	if err := s.syncLogs(); err != nil {
 		return s.ioError()
 	}
@@ -1680,7 +1697,15 @@ func (s *Scraper) scrapeKueueInfraAt(ctx context.Context, now time.Time, snap *i
 
 func (s *Scraper) scrapeInitialInfraAt(ctx context.Context, now time.Time, snap initialStartupSnapshot) map[string]string {
 	out := make(map[string]string)
-	out["Node"], _ = s.scrapeNodes(ctx, now)
+	if snap.hasNodes {
+		startAt := snap.nodesStart
+		if startAt.IsZero() {
+			startAt = snapshotStartTime(now)
+		}
+		out["Node"] = s.reconcileNodesList(snap.nodes, now, startAt, snap.nodesRV)
+	} else {
+		out["Node"], _ = s.scrapeNodes(ctx, now)
+	}
 	if len(snap.namespaces) > 0 {
 		s.reconcileNamespacesList(snap.namespaces, now, snap.namespacesStart, snap.namespacesRV)
 	}
@@ -2121,6 +2146,28 @@ func reconcileInfraItems[T any](
 	return listRVOrZero(rv)
 }
 
+func (s *Scraper) reconcileNodesList(items []corev1.Node, now, listStartedAt time.Time, rv string) string {
+	return reconcileInfraItems(
+		s,
+		"Node",
+		now,
+		listStartedAt,
+		rv,
+		items,
+		func(list []corev1.Node) {
+			if !isFullAnonymization(s.hasher) {
+				return
+			}
+			for i := range list {
+				registerProtectedName(s.hasher, "Node", list[i].Name)
+			}
+		},
+		func(node *corev1.Node) (string, string, string, string, map[string]any, bool) {
+			return node.Name, node.Name, "", node.ResourceVersion, SanitizeNode(node, s.hasher), true
+		},
+	)
+}
+
 func (s *Scraper) scrapeNodes(ctx context.Context, now time.Time) (string, error) {
 	if s.kubeClient == nil {
 		return "", nil
@@ -2137,25 +2184,7 @@ func (s *Scraper) scrapeNodes(ctx context.Context, now time.Time) (string, error
 			return list.Items, list.ResourceVersion, nil
 		},
 		func(items []corev1.Node, ts, listStartedAt time.Time, rv string) string {
-			return reconcileInfraItems(
-				s,
-				"Node",
-				ts,
-				listStartedAt,
-				rv,
-				items,
-				func(list []corev1.Node) {
-					if !isFullAnonymization(s.hasher) {
-						return
-					}
-					for i := range list {
-						registerProtectedName(s.hasher, "Node", list[i].Name)
-					}
-				},
-				func(node *corev1.Node) (string, string, string, string, map[string]any, bool) {
-					return node.Name, node.Name, "", node.ResourceVersion, SanitizeNode(node, s.hasher), true
-				},
-			)
+			return s.reconcileNodesList(items, ts, listStartedAt, rv)
 		},
 	)
 }
