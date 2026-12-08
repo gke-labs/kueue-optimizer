@@ -85,9 +85,9 @@ spec:
             port: 10247
             scheme: HTTP
           initialDelaySeconds: 2
-          periodSeconds: 10
+          periodSeconds: 2
           timeoutSeconds: 10
-          failureThreshold: 6
+          failureThreshold: 15
         livenessProbe:
           httpGet:
             path: /healthz

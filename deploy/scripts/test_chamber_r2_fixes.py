@@ -1746,5 +1746,460 @@ class UpstreamManifestsAndCiPinsTests(_ScrubbedEnvTestCase):
                     self.assertIs(s.get("with", {}).get("persist-credentials"), False)
 
 
+class ChamberRound4FixesTests(_ScrubbedEnvTestCase):
+    """Regression tests for Round 4 chamber, k8s_client, scenario, manifest, and upstream CRD fixes."""
+
+    def test_api_request_does_not_retry_non_idempotent_post_on_5xx_or_timeout(self) -> None:
+        import http.client
+
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-r4-post", apiserver_port=16571)
+        self.addCleanup(mgr.close)
+
+        # 1. POST receiving HTTP 500 executes exactly once (GET still retries).
+        post_calls = 0
+
+        class _Fake500Conn:
+            sock = None
+            timeout = 30.0
+
+            def request(self, _method: str, _path: str, body=None, headers=None) -> None:
+                nonlocal post_calls
+                post_calls += 1
+
+            def getresponse(self):
+                resp = MagicMock()
+                resp.status = 500
+                resp.read.return_value = b'{"kind":"Status","code":500}'
+                resp.getheader.return_value = None
+                return resp
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(mgr, "_get_https_conn", return_value=_Fake500Conn()),
+            patch("chamber.k8s_client.time.sleep"),
+        ):
+            st, _ = mgr.api_request("POST", "/api/v1/namespaces/default/pods", body=b"{}")
+        self.assertEqual(st, 500)
+        self.assertEqual(post_calls, 1)
+
+        # GET with default allow_reconnect=True still retries 6 times on HTTP 500.
+        post_calls = 0
+        with (
+            patch.object(mgr, "_get_https_conn", return_value=_Fake500Conn()),
+            patch("chamber.k8s_client.time.sleep"),
+        ):
+            st_get, _ = mgr.api_request("GET", "/api/v1/pods")
+        self.assertEqual(st_get, 500)
+        self.assertEqual(post_calls, 6)
+
+        # 2. POST raising TimeoutError / RemoteDisconnected does NOT retry unless retry_non_idempotent=True.
+        for exc_cls in (TimeoutError, http.client.RemoteDisconnected):
+            with self.subTest(exc=exc_cls.__name__):
+                req_calls = 0
+
+                class _FakeErrConn:
+                    sock = None
+                    timeout = 30.0
+
+                    def request(self, *_a, **_kw) -> None:
+                        nonlocal req_calls
+                        req_calls += 1
+
+                    def getresponse(self):
+                        raise exc_cls("post-send error")
+
+                    def close(self) -> None:
+                        pass
+
+                with (
+                    patch.object(mgr, "_get_https_conn", return_value=_FakeErrConn()),
+                    patch.object(mgr, "_start_or_restart_apiserver_pf_locked") as m_reconn,
+                    patch("chamber.k8s_client.time.sleep"),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        mgr.api_request("POST", "/api/v1/namespaces/default/pods", body=b'{"kind":"Pod"}')
+                self.assertEqual(req_calls, 1)
+                m_reconn.assert_not_called()
+
+        # 3. Pre-connect ConnectionRefusedError on POST DOES safely reconnect and retry.
+        refused_calls = 0
+
+        class _FakeRefusedThenOkConn:
+            sock = None
+            timeout = 30.0
+
+            def request(self, *_a, **_kw) -> None:
+                nonlocal refused_calls
+                refused_calls += 1
+                if refused_calls == 1:
+                    raise ConnectionRefusedError("port-forward down")
+
+            def getresponse(self):
+                resp = MagicMock()
+                resp.status = 201
+                resp.read.return_value = b"{}"
+                resp.getheader.return_value = None
+                return resp
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(mgr, "_get_https_conn", return_value=_FakeRefusedThenOkConn()),
+            patch.object(mgr, "_start_or_restart_apiserver_pf_locked") as m_reconn,
+            patch("chamber.k8s_client.time.sleep"),
+        ):
+            st_ok, _ = mgr.api_request("POST", "/api/v1/namespaces/default/pods", body=b"{}")
+        self.assertEqual(st_ok, 201)
+        self.assertEqual(refused_calls, 2)
+        m_reconn.assert_called_once()
+
+    def test_sync_kwok_nodes_checks_unhealthy_patch_status_verifies_ready_false_and_clears_stale_ext_resources(
+        self,
+    ) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-r4-nodes", apiserver_port=16572)
+        self.addCleanup(mgr.close)
+
+        # 1. _stamp_unhealthy HTTP 422 raises RuntimeError.
+        unhealthy_node = {
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {
+                "name": "node-bad",
+                "labels": {"type": "kwok"},
+                "annotations": {"kueue-optimizer.gke.io/node-failed": "true"},
+            },
+            "status": {
+                "allocatable": {"cpu": "4", "memory": "16Gi", "pods": "110"},
+                "capacity": {"cpu": "4", "memory": "16Gi", "pods": "110"},
+            },
+        }
+
+        def _fail_unhealthy_patch(method: str, path: str, **_kw):
+            if method == "GET" and path == "/api/v1/nodes":
+                return 200, b'{"items":[]}'
+            if method == "PATCH" and path == "/api/v1/nodes/node-bad/status":
+                return 422, b'{"kind":"Status","reason":"Invalid","message":"bad status"}'
+            return 200, b"{}"
+
+        with (
+            patch.object(mgr, "apply_manifests_parallel"),
+            patch.object(mgr, "api_request", side_effect=_fail_unhealthy_patch),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 422"):
+                mgr.sync_kwok_nodes([unhealthy_node], remove_stale=False, timeout_sec=1.0)
+
+        # 2. Wait loop must NOT succeed when t0-NotReady node still reports Ready=True.
+        def _still_ready_true(method: str, path: str, **_kw):
+            if method == "GET" and path == "/api/v1/nodes":
+                return 200, json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"name": "node-bad", "labels": {"type": "kwok"}},
+                                "status": {
+                                    "conditions": [{"type": "Ready", "status": "True"}],
+                                    "allocatable": {"cpu": "4", "memory": "16Gi", "pods": "110"},
+                                },
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            return 200, b"{}"
+
+        with (
+            patch.object(mgr, "apply_manifests_parallel"),
+            patch.object(mgr, "api_request", side_effect=_still_ready_true),
+            patch("chamber.k8s_client.time.sleep"),
+            patch("chamber.k8s_client.time.monotonic", side_effect=[0.0, 0.0, 0.1, 2.0]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Timed out waiting"):
+                mgr.sync_kwok_nodes([unhealthy_node], remove_stale=False, timeout_sec=1.0)
+
+        # 3. Reused healthy node with stale nvidia.com/gpu gets JSON merge-patch clearing stale resource.
+        desired_cpu_only = {
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "kwok-node-0", "labels": {"type": "kwok"}},
+            "status": {
+                "allocatable": {"cpu": "4", "memory": "16Gi", "pods": "110"},
+                "capacity": {"cpu": "4", "memory": "16Gi", "pods": "110"},
+            },
+        }
+        reused_with_gpu = {
+            "metadata": {"name": "kwok-node-0", "labels": {"type": "kwok"}},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"cpu": "4", "memory": "16Gi", "pods": "110", "nvidia.com/gpu": "8"},
+                "capacity": {"cpu": "4", "memory": "16Gi", "pods": "110", "nvidia.com/gpu": "8"},
+            },
+        }
+        status_patches: list[tuple[str, str, dict]] = []
+
+        def _reused_api(method: str, path: str, **kw):
+            if method == "GET" and path == "/api/v1/nodes":
+                return 200, json.dumps({"items": [reused_with_gpu]}).encode("utf-8")
+            if method == "PATCH" and "/status" in path:
+                ct = (kw.get("headers") or {}).get("Content-Type", "")
+                status_patches.append((path, ct, json.loads(kw["body"].decode("utf-8"))))
+                return 200, b"{}"
+            return 200, b"{}"
+
+        with (
+            patch.object(mgr, "apply_manifests_parallel"),
+            patch.object(mgr, "api_request", side_effect=_reused_api),
+        ):
+            mgr.sync_kwok_nodes([desired_cpu_only], remove_stale=False, timeout_sec=2.0)
+
+        self.assertGreaterEqual(len(status_patches), 2)
+        merge_path, merge_ct, merge_body = status_patches[0]
+        self.assertEqual(merge_path, "/api/v1/nodes/kwok-node-0/status")
+        self.assertEqual(merge_ct, "application/merge-patch+json")
+        self.assertIsNone(merge_body["status"]["allocatable"]["nvidia.com/gpu"])
+        self.assertIsNone(merge_body["status"]["capacity"]["nvidia.com/gpu"])
+        ssa_path, ssa_ct, _ = status_patches[1]
+        self.assertIn("fieldManager=kueue-optimizer-runner", ssa_path)
+        self.assertEqual(ssa_ct, "application/apply-patch+yaml")
+
+    def test_clear_workload_namespace_deletes_deployments_jobs_replicasets_before_pods(self) -> None:
+        mgr = ChamberManager(
+            chamber_namespace="kueue-optimizer-r4-clear",
+            workload_namespace="team-a",
+            apiserver_port=16573,
+        )
+        self.addCleanup(mgr.close)
+        deleted_paths: list[str] = []
+        with patch.object(
+            mgr,
+            "api_delete",
+            side_effect=lambda p, **_kw: deleted_paths.append(p) or (200, b"{}"),
+        ):
+            mgr.clear_workload_namespace(delete_sample_cq=True)
+
+        for resource_path in (
+            "/apis/jobset.x-k8s.io/v1alpha2/namespaces/team-a/jobsets",
+            "/apis/apps/v1/namespaces/team-a/deployments",
+            "/apis/apps/v1/namespaces/team-a/statefulsets",
+            "/apis/apps/v1/namespaces/team-a/replicasets",
+            "/apis/batch/v1/namespaces/team-a/jobs",
+            "/apis/kueue.x-k8s.io/v1beta2/namespaces/team-a/workloads",
+            "/api/v1/namespaces/team-a/pods",
+            "/apis/kueue.x-k8s.io/v1beta2/clusterqueues/cluster-queue",
+        ):
+            self.assertIn(resource_path, deleted_paths)
+        pods_idx = deleted_paths.index("/api/v1/namespaces/team-a/pods")
+        self.assertLess(deleted_paths.index("/apis/apps/v1/namespaces/team-a/deployments"), pods_idx)
+        self.assertLess(deleted_paths.index("/apis/apps/v1/namespaces/team-a/replicasets"), pods_idx)
+        self.assertLess(deleted_paths.index("/apis/batch/v1/namespaces/team-a/jobs"), pods_idx)
+
+    def test_sync_kueue_configuration_uses_idempotent_ssa(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-r4-cfg", apiserver_port=16574)
+        self.addCleanup(mgr.close)
+        mgr._rendered_controller_manager_config_yaml = "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\n"
+        applied: list[dict] = []
+        with patch.object(mgr, "ssa_apply_doc", side_effect=applied.append):
+            mgr.sync_kueue_configuration_to_kwok_apiserver()
+        self.assertEqual([(d["kind"], d["metadata"]["name"]) for d in applied], [("Namespace", "kueue-system"), ("ConfigMap", "kueue-manager-config")])
+
+    def test_query_cluster_status_does_not_leak_other_ns_cq_totals_when_ns_filter_empty(self) -> None:
+        from chamber.lifecycle import query_cluster_status
+
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-r4-qs", apiserver_port=16575)
+        self.addCleanup(mgr.close)
+
+        def _fake_api(method: str, path: str, **_kw):
+            if path.endswith("/clusterqueues"):
+                return 200, json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"name": "shared-cq"},
+                                "status": {"admittedWorkloads": 5, "pendingWorkloads": 3},
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            if path.endswith("/workloads"):
+                return 200, json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"name": "other-wl", "namespace": "other-ns"},
+                                "status": {"conditions": [{"type": "Admitted", "status": "True"}]},
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            return 200, b'{"items":[]}'
+
+        with patch.object(mgr, "api_request", side_effect=_fake_api):
+            snap = query_cluster_status(mgr, workload_namespaces={"team-a"}, include_kueue_workloads=True)
+        self.assertTrue(snap.workloads_query_ok)
+        self.assertEqual(snap.workloads_admitted, 0)
+        self.assertEqual(snap.workloads_pending, 0)
+        self.assertEqual(snap.raw_workloads, [])
+
+    def test_scenario_zero_replicas_and_ray_service_preserved(self) -> None:
+        from chamber.scenario import extract_workflow_pods_and_requests, iter_workflow_pod_templates
+
+        pod_tpl = {"spec": {"containers": [{"name": "c", "resources": {"requests": {"cpu": "2"}}}]}}
+
+        # RayCluster workerGroupSpecs replicas=0 -> head (1) + worker (0), NOT worker=2.
+        ray_cluster = {
+            "kind": "RayCluster",
+            "spec": {
+                "headGroupSpec": {"template": pod_tpl},
+                "workerGroupSpecs": [{"groupName": "gpu", "replicas": 0, "numOfHosts": 2, "template": pod_tpl}],
+            },
+        }
+        self.assertEqual([(t.podset_name, t.replicas) for t in iter_workflow_pod_templates(ray_cluster)], [("head", 1), ("gpu", 0)])
+        rc_pods, rc_reqs, _ = extract_workflow_pods_and_requests(ray_cluster)
+        self.assertEqual(rc_pods, 1)
+        self.assertEqual(rc_reqs["cpu"], 2.0)
+
+        # LeaderWorkerSet replicas=0 -> 0 pods.
+        lws_zero = {
+            "kind": "LeaderWorkerSet",
+            "spec": {"replicas": 0, "leaderWorkerTemplate": {"size": 4, "workerTemplate": pod_tpl}},
+        }
+        self.assertEqual([(t.podset_name, t.replicas) for t in iter_workflow_pod_templates(lws_zero)], [("main", 0)])
+        self.assertEqual(extract_workflow_pods_and_requests(lws_zero)[0], 0)
+
+        # JobSet replicas=0 & parallelism=0 -> 0 pods.
+        js_zero = {
+            "kind": "JobSet",
+            "spec": {
+                "replicatedJobs": [
+                    {"name": "w", "replicas": 0, "template": {"spec": {"parallelism": 2, "template": pod_tpl}}}
+                ]
+            },
+        }
+        self.assertEqual([(t.podset_name, t.replicas) for t in iter_workflow_pod_templates(js_zero)], [("w", 0)])
+        self.assertEqual(extract_workflow_pods_and_requests(js_zero)[0], 0)
+
+        # Workload podSets count=0 & Deployment replicas=0 -> 0 pods.
+        wl_zero = {"kind": "Workload", "spec": {"podSets": [{"name": "ps", "count": 0, "template": pod_tpl}]}}
+        self.assertEqual(extract_workflow_pods_and_requests(wl_zero)[0], 0)
+        dep_zero = {"kind": "Deployment", "spec": {"replicas": 0, "template": pod_tpl}}
+        dep_pods, dep_reqs, _ = extract_workflow_pods_and_requests(dep_zero)
+        self.assertEqual(dep_pods, 0)
+        self.assertEqual(dep_reqs["pods"], 0.0)
+
+        # RayService extracts rayClusterConfig head + workers.
+        ray_svc = {
+            "kind": "RayService",
+            "spec": {
+                "rayClusterConfig": {
+                    "headGroupSpec": {"template": pod_tpl},
+                    "workerGroupSpecs": [{"groupName": "serve", "replicas": 3, "numOfHosts": 1, "template": pod_tpl}],
+                }
+            },
+        }
+        self.assertEqual(
+            [(t.podset_name, t.replicas) for t in iter_workflow_pod_templates(ray_svc)],
+            [("head", 1), ("serve", 3)],
+        )
+        rs_pods, rs_reqs, _ = extract_workflow_pods_and_requests(ray_svc)
+        self.assertEqual(rs_pods, 4)
+        self.assertEqual(rs_reqs["cpu"], 8.0)
+
+    def test_input_validation_holes_closed(self) -> None:
+        from chamber.manifests import (
+            parse_afs_resource_weights,
+            parse_feature_gates_arg,
+            resolve_wait_for_pods_ready_config,
+        )
+        from chamber.parsers import multiply_k8s_quantity_exact, parse_k8s_quantity
+        from chamber.scenario import parse_interrupted_duration_override
+
+        for bad_weights in ("cpu=nan", "memory=inf", "=1", {"cpu": float("nan")}, {"cpu": True}, {"": 1}):
+            with self.subTest(bad_weights=bad_weights):
+                with self.assertRaises(ValueError):
+                    parse_afs_resource_weights(bad_weights)  # type: ignore[arg-type]
+
+        for bad_fg in ("=true", {"": True}):
+            with self.subTest(bad_fg=bad_fg):
+                with self.assertRaises(ValueError):
+                    parse_feature_gates_arg(bad_fg)  # type: ignore[arg-type]
+
+        with self.assertRaises(ValueError):
+            resolve_wait_for_pods_ready_config(raw_backoff_base=0, speedup=10.0)
+        with self.assertRaises(ValueError):
+            resolve_wait_for_pods_ready_config(raw_backoff_max=0, speedup=10.0)
+
+        for bad_ov in (float("nan"), float("inf"), True, {"w1": True}, {"w1": float("nan")}, "=10s"):
+            with self.subTest(bad_ov=bad_ov):
+                with self.assertRaises(ValueError):
+                    parse_interrupted_duration_override(bad_ov)  # type: ignore[arg-type]
+
+        self.assertEqual(parse_k8s_quantity("inf", "cpu"), 0.0)
+        self.assertEqual(parse_k8s_quantity("nan", "cpu"), 0.0)
+        self.assertEqual(parse_k8s_quantity(float("inf"), "cpu"), 0.0)
+        self.assertEqual(parse_k8s_quantity(True, "cpu"), 0.0)
+        self.assertEqual(multiply_k8s_quantity_exact("2K", 3), "6000")
+
+    def test_transform_jobset_manifests_preserves_multiple_crds(self) -> None:
+        raw_docs = [
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "jobset-manager-config", "namespace": "jobset-system"},
+                "data": {"controller_manager_config.yaml": "apiVersion: config.jobset.x-k8s.io/v1alpha1\nkind: Configuration\n"},
+            },
+            {
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "jobsets.jobset.x-k8s.io"},
+                "spec": {"versions": [{"name": "v1alpha2", "schema": {"openAPIV3Schema": {"description": "d1"}}}]},
+            },
+            {
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "jobsettemplates.jobset.x-k8s.io"},
+                "spec": {"versions": [{"name": "v1alpha2", "schema": {"openAPIV3Schema": {"description": "d2"}}}]},
+            },
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw_path = root / "raw.yaml"
+            raw_path.write_text(yaml.safe_dump_all(raw_docs, sort_keys=False), encoding="utf-8")
+            out_cfg = root / "cfg.yaml"
+            out_crds = root / "crds.json"
+            out_boot = root / "boot.yaml"
+            upstream_manifests.transform_jobset_manifests(
+                raw_path,
+                ca_bundle="__KWOK_CA_BUNDLE__",
+                external_name="kwok-jobset",
+                out_config_path=out_cfg,
+                out_crds_path=out_crds,
+                out_bootstrap_path=out_boot,
+            )
+            parsed = json.loads(out_crds.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["kind"], "List")
+            self.assertEqual(
+                [it["metadata"]["name"] for it in parsed["items"]],
+                ["jobsets.jobset.x-k8s.io", "jobsettemplates.jobset.x-k8s.io"],
+            )
+
+    def test_pkill_pattern_avoids_non_portable_hyphen_escape(self) -> None:
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-chamber-01", apiserver_port=16576)
+        self.addCleanup(mgr.close)
+        seen_cmds: list[list[str]] = []
+        with patch(
+            "chamber.k8s_client.subprocess.run",
+            side_effect=lambda cmd, **_kw: (
+                seen_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 1)
+            ),
+        ):
+            mgr._pkill_chamber_port_forward("kwok-kube-apiserver", "16576:6443")
+        self.assertEqual(len(seen_cmds), 1)
+        pattern = seen_cmds[0][2]
+        self.assertNotIn(r"\-", pattern)
+        self.assertIn("kueue-optimizer-chamber-01", pattern)
+        self.assertIn("kwok-kube-apiserver", pattern)
+
+
 if __name__ == "__main__":
     unittest.main()

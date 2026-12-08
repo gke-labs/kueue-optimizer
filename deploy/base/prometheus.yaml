@@ -99,8 +99,8 @@ spec:
             path: /-/ready
             port: 9090
             scheme: HTTP
-          initialDelaySeconds: 5
-          periodSeconds: 5
+          initialDelaySeconds: 2
+          periodSeconds: 2
         livenessProbe:
           httpGet:
             path: /-/healthy
@@ -138,4 +138,5 @@ spec:
       - name: storage
         emptyDir:
           medium: Memory
+          sizeLimit: 2Gi
       terminationGracePeriodSeconds: 10

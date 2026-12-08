@@ -53,6 +53,13 @@ spec:
         app.kubernetes.io/part-of: kueue-optimizer
     spec:
       automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
       - name: etcd
         image: registry.k8s.io/etcd:3.6.10-0
@@ -77,15 +84,21 @@ spec:
         - name: peer
           containerPort: 2380
           protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
         readinessProbe:
           httpGet:
             path: /health
             port: 2379
             scheme: HTTP
-          initialDelaySeconds: 2
-          periodSeconds: 5
-          timeoutSeconds: 10
-          failureThreshold: 6
+          initialDelaySeconds: 1
+          periodSeconds: 2
+          timeoutSeconds: 5
+          failureThreshold: 15
         livenessProbe:
           httpGet:
             path: /health

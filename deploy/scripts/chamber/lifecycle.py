@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import functools
 import json
 import math
 from pathlib import Path
@@ -36,6 +37,7 @@ import threading
 import time
 from typing import Any
 import urllib.request
+import weakref
 
 import yaml
 
@@ -225,6 +227,12 @@ def _is_deployment_ready(dep_obj: dict[str, Any]) -> bool:
     )
 
 
+def _close_weak_chamber_manager(ref: weakref.ReferenceType[ChamberManager]) -> None:
+    mgr = ref()
+    if mgr is not None:
+        mgr.close()
+
+
 class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
     """Manages connection to the kueue-optimizer chamber in the host cluster and its KWOK apiserver."""
 
@@ -316,7 +324,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         self._tls_local = threading.local()
         self._conns_lock = threading.Lock()
         self._https_conns: set[Any] = set()
-        atexit.register(self.close)
+        self._atexit_close = functools.partial(_close_weak_chamber_manager, weakref.ref(self))
+        atexit.register(self._atexit_close)
 
     @property
     def created_namespace_in_this_run(self) -> bool:
@@ -414,72 +423,14 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         if not cfg_yaml:
             return
         ns_doc = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "kueue-system"}}
-        st_ns, _ = self.api_request("GET", "/api/v1/namespaces/kueue-system")
-        if st_ns == 404:
-            st_post_ns, raw_post_ns = self.api_request(
-                "POST",
-                "/api/v1/namespaces",
-                body=json.dumps(ns_doc).encode("utf-8"),
-                content_type="application/json",
-            )
-            if not (200 <= st_post_ns < 300 or st_post_ns == 409):
-                raise RuntimeError(
-                    self._format_k8s_api_error("POST", "/api/v1/namespaces", st_post_ns, raw_post_ns, obj=ns_doc)
-                )
+        self.ssa_apply_doc(ns_doc)
         cm_doc = {
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": {"name": "kueue-manager-config", "namespace": "kueue-system"},
             "data": {"controller_manager_config.yaml": cfg_yaml},
         }
-        cm_path = "/api/v1/namespaces/kueue-system/configmaps/kueue-manager-config"
-        cm_collection_path = "/api/v1/namespaces/kueue-system/configmaps"
-        st_get, raw_get = self.api_request("GET", cm_path)
-        if st_get == 200 and raw_get:
-            try:
-                existing = json.loads(raw_get.decode("utf-8"))
-                rv = (existing.get("metadata") or {}).get("resourceVersion")
-                if rv:
-                    cm_doc["metadata"]["resourceVersion"] = rv
-            except Exception:
-                pass
-            st_put, raw_put = self.api_request(
-                "PUT",
-                cm_path,
-                body=json.dumps(cm_doc).encode("utf-8"),
-                content_type="application/json",
-            )
-            if not (200 <= st_put < 300):
-                raise RuntimeError(self._format_k8s_api_error("PUT", cm_path, st_put, raw_put, obj=cm_doc))
-        else:
-            st_post, raw_post = self.api_request(
-                "POST",
-                cm_collection_path,
-                body=json.dumps(cm_doc).encode("utf-8"),
-                content_type="application/json",
-            )
-            if st_post == 409:
-                # Concurrent create race: refetch resourceVersion and PUT.
-                st_get2, raw_get2 = self.api_request("GET", cm_path)
-                if st_get2 == 200 and raw_get2:
-                    try:
-                        rv = (json.loads(raw_get2.decode("utf-8")).get("metadata") or {}).get("resourceVersion")
-                        if rv:
-                            cm_doc["metadata"]["resourceVersion"] = rv
-                    except Exception:
-                        pass
-                st_put2, raw_put2 = self.api_request(
-                    "PUT",
-                    cm_path,
-                    body=json.dumps(cm_doc).encode("utf-8"),
-                    content_type="application/json",
-                )
-                if not (200 <= st_put2 < 300):
-                    raise RuntimeError(self._format_k8s_api_error("PUT", cm_path, st_put2, raw_put2, obj=cm_doc))
-            elif not (200 <= st_post < 300):
-                raise RuntimeError(
-                    self._format_k8s_api_error("POST", cm_collection_path, st_post, raw_post, obj=cm_doc)
-                )
+        self.ssa_apply_doc(cm_doc)
 
     def ensure_pki(
         self,
@@ -502,7 +453,9 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         return self._tmp_pki_dir
 
     def close(self) -> None:
-        atexit.unregister(self.close)
+        atexit_cb = getattr(self, "_atexit_close", None)
+        if atexit_cb is not None:
+            atexit.unregister(atexit_cb)
         if self._executor is not None:
             try:
                 self._executor.shutdown(wait=False, cancel_futures=True)
@@ -644,6 +597,115 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             stream_output=True,
         )
 
+    def _maybe_recover_kueue_feature_gates(
+        self,
+        base_dst: Path,
+        fg_state: dict[str, bool],
+    ) -> None:
+        """Inspect crashed Kueue pods and strip any feature gate rejected by a custom/newer Kueue image."""
+        if not fg_state:
+            return
+        try:
+            pods_proc = self.host_kubectl(
+                [
+                    "-n",
+                    self.chamber_namespace,
+                    "get",
+                    "pods",
+                    "-l",
+                    "app.kubernetes.io/component=kueue-controller-manager",
+                    "-o",
+                    "json",
+                ],
+                check=False,
+                timeout=20.0,
+            )
+        except subprocess.TimeoutExpired:
+            pods_proc = None
+        rejected_gates: set[str] = set()
+        if pods_proc is not None and pods_proc.returncode == 0 and pods_proc.stdout:
+            try:
+                pod_items = json.loads(pods_proc.stdout).get("items") or []
+            except json.JSONDecodeError:
+                pod_items = []
+            for p_it in pod_items:
+                p_name = str(((p_it.get("metadata") or {}).get("name")) or "")
+                if not p_name or (p_it.get("metadata") or {}).get("deletionTimestamp"):
+                    continue
+                c_statuses = ((p_it.get("status") or {}).get("containerStatuses")) or []
+                crashed = False
+                use_prev = False
+                for cs in c_statuses:
+                    st_c = cs.get("state") or {}
+                    last_c = cs.get("lastState") or {}
+                    term_cur = st_c.get("terminated") or {}
+                    term_prev = last_c.get("terminated") or {}
+                    wait_cur = st_c.get("waiting") or {}
+                    if term_cur and int(term_cur.get("exitCode") or 0) != 0:
+                        crashed = True
+                    elif wait_cur.get("reason") in ("CrashLoopBackOff", "Error") and term_prev:
+                        crashed = True
+                        use_prev = True
+                if not crashed:
+                    continue
+                log_args = ["-n", self.chamber_namespace, "logs", p_name, "-c", "manager", "--tail=80"]
+                if use_prev:
+                    log_args.append("--previous")
+                try:
+                    log_proc = self.host_kubectl(log_args, check=False, timeout=15.0)
+                except subprocess.TimeoutExpired:
+                    continue
+                log_txt = f"{log_proc.stdout or ''}\n{log_proc.stderr or ''}"
+                for m_unrec in re.finditer(r"unrecognized feature gate:\s*([A-Za-z0-9_]+)", log_txt):
+                    if m_unrec.group(1) in fg_state:
+                        rejected_gates.add(m_unrec.group(1))
+                for m_lock in re.finditer(r"cannot set feature gate\s+([A-Za-z0-9_]+)", log_txt):
+                    if m_lock.group(1) in fg_state:
+                        rejected_gates.add(m_lock.group(1))
+        if rejected_gates:
+            dropped_list = ", ".join(sorted(rejected_gates))
+            print(
+                f"WARN: Chamber Kueue image rejected featureGate(s) [{dropped_list}]; "
+                "stripping from kueue-manager-config and restarting kueue-controller-manager...",
+                flush=True,
+            )
+            for rg in rejected_gates:
+                fg_state.pop(rg, None)
+            self._patch_kueue_feature_gates_config(
+                base_dst,
+                fg_state,
+                kueue_build_dir=self.kueue_build_dir,
+                allow_unknown=bool(self.kueue_image and not self.kueue_build_dir),
+                emit_warnings=False,
+            )
+            cfg_file = base_dst / "config" / "controller_manager_config.yaml"
+            if cfg_file.is_file():
+                updated_cfg = cfg_file.read_text(encoding="utf-8")
+                self._rendered_controller_manager_config_yaml = updated_cfg
+                cm_patch = json.dumps({"data": {"controller_manager_config.yaml": updated_cfg}})
+                self.host_kubectl(
+                    [
+                        "-n",
+                        self.chamber_namespace,
+                        "patch",
+                        "configmap",
+                        "kueue-manager-config",
+                        "--type=merge",
+                        "-p",
+                        cm_patch,
+                    ],
+                    stream_output=True,
+                )
+            else:
+                self.host_kubectl(
+                    ["apply", "--server-side", "--force-conflicts", "-k", str(base_dst)],
+                    stream_output=True,
+                )
+            self.host_kubectl(
+                ["-n", self.chamber_namespace, "rollout", "restart", "deployment/kueue-controller-manager"],
+                stream_output=True,
+            )
+
     def _wait_for_kueue_rollout_with_fg_recovery(
         self,
         base_dst: Path,
@@ -667,107 +729,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                     f"Chamber deployment in '{self.chamber_namespace}' cancelled during Kueue rollout wait."
                 )
 
-            if fg_state:
-                try:
-                    pods_proc = self.host_kubectl(
-                        [
-                            "-n",
-                            self.chamber_namespace,
-                            "get",
-                            "pods",
-                            "-l",
-                            "app.kubernetes.io/component=kueue-controller-manager",
-                            "-o",
-                            "json",
-                        ],
-                        check=False,
-                        timeout=20.0,
-                    )
-                except subprocess.TimeoutExpired:
-                    pods_proc = None
-                rejected_gates: set[str] = set()
-                if pods_proc is not None and pods_proc.returncode == 0 and pods_proc.stdout:
-                    try:
-                        pod_items = json.loads(pods_proc.stdout).get("items") or []
-                    except json.JSONDecodeError:
-                        pod_items = []
-                    for p_it in pod_items:
-                        p_name = str(((p_it.get("metadata") or {}).get("name")) or "")
-                        if not p_name or (p_it.get("metadata") or {}).get("deletionTimestamp"):
-                            continue
-                        c_statuses = ((p_it.get("status") or {}).get("containerStatuses")) or []
-                        crashed = False
-                        use_prev = False
-                        for cs in c_statuses:
-                            st_c = cs.get("state") or {}
-                            last_c = cs.get("lastState") or {}
-                            term_cur = st_c.get("terminated") or {}
-                            term_prev = last_c.get("terminated") or {}
-                            wait_cur = st_c.get("waiting") or {}
-                            if term_cur and int(term_cur.get("exitCode") or 0) != 0:
-                                crashed = True
-                            elif wait_cur.get("reason") in ("CrashLoopBackOff", "Error") and term_prev:
-                                crashed = True
-                                use_prev = True
-                        if not crashed:
-                            continue
-                        log_args = ["-n", self.chamber_namespace, "logs", p_name, "-c", "manager", "--tail=80"]
-                        if use_prev:
-                            log_args.append("--previous")
-                        try:
-                            log_proc = self.host_kubectl(log_args, check=False, timeout=15.0)
-                        except subprocess.TimeoutExpired:
-                            continue
-                        log_txt = f"{log_proc.stdout or ''}\n{log_proc.stderr or ''}"
-                        for m_unrec in re.finditer(r"unrecognized feature gate:\s*([A-Za-z0-9_]+)", log_txt):
-                            if m_unrec.group(1) in fg_state:
-                                rejected_gates.add(m_unrec.group(1))
-                        for m_lock in re.finditer(r"cannot set feature gate\s+([A-Za-z0-9_]+)", log_txt):
-                            if m_lock.group(1) in fg_state:
-                                rejected_gates.add(m_lock.group(1))
-                if rejected_gates:
-                    dropped_list = ", ".join(sorted(rejected_gates))
-                    print(
-                        f"WARN: Chamber Kueue image rejected featureGate(s) [{dropped_list}]; "
-                        "stripping from kueue-manager-config and restarting kueue-controller-manager...",
-                        flush=True,
-                    )
-                    for rg in rejected_gates:
-                        fg_state.pop(rg, None)
-                    self._patch_kueue_feature_gates_config(
-                        base_dst,
-                        fg_state,
-                        kueue_build_dir=self.kueue_build_dir,
-                        allow_unknown=bool(self.kueue_image and not self.kueue_build_dir),
-                        emit_warnings=False,
-                    )
-                    cfg_file = base_dst / "config" / "controller_manager_config.yaml"
-                    if cfg_file.is_file():
-                        updated_cfg = cfg_file.read_text(encoding="utf-8")
-                        self._rendered_controller_manager_config_yaml = updated_cfg
-                        cm_patch = json.dumps({"data": {"controller_manager_config.yaml": updated_cfg}})
-                        self.host_kubectl(
-                            [
-                                "-n",
-                                self.chamber_namespace,
-                                "patch",
-                                "configmap",
-                                "kueue-manager-config",
-                                "--type=merge",
-                                "-p",
-                                cm_patch,
-                            ],
-                            stream_output=True,
-                        )
-                    else:
-                        self.host_kubectl(
-                            ["apply", "--server-side", "--force-conflicts", "-k", str(base_dst)],
-                            stream_output=True,
-                        )
-                    self.host_kubectl(
-                        ["-n", self.chamber_namespace, "rollout", "restart", "deployment/kueue-controller-manager"],
-                        stream_output=True,
-                    )
+            self._maybe_recover_kueue_feature_gates(base_dst, fg_state)
             if cancel_event is not None:
                 if cancel_event.wait(2.0):
                     raise ChamberDeployCancelledError(
@@ -783,6 +745,77 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
 
         # Final standard rollout check to surface kubectl's exact status error on timeout.
         self._wait_rollout_status("deployment/kueue-controller-manager", timeout_sec=30.0)
+
+    def _list_host_deployments_by_name(self) -> dict[str, dict[str, Any]] | None:
+        """Fetch all Deployments in this chamber namespace via a single `kubectl get deployments -o json` call."""
+        try:
+            dep_proc = self.host_kubectl(
+                ["-n", self.chamber_namespace, "get", "deployments", "-o", "json"],
+                check=False,
+                timeout=20.0,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+        if dep_proc is None or dep_proc.returncode != 0 or not dep_proc.stdout:
+            return None
+        try:
+            payload = json.loads(dep_proc.stdout)
+        except json.JSONDecodeError:
+            return None
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return None
+        by_name: dict[str, dict[str, Any]] = {}
+        for item in items:
+            if isinstance(item, dict):
+                name = str(((item.get("metadata") or {}).get("name")) or "")
+                if name:
+                    by_name[name] = item
+        return by_name
+
+    def _wait_for_all_chamber_deployments(
+        self,
+        base_dst: Path,
+        active_fg: dict[str, bool],
+        *,
+        cancel_event: threading.Event | None = None,
+        timeout_sec: float = 300.0,
+    ) -> None:
+        """Poll all chamber Deployments via a single `kubectl get deployments -o json` call per tick."""
+        expected_names = [dep.split("/", 1)[1] if "/" in dep else dep for dep in CHAMBER_DEPLOYMENTS]
+        fg_state = dict(active_fg)
+        deadline = time.monotonic() + timeout_sec
+        unready: list[str] = list(expected_names)
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ChamberDeployCancelledError(
+                    f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for Deployments."
+                )
+            by_name = self._list_host_deployments_by_name()
+            if by_name is not None:
+                unready = [name for name in expected_names if not _is_deployment_ready(by_name.get(name) or {})]
+                if not unready:
+                    return
+                if "kueue-controller-manager" in unready and fg_state:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ChamberDeployCancelledError(
+                            f"Chamber deployment in '{self.chamber_namespace}' cancelled during Kueue rollout wait."
+                        )
+                    self._maybe_recover_kueue_feature_gates(base_dst, fg_state)
+            if cancel_event is not None:
+                if cancel_event.wait(2.0):
+                    raise ChamberDeployCancelledError(
+                        f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for Deployments."
+                    )
+            else:
+                time.sleep(2.0)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise ChamberDeployCancelledError(
+                f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for Deployments."
+            )
+        target_dep = f"deployment/{unready[0]}" if unready else CHAMBER_DEPLOYMENTS[0]
+        self._wait_rollout_status(target_dep, timeout_sec=30.0)
 
     def _wait_for_deployment_rollout_cancellable(
         self,
@@ -885,31 +918,12 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             flush=True,
         )
 
-        local_cancel = threading.Event()
-        eff_cancel: Any = (
-            _CompositeCancelEvent(cancel_event, local_cancel)
-            if cancel_event is not None
-            else local_cancel
+        self._wait_for_all_chamber_deployments(
+            base_dst,
+            eff_fg_log,
+            cancel_event=cancel_event,
+            timeout_sec=300.0,
         )
-
-        def _wait_one_deployment(dep: str) -> None:
-            if eff_cancel.is_set():
-                raise ChamberDeployCancelledError(
-                    f"Chamber deployment in '{self.chamber_namespace}' cancelled."
-                )
-            if dep == "deployment/kueue-controller-manager" and eff_fg_log:
-                self._wait_for_kueue_rollout_with_fg_recovery(base_dst, eff_fg_log, cancel_event=eff_cancel)
-                return
-            self._wait_for_deployment_rollout_cancellable(dep, cancel_event=eff_cancel, timeout_sec=300.0)
-
-        with ThreadPoolExecutor(max_workers=len(CHAMBER_DEPLOYMENTS)) as pool:
-            futs = [pool.submit(_wait_one_deployment, dep) for dep in CHAMBER_DEPLOYMENTS]
-            try:
-                for fut in as_completed(futs):
-                    fut.result()
-            except BaseException:
-                local_cancel.set()
-                raise
 
     def write_local_kubeconfig(
         self,
@@ -1069,7 +1083,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         interval_sec = parsed_interval if (parsed_interval is not None and parsed_interval > 0.0) else 10.0
         max_wait = max(3.0, interval_sec + 5.0)
         poll_step = min(1.0, max(0.1, interval_sec))
-        path = "/api/v1/query?query=timestamp(up%7Bjob%3D%22kueue-metrics%22%7D)"
+        path = "/api/v1/query?query=timestamp(up%7Bjob%3D%22kueue-metrics%22%7D%3D%3D1)"
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         def _get_last_scrape_ts() -> float:
@@ -1090,19 +1104,19 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 return float(res[0]["value"][1])
             return 0.0
 
-        deadline = time.time() + max_wait
+        deadline = time.monotonic() + max_wait
         last_ts = 0.0
         while True:
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 break
             last_ts = _get_last_scrape_ts()
             if last_ts >= target_epoch:
                 break
-            remaining = deadline - time.time()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             time.sleep(min(poll_step, remaining))
-        return int(max(target_epoch, last_ts, time.time()))
+        return int(math.ceil(max(target_epoch, last_ts, time.time())))
 
     def run_kueue_metrics_report(
         self,
@@ -1136,9 +1150,9 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             self.ensure_prometheus_connection()
             if wait_for_scrape:
                 print("==> Waiting for final Prometheus scrape of Kueue metrics...", flush=True)
-                query_end_epoch = self.wait_for_prometheus_scrape(end_epoch)
+                query_end_epoch = float(self.wait_for_prometheus_scrape(end_epoch))
             else:
-                query_end_epoch = int(max(start_epoch + 1, end_epoch))
+                query_end_epoch = float(max(start_epoch + 1.0, math.ceil(end_epoch)))
 
             cmd = [
                 sys.executable,
@@ -1156,7 +1170,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 "--end-epoch",
                 f"{max(start_epoch, end_epoch):.3f}",
                 "--query-end-epoch",
-                str(int(query_end_epoch)),
+                f"{query_end_epoch:.3f}",
                 "--jobset-count",
                 str(jobset_count),
                 "--total-pods",
@@ -1545,7 +1559,7 @@ def query_cluster_status(
                     else:
                         pend_cnt += 1
                 snap.raw_workloads = top_level_workloads
-                if scoped_items:
+                if ns_filter is not None or scoped_items:
                     snap.workloads_admitted = adm_cnt
                     snap.workloads_quota_reserved = quota_res_cnt
                     snap.workloads_pending = pend_cnt

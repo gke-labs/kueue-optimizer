@@ -17,11 +17,12 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import http.client
 import json
+import math
 import re
 import ssl
 import subprocess
@@ -431,16 +432,21 @@ class ChamberK8sClientMixin:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _escape_ere(value: str) -> str:
+        """Escape POSIX ERE metacharacters without escaping '-' (undefined outside [...] on BSD/macOS pkill)."""
+        return re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", value)
+
     def _pkill_chamber_port_forward(self, service: str, port_mapping: str | None = None) -> bool:
         """Terminate stale kubectl port-forward processes strictly matching this chamber's exact namespace.
 
         Returns True if pkill signalled at least one matching process (exit code 0), False otherwise.
         """
-        ns = re.escape(self.chamber_namespace)
-        svc = re.escape(service)
+        ns = self._escape_ere(self.chamber_namespace)
+        svc = self._escape_ere(service)
         pattern = rf"(^|/)kubectl -n {ns} port-forward (--address [^ ]+ )?svc/{svc}"
         if port_mapping:
-            pattern += rf" {re.escape(port_mapping)}( --address [^ ]+)?$"
+            pattern += rf" {self._escape_ere(port_mapping)}( --address [^ ]+)?$"
         else:
             pattern += r"( |$)"
         try:
@@ -595,14 +601,21 @@ class ChamberK8sClientMixin:
         max_attempts: int | None = None,
         timeout: float = 30.0,
         allow_reconnect: bool = True,
+        retry_non_idempotent: bool = False,
     ) -> tuple[int, bytes]:
-        """Perform a direct HTTPS request against the KWOK kube-apiserver with optional auto-reconnect."""
+        """Perform a direct HTTPS request against the KWOK kube-apiserver with optional auto-reconnect.
+
+        Retries transient HTTP 5xx and post-connect transport errors only for idempotent methods
+        (non-POST) unless `retry_non_idempotent=True`. HTTP 429 and pre-connect ConnectionRefusedError
+        may still retry safely because the request was not committed by the server.
+        """
         hdrs = {"Accept": "application/json", "Connection": "keep-alive" if allow_reconnect else "close"}
         if content_type:
             hdrs["Content-Type"] = content_type
         if headers:
             hdrs.update(headers)
         attempts = max(1, int(max_attempts)) if max_attempts is not None else (6 if allow_reconnect else 1)
+        can_retry_after_send = method.upper() != "POST" or bool(retry_non_idempotent)
         for attempt in range(attempts):
             conn: http.client.HTTPSConnection | None = None
             dedicated_conn = not allow_reconnect
@@ -619,9 +632,22 @@ class ChamberK8sClientMixin:
                 conn.request(method, path, body=body, headers=hdrs)
                 resp = conn.getresponse()
                 data = resp.read()
-                if resp.status in (429, 500, 502, 503, 504) and attempt < attempts - 1:
-                    time.sleep(min(2.0, 0.25 * (attempt + 1)))
-                    continue
+                if attempt < attempts - 1:
+                    if resp.status == 429:
+                        delay = min(2.0, 0.25 * (attempt + 1))
+                        raw_ra = resp.getheader("Retry-After") if hasattr(resp, "getheader") else None
+                        if raw_ra:
+                            try:
+                                ra_sec = float(str(raw_ra).strip())
+                                if math.isfinite(ra_sec) and ra_sec >= 0.0:
+                                    delay = min(5.0, ra_sec)
+                            except (TypeError, ValueError):
+                                pass
+                        time.sleep(delay)
+                        continue
+                    if resp.status in (500, 502, 503, 504) and can_retry_after_send:
+                        time.sleep(min(2.0, 0.25 * (attempt + 1)))
+                        continue
                 return resp.status, data
             except Exception as exc:
                 if conn is not None:
@@ -635,7 +661,10 @@ class ChamberK8sClientMixin:
                             conns_set.discard(conn)
                 if not dedicated_conn:
                     self._tls_local.conn = None
-                if attempt == attempts - 1:
+                can_retry_exc = (attempt < attempts - 1) and (
+                    can_retry_after_send or isinstance(exc, ConnectionRefusedError)
+                )
+                if not can_retry_exc:
                     if body:
                         safe_body = _redact_obj_for_logging(body, path=path)
                         pretty_body = obj_to_pretty_yaml(safe_body).rstrip()
@@ -775,16 +804,46 @@ class ChamberK8sClientMixin:
                 self._format_k8s_api_error("SSA PATCH", path, status, data, obj=doc)
             )
 
-    def ssa_apply_node_status(self, node_doc: dict[str, Any]) -> None:
-        """Ensure Node .status.allocatable and .status.capacity match node_doc."""
+    def ssa_apply_node_status(
+        self,
+        node_doc: dict[str, Any],
+        *,
+        stale_alloc_keys: Iterable[str] = (),
+        stale_cap_keys: Iterable[str] = (),
+    ) -> None:
+        """Ensure Node .status.allocatable and .status.capacity match node_doc, clearing stale keys."""
         name = node_doc["metadata"]["name"]
+        stale_alloc = tuple(k for k in stale_alloc_keys if k)
+        stale_cap = tuple(k for k in stale_cap_keys if k)
+        if stale_alloc or stale_cap:
+            rm_status: dict[str, dict[str, None]] = {}
+            if stale_alloc:
+                rm_status["allocatable"] = {k: None for k in stale_alloc}
+            if stale_cap:
+                rm_status["capacity"] = {k: None for k in stale_cap}
+            merge_path = f"/api/v1/nodes/{name}/status"
+            merge_doc = {"status": rm_status}
+            st_rm, data_rm = self.api_request(
+                "PATCH",
+                merge_path,
+                body=json.dumps(merge_doc).encode("utf-8"),
+                headers={"Content-Type": "application/merge-patch+json"},
+            )
+            if st_rm < 200 or st_rm >= 300:
+                raise RuntimeError(
+                    self._format_k8s_api_error("MERGE PATCH", merge_path, st_rm, data_rm, obj=merge_doc)
+                )
+
+        node_st = node_doc.get("status") or {}
+        alloc = node_st.get("allocatable") or {}
+        cap = node_st.get("capacity") or alloc
         status_doc = {
             "apiVersion": "v1",
             "kind": "Node",
             "metadata": {"name": name},
             "status": {
-                "allocatable": node_doc["status"]["allocatable"],
-                "capacity": node_doc["status"]["capacity"],
+                "allocatable": alloc,
+                "capacity": cap,
             },
         }
         path = f"/api/v1/nodes/{name}/status?fieldManager=kueue-optimizer-runner&force=true"
@@ -1199,9 +1258,14 @@ class ChamberK8sClientMixin:
                 self.ssa_apply_doc(patch_doc)
 
     def clear_workload_namespace(self, delete_sample_cq: bool = True) -> None:
-        self.api_delete(f"/apis/jobset.x-k8s.io/v1alpha2/namespaces/{self.workload_namespace}/jobsets")
-        self.api_delete(f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{self.workload_namespace}/workloads")
-        self.api_delete(f"/api/v1/namespaces/{self.workload_namespace}/pods")
+        ns = self.workload_namespace
+        self.api_delete(f"/apis/jobset.x-k8s.io/v1alpha2/namespaces/{ns}/jobsets")
+        self.api_delete(f"/apis/apps/v1/namespaces/{ns}/deployments")
+        self.api_delete(f"/apis/apps/v1/namespaces/{ns}/statefulsets")
+        self.api_delete(f"/apis/apps/v1/namespaces/{ns}/replicasets")
+        self.api_delete(f"/apis/batch/v1/namespaces/{ns}/jobs")
+        self.api_delete(f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns}/workloads")
+        self.api_delete(f"/api/v1/namespaces/{ns}/pods")
         if delete_sample_cq:
             self.api_delete("/apis/kueue.x-k8s.io/v1beta2/clusterqueues/cluster-queue")
 
@@ -1286,6 +1350,9 @@ class ChamberK8sClientMixin:
                 flush=True,
             )
 
+        def _stale_res_keys(actual: dict[str, Any], expected: dict[str, Any]) -> tuple[str, ...]:
+            return tuple(sorted(k for k in actual if k not in expected and k != "ephemeral-storage"))
+
         # Immediately stamp Ready=False + full allocatable/capacity onto t0 NotReady nodes (skipped by node-initialize).
         if unhealthy_t0_names:
             now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -1293,10 +1360,20 @@ class ChamberK8sClientMixin:
             def _stamp_unhealthy(u_name: str) -> None:
                 u_doc = nodes_by_name[u_name]
                 u_st = u_doc.get("status") or {}
+                exp_alloc = dict(u_st.get("allocatable") or {})
+                exp_cap = dict(u_st.get("capacity") or exp_alloc)
+                ex_nd = existing_nodes_by_name.get(u_name) or {}
+                ex_st = ex_nd.get("status") or {}
+                alloc_patch: dict[str, Any] = dict(exp_alloc)
+                for sk in _stale_res_keys(ex_st.get("allocatable") or {}, exp_alloc):
+                    alloc_patch[sk] = None
+                cap_patch: dict[str, Any] = dict(exp_cap)
+                for sk in _stale_res_keys(ex_st.get("capacity") or {}, exp_cap):
+                    cap_patch[sk] = None
                 status_patch = {
                     "status": {
-                        "allocatable": u_st.get("allocatable") or {},
-                        "capacity": u_st.get("capacity") or u_st.get("allocatable") or {},
+                        "allocatable": alloc_patch,
+                        "capacity": cap_patch,
                         "nodeInfo": u_st.get("nodeInfo") or {},
                         "phase": "Running",
                         "conditions": [
@@ -1311,12 +1388,17 @@ class ChamberK8sClientMixin:
                         ],
                     }
                 }
-                self.api_request(
+                patch_path = f"/api/v1/nodes/{u_name}/status"
+                st_patch, raw_patch = self.api_request(
                     "PATCH",
-                    f"/api/v1/nodes/{u_name}/status",
+                    patch_path,
                     body=json.dumps(status_patch).encode("utf-8"),
                     headers={"Content-Type": "application/merge-patch+json"},
                 )
+                if st_patch < 200 or st_patch >= 300:
+                    raise RuntimeError(
+                        self._format_k8s_api_error("MERGE PATCH", patch_path, st_patch, raw_patch, obj=status_patch)
+                    )
 
             sorted_unhealthy = sorted(unhealthy_t0_names)
             if len(sorted_unhealthy) == 1:
@@ -1328,7 +1410,7 @@ class ChamberK8sClientMixin:
 
         stale_deleted = not remove_stale
         deadline = time.monotonic() + timeout_sec
-        nodes_needing_status_patch: list[dict[str, Any]] = []
+        nodes_needing_status_patch: list[tuple[dict[str, Any], tuple[str, ...], tuple[str, ...]]] = []
         while time.monotonic() < deadline:
             st, raw = self.api_request("GET", "/api/v1/nodes")
             if st == 200 and raw:
@@ -1362,18 +1444,28 @@ class ChamberK8sClientMixin:
                         continue
                     st_obj = it.get("status", {}) or {}
                     conds = {c.get("type"): c.get("status") for c in (st_obj.get("conditions") or [])}
+                    expected_st = nodes_by_name[nname].get("status") or {}
+                    expected_alloc = expected_st.get("allocatable") or {}
+                    expected_cap = expected_st.get("capacity") or expected_alloc
+                    alloc = st_obj.get("allocatable") or {}
+                    cap = st_obj.get("capacity") or {}
+                    stale_alloc = _stale_res_keys(alloc, expected_alloc)
+                    stale_cap = _stale_res_keys(cap, expected_cap) if cap else ()
+                    needs_status_patch = (
+                        bool(stale_alloc)
+                        or bool(stale_cap)
+                        or any(str(alloc.get(k)) != str(v) for k, v in expected_alloc.items())
+                        or (bool(cap) and any(str(cap.get(k)) != str(v) for k, v in expected_cap.items()))
+                    )
                     if nname in unhealthy_t0_names:
-                        present_unhealthy_count += 1
-                        alloc = st_obj.get("allocatable") or {}
-                        expected_alloc = nodes_by_name[nname]["status"]["allocatable"]
-                        if any(str(alloc.get(k)) != str(v) for k, v in expected_alloc.items()):
-                            nodes_needing_status_patch.append(nodes_by_name[nname])
+                        if conds.get("Ready") == "False":
+                            present_unhealthy_count += 1
+                            if needs_status_patch:
+                                nodes_needing_status_patch.append((nodes_by_name[nname], stale_alloc, stale_cap))
                     elif conds.get("Ready") == "True":
                         ready_healthy_count += 1
-                        alloc = st_obj.get("allocatable") or {}
-                        expected_alloc = nodes_by_name[nname]["status"]["allocatable"]
-                        if any(str(alloc.get(k)) != str(v) for k, v in expected_alloc.items()):
-                            nodes_needing_status_patch.append(nodes_by_name[nname])
+                        if needs_status_patch:
+                            nodes_needing_status_patch.append((nodes_by_name[nname], stale_alloc, stale_cap))
 
                 if ready_healthy_count >= len(healthy_t0_names) and present_unhealthy_count >= len(unhealthy_t0_names):
                     break
@@ -1386,7 +1478,15 @@ class ChamberK8sClientMixin:
 
         if nodes_needing_status_patch:
             pool = self._get_executor()
-            futs = [pool.submit(self.ssa_apply_node_status, nd) for nd in nodes_needing_status_patch]
+            futs = [
+                pool.submit(
+                    self.ssa_apply_node_status,
+                    nd,
+                    stale_alloc_keys=s_alloc,
+                    stale_cap_keys=s_cap,
+                )
+                for nd, s_alloc, s_cap in nodes_needing_status_patch
+            ]
             for fut in as_completed(futs):
                 fut.result()
 

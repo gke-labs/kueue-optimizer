@@ -145,6 +145,7 @@ def _cmd_delete(mgr: ChamberManager, image_target: str, run_gc: bool = True) -> 
     repo = repo_path.strip("/")
     if not repo:
         raise RuntimeError(f"Could not parse repository from '{image_target}'. Expected '<repo>:<tag>'.")
+    mgr.ensure_registry_connection(timeout_sec=30.0)
     tag = qual or "latest"
     digest = tag if tag.startswith("sha256:") else mgr.fetch_registry_manifest_digest(repo, tag)
     if not digest:
@@ -298,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
                         "-n",
                         mgr.chamber_namespace,
                         "port-forward",
+                        "--address",
+                        "127.0.0.1",
                         "svc/kwok-registry",
                         f"{mgr.registry_port}:5000",
                     ],

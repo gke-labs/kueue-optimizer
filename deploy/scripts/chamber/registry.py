@@ -87,6 +87,22 @@ def _wait_localhost_port_free(port: int, wait_sec: float = 1.5) -> bool:
         time.sleep(0.1)
 
 
+def _remove_ephemeral_docker_tag(image_ref: str) -> None:
+    """Best-effort cleanup of ephemeral localhost:<port>/... Docker tags created during chamber push/build."""
+    if not image_ref:
+        return
+    try:
+        subprocess.run(
+            ["docker", "rmi", image_ref],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30.0,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        pass
+
+
 class ChamberRegistryMixin:
     """Mixin providing per-chamber in-memory kwok-registry staging, image push/build, and GC."""
 
@@ -97,9 +113,23 @@ class ChamberRegistryMixin:
         try:
             proc = self.host_kubectl(["get", "svc", "-A", "-o", "json"], check=False, timeout=15.0)
             if proc.returncode != 0 or not proc.stdout:
+                err_msg = (proc.stderr or "").strip()
+                if err_msg:
+                    print(
+                        f"WARN: Could not list host cluster Services to check NodePort collisions "
+                        f"(keeping registry port {self.registry_port}): {err_msg.splitlines()[0]}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 return self.registry_port
             data = json.loads(proc.stdout)
-        except Exception:
+        except Exception as exc:
+            print(
+                f"WARN: Failed to inspect host cluster Services for NodePort collisions "
+                f"(keeping registry port {self.registry_port}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
             return self.registry_port
 
         other_used_nodeports: dict[int, str] = {}
@@ -318,9 +348,11 @@ class ChamberRegistryMixin:
 
         clean_repo = repo.strip("/ ") or "kueue"
         target_ref = f"localhost:{self.registry_port}/{clean_repo}:{clean_tag}"
+        tagged_local = False
         try:
             if source_image.strip() != target_ref:
                 subprocess.run(["docker", "tag", source_image.strip(), target_ref], check=True, timeout=60.0)
+                tagged_local = True
 
             print(
                 f"==> Pushing '{source_image}' -> per-chamber in-memory registry '{target_ref}' "
@@ -332,6 +364,9 @@ class ChamberRegistryMixin:
             raise DockerUnavailableError(
                 f"Docker CLI ('docker') is required to push local image '{source_image}' to '{target_ref}'."
             ) from exc
+        finally:
+            if tagged_local:
+                _remove_ephemeral_docker_tag(target_ref)
         digest = ""
         try:
             digest = self.fetch_registry_manifest_digest(clean_repo, clean_tag)
@@ -372,18 +407,23 @@ class ChamberRegistryMixin:
             f"==> Building ad-hoc Kueue image from '{src_path}' -> '{local_tag}'...",
             flush=True,
         )
+        built_local = False
         try:
             subprocess.run(cmd, check=True, timeout=900.0)
+            built_local = True
+            return self.push_image_to_chamber_registry(
+                source_image=local_tag,
+                repo="kueue",
+                tag=clean_tag,
+                stage_if_needed=False,
+            )
         except FileNotFoundError as exc:
             raise DockerUnavailableError(
                 f"Docker CLI ('docker') is required to build Kueue from '{src_path}'."
             ) from exc
-        return self.push_image_to_chamber_registry(
-            source_image=local_tag,
-            repo="kueue",
-            tag=clean_tag,
-            stage_if_needed=False,
-        )
+        finally:
+            if built_local:
+                _remove_ephemeral_docker_tag(local_tag)
 
     def _check_if_kueue_image_is_local(self, raw_img: str, reg_host: str) -> bool:
         """Return True if raw_img exists in the local Docker daemon, failing fast for unqualified local refs."""

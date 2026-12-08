@@ -426,6 +426,9 @@ def ensure_pki_dir(
 ) -> tuple[Path, str]:
     """Ensure PKI files exist in target_pki_dir by picking from cluster or generating ad-hoc."""
     if all((target_pki_dir / k).exists() for k in PKI_REQUIRED_KEYS):
+        token_path = target_pki_dir / "token.csv"
+        if not token_path.exists():
+            _write_file_mode(token_path, METRICS_TOKEN_CSV.encode("utf-8"), _pki_file_mode("token.csv"))
         return target_pki_dir, "cached"
     if prefer_cluster and fetch_pki_from_cluster(chamber_namespace, target_pki_dir):
         return target_pki_dir, "cluster"
