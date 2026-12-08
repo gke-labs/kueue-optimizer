@@ -36,7 +36,7 @@ Instead of experimenting on a live GPU/TPU cluster or waiting hours for real job
 
 ## Traces & Experiments (Safe Local Workspaces)
 
-Two top-level directories are ignored by Git (via [`.gitignore`](.gitignore)) so captured production data, private metrics, dictionaries, and experiment outputs do not leak accidentally. Note that `.gitignore` only prevents accidental Git commits: in the prompt-driven flow, the AI coding agent reads the trace files, so plaintext workload, queue, and namespace names and labels are sent to the configured model provider. Scrape with `--full-anonymization` (keeping the local dictionary file outside `--output-dir`) whenever you do not want those identifiers sent to the model provider.
+Two top-level directories are ignored by Git (via [`.gitignore`](.gitignore)) so captured production data, private metrics, dictionaries, and experiment outputs do not leak accidentally. Note that `.gitignore` only prevents accidental Git commits: in the prompt-driven flow, the AI coding agent reads the trace files, so plaintext workload, queue, namespace, node, and topology names and labels are sent to the configured model provider. Scrape with `--full-anonymization` (keeping the local dictionary file outside `--output-dir`) whenever you do not want those identifiers sent to the model provider.
 
 - **[`my-scrapes/`](my-scrapes/README.md) — Captured cluster traces:** A trace is a portable directory of three JSON Lines files captured by the read-only Go `cluster-scraper` (or generated synthetically):
   - **`infra.json`** — Nodes, namespaces, topologies, resource flavors, cohorts, queues, optional Kueue `Configuration`, node failures, and initial `t0` running pods.

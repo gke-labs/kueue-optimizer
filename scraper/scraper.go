@@ -793,6 +793,10 @@ func (s *Scraper) pruneDeletedPodUIDsLocked(now time.Time) {
 type initialStartupSnapshot struct {
 	configPayload      map[string]any
 	hasConfig          bool
+	nodes              []corev1.Node
+	nodesStart         time.Time
+	nodesRV            string
+	hasNodes           bool
 	namespaces         []corev1.Namespace
 	namespacesStart    time.Time
 	namespacesRV       uint64
@@ -812,6 +816,10 @@ type initialStartupSnapshot struct {
 	resourceFlavorsAt  time.Time
 	resourceFlavorsRV  string
 	hasResourceFlavors bool
+	topologies         []kueuev1beta2.Topology
+	topologiesAt       time.Time
+	topologiesRV       string
+	hasTopologies      bool
 	workloads          []kueuev1beta2.Workload
 	workloadsRV        string
 	jobSets            []jobsetv1alpha2.JobSet
@@ -953,6 +961,15 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 		} else if err != nil {
 			log.Printf("WARN failed to list Namespaces at startup: %v", err)
 		}
+
+		snap.nodesStart = time.Now().UTC()
+		if nodeList, err := s.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{}); err == nil && nodeList != nil {
+			snap.nodes = nodeList.Items
+			snap.nodesRV = nodeList.ResourceVersion
+			snap.hasNodes = true
+		} else if err != nil {
+			log.Printf("WARN failed to list Nodes at startup: %v", err)
+		}
 	}
 
 	// 3. List Deployments, ReplicaSets, and Pods ONCE each and index ownership maps.
@@ -1092,6 +1109,20 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 				log.Printf("WARN failed to list ResourceFlavors at startup: %v", err)
 			}
 		}
+
+		snap.topologiesAt = time.Now().UTC()
+		if list, err := s.kueueClient.KueueV1beta2().Topologies().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+			s.clearUnavailable("Topology")
+			snap.topologies = list.Items
+			snap.topologiesRV = list.ResourceVersion
+			snap.hasTopologies = true
+		} else if err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+				s.logUnavailableOnce("Topology", "listing", err)
+			} else {
+				log.Printf("WARN failed to list Topologies at startup: %v", err)
+			}
+		}
 	}
 
 	s.registerProtectedNamesFromStartup(&snap)
@@ -1215,6 +1246,9 @@ func (s *Scraper) registerProtectedNamesFromStartup(snap *initialStartupSnapshot
 	if snap == nil || !isFullAnonymization(s.hasher) {
 		return
 	}
+	for i := range snap.nodes {
+		registerProtectedName(s.hasher, "Node", snap.nodes[i].Name)
+	}
 	for i := range snap.namespaces {
 		registerProtectedName(s.hasher, "Namespace", snap.namespaces[i].Name)
 	}
@@ -1237,7 +1271,14 @@ func (s *Scraper) registerProtectedNamesFromStartup(snap *initialStartupSnapshot
 		}
 	}
 	for i := range snap.resourceFlavors {
-		registerProtectedName(s.hasher, "ResourceFlavor", snap.resourceFlavors[i].Name)
+		rf := &snap.resourceFlavors[i]
+		registerProtectedName(s.hasher, "ResourceFlavor", rf.Name)
+		if rf.Spec.TopologyName != nil && *rf.Spec.TopologyName != "" {
+			registerProtectedName(s.hasher, "Topology", string(*rf.Spec.TopologyName))
+		}
+	}
+	for i := range snap.topologies {
+		registerProtectedName(s.hasher, "Topology", snap.topologies[i].Name)
 	}
 }
 
@@ -1359,8 +1400,9 @@ func (s *Scraper) Run(ctx context.Context) error {
 	}
 
 	// Emit initial infrastructure + scheduled pods once at startupTime (reusing pre-listed
-	// Namespaces, pre-fetched Kueue Configuration, and pre-listed Pods).
+	// Nodes, Namespaces, pre-fetched Kueue Configuration, and pre-listed Pods).
 	rVs := s.scrapeInitialInfraAt(runCtx, startupTime, snap)
+	snap.nodes = nil // Release pre-listed Node objects before watchers start.
 	if err := s.syncLogs(); err != nil {
 		return s.ioError()
 	}
@@ -1655,7 +1697,15 @@ func (s *Scraper) scrapeKueueInfraAt(ctx context.Context, now time.Time, snap *i
 
 func (s *Scraper) scrapeInitialInfraAt(ctx context.Context, now time.Time, snap initialStartupSnapshot) map[string]string {
 	out := make(map[string]string)
-	out["Node"], _ = s.scrapeNodes(ctx, now)
+	if snap.hasNodes {
+		startAt := snap.nodesStart
+		if startAt.IsZero() {
+			startAt = snapshotStartTime(now)
+		}
+		out["Node"] = s.reconcileNodesList(snap.nodes, now, startAt, snap.nodesRV)
+	} else {
+		out["Node"], _ = s.scrapeNodes(ctx, now)
+	}
 	if len(snap.namespaces) > 0 {
 		s.reconcileNamespacesList(snap.namespaces, now, snap.namespacesStart, snap.namespacesRV)
 	}
@@ -2096,11 +2146,33 @@ func reconcileInfraItems[T any](
 	return listRVOrZero(rv)
 }
 
+func (s *Scraper) reconcileNodesList(items []corev1.Node, now, listStartedAt time.Time, rv string) string {
+	return reconcileInfraItems(
+		s,
+		"Node",
+		now,
+		listStartedAt,
+		rv,
+		items,
+		func(list []corev1.Node) {
+			if !isFullAnonymization(s.hasher) {
+				return
+			}
+			for i := range list {
+				registerProtectedName(s.hasher, "Node", list[i].Name)
+			}
+		},
+		func(node *corev1.Node) (string, string, string, string, map[string]any, bool) {
+			return node.Name, node.Name, "", node.ResourceVersion, SanitizeNode(node, s.hasher), true
+		},
+	)
+}
+
 func (s *Scraper) scrapeNodes(ctx context.Context, now time.Time) (string, error) {
 	if s.kubeClient == nil {
 		return "", nil
 	}
-	return scrapeInfraList(
+	return scrapeInfraListWithReconcile(
 		s,
 		"Node",
 		now,
@@ -2111,8 +2183,8 @@ func (s *Scraper) scrapeNodes(ctx context.Context, now time.Time) (string, error
 			}
 			return list.Items, list.ResourceVersion, nil
 		},
-		func(node *corev1.Node) (string, string, string, string, map[string]any, bool) {
-			return node.Name, node.Name, "", node.ResourceVersion, SanitizeNode(node, s.hasher), true
+		func(items []corev1.Node, ts, listStartedAt time.Time, rv string) string {
+			return s.reconcileNodesList(items, ts, listStartedAt, rv)
 		},
 	)
 }
@@ -2941,6 +3013,9 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 				}
 				for i := range list {
 					registerProtectedName(s.hasher, "ResourceFlavor", list[i].Name)
+					if list[i].Spec.TopologyName != nil && *list[i].Spec.TopologyName != "" {
+						registerProtectedName(s.hasher, "Topology", string(*list[i].Spec.TopologyName))
+					}
 				}
 			},
 		}, func(snap *initialStartupSnapshot) ([]kueuev1beta2.ResourceFlavor, time.Time, string, bool) {
@@ -2957,7 +3032,17 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 			},
 			watch:    kc.Topologies().Watch,
 			sanitize: SanitizeTopology,
-		}, nil),
+			preRegister: func(list []kueuev1beta2.Topology) {
+				if !isFullAnonymization(s.hasher) {
+					return
+				}
+				for i := range list {
+					registerProtectedName(s.hasher, "Topology", list[i].Name)
+				}
+			},
+		}, func(snap *initialStartupSnapshot) ([]kueuev1beta2.Topology, time.Time, string, bool) {
+			return snap.topologies, snap.topologiesAt, snap.topologiesRV, snap.hasTopologies
+		}),
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.WorkloadPriorityClass, *kueuev1beta2.WorkloadPriorityClass]{
 			kind: "WorkloadPriorityClass",
 			list: func(ctx context.Context) ([]kueuev1beta2.WorkloadPriorityClass, string, error) {
@@ -6190,6 +6275,7 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 				continue
 			}
 			nName := un.Name
+			// Also matched under --full-anonymization (via fullAnonymizationHashedLabelKeys).
 			if s.hasher.ShouldHashLabel("kubernetes.io/hostname") {
 				nName = s.hasher.HashName(nName)
 			}

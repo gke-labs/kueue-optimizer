@@ -195,7 +195,7 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	fs.DurationVar(&duration, "duration", 0, "Optional total run duration (e.g. 5m; 0 runs until interrupted)")
 	fs.BoolVar(&hashNames, "hash-names", false, "Replace names of workloads, pods, jobs, jobsets, etc. and sensitive/workload label values with HMAC-SHA256 hashes (ephemeral per-run key or shared KUEUE_OPTIMIZER_HASH_SALT)")
 	fs.BoolVar(&sha256Names, "sha256-names", false, "Alias for --hash-names")
-	fs.BoolVar(&fullAnonymization, "full-anonymization", false, "Implies --hash-names and also anonymizes ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system Namespaces (updating all workload/queue/selector references)")
+	fs.BoolVar(&fullAnonymization, "full-anonymization", false, "Implies --hash-names and also anonymizes ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, non-system Namespaces, and node hostname/nodepool/reservation-name label values (updating all workload/queue/node/topology/selector references)")
 	fs.StringVar(&dictionaryFile, "dictionary-file", "", "Optional output path writing '<anonymized> <original>' mappings for later deanonymization; resolved relative to the current working directory and must not reside inside --output-dir (requires --hash-names or --full-anonymization)")
 	fs.StringVar(&pauseImage, "pause-image", DefaultPauseImage, "Pause container image used to replace container command lines")
 	fs.Var(&extraHashLabels, "extra-hash-labels", "Comma-separated additional list of label keys or <domain>/* patterns to hash when --hash-names or --full-anonymization is enabled (may be repeated)")
@@ -421,13 +421,14 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 		b.WriteString(fmt.Sprintf("  - Deanonymization Dictionary         : %s (mode 0600; NOT printed to logs)\n", cfg.DictionaryFile))
 	}
 	if cfg.FullAnonymization {
-		b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system Namespaces (plus queue/namespace labels & selectors)\n")
-		b.WriteString("  - Objects NEVER hashed (plain names) : Nodes, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters, and built-in system Namespaces (default, kube-system, kube-public, kube-node-lease, kueue-system, jobset-system, infra-pods)\n")
+		b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, and non-system Namespaces (plus queue/namespace/node/topology labels & selectors)\n")
+		b.WriteString("  - Objects NEVER hashed (plain names) : WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters, and built-in system Namespaces (default, kube-system, kube-public, kube-node-lease, kueue-system, jobset-system, infra-pods)\n")
+		b.WriteString("  - Plaintext topology/infra fields    : topology.kubernetes.io/{region,zone} and MultiKueueCluster.metadata.name stay plaintext; Node names plus kubernetes.io/hostname, cloud.google.com/gke-nodepool, and cloud.google.com/reservation-name values are hashed (use --extra-hash-labels for additional labels)\n")
 	} else {
 		b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters\n")
 		b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, Nodes, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
+		b.WriteString("  - Plaintext topology/infra fields    : Node.metadata.name, cloud.google.com/gke-nodepool, topology.kubernetes.io/{region,zone}, and MultiKueueCluster.metadata.name stay plaintext (use --extra-hash-labels to hash additional labels)\n")
 	}
-	b.WriteString("  - Plaintext topology/infra fields    : Node.metadata.name, cloud.google.com/gke-nodepool, topology.kubernetes.io/{region,zone}, and MultiKueueCluster.metadata.name stay plaintext (use --extra-hash-labels to hash additional labels)\n")
 	b.WriteString("  - Hashed label values (when enabled) : Sensitive organizational labels (owner, team, customer, ...), workload-referencing labels, and --extra-hash-labels\n")
 	b.WriteString("================================================================================\n")
 	_, _ = io.WriteString(w, b.String())

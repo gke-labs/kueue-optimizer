@@ -1142,6 +1142,32 @@ class StartupPodGroupAndQuotaSyncTests(unittest.TestCase):
             },
         )
 
+    def test_build_topology_assignment_preserves_hashed_node_and_hostname_values(self) -> None:
+        hashed_a = "h-0123456789abcdef0123456789abcdef"
+        hashed_b = "h-fedcba9876543210fedcba9876543210"
+        nodes = {
+            hashed_a: {"metadata": {"labels": {"kubernetes.io/hostname": hashed_a, "rack": "r0"}}},
+            hashed_b: {"metadata": {"labels": {"kubernetes.io/hostname": hashed_b, "rack": "r0"}}},
+        }
+        ta = build_topology_assignment(
+            [hashed_a, hashed_b],
+            ["rack", "kubernetes.io/hostname"],
+            nodes,
+        )
+        self.assertEqual(
+            ta,
+            {
+                "levels": ["kubernetes.io/hostname"],
+                "slices": [
+                    {
+                        "domainCount": 2,
+                        "valuesPerLevel": [{"individual": {"roots": [hashed_a, hashed_b]}}],
+                        "podCounts": {"universal": 1},
+                    }
+                ],
+            },
+        )
+
     def test_t0_podgroup_bootstrap_separates_kueue_workloads_and_infra_pods(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             scen = Path(tmp) / "t0_sync"

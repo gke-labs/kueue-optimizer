@@ -457,8 +457,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help=(
             "Pass --full-anonymization to cluster-scraper when --scrape-output-dir is set "
-            "(anonymizes ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system "
-            "Namespaces in addition to workloads, pods, and labels)"
+            "(anonymizes ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, "
+            "non-system Namespaces, and kubernetes.io/hostname, cloud.google.com/gke-nodepool, "
+            "and cloud.google.com/reservation-name label values in addition to workloads, pods, and labels)"
         ),
     )
     parser.add_argument(

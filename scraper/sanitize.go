@@ -77,7 +77,7 @@ const (
 
 // nonHashedKinds lists object kinds (lowercase) whose names are preserved under plain --hash-names
 // (without --full-anonymization). Under --full-anonymization, ClusterQueue, Cohort,
-// LocalQueue, ResourceFlavor, and non-system Namespaces are anonymized as well.
+// LocalQueue, ResourceFlavor, Node, Topology, and non-system Namespaces are anonymized as well.
 var nonHashedKinds = map[string]bool{
 	"namespace":             true,
 	"node":                  true,
@@ -311,6 +311,17 @@ var hashedLabelKeys = map[string]bool{
 	"tenant":       true,
 }
 
+// fullAnonymizationHashedLabelKeys lists infrastructure and scheduling label keys (all lowercase)
+// hashed only when --full-anonymization is enabled. Hostname labels repeat Node names, while GKE
+// nodepool and reservation-name labels can embed customer identifiers. Hashing by key here keeps
+// Node labels, ResourceFlavor nodeLabels, Pod nodeSelector/nodeAffinity, taints/tolerations,
+// TopologyAssignment level values, and unhealthyNodes consistent across scraped files.
+var fullAnonymizationHashedLabelKeys = map[string]bool{
+	"kubernetes.io/hostname":            true,
+	"cloud.google.com/gke-nodepool":     true,
+	"cloud.google.com/reservation-name": true,
+}
+
 // workflowHashedLabelKeys lists exact application/service/ML metadata label keys (all lowercase)
 // whose values are hashed strictly on workflow objects, templates, and workflow selectors (never on
 // Node, ResourceFlavor, RuntimeClass, or Namespace labels, so vendor hardware/system labels such as
@@ -532,8 +543,8 @@ func (d *hashDictionary) NewEntriesSince(cursor int) ([]DictionaryEntry, int) {
 
 // protectedValueSet tracks raw protected infrastructure/tenant names seen when --full-anonymization
 // is enabled so arbitrary labels, annotations, selectors, taints, and tolerations that repeat a
-// protected Namespace, ClusterQueue, Cohort, LocalQueue, or ResourceFlavor name under an unmapped
-// key are still hashed consistently.
+// protected Namespace, ClusterQueue, Cohort, LocalQueue, ResourceFlavor, Node, or Topology name
+// under an unmapped key are still hashed consistently.
 type protectedValueSet struct {
 	mu   sync.RWMutex
 	vals map[string]bool
@@ -556,7 +567,7 @@ func isSafeProtectedMatchValue(val string) bool {
 
 func isProtectedValueKind(kind string) bool {
 	switch kind {
-	case "Namespace", "ClusterQueue", "Cohort", "LocalQueue", "ResourceFlavor":
+	case "Namespace", "ClusterQueue", "Cohort", "LocalQueue", "ResourceFlavor", "Node", "Topology":
 		return true
 	}
 	return false
@@ -608,7 +619,7 @@ type SensitiveDataHasher interface {
 
 // FullAnonymizer is an optional extension implemented by SensitiveDataHasher implementations
 // that support --full-anonymization (ClusterQueues, Cohorts, LocalQueues, ResourceFlavors,
-// non-system Namespaces) via HashNameForKind.
+// Nodes, Topologies, and non-system Namespaces) via HashNameForKind.
 type FullAnonymizer interface {
 	SensitiveDataHasher
 	IsFullAnonymization() bool
@@ -908,8 +919,8 @@ func (h hmacSensitiveDataHasher) HashPodSetName(val string) string {
 }
 
 // HashNameForKind hashes name according to kind: workloads/pods/jobs/jobsets/etc. are always
-// hashed; ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system Namespaces are
-// hashed when full anonymization is enabled.
+// hashed; ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, and
+// non-system Namespaces are hashed when full anonymization is enabled.
 func (h hmacSensitiveDataHasher) HashNameForKind(kind, name string) string {
 	if name == "" {
 		return ""
@@ -922,7 +933,7 @@ func (h hmacSensitiveDataHasher) HashNameForKind(kind, name string) string {
 				return name
 			}
 			return h.HashName(name)
-		case "clusterqueue", "cohort", "localqueue", "resourceflavor":
+		case "clusterqueue", "cohort", "localqueue", "resourceflavor", "node", "topology":
 			return h.HashName(name)
 		}
 	}
@@ -933,6 +944,9 @@ func (h hmacSensitiveDataHasher) HashNameForKind(kind, name string) string {
 }
 
 func (h hmacSensitiveDataHasher) shouldHashLabelLower(lowerKey string) bool {
+	if h.fullAnonymization && fullAnonymizationHashedLabelKeys[lowerKey] {
+		return true
+	}
 	if h.extraExactLabels[lowerKey] || hashedLabelKeys[lowerKey] {
 		return true
 	}
@@ -998,14 +1012,18 @@ func isProtectedValueMatchingDisabledKey(lowerKey string) bool {
 	if protectedLabelKeys[lowerKey] {
 		return true
 	}
+	// Exempt keys whose values are node/pod label keys (never hashed), hardware/region metadata,
+	// or controller-internal markers so value-based protected matching never corrupts them.
 	switch lowerKey {
-	case "kubernetes.io/arch", "kubernetes.io/os", "kubernetes.io/role", "kubernetes.io/hostname",
+	case "kubernetes.io/arch", "kubernetes.io/os", "kubernetes.io/role",
 		"beta.kubernetes.io/arch", "beta.kubernetes.io/os", "control-plane",
 		"node.kubernetes.io/instance-type", "beta.kubernetes.io/instance-type",
 		"topology.kubernetes.io/region", "topology.kubernetes.io/zone",
 		"failure-domain.beta.kubernetes.io/region", "failure-domain.beta.kubernetes.io/zone",
-		"cloud.google.com/gke-nodepool",
-		"kueue.x-k8s.io/pod-suspending-parent", "kueue.x-k8s.io/role-hash", "kwok.x-k8s.io/node":
+		"kueue.x-k8s.io/pod-suspending-parent", "kueue.x-k8s.io/role-hash", "kwok.x-k8s.io/node",
+		KueuePodSetRequiredTopologyAnnot, KueuePodSetPreferredTopologyAnnot,
+		KueuePodSetUnconstrainedTopologyAnnot, KueuePodSetSliceRequiredTopologyAnnot,
+		KueuePodSetSliceConstraintsAnnot, "kueue.x-k8s.io/pod-group-pod-index-label":
 		return true
 	}
 	return strings.HasPrefix(lowerKey, "node-role.kubernetes.io/") ||
@@ -1045,6 +1063,8 @@ func FilterAnnotations(annotations map[string]string, hasher SensitiveDataHasher
 				v = hashKindName(hasher, "LocalQueue", v)
 			case "kueue.x-k8s.io/cluster-queue-name":
 				v = hashKindName(hasher, "ClusterQueue", v)
+			case "kubernetes.io/hostname":
+				v = hashKindName(hasher, "Node", v)
 			default:
 				if !isProtectedValueMatchingDisabledKey(lowerKey) && isProtectedValue(hasher, v) {
 					v = hasher.HashName(v)
@@ -1241,6 +1261,14 @@ func sanitizeNodeSelectorTermInPlace(term *corev1.NodeSelectorTerm, hasher Sensi
 			term.MatchExpressions = kept
 		} else {
 			term.MatchExpressions = nil
+		}
+	}
+	for i := range term.MatchFields {
+		if term.MatchFields[i].Key != "metadata.name" {
+			continue
+		}
+		for j, v := range term.MatchFields[i].Values {
+			term.MatchFields[i].Values[j] = hashKindName(hasher, "Node", v)
 		}
 	}
 	return len(term.MatchExpressions) > 0 || len(term.MatchFields) > 0
@@ -1509,6 +1537,7 @@ func sanitizeContainerSecurityContext(sc *corev1.SecurityContext) {
 //   - Removes Secrets (ImagePullSecrets, secret env/volumes)
 //   - Removes Environment variables (Env and EnvFrom)
 //   - Sanitizes NodeSelector, Tolerations, Affinity (NodeAffinity, PodAffinity, PodAntiAffinity), and TopologySpreadConstraints
+//   - Anonymizes Spec.NodeName when --full-anonymization is enabled
 func SanitizePodSpec(spec *corev1.PodSpec, pauseImage string, hasher SensitiveDataHasher) {
 	if spec == nil {
 		return
@@ -1549,6 +1578,9 @@ func SanitizePodSpec(spec *corev1.PodSpec, pauseImage string, hasher SensitiveDa
 		spec.SchedulingGroup.PodGroupName = &hashed
 	}
 	sanitizePodSecurityContext(spec.SecurityContext)
+	if spec.NodeName != "" {
+		spec.NodeName = hashKindName(hasher, "Node", spec.NodeName)
+	}
 	spec.NodeSelector = SanitizeNodeLabels(spec.NodeSelector, hasher)
 	spec.Tolerations = SanitizeTolerations(spec.Tolerations, hasher)
 	spec.Affinity = SanitizeAffinity(spec.Affinity, hasher)
@@ -2081,7 +2113,7 @@ func buildScrapedPodPayloadWithMetrics(
 		Kind:             "Pod",
 		Name:             hasher.HashName(pod.Name),
 		Namespace:        hashKindName(hasher, "Namespace", pod.Namespace),
-		Placement:        pod.Spec.NodeName,
+		Placement:        hashKindName(hasher, "Node", pod.Spec.NodeName),
 		ResourceRequest:  reqs,
 		SchedulingTime:   schedTime,
 		FirstNoticeTime:  metav1.NewTime(firstNoticeTime.UTC()),
@@ -2145,9 +2177,11 @@ func sanitizeInfraObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher
 // SanitizeNode prepares a Node for infra.json, retaining only scheduling-relevant spec fields
 // (taints, unschedulable) and status fields (capacity, allocatable, conditions, phase), stripping
 // zero-valued nodeInfo and daemonEndpoints from status, filtering annotations, stripping
-// cloud/cluster-identifying node labels, hashing sensitive/--extra-hash-labels label & taint values
-// via hasher, sanitizing ownerReferences/finalizers, scrubbing URLs/IPs/tokens from condition messages,
-// and redacting free-form Node condition messages and metadata UID when --hash-names is enabled.
+// cloud/cluster-identifying node labels, hashing sensitive/--extra-hash-labels (and under
+// --full-anonymization, hostname, nodepool, and reservation) label & taint values via hasher,
+// anonymizing Node names under --full-anonymization, sanitizing ownerReferences/finalizers,
+// scrubbing URLs/IPs/tokens from condition messages, and redacting free-form Node condition
+// messages and metadata UID when --hash-names is enabled.
 type sanitizedNodeStatus struct {
 	Capacity    corev1.ResourceList    `json:"capacity,omitempty"`
 	Allocatable corev1.ResourceList    `json:"allocatable,omitempty"`
@@ -2172,6 +2206,8 @@ func SanitizeNode(node *corev1.Node, hasher SensitiveDataHasher) map[string]any 
 	metaShallow := node.ObjectMeta
 	metaShallow.ManagedFields = nil
 	metaCopy := metaShallow.DeepCopy()
+	registerProtectedName(hasher, "Node", metaCopy.Name)
+	metaCopy.Name = hashKindName(hasher, "Node", metaCopy.Name)
 	sanitizeInfraObjectMeta(metaCopy, hasher)
 
 	var conds []corev1.NodeCondition
@@ -2346,7 +2382,7 @@ func SanitizeLocalQueue(lq *kueuev1beta2.LocalQueue, hasher SensitiveDataHasher)
 
 // SanitizeResourceFlavor prepares a ResourceFlavor for infra.json (filtering annotations, stripping cloud labels,
 // hashing sensitive/--extra-hash-labels values including spec.nodeLabels, spec.nodeTaints, and spec.tolerations
-// via hasher, anonymizing ResourceFlavor names under --full-anonymization, and omitting status).
+// via hasher, anonymizing ResourceFlavor and Topology names under --full-anonymization, and omitting status).
 func SanitizeResourceFlavor(rf *kueuev1beta2.ResourceFlavor, hasher SensitiveDataHasher) map[string]any {
 	if rf == nil {
 		return nil
@@ -2356,6 +2392,11 @@ func SanitizeResourceFlavor(rf *kueuev1beta2.ResourceFlavor, hasher SensitiveDat
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "ResourceFlavor"}
 	registerProtectedName(hasher, "ResourceFlavor", cp.Name)
 	cp.Name = hashKindName(hasher, "ResourceFlavor", cp.Name)
+	if cp.Spec.TopologyName != nil && *cp.Spec.TopologyName != "" {
+		registerProtectedName(hasher, "Topology", string(*cp.Spec.TopologyName))
+		hashed := kueuev1beta2.TopologyReference(hashKindName(hasher, "Topology", string(*cp.Spec.TopologyName)))
+		cp.Spec.TopologyName = &hashed
+	}
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
 	cp.Spec.NodeLabels = SanitizeNodeLabels(cp.Spec.NodeLabels, hasher)
 	cp.Spec.NodeTaints = SanitizeTaints(cp.Spec.NodeTaints, hasher)
@@ -2364,13 +2405,17 @@ func SanitizeResourceFlavor(rf *kueuev1beta2.ResourceFlavor, hasher SensitiveDat
 }
 
 // SanitizeTopology prepares a Topology for infra.json (filtering annotations, stripping cloud labels,
-// hashing sensitive/--extra-hash-labels values via hasher, and omitting status).
+// hashing sensitive/--extra-hash-labels values via hasher, anonymizing Topology names under
+// --full-anonymization, and omitting status).
 func SanitizeTopology(topo *kueuev1beta2.Topology, hasher SensitiveDataHasher) map[string]any {
 	if topo == nil {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	cp := topo.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "Topology"}
+	registerProtectedName(hasher, "Topology", cp.Name)
+	cp.Name = hashKindName(hasher, "Topology", cp.Name)
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
 	return toMapWithoutStatus(cp)
 }
