@@ -357,6 +357,23 @@ class RunnerValidationHelperTests(unittest.TestCase):
         self.assertEqual(cq["spec"]["fairSharing"], {"weight": 1})
         self.assertNotIn("borrowWithinCohort", cq["spec"]["preemption"])
 
+    def test_prepare_node_manifest_preserves_full_anonymization_hashed_node_and_hostname(self) -> None:
+        hashed_node = "h-0123456789abcdef0123456789abcdef"
+        node = _prepare_node_manifest(
+            {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": hashed_node,
+                    "labels": {"kubernetes.io/hostname": hashed_node},
+                },
+                "status": {"allocatable": {"cpu": "4", "memory": "16Gi", "pods": "110"}},
+            },
+            node_idx=0,
+        )
+        self.assertEqual(node["metadata"]["name"], hashed_node)
+        self.assertEqual(node["metadata"]["labels"]["kubernetes.io/hostname"], hashed_node)
+
     def test_max_workflow_name_len_and_validate_workflow_events(self) -> None:
         js = {
             "spec": {

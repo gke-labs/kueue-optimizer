@@ -812,6 +812,10 @@ type initialStartupSnapshot struct {
 	resourceFlavorsAt  time.Time
 	resourceFlavorsRV  string
 	hasResourceFlavors bool
+	topologies         []kueuev1beta2.Topology
+	topologiesAt       time.Time
+	topologiesRV       string
+	hasTopologies      bool
 	workloads          []kueuev1beta2.Workload
 	workloadsRV        string
 	jobSets            []jobsetv1alpha2.JobSet
@@ -1092,6 +1096,20 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 				log.Printf("WARN failed to list ResourceFlavors at startup: %v", err)
 			}
 		}
+
+		snap.topologiesAt = time.Now().UTC()
+		if list, err := s.kueueClient.KueueV1beta2().Topologies().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+			s.clearUnavailable("Topology")
+			snap.topologies = list.Items
+			snap.topologiesRV = list.ResourceVersion
+			snap.hasTopologies = true
+		} else if err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+				s.logUnavailableOnce("Topology", "listing", err)
+			} else {
+				log.Printf("WARN failed to list Topologies at startup: %v", err)
+			}
+		}
 	}
 
 	s.registerProtectedNamesFromStartup(&snap)
@@ -1237,7 +1255,14 @@ func (s *Scraper) registerProtectedNamesFromStartup(snap *initialStartupSnapshot
 		}
 	}
 	for i := range snap.resourceFlavors {
-		registerProtectedName(s.hasher, "ResourceFlavor", snap.resourceFlavors[i].Name)
+		rf := &snap.resourceFlavors[i]
+		registerProtectedName(s.hasher, "ResourceFlavor", rf.Name)
+		if rf.Spec.TopologyName != nil && *rf.Spec.TopologyName != "" {
+			registerProtectedName(s.hasher, "Topology", string(*rf.Spec.TopologyName))
+		}
+	}
+	for i := range snap.topologies {
+		registerProtectedName(s.hasher, "Topology", snap.topologies[i].Name)
 	}
 }
 
@@ -2100,7 +2125,7 @@ func (s *Scraper) scrapeNodes(ctx context.Context, now time.Time) (string, error
 	if s.kubeClient == nil {
 		return "", nil
 	}
-	return scrapeInfraList(
+	return scrapeInfraListWithReconcile(
 		s,
 		"Node",
 		now,
@@ -2111,8 +2136,26 @@ func (s *Scraper) scrapeNodes(ctx context.Context, now time.Time) (string, error
 			}
 			return list.Items, list.ResourceVersion, nil
 		},
-		func(node *corev1.Node) (string, string, string, string, map[string]any, bool) {
-			return node.Name, node.Name, "", node.ResourceVersion, SanitizeNode(node, s.hasher), true
+		func(items []corev1.Node, ts, listStartedAt time.Time, rv string) string {
+			return reconcileInfraItems(
+				s,
+				"Node",
+				ts,
+				listStartedAt,
+				rv,
+				items,
+				func(list []corev1.Node) {
+					if !isFullAnonymization(s.hasher) {
+						return
+					}
+					for i := range list {
+						registerProtectedName(s.hasher, "Node", list[i].Name)
+					}
+				},
+				func(node *corev1.Node) (string, string, string, string, map[string]any, bool) {
+					return node.Name, node.Name, "", node.ResourceVersion, SanitizeNode(node, s.hasher), true
+				},
+			)
 		},
 	)
 }
@@ -2941,6 +2984,9 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 				}
 				for i := range list {
 					registerProtectedName(s.hasher, "ResourceFlavor", list[i].Name)
+					if list[i].Spec.TopologyName != nil && *list[i].Spec.TopologyName != "" {
+						registerProtectedName(s.hasher, "Topology", string(*list[i].Spec.TopologyName))
+					}
 				}
 			},
 		}, func(snap *initialStartupSnapshot) ([]kueuev1beta2.ResourceFlavor, time.Time, string, bool) {
@@ -2957,7 +3003,17 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 			},
 			watch:    kc.Topologies().Watch,
 			sanitize: SanitizeTopology,
-		}, nil),
+			preRegister: func(list []kueuev1beta2.Topology) {
+				if !isFullAnonymization(s.hasher) {
+					return
+				}
+				for i := range list {
+					registerProtectedName(s.hasher, "Topology", list[i].Name)
+				}
+			},
+		}, func(snap *initialStartupSnapshot) ([]kueuev1beta2.Topology, time.Time, string, bool) {
+			return snap.topologies, snap.topologiesAt, snap.topologiesRV, snap.hasTopologies
+		}),
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.WorkloadPriorityClass, *kueuev1beta2.WorkloadPriorityClass]{
 			kind: "WorkloadPriorityClass",
 			list: func(ctx context.Context) ([]kueuev1beta2.WorkloadPriorityClass, string, error) {
@@ -6190,6 +6246,7 @@ func (s *Scraper) handleWorkloadWatchEventAt(eventType watch.EventType, wl *kueu
 				continue
 			}
 			nName := un.Name
+			// Also matched under --full-anonymization (via fullAnonymizationHashedLabelKeys).
 			if s.hasher.ShouldHashLabel("kubernetes.io/hostname") {
 				nName = s.hasher.HashName(nName)
 			}

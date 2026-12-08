@@ -10733,12 +10733,17 @@ func TestParseFlagsAndEnvFullAnonymizationAndDictionary(t *testing.T) {
 	for _, want := range []string{
 		"Enabled                            : true",
 		"Full Anonymization                 : true",
-		"ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and non-system Namespaces",
+		"ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, and non-system Namespaces",
+		"Objects NEVER hashed (plain names) : WorkloadPriorityClasses",
+		"Plaintext topology/infra fields    : topology.kubernetes.io/{region,zone} and MultiKueueCluster.metadata.name stay plaintext",
 		"Deanonymization Dictionary         : mapping.dict",
 	} {
 		if !strings.Contains(banner, want) {
 			t.Errorf("expected startup banner to contain %q, got:\n%s", want, banner)
 		}
+	}
+	if strings.Contains(banner, "Objects NEVER hashed (plain names) : Nodes, Topologies") {
+		t.Errorf("full-anonymization banner must not list Nodes/Topologies as NEVER hashed:\n%s", banner)
 	}
 	if strings.Contains(banner, sharedSalt) {
 		t.Fatalf("startup banner leaked hash salt!")
@@ -10827,6 +10832,11 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		rawPostLQ         = testSecretNamePrefix + "lq-post-t0"
 		rawFlavorGPU      = testSecretNamePrefix + "flavor-h100"
 		rawFlavorTPU      = testSecretNamePrefix + "flavor-tpu7x"
+		rawTopology       = testSecretNamePrefix + "topo-rack"
+		rawUnrefTopology  = testSecretNamePrefix + "topo-unref"
+		rawNode0          = testSecretNamePrefix + "node-0"
+		rawNodePool       = testSecretNamePrefix + "pool-h100"
+		rawReservation    = testSecretNamePrefix + "resv-alpha"
 		rawJobSetName     = testSecretNamePrefix + "js-train"
 		rawJobSetRJ       = testSecretNamePrefix + "trainer"
 		rawFailRule       = testSecretNamePrefix + "failrule"
@@ -10874,12 +10884,16 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 
 	node0 := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "kwok-node-0",
+			Name: rawNode0,
 			Labels: map[string]string{
-				"type":                        "kwok",
-				"accelerator":                 "h100",
-				"topology.kubernetes.io/zone": "us-central1-a",
-				"dedicated":                   rawNSAlpha,
+				"type":                              "kwok",
+				"accelerator":                       "h100",
+				"kubernetes.io/hostname":            rawNode0,
+				"cloud.google.com/gke-nodepool":     rawNodePool,
+				"cloud.google.com/reservation-name": rawReservation,
+				"topology.kubernetes.io/zone":       "us-central1-a",
+				"dedicated":                         rawNSAlpha,
+				"topo-hint":                         rawUnrefTopology,
 			},
 		},
 		Spec: corev1.NodeSpec{
@@ -10903,9 +10917,24 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		},
 	}
 
+	topoRack := &kueuev1beta2.Topology{
+		ObjectMeta: metav1.ObjectMeta{Name: rawTopology},
+		Spec: kueuev1beta2.TopologySpec{
+			Levels: []kueuev1beta2.TopologyLevel{{NodeLabel: "kubernetes.io/hostname"}},
+		},
+	}
+	topoUnref := &kueuev1beta2.Topology{
+		ObjectMeta: metav1.ObjectMeta{Name: rawUnrefTopology},
+		Spec: kueuev1beta2.TopologySpec{
+			Levels: []kueuev1beta2.TopologyLevel{{NodeLabel: "kubernetes.io/hostname"}},
+		},
+	}
 	rfGPU := &kueuev1beta2.ResourceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: rawFlavorGPU, Labels: map[string]string{"owner": rawSensitiveTeam}},
-		Spec:       kueuev1beta2.ResourceFlavorSpec{NodeLabels: map[string]string{"accelerator": "h100"}},
+		Spec: kueuev1beta2.ResourceFlavorSpec{
+			NodeLabels:   map[string]string{"accelerator": "h100", "cloud.google.com/gke-nodepool": rawNodePool},
+			TopologyName: ptr.To(kueuev1beta2.TopologyReference(rawTopology)),
+		},
 	}
 	rfTPU := &kueuev1beta2.ResourceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: rawFlavorTPU},
@@ -11093,8 +11122,17 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 						"cpu":            kueuev1beta2.ResourceFlavorReference(rawFlavorGPU),
 						"nvidia.com/gpu": kueuev1beta2.ResourceFlavorReference(rawFlavorGPU),
 					},
+					TopologyAssignment: &kueuev1beta2.TopologyAssignment{
+						Levels: []string{"kubernetes.io/hostname"},
+						Slices: []kueuev1beta2.TopologyAssignmentSlice{{
+							DomainCount:    1,
+							ValuesPerLevel: []kueuev1beta2.TopologyAssignmentSliceLevelValues{{Universal: ptr.To(rawNode0)}},
+							PodCounts:      kueuev1beta2.TopologyAssignmentSlicePodCounts{Universal: ptr.To[int32](1)},
+						}},
+					},
 				}},
 			},
+			UnhealthyNodes: []kueuev1beta2.UnhealthyNode{{Name: rawNode0}},
 			Conditions: []metav1.Condition{{
 				Type:               kueuev1beta2.WorkloadAdmitted,
 				Status:             metav1.ConditionTrue,
@@ -11118,7 +11156,7 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 			},
 		},
 		Spec: corev1.PodSpec{
-			NodeName: "kwok-node-0",
+			NodeName: rawNode0,
 			Containers: []corev1.Container{{
 				Name:  "trainer-ctr",
 				Image: testSecretImage,
@@ -11157,6 +11195,23 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
+					NodeSelector: map[string]string{
+						"kubernetes.io/hostname":        rawNode0,
+						"cloud.google.com/gke-nodepool": rawNodePool,
+					},
+					Affinity: &corev1.Affinity{
+						NodeAffinity: &corev1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+								NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+									MatchFields: []corev1.NodeSelectorRequirement{{
+										Key:      "metadata.name",
+										Operator: corev1.NodeSelectorOpIn,
+										Values:   []string{rawNode0},
+									}},
+								}},
+							},
+						},
+					},
 					Tolerations: []corev1.Toleration{{
 						Key:      "dedicated",
 						Operator: corev1.TolerationOpEqual,
@@ -11223,7 +11278,7 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 			},
 		},
 		Spec: corev1.PodSpec{
-			NodeName: "kwok-node-0",
+			NodeName: rawNode0,
 			Containers: []corev1.Container{{
 				Name:  "eval",
 				Image: testSecretImage,
@@ -11294,7 +11349,7 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 			}},
 		},
 		Spec: corev1.PodSpec{
-			NodeName: "kwok-node-0",
+			NodeName: rawNode0,
 			Containers: []corev1.Container{{
 				Name:  "srv",
 				Image: testSecretImage,
@@ -11344,7 +11399,7 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	infraBgPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: rawSysInfraPod, Namespace: "infra-pods"},
 		Spec: corev1.PodSpec{
-			NodeName:   "kwok-node-0",
+			NodeName:   rawNode0,
 			Containers: []corev1.Container{{Name: "pause", Image: DefaultPauseImage}},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
@@ -11352,7 +11407,7 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	kubeSysPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: rawKubeSysPod, Namespace: "kube-system"},
 		Spec: corev1.PodSpec{
-			NodeName:   "kwok-node-0",
+			NodeName:   rawNode0,
 			Containers: []corev1.Container{{Name: "coredns", Image: testSecretImage}},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
@@ -11362,7 +11417,7 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		nsAlpha, nsBeta, nsInfra, nsDefault, nsKubeSys,
 		node0, deployObj, deployRS, deployPod, jsPod, jobObj, jobPod, infraBgPod, kubeSysPod,
 	)
-	kueueClient := kueuefake.NewSimpleClientset(rfGPU, rfTPU, cohort, cqAlpha, cqBeta, lqAlpha, lqBeta, jsWl, jobWl, deployWl)
+	kueueClient := kueuefake.NewSimpleClientset(rfGPU, rfTPU, topoRack, topoUnref, cohort, cqAlpha, cqBeta, lqAlpha, lqBeta, jsWl, jobWl, deployWl)
 	jobsetClient := jobsetfake.NewSimpleClientset(jsObj)
 
 	infraLog, err := NewJSONEventLog(filepath.Join(tmpDir, "infra.json"))
@@ -11531,7 +11586,8 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	// 1. Assert zero plaintext leakage across all 3 NDJSON logs (every testSecret* & raw infra identifier).
 	secretTokens := []string{
 		rawNSAlpha, rawNSBeta, rawPostNS, rawCQAlpha, rawCQBeta, rawPostCQ, rawCohort, rawParentCohort,
-		rawLQAlpha, rawLQBeta, rawPostLQ, rawFlavorGPU, rawFlavorTPU,
+		rawLQAlpha, rawLQBeta, rawPostLQ, rawFlavorGPU, rawFlavorTPU, rawTopology, rawUnrefTopology,
+		rawNode0, rawNodePool, rawReservation,
 		rawJobSetName, rawJobSetRJ, rawFailRule, rawJobSetWl, rawJobSetPod,
 		rawJobName, rawJobWl, rawJobPod, rawPostJob, rawDeployName, rawDeployRS, rawDeployWl, rawDeployPod,
 		rawSysInfraPod, rawKubeSysPod, rawSensitiveTeam, testSecretValue, testSecretImage,
@@ -11565,7 +11621,8 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	}
 	mustMapped := []string{
 		rawNSAlpha, rawNSBeta, rawCQAlpha, rawCQBeta, rawCohort, rawParentCohort,
-		rawLQAlpha, rawLQBeta, rawPostLQ, rawFlavorGPU, rawFlavorTPU,
+		rawLQAlpha, rawLQBeta, rawPostLQ, rawFlavorGPU, rawFlavorTPU, rawTopology, rawUnrefTopology,
+		rawNode0, rawNodePool, rawReservation,
 		rawJobSetName, rawJobSetRJ, rawFailRule, rawJobSetWl, rawJobSetPod,
 		rawJobName, rawJobWl, rawJobPod, rawPostJob, rawDeployName, rawDeployWl, rawDeployPod,
 		rawSysInfraPod, rawKubeSysPod, rawSensitiveTeam,
@@ -11611,6 +11668,7 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	seenCQ := make(map[string]map[string]any)
 	seenLQ := make(map[string]map[string]any)
 	seenRF := make(map[string]map[string]any)
+	seenTopologies := make(map[string]map[string]any)
 	seenCohort := make(map[string]map[string]any)
 	seenNodes := make(map[string]map[string]any)
 	seenPods := make(map[string]map[string]any)
@@ -11633,6 +11691,9 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		case "ResourceFlavor":
 			meta := pl["metadata"].(map[string]any)
 			seenRF[meta["name"].(string)] = pl
+		case "Topology":
+			meta := pl["metadata"].(map[string]any)
+			seenTopologies[meta["name"].(string)] = pl
 		case "Cohort":
 			meta := pl["metadata"].(map[string]any)
 			seenCohort[meta["name"].(string)] = pl
@@ -11661,25 +11722,55 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		t.Errorf("Namespace label team = %v, want %q", nsAlphaLabels["team"], origToAnon[rawSensitiveTeam])
 	}
 
-	// Node dedicated label & taint matching protected NS name are hashed identically.
-	gotNode := seenNodes["kwok-node-0"]
+	// Node name, hostname/nodepool/reservation labels, and dedicated label/taint matching protected NS name are hashed identically.
+	anonNode0 := origToAnon[rawNode0]
+	anonNodePool := origToAnon[rawNodePool]
+	anonReservation := origToAnon[rawReservation]
+	gotNode := seenNodes[anonNode0]
 	if gotNode == nil {
-		t.Fatalf("missing kwok-node-0 in infra.json")
+		t.Fatalf("missing anonymized Node %q in infra.json", anonNode0)
 	}
 	nodeLabels := (gotNode["metadata"].(map[string]any))["labels"].(map[string]any)
+	if nodeLabels["kubernetes.io/hostname"] != anonNode0 {
+		t.Errorf("Node label kubernetes.io/hostname = %v, want %q", nodeLabels["kubernetes.io/hostname"], anonNode0)
+	}
+	if nodeLabels["cloud.google.com/gke-nodepool"] != anonNodePool {
+		t.Errorf("Node label cloud.google.com/gke-nodepool = %v, want %q", nodeLabels["cloud.google.com/gke-nodepool"], anonNodePool)
+	}
+	if nodeLabels["cloud.google.com/reservation-name"] != anonReservation {
+		t.Errorf("Node label cloud.google.com/reservation-name = %v, want %q", nodeLabels["cloud.google.com/reservation-name"], anonReservation)
+	}
+	if nodeLabels["topology.kubernetes.io/zone"] != "us-central1-a" {
+		t.Errorf("Node label topology.kubernetes.io/zone = %v, want \"us-central1-a\"", nodeLabels["topology.kubernetes.io/zone"])
+	}
 	if nodeLabels["dedicated"] != anonNSAlpha {
 		t.Errorf("Node label dedicated = %v, want %q", nodeLabels["dedicated"], anonNSAlpha)
+	}
+	anonUnrefTopology := origToAnon[rawUnrefTopology]
+	if nodeLabels["topo-hint"] != anonUnrefTopology {
+		t.Errorf("Node label topo-hint = %v, want %q (Phase A Topology pre-registration)", nodeLabels["topo-hint"], anonUnrefTopology)
 	}
 	nodeTaintVal := (((gotNode["spec"].(map[string]any))["taints"].([]any))[0].(map[string]any))["value"]
 	if nodeTaintVal != anonNSAlpha {
 		t.Errorf("Node taint dedicated value = %v, want %q", nodeTaintVal, anonNSAlpha)
 	}
 
-	// ResourceFlavors, Cohort, ClusterQueues, and LocalQueues cross-reference identically.
+	// ResourceFlavors, Topologies, Cohort, ClusterQueues, and LocalQueues cross-reference identically.
 	anonRFGPU := origToAnon[rawFlavorGPU]
 	anonRFTPU := origToAnon[rawFlavorTPU]
+	anonTopology := origToAnon[rawTopology]
 	if seenRF[anonRFGPU] == nil || seenRF[anonRFTPU] == nil {
 		t.Fatalf("missing anonymized ResourceFlavors in infra.json: seen=%v", seenRF)
+	}
+	if seenTopologies[anonTopology] == nil || seenTopologies[anonUnrefTopology] == nil {
+		t.Fatalf("missing anonymized Topologies (%q, %q) in infra.json: seen=%v", anonTopology, anonUnrefTopology, seenTopologies)
+	}
+	rfGPUSpec := seenRF[anonRFGPU]["spec"].(map[string]any)
+	if rfGPUSpec["topologyName"] != anonTopology {
+		t.Errorf("ResourceFlavor topologyName = %v, want %q", rfGPUSpec["topologyName"], anonTopology)
+	}
+	if rfGPUNodeLbls := rfGPUSpec["nodeLabels"].(map[string]any); rfGPUNodeLbls["cloud.google.com/gke-nodepool"] != anonNodePool {
+		t.Errorf("ResourceFlavor nodeLabels[gke-nodepool] = %v, want %q", rfGPUNodeLbls["cloud.google.com/gke-nodepool"], anonNodePool)
 	}
 	anonCohort := origToAnon[rawCohort]
 	cohortDoc := seenCohort[anonCohort]
@@ -11737,15 +11828,15 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 		t.Errorf("missing post-t0 anonymized CQ/LQ in infra.json: seenCQ=%v seenLQ=%v", seenCQ[anonPostCQ] != nil, seenLQ[anonPostNS+"/"+anonPostLQ] != nil)
 	}
 
-	// Pods in infra.json: tenant pods in anonymized namespaces; infra-pods & kube-system preserved.
-	if p := seenPods[origToAnon[rawJobSetPod]]; p == nil || p["namespace"] != anonNSAlpha || p["workloadName"] != origToAnon[rawJobSetWl] {
+	// Pods in infra.json: tenant pods in anonymized namespaces; infra-pods & kube-system preserved; placements anonymized.
+	if p := seenPods[origToAnon[rawJobSetPod]]; p == nil || p["namespace"] != anonNSAlpha || p["workloadName"] != origToAnon[rawJobSetWl] || p["placement"] != anonNode0 {
 		t.Errorf("JobSet pod payload mismatch: %+v", p)
 	}
-	if p := seenPods[origToAnon[rawSysInfraPod]]; p == nil || p["namespace"] != "infra-pods" {
-		t.Errorf("infra-pods pod namespace should remain 'infra-pods': %+v", p)
+	if p := seenPods[origToAnon[rawSysInfraPod]]; p == nil || p["namespace"] != "infra-pods" || p["placement"] != anonNode0 {
+		t.Errorf("infra-pods pod namespace/placement mismatch: %+v", p)
 	}
-	if p := seenPods[origToAnon[rawKubeSysPod]]; p == nil || p["namespace"] != "kube-system" {
-		t.Errorf("kube-system pod namespace should remain 'kube-system': %+v", p)
+	if p := seenPods[origToAnon[rawKubeSysPod]]; p == nil || p["namespace"] != "kube-system" || p["placement"] != anonNode0 {
+		t.Errorf("kube-system pod namespace/placement mismatch: %+v", p)
 	}
 
 	// Workflows in workflows.json reference anonymized queues, namespaces, selectors, templates, Update & Deleted events.
@@ -11836,7 +11927,16 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	if jobTplLbls["dedicated"] != anonNSAlpha {
 		t.Errorf("Job PodTemplate labels mismatch: %+v", jobTplLbls)
 	}
-	jobTplTol := (((jobTpl["spec"].(map[string]any))["tolerations"].([]any))[0]).(map[string]any)
+	jobTplSpec := jobTpl["spec"].(map[string]any)
+	jobTplNodeSel := jobTplSpec["nodeSelector"].(map[string]any)
+	if jobTplNodeSel["kubernetes.io/hostname"] != anonNode0 || jobTplNodeSel["cloud.google.com/gke-nodepool"] != anonNodePool {
+		t.Errorf("Job PodTemplate nodeSelector mismatch: %+v", jobTplNodeSel)
+	}
+	jobMatchFields := ((((((jobTplSpec["affinity"].(map[string]any))["nodeAffinity"].(map[string]any))["requiredDuringSchedulingIgnoredDuringExecution"].(map[string]any))["nodeSelectorTerms"].([]any))[0].(map[string]any))["matchFields"].([]any))[0].(map[string]any)
+	if vals := jobMatchFields["values"].([]any); len(vals) != 1 || vals[0] != anonNode0 {
+		t.Errorf("Job PodTemplate nodeAffinity matchFields = %v, want [%q]", vals, anonNode0)
+	}
+	jobTplTol := ((jobTplSpec["tolerations"].([]any))[0]).(map[string]any)
 	if jobTplTol["value"] != anonNSAlpha {
 		t.Errorf("Job PodTemplate toleration dedicated value = %v, want %q", jobTplTol["value"], anonNSAlpha)
 	}
@@ -11867,6 +11967,15 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 				ev.Payload.ClusterQueueName != anonCQAlpha ||
 				ev.Payload.PodSetAssignments[0].Flavors["nvidia.com/gpu"] != kueuev1beta2.ResourceFlavorReference(anonRFGPU) {
 				t.Errorf("JobSet ExecutionTimePayload mismatch: %+v", ev.Payload)
+			}
+			if !slices.Equal(ev.Payload.UnhealthyNodes, []string{anonNode0}) {
+				t.Errorf("JobSet ExecutionTimePayload.UnhealthyNodes = %v, want [%q]", ev.Payload.UnhealthyNodes, anonNode0)
+			}
+			if ta := ev.Payload.PodSetAssignments[0].TopologyAssignment; ta == nil ||
+				len(ta.Slices) == 0 ||
+				ta.Slices[0].ValuesPerLevel[0].Universal == nil ||
+				*ta.Slices[0].ValuesPerLevel[0].Universal != anonNode0 {
+				t.Errorf("JobSet ExecutionTimePayload TopologyAssignment hostname mismatch: %+v", ta)
 			}
 		case origToAnon[rawJobWl]:
 			if ev.EventType == ExecutionEventFull {
@@ -12032,6 +12141,238 @@ func TestSanitizeLabelsSelectorsAnnotationsAcrossModes(t *testing.T) {
 			// ray.io/originated-from-cr-name is preserved on labels; annotations follow the Kubernetes/Kueue domain allowlist.
 			if gotRayAnn := FilterAnnotations(map[string]string{"kueue.x-k8s.io/podset-group-name": rawRayJob}, tc.hasher); gotRayAnn["kueue.x-k8s.io/podset-group-name"] != wantVal(tc.hasher, rawRayJob, tc.expectRayHashed) {
 				t.Errorf("FilterAnnotations podset-group-name = %+v", gotRayAnn)
+			}
+		})
+	}
+}
+
+func TestNodeAndTopologyAnonymizationAcrossModes(t *testing.T) {
+	salt := bytes.Repeat([]byte{0x53}, 32)
+	const (
+		rawNode      = testSecretNamePrefix + "node-0"
+		rawNodeAlt   = testSecretNamePrefix + "node-1"
+		rawTopology  = testSecretNamePrefix + "topo-7level"
+		rawNodePool  = testSecretNamePrefix + "pool-tpu"
+		rawResv      = testSecretNamePrefix + "resv-cust"
+		rawFlavor    = testSecretNamePrefix + "rf-tpu"
+		rawZone      = "us-central1-a"
+		rawHostPfx   = testSecretNamePrefix + "rack-"
+		rawHostRootA = "a"
+		rawHostRootB = "b"
+		rawHostSfx   = "-0"
+	)
+
+	type modeCase struct {
+		name       string
+		hasher     SensitiveDataHasher
+		expectFull bool
+	}
+	modes := []modeCase{
+		{name: "noop", hasher: NewNoopHasher()},
+		{name: "hash-names", hasher: NewSensitiveDataHasherWithOptions(HasherOptions{Salt: salt, FullAnonymization: false})},
+		{name: "full-anonymization", hasher: NewSensitiveDataHasherWithOptions(HasherOptions{Salt: salt, FullAnonymization: true}), expectFull: true},
+	}
+
+	wantVal := func(h SensitiveDataHasher, raw string, hashed bool) string {
+		if !hashed {
+			return raw
+		}
+		return h.HashName(raw)
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			nodeObj := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: rawNode,
+					Labels: map[string]string{
+						"kubernetes.io/hostname":            rawNode,
+						"cloud.google.com/gke-nodepool":     rawNodePool,
+						"cloud.google.com/reservation-name": rawResv,
+						"topology.kubernetes.io/zone":       rawZone,
+					},
+				},
+			}
+			sanNode := SanitizeNode(nodeObj, tc.hasher)
+			gotNodeName := (sanNode["metadata"].(map[string]any))["name"].(string)
+			wantNodeName := wantVal(tc.hasher, rawNode, tc.expectFull)
+			if gotNodeName != wantNodeName {
+				t.Errorf("SanitizeNode metadata.name = %q, want %q", gotNodeName, wantNodeName)
+			}
+			gotNodeLabels := (sanNode["metadata"].(map[string]any))["labels"].(map[string]any)
+			if gotNodeLabels["kubernetes.io/hostname"] != wantNodeName {
+				t.Errorf("SanitizeNode hostname label = %v, want %q", gotNodeLabels["kubernetes.io/hostname"], wantNodeName)
+			}
+			wantPool := wantVal(tc.hasher, rawNodePool, tc.expectFull)
+			if gotNodeLabels["cloud.google.com/gke-nodepool"] != wantPool {
+				t.Errorf("SanitizeNode gke-nodepool label = %v, want %q", gotNodeLabels["cloud.google.com/gke-nodepool"], wantPool)
+			}
+			wantResv := wantVal(tc.hasher, rawResv, tc.expectFull)
+			if gotNodeLabels["cloud.google.com/reservation-name"] != wantResv {
+				t.Errorf("SanitizeNode reservation-name label = %v, want %q", gotNodeLabels["cloud.google.com/reservation-name"], wantResv)
+			}
+			if gotNodeLabels["topology.kubernetes.io/zone"] != rawZone {
+				t.Errorf("SanitizeNode topology.kubernetes.io/zone = %v, want plain %q", gotNodeLabels["topology.kubernetes.io/zone"], rawZone)
+			}
+
+			topoObj := &kueuev1beta2.Topology{
+				ObjectMeta: metav1.ObjectMeta{Name: rawTopology},
+				Spec: kueuev1beta2.TopologySpec{
+					Levels: []kueuev1beta2.TopologyLevel{{NodeLabel: "kubernetes.io/hostname"}},
+				},
+			}
+			sanTopo := SanitizeTopology(topoObj, tc.hasher)
+			gotTopoName := (sanTopo["metadata"].(map[string]any))["name"].(string)
+			wantTopoName := wantVal(tc.hasher, rawTopology, tc.expectFull)
+			if gotTopoName != wantTopoName {
+				t.Errorf("SanitizeTopology metadata.name = %q, want %q", gotTopoName, wantTopoName)
+			}
+
+			rfObj := &kueuev1beta2.ResourceFlavor{
+				ObjectMeta: metav1.ObjectMeta{Name: rawFlavor},
+				Spec: kueuev1beta2.ResourceFlavorSpec{
+					NodeLabels:   map[string]string{"cloud.google.com/gke-nodepool": rawNodePool},
+					TopologyName: ptr.To(kueuev1beta2.TopologyReference(rawTopology)),
+				},
+			}
+			sanRF := SanitizeResourceFlavor(rfObj, tc.hasher)
+			rfSpec := sanRF["spec"].(map[string]any)
+			if rfSpec["topologyName"] != gotTopoName {
+				t.Errorf("ResourceFlavor spec.topologyName = %v, want %q", rfSpec["topologyName"], gotTopoName)
+			}
+			if (rfSpec["nodeLabels"].(map[string]any))["cloud.google.com/gke-nodepool"] != wantPool {
+				t.Errorf("ResourceFlavor spec.nodeLabels[gke-nodepool] = %v, want %q", rfSpec["nodeLabels"], wantPool)
+			}
+
+			podSpec := &corev1.PodSpec{
+				NodeName: rawNode,
+				NodeSelector: map[string]string{
+					"kubernetes.io/hostname":            rawNode,
+					"cloud.google.com/gke-nodepool":     rawNodePool,
+					"cloud.google.com/reservation-name": rawResv,
+				},
+				Affinity: &corev1.Affinity{
+					NodeAffinity: &corev1.NodeAffinity{
+						RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+							NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+								MatchExpressions: []corev1.NodeSelectorRequirement{{
+									Key:      "kubernetes.io/hostname",
+									Operator: corev1.NodeSelectorOpIn,
+									Values:   []string{rawNode},
+								}},
+								MatchFields: []corev1.NodeSelectorRequirement{
+									{
+										Key:      "metadata.name",
+										Operator: corev1.NodeSelectorOpIn,
+										Values:   []string{rawNode, rawNodeAlt},
+									},
+									{
+										Key:      "status.phase",
+										Operator: corev1.NodeSelectorOpIn,
+										Values:   []string{"Running"},
+									},
+								},
+							}},
+						},
+					},
+				},
+				Containers: []corev1.Container{{Name: "c", Image: "img:1"}},
+			}
+			SanitizePodSpec(podSpec, DefaultPauseImage, tc.hasher)
+			if podSpec.NodeName != wantNodeName {
+				t.Errorf("SanitizePodSpec NodeName = %q, want %q", podSpec.NodeName, wantNodeName)
+			}
+			if podSpec.NodeSelector["kubernetes.io/hostname"] != wantNodeName ||
+				podSpec.NodeSelector["cloud.google.com/gke-nodepool"] != wantPool ||
+				podSpec.NodeSelector["cloud.google.com/reservation-name"] != wantResv {
+				t.Errorf("SanitizePodSpec NodeSelector = %+v", podSpec.NodeSelector)
+			}
+			term := podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0]
+			if term.MatchExpressions[0].Values[0] != wantNodeName {
+				t.Errorf("NodeAffinity matchExpressions[0] = %v, want %q", term.MatchExpressions[0].Values, wantNodeName)
+			}
+			if term.MatchFields[0].Values[0] != wantNodeName || term.MatchFields[0].Values[1] != wantVal(tc.hasher, rawNodeAlt, tc.expectFull) {
+				t.Errorf("NodeAffinity matchFields[metadata.name] = %v", term.MatchFields[0].Values)
+			}
+			if term.MatchFields[1].Values[0] != "Running" {
+				t.Errorf("NodeAffinity matchFields[status.phase] mutated: %v", term.MatchFields[1].Values)
+			}
+
+			podPayload := BuildScrapedPodPayload(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "p0", Namespace: "default"},
+				Spec:       corev1.PodSpec{NodeName: rawNode},
+			}, time.Unix(100, 0).UTC(), nil, tc.hasher)
+			if podPayload.Placement != wantNodeName {
+				t.Errorf("BuildScrapedPodPayload Placement = %q, want %q", podPayload.Placement, wantNodeName)
+			}
+
+			psas := SanitizePodSetAssignments([]kueuev1beta2.PodSetAssignment{{
+				Name:  "worker",
+				Count: ptr.To[int32](2),
+				TopologyAssignment: &kueuev1beta2.TopologyAssignment{
+					Levels: []string{"kubernetes.io/hostname"},
+					Slices: []kueuev1beta2.TopologyAssignmentSlice{
+						{
+							DomainCount:    1,
+							ValuesPerLevel: []kueuev1beta2.TopologyAssignmentSliceLevelValues{{Universal: ptr.To(rawNode)}},
+							PodCounts:      kueuev1beta2.TopologyAssignmentSlicePodCounts{Universal: ptr.To[int32](1)},
+						},
+						{
+							DomainCount: 2,
+							ValuesPerLevel: []kueuev1beta2.TopologyAssignmentSliceLevelValues{{
+								Individual: &kueuev1beta2.TopologyAssignmentSliceLevelIndividualValues{
+									Prefix: ptr.To(rawHostPfx),
+									Suffix: ptr.To(rawHostSfx),
+									Roots:  []string{rawHostRootA, rawHostRootB},
+								},
+							}},
+							PodCounts: kueuev1beta2.TopologyAssignmentSlicePodCounts{Universal: ptr.To[int32](1)},
+						},
+					},
+				},
+			}}, tc.hasher)
+			ta := psas[0].TopologyAssignment
+			if *ta.Slices[0].ValuesPerLevel[0].Universal != wantNodeName {
+				t.Errorf("TopologyAssignment Universal hostname = %q, want %q", *ta.Slices[0].ValuesPerLevel[0].Universal, wantNodeName)
+			}
+			ind := ta.Slices[1].ValuesPerLevel[0].Individual
+			if tc.expectFull {
+				if ind.Prefix != nil || ind.Suffix != nil {
+					t.Errorf("expected nil prefix/suffix under full-anonymization, got prefix=%v suffix=%v", ind.Prefix, ind.Suffix)
+				}
+				wantA := tc.hasher.HashName(rawHostPfx + rawHostRootA + rawHostSfx)
+				wantB := tc.hasher.HashName(rawHostPfx + rawHostRootB + rawHostSfx)
+				if !slices.Equal(ind.Roots, []string{wantA, wantB}) {
+					t.Errorf("TopologyAssignment Individual roots = %v, want [%q, %q]", ind.Roots, wantA, wantB)
+				}
+			} else {
+				if ind.Prefix == nil || *ind.Prefix != rawHostPfx || ind.Suffix == nil || *ind.Suffix != rawHostSfx || !slices.Equal(ind.Roots, []string{rawHostRootA, rawHostRootB}) {
+					t.Errorf("expected Individual values unchanged outside full-anonymization, got %+v", ind)
+				}
+			}
+
+			if gotShould := tc.hasher.ShouldHashLabel("kubernetes.io/hostname"); gotShould != tc.expectFull {
+				t.Errorf("ShouldHashLabel(kubernetes.io/hostname) = %v, want %v", gotShould, tc.expectFull)
+			}
+			if tc.expectFull {
+				if gotNodeName != podPayload.Placement ||
+					gotNodeName != podSpec.NodeName ||
+					gotNodeName != gotNodeLabels["kubernetes.io/hostname"] ||
+					gotNodeName != term.MatchFields[0].Values[0] {
+					t.Errorf("full-anonymization node digests diverged: node=%q placement=%q spec=%q label=%v matchFields=%q",
+						gotNodeName, podPayload.Placement, podSpec.NodeName, gotNodeLabels["kubernetes.io/hostname"], term.MatchFields[0].Values[0])
+				}
+			}
+
+			// Protected-value fallback: after SanitizeNode registers the raw node name,
+			// an unrelated label repeating the raw node name is hashed under full-anonymization.
+			gotDedicated := SanitizeInfraLabels(map[string]string{"dedicated": rawNode}, tc.hasher)["dedicated"]
+			if gotDedicated != wantNodeName {
+				t.Errorf("SanitizeInfraLabels dedicated = %q, want %q", gotDedicated, wantNodeName)
+			}
+			gotAnn := FilterAnnotations(map[string]string{"kubernetes.io/hostname": rawNode}, tc.hasher)
+			if gotAnn["kubernetes.io/hostname"] != wantNodeName {
+				t.Errorf("FilterAnnotations kubernetes.io/hostname = %q, want %q", gotAnn["kubernetes.io/hostname"], wantNodeName)
 			}
 		})
 	}
