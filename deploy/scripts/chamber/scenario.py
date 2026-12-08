@@ -23,7 +23,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from chamber.constants import DEFAULT_FALLBACK_EXEC_SEC
+from chamber.constants import CONTRACT_EXECUTION_EVENT_TYPES, DEFAULT_FALLBACK_EXEC_SEC
 from chamber.parsers import parse_duration_seconds, parse_k8s_quantity, parse_rfc3339_epoch
 from chamber.yaml_utils import load_jsonl_events
 
@@ -412,6 +412,11 @@ def index_execution_times(
 
     for ev_idx, ev in enumerate(events):
         ev_type = str(ev.get("eventType") or "")
+        if strict_timestamps and ev_type not in CONTRACT_EXECUTION_EVENT_TYPES:
+            raise ValueError(
+                f"{execution_time_path} event #{ev_idx}: disallowed execution eventType {ev_type!r}; "
+                f"allowed: {sorted(CONTRACT_EXECUTION_EVENT_TYPES)}."
+            )
         raw_ev_ts = ev.get("timestamp")
         if strict_timestamps and (raw_ev_ts is None or not str(raw_ev_ts).strip()):
             raise ValueError(f"{execution_time_path} event #{ev_idx}: missing required 'timestamp' field.")
@@ -725,8 +730,9 @@ def iter_workflow_pod_templates(
         for idx_wg, wg in enumerate(ray_spec.get("workerGroupSpecs") or []):
             if isinstance(wg, dict):
                 wg_name = str(wg.get("groupName") or f"worker-{idx_wg}")
+                wg_pods = max(1, int(wg.get("replicas") or 1)) * max(1, int(wg.get("numOfHosts") or 1))
                 templates.append(
-                    WorkflowPodTemplate(wg_name, max(1, int(wg.get("replicas") or 1)), _as_dict(wg.get("template")))
+                    WorkflowPodTemplate(wg_name, wg_pods, _as_dict(wg.get("template")))
                 )
 
     def _append_workload_templates(pod_sets: Any) -> None:
@@ -1028,6 +1034,7 @@ def filter_initial_running_pods(
         sched_ep = parse_rfc3339_epoch(pl.get("schedulingTime"), strict=strict_timestamps)
         first_notice_ep = parse_rfc3339_epoch(pl.get("firstNoticeTime"), strict=strict_timestamps)
         ns_first_admit = admit_map.get(p_ns)
+        window_end = max(t0_epoch + initial_window_sec, effective_start_epoch)
 
         if ns_first_admit is not None:
             # A NotAdmitted workflow in this namespace became Admitted during the scrape at `ns_first_admit`.
@@ -1035,9 +1042,13 @@ def filter_initial_running_pods(
             #   - InfraEvent.timestamp (nanosecond precision) >= ns_first_admit (or at the next periodic scrape),
             #   - schedulingTime / firstNoticeTime (1s-truncated metav1.Time) >= floor(ns_first_admit).
             sec_floor_admit = float(math.floor(ns_first_admit))
-            ev_cutoff = min(t0_epoch + initial_window_sec, ns_first_admit)
+            ev_initial = (
+                ev_epoch <= window_end
+                if window_end < ns_first_admit
+                else ev_epoch < ns_first_admit
+            )
             is_initial = (
-                ev_epoch < ev_cutoff
+                ev_initial
                 or (sched_ep is not None and sched_ep < sec_floor_admit and sched_ep <= effective_start_epoch)
                 or (
                     first_notice_ep is not None
@@ -1048,7 +1059,7 @@ def filter_initial_running_pods(
         else:
             # No NotAdmitted workflow in this namespace transitioned to Admitted in workflows.json
             is_initial = (
-                ev_epoch <= t0_epoch + initial_window_sec
+                ev_epoch <= window_end
                 or (sched_ep is not None and sched_ep <= effective_start_epoch)
                 or (first_notice_ep is not None and first_notice_ep <= effective_start_epoch)
             )

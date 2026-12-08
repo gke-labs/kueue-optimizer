@@ -36,6 +36,7 @@ from chamber.manifests import KueueScenarioConfiguration  # noqa: E402
 from chamber.parsers import normalize_scrape_interval as parser_normalize_scrape_interval  # noqa: E402
 from chamber.scenario import (  # noqa: E402
     ExecutionTimeIndex,
+    WorkloadExecutionInfo,
     WorkflowPodTemplate,
     extract_workflow_podset_shapes,
     has_kueue_queue_or_domain,
@@ -1994,6 +1995,582 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
             prereq_rcs = {d["metadata"]["name"] for d in bundle.prereq_and_queue_docs if d.get("kind") == "RuntimeClass"}
             self.assertIn("pc-ray-custom", prereq_pcs)
             self.assertIn("rc-ray-custom", prereq_rcs)
+
+    def test_outline_summarize_queue_load_uses_translated_manifest_kind(self) -> None:
+        """F1: outline.py must summarize translated LWS/RayJob/RayCluster JobSet manifests without zeroing resources."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="32", mem="128Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            rayjob = {
+                "apiVersion": "ray.io/v1",
+                "kind": "RayJob",
+                "metadata": {"name": "rj-outline", "namespace": "ns1", "labels": {"kueue.x-k8s.io/queue-name": "lq1"}},
+                "spec": {
+                    "rayClusterSpec": {
+                        "headGroupSpec": {
+                            "template": {
+                                "spec": {
+                                    "containers": [
+                                        {"name": "head", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "4Gi"}}}
+                                    ]
+                                }
+                            }
+                        },
+                        "workerGroupSpecs": [
+                            {
+                                "groupName": "wg",
+                                "replicas": 2,
+                                "template": {
+                                    "spec": {
+                                        "containers": [
+                                            {"name": "w", "image": "pause", "resources": {"requests": {"cpu": "4", "memory": "8Gi"}}}
+                                        ]
+                                    }
+                                },
+                            }
+                        ],
+                    }
+                },
+            }
+            _write_jsonl(sc_dir / "workflows.json", [_wf_ev(rayjob, offset=5.0, wl_state="NotAdmitted", lq="lq1")])
+            _write_jsonl(sc_dir / "execution-time.json", [])
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+
+        lq_docs = [d for d in bundle.prereq_and_queue_docs if d.get("kind") == "LocalQueue"]
+        summary = outline_mod._summarize_queue_load(lq_docs, bundle.scheduled_workflows)
+        self.assertEqual(summary.total_wf_pods, 3)
+        self.assertAlmostEqual(summary.total_wf_cpu, 10.0)
+        self.assertAlmostEqual(summary.total_wf_mem_gi, 20.0)
+        self.assertAlmostEqual(float(summary.wf_stats_by_cq["cq1"]["cpu"]), 10.0)
+        self.assertAlmostEqual(float(summary.wf_stats_by_cq["cq1"]["mem_gi"]), 20.0)
+
+    def test_filter_initial_running_pods_preserves_pre_jump_pods_without_scheduling_time(self) -> None:
+        """F2: Pods created between t0+initial_window and effective_start_epoch without schedulingTime must not vanish."""
+        from chamber.scenario import filter_initial_running_pods
+
+        pod_new_events = {
+            ("infra-extra", "pre-jump-no-sched"): (
+                50.0,
+                {"apiVersion": "v1", "kind": "Pod", "name": "pre-jump-no-sched", "namespace": "infra-extra", "placement": "n1", "resourceRequest": {"cpu": "1", "memory": "1Gi"}},
+            ),
+            ("ns1", "pre-jump-before-admit"): (
+                50.0,
+                {"apiVersion": "v1", "kind": "Pod", "name": "pre-jump-before-admit", "namespace": "ns1", "placement": "n1", "resourceRequest": {"cpu": "1", "memory": "1Gi"}},
+            ),
+            ("ns1", "post-admit-pod"): (
+                105.0,
+                {"apiVersion": "v1", "kind": "Pod", "name": "post-admit-pod", "namespace": "ns1", "placement": "n1", "resourceRequest": {"cpu": "1", "memory": "1Gi"}},
+            ),
+        }
+        qualifying, expired = filter_initial_running_pods(
+            pod_new_events,
+            {},
+            t0_epoch=0.0,
+            effective_start_epoch=100.0,
+            initial_window_sec=1.0,
+            earliest_admit_by_ns={"ns1": 105.0},
+        )
+        self.assertEqual(expired, 0)
+        self.assertEqual(
+            {(p_ns, p_name) for p_ns, p_name, *_ in qualifying},
+            {("infra-extra", "pre-jump-no-sched"), ("ns1", "pre-jump-before-admit")},
+        )
+
+        # Full load_scenario_bundle check: pod at t=+50s (jump to t=+100s) is retained in initial_pods rather than dropped.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [
+                    _node_ev("n1", cpu="8", mem="32Gi", offset=0.0),
+                    _ns_ev("ns1", offset=0.0),
+                    _rf_ev("rf1", offset=0.0),
+                    _cq_ev("cq1", offset=0.0),
+                    _lq_ev("lq1", "ns1", "cq1", offset=0.0),
+                    _pod_infra_ev("daemon-midgap", ns="kube-system", placement="n1", offset=50.0, cpu="1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [_wf_ev(_job_obj("j1", suspend=True), offset=100.0, wl_state="NotAdmitted", lq="lq1")],
+            )
+            _write_jsonl(sc_dir / "execution-time.json", [])
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual([p.manifest["metadata"]["annotations"]["kueue-optimizer.gke.io/original-name"] for p in bundle.initial_pods], ["daemon-midgap"])
+
+    def test_podgroup_deleted_without_object_marks_podgroup_deleted(self) -> None:
+        """F3: Pod Deleted event with payload.object=None must still clear PodGroup membership."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            pg_pod_1 = {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "pg-pod-1",
+                    "namespace": "ns1",
+                    "creationTimestamp": _ts(-10.0),
+                    "labels": {"kueue.x-k8s.io/queue-name": "lq1"},
+                    "annotations": {"kueue.x-k8s.io/pod-group-name": "pg1"},
+                },
+                "spec": {"containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}]},
+            }
+            pg_pod_2 = {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "pg-pod-2",
+                    "namespace": "ns1",
+                    "creationTimestamp": _ts(-10.0),
+                    "labels": {"kueue.x-k8s.io/queue-name": "lq1"},
+                    "annotations": {"kueue.x-k8s.io/pod-group-name": "pg1"},
+                },
+                "spec": {"containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}]},
+            }
+            del_1 = {"timestamp": _ts(0.2), "eventType": "Deleted", "payload": {"objectKind": "Pod", "name": "pg-pod-1", "namespace": "ns1"}}
+            del_2 = {"timestamp": _ts(0.3), "eventType": "Deleted", "payload": {"objectKind": "Pod", "name": "pg-pod-2", "namespace": "ns1"}}
+            # Post-t0 job anchors effective_start_epoch at t=+5s, well after pg1 was deleted at t=+0.3s.
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(pg_pod_1, offset=0.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(pg_pod_2, offset=0.0, wl_state="Admitted", lq="lq1"),
+                    del_1,
+                    del_2,
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=5.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(sc_dir / "execution-time.json", [])
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(bundle.initial_workloads, [])
+
+    def test_partition_admitted_candidates_loop2_aligns_jump_and_interruptions(self) -> None:
+        """F4: Loop 2 must reject workloads created/admitted after jumped effective_start_epoch and requeueable-interrupted workloads."""
+        t0 = _T0.timestamp()
+        opts = _InitialBuildOptions(
+            t0_epoch=t0,
+            effective_start_epoch=t0 + 100.0,
+            speedup=1.0,
+            min_pod_duration_sec=0.5,
+        )
+        # 1) Created/admitted after jumped effective_start_epoch (within +0.5s window) -> must NOT become t0 active.
+        post_jump = WorkloadExecutionInfo(
+            workload_name="pg-post-jump",
+            namespace="ns1",
+            owner_kind="PodGroup",
+            owner_name="pg-post-jump",
+            local_queue_name="lq1",
+            creation_epoch=t0 + 100.2,
+            admitted_epochs=[t0 + 100.4],
+        )
+        # 2) Interrupted via NodeFailure/Evicted before effective_start_epoch without re-admission -> must NOT become t0 active.
+        evicted_pre_start = WorkloadExecutionInfo(
+            workload_name="pg-evicted-pre-start",
+            namespace="ns1",
+            owner_kind="PodGroup",
+            owner_name="pg-evicted-pre-start",
+            local_queue_name="lq1",
+            creation_epoch=t0 - 10.0,
+            admitted_epochs=[t0 - 5.0],
+            requeueable_interrupted_epochs=[t0 + 20.0],
+            interruption_reasons=["NodeFailure"],
+        )
+        # 3) Interrupted at +20s, re-admitted at +50s before effective_start_epoch=+100s -> STILL active at +100s.
+        readmitted_pre_start = WorkloadExecutionInfo(
+            workload_name="pg-readmitted-pre-start",
+            namespace="ns1",
+            owner_kind="PodGroup",
+            owner_name="pg-readmitted-pre-start",
+            local_queue_name="lq1",
+            creation_epoch=t0 - 10.0,
+            admitted_epochs=[t0 - 5.0, t0 + 50.0],
+            preempted_epochs=[t0 + 20.0],
+            interruption_reasons=["Preempted"],
+        )
+        exec_index = ExecutionTimeIndex(
+            by_workload_name={
+                ("ns1", "pg-post-jump"): post_jump,
+                ("ns1", "pg-evicted-pre-start"): evicted_pre_start,
+                ("ns1", "pg-readmitted-pre-start"): readmitted_pre_start,
+            }
+        )
+        active, _, _ = loader_mod._partition_admitted_candidates(
+            [],
+            scheduled_not_admitted_owners=set(),
+            exec_index=exec_index,
+            next_post_t0_seq=1,
+            opts=opts,
+        )
+        self.assertEqual([c.name for c in active], ["pg-readmitted-pre-start"])
+
+    def test_ray_workergroup_num_of_hosts_counted_in_templates_and_untranslated_sanitize(self) -> None:
+        """F5: iter_workflow_pod_templates and untranslated RayJob/RayCluster sanitization must multiply by numOfHosts."""
+        raycluster = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayCluster",
+            "metadata": {"name": "rc-multihost", "namespace": "ns1"},
+            "spec": {
+                "headGroupSpec": {
+                    "template": {"spec": {"containers": [{"name": "head", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "4Gi"}}}]}}
+                },
+                "workerGroupSpecs": [
+                    {
+                        "groupName": "tpu-wg",
+                        "replicas": 2,
+                        "numOfHosts": 4,
+                        "template": {"spec": {"containers": [{"name": "w", "image": "pause", "resources": {"requests": {"cpu": "4", "memory": "8Gi"}}}]}}
+                    }
+                ],
+            },
+        }
+        rayjob = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayJob",
+            "metadata": {"name": "rj-multihost", "namespace": "ns1"},
+            "spec": {
+                "submitterPodTemplate": {"spec": {"containers": [{"name": "sub", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}]}},
+                "rayClusterSpec": raycluster["spec"],
+            },
+        }
+        rc_shapes = extract_workflow_podset_shapes(raycluster, "RayCluster")
+        self.assertEqual([(n, c) for n, c, _ in rc_shapes], [("head", 1), ("tpu-wg", 8)])
+        rj_shapes = extract_workflow_podset_shapes(rayjob, "RayJob")
+        self.assertEqual([(n, c) for n, c, _ in rj_shapes], [("submitter", 1), ("head", 1), ("tpu-wg", 8)])
+
+        _, rc_pods = _inject_pod_execution_time_and_sanitize_workflow(
+            raycluster, "10", 10.0, 10.0, translate_unsupported_crds=False
+        )
+        _, rj_pods = _inject_pod_execution_time_and_sanitize_workflow(
+            rayjob, "10", 10.0, 10.0, translate_unsupported_crds=False
+        )
+        self.assertEqual(rc_pods, 9)
+        self.assertEqual(rj_pods, 10)
+
+    def test_deployment_promotes_template_priority_class_and_candidate_resolves_template_queue_name(self) -> None:
+        """F6: Deployment preserves template priority-class and t0 candidate resolves template queue-name across multi-LQ."""
+        dep = {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "dep-tpl-meta", "namespace": "ns1"},
+            "spec": {
+                "replicas": 1,
+                "template": {
+                    "metadata": {
+                        "labels": {
+                            "kueue.x-k8s.io/queue-name": "lq-b",
+                            "kueue.x-k8s.io/priority-class": "pc-high",
+                        }
+                    },
+                    "spec": {
+                        "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}]
+                    },
+                },
+            },
+        }
+        sanitized, _ = _inject_pod_execution_time_and_sanitize_workflow(dep, "1", 1.0, 1.0)
+        self.assertEqual(sanitized["metadata"]["labels"]["kueue.x-k8s.io/queue-name"], "lq-b")
+        self.assertEqual(sanitized["metadata"]["labels"]["kueue.x-k8s.io/priority-class"], "pc-high")
+        self.assertNotIn("kueue.x-k8s.io/priority-class", sanitized["spec"]["template"]["metadata"].get("labels", {}))
+
+        # With two LocalQueues and two ClusterQueues in ns1, _resolve_cq_and_lq_for_candidate must still find lq-b/cq-b.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [
+                    _node_ev("n1"),
+                    _ns_ev("ns1"),
+                    _rf_ev("rf1"),
+                    _cq_ev("cq-a"),
+                    _cq_ev("cq-b"),
+                    _lq_ev("lq-a", "ns1", "cq-a"),
+                    _lq_ev("lq-b", "ns1", "cq-b"),
+                    {
+                        "timestamp": _ts(0.0),
+                        "eventType": "New",
+                        "payload": {"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "WorkloadPriorityClass", "metadata": {"name": "pc-high"}, "value": 500},
+                    },
+                ],
+            )
+            _write_jsonl(sc_dir / "workflows.json", [_wf_ev(dep, offset=0.0, wl_state="Admitted", lq="")])
+            _write_jsonl(sc_dir / "execution-time.json", [])
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=False)
+            self.assertEqual(len(bundle.initial_deployments), 1)
+            idep = bundle.initial_deployments[0]
+            self.assertEqual(idep.local_queue_name, "lq-b")
+            self.assertEqual(idep.cluster_queue_name, "cq-b")
+            self.assertEqual(idep.priority_class_name, "pc-high")
+            self.assertEqual(idep.priority, 500)
+
+    def test_validation_enforces_contract_enums_spec_dict_and_numeric_bounds(self) -> None:
+        """F7: Contract eventType/workloadState enums, dict spec, and positive finite numeric options are enforced."""
+        from runner.validation import validate_workflow_events
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(sc_dir / "infra.json", [_node_ev("n1"), _ns_ev("ns1")])
+            _write_jsonl(sc_dir / "workflows.json", [_wf_ev(_job_obj("j1", suspend=True), offset=1.0, wl_state="NotAdmitted")])
+            _write_jsonl(sc_dir / "execution-time.json", [])
+
+            for bad_kwargs in (
+                {"speedup": 0.0},
+                {"speedup": -2.0},
+                {"speedup": float("nan")},
+                {"min_pod_duration_sec": 0.0},
+                {"default_exec_sec": -1.0},
+                {"initial_window_sec": -0.5},
+                {"interrupted_duration_multiplier": float("nan")},
+                {"interrupted_duration_multiplier": float("inf")},
+            ):
+                with self.assertRaises(ValueError):
+                    load_scenario_bundle(sc_dir, **bad_kwargs)  # type: ignore[arg-type]
+
+            # Invalid workflow eventType, workloadState, and non-dict spec fail validation.
+            bad_wf_ev = _wf_ev(_job_obj("j1"), ev_type="Modified")
+            with self.assertRaisesRegex(ValueError, "eventType"):
+                validate_workflow_events([bad_wf_ev], sc_dir / "workflows.json")
+
+            bad_state_ev = _wf_ev(_job_obj("j1"), wl_state="Pending")
+            with self.assertRaisesRegex(ValueError, "workloadState"):
+                validate_workflow_events([bad_state_ev], sc_dir / "workflows.json")
+
+            bad_spec_obj = _job_obj("j1")
+            bad_spec_obj["spec"] = ["not-a-dict"]
+            with self.assertRaisesRegex(ValueError, "payload\\.object\\.spec"):
+                validate_workflow_events([_wf_ev(bad_spec_obj)], sc_dir / "workflows.json")
+
+            # Invalid infra eventType fails load_scenario_bundle.
+            _write_jsonl(sc_dir / "infra.json", [{**_node_ev("n1"), "eventType": "Added"}])
+            with self.assertRaisesRegex(ValueError, "eventType"):
+                load_scenario_bundle(sc_dir)
+
+            # Invalid execution-time eventType fails strict indexing.
+            bad_exec = sc_dir / "bad-exec.json"
+            _write_jsonl(bad_exec, [_exec_ev("wl1", "j1", ev_type="Queued")])
+            with self.assertRaisesRegex(ValueError, "eventType"):
+                index_execution_times(bad_exec, strict_timestamps=True)
+
+    def test_resolve_podset_assignment_uses_first_non_empty_placement(self) -> None:
+        """F11: _resolve_podset_assignment_for_group must skip leading empty placements when matching flavor."""
+        parsed_infra = _ParsedInfra(
+            nodes_by_name={
+                "node-b": {
+                    "apiVersion": "v1",
+                    "kind": "Node",
+                    "metadata": {"name": "node-b", "labels": {"pool": "b"}},
+                }
+            },
+            namespaces_by_name={},
+            runtime_classes_by_name={},
+            topologies_by_name={},
+            flavors_by_name={
+                "rf-a": {"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ResourceFlavor", "metadata": {"name": "rf-a"}, "spec": {"nodeLabels": {"pool": "a"}}},
+                "rf-b": {"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ResourceFlavor", "metadata": {"name": "rf-b"}, "spec": {"nodeLabels": {"pool": "b"}}},
+            },
+            cohorts_by_name={},
+            priority_classes_by_name={},
+            cqs_by_name={},
+            lqs_by_key={},
+            pod_new_events={},
+            pod_delete_epochs={},
+        )
+        cq_doc = {
+            "spec": {
+                "resourceGroups": [
+                    {
+                        "coveredResources": ["cpu"],
+                        "flavors": [{"name": "rf-a"}, {"name": "rf-b"}],
+                    }
+                ]
+            }
+        }
+        psa, _ = loader_mod._resolve_podset_assignment_for_group(
+            role_hash="abcd1234",
+            count=2,
+            reqs={"cpu": "1"},
+            placements=["", "node-b"],
+            cq_doc=cq_doc,
+            parsed_infra=parsed_infra,
+            scraped_psas=[],
+        )
+        self.assertEqual(psa["flavors"]["cpu"], "rf-b")
+
+    def test_partition_admitted_candidates_loop1_multi_preemption_pre_start_readmission(self) -> None:
+        """Loop 1 must retain a candidate readmitted after multiple pre-start preemptions, and drop if re-preempted."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="8", mem="32Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            # Pre-start timeline: admit@10, preempt@20, admit@30, preempt@40, admit@50 -> active at effective_start=60.
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(_job_obj("j-multi", suspend=False, creation_off=5.0), offset=10.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=60.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-multi", "j-multi", offset=10.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("wl-multi", "j-multi", offset=20.0, ev_type="PartialExecution", duration_sec=5.0),
+                    _exec_ev("wl-multi", "j-multi", offset=30.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("wl-multi", "j-multi", offset=40.0, ev_type="PartialExecution", duration_sec=5.0),
+                    _exec_ev("wl-multi", "j-multi", offset=50.0, ev_type="Admitted", duration_sec=30.0),
+                ],
+            )
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual({w.workload_name for w in bundle.initial_workloads}, {"t0pg-j-multi"})
+
+            # Add one more pre-start preemption at 55 (not followed by admission) -> must NOT stay in initial_workloads.
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-multi", "j-multi", offset=10.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("wl-multi", "j-multi", offset=20.0, ev_type="PartialExecution", duration_sec=5.0),
+                    _exec_ev("wl-multi", "j-multi", offset=30.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("wl-multi", "j-multi", offset=40.0, ev_type="PartialExecution", duration_sec=5.0),
+                    _exec_ev("wl-multi", "j-multi", offset=50.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("wl-multi", "j-multi", offset=55.0, ev_type="PartialExecution", duration_sec=5.0),
+                ],
+            )
+            bundle_preempted = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(bundle_preempted.initial_workloads, [])
+            self.assertEqual(
+                [w.name for w in bundle_preempted.scheduled_workflows if w.name == "j-multi"],
+                ["j-multi"],
+            )
+
+    def test_partition_admitted_candidates_loop1_blocks_podgroup_worker_copy_and_evicted_pre_start(self) -> None:
+        """Loop 1 must exclude pre-start-interrupted PodGroups, MK worker copies, and Evicted->post-start Preempted Jobs."""
+        # 1. PodGroup from workflows.json preempted before effective_start_epoch without pre-start re-admission.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="8", mem="32Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            pg_pod = {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "pg-pod-0",
+                    "namespace": "ns1",
+                    "creationTimestamp": _ts(5.0),
+                    "labels": {
+                        "kueue.x-k8s.io/queue-name": "lq1",
+                        "kueue.x-k8s.io/pod-group-name": "pg-pre",
+                        "kueue.x-k8s.io/pod-group-total-count": "1",
+                    },
+                },
+                "spec": {"containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "4Gi"}}}]},
+            }
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(pg_pod, offset=10.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=60.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("pg-pre", "pg-pre", owner_kind="PodGroup", offset=10.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("pg-pre", "pg-pre", owner_kind="PodGroup", offset=20.0, ev_type="PartialExecution", duration_sec=5.0),
+                ],
+            )
+            pg_bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(pg_bundle.initial_workloads, [])
+
+        # 2. MultiKueue worker remote copy interrupted before effective_start_epoch without pre-start re-admission.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="8", mem="32Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(
+                        _job_obj("j-mk-worker", suspend=False, creation_off=5.0, managed_by="kueue.x-k8s.io/multikueue"),
+                        offset=10.0,
+                        wl_state="Admitted",
+                        lq="lq1",
+                    ),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=60.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev(
+                        "wl-mk-worker",
+                        "j-mk-worker",
+                        offset=10.0,
+                        ev_type="Admitted",
+                        duration_sec=30.0,
+                        mk_origin="mk-origin",
+                    ),
+                    _exec_ev(
+                        "wl-mk-worker",
+                        "j-mk-worker",
+                        offset=20.0,
+                        ev_type="PartialExecution",
+                        duration_sec=5.0,
+                        mk_origin="mk-origin",
+                    ),
+                ],
+            )
+            mk_worker_bundle = load_scenario_bundle(
+                sc_dir,
+                skip_initial_offset=True,
+                is_multikueue_worker=True,
+                preserve_multikueue=True,
+            )
+            self.assertEqual(mk_worker_bundle.initial_workloads, [])
+
+        # 3. Pre-start Evicted interruption (t=20) followed by post-start Preempted event (t=80 > effective_start=60).
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="8", mem="32Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(_job_obj("j-evicted-pre", suspend=False, creation_off=5.0), offset=10.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=60.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            evicted_ev = _exec_ev("wl-evpre", "j-evicted-pre", offset=20.0, ev_type="PartialExecution", duration_sec=5.0)
+            evicted_ev["payload"]["interruptionReason"] = "NodeFailure"
+            evicted_ev["payload"]["preempted"] = False
+            post_preempt_ev = _exec_ev("wl-evpre", "j-evicted-pre", offset=80.0, ev_type="PartialExecution", duration_sec=10.0)
+            post_preempt_ev["payload"]["interruptionReason"] = "Preempted"
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-evpre", "j-evicted-pre", offset=10.0, ev_type="Admitted", duration_sec=30.0),
+                    evicted_ev,
+                    post_preempt_ev,
+                ],
+            )
+            evicted_bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(evicted_bundle.initial_workloads, [])
+            self.assertEqual(
+                [w.name for w in evicted_bundle.scheduled_workflows if w.name == "j-evicted-pre"],
+                ["j-evicted-pre"],
+            )
 
 
 if __name__ == "__main__":

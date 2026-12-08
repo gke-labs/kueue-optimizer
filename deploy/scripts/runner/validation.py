@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from chamber.constants import (
+    CONTRACT_EVENT_TYPES,
+    CONTRACT_WORKLOAD_STATES,
     DEFAULT_PAUSE_IMAGE,
     LEAKED_RUNTIME_ANNOTATIONS as LEAKED_RUNTIME_ANNOTATIONS,
     RESERVED_POD_LABELS,
@@ -169,6 +171,19 @@ def validate_workflow_events(workflow_events: list[dict[str, Any]], wf_file: Pat
     """Validate workflow event payloads, GVK allowlists, DNS labels, and metadata consistency."""
     for idx_wf, ev in enumerate(workflow_events):
         ev_type = str(ev.get("eventType") or "")
+        if ev_type not in CONTRACT_EVENT_TYPES:
+            raise ValueError(
+                f"{wf_file} event #{idx_wf}: disallowed workflow eventType {ev_type!r}; "
+                f"allowed: {sorted(CONTRACT_EVENT_TYPES)}."
+            )
+        raw_wl_state = ev.get("workloadState")
+        if raw_wl_state is not None and str(raw_wl_state) != "":
+            wl_state = str(raw_wl_state)
+            if wl_state not in CONTRACT_WORKLOAD_STATES:
+                raise ValueError(
+                    f"{wf_file} event #{idx_wf}: disallowed workflow workloadState {wl_state!r}; "
+                    f"allowed: {sorted(CONTRACT_WORKLOAD_STATES)}."
+                )
         pl = ev.get("payload")
         if not isinstance(pl, dict):
             raise ValueError(f"{wf_file} event #{idx_wf}: missing or non-object 'payload'.")
@@ -206,6 +221,9 @@ def validate_workflow_events(workflow_events: list[dict[str, Any]], wf_file: Pat
             meta = raw_obj.get("metadata")
             if meta is not None and not isinstance(meta, dict):
                 raise ValueError(f"{wf_file} event #{idx_wf}: 'payload.object.metadata' must be a JSON object.")
+            raw_spec = raw_obj.get("spec")
+            if raw_spec is not None and not isinstance(raw_spec, dict):
+                raise ValueError(f"{wf_file} event #{idx_wf}: 'payload.object.spec' must be a JSON object.")
             meta_dict = meta or {}
             if meta_dict.get("name"):
                 meta_name = validate_dns_subdomain(
@@ -947,6 +965,87 @@ def _inject_pod_execution_time_and_sanitize_workflow(
                                     if isinstance(lims_blk, dict) and rk_s not in lims_blk:
                                         lims_blk[rk_s] = rv
 
+    def _strip_template_metadata(
+        raw_meta: dict[str, Any],
+        *,
+        clean_server_fields: bool = False,
+        strip_non_deployment: bool = True,
+        promote_kueue_labels: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        t_meta = _clean_metadata(raw_meta, copy_meta=False) if clean_server_fields else raw_meta
+        t_ann = dict(t_meta.get("annotations") or {})
+        for leaked_key in LEAKED_RUNTIME_ANNOTATIONS:
+            t_ann.pop(leaked_key, None)
+        for adm_key in KUEUE_ADMISSION_INJECTED_ANNOTATIONS:
+            t_ann.pop(adm_key, None)
+        if strip_non_deployment:
+            for non_dep_key in NON_DEPLOYMENT_LEAKED_ANNOTATIONS:
+                t_ann.pop(non_dep_key, None)
+        t_labels = dict(t_meta.get("labels") or {})
+        if not preserve_multikueue:
+            for mk_key in MULTIKUEUE_WORKLOAD_META_KEYS:
+                t_ann.pop(mk_key, None)
+                t_labels.pop(mk_key, None)
+        if promote_kueue_labels:
+            for k_lbl in ("kueue.x-k8s.io/queue-name", "kueue.x-k8s.io/priority-class"):
+                if not str(labels.get(k_lbl) or "").strip():
+                    promoted = str(
+                        t_labels.get(k_lbl) or t_ann.get(k_lbl) or ann.get(k_lbl) or ""
+                    ).strip()
+                    if promoted:
+                        labels[k_lbl] = promoted
+                        meta["labels"] = labels
+        for r_lbl in RESERVED_POD_LABELS:
+            t_labels.pop(r_lbl, None)
+        t_labels.pop("kueue-optimizer.gke.io/initial-pod", None)
+        return t_meta, t_ann, t_labels
+
+    def _finalize_template_metadata(
+        t_meta: dict[str, Any],
+        t_ann: dict[str, Any],
+        t_labels: dict[str, Any],
+        *,
+        keep_empty_annotations: bool = True,
+    ) -> None:
+        if t_ann or keep_empty_annotations:
+            t_meta["annotations"] = t_ann
+        elif "annotations" in t_meta:
+            t_meta.pop("annotations", None)
+        if t_labels:
+            t_meta["labels"] = t_labels
+        elif "labels" in t_meta:
+            t_meta.pop("labels", None)
+
+    def _apply_pod_timing_annotations(t_ann: dict[str, Any]) -> None:
+        tpl_scaled_delay = _scale_startup_delay(t_ann) or top_scaled_startup
+        if tpl_scaled_delay is not None:
+            t_ann["kueue-optimizer.gke.io/pod-startup-delay-seconds"] = tpl_scaled_delay
+        if top_never_ready:
+            t_ann["kueue-optimizer.gke.io/pod-never-ready"] = "true"
+        if extra_pod_annotations:
+            t_ann.update({str(k): str(v) for k, v in extra_pod_annotations.items()})
+
+    def _compute_wave_timing(job_spec: dict[str, Any]) -> tuple[int, int, str, float, float, float, float]:
+        parallelism = max(1, int(job_spec.get("parallelism") or job_spec.get("completions") or 1))
+        completions = max(parallelism, int(job_spec.get("completions") or parallelism))
+        waves = math.ceil(completions / parallelism)
+        w_exec_str = exec_str
+        job_raw_dur = raw_duration_sec
+        job_comp_dur = compressed_duration_sec
+        pod_raw_dur = raw_duration_sec
+        pod_comp_dur = compressed_duration_sec
+        if waves > 1:
+            if scale_by_waves:
+                per_wave_comp = max(min_pod_duration_sec, compressed_duration_sec / waves)
+                w_exec_str = format_pod_execution_seconds(per_wave_comp, min_seconds=min_pod_duration_sec)
+                job_comp_dur = max(compressed_duration_sec, per_wave_comp * waves)
+                pod_raw_dur = raw_duration_sec / waves
+                pod_comp_dur = per_wave_comp
+            else:
+                job_raw_dur = raw_duration_sec * waves
+                job_comp_dur = compressed_duration_sec * waves
+        return parallelism, waves, w_exec_str, job_raw_dur, job_comp_dur, pod_raw_dur, pod_comp_dur
+
     def _patch_pod_template(
         tpl: dict[str, Any],
         override_exec_str: str | None = None,
@@ -956,40 +1055,26 @@ def _inject_pod_execution_time_and_sanitize_workflow(
     ) -> None:
         if not isinstance(tpl, dict):
             return
-        t_meta = tpl.setdefault("metadata", {})
-        t_ann = dict(t_meta.get("annotations") or {})
-        for leaked_key in LEAKED_RUNTIME_ANNOTATIONS:
-            t_ann.pop(leaked_key, None)
-        for adm_key in KUEUE_ADMISSION_INJECTED_ANNOTATIONS:
-            t_ann.pop(adm_key, None)
-        for non_dep_key in NON_DEPLOYMENT_LEAKED_ANNOTATIONS:
-            t_ann.pop(non_dep_key, None)
-        t_labels = dict(t_meta.get("labels") or {})
-        if not preserve_multikueue:
-            for mk_key in MULTIKUEUE_WORKLOAD_META_KEYS:
-                t_ann.pop(mk_key, None)
-                t_labels.pop(mk_key, None)
+        t_meta, t_ann, t_labels = _strip_template_metadata(tpl.setdefault("metadata", {}))
         t_ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = override_exec_str or exec_str
-        tpl_scaled_delay = _scale_startup_delay(t_ann) or top_scaled_startup
-        if tpl_scaled_delay is not None:
-            t_ann["kueue-optimizer.gke.io/pod-startup-delay-seconds"] = tpl_scaled_delay
-        if top_never_ready:
-            t_ann["kueue-optimizer.gke.io/pod-never-ready"] = "true"
-        if extra_pod_annotations:
-            t_ann.update({str(k): str(v) for k, v in extra_pod_annotations.items()})
-        t_meta["annotations"] = t_ann
-        for r_lbl in RESERVED_POD_LABELS:
-            t_labels.pop(r_lbl, None)
-        t_labels.pop("kueue-optimizer.gke.io/initial-pod", None)
-        if t_labels:
-            t_meta["labels"] = t_labels
-        elif "labels" in t_meta:
-            t_meta.pop("labels", None)
+        _apply_pod_timing_annotations(t_ann)
+        _finalize_template_metadata(t_meta, t_ann, t_labels)
         _patch_pod_spec(
             tpl.setdefault("spec", {}),
             dl_raw_dur=raw_duration_sec if dl_raw_dur is None else dl_raw_dur,
             dl_comp_dur=compressed_duration_sec if dl_comp_dur is None else dl_comp_dur,
         )
+
+    def _patch_ray_cluster_spec(rcs: dict[str, Any]) -> int:
+        added = 0
+        if "headGroupSpec" in rcs and isinstance(rcs["headGroupSpec"], dict):
+            _patch_pod_template(rcs["headGroupSpec"].setdefault("template", {}))
+            added += 1
+        for wg in rcs.get("workerGroupSpecs") or []:
+            if isinstance(wg, dict):
+                added += max(1, int(wg.get("replicas") or 1)) * max(1, int(wg.get("numOfHosts") or 1))
+                _patch_pod_template(wg.setdefault("template", {}))
+        return added
 
     total_pods = 0
 
@@ -1002,51 +1087,16 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             replicas = max(1, int(rj.get("replicas") or 1))
             job_tpl = rj.setdefault("template", {})
             if isinstance(job_tpl, dict) and isinstance(job_tpl.get("metadata"), dict):
-                j_meta = _clean_metadata(job_tpl["metadata"], copy_meta=False)
-                j_ann = dict(j_meta.get("annotations") or {})
-                for leaked_key in LEAKED_RUNTIME_ANNOTATIONS:
-                    j_ann.pop(leaked_key, None)
-                for adm_key in KUEUE_ADMISSION_INJECTED_ANNOTATIONS:
-                    j_ann.pop(adm_key, None)
-                for non_dep_key in NON_DEPLOYMENT_LEAKED_ANNOTATIONS:
-                    j_ann.pop(non_dep_key, None)
-                j_labels = dict(j_meta.get("labels") or {})
-                if not preserve_multikueue:
-                    for mk_key in MULTIKUEUE_WORKLOAD_META_KEYS:
-                        j_ann.pop(mk_key, None)
-                        j_labels.pop(mk_key, None)
-                for r_lbl in RESERVED_POD_LABELS:
-                    j_labels.pop(r_lbl, None)
-                j_labels.pop("kueue-optimizer.gke.io/initial-pod", None)
-                if j_ann:
-                    j_meta["annotations"] = j_ann
-                elif "annotations" in j_meta:
-                    j_meta.pop("annotations", None)
-                if j_labels:
-                    j_meta["labels"] = j_labels
-                elif "labels" in j_meta:
-                    j_meta.pop("labels", None)
+                j_meta, j_ann, j_labels = _strip_template_metadata(
+                    job_tpl["metadata"], clean_server_fields=True
+                )
+                _finalize_template_metadata(j_meta, j_ann, j_labels, keep_empty_annotations=False)
                 job_tpl["metadata"] = j_meta
             job_tpl_spec = job_tpl.setdefault("spec", {})
             job_tpl_spec.pop("ttlSecondsAfterFinished", None)
-            parallelism = max(1, int(job_tpl_spec.get("parallelism") or job_tpl_spec.get("completions") or 1))
-            completions = max(parallelism, int(job_tpl_spec.get("completions") or parallelism))
-            rj_waves = math.ceil(completions / parallelism)
-            rj_exec_str = exec_str
-            rj_raw_dur = raw_duration_sec
-            rj_comp_dur = compressed_duration_sec
-            rj_pod_raw_dur = raw_duration_sec
-            rj_pod_comp_dur = compressed_duration_sec
-            if rj_waves > 1:
-                if scale_by_waves:
-                    per_wave_comp = max(min_pod_duration_sec, compressed_duration_sec / rj_waves)
-                    rj_exec_str = format_pod_execution_seconds(per_wave_comp, min_seconds=min_pod_duration_sec)
-                    rj_comp_dur = max(compressed_duration_sec, per_wave_comp * rj_waves)
-                    rj_pod_raw_dur = raw_duration_sec / rj_waves
-                    rj_pod_comp_dur = per_wave_comp
-                else:
-                    rj_raw_dur = raw_duration_sec * rj_waves
-                    rj_comp_dur = compressed_duration_sec * rj_waves
+            parallelism, _rj_waves, rj_exec_str, rj_raw_dur, rj_comp_dur, rj_pod_raw_dur, rj_pod_comp_dur = (
+                _compute_wave_timing(job_tpl_spec)
+            )
             max_js_raw_dur = max(max_js_raw_dur, rj_raw_dur)
             max_js_comp_dur = max(max_js_comp_dur, rj_comp_dur)
             _scale_active_deadline_seconds(
@@ -1075,26 +1125,12 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         spec.pop("selector", None)
         spec.pop("manualSelector", None)
         spec.pop("ttlSecondsAfterFinished", None)
-        parallelism = max(1, int(spec.get("parallelism") or spec.get("completions") or 1))
-        completions = max(parallelism, int(spec.get("completions") or parallelism))
-        waves = math.ceil(completions / parallelism)
-        job_exec_str = exec_str
-        job_raw_dur = raw_duration_sec
-        job_comp_dur = compressed_duration_sec
-        pod_raw_dur = raw_duration_sec
-        pod_comp_dur = compressed_duration_sec
-        if waves > 1:
-            if scale_by_waves:
-                per_wave_comp = max(min_pod_duration_sec, compressed_duration_sec / waves)
-                job_exec_str = format_pod_execution_seconds(per_wave_comp, min_seconds=min_pod_duration_sec)
-                ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = job_exec_str
-                ann["kueue-optimizer.gke.io/pod-waves"] = str(waves)
-                job_comp_dur = max(compressed_duration_sec, per_wave_comp * waves)
-                pod_raw_dur = raw_duration_sec / waves
-                pod_comp_dur = per_wave_comp
-            else:
-                job_raw_dur = raw_duration_sec * waves
-                job_comp_dur = compressed_duration_sec * waves
+        parallelism, waves, job_exec_str, job_raw_dur, job_comp_dur, pod_raw_dur, pod_comp_dur = (
+            _compute_wave_timing(spec)
+        )
+        if waves > 1 and scale_by_waves:
+            ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = job_exec_str
+            ann["kueue-optimizer.gke.io/pod-waves"] = str(waves)
         _scale_active_deadline_seconds(
             spec,
             eff_speedup,
@@ -1116,42 +1152,19 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         spec["paused"] = bool(spec.get("paused", False))
         total_pods += replicas
         tpl = spec.setdefault("template", {})
-        t_meta = tpl.setdefault("metadata", {})
-        t_ann = dict(t_meta.get("annotations") or {})
-        for leaked_key in LEAKED_RUNTIME_ANNOTATIONS:
-            t_ann.pop(leaked_key, None)
-        for adm_key in KUEUE_ADMISSION_INJECTED_ANNOTATIONS:
-            t_ann.pop(adm_key, None)
-        t_labels = dict(t_meta.get("labels") or {})
-        if not preserve_multikueue:
-            for mk_key in MULTIKUEUE_WORKLOAD_META_KEYS:
-                t_ann.pop(mk_key, None)
-                t_labels.pop(mk_key, None)
+        t_meta, t_ann, t_labels = _strip_template_metadata(
+            tpl.setdefault("metadata", {}),
+            strip_non_deployment=False,
+            promote_kueue_labels=True,
+        )
         t_ann.pop("kueue-optimizer.gke.io/pod-execution-time-seconds", None)
         t_ann["kueue-optimizer.gke.io/long-running-pod"] = "true"
         t_ann["kueue-optimizer.gke.io/infinite-duration"] = "true"
         dep_applied_name = str(meta.get("name") or "")
         if dep_applied_name:
             t_ann["kueue-optimizer.gke.io/deployment-name"] = dep_applied_name
-        tpl_scaled_delay = _scale_startup_delay(t_ann) or top_scaled_startup
-        if tpl_scaled_delay is not None:
-            t_ann["kueue-optimizer.gke.io/pod-startup-delay-seconds"] = tpl_scaled_delay
-        if top_never_ready:
-            t_ann["kueue-optimizer.gke.io/pod-never-ready"] = "true"
-        if extra_pod_annotations:
-            t_ann.update({str(k): str(v) for k, v in extra_pod_annotations.items()})
-        t_meta["annotations"] = t_ann
-        tpl_lq = str(t_labels.get("kueue.x-k8s.io/queue-name") or "").strip()
-        if tpl_lq and not labels.get("kueue.x-k8s.io/queue-name"):
-            labels["kueue.x-k8s.io/queue-name"] = tpl_lq
-            meta["labels"] = labels
-        for r_lbl in RESERVED_POD_LABELS:
-            t_labels.pop(r_lbl, None)
-        t_labels.pop("kueue-optimizer.gke.io/initial-pod", None)
-        if t_labels:
-            t_meta["labels"] = t_labels
-        elif "labels" in t_meta:
-            t_meta.pop("labels", None)
+        _apply_pod_timing_annotations(t_ann)
+        _finalize_template_metadata(t_meta, t_ann, t_labels)
         tpl_spec = tpl.setdefault("spec", {})
         _patch_pod_spec(tpl_spec)
         tpl_spec["restartPolicy"] = "Always"
@@ -1180,23 +1193,11 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             total_pods += 1
         rcs = spec.get("rayClusterSpec") or {}
         if isinstance(rcs, dict):
-            if "headGroupSpec" in rcs and isinstance(rcs["headGroupSpec"], dict):
-                _patch_pod_template(rcs["headGroupSpec"].setdefault("template", {}))
-                total_pods += 1
-            for wg in rcs.get("workerGroupSpecs") or []:
-                if isinstance(wg, dict):
-                    total_pods += max(1, int(wg.get("replicas") or 1))
-                    _patch_pod_template(wg.setdefault("template", {}))
+            total_pods += _patch_ray_cluster_spec(rcs)
 
     elif kind == "RayCluster":
         spec["suspend"] = True
-        if "headGroupSpec" in spec and isinstance(spec["headGroupSpec"], dict):
-            _patch_pod_template(spec["headGroupSpec"].setdefault("template", {}))
-            total_pods += 1
-        for wg in spec.get("workerGroupSpecs") or []:
-            if isinstance(wg, dict):
-                total_pods += max(1, int(wg.get("replicas") or 1))
-                _patch_pod_template(wg.setdefault("template", {}))
+        total_pods += _patch_ray_cluster_spec(spec)
 
     elif kind == "Pod":
         total_pods += 1
