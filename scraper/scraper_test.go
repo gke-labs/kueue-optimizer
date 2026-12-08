@@ -14307,6 +14307,16 @@ clientConnection:
 			wantMKKeys:      []string{"gcInterval", "origin"},
 			forbidMKKeys:    []string{"clusterProfile"},
 		},
+		{
+			name: "v1beta2 explicit empty managedJobsNamespaceSelector matches all namespaces",
+			rawYAML: `
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+managedJobsNamespaceSelector: {}
+`,
+			wantOK:          true,
+			wantHasSelector: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -14317,6 +14327,11 @@ clientConnection:
 			}
 			if !ok {
 				return
+			}
+			if strings.Contains(tc.name, "empty managedJobsNamespaceSelector") {
+				if sel == nil || !sel.Matches(labels.Set{"kubernetes.io/metadata.name": "kube-system"}) {
+					t.Fatalf("expected explicit {} selector to match kube-system, got sel=%v", sel)
+				}
 			}
 			_, hasFS := got["fairSharing"]
 			if hasFS != tc.wantFairShare {
@@ -15019,6 +15034,68 @@ func TestNamespaceScopeLazyLabelFetch(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("concurrent callers share single in-flight namespace get", func(t *testing.T) {
+		kubeClient := kubefake.NewSimpleClientset(&corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "concurrent-ns",
+				Labels: map[string]string{"kubernetes.io/metadata.name": "concurrent-ns"},
+			},
+		})
+		firstStarted := make(chan struct{})
+		releaseGet := make(chan struct{})
+		var gateOnce sync.Once
+		kubeClient.PrependReactor("get", "namespaces", func(act k8stesting.Action) (bool, runtime.Object, error) {
+			gateOnce.Do(func() { close(firstStarted) })
+			<-releaseGet
+			return false, nil, nil
+		})
+
+		s := newTestScraper(t, Config{}, kubeClient, nil, nil)
+		sel, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
+			MatchExpressions: []metav1.LabelSelectorRequirement{{
+				Key:      "kueue.x-k8s.io/exclude",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   []string{"true"},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("selector: %v", err)
+		}
+		s.mu.Lock()
+		s.managedJobsNamespaceSelector = sel
+		s.mu.Unlock()
+
+		var wg sync.WaitGroup
+		results := make([]bool, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			results[0] = s.namespaceInScope("concurrent-ns")
+		}()
+		<-firstStarted
+		go func() {
+			defer wg.Done()
+			results[1] = s.namespaceInScope("concurrent-ns")
+		}()
+		// Give the second goroutine a brief moment to block on the singleflight channel before releasing.
+		time.Sleep(30 * time.Millisecond)
+		close(releaseGet)
+		wg.Wait()
+
+		if !results[0] || !results[1] {
+			t.Fatalf("expected both concurrent callers to see concurrent-ns in scope, got %v", results)
+		}
+		var getNSCount int
+		for _, act := range kubeClient.Actions() {
+			if act.GetVerb() == "get" && act.GetResource().Resource == "namespaces" {
+				getNSCount++
+			}
+		}
+		if getNSCount != 1 {
+			t.Fatalf("expected 1 singleflight namespace get action, got %d", getNSCount)
+		}
+	})
 }
 
 func TestRunExcludesOutOfScopeNamespacesAndAggregatesNodeUsage(t *testing.T) {
@@ -15544,5 +15621,148 @@ func TestUnmanagedNodeAggregateFullAnonymization(t *testing.T) {
 	}
 	if aggPod["placement"] != anonNodeName || aggPod["name"] != "unmanaged-pods-"+anonNodeName || aggPod["namespace"] != "infra-pods" {
 		t.Errorf("unexpected anonymized aggregate pod record (want node %q): %+v", anonNodeName, aggPod)
+	}
+}
+
+func TestRunShutdownFlushesPendingUnmanagedNodeAggregate(t *testing.T) {
+	t0 := metav1.NewTime(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	p1 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "sys-1", Namespace: "kube-system", UID: "uid-1", ResourceVersion: "1", CreationTimestamp: t0},
+		Spec: corev1.PodSpec{
+			NodeName: "n1",
+			Containers: []corev1.Container{{
+				Name:      "c",
+				Image:     DefaultPauseImage,
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	p2 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "sys-2", Namespace: "kube-system", UID: "uid-2", ResourceVersion: "2", CreationTimestamp: t0},
+		Spec: corev1.PodSpec{
+			NodeName: "n1",
+			Containers: []corev1.Container{{
+				Name:      "c",
+				Image:     DefaultPauseImage,
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	kubeClient := kubefake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system"}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}},
+		p1,
+	)
+	podWatcher := watch.NewFake()
+	kubeClient.PrependWatchReactor("pods", k8stesting.DefaultWatchReactor(podWatcher, nil))
+
+	tmpDir := t.TempDir()
+	readyFile := filepath.Join(tmpDir, "ready.json")
+	cfg := Config{
+		Interval:          time.Hour,
+		InfraFile:         filepath.Join(tmpDir, "infra.json"),
+		WorkflowsFile:     filepath.Join(tmpDir, "workflows.json"),
+		ExecutionTimeFile: filepath.Join(tmpDir, "execution-time.json"),
+		ReadyFile:         readyFile,
+	}
+	infraLog, err := NewJSONEventLog(cfg.InfraFile)
+	if err != nil {
+		t.Fatalf("NewJSONEventLog infra: %v", err)
+	}
+	wfLog, err := NewJSONEventLog(cfg.WorkflowsFile)
+	if err != nil {
+		t.Fatalf("NewJSONEventLog workflows: %v", err)
+	}
+	execLog, err := NewJSONEventLog(cfg.ExecutionTimeFile)
+	if err != nil {
+		t.Fatalf("NewJSONEventLog exec: %v", err)
+	}
+	s := NewScraper(cfg, kubeClient, kueuefake.NewSimpleClientset(), jobsetfake.NewSimpleClientset(), nil, infraLog, wfLog, execLog)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- s.Run(ctx) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	podWatcher.Add(p2)
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		n := len(s.unmanagedPods)
+		s.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("Scraper.Run returned error: %v", err)
+	}
+
+	evs := readJSONLines[map[string]any](t, mustReadFile(t, cfg.InfraFile))
+	var aggEvents []map[string]any
+	for _, ev := range evs {
+		pl := ev["payload"].(map[string]any)
+		if pl["kind"] == "Pod" && pl["name"] == "unmanaged-pods-n1" {
+			aggEvents = append(aggEvents, ev)
+		}
+	}
+	if len(aggEvents) != 2 {
+		t.Fatalf("expected 2 aggregate events (t0 New + shutdown Update), got %d: %+v", len(aggEvents), aggEvents)
+	}
+	if aggEvents[0]["eventType"] != string(EventNew) || aggEvents[0]["payload"].(map[string]any)["aggregatedPodCount"] != float64(1) {
+		t.Errorf("unexpected t0 event: %+v", aggEvents[0])
+	}
+	if aggEvents[1]["eventType"] != string(EventUpdate) || aggEvents[1]["payload"].(map[string]any)["aggregatedPodCount"] != float64(2) {
+		t.Errorf("unexpected shutdown flush event: %+v", aggEvents[1])
+	}
+}
+
+func TestScrapeOnceAppliesKueueConfigBeforeNamespaceScope(t *testing.T) {
+	kueueCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
+		Data: map[string]string{
+			"controller_manager_config.yaml": `apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+managedJobsNamespaceSelector:
+  matchExpressions:
+    - key: kueue.x-k8s.io/exclude
+      operator: NotIn
+      values: ["true"]
+`,
+		},
+	}
+	kubeClient := kubefake.NewSimpleClientset(
+		kueueCM,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "excluded-ns", Labels: map[string]string{"kueue.x-k8s.io/exclude": "true"}}},
+	)
+	s := newTestScraper(t, Config{}, kubeClient, kueuefake.NewSimpleClientset(), nil)
+	s.ScrapeOnce(context.Background())
+
+	rawInfra := string(mustReadFile(t, s.cfg.InfraFile))
+	if strings.Contains(rawInfra, "excluded-ns") {
+		t.Fatalf("ScrapeOnce leaked excluded-ns before reading Kueue Config:\n%s", rawInfra)
+	}
+	if !strings.Contains(rawInfra, `"name":"team-a"`) {
+		t.Fatalf("expected team-a Namespace in infra.json, got:\n%s", rawInfra)
+	}
+	s.mu.Lock()
+	latchedExcluded := s.inScopeNamespaces["excluded-ns"]
+	s.mu.Unlock()
+	if latchedExcluded {
+		t.Fatalf("excluded-ns was erroneously latched into inScopeNamespaces during ScrapeOnce")
 	}
 }

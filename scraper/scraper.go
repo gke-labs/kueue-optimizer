@@ -419,7 +419,8 @@ type Scraper struct {
 	defaultNamespaceSelector     labels.Selector                     // Kueue default managedJobsNamespaceSelector when none is configured
 	namespaceLabels              map[string]map[string]string        // namespace name -> labels (including kubernetes.io/metadata.name)
 	inScopeNamespaces            map[string]bool                     // latched namespaces that matched scope at least once
-	namespaceLabelFetchAt        map[string]time.Time                // namespace -> last lazy label lookup attempt
+	namespaceLabelFetchAt        map[string]time.Time                // namespace -> last failed lazy label lookup attempt
+	namespaceLabelFetchInFlight  map[string]chan struct{}            // namespace -> active lazy label Get completion signal
 	lastLoggedScopeSelector      string                              // last logged source+selector description
 	unmanagedPods                map[string]unmanagedPodUsage        // out-of-scope running pods (ns/name -> usage)
 	unmanagedNodeAgg             map[string]*unmanagedNodeAggState   // raw node name -> emitted per-node aggregate state
@@ -478,64 +479,65 @@ func NewScraper(
 	defaultNSSel := labels.NewSelector().Add(*defaultNSReq)
 
 	s := &Scraper{
-		cfg:                       cfg,
-		hasher:                    hasher,
-		kubeClient:                kubeClient,
-		kueueClient:               kueueClient,
-		jobsetClient:              jobsetClient,
-		dynamicClient:             dynamicClient,
-		infraLog:                  infraLog,
-		workflowsLog:              workflowsLog,
-		execTimeLog:               execTimeLog,
-		loggedUnavailable:         make(map[string]bool),
-		unavailableUntil:          make(map[string]time.Time),
-		activeWatchKinds:          make(map[string]bool),
-		infraCache:                make(map[string]map[string]cachedObject),
-		deletedInfra:              make(map[string]map[string]infraTombstone),
-		podStates:                 make(map[string]*trackedPodState),
-		deletedPods:               make(map[string]podDeletionTombstone),
-		deletedPodUIDs:            make(map[string]time.Time),
-		tombstoneRetention:        defaultTombstoneRetention,
-		workflowStates:            make(map[string]*trackedWorkflowState),
-		podGroupToPods:            make(map[string]map[string]struct{}),
-		ownerStates:               make(map[string]WorkloadState),
-		deploymentWlStates:        make(map[string]map[string]WorkloadState),
-		lwsWlStates:               make(map[string]map[string]WorkloadState),
-		ownerToWorkload:           make(map[string]string),
-		workloadToOwner:           make(map[string]workloadOwnerRef),
-		workloadOwnerKeys:         make(map[string][]string),
-		prebuiltWorkloadToOwner:   make(map[string]workloadOwnerRef),
-		ownerMultiKueue:           make(map[string]workflowLinkMeta),
-		ownerUIDs:                 make(map[string]string),
-		ownerDurationHints:        make(map[string]durationHints),
-		workloadOrigin:            make(map[string]string),
-		workloadIsTAS:             make(map[string]bool),
-		workloadPodSets:           make(map[string][]string),
-		jobSetQueues:              make(map[string]string),
-		jobToJobSet:               make(map[string]string),
-		rayClusterToRayJob:        make(map[string]string),
-		deploymentUIDToKey:        make(map[string]string),
-		activeDeploymentUID:       make(map[string]string),
-		deletedDeploymentUIDs:     make(map[string]string),
-		activeLWSUID:              make(map[string]string),
-		deletedLWSUIDs:            make(map[string]string),
-		replicaSetToDeployment:    make(map[string]string),
-		replicaSetToDeploymentUID: make(map[string]string),
-		replicaSetsByNS:           make(map[string]map[string]struct{}),
-		nonDeploymentReplicaSets:  make(map[string]bool),
-		podToReplicaSet:           make(map[string]string),
-		replicaSetToPods:          make(map[string]map[string]struct{}),
-		podToDeployment:           make(map[string]string),
-		podToDeploymentUID:        make(map[string]string),
-		nonDeploymentPods:         make(map[string]bool),
-		workloadStates:            make(map[string]*workloadExecState),
-		preFinishedWorkloads:      make(map[string]string),
-		defaultNamespaceSelector:  defaultNSSel,
-		namespaceLabels:           make(map[string]map[string]string),
-		inScopeNamespaces:         make(map[string]bool),
-		namespaceLabelFetchAt:     make(map[string]time.Time),
-		unmanagedPods:             make(map[string]unmanagedPodUsage),
-		unmanagedNodeAgg:          make(map[string]*unmanagedNodeAggState),
+		cfg:                         cfg,
+		hasher:                      hasher,
+		kubeClient:                  kubeClient,
+		kueueClient:                 kueueClient,
+		jobsetClient:                jobsetClient,
+		dynamicClient:               dynamicClient,
+		infraLog:                    infraLog,
+		workflowsLog:                workflowsLog,
+		execTimeLog:                 execTimeLog,
+		loggedUnavailable:           make(map[string]bool),
+		unavailableUntil:            make(map[string]time.Time),
+		activeWatchKinds:            make(map[string]bool),
+		infraCache:                  make(map[string]map[string]cachedObject),
+		deletedInfra:                make(map[string]map[string]infraTombstone),
+		podStates:                   make(map[string]*trackedPodState),
+		deletedPods:                 make(map[string]podDeletionTombstone),
+		deletedPodUIDs:              make(map[string]time.Time),
+		tombstoneRetention:          defaultTombstoneRetention,
+		workflowStates:              make(map[string]*trackedWorkflowState),
+		podGroupToPods:              make(map[string]map[string]struct{}),
+		ownerStates:                 make(map[string]WorkloadState),
+		deploymentWlStates:          make(map[string]map[string]WorkloadState),
+		lwsWlStates:                 make(map[string]map[string]WorkloadState),
+		ownerToWorkload:             make(map[string]string),
+		workloadToOwner:             make(map[string]workloadOwnerRef),
+		workloadOwnerKeys:           make(map[string][]string),
+		prebuiltWorkloadToOwner:     make(map[string]workloadOwnerRef),
+		ownerMultiKueue:             make(map[string]workflowLinkMeta),
+		ownerUIDs:                   make(map[string]string),
+		ownerDurationHints:          make(map[string]durationHints),
+		workloadOrigin:              make(map[string]string),
+		workloadIsTAS:               make(map[string]bool),
+		workloadPodSets:             make(map[string][]string),
+		jobSetQueues:                make(map[string]string),
+		jobToJobSet:                 make(map[string]string),
+		rayClusterToRayJob:          make(map[string]string),
+		deploymentUIDToKey:          make(map[string]string),
+		activeDeploymentUID:         make(map[string]string),
+		deletedDeploymentUIDs:       make(map[string]string),
+		activeLWSUID:                make(map[string]string),
+		deletedLWSUIDs:              make(map[string]string),
+		replicaSetToDeployment:      make(map[string]string),
+		replicaSetToDeploymentUID:   make(map[string]string),
+		replicaSetsByNS:             make(map[string]map[string]struct{}),
+		nonDeploymentReplicaSets:    make(map[string]bool),
+		podToReplicaSet:             make(map[string]string),
+		replicaSetToPods:            make(map[string]map[string]struct{}),
+		podToDeployment:             make(map[string]string),
+		podToDeploymentUID:          make(map[string]string),
+		nonDeploymentPods:           make(map[string]bool),
+		workloadStates:              make(map[string]*workloadExecState),
+		preFinishedWorkloads:        make(map[string]string),
+		defaultNamespaceSelector:    defaultNSSel,
+		namespaceLabels:             make(map[string]map[string]string),
+		inScopeNamespaces:           make(map[string]bool),
+		namespaceLabelFetchAt:       make(map[string]time.Time),
+		namespaceLabelFetchInFlight: make(map[string]chan struct{}),
+		unmanagedPods:               make(map[string]unmanagedPodUsage),
+		unmanagedNodeAgg:            make(map[string]*unmanagedNodeAggState),
 	}
 	s.infraWriter = newOrderedLogWriter(&s.infraLog, cfg.InfraFile, s.recordIOError)
 	s.workflowsWriter = newOrderedLogWriter(&s.workflowsLog, cfg.WorkflowsFile, s.recordIOError)
@@ -1534,7 +1536,9 @@ func (s *Scraper) Run(ctx context.Context) error {
 		select {
 		case <-runCtx.Done():
 			wg.Wait()
-			s.flushInFlightWorkloadsAsPartial(time.Now().UTC())
+			shutdownNow := time.Now().UTC()
+			s.flushInFlightWorkloadsAsPartial(shutdownNow)
+			s.flushUnmanagedNodeUsage(shutdownNow)
 			syncErr := s.syncLogs()
 			if err := s.ioError(); err != nil {
 				return err
@@ -1687,6 +1691,11 @@ func (s *Scraper) pruneExpiredTombstonesLocked(now time.Time) {
 		}
 	}
 	s.pruneDeletedPodUIDsLocked(now)
+	for ns, fetchedAt := range s.namespaceLabelFetchAt {
+		if now.Sub(fetchedAt) >= 10*time.Second {
+			delete(s.namespaceLabelFetchAt, ns)
+		}
+	}
 	s.lastTombstonePrune = now
 }
 
@@ -1708,6 +1717,9 @@ func (s *Scraper) maybePruneTombstonesLocked(now time.Time, mapLen int) {
 // scrapePeriodicOnly refreshes resources that do not have real-time watch loops,
 // prunes expired deletion tombstones, and syncs output logs.
 func (s *Scraper) scrapePeriodicOnly(ctx context.Context, now time.Time) {
+	if s.shouldPeriodicScrapeKind("Configuration") {
+		s.scrapeKueueConfiguration(ctx, now)
+	}
 	if s.shouldPeriodicScrapeKind("Namespace") {
 		s.scrapeNamespaces(ctx, now)
 	}
@@ -1716,9 +1728,6 @@ func (s *Scraper) scrapePeriodicOnly(ctx context.Context, now time.Time) {
 	}
 	if s.shouldPeriodicScrapeKind("PriorityClass") {
 		s.scrapePriorityClasses(ctx, now)
-	}
-	if s.shouldPeriodicScrapeKind("Configuration") {
-		s.scrapeKueueConfiguration(ctx, now)
 	}
 	s.flushUnmanagedNodeUsage(now)
 	s.mu.Lock()
@@ -1801,6 +1810,9 @@ func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods
 	if s.shouldPeriodicScrapeKind("Node") {
 		out["Node"], _ = s.scrapeNodes(ctx, now)
 	}
+	if s.shouldPeriodicScrapeKind("Configuration") {
+		s.scrapeKueueConfiguration(ctx, now)
+	}
 	if s.shouldPeriodicScrapeKind("Namespace") {
 		s.scrapeNamespaces(ctx, now)
 	}
@@ -1809,9 +1821,6 @@ func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods
 	}
 	if s.shouldPeriodicScrapeKind("PriorityClass") {
 		s.scrapePriorityClasses(ctx, now)
-	}
-	if s.shouldPeriodicScrapeKind("Configuration") {
-		s.scrapeKueueConfiguration(ctx, now)
 	}
 	if s.kueueClient != nil {
 		for _, b := range s.kueueInfraBindings() {
@@ -2275,6 +2284,9 @@ func (s *Scraper) reconcileNamespacesList(items []corev1.Namespace, now, listSta
 	inScope := make([]bool, len(items))
 	s.mu.Lock()
 	s.namespaceLabels = nsLblMap
+	for nsName := range nsLblMap {
+		delete(s.namespaceLabelFetchAt, nsName)
+	}
 	for i := range items {
 		inScope[i] = s.isNamespaceInScopeLocked(items[i].Name)
 	}
@@ -2338,12 +2350,16 @@ func parseKueueConfigurationYAML(rawYAML string) (map[string]any, labels.Selecto
 
 	var nsSel labels.Selector
 	if rawSel, exists := raw["managedJobsNamespaceSelector"]; exists && rawSel != nil {
-		if selBytes, err := json.Marshal(rawSel); err == nil {
+		if selBytes, err := json.Marshal(rawSel); err != nil {
+			log.Printf("WARN failed to parse managedJobsNamespaceSelector in Kueue Configuration; falling back to default: %v", err)
+		} else {
 			var ls metav1.LabelSelector
-			if err := json.Unmarshal(selBytes, &ls); err == nil {
-				if sel, err := metav1.LabelSelectorAsSelector(&ls); err == nil {
-					nsSel = sel
-				}
+			if err := json.Unmarshal(selBytes, &ls); err != nil {
+				log.Printf("WARN failed to parse managedJobsNamespaceSelector in Kueue Configuration; falling back to default: %v", err)
+			} else if sel, err := metav1.LabelSelectorAsSelector(&ls); err != nil {
+				log.Printf("WARN failed to parse managedJobsNamespaceSelector in Kueue Configuration; falling back to default: %v", err)
+			} else {
+				nsSel = sel
 			}
 		}
 	}
@@ -5046,38 +5062,56 @@ func (s *Scraper) ensureNamespaceLabels(ns string) {
 	if ns == "" {
 		return
 	}
-	now := time.Now().UTC()
-	s.mu.Lock()
-	if s.inScopeNamespaces[ns] || s.namespaceLabels[ns] != nil {
+	ctx := s.baseCtx()
+	for {
+		now := time.Now().UTC()
+		s.mu.Lock()
+		if s.inScopeNamespaces[ns] || s.namespaceLabels[ns] != nil {
+			s.mu.Unlock()
+			return
+		}
+		sel, _ := s.effectiveNamespaceSelectorLocked()
+		if !selectorNeedsNamespaceLabels(sel) || s.kubeClient == nil {
+			s.mu.Unlock()
+			return
+		}
+		if ch, inFlight := s.namespaceLabelFetchInFlight[ns]; inFlight {
+			s.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return
+			}
+		}
+		if last, ok := s.namespaceLabelFetchAt[ns]; ok && now.Sub(last) < 10*time.Second {
+			s.mu.Unlock()
+			return
+		}
+		ch := make(chan struct{})
+		s.namespaceLabelFetchInFlight[ns] = ch
 		s.mu.Unlock()
-		return
-	}
-	sel, _ := s.effectiveNamespaceSelectorLocked()
-	if !selectorNeedsNamespaceLabels(sel) || s.kubeClient == nil {
-		s.mu.Unlock()
-		return
-	}
-	if last, ok := s.namespaceLabelFetchAt[ns]; ok && now.Sub(last) < 10*time.Second {
-		s.mu.Unlock()
-		return
-	}
-	s.namespaceLabelFetchAt[ns] = now
-	s.mu.Unlock()
 
-	nsObj, err := s.kubeClient.CoreV1().Namespaces().Get(s.baseCtx(), ns, metav1.GetOptions{})
-	if err != nil || nsObj == nil {
+		nsObj, err := s.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+		s.mu.Lock()
+		if err == nil && nsObj != nil {
+			lblCopy := make(map[string]string, len(nsObj.Labels)+1)
+			for k, v := range nsObj.Labels {
+				lblCopy[k] = v
+			}
+			lblCopy["kubernetes.io/metadata.name"] = nsObj.Name
+			if s.namespaceLabels[ns] == nil {
+				s.namespaceLabels[ns] = lblCopy
+			}
+			delete(s.namespaceLabelFetchAt, ns)
+		} else {
+			s.namespaceLabelFetchAt[ns] = time.Now().UTC()
+		}
+		delete(s.namespaceLabelFetchInFlight, ns)
+		close(ch)
+		s.mu.Unlock()
 		return
 	}
-	lblCopy := make(map[string]string, len(nsObj.Labels)+1)
-	for k, v := range nsObj.Labels {
-		lblCopy[k] = v
-	}
-	lblCopy["kubernetes.io/metadata.name"] = nsObj.Name
-	s.mu.Lock()
-	if s.namespaceLabels[ns] == nil {
-		s.namespaceLabels[ns] = lblCopy
-	}
-	s.mu.Unlock()
 }
 
 func (s *Scraper) namespaceInScope(ns string) bool {
