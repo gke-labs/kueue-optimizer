@@ -1443,6 +1443,308 @@ class TestMetricsAggregationAndSaturationFixes(unittest.TestCase):
         fake_proc.terminate.assert_called_once()
         fake_proc.wait.assert_called_once()
 
+    def test_r4_saturation_finish_tokens_deployment_surge_cap_and_nan_inf_guards(self) -> None:
+        # 1. Succeeded/JobFinished with "failover" or "0 failed" must NOT be classified excluded_interrupted.
+        for reason, msg in (
+            ("Succeeded", "Job failover-test completed (0 failed)"),
+            ("JobFinished", "Job failover-test completed (0 failed)"),
+            ("JobFinished", "Job completed (failed: 0)"),
+        ):
+            wl_ok = _wl(
+                "wl-failover-ok",
+                [_podset("main", 1, {"cpu": "4"}, dur=10)],
+                [
+                    _cond("QuotaReserved", "True", self.T0),
+                    _cond("Admitted", "True", self.T0),
+                    _cond("Finished", "True", self.T0 + 10, reason, msg),
+                ],
+            )
+            res = sat.classify_workload_for_saturation(wl_ok, [], self.T0, self.T0 + 10)
+            self.assertEqual(res.outcome, "completed", msg=f"{reason}: {msg}")
+            self.assertAlmostEqual(res.eff_res_sec["cpu"], 40.0, places=6)
+
+        # Explicit 0-succeeded PodGroup or real failures remain excluded_interrupted.
+        for reason, msg in (
+            ("Succeeded", "Pods succeeded: 0/2"),
+            ("JobFinished", "Job failed: BackoffLimitExceeded"),
+            ("JobFinished", "Job has reached the specified backoff limit"),
+        ):
+            wl_bad = _wl(
+                "wl-fail-real",
+                [_podset("main", 1, {"cpu": "4"}, dur=10)],
+                [
+                    _cond("QuotaReserved", "True", self.T0),
+                    _cond("Admitted", "True", self.T0),
+                    _cond("Finished", "True", self.T0 + 10, reason, msg),
+                ],
+            )
+            res_bad = sat.classify_workload_for_saturation(wl_bad, [], self.T0, self.T0 + 10)
+            self.assertEqual(res_bad.outcome, "excluded_interrupted", msg=f"{reason}: {msg}")
+            self.assertEqual(res_bad.eff_res_sec, {})
+
+        # 2. Deployment / Non-Indexed surge pods (1 terminating + 2 active, or 3 active) are capped at count=2 (100%, not 150%).
+        wl_dep = _wl(
+            "dep-web",
+            [_podset("main", 2, {"cpu": "4"})],
+            [
+                _cond("QuotaReserved", "True", self.T0),
+                _cond("Admitted", "True", self.T0),
+            ],
+        )
+        term_pod = {
+            "metadata": {
+                "name": "web-old-0",
+                "uid": "u-old",
+                "creationTimestamp": _iso(self.T0),
+                "deletionTimestamp": _iso(self.T0 + 8),
+            },
+            "status": {"phase": "Running", "startTime": _iso(self.T0)},
+        }
+        active_pods = [
+            {
+                "metadata": {"name": f"web-new-{i}", "uid": f"u-new-{i}", "creationTimestamp": _iso(self.T0)},
+                "status": {"phase": "Running", "startTime": _iso(self.T0)},
+            }
+            for i in range(2)
+        ]
+        res_dep = sat.classify_workload_for_saturation(wl_dep, [term_pod, *active_pods], self.T0, self.T0 + 10)
+        self.assertEqual(res_dep.outcome, "active_at_end")
+        # 2 pods * 4 CPU * 10s = 80.0 core-s (NOT 120.0 core-s / 150%).
+        self.assertAlmostEqual(res_dep.eff_res_sec["cpu"], 80.0, places=6)
+
+        surge_3 = [
+            {
+                "metadata": {"name": f"web-surge-{i}", "uid": f"u-s-{i}", "creationTimestamp": _iso(self.T0)},
+                "status": {"phase": "Running", "startTime": _iso(self.T0)},
+            }
+            for i in range(3)
+        ]
+        res_surge = sat.classify_workload_for_saturation(wl_dep, surge_3, self.T0, self.T0 + 10)
+        self.assertAlmostEqual(res_surge.eff_res_sec["cpu"], 80.0, places=6)
+
+        # 3. NaN / Inf / bool capacity values are rejected cleanly.
+        cap = sat._parse_capacity_mapping(
+            {"cpu": float("inf"), "memory": float("nan"), "pods": True, "gpu": "inf", "ok": "4"}
+        )
+        self.assertEqual(cap, {"ok": 4.0})
+        tl_cap, _ = sat._integrate_cluster_capacity(
+            [],
+            self.T0,
+            self.T0 + 10.0,
+            node_timeline=[
+                {"epoch": float("nan"), "capacity": {"cpu": 99.0}},
+                {"epoch": True, "capacity": {"cpu": 99.0}},
+                {"epoch": self.T0, "capacity": {"cpu": 4.0, "bad": float("inf")}},
+            ],
+        )
+        self.assertEqual(tl_cap, {"cpu": 40.0})
+
+    def test_r4_multikueue_prom_errors_offline_histograms_and_fleet_saturation_bounds(self) -> None:
+        # 1. Manager prometheus_error suppresses Section 4b (no fabricated measured 0s), and worker
+        # prometheus_error excludes partial range_by_name from Section 2 quota aggregation.
+        mgr_err = mk.ChamberMetricsPayload(
+            name="manager",
+            namespace="mk-mgr",
+            range_by_name={},
+            prometheus_error="RuntimeError: prom down",
+        )
+        w1_partial_err = mk.ChamberMetricsPayload(
+            name="worker-01",
+            namespace="mk-w1",
+            range_by_name={
+                "kueue_cluster_queue_nominal_quota": [
+                    {
+                        "metric": {"cluster_queue": "cq-1", "flavor": "f1", "resource": "cpu"},
+                        "values": [[100.0, "32"], [110.0, "32"]],
+                    }
+                ],
+                "kueue_cluster_queue_resource_usage": [
+                    {
+                        "metric": {"cluster_queue": "cq-1", "flavor": "f1", "resource": "cpu"},
+                        "values": [[100.0, "16"], [110.0, "16"]],
+                    }
+                ],
+            },
+            prometheus_error="RuntimeError: instant query failed",
+        )
+        err_bundle = mk.MultiKueueMetricsBundle(
+            workers={"worker-01": w1_partial_err},
+            manager=mgr_err,
+            start_epoch=100.0,
+            end_epoch=110.0,
+            query_end_epoch=110.0,
+            step=10.0,
+        )
+        self.assertEqual(mk.aggregate_manager_quota_and_evictions(err_bundle), ([], [], []))
+        self.assertEqual(mk.aggregate_worker_quota_utilization(err_bundle), [])
+
+        # Atomic assignment in _fetch_single_chamber_payload: if instant query fails, range_by_name stays {}.
+        fake_prom = mock.MagicMock()
+        fake_prom.query_range.return_value = [
+            {"metric": {"__name__": "kueue_cluster_queue_nominal_quota"}, "values": [[100.0, "8"]]}
+        ]
+        fake_prom.query_instant.side_effect = RuntimeError("instant boom")
+        with (
+            mock.patch.object(mk, "PrometheusClient", return_value=fake_prom),
+            mock.patch("sys.stderr", new_callable=lambda: __import__("io").StringIO()),
+        ):
+            p_atomic = mk._fetch_single_chamber_payload(
+                mk.WorkerTarget(cluster_name="worker-01", chamber_namespace="mk-w1", prometheus_url="http://127.0.0.1:1"),
+                baseline_time=99.0,
+                query_end=110.0,
+                step=1.0,
+            )
+        self.assertIn("instant boom", p_atomic.prometheus_error)
+        self.assertEqual(p_atomic.range_by_name, {})
+
+        # 2. Offline worker latency histograms query at outage_epoch (not query_end past 5m lookback-delta),
+        # and fall back to last_over_time when instant query returns [].
+        hist_ts_seen: list[tuple[str, float]] = []
+
+        class _OfflineProm:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def query_range(self, _expr, _start, _end, step=1.0):  # noqa: ARG002
+                return []
+
+            def query_instant(self, expr: str, eval_ts: float):
+                hist_ts_seen.append((expr, eval_ts))
+                if "bucket" in expr and eval_ts <= 150.0:
+                    return [
+                        {
+                            "metric": {
+                                "__name__": "kueue_admission_wait_time_seconds_count",
+                                "priority_class": "high",
+                            },
+                            "value": [eval_ts, "5"],
+                        }
+                    ]
+                if expr.startswith("last_over_time("):
+                    return [
+                        {
+                            "metric": {
+                                "__name__": "kueue_admission_wait_time_seconds_count",
+                                "priority_class": "high",
+                            },
+                            "value": [eval_ts, "3"],
+                        }
+                    ]
+                return []
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(mk, "PrometheusClient", _OfflineProm):
+            col_b = mk.collect_multikueue_metrics(
+                worker_targets=[
+                    mk.WorkerTarget(
+                        cluster_name="worker-01",
+                        chamber_namespace="mk-w1",
+                        prometheus_url="http://127.0.0.1:19091",
+                    ),
+                    mk.WorkerTarget(
+                        cluster_name="worker-02",
+                        chamber_namespace="mk-w2",
+                        prometheus_url="http://127.0.0.1:19092",
+                    ),
+                ],
+                start_epoch=100.0,
+                end_epoch=600.0,
+                query_end_epoch=601.0,
+                offline_workers={"worker-01", "worker-02"},
+                worker_outage_epochs={"worker-01": 150.0},
+            )
+        # worker-01 queried at outage_epoch=150.0 and preserved count=5; worker-02 recovered via last_over_time.
+        self.assertEqual(
+            col_b.workers["worker-01"].end_hist_by_name["kueue_admission_wait_time_seconds_count"][0]["value"][1],
+            "5",
+        )
+        self.assertEqual(
+            col_b.workers["worker-02"].end_hist_by_name["kueue_admission_wait_time_seconds_count"][0]["value"][1],
+            "3",
+        )
+        self.assertTrue(any(ts == 150.0 and "bucket" in expr for expr, ts in hist_ts_seen))
+        self.assertTrue(any(expr.startswith("last_over_time(") for expr, _ts in hist_ts_seen))
+
+        # 3a. Management-local completed workload (no status.clusterName) must NOT inflate worker fleet saturation >100%.
+        wl_worker_done = _wl(
+            "wl-on-w1",
+            [_podset("main", 1, {"cpu": "4"}, dur=10)],
+            [
+                _cond("Admitted", "True", self.T0),
+                _cond("Finished", "True", self.T0 + 10, "Succeeded"),
+            ],
+        )
+        wl_worker_done["status"]["clusterName"] = "worker-01"
+        wl_mgmt_local_done = _wl(
+            "wl-mgmt-local",
+            [_podset("main", 1, {"cpu": "4"}, dur=10)],
+            [
+                _cond("Admitted", "True", self.T0),
+                _cond("Finished", "True", self.T0 + 10, "Succeeded"),
+            ],
+        )
+        mgmt_local_bundle = mk.MultiKueueMetricsBundle(
+            workers={
+                "worker-01": mk.ChamberMetricsPayload(
+                    name="worker-01",
+                    namespace="mk-w1",
+                    snapshot={"nodes": [_node("n0", {"cpu": "4"})], "workloads": [], "pods": []},
+                )
+            },
+            manager=mk.ChamberMetricsPayload(
+                name="manager",
+                namespace="mk-mgr",
+                snapshot={"nodes": [], "workloads": [wl_worker_done, wl_mgmt_local_done], "pods": []},
+            ),
+            start_epoch=self.T0,
+            end_epoch=self.T0 + 10.0,
+            query_end_epoch=self.T0 + 10.0,
+        )
+        sat_ml = mk.aggregate_fleet_saturation(mgmt_local_bundle)
+        cpu_ml = next(r for r in sat_ml["fleetRows"] if r[0] == "cpu")
+        self.assertEqual(cpu_ml[2], "100.00%")
+
+        # 3b. Missing worker snapshot (payload.snapshot is None) emits collectionWarnings and does NOT inflate >100%.
+        wl_w2_done = _wl(
+            "wl-on-w2",
+            [_podset("main", 1, {"cpu": "4"}, dur=10)],
+            [
+                _cond("Admitted", "True", self.T0),
+                _cond("Finished", "True", self.T0 + 10, "Succeeded"),
+            ],
+        )
+        wl_w2_done["status"]["clusterName"] = "worker-02"
+        missing_snap_bundle = mk.MultiKueueMetricsBundle(
+            workers={
+                "worker-01": mk.ChamberMetricsPayload(
+                    name="worker-01",
+                    namespace="mk-w1",
+                    snapshot={"nodes": [_node("n0", {"cpu": "4"})], "workloads": [], "pods": []},
+                ),
+                "worker-02": mk.ChamberMetricsPayload(
+                    name="worker-02",
+                    namespace="mk-w2",
+                    snapshot=None,
+                ),
+            },
+            manager=mk.ChamberMetricsPayload(
+                name="manager",
+                namespace="mk-mgr",
+                snapshot={"nodes": [], "workloads": [wl_worker_done, wl_w2_done], "pods": []},
+            ),
+            start_epoch=self.T0,
+            end_epoch=self.T0 + 10.0,
+            query_end_epoch=self.T0 + 10.0,
+        )
+        rep_ms = mk.compute_multikueue_report(missing_snap_bundle)
+        cpu_ms = next(r for r in rep_ms["saturation"]["fleetRows"] if r[0] == "cpu")
+        self.assertEqual(cpu_ms[2], "100.00%")
+        self.assertTrue(
+            any("worker-02" in w and "snapshot missing" in w.lower() for w in rep_ms["metadata"]["collectionWarnings"])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

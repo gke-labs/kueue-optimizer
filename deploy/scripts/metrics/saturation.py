@@ -19,7 +19,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 import json
+import math
 import os
+import re
 import subprocess
 import time
 
@@ -55,8 +57,8 @@ LABEL_JOB_COMPLETION_INDEX = "batch.kubernetes.io/job-completion-index"
 LABEL_POD_GROUP_POD_INDEX = "kueue.x-k8s.io/pod-group-pod-index"
 
 _FAILED_FINISH_TOKENS: tuple[str, ...] = (
-    "fail",
     "failed",
+    "failure",
     "error",
     "timeout",
     "ownernotfound",
@@ -77,6 +79,39 @@ _SUCCEEDED_FINISH_MSG_TOKENS: tuple[str, ...] = (
     "succeeded",
     "completed",
 )
+_ZERO_FAILED_MSG_RE = re.compile(r"\b0\s+failed\b|\bfailed\s*[:=]\s*0\b")
+_FAILED_FINISH_MSG_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bfailed\b"),
+    re.compile(r"\bfailure\b"),
+    re.compile(r"\berror(?:s|ed)?\b"),
+    re.compile(r"\btimeout\b"),
+    re.compile(r"\bownernotfound\b"),
+    re.compile(r"\boutofsync\b"),
+    re.compile(r"\bbackofflimitexceeded\b"),
+    re.compile(r"\bbackoff\s+limit\b"),
+    re.compile(r"\bdeadlineexceeded\b"),
+    re.compile(r"\bdeadline\b"),
+    re.compile(r"\bexceeded\b"),
+    re.compile(r"\bcancel"),
+    re.compile(r"\babort"),
+    re.compile(r"\bpodfailurepolicy\b"),
+)
+
+
+def _is_failed_finish_condition(fin_reason: str, fin_msg: str) -> bool:
+    """Return True when a Kueue `Finished=True` condition indicates workload failure rather than success."""
+    reason = str(fin_reason or "").strip().lower()
+    msg = str(fin_msg or "").strip().lower()
+    if reason in _SUCCEEDED_FINISH_REASONS:
+        return "pods succeeded: 0/" in msg
+    if any(tok in reason for tok in _FAILED_FINISH_TOKENS):
+        return True
+    if not msg:
+        return False
+    clean_msg = _ZERO_FAILED_MSG_RE.sub("", msg)
+    if "pods succeeded: 0/" in clean_msg:
+        return True
+    return any(rx.search(clean_msg) is not None for rx in _FAILED_FINISH_MSG_RES)
 _POD_OWNER_REF_KINDS: frozenset[str] = frozenset(
     {"Job", "JobSet", "StatefulSet", "RayCluster", "RayJob", "LeaderWorkerSet"}
 )
@@ -358,7 +393,9 @@ def _supplement_slices_from_psa(
         for rk, rv in (psa.get("resourceUsage") or {}).items():
             if rk == "ephemeral-storage":
                 continue
-            psa_totals[rk] = psa_totals.get(rk, 0.0) + parse_k8s_quantity(rv, rk)
+            parsed_v = parse_k8s_quantity(rv, rk)
+            if math.isfinite(parsed_v) and parsed_v > 0.0:
+                psa_totals[rk] = psa_totals.get(rk, 0.0) + parsed_v
 
     if not slices:
         if psa_pod_count > 0:
@@ -428,7 +465,8 @@ def _supplement_slices_from_pods(
                 if p_dur is not None:
                     pod_durs.append(p_dur)
             for rk, rv in extract_pod_spec_resources(pod.get("spec")).items():
-                pod_res_totals[rk] = pod_res_totals.get(rk, 0.0) + rv
+                if math.isfinite(rv) and rv > 0.0:
+                    pod_res_totals[rk] = pod_res_totals.get(rk, 0.0) + rv
         return [
             PodSetSlice(
                 name="pods",
@@ -595,12 +633,15 @@ def extract_workload_podset_slices(
         if eff_count > 0:
             per_pod = extract_pod_spec_resources(tpl.get("spec"))
             for rk, rv in per_pod.items():
-                ps_res[rk] = rv * eff_count
+                if math.isfinite(rv) and rv > 0.0:
+                    ps_res[rk] = rv * eff_count
             if matched_psa is not None:
                 for rk, rv in (matched_psa.get("resourceUsage") or {}).items():
                     if rk == "ephemeral-storage":
                         continue
-                    ps_res[rk] = parse_k8s_quantity(rv, rk)
+                    parsed_v = parse_k8s_quantity(rv, rk)
+                    if math.isfinite(parsed_v) and parsed_v >= 0.0:
+                        ps_res[rk] = parsed_v
             ps_res["pods"] = float(eff_count)
 
         slices.append(
@@ -653,7 +694,12 @@ def completed_effective_duration(
     start_f = float(start_epoch)
     end_f = float(end_epoch)
     eval_duration = max(0.0, end_f - start_f)
-    has_cfg = cfg_dur is not None and cfg_dur > 0.0
+    has_cfg = (
+        cfg_dur is not None
+        and not isinstance(cfg_dur, bool)
+        and math.isfinite(float(cfg_dur))
+        and float(cfg_dur) > 0.0
+    )
 
     # No overlap with [start_epoch, end_epoch] -> zero effective credit.
     if t_start >= end_f or t_finish <= start_f:
@@ -700,13 +746,13 @@ def _parse_capacity_mapping(raw_cap: dict | None) -> dict[str, float]:
     if not isinstance(raw_cap, dict):
         return out
     for rk, rv in raw_cap.items():
-        if rk == "ephemeral-storage":
+        if rk == "ephemeral-storage" or isinstance(rv, bool) or rv is None:
             continue
-        if isinstance(rv, (int, float)) and not isinstance(rv, bool):
+        if isinstance(rv, (int, float)):
             val = float(rv)
         else:
             val = parse_k8s_quantity(rv, rk)
-        if val > 0.0:
+        if math.isfinite(val) and val > 0.0:
             out[str(rk)] = val
     return out
 
@@ -744,11 +790,13 @@ def _integrate_cluster_capacity(
     cap_res_sec: dict[str, float] = {}
     parsed_timeline: list[tuple[float, dict[str, float]]] = []
     for entry in node_timeline or []:
-        if not isinstance(entry, dict) or entry.get("epoch") is None:
+        if not isinstance(entry, dict) or entry.get("epoch") is None or isinstance(entry.get("epoch"), bool):
             continue
         try:
             ep = float(entry["epoch"])
         except (TypeError, ValueError):
+            continue
+        if not math.isfinite(ep):
             continue
         raw_cap = entry.get("capacity") if entry.get("capacity") is not None else entry.get("allocatable")
         parsed_timeline.append((ep, _parse_capacity_mapping(raw_cap)))
@@ -874,7 +922,12 @@ def _running_effective_duration(
     end_f = float(end_epoch)
     effective_start = max(start_f, min(float(t_start), end_f))
     elapsed = max(0.0, end_f - effective_start)
-    if cfg_dur is not None and cfg_dur > 0.0:
+    if (
+        cfg_dur is not None
+        and not isinstance(cfg_dur, bool)
+        and math.isfinite(float(cfg_dur))
+        and float(cfg_dur) > 0.0
+    ):
         d_full = float(cfg_dur)
         return min(d_full, elapsed), d_full
     return elapsed, elapsed
@@ -916,6 +969,26 @@ def _resolve_pod_start_epoch(
     return pod_start
 
 
+def _cap_podset_pods_for_credit(ps: PodSetSlice, distinct_pods: list[dict]) -> list[dict]:
+    """Bound Non-Indexed/Deployment surge or terminating overlap pods to the PodSet's expected concurrency."""
+    if ps.pod_count <= 0 or len(distinct_pods) <= ps.pod_count:
+        return distinct_pods
+    running_pods: list[dict] = []
+    succ_pods: list[dict] = []
+    for pod in distinct_pods:
+        phase = str((pod.get("status") or {}).get("phase") or "")
+        if phase == "Running":
+            running_pods.append(pod)
+        elif phase == "Succeeded":
+            succ_pods.append(pod)
+    if len(running_pods) > ps.pod_count:
+        running_pods = sorted(running_pods, key=_pod_dedup_preference_key, reverse=True)[: ps.pod_count]
+    max_succ = max(ps.pod_count, ps.requested_pod_count or ps.pod_count)
+    if len(succ_pods) > max_succ:
+        succ_pods = sorted(succ_pods, key=_pod_dedup_preference_key, reverse=True)[:max_succ]
+    return succ_pods + running_pods
+
+
 def _credit_podset_per_pod(
     ps: PodSetSlice,
     distinct_pods: list[dict],
@@ -931,10 +1004,11 @@ def _credit_podset_per_pod(
     """Accumulate per-pod effective and full-duration resource-seconds for a single PodSet."""
     if ps.pod_count <= 0 or not ps.resources or not distinct_pods:
         return
+    bounded_pods = _cap_podset_pods_for_credit(ps, distinct_pods)
     start_f = float(start_epoch)
     end_f = float(end_epoch)
     per_pod_res = {rk: rv / float(ps.pod_count) for rk, rv in ps.resources.items()}
-    for pod in distinct_pods:
+    for pod in bounded_pods:
         p_status = pod.get("status") or {}
         p_phase = str(p_status.get("phase") or "")
         pod_start = _resolve_pod_start_epoch(pod, t_admit=t_admit, requeue_cnt=requeue_cnt)
@@ -1051,7 +1125,7 @@ def classify_workload_for_saturation(
     is_finished_true = bool(c_finished and str(c_finished.get("status")) == "True")
     fin_reason = str((c_finished or {}).get("reason") or "").lower()
     fin_msg = str((c_finished or {}).get("message") or "").lower()
-    is_failed_finish = any(tok in fin_reason or tok in fin_msg for tok in _FAILED_FINISH_TOKENS)
+    is_failed_finish = _is_failed_finish_condition(fin_reason, fin_msg)
     has_failed_pods = "Failed" in pod_phases
     has_pending_pods = "Pending" in pod_phases
     succeeded_pods = sum(1 for ph in pod_phases if ph == "Succeeded")
