@@ -365,6 +365,7 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	}
 	b.WriteString("\n")
 	b.WriteString("Objects Being Scraped:\n")
+	b.WriteString("  - Namespace Scope                                        : Only namespaces matching Kueue's managedJobsNamespaceSelector (default: all except kube-system and the Kueue namespace) are scraped; other namespaces contribute only anonymous per-node usage totals\n")
 	b.WriteString("  - Nodes (v1/Node)                                        : Sanitized scheduling-relevant spec & status (watch)\n")
 	b.WriteString("  - Namespaces (v1/Namespace)                              : Sanitized object information without status (periodic)\n")
 	b.WriteString("  - RuntimeClasses (node.k8s.io/v1)                        : Sanitized object information without status (periodic)\n")
