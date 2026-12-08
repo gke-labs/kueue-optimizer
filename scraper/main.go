@@ -31,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -279,6 +280,15 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	}
 
 	trimmedKueueNS := strings.TrimSpace(kueueNamespace)
+	if trimmedKueueNS != "" {
+		if errs := validation.IsDNS1123Label(trimmedKueueNS); len(errs) > 0 {
+			msg := fmt.Sprintf("invalid --kueue-namespace %q: %s", trimmedKueueNS, strings.Join(errs, "; "))
+			if errOut != nil {
+				_, _ = fmt.Fprintln(errOut, msg)
+			}
+			return Config{}, 0, 0, errors.New(msg)
+		}
+	}
 	trimmedKueueCM := strings.TrimSpace(kueueConfigMap)
 	disableKueueConfig := trimmedKueueNS == "" || trimmedKueueCM == ""
 

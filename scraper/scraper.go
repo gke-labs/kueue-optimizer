@@ -474,7 +474,14 @@ func NewScraper(
 	}
 	defaultNSReq, err := labels.NewRequirement("kubernetes.io/metadata.name", selection.NotIn, excludedNS)
 	if err != nil {
-		panic(fmt.Sprintf("invalid default namespace selector: %v", err))
+		log.Printf("WARN invalid KueueNamespace %q for default namespace selector (%v); falling back to %q", kueueNS, err, DefaultKueueNamespace)
+		if cfg.KueueNamespace != "" {
+			cfg.KueueNamespace = DefaultKueueNamespace
+		}
+		defaultNSReq, err = labels.NewRequirement("kubernetes.io/metadata.name", selection.NotIn, []string{"kube-system", DefaultKueueNamespace})
+		if err != nil {
+			panic(fmt.Sprintf("invalid built-in default namespace selector: %v", err))
+		}
 	}
 	defaultNSSel := labels.NewSelector().Add(*defaultNSReq)
 
@@ -1304,6 +1311,9 @@ func (s *Scraper) registerProtectedNamesFromStartup(snap *initialStartupSnapshot
 	for i := range snap.nodes {
 		registerProtectedName(s.hasher, "Node", snap.nodes[i].Name)
 	}
+	// Register all Namespaces and LocalQueues unconditionally (even when out of scope) so their names
+	// never leak in plaintext if referenced by unmapped labels/taints/selectors on in-scope objects
+	// and remain consistently hashed if a namespace enters scope mid-run.
 	for i := range snap.namespaces {
 		registerProtectedName(s.hasher, "Namespace", snap.namespaces[i].Name)
 	}
@@ -2266,11 +2276,6 @@ func (s *Scraper) handleNodeWatchEventAt(eventType watch.EventType, node *corev1
 }
 
 func (s *Scraper) reconcileNamespacesList(items []corev1.Namespace, now, listStartedAt time.Time, listRV uint64) {
-	if isFullAnonymization(s.hasher) {
-		for i := range items {
-			registerProtectedName(s.hasher, "Namespace", items[i].Name)
-		}
-	}
 	nsLblMap := make(map[string]map[string]string, len(items))
 	for i := range items {
 		ns := &items[i]
@@ -2291,6 +2296,12 @@ func (s *Scraper) reconcileNamespacesList(items []corev1.Namespace, now, listSta
 		inScope[i] = s.isNamespaceInScopeLocked(items[i].Name)
 	}
 	s.mu.Unlock()
+
+	if isFullAnonymization(s.hasher) {
+		for i := range items {
+			registerProtectedName(s.hasher, "Namespace", items[i].Name)
+		}
+	}
 
 	current := make(map[string]cachedObject, len(items))
 	for i := range items {

@@ -15766,3 +15766,208 @@ managedJobsNamespaceSelector:
 		t.Fatalf("excluded-ns was erroneously latched into inScopeNamespaces during ScrapeOnce")
 	}
 }
+
+func TestParseFlagsKueueNamespaceValidation(t *testing.T) {
+	tests := []struct {
+		name        string
+		kueueNS     string
+		wantDisable bool
+		wantErr     bool
+	}{
+		{name: "valid default name", kueueNS: "kueue-system"},
+		{name: "valid custom DNS label", kueueNS: "my-kueue-1"},
+		{name: "empty disables config scraping", kueueNS: "", wantDisable: true},
+		{name: "invalid slash", kueueNS: "bad/ns", wantErr: true},
+		{name: "invalid uppercase", kueueNS: "UPPER", wantErr: true},
+		{name: "invalid leading dash", kueueNS: "-leading-dash", wantErr: true},
+		{name: "too long (>63 chars)", kueueNS: strings.Repeat("a", 64), wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			cfg, _, _, err := parseFlags("cluster-scraper", []string{
+				"--output-dir", t.TempDir(),
+				"--kueue-namespace", tc.kueueNS,
+			}, &stderr)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected parseFlags error for %q, got nil", tc.kueueNS)
+				}
+				if !strings.Contains(err.Error(), "--kueue-namespace") || !strings.Contains(stderr.String(), "--kueue-namespace") {
+					t.Errorf("expected error/stderr to mention --kueue-namespace, err=%v stderr=%q", err, stderr.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected parseFlags error for %q: %v (stderr=%s)", tc.kueueNS, err, stderr.String())
+			}
+			if cfg.DisableKueueConfig != tc.wantDisable {
+				t.Errorf("DisableKueueConfig = %v, want %v", cfg.DisableKueueConfig, tc.wantDisable)
+			}
+		})
+	}
+}
+
+func TestNewScraperInvalidKueueNamespaceFallsBackWithoutPanic(t *testing.T) {
+	s := newTestScraper(t, Config{KueueNamespace: "bad/ns"}, nil, nil, nil)
+	if s.cfg.KueueNamespace != DefaultKueueNamespace {
+		t.Fatalf("expected cfg.KueueNamespace fallback to %q, got %q", DefaultKueueNamespace, s.cfg.KueueNamespace)
+	}
+	s.mu.Lock()
+	inKubeSys := s.isNamespaceInScopeLocked("kube-system")
+	inKueueSys := s.isNamespaceInScopeLocked("kueue-system")
+	inTeam := s.isNamespaceInScopeLocked("team-a")
+	s.mu.Unlock()
+	if inKubeSys || inKueueSys || !inTeam {
+		t.Fatalf("expected fallback default selector excluding kube-system and kueue-system and including team-a, got kube-system=%v kueue-system=%v team-a=%v",
+			inKubeSys, inKueueSys, inTeam)
+	}
+}
+
+func TestFullAnonymizationProtectsOutOfScopeNamespaceAndLocalQueueNames(t *testing.T) {
+	t0 := metav1.NewTime(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	kueueCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
+		Data: map[string]string{
+			"controller_manager_config.yaml": `apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+managedJobsNamespaceSelector:
+  matchExpressions:
+    - key: kueue.x-k8s.io/exclude
+      operator: NotIn
+      values: ["true"]
+`,
+		},
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "n1",
+			Labels: map[string]string{
+				"upstream-ns": "acme-payments",
+				"upstream-lq": "payments-lq",
+			},
+		},
+	}
+	nsTeam := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}
+	nsExcluded := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "acme-payments",
+			Labels: map[string]string{"kueue.x-k8s.io/exclude": "true"},
+		},
+	}
+	nsUnusedExcluded := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "unused-excluded",
+			Labels: map[string]string{"kueue.x-k8s.io/exclude": "true"},
+		},
+	}
+	lqTeam := &kueuev1beta2.LocalQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-lq", Namespace: "team-a", CreationTimestamp: t0},
+		Spec:       kueuev1beta2.LocalQueueSpec{ClusterQueue: "cq-main"},
+	}
+	lqExcluded := &kueuev1beta2.LocalQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "payments-lq", Namespace: "acme-payments", CreationTimestamp: t0},
+		Spec:       kueuev1beta2.LocalQueueSpec{ClusterQueue: "cq-main"},
+	}
+	jobTeam := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "job-1",
+			Namespace:         "team-a",
+			CreationTimestamp: t0,
+			Labels: map[string]string{
+				KueueQueueLabel: "team-lq",
+				"upstream-ns":   "acme-payments",
+				"upstream-lq":   "payments-lq",
+			},
+		},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}}},
+	}
+
+	kubeClient := kubefake.NewSimpleClientset(kueueCM, node, nsTeam, nsExcluded, nsUnusedExcluded, jobTeam)
+	kueueClient := kueuefake.NewSimpleClientset(lqTeam, lqExcluded)
+
+	tmpDir := t.TempDir()
+	dictDir := t.TempDir()
+	dictPath := filepath.Join(dictDir, "dict.txt")
+	readyPath := filepath.Join(dictDir, "ready.json")
+	saltSum := sha256.Sum256([]byte("test-salt-followup-protected"))
+	cfg := Config{
+		Interval:          5 * time.Second,
+		HashNames:         true,
+		FullAnonymization: true,
+		DictionaryFile:    dictPath,
+		ReadyFile:         readyPath,
+		HashSalt:          saltSum[:],
+		InfraFile:         filepath.Join(tmpDir, "infra.json"),
+		WorkflowsFile:     filepath.Join(tmpDir, "workflows.json"),
+		ExecutionTimeFile: filepath.Join(tmpDir, "execution-time.json"),
+	}
+	infraLog, err := NewJSONEventLog(cfg.InfraFile)
+	if err != nil {
+		t.Fatalf("NewJSONEventLog infra: %v", err)
+	}
+	wfLog, err := NewJSONEventLog(cfg.WorkflowsFile)
+	if err != nil {
+		t.Fatalf("NewJSONEventLog workflows: %v", err)
+	}
+	execLog, err := NewJSONEventLog(cfg.ExecutionTimeFile)
+	if err != nil {
+		t.Fatalf("NewJSONEventLog exec: %v", err)
+	}
+	s := NewScraper(cfg, kubeClient, kueueClient, jobsetfake.NewSimpleClientset(), nil, infraLog, wfLog, execLog)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- s.Run(ctx) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyPath); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("Scraper.Run returned error: %v", err)
+	}
+
+	dictStr := string(mustReadFile(t, dictPath))
+	origToAnon := make(map[string]string)
+	for _, line := range strings.Split(strings.TrimSuffix(dictStr, "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, " ", 2)
+		if len(parts) == 2 {
+			origToAnon[parts[1]] = parts[0]
+		}
+	}
+
+	anonAcme := origToAnon["acme-payments"]
+	anonPaymentsLQ := origToAnon["payments-lq"]
+	if anonAcme == "" || anonPaymentsLQ == "" {
+		t.Fatalf("expected referenced excluded names in dictionary, got dict:\n%s", dictStr)
+	}
+	if _, exists := origToAnon["unused-excluded"]; exists {
+		t.Errorf("unreferenced excluded namespace should not appear in dictionary:\n%s", dictStr)
+	}
+
+	rawInfra := string(mustReadFile(t, cfg.InfraFile))
+	rawWf := string(mustReadFile(t, cfg.WorkflowsFile))
+	for _, secret := range []string{"acme-payments", "payments-lq", "unused-excluded"} {
+		if strings.Contains(rawInfra, secret) || strings.Contains(rawWf, secret) {
+			t.Errorf("excluded token %q leaked in plaintext (infra=%s wf=%s)", secret, rawInfra, rawWf)
+		}
+	}
+	for fname, blob := range map[string]string{"infra.json": rawInfra, "workflows.json": rawWf} {
+		if !strings.Contains(blob, `"upstream-ns":"`+anonAcme+`"`) {
+			t.Errorf("%s expected upstream-ns hashed to %q, got:\n%s", fname, anonAcme, blob)
+		}
+		if !strings.Contains(blob, `"upstream-lq":"`+anonPaymentsLQ+`"`) {
+			t.Errorf("%s expected upstream-lq hashed to %q, got:\n%s", fname, anonPaymentsLQ, blob)
+		}
+	}
+}
