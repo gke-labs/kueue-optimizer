@@ -118,6 +118,8 @@ type ScrapedPodPayload struct {
 	PodSetName       string              `json:"podSetName,omitempty"`
 	IsTAS            bool                `json:"isTAS,omitempty"`
 	MultiKueueOrigin string              `json:"multiKueueOrigin,omitempty"`
+	// AggregatedPodCount is set only on per-node aggregate records for pods in namespaces outside the Kueue-managed scope.
+	AggregatedPodCount int32 `json:"aggregatedPodCount,omitempty"`
 }
 
 // WorkflowEvent represents a single event stored in workflows.json for Jobs, JobSets,

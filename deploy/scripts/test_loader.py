@@ -1808,6 +1808,53 @@ class LoaderRefactorSeamTests(unittest.TestCase):
                 "kueue.x-k8s.io/multikueue",
             )
 
+    def test_load_scenario_bundle_accepts_aggregated_unmanaged_infra_pod(self) -> None:
+        infra_events = _base_infra() + [
+            {
+                "timestamp": _ts(0),
+                "eventType": "New",
+                "payload": {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "name": "unmanaged-pods-n1",
+                    "namespace": "infra-pods",
+                    "placement": "n1",
+                    "resourceRequest": {"cpu": "600m", "memory": "768Mi"},
+                    "firstNoticeTime": _ts(0),
+                    "aggregatedPodCount": 3,
+                },
+            },
+            {
+                "timestamp": _ts(10),
+                "eventType": "Update",
+                "payload": {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "name": "unmanaged-pods-n1",
+                    "namespace": "infra-pods",
+                    "placement": "n1",
+                    "resourceRequest": {"cpu": "200m", "memory": "256Mi"},
+                    "firstNoticeTime": _ts(0),
+                    "aggregatedPodCount": 1,
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "infra.json").write_text("\n".join(json.dumps(x) for x in infra_events) + "\n")
+            (tmp_dir / "workflows.json").write_text("")
+            (tmp_dir / "execution-time.json").write_text("")
+            bundle = load_scenario_bundle(tmp_dir, speedup=1.0)
+            self.assertEqual(len(bundle.initial_pods), 1)
+            pod = bundle.initial_pods[0]
+            self.assertEqual(pod.manifest["spec"]["nodeName"], "n1")
+            self.assertEqual(pod.resource_request, {"cpu": "600m", "memory": "768Mi"})
+            self.assertEqual(
+                pod.manifest["spec"]["containers"][0]["resources"]["requests"],
+                {"cpu": "600m", "memory": "768Mi"},
+            )
+            self.assertTrue(pod.is_infinite)
+
     def test_C20_validation_strips_leaked_annotations_and_handles_preserve_multikueue(self) -> None:
         """C20: Strip leaked chamber runtime annotations, strip/preserve MultiKueue metadata, keep RayJob managedBy, and drop non-MultiKueue AdmissionChecks."""
         from runner.validation import (

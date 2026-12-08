@@ -125,7 +125,7 @@ Every `payload` object in `infra.json` contains top-level `"apiVersion"` and `"k
 | `"MultiKueueConfig"` | `"kueue.x-k8s.io/v1beta2"` | **No** (`spec.clusters` & `spec.quotaManagement` only) | **No** (plain name) |
 | `"MultiKueueCluster"` | `"kueue.x-k8s.io/v1beta2"` | **No** (strictly cluster name & sanitized metadata only; `spec.clusterSource` & `.status` stripped) | **No** (plain worker cluster name) |
 | `"Configuration"` | `"config.kueue.x-k8s.io/v1beta2"` (normalized from `"v1beta1"` inputs) | **No** (sanitized scheduling policy fields only, including safe `multiKueue` dispatcher/origin policy) | **No** (cluster-singleton policy) |
-| `"Pod"` | `"v1"` | **No** (`ScrapedPodPayload` only) | **Yes** (`h-<32-hex>` HMAC-SHA256 when `--hash-names` is set) |
+| `"Pod"` | `"v1"` | **No** (`ScrapedPodPayload` only) | **Yes** (`h-<32-hex>` HMAC-SHA256 when `--hash-names` is set; per-node aggregates use `unmanaged-pods-<node>`) |
 
 ---
 
@@ -181,7 +181,15 @@ On disk (single line in `infra.json` for sanitized Kueue controller `Configurati
 
 ### 3.5 Scheduled & Active `Pod` Payload (`ScrapedPodPayload`, `payload.kind == "Pod"`)
 
-Pods that have been scheduled onto a node (`spec.nodeName != ""`), have not yet terminated (`status.phase` in `"Running"`, `"Pending"`, or `""`, e.g. `ContainerCreating` at $t_0$ in vanilla Kubernetes), and have no `metadata.deletionTimestamp` emit `"New"`/`"Update"` events in `infra.json`. When a tracked pod transitions to a terminal phase (`"Succeeded"` or `"Failed"`), receives a `metadata.deletionTimestamp`, or is deleted (`watch.Deleted` / missing on relist reconciliation), `cluster-scraper` emits at-most-once `"Deleted"` with `deletionTime` set to the latest main container `status.containerStatuses[].state.terminated.finishedAt` once all main containers have terminated, falling back directly to the watch/scrape observation time (both `initContainerStatuses` and `metadata.deletionTimestamp` are intentionally ignored because init containers finish at startup and `metadata.deletionTimestamp` includes `terminationGracePeriodSeconds` in the future).
+#### Namespace Scope & Out-of-Scope Pod Aggregation
+
+Only namespaces matching Kueue's `managedJobsNamespaceSelector` (from Kueue's `Configuration`, e.g. `ConfigMap/kueue-manager-config` in `--kueue-namespace`) are scraped into `workflows.json`, `execution-time.json`, and `Namespace`/`LocalQueue`/per-pod entries in `infra.json` (cluster-scoped infrastructure such as `Node`, `ClusterQueue`, `Cohort`, `ResourceFlavor`, `Topology`, `RuntimeClass`, `PriorityClass`, `WorkloadPriorityClass`, `AdmissionCheck`, `MultiKueueConfig`, `MultiKueueCluster`, and `Configuration` is always scraped). When `managedJobsNamespaceSelector` is unset (or Kueue `Configuration` cannot be read), `cluster-scraper` applies Kueue's built-in default selector `kubernetes.io/metadata.name notin (kube-system, <kueue-namespace>)`; an explicit `{}` matches all namespaces.
+
+- **Scope latch**: Once a namespace matches the selector during a run, it stays in scope for the remainder of that run (scope never reverts). A namespace that later enters scope via label or config updates is picked up within `--interval` (or immediately on the first event of an uncached namespace via lazy namespace lookup); already-running pods in that namespace transition from aggregated to per-pod tracking on their next pod update.
+- **Per-node aggregate for out-of-scope pods**: Scheduled, non-terminal, non-deleting pods in out-of-scope namespaces are omitted individually and instead summed per node into a single `Pod`-shaped `ScrapedPodPayload` in `infra.json` (`name: "unmanaged-pods-<node>"` where `<node>` is hashed under `--full-anonymization`, `namespace: "infra-pods"`, `placement: "<node>"`, `aggregatedPodCount: <N>`, summed `resourceRequest`, `firstNoticeTime`, and `deletionTime` when the last unmanaged pod on that node leaves). Aggregates are flushed at `t0`, on pod relists, on every `--interval` tick, and on clean shutdown (emitting `"New"` on first flush for a node, `"Update"` when count or summed requests change, and `"Deleted"` with `deletionTime` when none remain).
+- **Known limitations**: Replay holds unmanaged node usage at its `t0` level because `loader.py` consumes initial `infra.json` Pod `New` events and ignores subsequent `Update` events; each per-node aggregate consumes one pod slot on the node; and `cluster-scraper` still issues cluster-wide list/watch requests (RBAC permissions are unchanged).
+
+Pods in in-scope namespaces that have been scheduled onto a node (`spec.nodeName != ""`), have not yet terminated (`status.phase` in `"Running"`, `"Pending"`, or `""`, e.g. `ContainerCreating` at $t_0$ in vanilla Kubernetes), and have no `metadata.deletionTimestamp` emit individual `"New"`/`"Update"` events in `infra.json`. When a tracked pod transitions to a terminal phase (`"Succeeded"` or `"Failed"`), receives a `metadata.deletionTimestamp`, or is deleted (`watch.Deleted` / missing on relist reconciliation), `cluster-scraper` emits at-most-once `"Deleted"` with `deletionTime` set to the latest main container `status.containerStatuses[].state.terminated.finishedAt` once all main containers have terminated, falling back directly to the watch/scrape observation time (both `initContainerStatuses` and `metadata.deletionTimestamp` are intentionally ignored because init containers finish at startup and `metadata.deletionTimestamp` includes `terminationGracePeriodSeconds` in the future).
 
 To guarantee strict data hygiene, **no other pod fields are ever written to `infra.json`**. Specifically, container specs, container statuses, images, execution arguments, commands, environment variables, secrets, volumes, annotations, and labels are completely omitted. (`clusterName` lives on the common event envelope in Section 2 rather than inside `ScrapedPodPayload`.)
 
@@ -191,7 +199,7 @@ To guarantee strict data hygiene, **no other pod fields are ever written to `inf
 | :--- | :--- | :--- | :--- |
 | `apiVersion` | `string` | **Yes** | Always `"v1"`. |
 | `kind` | `string` | **Yes** | Always `"Pod"`. |
-| `name` | `string` | **Yes** | Pod name (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). |
+| `name` | `string` | **Yes** | Pod name (or `h-<32-hex>` HMAC-SHA256 hash when `--hash-names` is enabled). For per-node out-of-scope aggregate records, set to `"unmanaged-pods-<placement>"`. |
 | `namespace` | `string` | **Yes** | Namespace name (plain under `--hash-names`; `h-<32-hex>` HMAC-SHA256 hash for non-system namespaces under `--full-anonymization`). |
 | `placement` | `string` | **Yes** | Node name (`spec.nodeName`) where the pod is scheduled and running (plain under `--hash-names`; `h-<32-hex>` HMAC-SHA256 hash under `--full-anonymization`). |
 | `resourceRequest` | `map[string]Quantity` | **Yes** | Effective pod resource requests (e.g., `{"cpu": "1", "memory": "11Gi"}`). Computed from the pod spec with `resource.PodRequests` from `k8s.io/component-helpers`, the helper kube-scheduler uses to fit a pending pod:<br>$\text{Request}(r) = \max\Big(\sum_{c \in \text{Containers}} \text{Container}_c(r) + \sum_{s \in \text{Sidecars}} \text{Sidecar}_s(r),\; \max_{i \in \text{Init}}\big(\text{Init}_i(r) + \sum_{s \in \text{Sidecars listed before } i} \text{Sidecar}_s(r)\big)\Big) + \text{PodOverhead}(r)$<br>$\text{Sidecars}$ are the init containers with `restartPolicy: Always`, and $\text{Init}$ are the other init containers, in `spec.initContainers` order. When pod-level `spec.resources.requests` sets a resource, that value replaces the $\max$ term for it. |
@@ -204,6 +212,7 @@ To guarantee strict data hygiene, **no other pod fields are ever written to `inf
 | `podSetName` | `string` | Optional | Kueue `PodSet` / `replicatedJob` / `role-hash` identifier within the parent workflow or `PodGroup` (user-chosen `replicatedJob` / Ray worker-group names are hashed to `r-<8-hex>` when `--hash-names` is enabled, while fixed controller names `main`/`head`/`leader`/`worker`/`submitter`/`default` and 8-char hex role-hashes stay plain). |
 | `isTAS` | `boolean` | Optional | `true` when the pod or its backing Kueue `Workload` uses Topology-Aware Scheduling (`TAS`); omitted when `false`. |
 | `multiKueueOrigin` | `string` | Optional | MultiKueue origin tag (`kueue.x-k8s.io/multikueue-origin`) inherited from the Pod or its backing worker `Workload`. |
+| `aggregatedPodCount` | `integer` | Optional | Present (`> 0`) **only** on synthetic per-node aggregate records (`name: "unmanaged-pods-<placement>"`, `namespace: "infra-pods"`) representing scheduled pods in namespaces outside Kueue's `managedJobsNamespaceSelector`; omitted on individual pod records. |
 
 #### On-Disk Single-Line Examples (`New` and `Deleted` Pod Events in `infra.json`):
 ```json
@@ -220,7 +229,7 @@ To guarantee strict data hygiene, **no other pod fields are ever written to `inf
 1. `Job` (`batch/v1`)
 2. `JobSet` (`jobset.x-k8s.io/v1alpha2`)
 3. `LeaderWorkerSet` (`leaderworkerset.x-k8s.io/v1`)
-4. `Deployment` (`apps/v1`) — only `Deployment`s marked for Kueue scheduling (`kueue.x-k8s.io/queue-name` label/annotation or `kueue.x-k8s.io/managed=true` label on the `Deployment` or its `PodTemplateSpec`) are recorded, regardless of namespace.
+4. `Deployment` (`apps/v1`) — only `Deployment`s in Kueue-managed namespaces that are marked for Kueue scheduling (`kueue.x-k8s.io/queue-name` label/annotation or `kueue.x-k8s.io/managed=true` label on the `Deployment` or its `PodTemplateSpec`, or when `manageJobsWithoutQueueName: true`) are recorded.
 5. `RayJob` (`ray.io/v1`)
 6. `RayCluster` (`ray.io/v1`)
 7. Standalone Kueue-managed `Pod` (`v1/Pod`) — a Pod that is marked for Kueue scheduling (`kueue.x-k8s.io/queue-name` label/annotation, `kueue.x-k8s.io/managed=true` label, or Kueue scheduling gates) **and** does not belong to any of the parent workflow APIs above (`ownerReferences`, `kueue.x-k8s.io/pod-suspending-parent`, `job-name`, `jobset.sigs.k8s.io/jobset-name`, `leaderworkerset.sigs.k8s.io/name`, or `ray.io/cluster`).
