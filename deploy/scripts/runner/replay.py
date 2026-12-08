@@ -144,6 +144,82 @@ class _SubmittedBatchRecord:
     submitted_mono: float
     pre_existing_wl_keys: frozenset[tuple[str, str]] = frozenset()
     last_probe_mono: float = 0.0
+    member_pod_names: tuple[str, ...] = ()
+
+
+def _map_with_chamber_pool(
+    mgr: ChamberManager,
+    fn: Any,
+    items: list[Any],
+    *,
+    max_workers: int = 16,
+) -> list[Any]:
+    """Run `fn` across `items` reusing `mgr._get_executor()` so ephemeral ThreadPoolExecutors do not leak TLS sockets."""
+    if not items:
+        return []
+    if len(items) == 1:
+        return [fn(items[0])]
+    get_exec = getattr(mgr, "_get_executor", None)
+    if callable(get_exec):
+        pool = get_exec()
+        sem = threading.BoundedSemaphore(max(1, min(max_workers, len(items))))
+
+        def _guarded(item: Any) -> Any:
+            with sem:
+                return fn(item)
+
+        futs = [pool.submit(_guarded, it) for it in items]
+        return [fut.result() for fut in futs]
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(items)))) as pool:
+        return list(pool.map(fn, items))
+
+
+def _shallow_copy_workload_doc(wl_doc: dict[str, Any]) -> dict[str, Any]:
+    """Shallow-copy a Workload dict and its mutable `status.conditions` without json round-tripping."""
+    out = dict(wl_doc)
+    st = out.get("status")
+    if isinstance(st, dict):
+        st_cp = dict(st)
+        conds = st_cp.get("conditions")
+        if isinstance(conds, list):
+            st_cp["conditions"] = [dict(c) if isinstance(c, dict) else c for c in conds]
+        out["status"] = st_cp
+    return out
+
+
+def _item_pod_group_name(item: ScheduledWorkflowItem) -> str:
+    """Return Kueue pod-group name for a scheduled PodGroup member Pod, or empty string."""
+    if item.object_kind != "Pod":
+        return ""
+    meta = item.manifest.get("metadata") if isinstance(item.manifest, dict) else None
+    if not isinstance(meta, dict):
+        return ""
+    anns = meta.get("annotations")
+    if isinstance(anns, dict):
+        val = str(anns.get("kueue.x-k8s.io/pod-group-name") or "").strip()
+        if val:
+            return val
+    lbls = meta.get("labels")
+    if isinstance(lbls, dict):
+        return str(lbls.get("kueue.x-k8s.io/pod-group-name") or "").strip()
+    return ""
+
+
+def _can_reuse_snap_raw_workloads(snap: ClusterStatusSnapshot) -> bool:
+    """Return True when `snap.raw_workloads` is authoritative and avoids redundant GET /workloads calls."""
+    if not snap.workloads_query_ok:
+        return False
+    if snap.raw_workloads:
+        return True
+    return not (
+        snap.present_workload_keys
+        or snap.finished_workload_keys
+        or snap.evicted_workload_keys
+        or snap.workloads_admitted
+        or snap.workloads_pending
+        or snap.workloads_finished
+        or snap.workloads_evicted
+    )
 
 
 class CreationBatchPlan(NamedTuple):
@@ -298,6 +374,7 @@ def _fail_pods_bound_to_node(
     message: str,
     *,
     no_execute_taints: list[dict[str, Any]] | None = None,
+    failed_pod_keys_out: set[tuple[str, str]] | None = None,
 ) -> int:
     """Transition active non-terminal Pods bound to `node_name` to phase=Failed so Job/JobSet & Kueue TAS react immediately."""
     q_sel = urllib.parse.quote(f"spec.nodeName={node_name}", safe="=")
@@ -374,6 +451,8 @@ def _fail_pods_bound_to_node(
         )
         if 200 <= p_st < 300:
             failed_count += 1
+            if failed_pod_keys_out is not None:
+                failed_pod_keys_out.add((ns, p_name))
     return failed_count
 
 
@@ -651,6 +730,7 @@ def _execute_scheduled_infra_event(
     cq_to_cohort: dict[str, str] | None = None,
     cq_to_flavors: dict[str, set[str]] | None = None,
     submitted_non_cancelled: list[tuple[str, str, str]] | None = None,
+    failed_pod_keys_out: set[tuple[str, str]] | None = None,
 ) -> tuple[bool, str]:
     """Apply a scheduled post-t0 Node, Queue/Quota, PriorityClass, RuntimeClass, Namespace, or non-Kueue Pod event.
 
@@ -720,6 +800,7 @@ def _execute_scheduled_infra_event(
             ie.name,
             reason="NodeDeleted",
             message=f"Simulated Node '{ie.name}' deleted during scenario replay",
+            failed_pod_keys_out=failed_pod_keys_out,
         )
         _checked_api_request(
             mgr,
@@ -736,7 +817,16 @@ def _execute_scheduled_infra_event(
         return False, ""
 
     if ie.event_type == "New":
-        mgr.ssa_apply_doc(ie.manifest)
+        node_doc = ie.manifest
+        if ie.is_not_ready and isinstance(node_doc, dict):
+            node_doc = dict(node_doc)
+            n_spec = dict(node_doc.get("spec") or {})
+            n_taints = [dict(t) for t in (n_spec.get("taints") or []) if isinstance(t, dict)]
+            if not any(t.get("key") == "node.kubernetes.io/not-ready" for t in n_taints):
+                n_taints.append({"key": "node.kubernetes.io/not-ready", "effect": "NoSchedule"})
+            n_spec["taints"] = n_taints
+            node_doc["spec"] = n_spec
+        mgr.ssa_apply_doc(node_doc)
         st_blk = (ie.manifest.get("status") or {}) if isinstance(ie.manifest, dict) else {}
         if ie.is_not_ready:
             _patch_node_ready_condition(
@@ -799,7 +889,8 @@ def _execute_scheduled_infra_event(
             extra_status["nodeInfo"] = st_in["nodeInfo"]
     taints_list = [dict(t) for t in (spec_in.get("taints") or []) if isinstance(t, dict)]
     patch_meta: dict[str, Any] = {}
-    if labels_in is not None:
+    has_explicit_labels = bool(getattr(ie, "has_explicit_labels", True))
+    if has_explicit_labels and labels_in is not None:
         merged_labels: dict[str, Any] = dict(labels_in)
         for lk in live_labels:
             if lk not in merged_labels:
@@ -813,6 +904,7 @@ def _execute_scheduled_infra_event(
         "kueue-optimizer.gke.io/node-pods",
         "kueue-optimizer.gke.io/node-accel-resource",
         "kueue-optimizer.gke.io/node-accel-count",
+        "kueue-optimizer.gke.io/node-extra-resources",
     )
     if not has_explicit_cap:
         for res_ann in _node_res_anns:
@@ -867,6 +959,7 @@ def _execute_scheduled_infra_event(
             reason="NodeFailure" if ie.is_not_ready else "TaintManagerEviction",
             message=f"Simulated node {'failure' if ie.is_not_ready else 'NoExecute taint eviction'} on '{ie.name}'",
             no_execute_taints=no_exec_filter,
+            failed_pod_keys_out=failed_pod_keys_out,
         )
         print(
             f"  ! [t={wall_elapsed:.2f}s wall / +{ie.raw_offset_sec:.2f}s (t0+{ie.raw_offset_from_t0_sec:.2f}s)] "
@@ -1493,10 +1586,11 @@ def _bootstrap_initial_deployments(
     initial_patch_tasks: list[tuple[str, str, dict[str, Any]]] = []
     final_patch_tasks: list[tuple[str, str, dict[str, Any]]] = []
     admitted_pod_keys: list[tuple[str, str]] = []
+    dep_age_offsets = compute_t0_admission_age_offsets(
+        [float(d.original_age_sec or 0.0) for d in initial_deployments]
+    )
     for idx_d, idep in active_ideps:
-        age_offset = max(0.0, float(idep.original_age_sec or 0.0))
-        if age_offset == 0.0 and len(initial_deployments) > 1:
-            age_offset = float(len(initial_deployments) - idx_d)
+        age_offset = dep_age_offsets[idx_d]
         wl_ts = datetime.fromtimestamp(ref_now.timestamp() - age_offset, tz=timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
@@ -1526,14 +1620,12 @@ def _bootstrap_initial_deployments(
                 f"Failed to patch t0 Deployment Workload status '{ns_t}/{wl_n_t}' (HTTP {st_code}): {resp_txt}"
             )
 
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(initial_patch_tasks)))) as pool:
-        list(pool.map(_patch_one, initial_patch_tasks))
+    _map_with_chamber_pool(mgr, _patch_one, initial_patch_tasks, max_workers=16)
 
     mgr.wait_for_pods_running(admitted_pod_keys, require_ready=True)
 
     # Restore PodsReady=True (Started) and apply back-dated Admitted seniority once all pods are Ready.
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(final_patch_tasks)))) as pool:
-        list(pool.map(_patch_one, final_patch_tasks))
+    _map_with_chamber_pool(mgr, _patch_one, final_patch_tasks, max_workers=16)
 
     if paused_to_restore:
         mgr.apply_manifests_parallel(paused_to_restore, max_workers=16)
@@ -1631,8 +1723,7 @@ def _compensate_finite_t0_pods_for_bootstrap_lag(
                 time.sleep(retry_delay_sec * (attempt + 1))
         return "failed", f"{pod_ref} (PATCH HTTP {last_status})", pod_key
 
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(finite_pods)))) as pool:
-        outcomes = list(pool.map(_patch_one, finite_pods))
+    outcomes = _map_with_chamber_pool(mgr, _patch_one, finite_pods, max_workers=16)
 
     if held:
         released_keys = {k for r, _, k in outcomes if k is not None and r in ("patched", "expired")}
@@ -1820,6 +1911,59 @@ def apply_scenario_queues_and_wait(
     raise RuntimeError("Timed out waiting for ClusterQueues and LocalQueues to become Active")
 
 
+def reset_reused_chamber_workloads(
+    mgr: ChamberManager,
+    workload_namespaces: list[str] | tuple[str, ...],
+    *,
+    infra_pods_namespace: str | None = None,
+) -> None:
+    """Clear prior Deployments, Jobs, StatefulSets, ReplicaSets, JobSets, Workloads, Pods, and queues on chamber reuse."""
+    core_system_namespaces = SYSTEM_NAMESPACES - {"default"}
+    target_ns: list[str] = []
+    seen_ns: set[str] = set()
+    seed_namespaces: list[str] = list(workload_namespaces)
+    if infra_pods_namespace:
+        seed_namespaces.append(infra_pods_namespace)
+    for ns in seed_namespaces:
+        if ns and ns not in seen_ns and ns not in core_system_namespaces:
+            seen_ns.add(ns)
+            target_ns.append(ns)
+    try:
+        live_ns_items = mgr.list_items("/api/v1/namespaces")
+    except Exception:
+        live_ns_items = []
+    for item in live_ns_items or []:
+        if not isinstance(item, dict):
+            continue
+        ns_name = str(((item.get("metadata") or {}).get("name")) or "")
+        if ns_name and ns_name not in seen_ns and ns_name not in core_system_namespaces:
+            seen_ns.add(ns_name)
+            target_ns.append(ns_name)
+
+    for ns in target_ns:
+        # Delete parent controllers before pods/workloads so kube-controller-manager does not respawn stale pods.
+        for path in (
+            f"/apis/apps/v1/namespaces/{ns}/deployments",
+            f"/apis/apps/v1/namespaces/{ns}/statefulsets",
+            f"/apis/apps/v1/namespaces/{ns}/replicasets",
+            f"/apis/jobset.x-k8s.io/v1alpha2/namespaces/{ns}/jobsets",
+            f"/apis/batch/v1/namespaces/{ns}/jobs",
+            f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns}/workloads",
+            f"/api/v1/namespaces/{ns}/pods",
+            f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns}/localqueues",
+        ):
+            mgr.api_delete(path, ignore_not_found=True)
+
+    for cluster_path in (
+        "/apis/kueue.x-k8s.io/v1beta2/clusterqueues",
+        "/apis/kueue.x-k8s.io/v1beta2/resourceflavors",
+        "/apis/kueue.x-k8s.io/v1beta2/topologies",
+        "/apis/kueue.x-k8s.io/v1beta2/cohorts",
+        "/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses",
+    ):
+        mgr.api_delete(cluster_path, ignore_not_found=True)
+
+
 def cleanup_scenario_workloads(mgr: ChamberManager, bundle: ScenarioBundle) -> None:
     """Delete scenario workloads, pods, queues, flavors, topologies, and namespaces from the KWOK cluster."""
     mgr.ensure_kwok_connection()
@@ -1950,11 +2094,16 @@ def run_scenario_replay(
     heapq.heapify(update_heap)
     infra_heap: list[ScheduledInfraEvent] = list(bundle.scheduled_infra_events)
     heapq.heapify(infra_heap)
+    deferred_queue_deletes: list[ScheduledInfraEvent] = []
     delete_heap: list[ScheduledWorkflowDeletion] = list(bundle.scheduled_workflow_deletions)
     heapq.heapify(delete_heap)
 
     initial_wl_by_key = {(w.namespace, w.workload_name): w for w in bundle.initial_workloads}
     initial_wl_keys = set(initial_wl_by_key.keys())
+    initial_dep_inc_keys = {
+        (idep.namespace, "Deployment", idep.name, idep.incarnation_index)
+        for idep in bundle.initial_deployments
+    }
     finite_initial_wl_keys = {
         (w.namespace, w.workload_name)
         for w in bundle.initial_workloads
@@ -1965,6 +2114,8 @@ def run_scenario_replay(
     ever_finished_sched_wl_keys: set[tuple[str, str]] = set()
     ever_finished_init_wl_keys: set[tuple[str, str]] = set()
     cancelled_sched_wl_keys: set[tuple[str, str]] = set()
+    cancelled_owner_specs: list[tuple[str, str, str, frozenset[tuple[str, str]]]] = []
+    node_failed_pod_keys: set[tuple[str, str]] = set()
     # Workloads counted as finished only because they disappeared, and how many polls in a row each
     # seen-but-unfinished Workload has been absent.
     vanished_assumed_finished: set[tuple[str, str]] = set()
@@ -2054,14 +2205,10 @@ def run_scenario_replay(
     def _is_known_standalone_pod_wl_name(ns_val: str, wl_name: str) -> bool:
         if not wl_name.startswith("pod-"):
             return False
-        for sp in known_standalone_pod_names_by_ns.get(ns_val, set()):
-            if (
-                wl_name == f"pod-{sp}"
-                or wl_name.startswith(f"pod-{sp}-")
-                or (len(sp) > 53 and wl_name.startswith(f"pod-{sp[:53]}-"))
-            ):
-                return True
-        return False
+        return any(
+            _workload_name_matches_owner(wl_name, "Pod", sp)
+            for sp in known_standalone_pod_names_by_ns.get(ns_val, set())
+        )
 
     def _is_currently_admitted_serving_wl(wl_doc: dict[str, Any]) -> bool:
         st_obj = wl_doc.get("status") or {}
@@ -2175,7 +2322,12 @@ def run_scenario_replay(
             out.add((ns_k, wn_k))
         return out
 
-    def _sync_serving_workloads(mark_deleted_deploy: tuple[str, str] | None = None) -> None:
+    def _sync_serving_workloads(
+        mark_deleted_deploy: tuple[str, str] | None = None,
+        *,
+        workloads_override: list[dict[str, Any]] | None = None,
+        target_namespaces: list[str] | tuple[str, ...] | None = None,
+    ) -> None:
         if not known_deploy_names_by_ns:
             return
         now_dt_sync = datetime.now(timezone.utc)
@@ -2183,15 +2335,38 @@ def run_scenario_replay(
         cur_wls: dict[tuple[str, str], dict[str, Any]] = {}
         cur_dep_total_counts: dict[tuple[str, str], int] = {}
         owner_gone_ts: dict[tuple[str, str], str] = {}
+        node_failed_wl_keys: set[tuple[str, str]] = set()
         query_all_ok = True
-        for ns_q in bundle.workload_namespaces:
-            if ns_q == bundle.infra_pods_namespace:
-                continue
-            st_w, raw_w = mgr.api_request("GET", f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns_q}/workloads")
-            if st_w != 200 or not raw_w:
+        deploy_nss = sorted(
+            ns_k for ns_k in known_deploy_names_by_ns if ns_k and ns_k != bundle.infra_pods_namespace
+        )
+        if target_namespaces is not None:
+            ns_scope = [ns_k for ns_k in target_namespaces if ns_k in known_deploy_names_by_ns and ns_k != bundle.infra_pods_namespace]
+            # Scoped single-namespace sync cannot assert cluster-wide disappearance of other namespaces.
+            if set(ns_scope) != set(deploy_nss):
                 query_all_ok = False
-                continue
-            wl_items = [w for w in (json.loads(raw_w.decode("utf-8")).get("items") or []) if isinstance(w, dict)]
+        else:
+            ns_scope = deploy_nss
+
+        wls_by_ns: dict[str, list[dict[str, Any]]] | None = None
+        if workloads_override is not None:
+            wls_by_ns = {ns_q: [] for ns_q in ns_scope}
+            for w_ov in workloads_override:
+                if not isinstance(w_ov, dict):
+                    continue
+                w_ov_ns = str(((w_ov.get("metadata") or {}).get("namespace")) or "default")
+                if w_ov_ns in wls_by_ns:
+                    wls_by_ns[w_ov_ns].append(w_ov)
+
+        for ns_q in ns_scope:
+            if wls_by_ns is not None:
+                wl_items = wls_by_ns[ns_q]
+            else:
+                st_w, raw_w = mgr.api_request("GET", f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns_q}/workloads")
+                if st_w != 200 or not raw_w:
+                    query_all_ok = False
+                    continue
+                wl_items = [w for w in (json.loads(raw_w.decode("utf-8")).get("items") or []) if isinstance(w, dict)]
 
             # List the Pods of this namespace only when a Pod-owned Workload is not classified yet.
             def _needs_owner_pod(w_doc: dict[str, Any]) -> bool:
@@ -2210,8 +2385,12 @@ def run_scenario_replay(
                     pod_ann_by_name = {}
                     for p_it in json.loads(raw_p.decode("utf-8")).get("items") or []:
                         p_meta = (p_it.get("metadata") or {}) if isinstance(p_it, dict) else {}
-                        if p_meta.get("name"):
-                            pod_ann_by_name[str(p_meta["name"])] = dict(p_meta.get("annotations") or {})
+                        p_n = str(p_meta.get("name") or "")
+                        if p_n:
+                            pod_ann_by_name[p_n] = dict(p_meta.get("annotations") or {})
+                            p_reason = str(((p_it.get("status") or {}).get("reason")) or "")
+                            if p_reason in ("NodeFailure", "NodeDeleted", "TaintManagerEviction"):
+                                node_failed_pod_keys.add((ns_q, p_n))
 
             for wl_it in wl_items:
                 wm = wl_it.get("metadata") or {}
@@ -2220,9 +2399,10 @@ def run_scenario_replay(
                 if not wn:
                     continue
                 wk = (actual_ns, wn)
+                owner_pod_n = _owner_pod_name(wl_it)
                 owner_pod_ann: dict[str, Any] | None = None
                 if pod_ann_by_name is not None and _needs_owner_pod(wl_it):
-                    owner_pod_ann = pod_ann_by_name.get(_owner_pod_name(wl_it))
+                    owner_pod_ann = pod_ann_by_name.get(owner_pod_n)
                     if owner_pod_ann is None:
                         # The Pod is already gone and its name is never reused: stop asking for it.
                         owner_pod_missing_wls.add(wk)
@@ -2235,17 +2415,31 @@ def run_scenario_replay(
                     continue
                 st_obj = wl_it.get("status") or {}
                 conds = st_obj.get("conditions") or []
-                owner_gone_c = next(
+                finished_true_c = next(
                     (
                         c
                         for c in conds
                         if isinstance(c, dict)
                         and c.get("type") == "Finished"
                         and c.get("status") == "True"
-                        and c.get("reason") == "OwnerNotFound"
                     ),
                     None,
                 )
+                owner_gone_c = (
+                    finished_true_c
+                    if (finished_true_c is not None and finished_true_c.get("reason") == "OwnerNotFound")
+                    else None
+                )
+                pod_failed_fin_c = (
+                    finished_true_c
+                    if (
+                        finished_true_c is not None
+                        and str(finished_true_c.get("reason") or "") not in ("", "OwnerNotFound", "Succeeded")
+                    )
+                    else None
+                )
+                if (owner_pod_n and (actual_ns, owner_pod_n) in node_failed_pod_keys) or pod_failed_fin_c is not None:
+                    node_failed_wl_keys.add(wk)
                 was_ev_or_pre = any(
                     isinstance(c, dict)
                     and c.get("type") in ("Evicted", "Preempted")
@@ -2269,19 +2463,20 @@ def run_scenario_replay(
                         for c in conds
                     )
                 )
-                if owner_gone_c is not None:
-                    ret_ts_str = str(owner_gone_c.get("lastTransitionTime") or now_iso)
+                terminal_fin_c = owner_gone_c or pod_failed_fin_c
+                if terminal_fin_c is not None:
+                    ret_ts_str = str(terminal_fin_c.get("lastTransitionTime") or now_iso)
                     owner_gone_ts[wk] = ret_ts_str
                     if wk in live_serving_wls:
-                        if was_ev_or_pre:
+                        if was_ev_or_pre or pod_failed_fin_c is not None:
                             prev_dep, prev_doc = live_serving_wls[wk]
-                            merged_doc = json.loads(json.dumps(wl_it))
+                            merged_doc = _shallow_copy_workload_doc(wl_it)
                             prev_adm = (prev_doc.get("status") or {}).get("admission")
                             if prev_adm and not ((merged_doc.get("status") or {}).get("admission")):
                                 merged_doc.setdefault("status", {})["admission"] = prev_adm
                             live_serving_wls[wk] = (dep_n or prev_dep, merged_doc)
                     elif has_adm_hist or is_preempted_true:
-                        seed_doc = json.loads(json.dumps(wl_it))
+                        seed_doc = _shallow_copy_workload_doc(wl_it)
                         if (
                             not was_ev_or_pre
                             and accum_past_sec > 0.0
@@ -2320,7 +2515,7 @@ def run_scenario_replay(
                 if wk in live_serving_wls:
                     if _is_currently_admitted_serving_wl(wl_it) or was_ev_or_pre:
                         prev_dep, prev_doc = live_serving_wls[wk]
-                        merged_doc = json.loads(json.dumps(wl_it))
+                        merged_doc = _shallow_copy_workload_doc(wl_it)
                         prev_adm = (prev_doc.get("status") or {}).get("admission")
                         if prev_adm and not ((merged_doc.get("status") or {}).get("admission")):
                             merged_doc.setdefault("status", {})["admission"] = prev_adm
@@ -2342,7 +2537,7 @@ def run_scenario_replay(
             if not last_doc:
                 continue
             retire_iso = owner_gone_ts.get(wk, now_iso)
-            doc_cp = json.loads(json.dumps(last_doc))
+            doc_cp = _shallow_copy_workload_doc(last_doc)
             st_blk = doc_cp.setdefault("status", {})
             conds = st_blk.setdefault("conditions", [])
             was_evicted_or_preempted = any(
@@ -2350,6 +2545,23 @@ def run_scenario_replay(
                 and c.get("type") in ("Evicted", "Preempted")
                 and c.get("status") == "True"
                 for c in conds
+            )
+            owner_pod_ret = _owner_pod_name(doc_cp)
+            existing_non_owner_fin = next(
+                (
+                    c
+                    for c in conds
+                    if isinstance(c, dict)
+                    and c.get("type") == "Finished"
+                    and c.get("status") == "True"
+                    and str(c.get("reason") or "") not in ("", "OwnerNotFound", "Succeeded")
+                ),
+                None,
+            )
+            is_node_failed_retirement = (
+                wk in node_failed_wl_keys
+                or (owner_pod_ret and (wk[0], owner_pod_ret) in node_failed_pod_keys)
+                or existing_non_owner_fin is not None
             )
             dep_key = (wk[0], dep_n)
             elig_set = retire_eligible_wls.get(dep_key)
@@ -2381,6 +2593,24 @@ def run_scenario_replay(
                         "observedGeneration": 1,
                     }
                 )
+                st_blk["conditions"] = conds
+                mgr._retired_serving_workloads[wk] = doc_cp
+            elif is_node_failed_retirement:
+                # Preserve NodeFailure/NodeDeleted/NoExecute PodFailed completion instead of fabricating Preempted.
+                if existing_non_owner_fin is None:
+                    conds = [
+                        c for c in conds if not (isinstance(c, dict) and c.get("type") == "Finished")
+                    ]
+                    conds.append(
+                        {
+                            "type": "Finished",
+                            "status": "True",
+                            "reason": "PodFailed",
+                            "message": "Serving Deployment replica failed due to node failure or taint eviction",
+                            "lastTransitionTime": retire_iso,
+                            "observedGeneration": 1,
+                        }
+                    )
                 st_blk["conditions"] = conds
                 mgr._retired_serving_workloads[wk] = doc_cp
             else:
@@ -2431,6 +2661,20 @@ def run_scenario_replay(
                     retire_eligible_wls.pop(dep_key, None)
                     upgrade_active_deps.discard(dep_key)
 
+    def _logical_wl_key(item: ScheduledWorkflowItem) -> tuple[str, str, str, int]:
+        pg_n = _item_pod_group_name(item)
+        if pg_n:
+            return (item.namespace, "PodGroup", pg_n, item.incarnation_index)
+        return (item.namespace, item.object_kind, item.name, item.incarnation_index)
+
+    has_post_t0_podgroups = any(bool(_item_pod_group_name(w)) for w in bundle.scheduled_workflows)
+    planned_logical_wl_keys: set[tuple[str, str, str, int]] = {
+        _logical_wl_key(w) for w in bundle.scheduled_workflows
+    }
+    submitted_logical_wl_keys: set[tuple[str, str, str, int]] = set()
+    submitted_finite_logical_wl_keys: set[tuple[str, str, str, int]] = set()
+    resubmitted_extra_wls = 0
+
     total_planned = len(bundle.scheduled_workflows)
     submitted_count = 0
     finite_batch_submitted = 0
@@ -2475,13 +2719,37 @@ def run_scenario_replay(
         received_signal = signum
         stop_reason = "interrupted"
 
+    def _is_cancelled_sched_wl_key(wk: tuple[str, str]) -> bool:
+        if wk in cancelled_sched_wl_keys:
+            return True
+        if cancelled_owner_specs:
+            for c_ns, c_kind, c_name, pre_ex in cancelled_owner_specs:
+                if (
+                    wk not in pre_ex
+                    and wk[0] == c_ns
+                    and _workload_name_matches_owner(wk[1], c_kind, c_name)
+                ):
+                    cancelled_sched_wl_keys.add(wk)
+                    return True
+        return False
+
     def _record_sched_wl_progress(snap: ClusterStatusSnapshot, *, count_absence: bool = False) -> None:
         # `count_absence` is set only by _poll_cluster(), so each cluster poll counts once even though
         # this function runs several times per poll.
-        present_sched = _non_serving_finished_keys(snap.present_workload_keys - initial_wl_keys)
-        finished_sched = _non_serving_finished_keys(snap.finished_workload_keys - initial_wl_keys)
+        present_sched = {
+            wk
+            for wk in _non_serving_finished_keys(snap.present_workload_keys - initial_wl_keys)
+            if not _is_cancelled_sched_wl_key(wk)
+        }
+        finished_sched = {
+            wk
+            for wk in _non_serving_finished_keys(snap.finished_workload_keys - initial_wl_keys)
+            if not _is_cancelled_sched_wl_key(wk)
+        }
         ever_seen_sched_wl_keys.update(present_sched)
         ever_finished_sched_wl_keys.update(finished_sched)
+        if cancelled_sched_wl_keys:
+            ever_finished_sched_wl_keys.difference_update(cancelled_sched_wl_keys)
         vanished_assumed_finished.difference_update(finished_sched)
         # A Workload that was assumed finished because it vanished, but is present and unfinished
         # again (Kueue deleted and re-created it under the same name), is running, not finished.
@@ -2556,6 +2824,19 @@ def run_scenario_replay(
         probe_candidates.sort(key=lambda item: item[0])
         for _last_p, rec_key, rec in probe_candidates[:max_probes_per_poll]:
             rec.last_probe_mono = now_mono
+            if rec.kind == "PodGroup" and rec.member_pod_names:
+                all_members_gone = True
+                for mp_name in rec.member_pod_names:
+                    mp_path = _delete_rest_path("v1", "Pod", rec.namespace, mp_name)
+                    st_mp, _ = mgr.api_request("GET", mp_path)
+                    if st_mp != 404:
+                        all_members_gone = False
+                        break
+                if all_members_gone:
+                    vanished_key = (rec.namespace, f"__vanished__/{rec.kind}/{rec.applied_name}#{rec_key[3]}")
+                    ever_finished_sched_wl_keys.add(vanished_key)
+                    submitted_batch_records.pop(rec_key, None)
+                continue
             parent_path = _delete_rest_path(rec.api_version, rec.kind, rec.namespace, rec.applied_name)
             st_parent, _ = mgr.api_request("GET", parent_path)
             if st_parent == 404:
@@ -2567,7 +2848,7 @@ def run_scenario_replay(
         snap: ClusterStatusSnapshot,
         wall_elapsed: float,
     ) -> None:
-        nonlocal total_planned, submitted_count, finite_batch_submitted, total_pods_submitted
+        nonlocal total_planned, submitted_count, finite_batch_submitted, total_pods_submitted, resubmitted_extra_wls
         if not initial_wl_keys:
             return
         ever_finished_init_wl_keys.update(snap.finished_workload_keys & initial_wl_keys)
@@ -2600,7 +2881,11 @@ def run_scenario_replay(
             )
             total_planned += 1
             submitted_count += 1
+            resubmitted_extra_wls += 1
+            resub_lkey = _logical_wl_key(it)
+            submitted_logical_wl_keys.add(resub_lkey)
             if it.object_kind != "Deployment":
+                submitted_finite_logical_wl_keys.add(resub_lkey)
                 finite_batch_submitted += 1
                 resub_api = str(it.manifest.get("apiVersion") or "")
                 resub_kind = str(it.manifest.get("kind") or it.object_kind)
@@ -2627,12 +2912,22 @@ def run_scenario_replay(
 
     def _scheduled_done_count(snap: ClusterStatusSnapshot) -> int:
         _record_sched_wl_progress(snap)
-        wl_done = len(ever_finished_sched_wl_keys) + cancelled_workflow_count
-        if recreated_names or known_deploy_names_by_ns:
+        wl_done = len(ever_finished_sched_wl_keys - cancelled_sched_wl_keys) + cancelled_workflow_count
+        if (
+            recreated_names
+            or known_deploy_names_by_ns
+            or cancelled_workflow_count > 0
+            or has_post_t0_podgroups
+        ):
             return wl_done
         if initial_wl_keys:
-            return max(wl_done, snap.jobsets_completed + snap.jobsets_failed + cancelled_workflow_count)
-        return max(wl_done, snap.workloads_finished + cancelled_workflow_count, snap.jobsets_completed + snap.jobsets_failed + cancelled_workflow_count)
+            return max(wl_done, snap.jobsets_completed + snap.jobsets_failed)
+        if snap.workloads_query_ok and (
+            snap.present_workload_keys or snap.evicted_workload_keys or snap.finished_workload_keys
+        ):
+            # Avoid snap.workloads_finished over-counting evicted non-Succeeded PodGroups when key-level data is present.
+            return max(wl_done, snap.jobsets_completed + snap.jobsets_failed)
+        return max(wl_done, snap.workloads_finished, snap.jobsets_completed + snap.jobsets_failed)
 
     def _finite_initial_wls_done(snap: ClusterStatusSnapshot) -> bool:
         for wl_key in finite_initial_wl_keys:
@@ -2652,27 +2947,34 @@ def run_scenario_replay(
 
     def _execute_workflow_deletion(del_ev: ScheduledWorkflowDeletion, wall_elapsed: float) -> None:
         nonlocal cancelled_workflow_count, finite_batch_cancelled, total_planned
-        if del_ev.initial_workload_name:
-            wl_key = (del_ev.namespace, del_ev.initial_workload_name)
-            resubmitted_initial_wls.add(wl_key)
-            iwl = initial_wl_by_key.get(wl_key)
-            if iwl is not None:
-                for p_spec in iwl.pods:
-                    pm_name = str((p_spec.manifest.get("metadata") or {}).get("name") or p_spec.name)
-                    _checked_api_request(
-                        mgr,
-                        "DELETE",
-                        f"/api/v1/namespaces/{del_ev.namespace}/pods/{pm_name}?gracePeriodSeconds=0",
-                        ignore_not_found=True,
-                        context=f"Delete t0 Pod '{del_ev.namespace}/{pm_name}'",
-                    )
-            mgr.api_delete(
-                f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{del_ev.namespace}/workloads/{del_ev.initial_workload_name}",
-                ignore_not_found=True,
-            )
+        init_wl_names_to_del = (
+            tuple(del_ev.initial_workload_names)
+            if getattr(del_ev, "initial_workload_names", ())
+            else ((del_ev.initial_workload_name,) if del_ev.initial_workload_name else ())
+        )
+        if init_wl_names_to_del:
+            for init_wl_n in init_wl_names_to_del:
+                wl_key = (del_ev.namespace, init_wl_n)
+                resubmitted_initial_wls.add(wl_key)
+                iwl = initial_wl_by_key.get(wl_key)
+                if iwl is not None:
+                    for p_spec in iwl.pods:
+                        pm_name = str((p_spec.manifest.get("metadata") or {}).get("name") or p_spec.name)
+                        _checked_api_request(
+                            mgr,
+                            "DELETE",
+                            f"/api/v1/namespaces/{del_ev.namespace}/pods/{pm_name}?gracePeriodSeconds=0",
+                            ignore_not_found=True,
+                            context=f"Delete t0 Pod '{del_ev.namespace}/{pm_name}'",
+                        )
+                mgr.api_delete(
+                    f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{del_ev.namespace}/workloads/{init_wl_n}",
+                    ignore_not_found=True,
+                )
             print(
                 f"  - [t={wall_elapsed:.2f}s wall / +{del_ev.raw_offset_sec:.2f}s] "
-                f"Deleted t0 initial Workload '{del_ev.namespace}/{del_ev.initial_workload_name}'",
+                f"Deleted t0 initial Workload '{del_ev.namespace}/{init_wl_names_to_del[0]}'"
+                + (f" (+{len(init_wl_names_to_del) - 1} chunk(s))" if len(init_wl_names_to_del) > 1 else ""),
                 flush=True,
             )
             return
@@ -2686,18 +2988,24 @@ def run_scenario_replay(
         _record_sched_wl_progress(pre_snap)
         ever_finished_init_wl_keys.update(pre_snap.finished_workload_keys & initial_wl_keys)
 
-        unsubmitted_match = any(
-            w.namespace == del_ev.namespace
-            and w.object_kind == del_ev.object_kind
-            and w.name == del_ev.name
-            and w.incarnation_index == del_ev.incarnation_index
-            for w in event_heap
-        )
         inc_key = (del_ev.namespace, del_ev.object_kind, del_ev.name, del_ev.incarnation_index)
+        matching_unsub = [
+            w
+            for w in event_heap
+            if (
+                (w.namespace, w.object_kind, w.name, w.incarnation_index) == inc_key
+                or _logical_wl_key(w) == inc_key
+            )
+        ]
         terminated_incarnations.add(inc_key)
-        if unsubmitted_match:
+        if matching_unsub:
             cancelled_unsubmitted_keys.add(inc_key)
-            total_planned = max(0, total_planned - 1)
+            removed_seqs = {w.seq for w in matching_unsub}
+            event_heap[:] = [w for w in event_heap if w.seq not in removed_seqs]
+            heapq.heapify(event_heap)
+            fifo_deferred_seqs.difference_update(removed_seqs)
+            total_planned = max(0, total_planned - len(matching_unsub))
+            planned_logical_wl_keys.discard(inc_key)
             print(
                 f"  - [t={wall_elapsed:.2f}s wall / +{del_ev.raw_offset_sec:.2f}s] "
                 f"Cancelled pending unsubmitted {del_ev.object_kind} '{del_ev.namespace}/{del_ev.name}' "
@@ -2715,45 +3023,60 @@ def run_scenario_replay(
         del_kind = del_ev.manifest_kind or del_ev.object_kind
         already_finished_in_chamber = False
         matched_wl_keys: set[tuple[str, str]] = set()
-        st_wls, raw_wls = mgr.api_request(
-            "GET",
-            f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{del_ev.namespace}/workloads",
-        )
-        if st_wls == 200 and raw_wls:
-            try:
-                for wl_it in json.loads(raw_wls.decode("utf-8")).get("items") or []:
-                    w_m = wl_it.get("metadata") or {}
-                    wl_n = str(w_m.get("name") or "")
-                    wl_key = (del_ev.namespace, wl_n)
-                    if wl_n and (wl_key in pre_existing or wl_key in initial_wl_keys):
-                        continue
-                    owners = [
-                        str(o.get("name") or "")
-                        for o in (w_m.get("ownerReferences") or [])
-                        if isinstance(o, dict)
+        reusable_raw_wls = pre_snap.raw_workloads if _can_reuse_snap_raw_workloads(pre_snap) else None
+        ns_wl_items: list[dict[str, Any]] | None = None
+        if reusable_raw_wls is not None:
+            ns_wl_items = [
+                w
+                for w in reusable_raw_wls
+                if isinstance(w, dict)
+                and str(((w.get("metadata") or {}).get("namespace")) or "default") == del_ev.namespace
+            ]
+        else:
+            st_wls, raw_wls = mgr.api_request(
+                "GET",
+                f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{del_ev.namespace}/workloads",
+            )
+            if st_wls == 200 and raw_wls:
+                try:
+                    ns_wl_items = [
+                        w for w in (json.loads(raw_wls.decode("utf-8")).get("items") or []) if isinstance(w, dict)
                     ]
-                    if del_ev.applied_name in owners or (
-                        wl_n
-                        and (
-                            wl_n == del_ev.applied_name
-                            or _workload_name_matches_owner(wl_n, del_kind, del_ev.applied_name)
-                        )
+                except Exception:
+                    ns_wl_items = None
+
+        if ns_wl_items:
+            for wl_it in ns_wl_items:
+                w_m = wl_it.get("metadata") or {}
+                wl_n = str(w_m.get("name") or "")
+                wl_key = (del_ev.namespace, wl_n)
+                if wl_n and (wl_key in pre_existing or wl_key in initial_wl_keys):
+                    continue
+                owners = [
+                    str(o.get("name") or "")
+                    for o in (w_m.get("ownerReferences") or [])
+                    if isinstance(o, dict)
+                ]
+                if del_ev.applied_name in owners or (
+                    wl_n
+                    and (
+                        wl_n == del_ev.applied_name
+                        or _workload_name_matches_owner(wl_n, del_kind, del_ev.applied_name)
+                    )
+                ):
+                    if wl_n and wl_key not in initial_wl_keys:
+                        matched_wl_keys.add(wl_key)
+                    conds = ((wl_it.get("status") or {}).get("conditions")) or []
+                    if any(
+                        isinstance(c, dict)
+                        and c.get("type") == "Finished"
+                        and c.get("status") == "True"
+                        for c in conds
                     ):
+                        already_finished_in_chamber = True
                         if wl_n and wl_key not in initial_wl_keys:
-                            matched_wl_keys.add(wl_key)
-                        conds = ((wl_it.get("status") or {}).get("conditions")) or []
-                        if any(
-                            isinstance(c, dict)
-                            and c.get("type") == "Finished"
-                            and c.get("status") == "True"
-                            for c in conds
-                        ):
-                            already_finished_in_chamber = True
-                            if wl_n and wl_key not in initial_wl_keys:
-                                ever_finished_sched_wl_keys.add(wl_key)
-                            break
-            except Exception:
-                pass
+                            ever_finished_sched_wl_keys.add(wl_key)
+                        break
 
         if not already_finished_in_chamber:
             for wk_fin in ever_finished_sched_wl_keys:
@@ -2767,7 +3090,11 @@ def run_scenario_replay(
 
         if del_ev.object_kind == "Deployment" or del_ev.manifest_kind == "Deployment":
             dep_del_key = (del_ev.namespace, del_ev.applied_name)
-            _sync_serving_workloads(mark_deleted_deploy=dep_del_key)
+            _sync_serving_workloads(
+                mark_deleted_deploy=dep_del_key,
+                workloads_override=reusable_raw_wls,
+                target_namespaces=[del_ev.namespace],
+            )
             active_deployment_replicas.pop(dep_del_key, None)
             deployment_paused_state.pop(dep_del_key, None)
             deferred_paused_upgrade.discard(dep_del_key)
@@ -2783,10 +3110,11 @@ def run_scenario_replay(
         _delete_workflow_and_children(del_ev, wait_gone=(del_ev.delete_reason == "before_recreate" or has_future_same_name))
         submitted_non_cancelled.pop((del_ev.namespace, del_ev.applied_name), None)
         submitted_batch_records.pop(inc_key, None)
-        if not already_finished_in_chamber:
+        if not already_finished_in_chamber and inc_key not in initial_dep_inc_keys:
             cancelled_workflow_count += 1
             if del_ev.object_kind != "Deployment" and del_ev.manifest_kind != "Deployment":
                 finite_batch_cancelled += 1
+            cancelled_owner_specs.append((del_ev.namespace, del_kind, del_ev.applied_name, pre_existing))
             cancelled_sched_wl_keys.update(matched_wl_keys)
             for wk_seen in list(ever_seen_sched_wl_keys - ever_finished_sched_wl_keys):
                 if (
@@ -2795,6 +3123,7 @@ def run_scenario_replay(
                     and _workload_name_matches_owner(wk_seen[1], del_kind, del_ev.applied_name)
                 ):
                     cancelled_sched_wl_keys.add(wk_seen)
+            ever_finished_sched_wl_keys.difference_update(cancelled_sched_wl_keys)
         print(
             f"  - [t={wall_elapsed:.2f}s wall / +{del_ev.raw_offset_sec:.2f}s] "
             f"Deleted {del_ev.object_kind} '{del_ev.namespace}/{del_ev.name}' "
@@ -2806,7 +3135,7 @@ def run_scenario_replay(
         nonlocal total_pods_submitted
         if (upd.namespace, upd.object_kind, upd.name, upd.incarnation_index) in terminated_incarnations:
             return
-        _sync_serving_workloads()
+        _sync_serving_workloads(target_namespaces=[upd.namespace])
         dep_key = (upd.namespace, upd.applied_name)
         known_deploy_names_by_ns.setdefault(upd.namespace, set()).add(upd.applied_name)
         prev_rep = active_deployment_replicas.get(dep_key, upd.replicas)
@@ -2828,16 +3157,22 @@ def run_scenario_replay(
             deferred_paused_upgrade.discard(dep_key)
 
         scale_down_budget = max(0, live_admitted - upd.replicas) if upd.replicas < prev_rep else 0
-        added_budget = live_admitted if effective_upgrade else scale_down_budget
-        if added_budget > 0:
-            expected_clean_retirements[dep_key] = min(
-                live_admitted,
-                expected_clean_retirements.get(dep_key, 0) + added_budget,
+        if effective_upgrade:
+            if live_admitted > 0:
+                expected_clean_retirements[dep_key] = live_admitted
+                retire_eligible_wls.setdefault(dep_key, set()).update(pre_admitted_wls)
+                upgrade_active_deps.add(dep_key)
+        elif scale_down_budget > 0:
+            # scale_down_budget is already the total excess admitted replicas (`live_admitted - upd.replicas`),
+            # not an incremental delta; avoid double-counting across back-to-back scale-downs.
+            prev_budget = expected_clean_retirements.get(dep_key, 0)
+            expected_clean_retirements[dep_key] = (
+                min(live_admitted, max(prev_budget, scale_down_budget))
+                if dep_key in upgrade_active_deps
+                else scale_down_budget
             )
             retire_eligible_wls.setdefault(dep_key, set()).update(pre_admitted_wls)
-            if effective_upgrade:
-                upgrade_active_deps.add(dep_key)
-        elif not effective_upgrade and upd.replicas < prev_rep and expected_clean_retirements.get(dep_key, 0) == 0:
+        elif upd.replicas < prev_rep and expected_clean_retirements.get(dep_key, 0) == 0:
             expected_clean_retirements.pop(dep_key, None)
 
         if upd.replicas > prev_rep:
@@ -2861,6 +3196,8 @@ def run_scenario_replay(
 
     def _overdue_create_ts_by_key(now_el: float) -> dict[tuple[str, str, str, int], float]:
         """Return the target time of every due create that still waits on event_heap, by incarnation key."""
+        if not event_heap or event_heap[0].target_wall_offset_sec > now_el:
+            return {}
         out: dict[tuple[str, str, str, int], float] = {}
         for w in event_heap:
             if w.target_wall_offset_sec > now_el:
@@ -2947,10 +3284,15 @@ def run_scenario_replay(
         ts_str = datetime.now(timezone.utc).strftime("%H:%M:%S")
         note_str = f" | {note}" if note else ""
         done_count = _scheduled_done_count(snap)
+        done_denom = (
+            len(planned_logical_wl_keys) + resubmitted_extra_wls
+            if has_post_t0_podgroups
+            else total_planned
+        )
         print(
             f"[{ts_str}] wall={format_duration_hms(wall_elapsed)} sim={sim_elapsed:.1f}s "
             f"| submitted={submitted_count}/{total_planned} queued={len(event_heap)} ({next_str}) "
-            f"| workloads[adm={snap.workloads_admitted},pend={snap.workloads_pending},done={done_count}/{total_planned}] "
+            f"| workloads[adm={snap.workloads_admitted},pend={snap.workloads_pending},done={done_count}/{done_denom}] "
             f"| pods[run={snap.pods_running},pend={snap.pods_pending},succ={snap.pods_succeeded}] "
             f"| cqs: {cqs_str}{note_str}",
             flush=True,
@@ -2958,16 +3300,94 @@ def run_scenario_replay(
 
     def _poll_cluster(now_mono: float) -> ClusterStatusSnapshot:
         wall_elapsed = now_mono - t0_mono
-        _sync_serving_workloads()
         snap = query_cluster_status(
             mgr,
             workload_namespaces=bundle.workload_namespaces,
             include_kueue_workloads=True,
         )
+        _sync_serving_workloads(
+            workloads_override=snap.raw_workloads if _can_reuse_snap_raw_workloads(snap) else None
+        )
         _record_sched_wl_progress(snap, count_absence=True)
         ever_finished_init_wl_keys.update(snap.finished_workload_keys & initial_wl_keys)
         _check_and_resubmit_evicted_initial_workloads(snap, wall_elapsed)
         return snap
+
+    def _drain_due_infra_events(
+        now_el_bound: float,
+        *,
+        include_deferred: bool = True,
+        force_deferred: bool = False,
+    ) -> bool:
+        """Execute due infra_heap events and (optionally) deferred queue deletions; return True if any ran."""
+        due_infra: list[ScheduledInfraEvent] = []
+        while infra_heap and infra_heap[0].target_wall_offset_sec <= now_el_bound:
+            due_infra.append(heapq.heappop(infra_heap))
+        if include_deferred:
+            if force_deferred:
+                while deferred_queue_deletes:
+                    due_infra.append(heapq.heappop(deferred_queue_deletes))
+            else:
+                while deferred_queue_deletes and deferred_queue_deletes[0].target_wall_offset_sec <= now_el_bound:
+                    due_infra.append(heapq.heappop(deferred_queue_deletes))
+        if not due_infra:
+            return False
+
+        active_init_wls = [
+            iwl
+            for wl_k, iwl in initial_wl_by_key.items()
+            if wl_k not in resubmitted_initial_wls and wl_k not in ever_finished_init_wl_keys
+        ]
+        for ie in due_infra:
+            if stop_requested:
+                break
+            now_el = time.monotonic() - t0_mono
+            deferred, defer_reason = _execute_scheduled_infra_event(
+                mgr,
+                bundle,
+                ie,
+                now_el,
+                event_heap=event_heap,
+                cancelled_unsubmitted_keys=cancelled_unsubmitted_keys,
+                active_initial_wls=active_init_wls,
+                lq_to_cq=lq_to_cq,
+                cq_to_cohort=cq_to_cohort,
+                cq_to_flavors=cq_to_flavors,
+                submitted_non_cancelled=list(submitted_non_cancelled.values()),
+                failed_pod_keys_out=node_failed_pod_keys,
+            )
+            if deferred:
+                if ie.seq not in deferred_infra_logged_seqs:
+                    deferred_infra_logged_seqs.add(ie.seq)
+                    target_lbl = f"{ie.namespace}/{ie.name}" if ie.namespace else ie.name
+                    print(
+                        f"  ~ [t={now_el:.2f}s wall / +{ie.raw_offset_sec:.2f}s] "
+                        f"Deferring Deleted {ie.object_kind} '{target_lbl}' until workloads finish ({defer_reason})",
+                        flush=True,
+                    )
+                heapq.heappush(
+                    deferred_queue_deletes,
+                    dc_replace(ie, target_wall_offset_sec=now_el + max(1.0, poll_interval_sec)),
+                )
+            elif ie.object_kind == "Node" and ie.name:
+                if defer_reason == "not_found":
+                    live_node_alloc.pop(ie.name, None)
+                elif ie.event_type == "Deleted":
+                    if live_node_alloc.pop(ie.name, None) is not None:
+                        _record_node_capacity_snapshot(time.time())
+                elif isinstance(ie.manifest, dict) and (
+                    ie.event_type == "New"
+                    or (
+                        ie.event_type == "Update"
+                        and getattr(ie, "has_explicit_capacity", False)
+                        and ie.name in live_node_alloc
+                    )
+                ):
+                    new_alloc = extract_node_alloc(ie.manifest)
+                    if new_alloc and new_alloc != live_node_alloc.get(ie.name):
+                        live_node_alloc[ie.name] = new_alloc
+                        _record_node_capacity_snapshot(time.time())
+        return True
 
     def _emit_status(now_mono: float, note: str = "") -> ClusterStatusSnapshot:
         snap = _poll_cluster(now_mono)
@@ -2985,6 +3405,7 @@ def run_scenario_replay(
             signal.signal(signal.SIGINT, old_sigint)
             raise
 
+    loop_exited_normally = False
     try:
         if eff_health_check and not stop_requested:
             ok_start, start_issues, baseline_health = verify_chamber_control_plane_health(
@@ -3043,68 +3464,7 @@ def run_scenario_replay(
                     stop_reason = "duration_reached"
                 break
 
-            due_infra: list[ScheduledInfraEvent] = []
-            while infra_heap and infra_heap[0].target_wall_offset_sec <= (time.monotonic() - t0_mono):
-                due_infra.append(heapq.heappop(infra_heap))
-
-            if due_infra:
-                active_init_wls = [
-                    iwl
-                    for wl_k, iwl in initial_wl_by_key.items()
-                    if wl_k not in resubmitted_initial_wls and wl_k not in ever_finished_init_wl_keys
-                ]
-                for ie in due_infra:
-                    if stop_requested:
-                        break
-                    now_el = time.monotonic() - t0_mono
-                    deferred, defer_reason = _execute_scheduled_infra_event(
-                        mgr,
-                        bundle,
-                        ie,
-                        now_el,
-                        event_heap=event_heap,
-                        cancelled_unsubmitted_keys=cancelled_unsubmitted_keys,
-                        active_initial_wls=active_init_wls,
-                        lq_to_cq=lq_to_cq,
-                        cq_to_cohort=cq_to_cohort,
-                        cq_to_flavors=cq_to_flavors,
-                        submitted_non_cancelled=list(submitted_non_cancelled.values()),
-                    )
-                    if deferred:
-                        if ie.seq not in deferred_infra_logged_seqs:
-                            deferred_infra_logged_seqs.add(ie.seq)
-                            target_lbl = f"{ie.namespace}/{ie.name}" if ie.namespace else ie.name
-                            print(
-                                f"  ~ [t={now_el:.2f}s wall / +{ie.raw_offset_sec:.2f}s] "
-                                f"Deferring Deleted {ie.object_kind} '{target_lbl}' until workloads finish ({defer_reason})",
-                                flush=True,
-                            )
-                        heapq.heappush(
-                            infra_heap,
-                            dc_replace(ie, target_wall_offset_sec=now_el + max(1.0, poll_interval_sec)),
-                        )
-                    elif ie.object_kind == "Node" and ie.name:
-                        if defer_reason == "not_found":
-                            # The node no longer exists in the chamber; drop stale tracking
-                            # without recording an un-applied capacity transition.
-                            live_node_alloc.pop(ie.name, None)
-                        elif ie.event_type == "Deleted":
-                            if live_node_alloc.pop(ie.name, None) is not None:
-                                _record_node_capacity_snapshot(time.time())
-                        elif isinstance(ie.manifest, dict) and (
-                            ie.event_type == "New"
-                            or (
-                                ie.event_type == "Update"
-                                and getattr(ie, "has_explicit_capacity", False)
-                                and ie.name in live_node_alloc
-                            )
-                        ):
-                            # An Update changes the timeline only when its raw payload carried capacity,
-                            # which is also the only case where replay patches it onto the node.
-                            new_alloc = extract_node_alloc(ie.manifest)
-                            if new_alloc and new_alloc != live_node_alloc.get(ie.name):
-                                live_node_alloc[ie.name] = new_alloc
-                                _record_node_capacity_snapshot(time.time())
+            if _drain_due_infra_events(time.monotonic() - t0_mono, include_deferred=True):
                 continue
 
             # Drain due deletes, creates, and updates in chronological order so a stale update cannot
@@ -3144,13 +3504,19 @@ def run_scenario_replay(
                 due_kinds.sort()
                 win_kind = due_kinds[0][2]
                 if win_kind == "delete":
-                    delete_heap.remove(due_del)
-                    heapq.heapify(delete_heap)
+                    if delete_heap and delete_heap[0] is due_del:
+                        heapq.heappop(delete_heap)
+                    else:
+                        delete_heap.remove(due_del)
+                        heapq.heapify(delete_heap)
                     _execute_workflow_deletion(due_del, time.monotonic() - t0_mono)
                     continue
                 if win_kind == "update":
-                    update_heap.remove(due_upd)
-                    heapq.heapify(update_heap)
+                    if update_heap and update_heap[0] is due_upd:
+                        heapq.heappop(update_heap)
+                    else:
+                        update_heap.remove(due_upd)
+                        heapq.heapify(update_heap)
                     _execute_workflow_update(due_upd, time.monotonic() - t0_mono)
                     continue
 
@@ -3284,6 +3650,8 @@ def run_scenario_replay(
                 now_off = time.monotonic() - t0_mono
                 for item in due_batch:
                     it_applied = str((item.manifest.get("metadata") or {}).get("name") or item.name)
+                    it_lkey = _logical_wl_key(item)
+                    submitted_logical_wl_keys.add(it_lkey)
                     if item.object_kind == "Deployment":
                         it_spec = item.manifest.get("spec") or {}
                         it_rep = int(it_spec.get("replicas", 1))
@@ -3303,24 +3671,47 @@ def run_scenario_replay(
                                 it_applied,
                             )
                     else:
-                        finite_batch_submitted += 1
+                        it_pg_name = _item_pod_group_name(item)
                         submitted_non_cancelled[(item.namespace, it_applied)] = (
                             item.namespace,
                             item.local_queue_name,
                             it_applied,
                         )
-                        it_kind = str(item.manifest.get("kind") or item.object_kind)
-                        it_inc_key = (item.namespace, item.object_kind, item.name, item.incarnation_index)
-                        it_pre_existing = _snapshot_matching_wl_keys(item.namespace, it_kind, it_applied)
-                        pre_existing_wl_keys_by_inc[it_inc_key] = it_pre_existing
-                        submitted_batch_records[it_inc_key] = _SubmittedBatchRecord(
-                            api_version=str(item.manifest.get("apiVersion") or ""),
-                            kind=it_kind,
-                            namespace=item.namespace,
-                            applied_name=it_applied,
-                            submitted_mono=t0_mono + now_off,
-                            pre_existing_wl_keys=it_pre_existing,
-                        )
+                        if it_pg_name:
+                            is_first_pg_member = it_lkey not in submitted_finite_logical_wl_keys
+                            if is_first_pg_member:
+                                submitted_finite_logical_wl_keys.add(it_lkey)
+                                finite_batch_submitted += 1
+                                pg_pre_existing = _snapshot_matching_wl_keys(item.namespace, "PodGroup", it_pg_name)
+                                pre_existing_wl_keys_by_inc[it_lkey] = pg_pre_existing
+                                submitted_batch_records[it_lkey] = _SubmittedBatchRecord(
+                                    api_version="v1",
+                                    kind="PodGroup",
+                                    namespace=item.namespace,
+                                    applied_name=it_pg_name,
+                                    submitted_mono=t0_mono + now_off,
+                                    pre_existing_wl_keys=pg_pre_existing,
+                                    member_pod_names=(it_applied,),
+                                )
+                            else:
+                                existing_rec = submitted_batch_records.get(it_lkey)
+                                if existing_rec is not None and it_applied not in existing_rec.member_pod_names:
+                                    existing_rec.member_pod_names = (*existing_rec.member_pod_names, it_applied)
+                        else:
+                            submitted_finite_logical_wl_keys.add(it_lkey)
+                            finite_batch_submitted += 1
+                            it_kind = str(item.manifest.get("kind") or item.object_kind)
+                            it_inc_key = (item.namespace, item.object_kind, item.name, item.incarnation_index)
+                            it_pre_existing = _snapshot_matching_wl_keys(item.namespace, it_kind, it_applied)
+                            pre_existing_wl_keys_by_inc[it_inc_key] = it_pre_existing
+                            submitted_batch_records[it_inc_key] = _SubmittedBatchRecord(
+                                api_version=str(item.manifest.get("apiVersion") or ""),
+                                kind=it_kind,
+                                namespace=item.namespace,
+                                applied_name=it_applied,
+                                submitted_mono=t0_mono + now_off,
+                                pre_existing_wl_keys=it_pre_existing,
+                            )
                     submitted_count += 1
                     total_pods_submitted += item.pod_count
 
@@ -3394,7 +3785,10 @@ def run_scenario_replay(
                         break
                     _reconcile_vanished_unseen_workflows(snap, now_mono)
                     done_count = _scheduled_done_count(snap)
-                    finite_batch_done = len(ever_finished_sched_wl_keys) + finite_batch_cancelled
+                    finite_batch_done = len(ever_finished_sched_wl_keys - cancelled_sched_wl_keys) + finite_batch_cancelled
+                    expected_submitted_wls = (
+                        len(submitted_logical_wl_keys) if has_post_t0_podgroups else submitted_count
+                    )
                     init_done = _finite_initial_wls_done(snap)
                     active_has_serving = any(r > 0 for r in active_deployment_replicas.values())
                     if active_has_serving:
@@ -3408,11 +3802,18 @@ def run_scenario_replay(
                     )
                     if not active_has_serving and serving_drained:
                         all_batch_done = (
-                            (done_count >= submitted_count)
+                            (done_count >= expected_submitted_wls)
                             if not known_deploy_names_by_ns
                             else (finite_batch_done >= finite_batch_submitted)
                         )
                         if submitted_count > 0 and all_batch_done and init_done:
+                            # Drain any due infra_heap events and immediately re-evaluate deferred queue deletions
+                            # now that all batch workloads have finished so they are not silently dropped on exit.
+                            _drain_due_infra_events(
+                                time.monotonic() - t0_mono,
+                                include_deferred=True,
+                                force_deferred=True,
+                            )
                             if not status_printed:
                                 _print_status_line(snap, now_mono)
                             print(f"==> All {submitted_count} submitted scenario workflows completed!", flush=True)
@@ -3432,6 +3833,11 @@ def run_scenario_replay(
                                 )
                             )
                         ):
+                            _drain_due_infra_events(
+                                time.monotonic() - t0_mono,
+                                include_deferred=True,
+                                force_deferred=True,
+                            )
                             if not status_printed:
                                 _print_status_line(snap, now_mono)
                             print("==> No pending workflows or running finite initial workloads remaining.", flush=True)
@@ -3445,6 +3851,11 @@ def run_scenario_replay(
                         and init_done
                         and (now_mono - t0_mono) >= default_serving_settle_wall_sec
                     ):
+                        _drain_due_infra_events(
+                            time.monotonic() - t0_mono,
+                            include_deferred=True,
+                            force_deferred=True,
+                        )
                         if not status_printed:
                             _print_status_line(snap, now_mono)
                         print(
@@ -3480,6 +3891,8 @@ def run_scenario_replay(
                     wake_candidates.append(min(free_ts) - wall_elapsed)
             if infra_heap:
                 wake_candidates.append(infra_heap[0].target_wall_offset_sec - wall_elapsed)
+            if deferred_queue_deletes:
+                wake_candidates.append(deferred_queue_deletes[0].target_wall_offset_sec - wall_elapsed)
             if has_wall_cap and max_run_seconds is not None:
                 wake_candidates.append(max_run_seconds - wall_elapsed)
             sleep_sec = max(0.01, min(wake_candidates))
@@ -3503,9 +3916,10 @@ def run_scenario_replay(
                     f"ERROR: Chamber control plane unhealthy at replay end: {'; '.join(end_issues)}",
                     flush=True,
                 )
+        loop_exited_normally = True
 
     finally:
-        if not stop_requested and stop_reason != "control_plane_unhealthy":
+        if loop_exited_normally and not stop_requested and stop_reason != "control_plane_unhealthy":
             try:
                 _sync_serving_workloads()
             except Exception:

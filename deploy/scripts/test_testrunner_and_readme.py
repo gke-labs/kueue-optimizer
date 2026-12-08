@@ -9940,5 +9940,176 @@ class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
         self.assertEqual(missing, [])
 
 
+class TestDemoAndTestrunnerR4Fixes(unittest.TestCase):
+    """Regression tests for Round 4 demo.py and testrunner.py CLI fixes."""
+
+    def test_r4_demo_shorthand_sizing_blank_envs_cleanup_and_failed_watch(self) -> None:
+        import contextlib
+        import demo
+
+        # 1. Shorthand rewrite preserves option values ("--cluster-queue keep", "--namespace clean")
+        #    while still expanding standalone positional shorthands ("keep", "strict-fifo").
+        parser = demo.build_arg_parser()
+        norm = demo._normalize_shorthand_args(
+            ["--cluster-queue", "keep", "--namespace", "clean", "strict-fifo", "keep"],
+            parser,
+        )
+        self.assertEqual(norm, ["--cluster-queue", "keep", "--namespace", "clean", "--strict-fifo", "--keep"])
+
+        # 2. Validation rejects max_pods*min_cpu > total_cpu, max_cpu > node_cpu, max_mem > node_mem,
+        #    --cleanup-after + --keep, and ChamberManager ValueError (invalid port/namespace).
+        bad_cases = [
+            (["--nodes", "1", "--node-cpu", "4", "--min-pods", "1", "--max-pods", "6", "--min-cpu", "1", "--max-cpu", "4"], "Maximum JobSet CPU"),
+            (["--nodes", "10", "--node-cpu", "2", "--max-cpu", "4"], "--max-cpu (4) exceeds per-node CPU"),
+            (["--nodes", "10", "--node-memory-gb", "8", "--max-mem-gb", "12"], "--max-mem-gb (12Gi) exceeds per-node memory"),
+            (["--cleanup-after", "--keep"], "--cleanup-after and --no-cleanup / --keep"),
+            (["--namespace", "INVALID_NS!"], "Invalid"),
+            (["--registry-port", "1234"], "30000"),
+        ]
+        for argv, substr in bad_cases:
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as ctx:
+                        demo.main([*argv, "--dry-run"])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn(substr, err.getvalue())
+
+        # 3. Blank env vars do not crash or falsely conflict with --skip-chamber-deploy.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "FAIR_SHARING_STRATEGIES": "  ",
+                "AFS_USAGE_HALF_LIFE": "",
+                "AFS_SAMPLING_INTERVAL": " ",
+                "AFS_RESOURCE_WEIGHTS": "",
+                "KUEUE_FEATURE_GATES": "  ",
+                "KUEUE_IMAGE": "",
+            },
+            clear=False,
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = demo.main(["--skip-chamber-deploy", "--dry-run"])
+            self.assertEqual(rc, 0)
+
+        # 4. --cleanup bypasses replay-only sizing flags and always calls mgr.close() in finally.
+        with (
+            mock.patch.object(ChamberManager, "cleanup_chamber") as m_clean,
+            mock.patch.object(ChamberManager, "close") as m_close,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc_clean = demo.main(["--cleanup", "--nodes", "0", "--exec-seconds", "bogus", "--namespace", "clean-ns"])
+        self.assertEqual(rc_clean, 0)
+        m_clean.assert_called_once()
+        m_close.assert_called_once()
+
+        # 5. Watch loop exits on snap.jobsets_failed (returns exit code 1) and honors --kueue-image on --skip-chamber-deploy.
+        @contextlib.contextmanager
+        def _fake_mc(_mgr: object, **_kw: object):
+            yield
+
+        with (
+            mock.patch.object(demo, "managed_chamber", side_effect=_fake_mc),
+            mock.patch.object(ChamberManager, "detect_live_fair_sharing_enabled", return_value=True),
+            mock.patch.object(ChamberManager, "update_kueue_image") as m_upd_img,
+            mock.patch.object(ChamberManager, "ensure_kwok_connection"),
+            mock.patch.object(ChamberManager, "wait_for_crds"),
+            mock.patch.object(ChamberManager, "apply_kwok_stages"),
+            mock.patch.object(ChamberManager, "clear_workload_namespace"),
+            mock.patch.object(ChamberManager, "sync_kwok_nodes"),
+            mock.patch.object(ChamberManager, "apply_and_wait_queues"),
+            mock.patch.object(ChamberManager, "apply_manifests_parallel"),
+            mock.patch.object(demo, "print_cluster_summary"),
+            mock.patch.object(
+                demo,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(jobsets_completed=1, jobsets_failed=1),
+            ),
+            mock.patch.object(ChamberManager, "run_kueue_metrics_report"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc_fail = demo.main(
+                [
+                    "--skip-chamber-deploy",
+                    "--kueue-image",
+                    "example.com/kueue:test",
+                    "--jobsets",
+                    "2",
+                    "--watch",
+                ]
+            )
+        self.assertEqual(rc_fail, 1)
+        m_upd_img.assert_called_once_with("example.com/kueue:test")
+
+    def test_r4_testrunner_upfront_validation_and_interrupted_cleanup(self) -> None:
+        import contextlib
+        from runner import scraper_proc
+
+        demo_dir = str(REPO_ROOT / "testscenarios" / "demo")
+        for argv, env_extra, substr in (
+            ([demo_dir, "--dry-run", "--dry-run-limit", "-1"], {}, "--dry-run-limit must be >= 0"),
+            ([demo_dir, "--dry-run", "--scrape-interval-sec", "0s"], {}, "--scrape-interval-sec"),
+            ([demo_dir, "--dry-run", "--scrape-interval-sec", "bogus"], {}, "Invalid duration"),
+            (
+                [demo_dir, "--dry-run", "--scrape-output-dir", "/tmp/out", "--scrape-hash-names"],
+                {scraper_proc.HASH_SALT_ENV: "short-salt"},
+                "at least 16",
+            ),
+        ):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env_extra, clear=False),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(err),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        testrunner.main(argv)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn(substr, err.getvalue())
+
+        # Interrupted replay passes settle_sec=0.0 to stop_cluster_scrapers and releases leftover t0 holds.
+        interrupted_res = testrunner.ReplayResult(
+            start_epoch=100.0,
+            end_epoch=102.0,
+            submitted_count=0,
+            total_pods=0,
+            stop_reason="interrupted",
+            signal_num=2,
+        )
+        fake_scraper = scraper_proc.ClusterScraper(
+            output_dir=Path("/tmp/fake-scrape"),
+            proc=mock.MagicMock(),
+            log_fh=mock.MagicMock(),
+        )
+        with (
+            mock.patch.object(testrunner, "managed_chamber") as m_mc,
+            mock.patch.object(testrunner, "resolve_scraper_binary", return_value=Path("cluster-scraper")),
+            mock.patch.object(testrunner, "start_cluster_scraper", return_value=fake_scraper),
+            mock.patch.object(testrunner, "_wait_for_scraper_t0_barrier"),
+            mock.patch.object(testrunner, "stop_cluster_scrapers") as m_stop,
+            mock.patch.object(testrunner, "release_t0_completion_hold") as m_release,
+            mock.patch.object(ChamberManager, "ensure_kwok_connection"),
+            mock.patch.object(ChamberManager, "wait_for_crds"),
+            mock.patch.object(ChamberManager, "apply_kwok_stages"),
+            mock.patch.object(ChamberManager, "ensure_kueue_webhook_namespace_exclusions"),
+            mock.patch.object(ChamberManager, "sync_kueue_configuration_to_kwok_apiserver"),
+            mock.patch.object(ChamberManager, "clear_workload_namespace"),
+            mock.patch.object(ChamberManager, "sync_kwok_nodes"),
+            mock.patch.object(testrunner, "apply_scenario_queues_and_wait", side_effect=lambda mgr, *a, **kw: setattr(mgr, "_t0_hold_pod_completion_held", True) or 100.0),
+            mock.patch.object(testrunner, "run_scenario_replay", return_value=interrupted_res),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            m_mc.return_value.__enter__.return_value = None
+            m_mc.return_value.__exit__.return_value = False
+            rc = testrunner.main(
+                [demo_dir, "--scrape-output-dir", "/tmp/fake-scrape", "--namespace", "kueue-optimizer-chamber-r4-int"]
+            )
+        self.assertEqual(rc, 130)
+        m_release.assert_called_once()
+        m_stop.assert_called_once()
+        self.assertEqual(m_stop.call_args.kwargs.get("settle_sec"), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
