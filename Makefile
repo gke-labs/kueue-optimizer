@@ -134,6 +134,16 @@ scraper-build: ## Build the Go Kubernetes & Kueue cluster scraper binary (./scra
 scraper-test: ## Run race-enabled unit tests for the Go Kubernetes & Kueue cluster scraper
 	cd ./scraper && go test -race -count=1 -v ./...
 
+.PHONY: scraper-fmt-check
+scraper-fmt-check: ## Verify all Go source files under ./scraper are formatted with gofmt
+	@unformatted=$$(cd ./scraper && gofmt -l .); \
+	if [ -n "$$unformatted" ]; then \
+		echo "ERROR: Unformatted Go file(s) in ./scraper:" >&2; \
+		echo "$$unformatted" >&2; \
+		echo "Run: cd ./scraper && gofmt -w ." >&2; \
+		exit 1; \
+	fi
+
 .PHONY: self-tests
 self-tests: ## Deterministically generate all 98 self-test scenario directories (st01-st98 JSONs, READMEs, and AGENTS.md)
 	python3 ./testscenarios/self-tests/generate_self_test_suite.py
@@ -178,6 +188,26 @@ drift-check: ## Verify generated self-test, MultiKueue, and sample-scrape suites
 	KUBECONFIG=/dev/null python3 ./testscenarios/sample-scrape/generate_scenario.py --check
 	KUBECONFIG=/dev/null python3 ./deploy/scripts/generate_scenario_readme.py --all --check
 
+define _KUSTOMIZE_CHECK_PY
+import os, subprocess, yaml
+make_bin = os.environ.get("MAKE", "make")
+for tgt in ("build", "build-base"):
+    raw = subprocess.check_output([make_bin, "-s", tgt, "ADHOC_ONLY=1"], text=True)
+    assert "Note:" not in raw, f"Unexpected non-YAML Note: line on stdout of make {tgt}"
+    docs = [d for d in yaml.safe_load_all(raw) if d is not None]
+    assert len(docs) >= 20, f"Expected >=20 rendered YAML docs from make {tgt}, got {len(docs)}"
+    for doc in docs:
+        assert isinstance(doc, dict) and doc.get("apiVersion") and doc.get("kind"), (
+            f"Malformed manifest document in make {tgt}: {doc!r}"
+        )
+    print(f"OK: make {tgt} ADHOC_ONLY=1 rendered {len(docs)} valid YAML documents.")
+endef
+export _KUSTOMIZE_CHECK_PY
+
+.PHONY: kustomize-check
+kustomize-check: ## Verify offline Kustomize renders pure valid YAML for build and build-base
+	@KUBECONFIG=/dev/null MAKE="$(MAKE)" python3 -c "$$_KUSTOMIZE_CHECK_PY"
+
 .PHONY: check
-check: test lint drift-check ## Run all unit tests, Ruff lint, Go vet, and single-pass suite/README drift checks
+check: test lint scraper-fmt-check drift-check kustomize-check ## Run all unit tests, Ruff lint, Go format/vet, single-pass drift checks, and offline Kustomize render validation
 	cd ./scraper && go vet ./...

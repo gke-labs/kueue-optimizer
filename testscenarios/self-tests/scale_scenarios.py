@@ -110,13 +110,22 @@ def _build_tas_podset_assignment(
 ) -> dict[str, Any]:
     count = len(node_indices)
     lbls_per_node = [_scale_node_labels(idx, with_topology=True, accel_label=accel_label) for idx in node_indices]
+    domain_counts: dict[tuple[str, ...], int] = {}
+    for nl in lbls_per_node:
+        dom = tuple(nl[lk] for lk in TOPOLOGY_LEVELS)
+        domain_counts[dom] = domain_counts.get(dom, 0) + 1
+    domains = list(domain_counts.keys())
+    counts = [domain_counts[d] for d in domains]
     values_per_level: list[dict[str, Any]] = []
-    for lk in TOPOLOGY_LEVELS:
-        vals = [nl[lk] for nl in lbls_per_node]
+    for li in range(len(TOPOLOGY_LEVELS)):
+        vals = [d[li] for d in domains]
         if len(set(vals)) == 1:
             values_per_level.append({"universal": vals[0]})
         else:
             values_per_level.append({"individual": {"roots": vals}})
+    pod_counts: dict[str, Any] = (
+        {"universal": counts[0]} if len(set(counts)) == 1 else {"individual": counts}
+    )
     return {
         "name": ps_name,
         "count": count,
@@ -134,8 +143,9 @@ def _build_tas_podset_assignment(
             "levels": list(TOPOLOGY_LEVELS),
             "slices": [
                 {
-                    "podCount": count,
+                    "domainCount": len(domains),
                     "valuesPerLevel": values_per_level,
+                    "podCounts": pod_counts,
                 }
             ],
         },

@@ -115,7 +115,9 @@ jobs:
           assert "finished=8" in log_text, "Expected finished=8 workloads in st02"
           assert "succeeded=8, failed=0" in log_text, "Expected succeeded=8, failed=0 pods in st02"
           assert "Control Plane Health" not in log_text, "Unexpected control plane health issue in st02"
-          assert "5.4" in log_text, "Expected Section 5.4 metrics report in st02"
+          assert "=== 5.4 Effective Uninterrupted Cluster Saturation ===" in log_text, (
+              "Expected Section 5.4 metrics report heading in st02"
+          )
           m_ev = re.search(r"Total Evictions\s*\|\s*kueue_evicted_workloads_total\s*\|\s*(\d+)", log_text)
           assert m_ev and int(m_ev.group(1)) == 0, f"Expected 0 evictions in st02, match={m_ev}"
 
@@ -159,6 +161,9 @@ jobs:
             --scraper-bin ./scraper/cluster-scraper \
             2>&1 | tee "${DIAG_DIR}/st96.log"
 
+          python3 deploy/scripts/generate_scenario_readme.py /tmp/e2e-st96-scrape
+          python3 deploy/scripts/testrunner.py /tmp/e2e-st96-scrape --dry-run > "${DIAG_DIR}/st96-anon-dryrun.log"
+
           python3 - <<'PY'
           import json
           import os
@@ -191,6 +196,17 @@ jobs:
               "ads-eval",
               "rj-pretrain-worker",
               "rj-ads-eval",
+              "kwok-node-",
+              "alice",
+              "bob",
+              "llm-pretrain-secret",
+              "ctr-ranker-secret",
+              "cc-4201",
+              "cc-7100",
+              "research",
+              "ads-ranking",
+              "ai-research",
+              "monetization",
           )
           for fname in ("infra.json", "workflows.json", "execution-time.json"):
               raw = (scrape_dir / fname).read_text(encoding="utf-8")
@@ -201,12 +217,21 @@ jobs:
               for tok in forbidden_tokens:
                   assert tok not in raw, f"Plaintext token {tok!r} leaked into anonymized {fname}"
 
+          readme = scrape_dir / "README.md"
+          assert readme.is_file() and "## 1. Scenario Overview" in readme.read_text(encoding="utf-8")
+
           dict_path = Path("/tmp/e2e-st96-dict.txt")
           assert dict_path.is_file(), "Expected dictionary file to be created"
           mode = stat.S_IMODE(dict_path.stat().st_mode)
           assert mode == 0o600, f"Expected dictionary mode 0600, got {oct(mode)}"
           dict_text = dict_path.read_text(encoding="utf-8")
-          for expected_orig in ("cohort-enterprise-ai", "cq-research-gpu", "cq-ads-serving", "org-ml-research"):
+          for expected_orig in (
+              "cohort-enterprise-ai",
+              "cq-research-gpu",
+              "cq-ads-serving",
+              "org-ml-research",
+              "kwok-node-0",
+          ):
               assert expected_orig in dict_text, f"Expected {expected_orig!r} mapping in dictionary"
 
           ns_check = subprocess.run(

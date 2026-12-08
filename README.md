@@ -39,7 +39,7 @@ Instead of experimenting on a live GPU/TPU cluster or waiting hours for real job
 Two top-level directories are ignored by Git (via [`.gitignore`](.gitignore)) so captured production data, private metrics, dictionaries, and experiment outputs do not leak accidentally. Note that `.gitignore` only prevents accidental Git commits: in the prompt-driven flow, the AI coding agent reads the trace files, so plaintext workload, queue, namespace, node, and topology names and labels are sent to the configured model provider. Scrape with `--full-anonymization` (keeping the local dictionary file outside `--output-dir`) whenever you do not want those identifiers sent to the model provider.
 
 - **[`my-scrapes/`](my-scrapes/README.md) — Captured cluster traces:** A trace is a portable directory of three JSON Lines files captured by the read-only Go `cluster-scraper` (or generated synthetically):
-  - **`infra.json`** — Nodes, namespaces, topologies, resource flavors, cohorts, queues, optional Kueue `Configuration`, node failures, and initial `t0` running pods.
+  - **`infra.json`** — Nodes, namespaces, topologies, resource flavors, cohorts, queues, optional Kueue `Configuration` (including `managedJobsNamespaceSelector`), node failures, and initial `t0` running pods (with out-of-scope namespaces' pods summed into per-node `unmanaged-pods-<node>` aggregates in `infra-pods` carrying `aggregatedPodCount`).
   - **`workflows.json`** — Workload arrivals and lifecycle updates (`JobSet`, `Job`, `Deployment`, `PodGroup`, `RayJob`, `RayCluster`, `LeaderWorkerSet`, `Pod`).
   - **`execution-time.json`** — Observed admission and full or interrupted execution durations so simulated pods run for realistic lengths.
 - **[`my-experiments/`](my-experiments/README.md) — Structured, reproducible experiments:** By default, agents stage every investigation in `my-experiments/<YYYYMMDD>-<short-kebab-slug>/` following [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md) and [`my-experiments/_template/`](my-experiments/_template/README.md). Each experiment folder contains:
@@ -86,7 +86,7 @@ nohup ./scraper/cluster-scraper \
   > /tmp/cluster-scraper.log 2>&1 < /dev/null &
 echo $! > /tmp/cluster-scraper.pid
 
-# Optional: anonymize workloads, queues, cohorts, flavors, and tenant namespaces for external sharing
+# Optional: anonymize workloads, queues, cohorts, flavors, nodes, topologies, nodepool/reservation labels, and tenant namespaces for external sharing
 # (keep the local dictionary file outside --output-dir, e.g. in gitignored my-experiments/):
 # nohup ./scraper/cluster-scraper \
 #   --duration 1h \

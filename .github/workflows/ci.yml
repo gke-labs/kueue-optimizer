@@ -99,6 +99,9 @@ jobs:
           go-version-file: scraper/go.mod
           cache-dependency-path: scraper/go.sum
 
+      - name: Check Go formatting (gofmt)
+        run: make scraper-fmt-check
+
       - name: Vet and run race-enabled unit tests
         working-directory: scraper
         run: |
@@ -136,24 +139,4 @@ jobs:
       - name: Verify offline Kustomize renders pure valid YAML
         env:
           KUBECONFIG: /dev/null
-        run: |
-          make build ADHOC_ONLY=1 > /tmp/kueue-optimizer-full.yaml
-          make build-base ADHOC_ONLY=1 > /tmp/kueue-optimizer-base.yaml
-          python3 - <<'PY'
-          from pathlib import Path
-          import yaml
-
-          for label, path in (
-              ("build", Path("/tmp/kueue-optimizer-full.yaml")),
-              ("build-base", Path("/tmp/kueue-optimizer-base.yaml")),
-          ):
-              raw = path.read_text(encoding="utf-8")
-              assert "Note:" not in raw, f"Unexpected non-YAML Note: line on stdout of make {label}"
-              docs = [d for d in yaml.safe_load_all(raw) if d is not None]
-              assert len(docs) >= 20, f"Expected >=20 rendered YAML docs from make {label}, got {len(docs)}"
-              for doc in docs:
-                  assert isinstance(doc, dict) and doc.get("apiVersion") and doc.get("kind"), (
-                      f"Malformed manifest document in make {label}: {doc!r}"
-                  )
-              print(f"OK: make {label} ADHOC_ONLY=1 rendered {len(docs)} valid YAML documents.")
-          PY
+        run: make kustomize-check

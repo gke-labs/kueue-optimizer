@@ -83,7 +83,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ### Pair: `st97-full-anonymization-dual-flavor-tas-t0` (`kueue-optimizer-chamber-st97`) ↔ [`st93-hash-names-t0-mixed-workloads-and-infra-pods`](../st93-hash-names-t0-mixed-workloads-and-infra-pods/AGENTS.md) (`kueue-optimizer-chamber-st93`) — Preserved `infra-pods` Under `--full-anonymization` (`st97`) vs. Hashed `t0` Hybrid `infra-pods` (`st93`)
 
-- **Controlled Variable Changed**: Verifies `infra-pods` stays plaintext while tenant namespaces (`tenant-vision-tas`, `tenant-cpu-batch`) and `bg-monitor-agent-0` are anonymized under `--scrape-full-anonymization` (`st97`) vs. single-namespace `--hash-names` hybrid separation (`st93`).
+- **Controlled Variable Changed**: Verifies `infra-pods` stays plaintext with out-of-scope pod `bg-monitor-agent-0` aggregated into `unmanaged-pods-<hashed-node>` while tenant namespaces (`tenant-vision-tas`, `tenant-cpu-batch`), `Node`s, and `Topology` (`tas-7level-tree`) are anonymized under `--scrape-full-anonymization` (`st97`) vs. single-namespace `--hash-names` hybrid separation (`st93`).
 - **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st93-hash-names-t0-mixed-workloads-and-infra-pods --no-skip-initial-offset --namespace kueue-optimizer-chamber-st93 --port 16493`
 - **Cross-Examination Assertion**: `Initial Infra Pods` stays exact `1` in both `st97` Chamber A and anonymized Chamber B (never leaked into Kueue `PodGroup`s and never re-namespaced away from `infra-pods`).
 - **Expected Target Shift**:
@@ -97,7 +97,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ## 4. Scenario Mechanics & Expected Live Metrics
 
 - **Setup**: `8` KWOK nodes split into `2` pools: `kwok-node-0..3` (`pool-hw=tpu-v7x`, `4` TPU / `16` CPU / `64Gi`, 7-level `tas-7level-tree`: `b00-c00-p222-0` on `0..1`, `b00-c00-p222-1` on `2..3`) and `kwok-node-4..7` (`pool-hw=cpu-gen4`, `32` CPU / `128Gi`, `0` TPU). `rf-tpu-tas` -> `cq-vision-tas` (`16` TPU / `64` CPU / `256Gi`, `StrictFIFO`) <- `tenant-vision-tas/lq-vision-jobs`; `rf-cpu-gen4` -> `cq-cpu-etl` (`96` CPU / `384Gi`, `BestEffortFIFO`) <- `tenant-cpu-batch/lq-etl-jobs`. At `t0`: pre-admitted TAS `PodGroup` `pg-t0-vision-0` (`2` pods on `kwok-node-0..1`, `14s`, `podSetAssignments[].flavors` referencing `rf-tpu-tas`) and non-Kueue pod `bg-monitor-agent-0` in `infra-pods` on `kwok-node-7` (`32` CPU / `64Gi`, `20s`). Arrivals: `2` TAS `JobSet`s (`vis-train-0..1`, `t=1.0s, 1.2s`, `2×4` TPU, `12s`, `2x2x2-id`) and `4` CPU `Job`s (`etl-batch-0..3`, `t=2.0s, 2.2s, 2.4s, 4.0s`, `2×16` CPU, `12s`).
-- **Expected Runtime Behavior**: `pg-t0-vision-0` holds `b00-c00-p222-0` until `t=14s`, so `vis-train-0` admits immediately onto `b00-c00-p222-1` while `vis-train-1` waits `~12s–13s`. `etl-batch-0..2` saturate `cq-cpu-etl` (`96/96` CPU) while `etl-batch-3` waits `~10s–11s`. `bg-monitor-agent-0` occupies `kwok-node-7` as an unmanaged `infra-pods` pod (`20s`). Under `--scrape-full-anonymization`, tenant namespaces, flavors, queues, workloads, and `bg-monitor-agent-0`'s pod name are anonymized to `h-<32hex>`, while `infra-pods`, `tas-7level-tree`, priority class `prio-std`, and hardware node labels stay plaintext.
+- **Expected Runtime Behavior**: `pg-t0-vision-0` holds `b00-c00-p222-0` until `t=14s`, so `vis-train-0` admits immediately onto `b00-c00-p222-1` while `vis-train-1` waits `~12s–13s`. `etl-batch-0..2` saturate `cq-cpu-etl` (`96/96` CPU) while `etl-batch-3` waits `~10s–11s`. `bg-monitor-agent-0` occupies `kwok-node-7` as an unmanaged `infra-pods` pod (`20s`). Under `--scrape-full-anonymization`, tenant namespaces, flavors, queues, workloads, `Node` names (`kwok-node-*`), and `Topology` (`tas-7level-tree`) are anonymized to `h-<32hex>`, while out-of-scope `infra-pods` pod `bg-monitor-agent-0` is aggregated per node into `unmanaged-pods-<hashed-node>` (`aggregatedPodCount: 1`) in plaintext `infra-pods`, and priority class `prio-std` plus hardware node labels stay plaintext.
 
 ### Target Metric Scorecard
 
@@ -120,7 +120,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 
 - ❌ `infra-pods` namespace anonymized (or listed in the dictionary), or `Initial Non-Kueue Running Pods: 0` in Chamber B.
-- ❌ Plaintext leakage of `rf-tpu-tas`, `rf-cpu-gen4`, `cq-vision-tas`, `cq-cpu-etl`, `lq-vision-jobs`, `lq-etl-jobs`, `tenant-vision-tas`, `tenant-cpu-batch`, `pg-t0-vision-0`, `bg-monitor-agent-0`, `vis-train-0`, `vis-train-1`, `etl-batch-0`, `rj-vit-trainer`, `maya-vision`, `vision-lab`, `foundation-vit-v3`, `liam-data`, `data-platform`, or `clickstream-etl`.
+- ❌ Plaintext leakage of `rf-tpu-tas`, `rf-cpu-gen4`, `cq-vision-tas`, `cq-cpu-etl`, `lq-vision-jobs`, `lq-etl-jobs`, `tenant-vision-tas`, `tenant-cpu-batch`, `tas-7level-tree`, `kwok-node-`, `pg-t0-vision-0`, `bg-monitor-agent-0`, `vis-train-0`, `vis-train-1`, `etl-batch-0`, `rj-vit-trainer`, `maya-vision`, `vision-lab`, `foundation-vit-v3`, `liam-data`, `data-platform`, or `clickstream-etl`.
 - ❌ Chamber B `cq-cpu-etl` or `cq-vision-tas` failing admission due to `ResourceFlavor` mismatch or stripped `pool-hw` node label.
 - ❌ `vis-train-1` admitting concurrently with `pg-t0-vision-0` (`wait < 3s`) due to `t0` `PodGroup` `topologyAssignment` / `podSetAssignments[].flavors` mismatch.
 
@@ -139,12 +139,14 @@ python3 deploy/scripts/testrunner.py testscenarios/self-tests/st97-full-anonymiz
   --scrape-full-anonymization \
   --scrape-dictionary-file /tmp/st97-dict.txt | tee /tmp/st97-orig.log
 
-# 2. Verify zero plaintext leaks, preserved 'infra-pods', anonymized flavors, and dictionary:
+# 2. Verify zero plaintext leaks, per-node unmanaged aggregate in 'infra-pods', anonymized flavors/nodes/topology, and dictionary:
 python3 - <<'PY'
+import json
 from pathlib import Path
 leaked_tokens = [
     "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
     "lq-vision-jobs", "lq-etl-jobs", "tenant-vision-tas", "tenant-cpu-batch",
+    "tas-7level-tree", "kwok-node-",
     "pg-t0-vision-0", "bg-monitor-agent-0", "vis-train-0", "vis-train-1",
     "etl-batch-0", "rj-vit-trainer", "maya-vision", "vision-lab",
     "foundation-vit-v3", "liam-data", "data-platform", "clickstream-etl",
@@ -155,12 +157,36 @@ exec_txt = Path("/tmp/st97-anon/execution-time.json").read_text(encoding="utf-8"
 all_txt = "\n".join((infra_txt, wf_txt, exec_txt))
 leaks = [t for t in leaked_tokens if t in all_txt]
 assert not leaks, f"Plaintext leak(s) found: {leaks}"
-assert '"namespace":"infra-pods"' in infra_txt, "System namespace infra-pods must stay plaintext!"
+infra_recs = [json.loads(line) for line in infra_txt.splitlines() if line.strip()]
+node_names = {
+    rec["payload"]["metadata"]["name"]
+    for rec in infra_recs
+    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "Node"
+}
+agg_pods = [
+    rec["payload"]
+    for rec in infra_recs
+    if rec.get("eventType") == "New"
+    and rec.get("payload", {}).get("kind") == "Pod"
+    and rec.get("payload", {}).get("namespace") == "infra-pods"
+    and str(rec.get("payload", {}).get("name", "")).startswith("unmanaged-pods-")
+]
+assert agg_pods, "Expected per-node unmanaged-pods-<hashed-node> aggregate in plaintext infra-pods!"
+assert any(
+    p.get("aggregatedPodCount") == 1
+    and p.get("placement") in node_names
+    and p.get("name") == f"unmanaged-pods-{p.get('placement')}"
+    for p in agg_pods
+), f"Unexpected unmanaged-pods aggregate payload(s): {agg_pods}"
 dict_lines = Path("/tmp/st97-dict.txt").read_text(encoding="utf-8").splitlines()
 mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {"rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl", "tenant-vision-tas", "bg-monitor-agent-0"} <= mapped
+assert {
+    "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
+    "tenant-vision-tas", "tas-7level-tree", "kwok-node-0", "kwok-node-7",
+} <= mapped
 assert "infra-pods" not in mapped, "Preserved system namespace infra-pods should not be anonymized"
-print(f"OK: 0 leaks; infra-pods preserved; dictionary has {len(dict_lines)} mappings.")
+assert "bg-monitor-agent-0" not in mapped, "Out-of-scope infra-pods pod is aggregated per node, not hashed into dictionary"
+print(f"OK: 0 leaks; infra-pods unmanaged-pods-* aggregate verified; dictionary has {len(dict_lines)} mappings.")
 PY
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:

@@ -4642,7 +4642,7 @@ def generate_suite_agents_md(scenarios: list[ScenarioSpec], by_id: dict[str, Sce
         "   - Inside a live `kueue-optimizer` chamber, `kueue-controller-manager` accumulates monotonic counters (`kueue_admitted_workloads_total`, `kueue_evicted_workloads_total`) and cumulative histogram buckets (`kueue_admission_wait_time_seconds_bucket`, `kueue_pods_ready_to_evicted_time_seconds_bucket`), while the chamber's `prometheus` instance retains historical TSDB series and stale queue/cohort labels.",
         "   - Reusing the same chamber across two runs contaminates Run B's Sections `1–4` and `5.1–5.3` with Run A's metric state.",
         "   - **Every scenario `stXX` MUST run in its own dedicated `kueue-optimizer` chamber namespace (`--namespace kueue-optimizer-chamber-stXX`) with its own non-overlapping local port (`--port 164XX`, which automatically binds Prometheus to `19047 + XX` and `kwok-registry` NodePort to `30457 + XX`)** so every run starts from a completely clean `etcd`, `kwok-kube-apiserver`, `kueue-controller-manager`, and `prometheus` at exact zero baseline.",
-        "2. **Read the Scenario's Local `AGENTS.md` & Launch Up to 7 Isolated Chambers in Parallel**:",
+        "2. **Read the Scenario's Local `AGENTS.md` & Launch Up to 8 Isolated Chambers in Parallel**:",
         "   - Open `testscenarios/self-tests/<scenario>/AGENTS.md` for copy-paste parallel launch commands (`--namespace kueue-optimizer-chamber-stXX --port 164XX > /tmp/stXX.log 2>&1 &`) and exact CLI flags (`--duration`, `--no-skip-initial-offset`, `--no-fair-sharing`, `--wait-for-pods-ready-*`, `--interrupted-duration-*`, `--scrape-output-dir`).",
         "3. **Cross-Examine the Paired Outputs Explicitly**:",
         "   - Never declare a scenario healthy from a single metric in isolation. Compare `Execution Summary` (including `Initial Kueue Workloads` and `Initial Infra Pods`), `Section 5.1` (Quota Utilization), `Section 5.2` (Wait Time by Priority), `Section 5.3` (Total Evictions & Unique Evicted), and `Section 5.4` (Effective Uninterrupted Cluster Saturation) side-by-side across the isolated `kueue-optimizer` chambers.",
@@ -4698,8 +4698,7 @@ def generate_suite_agents_md(scenarios: list[ScenarioSpec], by_id: dict[str, Sce
             "python3 testscenarios/self-tests/generate_self_test_suite.py --check",
             "",
             "# Step 4: Run the unit test suites:",
-            "python3 deploy/scripts/test_testrunner_and_readme.py",
-            "python3 deploy/scripts/test_kueue_metrics_report.py",
+            "make python-test",
             "```",
             "",
             "**Never** hand-edit an individual `stXX-.../infra.json`, `stXX-.../workflows.json`, `stXX-.../execution-time.json`, `stXX-.../AGENTS.md`, `stXX-.../README.md`, `testscenarios/self-tests/README.md`, or `testscenarios/self-tests/AGENTS.md` without updating the generator and re-running the commands above.",
@@ -4793,7 +4792,6 @@ def generate_master_readme(scenarios: list[ScenarioSpec]) -> str:
         peer_links = ", ".join(
             f"[`{by_id[p['peer_id']].dir_name}`]({by_id[p['peer_id']].dir_name}/AGENTS.md)"
             for p in pairs
-            for _ in [0]
             if p["peer_id"] in by_id
         )
         lines.append(f"#### `{sc.dir_name}` — {sc.title}")
@@ -4835,7 +4833,7 @@ def generate_master_readme(scenarios: list[ScenarioSpec]) -> str:
             'echo "All 98 scenarios passed dry-run validation."',
             "```",
             "",
-            "### Live Parallel Execution Across Separate `kueue-optimizer` Chambers (Up to 7 Concurrent Chambers)",
+            "### Live Parallel Execution Across Separate `kueue-optimizer` Chambers (Up to 8 Concurrent Chambers)",
             "",
             "Always fire scenarios in **separate `kueue-optimizer` chambers** (`--namespace kueue-optimizer-chamber-stXX --port 164XX`):",
             "",
@@ -4899,7 +4897,12 @@ def build_expected_suite_files() -> dict[Path, str]:
     return expected
 
 
-def check_suite_sync(suite_dir: Path | None = None, *, skip_readmes: bool = False) -> list[str]:
+def check_suite_sync(
+    suite_dir: Path | None = None,
+    *,
+    skip_readmes: bool = False,
+    expected: dict[Path, str] | None = None,
+) -> list[str]:
     """Return list of missing/drifted/extra suite files, including exact per-scenario README.md content and warning-parity checks."""
     target_suite_dir = suite_dir.resolve() if suite_dir is not None else SUITE_DIR
 
@@ -4909,7 +4912,8 @@ def check_suite_sync(suite_dir: Path | None = None, *, skip_readmes: bool = Fals
         except ValueError:
             return str(p)
 
-    expected = build_expected_suite_files()
+    if expected is None:
+        expected = build_expected_suite_files()
     drifted: list[str] = []
     expected_sc_dirs: set[Path] = set()
     for orig_path, exp_text in sorted(expected.items()):
@@ -4979,7 +4983,7 @@ def main() -> None:
     rel_suite = SUITE_DIR.relative_to(REPO_ROOT)
 
     if args.check:
-        drifted = check_suite_sync(SUITE_DIR, skip_readmes=args.skip_readmes)
+        drifted = check_suite_sync(SUITE_DIR, skip_readmes=args.skip_readmes, expected=expected)
         if drifted:
             print("Self-test suite synchronization check FAILED:", file=sys.stderr)
             for item in drifted:

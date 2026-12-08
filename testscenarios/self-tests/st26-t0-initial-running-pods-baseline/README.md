@@ -112,6 +112,7 @@ At scenario start ($t_0 = 2026-06-01T00:00:00Z$), **`4`** running `Pod` objects 
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **4** pods — `min=28s`, `P50=28s`, `AVG=28s`, `P90=28s`, `P99=28s`, `max=28s`
 - **Pods per Occupied Node (`4` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `legacy-preexisting`: **4**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -125,7 +126,7 @@ At scenario start ($t_0 = 2026-06-01T00:00:00Z$), **`4`** running `Pod` objects 
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `st-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
+| `st-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -137,7 +138,7 @@ At scenario start ($t_0 = 2026-06-01T00:00:00Z$), **`4`** running `Pod` objects 
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-coexist` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-coexist` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **64 cores** (50.0% of cluster) | **256 GiB** (50.0% of cluster) | **16** (50.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -146,7 +147,7 @@ At scenario start ($t_0 = 2026-06-01T00:00:00Z$), **`4`** running `Pod` objects 
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-coexist` | `cq-coexist` | Yes | `*(standalone)*` | **4** |
+| `st-workloads` | `lq-coexist` | `cq-coexist` | Yes | *(standalone)* | **4** |
 
 ---
 

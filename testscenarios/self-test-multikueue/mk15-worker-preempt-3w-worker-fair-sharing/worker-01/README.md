@@ -1,4 +1,4 @@
-# Test Scenario Summary: `worker-01`
+# Test Scenario Summary: `mk15-worker-preempt-3w-worker-fair-sharing — worker-01`
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk15-worker-preempt-3w-worker-fair-sharing/worker-01/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk15-worker-preempt-3w-worker-fair-sharing/worker-01/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk15-worker-preempt-3w-worker-fair-sharing/worker-01/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
 
@@ -114,6 +114,7 @@ Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` 
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **4** pods — `min=18s`, `P50=18s`, `AVG=18s`, `P90=18s`, `P99=18s`, `max=18s`
 - **Pods per Occupied Node (`4` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `mk-workloads`: **4**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -140,7 +141,7 @@ fairSharing:
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `mk-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-mk`, `type=kwok` | none |
+| `mk-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-mk`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -155,7 +156,7 @@ fairSharing:
 
 | Cohort Name | Explicit CRD in `infra.json` | Parent Cohort | Fair-Sharing Weight | Member ClusterQueues | Direct Cohort Remainder Quota |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| `w1-fs-cohort` | Yes | `*(root)*` | `1 (default)` | **2** (`cq-local`, `cq-mk`) | `cpu`: 64 cores, `memory`: 256 GiB, `google.com/tpu`: 16 |
+| `w1-fs-cohort` | Yes | *(root)* | `1 (default)` | **2** (`cq-local`, `cq-mk`) | `cpu`: 64 cores, `memory`: 256 GiB, `google.com/tpu`: 16 |
 
 #### ClusterQueue Quotas, Preemption & Fair-Sharing Configuration
 

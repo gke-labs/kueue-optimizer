@@ -179,6 +179,7 @@ Additionally, `workflows.json` records **`32`** pre-existing `Admitted` `Job` wa
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **32** pods — `min=16s`, `P50=16s`, `AVG=16s`, `P90=16s`, `P99=16s`, `max=16s`
 - **Pods per Occupied Node (`32` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `st-workloads`: **32**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -204,7 +205,7 @@ Additionally, `workflows.json` records **`32`** pre-existing `Admitted` `Job` wa
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-tas-backfill` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **4,096 cores** | **16,384 GiB (16.0 TiB)** | **1,024** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-tas-backfill` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **4,096 cores** | **16,384 GiB (16.0 TiB)** | **1,024** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **4,096 cores** (100.0% of cluster) | **16,384 GiB (16.0 TiB)** (100.0% of cluster) | **1,024** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -213,7 +214,7 @@ Additionally, `workflows.json` records **`32`** pre-existing `Admitted` `Job` wa
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-tas-backfill` | `cq-tas-backfill` | Yes | `*(standalone)*` | **1,024** |
+| `st-workloads` | `lq-tas-backfill` | `cq-tas-backfill` | Yes | *(standalone)* | **1,024** |
 
 ---
 

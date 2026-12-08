@@ -15,7 +15,7 @@ Whenever an agent runs, debugs, or evaluates ANY test scenario in this directory
    - Inside a live `kueue-optimizer` chamber, `kueue-controller-manager` accumulates monotonic counters (`kueue_admitted_workloads_total`, `kueue_evicted_workloads_total`) and cumulative histogram buckets (`kueue_admission_wait_time_seconds_bucket`, `kueue_pods_ready_to_evicted_time_seconds_bucket`), while the chamber's `prometheus` instance retains historical TSDB series and stale queue/cohort labels.
    - Reusing the same chamber across two runs contaminates Run B's Sections `1–4` and `5.1–5.3` with Run A's metric state.
    - **Every scenario `stXX` MUST run in its own dedicated `kueue-optimizer` chamber namespace (`--namespace kueue-optimizer-chamber-stXX`) with its own non-overlapping local port (`--port 164XX`, which automatically binds Prometheus to `19047 + XX` and `kwok-registry` NodePort to `30457 + XX`)** so every run starts from a completely clean `etcd`, `kwok-kube-apiserver`, `kueue-controller-manager`, and `prometheus` at exact zero baseline.
-2. **Read the Scenario's Local `AGENTS.md` & Launch Up to 7 Isolated Chambers in Parallel**:
+2. **Read the Scenario's Local `AGENTS.md` & Launch Up to 8 Isolated Chambers in Parallel**:
    - Open `testscenarios/self-tests/<scenario>/AGENTS.md` for copy-paste parallel launch commands (`--namespace kueue-optimizer-chamber-stXX --port 164XX > /tmp/stXX.log 2>&1 &`) and exact CLI flags (`--duration`, `--no-skip-initial-offset`, `--no-fair-sharing`, `--wait-for-pods-ready-*`, `--interrupted-duration-*`, `--scrape-output-dir`).
 3. **Cross-Examine the Paired Outputs Explicitly**:
    - Never declare a scenario healthy from a single metric in isolation. Compare `Execution Summary` (including `Initial Kueue Workloads` and `Initial Infra Pods`), `Section 5.1` (Quota Utilization), `Section 5.2` (Wait Time by Priority), `Section 5.3` (Total Evictions & Unique Evicted), and `Section 5.4` (Effective Uninterrupted Cluster Saturation) side-by-side across the isolated `kueue-optimizer` chambers.
@@ -202,8 +202,7 @@ python3 deploy/scripts/generate_scenario_readme.py --all
 python3 testscenarios/self-tests/generate_self_test_suite.py --check
 
 # Step 4: Run the unit test suites:
-python3 deploy/scripts/test_testrunner_and_readme.py
-python3 deploy/scripts/test_kueue_metrics_report.py
+make python-test
 ```
 
 **Never** hand-edit an individual `stXX-.../infra.json`, `stXX-.../workflows.json`, `stXX-.../execution-time.json`, `stXX-.../AGENTS.md`, `stXX-.../README.md`, `testscenarios/self-tests/README.md`, or `testscenarios/self-tests/AGENTS.md` without updating the generator and re-running the commands above.

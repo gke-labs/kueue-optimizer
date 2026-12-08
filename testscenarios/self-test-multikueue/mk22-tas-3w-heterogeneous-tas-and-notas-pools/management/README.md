@@ -1,4 +1,4 @@
-# Test Scenario Summary: `management`
+# Test Scenario Summary: `mk22-tas-3w-heterogeneous-tas-and-notas-pools — management`
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk22-tas-3w-heterogeneous-tas-and-notas-pools/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk22-tas-3w-heterogeneous-tas-and-notas-pools/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk22-tas-3w-heterogeneous-tas-and-notas-pools/management/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
 
@@ -29,7 +29,7 @@ The cluster contains **0** `v1/Node` objects partitioned into **0** distinct har
 
 | Resource | Total Capacity | Total Allocatable | Per-Node Average (Capacity) |
 | :--- | ---: | ---: | ---: |
-| `nodes` | **0** | **0** | `1` |
+| `nodes` | **0** | **0** | `0` |
 
 ### 2.2 Summary of Distinct Node Groups
 
@@ -103,7 +103,7 @@ Cluster Total: 0 nodes
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `rf-notas` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-notas`, `type=kwok` | none |
+| `rf-notas` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-notas`, `type=kwok` | none |
 | `rf-tas` | `mk-slice-topology` | `cloud.google.com/gke-tpu-accelerator=tpu-tas`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
@@ -118,8 +118,8 @@ Cluster Total: 0 nodes
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-notas` | `*(standalone)*` | `BestEffortFIFO` | `1` | `rf-notas` | **256 cores** | **1,024 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
-| `cq-tas` | `*(standalone)*` | `BestEffortFIFO` | `1` | `rf-tas` | **256 cores** | **1,024 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-notas` | *(standalone)* | `BestEffortFIFO` | `1` | `rf-notas` | **256 cores** | **1,024 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-tas` | *(standalone)* | `BestEffortFIFO` | `1` | `rf-tas` | **256 cores** | **1,024 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **512 cores** | **2,048 GiB** | **48** | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -128,8 +128,8 @@ Cluster Total: 0 nodes
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `mk-workloads` | `lq-notas` | `cq-notas` | Yes | `*(standalone)*` | **4** |
-| `mk-workloads` | `lq-tas` | `cq-tas` | Yes | `*(standalone)*` | **4** |
+| `mk-workloads` | `lq-notas` | `cq-notas` | Yes | *(standalone)* | **4** |
+| `mk-workloads` | `lq-tas` | `cq-tas` | Yes | *(standalone)* | **4** |
 
 ---
 
