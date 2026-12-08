@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 
 from chamber.constants import DEFAULT_MULTIKUEUE_NAMESPACE_PREFIX, validate_dns_label
-from chamber.multikueue import build_multikueue_topology
+from chamber.multikueue import _manager_chamber_namespace, build_multikueue_topology
 from metrics.multikueue import (
     WorkerTarget,
     build_worker_targets_from_args,
@@ -195,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
             mgr_ns = validate_dns_label(args.manager_namespace, "manager namespace")
         else:
             clean_prefix = validate_dns_label(args.namespace_prefix, "namespace prefix")
-            mgr_ns = validate_dns_label(f"{clean_prefix}-mgr", "manager namespace")
+            mgr_ns = _manager_chamber_namespace(clean_prefix)
         if mgr_ns and mgr_ns in {wt.chamber_namespace for wt in worker_targets}:
             raise ValueError(
                 f"Manager namespace '{mgr_ns}' collides with one of --worker-namespaces."
@@ -229,7 +230,21 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
 
-    q_end = float(args.query_end_epoch) if args.query_end_epoch is not None else float(args.end_epoch)
+    if not math.isfinite(args.start_epoch) or not math.isfinite(args.end_epoch):
+        raise ValueError(
+            f"start_epoch ({args.start_epoch}) and end_epoch ({args.end_epoch}) must be finite."
+        )
+    if not math.isfinite(args.step) or args.step <= 0.0:
+        raise ValueError(f"step ({args.step}) must be > 0.")
+    if args.query_end_epoch is not None:
+        q_end = float(args.query_end_epoch)
+        if not math.isfinite(q_end):
+            raise ValueError(f"query_end_epoch ({args.query_end_epoch}) must be finite.")
+        if q_end >= float(args.end_epoch) and q_end.is_integer():
+            # Pad integer-truncated scrape epochs by +1s so fractional scrapes in [q, q+1) are included.
+            q_end = q_end + 1.0
+    else:
+        q_end = float(args.end_epoch) + 1.0
     if mgr_ns:
         print(
             f"==> Collecting MultiKueue Prometheus & cluster snapshot data from manager '{mgr_ns}' "

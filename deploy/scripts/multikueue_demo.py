@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import signal
@@ -737,7 +738,20 @@ def _manager_unreachable_error(
     return None
 
 
+# Tracks the most recent SIGTERM/SIGHUP handled by `main()` so CLI exit uses 143 / 129 instead of 130.
+_LAST_TERM_SIGNAL: int | None = None
+
+
+def _keyboard_interrupt_exit_code() -> int:
+    sig = _LAST_TERM_SIGNAL
+    if sig is not None and sig > 0:
+        return 128 + int(sig)
+    return 128 + int(signal.SIGINT)
+
+
 def main(argv: list[str] | None = None) -> int:
+    global _LAST_TERM_SIGNAL
+    _LAST_TERM_SIGNAL = None
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -887,15 +901,28 @@ def main(argv: list[str] | None = None) -> int:
     failed_jobsets = 0
     report_exit_code = 0
 
-    # Convert SIGTERM into KeyboardInterrupt so managed_multikueue_chambers finally cleanup always runs.
-    def _outer_sigterm(_signum: int, _frame: Any) -> None:
-        raise KeyboardInterrupt("Received SIGTERM")
+    # Convert SIGTERM/SIGHUP into KeyboardInterrupt so managed_multikueue_chambers finally cleanup
+    # always runs, while recording the signal so CLI exit uses 143 (SIGTERM) / 129 (SIGHUP).
+    def _outer_sigterm(signum: int, _frame: Any) -> None:
+        global _LAST_TERM_SIGNAL
+        _LAST_TERM_SIGNAL = int(signum)
+        sig_label = signal.Signals(signum).name if signum in signal.Signals._value2member_map_ else str(signum)
+        raise KeyboardInterrupt(f"Received {sig_label}")
 
-    old_outer_sigterm = (
-        signal.signal(signal.SIGTERM, _outer_sigterm)
-        if threading.current_thread() is threading.main_thread()
-        else None
-    )
+    is_main = threading.current_thread() is threading.main_thread()
+    old_outer_signals: list[tuple[signal.Signals, Any]] = []
+    if is_main:
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                prev = signal.signal(sig, _outer_sigterm)
+                old_outer_signals.append((sig, prev))
+            except BaseException:
+                for prev_sig, prev_h in reversed(old_outer_signals):
+                    signal.signal(prev_sig, prev_h)
+                raise
     try:
         with managed_multikueue_chambers(
             federation,
@@ -1047,22 +1074,68 @@ def main(argv: list[str] | None = None) -> int:
                             )
                             break
 
-                        for c_name in workers_to_reconnect:
-                            w_mgr = federation.workers.get(c_name)
-                            if w_mgr is None:
-                                continue
-                            worker_reconnect_attempts[c_name] = worker_reconnect_attempts.get(c_name, 0) + 1
-                            try:
-                                w_mgr.ensure_kwok_connection()
-                            except Exception as exc:
-                                print(
-                                    f"  [MultiKueue] Worker '{c_name}' reconnect attempt "
-                                    f"{worker_reconnect_attempts[c_name]}/{max_worker_reconnect_attempts} failed: {exc}",
-                                    file=sys.stderr,
-                                    flush=True,
-                                )
+                        reconnected_any = False
+                        if workers_to_reconnect:
+                            def _reconnect_worker(c_name: str) -> tuple[str, bool, Exception | None]:
+                                w_mgr = federation.workers.get(c_name)
+                                if w_mgr is None:
+                                    return c_name, False, None
+                                try:
+                                    w_mgr.ensure_kwok_connection()
+                                    return c_name, True, None
+                                except Exception as exc:
+                                    return c_name, False, exc
+
+                            for c_name in workers_to_reconnect:
+                                if c_name in federation.workers:
+                                    worker_reconnect_attempts[c_name] = worker_reconnect_attempts.get(c_name, 0) + 1
+                            if len(workers_to_reconnect) > 1:
+                                with ThreadPoolExecutor(max_workers=len(workers_to_reconnect)) as rc_pool:
+                                    rc_results = list(rc_pool.map(_reconnect_worker, workers_to_reconnect))
+                            else:
+                                rc_results = [_reconnect_worker(workers_to_reconnect[0])]
+                            for c_name, ok, exc in rc_results:
+                                if ok:
+                                    reconnected_any = True
+                                elif exc is not None:
+                                    print(
+                                        f"  [MultiKueue] Worker '{c_name}' reconnect attempt "
+                                        f"{worker_reconnect_attempts[c_name]}/{max_worker_reconnect_attempts} failed: {exc}",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
 
                         now_mono = time.monotonic()
+                        if (
+                            reconnected_any
+                            and done_count <= last_done_count
+                            and total_running_pods == 0
+                            and (now_mono - last_progress_mono) >= stall_timeout_sec
+                        ):
+                            # Re-poll once after slow reconnects so stall timeout is evaluated against a
+                            # fresh post-reconnect snapshot rather than stale pre-reconnect counts.
+                            fresh_snap = query_multikueue_status(
+                                federation, include_kueue_workloads=False, fast_fail=True
+                            )
+                            if fresh_snap.manager_status.reachable:
+                                st_snap = fresh_snap
+                                m_st = fresh_snap.manager_status
+                                done_count = m_st.jobsets_completed + m_st.jobsets_failed
+                                total_running_pods = sum(
+                                    ws.pods_running for ws in fresh_snap.worker_statuses.values()
+                                )
+                                for w_name in fresh_snap.worker_statuses:
+                                    worker_unreachable_polls[w_name] = 0
+                                    worker_reconnect_attempts[w_name] = 0
+                                if done_count >= len(jobset_docs):
+                                    failed_jobsets = m_st.jobsets_failed
+                                    print(
+                                        f"==> All {len(jobset_docs)} JobSets reached terminal state "
+                                        f"(completed={m_st.jobsets_completed}, failed={m_st.jobsets_failed})!",
+                                        flush=True,
+                                    )
+                                    break
+                                now_mono = time.monotonic()
                         if done_count > last_done_count or total_running_pods > 0:
                             last_done_count = done_count
                             last_progress_mono = now_mono
@@ -1092,8 +1165,8 @@ def main(argv: list[str] | None = None) -> int:
                         json_out=args.metrics_json_out,
                     )
     finally:
-        if old_outer_sigterm is not None:
-            signal.signal(signal.SIGTERM, old_outer_sigterm)
+        for sig, prev_h in reversed(old_outer_signals):
+            signal.signal(sig, prev_h)
 
     if failed_jobsets > 0:
         print(
@@ -1144,7 +1217,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr, flush=True)
-        sys.exit(130)
+        sys.exit(_keyboard_interrupt_exit_code())
     except subprocess.TimeoutExpired as exc:
         print(f"ERROR: Subprocess timed out after {exc.timeout}s: {exc.cmd}", file=sys.stderr, flush=True)
         sys.exit(1)
