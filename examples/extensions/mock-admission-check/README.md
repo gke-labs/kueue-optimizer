@@ -31,7 +31,7 @@ python3 deploy/scripts/testrunner.py \
 
 When testing a real controller in a `kueue-optimizer` chamber:
 
-1. Point `spec.crds` at the controller's CRD manifests (for example `ComputeDomain`), `spec.manifests` at the `AdmissionCheck` (and any parameter CRs, webhooks, or custom KWOK `Stage`s), and `spec.deployments` at its host `Deployment` + `Service`.
+1. Point `spec.crds` at the controller's CRD manifests (for example `ComputeDomain` or `Slice`), `spec.bootstrapManifests` at any virtual `Namespace`/`Secret`/`WebhookConfiguration` objects required before `/readyz` turns ready (for example `kueue-tpu-ac`'s `slice-controller-system` namespace, webhook Secret, and `MutatingWebhookConfiguration` used by its cert-rotator), `spec.manifests` at the `AdmissionCheck` (and any parameter CRs, webhooks, or custom KWOK `Stage`s), and `spec.deployments` at its host `Deployment` + `Service`.
 2. Omit any host `ServiceAccount`, `ClusterRole`, `ClusterRoleBinding`, `Role`, `RoleBinding`, or `Namespace` resources from `spec.deployments`: chamber controllers run against the virtual `kwok-kube-apiserver` via the automatically injected `Secret/kwok-pki` admin kubeconfig.
 3. If your controller waits for another cluster component that does not run in the chamber (for example an NVIDIA DRA driver creating `ResourceClaimTemplate` objects for a `ComputeDomain`), deploy a lightweight companion stub `Deployment` in the same `ChamberExtension` `spec.deployments` list.
 4. Use `--extension-image DEPLOYMENT=my-local-image:dev` to swap a locally built Docker image into a run; `testrunner.py` automatically stages local Docker images into the chamber's in-memory `kwok-registry`.

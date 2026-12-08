@@ -110,6 +110,7 @@ from chamber.extensions import (
     parse_extension_image_override,
     patch_kustomization_extensions,
     patch_prometheus_extension_scrapes,
+    render_extension_bootstrap_yaml,
     render_extension_host_manifests,
     substitute_ca_bundle_in_docs,
 )
@@ -532,6 +533,7 @@ __all__ = [
     "query_multikueue_status",
     "reconcile_wait_for_pods_ready_feature_gates",
     "remove_local_docker_tags",
+    "render_extension_bootstrap_yaml",
     "render_extension_host_manifests",
     "render_kueue_controller_config",
     "replace_yaml_section_field",

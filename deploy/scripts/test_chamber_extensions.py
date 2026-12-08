@@ -47,6 +47,7 @@ from chamber_common import (
     merge_admission_check_policies,
     parse_extension_image_override,
     patch_prometheus_extension_scrapes,
+    render_extension_bootstrap_yaml,
     render_extension_host_manifests,
     substitute_ca_bundle_in_docs,
 )
@@ -476,6 +477,149 @@ class ChamberExtensionManifestPkiPrometheusAndRegistryTests(unittest.TestCase):
                 m_local.assert_called_once_with("my-local-ctrl:dev", "")
                 m_push.assert_called_once()
                 self.assertEqual(resolved, {"my-local-ctrl:dev": "localhost:30500/my-local-ctrl:dev@sha256:deadbeef"})
+            finally:
+                mgr.close()
+
+    def test_bootstrap_manifests_ordering_ca_bundle_init_container_and_kustomize(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _write_yaml(
+                tmp_dir / "bootstrap.yaml",
+                [
+                    {
+                        "apiVersion": "admissionregistration.k8s.io/v1",
+                        "kind": "MutatingWebhookConfiguration",
+                        "metadata": {"name": "slice-controller-mutating-webhook-configuration"},
+                        "webhooks": [
+                            {
+                                "name": "mslice.kb.io",
+                                "clientConfig": {
+                                    "service": {
+                                        "name": "slice-controller-webhook-service",
+                                        "namespace": "slice-controller-system",
+                                        "path": "/mutate",
+                                    },
+                                    "caBundle": "__KWOK_CA_BUNDLE__",
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {
+                            "name": "slice-controller-webhook-server-cert",
+                            "namespace": "slice-controller-system",
+                        },
+                        "type": "Opaque",
+                    },
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Namespace",
+                        "metadata": {"name": "slice-controller-system"},
+                    },
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "virt.yaml",
+                [
+                    {
+                        "apiVersion": "kueue.x-k8s.io/v1beta2",
+                        "kind": "AdmissionCheck",
+                        "metadata": {"name": "tpu-slice-ac"},
+                        "spec": {"controllerName": "accelerator.gke.io/slice"},
+                    }
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "dep.yaml",
+                [
+                    {
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "metadata": {"name": "slice-ctrl"},
+                        "spec": {"template": {"spec": {"containers": [{"name": "manager", "image": "img:v1"}]}}},
+                    }
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "ext.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": "tpu-ac"},
+                        "spec": {
+                            "bootstrapManifests": ["bootstrap.yaml"],
+                            "manifests": ["virt.yaml"],
+                            "deployments": ["dep.yaml"],
+                        },
+                    }
+                ],
+            )
+            ext = load_chamber_extension(tmp_dir / "ext.yaml")
+            self.assertEqual(len(ext.bootstrap_manifest_docs), 3)
+            sans = collect_extension_pki_sans([ext], "kueue-optimizer-ext-tpu")
+            self.assertIn("slice-controller-webhook-service.slice-controller-system.svc", sans)
+
+            rendered_yaml = render_extension_bootstrap_yaml(ext.bootstrap_manifest_docs, b"test-ca-pem")
+            boot_docs = [d for d in yaml.safe_load_all(rendered_yaml) if isinstance(d, dict)]
+            self.assertEqual([d["kind"] for d in boot_docs], ["Namespace", "MutatingWebhookConfiguration", "Secret"])
+            self.assertEqual(
+                boot_docs[1]["webhooks"][0]["clientConfig"]["caBundle"],
+                base64.b64encode(b"test-ca-pem").decode("ascii"),
+            )
+
+            # Reject ConfigMap colliding with generated ext-<name>-bootstrap.
+            _write_yaml(
+                tmp_dir / "collide_cm.yaml",
+                [{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "ext-tpu-ac-bootstrap"}}],
+            )
+            _write_yaml(
+                tmp_dir / "bad_ext.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": "tpu-ac"},
+                        "spec": {
+                            "bootstrapManifests": ["bootstrap.yaml"],
+                            "deployments": ["collide_cm.yaml"],
+                        },
+                    }
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "ext-tpu-ac-bootstrap"):
+                load_chamber_extension(tmp_dir / "bad_ext.yaml")
+
+            # Verify initContainer + volume injection and full Kustomize build without CRDs.
+            mgr = ChamberManager(chamber_namespace="kueue-optimizer-ext-tpu", extensions=[ext])
+            try:
+                with mock.patch("chamber.pki.fetch_pki_from_cluster", return_value=False):
+                    base_dst = mgr.prepare_tmp_deploy_dir(prefer_cluster_pki=False, check_cluster_ports=False)
+                rendered = subprocess.run(
+                    ["kubectl", "--kubeconfig=/dev/null", "kustomize", str(base_dst)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+                docs = [d for d in yaml.safe_load_all(rendered) if isinstance(d, dict)]
+                dep_doc = next(
+                    d
+                    for d in docs
+                    if d.get("kind") == "Deployment" and (d.get("metadata") or {}).get("name") == "slice-ctrl"
+                )
+                pod_spec = dep_doc["spec"]["template"]["spec"]
+                self.assertEqual([c["name"] for c in pod_spec["initContainers"]], ["apply-tpu-ac-bootstrap"])
+                vol_names = {v["name"] for v in pod_spec["volumes"]}
+                self.assertIn("ext-bootstrap", vol_names)
+                self.assertIn("tmp", vol_names)
+                boot_cm = next(
+                    d
+                    for d in docs
+                    if d.get("kind") == "ConfigMap" and (d.get("metadata") or {}).get("name") == "ext-tpu-ac-bootstrap"
+                )
+                self.assertIn("ext-tpu-ac-bootstrap.yaml", boot_cm["data"])
             finally:
                 mgr.close()
 

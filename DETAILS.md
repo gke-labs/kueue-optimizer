@@ -214,7 +214,7 @@ python3 deploy/scripts/testrunner.py testscenarios/demo \
   --extension-image my-controller=my-local-controller:dev
 ```
 
-See [`examples/extensions/mock-admission-check/README.md`](examples/extensions/mock-admission-check/README.md) and [`TESTRUNNER.md`](TESTRUNNER.md) for the `ChamberExtension` schema (`crds`, `manifests`, `deployments`, `admissionChecks`, `metrics`).
+See [`examples/extensions/mock-admission-check/README.md`](examples/extensions/mock-admission-check/README.md) and [`TESTRUNNER.md`](TESTRUNNER.md) for the `ChamberExtension` schema (`crds`, `bootstrapManifests`, `manifests`, `deployments`, `admissionChecks`, `metrics`).
 
 ### 3. Run the Standalone Synthetic Demo (`deploy/scripts/demo.py`)
 

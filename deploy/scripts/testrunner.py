@@ -783,6 +783,11 @@ def _print_single_chamber_dry_run(args: argparse.Namespace, plan: _SingleChamber
                 "name": ext.name,
                 "source": str(ext.source_path),
                 "crds": list(ext.crd_names),
+                **(
+                    {"bootstrapManifests": len(ext.bootstrap_manifest_docs)}
+                    if ext.bootstrap_manifest_docs
+                    else {}
+                ),
                 "admissionChecks": list(ext.admission_check_names),
                 "deployments": list(ext.deployment_names),
                 "attachToClusterQueues": [

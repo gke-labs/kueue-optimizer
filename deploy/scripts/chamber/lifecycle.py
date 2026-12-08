@@ -58,6 +58,7 @@ from chamber.extensions import (
     collect_extension_pki_sans,
     patch_kustomization_extensions,
     patch_prometheus_extension_scrapes,
+    render_extension_bootstrap_yaml,
     render_extension_host_manifests,
     substitute_ca_bundle_in_docs,
 )
@@ -623,6 +624,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         if self.extensions:
             ext_resource_files: list[str] = []
             ext_crd_cms: list[tuple[str, str]] = []
+            ca_pem = (pki_dst / "ca.crt").read_bytes()
             for ext in self.extensions:
                 rendered_docs = render_extension_host_manifests(
                     ext,
@@ -638,6 +640,15 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                     crd_path.parent.mkdir(parents=True, exist_ok=True)
                     crd_path.write_text(docs_to_pretty_yaml(list(ext.crd_docs)), encoding="utf-8")
                     ext_crd_cms.append((f"ext-{ext.name}-crds", crd_rel))
+                if ext.bootstrap_manifest_docs:
+                    boot_rel = f"manifests/ext-{ext.name}-bootstrap.yaml"
+                    boot_path = base_dst / boot_rel
+                    boot_path.parent.mkdir(parents=True, exist_ok=True)
+                    boot_path.write_text(
+                        render_extension_bootstrap_yaml(ext.bootstrap_manifest_docs, ca_pem),
+                        encoding="utf-8",
+                    )
+                    ext_crd_cms.append((f"ext-{ext.name}-bootstrap", boot_rel))
             patch_kustomization_extensions(
                 base_dst / "kustomization.yaml",
                 ext_resource_files,

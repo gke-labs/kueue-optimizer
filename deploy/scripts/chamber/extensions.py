@@ -42,7 +42,7 @@ CHAMBER_KUBECONFIG_PATH = "/etc/kubernetes/pki/kubeconfig"
 
 _ALLOWED_TOP_KEYS: frozenset[str] = frozenset({"apiVersion", "kind", "metadata", "spec"})
 _ALLOWED_SPEC_KEYS: frozenset[str] = frozenset(
-    {"crds", "manifests", "deployments", "admissionChecks", "metrics", "tlsCertMountPath"}
+    {"crds", "bootstrapManifests", "manifests", "deployments", "admissionChecks", "metrics", "tlsCertMountPath"}
 )
 _ALLOWED_AC_POLICY_KEYS: frozenset[str] = frozenset(
     {"preserveControllers", "preserveNames", "attachToClusterQueues"}
@@ -144,6 +144,7 @@ class ChamberExtensionSpec:
     source_path: Path
     crd_docs: tuple[dict[str, Any], ...] = ()
     crd_names: tuple[str, ...] = ()
+    bootstrap_manifest_docs: tuple[dict[str, Any], ...] = ()
     manifest_docs: tuple[dict[str, Any], ...] = ()
     admission_check_names: tuple[str, ...] = ()
     virtual_webhook_services: tuple[tuple[str, str], ...] = ()
@@ -387,6 +388,7 @@ def _validate_and_normalize_host_docs(
     host_docs: Sequence[dict[str, Any]],
     *,
     has_crds: bool = False,
+    has_bootstrap: bool = False,
 ) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...], tuple[str, ...]]:
     normalized: list[dict[str, Any]] = []
     dep_names: list[str] = []
@@ -416,6 +418,10 @@ def _validate_and_normalize_host_docs(
         if kind == "ConfigMap" and has_crds and obj_name == f"ext-{ext_name}-crds":
             raise ValueError(
                 f"Extension '{ext_name}': host ConfigMap/{obj_name} collides with generated CRD ConfigMap '{obj_name}'."
+            )
+        if kind == "ConfigMap" and has_bootstrap and obj_name == f"ext-{ext_name}-bootstrap":
+            raise ValueError(
+                f"Extension '{ext_name}': host ConfigMap/{obj_name} collides with generated bootstrap ConfigMap '{obj_name}'."
             )
         meta.pop("namespace", None)
         cp["metadata"] = meta
@@ -565,6 +571,7 @@ def apply_extension_image_overrides(
                 source_path=ext.source_path,
                 crd_docs=ext.crd_docs,
                 crd_names=ext.crd_names,
+                bootstrap_manifest_docs=ext.bootstrap_manifest_docs,
                 manifest_docs=ext.manifest_docs,
                 admission_check_names=ext.admission_check_names,
                 virtual_webhook_services=ext.virtual_webhook_services,
@@ -637,9 +644,14 @@ def load_chamber_extension(raw_path: str | Path) -> ChamberExtensionSpec:
         )
         crd_names.append(crd_name)
 
+    bootstrap_manifest_docs = _load_manifest_list(
+        base_dir,
+        spec.get("bootstrapManifests"),
+        field_name="spec.bootstrapManifests",
+    )
     manifest_docs = _load_manifest_list(base_dir, spec.get("manifests"), field_name="spec.manifests")
     ac_names: list[str] = []
-    for doc in manifest_docs:
+    for doc in (*bootstrap_manifest_docs, *manifest_docs):
         if doc.get("kind") == "AdmissionCheck":
             ac_n = validate_dns_subdomain(
                 (doc.get("metadata") or {}).get("name"),
@@ -647,13 +659,14 @@ def load_chamber_extension(raw_path: str | Path) -> ChamberExtensionSpec:
             )
             if ac_n not in ac_names:
                 ac_names.append(ac_n)
-    virtual_webhook_services = _extract_virtual_webhook_services(manifest_docs)
+    virtual_webhook_services = _extract_virtual_webhook_services((*bootstrap_manifest_docs, *manifest_docs))
 
     raw_host_docs = _load_manifest_list(base_dir, spec.get("deployments"), field_name="spec.deployments")
     host_docs, dep_names, svc_names = _validate_and_normalize_host_docs(
         ext_name,
         raw_host_docs,
         has_crds=bool(crd_docs),
+        has_bootstrap=bool(bootstrap_manifest_docs),
     )
 
     ac_policy = _parse_admission_check_policy(ext_name, spec.get("admissionChecks"))
@@ -670,6 +683,7 @@ def load_chamber_extension(raw_path: str | Path) -> ChamberExtensionSpec:
         source_path=ext_file,
         crd_docs=tuple(crd_docs),
         crd_names=tuple(crd_names),
+        bootstrap_manifest_docs=tuple(bootstrap_manifest_docs),
         manifest_docs=tuple(manifest_docs),
         admission_check_names=tuple(ac_names),
         virtual_webhook_services=virtual_webhook_services,
@@ -807,53 +821,61 @@ def _inject_extension_container_wiring(
         )
 
 
-def _build_ext_crd_init_containers(ext_name: str) -> list[dict[str, Any]]:
-    cm_mount = {"name": "ext-crds", "mountPath": "/etc/manifests/ext-crds", "readOnly": True}
-    pki_mount = {"name": "kwok-pki", "mountPath": "/etc/kubernetes/pki", "readOnly": True}
-    tmp_mount = {"name": "tmp", "mountPath": "/tmp"}
-    sec_ctx = {
-        "runAsNonRoot": True,
-        "allowPrivilegeEscalation": False,
-        "readOnlyRootFilesystem": True,
-        "capabilities": {"drop": ["ALL"]},
+def _kubectl_init_container(
+    name: str,
+    kubectl_args: list[str],
+    *,
+    manifest_volume_name: str,
+    manifest_mount_path: str,
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "image": EXTENSION_KUBECTL_IMAGE,
+        "imagePullPolicy": "IfNotPresent",
+        "args": [
+            f"--kubeconfig={CHAMBER_KUBECONFIG_PATH}",
+            "--cache-dir=/tmp/kube-cache",
+            *kubectl_args,
+        ],
+        "securityContext": {
+            "runAsNonRoot": True,
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+        },
+        "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}},
+        "volumeMounts": [
+            {"name": "kwok-pki", "mountPath": "/etc/kubernetes/pki", "readOnly": True},
+            {"name": manifest_volume_name, "mountPath": manifest_mount_path, "readOnly": True},
+            {"name": "tmp", "mountPath": "/tmp"},
+        ],
     }
-    res = {"requests": {"cpu": "50m", "memory": "64Mi"}}
+
+
+def _build_ext_crd_init_containers(ext_name: str) -> list[dict[str, Any]]:
     return [
-        {
-            "name": f"apply-{ext_name}-crds",
-            "image": EXTENSION_KUBECTL_IMAGE,
-            "imagePullPolicy": "IfNotPresent",
-            "args": [
-                f"--kubeconfig={CHAMBER_KUBECONFIG_PATH}",
-                "--cache-dir=/tmp/kube-cache",
-                "apply",
-                "--server-side",
-                "--force-conflicts",
-                "-f",
-                "/etc/manifests/ext-crds/",
-            ],
-            "securityContext": copy.deepcopy(sec_ctx),
-            "resources": copy.deepcopy(res),
-            "volumeMounts": [copy.deepcopy(pki_mount), copy.deepcopy(cm_mount), copy.deepcopy(tmp_mount)],
-        },
-        {
-            "name": f"wait-{ext_name}-crds",
-            "image": EXTENSION_KUBECTL_IMAGE,
-            "imagePullPolicy": "IfNotPresent",
-            "args": [
-                f"--kubeconfig={CHAMBER_KUBECONFIG_PATH}",
-                "--cache-dir=/tmp/kube-cache",
-                "wait",
-                "--for=condition=Established",
-                "--timeout=120s",
-                "-f",
-                "/etc/manifests/ext-crds/",
-            ],
-            "securityContext": copy.deepcopy(sec_ctx),
-            "resources": copy.deepcopy(res),
-            "volumeMounts": [copy.deepcopy(pki_mount), copy.deepcopy(cm_mount), copy.deepcopy(tmp_mount)],
-        },
+        _kubectl_init_container(
+            f"apply-{ext_name}-crds",
+            ["apply", "--server-side", "--force-conflicts", "-f", "/etc/manifests/ext-crds/"],
+            manifest_volume_name="ext-crds",
+            manifest_mount_path="/etc/manifests/ext-crds",
+        ),
+        _kubectl_init_container(
+            f"wait-{ext_name}-crds",
+            ["wait", "--for=condition=Established", "--timeout=120s", "-f", "/etc/manifests/ext-crds/"],
+            manifest_volume_name="ext-crds",
+            manifest_mount_path="/etc/manifests/ext-crds",
+        ),
     ]
+
+
+def _build_ext_bootstrap_init_container(ext_name: str) -> dict[str, Any]:
+    return _kubectl_init_container(
+        f"apply-{ext_name}-bootstrap",
+        ["apply", "--server-side", "--force-conflicts", "-f", "/etc/manifests/ext-bootstrap/"],
+        manifest_volume_name="ext-bootstrap",
+        manifest_mount_path="/etc/manifests/ext-bootstrap",
+    )
 
 
 def render_extension_host_manifests(
@@ -861,11 +883,13 @@ def render_extension_host_manifests(
     *,
     resolved_images: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return host-cluster resource dicts wired with chamber PKI, KUBECONFIG, image rewrites, and CRD initContainers."""
+    """Return host-cluster resource dicts wired with chamber PKI, KUBECONFIG, image rewrites, and bootstrap initContainers."""
     img_map = resolved_images or {}
     rendered: list[dict[str, Any]] = []
     has_crds = bool(ext.crd_docs)
+    has_bootstrap = bool(ext.bootstrap_manifest_docs)
     crd_cm_name = f"ext-{ext.name}-crds"
+    bootstrap_cm_name = f"ext-{ext.name}-bootstrap"
 
     for doc in ext.host_docs:
         cp = copy.deepcopy(doc)
@@ -910,11 +934,12 @@ def render_extension_host_manifests(
                         },
                     }
                 )
-            if has_crds:
-                if "ext-crds" not in existing_vols:
-                    volumes.append({"name": "ext-crds", "configMap": {"name": crd_cm_name}})
-                if "tmp" not in existing_vols:
-                    volumes.append({"name": "tmp", "emptyDir": {}})
+            if has_crds and "ext-crds" not in existing_vols:
+                volumes.append({"name": "ext-crds", "configMap": {"name": crd_cm_name}})
+            if has_bootstrap and "ext-bootstrap" not in existing_vols:
+                volumes.append({"name": "ext-bootstrap", "configMap": {"name": bootstrap_cm_name}})
+            if (has_crds or has_bootstrap) and "tmp" not in existing_vols:
+                volumes.append({"name": "tmp", "emptyDir": {}})
 
             for ctr in pod_spec.get("containers") or []:
                 if isinstance(ctr, dict):
@@ -930,10 +955,13 @@ def render_extension_host_manifests(
                     tls_cert_mount_path=ext.tls_cert_mount_path,
                     resolved_images=img_map,
                 )
+            prepend_inits: list[dict[str, Any]] = []
             if has_crds:
-                pod_spec["initContainers"] = _build_ext_crd_init_containers(ext.name) + user_inits
-            elif user_inits:
-                pod_spec["initContainers"] = user_inits
+                prepend_inits.extend(_build_ext_crd_init_containers(ext.name))
+            if has_bootstrap:
+                prepend_inits.append(_build_ext_bootstrap_init_container(ext.name))
+            if prepend_inits or user_inits:
+                pod_spec["initContainers"] = prepend_inits + user_inits
 
         rendered.append(cp)
     return rendered
@@ -1031,3 +1059,14 @@ def substitute_ca_bundle_in_docs(docs: Sequence[dict[str, Any]], ca_pem: bytes) 
     raw_yaml = _dump_yaml_docs(list(docs))
     replaced, _ = inject_ca_bundle_text(raw_yaml, ca_pem)
     return [d for d in yaml.safe_load_all(replaced) if isinstance(d, dict)]
+
+
+def render_extension_bootstrap_yaml(docs: Sequence[dict[str, Any]], ca_pem: bytes) -> str:
+    """Order Namespace manifests first, substitute `__KWOK_CA_BUNDLE__`, and serialize for ext-bootstrap."""
+    if not docs:
+        return ""
+    ns_docs = [d for d in docs if str(d.get("kind") or "") == "Namespace"]
+    other_docs = [d for d in docs if str(d.get("kind") or "") != "Namespace"]
+    raw_yaml = _dump_yaml_docs(ns_docs + other_docs)
+    replaced, _ = inject_ca_bundle_text(raw_yaml, ca_pem)
+    return replaced
