@@ -194,6 +194,7 @@ REQUIRED_KWOK_CRDS: tuple[str, ...] = (
     "clusterqueues.kueue.x-k8s.io",
     "localqueues.kueue.x-k8s.io",
     "workloads.kueue.x-k8s.io",
+    "admissionchecks.kueue.x-k8s.io",
     "cohorts.kueue.x-k8s.io",
     "topologies.kueue.x-k8s.io",
     "workloadpriorityclasses.kueue.x-k8s.io",

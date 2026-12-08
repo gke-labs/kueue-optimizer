@@ -73,7 +73,9 @@ from chamber_common import (
     env_bool,
     env_str,
     format_duration_hms,
+    load_chamber_extensions,
     managed_chamber,
+    merge_admission_check_policies,
     normalize_queueing_strategy,
     parse_duration_seconds,
     parse_interrupted_duration_override,
@@ -517,6 +519,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional output path to save structured JSON metrics report when running a MultiKueue scenario",
     )
+    parser.add_argument(
+        "--extension",
+        action="append",
+        default=[],
+        help=(
+            "Repeatable path to a ChamberExtension YAML file (or directory containing extension.yaml) "
+            "to deploy into the single-cluster chamber (single-cluster chambers only)"
+        ),
+    )
+    parser.add_argument(
+        "--extension-image",
+        action="append",
+        default=[],
+        help=(
+            "Repeatable TARGET=IMAGE override for an extension container image, where TARGET is "
+            "[EXTENSION:]DEPLOYMENT[/CONTAINER] (local Docker images are staged into kwok-registry)"
+        ),
+    )
     return parser
 
 
@@ -584,7 +604,15 @@ def _validate_mode_and_cleanup_flags(
         except ValueError as exc:
             parser.error(str(exc))
 
+    if getattr(args, "extension_image", None) and not getattr(args, "extension", None):
+        parser.error("--extension-image requires at least one --extension to be specified.")
+
     if is_multikueue:
+        if getattr(args, "extension", None) or getattr(args, "extension_image", None):
+            parser.error(
+                "--extension and --extension-image currently support single-cluster chambers only "
+                "and cannot be used with a MultiKueue scenario directory."
+            )
         return
 
     mk_address_flags = [
@@ -648,6 +676,11 @@ def _plan_single_chamber_run(
 ) -> _SingleChamberPlan:
     infra_pods_ns = args.infra_pods_namespace.strip() or DEFAULT_INFRA_PODS_NAMESPACE
     try:
+        extensions = load_chamber_extensions(
+            getattr(args, "extension", ()) or (),
+            image_overrides=getattr(args, "extension_image", ()) or (),
+        )
+        ac_policy = merge_admission_check_policies(extensions)
         bundle = load_scenario_bundle(
             scenario_dir=args.scenario_dir,
             infra_path=args.infra_file,
@@ -667,6 +700,7 @@ def _plan_single_chamber_run(
             interrupted_duration_multiplier=args.interrupted_duration_multiplier,
             interrupted_duration_override=args.interrupted_duration_override,
             missing_duration_policy=args.missing_duration_policy,
+            admission_check_policy=ac_policy if ac_policy.is_active else None,
         )
         sc_cfg = bundle.kueue_configuration
         controller_cfg = resolve_chamber_controller_config(
@@ -705,6 +739,7 @@ def _plan_single_chamber_run(
             resource_profile=args.resource_profile,
             kueue_image=args.kueue_image,
             kueue_build_dir=args.kueue_build_dir,
+            extensions=extensions,
             **controller_cfg.chamber_kwargs(),
         )
     except ValueError as exc:
@@ -735,12 +770,36 @@ def _print_single_chamber_dry_run(args: argparse.Namespace, plan: _SingleChamber
         fair_sharing_strategies=controller_cfg.fair_sharing_strategies,
         admission_fair_sharing=controller_cfg.admission_fair_sharing,
         config_from_scenario=sc_cfg is not None,
+        extensions=plan.mgr.extensions,
     )
     _announce_auto_scrape(args.scrape_interval, plan.auto_scrape_planned_sec)
     limit = args.dry_run_limit
     sample_nodes = bundle.nodes[:limit] if limit > 0 else bundle.nodes
     sample_pods = bundle.initial_pods[:limit] if limit > 0 else bundle.initial_pods
     sample_wfs = bundle.scheduled_workflows[:limit] if limit > 0 else bundle.scheduled_workflows
+    if plan.mgr.extensions:
+        ext_summary_docs = [
+            {
+                "name": ext.name,
+                "source": str(ext.source_path),
+                "crds": list(ext.crd_names),
+                "admissionChecks": list(ext.admission_check_names),
+                "deployments": list(ext.deployment_names),
+                "attachToClusterQueues": [
+                    {
+                        "name": r.name,
+                        **({"clusterQueues": list(r.cluster_queues)} if r.cluster_queues else {}),
+                        **({"onFlavors": list(r.on_flavors)} if r.on_flavors else {}),
+                    }
+                    for r in ext.admission_check_policy.attach_rules
+                ],
+                "metricsTargets": [f"{m.service}:{m.port}{m.path}" for m in ext.metrics_targets],
+            }
+            for ext in plan.mgr.extensions
+        ]
+        print("# === Chamber Extensions ===")
+        print(docs_to_pretty_yaml(ext_summary_docs), end="")
+        print("---")
     if sc_cfg is not None:
         print("# === Kueue Controller Configuration (from scenario infra.json) ===")
         print(docs_to_pretty_yaml([sc_cfg.raw_doc]), end="")
@@ -802,6 +861,7 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
             fair_sharing_strategies=controller_cfg.fair_sharing_strategies,
             admission_fair_sharing=controller_cfg.admission_fair_sharing,
             config_from_scenario=sc_cfg is not None,
+            extensions=mgr.extensions,
         )
         _announce_auto_scrape(args.scrape_interval, plan.auto_scrape_planned_sec)
 
@@ -859,6 +919,10 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
         mgr.apply_kwok_stages()
         mgr.ensure_kueue_webhook_namespace_exclusions(excluded_namespaces=(bundle.infra_pods_namespace,))
         mgr.sync_kueue_configuration_to_kwok_apiserver()
+        if mgr.extensions:
+            if args.skip_chamber_deploy:
+                mgr.verify_extension_deployments_present()
+            mgr.apply_extension_virtual_resources()
 
         for idx, ns in enumerate(bundle.workload_namespaces):
             mgr.workload_namespace = ns
@@ -997,6 +1061,10 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
         )
         if mgr._resolved_kueue_image or mgr.kueue_image:
             print(f"  Kueue Image             : {mgr._resolved_kueue_image or mgr.kueue_image}")
+        if mgr.extensions:
+            print(
+                f"  Chamber Extensions      : {', '.join(ext.name for ext in mgr.extensions)}"
+            )
         print(
             f"  Wall-Clock Duration     : {end_epoch - start_epoch:.1f}s ({format_duration_hms(end_epoch - start_epoch)})"
         )
@@ -1113,7 +1181,15 @@ def main(argv: list[str] | None = None) -> int:
     elif not args.wait_for_completion:
         args.no_cleanup = True
 
+    if getattr(args, "extension_image", None) and not getattr(args, "extension", None):
+        parser.error("--extension-image requires at least one --extension to be specified.")
+
     if is_multikueue:
+        if getattr(args, "extension", None) or getattr(args, "extension_image", None):
+            parser.error(
+                "--extension and --extension-image currently support single-cluster chambers only "
+                "and cannot be used with a MultiKueue scenario directory."
+            )
         return run_multikueue_testrunner(args, parser, raw_argv=raw_argv)
 
     override_wl_ns = args.workload_namespace.strip() if args.workload_namespace else None

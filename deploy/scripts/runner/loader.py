@@ -37,6 +37,7 @@ from chamber.constants import (
     validate_dns_label,
     validate_dns_subdomain,
 )
+from chamber.extensions import ExtensionAdmissionCheckPolicy
 from chamber.manifests import (
     KueueScenarioConfiguration,
     build_cohort_manifest,
@@ -80,6 +81,7 @@ from runner.validation import (
     _prepare_kueue_or_ns_doc,
     _prepare_node_manifest,
     _require_event_epoch,
+    attach_cq_admission_checks,
     extract_node_ready_status,
     is_node_payload_unhealthy,
     validate_workflow_events,
@@ -247,6 +249,7 @@ class InitialWorkloadPodGroup:
     chunk_count: int = 1
     raw_parent_manifest: dict[str, Any] = field(default_factory=dict)
     scraped_pod_set_assignments: list[dict[str, Any]] = field(default_factory=list)
+    cq_doc: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -1429,6 +1432,7 @@ def _parse_infra_resources(
     preserve_multikueue: bool = False,
     initial_window_anchor_epoch: float | None = None,
     is_multikueue_worker: bool = False,
+    admission_check_policy: ExtensionAdmissionCheckPolicy | None = None,
 ) -> _ParsedInfra:
     """Validate and parse infra.json into t0 state, post-t0 infra/queue/pod events, and raw Pod events."""
     nodes_by_name: dict[str, dict[str, Any]] = {}
@@ -1448,6 +1452,8 @@ def _parse_infra_resources(
     multikueue_configs_by_name: dict[str, dict[str, Any]] = {}
     multikueue_clusters_by_name: dict[str, dict[str, Any]] = {}
     multikueue_ac_names: set[str] = set()
+    preserved_ext_ac_names: set[str] = set()
+    ext_policy = admission_check_policy or ExtensionAdmissionCheckPolicy()
     post_t0_cq_names: set[str] = set()
     post_t0_lq_keys: set[tuple[str, str]] = set()
     pod_new_events: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
@@ -1457,6 +1463,7 @@ def _parse_infra_resources(
     kueue_configuration: KueueScenarioConfiguration | None = None
     window_anchor = float(initial_window_anchor_epoch) if initial_window_anchor_epoch is not None else t0_epoch
     keep_mk_crs = preserve_multikueue and not is_multikueue_worker
+    preserve_cq_checks_pass1 = keep_mk_crs or ext_policy.is_active
     simple_cluster_scoped_maps: dict[str, dict[str, dict[str, Any]]] = {
         "RuntimeClass": runtime_classes_by_name,
         "Topology": topologies_by_name,
@@ -1616,7 +1623,7 @@ def _parse_infra_resources(
                         pl,
                         override_queueing_strategy=override_queueing_strategy,
                         override_cq_fair_sharing_preemption=override_cq_fair_sharing_preemption,
-                        preserve_multikueue=keep_mk_crs,
+                        preserve_multikueue=preserve_cq_checks_pass1,
                     )
             else:
                 post_t0_cq_names.add(cq_name)
@@ -1625,7 +1632,7 @@ def _parse_infra_resources(
                         pl,
                         override_queueing_strategy=override_queueing_strategy,
                         override_cq_fair_sharing_preemption=override_cq_fair_sharing_preemption,
-                        preserve_multikueue=keep_mk_crs,
+                        preserve_multikueue=preserve_cq_checks_pass1,
                     )
                     if ev_type != "Deleted"
                     else {}
@@ -1658,32 +1665,47 @@ def _parse_infra_resources(
                 )
 
         elif kind in ("AdmissionCheck", "MultiKueueConfig", "MultiKueueCluster"):
-            if keep_mk_crs:
+            if kind == "AdmissionCheck" and (keep_mk_crs or ext_policy.is_active):
+                ac_name = validate_dns_subdomain(
+                    (pl.get("metadata") or {}).get("name"), f"{inf_file} event #{idx_inf} {kind} metadata.name"
+                )
+                ctrl_name = str(((pl.get("spec") or {}).get("controllerName")) or "").strip()
+                is_mk_ac = keep_mk_crs and (
+                    ctrl_name == MULTIKUEUE_CONTROLLER_NAME if ev_type != "Deleted" else ac_name in multikueue_ac_names
+                )
+                is_ext_ac = (
+                    (
+                        ctrl_name in ext_policy.preserve_controllers
+                        or ac_name in ext_policy.preserve_names
+                    )
+                    if ev_type != "Deleted"
+                    else ac_name in preserved_ext_ac_names
+                )
+                if not (is_mk_ac or is_ext_ac):
+                    continue
+                if ev_type != "Deleted":
+                    if is_mk_ac:
+                        multikueue_ac_names.add(ac_name)
+                    if is_ext_ac:
+                        preserved_ext_ac_names.add(ac_name)
+                if in_initial_window:
+                    if ev_type == "Deleted":
+                        admission_checks_by_name.pop(ac_name, None)
+                        multikueue_ac_names.discard(ac_name)
+                        preserved_ext_ac_names.discard(ac_name)
+                    else:
+                        admission_checks_by_name[ac_name] = _prepare_kueue_or_ns_doc(pl, preserve_multikueue=True)
+                else:
+                    doc = _prepare_kueue_or_ns_doc(pl, preserve_multikueue=True) if ev_type != "Deleted" else {}
+                    _enqueue_post_t0_infra(ev_epoch, ev_ts_str, ev_type, kind, ac_name, doc_val=doc)
+            elif kind in ("MultiKueueConfig", "MultiKueueCluster") and keep_mk_crs:
                 mk_name = validate_dns_subdomain(
                     (pl.get("metadata") or {}).get("name"), f"{inf_file} event #{idx_inf} {kind} metadata.name"
                 )
-                if kind == "AdmissionCheck":
-                    ctrl_name = str(((pl.get("spec") or {}).get("controllerName")) or "").strip()
-                    if ev_type != "Deleted":
-                        if ctrl_name != MULTIKUEUE_CONTROLLER_NAME:
-                            continue
-                        multikueue_ac_names.add(mk_name)
-                    elif mk_name not in multikueue_ac_names:
-                        continue
-                target_map = (
-                    admission_checks_by_name
-                    if kind == "AdmissionCheck"
-                    else (
-                        multikueue_configs_by_name
-                        if kind == "MultiKueueConfig"
-                        else multikueue_clusters_by_name
-                    )
-                )
+                target_map = multikueue_configs_by_name if kind == "MultiKueueConfig" else multikueue_clusters_by_name
                 if in_initial_window:
                     if ev_type == "Deleted":
                         target_map.pop(mk_name, None)
-                        if kind == "AdmissionCheck":
-                            multikueue_ac_names.discard(mk_name)
                     else:
                         target_map[mk_name] = _prepare_kueue_or_ns_doc(pl, preserve_multikueue=True)
                 else:
@@ -1725,14 +1747,21 @@ def _parse_infra_resources(
                 if cur_pod_inc is not None:
                     cur_pod_inc[4] = eff_del_ts
 
-    if keep_mk_crs:
-        # Filter ClusterQueue AdmissionCheck references to only MultiKueue AdmissionChecks so
-        # non-MultiKueue checks (e.g., DWS ProvisioningRequest) do not block bootstrap/admission.
+    if keep_mk_crs or ext_policy.is_active:
+        allowed_ac_names = (
+            set(multikueue_ac_names) | set(preserved_ext_ac_names) | set(ext_policy.attached_check_names)
+        )
+        # Filter ClusterQueue AdmissionCheck references to only active MultiKueue / extension checks so
+        # unbacked checks from the scraped cluster do not block bootstrap/admission.
         for cq_doc in cqs_by_name.values():
-            _filter_cq_admission_checks(cq_doc, multikueue_ac_names)
+            _filter_cq_admission_checks(cq_doc, allowed_ac_names)
+            if ext_policy.attach_rules:
+                attach_cq_admission_checks(cq_doc, ext_policy.attach_rules)
         for ie in scheduled_infra_events:
             if ie.object_kind == "ClusterQueue" and ie.manifest:
-                _filter_cq_admission_checks(ie.manifest, multikueue_ac_names)
+                _filter_cq_admission_checks(ie.manifest, allowed_ac_names)
+                if ext_policy.attach_rules:
+                    attach_cq_admission_checks(ie.manifest, ext_policy.attach_rules)
 
     scheduled_infra_events.sort(key=lambda item: (item.target_wall_offset_sec, item.seq))
     pod_incarnations: list[tuple[str, str, float, dict[str, Any], float | None]] = [
@@ -3612,6 +3641,7 @@ def _materialize_initial_workload_chunks(
                 chunk_count=len(chunks),
                 raw_parent_manifest=raw_parent_doc,
                 scraped_pod_set_assignments=list(exec_inf.pod_set_assignments) if exec_inf else [],
+                cq_doc=cq_doc,
             )
         )
 
@@ -4355,6 +4385,7 @@ def load_scenario_bundle(
     *,
     is_multikueue_worker: bool = False,
     preloaded_inputs: PreloadedScenarioInputs | None = None,
+    admission_check_policy: ExtensionAdmissionCheckPolicy | None = None,
 ) -> ScenarioBundle:
     """Index execution-time.json first, then load infra.json and workflows.json into a ScenarioBundle."""
     if not math.isfinite(speedup) or speedup <= 0:
@@ -4427,6 +4458,7 @@ def load_scenario_bundle(
         preserve_multikueue=preserve_multikueue,
         initial_window_anchor_epoch=local_t0_epoch,
         is_multikueue_worker=is_multikueue_worker,
+        admission_check_policy=admission_check_policy,
     )
 
     kueue_cfg = parsed_infra.kueue_configuration

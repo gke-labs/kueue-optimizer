@@ -438,6 +438,51 @@ class ChamberRegistryMixin:
         # Otherwise treat as an already-pushed chamber registry reference or external remote registry image
         self._resolved_kueue_image = raw_img
 
+    def _prepare_extension_images_before_deploy(self) -> dict[str, str]:
+        """Stage local Docker images referenced by loaded extensions into the chamber's in-memory registry."""
+        extensions = tuple(getattr(self, "extensions", ()) or ())
+        if not extensions:
+            return {}
+        resolved: dict[str, str] = {}
+        for ext in extensions:
+            for doc in ext.host_docs:
+                if doc.get("kind") != "Deployment":
+                    continue
+                dep_name = str((doc.get("metadata") or {}).get("name") or "")
+                pod_spec = ((doc.get("spec") or {}).get("template") or {}).get("spec") or {}
+                for key in ("containers", "initContainers"):
+                    for ctr in pod_spec.get(key) or []:
+                        if not isinstance(ctr, dict):
+                            continue
+                        raw_img = str(ctr.get("image") or "").strip()
+                        if not raw_img or raw_img in resolved:
+                            continue
+                        ctr_name = str(ctr.get("name") or "")
+                        pull_policy = str(ctr.get("imagePullPolicy") or "").strip()
+                        was_overridden = (dep_name, ctr_name) in ext.overridden_containers
+                        reg_host, repo_path, qual = parse_image_ref(raw_img)
+                        should_check_local = (not reg_host) or pull_policy == "Never" or was_overridden
+                        if not should_check_local:
+                            continue
+                        if self._check_if_kueue_image_is_local(raw_img, reg_host):
+                            leaf_repo = repo_path.split("/")[-1] if repo_path else (ctr_name or dep_name or "ext")
+                            target_tag = qual if (qual and not qual.startswith("sha256:")) else "adhoc"
+                            target_ref, digest = self.push_image_to_chamber_registry(
+                                source_image=raw_img,
+                                repo=leaf_repo,
+                                tag=target_tag,
+                                stage_if_needed=True,
+                            )
+                            resolved[raw_img] = f"{target_ref}@{digest}" if digest else target_ref
+                        else:
+                            if pull_policy == "Never":
+                                raise RuntimeError(
+                                    f"Extension '{ext.name}' Deployment '{dep_name}' container '{ctr_name}' specifies "
+                                    f"image '{raw_img}' with imagePullPolicy=Never, which was not found in local Docker."
+                                )
+                            resolved[raw_img] = raw_img
+        return resolved
+
     def update_kueue_image(
         self,
         kueue_image: str,

@@ -20,7 +20,8 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 | `Deployment/kwok-controller` & `Service/kwok-controller` | `registry.k8s.io/kwok/kwok:v0.8.0` | Bootstraps KWOK CRDs, Node/Pod `Stage` rules (finite pods run for `kueue-optimizer.gke.io/pod-execution-time-seconds` and exit with code `0`; pods that fail first, for example on a failed node, stay `Failed`; finite `t0` pods start their countdown when the replay clock starts; serving pods carrying `kueue-optimizer.gke.io/long-running-pod: "true"` stay running until scaled down, upgraded, preempted, or deleted), and simulated `Node`s |
 | `Deployment/jobset-controller-manager` & `Service/kwok-jobset` | `us-central1-docker.pkg.dev/k8s-staging-images/jobset/jobset:main` | Bootstraps JobSet CRDs and webhooks into `kwok-kube-apiserver`, then runs JobSet `/manager` |
 | `Deployment/kueue-controller-manager` & `Service/kwok-kueue` | `us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:main` | Bootstraps Kueue CRDs, visibility `APIService`, and webhooks into `kwok-kube-apiserver`, then runs Kueue `/manager` with Preemption-Based Fair Sharing enabled by default (`--no-fair-sharing` to switch to Classical Preemption, or any custom image pushed into the chamber's `kwok-registry`) |
-| `Deployment/prometheus` & `Service/prometheus` (`Service/kwok-prometheus`) | `quay.io/prometheus/prometheus:v3.15.1` | Scrapes Kueue metrics (`https://kwok-kueue:8443/metrics`) every `10s` by default into an in-memory TSDB and exposes an HTTP query API (`:9090`). `testrunner.py` auto-selects `2s` for planned replays `<= 120s` on both single-chamber and MultiKueue scenario directories when neither `--scrape-interval` nor `PROMETHEUS_SCRAPE_INTERVAL` is set and `--skip-chamber-deploy` is not used (reused chambers keep their deployed interval; longer replays, `demo.py`, and `multikueue_demo.py` keep `10s`; see [`TESTRUNNER.md`](TESTRUNNER.md)) |
+| `Deployment/prometheus` & `Service/prometheus` (`Service/kwok-prometheus`) | `quay.io/prometheus/prometheus:v3.15.1` | Scrapes Kueue metrics (`https://kwok-kueue:8443/metrics`) and any configured `--extension` metrics targets every `10s` by default into an in-memory TSDB and exposes an HTTP query API (`:9090`). `testrunner.py` auto-selects `2s` for planned replays `<= 120s` on both single-chamber and MultiKueue scenario directories when neither `--scrape-interval` nor `PROMETHEUS_SCRAPE_INTERVAL` is set and `--skip-chamber-deploy` is not used (reused chambers keep their deployed interval; longer replays, `demo.py`, and `multikueue_demo.py` keep `10s`; see [`TESTRUNNER.md`](TESTRUNNER.md)) |
+| Extension Deployments (`--extension`) | User-supplied (`kwok-registry` if local) | Optional single-cluster `ChamberExtension` controller Deployment(s) and Service(s) injected with `Secret/kwok-pki` (`KUBECONFIG=/etc/kubernetes/pki/kubeconfig`, `automountServiceAccountToken: false`), TLS certs, and CRD initContainers against `kwok-kube-apiserver` |
 
 ---
 
@@ -51,7 +52,7 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   ├── base/                                      # Core per-chamber control-plane manifests, configs & bootstrap CRDs
 │   ├── overlays/with-sample-queues/               # Sample Namespace, ResourceFlavor, ClusterQueue & LocalQueue
 │   └── scripts/
-│       ├── chamber/                               # Shared chamber package (constants, parsers, YAML, PKI, manifests, upstream manifests, k8s client, registry, lifecycle, multikueue, scenario helpers, CLI)
+│       ├── chamber/                               # Shared chamber package (constants, parsers, YAML, PKI, manifests, extensions, upstream manifests, k8s client, registry, lifecycle, multikueue, scenario helpers, CLI)
 │       ├── metrics/                               # Prometheus client, catalog, table formatting, Sections 5.1–5.3 aggregations, Section 5.4 saturation & MultiKueue fleet aggregation
 │       ├── runner/                                # Scenario validation, single/MultiKueue loaders, per-chamber controller config, MultiKueue t0 bootstrap, cluster-scraper control, terminal outlines & timed replay engines
 │       ├── scenario_readme/                       # Scenario analysis, histograms & Markdown README section renderers
@@ -64,6 +65,7 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │       ├── multikueue_demo.py                     # MultiKueue federation orchestrator & demo (1 manager + N workers x 8 nodes, 60 JobSets)
 │       ├── generate_scenario_readme.py            # Auto-generates & drift-checks per-scenario README.md summaries (--all, --check, or single cluster dir)
 │       ├── generate.sh                            # Regenerates embedded manifests from ./kwok, ./kueue, and ./jobset
+│       ├── test_chamber_extensions.py             # Unit tests for ChamberExtension loading, AdmissionCheck preservation/attachment, PKI/Prometheus injection & dry-run
 │       ├── test_chamber_orchestration.py          # Unit tests for chamber orchestration, PKI, YAML, signals & registry checks
 │       ├── test_chamber_r2_fixes.py               # Regression tests for chamber lifecycle, k8s client, PKI, registry & MultiKueue demo fixes
 │       ├── test_chamber_registry.py               # Unit tests for per-chamber OCI registry & NodePort allocation
@@ -77,6 +79,9 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │       ├── test_replay_reliability.py             # Unit tests for replay reliability, Node updates, fail-fast HTTP, signals & duration parsing
 │       ├── test_replay_timing_and_health.py       # Unit tests for TTL/deadline scaling, FIFO tier spacing, t0 lag compensation & control-plane health
 │       └── test_testrunner_and_readme.py          # Unit tests for testrunner, generate_scenario_readme & shared helpers
+├── examples/                                      # Example ChamberExtension bundles and runnable extension setups
+│   └── extensions/
+│       └── mock-admission-check/                  # Self-contained mock AdmissionCheck CRD + controller + Prometheus metrics example
 ├── testscenarios/
 │   ├── scenario_gen_common.py                     # Shared deterministic node, configuration, timestamp & JSONL builders across generators
 │   ├── demo/                                      # Baseline 3-file scenario bundle (infra.json, workflows.json, execution-time.json, README.md, AGENTS.md)
@@ -191,6 +196,25 @@ python3 deploy/scripts/testrunner.py testscenarios/demo \
 ```
 
 For hot-swapping, inspecting, or reclaiming RAM in a live chamber registry, see `deploy/scripts/chamber_registry.py` and [`AGENTS.md`](AGENTS.md).
+
+### 2b. Deploy Kueue Extension Controllers (`--extension` / `--extension-image`)
+
+Single-cluster chambers can run additional Kueue extension controllers (such as custom `AdmissionCheck` controllers) alongside Kueue via repeatable `--extension <path>` (`ChamberExtension` YAML or directory containing `extension.yaml`) and `--extension-image [EXT:]DEPLOYMENT[/CONTAINER]=IMAGE` flags:
+
+```bash
+# Replay a saturation scenario with the self-contained mock AdmissionCheck extension:
+python3 deploy/scripts/testrunner.py \
+  testscenarios/self-tests/st02-100pct-full-cluster-saturation \
+  --extension examples/extensions/mock-admission-check \
+  --resource-profile small --speedup 2
+
+# Override an extension controller image with a local Docker build (auto-staged into kwok-registry):
+python3 deploy/scripts/testrunner.py testscenarios/demo \
+  --extension /path/to/my-extension \
+  --extension-image my-controller=my-local-controller:dev
+```
+
+See [`examples/extensions/mock-admission-check/README.md`](examples/extensions/mock-admission-check/README.md) and [`TESTRUNNER.md`](TESTRUNNER.md) for the `ChamberExtension` schema (`crds`, `manifests`, `deployments`, `admissionChecks`, `metrics`).
 
 ### 3. Run the Standalone Synthetic Demo (`deploy/scripts/demo.py`)
 

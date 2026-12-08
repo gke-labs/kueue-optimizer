@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
@@ -195,7 +196,12 @@ def fetch_pki_from_cluster(chamber_namespace: str, target_pki_dir: Path) -> bool
         ) from exc
 
 
-def generate_adhoc_pki(chamber_namespace: str, target_pki_dir: Path) -> None:
+def generate_adhoc_pki(
+    chamber_namespace: str,
+    target_pki_dir: Path,
+    *,
+    extra_sans: Sequence[str] = (),
+) -> None:
     """Generate ad-hoc CA & admin keypair, certificates, kubeconfigs, and token.csv via openssl."""
     target_pki_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(target_pki_dir, 0o700)
@@ -252,6 +258,60 @@ def generate_adhoc_pki(chamber_namespace: str, target_pki_dir: Path) -> None:
             stderr=subprocess.DEVNULL,
         )
 
+        extra_san_lines = []
+        base_dns_names = {
+            "kubernetes",
+            "kubernetes.default",
+            "kubernetes.default.svc",
+            "kubernetes.default.svc.cluster.local",
+            apiserver_svc,
+            f"{apiserver_svc}.{chamber_namespace}",
+            f"{apiserver_svc}.{chamber_namespace}.svc",
+            f"{apiserver_svc}.{chamber_namespace}.svc.cluster.local",
+            controller_svc,
+            f"{controller_svc}.{chamber_namespace}",
+            f"{controller_svc}.{chamber_namespace}.svc",
+            f"{controller_svc}.{chamber_namespace}.svc.cluster.local",
+            kueue_svc,
+            f"{kueue_svc}.{chamber_namespace}",
+            f"{kueue_svc}.{chamber_namespace}.svc",
+            f"{kueue_svc}.{chamber_namespace}.svc.cluster.local",
+            "kueue-webhook-service",
+            "kueue-webhook-service.kueue-system",
+            "kueue-webhook-service.kueue-system.svc",
+            "kueue-webhook-service.kueue-system.svc.cluster.local",
+            "kueue-visibility-server",
+            "kueue-visibility-server.kueue-system",
+            "kueue-visibility-server.kueue-system.svc",
+            "kueue-visibility-server.kueue-system.svc.cluster.local",
+            "kueue-controller-manager-metrics-service",
+            "kueue-controller-manager-metrics-service.kueue-system",
+            "kueue-controller-manager-metrics-service.kueue-system.svc",
+            "kueue-controller-manager-metrics-service.kueue-system.svc.cluster.local",
+            jobset_svc,
+            f"{jobset_svc}.{chamber_namespace}",
+            f"{jobset_svc}.{chamber_namespace}.svc",
+            f"{jobset_svc}.{chamber_namespace}.svc.cluster.local",
+            "jobset-webhook-service",
+            "jobset-webhook-service.jobset-system",
+            "jobset-webhook-service.jobset-system.svc",
+            "jobset-webhook-service.jobset-system.svc.cluster.local",
+            "jobset-controller-manager-metrics-service",
+            "jobset-controller-manager-metrics-service.jobset-system",
+            "jobset-controller-manager-metrics-service.jobset-system.svc",
+            "jobset-controller-manager-metrics-service.jobset-system.svc.cluster.local",
+            "localhost",
+        }
+        next_dns_idx = 42
+        seen_extra: set[str] = set()
+        for raw_san in extra_sans:
+            san = str(raw_san or "").strip()
+            if san and san not in base_dns_names and san not in seen_extra:
+                seen_extra.add(san)
+                extra_san_lines.append(f"DNS.{next_dns_idx} = {san}")
+                next_dns_idx += 1
+        extra_san_block = ("\n" + "\n".join(extra_san_lines)) if extra_san_lines else ""
+
         admin_cnf = tmp_dir / "admin.cnf"
         admin_cnf.write_text(
             f"""[req]
@@ -304,7 +364,7 @@ DNS.37 = jobset-controller-manager-metrics-service
 DNS.38 = jobset-controller-manager-metrics-service.jobset-system
 DNS.39 = jobset-controller-manager-metrics-service.jobset-system.svc
 DNS.40 = jobset-controller-manager-metrics-service.jobset-system.svc.cluster.local
-DNS.41 = localhost
+DNS.41 = localhost{extra_san_block}
 IP.1 = 127.0.0.1
 IP.2 = 10.0.0.1
 """,
@@ -423,6 +483,7 @@ def ensure_pki_dir(
     prefer_cluster: bool = True,
     *,
     allow_adhoc_fallback: bool = True,
+    extra_sans: Sequence[str] = (),
 ) -> tuple[Path, str]:
     """Ensure PKI files exist in target_pki_dir by picking from cluster or generating ad-hoc."""
     if all((target_pki_dir / k).exists() for k in PKI_REQUIRED_KEYS):
@@ -434,19 +495,25 @@ def ensure_pki_dir(
             f"Could not read Secret/{PKI_SECRET_NAME} from chamber namespace '{chamber_namespace}'; "
             "refusing to substitute untrusted ad-hoc PKI for an already-running chamber."
         )
-    generate_adhoc_pki(chamber_namespace, target_pki_dir)
+    generate_adhoc_pki(chamber_namespace, target_pki_dir, extra_sans=extra_sans)
     return target_pki_dir, "adhoc"
+
+
+def inject_ca_bundle_text(raw_text: str, ca_crt_bytes: bytes) -> tuple[str, bool]:
+    """Substitute `__KWOK_CA_BUNDLE__` and existing `caBundle` fields in YAML/JSON text."""
+    ca_b64 = base64.b64encode(ca_crt_bytes).decode("ascii")
+    text = raw_text.replace(CA_BUNDLE_PLACEHOLDER, ca_b64)
+    text = re.sub(r"(caBundle:\s*)[A-Za-z0-9+/=_]+", rf"\g<1>{ca_b64}", text)
+    text = re.sub(r'("caBundle":\s*")[A-Za-z0-9+/=_]+(")', rf"\g<1>{ca_b64}\g<2>", text)
+    return text, text != raw_text
 
 
 def inject_ca_bundle_into_manifests(manifests_dir: Path, ca_crt_bytes: bytes) -> None:
     """Inject base64-encoded CA certificate into webhook/CRD caBundle fields in manifests_dir."""
-    ca_b64 = base64.b64encode(ca_crt_bytes).decode("ascii")
     for fname in CA_BUNDLE_MANIFEST_FILES:
         fpath = manifests_dir / fname
         if not fpath.exists():
             continue
-        text = fpath.read_text(encoding="utf-8")
-        text = text.replace(CA_BUNDLE_PLACEHOLDER, ca_b64)
-        text = re.sub(r"(caBundle:\s*)[A-Za-z0-9+/=_]+", rf"\g<1>{ca_b64}", text)
-        text = re.sub(r'("caBundle":\s*")[A-Za-z0-9+/=_]+(")', rf"\g<1>{ca_b64}\g<2>", text)
+        raw_text = fpath.read_text(encoding="utf-8")
+        text, _ = inject_ca_bundle_text(raw_text, ca_crt_bytes)
         fpath.write_text(text, encoding="utf-8")

@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import atexit
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -52,6 +52,14 @@ from chamber.constants import (
     DEPLOY_DIR,
     SCRIPT_DIR,
     validate_dns_label,
+)
+from chamber.extensions import (
+    ChamberExtensionSpec,
+    collect_extension_pki_sans,
+    patch_kustomization_extensions,
+    patch_prometheus_extension_scrapes,
+    render_extension_host_manifests,
+    substitute_ca_bundle_in_docs,
 )
 from chamber.k8s_client import ChamberK8sClientMixin
 from chamber.manifests import (
@@ -263,6 +271,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         kueue_resources_config: dict[str, Any] | None = None,
         manage_jobs_without_queue_name: bool | None = None,
         kueue_integrations_frameworks: list[str] | tuple[str, ...] | str | None = None,
+        extensions: Sequence[ChamberExtensionSpec] = (),
     ) -> None:
         self.chamber_namespace = validate_dns_label(chamber_namespace, "chamber namespace")
         self.workload_namespace = validate_dns_label(workload_namespace, "workload namespace")
@@ -276,6 +285,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         self.kueue_image = (kueue_image or "").strip() or None
         self.kueue_build_dir = Path(kueue_build_dir).resolve() if kueue_build_dir else None
         self._resolved_kueue_image: str | None = None
+        self.extensions: tuple[ChamberExtensionSpec, ...] = tuple(extensions)
+        self._resolved_extension_images: dict[str, str] = {}
         self._skip_kueue_build: bool = False
         self._registry_port_resolved: bool = False
         self.enable_fair_sharing = bool(enable_fair_sharing)
@@ -322,6 +333,19 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
     def created_namespace_in_this_run(self) -> bool:
         """True only when this ChamberManager instance created a previously absent namespace during apply."""
         return self._created_namespace_in_this_run
+
+    @property
+    def extension_deployment_names(self) -> tuple[str, ...]:
+        """Host Deployment names belonging to loaded ChamberExtensions."""
+        return tuple(d for ext in self.extensions for d in ext.deployment_names)
+
+    @property
+    def health_components(self) -> dict[str, str]:
+        """Map component/key -> Deployment name monitored during chamber replay health checks."""
+        comps = dict(CHAMBER_CORE_HEALTH_COMPONENTS)
+        for dep in self.extension_deployment_names:
+            comps.setdefault(dep, dep)
+        return comps
 
     def _inspect_chamber_namespace(self, *, action: str, refuse_prefix: str) -> dict[str, Any] | None:
         """Fetch target host namespace JSON and verify chamber ownership; return None if NotFound."""
@@ -491,11 +515,13 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         if self._tmp_pki_dir is None or not self._tmp_pki_dir.exists():
             self._tmp_pki_dir = Path(tempfile.mkdtemp(prefix="kueue-optimizer-pki-"))
             self._ssl_ctx = None
+        extra_sans = collect_extension_pki_sans(self.extensions, self.chamber_namespace)
         _, source = ensure_pki_dir(
             chamber_namespace=self.chamber_namespace,
             target_pki_dir=self._tmp_pki_dir,
             prefer_cluster=prefer_cluster,
             allow_adhoc_fallback=allow_adhoc_fallback,
+            extra_sans=extra_sans,
         )
         if self._pki_source is None:
             self._pki_source = source
@@ -593,6 +619,31 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             self._patch_kustomize_kueue_image(base_dst, active_kueue_img)
 
         self._patch_chamber_resource_profile(base_dst, self.resource_profile)
+
+        if self.extensions:
+            ext_resource_files: list[str] = []
+            ext_crd_cms: list[tuple[str, str]] = []
+            for ext in self.extensions:
+                rendered_docs = render_extension_host_manifests(
+                    ext,
+                    resolved_images=self._resolved_extension_images,
+                )
+                ext_rel = f"ext-{ext.name}.yaml"
+                if rendered_docs:
+                    (base_dst / ext_rel).write_text(docs_to_pretty_yaml(rendered_docs), encoding="utf-8")
+                    ext_resource_files.append(ext_rel)
+                if ext.crd_docs:
+                    crd_rel = f"manifests/ext-{ext.name}-crds.yaml"
+                    crd_path = base_dst / crd_rel
+                    crd_path.parent.mkdir(parents=True, exist_ok=True)
+                    crd_path.write_text(docs_to_pretty_yaml(list(ext.crd_docs)), encoding="utf-8")
+                    ext_crd_cms.append((f"ext-{ext.name}-crds", crd_rel))
+            patch_kustomization_extensions(
+                base_dst / "kustomization.yaml",
+                ext_resource_files,
+                ext_crd_cms,
+            )
+            patch_prometheus_extension_scrapes(base_dst / "config" / "prometheus.yaml", self.extensions)
 
         if include_overlays:
             overlays_dst = self._tmp_deploy_dir / "overlays"
@@ -829,6 +880,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         _check_cancelled()
         self._prepare_adhoc_kueue_image_before_deploy()
         _check_cancelled()
+        self._resolved_extension_images = self._prepare_extension_images_before_deploy()
+        _check_cancelled()
         base_dst = self.prepare_tmp_deploy_dir(initial_nodes=initial_nodes, check_cluster_ports=False)
         _check_cancelled()
         pki_note = "cluster Secret/kwok-pki" if self._pki_source == "cluster" else "ad-hoc generated PKI"
@@ -865,11 +918,16 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             if self.resource_profile != DEFAULT_RESOURCE_PROFILE
             else ""
         )
+        ext_note = (
+            f", Extensions: [{', '.join(ext.name for ext in self.extensions)}]"
+            if self.extensions
+            else ""
+        )
         print(
             f"==> Preparing & deploying chamber into host cluster namespace '{self.chamber_namespace}' "
             f"(PKI: {pki_note}, Registry: localhost:{self.registry_port} [RAM {self.registry_memory_limit}], "
-            f"Kueue: {kueue_img_note}, FairSharing: {fs_note}{afs_note}{wfpr_note}{mk_note}{fg_note}{rp_note}, "
-            f"Prometheus scrape: {self.scrape_interval})...",
+            f"Kueue: {kueue_img_note}, FairSharing: {fs_note}{afs_note}{wfpr_note}{mk_note}{fg_note}{rp_note}"
+            f"{ext_note}, Prometheus scrape: {self.scrape_interval})...",
             flush=True,
         )
         _check_cancelled()
@@ -902,14 +960,148 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                 return
             self._wait_for_deployment_rollout_cancellable(dep, cancel_event=eff_cancel, timeout_sec=300.0)
 
-        with ThreadPoolExecutor(max_workers=len(CHAMBER_DEPLOYMENTS)) as pool:
-            futs = [pool.submit(_wait_one_deployment, dep) for dep in CHAMBER_DEPLOYMENTS]
+        target_deployments = list(CHAMBER_DEPLOYMENTS) + [
+            f"deployment/{dep_name}" for dep_name in self.extension_deployment_names
+        ]
+        with ThreadPoolExecutor(max_workers=len(target_deployments)) as pool:
+            futs = [pool.submit(_wait_one_deployment, dep) for dep in target_deployments]
             try:
                 for fut in as_completed(futs):
                     fut.result()
             except BaseException:
                 local_cancel.set()
                 raise
+
+    def verify_extension_deployments_present(self) -> None:
+        """Verify all expected extension Deployments exist and are ready when reusing a chamber."""
+        if not self.extensions:
+            return
+        missing: list[str] = []
+        not_ready: list[str] = []
+        for dep_name in self.extension_deployment_names:
+            proc = self.host_kubectl(
+                ["-n", self.chamber_namespace, "get", "deployment", dep_name, "-o", "json"],
+                check=False,
+                timeout=20.0,
+            )
+            if proc.returncode != 0 or not proc.stdout:
+                missing.append(dep_name)
+                continue
+            try:
+                dep_obj = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                not_ready.append(dep_name)
+                continue
+            if not _is_deployment_ready(dep_obj):
+                not_ready.append(dep_name)
+        if missing or not_ready:
+            parts: list[str] = []
+            if missing:
+                parts.append(f"missing: {', '.join(missing)}")
+            if not_ready:
+                parts.append(f"unready: {', '.join(not_ready)}")
+            raise RuntimeError(
+                f"Reused chamber '{self.chamber_namespace}' is missing or has unready extension "
+                f"Deployment(s) ({'; '.join(parts)}). Re-run without --skip-chamber-deploy so "
+                "extensions are deployed into the chamber."
+            )
+
+    def apply_extension_virtual_resources(self, timeout_sec: float = 90.0) -> None:
+        """Install extension CRDs and virtual manifests into kwok-kube-apiserver and wait for AdmissionChecks."""
+        if not self.extensions:
+            return
+        self.ensure_kwok_connection()
+
+        all_crd_docs: list[dict[str, Any]] = []
+        all_crd_names: list[str] = []
+        all_manifest_docs: list[dict[str, Any]] = []
+        all_ac_names: list[str] = []
+        for ext in self.extensions:
+            all_crd_docs.extend(ext.crd_docs)
+            all_crd_names.extend(ext.crd_names)
+            all_manifest_docs.extend(ext.manifest_docs)
+            for ac_name in ext.admission_check_names:
+                if ac_name not in all_ac_names:
+                    all_ac_names.append(ac_name)
+
+        if all_crd_docs:
+            print(
+                f"==> Ensuring {len(all_crd_names)} extension CRD(s) on virtual kwok-kube-apiserver...",
+                flush=True,
+            )
+            self.kwok_kubectl(
+                ["apply", "--server-side", "--force-conflicts", "-f", "-"],
+                input_text=docs_to_pretty_yaml(all_crd_docs),
+            )
+            self.wait_for_crds(required_crds=tuple(all_crd_names), timeout_sec=timeout_sec)
+
+        if all_manifest_docs:
+            pki_dir = self.ensure_pki(prefer_cluster=True)
+            ca_pem = (pki_dir / "ca.crt").read_bytes()
+            patched_docs = substitute_ca_bundle_in_docs(all_manifest_docs, ca_pem)
+            print(
+                f"==> Applying {len(patched_docs)} extension virtual manifest(s) to kwok-kube-apiserver...",
+                flush=True,
+            )
+            self.kwok_kubectl(
+                ["apply", "--server-side", "--force-conflicts", "-f", "-"],
+                input_text=docs_to_pretty_yaml(patched_docs),
+            )
+
+        if not all_ac_names:
+            return
+
+        print(
+            f"==> Waiting for extension AdmissionCheck(s) to become Active: {', '.join(all_ac_names)}...",
+            flush=True,
+        )
+        req_ac = set(all_ac_names)
+        last_ac_map: dict[str, dict[str, Any]] = {}
+        wait_start = time.monotonic()
+        deadline = wait_start + timeout_sec
+        while time.monotonic() < deadline:
+            st, raw = self.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/admissionchecks")
+            if st == 200 and raw:
+                items = json.loads(raw.decode("utf-8")).get("items") or []
+                last_ac_map = {str((it.get("metadata") or {}).get("name") or ""): it for it in items}
+                active = {
+                    name
+                    for name, it in last_ac_map.items()
+                    if any(
+                        c.get("type") == "Active" and c.get("status") == "True"
+                        for c in (it.get("status") or {}).get("conditions") or []
+                    )
+                }
+                if req_ac.issubset(active):
+                    return
+            waited = time.monotonic() - wait_start
+            time.sleep(0.1 if waited < 2.0 else (0.25 if waited < 5.0 else 0.5))
+
+        diag_parts: list[str] = []
+        for ac_name in sorted(req_ac):
+            obj = last_ac_map.get(ac_name)
+            if obj is None:
+                diag_parts.append(f"AdmissionCheck/{ac_name}: missing")
+                continue
+            cond = next(
+                (
+                    c
+                    for c in ((obj.get("status") or {}).get("conditions") or [])
+                    if isinstance(c, dict) and c.get("type") == "Active"
+                ),
+                None,
+            )
+            if cond is None:
+                diag_parts.append(f"AdmissionCheck/{ac_name}: Active condition not yet reported")
+            else:
+                diag_parts.append(
+                    f"AdmissionCheck/{ac_name}: status={cond.get('status')}, "
+                    f"reason={cond.get('reason', '')}, message={cond.get('message', '')}"
+                )
+        raise RuntimeError(
+            "Timed out waiting for extension AdmissionCheck(s) to become Active: "
+            + "; ".join(diag_parts)
+        )
 
     def write_local_kubeconfig(
         self,
@@ -1186,7 +1378,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         components: dict[str, str] | None = None,
     ) -> ChamberHealthSnapshot:
         """Query host-cluster Pods in this chamber namespace and summarize readiness and restarts."""
-        target_components = dict(CHAMBER_CORE_HEALTH_COMPONENTS if components is None else components)
+        target_components = dict(self.health_components if components is None else components)
         try:
             proc = self.host_kubectl(
                 ["-n", self.chamber_namespace, "get", "pods", "-o", "json"],

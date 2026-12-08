@@ -1051,6 +1051,43 @@ def delete_workflow_and_children(
             time.sleep(0.1)
 
 
+def _cq_applicable_admission_checks(
+    cq_doc: dict[str, Any] | None,
+    assigned_flavors: set[str] | None = None,
+) -> list[str]:
+    """Return ordered AdmissionCheck names applicable to a Workload given its CQ and assigned flavors."""
+    if not isinstance(cq_doc, dict):
+        return []
+    cq_spec = cq_doc.get("spec")
+    if not isinstance(cq_spec, dict):
+        return []
+    names: list[str] = []
+    seen: set[str] = set()
+    raw_ac = cq_spec.get("admissionChecks")
+    if isinstance(raw_ac, list):
+        for item in raw_ac:
+            ac_name = str(item or "").strip()
+            if ac_name and ac_name not in seen:
+                seen.add(ac_name)
+                names.append(ac_name)
+    for acs_key in ("admissionChecksStrategy", "admissionCheckStrategy"):
+        raw_acs = cq_spec.get(acs_key)
+        if not isinstance(raw_acs, dict):
+            continue
+        for entry in raw_acs.get("admissionChecks") or []:
+            if not isinstance(entry, dict) or not entry.get("name"):
+                continue
+            ac_name = str(entry["name"]).strip()
+            if not ac_name or ac_name in seen:
+                continue
+            on_flavors = [str(f).strip() for f in (entry.get("onFlavors") or []) if str(f).strip()]
+            if on_flavors and assigned_flavors is not None and not (set(on_flavors) & assigned_flavors):
+                continue
+            seen.add(ac_name)
+            names.append(ac_name)
+    return names
+
+
 def _stamp_initial_workloads_for_bootstrap(
     initial_workloads: list[InitialWorkloadPodGroup],
     *,
@@ -1091,6 +1128,40 @@ def _stamp_initial_workloads_for_bootstrap(
                     "observedGeneration": 1,
                 }
             )
+        assigned_flavors = {
+            str(fn)
+            for psa in ((st_copy.get("admission") or {}).get("podSetAssignments") or [])
+            if isinstance(psa, dict)
+            for fn in ((psa.get("flavors") or {}).values())
+            if fn
+        }
+        applicable_checks = _cq_applicable_admission_checks(
+            getattr(w, "cq_doc", None),
+            assigned_flavors=assigned_flavors,
+        )
+        if applicable_checks:
+            existing_ac = {
+                str(entry.get("name") or ""): entry
+                for entry in (st_copy.get("admissionChecks") or [])
+                if isinstance(entry, dict) and entry.get("name")
+            }
+            ac_states: list[dict[str, Any]] = []
+            for ac_name in applicable_checks:
+                prev = existing_ac.get(ac_name)
+                if isinstance(prev, dict) and prev.get("state") == "Ready":
+                    entry_copy = dict(prev)
+                    entry_copy["lastTransitionTime"] = wl_ts
+                    ac_states.append(entry_copy)
+                else:
+                    ac_states.append(
+                        {
+                            "name": ac_name,
+                            "state": "Ready",
+                            "lastTransitionTime": wl_ts,
+                            "message": "Pre-admitted at t0",
+                        }
+                    )
+            st_copy["admissionChecks"] = ac_states
         stamped_pairs.append((w.workload_manifest, st_copy))
     return stamped_pairs
 
@@ -1245,7 +1316,7 @@ def _build_single_pod_deployment_workload_status(
         if ta is not None:
             psa["topologyAssignment"] = ta
 
-    return {
+    status_doc: dict[str, Any] = {
         "admission": {
             "clusterQueue": idep.cluster_queue_name,
             "podSetAssignments": [psa],
@@ -1277,6 +1348,21 @@ def _build_single_pod_deployment_workload_status(
             },
         ],
     }
+    applicable_checks = _cq_applicable_admission_checks(
+        getattr(idep, "cq_doc", None),
+        assigned_flavors=set(flavors_map.values()),
+    )
+    if applicable_checks:
+        status_doc["admissionChecks"] = [
+            {
+                "name": ac_name,
+                "state": "Ready",
+                "lastTransitionTime": wl_ts,
+                "message": "Pre-admitted at t0",
+            }
+            for ac_name in applicable_checks
+        ]
+    return status_doc
 
 
 # Finite t0 Pods carry this annotation from bootstrap until the replay clock starts, and
@@ -1817,7 +1903,57 @@ def apply_scenario_queues_and_wait(
                 return t0_pods_started_mono
         waited = time.monotonic() - wait_start
         time.sleep(0.1 if waited < 2.0 else (0.25 if waited < 5.0 else 0.5))
-    raise RuntimeError("Timed out waiting for ClusterQueues and LocalQueues to become Active")
+
+    diag_parts: list[str] = []
+    st_cq, raw_cq = mgr.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/clusterqueues")
+    if st_cq == 200 and raw_cq:
+        cq_by_n = {
+            str((it.get("metadata") or {}).get("name") or ""): it
+            for it in json.loads(raw_cq.decode("utf-8")).get("items", [])
+        }
+        for cq_n in sorted(cq_names):
+            obj = cq_by_n.get(cq_n)
+            cond = next(
+                (
+                    c
+                    for c in (((obj or {}).get("status") or {}).get("conditions") or [])
+                    if isinstance(c, dict) and c.get("type") == "Active"
+                ),
+                None,
+            )
+            if not (cond and cond.get("status") == "True"):
+                diag_parts.append(
+                    f"ClusterQueue/{cq_n}: "
+                    + (
+                        f"status={cond.get('status')}, reason={cond.get('reason', '')}, message={cond.get('message', '')}"
+                        if cond
+                        else ("missing" if obj is None else "Active condition unset")
+                    )
+                )
+    st_ac, raw_ac = mgr.api_request("GET", "/apis/kueue.x-k8s.io/v1beta2/admissionchecks")
+    if st_ac == 200 and raw_ac:
+        for ac_it in json.loads(raw_ac.decode("utf-8")).get("items", []):
+            ac_n = str((ac_it.get("metadata") or {}).get("name") or "")
+            ac_cond = next(
+                (
+                    c
+                    for c in ((ac_it.get("status") or {}).get("conditions") or [])
+                    if isinstance(c, dict) and c.get("type") == "Active"
+                ),
+                None,
+            )
+            if not (ac_cond and ac_cond.get("status") == "True"):
+                diag_parts.append(
+                    f"AdmissionCheck/{ac_n}: "
+                    + (
+                        f"status={ac_cond.get('status')}, reason={ac_cond.get('reason', '')}, "
+                        f"message={ac_cond.get('message', '')}"
+                        if ac_cond
+                        else "Active condition unset"
+                    )
+                )
+    diag_suffix = f" ({'; '.join(diag_parts)})" if diag_parts else ""
+    raise RuntimeError(f"Timed out waiting for ClusterQueues and LocalQueues to become Active{diag_suffix}")
 
 
 def cleanup_scenario_workloads(mgr: ChamberManager, bundle: ScenarioBundle) -> None:
