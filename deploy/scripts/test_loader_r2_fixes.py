@@ -2573,5 +2573,725 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
             )
 
 
+class TestRunnerLoaderR4Fixes(unittest.TestCase):
+    """Regression tests for Round 4 loader, validation, outline, controller_config, and scraper_proc fixes."""
+
+    def test_r4_validation_restart_policy_zero_replicas_name_dedup_runtimeclass_and_node_extras(self) -> None:
+        from runner import validation as val_mod
+
+        # B1: Force restartPolicy="Never" on translated LWS/RayCluster/RayJob -> JobSet inner Jobs.
+        lws_obj = {
+            "apiVersion": "leaderworkerset.x-k8s.io/v1",
+            "kind": "LeaderWorkerSet",
+            "metadata": {"name": "lws-always", "namespace": "ns1", "labels": {"kueue.x-k8s.io/queue-name": "lq1"}},
+            "spec": {
+                "replicas": 1,
+                "leaderWorkerTemplate": {
+                    "size": 2,
+                    "leaderTemplate": {
+                        "spec": {
+                            "restartPolicy": "Always",
+                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1"}}}],
+                        }
+                    },
+                    "workerTemplate": {
+                        "spec": {
+                            "restartPolicy": "Always",
+                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1"}}}],
+                        }
+                    },
+                },
+            },
+        }
+        lws_sanitized, lws_pods = _inject_pod_execution_time_and_sanitize_workflow(
+            lws_obj, "10s", 10.0, 10.0, local_queue_name="lq1"
+        )
+        self.assertEqual(lws_sanitized["kind"], "JobSet")
+        self.assertEqual(lws_pods, 2)
+        for rj in lws_sanitized["spec"]["replicatedJobs"]:
+            self.assertEqual(rj["template"]["spec"]["template"]["spec"]["restartPolicy"], "Never")
+
+        # B9 & B10: RayCluster with replicas==0 worker group + colliding worker group names ("head", "wg1", "wg1").
+        ray_obj = {
+            "apiVersion": "ray.io/v1",
+            "kind": "RayCluster",
+            "metadata": {"name": "rc-zero-dup", "namespace": "ns1", "labels": {"kueue.x-k8s.io/queue-name": "lq1"}},
+            "spec": {
+                "headGroupSpec": {
+                    "template": {
+                        "spec": {
+                            "restartPolicy": "Always",
+                            "containers": [{"name": "h", "image": "pause", "resources": {"requests": {"cpu": "1"}}}],
+                        }
+                    }
+                },
+                "workerGroupSpecs": [
+                    {
+                        "groupName": "zero-group",
+                        "replicas": 0,
+                        "template": {
+                            "spec": {"containers": [{"name": "w", "image": "pause", "resources": {"requests": {"cpu": "1"}}}]}
+                        },
+                    },
+                    {
+                        "groupName": "head",
+                        "replicas": 1,
+                        "template": {
+                            "spec": {
+                                "restartPolicy": "Always",
+                                "containers": [{"name": "w", "image": "pause", "resources": {"requests": {"cpu": "1"}}}],
+                            }
+                        },
+                    },
+                    {
+                        "groupName": "wg-alpha-long-prefix-a",
+                        "replicas": 1,
+                        "template": {
+                            "spec": {"containers": [{"name": "w", "image": "pause", "resources": {"requests": {"cpu": "1"}}}]}
+                        },
+                    },
+                    {
+                        "groupName": "wg-alpha-long-prefix-b",
+                        "replicas": 1,
+                        "template": {
+                            "spec": {"containers": [{"name": "w", "image": "pause", "resources": {"requests": {"cpu": "1"}}}]}
+                        },
+                    },
+                ],
+            },
+        }
+        ray_sanitized, ray_pods = _inject_pod_execution_time_and_sanitize_workflow(
+            ray_obj, "10s", 10.0, 10.0, local_queue_name="lq1"
+        )
+        self.assertEqual(ray_sanitized["kind"], "JobSet")
+        self.assertEqual(ray_pods, 4)  # 1 head + 0 (zero-group) + 1 + 1 + 1
+        rj_names = [rj["name"] for rj in ray_sanitized["spec"]["replicatedJobs"]]
+        self.assertEqual(len(rj_names), len(set(rj_names)), f"colliding replicatedJob names: {rj_names}")
+        self.assertNotIn("zero-group", rj_names)
+        for rj in ray_sanitized["spec"]["replicatedJobs"]:
+            self.assertEqual(rj["template"]["spec"]["template"]["spec"]["restartPolicy"], "Never")
+
+        # B9: LWS with explicit replicas == 0 produces 0 pods.
+        lws_zero = dict(lws_obj)
+        lws_zero["spec"] = dict(lws_obj["spec"], replicas=0)
+        lws_zero_san, lws_zero_pods = _inject_pod_execution_time_and_sanitize_workflow(
+            lws_zero, "10s", 10.0, 10.0, local_queue_name="lq1"
+        )
+        self.assertEqual(lws_zero_pods, 0)
+        self.assertEqual(lws_zero_san["spec"]["replicatedJobs"][0]["replicas"], 0)
+
+        # B11: Distinct pod spec.overhead maps to distinct RuntimeClass names & manifests.
+        j_ov1 = _job_obj("j-ov1", suspend=True)
+        j_ov1["spec"]["template"]["spec"]["overhead"] = {"cpu": "250m", "memory": "256Mi"}
+        j_ov2 = _job_obj("j-ov2", suspend=True)
+        j_ov2["spec"]["template"]["spec"]["overhead"] = {"cpu": "500m", "memory": "1Gi"}
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(j_ov1, offset=1.0, wl_state="NotAdmitted", lq="lq1"),
+                    _wf_ev(j_ov2, offset=2.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-ov1", "j-ov1", offset=1.0, ev_type="FullExecution", duration_sec=10.0),
+                    _exec_ev("wl-ov2", "j-ov2", offset=2.0, ev_type="FullExecution", duration_sec=10.0),
+                ],
+            )
+            b_ov = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            rc_names = [
+                w.manifest["spec"]["template"]["spec"]["runtimeClassName"]
+                for w in b_ov.scheduled_workflows
+            ]
+            self.assertEqual(len(set(rc_names)), 2, f"expected distinct RuntimeClasses, got {rc_names}")
+            rc_docs = {
+                d["metadata"]["name"]: d
+                for d in b_ov.prereq_and_queue_docs
+                if d.get("kind") == "RuntimeClass"
+            }
+            self.assertEqual(set(rc_names), set(rc_docs.keys()))
+            self.assertEqual(rc_docs[rc_names[0]]["overhead"]["podFixed"]["cpu"], "250m")
+            self.assertEqual(rc_docs[rc_names[1]]["overhead"]["podFixed"]["cpu"], "500m")
+
+        # B18 & B26: Secondary extended resources preserved in node-extra-resources; podCIDR valid for huge node_idx.
+        node_payload = {
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "n-multi-res", "labels": {"kubernetes.io/hostname": "n-multi-res"}},
+            "status": {
+                "capacity": {
+                    "cpu": "64",
+                    "memory": "256Gi",
+                    "pods": "110",
+                    "nvidia.com/gpu": "8",
+                    "rdma/hca_shared": "4",
+                    "ephemeral-storage": "500Gi",
+                },
+                "allocatable": {
+                    "cpu": "64",
+                    "memory": "256Gi",
+                    "pods": "110",
+                    "nvidia.com/gpu": "8",
+                    "rdma/hca_shared": "4",
+                    "ephemeral-storage": "500Gi",
+                },
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        }
+        prep_node = val_mod._prepare_node_manifest(node_payload, node_idx=50000)
+        anns = prep_node["metadata"]["annotations"]
+        self.assertEqual(anns["kueue-optimizer.gke.io/node-accel-resource"], "nvidia.com/gpu")
+        extra_res = json.loads(anns["kueue-optimizer.gke.io/node-extra-resources"])
+        self.assertEqual(extra_res.get("rdma/hca_shared"), "4")
+        self.assertEqual(extra_res.get("ephemeral-storage"), "500Gi")
+        cidr = prep_node["spec"]["podCIDR"]
+        octets = [int(x) for x in cidr.split("/")[0].split(".")]
+        self.assertTrue(all(0 <= o <= 255 for o in octets), f"invalid IPv4 podCIDR: {cidr}")
+
+        # B24: _patch_pod_spec handles "limits": None without crashing when mirroring extended resources.
+        job_null_limits = _job_obj("j-null-lim", suspend=True)
+        job_null_limits["spec"]["template"]["spec"]["containers"][0]["resources"] = {
+            "requests": {"cpu": "1", "nvidia.com/gpu": "2"},
+            "limits": None,
+        }
+        patched_lim, _ = _inject_pod_execution_time_and_sanitize_workflow(
+            job_null_limits, "10s", 10.0, 10.0, local_queue_name="lq1"
+        )
+        self.assertEqual(
+            patched_lim["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["nvidia.com/gpu"],
+            "2",
+        )
+
+    def test_r4_noexecute_taint_tolerations_on_t0_and_post_t0_pods(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            node = _node_ev("n-tainted", cpu="16", mem="64Gi")
+            node["payload"]["spec"] = {
+                "taints": [
+                    {"key": "cloud.google.com/gke-spot", "value": "true", "effect": "NoExecute"},
+                    {"key": "node.kubernetes.io/not-ready", "effect": "NoExecute"},
+                ]
+            }
+            unmanaged = _pod_infra_ev("unmanaged-pods-n-tainted", ns="infra-pods", placement="n-tainted", cpu="2")
+            unmanaged["payload"]["aggregatedPodCount"] = 3
+            post_infra = _pod_infra_ev("late-sys-pod", ns="infra-pods", placement="n-tainted", offset=15.0, cpu="1")
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [node, _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1"), unmanaged, post_infra],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(_job_obj("j-t0", suspend=False, creation_off=-5.0), offset=0.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-post", suspend=True), offset=5.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-t0", "j-t0", offset=0.0, ev_type="Admitted", duration_sec=30.0),
+                    _exec_ev("wl-post", "j-post", offset=5.0, ev_type="FullExecution", duration_sec=10.0),
+                ],
+            )
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=False)
+            pods_to_check: list[dict[str, Any]] = []
+            self.assertEqual(len(bundle.initial_workloads), 1)
+            pods_to_check.append(bundle.initial_workloads[0].pods[0].manifest)
+            self.assertEqual(len(bundle.initial_pods), 1)
+            pods_to_check.append(bundle.initial_pods[0].manifest)
+            post_pod_events = [ie for ie in bundle.scheduled_infra_events if ie.object_kind == "Pod"]
+            self.assertEqual(len(post_pod_events), 1)
+            pods_to_check.append(post_pod_events[0].manifest)
+
+            for pm in pods_to_check:
+                tols = pm["spec"].get("tolerations") or []
+                keys_noexec = {t.get("key") for t in tols if t.get("effect") == "NoExecute"}
+                self.assertIn("cloud.google.com/gke-spot", keys_noexec, f"missing spot NoExecute toleration on {pm}")
+                self.assertNotIn("node.kubernetes.io/not-ready", keys_noexec)
+                self.assertFalse(
+                    any(t.get("operator") == "Exists" and t.get("effect") == "NoExecute" and not t.get("key") for t in tols),
+                    f"unexpected wildcard NoExecute toleration on {pm}",
+                )
+
+    def test_r4_unmanaged_pods_namespace_preservation_pre_jump_update_and_outline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            agg_new = _pod_infra_ev("unmanaged-pods-n1", ns="infra-pods", placement="n1", offset=0.0, cpu="2")
+            agg_new["payload"]["aggregatedPodCount"] = 12
+            agg_upd = {
+                "timestamp": _ts(5.0),
+                "eventType": "Update",
+                "payload": {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "name": "unmanaged-pods-n1",
+                    "namespace": "infra-pods",
+                    "placement": "n1",
+                    "aggregatedPodCount": 18,
+                    "resourceRequest": {"cpu": "6", "memory": "12Gi"},
+                },
+            }
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="16", mem="64Gi"), _ns_ev("team-a"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "team-a", "cq1"), agg_new, agg_upd],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [_wf_ev(_job_obj("j-1", ns="team-a", suspend=True), offset=10.0, wl_state="NotAdmitted", lq="lq1")],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [_exec_ev("wl-1", "j-1", ns="team-a", offset=10.0, ev_type="FullExecution", duration_sec=10.0)],
+            )
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True, override_workload_namespace="team-x")
+            self.assertEqual(len(bundle.initial_pods), 1)
+            ipod = bundle.initial_pods[0]
+            self.assertEqual(ipod.namespace, "infra-pods")
+            self.assertEqual(
+                ipod.manifest["metadata"]["annotations"].get("kueue-optimizer.gke.io/original-namespace"),
+                "infra-pods",
+            )
+            self.assertEqual(ipod.resource_request.get("cpu"), "6")
+            self.assertEqual(ipod.aggregated_pod_count, 18)
+            self.assertEqual(
+                ipod.manifest["metadata"]["annotations"].get("kueue-optimizer.gke.io/aggregated-pod-count"),
+                "18",
+            )
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                outline_mod.print_scenario_outline(bundle, speedup=1.0)
+            out = buf.getvalue()
+            self.assertIn("18 running pod(s)", out)
+            self.assertIn("Pods=18/110", out)
+            self.assertIn("1 per-node aggregate(s)", out)
+
+    def test_r4_t0_end_epoch_preempted_finished_interruption_order_and_prestart_cancel(self) -> None:
+        # B5: Multi-preemption pre-start re-admission uses latest pre-start admission (50s, not min 10s).
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="16", mem="64Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(_job_obj("j-multi", suspend=False, creation_off=5.0), offset=10.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-start", suspend=True), offset=60.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-multi", "j-multi", offset=10.0, ev_type="Admitted"),
+                    _exec_ev("wl-multi", "j-multi", offset=20.0, ev_type="PartialExecution", duration_sec=5.0),
+                    _exec_ev("wl-multi", "j-multi", offset=50.0, ev_type="Admitted"),
+                    _exec_ev("wl-multi", "j-multi", offset=80.0, ev_type="FullExecution", duration_sec=30.0),
+                    _exec_ev("wl-start", "j-start", offset=60.0, ev_type="FullExecution", duration_sec=10.0),
+                ],
+            )
+            b_multi = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(len(b_multi.initial_workloads), 1)
+            # active_adm_ep=50, full_end_epoch=80, effective_start=60 -> remaining=20s (not 0.1s!).
+            self.assertAlmostEqual(b_multi.initial_workloads[0].pods[0].remaining_duration_sec, 20.0, places=2)
+
+        # B6: Preempted-then-finished pre-start t0 workload supersedes its preempt_item.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="16", mem="64Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(_job_obj("j-fin", suspend=False, creation_off=0.0), offset=0.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-fin", suspend=True, creation_off=0.0), offset=10.0, ev_type="Update", wl_state="NotAdmitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=50.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-fin", "j-fin", offset=0.0, ev_type="Admitted"),
+                    _exec_ev("wl-fin", "j-fin", offset=10.0, ev_type="PartialExecution", duration_sec=5.0),
+                    _exec_ev("wl-fin", "j-fin", offset=20.0, ev_type="Admitted"),
+                    _exec_ev("wl-fin", "j-fin", offset=30.0, ev_type="FullExecution", duration_sec=10.0),
+                    _exec_ev("wl-later", "j-later", offset=50.0, ev_type="FullExecution", duration_sec=10.0),
+                ],
+            )
+            b_fin = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(b_fin.initial_workloads, [])
+            self.assertEqual([w.name for w in b_fin.scheduled_workflows], ["j-later"])
+
+        # B7: NodeFailure before later Preempted picks earliest epoch; multi-preemption picks latest active epoch.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="16", mem="64Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(_job_obj("j-nf", suspend=False, creation_off=0.0), offset=0.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=100.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            nf_ev = _exec_ev("wl-nf", "j-nf", offset=15.0, ev_type="PartialExecution", duration_sec=5.0)
+            nf_ev["payload"]["interruptionReason"] = "NodeFailure"
+            nf_ev["payload"]["preempted"] = False
+            pr_ev = _exec_ev("wl-nf", "j-nf", offset=45.0, ev_type="PartialExecution", duration_sec=5.0)
+            pr_ev["payload"]["interruptionReason"] = "Preempted"
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-nf", "j-nf", offset=0.0, ev_type="Admitted"),
+                    nf_ev,
+                    _exec_ev("wl-nf", "j-nf", offset=30.0, ev_type="Admitted"),
+                    pr_ev,
+                    _exec_ev("wl-later", "j-later", offset=100.0, ev_type="FullExecution", duration_sec=10.0),
+                ],
+            )
+            b_nf = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            resub = [w for w in b_nf.scheduled_workflows if w.name == "j-nf"]
+            self.assertEqual(len(resub), 1)
+            # Active un-readmitted interruption is at t=45s (not stale t=15s), so raw_offset_from_t0_sec == 45.0.
+            self.assertAlmostEqual(resub[0].raw_offset_from_t0_sec, 45.0, places=2)
+
+        # B8: Pre-start cancelled t0 workload emits NO phantom t=0.0 ScheduledWorkflowDeletion and doesn't stall jump.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="16", mem="64Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(_job_obj("j-cancelled-early", suspend=False, creation_off=0.0), offset=0.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-cancelled-early", suspend=False, creation_off=0.0), offset=5.0, ev_type="Deleted", wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=40.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-ce", "j-cancelled-early", offset=0.0, ev_type="Admitted"),
+                    _exec_ev("wl-later", "j-later", offset=40.0, ev_type="FullExecution", duration_sec=10.0),
+                ],
+            )
+            b_ce = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(b_ce.initial_workloads, [])
+            self.assertEqual(b_ce.scheduled_workflow_deletions, [])
+            self.assertAlmostEqual(b_ce.initial_jump_raw_sec, 40.0, places=2)
+
+    def test_r4_tas_partial_placement_outline_fixes_and_loader_p2s(self) -> None:
+        # B12: Partial empty placement on TAS PodSetAssignment keeps sum(podCounts) == count.
+        node_docs = {
+            "n1": {
+                "metadata": {"name": "n1", "labels": {"kubernetes.io/hostname": "n1", "rack": "r1"}},
+                "status": {"allocatable": {"cpu": "8", "memory": "32Gi"}},
+            }
+        }
+        topo_docs = {
+            "t1": {"metadata": {"name": "t1"}, "spec": {"levels": [{"nodeLabel": "rack"}, {"nodeLabel": "kubernetes.io/hostname"}]}}
+        }
+        rf_docs = {"rf1": {"metadata": {"name": "rf1"}, "spec": {"topologyName": "t1"}}}
+        parsed_tas = _ParsedInfra(
+            nodes_by_name=node_docs,
+            namespaces_by_name={},
+            runtime_classes_by_name={},
+            topologies_by_name=topo_docs,
+            flavors_by_name=rf_docs,
+            cohorts_by_name={},
+            priority_classes_by_name={},
+            cqs_by_name={},
+            lqs_by_key={},
+            pod_new_events={},
+            pod_delete_epochs={},
+        )
+        psa, uses_tas = loader_mod._resolve_podset_assignment_for_group(
+            role_hash="main",
+            count=2,
+            reqs={"cpu": "2", "memory": "4Gi"},
+            placements=["", "n1"],
+            cq_doc={"spec": {"resourceGroups": [{"coveredResources": ["cpu", "memory"], "flavors": [{"name": "rf1"}]}]}},
+            parsed_infra=parsed_tas,
+            scraped_psas=[],
+        )
+        self.assertTrue(uses_tas)
+        self.assertEqual(psa["count"], 2)
+        ta = psa.get("topologyAssignment") or {}
+        total_tas_pods = 0
+        for sl in ta.get("slices", []):
+            pc = sl.get("podCounts") or {}
+            if "universal" in pc:
+                total_tas_pods += int(pc["universal"]) * int(sl.get("domainCount") or 1)
+            elif "individual" in pc:
+                total_tas_pods += sum(int(x) for x in pc["individual"])
+        self.assertEqual(total_tas_pods, 2)
+
+        # B13 & B20: outline handles --interrupted-duration-override with longer historical entry, Cohort without RF/Topo,
+        # unknown node in initial_pods (no -1 idle), and post-t0 LocalQueue mapping.
+        hist_info = WorkloadExecutionInfo(workload_name="wl-hist", namespace="ns1", owner_kind="Job", owner_name="j-hist")
+        hist_info.partial_durations_sec = [50.0]
+        hist_idx = ExecutionTimeIndex()
+        hist_idx.all_workloads.append(hist_info)
+        hist_idx.by_workload_name[("ns1", "wl-hist")] = hist_info
+        ov_cfg = testrunner.parse_interrupted_duration_override("20s")
+        post_lq_ev = loader_mod.ScheduledInfraEvent(
+            target_wall_offset_sec=5.0,
+            seq=1,
+            raw_offset_sec=5.0,
+            raw_offset_from_t0_sec=5.0,
+            event_timestamp=_ts(5.0),
+            event_type="New",
+            object_kind="LocalQueue",
+            name="lq-late",
+            namespace="ns1",
+            manifest={
+                "apiVersion": "kueue.x-k8s.io/v1beta2",
+                "kind": "LocalQueue",
+                "metadata": {"name": "lq-late", "namespace": "ns1"},
+                "spec": {"clusterQueue": "cq1"},
+            },
+        )
+        outline_bundle = loader_mod.ScenarioBundle(
+            scenario_dir=Path("demo"),
+            infra_path=Path("demo/infra.json"),
+            workflows_path=Path("demo/workflows.json"),
+            execution_time_path=Path("demo/execution-time.json"),
+            exec_index=hist_idx,
+            t0_epoch=1000.0,
+            t0_iso="2026-03-01T00:00:00Z",
+            effective_start_epoch=1000.0,
+            effective_start_iso="2026-03-01T00:00:00Z",
+            initial_jump_raw_sec=0.0,
+            initial_jump_wall_sec=0.0,
+            expired_initial_pods_count=0,
+            t_end_epoch=1060.0,
+            t_end_iso="2026-03-01T00:01:00Z",
+            infra_event_count=2,
+            workflow_event_count=0,
+            nodes=[_node_ev("n1")["payload"]],
+            namespaces=[_ns_ev("ns1")["payload"]],
+            prereq_and_queue_docs=[
+                {"kind": "Cohort", "metadata": {"name": "coh-only"}, "spec": {}},
+                _cq_ev("cq1")["payload"],
+            ],
+            initial_pods=[
+                InitialPodSpec(
+                    name="ghost-pod",
+                    namespace="infra-pods",
+                    placement="unknown-node-x",
+                    resource_request={"cpu": "1"},
+                    remaining_duration_sec=100.0,
+                    is_infinite=True,
+                    manifest={"metadata": {"name": "ghost-pod"}},
+                )
+            ],
+            scheduled_workflows=[],
+            skipped_already_admitted_workflows=[],
+            skipped_child_workflows=0,
+            workload_namespaces=["ns1"],
+            primary_workload_namespace="ns1",
+            infra_pods_namespace="infra-pods",
+            cluster_queue_names=["cq1"],
+            queueing_strategy="StrictFIFO",
+            initial_workloads=[],
+            initial_deployments=[],
+            scheduled_infra_events=[post_lq_ev],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            interrupted_duration_multiplier=None,
+            interrupted_duration_override=ov_cfg,
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            outline_mod.print_scenario_outline(outline_bundle, speedup=1.0)
+        out = buf.getvalue()
+        self.assertIn("Cohorts", out)
+        self.assertIn("coh-only", out)
+        self.assertIn("ns1/lq-late", out)
+        self.assertNotIn("-1 idle", out)
+
+        # B15: _apply_missing_duration_policy clamps activeDeadlineSeconds, scopes tier_lq by (ns, lq), handles None annotations.
+        idx_imp = ExecutionTimeIndex()
+        peer_a = WorkloadExecutionInfo(workload_name="w-a", namespace="ns-a", owner_kind="Job", owner_name="p-a", local_queue_name="shared-lq")
+        peer_a.full_duration_sec = 100.0
+        peer_b = WorkloadExecutionInfo(workload_name="w-b", namespace="ns-b", owner_kind="Job", owner_name="p-b", local_queue_name="shared-lq")
+        peer_b.full_duration_sec = 10.0
+        idx_imp.all_workloads.extend([peer_a, peer_b])
+        wf_missing = loader_mod.ScheduledWorkflowItem(
+            target_wall_offset_sec=0.0,
+            seq=0,
+            raw_offset_sec=0.0,
+            raw_offset_from_t0_sec=0.0,
+            event_timestamp=_ts(0.0),
+            object_kind="Job",
+            name="j-miss",
+            namespace="ns-b",
+            local_queue_name="shared-lq",
+            workload_state="NotAdmitted",
+            trigger_reason="initial_not_admitted",
+            execution_duration_sec=5.0,
+            compressed_duration_sec=5.0,
+            indexed_from_execution_time=False,
+            pod_count=1,
+            manifest={
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {"name": "j-miss", "namespace": "ns-b", "annotations": None},
+                "spec": {
+                    "activeDeadlineSeconds": 3,
+                    "parallelism": 1,
+                    "completions": 1,
+                    "template": {"spec": {"containers": [{"name": "c", "image": "pause"}]}},
+                },
+            },
+        )
+        warnings_imp, imputed_cnt = loader_mod._apply_missing_duration_policy(
+            [wf_missing],
+            idx_imp,
+            policy="impute",
+            speedup=1.0,
+            min_pod_duration_sec=0.1,
+            default_exec_sec=30.0,
+            interrupted_duration_multiplier=None,
+            interrupted_duration_override=None,
+        )
+        self.assertEqual(imputed_cnt, 1)
+        self.assertTrue(warnings_imp)
+        self.assertAlmostEqual(wf_missing.execution_duration_sec, 10.0, places=2)
+        self.assertGreaterEqual(wf_missing.manifest["spec"]["activeDeadlineSeconds"], 11)
+
+        # B19: Post-t0 Configuration Deleted does NOT wipe t0 Configuration.
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            cfg_new = {
+                "timestamp": _ts(0.0),
+                "eventType": "New",
+                "payload": {
+                    "apiVersion": "config.kueue.x-k8s.io/v1beta2",
+                    "kind": "Configuration",
+                    "fairSharing": {"enable": True},
+                },
+            }
+            cfg_del = {
+                "timestamp": _ts(30.0),
+                "eventType": "Deleted",
+                "payload": {"apiVersion": "config.kueue.x-k8s.io/v1beta2", "kind": "Configuration"},
+            }
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1"), cfg_new, cfg_del],
+            )
+            _write_jsonl(sc_dir / "workflows.json", [_wf_ev(_job_obj("j1", suspend=True), offset=5.0, wl_state="NotAdmitted", lq="lq1")])
+            _write_jsonl(sc_dir / "execution-time.json", [_exec_ev("w1", "j1", offset=5.0, ev_type="FullExecution", duration_sec=10.0)])
+            b_cfg = load_scenario_bundle(sc_dir, skip_initial_offset=False)
+            self.assertIsNotNone(b_cfg.kueue_configuration)
+            self.assertTrue(b_cfg.kueue_configuration.fair_sharing_enabled)  # type: ignore[union-attr]
+
+        # B21: CLI --wait-for-pods-ready-unscheduled-timeout overrides scenario WaitForPodsReadyUnscheduledTimeout=false.
+        sc_cfg = KueueScenarioConfiguration(
+            raw_doc={},
+            feature_gates={"WaitForPodsReadyUnscheduledTimeout": False},
+        )
+        parser = testrunner.build_arg_parser()
+        cli_args = parser.parse_args(["--wait-for-pods-ready-unscheduled-timeout", "15s"])
+        resolved_cfg = resolve_chamber_controller_config(cli_args, sc_cfg, max_run_seconds=None)
+        self.assertTrue(resolved_cfg.kueue_feature_gates.get("WaitForPodsReadyUnscheduledTimeout"))
+
+    def test_r4_scraper_proc_systemexit_graceful_stop_and_salt_validation(self) -> None:
+        from runner import scraper_proc
+
+        # B14: First SystemExit during proc.wait() must NOT SIGKILL mid-flush; log_fh closed and ready_file unlinked.
+        with tempfile.TemporaryDirectory() as tmp:
+            ready_path = Path(tmp) / "ready"
+            ready_path.write_text("ok", encoding="utf-8")
+            log_path = Path(tmp) / "scraper.log"
+            log_fh = log_path.open("wb")
+
+            wait_calls = 0
+
+            class _FakeProc:
+                def __init__(self) -> None:
+                    self.terminated = False
+                    self.killed = False
+                    self.polled = None
+
+                def poll(self) -> int | None:
+                    return self.polled
+
+                def send_signal(self, _sig: int) -> None:
+                    self.terminated = True
+
+                def terminate(self) -> None:
+                    self.terminated = True
+
+                def kill(self) -> None:
+                    self.killed = True
+                    self.polled = -9
+
+                def wait(self, timeout: float | None = None) -> int:
+                    nonlocal wait_calls
+                    wait_calls += 1
+                    if wait_calls == 1:
+                        raise SystemExit(143)
+                    self.polled = 0
+                    return 0
+
+            proc = _FakeProc()
+            sc = scraper_proc.ClusterScraper(
+                output_dir=Path(tmp),
+                proc=proc,  # type: ignore[arg-type]
+                log_fh=log_fh,  # type: ignore[arg-type]
+                ready_file=ready_path,
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                scraper_proc.stop_cluster_scrapers([sc], settle_sec=0.0, grace_sec=2.0)
+            self.assertEqual(ctx.exception.code, 143)
+            self.assertTrue(proc.terminated)
+            self.assertFalse(proc.killed, "must not SIGKILL during graceful flush after first SystemExit")
+            self.assertTrue(log_fh.closed)
+            self.assertFalse(ready_path.exists())
+
+        # B22: Salt >= 16 chars validation + blank base_dictionary / directory dictionary rejection.
+        with self.assertRaisesRegex(ValueError, "at least 16"):
+            scraper_proc.validate_hash_salt_env({scraper_proc.HASH_SALT_ENV: "too-short"})
+        self.assertEqual(
+            scraper_proc.validate_hash_salt_env({scraper_proc.HASH_SALT_ENV: "0123456789abcdef"}),
+            "0123456789abcdef",
+        )
+        self.assertIsNone(scraper_proc.validate_hash_salt_env({}))
+        with self.assertRaisesRegex(ValueError, "must not be empty"):
+            scraper_proc.multikueue_cluster_dictionary_path("   ", "management")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            dict_dir = Path(tmp) / "dict_dir"
+            dict_dir.mkdir()
+            with self.assertRaisesRegex(ValueError, "not an existing directory"):
+                scraper_proc.resolve_and_validate_dictionary_path(dict_dir, out_dir)
+            with self.assertRaisesRegex(ValueError, "at least 16"):
+                scraper_proc.start_cluster_scraper(
+                    Path("cluster-scraper"),
+                    Path("kwok.kubeconfig"),
+                    out_dir,
+                    interval_sec="10s",
+                    hash_names=True,
+                    env={scraper_proc.HASH_SALT_ENV: "short-salt"},
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

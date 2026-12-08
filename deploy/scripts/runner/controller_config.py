@@ -208,6 +208,14 @@ def resolve_chamber_controller_config(
         feature_gates.update(sc_cfg.raw_feature_gates or sc_cfg.feature_gates)
     if cli_disables_wfpr and "WaitForPodsReadyUnscheduledTimeout" not in cli_feature_gates:
         feature_gates.pop("WaitForPodsReadyUnscheduledTimeout", None)
+    if (
+        cli_wfpr_values.get("raw_unscheduled_timeout") is not None
+        and "WaitForPodsReadyUnscheduledTimeout" not in cli_feature_gates
+        and feature_gates.get("WaitForPodsReadyUnscheduledTimeout") is False
+    ):
+        # CLI --wait-for-pods-ready-unscheduled-timeout overrides scenario featureGates=false
+        # unless the operator also explicitly passed WaitForPodsReadyUnscheduledTimeout=false via CLI.
+        feature_gates.pop("WaitForPodsReadyUnscheduledTimeout", None)
     feature_gates.update(cli_feature_gates)
     effective_cli_wfpr_override = (
         args.wait_for_pods_ready

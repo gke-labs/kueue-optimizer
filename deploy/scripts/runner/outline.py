@@ -151,6 +151,15 @@ def _summarize_node_groups(nodes: list[dict[str, Any]]) -> _ClusterNodeSummary:
     )
 
 
+def _effective_pod_count(ipod: InitialPodSpec) -> int:
+    raw_cnt = getattr(ipod, "aggregated_pod_count", 1)
+    try:
+        cnt = int(raw_cnt)
+    except (TypeError, ValueError):
+        cnt = 1
+    return max(1, cnt)
+
+
 def _summarize_initial_pod_usage(initial_pods: list[InitialPodSpec]) -> _InitialUsageSummary:
     """Aggregate CPU, memory, accelerators, placement, and lifetimes of initial running pods."""
     init_cpu_used = 0.0
@@ -167,10 +176,11 @@ def _summarize_initial_pod_usage(initial_pods: list[InitialPodSpec]) -> _Initial
             if rk not in ("cpu", "memory", "pods", "ephemeral-storage") and not rk.startswith("hugepages-"):
                 init_accels_used[rk] = init_accels_used.get(rk, 0) + int(round(parse_k8s_quantity(rv, rk)))
         init_pods_by_node.setdefault(ipod.placement or "<unassigned>", []).append(ipod)
+        pod_cnt = _effective_pod_count(ipod)
         if ipod.is_infinite:
-            infinite_init_count += 1
+            infinite_init_count += pod_cnt
         else:
-            finite_init_durs.append(ipod.remaining_duration_sec)
+            finite_init_durs.extend([ipod.remaining_duration_sec] * pod_cnt)
 
     return _InitialUsageSummary(
         cpu_used=init_cpu_used,
@@ -244,15 +254,24 @@ def _print_timeline_and_index(
     config_from_scenario: bool = False,
 ) -> None:
     idx = bundle.exec_index
-    durations = [
-        info.resolved_duration_sec(
-            interrupted_duration_multiplier=bundle.interrupted_duration_multiplier,
-            interrupted_duration_override=bundle.interrupted_duration_override,
-        )
-        for info in idx.by_workload_name.values()
-        if (info.full_duration_sec is not None or info.partial_durations_sec)
-    ]
-    interrupted_only_infos = [info for info in idx.by_workload_name.values() if info.is_interrupted_only]
+    all_exec_infos = idx.all_workloads or list(idx.by_workload_name.values())
+    durations: list[float] = []
+    for info in all_exec_infos:
+        if info.full_duration_sec is None and not info.partial_durations_sec:
+            continue
+        try:
+            durations.append(
+                info.resolved_duration_sec(
+                    interrupted_duration_multiplier=bundle.interrupted_duration_multiplier,
+                    interrupted_duration_override=bundle.interrupted_duration_override,
+                )
+            )
+        except ValueError:
+            # Historical/skipped entry in execution-time.json whose observed partial duration
+            # exceeds --interrupted-duration-override; fall back to observed partial for summary stats.
+            if info.partial_durations_sec:
+                durations.append(max(info.partial_durations_sec))
+    interrupted_only_infos = [info for info in all_exec_infos if info.is_interrupted_only]
     dur_stats = calc_summary_stats(durations)
     min_d = dur_stats["min"]
     max_d = dur_stats["max"]
@@ -382,7 +401,15 @@ def _print_nodes_and_initial_usage(
 ) -> None:
     pg_init_pods = sum(len(w.pods) for w in bundle.initial_workloads)
     dep_init_pods = sum(d.admitted_replicas for d in bundle.initial_deployments)
-    total_init_pods = pg_init_pods + dep_init_pods + len(bundle.initial_pods)
+    infra_underlying_pods = sum(_effective_pod_count(p) for p in bundle.initial_pods)
+    agg_pod_spec_count = sum(
+        1
+        for p in bundle.initial_pods
+        if _effective_pod_count(p) > 1
+        or "kueue-optimizer.gke.io/aggregated-pod-count"
+        in (((p.manifest.get("metadata") or {}).get("annotations")) or {})
+    )
+    total_init_pods = pg_init_pods + dep_init_pods + infra_underlying_pods
     cpu_util_pct = (100.0 * init_usage.cpu_used / node_summary.total_cpu) if node_summary.total_cpu > 0 else 0.0
     mem_util_pct = (
         (100.0 * init_usage.mem_used_gi / node_summary.total_mem_gi) if node_summary.total_mem_gi > 0 else 0.0
@@ -390,7 +417,15 @@ def _print_nodes_and_initial_usage(
     pod_util_pct = (
         (100.0 * total_init_pods / node_summary.total_pods) if node_summary.total_pods > 0 else 0.0
     )
-    active_init_nodes = len([n for n in init_usage.pods_by_node if n != "<unassigned>"])
+    known_node_names = {str((n.get("metadata") or {}).get("name") or "") for n in bundle.nodes}
+    active_init_nodes = len(
+        [
+            n
+            for n in init_usage.pods_by_node
+            if n != "<unassigned>" and (not known_node_names or n in known_node_names)
+        ]
+    )
+    idle_init_nodes = max(0, len(bundle.nodes) - active_init_nodes)
 
     print("")
     accel_tot_str = (
@@ -436,6 +471,9 @@ def _print_nodes_and_initial_usage(
         if bundle.expired_initial_pods_count > 0
         else ""
     )
+    agg_suffix = (
+        f" [{agg_pod_spec_count} per-node aggregate(s)]" if agg_pod_spec_count > 0 else ""
+    )
     if bundle.initial_workloads or bundle.initial_deployments:
         breakdown_parts: list[str] = []
         if bundle.initial_workloads:
@@ -447,19 +485,19 @@ def _print_nodes_and_initial_usage(
                 f"{len(bundle.initial_deployments)} pre-admitted Deployment(s) [{dep_init_pods} pod(s)]"
             )
         breakdown_parts.append(
-            f"{len(bundle.initial_pods)} non-Kueue pod(s) in '{bundle.infra_pods_namespace}'"
+            f"{infra_underlying_pods} non-Kueue pod(s){agg_suffix} in '{bundle.infra_pods_namespace}'"
         )
         print(
             f"      Initial Usage at Start: {total_init_pods} running pod(s) "
             f"({' + '.join(breakdown_parts)}) across {active_init_nodes}/{len(bundle.nodes)} active node(s) "
-            f"({len(bundle.nodes) - active_init_nodes} idle){expired_note}"
+            f"({idle_init_nodes} idle){expired_note}"
         )
     else:
         print(
-            f"      Initial Usage at Start: {len(bundle.initial_pods)} running pod(s) in Kueue-excluded namespace "
+            f"      Initial Usage at Start: {infra_underlying_pods} running pod(s){agg_suffix} in Kueue-excluded namespace "
             f"'{bundle.infra_pods_namespace}' (kueue.x-k8s.io/exclude=true) across "
             f"{active_init_nodes}/{len(bundle.nodes)} active node(s) "
-            f"({len(bundle.nodes) - active_init_nodes} idle){expired_note}"
+            f"({idle_init_nodes} idle){expired_note}"
         )
     accel_load_parts: list[str] = []
     for rk, tot_acc in sorted(node_summary.total_accels.items()):
@@ -486,7 +524,8 @@ def _print_nodes_and_initial_usage(
         for n_name, npods in sorted_init_nodes[:8]:
             n_cpu = sum(parse_k8s_quantity(p.resource_request.get("cpu"), "cpu") for p in npods)
             n_mem = sum(parse_k8s_quantity(p.resource_request.get("memory"), "memory") for p in npods)
-            print(f"        - {n_name}: {len(npods)} pod(s) requesting {n_cpu:g} CPU, {n_mem:g}Gi Memory")
+            n_pod_cnt = sum(_effective_pod_count(p) for p in npods)
+            print(f"        - {n_name}: {n_pod_cnt} pod(s) requesting {n_cpu:g} CPU, {n_mem:g}Gi Memory")
         if len(sorted_init_nodes) > 8:
             print(f"        - ... and {len(sorted_init_nodes) - 8} more node(s) with initial pods")
 
@@ -504,7 +543,7 @@ def _print_queues_section(
         f"  [4] KUEUE QUEUES — QUOTA, PREEMPTION, FAIR SHARING & RECLAIM SETTINGS "
         f"({len(cq_docs)} ClusterQueue(s), {len(lq_docs)} LocalQueue(s), {len(rf_docs)} ResourceFlavor(s))"
     )
-    if rf_docs or topo_docs:
+    if rf_docs:
         rf_summaries: list[str] = []
         for rf in rf_docs:
             rf_name = (rf.get("metadata") or {}).get("name", "?")
@@ -515,29 +554,29 @@ def _print_queues_section(
                 lbl_s += f", topology={rf_topo}"
             rf_summaries.append(f"{rf_name}[{lbl_s}]")
         print(f"      ResourceFlavors       : {', '.join(rf_summaries)}")
-        if topo_docs:
-            topo_summaries = [
-                f"{(t.get('metadata') or {}).get('name', '?')}[levels="
-                + "->".join(str(lv.get("nodeLabel", "")) for lv in ((t.get("spec") or {}).get("levels") or []))
-                + "]"
-                for t in topo_docs
-            ]
-            print(f"      Topologies            : {', '.join(topo_summaries)}")
-        if cohort_docs:
-            cohort_summaries: list[str] = []
-            for ch in cohort_docs:
-                ch_name = (ch.get("metadata") or {}).get("name", "?")
-                ch_rgs = (ch.get("spec") or {}).get("resourceGroups") or []
-                ch_q_parts: list[str] = []
-                for rg in ch_rgs:
-                    for flv in rg.get("flavors") or []:
-                        for res in flv.get("resources") or []:
-                            ch_q_parts.append(f"{res.get('name')}={res.get('nominalQuota')}")
-                if ch_q_parts:
-                    cohort_summaries.append(f"{ch_name}[nominalQuota: {', '.join(ch_q_parts)}]")
-                else:
-                    cohort_summaries.append(ch_name)
-            print(f"      Cohorts               : {', '.join(cohort_summaries)}")
+    if topo_docs:
+        topo_summaries = [
+            f"{(t.get('metadata') or {}).get('name', '?')}[levels="
+            + "->".join(str(lv.get("nodeLabel", "")) for lv in ((t.get("spec") or {}).get("levels") or []))
+            + "]"
+            for t in topo_docs
+        ]
+        print(f"      Topologies            : {', '.join(topo_summaries)}")
+    if cohort_docs:
+        cohort_summaries: list[str] = []
+        for ch in cohort_docs:
+            ch_name = (ch.get("metadata") or {}).get("name", "?")
+            ch_rgs = (ch.get("spec") or {}).get("resourceGroups") or []
+            ch_q_parts: list[str] = []
+            for rg in ch_rgs:
+                for flv in rg.get("flavors") or []:
+                    for res in flv.get("resources") or []:
+                        ch_q_parts.append(f"{res.get('name')}={res.get('nominalQuota')}")
+            if ch_q_parts:
+                cohort_summaries.append(f"{ch_name}[nominalQuota: {', '.join(ch_q_parts)}]")
+            else:
+                cohort_summaries.append(ch_name)
+        print(f"      Cohorts               : {', '.join(cohort_summaries)}")
 
     if cq_docs:
         print(
@@ -659,6 +698,20 @@ def print_scenario_outline(
     topo_docs = [d for d in bundle.prereq_and_queue_docs if d.get("kind") == "Topology"]
     cohort_docs = [d for d in bundle.prereq_and_queue_docs if d.get("kind") == "Cohort"]
 
+    # Include post-t0 LocalQueues when mapping scheduled workflows to ClusterQueues.
+    seen_lq_keys = {
+        (str((d.get("metadata") or {}).get("namespace") or "default"), str((d.get("metadata") or {}).get("name") or ""))
+        for d in lq_docs
+    }
+    all_lq_docs = list(lq_docs)
+    for ie in bundle.scheduled_infra_events:
+        if ie.object_kind == "LocalQueue" and ie.event_type != "Deleted" and isinstance(ie.manifest, dict) and ie.manifest:
+            ie_meta = ie.manifest.get("metadata") or {}
+            ie_key = (str(ie_meta.get("namespace") or ie.namespace or "default"), str(ie_meta.get("name") or ie.name))
+            if ie_key not in seen_lq_keys:
+                seen_lq_keys.add(ie_key)
+                all_lq_docs.append(ie.manifest)
+
     dep_init_pods: list[InitialPodSpec] = []
     for idep in bundle.initial_deployments:
         for idx_p in range(idep.admitted_replicas):
@@ -681,7 +734,7 @@ def print_scenario_outline(
     )
     node_summary = _summarize_node_groups(bundle.nodes)
     init_usage = _summarize_initial_pod_usage(all_init_pods)
-    queue_load = _summarize_queue_load(lq_docs, bundle.scheduled_workflows)
+    queue_load = _summarize_queue_load(all_lq_docs, bundle.scheduled_workflows)
 
     _print_timeline_and_index(
         bundle,

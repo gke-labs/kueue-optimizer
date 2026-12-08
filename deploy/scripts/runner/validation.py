@@ -17,6 +17,9 @@
 from __future__ import annotations
 
 import copy
+import functools
+import hashlib
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -134,13 +137,40 @@ _STANDALONE_POD_KEEP_LABELS: frozenset[str] = frozenset(
 )
 
 
+@functools.lru_cache(maxsize=8192)
+def _parse_rfc3339_epoch_cached(raw_ts: str, strict: bool) -> float | None:
+    return parse_rfc3339_epoch(raw_ts, strict=strict)
+
+
+def _fast_copy_json(obj: Any) -> Any:
+    """Fast deep copy for JSON-parsed dicts/lists without copy.deepcopy memo overhead."""
+    if isinstance(obj, dict):
+        return {k: _fast_copy_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_fast_copy_json(item) for item in obj]
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    return copy.deepcopy(obj)
+
+
+def _overhead_runtime_class_name(overhead: dict[str, Any]) -> str:
+    """Derive a deterministic per-overhead RuntimeClass name so distinct overheads never collide."""
+    canonical = json.dumps(
+        {str(k): str(v) for k, v in sorted(overhead.items())},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+    return f"kueue-optimizer-overhead-{digest}"
+
+
 def _require_event_epoch(ev: dict[str, Any], source_file: Path, event_index: int) -> float:
     """Parse a required RFC3339 event timestamp strictly, raising ValueError with file & event index on failure."""
     raw_ts = ev.get("timestamp")
     if raw_ts is None or not str(raw_ts).strip():
         raise ValueError(f"{source_file} event #{event_index}: missing required 'timestamp' field.")
     try:
-        ep = parse_rfc3339_epoch(str(raw_ts), strict=True)
+        ep = _parse_rfc3339_epoch_cached(str(raw_ts), True)
     except ValueError as exc:
         raise ValueError(
             f"{source_file} event #{event_index}: invalid RFC3339 timestamp {raw_ts!r}: {exc}"
@@ -160,7 +190,7 @@ def _parse_optional_event_epoch(
     if raw_ts is None or not str(raw_ts).strip():
         return None
     try:
-        return parse_rfc3339_epoch(str(raw_ts), strict=True)
+        return _parse_rfc3339_epoch_cached(str(raw_ts), True)
     except ValueError as exc:
         raise ValueError(
             f"{source_file} event #{event_index}: invalid RFC3339 {field_name} {raw_ts!r}: {exc}"
@@ -284,7 +314,7 @@ def is_node_payload_unhealthy(node_obj: dict[str, Any]) -> tuple[bool, bool]:
 
 def _prepare_node_manifest(node_obj: dict[str, Any], node_idx: int) -> dict[str, Any]:
     """Prepare a scraped v1/Node manifest so KWOK initializes it with its exact scraped capacity."""
-    node = copy.deepcopy(node_obj)
+    node = _fast_copy_json(node_obj)
     meta = _clean_metadata(node.get("metadata") or {}, copy_meta=False)
     name = str(meta.get("name") or f"kwok-node-{node_idx}")
     meta["name"] = name
@@ -333,19 +363,38 @@ def _prepare_node_manifest(node_obj: dict[str, Any], node_idx: int) -> dict[str,
         rk_str = str(r_key)
         is_preferred_accel = rk_str.startswith(("google.com/tpu", "nvidia.com/", "amd.com/", "habana.ai/"))
         accel_candidates.append((0 if is_preferred_accel else 1, rk_str, r_val))
+    chosen_accel_key = ""
     if accel_candidates:
         accel_candidates.sort(key=lambda item: (item[0], item[1]))
         _, chosen_key, chosen_val = accel_candidates[0]
+        chosen_accel_key = chosen_key
         annotations["kueue-optimizer.gke.io/node-accel-resource"] = chosen_key
         annotations["kueue-optimizer.gke.io/node-accel-count"] = str(chosen_val)
     else:
         annotations.pop("kueue-optimizer.gke.io/node-accel-resource", None)
         annotations.pop("kueue-optimizer.gke.io/node-accel-count", None)
+    # Preserve secondary extended resources (e.g. rdma/hca, networking.gke.io.networks/*),
+    # ephemeral-storage, and hugepages-* so multi-resource nodes never lose capacity metadata.
+    extra_resources: dict[str, str] = {}
+    for r_key, r_val in sorted(alloc.items(), key=lambda kv: str(kv[0])):
+        rk_str = str(r_key)
+        if rk_str in ("cpu", "memory", "pods") or rk_str == chosen_accel_key:
+            continue
+        if parse_k8s_quantity(r_val, rk_str) <= 0:
+            continue
+        extra_resources[rk_str] = str(r_val)
+    if extra_resources:
+        annotations["kueue-optimizer.gke.io/node-extra-resources"] = json.dumps(
+            extra_resources, sort_keys=True, separators=(",", ":")
+        )
+    else:
+        annotations.pop("kueue-optimizer.gke.io/node-extra-resources", None)
     meta["annotations"] = annotations
 
     spec = dict(node.get("spec") or {})
     if not spec.get("podCIDR"):
-        octet2 = 100 + (node_idx // 256)
+        blk = node_idx // 256
+        octet2 = (100 + blk) if blk < 156 else ((blk - 156) % 100)
         octet3 = node_idx % 256
         cidr = f"10.{octet2}.{octet3}.0/24"
         spec["podCIDR"] = cidr
@@ -446,7 +495,7 @@ def _prepare_kueue_or_ns_doc(
     preserve_multikueue: bool = False,
     allowed_admission_checks: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    doc = copy.deepcopy(obj)
+    doc = _fast_copy_json(obj)
     doc.pop("status", None)
     meta = _clean_metadata(doc.get("metadata") or {}, copy_meta=False)
     kind = str(doc.get("kind") or "")
@@ -557,6 +606,7 @@ def _translate_unsupported_workflow_to_jobset(
     *,
     preserve_multikueue: bool = False,
     local_queue_name: str = "",
+    _already_copied: bool = False,
 ) -> dict[str, Any]:
     """Translate a LeaderWorkerSet, RayJob, or RayCluster into an equivalent gang-scheduled JobSet."""
     spec = obj.get("spec") or {}
@@ -593,21 +643,30 @@ def _translate_unsupported_workflow_to_jobset(
             labels["kueue.x-k8s.io/priority-class"] = resolved_pc
 
     def _ensure_pod_tpl(raw_tpl: dict[str, Any] | None) -> dict[str, Any]:
-        tpl = copy.deepcopy(raw_tpl or {})
-        p_spec = tpl.setdefault("spec", {})
+        if isinstance(raw_tpl, dict):
+            tpl = raw_tpl if _already_copied else _fast_copy_json(raw_tpl)
+        else:
+            tpl = {}
+        p_spec = tpl.get("spec")
+        if not isinstance(p_spec, dict):
+            p_spec = {}
+            tpl["spec"] = p_spec
+        # Translated JobSet spawns batch/v1 Jobs, which strictly reject restartPolicy: Always.
+        p_spec["restartPolicy"] = "Never"
         if not p_spec.get("containers"):
             p_spec["containers"] = [{"name": "pause", "image": pause_image}]
         return tpl
 
     replicated_jobs: list[dict[str, Any]] = []
     if kind == "LeaderWorkerSet":
-        replicas = max(1, int(spec.get("replicas") or 1))
+        raw_lws_rep = spec.get("replicas")
+        replicas = max(0, int(raw_lws_rep)) if raw_lws_rep is not None else 1
         lwt = spec.get("leaderWorkerTemplate") or {}
         size = max(1, int(lwt.get("size") or 1))
         has_leader = isinstance(lwt.get("leaderTemplate"), dict) and bool(lwt.get("leaderTemplate"))
-        worker_tpl = _ensure_pod_tpl(lwt.get("workerTemplate") or lwt.get("leaderTemplate"))
         if has_leader and size > 1:
             leader_tpl = _ensure_pod_tpl(lwt.get("leaderTemplate"))
+            worker_tpl = _ensure_pod_tpl(lwt.get("workerTemplate") or _fast_copy_json(lwt.get("leaderTemplate")))
             replicated_jobs.append(
                 {
                     "name": "leader",
@@ -635,7 +694,8 @@ def _translate_unsupported_workflow_to_jobset(
                 }
             )
         else:
-            only_tpl = _ensure_pod_tpl(lwt.get("leaderTemplate") if has_leader else worker_tpl)
+            only_raw = lwt.get("leaderTemplate") if has_leader else (lwt.get("workerTemplate") or lwt.get("leaderTemplate"))
+            only_tpl = _ensure_pod_tpl(only_raw)
             replicated_jobs.append(
                 {
                     "name": "worker",
@@ -671,12 +731,25 @@ def _translate_unsupported_workflow_to_jobset(
             for idx, wg in enumerate(rcs.get("workerGroupSpecs") or []):
                 if not isinstance(wg, dict):
                     continue
+                raw_wg_rep = wg.get("replicas")
+                wg_rep = max(0, int(raw_wg_rep)) if raw_wg_rep is not None else 1
+                raw_wg_hosts = wg.get("numOfHosts")
+                wg_hosts = max(1, int(raw_wg_hosts)) if raw_wg_hosts is not None else 1
+                wg_pods = wg_rep * wg_hosts
+                if wg_pods <= 0:
+                    continue
                 raw_wg_name = str(wg.get("groupName") or f"wg{idx}")
                 wg_name = sanitize_k8s_name(raw_wg_name, max_len=12) or f"wg{idx}"
                 if wg_name in seen_rj_names:
-                    wg_name = f"wg{idx}"
+                    candidate = f"wg{idx}"
+                    dedup = 1
+                    while candidate in seen_rj_names:
+                        suf = f"-{dedup}"
+                        base = f"wg{idx}"[: max(1, 12 - len(suf))].rstrip("-")
+                        candidate = f"{base}{suf}"
+                        dedup += 1
+                    wg_name = candidate
                 seen_rj_names.add(wg_name)
-                wg_pods = max(1, int(wg.get("replicas") or 1)) * max(1, int(wg.get("numOfHosts") or 1))
                 replicated_jobs.append(
                     {
                         "name": wg_name,
@@ -828,7 +901,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
     Returns (prepared_manifest, total_pod_count).
     """
     eff_speedup = max(1e-6, float(speedup))
-    obj = copy.deepcopy(raw_obj)
+    obj = _fast_copy_json(raw_obj)
     obj.pop("status", None)
     kind = str(obj.get("kind") or "")
     orig_managed_by = str((obj.get("spec") or {}).get("managedBy") or "")
@@ -888,6 +961,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             pause_image=pause_image_override or DEFAULT_PAUSE_IMAGE,
             preserve_multikueue=preserve_multikueue,
             local_queue_name=local_queue_name,
+            _already_copied=True,
         )
         kind = "JobSet"
         meta = obj["metadata"]
@@ -915,7 +989,11 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             raw_duration_sec=dl_raw_dur,
             compressed_duration_sec=dl_comp_dur,
         )
-        pod_spec.setdefault("restartPolicy", "Never")
+        if kind in ("Job", "JobSet"):
+            if pod_spec.get("restartPolicy") not in ("Never", "OnFailure"):
+                pod_spec["restartPolicy"] = "Never"
+        else:
+            pod_spec.setdefault("restartPolicy", "Never")
         sched_name = str(pod_spec.get("schedulerName") or "").strip()
         if sched_name and sched_name != "default-scheduler":
             pod_spec.pop("schedulerName", None)
@@ -933,7 +1011,7 @@ def _inject_pod_execution_time_and_sanitize_workflow(
                 pod_spec.pop("schedulingGates", None)
         overhead_blk = pod_spec.get("overhead")
         if isinstance(overhead_blk, dict) and overhead_blk and not pod_spec.get("runtimeClassName"):
-            pod_spec["runtimeClassName"] = "kueue-optimizer-overhead-rc"
+            pod_spec["runtimeClassName"] = _overhead_runtime_class_name(overhead_blk)
         tolerations = list(pod_spec.get("tolerations") or [])
         if not any(t.get("key") == "kwok.x-k8s.io/node" for t in tolerations if isinstance(t, dict)):
             tolerations.append(
@@ -961,7 +1039,10 @@ def _inject_pod_execution_time_and_sanitize_workflow(
                                 if rk_s not in ("cpu", "memory", "ephemeral-storage", "pods") and (
                                     "/" in rk_s or rk_s.startswith("hugepages-")
                                 ):
-                                    lims_blk = res_blk.setdefault("limits", {})
+                                    lims_blk = res_blk.get("limits")
+                                    if lims_blk is None:
+                                        lims_blk = {}
+                                        res_blk["limits"] = lims_blk
                                     if isinstance(lims_blk, dict) and rk_s not in lims_blk:
                                         lims_blk[rk_s] = rv
 
@@ -1072,19 +1153,30 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             added += 1
         for wg in rcs.get("workerGroupSpecs") or []:
             if isinstance(wg, dict):
-                added += max(1, int(wg.get("replicas") or 1)) * max(1, int(wg.get("numOfHosts") or 1))
+                raw_wg_rep = wg.get("replicas")
+                wg_rep = max(0, int(raw_wg_rep)) if raw_wg_rep is not None else 1
+                raw_wg_hosts = wg.get("numOfHosts")
+                wg_hosts = max(1, int(raw_wg_hosts)) if raw_wg_hosts is not None else 1
+                added += wg_rep * wg_hosts
                 _patch_pod_template(wg.setdefault("template", {}))
         return added
 
     total_pods = 0
+    explicit_zero_replicas = False
 
     if kind == "JobSet":
         spec["suspend"] = True
         spec.pop("ttlSecondsAfterFinished", None)
         max_js_raw_dur = raw_duration_sec
         max_js_comp_dur = compressed_duration_sec
-        for rj in spec.get("replicatedJobs") or []:
-            replicas = max(1, int(rj.get("replicas") or 1))
+        rjs = spec.get("replicatedJobs") or []
+        if rjs:
+            explicit_zero_replicas = True
+        for rj in rjs:
+            raw_rj_rep = rj.get("replicas")
+            replicas = max(0, int(raw_rj_rep)) if raw_rj_rep is not None else 1
+            if replicas > 0:
+                explicit_zero_replicas = False
             job_tpl = rj.setdefault("template", {})
             if isinstance(job_tpl, dict) and isinstance(job_tpl.get("metadata"), dict):
                 j_meta, j_ann, j_labels = _strip_template_metadata(
@@ -1170,7 +1262,10 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         tpl_spec["restartPolicy"] = "Always"
 
     elif kind == "LeaderWorkerSet":
-        replicas = max(1, int(spec.get("replicas") or 1))
+        raw_lws_rep = spec.get("replicas")
+        replicas = max(0, int(raw_lws_rep)) if raw_lws_rep is not None else 1
+        if replicas == 0:
+            explicit_zero_replicas = True
         lwt = spec.setdefault("leaderWorkerTemplate", {})
         size = max(1, int(lwt.get("size") or 1))
         total_pods += replicas * size
@@ -1188,12 +1283,18 @@ def _inject_pod_execution_time_and_sanitize_workflow(
             raw_duration_sec=raw_duration_sec,
             compressed_duration_sec=compressed_duration_sec,
         )
-        if "submitterPodTemplate" in spec and isinstance(spec["submitterPodTemplate"], dict):
-            _patch_pod_template(spec["submitterPodTemplate"])
-            total_pods += 1
         rcs = spec.get("rayClusterSpec") or {}
-        if isinstance(rcs, dict):
-            total_pods += _patch_ray_cluster_spec(rcs)
+        rcs_pods = _patch_ray_cluster_spec(rcs) if isinstance(rcs, dict) else 0
+        total_pods += rcs_pods
+        sub_mode = str(spec.get("submissionMode") or "").strip()
+        sub_tpl = spec.get("submitterPodTemplate")
+        if (
+            isinstance(sub_tpl, dict)
+            and bool(sub_tpl)
+            and (sub_mode in ("", "K8sJobMode") or rcs_pods == 0)
+        ):
+            _patch_pod_template(sub_tpl)
+            total_pods += 1
 
     elif kind == "RayCluster":
         spec["suspend"] = True
@@ -1208,4 +1309,4 @@ def _inject_pod_execution_time_and_sanitize_workflow(
         spec.pop("nodeName", None)
         _patch_pod_spec(spec, dl_raw_dur=raw_duration_sec, dl_comp_dur=compressed_duration_sec)
 
-    return obj, (total_pods if kind == "Deployment" else max(1, total_pods))
+    return obj, (total_pods if (kind == "Deployment" or explicit_zero_replicas) else max(1, total_pods))
