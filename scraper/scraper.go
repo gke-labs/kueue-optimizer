@@ -1312,6 +1312,45 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 	return snap
 }
 
+func registerClusterQueueProtectedNames(h SensitiveDataHasher, cq *kueuev1beta2.ClusterQueue) {
+	if cq == nil || !isFullAnonymization(h) {
+		return
+	}
+	registerProtectedName(h, "ClusterQueue", cq.Name)
+	if cq.Spec.CohortName != "" {
+		registerProtectedName(h, "Cohort", string(cq.Spec.CohortName))
+	}
+	for i := range cq.Spec.ResourceGroups {
+		for j := range cq.Spec.ResourceGroups[i].Flavors {
+			registerProtectedName(h, "ResourceFlavor", string(cq.Spec.ResourceGroups[i].Flavors[j].Name))
+		}
+	}
+	if cq.Spec.AdmissionChecksStrategy != nil {
+		for i := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks {
+			for _, flv := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks[i].OnFlavors {
+				if flv != "" {
+					registerProtectedName(h, "ResourceFlavor", string(flv))
+				}
+			}
+		}
+	}
+}
+
+func registerCohortProtectedNames(h SensitiveDataHasher, cohort *kueuev1beta2.Cohort) {
+	if cohort == nil || !isFullAnonymization(h) {
+		return
+	}
+	registerProtectedName(h, "Cohort", cohort.Name)
+	if cohort.Spec.ParentName != "" {
+		registerProtectedName(h, "Cohort", string(cohort.Spec.ParentName))
+	}
+	for i := range cohort.Spec.ResourceGroups {
+		for j := range cohort.Spec.ResourceGroups[i].Flavors {
+			registerProtectedName(h, "ResourceFlavor", string(cohort.Spec.ResourceGroups[i].Flavors[j].Name))
+		}
+	}
+}
+
 func (s *Scraper) registerProtectedNamesFromStartup(snap *initialStartupSnapshot) {
 	if snap == nil || !isFullAnonymization(s.hasher) {
 		return
@@ -1326,14 +1365,10 @@ func (s *Scraper) registerProtectedNamesFromStartup(snap *initialStartupSnapshot
 		registerProtectedName(s.hasher, "Namespace", snap.namespaces[i].Name)
 	}
 	for i := range snap.clusterQueues {
-		cq := &snap.clusterQueues[i]
-		registerProtectedName(s.hasher, "ClusterQueue", cq.Name)
-		if cq.Spec.CohortName != "" {
-			registerProtectedName(s.hasher, "Cohort", string(cq.Spec.CohortName))
-		}
+		registerClusterQueueProtectedNames(s.hasher, &snap.clusterQueues[i])
 	}
 	for i := range snap.cohorts {
-		registerProtectedName(s.hasher, "Cohort", snap.cohorts[i].Name)
+		registerCohortProtectedNames(s.hasher, &snap.cohorts[i])
 	}
 	for i := range snap.localQueues {
 		lq := &snap.localQueues[i]
@@ -1860,20 +1895,14 @@ func mergeInfraRVs(dst, src map[string]string) map[string]string {
 
 func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods []corev1.Pod) map[string]string {
 	out := make(map[string]string)
-	if s.shouldPeriodicScrapeKind("Node") {
-		out["Node"], _ = s.scrapeNodes(ctx, now)
-	}
+	// Scrape Configuration, Namespaces, and Kueue infrastructure BEFORE Nodes so
+	// --full-anonymization registers all protected Namespace/Queue/Cohort/Flavor/Topology
+	// names prior to sanitizing Node labels/taints/annotations.
 	if s.shouldPeriodicScrapeKind("Configuration") {
 		s.scrapeKueueConfiguration(ctx, now)
 	}
 	if s.shouldPeriodicScrapeKind("Namespace") {
-		_, _ = s.scrapeNamespaces(ctx, now)
-	}
-	if s.shouldPeriodicScrapeKind("RuntimeClass") {
-		s.scrapeRuntimeClasses(ctx, now)
-	}
-	if s.shouldPeriodicScrapeKind("PriorityClass") {
-		s.scrapePriorityClasses(ctx, now)
+		out["Namespace"], _ = s.scrapeNamespaces(ctx, now)
 	}
 	if s.kueueClient != nil {
 		for _, b := range s.kueueInfraBindings() {
@@ -1881,6 +1910,15 @@ func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods
 				out[b.kind], _ = b.scrape(ctx, now)
 			}
 		}
+	}
+	if s.shouldPeriodicScrapeKind("Node") {
+		out["Node"], _ = s.scrapeNodes(ctx, now)
+	}
+	if s.shouldPeriodicScrapeKind("RuntimeClass") {
+		s.scrapeRuntimeClasses(ctx, now)
+	}
+	if s.shouldPeriodicScrapeKind("PriorityClass") {
+		s.scrapePriorityClasses(ctx, now)
 	}
 	if prelistedPods != nil || s.shouldPeriodicScrapeKind("Pod") {
 		s.scrapeScheduledAndRunningPodsWithSnapshot(ctx, now, now, 0, prelistedPods)
@@ -2418,10 +2456,7 @@ func rawNodeSchedulingSig(node *corev1.Node, hashEnabled bool) string {
 }
 
 func (s *Scraper) nodeFastPathGen() (uint64, bool) {
-	if isFullAnonymization(s.hasher) {
-		return 0, false
-	}
-	return 0, true
+	return protectedValueSetGen(s.hasher), true
 }
 
 func (s *Scraper) reconcileNodesList(items []corev1.Node, now, listStartedAt time.Time, rv string) string {
@@ -3432,15 +3467,15 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 			},
 			watch:    kc.ClusterQueues().Watch,
 			sanitize: SanitizeClusterQueue,
+			preRegisterOne: func(cq *kueuev1beta2.ClusterQueue) {
+				registerClusterQueueProtectedNames(s.hasher, cq)
+			},
 			preRegister: func(list []kueuev1beta2.ClusterQueue) {
 				if !isFullAnonymization(s.hasher) {
 					return
 				}
 				for i := range list {
-					registerProtectedName(s.hasher, "ClusterQueue", list[i].Name)
-					if list[i].Spec.CohortName != "" {
-						registerProtectedName(s.hasher, "Cohort", string(list[i].Spec.CohortName))
-					}
+					registerClusterQueueProtectedNames(s.hasher, &list[i])
 				}
 			},
 		}, func(snap *initialStartupSnapshot) ([]kueuev1beta2.ClusterQueue, time.Time, string, bool) {
@@ -3457,12 +3492,15 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 			},
 			watch:    kc.Cohorts().Watch,
 			sanitize: SanitizeCohort,
+			preRegisterOne: func(cohort *kueuev1beta2.Cohort) {
+				registerCohortProtectedNames(s.hasher, cohort)
+			},
 			preRegister: func(list []kueuev1beta2.Cohort) {
 				if !isFullAnonymization(s.hasher) {
 					return
 				}
 				for i := range list {
-					registerProtectedName(s.hasher, "Cohort", list[i].Name)
+					registerCohortProtectedNames(s.hasher, &list[i])
 				}
 			},
 		}, func(snap *initialStartupSnapshot) ([]kueuev1beta2.Cohort, time.Time, string, bool) {
@@ -3519,6 +3557,15 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 			},
 			watch:    kc.ResourceFlavors().Watch,
 			sanitize: SanitizeResourceFlavor,
+			preRegisterOne: func(rf *kueuev1beta2.ResourceFlavor) {
+				if !isFullAnonymization(s.hasher) || rf == nil {
+					return
+				}
+				registerProtectedName(s.hasher, "ResourceFlavor", rf.Name)
+				if rf.Spec.TopologyName != nil && *rf.Spec.TopologyName != "" {
+					registerProtectedName(s.hasher, "Topology", string(*rf.Spec.TopologyName))
+				}
+			},
 			preRegister: func(list []kueuev1beta2.ResourceFlavor) {
 				if !isFullAnonymization(s.hasher) {
 					return
@@ -3544,6 +3591,12 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 			},
 			watch:    kc.Topologies().Watch,
 			sanitize: SanitizeTopology,
+			preRegisterOne: func(topo *kueuev1beta2.Topology) {
+				if !isFullAnonymization(s.hasher) || topo == nil {
+					return
+				}
+				registerProtectedName(s.hasher, "Topology", topo.Name)
+			},
 			preRegister: func(list []kueuev1beta2.Topology) {
 				if !isFullAnonymization(s.hasher) {
 					return

@@ -415,7 +415,7 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	b.WriteString(fmt.Sprintf("      * Command line / container image : Replaced with pause container (%s) and command cleared\n", cfg.PauseImage))
 	b.WriteString("      * Command line arguments         : Omitted (args, Ray entrypoint/runtimeEnvYAML/rayStartParams cleared)\n")
 	b.WriteString("      * Probes & lifecycle hooks       : Omitted (livenessProbe, readinessProbe, startupProbe, lifecycle)\n")
-	b.WriteString("      * Pod identity & network names   : Omitted (serviceAccountName, serviceAccount, hostname, hostnameOverride, subdomain, hostAliases, dnsConfig, JobSet network.subdomain, HeadService loadBalancerClass)\n")
+	b.WriteString("      * Pod identity & network names   : Omitted (serviceAccountName, serviceAccount, hostname, hostnameOverride, subdomain, hostAliases, dnsConfig, evictionResponders, JobSet network.subdomain, RayCluster scaleStrategy/labelRefs/HeadService.status/loadBalancerClass)\n")
 	b.WriteString("      * Volumes                        : Omitted (volumes, volumeMounts, volumeDevices, volumeClaimTemplates, volumeClaimPolicies)\n")
 	b.WriteString("      * Secrets                        : Omitted (imagePullSecrets, secret volumes/env)\n")
 	b.WriteString("      * Environment variables          : Omitted (env, envFrom)\n")
@@ -553,7 +553,7 @@ func runMain(args []string, stdout, stderr io.Writer, getenv func(string) string
 	}
 
 	if cfg.DictionaryFile != "" {
-		dictCount := len(DictionaryEntries(scraper.hasher))
+		dictCount := DictionaryLen(scraper.hasher)
 		_, _ = fmt.Fprintf(
 			stdout,
 			"\nScraper finished cleanly. Events recorded: %s=%d, %s=%d, %s=%d (dictionary=%s, entries=%d)\n",
