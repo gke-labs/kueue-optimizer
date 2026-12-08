@@ -36,7 +36,6 @@ import argparse
 import contextlib
 from datetime import datetime
 import io
-import json
 from pathlib import Path
 import re
 import shlex
@@ -46,11 +45,12 @@ import sys
 SUITE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SUITE_DIR.parent.parent
 DEPLOY_SCRIPTS_DIR = REPO_ROOT / "deploy" / "scripts"
-for _p in (SUITE_DIR, DEPLOY_SCRIPTS_DIR):
+for _p in (SUITE_DIR, SUITE_DIR.parent, DEPLOY_SCRIPTS_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 from chamber.manifests import parse_kueue_configuration_payload  # noqa: E402
+from scenario_gen_common import format_jsonl, write_text_if_changed  # noqa: E402
 from mk_advanced_scenarios import build_advanced_15_scenarios  # noqa: E402
 from mk_helpers import (  # noqa: E402
     DEFAULT_NS,
@@ -1156,7 +1156,7 @@ def _parse_event_ts(ev: JsonObj) -> datetime:
 
 def _to_jsonl(events: list[JsonObj]) -> str:
     ordered = sorted(events, key=_parse_event_ts)
-    return "".join(json.dumps(ev, separators=(",", ":")) + "\n" for ev in ordered)
+    return format_jsonl(ordered)
 
 
 def render_suite_files(specs: list[MultiKueueScenarioSpec]) -> dict[str, str]:
@@ -1281,12 +1281,8 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(stale_dir)
     written = 0
     for rel_path, content in files.items():
-        path = SUITE_DIR / rel_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.is_file() and path.read_text(encoding="utf-8") == content:
-            continue
-        path.write_text(content, encoding="utf-8")
-        written += 1
+        if write_text_if_changed(SUITE_DIR / rel_path, content):
+            written += 1
     print(
         f"Successfully generated cleanly: {len(specs)} MultiKueue scenarios under {SUITE_DIR} "
         f"({written}/{len(files)} file(s) updated)."

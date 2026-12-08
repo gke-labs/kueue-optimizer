@@ -20,6 +20,7 @@ from collections import Counter, defaultdict
 import os
 from pathlib import Path
 import re
+import shlex
 from typing import Any
 
 from chamber.constants import SCRIPT_DIR
@@ -48,6 +49,29 @@ def fmt_quantity(val: float, resource_name: str = "") -> str:
     return format_resource_quantity(val, resource_name, show_tib_paren=True)
 
 
+def _format_window_sat_parts(a: ScenarioAnalysis, window_sec: float) -> list[str]:
+    """Render offered-saturation pills across primary, CPU, memory, and accelerator resources."""
+    parts: list[str] = []
+    headline_sat = a.saturation_over_window_pct(a.unadmitted_wfs, a.primary_sat_resource, window_sec)
+    cpu_sat = a.saturation_over_window_pct(a.unadmitted_wfs, "cpu", window_sec)
+    mem_sat = a.saturation_over_window_pct(a.unadmitted_wfs, "memory", window_sec)
+    if headline_sat is not None:
+        parts.append(f"{a.primary_sat_label}: **{headline_sat:.2f}%**")
+    if a.primary_sat_resource != "cpu" and cpu_sat is not None:
+        parts.append(f"`cpu`: **{cpu_sat:.2f}%**")
+    if a.primary_sat_resource != "memory" and mem_sat is not None:
+        parts.append(f"`memory`: **{mem_sat:.2f}%**")
+    if (
+        a.primary_accel_resource
+        and a.primary_accel_resource != a.primary_sat_resource
+        and a.total_wf_accel > 0
+    ):
+        acc_sat = a.saturation_over_window_pct(a.unadmitted_wfs, a.primary_accel_resource, window_sec)
+        if acc_sat is not None:
+            parts.append(f"`{a.primary_accel_resource}`: **{acc_sat:.2f}%**")
+    return parts
+
+
 def _render_overview_section(
     a: ScenarioAnalysis,
     plan_5m: dict[str, Any] | None,
@@ -57,9 +81,6 @@ def _render_overview_section(
 
     total_wf_dur_stats = calc_summary_stats([w.duration_sec for w in a.unadmitted_wfs])
     total_wf_pod_stats = calc_summary_stats([float(w.total_pods) for w in a.unadmitted_wfs])
-    headline_sat = a.saturation_pct(a.unadmitted_wfs, a.primary_sat_resource)
-    cpu_sat_all = a.saturation_pct(a.unadmitted_wfs, "cpu")
-    mem_sat_all = a.saturation_pct(a.unadmitted_wfs, "memory")
 
     cap_summary_parts = [
         f"**{a.total_node_count:,} nodes**",
@@ -154,42 +175,8 @@ def _render_overview_section(
         f"`max={format_duration_short(total_wf_dur_stats['max'])}` |"
     )
 
-    sat_parts = []
-    if headline_sat is not None:
-        sat_parts.append(f"{a.primary_sat_label}: **{headline_sat:.2f}%**")
-    if a.primary_sat_resource != "cpu" and cpu_sat_all is not None:
-        sat_parts.append(f"`cpu`: **{cpu_sat_all:.2f}%**")
-    if a.primary_sat_resource != "memory" and mem_sat_all is not None:
-        sat_parts.append(f"`memory`: **{mem_sat_all:.2f}%**")
-    if (
-        a.primary_accel_resource
-        and a.primary_accel_resource != a.primary_sat_resource
-        and a.total_wf_accel > 0
-    ):
-        acc_sat_all = a.saturation_pct(a.unadmitted_wfs, a.primary_accel_resource)
-        if acc_sat_all is not None:
-            sat_parts.append(f"`{a.primary_accel_resource}`: **{acc_sat_all:.2f}%**")
-
-    headline_sat_6h = a.saturation_over_window_pct(a.unadmitted_wfs, a.primary_sat_resource, DEFAULT_SIX_HOUR_SEC)
-    cpu_sat_6h = a.saturation_over_window_pct(a.unadmitted_wfs, "cpu", DEFAULT_SIX_HOUR_SEC)
-    mem_sat_6h = a.saturation_over_window_pct(a.unadmitted_wfs, "memory", DEFAULT_SIX_HOUR_SEC)
-    sat_6h_parts = []
-    if headline_sat_6h is not None:
-        sat_6h_parts.append(f"{a.primary_sat_label}: **{headline_sat_6h:.2f}%**")
-    if a.primary_sat_resource != "cpu" and cpu_sat_6h is not None:
-        sat_6h_parts.append(f"`cpu`: **{cpu_sat_6h:.2f}%**")
-    if a.primary_sat_resource != "memory" and mem_sat_6h is not None:
-        sat_6h_parts.append(f"`memory`: **{mem_sat_6h:.2f}%**")
-    if (
-        a.primary_accel_resource
-        and a.primary_accel_resource != a.primary_sat_resource
-        and a.total_wf_accel > 0
-    ):
-        acc_sat_6h = a.saturation_over_window_pct(
-            a.unadmitted_wfs, a.primary_accel_resource, DEFAULT_SIX_HOUR_SEC
-        )
-        if acc_sat_6h is not None:
-            sat_6h_parts.append(f"`{a.primary_accel_resource}`: **{acc_sat_6h:.2f}%**")
+    sat_parts = _format_window_sat_parts(a, a.test_length_sec)
+    sat_6h_parts = _format_window_sat_parts(a, DEFAULT_SIX_HOUR_SEC)
 
     empty_sat_note = "n/a (instantaneous $t=0$ burst: $T_{\\text{test}} = 0$)"
     sat_window_summary = " · ".join(sat_parts) if sat_parts else empty_sat_note
@@ -305,6 +292,16 @@ def _render_nodes_section(a: ScenarioAnalysis) -> list[str]:
     return md
 
 
+def _count_nonempty_node_labels(nodes: list[dict[str, Any]], label_key: str) -> Counter[str]:
+    """Count non-empty node label values across nodes for `label_key`."""
+    counts: Counter[str] = Counter()
+    for n_obj in nodes:
+        val = ((n_obj.get("metadata") or {}).get("labels") or {}).get(label_key)
+        if val is not None and str(val) != "":
+            counts[str(val)] += 1
+    return counts
+
+
 def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
     md: list[str] = ["---", "", "## 3. Cluster Topology & Node Distribution", ""]
 
@@ -334,11 +331,7 @@ def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
             md.append("| :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |")
 
             for lv_idx, lbl_key in enumerate(levels, start=1):
-                dom_counts: Counter[str] = Counter()
-                for n_obj in a.all_nodes:
-                    val = ((n_obj.get("metadata") or {}).get("labels") or {}).get(lbl_key)
-                    if val is not None and str(val) != "":
-                        dom_counts[str(val)] += 1
+                dom_counts = _count_nonempty_node_labels(a.all_nodes, lbl_key)
                 if not dom_counts:
                     md.append(
                         f"| `L{lv_idx}` | `{lbl_key}` | `0` | `0 / {a.total_node_count:,}` | — | — | — | — | Unused | *(label absent on nodes)* |"
@@ -372,11 +365,7 @@ def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
                 md.append("```text")
                 md.append(f"Cluster Total: {a.total_node_count:,} nodes")
                 for lv_idx, lbl_key in enumerate(levels, start=1):
-                    dom_counts = Counter(
-                        str(((n.get("metadata") or {}).get("labels") or {}).get(lbl_key))
-                        for n in a.all_nodes
-                        if ((n.get("metadata") or {}).get("labels") or {}).get(lbl_key) is not None
-                    )
+                    dom_counts = _count_nonempty_node_labels(a.all_nodes, lbl_key)
                     indent_str = "  " * lv_idx
                     if not dom_counts:
                         md.append(f"{indent_str}└── L{lv_idx} [{lbl_key}]: 0 domains (not labeled on nodes)")
@@ -411,7 +400,7 @@ def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
             lk in COMMON_TOPOLOGY_LABEL_CANDIDATES
             or any(sub in lk.lower() for sub in ("topology", "partition", "rack", "island", "cube", "zone", "block", "switch"))
         )
-        and 1 < len(a.label_val_sets[lk]) < a.total_node_count
+        and 1 < len({v for v in a.label_val_sets[lk] if v != ""}) < a.total_node_count
     ]
     if extra_topo_keys:
         md.append("### Additional Node Placement / Topology Labels on Nodes")
@@ -419,11 +408,9 @@ def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
         md.append("| Node Label Key | Distinct Values | Min Nodes/Value | Median (P50) | Mean Nodes/Value | Max Nodes/Value | Distribution Summary |")
         md.append("| :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
         for lk in extra_topo_keys:
-            dom_counts = Counter(
-                str(((n.get("metadata") or {}).get("labels") or {}).get(lk))
-                for n in a.all_nodes
-                if ((n.get("metadata") or {}).get("labels") or {}).get(lk) is not None
-            )
+            dom_counts = _count_nonempty_node_labels(a.all_nodes, lk)
+            if not dom_counts:
+                continue
             st_c = calc_summary_stats([float(c) for c in dom_counts.values()])
             size_hist = Counter(dom_counts.values())
             hist_desc = ", ".join(
@@ -917,14 +904,14 @@ def _render_workload_analysis_section(
             f"# Run at 100% offered {a.primary_sat_resource} saturation in a 5-minute (300s) wall-clock window:"
         )
         md.append(
-            f"python3 deploy/scripts/testrunner.py --scenario {a.rel_dir} --speedup {plan_5m['speedup_str']} --duration {plan_5m['rec_duration_flag']}"
+            f"python3 deploy/scripts/testrunner.py {shlex.quote(a.rel_dir)} --speedup {plan_5m['speedup_str']} --duration {plan_5m['rec_duration_flag']}"
         )
         md.append("")
         md.append(
             f"# Run at 100% offered {a.primary_sat_resource} saturation in a 10-minute (600s) wall-clock window:"
         )
         md.append(
-            f"python3 deploy/scripts/testrunner.py --scenario {a.rel_dir} --speedup {plan_10m['speedup_str']} --duration {plan_10m['rec_duration_flag']}"
+            f"python3 deploy/scripts/testrunner.py {shlex.quote(a.rel_dir)} --speedup {plan_10m['speedup_str']} --duration {plan_10m['rec_duration_flag']}"
         )
         md.append("```")
         md.append("")

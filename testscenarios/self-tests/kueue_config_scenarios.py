@@ -30,7 +30,18 @@ Covers Category 16 (`st76`–`st80`):
 
 from __future__ import annotations
 
+from pathlib import Path
+import sys
 from typing import Any, Callable
+
+_TESTSCENARIOS_DIR = Path(__file__).resolve().parent.parent
+if str(_TESTSCENARIOS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTSCENARIOS_DIR))
+
+from scenario_gen_common import (  # noqa: E402
+    make_kueue_configuration as _common_make_kueue_configuration,
+    make_kwok_node,
+)
 
 
 DEFAULT_NS = "st-workloads"
@@ -44,17 +55,10 @@ def _make_kueue_configuration(
     admission_fair_sharing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a `config.kueue.x-k8s.io/v1beta2` `Configuration` object for `infra.json`."""
-    cfg: dict[str, Any] = {
-        "apiVersion": "config.kueue.x-k8s.io/v1beta2",
-        "kind": "Configuration",
-    }
-    if fair_sharing_strategies is not None:
-        cfg["fairSharing"] = {
-            "preemptionStrategies": list(fair_sharing_strategies),
-        }
-    if admission_fair_sharing is not None:
-        cfg["admissionFairSharing"] = dict(admission_fair_sharing)
-    return cfg
+    return _common_make_kueue_configuration(
+        fair_sharing_strategies=fair_sharing_strategies,
+        admission_fair_sharing=admission_fair_sharing,
+    )
 
 
 def _make_node(
@@ -66,54 +70,28 @@ def _make_node(
     mem_gi_per_node: int = 64,
 ) -> dict[str, Any]:
     name = f"st-node-{idx:02d}"
-    return {
-        "apiVersion": "v1",
-        "kind": "Node",
-        "metadata": {
-            "name": name,
-            "uid": det_uid_fn(f"node:{name}"),
-            "labels": {
-                "beta.kubernetes.io/arch": "amd64",
-                "beta.kubernetes.io/os": "linux",
-                "kubernetes.io/arch": "amd64",
-                "kubernetes.io/hostname": name,
-                "kubernetes.io/os": "linux",
-                "kubernetes.io/role": "agent",
-                "node-role.kubernetes.io/agent": "",
-                "type": "kwok",
-                "kueue-optimizer.gke.io/node-role": "agent",
-                "cloud.google.com/gke-tpu-accelerator": DEFAULT_ACCEL_LABEL,
-            },
-            "annotations": {
-                "kwok.x-k8s.io/node": "fake",
-                "node.alpha.kubernetes.io/ttl": "0",
-            },
+    return make_kwok_node(
+        name=name,
+        uid=det_uid_fn(f"node:{name}"),
+        labels={
+            "beta.kubernetes.io/arch": "amd64",
+            "beta.kubernetes.io/os": "linux",
+            "kubernetes.io/arch": "amd64",
+            "kubernetes.io/hostname": name,
+            "kubernetes.io/os": "linux",
+            "kubernetes.io/role": "agent",
+            "node-role.kubernetes.io/agent": "",
+            "type": "kwok",
+            "kueue-optimizer.gke.io/node-role": "agent",
+            "cloud.google.com/gke-tpu-accelerator": DEFAULT_ACCEL_LABEL,
         },
-        "spec": {},
-        "status": {
-            "phase": "Running",
-            "capacity": {
-                "cpu": str(cpu_per_node),
-                "memory": f"{mem_gi_per_node}Gi",
-                "pods": "110",
-                "google.com/tpu": str(tpu_per_node),
-            },
-            "allocatable": {
-                "cpu": str(cpu_per_node),
-                "memory": f"{mem_gi_per_node}Gi",
-                "pods": "110",
-                "google.com/tpu": str(tpu_per_node),
-            },
-            "conditions": [
-                {
-                    "type": "Ready",
-                    "status": "True",
-                    "reason": "KubeletReady",
-                    "message": "kubelet is posting ready status",
-                }
-            ],
-        },
-    }
+        cpu=cpu_per_node,
+        mem_gi=mem_gi_per_node,
+        accel_count=tpu_per_node,
+        include_node_resource_annotations=False,
+        include_phase=True,
+        ready_message="kubelet is posting ready status",
+    )
 
 
 def _make_afs_cluster_queue(

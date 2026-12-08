@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import subprocess
 import sys
 import time
@@ -500,14 +501,52 @@ def main(argv: list[str] | None = None) -> int:
     elif not args.watch:
         args.no_cleanup = True
 
-    queueing_strategy = normalize_queueing_strategy(args.queueing_mode)
-    exec_seconds = parse_duration_seconds(args.exec_seconds) or 10.0
+    if args.cleanup and args.cleanup_workloads:
+        parser.error("Cannot combine --cleanup and --cleanup-workloads; pick one cleanup mode.")
 
     total_cpu = args.nodes * args.node_cpu
     total_memory_gb = args.nodes * args.node_memory_gb
     total_pods = args.nodes * args.node_pods
 
     try:
+        queueing_strategy = normalize_queueing_strategy(args.queueing_mode)
+        exec_seconds = parse_duration_seconds(args.exec_seconds)
+        if exec_seconds is None or not math.isfinite(exec_seconds) or exec_seconds <= 0.0:
+            raise ValueError(f"--exec-seconds must be finite and > 0, got {args.exec_seconds!r}")
+        for flag, val in (
+            ("--nodes", args.nodes),
+            ("--node-cpu", args.node_cpu),
+            ("--node-memory-gb", args.node_memory_gb),
+            ("--node-pods", args.node_pods),
+            ("--min-pods", args.min_pods),
+            ("--min-cpu", args.min_cpu),
+            ("--min-mem-gb", args.min_mem_gb),
+        ):
+            if val <= 0:
+                raise ValueError(f"{flag} must be > 0, got {val}")
+        if args.jobsets < 0:
+            raise ValueError(f"--jobsets must be >= 0, got {args.jobsets}")
+        if args.min_pods > args.max_pods:
+            raise ValueError(f"--min-pods ({args.min_pods}) must be <= --max-pods ({args.max_pods})")
+        if args.min_cpu > args.max_cpu:
+            raise ValueError(f"--min-cpu ({args.min_cpu}) must be <= --max-cpu ({args.max_cpu})")
+        if args.min_mem_gb > args.max_mem_gb:
+            raise ValueError(f"--min-mem-gb ({args.min_mem_gb}) must be <= --max-mem-gb ({args.max_mem_gb})")
+        if args.jobsets > 0 and not args.cleanup and not args.cleanup_workloads:
+            if args.min_pods > total_pods:
+                raise ValueError(
+                    f"--min-pods ({args.min_pods}) exceeds total cluster pod capacity ({total_pods})"
+                )
+            if args.min_pods * args.min_cpu > total_cpu:
+                raise ValueError(
+                    f"Minimum JobSet CPU (--min-pods={args.min_pods} * --min-cpu={args.min_cpu}) "
+                    f"exceeds total cluster CPU ({total_cpu})"
+                )
+            if args.min_pods * args.min_mem_gb > total_memory_gb:
+                raise ValueError(
+                    f"Minimum JobSet memory (--min-pods={args.min_pods} * --min-mem-gb={args.min_mem_gb}Gi) "
+                    f"exceeds total cluster memory ({total_memory_gb}Gi)"
+                )
         fair_sharing_strategies = (
             parse_fair_sharing_strategies(args.fair_sharing_strategies)
             if args.fair_sharing_strategies is not None

@@ -9357,5 +9357,509 @@ class TestFullAnonymizationAndDictionary(unittest.TestCase):
             self.assertEqual(round(ab.scheduled_workflows[0].execution_duration_sec, 1), 11.0)
 
 
+class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):
+    """Regression tests for scenario_readme, demo CLI validation, and TESTRUNNER.md coverage."""
+
+    def test_hugepages_excluded_from_accelerator_classification(self) -> None:
+        from scenario_readme import analyze_scenario, describe_node_group
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "hugepages-cpu"
+            sc_dir.mkdir()
+            node_obj = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "hp-node-0", "labels": {"kubernetes.io/hostname": "hp-node-0"}},
+                "status": {
+                    "capacity": {
+                        "cpu": "16",
+                        "memory": "64Gi",
+                        "pods": "110",
+                        "ephemeral-storage": "100Gi",
+                        "hugepages-2Mi": "1Gi",
+                        "hugepages-1Gi": "0",
+                    },
+                    "allocatable": {
+                        "cpu": "15",
+                        "memory": "60Gi",
+                        "pods": "110",
+                        "hugepages-2Mi": "1Gi",
+                    },
+                },
+            }
+            (sc_dir / "infra.json").write_text(
+                json.dumps({"timestamp": "2026-10-30T12:00:00Z", "eventType": "New", "payload": node_obj}) + "\n",
+                encoding="utf-8",
+            )
+            (sc_dir / "workflows.json").write_text("", encoding="utf-8")
+            (sc_dir / "execution-time.json").write_text("", encoding="utf-8")
+
+            analysis = analyze_scenario(sc_dir)
+            self.assertEqual(analysis.accel_resources, [])
+            self.assertIsNone(analysis.primary_accel_resource)
+            self.assertEqual(analysis.primary_sat_resource, "cpu")
+            self.assertNotIn("hugepages", describe_node_group(node_obj, 0))
+
+    def test_legacy_missing_workload_state_matches_loader_suspend_rule(self) -> None:
+        from scenario_readme import analyze_scenario
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "legacy-wlstate"
+            sc_dir.mkdir()
+            t0 = "2026-10-30T12:00:00Z"
+            t1 = "2026-10-30T12:00:10Z"
+            node_obj = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "n0", "labels": {"kubernetes.io/hostname": "n0"}},
+                "status": {"capacity": {"cpu": "8", "memory": "16Gi", "pods": "110"}},
+            }
+            ns_obj = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "ai-lab"}}
+            rf_obj = {"apiVersion": "kueue.x-k8s.io/v1beta1", "kind": "ResourceFlavor", "metadata": {"name": "rf"}}
+            cq_obj = {
+                "apiVersion": "kueue.x-k8s.io/v1beta1",
+                "kind": "ClusterQueue",
+                "metadata": {"name": "cq"},
+                "spec": {"resourceGroups": [{"coveredResources": ["cpu"], "flavors": [{"name": "rf", "resources": [{"name": "cpu", "nominalQuota": "8"}]}]}]},
+            }
+            lq_obj = {
+                "apiVersion": "kueue.x-k8s.io/v1beta1",
+                "kind": "LocalQueue",
+                "metadata": {"name": "lq", "namespace": "ai-lab"},
+                "spec": {"clusterQueue": "cq"},
+            }
+            (sc_dir / "infra.json").write_text(
+                "\n".join(
+                    json.dumps({"timestamp": t0, "eventType": "New", "payload": obj})
+                    for obj in (node_obj, ns_obj, rf_obj, cq_obj, lq_obj)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            running_job = {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "t0-running-job",
+                    "namespace": "ai-lab",
+                    "labels": {"kueue.x-k8s.io/queue-name": "lq"},
+                },
+                "spec": {
+                    "suspend": False,
+                    "template": {
+                        "spec": {
+                            "restartPolicy": "Never",
+                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "1Gi"}}}],
+                        }
+                    },
+                },
+            }
+            queued_job = {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "queued-job",
+                    "namespace": "ai-lab",
+                    "labels": {"kueue.x-k8s.io/queue-name": "lq"},
+                },
+                "spec": {
+                    "suspend": True,
+                    "template": {
+                        "spec": {
+                            "restartPolicy": "Never",
+                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "1Gi"}}}],
+                        }
+                    },
+                },
+            }
+            (sc_dir / "workflows.json").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "timestamp": t0,
+                                "eventType": "New",
+                                "payload": {"objectKind": "Job", "name": "t0-running-job", "namespace": "ai-lab", "object": running_job},
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t1,
+                                "eventType": "New",
+                                "payload": {"objectKind": "Job", "name": "queued-job", "namespace": "ai-lab", "object": queued_job},
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (sc_dir / "execution-time.json").write_text("", encoding="utf-8")
+
+            analysis = analyze_scenario(sc_dir)
+            self.assertEqual([w.name for w in analysis.admitted_at_start_wfs], ["t0-running-job"])
+            self.assertEqual([w.name for w in analysis.unadmitted_wfs], ["queued-job"])
+
+    def test_extract_workflow_priority_supports_job_deployment_and_pod(self) -> None:
+        from scenario_readme import analyze_scenario
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "mixed-kind-priorities"
+            sc_dir.mkdir()
+            t0 = "2026-10-30T12:00:00Z"
+            t1 = "2026-10-30T12:00:10Z"
+            t2 = "2026-10-30T12:00:20Z"
+            node_obj = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "n0", "labels": {"kubernetes.io/hostname": "n0"}},
+                "status": {"capacity": {"cpu": "16", "memory": "32Gi", "pods": "110"}},
+            }
+            ns_obj = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "ai-lab"}}
+            wpc_high = {
+                "apiVersion": "kueue.x-k8s.io/v1beta1",
+                "kind": "WorkloadPriorityClass",
+                "metadata": {"name": "high-prio"},
+                "value": 1000,
+            }
+            wpc_med = {
+                "apiVersion": "kueue.x-k8s.io/v1beta1",
+                "kind": "WorkloadPriorityClass",
+                "metadata": {"name": "med-prio"},
+                "value": 500,
+            }
+            wpc_low = {
+                "apiVersion": "kueue.x-k8s.io/v1beta1",
+                "kind": "WorkloadPriorityClass",
+                "metadata": {"name": "low-prio"},
+                "value": 100,
+            }
+            (sc_dir / "infra.json").write_text(
+                "\n".join(
+                    json.dumps({"timestamp": t0, "eventType": "New", "payload": obj})
+                    for obj in (node_obj, ns_obj, wpc_high, wpc_med, wpc_low)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            job_obj = {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {"name": "j-prio", "namespace": "ai-lab", "labels": {"kueue.x-k8s.io/queue-name": "lq"}},
+                "spec": {
+                    "suspend": True,
+                    "template": {
+                        "spec": {
+                            "priorityClassName": "high-prio",
+                            "restartPolicy": "Never",
+                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "1Gi"}}}],
+                        }
+                    },
+                },
+            }
+            dep_obj = {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "dep-prio", "namespace": "ai-lab", "labels": {"kueue.x-k8s.io/queue-name": "lq"}},
+                "spec": {
+                    "replicas": 2,
+                    "selector": {"matchLabels": {"app": "dep-prio"}},
+                    "template": {
+                        "metadata": {"labels": {"app": "dep-prio"}},
+                        "spec": {
+                            "priorityClassName": "med-prio",
+                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}],
+                        },
+                    },
+                },
+            }
+            pod_obj = {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "pod-prio", "namespace": "ai-lab", "labels": {"kueue.x-k8s.io/queue-name": "lq"}},
+                "spec": {
+                    "priorityClassName": "low-prio",
+                    "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}}],
+                },
+            }
+            t3 = "2026-10-30T12:00:30Z"
+            (sc_dir / "workflows.json").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "timestamp": t1,
+                                "eventType": "New",
+                                "workloadState": "NotAdmitted",
+                                "payload": {"objectKind": "Job", "name": "j-prio", "namespace": "ai-lab", "object": job_obj},
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t2,
+                                "eventType": "New",
+                                "workloadState": "NotAdmitted",
+                                "payload": {"objectKind": "Deployment", "name": "dep-prio", "namespace": "ai-lab", "object": dep_obj},
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "timestamp": t3,
+                                "eventType": "New",
+                                "workloadState": "NotAdmitted",
+                                "payload": {"objectKind": "Pod", "name": "pod-prio", "namespace": "ai-lab", "object": pod_obj},
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (sc_dir / "execution-time.json").write_text("", encoding="utf-8")
+
+            analysis = analyze_scenario(sc_dir)
+            prios = {w.name: (w.priority_class, w.priority_value) for w in analysis.unadmitted_wfs}
+            self.assertEqual(prios["j-prio"], ("high-prio", 1000))
+            self.assertEqual(prios["dep-prio"], ("med-prio", 500))
+            self.assertEqual(prios["pod-prio"], ("low-prio", 100))
+
+    def test_empty_string_topology_label_excluded_from_tree_summary(self) -> None:
+        from scenario_readme import generate_readme_for_scenario
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "empty-topo-label"
+            sc_dir.mkdir()
+            t0 = "2026-10-30T12:00:00Z"
+            topo_obj = {
+                "apiVersion": "kueue.x-k8s.io/v1alpha1",
+                "kind": "Topology",
+                "metadata": {"name": "tpu-topo"},
+                "spec": {
+                    "levels": [
+                        {"nodeLabel": "topo/rack"},
+                        {"nodeLabel": "topo/block"},
+                    ]
+                },
+            }
+            n0 = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": "n0",
+                    "labels": {
+                        "kubernetes.io/hostname": "n0",
+                        "topo/rack": "r0",
+                        "topo/block": "",
+                        "extra-topology-group": "g0",
+                        "cloud.google.com/gke-nodepool-zone": "z0",
+                        "topology.k8s.io/single-nonempty-switch": "s0",
+                    },
+                },
+                "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
+            }
+            n1 = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": "n1",
+                    "labels": {
+                        "kubernetes.io/hostname": "n1",
+                        "topo/rack": "r1",
+                        "topo/block": "",
+                        "extra-topology-group": "g1",
+                        "cloud.google.com/gke-nodepool-zone": "z1",
+                        "topology.k8s.io/single-nonempty-switch": "",
+                    },
+                },
+                "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
+            }
+            n2 = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": "n2",
+                    "labels": {
+                        "kubernetes.io/hostname": "n2",
+                        "topo/rack": "r2",
+                        "topo/block": "",
+                        "extra-topology-group": "",
+                        "cloud.google.com/gke-nodepool-zone": "z2",
+                        "topology.k8s.io/single-nonempty-switch": "",
+                    },
+                },
+                "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
+            }
+            n3 = {
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": "n3",
+                    "labels": {
+                        "kubernetes.io/hostname": "n3",
+                        "topo/rack": "r3",
+                        "topo/block": "",
+                        "extra-topology-group": "g0",
+                        "cloud.google.com/gke-nodepool-zone": "",
+                        "topology.k8s.io/single-nonempty-switch": "",
+                    },
+                },
+                "status": {"capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"}},
+            }
+            (sc_dir / "infra.json").write_text(
+                "\n".join(json.dumps({"timestamp": t0, "eventType": "New", "payload": o}) for o in (topo_obj, n0, n1, n2, n3))
+                + "\n",
+                encoding="utf-8",
+            )
+            (sc_dir / "workflows.json").write_text("", encoding="utf-8")
+            (sc_dir / "execution-time.json").write_text("", encoding="utf-8")
+
+            md = generate_readme_for_scenario(sc_dir)
+            self.assertIn("L2 [topo/block]: 0 domains (not labeled on nodes)", md)
+            # Additional placement label table excludes empty-string value ("g0" x2, "g1" x1 -> 2 distinct values),
+            # retains 3 non-empty values + "" across 4 nodes, and drops 1 non-empty value + "".
+            self.assertIn("| `extra-topology-group` | **2** |", md)
+            self.assertIn("| `cloud.google.com/gke-nodepool-zone` | **3** |", md)
+            self.assertNotIn("| `topology.k8s.io/single-nonempty-switch` |", md)
+
+    def test_generated_readme_commands_avoid_nonexistent_scenario_flag(self) -> None:
+        import shlex
+
+        from scenario_readme import generate_readme_for_scenario
+
+        md = generate_readme_for_scenario(REPO_ROOT / "testscenarios" / "demo")
+        self.assertNotIn("--scenario ", md)
+
+        cmds = [
+            line.strip()
+            for line in md.splitlines()
+            if line.strip().startswith("python3 deploy/scripts/testrunner.py ")
+        ]
+        self.assertGreaterEqual(len(cmds), 2)
+
+        parser = testrunner.build_arg_parser()
+        parser.allow_abbrev = False
+        for cmd in cmds:
+            tokens = shlex.split(cmd)[2:]
+            parsed = parser.parse_args(tokens)
+            self.assertEqual(parsed.scenario_pos, "testscenarios/demo")
+
+        # Directory path containing spaces must be shell-quoted so shlex.split recovers a single scenario_pos.
+        from scenario_readme import analyze_scenario, render_scenario_readme
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced_dir = Path(tmp) / "my scenario"
+            spaced_dir.mkdir()
+            (spaced_dir / "infra.json").write_text(
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-30T12:00:00Z",
+                        "eventType": "New",
+                        "payload": {
+                            "apiVersion": "v1",
+                            "kind": "Node",
+                            "metadata": {"name": "n0", "labels": {"kubernetes.io/hostname": "n0"}},
+                            "status": {"capacity": {"cpu": "8", "memory": "16Gi", "pods": "110"}},
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (spaced_dir / "workflows.json").write_text(
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-30T12:00:10Z",
+                        "eventType": "New",
+                        "workloadState": "NotAdmitted",
+                        "payload": {
+                            "objectKind": "Job",
+                            "name": "j0",
+                            "namespace": "ns0",
+                            "localQueueName": "lq0",
+                            "object": {
+                                "apiVersion": "batch/v1",
+                                "kind": "Job",
+                                "metadata": {"name": "j0", "namespace": "ns0", "labels": {"kueue.x-k8s.io/queue-name": "lq0"}},
+                                "spec": {
+                                    "suspend": True,
+                                    "template": {
+                                        "spec": {
+                                            "restartPolicy": "Never",
+                                            "containers": [{"name": "c", "image": "pause", "resources": {"requests": {"cpu": "2", "memory": "1Gi"}}}],
+                                        }
+                                    },
+                                },
+                            },
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (spaced_dir / "execution-time.json").write_text("", encoding="utf-8")
+            analysis_sp = analyze_scenario(spaced_dir)
+            analysis_sp.rel_dir = "testscenarios/my scenario"
+            md_sp = render_scenario_readme(analysis_sp)
+            cmds_sp = [
+                line.strip()
+                for line in md_sp.splitlines()
+                if line.strip().startswith("python3 deploy/scripts/testrunner.py ")
+            ]
+            self.assertGreaterEqual(len(cmds_sp), 2)
+            for cmd in cmds_sp:
+                self.assertIn("'testscenarios/my scenario'", cmd)
+                parsed_sp = parser.parse_args(shlex.split(cmd)[2:])
+                self.assertEqual(parsed_sp.scenario_pos, "testscenarios/my scenario")
+
+    def test_demo_cli_validation_rejects_bad_flags_with_system_exit(self) -> None:
+        import contextlib
+
+        import demo
+
+        bad_argvs = [
+            (["--queueing-mode", "InvalidMode"], "InvalidMode"),
+            (["--exec-seconds", "bogus"], "Invalid duration 'bogus'"),
+            (["--exec-seconds", "0"], "must be finite and > 0"),
+            (["--exec-seconds=-5s"], "Invalid duration '-5s'"),
+            (["--exec-seconds", "nan"], "Invalid duration 'nan'"),
+            (["--nodes", "0"], "--nodes must be > 0"),
+            (["--node-cpu", "0"], "--node-cpu must be > 0"),
+            (["--min-pods", "10", "--max-pods", "5"], "--min-pods (10) must be <= --max-pods (5)"),
+            (["--min-cpu", "5", "--max-cpu", "2"], "--min-cpu (5) must be <= --max-cpu (2)"),
+            (["--min-mem-gb", "8", "--max-mem-gb", "4"], "--min-mem-gb (8) must be <= --max-mem-gb (4)"),
+            (["--nodes", "1", "--node-cpu", "2", "--min-pods", "4", "--max-pods", "4", "--min-cpu", "1"], "total cluster CPU"),
+            (["--jobsets", "-1"], "--jobsets must be >= 0"),
+            (["--cleanup", "--cleanup-workloads"], "Cannot combine --cleanup and --cleanup-workloads"),
+        ]
+        for argv, expected_substr in bad_argvs:
+            with self.subTest(argv=argv):
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(ChamberManager, "cleanup_chamber") as m_clean,
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        demo.main([*argv, "--dry-run"])
+                self.assertNotEqual(ctx.exception.code, 0)
+                error_lines = "\n".join(
+                    ln for ln in err_buf.getvalue().splitlines() if ": error: " in ln
+                )
+                self.assertIn(expected_substr, error_lines)
+                m_clean.assert_not_called()
+
+    def test_testrunner_md_documents_all_primary_cli_flags(self) -> None:
+        doc_text = (REPO_ROOT / "TESTRUNNER.md").read_text(encoding="utf-8")
+        parser = testrunner.build_arg_parser()
+        missing = [
+            action.option_strings[0]
+            for action in parser._actions
+            if action.option_strings
+            and action.dest != "help"
+            and action.option_strings[0] not in doc_text
+        ]
+        self.assertEqual(missing, [])
+
+
 if __name__ == "__main__":
     unittest.main()

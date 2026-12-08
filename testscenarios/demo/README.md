@@ -210,10 +210,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered cpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py --scenario testscenarios/demo --speedup 0.404 --duration 5m
+python3 deploy/scripts/testrunner.py testscenarios/demo --speedup 0.404 --duration 5m
 
 # Run at 100% offered cpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py --scenario testscenarios/demo --speedup 0.202 --duration 10m
+python3 deploy/scripts/testrunner.py testscenarios/demo --speedup 0.202 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

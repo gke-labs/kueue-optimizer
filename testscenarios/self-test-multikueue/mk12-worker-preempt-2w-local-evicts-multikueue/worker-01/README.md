@@ -178,10 +178,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py --scenario testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue/worker-01 --speedup 0.013 --duration 5m
+python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue/worker-01 --speedup 0.013 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py --scenario testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue/worker-01 --speedup 0.007 --duration 10m
+python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue/worker-01 --speedup 0.007 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

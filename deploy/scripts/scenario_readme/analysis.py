@@ -43,6 +43,7 @@ from chamber.scenario import (
     has_kueue_queue_or_domain,
     index_execution_times,
     is_child_workflow_owned_by_tracked_parent,
+    iter_workflow_pod_templates,
 )
 from chamber.yaml_utils import load_jsonl_events
 from runner.validation import MAX_K8S_NAME_LEN, SYSTEM_NAMESPACES, _extract_existing_pod_exec_seconds
@@ -200,7 +201,7 @@ def describe_node_group(
         accel_res = [
             f"{v}x {k}"
             for k, v in sorted(cap.items())
-            if k not in ("cpu", "memory", "pods", "ephemeral-storage")
+            if not _is_non_accel_resource(k)
         ]
         cpu_s = cap.get("cpu", "?")
         mem_s = cap.get("memory", "?")
@@ -209,6 +210,15 @@ def describe_node_group(
         else:
             parts.append(f"CPU Node ({cpu_s} CPU, {mem_s} RAM)")
     return f"Group {group_idx + 1}: " + " / ".join(parts)
+
+
+_BASE_NODE_RESOURCE_KEYS: tuple[str, ...] = ("cpu", "memory", "pods", "ephemeral-storage")
+
+
+def _is_non_accel_resource(resource_key: str) -> bool:
+    """Return True for base scalar node resources and Linux hugepages capacity keys."""
+    rk = str(resource_key)
+    return rk in _BASE_NODE_RESOURCE_KEYS or rk.startswith("hugepages-")
 
 
 def extract_rg_totals(obj_spec: dict[str, Any]) -> tuple[dict[str, float], dict[str, str], dict[str, str], list[str]]:
@@ -652,7 +662,7 @@ def _classify_nodes(nodes_by_name: dict[str, dict[str, Any]]) -> dict[str, Any]:
             cluster_alloc[rk] += parse_k8s_quantity(rv, rk)
 
     accel_resources = sorted(
-        rk for rk in cluster_cap.keys() if rk not in ("cpu", "memory", "pods", "ephemeral-storage")
+        rk for rk in cluster_cap.keys() if not _is_non_accel_resource(rk)
     )
     primary_accel_resource = accel_resources[0] if accel_resources else None
     ordered_res_keys = ["cpu", "memory", "pods"] + [
@@ -743,6 +753,7 @@ def _extract_workflow_priority(
     labels: dict[str, Any],
     annotations: dict[str, Any],
     priority_value_by_name: dict[str, int],
+    kind: str | None = None,
 ) -> tuple[str, int]:
     pc_name = str(
         labels.get("kueue.x-k8s.io/priority-class")
@@ -750,11 +761,10 @@ def _extract_workflow_priority(
         or ""
     ).strip()
     if not pc_name:
-        spec = obj.get("spec") or {}
-        for rj in spec.get("replicatedJobs") or []:
-            p_spec = (((rj.get("template") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}
+        for tpl in iter_workflow_pod_templates(obj, kind):
+            p_spec = (tpl.template.get("spec") or {}) if isinstance(tpl.template, dict) else {}
             if p_spec.get("priorityClassName"):
-                pc_name = str(p_spec["priorityClassName"])
+                pc_name = str(p_spec["priorityClassName"]).strip()
                 break
     if not pc_name:
         pc_name = "<default>"
@@ -1095,11 +1105,16 @@ def _parse_workflows(
         ev_type = str(ev.get("eventType") or "")
         if ev_type not in ("New", "Deleted", ""):
             continue
-        wl_state = str(ev.get("workloadState") or "NotAdmitted")
         pl = ev.get("payload") or {}
         obj = pl.get("object") or {}
         if not isinstance(obj, dict):
             obj = {}
+        raw_wl_state = str(ev.get("workloadState") or "").strip()
+        if raw_wl_state:
+            wl_state = raw_wl_state
+        else:
+            suspend_val = (obj.get("spec") or {}).get("suspend")
+            wl_state = "NotAdmitted" if suspend_val is True else "Admitted"
         kind = str(pl.get("objectKind") or obj.get("kind") or "JobSet")
         meta = obj.get("metadata") or {}
         wf_name = str(pl.get("name") or meta.get("name") or "")
@@ -1152,7 +1167,7 @@ def _parse_workflows(
             or annotations.get("kueue.x-k8s.io/queue-name")
             or "<none>"
         )
-        pc_name, pc_val = _extract_workflow_priority(obj, labels, annotations, priority_value_by_name)
+        pc_name, pc_val = _extract_workflow_priority(obj, labels, annotations, priority_value_by_name, kind)
         podset_shapes = extract_workflow_podset_shapes(obj, kind)
         total_pods, total_reqs, per_pod_reqs = extract_workflow_pods_and_requests(obj, kind)
         desired_replicas, ready_replicas, per_pod_reqs = _extract_replica_counts(obj, pl, kind, per_pod_reqs)
@@ -1253,7 +1268,7 @@ def _canonical_profile_from_reqs(reqs: dict[str, float]) -> tuple[tuple[str, flo
 def _canonical_accel_profile_from_reqs(reqs: dict[str, float]) -> tuple[tuple[str, float], ...]:
     items: list[tuple[str, float]] = []
     for rk, rv in sorted(reqs.items()):
-        if rk in ("cpu", "memory", "pods", "ephemeral-storage") or str(rk).startswith("hugepages-"):
+        if _is_non_accel_resource(rk):
             continue
         val = round(float(rv), 6)
         if val > 0.0:

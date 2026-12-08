@@ -36,15 +36,27 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-import hashlib
-import json
+from datetime import datetime, timezone
 import math
 from pathlib import Path
 import random
 import sys
 import tempfile
 from typing import Any
+
+_TESTSCENARIOS_DIR = Path(__file__).resolve().parent.parent
+if str(_TESTSCENARIOS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTSCENARIOS_DIR))
+
+from scenario_gen_common import (  # noqa: E402
+    KWOK_FAKE_TOLERATION as KWOK_TOLERATION,
+    TOPOLOGY_LEVELS,
+    det_uid,
+    fmt_ts as _common_fmt_ts,
+    format_jsonl,
+    make_kwok_node,
+    write_text_if_changed,
+)
 
 
 SEED = 20261203
@@ -77,16 +89,6 @@ FLAVOR_NAME = "tpu-v7x-flavor"
 ROOT_COHORT = "cohort-root"
 LOCAL_QUEUE_NAME = "lq-default"
 
-TOPOLOGY_LEVELS = [
-    "cloud.google.com/gce-topology-block",
-    "cloud.google.com/gke-tpu-partition-4x4x4-id",
-    "cloud.google.com/gke-tpu-partition-2x4x4-id",
-    "cloud.google.com/gke-tpu-partition-2x2x4-id",
-    "cloud.google.com/gke-tpu-partition-2x2x2-id",
-    "cloud.google.com/gke-tpu-partition-2x2x1-id",
-    "kubernetes.io/hostname",
-]
-
 PRIORITY_CLASSES: list[tuple[str, int]] = [
     ("low", 100),
     ("medium", 500),
@@ -94,13 +96,6 @@ PRIORITY_CLASSES: list[tuple[str, int]] = [
     ("herojob", 2000),
 ]
 PRIORITY_VALUE = dict(PRIORITY_CLASSES)
-
-KWOK_TOLERATION = {
-    "key": "kwok.x-k8s.io/node",
-    "operator": "Equal",
-    "value": "fake",
-    "effect": "NoSchedule",
-}
 
 SLICE_TOPOLOGY_BY_NODES: dict[int, str] = {
     1: "2x2x1",
@@ -165,16 +160,8 @@ assert len(QUEUE_DEFS) == 20
 assert sum(q.nominal_nodes for q in QUEUE_DEFS) == TOTAL_NODES
 
 
-def det_uid(seed_str: str) -> str:
-    h = hashlib.sha256(seed_str.encode("utf-8")).hexdigest()[:32]
-    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
-
-
 def fmt_ts(offset_sec: float) -> str:
-    dt = BASE_TIME + timedelta(seconds=max(0.0, float(offset_sec)))
-    if dt.microsecond:
-        return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _common_fmt_ts(BASE_TIME, offset_sec)
 
 
 def fmt_duration(seconds: int) -> str:
@@ -228,45 +215,16 @@ def build_nodes() -> list[dict[str, Any]]:
                     "cloud.google.com/gke-tpu-slice-health": "HEALTHY",
                     "cloud.google.com/gke-tpu-ici-health": "HEALTHY",
                 }
-                annotations = {
-                    "kwok.x-k8s.io/node": "fake",
-                    "node.alpha.kubernetes.io/ttl": "0",
-                    "kueue-optimizer.gke.io/node-cpu": str(CPU_PER_NODE),
-                    "kueue-optimizer.gke.io/node-memory": f"{MEM_GI_PER_NODE}Gi",
-                    "kueue-optimizer.gke.io/node-pods": str(PODS_PER_NODE),
-                    "kueue-optimizer.gke.io/node-accel-resource": "google.com/tpu",
-                    "kueue-optimizer.gke.io/node-accel-count": str(TPUS_PER_NODE),
-                }
-                cap = {
-                    "cpu": str(CPU_PER_NODE),
-                    "memory": f"{MEM_GI_PER_NODE}Gi",
-                    "pods": str(PODS_PER_NODE),
-                    "google.com/tpu": str(TPUS_PER_NODE),
-                }
-                node_obj = {
-                    "apiVersion": "v1",
-                    "kind": "Node",
-                    "metadata": {
-                        "name": node_name,
-                        "uid": det_uid(f"sample-scrape:node:{node_name}"),
-                        "labels": labels,
-                        "annotations": annotations,
-                    },
-                    "spec": {},
-                    "status": {
-                        "phase": "Running",
-                        "capacity": dict(cap),
-                        "allocatable": dict(cap),
-                        "conditions": [
-                            {
-                                "type": "Ready",
-                                "status": "True",
-                                "reason": "KubeletReady",
-                                "message": "kwok kubelet is posting ready status",
-                            }
-                        ],
-                    },
-                }
+                node_obj = make_kwok_node(
+                    name=node_name,
+                    uid=det_uid(f"sample-scrape:node:{node_name}"),
+                    labels=labels,
+                    cpu=CPU_PER_NODE,
+                    mem_gi=MEM_GI_PER_NODE,
+                    pods=PODS_PER_NODE,
+                    accel_count=TPUS_PER_NODE,
+                    include_phase=True,
+                )
                 events.append(infra_new(node_obj))
                 node_idx += 1
             cube_idx += 1
@@ -878,8 +836,7 @@ def build_workloads() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[
 
 
 def _write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
-    lines = [json.dumps(r, separators=(",", ":"), sort_keys=False) for r in records]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_text_if_changed(path, format_jsonl(records))
 
 
 def main() -> None:
