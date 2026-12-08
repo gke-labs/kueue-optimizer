@@ -26,6 +26,7 @@ import json
 import math
 import re
 import signal
+import threading
 import time
 from typing import Any, NamedTuple
 import urllib.parse
@@ -1926,28 +1927,12 @@ def run_scenario_replay(
     mgr._retired_serving_workloads = {}
     mgr._node_capacity_timeline = []
 
-    def _extract_node_alloc(node_doc: dict[str, Any] | None) -> dict[str, float]:
-        if not isinstance(node_doc, dict):
-            return {}
-        st_blk = node_doc.get("status") or {}
-        alloc_blk = st_blk.get("allocatable") or st_blk.get("capacity") or {}
-        if not isinstance(alloc_blk, dict):
-            return {}
-        out: dict[str, float] = {}
-        for rk, rv in alloc_blk.items():
-            if rk == "ephemeral-storage":
-                continue
-            val = parse_k8s_quantity(rv, rk)
-            if val > 0.0:
-                out[str(rk)] = val
-        return out
-
     live_node_alloc: dict[str, dict[str, float]] = {}
     for n_doc in bundle.nodes:
         if not isinstance(n_doc, dict):
             continue
         n_name = str((n_doc.get("metadata") or {}).get("name") or "")
-        n_alloc = _extract_node_alloc(n_doc)
+        n_alloc = extract_node_alloc(n_doc)
         if n_name and n_alloc:
             live_node_alloc[n_name] = n_alloc
 
@@ -1985,6 +1970,7 @@ def run_scenario_replay(
     vanished_assumed_finished: set[tuple[str, str]] = set()
     absent_poll_counts: dict[tuple[str, str], int] = {}
     submitted_batch_records: dict[tuple[str, str, str, int], _SubmittedBatchRecord] = {}
+    pre_existing_wl_keys_by_inc: dict[tuple[str, str, str, int], frozenset[tuple[str, str]]] = {}
     cancelled_workflow_count = 0
     cancelled_unsubmitted_keys: set[tuple[str, str, str, int]] = set()
     recreated_names: set[tuple[str, str]] = {
@@ -2458,6 +2444,7 @@ def run_scenario_replay(
         5.0,
         (bundle.t_end_epoch - bundle.effective_start_epoch) / max(1e-6, speedup) + 5.0,
     )
+    has_wall_cap = max_run_seconds is not None and max_run_seconds > 0
 
     stop_requested = False
     received_signal: int | None = None
@@ -2470,8 +2457,13 @@ def run_scenario_replay(
     t0_mono = 0.0
     bootstrap_lag_sec = 0.0
     compensated_t0_pods = 0
+    eff_status_interval = float(status_interval_sec)
+    if not math.isfinite(eff_status_interval) or eff_status_interval <= 0.0:
+        eff_status_interval = 0.01
+    else:
+        eff_status_interval = max(0.01, eff_status_interval)
     fast_poll_floor = 1.5 if (total_planned + len(initial_wl_keys)) > 200 else 0.5
-    poll_interval_sec = min(status_interval_sec, fast_poll_floor)
+    poll_interval_sec = max(0.01, min(eff_status_interval, fast_poll_floor))
     next_status_mono = 0.0
     next_poll_mono = 0.0
     next_health_mono = 0.0
@@ -2612,14 +2604,17 @@ def run_scenario_replay(
                 finite_batch_submitted += 1
                 resub_api = str(it.manifest.get("apiVersion") or "")
                 resub_kind = str(it.manifest.get("kind") or it.object_kind)
-                submitted_batch_records[(it.namespace, it.object_kind, it.name, it.incarnation_index)] = (
+                resub_inc_key = (it.namespace, it.object_kind, it.name, it.incarnation_index)
+                resub_pre_existing = _snapshot_matching_wl_keys(it.namespace, resub_kind, resub_applied)
+                pre_existing_wl_keys_by_inc[resub_inc_key] = resub_pre_existing
+                submitted_batch_records[resub_inc_key] = (
                     _SubmittedBatchRecord(
                         api_version=resub_api,
                         kind=resub_kind,
                         namespace=it.namespace,
                         applied_name=resub_applied,
                         submitted_mono=time.monotonic(),
-                        pre_existing_wl_keys=_snapshot_matching_wl_keys(it.namespace, resub_kind, resub_applied),
+                        pre_existing_wl_keys=resub_pre_existing,
                     )
                 )
             total_pods_submitted += it.pod_count
@@ -2716,6 +2711,8 @@ def run_scenario_replay(
         #   increment cancelled_workflow_count (avoiding double-counting).
         # - If NOT Finished=True (for BOTH `cancelled` and `before_recreate` deletions that cut short a still-running
         #   or still-pending incarnation), increment cancelled_workflow_count so `done` never stalls below total_planned.
+        pre_existing = pre_existing_wl_keys_by_inc.pop(inc_key, frozenset())
+        del_kind = del_ev.manifest_kind or del_ev.object_kind
         already_finished_in_chamber = False
         matched_wl_keys: set[tuple[str, str]] = set()
         st_wls, raw_wls = mgr.api_request(
@@ -2727,14 +2724,23 @@ def run_scenario_replay(
                 for wl_it in json.loads(raw_wls.decode("utf-8")).get("items") or []:
                     w_m = wl_it.get("metadata") or {}
                     wl_n = str(w_m.get("name") or "")
+                    wl_key = (del_ev.namespace, wl_n)
+                    if wl_n and (wl_key in pre_existing or wl_key in initial_wl_keys):
+                        continue
                     owners = [
                         str(o.get("name") or "")
                         for o in (w_m.get("ownerReferences") or [])
                         if isinstance(o, dict)
                     ]
-                    if del_ev.applied_name in owners or wl_n == del_ev.applied_name:
-                        if wl_n and (del_ev.namespace, wl_n) not in initial_wl_keys:
-                            matched_wl_keys.add((del_ev.namespace, wl_n))
+                    if del_ev.applied_name in owners or (
+                        wl_n
+                        and (
+                            wl_n == del_ev.applied_name
+                            or _workload_name_matches_owner(wl_n, del_kind, del_ev.applied_name)
+                        )
+                    ):
+                        if wl_n and wl_key not in initial_wl_keys:
+                            matched_wl_keys.add(wl_key)
                         conds = ((wl_it.get("status") or {}).get("conditions")) or []
                         if any(
                             isinstance(c, dict)
@@ -2743,11 +2749,21 @@ def run_scenario_replay(
                             for c in conds
                         ):
                             already_finished_in_chamber = True
-                            if wl_n and (del_ev.namespace, wl_n) not in initial_wl_keys:
-                                ever_finished_sched_wl_keys.add((del_ev.namespace, wl_n))
+                            if wl_n and wl_key not in initial_wl_keys:
+                                ever_finished_sched_wl_keys.add(wl_key)
                             break
             except Exception:
                 pass
+
+        if not already_finished_in_chamber:
+            for wk_fin in ever_finished_sched_wl_keys:
+                if (
+                    wk_fin not in pre_existing
+                    and wk_fin[0] == del_ev.namespace
+                    and _workload_name_matches_owner(wk_fin[1], del_kind, del_ev.applied_name)
+                ):
+                    already_finished_in_chamber = True
+                    break
 
         if del_ev.object_kind == "Deployment" or del_ev.manifest_kind == "Deployment":
             dep_del_key = (del_ev.namespace, del_ev.applied_name)
@@ -2772,10 +2788,11 @@ def run_scenario_replay(
             if del_ev.object_kind != "Deployment" and del_ev.manifest_kind != "Deployment":
                 finite_batch_cancelled += 1
             cancelled_sched_wl_keys.update(matched_wl_keys)
-            del_kind = del_ev.manifest_kind or del_ev.object_kind
             for wk_seen in list(ever_seen_sched_wl_keys - ever_finished_sched_wl_keys):
-                if wk_seen[0] == del_ev.namespace and _workload_name_matches_owner(
-                    wk_seen[1], del_kind, del_ev.applied_name
+                if (
+                    wk_seen not in pre_existing
+                    and wk_seen[0] == del_ev.namespace
+                    and _workload_name_matches_owner(wk_seen[1], del_kind, del_ev.applied_name)
                 ):
                     cancelled_sched_wl_keys.add(wk_seen)
         print(
@@ -2957,12 +2974,16 @@ def run_scenario_replay(
         _print_status_line(snap, now_mono, note=note)
         return snap
 
-    old_sigint = signal.signal(signal.SIGINT, _sig_handler)
-    try:
-        old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
-    except BaseException:
-        signal.signal(signal.SIGINT, old_sigint)
-        raise
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    old_sigint: Any = None
+    old_sigterm: Any = None
+    if is_main_thread:
+        old_sigint = signal.signal(signal.SIGINT, _sig_handler)
+        try:
+            old_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
+        except BaseException:
+            signal.signal(signal.SIGINT, old_sigint)
+            raise
 
     try:
         if eff_health_check and not stop_requested:
@@ -3011,7 +3032,7 @@ def run_scenario_replay(
             now_mono = time.monotonic()
             wall_elapsed = now_mono - t0_mono
 
-            if max_run_seconds is not None and max_run_seconds > 0 and wall_elapsed >= max_run_seconds:
+            if has_wall_cap and max_run_seconds is not None and wall_elapsed >= max_run_seconds:
                 _emit_status(now_mono, note="run duration reached")
                 print(
                     f"==> Configured test run duration ({max_run_seconds:.1f}s) reached after submitting "
@@ -3033,6 +3054,8 @@ def run_scenario_replay(
                     if wl_k not in resubmitted_initial_wls and wl_k not in ever_finished_init_wl_keys
                 ]
                 for ie in due_infra:
+                    if stop_requested:
+                        break
                     now_el = time.monotonic() - t0_mono
                     deferred, defer_reason = _execute_scheduled_infra_event(
                         mgr,
@@ -3078,7 +3101,7 @@ def run_scenario_replay(
                         ):
                             # An Update changes the timeline only when its raw payload carried capacity,
                             # which is also the only case where replay patches it onto the node.
-                            new_alloc = _extract_node_alloc(ie.manifest)
+                            new_alloc = extract_node_alloc(ie.manifest)
                             if new_alloc and new_alloc != live_node_alloc.get(ie.name):
                                 live_node_alloc[ie.name] = new_alloc
                                 _record_node_capacity_snapshot(time.time())
@@ -3184,10 +3207,15 @@ def run_scenario_replay(
                 lead_is_draining = any(it_c.seq in fifo_deferred_seqs for it_c in leading_cluster)
 
                 if lead_is_colliding or lead_is_draining:
+                    remaining_run_sec = (
+                        max(0.0, float(max_run_seconds) - max(0.0, now_el_ev))
+                        if has_wall_cap and max_run_seconds is not None
+                        else None
+                    )
                     can_space_leading = (
                         len(lead_tiers) <= 12
                         and len(leading_cluster) <= 24
-                        and (max_run_seconds is None or max_run_seconds >= len(lead_tiers) * 2.5)
+                        and (remaining_run_sec is None or remaining_run_sec >= len(lead_tiers) * 2.5)
                     )
                     if can_space_leading:
                         # Create only the earliest creation_epoch tier of the leading cluster now.
@@ -3282,15 +3310,16 @@ def run_scenario_replay(
                             it_applied,
                         )
                         it_kind = str(item.manifest.get("kind") or item.object_kind)
-                        submitted_batch_records[
-                            (item.namespace, item.object_kind, item.name, item.incarnation_index)
-                        ] = _SubmittedBatchRecord(
+                        it_inc_key = (item.namespace, item.object_kind, item.name, item.incarnation_index)
+                        it_pre_existing = _snapshot_matching_wl_keys(item.namespace, it_kind, it_applied)
+                        pre_existing_wl_keys_by_inc[it_inc_key] = it_pre_existing
+                        submitted_batch_records[it_inc_key] = _SubmittedBatchRecord(
                             api_version=str(item.manifest.get("apiVersion") or ""),
                             kind=it_kind,
                             namespace=item.namespace,
                             applied_name=it_applied,
                             submitted_mono=t0_mono + now_off,
-                            pre_existing_wl_keys=_snapshot_matching_wl_keys(item.namespace, it_kind, it_applied),
+                            pre_existing_wl_keys=it_pre_existing,
                         )
                     submitted_count += 1
                     total_pods_submitted += item.pod_count
@@ -3351,7 +3380,7 @@ def run_scenario_replay(
                     _print_status_line(snap, now_mono)
                     status_printed = True
                     while next_status_mono <= now_mono:
-                        next_status_mono += status_interval_sec
+                        next_status_mono += eff_status_interval
                 while next_poll_mono <= now_mono:
                     next_poll_mono += poll_interval_sec
 
@@ -3395,7 +3424,12 @@ def run_scenario_replay(
                             and init_done
                             and (
                                 finite_initial_wl_keys
-                                or (not infra_heap and snap.pods_running == 0 and snap.workloads_admitted == 0)
+                                or (
+                                    not infra_heap
+                                    and snap.reachable
+                                    and snap.pods_running == 0
+                                    and snap.workloads_admitted == 0
+                                )
                             )
                         ):
                             if not status_printed:
@@ -3405,7 +3439,7 @@ def run_scenario_replay(
                                 stop_reason = "completed"
                             break
                     elif (
-                        max_run_seconds is None
+                        not has_wall_cap
                         and not infra_heap
                         and finite_batch_done >= finite_batch_submitted
                         and init_done
@@ -3446,7 +3480,7 @@ def run_scenario_replay(
                     wake_candidates.append(min(free_ts) - wall_elapsed)
             if infra_heap:
                 wake_candidates.append(infra_heap[0].target_wall_offset_sec - wall_elapsed)
-            if max_run_seconds is not None and max_run_seconds > 0:
+            if has_wall_cap and max_run_seconds is not None:
                 wake_candidates.append(max_run_seconds - wall_elapsed)
             sleep_sec = max(0.01, min(wake_candidates))
             time.sleep(min(sleep_sec, 1.0))
@@ -3471,13 +3505,14 @@ def run_scenario_replay(
                 )
 
     finally:
-        if stop_reason != "control_plane_unhealthy":
+        if not stop_requested and stop_reason != "control_plane_unhealthy":
             try:
                 _sync_serving_workloads()
             except Exception:
                 pass
-        signal.signal(signal.SIGINT, old_sigint)
-        signal.signal(signal.SIGTERM, old_sigterm)
+        if is_main_thread:
+            signal.signal(signal.SIGINT, old_sigint)
+            signal.signal(signal.SIGTERM, old_sigterm)
 
     end_epoch = time.time()
     return ReplayResult(

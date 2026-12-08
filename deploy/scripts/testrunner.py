@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, replace as dc_replace
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -785,41 +786,45 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
     mgr = plan.mgr
     sc_cfg = bundle.kueue_configuration
 
-    scraper_bin: Path | None = None
-    scrape_out_raw = str(args.scrape_output_dir or "").strip()
-    if scrape_out_raw:
-        scraper_bin = resolve_scraper_binary(args.scraper_bin)
+    try:
+        scraper_bin: Path | None = None
+        scrape_out_raw = str(args.scrape_output_dir or "").strip()
+        if scrape_out_raw:
+            scraper_bin = resolve_scraper_binary(args.scraper_bin)
 
-    banner_fs = mgr.detect_live_fair_sharing_enabled() if args.skip_chamber_deploy else controller_cfg.enable_fair_sharing
-    print_scenario_outline(
-        bundle,
-        speedup=args.speedup,
-        enable_fair_sharing=banner_fs,
-        reused_chamber=args.skip_chamber_deploy,
-        wait_for_pods_ready=controller_cfg.wait_for_pods_ready,
-        fair_sharing_strategies=controller_cfg.fair_sharing_strategies,
-        admission_fair_sharing=controller_cfg.admission_fair_sharing,
-        config_from_scenario=sc_cfg is not None,
-    )
-    _announce_auto_scrape(args.scrape_interval, plan.auto_scrape_planned_sec)
-
-    has_dynamic_node_add = any(
-        ie.object_kind == "Node" and ie.event_type == "New" for ie in bundle.scheduled_infra_events
-    )
-    has_workloads = bool(
-        bundle.scheduled_workflows or bundle.initial_workloads or bundle.initial_deployments or bundle.initial_pods
-    )
-    # A 0-node trace with workloads and no post-t0 Node creation (for example replaying a MultiKueue
-    # management/ subdir directly in single-chamber mode) needs default KWOK nodes so pods can schedule.
-    use_default_nodes_fallback = (not bundle.nodes) and (not has_dynamic_node_add) and has_workloads
-    if use_default_nodes_fallback:
-        print(
-            "WARNING: infra.json defines 0 KWOK Nodes and no post-t0 Node creation events; "
-            "keeping default chamber KWOK Nodes so local workloads can schedule.",
-            file=sys.stderr,
-            flush=True,
+        banner_fs = mgr.detect_live_fair_sharing_enabled() if args.skip_chamber_deploy else controller_cfg.enable_fair_sharing
+        print_scenario_outline(
+            bundle,
+            speedup=args.speedup,
+            enable_fair_sharing=banner_fs,
+            reused_chamber=args.skip_chamber_deploy,
+            wait_for_pods_ready=controller_cfg.wait_for_pods_ready,
+            fair_sharing_strategies=controller_cfg.fair_sharing_strategies,
+            admission_fair_sharing=controller_cfg.admission_fair_sharing,
+            config_from_scenario=sc_cfg is not None,
         )
-    deploy_initial_nodes = None if use_default_nodes_fallback else bundle.nodes
+        _announce_auto_scrape(args.scrape_interval, plan.auto_scrape_planned_sec)
+
+        has_dynamic_node_add = any(
+            ie.object_kind == "Node" and ie.event_type == "New" for ie in bundle.scheduled_infra_events
+        )
+        has_workloads = bool(
+            bundle.scheduled_workflows or bundle.initial_workloads or bundle.initial_deployments or bundle.initial_pods
+        )
+        # A 0-node trace with workloads and no post-t0 Node creation (for example replaying a MultiKueue
+        # management/ subdir directly in single-chamber mode) needs default KWOK nodes so pods can schedule.
+        use_default_nodes_fallback = (not bundle.nodes) and (not has_dynamic_node_add) and has_workloads
+        if use_default_nodes_fallback:
+            print(
+                "WARNING: infra.json defines 0 KWOK Nodes and no post-t0 Node creation events; "
+                "keeping default chamber KWOK Nodes so local workloads can schedule.",
+                file=sys.stderr,
+                flush=True,
+            )
+        deploy_initial_nodes = None if use_default_nodes_fallback else bundle.nodes
+    except BaseException:
+        mgr.close()
+        raise
 
     should_cleanup_chamber = not args.no_cleanup
     with (
@@ -1076,6 +1081,14 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
     return exit_code
 
 
+def _parse_positive_duration(raw: str | None, default_sec: float, flag_name: str) -> float:
+    parsed = parse_duration_seconds(raw)
+    val = default_sec if parsed is None else parsed
+    if val <= 0:
+        raise ValueError(f"{flag_name} must be > 0 (got {raw!r}).")
+    return val
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -1084,8 +1097,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.scenario_pos:
         args.scenario_dir = Path(args.scenario_pos)
 
-    if not args.cleanup and args.speedup <= 0:
-        parser.error("--speedup / --time-compression must be > 0")
+    if not args.cleanup and (not math.isfinite(args.speedup) or args.speedup <= 0):
+        parser.error("--speedup / --time-compression must be a finite number > 0")
 
     # A directory with management/ + worker subdirectories is replayed (or torn down) as a MultiKueue
     # federation, unless explicit single-cluster trace files were passed.
@@ -1131,11 +1144,16 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         override_q_strategy = normalize_queueing_strategy(args.queueing_mode) if args.queueing_mode else None
-        status_interval_sec = parse_duration_seconds(args.status_interval) or 3.0
-        min_pod_duration_sec = parse_duration_seconds(args.min_pod_duration) or 0.1
-        default_exec_sec = parse_duration_seconds(args.default_exec_seconds) or DEFAULT_FALLBACK_EXEC_SEC
-        infinite_pod_sec = parse_duration_seconds(args.infinite_pod_duration) or DEFAULT_INFINITE_POD_DURATION_SEC
-        initial_window_sec = parse_duration_seconds(args.initial_window) or 1.0
+        status_interval_sec = _parse_positive_duration(args.status_interval, 3.0, "--status-interval")
+        min_pod_duration_sec = _parse_positive_duration(args.min_pod_duration, 0.1, "--min-pod-duration")
+        default_exec_sec = _parse_positive_duration(
+            args.default_exec_seconds, DEFAULT_FALLBACK_EXEC_SEC, "--default-exec-seconds"
+        )
+        infinite_pod_sec = _parse_positive_duration(
+            args.infinite_pod_duration, DEFAULT_INFINITE_POD_DURATION_SEC, "--infinite-pod-duration"
+        )
+        parsed_initial_window = parse_duration_seconds(args.initial_window)
+        initial_window_sec = 1.0 if parsed_initial_window is None else parsed_initial_window
         max_run_seconds = parse_duration_seconds(args.duration)
     except ValueError as exc:
         parser.error(str(exc))

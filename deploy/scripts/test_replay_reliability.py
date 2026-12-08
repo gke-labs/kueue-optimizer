@@ -963,6 +963,304 @@ class VanishedWorkloadAndInitialResubmitTests(unittest.TestCase):
         self.assertEqual(res.stop_reason, "completed")
         self.assertGreaterEqual(state["polls_after_del"], 3)
 
+    def test_finished_then_vanished_workflow_deletion_is_not_double_counted(self) -> None:
+        """A workflow recorded Finished before vanishing must not increment cancelled_workflow_count on later delete."""
+        base = _load_bundle()
+        tmpl = base.scheduled_workflows[0]
+        ns = tmpl.namespace
+        items = _synth_items(tmpl, 2)
+        del_ev = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=0.18,
+            seq=0,
+            raw_offset_sec=0.18,
+            raw_offset_from_t0_sec=0.18,
+            event_timestamp="",
+            object_kind="JobSet",
+            manifest_kind="JobSet",
+            manifest_api_version="jobset.x-k8s.io/v1alpha2",
+            name="wf-000",
+            applied_name="wf-000",
+            namespace=ns,
+            delete_reason="cancelled",
+            incarnation_index=0,
+        )
+        bundle = dataclasses.replace(
+            base,
+            scheduled_workflows=items,
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[del_ev],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        k0, k1 = (ns, "jobset-wf-000-aaaaa"), (ns, "jobset-wf-001-bbbbb")
+        state = {"poll_num": 0, "deleted": False, "polls_after_del": 0}
+
+        def _resp(m, p, _b):
+            if m == "DELETE" and p.endswith("/jobsets/wf-000"):
+                state["deleted"] = True
+            return None
+
+        def _snap(*_a, **_kw):
+            state["poll_num"] += 1
+            if not state["deleted"]:
+                if state["poll_num"] == 1:
+                    # wf-000 finishes before vanishing from /workloads.
+                    return ClusterStatusSnapshot(
+                        workloads_query_ok=True,
+                        present_workload_keys={k0, k1},
+                        finished_workload_keys={k0},
+                        workloads_admitted=1,
+                        workloads_finished=1,
+                    )
+                # k0 has vanished before del_ev runs; wf-001 is still running.
+                return ClusterStatusSnapshot(
+                    workloads_query_ok=True,
+                    present_workload_keys={k1},
+                    workloads_admitted=1,
+                )
+            state["polls_after_del"] += 1
+            if state["polls_after_del"] < 3:
+                return ClusterStatusSnapshot(
+                    workloads_query_ok=True,
+                    present_workload_keys={k1},
+                    workloads_admitted=1,
+                )
+            return ClusterStatusSnapshot(
+                workloads_query_ok=True,
+                present_workload_keys={k1},
+                finished_workload_keys={k1},
+                workloads_finished=1,
+            )
+
+        mgr = _FakeMgr(responder=_resp)
+        with (
+            mock.patch.object(replay, "query_cluster_status", side_effect=_snap),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res = run_scenario_replay(
+                mgr=mgr,
+                bundle=bundle,
+                speedup=1.0,
+                max_run_seconds=5.0,
+                status_interval_sec=0.05,
+                wait_for_completion=True,
+            )
+        self.assertEqual(res.stop_reason, "completed")
+        self.assertGreaterEqual(state["polls_after_del"], 3)
+
+    def test_recreated_incarnation_delete_ignores_lingering_inc0_finished_workload(self) -> None:
+        """A lingering inc=0 Finished Workload must not suppress cancelled_workflow_count when inc=1 is cancelled."""
+        base = _load_bundle()
+        tmpl = base.scheduled_workflows[0]
+        ns = tmpl.namespace
+        man0 = copy.deepcopy(tmpl.manifest)
+        man0.setdefault("metadata", {})["name"] = "wf-reuse"
+        inc0 = dataclasses.replace(
+            tmpl,
+            target_wall_offset_sec=0.0,
+            seq=0,
+            raw_offset_sec=0.0,
+            raw_offset_from_t0_sec=0.0,
+            name="wf-reuse",
+            manifest=man0,
+            incarnation_index=0,
+        )
+        inc1 = dataclasses.replace(
+            inc0,
+            target_wall_offset_sec=0.14,
+            seq=1,
+            raw_offset_sec=0.14,
+            raw_offset_from_t0_sec=0.14,
+            incarnation_index=1,
+        )
+        del0 = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=0.08,
+            seq=0,
+            raw_offset_sec=0.08,
+            raw_offset_from_t0_sec=0.08,
+            event_timestamp="",
+            object_kind="JobSet",
+            manifest_kind="JobSet",
+            manifest_api_version="jobset.x-k8s.io/v1alpha2",
+            name="wf-reuse",
+            applied_name="wf-reuse",
+            namespace=ns,
+            delete_reason="before_recreate",
+            incarnation_index=0,
+            has_later_incarnation=True,
+        )
+        del1 = dataclasses.replace(
+            del0,
+            target_wall_offset_sec=0.22,
+            seq=1,
+            raw_offset_sec=0.22,
+            raw_offset_from_t0_sec=0.22,
+            delete_reason="cancelled",
+            incarnation_index=1,
+            has_later_incarnation=False,
+        )
+        bundle = dataclasses.replace(
+            base,
+            scheduled_workflows=[inc0, inc1],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[del0, del1],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        k_inc0 = (ns, "jobset-wf-reuse-11111")
+        lingering_wl = json.dumps(
+            {
+                "items": [
+                    {
+                        "metadata": {
+                            "name": "jobset-wf-reuse-11111",
+                            "namespace": ns,
+                            "ownerReferences": [{"kind": "JobSet", "name": "wf-reuse"}],
+                        },
+                        "status": {"conditions": [{"type": "Finished", "status": "True"}]},
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        def _resp(m, p, _b):
+            if m == "GET" and p == f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns}/workloads":
+                return (200, lingering_wl)
+            if m == "GET" and p.endswith("/jobsets/wf-reuse"):
+                return (404, b'{"code":404}')
+            return None
+
+        mgr = _FakeMgr(responder=_resp)
+        with (
+            mock.patch.object(
+                replay,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(
+                    workloads_query_ok=True,
+                    present_workload_keys={k_inc0},
+                    finished_workload_keys={k_inc0},
+                    workloads_finished=1,
+                ),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res = run_scenario_replay(
+                mgr=mgr,
+                bundle=bundle,
+                speedup=1.0,
+                max_run_seconds=0.8,
+                status_interval_sec=0.05,
+                wait_for_completion=True,
+            )
+        self.assertEqual(res.stop_reason, "completed")
+
+    def test_scheduled_deletion_ignores_finished_t0_initial_podgroup_workload(self) -> None:
+        """A Finished t0 InitialWorkload sharing a name with a cancelled scheduled JobSet must not mask cancellation."""
+        from runner.loader import InitialWorkloadPodGroup
+
+        base = _load_bundle()
+        tmpl = base.scheduled_workflows[0]
+        ns = tmpl.namespace
+        man0 = copy.deepcopy(tmpl.manifest)
+        man0.setdefault("metadata", {})["name"] = "wf-000"
+        sched_item = dataclasses.replace(
+            tmpl,
+            target_wall_offset_sec=0.05,
+            seq=0,
+            raw_offset_sec=0.05,
+            raw_offset_from_t0_sec=0.05,
+            name="wf-000",
+            manifest=man0,
+            incarnation_index=0,
+        )
+        del_ev = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=0.14,
+            seq=0,
+            raw_offset_sec=0.14,
+            raw_offset_from_t0_sec=0.14,
+            event_timestamp="",
+            object_kind="JobSet",
+            manifest_kind="JobSet",
+            manifest_api_version="jobset.x-k8s.io/v1alpha2",
+            name="wf-000",
+            applied_name="wf-000",
+            namespace=ns,
+            delete_reason="cancelled",
+            incarnation_index=0,
+        )
+        init_wl = InitialWorkloadPodGroup(
+            workload_name="jobset-wf-000-aaaaa",
+            namespace=ns,
+            local_queue_name=tmpl.local_queue_name,
+            cluster_queue_name="cq",
+            owner_kind="JobSet",
+            owner_name="wf-000",
+            priority_class_name="med",
+            priority=500,
+            is_tas=False,
+            pods=[],
+            workload_manifest={
+                "apiVersion": "kueue.x-k8s.io/v1beta2",
+                "kind": "Workload",
+                "metadata": {"name": "jobset-wf-000-aaaaa", "namespace": ns},
+            },
+            workload_status={"conditions": [{"type": "Admitted", "status": "True"}]},
+        )
+        bundle = dataclasses.replace(
+            base,
+            scheduled_workflows=[sched_item],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[del_ev],
+            initial_workloads=[init_wl],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        k_init = (ns, "jobset-wf-000-aaaaa")
+        wls_payload = json.dumps(
+            {
+                "items": [
+                    {
+                        "metadata": {"name": "jobset-wf-000-aaaaa", "namespace": ns},
+                        "status": {"conditions": [{"type": "Finished", "status": "True"}]},
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        def _resp(m, p, _b):
+            if m == "GET" and p == f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns}/workloads":
+                return (200, wls_payload)
+            return None
+
+        mgr = _FakeMgr(responder=_resp)
+        with (
+            mock.patch.object(
+                replay,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(
+                    workloads_query_ok=True,
+                    present_workload_keys={k_init},
+                    finished_workload_keys={k_init},
+                    workloads_finished=1,
+                ),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res = run_scenario_replay(
+                mgr=mgr,
+                bundle=bundle,
+                speedup=1.0,
+                max_run_seconds=2.0,
+                status_interval_sec=0.05,
+                wait_for_completion=True,
+            )
+        self.assertEqual(res.stop_reason, "completed")
+
     def test_vanished_before_first_poll_checks_parent_404_after_grace(self) -> None:
         base = _load_bundle()
         tmpl = base.scheduled_workflows[0]
@@ -1461,6 +1759,207 @@ class ReplayResultSignalAndCleanupTests(unittest.TestCase):
                 else:
                     m_metrics.assert_not_called()
                     self.assertIn("Stop Reason", out_buf.getvalue())
+
+    def test_stop_cluster_scrapers_sends_sigterm_when_system_exit_hits_settle_sleep(self) -> None:
+        from runner.scraper_proc import ClusterScraper, stop_cluster_scrapers
+
+        events: list[str] = []
+        state = {"exited": False}
+
+        class _FakeProc:
+            returncode = None
+
+            def poll(self):
+                return 0 if state["exited"] else None
+
+            def send_signal(self, sig):
+                events.append(f"signal:{sig}")
+                if sig == signal.SIGTERM:
+                    state["exited"] = True
+                    self.returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                events.append("kill")
+                state["exited"] = True
+                self.returncode = -9
+
+        with tempfile.TemporaryDirectory() as td:
+            log_fh = (Path(td) / "scraper.log").open("w", encoding="utf-8")
+            scraper = ClusterScraper(output_dir=Path(td), proc=_FakeProc(), log_fh=log_fh, ready_file=None)  # type: ignore[arg-type]
+            with mock.patch("runner.scraper_proc.time.sleep", side_effect=SystemExit(143)):
+                with self.assertRaises(SystemExit) as cm:
+                    stop_cluster_scrapers([scraper], settle_sec=1.5, grace_sec=5.0)
+        self.assertEqual(cm.exception.code, 143)
+        self.assertEqual(events, [f"signal:{signal.SIGTERM}"])
+
+    def test_run_scenario_replay_clamps_nonpositive_status_interval(self) -> None:
+        base = _load_bundle()
+        bundle = dataclasses.replace(
+            base,
+            scheduled_workflows=[],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        mgr = _FakeMgr()
+        with (
+            mock.patch.object(
+                replay,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(workloads_query_ok=True),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res = run_scenario_replay(
+                mgr=mgr,
+                bundle=bundle,
+                speedup=1.0,
+                max_run_seconds=0.1,
+                status_interval_sec=0.0,
+                wait_for_completion=False,
+            )
+        self.assertEqual(res.stop_reason, "completed")
+
+    def test_run_scenario_replay_non_main_thread_and_interrupt_paths(self) -> None:
+        base = _load_bundle()
+        b_dep = load_scenario_bundle(
+            scenario_dir=REPO_ROOT / "testscenarios" / "self-tests" / "st89-deployment-t0-partial-status-and-preemption",
+            speedup=1.0,
+            skip_initial_offset=True,
+        )
+        # 1. Non-main thread invocation must not raise ValueError from signal.signal().
+        bundle_empty = dataclasses.replace(
+            base,
+            scheduled_workflows=[],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        thread_out: list[Any] = []
+
+        def _worker() -> None:
+            try:
+                with (
+                    mock.patch.object(
+                        replay,
+                        "query_cluster_status",
+                        return_value=ClusterStatusSnapshot(workloads_query_ok=True),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    res_t = run_scenario_replay(
+                        mgr=_FakeMgr(),
+                        bundle=bundle_empty,
+                        speedup=1.0,
+                        max_run_seconds=0.1,
+                        status_interval_sec=0.05,
+                        wait_for_completion=False,
+                    )
+                thread_out.append(res_t)
+            except BaseException as exc:
+                thread_out.append(exc)
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join(timeout=5.0)
+        self.assertEqual(len(thread_out), 1)
+        self.assertIsInstance(thread_out[0], ReplayResult, f"Thread failed: {thread_out[0]!r}")
+
+        # 2. Interrupt during first due infra event stops remaining due_infra events and skips finally _sync_serving_workloads.
+        b61 = _load_bundle("st61-tas-single-node-failure-hotswap-same-rack")
+        ie_tmpl = b61.scheduled_infra_events[0]
+        ie0 = dataclasses.replace(ie_tmpl, target_wall_offset_sec=0.0, seq=1)
+        ie1 = dataclasses.replace(ie_tmpl, target_wall_offset_sec=0.0, seq=2, name="second-node")
+        bundle_infra = dataclasses.replace(
+            b_dep,
+            scheduled_workflows=[],
+            scheduled_infra_events=[ie0, ie1],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_pods=[],
+        )
+        executed_infra: list[int] = []
+        wl_gets_after_sig: list[str] = []
+        sig_sent = {"flag": False}
+
+        def _fake_exec_infra(_mgr, _bundle, ie, _wall_elapsed, **_kw):
+            executed_infra.append(ie.seq)
+            if not sig_sent["flag"]:
+                sig_sent["flag"] = True
+                os.kill(os.getpid(), signal.SIGINT)
+            return False, ""
+
+        def _resp(m, p, _b):
+            if sig_sent["flag"] and m == "GET" and "/workloads" in p:
+                wl_gets_after_sig.append(p)
+            return None
+
+        mgr_i = _FakeMgr(responder=_resp)
+        with (
+            mock.patch.object(replay, "_execute_scheduled_infra_event", side_effect=_fake_exec_infra),
+            mock.patch.object(
+                replay,
+                "query_cluster_status",
+                return_value=ClusterStatusSnapshot(workloads_query_ok=True),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res_i = run_scenario_replay(
+                mgr=mgr_i,
+                bundle=bundle_infra,
+                speedup=1.0,
+                max_run_seconds=2.0,
+                status_interval_sec=0.05,
+                wait_for_completion=False,
+            )
+        self.assertEqual(res_i.stop_reason, "interrupted")
+        self.assertEqual(executed_infra, [1])
+        self.assertEqual(wl_gets_after_sig, [])
+
+    def test_submitted_zero_early_exit_requires_reachable_cluster_snapshot(self) -> None:
+        base = _load_bundle()
+        bundle = dataclasses.replace(
+            base,
+            scheduled_workflows=[],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        calls = [0]
+
+        def _snap(*_a, **_kw):
+            calls[0] += 1
+            if calls[0] <= 2:
+                return ClusterStatusSnapshot(reachable=False, workloads_query_ok=False)
+            return ClusterStatusSnapshot(reachable=True, workloads_query_ok=True, pods_running=1, workloads_admitted=1)
+
+        with (
+            mock.patch.object(replay, "query_cluster_status", side_effect=_snap),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res = run_scenario_replay(
+                mgr=_FakeMgr(),
+                bundle=bundle,
+                speedup=1.0,
+                max_run_seconds=0.25,
+                status_interval_sec=0.05,
+                wait_for_completion=True,
+            )
+        self.assertEqual(res.stop_reason, "duration_reached")
+        self.assertGreaterEqual(calls[0], 3)
 
 
 class C29C22C23RegressionTests(unittest.TestCase):
