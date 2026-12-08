@@ -1615,6 +1615,9 @@ func (s *Scraper) Run(ctx context.Context) error {
 			}
 			return syncErr
 		case <-ticker.C:
+			if runCtx.Err() != nil {
+				continue
+			}
 			s.scrapePeriodicOnly(runCtx, time.Now().UTC())
 		}
 	}
@@ -8317,8 +8320,8 @@ func runWatchLoop(ctx context.Context, cfg watchLoopConfig) {
 
 		watchOpts := watchOptionsFromSentinel(rv)
 		w, err := cfg.watch(ctx, watchOpts)
-		signalReady()
 		if err != nil {
+			signalReady()
 			if ctx.Err() != nil {
 				return
 			}
@@ -8355,13 +8358,14 @@ func runWatchLoop(ctx context.Context, cfg watchLoopConfig) {
 		if cfg.onWatchState != nil {
 			cfg.onWatchState(true)
 		}
+		signalReady()
 
 		res := consumeWatch(ctx, w, rv, cfg.handleEvent)
-		if cfg.onWatchState != nil {
-			cfg.onWatchState(false)
-		}
 		if ctx.Err() != nil {
 			return
+		}
+		if cfg.onWatchState != nil {
+			cfg.onWatchState(false)
 		}
 		if res.expired {
 			rv = ""
