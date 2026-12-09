@@ -69,6 +69,20 @@ cd scraper
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o cluster-scraper .
 ```
 
+### Building a Container Image
+
+To build the minimal non-root container image (`gcr.io/distroless/static:nonroot`) for in-cluster deployment:
+
+```bash
+make scraper-image SCRAPER_IMAGE=kueue-cluster-scraper:local
+# Or directly:
+docker build -t kueue-cluster-scraper:local ./scraper
+```
+
+### Deploying Inside a Kubernetes Cluster
+
+For multi-hour or multi-day captures, deploy `cluster-scraper` directly inside the target cluster writing to a `PersistentVolumeClaim` (persistent disk) using the Kustomize manifests under [`deploy/`](deploy/README.md) — covering bounded `Job` mode (recommended default), continuous `Deployment` mode (`strategy: Recreate` + `--session-subdir`), `--full-anonymization` with a separate dictionary PVC, read-only trace download (`copy-pod.yaml`), and chamber verification.
+
 ### Running Tests
 
 ```bash
@@ -121,6 +135,8 @@ go run . -n 15s --duration 10m --output-dir /tmp/kueue-trace
 | `--interval` | `-n` | `60s` | Periodic infrastructure scrape interval. Accepts Go duration strings (e.g. `30s`, `2m`) or plain positive seconds (e.g. `60`). |
 | `--duration` | — | `0` | Total run duration (e.g. `5m`, `2h`). When `0`, runs until interrupted (`SIGINT` / `SIGTERM`). |
 | `--output-dir` | — | `.` | Directory where output JSON Lines files are written (created automatically if it does not exist). |
+| `--session-subdir` | — | `false` | Create a unique UTC timestamped subdirectory (`scrape-YYYYMMDDTHHMMSSZ`, with `-1`, `-2`, ... fallback on same-second collisions) inside `--output-dir` for each run so Pod restarts or repeated runs on a persistent volume never truncate earlier traces. |
+| `--check-ready-file` | — | `""` | Probe whether the readiness marker file written via `KUEUE_OPTIMIZER_READY_FILE` exists as a regular non-symlink JSON file reporting `ready: true`, then exit `0` (ready) or `1` (not ready) without connecting to Kubernetes. Intended for Kubernetes `readinessProbe` on shell-less (`distroless`) containers. |
 | `--infra-file` | — | `infra.json` | Filename (relative to `--output-dir`) or absolute path for infrastructure and scheduled/running pod events. |
 | `--workflows-file` | — | `workflows.json` | Filename (relative to `--output-dir`) or absolute path for sanitized workflow creation, update, and deletion events. |
 | `--execution-time-file` | — | `execution-time.json` | Filename (relative to `--output-dir`) or absolute path for Kueue `Workload` admission and partial/full execution events. |
@@ -177,7 +193,7 @@ See [`SCRAPER-SCHEMA.md`](SCRAPER-SCHEMA.md) for detailed field-by-field documen
 
 ## RBAC Permissions
 
-When running `cluster-scraper` with a dedicated Kubernetes `ServiceAccount` (either via kubeconfig or in-cluster), bind it to a `ClusterRole` with read-only `get`, `list`, and `watch` access (RBAC permissions are unchanged by namespace scoping because `cluster-scraper` still lists and watches cluster-wide before filtering out-of-scope namespaces in memory):
+When running `cluster-scraper` with a dedicated Kubernetes `ServiceAccount` (either via kubeconfig or in-cluster), bind it to a read-only `ClusterRole` with `get`, `list`, and `watch` access, plus a namespace-scoped `Role` in `kueue-system` for `ConfigMap/kueue-manager-config` so cluster-wide `ConfigMap` read access is never needed (ready-to-apply manifests live in [`deploy/base/rbac.yaml`](deploy/base/rbac.yaml); RBAC permissions are unchanged by namespace scoping because `cluster-scraper` lists and watches cluster-wide before filtering out-of-scope namespaces in memory):
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -188,13 +204,6 @@ rules:
   - apiGroups: [""]
     resources: ["nodes", "namespaces", "pods"]
     verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    # If your cluster passes a custom --kueue-configmap name (or Kueue Deployment --config
-    # mounts a non-default ConfigMap), add that ConfigMap name here — or pass
-    # --kueue-namespace "" / --kueue-configmap "" to disable ConfigMap/Deployment reads.
-    resourceNames: ["kueue-manager-config"]
-    verbs: ["get"]
   - apiGroups: ["node.k8s.io"]
     resources: ["runtimeclasses"]
     verbs: ["get", "list", "watch"]
@@ -230,4 +239,18 @@ rules:
   - apiGroups: ["ray.io"]
     resources: ["rayjobs", "rayclusters"]
     verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kueue-cluster-scraper-config
+  namespace: kueue-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    # If your cluster passes a custom --kueue-configmap name (or Kueue Deployment --config
+    # mounts a non-default ConfigMap), add that ConfigMap name here — or pass
+    # --kueue-namespace "" / --kueue-configmap "" to disable ConfigMap/Deployment reads.
+    resourceNames: ["kueue-manager-config"]
+    verbs: ["get"]
 ```

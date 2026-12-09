@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -173,6 +174,8 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		pauseImage        string
 		extraHashLabels   csvLabelsFlag
 		outputDir         string
+		sessionSubdir     bool
+		checkReadyFile    string
 		infraFile         string
 		workflowsFile     string
 		executionTimeFile string
@@ -201,6 +204,8 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	fs.StringVar(&pauseImage, "pause-image", DefaultPauseImage, "Pause container image used to replace container command lines")
 	fs.Var(&extraHashLabels, "extra-hash-labels", "Comma-separated additional list of label keys or <domain>/* patterns to hash when --hash-names or --full-anonymization is enabled (may be repeated)")
 	fs.StringVar(&outputDir, "output-dir", ".", "Directory where infra.json, workflows.json, and execution-time.json are created")
+	fs.BoolVar(&sessionSubdir, "session-subdir", false, "Create a unique UTC timestamped subdirectory (scrape-YYYYMMDDTHHMMSSZ) inside --output-dir for each run so Pod restarts or repeated runs on a persistent volume never truncate earlier traces")
+	fs.StringVar(&checkReadyFile, "check-ready-file", "", "Probe whether the readiness marker file written via KUEUE_OPTIMIZER_READY_FILE exists and reports ready=true, then exit 0 (ready) or 1 (not ready); intended for Kubernetes readinessProbe on shell-less images")
 	fs.StringVar(&infraFile, "infra-file", "infra.json", "Path (or filename in --output-dir) for infrastructure & pod scrape events")
 	fs.StringVar(&workflowsFile, "workflows-file", "workflows.json", "Path (or filename in --output-dir) for workflow creation/update events")
 	fs.StringVar(&executionTimeFile, "execution-time-file", "execution-time.json", "Path (or filename in --output-dir) for workload execution time events")
@@ -211,6 +216,10 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, 0, 0, err
+	}
+
+	if trimmedCheckReady := strings.TrimSpace(checkReadyFile); trimmedCheckReady != "" {
+		return Config{CheckReadyFile: trimmedCheckReady}, qps, burst, nil
 	}
 
 	interval, err := parseIntervalArg(intervalStr)
@@ -302,6 +311,8 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		DictionaryFile:     resolvedDict,
 		PauseImage:         pauseImage,
 		ExtraHashLabels:    []string(extraHashLabels),
+		OutputDir:          effectiveOutputDir,
+		SessionSubdir:      sessionSubdir,
 		InfraFile:          infraPath,
 		WorkflowsFile:      workflowsPath,
 		ExecutionTimeFile:  execTimePath,
@@ -310,6 +321,88 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		DisableKueueConfig: disableKueueConfig,
 	}
 	return cfg, qps, burst, nil
+}
+
+// applySessionSubdir creates a unique UTC timestamped subdirectory inside cfg.OutputDir
+// when cfg.SessionSubdir is enabled and rebases trace output paths inside cfg.OutputDir
+// into that session directory so restarts never truncate earlier captures.
+func applySessionSubdir(cfg *Config, now time.Time) error {
+	if cfg == nil || !cfg.SessionSubdir {
+		return nil
+	}
+	baseDir := strings.TrimSpace(cfg.OutputDir)
+	if baseDir == "" {
+		baseDir = "."
+	}
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return fmt.Errorf("create output directory %s: %w", baseDir, err)
+	}
+	prefix := "scrape-" + now.UTC().Format("20060102T150405Z")
+	var sessionDir string
+	for attempt := 0; attempt < 1000; attempt++ {
+		name := prefix
+		if attempt > 0 {
+			name = fmt.Sprintf("%s-%d", prefix, attempt)
+		}
+		cand := filepath.Join(baseDir, name)
+		err := os.Mkdir(cand, 0o755)
+		if err == nil {
+			sessionDir = cand
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("create session directory %s: %w", cand, err)
+		}
+	}
+	if sessionDir == "" {
+		return fmt.Errorf("failed to allocate unique session subdirectory under %s", baseDir)
+	}
+	rebase := func(path string) string {
+		if path == "" || !isPathInsideDir(path, baseDir) {
+			return path
+		}
+		rel, err := filepath.Rel(canonicalPathForCheck(baseDir), canonicalPathForCheck(path))
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			return path
+		}
+		return filepath.Join(sessionDir, rel)
+	}
+	cfg.InfraFile = rebase(cfg.InfraFile)
+	cfg.WorkflowsFile = rebase(cfg.WorkflowsFile)
+	cfg.ExecutionTimeFile = rebase(cfg.ExecutionTimeFile)
+	cfg.OutputDir = sessionDir
+	return nil
+}
+
+// checkReadyMarkerFile validates that path is a regular non-symlink JSON readiness marker
+// file containing {"ready": true}. Used by --check-ready-file for shell-less readinessProbes.
+func checkReadyMarkerFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("stat ready marker %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("ready marker %s is not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open ready marker %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, 64*1024))
+	if err != nil {
+		return fmt.Errorf("read ready marker %s: %w", path, err)
+	}
+	var marker struct {
+		Ready bool `json:"ready"`
+	}
+	if err := json.Unmarshal(raw, &marker); err != nil {
+		return fmt.Errorf("parse ready marker %s: %w", path, err)
+	}
+	if !marker.Ready {
+		return fmt.Errorf("ready marker %s reports ready=false", path)
+	}
+	return nil
 }
 
 // applyEnvConfig reads optional environment variables (KUEUE_OPTIMIZER_HASH_SALT and
@@ -460,13 +553,18 @@ func runMain(args []string, stdout, stderr io.Writer, getenv func(string) string
 		return 2
 	}
 
+	if cfg.CheckReadyFile != "" {
+		if err := checkReadyMarkerFile(cfg.CheckReadyFile); err != nil {
+			_, _ = fmt.Fprintf(stderr, "Not ready: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
 	if err := applyEnvConfig(&cfg, getenv, stderr); err != nil {
 		_, _ = fmt.Fprintf(stderr, "Invalid environment configuration: %v\n", err)
 		return 2
 	}
-
-	// Print startup configuration, scraped objects, omitted fields, and SHA-256 hashing status.
-	PrintStartupBanner(stdout, cfg)
 
 	restCfg, err := buildRestConfig(cfg.Kubeconfig, float32(qps), burst)
 	if err != nil {
@@ -494,6 +592,14 @@ func runMain(args []string, stdout, stderr io.Writer, getenv func(string) string
 		_, _ = fmt.Fprintf(stderr, "Failed to create dynamic Kubernetes client: %v\n", err)
 		return 1
 	}
+
+	if err := applySessionSubdir(&cfg, time.Now().UTC()); err != nil {
+		_, _ = fmt.Fprintf(stderr, "Failed to create session output subdirectory: %v\n", err)
+		return 1
+	}
+
+	// Print startup configuration, scraped objects, omitted fields, and SHA-256 hashing status.
+	PrintStartupBanner(stdout, cfg)
 
 	infraLog, err := NewJSONEventLog(cfg.InfraFile)
 	if err != nil {

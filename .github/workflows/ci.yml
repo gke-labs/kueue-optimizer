@@ -157,3 +157,4 @@ jobs:
                   )
               print(f"OK: make {label} ADHOC_ONLY=1 rendered {len(docs)} valid YAML documents.")
           PY
+          make scraper-manifests-check
