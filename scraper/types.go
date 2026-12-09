@@ -79,6 +79,9 @@ type Config struct {
 	ExtraHashLabels     []string
 	HashSalt            []byte
 	UsingSharedHashSalt bool
+	OutputDir           string
+	SessionSubdir       bool
+	CheckReadyFile      string
 	InfraFile           string
 	WorkflowsFile       string
 	ExecutionTimeFile   string

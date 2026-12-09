@@ -1,0 +1,48 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kueue-cluster-scraper
+  namespace: kueue-scraper
+spec:
+  template:
+    spec:
+      containers:
+      - name: scraper
+        args:
+        - --interval=60s
+        - --duration=24h
+        - --output-dir=/data/traces
+        - --session-subdir
+        - --full-anonymization
+        - --dictionary-file=/dict/dictionary.txt
+        # Optional: for MultiKueue multi-cluster captures where separate scraper Pods must
+        # produce identical hashes across management and worker clusters, create a Secret
+        # (`kubectl -n kueue-scraper create secret generic kueue-scraper-hash-salt \
+        #    --from-literal=salt="$(openssl rand -hex 32)"`) and uncomment the env entry below:
+        # env:
+        # - name: KUEUE_OPTIMIZER_HASH_SALT
+        #   valueFrom:
+        #     secretKeyRef:
+        #       name: kueue-scraper-hash-salt
+        #       key: salt
+        volumeMounts:
+        - name: scraper-dictionary
+          mountPath: /dict
+      volumes:
+      - name: scraper-dictionary
+        persistentVolumeClaim:
+          claimName: kueue-scraper-dictionary

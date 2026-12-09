@@ -28,6 +28,7 @@ NODE_COUNT ?= 8
 NODES ?= $(NODE_COUNT)
 JOBSET_COUNT ?= 60
 JOBSETS ?= $(JOBSET_COUNT)
+SCRAPER_IMAGE ?= kueue-cluster-scraper:local
 
 NAMESPACE_FLAG = $(if $(filter command line environment,$(origin NAMESPACE)),--namespace "$(NAMESPACE)")
 SCRAPE_INTERVAL_FLAG = $(if $(strip $(PROMETHEUS_SCRAPE_INTERVAL)),--scrape-interval $(strip $(PROMETHEUS_SCRAPE_INTERVAL)))
@@ -130,6 +131,29 @@ testrunner-clean: ## Tear down chamber(s) deployed by testrunner (for MultiKueue
 scraper-build: ## Build the Go Kubernetes & Kueue cluster scraper binary (./scraper/cluster-scraper)
 	cd ./scraper && go build -o cluster-scraper .
 
+.PHONY: scraper-image
+scraper-image: ## Build the minimal non-root container image for in-cluster cluster-scraper deployment
+	docker build -t $(SCRAPER_IMAGE) ./scraper
+
+.PHONY: scraper-manifests-check
+scraper-manifests-check: ## Verify all in-cluster scraper Kustomize overlays and copy-pod.yaml render valid YAML
+	@printf '%s\n' \
+		'import subprocess, yaml' \
+		'from pathlib import Path' \
+		'for target in ("scraper/deploy", "scraper/deploy/overlays/job", "scraper/deploy/overlays/deployment", "scraper/deploy/overlays/full-anonymization"):' \
+		'    raw = subprocess.check_output(["kubectl", "kustomize", target], text=True)' \
+		'    docs = [d for d in yaml.safe_load_all(raw) if d is not None]' \
+		'    assert len(docs) >= 7, f"Expected >=7 docs in {target}, got {len(docs)}"' \
+		'    kinds = {(d["kind"], (d.get("metadata") or {}).get("namespace", ""), (d.get("metadata") or {}).get("name", "")) for d in docs}' \
+		'    assert ("Role", "kueue-system", "kueue-cluster-scraper-config") in kinds, f"kueue-system Role missing or re-namespaced in {target}"' \
+		'    assert ("RoleBinding", "kueue-system", "kueue-cluster-scraper-config") in kinds, f"kueue-system RoleBinding missing or re-namespaced in {target}"' \
+		'    assert ("PersistentVolumeClaim", "kueue-scraper", "kueue-scraper-data") in kinds, f"PVC missing in {target}"' \
+		'    print(f"OK: {target} rendered {len(docs)} valid YAML documents.")' \
+		'cp_docs = [d for d in yaml.safe_load_all(Path("scraper/deploy/copy-pod.yaml").read_text(encoding="utf-8")) if d is not None]' \
+		'assert len(cp_docs) == 1 and cp_docs[0]["kind"] == "Pod"' \
+		'print("OK: scraper/deploy/copy-pod.yaml validated.")' \
+		| KUBECONFIG=/dev/null python3 -
+
 .PHONY: scraper-test
 scraper-test: ## Run race-enabled unit tests for the Go Kubernetes & Kueue cluster scraper
 	cd ./scraper && go test -race -count=1 -v ./...
@@ -177,6 +201,7 @@ drift-check: ## Verify generated self-test, MultiKueue, and sample-scrape suites
 	KUBECONFIG=/dev/null python3 ./testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py --check --skip-readmes
 	KUBECONFIG=/dev/null python3 ./testscenarios/sample-scrape/generate_scenario.py --check
 	KUBECONFIG=/dev/null python3 ./deploy/scripts/generate_scenario_readme.py --all --check
+	$(MAKE) scraper-manifests-check
 
 .PHONY: check
 check: test lint drift-check ## Run all unit tests, Ruff lint, Go vet, and single-pass suite/README drift checks

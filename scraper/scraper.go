@@ -1436,6 +1436,13 @@ func (s *Scraper) Run(ctx context.Context) error {
 		cancelRun()
 	}()
 
+	if s.cfg.ReadyFile != "" {
+		// Remove any stale readiness marker from an earlier run in the same Pod (e.g., shared /tmp emptyDir).
+		if err := os.Remove(s.cfg.ReadyFile); err != nil && !os.IsNotExist(err) {
+			log.Printf("WARN failed to remove stale ready marker %s: %v", s.cfg.ReadyFile, err)
+		}
+	}
+
 	// Phase A: List all startup objects ONCE and warm all cross-reference maps in memory.
 	snap := s.collectInitialStartupPhaseA(runCtx)
 

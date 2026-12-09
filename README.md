@@ -105,6 +105,8 @@ tail -f /tmp/cluster-scraper.log
 python3 deploy/scripts/generate_scenario_readme.py ./my-scrapes/my-trace
 ```
 
+> **Longer captures (`12h`–`7d`)?** Deploy `cluster-scraper` directly **inside** the target Kubernetes cluster writing to a persistent disk (`PersistentVolumeClaim`) using [`scraper/Dockerfile`](scraper/Dockerfile) and [`scraper/deploy/`](scraper/deploy/README.md).
+
 ### 3. Set Up a Host Cluster for Chambers
 
 Create or select a **separate, CPU-only host Kubernetes cluster** (do not run chambers on your production cluster; no real GPUs or TPUs are needed) and switch your `kubectl` context to it:
@@ -156,6 +158,7 @@ See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefil
 | [`DETAILS.md`](DETAILS.md) | Chamber architecture & container images, full directory layout, exact host prerequisites & per-chamber sizing, and full manual CLI / `Makefile` workflows |
 | [`TESTRUNNER.md`](TESTRUNNER.md) | Complete `testrunner.py` CLI flags, controller-config precedence, `2s` auto-scrape behavior, and how to read report Sections `5.1`–`5.4` |
 | [`scraper/README.md`](scraper/README.md) | Live cluster trace scraper usage, CLI flags, anonymization options, and read-only RBAC |
+| [`scraper/deploy/README.md`](scraper/deploy/README.md) | Deploying `cluster-scraper` inside a running Kubernetes cluster writing to a persistent disk (`Job`, `Deployment`, `--full-anonymization`, `copy-pod.yaml`, and chamber verification) |
 | [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) | Field-by-field JSON Lines specification for `infra.json`, `workflows.json`, and `execution-time.json` |
 | [`AGENTS.md`](AGENTS.md) | Repository engineering rules and AI agent guidelines |
 | [`skills/`](skills/) | Agent workflows: [`chamber-evaluation`](skills/chamber-evaluation/SKILL.md), [`generate-testscenario`](skills/generate-testscenario/SKILL.md), and [`multikueue-chambers`](skills/multikueue-chambers/SKILL.md) |
