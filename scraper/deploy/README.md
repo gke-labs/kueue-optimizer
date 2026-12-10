@@ -133,6 +133,7 @@ patches:
 When deploying [`overlays/full-anonymization/`](overlays/full-anonymization/):
 
 - The confidential deanonymization dictionary (`--dictionary-file=/dict/dictionary.txt`, written with file mode `0600`) lives on its **own** `PersistentVolumeClaim/kueue-scraper-dictionary` mounted at `/dict`, completely separate from `/data/traces`. Copying `/data/traces` can never accidentally export the dictionary.
+- To also switch label anonymization to allowlist mode (Level 3: `--hash-all-labels`, or Level 4 Maximum: `--hash-label-keys`, hashing every non-allowlisted label across all domains including `kubernetes.io`, `k8s.io`, and `x-k8s.io` and failing fast on non-allowlisted `nodeAffinity` `Gt`/`Lt` keys), append `--hash-all-labels`, `--hash-label-keys`, and any needed `--allow-plain-labels=<pattern>` arguments in your local overlay patch (see commented examples in [`overlays/full-anonymization/patch-anonymization.yaml`](overlays/full-anonymization/patch-anonymization.yaml) and the full level-by-level guide in [`../README.md`](../README.md#anonymization-scenarios--profiles)).
 - For MultiKueue multi-cluster captures where management and worker scrapers must emit matching `h-<32-hex>` digests, create a `Secret` in `kueue-scraper` on each cluster using the same 256-bit random salt and mount it via `KUEUE_OPTIMIZER_HASH_SALT` (`secretKeyRef`, see comments in [`overlays/full-anonymization/patch-anonymization.yaml`](overlays/full-anonymization/patch-anonymization.yaml)):
 
 ```bash

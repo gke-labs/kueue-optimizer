@@ -458,10 +458,13 @@ func NewScraper(
 	var hasher SensitiveDataHasher = NoopHasher{}
 	if cfg.HashNames || cfg.FullAnonymization {
 		hasher = NewSensitiveDataHasherWithOptions(HasherOptions{
-			ExtraLabels:       cfg.ExtraHashLabels,
-			Salt:              cfg.HashSalt,
-			FullAnonymization: cfg.FullAnonymization,
-			RecordDictionary:  cfg.DictionaryFile != "",
+			ExtraLabels:        cfg.ExtraHashLabels,
+			AllowPlainLabels:   cfg.AllowPlainLabels,
+			LabelAllowlistMode: cfg.HashAllLabels,
+			HashLabelKeys:      cfg.HashLabelKeys,
+			Salt:               cfg.HashSalt,
+			FullAnonymization:  cfg.FullAnonymization,
+			RecordDictionary:   cfg.DictionaryFile != "",
 		})
 	}
 	kueueNS := cfg.KueueNamespace
@@ -574,6 +577,9 @@ func (s *Scraper) ioError() error {
 	var errs []error
 	if recorded != nil {
 		errs = append(errs, recorded)
+	}
+	if sErr := SanitizeError(s.hasher); sErr != nil && !errors.Is(recorded, sErr) {
+		errs = append(errs, sErr)
 	}
 	for _, l := range []*JSONEventLog{s.infraLog, s.workflowsLog, s.execTimeLog} {
 		if l != nil {
@@ -1469,6 +1475,9 @@ func (s *Scraper) Run(ctx context.Context) error {
 	}
 	for i := range snap.pods {
 		s.handleStandalonePodWorkflowEventAt(watch.Added, &snap.pods[i], startupTime, true)
+	}
+	if err := s.ioError(); err != nil {
+		return err
 	}
 
 	// Emit initial infrastructure + scheduled pods once at startupTime (reusing pre-listed
@@ -4173,6 +4182,10 @@ func (s *Scraper) handleStandalonePodWorkflowEventAt(eventType watch.EventType, 
 	s.mu.Unlock()
 
 	payload := SanitizeStandaloneKueuePod(pod, s.cfg.PauseImage, s.hasher)
+	if err := SanitizeError(s.hasher); err != nil {
+		s.recordIOError(err)
+		return
+	}
 	s.recordWorkflowEventWithParams(workflowRecordParams{
 		watchType:      eventType,
 		kind:           "Pod",
@@ -5294,6 +5307,10 @@ func (s *Scraper) ingestSimpleWorkflowEvent(spec simpleWorkflowEventSpec) {
 	s.mu.Unlock()
 
 	payload := spec.sanitizePayload()
+	if err := SanitizeError(s.hasher); err != nil {
+		s.recordIOError(err)
+		return
+	}
 	s.recordWorkflowEventWithParams(workflowRecordParams{
 		watchType:      spec.watchType,
 		kind:           spec.kind,
@@ -5600,6 +5617,10 @@ func (s *Scraper) handleDeploymentWatchEventAt(eventType watch.EventType, deploy
 		replicas = *deploy.Spec.Replicas
 	}
 	payload := SanitizeDeployment(deploy, s.cfg.PauseImage, s.hasher)
+	if err := SanitizeError(s.hasher); err != nil {
+		s.recordIOError(err)
+		return
+	}
 	tplHash := extractDeploymentTemplateHashFromPayload(payload)
 	if tplHash == "" {
 		tplHash = ComputePodTemplateRevisionHash(&deploy.Spec.Template, s.hasher)
@@ -5660,6 +5681,10 @@ func (s *Scraper) handleLeaderWorkerSetWatchEventAt(eventType watch.EventType, l
 		return
 	}
 	payload := SanitizeLeaderWorkerSet(lws, s.cfg.PauseImage, s.hasher)
+	if err := SanitizeError(s.hasher); err != nil {
+		s.recordIOError(err)
+		return
+	}
 	s.ingestGroupWorkflowEvent(groupWorkflowEventSpec{
 		watchType:      eventType,
 		kind:           "LeaderWorkerSet",

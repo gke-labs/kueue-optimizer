@@ -15,7 +15,7 @@
 - **Title**: StrictFIFO Head-of-Line Blocking Under Heterogeneous Job Sizes
 - **Primary Verification Target**: `queueingStrategy: StrictFIFO` blocking 6 small 1-node jobs behind an inadmissible 7-node head-of-line job
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st06` (`--namespace kueue-optimizer-chamber-st06`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16406` | Prometheus `19053` (collision-free across all 98 scenarios `st01`–`st98`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16406` | Prometheus `19053` (collision-free across all 101 scenarios `st01`–`st101`)
 - **Mandatory Paired Counterpart(s)**: [`st07-best-effort-fifo-backfill`](../st07-best-effort-fifo-backfill/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st98`) and non-overlapping port pair (`16401/19048` .. `16498/19145`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st101`) and non-overlapping port pair (`16401/19048` .. `16501/19148`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST06 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st06' (API port 16406, Prom port 19053):

@@ -166,7 +166,7 @@ See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefil
 | [`my-scrapes/README.md`](my-scrapes/README.md) | Local gitignored workspace for captured cluster traces |
 | [`experiments/20261203-sample-scrape-optimization/README.md`](experiments/20261203-sample-scrape-optimization/README.md) | Tracked end-to-end sample optimization experiment (`20` chambers, 3-tier reports, failed ablations & ready-to-apply YAML options) |
 | [`testscenarios/sample-scrape/README.md`](testscenarios/sample-scrape/README.md) | Synthetic 320-node (`20 × 16`) TPU v7x benchmark trace used by the sample experiment (`4,000` workloads, `6h`, `200%` load) |
-| [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) | 98-scenario deterministic single-cluster self-test suite (`st01`–`st98`) |
+| [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) | 101-scenario deterministic single-cluster self-test suite (`st01`–`st101`) |
 | [`testscenarios/self-test-multikueue/README.md`](testscenarios/self-test-multikueue/README.md) | 30-scenario deterministic MultiKueue self-test suite (`mk01`–`mk30`) |
 
 ---

@@ -111,6 +111,7 @@ from runner.scrape_interval import (
 )
 from runner.scraper_proc import (
     ClusterScraper,
+    check_scraper_exit_codes,
     multikueue_cluster_dictionary_path,
     resolve_and_validate_dictionary_path,
     resolve_scraper_binary,
@@ -2086,6 +2087,9 @@ def _start_scrapers(
     scraper_bin = resolve_scraper_binary(args.scraper_bin)
     hash_names = bool(getattr(args, "scrape_hash_names", False))
     full_anon = bool(getattr(args, "scrape_full_anonymization", False))
+    hash_all_labels = bool(getattr(args, "scrape_hash_all_labels", False))
+    hash_label_keys = bool(getattr(args, "scrape_hash_label_keys", False))
+    allow_plain_labels = list(getattr(args, "scrape_allow_plain_labels", None) or [])
     raw_dict = str(getattr(args, "scrape_dictionary_file", "") or "").strip()
     # Every chamber of one run hashes names with the same salt so worker workloads link back to management.
     env = shared_hash_salt_env() if (hash_names or full_anon) else None
@@ -2108,6 +2112,9 @@ def _start_scrapers(
                     interval_sec=args.scrape_interval_sec,
                     hash_names=hash_names,
                     full_anonymization=full_anon,
+                    hash_all_labels=hash_all_labels,
+                    hash_label_keys=hash_label_keys,
+                    allow_plain_labels=allow_plain_labels,
                     dictionary_file=dict_for_cluster,
                     cluster_name=key,
                     env=env,
@@ -2386,6 +2393,9 @@ def _execute_run(
                         if scrapers:
                             stop_cluster_scrapers(scrapers, settle_sec=1.5 if replay_started else 0.0)
                             print(f"==> Stopped and flushed {len(scrapers)} cluster-scraper instance(s).", flush=True)
+
+                if scrapers and not replay_result.interrupted:
+                    check_scraper_exit_codes(scrapers)
 
                 if args.metrics_report and not replay_result.interrupted:
                     t0_wls, _t0_pods = _count_t0_workloads_and_pods(mk_bundle, t0_state)
