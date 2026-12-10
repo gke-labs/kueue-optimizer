@@ -31,7 +31,7 @@
 - **Title**: Zero-Nominal Shared Pool Without Fair Sharing (First-Mover Monopolization, `--no-fair-sharing`)
 - **Primary Verification Target**: Baseline control for `st22`: global Fair Sharing disabled (`Configuration` omitting `fairSharing` + `--no-fair-sharing`) on a shared `32`-TPU Cohort pool (`0` CQ nominal quotas, `reclaimWithinCohort: Never`)
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st21` (`--namespace kueue-optimizer-chamber-st21`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16421` | Prometheus `19068` (collision-free across all 98 scenarios `st01`–`st98`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16421` | Prometheus `19068` (collision-free across all 101 scenarios `st01`–`st101`)
 - **Mandatory Paired Counterpart(s)**: [`st22-equal-fair-sharing-50-50-split`](../st22-equal-fair-sharing-50-50-split/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -43,7 +43,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st98`) and non-overlapping port pair (`16401/19048` .. `16498/19145`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st101`) and non-overlapping port pair (`16401/19048` .. `16501/19148`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST21 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st21' (API port 16421, Prom port 19068):

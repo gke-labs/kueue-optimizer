@@ -29,6 +29,10 @@ spec:
         - --session-subdir
         - --full-anonymization
         - --dictionary-file=/dict/dictionary.txt
+        # Optional: enable allowlist-based label anonymization (and label-key hashing):
+        # - --hash-all-labels
+        # - --hash-label-keys
+        # - --allow-plain-labels=hnc.x-k8s.io/*,topology.kubernetes.io/zone
         # Optional: for MultiKueue multi-cluster captures where separate scraper Pods must
         # produce identical hashes across management and worker clusters, create a Secret
         # (`kubectl -n kueue-scraper create secret generic kueue-scraper-hash-salt \
