@@ -15971,3 +15971,164 @@ managedJobsNamespaceSelector:
 		}
 	}
 }
+
+func TestSessionSubdirAndCollisionHandling(t *testing.T) {
+	baseDir := t.TempDir()
+	extExec := filepath.Join(t.TempDir(), "custom-exec.json")
+	dictPath := filepath.Join(t.TempDir(), "dict.txt")
+	var stderr bytes.Buffer
+
+	cfg1, _, _, err := parseFlags("cluster-scraper", []string{
+		"--output-dir", baseDir,
+		"--session-subdir",
+		"--execution-time-file", extExec,
+		"--hash-names",
+		"--dictionary-file", dictPath,
+	}, &stderr)
+	if err != nil {
+		t.Fatalf("parseFlags failed: %v (stderr=%s)", err, stderr.String())
+	}
+	if !cfg1.SessionSubdir || cfg1.OutputDir != baseDir {
+		t.Fatalf("expected SessionSubdir=true OutputDir=%q, got SessionSubdir=%v OutputDir=%q", baseDir, cfg1.SessionSubdir, cfg1.OutputDir)
+	}
+
+	ts := time.Date(2026, 12, 9, 15, 30, 0, 0, time.UTC)
+	if err := applySessionSubdir(&cfg1, ts); err != nil {
+		t.Fatalf("applySessionSubdir #1 failed: %v", err)
+	}
+	wantDir1 := filepath.Join(baseDir, "scrape-20261209T153000Z")
+	if cfg1.OutputDir != wantDir1 {
+		t.Fatalf("OutputDir = %q, want %q", cfg1.OutputDir, wantDir1)
+	}
+	if cfg1.InfraFile != filepath.Join(wantDir1, "infra.json") {
+		t.Errorf("InfraFile = %q, want %q", cfg1.InfraFile, filepath.Join(wantDir1, "infra.json"))
+	}
+	if cfg1.WorkflowsFile != filepath.Join(wantDir1, "workflows.json") {
+		t.Errorf("WorkflowsFile = %q, want %q", cfg1.WorkflowsFile, filepath.Join(wantDir1, "workflows.json"))
+	}
+	if cfg1.ExecutionTimeFile != extExec {
+		t.Errorf("external ExecutionTimeFile should not be rebased: got %q, want %q", cfg1.ExecutionTimeFile, extExec)
+	}
+
+	// Second call at the exact same UTC second must allocate -1 instead of colliding.
+	cfg2, _, _, err := parseFlags("cluster-scraper", []string{
+		"--output-dir", baseDir,
+		"--session-subdir",
+	}, &stderr)
+	if err != nil {
+		t.Fatalf("parseFlags #2 failed: %v", err)
+	}
+	if err := applySessionSubdir(&cfg2, ts); err != nil {
+		t.Fatalf("applySessionSubdir #2 failed: %v", err)
+	}
+	wantDir2 := filepath.Join(baseDir, "scrape-20261209T153000Z-1")
+	if cfg2.OutputDir != wantDir2 {
+		t.Fatalf("OutputDir #2 = %q, want %q", cfg2.OutputDir, wantDir2)
+	}
+
+	// Dictionary inside --output-dir must still be rejected with --session-subdir.
+	stderr.Reset()
+	if _, _, _, err := parseFlags("cluster-scraper", []string{
+		"--output-dir", baseDir,
+		"--session-subdir",
+		"--hash-names",
+		"--dictionary-file", filepath.Join(baseDir, "dict.txt"),
+	}, &stderr); err == nil {
+		t.Fatalf("expected parseFlags to reject --dictionary-file inside --output-dir")
+	}
+}
+
+func TestCheckReadyMarkerFileCLI(t *testing.T) {
+	tmp := t.TempDir()
+	missing := filepath.Join(tmp, "missing.json")
+	var outBuf, errBuf bytes.Buffer
+	emptyEnv := func(string) string { return "" }
+	if code := runMain([]string{"cluster-scraper", "--check-ready-file", missing}, &outBuf, &errBuf, emptyEnv); code != 1 {
+		t.Fatalf("expected exit 1 for missing ready file, got %d", code)
+	}
+
+	notReady := filepath.Join(tmp, "not-ready.json")
+	if err := os.WriteFile(notReady, []byte(`{"ready":false}`), 0o600); err != nil {
+		t.Fatalf("write notReady: %v", err)
+	}
+	errBuf.Reset()
+	if code := runMain([]string{"cluster-scraper", "--check-ready-file", notReady}, &outBuf, &errBuf, emptyEnv); code != 1 {
+		t.Fatalf("expected exit 1 for ready=false, got %d", code)
+	}
+
+	badJSON := filepath.Join(tmp, "bad.json")
+	if err := os.WriteFile(badJSON, []byte(`not-json`), 0o600); err != nil {
+		t.Fatalf("write badJSON: %v", err)
+	}
+	errBuf.Reset()
+	if code := runMain([]string{"cluster-scraper", "--check-ready-file", badJSON}, &outBuf, &errBuf, emptyEnv); code != 1 {
+		t.Fatalf("expected exit 1 for malformed JSON, got %d", code)
+	}
+
+	readyPath := filepath.Join(tmp, "ready.json")
+	if err := writeReadyMarkerFile(readyPath, time.Now().UTC(), "prod-a"); err != nil {
+		t.Fatalf("writeReadyMarkerFile: %v", err)
+	}
+	errBuf.Reset()
+	outBuf.Reset()
+	if code := runMain([]string{"cluster-scraper", "--check-ready-file", readyPath}, &outBuf, &errBuf, emptyEnv); code != 0 {
+		t.Fatalf("expected exit 0 for valid ready marker, got %d (stderr=%q)", code, errBuf.String())
+	}
+	if outBuf.Len() != 0 {
+		t.Errorf("expected silent stdout on --check-ready-file success, got %q", outBuf.String())
+	}
+
+	// Symlink to ready marker must be rejected.
+	linkPath := filepath.Join(tmp, "link.json")
+	if err := os.Symlink(readyPath, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	errBuf.Reset()
+	if code := runMain([]string{"cluster-scraper", "--check-ready-file", linkPath}, &outBuf, &errBuf, emptyEnv); code != 1 {
+		t.Fatalf("expected exit 1 for symlink ready marker, got %d", code)
+	}
+}
+
+func TestScraperRunRemovesStaleReadyFileBeforeSync(t *testing.T) {
+	tmpDir := t.TempDir()
+	readyPath := filepath.Join(t.TempDir(), "ready.json")
+	staleTime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := writeReadyMarkerFile(readyPath, staleTime, "stale"); err != nil {
+		t.Fatalf("write stale ready marker: %v", err)
+	}
+
+	infraLog, err := NewJSONEventLog(filepath.Join(tmpDir, "infra.json"))
+	if err != nil {
+		t.Fatalf("NewJSONEventLog infra: %v", err)
+	}
+	defer func() { _ = infraLog.Close() }()
+	wfLog, err := NewJSONEventLog(filepath.Join(tmpDir, "workflows.json"))
+	if err != nil {
+		t.Fatalf("NewJSONEventLog workflows: %v", err)
+	}
+	defer func() { _ = wfLog.Close() }()
+	execLog, err := NewJSONEventLog(filepath.Join(tmpDir, "execution-time.json"))
+	if err != nil {
+		t.Fatalf("NewJSONEventLog exec: %v", err)
+	}
+	defer func() { _ = execLog.Close() }()
+
+	s := NewScraper(Config{
+		Interval:          5 * time.Second,
+		ClusterName:       "fresh",
+		ReadyFile:         readyPath,
+		InfraFile:         filepath.Join(tmpDir, "infra.json"),
+		WorkflowsFile:     filepath.Join(tmpDir, "workflows.json"),
+		ExecutionTimeFile: filepath.Join(tmpDir, "execution-time.json"),
+	}, kubefake.NewSimpleClientset(), kueuefake.NewSimpleClientset(), jobsetfake.NewSimpleClientset(), nil, infraLog, wfLog, execLog)
+
+	// Pre-canceled context exits immediately without writing a new ready marker; the stale one must be gone.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Run(ctx); err != nil {
+		t.Fatalf("Scraper.Run: %v", err)
+	}
+	if _, err := os.Stat(readyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale ReadyFile to be removed before Phase A, stat err=%v", err)
+	}
+}

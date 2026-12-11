@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Deterministic generator for the 98-scenario kueue-optimizer Self-Test Suite (`testscenarios/self-tests/`).
+"""Deterministic generator for the 101-scenario kueue-optimizer Self-Test Suite (`testscenarios/self-tests/`).
 
 Generates:
-1. Ninety-eight self-contained, live-runnable benchmark scenario directories (`st01-...` .. `st98-...`),
+1. One hundred one self-contained, live-runnable benchmark scenario directories (`st01-...` .. `st101-...`),
    each containing schema-compliant `infra.json`, `workflows.json`, and `execution-time.json` files
    designed with clean integer capacities and durations so that every Kueue Prometheus metric and
    every aggregated report section (`5.1`, `5.2`, `5.3`, `5.4`) has a closed-form mathematical ground truth.
@@ -40,7 +40,10 @@ Generates:
    - `st96`–`st98`: `--full-anonymization` + `--dictionary-file` round-trip targets covering multi-namespace
      `Cohort` borrowing/reclaim, dual-flavor 7-level TAS `t0` `PodGroup` + preserved `infra-pods`, and
      `ClusterQueue.spec.namespaceSelector` + `Deployment` rolling upgrades.
-2. Per-scenario `AGENTS.md` execution and side-by-side paired cross-examination guides (`st01`–`st98`),
+   - `st99`–`st101`: Enhanced label allowlist (`--hash-all-labels` / `--allow-plain-labels`) and label-key
+     anonymization (`--hash-label-keys`) round-trip and fail-fast validation targets covering HNC exact-domain
+     vs. subdomain isolation, custom TAS `Topology` level keys, and `nodeAffinity` `Gt`/`Lt` enforcement.
+2. Per-scenario `AGENTS.md` execution and side-by-side paired cross-examination guides (`st01`–`st101`),
    plus the suite-level `testscenarios/self-tests/AGENTS.md` and `testscenarios/self-tests/README.md`.
 
 Usage:
@@ -69,6 +72,7 @@ from failure_preemption_scenarios import FAILURE_PREEMPTION_PAIRINGS, build_fail
 from full_anonymization_scenarios import FULL_ANONYMIZATION_PAIRINGS, build_full_anonymization_3_scenarios  # noqa: E402
 from hashing_scenarios import HASHING_SCENARIO_PAIRINGS, build_hashing_5_scenarios  # noqa: E402
 from kueue_config_scenarios import KUEUE_CONFIG_PAIRINGS, build_kueue_config_5_scenarios  # noqa: E402
+from label_anonymization_scenarios import LABEL_ANONYMIZATION_PAIRINGS, build_label_anonymization_3_scenarios  # noqa: E402
 from scale_scenarios import SCALE_SCENARIO_PAIRINGS, build_scale_15_scenarios  # noqa: E402
 from scenario_gen_common import (  # noqa: E402
     KWOK_FAKE_TOLERATION,
@@ -922,7 +926,7 @@ def base_cluster_infra(
     return events
 
 
-def build_all_98_scenarios() -> list[ScenarioSpec]:
+def build_all_101_scenarios() -> list[ScenarioSpec]:
     scenarios: list[ScenarioSpec] = []
 
     def add_job(
@@ -3517,7 +3521,13 @@ def build_all_98_scenarios() -> list[ScenarioSpec]:
             det_uid_fn=det_uid,
         )
     )
-    assert len(scenarios) == 98, f"Expected exactly 98 scenarios, got {len(scenarios)}"
+    scenarios.extend(
+        build_label_anonymization_3_scenarios(
+            scenario_spec_cls=ScenarioSpec,
+            det_uid_fn=det_uid,
+        )
+    )
+    assert len(scenarios) == 101, f"Expected exactly 101 scenarios, got {len(scenarios)}"
     return scenarios
 
 
@@ -4271,6 +4281,7 @@ SCENARIO_PAIRINGS.update(KUEUE_CONFIG_PAIRINGS)
 SCENARIO_PAIRINGS.update(DEPLOYMENT_SCENARIO_PAIRINGS)
 SCENARIO_PAIRINGS.update(HASHING_SCENARIO_PAIRINGS)
 SCENARIO_PAIRINGS.update(FULL_ANONYMIZATION_PAIRINGS)
+SCENARIO_PAIRINGS.update(LABEL_ANONYMIZATION_PAIRINGS)
 
 
 # Why a result measured at the documented chamber length (about 1 min or less) differs from the same
@@ -4419,8 +4430,9 @@ def chamber_length_overview_lines(scenarios: list[ScenarioSpec], link_file: str)
             "`st73` exhibited open validation issues in the prior sweep and remain tracked separately; `st75`'s "
             "`Section 5.4` band has been recalibrated to `~46%–55%` against its `58.9%` theoretical ceiling "
             "(`1,168 / 1,984` TPU-s; live GKE run measured `49.52%`).",
-            "- **Scenarios not yet covered by the chamber-length sweep (`st80`–`st98`)**: Categories 17–20 "
-            "(`Deployment` lifecycle, `--hash-names` anonymization, and `--full-anonymization` round-trips) and `st80` have not yet been swept at "
+            "- **Scenarios not yet covered by the chamber-length sweep (`st80`–`st101`)**: Categories 17–21 "
+            "(`Deployment` lifecycle, `--hash-names` anonymization, `--full-anonymization` round-trips, and "
+            "label allowlist / key hashing) and `st80` have not yet been swept at "
             "multiple chamber lengths (in particular, `st91`/`st92` retain `95%–100%` targets pending live "
             "chamber-length verification).",
             "",
@@ -4445,7 +4457,7 @@ def generate_scenario_agents_md(sc: ScenarioSpec, by_id: dict[str, ScenarioSpec]
     pairs = SCENARIO_PAIRINGS.get(sc.scenario_id, [])
     pair_dirs = [by_id[p["peer_id"]].dir_name for p in pairs if p["peer_id"] in by_id]
     pair_badges = ", ".join(f"[`{d}`](../{d}/AGENTS.md)" for d in pair_dirs) if pair_dirs else "None"
-    ordered_scenarios = sorted(by_id.values(), key=lambda s: s.scenario_id)
+    ordered_scenarios = sorted(by_id.values(), key=lambda s: s.scenario_num)
     total_scenarios = len(ordered_scenarios)
     first_sc = ordered_scenarios[0]
     last_sc = ordered_scenarios[-1]
@@ -4625,31 +4637,31 @@ def generate_scenario_agents_md(sc: ScenarioSpec, by_id: dict[str, ScenarioSpec]
 def generate_suite_agents_md(scenarios: list[ScenarioSpec], by_id: dict[str, ScenarioSpec]) -> str:
     """Auto-generate the top-level `testscenarios/self-tests/AGENTS.md` governance file."""
     lines: list[str] = [
-        "# Agent Instructions — `kueue-optimizer` 98-Scenario Self-Test Suite (`testscenarios/self-tests/`)",
+        "# Agent Instructions — `kueue-optimizer` 101-Scenario Self-Test Suite (`testscenarios/self-tests/`)",
         "",
         "> **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**",
-        "> Generated by [`generate_self_test_suite.py`](generate_self_test_suite.py). All 98 scenario directories (`st01`–`st98`) are deterministically generated via `make self-tests`. Always update `generate_self_test_suite.py`, `scale_scenarios.py`, `failure_preemption_scenarios.py`, `kueue_config_scenarios.py`, `deployment_scenarios.py`, `hashing_scenarios.py`, or `full_anonymization_scenarios.py` first and run `make self-tests && make self-tests-check` so all generated scenarios and top-level docs stay 100% synchronized.",
+        "> Generated by [`generate_self_test_suite.py`](generate_self_test_suite.py). All 101 scenario directories (`st01`–`st101`) are deterministically generated via `make self-tests`. Always update `generate_self_test_suite.py`, `scale_scenarios.py`, `failure_preemption_scenarios.py`, `kueue_config_scenarios.py`, `deployment_scenarios.py`, `hashing_scenarios.py`, `full_anonymization_scenarios.py`, or `label_anonymization_scenarios.py` first and run `make self-tests && make self-tests-check` so all generated scenarios and top-level docs stay 100% synchronized.",
         "",
         "---",
         "",
         "## Mandatory Rule 1: Fire Paired Scenarios in Separate Isolated `kueue-optimizer` Chambers (Zero Metric Cross-Talk)",
         "",
-        "Every scenario in `testscenarios/self-tests/` (`st01`–`st98`) is paired with one or more controlled A/B counterpart scenarios (including `st31`–`st45` dedicated to `t0` initial workloads, `st46`–`st60` dedicated to `>100`-node, `>1,000`-workload scale, `st61`–`st75` dedicated to node failures, TAS placement hot-swap, `waitForPodsReady` scaling, and interrupted-workload replay, `st76`–`st80` dedicated to declarative Kueue `Configuration` statements for `FairSharing` and `AdmissionFairSharing`, `st81`–`st90` dedicated to `Deployment` scraping and replaying across scale-up, scale-down, rolling upgrades, pauses, `t0` readiness status, and deletion/re-creation, `st91`–`st95` dedicated to `--hash-names` anonymization and sensitive-data hashing, and `st96`–`st98` dedicated to `--full-anonymization` + `--dictionary-file` round-trips).",
+        "Every scenario in `testscenarios/self-tests/` (`st01`–`st101`) is paired with one or more controlled A/B counterpart scenarios (including `st31`–`st45` dedicated to `t0` initial workloads, `st46`–`st60` dedicated to `>100`-node, `>1,000`-workload scale, `st61`–`st75` dedicated to node failures, TAS placement hot-swap, `waitForPodsReady` scaling, and interrupted-workload replay, `st76`–`st80` dedicated to declarative Kueue `Configuration` statements for `FairSharing` and `AdmissionFairSharing`, `st81`–`st90` dedicated to `Deployment` scraping and replaying across scale-up, scale-down, rolling upgrades, pauses, `t0` readiness status, and deletion/re-creation, `st91`–`st95` dedicated to `--hash-names` anonymization and sensitive-data hashing, `st96`–`st98` dedicated to `--full-anonymization` + `--dictionary-file` round-trips, and `st99`–`st101` dedicated to allowlist label anonymization, `--hash-label-keys`, and `nodeAffinity` `Gt`/`Lt` validation).",
         "",
         "Whenever an agent runs, debugs, or evaluates ANY test scenario in this directory (or modifies `deploy/scripts/testrunner.py`, `deploy/scripts/runner/`, `deploy/scripts/chamber/`, `deploy/scripts/kueue_metrics_report.py`, or `scraper/`):",
         "",
         "1. **NEVER Share or Reuse a Chamber Across Scenarios (`--skip-chamber-deploy` Forbidden Across Pairs)**:",
         "   - Inside a live `kueue-optimizer` chamber, `kueue-controller-manager` accumulates monotonic counters (`kueue_admitted_workloads_total`, `kueue_evicted_workloads_total`) and cumulative histogram buckets (`kueue_admission_wait_time_seconds_bucket`, `kueue_pods_ready_to_evicted_time_seconds_bucket`), while the chamber's `prometheus` instance retains historical TSDB series and stale queue/cohort labels.",
         "   - Reusing the same chamber across two runs contaminates Run B's Sections `1–4` and `5.1–5.3` with Run A's metric state.",
-        "   - **Every scenario `stXX` MUST run in its own dedicated `kueue-optimizer` chamber namespace (`--namespace kueue-optimizer-chamber-stXX`) with its own non-overlapping local port (`--port 164XX`, which automatically binds Prometheus to `19047 + XX` and `kwok-registry` NodePort to `30457 + XX`)** so every run starts from a completely clean `etcd`, `kwok-kube-apiserver`, `kueue-controller-manager`, and `prometheus` at exact zero baseline.",
+        "   - **Every scenario `stXX` MUST run in its own dedicated `kueue-optimizer` chamber namespace (`--namespace kueue-optimizer-chamber-stXX`) with its own non-overlapping local port (`--port 16400 + XX`, which automatically binds Prometheus to `19047 + XX` and `kwok-registry` NodePort to `30457 + XX`)** so every run starts from a completely clean `etcd`, `kwok-kube-apiserver`, `kueue-controller-manager`, and `prometheus` at exact zero baseline.",
         "2. **Read the Scenario's Local `AGENTS.md` & Launch Up to 8 Isolated Chambers in Parallel**:",
-        "   - Open `testscenarios/self-tests/<scenario>/AGENTS.md` for copy-paste parallel launch commands (`--namespace kueue-optimizer-chamber-stXX --port 164XX > /tmp/stXX.log 2>&1 &`) and exact CLI flags (`--duration`, `--no-skip-initial-offset`, `--no-fair-sharing`, `--wait-for-pods-ready-*`, `--interrupted-duration-*`, `--scrape-output-dir`).",
+        "   - Open `testscenarios/self-tests/<scenario>/AGENTS.md` for copy-paste parallel launch commands (`--namespace kueue-optimizer-chamber-stXX --port <PORT> > /tmp/stXX.log 2>&1 &`) and exact CLI flags (`--duration`, `--no-skip-initial-offset`, `--no-fair-sharing`, `--wait-for-pods-ready-*`, `--interrupted-duration-*`, `--scrape-output-dir`).",
         "3. **Cross-Examine the Paired Outputs Explicitly**:",
         "   - Never declare a scenario healthy from a single metric in isolation. Compare `Execution Summary` (including `Initial Kueue Workloads` and `Initial Infra Pods`), `Section 5.1` (Quota Utilization), `Section 5.2` (Wait Time by Priority), `Section 5.3` (Total Evictions & Unique Evicted), and `Section 5.4` (Effective Uninterrupted Cluster Saturation) side-by-side across the isolated `kueue-optimizer` chambers.",
         "",
         "---",
         "",
-        "## Mandatory Rule 2: Complete 98-Scenario Isolated-Chamber Pairing & Launch Matrix",
+        "## Mandatory Rule 2: Complete 101-Scenario Isolated-Chamber Pairing & Launch Matrix",
         "",
         "| ID | Scenario (`AGENTS.md`) | Dedicated Chamber (`API/Prom Port`) | Mandatory Pair(s) | Isolated Launch Command | Core Cross-Examination Check |",
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
@@ -4674,11 +4686,11 @@ def generate_suite_agents_md(scenarios: list[ScenarioSpec], by_id: dict[str, Sce
             "",
             "## Mandatory Rule 3: Zero-Drift Synchronization & Full Auto-Regeneration",
             "",
-            "All **492 generated artifacts** inside `testscenarios/self-tests/` derive from [`testscenarios/self-tests/generate_self_test_suite.py`](generate_self_test_suite.py) (with `st46`–`st60` in [`scale_scenarios.py`](scale_scenarios.py), `st61`–`st75` in [`failure_preemption_scenarios.py`](failure_preemption_scenarios.py), `st76`–`st80` in [`kueue_config_scenarios.py`](kueue_config_scenarios.py), `st81`–`st90` in [`deployment_scenarios.py`](deployment_scenarios.py), `st91`–`st95` in [`hashing_scenarios.py`](hashing_scenarios.py), and `st96`–`st98` in [`full_anonymization_scenarios.py`](full_anonymization_scenarios.py)) plus [`deploy/scripts/generate_scenario_readme.py`](../../deploy/scripts/generate_scenario_readme.py):",
+            "All **507 generated artifacts** inside `testscenarios/self-tests/` derive from [`testscenarios/self-tests/generate_self_test_suite.py`](generate_self_test_suite.py) (with `st46`–`st60` in [`scale_scenarios.py`](scale_scenarios.py), `st61`–`st75` in [`failure_preemption_scenarios.py`](failure_preemption_scenarios.py), `st76`–`st80` in [`kueue_config_scenarios.py`](kueue_config_scenarios.py), `st81`–`st90` in [`deployment_scenarios.py`](deployment_scenarios.py), `st91`–`st95` in [`hashing_scenarios.py`](hashing_scenarios.py), `st96`–`st98` in [`full_anonymization_scenarios.py`](full_anonymization_scenarios.py), and `st99`–`st101` in [`label_anonymization_scenarios.py`](label_anonymization_scenarios.py)) plus [`deploy/scripts/generate_scenario_readme.py`](../../deploy/scripts/generate_scenario_readme.py):",
             "",
-            "- `98 × 3 = 294` scenario trace files (`stXX-.../{infra,workflows,execution-time}.json`)",
-            "- `98` per-scenario agent guides (`stXX-.../AGENTS.md`)",
-            "- `98` per-scenario statistical summaries (`stXX-.../README.md`)",
+            "- `101 × 3 = 303` scenario trace files (`stXX-.../{infra,workflows,execution-time}.json`)",
+            "- `101` per-scenario agent guides (`stXX-.../AGENTS.md`)",
+            "- `101` per-scenario statistical summaries (`stXX-.../README.md`)",
             "- `1` top-level master reference (`testscenarios/self-tests/README.md`)",
             "- `1` top-level agent governance file (`testscenarios/self-tests/AGENTS.md`)",
             "",
@@ -4687,7 +4699,7 @@ def generate_suite_agents_md(scenarios: list[ScenarioSpec], by_id: dict[str, Sce
             "Execute the complete 4-step synchronization sequence from the repository root and commit all updated files together:",
             "",
             "```bash",
-            "# Step 1: Regenerate all 98 scenario JSON triplets, all 98 stXX/AGENTS.md files,",
+            "# Step 1: Regenerate all 101 scenario JSON triplets, all 101 stXX/AGENTS.md files,",
             "#         top-level testscenarios/self-tests/AGENTS.md, and master README.md:",
             "python3 testscenarios/self-tests/generate_self_test_suite.py",
             "",
@@ -4713,9 +4725,9 @@ def generate_master_readme(scenarios: list[ScenarioSpec]) -> str:
     lines: list[str] = [
         "# `kueue-optimizer` Live Self-Test Suite (`testscenarios/self-tests/`)",
         "",
-        "> **Regeneration & Drift Check (`make self-tests`)**: All 98 scenario directories (`st01-*`–`st98-*`, containing `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, and `AGENTS.md`) are deterministically generated. Regenerate them with `make self-tests` and verify zero drift with `make self-tests-check`.",
+        "> **Regeneration & Drift Check (`make self-tests`)**: All 101 scenario directories (`st01-*`–`st101-*`, containing `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, and `AGENTS.md`) are deterministically generated. Regenerate them with `make self-tests` and verify zero drift with `make self-tests-check`.",
         "",
-        "This directory contains **98 purpose-built, mathematically closed-form live test scenarios** (`st01`–`st98`) generated by [`generate_self_test_suite.py`](generate_self_test_suite.py), [`scale_scenarios.py`](scale_scenarios.py), [`failure_preemption_scenarios.py`](failure_preemption_scenarios.py), [`kueue_config_scenarios.py`](kueue_config_scenarios.py), [`deployment_scenarios.py`](deployment_scenarios.py), [`hashing_scenarios.py`](hashing_scenarios.py), and [`full_anonymization_scenarios.py`](full_anonymization_scenarios.py) (with agent pairing & separate-chamber isolation rules in [`AGENTS.md`](AGENTS.md)) to verify end-to-end correctness of:",
+        "This directory contains **101 purpose-built, mathematically closed-form live test scenarios** (`st01`–`st101`) generated by [`generate_self_test_suite.py`](generate_self_test_suite.py), [`scale_scenarios.py`](scale_scenarios.py), [`failure_preemption_scenarios.py`](failure_preemption_scenarios.py), [`kueue_config_scenarios.py`](kueue_config_scenarios.py), [`deployment_scenarios.py`](deployment_scenarios.py), [`hashing_scenarios.py`](hashing_scenarios.py), [`full_anonymization_scenarios.py`](full_anonymization_scenarios.py), and [`label_anonymization_scenarios.py`](label_anonymization_scenarios.py) (with agent pairing & separate-chamber isolation rules in [`AGENTS.md`](AGENTS.md)) to verify end-to-end correctness of:",
         "",
         "1. **Kueue live scheduling, `t0` initial-workload bootstrapping (`PodGroup` + `infra-pods`), queueing, preemption, cohort borrowing/reclaiming, fair sharing, Topology-Aware Scheduling (TAS), failed-node hot-swap, `waitForPodsReady` timeout scaling, and interrupted-workload replay** inside isolated **`kueue-optimizer` evaluation chambers** (from 4–16 node micro-benchmarks up to **256-node, 1,200-workload** scale).",
         "2. **Live `cluster-scraper` fidelity** across both vanilla Kubernetes deployments/APIs (`JobSet`, `Job`, native `PodGroup`, `Deployment`, standalone `Pod`, unmanaged `infra-pods`), real-time `Node` failure/recovery/deletion watching, and interrupted/cutoff `PartialExecution` recording (`Preempted`, `NodeFailure`, `PodsReadyTimeout`, `ScrapeEnded`).",
@@ -4728,9 +4740,9 @@ def generate_master_readme(scenarios: list[ScenarioSpec]) -> str:
         "",
         "---",
         "",
-        "## 1. How the 98 Test Cases Were Designed (19 Categories × 5 Scenarios + Category 20 × 3 Scenarios)",
+        "## 1. How the 101 Test Cases Were Designed (19 Categories × 5 Scenarios + Categories 20–21 × 3 Scenarios)",
         "",
-        "Every scenario in `testscenarios/self-tests/` uses power-of-two/multiple-of-16 integer capacities (`4`–`16` simulated KWOK nodes for `st01`–`st45` & `st61`–`st98`; **`128`–`256` nodes and `1,048`–`1,200` workloads** for `st46`–`st60`), fast native wall-clock execution, and collision-free per-scenario chamber namespaces (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st98`, ports `16401` .. `16498`):",
+        "Every scenario in `testscenarios/self-tests/` uses power-of-two/multiple-of-16 integer capacities (`4`–`16` simulated KWOK nodes for `st01`–`st45` & `st61`–`st101`; **`128`–`256` nodes and `1,048`–`1,200` workloads** for `st46`–`st60`), fast native wall-clock execution, and collision-free per-scenario chamber namespaces (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st101`, ports `16401` .. `16501`):",
         "",
         "- **Category 1 (`st01`–`st05`)**: Baseline saturation levels (`25%`, `50%` quota-capped, `100%`), multi-pod per-pod resource scaling (`2×4` + `4×4` TPUs), and additive `COMPLETED ONLY + ACTIVE AT END` decomposition.",
         "- **Category 2 (`st06`–`st10`)**: Queueing discipline (`StrictFIFO` HoL blocking vs. `BestEffortFIFO` backfill), 4-wave backlog wait-time staircase, non-preemptive priority ordering, and 7-level TAS binary-tree cube packing.",
@@ -4752,10 +4764,11 @@ def generate_master_readme(scenarios: list[ScenarioSpec]) -> str:
         "- **Category 18 (`st86`–`st90`) — `Deployment` Pauses, `t0` Status & Lifecycle**: Rolling `Upgrade` surge quota deadlock (`maxUnavailable: 0, maxSurge: 2`, `st86`), `Paused` (`spec.paused: true`) deferring a `1 -> 4` TPU/pod `Upgrade` until `Resumed` (`st87`) vs. unpaused immediate rollout (`st88`), `t0` full (`2/2`) + partial (`4/6`) readiness status & `LowerPriority` preemption + `ReplicaSet` self-healing (`st89`), and `t0` `Deployment` deletion, same-name incarnation-`1` re-creation, and `canary` creation/deletion (`st90`).",
         "- **Category 19 (`st91`–`st95`) — Anonymization & Sensitive-Data Hashing (`--hash-names`)**: Anonymized HMAC-SHA256 `h-<32hex>` batch `JobSet` replay with independent hashed `workloadName`s and hashed sensitive labels (`st91`) vs. exact plaintext control & live `--scrape-hash-names` target (`st92`), hashed `t0` hybrid `JobSet` + unmanaged `infra-pods` separation (`st93`), hashed `Deployment` salted `th-<16hex>` `templateHash` rolling `Upgrade` + `ScaleDown -> 0` + hashed batch `Job` (`st94`), and hashed 7-level TAS + annotation-only `t0` `PodGroup` + `LowerPriority` preemption (`st95`).",
         "- **Category 20 (`st96`–`st98`) — Full Infrastructure & Queue Anonymization (`--full-anonymization`)**: Live `--scrape-full-anonymization` + `--scrape-dictionary-file` round-trip targets covering multi-namespace `Cohort` borrowing & reclaim (`st96`), dual-flavor 7-level TAS `t0` `PodGroup` + preserved plaintext `infra-pods` (`st97`), and `ClusterQueue.spec.namespaceSelector` (`matchLabels` + `matchExpressions`) + `Deployment` rolling `Upgrade` / `ScaleDown` + cross-namespace batch `Job` (`st98`).",
+        "- **Category 21 (`st99`–`st101`) — Enhanced Label Allowlist & Key Anonymization (`--hash-all-labels` / `--hash-label-keys`)**: Live allowlist + label-key hashing (`k-<32-hex>`) round-trip and fail-fast targets covering HNC exact-domain vs. subdomain allowlisting, `kubernetes.io`/`k8s.io`/`corp.internal` label/taint/selector/spread key hashing (`st99`), custom TAS `Topology` level keys + `t0` `PodGroup` `TopologyAssignment` + explicit subdomain allowlisting `*.public.example.com/*` (`st100`), and fail-fast `nodeAffinity` `Gt`/`Lt` rejection vs. allowlisted numeric replay (`st101`).",
         "",
         "---",
         "",
-        "## 2. Master Overview Matrix of All 98 Scenarios (`st01`–`st98`)",
+        "## 2. Master Overview Matrix of All 101 Scenarios (`st01`–`st101`)",
         "",
         "| ID | Scenario Directory (`README` / `AGENTS`) | Chamber (`Port`) | Paired With | Sec `5.1` Quota Util | Sec `5.2` Wait Time | Sec `5.3` Evictions | Sec `5.4` Effective Sat |",
         "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
@@ -4777,7 +4790,7 @@ def generate_master_readme(scenarios: list[ScenarioSpec]) -> str:
         [
             "---",
             "",
-            "## 3. Detailed Per-Scenario Reference (`st01` through `st98`)",
+            "## 3. Detailed Per-Scenario Reference (`st01` through `st101`)",
             "",
         ]
     )
@@ -4817,20 +4830,20 @@ def generate_master_readme(scenarios: list[ScenarioSpec]) -> str:
             "",
             "## 4. How to Run, Validate & Regenerate the Suite",
             "",
-            "### Regenerate All 98 Scenarios, All `AGENTS.md` Guides & All `README.md` Summaries",
+            "### Regenerate All 101 Scenarios, All `AGENTS.md` Guides & All `README.md` Summaries",
             "",
             "```bash",
             "make self-tests",
             "make self-tests-check",
             "```",
             "",
-            "### Dry-Run Structural Validation of All 98 Scenarios (Offline, `< 10s`)",
+            "### Dry-Run Structural Validation of All 101 Scenarios (Offline, `< 10s`)",
             "",
             "```bash",
             "for d in testscenarios/self-tests/st*/; do",
             '  python3 deploy/scripts/testrunner.py "$d" --dry-run > /dev/null || exit 1',
             "done",
-            'echo "All 98 scenarios passed dry-run validation."',
+            'echo "All 101 scenarios passed dry-run validation."',
             "```",
             "",
             "### Live Parallel Execution Across Separate `kueue-optimizer` Chambers (Up to 8 Concurrent Chambers)",
@@ -4869,8 +4882,8 @@ def _format_jsonl(records: list[dict[str, Any]]) -> str:
 
 
 def build_expected_suite_files() -> dict[Path, str]:
-    """Return exact `{path: expected_utf8_content}` for all 394 generator-owned suite artifacts."""
-    scenarios = build_all_98_scenarios()
+    """Return exact `{path: expected_utf8_content}` for all 406 generator-owned suite artifacts."""
+    scenarios = build_all_101_scenarios()
     by_id = {sc.scenario_id: sc for sc in scenarios}
     assert set(SCENARIO_PAIRINGS.keys()) == set(by_id.keys()), (
         f"SCENARIO_PAIRINGS keys mismatch: {set(SCENARIO_PAIRINGS.keys()) ^ set(by_id.keys())}"
@@ -4964,7 +4977,7 @@ def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Generate or verify all 98 kueue-optimizer self-test scenarios, READMEs, and AGENTS.md files."
+        description="Generate or verify all 101 kueue-optimizer self-test scenarios, READMEs, and AGENTS.md files."
     )
     parser.add_argument(
         "--check",

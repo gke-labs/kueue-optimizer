@@ -139,4 +139,6 @@ jobs:
       - name: Verify offline Kustomize renders pure valid YAML
         env:
           KUBECONFIG: /dev/null
-        run: make kustomize-check
+        run: |
+          make kustomize-check
+          make scraper-manifests-check

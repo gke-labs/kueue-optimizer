@@ -1337,7 +1337,10 @@ class ChamberK8sClientMixin:
                     stale_items = [
                         it
                         for it in items
-                        if (it.get("metadata", {}).get("labels") or {}).get("type") == "kwok"
+                        if (
+                            (it.get("metadata", {}).get("labels") or {}).get("type") == "kwok"
+                            or (it.get("metadata", {}).get("annotations") or {}).get("kwok.x-k8s.io/node") == "fake"
+                        )
                         and it["metadata"]["name"] not in nodes_by_name
                     ]
                     if len(stale_items) == 1:
