@@ -86,9 +86,9 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   ├── scenario_gen_common.py                     # Shared deterministic node, configuration, timestamp & JSONL builders across generators
 │   ├── demo/                                      # Baseline 3-file scenario bundle (infra.json, workflows.json, execution-time.json, README.md, AGENTS.md)
 │   ├── sample-scrape/                             # Synthetic 320-node (20x16) TPU v7x benchmark trace (4,000 workloads, 6h, 200% load, 20 CQs / 3 cohorts / 1 root cohort, Fair Sharing, superslicing) + generate_scenario.py, README.md & AGENTS.md
-│   ├── self-tests/                                # 98-scenario deterministic self-test suite (st01–st98) & generators
-│   │   ├── AGENTS.md                              # Paired cross-examination instructions for st01–st98
-│   │   ├── README.md                              # Catalog & pairing matrix for all 98 self-test scenarios
+│   ├── self-tests/                                # 101-scenario deterministic self-test suite (st01–st101) & generators
+│   │   ├── AGENTS.md                              # Paired cross-examination instructions for st01–st101
+│   │   ├── README.md                              # Catalog & pairing matrix for all 101 self-test scenarios
 │   │   ├── generate_self_test_suite.py            # Main generator & --check drift verifier (make self-tests / make self-tests-check)
 │   │   ├── scale_scenarios.py                     # Scale & live-scraper scenario definitions (st46–st60)
 │   │   ├── failure_preemption_scenarios.py        # Node failure, waitForPodsReady & partial-execution definitions (st61–st75)
@@ -96,7 +96,8 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   │   ├── deployment_scenarios.py                # Deployment lifecycle scraping/replay scenario definitions (st81–st90)
 │   │   ├── hashing_scenarios.py                   # Anonymization & sensitive-data hashing (--hash-names) definitions (st91–st95)
 │   │   ├── full_anonymization_scenarios.py        # Full infrastructure & queue anonymization (--full-anonymization) round-trip definitions (st96–st98)
-│   │   └── st01-... .. st98-.../                  # Generated 3-file bundles + README.md + AGENTS.md per scenario
+│   │   ├── label_anonymization_scenarios.py       # Enhanced label allowlist & label-key anonymization (--hash-all-labels / --hash-label-keys) definitions (st99–st101)
+│   │   └── st01-... .. st101-.../                 # Generated 3-file bundles + README.md + AGENTS.md per scenario
 │   └── self-test-multikueue/                      # 30-scenario deterministic MultiKueue self-test suite (mk01–mk30) & generators
 │       ├── AGENTS.md                              # Paired cross-examination instructions & 8-chamber concurrency guide for mk01–mk30
 │       ├── README.md                              # Catalog & cluster topology index for all 30 MultiKueue scenarios
@@ -106,6 +107,8 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │       └── mk01-... .. mk30-.../                  # Generated 1+N cluster subdirectories + README.md + AGENTS.md per scenario
 ├── scraper/                                       # Live Kubernetes & Kueue cluster trace scraper & sanitizer (Go)
 │   ├── .go-version                                # Pinned Go toolchain version for scraper/
+│   ├── .dockerignore                              # Excludes local binaries, tests, docs & manifests from image builds
+│   ├── Dockerfile                                 # Multi-stage static Go build -> distroless/static:nonroot container image
 │   ├── go.mod                                     # Go module definition & dependencies
 │   ├── go.sum                                     # Go module dependency checksums
 │   ├── main.go                                    # CLI flags & entrypoint for cluster-scraper
@@ -115,7 +118,14 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   ├── contract.json                              # Shared Go/Python schema contract (enums, system namespaces & leaked annotations)
 │   ├── contract.go                                # Embedded contract.json loader for the Go scraper & sanitizer
 │   ├── contract_test.go                           # Go parity tests against contract.json
+│   ├── label_anonymization_test.go                # Go unit tests for label allowlist patterns, label-key hashing & nodeAffinity Gt/Lt validation
 │   ├── scraper_test.go                            # Go unit tests for scraping, sanitization & anonymization
+│   ├── deploy/                                    # In-cluster Kubernetes deployment manifests (Kustomize + PVC + least-privilege RBAC)
+│   │   ├── README.md                              # In-cluster deployment, PVC export, anonymization & chamber verification guide
+│   │   ├── kustomization.yaml                     # Default entrypoint (bounded Job + PVC + RBAC + Namespace)
+│   │   ├── copy-pod.yaml                          # Read-only helper Pod for exporting traces off the PVC
+│   │   ├── base/                                  # Namespace, ServiceAccount, read-only ClusterRole/Role & PersistentVolumeClaim
+│   │   └── overlays/                              # Workload modes: job/, deployment/, and full-anonymization/
 │   ├── README.md                                  # Scraper usage, CLI flags & read-only RBAC guide
 │   └── SCRAPER-SCHEMA.md                          # Field-by-field JSON Lines schema specification
 ├── skills/                                        # Repository agent skills
@@ -267,6 +277,10 @@ make scraper-build
 # saving a local confidential deanonymization dictionary outside --output-dir:
 ./scraper/cluster-scraper --duration 30m --full-anonymization --dictionary-file ./my-experiments/captured-run-dict.txt --output-dir ./my-scrapes/captured-run
 python3 deploy/scripts/generate_scenario_readme.py ./my-scrapes/captured-run
+
+# Or build the container image and deploy in-cluster writing to a PersistentVolumeClaim (see scraper/deploy/README.md):
+make scraper-image SCRAPER_IMAGE=kueue-cluster-scraper:local
+make scraper-manifests-check
 ```
 
 ### 6. Run Unit Tests, Lint & Drift Checks
@@ -278,7 +292,7 @@ make test
 # Run Ruff lint checks over deploy/scripts/ and testscenarios/:
 make lint
 
-# Verify the 98-scenario single-cluster suite, 30-scenario MultiKueue suite, sample-scrape trace, and all scenario READMEs:
+# Verify the 101-scenario single-cluster suite, 30-scenario MultiKueue suite, sample-scrape trace, and all scenario READMEs:
 make self-tests-check
 make self-tests-multikueue-check
 make sample-scrape-check
@@ -295,7 +309,7 @@ make check
 
 - [`README.md`](README.md) — Project overview, use cases, and prompt-driven agent workflow.
 - [`TESTRUNNER.md`](TESTRUNNER.md) — `testrunner.py` flags, controller-config precedence, `2s` auto-scrape rules, and Sections `5.1`–`5.4` metric formulas.
-- [`scraper/README.md`](scraper/README.md) & [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) — `cluster-scraper` flags, read-only RBAC, sanitization, anonymization, and NDJSON schemas.
-- [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) — 98-scenario deterministic single-cluster self-test suite (`st01`–`st98`).
+- [`scraper/README.md`](scraper/README.md), [`scraper/deploy/README.md`](scraper/deploy/README.md) & [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) — `cluster-scraper` flags, in-cluster persistent-disk deployment, read-only RBAC, sanitization, anonymization, and NDJSON schemas.
+- [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) — 101-scenario deterministic single-cluster self-test suite (`st01`–`st101`).
 - [`testscenarios/self-test-multikueue/README.md`](testscenarios/self-test-multikueue/README.md) — 30-scenario deterministic MultiKueue self-test suite (`mk01`–`mk30`).
 - [`AGENTS.md`](AGENTS.md) — Repository engineering and AI agent instructions.

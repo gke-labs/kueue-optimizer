@@ -15,7 +15,7 @@
 - **Title**: Multi-Resource Bottleneck Inversion (`cpu` & `memory` at `100%`, `google.com/tpu` at `25%`)
 - **Primary Verification Target**: Per-resource reporting across `cpu`, `memory`, `pods`, and `google.com/tpu` in Sections `5.1` and `5.4` when non-TPU host memory/CPU saturates the cluster
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st27` (`--namespace kueue-optimizer-chamber-st27`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16427` | Prometheus `19074` (collision-free across all 98 scenarios `st01`–`st98`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16427` | Prometheus `19074` (collision-free across all 101 scenarios `st01`–`st101`)
 - **Mandatory Paired Counterpart(s)**: [`st03-25pct-light-underloaded-cluster`](../st03-25pct-light-underloaded-cluster/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st98`) and non-overlapping port pair (`16401/19048` .. `16498/19145`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st101`) and non-overlapping port pair (`16401/19048` .. `16501/19148`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST27 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st27' (API port 16427, Prom port 19074):

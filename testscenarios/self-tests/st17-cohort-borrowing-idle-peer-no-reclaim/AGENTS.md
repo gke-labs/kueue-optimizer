@@ -15,7 +15,7 @@
 - **Title**: 100% Cohort Borrowing From Idle Sister ClusterQueue (`200%` of Nominal Quota — Twin of st16)
 - **Primary Verification Target**: Direct A/B twin of `st16` adding `cohortName: cohort-shared`: verifies `cq-alpha` reports `200%` of nominal quota while Cohort and Cluster report `100%`
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st17` (`--namespace kueue-optimizer-chamber-st17`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16417` | Prometheus `19064` (collision-free across all 98 scenarios `st01`–`st98`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16417` | Prometheus `19064` (collision-free across all 101 scenarios `st01`–`st101`)
 - **Mandatory Paired Counterpart(s)**: [`st16-multi-cq-isolated-no-cohort`](../st16-multi-cq-isolated-no-cohort/AGENTS.md), [`st20-borrowing-and-lending-limits-enforced`](../st20-borrowing-and-lending-limits-enforced/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st98`) and non-overlapping port pair (`16401/19048` .. `16498/19145`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st101`) and non-overlapping port pair (`16401/19048` .. `16501/19148`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST17 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st17' (API port 16417, Prom port 19064):

@@ -106,6 +106,8 @@ tail -f /tmp/cluster-scraper.log
 python3 deploy/scripts/generate_scenario_readme.py ./my-scrapes/my-trace
 ```
 
+> **Longer captures (`12h`–`7d`)?** Deploy `cluster-scraper` directly **inside** the target Kubernetes cluster writing to a persistent disk (`PersistentVolumeClaim`) using [`scraper/Dockerfile`](scraper/Dockerfile) and [`scraper/deploy/`](scraper/deploy/README.md).
+
 ### 3. Set Up a Host Cluster for Chambers
 
 Create or select a **separate, CPU-only host Kubernetes cluster** (do not run chambers on your production cluster; no real GPUs or TPUs are needed) and switch your `kubectl` context to it:
@@ -157,6 +159,7 @@ See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefil
 | [`DETAILS.md`](DETAILS.md) | Chamber architecture & container images, full directory layout, exact host prerequisites & per-chamber sizing, and full manual CLI / `Makefile` workflows |
 | [`TESTRUNNER.md`](TESTRUNNER.md) | Complete `testrunner.py` CLI flags, controller-config precedence, `2s` auto-scrape behavior, and how to read report Sections `5.1`–`5.4` |
 | [`scraper/README.md`](scraper/README.md) | Live cluster trace scraper usage, CLI flags, anonymization options, and read-only RBAC |
+| [`scraper/deploy/README.md`](scraper/deploy/README.md) | Deploying `cluster-scraper` inside a running Kubernetes cluster writing to a persistent disk (`Job`, `Deployment`, `--full-anonymization`, `copy-pod.yaml`, and chamber verification) |
 | [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) | Field-by-field JSON Lines specification for `infra.json`, `workflows.json`, and `execution-time.json` |
 | [`AGENTS.md`](AGENTS.md) | Repository engineering rules and AI agent guidelines |
 | [`skills/`](skills/) | Agent workflows: [`chamber-evaluation`](skills/chamber-evaluation/SKILL.md), [`generate-testscenario`](skills/generate-testscenario/SKILL.md), and [`multikueue-chambers`](skills/multikueue-chambers/SKILL.md) |
@@ -164,7 +167,7 @@ See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefil
 | [`my-scrapes/README.md`](my-scrapes/README.md) | Local gitignored workspace for captured cluster traces |
 | [`experiments/20261203-sample-scrape-optimization/README.md`](experiments/20261203-sample-scrape-optimization/README.md) | Tracked end-to-end sample optimization experiment (`20` chambers, 3-tier reports, failed ablations & ready-to-apply YAML options) |
 | [`testscenarios/sample-scrape/README.md`](testscenarios/sample-scrape/README.md) | Synthetic 320-node (`20 × 16`) TPU v7x benchmark trace used by the sample experiment (`4,000` workloads, `6h`, `200%` load) |
-| [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) | 98-scenario deterministic single-cluster self-test suite (`st01`–`st98`) |
+| [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) | 101-scenario deterministic single-cluster self-test suite (`st01`–`st101`) |
 | [`testscenarios/self-test-multikueue/README.md`](testscenarios/self-test-multikueue/README.md) | 30-scenario deterministic MultiKueue self-test suite (`mk01`–`mk30`) |
 
 ---

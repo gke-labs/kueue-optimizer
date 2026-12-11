@@ -1,0 +1,6 @@
+cluster-scraper
+*_test.go
+*.md
+deploy/
+vendor/
+.git/

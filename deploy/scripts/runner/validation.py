@@ -293,7 +293,7 @@ def _prepare_node_manifest(node_obj: dict[str, Any], node_idx: int) -> dict[str,
     meta["name"] = name
 
     labels = dict(meta.get("labels") or {})
-    labels["type"] = "kwok"
+    labels.setdefault("type", "kwok")
     hostname_label = name if len(name) <= 63 else sanitize_k8s_name(name, max_len=63)
     labels.setdefault("kubernetes.io/hostname", hostname_label)
     labels.setdefault("kubernetes.io/os", "linux")
