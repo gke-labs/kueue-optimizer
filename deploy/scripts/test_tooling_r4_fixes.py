@@ -647,6 +647,248 @@ class ScenarioReadmeNamespaceScopeAndP2FixesTests(unittest.TestCase):
             self.assertIn("| **Execution Duration Quantiles** | n/a |", md_empty)
             self.assertNotIn("gang size min=0", md_empty)
 
+    def test_deployment_pure_state_transition_update_is_ignored(self) -> None:
+        t0 = "2026-08-01T00:00:00Z"
+        t_admit = "2026-08-01T00:05:00Z"  # t0 + 300s
+        dep_obj = {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "dep-st",
+                "namespace": "team-a",
+                "creationTimestamp": t0,
+                "labels": {"kueue.x-k8s.io/queue-name": "lq-main"},
+            },
+            "spec": {
+                "replicas": 2,
+                "selector": {"matchLabels": {"app": "dep-st"}},
+                "template": {
+                    "metadata": {"labels": {"app": "dep-st"}},
+                    "spec": {
+                        "containers": [
+                            {"name": "c", "resources": {"requests": {"cpu": "2", "memory": "4Gi"}}}
+                        ]
+                    },
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "dep-state-transition"
+            sc_dir.mkdir()
+            _write_jsonl(sc_dir / "infra.json", [{"timestamp": t0, "eventType": "New", "payload": _make_node("n-0")}])
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "workloadState": "NotAdmitted",
+                        "payload": {
+                            "objectKind": "Deployment",
+                            "name": "dep-st",
+                            "namespace": "team-a",
+                            "creationTime": t0,
+                            "localQueueName": "lq-main",
+                            "replicas": 2,
+                            "object": dep_obj,
+                        },
+                    },
+                    {
+                        "timestamp": t_admit,
+                        "eventType": "Update",
+                        "workloadState": "Admitted",
+                        "payload": {
+                            "objectKind": "Deployment",
+                            "name": "dep-st",
+                            "namespace": "team-a",
+                            "creationTime": t0,
+                            "localQueueName": "lq-main",
+                            "replicas": 2,
+                            "updateTypes": ["StateTransition"],
+                            "object": dep_obj,
+                        },
+                    },
+                ],
+            )
+            _write_jsonl(sc_dir / "execution-time.json", [])
+
+            a = analyze_scenario(sc_dir)
+            self.assertAlmostEqual(a.test_length_sec, 0.0)
+            self.assertEqual(a.deployment_update_events, [])
+
+    def test_unmanaged_and_pre_t0_deleted_deployment_updates_are_excluded(self) -> None:
+        t0 = "2026-08-01T00:00:00Z"
+        t_j2 = "2026-08-01T00:01:00Z"  # t0 + 60s
+        t_late_upd = "2026-08-01T01:00:00Z"  # t0 + 3600s
+        coredns_new = {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "coredns", "namespace": "kube-system", "creationTimestamp": t0},
+            "spec": {
+                "replicas": 2,
+                "selector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                "template": {
+                    "metadata": {"labels": {"k8s-app": "kube-dns"}},
+                    "spec": {
+                        "containers": [
+                            {"name": "coredns", "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}}}
+                        ]
+                    },
+                },
+            },
+        }
+        coredns_upd = {
+            **coredns_new,
+            "spec": {**coredns_new["spec"], "replicas": 4},
+        }
+        pre_dep_new = {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "pre-dep",
+                "namespace": "team-a",
+                "creationTimestamp": t0,
+                "labels": {"kueue.x-k8s.io/queue-name": "lq-main"},
+            },
+            "spec": {
+                "replicas": 1,
+                "selector": {"matchLabels": {"app": "pre-dep"}},
+                "template": {
+                    "metadata": {"labels": {"app": "pre-dep"}},
+                    "spec": {"containers": [{"name": "c", "resources": {"requests": {"cpu": "1"}}}]},
+                },
+            },
+        }
+        pre_dep_upd = {**pre_dep_new, "spec": {**pre_dep_new["spec"], "replicas": 2}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "unmanaged-dep-upd"
+            sc_dir.mkdir()
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [
+                    {"timestamp": t0, "eventType": "New", "payload": _make_node("n-0", cpu="4", memory="16Gi")},
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    # Pre-t0 Kueue Deployment deleted at t0: its ScaleUp must be excluded too.
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "workloadState": "Admitted",
+                        "payload": {
+                            "objectKind": "Deployment",
+                            "name": "pre-dep",
+                            "namespace": "team-a",
+                            "creationTime": t0,
+                            "localQueueName": "lq-main",
+                            "replicas": 1,
+                            "object": pre_dep_new,
+                        },
+                    },
+                    {
+                        "timestamp": t0,
+                        "eventType": "Update",
+                        "workloadState": "Admitted",
+                        "payload": {
+                            "objectKind": "Deployment",
+                            "name": "pre-dep",
+                            "namespace": "team-a",
+                            "creationTime": t0,
+                            "localQueueName": "lq-main",
+                            "replicas": 2,
+                            "updateTypes": ["ScaleUp"],
+                            "object": pre_dep_upd,
+                        },
+                    },
+                    {
+                        "timestamp": t0,
+                        "eventType": "Deleted",
+                        "payload": {"objectKind": "Deployment", "name": "pre-dep", "namespace": "team-a"},
+                    },
+                    # Unmanaged kube-system/coredns Deployment with ScaleUp at t0 + 3600s.
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "workloadState": "Admitted",
+                        "payload": {
+                            "objectKind": "Deployment",
+                            "name": "coredns",
+                            "namespace": "kube-system",
+                            "creationTime": t0,
+                            "replicas": 2,
+                            "object": coredns_new,
+                        },
+                    },
+                    # Two Kueue Jobs running 30s each across a 60s arrival window -> 100% CPU saturation.
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "workloadState": "NotAdmitted",
+                        "payload": {
+                            "objectKind": "Job",
+                            "name": "j-1",
+                            "namespace": "team-a",
+                            "creationTime": t0,
+                            "localQueueName": "lq-main",
+                            "object": _make_job(
+                                "j-1",
+                                "team-a",
+                                lq="lq-main",
+                                cpu="4",
+                                memory="8Gi",
+                                annotations={"kueue-optimizer.gke.io/pod-execution-time-seconds": "30"},
+                            ),
+                        },
+                    },
+                    {
+                        "timestamp": t_j2,
+                        "eventType": "New",
+                        "workloadState": "NotAdmitted",
+                        "payload": {
+                            "objectKind": "Job",
+                            "name": "j-2",
+                            "namespace": "team-a",
+                            "creationTime": t_j2,
+                            "localQueueName": "lq-main",
+                            "object": _make_job(
+                                "j-2",
+                                "team-a",
+                                lq="lq-main",
+                                cpu="4",
+                                memory="8Gi",
+                                annotations={"kueue-optimizer.gke.io/pod-execution-time-seconds": "30"},
+                            ),
+                        },
+                    },
+                    {
+                        "timestamp": t_late_upd,
+                        "eventType": "Update",
+                        "workloadState": "Admitted",
+                        "payload": {
+                            "objectKind": "Deployment",
+                            "name": "coredns",
+                            "namespace": "kube-system",
+                            "creationTime": t0,
+                            "replicas": 4,
+                            "updateTypes": ["ScaleUp"],
+                            "object": coredns_upd,
+                        },
+                    },
+                ],
+            )
+            _write_jsonl(sc_dir / "execution-time.json", [])
+
+            a = analyze_scenario(sc_dir)
+            self.assertAlmostEqual(a.test_length_sec, 60.0)
+            self.assertAlmostEqual(a.saturation_pct(a.unadmitted_wfs, "cpu") or 0.0, 100.0)
+            self.assertEqual(a.deployment_update_events, [])
+            md = generate_readme_for_scenario(sc_dir)
+            self.assertNotIn("Deployment Lifecycle Updates", md)
+            self.assertNotIn("Update` event(s)", md)
+
 
 class GeneratorAndCIRegressionTests(unittest.TestCase):
     """Tests for st97 verification script, st51-st60 v1beta2 TAS slices, double-build fix, and CI/Makefile guards."""

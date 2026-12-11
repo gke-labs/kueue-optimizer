@@ -13,7 +13,7 @@
 | **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 4 nodes (initial `google.com/tpu` utilization: **0.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **0** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **1** `WorkloadPriorityClass`(es) |
 | **Test Arrival Window ($T_{\text{test}}$)** | **26.0s** (`2026-06-01T00:00:00Z` $\rightarrow$ `2026-06-01T00:00:26Z`) |
-| **Unadmitted Workloads** | **3** `NotAdmitted` arrivals (12 total pods; gang size min=2, p50=2, p90=6, max=8) + **0** pre-admitted at $t_0$ + **2** `Deployment` `Update` event(s) (2 `ScaleDown`, 1 `StateTransition`) |
+| **Unadmitted Workloads** | **3** `NotAdmitted` arrivals (12 total pods; gang size min=2, p50=2, p90=6, max=8) + **0** pre-admitted at $t_0$ + **2** `Deployment` `Update` event(s) (2 `ScaleDown`) |
 | **Execution Duration Quantiles** | `min=8.0s`, `P50=8.0s`, `AVG=8.0s`, `P90=8.0s`, `P99=8.0s`, `max=8.0s` *(excludes 1 long-running `Deployment` workload(s))* |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **15.38%** · `cpu`: **3.85%** · `memory`: **3.85%** *(over $T_{\text{test}} = 26s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.02%** · `cpu`: **0.00%** · `memory`: **0.00%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
@@ -142,7 +142,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-06-01T00:00:26Z` (offset `+26.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **26.0s** |
 | **Unadmitted Workload Submission Count** | **3** workloads (plus **0** pre-admitted at $t_0$) |
-| **Deployment Lifecycle Updates** | **2** `Update` event(s) (2 `ScaleDown`, 1 `StateTransition`) |
+| **Deployment Lifecycle Updates** | **2** `Update` event(s) (2 `ScaleDown`) |
 | **Mean Arrival Rate ($\lambda$)** | **6.92 workloads/min** (**415.4 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=1.00s`, `AVG=1.00s`, `P90=1.80s`, `P99=1.98s`, `max=2.00s` |
 

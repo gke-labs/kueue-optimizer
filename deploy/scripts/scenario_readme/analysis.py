@@ -1234,7 +1234,9 @@ def _parse_workflows(
     known_parents = collect_known_parent_workflows(workflow_events)
     earliest_admit_by_ns = collect_not_admitted_workflow_admit_epochs(workflow_events, known_parents)
     state = _WorkflowParseState()
-    deployment_update_events: list[tuple[str, str, float | None, list[str], int | None, int | None]] = []
+    pending_deployment_updates: list[
+        tuple[ParsedWorkload | None, tuple[str, str, float | None, list[str], int | None, int | None]]
+    ] = []
     latest_deployment_replicas: dict[tuple[str, str, str], int] = {}
 
     for ev in workflow_events:
@@ -1278,7 +1280,11 @@ def _parse_workflows(
         if ev_type == "Update":
             if kind != "Deployment":
                 continue
-            upd_types = [str(u) for u in (pl.get("updateTypes") or []) if u]
+            upd_types = [
+                str(u)
+                for u in (pl.get("updateTypes") or [])
+                if u and str(u) != "StateTransition"
+            ]
             raw_new_rep = pl.get("replicas")
             if raw_new_rep is None:
                 raw_new_rep = (obj.get("spec") or {}).get("replicas")
@@ -1310,8 +1316,11 @@ def _parse_workflows(
                     )
                     active_dep.peak_replicas = max(cur_peak, new_rep)
             if upd_types or (new_rep is not None and new_rep != prev_rep):
-                deployment_update_events.append(
-                    (wf_ns, wf_name, _parse_epoch(ev.get("timestamp")), upd_types or ["Update"], prev_rep, new_rep)
+                pending_deployment_updates.append(
+                    (
+                        active_dep,
+                        (wf_ns, wf_name, _parse_epoch(ev.get("timestamp")), upd_types or ["Update"], prev_rep, new_rep),
+                    )
                 )
             continue
 
@@ -1426,6 +1435,12 @@ def _parse_workflows(
         namespaces_by_name=namespaces_by_name,
         kueue_configuration=kueue_configuration,
     )
+    surviving_wf_ids = {id(wf) for wf in admitted_at_start_wfs} | {id(wf) for wf in unadmitted_wfs}
+    deployment_update_events = [
+        upd_ev
+        for owner_wf, upd_ev in pending_deployment_updates
+        if owner_wf is not None and id(owner_wf) in surviving_wf_ids
+    ]
     return (
         priority_value_by_name,
         admitted_at_start_wfs,
