@@ -4211,6 +4211,720 @@ class MultiKueueRunnerUnitTests(_ScrubbedEnvTestCase):
         self.assertEqual(sess2.deferred_offline_deletes["worker-01"], [])
         self.assertLess(time.monotonic() - t_start, 2.0)
 
+    def test_r4_outage_offline_before_snapshot_rollback_cached_snapshot_and_async_pending_down(self) -> None:
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utr4out", base_port=16650)
+        mgr_c = ChamberManager(chamber_namespace="utr4out-mgr", apiserver_port=16650)
+        w1_c = ChamberManager(chamber_namespace="utr4out-worker-01", apiserver_port=16651)
+        w2_c = ChamberManager(chamber_namespace="utr4out-worker-02", apiserver_port=16652)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+
+        # 1. Offline is set BEFORE capture_cluster_saturation_snapshot, and cached_snapshots is reverted on scale failure.
+        offline: set[str] = set()
+        outage_epochs: dict[str, float] = {}
+        intervals: dict[str, list[tuple[float, float | None]]] = {}
+        cached: dict[str, dict[str, Any] | None] = {}
+        offline_during_snap: list[bool] = []
+
+        def _snap_check(**_kw: Any) -> dict[str, Any]:
+            offline_during_snap.append("worker-01" in offline)
+            return {"nodes": [], "workloads": [], "pods": []}
+
+        with (
+            mock.patch.object(w1_c, "capture_cluster_saturation_snapshot", side_effect=_snap_check),
+            mock.patch.object(w1_c, "host_kubectl", side_effect=RuntimeError("scale failed")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "scale failed"):
+                _simulate_worker_cluster_outage(
+                    fed,
+                    "worker-01",
+                    down=True,
+                    wall_elapsed=1.0,
+                    cached_snapshots=cached,
+                    offline_workers=offline,
+                    worker_outage_epochs=outage_epochs,
+                    worker_outage_intervals=intervals,
+                )
+
+        self.assertEqual(offline_during_snap, [True])
+        self.assertNotIn("worker-01", offline)
+        self.assertNotIn("worker-01", outage_epochs)
+        self.assertNotIn("worker-01", intervals)
+        self.assertNotIn("worker-01", cached)
+
+        # Also restores an earlier snapshot rather than leaving the aborted outage's snapshot behind.
+        prior_snap = {"capturedAtEpoch": 10.0, "nodes": []}
+        cached_prev: dict[str, dict[str, Any] | None] = {"worker-01": prior_snap}
+        with (
+            mock.patch.object(w1_c, "capture_cluster_saturation_snapshot", return_value={"nodes": [{"id": "new"}]}),
+            mock.patch.object(w1_c, "host_kubectl", side_effect=RuntimeError("scale failed 2")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "scale failed 2"):
+                _simulate_worker_cluster_outage(
+                    fed,
+                    "worker-01",
+                    down=True,
+                    wall_elapsed=2.0,
+                    cached_snapshots=cached_prev,
+                    offline_workers=offline,
+                    worker_outage_epochs=outage_epochs,
+                    worker_outage_intervals=intervals,
+                )
+        self.assertIs(cached_prev["worker-01"], prior_snap)
+
+        # 2. _launch_worker_outage_async(down=True) marks worker offline synchronously on main thread.
+        gate = threading.Event()
+        session = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=5.0,
+            status_interval_sec=30.0,
+            wait_for_completion=False,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=set(),
+        )
+        self.addCleanup(session.close)
+
+        def _blocked_outage(*_a: Any, **_kw: Any) -> None:
+            gate.wait(timeout=5.0)
+
+        with mock.patch.object(multikueue_replay, "_simulate_worker_cluster_outage", side_effect=_blocked_outage):
+            session._launch_worker_outage_async("worker-01", down=True, wall_elapsed=1.0)
+            self.assertIn("worker-01", session._offline_snapshot())
+            gate.set()
+            for t in list(session._outage_threads):
+                t.join(timeout=5.0)
+
+    def test_r4_close_apiserver_pf_closes_main_thread_sockets_and_exit_join_deadline(self) -> None:
+        cm = ChamberManager(chamber_namespace="utr4pf-w1", apiserver_port=16655)
+        self.addCleanup(cm.close)
+        fake_conn = mock.MagicMock()
+        lock, conns = cm._get_https_conns_state()
+        with lock:
+            conns.add(fake_conn)
+        cm._tls_local.conn = fake_conn
+
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout = mock.MagicMock()
+        fake_proc.stderr = mock.MagicMock()
+        cm._apiserver_pf_proc = fake_proc
+
+        # Call _close_apiserver_pf from a background outage thread (different from main thread!).
+        err: list[BaseException] = []
+
+        def _bg() -> None:
+            try:
+                multikueue_replay._close_apiserver_pf(cm)
+            except BaseException as exc:
+                err.append(exc)
+
+        t = threading.Thread(target=_bg)
+        t.start()
+        t.join(timeout=5.0)
+        self.assertEqual(err, [])
+        fake_conn.close.assert_called_once()
+        self.assertIsNone(getattr(cm._tls_local, "conn", None))
+        fake_proc.stdout.close.assert_called_once()
+        fake_proc.stderr.close.assert_called_once()
+        self.assertIsNone(cm._apiserver_pf_proc)
+        self.assertGreaterEqual(multikueue_replay._OUTAGE_EXIT_JOIN_TIMEOUT_SEC, 185.0)
+
+    def test_r4_setup_and_activate_federation_releases_held_pods_on_partial_failure(self) -> None:
+        from runner import multikueue_bootstrap as mkb
+
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utr4hold", base_port=16660)
+
+        def _fake_mgr(ns: str) -> ChamberManager:
+            m = ChamberManager(chamber_namespace=ns, apiserver_port=16660)
+            self.addCleanup(m.close)
+            m.apply_manifests_parallel = mock.MagicMock()  # type: ignore[method-assign]
+            m.wait_for_pods_running = mock.MagicMock()  # type: ignore[method-assign]
+            return m
+
+        mgr_c = _fake_mgr("utr4hold-mgr")
+        w1_c = _fake_mgr("utr4hold-worker-01")
+        w2_c = _fake_mgr("utr4hold-worker-02")
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+
+        # Case A: worker-01 registers held finite pod, worker-02 fails -> restore_pod_complete_stages gets worker-01's pod.
+        seen_restored: list[dict[str, list[tuple[str, str]]]] = []
+
+        def _partial_local(_w_mgr: Any, wb: Any, *, now_dt: Any = None, on_held_pods: Any = None):  # noqa: ARG001
+            if wb.cluster_name == "worker-01":
+                if on_held_pods is not None:
+                    on_held_pods([("team", "finite-pod-w1")])
+                return [("team", "wl-w1")], [("team", "finite-pod-w1")]
+            raise RuntimeError("worker-02 boom")
+
+        def _rec_restore(_fed: Any, st: FederationT0State) -> None:
+            seen_restored.append({k: list(v) for k, v in st.held_pods_by_worker.items()})
+
+        with (
+            mock.patch.object(mkb, "_init_chamber"),
+            mock.patch.object(mkb, "_bootstrap_worker_local_initial_state", side_effect=_partial_local),
+            mock.patch.object(mkb, "restore_pod_complete_stages", side_effect=_rec_restore),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "worker-02 boom"):
+                setup_and_activate_federation(fed, mk_b)
+        self.assertEqual(len(seen_restored), 1)
+        self.assertEqual(seen_restored[0].get("worker-01"), [("team", "finite-pod-w1")])
+
+        # Case B: Paired Step 2 registers worker held pods, Step 3 (_admit_mgr_t0_links) fails -> still released!
+        seen_restored.clear()
+
+        def _step2_then_step3_fail(
+            _fed: Any, _mkb: Any, *, ref_epoch: Any = None, timeout_sec: float = 60.0, on_worker_held_pods: Any = None  # noqa: ARG001
+        ):
+            if on_worker_held_pods is not None:
+                on_worker_held_pods("worker-01", [("team", "paired-pod-0")])
+            raise RuntimeError("step 3 admit boom")
+
+        with (
+            mock.patch.object(mkb, "_init_chamber"),
+            mock.patch.object(mkb, "_bootstrap_worker_local_initial_state", return_value=([], [])),
+            mock.patch.object(mkb, "_bootstrap_multikueue_initial_workloads", side_effect=_step2_then_step3_fail),
+            mock.patch.object(mkb, "restore_pod_complete_stages", side_effect=_rec_restore),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "step 3 admit boom"):
+                setup_and_activate_federation(fed, mk_b)
+        self.assertEqual(len(seen_restored), 1)
+        self.assertEqual(seen_restored[0].get("worker-01"), [("team", "paired-pod-0")])
+
+        # Case C: _apply_held_t0_pods invokes on_held_pods BEFORE wait_for_pods_running raises.
+        recorded_c: list[tuple[str, str]] = []
+        w1_c.wait_for_pods_running = mock.MagicMock(side_effect=RuntimeError("pods wait timeout"))  # type: ignore[method-assign]
+        finite_pod = InitialPodSpec(
+            name="p-fin-0",
+            namespace="team",
+            placement="n0",
+            resource_request={"cpu": "1"},
+            remaining_duration_sec=10.0,
+            is_infinite=False,
+            manifest={"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p-fin-0", "namespace": "team"}},
+        )
+        with self.assertRaisesRegex(RuntimeError, "pods wait timeout"):
+            mkb._apply_held_t0_pods(w1_c, [finite_pod], on_held_pods=recorded_c.extend)
+        self.assertEqual(recorded_c, [("team", "p-fin-0")])
+
+        # Case D: _bootstrap_worker_t0_links best-effort lists T0_COMPLETION_HOLD_ANNOTATION pods when
+        # _wait_for_worker_adoption raises after partial pod creation.
+        recorded_d: list[tuple[str, str]] = []
+        w1_c.apply_pre_admitted_workloads_parallel = mock.MagicMock()  # type: ignore[method-assign]
+        w1_c.list_items = mock.MagicMock(  # type: ignore[method-assign]
+            return_value=[
+                {
+                    "metadata": {
+                        "name": "held-partial-0",
+                        "namespace": "team",
+                        "annotations": {mkb.T0_COMPLETION_HOLD_ANNOTATION: "true"},
+                    }
+                },
+                {
+                    "metadata": {
+                        "name": "unheld-other-0",
+                        "namespace": "team",
+                        "annotations": {},
+                    }
+                },
+            ]
+        )
+        link_item = mkb._T0Link(
+            link=mock.MagicMock(
+                source_iwl=mock.MagicMock(
+                    pods=[],
+                    scraped_pod_set_assignments=[],
+                    local_queue_name="lq",
+                    cluster_queue_name="cq",
+                    priority_class_name="",
+                    priority=None,
+                    is_tas=False,
+                    remaining_duration_sec=10.0,
+                    original_age_sec=5.0,
+                ),
+                manager_iwl=mock.MagicMock(namespace="team", local_queue_name="lq"),
+            ),
+            kind="Job",
+            name="job-partial",
+            mgr_parent={"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "job-partial", "namespace": "team"}},
+            age_offset_sec=5.0,
+            mgr_workload={"metadata": {"name": "job-job-partial-abc", "namespace": "team"}, "spec": {"podSets": []}},
+            worker_parent_name="job-partial",
+        )
+        with (
+            mock.patch.object(mkb, "_resolve_worker_cq", return_value=("cq", {})),
+            mock.patch.object(mkb, "_build_pod_set_assignments", return_value=([], {})),
+            mock.patch.object(mkb, "_build_worker_t0_parent", return_value={"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "job-partial", "namespace": "team"}}),
+            mock.patch.object(mkb, "_wait_for_worker_adoption", side_effect=RuntimeError("adoption timeout")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "adoption timeout"):
+                mkb._bootstrap_worker_t0_links(
+                    w1_c,
+                    mk_b.workers["worker-01"],
+                    [link_item],
+                    ref_epoch=1000.0,
+                    timeout_sec=1.0,
+                    on_held_pods=recorded_d.extend,
+                )
+        self.assertEqual(recorded_d, [("team", "held-partial-0")])
+
+    def test_r4_mgmt_local_t0_no_ghost_and_admit_mgr_resolves_lq_to_cq(self) -> None:
+        from runner import multikueue_bootstrap as mkb
+
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utr4ml", base_port=16670)
+        local_iwl = InitialWorkloadPodGroup(
+            workload_name="t0pg-local-job",
+            namespace="team",
+            local_queue_name="local-lq",
+            cluster_queue_name="local-cq",
+            owner_kind="Job",
+            owner_name="local-job",
+            priority_class_name="",
+            priority=None,
+            is_tas=False,
+            pods=[],
+            workload_manifest={},
+            workload_status={},
+        )
+        mk_b.management.nodes = []
+        mk_b.management.initial_workloads = [local_iwl]
+        mgmt_local_out: list[InitialWorkloadPodGroup] = []
+        links, _ = _match_initial_links(
+            mk_b.management,
+            {w: mk_b.workers[w].bundle for w in mk_b.worker_order},
+            mk_b.worker_order,
+            default_origin="multikueue",
+            mgmt_local_out=mgmt_local_out,
+        )
+        self.assertEqual(links, [])
+        self.assertEqual([w.workload_name for w in mgmt_local_out], ["t0pg-local-job"])
+        mk_b.management_local_initial_workloads = mgmt_local_out
+
+        mgr_c = ChamberManager(chamber_namespace="utr4ml-mgr", apiserver_port=16670)
+        w1_c = ChamberManager(chamber_namespace="utr4ml-worker-01", apiserver_port=16671)
+        w2_c = ChamberManager(chamber_namespace="utr4ml-worker-02", apiserver_port=16672)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+        sess = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=5.0,
+            status_interval_sec=30.0,
+            wait_for_completion=False,
+            finite_initial_workload_keys={},
+            cached_snapshots={},
+            offline_workers=set(),
+        )
+        self.addCleanup(sess.close)
+        # Dropped management-local t0 workload on 0-node manager must NOT linger in active_initial_wls.
+        self.assertEqual(sess.active_initial_wls[MANAGEMENT_CLUSTER_KEY], [])
+
+        # _admit_mgr_t0_links resolves catalog.lq_to_cq on multi-CQ managers when m_iwl.cluster_queue_name == "".
+        mk_b.management.prereq_and_queue_docs = [
+            {
+                "apiVersion": "kueue.x-k8s.io/v1beta2",
+                "kind": "ResourceFlavor",
+                "metadata": {"name": "rf-a"},
+            },
+            {
+                "apiVersion": "kueue.x-k8s.io/v1beta2",
+                "kind": "ClusterQueue",
+                "metadata": {"name": "cq-a"},
+                "spec": {
+                    "admissionChecks": ["ac-a"],
+                    "resourceGroups": [{"coveredResources": ["cpu"], "flavors": [{"name": "rf-a", "resources": [{"name": "cpu", "nominalQuota": "8"}]}]}],
+                },
+            },
+            {
+                "apiVersion": "kueue.x-k8s.io/v1beta2",
+                "kind": "ClusterQueue",
+                "metadata": {"name": "cq-b"},
+                "spec": {
+                    "admissionCheckStrategy": {"admissionChecks": [{"name": "ac-b"}]},
+                    "resourceGroups": [{"coveredResources": ["cpu"], "flavors": [{"name": "rf-a", "resources": [{"name": "cpu", "nominalQuota": "8"}]}]}],
+                },
+            },
+            {
+                "apiVersion": "kueue.x-k8s.io/v1beta2",
+                "kind": "LocalQueue",
+                "metadata": {"name": "lq-b", "namespace": "team"},
+                "spec": {"clusterQueue": "cq-b"},
+            },
+        ]
+        m_iwl_no_cq = InitialWorkloadPodGroup(
+            workload_name="t0pg-job-b",
+            namespace="team",
+            local_queue_name="lq-b",
+            cluster_queue_name="",
+            owner_kind="Job",
+            owner_name="job-b",
+            priority_class_name="",
+            priority=None,
+            is_tas=False,
+            pods=[],
+            workload_manifest={},
+            workload_status={},
+        )
+        t0_item = _T0Link(
+            link=InitialMultiKueueWorkloadLink(manager_iwl=m_iwl_no_cq, worker_cluster_name="worker-01"),
+            kind="Job",
+            name="job-b",
+            mgr_parent={"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "job-b", "namespace": "team"}},
+            age_offset_sec=0.0,
+            mgr_workload={
+                "metadata": {"name": "job-job-b-12345", "namespace": "team"},
+                "spec": {"queueName": "lq-b", "podSets": [{"name": "main", "count": 1, "template": {"spec": {"containers": [{"name": "c", "resources": {"requests": {"cpu": "1"}}}]}}}]},
+            },
+        )
+        applied_statuses: list[dict[str, Any]] = []
+        mgr_c.ssa_apply_workload_status = mock.MagicMock(  # type: ignore[method-assign]
+            side_effect=lambda **_kw: applied_statuses.append(_kw["status_body"])
+        )
+        with mock.patch.object(mkb, "checked_api_request", return_value=(200, b"{}")):
+            mkb._admit_mgr_t0_links(mgr_c, mk_b, [t0_item], ref_epoch=1000.0)
+        admitted_status = next(s for s in applied_statuses if "admission" in s)
+        self.assertEqual(admitted_status["admission"]["clusterQueue"], "cq-b")
+        self.assertEqual([c["name"] for c in admitted_status["admissionChecks"]], ["ac-b"])
+
+    def test_r4_multichunk_t0_delete_cancels_all_chunks_and_p2_replay_fixes(self) -> None:
+        root = self._mk_dir()
+        mk_b = load_multikueue_scenario_bundle(root, namespace_prefix="utr4p2", base_port=16680)
+
+        def _pod_spec(name: str) -> InitialPodSpec:
+            return InitialPodSpec(
+                name=name,
+                namespace="team",
+                placement="n0",
+                resource_request={"cpu": "1"},
+                remaining_duration_sec=10.0,
+                is_infinite=False,
+                manifest={"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "team"}},
+            )
+
+        c0 = InitialWorkloadPodGroup(
+            workload_name="t0pg-big-c0",
+            namespace="team",
+            local_queue_name="lq",
+            cluster_queue_name="cq",
+            owner_kind="JobSet",
+            owner_name="big-js",
+            priority_class_name="",
+            priority=None,
+            is_tas=False,
+            pods=[_pod_spec("big-p0")],
+            workload_manifest={},
+            workload_status={},
+            scraped_workload_name="jobset-big-js-abc",
+            chunk_index=0,
+            chunk_count=2,
+        )
+        c1 = InitialWorkloadPodGroup(
+            workload_name="t0pg-big-c1",
+            namespace="team",
+            local_queue_name="lq",
+            cluster_queue_name="cq",
+            owner_kind="JobSet",
+            owner_name="big-js",
+            priority_class_name="",
+            priority=None,
+            is_tas=False,
+            pods=[_pod_spec("big-p1")],
+            workload_manifest={},
+            workload_status={},
+            scraped_workload_name="jobset-big-js-abc",
+            chunk_index=1,
+            chunk_count=2,
+        )
+        mk_b.workers["worker-01"].bundle.initial_workloads = [c0, c1]
+        mgr_c = ChamberManager(chamber_namespace="utr4p2-mgr", apiserver_port=16680)
+        w1_c = ChamberManager(chamber_namespace="utr4p2-worker-01", apiserver_port=16681)
+        w2_c = ChamberManager(chamber_namespace="utr4p2-worker-02", apiserver_port=16682)
+        for c in (mgr_c, w1_c, w2_c):
+            self.addCleanup(c.close)
+        fed = MultiKueueFederation(topology=mk_b.topology, manager=mgr_c, workers={"worker-01": w1_c, "worker-02": w2_c})
+        sess = _MultiKueueReplaySession(
+            fed,
+            mk_b,
+            max_run_seconds=10.0,
+            status_interval_sec=30.0,
+            wait_for_completion=True,
+            finite_initial_workload_keys={"worker-01": {("team", "t0pg-big-c0"), ("team", "t0pg-big-c1")}},
+            cached_snapshots={},
+            offline_workers=set(),
+        )
+        self.addCleanup(sess.close)
+
+        # 1. Deleting chunk 0 deletes BOTH chunks' pods & workloads, clears active_initial_wls, and marks all_done().
+        del_chunk = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=1.0,
+            seq=1,
+            raw_offset_sec=1.0,
+            raw_offset_from_t0_sec=1.0,
+            event_timestamp="2026-01-01T00:00:01Z",
+            object_kind="JobSet",
+            manifest_kind="JobSet",
+            manifest_api_version="jobset.x-k8s.io/v1alpha2",
+            namespace="team",
+            name="big-js",
+            applied_name="big-js",
+            incarnation_index=0,
+            delete_reason="cancelled",
+            initial_workload_name="t0pg-big-c0",
+        )
+        deleted_pods: list[str] = []
+        deleted_wls: list[str] = []
+        with (
+            mock.patch.object(
+                multikueue_replay,
+                "checked_api_request",
+                side_effect=lambda _m, _meth, path, **_kw: deleted_pods.append(path) or (200, b"{}"),
+            ),
+            mock.patch.object(w1_c, "api_delete", side_effect=lambda path, **_kw: deleted_wls.append(path)),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            sess._execute_delete("worker-01", del_chunk, 1.0)
+        self.assertEqual(len(deleted_pods), 2)
+        self.assertTrue(any("big-p0" in p for p in deleted_pods))
+        self.assertTrue(any("big-p1" in p for p in deleted_pods))
+        self.assertEqual(len(deleted_wls), 2)
+        self.assertTrue(sess.progress["worker-01"].all_done())
+        self.assertEqual(sess.active_initial_wls["worker-01"], [])
+
+        # 2. _has_online_deferred_deletes & _drain_deferred_offline_deletes honor unreachable_workers.
+        d_unreach = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=2.0,
+            seq=2,
+            raw_offset_sec=2.0,
+            raw_offset_from_t0_sec=2.0,
+            event_timestamp="2026-01-01T00:00:02Z",
+            object_kind="Job",
+            manifest_kind="Job",
+            manifest_api_version="batch/v1",
+            namespace="team",
+            name="job-u",
+            applied_name="job-u",
+            delete_reason="cancelled",
+        )
+        sess.deferred_offline_deletes["worker-01"] = [d_unreach]
+        with sess._state_lock:
+            sess.unreachable_workers.add("worker-01")
+        self.assertFalse(sess._has_online_deferred_deletes())
+        with mock.patch.object(multikueue_replay, "delete_workflow_and_children") as m_del_u:
+            self.assertFalse(sess._drain_deferred_offline_deletes(2.0))
+            m_del_u.assert_not_called()
+        with sess._state_lock:
+            sess.unreachable_workers.discard("worker-01")
+        self.assertTrue(sess._has_online_deferred_deletes())
+        with (
+            mock.patch.object(multikueue_replay, "delete_workflow_and_children") as m_del_u_ok,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(sess._drain_deferred_offline_deletes(2.5))
+            m_del_u_ok.assert_called_once()
+        self.assertEqual(sess.deferred_offline_deletes["worker-01"], [])
+
+        # 3. _ClusterProgress.observe binds recreated workload matching cancelled_init,
+        # clearing stale finished/vanished_assumed_finished entries so all_done() stays False until it finishes.
+        prog = _ClusterProgress(namespaces=["team"], finite_init={("team", "pod-shared-group")})
+        prog.observe(
+            finished_now={("team", "pod-shared-group")},
+            workload_by_owner={},
+            present={("team", "pod-shared-group")},
+            now=5.0,
+        )
+        prog.cancelled_init.add(("team", "pod-shared-group"))
+        recreated_owner = ("team", "PodGroup", "shared-group", 0)
+        prog.submitted.append(recreated_owner)
+        prog.observe(
+            finished_now=set(),
+            workload_by_owner={("team", "PodGroup", "shared-group"): "pod-shared-group"},
+            present={("team", "pod-shared-group")},
+            now=10.0,
+        )
+        self.assertEqual(prog.workload_of.get(recreated_owner), "pod-shared-group")
+        self.assertFalse(prog.all_done())
+        prog.observe(
+            finished_now={("team", "pod-shared-group")},
+            workload_by_owner={("team", "PodGroup", "shared-group"): "pod-shared-group"},
+            present={("team", "pod-shared-group")},
+            now=11.0,
+        )
+        self.assertTrue(prog.all_done())
+
+        # 3b. _execute_delete for initial_workload_name clears finished/vanished_assumed_finished/seen/absent_since
+        # when a finite t0 workload finished before its before_recreate deletion, so the recreated incarnation
+        # keeps all_done() == False until it finishes.
+        recreate_key = ("team", "t0pg-recreate")
+        recreate_iwl = InitialWorkloadPodGroup(
+            workload_name="t0pg-recreate",
+            namespace="team",
+            local_queue_name="lq",
+            cluster_queue_name="cq",
+            owner_kind="Job",
+            owner_name="recreate-job",
+            priority_class_name="",
+            priority=None,
+            is_tas=False,
+            pods=[_pod_spec("rec-p0")],
+            workload_manifest={},
+            workload_status={},
+        )
+        sess.initial_wl_by_key["worker-01"][recreate_key] = recreate_iwl
+        sess.initial_wl_siblings_by_key["worker-01"][recreate_key] = [recreate_key]
+        sess.active_initial_wls["worker-01"].append(recreate_iwl)
+        w1_prog = sess.progress["worker-01"]
+        w1_prog.finite_init.add(recreate_key)
+        w1_prog.seen.add(recreate_key)
+        w1_prog.finished.add(recreate_key)
+        w1_prog.vanished_assumed_finished.add(recreate_key)
+        w1_prog.absent_since[recreate_key] = 1.0
+        del_recreate = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=2.0,
+            seq=9,
+            raw_offset_sec=2.0,
+            raw_offset_from_t0_sec=2.0,
+            event_timestamp="2026-01-01T00:00:02Z",
+            object_kind="Job",
+            manifest_kind="Job",
+            manifest_api_version="batch/v1",
+            namespace="team",
+            name="recreate-job",
+            applied_name="recreate-job",
+            incarnation_index=0,
+            delete_reason="before_recreate",
+            initial_workload_name="t0pg-recreate",
+        )
+        with (
+            mock.patch.object(multikueue_replay, "checked_api_request", return_value=(200, b"{}")),
+            mock.patch.object(w1_c, "api_delete"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            sess._execute_delete("worker-01", del_recreate, 2.0)
+        self.assertNotIn(recreate_key, w1_prog.finished)
+        self.assertNotIn(recreate_key, w1_prog.vanished_assumed_finished)
+        self.assertNotIn(recreate_key, w1_prog.seen)
+        self.assertNotIn(recreate_key, w1_prog.absent_since)
+        rec_owner = ("team", "Job", "recreate-job", 1)
+        w1_prog.submitted.append(rec_owner)
+        w1_prog.observe(
+            finished_now=set(),
+            workload_by_owner={("team", "Job", "recreate-job"): "t0pg-recreate"},
+            present={recreate_key},
+            now=3.0,
+        )
+        self.assertEqual(w1_prog.workload_of.get(rec_owner), "t0pg-recreate")
+        self.assertFalse(w1_prog.all_done())
+        w1_prog.observe(
+            finished_now={recreate_key},
+            workload_by_owner={("team", "Job", "recreate-job"): "t0pg-recreate"},
+            present={recreate_key},
+            now=4.0,
+        )
+        self.assertTrue(w1_prog.all_done())
+
+        # 4. Duplicate unsubmitted delete decrements total_planned only once.
+        unsub_item = ScheduledWorkflowItem(
+            target_wall_offset_sec=5.0,
+            seq=10,
+            raw_offset_sec=5.0,
+            raw_offset_from_t0_sec=5.0,
+            event_timestamp="2026-01-01T00:00:05Z",
+            object_kind="Job",
+            name="dup-unsub",
+            namespace="team",
+            local_queue_name="lq",
+            workload_state="NotAdmitted",
+            trigger_reason="initial_not_admitted",
+            execution_duration_sec=1.0,
+            compressed_duration_sec=1.0,
+            indexed_from_execution_time=False,
+            pod_count=1,
+            manifest={"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "dup-unsub", "namespace": "team"}},
+            creation_epoch=5.0,
+            incarnation_index=0,
+        )
+        sess.create_heaps["worker-02"] = [(5.0, 10, unsub_item)]
+        sess.total_planned = 5
+        d_dup = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=2.0,
+            seq=11,
+            raw_offset_sec=2.0,
+            raw_offset_from_t0_sec=2.0,
+            event_timestamp="2026-01-01T00:00:02Z",
+            object_kind="Job",
+            manifest_kind="Job",
+            manifest_api_version="batch/v1",
+            namespace="team",
+            name="dup-unsub",
+            applied_name="dup-unsub",
+            incarnation_index=0,
+            delete_reason="cancelled",
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            sess._execute_delete("worker-02", d_dup, 2.0)
+            sess._execute_delete("worker-02", d_dup, 2.1)
+        self.assertEqual(sess.total_planned, 4)
+
+        # 5. _observe_progress caches raw workloads and _print_status uses lightweight query + shared executor.
+        raw_mgr_wl = [{"metadata": {"name": "wl-m", "namespace": "team"}, "status": {"conditions": []}}]
+        sess.t0_mono = 0.0
+        with (
+            mock.patch.object(mgr_c, "list_items", return_value=raw_mgr_wl),
+            mock.patch.object(w1_c, "list_items", return_value=[]),
+            mock.patch.object(w2_c, "list_items", return_value=[]),
+            mock.patch.object(multikueue_replay, "query_multikueue_status") as m_qms,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            m_qms.return_value = SimpleNamespace(
+                manager_status=SimpleNamespace(workloads_admitted=0, workloads_pending=1, workloads_finished=0),
+                worker_statuses={},
+                dispatched_by_worker={},
+            )
+            sess._observe_progress()
+            sess._print_status()
+        m_qms.assert_called_once()
+        kw = m_qms.call_args.kwargs
+        self.assertFalse(kw["include_clusterqueues"])
+        self.assertFalse(kw["include_jobsets"])
+        self.assertEqual(kw["preloaded_manager_workloads"], raw_mgr_wl)
+        self.assertIs(kw["executor"], sess._get_poll_pool())
+
+        # 6. _execute_run uses termination_signal_handlers (SIGTERM -> SystemExit(143), SIGHUP -> SystemExit(129)).
+        parser = testrunner.build_arg_parser()
+        argv_s = ["--no-metrics-report", str(root)]
+        args_s = parser.parse_args(argv_s)
+        args_s.scenario_dir = Path(args_s.scenario_pos)
+        plan_s = multikueue_replay._plan_run(args_s, parser, raw_argv=argv_s)
+        for sig_num in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if sig_num is None:
+                continue
+            orig_h = signal.getsignal(sig_num)
+            signal.signal(sig_num, signal.SIG_DFL)
+            try:
+                with (
+                    mock.patch.object(multikueue_replay, "create_multikueue_federation", return_value=fed),
+                    mock.patch.object(
+                        multikueue_replay,
+                        "managed_multikueue_chambers",
+                        side_effect=lambda *_a, _s=sig_num, **_kw: os.kill(os.getpid(), _s),
+                    ),
+                ):
+                    with self.assertRaises(SystemExit) as cm_exit:
+                        multikueue_replay._execute_run(args_s, plan_s, raw_argv=argv_s)
+                self.assertEqual(cm_exit.exception.code, 128 + int(sig_num))
+            finally:
+                signal.signal(sig_num, orig_h)
+
 
 if __name__ == "__main__":
     unittest.main()

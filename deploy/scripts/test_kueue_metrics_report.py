@@ -3725,6 +3725,67 @@ class TestReview2AndC31AggregationsAndCli(unittest.TestCase):
                 )
                 fake_client.close.assert_called_once()
 
+    def test_r4_query_end_epoch_padding_and_catalog_promql_selectors(self) -> None:
+        # 1. Integer-truncated scrape timestamps are padded by +1.0s so fractional scrapes are never dropped.
+        self.assertEqual(kmr._resolve_query_end_epoch(1700000010.200, 1700000010.0), 1700000011.0)
+        self.assertEqual(kmr._resolve_query_end_epoch(1700000010.200, 1700000011.0), 1700000012.0)
+        self.assertAlmostEqual(kmr._resolve_query_end_epoch(1700000010.200, 1700000011.850), 1700000011.855, places=6)
+        self.assertAlmostEqual(kmr._resolve_query_end_epoch(1700000010.200, 0.0), 1700000011.200, places=6)
+        for bad in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                kmr._resolve_query_end_epoch(1700000010.0, bad)
+
+        # 2. PromQL selectors are derived from KUEUE_METRICS_CATALOG prefixes (covering both kueue_ and multikueue_ histograms).
+        range_expr, end_instant_expr, start_hist_expr = kmr._build_catalog_promql_selectors()
+        self.assertIn("kueue|multikueue", range_expr)
+        self.assertIn("kueue|multikueue", end_instant_expr)
+        self.assertIn("kueue|multikueue", start_hist_expr)
+        self.assertIn("_(bucket|sum|count)", start_hist_expr)
+        self.assertIn("_total", end_instant_expr)
+
+        custom_catalog = (
+            *kmr.KUEUE_METRICS_CATALOG,
+            kmr.MetricSpec(
+                section="Custom",
+                name="custom_scheduler_latency_seconds",
+                metric_type=kmr.MetricType.HISTOGRAM,
+                labels=(),
+                description="test",
+            ),
+        )
+        c_range, c_end, c_start = kmr._build_catalog_promql_selectors(custom_catalog)
+        for expr in (c_range, c_end, c_start):
+            self.assertIn("custom", expr)
+
+    def test_r4_report_counter_trailing_instant_sample_and_prerun_zero_suppression(self) -> None:
+        # 1. When (end - start) % step < 0.5 * step (start=1000, end=1014, step=10), eval_times includes 1014.0
+        # so P50/P90/P99/AVG observe the trailing merged instant sample (7.00 instead of stalling at 4.00).
+        series = [
+            {
+                "metric": {"__name__": "kueue_admitted_workloads_total", "cluster_queue": "cq-a"},
+                "values": [[999.0, "0"], [1000.0, "0"], [1010.0, "4"], [1014.0, "7"]],
+            }
+        ]
+        rows = kmr.report_counter(series, start=1000.0, end=1014.0, step=10.0, window_sec=30.0)
+        self.assertEqual(len(rows), 1)
+        _lbl, p50, p90, p99, _avg, total_inc = rows[0]
+        self.assertEqual(total_inc, "7.00")
+        self.assertEqual(p50, "4.00")
+        self.assertGreater(float(p90), 4.0)
+        self.assertGreater(float(p99), 6.0)
+
+        # 2. Pre-run-only counter series (all samples < start) produce no spurious all-zero row.
+        stale_series = [
+            {
+                "metric": {"__name__": "kueue_admitted_workloads_total", "cluster_queue": "cq-old"},
+                "values": [[970.0, "5"], [990.0, "10"]],
+            }
+        ]
+        self.assertEqual(
+            kmr.report_counter(stale_series, start=1000.0, end=1030.0, step=10.0, window_sec=30.0),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
