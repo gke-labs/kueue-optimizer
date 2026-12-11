@@ -2254,6 +2254,51 @@ class ApiserverPortForwardHardeningTests(unittest.TestCase):
             finally:
                 mgr.close()
 
+    def test_wait_for_prometheus_scrape_takes_max_across_overlapping_series(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-r4-prom-max-") as tmp_str:
+            mgr = ChamberManager(
+                chamber_namespace="kueue-optimizer-r4-prom-max",
+                scrape_interval="2s",
+                kubeconfig_out=Path(tmp_str) / "kc",
+            )
+            clock = FakeClock(start=1.0)
+            seen_urls: list[str] = []
+
+            class _FakeResp:
+                def __init__(self, payload: bytes) -> None:
+                    self._payload = payload
+
+                def read(self) -> bytes:
+                    return self._payload
+
+                def __enter__(self) -> _FakeResp:
+                    return self
+
+                def __exit__(self, *_a: object) -> bool:
+                    return False
+
+            def fake_open(url: str, timeout: float = 3.0) -> _FakeResp:
+                seen_urls.append(url)
+                return _FakeResp(b'{"data":{"result":[{"value":[1.0,"0"]},{"value":[1.0,"1"]}]}}')
+
+            fake_opener = mock.Mock()
+            fake_opener.open.side_effect = fake_open
+            try:
+                t0 = clock.t
+                with (
+                    mock.patch.object(mgr, "ensure_prometheus_connection"),
+                    mock.patch.object(lc.urllib.request, "build_opener", return_value=fake_opener),
+                    mock.patch.object(lc.time, "time", clock.time),
+                    mock.patch.object(lc.time, "monotonic", clock.monotonic),
+                    mock.patch.object(lc.time, "sleep", clock.sleep),
+                ):
+                    q_end = mgr.wait_for_prometheus_scrape(target_epoch=1.0)
+                self.assertEqual(q_end, 1)
+                self.assertEqual(len(seen_urls), 1)
+                self.assertAlmostEqual(clock.t, t0, places=6)
+            finally:
+                mgr.close()
+
     def test_deploy_chamber_polls_all_deployments_in_single_batched_call(self) -> None:
         from chamber.constants import CHAMBER_DEPLOYMENTS
 
@@ -2309,6 +2354,95 @@ class ApiserverPortForwardHardeningTests(unittest.TestCase):
                     mgr.deploy_chamber()
                 self.assertEqual(list_calls, 2)
                 self.assertEqual(single_dep_calls, 0)
+            finally:
+                mgr.close()
+
+    def test_wait_for_all_chamber_deployments_fallback_checks_all_unready_and_raises(self) -> None:
+        from chamber.constants import CHAMBER_DEPLOYMENTS
+
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-r4-fb-multi-") as tmp_str:
+            mgr = ChamberManager(
+                chamber_namespace="kueue-optimizer-r4-fb-multi",
+                apiserver_port=16566,
+                kubeconfig_out=Path(tmp_str) / "kc",
+            )
+            clock = FakeClock()
+            expected_names = [d.split("/", 1)[1] for d in CHAMBER_DEPLOYMENTS]
+            unready_pair = ["jobset-controller-manager", "kueue-controller-manager"]
+            by_name = {
+                name: {
+                    "metadata": {"name": name, "generation": 1},
+                    "spec": {"replicas": 1},
+                    "status": {
+                        "observedGeneration": 1,
+                        "replicas": 1,
+                        "updatedReplicas": 1,
+                        "availableReplicas": 0 if name in unready_pair else 1,
+                        "readyReplicas": 0 if name in unready_pair else 1,
+                    },
+                }
+                for name in expected_names
+            }
+            rollout_calls: list[tuple[str, float]] = []
+
+            def fake_rollout_status(dep: str, *, timeout_sec: float = 30.0, **_kw: object) -> None:
+                rollout_calls.append((dep, timeout_sec))
+                if dep == "deployment/kueue-controller-manager":
+                    raise RuntimeError("rollout failed for kueue-controller-manager")
+
+            try:
+                with (
+                    mock.patch.object(mgr, "_list_host_deployments_by_name", return_value=by_name),
+                    mock.patch.object(mgr, "_maybe_recover_kueue_feature_gates"),
+                    mock.patch.object(mgr, "_wait_rollout_status", side_effect=fake_rollout_status),
+                    mock.patch.object(lc.time, "monotonic", clock.monotonic),
+                    mock.patch.object(lc.time, "sleep", clock.sleep),
+                    self.assertRaisesRegex(RuntimeError, "rollout failed for kueue-controller-manager"),
+                ):
+                    mgr._wait_for_all_chamber_deployments(Path(tmp_str), {}, timeout_sec=4.0)
+                self.assertEqual(
+                    [dep for dep, _ in rollout_calls],
+                    ["deployment/jobset-controller-manager", "deployment/kueue-controller-manager"],
+                )
+                for _, rem in rollout_calls:
+                    self.assertGreaterEqual(rem, 1.0)
+                    self.assertLessEqual(rem, 30.0)
+            finally:
+                mgr.close()
+
+    def test_wait_for_all_chamber_deployments_fallback_checks_all_expected_when_list_none(self) -> None:
+        from chamber.constants import CHAMBER_DEPLOYMENTS
+
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-r4-fb-none-") as tmp_str:
+            mgr = ChamberManager(
+                chamber_namespace="kueue-optimizer-r4-fb-none",
+                apiserver_port=16567,
+                kubeconfig_out=Path(tmp_str) / "kc",
+            )
+            clock = FakeClock()
+            expected_names = [d.split("/", 1)[1] for d in CHAMBER_DEPLOYMENTS]
+            rollout_calls: list[tuple[str, float]] = []
+
+            def fake_rollout_status(dep: str, *, timeout_sec: float = 30.0, **_kw: object) -> None:
+                rollout_calls.append((dep, timeout_sec))
+                clock.sleep(1.0)
+
+            try:
+                with (
+                    mock.patch.object(mgr, "_list_host_deployments_by_name", return_value=None),
+                    mock.patch.object(mgr, "_wait_rollout_status", side_effect=fake_rollout_status),
+                    mock.patch.object(lc.time, "monotonic", clock.monotonic),
+                    mock.patch.object(lc.time, "sleep", clock.sleep),
+                ):
+                    mgr._wait_for_all_chamber_deployments(Path(tmp_str), {}, timeout_sec=4.0)
+                self.assertEqual(len(expected_names), 9)
+                self.assertEqual(
+                    [dep for dep, _ in rollout_calls],
+                    [f"deployment/{name}" for name in expected_names],
+                )
+                for _, rem in rollout_calls:
+                    self.assertGreaterEqual(rem, 1.0)
+                    self.assertLessEqual(rem, 30.0)
             finally:
                 mgr.close()
 

@@ -810,12 +810,15 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             else:
                 time.sleep(2.0)
 
-        if cancel_event is not None and cancel_event.is_set():
-            raise ChamberDeployCancelledError(
-                f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for Deployments."
-            )
-        target_dep = f"deployment/{unready[0]}" if unready else CHAMBER_DEPLOYMENTS[0]
-        self._wait_rollout_status(target_dep, timeout_sec=30.0)
+        remaining_deps = list(unready) if unready else list(expected_names)
+        fallback_deadline = time.monotonic() + 30.0
+        for dep_name in remaining_deps:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ChamberDeployCancelledError(
+                    f"Chamber deployment in '{self.chamber_namespace}' cancelled while waiting for Deployments."
+                )
+            rem_sec = max(1.0, fallback_deadline - time.monotonic())
+            self._wait_rollout_status(f"deployment/{dep_name}", timeout_sec=rem_sec)
 
     def _wait_for_deployment_rollout_cancellable(
         self,
@@ -1101,7 +1104,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
                     return 0.0
             res = (data.get("data") or {}).get("result") or [] if isinstance(data, dict) else []
             if res:
-                return float(res[0]["value"][1])
+                return max(float(r["value"][1]) for r in res)
             return 0.0
 
         deadline = time.monotonic() + max_wait
