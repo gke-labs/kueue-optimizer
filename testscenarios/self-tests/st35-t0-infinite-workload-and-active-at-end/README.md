@@ -113,6 +113,7 @@ Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` 
 
 - **Pods with No Deletion Event (Run Entire Scenario / Infinite Duration)**: **4** pods
 - **Pods per Occupied Node (`4` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `st-workloads`: **4**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -126,7 +127,7 @@ Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` 
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `st-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
+| `st-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -138,7 +139,7 @@ Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` 
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-t0-inf` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **128 cores** | **512 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-t0-inf` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **128 cores** | **512 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **128 cores** (100.0% of cluster) | **512 GiB** (100.0% of cluster) | **32** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -147,7 +148,7 @@ Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` 
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-t0-inf` | `cq-t0-inf` | Yes | `*(standalone)*` | **8** |
+| `st-workloads` | `lq-t0-inf` | `cq-t0-inf` | Yes | *(standalone)* | **8** |
 
 ---
 

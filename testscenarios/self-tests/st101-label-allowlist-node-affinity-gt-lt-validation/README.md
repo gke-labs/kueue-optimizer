@@ -182,7 +182,7 @@ kind: Configuration
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `rf-hw-pool` | `*(none)*` | `corp.internal/fleet-id=fleet-gtlt` | none |
+| `rf-hw-pool` | *(none)* | `corp.internal/fleet-id=fleet-gtlt` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -196,7 +196,7 @@ kind: Configuration
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-hw-gtlt` | `*(standalone)*` | `BestEffortFIFO` | `1` | `rf-hw-pool` | **128 cores** | **512 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-hw-gtlt` | *(standalone)* | `BestEffortFIFO` | `1` | `rf-hw-pool` | **128 cores** | **512 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **128 cores** (100.0% of cluster) | **512 GiB** (100.0% of cluster) | **32** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -205,7 +205,7 @@ kind: Configuration
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `ns-hw-gtlt` | `lq-hw-gtlt` | `cq-hw-gtlt` | Yes | `*(standalone)*` | **8** |
+| `ns-hw-gtlt` | `lq-hw-gtlt` | `cq-hw-gtlt` | Yes | *(standalone)* | **8** |
 
 ---
 

@@ -76,7 +76,8 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │       ├── test_refactor_packages.py              # Unit tests for chamber, metrics, runner & scenario_readme package boundaries
 │       ├── test_replay_reliability.py             # Unit tests for replay reliability, Node updates, fail-fast HTTP, signals & duration parsing
 │       ├── test_replay_timing_and_health.py       # Unit tests for TTL/deadline scaling, FIFO tier spacing, t0 lag compensation & control-plane health
-│       └── test_testrunner_and_readme.py          # Unit tests for testrunner, generate_scenario_readme & shared helpers
+│       ├── test_testrunner_and_readme.py          # Unit tests for testrunner, generate_scenario_readme & shared helpers
+│       └── test_tooling_r4_fixes.py               # Regression tests for scenario_readme, generator fixes & CI/Makefile drift guards
 ├── testscenarios/
 │   ├── scenario_gen_common.py                     # Shared deterministic node, configuration, timestamp & JSONL builders across generators
 │   ├── demo/                                      # Baseline 3-file scenario bundle (infra.json, workflows.json, execution-time.json, README.md, AGENTS.md)
@@ -249,8 +250,9 @@ See [`scraper/README.md`](scraper/README.md) and [`scraper/SCRAPER-SCHEMA.md`](s
 ```bash
 make scraper-build
 ./scraper/cluster-scraper --duration 30m --hash-names --output-dir ./my-scrapes/captured-run
-# Or anonymize ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, and tenant Namespaces too,
-# saving a local confidential deanonymization dictionary outside --output-dir:
+# Or anonymize ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies,
+# nodepool/reservation labels, and tenant Namespaces too, saving a local confidential
+# deanonymization dictionary outside --output-dir:
 ./scraper/cluster-scraper --duration 30m --full-anonymization --dictionary-file ./my-experiments/captured-run-dict.txt --output-dir ./my-scrapes/captured-run
 python3 deploy/scripts/generate_scenario_readme.py ./my-scrapes/captured-run
 
@@ -268,14 +270,20 @@ make test
 # Run Ruff lint checks over deploy/scripts/ and testscenarios/:
 make lint
 
-# Verify the 101-scenario single-cluster suite, 30-scenario MultiKueue suite, sample-scrape trace, and all scenario READMEs:
-make self-tests-check
-make self-tests-multikueue-check
-make sample-scrape-check
-make scenario-readmes-check
-
-# Or run single-pass suite/README drift verification, or the full aggregate pipeline:
+# Verify single-pass suite/README drift checks (all 101 self-tests, 30 MultiKueue scenarios, sample-scrape, and 213 READMEs):
 make drift-check
+
+# Verify Go formatting and offline Kustomize manifest rendering (matching Tier 1 CI):
+make scraper-fmt-check
+make kustomize-check
+
+# Or run targeted suite drift checks individually:
+# make self-tests-check
+# make self-tests-multikueue-check
+# make sample-scrape-check
+# make scenario-readmes-check
+
+# Run the full aggregate check pipeline (tests + lint + gofmt/go vet + drift-check + kustomize-check):
 make check
 ```
 

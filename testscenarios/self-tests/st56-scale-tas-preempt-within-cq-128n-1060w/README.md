@@ -163,6 +163,7 @@ Additionally, `workflows.json` records **`128`** pre-existing `Admitted` `Job` w
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **128** pods — `min=20s`, `P50=27s`, `AVG=27s`, `P90=34s`, `P99=34s`, `max=34s`
 - **Pods per Occupied Node (`128` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `st-workloads`: **128**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -191,7 +192,7 @@ Additionally, `workflows.json` records **`128`** pre-existing `Admitted` `Job` w
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-tas-preempt` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **4,096 cores** | **16,384 GiB (16.0 TiB)** | **1,024** | unbounded (default) | `LowerPriority` / `Never` / `Never` |
+| `cq-tas-preempt` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **4,096 cores** | **16,384 GiB (16.0 TiB)** | **1,024** | unbounded (default) | `LowerPriority` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **4,096 cores** (100.0% of cluster) | **16,384 GiB (16.0 TiB)** (100.0% of cluster) | **1,024** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -200,7 +201,7 @@ Additionally, `workflows.json` records **`128`** pre-existing `Admitted` `Job` w
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-tas-preempt` | `cq-tas-preempt` | Yes | `*(standalone)*` | **932** |
+| `st-workloads` | `lq-tas-preempt` | `cq-tas-preempt` | Yes | *(standalone)* | **932** |
 
 ---
 

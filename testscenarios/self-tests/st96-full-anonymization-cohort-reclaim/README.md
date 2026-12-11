@@ -121,7 +121,7 @@ kind: Configuration
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `rf-v7x-shared` | `*(none)*` | `pool=pool-prod-tpu`, `type=kwok` | none |
+| `rf-v7x-shared` | *(none)* | `pool=pool-prod-tpu`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -136,7 +136,7 @@ kind: Configuration
 
 | Cohort Name | Explicit CRD in `infra.json` | Parent Cohort | Fair-Sharing Weight | Member ClusterQueues | Direct Cohort Remainder Quota |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| `cohort-enterprise-ai` | Yes | `*(root)*` | `1 (default)` | **2** (`cq-ads-serving`, `cq-research-gpu`) | `cpu`: 0 cores, `memory`: 0 GiB, `google.com/tpu`: 0 |
+| `cohort-enterprise-ai` | Yes | *(root)* | `1 (default)` | **2** (`cq-ads-serving`, `cq-research-gpu`) | `cpu`: 0 cores, `memory`: 0 GiB, `google.com/tpu`: 0 |
 
 #### ClusterQueue Quotas, Preemption & Fair-Sharing Configuration
 

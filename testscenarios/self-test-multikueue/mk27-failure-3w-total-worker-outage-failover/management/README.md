@@ -1,4 +1,4 @@
-# Test Scenario Summary: `management`
+# Test Scenario Summary: `mk27-failure-3w-total-worker-outage-failover — management`
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk27-failure-3w-total-worker-outage-failover/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk27-failure-3w-total-worker-outage-failover/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk27-failure-3w-total-worker-outage-failover/management/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
 
@@ -10,7 +10,7 @@
 | **Raw Event Counts** | `infra.json`: **12** events · `workflows.json`: **6** events · `execution-time.json`: **10** events |
 | **Cluster Capacity** | **0 nodes** · `0 cores` · `0 GiB` (0 distinct node groups) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
-| **Initial In-Flight Pods at $t_0$** | **4** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**; includes 4 synthesized from pre-admitted $t_0$ workloads) |
+| **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **0** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **1** `WorkloadPriorityClass`(es) |
 | **Kueue Controller `Configuration`** | `fairSharing`: **disabled globally** (`Classical Preemption`) · `admissionFairSharing`: disabled |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:01Z` $\rightarrow$ `2026-07-01T00:00:01Z`) |
@@ -30,7 +30,7 @@ The cluster contains **0** `v1/Node` objects partitioned into **0** distinct har
 
 | Resource | Total Capacity | Total Allocatable | Per-Node Average (Capacity) |
 | :--- | ---: | ---: | ---: |
-| `nodes` | **0** | **0** | `1` |
+| `nodes` | **0** | **0** | `0` |
 
 ### 2.2 Summary of Distinct Node Groups
 
@@ -49,24 +49,9 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 ## 4. Initial Running Pods & Initial Cluster Utilization at $t_0$
 
-At scenario start ($t_0 = 2026-07-01T00:00:00Z$), **`4`** running `Pod` objects are pre-placed across **`0`** of the **`0`** cluster nodes (`0.0%` of nodes occupied; `0` nodes completely free).
-Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `Pod` warmup workflow object(s) at $t_0$.
-
-### 4.1 Initial Cluster Utilization Breakdown
-
-| Resource | Initial Pods Requested | Cluster Allocatable | Free Allocatable at $t_0$ | Initial Utilization (% Allocatable) | Initial Utilization (% Capacity) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `cpu` | **16 cores** | 0 cores | 0 cores | **0.00%** | 0.00% |
-| `memory` | **64 GiB** | 0 GiB | 0 GiB | **0.00%** | 0.00% |
-| `pods` | **4** | 0 | 0 | **0.00%** | 0.00% |
-
-### 4.2 Initial Pod Remaining Lifetimes & Request Profiles
-
-- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **4** pods — `min=48s`, `P50=48s`, `AVG=48s`, `P90=48s`, `P99=48s`, `max=48s`
-
-| Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
-| :---: | :--- | ---: | ---: |
-| `1` | `cpu: 4`, `google.com/tpu: 4`, `memory: 16Gi` | **4** | 100.0% |
+- **Initial Running Pods in `infra.json`**: **`0`** (the cluster starts completely empty at $t_0 = 2026-07-01T00:00:00Z$).
+- Note: `workflows.json` records **4** workflow(s) marked with `workloadState: "Admitted"` at $t_0$.
+- **Initial Cluster Utilization**: **`0.00%`** across all resources (`cpu`, `memory`, `pods`, accelerators).
 
 ---
 
@@ -88,7 +73,7 @@ multiKueue:
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `mk-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-mk`, `type=kwok` | none |
+| `mk-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-mk`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -102,7 +87,7 @@ multiKueue:
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-mk` | `*(standalone)*` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **512 cores** | **2,048 GiB** | **48** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-mk` | *(standalone)* | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **512 cores** | **2,048 GiB** | **48** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **512 cores** | **2,048 GiB** | **48** | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -111,7 +96,7 @@ multiKueue:
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `mk-workloads` | `lq-mk` | `cq-mk` | Yes | `*(standalone)*` | **2** |
+| `mk-workloads` | `lq-mk` | `cq-mk` | Yes | *(standalone)* | **2** |
 
 ---
 

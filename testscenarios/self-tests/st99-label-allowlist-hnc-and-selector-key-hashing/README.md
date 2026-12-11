@@ -189,7 +189,7 @@ kind: Configuration
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `rf-hnc-tpu` | `*(none)*` | `corp.internal/pool-class=tpu-alpha`, `custom.k8s.io/cluster-tier=tier-gold`, `topology.kubernetes.io/zone=secret-zone-west` | 1 taint(s), 1 toleration(s) |
+| `rf-hnc-tpu` | *(none)* | `corp.internal/pool-class=tpu-alpha`, `custom.k8s.io/cluster-tier=tier-gold`, `topology.kubernetes.io/zone=secret-zone-west` | 1 taint(s), 1 toleration(s) |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -203,8 +203,8 @@ kind: Configuration
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-hnc-alpha` | `*(standalone)*` | `StrictFIFO` | `1` | `rf-hnc-tpu` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
-| `cq-hnc-beta` | `*(standalone)*` | `StrictFIFO` | `1` | `rf-hnc-tpu` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-hnc-alpha` | *(standalone)* | `StrictFIFO` | `1` | `rf-hnc-tpu` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-hnc-beta` | *(standalone)* | `StrictFIFO` | `1` | `rf-hnc-tpu` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **128 cores** (100.0% of cluster) | **512 GiB** (100.0% of cluster) | **32** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -213,8 +213,8 @@ kind: Configuration
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `org-alpha-hnc` | `lq-hnc-alpha` | `cq-hnc-alpha` | Yes | `*(standalone)*` | **4** |
-| `org-beta-hnc` | `lq-hnc-beta` | `cq-hnc-beta` | Yes | `*(standalone)*` | **2** |
+| `org-alpha-hnc` | `lq-hnc-alpha` | `cq-hnc-alpha` | Yes | *(standalone)* | **4** |
+| `org-beta-hnc` | `lq-hnc-beta` | `cq-hnc-beta` | Yes | *(standalone)* | **2** |
 
 ---
 
