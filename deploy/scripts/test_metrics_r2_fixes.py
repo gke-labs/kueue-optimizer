@@ -1598,18 +1598,67 @@ class TestMetricsAggregationAndSaturationFixes(unittest.TestCase):
         self.assertEqual(p_atomic.range_by_name, {})
 
         # 2. Offline worker latency histograms query at outage_epoch (not query_end past 5m lookback-delta),
-        # and fall back to last_over_time when instant query returns [].
+        # and fall back to query_range (NOT last_over_time, which strips __name__ and collides *_sum/*_count).
         hist_ts_seen: list[tuple[str, float]] = []
+        range_calls_seen: list[tuple[str, float, float, float]] = []
 
         class _OfflineProm:
             def __init__(self, *_a, **_kw):
                 pass
 
-            def query_range(self, _expr, _start, _end, step=1.0):  # noqa: ARG002
+            def query_range(self, expr: str, start: float, end: float, step: float = 1.0):
+                range_calls_seen.append((expr, start, end, step))
+                if expr == mk.PROM_RANGE_EXPR:
+                    return [
+                        {
+                            "metric": {
+                                "__name__": "kueue_cluster_queue_nominal_quota",
+                                "cluster_queue": "cq-1",
+                                "flavor": "f1",
+                                "resource": "cpu",
+                            },
+                            "values": [[100.0, "16"], [150.0, "16"]],
+                        }
+                    ]
+                if expr == mk.PROM_HIST_EXPR:
+                    return [
+                        {
+                            "metric": {
+                                "__name__": "kueue_admission_wait_time_seconds_bucket",
+                                "priority_class": "high",
+                                "le": "1",
+                            },
+                            "values": [[120.0, "1"], [180.0, "3"]],
+                        },
+                        {
+                            "metric": {
+                                "__name__": "kueue_admission_wait_time_seconds_bucket",
+                                "priority_class": "high",
+                                "le": "+Inf",
+                            },
+                            "values": [[120.0, "1"], [180.0, "3"]],
+                        },
+                        {
+                            "metric": {
+                                "__name__": "kueue_admission_wait_time_seconds_sum",
+                                "priority_class": "high",
+                            },
+                            "values": [[120.0, "0.5"], [180.0, "1.5"]],
+                        },
+                        {
+                            "metric": {
+                                "__name__": "kueue_admission_wait_time_seconds_count",
+                                "priority_class": "high",
+                            },
+                            "values": [[120.0, "1"], [180.0, "3"]],
+                        },
+                    ]
                 return []
 
             def query_instant(self, expr: str, eval_ts: float):
                 hist_ts_seen.append((expr, eval_ts))
+                if expr.startswith("last_over_time("):
+                    raise RuntimeError("Prometheus HTTP 422: vector cannot contain metrics with the same labelset")
                 if "bucket" in expr and eval_ts <= 150.0:
                     return [
                         {
@@ -1620,22 +1669,15 @@ class TestMetricsAggregationAndSaturationFixes(unittest.TestCase):
                             "value": [eval_ts, "5"],
                         }
                     ]
-                if expr.startswith("last_over_time("):
-                    return [
-                        {
-                            "metric": {
-                                "__name__": "kueue_admission_wait_time_seconds_count",
-                                "priority_class": "high",
-                            },
-                            "value": [eval_ts, "3"],
-                        }
-                    ]
                 return []
 
             def close(self) -> None:
                 pass
 
-        with mock.patch.object(mk, "PrometheusClient", _OfflineProm):
+        with (
+            mock.patch.object(mk, "PrometheusClient", _OfflineProm),
+            mock.patch("sys.stderr", new_callable=lambda: __import__("io").StringIO()),
+        ):
             col_b = mk.collect_multikueue_metrics(
                 worker_targets=[
                     mk.WorkerTarget(
@@ -1655,7 +1697,10 @@ class TestMetricsAggregationAndSaturationFixes(unittest.TestCase):
                 offline_workers={"worker-01", "worker-02"},
                 worker_outage_epochs={"worker-01": 150.0},
             )
-        # worker-01 queried at outage_epoch=150.0 and preserved count=5; worker-02 recovered via last_over_time.
+        # worker-01 queried at outage_epoch=150.0 and preserved count=5; worker-02 kept range metrics and
+        # recovered histogram buckets/sum/count via query_range without calling last_over_time.
+        self.assertEqual(col_b.workers["worker-02"].prometheus_error, "")
+        self.assertIn("kueue_cluster_queue_nominal_quota", col_b.workers["worker-02"].range_by_name)
         self.assertEqual(
             col_b.workers["worker-01"].end_hist_by_name["kueue_admission_wait_time_seconds_count"][0]["value"][1],
             "5",
@@ -1664,8 +1709,17 @@ class TestMetricsAggregationAndSaturationFixes(unittest.TestCase):
             col_b.workers["worker-02"].end_hist_by_name["kueue_admission_wait_time_seconds_count"][0]["value"][1],
             "3",
         )
+        self.assertEqual(
+            col_b.workers["worker-02"].end_hist_by_name["kueue_admission_wait_time_seconds_sum"][0]["value"][1],
+            "1.5",
+        )
+        self.assertEqual(
+            col_b.workers["worker-02"].end_hist_by_name["kueue_admission_wait_time_seconds_bucket"][0]["value"][1],
+            "3",
+        )
         self.assertTrue(any(ts == 150.0 and "bucket" in expr for expr, ts in hist_ts_seen))
-        self.assertTrue(any(expr.startswith("last_over_time(") for expr, _ts in hist_ts_seen))
+        self.assertFalse(any(expr.startswith("last_over_time(") for expr, _ts in hist_ts_seen))
+        self.assertTrue(any(expr == mk.PROM_HIST_EXPR for expr, _s, _e, _st in range_calls_seen))
 
         # 3a. Management-local completed workload (no status.clusterName) must NOT inflate worker fleet saturation >100%.
         wl_worker_done = _wl(
@@ -1744,6 +1798,116 @@ class TestMetricsAggregationAndSaturationFixes(unittest.TestCase):
         self.assertTrue(
             any("worker-02" in w and "snapshot missing" in w.lower() for w in rep_ms["metadata"]["collectionWarnings"])
         )
+
+    def test_r4_saturation_multi_wave_job_credit_no_succeeded_truncation(self) -> None:
+        # 1. Standard multi-wave Job (parallelism=2, completions=10, 5 waves * 20s = 100s on 8-CPU cluster) -> 800.0 core-s (100%).
+        wl_multi = _wl(
+            "wl-multiwave",
+            [_podset("main", 2, {"cpu": "4"}, dur=20)],
+            [
+                _cond("QuotaReserved", "True", self.T0),
+                _cond("Admitted", "True", self.T0),
+                _cond("Finished", "True", self.T0 + 100, "Succeeded", "Job completed"),
+            ],
+        )
+        pods_10 = [
+            _pod(
+                f"mw-pod-{i}",
+                "Succeeded",
+                self.T0 + (i // 2) * 20,
+                self.T0 + (i // 2 + 1) * 20,
+                res={"cpu": "4"},
+            )
+            for i in range(10)
+        ]
+        res_multi = sat.classify_workload_for_saturation(wl_multi, pods_10, self.T0, self.T0 + 100)
+        self.assertEqual(res_multi.outcome, "completed")
+        self.assertAlmostEqual(res_multi.eff_res_sec["cpu"], 800.0, places=6)
+
+        snap_multi = {
+            "nodes": [_node("n0", {"cpu": "8"})],
+            "workloads": [wl_multi],
+            "pods": [
+                {
+                    **p,
+                    "metadata": {
+                        **p["metadata"],
+                        "annotations": {"kueue.x-k8s.io/pod-group-name": "wl-multiwave"},
+                    },
+                }
+                for p in pods_10
+            ],
+        }
+        comp_multi = sat.compute_saturation_components(snap_multi, self.T0, self.T0 + 100)
+        self.assertIsNotNone(comp_multi)
+        assert comp_multi is not None
+        cap_res_sec, _avg_cap, acc_multi = comp_multi
+        self.assertAlmostEqual(acc_multi.eff_res_sec_completed["cpu"], 800.0, places=6)
+        self.assertAlmostEqual(cap_res_sec["cpu"], 800.0, places=6)
+
+        # 2. Partial-admission multi-wave Job (parallelism=4, completions=8, minCount=2, count=2, 4 waves * 10s) -> 320.0 core-s.
+        wl_partial = _wl(
+            "wl-partial-mw",
+            [_podset("main", 4, {"cpu": "4"}, dur=10, min_count=2)],
+            [
+                _cond("QuotaReserved", "True", self.T0),
+                _cond("Admitted", "True", self.T0),
+                _cond("Finished", "True", self.T0 + 40, "Succeeded", "Job completed"),
+            ],
+        )
+        wl_partial["status"]["admission"] = {"podSetAssignments": [{"name": "main", "count": 2}]}
+        pods_8 = [
+            _pod(
+                f"pmw-pod-{i}",
+                "Succeeded",
+                self.T0 + (i // 2) * 10,
+                self.T0 + (i // 2 + 1) * 10,
+                res={"cpu": "4"},
+            )
+            for i in range(8)
+        ]
+        res_partial = sat.classify_workload_for_saturation(wl_partial, pods_8, self.T0, self.T0 + 40)
+        self.assertEqual(res_partial.outcome, "completed")
+        self.assertAlmostEqual(res_partial.eff_res_sec["cpu"], 320.0, places=6)
+
+        # 3. Active-at-end multi-wave Job (6 Succeeded across waves 1-3 * 20s + 2 Running for 10s) -> 560.0 core-s.
+        wl_active = _wl(
+            "wl-active-mw",
+            [_podset("main", 2, {"cpu": "4"}, dur=20)],
+            [
+                _cond("QuotaReserved", "True", self.T0),
+                _cond("Admitted", "True", self.T0),
+            ],
+        )
+        pods_active = [
+            _pod(
+                f"amw-succ-{i}",
+                "Succeeded",
+                self.T0 + (i // 2) * 20,
+                self.T0 + (i // 2 + 1) * 20,
+                res={"cpu": "4"},
+            )
+            for i in range(6)
+        ] + [
+            _pod(f"amw-run-{i}", "Running", self.T0 + 60, res={"cpu": "4"})
+            for i in range(2)
+        ]
+        res_active = sat.classify_workload_for_saturation(wl_active, pods_active, self.T0, self.T0 + 70)
+        self.assertEqual(res_active.outcome, "active_at_end")
+        self.assertAlmostEqual(res_active.eff_res_sec["cpu"], 560.0, places=6)
+
+        # 4. Deployment Running surge (3 active Running on count=2) stays <= 100% (80.0 / 80.0 core-s).
+        wl_dep = _wl(
+            "wl-dep-surge",
+            [_podset("main", 2, {"cpu": "4"})],
+            [
+                _cond("QuotaReserved", "True", self.T0),
+                _cond("Admitted", "True", self.T0),
+            ],
+        )
+        dep_pods = [_pod(f"dep-r-{i}", "Running", self.T0, res={"cpu": "4"}) for i in range(3)]
+        res_dep = sat.classify_workload_for_saturation(wl_dep, dep_pods, self.T0, self.T0 + 10)
+        self.assertAlmostEqual(res_dep.eff_res_sec["cpu"], 80.0, places=6)
 
 
 if __name__ == "__main__":

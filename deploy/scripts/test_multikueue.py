@@ -1918,11 +1918,23 @@ class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):
         # 3) _workload_cluster_target must never fall back to nominatedClusterNames[0] (C58).
         self.assertEqual(_workload_cluster_target(unadmitted_wl), "")
 
-        # 4) Workload referencing unrecognized clusterName routes to mgr_unassigned + emits warning (C32).
+        # 4) Workload referencing unrecognized clusterName routes to mgr_unassigned + emits warning (C32),
+        # while an admitted/completed management-local workload with unrecognized clusterName is skipped
+        # without saying "routed to fleet-level unassigned."
         unknown_cluster_wl = {
             "metadata": {"name": "wl-ghost", "namespace": "ai-lab", "creationTimestamp": "2026-11-27T00:01:40Z"},
             "spec": stale_admitted_failover["spec"],
             "status": {"clusterName": "ghost-worker", "conditions": []},
+        }
+        unknown_cluster_mgmt_local_wl = {
+            "metadata": {"name": "wl-ghost-local", "namespace": "ai-lab", "creationTimestamp": "2026-11-27T00:01:40Z"},
+            "spec": stale_admitted_failover["spec"],
+            "status": {
+                "clusterName": "ghost-local",
+                "conditions": [
+                    {"type": "Admitted", "status": "True", "lastTransitionTime": "2026-11-27T00:01:40Z"},
+                ],
+            },
         }
 
         outage_bundle = MultiKueueMetricsBundle(
@@ -1954,7 +1966,7 @@ class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):
                 namespace="ns-mgr",
                 snapshot={
                     "nodes": [],
-                    "workloads": [mgr_failover_done, unadmitted_wl, unknown_cluster_wl],
+                    "workloads": [mgr_failover_done, unadmitted_wl, unknown_cluster_wl, unknown_cluster_mgmt_local_wl],
                     "pods": [],
                 },
             ),
@@ -1990,10 +2002,22 @@ class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):
         self.assertEqual(cpu_row[2], "25.00%")
         self.assertIn("completed=1", sat["fleetSubtitle"])
         self.assertNotIn("active_at_end=1", sat["fleetSubtitle"])
-        # Unrecognized clusterName produces a warning surfaced in report collectionWarnings.
-        self.assertTrue(any("ghost-worker" in w for w in sat["warnings"]))
+        # Unrecognized clusterName produces distinct warnings for routed-unassigned vs skipped management-local.
+        self.assertTrue(
+            any("ghost-worker" in w and "routed to fleet-level unassigned." in w for w in sat["warnings"])
+        )
+        self.assertTrue(
+            any(
+                "ghost-local" in w
+                and "management-local" in w
+                and "routed to fleet-level unassigned." not in w
+                for w in sat["warnings"]
+            )
+        )
+        self.assertFalse(any(w["metadata"]["name"] == "wl-ghost-local" for w in fleet_snap["workloads"]))
         rep = compute_multikueue_report(outage_bundle)
         self.assertTrue(any("ghost-worker" in w for w in rep["metadata"]["collectionWarnings"]))
+        self.assertTrue(any("ghost-local" in w and "management-local" in w for w in rep["metadata"]["collectionWarnings"]))
 
         # 5) Fleet nodeCapacityTimeline synthesized even for scale-to-zero workers (nodes=[], C32).
         tl_bundle = MultiKueueMetricsBundle(

@@ -202,7 +202,11 @@ class _ClusterProgress:
                 )
             if wl_name:
                 self.workload_of[owner] = wl_name
-                used_wl_keys.add((ns, wl_name))
+                bound_key = (ns, wl_name)
+                used_wl_keys.add(bound_key)
+                if bound_key in present and bound_key not in finished_now:
+                    self.finished.discard(bound_key)
+                    self.vanished_assumed_finished.discard(bound_key)
 
         tracked = active_init | {
             (owner[0], wl_name)
@@ -1495,11 +1499,13 @@ class _MultiKueueReplaySession:
             live_keys_to_delete: list[_WorkloadKey] = []
             for sk in sibling_synth_keys:
                 lk = self._resolve_init_wl_key(key, sk)
-                prog.cancelled_init.add(lk)
-                prog.resubmitted_init.add(lk)
-                if lk != sk:
-                    prog.cancelled_init.add(sk)
-                    prog.resubmitted_init.add(sk)
+                for wl_key in (lk, sk):
+                    prog.cancelled_init.add(wl_key)
+                    prog.resubmitted_init.add(wl_key)
+                    prog.finished.discard(wl_key)
+                    prog.vanished_assumed_finished.discard(wl_key)
+                    prog.seen.discard(wl_key)
+                    prog.absent_since.pop(wl_key, None)
                 keys_to_remove.add(sk)
                 keys_to_remove.add(lk)
                 if lk not in live_keys_to_delete:

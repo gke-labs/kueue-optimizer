@@ -1356,7 +1356,28 @@ def _bootstrap_worker_t0_links(
             on_held_pods(standalone_held)
     w_mgr.apply_manifests_parallel(parent_docs, max_workers=16)
 
-    pods_by_item = _wait_for_worker_adoption(w_mgr, wb.cluster_name, items, timeout_sec)
+    try:
+        pods_by_item = _wait_for_worker_adoption(w_mgr, wb.cluster_name, items, timeout_sec)
+    except Exception:
+        if on_held_pods is not None:
+            try:
+                namespaces = sorted({it.namespace for it in items if it.namespace})
+                pods_by_ns = _list_by_namespace(w_mgr, "/api/v1/namespaces/{ns}/pods", namespaces)
+                partial_held: list[tuple[str, str]] = []
+                for ns, pods in pods_by_ns.items():
+                    for pod in pods:
+                        meta = pod.get("metadata") if isinstance(pod, dict) else None
+                        if not isinstance(meta, dict) or meta.get("deletionTimestamp"):
+                            continue
+                        pod_name = str(meta.get("name") or "")
+                        anns = meta.get("annotations") or {}
+                        if pod_name and str(anns.get(T0_COMPLETION_HOLD_ANNOTATION) or "").lower() == "true":
+                            partial_held.append((ns, pod_name))
+                if partial_held:
+                    on_held_pods(partial_held)
+            except Exception:
+                pass
+        raise
     held_pods = [
         (it.namespace, pod_name)
         for pos, it in enumerate(items)

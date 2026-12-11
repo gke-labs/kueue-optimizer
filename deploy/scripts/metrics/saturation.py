@@ -970,7 +970,7 @@ def _resolve_pod_start_epoch(
 
 
 def _cap_podset_pods_for_credit(ps: PodSetSlice, distinct_pods: list[dict]) -> list[dict]:
-    """Bound Non-Indexed/Deployment surge or terminating overlap pods to the PodSet's expected concurrency."""
+    """Bound concurrent Running surge/terminating pods to `ps.pod_count` without truncating completed wave Pods."""
     if ps.pod_count <= 0 or len(distinct_pods) <= ps.pod_count:
         return distinct_pods
     running_pods: list[dict] = []
@@ -983,9 +983,6 @@ def _cap_podset_pods_for_credit(ps: PodSetSlice, distinct_pods: list[dict]) -> l
             succ_pods.append(pod)
     if len(running_pods) > ps.pod_count:
         running_pods = sorted(running_pods, key=_pod_dedup_preference_key, reverse=True)[: ps.pod_count]
-    max_succ = max(ps.pod_count, ps.requested_pod_count or ps.pod_count)
-    if len(succ_pods) > max_succ:
-        succ_pods = sorted(succ_pods, key=_pod_dedup_preference_key, reverse=True)[:max_succ]
     return succ_pods + running_pods
 
 

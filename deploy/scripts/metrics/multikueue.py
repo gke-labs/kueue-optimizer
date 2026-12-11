@@ -232,12 +232,28 @@ def _fetch_single_chamber_payload(
             raw_end_hist = client.query_instant(PROM_HIST_EXPR, eff_hist_end)
             if is_offline and not raw_end_hist and query_end > baseline_time:
                 # Offline workers past Prometheus's 5m lookback-delta (or without an explicit outage epoch)
-                # return empty instant samples; recover the latest pre-outage histogram via last_over_time.
-                lookback_sec = max(1, int(math.ceil(query_end - baseline_time)))
-                raw_end_hist = client.query_instant(
-                    f"last_over_time({PROM_HIST_EXPR}[{lookback_sec}s])",
-                    query_end,
-                )
+                # return empty instant samples; fall back to query_range so `__name__` is preserved without
+                # PromQL range-function labelset collisions across `*_bucket`/`*_sum`/`*_count`.
+                range_hist = client.query_range(PROM_HIST_EXPR, baseline_time, query_end, step=step)
+                recovered_hist: list[dict[str, Any]] = []
+                for series in range_hist:
+                    if not isinstance(series, dict):
+                        continue
+                    metric = series.get("metric")
+                    vals = series.get("values") or []
+                    last_sample = next(
+                        (
+                            pair
+                            for pair in reversed(vals)
+                            if isinstance(pair, (list, tuple)) and len(pair) >= 2
+                        ),
+                        None,
+                    )
+                    if isinstance(metric, dict) and last_sample is not None:
+                        recovered_hist.append(
+                            {"metric": metric, "value": [last_sample[0], str(last_sample[1])]}
+                        )
+                raw_end_hist = recovered_hist
             fetched_end_hist = index_series_by_name(raw_end_hist)
             fetched_start_hist = index_series_by_name(client.query_instant(PROM_HIST_EXPR, baseline_time))
             # Assign atomically so partial failures never leak partial range series or unsubtracted histograms.
@@ -1584,12 +1600,17 @@ def _synthesize_multikueue_worker_snapshots_detailed(
                 if not _is_management_local_running_or_completed(wl):
                     mgr_unassigned.append(wl)
             else:
-                if not _is_management_local_running_or_completed(wl):
+                if _is_management_local_running_or_completed(wl):
+                    synthesis_warnings.append(
+                        f"Manager workload '{ns}/{name}' references unrecognized clusterName '{target}'; "
+                        "skipped as management-local."
+                    )
+                else:
                     mgr_unassigned.append(wl)
-                synthesis_warnings.append(
-                    f"Manager workload '{ns}/{name}' references unrecognized clusterName '{target}'; "
-                    "routed to fleet-level unassigned."
-                )
+                    synthesis_warnings.append(
+                        f"Manager workload '{ns}/{name}' references unrecognized clusterName '{target}'; "
+                        "routed to fleet-level unassigned."
+                    )
 
     outage_intervals_by_worker = _collect_worker_outage_intervals(bundle)
 
