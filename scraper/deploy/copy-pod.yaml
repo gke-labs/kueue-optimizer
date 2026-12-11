@@ -1,0 +1,68 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Read-only helper Pod for downloading completed trace directories from the
+# `kueue-scraper-data` PersistentVolumeClaim after the scraper Job finishes
+# (or after scaling the scraper Deployment to 0).
+#
+# Runs with zero Kubernetes API access (automountServiceAccountToken: false),
+# readOnly PVC mount, and Restricted Pod Security Standards compliance.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kueue-scraper-export
+  namespace: kueue-scraper
+  labels:
+    app.kubernetes.io/name: kueue-cluster-scraper
+    app.kubernetes.io/component: export
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: export
+    image: mirror.gcr.io/library/busybox:1.37
+    imagePullPolicy: IfNotPresent
+    command:
+    - sleep
+    - "3600"
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop:
+        - ALL
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+    volumeMounts:
+    - name: scraper-data
+      mountPath: /data
+      readOnly: true
+  volumes:
+  - name: scraper-data
+    persistentVolumeClaim:
+      claimName: kueue-scraper-data

@@ -15,7 +15,7 @@
 - **Title**: 50% Completed Workloads + 50% Active-at-End Workloads Decomposition
 - **Primary Verification Target**: Exact additive split `COMPLETED ONLY (~48%) + ACTIVE AT END (~50%) = EFFECTIVE SAT (~98%)` in Section 5.4
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st05` (`--namespace kueue-optimizer-chamber-st05`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16405` | Prometheus `19052` (collision-free across all 98 scenarios `st01`–`st98`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16405` | Prometheus `19052` (collision-free across all 101 scenarios `st01`–`st101`)
 - **Mandatory Paired Counterpart(s)**: [`st35-t0-infinite-workload-and-active-at-end`](../st35-t0-infinite-workload-and-active-at-end/AGENTS.md), [`st15-preemption-badput-collapse-stress`](../st15-preemption-badput-collapse-stress/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st98`) and non-overlapping port pair (`16401/19048` .. `16498/19145`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st101`) and non-overlapping port pair (`16401/19048` .. `16501/19148`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST05 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st05' (API port 16405, Prom port 19052):

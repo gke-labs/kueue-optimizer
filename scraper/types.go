@@ -74,11 +74,17 @@ type Config struct {
 	Duration            time.Duration
 	HashNames           bool
 	FullAnonymization   bool
+	HashAllLabels       bool
+	HashLabelKeys       bool
+	AllowPlainLabels    []string
 	DictionaryFile      string
 	PauseImage          string
 	ExtraHashLabels     []string
 	HashSalt            []byte
 	UsingSharedHashSalt bool
+	OutputDir           string
+	SessionSubdir       bool
+	CheckReadyFile      string
 	InfraFile           string
 	WorkflowsFile       string
 	ExecutionTimeFile   string
