@@ -29,6 +29,7 @@ from typing import Any
 
 from chamber.constants import (
     CONTRACT_EVENT_TYPES,
+    CORE_SYSTEM_NAMESPACES,
     DEFAULT_FALLBACK_EXEC_SEC,
     DEFAULT_INFRA_PODS_NAMESPACE,
     DEFAULT_PAUSE_IMAGE,
@@ -1750,7 +1751,7 @@ def _parse_infra_resources(
             )
             preserve_raw_pod_ns = (
                 is_aggregated_pod
-                or raw_p_ns in SYSTEM_NAMESPACES
+                or raw_p_ns in CORE_SYSTEM_NAMESPACES
                 or raw_p_ns == infra_pods_namespace
                 or raw_p_ns == DEFAULT_INFRA_PODS_NAMESPACE
             )
@@ -2841,6 +2842,25 @@ def _partition_admitted_candidates(
                 superseded_preempt_seqs.add(cand.preempt_item.seq)
             _record_known(cand)
             continue
+        if cand.exec_info and cand.exec_info.full_end_epoch is not None:
+            if cand.exec_info.full_end_epoch <= opts.effective_start_epoch + 1e-6:
+                if cand.preempt_item is not None:
+                    superseded_preempt_seqs.add(cand.preempt_item.seq)
+                _record_known(cand)
+                continue
+        if (
+            cand.exec_info
+            and cand.exec_info.terminal_end_epoch is not None
+            and cand.exec_info.terminal_end_epoch <= opts.effective_start_epoch + 1e-6
+            and not (
+                cand.exec_info.admitted_epochs
+                and max(cand.exec_info.admitted_epochs) > cand.exec_info.terminal_end_epoch + 1e-6
+            )
+        ):
+            if cand.preempt_item is not None:
+                superseded_preempt_seqs.add(cand.preempt_item.seq)
+            _record_known(cand)
+            continue
         preempt_abs_ep = (
             opts.t0_epoch + cand.preempt_item.raw_offset_from_t0_sec
             if cand.preempt_item is not None
@@ -2867,25 +2887,6 @@ def _partition_admitted_candidates(
                 and cand.preempt_item_from_exec_index
             ):
                 preempt_epoch_overrides_out[cand.preempt_item.seq] = active_int_ep
-            _record_known(cand)
-            continue
-        if cand.exec_info and cand.exec_info.full_end_epoch is not None:
-            if cand.exec_info.full_end_epoch <= opts.effective_start_epoch + 1e-6:
-                if cand.preempt_item is not None:
-                    superseded_preempt_seqs.add(cand.preempt_item.seq)
-                _record_known(cand)
-                continue
-        if (
-            cand.exec_info
-            and cand.exec_info.terminal_end_epoch is not None
-            and cand.exec_info.terminal_end_epoch <= opts.effective_start_epoch + 1e-6
-            and not (
-                cand.exec_info.admitted_epochs
-                and max(cand.exec_info.admitted_epochs) > cand.exec_info.terminal_end_epoch + 1e-6
-            )
-        ):
-            if cand.preempt_item is not None:
-                superseded_preempt_seqs.add(cand.preempt_item.seq)
             _record_known(cand)
             continue
         active_candidates.append(cand)

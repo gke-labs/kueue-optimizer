@@ -26,6 +26,7 @@ import json
 import math
 import re
 import signal
+import sys
 import threading
 import time
 from typing import Any, NamedTuple
@@ -1916,6 +1917,7 @@ def reset_reused_chamber_workloads(
     workload_namespaces: list[str] | tuple[str, ...],
     *,
     infra_pods_namespace: str | None = None,
+    wait_timeout_sec: float = 60.0,
 ) -> None:
     """Clear prior Deployments, Jobs, StatefulSets, ReplicaSets, JobSets, Workloads, Pods, and queues on chamber reuse."""
     core_system_namespaces = SYSTEM_NAMESPACES - {"default"}
@@ -1940,6 +1942,7 @@ def reset_reused_chamber_workloads(
             seen_ns.add(ns_name)
             target_ns.append(ns_name)
 
+    wait_paths: list[str] = []
     for ns in target_ns:
         # Delete parent controllers before pods/workloads so kube-controller-manager does not respawn stale pods.
         for path in (
@@ -1953,15 +1956,42 @@ def reset_reused_chamber_workloads(
             f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns}/localqueues",
         ):
             mgr.api_delete(path, ignore_not_found=True)
+        wait_paths.append(f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns}/localqueues")
 
-    for cluster_path in (
+    finalized_cluster_paths = (
         "/apis/kueue.x-k8s.io/v1beta2/clusterqueues",
         "/apis/kueue.x-k8s.io/v1beta2/resourceflavors",
         "/apis/kueue.x-k8s.io/v1beta2/topologies",
         "/apis/kueue.x-k8s.io/v1beta2/cohorts",
-        "/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses",
-    ):
+    )
+    for cluster_path in (*finalized_cluster_paths, "/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses"):
         mgr.api_delete(cluster_path, ignore_not_found=True)
+    wait_paths.extend(finalized_cluster_paths)
+
+    if callable(getattr(mgr, "list_items", None)) and wait_paths:
+        poll_step_sec = 0.5
+        deadline = time.monotonic() + max(0.0, float(wait_timeout_sec))
+        pending_paths = list(wait_paths)
+        while pending_paths:
+            still_pending: list[str] = []
+            for path in pending_paths:
+                items = mgr.list_items(path)
+                if items is None or len(items) > 0:
+                    still_pending.append(path)
+            if not still_pending:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                print(
+                    f"    WARNING: Timed out after {float(wait_timeout_sec):.1f}s waiting for deleted Kueue "
+                    f"resources to clear in chamber '{getattr(mgr, 'chamber_namespace', '')}': "
+                    f"{', '.join(still_pending)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                break
+            time.sleep(min(poll_step_sec, remaining))
+            pending_paths = still_pending
 
 
 def cleanup_scenario_workloads(mgr: ChamberManager, bundle: ScenarioBundle) -> None:
@@ -2123,6 +2153,7 @@ def run_scenario_replay(
     submitted_batch_records: dict[tuple[str, str, str, int], _SubmittedBatchRecord] = {}
     pre_existing_wl_keys_by_inc: dict[tuple[str, str, str, int], frozenset[tuple[str, str]]] = {}
     cancelled_workflow_count = 0
+    cancelled_logical_wl_keys: set[tuple[str, str, str, int]] = set()
     cancelled_unsubmitted_keys: set[tuple[str, str, str, int]] = set()
     recreated_names: set[tuple[str, str]] = {
         (d.namespace, d.applied_name)
@@ -2668,6 +2699,14 @@ def run_scenario_replay(
         return (item.namespace, item.object_kind, item.name, item.incarnation_index)
 
     has_post_t0_podgroups = any(bool(_item_pod_group_name(w)) for w in bundle.scheduled_workflows)
+    pg_logical_key_by_member_inc: dict[tuple[str, str, str, int], tuple[str, str, str, int]] = {}
+    for _sw in bundle.scheduled_workflows:
+        _sw_pg = _item_pod_group_name(_sw)
+        if _sw_pg:
+            _sw_lkey = (_sw.namespace, "PodGroup", _sw_pg, _sw.incarnation_index)
+            pg_logical_key_by_member_inc[(_sw.namespace, _sw.object_kind, _sw.name, _sw.incarnation_index)] = _sw_lkey
+            _sw_applied = str((_sw.manifest.get("metadata") or {}).get("name") or _sw.name)
+            pg_logical_key_by_member_inc[(_sw.namespace, _sw.object_kind, _sw_applied, _sw.incarnation_index)] = _sw_lkey
     planned_logical_wl_keys: set[tuple[str, str, str, int]] = {
         _logical_wl_key(w) for w in bundle.scheduled_workflows
     }
@@ -2789,6 +2828,30 @@ def run_scenario_replay(
             if w_ns == r_ns and _workload_name_matches_owner(w_n, m_kind, r_name)
         )
 
+    def _clear_cancelled_owner_specs_for(r_ns: str, r_kind: str, r_name: str) -> None:
+        if not cancelled_owner_specs:
+            return
+        remaining_specs: list[tuple[str, str, str, frozenset[tuple[str, str]]]] = []
+        matching_specs: list[tuple[str, str, str, frozenset[tuple[str, str]]]] = []
+        for spec in cancelled_owner_specs:
+            c_ns, c_kind, c_name, _pre_ex = spec
+            if c_ns == r_ns and c_kind == r_kind and c_name == r_name:
+                matching_specs.append(spec)
+            else:
+                remaining_specs.append(spec)
+        if not matching_specs:
+            return
+        known_now = ever_seen_sched_wl_keys | ever_finished_sched_wl_keys | cancelled_sched_wl_keys
+        for wk in known_now:
+            if wk[0] != r_ns:
+                continue
+            for _c_ns, c_kind, c_name, pre_ex in matching_specs:
+                if wk not in pre_ex and _workload_name_matches_owner(wk[1], c_kind, c_name):
+                    cancelled_sched_wl_keys.add(wk)
+                    ever_finished_sched_wl_keys.discard(wk)
+                    break
+        cancelled_owner_specs[:] = remaining_specs
+
     def _reconcile_vanished_unseen_workflows(snap: ClusterStatusSnapshot, now_mono: float) -> None:
         """Detect submitted batch workflows whose parent and Workload both vanished before first poll."""
         if not snap.workloads_query_ok or not submitted_batch_records:
@@ -2884,11 +2947,15 @@ def run_scenario_replay(
             resubmitted_extra_wls += 1
             resub_lkey = _logical_wl_key(it)
             submitted_logical_wl_keys.add(resub_lkey)
+            resub_kind = str(it.manifest.get("kind") or it.object_kind)
+            _clear_cancelled_owner_specs_for(it.namespace, resub_kind, resub_applied)
+            resub_pg_name = _item_pod_group_name(it)
+            if resub_pg_name:
+                _clear_cancelled_owner_specs_for(it.namespace, "PodGroup", resub_pg_name)
             if it.object_kind != "Deployment":
                 submitted_finite_logical_wl_keys.add(resub_lkey)
                 finite_batch_submitted += 1
                 resub_api = str(it.manifest.get("apiVersion") or "")
-                resub_kind = str(it.manifest.get("kind") or it.object_kind)
                 resub_inc_key = (it.namespace, it.object_kind, it.name, it.incarnation_index)
                 resub_pre_existing = _snapshot_matching_wl_keys(it.namespace, resub_kind, resub_applied)
                 pre_existing_wl_keys_by_inc[resub_inc_key] = resub_pre_existing
@@ -2989,6 +3056,14 @@ def run_scenario_replay(
         ever_finished_init_wl_keys.update(pre_snap.finished_workload_keys & initial_wl_keys)
 
         inc_key = (del_ev.namespace, del_ev.object_kind, del_ev.name, del_ev.incarnation_index)
+        logical_inc_key = (
+            pg_logical_key_by_member_inc.get(inc_key)
+            or pg_logical_key_by_member_inc.get(
+                (del_ev.namespace, del_ev.object_kind, del_ev.applied_name, del_ev.incarnation_index)
+            )
+            or inc_key
+        )
+        is_pg_member_del = logical_inc_key != inc_key
         matching_unsub = [
             w
             for w in event_heap
@@ -3005,7 +3080,11 @@ def run_scenario_replay(
             heapq.heapify(event_heap)
             fifo_deferred_seqs.difference_update(removed_seqs)
             total_planned = max(0, total_planned - len(matching_unsub))
-            planned_logical_wl_keys.discard(inc_key)
+            if (
+                logical_inc_key not in submitted_logical_wl_keys
+                and not any(_logical_wl_key(w) == logical_inc_key for w in event_heap)
+            ):
+                planned_logical_wl_keys.discard(logical_inc_key)
             print(
                 f"  - [t={wall_elapsed:.2f}s wall / +{del_ev.raw_offset_sec:.2f}s] "
                 f"Cancelled pending unsubmitted {del_ev.object_kind} '{del_ev.namespace}/{del_ev.name}' "
@@ -3019,8 +3098,14 @@ def run_scenario_replay(
         #   increment cancelled_workflow_count (avoiding double-counting).
         # - If NOT Finished=True (for BOTH `cancelled` and `before_recreate` deletions that cut short a still-running
         #   or still-pending incarnation), increment cancelled_workflow_count so `done` never stalls below total_planned.
-        pre_existing = pre_existing_wl_keys_by_inc.pop(inc_key, frozenset())
+        pre_existing = (
+            pre_existing_wl_keys_by_inc.get(logical_inc_key, frozenset())
+            if is_pg_member_del
+            else pre_existing_wl_keys_by_inc.pop(logical_inc_key, frozenset())
+        )
         del_kind = del_ev.manifest_kind or del_ev.object_kind
+        del_owner_kind = "PodGroup" if is_pg_member_del else del_kind
+        del_owner_name = logical_inc_key[2] if is_pg_member_del else del_ev.applied_name
         already_finished_in_chamber = False
         matched_wl_keys: set[tuple[str, str]] = set()
         reusable_raw_wls = pre_snap.raw_workloads if _can_reuse_snap_raw_workloads(pre_snap) else None
@@ -3060,8 +3145,8 @@ def run_scenario_replay(
                 if del_ev.applied_name in owners or (
                     wl_n
                     and (
-                        wl_n == del_ev.applied_name
-                        or _workload_name_matches_owner(wl_n, del_kind, del_ev.applied_name)
+                        wl_n == del_owner_name
+                        or _workload_name_matches_owner(wl_n, del_owner_kind, del_owner_name)
                     )
                 ):
                     if wl_n and wl_key not in initial_wl_keys:
@@ -3083,7 +3168,7 @@ def run_scenario_replay(
                 if (
                     wk_fin not in pre_existing
                     and wk_fin[0] == del_ev.namespace
-                    and _workload_name_matches_owner(wk_fin[1], del_kind, del_ev.applied_name)
+                    and _workload_name_matches_owner(wk_fin[1], del_owner_kind, del_owner_name)
                 ):
                     already_finished_in_chamber = True
                     break
@@ -3109,18 +3194,20 @@ def run_scenario_replay(
         )
         _delete_workflow_and_children(del_ev, wait_gone=(del_ev.delete_reason == "before_recreate" or has_future_same_name))
         submitted_non_cancelled.pop((del_ev.namespace, del_ev.applied_name), None)
-        submitted_batch_records.pop(inc_key, None)
+        submitted_batch_records.pop(logical_inc_key, None)
         if not already_finished_in_chamber and inc_key not in initial_dep_inc_keys:
-            cancelled_workflow_count += 1
-            if del_ev.object_kind != "Deployment" and del_ev.manifest_kind != "Deployment":
-                finite_batch_cancelled += 1
-            cancelled_owner_specs.append((del_ev.namespace, del_kind, del_ev.applied_name, pre_existing))
+            if logical_inc_key not in cancelled_logical_wl_keys:
+                cancelled_logical_wl_keys.add(logical_inc_key)
+                cancelled_workflow_count += 1
+                if del_ev.object_kind != "Deployment" and del_ev.manifest_kind != "Deployment":
+                    finite_batch_cancelled += 1
+                cancelled_owner_specs.append((del_ev.namespace, del_owner_kind, del_owner_name, pre_existing))
             cancelled_sched_wl_keys.update(matched_wl_keys)
             for wk_seen in list(ever_seen_sched_wl_keys - ever_finished_sched_wl_keys):
                 if (
                     wk_seen not in pre_existing
                     and wk_seen[0] == del_ev.namespace
-                    and _workload_name_matches_owner(wk_seen[1], del_kind, del_ev.applied_name)
+                    and _workload_name_matches_owner(wk_seen[1], del_owner_kind, del_owner_name)
                 ):
                     cancelled_sched_wl_keys.add(wk_seen)
             ever_finished_sched_wl_keys.difference_update(cancelled_sched_wl_keys)
@@ -3653,6 +3740,8 @@ def run_scenario_replay(
                     it_lkey = _logical_wl_key(item)
                     submitted_logical_wl_keys.add(it_lkey)
                     if item.object_kind == "Deployment":
+                        it_kind = str(item.manifest.get("kind") or item.object_kind)
+                        _clear_cancelled_owner_specs_for(item.namespace, it_kind, it_applied)
                         it_spec = item.manifest.get("spec") or {}
                         it_rep = int(it_spec.get("replicas", 1))
                         it_paused = bool(it_spec.get("paused", False))
@@ -3682,6 +3771,7 @@ def run_scenario_replay(
                             if is_first_pg_member:
                                 submitted_finite_logical_wl_keys.add(it_lkey)
                                 finite_batch_submitted += 1
+                                _clear_cancelled_owner_specs_for(item.namespace, "PodGroup", it_pg_name)
                                 pg_pre_existing = _snapshot_matching_wl_keys(item.namespace, "PodGroup", it_pg_name)
                                 pre_existing_wl_keys_by_inc[it_lkey] = pg_pre_existing
                                 submitted_batch_records[it_lkey] = _SubmittedBatchRecord(
@@ -3701,6 +3791,7 @@ def run_scenario_replay(
                             submitted_finite_logical_wl_keys.add(it_lkey)
                             finite_batch_submitted += 1
                             it_kind = str(item.manifest.get("kind") or item.object_kind)
+                            _clear_cancelled_owner_specs_for(item.namespace, it_kind, it_applied)
                             it_inc_key = (item.namespace, item.object_kind, item.name, item.incarnation_index)
                             it_pre_existing = _snapshot_matching_wl_keys(item.namespace, it_kind, it_applied)
                             pre_existing_wl_keys_by_inc[it_inc_key] = it_pre_existing

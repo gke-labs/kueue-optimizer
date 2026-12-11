@@ -2994,6 +2994,347 @@ class TestReplayR4Fixes(unittest.TestCase):
         exc_wl_gets = [p for m, p, _b, _s in mgr_exc.requests if m == "GET" and "/workloads" in p]
         self.assertEqual(exc_wl_gets, [], f"finally must skip _sync_serving_workloads on SystemExit: {exc_wl_gets}")
 
+    def test_r4_recreated_incarnation_clears_cancelled_owner_specs_and_completes(self) -> None:
+        """Incarnation 0 deleted unfinished must not swallow incarnation 1's Workload on recreation."""
+        base = _load_bundle()
+        tmpl = base.scheduled_workflows[0]
+        ns = tmpl.namespace
+        man0 = copy.deepcopy(tmpl.manifest)
+        man0.setdefault("metadata", {})["name"] = "wf-reuse"
+        inc0 = dataclasses.replace(
+            tmpl,
+            target_wall_offset_sec=0.0,
+            seq=0,
+            raw_offset_sec=0.0,
+            raw_offset_from_t0_sec=0.0,
+            name="wf-reuse",
+            manifest=man0,
+            incarnation_index=0,
+        )
+        inc1 = dataclasses.replace(
+            inc0,
+            target_wall_offset_sec=0.10,
+            seq=1,
+            raw_offset_sec=0.10,
+            raw_offset_from_t0_sec=0.10,
+            incarnation_index=1,
+        )
+        del0 = ScheduledWorkflowDeletion(
+            target_wall_offset_sec=0.05,
+            seq=0,
+            raw_offset_sec=0.05,
+            raw_offset_from_t0_sec=0.05,
+            event_timestamp="",
+            object_kind="JobSet",
+            manifest_kind="JobSet",
+            manifest_api_version="jobset.x-k8s.io/v1alpha2",
+            name="wf-reuse",
+            applied_name="wf-reuse",
+            namespace=ns,
+            delete_reason="cancelled",
+            incarnation_index=0,
+            has_later_incarnation=True,
+        )
+        bundle = dataclasses.replace(
+            base,
+            scheduled_workflows=[inc0, inc1],
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=[del0],
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        fake_now = [1000.0]
+        wl_inc0 = (ns, "jobset-wf-reuse-11111")
+        wl_inc1 = (ns, "jobset-wf-reuse-22222")
+
+        def _fake_status(*_a, **_kw) -> ClusterStatusSnapshot:
+            elapsed = fake_now[0] - 1000.0
+            if elapsed < 0.05:
+                return ClusterStatusSnapshot(
+                    workloads_query_ok=True,
+                    workloads_admitted=1,
+                    present_workload_keys={wl_inc0},
+                )
+            if elapsed < 0.10:
+                return ClusterStatusSnapshot(workloads_query_ok=True)
+            if elapsed < 0.20:
+                return ClusterStatusSnapshot(
+                    workloads_query_ok=True,
+                    workloads_admitted=1,
+                    present_workload_keys={wl_inc1},
+                )
+            return ClusterStatusSnapshot(
+                workloads_query_ok=True,
+                workloads_finished=1,
+                present_workload_keys={wl_inc1},
+                finished_workload_keys={wl_inc1},
+            )
+
+        def _api_resp(m: str, p: str, _b: Any) -> tuple[int, bytes]:
+            elapsed = fake_now[0] - 1000.0
+            if m == "GET" and p == f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns}/workloads":
+                if elapsed < 0.06:
+                    return (
+                        200,
+                        json.dumps(
+                            {
+                                "items": [
+                                    {
+                                        "metadata": {
+                                            "name": wl_inc0[1],
+                                            "namespace": ns,
+                                            "ownerReferences": [{"kind": "JobSet", "name": "wf-reuse"}],
+                                        },
+                                        "status": {"conditions": [{"type": "Admitted", "status": "True"}]},
+                                    }
+                                ]
+                            }
+                        ).encode("utf-8"),
+                    )
+                return (200, b'{"items": []}')
+            if m == "GET" and p.endswith("/jobsets/wf-reuse") and 0.05 <= elapsed < 0.10:
+                return (404, b'{"code":404}')
+            return (200, b"{}")
+
+        mgr = _FakeMgr(responder=_api_resp)
+        with (
+            mock.patch.object(replay, "query_cluster_status", side_effect=_fake_status),
+            mock.patch("runner.replay.time.monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch("runner.replay.time.time", side_effect=lambda: fake_now[0]),
+            mock.patch("runner.replay.time.sleep", side_effect=lambda s: fake_now.__setitem__(0, fake_now[0] + max(0.01, float(s)))),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res = run_scenario_replay(
+                mgr=mgr,
+                bundle=bundle,
+                speedup=1.0,
+                max_run_seconds=2.0,
+                status_interval_sec=0.05,
+                wait_for_completion=True,
+            )
+        self.assertEqual(res.stop_reason, "completed")
+        self.assertLess(fake_now[0] - 1000.0, 1.0)
+
+    def test_r4_post_t0_podgroup_cancellation_deduplicated_and_unsubmitted_denominator(self) -> None:
+        """Cancelling a K-Pod PodGroup increments cancelled count once and tracks unsubmitted denominator."""
+        base = _load_bundle()
+        tmpl = base.scheduled_workflows[0]
+        ns = tmpl.namespace
+
+        def _make_pg_pods(pg_name: str, count: int, offset_sec: float, seq_start: int) -> list[Any]:
+            out = []
+            for idx in range(count):
+                pod_man = {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                        "name": f"{pg_name}-m{idx}",
+                        "namespace": ns,
+                        "labels": {
+                            "kueue.x-k8s.io/queue-name": tmpl.local_queue_name,
+                            "kueue.x-k8s.io/pod-group-name": pg_name,
+                            "kueue.x-k8s.io/pod-group-total-count": str(count),
+                        },
+                    },
+                    "spec": {"containers": [{"name": "c", "image": "pause"}]},
+                }
+                out.append(
+                    dataclasses.replace(
+                        tmpl,
+                        target_wall_offset_sec=offset_sec,
+                        seq=seq_start + idx,
+                        raw_offset_sec=offset_sec,
+                        raw_offset_from_t0_sec=offset_sec,
+                        object_kind="Pod",
+                        name=f"{pg_name}-m{idx}",
+                        pod_count=1,
+                        manifest=pod_man,
+                        incarnation_index=0,
+                    )
+                )
+            return out
+
+        def _make_pg_dels(pg_name: str, count: int, offset_sec: float, seq_start: int) -> list[ScheduledWorkflowDeletion]:
+            return [
+                ScheduledWorkflowDeletion(
+                    target_wall_offset_sec=offset_sec,
+                    seq=seq_start + idx,
+                    raw_offset_sec=offset_sec,
+                    raw_offset_from_t0_sec=offset_sec,
+                    event_timestamp="",
+                    object_kind="Pod",
+                    manifest_kind="Pod",
+                    manifest_api_version="v1",
+                    name=f"{pg_name}-m{idx}",
+                    applied_name=f"{pg_name}-m{idx}",
+                    namespace=ns,
+                    delete_reason="cancelled",
+                    incarnation_index=0,
+                    has_later_incarnation=False,
+                )
+                for idx in range(count)
+            ]
+
+        # Subtest A: 4-Pod PodGroup cancelled at 0.05s alongside 3 sibling Jobs finishing at 0.40s.
+        pg_items = _make_pg_pods("pg-four", 4, 0.0, seq_start=0)
+        siblings = [
+            dataclasses.replace(s, seq=10 + i)
+            for i, s in enumerate(_synth_items(tmpl, count=3, wall_gap=0.0, prefix="sib"))
+        ]
+        pg_dels = _make_pg_dels("pg-four", 4, 0.05, seq_start=0)
+        bundle_a = dataclasses.replace(
+            base,
+            scheduled_workflows=pg_items + siblings,
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=pg_dels,
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        fake_now_a = [1000.0]
+        sib_wls = {(ns, f"jobset-sib-{i:03d}-11111") for i in range(3)}
+        pg_wl = (ns, "pg-four")
+
+        def _status_a(*_a, **_kw) -> ClusterStatusSnapshot:
+            elapsed = fake_now_a[0] - 1000.0
+            if elapsed < 0.06:
+                present = set(sib_wls) | {pg_wl}
+                return ClusterStatusSnapshot(workloads_query_ok=True, workloads_admitted=4, present_workload_keys=present)
+            if elapsed < 0.40:
+                return ClusterStatusSnapshot(workloads_query_ok=True, workloads_admitted=3, present_workload_keys=set(sib_wls))
+            return ClusterStatusSnapshot(
+                workloads_query_ok=True,
+                workloads_finished=3,
+                present_workload_keys=set(sib_wls),
+                finished_workload_keys=set(sib_wls),
+            )
+
+        mgr_a = _FakeMgr()
+        with (
+            mock.patch.object(replay, "query_cluster_status", side_effect=_status_a),
+            mock.patch("runner.replay.time.monotonic", side_effect=lambda: fake_now_a[0]),
+            mock.patch("runner.replay.time.time", side_effect=lambda: fake_now_a[0]),
+            mock.patch("runner.replay.time.sleep", side_effect=lambda s: fake_now_a.__setitem__(0, fake_now_a[0] + max(0.01, float(s)))),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            res_a = run_scenario_replay(
+                mgr=mgr_a,
+                bundle=bundle_a,
+                speedup=1.0,
+                max_run_seconds=2.0,
+                status_interval_sec=0.05,
+                wait_for_completion=True,
+            )
+        self.assertEqual(res_a.stop_reason, "completed")
+        self.assertGreaterEqual(fake_now_a[0] - 1000.0, 0.40)
+
+        # Subtest B: Unsubmitted 4-Pod PodGroup (scheduled at 0.50s) alongside 1 fast Job finishing at 0.12s.
+        # Partial cancellation of 2 members at 0.04s keeps denominator=2; cancelling remaining 2 at 0.08s drops it to 1.
+        fast_job = _synth_items(tmpl, count=1, wall_gap=0.0, prefix="fast")[0]
+        unsub_pg = _make_pg_pods("pg-unsub", 4, 0.50, seq_start=10)
+        unsub_dels = _make_pg_dels("pg-unsub", 2, 0.04, seq_start=0) + [
+            dataclasses.replace(d, target_wall_offset_sec=0.08, raw_offset_sec=0.08, raw_offset_from_t0_sec=0.08, seq=2 + i)
+            for i, d in enumerate(_make_pg_dels("pg-unsub", 4, 0.08, seq_start=0)[2:])
+        ]
+        bundle_b = dataclasses.replace(
+            base,
+            scheduled_workflows=[fast_job] + unsub_pg,
+            scheduled_infra_events=[],
+            scheduled_workflow_updates=[],
+            scheduled_workflow_deletions=unsub_dels,
+            initial_workloads=[],
+            initial_deployments=[],
+            initial_pods=[],
+        )
+        fake_now_b = [2000.0]
+        fast_wl = (ns, "jobset-fast-000-11111")
+
+        def _status_b(*_a, **_kw) -> ClusterStatusSnapshot:
+            if fake_now_b[0] - 2000.0 < 0.12:
+                return ClusterStatusSnapshot(workloads_query_ok=True, workloads_admitted=1, present_workload_keys={fast_wl})
+            return ClusterStatusSnapshot(
+                workloads_query_ok=True,
+                workloads_finished=1,
+                present_workload_keys={fast_wl},
+                finished_workload_keys={fast_wl},
+            )
+
+        out_b = io.StringIO()
+        mgr_b = _FakeMgr()
+        with (
+            mock.patch.object(replay, "query_cluster_status", side_effect=_status_b),
+            mock.patch("runner.replay.time.monotonic", side_effect=lambda: fake_now_b[0]),
+            mock.patch("runner.replay.time.time", side_effect=lambda: fake_now_b[0]),
+            mock.patch("runner.replay.time.sleep", side_effect=lambda s: fake_now_b.__setitem__(0, fake_now_b[0] + max(0.01, float(s)))),
+            contextlib.redirect_stdout(out_b),
+        ):
+            res_b = run_scenario_replay(
+                mgr=mgr_b,
+                bundle=bundle_b,
+                speedup=1.0,
+                max_run_seconds=2.0,
+                status_interval_sec=0.03,
+                wait_for_completion=True,
+            )
+        self.assertEqual(res_b.stop_reason, "completed")
+        log_b = out_b.getvalue()
+        self.assertIn("done=0/2", log_b)
+        self.assertIn("done=1/1", log_b)
+
+    def test_r4_reset_reused_chamber_workloads_polls_queues_until_empty_and_warns_on_timeout(self) -> None:
+        """reset_reused_chamber_workloads polls LocalQueue/ClusterQueue/RF/Topology/Cohort until empty or warns."""
+        # Subtest A: Terminating LocalQueue & ClusterQueue clear on 2nd poll.
+        polls: dict[str, int] = {}
+
+        class _DrainingMgr(_FakeMgr):
+            def list_items(self, path: str, **_kw: Any) -> list[dict[str, Any]]:
+                if path == "/api/v1/namespaces":
+                    return [{"metadata": {"name": "team-a"}}]
+                polls[path] = polls.get(path, 0) + 1
+                if path in (
+                    "/apis/kueue.x-k8s.io/v1beta2/namespaces/team-a/localqueues",
+                    "/apis/kueue.x-k8s.io/v1beta2/clusterqueues",
+                ) and polls[path] == 1:
+                    return [{"metadata": {"name": "still-terminating"}}]
+                return []
+
+        err_a = io.StringIO()
+        with (
+            mock.patch("runner.replay.time.sleep") as sleep_mock,
+            contextlib.redirect_stderr(err_a),
+        ):
+            replay.reset_reused_chamber_workloads(
+                _DrainingMgr(),  # type: ignore[arg-type]
+                ["team-a"],
+                wait_timeout_sec=5.0,
+            )
+        self.assertGreaterEqual(polls.get("/apis/kueue.x-k8s.io/v1beta2/namespaces/team-a/localqueues", 0), 2)
+        self.assertGreaterEqual(polls.get("/apis/kueue.x-k8s.io/v1beta2/clusterqueues", 0), 2)
+        self.assertGreaterEqual(sleep_mock.call_count, 1)
+        self.assertEqual(err_a.getvalue(), "")
+
+        # Subtest B: Stuck ClusterQueue times out under small wait_timeout_sec and emits WARNING.
+        class _StuckMgr(_FakeMgr):
+            def list_items(self, path: str, **_kw: Any) -> list[dict[str, Any]]:
+                if path == "/api/v1/namespaces":
+                    return [{"metadata": {"name": "team-a"}}]
+                if path == "/apis/kueue.x-k8s.io/v1beta2/clusterqueues":
+                    return [{"metadata": {"name": "stuck-cq"}}]
+                return []
+
+        err_b = io.StringIO()
+        with contextlib.redirect_stderr(err_b):
+            replay.reset_reused_chamber_workloads(
+                _StuckMgr(),  # type: ignore[arg-type]
+                ["team-a"],
+                wait_timeout_sec=0.15,
+            )
+        self.assertIn("WARNING:", err_b.getvalue())
+        self.assertIn("clusterqueues", err_b.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

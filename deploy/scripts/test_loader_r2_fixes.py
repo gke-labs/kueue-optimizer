@@ -3292,6 +3292,145 @@ class TestRunnerLoaderR4Fixes(unittest.TestCase):
                     env={scraper_proc.HASH_SALT_ENV: "short-salt"},
                 )
 
+    def test_r4_override_workload_namespace_rewrites_default_t0_pods(self) -> None:
+        """Default-namespace t0 workload + Pod rewrite cleanly under override_workload_namespace."""
+        # Subtest A: Enriched trace (workloadName present on Pod).
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            p_enr = _pod_infra_ev(
+                "j-def-0",
+                ns="default",
+                placement="n2",
+                offset=0.0,
+                workload_name="job-j-def-abc12",
+                owner_kind="Job",
+                owner_name="j-def",
+            )
+            agg_pod = _pod_infra_ev("unmanaged-pods-n1", ns="infra-pods", placement="n1", offset=0.0, cpu="1")
+            agg_pod["payload"]["aggregatedPodCount"] = 2
+            kube_sys_pod = _pod_infra_ev("kube-dns-0", ns="kube-system", placement="n1", offset=0.0, cpu="1")
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [
+                    _node_ev("n1", cpu="16", mem="64Gi"),
+                    _node_ev("n2", cpu="16", mem="64Gi"),
+                    _ns_ev("default"),
+                    _rf_ev("rf1"),
+                    _cq_ev("cq1"),
+                    _lq_ev("lq1", "default", "cq1"),
+                    p_enr,
+                    agg_pod,
+                    kube_sys_pod,
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(
+                        _job_obj("j-def", ns="default", suspend=False, creation_off=-5.0),
+                        offset=0.0,
+                        wl_state="Admitted",
+                        lq="lq1",
+                    )
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [_exec_ev("job-j-def-abc12", "j-def", ns="default", offset=-4.0, lq="lq1")],
+            )
+            b_enr = load_scenario_bundle(sc_dir, skip_initial_offset=False, override_workload_namespace="team-x")
+            self.assertEqual(len(b_enr.initial_workloads), 1)
+            self.assertEqual(b_enr.initial_workloads[0].namespace, "team-x")
+            self.assertEqual([p.placement for p in b_enr.initial_workloads[0].pods], ["n2"])
+            self.assertEqual([p.namespace for p in b_enr.initial_workloads[0].pods], ["team-x"])
+            orig_ns_set = {
+                ip.manifest["metadata"]["annotations"].get("kueue-optimizer.gke.io/original-namespace")
+                for ip in b_enr.initial_pods
+            }
+            self.assertEqual(orig_ns_set, {"infra-pods", "kube-system"})
+
+        # Subtest B: Legacy unenriched trace (no workloadName/ownerName on Pod).
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            p_leg = _pod_infra_ev("j-def-abcde", ns="default", placement="n2", offset=0.0)
+            agg_pod = _pod_infra_ev("unmanaged-pods-n1", ns="infra-pods", placement="n1", offset=0.0, cpu="1")
+            agg_pod["payload"]["aggregatedPodCount"] = 2
+            kube_sys_pod = _pod_infra_ev("kube-dns-0", ns="kube-system", placement="n1", offset=0.0, cpu="1")
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [
+                    _node_ev("n1", cpu="16", mem="64Gi"),
+                    _node_ev("n2", cpu="16", mem="64Gi"),
+                    _ns_ev("default"),
+                    _rf_ev("rf1"),
+                    _cq_ev("cq1"),
+                    _lq_ev("lq1", "default", "cq1"),
+                    p_leg,
+                    agg_pod,
+                    kube_sys_pod,
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(
+                        _job_obj("j-def", ns="default", suspend=False, creation_off=-5.0),
+                        offset=0.0,
+                        wl_state="Admitted",
+                        lq="lq1",
+                    )
+                ],
+            )
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [_exec_ev("job-j-def-abc12", "j-def", ns="default", offset=-4.0, lq="lq1")],
+            )
+            b_leg = load_scenario_bundle(sc_dir, skip_initial_offset=False, override_workload_namespace="team-x")
+            self.assertEqual(len(b_leg.initial_workloads), 1)
+            self.assertEqual(b_leg.initial_workloads[0].namespace, "team-x")
+            self.assertEqual([p.placement for p in b_leg.initial_workloads[0].pods], ["n2"])
+            orig_names = {
+                ip.manifest["metadata"]["annotations"].get("kueue-optimizer.gke.io/original-name")
+                for ip in b_leg.initial_pods
+            }
+            self.assertNotIn("j-def-abcde", orig_names)
+            self.assertEqual(orig_names, {"unmanaged-pods-n1", "kube-dns-0"})
+
+    def test_r4_partition_admitted_candidates_supersedes_preempted_then_terminal_or_full_end(self) -> None:
+        """A t0 workload preempted and then FullExecution/Failed before effective_start_epoch is superseded."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp)
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [_node_ev("n1", cpu="16", mem="64Gi"), _ns_ev("ns1"), _rf_ev("rf1"), _cq_ev("cq1"), _lq_ev("lq1", "ns1", "cq1")],
+            )
+            _write_jsonl(
+                sc_dir / "workflows.json",
+                [
+                    _wf_ev(_job_obj("j-pre-full", suspend=False, creation_off=0.0), offset=0.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-pre-fail", suspend=False, creation_off=0.0), offset=0.0, wl_state="Admitted", lq="lq1"),
+                    _wf_ev(_job_obj("j-later", suspend=True), offset=40.0, wl_state="NotAdmitted", lq="lq1"),
+                ],
+            )
+            fail_ev = _exec_ev("wl-pf", "j-pre-fail", offset=20.0, ev_type="PartialExecution", duration_sec=5.0)
+            fail_ev["payload"]["interruptionReason"] = "Failed"
+            fail_ev["payload"]["preempted"] = False
+            _write_jsonl(
+                sc_dir / "execution-time.json",
+                [
+                    _exec_ev("wl-full", "j-pre-full", offset=0.0, ev_type="Admitted"),
+                    _exec_ev("wl-full", "j-pre-full", offset=10.0, ev_type="PartialExecution", duration_sec=5.0),
+                    _exec_ev("wl-full", "j-pre-full", offset=25.0, ev_type="FullExecution", duration_sec=10.0),
+                    _exec_ev("wl-pf", "j-pre-fail", offset=0.0, ev_type="Admitted"),
+                    _exec_ev("wl-pf", "j-pre-fail", offset=10.0, ev_type="PartialExecution", duration_sec=5.0),
+                    fail_ev,
+                    _exec_ev("wl-later", "j-later", offset=40.0, ev_type="FullExecution", duration_sec=10.0),
+                ],
+            )
+            bundle = load_scenario_bundle(sc_dir, skip_initial_offset=True)
+            self.assertEqual(bundle.initial_workloads, [])
+            self.assertEqual([w.name for w in bundle.scheduled_workflows], ["j-later"])
+
 
 if __name__ == "__main__":
     unittest.main()
