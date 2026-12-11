@@ -1817,10 +1817,12 @@ func (s *Scraper) maybePruneTombstonesLocked(now time.Time, mapLen int) {
 // scrapePeriodicOnly refreshes resources that do not have real-time watch loops,
 // prunes expired deletion tombstones, and syncs output logs.
 func (s *Scraper) scrapePeriodicOnly(ctx context.Context, now time.Time) {
+	prevScopeKey := s.namespaceScopeSelectorKey()
 	if s.shouldPeriodicScrapeKind("Configuration") {
 		s.scrapeKueueConfiguration(ctx, now)
 	}
-	if s.shouldPeriodicScrapeKind("Namespace") {
+	scopeChanged := s.namespaceScopeSelectorKey() != prevScopeKey
+	if s.shouldPeriodicScrapeKind("Namespace") || scopeChanged {
 		_, _ = s.scrapeNamespaces(ctx, now)
 	}
 	if s.shouldPeriodicScrapeKind("RuntimeClass") {
@@ -5795,17 +5797,28 @@ func (s *Scraper) namespaceInScope(ns string) bool {
 	return inScope
 }
 
-func (s *Scraper) logNamespaceScopeSelector(onlyIfChanged bool) {
-	s.mu.Lock()
+func (s *Scraper) namespaceScopeSelectorKeyLocked() (key, desc, source string) {
 	sel, source := s.effectiveNamespaceSelectorLocked()
-	desc := "<none>"
+	desc = "<none>"
 	if sel != nil {
 		desc = sel.String()
 		if desc == "" {
 			desc = "{}"
 		}
 	}
-	key := source + ":" + desc
+	return source + ":" + desc, desc, source
+}
+
+func (s *Scraper) namespaceScopeSelectorKey() string {
+	s.mu.Lock()
+	key, _, _ := s.namespaceScopeSelectorKeyLocked()
+	s.mu.Unlock()
+	return key
+}
+
+func (s *Scraper) logNamespaceScopeSelector(onlyIfChanged bool) {
+	s.mu.Lock()
+	key, desc, source := s.namespaceScopeSelectorKeyLocked()
 	if onlyIfChanged && s.lastLoggedScopeSelector == key {
 		s.mu.Unlock()
 		return
@@ -5923,6 +5936,9 @@ func (s *Scraper) ingestSimpleWorkflowEvent(spec simpleWorkflowEventSpec) {
 		s.mu.Unlock()
 		return
 	}
+	if spec.onLocked != nil {
+		spec.onLocked()
+	}
 	parentManaged := false
 	if spec.resolveParent != nil {
 		parentManaged, lq = spec.resolveParent(lq)
@@ -5960,9 +5976,6 @@ func (s *Scraper) ingestSimpleWorkflowEvent(spec simpleWorkflowEventSpec) {
 	if spec.watchType == watch.Deleted && s.isStaleWorkflowDeleteLocked(wfKey, rawUID) {
 		s.mu.Unlock()
 		return
-	}
-	if spec.onLocked != nil {
-		spec.onLocked()
 	}
 	existingWf, alreadyTracked := s.workflowStates[wfKey]
 	if spec.isInitialSync && !alreadyTracked && spec.isTerminal {

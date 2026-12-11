@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17655,4 +17656,339 @@ func TestScraperRunRemovesStaleReadyFileBeforeSync(t *testing.T) {
 	if _, err := os.Stat(readyPath); !os.IsNotExist(err) {
 		t.Fatalf("expected stale ReadyFile to be removed before Phase A, stat err=%v", err)
 	}
+}
+
+func TestSimpleWorkflowPreCheckRunsOnLockedBeforeParentCheck(t *testing.T) {
+	t0 := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
+
+	t.Run("out-of-order RayCluster before RayJob links child Pods to RayJob and Workload", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		rc := &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "rj-parent-raycluster-abcde",
+				Namespace:         "ai-lab",
+				UID:               "rc-uid-1",
+				CreationTimestamp: metav1.NewTime(t0),
+				OwnerReferences:   []metav1.OwnerReference{{APIVersion: rayv1.GroupVersion.String(), Kind: "RayJob", Name: "rj-parent", Controller: ptr.To(true)}},
+			},
+			Spec: rayv1.RayClusterSpec{
+				Suspend: ptr.To(false),
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: DefaultPauseImage}}},
+					},
+				},
+			},
+		}
+		rj := &rayv1.RayJob{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "rj-parent",
+				Namespace:         "ai-lab",
+				UID:               "rj-uid-1",
+				CreationTimestamp: metav1.NewTime(t0),
+				Labels:            map[string]string{KueueQueueLabel: "lq-a"},
+			},
+			Spec: rayv1.RayJobSpec{Suspend: false},
+		}
+		wl := &kueuev1beta2.Workload{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "rayjob-rj-parent-11111",
+				Namespace:         "ai-lab",
+				UID:               "wl-uid-rj",
+				CreationTimestamp: metav1.NewTime(t0),
+				OwnerReferences:   []metav1.OwnerReference{{APIVersion: rayv1.GroupVersion.String(), Kind: "RayJob", Name: "rj-parent", Controller: ptr.To(true)}},
+			},
+			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
+			Status: kueuev1beta2.WorkloadStatus{
+				Admission:  &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
+				Conditions: []metav1.Condition{{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))}},
+			},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "rj-parent-raycluster-abcde-head-xyz",
+				Namespace:         "ai-lab",
+				UID:               "pod-uid-rj",
+				CreationTimestamp: metav1.NewTime(t0.Add(2 * time.Second)),
+				Labels:            map[string]string{"ray.io/cluster": rc.Name, "ray.io/node-type": "head"},
+				OwnerReferences:   []metav1.OwnerReference{{APIVersion: rayv1.GroupVersion.String(), Kind: "RayCluster", Name: rc.Name, Controller: ptr.To(true)}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   "n1",
+				Containers: []corev1.Container{{Name: "ray-head", Image: DefaultPauseImage}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		// Out-of-order watch arrival: child RayCluster arrives before parent RayJob.
+		s.handleRayClusterWatchEventAt(watch.Added, rc, t0)
+		s.handleRayJobWatchEventAt(watch.Added, rj, t0.Add(time.Second), false)
+		s.handleWorkloadWatchEventAt(watch.Added, wl, t0.Add(2*time.Second))
+		s.handlePodWatchEventAt(watch.Added, pod, t0.Add(3*time.Second), false)
+
+		evs := readJSONLines[InfraEvent](t, mustReadFile(t, s.cfg.InfraFile))
+		if len(evs) != 1 || evs[0].Payload == nil {
+			t.Fatalf("expected 1 Pod InfraEvent, got %d: %+v", len(evs), evs)
+		}
+		plBytes, _ := json.Marshal(evs[0].Payload)
+		var pl ScrapedPodPayload
+		if err := json.Unmarshal(plBytes, &pl); err != nil {
+			t.Fatalf("unmarshal Pod payload: %v", err)
+		}
+		if pl.OwnerKind != "RayJob" || pl.OwnerName != "rj-parent" || pl.WorkloadName != "rayjob-rj-parent-11111" {
+			t.Fatalf("Pod linkage = (ownerKind=%q ownerName=%q workloadName=%q), want (RayJob, rj-parent, rayjob-rj-parent-11111)", pl.OwnerKind, pl.OwnerName, pl.WorkloadName)
+		}
+	})
+
+	t.Run("out-of-order Job before JobSet links child Pods to JobSet and Workload", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "js-parent-workers-0",
+				Namespace:         "ai-lab",
+				UID:               "job-uid-js",
+				CreationTimestamp: metav1.NewTime(t0),
+				OwnerReferences:   []metav1.OwnerReference{{APIVersion: jobsetv1alpha2.GroupVersion.String(), Kind: "JobSet", Name: "js-parent", Controller: ptr.To(true)}},
+			},
+			Spec: batchv1.JobSpec{
+				Suspend:  ptr.To(false),
+				Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}},
+			},
+		}
+		js := &jobsetv1alpha2.JobSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "js-parent",
+				Namespace:         "ai-lab",
+				UID:               "js-uid-1",
+				CreationTimestamp: metav1.NewTime(t0),
+				Labels:            map[string]string{KueueQueueLabel: "lq-a"},
+			},
+			Spec: jobsetv1alpha2.JobSetSpec{
+				Suspend: ptr.To(false),
+				ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+					Name: "workers",
+					Template: batchv1.JobTemplateSpec{
+						Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}}},
+					},
+				}},
+			},
+		}
+		wl := &kueuev1beta2.Workload{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "jobset-js-parent-11111",
+				Namespace:         "ai-lab",
+				UID:               "wl-uid-js",
+				CreationTimestamp: metav1.NewTime(t0),
+				OwnerReferences:   []metav1.OwnerReference{{APIVersion: jobsetv1alpha2.GroupVersion.String(), Kind: "JobSet", Name: "js-parent", Controller: ptr.To(true)}},
+			},
+			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
+			Status: kueuev1beta2.WorkloadStatus{
+				Admission:  &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
+				Conditions: []metav1.Condition{{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))}},
+			},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "js-parent-workers-0-0-abc",
+				Namespace:         "ai-lab",
+				UID:               "pod-uid-js",
+				CreationTimestamp: metav1.NewTime(t0.Add(2 * time.Second)),
+				Labels:            map[string]string{"batch.kubernetes.io/job-name": job.Name},
+				OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, Controller: ptr.To(true)}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   "n1",
+				Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		// Out-of-order watch arrival: child Job arrives before parent JobSet.
+		s.handleJobWatchEventAt(watch.Added, job, t0, false)
+		s.handleJobSetWatchEventAt(watch.Added, js, t0.Add(time.Second), false)
+		s.handleWorkloadWatchEventAt(watch.Added, wl, t0.Add(2*time.Second))
+		s.handlePodWatchEventAt(watch.Added, pod, t0.Add(3*time.Second), false)
+
+		evs := readJSONLines[InfraEvent](t, mustReadFile(t, s.cfg.InfraFile))
+		if len(evs) != 1 || evs[0].Payload == nil {
+			t.Fatalf("expected 1 Pod InfraEvent, got %d: %+v", len(evs), evs)
+		}
+		plBytes, _ := json.Marshal(evs[0].Payload)
+		var pl ScrapedPodPayload
+		if err := json.Unmarshal(plBytes, &pl); err != nil {
+			t.Fatalf("unmarshal Pod payload: %v", err)
+		}
+		if pl.OwnerKind != "JobSet" || pl.OwnerName != "js-parent" || pl.WorkloadName != "jobset-js-parent-11111" {
+			t.Fatalf("Pod linkage = (ownerKind=%q ownerName=%q workloadName=%q), want (JobSet, js-parent, jobset-js-parent-11111)", pl.OwnerKind, pl.OwnerName, pl.WorkloadName)
+		}
+	})
+
+	t.Run("Phase-A non-Kueue child Job and RayCluster watch.Deleted cleans map entries without leak", func(t *testing.T) {
+		nonKueueJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "nk-js-job-0",
+				Namespace:       "ai-lab",
+				UID:             "nk-job-uid",
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: jobsetv1alpha2.GroupVersion.String(), Kind: "JobSet", Name: "nk-js", Controller: ptr.To(true)}},
+			},
+			Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}}},
+		}
+		nonKueueRC := &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "nk-rj-rc",
+				Namespace:       "ai-lab",
+				UID:             "nk-rc-uid",
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: rayv1.GroupVersion.String(), Kind: "RayJob", Name: "nk-rj", Controller: ptr.To(true)}},
+			},
+			Spec: rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: DefaultPauseImage}}}},
+				},
+			},
+		}
+		rcUnstructured, err := runtime.DefaultUnstructuredConverter.ToUnstructured(nonKueueRC)
+		if err != nil {
+			t.Fatalf("to unstructured: %v", err)
+		}
+		rcU := &unstructured.Unstructured{Object: rcUnstructured}
+		rcU.SetGroupVersionKind(rayv1.GroupVersion.WithKind("RayCluster"))
+
+		kubeClient := kubefake.NewSimpleClientset(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ai-lab"}},
+			nonKueueJob,
+		)
+		scheme := runtime.NewScheme()
+		dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			rayClusterGVR: "RayClusterList",
+			rayJobGVR:     "RayJobList",
+			lwsGVR:        "LeaderWorkerSetList",
+		}, rcU)
+		s := newTestScraper(t, Config{}, kubeClient, kueuefake.NewSimpleClientset(), dynClient)
+
+		_ = s.collectInitialStartupPhaseA(context.Background())
+		s.mu.Lock()
+		gotJS := s.jobToJobSet["ai-lab/nk-js-job-0"]
+		gotRJ := s.rayClusterToRayJob["ai-lab/nk-rj-rc"]
+		s.mu.Unlock()
+		if gotJS != "nk-js" || gotRJ != "nk-rj" {
+			t.Fatalf("expected Phase A to index non-Kueue child links, got jobToJobSet=%q rayClusterToRayJob=%q", gotJS, gotRJ)
+		}
+
+		s.handleJobWatchEventAt(watch.Deleted, nonKueueJob, t0.Add(5*time.Second), false)
+		s.handleRayClusterWatchEventAt(watch.Deleted, nonKueueRC, t0.Add(5*time.Second))
+
+		s.mu.Lock()
+		_, leakedJob := s.jobToJobSet["ai-lab/nk-js-job-0"]
+		_, leakedRC := s.rayClusterToRayJob["ai-lab/nk-rj-rc"]
+		s.mu.Unlock()
+		if leakedJob || leakedRC {
+			t.Fatalf("expected Phase-A non-Kueue child entries deleted on watch.Deleted, got leakedJob=%v leakedRC=%v", leakedJob, leakedRC)
+		}
+	})
+}
+
+func TestScrapePeriodicOnlyRescrapesNamespacesWhenScopeSelectorChanges(t *testing.T) {
+	t0 := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
+
+	t.Run("broadening selector via ConfigMap update and reverting via deletion emits newly-in-scope Namespaces with active watch", func(t *testing.T) {
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
+			Data: map[string]string{
+				"controller_manager_config.yaml": "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nmanagedJobsNamespaceSelector:\n  matchLabels:\n    env: prod\n",
+			},
+		}
+		kubeClient := kubefake.NewSimpleClientset(
+			cm,
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-prod", ResourceVersion: "1", Labels: map[string]string{"env": "prod"}}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-staging", ResourceVersion: "2", Labels: map[string]string{"env": "staging"}}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-other", ResourceVersion: "3", Labels: map[string]string{"env": "other"}}},
+		)
+		s := newTestScraper(t, Config{
+			KueueNamespace:     DefaultKueueNamespace,
+			KueueConfigMapName: DefaultKueueConfigMapName,
+		}, kubeClient, kueuefake.NewSimpleClientset(), nil)
+
+		ctx := context.Background()
+		s.scrapeOnceAt(ctx, t0, nil)
+		s.setWatchActive("Namespace", true)
+
+		seenNamespaces := func() map[string]bool {
+			out := map[string]bool{}
+			for _, ev := range readJSONLines[InfraEvent](t, mustReadFile(t, s.cfg.InfraFile)) {
+				if ev.Payload == nil {
+					continue
+				}
+				if m, ok := ev.Payload.(map[string]any); ok && m["kind"] == "Namespace" {
+					meta, _ := m["metadata"].(map[string]any)
+					if name, _ := meta["name"].(string); name != "" {
+						out[name] = true
+					}
+				}
+			}
+			return out
+		}
+		initial := seenNamespaces()
+		if !initial["ns-prod"] || initial["ns-staging"] || initial["ns-other"] {
+			t.Fatalf("unexpected initial Namespaces: %v", initial)
+		}
+
+		// 1. Broaden managedJobsNamespaceSelector to include env in [prod, staging].
+		cmUpdated := cm.DeepCopy()
+		cmUpdated.Data["controller_manager_config.yaml"] = "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nmanagedJobsNamespaceSelector:\n  matchExpressions:\n    - key: env\n      operator: In\n      values: [prod, staging]\n"
+		if _, err := kubeClient.CoreV1().ConfigMaps(DefaultKueueNamespace).Update(ctx, cmUpdated, metav1.UpdateOptions{}); err != nil {
+			t.Fatalf("update ConfigMap: %v", err)
+		}
+		s.scrapePeriodicOnly(ctx, t0.Add(10*time.Second))
+
+		afterBroaden := seenNamespaces()
+		if !afterBroaden["ns-staging"] {
+			t.Fatalf("expected newly-in-scope ns-staging emitted after selector broadened, got %v", afterBroaden)
+		}
+		if afterBroaden["ns-other"] {
+			t.Fatalf("expected out-of-scope ns-other not emitted yet, got %v", afterBroaden)
+		}
+
+		// 2. Delete ConfigMap so scope reverts to Kueue default (including ns-other).
+		if err := kubeClient.CoreV1().ConfigMaps(DefaultKueueNamespace).Delete(ctx, DefaultKueueConfigMapName, metav1.DeleteOptions{}); err != nil {
+			t.Fatalf("delete ConfigMap: %v", err)
+		}
+		s.scrapePeriodicOnly(ctx, t0.Add(20*time.Second))
+
+		afterDelete := seenNamespaces()
+		if !afterDelete["ns-other"] {
+			t.Fatalf("expected ns-other emitted after ConfigMap deletion reverted scope selector to default, got %v", afterDelete)
+		}
+	})
+
+	t.Run("unchanged selector with active Namespace watch does not trigger extra Namespace list", func(t *testing.T) {
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
+			Data: map[string]string{
+				"controller_manager_config.yaml": "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nmanagedJobsNamespaceSelector:\n  matchLabels:\n    env: prod\n",
+			},
+		}
+		kubeClient := kubefake.NewSimpleClientset(
+			cm,
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-prod", ResourceVersion: "1", Labels: map[string]string{"env": "prod"}}},
+		)
+		s := newTestScraper(t, Config{
+			KueueNamespace:     DefaultKueueNamespace,
+			KueueConfigMapName: DefaultKueueConfigMapName,
+		}, kubeClient, kueuefake.NewSimpleClientset(), nil)
+
+		ctx := context.Background()
+		s.scrapeOnceAt(ctx, t0, nil)
+		s.setWatchActive("Namespace", true)
+
+		var nsListCalls atomic.Int32
+		kubeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			nsListCalls.Add(1)
+			return false, nil, nil
+		})
+
+		s.scrapePeriodicOnly(ctx, t0.Add(10*time.Second))
+		if got := nsListCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 Namespace list calls when selector is unchanged and watch is active, got %d", got)
+		}
+	})
 }
