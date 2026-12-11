@@ -41,9 +41,9 @@ import (
 
 func TestParseAndValidateAllowPlainLabels(t *testing.T) {
 	validCases := []struct {
-		pattern   string
-		match     []string
-		noMatch   []string
+		pattern string
+		match   []string
+		noMatch []string
 	}{
 		{
 			pattern: "pool",
@@ -267,11 +267,11 @@ func TestLabelAllowlistNoBlanketDomainExemption(t *testing.T) {
 	// Without --full-anonymization, entity-ref labels (queue-name, kubernetes.io/metadata.name) must match
 	// plain LocalQueue/Namespace names instead of being hashed to h-....
 	podLabels := SanitizeLabels(map[string]string{
-		KueueQueueLabel:                 "team-lq",
-		"kubernetes.io/metadata.name":   "team-ns",
+		KueueQueueLabel:                   "team-lq",
+		"kubernetes.io/metadata.name":     "team-ns",
 		"hnc.x-k8s.io/included-namespace": "true",
 		"team-a.tree.hnc.x-k8s.io/depth":  "1",
-		"topology.kubernetes.io/zone":   "us-central1-a",
+		"topology.kubernetes.io/zone":     "us-central1-a",
 	}, h)
 	if podLabels[KueueQueueLabel] != "team-lq" {
 		t.Errorf("queue-name = %q, want plain 'team-lq' without --full-anonymization", podLabels[KueueQueueLabel])
@@ -386,11 +386,11 @@ func TestHashLabelKeysConsistencyAcrossAllObjects(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "gpu-node-01",
 			Labels: map[string]string{
-				"kubernetes.io/hostname": "gpu-node-01",
-				fabricKey:                "block-alpha",
-				rackKey:                  "rack-01",
-				apexKey:                  "internal-v1",
-				subAllowKey:              "gpu-high",
+				"kubernetes.io/hostname":      "gpu-node-01",
+				fabricKey:                     "block-alpha",
+				rackKey:                       "rack-01",
+				apexKey:                       "internal-v1",
+				subAllowKey:                   "gpu-high",
 				"topology.kubernetes.io/zone": "secret-zone-1",
 			},
 		},

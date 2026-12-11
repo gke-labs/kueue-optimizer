@@ -269,11 +269,17 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		return Config{}, 0, 0, fmt.Errorf("invalid --duration %s: must be >= 0", duration)
 	}
 
-	if math.IsNaN(qps) || math.IsInf(qps, 0) {
+	if math.IsNaN(qps) || math.IsInf(qps, 0) || qps <= 0 || qps > math.MaxFloat32 {
 		if errOut != nil {
-			_, _ = fmt.Fprintf(errOut, "Invalid --qps %v: must be a finite number\n", qps)
+			_, _ = fmt.Fprintf(errOut, "Invalid --qps %v: must be a finite number > 0 and <= %g\n", qps, float64(math.MaxFloat32))
 		}
-		return Config{}, 0, 0, fmt.Errorf("invalid --qps %v: must be a finite number", qps)
+		return Config{}, 0, 0, fmt.Errorf("invalid --qps %v: must be a finite number > 0 and <= %g", qps, float64(math.MaxFloat32))
+	}
+	if burst <= 0 {
+		if errOut != nil {
+			_, _ = fmt.Fprintf(errOut, "Invalid --burst %d: must be > 0\n", burst)
+		}
+		return Config{}, 0, 0, fmt.Errorf("invalid --burst %d: must be > 0", burst)
 	}
 
 	hashEnabled := hashNames || sha256Names || fullAnonymization
@@ -526,7 +532,7 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	b.WriteString("Objects Being Scraped:\n")
 	b.WriteString("  - Namespace Scope                                        : Only namespaces matching Kueue's managedJobsNamespaceSelector (default: all except kube-system and the Kueue namespace) are scraped; other namespaces contribute only anonymous per-node usage totals\n")
 	b.WriteString("  - Nodes (v1/Node)                                        : Sanitized scheduling-relevant spec & status (watch)\n")
-	b.WriteString("  - Namespaces (v1/Namespace)                              : Sanitized object information without status (periodic)\n")
+	b.WriteString("  - Namespaces (v1/Namespace)                              : Sanitized object information without status (watch)\n")
 	b.WriteString("  - RuntimeClasses (node.k8s.io/v1)                        : Sanitized object information without status (periodic)\n")
 	b.WriteString("  - PriorityClasses (scheduling.k8s.io/v1)                 : Sanitized object information without description/status (periodic)\n")
 	b.WriteString("  - Kueue Configuration (config.kueue.x-k8s.io/v1beta2)    : Scheduling policy only (including MultiKueue dispatcher/origin/timeouts; periodic)\n")
@@ -558,7 +564,7 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	b.WriteString(fmt.Sprintf("      * Command line / container image : Replaced with pause container (%s) and command cleared\n", cfg.PauseImage))
 	b.WriteString("      * Command line arguments         : Omitted (args, Ray entrypoint/runtimeEnvYAML/rayStartParams cleared)\n")
 	b.WriteString("      * Probes & lifecycle hooks       : Omitted (livenessProbe, readinessProbe, startupProbe, lifecycle)\n")
-	b.WriteString("      * Pod identity & network names   : Omitted (serviceAccountName, serviceAccount, hostname, hostnameOverride, subdomain, hostAliases, dnsConfig, JobSet network.subdomain, HeadService loadBalancerClass)\n")
+	b.WriteString("      * Pod identity & network names   : Omitted (serviceAccountName, serviceAccount, hostname, hostnameOverride, subdomain, hostAliases, dnsConfig, evictionResponders, JobSet network.subdomain, RayCluster scaleStrategy/labelRefs/HeadService.status/loadBalancerClass)\n")
 	b.WriteString("      * Volumes                        : Omitted (volumes, volumeMounts, volumeDevices, volumeClaimTemplates, volumeClaimPolicies)\n")
 	b.WriteString("      * Secrets                        : Omitted (imagePullSecrets, secret volumes/env)\n")
 	b.WriteString("      * Environment variables          : Omitted (env, envFrom)\n")
@@ -729,7 +735,7 @@ func runMain(args []string, stdout, stderr io.Writer, getenv func(string) string
 	}
 
 	if cfg.DictionaryFile != "" {
-		dictCount := len(DictionaryEntries(scraper.hasher))
+		dictCount := DictionaryLen(scraper.hasher)
 		_, _ = fmt.Fprintf(
 			stdout,
 			"\nScraper finished cleanly. Events recorded: %s=%d, %s=%d, %s=%d (dictionary=%s, entries=%d)\n",

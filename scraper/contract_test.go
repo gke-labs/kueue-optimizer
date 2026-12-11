@@ -132,12 +132,16 @@ func TestSchemaContractParity(t *testing.T) {
 			input[key] = "true"
 		}
 		input[KueuePodSetRequiredTopologyAnnot] = "rack"
+		input["kueue.x-k8s.io/admission-gated-by"] = "acme.io/quota-approval,corp.example.com/gate"
 
 		filtered := FilterAnnotations(input, NewNoopHasher())
 		for _, key := range schemaContract.LeakedRuntimeAnnotations {
 			if _, ok := filtered[key]; ok {
 				t.Errorf("FilterAnnotations failed to strip leaked runtime annotation %q", key)
 			}
+		}
+		if _, ok := filtered["kueue.x-k8s.io/admission-gated-by"]; ok {
+			t.Errorf("FilterAnnotations failed to strip kueue.x-k8s.io/admission-gated-by")
 		}
 		if got := filtered[KueuePodSetRequiredTopologyAnnot]; got != "rack" {
 			t.Errorf("FilterAnnotations dropped benign annotation %q: got %q, want %q",
