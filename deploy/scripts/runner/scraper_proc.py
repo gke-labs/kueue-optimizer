@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import os
@@ -130,11 +130,22 @@ def start_cluster_scraper(
     interval_sec: float | str,
     hash_names: bool = False,
     full_anonymization: bool = False,
+    hash_all_labels: bool = False,
+    hash_label_keys: bool = False,
+    allow_plain_labels: Sequence[str] = (),
     dictionary_file: str | Path | None = None,
     cluster_name: str = "",
     env: Mapping[str, str] | None = None,
 ) -> ClusterScraper:
     """Clear stale trace files in `output_dir` and start one `cluster-scraper` writing into it."""
+    raw_allow = list(allow_plain_labels)
+    allow_entries = [str(entry).strip() for entry in raw_allow if str(entry).strip()]
+    allowlist_requested = bool(hash_all_labels or hash_label_keys or raw_allow)
+    if allowlist_requested and not (hash_names or full_anonymization):
+        raise ValueError(
+            "--scrape-hash-all-labels, --scrape-allow-plain-labels, and --scrape-hash-label-keys "
+            "require --scrape-hash-names or --scrape-full-anonymization"
+        )
     dict_path: Path | None = None
     if dictionary_file is not None and str(dictionary_file).strip():
         if not (hash_names or full_anonymization):
@@ -166,6 +177,12 @@ def start_cluster_scraper(
         cmd.append("--full-anonymization")
     elif hash_names:
         cmd.append("--hash-names")
+    if hash_all_labels or (raw_allow and not allow_entries and not hash_label_keys):
+        cmd.append("--hash-all-labels")
+    if hash_label_keys:
+        cmd.append("--hash-label-keys")
+    for entry in allow_entries:
+        cmd.extend(["--allow-plain-labels", entry])
     if dict_path is not None:
         cmd.extend(["--dictionary-file", str(dict_path)])
     ready_fd, ready_raw = tempfile.mkstemp(
@@ -417,3 +434,33 @@ def stop_cluster_scrapers(
                         pass
         if reap_system_exit is not None and pending_system_exit is None:
             raise reap_system_exit
+
+
+def check_scraper_exit_codes(scrapers: Iterable[ClusterScraper]) -> None:
+    """Raise RuntimeError if any stopped `cluster-scraper` process exited with a non-zero exit code."""
+    failures: list[str] = []
+    for scraper in scrapers:
+        rc = scraper.proc.poll()
+        if not isinstance(rc, int) or isinstance(rc, bool) or rc == 0:
+            continue
+        log_path = scraper.output_dir / "scraper.log"
+        detail = ""
+        try:
+            if log_path.is_file():
+                lines = [
+                    ln.strip()
+                    for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if ln.strip()
+                ]
+                for ln in reversed(lines):
+                    low = ln.lower()
+                    if "terminated with error" in low or "error" in low:
+                        detail = f" ({ln})"
+                        break
+                if not detail and lines:
+                    detail = f" ({lines[-1]})"
+        except OSError:
+            pass
+        failures.append(f"cluster-scraper ({scraper.output_dir}) exited with code {rc}{detail}; inspect {log_path}")
+    if failures:
+        raise RuntimeError("; ".join(failures))

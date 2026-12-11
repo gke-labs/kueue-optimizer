@@ -15,7 +15,7 @@
 - **Title**: `Deployment` Scale-Up (`2 -> 6` Replicas) Capped at `8`-TPU `ClusterQueue` Ceiling (Twin of st81)
 - **Primary Verification Target**: Direct A/B twin of `st81` halving `ClusterQueue` quota from `16` to `8` TPUs: `ScaleUp 2 -> 6` at `t=+10s` admits `2` new replicas (`4/6` running = `8/8` TPUs) while holding exact `2` excess replica `Workload`s gated in `LocalQueue` (`pending=2`, `Unadmitted: 2`)
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st82` (`--namespace kueue-optimizer-chamber-st82`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16482` | Prometheus `19129` (collision-free across all 98 scenarios `st01`–`st98`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16482` | Prometheus `19129` (collision-free across all 101 scenarios `st01`–`st101`)
 - **Mandatory Paired Counterpart(s)**: [`st81-deployment-scale-up-headroom`](../st81-deployment-scale-up-headroom/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st98`) and non-overlapping port pair (`16401/19048` .. `16498/19145`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st101`) and non-overlapping port pair (`16401/19048` .. `16501/19148`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST82 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st82' (API port 16482, Prom port 19129):

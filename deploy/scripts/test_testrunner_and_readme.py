@@ -7492,7 +7492,7 @@ class ReadmeGeneratorAndSelfTestIntegrityTests(unittest.TestCase):
     def test_g5_g6_g7_self_test_agents_count_st21_no_fair_sharing_and_asymmetric_limits(self) -> None:
         suite_dir = REPO_ROOT / "testscenarios" / "self-tests"
         sc_dirs = sorted(p for p in suite_dir.iterdir() if p.is_dir() and p.name.startswith("st"))
-        self.assertEqual(len(sc_dirs), 98)
+        self.assertEqual(len(sc_dirs), 101)
 
         # G5: No hardcoded "all 45 scenarios" or "st01–st45" in generated per-scenario AGENTS.md files.
         for sc_dir in sc_dirs:
@@ -7500,7 +7500,7 @@ class ReadmeGeneratorAndSelfTestIntegrityTests(unittest.TestCase):
             self.assertNotIn("all 45 scenarios", agents_txt, sc_dir.name)
             self.assertNotIn("`st01`–`st45`", agents_txt, sc_dir.name)
             self.assertNotIn("16445/19092", agents_txt, sc_dir.name)
-            self.assertIn("all 98 scenarios `st01`–`st98`", agents_txt, sc_dir.name)
+            self.assertIn("all 101 scenarios `st01`–`st101`", agents_txt, sc_dir.name)
 
         # G6: st21 explicitly disables global Fair Sharing via Configuration + --no-fair-sharing.
         st21_dir = suite_dir / "st21-no-fair-sharing-fcfs-hogging"
@@ -9434,6 +9434,345 @@ class TestFullAnonymizationAndDictionary(unittest.TestCase):
             self.assertEqual(len(ab.scheduled_workflows), 1)
             self.assertEqual(ab.scheduled_workflows[0].namespace, h_ns)
             self.assertEqual(round(ab.scheduled_workflows[0].execution_duration_sec, 1), 11.0)
+
+    def test_label_allowlist_and_key_hashing_flags_exit_check_and_scenarios(self) -> None:
+        import contextlib
+        import io
+        from runner import scraper_proc
+        from runner.validation import _prepare_node_manifest
+
+        parser = testrunner.build_arg_parser()
+        good_argv = [
+            "testscenarios/demo",
+            "--scrape-output-dir",
+            "/tmp/out-dir",
+            "--scrape-full-anonymization",
+            "--scrape-hash-all-labels",
+            "--scrape-hash-label-keys",
+            "--scrape-allow-plain-labels",
+            "hnc.x-k8s.io/*",
+            "--scrape-allow-plain-labels",
+            "*.public.example.com/*",
+        ]
+        parsed = parser.parse_args(good_argv)
+        self.assertTrue(parsed.scrape_hash_all_labels)
+        self.assertTrue(parsed.scrape_hash_label_keys)
+        self.assertEqual(parsed.scrape_allow_plain_labels, ["hnc.x-k8s.io/*", "*.public.example.com/*"])
+        for is_mk in (False, True):
+            testrunner._validate_mode_and_cleanup_flags(parsed, parser, good_argv, is_multikueue=is_mk)
+
+        # Reject allowlist/key-hashing flags without --scrape-output-dir or without hashing enabled.
+        for bad_argv in (
+            ["testscenarios/demo", "--scrape-full-anonymization", "--scrape-hash-all-labels"],
+            ["testscenarios/demo", "--scrape-full-anonymization", "--scrape-hash-label-keys"],
+            ["testscenarios/demo", "--scrape-full-anonymization", "--scrape-allow-plain-labels", "hnc.x-k8s.io/*"],
+            ["testscenarios/demo", "--scrape-output-dir", "/tmp/out", "--scrape-hash-all-labels"],
+            ["testscenarios/demo", "--scrape-output-dir", "/tmp/out", "--scrape-hash-label-keys"],
+            ["testscenarios/demo", "--scrape-output-dir", "/tmp/out", "--scrape-allow-plain-labels", "hnc.x-k8s.io/*"],
+        ):
+            bad_parsed = parser.parse_args(bad_argv)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                testrunner._validate_mode_and_cleanup_flags(bad_parsed, parser, bad_argv, is_multikueue=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            with self.assertRaisesRegex(ValueError, "require --scrape-hash-names or --scrape-full-anonymization"):
+                scraper_proc.start_cluster_scraper(
+                    Path("cluster-scraper"),
+                    Path("kwok.kubeconfig"),
+                    out_dir,
+                    interval_sec="10s",
+                    hash_label_keys=True,
+                )
+
+            captured_cmds: list[list[str]] = []
+
+            def fake_popen(cmd: list[str], **_kwargs: object) -> mock.MagicMock:
+                captured_cmds.append(list(cmd))
+                proc = mock.MagicMock()
+                proc.poll.return_value = 0
+                return proc
+
+            with mock.patch("runner.scraper_proc.subprocess.Popen", side_effect=fake_popen):
+                cs = scraper_proc.start_cluster_scraper(
+                    Path("cluster-scraper"),
+                    Path("kwok.kubeconfig"),
+                    out_dir,
+                    interval_sec="10s",
+                    full_anonymization=True,
+                    hash_all_labels=True,
+                    hash_label_keys=True,
+                    allow_plain_labels=["hnc.x-k8s.io/*", "*.public.example.com/*"],
+                )
+            try:
+                cmd = captured_cmds[-1]
+                self.assertIn("--full-anonymization", cmd)
+                self.assertIn("--hash-all-labels", cmd)
+                self.assertIn("--hash-label-keys", cmd)
+                allow_args = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--allow-plain-labels"]
+                self.assertEqual(allow_args, ["hnc.x-k8s.io/*", "*.public.example.com/*"])
+                scraper_proc.check_scraper_exit_codes([cs])
+            finally:
+                cs.log_fh.close()
+                if cs.ready_file is not None:
+                    cs.ready_file.unlink(missing_ok=True)
+
+            # Non-zero exit code raises RuntimeError with log context.
+            fail_dir = Path(tmp) / "fail"
+            fail_dir.mkdir()
+            (fail_dir / "scraper.log").write_text(
+                "Scraper terminated with error: nodeAffinity uses Gt operator on non-allowlisted label key \"hw.example.com/gpu-gen\"\n",
+                encoding="utf-8",
+            )
+            fail_proc = mock.MagicMock()
+            fail_proc.poll.return_value = 1
+            fail_handle = scraper_proc.ClusterScraper(output_dir=fail_dir, proc=fail_proc, log_fh=io.StringIO())
+            with self.assertRaisesRegex(RuntimeError, "exited with code 1.*nodeAffinity uses Gt"):
+                scraper_proc.check_scraper_exit_codes([fail_handle])
+
+            # _prepare_node_manifest preserves hashed 'type' label in value-only allowlist mode.
+            hashed_type_node = _prepare_node_manifest(
+                {
+                    "apiVersion": "v1",
+                    "kind": "Node",
+                    "metadata": {
+                        "name": "h-00000000000000000000000000000001",
+                        "labels": {
+                            "type": "h-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "kubernetes.io/hostname": "h-00000000000000000000000000000001",
+                        },
+                    },
+                    "status": {"allocatable": {"cpu": "8", "memory": "32Gi", "pods": "110"}},
+                },
+                0,
+            )
+            self.assertEqual(hashed_type_node["metadata"]["labels"]["type"], "h-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            self.assertEqual(hashed_type_node["metadata"]["annotations"]["kwok.x-k8s.io/node"], "fake")
+
+            # New self-test scenarios st99-st101 load cleanly with expected structure.
+            scenarios_root = REPO_ROOT / "testscenarios" / "self-tests"
+            b99 = testrunner.load_scenario_bundle(
+                scenarios_root / "st99-label-allowlist-hnc-and-selector-key-hashing",
+                missing_duration_policy="error",
+            )
+            self.assertEqual(len(b99.nodes), 8)
+            self.assertEqual(len(b99.scheduled_workflows), 6)
+            self.assertEqual(sorted(b99.cluster_queue_names), ["cq-hnc-alpha", "cq-hnc-beta"])
+
+            b100 = testrunner.load_scenario_bundle(
+                scenarios_root / "st100-label-key-hashing-tas-topology-and-annotations",
+                skip_initial_offset=False,
+                missing_duration_policy="error",
+            )
+            self.assertEqual(len(b100.nodes), 8)
+            self.assertEqual(len(b100.initial_workloads), 1)
+            self.assertEqual(len(b100.scheduled_workflows), 5)
+
+            b101 = testrunner.load_scenario_bundle(
+                scenarios_root / "st101-label-allowlist-node-affinity-gt-lt-validation",
+                missing_duration_policy="error",
+            )
+            self.assertEqual(len(b101.nodes), 8)
+            self.assertEqual(len(b101.scheduled_workflows), 8)
+
+            # Synthetic k-<32hex> label-key-anonymized TAS bundle loads cleanly.
+            k_dir = Path(tmp) / "key-hashed-tas"
+            k_dir.mkdir()
+            t0 = "2026-09-01T00:00:00Z"
+            t1 = "2026-09-01T00:00:01Z"
+            t11 = "2026-09-01T00:00:11Z"
+            k_rack = "k-11111111111111111111111111111111"
+            h_node = "h-22222222222222222222222222222222"
+            h_ns = "h-33333333333333333333333333333333"
+            h_rf = "h-44444444444444444444444444444444"
+            h_topo = "h-55555555555555555555555555555555"
+            h_cq = "h-66666666666666666666666666666666"
+            h_lq = "h-77777777777777777777777777777777"
+            h_job = "h-88888888888888888888888888888888"
+            h_wl = "h-99999999999999999999999999999999"
+            h_rack_val = "h-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            def _write_jsonl(path: Path, events: list[dict[str, object]]) -> None:
+                path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+            _write_jsonl(
+                k_dir / "infra.json",
+                [
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "payload": {
+                            "apiVersion": "v1",
+                            "kind": "Node",
+                            "metadata": {
+                                "name": h_node,
+                                "labels": {"kubernetes.io/hostname": h_node, k_rack: h_rack_val},
+                            },
+                            "status": {
+                                "capacity": {"cpu": "16", "memory": "64Gi", "google.com/tpu": "4", "pods": "110"},
+                                "allocatable": {"cpu": "16", "memory": "64Gi", "google.com/tpu": "4", "pods": "110"},
+                            },
+                        },
+                    },
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "payload": {
+                            "apiVersion": "v1",
+                            "kind": "Namespace",
+                            "metadata": {"name": h_ns, "labels": {"kubernetes.io/metadata.name": h_ns}},
+                        },
+                    },
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "payload": {
+                            "apiVersion": "kueue.x-k8s.io/v1beta2",
+                            "kind": "Topology",
+                            "metadata": {"name": h_topo},
+                            "spec": {"levels": [{"nodeLabel": k_rack}, {"nodeLabel": "kubernetes.io/hostname"}]},
+                        },
+                    },
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "payload": {
+                            "apiVersion": "kueue.x-k8s.io/v1beta2",
+                            "kind": "ResourceFlavor",
+                            "metadata": {"name": h_rf},
+                            "spec": {"topologyName": h_topo, "nodeLabels": {k_rack: h_rack_val}},
+                        },
+                    },
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "payload": {
+                            "apiVersion": "kueue.x-k8s.io/v1beta2",
+                            "kind": "ClusterQueue",
+                            "metadata": {"name": h_cq},
+                            "spec": {
+                                "namespaceSelector": {},
+                                "resourceGroups": [
+                                    {
+                                        "coveredResources": ["cpu", "memory", "google.com/tpu"],
+                                        "flavors": [
+                                            {
+                                                "name": h_rf,
+                                                "resources": [
+                                                    {"name": "cpu", "nominalQuota": "16"},
+                                                    {"name": "memory", "nominalQuota": "64Gi"},
+                                                    {"name": "google.com/tpu", "nominalQuota": "4"},
+                                                ],
+                                            }
+                                        ],
+                                    }
+                                ],
+                            },
+                        },
+                    },
+                    {
+                        "timestamp": t0,
+                        "eventType": "New",
+                        "payload": {
+                            "apiVersion": "kueue.x-k8s.io/v1beta2",
+                            "kind": "LocalQueue",
+                            "metadata": {"name": h_lq, "namespace": h_ns},
+                            "spec": {"clusterQueue": h_cq},
+                        },
+                    },
+                ],
+            )
+            _write_jsonl(
+                k_dir / "workflows.json",
+                [
+                    {
+                        "timestamp": t1,
+                        "eventType": "New",
+                        "workloadState": "NotAdmitted",
+                        "payload": {
+                            "objectKind": "Job",
+                            "name": h_job,
+                            "namespace": h_ns,
+                            "creationTime": t1,
+                            "localQueueName": h_lq,
+                            "object": {
+                                "apiVersion": "batch/v1",
+                                "kind": "Job",
+                                "metadata": {
+                                    "name": h_job,
+                                    "namespace": h_ns,
+                                    "labels": {"kueue.x-k8s.io/queue-name": h_lq},
+                                },
+                                "spec": {
+                                    "suspend": True,
+                                    "parallelism": 1,
+                                    "completions": 1,
+                                    "template": {
+                                        "metadata": {"annotations": {"kueue.x-k8s.io/podset-required-topology": k_rack}},
+                                        "spec": {
+                                            "containers": [
+                                                {
+                                                    "name": "h-cccccccccccccccccccccccccccccccc",
+                                                    "image": "registry.k8s.io/pause:3.10",
+                                                    "resources": {"requests": {"cpu": "4", "memory": "16Gi", "google.com/tpu": "4"}},
+                                                }
+                                            ]
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    }
+                ],
+            )
+            _write_jsonl(
+                k_dir / "execution-time.json",
+                [
+                    {
+                        "timestamp": t1,
+                        "eventType": "Admitted",
+                        "workloadState": "Admitted",
+                        "payload": {
+                            "workloadName": h_wl,
+                            "namespace": h_ns,
+                            "ownerKind": "Job",
+                            "ownerName": h_job,
+                            "localQueueName": h_lq,
+                            "clusterQueueName": h_cq,
+                            "creationTime": t1,
+                            "admittedTime": t1,
+                        },
+                    },
+                    {
+                        "timestamp": t11,
+                        "eventType": "FullExecution",
+                        "workloadState": "Admitted",
+                        "payload": {
+                            "executionType": "Full",
+                            "workloadName": h_wl,
+                            "namespace": h_ns,
+                            "ownerKind": "Job",
+                            "ownerName": h_job,
+                            "localQueueName": h_lq,
+                            "clusterQueueName": h_cq,
+                            "creationTime": t1,
+                            "admittedTime": t1,
+                            "endTime": t11,
+                            "executionDurationSeconds": 10.0,
+                            "executionDuration": "10s",
+                        },
+                    },
+                ],
+            )
+            kb = testrunner.load_scenario_bundle(k_dir, missing_duration_policy="error")
+            self.assertEqual(len(kb.nodes), 1)
+            self.assertEqual(kb.nodes[0]["metadata"]["labels"][k_rack], h_rack_val)
+            self.assertEqual(len(kb.scheduled_workflows), 1)
+            self.assertEqual(
+                kb.scheduled_workflows[0].manifest["spec"]["template"]["metadata"]["annotations"][
+                    "kueue.x-k8s.io/podset-required-topology"
+                ],
+                k_rack,
+            )
 
 
 class ScenarioReadmeAndDemoRegressionTests(unittest.TestCase):

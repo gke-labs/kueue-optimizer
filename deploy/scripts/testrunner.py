@@ -118,6 +118,7 @@ from runner.scrape_interval import (
 )
 from runner.scraper_proc import (
     ClusterScraper,
+    check_scraper_exit_codes,
     resolve_and_validate_dictionary_path,
     resolve_scraper_binary,
     start_cluster_scraper,
@@ -467,6 +468,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--scrape-hash-all-labels",
+        action="store_true",
+        default=False,
+        help=(
+            "Pass --hash-all-labels to cluster-scraper when --scrape-output-dir is set "
+            "(switches label anonymization to allowlist mode across every domain including kubernetes.io, "
+            "k8s.io, and x-k8s.io; requires --scrape-hash-names or --scrape-full-anonymization)"
+        ),
+    )
+    parser.add_argument(
+        "--scrape-allow-plain-labels",
+        action="append",
+        default=[],
+        help=(
+            "Pass --allow-plain-labels to cluster-scraper (implies allowlist mode; may be repeated or "
+            "comma-separated; entries must be exact keys, '<domain>/*' exact-domain wildcards, or "
+            "'*.<domain>/*' / '*.<domain>/<name>' explicit subdomain wildcards; requires --scrape-output-dir "
+            "and --scrape-hash-names or --scrape-full-anonymization)"
+        ),
+    )
+    parser.add_argument(
+        "--scrape-hash-label-keys",
+        action="store_true",
+        default=False,
+        help=(
+            "Pass --hash-label-keys to cluster-scraper when --scrape-output-dir is set "
+            "(implies allowlist mode and anonymizes both label keys 'k-<32-hex>' and values consistently "
+            "across labels, selectors, affinities, taints, tolerations, ResourceFlavors, Topologies, "
+            "TopologyAssignments, topologyKey, matchLabelKeys, and label-key annotations; requires "
+            "--scrape-hash-names or --scrape-full-anonymization)"
+        ),
+    )
+    parser.add_argument(
         "--scrape-dictionary-file",
         default="",
         help=(
@@ -583,15 +617,10 @@ def _validate_mode_and_cleanup_flags(
         except ValueError as exc:
             parser.error(str(exc))
     scrape_out_raw = str(getattr(args, "scrape_output_dir", "") or "").strip()
-    if (
-        not args.cleanup
-        and not args.cleanup_workloads
-        and scrape_out_raw
-        and (
-            bool(getattr(args, "scrape_hash_names", False))
-            or bool(getattr(args, "scrape_full_anonymization", False))
-        )
-    ):
+    scrape_hash_enabled = bool(getattr(args, "scrape_hash_names", False)) or bool(
+        getattr(args, "scrape_full_anonymization", False)
+    )
+    if not args.cleanup and not args.cleanup_workloads and scrape_out_raw and scrape_hash_enabled:
         try:
             validate_hash_salt_env()
         except ValueError as exc:
@@ -600,10 +629,7 @@ def _validate_mode_and_cleanup_flags(
     if raw_dict:
         if not scrape_out_raw:
             parser.error("--scrape-dictionary-file requires --scrape-output-dir to be set.")
-        if not (
-            bool(getattr(args, "scrape_hash_names", False))
-            or bool(getattr(args, "scrape_full_anonymization", False))
-        ):
+        if not scrape_hash_enabled:
             parser.error(
                 "--scrape-dictionary-file requires --scrape-hash-names or --scrape-full-anonymization to be enabled."
             )
@@ -611,6 +637,23 @@ def _validate_mode_and_cleanup_flags(
             resolve_and_validate_dictionary_path(raw_dict, Path(scrape_out_raw))
         except ValueError as exc:
             parser.error(str(exc))
+
+    scrape_allow_plain = list(getattr(args, "scrape_allow_plain_labels", None) or [])
+    if (
+        bool(getattr(args, "scrape_hash_all_labels", False))
+        or bool(getattr(args, "scrape_hash_label_keys", False))
+        or bool(scrape_allow_plain)
+    ):
+        if not scrape_out_raw:
+            parser.error(
+                "--scrape-hash-all-labels, --scrape-allow-plain-labels, and --scrape-hash-label-keys "
+                "require --scrape-output-dir to be set."
+            )
+        if not scrape_hash_enabled:
+            parser.error(
+                "--scrape-hash-all-labels, --scrape-allow-plain-labels, and --scrape-hash-label-keys "
+                "require --scrape-hash-names or --scrape-full-anonymization to be enabled."
+            )
 
     if is_multikueue:
         return
@@ -945,9 +988,13 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
                     resolve_and_validate_dictionary_path(raw_dict, scrape_out_dir) if raw_dict else None
                 )
                 full_anon = bool(getattr(args, "scrape_full_anonymization", False))
+                hash_all_labels = bool(getattr(args, "scrape_hash_all_labels", False))
+                hash_label_keys = bool(getattr(args, "scrape_hash_label_keys", False))
+                allow_plain_labels = list(getattr(args, "scrape_allow_plain_labels", None) or [])
                 print(
                     f"==> Starting cluster-scraper at exact chamber t0 -> {scrape_out_dir} "
                     f"(hash_names={args.scrape_hash_names}, full_anonymization={full_anon}, "
+                    f"hash_all_labels={hash_all_labels}, hash_label_keys={hash_label_keys}, "
                     f"interval={args.scrape_interval_sec})...",
                     flush=True,
                 )
@@ -959,6 +1006,9 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
                         interval_sec=args.scrape_interval_sec,
                         hash_names=args.scrape_hash_names,
                         full_anonymization=full_anon,
+                        hash_all_labels=hash_all_labels,
+                        hash_label_keys=hash_label_keys,
+                        allow_plain_labels=allow_plain_labels,
                         dictionary_file=resolved_dict,
                     )
                 )
@@ -1010,6 +1060,9 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
                     # Allow watch streams to deliver final Succeeded/Finished events before graceful SIGTERM flush.
                     stop_cluster_scrapers(scrapers, settle_sec=1.5 if replay_completed_cleanly else 0.0)
                     print(f"==> Flushed and stopped cluster-scraper ({scrapers[0].output_dir}).", flush=True)
+
+        if scrapers and not replay_result.interrupted:
+            check_scraper_exit_codes(scrapers)
 
         if replay_result.interrupted or getattr(replay_result, "control_plane_unhealthy", False):
             final_snap = ClusterStatusSnapshot()
