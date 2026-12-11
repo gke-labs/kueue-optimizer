@@ -56,6 +56,7 @@ from chamber.constants import (
 from chamber.extensions import (
     ChamberExtensionSpec,
     collect_extension_pki_sans,
+    order_namespaces_first,
     patch_kustomization_extensions,
     patch_prometheus_extension_scrapes,
     render_extension_bootstrap_yaml,
@@ -1049,7 +1050,7 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
         if all_manifest_docs:
             pki_dir = self.ensure_pki(prefer_cluster=True)
             ca_pem = (pki_dir / "ca.crt").read_bytes()
-            patched_docs = substitute_ca_bundle_in_docs(all_manifest_docs, ca_pem)
+            patched_docs = order_namespaces_first(substitute_ca_bundle_in_docs(all_manifest_docs, ca_pem))
             print(
                 f"==> Applying {len(patched_docs)} extension virtual manifest(s) to kwok-kube-apiserver...",
                 flush=True,
@@ -1411,7 +1412,8 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             dep_name: {"ready": 0, "total": 0, "restarts": 0, "uids": []}
             for dep_name in target_components.values()
         }
-        dep_names = tuple(target_components.values())
+        dep_names_by_len = tuple(sorted(set(target_components.values()), key=len, reverse=True))
+        monitored_deps = frozenset(dep_names_by_len)
         for pod in pod_items:
             if not isinstance(pod, dict):
                 continue
@@ -1425,11 +1427,14 @@ class ChamberManager(ChamberK8sClientMixin, ChamberRegistryMixin):
             if phase in ("Failed", "Succeeded"):
                 continue
             labels = meta.get("labels") or {}
+            ext_dep_label = str(labels.get("kueue-optimizer.gke.io/deployment") or "")
             comp_label = str(labels.get("app.kubernetes.io/component") or "")
             pod_name = str(meta.get("name") or "")
-            dep_name = target_components.get(comp_label)
+            dep_name = ext_dep_label if ext_dep_label in monitored_deps else None
             if dep_name is None:
-                for cand_dep in dep_names:
+                dep_name = target_components.get(comp_label)
+            if dep_name is None:
+                for cand_dep in dep_names_by_len:
                     if pod_name.startswith(f"{cand_dep}-"):
                         dep_name = cand_dep
                         break

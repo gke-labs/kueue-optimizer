@@ -640,6 +640,11 @@ def _validate_mode_and_cleanup_flags(
 
     if getattr(args, "extension_image", None) and not getattr(args, "extension", None):
         parser.error("--extension-image requires at least one --extension to be specified.")
+    if getattr(args, "extension_image", None) and getattr(args, "skip_chamber_deploy", False):
+        parser.error(
+            "--extension-image cannot be combined with --skip-chamber-deploy because a reused chamber "
+            "keeps the extension images it was deployed with; re-run without --skip-chamber-deploy."
+        )
 
     scrape_allow_plain = list(getattr(args, "scrape_allow_plain_labels", None) or [])
     if (
@@ -1247,15 +1252,7 @@ def main(argv: list[str] | None = None) -> int:
     elif not args.wait_for_completion:
         args.no_cleanup = True
 
-    if getattr(args, "extension_image", None) and not getattr(args, "extension", None):
-        parser.error("--extension-image requires at least one --extension to be specified.")
-
     if is_multikueue:
-        if getattr(args, "extension", None) or getattr(args, "extension_image", None):
-            parser.error(
-                "--extension and --extension-image currently support single-cluster chambers only "
-                "and cannot be used with a MultiKueue scenario directory."
-            )
         return run_multikueue_testrunner(args, parser, raw_argv=raw_argv)
 
     override_wl_ns = args.workload_namespace.strip() if args.workload_namespace else None

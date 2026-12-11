@@ -1749,7 +1749,10 @@ def _parse_infra_resources(
 
     if keep_mk_crs or ext_policy.is_active:
         allowed_ac_names = (
-            set(multikueue_ac_names) | set(preserved_ext_ac_names) | set(ext_policy.attached_check_names)
+            set(multikueue_ac_names)
+            | set(preserved_ext_ac_names)
+            | set(ext_policy.attached_check_names)
+            | set(ext_policy.preserved_defined_check_names)
         )
         # Filter ClusterQueue AdmissionCheck references to only active MultiKueue / extension checks so
         # unbacked checks from the scraped cluster do not block bootstrap/admission.

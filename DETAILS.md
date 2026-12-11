@@ -224,6 +224,10 @@ python3 deploy/scripts/testrunner.py testscenarios/demo \
   --extension-image my-controller=my-local-controller:dev
 ```
 
+Notes when reusing a chamber (`--skip-chamber-deploy`):
+- `--extension-image` cannot be combined with `--skip-chamber-deploy`: a reused chamber keeps the extension images it was deployed with, so re-run without `--skip-chamber-deploy` to swap an extension image.
+- `--cleanup-workloads` deletes non-system virtual namespaces and `AdmissionCheck` objects created by `spec.bootstrapManifests`, and `--skip-chamber-deploy` does not re-apply `spec.bootstrapManifests` (initContainers only run when deploying the chamber), so redeploy the chamber afterwards rather than reusing it with `--skip-chamber-deploy`.
+
 See [`examples/extensions/mock-admission-check/README.md`](examples/extensions/mock-admission-check/README.md) and [`TESTRUNNER.md`](TESTRUNNER.md) for the `ChamberExtension` schema (`crds`, `bootstrapManifests`, `manifests`, `deployments`, `admissionChecks`, `metrics`).
 
 ### 3. Run the Standalone Synthetic Demo (`deploy/scripts/demo.py`)

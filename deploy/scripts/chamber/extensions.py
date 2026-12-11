@@ -39,6 +39,9 @@ EXTENSION_KIND = "ChamberExtension"
 EXTENSION_KUBECTL_IMAGE = "registry.k8s.io/kubectl:v1.36.4"
 DEFAULT_EXTENSION_TLS_CERT_MOUNT_PATH = "/tmp/k8s-webhook-server/serving-certs"
 CHAMBER_KUBECONFIG_PATH = "/etc/kubernetes/pki/kubeconfig"
+_EXT_CRD_APPLY_INIT_CONTAINER = "apply-ext-crds"
+_EXT_CRD_WAIT_INIT_CONTAINER = "wait-ext-crds"
+_EXT_BOOTSTRAP_INIT_CONTAINER = "apply-ext-bootstrap"
 
 _ALLOWED_TOP_KEYS: frozenset[str] = frozenset({"apiVersion", "kind", "metadata", "spec"})
 _ALLOWED_SPEC_KEYS: frozenset[str] = frozenset(
@@ -65,7 +68,10 @@ DISALLOWED_HOST_RBAC_KINDS: frozenset[str] = frozenset(
 
 CORE_CHAMBER_RESOURCE_NAMES: frozenset[str] = frozenset(
     {
+        *CHAMBER_CORE_HEALTH_COMPONENTS.keys(),
         *CHAMBER_CORE_HEALTH_COMPONENTS.values(),
+        "kwok-prometheus",
+        "registry",
         "kwok-registry",
         "kwok-pki",
         "kwok-kueue",
@@ -104,6 +110,7 @@ class ExtensionAdmissionCheckPolicy:
     preserve_controllers: frozenset[str] = frozenset()
     preserve_names: frozenset[str] = frozenset()
     attach_rules: tuple[AdmissionCheckAttachRule, ...] = ()
+    defined_checks: frozenset[tuple[str, str]] = frozenset()
 
     @property
     def is_active(self) -> bool:
@@ -112,6 +119,14 @@ class ExtensionAdmissionCheckPolicy:
     @property
     def attached_check_names(self) -> frozenset[str]:
         return frozenset(r.name for r in self.attach_rules)
+
+    @property
+    def preserved_defined_check_names(self) -> frozenset[str]:
+        return frozenset(
+            name
+            for name, ctrl_name in self.defined_checks
+            if name in self.preserve_names or (bool(ctrl_name) and ctrl_name in self.preserve_controllers)
+        )
 
 
 @dataclass(frozen=True)
@@ -176,12 +191,6 @@ def _load_manifest_path(base_dir: Path, rel_entry: Any, *, field_name: str) -> l
     if not isinstance(rel_entry, str) or not rel_entry.strip():
         raise ValueError(f"{field_name} entries must be non-empty relative file or directory paths.")
     target = (base_dir / rel_entry.strip()).resolve()
-    try:
-        target.relative_to(base_dir)
-    except ValueError:
-        # Allow symlinks or explicit parent paths only if they exist as regular files/dirs,
-        # while rejecting accidental empty/broken paths cleanly.
-        pass
     if target.is_dir():
         files = sorted(
             p for p in target.rglob("*") if p.is_file() and p.suffix.lower() in _MANIFEST_EXTENSIONS
@@ -241,9 +250,14 @@ def _parse_str_list(raw: Any, *, field_name: str, validator: Any = None) -> tupl
     return tuple(out)
 
 
-def _parse_admission_check_policy(ext_name: str, raw_ac: Any) -> ExtensionAdmissionCheckPolicy:
+def _parse_admission_check_policy(
+    ext_name: str,
+    raw_ac: Any,
+    *,
+    defined_checks: frozenset[tuple[str, str]] = frozenset(),
+) -> ExtensionAdmissionCheckPolicy:
     if raw_ac is None:
-        return ExtensionAdmissionCheckPolicy()
+        return ExtensionAdmissionCheckPolicy(defined_checks=defined_checks)
     if not isinstance(raw_ac, dict):
         raise ValueError(f"Extension '{ext_name}': spec.admissionChecks must be a mapping.")
     unknown_keys = sorted(set(raw_ac.keys()) - _ALLOWED_AC_POLICY_KEYS)
@@ -304,6 +318,7 @@ def _parse_admission_check_policy(ext_name: str, raw_ac: Any) -> ExtensionAdmiss
         preserve_controllers=preserve_controllers,
         preserve_names=preserve_names,
         attach_rules=tuple(attach_rules),
+        defined_checks=defined_checks,
     )
 
 
@@ -362,22 +377,33 @@ def _parse_metrics_targets(ext_name: str, raw_metrics: Any) -> tuple[ExtensionMe
     return tuple(targets)
 
 
-def _extract_virtual_webhook_services(manifest_docs: Sequence[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
+def _extract_virtual_webhook_services(
+    manifest_docs: Sequence[dict[str, Any]],
+    *,
+    ext_name: str,
+) -> tuple[tuple[str, str], ...]:
     services: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for doc in manifest_docs:
         kind = str(doc.get("kind") or "")
         if kind not in ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"):
             continue
+        wh_cfg_name = str((doc.get("metadata") or {}).get("name") or "<unnamed>")
         for wh in doc.get("webhooks") or []:
             if not isinstance(wh, dict):
                 continue
             svc_cfg = (wh.get("clientConfig") or {}).get("service")
             if not isinstance(svc_cfg, dict):
                 continue
-            ns = str(svc_cfg.get("namespace") or "").strip()
-            name = str(svc_cfg.get("name") or "").strip()
-            if ns and name and (ns, name) not in seen:
+            ns = validate_dns_label(
+                svc_cfg.get("namespace"),
+                f"extension '{ext_name}' {kind}/{wh_cfg_name} clientConfig.service.namespace",
+            )
+            name = validate_dns_label(
+                svc_cfg.get("name"),
+                f"extension '{ext_name}' {kind}/{wh_cfg_name} clientConfig.service.name",
+            )
+            if (ns, name) not in seen:
                 seen.add((ns, name))
                 services.append((ns, name))
     return tuple(services)
@@ -393,6 +419,11 @@ def _validate_and_normalize_host_docs(
     normalized: list[dict[str, Any]] = []
     dep_names: list[str] = []
     svc_names: list[str] = []
+    reserved_ctr_names: set[str] = set()
+    if has_crds:
+        reserved_ctr_names.update({_EXT_CRD_APPLY_INIT_CONTAINER, _EXT_CRD_WAIT_INIT_CONTAINER})
+    if has_bootstrap:
+        reserved_ctr_names.add(_EXT_BOOTSTRAP_INIT_CONTAINER)
     for doc in host_docs:
         cp = copy.deepcopy(doc)
         kind = str(cp.get("kind") or "")
@@ -445,6 +476,17 @@ def _validate_and_normalize_host_docs(
                 raise ValueError(
                     f"Extension '{ext_name}': Deployment/{dep_name} must define at least one container."
                 )
+            if reserved_ctr_names:
+                for ctr_key in ("containers", "initContainers"):
+                    for ctr in pod_spec.get(ctr_key) or []:
+                        if not isinstance(ctr, dict):
+                            continue
+                        ctr_name = str(ctr.get("name") or "").strip()
+                        if ctr_name in reserved_ctr_names:
+                            raise ValueError(
+                                f"Extension '{ext_name}': Deployment/{dep_name} {ctr_key} entry '{ctr_name}' "
+                                f"collides with generated extension initContainer name '{ctr_name}'."
+                            )
             dep_names.append(dep_name)
         elif kind == "Service":
             svc_name = validate_dns_label(obj_name, f"extension '{ext_name}' Service metadata.name")
@@ -651,15 +693,21 @@ def load_chamber_extension(raw_path: str | Path) -> ChamberExtensionSpec:
     )
     manifest_docs = _load_manifest_list(base_dir, spec.get("manifests"), field_name="spec.manifests")
     ac_names: list[str] = []
+    defined_checks: set[tuple[str, str]] = set()
     for doc in (*bootstrap_manifest_docs, *manifest_docs):
         if doc.get("kind") == "AdmissionCheck":
             ac_n = validate_dns_subdomain(
                 (doc.get("metadata") or {}).get("name"),
                 f"extension '{ext_name}' AdmissionCheck metadata.name",
             )
+            ctrl_name = str(((doc.get("spec") or {}).get("controllerName")) or "").strip()
+            defined_checks.add((ac_n, ctrl_name))
             if ac_n not in ac_names:
                 ac_names.append(ac_n)
-    virtual_webhook_services = _extract_virtual_webhook_services((*bootstrap_manifest_docs, *manifest_docs))
+    virtual_webhook_services = _extract_virtual_webhook_services(
+        (*bootstrap_manifest_docs, *manifest_docs),
+        ext_name=ext_name,
+    )
 
     raw_host_docs = _load_manifest_list(base_dir, spec.get("deployments"), field_name="spec.deployments")
     host_docs, dep_names, svc_names = _validate_and_normalize_host_docs(
@@ -669,7 +717,11 @@ def load_chamber_extension(raw_path: str | Path) -> ChamberExtensionSpec:
         has_bootstrap=bool(bootstrap_manifest_docs),
     )
 
-    ac_policy = _parse_admission_check_policy(ext_name, spec.get("admissionChecks"))
+    ac_policy = _parse_admission_check_policy(
+        ext_name,
+        spec.get("admissionChecks"),
+        defined_checks=frozenset(defined_checks),
+    )
     metrics_targets = _parse_metrics_targets(ext_name, spec.get("metrics"))
     for mt in metrics_targets:
         if mt.service not in svc_names:
@@ -739,15 +791,18 @@ def merge_admission_check_policies(
     preserve_controllers: set[str] = set()
     preserve_names: set[str] = set()
     attach_rules: list[AdmissionCheckAttachRule] = []
+    defined_checks: set[tuple[str, str]] = set()
     for ext in extensions:
         pol = ext.admission_check_policy
         preserve_controllers.update(pol.preserve_controllers)
         preserve_names.update(pol.preserve_names)
         attach_rules.extend(pol.attach_rules)
+        defined_checks.update(pol.defined_checks)
     return ExtensionAdmissionCheckPolicy(
         preserve_controllers=frozenset(preserve_controllers),
         preserve_names=frozenset(preserve_names),
         attach_rules=tuple(attach_rules),
+        defined_checks=frozenset(defined_checks),
     )
 
 
@@ -839,9 +894,12 @@ def _kubectl_init_container(
         ],
         "securityContext": {
             "runAsNonRoot": True,
+            "runAsUser": 65532,
+            "runAsGroup": 65532,
             "allowPrivilegeEscalation": False,
             "readOnlyRootFilesystem": True,
             "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"},
         },
         "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}},
         "volumeMounts": [
@@ -852,16 +910,16 @@ def _kubectl_init_container(
     }
 
 
-def _build_ext_crd_init_containers(ext_name: str) -> list[dict[str, Any]]:
+def _build_ext_crd_init_containers() -> list[dict[str, Any]]:
     return [
         _kubectl_init_container(
-            f"apply-{ext_name}-crds",
+            _EXT_CRD_APPLY_INIT_CONTAINER,
             ["apply", "--server-side", "--force-conflicts", "-f", "/etc/manifests/ext-crds/"],
             manifest_volume_name="ext-crds",
             manifest_mount_path="/etc/manifests/ext-crds",
         ),
         _kubectl_init_container(
-            f"wait-{ext_name}-crds",
+            _EXT_CRD_WAIT_INIT_CONTAINER,
             ["wait", "--for=condition=Established", "--timeout=120s", "-f", "/etc/manifests/ext-crds/"],
             manifest_volume_name="ext-crds",
             manifest_mount_path="/etc/manifests/ext-crds",
@@ -869,9 +927,9 @@ def _build_ext_crd_init_containers(ext_name: str) -> list[dict[str, Any]]:
     ]
 
 
-def _build_ext_bootstrap_init_container(ext_name: str) -> dict[str, Any]:
+def _build_ext_bootstrap_init_container() -> dict[str, Any]:
     return _kubectl_init_container(
-        f"apply-{ext_name}-bootstrap",
+        _EXT_BOOTSTRAP_INIT_CONTAINER,
         ["apply", "--server-side", "--force-conflicts", "-f", "/etc/manifests/ext-bootstrap/"],
         manifest_volume_name="ext-bootstrap",
         manifest_mount_path="/etc/manifests/ext-bootstrap",
@@ -900,11 +958,14 @@ def render_extension_host_manifests(
         meta["labels"] = labels
 
         if cp.get("kind") == "Deployment":
+            dep_name = str(meta.get("name") or "")
             tpl = cp.setdefault("spec", {}).setdefault("template", {})
             t_meta = tpl.setdefault("metadata", {})
             t_labels = dict(t_meta.get("labels") or {})
             t_labels["app.kubernetes.io/part-of"] = CHAMBER_PART_OF_LABEL_VALUE
             t_labels["kueue-optimizer.gke.io/extension"] = ext.name
+            if dep_name:
+                t_labels["kueue-optimizer.gke.io/deployment"] = dep_name
             t_meta["labels"] = t_labels
 
             pod_spec = tpl.setdefault("spec", {})
@@ -957,9 +1018,9 @@ def render_extension_host_manifests(
                 )
             prepend_inits: list[dict[str, Any]] = []
             if has_crds:
-                prepend_inits.extend(_build_ext_crd_init_containers(ext.name))
+                prepend_inits.extend(_build_ext_crd_init_containers())
             if has_bootstrap:
-                prepend_inits.append(_build_ext_bootstrap_init_container(ext.name))
+                prepend_inits.append(_build_ext_bootstrap_init_container())
             if prepend_inits or user_inits:
                 pod_spec["initContainers"] = prepend_inits + user_inits
 
@@ -1061,12 +1122,17 @@ def substitute_ca_bundle_in_docs(docs: Sequence[dict[str, Any]], ca_pem: bytes) 
     return [d for d in yaml.safe_load_all(replaced) if isinstance(d, dict)]
 
 
+def order_namespaces_first(docs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return manifest dicts with Namespace objects first, preserving relative order otherwise."""
+    ns_docs = [d for d in docs if str(d.get("kind") or "") == "Namespace"]
+    other_docs = [d for d in docs if str(d.get("kind") or "") != "Namespace"]
+    return ns_docs + other_docs
+
+
 def render_extension_bootstrap_yaml(docs: Sequence[dict[str, Any]], ca_pem: bytes) -> str:
     """Order Namespace manifests first, substitute `__KWOK_CA_BUNDLE__`, and serialize for ext-bootstrap."""
     if not docs:
         return ""
-    ns_docs = [d for d in docs if str(d.get("kind") or "") == "Namespace"]
-    other_docs = [d for d in docs if str(d.get("kind") or "") != "Namespace"]
-    raw_yaml = _dump_yaml_docs(ns_docs + other_docs)
+    raw_yaml = _dump_yaml_docs(order_namespaces_first(docs))
     replaced, _ = inject_ca_bundle_text(raw_yaml, ca_pem)
     return replaced

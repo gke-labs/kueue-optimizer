@@ -32,6 +32,7 @@ from chamber.constants import (
     METRICS_TOKEN_CSV,
     PKI_REQUIRED_KEYS,
     PKI_SECRET_NAME,
+    validate_dns_subdomain,
 )
 
 PKI_PRIVATE_KEYS: frozenset[str] = frozenset(
@@ -203,6 +204,12 @@ def generate_adhoc_pki(
     extra_sans: Sequence[str] = (),
 ) -> None:
     """Generate ad-hoc CA & admin keypair, certificates, kubeconfigs, and token.csv via openssl."""
+    validated_extra_sans: list[str] = []
+    for idx, raw_san in enumerate(extra_sans):
+        san = str(raw_san or "").strip()
+        if san:
+            validated_extra_sans.append(validate_dns_subdomain(san, f"extra_sans[{idx}]"))
+
     target_pki_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(target_pki_dir, 0o700)
     apiserver_svc = "kwok-kube-apiserver"
@@ -304,9 +311,8 @@ def generate_adhoc_pki(
         }
         next_dns_idx = 42
         seen_extra: set[str] = set()
-        for raw_san in extra_sans:
-            san = str(raw_san or "").strip()
-            if san and san not in base_dns_names and san not in seen_extra:
+        for san in validated_extra_sans:
+            if san not in base_dns_names and san not in seen_extra:
                 seen_extra.add(san)
                 extra_san_lines.append(f"DNS.{next_dns_idx} = {san}")
                 next_dns_idx += 1

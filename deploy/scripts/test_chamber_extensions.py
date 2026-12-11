@@ -373,8 +373,12 @@ class ChamberExtensionManifestPkiPrometheusAndRegistryTests(unittest.TestCase):
             self.assertNotIn("serviceAccountName", pod_spec)
             self.assertEqual(
                 [c["name"] for c in pod_spec["initContainers"]],
-                ["apply-demo-ext-crds", "wait-demo-ext-crds"],
+                ["apply-ext-crds", "wait-ext-crds"],
             )
+            for ic in pod_spec["initContainers"]:
+                self.assertEqual(ic["securityContext"]["runAsUser"], 65532)
+                self.assertEqual(ic["securityContext"]["runAsGroup"], 65532)
+                self.assertEqual(ic["securityContext"]["seccompProfile"], {"type": "RuntimeDefault"})
             ctr = pod_spec["containers"][0]
             self.assertEqual(ctr["image"], "localhost:30500/controller:adhoc@sha256:abc")
             self.assertEqual(ctr["imagePullPolicy"], "Always")
@@ -610,7 +614,11 @@ class ChamberExtensionManifestPkiPrometheusAndRegistryTests(unittest.TestCase):
                     if d.get("kind") == "Deployment" and (d.get("metadata") or {}).get("name") == "slice-ctrl"
                 )
                 pod_spec = dep_doc["spec"]["template"]["spec"]
-                self.assertEqual([c["name"] for c in pod_spec["initContainers"]], ["apply-tpu-ac-bootstrap"])
+                self.assertEqual([c["name"] for c in pod_spec["initContainers"]], ["apply-ext-bootstrap"])
+                boot_ic = pod_spec["initContainers"][0]
+                self.assertEqual(boot_ic["securityContext"]["runAsUser"], 65532)
+                self.assertEqual(boot_ic["securityContext"]["runAsGroup"], 65532)
+                self.assertEqual(boot_ic["securityContext"]["seccompProfile"], {"type": "RuntimeDefault"})
                 vol_names = {v["name"] for v in pod_spec["volumes"]}
                 self.assertIn("ext-bootstrap", vol_names)
                 self.assertIn("tmp", vol_names)
@@ -622,6 +630,375 @@ class ChamberExtensionManifestPkiPrometheusAndRegistryTests(unittest.TestCase):
                 self.assertIn("ext-tpu-ac-bootstrap.yaml", boot_cm["data"])
             finally:
                 mgr.close()
+
+    def test_init_container_name_collision_and_63_char_extension_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _write_yaml(
+                tmp_dir / "crd.yaml",
+                [
+                    {
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "CustomResourceDefinition",
+                        "metadata": {"name": "widgets.example.io"},
+                        "spec": {
+                            "group": "example.io",
+                            "names": {"kind": "Widget", "plural": "widgets"},
+                            "scope": "Namespaced",
+                            "versions": [{"name": "v1alpha1", "served": True, "storage": True}],
+                        },
+                    }
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "boot.yaml",
+                [{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "ext-ns"}}],
+            )
+            _write_yaml(
+                tmp_dir / "dep_crd_collide.yaml",
+                [
+                    {
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "metadata": {"name": "ctrl-a"},
+                        "spec": {
+                            "template": {
+                                "spec": {
+                                    "initContainers": [{"name": "apply-ext-crds", "image": "busybox:1"}],
+                                    "containers": [{"name": "manager", "image": "img:v1"}],
+                                }
+                            }
+                        },
+                    }
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "ext_crd_collide.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": "collide-crd"},
+                        "spec": {"crds": ["crd.yaml"], "deployments": ["dep_crd_collide.yaml"]},
+                    }
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "apply-ext-crds"):
+                load_chamber_extension(tmp_dir / "ext_crd_collide.yaml")
+
+            _write_yaml(
+                tmp_dir / "dep_boot_collide.yaml",
+                [
+                    {
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "metadata": {"name": "ctrl-b"},
+                        "spec": {
+                            "template": {
+                                "spec": {
+                                    "containers": [{"name": "apply-ext-bootstrap", "image": "img:v1"}],
+                                }
+                            }
+                        },
+                    }
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "ext_boot_collide.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": "collide-boot"},
+                        "spec": {"bootstrapManifests": ["boot.yaml"], "deployments": ["dep_boot_collide.yaml"]},
+                    }
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "apply-ext-bootstrap"):
+                load_chamber_extension(tmp_dir / "ext_boot_collide.yaml")
+
+            long_name = "e" * 63
+            _write_yaml(
+                tmp_dir / "dep_ok.yaml",
+                [
+                    {
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "metadata": {"name": "ctrl-long"},
+                        "spec": {"template": {"spec": {"containers": [{"name": "manager", "image": "img:v1"}]}}},
+                    }
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "ext_long.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": long_name},
+                        "spec": {
+                            "crds": ["crd.yaml"],
+                            "bootstrapManifests": ["boot.yaml"],
+                            "deployments": ["dep_ok.yaml"],
+                        },
+                    }
+                ],
+            )
+            ext_long = load_chamber_extension(tmp_dir / "ext_long.yaml")
+            rendered = render_extension_host_manifests(ext_long)
+            dep = next(d for d in rendered if d["kind"] == "Deployment")
+            pod_spec = dep["spec"]["template"]["spec"]
+            all_ctr_names = [c["name"] for c in pod_spec["initContainers"]] + [
+                c["name"] for c in pod_spec["containers"]
+            ]
+            self.assertEqual(
+                [c["name"] for c in pod_spec["initContainers"]],
+                ["apply-ext-crds", "wait-ext-crds", "apply-ext-bootstrap"],
+            )
+            for cname in all_ctr_names:
+                self.assertLessEqual(len(cname), 63)
+
+    def test_webhook_service_validation_and_pki_extra_sans_injection_rejection(self) -> None:
+        from chamber import pki as chamber_pki
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _write_yaml(
+                tmp_dir / "bad_wh.yaml",
+                [
+                    {
+                        "apiVersion": "admissionregistration.k8s.io/v1",
+                        "kind": "ValidatingWebhookConfiguration",
+                        "metadata": {"name": "bad-wh"},
+                        "webhooks": [
+                            {
+                                "name": "vbad.example.io",
+                                "clientConfig": {
+                                    "service": {
+                                        "name": "bad\nIP.1 = 1.2.3.4",
+                                        "namespace": "ext-system",
+                                    }
+                                },
+                            }
+                        ],
+                    }
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "bad_ext.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": "bad-wh-ext"},
+                        "spec": {"manifests": ["bad_wh.yaml"]},
+                    }
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "bad-wh-ext"):
+                load_chamber_extension(tmp_dir / "bad_ext.yaml")
+
+            with mock.patch("chamber.pki.subprocess.run") as m_sub:
+                with self.assertRaises(ValueError):
+                    chamber_pki.generate_adhoc_pki(
+                        "kueue-optimizer-chamber-99",
+                        tmp_dir / "pki",
+                        extra_sans=["ok.svc", "bad\nIP.1 = 1.2.3.4"],
+                    )
+            m_sub.assert_not_called()
+
+    def test_health_attribution_unlabeled_prefix_deployments_and_core_name_collisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _write_yaml(
+                tmp_dir / "deps.yaml",
+                [
+                    {
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "metadata": {"name": "cd-ctrl"},
+                        "spec": {
+                            "selector": {"matchLabels": {"app": "cd-ctrl"}},
+                            "template": {
+                                "metadata": {"labels": {"app": "cd-ctrl"}},
+                                "spec": {"containers": [{"name": "m", "image": "img:v1"}]},
+                            },
+                        },
+                    },
+                    {
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "metadata": {"name": "cd-ctrl-stub"},
+                        "spec": {
+                            "selector": {"matchLabels": {"app": "cd-ctrl-stub"}},
+                            "template": {
+                                "metadata": {"labels": {"app": "cd-ctrl-stub"}},
+                                "spec": {"containers": [{"name": "m", "image": "img:v1"}]},
+                            },
+                        },
+                    },
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "ext.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": "cd-ext"},
+                        "spec": {"deployments": ["deps.yaml"]},
+                    }
+                ],
+            )
+            ext = load_chamber_extension(tmp_dir / "ext.yaml")
+            rendered = render_extension_host_manifests(ext)
+            for d in rendered:
+                if d["kind"] == "Deployment":
+                    dep_name = d["metadata"]["name"]
+                    self.assertNotIn("kueue-optimizer.gke.io/deployment", d["spec"]["selector"]["matchLabels"])
+                    self.assertEqual(
+                        d["spec"]["template"]["metadata"]["labels"].get("kueue-optimizer.gke.io/deployment"),
+                        dep_name,
+                    )
+
+            mgr = ChamberManager(chamber_namespace="kueue-optimizer-health-test", extensions=[ext])
+            try:
+                fake_pods = {
+                    "items": [
+                        {
+                            "metadata": {"name": "cd-ctrl-7f8d-aaaa1", "uid": "u1"},
+                            "status": {
+                                "phase": "Running",
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                            },
+                        },
+                        {
+                            "metadata": {"name": "cd-ctrl-stub-6b5c-bbbb2", "uid": "u2"},
+                            "status": {
+                                "phase": "Running",
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                            },
+                        },
+                    ]
+                }
+                proc = subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps(fake_pods), stderr="")
+                with mock.patch.object(mgr, "host_kubectl", return_value=proc):
+                    snap = mgr.check_chamber_health_snapshot(
+                        components={"cd-ctrl": "cd-ctrl", "cd-ctrl-stub": "cd-ctrl-stub"}
+                    )
+                self.assertTrue(snap.query_ok)
+                self.assertEqual(snap.components["cd-ctrl"].ready_pods, 1)
+                self.assertEqual(snap.components["cd-ctrl"].total_pods, 1)
+                self.assertEqual(snap.components["cd-ctrl-stub"].ready_pods, 1)
+                self.assertEqual(snap.components["cd-ctrl-stub"].total_pods, 1)
+            finally:
+                mgr.close()
+
+            _write_yaml(
+                tmp_dir / "etcd_dep.yaml",
+                [
+                    {
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "metadata": {"name": "etcd"},
+                        "spec": {"template": {"spec": {"containers": [{"name": "m", "image": "img:v1"}]}}},
+                    }
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "etcd_ext.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": "etcd-collide"},
+                        "spec": {"deployments": ["etcd_dep.yaml"]},
+                    }
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "collides with core chamber resource name"):
+                load_chamber_extension(tmp_dir / "etcd_ext.yaml")
+
+            _write_yaml(
+                tmp_dir / "reg_svc.yaml",
+                [
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {"name": "registry"},
+                        "spec": {"ports": [{"port": 5000}]},
+                    }
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "reg_ext.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": "reg-collide"},
+                        "spec": {"deployments": ["reg_svc.yaml"]},
+                    }
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "collides with core chamber resource name"):
+                load_chamber_extension(tmp_dir / "reg_ext.yaml")
+
+    def test_apply_extension_virtual_resources_orders_namespaces_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            _write_yaml(
+                tmp_dir / "manifests.yaml",
+                [
+                    {
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "metadata": {"name": "ext-cfg", "namespace": "ext-ns"},
+                        "data": {"k": "v"},
+                    },
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Namespace",
+                        "metadata": {"name": "ext-ns"},
+                    },
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "ext.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": "virt-ns-order"},
+                        "spec": {"manifests": ["manifests.yaml"]},
+                    }
+                ],
+            )
+            ext = load_chamber_extension(tmp_dir / "ext.yaml")
+            pki_dir = tmp_dir / "pki"
+            pki_dir.mkdir()
+            (pki_dir / "ca.crt").write_bytes(b"test-ca-pem")
+            captured_inputs: list[str] = []
+
+            def _fake_kwok_kubectl(args: list[str], *, input_text: str | None = None, **kwargs: object) -> object:
+                if input_text is not None:
+                    captured_inputs.append(input_text)
+                return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+            mgr = ChamberManager(chamber_namespace="kueue-optimizer-virt-order", extensions=[ext])
+            try:
+                with (
+                    mock.patch.object(mgr, "ensure_kwok_connection"),
+                    mock.patch.object(mgr, "ensure_pki", return_value=pki_dir),
+                    mock.patch.object(mgr, "kwok_kubectl", side_effect=_fake_kwok_kubectl),
+                ):
+                    mgr.apply_extension_virtual_resources()
+            finally:
+                mgr.close()
+
+            self.assertEqual(len(captured_inputs), 1)
+            applied_docs = [d for d in yaml.safe_load_all(captured_inputs[0]) if isinstance(d, dict)]
+            self.assertEqual([d["kind"] for d in applied_docs], ["Namespace", "ConfigMap"])
 
 
 class ChamberExtensionAdmissionCheckLoaderAndReplayTests(unittest.TestCase):
@@ -737,6 +1114,101 @@ class ChamberExtensionAdmissionCheckLoaderAndReplayTests(unittest.TestCase):
             names = [e["name"] for e in cq_doc["spec"]["admissionChecksStrategy"]["admissionChecks"]]
             self.assertEqual(names, ["preserved-ac", "mock-admission-check"])
 
+    def test_loader_preserves_extension_defined_admission_checks_by_name_and_controller(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            sc_dir = tmp_dir / "sc"
+            sc_dir.mkdir(parents=True)
+            infra_events = [
+                {
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "eventType": "New",
+                    "payload": {
+                        "apiVersion": "kueue.x-k8s.io/v1beta2",
+                        "kind": "ResourceFlavor",
+                        "metadata": {"name": "flv-1"},
+                    },
+                },
+                {
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "eventType": "New",
+                    "payload": {
+                        "apiVersion": "kueue.x-k8s.io/v1beta2",
+                        "kind": "ClusterQueue",
+                        "metadata": {"name": "cq-tpu"},
+                        "spec": {
+                            "admissionChecksStrategy": {
+                                "admissionChecks": [{"name": "tpu-slice"}, {"name": "other-ac"}]
+                            },
+                            "resourceGroups": [
+                                {"coveredResources": ["cpu"], "flavors": [{"name": "flv-1", "resources": []}]}
+                            ],
+                        },
+                    },
+                },
+            ]
+            (sc_dir / "infra.json").write_text(
+                "\n".join(json.dumps(e) for e in infra_events) + "\n",
+                encoding="utf-8",
+            )
+            (sc_dir / "workflows.json").write_text("", encoding="utf-8")
+            (sc_dir / "execution-time.json").write_text("", encoding="utf-8")
+
+            _write_yaml(
+                tmp_dir / "ac.yaml",
+                [
+                    {
+                        "apiVersion": "kueue.x-k8s.io/v1beta2",
+                        "kind": "AdmissionCheck",
+                        "metadata": {"name": "tpu-slice"},
+                        "spec": {"controllerName": "accelerator.gke.io/slice"},
+                    }
+                ],
+            )
+            _write_yaml(
+                tmp_dir / "ext_by_name.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": "ext-by-name"},
+                        "spec": {
+                            "manifests": ["ac.yaml"],
+                            "admissionChecks": {"preserveNames": ["tpu-slice"]},
+                        },
+                    }
+                ],
+            )
+            pol_name = merge_admission_check_policies([load_chamber_extension(tmp_dir / "ext_by_name.yaml")])
+            bundle_name = load_scenario_bundle(sc_dir, admission_check_policy=pol_name)
+            cq_name_doc = next(d for d in bundle_name.prereq_and_queue_docs if d.get("kind") == "ClusterQueue")
+            self.assertEqual(
+                [e["name"] for e in cq_name_doc["spec"]["admissionChecksStrategy"]["admissionChecks"]],
+                ["tpu-slice"],
+            )
+
+            _write_yaml(
+                tmp_dir / "ext_by_ctrl.yaml",
+                [
+                    {
+                        "apiVersion": "kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "ChamberExtension",
+                        "metadata": {"name": "ext-by-ctrl"},
+                        "spec": {
+                            "manifests": ["ac.yaml"],
+                            "admissionChecks": {"preserveControllers": ["accelerator.gke.io/slice"]},
+                        },
+                    }
+                ],
+            )
+            pol_ctrl = merge_admission_check_policies([load_chamber_extension(tmp_dir / "ext_by_ctrl.yaml")])
+            bundle_ctrl = load_scenario_bundle(sc_dir, admission_check_policy=pol_ctrl)
+            cq_ctrl_doc = next(d for d in bundle_ctrl.prereq_and_queue_docs if d.get("kind") == "ClusterQueue")
+            self.assertEqual(
+                [e["name"] for e in cq_ctrl_doc["spec"]["admissionChecksStrategy"]["admissionChecks"]],
+                ["tpu-slice"],
+            )
+
     def test_cq_applicable_admission_checks_and_t0_pre_admission_stamp(self) -> None:
         cq_doc = {
             "spec": {
@@ -793,6 +1265,22 @@ class ChamberExtensionAdmissionCheckLoaderAndReplayTests(unittest.TestCase):
                 )
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("--extension-image requires at least one --extension", buf.getvalue())
+
+        buf_skip = io.StringIO()
+        with mock.patch("sys.stderr", buf_skip):
+            with self.assertRaises(SystemExit) as ctx_skip:
+                testrunner.main(
+                    [
+                        str(ROOT_DIR / "testscenarios" / "demo"),
+                        "--skip-chamber-deploy",
+                        "--extension",
+                        str(ROOT_DIR / "examples" / "extensions" / "mock-admission-check"),
+                        "--extension-image",
+                        "mock-admission-check-controller=img:v2",
+                    ]
+                )
+        self.assertEqual(ctx_skip.exception.code, 2)
+        self.assertIn("reused chamber keeps the extension images it was deployed with", buf_skip.getvalue())
 
         mk_dir = ROOT_DIR / "testscenarios" / "self-test-multikueue" / "mk01-greenfield-2w-symmetric-baseline"
         buf2 = io.StringIO()
