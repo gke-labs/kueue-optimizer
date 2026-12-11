@@ -30,6 +30,7 @@ Instead of experimenting on a live GPU/TPU cluster or waiting hours for real job
 | **Iteratively optimize a target metric with agents** | Let an AI agent explore what improves a specific metric on your cluster — for example, lowering the preemption rate by proposing multiple configuration options and evaluating each of them against your production scrape in isolated chambers. |
 | **Certify a new version of Kueue** | Validate an upcoming Kueue release against your own environment and traffic trace to confirm it introduces no regressions compared to your previously used version. |
 | **Test custom Kueue code changes** | Prototype a scheduler or preemption patch in a local `./kueue` checkout and benchmark it head-to-head against upstream Kueue using the per-chamber in-memory registry. |
+| **Test Kueue extension controllers (`AdmissionCheck`)** | Deploy custom or experimental `AdmissionCheck` controllers (along with their CRDs, virtual manifests, and optional local Docker images) alongside Kueue via `--extension` (`ChamberExtension`) to benchmark admission latency and preemption/re-admission behavior under replayed traces (see [`examples/extensions/mock-admission-check/`](examples/extensions/mock-admission-check/README.md)). |
 | **Evaluate MultiKueue federations** | Spin up 1 management chamber + `N` worker chambers in the same host cluster to test cross-cluster dispatching, heterogeneous worker pools, preemption, and worker outages. |
 
 ---
