@@ -15,7 +15,7 @@
 - **Title**: Unscaled `8`-Replica `Deployment` Blocking Queued Batch `Job`s (Control Twin of st83)
 - **Primary Verification Target**: Direct A/B control twin of `st83` omitting `ScaleDown` updates: `srv-pool` holds `16/16` TPUs continuously, keeping both `batch-0` and `batch-1` `Unadmitted: 2` for the entire `34s` window
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st84` (`--namespace kueue-optimizer-chamber-st84`)
-- **Dedicated Local Port Allocation**: KWOK API `--port 16484` | Prometheus `19131` (collision-free across all 98 scenarios `st01`–`st98`)
+- **Dedicated Local Port Allocation**: KWOK API `--port 16484` | Prometheus `19131` (collision-free across all 101 scenarios `st01`–`st101`)
 - **Mandatory Paired Counterpart(s)**: [`st83-deployment-scale-down-unblocks-batch-and-zero`](../st83-deployment-scale-down-unblocks-batch-and-zero/AGENTS.md)
 - **Suite Master Protocol**: See [`../AGENTS.md`](../AGENTS.md) and [`../README.md`](../README.md); auto-generated static stats in [`README.md`](README.md).
 
@@ -27,7 +27,7 @@
 
 ### Option A: Parallel Side-by-Side Execution in Separate `kueue-optimizer` Chambers
 
-Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st98`) and non-overlapping port pair (`16401/19048` .. `16498/19145`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
+Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-optimizer` chamber namespace (`kueue-optimizer-chamber-st01` .. `kueue-optimizer-chamber-st101`) and non-overlapping port pair (`16401/19048` .. `16501/19148`), you can fire this scenario and its paired counterpart(s) **concurrently in separate chambers** with zero cross-contamination:
 
 ```bash
 # Launch ST84 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st84' (API port 16484, Prom port 19131):

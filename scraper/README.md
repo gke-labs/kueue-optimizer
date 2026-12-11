@@ -30,7 +30,9 @@ For the complete output format, event envelope, `workloadState` state machine, a
   - Disabled by default (names and label values remain unchanged; **always enable `--hash-names` before sharing traces externally**).
   - When enabled, uses a per-run 256-bit CSPRNG `HMAC-SHA256` key (or an explicit shared `KUEUE_OPTIMIZER_HASH_SALT`; see [Environment Variables Reference](#environment-variables-reference)) to deterministically hash:
     - **Resource names & references**: Workload, Pod, container (including `podFailurePolicy.rules[].onExitCodes.containerName`), `schedulingGroup.podGroupName`, `AdmissionCheck` `ProvisioningRequestConfig` parameter names, Job, JobSet, Deployment, LeaderWorkerSet, and Ray object names (`h-<32-hex>`), user-chosen `JobSet` `replicatedJobs[].name` / Ray `workerGroupSpecs[].groupName` / `PodSet` names (`r-<8-hex>`), along with `ownerReferences` (on both workflow and infrastructure objects) and name-holding labels/annotations (`kueue.x-k8s.io/podset-group-name`, `kueue.x-k8s.io/job-uid`, `leaderworkerset.sigs.k8s.io/{group-key,subgroup-key}`, `ray.io/originated-from-cr-name`, etc.).
-    - **Label, taint & toleration values (keys are never hashed)**: Values of built-in organizational/identity labels & matching taints/tolerations across infrastructure and workflows (e.g. `owner`, `team`, `customer`, `project`, `cost-center`, `tenant`), workflow-only app/service/ML labels (`app.kubernetes.io/part-of`, `app.kubernetes.io/component`, `service`, `model`, `experiment`, `workload`, `run-id`, etc. — keeping Node hardware labels like `gpu.nvidia.com/model` plain), workload/PodSet-referencing labels (including `kueue.x-k8s.io/multikueue-origin-uid` and `ray.io/originated-from-cr-name`), and any additional keys or `<domain>/*` patterns passed via `--extra-hash-labels` across metadata, selectors, taints, tolerations, and affinities.
+    - **Label, taint & toleration values (denylist default vs. allowlist & key hashing)**:
+      - **Denylist mode (default under `--hash-names` / `--full-anonymization`)**: Values of built-in organizational/identity labels & matching taints/tolerations across infrastructure and workflows (e.g. `owner`, `team`, `customer`, `project`, `cost-center`, `tenant`), workflow-only app/service/ML labels (`app.kubernetes.io/part-of`, `app.kubernetes.io/component`, `service`, `model`, `experiment`, `workload`, `run-id`, etc. — keeping Node hardware labels like `gpu.nvidia.com/model` plain), workload/PodSet-referencing labels (including `kueue.x-k8s.io/multikueue-origin-uid` and `ray.io/originated-from-cr-name`), and any additional keys or `<domain>/*` patterns passed via `--extra-hash-labels` across metadata, selectors, taints, tolerations, and affinities.
+      - **Allowlist mode (`--hash-all-labels`, `--allow-plain-labels`, `--hash-label-keys`)**: Anonymizes the value of **every** label across every domain (including `kubernetes.io`, `k8s.io`, and `x-k8s.io` — no blanket domain exemption) except minimal built-in control labels (`kueue.x-k8s.io/{priority-class,managed,exclude,multikueue-origin,multikueue-worker-pod,pod-group-total-count,pod-group-fast-admission,pod-group-pod-index,max-exec-time-seconds}`, `kwok.x-k8s.io/node`, exact domain `kueue-optimizer.gke.io/*`, built-in `node.kubernetes.io/*` node-condition taints, and controller numeric/enum index labels) plus user-specified `--allow-plain-labels` entries. Allowlist patterns distinguish apex domains from subdomains explicitly: exact keys (`pool`, `topology.kubernetes.io/zone`), exact-domain wildcards (`hnc.x-k8s.io/*` does **not** match `<ns>.tree.hnc.x-k8s.io/depth`), or explicit subdomain wildcards (`*.tree.hnc.x-k8s.io/*`, `*.tree.hnc.x-k8s.io/depth`). Fails the scrape immediately if any `nodeAffinity` `Gt` or `Lt` comparison references a non-allowlisted key. Adding `--hash-label-keys` additionally anonymizes every non-allowlisted label key to a domain-separated `k-<32-hex>` identifier (recorded in `--dictionary-file`) identically across labels, `nodeSelector`, `nodeAffinity`, label selectors, taints/tolerations, `ResourceFlavor.spec.nodeLabels`, `Topology.spec.levels`, `TopologyAssignment.levels`, `topologyKey`, `matchLabelKeys`/`mismatchLabelKeys`, and label-key annotations (`kueue.x-k8s.io/podset-{required,preferred,slice-required}-topology`, `kueue.x-k8s.io/podset-slice-required-topology-constraints` JSON `topology` fields, `kueue.x-k8s.io/pod-group-pod-index-label`, and JobSet/LeaderWorkerSet `exclusive-topology` / `subgroup-exclusive-topology` annotations), while keeping required system keys (`kubernetes.io/hostname`, `kubernetes.io/metadata.name`, queue/controller workload/PodSet keys) plain so Kueue TAS and Kubernetes apiserver validation succeed.
     - **Free-form messages & UIDs**: Redacts free-form `ExecutionTimePayload.message` and `Node.status.conditions[].message` strings completely (preserving structured `reason` / `interruptionReason`), and clears `metadata.uid` / `ownerReferences[].uid`. Even when `--hash-names` is disabled, embedded URLs, IPv4 addresses, and bearer/key tokens in condition messages are scrubbed to `[REDACTED]`.
   - **Intentionally plaintext infrastructure & topology identifiers under `--hash-names=true`**: Infrastructure object names (`Node.metadata.name`, `Namespace`, `RuntimeClass`, `PriorityClass`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`, `AdmissionCheck`, `MultiKueueConfig`, `MultiKueueCluster.metadata.name`) as well as `cloud.google.com/gke-nodepool` and `topology.kubernetes.io/{region,zone}` remain in plain text under plain `--hash-names=true` so cluster topology, nodepool layout, queue hierarchy, and worker cluster names stay inspectable.
 - **Full Infrastructure & Queue Anonymization (`--full-anonymization`)**:
@@ -68,6 +70,20 @@ To cross-compile a static binary for a Linux amd64 host or container:
 cd scraper
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o cluster-scraper .
 ```
+
+### Building a Container Image
+
+To build the minimal non-root container image (`gcr.io/distroless/static:nonroot`) for in-cluster deployment:
+
+```bash
+make scraper-image SCRAPER_IMAGE=kueue-cluster-scraper:local
+# Or directly:
+docker build -t kueue-cluster-scraper:local ./scraper
+```
+
+### Deploying Inside a Kubernetes Cluster
+
+For multi-hour or multi-day captures, deploy `cluster-scraper` directly inside the target cluster writing to a `PersistentVolumeClaim` (persistent disk) using the Kustomize manifests under [`deploy/`](deploy/README.md) — covering bounded `Job` mode (recommended default), continuous `Deployment` mode (`strategy: Recreate` + `--session-subdir`), `--full-anonymization` with a separate dictionary PVC, read-only trace download (`copy-pod.yaml`), and chamber verification.
 
 ### Running Tests
 
@@ -112,6 +128,113 @@ cd scraper
 go run . -n 15s --duration 10m --output-dir /tmp/kueue-trace
 ```
 
+---
+
+## Anonymization Scenarios & Profiles
+
+`cluster-scraper` supports five progressive anonymization levels so you can match the trace's privacy boundary to where it will be stored or shared — while preserving deterministic 1-to-1 replay inside `kueue-optimizer` chambers at every level.
+
+> **Always stripped at every level (including Level 0):** Container images, commands, args, `env`/`envFrom`, volumes, secrets, probes, lifecycle hooks, pod/service network endpoints, non-Kubernetes annotations, cloud/cluster-identifying node labels (`cloud.google.com/gke-cluster-name`, `cloud.google.com/project`, `project.cloud.google.com/id`, `iam.gke.io/node-service-account`, `topology.gke.io/cluster`, EKS/AKS cluster/subscription labels), MultiKueue credentials (`spec.clusterSource`, `clusterProfile`, Secrets), `.status` subresources, and URLs/IPs/tokens embedded in condition messages.
+
+### Quick Comparison Matrix
+
+| Level | Profile | Required Flags | Workload / Pod / Container Names | Queues, Cohorts, Flavors, Nodes, Topologies & Tenant Namespaces | Label / Taint / Selector Values | Label / Taint / Topology Keys | Typical Use Case |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **0** | **Sanitization Only** *(None)* | *(none)* | Plain | Plain | Plain *(cloud/cluster labels still stripped)* | Plain | Local debugging, synthetic clusters, or non-sensitive lab traces |
+| **1** | **Standard Workload Anonymization** *(Light)* | `--hash-names` *(optional: `--extra-hash-labels`)* | Hashed (`h-` / `r-`) | Plain | Built-in sensitive + workload + `--extra-hash-labels` hashed *(denylist)* | Plain | Internal sharing where queue/nodepool/hardware topology should stay readable |
+| **2** | **Full Infrastructure & Queue Anonymization** *(Broad)* | `--full-anonymization` *(optional: `--extra-hash-labels`)* | Hashed (`h-` / `r-`) | Hashed (`h-`) *(system namespaces & classes kept plain)* | Level 1 + `hostname`, `gke-nodepool`, `reservation-name`, & protected-name matches *(denylist)* | Plain | External sharing when tenant/queue/node/topology names are confidential, but standard K8s/hardware labels can stay readable |
+| **3** | **Strict Allowlist Label-Value Anonymization** *(Strict)* | `--full-anonymization --hash-all-labels` *(optional: `--allow-plain-labels`)* | Hashed (`h-` / `r-`) | Hashed (`h-`) | **All** values across **all** domains (`kubernetes.io`, `k8s.io`, `x-k8s.io`, custom) hashed unless allowlisted *(allowlist)* | Plain | Strict external sharing where no unapproved label value may leak, while keys remain readable for analysis |
+| **4** | **Maximum Anonymization — Keys & Values** *(Maximum)* | `--full-anonymization --hash-label-keys` *(optional: `--allow-plain-labels`)* | Hashed (`h-` / `r-`) | Hashed (`h-`) | **All** non-allowlisted values hashed (`h-`) | **All** non-allowlisted keys hashed (`k-`) everywhere *(labels, selectors, taints, `Topology`, annotations)* | Highest-confidentiality production captures where even label keys (e.g., `<ns>.tree.hnc.x-k8s.io/*`, `corp.internal/*`, custom TAS levels) may reveal org/tenant identity |
+
+> **Optional add-ons for Levels 1–4:**
+> - **Local deanonymization lookup table**: Add `--dictionary-file /path/outside-output-dir/dict.txt` (written with mode `0600`; rejected if inside `--output-dir`) to map `h-`, `k-`, and `r-` digests back to original names/keys locally.
+> - **Multi-cluster (MultiKueue) correlation**: Export a shared random 256-bit `KUEUE_OPTIMIZER_HASH_SALT` (`export KUEUE_OPTIMIZER_HASH_SALT="$(openssl rand -hex 32)"`) on management and every worker scraper so identical objects/labels produce matching digests across clusters.
+> - **Chamber replay scraping (`testrunner.py`)**: Mirror any level with `--scrape-hash-names`, `--scrape-full-anonymization`, `--scrape-hash-all-labels`, `--scrape-allow-plain-labels`, `--scrape-hash-label-keys`, and `--scrape-dictionary-file`.
+
+### Level 0: Sanitization Only (No Name or Label Hashing)
+
+Strips application payloads, secrets, credentials, cloud/cluster IDs, and disallowed annotations while keeping all Kubernetes/Kueue object names and remaining labels readable. Suitable only for synthetic benchmarks or strictly private local debugging.
+
+```bash
+./cluster-scraper \
+  --interval 30s \
+  --duration 1h \
+  --output-dir ../my-scrapes/level0-local
+```
+
+### Level 1: Standard Workload Anonymization (`--hash-names`)
+
+Hides who submitted what (Jobs, JobSets, Deployments, LeaderWorkerSets, Ray workloads, Pods, containers, PodSet names, UIDs, free-form condition messages, and organizational/ML labels like `owner`, `team`, `project`, `model`, `experiment`), while keeping `Namespace`, `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Node`, `Topology`, and hardware/region/zone labels readable.
+
+```bash
+./cluster-scraper \
+  --interval 30s \
+  --duration 1h \
+  --hash-names \
+  --extra-hash-labels "corp.example.com/*,billing-code" \
+  --dictionary-file ../my-experiments/level1-dict.txt \
+  --output-dir ../my-scrapes/level1-workloads
+```
+
+### Level 2: Full Infrastructure & Queue Anonymization (`--full-anonymization`)
+
+Adds full anonymization of cluster tenancy and queue topology — hashing `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Node`, `Topology`, and non-system `Namespace` names, plus `kubernetes.io/hostname`, `cloud.google.com/gke-nodepool`, `cloud.google.com/reservation-name`, and any unmapped label/annotation/taint/selector value repeating a protected infrastructure/namespace name. Label keys and non-denylist hardware/region/zone label values remain plain.
+
+```bash
+./cluster-scraper \
+  --interval 30s \
+  --duration 1h \
+  --full-anonymization \
+  --extra-hash-labels "corp.example.com/*" \
+  --dictionary-file ../my-experiments/level2-dict.txt \
+  --output-dir ../my-scrapes/level2-full-infra
+```
+
+### Level 3: Strict Allowlist Label-Value Anonymization (`--full-anonymization --hash-all-labels`)
+
+Switches label handling from a denylist to a **fail-closed allowlist**: the value of **every** label across **every** domain (including `kubernetes.io`, `k8s.io`, and `x-k8s.io`) is hashed unless it is a minimal built-in Kueue/KWOK/controller control label or explicitly listed in `--allow-plain-labels`. Label keys stay plain so operators can still inspect which label families exist without seeing any values. *(Note: `--hash-all-labels` can also be combined with `--hash-names` instead of `--full-anonymization` if you want allowlist label values while keeping infrastructure/queue names plain.)*
+
+```bash
+./cluster-scraper \
+  --interval 30s \
+  --duration 1h \
+  --full-anonymization \
+  --hash-all-labels \
+  --allow-plain-labels "topology.kubernetes.io/zone,hnc.x-k8s.io/*,hw.example.com/gpu-gen" \
+  --dictionary-file ../my-experiments/level3-dict.txt \
+  --output-dir ../my-scrapes/level3-strict-allowlist
+```
+
+### Level 4: Maximum Anonymization — Keys & Values (`--full-anonymization --hash-label-keys`)
+
+Near-complete opacity while staying 100% replayable. `--hash-label-keys` implies `--hash-all-labels` and uses the exact same allowlist to hash **both** the key (`k-<32-hex>`) and value (`h-<32-hex>`) of every non-allowlisted label everywhere it is referenced — including `Node` labels/taints, `Namespace` labels, `ClusterQueue.spec.namespaceSelector`, `ResourceFlavor` `nodeLabels`/`nodeTaints`/`tolerations`, `RuntimeClass`, `Topology.spec.levels`, `TopologyAssignment.levels`, `nodeSelector`, `nodeAffinity`, `PodAffinity`/`PodAntiAffinity` (`topologyKey`, `matchLabelKeys`, `mismatchLabelKeys`), `TopologySpreadConstraint`, and label-key annotations (Kueue TAS `podset-*-topology`, `podset-slice-required-topology-constraints` JSON, `pod-group-pod-index-label`, and JobSet/LeaderWorkerSet `exclusive-topology`).
+
+```bash
+./cluster-scraper \
+  --interval 30s \
+  --duration 1h \
+  --full-anonymization \
+  --hash-label-keys \
+  --allow-plain-labels "hw.example.com/gpu-gen,hw.example.com/rack-power-kw" \
+  --dictionary-file ../my-experiments/level4-dict.txt \
+  --output-dir ../my-scrapes/level4-max-keys-and-values
+```
+
+**What remains plaintext even at Level 4 (irreducible scheduling/API minimum):**
+- Structural Kubernetes/Kueue label **keys** required by apiserver/TAS/controller validation (their **values** are still hashed): `kubernetes.io/hostname`, `kubernetes.io/metadata.name`, `kueue.x-k8s.io/{queue-name,local-queue-name,cluster-queue-name}`, and controller-owned workload/PodSet keys (`job-name`, `jobset.sigs.k8s.io/replicatedjob-name`, etc.).
+- Minimal built-in control flags & numeric/enum controller labels (`kueue.x-k8s.io/{priority-class,managed,exclude,multikueue-origin,multikueue-worker-pod,pod-group-total-count,pod-group-fast-admission,pod-group-pod-index,max-exec-time-seconds}`, `kwok.x-k8s.io/node`, exact domain `kueue-optimizer.gke.io/*`, built-in `node.kubernetes.io/*` node-condition taints, and controller index labels such as `batch.kubernetes.io/job-completion-index`).
+- Built-in system namespaces (`default`, `kube-system`, `kube-public`, `kube-node-lease`, `kueue-system`, `jobset-system`, `infra-pods`), scheduling class & MultiKueue names (`WorkloadPriorityClass`, `RuntimeClass`, `PriorityClass`, `AdmissionCheck`, `MultiKueueConfig`, `MultiKueueCluster`), numeric resource quantities/timestamps, and any patterns you explicitly pass via `--allow-plain-labels`.
+
+### Operational Notes & Allowlist Rules (Levels 3–4)
+
+- **Denylist vs. allowlist are mutually exclusive:** `--extra-hash-labels` (Levels 1–2) cannot be combined with `--hash-all-labels`, `--allow-plain-labels`, or `--hash-label-keys` (Levels 3–4).
+- **Explicit apex vs. subdomain matching in `--allow-plain-labels`:**
+  - Exact key: `pool` or `topology.kubernetes.io/zone` (matches only that key).
+  - Exact-domain wildcard: `hnc.x-k8s.io/*` matches `hnc.x-k8s.io/included-namespace`, and **never** matches subdomains such as `<namespace>.tree.hnc.x-k8s.io/depth`.
+  - Explicit subdomain wildcard: `*.public.example.com/*` or `*.tree.hnc.x-k8s.io/depth` matches subdomains **only**, and never matches the apex domain (`public.example.com/*`).
+- **Numeric `nodeAffinity` (`Gt` / `Lt`) fail-fast protection:** In allowlist mode (Levels 3–4), if any workload compares a non-allowlisted label key with `Gt` or `Lt` in `nodeAffinity`, `cluster-scraper` terminates immediately with an error naming the key rather than hashing integers into strings. Add that key to `--allow-plain-labels` and re-run.
+- **In-cluster captures:** For long-running in-cluster captures at Levels 2–4, start from [`deploy/overlays/full-anonymization/`](deploy/README.md#full-anonymization--multikueue-shared-salt) (which keeps `--dictionary-file` on a separate PVC from traces) and append `--hash-all-labels`, `--hash-label-keys`, and `--allow-plain-labels=...` to your local overlay patch.
+
 ### CLI Flags Reference
 
 | Flag | Shorthand / Alias | Default | Description |
@@ -121,16 +244,21 @@ go run . -n 15s --duration 10m --output-dir /tmp/kueue-trace
 | `--interval` | `-n` | `60s` | Periodic infrastructure scrape interval. Accepts Go duration strings (e.g. `30s`, `2m`) or plain positive seconds (e.g. `60`). |
 | `--duration` | — | `0` | Total run duration (e.g. `5m`, `2h`). When `0`, runs until interrupted (`SIGINT` / `SIGTERM`). |
 | `--output-dir` | — | `.` | Directory where output JSON Lines files are written (created automatically if it does not exist). |
+| `--session-subdir` | — | `false` | Create a unique UTC timestamped subdirectory (`scrape-YYYYMMDDTHHMMSSZ`, with `-1`, `-2`, ... fallback on same-second collisions) inside `--output-dir` for each run so Pod restarts or repeated runs on a persistent volume never truncate earlier traces. |
+| `--check-ready-file` | — | `""` | Probe whether the readiness marker file written via `KUEUE_OPTIMIZER_READY_FILE` exists as a regular non-symlink JSON file reporting `ready: true`, then exit `0` (ready) or `1` (not ready) without connecting to Kubernetes. Intended for Kubernetes `readinessProbe` on shell-less (`distroless`) containers. |
 | `--infra-file` | — | `infra.json` | Filename (relative to `--output-dir`) or absolute path for infrastructure and scheduled/running pod events. |
 | `--workflows-file` | — | `workflows.json` | Filename (relative to `--output-dir`) or absolute path for sanitized workflow creation, update, and deletion events. |
 | `--execution-time-file` | — | `execution-time.json` | Filename (relative to `--output-dir`) or absolute path for Kueue `Workload` admission and partial/full execution events. |
 | `--hash-names` | `--sha256-names` | `false` | Replace names of `Workload`s, `Pod`s, `Job`s, `JobSet`s, `LeaderWorkerSet`s, `Deployment`s, `RayJob`s, and `RayCluster`s, and also enable hashing of sensitive, workload-referencing, and `--extra-hash-labels` label values across scraped objects and selectors using per-run HMAC-SHA256 digests. |
 | `--full-anonymization` | — | `false` | Implies `--hash-names` and additionally anonymizes `ClusterQueue`, `Cohort`, `LocalQueue`, `ResourceFlavor`, `Node`, `Topology`, and non-system `Namespace` names (preserving `default`, `kube-system`, `kube-public`, `kube-node-lease`, `kueue-system`, `jobset-system`, and `infra-pods`), plus `kubernetes.io/hostname`, `cloud.google.com/gke-nodepool`, and `cloud.google.com/reservation-name` label values, along with all cross-references across `infra.json`, `workflows.json`, and `execution-time.json`. |
+| `--hash-all-labels` | — | `false` | Switches label anonymization from denylist to allowlist mode: anonymizes values of every label across all domains (including `kubernetes.io`, `k8s.io`, `x-k8s.io`) except minimal built-in control labels and `--allow-plain-labels`; fails the scrape if `nodeAffinity` `Gt`/`Lt` references a non-allowlisted key (requires `--hash-names` or `--full-anonymization`; incompatible with `--extra-hash-labels`). |
+| `--allow-plain-labels` | — | `""` | Comma-separated allowlist of label keys or explicit patterns to keep plain in allowlist mode (implies `--hash-all-labels`; may be repeated; incompatible with `--extra-hash-labels`). Entries must be exact keys (`pool`, `topology.kubernetes.io/zone`), exact-domain wildcards (`<domain>/*`, **no** subdomains), or explicit subdomain wildcards (`*.<domain>/*`, `*.<domain>/<name>`). |
+| `--hash-label-keys` | — | `false` | Implies `--hash-all-labels` and anonymizes both label keys (`k-<32-hex>`) and values (`h-<32-hex>`) for every non-allowlisted label consistently across labels, selectors, affinities, taints, tolerations, `ResourceFlavor`s, `Topology` levels, `TopologyAssignment`s, `topologyKey`, `matchLabelKeys`/`mismatchLabelKeys`, and label-key annotations (requires `--hash-names` or `--full-anonymization`; incompatible with `--extra-hash-labels`). |
 | `--dictionary-file` | — | `""` | Optional output path (resolved relative to the current working directory; must not reside inside `--output-dir` or trace output directories) where `<anonymized> <original>` mappings (one pair per line, file mode `0600`) are atomically initialized and incrementally appended for later local deanonymization (requires `--hash-names` or `--full-anonymization`). |
 | `--pause-image` | — | `registry.k8s.io/pause:3.10` | Pause container image substituted into all sanitized workflow container specs. |
 | `--kueue-namespace` | — | `kueue-system` | Namespace containing the Kueue controller `ConfigMap` (when non-empty, must be a valid DNS-1123 Kubernetes namespace name; `""` disables `Configuration` scraping). |
 | `--kueue-configmap` | — | `kueue-manager-config` | Name of the Kueue controller `ConfigMap` holding `controller_manager_config.yaml` (`""` disables `Configuration` scraping). |
-| `--extra-hash-labels` | — | `""` | Comma-separated additional list of label keys or `<domain>/*` patterns (matched case-insensitively; flag may also be repeated) to deterministically hash across scraped objects and selectors in addition to the built-in sensitive label list (requires `--hash-names`). |
+| `--extra-hash-labels` | — | `""` | Comma-separated additional list of label keys or `<domain>/*` patterns (matched case-insensitively; flag may also be repeated) to deterministically hash in denylist mode across scraped objects and selectors in addition to the built-in sensitive label list (requires `--hash-names`; incompatible with `--hash-all-labels` / `--allow-plain-labels` / `--hash-label-keys`). |
 | `--qps` | — | `200` | Kubernetes API client QPS rate limit. |
 | `--burst` | — | `400` | Kubernetes API client burst limit. |
 
@@ -177,7 +305,7 @@ See [`SCRAPER-SCHEMA.md`](SCRAPER-SCHEMA.md) for detailed field-by-field documen
 
 ## RBAC Permissions
 
-When running `cluster-scraper` with a dedicated Kubernetes `ServiceAccount` (either via kubeconfig or in-cluster), bind it to a `ClusterRole` with read-only `get`, `list`, and `watch` access (RBAC permissions are unchanged by namespace scoping because `cluster-scraper` still lists and watches cluster-wide before filtering out-of-scope namespaces in memory):
+When running `cluster-scraper` with a dedicated Kubernetes `ServiceAccount` (either via kubeconfig or in-cluster), bind it to a read-only `ClusterRole` with `get`, `list`, and `watch` access, plus a namespace-scoped `Role` in `kueue-system` for `ConfigMap/kueue-manager-config` so cluster-wide `ConfigMap` read access is never needed (ready-to-apply manifests live in [`deploy/base/rbac.yaml`](deploy/base/rbac.yaml); RBAC permissions are unchanged by namespace scoping because `cluster-scraper` lists and watches cluster-wide before filtering out-of-scope namespaces in memory):
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -188,13 +316,6 @@ rules:
   - apiGroups: [""]
     resources: ["nodes", "namespaces", "pods"]
     verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    # If your cluster passes a custom --kueue-configmap name (or Kueue Deployment --config
-    # mounts a non-default ConfigMap), add that ConfigMap name here — or pass
-    # --kueue-namespace "" / --kueue-configmap "" to disable ConfigMap/Deployment reads.
-    resourceNames: ["kueue-manager-config"]
-    verbs: ["get"]
   - apiGroups: ["node.k8s.io"]
     resources: ["runtimeclasses"]
     verbs: ["get", "list", "watch"]
@@ -230,4 +351,18 @@ rules:
   - apiGroups: ["ray.io"]
     resources: ["rayjobs", "rayclusters"]
     verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kueue-cluster-scraper-config
+  namespace: kueue-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    # If your cluster passes a custom --kueue-configmap name (or Kueue Deployment --config
+    # mounts a non-default ConfigMap), add that ConfigMap name here — or pass
+    # --kueue-namespace "" / --kueue-configmap "" to disable ConfigMap/Deployment reads.
+    resourceNames: ["kueue-manager-config"]
+    verbs: ["get"]
 ```

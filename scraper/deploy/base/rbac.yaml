@@ -1,0 +1,111 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Strictly read-only RBAC for cluster-scraper.
+# Note: Secrets, ClusterProfiles, and cluster-wide ConfigMaps are intentionally NEVER granted.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kueue-cluster-scraper
+  labels:
+    app.kubernetes.io/name: kueue-cluster-scraper
+    app.kubernetes.io/part-of: kueue-optimizer
+rules:
+- apiGroups: [""]
+  resources: ["nodes", "namespaces", "pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["node.k8s.io"]
+  resources: ["runtimeclasses"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["scheduling.k8s.io"]
+  resources: ["priorityclasses"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["kueue.x-k8s.io"]
+  resources:
+  - "admissionchecks"
+  - "clusterqueues"
+  - "cohorts"
+  - "localqueues"
+  - "multikueueclusters"
+  - "multikueueconfigs"
+  - "resourceflavors"
+  - "topologies"
+  - "workloadpriorityclasses"
+  - "workloads"
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["jobset.x-k8s.io"]
+  resources: ["jobsets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["leaderworkerset.x-k8s.io"]
+  resources: ["leaderworkersets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["ray.io"]
+  resources: ["rayjobs", "rayclusters"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kueue-cluster-scraper
+  labels:
+    app.kubernetes.io/name: kueue-cluster-scraper
+    app.kubernetes.io/part-of: kueue-optimizer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kueue-cluster-scraper
+subjects:
+- kind: ServiceAccount
+  name: kueue-cluster-scraper
+  namespace: kueue-scraper
+---
+# Namespace-scoped read of Kueue's controller Configuration ConfigMap only.
+# Update metadata.namespace (and --kueue-namespace) if Kueue is installed outside kueue-system,
+# or add custom ConfigMap names to resourceNames if your Kueue Deployment mounts a non-default one.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kueue-cluster-scraper-config
+  namespace: kueue-system
+  labels:
+    app.kubernetes.io/name: kueue-cluster-scraper
+    app.kubernetes.io/part-of: kueue-optimizer
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["kueue-manager-config"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kueue-cluster-scraper-config
+  namespace: kueue-system
+  labels:
+    app.kubernetes.io/name: kueue-cluster-scraper
+    app.kubernetes.io/part-of: kueue-optimizer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kueue-cluster-scraper-config
+subjects:
+- kind: ServiceAccount
+  name: kueue-cluster-scraper
+  namespace: kueue-scraper

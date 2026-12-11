@@ -1,0 +1,103 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kueue-cluster-scraper
+  namespace: kueue-scraper
+  labels:
+    app.kubernetes.io/name: kueue-cluster-scraper
+    app.kubernetes.io/component: scraper
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  replicas: 1
+  # ReadWriteOnce PersistentVolumeClaims require Recreate so the old pod detaches
+  # the disk and flushes logs on SIGTERM before a replacement pod mounts it.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kueue-cluster-scraper
+      app.kubernetes.io/component: scraper
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kueue-cluster-scraper
+        app.kubernetes.io/component: scraper
+        app.kubernetes.io/part-of: kueue-optimizer
+    spec:
+      serviceAccountName: kueue-cluster-scraper
+      automountServiceAccountToken: true
+      # Allow ample time on SIGTERM (e.g. `kubectl scale --replicas=0`) to emit
+      # ScrapeEnded PartialExecution records and fsync() all NDJSON logs.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: scraper
+        # Override this placeholder image with your built/pushed image via Kustomize `images:`
+        # or `kubectl set image` (see scraper/deploy/README.md).
+        image: kueue-cluster-scraper:latest
+        imagePullPolicy: IfNotPresent
+        args:
+        - --interval=60s
+        - --duration=0
+        - --output-dir=/data/traces
+        # Required for Deployment mode: creates a unique UTC timestamped subdir on every
+        # startup so unexpected Pod restarts never truncate an earlier trace on the PVC.
+        - --session-subdir
+        env:
+        - name: KUEUE_OPTIMIZER_READY_FILE
+          value: /tmp/kueue-scraper-ready.json
+        readinessProbe:
+          exec:
+            command:
+            - /cluster-scraper
+            - --check-ready-file=/tmp/kueue-scraper-ready.json
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 12
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+          limits:
+            cpu: "2"
+            memory: 4Gi
+        volumeMounts:
+        - name: scraper-data
+          mountPath: /data
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: scraper-data
+        persistentVolumeClaim:
+          claimName: kueue-scraper-data
+      - name: tmp
+        emptyDir:
+          sizeLimit: 16Mi
