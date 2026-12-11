@@ -37,6 +37,7 @@ import sys
 import time
 from typing import Any
 
+from chamber.parsers import normalize_scrape_interval
 from chamber_common import (
     ChamberManager,
     DEFAULT_FAIR_SHARING_PREEMPTION_STRATEGIES,
@@ -147,6 +148,63 @@ def build_demo_queues_manifests(
     return docs
 
 
+def _normalize_override_value(value: Any) -> Any:
+    """Treat blank/whitespace-only string values (e.g. empty env vars) as None."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    return value
+
+
+def _normalize_shorthand_args(raw_args: list[str], parser: argparse.ArgumentParser) -> list[str]:
+    """Rewrite shorthand positional tokens without corrupting option values or tokens after `--`."""
+    opt_arity: dict[str, int] = {}
+    for action in parser._actions:
+        if not action.option_strings:
+            continue
+        if action.nargs == 0:
+            arity = 0
+        elif action.nargs is None:
+            arity = 1
+        elif isinstance(action.nargs, int):
+            arity = max(0, action.nargs)
+        else:
+            arity = 1
+        for opt in action.option_strings:
+            opt_arity[opt] = arity
+
+    normalized: list[str] = []
+    i = 0
+    n = len(raw_args)
+    while i < n:
+        tok = raw_args[i]
+        if tok == "--":
+            normalized.extend(raw_args[i:])
+            break
+        if tok.startswith("-"):
+            normalized.append(tok)
+            i += 1
+            if "=" not in tok:
+                arity = opt_arity.get(tok, 0)
+                if arity > 0:
+                    take = min(arity, n - i)
+                    normalized.extend(raw_args[i : i + take])
+                    i += take
+            continue
+        normalized.append(SHORTHAND_POSITIONAL_FLAGS.get(tok, tok))
+        i += 1
+    return normalized
+
+
+def _argv_before_double_dash(argv: list[str]) -> list[str]:
+    out: list[str] = []
+    for tok in argv:
+        if tok == "--":
+            break
+        out.append(tok)
+    return out
+
+
 def build_demo_jobsets_manifests(
     jobset_count: int,
     workload_namespace: str,
@@ -161,6 +219,10 @@ def build_demo_jobsets_manifests(
     total_memory_gb: int,
     pod_execution_seconds: float,
     pause_image: str,
+    *,
+    node_cpu: int | None = None,
+    node_memory_gb: int | None = None,
+    total_pods_capacity: int | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Build deterministic pseudo-random JobSets and return (manifests, total_pods)."""
     pods_span = max(1, max_pods - min_pods + 1)
@@ -177,11 +239,21 @@ def build_demo_jobsets_manifests(
         cpu = min_cpu + ((idx * 3 + 1) % cpu_span)
         mem_gb = min_mem_gb + ((idx * 5 + 2) % mem_span)
 
-        # Clamp per-pod requests so a single JobSet never exceeds the total ClusterQueue quota
+        # Clamp per-pod requests to per-node capacity and total ClusterQueue quota.
+        if node_cpu is not None and cpu > node_cpu:
+            cpu = max(min_cpu, node_cpu)
+        if node_memory_gb is not None and mem_gb > node_memory_gb:
+            mem_gb = max(min_mem_gb, node_memory_gb)
+        if total_pods_capacity is not None and pods > total_pods_capacity:
+            pods = max(min_pods, total_pods_capacity)
         while pods * cpu > total_cpu and cpu > min_cpu:
             cpu -= 1
         while pods * mem_gb > total_memory_gb and mem_gb > min_mem_gb:
             mem_gb -= 1
+        while pods * cpu > total_cpu and pods > min_pods:
+            pods -= 1
+        while pods * mem_gb > total_memory_gb and pods > min_pods:
+            pods -= 1
 
         total_pods += pods
         docs.append(
@@ -482,14 +554,52 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    normalized_args = [SHORTHAND_POSITIONAL_FLAGS.get(a, a) for a in raw_args]
-
     parser = build_arg_parser()
+    normalized_args = _normalize_shorthand_args(raw_args, parser)
     args = parser.parse_args(normalized_args)
+
+    args.fair_sharing_strategies = _normalize_override_value(args.fair_sharing_strategies)
+    args.afs_usage_half_life = _normalize_override_value(args.afs_usage_half_life)
+    args.afs_sampling_interval = _normalize_override_value(args.afs_sampling_interval)
+    args.afs_resource_weights = _normalize_override_value(args.afs_resource_weights)
+    args.kueue_feature_gates = _normalize_override_value(args.kueue_feature_gates)
+    args.kueue_image = _normalize_override_value(args.kueue_image)
+
+    if args.cleanup and args.cleanup_workloads:
+        parser.error("Cannot combine --cleanup and --cleanup-workloads; pick one cleanup mode.")
+    explicit_no_cleanup = any(tok in ("--no-cleanup", "--keep") for tok in _argv_before_double_dash(normalized_args))
+    if args.cleanup_after and explicit_no_cleanup:
+        parser.error("--cleanup-after and --no-cleanup / --keep cannot be combined.")
+
+    if args.cleanup:
+        if args.dry_run:
+            print(f"[dry-run] Would tear down chamber in host namespace '{args.namespace}'.")
+            return 0
+        with termination_signal_handlers():
+            try:
+                mgr = ChamberManager(
+                    chamber_namespace=args.namespace,
+                    workload_namespace=args.workload_namespace,
+                    apiserver_port=args.port,
+                    prometheus_port=args.prometheus_port,
+                    scrape_interval=args.scrape_interval,
+                    registry_port=args.registry_port,
+                    registry_memory_limit=args.registry_memory_limit,
+                    resource_profile=args.resource_profile,
+                    kueue_image=args.kueue_image,
+                    kueue_build_dir=args.kueue_build_dir,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
+            try:
+                mgr.cleanup_chamber()
+            finally:
+                mgr.close()
+        return 0
 
     enable_fair_sharing = resolve_fair_sharing_arg(
         args.fair_sharing,
-        args.skip_chamber_deploy and not args.cleanup and not args.cleanup_workloads,
+        args.skip_chamber_deploy and not args.cleanup_workloads,
         parser,
     )
 
@@ -500,9 +610,6 @@ def main(argv: list[str] | None = None) -> int:
         args.no_cleanup = True
     elif not args.watch:
         args.no_cleanup = True
-
-    if args.cleanup and args.cleanup_workloads:
-        parser.error("Cannot combine --cleanup and --cleanup-workloads; pick one cleanup mode.")
 
     total_cpu = args.nodes * args.node_cpu
     total_memory_gb = args.nodes * args.node_memory_gb
@@ -532,7 +639,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"--min-cpu ({args.min_cpu}) must be <= --max-cpu ({args.max_cpu})")
         if args.min_mem_gb > args.max_mem_gb:
             raise ValueError(f"--min-mem-gb ({args.min_mem_gb}) must be <= --max-mem-gb ({args.max_mem_gb})")
-        if args.jobsets > 0 and not args.cleanup and not args.cleanup_workloads:
+        if args.jobsets > 0 and not args.cleanup_workloads:
             if args.min_pods > total_pods:
                 raise ValueError(
                     f"--min-pods ({args.min_pods}) exceeds total cluster pod capacity ({total_pods})"
@@ -547,6 +654,29 @@ def main(argv: list[str] | None = None) -> int:
                     f"Minimum JobSet memory (--min-pods={args.min_pods} * --min-mem-gb={args.min_mem_gb}Gi) "
                     f"exceeds total cluster memory ({total_memory_gb}Gi)"
                 )
+            if args.max_pods > total_pods:
+                raise ValueError(
+                    f"--max-pods ({args.max_pods}) exceeds total cluster pod capacity ({total_pods})"
+                )
+            if args.max_pods * args.min_cpu > total_cpu:
+                raise ValueError(
+                    f"Maximum JobSet CPU at min per-pod CPU (--max-pods={args.max_pods} * --min-cpu={args.min_cpu}) "
+                    f"exceeds total cluster CPU ({total_cpu})"
+                )
+            if args.max_pods * args.min_mem_gb > total_memory_gb:
+                raise ValueError(
+                    f"Maximum JobSet memory at min per-pod memory (--max-pods={args.max_pods} * "
+                    f"--min-mem-gb={args.min_mem_gb}Gi) exceeds total cluster memory ({total_memory_gb}Gi)"
+                )
+            if args.max_cpu > args.node_cpu:
+                raise ValueError(
+                    f"--max-cpu ({args.max_cpu}) exceeds per-node CPU capacity (--node-cpu={args.node_cpu})"
+                )
+            if args.max_mem_gb > args.node_memory_gb:
+                raise ValueError(
+                    f"--max-mem-gb ({args.max_mem_gb}Gi) exceeds per-node memory capacity "
+                    f"(--node-memory-gb={args.node_memory_gb}Gi)"
+                )
         fair_sharing_strategies = (
             parse_fair_sharing_strategies(args.fair_sharing_strategies)
             if args.fair_sharing_strategies is not None
@@ -559,6 +689,7 @@ def main(argv: list[str] | None = None) -> int:
             resource_weights=args.afs_resource_weights,
         )
         kueue_feature_gates = parse_feature_gates_arg(args.kueue_feature_gates)
+        args.scrape_interval = normalize_scrape_interval(args.scrape_interval)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -575,7 +706,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     if (
         args.skip_chamber_deploy
-        and not args.cleanup
         and not args.cleanup_workloads
         and has_cli_controller_override
     ):
@@ -585,70 +715,25 @@ def main(argv: list[str] | None = None) -> int:
             "controller configuration is only applied when deploying a chamber."
         )
 
-    mgr = ChamberManager(
-        chamber_namespace=args.namespace,
-        workload_namespace=args.workload_namespace,
-        apiserver_port=args.port,
-        prometheus_port=args.prometheus_port,
-        scrape_interval=args.scrape_interval,
-        registry_port=args.registry_port,
-        registry_memory_limit=args.registry_memory_limit,
-        resource_profile=args.resource_profile,
-        kueue_image=args.kueue_image,
-        kueue_build_dir=args.kueue_build_dir,
-        enable_fair_sharing=enable_fair_sharing,
-        fair_sharing_strategies=fair_sharing_strategies,
-        admission_fair_sharing=afs_cfg,
-        kueue_feature_gates=kueue_feature_gates,
-    )
-
-    effective_cq_fs = enable_fair_sharing
-    if args.skip_chamber_deploy and not args.dry_run and not args.cleanup and not args.cleanup_workloads:
-        live_fs = mgr.detect_live_fair_sharing_enabled()
-        if live_fs is not None:
-            effective_cq_fs = live_fs
-
-    node_docs = build_demo_nodes_manifests(
-        node_count=args.nodes,
-        node_cpu=args.node_cpu,
-        node_memory_gb=args.node_memory_gb,
-        node_pods=args.node_pods,
-    )
-    queue_docs = build_demo_queues_manifests(
-        workload_namespace=args.workload_namespace,
-        resource_flavor_name=args.resource_flavor,
-        cluster_queue_name=args.cluster_queue,
-        local_queue_name=args.local_queue,
-        queueing_strategy=queueing_strategy,
-        total_cpu=total_cpu,
-        total_memory_gb=total_memory_gb,
-        total_pods=total_pods,
-        enable_fair_sharing=effective_cq_fs,
-    )
-    jobset_docs, total_workload_pods = build_demo_jobsets_manifests(
-        jobset_count=args.jobsets,
-        workload_namespace=args.workload_namespace,
-        local_queue_name=args.local_queue,
-        min_pods=args.min_pods,
-        max_pods=args.max_pods,
-        min_cpu=args.min_cpu,
-        max_cpu=args.max_cpu,
-        min_mem_gb=args.min_mem_gb,
-        max_mem_gb=args.max_mem_gb,
-        total_cpu=total_cpu,
-        total_memory_gb=total_memory_gb,
-        pod_execution_seconds=exec_seconds,
-        pause_image=args.pause_image or DEFAULT_PAUSE_IMAGE,
-    )
-
-    if args.cleanup:
-        if args.dry_run:
-            mgr.close()
-            print(f"[dry-run] Would tear down chamber in host namespace '{args.namespace}'.")
-            return 0
-        with termination_signal_handlers():
-            mgr.cleanup_chamber()
-        return 0
+    try:
+        mgr = ChamberManager(
+            chamber_namespace=args.namespace,
+            workload_namespace=args.workload_namespace,
+            apiserver_port=args.port,
+            prometheus_port=args.prometheus_port,
+            scrape_interval=args.scrape_interval,
+            registry_port=args.registry_port,
+            registry_memory_limit=args.registry_memory_limit,
+            resource_profile=args.resource_profile,
+            kueue_image=args.kueue_image,
+            kueue_build_dir=args.kueue_build_dir,
+            enable_fair_sharing=enable_fair_sharing,
+            fair_sharing_strategies=fair_sharing_strategies,
+            admission_fair_sharing=afs_cfg,
+            kueue_feature_gates=kueue_feature_gates,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.cleanup_workloads:
         if args.dry_run:
@@ -666,6 +751,52 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 mgr.close()
         return 0
+
+    try:
+        effective_cq_fs = enable_fair_sharing
+        if args.skip_chamber_deploy and not args.dry_run:
+            live_fs = mgr.detect_live_fair_sharing_enabled()
+            if live_fs is not None:
+                effective_cq_fs = live_fs
+
+        node_docs = build_demo_nodes_manifests(
+            node_count=args.nodes,
+            node_cpu=args.node_cpu,
+            node_memory_gb=args.node_memory_gb,
+            node_pods=args.node_pods,
+        )
+        queue_docs = build_demo_queues_manifests(
+            workload_namespace=args.workload_namespace,
+            resource_flavor_name=args.resource_flavor,
+            cluster_queue_name=args.cluster_queue,
+            local_queue_name=args.local_queue,
+            queueing_strategy=queueing_strategy,
+            total_cpu=total_cpu,
+            total_memory_gb=total_memory_gb,
+            total_pods=total_pods,
+            enable_fair_sharing=effective_cq_fs,
+        )
+        jobset_docs, total_workload_pods = build_demo_jobsets_manifests(
+            jobset_count=args.jobsets,
+            workload_namespace=args.workload_namespace,
+            local_queue_name=args.local_queue,
+            min_pods=args.min_pods,
+            max_pods=args.max_pods,
+            min_cpu=args.min_cpu,
+            max_cpu=args.max_cpu,
+            min_mem_gb=args.min_mem_gb,
+            max_mem_gb=args.max_mem_gb,
+            total_cpu=total_cpu,
+            total_memory_gb=total_memory_gb,
+            pod_execution_seconds=exec_seconds,
+            pause_image=args.pause_image or DEFAULT_PAUSE_IMAGE,
+            node_cpu=args.node_cpu,
+            node_memory_gb=args.node_memory_gb,
+            total_pods_capacity=total_pods,
+        )
+    except BaseException:
+        mgr.close()
+        raise
 
     if args.dry_run:
         mgr.close()
@@ -686,12 +817,30 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     should_cleanup_chamber = not args.no_cleanup
-    with managed_chamber(
-        mgr,
-        skip_deploy=args.skip_chamber_deploy,
-        should_cleanup=should_cleanup_chamber,
-        initial_nodes=node_docs,
+    failed_jobsets = 0
+    with (
+        termination_signal_handlers(),
+        managed_chamber(
+            mgr,
+            skip_deploy=args.skip_chamber_deploy,
+            should_cleanup=should_cleanup_chamber,
+            initial_nodes=node_docs,
+        ),
     ):
+        if args.skip_chamber_deploy and (args.kueue_build_dir or args.kueue_image):
+            if args.kueue_build_dir:
+                built_ref, built_dig = mgr.build_and_push_kueue_image(
+                    args.kueue_build_dir,
+                    tag="adhoc",
+                    stage_if_needed=True,
+                )
+                mgr.update_kueue_image(
+                    f"{built_ref}@{built_dig}" if built_dig else built_ref,
+                    push_if_local=False,
+                )
+            elif args.kueue_image:
+                mgr.update_kueue_image(args.kueue_image)
+
         print(
             f"==> Connecting to the chamber's KWOK kube-apiserver on localhost:{args.port}...",
             flush=True,
@@ -734,19 +883,30 @@ def main(argv: list[str] | None = None) -> int:
                 snap = query_cluster_status(mgr)
                 adm = snap.cq_admitted_by_name.get(args.cluster_queue, snap.workloads_admitted)
                 pend = snap.cq_pending_by_name.get(args.cluster_queue, snap.workloads_pending)
+                failed_part = f" | JobSets Failed: {snap.jobsets_failed:2d}" if snap.jobsets_failed > 0 else ""
                 print(
-                    f"  [Status] JobSets Completed: {snap.jobsets_completed:2d}/{args.jobsets:2d} | "
+                    f"  [Status] JobSets Completed: {snap.jobsets_completed:2d}/{args.jobsets:2d}{failed_part} | "
                     f"CQ Admitted: {adm:2d} | CQ Pending: {pend:2d} | "
                     f"Pods Running: {snap.pods_running:3d} | Pods Succeeded: {snap.pods_succeeded:3d}",
                     flush=True,
                 )
-                if snap.jobsets_completed >= args.jobsets:
-                    print(f"==> All {args.jobsets} JobSets completed!", flush=True)
+                if snap.jobsets_completed + snap.jobsets_failed >= args.jobsets:
+                    failed_jobsets = snap.jobsets_failed
+                    if failed_jobsets > 0:
+                        print(
+                            f"==> All {args.jobsets} JobSets reached terminal state "
+                            f"({snap.jobsets_completed} completed, {failed_jobsets} failed).",
+                            flush=True,
+                        )
+                    else:
+                        print(f"==> All {args.jobsets} JobSets completed!", flush=True)
                     break
                 time.sleep(3.0)
 
         demo_end_epoch = time.time()
         final_snap = query_cluster_status(mgr)
+        if final_snap.jobsets_failed > failed_jobsets:
+            failed_jobsets = final_snap.jobsets_failed
         observed_pods = (
             final_snap.pods_running
             + final_snap.pods_pending
@@ -764,13 +924,14 @@ def main(argv: list[str] | None = None) -> int:
             wait_for_scrape=True,
         )
 
+    exit_code = 1 if failed_jobsets > 0 else 0
     if should_cleanup_chamber:
-        return 0
+        return exit_code
 
     print("")
     print(f"Chamber '{args.namespace}' left running (--no-cleanup).")
     print("To inspect the KWOK cluster directly:")
-    print(f"  make port-forward NAMESPACE={args.namespace}")
+    print(f"  make port-forward NAMESPACE={args.namespace} LOCAL_APISERVER_PORT={args.port}")
     print(f"  export KUBECONFIG={mgr.kubeconfig_path}")
     print(f"  kubectl -n {args.workload_namespace} get jobsets,workloads,jobs,pods")
     print("")
@@ -778,16 +939,18 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f'  kubectl get --raw "/api/v1/namespaces/{args.namespace}/services/http:prometheus:9090/proxy/api/v1/query?query=kueue_admitted_active_workloads"'
     )
-    print(f"  make port-forward-prometheus NAMESPACE={args.namespace}")
+    print(f"  make port-forward-prometheus NAMESPACE={args.namespace} LOCAL_PROMETHEUS_PORT={mgr.prometheus_port}")
     print("")
     print("To clean up when done:")
     print(f"  python3 deploy/scripts/demo.py --cleanup --namespace {args.namespace}")
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)
     except subprocess.CalledProcessError as exc:
         sys.exit(exc.returncode or 1)
     except RuntimeError as exc:

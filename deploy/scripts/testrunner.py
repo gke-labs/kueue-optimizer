@@ -106,6 +106,7 @@ from runner.replay import (
     apply_scenario_queues_and_wait,
     cleanup_scenario_workloads,
     release_t0_completion_hold,
+    reset_reused_chamber_workloads,
     run_scenario_replay,
 )
 from runner.scrape_interval import (
@@ -122,6 +123,7 @@ from runner.scraper_proc import (
     resolve_scraper_binary,
     start_cluster_scraper,
     stop_cluster_scrapers,
+    validate_hash_salt_env,
     wait_for_scraper_t0_barrier as _wait_for_scraper_t0_barrier,
 )
 from runner.validation import (
@@ -161,6 +163,7 @@ __all__ = [
     "main",
     "parse_interrupted_duration_override",
     "print_scenario_outline",
+    "reset_reused_chamber_workloads",
     "resolve_admission_fair_sharing_config",
     "resolve_wait_for_pods_ready_config",
     "run_scenario_replay",
@@ -601,10 +604,27 @@ def _validate_mode_and_cleanup_flags(
     explicit_no_cleanup = any(tok in ("--no-cleanup", "--keep") for tok in _argv_before_double_dash(raw_argv))
     if args.cleanup_after and explicit_no_cleanup:
         parser.error("--cleanup-after and --no-cleanup / --keep cannot be combined.")
+    if getattr(args, "dry_run_limit", 0) < 0:
+        parser.error(f"--dry-run-limit must be >= 0 (got {args.dry_run_limit}).")
+    if not args.cleanup and not args.cleanup_workloads:
+        raw_scrape_iv = getattr(args, "scrape_interval_sec", None)
+        try:
+            _parse_positive_duration(
+                str(raw_scrape_iv) if raw_scrape_iv is not None else None,
+                30.0,
+                "--scrape-interval-sec",
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     scrape_out_raw = str(getattr(args, "scrape_output_dir", "") or "").strip()
     scrape_hash_enabled = bool(getattr(args, "scrape_hash_names", False)) or bool(
         getattr(args, "scrape_full_anonymization", False)
     )
+    if not args.cleanup and not args.cleanup_workloads and scrape_out_raw and scrape_hash_enabled:
+        try:
+            validate_hash_salt_env()
+        except ValueError as exc:
+            parser.error(str(exc))
     raw_dict = str(getattr(args, "scrape_dictionary_file", "") or "").strip()
     if raw_dict:
         if not scrape_out_raw:
@@ -914,6 +934,12 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
         for idx, ns in enumerate(bundle.workload_namespaces):
             mgr.workload_namespace = ns
             mgr.clear_workload_namespace(delete_sample_cq=(idx == 0))
+        if args.skip_chamber_deploy:
+            reset_reused_chamber_workloads(
+                mgr,
+                bundle.workload_namespaces,
+                infra_pods_namespace=bundle.infra_pods_namespace,
+            )
         mgr.workload_namespace = bundle.primary_workload_namespace
 
         if bundle.nodes:
@@ -944,6 +970,7 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
 
         scrapers: list[ClusterScraper] = []
         replay_started = False
+        replay_completed_cleanly = False
         try:
             t0_pods_started_mono = apply_scenario_queues_and_wait(
                 mgr,
@@ -1011,10 +1038,15 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
                 hold_finite_t0_pods=True,
                 check_control_plane_health=True,
             )
+            replay_completed_cleanly = not replay_result.interrupted
             start_epoch, end_epoch, submitted_count, total_pods = replay_result
         finally:
             try:
-                if not replay_started:
+                has_active_holds = bool(
+                    getattr(mgr, "_t0_completion_held_pods", None)
+                    or getattr(mgr, "_t0_hold_pod_completion_held", False)
+                )
+                if not replay_started or has_active_holds:
                     try:
                         release_t0_completion_hold(mgr)
                     except Exception as exc:
@@ -1026,7 +1058,7 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
             finally:
                 if scrapers:
                     # Allow watch streams to deliver final Succeeded/Finished events before graceful SIGTERM flush.
-                    stop_cluster_scrapers(scrapers, settle_sec=1.5 if replay_started else 0.0)
+                    stop_cluster_scrapers(scrapers, settle_sec=1.5 if replay_completed_cleanly else 0.0)
                     print(f"==> Flushed and stopped cluster-scraper ({scrapers[0].output_dir}).", flush=True)
 
         if scrapers and not replay_result.interrupted:
@@ -1145,8 +1177,8 @@ def _execute_single_chamber_run(args: argparse.Namespace, plan: _SingleChamberPl
 def _parse_positive_duration(raw: str | None, default_sec: float, flag_name: str) -> float:
     parsed = parse_duration_seconds(raw)
     val = default_sec if parsed is None else parsed
-    if val <= 0:
-        raise ValueError(f"{flag_name} must be > 0 (got {raw!r}).")
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{flag_name} must be finite and > 0 (got {raw!r}).")
     return val
 
 

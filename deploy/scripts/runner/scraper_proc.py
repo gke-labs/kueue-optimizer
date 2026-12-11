@@ -31,6 +31,7 @@ from typing import IO
 SCRAPER_OUTPUT_FILES: tuple[str, ...] = ("infra.json", "workflows.json", "execution-time.json", "scraper.log")
 HASH_SALT_ENV = "KUEUE_OPTIMIZER_HASH_SALT"
 READY_FILE_ENV = "KUEUE_OPTIMIZER_READY_FILE"
+MIN_HASH_SALT_LEN = 16
 
 
 @dataclass
@@ -51,14 +52,42 @@ def resolve_scraper_binary(raw_path: str | Path) -> Path:
     return scraper_bin
 
 
-def shared_hash_salt_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+def validate_hash_salt_env(env: Mapping[str, str] | None = None) -> str | None:
+    """Validate optional `KUEUE_OPTIMIZER_HASH_SALT`, requiring >= 16 non-whitespace characters when set."""
+    src = os.environ if env is None else env
+    raw = src.get(HASH_SALT_ENV)
+    if raw is None:
+        return None
+    stripped = str(raw).strip()
+    if not stripped:
+        return None
+    if len(stripped) < MIN_HASH_SALT_LEN:
+        raise ValueError(
+            f"{HASH_SALT_ENV} must be at least {MIN_HASH_SALT_LEN} non-whitespace characters "
+            f"(got {len(stripped)}; e.g. openssl rand -hex 32)"
+        )
+    return stripped
+
+
+def shared_hash_salt_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    enforce_min_length: bool = False,
+) -> dict[str, str]:
     """Return a child environment in which several scrapers emit matching `--hash-names` digests.
 
-    An operator-provided non-empty `KUEUE_OPTIMIZER_HASH_SALT` is stripped and kept. Whitespace-only or
-    missing salts are replaced with a fresh random per-run salt so `cluster-scraper` never crashes post-deploy.
+    An operator-provided non-empty `KUEUE_OPTIMIZER_HASH_SALT` is stripped and kept (validated against
+    `MIN_HASH_SALT_LEN` when `enforce_min_length=True` and unconditionally by `start_cluster_scraper`).
+    Whitespace-only or missing salts are replaced with a fresh random per-run salt so `cluster-scraper`
+    never crashes post-deploy.
     """
     env = dict(os.environ if base_env is None else base_env)
     stripped_salt = str(env.get(HASH_SALT_ENV) or "").strip()
+    if stripped_salt and enforce_min_length and len(stripped_salt) < MIN_HASH_SALT_LEN:
+        raise ValueError(
+            f"{HASH_SALT_ENV} must be at least {MIN_HASH_SALT_LEN} non-whitespace characters "
+            f"(got {len(stripped_salt)}; e.g. openssl rand -hex 32)"
+        )
     env[HASH_SALT_ENV] = stripped_salt if stripped_salt else secrets.token_hex(32)
     return env
 
@@ -74,13 +103,23 @@ def resolve_and_validate_dictionary_path(dictionary_file: str | Path, output_dir
         raise ValueError(
             f"--scrape-dictionary-file ({dict_path}) must not reside inside --scrape-output-dir ({out_resolved})"
         )
+    if dict_path.is_dir():
+        raise ValueError(
+            f"--scrape-dictionary-file ({dict_path}) must be a file path, not an existing directory"
+        )
     return dict_path
 
 
 def multikueue_cluster_dictionary_path(base_dictionary: str | Path, cluster_key: str) -> Path:
     """Derive a per-cluster dictionary path next to `base_dictionary` (resolved relative to cwd)."""
-    resolved = Path(str(base_dictionary).strip()).resolve()
-    return resolved.with_name(f"{resolved.stem}.{cluster_key}{resolved.suffix}")
+    raw_base = str(base_dictionary).strip()
+    if not raw_base:
+        raise ValueError("base_dictionary must not be empty")
+    clean_key = str(cluster_key).strip()
+    if not clean_key:
+        raise ValueError("cluster_key must not be empty")
+    resolved = Path(raw_base).resolve()
+    return resolved.with_name(f"{resolved.stem}.{clean_key}{resolved.suffix}")
 
 
 def start_cluster_scraper(
@@ -157,6 +196,12 @@ def start_cluster_scraper(
     if HASH_SALT_ENV in child_env:
         stripped_salt = str(child_env.get(HASH_SALT_ENV) or "").strip()
         if stripped_salt:
+            if (hash_names or full_anonymization) and len(stripped_salt) < MIN_HASH_SALT_LEN:
+                ready_file.unlink(missing_ok=True)
+                raise ValueError(
+                    f"{HASH_SALT_ENV} must be at least {MIN_HASH_SALT_LEN} non-whitespace characters "
+                    f"(got {len(stripped_salt)}; e.g. openssl rand -hex 32)"
+                )
             child_env[HASH_SALT_ENV] = stripped_salt
         else:
             child_env.pop(HASH_SALT_ENV, None)
@@ -321,17 +366,28 @@ def stop_cluster_scrapers(
 
         deadline = time.monotonic() + max(0.0, grace_sec)
         for scraper in targets:
-            if scraper.proc.poll() is not None:
-                continue
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                scraper.proc.wait(timeout=remaining)
-            except KeyboardInterrupt:
-                # Double Ctrl-C collapses remaining grace time and escalates all remaining scrapers immediately.
-                deadline = time.monotonic()
-                needs_kill.append(scraper)
-            except (subprocess.TimeoutExpired, OSError):
-                needs_kill.append(scraper)
+            while scraper.proc.poll() is None:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    scraper.proc.wait(timeout=remaining)
+                    break
+                except SystemExit as exc:
+                    if pending_system_exit is None:
+                        # Defer first SIGTERM/SIGHUP SystemExit so scrapers finish flushing traces within grace_sec.
+                        pending_system_exit = exc
+                        continue
+                    # Second termination signal collapses remaining grace and escalates to SIGKILL.
+                    deadline = time.monotonic()
+                    needs_kill.append(scraper)
+                    break
+                except KeyboardInterrupt:
+                    # Double Ctrl-C collapses remaining grace time and escalates all remaining scrapers immediately.
+                    deadline = time.monotonic()
+                    needs_kill.append(scraper)
+                    break
+                except (subprocess.TimeoutExpired, OSError):
+                    needs_kill.append(scraper)
+                    break
         if pending_system_exit is not None:
             raise pending_system_exit
     except BaseException:
@@ -343,32 +399,41 @@ def stop_cluster_scrapers(
     finally:
         # Parallel SIGKILL escalation + single shared reap deadline (O(5s) total instead of O(N*5s)).
         killed: list[ClusterScraper] = []
-        for scraper in needs_kill:
-            try:
-                if scraper.proc.poll() is None:
-                    scraper.proc.kill()
-                    killed.append(scraper)
-            except (ProcessLookupError, OSError):
-                pass
-        if killed:
-            kill_deadline = time.monotonic() + 5.0
-            for scraper in killed:
-                remaining = max(0.0, kill_deadline - time.monotonic())
+        reap_system_exit: SystemExit | None = None
+        try:
+            for scraper in needs_kill:
                 try:
-                    scraper.proc.wait(timeout=remaining)
-                except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError):
-                    kill_deadline = time.monotonic()
-        for scraper in targets:
-            try:
-                scraper.log_fh.close()
-            except OSError:
-                pass
-            ready_file = getattr(scraper, "ready_file", None)
-            if ready_file is not None:
+                    if scraper.proc.poll() is None:
+                        scraper.proc.kill()
+                        killed.append(scraper)
+                except (ProcessLookupError, OSError):
+                    pass
+            if killed:
+                kill_deadline = time.monotonic() + 5.0
+                for scraper in killed:
+                    remaining = max(0.0, kill_deadline - time.monotonic())
+                    try:
+                        scraper.proc.wait(timeout=remaining)
+                    except SystemExit as exc:
+                        if reap_system_exit is None:
+                            reap_system_exit = exc
+                        kill_deadline = time.monotonic()
+                    except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError):
+                        kill_deadline = time.monotonic()
+        finally:
+            for scraper in targets:
                 try:
-                    ready_file.unlink(missing_ok=True)
+                    scraper.log_fh.close()
                 except OSError:
                     pass
+                ready_file = getattr(scraper, "ready_file", None)
+                if ready_file is not None:
+                    try:
+                        ready_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        if reap_system_exit is not None and pending_system_exit is None:
+            raise reap_system_exit
 
 
 def check_scraper_exit_codes(scrapers: Iterable[ClusterScraper]) -> None:
