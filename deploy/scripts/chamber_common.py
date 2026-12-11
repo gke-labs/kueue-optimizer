@@ -102,7 +102,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
                 kubeconfig_out=args.out,
             )
             try:
-                kc_path = mgr.write_local_kubeconfig(prefer_cluster=True)
+                kc_path = mgr.write_local_kubeconfig(prefer_cluster=True, allow_adhoc_fallback=False)
                 print(
                     f"Wrote {kc_path} (PKI source: {mgr._pki_source}, server: https://127.0.0.1:{args.port})"
                 )

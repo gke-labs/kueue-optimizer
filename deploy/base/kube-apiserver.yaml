@@ -47,6 +47,33 @@ spec:
         app.kubernetes.io/part-of: kueue-optimizer
     spec:
       automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+      - name: wait-etcd
+        image: mirror.gcr.io/library/registry:2
+        imagePullPolicy: IfNotPresent
+        command:
+        - /bin/sh
+        - -c
+        - until wget -q -T 2 -O /dev/null http://kwok-etcd:2379/health 2>/dev/null; do sleep 1; done
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 25m
+            memory: 32Mi
+          limits:
+            cpu: 100m
+            memory: 64Mi
       containers:
       - name: kube-apiserver
         image: registry.k8s.io/kube-apiserver:v1.36.4
@@ -85,15 +112,24 @@ spec:
         - name: https
           containerPort: 6443
           protocol: TCP
+        # kube-apiserver binary carries cap_net_bind_service file capability; dropping it causes EPERM on execve.
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+            add:
+            - NET_BIND_SERVICE
         readinessProbe:
           httpGet:
             path: /readyz
             port: 6443
             scheme: HTTPS
-          initialDelaySeconds: 5
-          periodSeconds: 5
+          initialDelaySeconds: 2
+          periodSeconds: 2
           timeoutSeconds: 10
-          failureThreshold: 6
+          failureThreshold: 15
         livenessProbe:
           httpGet:
             path: /livez

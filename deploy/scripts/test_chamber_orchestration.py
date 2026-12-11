@@ -94,6 +94,9 @@ class FakeClock:
     def time(self) -> float:
         return self.t
 
+    def monotonic(self) -> float:
+        return self.t
+
     def sleep(self, sec: float) -> None:
         self.t += sec
 
@@ -279,6 +282,7 @@ class PrometheusScrapeWaitAndIsolationTests(unittest.TestCase):
                             mock.patch.object(mgr, "host_kubectl", return_value=stale),
                             mock.patch.object(lc.urllib.request, "build_opener", return_value=fake_opener),
                             mock.patch.object(lc.time, "time", clock.time),
+                            mock.patch.object(lc.time, "monotonic", clock.monotonic),
                             mock.patch.object(lc.time, "sleep", clock.sleep),
                         ):
                             t0 = clock.t
@@ -1894,6 +1898,18 @@ class ResourceProfileTests(unittest.TestCase):
                 total_small_cpu += parse_k8s_quantity(expected_req["cpu"], "cpu")
                 total_small_mem_gib += parse_k8s_quantity(expected_req["memory"], "memory")
 
+            # Verify GOMEMLIMIT scales down with small profile on kwok-kube-apiserver.
+            small_api_env = {
+                e["name"]: e["value"]
+                for e in small_deps["kwok-kube-apiserver"]["spec"]["template"]["spec"]["containers"][0]["env"]  # type: ignore[index]
+            }
+            def_api_env = {
+                e["name"]: e["value"]
+                for e in def_deps["kwok-kube-apiserver"]["spec"]["template"]["spec"]["containers"][0]["env"]  # type: ignore[index]
+            }
+            self.assertEqual(def_api_env["GOMEMLIMIT"], "7GiB")
+            self.assertEqual(small_api_env["GOMEMLIMIT"], "205MiB")
+
             self.assertAlmostEqual(total_small_cpu, 0.75, places=6)
             self.assertAlmostEqual(total_small_mem_gib, 1216.0 / 1024.0, places=6)
         finally:
@@ -2093,6 +2109,387 @@ class ApiserverPortForwardHardeningTests(unittest.TestCase):
             self.assertEqual(parsed["namespace"], "kueue-optimizer-block-test")
             self.assertGreaterEqual(len(parsed["patches"]), 2)
 
+    def test_base_manifests_startup_readiness_dedup_jobset_crds_security_context_and_limits(self) -> None:
+        import yaml
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = chamber_common._cli_main(
+                [
+                    "render",
+                    "--namespace",
+                    "kueue-optimizer-chamber-r4-base",
+                    "--port",
+                    "16495",
+                    "--with-sample-queues",
+                    "--adhoc-only",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        docs = [d for d in yaml.safe_load_all(out.getvalue()) if isinstance(d, dict)]
+        deps = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "Deployment"}
+        jobs = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "Job"}
+
+        # Every Deployment and Job must declare pod securityContext, container securityContext, and limits.
+        for kind_map in (deps, jobs):
+            for name, obj in kind_map.items():
+                pod_spec = obj["spec"]["template"]["spec"]
+                pod_sc = pod_spec.get("securityContext") or {}
+                self.assertTrue(pod_sc.get("runAsNonRoot"), f"{name} missing runAsNonRoot")
+                self.assertEqual((pod_sc.get("seccompProfile") or {}).get("type"), "RuntimeDefault", name)
+                for ctr in pod_spec.get("containers", []):
+                    c_sc = ctr.get("securityContext") or {}
+                    self.assertIs(c_sc.get("allowPrivilegeEscalation"), False, name)
+                    self.assertIs(c_sc.get("readOnlyRootFilesystem"), True, name)
+                    self.assertIn("ALL", (c_sc.get("capabilities") or {}).get("drop", []), name)
+                    res = ctr.get("resources") or {}
+                    self.assertIn("requests", res, name)
+                    self.assertIn("limits", res, name)
+                for init_c in pod_spec.get("initContainers", []):
+                    i_sc = init_c.get("securityContext") or {}
+                    self.assertIs(i_sc.get("allowPrivilegeEscalation"), False, f"{name}/{init_c['name']}")
+                    self.assertIs(i_sc.get("readOnlyRootFilesystem"), True, f"{name}/{init_c['name']}")
+                    res = init_c.get("resources") or {}
+                    self.assertIn("requests", res, f"{name}/{init_c['name']}")
+                    self.assertIn("limits", res, f"{name}/{init_c['name']}")
+
+        # kube-apiserver keeps NET_BIND_SERVICE for binary file capabilities and waits for etcd first.
+        api_spec = deps["kwok-kube-apiserver"]["spec"]["template"]["spec"]
+        self.assertEqual([c["name"] for c in api_spec["initContainers"]], ["wait-etcd"])
+        self.assertEqual(api_spec["initContainers"][0]["image"], "mirror.gcr.io/library/registry:2")
+        self.assertIn("NET_BIND_SERVICE", api_spec["containers"][0]["securityContext"]["capabilities"]["add"])
+
+        # Control-plane apiserver consumers wait for kwok-kube-apiserver:6443 before starting/applying CRDs.
+        for dep_name in ("kwok-kube-controller-manager", "kwok-kube-scheduler"):
+            inits = [c["name"] for c in deps[dep_name]["spec"]["template"]["spec"]["initContainers"]]
+            self.assertEqual(inits, ["wait-apiserver"], dep_name)
+        for dep_name in ("kwok-controller", "jobset-controller-manager"):
+            inits = [c["name"] for c in deps[dep_name]["spec"]["template"]["spec"]["initContainers"]]
+            self.assertEqual(inits, ["wait-apiserver", "apply-crds", "wait-crds", "apply-bootstrap"], dep_name)
+
+        # Kueue does not concurrently SSA-apply jobset-crds; it waits for jobsets CRD after its own bootstrap.
+        kueue_spec = deps["kueue-controller-manager"]["spec"]["template"]["spec"]
+        self.assertEqual(
+            [c["name"] for c in kueue_spec["initContainers"]],
+            ["wait-apiserver", "apply-crds", "wait-crds", "apply-bootstrap", "wait-jobset-crd"],
+        )
+        kueue_crds_vol = next(v for v in kueue_spec["volumes"] if v["name"] == "crds")
+        kueue_crd_cms = [s["configMap"]["name"] for s in kueue_crds_vol["projected"]["sources"]]
+        self.assertNotIn("jobset-crds", kueue_crd_cms)
+        self.assertIn("--for=create", kueue_spec["initContainers"][-1]["args"])
+        self.assertIn("crd/jobsets.jobset.x-k8s.io", kueue_spec["initContainers"][-1]["args"])
+
+        # Prometheus memory emptyDir has an explicit sizeLimit.
+        prom_storage = next(
+            v for v in deps["prometheus"]["spec"]["template"]["spec"]["volumes"] if v["name"] == "storage"
+        )
+        self.assertEqual(prom_storage["emptyDir"]["medium"], "Memory")
+        self.assertEqual(prom_storage["emptyDir"]["sizeLimit"], "2Gi")
+
+    def test_wait_for_prometheus_scrape_requires_up_eq_1_uses_monotonic_and_ceils_fractional_ts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-r4-prom-") as tmp_str:
+            mgr = ChamberManager(
+                chamber_namespace="kueue-optimizer-r4-prom",
+                scrape_interval="2s",
+                kubeconfig_out=Path(tmp_str) / "kc",
+            )
+            try:
+                seen_urls: list[str] = []
+
+                class _FakeResp:
+                    def __init__(self, payload: bytes) -> None:
+                        self._payload = payload
+
+                    def read(self) -> bytes:
+                        return self._payload
+
+                    def __enter__(self) -> _FakeResp:
+                        return self
+
+                    def __exit__(self, *_a: object) -> bool:
+                        return False
+
+                def fake_open(url: str, timeout: float = 3.0) -> _FakeResp:
+                    seen_urls.append(url)
+                    return _FakeResp(b'{"data":{"result":[{"value":[1700000010.9,"1700000010.85"]}]}}')
+
+                fake_opener = mock.Mock()
+                fake_opener.open.side_effect = fake_open
+                with (
+                    mock.patch.object(mgr, "ensure_prometheus_connection"),
+                    mock.patch.object(lc.urllib.request, "build_opener", return_value=fake_opener),
+                    mock.patch.object(lc.time, "time", return_value=1700000010.90),
+                    mock.patch.object(lc.time, "monotonic", side_effect=[100.0, 100.1]),
+                ):
+                    q_end = mgr.wait_for_prometheus_scrape(target_epoch=1700000010.20)
+                self.assertEqual(q_end, 1700000011)
+                self.assertGreaterEqual(q_end, 1700000010.85)
+                self.assertEqual(len(seen_urls), 1)
+                self.assertIn("up%7Bjob%3D%22kueue-metrics%22%7D%3D%3D1", seen_urls[0])
+
+                # Verify run_kueue_metrics_report preserves ceiled query_end_epoch for wait_for_scrape=False too.
+                seen_cmds: list[list[str]] = []
+                with (
+                    mock.patch.object(mgr, "capture_cluster_saturation_snapshot", return_value=None),
+                    mock.patch.object(mgr, "ensure_prometheus_connection"),
+                    mock.patch.object(
+                        lc.subprocess,
+                        "run",
+                        side_effect=lambda cmd, **_kw: (
+                            seen_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0)
+                        ),
+                    ),
+                ):
+                    mgr.run_kueue_metrics_report(
+                        queueing_strategy="StrictFIFO",
+                        start_epoch=1700000000.0,
+                        end_epoch=1700000010.25,
+                        jobset_count=1,
+                        total_pods=1,
+                        wait_for_scrape=False,
+                    )
+                self.assertEqual(len(seen_cmds), 1)
+                qe_idx = seen_cmds[0].index("--query-end-epoch") + 1
+                self.assertGreaterEqual(float(seen_cmds[0][qe_idx]), 1700000011.0)
+            finally:
+                mgr.close()
+
+    def test_wait_for_prometheus_scrape_takes_max_across_overlapping_series(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-r4-prom-max-") as tmp_str:
+            mgr = ChamberManager(
+                chamber_namespace="kueue-optimizer-r4-prom-max",
+                scrape_interval="2s",
+                kubeconfig_out=Path(tmp_str) / "kc",
+            )
+            clock = FakeClock(start=1.0)
+            seen_urls: list[str] = []
+
+            class _FakeResp:
+                def __init__(self, payload: bytes) -> None:
+                    self._payload = payload
+
+                def read(self) -> bytes:
+                    return self._payload
+
+                def __enter__(self) -> _FakeResp:
+                    return self
+
+                def __exit__(self, *_a: object) -> bool:
+                    return False
+
+            def fake_open(url: str, timeout: float = 3.0) -> _FakeResp:
+                seen_urls.append(url)
+                return _FakeResp(b'{"data":{"result":[{"value":[1.0,"0"]},{"value":[1.0,"1"]}]}}')
+
+            fake_opener = mock.Mock()
+            fake_opener.open.side_effect = fake_open
+            try:
+                t0 = clock.t
+                with (
+                    mock.patch.object(mgr, "ensure_prometheus_connection"),
+                    mock.patch.object(lc.urllib.request, "build_opener", return_value=fake_opener),
+                    mock.patch.object(lc.time, "time", clock.time),
+                    mock.patch.object(lc.time, "monotonic", clock.monotonic),
+                    mock.patch.object(lc.time, "sleep", clock.sleep),
+                ):
+                    q_end = mgr.wait_for_prometheus_scrape(target_epoch=1.0)
+                self.assertEqual(q_end, 1)
+                self.assertEqual(len(seen_urls), 1)
+                self.assertAlmostEqual(clock.t, t0, places=6)
+            finally:
+                mgr.close()
+
+    def test_deploy_chamber_polls_all_deployments_in_single_batched_call(self) -> None:
+        from chamber.constants import CHAMBER_DEPLOYMENTS
+
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-r4-batch-") as tmp_str:
+            mgr = ChamberManager(
+                chamber_namespace="kueue-optimizer-r4-batch",
+                apiserver_port=16565,
+                kubeconfig_out=Path(tmp_str) / "kc",
+            )
+            dep_names = [d.split("/", 1)[1] for d in CHAMBER_DEPLOYMENTS]
+            list_calls = 0
+            single_dep_calls = 0
+
+            def fake_host_kubectl(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                nonlocal list_calls, single_dep_calls
+                if args[:2] == ["get", "namespace"]:
+                    return subprocess.CompletedProcess(args, 1, stdout="", stderr="NotFound")
+                if args[:3] == ["get", "svc", "-A"]:
+                    return subprocess.CompletedProcess(args, 0, stdout='{"items":[]}', stderr="")
+                if args[0] == "apply":
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                if args[2:4] == ["get", "deployment"]:
+                    single_dep_calls += 1
+                    return subprocess.CompletedProcess(args, 0, stdout="{}", stderr="")
+                if args[2:4] == ["get", "deployments"]:
+                    list_calls += 1
+                    ready = 1 if list_calls >= 2 else 0
+                    items = [
+                        {
+                            "metadata": {"name": name, "generation": 1},
+                            "spec": {"replicas": 1},
+                            "status": {
+                                "observedGeneration": 1,
+                                "replicas": 1,
+                                "updatedReplicas": 1,
+                                "availableReplicas": ready,
+                                "readyReplicas": ready,
+                            },
+                        }
+                        for name in dep_names
+                    ]
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"items": items}), stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            try:
+                with (
+                    mock.patch.object(mgr, "ensure_pki", return_value=Path(tmp_str)),
+                    mock.patch.object(mgr, "prepare_tmp_deploy_dir", return_value=Path(tmp_str)),
+                    mock.patch.object(mgr, "host_kubectl", side_effect=fake_host_kubectl),
+                    mock.patch.object(lc.time, "sleep"),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    mgr.deploy_chamber()
+                self.assertEqual(list_calls, 2)
+                self.assertEqual(single_dep_calls, 0)
+            finally:
+                mgr.close()
+
+    def test_wait_for_all_chamber_deployments_fallback_checks_all_unready_and_raises(self) -> None:
+        from chamber.constants import CHAMBER_DEPLOYMENTS
+
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-r4-fb-multi-") as tmp_str:
+            mgr = ChamberManager(
+                chamber_namespace="kueue-optimizer-r4-fb-multi",
+                apiserver_port=16566,
+                kubeconfig_out=Path(tmp_str) / "kc",
+            )
+            clock = FakeClock()
+            expected_names = [d.split("/", 1)[1] for d in CHAMBER_DEPLOYMENTS]
+            unready_pair = ["jobset-controller-manager", "kueue-controller-manager"]
+            by_name = {
+                name: {
+                    "metadata": {"name": name, "generation": 1},
+                    "spec": {"replicas": 1},
+                    "status": {
+                        "observedGeneration": 1,
+                        "replicas": 1,
+                        "updatedReplicas": 1,
+                        "availableReplicas": 0 if name in unready_pair else 1,
+                        "readyReplicas": 0 if name in unready_pair else 1,
+                    },
+                }
+                for name in expected_names
+            }
+            rollout_calls: list[tuple[str, float]] = []
+
+            def fake_rollout_status(dep: str, *, timeout_sec: float = 30.0, **_kw: object) -> None:
+                rollout_calls.append((dep, timeout_sec))
+                if dep == "deployment/kueue-controller-manager":
+                    raise RuntimeError("rollout failed for kueue-controller-manager")
+
+            try:
+                with (
+                    mock.patch.object(mgr, "_list_host_deployments_by_name", return_value=by_name),
+                    mock.patch.object(mgr, "_maybe_recover_kueue_feature_gates"),
+                    mock.patch.object(mgr, "_wait_rollout_status", side_effect=fake_rollout_status),
+                    mock.patch.object(lc.time, "monotonic", clock.monotonic),
+                    mock.patch.object(lc.time, "sleep", clock.sleep),
+                    self.assertRaisesRegex(RuntimeError, "rollout failed for kueue-controller-manager"),
+                ):
+                    mgr._wait_for_all_chamber_deployments(Path(tmp_str), {}, timeout_sec=4.0)
+                self.assertEqual(
+                    [dep for dep, _ in rollout_calls],
+                    ["deployment/jobset-controller-manager", "deployment/kueue-controller-manager"],
+                )
+                for _, rem in rollout_calls:
+                    self.assertGreaterEqual(rem, 1.0)
+                    self.assertLessEqual(rem, 30.0)
+            finally:
+                mgr.close()
+
+    def test_wait_for_all_chamber_deployments_fallback_checks_all_expected_when_list_none(self) -> None:
+        from chamber.constants import CHAMBER_DEPLOYMENTS
+
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-r4-fb-none-") as tmp_str:
+            mgr = ChamberManager(
+                chamber_namespace="kueue-optimizer-r4-fb-none",
+                apiserver_port=16567,
+                kubeconfig_out=Path(tmp_str) / "kc",
+            )
+            clock = FakeClock()
+            expected_names = [d.split("/", 1)[1] for d in CHAMBER_DEPLOYMENTS]
+            rollout_calls: list[tuple[str, float]] = []
+
+            def fake_rollout_status(dep: str, *, timeout_sec: float = 30.0, **_kw: object) -> None:
+                rollout_calls.append((dep, timeout_sec))
+                clock.sleep(1.0)
+
+            try:
+                with (
+                    mock.patch.object(mgr, "_list_host_deployments_by_name", return_value=None),
+                    mock.patch.object(mgr, "_wait_rollout_status", side_effect=fake_rollout_status),
+                    mock.patch.object(lc.time, "monotonic", clock.monotonic),
+                    mock.patch.object(lc.time, "sleep", clock.sleep),
+                ):
+                    mgr._wait_for_all_chamber_deployments(Path(tmp_str), {}, timeout_sec=4.0)
+                self.assertEqual(len(expected_names), 9)
+                self.assertEqual(
+                    [dep for dep, _ in rollout_calls],
+                    [f"deployment/{name}" for name in expected_names],
+                )
+                for _, rem in rollout_calls:
+                    self.assertGreaterEqual(rem, 1.0)
+                    self.assertLessEqual(rem, 30.0)
+            finally:
+                mgr.close()
+
+    def test_ensure_pki_dir_backfills_token_csv_and_local_kubeconfig_forbids_adhoc_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-r4-pki-") as tmp_str:
+            pki_dir = Path(tmp_str) / "pki"
+            pki_dir.mkdir()
+            for key in PKI_REQUIRED_KEYS:
+                (pki_dir / key).write_text("dummy", encoding="utf-8")
+            self.assertFalse((pki_dir / "token.csv").exists())
+
+            _, source = ensure_pki_dir("kueue-optimizer-r4-pki", pki_dir, prefer_cluster=False)
+            self.assertEqual(source, "cached")
+            self.assertTrue((pki_dir / "token.csv").is_file())
+            self.assertIn("kwok-metrics-reader-token", (pki_dir / "token.csv").read_text(encoding="utf-8"))
+
+            # chamber_common.py local-kubeconfig must refuse ad-hoc fallback when chamber secret is missing.
+            not_found = subprocess.CompletedProcess(
+                ["kubectl"],
+                1,
+                stdout="",
+                stderr='Error from server (NotFound): secrets "kwok-pki" not found',
+            )
+            with (
+                mock.patch("chamber.pki.subprocess.run", return_value=not_found),
+                self.assertRaisesRegex(RuntimeError, "refusing to substitute untrusted ad-hoc PKI"),
+            ):
+                chamber_common._cli_main(
+                    [
+                        "local-kubeconfig",
+                        "--namespace",
+                        "kueue-optimizer-missing",
+                        "--out",
+                        str(Path(tmp_str) / "missing.kubeconfig"),
+                    ]
+                )
+
+    def test_chamber_manager_atexit_uses_weakref_and_allows_gc(self) -> None:
+        import gc
+        import weakref
+
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-r4-gc")
+        ref = weakref.ref(mgr)
+        del mgr
+        gc.collect()
+        self.assertIsNone(ref())
+
 
 class DeployChamberFastCancelTests(unittest.TestCase):
     """F2: deploy_chamber cancels sibling rollout waits immediately when any deployment fails."""
@@ -2127,6 +2524,10 @@ class DeployChamberFastCancelTests(unittest.TestCase):
                                 raise RuntimeError("etcd failed fast")
                             release_siblings.wait(timeout=0.5)
                             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                        if args[2:4] == ["get", "deployments"]:
+                            with poll_lock:
+                                sibling_polls += 1
+                            raise RuntimeError("etcd failed fast")
                         if args[2:4] == ["get", "deployment"]:
                             dep_name = args[4]
                             if dep_name == "kwok-etcd":
