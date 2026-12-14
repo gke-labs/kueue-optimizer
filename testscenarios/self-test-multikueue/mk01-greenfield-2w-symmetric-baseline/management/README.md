@@ -1,4 +1,4 @@
-# Test Scenario Summary: `management`
+# Test Scenario Summary: `mk01-greenfield-2w-symmetric-baseline — management`
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline/management/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
 
@@ -29,7 +29,7 @@ The cluster contains **0** `v1/Node` objects partitioned into **0** distinct har
 
 | Resource | Total Capacity | Total Allocatable | Per-Node Average (Capacity) |
 | :--- | ---: | ---: | ---: |
-| `nodes` | **0** | **0** | `1` |
+| `nodes` | **0** | **0** | `0` |
 
 ### 2.2 Summary of Distinct Node Groups
 
@@ -59,7 +59,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `mk-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-mk`, `type=kwok` | none |
+| `mk-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-mk`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -73,7 +73,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-mk` | `*(standalone)*` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **512 cores** | **2,048 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-mk` | *(standalone)* | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **512 cores** | **2,048 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **512 cores** | **2,048 GiB** | **32** | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -82,7 +82,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `mk-workloads` | `lq-mk` | `cq-mk` | Yes | `*(standalone)*` | **12** |
+| `mk-workloads` | `lq-mk` | `cq-mk` | Yes | *(standalone)* | **12** |
 
 ---
 

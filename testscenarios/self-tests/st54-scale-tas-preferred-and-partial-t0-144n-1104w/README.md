@@ -163,7 +163,7 @@ Cluster Total: 144 nodes
 
 ## 4. Initial Running Pods & Initial Cluster Utilization at $t_0$
 
-At scenario start ($t_0 = 2026-06-01T00:00:00Z$), **`96`** running `Pod` objects are pre-placed across **`72`** of the **`144`** cluster nodes (`50.0%` of nodes occupied; `72` nodes completely free).
+At scenario start ($t_0 = 2026-06-01T00:00:00Z$), **`96`** initial running `Pod` objects are accounted for: **`72`** observed pod(s) placed across **`72`** of the **`144`** cluster nodes (`50.0%` of nodes occupied; `72` nodes completely free), plus **`24`** synthesized pod(s) (without recorded node placement) from pre-admitted $t_0$ workloads.
 Additionally, `workflows.json` records **`48`** pre-existing `Admitted` `Job` warmup workflow object(s) at $t_0$.
 
 ### 4.1 Initial Cluster Utilization Breakdown
@@ -178,7 +178,8 @@ Additionally, `workflows.json` records **`48`** pre-existing `Admitted` `Job` wa
 ### 4.2 Initial Pod Remaining Lifetimes & Request Profiles
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **96** pods — `min=12s`, `P50=12s`, `AVG=12s`, `P90=12s`, `P99=12s`, `max=12s`
-- **Pods per Occupied Node (`72` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Observed Pods per Occupied Node (`72` active nodes; excludes `24` synthesized pod(s) without recorded placement)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `st-workloads`: **96**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -204,7 +205,7 @@ Additionally, `workflows.json` records **`48`** pre-existing `Admitted` `Job` wa
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-tas-modes` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **4,608 cores** | **18,432 GiB (18.0 TiB)** | **1,152** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-tas-modes` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **4,608 cores** | **18,432 GiB (18.0 TiB)** | **1,152** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **4,608 cores** (100.0% of cluster) | **18,432 GiB (18.0 TiB)** (100.0% of cluster) | **1,152** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -213,7 +214,7 @@ Additionally, `workflows.json` records **`48`** pre-existing `Admitted` `Job` wa
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-tas-modes` | `cq-tas-modes` | Yes | `*(standalone)*` | **1,056** |
+| `st-workloads` | `lq-tas-modes` | `cq-tas-modes` | Yes | *(standalone)* | **1,056** |
 
 ---
 

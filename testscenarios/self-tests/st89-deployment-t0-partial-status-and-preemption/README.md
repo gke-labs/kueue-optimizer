@@ -111,6 +111,7 @@ Additionally, `workflows.json` records **`3`** pre-existing `Admitted` `Deployme
 
 - **Pods with No Deletion Event (Run Entire Scenario / Infinite Duration)**: **8** pods
 - **Pods per Occupied Node (`4` active nodes)**: `min=2`, `P50=2`, `AVG=2.00`, `P90=2`, `max=2`
+- **Initial Pods by Namespace**: `st-workloads`: **8**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -124,7 +125,7 @@ Additionally, `workflows.json` records **`3`** pre-existing `Admitted` `Deployme
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `st-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
+| `st-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -140,7 +141,7 @@ Additionally, `workflows.json` records **`3`** pre-existing `Admitted` `Deployme
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-dep-t0-preempt` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `LowerPriority` / `Never` / `Never` |
+| `cq-dep-t0-preempt` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `LowerPriority` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **64 cores** (100.0% of cluster) | **256 GiB** (100.0% of cluster) | **16** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -149,7 +150,7 @@ Additionally, `workflows.json` records **`3`** pre-existing `Admitted` `Deployme
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-dep-t0` | `cq-dep-t0-preempt` | Yes | `*(standalone)*` | **1** |
+| `st-workloads` | `lq-dep-t0` | `cq-dep-t0-preempt` | Yes | *(standalone)* | **1** |
 
 ---
 

@@ -129,6 +129,7 @@ Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` 
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **6** pods — `min=28s`, `P50=28s`, `AVG=28s`, `P90=28s`, `P99=28s`, `max=28s`
 - **Pods per Occupied Node (`6` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `st-workloads`: **4**, `legacy-preexisting`: **2**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -142,7 +143,7 @@ Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` 
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `st-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
+| `st-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -154,7 +155,7 @@ Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` 
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-hybrid` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **96 cores** | **384 GiB** | **24** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-hybrid` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **96 cores** | **384 GiB** | **24** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **96 cores** (75.0% of cluster) | **384 GiB** (75.0% of cluster) | **24** (75.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -163,7 +164,7 @@ Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` 
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-hybrid` | `cq-hybrid` | Yes | `*(standalone)*` | **2** |
+| `st-workloads` | `lq-hybrid` | `cq-hybrid` | Yes | *(standalone)* | **2** |
 
 ---
 

@@ -103,7 +103,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 - ❌ `job-eod-reconcile` or `dep-risk-scorer` staying `Pending` (`Inadmissible` due to `NamespaceSelector`) because `ClusterQueue.spec.namespaceSelector` diverged from anonymized `Namespace` names/labels.
 - ❌ Rolling `Upgrade` in Chamber B creating `0` new `ReplicaSet` pods due to collapsed salted `templateHash` or mismatched `selector.matchLabels` / `spec.template.metadata.labels`.
 - ❌ Batch `Job` admitting before `t=18s` `ScaleDown` because `Deployment` replicas failed admission.
-- ❌ Plaintext leakage of `rf-finance-tpu`, `cq-finance-prod`, `app-finance-serving`, `app-finance-batch`, `lq-finance-serving`, `lq-finance-batch`, `finance-core`, `dep-risk-scorer`, `job-eod-reconcile`, `carol`, `dave`, or `eod-ledger-close`.
+- ❌ Plaintext leakage of `rf-finance-tpu`, `cq-finance-prod`, `app-finance-serving`, `app-finance-batch`, `lq-finance-serving`, `lq-finance-batch`, `finance-core`, `dep-risk-scorer`, `job-eod-reconcile`, `kwok-node-`, `carol`, `dave`, or `eod-ledger-close`.
 
 ### Round-Trip `--scrape-full-anonymization` & Dictionary Verification Protocol
 
@@ -128,7 +128,7 @@ from pathlib import Path
 leaked = [
     "rf-finance-tpu", "cq-finance-prod", "app-finance-serving", "app-finance-batch",
     "lq-finance-serving", "lq-finance-batch", "finance-core", "dep-risk-scorer",
-    "job-eod-reconcile", "carol", "dave", "eod-ledger-close",
+    "job-eod-reconcile", "kwok-node-", "carol", "dave", "eod-ledger-close",
 ]
 infra_path = Path("/tmp/st98-anon/infra.json")
 wf_path = Path("/tmp/st98-anon/workflows.json")
@@ -159,7 +159,10 @@ for ns_name in in_vals:
 
 dict_lines = Path("/tmp/st98-dict.txt").read_text(encoding="utf-8").splitlines()
 mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {"cq-finance-prod", "app-finance-serving", "app-finance-batch", "finance-core", "dep-risk-scorer", "job-eod-reconcile"} <= mapped
+assert {
+    "cq-finance-prod", "app-finance-serving", "app-finance-batch",
+    "finance-core", "dep-risk-scorer", "job-eod-reconcile", "kwok-node-0",
+} <= mapped
 print(f"OK: 0 leaks; namespaceSelector & {len(dict_lines)} dictionary entries verified.")
 PY
 

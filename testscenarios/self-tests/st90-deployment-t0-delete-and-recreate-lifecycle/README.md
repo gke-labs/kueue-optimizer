@@ -14,10 +14,10 @@
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **0** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **1** `WorkloadPriorityClass`(es) |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-06-01T00:00:12Z` $\rightarrow$ `2026-06-01T00:00:12Z`) |
 | **Unadmitted Workloads** | **2** `NotAdmitted` arrivals (8 total pods; gang size min=2, p50=4, p90=5, max=6) + **1** pre-admitted at $t_0$ |
-| **Execution Duration Quantiles** | `min=10s`, `P50=11s`, `AVG=11s`, `P90=12s`, `P99=12s`, `max=12s` |
+| **Execution Duration Quantiles** | `min=12s`, `P50=12s`, `AVG=12s`, `P90=12s`, `P99=12s`, `max=12s` *(excludes 1 long-running `Deployment` workload(s))* |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 0.0s$)* |
-| **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.05%** · `cpu`: **0.01%** · `memory`: **0.01%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.038 --duration 5m` · **10m (`600s`)**: `--speedup 0.019 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 11.5s$)* |
+| **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.04%** · `cpu`: **0.01%** · `memory`: **0.01%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
+| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.030 --duration 5m` · **10m (`600s`)**: `--speedup 0.015 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 9.0s$)* |
 
 ---
 
@@ -111,6 +111,7 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `Deployme
 
 - **Pods with No Deletion Event (Run Entire Scenario / Infinite Duration)**: **4** pods
 - **Pods per Occupied Node (`4` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `st-workloads`: **4**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -124,7 +125,7 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `Deployme
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `st-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
+| `st-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -138,7 +139,7 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `Deployme
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-dep-lifecycle` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-dep-lifecycle` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **64 cores** (100.0% of cluster) | **256 GiB** (100.0% of cluster) | **16** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -147,7 +148,7 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `Deployme
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-dep-lifecycle` | `cq-dep-lifecycle` | Yes | `*(standalone)*` | **2** |
+| `st-workloads` | `lq-dep-lifecycle` | `cq-dep-lifecycle` | Yes | *(standalone)* | **2** |
 
 ---
 
@@ -180,37 +181,37 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 | Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 0.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`google.com/tpu`** *(bottleneck)* | 16 | `0.05` `google.com/tpu`-h | `11.5s` | n/a ($T_{\text{test}}=0$) | **0.05%** |
-| `cpu` | 64 cores | `0.05` core-h | `2.9s` | n/a ($T_{\text{test}}=0$) | 0.01% |
-| `memory` | 256 GiB | `0.20` GiB-h | `2.9s` | n/a ($T_{\text{test}}=0$) | 0.01% |
+| **`google.com/tpu`** *(bottleneck)* | 16 | `0.04` `google.com/tpu`-h | `9.0s` | n/a ($T_{\text{test}}=0$) | **0.04%** |
+| `cpu` | 64 cores | `0.04` core-h | `2.2s` | n/a ($T_{\text{test}}=0$) | 0.01% |
+| `memory` | 256 GiB | `0.16` GiB-h | `2.2s` | n/a ($T_{\text{test}}=0$) | 0.01% |
 
 #### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 | Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.038`** | **`--duration 5m`** | `0.0s` | All arrivals submit within `0.0s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. |
-| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.019`** | **`--duration 10m`** | `0.0s` | All arrivals submit within `0.0s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. |
+| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.030`** | **`--duration 5m`** | `0.0s` | All arrivals submit within `0.0s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. |
+| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.015`** | **`--duration 10m`** | `0.0s` | All arrivals submit within `0.0s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. |
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st90-deployment-t0-delete-and-recreate-lifecycle --speedup 0.038 --duration 5m
+python3 deploy/scripts/testrunner.py testscenarios/self-tests/st90-deployment-t0-delete-and-recreate-lifecycle --speedup 0.030 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st90-deployment-t0-delete-and-recreate-lifecycle --speedup 0.019 --duration 10m
+python3 deploy/scripts/testrunner.py testscenarios/self-tests/st90-deployment-t0-delete-and-recreate-lifecycle --speedup 0.015 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
 | Priority Class | Priority Value | Workloads | Share | Total Pods | Gang Size (`min / P50 / P90 / max`) | Duration (`P50 / AVG / P90 / P99`) | Offered `google.com/tpu`-Hours | `google.com/tpu` Saturation | `cpu` Saturation | `memory` Saturation |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: |
-| `p-std` | `100` | 2 | 100.0% | 8 | `2 / 4 / 5 / 6` | `11s / 11s / 12s / 12s` | 0.1 | n/a | n/a | n/a |
-| **ALL (Total)** | — | **2** | 100.0% | 8 | `2 / 4 / 5 / 6` | `11s / 11s / 12s / 12s` | 0.1 | n/a | n/a | n/a |
+| `p-std` | `100` | 2 | 100.0% | 8 | `2 / 4 / 5 / 6` | `12s / 12s / 12s / 12s` | 0.0 | n/a | n/a | n/a |
+| **ALL (Total)** | — | **2** | 100.0% | 8 | `2 / 4 / 5 / 6` | `12s / 12s / 12s / 12s` | 0.0 | n/a | n/a | n/a |
 
 ### 7.2 Workload Dissection per `LocalQueue` (and Target `ClusterQueue`)
 
 | LocalQueue (`ns/name`) | Target `ClusterQueue` | Workloads | Share | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Offered `google.com/tpu`-h | Cluster `google.com/tpu` Saturation | Target CQ Nominal Quota Saturation | Priority Breakdown (Count) |
 | :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :--- |
-| `st-workloads/lq-dep-lifecycle` | `cq-dep-lifecycle` | **2** | 100.0% | 8 | `11s / 11s / 12s / 12s` | 0.1 | n/a | n/a | `p-std`:2 |
+| `st-workloads/lq-dep-lifecycle` | `cq-dep-lifecycle` | **2** | 100.0% | 8 | `12s / 12s / 12s / 12s` | 0.0 | n/a | n/a | `p-std`:2 |
 
 #### Detailed Per-`LocalQueue` × Priority Dissection
 
@@ -219,7 +220,7 @@ python3 deploy/scripts/testrunner.py testscenarios/self-tests/st90-deployment-t0
 
 | Priority Class | Priority Value | Workloads | Share of LQ | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Cluster `google.com/tpu` Saturation | Cluster `cpu` Saturation |
 | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
-| `p-std` | `100` | **2** | 100.0% | 8 | `11s / 11s / 12s / 12s` | n/a | n/a |
+| `p-std` | `100` | **2** | 100.0% | 8 | `12s / 12s / 12s / 12s` | n/a | n/a |
 
 </details>
 
@@ -228,8 +229,8 @@ python3 deploy/scripts/testrunner.py testscenarios/self-tests/st90-deployment-t0
 #### Aggregated Duration Histogram (All Unadmitted Workloads)
 
 ```text
-=== ALL PRIORITIES (Aggregated) | count=2 | min=10s, p50=11s (0.2m), avg=11.0s (0.2m), p90=12s (0.2m), p99=12s (0.2m), max=12s ===
-  < 1m   (0-60s)       |     2 (100.0%) | ████████████████████████████████
+=== ALL PRIORITIES (Aggregated) | count=1 | min=12s, p50=12s (0.2m), avg=12.0s (0.2m), p90=12s (0.2m), p99=12s (0.2m), max=12s ===
+  < 1m   (0-60s)       |     1 (100.0%) | ████████████████████████████████
   1-5m   (60-300s)     |     0 (  0.0%) | 
   5-10m  (300-600s)    |     0 (  0.0%) | 
   10-15m (600-900s)    |     0 (  0.0%) | 
@@ -240,8 +241,8 @@ python3 deploy/scripts/testrunner.py testscenarios/self-tests/st90-deployment-t0
 #### Per-Priority Duration Histograms
 
 ```text
-=== Priority: p-std (value=100) | count=2 | min=10s, p50=11s (0.2m), avg=11.0s (0.2m), p90=12s (0.2m), p99=12s (0.2m), max=12s ===
-  < 1m   (0-60s)       |     2 (100.0%) | ████████████████████████████████
+=== Priority: p-std (value=100) | count=1 | min=12s, p50=12s (0.2m), avg=12.0s (0.2m), p90=12s (0.2m), p99=12s (0.2m), max=12s ===
+  < 1m   (0-60s)       |     1 (100.0%) | ████████████████████████████████
   1-5m   (60-300s)     |     0 (  0.0%) | 
   5-10m  (300-600s)    |     0 (  0.0%) | 
   10-15m (600-900s)    |     0 (  0.0%) | 

@@ -1,4 +1,4 @@
-# Test Scenario Summary: `worker-02`
+# Test Scenario Summary: `mk23-tas-4w-fragmented-t0-preferred-vs-required — worker-02`
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk23-tas-4w-fragmented-t0-preferred-vs-required/worker-02/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk23-tas-4w-fragmented-t0-preferred-vs-required/worker-02/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk23-tas-4w-fragmented-t0-preferred-vs-required/worker-02/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
 
@@ -13,8 +13,8 @@
 | **Initial In-Flight Pods at $t_0$** | **2** pods across **2** / 8 nodes (initial `google.com/tpu` utilization: **25.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **0** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **3** `WorkloadPriorityClass`(es) |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:00Z` $\rightarrow$ `2026-07-01T00:00:00Z`) |
-| **Unadmitted Workloads** | **0** `NotAdmitted` arrivals (0 total pods; gang size min=0, p50=0, p90=0, max=0) + **2** pre-admitted at $t_0$ |
-| **Execution Duration Quantiles** | `min=0.0s`, `P50=0.0s`, `AVG=0.0s`, `P90=0.0s`, `P99=0.0s`, `max=0.0s` |
+| **Unadmitted Workloads** | **0** `NotAdmitted` arrivals + **2** pre-admitted at $t_0$ |
+| **Execution Duration Quantiles** | n/a |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 0.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.00%** · `cpu`: **0.00%** · `memory`: **0.00%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
 | **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a |
@@ -163,6 +163,7 @@ Additionally, `workflows.json` records **`2`** pre-existing `Admitted` `JobSet` 
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **2** pods — `min=14s`, `P50=14s`, `AVG=14s`, `P90=14s`, `P99=14s`, `max=14s`
 - **Pods per Occupied Node (`2` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `mk-workloads`: **2**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -192,7 +193,7 @@ Additionally, `workflows.json` records **`2`** pre-existing `Admitted` `JobSet` 
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-mk` | `*(standalone)*` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **128 cores** | **512 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-mk` | *(standalone)* | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **128 cores** | **512 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **128 cores** (100.0% of cluster) | **512 GiB** (100.0% of cluster) | **32** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -201,7 +202,7 @@ Additionally, `workflows.json` records **`2`** pre-existing `Admitted` `JobSet` 
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `mk-workloads` | `lq-mk` | `cq-mk` | Yes | `*(standalone)*` | **0** |
+| `mk-workloads` | `lq-mk` | `cq-mk` | Yes | *(standalone)* | **0** |
 
 ---
 

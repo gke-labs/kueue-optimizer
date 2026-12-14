@@ -49,6 +49,34 @@ def fmt_quantity(val: float, resource_name: str = "") -> str:
     return format_resource_quantity(val, resource_name, show_tib_paren=True)
 
 
+def _format_namespace_selector(selector: dict[str, Any]) -> str:
+    """Format a Kubernetes LabelSelector (`managedJobsNamespaceSelector`) concisely for Markdown."""
+    parts: list[str] = []
+    match_labels = selector.get("matchLabels")
+    if isinstance(match_labels, dict):
+        for k, v in sorted(match_labels.items()):
+            parts.append(f"{k}={v}")
+    match_exprs = selector.get("matchExpressions")
+    if isinstance(match_exprs, list):
+        for expr in match_exprs:
+            if not isinstance(expr, dict):
+                continue
+            key = str(expr.get("key") or "")
+            op = str(expr.get("operator") or "")
+            vals = [str(v) for v in (expr.get("values") or [])]
+            if vals:
+                parts.append(f"{key} {op} [{', '.join(vals)}]")
+            else:
+                parts.append(f"{key} {op}")
+    if not parts:
+        return "all namespaces (`{}`)"
+    return f"`{'; '.join(parts)}`"
+
+
+def _is_long_running_deployment(w: ParsedWorkload) -> bool:
+    return w.kind == "Deployment" and not w.found_duration
+
+
 def _format_window_sat_parts(a: ScenarioAnalysis, window_sec: float) -> list[str]:
     """Render offered-saturation pills across primary, CPU, memory, and accelerator resources."""
     parts: list[str] = []
@@ -79,7 +107,9 @@ def _render_overview_section(
 ) -> list[str]:
     md: list[str] = ["## 1. Scenario Overview", ""]
 
-    total_wf_dur_stats = calc_summary_stats([w.duration_sec for w in a.unadmitted_wfs])
+    finite_unadmitted = [w for w in a.unadmitted_wfs if not _is_long_running_deployment(w)]
+    long_running_deps = len(a.unadmitted_wfs) - len(finite_unadmitted)
+    total_wf_dur_stats = calc_summary_stats([w.duration_sec for w in finite_unadmitted])
     total_wf_pod_stats = calc_summary_stats([float(w.total_pods) for w in a.unadmitted_wfs])
 
     cap_summary_parts = [
@@ -116,15 +146,19 @@ def _render_overview_section(
         if a.cluster_alloc.get(a.primary_sat_resource, 0.0) > 0
         else 0.0
     )
-    synth_init_note = (
-        f"; includes {a.synthesized_initial_pods:,} synthesized from pre-admitted $t_0$ workloads"
-        if a.synthesized_initial_pods > 0
-        else ""
-    )
+    init_notes: list[str] = []
+    if a.synthesized_initial_pods > 0:
+        init_notes.append(f"includes {a.synthesized_initial_pods:,} synthesized from pre-admitted $t_0$ workloads")
+    if a.aggregated_initial_node_records > 0:
+        init_notes.append(
+            f"includes {a.aggregated_initial_pods:,} unmanaged pod(s) from "
+            f"{a.aggregated_initial_node_records:,} per-node aggregate record(s)"
+        )
+    extra_init_note = f"; {'; '.join(init_notes)}" if init_notes else ""
     md.append(
         f"| **Initial In-Flight Pods at $t_0$** | **{a.total_initial_pods:,}** pods across "
         f"**{len(a.init_nodes_used):,}** / {a.total_node_count:,} nodes "
-        f"(initial `{a.primary_sat_resource}` utilization: **{init_prim_pct:.2f}%**{synth_init_note}) |"
+        f"(initial `{a.primary_sat_resource}` utilization: **{init_prim_pct:.2f}%**{extra_init_note}) |"
     )
     md.append(
         f"| **Kueue Objects** | **{len(a.flavors_by_name)}** `ResourceFlavor`(s) · "
@@ -151,45 +185,98 @@ def _render_overview_section(
             )
         else:
             afs_summary = "disabled"
-        md.append(
-            f"| **Kueue Controller `Configuration`** | `fairSharing`: {fs_summary} · "
-            f"`admissionFairSharing`: {afs_summary} |"
-        )
+        cfg_parts = [f"`fairSharing`: {fs_summary}", f"`admissionFairSharing`: {afs_summary}"]
+        if a.kueue_configuration.get("manageJobsWithoutQueueName") is not None:
+            mjwq = "true" if a.kueue_configuration.get("manageJobsWithoutQueueName") is True else "false"
+            cfg_parts.append(f"`manageJobsWithoutQueueName`: `{mjwq}`")
+        if "managedJobsNamespaceSelector" in a.kueue_configuration and isinstance(
+            a.kueue_configuration.get("managedJobsNamespaceSelector"), dict
+        ):
+            cfg_parts.append(
+                f"`managedJobsNamespaceSelector`: {_format_namespace_selector(a.kueue_configuration['managedJobsNamespaceSelector'])}"
+            )
+        md.append(f"| **Kueue Controller `Configuration`** | {' · '.join(cfg_parts)} |")
     md.append(
         f"| **Test Arrival Window ($T_{{\\text{{test}}}}$)** | **{format_duration_human(a.test_length_sec)}** "
         f"(`{format_epoch_iso(a.t_first_unadmitted)}` $\\rightarrow$ `{format_epoch_iso(a.t_last_unadmitted)}`) |"
     )
-    md.append(
-        f"| **Unadmitted Workloads** | **{len(a.unadmitted_wfs):,}** `NotAdmitted` arrivals "
-        f"({int(total_wf_pod_stats['sum']):,} total pods; gang size min={int(total_wf_pod_stats['min'])}, "
-        f"p50={int(total_wf_pod_stats['p50'])}, p90={int(total_wf_pod_stats['p90'])}, max={int(total_wf_pod_stats['max'])}) "
-        f"+ **{len(a.admitted_at_start_wfs):,}** pre-admitted at $t_0$ |"
-    )
-    md.append(
-        f"| **Execution Duration Quantiles** | "
-        f"`min={format_duration_short(total_wf_dur_stats['min'])}`, "
-        f"`P50={format_duration_short(total_wf_dur_stats['p50'])}`, "
-        f"`AVG={format_duration_short(total_wf_dur_stats['avg'])}`, "
-        f"`P90={format_duration_short(total_wf_dur_stats['p90'])}`, "
-        f"`P99={format_duration_short(total_wf_dur_stats['p99'])}`, "
-        f"`max={format_duration_short(total_wf_dur_stats['max'])}` |"
-    )
+    dep_upd_note = ""
+    if a.deployment_update_events:
+        upd_type_counts = Counter(ut for _, _, _, uts, _, _ in a.deployment_update_events for ut in uts)
+        upd_desc = ", ".join(f"{cnt} `{ut}`" for ut, cnt in sorted(upd_type_counts.items()))
+        dep_upd_note = f" + **{len(a.deployment_update_events):,}** `Deployment` `Update` event(s) ({upd_desc})"
+    if a.unadmitted_wfs:
+        has_scaled_peak = any(
+            w.peak_replicas is not None and w.peak_replicas > w.total_pods for w in a.unadmitted_wfs
+        )
+        peak_note = ""
+        if has_scaled_peak:
+            peak_total = sum(
+                w.peak_replicas
+                if (w.peak_replicas is not None and w.peak_replicas > w.total_pods)
+                else w.total_pods
+                for w in a.unadmitted_wfs
+            )
+            peak_note = f", peak {peak_total:,} after `ScaleUp`"
+        md.append(
+            f"| **Unadmitted Workloads** | **{len(a.unadmitted_wfs):,}** `NotAdmitted` arrivals "
+            f"({int(total_wf_pod_stats['sum']):,} total pods{peak_note}; gang size min={int(total_wf_pod_stats['min'])}, "
+            f"p50={int(total_wf_pod_stats['p50'])}, p90={int(total_wf_pod_stats['p90'])}, max={int(total_wf_pod_stats['max'])}) "
+            f"+ **{len(a.admitted_at_start_wfs):,}** pre-admitted at $t_0${dep_upd_note} |"
+        )
+    else:
+        md.append(
+            f"| **Unadmitted Workloads** | **0** `NotAdmitted` arrivals "
+            f"+ **{len(a.admitted_at_start_wfs):,}** pre-admitted at $t_0${dep_upd_note} |"
+        )
+    if finite_unadmitted:
+        lr_note = (
+            f" *(excludes {long_running_deps:,} long-running `Deployment` workload(s))*"
+            if long_running_deps > 0
+            else ""
+        )
+        md.append(
+            f"| **Execution Duration Quantiles** | "
+            f"`min={format_duration_short(total_wf_dur_stats['min'])}`, "
+            f"`P50={format_duration_short(total_wf_dur_stats['p50'])}`, "
+            f"`AVG={format_duration_short(total_wf_dur_stats['avg'])}`, "
+            f"`P90={format_duration_short(total_wf_dur_stats['p90'])}`, "
+            f"`P99={format_duration_short(total_wf_dur_stats['p99'])}`, "
+            f"`max={format_duration_short(total_wf_dur_stats['max'])}`{lr_note} |"
+        )
+    elif long_running_deps > 0:
+        md.append(
+            f"| **Execution Duration Quantiles** | n/a *(all {long_running_deps:,} unadmitted workload(s) are long-running `Deployment`s without finite duration)* |"
+        )
+    else:
+        md.append("| **Execution Duration Quantiles** | n/a |")
 
-    sat_parts = _format_window_sat_parts(a, a.test_length_sec)
-    sat_6h_parts = _format_window_sat_parts(a, DEFAULT_SIX_HOUR_SEC)
+    if long_running_deps > 0 and not finite_unadmitted:
+        lr_sat_note = "n/a *(long-running `Deployment` workloads without finite duration)*"
+        md.append(
+            f"| **1. Saturation (Arrival Window $T_{{\\text{{test}}}}$)** | "
+            f"{lr_sat_note} *(over $T_{{\\text{{test}}}} = {format_duration_short(a.test_length_sec)}$)* |"
+        )
+        md.append(
+            f"| **2. Saturation (Reference `6h` / `21,600s` Window)** | "
+            f"{lr_sat_note} *(over $T_{{6\\text{{h}}}} = 21{{,}}600\\text{{s}}$)* |"
+        )
+    else:
+        sat_parts = _format_window_sat_parts(a, a.test_length_sec)
+        sat_6h_parts = _format_window_sat_parts(a, DEFAULT_SIX_HOUR_SEC)
 
-    empty_sat_note = "n/a (instantaneous $t=0$ burst: $T_{\\text{test}} = 0$)"
-    sat_window_summary = " · ".join(sat_parts) if sat_parts else empty_sat_note
-    md.append(
-        f"| **1. Saturation (Arrival Window $T_{{\\text{{test}}}}$)** | "
-        f"{sat_window_summary} "
-        f"*(over $T_{{\\text{{test}}}} = {format_duration_short(a.test_length_sec)}$)* |"
-    )
-    md.append(
-        f"| **2. Saturation (Reference `6h` / `21,600s` Window)** | "
-        f"{' · '.join(sat_6h_parts) if sat_6h_parts else 'n/a'} "
-        f"*(over $T_{{6\\text{{h}}}} = 21{{,}}600\\text{{s}}$)* |"
-    )
+        empty_sat_note = "n/a (instantaneous $t=0$ burst: $T_{\\text{test}} = 0$)"
+        sat_window_summary = " · ".join(sat_parts) if sat_parts else empty_sat_note
+        md.append(
+            f"| **1. Saturation (Arrival Window $T_{{\\text{{test}}}}$)** | "
+            f"{sat_window_summary} "
+            f"*(over $T_{{\\text{{test}}}} = {format_duration_short(a.test_length_sec)}$)* |"
+        )
+        md.append(
+            f"| **2. Saturation (Reference `6h` / `21,600s` Window)** | "
+            f"{' · '.join(sat_6h_parts) if sat_6h_parts else 'n/a'} "
+            f"*(over $T_{{6\\text{{h}}}} = 21{{,}}600\\text{{s}}$)* |"
+        )
     if plan_5m and plan_10m:
         md.append(
             f"| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | "
@@ -218,7 +305,7 @@ def _render_nodes_section(a: ScenarioAnalysis) -> list[str]:
         "",
         "| Resource | Total Capacity | Total Allocatable | Per-Node Average (Capacity) |",
         "| :--- | ---: | ---: | ---: |",
-        f"| `nodes` | **{a.total_node_count:,}** | **{a.total_node_count:,}** | `1` |",
+        f"| `nodes` | **{a.total_node_count:,}** | **{a.total_node_count:,}** | `{'1' if a.total_node_count > 0 else '0'}` |",
     ]
     for rk in a.ordered_res_keys:
         if rk not in a.cluster_cap and rk not in a.cluster_alloc:
@@ -311,13 +398,15 @@ def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
             f"Topology-Aware Scheduling (`TAS`):"
         )
         md.append("")
-        for t_name, t_obj in sorted(a.topologies_by_name.items()):
+        for t_idx, (t_name, t_obj) in enumerate(sorted(a.topologies_by_name.items()), start=1):
             levels = [
                 str(lv.get("nodeLabel") or "")
                 for lv in ((t_obj.get("spec") or {}).get("levels") or [])
                 if isinstance(lv, dict) and lv.get("nodeLabel")
             ]
-            md.append(f"### 3.1 Topology `{t_name}` ({len(levels)} Hierarchy Level{'s' if len(levels) != 1 else ''})")
+            md.append(
+                f"### 3.{t_idx} Topology `{t_name}` ({len(levels)} Hierarchy Level{'s' if len(levels) != 1 else ''})"
+            )
             md.append("")
             md.append("```yaml")
             md.append(to_clean_yaml(t_obj))
@@ -330,8 +419,9 @@ def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
             )
             md.append("| :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |")
 
+            dom_counts_by_level = {lbl_key: _count_nonempty_node_labels(a.all_nodes, lbl_key) for lbl_key in levels}
             for lv_idx, lbl_key in enumerate(levels, start=1):
-                dom_counts = _count_nonempty_node_labels(a.all_nodes, lbl_key)
+                dom_counts = dom_counts_by_level[lbl_key]
                 if not dom_counts:
                     md.append(
                         f"| `L{lv_idx}` | `{lbl_key}` | `0` | `0 / {a.total_node_count:,}` | — | — | — | — | Unused | *(label absent on nodes)* |"
@@ -365,7 +455,7 @@ def _render_topology_section(a: ScenarioAnalysis) -> list[str]:
                 md.append("```text")
                 md.append(f"Cluster Total: {a.total_node_count:,} nodes")
                 for lv_idx, lbl_key in enumerate(levels, start=1):
-                    dom_counts = _count_nonempty_node_labels(a.all_nodes, lbl_key)
+                    dom_counts = dom_counts_by_level[lbl_key]
                     indent_str = "  " * lv_idx
                     if not dom_counts:
                         md.append(f"{indent_str}└── L{lv_idx} [{lbl_key}]: 0 domains (not labeled on nodes)")
@@ -440,12 +530,28 @@ def _render_initial_pods_section(a: ScenarioAnalysis) -> list[str]:
         return md
 
     life_stats = calc_summary_stats(a.init_pod_lifetimes)
-    md.append(
-        f"At scenario start ($t_0 = {format_epoch_iso(a.t0_epoch)}$), **`{a.total_initial_pods:,}`** running `Pod` objects "
-        f"are pre-placed across **`{len(a.init_nodes_used):,}`** of the **`{a.total_node_count:,}`** cluster nodes "
-        f"(`{100.0 * len(a.init_nodes_used) / max(1, a.total_node_count):.1f}%` of nodes occupied; "
-        f"`{a.total_node_count - len(a.init_nodes_used):,}` nodes completely free)."
-    )
+    observed_pods = a.total_initial_pods - a.synthesized_initial_pods
+    free_nodes = max(0, a.total_node_count - len(a.init_nodes_used))
+    occ_pct = 100.0 * len(a.init_nodes_used) / max(1, a.total_node_count)
+    if a.synthesized_initial_pods > 0:
+        md.append(
+            f"At scenario start ($t_0 = {format_epoch_iso(a.t0_epoch)}$), **`{a.total_initial_pods:,}`** initial running `Pod` objects "
+            f"are accounted for: **`{observed_pods:,}`** observed pod(s) placed across **`{len(a.init_nodes_used):,}`** of the "
+            f"**`{a.total_node_count:,}`** cluster nodes (`{occ_pct:.1f}%` of nodes occupied; `{free_nodes:,}` nodes completely free), "
+            f"plus **`{a.synthesized_initial_pods:,}`** synthesized pod(s) (without recorded node placement) from pre-admitted $t_0$ workloads."
+        )
+    else:
+        md.append(
+            f"At scenario start ($t_0 = {format_epoch_iso(a.t0_epoch)}$), **`{a.total_initial_pods:,}`** running `Pod` objects "
+            f"are pre-placed across **`{len(a.init_nodes_used):,}`** of the **`{a.total_node_count:,}`** cluster nodes "
+            f"(`{occ_pct:.1f}%` of nodes occupied; `{free_nodes:,}` nodes completely free)."
+        )
+    if a.aggregated_initial_node_records > 0:
+        md.append(
+            f"Includes **`{a.aggregated_initial_pods:,}`** out-of-scope unmanaged pod(s) represented by "
+            f"**`{a.aggregated_initial_node_records:,}`** per-node `unmanaged-pods-*` aggregate record(s) in `infra-pods` "
+            f"(occupying `{a.aggregated_initial_node_records:,}` chamber pod slot(s))."
+        )
     if a.admitted_at_start_wfs:
         kind_counts = Counter(w.kind for w in a.admitted_at_start_wfs)
         if len(kind_counts) == 1:
@@ -471,7 +577,10 @@ def _render_initial_pods_section(a: ScenarioAnalysis) -> list[str]:
         "| Resource | Initial Pods Requested | Cluster Allocatable | Free Allocatable at $t_0$ | Initial Utilization (% Allocatable) | Initial Utilization (% Capacity) |"
     )
     md.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
-    for rk in a.ordered_res_keys:
+    init_res_keys = list(a.ordered_res_keys) + sorted(
+        rk for rk in a.init_pod_requests_sum.keys() if rk not in a.ordered_res_keys
+    )
+    for rk in init_res_keys:
         if rk not in a.cluster_alloc and rk not in a.init_pod_requests_sum:
             continue
         used = a.init_pod_requests_sum.get(rk, 0.0)
@@ -504,19 +613,58 @@ def _render_initial_pods_section(a: ScenarioAnalysis) -> list[str]:
         )
     pods_per_occ_node = calc_summary_stats([float(c) for c in a.init_nodes_used.values()])
     if a.init_nodes_used:
+        occ_label = (
+            f"**Observed Pods per Occupied Node (`{len(a.init_nodes_used):,}` active nodes; "
+            f"excludes `{a.synthesized_initial_pods:,}` synthesized pod(s) without recorded placement)**"
+            if a.synthesized_initial_pods > 0
+            else f"**Pods per Occupied Node (`{len(a.init_nodes_used):,}` active nodes)**"
+        )
         md.append(
-            f"- **Pods per Occupied Node (`{len(a.init_nodes_used):,}` active nodes)**: "
+            f"- {occ_label}: "
             f"`min={int(pods_per_occ_node['min'])}`, `P50={int(pods_per_occ_node['p50'])}`, "
             f"`AVG={pods_per_occ_node['avg']:.2f}`, `P90={int(pods_per_occ_node['p90'])}`, "
             f"`max={int(pods_per_occ_node['max'])}`"
         )
+    if a.init_ns_counts:
+        ns_parts: list[str] = []
+        for ns_name, ns_cnt in sorted(a.init_ns_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            if ns_name == "infra-pods" and a.aggregated_initial_node_records > 0:
+                ns_parts.append(
+                    f"`{ns_name}`: **{ns_cnt:,}** (includes `{a.aggregated_initial_pods:,}` via "
+                    f"`{a.aggregated_initial_node_records:,}` per-node aggregate record(s))"
+                )
+            else:
+                ns_parts.append(f"`{ns_name}`: **{ns_cnt:,}**")
+        md.append(f"- **Initial Pods by Namespace**: {', '.join(ns_parts)}")
+    if a.aggregated_initial_node_records > 0:
+        agg_res_order = [rk for rk in ("cpu", "memory") if rk in a.aggregated_initial_requests_sum] + sorted(
+            rk
+            for rk in a.aggregated_initial_requests_sum
+            if rk not in ("cpu", "memory", "pods") and a.aggregated_initial_requests_sum[rk] > 0.0
+        )
+        agg_res_desc = (
+            ", ".join(f"`{rk}`: {fmt_quantity(a.aggregated_initial_requests_sum[rk], rk)}" for rk in agg_res_order)
+            if agg_res_order
+            else "*(unspecified)*"
+        )
+        md.append(
+            f"- **Per-Node Unmanaged Aggregates (`infra-pods/unmanaged-pods-*`)**: "
+            f"**{a.aggregated_initial_node_records:,}** node aggregate record(s) representing "
+            f"**{a.aggregated_initial_pods:,}** unmanaged pod(s) "
+            f"({100.0 * a.aggregated_initial_pods / a.total_initial_pods:.1f}% of initial pods; "
+            f"summed requests: {agg_res_desc})"
+        )
     md.append("")
-    md.append("| Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |")
-    md.append("| :---: | :--- | ---: | ---: |")
-    for rank_idx, (prof, p_cnt) in enumerate(a.init_pod_profiles.most_common(10), start=1):
-        prof_str = ", ".join(f"`{k}: {v}`" for k, v in prof) if prof else "*(unspecified)*"
-        md.append(f"| `{rank_idx}` | {prof_str} | **{p_cnt:,}** | {100.0 * p_cnt / a.total_initial_pods:.1f}% |")
-    md.append("")
+    if a.init_pod_profiles:
+        md.append("| Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |")
+        md.append("| :---: | :--- | ---: | ---: |")
+        for rank_idx, (prof, p_cnt) in enumerate(a.init_pod_profiles.most_common(10), start=1):
+            prof_str = ", ".join(f"`{k}: {v}`" for k, v in prof) if prof else "*(unspecified)*"
+            md.append(f"| `{rank_idx}` | {prof_str} | **{p_cnt:,}** | {100.0 * p_cnt / a.total_initial_pods:.1f}% |")
+        md.append("")
+    elif a.aggregated_initial_node_records > 0:
+        md.append("*(All initial pods are represented by per-node unmanaged aggregates summarized above.)*")
+        md.append("")
     return md
 
 
@@ -553,7 +701,8 @@ def _render_kueue_setup_section(a: ScenarioAnalysis) -> list[str]:
         md.append("| :--- | :--- | :--- | :--- |")
         for rf_name, rf_obj in sorted(a.flavors_by_name.items()):
             rf_spec = rf_obj.get("spec") or {}
-            topo_ref = rf_spec.get("topologyName") or "*(none)*"
+            topo_raw = str(rf_spec.get("topologyName") or "").strip()
+            topo_ref = f"`{topo_raw}`" if topo_raw else "*(none)*"
             n_lbls = rf_spec.get("nodeLabels") or {}
             n_lbl_str = ", ".join(f"`{k}={v}`" for k, v in sorted(n_lbls.items())) if n_lbls else "*(matches all nodes)*"
             taints = rf_spec.get("nodeTaints") or []
@@ -564,7 +713,7 @@ def _render_kueue_setup_section(a: ScenarioAnalysis) -> list[str]:
             if tols:
                 tt_parts.append(f"{len(tols)} toleration(s)")
             tt_str = ", ".join(tt_parts) if tt_parts else "none"
-            md.append(f"| `{rf_name}` | `{topo_ref}` | {n_lbl_str} | {tt_str} |")
+            md.append(f"| `{rf_name}` | {topo_ref} | {n_lbl_str} | {tt_str} |")
         md.append("")
     else:
         md.append("*(No `ResourceFlavor` objects defined in `infra.json`.)*")
@@ -595,14 +744,21 @@ def _render_kueue_setup_section(a: ScenarioAnalysis) -> list[str]:
     md.append("### 5.3 Cohorts & ClusterQueues — Quotas, Preemption & Fair Sharing")
     md.append("")
 
+    cq_rg_cache: dict[str, tuple[dict[str, float], dict[str, str], dict[str, str], list[str]]] = {
+        cq_name: extract_rg_totals((cq_obj or {}).get("spec") or {})
+        for cq_name, cq_obj in a.cqs_by_name.items()
+    }
+    cohort_rg_cache: dict[str, tuple[dict[str, float], dict[str, str], dict[str, str], list[str]]] = {
+        ch_name: extract_rg_totals((ch_obj or {}).get("spec") or {})
+        for ch_name, ch_obj in a.cohorts_by_name.items()
+    }
+
     all_quota_resources: list[str] = []
-    for cq_obj in a.cqs_by_name.values():
-        nom, _, _, _ = extract_rg_totals(cq_obj.get("spec") or {})
+    for nom, _, _, _ in cq_rg_cache.values():
         for rk in nom:
             if rk not in all_quota_resources:
                 all_quota_resources.append(rk)
-    for ch_obj in a.cohorts_by_name.values():
-        nom, _, _, _ = extract_rg_totals(ch_obj.get("spec") or {})
+    for nom, _, _, _ in cohort_rg_cache.values():
         for rk in nom:
             if rk not in all_quota_resources:
                 all_quota_resources.append(rk)
@@ -629,21 +785,22 @@ def _render_kueue_setup_section(a: ScenarioAnalysis) -> list[str]:
             ch_obj = a.cohorts_by_name.get(ch_name)
             ch_spec = (ch_obj or {}).get("spec") or {}
             has_crd = "Yes" if ch_obj is not None else "Implicit (via CQ `spec.cohort`)"
-            parent_c = str(ch_spec.get("parentName") or ch_spec.get("parent") or "*(root)*")
+            parent_raw = str(ch_spec.get("parentName") or ch_spec.get("parent") or "").strip()
+            parent_c = f"`{parent_raw}`" if parent_raw else "*(root)*"
             fs_w = str(((ch_spec.get("fairSharing") or {}).get("weight")) or "1 (default)")
             member_cqs = [
                 cq_n
                 for cq_n, cq_o in sorted(a.cqs_by_name.items())
                 if str((cq_o.get("spec") or {}).get("cohortName") or (cq_o.get("spec") or {}).get("cohort") or "") == ch_name
             ]
-            ch_nom, _, _, _ = extract_rg_totals(ch_spec)
+            ch_nom = cohort_rg_cache[ch_name][0] if ch_name in cohort_rg_cache else {}
             rem_str = (
                 ", ".join(f"`{rk}`: {fmt_quantity(v, rk)}" for rk, v in ch_nom.items())
                 if ch_nom
                 else "none (`0`)"
             )
             md.append(
-                f"| `{ch_name}` | {has_crd} | `{parent_c}` | `{fs_w}` | "
+                f"| `{ch_name}` | {has_crd} | {parent_c} | `{fs_w}` | "
                 f"**{len(member_cqs)}** ({', '.join(f'`{c}`' for c in member_cqs) if member_cqs else 'none'}) | {rem_str} |"
             )
         md.append("")
@@ -659,17 +816,17 @@ def _render_kueue_setup_section(a: ScenarioAnalysis) -> list[str]:
         md.append(f"| :--- | :--- | :--- | :---: | :--- | {res_sep} | :--- | :--- |")
 
         total_nom_across_all: dict[str, float] = defaultdict(float)
-        for ch_obj in a.cohorts_by_name.values():
-            ch_nom, _, _, _ = extract_rg_totals(ch_obj.get("spec") or {})
+        for ch_nom, _, _, _ in cohort_rg_cache.values():
             for rk, rv in ch_nom.items():
                 total_nom_across_all[rk] += rv
 
         for cq_name, cq_obj in sorted(a.cqs_by_name.items()):
             cq_spec = cq_obj.get("spec") or {}
-            c_ref = str(cq_spec.get("cohortName") or cq_spec.get("cohort") or "*(standalone)*")
+            c_raw = str(cq_spec.get("cohortName") or cq_spec.get("cohort") or "").strip()
+            c_ref = f"`{c_raw}`" if c_raw else "*(standalone)*"
             q_strat = str(cq_spec.get("queueingStrategy") or "BestEffortFIFO")
             fs_w = str(((cq_spec.get("fairSharing") or {}).get("weight")) or "1")
-            nom, b_lim, l_lim, flvs = extract_rg_totals(cq_spec)
+            nom, b_lim, l_lim, flvs = cq_rg_cache[cq_name]
             for rk, rv in nom.items():
                 total_nom_across_all[rk] += rv
 
@@ -691,7 +848,7 @@ def _render_kueue_setup_section(a: ScenarioAnalysis) -> list[str]:
             pre_str = f"`{w_cq}` / `{rec}` / `{bwc}`"
 
             md.append(
-                f"| `{cq_name}` | `{c_ref}` | `{q_strat}` | `{fs_w}` | "
+                f"| `{cq_name}` | {c_ref} | `{q_strat}` | `{fs_w}` | "
                 f"{', '.join(f'`{f}`' for f in flvs) if flvs else '—'} | {nom_cells} | {bl_str} | {pre_str} |"
             )
 
@@ -733,19 +890,19 @@ def _render_kueue_setup_section(a: ScenarioAnalysis) -> list[str]:
         for (lq_ns, lq_name), lq_obj in sorted(a.lqs_by_key.items()):
             target_cq = str(((lq_obj.get("spec") or {}).get("clusterQueue")) or "")
             cq_exists = target_cq in a.cqs_by_name
-            target_cohort = (
-                str(
+            if cq_exists:
+                target_cohort_raw = str(
                     ((a.cqs_by_name[target_cq].get("spec") or {}).get("cohortName"))
                     or ((a.cqs_by_name[target_cq].get("spec") or {}).get("cohort"))
-                    or "*(standalone)*"
-                )
-                if cq_exists
-                else "*(missing CQ)*"
-            )
+                    or ""
+                ).strip()
+                target_cohort = f"`{target_cohort_raw}`" if target_cohort_raw else "*(standalone)*"
+            else:
+                target_cohort = "*(missing CQ)*"
             w_cnt = wf_count_by_lq.get((lq_ns, lq_name), 0)
             md.append(
                 f"| `{lq_ns}` | `{lq_name}` | `{target_cq}` | {'Yes' if cq_exists else '**NO**'} | "
-                f"`{target_cohort}` | **{w_cnt:,}** |"
+                f"{target_cohort} | **{w_cnt:,}** |"
             )
         undeclared_lqs = sorted(
             (ns, lq, cnt)
@@ -797,6 +954,12 @@ def _render_timeline_section(a: ScenarioAnalysis) -> list[str]:
         f"| **Unadmitted Workload Submission Count** | **{len(a.unadmitted_wfs):,}** workloads "
         f"(plus **{len(a.admitted_at_start_wfs):,}** pre-admitted at $t_0$) |"
     )
+    if a.deployment_update_events:
+        upd_type_counts = Counter(ut for _, _, _, uts, _, _ in a.deployment_update_events for ut in uts)
+        upd_desc = ", ".join(f"{cnt} `{ut}`" for ut, cnt in sorted(upd_type_counts.items()))
+        md.append(
+            f"| **Deployment Lifecycle Updates** | **{len(a.deployment_update_events):,}** `Update` event(s) ({upd_desc}) |"
+        )
     if a.test_length_sec > 0:
         md.append(
             f"| **Mean Arrival Rate ($\\lambda$)** | **{arrival_rate_per_min:.2f} workloads/min** "
@@ -919,14 +1082,16 @@ def _render_workload_analysis_section(
     md.append("### 7.1 Workload Breakdown & Cluster Saturation by Priority Class")
     md.append("")
 
-    wfs_by_prio: dict[str, list[ParsedWorkload]] = defaultdict(list)
+    wfs_by_prio: dict[tuple[str, int], list[ParsedWorkload]] = defaultdict(list)
     for w in a.unadmitted_wfs:
-        wfs_by_prio[w.priority_class].append(w)
+        eff_val = a.priority_value_by_name.get(w.priority_class, w.priority_value)
+        wfs_by_prio[(w.priority_class, eff_val)].append(w)
 
     ordered_priorities = sorted(
         wfs_by_prio.keys(),
-        key=lambda p: (-a.priority_value_by_name.get(p, 0), p),
+        key=lambda pk: (-pk[1], pk[0]),
     )
+    ordered_priority_names = list(dict.fromkeys(p_name for p_name, _ in ordered_priorities))
 
     has_accel = bool(a.primary_accel_resource and a.total_wf_accel > 0)
     prim_sat = a.primary_sat_resource
@@ -954,14 +1119,22 @@ def _render_workload_analysis_section(
         )
         md.append("| :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: |")
 
+    def _fmt_subset_dur(subset: list[ParsedWorkload]) -> str:
+        if not subset:
+            return "—"
+        finite_sub = [w for w in subset if not _is_long_running_deployment(w)]
+        if not finite_sub:
+            return "*(long-running)*"
+        d_st = calc_summary_stats([w.duration_sec for w in finite_sub])
+        return f"`{d_st['p50']:.0f}s / {d_st['avg']:.0f}s / {d_st['p90']:.0f}s / {d_st['p99']:.0f}s`"
+
     def _format_prio_row(label_str: str, prio_val_str: str, subset: list[ParsedWorkload], bold_total: bool = False) -> str:
         w_cnt = len(subset)
         w_share = (100.0 * w_cnt / len(a.unadmitted_wfs)) if a.unadmitted_wfs else 0.0
         p_st = calc_summary_stats([float(w.total_pods) for w in subset])
-        d_st = calc_summary_stats([w.duration_sec for w in subset])
         gang_str = f"`{int(p_st['min'])} / {int(p_st['p50'])} / {int(p_st['p90'])} / {int(p_st['max'])}`"
-        dur_str = f"`{d_st['p50']:.0f}s / {d_st['avg']:.0f}s / {d_st['p90']:.0f}s / {d_st['p99']:.0f}s`"
-        prim_hrs = sum(w.total_requests.get(prim_sat, 0.0) * w.duration_sec for w in subset) / 3600.0
+        dur_str = _fmt_subset_dur(subset)
+        prim_hrs = a.offered_resource_seconds(subset, prim_sat) / 3600.0
         c_sat = a.saturation_pct(subset, "cpu")
         m_sat = a.saturation_pct(subset, "memory")
         c_sat_s = _fmt_sat_cell(c_sat, bold=(prim_sat == "cpu" or bold_total))
@@ -981,9 +1154,8 @@ def _render_workload_analysis_section(
             f"{prim_hrs:,.1f} | {c_sat_s} | {m_sat_s} |"
         )
 
-    for p_name in ordered_priorities:
-        p_val = a.priority_value_by_name.get(p_name, 0)
-        md.append(_format_prio_row(f"`{p_name}`", f"`{p_val}`", wfs_by_prio[p_name], bold_total=False))
+    for p_name, p_val in ordered_priorities:
+        md.append(_format_prio_row(f"`{p_name}`", f"`{p_val}`", wfs_by_prio[(p_name, p_val)], bold_total=False))
     if a.unadmitted_wfs:
         md.append(_format_prio_row("**ALL (Total)**", "—", a.unadmitted_wfs, bold_total=True))
     md.append("")
@@ -1010,28 +1182,27 @@ def _render_workload_analysis_section(
     )
     md.append("| :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :--- |")
 
+    cq_nom_cache: dict[str, dict[str, float]] = {
+        cq_n: extract_rg_totals((cq_o or {}).get("spec") or {})[0] for cq_n, cq_o in a.cqs_by_name.items()
+    }
+
     for lq_ns, lq_name in ordered_lq_keys:
         subset = wfs_by_lq.get((lq_ns, lq_name), [])
         lq_obj = a.lqs_by_key.get((lq_ns, lq_name))
-        target_cq = str(((lq_obj or {}).get("spec") or {}).get("clusterQueue") or "*(undeclared)*")
-        cq_obj = a.cqs_by_name.get(target_cq)
-        cq_nom, _, _, _ = extract_rg_totals((cq_obj or {}).get("spec") or {})
+        target_cq_raw = str(((lq_obj or {}).get("spec") or {}).get("clusterQueue") or "").strip()
+        target_cq_disp = f"`{target_cq_raw}`" if target_cq_raw else "*(undeclared)*"
+        cq_nom = cq_nom_cache.get(target_cq_raw, {})
 
         w_cnt = len(subset)
         w_share = (100.0 * w_cnt / len(a.unadmitted_wfs)) if a.unadmitted_wfs else 0.0
         p_st = calc_summary_stats([float(w.total_pods) for w in subset])
-        d_st = calc_summary_stats([w.duration_sec for w in subset])
-        dur_str = (
-            f"`{d_st['p50']:.0f}s / {d_st['avg']:.0f}s / {d_st['p90']:.0f}s / {d_st['p99']:.0f}s`"
-            if subset
-            else "—"
-        )
+        dur_str = _fmt_subset_dur(subset)
         prio_c = Counter(w.priority_class for w in subset)
         prio_brk = ", ".join(
-            f"`{p}`:{prio_c[p]}" for p in ordered_priorities if prio_c.get(p, 0) > 0
+            f"`{p}`:{prio_c[p]}" for p in ordered_priority_names if prio_c.get(p, 0) > 0
         ) or "none"
 
-        offered_sec = sum(w.total_requests.get(prim_sat, 0.0) * w.duration_sec for w in subset)
+        offered_sec = a.offered_resource_seconds(subset, prim_sat)
         cl_sat = a.saturation_pct(subset, prim_sat)
         cq_q_val = cq_nom.get(prim_sat, 0.0)
         cq_sat = (
@@ -1040,7 +1211,7 @@ def _render_workload_analysis_section(
             else None
         )
         md.append(
-            f"| `{lq_ns}/{lq_name}` | `{target_cq}` | **{w_cnt:,}** | {w_share:.1f}% | "
+            f"| `{lq_ns}/{lq_name}` | {target_cq_disp} | **{w_cnt:,}** | {w_share:.1f}% | "
             f"{int(p_st['sum']):,} | {dur_str} | {offered_sec / 3600.0:,.1f} | "
             f"{f'**{cl_sat:.2f}%**' if cl_sat is not None else 'n/a'} | "
             f"{f'**{cq_sat:.2f}%**' if cq_sat is not None else 'n/a'} | {prio_brk} |"
@@ -1063,10 +1234,11 @@ def _render_workload_analysis_section(
             if not subset:
                 continue
             lq_obj = a.lqs_by_key.get((lq_ns, lq_name))
-            target_cq = str(((lq_obj or {}).get("spec") or {}).get("clusterQueue") or "*(undeclared)*")
+            target_cq_raw = str(((lq_obj or {}).get("spec") or {}).get("clusterQueue") or "").strip()
+            target_cq_html = f"<code>{target_cq_raw}</code>" if target_cq_raw else "<i>(undeclared)</i>"
             md.append("<details>")
             md.append(
-                f"<summary><b>LocalQueue <code>{lq_ns}/{lq_name}</code> → ClusterQueue <code>{target_cq}</code></b> ({len(subset):,} workloads)</summary>"
+                f"<summary><b>LocalQueue <code>{lq_ns}/{lq_name}</code> → ClusterQueue {target_cq_html}</b> ({len(subset):,} workloads)</summary>"
             )
             md.append("")
             md.append(
@@ -1074,13 +1246,16 @@ def _render_workload_analysis_section(
             )
             md.append("| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |")
 
-            for p_name in ordered_priorities:
-                p_sub = [w for w in subset if w.priority_class == p_name]
+            for p_name, p_val in ordered_priorities:
+                p_sub = [
+                    w
+                    for w in subset
+                    if w.priority_class == p_name
+                    and a.priority_value_by_name.get(w.priority_class, w.priority_value) == p_val
+                ]
                 if not p_sub:
                     continue
-                p_val = a.priority_value_by_name.get(p_name, 0)
-                d_st = calc_summary_stats([w.duration_sec for w in p_sub])
-                dur_s = f"`{d_st['p50']:.0f}s / {d_st['avg']:.0f}s / {d_st['p90']:.0f}s / {d_st['p99']:.0f}s`"
+                dur_s = _fmt_subset_dur(p_sub)
                 sat1 = a.saturation_pct(p_sub, det_col1)
                 sat2 = a.saturation_pct(p_sub, det_col2)
                 md.append(
@@ -1101,7 +1276,7 @@ def _render_workload_analysis_section(
     md.append(
         render_duration_histogram(
             "ALL PRIORITIES (Aggregated)",
-            [w.duration_sec for w in a.unadmitted_wfs],
+            [w.duration_sec for w in a.unadmitted_wfs if not _is_long_running_deployment(w)],
         )
     )
     md.append("```")
@@ -1112,9 +1287,8 @@ def _render_workload_analysis_section(
         md.append("")
         md.append("```text")
         hist_blocks: list[str] = []
-        for p_name in ordered_priorities:
-            p_val = a.priority_value_by_name.get(p_name, 0)
-            p_durs = [w.duration_sec for w in wfs_by_prio[p_name]]
+        for p_name, p_val in ordered_priorities:
+            p_durs = [w.duration_sec for w in wfs_by_prio[(p_name, p_val)] if not _is_long_running_deployment(w)]
             hist_blocks.append(
                 render_duration_histogram(
                     f"Priority: {p_name} (value={p_val})",

@@ -164,6 +164,7 @@ Additionally, `workflows.json` records **`64`** pre-existing `Admitted` warmup w
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **80** pods — `min=12s`, `P50=12s`, `AVG=12s`, `P90=14s`, `P99=14s`, `max=14s`
 - **Pods with No Deletion Event (Run Entire Scenario / Infinite Duration)**: **16** pods
 - **Pods per Occupied Node (`80` active nodes)**: `min=1`, `P50=1`, `AVG=1.20`, `P90=2`, `max=2`
+- **Initial Pods by Namespace**: `st-workloads`: **80**, `legacy-preexisting`: **16**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -190,7 +191,7 @@ Additionally, `workflows.json` records **`64`** pre-existing `Admitted` warmup w
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-tas-hybrid` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **4,608 cores** | **18,432 GiB (18.0 TiB)** | **1,152** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-tas-hybrid` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **4,608 cores** | **18,432 GiB (18.0 TiB)** | **1,152** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **4,608 cores** (100.0% of cluster) | **18,432 GiB (18.0 TiB)** (100.0% of cluster) | **1,152** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -199,7 +200,7 @@ Additionally, `workflows.json` records **`64`** pre-existing `Admitted` warmup w
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-tas-hybrid` | `cq-tas-hybrid` | Yes | `*(standalone)*` | **1,016** |
+| `st-workloads` | `lq-tas-hybrid` | `cq-tas-hybrid` | Yes | *(standalone)* | **1,016** |
 
 ---
 

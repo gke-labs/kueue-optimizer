@@ -210,6 +210,7 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `PodGroup
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **3** pods — `min=14s`, `P50=14s`, `AVG=16s`, `P90=19s`, `P99=20s`, `max=20s`
 - **Pods per Occupied Node (`3` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `tenant-vision-tas`: **2**, `infra-pods`: **1**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -224,7 +225,7 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `PodGroup
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `rf-cpu-gen4` | `*(none)*` | `pool-hw=cpu-gen4` | none |
+| `rf-cpu-gen4` | *(none)* | `pool-hw=cpu-gen4` | none |
 | `rf-tpu-tas` | `tas-7level-tree` | `pool-hw=tpu-v7x` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
@@ -239,8 +240,8 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `PodGroup
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-cpu-etl` | `*(standalone)*` | `BestEffortFIFO` | `1` | `rf-cpu-gen4` | **96 cores** | **384 GiB** | **0** | unbounded (default) | `Never` / `Never` / `Never` |
-| `cq-vision-tas` | `*(standalone)*` | `StrictFIFO` | `1` | `rf-tpu-tas` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-cpu-etl` | *(standalone)* | `BestEffortFIFO` | `1` | `rf-cpu-gen4` | **96 cores** | **384 GiB** | **0** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-vision-tas` | *(standalone)* | `StrictFIFO` | `1` | `rf-tpu-tas` | **64 cores** | **256 GiB** | **16** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **160 cores** (83.3% of cluster) | **640 GiB** (83.3% of cluster) | **16** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -249,8 +250,8 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `PodGroup
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `tenant-cpu-batch` | `lq-etl-jobs` | `cq-cpu-etl` | Yes | `*(standalone)*` | **4** |
-| `tenant-vision-tas` | `lq-vision-jobs` | `cq-vision-tas` | Yes | `*(standalone)*` | **2** |
+| `tenant-cpu-batch` | `lq-etl-jobs` | `cq-cpu-etl` | Yes | *(standalone)* | **4** |
+| `tenant-vision-tas` | `lq-vision-jobs` | `cq-vision-tas` | Yes | *(standalone)* | **2** |
 
 ---
 

@@ -126,7 +126,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `st-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
+| `st-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -143,7 +143,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 | Cohort Name | Explicit CRD in `infra.json` | Parent Cohort | Fair-Sharing Weight | Member ClusterQueues | Direct Cohort Remainder Quota |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| `cohort-thresh` | Yes | `*(root)*` | `1 (default)` | **2** (`cq-main`, `cq-peer`) | `cpu`: 64 cores, `memory`: 256 GiB, `google.com/tpu`: 16 |
+| `cohort-thresh` | Yes | *(root)* | `1 (default)` | **2** (`cq-main`, `cq-peer`) | `cpu`: 64 cores, `memory`: 256 GiB, `google.com/tpu`: 16 |
 
 #### ClusterQueue Quotas, Preemption & Fair-Sharing Configuration
 

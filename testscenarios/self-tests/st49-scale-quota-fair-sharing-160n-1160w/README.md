@@ -113,6 +113,7 @@ Additionally, `workflows.json` records **`160`** pre-existing `Admitted` `Job` w
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **160** pods — `min=28s`, `P50=28s`, `AVG=28s`, `P90=28s`, `P99=28s`, `max=28s`
 - **Pods per Occupied Node (`160` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `st-workloads`: **160**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -126,7 +127,7 @@ Additionally, `workflows.json` records **`160`** pre-existing `Admitted` `Job` w
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `st-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
+| `st-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -138,7 +139,7 @@ Additionally, `workflows.json` records **`160`** pre-existing `Admitted` `Job` w
 
 | Cohort Name | Explicit CRD in `infra.json` | Parent Cohort | Fair-Sharing Weight | Member ClusterQueues | Direct Cohort Remainder Quota |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| `cohort-scale-fs` | Yes | `*(root)*` | `1 (default)` | **4** (`cq-fs-q1`, `cq-fs-q2`, `cq-fs-q3`, `cq-fs-q4`) | `cpu`: 5,120 cores, `memory`: 20,480 GiB (20.0 TiB), `google.com/tpu`: 1,280 |
+| `cohort-scale-fs` | Yes | *(root)* | `1 (default)` | **4** (`cq-fs-q1`, `cq-fs-q2`, `cq-fs-q3`, `cq-fs-q4`) | `cpu`: 5,120 cores, `memory`: 20,480 GiB (20.0 TiB), `google.com/tpu`: 1,280 |
 
 #### ClusterQueue Quotas, Preemption & Fair-Sharing Configuration
 

@@ -116,7 +116,7 @@ kind: Configuration
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `st-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
+| `st-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -132,7 +132,7 @@ kind: Configuration
 
 | Cohort Name | Explicit CRD in `infra.json` | Parent Cohort | Fair-Sharing Weight | Member ClusterQueues | Direct Cohort Remainder Quota |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| `cohort-fs-cfg` | Yes | `*(root)*` | `1 (default)` | **2** (`cq-alpha`, `cq-beta`) | `cpu`: 128 cores, `memory`: 512 GiB, `google.com/tpu`: 32 |
+| `cohort-fs-cfg` | Yes | *(root)* | `1 (default)` | **2** (`cq-alpha`, `cq-beta`) | `cpu`: 128 cores, `memory`: 512 GiB, `google.com/tpu`: 32 |
 
 #### ClusterQueue Quotas, Preemption & Fair-Sharing Configuration
 

@@ -163,6 +163,7 @@ Additionally, `workflows.json` records **`64`** pre-existing `Admitted` `Job` wa
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **64** pods — `min=14s`, `P50=14s`, `AVG=14s`, `P90=14s`, `P99=14s`, `max=14s`
 - **Pods per Occupied Node (`64` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `st-workloads`: **64**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -188,7 +189,7 @@ Additionally, `workflows.json` records **`64`** pre-existing `Admitted` `Job` wa
 
 | Cohort Name | Explicit CRD in `infra.json` | Parent Cohort | Fair-Sharing Weight | Member ClusterQueues | Direct Cohort Remainder Quota |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| `cohort-tas-limit` | Yes | `*(root)*` | `1 (default)` | **2** (`cq-tas-capped`, `cq-tas-donor`) | `cpu`: 0 cores, `memory`: 0 GiB, `google.com/tpu`: 0 |
+| `cohort-tas-limit` | Yes | *(root)* | `1 (default)` | **2** (`cq-tas-capped`, `cq-tas-donor`) | `cpu`: 0 cores, `memory`: 0 GiB, `google.com/tpu`: 0 |
 
 #### ClusterQueue Quotas, Preemption & Fair-Sharing Configuration
 

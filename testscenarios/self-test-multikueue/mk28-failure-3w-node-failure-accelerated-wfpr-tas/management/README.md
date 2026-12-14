@@ -1,4 +1,4 @@
-# Test Scenario Summary: `management`
+# Test Scenario Summary: `mk28-failure-3w-node-failure-accelerated-wfpr-tas — management`
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk28-failure-3w-node-failure-accelerated-wfpr-tas/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk28-failure-3w-node-failure-accelerated-wfpr-tas/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk28-failure-3w-node-failure-accelerated-wfpr-tas/management/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
 
@@ -10,12 +10,12 @@
 | **Raw Event Counts** | `infra.json`: **12** events · `workflows.json`: **2** events · `execution-time.json`: **4** events |
 | **Cluster Capacity** | **0 nodes** · `0 cores` · `0 GiB` (0 distinct node groups) |
 | **Topology Configuration** | **1** `Topology` CRD(s) (`mk-slice-topology`) |
-| **Initial In-Flight Pods at $t_0$** | **7** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**; includes 7 synthesized from pre-admitted $t_0$ workloads) |
+| **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **0** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **1** `WorkloadPriorityClass`(es) |
 | **Kueue Controller `Configuration`** | `fairSharing`: **disabled globally** (`Classical Preemption`) · `admissionFairSharing`: disabled |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:00Z` $\rightarrow$ `2026-07-01T00:00:00Z`) |
-| **Unadmitted Workloads** | **0** `NotAdmitted` arrivals (0 total pods; gang size min=0, p50=0, p90=0, max=0) + **2** pre-admitted at $t_0$ |
-| **Execution Duration Quantiles** | `min=0.0s`, `P50=0.0s`, `AVG=0.0s`, `P90=0.0s`, `P99=0.0s`, `max=0.0s` |
+| **Unadmitted Workloads** | **0** `NotAdmitted` arrivals + **2** pre-admitted at $t_0$ |
+| **Execution Duration Quantiles** | n/a |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 0.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | n/a *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
 | **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a |
@@ -30,7 +30,7 @@ The cluster contains **0** `v1/Node` objects partitioned into **0** distinct har
 
 | Resource | Total Capacity | Total Allocatable | Per-Node Average (Capacity) |
 | :--- | ---: | ---: | ---: |
-| `nodes` | **0** | **0** | `1` |
+| `nodes` | **0** | **0** | `0` |
 
 ### 2.2 Summary of Distinct Node Groups
 
@@ -93,24 +93,9 @@ Cluster Total: 0 nodes
 
 ## 4. Initial Running Pods & Initial Cluster Utilization at $t_0$
 
-At scenario start ($t_0 = 2026-07-01T00:00:00Z$), **`7`** running `Pod` objects are pre-placed across **`0`** of the **`0`** cluster nodes (`0.0%` of nodes occupied; `0` nodes completely free).
-Additionally, `workflows.json` records **`2`** pre-existing `Admitted` `JobSet` warmup workflow object(s) at $t_0$.
-
-### 4.1 Initial Cluster Utilization Breakdown
-
-| Resource | Initial Pods Requested | Cluster Allocatable | Free Allocatable at $t_0$ | Initial Utilization (% Allocatable) | Initial Utilization (% Capacity) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `cpu` | **28 cores** | 0 cores | 0 cores | **0.00%** | 0.00% |
-| `memory` | **112 GiB** | 0 GiB | 0 GiB | **0.00%** | 0.00% |
-| `pods` | **7** | 0 | 0 | **0.00%** | 0.00% |
-
-### 4.2 Initial Pod Remaining Lifetimes & Request Profiles
-
-- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **7** pods — `min=104s (1.7m)`, `P50=104s (1.7m)`, `AVG=104s (1.7m)`, `P90=104s (1.7m)`, `P99=104s (1.7m)`, `max=104s (1.7m)`
-
-| Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
-| :---: | :--- | ---: | ---: |
-| `1` | `cpu: 4`, `google.com/tpu: 4`, `memory: 16Gi` | **7** | 100.0% |
+- **Initial Running Pods in `infra.json`**: **`0`** (the cluster starts completely empty at $t_0 = 2026-07-01T00:00:00Z$).
+- Note: `workflows.json` records **2** workflow(s) marked with `workloadState: "Admitted"` at $t_0$.
+- **Initial Cluster Utilization**: **`0.00%`** across all resources (`cpu`, `memory`, `pods`, accelerators).
 
 ---
 
@@ -145,7 +130,7 @@ featureGates:
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-mk` | `*(standalone)*` | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **512 cores** | **2,048 GiB** | **48** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-mk` | *(standalone)* | `BestEffortFIFO` | `1` | `mk-tpu-flavor` | **512 cores** | **2,048 GiB** | **48** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **512 cores** | **2,048 GiB** | **48** | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -154,7 +139,7 @@ featureGates:
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `mk-workloads` | `lq-mk` | `cq-mk` | Yes | `*(standalone)*` | **0** |
+| `mk-workloads` | `lq-mk` | `cq-mk` | Yes | *(standalone)* | **0** |
 
 ---
 

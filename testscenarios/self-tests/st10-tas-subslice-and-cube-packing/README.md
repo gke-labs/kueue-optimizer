@@ -170,7 +170,7 @@ Cluster Total: 16 nodes
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-tas` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **512 cores** | **2,048 GiB** | **64** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-tas` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **512 cores** | **2,048 GiB** | **64** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **512 cores** (100.0% of cluster) | **2,048 GiB** (100.0% of cluster) | **64** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -179,7 +179,7 @@ Cluster Total: 16 nodes
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-tas` | `cq-tas` | Yes | `*(standalone)*` | **5** |
+| `st-workloads` | `lq-tas` | `cq-tas` | Yes | *(standalone)* | **5** |
 
 ---
 

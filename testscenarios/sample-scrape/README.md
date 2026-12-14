@@ -203,7 +203,7 @@ fairSharing:
 | `cohort-alpha` | Yes | `cohort-root` | `0.5` | **7** (`cq-alpha-01`, `cq-alpha-02`, `cq-alpha-03`, `cq-alpha-04`, `cq-alpha-05`, `cq-alpha-06`, `cq-alpha-07`) | `cpu`: 0 cores, `memory`: 0 GiB, `google.com/tpu`: 0 |
 | `cohort-beta` | Yes | `cohort-root` | `1` | **7** (`cq-beta-01`, `cq-beta-02`, `cq-beta-03`, `cq-beta-04`, `cq-beta-05`, `cq-beta-06`, `cq-beta-07`) | `cpu`: 0 cores, `memory`: 0 GiB, `google.com/tpu`: 0 |
 | `cohort-gamma` | Yes | `cohort-root` | `4` | **6** (`cq-gamma-01`, `cq-gamma-02`, `cq-gamma-03`, `cq-gamma-04`, `cq-gamma-05`, `cq-gamma-06`) | `cpu`: 0 cores, `memory`: 0 GiB, `google.com/tpu`: 0 |
-| `cohort-root` | Yes | `*(root)*` | `1` | **0** (none) | `cpu`: 0 cores, `memory`: 0 GiB, `google.com/tpu`: 0 |
+| `cohort-root` | Yes | *(root)* | `1` | **0** (none) | `cpu`: 0 cores, `memory`: 0 GiB, `google.com/tpu`: 0 |
 
 #### ClusterQueue Quotas, Preemption & Fair-Sharing Configuration
 

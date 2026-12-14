@@ -21,7 +21,8 @@ Covers Category 20 (`st96`–`st98`):
   and sensitive org labels).
 - `st97`: Dual heterogeneous `ResourceFlavor` (`rf-tpu-tas` 7-level TAS + `rf-cpu-gen4`),
   pre-admitted `t0` TAS `PodGroup` (`podSetAssignments[].flavors`), and preserved plaintext
-  `infra-pods` system namespace with an anonymized unmanaged pod (`bg-monitor-agent-0`).
+  `infra-pods` system namespace with an out-of-scope unmanaged pod (`bg-monitor-agent-0`,
+  aggregated per node into `unmanaged-pods-<hashed-node>` with `aggregatedPodCount: 1`).
 - `st98`: `ClusterQueue.spec.namespaceSelector` (`matchLabels` + `matchExpressions` on
   `kubernetes.io/metadata.name`), Kueue-managed `Deployment` rolling `Upgrade` + `ScaleDown`
   (`4 -> 2 -> 0`), and cross-namespace batch `Job`.
@@ -1163,6 +1164,7 @@ tokens = [
     "cohort-enterprise-ai", "rf-v7x-shared", "cq-research-gpu", "cq-ads-serving",
     "org-ml-research", "org-ads-ranking", "lq-research-main", "lq-ads-prod",
     "res-pretrain", "ads-eval", "rj-pretrain-worker", "rj-ads-eval",
+    "kwok-node-",
     "alice", "research", "ai-research", "llm-pretrain-secret", "cc-4201",
     "bob", "ads-ranking", "monetization", "ctr-ranker-secret", "cc-7100",
 ]
@@ -1174,7 +1176,10 @@ leaks = [t for t in tokens if t in anon_text]
 assert not leaks, f"Plaintext leak(s) found: {leaks}"
 dict_lines = dict_path.read_text(encoding="utf-8").splitlines()
 mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {"cohort-enterprise-ai", "rf-v7x-shared", "cq-research-gpu", "org-ml-research", "lq-research-main"} <= mapped
+assert {
+    "cohort-enterprise-ai", "rf-v7x-shared", "cq-research-gpu",
+    "org-ml-research", "lq-research-main", "kwok-node-0",
+} <= mapped
 print(f"OK: mode {mode}; 0 leaks across anonymized trace; dictionary has {len(dict_lines)} mappings.")
 PY
 
@@ -1204,12 +1209,14 @@ python3 deploy/scripts/testrunner.py testscenarios/self-tests/st97-full-anonymiz
   --scrape-full-anonymization \\
   --scrape-dictionary-file /tmp/st97-dict.txt | tee /tmp/st97-orig.log
 
-# 2. Verify zero plaintext leaks, preserved 'infra-pods', anonymized flavors, and dictionary:
+# 2. Verify zero plaintext leaks, per-node unmanaged aggregate in 'infra-pods', anonymized flavors/nodes/topology, and dictionary:
 python3 - <<'PY'
+import json
 from pathlib import Path
 leaked_tokens = [
     "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
     "lq-vision-jobs", "lq-etl-jobs", "tenant-vision-tas", "tenant-cpu-batch",
+    "tas-7level-tree", "kwok-node-",
     "pg-t0-vision-0", "bg-monitor-agent-0", "vis-train-0", "vis-train-1",
     "etl-batch-0", "rj-vit-trainer", "maya-vision", "vision-lab",
     "foundation-vit-v3", "liam-data", "data-platform", "clickstream-etl",
@@ -1220,12 +1227,36 @@ exec_txt = Path("/tmp/st97-anon/execution-time.json").read_text(encoding="utf-8"
 all_txt = "\\n".join((infra_txt, wf_txt, exec_txt))
 leaks = [t for t in leaked_tokens if t in all_txt]
 assert not leaks, f"Plaintext leak(s) found: {leaks}"
-assert '"namespace":"infra-pods"' in infra_txt, "System namespace infra-pods must stay plaintext!"
+infra_recs = [json.loads(line) for line in infra_txt.splitlines() if line.strip()]
+node_names = {
+    rec["payload"]["metadata"]["name"]
+    for rec in infra_recs
+    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "Node"
+}
+agg_pods = [
+    rec["payload"]
+    for rec in infra_recs
+    if rec.get("eventType") == "New"
+    and rec.get("payload", {}).get("kind") == "Pod"
+    and rec.get("payload", {}).get("namespace") == "infra-pods"
+    and str(rec.get("payload", {}).get("name", "")).startswith("unmanaged-pods-")
+]
+assert agg_pods, "Expected per-node unmanaged-pods-<hashed-node> aggregate in plaintext infra-pods!"
+assert any(
+    p.get("aggregatedPodCount") == 1
+    and p.get("placement") in node_names
+    and p.get("name") == f"unmanaged-pods-{p.get('placement')}"
+    for p in agg_pods
+), f"Unexpected unmanaged-pods aggregate payload(s): {agg_pods}"
 dict_lines = Path("/tmp/st97-dict.txt").read_text(encoding="utf-8").splitlines()
 mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {"rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl", "tenant-vision-tas", "bg-monitor-agent-0"} <= mapped
+assert {
+    "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
+    "tenant-vision-tas", "tas-7level-tree", "kwok-node-0", "kwok-node-7",
+} <= mapped
 assert "infra-pods" not in mapped, "Preserved system namespace infra-pods should not be anonymized"
-print(f"OK: 0 leaks; infra-pods preserved; dictionary has {len(dict_lines)} mappings.")
+assert "bg-monitor-agent-0" not in mapped, "Out-of-scope infra-pods pod is aggregated per node, not hashed into dictionary"
+print(f"OK: 0 leaks; infra-pods unmanaged-pods-* aggregate verified; dictionary has {len(dict_lines)} mappings.")
 PY
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:
@@ -1263,7 +1294,7 @@ from pathlib import Path
 leaked = [
     "rf-finance-tpu", "cq-finance-prod", "app-finance-serving", "app-finance-batch",
     "lq-finance-serving", "lq-finance-batch", "finance-core", "dep-risk-scorer",
-    "job-eod-reconcile", "carol", "dave", "eod-ledger-close",
+    "job-eod-reconcile", "kwok-node-", "carol", "dave", "eod-ledger-close",
 ]
 infra_path = Path("/tmp/st98-anon/infra.json")
 wf_path = Path("/tmp/st98-anon/workflows.json")
@@ -1294,7 +1325,10 @@ for ns_name in in_vals:
 
 dict_lines = Path("/tmp/st98-dict.txt").read_text(encoding="utf-8").splitlines()
 mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {"cq-finance-prod", "app-finance-serving", "app-finance-batch", "finance-core", "dep-risk-scorer", "job-eod-reconcile"} <= mapped
+assert {
+    "cq-finance-prod", "app-finance-serving", "app-finance-batch",
+    "finance-core", "dep-risk-scorer", "job-eod-reconcile", "kwok-node-0",
+} <= mapped
 print(f"OK: 0 leaks; namespaceSelector & {len(dict_lines)} dictionary entries verified.")
 PY
 
@@ -1331,7 +1365,7 @@ def build_full_anonymization_3_scenarios(
             feature_focus="End-to-end `--full-anonymization` + `--dictionary-file` round-trip covering `Cohort`, `ResourceFlavor`, `ClusterQueue`, `LocalQueue`, non-system `Namespace`s, custom `ReplicatedJob` names, and sensitive org labels under classical cohort reclamation",
             recommended_cmd="python3 deploy/scripts/testrunner.py testscenarios/self-tests/st96-full-anonymization-cohort-reclaim",
             setup_summary="`8` KWOK TPU nodes (`kwok-node-0`..`7`, `4` TPU / `16` CPU / `64Gi`, `pool=pool-prod-tpu`). Explicit `config.kueue.x-k8s.io/v1beta2` `Configuration` omitting `fairSharing` (classical cohort preemption). `rf-v7x-shared`, `cohort-enterprise-ai`, `cq-research-gpu` & `cq-ads-serving` (`16` TPU each, `BestEffortFIFO`, `withinClusterQueue: LowerPriority`, `reclaimWithinCohort: Any`), `org-ml-research/lq-research-main` (`team=research, department=ai-research`), and `org-ads-ranking/lq-ads-prod` (`team=ads-ranking, department=monetization`). `8` `prio-batch-low` (`100`) `JobSet`s (`res-pretrain-00..07`, `t=0s..0.5s`, `4` TPU × `24s`, `rj-pretrain-worker`) and `4` `prio-train-high` (`1000`) `JobSet`s (`ads-eval-00..03`, `t=8.0s..8.15s`, `4` TPU × `10s`, `rj-ads-eval`).",
-            expected_behavior="`res-pretrain-00..07` borrow `cq-ads-serving`'s idle `16` TPUs (`cq-research-gpu` at `200%` during `0s..8s`). At `t=8s`, `ads-eval-00..03` trigger `4` Cohort reclaims (`reclaimWithinCohort: Any`), leaving `cq-research-gpu`'s `16` nominal TPUs running; reclaimed jobs re-admit once `ads-eval-*` finish at `t=18s`. Scraping with `--scrape-full-anonymization --scrape-dictionary-file` must anonymize every queue, cohort, flavor, non-system namespace, workload, PodSet, and sensitive label while preserving priority classes, system namespaces, hardware node labels, and replay metrics in Chamber B.",
+            expected_behavior="`res-pretrain-00..07` borrow `cq-ads-serving`'s idle `16` TPUs (`cq-research-gpu` at `200%` during `0s..8s`). At `t=8s`, `ads-eval-00..03` trigger `4` Cohort reclaims (`reclaimWithinCohort: Any`), leaving `cq-research-gpu`'s `16` nominal TPUs running; reclaimed jobs re-admit once `ads-eval-*` finish at `t=18s`. Scraping with `--scrape-full-anonymization --scrape-dictionary-file` must anonymize every queue, cohort, flavor, node (`kwok-node-*`), non-system namespace, workload, PodSet, and sensitive label while preserving priority classes, system namespaces, hardware node labels, and replay metrics in Chamber B.",
             expected_metrics=[
                 "`Lifecycle Completion`: `Workloads Status: admitted=0, pending=0, finished=12`; `KWOK Pods Status: failed=0` in both Original Chamber A and Anonymized Chamber B.",
                 "`Section 5.1`: `cq-research-gpu` peaks at `200%` (`0s..8s`), `cq-ads-serving` runs at `100%` (`8s..18s`), and `cohort-enterprise-ai` aggregate `AVG ~70%–85%` (dropping to `0` at completion), matching across Chamber A and Chamber B via the dictionary.",
@@ -1340,7 +1374,7 @@ def build_full_anonymization_3_scenarios(
                 "`Section 5.4`: `Qualifying Workloads: 12 (completed: 12, active-at-end: 0) | Excluded: 0 | Unadmitted: 0`; TPU effective saturation `~60%–75%`, matching across Chamber A and Chamber B.",
             ],
             must_not_happen=[
-                "Plaintext leakage of `cohort-enterprise-ai`, `rf-v7x-shared`, `cq-research-gpu`, `cq-ads-serving`, `org-ml-research`, `org-ads-ranking`, `lq-research-main`, `lq-ads-prod`, `res-pretrain`, `ads-eval`, `rj-pretrain-worker`, `rj-ads-eval`, `alice`, `research`, `ai-research`, `llm-pretrain-secret`, `cc-4201`, `bob`, `ads-ranking`, `monetization`, `ctr-ranker-secret`, or `cc-7100` in the anonymized scrape.",
+                "Plaintext leakage of `cohort-enterprise-ai`, `rf-v7x-shared`, `cq-research-gpu`, `cq-ads-serving`, `org-ml-research`, `org-ads-ranking`, `lq-research-main`, `lq-ads-prod`, `res-pretrain`, `ads-eval`, `rj-pretrain-worker`, `rj-ads-eval`, `kwok-node-`, `alice`, `research`, `ai-research`, `llm-pretrain-secret`, `cc-4201`, `bob`, `ads-ranking`, `monetization`, `ctr-ranker-secret`, or `cc-7100` in the anonymized scrape.",
                 "Dictionary missing `ClusterQueue`/`Cohort`/`ResourceFlavor`/`LocalQueue`/`Namespace` entries or file permissions `!= 0600`.",
                 "Chamber B failing `Workload`/`LocalQueue`/`ClusterQueue` lookup due to mismatched cross-reference anonymization.",
                 "`Total Evictions = 0` or `prio-train-high` wait `> 10s` in Chamber B due to mismatched `Cohort.spec.resourceGroups[].flavors[].name` or `ClusterQueue.spec.cohortName`.",
@@ -1362,7 +1396,7 @@ def build_full_anonymization_3_scenarios(
             feature_focus="End-to-end `--full-anonymization` + `--dictionary-file` round-trip covering dual heterogeneous `ResourceFlavor`s (`TPU TAS` + `CPU-only`), pre-admitted `t0` `PodGroup` `podSetAssignments[].flavors`, 7-level `Topology`, and preserved plaintext `infra-pods` namespace",
             recommended_cmd="python3 deploy/scripts/testrunner.py testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset",
             setup_summary="`8` KWOK nodes split into `2` pools: `kwok-node-0..3` (`pool-hw=tpu-v7x`, `4` TPU / `16` CPU / `64Gi`, 7-level `tas-7level-tree`: `b00-c00-p222-0` on `0..1`, `b00-c00-p222-1` on `2..3`) and `kwok-node-4..7` (`pool-hw=cpu-gen4`, `32` CPU / `128Gi`, `0` TPU). `rf-tpu-tas` -> `cq-vision-tas` (`16` TPU / `64` CPU / `256Gi`, `StrictFIFO`) <- `tenant-vision-tas/lq-vision-jobs`; `rf-cpu-gen4` -> `cq-cpu-etl` (`96` CPU / `384Gi`, `BestEffortFIFO`) <- `tenant-cpu-batch/lq-etl-jobs`. At `t0`: pre-admitted TAS `PodGroup` `pg-t0-vision-0` (`2` pods on `kwok-node-0..1`, `14s`, `podSetAssignments[].flavors` referencing `rf-tpu-tas`) and non-Kueue pod `bg-monitor-agent-0` in `infra-pods` on `kwok-node-7` (`32` CPU / `64Gi`, `20s`). Arrivals: `2` TAS `JobSet`s (`vis-train-0..1`, `t=1.0s, 1.2s`, `2×4` TPU, `12s`, `2x2x2-id`) and `4` CPU `Job`s (`etl-batch-0..3`, `t=2.0s, 2.2s, 2.4s, 4.0s`, `2×16` CPU, `12s`).",
-            expected_behavior="`pg-t0-vision-0` holds `b00-c00-p222-0` until `t=14s`, so `vis-train-0` admits immediately onto `b00-c00-p222-1` while `vis-train-1` waits `~12s–13s`. `etl-batch-0..2` saturate `cq-cpu-etl` (`96/96` CPU) while `etl-batch-3` waits `~10s–11s`. `bg-monitor-agent-0` occupies `kwok-node-7` as an unmanaged `infra-pods` pod (`20s`). Under `--scrape-full-anonymization`, tenant namespaces, flavors, queues, workloads, and `bg-monitor-agent-0`'s pod name are anonymized to `h-<32hex>`, while `infra-pods`, `tas-7level-tree`, priority class `prio-std`, and hardware node labels stay plaintext.",
+            expected_behavior="`pg-t0-vision-0` holds `b00-c00-p222-0` until `t=14s`, so `vis-train-0` admits immediately onto `b00-c00-p222-1` while `vis-train-1` waits `~12s–13s`. `etl-batch-0..2` saturate `cq-cpu-etl` (`96/96` CPU) while `etl-batch-3` waits `~10s–11s`. `bg-monitor-agent-0` occupies `kwok-node-7` as an unmanaged `infra-pods` pod (`20s`). Under `--scrape-full-anonymization`, tenant namespaces, flavors, queues, workloads, `Node` names (`kwok-node-*`), and `Topology` (`tas-7level-tree`) are anonymized to `h-<32hex>`, while out-of-scope `infra-pods` pod `bg-monitor-agent-0` is aggregated per node into `unmanaged-pods-<hashed-node>` (`aggregatedPodCount: 1`) in plaintext `infra-pods`, and priority class `prio-std` plus hardware node labels stay plaintext.",
             expected_metrics=[
                 "`t0 Bootstrapping Outline`: `Initial Usage at Start: 3 running pod(s) (1 pre-admitted Kueue PodGroup workload(s) [2 pod(s)] + 1 non-Kueue pod(s) in 'infra-pods')` across `3/8` nodes (`kwok-node-0, kwok-node-1, kwok-node-7`) in both Chamber A and Chamber B.",
                 "`Lifecycle Completion`: `Workloads Status: admitted=0, pending=0, finished=7` (`1` `t0` `PodGroup` + `2` TAS `JobSet`s + `4` CPU `Job`s); `bg-monitor-agent-0` finishes cleanly; `failed=0`.",
@@ -1373,7 +1407,7 @@ def build_full_anonymization_3_scenarios(
             ],
             must_not_happen=[
                 "`infra-pods` namespace anonymized (or listed in the dictionary), or `Initial Non-Kueue Running Pods: 0` in Chamber B.",
-                "Plaintext leakage of `rf-tpu-tas`, `rf-cpu-gen4`, `cq-vision-tas`, `cq-cpu-etl`, `lq-vision-jobs`, `lq-etl-jobs`, `tenant-vision-tas`, `tenant-cpu-batch`, `pg-t0-vision-0`, `bg-monitor-agent-0`, `vis-train-0`, `vis-train-1`, `etl-batch-0`, `rj-vit-trainer`, `maya-vision`, `vision-lab`, `foundation-vit-v3`, `liam-data`, `data-platform`, or `clickstream-etl`.",
+                "Plaintext leakage of `rf-tpu-tas`, `rf-cpu-gen4`, `cq-vision-tas`, `cq-cpu-etl`, `lq-vision-jobs`, `lq-etl-jobs`, `tenant-vision-tas`, `tenant-cpu-batch`, `tas-7level-tree`, `kwok-node-`, `pg-t0-vision-0`, `bg-monitor-agent-0`, `vis-train-0`, `vis-train-1`, `etl-batch-0`, `rj-vit-trainer`, `maya-vision`, `vision-lab`, `foundation-vit-v3`, `liam-data`, `data-platform`, or `clickstream-etl`.",
                 "Chamber B `cq-cpu-etl` or `cq-vision-tas` failing admission due to `ResourceFlavor` mismatch or stripped `pool-hw` node label.",
                 "`vis-train-1` admitting concurrently with `pg-t0-vision-0` (`wait < 3s`) due to `t0` `PodGroup` `topologyAssignment` / `podSetAssignments[].flavors` mismatch.",
             ],
@@ -1406,7 +1440,7 @@ def build_full_anonymization_3_scenarios(
                 "`job-eod-reconcile` or `dep-risk-scorer` staying `Pending` (`Inadmissible` due to `NamespaceSelector`) because `ClusterQueue.spec.namespaceSelector` diverged from anonymized `Namespace` names/labels.",
                 "Rolling `Upgrade` in Chamber B creating `0` new `ReplicaSet` pods due to collapsed salted `templateHash` or mismatched `selector.matchLabels` / `spec.template.metadata.labels`.",
                 "Batch `Job` admitting before `t=18s` `ScaleDown` because `Deployment` replicas failed admission.",
-                "Plaintext leakage of `rf-finance-tpu`, `cq-finance-prod`, `app-finance-serving`, `app-finance-batch`, `lq-finance-serving`, `lq-finance-batch`, `finance-core`, `dep-risk-scorer`, `job-eod-reconcile`, `carol`, `dave`, or `eod-ledger-close`.",
+                "Plaintext leakage of `rf-finance-tpu`, `cq-finance-prod`, `app-finance-serving`, `app-finance-batch`, `lq-finance-serving`, `lq-finance-batch`, `finance-core`, `dep-risk-scorer`, `job-eod-reconcile`, `kwok-node-`, `carol`, `dave`, or `eod-ledger-close`.",
             ],
             sec51_target="100% (8/8 TPUs, 0s..24s) -> 0% after t=26s",
             sec52_target="v1 < 2s; batch Job ~1.5s–3.5s",
@@ -1445,7 +1479,7 @@ FULL_ANONYMIZATION_PAIRINGS: dict[str, list[dict[str, str]]] = {
         {
             "peer_id": "st93",
             "relationship": "Preserved `infra-pods` Under `--full-anonymization` (`st97`) vs. Hashed `t0` Hybrid `infra-pods` (`st93`)",
-            "knob_changed": "Verifies `infra-pods` stays plaintext while tenant namespaces (`tenant-vision-tas`, `tenant-cpu-batch`) and `bg-monitor-agent-0` are anonymized under `--scrape-full-anonymization` (`st97`) vs. single-namespace `--hash-names` hybrid separation (`st93`).",
+            "knob_changed": "Verifies `infra-pods` stays plaintext with out-of-scope pod `bg-monitor-agent-0` aggregated into `unmanaged-pods-<hashed-node>` while tenant namespaces (`tenant-vision-tas`, `tenant-cpu-batch`), `Node`s, and `Topology` (`tas-7level-tree`) are anonymized under `--scrape-full-anonymization` (`st97`) vs. single-namespace `--hash-names` hybrid separation (`st93`).",
             "cross_check": "`Initial Infra Pods` stays exact `1` in both `st97` Chamber A and anonymized Chamber B (never leaked into Kueue `PodGroup`s and never re-namespaced away from `infra-pods`).",
         },
     ],

@@ -97,7 +97,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 ## 4. Initial Running Pods & Initial Cluster Utilization at $t_0$
 
-At scenario start ($t_0 = 2026-06-01T00:00:00Z$), **`6`** running `Pod` objects are pre-placed across **`4`** of the **`8`** cluster nodes (`50.0%` of nodes occupied; `4` nodes completely free).
+At scenario start ($t_0 = 2026-06-01T00:00:00Z$), **`6`** initial running `Pod` objects are accounted for: **`4`** observed pod(s) placed across **`4`** of the **`8`** cluster nodes (`50.0%` of nodes occupied; `4` nodes completely free), plus **`2`** synthesized pod(s) (without recorded node placement) from pre-admitted $t_0$ workloads.
 Additionally, `workflows.json` records **`6`** pre-existing `Admitted` `JobSet` warmup workflow object(s) at $t_0$.
 
 ### 4.1 Initial Cluster Utilization Breakdown
@@ -112,7 +112,8 @@ Additionally, `workflows.json` records **`6`** pre-existing `Admitted` `JobSet` 
 ### 4.2 Initial Pod Remaining Lifetimes & Request Profiles
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **6** pods — `min=28s`, `P50=28s`, `AVG=28s`, `P90=28s`, `P99=28s`, `max=28s`
-- **Pods per Occupied Node (`4` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Observed Pods per Occupied Node (`4` active nodes; excludes `2` synthesized pod(s) without recorded placement)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `st-workloads`: **6**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -126,7 +127,7 @@ Additionally, `workflows.json` records **`6`** pre-existing `Admitted` `JobSet` 
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `st-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
+| `st-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-st`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -138,7 +139,7 @@ Additionally, `workflows.json` records **`6`** pre-existing `Admitted` `JobSet` 
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-legacy` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **128 cores** | **512 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
+| `cq-legacy` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **128 cores** | **512 GiB** | **32** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **128 cores** (100.0% of cluster) | **512 GiB** (100.0% of cluster) | **32** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -147,7 +148,7 @@ Additionally, `workflows.json` records **`6`** pre-existing `Admitted` `JobSet` 
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-legacy` | `cq-legacy` | Yes | `*(standalone)*` | **2** |
+| `st-workloads` | `lq-legacy` | `cq-legacy` | Yes | *(standalone)* | **2** |
 
 ---
 

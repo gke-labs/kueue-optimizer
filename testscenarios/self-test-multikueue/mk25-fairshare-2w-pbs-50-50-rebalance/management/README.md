@@ -1,4 +1,4 @@
-# Test Scenario Summary: `management`
+# Test Scenario Summary: `mk25-fairshare-2w-pbs-50-50-rebalance — management`
 
 > **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk25-fairshare-2w-pbs-50-50-rebalance/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk25-fairshare-2w-pbs-50-50-rebalance/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk25-fairshare-2w-pbs-50-50-rebalance/management/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
 
@@ -10,7 +10,7 @@
 | **Raw Event Counts** | `infra.json`: **14** events · `workflows.json`: **12** events · `execution-time.json`: **20** events |
 | **Cluster Capacity** | **0 nodes** · `0 cores` · `0 GiB` (0 distinct node groups) |
 | **Topology Configuration** | **0** `Topology` CRD(s) (none) |
-| **Initial In-Flight Pods at $t_0$** | **8** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**; includes 8 synthesized from pre-admitted $t_0$ workloads) |
+| **Initial In-Flight Pods at $t_0$** | **0** pods across **0** / 0 nodes (initial `cpu` utilization: **0.00%**) |
 | **Kueue Objects** | **1** `ResourceFlavor`(s) · **1** `Cohort`(s) · **2** `ClusterQueue`(s) · **2** `LocalQueue`(s) · **2** `WorkloadPriorityClass`(es) |
 | **Kueue Controller `Configuration`** | `fairSharing`: enabled (`[LessThanOrEqualToFinalShare, LessThanInitialShare]`) · `admissionFairSharing`: disabled |
 | **Test Arrival Window ($T_{\text{test}}$)** | **0s** (`2026-07-01T00:00:03Z` $\rightarrow$ `2026-07-01T00:00:03Z`) |
@@ -30,7 +30,7 @@ The cluster contains **0** `v1/Node` objects partitioned into **0** distinct har
 
 | Resource | Total Capacity | Total Allocatable | Per-Node Average (Capacity) |
 | :--- | ---: | ---: | ---: |
-| `nodes` | **0** | **0** | `1` |
+| `nodes` | **0** | **0** | `0` |
 
 ### 2.2 Summary of Distinct Node Groups
 
@@ -49,24 +49,9 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 ## 4. Initial Running Pods & Initial Cluster Utilization at $t_0$
 
-At scenario start ($t_0 = 2026-07-01T00:00:00Z$), **`8`** running `Pod` objects are pre-placed across **`0`** of the **`0`** cluster nodes (`0.0%` of nodes occupied; `0` nodes completely free).
-Additionally, `workflows.json` records **`8`** pre-existing `Admitted` `JobSet` warmup workflow object(s) at $t_0$.
-
-### 4.1 Initial Cluster Utilization Breakdown
-
-| Resource | Initial Pods Requested | Cluster Allocatable | Free Allocatable at $t_0$ | Initial Utilization (% Allocatable) | Initial Utilization (% Capacity) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `cpu` | **32 cores** | 0 cores | 0 cores | **0.00%** | 0.00% |
-| `memory` | **128 GiB** | 0 GiB | 0 GiB | **0.00%** | 0.00% |
-| `pods` | **8** | 0 | 0 | **0.00%** | 0.00% |
-
-### 4.2 Initial Pod Remaining Lifetimes & Request Profiles
-
-- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **8** pods — `min=18s`, `P50=18s`, `AVG=18s`, `P90=18s`, `P99=18s`, `max=18s`
-
-| Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
-| :---: | :--- | ---: | ---: |
-| `1` | `cpu: 4`, `google.com/tpu: 4`, `memory: 16Gi` | **8** | 100.0% |
+- **Initial Running Pods in `infra.json`**: **`0`** (the cluster starts completely empty at $t_0 = 2026-07-01T00:00:00Z$).
+- Note: `workflows.json` records **8** workflow(s) marked with `workloadState: "Admitted"` at $t_0$.
+- **Initial Cluster Utilization**: **`0.00%`** across all resources (`cpu`, `memory`, `pods`, accelerators).
 
 ---
 
@@ -89,7 +74,7 @@ fairSharing:
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `mk-tpu-flavor` | `*(none)*` | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-mk`, `type=kwok` | none |
+| `mk-tpu-flavor` | *(none)* | `cloud.google.com/gke-tpu-accelerator=tpu-v7x-mk`, `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -104,7 +89,7 @@ fairSharing:
 
 | Cohort Name | Explicit CRD in `infra.json` | Parent Cohort | Fair-Sharing Weight | Member ClusterQueues | Direct Cohort Remainder Quota |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| `mgr-fs-cohort` | Yes | `*(root)*` | `1 (default)` | **2** (`cq-greedy`, `cq-victim`) | `cpu`: 256 cores, `memory`: 1,024 GiB, `google.com/tpu`: 32 |
+| `mgr-fs-cohort` | Yes | *(root)* | `1 (default)` | **2** (`cq-greedy`, `cq-victim`) | `cpu`: 256 cores, `memory`: 1,024 GiB, `google.com/tpu`: 32 |
 
 #### ClusterQueue Quotas, Preemption & Fair-Sharing Configuration
 

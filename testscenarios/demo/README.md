@@ -131,7 +131,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 | ResourceFlavor Name | Bound `topologyName` | Node Selector Labels (`spec.nodeLabels`) | Node Taints / Tolerations |
 | :--- | :--- | :--- | :--- |
-| `default-flavor` | `*(none)*` | `type=kwok` | none |
+| `default-flavor` | *(none)* | `type=kwok` | none |
 
 ### 5.2 Workload Priority Classes (`WorkloadPriorityClass`)
 
@@ -143,7 +143,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `pods` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `ai-lab-cq` | `*(standalone)*` | `StrictFIFO` | `1` | `default-flavor` | **40 cores** | **160 GiB** | **1,100** | unbounded (default) | `Never` / `Never` / `Never` |
+| `ai-lab-cq` | *(standalone)* | `StrictFIFO` | `1` | `default-flavor` | **40 cores** | **160 GiB** | **1,100** | unbounded (default) | `Never` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **40 cores** (100.0% of cluster) | **160 GiB** (100.0% of cluster) | **1,100** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -152,7 +152,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `ai-lab` | `ai-lab-lq` | `ai-lab-cq` | Yes | `*(standalone)*` | **20** |
+| `ai-lab` | `ai-lab-lq` | `ai-lab-cq` | Yes | *(standalone)* | **20** |
 
 ---
 

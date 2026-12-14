@@ -3,7 +3,7 @@
 ## Rules
 
 1. Always refer to isolated environments as **`kueue-optimizer` chambers** (never `KWOK chambers`).
-2. Run each MultiKueue scenario with its own disjoint `--namespace-prefix` and `--base-port` stride (`>= 1 + worker_count`, e.g. `10`). At most **8 concurrent active chambers** should run simultaneously on a 10-node cluster.
+2. Run each MultiKueue scenario with its own disjoint `--namespace-prefix` and `--base-port` stride (`>= 1 + worker_count`, e.g. `10`). Keep at most **8 concurrent active chambers** running simultaneously within host cluster capacity (see `DETAILS.md#prerequisites`).
 3. After any change to `generate_multikueue_self_test_suite.py`, `mk_advanced_scenarios.py`, or `mk_helpers.py`, regenerate and verify:
    ```bash
    make self-tests-multikueue

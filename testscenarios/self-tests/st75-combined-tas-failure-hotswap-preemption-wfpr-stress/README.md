@@ -163,6 +163,7 @@ Additionally, `workflows.json` records **`2`** pre-existing `Admitted` `JobSet` 
 
 - **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **8** pods — `min=8.0s`, `P50=8.0s`, `AVG=8.0s`, `P90=8.0s`, `P99=8.0s`, `max=8.0s`
 - **Pods per Occupied Node (`8` active nodes)**: `min=1`, `P50=1`, `AVG=1.00`, `P90=1`, `max=1`
+- **Initial Pods by Namespace**: `st-workloads`: **8**
 
 | Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |
 | :---: | :--- | ---: | ---: |
@@ -192,7 +193,7 @@ Additionally, `workflows.json` records **`2`** pre-existing `Admitted` `JobSet` 
 
 | ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Nominal `cpu` | Nominal `memory` | Nominal `google.com/tpu` | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |
 | :--- | :--- | :--- | :---: | :--- | ---: | ---: | ---: | :--- | :--- |
-| `cq-combo` | `*(standalone)*` | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **256 cores** | **1,024 GiB** | **64** | unbounded (default) | `LowerPriority` / `Never` / `Never` |
+| `cq-combo` | *(standalone)* | `BestEffortFIFO` | `1` | `st-tpu-flavor` | **256 cores** | **1,024 GiB** | **64** | unbounded (default) | `LowerPriority` / `Never` / `Never` |
 | **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | **256 cores** (100.0% of cluster) | **1,024 GiB** (100.0% of cluster) | **64** (100.0% of cluster) | — | — |
 
 ### 5.4 Namespaces & LocalQueues (`Namespace` & `LocalQueue`)
@@ -201,7 +202,7 @@ Additionally, `workflows.json` records **`2`** pre-existing `Admitted` `JobSet` 
 
 | Namespace | LocalQueue Name | Target `ClusterQueue` (`spec.clusterQueue`) | Target CQ Exists? | Target Cohort | Unadmitted Workloads Submitted |
 | :--- | :--- | :--- | :---: | :--- | ---: |
-| `st-workloads` | `lq-combo` | `cq-combo` | Yes | `*(standalone)*` | **5** |
+| `st-workloads` | `lq-combo` | `cq-combo` | Yes | *(standalone)* | **5** |
 
 ---
 
