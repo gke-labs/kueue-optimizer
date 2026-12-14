@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import sys
+import threading
 import time
 from typing import Any, TypeVar
 
@@ -768,6 +769,8 @@ def release_t0_pod_completion_hold(federation: MultiKueueFederation, t0_state: F
 def _apply_held_t0_pods(
     c_mgr: ChamberManager,
     pods: list[InitialPodSpec],
+    *,
+    on_held_pods: Callable[[list[tuple[str, str]]], None] | None = None,
 ) -> list[tuple[str, str]]:
     """Apply `pods` with `T0_COMPLETION_HOLD_ANNOTATION` on finite pods and wait until all are Running."""
     if not pods:
@@ -788,6 +791,9 @@ def _apply_held_t0_pods(
             held_pods.append((pod.namespace, name))
         pod_docs.append(doc)
         pod_keys.append((pod.namespace, name))
+    # Register held pod keys before applying so any partial apply/wait/sibling failure still releases them.
+    if on_held_pods is not None and held_pods:
+        on_held_pods(list(held_pods))
     c_mgr.apply_manifests_parallel(pod_docs, max_workers=16)
     c_mgr.wait_for_pods_running(pod_keys)
     return held_pods
@@ -798,6 +804,7 @@ def _bootstrap_worker_local_initial_state(
     wb: MultiKueueWorkerBundle,
     *,
     now_dt: datetime | None = None,
+    on_held_pods: Callable[[list[tuple[str, str]]], None] | None = None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """Apply worker prerequisites, worker-local (non-MultiKueue) t0 workloads, and infra-pods before queues.
 
@@ -823,7 +830,7 @@ def _bootstrap_worker_local_initial_state(
                 finite_keys.append((iwl.namespace, wl_name))
 
     all_local_pods = [p for iwl in local_iwls for p in iwl.pods] + list(bundle.initial_pods or [])
-    held_pods = _apply_held_t0_pods(w_mgr, all_local_pods)
+    held_pods = _apply_held_t0_pods(w_mgr, all_local_pods, on_held_pods=on_held_pods)
 
     if bundle.initial_deployments:
         bootstrap_initial_deployments(w_mgr, bundle.initial_deployments)
@@ -1153,6 +1160,22 @@ def _wait_for_worker_adoption(
         time.sleep(0.15)
 
 
+def _resolve_cq(
+    catalog: _ClusterResourceCatalog,
+    candidates: Iterable[str],
+) -> tuple[str, dict[str, Any]]:
+    """Resolve the first ClusterQueue in `candidates` present in `catalog`, falling back to the first CQ."""
+    cqs = catalog.cqs_by_name
+    ordered_cands = [c for c in candidates if c]
+    for cand in ordered_cands:
+        if cand in cqs:
+            return cand, cqs[cand]
+    if cqs:
+        first_name = next(iter(cqs))
+        return first_name, cqs[first_name]
+    return (ordered_cands[0] if ordered_cands else ""), {}
+
+
 def _resolve_worker_cq(
     catalog: _ClusterResourceCatalog,
     it: _T0Link,
@@ -1160,7 +1183,6 @@ def _resolve_worker_cq(
 ) -> tuple[str, dict[str, Any]]:
     """Resolve the worker ClusterQueue name and manifest for a paired t0 link."""
     w_iwl = it.link.worker_iwl
-    cqs = catalog.cqs_by_name
     candidates: list[str] = []
     if w_iwl and w_iwl.cluster_queue_name:
         candidates.append(w_iwl.cluster_queue_name)
@@ -1175,13 +1197,29 @@ def _resolve_worker_cq(
             candidates.append(mapped_w)
     if it.link.manager_iwl.cluster_queue_name:
         candidates.append(it.link.manager_iwl.cluster_queue_name)
-    for cand in candidates:
-        if cand in cqs:
-            return cand, cqs[cand]
-    if cqs:
-        first_name = next(iter(cqs))
-        return first_name, cqs[first_name]
-    return (candidates[0] if candidates else ""), {}
+    return _resolve_cq(catalog, candidates)
+
+
+def _resolve_mgr_cq(
+    catalog: _ClusterResourceCatalog,
+    it: _T0Link,
+    wl_spec: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Resolve the management ClusterQueue name and manifest for a paired t0 link."""
+    m_iwl = it.link.manager_iwl
+    candidates: list[str] = []
+    if m_iwl.cluster_queue_name:
+        candidates.append(m_iwl.cluster_queue_name)
+    wl_lq = str(wl_spec.get("queueName") or "")
+    if wl_lq:
+        mapped = catalog.lq_to_cq.get((it.namespace, wl_lq))
+        if mapped:
+            candidates.append(mapped)
+    if m_iwl.local_queue_name:
+        mapped_m = catalog.lq_to_cq.get((it.namespace, m_iwl.local_queue_name))
+        if mapped_m:
+            candidates.append(mapped_m)
+    return _resolve_cq(catalog, candidates)
 
 
 def _bootstrap_worker_t0_links(
@@ -1191,6 +1229,7 @@ def _bootstrap_worker_t0_links(
     *,
     ref_epoch: float,
     timeout_sec: float,
+    on_held_pods: Callable[[list[tuple[str, str]]], None] | None = None,
 ) -> tuple[list[tuple[str, str]], set[tuple[str, str]]]:
     """Create one worker's prebuilt Workloads and parent objects, wait for their Pods, and backdate admission.
 
@@ -1306,18 +1345,39 @@ def _bootstrap_worker_t0_links(
     if any(it.kind == "Pod" for it in items):
         # Give worker Kueue's informer cache a brief beat to index prebuilt Workloads before standalone Pods arrive.
         time.sleep(0.25)
+    # Register finite standalone Pods immediately before apply so a mid-apply or adoption failure still releases them.
+    if on_held_pods is not None:
+        standalone_held = [
+            (it.namespace, it.worker_parent_name)
+            for it in items
+            if it.is_finite and it.kind == "Pod" and it.worker_parent_name
+        ]
+        if standalone_held:
+            on_held_pods(standalone_held)
     w_mgr.apply_manifests_parallel(parent_docs, max_workers=16)
 
-    pods_by_item = _wait_for_worker_adoption(w_mgr, wb.cluster_name, items, timeout_sec)
-    w_mgr.wait_for_pods_running(
-        [
-            (it.namespace, pod_name)
-            for pos, it in enumerate(items)
-            for meta in pods_by_item[pos]
-            if (pod_name := str(meta.get("name") or ""))
-        ],
-        require_ready=True,
-    )
+    try:
+        pods_by_item = _wait_for_worker_adoption(w_mgr, wb.cluster_name, items, timeout_sec)
+    except Exception:
+        if on_held_pods is not None:
+            try:
+                namespaces = sorted({it.namespace for it in items if it.namespace})
+                pods_by_ns = _list_by_namespace(w_mgr, "/api/v1/namespaces/{ns}/pods", namespaces)
+                partial_held: list[tuple[str, str]] = []
+                for ns, pods in pods_by_ns.items():
+                    for pod in pods:
+                        meta = pod.get("metadata") if isinstance(pod, dict) else None
+                        if not isinstance(meta, dict) or meta.get("deletionTimestamp"):
+                            continue
+                        pod_name = str(meta.get("name") or "")
+                        anns = meta.get("annotations") or {}
+                        if pod_name and str(anns.get(T0_COMPLETION_HOLD_ANNOTATION) or "").lower() == "true":
+                            partial_held.append((ns, pod_name))
+                if partial_held:
+                    on_held_pods(partial_held)
+            except Exception:
+                pass
+        raise
     held_pods = [
         (it.namespace, pod_name)
         for pos, it in enumerate(items)
@@ -1332,6 +1392,18 @@ def _bootstrap_worker_t0_links(
             )
         )
     ]
+    # Register adopted finite Pods before wait_for_pods_running / backdating / Step 3 so any failure releases them.
+    if on_held_pods is not None and held_pods:
+        on_held_pods(list(held_pods))
+    w_mgr.wait_for_pods_running(
+        [
+            (it.namespace, pod_name)
+            for pos, it in enumerate(items)
+            for meta in pods_by_item[pos]
+            if (pod_name := str(meta.get("name") or ""))
+        ],
+        require_ready=True,
+    )
 
     # Backdate worker admission seniority in parallel once the Pods are running.
     if final_statuses:
@@ -1371,8 +1443,15 @@ def _dispatched_status(
 
 def _cq_admission_checks(cq_doc: dict[str, Any], default_check: str) -> list[str]:
     spec = cq_doc.get("spec") or {}
-    strategy = (spec.get("admissionChecksStrategy") or {}).get("admissionChecks") or []
-    checks = [str(e["name"]) for e in strategy if isinstance(e, dict) and e.get("name")]
+    checks: list[str] = []
+    for key in ("admissionChecksStrategy", "admissionCheckStrategy"):
+        acs = spec.get(key)
+        if isinstance(acs, dict):
+            for e in acs.get("admissionChecks") or []:
+                if isinstance(e, dict) and e.get("name"):
+                    checks.append(str(e["name"]))
+        if checks:
+            break
     return checks or [str(c) for c in spec.get("admissionChecks") or [] if c] or [default_check]
 
 
@@ -1385,17 +1464,17 @@ def _admit_mgr_t0_links(
 ) -> None:
     """Mark management Workloads admitted on their assigned worker, unsuspend parents, and backdate admission."""
     catalog = _ClusterResourceCatalog.from_bundle(mk_bundle.management)
-    cqs = catalog.cqs_by_name
 
     now_status_ts = _rfc3339(time.time())
     prepared: list[tuple[_T0Link, str, dict[str, Any], dict[str, Any] | None]] = []
     for it in items:
         m_iwl = it.link.manager_iwl
         worker = it.link.worker_cluster_name
-        cq_doc = cqs.get(m_iwl.cluster_queue_name) or next(iter(cqs.values()), {})
-        eff_cq_name = _meta_name(cq_doc) or m_iwl.cluster_queue_name
+        wl_spec = it.mgr_workload.get("spec") or {}
+        eff_cq_name, cq_doc = _resolve_mgr_cq(catalog, it, wl_spec)
+        eff_cq_name = _meta_name(cq_doc) or eff_cq_name or m_iwl.cluster_queue_name
         psas, _ = _build_pod_set_assignments(
-            wl_spec=it.mgr_workload.get("spec") or {},
+            wl_spec=wl_spec,
             cq_doc=cq_doc,
             bundle=mk_bundle.management,
             placements=[],
@@ -1444,6 +1523,7 @@ def _bootstrap_multikueue_initial_workloads(
     *,
     ref_epoch: float | None = None,
     timeout_sec: float = 60.0,
+    on_worker_held_pods: Callable[[str, list[tuple[str, str]]], None] | None = None,
 ) -> _PairedT0BootstrapResult:
     """Recreate the t0 MultiKueue workloads that were already running on a worker.
 
@@ -1499,6 +1579,11 @@ def _bootstrap_multikueue_initial_workloads(
             items_by_worker[w_name],
             ref_epoch=eff_ref_epoch,
             timeout_sec=timeout_sec,
+            on_held_pods=(
+                (lambda pods, w=w_name: on_worker_held_pods(w, pods))
+                if on_worker_held_pods is not None
+                else None
+            ),
         ),
         worker_names,
     )
@@ -1728,17 +1813,20 @@ def setup_and_activate_federation(
     workers = mk_bundle.worker_order
     known_secrets = {mk_bundle.workers[w].secret_name for w in workers}
     has_mgr_nodes = bool(mgr_b.nodes)
+    mgr_local_iwls = list(mk_bundle.management_local_initial_workloads) if has_mgr_nodes else []
     state = FederationT0State(
         finite_workload_keys={key: set() for key, _bundle in mk_bundle.cluster_bundles()},
         held_pods_by_worker={w: [] for w in workers},
         t0_workload_count=(
             len(mk_bundle.initial_links)
+            + len(mgr_local_iwls)
             + mk_bundle.total_initial_worker_local_workloads
             + (len(mgr_b.initial_deployments) if has_mgr_nodes else 0)
             + sum(len(mk_bundle.workers[w].bundle.initial_deployments) for w in workers)
         ),
         t0_pod_count=(
             sum(len(link.source_iwl.pods) for link in mk_bundle.initial_links)
+            + sum(len(iwl.pods) for iwl in mgr_local_iwls)
             + sum(len(iwl.pods) for w in workers for iwl in mk_bundle.workers[w].local_initial_workloads)
             + sum(len(mk_bundle.workers[w].bundle.initial_pods) for w in workers)
             + (len(mgr_b.initial_pods) if has_mgr_nodes else 0)
@@ -1746,6 +1834,29 @@ def setup_and_activate_federation(
             + sum(d.admitted_replicas for w in workers for d in mk_bundle.workers[w].bundle.initial_deployments)
         ),
     )
+
+    held_lock = threading.Lock()
+
+    def _record_worker_held_pods(w_name: str, pod_keys: list[tuple[str, str]]) -> None:
+        if not pod_keys:
+            return
+        with held_lock:
+            target = state.held_pods_by_worker.setdefault(w_name, [])
+            seen = set(target)
+            for pk in pod_keys:
+                if pk not in seen:
+                    target.append(pk)
+                    seen.add(pk)
+
+    def _record_mgr_held_pods(pod_keys: list[tuple[str, str]]) -> None:
+        if not pod_keys:
+            return
+        with held_lock:
+            seen = set(state.held_pods_by_manager)
+            for pk in pod_keys:
+                if pk not in seen:
+                    state.held_pods_by_manager.append(pk)
+                    seen.add(pk)
 
     print(
         f"==> Initializing {1 + len(workers)} MultiKueue chamber API servers, CRDs, stages, and nodes...",
@@ -1772,12 +1883,13 @@ def setup_and_activate_federation(
                 federation.workers[w],
                 mk_bundle.workers[w],
                 now_dt=bootstrap_ref_dt,
+                on_held_pods=lambda pods, w_name=w: _record_worker_held_pods(w_name, pods),
             ),
             workers,
         )
         for w, (finite_keys, held_pods) in zip(workers, local_results):
             state.finite_workload_keys[w].update(finite_keys)
-            state.held_pods_by_worker[w].extend(held_pods)
+            _record_worker_held_pods(w, held_pods)
 
         # Management prerequisites. MultiKueueConfig and AdmissionCheck must exist before the paired t0
         # bootstrap so Kueue keeps standalone management Pods gated when their Workloads become admitted.
@@ -1787,13 +1899,29 @@ def setup_and_activate_federation(
         if cfg_ac_docs:
             mgr.apply_manifests_parallel(cfg_ac_docs, max_workers=8)
         if has_mgr_nodes:
-            if mgr_b.initial_pods:
-                state.held_pods_by_manager.extend(_apply_held_t0_pods(mgr, list(mgr_b.initial_pods)))
+            if mgr_local_iwls:
+                print(
+                    f"    -> Management: bootstrapping {len(mgr_local_iwls)} local t0 PodGroup workload(s)...",
+                    flush=True,
+                )
+                mgr.apply_pre_admitted_workloads_parallel(
+                    stamp_initial_workloads_for_bootstrap(mgr_local_iwls, now_dt=bootstrap_ref_dt)
+                )
+                for iwl in mgr_local_iwls:
+                    wl_name = _meta_name(iwl.workload_manifest) or iwl.workload_name
+                    if wl_name and _iwl_is_finite(iwl):
+                        state.finite_workload_keys[MANAGEMENT_CLUSTER_KEY].add((iwl.namespace, wl_name))
+            all_mgr_pods = [p for iwl in mgr_local_iwls for p in iwl.pods] + list(mgr_b.initial_pods or [])
+            if all_mgr_pods:
+                _record_mgr_held_pods(
+                    _apply_held_t0_pods(mgr, all_mgr_pods, on_held_pods=_record_mgr_held_pods)
+                )
             if mgr_b.initial_deployments:
                 bootstrap_initial_deployments(mgr, mgr_b.initial_deployments)
-        elif mgr_b.initial_pods or mgr_b.initial_deployments:
+        elif mgr_b.initial_pods or mgr_b.initial_deployments or mk_bundle.management_local_initial_workloads:
             print(
-                f"    WARNING: Skipping {len(mgr_b.initial_pods)} management initial pod(s) and "
+                f"    WARNING: Skipping {len(mk_bundle.management_local_initial_workloads)} management-local t0 "
+                f"workload(s), {len(mgr_b.initial_pods)} initial pod(s), and "
                 f"{len(mgr_b.initial_deployments)} initial Deployment(s) because management chamber has 0 KWOK Nodes.",
                 file=sys.stderr,
                 flush=True,
@@ -1807,6 +1935,7 @@ def setup_and_activate_federation(
             mk_bundle,
             ref_epoch=paired_ref_epoch,
             timeout_sec=timeout_sec,
+            on_worker_held_pods=_record_worker_held_pods,
         )
         state.finite_workload_keys[MANAGEMENT_CLUSTER_KEY].update(mk_result.finite_mgr_keys)
         state.t0_held_template_workers.update(mk_result.held_template_workers)
@@ -1815,7 +1944,7 @@ def setup_and_activate_federation(
         state.mgr_t0_live_workload_by_synthetic.update(mk_result.mgr_live_workload_by_synthetic)
         state.mgr_t0_parent_by_synthetic.update(mk_result.mgr_parent_by_synthetic)
         for w, held_pods in mk_result.held_pods_by_worker.items():
-            state.held_pods_by_worker.setdefault(w, []).extend(held_pods)
+            _record_worker_held_pods(w, held_pods)
 
         # Activate worker queues first, then hand each worker's kubeconfig to the management cluster.
         def _activate_worker_queues(w_name: str) -> str:
@@ -1837,7 +1966,9 @@ def setup_and_activate_federation(
         for c_doc in cluster_docs:
             c_name = _meta_name(c_doc)
             if c_name in mk_bundle.workers:
-                ensure_multikueue_cluster_kubeconfig(c_doc, mk_bundle.workers[c_name].secret_name)
+                ensure_multikueue_cluster_kubeconfig(
+                    c_doc, mk_bundle.workers[c_name].secret_name, force_secret_name=True
+                )
         queue_docs = _docs_of_kind(mgr_b, "ClusterQueue", "LocalQueue")
         mgr.apply_manifests_parallel(secret_docs, max_workers=8)
         mgr.apply_manifests_parallel(cluster_docs, max_workers=8)

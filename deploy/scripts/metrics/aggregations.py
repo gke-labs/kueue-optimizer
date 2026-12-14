@@ -235,8 +235,11 @@ def report_counter(
 ) -> list[tuple[str, str, str, str, str, str]]:
     """Computes P50, P90, P99, and AVG of the sliding-window counter increase."""
     eff_step = step if step > 0 and math.isfinite(step) else 1.0
-    num_steps = max(1, int(round((end - start) / eff_step)) + 1)
+    span = max(0.0, float(end) - float(start))
+    num_steps = max(1, int(math.floor((span + 1e-9) / eff_step)) + 1)
     eval_times = [start + i * eff_step for i in range(num_steps)]
+    if eval_times[-1] < float(end) - 1e-6:
+        eval_times.append(float(end))
 
     group_increases: dict[str, list[float]] = {}
     group_totals: dict[str, float] = {}
@@ -244,29 +247,33 @@ def report_counter(
         pts = build_monotonic_counter_points(series.get("values", []))
         if not pts:
             continue
+        ts_list = [ts for ts, _ in pts]
+        # Skip stale pre-run series with no samples at or after `start` (avoids spurious all-zero rows).
+        if ts_list[-1] < start - 1e-9:
+            continue
+        val_list = [val for _, val in pts]
         lbl_str = format_labels(series.get("metric", {}))
         increases = group_increases.setdefault(lbl_str, [0.0] * len(eval_times))
 
         # Determine baseline strictly before `start`: if the series was only created
         # at or after `start`, its pre-creation value is 0.0.
-        ts_list = [ts for ts, _ in pts]
-        val_list = [val for _, val in pts]
         start_idx = bisect_right(ts_list, start - 1e-9) - 1
         baseline_at_start = val_list[start_idx] if start_idx >= 0 else 0.0
 
-        def _value_at(
-            t: float,
-            _ts: list[float] = ts_list,
-            _vals: list[float] = val_list,
-            _base: float = baseline_at_start,
-        ) -> float:
-            idx = bisect_right(_ts, t + 1e-9) - 1
-            return _vals[idx] if idx >= 0 else _base
-
+        n_pts = len(ts_list)
+        cur_idx = -1
+        prev_idx = -1
         for idx_t, t in enumerate(eval_times):
-            cur_val = _value_at(t)
+            while cur_idx + 1 < n_pts and ts_list[cur_idx + 1] <= t + 1e-9:
+                cur_idx += 1
+            cur_val = val_list[cur_idx] if cur_idx >= 0 else baseline_at_start
             prev_t = t - window_sec
-            prev_val = baseline_at_start if prev_t < start - 1e-9 else _value_at(prev_t)
+            if prev_t < start - 1e-9:
+                prev_val = baseline_at_start
+            else:
+                while prev_idx + 1 < n_pts and ts_list[prev_idx + 1] <= prev_t + 1e-9:
+                    prev_idx += 1
+                prev_val = val_list[prev_idx] if prev_idx >= 0 else baseline_at_start
             increases[idx_t] += max(0.0, cur_val - prev_val)
 
         group_totals[lbl_str] = group_totals.get(lbl_str, 0.0) + max(0.0, val_list[-1] - baseline_at_start)

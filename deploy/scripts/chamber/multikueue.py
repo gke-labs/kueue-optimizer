@@ -20,8 +20,10 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, fields as dc_fields
+import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -49,6 +51,7 @@ from chamber.constants import (
     RESERVED_WORKER_CLUSTER_NAMES,
     SYSTEM_NAMESPACES,
     validate_dns_label,
+    validate_dns_subdomain,
 )
 from chamber.lifecycle import (
     ChamberDeployCancelledError,
@@ -73,6 +76,7 @@ from chamber.parsers import (
     ensure_docker_available,
     normalize_queueing_strategy,
     resolve_kubeconfig_path,
+    sanitize_k8s_name,
 )
 
 
@@ -108,6 +112,45 @@ def validate_tcp_port(port: int, desc: str) -> int:
     return p
 
 
+def _default_worker_secret_name(cluster_name: str) -> str:
+    """Return a valid <= 63-char DNS-label Secret name for a worker cluster."""
+    candidate = f"multikueue-{cluster_name}-kubeconfig"
+    if len(candidate) <= 63 and "." not in candidate:
+        return validate_dns_label(candidate, f"worker '{cluster_name}' secret name")
+    digest = hashlib.sha256(cluster_name.encode("utf-8")).hexdigest()[:8]
+    short_base = sanitize_k8s_name(cluster_name, max_len=44)
+    return validate_dns_label(f"mk-{short_base}-{digest}-kc", f"worker '{cluster_name}' secret name")
+
+
+def _manager_chamber_namespace(prefix: str) -> str:
+    """Return a valid <= 63-char DNS-label chamber namespace for the management cluster."""
+    raw = f"{prefix}-mgr"
+    if len(raw) <= 63:
+        return validate_dns_label(raw, "manager namespace")
+    digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:8]
+    # Reserve `-<8-char-digest>-mgr` (13 chars) -> max 50 chars for truncated prefix.
+    short_p = sanitize_k8s_name(prefix, max_len=63 - 1 - len(digest) - 4)
+    return validate_dns_label(f"{short_p}-{digest}-mgr", "manager namespace")
+
+
+def _worker_chamber_namespace(prefix: str, cluster_name: str) -> str:
+    """Return a valid <= 63-char DNS-label chamber namespace for `cluster_name`."""
+    raw = f"{prefix}-{cluster_name}"
+    if len(raw) <= 63 and "." not in raw:
+        return validate_dns_label(raw, f"worker '{cluster_name}' chamber namespace")
+    if len(prefix) > 52:
+        # `len(prefix) > 52` leaves < 1 char for cluster_name alongside `-<c>-<8-char-digest>`.
+        # Hash `(prefix, cluster_name)` and shorten `prefix` so the result is always <= 63 chars.
+        digest = hashlib.sha256(f"{prefix}/{cluster_name}".encode("utf-8")).hexdigest()[:8]
+        eff_prefix = sanitize_k8s_name(prefix, max_len=40)
+    else:
+        digest = hashlib.sha256(cluster_name.encode("utf-8")).hexdigest()[:8]
+        eff_prefix = prefix
+    max_cluster_part = max(1, 63 - len(eff_prefix) - 1 - 1 - len(digest))
+    short_c = sanitize_k8s_name(cluster_name, max_len=max_cluster_part)
+    return validate_dns_label(f"{eff_prefix}-{short_c}-{digest}", f"worker '{cluster_name}' chamber namespace")
+
+
 def allocate_federation_ports(
     *,
     manager_namespace: str,
@@ -123,6 +166,15 @@ def allocate_federation_ports(
         "Manager Prometheus",
     )
     mgr_reg_port = compute_registry_port(mgr_api_port, base_registry_port)
+
+    prom_explicit = base_prometheus_port is not None or (
+        mgr_api_port == DEFAULT_APISERVER_PORT and bool(os.environ.get("LOCAL_PROMETHEUS_PORT", "").strip())
+    )
+    reg_explicit = base_registry_port is not None or (
+        mgr_api_port == DEFAULT_APISERVER_PORT and bool(os.environ.get("LOCAL_REGISTRY_PORT", "").strip())
+    )
+    prom_span = 65535 - 1024 + 1
+    reg_span = NODEPORT_MAX - NODEPORT_MIN + 1
 
     seen_ports: dict[int, str] = {}
 
@@ -141,11 +193,17 @@ def allocate_federation_ports(
     worker_ports: list[tuple[int, int, int]] = []
     for idx, w_ns in enumerate(worker_namespaces, start=1):
         w_api_port = validate_tcp_port(mgr_api_port + idx, f"Worker {idx} apiserver")
-        w_prom_port = validate_tcp_port(
-            compute_prometheus_port(w_api_port, mgr_prom_port + idx),
-            f"Worker {idx} Prometheus",
-        )
-        w_reg_port = compute_registry_port(w_api_port, mgr_reg_port + idx)
+        if prom_explicit:
+            w_prom_port = validate_tcp_port(
+                compute_prometheus_port(w_api_port, mgr_prom_port + idx),
+                f"Worker {idx} Prometheus",
+            )
+        else:
+            w_prom_port = 1024 + ((mgr_prom_port - 1024 + idx) % prom_span)
+        if reg_explicit:
+            w_reg_port = compute_registry_port(w_api_port, mgr_reg_port + idx)
+        else:
+            w_reg_port = NODEPORT_MIN + ((mgr_reg_port - NODEPORT_MIN + idx) % reg_span)
         _claim_port(w_api_port, f"{w_ns} apiserver")
         _claim_port(w_prom_port, f"{w_ns} prometheus")
         _claim_port(w_reg_port, f"{w_ns} registry")
@@ -342,9 +400,10 @@ def build_multikueue_topology(
         )
 
     clean_prefix = validate_dns_label(namespace_prefix, "namespace prefix")
-    mgr_ns = validate_dns_label(
-        manager_namespace if manager_namespace else f"{clean_prefix}-mgr",
-        "manager namespace",
+    mgr_ns = (
+        validate_dns_label(manager_namespace, "manager namespace")
+        if manager_namespace
+        else _manager_chamber_namespace(clean_prefix)
     )
     wl_ns = validate_dns_label(workload_namespace, "workload namespace")
     rf_name = validate_dns_label(resource_flavor_name, "resource flavor name")
@@ -369,23 +428,21 @@ def build_multikueue_topology(
     seen_clusters: set[str] = set()
     for idx in range(1, worker_count + 1):
         c_raw = worker_cluster_names[idx - 1] if worker_cluster_names else f"worker-{idx:0{pad_width}d}"
-        c_name = validate_dns_label(c_raw, f"worker-{idx} cluster name")
+        c_name = validate_dns_subdomain(c_raw, f"worker-{idx} cluster name")
         if c_name in RESERVED_WORKER_CLUSTER_NAMES:
             raise ValueError(f"Worker cluster name '{c_name}' is reserved for the management cluster.")
         if c_name in seen_clusters:
             raise ValueError(f"Duplicate worker cluster name: '{c_name}'")
         seen_clusters.add(c_name)
 
-        ns_raw = (
-            worker_namespaces[idx - 1]
-            if worker_namespaces
-            else f"{clean_prefix}-worker-{idx:0{pad_width}d}"
-        )
-        w_ns = validate_dns_label(ns_raw, f"worker-{idx} chamber namespace")
+        if worker_namespaces:
+            w_ns = validate_dns_label(worker_namespaces[idx - 1], f"worker-{idx} chamber namespace")
+        else:
+            w_ns = _worker_chamber_namespace(clean_prefix, f"worker-{idx:0{pad_width}d}")
         if w_ns in seen_ns:
             raise ValueError(f"Duplicate chamber namespace across federation: '{w_ns}'")
         seen_ns.add(w_ns)
-        sec_name = validate_dns_label(f"multikueue-{c_name}-kubeconfig", f"worker-{idx} secret name")
+        sec_name = _default_worker_secret_name(c_name)
         worker_meta.append((c_name, w_ns, sec_name))
 
     (mgr_api_port, mgr_prom_port, mgr_reg_port), worker_ports = allocate_federation_ports(
@@ -814,15 +871,19 @@ def _ensure_shared_kueue_build_tag(federation: MultiKueueFederation) -> list[str
     # checkouts (for example A/B arms) never push each other's image.
     built_tags: list[str] = []
     shared_dirs = [(src_dir, mgrs) for src_dir, mgrs in by_dir.items() if len(mgrs) > 1]
-    for dir_idx, (src_dir, mgrs) in enumerate(shared_dirs):
-        suffix = f"-{dir_idx}" if len(shared_dirs) > 1 else ""
-        local_tag = f"kueue-optimizer-multikueue-local:{federation.topology.manager_namespace}{suffix}"
-        build_shared_kueue_local_image(src_dir, local_tag, context_desc=f"for {len(mgrs)} chambers")
-        built_tags.append(local_tag)
-        for m in mgrs:
-            m.kueue_image = local_tag
-            # Keep m.kueue_build_dir intact so prepare_tmp_deploy_dir still discovers source-tree feature gates.
-            m._skip_kueue_build = True
+    try:
+        for dir_idx, (src_dir, mgrs) in enumerate(shared_dirs):
+            suffix = f"-{dir_idx}" if len(shared_dirs) > 1 else ""
+            local_tag = f"kueue-optimizer-multikueue-local:{federation.topology.manager_namespace}{suffix}"
+            build_shared_kueue_local_image(src_dir, local_tag, context_desc=f"for {len(mgrs)} chambers")
+            built_tags.append(local_tag)
+            for m in mgrs:
+                m.kueue_image = local_tag
+                # Keep m.kueue_build_dir intact so prepare_tmp_deploy_dir still discovers source-tree feature gates.
+                m._skip_kueue_build = True
+    except BaseException:
+        remove_local_docker_tags(built_tags)
+        raise
     return built_tags
 
 
@@ -1191,10 +1252,34 @@ def clear_manager_multikueue_crs(
 
     if admission_check_name:
         mgr.api_delete(f"{api}/admissionchecks/{admission_check_name}", ignore_not_found=True)
+        wait_collection_empty(
+            mgr,
+            f"{api}/admissionchecks",
+            predicate=lambda o, target=admission_check_name: _meta_name(o) == target,
+            timeout_sec=min(wait_timeout_sec, 10.0),
+            warn_label=f"AdmissionCheck '{admission_check_name}'",
+        )
     if multikueue_config_name:
         mgr.api_delete(f"{api}/multikueueconfigs/{multikueue_config_name}", ignore_not_found=True)
-    for cname in worker_cluster_names:
-        mgr.api_delete(f"{api}/multikueueclusters/{cname}", ignore_not_found=True)
+        wait_collection_empty(
+            mgr,
+            f"{api}/multikueueconfigs",
+            predicate=lambda o, target=multikueue_config_name: _meta_name(o) == target,
+            timeout_sec=min(wait_timeout_sec, 10.0),
+            warn_label=f"MultiKueueConfig '{multikueue_config_name}'",
+        )
+    cluster_names = [str(c) for c in worker_cluster_names if str(c)]
+    if cluster_names:
+        for cname in cluster_names:
+            mgr.api_delete(f"{api}/multikueueclusters/{cname}", ignore_not_found=True)
+        target_clusters = set(cluster_names)
+        wait_collection_empty(
+            mgr,
+            f"{api}/multikueueclusters",
+            predicate=lambda o, targets=target_clusters: _meta_name(o) in targets,
+            timeout_sec=min(wait_timeout_sec, 10.0),
+            warn_label="MultiKueueClusters",
+        )
 
     scoped_secrets: set[str] = {str(s) for s in known_secret_names if s}
     lbl_sel = quote(f"app.kubernetes.io/part-of={MULTIKUEUE_PART_OF_LABEL_VALUE}", safe="")
@@ -1585,8 +1670,8 @@ class MultiKueueStatusSnapshot:
 
 
 _WORKLOAD_FAILED_FINISH_TOKENS: tuple[str, ...] = (
-    "fail",
     "failed",
+    "failure",
     "error",
     "timeout",
     "ownernotfound",
@@ -1599,7 +1684,148 @@ _WORKLOAD_FAILED_FINISH_TOKENS: tuple[str, ...] = (
     "cancel",
     "abort",
     "podfailurepolicy",
+    "pods succeeded: 0/",
 )
+
+
+def _summarize_workloads_into_snapshot(
+    snap: ClusterStatusSnapshot,
+    items: list[dict[str, Any]],
+    ns_filter: set[str] | None,
+) -> None:
+    """Fold listed Kueue Workload dicts into `snap` (mirrors `query_cluster_status` Workload classification)."""
+    snap.workloads_query_ok = True
+    scoped_items = [
+        it
+        for it in items
+        if isinstance(it, dict)
+        and (not ns_filter or str((it.get("metadata") or {}).get("namespace") or "default") in ns_filter)
+    ]
+    js_wl_owners = {
+        (
+            str((it.get("metadata") or {}).get("namespace") or "default"),
+            str(oref.get("name")),
+        )
+        for it in scoped_items
+        for oref in ((it.get("metadata") or {}).get("ownerReferences") or [])
+        if isinstance(oref, dict) and str(oref.get("kind") or "") == "JobSet" and oref.get("name")
+    }
+    adm_cnt = quota_res_cnt = pend_cnt = finished_cnt = evicted_cnt = 0
+    top_level_workloads: list[dict[str, Any]] = []
+    for it in scoped_items:
+        meta = it.get("metadata") or {}
+        ns = str(meta.get("namespace") or "default")
+        wl_key = (ns, str(meta.get("name") or ""))
+        if wl_key[1]:
+            snap.present_workload_keys.add(wl_key)
+        orefs = [o for o in (meta.get("ownerReferences") or []) if isinstance(o, dict)]
+        if js_wl_owners and not any(str(o.get("kind") or "") == "JobSet" for o in orefs):
+            parent_js = (meta.get("labels") or {}).get("jobset.sigs.k8s.io/jobset-name")
+            if parent_js and (ns, str(parent_js)) in js_wl_owners:
+                continue
+        top_level_workloads.append(it)
+        raw_conds = (it.get("status") or {}).get("conditions") or []
+        conds = {c.get("type"): c.get("status") for c in raw_conds if isinstance(c, dict)}
+        fin_cond = next((c for c in raw_conds if isinstance(c, dict) and c.get("type") == "Finished"), None)
+        fin_true = bool(fin_cond and fin_cond.get("status") == "True")
+        fin_succeeded = bool(fin_true and str(fin_cond.get("reason") or "") == "Succeeded")
+        is_deactivated = (it.get("spec") or {}).get("active") is False and conds.get("Admitted") != "True"
+        is_group_wl = str((meta.get("annotations") or {}).get("kueue.x-k8s.io/is-group-workload") or "") == "true"
+        is_evicted_or_preempted = conds.get("Evicted") == "True" or conds.get("Preempted") == "True"
+        if is_evicted_or_preempted and wl_key[1] and not fin_succeeded:
+            snap.evicted_workload_keys.add(wl_key)
+        if fin_true or is_deactivated:
+            finished_cnt += 1
+            if wl_key[1] and (fin_succeeded or is_deactivated or not (is_group_wl and is_evicted_or_preempted)):
+                snap.finished_workload_keys.add(wl_key)
+        elif is_evicted_or_preempted:
+            evicted_cnt += 1
+            pend_cnt += 1
+        elif conds.get("Admitted") == "True":
+            adm_cnt += 1
+        elif conds.get("QuotaReserved") == "True":
+            quota_res_cnt += 1
+        else:
+            pend_cnt += 1
+    snap.raw_workloads = top_level_workloads
+    snap.workloads_admitted = adm_cnt
+    snap.workloads_quota_reserved = quota_res_cnt
+    snap.workloads_pending = pend_cnt
+    snap.workloads_finished = max(snap.workloads_finished, finished_cnt)
+    snap.workloads_evicted = evicted_cnt
+
+
+def _query_lightweight_cluster_status(
+    mgr: ChamberManager,
+    *,
+    ns_scope: list[str] | None,
+    include_kueue_workloads: bool,
+    include_pods: bool,
+    preloaded_workloads: list[dict[str, Any]] | None,
+    fast_fail: bool,
+    request_timeout: float,
+) -> ClusterStatusSnapshot:
+    """Query only Workloads (unless preloaded) and/or Pods, skipping unused ClusterQueue/JobSet lists."""
+    snap = ClusterStatusSnapshot()
+    ns_filter = set(ns_scope) if ns_scope else None
+    req_kwargs: dict[str, Any] = (
+        {"max_attempts": 1, "timeout": request_timeout, "allow_reconnect": False}
+        if fast_fail
+        else {}
+    )
+    any_ok = False
+
+    if include_kueue_workloads:
+        if preloaded_workloads is not None:
+            any_ok = True
+            _summarize_workloads_into_snapshot(snap, preloaded_workloads, ns_filter)
+        else:
+            try:
+                wl_path = (
+                    f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{ns_scope[0]}/workloads"
+                    if ns_scope and len(ns_scope) == 1
+                    else "/apis/kueue.x-k8s.io/v1beta2/workloads"
+                )
+                st_wl, raw_wl = mgr.api_request("GET", wl_path, **req_kwargs)
+                if st_wl == 200 and raw_wl:
+                    any_ok = True
+                    items = json.loads(raw_wl.decode("utf-8")).get("items", [])
+                    _summarize_workloads_into_snapshot(snap, items, ns_filter)
+            except Exception:
+                if fast_fail and not any_ok:
+                    snap.reachable = False
+                    return snap
+
+    if include_pods:
+        try:
+            if ns_filter and (len(ns_filter) > 1 or mgr.workload_namespace not in ns_filter):
+                pod_path = "/api/v1/pods"
+            else:
+                pod_path = f"/api/v1/namespaces/{mgr.workload_namespace}/pods"
+            st_code, pod_raw = mgr.api_request("GET", pod_path, **req_kwargs)
+            if st_code == 200 and pod_raw:
+                any_ok = True
+                pod_data = json.loads(pod_raw.decode("utf-8"))
+                for p in pod_data.get("items", []):
+                    if ns_filter and str((p.get("metadata") or {}).get("namespace") or "default") not in ns_filter:
+                        continue
+                    phase = (p.get("status") or {}).get("phase", "")
+                    if phase == "Running":
+                        snap.pods_running += 1
+                    elif phase == "Pending":
+                        snap.pods_pending += 1
+                    elif phase == "Succeeded":
+                        snap.pods_succeeded += 1
+                    elif phase == "Failed":
+                        snap.pods_failed += 1
+        except Exception:
+            if fast_fail and not any_ok:
+                snap.reachable = False
+                return snap
+
+    if fast_fail and not any_ok:
+        snap.reachable = False
+    return snap
 
 
 def query_multikueue_status(
@@ -1610,8 +1836,16 @@ def query_multikueue_status(
     workload_namespaces: list[str] | tuple[str, ...] | set[str] | None = None,
     fast_fail: bool = True,
     request_timeout: float = 3.0,
+    include_clusterqueues: bool = True,
+    include_jobsets: bool = True,
+    preloaded_manager_workloads: list[dict[str, Any]] | None = None,
+    preloaded_worker_workloads: dict[str, list[dict[str, Any]]] | None = None,
+    executor: ThreadPoolExecutor | None = None,
 ) -> MultiKueueStatusSnapshot:
     """Concurrently inspect JobSets, Workloads, ClusterQueues, and Pods on manager and all workers."""
+    # Lazy import breaks the module cycle with metrics.saturation (which imports chamber.*).
+    from metrics.saturation import _is_failed_finish_condition
+
     offline_set = set(offline_workers or ())
     if workload_namespaces is None:
         ns_scope: list[str] | None = [federation.topology.workload_namespace]
@@ -1620,16 +1854,28 @@ def query_multikueue_status(
         ns_scope = ns_list or None
     dispatched_by_worker: dict[str, int] = {w.cluster_name: 0 for w in federation.topology.workers}
     finished_by_worker: dict[str, int] = {w.cluster_name: 0 for w in federation.topology.workers}
+    lightweight = not include_clusterqueues and not include_jobsets
 
     def _query_manager_with_dispatch() -> ClusterStatusSnapshot:
-        # Always include Kueue Workloads once so we avoid listing manager Workloads twice per poll.
-        snap = query_cluster_status(
-            federation.manager,
-            workload_namespaces=ns_scope,
-            include_kueue_workloads=True,
-            fast_fail=fast_fail,
-            request_timeout=request_timeout,
-        )
+        if lightweight:
+            snap = _query_lightweight_cluster_status(
+                federation.manager,
+                ns_scope=ns_scope,
+                include_kueue_workloads=True,
+                include_pods=False,
+                preloaded_workloads=preloaded_manager_workloads,
+                fast_fail=fast_fail,
+                request_timeout=request_timeout,
+            )
+        else:
+            # Always include Kueue Workloads once so we avoid listing manager Workloads twice per poll.
+            snap = query_cluster_status(
+                federation.manager,
+                workload_namespaces=ns_scope,
+                include_kueue_workloads=True,
+                fast_fail=fast_fail,
+                request_timeout=request_timeout,
+            )
         for wl in snap.raw_workloads:
             st = wl.get("status") or {}
             # Count only confirmed status.clusterName dispatches (never speculative nominatedClusterNames[0]).
@@ -1646,37 +1892,47 @@ def query_multikueue_status(
                 None,
             )
             if finished is not None:
-                fin_reason = str(finished.get("reason") or "").lower()
-                fin_msg = str(finished.get("message") or "").lower()
-                is_failed = any(
-                    tok in fin_reason or tok in fin_msg for tok in _WORKLOAD_FAILED_FINISH_TOKENS
-                )
-                if not is_failed:
+                fin_reason = str(finished.get("reason") or "")
+                fin_msg = str(finished.get("message") or "")
+                if not _is_failed_finish_condition(fin_reason, fin_msg):
                     finished_by_worker[cluster] = finished_by_worker.get(cluster, 0) + 1
         return snap
+
+    def _query_worker(w_name: str, w_mgr: ChamberManager) -> ClusterStatusSnapshot:
+        if lightweight:
+            pre_wls = preloaded_worker_workloads.get(w_name) if preloaded_worker_workloads is not None else None
+            return _query_lightweight_cluster_status(
+                w_mgr,
+                ns_scope=ns_scope,
+                include_kueue_workloads=include_kueue_workloads,
+                include_pods=True,
+                preloaded_workloads=pre_wls,
+                fast_fail=fast_fail,
+                request_timeout=request_timeout,
+            )
+        return query_cluster_status(
+            w_mgr,
+            workload_namespaces=ns_scope,
+            include_kueue_workloads=include_kueue_workloads,
+            fast_fail=fast_fail,
+            request_timeout=request_timeout,
+        )
 
     worker_statuses: dict[str, ClusterStatusSnapshot] = {}
     online_workers = [
         (w_spec, w_mgr) for w_spec, w_mgr in federation.ordered_workers if w_spec.cluster_name not in offline_set
     ]
-    pool_size = max(1, min(1 + len(online_workers), _MAX_FEDERATION_POOL_WORKERS))
-    with ThreadPoolExecutor(max_workers=pool_size) as pool:
+
+    def _run_with_pool(pool: ThreadPoolExecutor) -> ClusterStatusSnapshot:
         mgr_fut = pool.submit(_query_manager_with_dispatch)
         worker_futs = {
-            pool.submit(
-                query_cluster_status,
-                w_mgr,
-                workload_namespaces=ns_scope,
-                include_kueue_workloads=include_kueue_workloads,
-                fast_fail=fast_fail,
-                request_timeout=request_timeout,
-            ): w_spec.cluster_name
+            pool.submit(_query_worker, w_spec.cluster_name, w_mgr): w_spec.cluster_name
             for w_spec, w_mgr in online_workers
         }
         try:
-            mgr_status = mgr_fut.result()
+            mgr_st = mgr_fut.result()
         except Exception:
-            mgr_status = ClusterStatusSnapshot(reachable=False)
+            mgr_st = ClusterStatusSnapshot(reachable=False)
         for fut, c_name in worker_futs.items():
             try:
                 w_snap = fut.result()
@@ -1684,6 +1940,14 @@ def query_multikueue_status(
                     worker_statuses[c_name] = w_snap
             except Exception:  # A worker whose API server just went away is reported as absent.
                 continue
+        return mgr_st
+
+    if executor is not None:
+        mgr_status = _run_with_pool(executor)
+    else:
+        pool_size = max(1, min(1 + len(online_workers), _MAX_FEDERATION_POOL_WORKERS))
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
+            mgr_status = _run_with_pool(pool)
 
     return MultiKueueStatusSnapshot(
         manager_status=mgr_status,

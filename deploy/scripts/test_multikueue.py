@@ -1918,11 +1918,23 @@ class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):
         # 3) _workload_cluster_target must never fall back to nominatedClusterNames[0] (C58).
         self.assertEqual(_workload_cluster_target(unadmitted_wl), "")
 
-        # 4) Workload referencing unrecognized clusterName routes to mgr_unassigned + emits warning (C32).
+        # 4) Workload referencing unrecognized clusterName routes to mgr_unassigned + emits warning (C32),
+        # while an admitted/completed management-local workload with unrecognized clusterName is skipped
+        # without saying "routed to fleet-level unassigned."
         unknown_cluster_wl = {
             "metadata": {"name": "wl-ghost", "namespace": "ai-lab", "creationTimestamp": "2026-11-27T00:01:40Z"},
             "spec": stale_admitted_failover["spec"],
             "status": {"clusterName": "ghost-worker", "conditions": []},
+        }
+        unknown_cluster_mgmt_local_wl = {
+            "metadata": {"name": "wl-ghost-local", "namespace": "ai-lab", "creationTimestamp": "2026-11-27T00:01:40Z"},
+            "spec": stale_admitted_failover["spec"],
+            "status": {
+                "clusterName": "ghost-local",
+                "conditions": [
+                    {"type": "Admitted", "status": "True", "lastTransitionTime": "2026-11-27T00:01:40Z"},
+                ],
+            },
         }
 
         outage_bundle = MultiKueueMetricsBundle(
@@ -1954,7 +1966,7 @@ class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):
                 namespace="ns-mgr",
                 snapshot={
                     "nodes": [],
-                    "workloads": [mgr_failover_done, unadmitted_wl, unknown_cluster_wl],
+                    "workloads": [mgr_failover_done, unadmitted_wl, unknown_cluster_wl, unknown_cluster_mgmt_local_wl],
                     "pods": [],
                 },
             ),
@@ -1990,10 +2002,22 @@ class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):
         self.assertEqual(cpu_row[2], "25.00%")
         self.assertIn("completed=1", sat["fleetSubtitle"])
         self.assertNotIn("active_at_end=1", sat["fleetSubtitle"])
-        # Unrecognized clusterName produces a warning surfaced in report collectionWarnings.
-        self.assertTrue(any("ghost-worker" in w for w in sat["warnings"]))
+        # Unrecognized clusterName produces distinct warnings for routed-unassigned vs skipped management-local.
+        self.assertTrue(
+            any("ghost-worker" in w and "routed to fleet-level unassigned." in w for w in sat["warnings"])
+        )
+        self.assertTrue(
+            any(
+                "ghost-local" in w
+                and "management-local" in w
+                and "routed to fleet-level unassigned." not in w
+                for w in sat["warnings"]
+            )
+        )
+        self.assertFalse(any(w["metadata"]["name"] == "wl-ghost-local" for w in fleet_snap["workloads"]))
         rep = compute_multikueue_report(outage_bundle)
         self.assertTrue(any("ghost-worker" in w for w in rep["metadata"]["collectionWarnings"]))
+        self.assertTrue(any("ghost-local" in w and "management-local" in w for w in rep["metadata"]["collectionWarnings"]))
 
         # 5) Fleet nodeCapacityTimeline synthesized even for scale-to-zero workers (nodes=[], C32).
         tl_bundle = MultiKueueMetricsBundle(
@@ -2250,6 +2274,364 @@ class MultiKueueMetricsAggregationTests(_ScrubbedEnvTestCase):
                 manager_namespace="mk-mgr",
             )
         )
+
+    def test_r4_allocate_federation_ports_wraps_defaults_and_validates_explicit(self) -> None:
+        from chamber.multikueue import allocate_federation_ports
+
+        # Default-derived registry port wraps cleanly across NODEPORT_MAX (32767 -> 30000, 30001).
+        mgr_p, wrk_p = allocate_federation_ports(
+            manager_namespace="m",
+            worker_namespaces=["w1", "w2"],
+            base_port=18710,
+        )
+        self.assertEqual(mgr_p[2], 32767)
+        self.assertEqual([p[2] for p in wrk_p], [30000, 30001])
+
+        # Default-derived Prometheus port wraps cleanly across 65535 -> 1024.
+        mgr_p2, wrk_p2 = allocate_federation_ports(
+            manager_namespace="m",
+            worker_namespaces=["w1"],
+            base_port=62888,
+        )
+        self.assertEqual(mgr_p2[1], 65535)
+        self.assertEqual(wrk_p2[0][1], 1024)
+
+        # Explicit base_registry_port / base_prometheus_port still fail fast out of range.
+        with self.assertRaisesRegex(ValueError, "NodePort 32768"):
+            allocate_federation_ports(
+                manager_namespace="m",
+                worker_namespaces=["w1"],
+                base_port=16443,
+                base_registry_port=32767,
+            )
+        with self.assertRaisesRegex(ValueError, "Prometheus port 65536"):
+            allocate_federation_ports(
+                manager_namespace="m",
+                worker_namespaces=["w1"],
+                base_port=16443,
+                base_prometheus_port=65535,
+            )
+
+    def test_r4_ensure_shared_kueue_build_tag_cleans_earlier_tags_on_second_dir_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dir_a = Path(td) / "kueue-a"
+            dir_b = Path(td) / "kueue-b"
+            for d in (dir_a, dir_b):
+                d.mkdir()
+                (d / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+
+            topo = build_multikueue_topology(worker_count=3)
+            fed = create_multikueue_federation(
+                topo,
+                manager_chamber_kwargs={"kueue_build_dir": dir_a},
+                worker_chamber_kwargs={
+                    "worker-01": {"kueue_build_dir": dir_a},
+                    "worker-02": {"kueue_build_dir": dir_b},
+                    "worker-03": {"kueue_build_dir": dir_b},
+                },
+            )
+            self.addCleanup(fed.close)
+
+            cmds: list[list[str]] = []
+
+            def _fake_run(cmd, **_kw):
+                cmds.append(list(cmd))
+                if cmd[:2] == ["docker", "build"] and str(dir_b.resolve()) in cmd:
+                    raise subprocess.CalledProcessError(1, cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                patch("chamber.multikueue.ensure_docker_available"),
+                patch("chamber.multikueue.subprocess.run", side_effect=_fake_run),
+                redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    _ensure_shared_kueue_build_tag(fed)
+
+            tag_0 = f"kueue-optimizer-multikueue-local:{topo.manager_namespace}-0"
+            self.assertTrue(any(c[:4] == ["docker", "build", "-t", tag_0] for c in cmds))
+            self.assertTrue(any(c == ["docker", "rmi", tag_0] for c in cmds))
+
+    def test_r4_clear_manager_multikueue_crs_scoped_waits_for_finalizers(self) -> None:
+        from chamber.multikueue import clear_manager_multikueue_crs
+
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-r4-clr", apiserver_port=16880)
+        self.addCleanup(mgr.close)
+        ops: list[tuple[str, str]] = []
+
+        def _fake_del(path: str, **_kw):
+            ops.append(("delete", path))
+
+        def _fake_wait(_mgr, list_path: str, **_kw):
+            ops.append(("wait", list_path))
+            return True
+
+        with (
+            patch.object(mgr, "api_delete", side_effect=_fake_del),
+            patch.object(mgr, "list_items", return_value=[]),
+            patch("chamber.multikueue.wait_collection_empty", side_effect=_fake_wait),
+        ):
+            clear_manager_multikueue_crs(
+                mgr,
+                delete_all_queues=False,
+                admission_check_name="ac-1",
+                multikueue_config_name="cfg-1",
+                worker_cluster_names=["worker-01"],
+                known_secret_names=["sec-1"],
+            )
+
+        self.assertEqual(
+            ops,
+            [
+                ("delete", "/apis/kueue.x-k8s.io/v1beta2/admissionchecks/ac-1"),
+                ("wait", "/apis/kueue.x-k8s.io/v1beta2/admissionchecks"),
+                ("delete", "/apis/kueue.x-k8s.io/v1beta2/multikueueconfigs/cfg-1"),
+                ("wait", "/apis/kueue.x-k8s.io/v1beta2/multikueueconfigs"),
+                ("delete", "/apis/kueue.x-k8s.io/v1beta2/multikueueclusters/worker-01"),
+                ("wait", "/apis/kueue.x-k8s.io/v1beta2/multikueueclusters"),
+                ("delete", "/api/v1/namespaces/kueue-system/secrets/sec-1"),
+            ],
+        )
+
+    def test_r4_dns_subdomain_worker_names_and_long_prefix_parity(self) -> None:
+        long_prefix = "a" * 60
+        topo = build_multikueue_topology(
+            worker_count=1,
+            namespace_prefix=long_prefix,
+            worker_cluster_names=["us.east.1"],
+        )
+        self.assertLessEqual(len(topo.manager_namespace), 63)
+        self.assertTrue(topo.manager_namespace.endswith("-mgr"))
+        self.assertEqual(topo.workers[0].cluster_name, "us.east.1")
+        self.assertLessEqual(len(topo.workers[0].chamber_namespace), 63)
+        self.assertLessEqual(len(topo.workers[0].secret_name), 63)
+        self.assertNotIn(".", topo.workers[0].secret_name)
+
+        targets = build_worker_targets_from_args(
+            worker_namespaces=["mk-w1"],
+            worker_cluster_names=["us.east.1"],
+        )
+        self.assertEqual(targets[0].cluster_name, "us.east.1")
+
+        captured: dict = {}
+        empty_bundle = MultiKueueMetricsBundle(
+            workers={"us.east.1": ChamberMetricsPayload(name="us.east.1", namespace="mk-w1")},
+            manager=ChamberMetricsPayload(name="manager", namespace=topo.manager_namespace),
+            start_epoch=100.0,
+            end_epoch=120.0,
+            query_end_epoch=121.0,
+            step=1.0,
+        )
+
+        def _fake_collect(**kw):
+            captured.update(kw)
+            return empty_bundle
+
+        with (
+            patch("multikueue_metrics_report.collect_multikueue_metrics", side_effect=_fake_collect),
+            redirect_stdout(io.StringIO()),
+        ):
+            rc = multikueue_metrics_report.main(
+                [
+                    "--namespace-prefix",
+                    long_prefix,
+                    "--worker-namespaces",
+                    "mk-w1",
+                    "--worker-cluster-names",
+                    "us.east.1",
+                    "--start-epoch",
+                    "100",
+                    "--end-epoch",
+                    "120",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["manager_target"].chamber_namespace, topo.manager_namespace)
+        self.assertEqual(captured["worker_targets"][0].cluster_name, "us.east.1")
+        self.assertEqual(captured["query_end_epoch"], 121.0)
+
+    def test_r4_demo_watch_repoll_after_slow_reconnect_and_signal_exit_codes(self) -> None:
+        import signal as sig_mod
+
+        topo = build_multikueue_topology(worker_count=2)
+        fed = create_multikueue_federation(topo)
+        self.addCleanup(fed.close)
+        fed.manager.apply_manifests_parallel = MagicMock()  # type: ignore[method-assign]
+
+        # 1. Watch loop: both workers unreachable on poll 1, slow reconnect pushes monotonic clock past
+        # stall_timeout_sec (120s); fresh post-reconnect poll returns completed -> must NOT raise stall error.
+        mono_now = [0.0]
+
+        def _fake_mono() -> float:
+            return mono_now[0]
+
+        def _slow_reconnect() -> None:
+            mono_now[0] = 150.0  # exceeds 120s stall_timeout_sec during reconnect
+
+        fed.workers["worker-01"].ensure_kwok_connection = MagicMock(side_effect=_slow_reconnect)  # type: ignore[method-assign]
+        fed.workers["worker-02"].ensure_kwok_connection = MagicMock(side_effect=_slow_reconnect)  # type: ignore[method-assign]
+
+        snaps = [
+            MagicMock(
+                manager_status=ClusterStatusSnapshot(reachable=True, jobsets_completed=0, jobsets_failed=0),
+                worker_statuses={},
+                dispatched_by_worker={"worker-01": 1, "worker-02": 1},
+                finished_by_worker={"worker-01": 0, "worker-02": 0},
+            ),
+            # Fresh post-reconnect snapshot shows running pods (progress!) -> avoids false stall.
+            MagicMock(
+                manager_status=ClusterStatusSnapshot(reachable=True, jobsets_completed=0, jobsets_failed=0),
+                worker_statuses={
+                    "worker-01": ClusterStatusSnapshot(reachable=True, pods_running=2),
+                    "worker-02": ClusterStatusSnapshot(reachable=True, pods_running=2),
+                },
+                dispatched_by_worker={"worker-01": 1, "worker-02": 1},
+                finished_by_worker={"worker-01": 0, "worker-02": 0},
+            ),
+            # Next tick finishes cleanly.
+            MagicMock(
+                manager_status=ClusterStatusSnapshot(reachable=True, jobsets_completed=2, jobsets_failed=0),
+                worker_statuses={
+                    "worker-01": ClusterStatusSnapshot(reachable=True, pods_running=0),
+                    "worker-02": ClusterStatusSnapshot(reachable=True, pods_running=0),
+                },
+                dispatched_by_worker={"worker-01": 1, "worker-02": 1},
+                finished_by_worker={"worker-01": 1, "worker-02": 1},
+            ),
+        ]
+        conn_status = {
+            "clusters": {
+                "worker-01": {"active": True, "detail": "ok"},
+                "worker-02": {"active": True, "detail": "ok"},
+            },
+            "admissionCheck": {"active": True, "detail": "ok"},
+        }
+
+        @dataclasses.dataclass
+        class _NoopCtx:
+            def __enter__(self):
+                return fed
+
+            def __exit__(self, *_exc):
+                return False
+
+        with (
+            patch.object(multikueue_demo, "create_multikueue_federation", return_value=fed),
+            patch.object(multikueue_demo, "managed_multikueue_chambers", return_value=_NoopCtx()),
+            patch.object(multikueue_demo, "configure_multikueue_federation", return_value=conn_status),
+            patch.object(multikueue_demo, "query_multikueue_status", side_effect=snaps) as m_q,
+            patch.object(multikueue_demo, "_capture_and_run_report", return_value=0),
+            patch("multikueue_demo.time.monotonic", side_effect=_fake_mono),
+            patch("multikueue_demo.time.sleep"),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            rc = multikueue_demo.main(["--workers", "2", "--jobsets", "2", "--watch"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(m_q.call_count, 3)
+
+        # 2. SIGTERM -> exit code 143; SIGHUP -> exit code 129 (both raise KeyboardInterrupt & restore).
+        for sig_num in (sig_mod.SIGTERM, getattr(sig_mod, "SIGHUP", None)):
+            if sig_num is None:
+                continue
+            prev_h = sig_mod.getsignal(sig_num)
+            with (
+                patch.object(multikueue_demo, "create_multikueue_federation", return_value=fed),
+                patch.object(multikueue_demo, "managed_multikueue_chambers", return_value=_NoopCtx()),
+                patch.object(
+                    multikueue_demo,
+                    "configure_multikueue_federation",
+                    side_effect=lambda *_a, _s=sig_num, **_kw: os.kill(os.getpid(), _s),
+                ),
+                redirect_stdout(io.StringIO()),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                multikueue_demo.main(["--workers", "2", "--jobsets", "1"])
+            self.assertEqual(multikueue_demo._keyboard_interrupt_exit_code(), 128 + int(sig_num))
+            self.assertEqual(sig_mod.getsignal(sig_num), prev_h)
+
+    def test_r4_query_multikueue_status_lightweight_preloaded_and_token_sync(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import chamber.multikueue as cmk
+        import metrics.saturation as msat
+
+        self.assertEqual(cmk._WORKLOAD_FAILED_FINISH_TOKENS, msat._FAILED_FINISH_TOKENS)
+        self.assertNotIn("fail", cmk._WORKLOAD_FAILED_FINISH_TOKENS)
+
+        topo = build_multikueue_topology(worker_count=2)
+        fed = create_multikueue_federation(topo)
+        self.addCleanup(fed.close)
+
+        mgr_wls = [
+            {
+                "metadata": {"name": "wl-failover-ok", "namespace": "ai-lab"},
+                "status": {
+                    "clusterName": "worker-01",
+                    "conditions": [
+                        {
+                            "type": "Finished",
+                            "status": "True",
+                            "reason": "Succeeded",
+                            "message": "Job failover-test completed (0 failed)",
+                        }
+                    ],
+                },
+            },
+            {
+                "metadata": {"name": "wl-running", "namespace": "ai-lab"},
+                "status": {
+                    "clusterName": "worker-02",
+                    "conditions": [{"type": "Admitted", "status": "True"}],
+                },
+            },
+        ]
+        w1_wls = [
+            {
+                "metadata": {"name": "wl-w1-adm", "namespace": "ai-lab"},
+                "status": {"conditions": [{"type": "Admitted", "status": "True"}]},
+            }
+        ]
+        api_paths: dict[str, list[str]] = {"mgr": [], "w1": [], "w2": []}
+
+        def _make_req(tag: str):
+            def _req(_method: str, path: str, **_kw):
+                api_paths[tag].append(path)
+                if path.endswith("/pods"):
+                    body = {"items": [{"metadata": {"namespace": "ai-lab"}, "status": {"phase": "Running"}}]}
+                    return 200, json.dumps(body).encode("utf-8")
+                if path.endswith("/workloads"):
+                    return 200, json.dumps({"items": []}).encode("utf-8")
+                raise AssertionError(f"Unexpected lightweight status GET on {tag}: {path}")
+
+            return _req
+
+        fed.manager.api_request = MagicMock(side_effect=_make_req("mgr"))  # type: ignore[method-assign]
+        fed.workers["worker-01"].api_request = MagicMock(side_effect=_make_req("w1"))  # type: ignore[method-assign]
+        fed.workers["worker-02"].api_request = MagicMock(side_effect=_make_req("w2"))  # type: ignore[method-assign]
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            snap = query_multikueue_status(
+                fed,
+                include_kueue_workloads=True,
+                workload_namespaces=["ai-lab"],
+                include_clusterqueues=False,
+                include_jobsets=False,
+                preloaded_manager_workloads=mgr_wls,
+                preloaded_worker_workloads={"worker-01": w1_wls},
+                executor=pool,
+            )
+
+        # Zero GETs on manager, only /pods on preloaded worker-01, only /workloads+/pods on worker-02.
+        self.assertEqual(api_paths["mgr"], [])
+        self.assertEqual(len(api_paths["w1"]), 1)
+        self.assertTrue(api_paths["w1"][0].endswith("/pods"))
+        self.assertEqual(len(api_paths["w2"]), 2)
+        self.assertFalse(any("clusterqueues" in p or "jobsets" in p for ps in api_paths.values() for p in ps))
+        self.assertEqual(snap.manager_status.workloads_finished, 1)
+        self.assertEqual(snap.manager_status.workloads_admitted, 1)
+        self.assertEqual(snap.finished_by_worker["worker-01"], 1)
+        self.assertEqual(snap.worker_statuses["worker-01"].workloads_admitted, 1)
+        self.assertEqual(snap.worker_statuses["worker-01"].pods_running, 1)
 
 
 if __name__ == "__main__":

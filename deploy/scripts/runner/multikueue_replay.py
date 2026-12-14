@@ -126,6 +126,8 @@ CLUSTER_OUTAGE_ANNOTATION = "kueue-optimizer.gke.io/cluster-outage"
 # when Kueue deletes and re-creates a Workload under the same name and must not end the replay early.
 VANISHED_WORKLOAD_GRACE_SEC = 10.0
 _MAX_APPLY_BATCH_CHUNK = 200
+# Worst-case recovery transition: scale (30s) + rollout status (95s) + ensure_kwok_connection (60s) + margin.
+_OUTAGE_EXIT_JOIN_TIMEOUT_SEC = 190.0
 
 # (namespace, kind, applied name, incarnation_index); legacy 3-tuples without incarnation are also accepted.
 _OwnerKey = tuple[str, str, str, int] | tuple[str, str, str]
@@ -177,9 +179,10 @@ class _ClusterProgress:
         self.finished |= finished_now
         self.vanished_assumed_finished.difference_update(finished_now)
 
+        active_init = self.finite_init - self.cancelled_init - self.resubmitted_init
         used_wl_keys: set[_WorkloadKey] = {
             (o[0], wn) for o, wn in self.workload_of.items() if wn
-        } | set(self.finite_init)
+        } | active_init
 
         for owner in self.submitted:
             if owner in self.workload_of or owner in self.cancelled:
@@ -199,9 +202,12 @@ class _ClusterProgress:
                 )
             if wl_name:
                 self.workload_of[owner] = wl_name
-                used_wl_keys.add((ns, wl_name))
+                bound_key = (ns, wl_name)
+                used_wl_keys.add(bound_key)
+                if bound_key in present and bound_key not in finished_now:
+                    self.finished.discard(bound_key)
+                    self.vanished_assumed_finished.discard(bound_key)
 
-        active_init = self.finite_init - self.cancelled_init - self.resubmitted_init
         tracked = active_init | {
             (owner[0], wl_name)
             for owner, wl_name in self.workload_of.items()
@@ -230,6 +236,7 @@ def _poll_workloads_detailed(
     *,
     fast_fail: bool = False,
     timeout: float = 5.0,
+    raw_workloads_out: list[list[dict[str, Any]]] | None = None,
 ) -> tuple[set[_WorkloadKey], dict[tuple[str, str, str], str], set[_WorkloadKey], set[_WorkloadKey]] | None:
     """List a chamber's Workloads as `(finished, workload_by_owner, present, evicted)`; None on failure."""
     wl_list_path = (
@@ -248,6 +255,8 @@ def _poll_workloads_detailed(
         workloads = c_mgr.list_items(wl_list_path)
     if workloads is None:
         return None
+    if raw_workloads_out is not None:
+        raw_workloads_out.append(workloads)
     ns_filter = set(namespaces)
     finished: set[_WorkloadKey] = set()
     evicted: set[_WorkloadKey] = set()
@@ -327,32 +336,48 @@ def _build_queue_trackers(bundle: ScenarioBundle) -> _QueueTrackers:
 
 
 def _close_apiserver_pf(w_mgr: ChamberManager) -> None:
-    """Close any open localhost port-forward to `svc/kwok-kube-apiserver` on `w_mgr`."""
+    """Close any open localhost port-forward and tracked keep-alive sockets on `w_mgr`."""
     lock = getattr(w_mgr, "_pf_lock", None)
     if lock is not None:
         lock.acquire()
     try:
         proc = getattr(w_mgr, "_apiserver_pf_proc", None)
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
+        if proc is not None:
+            reap_fn = getattr(w_mgr, "_terminate_and_reap_proc", None)
+            if callable(reap_fn):
+                reap_fn(proc)
+            elif proc.poll() is None:
                 try:
-                    proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=2)
                 except Exception:
-                    pass
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+            for pipe_name in ("stdout", "stderr"):
+                pipe = getattr(proc, pipe_name, None)
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
         if hasattr(w_mgr, "_apiserver_pf_proc"):
             w_mgr._apiserver_pf_proc = None
-        tls_local = getattr(w_mgr, "_tls_local", None)
-        if tls_local is not None:
-            conn = getattr(tls_local, "conn", None)
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                tls_local.conn = None
+        close_conns = getattr(w_mgr, "_close_https_conns", None)
+        if callable(close_conns):
+            close_conns()
+        else:
+            tls_local = getattr(w_mgr, "_tls_local", None)
+            if tls_local is not None:
+                conn = getattr(tls_local, "conn", None)
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    tls_local.conn = None
     finally:
         if lock is not None:
             lock.release()
@@ -433,6 +458,8 @@ def _simulate_worker_cluster_outage(
         return
     if not down:
         w_mgr.host_kubectl(["-n", ns, "scale", "deployment/kwok-kube-apiserver", "--replicas=1"], timeout=30.0)
+        if is_stop_requested is not None and is_stop_requested():
+            return
         rollout_proc = _run_interruptible_kubectl(
             ["kubectl", "-n", ns, "rollout", "status", "--timeout=90s", "deployment/kwok-kube-apiserver"],
             timeout_sec=95.0,
@@ -470,11 +497,19 @@ def _simulate_worker_cluster_outage(
 
     outage_epoch = time.time()
     was_offline = False
+    had_prev_snapshot = False
+    prev_snapshot: dict[str, Any] | None = None
+    wrote_snapshot = False
 
     def _begin_outage() -> None:
-        nonlocal was_offline
+        nonlocal was_offline, had_prev_snapshot, prev_snapshot
         was_offline = cluster_name in offline_workers
+        had_prev_snapshot = cluster_name in cached_snapshots
+        prev_snapshot = cached_snapshots.get(cluster_name)
         if not was_offline:
+            # Mark offline BEFORE snapshot capture so the main replay loop immediately stops issuing
+            # reconnecting writes against this worker while it is draining into an outage.
+            offline_workers.add(cluster_name)
             if worker_outage_epochs is not None:
                 worker_outage_epochs[cluster_name] = outage_epoch
             if worker_outage_intervals is not None:
@@ -485,6 +520,7 @@ def _simulate_worker_cluster_outage(
     def _abort_outage() -> None:
         if was_offline:
             return
+        offline_workers.discard(cluster_name)
         if worker_outage_epochs is not None and worker_outage_epochs.get(cluster_name) == outage_epoch:
             worker_outage_epochs.pop(cluster_name, None)
         if worker_outage_intervals is not None:
@@ -493,13 +529,13 @@ def _simulate_worker_cluster_outage(
                 ivs.pop()
             if not ivs:
                 worker_outage_intervals.pop(cluster_name, None)
+        if wrote_snapshot:
+            if had_prev_snapshot:
+                cached_snapshots[cluster_name] = prev_snapshot
+            else:
+                cached_snapshots.pop(cluster_name, None)
 
     _with_lock(_begin_outage)
-
-    def _rollback_outage() -> None:
-        if not was_offline:
-            offline_workers.discard(cluster_name)
-        _abort_outage()
 
     try:
         if not was_offline:
@@ -508,16 +544,19 @@ def _simulate_worker_cluster_outage(
             snap = w_mgr.capture_cluster_saturation_snapshot(eval_epoch=outage_epoch, fast_fail=True, timeout=10.0)
             if snap is not None:
                 snap.setdefault("capturedAtEpoch", outage_epoch)
-                _with_lock(lambda: cached_snapshots.__setitem__(cluster_name, snap))
+
+                def _store_snapshot() -> None:
+                    nonlocal wrote_snapshot
+                    cached_snapshots[cluster_name] = snap
+                    wrote_snapshot = True
+
+                _with_lock(_store_snapshot)
         if is_stop_requested is not None and is_stop_requested():
             _with_lock(_abort_outage)
             return
-        # Mark the worker offline before its apiserver goes away so the replay loop stops issuing
-        # reconnecting API calls against it while it is scaled down.
-        _with_lock(lambda: offline_workers.add(cluster_name))
         w_mgr.host_kubectl(["-n", ns, "scale", "deployment/kwok-kube-apiserver", "--replicas=0"], timeout=30.0)
     except BaseException:
-        _with_lock(_rollback_outage)
+        _with_lock(_abort_outage)
         raise
     _close_apiserver_pf(w_mgr)
     # Wait for the kwok-kube-apiserver Pod to terminate so remote watches close cleanly.
@@ -612,9 +651,15 @@ def _count_t0_workloads_and_pods(
     if t0_state is not None and (t0_state.t0_workload_count > 0 or t0_state.t0_pod_count > 0):
         return t0_state.t0_workload_count, t0_state.t0_pod_count
     has_mgr_nodes = bool(mk_bundle.management.nodes)
-    wl_count = len(mk_bundle.initial_links) + (len(mk_bundle.management.initial_deployments) if has_mgr_nodes else 0)
+    mgr_local_iwls = mk_bundle.management_local_initial_workloads if has_mgr_nodes else []
+    wl_count = (
+        len(mk_bundle.initial_links)
+        + len(mgr_local_iwls)
+        + (len(mk_bundle.management.initial_deployments) if has_mgr_nodes else 0)
+    )
     pod_count = (
         sum(len(lk.source_iwl.pods) for lk in mk_bundle.initial_links)
+        + sum(len(w.pods) for w in mgr_local_iwls)
         + (sum(d.admitted_replicas for d in mk_bundle.management.initial_deployments) if has_mgr_nodes else 0)
         + (len(mk_bundle.management.initial_pods) if has_mgr_nodes else 0)
     )
@@ -706,16 +751,40 @@ class _MultiKueueReplaySession:
         }
         self.any_finite_init = any(prog.finite_init for prog in self.progress.values())
 
-        # Index worker-local initial workloads for explicit t0 deletion and eviction resubmission.
+        # Index initial workloads (plus multi-chunk sibling groups) for explicit t0 deletion and eviction resubmission.
         self.initial_wl_by_key: dict[str, dict[_WorkloadKey, InitialWorkloadPodGroup]] = {}
+        self.initial_wl_siblings_by_key: dict[str, dict[_WorkloadKey, list[_WorkloadKey]]] = {}
         self.local_resubmit_wl_by_key: dict[str, dict[_WorkloadKey, InitialWorkloadPodGroup]] = {}
         self.active_initial_wls: dict[str, list[InitialWorkloadPodGroup]] = {}
         for key, bundle in self.bundles.items():
             self.initial_wl_by_key[key] = {(w.namespace, w.workload_name): w for w in bundle.initial_workloads}
-            self.active_initial_wls[key] = list(bundle.initial_workloads)
+            chunk_groups: dict[tuple[str, str, str, str], list[InitialWorkloadPodGroup]] = {}
+            for w in bundle.initial_workloads:
+                if w.chunk_count > 1:
+                    g_key = (w.namespace, w.owner_kind, w.owner_name, w.scraped_workload_name)
+                    chunk_groups.setdefault(g_key, []).append(w)
+            siblings_map: dict[_WorkloadKey, list[_WorkloadKey]] = {}
+            for group in chunk_groups.values():
+                ordered = sorted(group, key=lambda c: c.chunk_index)
+                sib_keys = [(c.namespace, c.workload_name) for c in ordered]
+                for sk in sib_keys:
+                    siblings_map[sk] = sib_keys
+            self.initial_wl_siblings_by_key[key] = siblings_map
+
             if key == MANAGEMENT_CLUSTER_KEY:
+                dropped_mgr_local = (
+                    set()
+                    if bundle.nodes
+                    else {(w.namespace, w.workload_name) for w in mk_bundle.management_local_initial_workloads}
+                )
+                self.active_initial_wls[key] = [
+                    w
+                    for w in bundle.initial_workloads
+                    if (w.namespace, w.workload_name) not in dropped_mgr_local
+                ]
                 self.local_resubmit_wl_by_key[key] = {}
             else:
+                self.active_initial_wls[key] = list(bundle.initial_workloads)
                 wb = mk_bundle.workers[key]
                 self.local_resubmit_wl_by_key[key] = {
                     (w.namespace, w.workload_name): w
@@ -778,7 +847,10 @@ class _MultiKueueReplaySession:
         self.default_serving_settle_wall_sec = max(5.0, raw_span / max(1e-6, float(speedup)) + 5.0)
 
         self._poll_pool: ThreadPoolExecutor | None = None
+        self._last_polled_workloads: dict[str, list[dict[str, Any]]] = {}
+        self._last_poll_mono: float = 0.0
         self._state_lock = threading.Lock()
+        self._pending_down_counts: dict[str, int] = {}
         self._worker_outage_locks: dict[str, threading.Lock] = {}
         self._last_outage_thread_by_worker: dict[str, threading.Thread] = {}
         self._outage_threads: list[threading.Thread] = []
@@ -800,16 +872,28 @@ class _MultiKueueReplaySession:
 
     def _resolve_init_wl_key(self, key: str, wl_key: _WorkloadKey) -> _WorkloadKey:
         if key == MANAGEMENT_CLUSTER_KEY:
-            return self.mgr_t0_live_workload_by_synthetic.get(wl_key, wl_key)
+            direct = self.mgr_t0_live_workload_by_synthetic.get(wl_key)
+            if direct is not None:
+                return direct
+            for sib_key in self.initial_wl_siblings_by_key.get(key, {}).get(wl_key, ()):
+                mapped = self.mgr_t0_live_workload_by_synthetic.get(sib_key)
+                if mapped is not None:
+                    return mapped
         return wl_key
 
     def _offline_snapshot(self) -> set[str]:
         with self._state_lock:
-            return set(self.offline_workers)
+            return set(self.offline_workers) | {
+                w for w, cnt in self._pending_down_counts.items() if cnt > 0
+            }
 
     def _down_snapshot(self) -> set[str]:
         with self._state_lock:
-            return set(self.offline_workers) | set(self.unreachable_workers)
+            return (
+                set(self.offline_workers)
+                | set(self.unreachable_workers)
+                | {w for w, cnt in self._pending_down_counts.items() if cnt > 0}
+            )
 
     def _has_in_flight_outages(self) -> bool:
         self._outage_threads = [t for t in self._outage_threads if t.is_alive()]
@@ -1020,26 +1104,30 @@ class _MultiKueueReplaySession:
             str,
             bool,
             tuple[set[_WorkloadKey], dict[tuple[str, str, str], str], set[_WorkloadKey], set[_WorkloadKey]] | None,
+            list[dict[str, Any]] | None,
             Exception | None,
         ]:
             key, prog, is_worker = entry
+            raw_box: list[list[dict[str, Any]]] = []
             try:
                 observed = _poll_workloads_detailed(
                     self.chambers[key],
                     prog.namespaces,
                     fast_fail=is_worker,
                     timeout=5.0,
+                    raw_workloads_out=raw_box,
                 )
             except Exception as exc:
-                return key, is_worker, None, exc
-            return key, is_worker, observed, None
+                return key, is_worker, None, None, exc
+            return key, is_worker, observed, (raw_box[0] if raw_box else None), None
 
         if len(targets) > 1:
             results = list(self._get_poll_pool().map(_poll_one, targets))
         else:
             results = [_poll_one(t) for t in targets]
 
-        for key, is_worker, observed, exc in results:
+        polled_raw: dict[str, list[dict[str, Any]]] = {}
+        for key, is_worker, observed, raw_wls, exc in results:
             if exc is not None:
                 if not is_worker:
                     raise exc
@@ -1059,6 +1147,8 @@ class _MultiKueueReplaySession:
                 continue
             with self._state_lock:
                 self.unreachable_workers.discard(key)
+            if raw_wls is not None:
+                polled_raw[key] = raw_wls
             finished, by_owner, present, evicted = observed
             prog = self.progress[key]
             prog.observe(finished, by_owner, present, now)
@@ -1066,6 +1156,9 @@ class _MultiKueueReplaySession:
             if is_worker:
                 self._resubmit_evicted_local_t0(key, present, finished, evicted, wall_elapsed)
             self._drain_deferred_offline_deletes(wall_elapsed, only_key=key)
+
+        self._last_polled_workloads = polled_raw
+        self._last_poll_mono = now
 
         # Strip t0-completion-hold from any replacement or next-wave Pod spawned after t0 by a
         # finite paired t0 Job/JobSet template (e.g., mk28/mk30 TAS hot-swap replacement pods).
@@ -1102,9 +1195,9 @@ class _MultiKueueReplaySession:
                 _unhold_one(active_template_workers[0])
 
     def _has_online_deferred_deletes(self) -> bool:
-        offline_now = self._offline_snapshot()
+        down_now = self._down_snapshot()
         return any(
-            bool(deletes) and key not in offline_now
+            bool(deletes) and key not in down_now
             for key, deletes in self.deferred_offline_deletes.items()
         )
 
@@ -1118,21 +1211,21 @@ class _MultiKueueReplaySession:
         keys = [only_key] if only_key is not None else sorted(self.deferred_offline_deletes)
         drained_any = False
         for key in keys:
-            if key in self._offline_snapshot():
+            if key in self._down_snapshot():
                 continue
             pending_deletes = self.deferred_offline_deletes.get(key)
             if not pending_deletes:
                 continue
             self.deferred_offline_deletes[key] = []
             for idx_d, d_ev in enumerate(pending_deletes):
-                if key in self._offline_snapshot():
+                if key in self._down_snapshot():
                     self.deferred_offline_deletes.setdefault(key, []).extend(pending_deletes[idx_d:])
                     break
                 if pending_create_names is None:
                     self._execute_delete(key, d_ev, wall_elapsed)
                 else:
                     self._execute_delete(key, d_ev, wall_elapsed, pending_create_names=pending_create_names)
-                if key not in self._offline_snapshot():
+                if key not in self._down_snapshot():
                     drained_any = True
         return drained_any
 
@@ -1146,6 +1239,15 @@ class _MultiKueueReplaySession:
         wall_elapsed = self._elapsed()
         offline_set = self._offline_snapshot()
         down_set = self._down_snapshot()
+        fresh_polled = (
+            self._last_polled_workloads
+            if (self._last_poll_mono > 0.0 and (time.monotonic() - self._last_poll_mono) < 2.0)
+            else {}
+        )
+        pre_mgr_wls = fresh_polled.get(MANAGEMENT_CLUSTER_KEY)
+        pre_wrk_wls = {
+            k: v for k, v in fresh_polled.items() if k != MANAGEMENT_CLUSTER_KEY and k not in down_set
+        }
         try:
             snap = query_multikueue_status(
                 self.federation,
@@ -1154,6 +1256,11 @@ class _MultiKueueReplaySession:
                 workload_namespaces=self.all_workload_namespaces,
                 fast_fail=True,
                 request_timeout=3.0,
+                include_clusterqueues=False,
+                include_jobsets=False,
+                preloaded_manager_workloads=pre_mgr_wls,
+                preloaded_worker_workloads=pre_wrk_wls or None,
+                executor=self._get_poll_pool(),
             )
         except Exception:
             print(f"  [t={wall_elapsed:6.1f}s] Polling MultiKueue federation ({note or 'in progress'})...", flush=True)
@@ -1193,6 +1300,11 @@ class _MultiKueueReplaySession:
             return
         w_lock = self._worker_outage_locks.setdefault(cluster_name, threading.Lock())
         prev_thread = self._last_outage_thread_by_worker.get(cluster_name)
+        if down:
+            # Mark pending-down synchronously on the main thread before spawning so zero main-thread
+            # writes can race with the background outage transition before `_begin_outage` runs.
+            with self._state_lock:
+                self._pending_down_counts[cluster_name] = self._pending_down_counts.get(cluster_name, 0) + 1
 
         def _worker_task() -> None:
             try:
@@ -1200,7 +1312,11 @@ class _MultiKueueReplaySession:
                     # threading.Lock gives no acquisition order, so each transition waits for the
                     # previously launched one of the same worker.
                     prev_thread.join()
+                if self.stop_requested or self._loop_exited:
+                    return
                 with w_lock:
+                    if self.stop_requested or self._loop_exited:
+                        return
                     _simulate_worker_cluster_outage(
                         self.federation,
                         cluster_name,
@@ -1217,6 +1333,14 @@ class _MultiKueueReplaySession:
             except BaseException as exc:
                 with self._state_lock:
                     self._outage_errors.append(exc)
+            finally:
+                if down:
+                    with self._state_lock:
+                        rem = self._pending_down_counts.get(cluster_name, 0) - 1
+                        if rem > 0:
+                            self._pending_down_counts[cluster_name] = rem
+                        else:
+                            self._pending_down_counts.pop(cluster_name, None)
 
         t = threading.Thread(
             target=_worker_task,
@@ -1247,7 +1371,7 @@ class _MultiKueueReplaySession:
                     return None
                 wb = self.mk_bundle.workers.get(ie.name)
                 if wb is not None and ie.manifest:
-                    ensure_multikueue_cluster_kubeconfig(ie.manifest, wb.secret_name)
+                    ensure_multikueue_cluster_kubeconfig(ie.manifest, wb.secret_name, force_secret_name=True)
 
         if key in self._offline_snapshot():
             print(
@@ -1337,6 +1461,8 @@ class _MultiKueueReplaySession:
                     flush=True,
                 )
                 return
+            if inc_key in self.cancelled_unsubmitted_keys[key]:
+                return
             unsubmitted_match = any(
                 item.namespace == del_ev.namespace
                 and item.object_kind == del_ev.object_kind
@@ -1355,7 +1481,7 @@ class _MultiKueueReplaySession:
                 )
                 return
 
-        if key in self._offline_snapshot():
+        if key in self._down_snapshot():
             self.deferred_offline_deletes.setdefault(key, []).append(del_ev)
             print(
                 f"  ~ [t={wall_elapsed:.2f}s wall / {key}] Deferred deleting {del_ev.object_kind} "
@@ -1366,16 +1492,39 @@ class _MultiKueueReplaySession:
 
         if del_ev.initial_workload_name:
             synth_key = (del_ev.namespace, del_ev.initial_workload_name)
+            sibling_synth_keys = self.initial_wl_siblings_by_key.get(key, {}).get(synth_key) or [synth_key]
             live_key = self._resolve_init_wl_key(key, synth_key)
             prog = self.progress[key]
-            prog.cancelled_init.add(live_key)
-            prog.resubmitted_init.add(live_key)
-            if live_key != synth_key:
-                prog.cancelled_init.add(synth_key)
-                prog.resubmitted_init.add(synth_key)
-            parent_info = self.mgr_t0_parent_by_synthetic.get(synth_key) if key == MANAGEMENT_CLUSTER_KEY else None
+            keys_to_remove: set[_WorkloadKey] = {synth_key, live_key}
+            live_keys_to_delete: list[_WorkloadKey] = []
+            for sk in sibling_synth_keys:
+                lk = self._resolve_init_wl_key(key, sk)
+                for wl_key in (lk, sk):
+                    prog.cancelled_init.add(wl_key)
+                    prog.resubmitted_init.add(wl_key)
+                    prog.finished.discard(wl_key)
+                    prog.vanished_assumed_finished.discard(wl_key)
+                    prog.seen.discard(wl_key)
+                    prog.absent_since.pop(wl_key, None)
+                keys_to_remove.add(sk)
+                keys_to_remove.add(lk)
+                if lk not in live_keys_to_delete:
+                    live_keys_to_delete.append(lk)
+
+            parent_info = None
+            if key == MANAGEMENT_CLUSTER_KEY:
+                for sk in sibling_synth_keys:
+                    parent_info = self.mgr_t0_parent_by_synthetic.get(sk)
+                    if parent_info is not None:
+                        break
             if parent_info is not None:
                 parent_kind, parent_name = parent_info
+                iwl_primary = self.initial_wl_by_key[key].get(synth_key)
+                parent_api_ver = (
+                    str((iwl_primary.raw_parent_manifest or {}).get("apiVersion") or "")
+                    if iwl_primary is not None
+                    else ""
+                )
                 has_future_parent = any(
                     item.namespace == del_ev.namespace
                     and str((item.manifest.get("metadata") or {}).get("name") or item.name) == parent_name
@@ -1385,7 +1534,7 @@ class _MultiKueueReplaySession:
                     del_ev,
                     object_kind=parent_kind,
                     manifest_kind=parent_kind,
-                    manifest_api_version="",
+                    manifest_api_version=parent_api_ver,
                     applied_name=parent_name,
                     name=parent_name,
                 )
@@ -1394,26 +1543,32 @@ class _MultiKueueReplaySession:
                     parent_del_ev,
                     wait_gone=(del_ev.delete_reason == "before_recreate" or has_future_parent),
                 )
+                self.chambers[key].api_delete(
+                    f"{KUEUE_API}/namespaces/{live_key[0]}/workloads/{live_key[1]}",
+                    ignore_not_found=True,
+                )
             else:
-                iwl = self.initial_wl_by_key[key].get(synth_key)
-                if iwl is not None:
-                    for p_spec in iwl.pods:
-                        pm_name = str((p_spec.manifest.get("metadata") or {}).get("name") or p_spec.name)
-                        checked_api_request(
-                            self.chambers[key],
-                            "DELETE",
-                            f"/api/v1/namespaces/{del_ev.namespace}/pods/{pm_name}?gracePeriodSeconds=0",
-                            ignore_not_found=True,
-                            context=f"Delete t0 Pod '{del_ev.namespace}/{pm_name}'",
-                        )
-            self.chambers[key].api_delete(
-                f"{KUEUE_API}/namespaces/{live_key[0]}/workloads/{live_key[1]}",
-                ignore_not_found=True,
-            )
+                for sk in sibling_synth_keys:
+                    iwl = self.initial_wl_by_key[key].get(sk)
+                    if iwl is not None:
+                        for p_spec in iwl.pods:
+                            pm_name = str((p_spec.manifest.get("metadata") or {}).get("name") or p_spec.name)
+                            checked_api_request(
+                                self.chambers[key],
+                                "DELETE",
+                                f"/api/v1/namespaces/{del_ev.namespace}/pods/{pm_name}?gracePeriodSeconds=0",
+                                ignore_not_found=True,
+                                context=f"Delete t0 Pod '{del_ev.namespace}/{pm_name}'",
+                            )
+                for lk in live_keys_to_delete:
+                    self.chambers[key].api_delete(
+                        f"{KUEUE_API}/namespaces/{lk[0]}/workloads/{lk[1]}",
+                        ignore_not_found=True,
+                    )
             self.active_initial_wls[key] = [
                 w
                 for w in self.active_initial_wls[key]
-                if (w.namespace, w.workload_name) not in (synth_key, live_key)
+                if (w.namespace, w.workload_name) not in keys_to_remove
             ]
             print(
                 f"  - [t={wall_elapsed:.2f}s wall / {key}] Deleted t0 initial Workload "
@@ -1526,15 +1681,23 @@ class _MultiKueueReplaySession:
         is_main = threading.current_thread() is threading.main_thread()
         old_sigint: Any = None
         old_sigterm: Any = None
+        old_sighup: Any = None
         installed_sigint = False
         installed_sigterm = False
+        installed_sighup = False
+        sighup_sig = getattr(signal, "SIGHUP", None)
         if is_main:
             old_sigint = signal.signal(signal.SIGINT, _handle_signal)
             installed_sigint = True
             try:
                 old_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
                 installed_sigterm = True
+                if sighup_sig is not None:
+                    old_sighup = signal.signal(sighup_sig, _handle_signal)
+                    installed_sighup = True
             except BaseException:
+                if installed_sigterm:
+                    signal.signal(signal.SIGTERM, old_sigterm)
                 signal.signal(signal.SIGINT, old_sigint)
                 raise
 
@@ -1721,7 +1884,7 @@ class _MultiKueueReplaySession:
                 time.sleep(min(max(0.01, min(wake_candidates)), 1.0))
         finally:
             self._loop_exited = True
-            join_deadline = time.monotonic() + 65.0
+            join_deadline = time.monotonic() + _OUTAGE_EXIT_JOIN_TIMEOUT_SEC
             for t in list(self._outage_threads):
                 t.join(timeout=max(0.0, join_deadline - time.monotonic()))
             still_running = [t.name for t in self._outage_threads if t.is_alive()]
@@ -1738,6 +1901,8 @@ class _MultiKueueReplaySession:
                 signal.signal(signal.SIGINT, old_sigint)
             if installed_sigterm:
                 signal.signal(signal.SIGTERM, old_sigterm)
+            if installed_sighup and sighup_sig is not None:
+                signal.signal(sighup_sig, old_sighup)
 
         if self.skipped_count:
             print(
@@ -2321,15 +2486,9 @@ def _execute_run(
     worker_outage_epochs: dict[str, float] = {}
     worker_outage_intervals: dict[str, list[tuple[float, float | None]]] = {}
 
-    # Convert SIGTERM outside the replay loop into KeyboardInterrupt so finally blocks always run.
-    def _outer_sigterm(_signum: int, _frame: Any) -> None:
-        raise KeyboardInterrupt("Received SIGTERM")
-
-    is_main = threading.current_thread() is threading.main_thread()
-    old_outer_sigterm: Any = None
-    if is_main:
-        old_outer_sigterm = signal.signal(signal.SIGTERM, _outer_sigterm)
-    try:
+    # Convert SIGTERM/SIGHUP outside the replay loop into SystemExit(128+sig) so finally blocks run
+    # cleanly and exit codes match standard POSIX signal conventions (143 for SIGTERM, 129 for SIGHUP).
+    with termination_signal_handlers():
         with managed_multikueue_chambers(
             federation,
             skip_deploy=args.skip_chamber_deploy,
@@ -2414,9 +2573,6 @@ def _execute_run(
             finally:
                 if args.no_cleanup and offline_workers:
                     _restore_simulated_outage_workers(federation, offline_workers)
-    finally:
-        if is_main:
-            signal.signal(signal.SIGTERM, old_outer_sigterm)
 
     if args.no_cleanup:
         address_args = _chamber_address_args(args, raw_argv=raw_argv)

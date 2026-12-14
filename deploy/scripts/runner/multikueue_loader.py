@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace as dc_replace
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -41,11 +40,13 @@ from chamber.multikueue import (
     RESERVED_WORKER_CLUSTER_NAMES,
     MultiKueueTopology,
     MultiKueueWorkerSpec,
+    _default_worker_secret_name,
+    _manager_chamber_namespace,
+    _worker_chamber_namespace,
     allocate_federation_ports,
 )
 from chamber.parsers import (
     parse_k8s_quantity,
-    sanitize_k8s_name,
 )
 from chamber.scenario import InterruptedDurationOverride
 from chamber.yaml_utils import load_jsonl_events
@@ -114,45 +115,6 @@ def ensure_multikueue_cluster_kubeconfig(
     return doc
 
 
-def _default_worker_secret_name(cluster_name: str) -> str:
-    """Return a valid <= 63-char DNS-label Secret name for a worker cluster."""
-    candidate = f"multikueue-{cluster_name}-kubeconfig"
-    if len(candidate) <= 63 and "." not in candidate:
-        return validate_dns_label(candidate, f"worker '{cluster_name}' secret name")
-    digest = hashlib.sha256(cluster_name.encode("utf-8")).hexdigest()[:8]
-    short_base = sanitize_k8s_name(cluster_name, max_len=44)
-    return validate_dns_label(f"mk-{short_base}-{digest}-kc", f"worker '{cluster_name}' secret name")
-
-
-def _manager_chamber_namespace(prefix: str) -> str:
-    """Return a valid <= 63-char DNS-label chamber namespace for the management cluster."""
-    raw = f"{prefix}-mgr"
-    if len(raw) <= 63:
-        return validate_dns_label(raw, "manager namespace")
-    digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:8]
-    # Reserve `-<8-char-digest>-mgr` (13 chars) -> max 50 chars for truncated prefix.
-    short_p = sanitize_k8s_name(prefix, max_len=63 - 1 - len(digest) - 4)
-    return validate_dns_label(f"{short_p}-{digest}-mgr", "manager namespace")
-
-
-def _worker_chamber_namespace(prefix: str, cluster_name: str) -> str:
-    """Return a valid <= 63-char DNS-label chamber namespace for `cluster_name`."""
-    raw = f"{prefix}-{cluster_name}"
-    if len(raw) <= 63 and "." not in raw:
-        return validate_dns_label(raw, f"worker '{cluster_name}' chamber namespace")
-    if len(prefix) > 52:
-        # `len(prefix) > 52` leaves < 1 char for cluster_name alongside `-<c>-<8-char-digest>`.
-        # Hash `(prefix, cluster_name)` and shorten `prefix` so the result is always <= 63 chars.
-        digest = hashlib.sha256(f"{prefix}/{cluster_name}".encode("utf-8")).hexdigest()[:8]
-        eff_prefix = sanitize_k8s_name(prefix, max_len=40)
-    else:
-        digest = hashlib.sha256(cluster_name.encode("utf-8")).hexdigest()[:8]
-        eff_prefix = prefix
-    max_cluster_part = max(1, 63 - len(eff_prefix) - 1 - 1 - len(digest))
-    short_c = sanitize_k8s_name(cluster_name, max_len=max_cluster_part)
-    return validate_dns_label(f"{eff_prefix}-{short_c}-{digest}", f"worker '{cluster_name}' chamber namespace")
-
-
 @dataclass(frozen=True)
 class ChamberAddress:
     """Where one cluster of a MultiKueue scenario lives: trace directory, host namespace, and localhost ports."""
@@ -206,6 +168,8 @@ class MultiKueueScenarioBundle:
     worker_order: list[str]
     topology: MultiKueueTopology
     initial_links: list[InitialMultiKueueWorkloadLink] = field(default_factory=list)
+    # t0 Kueue workloads targeting a non-MultiKueue management ClusterQueue (only bootstrapped if management has nodes).
+    management_local_initial_workloads: list[InitialWorkloadPodGroup] = field(default_factory=list)
     global_t0_epoch: float = 0.0
     global_effective_start_epoch: float = 0.0
     global_t_end_epoch: float = 0.0
@@ -456,6 +420,8 @@ def _match_initial_links(
     worker_bundles: dict[str, ScenarioBundle],
     worker_order: list[str],
     default_origin: str,
+    *,
+    mgmt_local_out: list[InitialWorkloadPodGroup] | None = None,
 ) -> tuple[list[InitialMultiKueueWorkloadLink], dict[str, set[tuple[str, str]]]]:
     """Link each MultiKueue management t0 workload to its worker counterpart.
 
@@ -570,6 +536,8 @@ def _match_initial_links(
             == MULTIKUEUE_CONTROLLER_NAME
         )
         if not is_mk_managed:
+            if mgmt_local_out is not None:
+                mgmt_local_out.extend(m_chunks)
             continue
 
         target_worker = raw_assigned if raw_assigned in worker_bundles else ""
@@ -743,8 +711,13 @@ def load_multikueue_scenario_bundle(
 
     mk_raw_cfg = mgr_bundle.kueue_configuration.multikueue_raw if mgr_bundle.kueue_configuration else None
     mgr_origin = str((mk_raw_cfg or {}).get("origin") or "").strip() or DEFAULT_MULTIKUEUE_ORIGIN
+    mgmt_local_iwls: list[InitialWorkloadPodGroup] = []
     initial_links, linked_worker_keys = _match_initial_links(
-        mgr_bundle, wrk_bundles, worker_order, default_origin=mgr_origin
+        mgr_bundle,
+        wrk_bundles,
+        worker_order,
+        default_origin=mgr_origin,
+        mgmt_local_out=mgmt_local_iwls,
     )
 
     worker_specs: list[MultiKueueWorkerSpec] = []
@@ -844,6 +817,7 @@ def load_multikueue_scenario_bundle(
         worker_order=worker_order,
         topology=topology,
         initial_links=initial_links,
+        management_local_initial_workloads=mgmt_local_iwls,
         global_t0_epoch=global_t0_epoch,
         global_effective_start_epoch=global_eff_start,
         global_t_end_epoch=max((b.t_end_epoch for b in bundles.values()), default=global_t0_epoch),
