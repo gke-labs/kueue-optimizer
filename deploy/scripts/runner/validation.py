@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import copy
 import math
 from pathlib import Path
 from typing import Any
+
+from chamber.extensions import AdmissionCheckAttachRule
 
 from chamber.constants import (
     CONTRACT_EVENT_TYPES,
@@ -437,6 +440,75 @@ def _filter_cq_admission_checks(
     return sorted(set(stripped))
 
 
+def attach_cq_admission_checks(
+    cq_doc: dict[str, Any],
+    rules: Sequence[AdmissionCheckAttachRule],
+) -> list[str]:
+    """Attach matching AdmissionCheck rules to a ClusterQueue's `spec.admissionChecksStrategy`."""
+    if not rules or not isinstance(cq_doc, dict):
+        return []
+    cq_name = str(((cq_doc.get("metadata") or {}).get("name")) or "").strip()
+    cq_spec = cq_doc.setdefault("spec", {})
+    if not isinstance(cq_spec, dict):
+        return []
+
+    cq_flavors: set[str] = set()
+    for rg in cq_spec.get("resourceGroups") or []:
+        if not isinstance(rg, dict):
+            continue
+        for flv in rg.get("flavors") or []:
+            if isinstance(flv, dict) and flv.get("name"):
+                cq_flavors.add(str(flv["name"]))
+
+    applicable: list[tuple[str, list[str]]] = []
+    for rule in rules:
+        if rule.cluster_queues and cq_name not in rule.cluster_queues:
+            continue
+        matched_flavors: list[str] = []
+        if rule.on_flavors:
+            matched_flavors = [f for f in rule.on_flavors if f in cq_flavors]
+            if not matched_flavors:
+                continue
+        applicable.append((rule.name, matched_flavors))
+
+    if not applicable:
+        return []
+
+    legacy_ac = cq_spec.pop("admissionChecks", None)
+    # Normalize alias if present, preferring standard v1beta2 `admissionChecksStrategy`.
+    alias_acs = cq_spec.pop("admissionCheckStrategy", None)
+    acs = cq_spec.get("admissionChecksStrategy")
+    if not isinstance(acs, dict):
+        acs = dict(alias_acs) if isinstance(alias_acs, dict) else {}
+        cq_spec["admissionChecksStrategy"] = acs
+    entries = acs.get("admissionChecks")
+    if not isinstance(entries, list):
+        entries = []
+        acs["admissionChecks"] = entries
+
+    seen_names: set[str] = {
+        str(e.get("name") or "") for e in entries if isinstance(e, dict) and e.get("name")
+    }
+    if isinstance(legacy_ac, list):
+        for raw_name in legacy_ac:
+            ac_n = str(raw_name or "").strip()
+            if ac_n and ac_n not in seen_names:
+                entries.append({"name": ac_n})
+                seen_names.add(ac_n)
+
+    attached: list[str] = []
+    for ac_name, matched_flavors in applicable:
+        if ac_name in seen_names:
+            continue
+        new_entry: dict[str, Any] = {"name": ac_name}
+        if matched_flavors:
+            new_entry["onFlavors"] = list(matched_flavors)
+        entries.append(new_entry)
+        seen_names.add(ac_name)
+        attached.append(ac_name)
+    return attached
+
+
 def _prepare_kueue_or_ns_doc(
     obj: dict[str, Any],
     override_namespace: str | None = None,
@@ -457,10 +529,10 @@ def _prepare_kueue_or_ns_doc(
         doc.pop("spec", None)
     elif kind == "ClusterQueue":
         cq_spec = doc.setdefault("spec", {})
-        if not preserve_multikueue:
-            _filter_cq_admission_checks(doc, None)
-        elif allowed_admission_checks is not None:
+        if allowed_admission_checks is not None:
             _filter_cq_admission_checks(doc, allowed_admission_checks)
+        elif not preserve_multikueue:
+            _filter_cq_admission_checks(doc, None)
         if override_queueing_strategy:
             cq_spec["queueingStrategy"] = override_queueing_strategy
         if override_cq_fair_sharing_preemption:

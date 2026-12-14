@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from chamber.constants import DEFAULT_FAIR_SHARING_PREEMPTION_STRATEGIES
+from chamber.extensions import ChamberExtensionSpec
 from chamber.manifests import AdmissionFairSharingConfig, WaitForPodsReadyConfig
 from chamber.parsers import calc_summary_stats, format_duration_hms, parse_k8s_quantity
 from chamber.scenario import DEFAULT_INTERRUPTED_DURATION_MULTIPLIER, extract_workflow_pods_and_requests
@@ -242,6 +244,7 @@ def _print_timeline_and_index(
     fair_sharing_strategies: tuple[str, ...] | None = None,
     admission_fair_sharing: AdmissionFairSharingConfig | None = None,
     config_from_scenario: bool = False,
+    extensions: Sequence[ChamberExtensionSpec] = (),
 ) -> None:
     idx = bundle.exec_index
     durations = [
@@ -307,6 +310,17 @@ def _print_timeline_and_index(
         print("  AdmissionFairSharing      : disabled [from scenario Configuration]")
     if wait_for_pods_ready and (not wait_for_pods_ready.enabled or wait_for_pods_ready.configured):
         print(f"  WaitForPodsReady Config   : {wait_for_pods_ready.summary_str()}")
+    if extensions:
+        ext_parts: list[str] = []
+        for ext in extensions:
+            ac_names = sorted(
+                set(ext.admission_check_names)
+                | set(ext.admission_check_policy.preserve_names)
+                | set(ext.admission_check_policy.attached_check_names)
+            )
+            ac_tag = f" [AdmissionChecks: {', '.join(ac_names)}]" if ac_names else ""
+            ext_parts.append(f"{ext.name} ({len(ext.deployment_names)} dep(s), {len(ext.crd_names)} CRD(s){ac_tag})")
+        print(f"  Chamber Extensions        : {'; '.join(ext_parts)}")
     print("")
     print("  [1] TEST CASE LENGTH & TIMELINE")
     print(f"      Scenario Start (t0)   : {bundle.t0_iso}")
@@ -651,6 +665,7 @@ def print_scenario_outline(
     fair_sharing_strategies: tuple[str, ...] | None = None,
     admission_fair_sharing: AdmissionFairSharingConfig | None = None,
     config_from_scenario: bool = False,
+    extensions: Sequence[ChamberExtensionSpec] = (),
 ) -> None:
     """Print a detailed description of the test case: length, execution-time index, nodes & initial usage, queues, and workflows."""
     cq_docs = [d for d in bundle.prereq_and_queue_docs if d.get("kind") == "ClusterQueue"]
@@ -692,6 +707,7 @@ def print_scenario_outline(
         fair_sharing_strategies=fair_sharing_strategies,
         admission_fair_sharing=admission_fair_sharing,
         config_from_scenario=config_from_scenario,
+        extensions=extensions,
     )
     _print_nodes_and_initial_usage(bundle, node_summary, init_usage)
     _print_queues_section(cq_docs, lq_docs, rf_docs, topo_docs, cohort_docs, queue_load)
