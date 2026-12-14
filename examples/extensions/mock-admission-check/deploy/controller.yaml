@@ -1,0 +1,623 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-admission-check-metrics
+  labels:
+    app.kubernetes.io/name: mock-admission-check
+spec:
+  selector:
+    app.kubernetes.io/component: mock-admission-check-controller
+  ports:
+  - name: metrics
+    port: 8080
+    targetPort: 8080
+    protocol: TCP
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mock-admission-check-code
+data:
+  controller.py: |
+    #!/usr/bin/env python3
+    # Copyright 2026 Google LLC
+    #
+    # Licensed under the Apache License, Version 2.0 (the "License");
+    # you may not use this file except in compliance with the License.
+    # You may obtain a copy of the License at
+    #
+    #     http://www.apache.org/licenses/LICENSE-2.0
+    #
+    # Unless required by applicable law or agreed to in writing, software
+    # distributed under the License is distributed on an "AS IS" BASIS,
+    # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    # See the License for the specific language governing permissions and
+    # limitations under the License.
+
+    """Self-contained mock Kueue AdmissionCheck extension controller using Python stdlib only."""
+
+    from __future__ import annotations
+
+    import base64
+    from datetime import datetime, timezone
+    import hashlib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import os
+    from pathlib import Path
+    import re
+    import signal
+    import ssl
+    import sys
+    import threading
+    import time
+    from typing import Any
+    import urllib.error
+    import urllib.request
+
+    CONTROLLER_NAME = os.environ.get("CONTROLLER_NAME", "mock-ac.kueue-optimizer.gke.io/controller").strip()
+    CHECK_DELAY_SEC = max(0.0, float(os.environ.get("CHECK_DELAY_MS", "50")) / 1000.0)
+    POLL_INTERVAL_SEC = max(0.05, float(os.environ.get("POLL_INTERVAL_MS", "100")) / 1000.0)
+    LISTEN_PORT = int(os.environ.get("METRICS_PORT", "8080"))
+    TICKET_LABEL_UID = "mock.kueue-optimizer.gke.io/workload-uid"
+    TICKET_ANNOTATION_KEY = "mock-ac.kueue-optimizer.gke.io/ticket"
+    FIELD_MANAGER = "mock-admission-check-controller"
+
+    _STOP_EVENT = threading.Event()
+    _STATE_LOCK = threading.Lock()
+    _METRICS: dict[str, int] = {
+        "checks_ready_total": 0,
+        "tickets_created_total": 0,
+        "tickets_deleted_total": 0,
+        "reconcile_errors_total": 0,
+        "active_tickets": 0,
+        "ready": 0,
+    }
+
+
+    def _inc_metric(key: str, delta: int = 1) -> None:
+        with _STATE_LOCK:
+            _METRICS[key] = int(_METRICS.get(key, 0)) + delta
+
+
+    def _set_metric(key: str, value: int) -> None:
+        with _STATE_LOCK:
+            _METRICS[key] = value
+
+
+    def _now_rfc3339() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+    def _load_kube_client_config() -> tuple[str, ssl.SSLContext]:
+        kc_path = Path(os.environ.get("KUBECONFIG", "/etc/kubernetes/pki/kubeconfig"))
+        kc_text = kc_path.read_text(encoding="utf-8")
+        m_srv = re.search(r"^\s*server:\s*(\S+)", kc_text, flags=re.MULTILINE)
+        if not m_srv:
+            raise RuntimeError(f"Missing server URL in {kc_path}")
+        server_url = m_srv.group(1).rstrip("/")
+
+        cert_dir = Path("/tmp/kube-certs")
+        cert_dir.mkdir(parents=True, exist_ok=True)
+
+        def _extract_b64_or_fallback(field: str, fallback: Path, out_name: str) -> Path:
+            m = re.search(rf"^\s*{re.escape(field)}:\s*([A-Za-z0-9+/=]+)", kc_text, flags=re.MULTILINE)
+            out_path = cert_dir / out_name
+            if m:
+                out_path.write_bytes(base64.b64decode(m.group(1)))
+            else:
+                out_path.write_bytes(fallback.read_bytes())
+            return out_path
+
+        ca_file = _extract_b64_or_fallback(
+            "certificate-authority-data", Path("/etc/kubernetes/pki/ca.crt"), "ca.crt"
+        )
+        crt_file = _extract_b64_or_fallback(
+            "client-certificate-data", Path("/etc/kubernetes/pki/admin.crt"), "client.crt"
+        )
+        key_file = _extract_b64_or_fallback(
+            "client-key-data", Path("/etc/kubernetes/pki/admin.key"), "client.key"
+        )
+
+        ctx = ssl.create_default_context(cafile=str(ca_file))
+        ctx.load_cert_chain(certfile=str(crt_file), keyfile=str(key_file))
+        return server_url, ctx
+
+
+    class KubeClient:
+        def __init__(self, server_url: str, ssl_ctx: ssl.SSLContext) -> None:
+            self.server_url = server_url
+            self.opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ssl_ctx),
+            )
+
+        def request(
+            self,
+            method: str,
+            path: str,
+            body: dict[str, Any] | None = None,
+            *,
+            content_type: str = "application/json",
+            timeout: float = 15.0,
+        ) -> tuple[int, dict[str, Any]]:
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"Accept": "application/json"}
+            if data is not None:
+                headers["Content-Type"] = content_type
+            req = urllib.request.Request(
+                f"{self.server_url}{path}",
+                data=data,
+                headers=headers,
+                method=method,
+            )
+            try:
+                with self.opener.open(req, timeout=timeout) as resp:
+                    raw = resp.read()
+                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                    return int(resp.status), parsed if isinstance(parsed, dict) else {}
+            except urllib.error.HTTPError as err:
+                raw = err.read()
+                try:
+                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                except Exception:
+                    parsed = {"message": raw.decode("utf-8", errors="replace")}
+                return int(err.code), parsed if isinstance(parsed, dict) else {}
+
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            with _STATE_LOCK:
+                snap = dict(_METRICS)
+            if self.path == "/healthz":
+                self._send(200, "text/plain", "ok\n")
+            elif self.path == "/readyz":
+                if snap.get("ready"):
+                    self._send(200, "text/plain", "ok\n")
+                else:
+                    self._send(503, "text/plain", "not ready\n")
+            elif self.path == "/metrics":
+                lines = [
+                    "# HELP mock_ac_checks_ready_total Total Workload AdmissionChecks marked Ready.",
+                    "# TYPE mock_ac_checks_ready_total counter",
+                    f"mock_ac_checks_ready_total {snap['checks_ready_total']}",
+                    "# HELP mock_ac_tickets_created_total Total MockTicket CRs created.",
+                    "# TYPE mock_ac_tickets_created_total counter",
+                    f"mock_ac_tickets_created_total {snap['tickets_created_total']}",
+                    "# HELP mock_ac_tickets_deleted_total Total MockTicket CRs deleted.",
+                    "# TYPE mock_ac_tickets_deleted_total counter",
+                    f"mock_ac_tickets_deleted_total {snap['tickets_deleted_total']}",
+                    "# HELP mock_ac_reconcile_errors_total Total controller reconcile errors.",
+                    "# TYPE mock_ac_reconcile_errors_total counter",
+                    f"mock_ac_reconcile_errors_total {snap['reconcile_errors_total']}",
+                    "# HELP mock_ac_active_tickets Current number of active MockTicket CRs.",
+                    "# TYPE mock_ac_active_tickets gauge",
+                    f"mock_ac_active_tickets {snap['active_tickets']}",
+                ]
+                self._send(200, "text/plain; version=0.0.4; charset=utf-8", "\n".join(lines) + "\n")
+            else:
+                self._send(404, "text/plain", "not found\n")
+
+        def _send(self, code: int, content_type: str, body: str) -> None:
+            payload = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+
+    def _ticket_name(wl_name: str, ac_name: str) -> str:
+        raw = f"{wl_name}-{ac_name}"
+        cleaned = re.sub(r"[^a-z0-9-]", "-", raw.lower()).strip("-") or "ticket"
+        suffix = hashlib.sha256(f"{wl_name}/{ac_name}".encode("utf-8")).hexdigest()[:6]
+        prefix = cleaned[:55].rstrip("-") or "ticket"
+        return f"{prefix}-{suffix}"
+
+
+    def _cond_is_true(obj: dict[str, Any], cond_type: str) -> bool:
+        for cond in (obj.get("status") or {}).get("conditions") or []:
+            if isinstance(cond, dict) and cond.get("type") == cond_type and cond.get("status") == "True":
+                return True
+        return False
+
+
+    def _reconcile_admission_checks(client: KubeClient) -> set[str]:
+        st, data = client.request("GET", "/apis/kueue.x-k8s.io/v1beta2/admissionchecks")
+        if st != 200:
+            raise RuntimeError(f"GET admissionchecks failed (HTTP {st}): {data}")
+        owned: set[str] = set()
+        now = _now_rfc3339()
+        for ac in data.get("items") or []:
+            if not isinstance(ac, dict):
+                continue
+            meta = ac.get("metadata") or {}
+            ac_name = str(meta.get("name") or "")
+            spec = ac.get("spec") or {}
+            if spec.get("controllerName") != CONTROLLER_NAME or meta.get("deletionTimestamp"):
+                continue
+            owned.add(ac_name)
+            gen = int(meta.get("generation") or 1)
+            active_cond = next(
+                (
+                    c
+                    for c in ((ac.get("status") or {}).get("conditions") or [])
+                    if isinstance(c, dict) and c.get("type") == "Active"
+                ),
+                None,
+            )
+            if (
+                active_cond
+                and active_cond.get("status") == "True"
+                and int(active_cond.get("observedGeneration") or 0) == gen
+            ):
+                continue
+            ltt = (
+                active_cond.get("lastTransitionTime")
+                if active_cond and active_cond.get("status") == "True"
+                else now
+            )
+            patch_doc = {
+                "apiVersion": "kueue.x-k8s.io/v1beta2",
+                "kind": "AdmissionCheck",
+                "metadata": {"name": ac_name},
+                "status": {
+                    "conditions": [
+                        {
+                            "type": "Active",
+                            "status": "True",
+                            "observedGeneration": gen,
+                            "lastTransitionTime": ltt,
+                            "reason": "Active",
+                            "message": "Mock admission check controller is active",
+                        }
+                    ]
+                },
+            }
+            p_st, p_resp = client.request(
+                "PATCH",
+                f"/apis/kueue.x-k8s.io/v1beta2/admissionchecks/{ac_name}/status"
+                f"?fieldManager={FIELD_MANAGER}&force=true",
+                patch_doc,
+                content_type="application/apply-patch+yaml",
+            )
+            if not (200 <= p_st < 300) and p_st != 404:
+                raise RuntimeError(f"PATCH AdmissionCheck/{ac_name} status failed (HTTP {p_st}): {p_resp}")
+        return owned
+
+
+    def _reconcile_workloads(
+        client: KubeClient,
+        owned_checks: set[str],
+        pending_since: dict[tuple[str, str], float],
+    ) -> None:
+        st_wl, data_wl = client.request("GET", "/apis/kueue.x-k8s.io/v1beta2/workloads")
+        if st_wl != 200:
+            raise RuntimeError(f"GET workloads failed (HTTP {st_wl}): {data_wl}")
+        st_tk, data_tk = client.request("GET", "/apis/mock.kueue-optimizer.gke.io/v1alpha1/mocktickets")
+        if st_tk != 200:
+            raise RuntimeError(f"GET mocktickets failed (HTTP {st_tk}): {data_tk}")
+
+        tickets_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        active_tickets_count = 0
+        for tk in data_tk.get("items") or []:
+            if not isinstance(tk, dict):
+                continue
+            tm = tk.get("metadata") or {}
+            if not tm.get("deletionTimestamp"):
+                active_tickets_count += 1
+            t_key = (str(tm.get("namespace") or "default"), str(tm.get("name") or ""))
+            if t_key[1]:
+                tickets_by_key[t_key] = tk
+
+        _set_metric("active_tickets", active_tickets_count)
+        expected_ticket_keys: set[tuple[str, str]] = set()
+        now_mono = time.monotonic()
+
+        for wl in data_wl.get("items") or []:
+            if not isinstance(wl, dict):
+                continue
+            wm = wl.get("metadata") or {}
+            wl_ns = str(wm.get("namespace") or "default")
+            wl_name = str(wm.get("name") or "")
+            wl_uid = str(wm.get("uid") or "")
+            wl_rv = str(wm.get("resourceVersion") or "")
+            wl_spec = wl.get("spec") or {}
+
+            eligible = (
+                not wm.get("deletionTimestamp")
+                and wl_spec.get("active", True) is not False
+                and _cond_is_true(wl, "QuotaReserved")
+                and not _cond_is_true(wl, "Finished")
+                and not _cond_is_true(wl, "Evicted")
+                and not _cond_is_true(wl, "Preempted")
+            )
+            if not eligible or not owned_checks:
+                continue
+
+            ac_states = (wl.get("status") or {}).get("admissionChecks") or []
+            for ac_state in ac_states:
+                if not isinstance(ac_state, dict):
+                    continue
+                ac_name = str(ac_state.get("name") or "")
+                if ac_name not in owned_checks:
+                    continue
+                tk_name = _ticket_name(wl_name, ac_name)
+                tk_key = (wl_ns, tk_name)
+                state_val = str(ac_state.get("state") or "")
+                if state_val in ("Ready", "Pending"):
+                    expected_ticket_keys.add(tk_key)
+                if state_val != "Pending":
+                    pending_since.pop(tk_key, None)
+                    continue
+
+                if tk_key not in tickets_by_key:
+                    tk_doc = {
+                        "apiVersion": "mock.kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "MockTicket",
+                        "metadata": {
+                            "name": tk_name,
+                            "namespace": wl_ns,
+                            "labels": {TICKET_LABEL_UID: wl_uid},
+                            "ownerReferences": [
+                                {
+                                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                                    "kind": "Workload",
+                                    "name": wl_name,
+                                    "uid": wl_uid,
+                                    "controller": True,
+                                    "blockOwnerDeletion": False,
+                                }
+                            ],
+                        },
+                        "spec": {
+                            "workloadName": wl_name,
+                            "admissionCheck": ac_name,
+                        },
+                    }
+                    c_st, c_resp = client.request(
+                        "POST",
+                        f"/apis/mock.kueue-optimizer.gke.io/v1alpha1/namespaces/{wl_ns}/mocktickets",
+                        tk_doc,
+                    )
+                    if 200 <= c_st < 300:
+                        tickets_by_key[tk_key] = c_resp
+                        pending_since[tk_key] = now_mono
+                        _inc_metric("tickets_created_total")
+                    elif c_st != 409:
+                        raise RuntimeError(
+                            f"POST MockTicket/{wl_ns}/{tk_name} failed (HTTP {c_st}): {c_resp}"
+                        )
+                    continue
+
+                tk_obj = tickets_by_key[tk_key]
+                if (tk_obj.get("metadata") or {}).get("deletionTimestamp"):
+                    continue
+
+                started = pending_since.setdefault(tk_key, now_mono)
+                if (now_mono - started) < CHECK_DELAY_SEC:
+                    continue
+
+                if not ((tk_obj.get("status") or {}).get("ready") is True):
+                    tk_st_patch = {
+                        "apiVersion": "mock.kueue-optimizer.gke.io/v1alpha1",
+                        "kind": "MockTicket",
+                        "metadata": {"name": tk_name, "namespace": wl_ns},
+                        "status": {
+                            "ready": True,
+                            "phase": "Ready",
+                            "message": f"Prepared ticket for {wl_name}",
+                        },
+                    }
+                    s_st, s_resp = client.request(
+                        "PATCH",
+                        f"/apis/mock.kueue-optimizer.gke.io/v1alpha1/namespaces/{wl_ns}/mocktickets/{tk_name}/status"
+                        f"?fieldManager={FIELD_MANAGER}&force=true",
+                        tk_st_patch,
+                        content_type="application/apply-patch+yaml",
+                    )
+                    if not (200 <= s_st < 300) and s_st != 404:
+                        raise RuntimeError(
+                            f"PATCH MockTicket/{wl_ns}/{tk_name} status failed (HTTP {s_st}): {s_resp}"
+                        )
+
+                ps_updates = [
+                    {
+                        "name": str(ps.get("name") or "main"),
+                        "annotations": {TICKET_ANNOTATION_KEY: tk_name},
+                    }
+                    for ps in (wl_spec.get("podSets") or [])
+                    if isinstance(ps, dict) and ps.get("name")
+                ]
+                wl_patch = {
+                    "apiVersion": "kueue.x-k8s.io/v1beta2",
+                    "kind": "Workload",
+                    "metadata": {
+                        "name": wl_name,
+                        "namespace": wl_ns,
+                        "resourceVersion": wl_rv,
+                    },
+                    "status": {
+                        "admissionChecks": [
+                            {
+                                "name": ac_name,
+                                "state": "Ready",
+                                "lastTransitionTime": _now_rfc3339(),
+                                "message": f"MockTicket {tk_name} is ready",
+                                **({"podSetUpdates": ps_updates} if ps_updates else {}),
+                            }
+                        ]
+                    },
+                }
+                w_st, w_resp = client.request(
+                    "PATCH",
+                    f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{wl_ns}/workloads/{wl_name}/status"
+                    f"?fieldManager={FIELD_MANAGER}&force=true",
+                    wl_patch,
+                    content_type="application/apply-patch+yaml",
+                )
+                if 200 <= w_st < 300:
+                    _inc_metric("checks_ready_total")
+                    pending_since.pop(tk_key, None)
+                elif w_st not in (404, 409):
+                    raise RuntimeError(
+                        f"PATCH Workload/{wl_ns}/{wl_name} status failed (HTTP {w_st}): {w_resp}"
+                    )
+
+        for tk_key, tk_obj in tickets_by_key.items():
+            tm = tk_obj.get("metadata") or {}
+            if tm.get("deletionTimestamp"):
+                continue
+            if tk_key not in expected_ticket_keys:
+                d_st, d_resp = client.request(
+                    "DELETE",
+                    f"/apis/mock.kueue-optimizer.gke.io/v1alpha1/namespaces/{tk_key[0]}/mocktickets/{tk_key[1]}",
+                )
+                pending_since.pop(tk_key, None)
+                if 200 <= d_st < 300:
+                    _inc_metric("tickets_deleted_total")
+                elif d_st != 404:
+                    raise RuntimeError(
+                        f"DELETE MockTicket/{tk_key[0]}/{tk_key[1]} failed (HTTP {d_st}): {d_resp}"
+                    )
+
+
+    def main() -> int:
+        def _handle_sig(_signum: int, _frame: Any) -> None:
+            _STOP_EVENT.set()
+
+        signal.signal(signal.SIGTERM, _handle_sig)
+        signal.signal(signal.SIGINT, _handle_sig)
+
+        server = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), _Handler)
+        t_http = threading.Thread(target=server.serve_forever, daemon=True)
+        t_http.start()
+
+        server_url, ssl_ctx = _load_kube_client_config()
+        client = KubeClient(server_url, ssl_ctx)
+        pending_since: dict[tuple[str, str], float] = {}
+        print(
+            f"mock-admission-check-controller started (controllerName={CONTROLLER_NAME}, "
+            f"checkDelayMs={int(CHECK_DELAY_SEC * 1000)}, port={LISTEN_PORT})",
+            flush=True,
+        )
+
+        while not _STOP_EVENT.is_set():
+            try:
+                owned_checks = _reconcile_admission_checks(client)
+                _reconcile_workloads(client, owned_checks, pending_since)
+                _set_metric("ready", 1)
+            except Exception as exc:
+                _inc_metric("reconcile_errors_total")
+                print(f"reconcile error: {exc}", file=sys.stderr, flush=True)
+            _STOP_EVENT.wait(POLL_INTERVAL_SEC)
+
+        server.shutdown()
+        return 0
+
+
+    if __name__ == "__main__":
+        sys.exit(main())
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-admission-check-controller
+  labels:
+    app.kubernetes.io/component: mock-admission-check-controller
+    app.kubernetes.io/name: mock-admission-check
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: mock-admission-check-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: mock-admission-check-controller
+        app.kubernetes.io/name: mock-admission-check
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: controller
+        image: mirror.gcr.io/library/python:3.12-slim
+        imagePullPolicy: IfNotPresent
+        command:
+        - python3
+        - /app/controller.py
+        env:
+        - name: PYTHONDONTWRITEBYTECODE
+          value: "1"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: CHECK_DELAY_MS
+          value: "50"
+        ports:
+        - name: metrics
+          containerPort: 8080
+          protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 6
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8080
+          initialDelaySeconds: 2
+          periodSeconds: 3
+          timeoutSeconds: 5
+          failureThreshold: 15
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 250m
+            memory: 256Mi
+        volumeMounts:
+        - name: code
+          mountPath: /app
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: code
+        configMap:
+          name: mock-admission-check-code
+      - name: tmp
+        emptyDir: {}
+      terminationGracePeriodSeconds: 5

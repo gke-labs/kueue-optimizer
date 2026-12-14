@@ -32,6 +32,7 @@ on:
       - ".github/workflows/e2e-kind.yml"
       - ".github/actions/**"
       - "deploy/**"
+      - "examples/extensions/**"
       - "scraper/**"
       - "Makefile"
       - "pyproject.toml"
@@ -217,6 +218,50 @@ jobs:
           )
           assert not ns_check.stdout.strip(), f"Leftover chamber namespace(s) after st96: {ns_check.stdout}"
           print(f"OK: st96 verified (evictions={m_ev.group(1)}, zero leaks, dictionary mode 0600).")
+          PY
+
+      - name: Run mock AdmissionCheck extension E2E (st96 preemption and re-admission)
+        run: |
+          set -euo pipefail
+
+          python3 deploy/scripts/testrunner.py \
+            testscenarios/self-tests/st96-full-anonymization-cohort-reclaim \
+            --extension examples/extensions/mock-admission-check \
+            --resource-profile small \
+            --namespace kueue-optimizer-e2e-ext-st96 \
+            --port 16596 \
+            2>&1 | tee "${DIAG_DIR}/ext-st96.log"
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          log_text = Path(os.environ["DIAG_DIR"], "ext-st96.log").read_text(encoding="utf-8")
+          assert "Chamber Extensions      : mock-admission-check" in log_text, "Expected Chamber Extensions summary line"
+          assert "Workflows Submitted     : 12/12" in log_text, "Expected 12/12 submitted workflows in ext-st96"
+          assert "finished=12" in log_text, "Expected finished=12 workloads in ext-st96"
+          assert "failed=0" in log_text, "Expected failed=0 pods in ext-st96"
+          assert "Control Plane Health" not in log_text, "Unexpected control plane health issue in ext-st96"
+          m_ev = re.search(r"Total Evictions\s*\|\s*kueue_evicted_workloads_total\s*\|\s*(\d+)", log_text)
+          assert m_ev and int(m_ev.group(1)) >= 1, f"Expected Cohort reclaim eviction(s) in ext-st96, match={m_ev}"
+          m_rec = re.search(r"Total Reclaims\s*\|\s*kueue_preempted_workloads_total\s*\|\s*(\d+)", log_text)
+          assert m_rec and int(m_rec.group(1)) >= 1, f"Expected >=1 Cohort reclaim in ext-st96, match={m_rec}"
+          sec3 = log_text.split("=== 4. Catalog Metrics Not Emitted", 1)[0]
+          sec4 = log_text.split("=== 4. Catalog Metrics Not Emitted", 1)[1] if "=== 4. Catalog Metrics Not Emitted" in log_text else ""
+          assert "checks_wait_" in sec3 and "kueue_admission_checks_wait_time_seconds" not in sec4, (
+              "Expected kueue_admission_checks_wait_time_seconds to be emitted in Section 3"
+          )
+
+          ns_check = subprocess.run(
+              ["kubectl", "get", "ns", "-l", "kueue-optimizer.gke.io/chamber=true", "-o", "name"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          assert not ns_check.stdout.strip(), f"Leftover chamber namespace(s) after ext-st96: {ns_check.stdout}"
+          print(f"OK: ext-st96 verified (evictions={m_ev.group(1)}, reclaims={m_rec.group(1)}).")
           PY
 
       - name: Collect cluster diagnostics on failure

@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import math
+import re
 import sys
 
 from chamber.parsers import (  # noqa: F401
@@ -86,6 +87,31 @@ def _parse_pos_float_ann(anns: dict | None, key: str) -> float | None:
     return parse_positive_duration_annotation(anns, key)
 
 
+def _resolve_query_end_epoch(end_epoch: float, query_end_epoch: float) -> float:
+    """Resolve Prometheus query upper bound, padding integer-truncated or omitted epochs to cover fractional scrapes."""
+    if not math.isfinite(query_end_epoch):
+        raise ValueError(f"query_end_epoch ({query_end_epoch}) must be finite.")
+    end_f = float(end_epoch)
+    if query_end_epoch <= 0.0:
+        return end_f + 1.0
+    q_f = float(query_end_epoch)
+    # Pad integer-second scrape timestamps by +1.0s so a scrape at t.850s is never excluded after int() truncation.
+    padded = q_f + 1.0 if q_f.is_integer() else q_f + 0.005
+    return max(end_f, padded)
+
+
+def _build_catalog_promql_selectors(
+    catalog: tuple[MetricSpec, ...] = KUEUE_METRICS_CATALOG,
+) -> tuple[str, str, str]:
+    """Derive batch PromQL range, end-instant, and start-histogram selectors from `KUEUE_METRICS_CATALOG`."""
+    prefixes = sorted({spec.name.split("_", 1)[0] for spec in catalog if "_" in spec.name})
+    prefix_group = "(?:" + "|".join(re.escape(p) for p in (prefixes or ["kueue", "multikueue"])) + ")"
+    range_expr = f'{{__name__=~"{prefix_group}_.*",__name__!~".*_(bucket|sum|count)"}}'
+    end_instant_expr = f'{{__name__=~"{prefix_group}_.*_(bucket|sum|count)|{prefix_group}_.*_total"}}'
+    start_hist_expr = f'{{__name__=~"{prefix_group}_.*_(bucket|sum|count)"}}'
+    return range_expr, end_instant_expr, start_hist_expr
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Print Demo Summary and Kueue Prometheus Metrics Report")
     parser.add_argument("--namespace", required=True, help="Host cluster namespace for the chamber")
@@ -140,7 +166,7 @@ def main() -> int:
     end_dt = datetime.fromtimestamp(args.end_epoch, tz=timezone.utc)
     duration_sec = max(0.0, args.end_epoch - args.start_epoch)
     mins, secs = divmod(int(round(duration_sec)), 60)
-    query_end = args.query_end_epoch if args.query_end_epoch >= args.end_epoch else args.end_epoch
+    query_end = _resolve_query_end_epoch(args.end_epoch, args.query_end_epoch)
 
     print("")
     print("================================================================================")
@@ -182,9 +208,10 @@ def main() -> int:
                 flush=True,
             )
 
+        range_expr, end_instant_expr, start_hist_expr = _build_catalog_promql_selectors()
         print("  [2/4] Fetching Gauge & Counter time-series from Prometheus...", flush=True)
         all_range_series = client.query_range(
-            '{__name__=~"kueue_.*|multikueue_.*",__name__!~".*_(bucket|sum|count)"}',
+            range_expr,
             range_start,
             query_end,
             step=effective_step,
@@ -193,7 +220,7 @@ def main() -> int:
 
         print("  [3/4] Fetching Histogram buckets & counts from Prometheus...", flush=True)
         end_instant_series = client.query_instant(
-            '{__name__=~"kueue_.*_(bucket|sum|count)|(?:kueue|multikueue)_.*_total"}',
+            end_instant_expr,
             query_end,
         )
         end_hist_series: list[dict] = []
@@ -208,7 +235,7 @@ def main() -> int:
         merge_instant_counter_samples(range_by_name, end_counter_series)
 
         start_hist_series = client.query_instant(
-            '{__name__=~"kueue_.*_(bucket|sum|count)"}',
+            start_hist_expr,
             baseline_time,
         )
         start_hist_by_name = index_series_by_name(start_hist_series)
