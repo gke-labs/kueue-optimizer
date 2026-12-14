@@ -54,6 +54,7 @@ from runner.replay import (
     apply_scenario_queues_and_wait,
     cleanup_scenario_workloads,
     release_t0_completion_hold,
+    reset_reused_chamber_workloads,
     run_scenario_replay,
 )
 from runner.validation import (
@@ -105,6 +106,7 @@ __all__ = [
     "preload_scenario_inputs",
     "print_scenario_outline",
     "release_t0_completion_hold",
+    "reset_reused_chamber_workloads",
     "resolve_chamber_controller_config",
     "run_multikueue_testrunner",
     "run_scenario_replay",
