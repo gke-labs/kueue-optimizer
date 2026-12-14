@@ -53,6 +53,13 @@ spec:
           capabilities:
             drop:
             - ALL
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
         volumeMounts:
         - name: pki
           mountPath: /etc/kubernetes/pki

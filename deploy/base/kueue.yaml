@@ -106,10 +106,10 @@ spec:
           httpGet:
             path: /readyz
             port: 8081
-          initialDelaySeconds: 5
-          periodSeconds: 10
+          initialDelaySeconds: 2
+          periodSeconds: 2
           timeoutSeconds: 10
-          failureThreshold: 6
+          failureThreshold: 15
         resources:
           requests:
             cpu: 1350m
@@ -156,8 +156,6 @@ spec:
               name: kueue-crds
           - configMap:
               name: kueue-workloads-crd
-          - configMap:
-              name: jobset-crds
       - name: bootstrap
         configMap:
           name: kueue-bootstrap

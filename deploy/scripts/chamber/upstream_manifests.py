@@ -486,7 +486,7 @@ def transform_jobset_manifests(
     with raw_manifest_path.open("r", encoding="utf-8") as f:
         docs = list(yaml.safe_load_all(f))
 
-    jobsets_crd: dict[str, Any] | None = None
+    jobset_crds: list[dict[str, Any]] = []
     bootstrap_docs: list[dict[str, Any]] = []
     manager_config_str: str | None = None
 
@@ -513,7 +513,7 @@ def transform_jobset_manifests(
 
         if kind == "CustomResourceDefinition" and api_version == "apiextensions.k8s.io/v1":
             _transform_crd(doc, ca_bundle)
-            jobsets_crd = doc
+            jobset_crds.append(doc)
             continue
 
         if kind == "Namespace" and api_version == "v1":
@@ -535,12 +535,18 @@ def transform_jobset_manifests(
 
     if not manager_config_str:
         raise RuntimeError("jobset-manager-config ConfigMap not found in kustomize output")
-    if not jobsets_crd:
+    if not any((d.get("metadata") or {}).get("name") == "jobsets.jobset.x-k8s.io" for d in jobset_crds):
         raise RuntimeError("jobsets.jobset.x-k8s.io CRD not found in kustomize output")
+
+    crds_payload: dict[str, Any] = (
+        jobset_crds[0]
+        if len(jobset_crds) == 1
+        else {"apiVersion": "v1", "kind": "List", "items": jobset_crds}
+    )
 
     Path(out_config_path).write_text(manager_config_str, encoding="utf-8")
     with Path(out_crds_path).open("w", encoding="utf-8") as f:
-        json.dump(jobsets_crd, f, separators=(",", ":"))
+        json.dump(crds_payload, f, separators=(",", ":"))
     with Path(out_bootstrap_path).open("w", encoding="utf-8") as f:
         yaml.safe_dump_all(bootstrap_docs, f, sort_keys=False)
 

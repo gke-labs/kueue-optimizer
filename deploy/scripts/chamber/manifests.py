@@ -556,15 +556,14 @@ def resolve_wait_for_pods_ready_config(
         clamped_unsch_timeout = True
 
     raw_bb_sec = _parse_duration_field(
-        raw_backoff_base, "--wait-for-pods-ready-backoff-base", allow_zero=True, blank_as_none=True
+        raw_backoff_base, "--wait-for-pods-ready-backoff-base", allow_zero=False, blank_as_none=True
     )
     eff_bb_sec: int | None = None
     if raw_bb_sec is not None:
-        if raw_bb_sec > 0:
-            scaled_bb = max(1, int(round(raw_bb_sec / eff_speedup)))
-            if cap_to_duration and max_run_seconds is not None and max_run_seconds > 0:
-                scaled_bb = min(scaled_bb, max(1, int(max_run_seconds * 0.25)))
-            eff_bb_sec = scaled_bb
+        scaled_bb = max(1, int(round(raw_bb_sec / eff_speedup)))
+        if cap_to_duration and max_run_seconds is not None and max_run_seconds > 0:
+            scaled_bb = min(scaled_bb, max(1, int(max_run_seconds * 0.25)))
+        eff_bb_sec = scaled_bb
     elif eff_speedup > 1.0 or (cap_to_duration and max_run_seconds is not None and max_run_seconds > 0):
         # Scale Kueue's default 60s backoffBaseSeconds under --speedup / --duration so retry delays stay
         # proportional to the scaled waitForPodsReady timeout instead of remaining 60s/3600s wall-clock.
@@ -574,17 +573,16 @@ def resolve_wait_for_pods_ready_config(
         eff_bb_sec = scaled_bb
 
     raw_bm_sec = _parse_duration_field(
-        raw_backoff_max, "--wait-for-pods-ready-backoff-max", allow_zero=True, blank_as_none=True
+        raw_backoff_max, "--wait-for-pods-ready-backoff-max", allow_zero=False, blank_as_none=True
     )
     eff_bm_sec: int | None = None
     if raw_bm_sec is not None:
-        if raw_bm_sec > 0:
-            scaled_bm = max(1, int(round(raw_bm_sec / eff_speedup)))
-            if cap_to_duration and max_run_seconds is not None and max_run_seconds > 0:
-                scaled_bm = min(scaled_bm, max(1, int(max_run_seconds * 0.5)))
-            if eff_bb_sec is not None and scaled_bm < eff_bb_sec:
-                scaled_bm = eff_bb_sec
-            eff_bm_sec = scaled_bm
+        scaled_bm = max(1, int(round(raw_bm_sec / eff_speedup)))
+        if cap_to_duration and max_run_seconds is not None and max_run_seconds > 0:
+            scaled_bm = min(scaled_bm, max(1, int(max_run_seconds * 0.5)))
+        if eff_bb_sec is not None and scaled_bm < eff_bb_sec:
+            scaled_bm = eff_bb_sec
+        eff_bm_sec = scaled_bm
     elif eff_bb_sec is not None:
         default_bm = max(eff_bb_sec, int(round(3600.0 / eff_speedup)))
         if cap_to_duration and max_run_seconds is not None and max_run_seconds > 0:
@@ -807,7 +805,13 @@ def parse_feature_gates_arg(raw: str | dict[str, bool] | None) -> dict[str, bool
     if raw is None:
         return {}
     if isinstance(raw, dict):
-        return {str(k): bool(v) for k, v in raw.items() if str(k).strip()}
+        out_dict: dict[str, bool] = {}
+        for k, v in raw.items():
+            k_clean = str(k).strip()
+            if not k_clean:
+                raise ValueError(f"Invalid empty feature gate name in --kueue-feature-gates: {raw!r}")
+            out_dict[k_clean] = bool(v)
+        return out_dict
     out: dict[str, bool] = {}
     for item in str(raw).split(","):
         tok = item.strip()
@@ -817,6 +821,8 @@ def parse_feature_gates_arg(raw: str | dict[str, bool] | None) -> dict[str, bool
             raise ValueError(f"Invalid --kueue-feature-gates entry {tok!r}: expected FeatureName=true|false")
         k, v = tok.split("=", 1)
         k_clean = k.strip()
+        if not k_clean:
+            raise ValueError(f"Invalid --kueue-feature-gates entry {tok!r}: empty feature gate name")
         v_clean = v.strip().lower()
         if v_clean in ("true", "1", "yes"):
             out[k_clean] = True
@@ -862,13 +868,15 @@ def parse_afs_resource_weights(
         for k, v in raw.items():
             rk = str(k).strip()
             if not rk:
-                continue
+                raise ValueError(f"Invalid empty resource key in {field_desc}: {raw!r}")
+            if isinstance(v, bool):
+                raise ValueError(f"Invalid boolean weight in {field_desc}[{rk!r}]={v!r}")
             try:
                 val = float(v)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"Invalid numeric weight in {field_desc}[{rk!r}]={v!r}") from exc
-            if val < 0:
-                raise ValueError(f"Negative weight in {field_desc}[{rk!r}]={val}: must be >= 0")
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"Invalid weight in {field_desc}[{rk!r}]={val}: must be a finite number >= 0")
             out[rk] = val
         return out
     for tok in str(raw).split(","):
@@ -879,12 +887,14 @@ def parse_afs_resource_weights(
             raise ValueError(f"Invalid {field_desc} entry {item!r}: expected <resource>=<non-negative-float>")
         rk, rv = item.split("=", 1)
         rk_clean = rk.strip()
+        if not rk_clean:
+            raise ValueError(f"Invalid {field_desc} entry {item!r}: empty resource name")
         try:
             val = float(rv.strip())
         except ValueError as exc:
             raise ValueError(f"Invalid numeric weight in {field_desc} entry {item!r}") from exc
-        if val < 0:
-            raise ValueError(f"Negative weight in {field_desc} entry {item!r}: must be >= 0")
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"Invalid weight in {field_desc} entry {item!r}: must be a finite number >= 0")
         out[rk_clean] = val
     return out
 
@@ -1768,6 +1778,23 @@ def patch_chamber_resource_profile(base_dst: Path, resource_profile: str) -> Non
                             eff_val = str(lim_val)
                     requests[res_key] = eff_val
                 resources["requests"] = requests
+                # Scale Go soft memory limit (GOMEMLIMIT) proportionally when memory requests are shrunk
+                # (e.g. kwok-kube-apiserver 256Mi request -> 205MiB GOMEMLIMIT) so strict Autopilot/cgroup
+                # classes that enforce limits == requests do not OOMKill with a 7GiB Go GC threshold.
+                env_list = container.get("env")
+                req_mem = requests.get("memory")
+                if isinstance(env_list, list) and req_mem:
+                    req_mem_gib = parse_k8s_quantity(str(req_mem), "memory")
+                    if req_mem_gib > 0:
+                        target_mib = max(64, int(round(req_mem_gib * 1024.0 * 0.8)))
+                        for env_item in env_list:
+                            if not isinstance(env_item, dict) or env_item.get("name") != "GOMEMLIMIT":
+                                continue
+                            cur_val = str(env_item.get("value") or "").strip()
+                            cur_k8s = cur_val[:-1] if cur_val.endswith("B") else cur_val
+                            cur_gib = parse_k8s_quantity(cur_k8s, "memory") if cur_k8s else 0.0
+                            if cur_gib <= 0 or (cur_gib * 1024.0) > target_mib:
+                                env_item["value"] = f"{target_mib}MiB"
                 changed = True
         if changed:
             yaml_path.write_text(_dump_yaml_docs(docs), encoding="utf-8")

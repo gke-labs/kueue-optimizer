@@ -366,6 +366,150 @@ class PerChamberRegistryUnitTests(unittest.TestCase):
         finally:
             mgr.close()
 
+    def test_cmd_delete_by_digest_connects_registry_and_resolves_port_first(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        import chamber_registry
+
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-del-digest", apiserver_port=16443)
+        seen_urls: list[tuple[str, str]] = []
+        try:
+            def _connect(timeout_sec: float = 45.0) -> str:
+                mgr.registry_port = 31234
+                return "localhost:31234"
+
+            class _FakeResp:
+                def read(self) -> bytes:
+                    return b""
+
+                def __enter__(self) -> _FakeResp:
+                    return self
+
+                def __exit__(self, *_a: object) -> bool:
+                    return False
+
+            fake_opener = mock.Mock()
+            fake_opener.open.side_effect = lambda req, timeout=15.0: (
+                seen_urls.append((req.get_method(), req.full_url)) or _FakeResp()
+            )
+            with (
+                mock.patch.object(mgr, "ensure_registry_connection", side_effect=_connect) as m_conn,
+                mock.patch.object(chamber_registry.urllib.request, "build_opener", return_value=fake_opener),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = chamber_registry._cmd_delete(
+                    mgr,
+                    "kueue@sha256:abcdef0123456789",
+                    run_gc=False,
+                )
+            self.assertEqual(rc, 0)
+            m_conn.assert_called_once_with(timeout_sec=30.0)
+            self.assertEqual(
+                seen_urls,
+                [("DELETE", "http://127.0.0.1:31234/v2/kueue/manifests/sha256:abcdef0123456789")],
+            )
+        finally:
+            mgr.close()
+
+    def test_registry_port_forward_binds_loopback_address(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        import chamber_registry
+
+        seen_cmds: list[list[str]] = []
+        with (
+            mock.patch.object(ChamberManager, "_resolve_cluster_registry_port", return_value=30512),
+            mock.patch.object(
+                chamber_registry.subprocess,
+                "run",
+                side_effect=lambda cmd, **_kw: (
+                    seen_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0)
+                ),
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            rc = chamber_registry.main(
+                ["port-forward", "--namespace", "kueue-optimizer-pf-test", "--registry-port", "30512"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertIn("--address", seen_cmds[0])
+        self.assertIn("127.0.0.1", seen_cmds[0])
+
+    def test_push_and_build_clean_up_ephemeral_local_docker_tags_on_success_and_error(self) -> None:
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-tag-clean", registry_port=30621)
+        mgr._registry_port_resolved = True
+        try:
+            # 1. push_image_to_chamber_registry removes ephemeral tag even when docker push fails.
+            cmds_err: list[list[str]] = []
+
+            def _fail_push(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                cmds_err.append(list(cmd))
+                if cmd[:2] == ["docker", "push"]:
+                    raise subprocess.CalledProcessError(1, cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch("chamber.registry.ensure_docker_available"),
+                mock.patch("chamber.registry.docker_image_exists_locally", return_value=True),
+                mock.patch.object(mgr, "_ensure_registry_staged_or_connected"),
+                mock.patch("chamber.registry.subprocess.run", side_effect=_fail_push),
+                redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    mgr.push_image_to_chamber_registry("my-kueue:dev", repo="kueue", tag="adhoc")
+            self.assertIn(["docker", "tag", "my-kueue:dev", "localhost:30621/kueue:adhoc"], cmds_err)
+            self.assertIn(["docker", "rmi", "localhost:30621/kueue:adhoc"], cmds_err)
+
+            # 2. build_and_push_kueue_image removes ephemeral local build tag after push.
+            cmds_build: list[list[str]] = []
+            with tempfile.TemporaryDirectory() as td:
+                (Path(td) / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+                with (
+                    mock.patch("chamber.registry.ensure_docker_available"),
+                    mock.patch.object(mgr, "_ensure_registry_staged_or_connected"),
+                    mock.patch.object(
+                        mgr,
+                        "push_image_to_chamber_registry",
+                        return_value=("localhost:30621/kueue:adhoc", "sha256:abc"),
+                    ),
+                    mock.patch(
+                        "chamber.registry.subprocess.run",
+                        side_effect=lambda cmd, **_kw: (
+                            cmds_build.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0)
+                        ),
+                    ),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    ref, dig = mgr.build_and_push_kueue_image(td, tag="adhoc")
+                self.assertEqual((ref, dig), ("localhost:30621/kueue:adhoc", "sha256:abc"))
+            self.assertIn(["docker", "rmi", "localhost:30621/kueue:adhoc"], cmds_build)
+        finally:
+            mgr.close()
+
+    def test_resolve_cluster_registry_port_warns_on_kubectl_error(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        mgr = ChamberManager(chamber_namespace="kueue-optimizer-rbac-warn", registry_port=30622)
+        try:
+            err_proc = subprocess.CompletedProcess(["kubectl"], 1, stdout="", stderr="Error from server (Forbidden)\n")
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(mgr, "host_kubectl", return_value=err_proc),
+                redirect_stderr(err_buf),
+            ):
+                port = mgr._resolve_cluster_registry_port(check_cluster=True)
+            self.assertEqual(port, 30622)
+            self.assertIn("WARN:", err_buf.getvalue())
+            self.assertIn("Forbidden", err_buf.getvalue())
+        finally:
+            mgr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

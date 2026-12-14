@@ -98,6 +98,26 @@ patches:
             seccompProfile:
               type: RuntimeDefault
           initContainers:
+          - name: wait-apiserver
+            image: mirror.gcr.io/library/registry:2
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/sh
+            - -c
+            - until nc -z -w 2 kwok-kube-apiserver 6443 2>/dev/null; do sleep 1; done
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 25m
+                memory: 32Mi
+              limits:
+                cpu: 100m
+                memory: 64Mi
           - name: apply-crds
             image: registry.k8s.io/kubectl:v1.36.4
             imagePullPolicy: IfNotPresent
@@ -119,6 +139,9 @@ patches:
               requests:
                 cpu: 50m
                 memory: 64Mi
+              limits:
+                cpu: 200m
+                memory: 128Mi
             volumeMounts:
             - name: pki
               mountPath: /etc/kubernetes/pki
@@ -149,6 +172,9 @@ patches:
               requests:
                 cpu: 50m
                 memory: 64Mi
+              limits:
+                cpu: 200m
+                memory: 128Mi
             volumeMounts:
             - name: pki
               mountPath: /etc/kubernetes/pki
@@ -179,6 +205,9 @@ patches:
               requests:
                 cpu: 50m
                 memory: 64Mi
+              limits:
+                cpu: 200m
+                memory: 128Mi
             volumeMounts:
             - name: pki
               mountPath: /etc/kubernetes/pki
@@ -195,6 +224,75 @@ patches:
               defaultMode: 0444
           - name: tmp
             emptyDir: {}
+- target:
+    kind: Deployment
+    name: ^kueue-controller-manager$
+  patch: |-
+    - op: add
+      path: /spec/template/spec/initContainers/-
+      value:
+        name: wait-jobset-crd
+        image: registry.k8s.io/kubectl:v1.36.4
+        imagePullPolicy: IfNotPresent
+        args:
+        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
+        - --cache-dir=/tmp/kube-cache
+        - wait
+        - --for=create
+        - --for=condition=Established
+        - --timeout=120s
+        - crd/jobsets.jobset.x-k8s.io
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        volumeMounts:
+        - name: pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+- target:
+    kind: Deployment
+    name: ^(kwok-kube-controller-manager|kwok-kube-scheduler)$
+  patch: |-
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: apiserver-wait-consumer
+    spec:
+      template:
+        spec:
+          initContainers:
+          - name: wait-apiserver
+            image: mirror.gcr.io/library/registry:2
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/sh
+            - -c
+            - until nc -z -w 2 kwok-kube-apiserver 6443 2>/dev/null; do sleep 1; done
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 25m
+                memory: 32Mi
+              limits:
+                cpu: 100m
+                memory: 64Mi
 - target:
     kind: Deployment
     name: ^(kwok-kube-apiserver|kwok-kube-controller-manager|kwok-kube-scheduler)$

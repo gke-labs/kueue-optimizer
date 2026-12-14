@@ -295,10 +295,12 @@ def parse_k8s_quantity(raw: Any, resource_name: str = "") -> float:
     - cpu -> cores (1.0 = 1 vCPU)
     - all other resources (pods, GPUs, TPUs, hugepages) -> scalar base units
     """
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return 0.0
     if isinstance(raw, (int, float)):
         val = float(raw)
+        if not math.isfinite(val):
+            return 0.0
         if resource_name in ("memory", "ephemeral-storage"):
             return val / (1024.0**3)
         return val
@@ -323,6 +325,8 @@ def parse_k8s_quantity(raw: Any, resource_name: str = "") -> float:
     try:
         base_val = float(num_str) * factor
     except ValueError:
+        return 0.0
+    if not math.isfinite(base_val):
         return 0.0
 
     if resource_name in ("memory", "ephemeral-storage"):
@@ -357,6 +361,7 @@ def multiply_k8s_quantity_exact(raw: Any, count: int, resource_name: str = "") -
             "u": Decimal("1e-6"),
             "m": Decimal("1e-3"),
             "k": Decimal("1e3"),
+            "K": Decimal("1e3"),
             "M": Decimal("1e6"),
             "G": Decimal("1e9"),
             "T": Decimal("1e12"),

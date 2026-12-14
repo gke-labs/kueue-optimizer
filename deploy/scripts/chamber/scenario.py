@@ -73,18 +73,25 @@ def parse_interrupted_duration_override(
         return None
     if isinstance(raw, InterruptedDurationOverride):
         return raw
+    if isinstance(raw, bool):
+        raise ValueError(f"--interrupted-duration-override must be a duration, not boolean {raw!r}")
     if isinstance(raw, (int, float)):
         val = float(raw)
-        if val <= 0:
-            raise ValueError(f"--interrupted-duration-override must be > 0 (got {raw!r})")
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f"--interrupted-duration-override must be a finite duration > 0 (got {raw!r})")
         return InterruptedDurationOverride(global_duration_sec=val)
     if isinstance(raw, dict):
         parsed_map: dict[str, float] = {}
         for k, v in raw.items():
+            k_clean = str(k).strip()
+            if not k_clean:
+                raise ValueError(f"Empty workload key in --interrupted-duration-override: {raw!r}")
+            if isinstance(v, bool):
+                raise ValueError(f"Invalid boolean duration override for {k!r}: {v!r}")
             dur = float(v) if isinstance(v, (int, float)) else parse_duration_seconds(str(v))
-            if dur is None or dur <= 0:
+            if dur is None or not math.isfinite(dur) or dur <= 0:
                 raise ValueError(f"Invalid duration override for {k!r}: {v!r}")
-            parsed_map[str(k).strip()] = dur
+            parsed_map[k_clean] = dur
         return InterruptedDurationOverride(by_key=parsed_map)
 
     text = str(raw).strip()
@@ -118,15 +125,18 @@ def parse_interrupted_duration_override(
             if "=" not in tok:
                 raise ValueError(f"Invalid key=duration entry in --interrupted-duration-override: {tok!r}")
             k, v = tok.split("=", 1)
+            k_clean = k.strip()
+            if not k_clean:
+                raise ValueError(f"Empty workload key in --interrupted-duration-override: {tok!r}")
             dur = parse_duration_seconds(v.strip())
-            if dur is None or dur <= 0:
-                raise ValueError(f"Invalid duration for {k.strip()!r} in --interrupted-duration-override: {v!r}")
-            parsed_pairs[k.strip()] = dur
+            if dur is None or not math.isfinite(dur) or dur <= 0:
+                raise ValueError(f"Invalid duration for {k_clean!r} in --interrupted-duration-override: {v!r}")
+            parsed_pairs[k_clean] = dur
         return InterruptedDurationOverride(by_key=parsed_pairs)
 
     # Scalar duration string (e.g. '45s' or '45')
     scalar = parse_duration_seconds(text)
-    if scalar is None or scalar <= 0:
+    if scalar is None or not math.isfinite(scalar) or scalar <= 0:
         raise ValueError(f"Invalid --interrupted-duration-override value: {raw!r}")
     return InterruptedDurationOverride(global_duration_sec=scalar)
 
@@ -703,14 +713,21 @@ def iter_workflow_pod_templates(
     resolved_kind = str(kind or obj.get("kind") or "").strip()
     templates: list[WorkflowPodTemplate] = []
 
+    def _nonneg_int(raw: Any, default: int = 1) -> int:
+        if raw is None:
+            return default
+        return max(0, int(raw))
+
     def _append_jobset_templates(replicated_jobs: Any) -> None:
         for rj in replicated_jobs or []:
             if not isinstance(rj, dict):
                 continue
             rj_name = str(rj.get("name") or "main")
-            replicas = max(1, int(rj.get("replicas") or 1))
+            replicas = _nonneg_int(rj.get("replicas"), 1)
             j_spec = _as_dict(_as_dict(rj.get("template")).get("spec"))
-            parallelism = max(1, int(j_spec.get("parallelism") or j_spec.get("completions") or 1))
+            raw_par = j_spec.get("parallelism")
+            raw_comp = j_spec.get("completions")
+            parallelism = _nonneg_int(raw_par, _nonneg_int(raw_comp, 1))
             templates.append(WorkflowPodTemplate(rj_name, replicas * parallelism, _as_dict(j_spec.get("template"))))
 
     def _append_lws_templates(lwt: dict[str, Any], replicas: int) -> None:
@@ -730,7 +747,9 @@ def iter_workflow_pod_templates(
         for idx_wg, wg in enumerate(ray_spec.get("workerGroupSpecs") or []):
             if isinstance(wg, dict):
                 wg_name = str(wg.get("groupName") or f"worker-{idx_wg}")
-                wg_pods = max(1, int(wg.get("replicas") or 1)) * max(1, int(wg.get("numOfHosts") or 1))
+                wg_replicas = _nonneg_int(wg.get("replicas"), 1)
+                wg_hosts = _nonneg_int(wg.get("numOfHosts"), 1)
+                wg_pods = wg_replicas * wg_hosts
                 templates.append(
                     WorkflowPodTemplate(wg_name, wg_pods, _as_dict(wg.get("template")))
                 )
@@ -739,20 +758,21 @@ def iter_workflow_pod_templates(
         for idx_ps, ps in enumerate(pod_sets or []):
             if isinstance(ps, dict):
                 ps_name = str(ps.get("name") or f"ps-{idx_ps}")
-                ps_count = max(1, int(ps.get("count") if ps.get("count") is not None else 1))
+                ps_count = _nonneg_int(ps.get("count"), 1)
                 templates.append(WorkflowPodTemplate(ps_name, ps_count, _as_dict(ps.get("template"))))
 
     if resolved_kind == "JobSet":
         _append_jobset_templates(spec.get("replicatedJobs"))
     elif resolved_kind == "Job":
-        parallelism = max(1, int(spec.get("parallelism") or spec.get("completions") or 1))
+        raw_par = spec.get("parallelism")
+        raw_comp = spec.get("completions")
+        parallelism = _nonneg_int(raw_par, _nonneg_int(raw_comp, 1))
         templates.append(WorkflowPodTemplate("main", parallelism, _as_dict(spec.get("template"))))
     elif resolved_kind in ("Deployment", "StatefulSet", "ReplicaSet"):
-        raw_rep = spec.get("replicas")
-        replicas = max(0, int(raw_rep)) if raw_rep is not None else 1
+        replicas = _nonneg_int(spec.get("replicas"), 1)
         templates.append(WorkflowPodTemplate("main", replicas, _as_dict(spec.get("template"))))
     elif resolved_kind == "LeaderWorkerSet":
-        replicas = max(1, int(spec.get("replicas") or 1))
+        replicas = _nonneg_int(spec.get("replicas"), 1)
         _append_lws_templates(_as_dict(spec.get("leaderWorkerTemplate")), replicas)
     elif resolved_kind == "RayJob":
         sub_tpl = spec.get("submitterPodTemplate")
@@ -761,6 +781,8 @@ def iter_workflow_pod_templates(
         _append_ray_cluster_templates(_as_dict(spec.get("rayClusterSpec")))
     elif resolved_kind == "RayCluster":
         _append_ray_cluster_templates(spec)
+    elif resolved_kind == "RayService":
+        _append_ray_cluster_templates(_as_dict(spec.get("rayClusterConfig")))
     elif resolved_kind == "Workload":
         _append_workload_templates(spec.get("podSets"))
     elif resolved_kind == "Pod":
@@ -771,7 +793,7 @@ def iter_workflow_pod_templates(
         if spec.get("replicatedJobs"):
             _append_jobset_templates(spec.get("replicatedJobs"))
         if isinstance(spec.get("leaderWorkerTemplate"), dict):
-            replicas = max(1, int(spec.get("replicas") or 1))
+            replicas = _nonneg_int(spec.get("replicas"), 1)
             _append_lws_templates(spec["leaderWorkerTemplate"], replicas)
         sub_tpl = spec.get("submitterPodTemplate")
         if isinstance(sub_tpl, dict) and sub_tpl:
@@ -782,18 +804,23 @@ def iter_workflow_pod_templates(
             if isinstance(rcs_sub, dict) and rcs_sub:
                 templates.append(WorkflowPodTemplate("submitter", 1, rcs_sub))
             _append_ray_cluster_templates(rcs)
+        rcc = spec.get("rayClusterConfig")
+        if isinstance(rcc, dict):
+            _append_ray_cluster_templates(rcc)
         _append_ray_cluster_templates(spec)
         if spec.get("podSets"):
             _append_workload_templates(spec.get("podSets"))
         if isinstance(spec.get("template"), dict):
             raw_rep = spec.get("replicas")
             if raw_rep is not None:
-                replicas = max(0, int(raw_rep))
+                replicas = _nonneg_int(raw_rep, 1)
             else:
-                replicas = max(1, int(spec.get("parallelism") or spec.get("completions") or 1))
+                raw_par = spec.get("parallelism")
+                raw_comp = spec.get("completions")
+                replicas = _nonneg_int(raw_par, _nonneg_int(raw_comp, 1))
             templates.append(WorkflowPodTemplate("main", replicas, spec["template"]))
     else:
-        replicas = max(1, int(spec.get("replicas") or 1))
+        replicas = _nonneg_int(spec.get("replicas"), 1)
         templates.append(WorkflowPodTemplate("main", replicas, _as_dict(spec.get("template"))))
 
     return templates
@@ -852,20 +879,26 @@ def extract_workflow_pods_and_requests(
     kind: str | None = None,
 ) -> tuple[int, dict[str, float], dict[str, float]]:
     """Return (total_pods, total_requests_across_all_pods, representative_per_pod_requests)
-    across JobSet, Job, Deployment, StatefulSet, LeaderWorkerSet, RayJob, RayCluster, Workload, and Pod."""
-    shapes = extract_workflow_podset_shapes(obj, kind)
+    across JobSet, Job, Deployment, StatefulSet, LeaderWorkerSet, RayJob, RayCluster, RayService,
+    Workload, and Pod."""
+    all_templates = iter_workflow_pod_templates(obj, kind)
     total_pods = 0
     total_reqs: dict[str, float] = defaultdict(float)
     sample_pod_reqs: dict[str, float] = {}
 
-    for _ps_name, count, p_reqs in shapes:
+    for tpl in all_templates:
+        if tpl.replicas <= 0:
+            continue
+        p_spec = tpl.template.get("spec") if isinstance(tpl.template.get("spec"), dict) else {}
+        p_reqs = extract_pod_spec_resources(p_spec)
         if p_reqs and not sample_pod_reqs:
             sample_pod_reqs = dict(p_reqs)
-        total_pods += count
+        total_pods += tpl.replicas
         for rk, rv in p_reqs.items():
-            total_reqs[rk] += rv * count
+            total_reqs[rk] += rv * tpl.replicas
 
-    total_pods = max(1, total_pods)
+    if not all_templates:
+        total_pods = max(1, total_pods)
     total_reqs["pods"] = float(total_pods)
     return total_pods, dict(total_reqs), sample_pod_reqs
 
