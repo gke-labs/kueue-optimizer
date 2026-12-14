@@ -40,6 +40,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from chamber import lifecycle as lc
 from chamber.cli import managed_chamber
 from chamber.constants import DEFAULT_APISERVER_PORT, PKI_REQUIRED_KEYS
+from chamber.extensions import ChamberExtensionSpec
 from chamber.k8s_client import wait_for_kubectl_port_forward
 from chamber.lifecycle import (
     ChamberManager,
@@ -2443,6 +2444,88 @@ class ApiserverPortForwardHardeningTests(unittest.TestCase):
                 for _, rem in rollout_calls:
                     self.assertGreaterEqual(rem, 1.0)
                     self.assertLessEqual(rem, 30.0)
+            finally:
+                mgr.close()
+
+    def test_wait_for_all_chamber_deployments_waits_for_extension_deployments(self) -> None:
+        from chamber.constants import CHAMBER_DEPLOYMENTS
+
+        def _dep_obj(name: str, *, ready: bool) -> dict[str, object]:
+            replicas = 1 if ready else 0
+            return {
+                "metadata": {"name": name, "generation": 1},
+                "spec": {"replicas": 1},
+                "status": {
+                    "observedGeneration": 1,
+                    "replicas": 1,
+                    "updatedReplicas": 1,
+                    "availableReplicas": replicas,
+                    "readyReplicas": replicas,
+                },
+            }
+
+        with tempfile.TemporaryDirectory(prefix="kueue-opt-r4-ext-wait-") as tmp_str:
+            ext = ChamberExtensionSpec(
+                name="mock-ext",
+                source_path=Path(tmp_str) / "extension.yaml",
+                deployment_names=("mock-ext-controller",),
+            )
+            mgr = ChamberManager(
+                chamber_namespace="kueue-optimizer-r4-ext-wait",
+                apiserver_port=16568,
+                kubeconfig_out=Path(tmp_str) / "kc",
+                extensions=[ext],
+            )
+            core_names = [d.split("/", 1)[1] for d in CHAMBER_DEPLOYMENTS]
+            try:
+                # 1. All core deployments ready immediately, extension Deployment becomes ready on poll #3.
+                clock = FakeClock()
+                poll_calls = 0
+
+                def fake_list_until_ready() -> dict[str, dict[str, object]]:
+                    nonlocal poll_calls
+                    poll_calls += 1
+                    by_name = {name: _dep_obj(name, ready=True) for name in core_names}
+                    by_name["mock-ext-controller"] = _dep_obj(
+                        "mock-ext-controller",
+                        ready=poll_calls >= 3,
+                    )
+                    return by_name
+
+                rollout_calls: list[str] = []
+                with (
+                    mock.patch.object(mgr, "_list_host_deployments_by_name", side_effect=fake_list_until_ready),
+                    mock.patch.object(mgr, "_maybe_recover_kueue_feature_gates"),
+                    mock.patch.object(
+                        mgr,
+                        "_wait_rollout_status",
+                        side_effect=lambda dep, **_kw: rollout_calls.append(dep),
+                    ),
+                    mock.patch.object(lc.time, "monotonic", clock.monotonic),
+                    mock.patch.object(lc.time, "sleep", clock.sleep),
+                ):
+                    mgr._wait_for_all_chamber_deployments(Path(tmp_str), {}, timeout_sec=10.0)
+                self.assertEqual(poll_calls, 3)
+                self.assertEqual(rollout_calls, [])
+
+                # 2. If extension Deployment stays unready until timeout, fallback checks it.
+                timeout_clock = FakeClock()
+                always_unready_ext = {name: _dep_obj(name, ready=True) for name in core_names}
+                always_unready_ext["mock-ext-controller"] = _dep_obj("mock-ext-controller", ready=False)
+                fallback_calls: list[tuple[str, float]] = []
+
+                def fake_rollout_status(dep: str, *, timeout_sec: float = 30.0, **_kw: object) -> None:
+                    fallback_calls.append((dep, timeout_sec))
+
+                with (
+                    mock.patch.object(mgr, "_list_host_deployments_by_name", return_value=always_unready_ext),
+                    mock.patch.object(mgr, "_maybe_recover_kueue_feature_gates"),
+                    mock.patch.object(mgr, "_wait_rollout_status", side_effect=fake_rollout_status),
+                    mock.patch.object(lc.time, "monotonic", timeout_clock.monotonic),
+                    mock.patch.object(lc.time, "sleep", timeout_clock.sleep),
+                ):
+                    mgr._wait_for_all_chamber_deployments(Path(tmp_str), {}, timeout_sec=4.0)
+                self.assertEqual([dep for dep, _ in fallback_calls], ["deployment/mock-ext-controller"])
             finally:
                 mgr.close()
 
