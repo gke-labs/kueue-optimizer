@@ -1,0 +1,507 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/watch"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+)
+
+func TestScrapeAndSanitizeKueueConfiguration(t *testing.T) {
+	rawYAML := `apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+namespace: ` + testSecretValue + `
+health:
+  healthProbeBindAddress: :8081
+metrics:
+  bindAddress: :8443
+  enableClusterQueueResources: true
+webhook:
+  port: 9443
+leaderElection:
+  leaderElect: true
+  resourceName: ` + testSecretValue + `
+internalCertManagement:
+  enable: true
+  webhookSecretName: ` + testSecretValue + `
+clientConnection:
+  qps: 50
+  burst: 100
+manageJobsWithoutQueueName: true
+fairSharing:
+  preemptionStrategies:
+  - LessThanOrEqualToFinalShare
+admissionFairSharing:
+  usageHalfLifeTime: 20s
+  usageSamplingInterval: 1s
+  resourceWeights:
+    google.com/tpu: 1
+    cpu: 0
+waitForPodsReady:
+  timeout: 30s
+  blockAdmission: true
+featureGates:
+  TASReplaceMultipleFailedNodes: true
+`
+	sanitized, ok := SanitizeKueueConfigurationYAML(rawYAML)
+	if !ok {
+		t.Fatalf("expected SanitizeKueueConfigurationYAML to accept valid Configuration YAML")
+	}
+	encoded, err := json.Marshal(sanitized)
+	if err != nil {
+		t.Fatalf("marshal sanitized Configuration: %v", err)
+	}
+	for _, secret := range testForbiddenSubstrings {
+		if strings.Contains(string(encoded), secret) {
+			t.Errorf("sanitized Configuration leaked %q: %s", secret, string(encoded))
+		}
+	}
+	for _, forbiddenKey := range []string{"namespace", "health", "metrics", "webhook", "leaderElection", "internalCertManagement", "clientConnection"} {
+		if _, exists := sanitized[forbiddenKey]; exists {
+			t.Errorf("expected internal field %q to be stripped from sanitized Configuration: %s", forbiddenKey, string(encoded))
+		}
+	}
+	for _, wantKey := range []string{"fairSharing", "admissionFairSharing", "waitForPodsReady", "featureGates", "manageJobsWithoutQueueName"} {
+		if _, exists := sanitized[wantKey]; !exists {
+			t.Errorf("expected scheduling policy field %q to be retained in sanitized Configuration: %s", wantKey, string(encoded))
+		}
+	}
+
+	// Legacy v1beta1 fairSharing.enable: false must normalize to fairSharing omitted,
+	// and legacy waitForPodsReady.enable: false must set featureGates.DisableWaitForPodsReady=true.
+	legacyDisabledYAML := `apiVersion: config.kueue.x-k8s.io/v1beta1
+kind: Configuration
+fairSharing:
+  enable: false
+  preemptionStrategies:
+  - LessThanOrEqualToFinalShare
+waitForPodsReady:
+  enable: false
+  timeout: 10m
+`
+	legacySanitized, ok := SanitizeKueueConfigurationYAML(legacyDisabledYAML)
+	if !ok {
+		t.Fatalf("expected legacy v1beta1 Configuration to parse")
+	}
+	if _, hasFS := legacySanitized["fairSharing"]; hasFS {
+		t.Errorf("expected legacy fairSharing.enable=false to omit fairSharing, got %+v", legacySanitized)
+	}
+	if _, hasWFPR := legacySanitized["waitForPodsReady"]; hasWFPR {
+		t.Errorf("expected legacy waitForPodsReady.enable=false to omit waitForPodsReady, got %+v", legacySanitized)
+	}
+	fgSan, _ := legacySanitized["featureGates"].(map[string]any)
+	if fgSan["DisableWaitForPodsReady"] != true {
+		t.Errorf("expected legacy waitForPodsReady.enable=false to set featureGates.DisableWaitForPodsReady=true, got %+v", legacySanitized)
+	}
+
+	// Integration test: missing ConfigMap is a graceful no-op; adding/updating/deleting emits New -> suppressed -> Update -> Deleted.
+	t0 := time.Date(2026, 11, 22, 3, 0, 0, 0, time.UTC)
+	scraper := newTestScraper(t, Config{}, nil, nil, nil)
+	scraper.scrapeKueueConfiguration(context.Background(), t0)
+
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      DefaultKueueConfigMapName,
+			Namespace: DefaultKueueNamespace,
+		},
+		Data: map[string]string{
+			"controller_manager_config.yaml": rawYAML,
+		},
+	}
+	if _, err := scraper.kubeClient.CoreV1().ConfigMaps(DefaultKueueNamespace).Create(context.Background(), cm, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create kueue-manager-config: %v", err)
+	}
+	scraper.scrapeKueueConfiguration(context.Background(), t0.Add(5*time.Second))
+	// Identical tick must not emit a duplicate event.
+	scraper.scrapeKueueConfiguration(context.Background(), t0.Add(10*time.Second))
+
+	// Update ConfigMap to globally disable FairSharing and AdmissionFairSharing.
+	cmDisabled := cm.DeepCopy()
+	cmDisabled.Data["controller_manager_config.yaml"] = "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nmetrics:\n  bindAddress: :8443\n"
+	if _, err := scraper.kubeClient.CoreV1().ConfigMaps(DefaultKueueNamespace).Update(context.Background(), cmDisabled, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update kueue-manager-config: %v", err)
+	}
+	scraper.scrapeKueueConfiguration(context.Background(), t0.Add(15*time.Second))
+
+	// Delete ConfigMap -> emits Deleted.
+	if err := scraper.kubeClient.CoreV1().ConfigMaps(DefaultKueueNamespace).Delete(context.Background(), DefaultKueueConfigMapName, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete kueue-manager-config: %v", err)
+	}
+	scraper.scrapeKueueConfiguration(context.Background(), t0.Add(20*time.Second))
+	_ = scraper.infraLog.Sync()
+
+	rawInfra, err := os.ReadFile(scraper.cfg.InfraFile)
+	if err != nil {
+		t.Fatalf("read infra.json: %v", err)
+	}
+	evs := readJSONLines[InfraEvent](t, rawInfra)
+	if len(evs) != 3 {
+		t.Fatalf("expected [New, Update, Deleted] Configuration events, got %d:\n%s", len(evs), string(rawInfra))
+	}
+	if evs[0].EventType != EventNew || evs[1].EventType != EventUpdate || evs[2].EventType != EventDeleted {
+		t.Errorf("unexpected Configuration event sequence: %+v", evs)
+	}
+	updMap, ok := evs[1].Payload.(map[string]any)
+	if !ok {
+		t.Fatalf("expected Update payload map, got %T", evs[1].Payload)
+	}
+	if _, hasFS := updMap["fairSharing"]; hasFS {
+		t.Errorf("expected Update payload to omit fairSharing when disabled globally, got %+v", updMap)
+	}
+}
+
+func TestScrapePriorityClassesDeploymentFeatureGatesAndInfraWatch(t *testing.T) {
+	scraper := newTestScraper(t, Config{}, nil, nil, nil)
+	t0 := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+
+	// Custom ConfigMap name discovered from Deployment --config volume + --feature-gates CLI override.
+	customCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "custom-kueue-cfg", Namespace: DefaultKueueNamespace},
+		Data: map[string]string{
+			"config.yaml": "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nmanageJobsWithoutQueueName: true\n",
+		},
+	}
+	deploy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "kueue-controller-manager", Namespace: DefaultKueueNamespace},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Volumes: []corev1.Volume{
+						{
+							Name:         "cfg-vol",
+							VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "custom-kueue-cfg"}}},
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name:         "manager",
+							Args:         []string{"--config=/etc/custom/config.yaml", "--feature-gates=TopologyAwareScheduling=true,MultiKueue=false"},
+							VolumeMounts: []corev1.VolumeMount{{Name: "cfg-vol", MountPath: "/etc/custom"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	_, _ = scraper.kubeClient.CoreV1().ConfigMaps(DefaultKueueNamespace).Create(context.Background(), customCM, metav1.CreateOptions{})
+	_, _ = scraper.kubeClient.AppsV1().Deployments(DefaultKueueNamespace).Create(context.Background(), deploy, metav1.CreateOptions{})
+
+	// System PriorityClass is skipped; user PriorityClass is recorded.
+	_, _ = scraper.kubeClient.SchedulingV1().PriorityClasses().Create(context.Background(), &schedulingv1.PriorityClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "system-node-critical"},
+		Value:      2000001000,
+	}, metav1.CreateOptions{})
+	_, _ = scraper.kubeClient.SchedulingV1().PriorityClasses().Create(context.Background(), &schedulingv1.PriorityClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-high-prio"},
+		Value:      5000,
+	}, metav1.CreateOptions{})
+
+	scraper.scrapeKueueConfiguration(context.Background(), t0)
+	scraper.scrapePriorityClasses(context.Background(), t0)
+
+	// Real-time ClusterQueue watch update when nominalQuota changes.
+	cq1 := &kueuev1beta2.ClusterQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "cq-dyn"},
+		Spec:       kueuev1beta2.ClusterQueueSpec{CohortName: "main-cohort"},
+	}
+	cq2 := cq1.DeepCopy()
+	cq2.Spec.CohortName = "expanded-cohort"
+	scraper.handleInfraObjectWatchEventAt(watch.Added, "ClusterQueue", "cq-dyn", "cq-dyn", "", SanitizeClusterQueue(cq1, scraper.hasher), t0.Add(1*time.Second))
+	scraper.handleInfraObjectWatchEventAt(watch.Modified, "ClusterQueue", "cq-dyn", "cq-dyn", "", SanitizeClusterQueue(cq1, scraper.hasher), t0.Add(2*time.Second))
+	scraper.handleInfraObjectWatchEventAt(watch.Modified, "ClusterQueue", "cq-dyn", "cq-dyn", "", SanitizeClusterQueue(cq2, scraper.hasher), t0.Add(3*time.Second))
+	_ = scraper.infraLog.Sync()
+
+	rawInfra, err := os.ReadFile(scraper.cfg.InfraFile)
+	if err != nil {
+		t.Fatalf("read infra.json: %v", err)
+	}
+	evs := readJSONLines[InfraEvent](t, rawInfra)
+	if len(evs) != 4 {
+		t.Fatalf("expected 4 infra events [Configuration(New), PriorityClass(New), ClusterQueue(New), ClusterQueue(Update)], got %d:\n%s", len(evs), string(rawInfra))
+	}
+	cfgMap, _ := evs[0].Payload.(map[string]any)
+	fgMap, _ := cfgMap["featureGates"].(map[string]any)
+	if fgMap["TopologyAwareScheduling"] != true || fgMap["MultiKueue"] != false || cfgMap["manageJobsWithoutQueueName"] != true {
+		t.Errorf("unexpected merged Configuration payload: %+v", cfgMap)
+	}
+	if evs[3].EventType != EventUpdate {
+		t.Errorf("expected ClusterQueue Update event, got %+v", evs[3])
+	}
+}
+
+func TestSanitizeKueueConfigurationV1Beta1OmittedEnableDefaults(t *testing.T) {
+	// 1. v1beta1 with omitted enable on both fairSharing and waitForPodsReady -> both disabled.
+	omittedEnableYAML := `apiVersion: config.kueue.x-k8s.io/v1beta1
+kind: Configuration
+fairSharing:
+  preemptionStrategies:
+  - LessThanOrEqualToFinalShare
+waitForPodsReady:
+  timeout: 5m
+`
+	san, ok := SanitizeKueueConfigurationYAML(omittedEnableYAML)
+	if !ok {
+		t.Fatalf("expected v1beta1 Configuration to parse")
+	}
+	if _, hasFS := san["fairSharing"]; hasFS {
+		t.Errorf("expected v1beta1 fairSharing without enable=true to be omitted, got %+v", san)
+	}
+	if _, hasWFPR := san["waitForPodsReady"]; hasWFPR {
+		t.Errorf("expected v1beta1 waitForPodsReady without enable=true to be omitted, got %+v", san)
+	}
+	fg, _ := san["featureGates"].(map[string]any)
+	if fg["DisableWaitForPodsReady"] != true {
+		t.Errorf("expected v1beta1 waitForPodsReady without enable=true to set DisableWaitForPodsReady=true, got %+v", san)
+	}
+
+	// 2. v1beta1 with no waitForPodsReady block at all -> DisableWaitForPodsReady=true.
+	minimalV1Beta1 := `apiVersion: config.kueue.x-k8s.io/v1beta1
+kind: Configuration
+`
+	sanMin, ok := SanitizeKueueConfigurationYAML(minimalV1Beta1)
+	if !ok {
+		t.Fatalf("expected minimal v1beta1 Configuration to parse")
+	}
+	fgMin, _ := sanMin["featureGates"].(map[string]any)
+	if fgMin["DisableWaitForPodsReady"] != true {
+		t.Errorf("expected minimal v1beta1 Configuration to set DisableWaitForPodsReady=true, got %+v", sanMin)
+	}
+
+	// 3. v1beta1 with explicit enable: true -> both retained cleanly and DisableWaitForPodsReady not set.
+	enabledV1Beta1 := `apiVersion: config.kueue.x-k8s.io/v1beta1
+kind: Configuration
+fairSharing:
+  enable: true
+waitForPodsReady:
+  enable: true
+  timeout: 5m
+`
+	sanEn, ok := SanitizeKueueConfigurationYAML(enabledV1Beta1)
+	if !ok {
+		t.Fatalf("expected enabled v1beta1 Configuration to parse")
+	}
+	if _, hasFS := sanEn["fairSharing"]; !hasFS {
+		t.Errorf("expected fairSharing.enable=true to retain fairSharing, got %+v", sanEn)
+	}
+	wfprEn, _ := sanEn["waitForPodsReady"].(map[string]any)
+	if wfprEn["timeout"] != "5m" {
+		t.Errorf("expected waitForPodsReady.enable=true to retain timeout=5m, got %+v", sanEn)
+	}
+	if _, hasEnableKey := wfprEn["enable"]; hasEnableKey {
+		t.Errorf("expected deprecated enable key stripped from v1beta2 output, got %+v", wfprEn)
+	}
+	if fgEn, _ := sanEn["featureGates"].(map[string]any); fgEn["DisableWaitForPodsReady"] == true {
+		t.Errorf("did not expect DisableWaitForPodsReady=true when enable=true, got %+v", sanEn)
+	}
+}
+
+func TestEmptyKueueNamespaceOrConfigMapDisablesConfigurationScraping(t *testing.T) {
+	tests := []struct {
+		name             string
+		args             []string
+		wantNamespace    string
+		wantConfigMap    string
+		wantDisabled     bool
+		wantConfigEvents int
+	}{
+		{
+			name:             "default flags scrape kueue-system/kueue-manager-config",
+			args:             nil,
+			wantNamespace:    DefaultKueueNamespace,
+			wantConfigMap:    DefaultKueueConfigMapName,
+			wantDisabled:     false,
+			wantConfigEvents: 1,
+		},
+		{
+			name:             "explicit empty --kueue-namespace disables Configuration scraping",
+			args:             []string{"--kueue-namespace="},
+			wantNamespace:    "",
+			wantConfigMap:    DefaultKueueConfigMapName,
+			wantDisabled:     true,
+			wantConfigEvents: 0,
+		},
+		{
+			name:             "explicit empty --kueue-configmap disables Configuration scraping",
+			args:             []string{"--kueue-configmap="},
+			wantNamespace:    DefaultKueueNamespace,
+			wantConfigMap:    "",
+			wantDisabled:     true,
+			wantConfigEvents: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var errBuf bytes.Buffer
+			fullArgs := append([]string{"--output-dir", t.TempDir()}, tc.args...)
+			cfg, _, _, err := parseFlags("cluster-scraper", fullArgs, &errBuf)
+			if err != nil {
+				t.Fatalf("parseFlags(%v) error: %v", tc.args, err)
+			}
+			if cfg.KueueNamespace != tc.wantNamespace || cfg.KueueConfigMapName != tc.wantConfigMap || cfg.DisableKueueConfig != tc.wantDisabled {
+				t.Fatalf("parsed cfg = {ns:%q cm:%q disabled:%v}, want {ns:%q cm:%q disabled:%v}",
+					cfg.KueueNamespace, cfg.KueueConfigMapName, cfg.DisableKueueConfig,
+					tc.wantNamespace, tc.wantConfigMap, tc.wantDisabled)
+			}
+
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
+				Data: map[string]string{
+					"controller_manager_config.yaml": "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nmanageJobsWithoutQueueName: true\n",
+				},
+			}
+			kubeClient := kubefake.NewSimpleClientset(cm)
+			s := newTestScraper(t, cfg, kubeClient, nil, nil)
+			if s.cfg.KueueNamespace != tc.wantNamespace {
+				t.Fatalf("NewScraper mutated KueueNamespace to %q, want %q", s.cfg.KueueNamespace, tc.wantNamespace)
+			}
+
+			s.scrapeKueueConfiguration(context.Background(), time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC))
+
+			rawInfra, err := os.ReadFile(s.cfg.InfraFile)
+			if err != nil {
+				t.Fatalf("read infra.json: %v", err)
+			}
+			evs := readJSONLines[InfraEvent](t, rawInfra)
+			if len(evs) != tc.wantConfigEvents {
+				t.Fatalf("expected %d Configuration events, got %d:\n%s", tc.wantConfigEvents, len(evs), string(rawInfra))
+			}
+		})
+	}
+}
+
+func TestParseKueueConfigurationYAMLTableDriven(t *testing.T) {
+	tests := []struct {
+		name            string
+		rawYAML         string
+		wantOK          bool
+		wantFairShare   bool
+		wantDisableWPR  bool
+		wantHasSelector bool
+		wantMKKeys      []string
+		forbidMKKeys    []string
+	}{
+		{
+			name:    "empty or non-Configuration rejected",
+			rawYAML: "apiVersion: v1\nkind: ConfigMap\n",
+			wantOK:  false,
+		},
+		{
+			name: "v1beta1 omitted enable flags default off",
+			rawYAML: `
+apiVersion: config.kueue.x-k8s.io/v1beta1
+kind: Configuration
+fairSharing: {}
+`,
+			wantOK:         true,
+			wantFairShare:  false,
+			wantDisableWPR: true,
+		},
+		{
+			name: "v1beta2 fairSharing and waitForPodsReady active without enable field and strips clusterProfile",
+			rawYAML: `
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+fairSharing: {}
+waitForPodsReady:
+  timeout: 30s
+managedJobsNamespaceSelector:
+  matchLabels:
+    team: ml
+multiKueue:
+  gcInterval: 10s
+  origin: mk-prod
+  clusterProfile:
+    credentialsProviders:
+      - name: secret-provider
+clientConnection:
+  qps: 100
+`,
+			wantOK:          true,
+			wantFairShare:   true,
+			wantDisableWPR:  false,
+			wantHasSelector: true,
+			wantMKKeys:      []string{"gcInterval", "origin"},
+			forbidMKKeys:    []string{"clusterProfile"},
+		},
+		{
+			name: "v1beta2 explicit empty managedJobsNamespaceSelector matches all namespaces",
+			rawYAML: `
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+managedJobsNamespaceSelector: {}
+`,
+			wantOK:          true,
+			wantHasSelector: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, sel, ok := parseKueueConfigurationYAML(tc.rawYAML)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v (got=%v)", ok, tc.wantOK, got)
+			}
+			if !ok {
+				return
+			}
+			if strings.Contains(tc.name, "empty managedJobsNamespaceSelector") {
+				if sel == nil || !sel.Matches(labels.Set{"kubernetes.io/metadata.name": "kube-system"}) {
+					t.Fatalf("expected explicit {} selector to match kube-system, got sel=%v", sel)
+				}
+			}
+			_, hasFS := got["fairSharing"]
+			if hasFS != tc.wantFairShare {
+				t.Errorf("has fairSharing = %v, want %v (%+v)", hasFS, tc.wantFairShare, got)
+			}
+			fg, _ := got["featureGates"].(map[string]any)
+			disWPR, _ := fg["DisableWaitForPodsReady"].(bool)
+			if disWPR != tc.wantDisableWPR {
+				t.Errorf("DisableWaitForPodsReady = %v, want %v (fg=%+v)", disWPR, tc.wantDisableWPR, fg)
+			}
+			if (sel != nil) != tc.wantHasSelector {
+				t.Errorf("selector non-nil = %v, want %v", sel != nil, tc.wantHasSelector)
+			}
+			mk, _ := got["multiKueue"].(map[string]any)
+			for _, k := range tc.wantMKKeys {
+				if _, exists := mk[k]; !exists {
+					t.Errorf("expected multiKueue key %q in %+v", k, mk)
+				}
+			}
+			for _, k := range tc.forbidMKKeys {
+				if _, exists := mk[k]; exists {
+					t.Errorf("forbidden multiKueue key %q leaked in %+v", k, mk)
+				}
+			}
+			if _, hasClientConn := got["clientConnection"]; hasClientConn {
+				t.Errorf("expected clientConnection stripped, got %+v", got)
+			}
+		})
+	}
+}

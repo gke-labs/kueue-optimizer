@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st42-t0-cohort-borrowing-reclaim-never`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST42 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st42' (API port 16442, Prom port 19089):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st42-t0-cohort-borrowing-reclaim-never --no-skip-initial-offset --namespace kueue-optimizer-chamber-st42 --port 16442 > /tmp/st42.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st42-t0-cohort-borrowing-reclaim-never --no-skip-initial-offset --namespace kueue-optimizer-chamber-st42 --port 16442 > /tmp/st42.log 2>&1 &
 PID_ST42=$!
 
 # Simultaneously launch paired ST41 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st41' (API port 16441, Prom port 19088):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441 > /tmp/st41.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441 > /tmp/st41.log 2>&1 &
 PID_ST41=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST42 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st42' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st42-t0-cohort-borrowing-reclaim-never --no-skip-initial-offset --namespace kueue-optimizer-chamber-st42 --port 16442 | tee /tmp/st42.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st42-t0-cohort-borrowing-reclaim-never --no-skip-initial-offset --namespace kueue-optimizer-chamber-st42 --port 16442 | tee /tmp/st42.log
 
 # 2. Run paired ST41 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st41':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441 | tee /tmp/st41.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441 | tee /tmp/st41.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st42-t0-cohort-borrowing-reclaim-never --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st42-t0-cohort-borrowing-reclaim-never --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st42`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st42`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st42-t0-cohort-borrowing-reclaim-never` (`kueue-optimizer-chamber-st42`) ↔ [`st41-t0-cohort-borrowing-reclaim-any`](../st41-t0-cohort-borrowing-reclaim-any/AGENTS.md) (`kueue-optimizer-chamber-st41`) — Exact A/B Twin (`t0` Non-Preemptive Borrowing `st42` vs. Instant Cohort Reclaim `st41`)
 
 - **Controlled Variable Changed**: ONLY `reclaimWithinCohort` changes (`Never` in `st42` vs. `Any` in `st41`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441`
 - **Cross-Examination Assertion**: `Sec 5.3` is strictly `0` in `st42` vs. `4` in `st41`, and `cq-lender` waits `~19s` (`st42`) vs. `< 2.5s` (`st41`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-borrower 200% in 0s–30s, Cohort ~78%` (`st42`) vs. `cq-borrower P90/P99=200%, Cohort ~78%–83% (83.3% ceiling)` (`st41`)
@@ -105,7 +105,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

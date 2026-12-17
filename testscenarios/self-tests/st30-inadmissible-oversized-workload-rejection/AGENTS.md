@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st30-inadmissible-oversized-workload-rejection`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST30 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st30' (API port 16430, Prom port 19077):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st30-inadmissible-oversized-workload-rejection --duration 42s --namespace kueue-optimizer-chamber-st30 --port 16430 > /tmp/st30.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st30-inadmissible-oversized-workload-rejection --duration 42s --namespace kueue-optimizer-chamber-st30 --port 16430 > /tmp/st30.log 2>&1 &
 PID_ST30=$!
 
 # Simultaneously launch paired ST01 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st01' (API port 16401, Prom port 19048):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401 > /tmp/st01.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401 > /tmp/st01.log 2>&1 &
 PID_ST01=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST30 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st30' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st30-inadmissible-oversized-workload-rejection --duration 42s --namespace kueue-optimizer-chamber-st30 --port 16430 | tee /tmp/st30.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st30-inadmissible-oversized-workload-rejection --duration 42s --namespace kueue-optimizer-chamber-st30 --port 16430 | tee /tmp/st30.log
 
 # 2. Run paired ST01 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st01':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401 | tee /tmp/st01.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401 | tee /tmp/st01.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st30-inadmissible-oversized-workload-rejection --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st30-inadmissible-oversized-workload-rejection --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st30`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st30`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st30-inadmissible-oversized-workload-rejection` (`kueue-optimizer-chamber-st30`) ↔ [`st01-50pct-single-cq-quota-cap`](../st01-50pct-single-cq-quota-cap/AGENTS.md) (`kueue-optimizer-chamber-st01`) — Oversized `inadmissible` Monster Guard (`st30`) vs. Clean Half-Cluster Load (`st01`) Pair
 
 - **Controlled Variable Changed**: `st30` injects two impossible `16`-node (`64`-TPU > `32`-TPU cluster) JobSets alongside 4 valid `1`-node (`4`-TPU) JobSets (`--duration 42s`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st01-50pct-single-cq-quota-cap --namespace kueue-optimizer-chamber-st01 --port 16401`
 - **Cross-Examination Assertion**: The 2 oversized `64`-TPU jobs MUST remain in `Unadmitted: 2 [32 pods]` (`pending=2`), contributing `0.00%` to `Sec 5.4` (`EFFECTIVE SAT ≈ 40%–45%` from the 4 valid jobs only).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~40%–45% (16/32 TPUs for 35s of 42s)` (`st30`) vs. `94%–100% (16/16 TPUs)` (`st01`)
@@ -99,13 +99,13 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Hard Failure Invariants (What Definitely MUST NOT Happen)
 
 - ❌ Unadmitted `64`-TPU workloads being counted as `Active at End` (which would push `EFFECTIVE SAT` above `400%`).
-- ❌ `testrunner.py` or `kueue_metrics_report.py` crashing when workloads have `status.admission == None`.
+- ❌ `kueue-optimizer testrunner` or `pkg/metrics` crashing when workloads have `status.admission == None`.
 
 ---
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

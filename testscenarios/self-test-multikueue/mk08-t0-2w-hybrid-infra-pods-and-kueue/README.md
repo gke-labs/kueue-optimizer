@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk08-t0-2w-hybrid-infra-pods-and-kueue
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk08-t0-2w-hybrid-infra-pods-and-kueue
 ```
 
 ## Cluster Summaries

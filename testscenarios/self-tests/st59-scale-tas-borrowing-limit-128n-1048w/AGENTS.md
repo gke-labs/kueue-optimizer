@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st59-scale-tas-borrowing-limit-128n-1048w`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST59 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st59' (API port 16459, Prom port 19106):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st59-scale-tas-borrowing-limit-128n-1048w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st59 --port 16459 > /tmp/st59.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st59-scale-tas-borrowing-limit-128n-1048w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st59 --port 16459 > /tmp/st59.log 2>&1 &
 PID_ST59=$!
 
 # Simultaneously launch paired ST57 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st57' (API port 16457, Prom port 19104):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st57-scale-tas-cohort-borrow-reclaim-128n-1088w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st57 --port 16457 > /tmp/st57.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st57-scale-tas-cohort-borrow-reclaim-128n-1088w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st57 --port 16457 > /tmp/st57.log 2>&1 &
 PID_ST57=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST59 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st59' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st59-scale-tas-borrowing-limit-128n-1048w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st59 --port 16459 | tee /tmp/st59.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st59-scale-tas-borrowing-limit-128n-1048w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st59 --port 16459 | tee /tmp/st59.log
 
 # 2. Run paired ST57 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st57':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st57-scale-tas-cohort-borrow-reclaim-128n-1088w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st57 --port 16457 | tee /tmp/st57.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st57-scale-tas-cohort-borrow-reclaim-128n-1088w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st57 --port 16457 | tee /tmp/st57.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st59-scale-tas-borrowing-limit-128n-1048w --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st59-scale-tas-borrowing-limit-128n-1048w --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st59`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st59`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st59-scale-tas-borrowing-limit-128n-1048w` (`kueue-optimizer-chamber-st59`) ↔ [`st57-scale-tas-cohort-borrow-reclaim-128n-1088w`](../st57-scale-tas-cohort-borrow-reclaim-128n-1088w/AGENTS.md) (`kueue-optimizer-chamber-st57`) — TAS `borrowingLimit` `150%` Ceiling (`st59`) vs. `200%` Full Cohort Borrowing (`st57`)
 
 - **Controlled Variable Changed**: `borrowingLimit: 256` (`st59`) vs. unlimited Cohort borrowing (`st57`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st57-scale-tas-cohort-borrow-reclaim-128n-1088w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st57 --port 16457`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st57-scale-tas-cohort-borrow-reclaim-128n-1088w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st57 --port 16457`
 - **Cross-Examination Assertion**: `cq-tas-capped` `Sec 5.1 P90/P99` stays `<= 150.0%` (`768/512`) and `Sec 5.4 <= 75.0%` in `st59`, vs. `200.0%` peak in `st57`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-tas-capped P90/P99 = 150.0% (768/512 TPUs)` (`st59`) vs. `cq-tas-borrower P99=200% (peak before t=3s), Cohort ~75%–97%` (`st57`)
@@ -103,7 +103,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

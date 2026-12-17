@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk23-tas-4w-fragmented-t0-preferred-vs-required
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk23-tas-4w-fragmented-t0-preferred-vs-required
 ```
 
 ## Cluster Summaries

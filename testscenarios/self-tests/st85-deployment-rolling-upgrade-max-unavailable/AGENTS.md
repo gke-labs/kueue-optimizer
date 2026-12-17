@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st85-deployment-rolling-upgrade-max-unavailable`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST85 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st85' (API port 16485, Prom port 19132):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --duration 40s --namespace kueue-optimizer-chamber-st85 --port 16485 > /tmp/st85.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --duration 40s --namespace kueue-optimizer-chamber-st85 --port 16485 > /tmp/st85.log 2>&1 &
 PID_ST85=$!
 
 # Simultaneously launch paired ST86 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st86' (API port 16486, Prom port 19133):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st86-deployment-rolling-upgrade-surge-deadlock --duration 40s --namespace kueue-optimizer-chamber-st86 --port 16486 > /tmp/st86.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st86-deployment-rolling-upgrade-surge-deadlock --duration 40s --namespace kueue-optimizer-chamber-st86 --port 16486 > /tmp/st86.log 2>&1 &
 PID_ST86=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST85 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st85' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --duration 40s --namespace kueue-optimizer-chamber-st85 --port 16485 | tee /tmp/st85.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --duration 40s --namespace kueue-optimizer-chamber-st85 --port 16485 | tee /tmp/st85.log
 
 # 2. Run paired ST86 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st86':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st86-deployment-rolling-upgrade-surge-deadlock --duration 40s --namespace kueue-optimizer-chamber-st86 --port 16486 | tee /tmp/st86.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st86-deployment-rolling-upgrade-surge-deadlock --duration 40s --namespace kueue-optimizer-chamber-st86 --port 16486 | tee /tmp/st86.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st85`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st85`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st85-deployment-rolling-upgrade-max-unavailable` (`kueue-optimizer-chamber-st85`) ↔ [`st86-deployment-rolling-upgrade-surge-deadlock`](../st86-deployment-rolling-upgrade-surge-deadlock/AGENTS.md) (`kueue-optimizer-chamber-st86`) — Exact `Deployment` Rolling-Upgrade Strategy A/B Twin (`maxUnavailable: 1, maxSurge: 0` `st85` vs. `maxUnavailable: 0, maxSurge: 2` `st86`)
 
 - **Controlled Variable Changed**: ONLY `spec.strategy.rollingUpdate` changes (`{maxUnavailable: 1, maxSurge: 0}` in `st85` vs. `{maxUnavailable: 0, maxSurge: 2}` in `st86`) on identical `4`-replica `v1 -> v2` `templateHash` upgrade inside a tight `8`-TPU `ClusterQueue`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st86-deployment-rolling-upgrade-surge-deadlock --duration 40s --namespace kueue-optimizer-chamber-st86 --port 16486`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st86-deployment-rolling-upgrade-surge-deadlock --duration 40s --namespace kueue-optimizer-chamber-st86 --port 16486`
 - **Cross-Examination Assertion**: `st85` completes all `4` `v2` replacements (`8` total admissions = `4` retired `v1` + `4` active `v2`, `pending=0`), whereas `st86` deadlocks with `2` surge `v2` pods gated (`4` total admissions, `pending=2`, `Unadmitted=2`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `88%–100% (~8/8 CQ TPUs across rollout)` (`st85`) vs. `95%–100% (8/8 CQ TPUs held by v1)` (`st86`)
@@ -106,7 +106,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

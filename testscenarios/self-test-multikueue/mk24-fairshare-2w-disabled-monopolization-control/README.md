@@ -15,7 +15,7 @@ Because global Fair Sharing is disabled and `cq-victim` has `nominalQuota: 0`, C
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk24-fairshare-2w-disabled-monopolization-control
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk24-fairshare-2w-disabled-monopolization-control
 ```
 
 ## Cluster Summaries

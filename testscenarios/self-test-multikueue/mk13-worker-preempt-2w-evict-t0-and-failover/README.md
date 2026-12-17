@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk13-worker-preempt-2w-evict-t0-and-failover
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk13-worker-preempt-2w-evict-t0-and-failover
 ```
 
 ## Cluster Summaries

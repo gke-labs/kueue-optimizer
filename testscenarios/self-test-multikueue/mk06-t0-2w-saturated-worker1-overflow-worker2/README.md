@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk06-t0-2w-saturated-worker1-overflow-worker2
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk06-t0-2w-saturated-worker1-overflow-worker2
 ```
 
 ## Cluster Summaries

@@ -1,6 +1,6 @@
 # Test Scenario Summary: `demo`
 
-> **Auto-generated scenario analysis** from [`testscenarios/demo/infra.json`](./infra.json), [`testscenarios/demo/workflows.json`](./workflows.json), and [`testscenarios/demo/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/demo/infra.json`](./infra.json), [`testscenarios/demo/workflows.json`](./workflows.json), and [`testscenarios/demo/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -201,7 +201,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | **`cpu`** *(bottleneck)* | 40 cores | `1.35` core-h | `121.1s (2.0m)` | **39499.76%** | **0.56%** |
 | `memory` | 160 GiB | `4.31` GiB-h | `97.1s (1.6m)` | 31657.30% | 0.45% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 | Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -210,10 +210,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered cpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/demo --speedup 0.404 --duration 5m
+./bin/kueue-optimizer testrunner testscenarios/demo --speedup 0.404 --duration 5m
 
 # Run at 100% offered cpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/demo --speedup 0.202 --duration 10m
+./bin/kueue-optimizer testrunner testscenarios/demo --speedup 0.202 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk10-t0-4w-tas-occupied-racks-and-arrivals
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk10-t0-4w-tas-occupied-racks-and-arrivals
 ```
 
 ## Cluster Summaries

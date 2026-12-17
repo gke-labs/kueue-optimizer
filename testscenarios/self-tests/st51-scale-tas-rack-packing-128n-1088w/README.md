@@ -1,6 +1,6 @@
 # Test Scenario Summary: `st51-scale-tas-rack-packing-128n-1088w`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w/infra.json`](./infra.json), [`testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w/infra.json`](./infra.json), [`testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../cmd/kueue-optimizer).
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
@@ -13,7 +13,7 @@
 > Cause: with about `1,000` workloads the control plane needs several seconds per admission wave, and that time also varies with how busy the host cluster is.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st51 --port 16451`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st51 --port 16451`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -264,7 +264,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 4,096 cores | `10.24` core-h | `9.0s` | 81.82% | 0.04% |
 | `memory` | 16,384 GiB (16.0 TiB) | `40.96` GiB-h | `9.0s` | 81.82% | 0.04% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 | Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -273,10 +273,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --speedup 0.120 --duration 5m
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --speedup 0.120 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --speedup 0.060 --duration 10m
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --speedup 0.060 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk27-failure-3w-total-worker-outage-failover --speedup 4 --no-skip-initial-offset
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk27-failure-3w-total-worker-outage-failover --speedup 4 --no-skip-initial-offset
 ```
 
 ## Cluster Summaries

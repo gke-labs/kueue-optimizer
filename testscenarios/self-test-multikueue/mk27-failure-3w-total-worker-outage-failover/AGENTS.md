@@ -8,7 +8,7 @@
 - **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
 - **Recommended Command:**
   ```bash
-  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk27-failure-3w-total-worker-outage-failover --speedup 4 --no-skip-initial-offset --namespace-prefix mk27 --base-port 16710
+  ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk27-failure-3w-total-worker-outage-failover --speedup 4 --no-skip-initial-offset --namespace-prefix mk27 --base-port 16710
   ```
 
 ## Expected Metrics & Invariants
@@ -19,5 +19,5 @@
 
 ## Failure Signals (Must Not Happen)
 
-- Testrunner hanging indefinitely on dead `worker-01` API server or crashing during `multikueue_metrics_report`.
+- Testrunner hanging indefinitely on dead `worker-01` API server or crashing during `kueue-optimizer multikueue-metrics`.
 - `worker-01` workloads orphaned forever instead of failing over after `workerLostTimeout`.

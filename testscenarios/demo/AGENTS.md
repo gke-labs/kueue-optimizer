@@ -12,14 +12,17 @@ Baseline smoke-test and demonstration scenario for **`kueue-optimizer` evaluatio
 ## 2. Isolated Execution Commands & Runtime Budget
 
 ```bash
+# 0. Build the unified Go CLI binary once (./bin/kueue-optimizer):
+make build-cli
+
 # 1. Offline schema, timeline & manifest pre-check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/demo --dry-run
+./bin/kueue-optimizer testrunner testscenarios/demo --dry-run
 
 # 2. Native 1x replay in an isolated kueue-optimizer chamber (~3 min active runtime):
-python3 deploy/scripts/testrunner.py testscenarios/demo   --namespace kueue-optimizer-chamber-demo   --port 16450
+./bin/kueue-optimizer testrunner testscenarios/demo --namespace kueue-optimizer-chamber-demo --port 16450
 
 # 3. Fast smoke-test replay at 2x speedup (~90s active runtime):
-python3 deploy/scripts/testrunner.py testscenarios/demo   --namespace kueue-optimizer-chamber-demo-fast   --port 16451   --speedup 2
+./bin/kueue-optimizer testrunner testscenarios/demo --namespace kueue-optimizer-chamber-demo-fast --port 16451 --speedup 2
 ```
 
 Always use a fresh isolated `--namespace` and `--port` per run (never reuse a chamber across A/B runs with `--skip-chamber-deploy`).
@@ -53,6 +56,7 @@ Always use a fresh isolated `--namespace` and `--port` per run (never reuse a ch
 Whenever `infra.json`, `workflows.json`, or `execution-time.json` changes, regenerate `README.md` and verify offline:
 
 ```bash
-python3 deploy/scripts/generate_scenario_readme.py testscenarios/demo
-python3 deploy/scripts/testrunner.py testscenarios/demo --dry-run
+make build-cli
+./bin/kueue-optimizer scenario-readme testscenarios/demo
+./bin/kueue-optimizer testrunner testscenarios/demo --dry-run
 ```

@@ -15,7 +15,7 @@ All `6/6` workloads finish cleanly (`worker-01` hot-swaps `t0-w1-tas` with `0` w
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures --speedup 2 --no-skip-initial-offset --scrape-output-dir /tmp/mk30-scrape --scrape-hash-names
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures --speedup 2 --no-skip-initial-offset --scrape-output-dir /tmp/mk30-scrape --scrape-hash-names
 ```
 
 ## Cluster Summaries

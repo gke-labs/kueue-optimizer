@@ -32,509 +32,914 @@ kind: ConfigMap
 metadata:
   name: mock-admission-check-code
 data:
-  controller.py: |
-    #!/usr/bin/env python3
-    # Copyright 2026 Google LLC
-    #
-    # Licensed under the Apache License, Version 2.0 (the "License");
-    # you may not use this file except in compliance with the License.
-    # You may obtain a copy of the License at
-    #
-    #     http://www.apache.org/licenses/LICENSE-2.0
-    #
-    # Unless required by applicable law or agreed to in writing, software
-    # distributed under the License is distributed on an "AS IS" BASIS,
-    # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-    # See the License for the specific language governing permissions and
-    # limitations under the License.
+  go.mod: |
+    module mock-admission-check
 
-    """Self-contained mock Kueue AdmissionCheck extension controller using Python stdlib only."""
+    go 1.27
+  main.go: |
+    // Copyright 2026 Google LLC
+    //
+    // Licensed under the Apache License, Version 2.0 (the "License");
+    // you may not use this file except in compliance with the License.
+    // You may obtain a copy of the License at
+    //
+    //     http://www.apache.org/licenses/LICENSE-2.0
+    //
+    // Unless required by applicable law or agreed to in writing, software
+    // distributed under the License is distributed on an "AS IS" BASIS,
+    // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    // See the License for the specific language governing permissions and
+    // limitations under the License.
 
-    from __future__ import annotations
+    // Self-contained mock Kueue AdmissionCheck extension controller using Go stdlib only.
+    package main
 
-    import base64
-    from datetime import datetime, timezone
-    import hashlib
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import json
-    import os
-    from pathlib import Path
-    import re
-    import signal
-    import ssl
-    import sys
-    import threading
-    import time
-    from typing import Any
-    import urllib.error
-    import urllib.request
+    import (
+    	"bytes"
+    	"context"
+    	"crypto/sha256"
+    	"crypto/tls"
+    	"crypto/x509"
+    	"encoding/base64"
+    	"encoding/hex"
+    	"encoding/json"
+    	"errors"
+    	"fmt"
+    	"io"
+    	"net"
+    	"net/http"
+    	"net/url"
+    	"os"
+    	"os/signal"
+    	"regexp"
+    	"strconv"
+    	"strings"
+    	"sync"
+    	"syscall"
+    	"time"
+    )
 
-    CONTROLLER_NAME = os.environ.get("CONTROLLER_NAME", "mock-ac.kueue-optimizer.gke.io/controller").strip()
-    CHECK_DELAY_SEC = max(0.0, float(os.environ.get("CHECK_DELAY_MS", "50")) / 1000.0)
-    POLL_INTERVAL_SEC = max(0.05, float(os.environ.get("POLL_INTERVAL_MS", "100")) / 1000.0)
-    LISTEN_PORT = int(os.environ.get("METRICS_PORT", "8080"))
-    TICKET_LABEL_UID = "mock.kueue-optimizer.gke.io/workload-uid"
-    TICKET_ANNOTATION_KEY = "mock-ac.kueue-optimizer.gke.io/ticket"
-    FIELD_MANAGER = "mock-admission-check-controller"
+    const (
+    	defaultControllerName = "mock-ac.kueue-optimizer.gke.io/controller"
+    	defaultKubeconfigPath = "/etc/kubernetes/pki/kubeconfig"
+    	fallbackCAPath        = "/etc/kubernetes/pki/ca.crt"
+    	fallbackCertPath      = "/etc/kubernetes/pki/admin.crt"
+    	fallbackKeyPath       = "/etc/kubernetes/pki/admin.key"
 
-    _STOP_EVENT = threading.Event()
-    _STATE_LOCK = threading.Lock()
-    _METRICS: dict[str, int] = {
-        "checks_ready_total": 0,
-        "tickets_created_total": 0,
-        "tickets_deleted_total": 0,
-        "reconcile_errors_total": 0,
-        "active_tickets": 0,
-        "ready": 0,
+    	ticketLabelUID      = "mock.kueue-optimizer.gke.io/workload-uid"
+    	ticketAnnotationKey = "mock-ac.kueue-optimizer.gke.io/ticket"
+    	fieldManager        = "mock-admission-check-controller"
+    	requestTimeout      = 15 * time.Second
+    )
+
+    var (
+    	reServer = regexp.MustCompile(`(?m)^\s*server:\s*["']?([^\s"']+)["']?`)
+    	reNonDNS = regexp.MustCompile(`[^a-z0-9-]`)
+    )
+
+    type config struct {
+    	controllerName string
+    	checkDelay     time.Duration
+    	pollInterval   time.Duration
+    	listenPort     int
+    	kubeconfigPath string
     }
 
+    func loadConfig() (config, error) {
+    	ctrlName := defaultControllerName
+    	if v, ok := os.LookupEnv("CONTROLLER_NAME"); ok {
+    		ctrlName = strings.TrimSpace(v)
+    	}
 
-    def _inc_metric(key: str, delta: int = 1) -> None:
-        with _STATE_LOCK:
-            _METRICS[key] = int(_METRICS.get(key, 0)) + delta
+    	checkDelayMs := 50.0
+    	if v, ok := os.LookupEnv("CHECK_DELAY_MS"); ok {
+    		parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+    		if err != nil {
+    			return config{}, fmt.Errorf("invalid CHECK_DELAY_MS %q: %w", v, err)
+    		}
+    		checkDelayMs = parsed
+    	}
+    	if checkDelayMs < 0 {
+    		checkDelayMs = 0
+    	}
 
+    	pollIntervalMs := 100.0
+    	if v, ok := os.LookupEnv("POLL_INTERVAL_MS"); ok {
+    		parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+    		if err != nil {
+    			return config{}, fmt.Errorf("invalid POLL_INTERVAL_MS %q: %w", v, err)
+    		}
+    		pollIntervalMs = parsed
+    	}
+    	if pollIntervalMs < 50 {
+    		pollIntervalMs = 50
+    	}
 
-    def _set_metric(key: str, value: int) -> None:
-        with _STATE_LOCK:
-            _METRICS[key] = value
+    	listenPort := 8080
+    	if v, ok := os.LookupEnv("METRICS_PORT"); ok {
+    		parsed, err := strconv.Atoi(strings.TrimSpace(v))
+    		if err != nil {
+    			return config{}, fmt.Errorf("invalid METRICS_PORT %q: %w", v, err)
+    		}
+    		listenPort = parsed
+    	}
 
+    	kubeconfigPath := defaultKubeconfigPath
+    	if v, ok := os.LookupEnv("KUBECONFIG"); ok && strings.TrimSpace(v) != "" {
+    		kubeconfigPath = strings.TrimSpace(v)
+    	}
 
-    def _now_rfc3339() -> str:
-        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    	return config{
+    		controllerName: ctrlName,
+    		checkDelay:     time.Duration(checkDelayMs * float64(time.Millisecond)),
+    		pollInterval:   time.Duration(pollIntervalMs * float64(time.Millisecond)),
+    		listenPort:     listenPort,
+    		kubeconfigPath: kubeconfigPath,
+    	}, nil
+    }
 
+    type metricsSnapshot struct {
+    	checksReadyTotal     int64
+    	ticketsCreatedTotal  int64
+    	ticketsDeletedTotal  int64
+    	reconcileErrorsTotal int64
+    	activeTickets        int64
+    	ready                bool
+    }
 
-    def _load_kube_client_config() -> tuple[str, ssl.SSLContext]:
-        kc_path = Path(os.environ.get("KUBECONFIG", "/etc/kubernetes/pki/kubeconfig"))
-        kc_text = kc_path.read_text(encoding="utf-8")
-        m_srv = re.search(r"^\s*server:\s*(\S+)", kc_text, flags=re.MULTILINE)
-        if not m_srv:
-            raise RuntimeError(f"Missing server URL in {kc_path}")
-        server_url = m_srv.group(1).rstrip("/")
+    type metricsStore struct {
+    	mu   sync.Mutex
+    	snap metricsSnapshot
+    }
 
-        cert_dir = Path("/tmp/kube-certs")
-        cert_dir.mkdir(parents=True, exist_ok=True)
+    func (m *metricsStore) incChecksReady() {
+    	m.mu.Lock()
+    	m.snap.checksReadyTotal++
+    	m.mu.Unlock()
+    }
 
-        def _extract_b64_or_fallback(field: str, fallback: Path, out_name: str) -> Path:
-            m = re.search(rf"^\s*{re.escape(field)}:\s*([A-Za-z0-9+/=]+)", kc_text, flags=re.MULTILINE)
-            out_path = cert_dir / out_name
-            if m:
-                out_path.write_bytes(base64.b64decode(m.group(1)))
-            else:
-                out_path.write_bytes(fallback.read_bytes())
-            return out_path
+    func (m *metricsStore) incTicketsCreated() {
+    	m.mu.Lock()
+    	m.snap.ticketsCreatedTotal++
+    	m.mu.Unlock()
+    }
 
-        ca_file = _extract_b64_or_fallback(
-            "certificate-authority-data", Path("/etc/kubernetes/pki/ca.crt"), "ca.crt"
-        )
-        crt_file = _extract_b64_or_fallback(
-            "client-certificate-data", Path("/etc/kubernetes/pki/admin.crt"), "client.crt"
-        )
-        key_file = _extract_b64_or_fallback(
-            "client-key-data", Path("/etc/kubernetes/pki/admin.key"), "client.key"
-        )
+    func (m *metricsStore) incTicketsDeleted() {
+    	m.mu.Lock()
+    	m.snap.ticketsDeletedTotal++
+    	m.mu.Unlock()
+    }
 
-        ctx = ssl.create_default_context(cafile=str(ca_file))
-        ctx.load_cert_chain(certfile=str(crt_file), keyfile=str(key_file))
-        return server_url, ctx
+    func (m *metricsStore) incReconcileErrors() {
+    	m.mu.Lock()
+    	m.snap.reconcileErrorsTotal++
+    	m.mu.Unlock()
+    }
 
+    func (m *metricsStore) setActiveTickets(v int64) {
+    	m.mu.Lock()
+    	m.snap.activeTickets = v
+    	m.mu.Unlock()
+    }
 
-    class KubeClient:
-        def __init__(self, server_url: str, ssl_ctx: ssl.SSLContext) -> None:
-            self.server_url = server_url
-            self.opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
-                urllib.request.HTTPSHandler(context=ssl_ctx),
-            )
+    func (m *metricsStore) setReady(v bool) {
+    	m.mu.Lock()
+    	m.snap.ready = v
+    	m.mu.Unlock()
+    }
 
-        def request(
-            self,
-            method: str,
-            path: str,
-            body: dict[str, Any] | None = None,
-            *,
-            content_type: str = "application/json",
-            timeout: float = 15.0,
-        ) -> tuple[int, dict[str, Any]]:
-            data = json.dumps(body).encode("utf-8") if body is not None else None
-            headers = {"Accept": "application/json"}
-            if data is not None:
-                headers["Content-Type"] = content_type
-            req = urllib.request.Request(
-                f"{self.server_url}{path}",
-                data=data,
-                headers=headers,
-                method=method,
-            )
-            try:
-                with self.opener.open(req, timeout=timeout) as resp:
-                    raw = resp.read()
-                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
-                    return int(resp.status), parsed if isinstance(parsed, dict) else {}
-            except urllib.error.HTTPError as err:
-                raw = err.read()
-                try:
-                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
-                except Exception:
-                    parsed = {"message": raw.decode("utf-8", errors="replace")}
-                return int(err.code), parsed if isinstance(parsed, dict) else {}
+    func (m *metricsStore) snapshot() metricsSnapshot {
+    	m.mu.Lock()
+    	defer m.mu.Unlock()
+    	return m.snap
+    }
 
+    func nowRFC3339() string {
+    	return time.Now().UTC().Format(time.RFC3339)
+    }
 
-    class _Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            with _STATE_LOCK:
-                snap = dict(_METRICS)
-            if self.path == "/healthz":
-                self._send(200, "text/plain", "ok\n")
-            elif self.path == "/readyz":
-                if snap.get("ready"):
-                    self._send(200, "text/plain", "ok\n")
-                else:
-                    self._send(503, "text/plain", "not ready\n")
-            elif self.path == "/metrics":
-                lines = [
-                    "# HELP mock_ac_checks_ready_total Total Workload AdmissionChecks marked Ready.",
-                    "# TYPE mock_ac_checks_ready_total counter",
-                    f"mock_ac_checks_ready_total {snap['checks_ready_total']}",
-                    "# HELP mock_ac_tickets_created_total Total MockTicket CRs created.",
-                    "# TYPE mock_ac_tickets_created_total counter",
-                    f"mock_ac_tickets_created_total {snap['tickets_created_total']}",
-                    "# HELP mock_ac_tickets_deleted_total Total MockTicket CRs deleted.",
-                    "# TYPE mock_ac_tickets_deleted_total counter",
-                    f"mock_ac_tickets_deleted_total {snap['tickets_deleted_total']}",
-                    "# HELP mock_ac_reconcile_errors_total Total controller reconcile errors.",
-                    "# TYPE mock_ac_reconcile_errors_total counter",
-                    f"mock_ac_reconcile_errors_total {snap['reconcile_errors_total']}",
-                    "# HELP mock_ac_active_tickets Current number of active MockTicket CRs.",
-                    "# TYPE mock_ac_active_tickets gauge",
-                    f"mock_ac_active_tickets {snap['active_tickets']}",
-                ]
-                self._send(200, "text/plain; version=0.0.4; charset=utf-8", "\n".join(lines) + "\n")
-            else:
-                self._send(404, "text/plain", "not found\n")
+    func extractB64OrFallback(kcText, field, fallbackPath string) ([]byte, error) {
+    	re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(field) + `:\s*["']?([A-Za-z0-9+/=]+)["']?`)
+    	if m := re.FindStringSubmatch(kcText); len(m) == 2 {
+    		raw, err := base64.StdEncoding.DecodeString(m[1])
+    		if err != nil {
+    			return nil, fmt.Errorf("decode %s: %w", field, err)
+    		}
+    		return raw, nil
+    	}
+    	raw, err := os.ReadFile(fallbackPath)
+    	if err != nil {
+    		return nil, fmt.Errorf("read fallback %s for %s: %w", fallbackPath, field, err)
+    	}
+    	return raw, nil
+    }
 
-        def _send(self, code: int, content_type: str, body: str) -> None:
-            payload = body.encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+    type kubeClient struct {
+    	serverURL string
+    	http      *http.Client
+    }
 
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
+    func loadKubeClient(kcPath string) (*kubeClient, error) {
+    	kcBytes, err := os.ReadFile(kcPath)
+    	if err != nil {
+    		return nil, fmt.Errorf("read kubeconfig %s: %w", kcPath, err)
+    	}
+    	kcText := string(kcBytes)
+    	mSrv := reServer.FindStringSubmatch(kcText)
+    	if len(mSrv) != 2 {
+    		return nil, fmt.Errorf("missing server URL in %s", kcPath)
+    	}
+    	serverURL := strings.TrimRight(mSrv[1], "/")
 
+    	caPEM, err := extractB64OrFallback(kcText, "certificate-authority-data", fallbackCAPath)
+    	if err != nil {
+    		return nil, err
+    	}
+    	certPEM, err := extractB64OrFallback(kcText, "client-certificate-data", fallbackCertPath)
+    	if err != nil {
+    		return nil, err
+    	}
+    	keyPEM, err := extractB64OrFallback(kcText, "client-key-data", fallbackKeyPath)
+    	if err != nil {
+    		return nil, err
+    	}
 
-    def _ticket_name(wl_name: str, ac_name: str) -> str:
-        raw = f"{wl_name}-{ac_name}"
-        cleaned = re.sub(r"[^a-z0-9-]", "-", raw.lower()).strip("-") or "ticket"
-        suffix = hashlib.sha256(f"{wl_name}/{ac_name}".encode("utf-8")).hexdigest()[:6]
-        prefix = cleaned[:55].rstrip("-") or "ticket"
-        return f"{prefix}-{suffix}"
+    	caPool := x509.NewCertPool()
+    	if !caPool.AppendCertsFromPEM(caPEM) {
+    		return nil, fmt.Errorf("failed to parse CA certificate PEM")
+    	}
+    	clientCert, err := tls.X509KeyPair(certPEM, keyPEM)
+    	if err != nil {
+    		return nil, fmt.Errorf("load client keypair: %w", err)
+    	}
 
+    	tr := &http.Transport{
+    		Proxy: nil,
+    		TLSClientConfig: &tls.Config{
+    			RootCAs:      caPool,
+    			Certificates: []tls.Certificate{clientCert},
+    			MinVersion:   tls.VersionTLS12,
+    		},
+    		MaxIdleConns:          16,
+    		IdleConnTimeout:       60 * time.Second,
+    		TLSHandshakeTimeout:   10 * time.Second,
+    		ExpectContinueTimeout: 1 * time.Second,
+    	}
+    	return &kubeClient{
+    		serverURL: serverURL,
+    		http:      &http.Client{Transport: tr},
+    	}, nil
+    }
 
-    def _cond_is_true(obj: dict[str, Any], cond_type: str) -> bool:
-        for cond in (obj.get("status") or {}).get("conditions") or []:
-            if isinstance(cond, dict) and cond.get("type") == cond_type and cond.get("status") == "True":
-                return True
-        return False
+    func (c *kubeClient) do(ctx context.Context, method, path string, body any, contentType string) (int, []byte, error) {
+    	reqCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+    	defer cancel()
 
+    	var bodyReader io.Reader
+    	if body != nil {
+    		payload, err := json.Marshal(body)
+    		if err != nil {
+    			return 0, nil, fmt.Errorf("marshal request body: %w", err)
+    		}
+    		bodyReader = bytes.NewReader(payload)
+    	}
 
-    def _reconcile_admission_checks(client: KubeClient) -> set[str]:
-        st, data = client.request("GET", "/apis/kueue.x-k8s.io/v1beta2/admissionchecks")
-        if st != 200:
-            raise RuntimeError(f"GET admissionchecks failed (HTTP {st}): {data}")
-        owned: set[str] = set()
-        now = _now_rfc3339()
-        for ac in data.get("items") or []:
-            if not isinstance(ac, dict):
-                continue
-            meta = ac.get("metadata") or {}
-            ac_name = str(meta.get("name") or "")
-            spec = ac.get("spec") or {}
-            if spec.get("controllerName") != CONTROLLER_NAME or meta.get("deletionTimestamp"):
-                continue
-            owned.add(ac_name)
-            gen = int(meta.get("generation") or 1)
-            active_cond = next(
-                (
-                    c
-                    for c in ((ac.get("status") or {}).get("conditions") or [])
-                    if isinstance(c, dict) and c.get("type") == "Active"
-                ),
-                None,
-            )
-            if (
-                active_cond
-                and active_cond.get("status") == "True"
-                and int(active_cond.get("observedGeneration") or 0) == gen
-            ):
-                continue
-            ltt = (
-                active_cond.get("lastTransitionTime")
-                if active_cond and active_cond.get("status") == "True"
-                else now
-            )
-            patch_doc = {
-                "apiVersion": "kueue.x-k8s.io/v1beta2",
-                "kind": "AdmissionCheck",
-                "metadata": {"name": ac_name},
-                "status": {
-                    "conditions": [
-                        {
-                            "type": "Active",
-                            "status": "True",
-                            "observedGeneration": gen,
-                            "lastTransitionTime": ltt,
-                            "reason": "Active",
-                            "message": "Mock admission check controller is active",
-                        }
-                    ]
-                },
-            }
-            p_st, p_resp = client.request(
-                "PATCH",
-                f"/apis/kueue.x-k8s.io/v1beta2/admissionchecks/{ac_name}/status"
-                f"?fieldManager={FIELD_MANAGER}&force=true",
-                patch_doc,
-                content_type="application/apply-patch+yaml",
-            )
-            if not (200 <= p_st < 300) and p_st != 404:
-                raise RuntimeError(f"PATCH AdmissionCheck/{ac_name} status failed (HTTP {p_st}): {p_resp}")
-        return owned
+    	req, err := http.NewRequestWithContext(reqCtx, method, c.serverURL+path, bodyReader)
+    	if err != nil {
+    		return 0, nil, fmt.Errorf("create request %s %s: %w", method, path, err)
+    	}
+    	req.Header.Set("Accept", "application/json")
+    	if body != nil {
+    		if contentType == "" {
+    			contentType = "application/json"
+    		}
+    		req.Header.Set("Content-Type", contentType)
+    	}
 
+    	resp, err := c.http.Do(req)
+    	if err != nil {
+    		return 0, nil, err
+    	}
+    	defer resp.Body.Close()
 
-    def _reconcile_workloads(
-        client: KubeClient,
-        owned_checks: set[str],
-        pending_since: dict[tuple[str, str], float],
-    ) -> None:
-        st_wl, data_wl = client.request("GET", "/apis/kueue.x-k8s.io/v1beta2/workloads")
-        if st_wl != 200:
-            raise RuntimeError(f"GET workloads failed (HTTP {st_wl}): {data_wl}")
-        st_tk, data_tk = client.request("GET", "/apis/mock.kueue-optimizer.gke.io/v1alpha1/mocktickets")
-        if st_tk != 200:
-            raise RuntimeError(f"GET mocktickets failed (HTTP {st_tk}): {data_tk}")
+    	raw, err := io.ReadAll(resp.Body)
+    	if err != nil {
+    		return resp.StatusCode, nil, fmt.Errorf("read response %s %s: %w", method, path, err)
+    	}
+    	return resp.StatusCode, raw, nil
+    }
 
-        tickets_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-        active_tickets_count = 0
-        for tk in data_tk.get("items") or []:
-            if not isinstance(tk, dict):
-                continue
-            tm = tk.get("metadata") or {}
-            if not tm.get("deletionTimestamp"):
-                active_tickets_count += 1
-            t_key = (str(tm.get("namespace") or "default"), str(tm.get("name") or ""))
-            if t_key[1]:
-                tickets_by_key[t_key] = tk
+    func newHTTPHandler(m *metricsStore) http.Handler {
+    	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+    		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+    			writeResponse(w, http.StatusMethodNotAllowed, "text/plain", "method not allowed\n")
+    			return
+    		}
+    		snap := m.snapshot()
+    		switch r.URL.Path {
+    		case "/healthz":
+    			writeResponse(w, http.StatusOK, "text/plain", "ok\n")
+    		case "/readyz":
+    			if snap.ready {
+    				writeResponse(w, http.StatusOK, "text/plain", "ok\n")
+    			} else {
+    				writeResponse(w, http.StatusServiceUnavailable, "text/plain", "not ready\n")
+    			}
+    		case "/metrics":
+    			body := fmt.Sprintf(
+    				"# HELP mock_ac_checks_ready_total Total Workload AdmissionChecks marked Ready.\n"+
+    					"# TYPE mock_ac_checks_ready_total counter\n"+
+    					"mock_ac_checks_ready_total %d\n"+
+    					"# HELP mock_ac_tickets_created_total Total MockTicket CRs created.\n"+
+    					"# TYPE mock_ac_tickets_created_total counter\n"+
+    					"mock_ac_tickets_created_total %d\n"+
+    					"# HELP mock_ac_tickets_deleted_total Total MockTicket CRs deleted.\n"+
+    					"# TYPE mock_ac_tickets_deleted_total counter\n"+
+    					"mock_ac_tickets_deleted_total %d\n"+
+    					"# HELP mock_ac_reconcile_errors_total Total controller reconcile errors.\n"+
+    					"# TYPE mock_ac_reconcile_errors_total counter\n"+
+    					"mock_ac_reconcile_errors_total %d\n"+
+    					"# HELP mock_ac_active_tickets Current number of active MockTicket CRs.\n"+
+    					"# TYPE mock_ac_active_tickets gauge\n"+
+    					"mock_ac_active_tickets %d\n",
+    				snap.checksReadyTotal,
+    				snap.ticketsCreatedTotal,
+    				snap.ticketsDeletedTotal,
+    				snap.reconcileErrorsTotal,
+    				snap.activeTickets,
+    			)
+    			writeResponse(w, http.StatusOK, "text/plain; version=0.0.4; charset=utf-8", body)
+    		default:
+    			writeResponse(w, http.StatusNotFound, "text/plain", "not found\n")
+    		}
+    	})
+    }
 
-        _set_metric("active_tickets", active_tickets_count)
-        expected_ticket_keys: set[tuple[str, str]] = set()
-        now_mono = time.monotonic()
+    func writeResponse(w http.ResponseWriter, code int, contentType, body string) {
+    	w.Header().Set("Content-Type", contentType)
+    	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+    	w.WriteHeader(code)
+    	_, _ = io.WriteString(w, body)
+    }
 
-        for wl in data_wl.get("items") or []:
-            if not isinstance(wl, dict):
-                continue
-            wm = wl.get("metadata") or {}
-            wl_ns = str(wm.get("namespace") or "default")
-            wl_name = str(wm.get("name") or "")
-            wl_uid = str(wm.get("uid") or "")
-            wl_rv = str(wm.get("resourceVersion") or "")
-            wl_spec = wl.get("spec") or {}
+    type objectMeta struct {
+    	Name              string            `json:"name,omitempty"`
+    	Namespace         string            `json:"namespace,omitempty"`
+    	UID               string            `json:"uid,omitempty"`
+    	ResourceVersion   string            `json:"resourceVersion,omitempty"`
+    	Generation        int64             `json:"generation,omitempty"`
+    	DeletionTimestamp string            `json:"deletionTimestamp,omitempty"`
+    	Labels            map[string]string `json:"labels,omitempty"`
+    	OwnerReferences   []ownerReference  `json:"ownerReferences,omitempty"`
+    }
 
-            eligible = (
-                not wm.get("deletionTimestamp")
-                and wl_spec.get("active", True) is not False
-                and _cond_is_true(wl, "QuotaReserved")
-                and not _cond_is_true(wl, "Finished")
-                and not _cond_is_true(wl, "Evicted")
-                and not _cond_is_true(wl, "Preempted")
-            )
-            if not eligible or not owned_checks:
-                continue
+    type ownerReference struct {
+    	APIVersion         string `json:"apiVersion"`
+    	Kind               string `json:"kind"`
+    	Name               string `json:"name"`
+    	UID                string `json:"uid"`
+    	Controller         bool   `json:"controller"`
+    	BlockOwnerDeletion bool   `json:"blockOwnerDeletion"`
+    }
 
-            ac_states = (wl.get("status") or {}).get("admissionChecks") or []
-            for ac_state in ac_states:
-                if not isinstance(ac_state, dict):
-                    continue
-                ac_name = str(ac_state.get("name") or "")
-                if ac_name not in owned_checks:
-                    continue
-                tk_name = _ticket_name(wl_name, ac_name)
-                tk_key = (wl_ns, tk_name)
-                state_val = str(ac_state.get("state") or "")
-                if state_val in ("Ready", "Pending"):
-                    expected_ticket_keys.add(tk_key)
-                if state_val != "Pending":
-                    pending_since.pop(tk_key, None)
-                    continue
+    type condition struct {
+    	Type               string `json:"type"`
+    	Status             string `json:"status"`
+    	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
+    	LastTransitionTime string `json:"lastTransitionTime,omitempty"`
+    	Reason             string `json:"reason,omitempty"`
+    	Message            string `json:"message,omitempty"`
+    }
 
-                if tk_key not in tickets_by_key:
-                    tk_doc = {
-                        "apiVersion": "mock.kueue-optimizer.gke.io/v1alpha1",
-                        "kind": "MockTicket",
-                        "metadata": {
-                            "name": tk_name,
-                            "namespace": wl_ns,
-                            "labels": {TICKET_LABEL_UID: wl_uid},
-                            "ownerReferences": [
-                                {
-                                    "apiVersion": "kueue.x-k8s.io/v1beta2",
-                                    "kind": "Workload",
-                                    "name": wl_name,
-                                    "uid": wl_uid,
-                                    "controller": True,
-                                    "blockOwnerDeletion": False,
-                                }
-                            ],
-                        },
-                        "spec": {
-                            "workloadName": wl_name,
-                            "admissionCheck": ac_name,
-                        },
-                    }
-                    c_st, c_resp = client.request(
-                        "POST",
-                        f"/apis/mock.kueue-optimizer.gke.io/v1alpha1/namespaces/{wl_ns}/mocktickets",
-                        tk_doc,
-                    )
-                    if 200 <= c_st < 300:
-                        tickets_by_key[tk_key] = c_resp
-                        pending_since[tk_key] = now_mono
-                        _inc_metric("tickets_created_total")
-                    elif c_st != 409:
-                        raise RuntimeError(
-                            f"POST MockTicket/{wl_ns}/{tk_name} failed (HTTP {c_st}): {c_resp}"
-                        )
-                    continue
+    type admissionCheckList struct {
+    	Items []admissionCheck `json:"items"`
+    }
 
-                tk_obj = tickets_by_key[tk_key]
-                if (tk_obj.get("metadata") or {}).get("deletionTimestamp"):
-                    continue
+    type admissionCheck struct {
+    	Metadata objectMeta `json:"metadata"`
+    	Spec     struct {
+    		ControllerName string `json:"controllerName"`
+    	} `json:"spec"`
+    	Status struct {
+    		Conditions []condition `json:"conditions"`
+    	} `json:"status"`
+    }
 
-                started = pending_since.setdefault(tk_key, now_mono)
-                if (now_mono - started) < CHECK_DELAY_SEC:
-                    continue
+    type admissionCheckStatusPatch struct {
+    	APIVersion string `json:"apiVersion"`
+    	Kind       string `json:"kind"`
+    	Metadata   struct {
+    		Name string `json:"name"`
+    	} `json:"metadata"`
+    	Status struct {
+    		Conditions []condition `json:"conditions"`
+    	} `json:"status"`
+    }
 
-                if not ((tk_obj.get("status") or {}).get("ready") is True):
-                    tk_st_patch = {
-                        "apiVersion": "mock.kueue-optimizer.gke.io/v1alpha1",
-                        "kind": "MockTicket",
-                        "metadata": {"name": tk_name, "namespace": wl_ns},
-                        "status": {
-                            "ready": True,
-                            "phase": "Ready",
-                            "message": f"Prepared ticket for {wl_name}",
-                        },
-                    }
-                    s_st, s_resp = client.request(
-                        "PATCH",
-                        f"/apis/mock.kueue-optimizer.gke.io/v1alpha1/namespaces/{wl_ns}/mocktickets/{tk_name}/status"
-                        f"?fieldManager={FIELD_MANAGER}&force=true",
-                        tk_st_patch,
-                        content_type="application/apply-patch+yaml",
-                    )
-                    if not (200 <= s_st < 300) and s_st != 404:
-                        raise RuntimeError(
-                            f"PATCH MockTicket/{wl_ns}/{tk_name} status failed (HTTP {s_st}): {s_resp}"
-                        )
+    type workloadList struct {
+    	Items []workload `json:"items"`
+    }
 
-                ps_updates = [
-                    {
-                        "name": str(ps.get("name") or "main"),
-                        "annotations": {TICKET_ANNOTATION_KEY: tk_name},
-                    }
-                    for ps in (wl_spec.get("podSets") or [])
-                    if isinstance(ps, dict) and ps.get("name")
-                ]
-                wl_patch = {
-                    "apiVersion": "kueue.x-k8s.io/v1beta2",
-                    "kind": "Workload",
-                    "metadata": {
-                        "name": wl_name,
-                        "namespace": wl_ns,
-                        "resourceVersion": wl_rv,
-                    },
-                    "status": {
-                        "admissionChecks": [
-                            {
-                                "name": ac_name,
-                                "state": "Ready",
-                                "lastTransitionTime": _now_rfc3339(),
-                                "message": f"MockTicket {tk_name} is ready",
-                                **({"podSetUpdates": ps_updates} if ps_updates else {}),
-                            }
-                        ]
-                    },
-                }
-                w_st, w_resp = client.request(
-                    "PATCH",
-                    f"/apis/kueue.x-k8s.io/v1beta2/namespaces/{wl_ns}/workloads/{wl_name}/status"
-                    f"?fieldManager={FIELD_MANAGER}&force=true",
-                    wl_patch,
-                    content_type="application/apply-patch+yaml",
-                )
-                if 200 <= w_st < 300:
-                    _inc_metric("checks_ready_total")
-                    pending_since.pop(tk_key, None)
-                elif w_st not in (404, 409):
-                    raise RuntimeError(
-                        f"PATCH Workload/{wl_ns}/{wl_name} status failed (HTTP {w_st}): {w_resp}"
-                    )
+    type workload struct {
+    	Metadata objectMeta `json:"metadata"`
+    	Spec     struct {
+    		Active  *bool `json:"active"`
+    		PodSets []struct {
+    			Name string `json:"name"`
+    		} `json:"podSets"`
+    	} `json:"spec"`
+    	Status struct {
+    		Conditions      []condition           `json:"conditions"`
+    		AdmissionChecks []admissionCheckState `json:"admissionChecks"`
+    	} `json:"status"`
+    }
 
-        for tk_key, tk_obj in tickets_by_key.items():
-            tm = tk_obj.get("metadata") or {}
-            if tm.get("deletionTimestamp"):
-                continue
-            if tk_key not in expected_ticket_keys:
-                d_st, d_resp = client.request(
-                    "DELETE",
-                    f"/apis/mock.kueue-optimizer.gke.io/v1alpha1/namespaces/{tk_key[0]}/mocktickets/{tk_key[1]}",
-                )
-                pending_since.pop(tk_key, None)
-                if 200 <= d_st < 300:
-                    _inc_metric("tickets_deleted_total")
-                elif d_st != 404:
-                    raise RuntimeError(
-                        f"DELETE MockTicket/{tk_key[0]}/{tk_key[1]} failed (HTTP {d_st}): {d_resp}"
-                    )
+    type admissionCheckState struct {
+    	Name               string         `json:"name"`
+    	State              string         `json:"state"`
+    	LastTransitionTime string         `json:"lastTransitionTime,omitempty"`
+    	Message            string         `json:"message,omitempty"`
+    	PodSetUpdates      []podSetUpdate `json:"podSetUpdates,omitempty"`
+    }
 
+    type podSetUpdate struct {
+    	Name        string            `json:"name"`
+    	Annotations map[string]string `json:"annotations,omitempty"`
+    }
 
-    def main() -> int:
-        def _handle_sig(_signum: int, _frame: Any) -> None:
-            _STOP_EVENT.set()
+    type workloadStatusPatch struct {
+    	APIVersion string `json:"apiVersion"`
+    	Kind       string `json:"kind"`
+    	Metadata   struct {
+    		Name            string `json:"name"`
+    		Namespace       string `json:"namespace"`
+    		ResourceVersion string `json:"resourceVersion"`
+    	} `json:"metadata"`
+    	Status struct {
+    		AdmissionChecks []admissionCheckState `json:"admissionChecks"`
+    	} `json:"status"`
+    }
 
-        signal.signal(signal.SIGTERM, _handle_sig)
-        signal.signal(signal.SIGINT, _handle_sig)
+    type mockTicketList struct {
+    	Items []mockTicket `json:"items"`
+    }
 
-        server = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), _Handler)
-        t_http = threading.Thread(target=server.serve_forever, daemon=True)
-        t_http.start()
+    type mockTicket struct {
+    	Metadata objectMeta       `json:"metadata"`
+    	Spec     mockTicketSpec   `json:"spec"`
+    	Status   mockTicketStatus `json:"status"`
+    }
 
-        server_url, ssl_ctx = _load_kube_client_config()
-        client = KubeClient(server_url, ssl_ctx)
-        pending_since: dict[tuple[str, str], float] = {}
-        print(
-            f"mock-admission-check-controller started (controllerName={CONTROLLER_NAME}, "
-            f"checkDelayMs={int(CHECK_DELAY_SEC * 1000)}, port={LISTEN_PORT})",
-            flush=True,
-        )
+    type mockTicketCreate struct {
+    	APIVersion string         `json:"apiVersion"`
+    	Kind       string         `json:"kind"`
+    	Metadata   objectMeta     `json:"metadata"`
+    	Spec       mockTicketSpec `json:"spec"`
+    }
 
-        while not _STOP_EVENT.is_set():
-            try:
-                owned_checks = _reconcile_admission_checks(client)
-                _reconcile_workloads(client, owned_checks, pending_since)
-                _set_metric("ready", 1)
-            except Exception as exc:
-                _inc_metric("reconcile_errors_total")
-                print(f"reconcile error: {exc}", file=sys.stderr, flush=True)
-            _STOP_EVENT.wait(POLL_INTERVAL_SEC)
+    type mockTicketSpec struct {
+    	WorkloadName   string `json:"workloadName"`
+    	AdmissionCheck string `json:"admissionCheck"`
+    }
 
-        server.shutdown()
-        return 0
+    type mockTicketStatus struct {
+    	Ready   bool   `json:"ready"`
+    	Phase   string `json:"phase,omitempty"`
+    	Message string `json:"message,omitempty"`
+    }
 
+    type mockTicketStatusPatch struct {
+    	APIVersion string `json:"apiVersion"`
+    	Kind       string `json:"kind"`
+    	Metadata   struct {
+    		Name      string `json:"name"`
+    		Namespace string `json:"namespace"`
+    	} `json:"metadata"`
+    	Status mockTicketStatus `json:"status"`
+    }
 
-    if __name__ == "__main__":
-        sys.exit(main())
+    type ticketKey struct {
+    	namespace string
+    	name      string
+    }
+
+    func ticketName(wlName, acName string) string {
+    	raw := strings.ToLower(wlName + "-" + acName)
+    	cleaned := strings.Trim(reNonDNS.ReplaceAllString(raw, "-"), "-")
+    	if cleaned == "" {
+    		cleaned = "ticket"
+    	}
+    	sum := sha256.Sum256([]byte(wlName + "/" + acName))
+    	suffix := hex.EncodeToString(sum[:])[:6]
+    	prefix := cleaned
+    	if len(prefix) > 55 {
+    		prefix = prefix[:55]
+    	}
+    	prefix = strings.TrimRight(prefix, "-")
+    	if prefix == "" {
+    		prefix = "ticket"
+    	}
+    	return prefix + "-" + suffix
+    }
+
+    func condIsTrue(conditions []condition, condType string) bool {
+    	for _, c := range conditions {
+    		if c.Type == condType && c.Status == "True" {
+    			return true
+    		}
+    	}
+    	return false
+    }
+
+    func reconcileAdmissionChecks(ctx context.Context, client *kubeClient, controllerName string) (map[string]struct{}, error) {
+    	st, raw, err := client.do(ctx, http.MethodGet, "/apis/kueue.x-k8s.io/v1beta2/admissionchecks", nil, "")
+    	if err != nil {
+    		return nil, fmt.Errorf("GET admissionchecks: %w", err)
+    	}
+    	if st != http.StatusOK {
+    		return nil, fmt.Errorf("GET admissionchecks failed (HTTP %d): %s", st, string(raw))
+    	}
+    	var list admissionCheckList
+    	if err := json.Unmarshal(raw, &list); err != nil {
+    		return nil, fmt.Errorf("decode admissionchecks: %w", err)
+    	}
+
+    	owned := make(map[string]struct{})
+    	now := nowRFC3339()
+    	for _, ac := range list.Items {
+    		acName := ac.Metadata.Name
+    		if ac.Spec.ControllerName != controllerName || ac.Metadata.DeletionTimestamp != "" {
+    			continue
+    		}
+    		owned[acName] = struct{}{}
+    		gen := ac.Metadata.Generation
+    		if gen == 0 {
+    			gen = 1
+    		}
+    		var activeCond *condition
+    		for i := range ac.Status.Conditions {
+    			if ac.Status.Conditions[i].Type == "Active" {
+    				activeCond = &ac.Status.Conditions[i]
+    				break
+    			}
+    		}
+    		if activeCond != nil && activeCond.Status == "True" && activeCond.ObservedGeneration == gen {
+    			continue
+    		}
+    		ltt := now
+    		if activeCond != nil && activeCond.Status == "True" && activeCond.LastTransitionTime != "" {
+    			ltt = activeCond.LastTransitionTime
+    		}
+
+    		var patchDoc admissionCheckStatusPatch
+    		patchDoc.APIVersion = "kueue.x-k8s.io/v1beta2"
+    		patchDoc.Kind = "AdmissionCheck"
+    		patchDoc.Metadata.Name = acName
+    		patchDoc.Status.Conditions = []condition{
+    			{
+    				Type:               "Active",
+    				Status:             "True",
+    				ObservedGeneration: gen,
+    				LastTransitionTime: ltt,
+    				Reason:             "Active",
+    				Message:            "Mock admission check controller is active",
+    			},
+    		}
+
+    		path := fmt.Sprintf(
+    			"/apis/kueue.x-k8s.io/v1beta2/admissionchecks/%s/status?fieldManager=%s&force=true",
+    			url.PathEscape(acName),
+    			url.QueryEscape(fieldManager),
+    		)
+    		pSt, pRaw, err := client.do(ctx, http.MethodPatch, path, patchDoc, "application/apply-patch+yaml")
+    		if err != nil {
+    			return nil, fmt.Errorf("PATCH AdmissionCheck/%s status: %w", acName, err)
+    		}
+    		if (pSt < 200 || pSt >= 300) && pSt != http.StatusNotFound {
+    			return nil, fmt.Errorf("PATCH AdmissionCheck/%s status failed (HTTP %d): %s", acName, pSt, string(pRaw))
+    		}
+    	}
+    	return owned, nil
+    }
+
+    func reconcileWorkloads(
+    	ctx context.Context,
+    	client *kubeClient,
+    	cfg config,
+    	ownedChecks map[string]struct{},
+    	pendingSince map[ticketKey]time.Time,
+    	metrics *metricsStore,
+    ) error {
+    	stWL, rawWL, err := client.do(ctx, http.MethodGet, "/apis/kueue.x-k8s.io/v1beta2/workloads", nil, "")
+    	if err != nil {
+    		return fmt.Errorf("GET workloads: %w", err)
+    	}
+    	if stWL != http.StatusOK {
+    		return fmt.Errorf("GET workloads failed (HTTP %d): %s", stWL, string(rawWL))
+    	}
+    	var wlList workloadList
+    	if err := json.Unmarshal(rawWL, &wlList); err != nil {
+    		return fmt.Errorf("decode workloads: %w", err)
+    	}
+
+    	stTK, rawTK, err := client.do(ctx, http.MethodGet, "/apis/mock.kueue-optimizer.gke.io/v1alpha1/mocktickets", nil, "")
+    	if err != nil {
+    		return fmt.Errorf("GET mocktickets: %w", err)
+    	}
+    	if stTK != http.StatusOK {
+    		return fmt.Errorf("GET mocktickets failed (HTTP %d): %s", stTK, string(rawTK))
+    	}
+    	var tkList mockTicketList
+    	if err := json.Unmarshal(rawTK, &tkList); err != nil {
+    		return fmt.Errorf("decode mocktickets: %w", err)
+    	}
+
+    	ticketsByKey := make(map[ticketKey]mockTicket, len(tkList.Items))
+    	var activeTicketsCount int64
+    	for _, tk := range tkList.Items {
+    		if tk.Metadata.DeletionTimestamp == "" {
+    			activeTicketsCount++
+    		}
+    		ns := tk.Metadata.Namespace
+    		if ns == "" {
+    			ns = "default"
+    		}
+    		if tk.Metadata.Name != "" {
+    			ticketsByKey[ticketKey{namespace: ns, name: tk.Metadata.Name}] = tk
+    		}
+    	}
+
+    	metrics.setActiveTickets(activeTicketsCount)
+    	expectedTicketKeys := make(map[ticketKey]struct{})
+    	nowMono := time.Now()
+
+    	for _, wl := range wlList.Items {
+    		wlNS := wl.Metadata.Namespace
+    		if wlNS == "" {
+    			wlNS = "default"
+    		}
+    		wlName := wl.Metadata.Name
+    		wlUID := wl.Metadata.UID
+    		wlRV := wl.Metadata.ResourceVersion
+
+    		active := wl.Spec.Active == nil || *wl.Spec.Active
+    		eligible := wl.Metadata.DeletionTimestamp == "" &&
+    			active &&
+    			condIsTrue(wl.Status.Conditions, "QuotaReserved") &&
+    			!condIsTrue(wl.Status.Conditions, "Finished") &&
+    			!condIsTrue(wl.Status.Conditions, "Evicted") &&
+    			!condIsTrue(wl.Status.Conditions, "Preempted")
+    		if !eligible || len(ownedChecks) == 0 {
+    			continue
+    		}
+
+    		for _, acState := range wl.Status.AdmissionChecks {
+    			acName := acState.Name
+    			if _, owned := ownedChecks[acName]; !owned {
+    				continue
+    			}
+    			tkName := ticketName(wlName, acName)
+    			tkKey := ticketKey{namespace: wlNS, name: tkName}
+    			if acState.State == "Ready" || acState.State == "Pending" {
+    				expectedTicketKeys[tkKey] = struct{}{}
+    			}
+    			if acState.State != "Pending" {
+    				delete(pendingSince, tkKey)
+    				continue
+    			}
+
+    			tkObj, exists := ticketsByKey[tkKey]
+    			if !exists {
+    				tkDoc := mockTicketCreate{
+    					APIVersion: "mock.kueue-optimizer.gke.io/v1alpha1",
+    					Kind:       "MockTicket",
+    					Metadata: objectMeta{
+    						Name:      tkName,
+    						Namespace: wlNS,
+    						Labels:    map[string]string{ticketLabelUID: wlUID},
+    						OwnerReferences: []ownerReference{
+    							{
+    								APIVersion:         "kueue.x-k8s.io/v1beta2",
+    								Kind:               "Workload",
+    								Name:               wlName,
+    								UID:                wlUID,
+    								Controller:         true,
+    								BlockOwnerDeletion: false,
+    							},
+    						},
+    					},
+    					Spec: mockTicketSpec{
+    						WorkloadName:   wlName,
+    						AdmissionCheck: acName,
+    					},
+    				}
+    				createPath := fmt.Sprintf(
+    					"/apis/mock.kueue-optimizer.gke.io/v1alpha1/namespaces/%s/mocktickets",
+    					url.PathEscape(wlNS),
+    				)
+    				cSt, cRaw, err := client.do(ctx, http.MethodPost, createPath, tkDoc, "application/json")
+    				if err != nil {
+    					return fmt.Errorf("POST MockTicket/%s/%s: %w", wlNS, tkName, err)
+    				}
+    				if cSt >= 200 && cSt < 300 {
+    					var created mockTicket
+    					if len(cRaw) > 0 {
+    						_ = json.Unmarshal(cRaw, &created)
+    					}
+    					ticketsByKey[tkKey] = created
+    					pendingSince[tkKey] = nowMono
+    					metrics.incTicketsCreated()
+    				} else if cSt != http.StatusConflict {
+    					return fmt.Errorf("POST MockTicket/%s/%s failed (HTTP %d): %s", wlNS, tkName, cSt, string(cRaw))
+    				}
+    				continue
+    			}
+
+    			if tkObj.Metadata.DeletionTimestamp != "" {
+    				continue
+    			}
+
+    			started, ok := pendingSince[tkKey]
+    			if !ok {
+    				started = nowMono
+    				pendingSince[tkKey] = started
+    			}
+    			if nowMono.Sub(started) < cfg.checkDelay {
+    				continue
+    			}
+
+    			if !tkObj.Status.Ready {
+    				var tkStPatch mockTicketStatusPatch
+    				tkStPatch.APIVersion = "mock.kueue-optimizer.gke.io/v1alpha1"
+    				tkStPatch.Kind = "MockTicket"
+    				tkStPatch.Metadata.Name = tkName
+    				tkStPatch.Metadata.Namespace = wlNS
+    				tkStPatch.Status = mockTicketStatus{
+    					Ready:   true,
+    					Phase:   "Ready",
+    					Message: fmt.Sprintf("Prepared ticket for %s", wlName),
+    				}
+    				statusPath := fmt.Sprintf(
+    					"/apis/mock.kueue-optimizer.gke.io/v1alpha1/namespaces/%s/mocktickets/%s/status?fieldManager=%s&force=true",
+    					url.PathEscape(wlNS),
+    					url.PathEscape(tkName),
+    					url.QueryEscape(fieldManager),
+    				)
+    				sSt, sRaw, err := client.do(ctx, http.MethodPatch, statusPath, tkStPatch, "application/apply-patch+yaml")
+    				if err != nil {
+    					return fmt.Errorf("PATCH MockTicket/%s/%s status: %w", wlNS, tkName, err)
+    				}
+    				if (sSt < 200 || sSt >= 300) && sSt != http.StatusNotFound {
+    					return fmt.Errorf("PATCH MockTicket/%s/%s status failed (HTTP %d): %s", wlNS, tkName, sSt, string(sRaw))
+    				}
+    			}
+
+    			var psUpdates []podSetUpdate
+    			for _, ps := range wl.Spec.PodSets {
+    				if ps.Name != "" {
+    					psUpdates = append(psUpdates, podSetUpdate{
+    						Name:        ps.Name,
+    						Annotations: map[string]string{ticketAnnotationKey: tkName},
+    					})
+    				}
+    			}
+
+    			var wlPatch workloadStatusPatch
+    			wlPatch.APIVersion = "kueue.x-k8s.io/v1beta2"
+    			wlPatch.Kind = "Workload"
+    			wlPatch.Metadata.Name = wlName
+    			wlPatch.Metadata.Namespace = wlNS
+    			wlPatch.Metadata.ResourceVersion = wlRV
+    			wlPatch.Status.AdmissionChecks = []admissionCheckState{
+    				{
+    					Name:               acName,
+    					State:              "Ready",
+    					LastTransitionTime: nowRFC3339(),
+    					Message:            fmt.Sprintf("MockTicket %s is ready", tkName),
+    					PodSetUpdates:      psUpdates,
+    				},
+    			}
+
+    			wlStatusPath := fmt.Sprintf(
+    				"/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads/%s/status?fieldManager=%s&force=true",
+    				url.PathEscape(wlNS),
+    				url.PathEscape(wlName),
+    				url.QueryEscape(fieldManager),
+    			)
+    			wSt, wRaw, err := client.do(ctx, http.MethodPatch, wlStatusPath, wlPatch, "application/apply-patch+yaml")
+    			if err != nil {
+    				return fmt.Errorf("PATCH Workload/%s/%s status: %w", wlNS, wlName, err)
+    			}
+    			if wSt >= 200 && wSt < 300 {
+    				metrics.incChecksReady()
+    				delete(pendingSince, tkKey)
+    			} else if wSt != http.StatusNotFound && wSt != http.StatusConflict {
+    				return fmt.Errorf("PATCH Workload/%s/%s status failed (HTTP %d): %s", wlNS, wlName, wSt, string(wRaw))
+    			}
+    		}
+    	}
+
+    	for tkKey, tkObj := range ticketsByKey {
+    		if tkObj.Metadata.DeletionTimestamp != "" {
+    			continue
+    		}
+    		if _, expected := expectedTicketKeys[tkKey]; !expected {
+    			delPath := fmt.Sprintf(
+    				"/apis/mock.kueue-optimizer.gke.io/v1alpha1/namespaces/%s/mocktickets/%s",
+    				url.PathEscape(tkKey.namespace),
+    				url.PathEscape(tkKey.name),
+    			)
+    			dSt, dRaw, err := client.do(ctx, http.MethodDelete, delPath, nil, "")
+    			if err != nil {
+    				return fmt.Errorf("DELETE MockTicket/%s/%s: %w", tkKey.namespace, tkKey.name, err)
+    			}
+    			delete(pendingSince, tkKey)
+    			if dSt >= 200 && dSt < 300 {
+    				metrics.incTicketsDeleted()
+    			} else if dSt != http.StatusNotFound {
+    				return fmt.Errorf("DELETE MockTicket/%s/%s failed (HTTP %d): %s", tkKey.namespace, tkKey.name, dSt, string(dRaw))
+    			}
+    		}
+    	}
+
+    	return nil
+    }
+
+    func main() {
+    	if err := run(); err != nil {
+    		fmt.Fprintf(os.Stderr, "fatal: %v\n", err)
+    		os.Exit(1)
+    	}
+    }
+
+    func run() error {
+    	cfg, err := loadConfig()
+    	if err != nil {
+    		return err
+    	}
+
+    	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+    	defer stop()
+
+    	metrics := &metricsStore{}
+    	srv := &http.Server{
+    		Addr:              fmt.Sprintf(":%d", cfg.listenPort),
+    		Handler:           newHTTPHandler(metrics),
+    		ReadHeaderTimeout: 10 * time.Second,
+    	}
+
+    	ln, err := net.Listen("tcp", srv.Addr)
+    	if err != nil {
+    		return fmt.Errorf("listen %s: %w", srv.Addr, err)
+    	}
+    	go func() {
+    		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+    			fmt.Fprintf(os.Stderr, "http server error: %v\n", serveErr)
+    		}
+    	}()
+
+    	client, err := loadKubeClient(cfg.kubeconfigPath)
+    	if err != nil {
+    		_ = srv.Close()
+    		return err
+    	}
+
+    	pendingSince := make(map[ticketKey]time.Time)
+    	fmt.Printf(
+    		"mock-admission-check-controller started (controllerName=%s, checkDelayMs=%d, port=%d)\n",
+    		cfg.controllerName,
+    		cfg.checkDelay.Milliseconds(),
+    		cfg.listenPort,
+    	)
+
+    	for ctx.Err() == nil {
+    		ownedChecks, recErr := reconcileAdmissionChecks(ctx, client, cfg.controllerName)
+    		if recErr == nil {
+    			recErr = reconcileWorkloads(ctx, client, cfg, ownedChecks, pendingSince, metrics)
+    		}
+    		if recErr != nil {
+    			if ctx.Err() != nil {
+    				break
+    			}
+    			metrics.incReconcileErrors()
+    			fmt.Fprintf(os.Stderr, "reconcile error: %v\n", recErr)
+    		} else {
+    			metrics.setReady(true)
+    		}
+
+    		timer := time.NewTimer(cfg.pollInterval)
+    		select {
+    		case <-ctx.Done():
+    			timer.Stop()
+    		case <-timer.C:
+    		}
+    	}
+
+    	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+    	defer cancel()
+    	_ = srv.Shutdown(shutdownCtx)
+    	return nil
+    }
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -563,18 +968,26 @@ spec:
           type: RuntimeDefault
       containers:
       - name: controller
-        image: mirror.gcr.io/library/python:3.12-slim
+        image: mirror.gcr.io/library/golang:1.27-alpine
         imagePullPolicy: IfNotPresent
+        workingDir: /app
         command:
-        - python3
-        - /app/controller.py
+        - go
+        - run
+        - /app/main.go
         env:
-        - name: PYTHONDONTWRITEBYTECODE
-          value: "1"
-        - name: PYTHONUNBUFFERED
-          value: "1"
+        - name: CGO_ENABLED
+          value: "0"
+        - name: GOCACHE
+          value: /tmp/gocache
+        - name: GOMODCACHE
+          value: /tmp/gomodcache
+        - name: HOME
+          value: /tmp
         - name: CHECK_DELAY_MS
           value: "50"
+        - name: GOTOOLCHAIN
+          value: local
         ports:
         - name: metrics
           containerPort: 8080
@@ -600,14 +1013,14 @@ spec:
           initialDelaySeconds: 2
           periodSeconds: 3
           timeoutSeconds: 5
-          failureThreshold: 15
+          failureThreshold: 25
         resources:
           requests:
             cpu: 50m
             memory: 64Mi
           limits:
-            cpu: 250m
-            memory: 256Mi
+            cpu: 500m
+            memory: 512Mi
         volumeMounts:
         - name: code
           mountPath: /app

@@ -1,6 +1,6 @@
 # Test Scenario Summary: `sample-scrape`
 
-> **Auto-generated scenario analysis** from [`testscenarios/sample-scrape/infra.json`](./infra.json), [`testscenarios/sample-scrape/workflows.json`](./workflows.json), and [`testscenarios/sample-scrape/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/sample-scrape/infra.json`](./infra.json), [`testscenarios/sample-scrape/workflows.json`](./workflows.json), and [`testscenarios/sample-scrape/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -168,7 +168,7 @@ Cluster Total: 320 nodes
 
 ### 5.0 Kueue Controller `Configuration` (`infra.json`)
 
-When replaying this scenario, `testrunner.py` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
+When replaying this scenario, `kueue-optimizer testrunner` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
 
 ```yaml
 apiVersion: config.kueue.x-k8s.io/v1beta2
@@ -306,7 +306,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 71,680 cores | `844,800.00` core-h | `42,428.6s (11.79h / 11:47:09)` | 196.43% | 196.43% |
 | `memory` | 307,200 GiB (300.0 TiB) | `3,456,000.00` GiB-h | `40,500.0s (11.25h / 11:15:00)` | 187.50% | 187.50% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 | Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -315,10 +315,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/sample-scrape --speedup 144.0 --duration 5m
+./bin/kueue-optimizer testrunner testscenarios/sample-scrape --speedup 144.0 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/sample-scrape --speedup 72.00 --duration 10m
+./bin/kueue-optimizer testrunner testscenarios/sample-scrape --speedup 72.00 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

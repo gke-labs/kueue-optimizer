@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st58-scale-tas-fair-sharing-160n-1140w`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST58 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st58' (API port 16458, Prom port 19105):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st58-scale-tas-fair-sharing-160n-1140w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st58 --port 16458 > /tmp/st58.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st58-scale-tas-fair-sharing-160n-1140w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st58 --port 16458 > /tmp/st58.log 2>&1 &
 PID_ST58=$!
 
 # Simultaneously launch paired ST49 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st49' (API port 16449, Prom port 19096):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st49-scale-quota-fair-sharing-160n-1160w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st49 --port 16449 > /tmp/st49.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st49-scale-quota-fair-sharing-160n-1160w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st49 --port 16449 > /tmp/st49.log 2>&1 &
 PID_ST49=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST58 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st58' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st58-scale-tas-fair-sharing-160n-1140w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st58 --port 16458 | tee /tmp/st58.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st58-scale-tas-fair-sharing-160n-1140w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st58 --port 16458 | tee /tmp/st58.log
 
 # 2. Run paired ST49 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st49':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st49-scale-quota-fair-sharing-160n-1160w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st49 --port 16449 | tee /tmp/st49.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st49-scale-quota-fair-sharing-160n-1160w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st49 --port 16449 | tee /tmp/st49.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st58-scale-tas-fair-sharing-160n-1140w --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st58-scale-tas-fair-sharing-160n-1140w --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st58`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st58`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st58-scale-tas-fair-sharing-160n-1140w` (`kueue-optimizer-chamber-st58`) ↔ [`st49-scale-quota-fair-sharing-160n-1160w`](../st49-scale-quota-fair-sharing-160n-1160w/AGENTS.md) (`kueue-optimizer-chamber-st49`) — 160-Node TAS (`st58`) vs. Quota-Only (`st49`) 4-CQ Fair Sharing Pair
 
 - **Controlled Variable Changed**: 7-level TAS (`st58`, `1,140` workloads) vs. quota-only (`st49`, `1,160` workloads) on `160` nodes (`1,280` TPUs).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st49-scale-quota-fair-sharing-160n-1160w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st49 --port 16449`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st49-scale-quota-fair-sharing-160n-1160w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st49 --port 16449`
 - **Cross-Examination Assertion**: Both trigger `>= 120` `InCohortFairSharing` evictions (`120` `t0` monopolizer `PodGroup`s at `t=3s`) so all 4 CQs converge to `320` TPUs (`25%` each).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort ~75%–95%, 4 TAS CQs equalized ~320 TPUs` (`st58`) vs. `Cohort ~75%–95%, 4 CQs equalized ~320 TPUs` (`st49`)
@@ -103,7 +103,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

@@ -1,0 +1,578 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package runner implements the kueue-optimizer single-cluster and MultiKueue
+// scenario validation, loading, timed replay, live scraping, and testrunner
+// orchestration engine.
+package runner
+
+import (
+	"fmt"
+	"path/filepath"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
+)
+
+// Default scenario loader & MultiKueue constants.
+const (
+	DefaultInfinitePodDurationSec = 864000.0 // 10 days (240h) for pods with no deletionTime
+	ManagementClusterKey          = "management"
+)
+
+// TestrunnerOptions configures RunTestrunner for both single-cluster and MultiKueue scenarios.
+type TestrunnerOptions struct {
+	// Scenario inputs
+	ScenarioDir       string
+	InfraFile         string
+	WorkflowsFile     string
+	ExecutionTimeFile string
+
+	// Shared chamber & controller options
+	Namespace             string
+	WorkloadNamespace     string
+	QueueingMode          string
+	FairSharing           *bool
+	FairSharingStrategies string
+	AdmissionFairSharing  *bool
+	AFSUsageHalfLife      string
+	AFSSamplingInterval   string
+	AFSResourceWeights    string
+	PauseImage            string
+	ScrapeInterval        string
+	Port                  int
+	PrometheusPort        *int
+	RegistryPort          *int
+	RegistryMemoryLimit   string
+	ResourceProfile       string
+	KueueImage            string
+	KueueBuildDir         string
+	KueueFeatureGates     string
+	SkipChamberDeploy     bool
+	Cleanup               bool
+	CleanupWorkloads      bool
+	DryRun                bool
+
+	// Replay, timing, duration, WFPR & queue rewrite options
+	Speedup                            float64
+	Duration                           string
+	StatusInterval                     string
+	DefaultExecSeconds                 string
+	MissingDurationPolicy              string
+	InterruptedDurationMultiplier      *float64
+	InterruptedDurationOverride        string
+	WaitForPodsReady                   *bool
+	WaitForPodsReadyTimeout            string
+	WaitForPodsReadyRecoveryTimeout    string
+	WaitForPodsReadyUnscheduledTimeout string
+	WaitForPodsReadyBlockAdmission     *bool
+	WaitForPodsReadyRequeueTimestamp   string
+	WaitForPodsReadyBackoffLimit       *int
+	WaitForPodsReadyBackoffBase        string
+	WaitForPodsReadyBackoffMax         string
+	WaitForPodsReadyMinTimeout         string
+	WaitForPodsReadyCapToDuration      *bool
+	InfinitePodDuration                string
+	MinPodDuration                     string
+	InitialWindow                      string
+	SkipInitialOffset                  bool
+	WaitForCompletion                  bool
+	MetricsReport                      bool
+	NoCleanup                          bool
+	NoCleanupExplicit                  bool
+	CleanupAfter                       bool
+	InfraPodsNamespace                 string
+	CQFairSharingPreemption            bool
+	DryRunLimit                        int
+
+	// Live cluster-scraper options
+	ScrapeOutputDir         string
+	ScrapeIntervalSec       string
+	ScrapeHashNames         bool
+	ScrapeFullAnonymization bool
+	ScrapeHashAllLabels     bool
+	ScrapeAllowPlainLabels  []string
+	ScrapeHashLabelKeys     bool
+	ScrapeDictionaryFile    string
+	ScraperBin              string
+
+	// MultiKueue-only options
+	NamespacePrefix      string
+	BasePort             *int
+	BasePrometheusPort   *int
+	BaseRegistryPort     *int
+	WorkerLostTimeout    string
+	MultiKueueGCInterval string
+	MetricsJSONOut       string
+
+	// Single-cluster extension options
+	Extensions      []string
+	ExtensionImages []string
+
+	// Raw CLI argv (used to detect explicit --scrape-interval / --no-cleanup before "--")
+	RawArgv                []string
+	ScrapeIntervalExplicit bool
+
+	// Optional overrides for repository paths and host kubeconfig
+	RootDir            string
+	DeployDir          string
+	HostKubeconfigPath string
+}
+
+// DefaultTestrunnerOptions returns TestrunnerOptions populated with canonical CLI defaults.
+func DefaultTestrunnerOptions() TestrunnerOptions {
+	_, rootDir := chamber.ResolveDeployDir()
+	capToDur := true
+	return TestrunnerOptions{
+		ScenarioDir:                   schema.EnvStr("SCENARIO_DIR", filepath.Join(rootDir, "testscenarios", "demo")),
+		Namespace:                     schema.EnvStr("NAMESPACE", schema.DefaultChamberNamespace),
+		WorkloadNamespace:             schema.EnvStr("WORKLOAD_NAMESPACE", ""),
+		QueueingMode:                  firstNonEmpty(schema.EnvStr("QUEUEING_MODE", ""), schema.EnvStr("QUEUEING_STRATEGY", "")),
+		FairSharingStrategies:         schema.EnvStr("FAIR_SHARING_STRATEGIES", ""),
+		AFSUsageHalfLife:              schema.EnvStr("AFS_USAGE_HALF_LIFE", ""),
+		AFSSamplingInterval:           schema.EnvStr("AFS_SAMPLING_INTERVAL", ""),
+		AFSResourceWeights:            schema.EnvStr("AFS_RESOURCE_WEIGHTS", ""),
+		PauseImage:                    schema.EnvStr("PAUSE_IMAGE", schema.DefaultPauseImage),
+		ScrapeInterval:                schema.EnvStr("PROMETHEUS_SCRAPE_INTERVAL", schema.DefaultScrapeInterval),
+		Port:                          schema.DefaultAPIServerPort,
+		RegistryMemoryLimit:           schema.EnvStr("REGISTRY_MEMORY_LIMIT", schema.DefaultRegistryMemoryLimit),
+		ResourceProfile:               schema.EnvStr("CHAMBER_RESOURCE_PROFILE", schema.DefaultResourceProfile),
+		KueueImage:                    schema.EnvStr("KUEUE_IMAGE", ""),
+		KueueBuildDir:                 schema.EnvStr("KUEUE_BUILD_DIR", ""),
+		KueueFeatureGates:             schema.EnvStr("KUEUE_FEATURE_GATES", ""),
+		Cleanup:                       schema.EnvBool("CLEANUP", false),
+		CleanupWorkloads:              schema.EnvBool("CLEANUP_WORKLOADS", false),
+		DryRun:                        schema.EnvBool("DRY_RUN", false),
+		Speedup:                       1.0,
+		StatusInterval:                "3s",
+		DefaultExecSeconds:            fmt.Sprintf("%g", schema.DefaultFallbackExecSec),
+		MissingDurationPolicy:         "impute",
+		WaitForPodsReadyMinTimeout:    fmt.Sprintf("%gs", chamber.DefaultWaitForPodsReadyMinWallSec),
+		WaitForPodsReadyCapToDuration: &capToDur,
+		InfinitePodDuration:           fmt.Sprintf("%d", int(DefaultInfinitePodDurationSec)),
+		MinPodDuration:                "0.1s",
+		InitialWindow:                 "1.0s",
+		SkipInitialOffset:             true,
+		WaitForCompletion:             true,
+		MetricsReport:                 true,
+		NoCleanup:                     schema.EnvBool("NO_CLEANUP", false),
+		InfraPodsNamespace:            schema.EnvStr("INFRA_PODS_NAMESPACE", schema.DefaultInfraPodsNamespace),
+		DryRunLimit:                   5,
+		ScrapeOutputDir:               schema.EnvStr("SCRAPE_OUTPUT_DIR", ""),
+		ScrapeIntervalSec:             schema.EnvStr("CLUSTER_SCRAPER_INTERVAL", "30s"),
+		ScraperBin:                    schema.EnvStr("CLUSTER_SCRAPER_BIN", filepath.Join(rootDir, "scraper", "cluster-scraper")),
+		RootDir:                       rootDir,
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// InitialPodSpec represents a Pod already running at the start of the scrape (t0).
+type InitialPodSpec struct {
+	Name                 string
+	Namespace            string
+	Placement            string
+	ResourceRequest      map[string]string
+	RemainingDurationSec float64
+	IsInfinite           bool
+	Manifest             map[string]any
+	AggregatedPodCount   int
+}
+
+// EffectivePodCount returns max(1, AggregatedPodCount).
+func (p InitialPodSpec) EffectivePodCount() int {
+	if p.AggregatedPodCount > 1 {
+		return p.AggregatedPodCount
+	}
+	return 1
+}
+
+// ScheduledWorkflow represents a workflow object scheduled for creation at a relative timestamp offset.
+type ScheduledWorkflow struct {
+	TargetWallOffsetSec          float64
+	Seq                          int
+	RawOffsetSec                 float64
+	RawOffsetFromT0Sec           float64
+	EventTimestamp               string
+	ObjectKind                   string
+	Name                         string
+	Namespace                    string
+	LocalQueueName               string
+	WorkloadState                string
+	TriggerReason                string // "initial_not_admitted" | "preempted_after_initial_admission" | "post_t0_fast_admitted"
+	ExecutionDurationSec         float64
+	CompressedDurationSec        float64
+	IndexedFromExecutionTime     bool
+	PodCount                     int
+	Manifest                     map[string]any
+	CreationEpoch                float64
+	IncarnationIndex             int
+	HasExplicitPodExecAnnotation bool
+}
+
+// ScheduledWorkflowUpdate represents a scheduled spec mutation of an active Deployment workflow.
+type ScheduledWorkflowUpdate struct {
+	TargetWallOffsetSec float64
+	Seq                 int
+	RawOffsetSec        float64
+	RawOffsetFromT0Sec  float64
+	EventTimestamp      string
+	ObjectKind          string
+	Name                string
+	AppliedName         string
+	Namespace           string
+	LocalQueueName      string
+	IncarnationIndex    int
+	Replicas            int
+	Paused              bool
+	TemplateHash        string
+	UpdateTypes         []string
+	Manifest            map[string]any
+}
+
+// InitialDeploymentBootstrap represents an apps/v1 Deployment running (fully or partially admitted) at t0.
+type InitialDeploymentBootstrap struct {
+	Namespace                string
+	Name                     string
+	AppliedName              string
+	LocalQueueName           string
+	ClusterQueueName         string
+	DesiredReplicas          int
+	AdmittedReplicas         int
+	Paused                   bool
+	OriginalAgeSec           float64
+	Placements               []string
+	PerPodRequests           map[string]string
+	PriorityClassName        string
+	Priority                 *int
+	IsTAS                    bool
+	Manifest                 map[string]any
+	CQDoc                    map[string]any
+	FlavorsByName            map[string]map[string]any
+	TopologiesByName         map[string]map[string]any
+	NodesByName              map[string]map[string]any
+	ScrapedPodSetAssignments []map[string]any
+	IncarnationIndex         int
+}
+
+// ScheduledWorkflowDeletion represents a scheduled deletion of a workflow (or t0 PodGroup).
+type ScheduledWorkflowDeletion struct {
+	TargetWallOffsetSec  float64
+	Seq                  int
+	RawOffsetSec         float64
+	RawOffsetFromT0Sec   float64
+	EventTimestamp       string
+	ObjectKind           string
+	ManifestKind         string
+	ManifestAPIVersion   string
+	Name                 string
+	AppliedName          string
+	Namespace            string
+	DeleteReason         string // "cancelled" | "before_recreate"
+	InitialWorkloadName  string
+	IncarnationIndex     int
+	HasLaterIncarnation  bool
+	InitialWorkloadNames []string
+}
+
+// ScheduledInfraEvent represents a post-t0 infrastructure lifecycle event.
+type ScheduledInfraEvent struct {
+	TargetWallOffsetSec float64
+	Seq                 int
+	RawOffsetSec        float64
+	RawOffsetFromT0Sec  float64
+	EventTimestamp      string
+	EventType           string // "New" | "Update" | "Deleted"
+	ObjectKind          string
+	Name                string
+	Namespace           string
+	ReadyStatus         string
+	IsNotReady          bool
+	HasNoExecuteTaint   bool
+	Manifest            map[string]any
+	HasExplicitCapacity bool
+	HasExplicitLabels   bool
+}
+
+// InitialWorkloadPodGroup represents an already-admitted Kueue workload running at t0 as a pre-admitted PodGroup.
+type InitialWorkloadPodGroup struct {
+	WorkloadName             string
+	Namespace                string
+	LocalQueueName           string
+	ClusterQueueName         string
+	OwnerKind                string
+	OwnerName                string
+	PriorityClassName        string
+	Priority                 *int
+	IsTAS                    bool
+	Pods                     []InitialPodSpec
+	WorkloadManifest         map[string]any
+	WorkloadStatus           map[string]any
+	ResubmitItem             *ScheduledWorkflow
+	OriginalAgeSec           float64
+	AssignedClusterName      string
+	MultiKueueOrigin         string
+	MultiKueueOriginUID      string
+	PrebuiltWorkloadName     string
+	ScrapedWorkloadName      string
+	ChunkIndex               int
+	ChunkCount               int
+	RawParentManifest        map[string]any
+	ScrapedPodSetAssignments []map[string]any
+	CQDoc                    map[string]any
+}
+
+// PreloadedScenarioInputs holds parsed JSONL trace files so multi-pass loaders never re-read from disk.
+type PreloadedScenarioInputs struct {
+	ScenarioDir         string
+	InfraPath           string
+	WorkflowsPath       string
+	ExecutionTimePath   string
+	ExecIndex           *schema.ExecutionTimeIndex
+	InfraEvents         []map[string]any
+	WorkflowEvents      []map[string]any
+	InfraEventEpochs    []float64
+	WorkflowEventEpochs []float64
+}
+
+// FirstEpoch returns the earliest timestamp across infra.json and workflows.json.
+func (p *PreloadedScenarioInputs) FirstEpoch() (float64, bool) {
+	found := false
+	var best float64
+	for _, ep := range p.InfraEventEpochs {
+		if !found || ep < best {
+			best = ep
+			found = true
+		}
+	}
+	for _, ep := range p.WorkflowEventEpochs {
+		if !found || ep < best {
+			best = ep
+			found = true
+		}
+	}
+	return best, found
+}
+
+// ScenarioBundle holds a parsed and prepared test scenario ready for chamber execution.
+type ScenarioBundle struct {
+	ScenarioDir                     string
+	InfraPath                       string
+	WorkflowsPath                   string
+	ExecutionTimePath               string
+	ExecIndex                       *schema.ExecutionTimeIndex
+	T0Epoch                         float64
+	T0ISO                           string
+	EffectiveStartEpoch             float64
+	EffectiveStartISO               string
+	InitialJumpRawSec               float64
+	InitialJumpWallSec              float64
+	ExpiredInitialPodsCount         int
+	TEndEpoch                       float64
+	TEndISO                         string
+	InfraEventCount                 int
+	WorkflowEventCount              int
+	Nodes                           []map[string]any
+	Namespaces                      []map[string]any
+	PrereqAndQueueDocs              []map[string]any
+	InitialPods                     []InitialPodSpec
+	ScheduledWorkflows              []ScheduledWorkflow
+	SkippedAlreadyAdmittedWorkflows [][3]string
+	SkippedChildWorkflows           int
+	WorkloadNamespaces              []string
+	PrimaryWorkloadNamespace        string
+	InfraPodsNamespace              string
+	ClusterQueueNames               []string
+	QueueingStrategy                string
+	InitialWorkloads                []InitialWorkloadPodGroup
+	InitialDeployments              []InitialDeploymentBootstrap
+	ScheduledInfraEvents            []ScheduledInfraEvent
+	ScheduledWorkflowUpdates        []ScheduledWorkflowUpdate
+	ScheduledWorkflowDeletions      []ScheduledWorkflowDeletion
+	InterruptedDurationMultiplier   *float64
+	InterruptedDurationOverride     *schema.InterruptedDurationOverride
+	KueueConfiguration              *chamber.ParsedKueueConfiguration
+	MissingDurationWarnings         []string
+	ImputedDurationCount            int
+	AdmissionChecks                 map[string]map[string]any
+	MultiKueueConfigs               map[string]map[string]any
+	MultiKueueClusters              map[string]map[string]any
+}
+
+// InitialWorkloadPodsCount returns total initial pods across pre-admitted PodGroups and Deployments.
+func (b *ScenarioBundle) InitialWorkloadPodsCount() int {
+	total := 0
+	for _, w := range b.InitialWorkloads {
+		total += len(w.Pods)
+	}
+	for _, d := range b.InitialDeployments {
+		total += d.AdmittedReplicas
+	}
+	return total
+}
+
+// ReplayResult captures the structured outcome of a single-cluster or MultiKueue replay.
+type ReplayResult struct {
+	StartEpoch              float64
+	EndEpoch                float64
+	SubmittedCount          int
+	TotalPods               int
+	StopReason              string // "completed" | "duration_reached" | "interrupted" | "control_plane_unhealthy"
+	SignalNum               int
+	BootstrapLagSec         float64
+	HealthIssues            []string
+	CompensatedT0Pods       int
+	RetiredServingWorkloads []map[string]any
+	NodeCapacityTimeline    []map[string]any
+}
+
+// Interrupted reports whether the replay stopped due to a termination signal.
+func (r ReplayResult) Interrupted() bool {
+	return r.StopReason == "interrupted"
+}
+
+// ControlPlaneUnhealthy reports whether the replay stopped due to unhealthy chamber deployments.
+func (r ReplayResult) ControlPlaneUnhealthy() bool {
+	return r.StopReason == "control_plane_unhealthy"
+}
+
+// ExitCode returns the standard CLI exit code (0 clean, 1 unhealthy, 128+sig interrupted).
+func (r ReplayResult) ExitCode() int {
+	if r.Interrupted() {
+		if r.SignalNum > 0 {
+			return 128 + r.SignalNum
+		}
+		return 130
+	}
+	if r.ControlPlaneUnhealthy() {
+		return 1
+	}
+	return 0
+}
+
+// ChamberAddress identifies a cluster's trace directory, host chamber namespace, and local ports.
+type ChamberAddress struct {
+	ClusterKey       string
+	Directory        string
+	ChamberNamespace string
+	APIServerPort    int
+	PrometheusPort   int
+	RegistryPort     int
+	SecretName       string
+}
+
+// MultiKueueInitialLink pairs one t0 MultiKueue Workload on management with its worker counterpart.
+type MultiKueueInitialLink struct {
+	ManagerIWL        InitialWorkloadPodGroup
+	WorkerClusterName string
+	WorkerIWL         *InitialWorkloadPodGroup
+	Origin            string
+}
+
+// SourceIWL returns the worker record describing running pods, or falls back to ManagerIWL.
+func (l MultiKueueInitialLink) SourceIWL() InitialWorkloadPodGroup {
+	if l.WorkerIWL != nil {
+		return *l.WorkerIWL
+	}
+	return l.ManagerIWL
+}
+
+// MultiKueueWorkerBundle holds the loaded trace bundle and placement spec for one worker cluster.
+type MultiKueueWorkerBundle struct {
+	ClusterName           string
+	Bundle                *ScenarioBundle
+	WorkerSpec            chamber.WorkerChamberSpec
+	LocalInitialWorkloads []InitialWorkloadPodGroup
+}
+
+// SecretName returns the management-side kubeconfig Secret name for this worker.
+func (w MultiKueueWorkerBundle) SecretName() string {
+	return w.WorkerSpec.SecretName
+}
+
+// MultiKueueScenarioBundle holds the aligned scenario bundles for 1 management + N worker chambers.
+type MultiKueueScenarioBundle struct {
+	ScenarioDir                     string
+	Management                      *ScenarioBundle
+	Workers                         map[string]*MultiKueueWorkerBundle
+	WorkerOrder                     []string
+	Topology                        *chamber.MultiKueueTopology
+	InitialLinks                    []MultiKueueInitialLink
+	ManagementLocalInitialWorkloads []InitialWorkloadPodGroup
+	GlobalT0Epoch                   float64
+	GlobalEffectiveStartEpoch       float64
+	GlobalTEndEpoch                 float64
+}
+
+// NamedScenarioBundle pairs a cluster key ("management" or worker name) with its ScenarioBundle.
+type NamedScenarioBundle struct {
+	ClusterKey string
+	Bundle     *ScenarioBundle
+}
+
+// ClusterBundles returns management followed by every worker in deterministic WorkerOrder.
+func (m *MultiKueueScenarioBundle) ClusterBundles() []NamedScenarioBundle {
+	out := make([]NamedScenarioBundle, 0, 1+len(m.WorkerOrder))
+	out = append(out, NamedScenarioBundle{ClusterKey: ManagementClusterKey, Bundle: m.Management})
+	for _, wName := range m.WorkerOrder {
+		if wb := m.Workers[wName]; wb != nil {
+			out = append(out, NamedScenarioBundle{ClusterKey: wName, Bundle: wb.Bundle})
+		}
+	}
+	return out
+}
+
+// TotalInitialWorkerLocalWorkloads returns the count of worker-local t0 workloads across all workers.
+func (m *MultiKueueScenarioBundle) TotalInitialWorkerLocalWorkloads() int {
+	total := 0
+	for _, wName := range m.WorkerOrder {
+		if wb := m.Workers[wName]; wb != nil {
+			total += len(wb.LocalInitialWorkloads)
+		}
+	}
+	return total
+}
+
+// TotalScheduledWorkflows returns total scheduled workflows across management and all workers.
+func (m *MultiKueueScenarioBundle) TotalScheduledWorkflows() int {
+	total := 0
+	for _, nb := range m.ClusterBundles() {
+		total += len(nb.Bundle.ScheduledWorkflows)
+	}
+	return total
+}
+
+// TotalScheduledWorkflowUpdates returns total scheduled workflow updates across all clusters.
+func (m *MultiKueueScenarioBundle) TotalScheduledWorkflowUpdates() int {
+	total := 0
+	for _, nb := range m.ClusterBundles() {
+		total += len(nb.Bundle.ScheduledWorkflowUpdates)
+	}
+	return total
+}
+
+// OwnerKey uniquely identifies a workflow incarnation across maps and progress tracking.
+type OwnerKey struct {
+	Namespace        string
+	Kind             string
+	Name             string
+	IncarnationIndex int
+}

@@ -1,6 +1,6 @@
 # Test Scenario Summary: `st68-wfpr-timeout-clamped-to-duration`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration/infra.json`](./infra.json), [`testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration/infra.json`](./infra.json), [`testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../cmd/kueue-optimizer).
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
@@ -13,7 +13,7 @@
 > Cause: `Section 5.1` repeats the last Prometheus sample between two scrapes; the documented command scrapes every `2s`, so the first one or two samples of the run (`2s`-`4s`, taken before Kueue has published the first admissions) are counted as empty, and a state that lasts less than `2s` may not be sampled at all.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --duration 48s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0 --speedup 0.5 --namespace kueue-optimizer-chamber-st68 --port 16468`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --duration 48s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0 --speedup 0.5 --namespace kueue-optimizer-chamber-st68 --port 16468`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -197,7 +197,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 64 cores | `0.29` core-h | `16.5s` | 1650.00% | 0.08% |
 | `memory` | 256 GiB | `1.17` GiB-h | `16.5s` | 1650.00% | 0.08% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 | Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -206,10 +206,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --speedup 0.110 --duration 5m
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --speedup 0.110 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --speedup 0.055 --duration 10m
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --speedup 0.055 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

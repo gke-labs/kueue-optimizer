@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st12-preempt-within-cq-lower-priority`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST12 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st12' (API port 16412, Prom port 19059):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412 > /tmp/st12.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412 > /tmp/st12.log 2>&1 &
 PID_ST12=$!
 
 # Simultaneously launch paired ST11 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st11' (API port 16411, Prom port 19058):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st11-preempt-within-cq-never --namespace kueue-optimizer-chamber-st11 --port 16411 > /tmp/st11.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st11-preempt-within-cq-never --namespace kueue-optimizer-chamber-st11 --port 16411 > /tmp/st11.log 2>&1 &
 PID_ST11=$!
 
 # Simultaneously launch paired ST37 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st37' (API port 16437, Prom port 19084):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st37-t0-preempt-within-cq-lower-priority-resubmit --no-skip-initial-offset --namespace kueue-optimizer-chamber-st37 --port 16437 > /tmp/st37.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st37-t0-preempt-within-cq-lower-priority-resubmit --no-skip-initial-offset --namespace kueue-optimizer-chamber-st37 --port 16437 > /tmp/st37.log 2>&1 &
 PID_ST37=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST12 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st12' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412 | tee /tmp/st12.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412 | tee /tmp/st12.log
 
 # 2. Run paired ST11 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st11':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st11-preempt-within-cq-never --namespace kueue-optimizer-chamber-st11 --port 16411 | tee /tmp/st11.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st11-preempt-within-cq-never --namespace kueue-optimizer-chamber-st11 --port 16411 | tee /tmp/st11.log
 
 # 3. Run paired ST37 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st37':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st37-t0-preempt-within-cq-lower-priority-resubmit --no-skip-initial-offset --namespace kueue-optimizer-chamber-st37 --port 16437 | tee /tmp/st37.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st37-t0-preempt-within-cq-lower-priority-resubmit --no-skip-initial-offset --namespace kueue-optimizer-chamber-st37 --port 16437 | tee /tmp/st37.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st12-preempt-within-cq-lower-priority --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st12-preempt-within-cq-lower-priority --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st12`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st12`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st12-preempt-within-cq-lower-priority` (`kueue-optimizer-chamber-st12`) ↔ [`st11-preempt-within-cq-never`](../st11-preempt-within-cq-never/AGENTS.md) (`kueue-optimizer-chamber-st11`) — Exact A/B Twin (`withinClusterQueue: LowerPriority` vs. `Never`)
 
 - **Controlled Variable Changed**: ONLY `withinClusterQueue` changes (`LowerPriority` in `st12` vs. `Never` in `st11`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st11-preempt-within-cq-never --namespace kueue-optimizer-chamber-st11 --port 16411`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st11-preempt-within-cq-never --namespace kueue-optimizer-chamber-st11 --port 16411`
 - **Cross-Examination Assertion**: `st12` MUST emit exact `4` evictions (`Unique workloads evicted once = 4`) and `< 2.0s` wait for `p-high` vs. `0` evictions and `~22s` wait in `st11`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~70%–80% (75.9% theoretical incl. the 4 aborted 8s runs)` (`st12`) vs. `~77%–82% (1,280/1,600 TPU-s)` (`st11`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st12-preempt-within-cq-lower-priority` (`kueue-optimizer-chamber-st12`) ↔ [`st37-t0-preempt-within-cq-lower-priority-resubmit`](../st37-t0-preempt-within-cq-lower-priority-resubmit/AGENTS.md) (`kueue-optimizer-chamber-st37`) — Scheduled `JobSet` Preemption (`st12`) vs. Bootstrapped `t0` `PodGroup` Preemption + Resubmit (`st37`) Pair
 
 - **Controlled Variable Changed**: `st12` preempts controller-owned `JobSet` Workloads (in-place requeue), whereas `st37` preempts bootstrapped `t0` `PodGroup` Workloads (GC + dynamic parent `JobSet` resubmission).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st37-t0-preempt-within-cq-lower-priority-resubmit --no-skip-initial-offset --namespace kueue-optimizer-chamber-st37 --port 16437`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st37-t0-preempt-within-cq-lower-priority-resubmit --no-skip-initial-offset --namespace kueue-optimizer-chamber-st37 --port 16437`
 - **Cross-Examination Assertion**: Both `st12` and `st37` record exact `4` `InClusterQueue` evictions, `< 2.5s` `p-high` wait, and `12` completed workloads (`Excluded: 0`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~70%–80% (75.9% theoretical incl. the 4 aborted 8s runs)` (`st12`) vs. `~75%–81% (78.3% theoretical incl. the 4 aborted 11s runs)` (`st37`)
@@ -126,7 +126,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

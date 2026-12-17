@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st99-label-allowlist-hnc-and-selector-key-hashing`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST99 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st99' (API port 16499, Prom port 19146):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 > /tmp/st99.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 > /tmp/st99.log 2>&1 &
 PID_ST99=$!
 
 # Simultaneously launch paired ST98 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st98' (API port 16498, Prom port 19145):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --duration 34s --namespace kueue-optimizer-chamber-st98 --port 16498 > /tmp/st98.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --duration 34s --namespace kueue-optimizer-chamber-st98 --port 16498 > /tmp/st98.log 2>&1 &
 PID_ST98=$!
 
 # Simultaneously launch paired ST100 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st100' (API port 16500, Prom port 19147):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --no-skip-initial-offset --namespace kueue-optimizer-chamber-st100 --port 16500 > /tmp/st100.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --no-skip-initial-offset --namespace kueue-optimizer-chamber-st100 --port 16500 > /tmp/st100.log 2>&1 &
 PID_ST100=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST99 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st99' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 | tee /tmp/st99.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 | tee /tmp/st99.log
 
 # 2. Run paired ST98 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st98':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --duration 34s --namespace kueue-optimizer-chamber-st98 --port 16498 | tee /tmp/st98.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --duration 34s --namespace kueue-optimizer-chamber-st98 --port 16498 | tee /tmp/st98.log
 
 # 3. Run paired ST100 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st100':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --no-skip-initial-offset --namespace kueue-optimizer-chamber-st100 --port 16500 | tee /tmp/st100.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --no-skip-initial-offset --namespace kueue-optimizer-chamber-st100 --port 16500 | tee /tmp/st100.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st99`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st99`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st99-label-allowlist-hnc-and-selector-key-hashing` (`kueue-optimizer-chamber-st99`) ↔ [`st98-full-anonymization-deployment-ns-selector`](../st98-full-anonymization-deployment-ns-selector/AGENTS.md) (`kueue-optimizer-chamber-st98`) — Allowlist + Label-Key Hashing `namespaceSelector` (`st99`) vs. Denylist `--full-anonymization` `namespaceSelector` (`st98`)
 
 - **Controlled Variable Changed**: Switches from denylist `--full-anonymization` (`st98`, keeping keys plaintext) to allowlist + `--hash-label-keys` with exact-domain `--allow-plain-labels 'hnc.x-k8s.io/*'` (`st99`), hashing subdomain HNC keys, `kubernetes.io`/`k8s.io` labels, taints, tolerations, `topologyKey`, and `matchLabelKeys`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --duration 34s --namespace kueue-optimizer-chamber-st98 --port 16498`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --duration 34s --namespace kueue-optimizer-chamber-st98 --port 16498`
 - **Cross-Examination Assertion**: Both `st99` Chamber A and anonymized Chamber B match all `Namespace` selectors, `ResourceFlavor` taints/tolerations, and `podAntiAffinity`/`topologySpreadConstraints` identically (`6` finished, `0` failed, `0` evictions).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-hnc-alpha ~85%–100% (2 waves); cq-hnc-beta ~45%–55%` (`st99`) vs. `100% (8/8 TPUs, 0s..24s) -> 0% after t=26s` (`st98`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st99-label-allowlist-hnc-and-selector-key-hashing` (`kueue-optimizer-chamber-st99`) ↔ [`st100-label-key-hashing-tas-topology-and-annotations`](../st100-label-key-hashing-tas-topology-and-annotations/AGENTS.md) (`kueue-optimizer-chamber-st100`) — Exact-Domain Allowlist (`hnc.x-k8s.io/*`, `st99`) vs. Explicit Subdomain Allowlist (`*.public.example.com/*`, `st100`)
 
 - **Controlled Variable Changed**: `st99` allowlists only the apex domain `hnc.x-k8s.io/*` (hashing subdomains), whereas `st100` allowlists only subdomains `*.public.example.com/*` (hashing the apex domain) and exercises TAS `Topology` level key hashing.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --no-skip-initial-offset --namespace kueue-optimizer-chamber-st100 --port 16500`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --no-skip-initial-offset --namespace kueue-optimizer-chamber-st100 --port 16500`
 - **Cross-Examination Assertion**: Neither allowlist pattern bleeds across the apex/subdomain boundary, and both round-trip cleanly into Chamber B with matching `Sec 5.1`–`5.4` metrics.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-hnc-alpha ~85%–100% (2 waves); cq-hnc-beta ~45%–55%` (`st99`) vs. `cq-corp-tas 100% (1.4s..13s) -> 50% (15s..25s)` (`st100`)
@@ -129,7 +129,7 @@ Run Chamber A with `--scrape-full-anonymization --scrape-hash-label-keys --scrap
 ```bash
 # 1. Run Original Chamber A and scrape with allowlist + label-key hashing:
 rm -rf /tmp/st99-anon /tmp/st99-dict.txt
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing \
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing \
   --namespace kueue-optimizer-chamber-st99 \
   --port 16499 \
   --scrape-output-dir /tmp/st99-anon \
@@ -182,8 +182,8 @@ print(f"OK: 0 leaks; HNC exact-domain preserved; {sum(1 for k in dict_map if k.s
 PY
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:
-python3 deploy/scripts/testrunner.py /tmp/st99-anon --dry-run
-python3 deploy/scripts/testrunner.py /tmp/st99-anon \
+./bin/kueue-optimizer testrunner /tmp/st99-anon --dry-run
+./bin/kueue-optimizer testrunner /tmp/st99-anon \
   --namespace kueue-optimizer-chamber-st99-anon \
   --port 16599 | tee /tmp/st99-anon.log
 
@@ -195,7 +195,7 @@ kubectl get ns -l kueue-optimizer.gke.io/chamber=true
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

@@ -1,6 +1,6 @@
 # Test Scenario Summary: `st63-tas-node-failure-no-spare-failfast-evict`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict/infra.json`](./infra.json), [`testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict/infra.json`](./infra.json), [`testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../cmd/kueue-optimizer).
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
@@ -16,7 +16,7 @@
 > Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --speedup 0.125 --namespace kueue-optimizer-chamber-st63 --port 16463`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --speedup 0.125 --namespace kueue-optimizer-chamber-st63 --port 16463`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -237,7 +237,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 128 cores | `0.25` core-h | `7.0s` | n/a ($T_{\text{test}}=0$) | 0.03% |
 | `memory` | 512 GiB | `1.00` GiB-h | `7.0s` | n/a ($T_{\text{test}}=0$) | 0.03% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 | Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -246,10 +246,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --speedup 0.047 --duration 5m
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --speedup 0.047 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --speedup 0.023 --duration 10m
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --speedup 0.023 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

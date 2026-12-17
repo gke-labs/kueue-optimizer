@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st54-scale-tas-preferred-and-partial-t0-144n-1104w`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -19,7 +19,7 @@
 > Cause: with about `1,000` workloads the control plane needs several seconds per admission wave, and that time also varies with how busy the host cluster is.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st54-scale-tas-preferred-and-partial-t0-144n-1104w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st54 --port 16454`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st54-scale-tas-preferred-and-partial-t0-144n-1104w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st54 --port 16454`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -47,11 +47,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST54 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st54' (API port 16454, Prom port 19101):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st54-scale-tas-preferred-and-partial-t0-144n-1104w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st54 --port 16454 > /tmp/st54.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st54-scale-tas-preferred-and-partial-t0-144n-1104w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st54 --port 16454 > /tmp/st54.log 2>&1 &
 PID_ST54=$!
 
 # Simultaneously launch paired ST53 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st53' (API port 16453, Prom port 19100):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st53-scale-tas-backfill-best-effort-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st53 --port 16453 > /tmp/st53.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st53-scale-tas-backfill-best-effort-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st53 --port 16453 > /tmp/st53.log 2>&1 &
 PID_ST53=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -64,25 +64,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST54 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st54' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st54-scale-tas-preferred-and-partial-t0-144n-1104w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st54 --port 16454 | tee /tmp/st54.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st54-scale-tas-preferred-and-partial-t0-144n-1104w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st54 --port 16454 | tee /tmp/st54.log
 
 # 2. Run paired ST53 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st53':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st53-scale-tas-backfill-best-effort-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st53 --port 16453 | tee /tmp/st53.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st53-scale-tas-backfill-best-effort-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st53 --port 16453 | tee /tmp/st53.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st54-scale-tas-preferred-and-partial-t0-144n-1104w --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st54-scale-tas-preferred-and-partial-t0-144n-1104w --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st54`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st54`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st54-scale-tas-preferred-and-partial-t0-144n-1104w` (`kueue-optimizer-chamber-st54`) ↔ [`st53-scale-tas-backfill-best-effort-128n-1056w`](../st53-scale-tas-backfill-best-effort-128n-1056w/AGENTS.md) (`kueue-optimizer-chamber-st53`) — Partial Vanilla-K8s `t0` TAS Synthesis + 3 TAS Modes (`st54`) vs. TAS Rack Backfill (`st53`)
 
 - **Controlled Variable Changed**: `24` partially bound `t0` TAS jobs (`1/2` pods in `infra.json`) + `preferred`/`unconstrained` TAS modes (`st54`) vs. `required`-only rack backfill (`st53`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st53-scale-tas-backfill-best-effort-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st53 --port 16453`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st53-scale-tas-backfill-best-effort-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st53 --port 16453`
 - **Cross-Examination Assertion**: `st54` reports `Initial Kueue Workloads: 48 PodGroup(s) (96 pod(s))` (verifying partial-pod Tier 4 synthesis) and `1,104` completed workloads.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Peak 100% (1,152/1,152 TPUs), AVG ~68%–90%` (`st54`) vs. `Backfill > 90% during rack block, AVG ~68%–90%` (`st53`)
@@ -120,7 +120,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

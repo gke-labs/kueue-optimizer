@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk15-worker-preempt-3w-worker-fair-sharing
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk15-worker-preempt-3w-worker-fair-sharing
 ```
 
 ## Cluster Summaries

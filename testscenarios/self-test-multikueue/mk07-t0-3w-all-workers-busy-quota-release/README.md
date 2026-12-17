@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk07-t0-3w-all-workers-busy-quota-release
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk07-t0-3w-all-workers-busy-quota-release
 ```
 
 ## Cluster Summaries

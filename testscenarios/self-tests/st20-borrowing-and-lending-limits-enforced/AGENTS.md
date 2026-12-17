@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st20-borrowing-and-lending-limits-enforced`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -19,7 +19,7 @@
 > Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --speedup 0.5 --namespace kueue-optimizer-chamber-st20 --port 16420`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --speedup 0.5 --namespace kueue-optimizer-chamber-st20 --port 16420`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -47,11 +47,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST20 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st20' (API port 16420, Prom port 19067):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --namespace kueue-optimizer-chamber-st20 --port 16420 > /tmp/st20.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --namespace kueue-optimizer-chamber-st20 --port 16420 > /tmp/st20.log 2>&1 &
 PID_ST20=$!
 
 # Simultaneously launch paired ST43 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st43' (API port 16443, Prom port 19090):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st43-t0-borrowing-limit-enforced-with-initial-load --namespace kueue-optimizer-chamber-st43 --port 16443 > /tmp/st43.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st43-t0-borrowing-limit-enforced-with-initial-load --namespace kueue-optimizer-chamber-st43 --port 16443 > /tmp/st43.log 2>&1 &
 PID_ST43=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -64,25 +64,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST20 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st20' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --namespace kueue-optimizer-chamber-st20 --port 16420 | tee /tmp/st20.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --namespace kueue-optimizer-chamber-st20 --port 16420 | tee /tmp/st20.log
 
 # 2. Run paired ST43 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st43':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st43-t0-borrowing-limit-enforced-with-initial-load --namespace kueue-optimizer-chamber-st43 --port 16443 | tee /tmp/st43.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st43-t0-borrowing-limit-enforced-with-initial-load --namespace kueue-optimizer-chamber-st43 --port 16443 | tee /tmp/st43.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st20`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st20`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st20-borrowing-and-lending-limits-enforced` (`kueue-optimizer-chamber-st20`) ↔ [`st43-t0-borrowing-limit-enforced-with-initial-load`](../st43-t0-borrowing-limit-enforced-with-initial-load/AGENTS.md) (`kueue-optimizer-chamber-st43`) — Greenfield `borrowingLimit: 8` (`st20`, `lendingLimit: 12`) vs. `t0`-Occupied `lendingLimit: 8` (`st43`, `borrowingLimit: 12`) Pair
 
 - **Controlled Variable Changed**: `st20` binds on `borrowingLimit: 8` (`< lendingLimit: 12`) with 8 `NotAdmitted` jobs at `t=0s`, whereas `st43` binds on `lendingLimit: 8` (`< borrowingLimit: 12`) with 4 `t0` `Admitted` jobs (`16` nominal TPUs) + 4 `NotAdmitted` jobs at `t=0s`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st43-t0-borrowing-limit-enforced-with-initial-load --namespace kueue-optimizer-chamber-st43 --port 16443`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st43-t0-borrowing-limit-enforced-with-initial-load --namespace kueue-optimizer-chamber-st43 --port 16443`
 - **Cross-Examination Assertion**: Both runs cap `cq-capped` at **exact `150.0%` (`24/16` TPUs)** in Wave 1 (`6` concurrent jobs = `4` `t0` + `2` arriving in `st43`), leaving 2 nodes idle and 2 jobs queued, proving independent enforcement of both `borrowingLimit` and `lendingLimit`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-capped P90/P99 = 150.0% (24/16 TPUs)` (`st20`) vs. `cq-capped P90/P99 = 150.0% (24/16 TPUs)` (`st43`)
@@ -119,7 +119,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

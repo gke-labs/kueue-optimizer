@@ -1,6 +1,6 @@
 # Test Scenario Summary: `st14-multi-tier-cascading-preemption`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st14-multi-tier-cascading-preemption/infra.json`](./infra.json), [`testscenarios/self-tests/st14-multi-tier-cascading-preemption/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st14-multi-tier-cascading-preemption/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st14-multi-tier-cascading-preemption/infra.json`](./infra.json), [`testscenarios/self-tests/st14-multi-tier-cascading-preemption/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st14-multi-tier-cascading-preemption/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -184,7 +184,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 128 cores | `1.09` core-h | `30.8s` | 146.43% | 0.14% |
 | `memory` | 512 GiB | `4.37` GiB-h | `30.8s` | 146.43% | 0.14% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 | Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -193,10 +193,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st14-multi-tier-cascading-preemption --speedup 0.410 --duration 5m
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st14-multi-tier-cascading-preemption --speedup 0.410 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st14-multi-tier-cascading-preemption --speedup 0.205 --duration 10m
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st14-multi-tier-cascading-preemption --speedup 0.205 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

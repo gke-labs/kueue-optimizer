@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st84-deployment-unscaled-blocks-batch-control`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST84 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st84' (API port 16484, Prom port 19131):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --duration 34s --namespace kueue-optimizer-chamber-st84 --port 16484 > /tmp/st84.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --duration 34s --namespace kueue-optimizer-chamber-st84 --port 16484 > /tmp/st84.log 2>&1 &
 PID_ST84=$!
 
 # Simultaneously launch paired ST83 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st83' (API port 16483, Prom port 19130):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --duration 34s --namespace kueue-optimizer-chamber-st83 --port 16483 > /tmp/st83.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --duration 34s --namespace kueue-optimizer-chamber-st83 --port 16483 > /tmp/st83.log 2>&1 &
 PID_ST83=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST84 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st84' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --duration 34s --namespace kueue-optimizer-chamber-st84 --port 16484 | tee /tmp/st84.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --duration 34s --namespace kueue-optimizer-chamber-st84 --port 16484 | tee /tmp/st84.log
 
 # 2. Run paired ST83 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st83':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --duration 34s --namespace kueue-optimizer-chamber-st83 --port 16483 | tee /tmp/st83.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --duration 34s --namespace kueue-optimizer-chamber-st83 --port 16483 | tee /tmp/st83.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st84`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st84`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st84-deployment-unscaled-blocks-batch-control` (`kueue-optimizer-chamber-st84`) ↔ [`st83-deployment-scale-down-unblocks-batch-and-zero`](../st83-deployment-scale-down-unblocks-batch-and-zero/AGENTS.md) (`kueue-optimizer-chamber-st83`) — Exact `Deployment` Scale-Down A/B Twin (Unscaled Control `st84` vs. `ScaleDown 8 -> 4 -> 0` `st83`)
 
 - **Controlled Variable Changed**: Omitting `ScaleDown` updates (`st84`) vs. applying `8 -> 4 -> 0` (`st83`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --duration 34s --namespace kueue-optimizer-chamber-st83 --port 16483`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --duration 34s --namespace kueue-optimizer-chamber-st83 --port 16483`
 - **Cross-Examination Assertion**: Confirms `srv-pool`'s `8` long-running pods (`restartPolicy: Always`) never prematurely complete and permanently hold `16/16` TPUs until an explicit `ScaleDown` or `Deleted` event frees quota.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `95%–100% (16/16 TPUs steady)` (`st84`) vs. `100% (t=0..19s) -> 50% (t=19..26s) -> 0%` (`st83`)
@@ -105,7 +105,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

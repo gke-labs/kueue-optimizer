@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st50-scale-quota-mixed-apis-infra-128n-1064w`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST50 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st50' (API port 16450, Prom port 19097):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st50-scale-quota-mixed-apis-infra-128n-1064w --no-skip-initial-offset --duration 85s --namespace kueue-optimizer-chamber-st50 --port 16450 > /tmp/st50.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st50-scale-quota-mixed-apis-infra-128n-1064w --no-skip-initial-offset --duration 85s --namespace kueue-optimizer-chamber-st50 --port 16450 > /tmp/st50.log 2>&1 &
 PID_ST50=$!
 
 # Simultaneously launch paired ST60 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st60' (API port 16460, Prom port 19107):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st60-scale-tas-hybrid-infra-infinite-144n-1080w --no-skip-initial-offset --duration 85s --namespace kueue-optimizer-chamber-st60 --port 16460 > /tmp/st60.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st60-scale-tas-hybrid-infra-infinite-144n-1080w --no-skip-initial-offset --duration 85s --namespace kueue-optimizer-chamber-st60 --port 16460 > /tmp/st60.log 2>&1 &
 PID_ST60=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST50 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st50' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st50-scale-quota-mixed-apis-infra-128n-1064w --no-skip-initial-offset --duration 85s --namespace kueue-optimizer-chamber-st50 --port 16450 | tee /tmp/st50.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st50-scale-quota-mixed-apis-infra-128n-1064w --no-skip-initial-offset --duration 85s --namespace kueue-optimizer-chamber-st50 --port 16450 | tee /tmp/st50.log
 
 # 2. Run paired ST60 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st60':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st60-scale-tas-hybrid-infra-infinite-144n-1080w --no-skip-initial-offset --duration 85s --namespace kueue-optimizer-chamber-st60 --port 16460 | tee /tmp/st60.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st60-scale-tas-hybrid-infra-infinite-144n-1080w --no-skip-initial-offset --duration 85s --namespace kueue-optimizer-chamber-st60 --port 16460 | tee /tmp/st60.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st50-scale-quota-mixed-apis-infra-128n-1064w --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st50-scale-quota-mixed-apis-infra-128n-1064w --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st50`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st50`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st50-scale-quota-mixed-apis-infra-128n-1064w` (`kueue-optimizer-chamber-st50`) ↔ [`st60-scale-tas-hybrid-infra-infinite-144n-1080w`](../st60-scale-tas-hybrid-infra-infinite-144n-1080w/AGENTS.md) (`kueue-optimizer-chamber-st60`) — Multi-API + `infra-pods` + Infinite `Deployment` Quota-Only (`st50`) vs. TAS (`st60`) Pair
 
 - **Controlled Variable Changed**: 128-node quota-only (`st50`, `1,064` Kueue workloads) vs. 144-node TAS (`st60`, `1,080` Kueue workloads) with identical `64` `t0` multi-API workloads (`48` `PodGroup(s)` (`64` pod(s)) + `16` infinite `Deployment(s)`) + `16` `infra-pods`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st60-scale-tas-hybrid-infra-infinite-144n-1080w --no-skip-initial-offset --duration 85s --namespace kueue-optimizer-chamber-st60 --port 16460`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st60-scale-tas-hybrid-infra-infinite-144n-1080w --no-skip-initial-offset --duration 85s --namespace kueue-optimizer-chamber-st60 --port 16460`
 - **Cross-Examination Assertion**: Both report exact `Initial Kueue Workloads: 48 PodGroup(s) (64 pod(s))` + `Initial Deployments: 16 Deployment(s)` (`64` Kueue `t0` workloads / `80` pods total), `Initial Infra Pods: 16`, `active_at_end=16`, and `FULL-DUR SAT <= 100%`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), steady floor 6.25% (64/1,024)` (`st50`) vs. `Peak ~100% (1,152/1,152 TPUs), floor 5.56% (64/1,152)` (`st60`)
@@ -104,7 +104,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

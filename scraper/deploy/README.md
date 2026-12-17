@@ -48,7 +48,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   ./scraper
 ```
 
-> **Note:** When testing inside a **`kueue-optimizer` chamber**, never push temporary images to external registries — push into the chamber's ephemeral in-memory `kwok-registry` via `deploy/scripts/chamber_registry.py push` instead (see [Testing the Setup in a `kueue-optimizer` Chamber](#8-testing-the-setup-in-a-kueue-optimizer-chamber)).
+> **Note:** When testing inside a **`kueue-optimizer` chamber**, never push temporary images to external registries — push into the chamber's ephemeral in-memory `kwok-registry` via `./bin/kueue-optimizer registry push` instead (see [Testing the Setup in a `kueue-optimizer` Chamber](#8-testing-the-setup-in-a-kueue-optimizer-chamber)).
 
 ---
 
@@ -207,9 +207,10 @@ kubectl -n kueue-scraper exec kueue-scraper-export -- \
 kubectl -n kueue-scraper delete pod/kueue-scraper-export
 
 # Verify locally (offline dry-run + scenario summary README):
+make build-cli
 ls -lh "my-scrapes/${SESSION}"
-python3 deploy/scripts/testrunner.py "my-scrapes/${SESSION}" --dry-run
-python3 deploy/scripts/generate_scenario_readme.py "my-scrapes/${SESSION}"
+./bin/kueue-optimizer testrunner "my-scrapes/${SESSION}" --dry-run
+./bin/kueue-optimizer scenario-readme "my-scrapes/${SESSION}"
 ```
 
 If you used `overlays/full-anonymization`, download `dictionary.txt` separately from `kueue-scraper-dictionary` into a confidential local directory **outside** `my-scrapes/` (for example `my-experiments/<session>-dict.txt`, `chmod 600`) by running a temporary export Pod mounting `kueue-scraper-dictionary` at `/dict` (`readOnly: true`, `runAsUser: 65532` so UID `65532` can read the mode `0600` file), then delete the dictionary PVC once safely archived locally.
@@ -245,21 +246,21 @@ NS="kueue-optimizer-chamber-scraper-test"
 PORT="16480"
 STORAGE_CLASS=""   # Optional: set e.g. "standard-rwo" if your cluster has no default StorageClass
 
-# 1. Build the scraper image locally:
-make scraper-image SCRAPER_IMAGE="kueue-cluster-scraper:chamber-test"
+# 1. Build the unified CLI and scraper image locally:
+make build-cli scraper-image SCRAPER_IMAGE="kueue-cluster-scraper:chamber-test"
 
 # 2. Deploy an isolated chamber (use --resource-profile small on kind/small clusters),
 #    wait for all chamber control-plane Deployments to become Available,
 #    and push the scraper image into the chamber's ephemeral in-memory kwok-registry:
-python3 deploy/scripts/chamber_common.py apply --namespace "${NS}" --port "${PORT}"
+./bin/kueue-optimizer chamber apply --namespace "${NS}" --port "${PORT}"
 make wait NAMESPACE="${NS}"
-python3 deploy/scripts/chamber_registry.py push kueue-cluster-scraper:chamber-test \
+./bin/kueue-optimizer registry push kueue-cluster-scraper:chamber-test \
   --namespace "${NS}" --port "${PORT}" --repo cluster-scraper --tag chamber-test
-REG_IMAGE="$(python3 deploy/scripts/chamber_registry.py status --namespace "${NS}" --port "${PORT}" --json \
-  | python3 -c 'import json, sys; print(json.load(sys.stdin)["endpoint"] + "/cluster-scraper:chamber-test")')"
+REG_ENDPOINT="$(./bin/kueue-optimizer registry status --namespace "${NS}" --port "${PORT}" --json \
+  | sed -n 's/.*"endpoint"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
 
 # 3. Generate chamber kubeconfig and open a temporary port-forward to kwok-kube-apiserver:
-python3 deploy/scripts/chamber_common.py local-kubeconfig --namespace "${NS}" --port "${PORT}"
+./bin/kueue-optimizer chamber local-kubeconfig --namespace "${NS}" --port "${PORT}"
 kubectl -n "${NS}" port-forward svc/kwok-kube-apiserver "${PORT}:6443" >/tmp/scraper-test-pf.log 2>&1 &
 PF_PID=$!
 trap 'kill "${PF_PID}" 2>/dev/null || true' EXIT
@@ -271,14 +272,13 @@ CHAMBER_KC="kwok-${NS}.kubeconfig"
 kubectl --kubeconfig "${CHAMBER_KC}" -n kueue-system create configmap kueue-manager-config \
   --from-file=controller_manager_config.yaml=deploy/base/config/controller_manager_config.yaml \
   --dry-run=client -o yaml | kubectl --kubeconfig "${CHAMBER_KC}" apply -f -
-kubectl kustomize scraper/deploy/base | python3 -c '
-import sys, yaml
-docs = [d for d in yaml.safe_load_all(sys.stdin) if d and d.get("kind") != "PersistentVolumeClaim"]
-print(yaml.safe_dump_all(docs, sort_keys=False))
-' | kubectl --kubeconfig "${CHAMBER_KC}" apply -f -
+kubectl --kubeconfig "${CHAMBER_KC}" apply \
+  -f scraper/deploy/base/namespace.yaml \
+  -f scraper/deploy/base/serviceaccount.yaml \
+  -f scraper/deploy/base/rbac.yaml
 
 # 5. Mint a real ServiceAccount token from kwok-kube-apiserver, bundle it with the chamber CA
-#    as a Secret in the host chamber namespace, and close the temporary port-forward before testrunner.py runs:
+#    as a Secret in the host chamber namespace, and close the temporary port-forward before testrunner runs:
 SA_TOKEN="$(kubectl --kubeconfig "${CHAMBER_KC}" -n kueue-scraper create token kueue-cluster-scraper --duration=1h)"
 kubectl -n "${NS}" get secret kwok-pki -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/scraper-test-ca.crt
 kubectl -n "${NS}" create secret generic chamber-scraper-sa \
@@ -292,42 +292,76 @@ PF_PID=""
 
 # 6. Provision a real PersistentVolumeClaim in the host chamber namespace and launch the Job
 #    rendered from scraper/deploy/overlays/job pointing at the chamber image & kwok-kube-apiserver:
-python3 - "${NS}" "${REG_IMAGE}" "${STORAGE_CLASS}" <<'PY' | kubectl apply -f -
-import subprocess, sys, yaml
-ns, img, sc = sys.argv[1], sys.argv[2], sys.argv[3]
-raw = subprocess.check_output(["kubectl", "kustomize", "scraper/deploy/overlays/job"], text=True)
-out = []
-for doc in yaml.safe_load_all(raw):
-    if not doc or doc.get("kind") not in ("PersistentVolumeClaim", "Job"):
-        continue
-    doc["metadata"]["namespace"] = ns
-    if doc["kind"] == "PersistentVolumeClaim" and sc:
-        doc["spec"]["storageClassName"] = sc
-    if doc["kind"] == "Job":
-        spec = doc["spec"]["template"]["spec"]
-        spec.pop("serviceAccountName", None)
-        spec["automountServiceAccountToken"] = False
-        c = spec["containers"][0]
-        c["image"] = img
-        c["args"] = ["--interval=5s", "--duration=75s", "--output-dir=/data/traces", "--session-subdir"]
-        c["env"].extend([
-            {"name": "KUBERNETES_SERVICE_HOST", "value": "kwok-kube-apiserver"},
-            {"name": "KUBERNETES_SERVICE_PORT", "value": "6443"},
-        ])
-        c["volumeMounts"].append({
-            "name": "chamber-sa",
-            "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
-            "readOnly": True,
-        })
-        spec["volumes"].append({"name": "chamber-sa", "secret": {"secretName": "chamber-scraper-sa"}})
-    out.append(doc)
-print(yaml.safe_dump_all(out, sort_keys=False))
-PY
+TEST_OVERLAY_DIR="$(mktemp -d)"
+cp scraper/deploy/base/pvc.yaml scraper/deploy/overlays/job/job.yaml "${TEST_OVERLAY_DIR}/"
+cat > "${TEST_OVERLAY_DIR}/kustomization.yaml" <<EOF
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ${NS}
+resources:
+- pvc.yaml
+- job.yaml
+images:
+- name: kueue-cluster-scraper
+  newName: ${REG_ENDPOINT}/cluster-scraper
+  newTag: chamber-test
+patches:
+- target:
+    kind: Job
+    name: kueue-cluster-scraper
+  patch: |-
+    - op: remove
+      path: /spec/template/spec/serviceAccountName
+    - op: replace
+      path: /spec/template/spec/automountServiceAccountToken
+      value: false
+    - op: replace
+      path: /spec/template/spec/containers/0/args
+      value:
+      - --interval=5s
+      - --duration=75s
+      - --output-dir=/data/traces
+      - --session-subdir
+    - op: add
+      path: /spec/template/spec/containers/0/env/-
+      value:
+        name: KUBERNETES_SERVICE_HOST
+        value: kwok-kube-apiserver
+    - op: add
+      path: /spec/template/spec/containers/0/env/-
+      value:
+        name: KUBERNETES_SERVICE_PORT
+        value: "6443"
+    - op: add
+      path: /spec/template/spec/containers/0/volumeMounts/-
+      value:
+        name: chamber-sa
+        mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+        readOnly: true
+    - op: add
+      path: /spec/template/spec/volumes/-
+      value:
+        name: chamber-sa
+        secret:
+          secretName: chamber-scraper-sa
+EOF
+if [[ -n "${STORAGE_CLASS}" ]]; then
+  cat >> "${TEST_OVERLAY_DIR}/kustomization.yaml" <<EOF
+- target:
+    kind: PersistentVolumeClaim
+    name: kueue-scraper-data
+  patch: |-
+    - op: add
+      path: /spec/storageClassName
+      value: ${STORAGE_CLASS}
+EOF
+fi
+kubectl apply -k "${TEST_OVERLAY_DIR}"
 
 # 7. Wait for readinessProbe (--check-ready-file), replay a workload scenario in the chamber,
 #    then wait for the scraper Job to finish cleanly:
 kubectl -n "${NS}" wait --for=condition=Ready pod -l job-name=kueue-cluster-scraper --timeout=120s
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st02-100pct-full-cluster-saturation \
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st02-100pct-full-cluster-saturation \
   --skip-chamber-deploy --no-cleanup --namespace "${NS}" --port "${PORT}" --speedup 2
 kubectl -n "${NS}" wait --for=condition=Complete job/kueue-cluster-scraper --timeout=120s
 kubectl -n "${NS}" logs job/kueue-cluster-scraper
@@ -339,11 +373,11 @@ OUT_DIR="$(mktemp -d)"
 SESSION="$(kubectl -n "${NS}" exec kueue-scraper-export -- sh -c 'ls -1 /data/traces | tail -n 1')"
 kubectl -n "${NS}" exec kueue-scraper-export -- \
   tar czf - -C "/data/traces/${SESSION}" . | tar xzf - -C "${OUT_DIR}"
-python3 deploy/scripts/testrunner.py "${OUT_DIR}" --dry-run
-python3 deploy/scripts/generate_scenario_readme.py "${OUT_DIR}"
+./bin/kueue-optimizer testrunner "${OUT_DIR}" --dry-run
+./bin/kueue-optimizer scenario-readme "${OUT_DIR}"
 
 # 9. Tear down the entire chamber (deletes namespace, PVC/PV, and in-memory kwok-registry):
 kill "${PF_PID}" 2>/dev/null || true
-rm -rf "${OUT_DIR}" /tmp/scraper-test-ca.crt /tmp/scraper-test-pf.log "${CHAMBER_KC}"
-python3 deploy/scripts/chamber_common.py delete --namespace "${NS}"
+rm -rf "${OUT_DIR}" "${TEST_OVERLAY_DIR}" /tmp/scraper-test-ca.crt /tmp/scraper-test-pf.log "${CHAMBER_KC}"
+./bin/kueue-optimizer chamber delete --namespace "${NS}"
 ```

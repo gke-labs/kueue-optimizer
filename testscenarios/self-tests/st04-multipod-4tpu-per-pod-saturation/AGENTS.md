@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st04-multipod-4tpu-per-pod-saturation`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST04 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st04' (API port 16404, Prom port 19051):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st04-multipod-4tpu-per-pod-saturation --namespace kueue-optimizer-chamber-st04 --port 16404 > /tmp/st04.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st04-multipod-4tpu-per-pod-saturation --namespace kueue-optimizer-chamber-st04 --port 16404 > /tmp/st04.log 2>&1 &
 PID_ST04=$!
 
 # Simultaneously launch paired ST02 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st02' (API port 16402, Prom port 19049):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402 > /tmp/st02.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402 > /tmp/st02.log 2>&1 &
 PID_ST02=$!
 
 # Simultaneously launch paired ST29 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st29' (API port 16429, Prom port 19076):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429 > /tmp/st29.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429 > /tmp/st29.log 2>&1 &
 PID_ST29=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST04 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st04' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st04-multipod-4tpu-per-pod-saturation --namespace kueue-optimizer-chamber-st04 --port 16404 | tee /tmp/st04.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st04-multipod-4tpu-per-pod-saturation --namespace kueue-optimizer-chamber-st04 --port 16404 | tee /tmp/st04.log
 
 # 2. Run paired ST02 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st02':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402 | tee /tmp/st02.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402 | tee /tmp/st02.log
 
 # 3. Run paired ST29 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st29':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429 | tee /tmp/st29.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429 | tee /tmp/st29.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st04-multipod-4tpu-per-pod-saturation --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st04-multipod-4tpu-per-pod-saturation --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st04`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st04`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st04-multipod-4tpu-per-pod-saturation` (`kueue-optimizer-chamber-st04`) ↔ [`st02-100pct-full-cluster-saturation`](../st02-100pct-full-cluster-saturation/AGENTS.md) (`kueue-optimizer-chamber-st02`) — Multi-Pod (`2x4` + `4x4` TPUs) vs. Single-Pod (`8x4` TPUs) Iso-Capacity Pair
 
 - **Controlled Variable Changed**: `3` multi-pod JobSets totaling `8` pods (`32` TPUs, `st04`) vs. `8` single-pod JobSets totaling `8` pods (`32` TPUs, `st02`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st02-100pct-full-cluster-saturation --namespace kueue-optimizer-chamber-st02 --port 16402`
 - **Cross-Examination Assertion**: `Sec 5.4 EFFECTIVE SAT` for `google.com/tpu` MUST be `93%–100%` in BOTH `st04` and `st02`, proving per-pod TPU requests are multiplied by `num_pods` and parent/child JobSet workloads are never double-counted.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `94%–100% (32/32 TPUs)` (`st04`) vs. `94%–100% (32/32 TPUs)` (`st02`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st04-multipod-4tpu-per-pod-saturation` (`kueue-optimizer-chamber-st04`) ↔ [`st29-multi-role-heterogeneous-jobset`](../st29-multi-role-heterogeneous-jobset/AGENTS.md) (`kueue-optimizer-chamber-st29`) — Homogeneous Multi-Pod (`st04`) vs. Heterogeneous Multi-Role (`st29`) JobSet Pair
 
 - **Controlled Variable Changed**: Single `replicatedJob` (`w`) per JobSet in `st04` vs. dual `replicatedJobs` (`coord` with `0` TPUs + `w` with `4` TPUs/pod) in `st29`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429`
 - **Cross-Examination Assertion**: Both scenarios pack `32/32` cluster TPUs (`Sec 5.4 ≈ 93%–100%`), while `st29` reports `10` total succeeded pods (`2` CPU coordinators + `8` TPU workers) vs. `8` pods in `st04`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `94%–100% (32/32 TPUs)` (`st04`) vs. `tpu ~93%–100%, cpu ~29%–31.25%` (`st29`)
@@ -123,7 +123,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

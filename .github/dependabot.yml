@@ -27,7 +27,7 @@ updates:
           - "*"
 
   - package-ecosystem: "gomod"
-    directory: "/scraper"
+    directory: "/"
     schedule:
       interval: "weekly"
     cooldown:
@@ -38,14 +38,14 @@ updates:
         patterns:
           - "*"
 
-  - package-ecosystem: "pip"
-    directory: "/"
+  - package-ecosystem: "gomod"
+    directory: "/scraper"
     schedule:
       interval: "weekly"
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
     groups:
-      pip:
+      gomod:
         patterns:
           - "*"

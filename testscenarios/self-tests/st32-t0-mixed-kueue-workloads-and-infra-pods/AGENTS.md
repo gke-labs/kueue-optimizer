@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st32-t0-mixed-kueue-workloads-and-infra-pods`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -19,7 +19,7 @@
 > Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods --speedup 0.5 --namespace kueue-optimizer-chamber-st32 --port 16432`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods --speedup 0.5 --namespace kueue-optimizer-chamber-st32 --port 16432`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -47,15 +47,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST32 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st32' (API port 16432, Prom port 19079):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods --namespace kueue-optimizer-chamber-st32 --port 16432 > /tmp/st32.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods --namespace kueue-optimizer-chamber-st32 --port 16432 > /tmp/st32.log 2>&1 &
 PID_ST32=$!
 
 # Simultaneously launch paired ST26 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st26' (API port 16426, Prom port 19073):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st26-t0-initial-running-pods-baseline --namespace kueue-optimizer-chamber-st26 --port 16426 > /tmp/st26.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st26-t0-initial-running-pods-baseline --namespace kueue-optimizer-chamber-st26 --port 16426 > /tmp/st26.log 2>&1 &
 PID_ST26=$!
 
 # Simultaneously launch paired ST33 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st33' (API port 16433, Prom port 19080):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st33-t0-legacy-unlinked-and-synthesized-pods --namespace kueue-optimizer-chamber-st33 --port 16433 > /tmp/st33.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st33-t0-legacy-unlinked-and-synthesized-pods --namespace kueue-optimizer-chamber-st33 --port 16433 > /tmp/st33.log 2>&1 &
 PID_ST33=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -68,28 +68,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST32 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st32' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods --namespace kueue-optimizer-chamber-st32 --port 16432 | tee /tmp/st32.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods --namespace kueue-optimizer-chamber-st32 --port 16432 | tee /tmp/st32.log
 
 # 2. Run paired ST26 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st26':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st26-t0-initial-running-pods-baseline --namespace kueue-optimizer-chamber-st26 --port 16426 | tee /tmp/st26.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st26-t0-initial-running-pods-baseline --namespace kueue-optimizer-chamber-st26 --port 16426 | tee /tmp/st26.log
 
 # 3. Run paired ST33 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st33':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st33-t0-legacy-unlinked-and-synthesized-pods --namespace kueue-optimizer-chamber-st33 --port 16433 | tee /tmp/st33.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st33-t0-legacy-unlinked-and-synthesized-pods --namespace kueue-optimizer-chamber-st33 --port 16433 | tee /tmp/st33.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st32`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st32`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st32-t0-mixed-kueue-workloads-and-infra-pods` (`kueue-optimizer-chamber-st32`) ↔ [`st26-t0-initial-running-pods-baseline`](../st26-t0-initial-running-pods-baseline/AGENTS.md) (`kueue-optimizer-chamber-st26`) — Hybrid `t0` Kueue + `infra-pods` (`st32`) vs. Pure `infra-pods` (`st26`) Pair
 
 - **Controlled Variable Changed**: Replaces 2 of `st26`'s unmanaged `infra-pods` and 2 `t=0s` arrivals with 4 pre-admitted `t0` Kueue `PodGroup`s (`Initial Kueue Workloads: 4`, `Initial Infra Pods: 2`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st26-t0-initial-running-pods-baseline --namespace kueue-optimizer-chamber-st26 --port 16426`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st26-t0-initial-running-pods-baseline --namespace kueue-optimizer-chamber-st26 --port 16426`
 - **Cross-Examination Assertion**: Both pack `32/32` physical TPUs (`Sec 5.4 ≈ 90%–98%`) with `< 1.5s` wait and `0` collisions, while `cq-hybrid` `Sec 5.1` accounts for all `24` Kueue TPUs (`16` `t0` + `8` arriving).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~92%–100% (24/24 CQ TPUs)` (`st32`) vs. `94%–100% (16/16 CQ TPUs)` (`st26`)
@@ -100,7 +100,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st32-t0-mixed-kueue-workloads-and-infra-pods` (`kueue-optimizer-chamber-st32`) ↔ [`st33-t0-legacy-unlinked-and-synthesized-pods`](../st33-t0-legacy-unlinked-and-synthesized-pods/AGENTS.md) (`kueue-optimizer-chamber-st33`) — Tier-1 Enriched Pod Linkage (`st32`) vs. Tier-3/4 Legacy Unlinked & Synthesized Pods (`st33`) Pair
 
 - **Controlled Variable Changed**: `st32` uses explicit `workloadName`/`ownerName` pod linkage plus true `infra-pods`, whereas `st33` exercises Tier-3 hashed unlinked pod matching and Tier-4 missing-pod synthesis.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st33-t0-legacy-unlinked-and-synthesized-pods --namespace kueue-optimizer-chamber-st33 --port 16433`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st33-t0-legacy-unlinked-and-synthesized-pods --namespace kueue-optimizer-chamber-st33 --port 16433`
 - **Cross-Examination Assertion**: `Initial Infra Pods` is `2` in `st32` vs. `0` in `st33` (confirming Tier 3 claimed all 4 unlinked hashed pods).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~92%–100% (24/24 CQ TPUs)` (`st32`) vs. `~90%–100% (32/32 TPUs)` (`st33`)
@@ -139,7 +139,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

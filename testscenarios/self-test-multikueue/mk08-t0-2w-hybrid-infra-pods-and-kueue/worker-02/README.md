@@ -1,6 +1,6 @@
 # Test Scenario Summary: `mk08-t0-2w-hybrid-infra-pods-and-kueue — worker-02`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk08-t0-2w-hybrid-infra-pods-and-kueue/worker-02/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk08-t0-2w-hybrid-infra-pods-and-kueue/worker-02/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk08-t0-2w-hybrid-infra-pods-and-kueue/worker-02/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk08-t0-2w-hybrid-infra-pods-and-kueue/worker-02/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk08-t0-2w-hybrid-infra-pods-and-kueue/worker-02/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk08-t0-2w-hybrid-infra-pods-and-kueue/worker-02/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -182,7 +182,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 64 cores | `0.00` core-h | `0s` | n/a ($T_{\text{test}}=0$) | 0.00% |
 | `memory` | 256 GiB | `0.00` GiB-h | `0s` | n/a ($T_{\text{test}}=0$) | 0.00% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 

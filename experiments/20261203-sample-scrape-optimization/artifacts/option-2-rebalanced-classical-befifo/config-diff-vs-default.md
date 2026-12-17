@@ -6,7 +6,7 @@ Compares `artifacts/option-2-rebalanced-classical-befifo/` against the unmodifie
 
 - **Kueue Go source changes**: None (`kueue.patch` is metadata-only).
 - **Nominal quota changes**: Rebalanced across all `20` `ClusterQueue`s to approximate offered TPU-second demand (`200` / `82` / `38` nodes = `320` nodes / `1,280` TPUs, minimum `4` nodes per queue).
-- **Controller flags / `Configuration`**: Disables Preemption-Based Fair Sharing (switches to Classical Preemption; pass `--no-fair-sharing` to `deploy/scripts/testrunner.py`).
+- **Controller flags / `Configuration`**: Disables Preemption-Based Fair Sharing (switches to Classical Preemption; pass `--no-fair-sharing` to `kueue-optimizer testrunner`).
 - **Cohort hierarchy / flavors / priorities / topology**: Unchanged.
 
 ## Policy Field-by-Field Diff Table

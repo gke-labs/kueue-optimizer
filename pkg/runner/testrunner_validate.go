@@ -1,0 +1,374 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package runner
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
+)
+
+type singleChamberPlan struct {
+	Bundle               *ScenarioBundle
+	ControllerCfg        *ResolvedChamberControllerConfig
+	Mgr                  *chamber.ChamberManager
+	MaxRunSeconds        *float64
+	StatusIntervalSec    float64
+	AutoScrapePlannedSec *float64
+	ScrapeInterval       string
+}
+
+func argvBeforeDoubleDash(rawArgv []string) []string {
+	var out []string
+	for _, tok := range rawArgv {
+		if tok == "--" {
+			break
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func parsePositiveDurationFlag(raw string, defaultSec float64, flagName string) (float64, error) {
+	if strings.TrimSpace(raw) == "" {
+		return defaultSec, nil
+	}
+	parsed, ok, err := schema.ParseDurationSeconds(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", flagName, err)
+	}
+	val := defaultSec
+	if ok {
+		val = parsed
+	}
+	if math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+		return 0, fmt.Errorf("%s must be finite and > 0 (got %q)", flagName, raw)
+	}
+	return val, nil
+}
+
+func loadDefaultChamberKWOKNodes(rootDir string) []map[string]any {
+	if strings.TrimSpace(rootDir) == "" {
+		return nil
+	}
+	nodesPath := filepath.Join(rootDir, "deploy", "base", "manifests", "kwok-nodes.yaml")
+	raw, err := os.ReadFile(nodesPath)
+	if err != nil {
+		return nil
+	}
+	docs, err := k8sclient.ParseYAMLDocuments(string(raw))
+	if err != nil {
+		return nil
+	}
+	var out []map[string]any
+	for _, d := range docs {
+		if asString(d["kind"]) == "Node" {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// ValidateTestrunnerFlags validates cleanup, scraper, extension, and single-cluster vs MultiKueue flag rules.
+func ValidateTestrunnerFlags(opts TestrunnerOptions, isMultiKueue bool) error {
+	if !opts.Cleanup && (math.IsNaN(opts.Speedup) || math.IsInf(opts.Speedup, 0) || opts.Speedup <= 0) {
+		return errors.New("--speedup / --time-compression must be a finite number > 0")
+	}
+	if opts.Cleanup && opts.CleanupWorkloads {
+		return errors.New("--cleanup and --cleanup-workloads cannot be combined.")
+	}
+	explicitNoCleanup := false
+	for _, tok := range argvBeforeDoubleDash(opts.RawArgv) {
+		if tok == "--no-cleanup" || tok == "--keep" {
+			explicitNoCleanup = true
+			break
+		}
+	}
+	if opts.CleanupAfter && (explicitNoCleanup || opts.NoCleanup) {
+		return errors.New("--cleanup-after and --no-cleanup / --keep cannot be combined.")
+	}
+	if opts.DryRunLimit < 0 {
+		return fmt.Errorf("--dry-run-limit must be >= 0 (got %d).", opts.DryRunLimit)
+	}
+	if !opts.Cleanup && !opts.CleanupWorkloads {
+		if _, err := parsePositiveDurationFlag(opts.ScrapeIntervalSec, 30.0, "--scrape-interval-sec"); err != nil {
+			return err
+		}
+	}
+	scrapeOutRaw := strings.TrimSpace(opts.ScrapeOutputDir)
+	scrapeHashEnabled := opts.ScrapeHashNames || opts.ScrapeFullAnonymization
+	if !opts.Cleanup && !opts.CleanupWorkloads && scrapeOutRaw != "" && scrapeHashEnabled {
+		if _, err := ValidateHashSaltEnv(nil); err != nil {
+			return err
+		}
+	}
+	rawDict := strings.TrimSpace(opts.ScrapeDictionaryFile)
+	if rawDict != "" {
+		if scrapeOutRaw == "" {
+			return errors.New("--scrape-dictionary-file requires --scrape-output-dir to be set.")
+		}
+		if !scrapeHashEnabled {
+			return errors.New("--scrape-dictionary-file requires --scrape-hash-names or --scrape-full-anonymization to be enabled.")
+		}
+		if _, err := ResolveAndValidateDictionaryPath(rawDict, scrapeOutRaw); err != nil {
+			return err
+		}
+	}
+
+	if len(opts.ExtensionImages) > 0 && len(opts.Extensions) == 0 {
+		return errors.New("--extension-image requires at least one --extension to be specified.")
+	}
+	if len(opts.ExtensionImages) > 0 && opts.SkipChamberDeploy {
+		return errors.New(
+			"--extension-image cannot be combined with --skip-chamber-deploy because a reused chamber " +
+				"keeps the extension images it was deployed with; re-run without --skip-chamber-deploy.",
+		)
+	}
+
+	if opts.ScrapeHashAllLabels || opts.ScrapeHashLabelKeys || len(opts.ScrapeAllowPlainLabels) > 0 {
+		if scrapeOutRaw == "" {
+			return errors.New("--scrape-hash-all-labels, --scrape-allow-plain-labels, and --scrape-hash-label-keys require --scrape-output-dir to be set.")
+		}
+		if !scrapeHashEnabled {
+			return errors.New("--scrape-hash-all-labels, --scrape-allow-plain-labels, and --scrape-hash-label-keys require --scrape-hash-names or --scrape-full-anonymization to be enabled.")
+		}
+	}
+
+	if isMultiKueue {
+		if len(opts.Extensions) > 0 || len(opts.ExtensionImages) > 0 {
+			return errors.New("--extension and --extension-image currently support single-cluster chambers only and cannot be used with a MultiKueue scenario directory.")
+		}
+		return nil
+	}
+
+	var mkAddrFlags []string
+	if strings.TrimSpace(opts.NamespacePrefix) != "" {
+		mkAddrFlags = append(mkAddrFlags, "--namespace-prefix")
+	}
+	if opts.BasePort != nil {
+		mkAddrFlags = append(mkAddrFlags, "--base-port")
+	}
+	if opts.BasePrometheusPort != nil {
+		mkAddrFlags = append(mkAddrFlags, "--base-prometheus-port")
+	}
+	if opts.BaseRegistryPort != nil {
+		mkAddrFlags = append(mkAddrFlags, "--base-registry-port")
+	}
+	var mkOtherFlags []string
+	if strings.TrimSpace(opts.WorkerLostTimeout) != "" {
+		mkOtherFlags = append(mkOtherFlags, "--worker-lost-timeout")
+	}
+	if strings.TrimSpace(opts.MultiKueueGCInterval) != "" {
+		mkOtherFlags = append(mkOtherFlags, "--multikueue-gc-interval")
+	}
+	if strings.TrimSpace(opts.MetricsJSONOut) != "" {
+		mkOtherFlags = append(mkOtherFlags, "--metrics-json-out")
+	}
+	if opts.Cleanup && len(mkAddrFlags) > 0 {
+		return fmt.Errorf(
+			"%s requires a MultiKueue scenario directory (resolved '%s' is not a MultiKueue scenario directory); "+
+				"refusing to fall back to single-chamber --cleanup. Pass the MultiKueue scenario directory explicitly.",
+			strings.Join(mkAddrFlags, ", "), opts.ScenarioDir,
+		)
+	}
+	allMKFlags := append(mkAddrFlags, mkOtherFlags...)
+	if len(allMKFlags) > 0 {
+		return fmt.Errorf(
+			"%s can only be used with a MultiKueue scenario directory ('%s' is a single-chamber scenario).",
+			strings.Join(allMKFlags, ", "), opts.ScenarioDir,
+		)
+	}
+	return nil
+}
+
+func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
+	var overrideQS string
+	if strings.TrimSpace(opts.QueueingMode) != "" {
+		var err error
+		overrideQS, err = schema.NormalizeQueueingStrategy(opts.QueueingMode)
+		if err != nil {
+			return nil, err
+		}
+	}
+	statusIntervalSec, err := parsePositiveDurationFlag(opts.StatusInterval, 3.0, "--status-interval")
+	if err != nil {
+		return nil, err
+	}
+	minPodDurationSec, err := parsePositiveDurationFlag(opts.MinPodDuration, 0.1, "--min-pod-duration")
+	if err != nil {
+		return nil, err
+	}
+	defaultExecSec, err := parsePositiveDurationFlag(opts.DefaultExecSeconds, schema.DefaultFallbackExecSec, "--default-exec-seconds")
+	if err != nil {
+		return nil, err
+	}
+	infinitePodSec, err := parsePositiveDurationFlag(opts.InfinitePodDuration, DefaultInfinitePodDurationSec, "--infinite-pod-duration")
+	if err != nil {
+		return nil, err
+	}
+	initWindowSec := 1.0
+	if strings.TrimSpace(opts.InitialWindow) != "" {
+		parsed, ok, pErr := schema.ParseDurationSeconds(opts.InitialWindow)
+		if pErr != nil {
+			return nil, fmt.Errorf("--initial-window: %w", pErr)
+		}
+		if ok {
+			initWindowSec = parsed
+		}
+	}
+	var maxRunSeconds *float64
+	if strings.TrimSpace(opts.Duration) != "" {
+		parsed, ok, pErr := schema.ParseDurationSeconds(opts.Duration)
+		if pErr != nil {
+			return nil, fmt.Errorf("--duration: %w", pErr)
+		}
+		if ok {
+			maxRunSeconds = &parsed
+		}
+	}
+
+	infraPodsNS := strings.TrimSpace(opts.InfraPodsNamespace)
+	if infraPodsNS == "" {
+		infraPodsNS = schema.DefaultInfraPodsNamespace
+	}
+
+	extensions, err := chamber.LoadChamberExtensions(opts.Extensions, opts.ExtensionImages)
+	if err != nil {
+		return nil, err
+	}
+	acPolicy := chamber.MergeAdmissionCheckPolicies(extensions)
+	var acPolicyPtr *chamber.ExtensionAdmissionCheckPolicy
+	if acPolicy.IsActive() {
+		acPolicyPtr = &acPolicy
+	}
+
+	skipInit := opts.SkipInitialOffset
+	var intrOverride any
+	if strings.TrimSpace(opts.InterruptedDurationOverride) != "" {
+		intrOverride = opts.InterruptedDurationOverride
+	}
+	bundle, err := LoadScenarioBundle(LoadScenarioOptions{
+		ScenarioDir:                     opts.ScenarioDir,
+		InfraPath:                       opts.InfraFile,
+		WorkflowsPath:                   opts.WorkflowsFile,
+		ExecutionTimePath:               opts.ExecutionTimeFile,
+		Speedup:                         opts.Speedup,
+		MinPodDurationSec:               minPodDurationSec,
+		InfinitePodDurationSec:          infinitePodSec,
+		DefaultExecSec:                  defaultExecSec,
+		InitialWindowSec:                &initWindowSec,
+		SkipInitialOffset:               &skipInit,
+		PauseImageOverride:              opts.PauseImage,
+		OverrideWorkloadNamespace:       strings.TrimSpace(opts.WorkloadNamespace),
+		OverrideQueueingStrategy:        overrideQS,
+		OverrideCQFairSharingPreemption: opts.CQFairSharingPreemption,
+		InfraPodsNamespace:              infraPodsNS,
+		InterruptedDurationMultiplier:   opts.InterruptedDurationMultiplier,
+		InterruptedDurationOverride:     intrOverride,
+		MissingDurationPolicy:           opts.MissingDurationPolicy,
+		AdmissionCheckPolicy:            acPolicyPtr,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	scCfg := bundle.KueueConfiguration
+	ctrlCfg, err := ResolveChamberControllerConfig(opts, scCfg, maxRunSeconds, false)
+	if err != nil {
+		return nil, err
+	}
+	if opts.SkipChamberDeploy && !opts.CleanupWorkloads && (HasCLIControllerOverride(opts, false) || scCfg != nil) {
+		return nil, errors.New(
+			"Scenario Kueue Configuration statements and controller config CLI flags (--fair-sharing-strategies, " +
+				"--admission-fair-sharing*, --wait-for-pods-ready*, --kueue-feature-gates) cannot be combined with " +
+				"--skip-chamber-deploy because Kueue's controller configuration is only applied when deploying a chamber.",
+		)
+	}
+
+	scrapeInterval := schema.NormalizeScrapeInterval(opts.ScrapeInterval)
+	var autoScrapePlanned *float64
+	if !opts.SkipChamberDeploy && !ScrapeIntervalExplicitlySet(opts.RawArgv, nil) {
+		plannedSec := PlannedReplaySeconds(bundle, opts.Speedup, maxRunSeconds)
+		chosen := DefaultScrapeInterval(plannedSec, scrapeInterval)
+		if chosen != scrapeInterval {
+			scrapeInterval = chosen
+			autoScrapePlanned = &plannedSec
+		}
+	}
+
+	chamberOpts := chamber.ChamberOptions{
+		ChamberNamespace:    opts.Namespace,
+		WorkloadNamespace:   bundle.PrimaryWorkloadNamespace,
+		APIServerPort:       opts.Port,
+		PrometheusPort:      opts.PrometheusPort,
+		ScrapeInterval:      scrapeInterval,
+		RegistryPort:        opts.RegistryPort,
+		RegistryMemoryLimit: opts.RegistryMemoryLimit,
+		ResourceProfile:     opts.ResourceProfile,
+		KueueImage:          opts.KueueImage,
+		KueueBuildDir:       opts.KueueBuildDir,
+		Extensions:          extensions,
+		RootDir:             opts.RootDir,
+	}
+	ctrlCfg.ApplyToChamberOptions(&chamberOpts)
+	mgr, err := chamber.NewChamberManager(chamberOpts)
+	if err != nil {
+		return nil, err
+	}
+
+	return &singleChamberPlan{
+		Bundle:               bundle,
+		ControllerCfg:        ctrlCfg,
+		Mgr:                  mgr,
+		MaxRunSeconds:        maxRunSeconds,
+		StatusIntervalSec:    statusIntervalSec,
+		AutoScrapePlannedSec: autoScrapePlanned,
+		ScrapeInterval:       scrapeInterval,
+	}, nil
+}
+
+func printSingleChamberDryRun(opts TestrunnerOptions, plan *singleChamberPlan, out io.Writer) {
+	plan.Mgr.Close()
+	var outlineFS *bool
+	if !opts.SkipChamberDeploy {
+		v := plan.ControllerCfg.EnableFairSharing
+		outlineFS = &v
+	}
+	PrintDryRunOutput(
+		out,
+		plan.Bundle,
+		ScenarioOutlineOptions{
+			Speedup:               opts.Speedup,
+			EnableFairSharing:     outlineFS,
+			ReusedChamber:         opts.SkipChamberDeploy,
+			WaitForPodsReady:      plan.ControllerCfg.WaitForPodsReady,
+			FairSharingStrategies: plan.ControllerCfg.FairSharingStrategies,
+			AdmissionFairSharing:  plan.ControllerCfg.AdmissionFairSharing,
+			ConfigFromScenario:    plan.Bundle.KueueConfiguration != nil,
+			Extensions:            plan.Mgr.Extensions,
+		},
+		plan.ScrapeInterval,
+		plan.AutoScrapePlannedSec,
+		opts.DryRunLimit,
+	)
+}

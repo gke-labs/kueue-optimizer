@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st14-multi-tier-cascading-preemption`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST14 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st14' (API port 16414, Prom port 19061):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st14-multi-tier-cascading-preemption --duration 42s --namespace kueue-optimizer-chamber-st14 --port 16414 > /tmp/st14.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st14-multi-tier-cascading-preemption --duration 42s --namespace kueue-optimizer-chamber-st14 --port 16414 > /tmp/st14.log 2>&1 &
 PID_ST14=$!
 
 # Simultaneously launch paired ST12 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st12' (API port 16412, Prom port 19059):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412 > /tmp/st12.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412 > /tmp/st12.log 2>&1 &
 PID_ST12=$!
 
 # Simultaneously launch paired ST15 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st15' (API port 16415, Prom port 19062):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 > /tmp/st15.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 > /tmp/st15.log 2>&1 &
 PID_ST15=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST14 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st14' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st14-multi-tier-cascading-preemption --duration 42s --namespace kueue-optimizer-chamber-st14 --port 16414 | tee /tmp/st14.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st14-multi-tier-cascading-preemption --duration 42s --namespace kueue-optimizer-chamber-st14 --port 16414 | tee /tmp/st14.log
 
 # 2. Run paired ST12 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st12':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412 | tee /tmp/st12.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412 | tee /tmp/st12.log
 
 # 3. Run paired ST15 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st15':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 | tee /tmp/st15.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 | tee /tmp/st15.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st14-multi-tier-cascading-preemption --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st14-multi-tier-cascading-preemption --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st14`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st14`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st14-multi-tier-cascading-preemption` (`kueue-optimizer-chamber-st14`) ↔ [`st12-preempt-within-cq-lower-priority`](../st12-preempt-within-cq-lower-priority/AGENTS.md) (`kueue-optimizer-chamber-st12`) — Multi-Tier 3-Cascade Preemption Chain (`st14`) vs. Single-Step Preemption (`st12`) Pair
 
 - **Controlled Variable Changed**: 4 ascending priority tiers arriving every `7s` (`tier-1 -> tier-2 -> tier-3 -> tier-4`, `st14`) vs. a single `p-low -> p-high` step at `t=8s` (`st12`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st12-preempt-within-cq-lower-priority --namespace kueue-optimizer-chamber-st12 --port 16412`
 - **Cross-Examination Assertion**: `Sec 5.3 Total Evictions` scales `3x` from `4` (`st12`) to `~12` (`3` cascades × `4` jobs in `st14`), while `Sec 5.4 EFFECTIVE SAT` drops to `~48%` (`st14`) as aborted intermediate tiers are excluded.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `90%–99% (cluster busy all run)` (`st14`) vs. `~70%–80% (75.9% theoretical incl. the 4 aborted 8s runs)` (`st12`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st14-multi-tier-cascading-preemption` (`kueue-optimizer-chamber-st14`) ↔ [`st15-preemption-badput-collapse-stress`](../st15-preemption-badput-collapse-stress/AGENTS.md) (`kueue-optimizer-chamber-st15`) — Cascading Mid-Life Preemptions (`st14`) vs. Late 87%-Complete Preemption Collapse (`st15`) Pair
 
 - **Controlled Variable Changed**: Preemptions at `7s` intervals (`st14`) vs. simultaneous preemption of all 8 jobs at `t=26s` out of `30s` (`st15`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415`
 - **Cross-Examination Assertion**: Both scenarios keep raw `Sec 5.1` occupancy `>90%` while `Sec 5.4` accurately tracks uninterrupted goodput (`~48%` in `st14`, `~35%` in `st15`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `90%–99% (cluster busy all run)` (`st14`) vs. `93%–99% (raw occupancy)` (`st15`)
@@ -123,7 +123,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

@@ -15,7 +15,7 @@ Management immediately triggers `InCohortReclamation` (`4` evictions of `cq-team
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk18-mgr-preempt-3w-cohort-borrow-reclaim-t0
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk18-mgr-preempt-3w-cohort-borrow-reclaim-t0
 ```
 
 ## Cluster Summaries

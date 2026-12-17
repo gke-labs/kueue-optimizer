@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st83-deployment-scale-down-unblocks-batch-and-zero`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST83 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st83' (API port 16483, Prom port 19130):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --duration 34s --namespace kueue-optimizer-chamber-st83 --port 16483 > /tmp/st83.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --duration 34s --namespace kueue-optimizer-chamber-st83 --port 16483 > /tmp/st83.log 2>&1 &
 PID_ST83=$!
 
 # Simultaneously launch paired ST84 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st84' (API port 16484, Prom port 19131):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --duration 34s --namespace kueue-optimizer-chamber-st84 --port 16484 > /tmp/st84.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --duration 34s --namespace kueue-optimizer-chamber-st84 --port 16484 > /tmp/st84.log 2>&1 &
 PID_ST84=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST83 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st83' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --duration 34s --namespace kueue-optimizer-chamber-st83 --port 16483 | tee /tmp/st83.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --duration 34s --namespace kueue-optimizer-chamber-st83 --port 16483 | tee /tmp/st83.log
 
 # 2. Run paired ST84 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st84':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --duration 34s --namespace kueue-optimizer-chamber-st84 --port 16484 | tee /tmp/st84.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --duration 34s --namespace kueue-optimizer-chamber-st84 --port 16484 | tee /tmp/st84.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st83`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st83`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st83-deployment-scale-down-unblocks-batch-and-zero` (`kueue-optimizer-chamber-st83`) ↔ [`st84-deployment-unscaled-blocks-batch-control`](../st84-deployment-unscaled-blocks-batch-control/AGENTS.md) (`kueue-optimizer-chamber-st84`) — Exact `Deployment` Scale-Down A/B Twin (`ScaleDown 8 -> 4 -> 0` `st83` vs. Unscaled `8`-Replica Blocker `st84`)
 
 - **Controlled Variable Changed**: Replaying post-`t0` `ScaleDown` updates (`8 -> 4` at `t=+10s`, `4 -> 0` at `t=+26s` in `st83`) vs. omitting `ScaleDown` updates (`st84`) on identical `srv-pool` + `2` `4`-TPU batch `Job`s.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --duration 34s --namespace kueue-optimizer-chamber-st84 --port 16484`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st84-deployment-unscaled-blocks-batch-control --duration 34s --namespace kueue-optimizer-chamber-st84 --port 16484`
 - **Cross-Examination Assertion**: `st83` unblocks both `batch-0` and `batch-1` at `t=+10s` (`pods succeeded=4`, `Unadmitted=0`) and scales cleanly to `0` at `t=+26s` (`completed=10, active_at_end=0`), whereas `st84` starves both batch `Job`s (`pods succeeded=0`, `Unadmitted=2`, `active_at_end=8`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `100% (t=0..19s) -> 50% (t=19..26s) -> 0%` (`st83`) vs. `95%–100% (16/16 TPUs steady)` (`st84`)
@@ -106,7 +106,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

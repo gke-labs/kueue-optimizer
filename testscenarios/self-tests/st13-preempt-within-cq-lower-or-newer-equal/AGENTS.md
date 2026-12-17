@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st13-preempt-within-cq-lower-or-newer-equal`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST13 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st13' (API port 16413, Prom port 19060):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st13-preempt-within-cq-lower-or-newer-equal --namespace kueue-optimizer-chamber-st13 --port 16413 > /tmp/st13.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st13-preempt-within-cq-lower-or-newer-equal --namespace kueue-optimizer-chamber-st13 --port 16413 > /tmp/st13.log 2>&1 &
 PID_ST13=$!
 
 # Simultaneously launch paired ST38 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st38' (API port 16438, Prom port 19085):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st38-t0-preempt-lower-or-newer-equal-protection --no-skip-initial-offset --namespace kueue-optimizer-chamber-st38 --port 16438 > /tmp/st38.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st38-t0-preempt-lower-or-newer-equal-protection --no-skip-initial-offset --namespace kueue-optimizer-chamber-st38 --port 16438 > /tmp/st38.log 2>&1 &
 PID_ST38=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST13 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st13' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st13-preempt-within-cq-lower-or-newer-equal --namespace kueue-optimizer-chamber-st13 --port 16413 | tee /tmp/st13.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st13-preempt-within-cq-lower-or-newer-equal --namespace kueue-optimizer-chamber-st13 --port 16413 | tee /tmp/st13.log
 
 # 2. Run paired ST38 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st38':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st38-t0-preempt-lower-or-newer-equal-protection --no-skip-initial-offset --namespace kueue-optimizer-chamber-st38 --port 16438 | tee /tmp/st38.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st38-t0-preempt-lower-or-newer-equal-protection --no-skip-initial-offset --namespace kueue-optimizer-chamber-st38 --port 16438 | tee /tmp/st38.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st13-preempt-within-cq-lower-or-newer-equal --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st13-preempt-within-cq-lower-or-newer-equal --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st13`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st13`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st13-preempt-within-cq-lower-or-newer-equal` (`kueue-optimizer-chamber-st13`) ↔ [`st38-t0-preempt-lower-or-newer-equal-protection`](../st38-t0-preempt-lower-or-newer-equal-protection/AGENTS.md) (`kueue-optimizer-chamber-st38`) — Fresh `t=0s` Seniority (`st13`) vs. Pre-Existing `t0` `PodGroup` Seniority (`st38`) Under `LowerOrNewerEqualPriority`
 
 - **Controlled Variable Changed**: `st13` creates older incumbents as `NotAdmitted` arrivals at `t=0s`, whereas `st38` bootstraps them as pre-admitted `t0` `PodGroup`s before queue activation.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st38-t0-preempt-lower-or-newer-equal-protection --no-skip-initial-offset --namespace kueue-optimizer-chamber-st38 --port 16438`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st38-t0-preempt-lower-or-newer-equal-protection --no-skip-initial-offset --namespace kueue-optimizer-chamber-st38 --port 16438`
 - **Cross-Examination Assertion**: Both runs protect all `t0` / `t=0s` incumbents (`0` evictions of initial jobs) and evict ONLY the `2` newer equal-priority backfill jobs (`InClusterQueue = 2`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~55%–68% (61.7% theoretical incl. the 2 aborted 7s runs)` (`st13`) vs. `~60%–66% (62.5% theoretical incl. the 2 aborted 8s runs)` (`st38`)
@@ -104,7 +104,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

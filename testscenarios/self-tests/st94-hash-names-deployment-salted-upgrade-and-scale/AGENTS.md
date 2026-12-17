@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st94-hash-names-deployment-salted-upgrade-and-scale`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST94 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st94' (API port 16494, Prom port 19141):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --duration 34s --namespace kueue-optimizer-chamber-st94 --port 16494 > /tmp/st94.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --duration 34s --namespace kueue-optimizer-chamber-st94 --port 16494 > /tmp/st94.log 2>&1 &
 PID_ST94=$!
 
 # Simultaneously launch paired ST85 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st85' (API port 16485, Prom port 19132):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --duration 40s --namespace kueue-optimizer-chamber-st85 --port 16485 > /tmp/st85.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --duration 40s --namespace kueue-optimizer-chamber-st85 --port 16485 > /tmp/st85.log 2>&1 &
 PID_ST85=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST94 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st94' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --duration 34s --namespace kueue-optimizer-chamber-st94 --port 16494 | tee /tmp/st94.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --duration 34s --namespace kueue-optimizer-chamber-st94 --port 16494 | tee /tmp/st94.log
 
 # 2. Run paired ST85 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st85':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --duration 40s --namespace kueue-optimizer-chamber-st85 --port 16485 | tee /tmp/st85.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --duration 40s --namespace kueue-optimizer-chamber-st85 --port 16485 | tee /tmp/st85.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st94`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st94`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st94-hash-names-deployment-salted-upgrade-and-scale` (`kueue-optimizer-chamber-st94`) ↔ [`st85-deployment-rolling-upgrade-max-unavailable`](../st85-deployment-rolling-upgrade-max-unavailable/AGENTS.md) (`kueue-optimizer-chamber-st85`) — Hashed `Deployment` Salted `templateHash` Upgrade & ScaleDown (`st94`) vs. Plaintext `Deployment` Rolling Upgrade (`st85`)
 
 - **Controlled Variable Changed**: `h-<32hex>` Deployment name/selectors + HMAC-salted `th-<16hex>` `templateHash` + `ScaleDown 4 -> 2 -> 0` with hashed batch `Job` (`st94`) vs. plaintext rolling upgrade (`st85`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --duration 40s --namespace kueue-optimizer-chamber-st85 --port 16485`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --duration 40s --namespace kueue-optimizer-chamber-st85 --port 16485`
 - **Cross-Examination Assertion**: `st94` rolls all `4` v1 pods to `4` v2 pods cleanly (`0` evictions), unblocks the hashed batch `Job` at `t=+18s`, and credits all `9` workloads (`completed=9, active=0, excluded=0`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~90%–100% (8/8 CQ TPUs)` (`st94`) vs. `88%–100% (~8/8 CQ TPUs across rollout)` (`st85`)
@@ -106,7 +106,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

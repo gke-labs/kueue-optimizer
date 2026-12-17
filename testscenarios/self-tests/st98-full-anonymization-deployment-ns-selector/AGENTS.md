@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st98-full-anonymization-deployment-ns-selector`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST98 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st98' (API port 16498, Prom port 19145):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --duration 34s --namespace kueue-optimizer-chamber-st98 --port 16498 > /tmp/st98.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --duration 34s --namespace kueue-optimizer-chamber-st98 --port 16498 > /tmp/st98.log 2>&1 &
 PID_ST98=$!
 
 # Simultaneously launch paired ST94 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st94' (API port 16494, Prom port 19141):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --duration 34s --namespace kueue-optimizer-chamber-st94 --port 16494 > /tmp/st94.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --duration 34s --namespace kueue-optimizer-chamber-st94 --port 16494 > /tmp/st94.log 2>&1 &
 PID_ST94=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST98 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st98' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --duration 34s --namespace kueue-optimizer-chamber-st98 --port 16498 | tee /tmp/st98.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --duration 34s --namespace kueue-optimizer-chamber-st98 --port 16498 | tee /tmp/st98.log
 
 # 2. Run paired ST94 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st94':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --duration 34s --namespace kueue-optimizer-chamber-st94 --port 16494 | tee /tmp/st94.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --duration 34s --namespace kueue-optimizer-chamber-st94 --port 16494 | tee /tmp/st94.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st98`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st98`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st98-full-anonymization-deployment-ns-selector` (`kueue-optimizer-chamber-st98`) ↔ [`st94-hash-names-deployment-salted-upgrade-and-scale`](../st94-hash-names-deployment-salted-upgrade-and-scale/AGENTS.md) (`kueue-optimizer-chamber-st94`) — Full-Anonymization `namespaceSelector` + `Deployment` Upgrade (`st98`) vs. Pre-Hashed `Deployment` Salted Upgrade (`st94`)
 
 - **Controlled Variable Changed**: Adds dual-namespace `ClusterQueue.spec.namespaceSelector` (`matchLabels` + `matchExpressions` on `kubernetes.io/metadata.name`) targeting live `--scrape-full-anonymization` round-trip (`st98`) vs. single-namespace pre-hashed `--hash-names` `Deployment` upgrade (`st94`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --duration 34s --namespace kueue-optimizer-chamber-st94 --port 16494`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --duration 34s --namespace kueue-optimizer-chamber-st94 --port 16494`
 - **Cross-Examination Assertion**: Both `st98` Chamber A and anonymized Chamber B keep `namespaceSelector` aligned with the anonymized `Namespace` names/labels, roll `4` v1 -> `4` v2 pods across salted `th-<16hex>` hashes (`0` evictions), and unblock `job-eod-reconcile` at `t=18s`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `100% (8/8 TPUs, 0s..24s) -> 0% after t=26s` (`st98`) vs. `~90%–100% (8/8 CQ TPUs)` (`st94`)
@@ -112,7 +112,7 @@ Always pass matching `--duration 34s` in both Chamber A and Chamber B because `D
 ```bash
 # 1. Run Original Chamber A and scrape with --scrape-full-anonymization + dictionary export:
 rm -rf /tmp/st98-anon /tmp/st98-dict.txt
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector \
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector \
   --duration 34s \
   --namespace kueue-optimizer-chamber-st98 \
   --port 16498 \
@@ -167,8 +167,8 @@ print(f"OK: 0 leaks; namespaceSelector & {len(dict_lines)} dictionary entries ve
 PY
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:
-python3 deploy/scripts/testrunner.py /tmp/st98-anon --duration 34s --dry-run
-python3 deploy/scripts/testrunner.py /tmp/st98-anon \
+./bin/kueue-optimizer testrunner /tmp/st98-anon --duration 34s --dry-run
+./bin/kueue-optimizer testrunner /tmp/st98-anon \
   --duration 34s \
   --namespace kueue-optimizer-chamber-st98-anon \
   --port 16598 | tee /tmp/st98-anon.log
@@ -181,7 +181,7 @@ kubectl get ns -l kueue-optimizer.gke.io/chamber=true
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

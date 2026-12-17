@@ -40,7 +40,10 @@ if [[ "${PROMETHEUS_SCRAPE_INTERVAL}" =~ ^[0-9]+$ ]]; then
 fi
 
 run_upstream_manifests() {
-  PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m chamber.upstream_manifests "$@"
+  if [[ ! -x "${ROOT_DIR}/bin/kueue-optimizer" ]]; then
+    (cd "${ROOT_DIR}" && go build -o ./bin/kueue-optimizer ./cmd/kueue-optimizer)
+  fi
+  "${ROOT_DIR}/bin/kueue-optimizer" upstream-manifests "$@"
 }
 
 mkdir -p "${CONFIG_DIR}" "${MANIFESTS_DIR}"

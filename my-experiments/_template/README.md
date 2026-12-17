@@ -16,7 +16,7 @@
 | [`DETAILED_REPORT.md`](DETAILED_REPORT.md) | Scheduler Engineers / Reviewers | Full formulation, code map, iteration history, all chamber tables, and threats to validity |
 | [`SETUP.md`](SETUP.md) | Reproducibility | Step-by-step pinned versions, patch commands, and isolated chamber runs |
 | [`kueue.patch`](kueue.patch) | Source Diff | Unified git patch against pinned upstream Kueue (or option-specific `artifacts/option-<N>-<slug>/kueue.patch`) |
-| `kueue-optimizer.patch` *(optional)* | Harness Diff | Unified git patch against `deploy/` when harness changes were needed |
+| `kueue-optimizer.patch` *(optional)* | Harness Diff | Unified git patch against `cmd/`, `pkg/`, `internal/`, or `deploy/` when harness changes were needed |
 
 ---
 
@@ -72,7 +72,7 @@ See [`SETUP.md`](SETUP.md) for the complete step-by-step reproduction guide, uni
 
 *Report all times, evaluation windows, throughput intervals (e.g., completions over `<original trace window>`), and `Sec 5.2` admission wait times in **original (uncompressed) trace time** (`raw_chamber_time × speedup`), stating the `--speedup` factor clearly.*
 
-| Metric (`kueue_metrics_report.py` Section, `<original trace window>`) | Control (`Arm A`) | Treatment (`Arm B`) | Delta (`Arm B` vs. `Arm A`) |
+| Metric (`kueue-optimizer metrics` Section, `<original trace window>`) | Control (`Arm A`) | Treatment (`Arm B`) | Delta (`Arm B` vs. `Arm A`) |
 | :--- | ---: | ---: | ---: |
 | `Sec 5.1` Quota Utilization (`AVG / P50 / P90`) | `...` | `...` | `...` |
 | `Sec 5.2` Admission Wait Time (`P50 / P90 / P99 / AVG`, original time) | `...` | `...` | `...` |

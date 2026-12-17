@@ -27,12 +27,15 @@ Synthetic, 100% generic 320-node TPU v7x benchmark trace designed as a realistic
 ## 2. Isolated Execution Commands & Runtime Budget
 
 ```bash
+# 0. Build the unified Go CLI binary once (./bin/kueue-optimizer):
+make build-cli
+
 # 1. Offline schema, timeline & manifest pre-check (<2s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/sample-scrape \
+./bin/kueue-optimizer testrunner testscenarios/sample-scrape \
   --speedup 36 --duration 600s --dry-run
 
 # 2. 10-minute baseline replay at 36x speedup (6h window -> 600s wall clock):
-python3 deploy/scripts/testrunner.py testscenarios/sample-scrape \
+./bin/kueue-optimizer testrunner testscenarios/sample-scrape \
   --namespace kueue-optimizer-chamber-sample-base \
   --port 16460 \
   --speedup 36 \
@@ -81,12 +84,13 @@ Reference values captured in a single isolated `kueue-optimizer` chamber coverin
 
 ## 5. Regeneration & Maintenance
 
-All three JSON files are deterministically generated from `testscenarios/sample-scrape/generate_scenario.py` (`SEED = 20261203`). After any edit to the generator, regenerate both the JSON bundle and `README.md`, then verify:
+All three JSON files are deterministically generated from `internal/scenariogen/samplescrape/` (`SEED = 20261203`) via `./bin/kueue-optimizer gen-scenarios sample-scrape`. After any edit to the generator, regenerate both the JSON bundle and `README.md`, then verify:
 
 ```bash
-python3 testscenarios/sample-scrape/generate_scenario.py
-python3 testscenarios/sample-scrape/generate_scenario.py --check
-python3 deploy/scripts/generate_scenario_readme.py testscenarios/sample-scrape
-python3 deploy/scripts/generate_scenario_readme.py --all --check
-python3 deploy/scripts/testrunner.py testscenarios/sample-scrape --speedup 36 --duration 600s --dry-run
+make build-cli
+./bin/kueue-optimizer gen-scenarios sample-scrape
+./bin/kueue-optimizer gen-scenarios sample-scrape --check   # or: make sample-scrape-check
+./bin/kueue-optimizer scenario-readme testscenarios/sample-scrape
+./bin/kueue-optimizer scenario-readme --all --check         # or: make scenario-readmes-check
+./bin/kueue-optimizer testrunner testscenarios/sample-scrape --speedup 36 --duration 600s --dry-run
 ```

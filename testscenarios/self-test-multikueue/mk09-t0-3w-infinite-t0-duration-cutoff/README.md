@@ -15,7 +15,7 @@ All `6` finite arrivals complete in `< 12s`; the `6` infinite `t0` workloads rem
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk09-t0-3w-infinite-t0-duration-cutoff --duration 20s
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk09-t0-3w-infinite-t0-duration-cutoff --duration 20s
 ```
 
 ## Cluster Summaries

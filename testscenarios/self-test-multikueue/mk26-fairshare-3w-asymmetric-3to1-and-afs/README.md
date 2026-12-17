@@ -15,7 +15,7 @@ Management `FairSharing` evicts **`9` of `12`** `cq-silver` `t0` workloads (`9` 
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk26-fairshare-3w-asymmetric-3to1-and-afs
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk26-fairshare-3w-asymmetric-3to1-and-afs
 ```
 
 ## Cluster Summaries

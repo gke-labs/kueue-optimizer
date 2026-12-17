@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline
 ```
 
 ## Cluster Summaries

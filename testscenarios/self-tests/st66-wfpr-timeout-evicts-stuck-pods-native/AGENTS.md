@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st66-wfpr-timeout-evicts-stuck-pods-native`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST66 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st66' (API port 16466, Prom port 19113):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st66-wfpr-timeout-evicts-stuck-pods-native --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 2s --namespace kueue-optimizer-chamber-st66 --port 16466 > /tmp/st66.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st66-wfpr-timeout-evicts-stuck-pods-native --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 2s --namespace kueue-optimizer-chamber-st66 --port 16466 > /tmp/st66.log 2>&1 &
 PID_ST66=$!
 
 # Simultaneously launch paired ST67 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st67' (API port 16467, Prom port 19114):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st67-wfpr-timeout-scales-with-speedup --speedup 5 --wait-for-pods-ready-timeout 40s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 10s --namespace kueue-optimizer-chamber-st67 --port 16467 > /tmp/st67.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st67-wfpr-timeout-scales-with-speedup --speedup 5 --wait-for-pods-ready-timeout 40s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 10s --namespace kueue-optimizer-chamber-st67 --port 16467 > /tmp/st67.log 2>&1 &
 PID_ST67=$!
 
 # Simultaneously launch paired ST68 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st68' (API port 16468, Prom port 19115):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --duration 24s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0 --namespace kueue-optimizer-chamber-st68 --port 16468 > /tmp/st68.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --duration 24s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0 --namespace kueue-optimizer-chamber-st68 --port 16468 > /tmp/st68.log 2>&1 &
 PID_ST68=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST66 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st66' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st66-wfpr-timeout-evicts-stuck-pods-native --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 2s --namespace kueue-optimizer-chamber-st66 --port 16466 | tee /tmp/st66.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st66-wfpr-timeout-evicts-stuck-pods-native --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 2s --namespace kueue-optimizer-chamber-st66 --port 16466 | tee /tmp/st66.log
 
 # 2. Run paired ST67 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st67':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st67-wfpr-timeout-scales-with-speedup --speedup 5 --wait-for-pods-ready-timeout 40s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 10s --namespace kueue-optimizer-chamber-st67 --port 16467 | tee /tmp/st67.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st67-wfpr-timeout-scales-with-speedup --speedup 5 --wait-for-pods-ready-timeout 40s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 10s --namespace kueue-optimizer-chamber-st67 --port 16467 | tee /tmp/st67.log
 
 # 3. Run paired ST68 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st68':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --duration 24s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0 --namespace kueue-optimizer-chamber-st68 --port 16468 | tee /tmp/st68.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --duration 24s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0 --namespace kueue-optimizer-chamber-st68 --port 16468 | tee /tmp/st68.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st66-wfpr-timeout-evicts-stuck-pods-native --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st66-wfpr-timeout-evicts-stuck-pods-native --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st66`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st66`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st66-wfpr-timeout-evicts-stuck-pods-native` (`kueue-optimizer-chamber-st66`) ↔ [`st67-wfpr-timeout-scales-with-speedup`](../st67-wfpr-timeout-scales-with-speedup/AGENTS.md) (`kueue-optimizer-chamber-st67`) — Exact Time-Compression A/B Twin (`1.0x` Native `timeout=8s` `st66` vs. `5.0x` Speedup `timeout=40s -> 8s` `st67`)
 
 - **Controlled Variable Changed**: All raw trace timings and `--wait-for-pods-ready-timeout` scaled by `5x` (`8s -> 40s`) and replayed with `--speedup 5` in `st67`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st67-wfpr-timeout-scales-with-speedup --speedup 5 --wait-for-pods-ready-timeout 40s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 10s --namespace kueue-optimizer-chamber-st67 --port 16467`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st67-wfpr-timeout-scales-with-speedup --speedup 5 --wait-for-pods-ready-timeout 40s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 10s --namespace kueue-optimizer-chamber-st67 --port 16467`
 - **Cross-Examination Assertion**: Both `st66` and `st67` evict the stuck head `JobSet` at **`~8s` wall clock**, admit both healthy peers at `~8s` wall, and finish in **`~18s–22s` wall clock** with `1` eviction.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~85%–98% (quota reserved during stuck + healthy)` (`st66`) vs. `~85%–98% (matches st66)` (`st67`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st66-wfpr-timeout-evicts-stuck-pods-native` (`kueue-optimizer-chamber-st66`) ↔ [`st68-wfpr-timeout-clamped-to-duration`](../st68-wfpr-timeout-clamped-to-duration/AGENTS.md) (`kueue-optimizer-chamber-st68`) — Explicit Short Timeout (`st66`) vs. `--duration`-Clamped `10m -> 12s` Timeout (`st68`)
 
 - **Controlled Variable Changed**: Raw `--wait-for-pods-ready-timeout 8s` (`st66`) vs. `--wait-for-pods-ready-timeout 10m --duration 24s` auto-clamped to `12s` (`st68`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --duration 24s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0 --namespace kueue-optimizer-chamber-st68 --port 16468`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --duration 24s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0 --namespace kueue-optimizer-chamber-st68 --port 16468`
 - **Cross-Examination Assertion**: Both evict the stuck head job (`~8s` in `st66` vs. `~12s` in `st68`) and complete both healthy peer jobs within the run window.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~85%–98% (quota reserved during stuck + healthy)` (`st66`) vs. `~85%–100%` (`st68`)
@@ -123,7 +123,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

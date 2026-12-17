@@ -1,6 +1,6 @@
 # Test Scenario Summary: `mk14-worker-preempt-3w-cohort-reclaim-on-worker — worker-01`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker/worker-01/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker/worker-01/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker/worker-01/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker/worker-01/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker/worker-01/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker/worker-01/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -126,7 +126,7 @@ Additionally, `workflows.json` records **`3`** pre-existing `Admitted` `JobSet` 
 
 ### 5.0 Kueue Controller `Configuration` (`infra.json`)
 
-When replaying this scenario, `testrunner.py` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
+When replaying this scenario, `kueue-optimizer testrunner` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
 
 ```yaml
 apiVersion: config.kueue.x-k8s.io/v1beta2
@@ -207,7 +207,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 64 cores | `0.02` core-h | `1.0s` | n/a ($T_{\text{test}}=0$) | 0.00% |
 | `memory` | 256 GiB | `0.07` GiB-h | `1.0s` | n/a ($T_{\text{test}}=0$) | 0.00% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 | Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -216,10 +216,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker/worker-01 --speedup 0.013 --duration 5m
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker/worker-01 --speedup 0.013 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker/worker-01 --speedup 0.007 --duration 10m
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker/worker-01 --speedup 0.007 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

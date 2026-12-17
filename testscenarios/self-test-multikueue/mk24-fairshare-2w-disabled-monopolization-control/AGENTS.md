@@ -8,7 +8,7 @@
 - **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
 - **Recommended Command:**
   ```bash
-  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk24-fairshare-2w-disabled-monopolization-control --namespace-prefix mk24 --base-port 16680
+  ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk24-fairshare-2w-disabled-monopolization-control --namespace-prefix mk24 --base-port 16680
   ```
 
 - **Paired Cross-Examination Counterpart:** [`mk25-fairshare-2w-pbs-50-50-rebalance`](../mk25-fairshare-2w-pbs-50-50-rebalance/AGENTS.md)

@@ -1,6 +1,6 @@
 # Test Scenario Summary: `st08-single-priority-deep-backlog-waves`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st08-single-priority-deep-backlog-waves/infra.json`](./infra.json), [`testscenarios/self-tests/st08-single-priority-deep-backlog-waves/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st08-single-priority-deep-backlog-waves/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st08-single-priority-deep-backlog-waves/infra.json`](./infra.json), [`testscenarios/self-tests/st08-single-priority-deep-backlog-waves/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st08-single-priority-deep-backlog-waves/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../cmd/kueue-optimizer).
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
@@ -16,7 +16,7 @@
 > Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st08-single-priority-deep-backlog-waves --speedup 0.5 --namespace kueue-optimizer-chamber-st08 --port 16408`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st08-single-priority-deep-backlog-waves --speedup 0.5 --namespace kueue-optimizer-chamber-st08 --port 16408`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -187,7 +187,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 128 cores | `0.43` core-h | `12.0s` | n/a ($T_{\text{test}}=0$) | 0.06% |
 | `memory` | 512 GiB | `1.71` GiB-h | `12.0s` | n/a ($T_{\text{test}}=0$) | 0.06% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 | Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -196,10 +196,10 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st08-single-priority-deep-backlog-waves --speedup 0.160 --duration 5m
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st08-single-priority-deep-backlog-waves --speedup 0.160 --duration 5m
 
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st08-single-priority-deep-backlog-waves --speedup 0.080 --duration 10m
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st08-single-priority-deep-backlog-waves --speedup 0.080 --duration 10m
 ```
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class

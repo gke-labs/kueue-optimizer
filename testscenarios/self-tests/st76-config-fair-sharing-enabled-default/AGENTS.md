@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st76-config-fair-sharing-enabled-default`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST76 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st76' (API port 16476, Prom port 19123):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st76-config-fair-sharing-enabled-default --namespace kueue-optimizer-chamber-st76 --port 16476 > /tmp/st76.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st76-config-fair-sharing-enabled-default --namespace kueue-optimizer-chamber-st76 --port 16476 > /tmp/st76.log 2>&1 &
 PID_ST76=$!
 
 # Simultaneously launch paired ST77 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st77' (API port 16477, Prom port 19124):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st77-config-fair-sharing-disabled-globally --namespace kueue-optimizer-chamber-st77 --port 16477 > /tmp/st77.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st77-config-fair-sharing-disabled-globally --namespace kueue-optimizer-chamber-st77 --port 16477 > /tmp/st77.log 2>&1 &
 PID_ST77=$!
 
 # Simultaneously launch paired ST78 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st78' (API port 16478, Prom port 19125):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st78-config-fair-sharing-final-share-rule-only --namespace kueue-optimizer-chamber-st78 --port 16478 > /tmp/st78.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st78-config-fair-sharing-final-share-rule-only --namespace kueue-optimizer-chamber-st78 --port 16478 > /tmp/st78.log 2>&1 &
 PID_ST78=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST76 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st76' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st76-config-fair-sharing-enabled-default --namespace kueue-optimizer-chamber-st76 --port 16476 | tee /tmp/st76.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st76-config-fair-sharing-enabled-default --namespace kueue-optimizer-chamber-st76 --port 16476 | tee /tmp/st76.log
 
 # 2. Run paired ST77 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st77':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st77-config-fair-sharing-disabled-globally --namespace kueue-optimizer-chamber-st77 --port 16477 | tee /tmp/st77.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st77-config-fair-sharing-disabled-globally --namespace kueue-optimizer-chamber-st77 --port 16477 | tee /tmp/st77.log
 
 # 3. Run paired ST78 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st78':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st78-config-fair-sharing-final-share-rule-only --namespace kueue-optimizer-chamber-st78 --port 16478 | tee /tmp/st78.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st78-config-fair-sharing-final-share-rule-only --namespace kueue-optimizer-chamber-st78 --port 16478 | tee /tmp/st78.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st76-config-fair-sharing-enabled-default --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st76-config-fair-sharing-enabled-default --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st76`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st76`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st76-config-fair-sharing-enabled-default` (`kueue-optimizer-chamber-st76`) ↔ [`st77-config-fair-sharing-disabled-globally`](../st77-config-fair-sharing-disabled-globally/AGENTS.md) (`kueue-optimizer-chamber-st77`) — Exact Global Fair-Sharing A/B Twin (`fairSharing` Enabled `st76` vs. Disabled Globally `st77` via `Configuration`)
 
 - **Controlled Variable Changed**: `Configuration.fairSharing` enabled (`[LessThanOrEqualToFinalShare, LessThanInitialShare]`, `st76`) vs. omitted (`cfg.FairSharing == nil`, `st77`) in `infra.json` on identical queues (`reclaimWithinCohort: Any`) and workloads.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st77-config-fair-sharing-disabled-globally --namespace kueue-optimizer-chamber-st77 --port 16477`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st77-config-fair-sharing-disabled-globally --namespace kueue-optimizer-chamber-st77 --port 16477`
 - **Cross-Examination Assertion**: `Sec 5.3` flips from **`3` `FairSharing` preemptions (`st76`)** to **`0` evictions (`st77`)**, and `Sec 5.2` `p-alpha` wait jumps from **`< 2.5s` (`st76`)** to **`~19s` (`st77`)** without any CLI flags.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort 78%–100%` (`st76`) vs. `Cohort ~75%–92%` (`st77`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st76-config-fair-sharing-enabled-default` (`kueue-optimizer-chamber-st76`) ↔ [`st78-config-fair-sharing-final-share-rule-only`](../st78-config-fair-sharing-final-share-rule-only/AGENTS.md) (`kueue-optimizer-chamber-st78`) — Exact Fair-Sharing Strategy Rule Twin (`[LessThanOrEqualToFinalShare, LessThanInitialShare]` `st76` vs. `[LessThanOrEqualToFinalShare]` Only `st78`)
 
 - **Controlled Variable Changed**: Removing `LessThanInitialShare` from `Configuration.fairSharing.preemptionStrategies` in `st78`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st78-config-fair-sharing-final-share-rule-only --namespace kueue-optimizer-chamber-st78 --port 16478`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st78-config-fair-sharing-final-share-rule-only --namespace kueue-optimizer-chamber-st78 --port 16478`
 - **Cross-Examination Assertion**: `Sec 5.3` drops from **`3` preemptions (`st76`)** to **`2` preemptions (`st78`)**, protecting `cq-beta`'s `24`-TPU job (`TargetNewShare=0.00 < PreemptorNewShare=0.375`) while shifting `p-alpha` wait from `< 2.5s` (`4/4` immediate) to bimodal `AVG ~10.5s` (`2/4` immediate, `2/4` `~19s`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort 78%–100%` (`st76`) vs. `Cohort 72%–95%` (`st78`)
@@ -97,7 +97,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ## 4. Scenario Mechanics & Expected Live Metrics
 
 - **Setup**: 8-node (`32`-TPU) cluster with `kind: Configuration` (`fairSharing.preemptionStrategies: [LessThanOrEqualToFinalShare, LessThanInitialShare]`). `cohort-fs-cfg` holds `32` TPUs; `cq-beta` and `cq-alpha` both have `nominalQuota: 0`, `fairSharing.weight: 1`, `reclaimWithinCohort: Any`, `borrowWithinCohort.policy: Never`. At `t=0s`, `cq-beta` starts `2` `4`-TPU jobs (`p-beta-small=100`, `24s`) + `1` `24`-TPU job (`p-beta-large=200`, `24s`). At `t=5s`, `cq-alpha` submits `4` `4`-TPU jobs (`p-alpha=300`, `20s`).
-- **Expected Runtime Behavior**: `testrunner.py` reads `Configuration` from `infra.json` and deploys `kueue-controller-manager` with both S2-a and S2-b active. At `t=5s`, `js-alpha-0` and `js-alpha-1` evict `js-beta-small-0/1` via `LessThanOrEqualToFinalShare`, while `js-alpha-2` falls back to `LessThanInitialShare` (`0.375 < 0.75`) to evict `js-beta-large-0`, admitting all `4/4` `p-alpha` jobs in `< 2.5s`.
+- **Expected Runtime Behavior**: `kueue-optimizer testrunner` reads `Configuration` from `infra.json` and deploys `kueue-controller-manager` with both S2-a and S2-b active. At `t=5s`, `js-alpha-0` and `js-alpha-1` evict `js-beta-small-0/1` via `LessThanOrEqualToFinalShare`, while `js-alpha-2` falls back to `LessThanInitialShare` (`0.375 < 0.75`) to evict `js-beta-large-0`, admitting all `4/4` `p-alpha` jobs in `< 2.5s`.
 
 ### Target Metric Scorecard
 
@@ -124,7 +124,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

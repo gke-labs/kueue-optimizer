@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st75-combined-tas-failure-hotswap-preemption-wfpr-stress`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST75 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st75' (API port 16475, Prom port 19122):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st75-combined-tas-failure-hotswap-preemption-wfpr-stress --no-skip-initial-offset --interrupted-duration-multiplier 2.0 --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-recovery-timeout 18s --wait-for-pods-ready-backoff-limit 0 --namespace kueue-optimizer-chamber-st75 --port 16475 > /tmp/st75.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st75-combined-tas-failure-hotswap-preemption-wfpr-stress --no-skip-initial-offset --interrupted-duration-multiplier 2.0 --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-recovery-timeout 18s --wait-for-pods-ready-backoff-limit 0 --namespace kueue-optimizer-chamber-st75 --port 16475 > /tmp/st75.log 2>&1 &
 PID_ST75=$!
 
 # Simultaneously launch paired ST61 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st61' (API port 16461, Prom port 19108):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461 > /tmp/st61.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461 > /tmp/st61.log 2>&1 &
 PID_ST61=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST75 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st75' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st75-combined-tas-failure-hotswap-preemption-wfpr-stress --no-skip-initial-offset --interrupted-duration-multiplier 2.0 --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-recovery-timeout 18s --wait-for-pods-ready-backoff-limit 0 --namespace kueue-optimizer-chamber-st75 --port 16475 | tee /tmp/st75.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st75-combined-tas-failure-hotswap-preemption-wfpr-stress --no-skip-initial-offset --interrupted-duration-multiplier 2.0 --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-recovery-timeout 18s --wait-for-pods-ready-backoff-limit 0 --namespace kueue-optimizer-chamber-st75 --port 16475 | tee /tmp/st75.log
 
 # 2. Run paired ST61 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st61':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461 | tee /tmp/st61.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461 | tee /tmp/st61.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st75-combined-tas-failure-hotswap-preemption-wfpr-stress --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st75-combined-tas-failure-hotswap-preemption-wfpr-stress --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st75`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st75`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st75-combined-tas-failure-hotswap-preemption-wfpr-stress` (`kueue-optimizer-chamber-st75`) ↔ [`st61-tas-single-node-failure-hotswap-same-rack`](../st61-tas-single-node-failure-hotswap-same-rack/AGENTS.md) (`kueue-optimizer-chamber-st61`) — Combined Multi-Fault Stress (`st75`) vs. Isolated TAS Hot-Swap (`st61`)
 
 - **Controlled Variable Changed**: `st75` combines `st61`'s TAS rack hot-swap (`st-node-08 -> st-node-11`) with `p-high` preemption of `2` `t0` `PodGroup`s (`2.0x` partial multiplier `8s -> 16s`) and `8s` `waitForPodsReady` deactivation.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461`
 - **Cross-Examination Assertion**: `st75` records `3` total evictions (`2` `InClusterQueue` + `1` `PodsReadyTimeout`, **`0` `NodeFailures`**) and completes all `6` healthy workflows.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~65%–85%` (`st75`) vs. `~54%–60% (58.0% theoretical: 408 / 704 TPU-s; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`)
@@ -106,7 +106,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

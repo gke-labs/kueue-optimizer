@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st24-geometric-6cq-fair-sharing-hierarchy`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -19,7 +19,7 @@
 > Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st24-geometric-6cq-fair-sharing-hierarchy --speedup 0.5 --namespace kueue-optimizer-chamber-st24 --port 16424`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st24-geometric-6cq-fair-sharing-hierarchy --speedup 0.5 --namespace kueue-optimizer-chamber-st24 --port 16424`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -47,11 +47,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST24 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st24' (API port 16424, Prom port 19071):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st24-geometric-6cq-fair-sharing-hierarchy --namespace kueue-optimizer-chamber-st24 --port 16424 > /tmp/st24.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st24-geometric-6cq-fair-sharing-hierarchy --namespace kueue-optimizer-chamber-st24 --port 16424 > /tmp/st24.log 2>&1 &
 PID_ST24=$!
 
 # Simultaneously launch paired ST23 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st23' (API port 16423, Prom port 19070):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423 > /tmp/st23.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423 > /tmp/st23.log 2>&1 &
 PID_ST23=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -64,25 +64,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST24 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st24' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st24-geometric-6cq-fair-sharing-hierarchy --namespace kueue-optimizer-chamber-st24 --port 16424 | tee /tmp/st24.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st24-geometric-6cq-fair-sharing-hierarchy --namespace kueue-optimizer-chamber-st24 --port 16424 | tee /tmp/st24.log
 
 # 2. Run paired ST23 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st23':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423 | tee /tmp/st23.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423 | tee /tmp/st23.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st24-geometric-6cq-fair-sharing-hierarchy --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st24-geometric-6cq-fair-sharing-hierarchy --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st24`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st24`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st24-geometric-6cq-fair-sharing-hierarchy` (`kueue-optimizer-chamber-st24`) ↔ [`st23-heavy-asymmetric-fair-sharing-7-to-1`](../st23-heavy-asymmetric-fair-sharing-7-to-1/AGENTS.md) (`kueue-optimizer-chamber-st23`) — 6-CQ Geometric Hierarchy (`st24`) vs. 2-CQ `7:1` Baseline (`st23`) Pair
 
 - **Controlled Variable Changed**: 6 CQs (`cq-geo-0..5`, weights `1, 2, 4, 8, 16, 32`, `36` jobs on `16` nodes) vs. 2 CQs (`weights 7, 1`, `20` jobs on `8` nodes).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423`
 - **Cross-Examination Assertion**: All 6 `cq-geo-*` queues appear in `Sec 1` & `Sec 5.1`, completion order follows descending weight (`32 -> 16 -> 8 -> 4 -> 2 -> 1`), and `Sec 5.4 EFFECTIVE SAT` lands at `~75%` (`2,160 / 2,880 TPU-s`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort P50=100%, AVG ~70%–86%` (`st24`) vs. `Cohort ~80%–92% (87.5% vs 12.5% in 0s–32s)` (`st23`)
@@ -121,7 +121,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

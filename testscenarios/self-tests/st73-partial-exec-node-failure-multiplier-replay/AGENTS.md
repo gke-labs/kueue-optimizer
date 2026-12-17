@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st73-partial-exec-node-failure-multiplier-replay`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST73 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st73' (API port 16473, Prom port 19120):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st73-partial-exec-node-failure-multiplier-replay --namespace kueue-optimizer-chamber-st73 --port 16473 > /tmp/st73.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st73-partial-exec-node-failure-multiplier-replay --namespace kueue-optimizer-chamber-st73 --port 16473 > /tmp/st73.log 2>&1 &
 PID_ST73=$!
 
 # Simultaneously launch paired ST71 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st71' (API port 16471, Prom port 19118):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471 > /tmp/st71.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471 > /tmp/st71.log 2>&1 &
 PID_ST71=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST73 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st73' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st73-partial-exec-node-failure-multiplier-replay --namespace kueue-optimizer-chamber-st73 --port 16473 | tee /tmp/st73.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st73-partial-exec-node-failure-multiplier-replay --namespace kueue-optimizer-chamber-st73 --port 16473 | tee /tmp/st73.log
 
 # 2. Run paired ST71 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st71':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471 | tee /tmp/st71.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471 | tee /tmp/st71.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st73-partial-exec-node-failure-multiplier-replay --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st73-partial-exec-node-failure-multiplier-replay --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st73`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st73`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st73-partial-exec-node-failure-multiplier-replay` (`kueue-optimizer-chamber-st73`) ↔ [`st71-partial-exec-preempted-multiplier-replay`](../st71-partial-exec-preempted-multiplier-replay/AGENTS.md) (`kueue-optimizer-chamber-st71`) — Schema `NodeFailure` `missingDurationMultiplier` + `FullExecution` Mix (`st73`) vs. CLI `Preempted` Multiplier (`st71`)
 
 - **Controlled Variable Changed**: `NodeFailure` `PartialExecution` (`7s * 2.5 = 17.5s`) mixed with `FullExecution` (`14s`) peers (`st73`) vs. all-`Preempted` `PartialExecution` (`8s * 2.5 = 20s`, `st71`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471`
 - **Cross-Examination Assertion**: In `st73`, `FullExecution` peers stay at exact `14.0s` while `NodeFailure` interrupted jobs expand to `17.5s` (`> 7.0s`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~86%–96%` (`st73`) vs. `~92%–100% (16/16 TPUs for 20s)` (`st71`)
@@ -105,7 +105,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

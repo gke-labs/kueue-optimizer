@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st81-deployment-scale-up-headroom`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST81 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st81' (API port 16481, Prom port 19128):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st81-deployment-scale-up-headroom --duration 36s --namespace kueue-optimizer-chamber-st81 --port 16481 > /tmp/st81.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st81-deployment-scale-up-headroom --duration 36s --namespace kueue-optimizer-chamber-st81 --port 16481 > /tmp/st81.log 2>&1 &
 PID_ST81=$!
 
 # Simultaneously launch paired ST82 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st82' (API port 16482, Prom port 19129):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st82-deployment-scale-up-quota-cap --duration 36s --namespace kueue-optimizer-chamber-st82 --port 16482 > /tmp/st82.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st82-deployment-scale-up-quota-cap --duration 36s --namespace kueue-optimizer-chamber-st82 --port 16482 > /tmp/st82.log 2>&1 &
 PID_ST82=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST81 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st81' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st81-deployment-scale-up-headroom --duration 36s --namespace kueue-optimizer-chamber-st81 --port 16481 | tee /tmp/st81.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st81-deployment-scale-up-headroom --duration 36s --namespace kueue-optimizer-chamber-st81 --port 16481 | tee /tmp/st81.log
 
 # 2. Run paired ST82 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st82':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st82-deployment-scale-up-quota-cap --duration 36s --namespace kueue-optimizer-chamber-st82 --port 16482 | tee /tmp/st82.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st82-deployment-scale-up-quota-cap --duration 36s --namespace kueue-optimizer-chamber-st82 --port 16482 | tee /tmp/st82.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st81-deployment-scale-up-headroom --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st81-deployment-scale-up-headroom --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st81`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st81`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st81-deployment-scale-up-headroom` (`kueue-optimizer-chamber-st81`) ↔ [`st82-deployment-scale-up-quota-cap`](../st82-deployment-scale-up-quota-cap/AGENTS.md) (`kueue-optimizer-chamber-st82`) — Exact `Deployment` Scale-Up A/B Twin (`16`-TPU Full Headroom `st81` vs. `8`-TPU Quota Cap `st82`)
 
 - **Controlled Variable Changed**: `ClusterQueue` `google.com/tpu` `nominalQuota` changes from `16` (`st81`) to `8` (`st82`) on identical `infer-api` `ScaleUp 2 -> 6` (`2` TPUs/pod) at `t=+10s`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st82-deployment-scale-up-quota-cap --duration 36s --namespace kueue-optimizer-chamber-st82 --port 16482`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st82-deployment-scale-up-quota-cap --duration 36s --namespace kueue-optimizer-chamber-st82 --port 16482`
 - **Cross-Examination Assertion**: `st81` admits all `6` replicas (`admitted=6, pending=0`, `Sec 5.4 active_at_end=6`), whereas `st82` caps admission at `4` replicas (`admitted=4, pending=2`, `Sec 5.1 = 100%` of `8`-TPU CQ, `Sec 5.4 Unadmitted=2`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Steps 25% -> 75% (12/16 TPUs, AVG ~60%)` (`st81`) vs. `Steps 50% -> 100% (8/8 CQ TPUs, AVG ~85%)` (`st82`)
@@ -106,7 +106,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

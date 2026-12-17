@@ -1,6 +1,6 @@
 # Test Scenario Summary: `mk02-greenfield-3w-heterogeneous-capacity — management`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk02-greenfield-3w-heterogeneous-capacity/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk02-greenfield-3w-heterogeneous-capacity/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk02-greenfield-3w-heterogeneous-capacity/management/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk02-greenfield-3w-heterogeneous-capacity/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk02-greenfield-3w-heterogeneous-capacity/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk02-greenfield-3w-heterogeneous-capacity/management/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -116,7 +116,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 0.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 

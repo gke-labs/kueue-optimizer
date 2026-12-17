@@ -15,7 +15,7 @@ Same capacity & timings as `mk04`, switching `queueingStrategy: BestEffortFIFO` 
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis
 ```
 
 ## Cluster Summaries

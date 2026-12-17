@@ -5,19 +5,19 @@ Every command below uses portable repository-relative paths executed from the `k
 ## 1. Prerequisites & Pinned Environment
 
 - `kubectl` (`v1.30+` with built-in `kubectl kustomize`) targeting a host Kubernetes cluster with roughly `8` vCPU and `12 GiB` RAM free per concurrent **`kueue-optimizer` chamber** (`~40` vCPU / `~60 GiB` RAM for `5` parallel chambers).
-- `python3` (`3.12+`, evaluated on `Python 3.13.18`) with `PyYAML` (`pip install pyyaml`).
-- `openssl` for ephemeral per-chamber TLS PKI generation.
+- `go` (`1.27.3+`) to build the unified `./bin/kueue-optimizer` CLI (`make build-cli`; pure-Go PKI requires zero `openssl` and zero Python).
 - `git` (`>= 2.35` for `git apply --check --allow-empty` on metadata-only pure-config patches; evaluated on `git 2.56.1`).
 
-Source the exact pinned image digests and replay flags:
+Build the unified CLI and source the exact pinned image digests and replay flags:
 
 ```bash
+make build-cli
 source experiments/20261203-sample-scrape-optimization/config/versions.env
 echo "Scenario: ${SCENARIO_PATH} | Speedup: ${SPEEDUP}x | Duration: ${DURATION} | Scrape: ${SCRAPE_INTERVAL}"
 echo "Kueue image: ${UPSTREAM_KUEUE_IMAGE}"
 ```
 
-This is a **pure declarative configuration experiment** — zero lines of upstream Kueue or JobSet Go source code were modified, and no local `./kueue` build or custom image push into `kwok-registry` is required. Pass `--kueue-image "${UPSTREAM_KUEUE_IMAGE}"` to pin the exact immutable `@sha256:` digest evaluated in this study (if you later evaluate a custom Kueue Go patch on top of any option, push it strictly into each chamber's ephemeral in-memory `kwok-registry` using `--kueue-build-dir ./kueue` or `deploy/scripts/chamber_registry.py` — never to an external remote registry).
+This is a **pure declarative configuration experiment** — zero lines of upstream Kueue or JobSet Go source code were modified, and no local `./kueue` build or custom image push into `kwok-registry` is required. Pass `--kueue-image "${UPSTREAM_KUEUE_IMAGE}"` to pin the exact immutable `@sha256:` digest evaluated in this study (if you later evaluate a custom Kueue Go patch on top of any option, push it strictly into each chamber's ephemeral in-memory `kwok-registry` using `--kueue-build-dir ./kueue` or `./bin/kueue-optimizer registry` — never to an external remote registry).
 
 ## 2. Verify Metadata-Only Patch Headers & Offline Dry-Run
 
@@ -39,19 +39,19 @@ for opt in \
   option-2-rebalanced-classical-befifo \
   option-3-rebalanced-fair-sharing-befifo \
   option-4-zero-eviction-befifo; do
-  python3 "${EXP_DIR}/config/apply_option_to_infra.py" \
+  ./bin/kueue-optimizer apply-option \
     --base-infra "${SCENARIO_PATH}/infra.json" \
     --option-dir "${EXP_DIR}/artifacts/${opt}" \
     --output "${WORK_DIR}/${opt}.json"
 done
 
 # Offline schema & timeline pre-check (no cluster required)
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --speedup "${SPEEDUP}" --duration "${DURATION}" --dry-run > /dev/null
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --infra-file "${WORK_DIR}/option-1-policy-only-strict-fifo.json" \
   --speedup "${SPEEDUP}" --duration "${DURATION}" --dry-run > /dev/null
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --infra-file "${WORK_DIR}/option-2-rebalanced-classical-befifo.json" \
   --no-fair-sharing \
   --speedup "${SPEEDUP}" --duration "${DURATION}" --dry-run > /dev/null
@@ -63,7 +63,7 @@ Always run baseline (`Arm A`) and each candidate option in **separate isolated `
 
 ```bash
 # Baseline (unmodified testscenarios/sample-scrape)
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --namespace kueue-optimizer-chamber-rep-base \
   --port 16460 \
   --kueue-image "${UPSTREAM_KUEUE_IMAGE}" \
@@ -71,7 +71,7 @@ python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
   > "${WORK_DIR}/base.log" 2>&1 &
 
 # Option 1: Policy-only StrictFIFO (no quota rebalance, Fair Sharing retained)
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --infra-file "${WORK_DIR}/option-1-policy-only-strict-fifo.json" \
   --namespace kueue-optimizer-chamber-rep-opt1 \
   --port 16461 \
@@ -80,7 +80,7 @@ python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
   > "${WORK_DIR}/opt1.log" 2>&1 &
 
 # Option 2: Rebalanced Classical BestEffortFIFO (note --no-fair-sharing)
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --infra-file "${WORK_DIR}/option-2-rebalanced-classical-befifo.json" \
   --no-fair-sharing \
   --namespace kueue-optimizer-chamber-rep-opt2 \
@@ -90,7 +90,7 @@ python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
   > "${WORK_DIR}/opt2.log" 2>&1 &
 
 # Option 3: Rebalanced Fair Sharing BestEffortFIFO
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --infra-file "${WORK_DIR}/option-3-rebalanced-fair-sharing-befifo.json" \
   --namespace kueue-optimizer-chamber-rep-opt3 \
   --port 16463 \
@@ -99,7 +99,7 @@ python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
   > "${WORK_DIR}/opt3.log" 2>&1 &
 
 # Option 4: Zero-Eviction BestEffortFIFO (no quota rebalance)
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --infra-file "${WORK_DIR}/option-4-zero-eviction-befifo.json" \
   --namespace kueue-optimizer-chamber-rep-opt4 \
   --port 16464 \
@@ -114,16 +114,16 @@ Note: Because the baseline `hybrid` profile experiences heavy eviction churn (`~
 
 ### Reproducing the 11 Exploratory / Ablation Arms (`config/arms/`)
 
-Exact YAML overlays for all `11` non-option arms (`w1-befifo`, `w1-preempt`, `w1-nocaps`, `w1-weights`, `w2-combo-befifo`, `w2-hero-borrow`, `w2-rebal-strict`, `w3-rebal-icqonly`, `w3-hybrid-qs-rebal`, `w3-rebal-afs`, and `w4-befifo-icqonly`) are staged under [`config/arms/`](./config/arms/README.md). Every arm merges onto `testscenarios/sample-scrape/infra.json` using the same helper:
+Exact YAML overlays for all `11` non-option arms (`w1-befifo`, `w1-preempt`, `w1-nocaps`, `w1-weights`, `w2-combo-befifo`, `w2-hero-borrow`, `w2-rebal-strict`, `w3-rebal-icqonly`, `w3-hybrid-qs-rebal`, `w3-rebal-afs`, and `w4-befifo-icqonly`) are staged under [`config/arms/`](./config/arms/README.md). Every arm merges onto `testscenarios/sample-scrape/infra.json` using the same subcommand:
 
 ```bash
 ARM="w1-nocaps"  # see config/arms/README.md for all 11 arm IDs
-python3 "${EXP_DIR}/config/apply_option_to_infra.py" \
+./bin/kueue-optimizer apply-option \
   --base-infra "${SCENARIO_PATH}/infra.json" \
   --option-dir "${EXP_DIR}/config/arms/${ARM}" \
   --output "${WORK_DIR}/${ARM}.json"
 
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --infra-file "${WORK_DIR}/${ARM}.json" \
   --namespace "kueue-optimizer-chamber-${ARM}" \
   --port 16470 \
@@ -131,7 +131,7 @@ python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
   --speedup "${SPEEDUP}" --duration "${DURATION}" --scrape-interval "${SCRAPE_INTERVAL}"
 
 # For w3-rebal-afs specifically, append the exact AFS flags used during the study
-# (note: testrunner.py divides these original-time flags by --speedup 36, resulting in
+# (note: kueue-optimizer testrunner divides these original-time flags by --speedup 36, resulting in
 # usageHalfLifeTime=1667ms [raw 60s] and usageSamplingInterval=500ms floor [raw 10s]):
 #   --admission-fair-sharing --afs-usage-half-life 60s --afs-sampling-interval 10s
 ```
@@ -156,7 +156,7 @@ Controller-level `Configuration` changes (`01-kueue-configuration.yaml`) contain
 
 ## 5. Cleanup Verification
 
-`deploy/scripts/testrunner.py` removes chamber namespaces automatically on exit. Confirm zero leftover chambers and remove temporary files:
+`./bin/kueue-optimizer testrunner` removes chamber namespaces automatically on exit. Confirm zero leftover chambers and remove temporary files:
 
 ```bash
 kubectl get ns -l kueue-optimizer.gke.io/chamber=true

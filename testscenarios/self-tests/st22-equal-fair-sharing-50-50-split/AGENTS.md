@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st22-equal-fair-sharing-50-50-split`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -19,7 +19,7 @@
 > Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --speedup 0.5 --namespace kueue-optimizer-chamber-st22 --port 16422`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --speedup 0.5 --namespace kueue-optimizer-chamber-st22 --port 16422`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -47,15 +47,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST22 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st22' (API port 16422, Prom port 19069):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --namespace kueue-optimizer-chamber-st22 --port 16422 > /tmp/st22.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --namespace kueue-optimizer-chamber-st22 --port 16422 > /tmp/st22.log 2>&1 &
 PID_ST22=$!
 
 # Simultaneously launch paired ST23 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st23' (API port 16423, Prom port 19070):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423 > /tmp/st23.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423 > /tmp/st23.log 2>&1 &
 PID_ST23=$!
 
 # Simultaneously launch paired ST44 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st44' (API port 16444, Prom port 19091):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444 > /tmp/st44.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444 > /tmp/st44.log 2>&1 &
 PID_ST44=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -68,28 +68,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST22 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st22' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --namespace kueue-optimizer-chamber-st22 --port 16422 | tee /tmp/st22.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --namespace kueue-optimizer-chamber-st22 --port 16422 | tee /tmp/st22.log
 
 # 2. Run paired ST23 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st23':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423 | tee /tmp/st23.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423 | tee /tmp/st23.log
 
 # 3. Run paired ST44 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st44':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444 | tee /tmp/st44.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444 | tee /tmp/st44.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st22`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st22`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st22-equal-fair-sharing-50-50-split` (`kueue-optimizer-chamber-st22`) ↔ [`st23-heavy-asymmetric-fair-sharing-7-to-1`](../st23-heavy-asymmetric-fair-sharing-7-to-1/AGENTS.md) (`kueue-optimizer-chamber-st23`) — Symmetric `1:1` (`st22`) vs. Heavy Asymmetric `7:1` (`st23`) Fair-Sharing Pair
 
 - **Controlled Variable Changed**: Weight ratio changes from `1 : 1` (`4` nodes vs. `4` nodes in `st22`) to `7 : 1` (`7` nodes vs. `1` node in `st23`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1 --namespace kueue-optimizer-chamber-st23 --port 16423`
 - **Cross-Examination Assertion**: Active workload split across the two CQs shifts from `4 : 4` (`st22`) to `7 : 1` (`28` TPUs vs. `4` TPUs in `st23`) while keeping total Cohort utilization `~85%–100%`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort 92%–100% (50/50 split)` (`st22`) vs. `Cohort ~80%–92% (87.5% vs 12.5% in 0s–32s)` (`st23`)
@@ -100,7 +100,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st22-equal-fair-sharing-50-50-split` (`kueue-optimizer-chamber-st22`) ↔ [`st44-t0-fair-sharing-preemption-over-monopolizer`](../st44-t0-fair-sharing-preemption-over-monopolizer/AGENTS.md) (`kueue-optimizer-chamber-st44`) — Simultaneous `1:1` Fair Sharing (`st22`) vs. Preemptive `1:1` Fair Sharing Over `t0` Monopolizer (`st44`) Pair
 
 - **Controlled Variable Changed**: `st22` submits dual backlogs at `t=0s` (`0` evictions), whereas `st44` starts `cq-team-a` at `32/32` TPUs at `t0` and arrives `cq-team-b` at `t=11s` (`4` FairSharing evictions).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444`
 - **Cross-Examination Assertion**: Both converge to the exact `50/50` (`16` vs. `16` TPUs) Cohort split.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort 92%–100% (50/50 split)` (`st22`) vs. `Cohort ~85%–98% (100% -> 50/50 split)` (`st44`)
@@ -138,7 +138,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

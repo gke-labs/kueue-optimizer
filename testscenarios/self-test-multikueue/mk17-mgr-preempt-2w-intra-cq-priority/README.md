@@ -15,7 +15,7 @@ At `t=4s`, Management Kueue preempts `4` `p-low` workloads (`4` `InClusterQueue`
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk17-mgr-preempt-2w-intra-cq-priority
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk17-mgr-preempt-2w-intra-cq-priority
 ```
 
 ## Cluster Summaries

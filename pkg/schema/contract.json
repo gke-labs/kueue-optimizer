@@ -1,0 +1,49 @@
+{
+  "eventTypes": [
+    "New",
+    "Update",
+    "Deleted"
+  ],
+  "executionEventTypes": [
+    "Admitted",
+    "PartialExecution",
+    "FullExecution"
+  ],
+  "workloadStates": [
+    "NotAdmitted",
+    "AdmissionInProgress",
+    "Admitted"
+  ],
+  "interruptionReasons": [
+    "Preempted",
+    "NodeFailure",
+    "PodsReadyTimeout",
+    "Evicted",
+    "Failed",
+    "Deleted",
+    "WorkloadSliceReplaced",
+    "ScrapeEnded"
+  ],
+  "coreSystemNamespaces": [
+    "kube-system",
+    "kube-public",
+    "kube-node-lease",
+    "kueue-system",
+    "jobset-system"
+  ],
+  "defaultNamespace": "default",
+  "chamberInfraNamespace": "infra-pods",
+  "leakedRuntimeAnnotations": [
+    "kueue-optimizer.gke.io/t0-completion-hold",
+    "kueue-optimizer.gke.io/hold-pod-completion",
+    "kueue-optimizer.gke.io/bootstrap-lag-compensation-sec",
+    "kueue-optimizer.gke.io/t0-bootstrap-hold",
+    "kueue-optimizer.gke.io/t0-released",
+    "kueue-optimizer.gke.io/original-name",
+    "kueue-optimizer.gke.io/original-namespace",
+    "kueue-optimizer.gke.io/original-owner-name",
+    "kueue-optimizer.gke.io/original-owner-kind",
+    "kueue-optimizer.gke.io/testrunner",
+    "kueue-optimizer.gke.io/preempted-t0-resubmit"
+  ]
+}

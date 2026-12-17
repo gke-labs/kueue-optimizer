@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st90-deployment-t0-delete-and-recreate-lifecycle`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST90 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st90' (API port 16490, Prom port 19137):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st90-deployment-t0-delete-and-recreate-lifecycle --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st90 --port 16490 > /tmp/st90.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st90-deployment-t0-delete-and-recreate-lifecycle --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st90 --port 16490 > /tmp/st90.log 2>&1 &
 PID_ST90=$!
 
 # Simultaneously launch paired ST89 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st89' (API port 16489, Prom port 19136):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st89-deployment-t0-partial-status-and-preemption --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st89 --port 16489 > /tmp/st89.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st89-deployment-t0-partial-status-and-preemption --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st89 --port 16489 > /tmp/st89.log 2>&1 &
 PID_ST89=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST90 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st90' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st90-deployment-t0-delete-and-recreate-lifecycle --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st90 --port 16490 | tee /tmp/st90.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st90-deployment-t0-delete-and-recreate-lifecycle --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st90 --port 16490 | tee /tmp/st90.log
 
 # 2. Run paired ST89 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st89':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st89-deployment-t0-partial-status-and-preemption --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st89 --port 16489 | tee /tmp/st89.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st89-deployment-t0-partial-status-and-preemption --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st89 --port 16489 | tee /tmp/st89.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st90-deployment-t0-delete-and-recreate-lifecycle --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st90-deployment-t0-delete-and-recreate-lifecycle --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st90`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st90`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st90-deployment-t0-delete-and-recreate-lifecycle` (`kueue-optimizer-chamber-st90`) ↔ [`st89-deployment-t0-partial-status-and-preemption`](../st89-deployment-t0-partial-status-and-preemption/AGENTS.md) (`kueue-optimizer-chamber-st89`) — `t0` `Deployment` Deletion & Re-Creation (`st90`) vs. `t0` `Deployment` Preemption & Self-Healing (`st89`)
 
 - **Controlled Variable Changed**: Explicit `Deleted` + `New` re-creation (`st90`, `0` evictions) vs. `LowerPriority` preemption by `urgent-eval` (`st89`, `4` evictions).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st89-deployment-t0-partial-status-and-preemption --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st89 --port 16489`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st89-deployment-t0-partial-status-and-preemption --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st89 --port 16489`
 - **Cross-Examination Assertion**: `st90` retires `6` serving replicas cleanly (`completed=6, Excluded=0`) and ends with `6` `ephemeral-srv` inc-`1` replicas (`12/16` TPUs), whereas `st89` excludes `4` preempted serving replicas (`Excluded=4`) and heals back to `16/16` TPUs.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `50% (t0..8s) -> 0% -> 100% (12..26s) -> 75%` (`st90`) vs. `92%–100% (16/16 TPUs across t0, preemption & heal)` (`st89`)
@@ -107,7 +107,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

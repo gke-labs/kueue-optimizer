@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st27-cpu-memory-secondary-bottleneck`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST27 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st27' (API port 16427, Prom port 19074):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st27-cpu-memory-secondary-bottleneck --namespace kueue-optimizer-chamber-st27 --port 16427 > /tmp/st27.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st27-cpu-memory-secondary-bottleneck --namespace kueue-optimizer-chamber-st27 --port 16427 > /tmp/st27.log 2>&1 &
 PID_ST27=$!
 
 # Simultaneously launch paired ST03 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st03' (API port 16403, Prom port 19050):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st03-25pct-light-underloaded-cluster --namespace kueue-optimizer-chamber-st03 --port 16403 > /tmp/st03.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st03-25pct-light-underloaded-cluster --namespace kueue-optimizer-chamber-st03 --port 16403 > /tmp/st03.log 2>&1 &
 PID_ST03=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST27 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st27' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st27-cpu-memory-secondary-bottleneck --namespace kueue-optimizer-chamber-st27 --port 16427 | tee /tmp/st27.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st27-cpu-memory-secondary-bottleneck --namespace kueue-optimizer-chamber-st27 --port 16427 | tee /tmp/st27.log
 
 # 2. Run paired ST03 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st03':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st03-25pct-light-underloaded-cluster --namespace kueue-optimizer-chamber-st03 --port 16403 | tee /tmp/st03.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st03-25pct-light-underloaded-cluster --namespace kueue-optimizer-chamber-st03 --port 16403 | tee /tmp/st03.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st27-cpu-memory-secondary-bottleneck --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st27-cpu-memory-secondary-bottleneck --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st27`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st27`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st27-cpu-memory-secondary-bottleneck` (`kueue-optimizer-chamber-st27`) ↔ [`st03-25pct-light-underloaded-cluster`](../st03-25pct-light-underloaded-cluster/AGENTS.md) (`kueue-optimizer-chamber-st03`) — Host CPU/Memory `100%` Bottleneck (`st27`) vs. Unconstrained `25%` TPU Load (`st03`) Pair
 
 - **Controlled Variable Changed**: Both `st27` (`16/64` TPUs) and `st03` (`8/32` TPUs) use exact `25.0%` of cluster TPUs, but `st27` consumes `100%` of node `cpu` (`128/128`) and `memory` (`512Gi/512Gi`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st03-25pct-light-underloaded-cluster --namespace kueue-optimizer-chamber-st03 --port 16403`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st03-25pct-light-underloaded-cluster --namespace kueue-optimizer-chamber-st03 --port 16403`
 - **Cross-Examination Assertion**: `google.com/tpu` is `~24%–26%` in BOTH `st27` and `st03`, while `cpu` and `memory` jump from `~25%` (`st03`) to `~93%–100%` (`st27`), proving independent per-resource normalization.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cpu/mem ~93%–100%, tpu ~23%–26%` (`st27`) vs. `23%–26% (8/32 TPUs)` (`st03`)
@@ -103,7 +103,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

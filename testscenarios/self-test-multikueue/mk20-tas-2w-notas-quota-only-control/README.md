@@ -15,7 +15,7 @@ Because No-TAS only checks quota, `arr-rack-4n` packs immediately (`wait < 3s`) 
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk20-tas-2w-notas-quota-only-control
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk20-tas-2w-notas-quota-only-control
 ```
 
 ## Cluster Summaries

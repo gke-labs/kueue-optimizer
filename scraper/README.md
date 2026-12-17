@@ -149,7 +149,7 @@ go run . -n 15s --duration 10m --output-dir /tmp/kueue-trace
 > **Optional add-ons for Levels 1–4:**
 > - **Local deanonymization lookup table**: Add `--dictionary-file /path/outside-output-dir/dict.txt` (written with mode `0600`; rejected if inside `--output-dir`) to map `h-`, `k-`, and `r-` digests back to original names/keys locally.
 > - **Multi-cluster (MultiKueue) correlation**: Export a shared random 256-bit `KUEUE_OPTIMIZER_HASH_SALT` (`export KUEUE_OPTIMIZER_HASH_SALT="$(openssl rand -hex 32)"`) on management and every worker scraper so identical objects/labels produce matching digests across clusters.
-> - **Chamber replay scraping (`testrunner.py`)**: Mirror any level with `--scrape-hash-names`, `--scrape-full-anonymization`, `--scrape-hash-all-labels`, `--scrape-allow-plain-labels`, `--scrape-hash-label-keys`, and `--scrape-dictionary-file`.
+> - **Chamber replay scraping (`kueue-optimizer testrunner`)**: Mirror any level with `--scrape-hash-names`, `--scrape-full-anonymization`, `--scrape-hash-all-labels`, `--scrape-allow-plain-labels`, `--scrape-hash-label-keys`, and `--scrape-dictionary-file`.
 
 ### Level 0: Sanitization Only (No Name or Label Hashing)
 

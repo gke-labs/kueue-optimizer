@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st45-t0-no-fair-sharing-monopolizer-control`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST45 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st45' (API port 16445, Prom port 19092):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st45-t0-no-fair-sharing-monopolizer-control --no-skip-initial-offset --namespace kueue-optimizer-chamber-st45 --port 16445 > /tmp/st45.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st45-t0-no-fair-sharing-monopolizer-control --no-skip-initial-offset --namespace kueue-optimizer-chamber-st45 --port 16445 > /tmp/st45.log 2>&1 &
 PID_ST45=$!
 
 # Simultaneously launch paired ST44 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st44' (API port 16444, Prom port 19091):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444 > /tmp/st44.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444 > /tmp/st44.log 2>&1 &
 PID_ST44=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST45 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st45' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st45-t0-no-fair-sharing-monopolizer-control --no-skip-initial-offset --namespace kueue-optimizer-chamber-st45 --port 16445 | tee /tmp/st45.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st45-t0-no-fair-sharing-monopolizer-control --no-skip-initial-offset --namespace kueue-optimizer-chamber-st45 --port 16445 | tee /tmp/st45.log
 
 # 2. Run paired ST44 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st44':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444 | tee /tmp/st44.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444 | tee /tmp/st44.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st45-t0-no-fair-sharing-monopolizer-control --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st45-t0-no-fair-sharing-monopolizer-control --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st45`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st45`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st45-t0-no-fair-sharing-monopolizer-control` (`kueue-optimizer-chamber-st45`) ↔ [`st44-t0-fair-sharing-preemption-over-monopolizer`](../st44-t0-fair-sharing-preemption-over-monopolizer/AGENTS.md) (`kueue-optimizer-chamber-st44`) — Exact A/B Twin (`t0` Monopolizer Control `st45` vs. `1:1` Fair-Sharing Preemption `st44`)
 
 - **Controlled Variable Changed**: `reclaimWithinCohort: Never` without weights (`st45`) vs. `1:1` Fair Sharing with `reclaimWithinCohort: Any` (`st44`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st44-t0-fair-sharing-preemption-over-monopolizer --no-skip-initial-offset --namespace kueue-optimizer-chamber-st44 --port 16444`
 - **Cross-Examination Assertion**: `Sec 5.3 Evictions` flips from `0` (`st45`) to `4` (`st44`), proving `t0` `PodGroup`s participate in both Cohort quota blocking (`st45`) and DRS Fair-Sharing preemption (`st44`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort ~85%–93%` (`st45`) vs. `Cohort ~85%–98% (100% -> 50/50 split)` (`st44`)
@@ -105,7 +105,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

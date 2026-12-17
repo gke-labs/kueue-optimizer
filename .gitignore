@@ -4,6 +4,7 @@
 /deploy/base/pki/
 /kwok-*.kubeconfig
 /kueue-optimizer-*.kubeconfig
+/bin/
 /scraper/cluster-scraper
 /scraper/vendor/
 __pycache__/

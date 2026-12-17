@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st72-partial-exec-preempted-true-length-override`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST72 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st72' (API port 16472, Prom port 19119):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st72-partial-exec-preempted-true-length-override --interrupted-duration-override js-preempted-rec-2=24s,js-preempted-rec-3=24s --namespace kueue-optimizer-chamber-st72 --port 16472 > /tmp/st72.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st72-partial-exec-preempted-true-length-override --interrupted-duration-override js-preempted-rec-2=24s,js-preempted-rec-3=24s --namespace kueue-optimizer-chamber-st72 --port 16472 > /tmp/st72.log 2>&1 &
 PID_ST72=$!
 
 # Simultaneously launch paired ST71 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st71' (API port 16471, Prom port 19118):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471 > /tmp/st71.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471 > /tmp/st71.log 2>&1 &
 PID_ST71=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST72 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st72' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st72-partial-exec-preempted-true-length-override --interrupted-duration-override js-preempted-rec-2=24s,js-preempted-rec-3=24s --namespace kueue-optimizer-chamber-st72 --port 16472 | tee /tmp/st72.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st72-partial-exec-preempted-true-length-override --interrupted-duration-override js-preempted-rec-2=24s,js-preempted-rec-3=24s --namespace kueue-optimizer-chamber-st72 --port 16472 | tee /tmp/st72.log
 
 # 2. Run paired ST71 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st71':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471 | tee /tmp/st71.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471 | tee /tmp/st71.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st72-partial-exec-preempted-true-length-override --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st72-partial-exec-preempted-true-length-override --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st72`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st72`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st72-partial-exec-preempted-true-length-override` (`kueue-optimizer-chamber-st72`) ↔ [`st71-partial-exec-preempted-multiplier-replay`](../st71-partial-exec-preempted-multiplier-replay/AGENTS.md) (`kueue-optimizer-chamber-st71`) — Exact Interrupted-Workload Replay A/B Twin (True-Length Override `st72` vs. Multiplier `st71`)
 
 - **Controlled Variable Changed**: Per-workload `trueDurationSeconds` (`16s`) + CLI `--interrupted-duration-override` (`24s`) in `st72` vs. `--interrupted-duration-multiplier 2.5` (`20s`) in `st71`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5 --namespace kueue-optimizer-chamber-st71 --port 16471`
 - **Cross-Examination Assertion**: Outline & live `cluster-scraper` confirm `min=16s, max=24s` in `st72` vs. `min=20s, max=20s` in `st71`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~80%–90% (16 TPUs 0-16s, 8 TPUs 16-24s)` (`st72`) vs. `~92%–100% (16/16 TPUs for 20s)` (`st71`)
@@ -105,7 +105,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests
