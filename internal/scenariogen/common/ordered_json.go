@@ -257,10 +257,17 @@ func FormatJSONL(records []OrderedObj) (string, error) {
 	return buf.String(), nil
 }
 
+// PyFormatG formats v with 6 significant digits matching Python's "{:g}" format specifier.
+func PyFormatG(v float64) string {
+	return strconv.FormatFloat(v, 'g', 6, 64)
+}
+
 // WriteTextIfChanged writes content to path only when the file is missing or its
-// bytes differ, returning true if written.
+// bytes differ, returning true if written. Writes are staged via a temporary file
+// in the target directory and atomically renamed into place.
 func WriteTextIfChanged(path string, content string) (bool, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return false, fmt.Errorf("creating parent directory for %s: %w", path, err)
 	}
 	info, err := os.Stat(path)
@@ -275,9 +282,32 @@ func WriteTextIfChanged(path string, content string) (bool, error) {
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("stating %s: %w", path, err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		return false, fmt.Errorf("writing %s: %w", path, err)
+	tmpFile, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return false, fmt.Errorf("creating temp file for %s: %w", path, err)
 	}
+	tmpName := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmpFile.WriteString(content); err != nil {
+		_ = tmpFile.Close()
+		return false, fmt.Errorf("writing temp file for %s: %w", path, err)
+	}
+	if err := tmpFile.Chmod(0o644); err != nil {
+		_ = tmpFile.Close()
+		return false, fmt.Errorf("setting permissions on temp file for %s: %w", path, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return false, fmt.Errorf("closing temp file for %s: %w", path, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return false, fmt.Errorf("renaming temp file to %s: %w", path, err)
+	}
+	cleanup = false
 	return true, nil
 }
 

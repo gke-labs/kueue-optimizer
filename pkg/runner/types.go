@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -29,6 +30,16 @@ import (
 const (
 	DefaultInfinitePodDurationSec = 864000.0 // 10 days (240h) for pods with no deletionTime
 	ManagementClusterKey          = "management"
+)
+
+// StopReason identifies why a scenario replay loop exited.
+type StopReason string
+
+const (
+	StopReasonCompleted             StopReason = "completed"
+	StopReasonDurationReached       StopReason = "duration_reached"
+	StopReasonInterrupted           StopReason = "interrupted"
+	StopReasonControlPlaneUnhealthy StopReason = "control_plane_unhealthy"
 )
 
 // TestrunnerOptions configures RunTestrunner for both single-cluster and MultiKueue scenarios.
@@ -134,8 +145,14 @@ type TestrunnerOptions struct {
 func DefaultTestrunnerOptions() TestrunnerOptions {
 	_, rootDir := chamber.ResolveDeployDir()
 	capToDur := true
+	defaultScenarioDir := filepath.Join("testscenarios", "demo")
+	defaultScraperBin := "cluster-scraper"
+	if rootDir != "" {
+		defaultScenarioDir = filepath.Join(rootDir, "testscenarios", "demo")
+		defaultScraperBin = filepath.Join(rootDir, "scraper", "cluster-scraper")
+	}
 	return TestrunnerOptions{
-		ScenarioDir:                   schema.EnvStr("SCENARIO_DIR", filepath.Join(rootDir, "testscenarios", "demo")),
+		ScenarioDir:                   schema.EnvStr("SCENARIO_DIR", defaultScenarioDir),
 		Namespace:                     schema.EnvStr("NAMESPACE", schema.DefaultChamberNamespace),
 		WorkloadNamespace:             schema.EnvStr("WORKLOAD_NAMESPACE", ""),
 		QueueingMode:                  firstNonEmpty(schema.EnvStr("QUEUEING_MODE", ""), schema.EnvStr("QUEUEING_STRATEGY", "")),
@@ -171,7 +188,7 @@ func DefaultTestrunnerOptions() TestrunnerOptions {
 		DryRunLimit:                   5,
 		ScrapeOutputDir:               schema.EnvStr("SCRAPE_OUTPUT_DIR", ""),
 		ScrapeIntervalSec:             schema.EnvStr("CLUSTER_SCRAPER_INTERVAL", "30s"),
-		ScraperBin:                    schema.EnvStr("CLUSTER_SCRAPER_BIN", filepath.Join(rootDir, "scraper", "cluster-scraper")),
+		ScraperBin:                    schema.EnvStr("CLUSTER_SCRAPER_BIN", defaultScraperBin),
 		RootDir:                       rootDir,
 	}
 }
@@ -429,29 +446,40 @@ func (b *ScenarioBundle) InitialWorkloadPodsCount() int {
 	return total
 }
 
+// MultiKueueOutageReport holds an immutable snapshot of simulated worker outages
+// and pre-outage saturation snapshots returned when a MultiKueue replay completes.
+type MultiKueueOutageReport struct {
+	OfflineWorkers        map[string]bool
+	UnreachableWorkers    map[string]bool
+	WorkerOutageEpochs    map[string]float64
+	WorkerOutageIntervals map[string][]metrics.OutageInterval
+	CachedSnapshots       map[string]map[string]any
+}
+
 // ReplayResult captures the structured outcome of a single-cluster or MultiKueue replay.
 type ReplayResult struct {
 	StartEpoch              float64
 	EndEpoch                float64
 	SubmittedCount          int
 	TotalPods               int
-	StopReason              string // "completed" | "duration_reached" | "interrupted" | "control_plane_unhealthy"
+	StopReason              StopReason
 	SignalNum               int
 	BootstrapLagSec         float64
 	HealthIssues            []string
 	CompensatedT0Pods       int
 	RetiredServingWorkloads []map[string]any
 	NodeCapacityTimeline    []map[string]any
+	OutageReport            *MultiKueueOutageReport
 }
 
-// Interrupted reports whether the replay stopped due to a termination signal.
+// Interrupted reports whether the replay stopped due to a termination signal or context cancellation.
 func (r ReplayResult) Interrupted() bool {
-	return r.StopReason == "interrupted"
+	return r.StopReason == StopReasonInterrupted
 }
 
 // ControlPlaneUnhealthy reports whether the replay stopped due to unhealthy chamber deployments.
 func (r ReplayResult) ControlPlaneUnhealthy() bool {
-	return r.StopReason == "control_plane_unhealthy"
+	return r.StopReason == StopReasonControlPlaneUnhealthy
 }
 
 // ExitCode returns the standard CLI exit code (0 clean, 1 unhealthy, 128+sig interrupted).
@@ -576,3 +604,8 @@ type OwnerKey struct {
 	Name             string
 	IncarnationIndex int
 }
+
+func (w ScheduledWorkflow) offsetSeq() (float64, int)         { return w.TargetWallOffsetSec, w.Seq }
+func (u ScheduledWorkflowUpdate) offsetSeq() (float64, int)   { return u.TargetWallOffsetSec, u.Seq }
+func (d ScheduledWorkflowDeletion) offsetSeq() (float64, int) { return d.TargetWallOffsetSec, d.Seq }
+func (e ScheduledInfraEvent) offsetSeq() (float64, int)       { return e.TargetWallOffsetSec, e.Seq }

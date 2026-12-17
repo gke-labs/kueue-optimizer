@@ -211,18 +211,25 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 	}
 
 	shouldCleanupChamber := !opts.NoCleanup
+	cleanupChamberBounded := func(reason string) {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		if cErr := mgr.CleanupChamber(cleanCtx); cErr != nil && errOut != nil {
+			fmt.Fprintf(errOut, "WARNING: chamber '%s' cleanup failed (%s): %v\n", mgr.ChamberNamespace, reason, cErr)
+		}
+	}
 	if !opts.SkipChamberDeploy {
 		setInitialNodes := !useDefaultNodesFallback
 		if err := mgr.DeployChamber(ctx, bundle.Nodes, setInitialNodes); err != nil {
 			if shouldCleanupChamber && mgr.CreatedNamespaceInThisRun() {
-				_ = mgr.CleanupChamber(context.Background())
+				cleanupChamberBounded("after deploy failure")
 			}
 			return 1, err
 		}
 	}
 	defer func() {
 		if shouldCleanupChamber {
-			_ = mgr.CleanupChamber(context.Background())
+			cleanupChamberBounded("at exit")
 		}
 	}()
 
@@ -335,7 +342,10 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 			hasHolds := len(holdState.HeldPods) > 0 || holdState.HoldPodCompletionHeld
 			holdState.mu.Unlock()
 			if !replayStarted || hasHolds {
-				if _, rErr := ReleaseT0CompletionHold(context.Background(), client, holdState); rErr != nil {
+				relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				_, rErr := ReleaseT0CompletionHold(relCtx, client, holdState)
+				relCancel()
+				if rErr != nil {
 					fmt.Fprintf(errOut, "WARNING: could not release t0 completion holds after pre-replay failure: %v\n", rErr)
 				}
 			}
@@ -344,7 +354,9 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 				if replayCompletedCleanly {
 					settle = 1500 * time.Millisecond
 				}
-				StopClusterScrapers(scrapers, settle, 15*time.Second)
+				stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				StopClusterScrapers(stopCtx, scrapers, settle, 15*time.Second)
+				stopCancel()
 				fmt.Fprintf(out, "==> Flushed and stopped cluster-scraper (%s).\n", scrapers[0].OutputDir)
 			}
 		}()
@@ -431,7 +443,9 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 		}
 	}
 
-	effectiveKueueImg := resolveEffectiveKueueImage(ctx, mgr, updatedKueueImage)
+	imgCtx, imgCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	effectiveKueueImg := resolveEffectiveKueueImage(imgCtx, mgr, updatedKueueImage)
+	imgCancel()
 	printSingleChamberExecutionSummary(out, mgr, bundle, replayResult, finalSnap, totalPods, effectiveKueueImg)
 
 	if opts.MetricsReport && !replayResult.Interrupted() && !replayResult.ControlPlaneUnhealthy() {
@@ -448,7 +462,7 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 	fmt.Fprintf(out, "\nChamber '%s' left running (--no-cleanup).\n", opts.Namespace)
 	fmt.Fprintln(out, "  Note: background port-forwards stopped on exit; restart port-forwarding before running kubectl.")
 	fmt.Fprintf(out, "  make port-forward NAMESPACE=%s LOCAL_APISERVER_PORT=%d\n", opts.Namespace, opts.Port)
-	fmt.Fprintf(out, "  make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d\n", opts.Namespace, mgr.PrometheusPort)
+	fmt.Fprintf(out, "  make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d\n", opts.Namespace, mgr.EffectivePrometheusPort())
 	fmt.Fprintf(out, "  export KUBECONFIG=%s\n", mgr.KubeconfigPath)
 	fmt.Fprintf(out, "  kubectl -n %s get clusterqueues,localqueues,jobsets,workloads,pods\n", bundle.PrimaryWorkloadNamespace)
 	fmt.Fprintf(out, "To clean up workloads only: kueue-optimizer testrunner --cleanup-workloads --namespace %s\n", opts.Namespace)
@@ -522,7 +536,7 @@ func printSingleChamberExecutionSummary(
 		}
 		fmt.Fprintf(out, "  Bootstrap Setup Lag     : %.2fs%s\n", replayResult.BootstrapLagSec, compNote)
 	}
-	if replayResult.StopReason != "completed" {
+	if replayResult.StopReason != StopReasonCompleted {
 		sigNote := ""
 		if replayResult.SignalNum > 0 {
 			sigNote = fmt.Sprintf(" (signal %d)", replayResult.SignalNum)

@@ -360,7 +360,7 @@ func TestManagerUnreachableError(t *testing.T) {
 	if err := ManagerUnreachableError(t0.Add(130*time.Second), t0, nil, t0.Add(10*time.Second), stall, "mk-mgr"); err == nil || !strings.Contains(err.Error(), "remains unreachable") {
 		t.Errorf("expected stall unreachable error, got %v", err)
 	}
-	if err := ManagerUnreachableError(t0.Add(60*time.Second), t0, &wt, t0, stall, "mk-mgr"); err == nil || !strings.Contains(err.Error(), "Timed out") {
+	if err := ManagerUnreachableError(t0.Add(60*time.Second), t0, &wt, t0, stall, "mk-mgr"); err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Errorf("expected watch timeout error, got %v", err)
 	}
 	if err := ManagerUnreachableError(t0.Add(50*time.Second), t0, &wt, t0, stall, "mk-mgr"); err != nil {
@@ -428,9 +428,9 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 				nowEpoch: func() float64 { return 1200.0 },
 				sleep:    func(context.Context, time.Duration) error { return nil },
 			},
-			deployFederation: func(context.Context, *chamber.MultiKueueFederation, chamber.DeployFederationOptions) ([]string, error) {
+			deployFederation: func(context.Context, *chamber.MultiKueueFederation, chamber.DeployFederationOptions) (*chamber.FederationDeployResult, error) {
 				events = append(events, "deploy")
-				return []string{"kueue-optimizer-multikueue-local:tag0"}, nil
+				return &chamber.FederationDeployResult{BuiltTags: []string{"kueue-optimizer-multikueue-local:tag0"}}, nil
 			},
 			cleanupChambers: func(context.Context, *chamber.MultiKueueFederation, bool) []string {
 				events = append(events, "cleanup_chambers")
@@ -473,9 +473,9 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 			},
 			captureEndSnapshots: func(context.Context, *chamber.MultiKueueFederation, float64) map[string]map[string]any {
 				return map[string]map[string]any{
-					"__manager__": {"capturedAtEpoch": 1200.0, "nodes": []any{}, "workloads": []any{}, "pods": []any{}},
-					"worker-01":   {"capturedAtEpoch": 1200.0, "nodes": []any{}, "workloads": []any{}, "pods": []any{}},
-					"worker-02":   {"capturedAtEpoch": 1200.0, "nodes": []any{}, "workloads": []any{}, "pods": []any{}},
+					schema.ManagerSnapshotKey: {"capturedAtEpoch": 1200.0, "nodes": []any{}, "workloads": []any{}, "pods": []any{}},
+					"worker-01":               {"capturedAtEpoch": 1200.0, "nodes": []any{}, "workloads": []any{}, "pods": []any{}},
+					"worker-02":               {"capturedAtEpoch": 1200.0, "nodes": []any{}, "workloads": []any{}, "pods": []any{}},
 				}
 			},
 			collectMetrics: func(_ context.Context, co metrics.MultiKueueCollectOptions) (*metrics.MultiKueueMetricsBundle, error) {
@@ -547,8 +547,8 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 				sleep:             func(context.Context, time.Duration) error { return nil },
 				nowEpoch:          func() float64 { return 100.0 },
 			},
-			deployFederation: func(context.Context, *chamber.MultiKueueFederation, chamber.DeployFederationOptions) ([]string, error) {
-				return nil, nil
+			deployFederation: func(context.Context, *chamber.MultiKueueFederation, chamber.DeployFederationOptions) (*chamber.FederationDeployResult, error) {
+				return &chamber.FederationDeployResult{}, nil
 			},
 			cleanupChambers: func(context.Context, *chamber.MultiKueueFederation, bool) []string { return nil },
 			configureFederation: func(context.Context, *chamber.MultiKueueFederation, chamber.ConfigureMultiKueueFederationOptions) (*chamber.MultiKueueConnectivityReport, error) {
@@ -605,8 +605,8 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 					return nil
 				},
 			},
-			deployFederation: func(context.Context, *chamber.MultiKueueFederation, chamber.DeployFederationOptions) ([]string, error) {
-				return nil, nil
+			deployFederation: func(context.Context, *chamber.MultiKueueFederation, chamber.DeployFederationOptions) (*chamber.FederationDeployResult, error) {
+				return &chamber.FederationDeployResult{}, nil
 			},
 			cleanupChambers: func(context.Context, *chamber.MultiKueueFederation, bool) []string { return nil },
 			configureFederation: func(context.Context, *chamber.MultiKueueFederation, chamber.ConfigureMultiKueueFederationOptions) (*chamber.MultiKueueConnectivityReport, error) {

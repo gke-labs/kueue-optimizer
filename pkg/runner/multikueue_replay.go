@@ -18,8 +18,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
-	"syscall"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
@@ -111,35 +111,50 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		return ReplayResult{}, nil, err
 	}
 
-	sigGuard := newReplaySignalGuard(ctx, func(sigNum int, _ bool) {
-		s.stateMu.Lock()
-		s.stopRequested = true
-		s.receivedSig = sigNum
-		s.stateMu.Unlock()
-	}, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer sigGuard.Stop()
-
-	checkSig := func() bool {
-		return s.stopRequested || sigGuard.Poll()
-	}
-
-	defer func() {
+	s.outageCtx, s.outageCancel = context.WithCancel(ctx)
+	outagesJoined := false
+	joinOutages := func() {
+		if outagesJoined {
+			return
+		}
+		outagesJoined = true
 		s.stateMu.Lock()
 		s.loopExited = true
 		s.stateMu.Unlock()
-		doneCh := make(chan struct{})
-		go func() {
-			s.outageWG.Wait()
-			close(doneCh)
-		}()
-		select {
-		case <-doneCh:
-		case <-time.After(outageExitJoinTimeout):
-			if s.errOut != nil {
-				fmt.Fprintf(s.errOut, "  ! WARNING: worker outage transition(s) still running after %s at replay exit\n", outageExitJoinTimeout)
-			}
+		s.outageCancel()
+		s.outageWG.Wait()
+	}
+	defer joinOutages()
+
+	sigGuard := newReplaySignalGuard(ctx, func(sigNum int, _ bool) {
+		s.stateMu.Lock()
+		s.stopRequested = true
+		if sigNum > 0 && s.receivedSig == 0 {
+			s.receivedSig = sigNum
 		}
-	}()
+		s.stateMu.Unlock()
+	}, replayInterruptSignals...)
+	defer sigGuard.Stop()
+
+	checkSig := func() bool {
+		s.stateMu.Lock()
+		stopped := s.stopRequested
+		s.stateMu.Unlock()
+		return stopped || sigGuard.Poll()
+	}
+
+	isGracefulInterrupt := func(err error) bool {
+		if err == nil {
+			return false
+		}
+		if checkSig() || (ctx != nil && ctx.Err() != nil) {
+			s.stateMu.Lock()
+			s.stopRequested = true
+			s.stateMu.Unlock()
+			return true
+		}
+		return false
+	}
 
 	s.startEpoch = float64(time.Now().UnixNano()) / 1e9
 	s.t0Start = time.Now()
@@ -151,26 +166,37 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 
 	for !checkSig() {
 		if oErr := s.popOutageError(); oErr != nil {
-			return ReplayResult{}, s.nodeTimelines, oErr
+			if isGracefulInterrupt(oErr) {
+				break
+			}
+			return ReplayResult{}, nil, oErr
 		}
 		wallElapsed := time.Since(s.t0Start).Seconds()
 		if s.hasWallCap() && wallElapsed >= *s.maxRunSeconds {
 			if err := s.observeProgress(ctx); err != nil {
-				return ReplayResult{}, s.nodeTimelines, err
+				if isGracefulInterrupt(err) {
+					break
+				}
+				return ReplayResult{}, nil, err
 			}
 			s.printStatus(ctx, "run duration reached")
-			s.stopReason = "duration_reached"
+			s.stopReason = StopReasonDurationReached
 			break
 		}
 
 		if s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= wallElapsed {
 			var deferredInfra []mkHeapEntry[ScheduledInfraEvent]
 			ranAny := false
+			interrupted := false
 			for !checkSig() && s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= wallElapsed {
 				ent := s.infraHeap.PopItem()
 				resched, err := s.executeInfraEvent(ctx, ent.ClusterKey, ent.Event, wallElapsed)
 				if err != nil {
-					return ReplayResult{}, s.nodeTimelines, err
+					if isGracefulInterrupt(err) {
+						interrupted = true
+						break
+					}
+					return ReplayResult{}, nil, err
 				}
 				if resched != nil {
 					deferredInfra = append(deferredInfra, mkHeapEntry[ScheduledInfraEvent]{TargetWallOffsetSec: resched.TargetWallOffsetSec, ClusterKey: ent.ClusterKey, Seq: ent.Seq, Event: *resched})
@@ -181,6 +207,9 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			for _, d := range deferredInfra {
 				s.infraHeap.PushItem(d)
 			}
+			if interrupted {
+				break
+			}
 			if ranAny {
 				continue
 			}
@@ -188,7 +217,10 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 
 		drainedDef, err := s.drainDeferredOfflineDeletes(ctx, wallElapsed, "", nil)
 		if err != nil {
-			return ReplayResult{}, s.nodeTimelines, err
+			if isGracefulInterrupt(err) {
+				break
+			}
+			return ReplayResult{}, nil, err
 		}
 		if drainedDef {
 			continue
@@ -201,6 +233,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			}
 			var heldDels []mkHeapEntry[ScheduledWorkflowDeletion]
 			ranDel := false
+			interrupted := false
 			for !checkSig() && s.deleteHeap.Len() > 0 && s.deleteHeap.Peek().TargetWallOffsetSec <= wallElapsed+1e-9 {
 				ent := s.deleteHeap.PopItem()
 				if deleteHeldBehindMKCreate(ent.ClusterKey, ent.Event, overdue) {
@@ -208,13 +241,20 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 					continue
 				}
 				if err := s.executeDelete(ctx, ent.ClusterKey, ent.Event, wallElapsed, nil); err != nil {
-					return ReplayResult{}, s.nodeTimelines, err
+					if isGracefulInterrupt(err) {
+						interrupted = true
+						break
+					}
+					return ReplayResult{}, nil, err
 				}
 				ranDel = true
 				break
 			}
 			for _, hd := range heldDels {
 				s.deleteHeap.PushItem(hd)
+			}
+			if interrupted {
+				break
 			}
 			if ranDel {
 				continue
@@ -231,6 +271,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		}
 
 		ranCreate := false
+		interruptedCreate := false
 		for _, key := range sortedMapKeys(s.createHeaps) {
 			h := s.createHeaps[key]
 			if h.Len() == 0 || wallElapsed < s.fifoGateByCluster[key] {
@@ -259,10 +300,17 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 					break
 				}
 				if err := s.createBatch(ctx, key, batch, wallElapsed); err != nil {
-					return ReplayResult{}, s.nodeTimelines, err
+					if isGracefulInterrupt(err) {
+						interruptedCreate = true
+						break
+					}
+					return ReplayResult{}, nil, err
 				}
 				ranCreate = true
 			}
+		}
+		if interruptedCreate {
+			break
 		}
 		if ranCreate {
 			continue
@@ -283,19 +331,16 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		duePoll := hasActiveWork && !now.Before(nextPollAt)
 		if dueStatus || duePoll {
 			if err := s.observeProgress(ctx); err != nil {
-				return ReplayResult{}, s.nodeTimelines, err
+				if isGracefulInterrupt(err) {
+					break
+				}
+				return ReplayResult{}, nil, err
 			}
 			if dueStatus {
 				s.printStatus(ctx, "")
-				stStep := time.Duration(s.statusIntervalSec * float64(time.Second))
-				for !nextStatusAt.After(now) {
-					nextStatusAt = nextStatusAt.Add(stStep)
-				}
+				nextStatusAt = advanceScheduleDeadline(nextStatusAt, now, time.Duration(s.statusIntervalSec*float64(time.Second)))
 			}
-			pStep := time.Duration(s.pollIntervalSec * float64(time.Second))
-			for !nextPollAt.After(now) {
-				nextPollAt = nextPollAt.Add(pStep)
-			}
+			nextPollAt = advanceScheduleDeadline(nextPollAt, now, time.Duration(s.pollIntervalSec*float64(time.Second)))
 
 			if allSubmitted && !s.hasInFlightOutages() && !s.hasOnlineDeferredDeletes() &&
 				(!s.waitForCompletion || (s.infraHeap.Len() == 0 && s.allWorkloadsFinished())) {
@@ -374,14 +419,49 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		sigGuard.Sleep(sleepDur)
 	}
 
+	// Cancel and join all background outage goroutines BEFORE building immutable snapshots
+	// so callers can read OutageReport and nodeTimelines with zero race risk.
+	joinOutages()
+
+	report := s.health.Report()
+	if opts.OfflineWorkers != nil {
+		clear(opts.OfflineWorkers)
+		maps.Copy(opts.OfflineWorkers, report.OfflineWorkers)
+	}
+	if opts.UnreachableWorkers != nil {
+		clear(opts.UnreachableWorkers)
+		maps.Copy(opts.UnreachableWorkers, report.UnreachableWorkers)
+	}
+	if opts.WorkerOutageEpochs != nil {
+		clear(opts.WorkerOutageEpochs)
+		maps.Copy(opts.WorkerOutageEpochs, report.WorkerOutageEpochs)
+	}
+	if opts.WorkerOutageIntervals != nil {
+		clear(opts.WorkerOutageIntervals)
+		maps.Copy(opts.WorkerOutageIntervals, report.WorkerOutageIntervals)
+	}
+	if opts.CachedSnapshots != nil {
+		clear(opts.CachedSnapshots)
+		maps.Copy(opts.CachedSnapshots, report.CachedSnapshots)
+	}
+
+	timelinesCopy := make(map[string][]map[string]any, len(s.nodeTimelines))
+	for k, tl := range s.nodeTimelines {
+		timelinesCopy[k] = append([]map[string]any(nil), tl...)
+	}
+
 	if s.skippedCount > 0 && s.out != nil {
 		fmt.Fprintf(s.out, "  ! %d workflow(s) were not created because their worker cluster was down.\n", s.skippedCount)
 	}
 	stopReason := s.stopReason
 	sigNum := 0
-	if s.stopRequested {
-		stopReason = "interrupted"
-		sigNum = s.receivedSig
+	s.stateMu.Lock()
+	stopped := s.stopRequested
+	recSig := s.receivedSig
+	s.stateMu.Unlock()
+	if stopped {
+		stopReason = StopReasonInterrupted
+		sigNum = recSig
 	}
 	return ReplayResult{
 		StartEpoch:     s.startEpoch,
@@ -390,5 +470,6 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		TotalPods:      s.totalPodsSubmitted,
 		StopReason:     stopReason,
 		SignalNum:      sigNum,
-	}, s.nodeTimelines, nil
+		OutageReport:   report,
+	}, timelinesCopy, nil
 }

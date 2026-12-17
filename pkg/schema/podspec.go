@@ -223,13 +223,19 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 			size = rawSize
 		}
 		leaderTpl := AsMap(lwt["leaderTemplate"])
-		workerTpl := asNonNilMap(lwt["workerTemplate"])
+		workerTpl := AsMap(lwt["workerTemplate"])
 		if len(leaderTpl) > 0 {
+			if len(workerTpl) == 0 {
+				workerTpl = leaderTpl
+			}
 			templates = append(templates,
 				PodTemplateInfo{PodSetName: "leader", Replicas: replicas, Template: leaderTpl},
 				PodTemplateInfo{PodSetName: "worker", Replicas: replicas * max(0, size-1), Template: workerTpl},
 			)
 		} else {
+			if workerTpl == nil {
+				workerTpl = map[string]any{}
+			}
 			templates = append(templates, PodTemplateInfo{PodSetName: "main", Replicas: replicas * size, Template: workerTpl})
 		}
 	}

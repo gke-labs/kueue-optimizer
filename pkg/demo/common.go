@@ -36,8 +36,15 @@ const (
 	DefaultDemoClusterQueue      = "ai-lab-cq"
 	DefaultDemoLocalQueue        = "ai-lab-lq"
 
-	defaultDemoPollInterval = 3 * time.Second
+	defaultDemoPollInterval     = 3 * time.Second
+	defaultSingleCleanupTimeout = 60 * time.Second
 )
+
+type envParseError struct {
+	envVar   string
+	critical bool
+	err      error
+}
 
 // CommonDemoOptions holds options shared between SingleDemoOptions and MultiKueueDemoOptions.
 type CommonDemoOptions struct {
@@ -81,10 +88,13 @@ type CommonDemoOptions struct {
 	HostKubeconfigPath string
 	PromClientFactory  func(ctx context.Context, opts metrics.PrometheusClientOptions) metrics.PromQuerier
 	PollInterval       time.Duration
+	CleanupTimeout     time.Duration
+
+	envErrors []envParseError
 }
 
 func defaultCommonDemoOptions(defaultNodes, defaultJobSets int) CommonDemoOptions {
-	return CommonDemoOptions{
+	c := CommonDemoOptions{
 		WorkloadNamespace:     schema.EnvStr("WORKLOAD_NAMESPACE", DefaultDemoWorkloadNamespace),
 		QueueingMode:          envQueueingMode("StrictFIFO"),
 		FairSharingStrategies: strings.TrimSpace(os.Getenv("FAIR_SHARING_STRATEGIES")),
@@ -98,25 +108,52 @@ func defaultCommonDemoOptions(defaultNodes, defaultJobSets int) CommonDemoOption
 		Cleanup:               schema.EnvBool("CLEANUP", false),
 		CleanupWorkloads:      schema.EnvBool("CLEANUP_WORKLOADS", false),
 		DryRun:                schema.EnvBool("DRY_RUN", false),
-		Nodes:                 envIntOrDefault("NODE_COUNT", defaultNodes),
-		NodeCPU:               envIntOrDefault("NODE_CPU", 4),
-		NodeMemoryGB:          envIntOrDefault("NODE_MEMORY_GB", 16),
-		NodePods:              envIntOrDefault("NODE_PODS", 110),
 		ResourceFlavor:        schema.EnvStr("RESOURCE_FLAVOR_NAME", schema.DefaultFlavorName),
 		ClusterQueue:          schema.EnvStr("CLUSTER_QUEUE_NAME", DefaultDemoClusterQueue),
 		LocalQueue:            schema.EnvStr("LOCAL_QUEUE_NAME", DefaultDemoLocalQueue),
-		JobSets:               envIntOrDefault("JOBSET_COUNT", defaultJobSets),
-		MinPods:               envIntOrDefault("MIN_PODS", 5),
-		MaxPods:               envIntOrDefault("MAX_PODS", 10),
-		MinCPU:                envIntOrDefault("MIN_CPU", 1),
-		MaxCPU:                envIntOrDefault("MAX_CPU", 4),
-		MinMemGB:              envIntOrDefault("MIN_MEM_GB", 4),
-		MaxMemGB:              envIntOrDefault("MAX_MEM_GB", 12),
 		ExecSeconds:           schema.EnvStr("POD_EXECUTION_SECONDS", "10"),
 		Watch:                 schema.EnvBool("WATCH", true),
 		NoCleanup:             schema.EnvBool("NO_CLEANUP", false),
 		PollInterval:          defaultDemoPollInterval,
 	}
+	c.Nodes = c.readEnvInt("NODE_COUNT", defaultNodes, false)
+	c.NodeCPU = c.readEnvInt("NODE_CPU", 4, false)
+	c.NodeMemoryGB = c.readEnvInt("NODE_MEMORY_GB", 16, false)
+	c.NodePods = c.readEnvInt("NODE_PODS", 110, false)
+	c.JobSets = c.readEnvInt("JOBSET_COUNT", defaultJobSets, false)
+	c.MinPods = c.readEnvInt("MIN_PODS", 5, false)
+	c.MaxPods = c.readEnvInt("MAX_PODS", 10, false)
+	c.MinCPU = c.readEnvInt("MIN_CPU", 1, false)
+	c.MaxCPU = c.readEnvInt("MAX_CPU", 4, false)
+	c.MinMemGB = c.readEnvInt("MIN_MEM_GB", 4, false)
+	c.MaxMemGB = c.readEnvInt("MAX_MEM_GB", 12, false)
+	return c
+}
+
+func (c *CommonDemoOptions) readEnvInt(name string, def int, critical bool) int {
+	val, err := schema.EnvInt(name, def)
+	if err != nil {
+		c.envErrors = append(c.envErrors, envParseError{
+			envVar:   name,
+			critical: critical,
+			err:      err,
+		})
+		return def
+	}
+	return val
+}
+
+func (c CommonDemoOptions) checkEnvErrors(cleanupMode bool) error {
+	for _, e := range c.envErrors {
+		if !cleanupMode || e.critical {
+			return e.err
+		}
+	}
+	return nil
+}
+
+func multiKueueCleanupTimeout(numWorkers int) time.Duration {
+	return 60*time.Second + 30*time.Second*time.Duration(max(0, numWorkers))
 }
 
 func (c *CommonDemoOptions) trimCommonStrings() {
@@ -131,13 +168,6 @@ func (c CommonDemoOptions) effectivePollInterval() time.Duration {
 		return c.PollInterval
 	}
 	return defaultDemoPollInterval
-}
-
-func envIntOrDefault(name string, def int) int {
-	if val, err := schema.EnvInt(name, def); err == nil {
-		return val
-	}
-	return def
 }
 
 func envQueueingMode(def string) string {

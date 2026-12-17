@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -171,9 +173,13 @@ func (s *Scraper) deleteGroupWorkloadStateLocked(groupMap map[string]map[string]
 	}
 	if ownerMatchedWl {
 		delete(s.ownerToWorkload, ownerKey)
-		for remWl := range groupMap[ownerKey] {
-			s.ownerToWorkload[ownerKey] = remWl
-			break
+		if rem := groupMap[ownerKey]; len(rem) > 0 {
+			keys := make([]string, 0, len(rem))
+			for remWl := range rem {
+				keys = append(keys, remWl)
+			}
+			sort.Strings(keys)
+			s.ownerToWorkload[ownerKey] = keys[0]
 		}
 	}
 	if len(groupMap[ownerKey]) == 0 {
@@ -326,7 +332,149 @@ func (s *Scraper) resolveDeploymentOwnerForPodWorkload(ns, rawPodName string, wl
 	if err != nil || pod == nil {
 		return "", ""
 	}
-	return s.resolvePodDeploymentOwnerFromPod(getCtx, pod, jobUID, true)
+	return s.resolvePodDeploymentOwnerFromPod(getCtx, pod, podDeploymentOwnerLookup{
+		jobUID:                  jobUID,
+		negativeCacheStandalone: true,
+	})
+}
+
+type podDeploymentOwnerLookup struct {
+	jobUID                  string
+	negativeCacheStandalone bool
+}
+
+func (s *Scraper) resolvePodDeploymentOwnerFromPod(ctx context.Context, pod *corev1.Pod, opts podDeploymentOwnerLookup) (string, string) {
+	if pod == nil || s.kubeClient == nil {
+		return "", ""
+	}
+	if ctx == nil {
+		ctx = s.baseCtx()
+	}
+	jobUID := opts.jobUID
+	podKey := pod.Namespace + "/" + pod.Name
+	var rsOwner, depOwner, depOwnerUID string
+	for _, ref := range pod.OwnerReferences {
+		switch ref.Kind {
+		case "Deployment":
+			depOwner = ref.Name
+			depOwnerUID = string(ref.UID)
+		case "ReplicaSet":
+			rsOwner = ref.Name
+		}
+	}
+	if depOwner == "" && rsOwner == "" && !opts.negativeCacheStandalone {
+		return "", ""
+	}
+	rsKey := pod.Namespace + "/" + rsOwner
+	s.mu.Lock()
+	if dep := s.podToDeployment[podKey]; dep != "" {
+		depUID := s.podToDeploymentUID[podKey]
+		if depUID == "" && jobUID != "" {
+			depUID = jobUID
+		}
+		s.mu.Unlock()
+		return dep, depUID
+	}
+	if s.nonDeploymentPods[podKey] {
+		s.mu.Unlock()
+		return "", ""
+	}
+	if depOwner == "" && rsOwner != "" {
+		if s.nonDeploymentReplicaSets[rsKey] {
+			s.setPodReplicaSetLocked(podKey, pod.Namespace, rsOwner)
+			s.nonDeploymentPods[podKey] = true
+			s.mu.Unlock()
+			return "", ""
+		}
+		depOwner = s.replicaSetToDeployment[rsKey]
+		depOwnerUID = s.replicaSetToDeploymentUID[rsKey]
+	}
+	if depOwner != "" {
+		if depOwnerUID == "" && jobUID != "" {
+			depOwnerUID = jobUID
+		}
+		if depOwnerUID == "" || s.deletedDeploymentUIDs[depOwnerUID] == "" {
+			if rsOwner != "" {
+				s.setReplicaSetDeploymentLocked(rsKey, pod.Namespace, rsOwner, depOwner, depOwnerUID)
+				s.setPodReplicaSetLocked(podKey, pod.Namespace, rsOwner)
+			}
+			s.podToDeployment[podKey] = depOwner
+			if depOwnerUID != "" {
+				s.podToDeploymentUID[podKey] = depOwnerUID
+			}
+		}
+		s.mu.Unlock()
+		return depOwner, depOwnerUID
+	}
+	if rsOwner == "" {
+		s.nonDeploymentPods[podKey] = true
+		s.mu.Unlock()
+		return "", ""
+	}
+	s.mu.Unlock()
+
+	// Invariant: rsOwner != "" (guaranteed by the early return above).
+	// Always cap ReplicaSets.Get at 2s via context.WithTimeout so a longer parent deadline
+	// (such as --duration) cannot leave the GET unbounded; Go takes min(parent, 2s).
+	getCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rs, rsErr := s.kubeClient.AppsV1().ReplicaSets(pod.Namespace).Get(getCtx, rsOwner, metav1.GetOptions{})
+	if rsErr == nil && rs != nil {
+		for _, ref := range rs.OwnerReferences {
+			if ref.Kind == "Deployment" && ref.Name != "" {
+				depOwner = ref.Name
+				depOwnerUID = string(ref.UID)
+				break
+			}
+		}
+	}
+	s.mu.Lock()
+	if depOwner == "" && rsOwner != "" && pod.Labels != nil {
+		if pth := pod.Labels["pod-template-hash"]; pth != "" && strings.HasSuffix(rsOwner, "-"+pth) {
+			candDep := strings.TrimSuffix(rsOwner, "-"+pth)
+			wfKey := "Deployment/" + pod.Namespace + "/" + candDep
+			activeUID := s.activeDeploymentUID[wfKey]
+			uidConflict := jobUID != "" && (s.deletedDeploymentUIDs[jobUID] != "" || (activeUID != "" && jobUID != activeUID))
+			if !uidConflict {
+				if _, tracked := s.workflowStates[wfKey]; tracked || s.deploymentWlStates[wfKey] != nil {
+					depOwner = candDep
+					if jobUID != "" {
+						depOwnerUID = jobUID
+					} else {
+						depOwnerUID = activeUID
+					}
+				}
+			}
+		}
+	}
+	if depOwner != "" && depOwnerUID == "" && jobUID != "" {
+		depOwnerUID = jobUID
+	}
+	if rsOwner != "" {
+		s.setPodReplicaSetLocked(podKey, pod.Namespace, rsOwner)
+	}
+	if depOwner != "" {
+		if depOwnerUID == "" || s.deletedDeploymentUIDs[depOwnerUID] == "" {
+			if rsOwner != "" {
+				s.setReplicaSetDeploymentLocked(rsKey, pod.Namespace, rsOwner, depOwner, depOwnerUID)
+			}
+			s.podToDeployment[podKey] = depOwner
+			if depOwnerUID != "" {
+				s.podToDeploymentUID[podKey] = depOwnerUID
+			}
+		}
+	} else if rsErr == nil || apierrors.IsForbidden(rsErr) {
+		if rsOwner != "" {
+			s.nonDeploymentReplicaSets[rsKey] = true
+		}
+		s.nonDeploymentPods[podKey] = true
+	}
+	s.mu.Unlock()
+	return depOwner, depOwnerUID
+}
+
+func (s *Scraper) ensurePodDeploymentOwnership(ctx context.Context, pod *corev1.Pod) {
+	_, _ = s.resolvePodDeploymentOwnerFromPod(ctx, pod, podDeploymentOwnerLookup{})
 }
 
 type workloadConditionSummary struct {

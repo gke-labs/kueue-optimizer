@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -31,7 +32,16 @@ const (
 	lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 )
 
-var secretKindPattern = regexp.MustCompile(`(?:"kind"\s*:\s*"Secret"|\bkind\s*:\s*Secret\b)`)
+var (
+	secretKindPattern = regexp.MustCompile(
+		`(?:"kind"\s*:\s*"Secret(?:List)?"|\bkind\s*:\s*(?:"Secret(?:List)?"|'Secret(?:List)?'|Secret(?:List)?\b))`,
+	)
+	explicitKindPattern  = regexp.MustCompile(`(?:"kind"\s*:\s*"([^"]+)"|\bkind\s*:\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+)))`)
+	rawStringDataPattern = regexp.MustCompile(`(?m)(?:"stringData"\s*:|\bstringData\s*:)`)
+	rawDataFieldPattern  = regexp.MustCompile(`(?m)(?:"data"\s*:|\bdata\s*:)`)
+	rawTypeFieldPattern  = regexp.MustCompile(`(?m)(?:"type"\s*:|\btype\s*:)`)
+	jsonSecretFieldRe    = regexp.MustCompile(`("(?:data|stringData)"\s*:\s*)(\{[^}]*\}|\{[^\n]*|"[^"]*"|[^\s,\}\]]+)`)
+)
 
 // IsSecretPath returns true if a Kubernetes REST API path targets Secrets.
 func IsSecretPath(path string) bool {
@@ -39,12 +49,31 @@ func IsSecretPath(path string) bool {
 	return strings.HasSuffix(clean, "/secrets") || strings.Contains(clean, "/secrets/")
 }
 
+func isSecretShapedMap(doc map[string]any) bool {
+	if doc == nil {
+		return false
+	}
+	kind := schema.AsString(doc["kind"])
+	if kind == "Secret" {
+		return true
+	}
+	if kind != "" {
+		return false
+	}
+	if _, hasStringData := doc["stringData"]; hasStringData {
+		return true
+	}
+	_, hasData := doc["data"]
+	_, hasType := doc["type"]
+	return hasData && hasType
+}
+
 func redactSecretMap(doc map[string]any, forceSecret bool) map[string]any {
 	if doc == nil {
 		return nil
 	}
 	kind := schema.AsString(doc["kind"])
-	if kind == "List" || strings.HasSuffix(kind, "List") {
+	if kind == "" || kind == "List" || strings.HasSuffix(kind, "List") {
 		if items := schema.AsSlice(doc["items"]); items != nil {
 			itemForceSecret := forceSecret || kind == "SecretList"
 			out := maps.Clone(doc)
@@ -60,7 +89,7 @@ func redactSecretMap(doc map[string]any, forceSecret bool) map[string]any {
 			return out
 		}
 	}
-	if !forceSecret && kind != "Secret" {
+	if !forceSecret && !isSecretShapedMap(doc) {
 		return doc
 	}
 
@@ -142,28 +171,147 @@ func RedactObjForLogging(obj any, path string, forceSecret bool) any {
 			}
 		}
 		return out
+	case *corev1.Secret:
+		if tv == nil {
+			return nil
+		}
+		return redactMarshaledObject(tv, path, true)
+	case corev1.Secret:
+		return redactMarshaledObject(tv, path, true)
+	case *corev1.SecretList:
+		if tv == nil {
+			return nil
+		}
+		return redactMarshaledObject(tv, path, true)
+	case corev1.SecretList:
+		return redactMarshaledObject(tv, path, true)
 	case []byte:
 		return redactTextToStructuredOrString(string(tv), isSecPath)
 	case string:
 		return redactTextToStructuredOrString(tv, isSecPath)
 	default:
-		raw, err := json.Marshal(tv)
-		if err == nil {
-			var decoded any
-			if json.Unmarshal(raw, &decoded) == nil {
-				switch d := decoded.(type) {
-				case map[string]any:
-					return redactSecretMap(d, isSecPath)
-				case []any:
-					return RedactObjForLogging(d, path, isSecPath)
-				}
+		return redactMarshaledObject(tv, path, isSecPath)
+	}
+}
+
+func redactMarshaledObject(obj any, path string, isSecPath bool) any {
+	raw, err := json.Marshal(obj)
+	if err == nil {
+		var decoded any
+		if json.Unmarshal(raw, &decoded) == nil {
+			switch d := decoded.(type) {
+			case map[string]any:
+				return redactSecretMap(d, isSecPath)
+			case []any:
+				return RedactObjForLogging(d, path, isSecPath)
 			}
 		}
-		if isSecPath {
-			return redactedSecretPayload
-		}
-		return obj
 	}
+	if isSecPath {
+		return redactedSecretPayload
+	}
+	return obj
+}
+
+func hasExplicitNonSecretKind(text string) bool {
+	matches := explicitKindPattern.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return false
+	}
+	for _, m := range matches {
+		k := m[1]
+		if k == "" {
+			k = m[2]
+		}
+		if k == "" {
+			k = m[3]
+		}
+		if k == "" {
+			k = m[4]
+		}
+		if k == "Secret" || k == "SecretList" {
+			return false
+		}
+	}
+	return true
+}
+
+func isUnparseableSecretText(text string) bool {
+	if secretKindPattern.MatchString(text) {
+		return true
+	}
+	if rawStringDataPattern.MatchString(text) {
+		return true
+	}
+	if !hasExplicitNonSecretKind(text) && rawDataFieldPattern.MatchString(text) && rawTypeFieldPattern.MatchString(text) {
+		return true
+	}
+	return false
+}
+
+// redactUnparseableSecretFields scrubs data:/stringData: values in raw malformed
+// YAML or JSON-like Secret text so partial payloads never leak credentials.
+func redactUnparseableSecretFields(text string) (string, bool) {
+	if !isUnparseableSecretText(text) {
+		return text, false
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, len(lines))
+	inSecretBlock := false
+	blockIndent := 0
+	redactedAny := false
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+
+		if inSecretBlock {
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				out[i] = line
+				continue
+			}
+			if indent > blockIndent {
+				prefix := line[:indent]
+				if colonIdx := strings.IndexByte(trimmed, ':'); colonIdx > 0 {
+					out[i] = prefix + trimmed[:colonIdx+1] + " " + redactedPlaceholder
+				} else {
+					out[i] = prefix + redactedPlaceholder
+				}
+				redactedAny = true
+				continue
+			}
+			inSecretBlock = false
+		}
+
+		// Handle JSON-style "data": {...} / "stringData": {...} fragments on a line.
+		if jsonSecretFieldRe.MatchString(line) {
+			out[i] = jsonSecretFieldRe.ReplaceAllString(line, "${1}"+redactedPlaceholder)
+			redactedAny = true
+			continue
+		}
+
+		// Handle YAML-style data: / stringData: keys (block or inline flow/value).
+		if strings.HasPrefix(trimmed, "data:") || strings.HasPrefix(trimmed, "stringData:") {
+			colonIdx := strings.IndexByte(line, ':')
+			rest := strings.TrimSpace(line[colonIdx+1:])
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				out[i] = line
+				inSecretBlock = true
+				blockIndent = indent
+			} else {
+				out[i] = line[:colonIdx+1] + " " + redactedPlaceholder
+				redactedAny = true
+			}
+			continue
+		}
+
+		out[i] = line
+	}
+
+	if !redactedAny {
+		return redactedSecretPayload, true
+	}
+	return strings.Join(out, "\n"), true
 }
 
 func redactTextToStructuredOrString(text string, isSecPath bool) any {
@@ -204,6 +352,9 @@ func redactTextToStructuredOrString(text string, isSecPath bool) any {
 	if isSecPath || secretKindPattern.MatchString(stripped) {
 		return redactedSecretPayload
 	}
+	if scrubbed, ok := redactUnparseableSecretFields(text); ok {
+		return scrubbed
+	}
 	return text
 }
 
@@ -229,7 +380,8 @@ func DescribeK8sObjHeader(obj any) string {
 	return schema.DescribeK8sObjHeader(obj)
 }
 
-// FormatObjAsYAML renders an arbitrary Go object as clean, Kubernetes-key-ordered YAML.
+// FormatObjAsYAML renders an arbitrary Go object as clean, Kubernetes-key-ordered YAML,
+// defensively scrubbing Secret data before formatting.
 func FormatObjAsYAML(obj any) string {
 	if obj == nil {
 		return ""
@@ -237,7 +389,11 @@ func FormatObjAsYAML(obj any) string {
 	if s, ok := obj.(string); ok {
 		return s
 	}
-	return strings.TrimRight(schema.ObjToPrettyYAML(obj), "\n")
+	safe := RedactObjForLogging(obj, "", false)
+	if s, ok := safe.(string); ok {
+		return s
+	}
+	return strings.TrimRight(schema.ObjToPrettyYAML(safe), "\n")
 }
 
 // FormatAPIError builds a detailed Kubernetes API error message containing parsed Status
@@ -273,10 +429,10 @@ func FormatAPIError(operation, path string, status int, data []byte, obj, server
 					statusLines = append(statusLines, fmt.Sprintf("  Cause  : %s%s: %s", fieldPrefix, cReason, cMsg))
 				}
 			}
-		} else if IsSecretPath(path) || schema.AsString(errJSON["kind"]) == "Secret" || schema.AsString(errJSON["kind"]) == "SecretList" {
+		} else if IsSecretPath(path) || isSecretShapedMap(errJSON) || schema.AsString(errJSON["kind"]) == "SecretList" {
 			displayErr = RedactRawTextForLogging(rawErr, path, false)
 		}
-	} else if rawErr != "" && (IsSecretPath(path) || secretKindPattern.MatchString(rawErr)) {
+	} else if rawErr != "" && (IsSecretPath(path) || isUnparseableSecretText(rawErr)) {
 		displayErr = RedactRawTextForLogging(rawErr, path, false)
 	}
 

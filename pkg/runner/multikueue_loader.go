@@ -105,11 +105,11 @@ func iterMultiKueueClusterInfraEvents(infraPath string) ([]map[string]any, error
 				}
 			}
 			if strings.Contains(trimmed, "MultiKueueCluster") {
-				var ev map[string]any
-				if err := json.Unmarshal([]byte(trimmed), &ev); err != nil {
+				var raw any
+				if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
 					return nil, err
 				}
-				if ev != nil {
+				if ev, ok := raw.(map[string]any); ok && ev != nil {
 					events = append(events, ev)
 				}
 			}
@@ -131,7 +131,7 @@ type discoveredWorkerDir struct {
 }
 
 func discoverClusterDirs(scenarioDir string, mgrInfraEvents []map[string]any) (string, []discoveredWorkerDir, error) {
-	resolved, err := filepath.Abs(scenarioDir)
+	resolved, err := resolveRealPath(scenarioDir)
 	if err != nil {
 		return "", nil, err
 	}

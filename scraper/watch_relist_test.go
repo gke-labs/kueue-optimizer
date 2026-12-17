@@ -75,7 +75,7 @@ func TestPodRelistAfter410ReconcilesStandaloneDeletionAndRecreate(t *testing.T) 
 			wfEvs := readWorkflowEvents(t, s)
 			wantWfTypes := []EventType{EventNew, EventDeleted, EventNew}
 			if len(wfEvs) != len(wantWfTypes) {
-				t.Fatalf("workflows.json got %d events, want %d: %+v", len(wfEvs), len(wantWfTypes), wfEvs)
+				t.Fatalf("workflows.json got %d events, want %d:\n%s", len(wfEvs), len(wantWfTypes), dumpEvents(t, wfEvs))
 			}
 			for i, want := range wantWfTypes {
 				if wfEvs[i].EventType != want {
@@ -86,7 +86,7 @@ func TestPodRelistAfter410ReconcilesStandaloneDeletionAndRecreate(t *testing.T) 
 			infEvs := readInfraEvents(t, s)
 			wantInfTypes := []EventType{EventNew, EventDeleted, EventNew}
 			if len(infEvs) != len(wantInfTypes) {
-				t.Fatalf("infra.json got %d events, want %d: %+v", len(infEvs), len(wantInfTypes), infEvs)
+				t.Fatalf("infra.json got %d events, want %d:\n%s", len(infEvs), len(wantInfTypes), dumpEvents(t, infEvs))
 			}
 			for i, want := range wantInfTypes {
 				if infEvs[i].EventType != want {
@@ -115,7 +115,7 @@ func TestStaleListDoesNotOverwriteNewerWatchState(t *testing.T) {
 
 		evs := readInfraEvents(t, s)
 		if len(evs) != 2 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted {
-			t.Fatalf("expected strictly [New, Deleted] for p1, got %d events: %+v", len(evs), evs)
+			t.Fatalf("expected strictly [New, Deleted] for p1, got %d events:\n%s", len(evs), dumpEvents(t, evs))
 		}
 	})
 
@@ -137,7 +137,7 @@ func TestStaleListDoesNotOverwriteNewerWatchState(t *testing.T) {
 
 		evs := readInfraEvents(t, s)
 		if len(evs) != 3 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted || evs[2].EventType != EventNew {
-			t.Fatalf("expected strictly [New n1, Deleted n1, New n2], got %d events: %+v", len(evs), evs)
+			t.Fatalf("expected strictly [New n1, Deleted n1, New n2], got %d events:\n%s", len(evs), dumpEvents(t, evs))
 		}
 		s.mu.Lock()
 		_, n1Cached := s.infraCache["Node"]["n1"]
@@ -177,10 +177,17 @@ func TestStaleListDoesNotOverwriteNewerWatchState(t *testing.T) {
 			return false, nil, nil
 		})
 
-		s := newTestScraper(t, Config{Interval: 15 * time.Millisecond}, kubeClient, nil, nil)
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Millisecond)
-		defer cancel()
-		if err := s.Run(ctx); err != nil {
+		s := newTestScraper(t, Config{
+			Interval:           15 * time.Millisecond,
+			DisableKueueConfig: true,
+		}, kubeClient, nil, nil)
+		stop := startScraperAndWaitReady(t, s)
+		waitFor(t, 5*time.Second, "at least 2 periodic RuntimeClass list ticks", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return rcListCount >= 3
+		})
+		if err := stop(); err != nil {
 			t.Fatalf("Run returned unexpected error: %v", err)
 		}
 
@@ -252,7 +259,7 @@ func TestRelistPodsAtEmptyClusterAndUIDReplacement(t *testing.T) {
 
 		evs := readInfraEvents(t, s)
 		if len(evs) != 3 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted || evs[2].EventType != EventNew {
-			t.Fatalf("expected strictly [New(uid-1), Deleted(uid-1), New(uid-2)], got %d events: %+v", len(evs), evs)
+			t.Fatalf("expected strictly [New(uid-1), Deleted(uid-1), New(uid-2)], got %d events:\n%s", len(evs), dumpEvents(t, evs))
 		}
 		s.mu.Lock()
 		st := s.podStates["ai-lab/worker-0"]
@@ -310,7 +317,7 @@ func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
 	sPod2.scrapeScheduledAndRunningPodsWithSnapshot(context.Background(), t0, firstNotice.Add(time.Second), 0, []corev1.Pod{*termPod})
 	podEvs := readInfraEvents(t, sPod2)
 	if len(podEvs) != 2 || podEvs[1].EventType != EventDeleted {
-		t.Fatalf("expected [New, Deleted] for clamped pod, got %+v", podEvs)
+		t.Fatalf("expected [New, Deleted] for clamped pod, got:\n%s", dumpEvents(t, podEvs))
 	}
 	if podEvs[1].Timestamp.Before(firstNotice) {
 		t.Errorf("expected EventDeleted timestamp >= firstNoticeTime (%v), got %v", firstNotice, podEvs[1].Timestamp)
@@ -347,7 +354,7 @@ func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
 	sRelist.handleStandalonePodWorkflowEventAt(watch.Added, trackedPodDone, t0.Add(10*time.Second), true)
 	relistWfEvs := readWorkflowEvents(t, sRelist)
 	if len(relistWfEvs) != 2 || relistWfEvs[1].EventType != EventUpdate {
-		t.Errorf("expected relist of already-tracked terminal standalone Pod to emit Update, got %+v", relistWfEvs)
+		t.Errorf("expected relist of already-tracked terminal standalone Pod to emit Update, got:\n%s", dumpEvents(t, relistWfEvs))
 	}
 
 	// 4. Residual map cleanup (clearDeploymentOwnershipLocked, clearLWSOwnershipLocked, child ownerToWorkload, RS relist, preFinishedWorkloads).
@@ -423,7 +430,7 @@ func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
 	), t0.Add(time.Second))
 	nanEvs := readExecEvents(t, sNaN)
 	if len(nanEvs) != 1 || nanEvs[0].Payload.TrueDurationSeconds != nil || nanEvs[0].Payload.MissingDurationMultiplier != nil {
-		t.Errorf("expected NaN/+Inf annotations ignored and Admitted event emitted cleanly, got %+v", nanEvs)
+		t.Errorf("expected NaN/+Inf annotations ignored and Admitted event emitted cleanly, got:\n%s", dumpEvents(t, nanEvs))
 	}
 
 	// 6. orderedLogWriter advances sequence cleanly when committing an empty/nil batch (no deadlock).
@@ -469,7 +476,7 @@ func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
 
 		evs := readWorkflowEvents(t, s)
 		if len(evs) != 3 {
-			t.Fatalf("expected [New(uid-1), Deleted(uid-1), New(uid-2)], got %d: %+v", len(evs), evs)
+			t.Fatalf("expected [New(uid-1), Deleted(uid-1), New(uid-2)], got %d:\n%s", len(evs), dumpEvents(t, evs))
 		}
 		if evs[1].EventType != EventDeleted || evs[2].EventType != EventNew {
 			t.Fatalf("expected Deleted then New on UID replacement, got [%s, %s]", evs[1].EventType, evs[2].EventType)
@@ -478,7 +485,7 @@ func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
 			t.Errorf("new incarnation creationTime = %v, want %v", evs[2].Payload.CreationTime.Time, t0.Add(30*time.Second))
 		}
 		if evs[2].Payload.AssignedClusterName != "" || evs[2].Payload.WorkloadName != "" {
-			t.Errorf("old linkMeta leaked into new UID incarnation: %+v", evs[2].Payload)
+			t.Errorf("old linkMeta leaked into new UID incarnation:\n%s", dumpEvents(t, evs[2].Payload))
 		}
 	})
 
@@ -633,7 +640,7 @@ func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
 
 		evs := readInfraMaps(t, s)
 		if len(evs) != 2 || evs[0]["eventType"] != string(EventNew) || evs[1]["eventType"] != string(EventUpdate) {
-			t.Fatalf("expected [New, Update] across heartbeat+cordon, got %d: %+v", len(evs), evs)
+			t.Fatalf("expected [New, Update] across heartbeat+cordon, got %d:\n%s", len(evs), dumpEvents(t, evs))
 		}
 	})
 }

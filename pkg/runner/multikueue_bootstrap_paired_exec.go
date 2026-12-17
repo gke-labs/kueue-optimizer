@@ -449,13 +449,13 @@ func bootstrapMultiKueueInitialWorkloads(
 		err      error
 	}
 	wOuts := make([]wOut, len(workerNames))
-	runParallel(len(workerNames), min(24, len(workerNames)), func(i int) {
+	runParallel(ctx, len(workerNames), min(24, len(workerNames)), func(c context.Context, i int) {
 		wName := workerNames[i]
 		var cb func([][2]string)
 		if onWorkerHeldPods != nil {
 			cb = func(pods [][2]string) { onWorkerHeldPods(wName, pods) }
 		}
-		hp, tk, err := bootstrapWorkerT0Links(ctx, federation.Workers[wName], mkBundle.Workers[wName], itemsByWorker[wName], refEpoch, timeout, cb, errOut)
+		hp, tk, err := bootstrapWorkerT0Links(c, federation.Workers[wName], mkBundle.Workers[wName], itemsByWorker[wName], refEpoch, timeout, cb, errOut)
 		wOuts[i] = wOut{heldPods: hp, tplKeys: tk, err: err}
 	})
 	for _, wo := range wOuts {

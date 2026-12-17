@@ -183,6 +183,8 @@ func (s *multiKueueReplaySession) probeVanishedUnseenWorkflows(ctx context.Conte
 	}
 }
 
+const maxConsecutiveMgrPollFailures = 10
+
 func (s *multiKueueReplaySession) observeProgress(ctx context.Context) error {
 	now := time.Now()
 	wallElapsed := now.Sub(s.t0Start).Seconds()
@@ -210,9 +212,9 @@ func (s *multiKueueReplaySession) observeProgress(ctx context.Context) error {
 		err error
 	}
 	results := make([]pollRes, len(targets))
-	runParallel(len(targets), max(1, len(targets)), func(i int) {
+	runParallel(ctx, len(targets), max(1, len(targets)), func(c context.Context, i int) {
 		t := targets[i]
-		obs, err := pollWorkloadsDetailed(ctx, s.chambers[t.key], t.prog.Namespaces, t.isWorker, 5*time.Second)
+		obs, err := pollWorkloadsDetailed(c, s.chambers[t.key], t.prog.Namespaces, t.isWorker, 5*time.Second)
 		results[i] = pollRes{obs: obs, err: err}
 	})
 
@@ -220,21 +222,30 @@ func (s *multiKueueReplaySession) observeProgress(ctx context.Context) error {
 	for i, t := range targets {
 		r := results[i]
 		if r.err != nil {
-			if !t.isWorker {
-				return r.err
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
 			}
-			s.stateMu.Lock()
-			firstUnreach := !s.unreachableWorkers[t.key]
-			s.unreachableWorkers[t.key] = true
-			s.stateMu.Unlock()
+			if !t.isWorker {
+				s.mgrPollFailures++
+				if s.mgrPollFailures < maxConsecutiveMgrPollFailures {
+					if s.mgrPollFailures == 1 && s.errOut != nil {
+						fmt.Fprintf(s.errOut, "  ! WARNING: management Workload poll error (will retry): %v\n", r.err)
+					}
+					continue
+				}
+				return fmt.Errorf("management Workload poll failed %d consecutive times: %w", s.mgrPollFailures, r.err)
+			}
+			firstUnreach := s.health.MarkUnreachable(t.key)
 			if firstUnreach && s.out != nil {
 				fmt.Fprintf(s.out, "  ! Worker '%s' is unreachable for progress polling: %v\n", t.key, r.err)
 			}
 			continue
 		}
-		s.stateMu.Lock()
-		delete(s.unreachableWorkers, t.key)
-		s.stateMu.Unlock()
+		if !t.isWorker {
+			s.mgrPollFailures = 0
+		} else {
+			s.health.ClearUnreachable(t.key)
+		}
 		polledRaw[t.key] = r.obs.RawWorkloads
 		t.prog.Observe(r.obs.Finished, r.obs.WorkloadByOwner, r.obs.Present, now)
 		s.probeVanishedUnseenWorkflows(ctx, t.key, t.prog, now, t.isWorker)
@@ -290,9 +301,9 @@ func (s *multiKueueReplaySession) observeProgress(ctx context.Context) error {
 		}
 	}
 	if len(activeTplWorkers) > 0 {
-		runParallel(len(activeTplWorkers), len(activeTplWorkers), func(i int) {
+		runParallel(ctx, len(activeTplWorkers), len(activeTplWorkers), func(c context.Context, i int) {
 			w := activeTplWorkers[i]
-			stripPostT0TemplateHoldsOnWorker(ctx, s.chambers[w], s.progress[w].Namespaces, 5*time.Second)
+			stripPostT0TemplateHoldsOnWorker(c, s.chambers[w], s.progress[w].Namespaces, 5*time.Second)
 		})
 	}
 	return nil

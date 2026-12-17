@@ -55,7 +55,7 @@ func TestNonKueueFilteringWatchRelistAndStalePodListProtection(t *testing.T) {
 	wfEvs := readWorkflowEvents(t, scraper)
 	if len(wfEvs) != 2 || wfEvs[0].EventType != EventNew || wfEvs[0].Payload.Name != "kueue-job-1" ||
 		wfEvs[1].EventType != EventDeleted || wfEvs[1].Payload.Name != "kueue-job-1" {
-		t.Fatalf("expected strictly [New(kueue-job-1), Deleted(kueue-job-1)], got %+v", wfEvs)
+		t.Fatalf("expected strictly [New(kueue-job-1), Deleted(kueue-job-1)], got:\n%s", dumpEvents(t, wfEvs))
 	}
 
 	// 3. Real-time Pod watch emits New immediately, and a stale periodic Pods().List() snapshot taken
@@ -69,7 +69,7 @@ func TestNonKueueFilteringWatchRelistAndStalePodListProtection(t *testing.T) {
 
 	infEvs := readInfraEvents(t, scraper)
 	if len(infEvs) != 1 || infEvs[0].EventType != EventNew {
-		t.Fatalf("expected real-time Pod New with zero false Deleted from stale list, got %+v", infEvs)
+		t.Fatalf("expected real-time Pod New with zero false Deleted from stale list, got:\n%s", dumpEvents(t, infEvs))
 	}
 }
 
@@ -548,7 +548,7 @@ func TestUnlabeledDeploymentPendingStateWithManageJobsWithoutQueueName(t *testin
 		t.Helper()
 		evs := readWorkflowEvents(t, s)
 		if len(evs) != 1 || evs[0].EventType != EventNew {
-			t.Fatalf("expected exactly one New Deployment event, got %+v", evs)
+			t.Fatalf("expected exactly one New Deployment event, got:\n%s", dumpEvents(t, evs))
 		}
 		return evs[0].WorkloadState
 	}

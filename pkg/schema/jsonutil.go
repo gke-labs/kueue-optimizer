@@ -289,15 +289,44 @@ func (o OrderedObj) MarshalJSON() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func isDecimalIntString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		if len(s) == 1 {
+			return false
+		}
+		i = 1
+	}
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseJSONNumber(num json.Number) any {
 	s := num.String()
 	if !strings.ContainsAny(s, ".eE") {
 		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
 			return n
 		}
+		// Keep exact json.Number text for integers outside [math.MinInt64, math.MaxInt64]
+		// so YAML serialization and downstream callers do not overflow int64 or lose digits.
+		if isDecimalIntString(s) {
+			return num
+		}
 	}
 	if f, err := strconv.ParseFloat(s, 64); err == nil {
-		return f
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f
+		}
+		return num
+	} else if errors.Is(err, strconv.ErrRange) {
+		return num
 	}
 	return s
 }
@@ -316,6 +345,7 @@ func decodeOrderedFromToken(dec *json.Decoder, tok json.Token) (any, error) {
 		switch v {
 		case '{':
 			obj := make(OrderedObj, 0)
+			indexByKey := make(map[string]int)
 			for dec.More() {
 				kTok, err := dec.Token()
 				if err != nil {
@@ -329,7 +359,12 @@ func decodeOrderedFromToken(dec *json.Decoder, tok json.Token) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				obj.Set(key, val)
+				if idx, exists := indexByKey[key]; exists {
+					obj[idx].Value = val
+				} else {
+					indexByKey[key] = len(obj)
+					obj = append(obj, KV{Key: key, Value: val})
+				}
 			}
 			endTok, err := dec.Token()
 			if err != nil {

@@ -38,23 +38,23 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-// PKIPrivateKeys contains PKI file names that carry secret material and must be stored with mode 0600.
-var PKIPrivateKeys = map[string]bool{
-	"ca.key":              true,
-	"admin.key":           true,
-	"kubeconfig":          true,
-	"external-kubeconfig": true,
-	"token.csv":           true,
-}
-
 var (
 	caBundleYAMLRe = regexp.MustCompile(`(caBundle:\s*)[A-Za-z0-9+/=_]+`)
 	caBundleJSONRe = regexp.MustCompile(`("caBundle":\s*")[A-Za-z0-9+/=_]+(")`)
 )
 
+func isPKIPrivateKey(key string) bool {
+	switch key {
+	case "ca.key", "admin.key", "kubeconfig", "external-kubeconfig", "token.csv":
+		return true
+	default:
+		return false
+	}
+}
+
 // PKIFileMode returns 0600 for private keys/kubeconfigs/tokens and 0644 for public certificates.
 func PKIFileMode(key string) os.FileMode {
-	if PKIPrivateKeys[key] {
+	if isPKIPrivateKey(key) {
 		return 0o600
 	}
 	return 0o644
@@ -211,13 +211,6 @@ func GenerateAdhocPKI(chamberNamespace, targetPKIDir string, extraSANs []string)
 		validatedExtra = append(validatedExtra, valid)
 	}
 
-	if err := os.MkdirAll(targetPKIDir, 0o700); err != nil {
-		return fmt.Errorf("create PKI directory %q: %w", targetPKIDir, err)
-	}
-	if err := os.Chmod(targetPKIDir, 0o700); err != nil {
-		return fmt.Errorf("chmod PKI directory %q: %w", targetPKIDir, err)
-	}
-
 	now := time.Now().UTC()
 	notBefore := now.Add(-5 * time.Minute)
 	notAfter := now.Add(3650 * 24 * time.Hour)
@@ -324,38 +317,59 @@ func GenerateAdhocPKI(chamberNamespace, targetPKIDir string, extraSANs []string)
 	return writePKIFilesAtomic(targetPKIDir, files)
 }
 
+// writePKIFilesAtomic stages all PKI files into a sibling temporary directory (mode 0700)
+// and swaps it into place as a single atomic directory rename when targetPKIDir is absent or empty.
+// If targetPKIDir already exists and is non-empty, it falls back to deterministic per-file atomic renames.
 func writePKIFilesAtomic(targetPKIDir string, files map[string][]byte) error {
-	if err := os.MkdirAll(targetPKIDir, 0o700); err != nil {
-		return fmt.Errorf("create PKI directory %q: %w", targetPKIDir, err)
-	}
-	if err := os.Chmod(targetPKIDir, 0o700); err != nil {
-		return fmt.Errorf("chmod PKI directory %q: %w", targetPKIDir, err)
+	cleanTarget := filepath.Clean(targetPKIDir)
+	parentDir := filepath.Dir(cleanTarget)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return fmt.Errorf("create PKI parent directory %q: %w", parentDir, err)
 	}
 
-	type stagedFile struct {
-		tmpPath string
-		dstPath string
+	stageDir, err := os.MkdirTemp(parentDir, ".pki-stage-*")
+	if err != nil {
+		return fmt.Errorf("create PKI staging directory in %q: %w", parentDir, err)
 	}
-	staged := make([]stagedFile, 0, len(files))
-	cleanupAll := func() {
-		for _, sf := range staged {
-			_ = os.Remove(sf.tmpPath)
+	defer func() {
+		if stageDir != "" {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+	if err := os.Chmod(stageDir, 0o700); err != nil {
+		return fmt.Errorf("chmod PKI staging directory %q: %w", stageDir, err)
+	}
+
+	keys := schema.SortedKeys(files)
+	for _, key := range keys {
+		tmpPath, sErr := stageTempFile(stageDir, key, files[key], PKIFileMode(key))
+		if sErr != nil {
+			return sErr
+		}
+		if rErr := os.Rename(tmpPath, filepath.Join(stageDir, key)); rErr != nil {
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("stage PKI file %q: %w", key, rErr)
 		}
 	}
 
-	for key, rawBytes := range files {
-		tmpPath, err := stageTempFile(targetPKIDir, key, rawBytes, PKIFileMode(key))
-		if err != nil {
-			cleanupAll()
-			return err
-		}
-		staged = append(staged, stagedFile{tmpPath: tmpPath, dstPath: filepath.Join(targetPKIDir, key)})
+	// Single atomic directory swap when targetPKIDir does not exist or is an empty directory.
+	if err := os.Rename(stageDir, cleanTarget); err == nil {
+		stageDir = ""
+		return nil
 	}
 
-	for _, sf := range staged {
-		if err := os.Rename(sf.tmpPath, sf.dstPath); err != nil {
-			cleanupAll()
-			return fmt.Errorf("rename staged PKI file %q: %w", sf.dstPath, err)
+	// Target already exists and is non-empty: perform per-file atomic renames in deterministic key order.
+	if err := os.MkdirAll(cleanTarget, 0o700); err != nil {
+		return fmt.Errorf("create PKI directory %q: %w", cleanTarget, err)
+	}
+	if err := os.Chmod(cleanTarget, 0o700); err != nil {
+		return fmt.Errorf("chmod PKI directory %q: %w", cleanTarget, err)
+	}
+	for _, key := range keys {
+		srcPath := filepath.Join(stageDir, key)
+		dstPath := filepath.Join(cleanTarget, key)
+		if err := os.Rename(srcPath, dstPath); err != nil {
+			return fmt.Errorf("rename staged PKI file %q: %w", dstPath, err)
 		}
 	}
 	return nil

@@ -16,6 +16,7 @@ package scenarioreadme
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -27,6 +28,29 @@ import (
 
 func cmpNamespaceNameKey(a, b schema.NamespaceNameKey) int {
 	return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+}
+
+// pyFloatStr formats a float64 matching Python str(float) semantics:
+// integral floats include ".0" (including "-0.0"), and values with |x| >= 1e16
+// or 0 < |x| < 1e-4 use scientific notation.
+func pyFloatStr(v float64) string {
+	switch {
+	case math.IsNaN(v):
+		return "nan"
+	case math.IsInf(v, 1):
+		return "inf"
+	case math.IsInf(v, -1):
+		return "-inf"
+	}
+	absV := math.Abs(v)
+	if absV != 0 && (absV < 1e-4 || absV >= 1e16) {
+		return strconv.FormatFloat(v, 'e', -1, 64)
+	}
+	s := strconv.FormatFloat(v, 'f', -1, 64)
+	if !strings.ContainsRune(s, '.') {
+		s += ".0"
+	}
+	return s
 }
 
 // pyStr formats any value using Python str() semantics for scalars (nil -> "None", bool -> "True"/"False").
@@ -47,7 +71,13 @@ func pyStr(v any) string {
 	case int64:
 		return strconv.FormatInt(x, 10)
 	case float64:
-		return strconv.FormatFloat(x, 'g', -1, 64)
+		return pyFloatStr(x)
+	case float32:
+		return pyFloatStr(float64(x))
+	case schema.PyFloat:
+		return pyFloatStr(float64(x))
+	case json.Number:
+		return x.String()
 	default:
 		return fmt.Sprint(v)
 	}
@@ -83,6 +113,13 @@ func isTruthy(v any) bool {
 		return x != 0
 	case float64:
 		return x != 0
+	case float32:
+		return x != 0
+	case schema.PyFloat:
+		return x != 0
+	case json.Number:
+		s := strings.TrimSpace(x.String())
+		return s != "" && s != "0" && s != "-0" && s != "0.0" && s != "-0.0"
 	case map[string]any:
 		return len(x) > 0
 	case schema.OrderedObj:

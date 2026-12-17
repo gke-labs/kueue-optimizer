@@ -32,10 +32,9 @@ Shorthand positional tokens:
   cleanup-after, cleanup, clean, cleanup-workloads, clean-workloads`
 
 func runDemoCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	normalized := demo.NormalizeDemoShorthandArgs(args)
 	opts := demo.DefaultSingleDemoOptions()
 
-	fs := newFlagSet("demo", io.Discard)
+	fs := newFlagSet("demo")
 	bindSingleChamberCommonFlags(fs, singleChamberCommonTarget{
 		namespace:         &opts.Namespace,
 		workloadNamespace: &opts.WorkloadNamespace,
@@ -85,10 +84,11 @@ func runDemoCmd(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	addBoolPairFlag(fs, &opts.Watch, "watch", opts.Watch, "Watch JobSets until all complete (default: true)")
 	bindCleanupTailFlags(fs, &opts.NoCleanup, &opts.CleanupAfter)
 
+	normalized := demo.NormalizeDemoShorthandArgsWithArity(args, fs.optionArity())
 	if done, code := parseFlagsStrict(fs, normalized, stdout, stderr, demoUsageHeader, 0); done {
 		return code
 	}
-	opts.ExplicitNoCleanup = fs.Changed("no-cleanup") || fs.Changed("keep")
+	opts.ExplicitNoCleanup = fs.Changed("no-cleanup") && opts.NoCleanup
 	return demo.RunSingleDemo(ctx, opts, stdout, stderr)
 }
 
@@ -102,7 +102,7 @@ func runMultiKueueDemoCmd(ctx context.Context, args []string, stdout, stderr io.
 	workerNSRaw := ""
 	workerClusterNamesRaw := ""
 
-	fs := newFlagSet("multikueue-demo", io.Discard)
+	fs := newFlagSet("multikueue-demo")
 	addOptIntFlag(fs, &opts.Workers, "workers", "w",
 		"Number of MultiKueue worker chambers (default: inferred from --worker-namespaces / --worker-cluster-names, else 3)")
 	fs.StringVar(&opts.NamespacePrefix, "namespace-prefix", opts.NamespacePrefix,
@@ -175,8 +175,8 @@ func runMultiKueueDemoCmd(ctx context.Context, args []string, stdout, stderr io.
 	fs.BoolVar(&opts.SetupOnly, "setup-only", false,
 		"Deploy and wire 1 manager + N worker chambers without submitting demo JobSets")
 	fs.BoolVar(&opts.SkipChamberDeploy, "skip-chamber-deploy", false,
-		"Reuse already-running manager and worker chambers instead of deploying")
-	addBoolAlias(fs, &opts.SkipChamberDeploy, "reuse-chambers", "skip-chamber-deploy")
+		"Reuse already-running manager and worker chambers instead of deploying (alias: --reuse-chambers)")
+	fs.addAlias("reuse-chambers", "skip-chamber-deploy")
 	addBoolPairFlag(fs, &opts.Watch, "watch", opts.Watch, "Watch JobSets until all complete (default: true)")
 	bindCleanupTailFlags(fs, &opts.NoCleanup, &opts.CleanupAfter)
 	bindCleanupActionFlags(fs, &opts.Cleanup, &opts.CleanupWorkloads, &opts.DryRun)
@@ -192,6 +192,6 @@ func runMultiKueueDemoCmd(ctx context.Context, args []string, stdout, stderr io.
 	if fs.Changed("worker-cluster-names") {
 		opts.WorkerClusterNames = schema.SplitCSVArg(workerClusterNamesRaw)
 	}
-	opts.ExplicitDryRun = fs.Changed("dry-run")
+	opts.ExplicitDryRun = fs.Changed("dry-run") && opts.DryRun
 	return demo.RunMultiKueueDemo(ctx, opts, stdout, stderr)
 }

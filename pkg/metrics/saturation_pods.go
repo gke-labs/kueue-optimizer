@@ -146,7 +146,7 @@ func distinctPodSetPods(
 	byKey := make(map[string]dedupEntry)
 	var keyOrder []string
 
-	for idx, pod := range assocPods {
+	for _, pod := range assocPods {
 		if pod == nil {
 			continue
 		}
@@ -193,7 +193,7 @@ func distinctPodSetPods(
 				pid = schema.AnyToString(pMeta["name"])
 			}
 			if pid == "" {
-				pid = fmt.Sprintf("anon-%d", idx)
+				pid = fmt.Sprintf("__ptr_%p", pod)
 			}
 			key = "pod\x00" + pid
 		}

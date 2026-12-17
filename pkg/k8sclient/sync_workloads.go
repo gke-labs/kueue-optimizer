@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -60,7 +61,7 @@ func (c *ChamberClient) WaitForPodsRunning(
 	podsPath := "/api/v1/pods"
 	if len(uniqueNS) == 1 {
 		for ns := range uniqueNS {
-			podsPath = fmt.Sprintf("/api/v1/namespaces/%s/pods", ns)
+			podsPath = fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(ns))
 		}
 	}
 
@@ -69,7 +70,15 @@ func (c *ChamberClient) WaitForPodsRunning(
 	lastReady := make(map[[2]string]struct{})
 
 	for {
-		items, err := c.ListItems(ctx, podsPath, DefaultRequestOptions())
+		reqCtx, cancel, opts, ok := pollRequestContextAndOpts(ctx, deadline)
+		if !ok {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			break
+		}
+		items, err := c.ListItems(reqCtx, podsPath, opts)
+		cancel()
 		if err == nil {
 			readyKeys := make(map[[2]string]struct{}, len(target))
 			var failedPods []string
@@ -120,11 +129,12 @@ func (c *ChamberClient) WaitForPodsRunning(
 			}
 		}
 
-		if time.Now().After(deadline) {
-			break
+		done, sleepErr := sleepPollStep(ctx, step, deadline)
+		if sleepErr != nil {
+			return sleepErr
 		}
-		if err := schema.SleepContext(ctx, step); err != nil {
-			return err
+		if done {
+			break
 		}
 	}
 

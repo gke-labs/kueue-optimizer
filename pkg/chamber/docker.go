@@ -19,12 +19,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+const maxDockerStderrTailBytes = 16 * 1024
 
 // ErrDockerUnavailable is a sentinel error matched by errors.Is for DockerUnavailableError.
 var ErrDockerUnavailable = errors.New("docker unavailable")
@@ -47,57 +50,133 @@ func (e *DockerUnavailableError) Is(target error) bool {
 	return target == ErrDockerUnavailable
 }
 
-type dockerExecResult struct {
-	stdout   string
-	stderr   string
-	exitCode int
+// DockerExecResult captures stdout, a bounded stderr tail, and exit code from a Docker CLI invocation.
+type DockerExecResult struct {
+	Stdout   string
+	Stderr   string
+	ExitCode int
 }
 
-// dockerCmdRunner executes local `docker` CLI invocations (replaceable in tests).
-var dockerCmdRunner = defaultDockerCmdRunner
+// DockerCmdRunner executes local `docker` CLI invocations.
+type DockerCmdRunner func(ctx context.Context, timeout time.Duration, streamOutput bool, args ...string) (DockerExecResult, error)
 
-func defaultDockerCmdRunner(ctx context.Context, timeout time.Duration, streamOutput bool, args ...string) (dockerExecResult, error) {
+// dockerCmdRunner executes local `docker` CLI invocations (replaceable in tests).
+var dockerCmdRunner DockerCmdRunner = defaultDockerCmdRunner
+
+type tailBuffer struct {
+	limit     int
+	buf       []byte
+	truncated bool
+}
+
+func newTailBuffer(limit int) *tailBuffer {
+	return &tailBuffer{limit: limit}
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if t.limit <= 0 {
+		return n, nil
+	}
+	if len(p) >= t.limit {
+		t.buf = append(t.buf[:0], p[len(p)-t.limit:]...)
+		t.truncated = true
+		return n, nil
+	}
+	total := len(t.buf) + len(p)
+	if total > t.limit {
+		drop := total - t.limit
+		copy(t.buf, t.buf[drop:])
+		t.buf = t.buf[:len(t.buf)-drop]
+		t.truncated = true
+	}
+	t.buf = append(t.buf, p...)
+	return n, nil
+}
+
+func (t *tailBuffer) String() string {
+	if t.truncated {
+		return "...[truncated]...\n" + string(t.buf)
+	}
+	return string(t.buf)
+}
+
+func dockerSubcmdLabel(args []string) string {
+	if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
+		return args[0]
+	}
+	return "command"
+}
+
+func execDockerCommand(ctx context.Context, binary string, timeout time.Duration, streamOutput bool, args ...string) (DockerExecResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	runCtx := ctx
 	var cancel context.CancelFunc
 	if timeout > 0 {
 		runCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(runCtx, "docker", args...)
-	var outBuf, errBuf bytes.Buffer
+	cmd := exec.CommandContext(runCtx, binary, args...)
+	var outBuf bytes.Buffer
+	errTail := newTailBuffer(maxDockerStderrTailBytes)
 	if streamOutput {
 		cmd.Stdout = os.Stdout
-		cmd.Stderr = &errBuf
+		cmd.Stderr = io.MultiWriter(os.Stderr, errTail)
 	} else {
 		cmd.Stdout = &outBuf
-		cmd.Stderr = &errBuf
+		cmd.Stderr = errTail
 	}
 	err := cmd.Run()
-	res := dockerExecResult{
-		stdout: outBuf.String(),
-		stderr: errBuf.String(),
+	res := DockerExecResult{
+		Stdout: outBuf.String(),
+		Stderr: errTail.String(),
 	}
 	if err == nil {
 		return res, nil
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		res.exitCode = exitErr.ExitCode()
+	if isExecNotFound(err) {
 		return res, err
 	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		res.ExitCode = exitErr.ExitCode()
+	}
+	if runErr := runCtx.Err(); runErr != nil {
+		if errors.Is(runErr, context.DeadlineExceeded) && ctx.Err() == nil {
+			return res, fmt.Errorf("%s %s timed out after %s: %w", binary, dockerSubcmdLabel(args), timeout, context.DeadlineExceeded)
+		}
+		return res, fmt.Errorf("%s %s: %w", binary, dockerSubcmdLabel(args), runErr)
+	}
 	return res, err
+}
+
+func defaultDockerCmdRunner(ctx context.Context, timeout time.Duration, streamOutput bool, args ...string) (DockerExecResult, error) {
+	return execDockerCommand(ctx, "docker", timeout, streamOutput, args...)
 }
 
 func isExecNotFound(err error) bool {
 	return errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist)
 }
 
+func effectiveDockerRunner(runner DockerCmdRunner) DockerCmdRunner {
+	if runner != nil {
+		return runner
+	}
+	return dockerCmdRunner
+}
+
 // EnsureDockerAvailable verifies the local Docker CLI is installed and the Docker daemon is reachable.
 func EnsureDockerAvailable(ctx context.Context, action string) error {
+	return ensureDockerAvailableWithRunner(ctx, dockerCmdRunner, action)
+}
+
+func ensureDockerAvailableWithRunner(ctx context.Context, runner DockerCmdRunner, action string) error {
 	if strings.TrimSpace(action) == "" {
 		action = "use Docker"
 	}
-	res, err := dockerCmdRunner(ctx, 15*time.Second, false, "info")
+	res, err := effectiveDockerRunner(runner)(ctx, 15*time.Second, false, "info")
 	if err != nil {
 		if isExecNotFound(err) {
 			return &DockerUnavailableError{
@@ -111,13 +190,13 @@ func EnsureDockerAvailable(ctx context.Context, action string) error {
 				Cause:   err,
 			}
 		}
-		if res.exitCode != 0 {
-			errMsg := strings.TrimSpace(res.stderr)
+		if res.ExitCode != 0 {
+			errMsg := strings.TrimSpace(res.Stderr)
 			if errMsg == "" {
 				errMsg = "no stderr output"
 			}
 			return &DockerUnavailableError{
-				Message: fmt.Sprintf("Docker daemon is unavailable before attempting to %s (exit %d): %s", action, res.exitCode, errMsg),
+				Message: fmt.Sprintf("Docker daemon is unavailable before attempting to %s (exit %d): %s", action, res.ExitCode, errMsg),
 				Cause:   err,
 			}
 		}
@@ -154,7 +233,11 @@ var (
 // DockerImageExistsLocally returns true if imageRef exists in the local Docker daemon.
 // Returns DockerUnavailableError when Docker CLI is missing or the daemon reports a connectivity/permission/timeout error.
 func DockerImageExistsLocally(ctx context.Context, imageRef string) (bool, error) {
-	res, err := dockerCmdRunner(ctx, 15*time.Second, false, "image", "inspect", imageRef)
+	return dockerImageExistsLocallyWithRunner(ctx, dockerCmdRunner, imageRef)
+}
+
+func dockerImageExistsLocallyWithRunner(ctx context.Context, runner DockerCmdRunner, imageRef string) (bool, error) {
+	res, err := effectiveDockerRunner(runner)(ctx, 15*time.Second, false, "image", "inspect", imageRef)
 	if err == nil {
 		return true, nil
 	}
@@ -170,14 +253,14 @@ func DockerImageExistsLocally(ctx context.Context, imageRef string) (bool, error
 			Cause:   err,
 		}
 	}
-	if res.exitCode == 0 {
+	if res.ExitCode == 0 {
 		return false, &DockerUnavailableError{
 			Message: fmt.Sprintf("Failed to execute 'docker image inspect %s': %v", imageRef, err),
 			Cause:   err,
 		}
 	}
 
-	errMsg := strings.TrimSpace(res.stderr)
+	errMsg := strings.TrimSpace(res.Stderr)
 	errLower := strings.ToLower(errMsg)
 	for _, marker := range dockerDaemonErrorMarkers {
 		if strings.Contains(errLower, marker) {
@@ -196,28 +279,40 @@ func DockerImageExistsLocally(ctx context.Context, imageRef string) (bool, error
 		errMsg = "no stderr output"
 	}
 	return false, &DockerUnavailableError{
-		Message: fmt.Sprintf("Unexpected error from 'docker image inspect %s' (exit %d): %s", imageRef, res.exitCode, errMsg),
+		Message: fmt.Sprintf("Unexpected error from 'docker image inspect %s' (exit %d): %s", imageRef, res.ExitCode, errMsg),
 		Cause:   err,
 	}
 }
 
 // RemoveEphemeralDockerTag performs best-effort removal of an ephemeral localhost:<port>/... Docker tag.
 func RemoveEphemeralDockerTag(ctx context.Context, imageRef string) {
+	removeEphemeralDockerTagWithRunner(ctx, dockerCmdRunner, imageRef)
+}
+
+func removeEphemeralDockerTagWithRunner(ctx context.Context, runner DockerCmdRunner, imageRef string) {
 	if strings.TrimSpace(imageRef) == "" {
 		return
 	}
-	_, _ = dockerCmdRunner(ctx, 30*time.Second, false, "rmi", imageRef)
+	_, _ = effectiveDockerRunner(runner)(ctx, 30*time.Second, false, "rmi", imageRef)
 }
 
 // RemoveLocalDockerTags performs best-effort removal of temporary local Docker image tags.
 func RemoveLocalDockerTags(ctx context.Context, tags []string) {
+	removeLocalDockerTagsWithRunner(ctx, dockerCmdRunner, tags)
+}
+
+func removeLocalDockerTagsWithRunner(ctx context.Context, runner DockerCmdRunner, tags []string) {
 	for _, tag := range tags {
-		RemoveEphemeralDockerTag(ctx, tag)
+		removeEphemeralDockerTagWithRunner(ctx, runner, tag)
 	}
 }
 
 // BuildSharedKueueLocalImage builds a shared local Kueue image once after checking Docker availability.
 func BuildSharedKueueLocalImage(ctx context.Context, srcDir, localTag, contextDesc string) (string, error) {
+	return buildSharedKueueLocalImageWithRunner(ctx, dockerCmdRunner, nil, srcDir, localTag, contextDesc)
+}
+
+func buildSharedKueueLocalImageWithRunner(ctx context.Context, runner DockerCmdRunner, out io.Writer, srcDir, localTag, contextDesc string) (string, error) {
 	resolvedSrc, err := filepath.Abs(srcDir)
 	if err != nil {
 		return "", fmt.Errorf("resolve Kueue build directory %q: %w", srcDir, err)
@@ -226,7 +321,7 @@ func BuildSharedKueueLocalImage(ctx context.Context, srcDir, localTag, contextDe
 	if err != nil || !info.IsDir() {
 		return "", fmt.Errorf("Kueue build directory does not exist: %s", resolvedSrc)
 	}
-	if err := EnsureDockerAvailable(ctx, fmt.Sprintf("build Kueue image from %s", resolvedSrc)); err != nil {
+	if err := ensureDockerAvailableWithRunner(ctx, runner, fmt.Sprintf("build Kueue image from %s", resolvedSrc)); err != nil {
 		return "", err
 	}
 	args := []string{"build", "-t", localTag}
@@ -239,8 +334,8 @@ func BuildSharedKueueLocalImage(ctx context.Context, srcDir, localTag, contextDe
 	if strings.TrimSpace(contextDesc) != "" {
 		desc = " " + strings.TrimSpace(contextDesc)
 	}
-	fmt.Printf("==> Building shared Kueue image '%s' from '%s'%s...\n", localTag, resolvedSrc, desc)
-	res, err := dockerCmdRunner(ctx, 900*time.Second, true, args...)
+	chamberPrintf(out, "==> Building shared Kueue image '%s' from '%s'%s...\n", localTag, resolvedSrc, desc)
+	res, err := effectiveDockerRunner(runner)(ctx, 900*time.Second, true, args...)
 	if err != nil {
 		if isExecNotFound(err) {
 			return "", &DockerUnavailableError{
@@ -248,7 +343,7 @@ func BuildSharedKueueLocalImage(ctx context.Context, srcDir, localTag, contextDe
 				Cause:   err,
 			}
 		}
-		detail := strings.TrimSpace(res.stderr)
+		detail := strings.TrimSpace(res.Stderr)
 		if detail != "" {
 			return "", fmt.Errorf("docker build %q failed: %w: %s", localTag, err, detail)
 		}

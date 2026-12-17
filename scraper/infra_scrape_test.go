@@ -654,7 +654,7 @@ func TestNodeWatchRealTimeFailureRecoveryDeletionAndHeartbeatSuppression(t *test
 	evs := readInfraEvents(t, scraper)
 	wantTypes := []EventType{EventNew, EventUpdate, EventUpdate, EventDeleted}
 	if len(evs) != len(wantTypes) {
-		t.Fatalf("expected %d Node events (heartbeat suppressed), got %d: %+v", len(wantTypes), len(evs), evs)
+		t.Fatalf("expected %d Node events (heartbeat suppressed), got %d:\n%s", len(wantTypes), len(evs), dumpEvents(t, evs))
 	}
 	for i, wt := range wantTypes {
 		if evs[i].EventType != wt {

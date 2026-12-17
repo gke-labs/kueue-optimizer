@@ -34,7 +34,7 @@ const testrunnerUsageHeader = `kueue-optimizer testrunner — Replay a single-cl
 Usage:
   kueue-optimizer testrunner [scenario-dir] [flags]`
 
-func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*pflag.FlagSet, error) {
+func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*cliFlagSet, error) {
 	*opts = runner.DefaultTestrunnerOptions()
 	port, err := schema.EnvInt("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort)
 	if err != nil {
@@ -42,12 +42,12 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*pflag.FlagSet, err
 	}
 	opts.Port = port
 
-	fs := newFlagSet("testrunner", io.Discard)
+	fs := newFlagSet("testrunner")
 
 	// Scenario inputs.
 	fs.StringVarP(&opts.ScenarioDir, "scenario-dir", "d", opts.ScenarioDir,
-		"Path to scraped test scenario directory (default: SCENARIO_DIR env or testscenarios/demo)")
-	addStringAlias(fs, &opts.ScenarioDir, "test-dir", "scenario-dir")
+		"Path to scraped test scenario directory (default: SCENARIO_DIR env or testscenarios/demo; alias: --test-dir)")
+	fs.addAlias("test-dir", "scenario-dir")
 	fs.StringVar(&opts.InfraFile, "infra-file", "",
 		"Explicit path to infra.json (defaults to <scenario-dir>/infra.json)")
 	fs.StringVar(&opts.WorkflowsFile, "workflows-file", "",
@@ -87,12 +87,12 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*pflag.FlagSet, err
 
 	// Replay, timing, duration, WFPR & queue rewrite flags.
 	fs.Float64VarP(&opts.Speedup, "speedup", "s", opts.Speedup,
-		"Time compression factor N (> 0): divides timestamp offsets and pod execution times by N")
-	addFloat64Alias(fs, &opts.Speedup, "time-compression", "speedup")
+		"Time compression factor N (> 0): divides timestamp offsets and pod execution times by N (alias: --time-compression)")
+	fs.addAlias("time-compression", "speedup")
 	fs.StringVar(&opts.Duration, "duration", "",
-		"Maximum wall-clock duration to run the test (e.g. '60s', '5m'; default: until completion)")
-	addStringAlias(fs, &opts.Duration, "run-duration", "duration")
-	addStringAlias(fs, &opts.Duration, "max-run-seconds", "duration")
+		"Maximum wall-clock duration to run the test (e.g. '60s', '5m'; default: until completion; aliases: --run-duration, --max-run-seconds)")
+	fs.addAlias("run-duration", "duration")
+	fs.addAlias("max-run-seconds", "duration")
 	fs.StringVar(&opts.StatusInterval, "status-interval", opts.StatusInterval,
 		"Interval for printing periodic cluster & workflow status updates")
 	fs.StringVar(&opts.DefaultExecSeconds, "default-exec-seconds", opts.DefaultExecSeconds,
@@ -100,12 +100,11 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*pflag.FlagSet, err
 	fs.StringVar(&opts.MissingDurationPolicy, "missing-duration-policy", opts.MissingDurationPolicy,
 		"Policy for workflows missing from execution-time.json: impute, fallback, or error")
 	addOptFloat64Flag(fs, &opts.InterruptedDurationMultiplier, "interrupted-duration-multiplier",
-		"Multiplier (> 1.0) applied to PartialExecution duration for interrupted workloads")
-	addOptFloat64Flag(fs, &opts.InterruptedDurationMultiplier, "partial-duration-multiplier",
-		"Alias for --interrupted-duration-multiplier")
+		"Multiplier (> 1.0) applied to PartialExecution duration for interrupted workloads (alias: --partial-duration-multiplier)")
+	fs.addAlias("partial-duration-multiplier", "interrupted-duration-multiplier")
 	fs.StringVar(&opts.InterruptedDurationOverride, "interrupted-duration-override", "",
-		"Explicit uninterrupted execution duration for PartialExecution-only workloads ('45s', 'k=v,...', '@file.json')")
-	addStringAlias(fs, &opts.InterruptedDurationOverride, "true-duration-override", "interrupted-duration-override")
+		"Explicit uninterrupted execution duration for PartialExecution-only workloads ('45s', 'k=v,...', '@file.json'; alias: --true-duration-override)")
+	fs.addAlias("true-duration-override", "interrupted-duration-override")
 
 	addBoolOptFlag(fs, &opts.WaitForPodsReady, "wait-for-pods-ready",
 		"Enable or disable Kueue waitForPodsReady (--no-wait-for-pods-ready sets DisableWaitForPodsReady=true)")
@@ -137,19 +136,19 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*pflag.FlagSet, err
 	fs.StringVar(&opts.InitialWindow, "initial-window", opts.InitialWindow,
 		"Window after t0 within which infra.json Pod 'New' events are treated as initial pods")
 	addBoolPairFlag(fs, &opts.SkipInitialOffset, "skip-initial-offset", true,
-		"Immediately jump timeline to the first post-t0 arrival/event (default: true)")
-	addBoolPairAlias(fs, &opts.SkipInitialOffset, "zero-first-offset", "skip-initial-offset")
+		"Immediately jump timeline to the first post-t0 arrival/event (default: true; alias: --zero-first-offset)")
+	fs.addBoolPairAlias("zero-first-offset", "skip-initial-offset")
 	addBoolPairFlag(fs, &opts.WaitForCompletion, "wait-for-completion", true,
-		"Wait for all submitted workflows to complete before finishing (default: true)")
-	addBoolPairAlias(fs, &opts.WaitForCompletion, "watch", "wait-for-completion")
+		"Wait for all submitted workflows to complete before finishing (default: true; alias: --watch)")
+	fs.addBoolPairAlias("watch", "wait-for-completion")
 	addBoolPairFlag(fs, &opts.MetricsReport, "metrics-report", true,
 		"Run the Prometheus Kueue metrics report at the end of the scenario run (default: true)")
 	bindCleanupTailFlags(fs, &opts.NoCleanup, &opts.CleanupAfter)
 	fs.StringVar(&opts.InfraPodsNamespace, "infra-pods-namespace", opts.InfraPodsNamespace,
 		"Dedicated Kueue-excluded namespace for Class 2 initial/unmanaged Pods")
 	fs.BoolVar(&opts.CQFairSharingPreemption, "cq-fair-sharing-preemption", false,
-		"Override scraped infra.json ClusterQueues to enable Preemption-Based Fair Sharing")
-	addBoolAlias(fs, &opts.CQFairSharingPreemption, "override-cq-fair-sharing-preemption", "cq-fair-sharing-preemption")
+		"Override scraped infra.json ClusterQueues to enable Preemption-Based Fair Sharing (alias: --override-cq-fair-sharing-preemption)")
+	fs.addAlias("override-cq-fair-sharing-preemption", "cq-fair-sharing-preemption")
 	fs.IntVar(&opts.DryRunLimit, "dry-run-limit", opts.DryRunLimit,
 		"Number of sample Nodes, Initial Pods, and Workflows to print in --dry-run mode (0 = all)")
 
@@ -198,7 +197,7 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*pflag.FlagSet, err
 	return fs, nil
 }
 
-func parseTestrunnerArgs(args []string) (runner.TestrunnerOptions, *pflag.FlagSet, bool, error) {
+func parseTestrunnerArgs(args []string) (runner.TestrunnerOptions, *cliFlagSet, bool, error) {
 	var opts runner.TestrunnerOptions
 	fs, err := buildTestrunnerFlagSet(&opts)
 	if err != nil {
@@ -240,7 +239,7 @@ func parseTestrunnerArgs(args []string) (runner.TestrunnerOptions, *pflag.FlagSe
 	}
 
 	opts.RawArgv = append([]string(nil), args...)
-	explicitNoCleanup := fs.Changed("no-cleanup") || fs.Changed("keep")
+	explicitNoCleanup := fs.Changed("no-cleanup") && opts.NoCleanup
 	opts.NoCleanupExplicit = explicitNoCleanup
 	if opts.CleanupAfter && !explicitNoCleanup {
 		// Allow --cleanup-after to override NO_CLEANUP=true from the environment,
@@ -251,9 +250,9 @@ func parseTestrunnerArgs(args []string) (runner.TestrunnerOptions, *pflag.FlagSe
 	return opts, fs, false, nil
 }
 
-// ValidateTestrunnerCLIArgs validates raw CLI flag tokens against the real testrunner flag parser.
+// validateTestrunnerCLIArgs validates raw CLI flag tokens against the real testrunner flag parser.
 // Used by `gen-scenarios self-tests-multikueue` to validate every scenario's spec.CmdFlags.
-func ValidateTestrunnerCLIArgs(args []string) error {
+func validateTestrunnerCLIArgs(args []string) error {
 	_, _, helpShown, err := parseTestrunnerArgs(args)
 	if err != nil {
 		return err
@@ -267,7 +266,7 @@ func ValidateTestrunnerCLIArgs(args []string) error {
 func runTestrunnerCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	opts, fs, helpShown, err := parseTestrunnerArgs(args)
 	if helpShown {
-		printFlagUsage(stdout, testrunnerUsageHeader, fs)
+		printFlagUsage(stdout, testrunnerUsageHeader, fs.FlagSet)
 		return 0
 	}
 	if err != nil {

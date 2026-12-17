@@ -52,7 +52,9 @@ type CheckOptions struct {
 	Render      RenderOptions
 	Validate    *ValidateOptions
 	// CheckReadmesFn optionally verifies per-cluster README.md files under suiteDir
-	// when SkipReadmes is false.
+	// when SkipReadmes is false. Because rendered cluster READMEs embed paths relative
+	// to the repository root, checking a suite copy staged outside the repo requires
+	// setting SkipReadmes: true or supplying a CheckReadmesFn configured for that location.
 	CheckReadmesFn func(suiteDir string) error
 }
 
@@ -459,7 +461,7 @@ func Check(suiteDir string, opts *CheckOptions) error {
 
 	if len(issues) > 0 {
 		var b strings.Builder
-		fmt.Fprintf(&b, "Found %d drift/consistency issue(s) in MultiKueue suite:", len(issues))
+		fmt.Fprintf(&b, "found %d drift/consistency issue(s) in MultiKueue suite:", len(issues))
 		limit := min(len(issues), MaxReportedErrors)
 		for _, issue := range issues[:limit] {
 			b.WriteString("\n  - ")
@@ -468,7 +470,7 @@ func Check(suiteDir string, opts *CheckOptions) error {
 		if len(issues) > MaxReportedErrors {
 			fmt.Fprintf(&b, "\n  ... and %d more", len(issues)-MaxReportedErrors)
 		}
-		return fmt.Errorf("%s", b.String())
+		return errors.New(b.String())
 	}
 	return nil
 }

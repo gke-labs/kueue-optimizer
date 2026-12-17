@@ -137,7 +137,8 @@ func (r *PyRand) Uint32() uint32 {
 func (r *PyRand) Random() float64 {
 	a := r.Uint32() >> 5
 	b := r.Uint32() >> 6
-	return (float64(a)*67108864.0 + float64(b)) * (1.0 / 9007199254740992.0)
+	// Explicit float64(...) forbids arm64 FMA contraction for cross-architecture parity.
+	return (float64(float64(a)*67108864.0) + float64(b)) * (1.0 / 9007199254740992.0)
 }
 
 // GetRandBits returns a k-bit unsigned integer (0 <= k <= 32), matching CPython's getrandbits.
@@ -167,7 +168,8 @@ func (r *PyRand) RandBelow(n int) int {
 
 // Uniform returns a + (b - a) * r.Random(), matching CPython's random.Random.uniform.
 func (r *PyRand) Uniform(a, b float64) float64 {
-	return a + (b-a)*r.Random()
+	// Explicit float64(...) forbids arm64 FMA contraction so results match CPython across architectures.
+	return a + float64((b-a)*r.Random())
 }
 
 // NormalVariate returns a normally distributed float64 using CPython's Kinderman-Monahan method.
@@ -178,7 +180,8 @@ func (r *PyRand) NormalVariate(mu, sigma float64) float64 {
 		z := nvMagicConst * (u1 - 0.5) / u2
 		zz := z * z / 4.0
 		if zz <= -math.Log(u2) {
-			return mu + z*sigma
+			// Explicit float64(...) forbids arm64 FMA contraction so results match CPython across architectures.
+			return mu + float64(z*sigma)
 		}
 	}
 }

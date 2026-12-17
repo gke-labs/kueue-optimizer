@@ -61,10 +61,14 @@ func RenderFiles() (map[string]string, []WorkloadSpec, error) {
 	return files, specs, nil
 }
 
+// renderFilesFn defaults to RenderFiles and may be cached in tests to avoid repeating
+// the 4,000-workload RNG sampling across subtests.
+var renderFilesFn = RenderFiles
+
 // Check verifies that infra.json, workflows.json, and execution-time.json in outputDir
 // match the generated output 100% byte-for-byte.
 func Check(outputDir string) error {
-	files, _, err := RenderFiles()
+	files, _, err := renderFilesFn()
 	if err != nil {
 		return err
 	}
@@ -84,7 +88,7 @@ func Check(outputDir string) error {
 		}
 	}
 	if len(drifted) > 0 {
-		return fmt.Errorf("DRIFT DETECTED in %s: %s", outputDir, strings.Join(drifted, ", "))
+		return fmt.Errorf("drift detected in %s: %s", outputDir, strings.Join(drifted, ", "))
 	}
 	return nil
 }
@@ -92,7 +96,7 @@ func Check(outputDir string) error {
 // Generate writes infra.json, workflows.json, and execution-time.json into outputDir
 // idempotently and prints summary statistics to out (when non-nil).
 func Generate(outputDir string, out io.Writer) error {
-	files, specs, err := RenderFiles()
+	files, specs, err := renderFilesFn()
 	if err != nil {
 		return err
 	}

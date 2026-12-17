@@ -157,7 +157,7 @@ func buildPodSetSpecAndMembers(
 			pAnns["kueue-optimizer.gke.io/infinite-duration"] = "true"
 		}
 
-		nodeTols := tolerationsFromNodeTaints(ctx.ParsedInfra.NodesByName[placement])
+		nodeTols := tolerationsFromNodeTaints(ctx.ParsedInfra.Nodes.Get(placement))
 		podExtraTols := make([]map[string]any, 0, len(wfExtraTols)+len(nodeTols))
 		podExtraTols = append(podExtraTols, wfExtraTols...)
 		podExtraTols = append(podExtraTols, nodeTols...)
@@ -241,7 +241,7 @@ func materializeInitialWorkloadChunks(
 	opts initialBuildOptions,
 ) ([]InitialWorkloadPodGroup, error) {
 	ns := cand.Namespace
-	cqDoc := pi.CQsByName[cqName]
+	cqDoc := pi.CQs.Get(cqName)
 
 	type groupKey struct {
 		psHint  string
@@ -259,7 +259,7 @@ func materializeInitialWorkloadChunks(
 		if psHint == "" {
 			psHint = "main"
 		}
-		gk := groupKey{psHint: psHint, profile: canonicalResourceProfileKeyStr(reqsRaw)}
+		gk := groupKey{psHint: psHint, profile: pyReprResourceProfile(reqsRaw)}
 		if idx, exists := groupIdx[gk]; exists {
 			groupEntries[idx].pts = append(groupEntries[idx].pts, pt)
 		} else {

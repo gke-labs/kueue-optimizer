@@ -201,8 +201,19 @@ func ApplyScenarioQueuesAndWait(
 	waitStart := time.Now()
 	deadline := waitStart.Add(timeout)
 	for time.Now().Before(deadline) {
-		cqs, cqErr := client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", k8sclient.DefaultRequestOptions())
-		lqs, lqErr := client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/localqueues", k8sclient.DefaultRequestOptions())
+		if ctx != nil && ctx.Err() != nil {
+			return t0PodsStarted, ctx.Err()
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		reqOpts := k8sclient.DefaultRequestOptions()
+		if rem < reqOpts.Timeout {
+			reqOpts.Timeout = rem
+		}
+		cqs, cqErr := client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", reqOpts)
+		lqs, lqErr := client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/localqueues", reqOpts)
 		if cqErr == nil && lqErr == nil {
 			activeCQs := make(map[string]bool)
 			for _, it := range cqs {
@@ -246,9 +257,12 @@ func ApplyScenarioQueuesAndWait(
 		} else if waited < 5.0 {
 			sleepD = 250 * time.Millisecond
 		}
-		if schema.SleepContext(ctx, sleepD) != nil {
-			break
+		if err := schema.SleepContext(ctx, sleepD); err != nil {
+			return t0PodsStarted, err
 		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return t0PodsStarted, ctx.Err()
 	}
 
 	var diagParts []string
@@ -351,13 +365,15 @@ func CleanupScenarioWorkloads(ctx context.Context, mgr *chamber.ChamberManager, 
 			mgr.ChamberNamespace, strings.Join(cleanupNS, ", "),
 		)
 	}
-	_ = chamber.CleanupChamberKueueResourcesViaAPI(ctx, mgr, chamber.CleanupChamberKueueResourcesOptions{
+	if cErr := chamber.CleanupChamberKueueResourcesViaAPI(ctx, mgr, chamber.CleanupChamberKueueResourcesOptions{
 		ExtraNamespaces:         cleanupNS,
 		IsManager:               true,
 		DeleteAllQueues:         true,
 		IncludeDefaultNamespace: true,
 		WaitTimeout:             30 * time.Second,
-	})
+	}); cErr != nil && out != nil {
+		fmt.Fprintf(out, "WARNING: partial error cleaning up Kueue resources in chamber '%s': %v\n", mgr.ChamberNamespace, cErr)
+	}
 
 	seenDel := make(map[string]bool)
 	var nsToDelete []string
@@ -378,7 +394,9 @@ func CleanupScenarioWorkloads(ctx context.Context, mgr *chamber.ChamberManager, 
 		}
 	}
 	for _, name := range nsToDelete {
-		_ = client.DeleteObj(ctx, "v1", "Namespace", "", name, true)
+		if dErr := client.DeleteObj(ctx, "v1", "Namespace", "", name, true); dErr != nil && out != nil {
+			fmt.Fprintf(out, "WARNING: failed deleting scenario namespace '%s': %v\n", name, dErr)
+		}
 	}
 	if out != nil {
 		fmt.Fprintln(out, "==> Scenario workload & queue cleanup complete.")

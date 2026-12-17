@@ -201,14 +201,14 @@ func buildST99HNCAndSelectorKeyHashing() ([]common.OrderedObj, []common.OrderedO
 	}
 
 	for i := 0; i < 4; i++ {
-		arr, dur := 1.0+0.1*float64(i-2), 12.0
+		arr, dur := 1.0+float64(0.1*float64(i-2)), 12.0
 		if i < 2 {
 			arr, dur = 0.0, 14.0
 		}
 		addHNCJob(fmt.Sprintf("alpha-job-%02d", i), "org-alpha-hnc", "lq-hnc-alpha", "cq-hnc-alpha", "alpha-tag", arr, dur)
 	}
 	for i := 0; i < 2; i++ {
-		addHNCJob(fmt.Sprintf("beta-job-%02d", i), "org-beta-hnc", "lq-hnc-beta", "cq-hnc-beta", "beta-tag", 0.5+0.1*float64(i), 14.0)
+		addHNCJob(fmt.Sprintf("beta-job-%02d", i), "org-beta-hnc", "lq-hnc-beta", "cq-hnc-beta", "beta-tag", 0.5+float64(0.1*float64(i)), 14.0)
 	}
 
 	return infra, workflows, execs
@@ -386,7 +386,7 @@ func buildST100TASTopologyAndSubdomainAllowlist() ([]common.OrderedObj, []common
 	}
 
 	for i := 0; i < 3; i++ {
-		addTASJS(fmt.Sprintf("js-rack-%02d", i), "rj-rack-worker", "kueue.x-k8s.io/podset-required-topology", "corp.internal/rack-slice", 1.0+0.2*float64(i), 12.0)
+		addTASJS(fmt.Sprintf("js-rack-%02d", i), "rj-rack-worker", "kueue.x-k8s.io/podset-required-topology", "corp.internal/rack-slice", 1.0+float64(0.2*float64(i)), 12.0)
 	}
 	addTASJS("js-rack-03", "rj-rack-worker", "kueue.x-k8s.io/podset-required-topology", "corp.internal/rack-slice", 2.0, 12.0)
 	addTASJS("js-block-pref", "rj-block-worker", "kueue.x-k8s.io/podset-preferred-topology", "corp.internal/fabric-block", 15.0, 10.0)

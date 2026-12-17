@@ -22,7 +22,6 @@ import (
 	"os"
 	"os/signal"
 	"sort"
-	"syscall"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
@@ -47,11 +46,7 @@ func (g *replaySignalGuard) Stop() {
 }
 
 func (g *replaySignalGuard) recordSignal(sig os.Signal) {
-	sigNum := int(syscall.SIGINT)
-	if sn, ok := sig.(syscall.Signal); ok {
-		sigNum = int(sn)
-	}
-	g.onStop(sigNum, true)
+	g.onStop(signalToInt(sig), true)
 }
 
 func (g *replaySignalGuard) Poll() bool {
@@ -62,7 +57,13 @@ func (g *replaySignalGuard) Poll() bool {
 	default:
 	}
 	if g.ctx != nil && g.ctx.Err() != nil {
-		g.onStop(int(syscall.SIGINT), false)
+		// Check once more in case a real OS signal raced with ctx cancellation.
+		select {
+		case sig := <-g.sigCh:
+			g.recordSignal(sig)
+		default:
+			g.onStop(0, false)
+		}
 		return true
 	}
 	return false
@@ -81,8 +82,25 @@ func (g *replaySignalGuard) Sleep(d time.Duration) {
 		g.recordSignal(sig)
 	case <-doneCh:
 		timer.Stop()
-		g.onStop(int(syscall.SIGINT), false)
+		select {
+		case sig := <-g.sigCh:
+			g.recordSignal(sig)
+		default:
+			g.onStop(0, false)
+		}
 	}
+}
+
+// advanceScheduleDeadline advances next past now in multiples of step without looping.
+func advanceScheduleDeadline(next, now time.Time, step time.Duration) time.Time {
+	if step < 10*time.Millisecond {
+		step = 10 * time.Millisecond
+	}
+	if !next.After(now) {
+		n := now.Sub(next)/step + 1
+		next = next.Add(n * step)
+	}
+	return next
 }
 
 type clusterQueueTrackers struct {

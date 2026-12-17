@@ -460,7 +460,7 @@ func TestSuppressOrphanDeletedForUnseenPreT0TerminalWorkflows(t *testing.T) {
 
 			evs := readWorkflowEvents(t, s)
 			if len(evs) != 0 {
-				t.Fatalf("expected 0 workflow events (no orphan Deleted), got %d: %+v", len(evs), evs)
+				t.Fatalf("expected 0 workflow events (no orphan Deleted), got %d:\n%s", len(evs), dumpEvents(t, evs))
 			}
 		})
 	}
@@ -501,7 +501,7 @@ func TestSimpleWorkflowPreCheckRunsOnLockedBeforeParentCheck(t *testing.T) {
 
 		evs := readInfraEvents(t, s)
 		if len(evs) != 1 || evs[0].Payload == nil {
-			t.Fatalf("expected 1 Pod InfraEvent, got %d: %+v", len(evs), evs)
+			t.Fatalf("expected 1 Pod InfraEvent, got %d:\n%s", len(evs), dumpEvents(t, evs))
 		}
 		plBytes, _ := json.Marshal(evs[0].Payload)
 		var pl ScrapedPodPayload
@@ -541,7 +541,7 @@ func TestSimpleWorkflowPreCheckRunsOnLockedBeforeParentCheck(t *testing.T) {
 
 		evs := readInfraEvents(t, s)
 		if len(evs) != 1 || evs[0].Payload == nil {
-			t.Fatalf("expected 1 Pod InfraEvent, got %d: %+v", len(evs), evs)
+			t.Fatalf("expected 1 Pod InfraEvent, got %d:\n%s", len(evs), dumpEvents(t, evs))
 		}
 		plBytes, _ := json.Marshal(evs[0].Payload)
 		var pl ScrapedPodPayload

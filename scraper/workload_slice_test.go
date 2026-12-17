@@ -66,7 +66,7 @@ func TestWorkloadSliceReplacedRecordedAsPartialExecution(t *testing.T) {
 
 			evs := readExecEvents(t, s)
 			if len(evs) != 2 {
-				t.Fatalf("expected 2 events [Admitted, %s], got %d: %+v", tc.wantEventType, len(evs), evs)
+				t.Fatalf("expected 2 events [Admitted, %s], got %d:\n%s", tc.wantEventType, len(evs), dumpEvents(t, evs))
 			}
 			if evs[1].EventType != tc.wantEventType {
 				t.Errorf("evs[1].EventType = %q, want %q", evs[1].EventType, tc.wantEventType)
@@ -134,10 +134,10 @@ func TestWorkloadSliceReplacedPredecessorAndLatchedPreempted(t *testing.T) {
 
 		evs := readExecEvents(t, s)
 		if len(evs) != 3 {
-			t.Fatalf("expected 3 events [Admitted(slice1), Admitted(slice2), PartialExecution(slice1)], got %d: %+v", len(evs), evs)
+			t.Fatalf("expected 3 events [Admitted(slice1), Admitted(slice2), PartialExecution(slice1)], got %d:\n%s", len(evs), dumpEvents(t, evs))
 		}
 		if evs[2].EventType != ExecutionEventPartial || evs[2].Payload.InterruptionReason != InterruptionReasonSliceReplaced || evs[2].Payload.WorkloadName != "job-elastic-slice1" {
-			t.Errorf("evs[2] = %+v, want PartialExecution(WorkloadSliceReplaced) for slice1", evs[2])
+			t.Errorf("evs[2] = %s, want PartialExecution(WorkloadSliceReplaced) for slice1", dumpEvents(t, evs[2]))
 		}
 	})
 
@@ -173,11 +173,11 @@ func TestWorkloadSliceReplacedPredecessorAndLatchedPreempted(t *testing.T) {
 
 		evs := readExecEvents(t, s)
 		if len(evs) != 4 {
-			t.Fatalf("expected 4 events [Admitted, Partial(Preempted), Admitted, Partial(WorkloadSliceReplaced)], got %d: %+v", len(evs), evs)
+			t.Fatalf("expected 4 events [Admitted, Partial(Preempted), Admitted, Partial(WorkloadSliceReplaced)], got %d:\n%s", len(evs), dumpEvents(t, evs))
 		}
 		last := evs[3]
 		if last.EventType != ExecutionEventPartial || last.Payload.InterruptionReason != InterruptionReasonSliceReplaced {
-			t.Errorf("evs[3] = %+v, want PartialExecution(WorkloadSliceReplaced)", last)
+			t.Errorf("evs[3] = %s, want PartialExecution(WorkloadSliceReplaced)", dumpEvents(t, last))
 		}
 		if last.Payload.Preempted {
 			t.Errorf("expected Preempted=false on WorkloadSliceReplaced override, got true")
@@ -240,7 +240,7 @@ func TestUnrecordedLatchedPreemptionDoesNotMaskLaterFinishedEvent(t *testing.T) 
 
 			evs := readExecEvents(t, s)
 			if len(evs) != 1 {
-				t.Fatalf("expected 1 terminal PartialExecution event, got %d: %+v", len(evs), evs)
+				t.Fatalf("expected 1 terminal PartialExecution event, got %d:\n%s", len(evs), dumpEvents(t, evs))
 			}
 			if evs[0].EventType != ExecutionEventPartial {
 				t.Fatalf("expected PartialExecution, got %q", evs[0].EventType)

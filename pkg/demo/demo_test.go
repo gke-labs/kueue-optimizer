@@ -199,7 +199,7 @@ func TestValidateSingleDemoOptionsCapacityAndConflicts(t *testing.T) {
 		{
 			name:    "cleanup_and_cleanup_workloads",
 			mutate:  func(o *SingleDemoOptions) { o.Cleanup = true; o.CleanupWorkloads = true },
-			wantSub: "Cannot combine --cleanup and --cleanup-workloads",
+			wantSub: "cannot combine --cleanup and --cleanup-workloads",
 		},
 		{
 			name:    "cleanup_after_and_explicit_keep",
@@ -254,7 +254,7 @@ func TestValidateSingleDemoOptionsCapacityAndConflicts(t *testing.T) {
 				o.MinCPU = 1
 				o.MaxCPU = 1
 			},
-			wantSub: "Minimum JobSet CPU",
+			wantSub: "minimum JobSet CPU",
 		},
 		{
 			name: "min_jobset_mem_exceeds_cluster_mem",
@@ -267,7 +267,7 @@ func TestValidateSingleDemoOptionsCapacityAndConflicts(t *testing.T) {
 				o.MinMemGB = 4
 				o.MaxMemGB = 4
 			},
-			wantSub: "Minimum JobSet memory",
+			wantSub: "minimum JobSet memory",
 		},
 		{
 			name: "max_pods_exceeds_cluster_pods",
@@ -292,7 +292,7 @@ func TestValidateSingleDemoOptionsCapacityAndConflicts(t *testing.T) {
 				o.MinCPU = 1
 				o.MaxCPU = 2
 			},
-			wantSub: "Maximum JobSet CPU",
+			wantSub: "maximum JobSet CPU",
 		},
 		{
 			name: "max_pods_min_mem_exceeds_cluster_mem",
@@ -305,7 +305,7 @@ func TestValidateSingleDemoOptionsCapacityAndConflicts(t *testing.T) {
 				o.MinMemGB = 4
 				o.MaxMemGB = 4
 			},
-			wantSub: "Maximum JobSet memory",
+			wantSub: "maximum JobSet memory",
 		},
 		{
 			name:    "max_cpu_exceeds_node_cpu",

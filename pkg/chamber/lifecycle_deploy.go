@@ -16,6 +16,7 @@ package chamber
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -23,6 +24,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -40,6 +43,10 @@ type PrepareDeployOptions struct {
 // PrepareTmpDeployDir stages deploy/base/ (and optional overlays/) into an isolated temporary
 // directory with chamber PKI, CA bundles, controller config, resource profile, and extensions patched.
 func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDeployOptions) (string, error) {
+	deployDir, err := m.ensureDeployDir()
+	if err != nil {
+		return "", err
+	}
 	if opts.CheckClusterPorts {
 		if _, err := m.ResolveClusterRegistryPort(ctx, true); err != nil {
 			return "", err
@@ -53,7 +60,7 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 
 	baseDst := filepath.Join(deployTmp, "base")
 	_ = os.RemoveAll(baseDst)
-	if err := copyDirRecursive(filepath.Join(m.DeployDir, "base"), baseDst); err != nil {
+	if err := copyDirRecursive(filepath.Join(deployDir, "base"), baseDst); err != nil {
 		return "", fmt.Errorf("copy deploy/base to %q: %w", baseDst, err)
 	}
 
@@ -101,8 +108,8 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 	if err != nil {
 		return "", err
 	}
-	allowUnknownFG := m.KueueImage != "" && m.KueueBuildDir == ""
-	if err := PatchRegistryManifest(baseDst, m.RegistryPort, m.RegistryMemoryLimit); err != nil {
+	allowUnknownFG := m.effectiveKueueImage() != "" && m.KueueBuildDir == ""
+	if err := PatchRegistryManifest(baseDst, m.EffectiveRegistryPort(), m.RegistryMemoryLimit); err != nil {
 		return "", err
 	}
 
@@ -203,7 +210,7 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 	if opts.IncludeOverlays {
 		overlaysDst := filepath.Join(deployTmp, "overlays")
 		_ = os.RemoveAll(overlaysDst)
-		if err := copyDirRecursive(filepath.Join(m.DeployDir, "overlays"), overlaysDst); err != nil {
+		if err := copyDirRecursive(filepath.Join(deployDir, "overlays"), overlaysDst); err != nil {
 			return "", fmt.Errorf("copy deploy/overlays: %w", err)
 		}
 		ovKust := filepath.Join(overlaysDst, "with-sample-queues", "kustomization.yaml")
@@ -212,7 +219,7 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 				return "", err
 			}
 		}
-		rootKustSrc := filepath.Join(m.DeployDir, "kustomization.yaml")
+		rootKustSrc := filepath.Join(deployDir, "kustomization.yaml")
 		rootKustDst := filepath.Join(deployTmp, "kustomization.yaml")
 		rawRoot, err := os.ReadFile(rootKustSrc)
 		if err != nil {
@@ -255,6 +262,9 @@ func (m *ChamberManager) ApplyChamberManifests(ctx context.Context, dir string) 
 // core + extension Deployments to become Available (with Kueue feature-gate crash auto-recovery).
 func (m *ChamberManager) DeployChamber(ctx context.Context, initialNodes []map[string]any, setInitialNodes bool) error {
 	if err := m.checkCancelled(ctx, "before start"); err != nil {
+		return err
+	}
+	if _, err := m.ensureDeployDir(); err != nil {
 		return err
 	}
 	if _, err := m.EnsureNamespaceSafeForApply(ctx, false); err != nil {
@@ -315,7 +325,7 @@ func (m *ChamberManager) DeployChamber(ctx context.Context, initialNodes []map[s
 	if err := m.checkCancelled(ctx, "after apply"); err != nil {
 		return err
 	}
-	fmt.Printf("==> Waiting for chamber control-plane Deployments in '%s' to become Available...\n", m.ChamberNamespace)
+	m.printf("==> Waiting for chamber control-plane Deployments in '%s' to become Available...\n", m.ChamberNamespace)
 	return m.waitForAllChamberDeployments(ctx, baseDst, effFG, 300*time.Second)
 }
 
@@ -386,7 +396,7 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 	}
 
 	if len(allCRDDocs) > 0 {
-		fmt.Printf("==> Ensuring %d extension CRD(s) on virtual kwok-kube-apiserver...\n", len(allCRDNames))
+		m.printf("==> Ensuring %d extension CRD(s) on virtual kwok-kube-apiserver...\n", len(allCRDNames))
 		if err := cc.ApplyManifestsParallel(ctx, allCRDDocs, 8, "kueue-optimizer"); err != nil {
 			return err
 		}
@@ -409,7 +419,7 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 			return err
 		}
 		ordered := OrderNamespacesFirst(subbed)
-		fmt.Printf("==> Applying %d extension virtual manifest(s) to kwok-kube-apiserver...\n", len(ordered))
+		m.printf("==> Applying %d extension virtual manifest(s) to kwok-kube-apiserver...\n", len(ordered))
 		// Apply Namespace docs first, then remaining manifests.
 		var nsDocs, restDocs []map[string]any
 		for _, d := range ordered {
@@ -431,14 +441,29 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 		return nil
 	}
 
-	fmt.Printf("==> Waiting for extension AdmissionCheck(s) to become Active: %s...\n", strings.Join(allACNames, ", "))
+	m.printf("==> Waiting for extension AdmissionCheck(s) to become Active: %s...\n", strings.Join(allACNames, ", "))
 	waitStart := time.Now()
 	deadline := waitStart.Add(timeout)
 	lastACMap := map[string]map[string]any{}
+	var lastListErr error
 
-	for {
-		items, listErr := cc.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/admissionchecks", k8sclient.DefaultRequestOptions())
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rem := time.Until(deadline)
+		if attempt > 0 && rem <= 0 {
+			break
+		}
+		reqTimeout := 5 * time.Second
+		if rem > 0 && rem < reqTimeout {
+			reqTimeout = rem
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+		items, listErr := cc.ListItems(reqCtx, "/apis/kueue.x-k8s.io/v1beta2/admissionchecks", k8sclient.FastFailRequestOptions(reqTimeout))
+		cancel()
 		if listErr == nil {
+			lastListErr = nil
 			lastACMap = make(map[string]map[string]any, len(items))
 			active := map[string]bool{}
 			for _, it := range items {
@@ -458,8 +483,11 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 			if allActive {
 				return nil
 			}
+		} else if lastListErr == nil || !errors.Is(listErr, context.DeadlineExceeded) {
+			lastListErr = listErr
 		}
-		if time.Now().After(deadline) {
+		rem = time.Until(deadline)
+		if rem <= 0 {
 			break
 		}
 		waited := time.Since(waitStart)
@@ -472,7 +500,7 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 		if m.pollInterval > 0 && m.pollInterval < step {
 			step = m.pollInterval
 		}
-		if err := schema.SleepContext(ctx, step); err != nil {
+		if err := schema.SleepContext(ctx, min(step, rem)); err != nil {
 			return err
 		}
 	}
@@ -483,5 +511,85 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 	for _, acName := range sortedACs {
 		diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: %s", acName, schema.SummarizeObjectCondition(lastACMap[acName], "Active")))
 	}
+	if lastListErr != nil {
+		return fmt.Errorf(
+			"timed out waiting for extension AdmissionCheck(s) to become Active: %s (last list error: %v)",
+			strings.Join(diagParts, "; "), lastListErr,
+		)
+	}
 	return fmt.Errorf("timed out waiting for extension AdmissionCheck(s) to become Active: %s", strings.Join(diagParts, "; "))
+}
+
+// SyncKueueConfigurationToKWOKAPIServer mirrors ConfigMap/kueue-manager-config into virtual
+// kueue-system inside kwok-kube-apiserver via idempotent SSA.
+func (m *ChamberManager) SyncKueueConfigurationToKWOKAPIServer(ctx context.Context) error {
+	m.mu.Lock()
+	cfgYAML := m.renderedControllerManagerConfigYAML
+	m.mu.Unlock()
+	if strings.TrimSpace(cfgYAML) == "" {
+		live, err := m.ReadLiveKueueConfigYAML(ctx)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return fmt.Errorf("read ConfigMap/kueue-manager-config in namespace %q before syncing to virtual apiserver: %w", m.ChamberNamespace, err)
+		}
+		if strings.TrimSpace(live) == "" {
+			return nil
+		}
+		cfgYAML = live
+	}
+	cc := m.ChamberClient()
+	if cc == nil {
+		var err error
+		cc, err = m.EnsureKWOKConnection(ctx, true)
+		if err != nil {
+			return err
+		}
+	}
+	nsDoc := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Namespace",
+		"metadata":   map[string]any{"name": "kueue-system"},
+	}
+	if err := cc.SSAApplyDoc(ctx, nsDoc, ""); err != nil {
+		return err
+	}
+	cmDoc := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      "kueue-manager-config",
+			"namespace": "kueue-system",
+		},
+		"data": map[string]any{
+			"controller_manager_config.yaml": cfgYAML,
+		},
+	}
+	return cc.SSAApplyDoc(ctx, cmDoc, "")
+}
+
+// ApplyKWOKStages reads deploy/base/manifests/kwok-stages.yaml and SSA-applies all Stage docs concurrently.
+func (m *ChamberManager) ApplyKWOKStages(ctx context.Context) error {
+	deployDir, err := m.ensureDeployDir()
+	if err != nil {
+		return err
+	}
+	cc := m.ChamberClient()
+	if cc == nil {
+		cc, err = m.EnsureKWOKConnection(ctx, true)
+		if err != nil {
+			return err
+		}
+	}
+	stagesPath := filepath.Join(deployDir, "base", "manifests", "kwok-stages.yaml")
+	raw, err := os.ReadFile(stagesPath)
+	if err != nil {
+		return fmt.Errorf("read %q: %w", stagesPath, err)
+	}
+	docs, err := k8sclient.ParseYAMLDocuments(string(raw))
+	if err != nil {
+		return fmt.Errorf("parse %q: %w", stagesPath, err)
+	}
+	return cc.ApplyManifestsParallel(ctx, docs, 8, "")
 }

@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -238,6 +239,15 @@ func readWorkflowMaps(t *testing.T, s *Scraper) []map[string]any {
 func readExecEvents(t *testing.T, s *Scraper) []ExecutionTimeEvent {
 	t.Helper()
 	return readJSONLines[ExecutionTimeEvent](t, mustReadFile(t, s.cfg.ExecutionTimeFile))
+}
+
+func dumpEvents(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Sprintf("%+v", v)
+	}
+	return string(b)
 }
 
 type customTestHasher struct {

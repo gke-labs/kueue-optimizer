@@ -15,6 +15,7 @@
 package metrics
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math"
@@ -28,6 +29,12 @@ import (
 type entityFlavorKey struct {
 	entity string
 	subKey string
+}
+
+func sortedEntityFlavorKeys(m map[entityFlavorKey]float64) []entityFlavorKey {
+	return slices.SortedFunc(maps.Keys(m), func(a, b entityFlavorKey) int {
+		return cmp.Or(cmp.Compare(a.entity, b.entity), cmp.Compare(a.subKey, b.subKey))
+	})
 }
 
 type quotaResourceMap map[string]map[float64]map[entityFlavorKey]float64
@@ -155,11 +162,11 @@ func buildQuotaScopeRows(
 
 			qByEntity := make(map[string]float64)
 			uByEntity := make(map[string]float64)
-			for ef, qVal := range qEntries {
-				qByEntity[ef.entity] += qVal
+			for _, ef := range sortedEntityFlavorKeys(qEntries) {
+				qByEntity[ef.entity] += qEntries[ef]
 			}
-			for ef, uVal := range uEntries {
-				uByEntity[ef.entity] += uVal
+			for _, ef := range sortedEntityFlavorKeys(uEntries) {
+				uByEntity[ef.entity] += uEntries[ef]
 			}
 
 			totU, totQ := aggregateTotalsFn(res, ts, qByEntity, uByEntity)
@@ -296,8 +303,8 @@ func buildCQQuotaRows(
 		resTSTotals := make(map[float64]map[string]float64, len(tsMap))
 		for ts, entries := range tsMap {
 			totals := make(map[string]float64)
-			for ef, cVal := range entries {
-				totals[ef.entity] += cVal
+			for _, ef := range sortedEntityFlavorKeys(entries) {
+				totals[ef.entity] += entries[ef]
 			}
 			resTSTotals[ts] = totals
 		}
@@ -306,8 +313,8 @@ func buildCQQuotaRows(
 
 	cqTotals := func(res string, ts float64, qByCQ, uByCQ map[string]float64) (float64, float64) {
 		totU := 0.0
-		for _, u := range uByCQ {
-			totU += u
+		for _, cq := range slices.Sorted(maps.Keys(uByCQ)) {
+			totU += uByCQ[cq]
 		}
 		knownCohorts := allCohortsByRes[res]
 		qByCohortTS := cohortQByResTS[res][ts]
@@ -322,7 +329,7 @@ func buildCQQuotaRows(
 		for cq := range uByCQ {
 			cqs[cq] = struct{}{}
 		}
-		for cq := range cqs {
+		for _, cq := range slices.Sorted(maps.Keys(cqs)) {
 			cName := cqCohortByName[cq]
 			rootC := ""
 			if cName != "" {
@@ -336,7 +343,7 @@ func buildCQQuotaRows(
 			}
 		}
 		totQ := standaloneQ
-		for r := range coveredRoots {
+		for _, r := range slices.Sorted(maps.Keys(coveredRoots)) {
 			totQ += math.Max(qByCohortTS[r], cqQByRoot[r])
 		}
 		return totU, totQ
@@ -400,14 +407,14 @@ func buildCohortQuotaRows(
 		roots := rootCohortsByRes[res]
 		totQ := 0.0
 		totU := 0.0
-		for c, v := range qByCohort {
+		for _, c := range slices.Sorted(maps.Keys(qByCohort)) {
 			if _, isRoot := roots[c]; isRoot {
-				totQ += v
+				totQ += qByCohort[c]
 			}
 		}
-		for c, v := range uByCohort {
+		for _, c := range slices.Sorted(maps.Keys(uByCohort)) {
 			if _, isRoot := roots[c]; isRoot {
-				totU += v
+				totU += uByCohort[c]
 			}
 		}
 		return totU, totQ

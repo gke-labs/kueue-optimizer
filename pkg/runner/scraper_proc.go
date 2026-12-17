@@ -29,6 +29,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const (
@@ -344,7 +346,7 @@ func StartClusterScraper(opts StartScraperOptions) (*ScraperProcessHandle, error
 		if waitErr != nil {
 			var exitErr *exec.ExitError
 			if errors.As(waitErr, &exitErr) {
-				code = exitErr.ExitCode()
+				code = exitCodeFromExitError(exitErr)
 			} else {
 				code = 1
 			}
@@ -493,7 +495,13 @@ func WaitForScraperT0Barrier(
 				}
 			}
 		}
+		var ctxDone <-chan struct{}
+		if ctx != nil {
+			ctxDone = ctx.Done()
+		}
 		select {
+		case <-ctxDone:
+			return ctx.Err()
 		case <-handle.Done():
 		case <-time.After(100 * time.Millisecond):
 		}
@@ -502,12 +510,13 @@ func WaitForScraperT0Barrier(
 }
 
 // StopClusterScrapers sends SIGTERM to all scrapers so they flush traces, escalating to SIGKILL after grace.
-func StopClusterScrapers(scrapers []*ScraperProcessHandle, settle, grace time.Duration) {
+// Context cancellation short-circuits the settle and grace waits so forced teardown stays responsive.
+func StopClusterScrapers(ctx context.Context, scrapers []*ScraperProcessHandle, settle, grace time.Duration) {
 	if len(scrapers) == 0 {
 		return
 	}
 	if settle > 0 {
-		time.Sleep(settle)
+		_ = schema.SleepContext(ctx, settle)
 	}
 	for _, s := range scrapers {
 		if s == nil || s.Cmd == nil || s.Cmd.Process == nil {
@@ -520,6 +529,10 @@ func StopClusterScrapers(scrapers []*ScraperProcessHandle, settle, grace time.Du
 	if grace < 0 {
 		grace = 0
 	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	deadline := time.Now().Add(grace)
 	var needsKill []*ScraperProcessHandle
 	for _, s := range scrapers {
@@ -527,6 +540,10 @@ func StopClusterScrapers(scrapers []*ScraperProcessHandle, settle, grace time.Du
 			continue
 		}
 		if exited, _ := s.Exited(); exited {
+			continue
+		}
+		if ctx != nil && ctx.Err() != nil {
+			needsKill = append(needsKill, s)
 			continue
 		}
 		rem := time.Until(deadline)
@@ -538,6 +555,9 @@ func StopClusterScrapers(scrapers []*ScraperProcessHandle, settle, grace time.Du
 		select {
 		case <-s.Done():
 			timer.Stop()
+		case <-ctxDone:
+			timer.Stop()
+			needsKill = append(needsKill, s)
 		case <-timer.C:
 			needsKill = append(needsKill, s)
 		}

@@ -16,12 +16,38 @@ package samplescrape
 
 import (
 	"bytes"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
+
+type cachedSampleScrape struct {
+	files map[string]string
+	specs []WorkloadSpec
+}
+
+var loadCachedSampleScrape = sync.OnceValues(func() (*cachedSampleScrape, error) {
+	files, specs, err := RenderFiles()
+	if err != nil {
+		return nil, err
+	}
+	return &cachedSampleScrape{files: files, specs: specs}, nil
+})
+
+func init() {
+	renderFilesFn = func() (map[string]string, []WorkloadSpec, error) {
+		c, err := loadCachedSampleScrape()
+		if err != nil {
+			return nil, nil, err
+		}
+		return maps.Clone(c.files), slices.Clone(c.specs), nil
+	}
+}
 
 func repoSampleScrapeDir(t *testing.T) string {
 	t.Helper()

@@ -353,10 +353,10 @@ func SetupAndActivateFederation(
 		err        error
 	}
 	localResults := make([]localRes, len(workers))
-	runParallel(len(workers), min(24, len(workers)), func(i int) {
+	runParallel(ctx, len(workers), min(24, len(workers)), func(c context.Context, i int) {
 		w := workers[i]
 		fk, hp, err := bootstrapWorkerLocalInitialState(
-			ctx, federation.Workers[w], mkBundle.Workers[w], bootstrapRefTime,
+			c, federation.Workers[w], mkBundle.Workers[w], bootstrapRefTime,
 			func(pods [][2]string) { recordWorkerHeldPods(w, pods) }, out,
 		)
 		localResults[i] = localRes{finiteKeys: fk, heldPods: hp, err: err}
@@ -442,15 +442,15 @@ func SetupAndActivateFederation(
 	// Activate worker queues first, then extract cross-chamber worker kubeconfigs.
 	kubeconfigs := make([]string, len(workers))
 	kcErrs := make([]error, len(workers))
-	runParallel(len(workers), min(24, len(workers)), func(i int) {
+	runParallel(ctx, len(workers), min(24, len(workers)), func(c context.Context, i int) {
 		wName := workers[i]
 		wMgr := federation.Workers[wName]
 		qDocs := docsOfKind(mkBundle.Workers[wName].Bundle, "ClusterQueue", "LocalQueue")
-		if err := wMgr.ChamberClient().ApplyAndWaitQueues(ctx, qDocs, timeout); err != nil {
+		if err := wMgr.ChamberClient().ApplyAndWaitQueues(c, qDocs, timeout); err != nil {
 			kcErrs[i] = err
 			return
 		}
-		kc, err := chamber.ExtractWorkerExternalKubeconfig(ctx, wMgr, true, false)
+		kc, err := chamber.ExtractWorkerExternalKubeconfig(c, wMgr, true, false)
 		kubeconfigs[i] = kc
 		kcErrs[i] = err
 	})

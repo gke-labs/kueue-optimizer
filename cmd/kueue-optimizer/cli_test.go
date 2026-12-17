@@ -269,13 +269,13 @@ func TestPairedBoolFlagsAndAliases(t *testing.T) {
 	})
 
 	t.Run("validate_testrunner_cli_args", func(t *testing.T) {
-		if err := ValidateTestrunnerCLIArgs([]string{"--speedup", "2", "--duration", "30s", "--no-fair-sharing"}); err != nil {
+		if err := validateTestrunnerCLIArgs([]string{"--speedup", "2", "--duration", "30s", "--no-fair-sharing"}); err != nil {
 			t.Fatalf("expected valid args, got %v", err)
 		}
-		if err := ValidateTestrunnerCLIArgs([]string{"--definitely-not-a-real-flag"}); err == nil {
+		if err := validateTestrunnerCLIArgs([]string{"--definitely-not-a-real-flag"}); err == nil {
 			t.Fatalf("expected unknown flag error")
 		}
-		if err := ValidateTestrunnerCLIArgs([]string{"--missing-duration-policy", "invalid"}); err == nil {
+		if err := validateTestrunnerCLIArgs([]string{"--missing-duration-policy", "invalid"}); err == nil {
 			t.Fatalf("expected invalid choice error")
 		}
 	})

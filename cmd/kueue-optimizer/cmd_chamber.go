@@ -58,7 +58,7 @@ func runChamberRenderOrApply(ctx context.Context, cmd string, args []string, std
 	adhocOnly := false
 	fairSharing := schema.EnvBool("FAIR_SHARING", true)
 
-	fs := newFlagSet("chamber "+cmd, io.Discard)
+	fs := newFlagSet("chamber " + cmd)
 	target, err := bindRegistryTargetFlags(fs, "")
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
@@ -74,7 +74,7 @@ func runChamberRenderOrApply(ctx context.Context, cmd string, args []string, std
 		return code
 	}
 
-	opts, err := target.toChamberOptions()
+	opts, err := target.toChamberOptions(stdout, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 2
@@ -133,7 +133,7 @@ func runChamberRenderOrApply(ctx context.Context, cmd string, args []string, std
 
 func runChamberDelete(ctx context.Context, cmd string, args []string, stdout, stderr io.Writer) int {
 	ns := schema.EnvStr("NAMESPACE", schema.DefaultChamberNamespace)
-	fs := newFlagSet("chamber "+cmd, io.Discard)
+	fs := newFlagSet("chamber " + cmd)
 	fs.StringVarP(&ns, "namespace", "n", ns, "Target host cluster chamber namespace to delete")
 
 	usage := fmt.Sprintf("Usage:\n  kueue-optimizer chamber %s [flags]", cmd)
@@ -141,7 +141,11 @@ func runChamberDelete(ctx context.Context, cmd string, args []string, stdout, st
 		return code
 	}
 
-	mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{ChamberNamespace: ns})
+	mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: ns,
+		Out:              stdout,
+		ErrOut:           stderr,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
@@ -164,7 +168,7 @@ func runChamberLocalKubeconfig(ctx context.Context, args []string, stdout, stder
 	port := defaultPort
 	outPath := ""
 
-	fs := newFlagSet("chamber local-kubeconfig", io.Discard)
+	fs := newFlagSet("chamber local-kubeconfig")
 	fs.StringVarP(&ns, "namespace", "n", ns, "Target host cluster chamber namespace")
 	fs.IntVar(&port, "port", port, "Localhost apiserver port rewritten into kubeconfig server URL")
 	fs.StringVar(&outPath, "out", "", "Output kubeconfig file path (default: KUBECONFIG_OUT env or <root>/kwok-<ns>.kubeconfig)")
@@ -178,6 +182,8 @@ func runChamberLocalKubeconfig(ctx context.Context, args []string, stdout, stder
 		ChamberNamespace: ns,
 		APIServerPort:    port,
 		KubeconfigOut:    outPath,
+		Out:              stdout,
+		ErrOut:           stderr,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)

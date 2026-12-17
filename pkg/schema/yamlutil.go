@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // YAMLSpecialStrings contains case-folded YAML 1.1/1.2 reserved scalars that must always be quoted.
@@ -205,8 +206,11 @@ func yamlScalar(val any) string {
 			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
 				return strconv.FormatInt(n, 10)
 			}
+			if isDecimalIntString(s) {
+				return s
+			}
 		}
-		if f, err := strconv.ParseFloat(s, 64); err == nil {
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			return yamlFloatScalar(f)
 		}
 		return yamlString(s)
@@ -215,6 +219,46 @@ func yamlScalar(val any) string {
 	default:
 		return yamlString(fmt.Sprint(val))
 	}
+}
+
+// normalizeYAMLStruct converts Go structs (including runtime.Object implementations)
+// and typed nil pointers into unstructured maps/slices/scalars so YAML rendering never
+// falls back to fmt.Sprint Go-struct syntax.
+func normalizeYAMLStruct(val any) (any, bool) {
+	if val == nil {
+		return nil, false
+	}
+	switch val.(type) {
+	case bool, string, []byte,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64, PyFloat, json.Number,
+		OrderedObj, *OrderedObj,
+		map[string]any, map[string]string, map[any]any,
+		[]any, []map[string]any, []string:
+		return val, false
+	}
+	rv := reflect.ValueOf(val)
+	if rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return nil, true
+	}
+	if ro, ok := val.(runtime.Object); ok {
+		if u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(ro); err == nil {
+			return u, true
+		}
+	}
+	elemKind := rv.Kind()
+	if elemKind == reflect.Pointer {
+		elemKind = rv.Elem().Kind()
+	}
+	if elemKind == reflect.Struct {
+		if raw, err := json.Marshal(val); err == nil {
+			if decoded, err := decodeNormalizedJSON(raw); err == nil {
+				return decoded, true
+			}
+		}
+	}
+	return val, false
 }
 
 type yamlMapEntry struct {
@@ -357,6 +401,9 @@ func orderedMapEntries(entries []yamlMapEntry, preserveOrder bool, level int, pa
 }
 
 func formatYAMLKV(prefix string, key, value any, childIndent int) []string {
+	if conv, ok := normalizeYAMLStruct(value); ok {
+		value = conv
+	}
 	keyStr := yamlKey(key)
 	if entries, _, isMap := asYAMLMapEntries(value); isMap {
 		if len(entries) == 0 {
@@ -379,13 +426,16 @@ func formatYAMLKV(prefix string, key, value any, childIndent int) []string {
 	return []string{fmt.Sprintf("%s%s: %s", prefix, keyStr, yamlScalar(value))}
 }
 
-// ToCleanYAML serializes a Go map/OrderedObj/slice/scalar into clean, deterministic Kubernetes YAML.
+// ToCleanYAML serializes a Go map/OrderedObj/slice/struct/scalar into clean, deterministic Kubernetes YAML.
 func ToCleanYAML(obj any) string {
 	return ToCleanYAMLIndent(obj, 0, "")
 }
 
 // ToCleanYAMLIndent serializes obj starting at the specified 2-space indent level and parentKey context.
 func ToCleanYAMLIndent(obj any, indent int, parentKey string) string {
+	if conv, ok := normalizeYAMLStruct(obj); ok {
+		obj = conv
+	}
 	pad := strings.Repeat("  ", indent)
 	if entries, ordered, isMap := asYAMLMapEntries(obj); isMap {
 		if len(entries) == 0 {
@@ -410,6 +460,9 @@ func ToCleanYAMLIndent(obj any, indent int, parentKey string) string {
 		}
 		lines := make([]string, 0, len(items))
 		for _, item := range items {
+			if conv, ok := normalizeYAMLStruct(item); ok {
+				item = conv
+			}
 			if entries, ordered, isMap := asYAMLMapEntries(item); isMap {
 				if len(entries) == 0 {
 					lines = append(lines, pad+"- {}")
@@ -513,6 +566,12 @@ func ObjToPrettyYAML(obj any) string {
 		}
 		return stripped + "\n"
 	}
+	if conv, ok := normalizeYAMLStruct(obj); ok {
+		if conv == nil {
+			return ""
+		}
+		obj = conv
+	}
 	switch v := obj.(type) {
 	case map[string]any:
 		return DocsToPrettyYAML([]map[string]any{v})
@@ -527,22 +586,54 @@ func ObjToPrettyYAML(obj any) string {
 		if len(v) > 0 {
 			return DocsToPrettyYAML(v)
 		}
+		return "[]\n"
 	case []any:
 		var docs []map[string]any
+		allMaps := len(v) > 0
 		for _, item := range v {
+			if conv, ok := normalizeYAMLStruct(item); ok {
+				item = conv
+			}
 			if m, ok := item.(map[string]any); ok {
 				docs = append(docs, m)
+			} else {
+				allMaps = false
 			}
 		}
-		if len(docs) > 0 {
+		if allMaps && len(docs) > 0 {
 			return DocsToPrettyYAML(docs)
 		}
+		return ToCleanYAML(v) + "\n"
 	}
-	return fmt.Sprint(obj) + "\n"
+	if _, _, isMap := asYAMLMapEntries(obj); isMap {
+		return ToCleanYAML(obj) + "\n"
+	}
+	if items, isSlice := asYAMLSlice(obj); isSlice {
+		var docs []map[string]any
+		allMaps := len(items) > 0
+		for _, item := range items {
+			if conv, ok := normalizeYAMLStruct(item); ok {
+				item = conv
+			}
+			if m, ok := item.(map[string]any); ok {
+				docs = append(docs, m)
+			} else {
+				allMaps = false
+			}
+		}
+		if allMaps && len(docs) > 0 {
+			return DocsToPrettyYAML(docs)
+		}
+		return ToCleanYAML(obj) + "\n"
+	}
+	return ToCleanYAML(obj) + "\n"
 }
 
 // DescribeK8sObjHeader returns a concise "Kind namespace/name" or "Kind name" label for a Kubernetes manifest.
 func DescribeK8sObjHeader(obj any) string {
+	if conv, ok := normalizeYAMLStruct(obj); ok {
+		obj = conv
+	}
 	m, ok := obj.(map[string]any)
 	if !ok || m == nil {
 		return "Object"

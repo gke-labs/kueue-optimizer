@@ -24,7 +24,7 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 )
 
-// SingleChamberReportOptions configures RunSingleChamberReport (matching kueue_metrics_report.py CLI).
+// SingleChamberReportOptions configures RunSingleChamberReport for single-chamber metrics reporting.
 type SingleChamberReportOptions struct {
 	Namespace           string
 	WorkloadNamespace   string
@@ -130,7 +130,7 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	if effectiveStep > opts.Step {
 		_, _ = fmt.Fprintf(
 			out,
-			"  Note: Auto-scaled query step from %gs to %gs for %.0fs window (Prometheus 11,000-point limit).\n",
+			"  Note: Auto-scaled query step from %.6gs to %.6gs for %.0fs window (Prometheus 11,000-point limit).\n",
 			opts.Step, effectiveStep, queryEnd-rangeStart,
 		)
 	}
@@ -224,7 +224,7 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 		_, _ = fmt.Fprintln(out, "  (No gauge samples recorded)")
 	}
 
-	counterWinLbl := fmt.Sprintf("%gs", counterWindowSec)
+	counterWinLbl := fmt.Sprintf("%.6gs", counterWindowSec)
 	_, _ = fmt.Fprintln(out, "")
 	_, _ = fmt.Fprintf(out, "=== 2. Kueue Counter Metrics (P50, P90, P99, AVG of %s-window increase) ===\n", counterWinLbl)
 	_, _ = fmt.Fprintln(out, "    Ref: https://kueue.sigs.k8s.io/docs/reference/metrics/")
@@ -284,8 +284,9 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	evictSummaryRows, evictBreakdownRows := ReportAggregatedEvictionsAndReclaims(rangeByName, opts.StartEpoch)
 
 	clusterSnapshot := opts.Snapshot
+	var snapshotErr error
 	if clusterSnapshot == nil {
-		clusterSnapshot = LoadOrFetchClusterSnapshot(
+		clusterSnapshot, snapshotErr = loadOrFetchClusterSnapshotWithError(
 			ctx,
 			opts.ClusterSnapshotJSON,
 			opts.Namespace,
@@ -333,6 +334,9 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 
 	_, _ = fmt.Fprintln(out, "")
 	_, _ = fmt.Fprintln(out, "=== 5.4 Effective Uninterrupted Cluster Saturation ===")
+	if snapshotErr != nil {
+		_, _ = fmt.Fprintf(out, "    WARNING: Failed to capture live cluster snapshot: %s\n", sanitizeErrorSummary(snapshotErr.Error(), 180))
+	}
 	if effSatSubtitle != "" {
 		_, _ = fmt.Fprintln(out, effSatSubtitle)
 	}

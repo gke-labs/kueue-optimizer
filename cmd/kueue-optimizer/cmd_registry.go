@@ -22,8 +22,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spf13/pflag"
-
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -64,10 +62,10 @@ func withRegistryManager(
 	resolvePort bool,
 	args []string,
 	stdout, stderr io.Writer,
-	bindExtra func(fs *pflag.FlagSet),
+	bindExtra func(fs *cliFlagSet),
 	fn func(mgr *chamber.ChamberManager, posArg string) int,
 ) int {
-	fs := newFlagSet(name, io.Discard)
+	fs := newFlagSet(name)
 	target, err := bindRegistryTargetFlags(fs, "Host-cluster container request profile for staged kwok-registry: 'default' or 'small'")
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
@@ -93,7 +91,7 @@ func withRegistryManager(
 		posArg = fs.Arg(0)
 	}
 
-	mgr, err := target.newChamberManager()
+	mgr, err := target.newChamberManager(stdout, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
@@ -146,7 +144,7 @@ func runRegistryStatus(ctx context.Context, args []string, stdout, stderr io.Wri
 	asJSON := false
 	const usage = "Usage:\n  kueue-optimizer registry status [flags]"
 	return withRegistryManager(ctx, "registry status", usage, "", true, args, stdout, stderr,
-		func(fs *pflag.FlagSet) {
+		func(fs *cliFlagSet) {
 			fs.BoolVar(&asJSON, "json", false, "Emit machine-readable JSON output")
 		},
 		func(mgr *chamber.ChamberManager, _ string) int {
@@ -182,14 +180,19 @@ func runRegistryStatus(ctx context.Context, args []string, stdout, stderr io.Wri
 				}
 			}
 
+			regPort := mgr.EffectiveRegistryPort()
 			if asJSON {
+				var memJSON any = map[string]any{}
+				if memUsage != nil {
+					memJSON = memUsage
+				}
 				payload := map[string]any{
 					"namespace":      mgr.ChamberNamespace,
 					"running":        readyReplicas > 0,
 					"ready_replicas": readyReplicas,
-					"endpoint":       fmt.Sprintf("localhost:%d", mgr.RegistryPort),
-					"node_port":      mgr.RegistryPort,
-					"memory_usage":   memUsage,
+					"endpoint":       fmt.Sprintf("localhost:%d", regPort),
+					"node_port":      regPort,
+					"memory_usage":   memJSON,
 					"images":         images,
 				}
 				raw, _ := json.MarshalIndent(payload, "", "  ")
@@ -206,7 +209,7 @@ func runRegistryStatus(ctx context.Context, args []string, stdout, stderr io.Wri
 			fmt.Fprintln(stdout, "================================================================================")
 			fmt.Fprintf(stdout, "  Chamber Namespace  : %s\n", mgr.ChamberNamespace)
 			fmt.Fprintf(stdout, "  Status             : %s (readyReplicas=%d)\n", statusLabel, readyReplicas)
-			fmt.Fprintf(stdout, "  Endpoint / NodePort: localhost:%d (NodePort %d -> 5000)\n", mgr.RegistryPort, mgr.RegistryPort)
+			fmt.Fprintf(stdout, "  Endpoint / NodePort: localhost:%d (NodePort %d -> 5000)\n", regPort, regPort)
 			if memUsage != nil {
 				fmt.Fprintf(stdout,
 					"  RAM (tmpfs) Usage  : %.2f MiB / %.2f MiB (%s, avail %.2f MiB on %s)\n",
@@ -252,7 +255,7 @@ func runRegistryPush(ctx context.Context, args []string, stdout, stderr io.Write
 	setKueue := false
 	const usage = "Usage:\n  kueue-optimizer registry push <source-image> [flags]"
 	return withRegistryManager(ctx, "registry push", usage, "<source-image>", false, args, stdout, stderr,
-		func(fs *pflag.FlagSet) {
+		func(fs *cliFlagSet) {
 			fs.StringVar(&repo, "repo", "kueue", "Target repository name in chamber registry")
 			fs.StringVar(&tag, "tag", "", "Target tag in chamber registry (default: source tag or 'adhoc')")
 			fs.BoolVar(&setKueue, "set-kueue", false, "Patch and roll out deployment/kueue-controller-manager with the pushed image")
@@ -275,7 +278,7 @@ func runRegistryBuildKueue(ctx context.Context, args []string, stdout, stderr io
 	setKueue := false
 	const usage = "Usage:\n  kueue-optimizer registry build-kueue <kueue-dir> [flags]"
 	return withRegistryManager(ctx, "registry build-kueue", usage, "<kueue-dir>", false, args, stdout, stderr,
-		func(fs *pflag.FlagSet) {
+		func(fs *cliFlagSet) {
 			fs.StringVar(&tag, "tag", "adhoc", "Target tag in chamber registry")
 			fs.StringVar(&dockerfile, "dockerfile", "", "Optional path to Dockerfile (defaults to <kueue-dir>/Dockerfile)")
 			fs.StringArrayVar(&buildArgs, "build-arg", nil, "Optional Docker --build-arg KEY=VAL (may be repeated)")
@@ -296,7 +299,7 @@ func runRegistryDelete(ctx context.Context, args []string, stdout, stderr io.Wri
 	runGC := true
 	const usage = "Usage:\n  kueue-optimizer registry delete <image-ref> [flags]"
 	return withRegistryManager(ctx, "registry delete", usage, "<image-ref>", false, args, stdout, stderr,
-		func(fs *pflag.FlagSet) {
+		func(fs *cliFlagSet) {
 			addBoolPairFlag(fs, &runGC, "gc", true, "Run registry garbage-collect after manifest deletion (default: true)")
 		},
 		func(mgr *chamber.ChamberManager, imageRef string) int {
@@ -342,11 +345,12 @@ func runRegistryPortForward(ctx context.Context, args []string, stdout, stderr i
 				fmt.Fprintf(stderr, "ERROR: %v\n", err)
 				return 1
 			}
+			regPort := mgr.EffectiveRegistryPort()
 			fmt.Fprintf(stdout,
 				"==> Port-forwarding per-chamber registry in '%s' on http://localhost:%d -> svc/kwok-registry:5000 (Ctrl-C to stop)...\n",
-				mgr.ChamberNamespace, mgr.RegistryPort,
+				mgr.ChamberNamespace, regPort,
 			)
-			pf, err := host.PortForwardService(ctx, mgr.ChamberNamespace, "kwok-registry", mgr.RegistryPort, 5000)
+			pf, err := host.PortForwardService(ctx, mgr.ChamberNamespace, "kwok-registry", regPort, 5000)
 			if err != nil {
 				fmt.Fprintf(stderr, "ERROR: %v\n", err)
 				return 1

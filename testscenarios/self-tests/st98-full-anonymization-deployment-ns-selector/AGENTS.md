@@ -121,50 +121,29 @@ rm -rf /tmp/st98-anon /tmp/st98-dict.txt
   --scrape-dictionary-file /tmp/st98-dict.txt | tee /tmp/st98-orig.log
 
 # 2. Verify zero plaintext leaks, consistent namespaceSelector hashes, salted templateHash & dictionary:
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-leaked = [
-    "rf-finance-tpu", "cq-finance-prod", "app-finance-serving", "app-finance-batch",
-    "lq-finance-serving", "lq-finance-batch", "finance-core", "dep-risk-scorer",
-    "job-eod-reconcile", "kwok-node-", "carol", "dave", "eod-ledger-close",
-]
-infra_path = Path("/tmp/st98-anon/infra.json")
-wf_path = Path("/tmp/st98-anon/workflows.json")
-exec_path = Path("/tmp/st98-anon/execution-time.json")
-all_txt = "\n".join(p.read_text(encoding="utf-8") for p in (infra_path, wf_path, exec_path))
-found = [t for t in leaked if t in all_txt]
-assert not found, f"Plaintext leak(s) found: {found}"
-
-infra_recs = [json.loads(line) for line in infra_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-ns_docs = {
-    rec["payload"]["metadata"]["name"]: rec["payload"]["metadata"].get("labels", {})
-    for rec in infra_recs
-    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "Namespace"
-}
-cq_docs = [
-    rec["payload"]
-    for rec in infra_recs
-    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "ClusterQueue"
-]
-assert len(cq_docs) == 1
-nsel = cq_docs[0]["spec"]["namespaceSelector"]
-team_hash = nsel["matchLabels"]["team"]
-in_vals = set(nsel["matchExpressions"][0]["values"])
-assert in_vals <= set(ns_docs), f"namespaceSelector In values {in_vals} missing from Namespace names {set(ns_docs)}"
-for ns_name in in_vals:
-    assert ns_docs[ns_name].get("team") == team_hash
-    assert ns_docs[ns_name].get("kubernetes.io/metadata.name") == ns_name
-
-dict_lines = Path("/tmp/st98-dict.txt").read_text(encoding="utf-8").splitlines()
-mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {
-    "cq-finance-prod", "app-finance-serving", "app-finance-batch",
-    "finance-core", "dep-risk-scorer", "job-eod-reconcile", "kwok-node-0",
-} <= mapped
-print(f"OK: 0 leaks; namespaceSelector & {len(dict_lines)} dictionary entries verified.")
-PY
+( set -euo pipefail
+  for tok in rf-finance-tpu cq-finance-prod app-finance-serving app-finance-batch \
+    lq-finance-serving lq-finance-batch finance-core dep-risk-scorer \
+    job-eod-reconcile kwok-node- carol dave eod-ledger-close; do
+    if grep -Fq "$tok" /tmp/st98-anon/infra.json /tmp/st98-anon/workflows.json /tmp/st98-anon/execution-time.json; then
+      echo "ERROR: plaintext leak found: $tok" >&2; exit 1
+    fi
+  done
+  jq -se '
+    (reduce (.[] | select(.eventType=="New" and .payload.kind=="Namespace") | .payload.metadata) as $m ({}; .[$m.name] = ($m.labels // {}))) as $ns |
+    [.[] | select(.eventType=="New" and .payload.kind=="ClusterQueue") | .payload] as $cqs |
+    (($cqs | length) == 1) and
+    ($cqs[0].spec.namespaceSelector |
+      (.matchLabels.team) as $team |
+      (.matchExpressions[0].values | length > 0 and
+        all(.[]; ($ns[.] != null) and ($ns[.].team == $team) and ($ns[.]["kubernetes.io/metadata.name"] == .))))
+  ' /tmp/st98-anon/infra.json > /dev/null
+  for orig in cq-finance-prod app-finance-serving app-finance-batch \
+    finance-core dep-risk-scorer job-eod-reconcile kwok-node-0; do
+    awk -v want="$orig" '$2 == want { found=1 } END { exit !found }' /tmp/st98-dict.txt
+  done
+  echo "OK: 0 leaks; namespaceSelector & $(wc -l < /tmp/st98-dict.txt) dictionary entries verified."
+)
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:
 ./bin/kueue-optimizer testrunner /tmp/st98-anon --duration 34s --dry-run

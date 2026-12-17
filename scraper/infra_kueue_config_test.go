@@ -149,10 +149,10 @@ waitForPodsReady:
 
 	evs := readInfraEvents(t, scraper)
 	if len(evs) != 3 {
-		t.Fatalf("expected [New, Update, Deleted] Configuration events, got %d: %+v", len(evs), evs)
+		t.Fatalf("expected [New, Update, Deleted] Configuration events, got %d:\n%s", len(evs), dumpEvents(t, evs))
 	}
 	if evs[0].EventType != EventNew || evs[1].EventType != EventUpdate || evs[2].EventType != EventDeleted {
-		t.Errorf("unexpected Configuration event sequence: %+v", evs)
+		t.Errorf("unexpected Configuration event sequence:\n%s", dumpEvents(t, evs))
 	}
 	updMap, ok := evs[1].Payload.(map[string]any)
 	if !ok {
@@ -223,7 +223,7 @@ func TestScrapePriorityClassesDeploymentFeatureGatesAndInfraWatch(t *testing.T) 
 
 	evs := readInfraEvents(t, scraper)
 	if len(evs) != 4 {
-		t.Fatalf("expected 4 infra events [Configuration(New), PriorityClass(New), ClusterQueue(New), ClusterQueue(Update)], got %d: %+v", len(evs), evs)
+		t.Fatalf("expected 4 infra events [Configuration(New), PriorityClass(New), ClusterQueue(New), ClusterQueue(Update)], got %d:\n%s", len(evs), dumpEvents(t, evs))
 	}
 	cfgMap, _ := evs[0].Payload.(map[string]any)
 	fgMap, _ := cfgMap["featureGates"].(map[string]any)
@@ -231,7 +231,7 @@ func TestScrapePriorityClassesDeploymentFeatureGatesAndInfraWatch(t *testing.T) 
 		t.Errorf("unexpected merged Configuration payload: %+v", cfgMap)
 	}
 	if evs[3].EventType != EventUpdate {
-		t.Errorf("expected ClusterQueue Update event, got %+v", evs[3])
+		t.Errorf("expected ClusterQueue Update event, got:\n%s", dumpEvents(t, evs[3]))
 	}
 }
 
@@ -361,7 +361,7 @@ func TestEmptyKueueNamespaceOrConfigMapDisablesConfigurationScraping(t *testing.
 
 			evs := readInfraEvents(t, s)
 			if len(evs) != tc.wantConfigEvents {
-				t.Fatalf("expected %d Configuration events, got %d: %+v", tc.wantConfigEvents, len(evs), evs)
+				t.Fatalf("expected %d Configuration events, got %d:\n%s", tc.wantConfigEvents, len(evs), dumpEvents(t, evs))
 			}
 		})
 	}

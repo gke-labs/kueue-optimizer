@@ -158,6 +158,8 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 
 All workflows below are invoked automatically when you drive the repository through an AI coding agent (Gemini CLI, Antigravity, or Claude Code), and can also be run directly from the shell via the unified Go CLI binary (`make build-cli` produces `./bin/kueue-optimizer`). For complete CLI flags, controller-config precedence, and metrics interpretation, see [`TESTRUNNER.md`](TESTRUNNER.md).
 
+> **Invoking `kueue-optimizer` outside the repository directory:** The CLI locates its `deploy/` directory and default repository root in order: `KUEUE_OPTIMIZER_ROOT` (if set), ancestors of the executable path (`bin/kueue-optimizer` -> repo root), and ancestors of the current working directory. If you copy or install the binary elsewhere (for example on `$PATH`), export `KUEUE_OPTIMIZER_ROOT=/path/to/kueue-optimizer` so chamber rendering, verification, and default scraper paths resolve cleanly.
+
 ### 1. Replay a 3-File Scenario Bundle (`kueue-optimizer testrunner`)
 
 `./bin/kueue-optimizer testrunner` deploys an isolated **`kueue-optimizer` chamber**, recreates the cluster topology and queues from `infra.json`, replays `workflows.json` with durations from `execution-time.json`, prints the **Sections `5.1`–`5.4`** evaluation report via `pkg/metrics/` (also invocable standalone via `./bin/kueue-optimizer metrics`), and cleans up the chamber namespace automatically:

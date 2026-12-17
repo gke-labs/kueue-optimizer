@@ -123,7 +123,21 @@ func TestResolveGVRAndRESTPathAll36KindsAndFallback(t *testing.T) {
 		t.Fatalf("version override = %q, err=%v", gotOverride, err)
 	}
 
-	// English pluralization fallbacks.
+	// GroupKind collision check: ray.io/v1 Workload must not match kueue's Workload.
+	if _, ok := LookupResourceAPIInfoByGK("ray.io/v1", "Workload"); ok {
+		t.Fatalf("LookupResourceAPIInfoByGK(ray.io/v1, Workload) should not match kueue Workload")
+	}
+	if info, ok := LookupResourceAPIInfoByGK("kueue.x-k8s.io/v1beta1", "Workload"); !ok || info.Resource != "workloads" {
+		t.Fatalf("LookupResourceAPIInfoByGK(kueue.x-k8s.io/v1beta1, Workload) = (%+v, %v)", info, ok)
+	}
+
+	// URL path escaping in ResourceRESTPath / BuildAPIPath.
+	escapedPath, err := ResourceRESTPath("v1", "Pod", "team/a?x=1", "a/b?c")
+	if err != nil || escapedPath != "/api/v1/namespaces/team%2Fa%3Fx=1/pods/a%2Fb%3Fc" {
+		t.Fatalf("escaped ResourceRESTPath = %q (err=%v)", escapedPath, err)
+	}
+
+	// English pluralization fallbacks (unknown kinds default to namespaced + default namespace).
 	fallbacks := []struct {
 		kind     string
 		wantRes  string
@@ -131,7 +145,7 @@ func TestResolveGVRAndRESTPathAll36KindsAndFallback(t *testing.T) {
 		wantPath string
 	}{
 		{"Policy", "policies", "ns1", "/apis/custom.io/v1/namespaces/ns1/policies/p1"},
-		{"NetworkPolicy", "networkpolicies", "", "/apis/custom.io/v1/networkpolicies/p1"},
+		{"NetworkPolicy", "networkpolicies", "", "/apis/custom.io/v1/namespaces/default/networkpolicies/p1"},
 		{"Gateway", "gateways", "ns1", "/apis/custom.io/v1/namespaces/ns1/gateways/p1"},
 		{"Ingress", "ingresses", "ns1", "/apis/custom.io/v1/namespaces/ns1/ingresses/p1"},
 		{"Sandbox", "sandboxes", "ns1", "/apis/custom.io/v1/namespaces/ns1/sandboxes/p1"},
@@ -422,17 +436,30 @@ users:
 		t.Fatal("expected non-nil Clientset, Dynamic, and HTTPClient")
 	}
 
-	docs := []map[string]any{
+	// Healthy parallel apply sends SSA query params cleanly.
+	healthyDocs := []map[string]any{
 		{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm-1", "namespace": "ns1"}},
+		{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm-2", "namespace": "ns1"}},
+	}
+	if err := c.ApplyManifestsParallel(context.Background(), healthyDocs, 2, "custom-fm"); err != nil {
+		t.Fatalf("ApplyManifestsParallel healthy: %v", err)
+	}
+	mu.Lock()
+	gotQ := applied["/api/v1/namespaces/ns1/configmaps/cm-1"]
+	mu.Unlock()
+	if gotQ != "fieldManager=custom-fm&force=true" {
+		t.Fatalf("SSA query = %q, want fieldManager=custom-fm&force=true", gotQ)
+	}
+
+	// Failing parallel apply fails fast on bad-cm without running unbounded remaining docs.
+	docs := []map[string]any{
 		{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "bad-cm-1", "namespace": "ns1"}},
 		{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "bad-cm-2", "namespace": "ns1"}},
+		{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm-3", "namespace": "ns1"}},
 	}
 	err = c.ApplyManifestsParallel(context.Background(), docs, 2, "custom-fm")
-	if err == nil || !strings.Contains(err.Error(), "bad-cm-1") || !strings.Contains(err.Error(), "bad-cm-2") {
-		t.Fatalf("expected aggregated error for both bad CMs, got: %v", err)
-	}
-	if gotQ := applied["/api/v1/namespaces/ns1/configmaps/cm-1"]; gotQ != "fieldManager=custom-fm&force=true" {
-		t.Fatalf("SSA query = %q, want fieldManager=custom-fm&force=true", gotQ)
+	if err == nil || (!strings.Contains(err.Error(), "bad-cm-1") && !strings.Contains(err.Error(), "bad-cm-2")) {
+		t.Fatalf("expected error for bad CM, got: %v", err)
 	}
 }
 

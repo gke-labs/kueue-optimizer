@@ -34,7 +34,7 @@ func runScenarioReadmeCmd(_ context.Context, args []string, stdout, stderr io.Wr
 	opts.Filename = "README.md"
 	regenCmd := ""
 
-	fs := newFlagSet("scenario-readme", io.Discard)
+	fs := newFlagSet("scenario-readme")
 	fs.BoolVar(&opts.All, "all", false,
 		"Discover all scenario directories under --root containing infra.json")
 	fs.StringVar(&opts.Root, "root", "",
@@ -51,6 +51,8 @@ func runScenarioReadmeCmd(_ context.Context, args []string, stdout, stderr io.Wr
 		"Override generator reference path rendered in README header attribution")
 	fs.StringVar(&opts.TestrunnerCmd, "testrunner-cmd", "",
 		"Override testrunner command prefix rendered in Quick Run / Section 7.0 blocks")
+	fs.StringVar(&opts.TestrunnerLabel, "testrunner-label", "",
+		"Optional short label used in README headings when --testrunner-cmd is overridden")
 	fs.StringVar(&regenCmd, "regen-cmd", "",
 		"Override regeneration command prefix printed on --check drift failure")
 

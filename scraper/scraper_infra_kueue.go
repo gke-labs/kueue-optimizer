@@ -26,36 +26,6 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-func listRVOrZero(rv string) string {
-	if rv != "" {
-		return rv
-	}
-	return "0"
-}
-
-type ptrMetaObj[T any] interface {
-	*T
-	metav1.Object
-	runtime.Object
-}
-
-func adaptList[L any, T any](
-	listFn func(context.Context, metav1.ListOptions) (*L, error),
-	extract func(*L) ([]T, string),
-) func(context.Context) ([]T, string, error) {
-	return func(ctx context.Context) ([]T, string, error) {
-		l, err := listFn(ctx, metav1.ListOptions{})
-		if err != nil {
-			return nil, "", err
-		}
-		if l == nil {
-			return nil, "", nil
-		}
-		items, rv := extract(l)
-		return items, rv, nil
-	}
-}
-
 type kueueInfraSpec[T any, PT ptrMetaObj[T]] struct {
 	kind        string
 	namespaced  bool

@@ -144,7 +144,8 @@ func ReportGauge(
 		allInf := true
 		allPosInf := true
 		allNegInf := true
-		for _, v := range valsByTS {
+		for _, ts := range slices.Sorted(maps.Keys(valsByTS)) {
+			v := valsByTS[ts]
 			rawVals = append(rawVals, v)
 			if !math.IsInf(v, 0) {
 				allInf = false
@@ -218,6 +219,9 @@ func ReportCounter(
 	seriesList []Series,
 	start, end, step, windowSec float64,
 ) []CounterRow {
+	if !isFiniteFloat(start) || !isFiniteFloat(end) {
+		return nil
+	}
 	effStep := step
 	if math.IsNaN(effStep) || math.IsInf(effStep, 0) || effStep <= 0 {
 		effStep = 1.0

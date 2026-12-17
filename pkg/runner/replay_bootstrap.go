@@ -264,10 +264,10 @@ func releasePodCompletionHolds(
 	existingCount := 0
 	var firstErr error
 
-	runParallel(len(targets), min(maxWorkers, len(targets)), func(i int) {
+	runParallel(ctx, len(targets), min(maxWorkers, len(targets)), func(c context.Context, i int) {
 		t := targets[i]
 		stCode, _, err := CheckedAPIRequest(
-			ctx, t.client, "PATCH",
+			c, t.client, "PATCH",
 			fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", t.ns, t.podName),
 			patchBody, "application/merge-patch+json", true,
 			fmt.Sprintf("Release t0 completion hold on Pod '%s/%s'", t.ns, t.podName),
@@ -358,7 +358,7 @@ func CompensateFiniteT0PodsForBootstrapLag(
 		hasKey bool
 	}
 	outcomes := make([]outcome, len(finitePods))
-	runParallel(len(finitePods), min(16, len(finitePods)), func(i int) {
+	runParallel(ctx, len(finitePods), min(16, len(finitePods)), func(_ context.Context, i int) {
 		podSpec := finitePods[i]
 		podName := asString(asMap(podSpec.Manifest["metadata"])["name"])
 		if podName == "" {

@@ -108,13 +108,13 @@ func TestRunShutdownFlushesPendingUnmanagedNodeAggregate(t *testing.T) {
 		}
 	}
 	if len(aggEvents) != 2 {
-		t.Fatalf("expected 2 aggregate events (t0 New + shutdown Update), got %d: %+v", len(aggEvents), aggEvents)
+		t.Fatalf("expected 2 aggregate events (t0 New + shutdown Update), got %d:\n%s", len(aggEvents), dumpEvents(t, aggEvents))
 	}
 	if aggEvents[0]["eventType"] != string(EventNew) || aggEvents[0]["payload"].(map[string]any)["aggregatedPodCount"] != float64(1) {
-		t.Errorf("unexpected t0 event: %+v", aggEvents[0])
+		t.Errorf("unexpected t0 event:\n%s", dumpEvents(t, aggEvents[0]))
 	}
 	if aggEvents[1]["eventType"] != string(EventUpdate) || aggEvents[1]["payload"].(map[string]any)["aggregatedPodCount"] != float64(2) {
-		t.Errorf("unexpected shutdown flush event: %+v", aggEvents[1])
+		t.Errorf("unexpected shutdown flush event:\n%s", dumpEvents(t, aggEvents[1]))
 	}
 }
 
@@ -357,7 +357,7 @@ func TestNamespaceWatchMidRunCreateRelabelDeleteAndUnlatch(t *testing.T) {
 
 	evs := readInfraMaps(t, s)
 	if len(evs) != 2 || evs[0]["eventType"] != string(EventNew) || evs[1]["eventType"] != string(EventDeleted) {
-		t.Fatalf("expected exactly [New, Deleted] for tenant-dyn lifecycle, got %d: %+v", len(evs), evs)
+		t.Fatalf("expected exactly [New, Deleted] for tenant-dyn lifecycle, got %d:\n%s", len(evs), dumpEvents(t, evs))
 	}
 }
 
@@ -392,13 +392,13 @@ func TestNamespacePromotionFlushesUnmanagedAggregateImmediatelyAndSkipsPhantomDe
 
 	evs := readInfraMaps(t, s)
 	if len(evs) != 3 {
-		t.Fatalf("expected 3 events [agg New, agg Deleted, p1 New] without manual flush, got %d: %+v", len(evs), evs)
+		t.Fatalf("expected 3 events [agg New, agg Deleted, p1 New] without manual flush, got %d:\n%s", len(evs), dumpEvents(t, evs))
 	}
 	if evs[1]["eventType"] != string(EventDeleted) || evs[1]["payload"].(map[string]any)["name"] != "unmanaged-pods-n1" {
-		t.Fatalf("expected aggregate Deleted immediately before promoted Pod New, got evs[1]=%+v", evs[1])
+		t.Fatalf("expected aggregate Deleted immediately before promoted Pod New, got evs[1]:\n%s", dumpEvents(t, evs[1]))
 	}
 	if evs[2]["eventType"] != string(EventNew) || evs[2]["payload"].(map[string]any)["name"] != "p1" {
-		t.Fatalf("expected promoted Pod New after aggregate Deleted, got evs[2]=%+v", evs[2])
+		t.Fatalf("expected promoted Pod New after aggregate Deleted, got evs[2]:\n%s", dumpEvents(t, evs[2]))
 	}
 
 	// Subtest 2: Force-deleting a previously-unmanaged Pod right after namespace enters scope emits ONLY aggregate Deleted, no phantom p2 New/Deleted.
@@ -417,10 +417,10 @@ func TestNamespacePromotionFlushesUnmanagedAggregateImmediatelyAndSkipsPhantomDe
 
 	evs2 := readInfraMaps(t, s2)
 	if len(evs2) != 2 {
-		t.Fatalf("expected 2 events [agg New, agg Deleted] with zero phantom p2 New/Deleted, got %d: %+v", len(evs2), evs2)
+		t.Fatalf("expected 2 events [agg New, agg Deleted] with zero phantom p2 New/Deleted, got %d:\n%s", len(evs2), dumpEvents(t, evs2))
 	}
 	if evs2[1]["eventType"] != string(EventDeleted) || evs2[1]["payload"].(map[string]any)["name"] != "unmanaged-pods-n1" {
-		t.Fatalf("expected aggregate Deleted, got %+v", evs2[1])
+		t.Fatalf("expected aggregate Deleted, got:\n%s", dumpEvents(t, evs2[1]))
 	}
 }
 

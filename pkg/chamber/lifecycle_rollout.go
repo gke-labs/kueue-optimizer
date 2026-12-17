@@ -17,6 +17,7 @@ package chamber
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -49,20 +50,24 @@ func (m *ChamberManager) effectivePollInterval(fallback time.Duration) time.Dura
 	return fallback
 }
 
-func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, baseDst string, fgState map[string]bool) {
+func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, baseDst string, fgState map[string]bool) error {
 	if len(fgState) == 0 {
-		return
+		return nil
 	}
 	host, err := m.EnsureHostClient()
 	if err != nil {
-		return
+		return fmt.Errorf("ensure host client for feature-gate recovery: %w", err)
 	}
 	podList, err := host.ListPods(ctx, m.ChamberNamespace, "app.kubernetes.io/component=kueue-controller-manager")
-	if err != nil || podList == nil {
-		return
+	if err != nil {
+		return fmt.Errorf("list kueue-controller-manager pods for feature-gate recovery: %w", err)
+	}
+	if podList == nil {
+		return nil
 	}
 
 	rejected := map[string]bool{}
+	var lastLogErr error
 	for _, pod := range podList.Items {
 		if pod.Name == "" || pod.DeletionTimestamp != nil {
 			continue
@@ -84,6 +89,7 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 		}
 		logTxt, logErr := host.GetPodLogs(ctx, m.ChamberNamespace, pod.Name, "manager", 80, usePrev)
 		if logErr != nil && logTxt == "" {
+			lastLogErr = logErr
 			continue
 		}
 		for _, match := range unrecognizedFGRe.FindAllStringSubmatch(logTxt, -1) {
@@ -99,39 +105,55 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 	}
 
 	if len(rejected) == 0 {
-		return
+		return lastLogErr
 	}
 	dropped := schema.SortedKeys(rejected)
+	nextFG := maps.Clone(fgState)
 	for _, g := range dropped {
-		delete(fgState, g)
+		delete(nextFG, g)
 	}
-	fmt.Printf(
+	m.printf(
 		"WARN: Chamber Kueue image rejected featureGate(s) [%s]; stripping from kueue-manager-config and restarting kueue-controller-manager...\n",
 		strings.Join(dropped, ", "),
 	)
 
-	allowUnknown := m.KueueImage != "" && m.KueueBuildDir == ""
+	allowUnknown := m.effectiveKueueImage() != "" && m.KueueBuildDir == ""
 	updatedCfg, _, _, renderErr := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
 		SetFeatureGates:          true,
-		FeatureGates:             fgState,
+		FeatureGates:             nextFG,
 		KueueBuildDir:            m.KueueBuildDir,
 		AllowUnknownFeatureGates: allowUnknown,
 		EmitFeatureGateWarnings:  false,
 	})
-	if renderErr == nil && updatedCfg != "" {
-		m.mu.Lock()
-		m.renderedControllerManagerConfigYAML = updatedCfg
-		m.mu.Unlock()
-		patchBytes, mErr := json.Marshal(map[string]any{
-			"data": map[string]any{
-				"controller_manager_config.yaml": updatedCfg,
-			},
-		})
-		if mErr == nil {
-			_, _ = host.PatchConfigMap(ctx, m.ChamberNamespace, "kueue-manager-config", types.MergePatchType, patchBytes)
-		}
+	if renderErr != nil {
+		return fmt.Errorf("render kueue-manager-config without featureGate(s) [%s]: %w", strings.Join(dropped, ", "), renderErr)
 	}
-	_, _ = host.RestartDeployment(ctx, m.ChamberNamespace, "kueue-controller-manager")
+	if strings.TrimSpace(updatedCfg) == "" {
+		return fmt.Errorf("render kueue-manager-config without featureGate(s) [%s] produced empty config", strings.Join(dropped, ", "))
+	}
+	patchBytes, mErr := json.Marshal(map[string]any{
+		"data": map[string]any{
+			"controller_manager_config.yaml": updatedCfg,
+		},
+	})
+	if mErr != nil {
+		return fmt.Errorf("marshal ConfigMap/kueue-manager-config patch: %w", mErr)
+	}
+	if _, patchErr := host.PatchConfigMap(ctx, m.ChamberNamespace, "kueue-manager-config", types.MergePatchType, patchBytes); patchErr != nil {
+		return fmt.Errorf("patch ConfigMap/kueue-manager-config to drop featureGate(s) [%s]: %w", strings.Join(dropped, ", "), patchErr)
+	}
+
+	// Mutate fgState, update in-memory config, and trigger restart ONLY after PatchConfigMap succeeds.
+	m.mu.Lock()
+	m.renderedControllerManagerConfigYAML = updatedCfg
+	m.mu.Unlock()
+	for _, g := range dropped {
+		delete(fgState, g)
+	}
+	if _, restartErr := host.RestartDeployment(ctx, m.ChamberNamespace, "kueue-controller-manager"); restartErr != nil {
+		return fmt.Errorf("restart deployment/kueue-controller-manager after dropping featureGate(s) [%s]: %w", strings.Join(dropped, ", "), restartErr)
+	}
+	return nil
 }
 
 func (m *ChamberManager) waitForAllChamberDeployments(
@@ -164,14 +186,29 @@ func (m *ChamberManager) waitForAllChamberDeployments(
 	deadline := time.Now().Add(timeout)
 	step := m.effectivePollInterval(2 * time.Second)
 	unready := slices.Clone(expected)
-	var lastDiag map[string]string
+	var (
+		lastDiag        map[string]string
+		lastListErr     error
+		lastRecoveryErr error
+	)
 
-	for {
+	for attempt := 0; ; attempt++ {
 		if err := m.checkCancelled(ctx, "while waiting for Deployments"); err != nil {
 			return err
 		}
-		depList, listErr := host.ListDeployments(ctx, m.ChamberNamespace)
+		rem := time.Until(deadline)
+		if attempt > 0 && rem <= 0 {
+			break
+		}
+		reqTimeout := 15 * time.Second
+		if rem > 0 && rem < reqTimeout {
+			reqTimeout = rem
+		}
+		listCtx, listCancel := context.WithTimeout(ctx, reqTimeout)
+		depList, listErr := host.ListDeployments(listCtx, m.ChamberNamespace)
+		listCancel()
 		if listErr == nil && depList != nil {
+			lastListErr = nil
 			byName := make(map[string]*appsv1.Deployment, len(depList.Items))
 			for i := range depList.Items {
 				d := &depList.Items[i]
@@ -193,14 +230,27 @@ func (m *ChamberManager) waitForAllChamberDeployments(
 				if err := m.checkCancelled(ctx, "during Kueue rollout wait"); err != nil {
 					return err
 				}
-				m.maybeRecoverKueueFeatureGates(ctx, baseDst, fgState)
+				recRem := time.Until(deadline)
+				if recRem > 0 {
+					recCtx, recCancel := context.WithTimeout(ctx, min(30*time.Second, recRem))
+					recErr := m.maybeRecoverKueueFeatureGates(recCtx, baseDst, fgState)
+					recCancel()
+					if recErr != nil && (lastRecoveryErr == nil || !errors.Is(recErr, context.DeadlineExceeded)) {
+						lastRecoveryErr = recErr
+					}
+				}
+			}
+		} else if listErr != nil {
+			if lastListErr == nil || !errors.Is(listErr, context.DeadlineExceeded) {
+				lastListErr = listErr
 			}
 		}
 
-		if time.Now().After(deadline) {
+		rem = time.Until(deadline)
+		if rem <= 0 {
 			break
 		}
-		if err := schema.SleepContext(ctx, step); err != nil {
+		if err := schema.SleepContext(ctx, min(step, rem)); err != nil {
 			return m.checkCancelled(ctx, "while waiting for Deployments")
 		}
 	}
@@ -212,6 +262,19 @@ func (m *ChamberManager) waitForAllChamberDeployments(
 			diag = "not ready"
 		}
 		parts = append(parts, fmt.Sprintf("deployment/%s (%s)", name, diag))
+	}
+	var extra []string
+	if lastListErr != nil {
+		extra = append(extra, fmt.Sprintf("last list error: %v", lastListErr))
+	}
+	if lastRecoveryErr != nil {
+		extra = append(extra, fmt.Sprintf("last feature-gate recovery error: %v", lastRecoveryErr))
+	}
+	if len(extra) > 0 {
+		return fmt.Errorf(
+			"timed out waiting for chamber Deployments in %q to become ready: %s (%s)",
+			m.ChamberNamespace, strings.Join(parts, "; "), strings.Join(extra, "; "),
+		)
 	}
 	return fmt.Errorf("timed out waiting for chamber Deployments in %q to become ready: %s", m.ChamberNamespace, strings.Join(parts, "; "))
 }
@@ -227,11 +290,21 @@ func (m *ChamberManager) waitForDeploymentReady(ctx context.Context, depName str
 	deadline := time.Now().Add(timeout)
 	step := m.effectivePollInterval(2 * time.Second)
 	var lastDiag string
-	for {
+	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		dep, gErr := host.GetDeployment(ctx, m.ChamberNamespace, depName)
+		rem := time.Until(deadline)
+		if attempt > 0 && rem <= 0 {
+			break
+		}
+		reqTimeout := 15 * time.Second
+		if rem > 0 && rem < reqTimeout {
+			reqTimeout = rem
+		}
+		getCtx, getCancel := context.WithTimeout(ctx, reqTimeout)
+		dep, gErr := host.GetDeployment(getCtx, m.ChamberNamespace, depName)
+		getCancel()
 		if gErr == nil && IsDeploymentReady(dep) {
 			return nil
 		}
@@ -240,10 +313,11 @@ func (m *ChamberManager) waitForDeploymentReady(ctx context.Context, depName str
 		} else {
 			lastDiag = formatDeploymentRolloutDiag(dep)
 		}
-		if time.Now().After(deadline) {
+		rem = time.Until(deadline)
+		if rem <= 0 {
 			break
 		}
-		if err := schema.SleepContext(ctx, step); err != nil {
+		if err := schema.SleepContext(ctx, min(step, rem)); err != nil {
 			return err
 		}
 	}

@@ -1,0 +1,727 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package chamber
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+)
+
+func makeFakeRepoRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	baseDir := filepath.Join(root, "deploy", "base")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "kustomization.yaml"), []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestResolveDeployDirE(t *testing.T) {
+	fakeRepo := makeFakeRepoRoot(t)
+	outsideDir := t.TempDir()
+
+	// 1. Valid KUEUE_OPTIMIZER_ROOT takes precedence even when CWD is outside repo.
+	t.Run("valid_env_root", func(t *testing.T) {
+		t.Chdir(outsideDir)
+		t.Setenv("KUEUE_OPTIMIZER_ROOT", fakeRepo)
+		deployDir, rootDir, err := ResolveDeployDirE()
+		if err != nil {
+			t.Fatalf("ResolveDeployDirE: %v", err)
+		}
+		if rootDir != fakeRepo || deployDir != filepath.Join(fakeRepo, "deploy") {
+			t.Errorf("got (%q, %q), want (%q, %q)", deployDir, rootDir, filepath.Join(fakeRepo, "deploy"), fakeRepo)
+		}
+	})
+
+	// 2. Invalid KUEUE_OPTIMIZER_ROOT fails loudly naming KUEUE_OPTIMIZER_ROOT (does not fall back to CWD!).
+	t.Run("invalid_env_root_fails_loudly", func(t *testing.T) {
+		badRoot := t.TempDir()
+		t.Setenv("KUEUE_OPTIMIZER_ROOT", badRoot)
+		_, _, err := ResolveDeployDirE()
+		if err == nil || !strings.Contains(err.Error(), "KUEUE_OPTIMIZER_ROOT") {
+			t.Fatalf("expected error naming KUEUE_OPTIMIZER_ROOT, got %v", err)
+		}
+		d, r := ResolveDeployDir()
+		if d != "" || r != "" {
+			t.Errorf("ResolveDeployDir() on error = (%q, %q), want (\"\", \"\")", d, r)
+		}
+		if _, err := NewChamberManager(ChamberOptions{ChamberNamespace: "bad-env-test"}); err == nil || !strings.Contains(err.Error(), "KUEUE_OPTIMIZER_ROOT") {
+			t.Errorf("NewChamberManager expected KUEUE_OPTIMIZER_ROOT error, got %v", err)
+		}
+	})
+
+	// 3. Executable path ancestor walk (including symlinked binary) works from outside CWD.
+	t.Run("executable_symlink_ancestor", func(t *testing.T) {
+		binDir := filepath.Join(fakeRepo, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		realBin := filepath.Join(binDir, "kueue-optimizer")
+		if err := os.WriteFile(realBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkBin := filepath.Join(outsideDir, "kueue-optimizer-link")
+		if err := os.Symlink(realBin, linkBin); err != nil {
+			t.Fatal(err)
+		}
+		deployDir, rootDir, err := resolveDeployDirFrom("", linkBin, outsideDir)
+		if err != nil {
+			t.Fatalf("resolveDeployDirFrom(symlink exe): %v", err)
+		}
+		resolvedRepo, _ := filepath.EvalSymlinks(fakeRepo)
+		if rootDir != resolvedRepo || deployDir != filepath.Join(resolvedRepo, "deploy") {
+			t.Errorf("got (%q, %q), want (%q, %q)", deployDir, rootDir, filepath.Join(resolvedRepo, "deploy"), resolvedRepo)
+		}
+	})
+
+	// 4. Outside repo with unset KUEUE_OPTIMIZER_ROOT fails loudly (never fabricates <cwd>/deploy).
+	t.Run("outside_repo_fails_loudly", func(t *testing.T) {
+		t.Chdir(outsideDir)
+		t.Setenv("KUEUE_OPTIMIZER_ROOT", "")
+		deployDir, rootDir, err := ResolveDeployDirE()
+		if err == nil {
+			t.Fatalf("expected error outside repo, got (%q, %q)", deployDir, rootDir)
+		}
+		if !strings.Contains(err.Error(), "KUEUE_OPTIMIZER_ROOT") {
+			t.Errorf("expected actionable error mentioning KUEUE_OPTIMIZER_ROOT, got: %v", err)
+		}
+		d, r := ResolveDeployDir()
+		if d != "" || r != "" {
+			t.Errorf("ResolveDeployDir() outside repo = (%q, %q), want empty", d, r)
+		}
+		if _, err := NewChamberManager(ChamberOptions{ChamberNamespace: "outside-repo-test"}); err == nil {
+			t.Errorf("NewChamberManager outside repo should fail loudly")
+		}
+	})
+}
+
+func TestNoProxyHTTPClientNoGoroutineLeak(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+
+	// Warm up shared transport with 1 call so baseline includes the 1 reused keep-alive connection.
+	if !probeHTTPReady(ctx, srv.URL, "/v2/", 2*time.Second) {
+		t.Fatalf("warm-up probeHTTPReady failed")
+	}
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	baseGoroutines := runtime.NumGoroutine()
+
+	const iterations = 50
+	for range iterations {
+		if !probeHTTPReady(ctx, srv.URL, "/v2/", 2*time.Second) {
+			t.Fatalf("probeHTTPReady returned false")
+		}
+	}
+	runtime.GC()
+	time.Sleep(30 * time.Millisecond)
+	afterShared := runtime.NumGoroutine()
+	if delta := afterShared - baseGoroutines; delta > 10 {
+		t.Fatalf("goroutine leak detected in noProxyHTTPClient: baseline=%d after %d requests=%d (delta=%d)",
+			baseGoroutines, iterations, afterShared, delta)
+	}
+
+	// Also verify ChamberManager-owned transport reuses connections and cleans up idle conns on Close().
+	mgr, err := NewChamberManager(ChamberOptions{ChamberNamespace: "chamber-http-leak"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseMgr := runtime.NumGoroutine()
+	client := mgr.noProxyClient(2 * time.Second)
+	for range iterations {
+		if !probeHTTPReadyWithClient(ctx, client, srv.URL, "/-/ready", 2*time.Second) {
+			t.Fatalf("probeHTTPReadyWithClient returned false")
+		}
+	}
+	mgr.Close()
+	// Wait briefly for closed keep-alive readLoop/writeLoop goroutines to exit.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= baseMgr+4 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if afterClose := runtime.NumGoroutine(); afterClose > baseMgr+8 {
+		t.Fatalf("goroutines did not return near baseline after ChamberManager.Close(): baseline=%d after=%d", baseMgr, afterClose)
+	}
+}
+
+func TestFeatureGateRecoveryPatchFailurePreservesGatesAndSurfacesError(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	cfgDir := filepath.Join(tmpDir, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initialCfg := `apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+featureGates:
+  BadFutureGate: true
+  TopologyAwareScheduling: true
+`
+	if err := os.WriteFile(filepath.Join(cfgDir, "controller_manager_config.yaml"), []byte(initialCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var restartCalls atomic.Int32
+	hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/chamber-fg-fail/deployments":
+			_ = json.NewEncoder(w).Encode(appsv1.DeploymentList{
+				Items: []appsv1.Deployment{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "kueue-controller-manager", Namespace: "chamber-fg-fail", Generation: 1},
+						Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 0, AvailableReplicas: 0},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/chamber-fg-fail/pods":
+			_ = json.NewEncoder(w).Encode(corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "kueue-controller-manager-xyz", Namespace: "chamber-fg-fail"},
+						Status: corev1.PodStatus{
+							ContainerStatuses: []corev1.ContainerStatus{
+								{
+									Name: "manager",
+									State: corev1.ContainerState{
+										Terminated: &corev1.ContainerStateTerminated{ExitCode: 1},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/chamber-fg-fail/pods/kueue-controller-manager-xyz/log":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("failed to parse feature gates: unrecognized feature gate: BadFutureGate\n"))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/namespaces/chamber-fg-fail/configmaps/kueue-manager-config":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":500,"message":"simulated configmap patch failure"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/chamber-fg-fail/deployments/kueue-controller-manager":
+			restartCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(appsv1.Deployment{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer hostSrv.Close()
+
+	hc, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: hostSrv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-fg-fail",
+		KueueImage:       "example.com/kueue:custom",
+		HostClient:       hc,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	mgr.pollInterval = 20 * time.Millisecond
+
+	// 1. Direct call: returns error, preserves BadFutureGate in fgState, does NOT restart Deployment.
+	fgState := map[string]bool{
+		"BadFutureGate":           true,
+		"TopologyAwareScheduling": true,
+	}
+	recErr := mgr.maybeRecoverKueueFeatureGates(ctx, tmpDir, fgState)
+	if recErr == nil {
+		t.Fatalf("expected error when PatchConfigMap returns 500, got nil")
+	}
+	if !fgState["BadFutureGate"] {
+		t.Errorf("BadFutureGate must NOT be deleted from fgState when PatchConfigMap fails: %v", fgState)
+	}
+	if got := restartCalls.Load(); got != 0 {
+		t.Errorf("RestartDeployment must NOT be called when PatchConfigMap fails; got %d call(s)", got)
+	}
+
+	// 2. Rollout timeout surfaces the last feature-gate recovery error in its diagnostic.
+	rolloutErr := mgr.waitForAllChamberDeployments(ctx, tmpDir, fgState, 120*time.Millisecond)
+	if rolloutErr == nil {
+		t.Fatalf("expected rollout timeout error")
+	}
+	if !strings.Contains(rolloutErr.Error(), "last feature-gate recovery error") ||
+		!strings.Contains(rolloutErr.Error(), "simulated configmap patch failure") {
+		t.Errorf("rollout timeout error missing recovery diagnostic: %v", rolloutErr)
+	}
+	if got := restartCalls.Load(); got != 0 {
+		t.Errorf("RestartDeployment should remain 0 after failed recovery retries, got %d", got)
+	}
+}
+
+func TestDockerRunnerTimeoutDetectionAndStderrStreaming(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Real subprocess killed by CommandContext deadline wraps context.DeadlineExceeded.
+	_, err := execDockerCommand(ctx, "sh", 50*time.Millisecond, false, "-c", "sleep 5")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("execDockerCommand short timeout err = %v, want errors.Is(err, context.DeadlineExceeded)", err)
+	}
+
+	// 2. EnsureDockerAvailable and DockerImageExistsLocally trigger their timeout branches on real timeout.
+	orig := dockerCmdRunner
+	t.Cleanup(func() { dockerCmdRunner = orig })
+	dockerCmdRunner = func(c context.Context, _ time.Duration, stream bool, _ ...string) (DockerExecResult, error) {
+		return execDockerCommand(c, "sh", 50*time.Millisecond, stream, "-c", "sleep 5")
+	}
+
+	if err := EnsureDockerAvailable(ctx, "build test image"); err == nil || !strings.Contains(err.Error(), "Timed out verifying Docker daemon") {
+		t.Errorf("EnsureDockerAvailable timeout err = %v, want 'Timed out verifying Docker daemon'", err)
+	}
+	if _, err := DockerImageExistsLocally(ctx, "local/kueue:dev"); err == nil || !strings.Contains(err.Error(), "Timed out inspecting local Docker image") {
+		t.Errorf("DockerImageExistsLocally timeout err = %v, want 'Timed out inspecting local Docker image'", err)
+	}
+
+	// 3. streamOutput=true still captures stderr into DockerExecResult.Stderr via MultiWriter.
+	res, err := execDockerCommand(ctx, "sh", 5*time.Second, true, "-c", "echo buildkit-progress-err >&2; exit 2")
+	if err == nil || res.ExitCode != 2 {
+		t.Fatalf("expected exit 2, got res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(res.Stderr, "buildkit-progress-err") {
+		t.Errorf("streamOutput=true failed to capture stderr tail: %q", res.Stderr)
+	}
+
+	// 4. tailBuffer caps memory and keeps the newest suffix.
+	tb := newTailBuffer(16)
+	_, _ = tb.Write([]byte("0123456789"))
+	_, _ = tb.Write([]byte("abcdefghijkl"))
+	got := tb.String()
+	if !strings.HasPrefix(got, "...[truncated]...\n") || !strings.HasSuffix(got, "6789abcdefghijkl") {
+		t.Errorf("tailBuffer unexpected result: %q", got)
+	}
+}
+
+func TestEnsureRegistryStagedOrConnectedOnlyRestagesOnNotFound(t *testing.T) {
+	cs := fake.NewClientset()
+	cs.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		return true, nil, apierrors.NewForbidden(k8sschema.GroupResource{Group: "apps", Resource: "deployments"}, "kwok-registry", errors.New("rbac denied"))
+	})
+	var createdOrPatched atomic.Int32
+	cs.PrependReactor("create", "*", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		createdOrPatched.Add(1)
+		return false, nil, nil
+	})
+	host := k8sclient.NewHostClientFromClients(nil, cs, nil)
+
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-reg-rbac",
+		HostClient:       host,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	err = mgr.ensureRegistryStagedOrConnected(context.Background(), true)
+	if err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("expected Forbidden error without re-staging, got %v", err)
+	}
+	if createdOrPatched.Load() != 0 {
+		t.Errorf("must not re-stage registry on non-NotFound GetDeployment error")
+	}
+}
+
+func TestSyncKueueConfigurationToKWOKAPIServerAndApplyKWOKStages(t *testing.T) {
+	ctx := context.Background()
+
+	// Virtual apiserver mock recording SSA PATCH paths.
+	var (
+		mu         sync.Mutex
+		patchPaths []string
+	)
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch {
+			mu.Lock()
+			patchPaths = append(patchPaths, r.URL.Path)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer apiSrv.Close()
+
+	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: apiSrv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+
+	// 1. 404 NotFound reading live ConfigMap -> returns nil (no error).
+	csNotFound := fake.NewClientset()
+	mgr404, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-sync-404",
+		HostClient:       k8sclient.NewHostClientFromClients(nil, csNotFound, nil),
+		ChamberClient:    cc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr404.Close()
+	if err := mgr404.SyncKueueConfigurationToKWOKAPIServer(ctx); err != nil {
+		t.Fatalf("SyncKueueConfigurationToKWOKAPIServer(404) unexpected error: %v", err)
+	}
+
+	// 2. 403 Forbidden reading live ConfigMap -> returns error (must NOT hide read errors).
+	csForb := fake.NewClientset()
+	csForb.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		return true, nil, apierrors.NewForbidden(k8sschema.GroupResource{Resource: "configmaps"}, "kueue-manager-config", errors.New("denied"))
+	})
+	mgr403, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-sync-403",
+		HostClient:       k8sclient.NewHostClientFromClients(nil, csForb, nil),
+		ChamberClient:    cc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr403.Close()
+	if err := mgr403.SyncKueueConfigurationToKWOKAPIServer(ctx); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SyncKueueConfigurationToKWOKAPIServer(403) = %v, want Forbidden error", err)
+	}
+
+	// 3. Valid live ConfigMap mirrors Namespace + ConfigMap via SSA, and ApplyKWOKStages applies stages.
+	csGood := fake.NewClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "kueue-manager-config", Namespace: "chamber-sync-ok"},
+		Data:       map[string]string{"controller_manager_config.yaml": "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\n"},
+	})
+	mgrOK, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-sync-ok",
+		HostClient:       k8sclient.NewHostClientFromClients(nil, csGood, nil),
+		ChamberClient:    cc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgrOK.Close()
+	if err := mgrOK.SyncKueueConfigurationToKWOKAPIServer(ctx); err != nil {
+		t.Fatalf("SyncKueueConfigurationToKWOKAPIServer(ok): %v", err)
+	}
+	if err := mgrOK.ApplyKWOKStages(ctx); err != nil {
+		t.Fatalf("ApplyKWOKStages: %v", err)
+	}
+
+	mu.Lock()
+	joined := strings.Join(patchPaths, "\n")
+	mu.Unlock()
+	if !strings.Contains(joined, "/api/v1/namespaces/kueue-system/configmaps/kueue-manager-config") {
+		t.Errorf("expected mirrored ConfigMap SSA patch, got paths:\n%s", joined)
+	}
+	if !strings.Contains(joined, "/apis/kwok.x-k8s.io/v1alpha1/stages/") {
+		t.Errorf("expected KWOK Stage SSA patches, got paths:\n%s", joined)
+	}
+}
+
+func TestApplyExtensionVirtualResourcesTimeoutIncludesListError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/readyz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		if r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/admissionchecks" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":403,"message":"admissionchecks forbidden"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-ext-403",
+		Extensions:       []*ChamberExtension{{Name: "ext1", AdmissionCheckNames: []string{"ext-ac"}}},
+		ChamberClient:    cc,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	mgr.pollInterval = 10 * time.Millisecond
+
+	err = mgr.ApplyExtensionVirtualResources(context.Background(), 100*time.Millisecond)
+	if err == nil {
+		t.Fatalf("expected timeout error")
+	}
+	if !strings.Contains(err.Error(), "last list error") || !strings.Contains(err.Error(), "403") {
+		t.Errorf("timeout error should include last list error (403), got: %v", err)
+	}
+}
+
+func TestUpdateKueueImageDoesNotMutatePublicFieldAndPortLockSafety(t *testing.T) {
+	ctx := context.Background()
+	cs := fake.NewClientset(&appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "kueue-controller-manager", Namespace: "chamber-hotswap", Generation: 1},
+		Spec:       appsv1.DeploymentSpec{},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			Replicas:           1,
+			UpdatedReplicas:    1,
+			ReadyReplicas:      1,
+			AvailableReplicas:  1,
+		},
+	})
+	host := k8sclient.NewHostClientFromClients(nil, cs, nil)
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-hotswap",
+		KueueImage:       "registry.example.com/kueue:orig",
+		HostClient:       host,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	mgr.pollInterval = 5 * time.Millisecond
+
+	resolved, err := mgr.UpdateKueueImage(ctx, "registry.example.com/kueue:new", "", time.Second, false)
+	if err != nil {
+		t.Fatalf("UpdateKueueImage: %v", err)
+	}
+	if resolved != "registry.example.com/kueue:new" {
+		t.Errorf("resolved = %q", resolved)
+	}
+	if mgr.KueueImage != "registry.example.com/kueue:orig" {
+		t.Errorf("UpdateKueueImage mutated public KueueImage to %q, want original %q", mgr.KueueImage, "registry.example.com/kueue:orig")
+	}
+
+	// Concurrent reads/writes of RegistryPort and PrometheusPort via accessors must be race-free.
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for i := range 100 {
+			mgr.setRegistryPort(30500+i, true)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			_ = mgr.EffectiveRegistryPort()
+			_ = mgr.registryBaseURL()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 100 {
+			mgr.setPrometheusPort(19090 + i)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			_ = mgr.EffectivePrometheusPort()
+		}
+	}()
+	wg.Wait()
+}
+
+func TestWritePKIFilesAtomicFreshAndOverwrite(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "pki-atomic")
+	files1 := map[string][]byte{
+		"ca.crt": []byte("ca-v1"),
+		"ca.key": []byte("key-v1"),
+	}
+	if err := writePKIFilesAtomic(dir, files1); err != nil {
+		t.Fatalf("writePKIFilesAtomic(fresh): %v", err)
+	}
+	st, err := os.Stat(dir)
+	if err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("fresh dir mode = %v, err=%v", st, err)
+	}
+	keySt, err := os.Stat(filepath.Join(dir, "ca.key"))
+	if err != nil || keySt.Mode().Perm() != 0o600 {
+		t.Fatalf("ca.key mode = %v, err=%v", keySt, err)
+	}
+
+	// Overwrite existing non-empty directory cleanly.
+	files2 := map[string][]byte{
+		"ca.crt": []byte("ca-v2"),
+		"ca.key": []byte("key-v2"),
+	}
+	if err := writePKIFilesAtomic(dir, files2); err != nil {
+		t.Fatalf("writePKIFilesAtomic(overwrite): %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "ca.crt"))
+	if err != nil || string(got) != "ca-v2" {
+		t.Fatalf("overwrite ca.crt = %q, err=%v", string(got), err)
+	}
+}
+
+func TestPrepareExtensionImagesBeforeDeployAndRegistryMemoryUsageError(t *testing.T) {
+	ctx := context.Background()
+
+	// Registry mock serving HEAD manifest digest.
+	regSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Docker-Content-Digest", "sha256:abcdef01")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer regSrv.Close()
+
+	fakeDocker := func(_ context.Context, _ time.Duration, _ bool, args ...string) (DockerExecResult, error) {
+		if len(args) >= 3 && args[0] == "image" && args[1] == "inspect" && args[2] == "missing-never:v1" {
+			return DockerExecResult{Stderr: "Error: No such image", ExitCode: 1}, errors.New("exit 1")
+		}
+		return DockerExecResult{}, nil
+	}
+
+	extOK := &ChamberExtension{
+		Name: "ext-local",
+		HostDocs: []map[string]any{
+			{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": "ext-ctrl"},
+				"spec": map[string]any{
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{
+								map[string]any{"name": "ctrl", "image": "my-local-ext:dev"},
+								map[string]any{"name": "sidecar", "image": "gcr.io/public/sidecar:v1"},
+							},
+						},
+					},
+				},
+			},
+		},
+		OverriddenContainers: map[[2]string]bool{},
+	}
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-ext-img",
+		Extensions:       []*ChamberExtension{extOK},
+		HostClient:       k8sclient.NewHostClientFromClients(nil, fake.NewClientset(), nil),
+		DockerRunner:     fakeDocker,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	mgr.registryBaseURLOverride = regSrv.URL
+
+	resolved, err := mgr.PrepareExtensionImagesBeforeDeploy(ctx)
+	if err != nil {
+		t.Fatalf("PrepareExtensionImagesBeforeDeploy: %v", err)
+	}
+	wantPrefix := "localhost:30500/my-local-ext:dev@sha256:abcdef01"
+	if got := resolved["my-local-ext:dev"]; got != wantPrefix {
+		t.Errorf("resolved[my-local-ext:dev] = %q, want %q", got, wantPrefix)
+	}
+	if _, skipped := resolved["gcr.io/public/sidecar:v1"]; skipped {
+		t.Errorf("remote unoverridden sidecar image should not be pushed")
+	}
+
+	// imagePullPolicy=Never with missing local image must fail fast.
+	extNever := &ChamberExtension{
+		Name: "ext-never",
+		HostDocs: []map[string]any{
+			{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": "ext-ctrl"},
+				"spec": map[string]any{
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{
+								map[string]any{"name": "ctrl", "image": "missing-never:v1", "imagePullPolicy": "Never"},
+							},
+						},
+					},
+				},
+			},
+		},
+		OverriddenContainers: map[[2]string]bool{},
+	}
+	mgrNever, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-ext-never",
+		Extensions:       []*ChamberExtension{extNever},
+		DockerRunner:     fakeDocker,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgrNever.Close()
+	if _, err := mgrNever.PrepareExtensionImagesBeforeDeploy(ctx); err == nil || !strings.Contains(err.Error(), "imagePullPolicy=Never") {
+		t.Fatalf("expected imagePullPolicy=Never error, got %v", err)
+	}
+
+	// GetChamberRegistryMemoryUsage returns a non-nil error (never nil, nil) when kwok-registry is missing.
+	if usage, err := mgr.GetChamberRegistryMemoryUsage(ctx); err == nil || usage != nil {
+		t.Errorf("GetChamberRegistryMemoryUsage(missing deployment) = (%+v, %v), want (nil, error)", usage, err)
+	}
+}

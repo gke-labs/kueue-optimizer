@@ -154,8 +154,8 @@ func scheduleWorkflows(
 				}
 				pgKey := schema.OwnerKindNameKey{Namespace: ns, Kind: "PodGroup", Name: pgName}
 				if curPG := activeIncByKey[pgKey]; curPG != nil {
-					delete(curPG.MemberObjs, name)
-					if len(curPG.MemberObjs) == 0 {
+					curPG.MemberObjs.Delete(name)
+					if curPG.MemberObjs.Len() == 0 {
 						epCopy := evEpoch
 						curPG.DeletedEpoch = &epCopy
 						curPG.DeletedTSStr = evTSStr
@@ -223,7 +223,7 @@ func scheduleWorkflows(
 						CreationEpoch:  evCreationEp,
 						RawObj:         rawObj,
 						LQName:         lqName,
-						MemberObjs:     map[string]map[string]any{},
+						MemberObjs:     newOrderedMap[string, map[string]any](),
 					}
 					incarnationsByKey[pgKey] = append(incarnationsByKey[pgKey], curPG)
 					activeIncByKey[pgKey] = curPG
@@ -233,10 +233,7 @@ func scheduleWorkflows(
 					curPG.LQName = lqName
 				}
 				mergeMKFields(curPG, evAssigned, evMKOrigin, evPrebuilt, evScrapedWL, evMKOriginUID)
-				if _, exists := curPG.MemberObjs[name]; !exists {
-					curPG.MemberOrder = append(curPG.MemberOrder, name)
-				}
-				curPG.MemberObjs[name] = rawObj
+				curPG.MemberObjs.Set(name, rawObj)
 				if wlState == "NotAdmitted" && curPG.FirstSeenState != "NotAdmitted" {
 					if curPG.NotAdmittedEpoch == nil || evEpoch < *curPG.NotAdmittedEpoch {
 						epCopy := evEpoch
@@ -260,7 +257,7 @@ func scheduleWorkflows(
 			}
 			var initRR *int
 			if kind == "Deployment" && pl["readyReplicas"] != nil {
-				if iv, ok := asIntExact(pl["readyReplicas"]); ok {
+				if iv, ok := pyInt(pl["readyReplicas"]); ok {
 					v := max(0, iv)
 					initRR = &v
 				}
@@ -277,7 +274,7 @@ func scheduleWorkflows(
 				CreationEpoch:        evCreationEp,
 				RawObj:               rawObj,
 				LQName:               lqName,
-				MemberObjs:           map[string]map[string]any{},
+				MemberObjs:           newOrderedMap[string, map[string]any](),
 				ReadyReplicas:        initRR,
 				AssignedClusterName:  evAssigned,
 				MultiKueueOrigin:     evMKOrigin,
@@ -290,8 +287,12 @@ func scheduleWorkflows(
 					rawObj, curInc.LQName, opts.PauseImageOverride, opts.OverrideWorkloadNamespace,
 					opts.Speedup, opts.MinPodDurationSec, opts.PreserveMultiKueue,
 				)
+				initDigest, err := deploymentSpecDigest(initDepDoc)
+				if err != nil {
+					return nil, err
+				}
 				curInc.LastPreparedManifest = initDepDoc
-				curInc.LastSpecDigest = deploymentSpecDigest(initDepDoc)
+				curInc.LastSpecDigest = initDigest
 			}
 			incarnationsByKey[key] = append(incarnationsByKey[key], curInc)
 			activeIncByKey[key] = curInc
@@ -308,13 +309,16 @@ func scheduleWorkflows(
 					rawObj, curInc.LQName, opts.PauseImageOverride, opts.OverrideWorkloadNamespace,
 					opts.Speedup, opts.MinPodDurationSec, opts.PreserveMultiKueue,
 				)
-				updDigest := deploymentSpecDigest(updDoc)
+				updDigest, err := deploymentSpecDigest(updDoc)
+				if err != nil {
+					return nil, err
+				}
 				if evEpoch <= localT0Anchor+1e-6 && curInc.PendingNotAdmitted == nil {
 					curInc.RawObj = rawObj
 					curInc.LastPreparedManifest = updDoc
 					curInc.LastSpecDigest = updDigest
 					if pl["readyReplicas"] != nil {
-						if iv, ok := asIntExact(pl["readyReplicas"]); ok {
+						if iv, ok := pyInt(pl["readyReplicas"]); ok {
 							v := max(0, iv)
 							curInc.ReadyReplicas = &v
 						}

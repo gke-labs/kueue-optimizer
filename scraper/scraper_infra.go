@@ -33,16 +33,28 @@ import (
 // scrapePeriodicOnly refreshes resources that do not have real-time watch loops,
 // prunes expired deletion tombstones, and syncs output logs.
 func (s *Scraper) scrapePeriodicOnly(ctx context.Context, now time.Time) {
+	if ctx.Err() != nil {
+		return
+	}
 	prevScopeKey := s.namespaceScopeSelectorKey()
 	if s.shouldPeriodicScrapeKind("Configuration") {
 		s.scrapeKueueConfiguration(ctx, now)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	scopeChanged := s.namespaceScopeSelectorKey() != prevScopeKey
 	if s.shouldPeriodicScrapeKind("Namespace") || scopeChanged {
 		_, _ = s.scrapeNamespaces(ctx, now)
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	if s.shouldPeriodicScrapeKind("RuntimeClass") {
 		s.scrapeRuntimeClasses(ctx, now)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	if s.shouldPeriodicScrapeKind("PriorityClass") {
 		s.scrapePriorityClasses(ctx, now)

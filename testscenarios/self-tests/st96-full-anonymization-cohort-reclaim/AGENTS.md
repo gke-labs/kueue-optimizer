@@ -138,33 +138,11 @@ rm -rf /tmp/st96-anon /tmp/st96-dict.txt
   --scrape-dictionary-file /tmp/st96-dict.txt | tee /tmp/st96-orig.log
 
 # 2. Verify zero plaintext leaks, mode 0600 permissions & the '<anonymized> <original>' dictionary:
-python3 - <<'PY'
-from pathlib import Path
-dict_path = Path("/tmp/st96-dict.txt")
-mode = oct(dict_path.stat().st_mode & 0o777)
-assert mode == "0o600", f"Expected 0600 permissions on {dict_path}, got {mode}"
-tokens = [
-    "cohort-enterprise-ai", "rf-v7x-shared", "cq-research-gpu", "cq-ads-serving",
-    "org-ml-research", "org-ads-ranking", "lq-research-main", "lq-ads-prod",
-    "res-pretrain", "ads-eval", "rj-pretrain-worker", "rj-ads-eval",
-    "kwok-node-",
-    "alice", "research", "ai-research", "llm-pretrain-secret", "cc-4201",
-    "bob", "ads-ranking", "monetization", "ctr-ranker-secret", "cc-7100",
-]
-anon_text = "\n".join(
-    (Path("/tmp/st96-anon") / f).read_text(encoding="utf-8")
-    for f in ("infra.json", "workflows.json", "execution-time.json")
-)
-leaks = [t for t in tokens if t in anon_text]
-assert not leaks, f"Plaintext leak(s) found: {leaks}"
-dict_lines = dict_path.read_text(encoding="utf-8").splitlines()
-mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {
-    "cohort-enterprise-ai", "rf-v7x-shared", "cq-research-gpu",
-    "org-ml-research", "lq-research-main", "kwok-node-0",
-} <= mapped
-print(f"OK: mode {mode}; 0 leaks across anonymized trace; dictionary has {len(dict_lines)} mappings.")
-PY
+./bin/kueue-optimizer verify e2e-st96 \
+  --log /tmp/st96-orig.log \
+  --scrape-dir /tmp/st96-anon \
+  --dict-file /tmp/st96-dict.txt \
+  --check-namespaces=false
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:
 ./bin/kueue-optimizer testrunner /tmp/st96-anon --dry-run

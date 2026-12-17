@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
-	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -258,38 +257,43 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 	defer federation.Close()
 
 	shouldCleanup := !opts.NoCleanup
+	cleanupTimeout := 2*time.Minute + 30*time.Second*time.Duration(len(mkBundle.WorkerOrder))
+	cleanupFederationBounded := func(onlyCreated bool, reason string) {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		if cleanErrs := federation.CleanupChambers(cleanCtx, onlyCreated, 0); len(cleanErrs) > 0 && errOut != nil {
+			fmt.Fprintf(errOut, "WARNING: MultiKueue chamber cleanup failed (%s):\n  - %s\n", reason, strings.Join(cleanErrs, "\n  - "))
+		}
+	}
 	if !opts.SkipChamberDeploy {
 		workerInitNodes := make(map[string][]map[string]any, len(mkBundle.WorkerOrder))
 		for _, w := range mkBundle.WorkerOrder {
 			workerInitNodes[w] = mkBundle.Workers[w].Bundle.Nodes
 		}
-		if errs, depErr := chamber.DeployMultiKueueFederation(ctx, federation, chamber.DeployFederationOptions{
+		deployRes, depErr := chamber.DeployMultiKueueFederation(ctx, federation, chamber.DeployFederationOptions{
 			WorkerInitialNodes: workerInitNodes,
-		}); depErr != nil || len(errs) > 0 {
+		})
+		defer deployRes.Cleanup()
+		if depErr != nil {
 			if shouldCleanup {
-				_ = federation.CleanupChambers(context.Background(), true, 0)
-			}
-			if len(errs) > 0 {
-				return 1, nil, fmt.Errorf("failed deploying MultiKueue federation:\n  - %s", strings.Join(errs, "\n  - "))
+				cleanupFederationBounded(true, "after deploy failure")
 			}
 			return 1, nil, fmt.Errorf("failed deploying MultiKueue federation: %w", depErr)
 		}
 	}
 	defer func() {
 		if shouldCleanup {
-			_ = federation.CleanupChambers(context.Background(), false, 0)
+			cleanupFederationBounded(false, "at exit")
 		}
 	}()
 
-	cachedSnapshots := make(map[string]map[string]any)
-	offlineWorkers := make(map[string]bool)
-	unreachableWorkers := make(map[string]bool)
-	workerOutageEpochs := make(map[string]float64)
-	workerOutageIntervals := make(map[string][]metrics.OutageInterval)
+	var outageReport *MultiKueueOutageReport
 
 	defer func() {
-		if opts.NoCleanup && len(offlineWorkers) > 0 {
-			restoreSimulatedOutageWorkers(context.Background(), federation, offlineWorkers, out, errOut)
+		if opts.NoCleanup && outageReport != nil && len(outageReport.OfflineWorkers) > 0 {
+			restCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+			defer cancel()
+			restoreSimulatedOutageWorkers(restCtx, federation, outageReport.OfflineWorkers, out, errOut)
 		}
 	}()
 
@@ -309,16 +313,21 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 	runErr := func() error {
 		defer func() {
 			if t0State != nil {
-				if rErr := ReleaseT0PodCompletionHold(context.Background(), federation, t0State); rErr != nil && errOut != nil {
+				relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				rErr := ReleaseT0PodCompletionHold(relCtx, federation, t0State)
+				relCancel()
+				if rErr != nil && errOut != nil {
 					fmt.Fprintf(errOut, "WARNING: could not release t0 holds / restore stages: %v\n", rErr)
 				}
 			}
 			if len(scrapers) > 0 {
 				settle := time.Duration(0)
-				if replayStarted {
+				if replayStarted && !replayResult.Interrupted() {
 					settle = 1500 * time.Millisecond
 				}
-				StopClusterScrapers(scrapers, settle, 15*time.Second)
+				stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				StopClusterScrapers(stopCtx, scrapers, settle, 15*time.Second)
+				stopCancel()
 				if out != nil {
 					fmt.Fprintf(out, "==> Stopped and flushed %d cluster-scraper instance(s).\n", len(scrapers))
 				}
@@ -343,12 +352,7 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 			StatusIntervalSec:         plan.StatusIntervalSec,
 			WaitForCompletion:         opts.WaitForCompletion,
 			FiniteInitialWorkloadKeys: t0State.FiniteWorkloadKeys,
-			CachedSnapshots:           cachedSnapshots,
-			OfflineWorkers:            offlineWorkers,
 			T0State:                   t0State,
-			WorkerOutageEpochs:        workerOutageEpochs,
-			WorkerOutageIntervals:     workerOutageIntervals,
-			UnreachableWorkers:        unreachableWorkers,
 			Speedup:                   opts.Speedup,
 			Out:                       out,
 			ErrOut:                    errOut,
@@ -356,10 +360,14 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 		if err != nil {
 			return err
 		}
+		outageReport = replayResult.OutageReport
+		if outageReport == nil {
+			outageReport = &MultiKueueOutageReport{}
+		}
 		if opts.MetricsReport && !replayResult.Interrupted() {
 			endSnapshots = chamber.CaptureFederationEndSnapshots(
 				ctx, federation, replayResult.EndEpoch,
-				sortedMapKeys(offlineWorkers), sortedMapKeys(unreachableWorkers),
+				sortedMapKeys(outageReport.OfflineWorkers), sortedMapKeys(outageReport.UnreachableWorkers),
 				15*time.Second,
 			)
 			for key, snap := range endSnapshots {
@@ -382,7 +390,13 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 
 	if opts.MetricsReport && !replayResult.Interrupted() {
 		t0WLs, _ := countT0WorkloadsAndPods(mkBundle, t0State)
-		if err := reportMultiKueueMetrics(ctx, opts, federation, mkBundle, replayResult, cachedSnapshots, endSnapshots, offlineWorkers, unreachableWorkers, workerOutageEpochs, workerOutageIntervals, t0WLs, out, errOut); err != nil {
+		if err := reportMultiKueueMetrics(
+			ctx, opts, federation, mkBundle, replayResult,
+			outageReport.CachedSnapshots, endSnapshots,
+			outageReport.OfflineWorkers, outageReport.UnreachableWorkers,
+			outageReport.WorkerOutageEpochs, outageReport.WorkerOutageIntervals,
+			t0WLs, out, errOut,
+		); err != nil {
 			return 1, nil, err
 		}
 	}

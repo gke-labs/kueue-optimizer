@@ -49,19 +49,39 @@ type LoadScenarioOptions struct {
 	IsMultiKueueWorker              bool
 	PreloadedInputs                 *PreloadedScenarioInputs
 	AdmissionCheckPolicy            *chamber.ExtensionAdmissionCheckPolicy
+	defaultsApplied                 bool
+}
+
+// DefaultLoadScenarioOptions returns LoadScenarioOptions pre-populated with canonical defaults.
+// When constructed via DefaultLoadScenarioOptions, setting positive numeric fields explicitly to 0
+// fails LoadScenarioBundle validation instead of silently reverting to defaults.
+func DefaultLoadScenarioOptions() LoadScenarioOptions {
+	iw := 1.0
+	skip := true
+	return LoadScenarioOptions{
+		Speedup:                1.0,
+		MinPodDurationSec:      0.1,
+		InfinitePodDurationSec: DefaultInfinitePodDurationSec,
+		DefaultExecSec:         schema.DefaultFallbackExecSec,
+		InitialWindowSec:       &iw,
+		SkipInitialOffset:      &skip,
+		InfraPodsNamespace:     schema.DefaultInfraPodsNamespace,
+		MissingDurationPolicy:  "impute",
+		defaultsApplied:        true,
+	}
 }
 
 // PreloadScenarioInputs parses and validates a scenario directory's JSONL trace files once for reuse.
 func PreloadScenarioInputs(scenarioDir, infraPath, workflowsPath, executionTimePath string) (*PreloadedScenarioInputs, error) {
-	resolvedDir, err := filepath.Abs(scenarioDir)
+	resolvedDir, err := resolveRealPath(scenarioDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve scenario_dir %q: %w", scenarioDir, err)
 	}
 	resolveFile := func(explicit, defName string) (string, error) {
 		if explicit != "" {
-			return filepath.Abs(explicit)
+			return resolveRealPath(explicit)
 		}
-		return filepath.Abs(filepath.Join(resolvedDir, defName))
+		return resolveRealPath(filepath.Join(resolvedDir, defName))
 	}
 	infFile, err := resolveFile(infraPath, "infra.json")
 	if err != nil {
@@ -173,17 +193,19 @@ func computeTimelineBounds(
 }
 
 func applyLoadScenarioDefaults(opts *LoadScenarioOptions) {
-	if opts.Speedup == 0 {
-		opts.Speedup = 1.0
-	}
-	if opts.MinPodDurationSec == 0 {
-		opts.MinPodDurationSec = 0.1
-	}
-	if opts.InfinitePodDurationSec == 0 {
-		opts.InfinitePodDurationSec = DefaultInfinitePodDurationSec
-	}
-	if opts.DefaultExecSec == 0 {
-		opts.DefaultExecSec = schema.DefaultFallbackExecSec
+	if !opts.defaultsApplied {
+		if opts.Speedup == 0 {
+			opts.Speedup = 1.0
+		}
+		if opts.MinPodDurationSec == 0 {
+			opts.MinPodDurationSec = 0.1
+		}
+		if opts.InfinitePodDurationSec == 0 {
+			opts.InfinitePodDurationSec = DefaultInfinitePodDurationSec
+		}
+		if opts.DefaultExecSec == 0 {
+			opts.DefaultExecSec = schema.DefaultFallbackExecSec
+		}
 	}
 	if opts.InitialWindowSec == nil {
 		iw := 1.0

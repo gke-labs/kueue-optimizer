@@ -22,7 +22,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
@@ -165,7 +164,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 
 	stopRequested := false
 	receivedSig := 0
-	stopReason := "completed"
+	stopReason := StopReasonCompleted
 	var healthIssues []string
 	var baselineHealth *chamber.HealthSnapshot
 	bootstrapLagSec := 0.0
@@ -173,16 +172,30 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 
 	sigGuard := newReplaySignalGuard(ctx, func(sigNum int, fromSignal bool) {
 		stopRequested = true
-		receivedSig = sigNum
-		stopReason = "interrupted"
+		if sigNum > 0 && receivedSig == 0 {
+			receivedSig = sigNum
+		}
+		stopReason = StopReasonInterrupted
 		if fromSignal && out != nil {
 			fmt.Fprintf(out, "\n==> Received signal %d; stopping testrunner gracefully...\n", receivedSig)
 		}
-	}, syscall.SIGINT, syscall.SIGTERM)
+	}, replayInterruptSignals...)
 	defer sigGuard.Stop()
 
 	checkSignals := func() bool {
 		return stopRequested || sigGuard.Poll()
+	}
+
+	isGracefulInterrupt := func(err error) bool {
+		if err == nil {
+			return false
+		}
+		if checkSignals() || (ctx != nil && ctx.Err() != nil) {
+			stopRequested = true
+			stopReason = StopReasonInterrupted
+			return true
+		}
+		return false
 	}
 
 	if opts.CheckControlPlaneHealth && !checkSignals() {
@@ -190,14 +203,14 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 		baselineHealth = &snapH
 		if !okStart && !checkSignals() {
 			healthIssues = append([]string(nil), startIssues...)
-			stopReason = "control_plane_unhealthy"
+			stopReason = StopReasonControlPlaneUnhealthy
 			if out != nil {
 				fmt.Fprintf(out, "ERROR: Chamber control plane unhealthy before replay start: %s\n", strings.Join(startIssues, "; "))
 			}
 		}
 	}
 
-	if !checkSignals() && stopReason != "control_plane_unhealthy" {
+	if !checkSignals() && stopReason != StopReasonControlPlaneUnhealthy {
 		var finiteT0Pods []InitialPodSpec
 		for _, w := range bundle.InitialWorkloads {
 			for _, p := range w.Pods {
@@ -220,35 +233,40 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 				ctx, s.client, opts.HoldState, finiteT0Pods, bootstrapLagSec,
 				opts.HoldFiniteT0Pods, 3, 200*time.Millisecond, out,
 			)
-			if compErr != nil {
+			if compErr != nil && !isGracefulInterrupt(compErr) {
 				return ReplayResult{}, compErr
 			}
 		}
-		released, relErr := ReleaseT0CompletionHold(ctx, s.client, opts.HoldState)
-		if relErr != nil {
-			return ReplayResult{}, relErr
-		}
-		if released > 0 && out != nil {
-			fmt.Fprintf(out, "==> Released the completion hold of %d finite t0 Pod(s) at replay start.\n", released)
+		if !checkSignals() {
+			released, relErr := ReleaseT0CompletionHold(ctx, s.client, opts.HoldState)
+			if relErr != nil && !isGracefulInterrupt(relErr) {
+				return ReplayResult{}, relErr
+			}
+			if released > 0 && out != nil {
+				fmt.Fprintf(out, "==> Released the completion hold of %d finite t0 Pod(s) at replay start.\n", released)
+			}
 		}
 	}
 
 	startEpoch := float64(time.Now().UnixNano()) / 1e9
 	s.t0Start = time.Now()
-	if !checkSignals() && stopReason != "control_plane_unhealthy" {
+	if !checkSignals() && stopReason != StopReasonControlPlaneUnhealthy {
 		s.recordNodeCapacitySnapshot(startEpoch)
 	}
 	nextStatusAt := s.t0Start
 	nextPollAt := s.t0Start
 	nextHealthAt := s.t0Start.Add(time.Duration(effHealthInterval * float64(time.Second)))
 
-	for !checkSignals() && stopReason != "control_plane_unhealthy" {
+	for !checkSignals() && stopReason != StopReasonControlPlaneUnhealthy {
 		now := time.Now()
 		wallElapsed := now.Sub(s.t0Start).Seconds()
 
 		if hasWallCap && wallElapsed >= *opts.MaxRunSeconds {
 			snap, err := s.pollCluster(ctx, now)
 			if err != nil {
+				if isGracefulInterrupt(err) {
+					break
+				}
 				return ReplayResult{}, err
 			}
 			s.printStatusLine(snap, now, "run duration reached")
@@ -256,13 +274,16 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 				fmt.Fprintf(out, "==> Configured test run duration (%.1fs) reached after submitting %d/%d workflows.\n", *opts.MaxRunSeconds, s.submittedCount, s.totalPlanned)
 			}
 			if !stopRequested {
-				stopReason = "duration_reached"
+				stopReason = StopReasonDurationReached
 			}
 			break
 		}
 
 		ranInfra, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, false, &stopRequested)
 		if err != nil {
+			if isGracefulInterrupt(err) {
+				break
+			}
 			return ReplayResult{}, err
 		}
 		if ranInfra {
@@ -315,12 +336,18 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 			case "delete":
 				delEv := s.delHeap.RemoveAt(dueDelIdx)
 				if err := s.executeWorkflowDeletion(ctx, delEv, time.Since(s.t0Start).Seconds()); err != nil {
+					if isGracefulInterrupt(err) {
+						break
+					}
 					return ReplayResult{}, err
 				}
 				continue
 			case "update":
 				updEv := s.updHeap.RemoveAt(dueUpdIdx)
 				if err := s.executeWorkflowUpdate(ctx, updEv, time.Since(s.t0Start).Seconds()); err != nil {
+					if isGracefulInterrupt(err) {
+						break
+					}
 					return ReplayResult{}, err
 				}
 				continue
@@ -353,10 +380,16 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 					continue
 				}
 			}
+			if stopRequested {
+				break
+			}
 		}
 
 		if len(dueBatch) > 0 {
 			if err := s.submitDueCreateBatch(ctx, dueBatch, nowElEv, opts.MaxRunSeconds); err != nil {
+				if isGracefulInterrupt(err) {
+					break
+				}
 				return ReplayResult{}, err
 			}
 			continue
@@ -368,7 +401,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 			nextHealthAt = time.Now().Add(time.Duration(effHealthInterval * float64(time.Second)))
 			if !okMid && !checkSignals() {
 				healthIssues = append([]string(nil), midIssues...)
-				stopReason = "control_plane_unhealthy"
+				stopReason = StopReasonControlPlaneUnhealthy
 				if out != nil {
 					fmt.Fprintf(out, "ERROR: Chamber control plane became unhealthy during replay: %s\n", strings.Join(midIssues, "; "))
 				}
@@ -382,21 +415,18 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 		if dueStatus || duePoll {
 			snap, err := s.pollCluster(ctx, now)
 			if err != nil {
+				if isGracefulInterrupt(err) {
+					break
+				}
 				return ReplayResult{}, err
 			}
 			statusPrinted := false
 			if dueStatus {
 				s.printStatusLine(snap, now, "")
 				statusPrinted = true
-				step := time.Duration(effStatusInterval * float64(time.Second))
-				for !nextStatusAt.After(now) {
-					nextStatusAt = nextStatusAt.Add(step)
-				}
+				nextStatusAt = advanceScheduleDeadline(nextStatusAt, now, time.Duration(effStatusInterval*float64(time.Second)))
 			}
-			pollStep := time.Duration(s.pollIntervalSec * float64(time.Second))
-			for !nextPollAt.After(now) {
-				nextPollAt = nextPollAt.Add(pollStep)
-			}
+			nextPollAt = advanceScheduleDeadline(nextPollAt, now, time.Duration(s.pollIntervalSec*float64(time.Second)))
 
 			if s.evHeap.Len() == 0 && s.updHeap.Len() == 0 && s.delHeap.Len() == 0 {
 				if !opts.WaitForCompletion {
@@ -407,7 +437,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 						fmt.Fprintln(out, "==> All scenario workflows submitted (--no-wait-for-completion).")
 					}
 					if !stopRequested {
-						stopReason = "completed"
+						stopReason = StopReasonCompleted
 					}
 					break
 				}
@@ -446,6 +476,9 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 					}
 					if s.submittedCount > 0 && allBatchDone && initDone {
 						if _, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, true, &stopRequested); err != nil {
+							if isGracefulInterrupt(err) {
+								break
+							}
 							return ReplayResult{}, err
 						}
 						if !statusPrinted {
@@ -455,12 +488,15 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 							fmt.Fprintf(out, "==> All %d submitted scenario workflows completed!\n", s.submittedCount)
 						}
 						if !stopRequested {
-							stopReason = "completed"
+							stopReason = StopReasonCompleted
 						}
 						break
 					}
 					if s.submittedCount == 0 && initDone && (len(s.finiteInitialWLKey) > 0 || (s.infHeap.Len() == 0 && snap.Reachable && snap.PodsRunning == 0 && snap.WorkloadsAdmitted == 0)) {
 						if _, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, true, &stopRequested); err != nil {
+							if isGracefulInterrupt(err) {
+								break
+							}
 							return ReplayResult{}, err
 						}
 						if !statusPrinted {
@@ -470,12 +506,15 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 							fmt.Fprintln(out, "==> No pending workflows or running finite initial workloads remaining.")
 						}
 						if !stopRequested {
-							stopReason = "completed"
+							stopReason = StopReasonCompleted
 						}
 						break
 					}
 				} else if !hasWallCap && s.infHeap.Len() == 0 && finiteBatchDone >= s.finiteBatchSubmitted && initDone && now.Sub(s.t0Start).Seconds() >= defaultServingSettleWallSec {
 					if _, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, true, &stopRequested); err != nil {
+						if isGracefulInterrupt(err) {
+							break
+						}
 						return ReplayResult{}, err
 					}
 					if !statusPrinted {
@@ -485,7 +524,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 						fmt.Fprintf(out, "==> All scheduled events replayed and serving Deployments settled (%.1fs window reached).\n", defaultServingSettleWallSec)
 					}
 					if !stopRequested {
-						stopReason = "completed"
+						stopReason = StopReasonCompleted
 					}
 					break
 				}
@@ -496,18 +535,18 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 		sigGuard.Sleep(sleepDur)
 	}
 
-	if opts.CheckControlPlaneHealth && baselineHealth != nil && !stopRequested && stopReason != "control_plane_unhealthy" {
+	if opts.CheckControlPlaneHealth && baselineHealth != nil && !stopRequested && stopReason != StopReasonControlPlaneUnhealthy {
 		okEnd, endIssues, _ := chamber.VerifyChamberControlPlaneHealth(ctx, mgr, baselineHealth, nil, 0, 0)
 		if !okEnd && !checkSignals() {
 			healthIssues = append([]string(nil), endIssues...)
-			stopReason = "control_plane_unhealthy"
+			stopReason = StopReasonControlPlaneUnhealthy
 			if out != nil {
 				fmt.Fprintf(out, "ERROR: Chamber control plane unhealthy at replay end: %s\n", strings.Join(endIssues, "; "))
 			}
 		}
 	}
 
-	if !stopRequested && stopReason != "control_plane_unhealthy" {
+	if !stopRequested && stopReason != StopReasonControlPlaneUnhealthy {
 		s.syncServingWorkloads(ctx, nil, nil, nil)
 	}
 
@@ -519,7 +558,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 	finalReason := stopReason
 	finalSig := 0
 	if stopRequested {
-		finalReason = "interrupted"
+		finalReason = StopReasonInterrupted
 		finalSig = receivedSig
 	}
 	return ReplayResult{

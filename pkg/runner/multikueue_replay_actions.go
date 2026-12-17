@@ -40,36 +40,11 @@ func (s *multiKueueReplaySession) resolveInitWLKey(key string, wlKey [2]string) 
 }
 
 func (s *multiKueueReplaySession) offlineSnapshot() map[string]bool {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	out := make(map[string]bool, len(s.offlineWorkers)+len(s.pendingDownCounts))
-	for w := range s.offlineWorkers {
-		out[w] = true
-	}
-	for w, cnt := range s.pendingDownCounts {
-		if cnt > 0 {
-			out[w] = true
-		}
-	}
-	return out
+	return s.health.OfflineSnapshot()
 }
 
 func (s *multiKueueReplaySession) downSnapshot() map[string]bool {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	out := make(map[string]bool, len(s.offlineWorkers)+len(s.unreachableWorkers)+len(s.pendingDownCounts))
-	for w := range s.offlineWorkers {
-		out[w] = true
-	}
-	for w := range s.unreachableWorkers {
-		out[w] = true
-	}
-	for w, cnt := range s.pendingDownCounts {
-		if cnt > 0 {
-			out[w] = true
-		}
-	}
-	return out
+	return s.health.DownSnapshot()
 }
 
 func (s *multiKueueReplaySession) hasInFlightOutages() bool {
@@ -102,21 +77,26 @@ func (s *multiKueueReplaySession) recordNodeCapacitySnapshot(key string, epoch f
 	s.stateMu.Unlock()
 }
 
+func (s *multiKueueReplaySession) nodeTimelineSnapshot(key string) []map[string]any {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return append([]map[string]any(nil), s.nodeTimelines[key]...)
+}
+
 func (s *multiKueueReplaySession) launchWorkerOutageAsync(ctx context.Context, clusterName string, down bool, wallElapsed float64) {
+	runCtx := s.outageCtx
+	if runCtx == nil {
+		runCtx = ctx
+	}
 	ost := &outageState{
-		mu:                    &s.stateMu,
-		cachedSnapshots:       s.cachedSnapshots,
-		offlineWorkers:        s.offlineWorkers,
-		unreachableWorkers:    s.unreachableWorkers,
-		workerOutageEpochs:    s.workerOutageEpochs,
-		workerOutageIntervals: s.workerOutageIntervals,
-		nodeTimelines:         s.nodeTimelines,
-		isStopRequested:       s.isStoppedOrExited,
-		out:                   s.out,
-		errOut:                s.errOut,
+		health:          s.health,
+		nodeTimelineOf:  s.nodeTimelineSnapshot,
+		isStopRequested: s.isStoppedOrExited,
+		out:             s.out,
+		errOut:          s.errOut,
 	}
 	if _, ok := s.federation.Workers[clusterName]; !ok {
-		_ = simulateWorkerClusterOutage(ctx, s.federation, clusterName, down, wallElapsed, ost)
+		_ = simulateWorkerClusterOutage(runCtx, s.federation, clusterName, down, wallElapsed, ost)
 		return
 	}
 
@@ -124,34 +104,38 @@ func (s *multiKueueReplaySession) launchWorkerOutageAsync(ctx context.Context, c
 	prevDone := s.workerOutageCh[clusterName]
 	myDone := make(chan struct{})
 	s.workerOutageCh[clusterName] = myDone
-	if down {
-		s.pendingDownCounts[clusterName]++
-	}
 	s.inFlightOutages++
 	s.stateMu.Unlock()
+	if down {
+		s.health.MarkPendingDown(clusterName)
+	}
 
 	s.outageWG.Add(1)
 	go func() {
 		defer s.outageWG.Done()
 		defer close(myDone)
 		defer func() {
-			s.stateMu.Lock()
 			if down {
-				s.pendingDownCounts[clusterName]--
-				if s.pendingDownCounts[clusterName] <= 0 {
-					delete(s.pendingDownCounts, clusterName)
-				}
+				s.health.DonePendingDown(clusterName)
 			}
+			s.stateMu.Lock()
 			s.inFlightOutages--
 			s.stateMu.Unlock()
 		}()
 		if prevDone != nil {
-			<-prevDone
+			select {
+			case <-prevDone:
+			case <-runCtx.Done():
+				return
+			}
 		}
-		if s.isStoppedOrExited() {
+		if s.isStoppedOrExited() || runCtx.Err() != nil {
 			return
 		}
-		if err := simulateWorkerClusterOutage(ctx, s.federation, clusterName, down, wallElapsed, ost); err != nil {
+		if err := simulateWorkerClusterOutage(runCtx, s.federation, clusterName, down, wallElapsed, ost); err != nil {
+			if runCtx.Err() != nil || s.isStoppedOrExited() {
+				return
+			}
 			s.stateMu.Lock()
 			s.outageErrors = append(s.outageErrors, err)
 			s.stateMu.Unlock()

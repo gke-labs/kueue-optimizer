@@ -33,10 +33,10 @@ Usage:
 
 func validateMetricsEpochAndStep(startEpoch, endEpoch, step float64) error {
 	if math.IsNaN(startEpoch) || math.IsInf(startEpoch, 0) || math.IsNaN(endEpoch) || math.IsInf(endEpoch, 0) {
-		return fmt.Errorf("start_epoch (%v) and end_epoch (%v) must be finite.", startEpoch, endEpoch)
+		return fmt.Errorf("start_epoch (%v) and end_epoch (%v) must be finite", startEpoch, endEpoch)
 	}
 	if math.IsNaN(step) || math.IsInf(step, 0) || step <= 0 {
-		return fmt.Errorf("step (%v) must be > 0.", step)
+		return fmt.Errorf("step (%v) must be > 0", step)
 	}
 	return nil
 }
@@ -45,7 +45,7 @@ func runMetricsCmd(ctx context.Context, args []string, stdout, stderr io.Writer)
 	opts := metrics.DefaultSingleChamberReportOptions()
 	_, opts.RootDir = chamber.ResolveDeployDir()
 
-	fs := newFlagSet("metrics", io.Discard)
+	fs := newFlagSet("metrics")
 	fs.StringVar(&opts.Namespace, "namespace", "", "Host cluster namespace for the chamber (required)")
 	fs.StringVar(&opts.PrometheusURL, "prometheus-url", "", "Optional local Prometheus HTTP URL (e.g. http://127.0.0.1:19090)")
 	bindCommonMetricsEpochFlags(fs, commonMetricsEpochTarget{
@@ -161,7 +161,7 @@ func resolveMultiKueueTargets(in mkTargetInputs) (string, []metrics.WorkerTarget
 	if explicitWorkerNS != nil && mgrNS != "" {
 		for _, wt := range workerTargets {
 			if wt.ChamberNamespace == mgrNS {
-				return "", nil, fmt.Errorf("Manager namespace '%s' collides with one of --worker-namespaces.", mgrNS)
+				return "", nil, fmt.Errorf("manager namespace '%s' collides with one of --worker-namespaces", mgrNS)
 			}
 		}
 	}
@@ -184,7 +184,7 @@ func runMultiKueueMetricsCmd(ctx context.Context, args []string, stdout, stderr 
 	mgrPromURL, mgrSnapJSON, mgrKubeconfig := "", "", ""
 	var queryEndEpoch *float64
 
-	fs := newFlagSet("multikueue-metrics", io.Discard)
+	fs := newFlagSet("multikueue-metrics")
 	fs.StringVar(&in.nsPrefix, "namespace-prefix", in.nsPrefix,
 		"Chamber namespace prefix used when --worker-namespaces / --manager-namespace are omitted")
 	fs.IntVar(&in.workers, "workers", in.workers, "Number of default worker chambers when --worker-namespaces is omitted")

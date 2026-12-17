@@ -16,6 +16,7 @@ package multikueue
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -25,8 +26,8 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-// ExpectedScenarioIDs lists the canonical 30 scenario IDs mk01..mk30.
-var ExpectedScenarioIDs = func() []string {
+// expectedScenarioIDs lists the canonical 30 scenario IDs mk01..mk30.
+var expectedScenarioIDs = func() []string {
 	ids := make([]string, 30)
 	for i := range 30 {
 		ids[i] = fmt.Sprintf("mk%02d", i+1)
@@ -598,7 +599,7 @@ func ValidateScenarios(specs []*MultiKueueScenarioSpec, opts *ValidateOptions) e
 		slugCounts[s.Slug]++
 		byID[s.ScenarioID] = s
 	}
-	if !slices.Equal(ids, ExpectedScenarioIDs) {
+	if !slices.Equal(ids, expectedScenarioIDs) {
 		problems = append(problems, fmt.Sprintf("scenario ids must be exactly mk01..mk30 with no gaps or duplicates, got %v", ids))
 	}
 	var dupSlugs []string
@@ -619,7 +620,7 @@ func ValidateScenarios(specs []*MultiKueueScenarioSpec, opts *ValidateOptions) e
 	}
 	if len(problems) > 0 {
 		var b strings.Builder
-		b.WriteString("Invalid MultiKueue self-test suite:\n")
+		b.WriteString("invalid MultiKueue self-test suite:\n")
 		for i, p := range problems {
 			if i > 0 {
 				b.WriteByte('\n')
@@ -627,7 +628,7 @@ func ValidateScenarios(specs []*MultiKueueScenarioSpec, opts *ValidateOptions) e
 			b.WriteString("  - ")
 			b.WriteString(p)
 		}
-		return fmt.Errorf("%s", b.String())
+		return errors.New(b.String())
 	}
 	return nil
 }

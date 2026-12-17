@@ -28,9 +28,9 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-// ShorthandPositionalFlags maps the 11 bare positional shorthand tokens accepted
+// shorthandPositionalFlags maps the 11 bare positional shorthand tokens accepted
 // by the single-chamber demo CLI to their canonical flag forms.
-var ShorthandPositionalFlags = map[string]string{
+var shorthandPositionalFlags = map[string]string{
 	"strict-fifo":       "--strict-fifo",
 	"best-effort":       "--best-effort",
 	"best-effort-fifo":  "--best-effort-fifo",
@@ -54,7 +54,7 @@ var defaultSingleDemoOptionArity = func() map[string]int {
 		"--nodes", "--node-cpu", "--node-memory-gb", "--node-pods",
 		"--resource-flavor", "--cluster-queue", "--local-queue",
 		"--jobsets", "--min-pods", "--max-pods", "--min-cpu", "--max-cpu", "--min-mem-gb", "--max-mem-gb",
-		"--exec-seconds", "--kubeconfig", "--host-kubeconfig",
+		"--exec-seconds",
 	}
 	m := make(map[string]int, len(valueFlags))
 	for _, f := range valueFlags {
@@ -93,7 +93,7 @@ func NormalizeDemoShorthandArgsWithArity(rawArgs []string, optArity map[string]i
 			}
 			continue
 		}
-		if mapped, ok := ShorthandPositionalFlags[tok]; ok {
+		if mapped, ok := shorthandPositionalFlags[tok]; ok {
 			normalized = append(normalized, mapped)
 		} else {
 			normalized = append(normalized, tok)
@@ -170,13 +170,15 @@ func (v *ValidatedSingleDemo) ChamberOptions() chamber.ChamberOptions {
 
 // DefaultSingleDemoOptions returns SingleDemoOptions initialized with CLI and environment defaults.
 func DefaultSingleDemoOptions() SingleDemoOptions {
+	common := defaultCommonDemoOptions(10, 20)
+	port := common.readEnvInt("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort, true)
 	return SingleDemoOptions{
-		CommonDemoOptions:   defaultCommonDemoOptions(10, 20),
+		CommonDemoOptions:   common,
 		Namespace:           schema.EnvStr("NAMESPACE", schema.DefaultChamberNamespace),
 		AFSUsageHalfLife:    strings.TrimSpace(os.Getenv("AFS_USAGE_HALF_LIFE")),
 		AFSSamplingInterval: strings.TrimSpace(os.Getenv("AFS_SAMPLING_INTERVAL")),
 		AFSResourceWeights:  strings.TrimSpace(os.Getenv("AFS_RESOURCE_WEIGHTS")),
-		Port:                envIntOrDefault("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort),
+		Port:                port,
 	}
 }
 
@@ -188,14 +190,18 @@ func ValidateSingleDemoOptions(opts SingleDemoOptions) (*ValidatedSingleDemo, er
 	opts.AFSSamplingInterval = strings.TrimSpace(opts.AFSSamplingInterval)
 	opts.AFSResourceWeights = strings.TrimSpace(opts.AFSResourceWeights)
 
+	if err := opts.checkEnvErrors(opts.Cleanup); err != nil {
+		return nil, err
+	}
+
 	if opts.ExplicitNoCleanup {
 		opts.NoCleanup = true
 	}
 	if opts.Cleanup && opts.CleanupWorkloads {
-		return nil, fmt.Errorf("Cannot combine --cleanup and --cleanup-workloads; pick one cleanup mode.")
+		return nil, fmt.Errorf("cannot combine --cleanup and --cleanup-workloads; pick one cleanup mode")
 	}
 	if opts.CleanupAfter && opts.ExplicitNoCleanup {
-		return nil, fmt.Errorf("--cleanup-after and --no-cleanup / --keep cannot be combined.")
+		return nil, fmt.Errorf("--cleanup-after and --no-cleanup / --keep cannot be combined")
 	}
 
 	if opts.Port == 0 {
@@ -277,9 +283,9 @@ func ValidateSingleDemoOptions(opts SingleDemoOptions) (*ValidatedSingleDemo, er
 		opts.KueueFeatureGates != ""
 	if opts.SkipChamberDeploy && !opts.CleanupWorkloads && hasControllerOverride {
 		return nil, fmt.Errorf(
-			"Controller config CLI flags (--fair-sharing-strategies, --admission-fair-sharing*, " +
+			"controller config CLI flags (--fair-sharing-strategies, --admission-fair-sharing*, " +
 				"--kueue-feature-gates) cannot be combined with --skip-chamber-deploy because Kueue's " +
-				"controller configuration is only applied when deploying a chamber.",
+				"controller configuration is only applied when deploying a chamber",
 		)
 	}
 
@@ -329,15 +335,15 @@ func validateSingleCapacity(opts SingleDemoOptions) (int, int, int, error) {
 		case opts.MinPods > totalPods:
 			return 0, 0, 0, fmt.Errorf("--min-pods (%d) exceeds total cluster pod capacity (%d)", opts.MinPods, totalPods)
 		case opts.MinPods*opts.MinCPU > totalCPU:
-			return 0, 0, 0, fmt.Errorf("Minimum JobSet CPU (--min-pods=%d * --min-cpu=%d) exceeds total cluster CPU (%d)", opts.MinPods, opts.MinCPU, totalCPU)
+			return 0, 0, 0, fmt.Errorf("minimum JobSet CPU (--min-pods=%d * --min-cpu=%d) exceeds total cluster CPU (%d)", opts.MinPods, opts.MinCPU, totalCPU)
 		case opts.MinPods*opts.MinMemGB > totalMemGB:
-			return 0, 0, 0, fmt.Errorf("Minimum JobSet memory (--min-pods=%d * --min-mem-gb=%dGi) exceeds total cluster memory (%dGi)", opts.MinPods, opts.MinMemGB, totalMemGB)
+			return 0, 0, 0, fmt.Errorf("minimum JobSet memory (--min-pods=%d * --min-mem-gb=%dGi) exceeds total cluster memory (%dGi)", opts.MinPods, opts.MinMemGB, totalMemGB)
 		case opts.MaxPods > totalPods:
 			return 0, 0, 0, fmt.Errorf("--max-pods (%d) exceeds total cluster pod capacity (%d)", opts.MaxPods, totalPods)
 		case opts.MaxPods*opts.MinCPU > totalCPU:
-			return 0, 0, 0, fmt.Errorf("Maximum JobSet CPU at min per-pod CPU (--max-pods=%d * --min-cpu=%d) exceeds total cluster CPU (%d)", opts.MaxPods, opts.MinCPU, totalCPU)
+			return 0, 0, 0, fmt.Errorf("maximum JobSet CPU at min per-pod CPU (--max-pods=%d * --min-cpu=%d) exceeds total cluster CPU (%d)", opts.MaxPods, opts.MinCPU, totalCPU)
 		case opts.MaxPods*opts.MinMemGB > totalMemGB:
-			return 0, 0, 0, fmt.Errorf("Maximum JobSet memory at min per-pod memory (--max-pods=%d * --min-mem-gb=%dGi) exceeds total cluster memory (%dGi)", opts.MaxPods, opts.MinMemGB, totalMemGB)
+			return 0, 0, 0, fmt.Errorf("maximum JobSet memory at min per-pod memory (--max-pods=%d * --min-mem-gb=%dGi) exceeds total cluster memory (%dGi)", opts.MaxPods, opts.MinMemGB, totalMemGB)
 		case opts.MaxCPU > opts.NodeCPU:
 			return 0, 0, 0, fmt.Errorf("--max-cpu (%d) exceeds per-node CPU capacity (--node-cpu=%d)", opts.MaxCPU, opts.NodeCPU)
 		case opts.MaxMemGB > opts.NodeMemoryGB:
@@ -404,12 +410,16 @@ func RunSingleDemo(ctx context.Context, opts SingleDemoOptions, stdout, stderr i
 	}
 	h := resolveSingleHooks(v.Options.hooks)
 
+	chamberOpts := v.ChamberOptions()
+	chamberOpts.Out = stdout
+	chamberOpts.ErrOut = stderr
+
 	if v.Options.Cleanup {
 		if v.Options.DryRun {
 			_, _ = fmt.Fprintf(stdout, "[dry-run] Would tear down chamber in host namespace '%s'.\n", v.Options.Namespace)
 			return 0
 		}
-		mgr, mgrErr := chamber.NewChamberManager(v.ChamberOptions())
+		mgr, mgrErr := chamber.NewChamberManager(chamberOpts)
 		if mgrErr != nil {
 			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", mgrErr)
 			return 2
@@ -422,7 +432,7 @@ func RunSingleDemo(ctx context.Context, opts SingleDemoOptions, stdout, stderr i
 		return 0
 	}
 
-	mgr, err := chamber.NewChamberManager(v.ChamberOptions())
+	mgr, err := chamber.NewChamberManager(chamberOpts)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 2

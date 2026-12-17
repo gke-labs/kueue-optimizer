@@ -162,7 +162,7 @@ func mk14() *MultiKueueScenarioSpec {
 			Nodes:               []int{i},
 			Prio:                "p-keep",
 			PrioVal:             200,
-			AdmittedBeforeT0Sec: 20.0 - float64(i)*10.0,
+			AdmittedBeforeT0Sec: 20.0 - float64(float64(i)*10.0),
 		})
 	}
 	AddT0MultiKueueWorkload(m, w1, T0MultiKueueWorkloadOptions{

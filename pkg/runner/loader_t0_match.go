@@ -481,8 +481,8 @@ func matchInitialPodsToCandidates(
 		// Tier 3: topology-contiguous resource-profile matching with per-bucket cursors & full rollback.
 		var allTopoKeys []string
 		seenTopoKey := map[string]bool{}
-		for _, tName := range sortedMapKeys(pi.TopologiesByName) {
-			for _, nl := range extractTopologyLevels(pi.TopologiesByName[tName]) {
+		for _, tDoc := range pi.Topologies.Values() {
+			for _, nl := range extractTopologyLevels(tDoc) {
 				if !seenTopoKey[nl] {
 					seenTopoKey[nl] = true
 					allTopoKeys = append(allTopoKeys, nl)
@@ -496,13 +496,13 @@ func matchInitialPodsToCandidates(
 				unclaimed = append(unclaimed, pIdx)
 			}
 		}
-		sort.Slice(unclaimed, func(i, j int) bool {
+		sort.SliceStable(unclaimed, func(i, j int) bool {
 			piEntry := qualifyingInitialPods[unclaimed[i]]
 			pjEntry := qualifyingInitialPods[unclaimed[j]]
 			ni := asString(piEntry.Payload["placement"])
 			nj := asString(pjEntry.Payload["placement"])
-			li := asMap(asMap(pi.NodesByName[ni]["metadata"])["labels"])
-			lj := asMap(asMap(pi.NodesByName[nj]["metadata"])["labels"])
+			li := asMap(asMap(pi.Nodes.Get(ni)["metadata"])["labels"])
+			lj := asMap(asMap(pi.Nodes.Get(nj)["metadata"])["labels"])
 			for _, k := range allTopoKeys {
 				vi, vj := asString(li[k]), asString(lj[k])
 				if vi != vj {

@@ -25,7 +25,7 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-// Controller config duration defaults matching Kueue > v0.19 and Python chamber/manifests.py.
+// Controller config duration defaults matching Kueue > v0.19 chamber defaults.
 const (
 	DefaultWaitForPodsReadyTimeoutSec          = 1800.0
 	DefaultWaitForPodsReadyMinWallSec          = 2.0

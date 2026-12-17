@@ -15,7 +15,10 @@
 package main
 
 import (
+	"bytes"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -156,5 +159,19 @@ func TestSchemaContractParity(t *testing.T) {
 			}
 		}()
 		_ = mustLoadSchemaContract([]byte("{invalid-json"))
+	})
+
+	t.Run("parity_with_pkg_schema_contract", func(t *testing.T) {
+		pkgSchemaPath := filepath.Join("..", "pkg", "schema", "contract.json")
+		pkgContract, err := os.ReadFile(pkgSchemaPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				t.Skipf("parent %s not present (standalone scraper module build)", pkgSchemaPath)
+			}
+			t.Fatalf("failed to read %s: %v", pkgSchemaPath, err)
+		}
+		if !bytes.Equal(schemaContractJSON, pkgContract) {
+			t.Fatalf("scraper/contract.json differs from %s; keep both copies byte-identical", pkgSchemaPath)
+		}
 	})
 }

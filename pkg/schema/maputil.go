@@ -422,8 +422,10 @@ func SortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
+const maxBoundedJoinedErrors = 5
+
 // RunBounded executes fn over items with at most maxWorkers concurrent goroutines,
-// honoring context cancellation and aggregating all non-nil errors via errors.Join
+// cancelling remaining workers on the first error and capping joined error output
 // in deterministic input order.
 func RunBounded[T any](ctx context.Context, items []T, maxWorkers int, fn func(context.Context, T) error) error {
 	if len(items) == 0 {
@@ -433,53 +435,84 @@ func RunBounded[T any](ctx context.Context, items []T, maxWorkers int, fn func(c
 		ctx = context.Background()
 	}
 	if maxWorkers <= 1 || len(items) == 1 {
-		errs := make([]error, 0, len(items))
 		for _, item := range items {
 			if err := ctx.Err(); err != nil {
-				errs = append(errs, err)
-				break
+				return err
 			}
 			if err := fn(ctx, item); err != nil {
-				errs = append(errs, err)
+				return err
 			}
 		}
-		return errors.Join(errs...)
+		return nil
 	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	workers := min(maxWorkers, len(items))
 	errs := make([]error, len(items))
 	var (
-		next   atomic.Int64
-		mu     sync.Mutex
-		ctxErr error
-		wg     sync.WaitGroup
+		next       atomic.Int64
+		hasItemErr atomic.Bool
+		wg         sync.WaitGroup
 	)
 	wg.Add(workers)
 	for range workers {
 		go func() {
 			defer wg.Done()
 			for {
-				if err := ctx.Err(); err != nil {
-					mu.Lock()
-					if ctxErr == nil {
-						ctxErr = err
-					}
-					mu.Unlock()
+				if runCtx.Err() != nil {
 					return
 				}
 				idx := int(next.Add(1) - 1)
 				if idx >= len(items) {
 					return
 				}
-				errs[idx] = fn(ctx, items[idx])
+				if err := fn(runCtx, items[idx]); err != nil {
+					errs[idx] = err
+					hasItemErr.Store(true)
+					cancel()
+					return
+				}
 			}
 		}()
 	}
 	wg.Wait()
-	if ctxErr != nil {
-		errs = append(errs, ctxErr)
+
+	if !hasItemErr.Load() {
+		return ctx.Err()
 	}
-	return errors.Join(errs...)
+
+	callerCancelled := ctx.Err() != nil
+	var collected []error
+	var fallbackCanceled []error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if !callerCancelled && errors.Is(err, context.Canceled) {
+			fallbackCanceled = append(fallbackCanceled, err)
+			continue
+		}
+		collected = append(collected, err)
+	}
+	if len(collected) == 0 {
+		collected = fallbackCanceled
+	}
+	if len(collected) == 0 {
+		return ctx.Err()
+	}
+	if len(collected) == 1 {
+		return collected[0]
+	}
+	if len(collected) > maxBoundedJoinedErrors {
+		omitted := len(collected) - maxBoundedJoinedErrors
+		capped := make([]error, 0, maxBoundedJoinedErrors+1)
+		capped = append(capped, collected[:maxBoundedJoinedErrors]...)
+		capped = append(capped, fmt.Errorf("... and %d more error(s)", omitted))
+		return errors.Join(capped...)
+	}
+	return errors.Join(collected...)
 }
 
 // SleepContext sleeps for duration d or returns early with ctx.Err() if ctx is cancelled.

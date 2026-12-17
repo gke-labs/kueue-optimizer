@@ -25,7 +25,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/spf13/pflag"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
@@ -78,12 +77,12 @@ func runVerifyE2ECmd(
 	name, label, usage string,
 	args []string,
 	stdout, stderr io.Writer,
-	bindFlags func(fs *pflag.FlagSet),
+	bindFlags func(fs *cliFlagSet),
 	required []string,
 	checkFn func() (string, error),
 ) int {
 	checkNamespaces := true
-	fs := newFlagSet("verify "+name, io.Discard)
+	fs := newFlagSet("verify " + name)
 	bindFlags(fs)
 	fs.BoolVar(&checkNamespaces, "check-namespaces", true, "Verify no leftover chamber namespaces exist on the host cluster")
 	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0, required...); done {
@@ -142,7 +141,7 @@ func runVerifyE2EST02(ctx context.Context, args []string, stdout, stderr io.Writ
 	logPath, scrapeDir := "", ""
 	const usage = "Usage:\n  kueue-optimizer verify e2e-st02 --log <path> --scrape-dir <dir> [--check-namespaces]"
 	return runVerifyE2ECmd(ctx, "e2e-st02", "st02", usage, args, stdout, stderr,
-		func(fs *pflag.FlagSet) {
+		func(fs *cliFlagSet) {
 			fs.StringVar(&logPath, "log", "", "Path to captured st02 testrunner log file (required)")
 			fs.StringVar(&scrapeDir, "scrape-dir", "", "Path to st02 scraped scenario output directory (required)")
 		},
@@ -233,7 +232,7 @@ func runVerifyE2EST96(ctx context.Context, args []string, stdout, stderr io.Writ
 	logPath, scrapeDir, dictFile := "", "", ""
 	const usage = "Usage:\n  kueue-optimizer verify e2e-st96 --log <path> --scrape-dir <dir> --dict-file <path> [--check-namespaces]"
 	return runVerifyE2ECmd(ctx, "e2e-st96", "st96", usage, args, stdout, stderr,
-		func(fs *pflag.FlagSet) {
+		func(fs *cliFlagSet) {
 			fs.StringVar(&logPath, "log", "", "Path to captured st96 testrunner log file (required)")
 			fs.StringVar(&scrapeDir, "scrape-dir", "", "Path to st96 anonymized scrape directory (required)")
 			fs.StringVar(&dictFile, "dict-file", "", "Path to st96 deanonymization dictionary file (required)")
@@ -303,7 +302,7 @@ func runVerifyE2EExtST96(ctx context.Context, args []string, stdout, stderr io.W
 	logPath := ""
 	const usage = "Usage:\n  kueue-optimizer verify e2e-ext-st96 --log <path> [--check-namespaces]"
 	return runVerifyE2ECmd(ctx, "e2e-ext-st96", "ext-st96", usage, args, stdout, stderr,
-		func(fs *pflag.FlagSet) {
+		func(fs *cliFlagSet) {
 			fs.StringVar(&logPath, "log", "", "Path to captured ext-st96 testrunner log file (required)")
 		},
 		[]string{"log"},
@@ -337,7 +336,7 @@ func runVerifyE2EMK01(ctx context.Context, args []string, stdout, stderr io.Writ
 	metricsJSONPath := ""
 	const usage = "Usage:\n  kueue-optimizer verify e2e-mk01 --metrics-json <path> [--check-namespaces]"
 	return runVerifyE2ECmd(ctx, "e2e-mk01", "mk01", usage, args, stdout, stderr,
-		func(fs *pflag.FlagSet) {
+		func(fs *cliFlagSet) {
 			fs.StringVar(&metricsJSONPath, "metrics-json", "", "Path to mk01 MultiKueue metrics JSON report (required)")
 		},
 		[]string{"metrics-json"},

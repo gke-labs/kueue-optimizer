@@ -72,8 +72,10 @@ type ValidatedMultiKueueDemo struct {
 
 // DefaultMultiKueueDemoOptions returns MultiKueueDemoOptions initialized with CLI and env defaults.
 func DefaultMultiKueueDemoOptions() MultiKueueDemoOptions {
+	common := defaultCommonDemoOptions(8, 60)
+	basePort := common.readEnvInt("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort, true)
 	return MultiKueueDemoOptions{
-		CommonDemoOptions:  defaultCommonDemoOptions(8, 60),
+		CommonDemoOptions:  common,
 		NamespacePrefix:    schema.EnvStr("MULTIKUEUE_NAMESPACE_PREFIX", schema.DefaultMultiKueueNamespacePrefix),
 		ManagerNamespace:   strings.TrimSpace(os.Getenv("MANAGER_NAMESPACE")),
 		WorkerNamespaces:   schema.SplitCSVArg(os.Getenv("WORKER_NAMESPACES")),
@@ -81,23 +83,23 @@ func DefaultMultiKueueDemoOptions() MultiKueueDemoOptions {
 		AdmissionCheck:     schema.EnvStr("ADMISSION_CHECK_NAME", schema.DefaultMultiKueueAdmissionCheckName),
 		MultiKueueConfig:   schema.EnvStr("MULTIKUEUE_CONFIG_NAME", schema.DefaultMultiKueueConfigName),
 		WatchTimeout:       strings.TrimSpace(os.Getenv("WATCH_TIMEOUT")),
-		BasePort:           envIntOrDefault("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort),
+		BasePort:           basePort,
 		ManagerKueueImage:  strings.TrimSpace(os.Getenv("MANAGER_KUEUE_IMAGE")),
 		WorkerKueueImage:   strings.TrimSpace(os.Getenv("WORKER_KUEUE_IMAGE")),
 	}
 }
 
-func resolveMultiKueueWorkerCount(opts MultiKueueDemoOptions) int {
+func resolveMultiKueueWorkerCount(opts MultiKueueDemoOptions) (int, error) {
 	if opts.Workers != nil {
-		return *opts.Workers
+		return *opts.Workers, nil
 	}
 	if len(opts.WorkerNamespaces) > 0 {
-		return len(opts.WorkerNamespaces)
+		return len(opts.WorkerNamespaces), nil
 	}
 	if len(opts.WorkerClusterNames) > 0 {
-		return len(opts.WorkerClusterNames)
+		return len(opts.WorkerClusterNames), nil
 	}
-	return envIntOrDefault("WORKER_COUNT", 3)
+	return schema.EnvInt("WORKER_COUNT", 3)
 }
 
 func validateMultiKueueJobSetArgs(opts MultiKueueDemoOptions) (float64, error) {
@@ -118,8 +120,17 @@ func ValidateMultiKueueDemoOptions(opts MultiKueueDemoOptions) (*ValidatedMultiK
 	opts.WatchTimeout = strings.TrimSpace(opts.WatchTimeout)
 	opts.MetricsJSONOut = strings.TrimSpace(opts.MetricsJSONOut)
 
-	workerCount := resolveMultiKueueWorkerCount(opts)
 	isCleanupMode := opts.Cleanup || opts.CleanupWorkloads
+	if err := opts.checkEnvErrors(isCleanupMode); err != nil {
+		return nil, err
+	}
+	workerCount, err := resolveMultiKueueWorkerCount(opts)
+	if err != nil {
+		return nil, err
+	}
+	if opts.ExplicitDryRun {
+		opts.DryRun = true
+	}
 
 	nodesPerWorker, nodeCPU, nodeMemGB, nodePods := opts.Nodes, opts.NodeCPU, opts.NodeMemoryGB, opts.NodePods
 	queueingStrategy := "StrictFIFO"
@@ -171,7 +182,7 @@ func ValidateMultiKueueDemoOptions(opts MultiKueueDemoOptions) (*ValidatedMultiK
 	}
 
 	if opts.SetupOnly && opts.CleanupAfter {
-		return nil, fmt.Errorf("--setup-only leaves the federation running and cannot be combined with --cleanup-after.")
+		return nil, fmt.Errorf("--setup-only leaves the federation running and cannot be combined with --cleanup-after")
 	}
 
 	if opts.SkipChamberDeploy {
@@ -194,7 +205,7 @@ func ValidateMultiKueueDemoOptions(opts MultiKueueDemoOptions) (*ValidatedMultiK
 		}
 		if len(deployOnly) > 0 {
 			return nil, fmt.Errorf(
-				"%s cannot be combined with --skip-chamber-deploy because Kueue controller images and configuration are only applied when deploying chambers.",
+				"%s cannot be combined with --skip-chamber-deploy because Kueue controller images and configuration are only applied when deploying chambers",
 				strings.Join(deployOnly, ", "),
 			)
 		}
@@ -334,6 +345,18 @@ func BuildDemoJobSetsForTopology(topology *chamber.MultiKueueTopology, opts Mult
 	return docs, totalPods, nil
 }
 
+func federationIOOverrides(topo *chamber.MultiKueueTopology, stdout, stderr io.Writer) (func(*chamber.ChamberOptions), map[string]func(*chamber.ChamberOptions)) {
+	applyIO := func(co *chamber.ChamberOptions) {
+		co.Out = stdout
+		co.ErrOut = stderr
+	}
+	workerOverrides := make(map[string]func(*chamber.ChamberOptions), len(topo.Workers))
+	for _, w := range topo.Workers {
+		workerOverrides[w.ClusterName] = applyIO
+	}
+	return applyIO, workerOverrides
+}
+
 func runMultiKueueCleanupAction(
 	ctx context.Context,
 	topo *chamber.MultiKueueTopology,
@@ -347,10 +370,13 @@ func runMultiKueueCleanupAction(
 		_, _ = fmt.Fprintln(stdout, dryRunMsg)
 		return 0
 	}
+	mgrOvr, wrkOvr := federationIOOverrides(topo, stdout, stderr)
 	fed, fErr := h.createFederation(topo, chamber.CreateMultiKueueFederationOptions{
 		DeployDir:          opts.DeployDir,
 		RootDir:            opts.RootDir,
 		HostKubeconfigPath: opts.HostKubeconfigPath,
+		ManagerOverrides:   mgrOvr,
+		WorkerOverrides:    wrkOvr,
 	})
 	if fErr != nil {
 		_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", fErr)
@@ -407,7 +433,7 @@ func RunMultiKueueDemo(ctx context.Context, opts MultiKueueDemoOptions, stdout, 
 		)
 	}
 
-	if v.Options.DryRun || v.Options.ExplicitDryRun {
+	if v.Options.DryRun {
 		if err := renderMultiKueueDryRun(stdout, v); err != nil {
 			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
@@ -416,6 +442,7 @@ func RunMultiKueueDemo(ctx context.Context, opts MultiKueueDemoOptions, stdout, 
 	}
 
 	enableFS := v.EnableFairSharing
+	mgrOvr, wrkOvr := federationIOOverrides(topo, stdout, stderr)
 	fed, err := h.createFederation(topo, chamber.CreateMultiKueueFederationOptions{
 		ScrapeInterval:        v.ScrapeInterval,
 		RegistryMemoryLimit:   v.Options.RegistryMemoryLimit,
@@ -430,6 +457,8 @@ func RunMultiKueueDemo(ctx context.Context, opts MultiKueueDemoOptions, stdout, 
 		DeployDir:             v.Options.DeployDir,
 		RootDir:               v.Options.RootDir,
 		HostKubeconfigPath:    v.Options.HostKubeconfigPath,
+		ManagerOverrides:      mgrOvr,
+		WorkerOverrides:       wrkOvr,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)

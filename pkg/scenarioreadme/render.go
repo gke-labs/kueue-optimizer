@@ -403,6 +403,34 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 	return md
 }
 
+func resolveTestrunnerLabel(explicitLabel, testrunnerCmd string) string {
+	if trimmed := strings.TrimSpace(explicitLabel); trimmed != "" {
+		return trimmed
+	}
+	trimmedCmd := strings.TrimSpace(testrunnerCmd)
+	if trimmedCmd == "" || trimmedCmd == DefaultTestrunnerCmd {
+		return DefaultTestrunnerLabel
+	}
+	fields := strings.Fields(trimmedCmd)
+	if len(fields) == 0 {
+		return DefaultTestrunnerLabel
+	}
+	firstBase := filepath.Base(fields[0])
+	switch firstBase {
+	case "python", "python3", "bash", "sh":
+		if len(fields) >= 2 {
+			parts := make([]string, 0, len(fields)-1)
+			parts = append(parts, filepath.Base(fields[1]))
+			parts = append(parts, fields[2:]...)
+			return strings.Join(parts, " ")
+		}
+	}
+	parts := make([]string, 0, len(fields))
+	parts = append(parts, firstBase)
+	parts = append(parts, fields[1:]...)
+	return strings.Join(parts, " ")
+}
+
 // RenderScenarioReadme renders a full scenario README.md document from a precomputed ScenarioAnalysis.
 func RenderScenarioReadme(analysis *ScenarioAnalysis, opts RenderOptions) string {
 	repoRoot := resolveRepoRoot(analysis.ScenarioDir, opts.RepoRoot)
@@ -414,6 +442,7 @@ func RenderScenarioReadme(analysis *ScenarioAnalysis, opts RenderOptions) string
 	if testrunnerCmd == "" {
 		testrunnerCmd = DefaultTestrunnerCmd
 	}
+	testrunnerLabel := resolveTestrunnerLabel(opts.TestrunnerLabel, testrunnerCmd)
 
 	scriptPath := filepath.Join(repoRoot, filepath.FromSlash(genRef))
 	relScript := genRef
@@ -444,9 +473,9 @@ func RenderScenarioReadme(analysis *ScenarioAnalysis, opts RenderOptions) string
 	md = append(md, renderNodesSection(analysis)...)
 	md = append(md, renderTopologySection(analysis)...)
 	md = append(md, renderInitialPodsSection(analysis)...)
-	md = append(md, renderKueueSetupSection(analysis, cqRGCache)...)
+	md = append(md, renderKueueSetupSection(analysis, cqRGCache, testrunnerLabel)...)
 	md = append(md, renderTimelineSection(analysis)...)
-	md = append(md, renderWorkloadAnalysisSection(analysis, cqRGCache, plan5m, plan10m, testrunnerCmd)...)
+	md = append(md, renderWorkloadAnalysisSection(analysis, cqRGCache, plan5m, plan10m, testrunnerCmd, testrunnerLabel)...)
 
 	out := strings.TrimRightFunc(strings.Join(md, "\n"), unicode.IsSpace) + "\n"
 	if opts.CommandRewrite != nil {

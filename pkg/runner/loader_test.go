@@ -130,10 +130,10 @@ func TestLoadRealCommittedScenariosAndDryRun(t *testing.T) {
 		t.Fatalf("abs rootDir: %v", err)
 	}
 	for _, scDir := range scenarios {
-		if _, statErr := os.Stat(filepath.Join(scDir, "infra.json")); statErr != nil {
-			t.Skipf("scenario %s not present: %v", scDir, statErr)
-		}
 		t.Run(filepath.Base(scDir), func(t *testing.T) {
+			if _, statErr := os.Stat(filepath.Join(scDir, "infra.json")); statErr != nil {
+				t.Skipf("scenario %s not present: %v", scDir, statErr)
+			}
 			bundle, err := LoadScenarioBundle(LoadScenarioOptions{
 				ScenarioDir: scDir,
 				Speedup:     10.0,

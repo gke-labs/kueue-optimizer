@@ -425,7 +425,9 @@ featureGates:
 		"FutureGateX":             true,
 		"TopologyAwareScheduling": true,
 	}
-	mgr.maybeRecoverKueueFeatureGates(ctx, tmpDir, fgState)
+	if err := mgr.maybeRecoverKueueFeatureGates(ctx, tmpDir, fgState); err != nil {
+		t.Fatalf("maybeRecoverKueueFeatureGates: %v", err)
+	}
 
 	if !sawPrevious {
 		t.Errorf("expected GetPodLogs with previous=true for CrashLoopBackOff container")

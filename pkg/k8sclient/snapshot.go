@@ -16,6 +16,7 @@ package k8sclient
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"time"
 
@@ -23,7 +24,7 @@ import (
 )
 
 // CaptureClusterSaturationSnapshot captures exact Node capacities, Kueue Workloads
-// (falling back from v1beta2 to v1beta1), and Pod phases. Returns nil on any non-200 or error.
+// (falling back from v1beta2 to v1beta1 on 404), and Pod phases. Returns nil on any non-200 or error.
 func (c *ChamberClient) CaptureClusterSaturationSnapshot(
 	ctx context.Context,
 	evalEpoch float64,
@@ -32,6 +33,26 @@ func (c *ChamberClient) CaptureClusterSaturationSnapshot(
 	retiredServing []map[string]any,
 	nodeTimeline []map[string]any,
 ) map[string]any {
+	snap, err := c.CaptureClusterSaturationSnapshotWithError(ctx, evalEpoch, fastFail, timeout, retiredServing, nodeTimeline)
+	if err != nil {
+		return nil
+	}
+	return snap
+}
+
+// CaptureClusterSaturationSnapshotWithError captures exact Node capacities, Kueue Workloads
+// (falling back from v1beta2 to v1beta1 only on HTTP 404), and Pod phases, returning any error.
+func (c *ChamberClient) CaptureClusterSaturationSnapshotWithError(
+	ctx context.Context,
+	evalEpoch float64,
+	fastFail bool,
+	timeout time.Duration,
+	retiredServing []map[string]any,
+	nodeTimeline []map[string]any,
+) (map[string]any, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if evalEpoch <= 0 {
 		evalEpoch = float64(time.Now().UnixNano()) / 1e9
 	}
@@ -47,14 +68,17 @@ func (c *ChamberClient) CaptureClusterSaturationSnapshot(
 
 	nodes, err := c.ListItems(ctx, "/api/v1/nodes", opts)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("list nodes for saturation snapshot: %w", err)
 	}
 
 	workloads, err := c.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/workloads", opts)
 	if err != nil {
+		if !IsStatusNotFound(err) {
+			return nil, fmt.Errorf("list v1beta2 workloads for saturation snapshot: %w", err)
+		}
 		workloads, err = c.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta1/workloads", opts)
 		if err != nil {
-			return nil
+			return nil, fmt.Errorf("list v1beta1 workloads for saturation snapshot: %w", err)
 		}
 	}
 
@@ -64,7 +88,7 @@ func (c *ChamberClient) CaptureClusterSaturationSnapshot(
 
 	pods, err := c.ListItems(ctx, "/api/v1/pods", opts)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("list pods for saturation snapshot: %w", err)
 	}
 
 	snapshot := map[string]any{
@@ -80,7 +104,7 @@ func (c *ChamberClient) CaptureClusterSaturationSnapshot(
 		}
 		snapshot["nodeCapacityTimeline"] = timelineCopy
 	}
-	return snapshot
+	return snapshot, nil
 }
 
 func mergeRetiredServingWorkloads(live, retired []map[string]any) []map[string]any {

@@ -305,10 +305,10 @@ func BootstrapInitialDeployments(
 	patchBatch := func(tasks []patchTask) error {
 		var mu sync.Mutex
 		var firstErr error
-		runParallel(len(tasks), min(16, len(tasks)), func(i int) {
+		runParallel(ctx, len(tasks), min(16, len(tasks)), func(c context.Context, i int) {
 			t := tasks[i]
 			_, _, err := CheckedAPIRequest(
-				ctx, client, "PATCH",
+				c, client, "PATCH",
 				fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads/%s/status", t.ns, t.wlName),
 				map[string]any{"status": t.status}, "application/merge-patch+json", false,
 				fmt.Sprintf("Failed to patch t0 Deployment Workload status '%s/%s'", t.ns, t.wlName),

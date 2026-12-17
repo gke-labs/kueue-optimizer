@@ -69,13 +69,13 @@ func TestSubSecondPartialExecutionDoesNotUseCumulativePastSeconds(t *testing.T) 
 
 	execEvents := readExecEvents(t, scraper)
 	if len(execEvents) != 4 {
-		t.Fatalf("expected 4 execution-time events, got %d: %+v", len(execEvents), execEvents)
+		t.Fatalf("expected 4 execution-time events, got %d:\n%s", len(execEvents), dumpEvents(t, execEvents))
 	}
 	if execEvents[1].EventType != ExecutionEventPartial || *execEvents[1].Payload.ExecutionDurationSeconds != 20.0 {
-		t.Errorf("cycle 1 expected 20s PartialExecution, got %+v", execEvents[1].Payload)
+		t.Errorf("cycle 1 expected 20s PartialExecution, got:\n%s", dumpEvents(t, execEvents[1].Payload))
 	}
 	if execEvents[3].EventType != ExecutionEventPartial || execEvents[3].Payload.ExecutionDurationSeconds == nil || *execEvents[3].Payload.ExecutionDurationSeconds != 0.0 || execEvents[3].Payload.ExecutionDuration != "0s" {
-		t.Errorf("cycle 2 sub-second preemption expected 0s PartialExecution (must NOT substitute cumulative 20s), got %+v", execEvents[3].Payload)
+		t.Errorf("cycle 2 sub-second preemption expected 0s PartialExecution (must NOT substitute cumulative 20s), got:\n%s", dumpEvents(t, execEvents[3].Payload))
 	}
 }
 
@@ -98,10 +98,10 @@ func TestDeletedAdmittedWorkloadEmitsDeletedPartialAndClearsScrapeEnded(t *testi
 
 	evs := readExecEvents(t, scraper)
 	if len(evs) != 2 {
-		t.Fatalf("expected strictly 2 events [Admitted, PartialExecution(Deleted)], got %d: %+v", len(evs), evs)
+		t.Fatalf("expected strictly 2 events [Admitted, PartialExecution(Deleted)], got %d:\n%s", len(evs), dumpEvents(t, evs))
 	}
 	if evs[1].EventType != ExecutionEventPartial || evs[1].Payload.InterruptionReason != InterruptionReasonDeleted {
-		t.Fatalf("expected PartialExecution with InterruptionReason=%q, got %+v", InterruptionReasonDeleted, evs[1])
+		t.Fatalf("expected PartialExecution with InterruptionReason=%q, got:\n%s", InterruptionReasonDeleted, dumpEvents(t, evs[1]))
 	}
 	if evs[1].Payload.ExecutionDurationSeconds == nil || *evs[1].Payload.ExecutionDurationSeconds != 50.0 {
 		t.Errorf("expected 50s deleted partial duration (not 7190s ScrapeEnded), got %v", evs[1].Payload.ExecutionDurationSeconds)
@@ -139,7 +139,7 @@ func TestNeverAdmittedEvictedWorkloadEmitsZeroPartialExecution(t *testing.T) {
 
 	evs := readExecEvents(t, scraper)
 	if len(evs) != 0 {
-		t.Fatalf("expected 0 PartialExecution events for never-admitted / unmeasured pre-scrape pending workloads, got %d: %+v", len(evs), evs)
+		t.Fatalf("expected 0 PartialExecution events for never-admitted / unmeasured pre-scrape pending workloads, got %d:\n%s", len(evs), dumpEvents(t, evs))
 	}
 }
 
@@ -174,7 +174,7 @@ func TestSyncInitialWorkloadsSkipsPreFinishedWorkloads(t *testing.T) {
 
 	events := readExecEvents(t, s)
 	if len(events) != 1 {
-		t.Fatalf("expected exactly 1 execution-time event (only active workload), got %d: %+v", len(events), events)
+		t.Fatalf("expected exactly 1 execution-time event (only active workload), got %d:\n%s", len(events), dumpEvents(t, events))
 	}
 	if events[0].Payload.WorkloadName != "job-active-22222" {
 		t.Fatalf("expected active workload event, got %q", events[0].Payload.WorkloadName)
@@ -188,7 +188,7 @@ func TestSyncInitialWorkloadsSkipsPreFinishedWorkloads(t *testing.T) {
 
 	events = readExecEvents(t, s)
 	if len(events) != 2 || events[1].Payload.WorkloadName != preFinishedWl.Name {
-		t.Fatalf("expected recreated workload with new UID to be tracked, got %+v", events)
+		t.Fatalf("expected recreated workload with new UID to be tracked, got:\n%s", dumpEvents(t, events))
 	}
 }
 
@@ -235,11 +235,11 @@ func TestWatchWorkloadsLoopRelistHonorsPreT0FinishedWorkloads(t *testing.T) {
 	evs := readExecEvents(t, s)
 	for _, ev := range evs {
 		if ev.Payload.WorkloadName == "old-finished-wl" {
-			t.Fatalf("pre-t0 Finished=True Workload was replayed on relist: %+v", ev)
+			t.Fatalf("pre-t0 Finished=True Workload was replayed on relist:\n%s", dumpEvents(t, ev))
 		}
 	}
 	if len(evs) != 2 || evs[0].EventType != ExecutionEventAdmitted || evs[1].EventType != ExecutionEventFull || evs[1].Payload.WorkloadName != "new-finished-wl" {
-		t.Fatalf("expected only post-t0 Workload [Admitted, FullExecution], got %+v", evs)
+		t.Fatalf("expected only post-t0 Workload [Admitted, FullExecution], got:\n%s", dumpEvents(t, evs))
 	}
 	s.mu.Lock()
 	gotPreUID := s.preFinishedWorkloads["ai-lab/old-finished-wl"]
@@ -277,10 +277,10 @@ func TestEvictedWorkloadFinishedWithoutReadmissionDoesNotEmitPhantomZeroSecParti
 
 		evs := readExecEvents(t, s)
 		if len(evs) != 2 {
-			t.Fatalf("expected 2 events [Admitted, PartialExecution(10s)], got %d: %+v", len(evs), evs)
+			t.Fatalf("expected 2 events [Admitted, PartialExecution(10s)], got %d:\n%s", len(evs), dumpEvents(t, evs))
 		}
 		if evs[1].EventType != ExecutionEventPartial || evs[1].Payload.InterruptionCount != 1 || *evs[1].Payload.ExecutionDurationSeconds != 10 {
-			t.Fatalf("unexpected PartialExecution event: %+v", evs[1])
+			t.Fatalf("unexpected PartialExecution event:\n%s", dumpEvents(t, evs[1]))
 		}
 	})
 
@@ -306,7 +306,7 @@ func TestEvictedWorkloadFinishedWithoutReadmissionDoesNotEmitPhantomZeroSecParti
 
 		evs := readExecEvents(t, s)
 		if len(evs) != 1 || evs[0].EventType != ExecutionEventPartial || evs[0].Payload.InterruptionCount != 1 {
-			t.Fatalf("expected exactly 1 PartialExecution across coalesced+finalizer events, got %d: %+v", len(evs), evs)
+			t.Fatalf("expected exactly 1 PartialExecution across coalesced+finalizer events, got %d:\n%s", len(evs), dumpEvents(t, evs))
 		}
 	})
 }

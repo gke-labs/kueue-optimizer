@@ -148,18 +148,23 @@ func Run(opts RunOptions, stdout, stderr io.Writer) int {
 		if opts.Output != "" {
 			outPath = resolvePathAbs(opts.Output)
 		}
+		scenarioRepoRoot := repoRoot
+		if opts.RepoRoot == "" {
+			scenarioRepoRoot = resolveRepoRoot(sdir, "")
+		}
 		content, err := GenerateReadmeForScenarioWithOptions(sdir, RenderOptions{
-			RepoRoot:       repoRoot,
-			GeneratorRef:   opts.GeneratorRef,
-			TestrunnerCmd:  opts.TestrunnerCmd,
-			CommandRewrite: opts.CommandRewrite,
+			RepoRoot:        scenarioRepoRoot,
+			GeneratorRef:    opts.GeneratorRef,
+			TestrunnerCmd:   opts.TestrunnerCmd,
+			TestrunnerLabel: opts.TestrunnerLabel,
+			CommandRewrite:  opts.CommandRewrite,
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: Failed to generate README for %s: %v\n", sdir, err)
 			return 1
 		}
 
-		relOut := relativeToRepo(outPath, repoRoot)
+		relOut := relativeToRepo(outPath, scenarioRepoRoot)
 		if opts.Check {
 			if !isRegularFile(outPath) {
 				drifted = append(drifted, fmt.Sprintf("MISSING: %s", relOut))

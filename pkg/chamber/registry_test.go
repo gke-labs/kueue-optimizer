@@ -160,14 +160,14 @@ func TestDockerHelpersAndEphemeralTagCleanup(t *testing.T) {
 	t.Cleanup(func() { dockerCmdRunner = origRunner })
 
 	// 1. Distinguish image-not-found from daemon-unavailable.
-	dockerCmdRunner = func(_ context.Context, _ time.Duration, _ bool, args ...string) (dockerExecResult, error) {
+	dockerCmdRunner = func(_ context.Context, _ time.Duration, _ bool, args ...string) (DockerExecResult, error) {
 		if len(args) >= 3 && args[0] == "image" && args[1] == "inspect" {
 			if args[2] == "missing:v1" {
-				return dockerExecResult{stderr: "Error: No such image: missing:v1", exitCode: 1}, errors.New("exit 1")
+				return DockerExecResult{Stderr: "Error: No such image: missing:v1", ExitCode: 1}, errors.New("exit 1")
 			}
-			return dockerExecResult{stderr: "Cannot connect to the Docker daemon", exitCode: 1}, errors.New("exit 1")
+			return DockerExecResult{Stderr: "Cannot connect to the Docker daemon", ExitCode: 1}, errors.New("exit 1")
 		}
-		return dockerExecResult{}, nil
+		return DockerExecResult{}, nil
 	}
 	exists, err := DockerImageExistsLocally(context.Background(), "missing:v1")
 	if err != nil || exists {
@@ -192,12 +192,12 @@ func TestDockerHelpersAndEphemeralTagCleanup(t *testing.T) {
 
 	// 3. PushImageToChamberRegistry always runs `docker rmi` on ephemeral tag even on push failure.
 	var cmds [][]string
-	dockerCmdRunner = func(_ context.Context, _ time.Duration, _ bool, args ...string) (dockerExecResult, error) {
+	dockerCmdRunner = func(_ context.Context, _ time.Duration, _ bool, args ...string) (DockerExecResult, error) {
 		cmds = append(cmds, slices.Clone(args))
 		if len(args) > 0 && args[0] == "push" {
-			return dockerExecResult{stderr: "push error", exitCode: 1}, errors.New("exit 1")
+			return DockerExecResult{Stderr: "push error", ExitCode: 1}, errors.New("exit 1")
 		}
-		return dockerExecResult{}, nil
+		return DockerExecResult{}, nil
 	}
 	mgrPush, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "c3"})
 	defer mgrPush.Close()

@@ -18,7 +18,6 @@ import (
 	"context"
 	"log"
 	"os"
-	"sort"
 	"sync"
 	"time"
 
@@ -76,15 +75,14 @@ type initialStartupSnapshot struct {
 	rayClustersRV   string
 }
 
-func collectStartupList[T any, L any](
+func collectStartupList[T any](
 	ctx context.Context,
 	s *Scraper,
 	unavailableKind string,
 	warnLabel string,
-	listFn func(context.Context, metav1.ListOptions) (*L, error),
-	extract func(*L) ([]T, string),
+	listFn func(context.Context) ([]T, string, error),
 ) (items []T, rv string, ok bool) {
-	list, err := listFn(ctx, metav1.ListOptions{})
+	items, rv, err := listFn(ctx)
 	if err != nil {
 		if unavailableKind != "" && (apierrors.IsNotFound(err) || apierrors.IsForbidden(err)) {
 			s.logUnavailableOnce(unavailableKind, "listing", err)
@@ -93,42 +91,36 @@ func collectStartupList[T any, L any](
 		}
 		return nil, "", false
 	}
-	if list == nil {
-		return nil, "", false
-	}
 	if unavailableKind != "" {
 		s.clearUnavailable(unavailableKind)
 	}
-	items, rv = extract(list)
 	return items, rv, true
 }
 
-func collectStartupSorted[T any, PT ptrMetaObj[T], L any](
+func collectStartupSorted[T any, PT ptrMetaObj[T]](
 	ctx context.Context,
 	s *Scraper,
 	unavailableKind string,
 	warnLabel string,
-	listFn func(context.Context, metav1.ListOptions) (*L, error),
-	extract func(*L) ([]T, string),
+	listFn func(context.Context) ([]T, string, error),
 ) ([]T, string) {
-	items, rv, ok := collectStartupList(ctx, s, unavailableKind, warnLabel, listFn, extract)
+	items, rv, ok := collectStartupList(ctx, s, unavailableKind, warnLabel, listFn)
 	if !ok {
 		return nil, ""
 	}
-	sort.Slice(items, func(i, j int) bool { return compareMetaOrder(PT(&items[i]), PT(&items[j])) })
+	sortMetaItems[T, PT](items)
 	return items, listRVOrZero(rv)
 }
 
-func collectStartupInfra[T any, L any](
+func collectStartupInfra[T any](
 	ctx context.Context,
 	s *Scraper,
 	unavailableKind string,
 	warnLabel string,
-	listFn func(context.Context, metav1.ListOptions) (*L, error),
-	extract func(*L) ([]T, string),
+	listFn func(context.Context) ([]T, string, error),
 ) startupInfraSlice[T] {
 	startAt := time.Now().UTC()
-	items, rv, ok := collectStartupList(ctx, s, unavailableKind, warnLabel, listFn, extract)
+	items, rv, ok := collectStartupList(ctx, s, unavailableKind, warnLabel, listFn)
 	return startupInfraSlice[T]{items: items, startAt: startAt, rv: rv, present: ok}
 }
 
@@ -201,20 +193,11 @@ func (s *Scraper) listInitialDynamic(ctx context.Context, gvr schema.GroupVersio
 	if s.dynamicClient == nil || ctx.Err() != nil {
 		return nil, ""
 	}
-	list, err := s.dynamicClient.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-			s.logUnavailableOnce(kindName, "listing", err)
-		} else {
-			log.Printf("WARN failed to list %s at startup: %v", kindName, err)
-		}
-		return nil, ""
-	}
-	s.clearUnavailable(kindName)
-	sort.Slice(list.Items, func(i, j int) bool {
-		return compareMetaOrder(&list.Items[i], &list.Items[j])
-	})
-	return list.Items, listRVOrZero(list.GetResourceVersion())
+	return collectStartupSorted[unstructured.Unstructured, *unstructured.Unstructured](ctx, s, kindName, kindName,
+		adaptList(s.dynamicClient.Resource(gvr).Namespace(metav1.NamespaceAll).List,
+			func(l *unstructured.UnstructuredList) ([]unstructured.Unstructured, string) {
+				return l.Items, l.GetResourceVersion()
+			}))
 }
 
 // collectInitialStartupPhaseA lists every startup resource ONCE and warms all cross-reference
@@ -233,8 +216,8 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 	// 2. List Namespaces and Nodes once so s.namespaceLabels is warm before t0 workflow discovery.
 	if s.kubeClient != nil && ctx.Err() == nil {
 		snap.namespaces = collectStartupInfra(ctx, s, "", "Namespaces",
-			s.kubeClient.CoreV1().Namespaces().List,
-			func(l *corev1.NamespaceList) ([]corev1.Namespace, string) { return l.Items, l.ResourceVersion })
+			adaptList(s.kubeClient.CoreV1().Namespaces().List,
+				func(l *corev1.NamespaceList) ([]corev1.Namespace, string) { return l.Items, l.ResourceVersion }))
 		if snap.namespaces.present {
 			nsLblMap := make(map[string]map[string]string, len(snap.namespaces.items))
 			for i := range snap.namespaces.items {
@@ -247,26 +230,26 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 		}
 
 		snap.nodes = collectStartupInfra(ctx, s, "", "Nodes",
-			s.kubeClient.CoreV1().Nodes().List,
-			func(l *corev1.NodeList) ([]corev1.Node, string) { return l.Items, l.ResourceVersion })
+			adaptList(s.kubeClient.CoreV1().Nodes().List,
+				func(l *corev1.NodeList) ([]corev1.Node, string) { return l.Items, l.ResourceVersion }))
 
 		// 3. List Deployments, ReplicaSets, and Pods ONCE each and index ownership maps.
 		snap.deployments, snap.deploymentsRV = collectStartupSorted[appsv1.Deployment, *appsv1.Deployment](ctx, s, "", "Deployments",
-			s.kubeClient.AppsV1().Deployments("").List,
-			func(l *appsv1.DeploymentList) ([]appsv1.Deployment, string) { return l.Items, l.ResourceVersion })
+			adaptList(s.kubeClient.AppsV1().Deployments("").List,
+				func(l *appsv1.DeploymentList) ([]appsv1.Deployment, string) { return l.Items, l.ResourceVersion }))
 
 		if items, rv, ok := collectStartupList(ctx, s, "", "ReplicaSets",
-			s.kubeClient.AppsV1().ReplicaSets("").List,
-			func(l *appsv1.ReplicaSetList) ([]appsv1.ReplicaSet, string) { return l.Items, l.ResourceVersion }); ok {
+			adaptList(s.kubeClient.AppsV1().ReplicaSets("").List,
+				func(l *appsv1.ReplicaSetList) ([]appsv1.ReplicaSet, string) { return l.Items, l.ResourceVersion })); ok {
 			snap.replicaSets = items
 			snap.replicaSetsRV = listRVOrZero(rv)
 		}
 
 		snap.podsStart = time.Now().UTC()
 		if items, rv, ok := collectStartupList(ctx, s, "", "Pods",
-			s.kubeClient.CoreV1().Pods("").List,
-			func(l *corev1.PodList) ([]corev1.Pod, string) { return l.Items, l.ResourceVersion }); ok {
-			sort.Slice(items, func(i, j int) bool { return compareMetaOrder(&items[i], &items[j]) })
+			adaptList(s.kubeClient.CoreV1().Pods("").List,
+				func(l *corev1.PodList) ([]corev1.Pod, string) { return l.Items, l.ResourceVersion })); ok {
+			sortMetaItems[corev1.Pod, *corev1.Pod](items)
 			if items == nil {
 				// Distinguish a successful 0-pod list from an unpopulated/failed list so startup
 				// does not issue a redundant second Pods().List().
@@ -281,16 +264,16 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 	// 4. List parent/child workflows and Kueue Workloads ONCE each.
 	if s.jobsetClient != nil && ctx.Err() == nil {
 		snap.jobSets, snap.jobSetsRV = collectStartupSorted[jobsetv1alpha2.JobSet, *jobsetv1alpha2.JobSet](ctx, s, "JobSet", "JobSets",
-			s.jobsetClient.JobsetV1alpha2().JobSets("").List,
-			func(l *jobsetv1alpha2.JobSetList) ([]jobsetv1alpha2.JobSet, string) {
-				return l.Items, l.ResourceVersion
-			})
+			adaptList(s.jobsetClient.JobsetV1alpha2().JobSets("").List,
+				func(l *jobsetv1alpha2.JobSetList) ([]jobsetv1alpha2.JobSet, string) {
+					return l.Items, l.ResourceVersion
+				}))
 	}
 
 	if s.kubeClient != nil && ctx.Err() == nil {
 		snap.jobs, snap.jobsRV = collectStartupSorted[batchv1.Job, *batchv1.Job](ctx, s, "", "Jobs",
-			s.kubeClient.BatchV1().Jobs("").List,
-			func(l *batchv1.JobList) ([]batchv1.Job, string) { return l.Items, l.ResourceVersion })
+			adaptList(s.kubeClient.BatchV1().Jobs("").List,
+				func(l *batchv1.JobList) ([]batchv1.Job, string) { return l.Items, l.ResourceVersion }))
 	}
 
 	if s.dynamicClient != nil && ctx.Err() == nil {
@@ -302,36 +285,36 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 	if s.kueueClient != nil && ctx.Err() == nil {
 		kc := s.kueueClient.KueueV1beta2()
 		snap.workloads, snap.workloadsRV = collectStartupSorted[kueuev1beta2.Workload, *kueuev1beta2.Workload](ctx, s, "Workload", "Kueue Workloads",
-			kc.Workloads("").List,
-			func(l *kueuev1beta2.WorkloadList) ([]kueuev1beta2.Workload, string) {
-				return l.Items, l.ResourceVersion
-			})
+			adaptList(kc.Workloads("").List,
+				func(l *kueuev1beta2.WorkloadList) ([]kueuev1beta2.Workload, string) {
+					return l.Items, l.ResourceVersion
+				}))
 
 		// List Kueue queues/cohorts/flavors once during Phase A so protected names are registered
 		// before Phase B emits any t0 events (and reuse these slices in scrapeInitialInfraAt).
 		snap.clusterQueues = collectStartupInfra(ctx, s, "ClusterQueue", "ClusterQueues",
-			kc.ClusterQueues().List,
-			func(l *kueuev1beta2.ClusterQueueList) ([]kueuev1beta2.ClusterQueue, string) {
-				return l.Items, l.ResourceVersion
-			})
+			adaptList(kc.ClusterQueues().List,
+				func(l *kueuev1beta2.ClusterQueueList) ([]kueuev1beta2.ClusterQueue, string) {
+					return l.Items, l.ResourceVersion
+				}))
 		snap.cohorts = collectStartupInfra(ctx, s, "Cohort", "Cohorts",
-			kc.Cohorts().List,
-			func(l *kueuev1beta2.CohortList) ([]kueuev1beta2.Cohort, string) { return l.Items, l.ResourceVersion })
+			adaptList(kc.Cohorts().List,
+				func(l *kueuev1beta2.CohortList) ([]kueuev1beta2.Cohort, string) { return l.Items, l.ResourceVersion }))
 		snap.localQueues = collectStartupInfra(ctx, s, "LocalQueue", "LocalQueues",
-			kc.LocalQueues("").List,
-			func(l *kueuev1beta2.LocalQueueList) ([]kueuev1beta2.LocalQueue, string) {
-				return l.Items, l.ResourceVersion
-			})
+			adaptList(kc.LocalQueues("").List,
+				func(l *kueuev1beta2.LocalQueueList) ([]kueuev1beta2.LocalQueue, string) {
+					return l.Items, l.ResourceVersion
+				}))
 		snap.resourceFlavors = collectStartupInfra(ctx, s, "ResourceFlavor", "ResourceFlavors",
-			kc.ResourceFlavors().List,
-			func(l *kueuev1beta2.ResourceFlavorList) ([]kueuev1beta2.ResourceFlavor, string) {
-				return l.Items, l.ResourceVersion
-			})
+			adaptList(kc.ResourceFlavors().List,
+				func(l *kueuev1beta2.ResourceFlavorList) ([]kueuev1beta2.ResourceFlavor, string) {
+					return l.Items, l.ResourceVersion
+				}))
 		snap.topologies = collectStartupInfra(ctx, s, "Topology", "Topologies",
-			kc.Topologies().List,
-			func(l *kueuev1beta2.TopologyList) ([]kueuev1beta2.Topology, string) {
-				return l.Items, l.ResourceVersion
-			})
+			adaptList(kc.Topologies().List,
+				func(l *kueuev1beta2.TopologyList) ([]kueuev1beta2.Topology, string) {
+					return l.Items, l.ResourceVersion
+				}))
 	}
 
 	// Exclude workflows/workloads in namespaces outside the Kueue-managed namespace scope before

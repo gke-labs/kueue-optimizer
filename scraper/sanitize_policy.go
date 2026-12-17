@@ -124,18 +124,22 @@ var controllerWorkloadNameLabelKeys = map[string]bool{
 
 // labelKeysHoldingWorkloadNames lists label keys (all lowercase) whose values represent
 // workload/job/pod/cluster/deployment names that should be hashed when SHA-256 name replacement is enabled.
-// Populated with controllerWorkloadNameLabelKeys during init() so the two sets stay in sync.
-var labelKeysHoldingWorkloadNames = map[string]bool{
-	"app":                              true,
-	"k8s-app":                          true,
-	"app.kubernetes.io/name":           true,
-	"app.kubernetes.io/instance":       true,
-	"disaggregatedset.x-k8s.io/name":   true,
-	"ray.io/identifier":                true,
-	"ray.io/headless-worker-svc":       true,
-	"ray.io/worker-group-replica-name": true,
-	"ray.io/cronjob-name":              true,
-}
+// Built from the base workload-name keys plus controllerWorkloadNameLabelKeys so the two sets stay in sync.
+var labelKeysHoldingWorkloadNames = func() map[string]bool {
+	m := map[string]bool{
+		"app":                              true,
+		"k8s-app":                          true,
+		"app.kubernetes.io/name":           true,
+		"app.kubernetes.io/instance":       true,
+		"disaggregatedset.x-k8s.io/name":   true,
+		"ray.io/identifier":                true,
+		"ray.io/headless-worker-svc":       true,
+		"ray.io/worker-group-replica-name": true,
+		"ray.io/cronjob-name":              true,
+	}
+	maps.Copy(m, controllerWorkloadNameLabelKeys)
+	return m
+}()
 
 // infraWorkloadLabelKeys lists strictly workload-scoped label keys (all lowercase) that can also
 // appear on Node.metadata.labels, PodSpec.nodeSelector, and NodeAffinity (for example JobSet's
@@ -250,39 +254,36 @@ var deniedAnnotationDomains = []string{
 // container names, serialized owner references, raw UIDs, raw node selectors, host security profiles,
 // cloud project/volume identifiers, internal node IPs, chamber-internal hold/original-name markers,
 // or raw JSON workload maps.
-var deniedAnnotationKeys = map[string]bool{
-	strings.ToLower(corev1.LastAppliedConfigAnnotation):  true, // kubectl.kubernetes.io/last-applied-configuration
-	"kubectl.kubernetes.io/default-container":            true,
-	"kubectl.kubernetes.io/default-logs-container":       true,
-	"deployment.kubernetes.io/revision":                  true,
-	"kubernetes.io/change-cause":                         true,
-	"kubernetes.io/created-by":                           true,
-	"kubernetes.io/description":                          true,
-	"kubernetes.io/service-account.name":                 true,
-	"kubernetes.io/service-account.uid":                  true,
-	"pod.alpha.kubernetes.io/init-containers":            true,
-	"pod.beta.kubernetes.io/init-containers":             true,
-	"pod.alpha.kubernetes.io/init-container-statuses":    true,
-	"pod.beta.kubernetes.io/init-container-statuses":     true,
-	"csi.volume.kubernetes.io/nodeid":                    true,
-	"alpha.kubernetes.io/provided-node-ip":               true,
-	"seccomp.security.alpha.kubernetes.io/pod":           true,
-	"kueue.x-k8s.io/multikueue-origin-uid":               true,
-	"kueue.x-k8s.io/podset-topology-spreading":           true,
-	"kueue.x-k8s.io/admission-gated-by":                  true,
-	"scheduler.alpha.kubernetes.io/node-selector":        true,
-	"leaderworkerset.sigs.k8s.io/group-restart-counts":   true,
-	"leaderworkerset.sigs.k8s.io/group-recreate-pending": true,
-	// Chamber-internal runtime hold & replay metadata annotations are merged from
-	// scraper/contract.json during init() below so Go and Python stay in sync.
-}
-
-func init() {
-	maps.Copy(labelKeysHoldingWorkloadNames, controllerWorkloadNameLabelKeys)
-	for key := range schemaContract.LeakedRuntimeAnnotationKeys() {
-		deniedAnnotationKeys[key] = true
+var deniedAnnotationKeys = func() map[string]bool {
+	m := map[string]bool{
+		strings.ToLower(corev1.LastAppliedConfigAnnotation):  true, // kubectl.kubernetes.io/last-applied-configuration
+		"kubectl.kubernetes.io/default-container":            true,
+		"kubectl.kubernetes.io/default-logs-container":       true,
+		"deployment.kubernetes.io/revision":                  true,
+		"kubernetes.io/change-cause":                         true,
+		"kubernetes.io/created-by":                           true,
+		"kubernetes.io/description":                          true,
+		"kubernetes.io/service-account.name":                 true,
+		"kubernetes.io/service-account.uid":                  true,
+		"pod.alpha.kubernetes.io/init-containers":            true,
+		"pod.beta.kubernetes.io/init-containers":             true,
+		"pod.alpha.kubernetes.io/init-container-statuses":    true,
+		"pod.beta.kubernetes.io/init-container-statuses":     true,
+		"csi.volume.kubernetes.io/nodeid":                    true,
+		"alpha.kubernetes.io/provided-node-ip":               true,
+		"seccomp.security.alpha.kubernetes.io/pod":           true,
+		"kueue.x-k8s.io/multikueue-origin-uid":               true,
+		"kueue.x-k8s.io/podset-topology-spreading":           true,
+		"kueue.x-k8s.io/admission-gated-by":                  true,
+		"scheduler.alpha.kubernetes.io/node-selector":        true,
+		"leaderworkerset.sigs.k8s.io/group-restart-counts":   true,
+		"leaderworkerset.sigs.k8s.io/group-recreate-pending": true,
 	}
-}
+	// Chamber-internal runtime hold & replay metadata annotations are merged from
+	// scraper/contract.json so the scraper and pkg/schema stay in sync.
+	maps.Copy(m, schemaContract.LeakedRuntimeAnnotationKeys())
+	return m
+}()
 
 // deniedAnnotationPrefixes lists annotation key prefixes (all lowercase) within allowed domains
 // whose keys or values can embed container names, ProvisioningRequest parameters, or custom

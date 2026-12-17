@@ -474,6 +474,9 @@ func FormatCommaInt(n int64) string {
 
 // FormatCommaFloat formats v with prec decimal places and comma thousands separators.
 func FormatCommaFloat(v float64, prec int) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return strconv.FormatFloat(v, 'f', prec, 64)
+	}
 	raw := strconv.FormatFloat(v, 'f', prec, 64)
 	neg := strings.HasPrefix(raw, "-")
 	if neg {
@@ -490,6 +493,15 @@ func FormatCommaFloat(v float64, prec int) string {
 	return out
 }
 
+func formatRoundedCommaInt(val float64) string {
+	rounded := math.RoundToEven(val)
+	if !math.IsNaN(rounded) && !math.IsInf(rounded, 0) &&
+		rounded >= float64(math.MinInt64) && rounded < float64(math.MaxInt64) {
+		return FormatCommaInt(int64(rounded))
+	}
+	return FormatCommaFloat(rounded, 0)
+}
+
 // FormatResourceQuantity formats a parsed resource quantity (cores, GiB, or count) into readable text.
 func FormatResourceQuantity(val float64, resourceName string, showTiBParen bool) string {
 	if resourceName == "memory" || resourceName == "ephemeral-storage" {
@@ -504,18 +516,18 @@ func FormatResourceQuantity(val float64, resourceName string, showTiBParen bool)
 			}
 		}
 		if math.Abs(val-math.RoundToEven(val)) < 1e-2 {
-			return fmt.Sprintf("%s GiB", FormatCommaInt(int64(math.RoundToEven(val))))
+			return fmt.Sprintf("%s GiB", formatRoundedCommaInt(val))
 		}
 		return fmt.Sprintf("%s GiB", FormatCommaFloat(val, 2))
 	}
 	if resourceName == "cpu" {
 		if math.Abs(val-math.RoundToEven(val)) < 1e-2 {
-			return fmt.Sprintf("%s cores", FormatCommaInt(int64(math.RoundToEven(val))))
+			return fmt.Sprintf("%s cores", formatRoundedCommaInt(val))
 		}
 		return fmt.Sprintf("%s cores", FormatCommaFloat(val, 2))
 	}
 	if math.Abs(val-math.RoundToEven(val)) < 1e-2 {
-		return FormatCommaInt(int64(math.RoundToEven(val)))
+		return formatRoundedCommaInt(val)
 	}
 	return FormatCommaFloat(val, 2)
 }

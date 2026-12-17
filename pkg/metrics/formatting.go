@@ -44,13 +44,13 @@ func formatUTCSecondISO(epoch float64) string {
 func validateEpochAndStep(startEpoch, endEpoch, step float64) error {
 	if math.IsNaN(startEpoch) || math.IsInf(startEpoch, 0) ||
 		math.IsNaN(endEpoch) || math.IsInf(endEpoch, 0) {
-		return fmt.Errorf("start_epoch (%v) and end_epoch (%v) must be finite.", startEpoch, endEpoch)
+		return fmt.Errorf("start_epoch (%v) and end_epoch (%v) must be finite", startEpoch, endEpoch)
 	}
 	if endEpoch < startEpoch {
-		return fmt.Errorf("end_epoch (%v) must be >= start_epoch (%v).", endEpoch, startEpoch)
+		return fmt.Errorf("end_epoch (%v) must be >= start_epoch (%v)", endEpoch, startEpoch)
 	}
 	if math.IsNaN(step) || math.IsInf(step, 0) || step <= 0.0 {
-		return fmt.Errorf("step (%v) must be finite and > 0.", step)
+		return fmt.Errorf("step (%v) must be finite and > 0", step)
 	}
 	return nil
 }
@@ -215,21 +215,17 @@ func RenderTable(headers []string, rows [][]string, maxWidth int) string {
 		return ""
 	}
 
-	computeActualWidths := func(limits []int) []int {
-		widths := make([]int, numCols)
-		for i := range numCols {
-			for _, ln := range WrapCell(headers[i], limits[i]) {
-				widths[i] = max(widths[i], runeLen(ln))
-			}
+	computeColWidth := func(colIdx, limit int) int {
+		w := 0
+		for _, ln := range WrapCell(headers[colIdx], limit) {
+			w = max(w, runeLen(ln))
 		}
 		for _, row := range rows {
-			for i := range numCols {
-				for _, ln := range WrapCell(cellAt(row, i), limits[i]) {
-					widths[i] = max(widths[i], runeLen(ln))
-				}
+			for _, ln := range WrapCell(cellAt(row, colIdx), limit) {
+				w = max(w, runeLen(ln))
 			}
 		}
-		return widths
+		return w
 	}
 
 	naturalWidths := make([]int, numCols)
@@ -259,8 +255,7 @@ func RenderTable(headers []string, rows [][]string, maxWidth int) string {
 
 	// First wrap column 0 (SECTION) at word boundaries (<= 16 chars) if table exceeds availableWidth.
 	if sumInts(colWidths) > availableWidth && colWidths[0] > 16 {
-		colWidths[0] = 16
-		colWidths = computeActualWidths(colWidths)
+		colWidths[0] = computeColWidth(0, 16)
 	}
 
 	// Protect compact columns (<= 12 chars) from wrapping, iteratively shrinking the widest column.
@@ -291,8 +286,7 @@ func RenderTable(headers []string, rows [][]string, maxWidth int) string {
 				break
 			}
 		}
-		colWidths[widestIdx]--
-		colWidths = computeActualWidths(colWidths)
+		colWidths[widestIdx] = computeColWidth(widestIdx, colWidths[widestIdx]-1)
 	}
 
 	actualWidths := make([]int, numCols)

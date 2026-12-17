@@ -186,11 +186,11 @@ func TranslateUnsupportedWorkflowToJobSet(
 		}
 		lwt := asMap(spec["leaderWorkerTemplate"])
 		size := max(1, asInt(lwt["size"], 1))
-		leaderRaw := asMap(lwt["leaderTemplate"])
-		hasLeader := len(leaderRaw) > 0
+		leaderRaw := nonEmptyMap(lwt["leaderTemplate"])
+		hasLeader := leaderRaw != nil
 		if hasLeader && size > 1 {
 			leaderTpl := ensurePodTpl(leaderRaw)
-			workerRaw := lwt["workerTemplate"]
+			workerRaw := nonEmptyMap(lwt["workerTemplate"])
 			if workerRaw == nil {
 				workerRaw = deepCopyMap(leaderRaw)
 			}
@@ -200,9 +200,9 @@ func TranslateUnsupportedWorkflowToJobSet(
 				makeReplicatedJob("worker", replicas, size-1, workerTpl),
 			)
 		} else {
-			onlyRaw := lwt["workerTemplate"]
+			onlyRaw := nonEmptyMap(lwt["workerTemplate"])
 			if hasLeader || onlyRaw == nil {
-				onlyRaw = lwt["leaderTemplate"]
+				onlyRaw = leaderRaw
 			}
 			replicatedJobs = append(replicatedJobs, makeReplicatedJob("worker", replicas, size, ensurePodTpl(onlyRaw)))
 		}

@@ -17,6 +17,8 @@ package runner
 import (
 	"fmt"
 	"strings"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 type podTemplateHandle struct {
@@ -143,7 +145,7 @@ func syncPodServiceAccountMounts(workerSpec, mgrPodDoc map[string]any) {
 		if mVal, ok := mSpec[saKey]; ok {
 			wVal, exists := workerSpec[saKey]
 			if !exists || wVal == nil || wVal == "" {
-				workerSpec[saKey] = deepCopyAny(mVal)
+				workerSpec[saKey] = schema.DeepCopy(mVal)
 			}
 		}
 	}

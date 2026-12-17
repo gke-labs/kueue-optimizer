@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -34,20 +35,197 @@ const (
 	// VanishedWorkloadGraceSec is the absence duration before a tracked MultiKueue Workload is treated as terminal.
 	VanishedWorkloadGraceSec = 10.0
 	maxApplyBatchChunk       = 200
-	outageExitJoinTimeout    = 190 * time.Second
 )
 
+// workerHealth encapsulates synchronized simulated-outage and reachability state
+// for a MultiKueue replay session so callers never read or mutate shared maps unlocked.
+type workerHealth struct {
+	mu                sync.Mutex
+	offline           map[string]bool
+	unreachable       map[string]bool
+	pendingDownCounts map[string]int
+	outageEpochs      map[string]float64
+	outageIntervals   map[string][]metrics.OutageInterval
+	cachedSnapshots   map[string]map[string]any
+}
+
+func newWorkerHealth() *workerHealth {
+	return &workerHealth{
+		offline:           make(map[string]bool),
+		unreachable:       make(map[string]bool),
+		pendingDownCounts: make(map[string]int),
+		outageEpochs:      make(map[string]float64),
+		outageIntervals:   make(map[string][]metrics.OutageInterval),
+		cachedSnapshots:   make(map[string]map[string]any),
+	}
+}
+
+func (h *workerHealth) MarkPendingDown(cluster string) {
+	h.mu.Lock()
+	h.pendingDownCounts[cluster]++
+	h.mu.Unlock()
+}
+
+func (h *workerHealth) DonePendingDown(cluster string) {
+	h.mu.Lock()
+	h.pendingDownCounts[cluster]--
+	if h.pendingDownCounts[cluster] <= 0 {
+		delete(h.pendingDownCounts, cluster)
+	}
+	h.mu.Unlock()
+}
+
+func (h *workerHealth) MarkUnreachable(cluster string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	first := !h.unreachable[cluster]
+	h.unreachable[cluster] = true
+	return first
+}
+
+func (h *workerHealth) ClearUnreachable(cluster string) {
+	h.mu.Lock()
+	delete(h.unreachable, cluster)
+	h.mu.Unlock()
+}
+
+func (h *workerHealth) BeginOutage(cluster string, outageEpoch float64) (wasOffline bool, prevSnap map[string]any, hadPrevSnap bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	wasOffline = h.offline[cluster]
+	prevSnap, hadPrevSnap = h.cachedSnapshots[cluster]
+	if !wasOffline {
+		h.offline[cluster] = true
+		h.outageEpochs[cluster] = outageEpoch
+		ivs := h.outageIntervals[cluster]
+		if len(ivs) == 0 || ivs[len(ivs)-1].UpAt != nil {
+			h.outageIntervals[cluster] = append(ivs, metrics.OutageInterval{DownAt: outageEpoch, UpAt: nil})
+		}
+	}
+	return wasOffline, prevSnap, hadPrevSnap
+}
+
+func (h *workerHealth) SetSnapshot(cluster string, snap map[string]any) {
+	h.mu.Lock()
+	h.cachedSnapshots[cluster] = snap
+	h.mu.Unlock()
+}
+
+func (h *workerHealth) AbortOutage(cluster string, outageEpoch float64, wasOffline, wroteSnap, hadPrevSnap bool, prevSnap map[string]any) {
+	if wasOffline {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.offline, cluster)
+	if h.outageEpochs[cluster] == outageEpoch {
+		delete(h.outageEpochs, cluster)
+	}
+	ivs := h.outageIntervals[cluster]
+	if len(ivs) > 0 && ivs[len(ivs)-1].DownAt == outageEpoch && ivs[len(ivs)-1].UpAt == nil {
+		ivs = ivs[:len(ivs)-1]
+	}
+	if len(ivs) == 0 {
+		delete(h.outageIntervals, cluster)
+	} else {
+		h.outageIntervals[cluster] = ivs
+	}
+	if wroteSnap {
+		if hadPrevSnap {
+			h.cachedSnapshots[cluster] = prevSnap
+		} else {
+			delete(h.cachedSnapshots, cluster)
+		}
+	}
+}
+
+func (h *workerHealth) MarkRecovered(cluster string, recoveryEpoch float64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.offline, cluster)
+	delete(h.unreachable, cluster)
+	startEp, hadStart := h.outageEpochs[cluster]
+	delete(h.outageEpochs, cluster)
+	ivs := h.outageIntervals[cluster]
+	if len(ivs) > 0 && ivs[len(ivs)-1].UpAt == nil {
+		ep := recoveryEpoch
+		ivs[len(ivs)-1].UpAt = &ep
+		h.outageIntervals[cluster] = ivs
+	} else if hadStart {
+		ep := recoveryEpoch
+		h.outageIntervals[cluster] = append(ivs, metrics.OutageInterval{DownAt: startEp, UpAt: &ep})
+	}
+}
+
+func (h *workerHealth) OfflineSnapshot() map[string]bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make(map[string]bool, len(h.offline)+len(h.pendingDownCounts))
+	for w := range h.offline {
+		out[w] = true
+	}
+	for w, cnt := range h.pendingDownCounts {
+		if cnt > 0 {
+			out[w] = true
+		}
+	}
+	return out
+}
+
+func (h *workerHealth) DownSnapshot() map[string]bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make(map[string]bool, len(h.offline)+len(h.unreachable)+len(h.pendingDownCounts))
+	for w := range h.offline {
+		out[w] = true
+	}
+	for w := range h.unreachable {
+		out[w] = true
+	}
+	for w, cnt := range h.pendingDownCounts {
+		if cnt > 0 {
+			out[w] = true
+		}
+	}
+	return out
+}
+
+// Report returns an immutable snapshot copy safe to read after replay exits.
+func (h *workerHealth) Report() *MultiKueueOutageReport {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rep := &MultiKueueOutageReport{
+		OfflineWorkers:        maps.Clone(h.offline),
+		UnreachableWorkers:    maps.Clone(h.unreachable),
+		WorkerOutageEpochs:    maps.Clone(h.outageEpochs),
+		WorkerOutageIntervals: make(map[string][]metrics.OutageInterval, len(h.outageIntervals)),
+		CachedSnapshots:       make(map[string]map[string]any, len(h.cachedSnapshots)),
+	}
+	for k, ivs := range h.outageIntervals {
+		cp := make([]metrics.OutageInterval, len(ivs))
+		for i, iv := range ivs {
+			if iv.UpAt != nil {
+				u := *iv.UpAt
+				iv.UpAt = &u
+			}
+			cp[i] = iv
+		}
+		rep.WorkerOutageIntervals[k] = cp
+	}
+	for k, snap := range h.cachedSnapshots {
+		if snap != nil {
+			rep.CachedSnapshots[k] = deepCopyMap(snap)
+		}
+	}
+	return rep
+}
+
 type outageState struct {
-	mu                    *sync.Mutex
-	cachedSnapshots       map[string]map[string]any
-	offlineWorkers        map[string]bool
-	unreachableWorkers    map[string]bool
-	workerOutageEpochs    map[string]float64
-	workerOutageIntervals map[string][]metrics.OutageInterval
-	nodeTimelines         map[string][]map[string]any
-	isStopRequested       func() bool
-	out                   io.Writer
-	errOut                io.Writer
+	health          *workerHealth
+	nodeTimelineOf  func(clusterName string) []map[string]any
+	isStopRequested func() bool
+	out             io.Writer
+	errOut          io.Writer
 }
 
 func waitPodsDeleted(ctx context.Context, host *k8sclient.HostClient, ns, labelSelector string, timeout time.Duration, stopCheck func() bool) error {
@@ -80,13 +258,6 @@ func simulateWorkerClusterOutage(
 		}
 		return nil
 	}
-	withLock := func(fn func()) {
-		if st.mu != nil {
-			st.mu.Lock()
-			defer st.mu.Unlock()
-		}
-		fn()
-	}
 	if st.isStopRequested != nil && st.isStopRequested() {
 		return nil
 	}
@@ -114,25 +285,7 @@ func simulateWorkerClusterOutage(
 			return err
 		}
 		recoveryEpoch := float64(time.Now().UnixNano()) / 1e9
-		withLock(func() {
-			delete(st.offlineWorkers, clusterName)
-			if st.unreachableWorkers != nil {
-				delete(st.unreachableWorkers, clusterName)
-			}
-			startEp, hadStart := st.workerOutageEpochs[clusterName]
-			delete(st.workerOutageEpochs, clusterName)
-			if st.workerOutageIntervals != nil {
-				ivs := st.workerOutageIntervals[clusterName]
-				if len(ivs) > 0 && ivs[len(ivs)-1].UpAt == nil {
-					ep := recoveryEpoch
-					ivs[len(ivs)-1].UpAt = &ep
-					st.workerOutageIntervals[clusterName] = ivs
-				} else if hadStart {
-					ep := recoveryEpoch
-					st.workerOutageIntervals[clusterName] = append(ivs, metrics.OutageInterval{DownAt: startEp, UpAt: &ep})
-				}
-			}
-		})
+		st.health.MarkRecovered(clusterName, recoveryEpoch)
 		if st.out != nil {
 			fmt.Fprintf(st.out, "  * [t=%.2fs wall] Recovered worker cluster '%s' (scaled %s/deployment/kwok-kube-apiserver back to 1 replica)\n", wallElapsed, clusterName, ns)
 		}
@@ -140,59 +293,12 @@ func simulateWorkerClusterOutage(
 	}
 
 	outageEpoch := float64(time.Now().UnixNano()) / 1e9
-	wasOffline := false
-	hadPrevSnap := false
-	var prevSnap map[string]any
-	wroteSnap := false
 	var timelineCopy []map[string]any
-
-	withLock(func() {
-		wasOffline = st.offlineWorkers[clusterName]
-		prevSnap, hadPrevSnap = st.cachedSnapshots[clusterName]
-		if st.nodeTimelines != nil {
-			timelineCopy = append([]map[string]any(nil), st.nodeTimelines[clusterName]...)
-		}
-		if !wasOffline {
-			st.offlineWorkers[clusterName] = true
-			if st.workerOutageEpochs != nil {
-				st.workerOutageEpochs[clusterName] = outageEpoch
-			}
-			if st.workerOutageIntervals != nil {
-				ivs := st.workerOutageIntervals[clusterName]
-				if len(ivs) == 0 || ivs[len(ivs)-1].UpAt != nil {
-					st.workerOutageIntervals[clusterName] = append(ivs, metrics.OutageInterval{DownAt: outageEpoch, UpAt: nil})
-				}
-			}
-		}
-	})
-
-	abortOutage := func() {
-		if wasOffline {
-			return
-		}
-		delete(st.offlineWorkers, clusterName)
-		if st.workerOutageEpochs != nil && st.workerOutageEpochs[clusterName] == outageEpoch {
-			delete(st.workerOutageEpochs, clusterName)
-		}
-		if st.workerOutageIntervals != nil {
-			ivs := st.workerOutageIntervals[clusterName]
-			if len(ivs) > 0 && ivs[len(ivs)-1].DownAt == outageEpoch && ivs[len(ivs)-1].UpAt == nil {
-				ivs = ivs[:len(ivs)-1]
-			}
-			if len(ivs) == 0 {
-				delete(st.workerOutageIntervals, clusterName)
-			} else {
-				st.workerOutageIntervals[clusterName] = ivs
-			}
-		}
-		if wroteSnap {
-			if hadPrevSnap {
-				st.cachedSnapshots[clusterName] = prevSnap
-			} else {
-				delete(st.cachedSnapshots, clusterName)
-			}
-		}
+	if st.nodeTimelineOf != nil {
+		timelineCopy = st.nodeTimelineOf(clusterName)
 	}
+	wasOffline, prevSnap, hadPrevSnap := st.health.BeginOutage(clusterName, outageEpoch)
+	wroteSnap := false
 
 	if !wasOffline {
 		if client := wMgr.ChamberClient(); client != nil {
@@ -200,19 +306,17 @@ func simulateWorkerClusterOutage(
 				if _, ok := snap["capturedAtEpoch"]; !ok {
 					snap["capturedAtEpoch"] = outageEpoch
 				}
-				withLock(func() {
-					st.cachedSnapshots[clusterName] = snap
-					wroteSnap = true
-				})
+				st.health.SetSnapshot(clusterName, snap)
+				wroteSnap = true
 			}
 		}
 	}
 	if st.isStopRequested != nil && st.isStopRequested() {
-		withLock(abortOutage)
+		st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
 		return nil
 	}
 	if _, err := host.ScaleDeployment(ctx, ns, "kwok-kube-apiserver", 0); err != nil {
-		withLock(abortOutage)
+		st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
 		return fmt.Errorf("scale %s/deployment/kwok-kube-apiserver to 0: %w", ns, err)
 	}
 	wMgr.Close()

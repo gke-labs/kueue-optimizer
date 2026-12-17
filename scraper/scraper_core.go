@@ -281,6 +281,9 @@ func (s *Scraper) shouldPeriodicScrapeKind(kind string) bool {
 	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.runCtx != nil && s.runCtx.Err() != nil {
+		return false
+	}
 	if s.activeWatchKinds[kind] {
 		return false
 	}

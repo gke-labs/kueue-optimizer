@@ -61,11 +61,9 @@ func finalizeWorkflowIncarnations(
 				IncarnationIndex: &incIdx,
 			})
 
-			orderedMembers := make([]map[string]any, 0, len(inc.MemberObjs))
-			for _, mn := range inc.MemberOrder {
-				if mo, ok := inc.MemberObjs[mn]; ok {
-					orderedMembers = append(orderedMembers, mo)
-				}
+			orderedMembers := inc.MemberObjs.Values()
+			if orderedMembers == nil {
+				orderedMembers = []map[string]any{}
 			}
 
 			if isWorkerMultiKueueCopy(inc.MultiKueueOrigin, inc.PrebuiltWorkloadName, inc.MultiKueueOriginUID, info, opts.IsMultiKueueWorker) {
@@ -309,8 +307,8 @@ func finalizeWorkflowIncarnations(
 	}
 
 	sortScheduledWorkflows(allScheduledItems)
-	sort.Slice(scheduledUpdates, func(i, j int) bool { return lessScheduledUpdate(scheduledUpdates[i], scheduledUpdates[j]) })
-	sort.Slice(scheduledDeletions, func(i, j int) bool { return lessScheduledDeletion(scheduledDeletions[i], scheduledDeletions[j]) })
+	sort.SliceStable(scheduledUpdates, func(i, j int) bool { return lessScheduledUpdate(scheduledUpdates[i], scheduledUpdates[j]) })
+	sort.SliceStable(scheduledDeletions, func(i, j int) bool { return lessScheduledDeletion(scheduledDeletions[i], scheduledDeletions[j]) })
 
 	return &scheduleWorkflowsResult{
 		ScheduledWorkflows:          allScheduledItems,

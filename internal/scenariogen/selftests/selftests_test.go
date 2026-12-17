@@ -21,8 +21,23 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 )
+
+var (
+	cachedScenarios  = sync.OnceValue(BuildAll101Scenarios)
+	cachedSuiteJSONL = sync.OnceValues(func() (map[string]string, error) {
+		return buildSuiteJSONL(cachedScenarios())
+	})
+)
+
+func init() {
+	buildScenariosFn = cachedScenarios
+	buildSuiteJSONLFn = func(_ []*ScenarioSpec) (map[string]string, error) {
+		return cachedSuiteJSONL()
+	}
+}
 
 func repoSuiteDir(t *testing.T) string {
 	t.Helper()
@@ -63,7 +78,7 @@ func TestSelfTests406FilesByteForByteParity(t *testing.T) {
 		t.Fatalf("committed self-tests dir not found at %s: %v", suiteDir, err)
 	}
 
-	scenarios := BuildAll101Scenarios()
+	scenarios := cachedScenarios()
 	if len(scenarios) != 101 {
 		t.Fatalf("expected 101 scenarios, got %d", len(scenarios))
 	}
@@ -197,7 +212,7 @@ func TestCustomTestrunnerCmdAndReadmeHooks(t *testing.T) {
 	}
 
 	// Populate per-scenario README.md files with matching warning blocks from AGENTS.md.
-	scenarios := BuildAll101Scenarios()
+	scenarios := cachedScenarios()
 	readmeByDir := make(map[string]string, len(scenarios))
 	for _, sc := range scenarios {
 		scDir := filepath.Join(tmp, sc.DirName())
@@ -263,5 +278,23 @@ func TestCustomTestrunnerCmdAndReadmeHooks(t *testing.T) {
 	}
 	if !foundMissingWarn || !foundStrayWarn {
 		t.Fatalf("expected missing and stray warning parity errors, got: %v", drifted)
+	}
+}
+
+func TestFmtDurGPrecision(t *testing.T) {
+	cases := []struct {
+		in   float64
+		want string
+	}{
+		{0.0, "0s"},
+		{12.0, "12s"},
+		{12.5, "12.5s"},
+		{12.3456789, "12.3457s"},
+		{1234567.0, "1.23457e+06s"},
+	}
+	for _, tc := range cases {
+		if got := fmtDurG(tc.in); got != tc.want {
+			t.Errorf("fmtDurG(%g) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

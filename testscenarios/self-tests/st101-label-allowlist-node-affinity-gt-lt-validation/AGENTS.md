@@ -135,22 +135,21 @@ rm -rf /tmp/st101-anon /tmp/st101-dict.txt
   --scrape-dictionary-file /tmp/st101-dict.txt | tee /tmp/st101-orig.log
 
 # 3. Verify plain Gt/Lt numeric keys/values + anonymized corp.internal/* keys/values + 0600 dictionary:
-python3 - <<'PY'
-from pathlib import Path
-dict_path = Path("/tmp/st101-dict.txt")
-assert oct(dict_path.stat().st_mode & 0o777) == "0o600"
-infra_txt = Path("/tmp/st101-anon/infra.json").read_text(encoding="utf-8")
-wf_txt = Path("/tmp/st101-anon/workflows.json").read_text(encoding="utf-8")
-exec_txt = Path("/tmp/st101-anon/execution-time.json").read_text(encoding="utf-8")
-all_txt = "\n".join((infra_txt, wf_txt, exec_txt))
-
-leaked = ["corp.internal/fleet-id", "fleet-gtlt", "corp.internal/rack-zone", "secret-rack-a", "secret-rack-b", "corp.internal/workload-class", "gtlt-probe"]
-found = [t for t in leaked if t in all_txt]
-assert not found, f"Plaintext leak(s) found: {found}"
-assert '"hw.example.com/gpu-gen":"8"' in infra_txt and '"hw.example.com/rack-power-kw":"90"' in infra_txt
-assert '"operator":"Gt","values":["7"]' in wf_txt and '"operator":"Lt","values":["120"]' in wf_txt
-print("OK: Gt/Lt numeric keys/values preserved; all confidential corp.internal/* keys/values hashed.")
-PY
+( set -euo pipefail
+  mode=$(stat -c '%a' /tmp/st101-dict.txt 2>/dev/null || stat -f '%Lp' /tmp/st101-dict.txt)
+  [ "$mode" = "600" ] || { echo "ERROR: expected mode 600, got $mode" >&2; exit 1; }
+  for tok in corp.internal/fleet-id fleet-gtlt corp.internal/rack-zone \
+    secret-rack-a secret-rack-b corp.internal/workload-class gtlt-probe; do
+    if grep -Fq "$tok" /tmp/st101-anon/infra.json /tmp/st101-anon/workflows.json /tmp/st101-anon/execution-time.json; then
+      echo "ERROR: plaintext leak found: $tok" >&2; exit 1
+    fi
+  done
+  grep -Fq '"hw.example.com/gpu-gen":"8"' /tmp/st101-anon/infra.json
+  grep -Fq '"hw.example.com/rack-power-kw":"90"' /tmp/st101-anon/infra.json
+  grep -Fq '"operator":"Gt","values":["7"]' /tmp/st101-anon/workflows.json
+  grep -Fq '"operator":"Lt","values":["120"]' /tmp/st101-anon/workflows.json
+  echo "OK: Gt/Lt numeric keys/values preserved; all confidential corp.internal/* keys/values hashed."
+)
 
 # 4. Validate and replay the anonymized scrape in a separate fresh Chamber B:
 ./bin/kueue-optimizer testrunner /tmp/st101-anon --dry-run

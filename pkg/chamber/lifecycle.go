@@ -18,7 +18,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -31,6 +33,26 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+var pkgOutputMu sync.Mutex
+
+func chamberPrintf(w io.Writer, format string, args ...any) {
+	if w == nil {
+		w = os.Stdout
+	}
+	pkgOutputMu.Lock()
+	defer pkgOutputMu.Unlock()
+	_, _ = fmt.Fprintf(w, format, args...)
+}
+
+func chamberWarnf(w io.Writer, format string, args ...any) {
+	if w == nil {
+		w = os.Stderr
+	}
+	pkgOutputMu.Lock()
+	defer pkgOutputMu.Unlock()
+	_, _ = fmt.Fprintf(w, format, args...)
+}
 
 // ErrDeployCancelled is returned when DeployChamber aborts cooperatively due to context cancellation.
 var ErrDeployCancelled = errors.New("chamber deployment cancelled")
@@ -45,6 +67,7 @@ type ChamberOptions struct {
 	KubeconfigOut               string
 	ScopeKubeconfigByNamespace  bool
 	RegistryPort                *int
+	RegistryPortSet             bool
 	RegistryMemoryLimit         string
 	ResourceProfile             string
 	KueueImage                  string
@@ -65,6 +88,9 @@ type ChamberOptions struct {
 	HostKubeconfigPath          string
 	HostClient                  *k8sclient.HostClient
 	ChamberClient               *k8sclient.ChamberClient
+	Out                         io.Writer
+	ErrOut                      io.Writer
+	DockerRunner                DockerCmdRunner
 }
 
 // ChamberManager manages a kueue-optimizer chamber on the host Kubernetes cluster and its virtual KWOK apiserver.
@@ -98,8 +124,13 @@ type ChamberManager struct {
 	explicitRegistryPort   *int
 	skipKueueBuild         bool
 
-	mu                                  sync.Mutex
+	// Lock hierarchy: always acquire pfMu before mu when both are needed.
 	pfMu                                sync.Mutex
+	mu                                  sync.Mutex
+	out                                 io.Writer
+	errOut                              io.Writer
+	dockerRunner                        DockerCmdRunner
+	httpTransport                       *http.Transport
 	hostClient                          *k8sclient.HostClient
 	chamberClient                       *k8sclient.ChamberClient
 	apiserverPF                         *k8sclient.ServicePortForward
@@ -122,34 +153,86 @@ type ChamberManager struct {
 	pollInterval            time.Duration
 	promBaseURLOverride     string
 	registryBaseURLOverride string
+	deployChamberHook       func(ctx context.Context, initialNodes []map[string]any, setInitialNodes bool) error
 }
 
-// ResolveDeployDir locates the repository's `deploy/` directory by checking KUEUE_OPTIMIZER_ROOT
-// and walking parent directories from cwd for `deploy/base/kustomization.yaml`.
-func ResolveDeployDir() (deployDir, rootDir string) {
-	if envRoot := strings.TrimSpace(os.Getenv("KUEUE_OPTIMIZER_ROOT")); envRoot != "" {
-		cand := filepath.Join(envRoot, "deploy")
-		if _, err := os.Stat(filepath.Join(cand, "base", "kustomization.yaml")); err == nil {
-			return cand, envRoot
-		}
+func hasDeployKustomization(root string) bool {
+	if strings.TrimSpace(root) == "" {
+		return false
 	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return "deploy", "."
+	info, err := os.Stat(filepath.Join(root, "deploy", "base", "kustomization.yaml"))
+	return err == nil && !info.IsDir()
+}
+
+func isValidDeployDir(deployDir string) bool {
+	if strings.TrimSpace(deployDir) == "" {
+		return false
 	}
-	dir := cwd
+	info, err := os.Stat(filepath.Join(deployDir, "base", "kustomization.yaml"))
+	return err == nil && !info.IsDir()
+}
+
+func walkAncestorsForDeploy(startDir string) (deployDir, rootDir string, ok bool) {
+	if strings.TrimSpace(startDir) == "" {
+		return "", "", false
+	}
+	dir := filepath.Clean(startDir)
 	for {
-		cand := filepath.Join(dir, "deploy")
-		if _, err := os.Stat(filepath.Join(cand, "base", "kustomization.yaml")); err == nil {
-			return cand, dir
+		if hasDeployKustomization(dir) {
+			return filepath.Join(dir, "deploy"), dir, true
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			break
+			return "", "", false
 		}
 		dir = parent
 	}
-	return filepath.Join(cwd, "deploy"), cwd
+}
+
+func resolveDeployDirFrom(envRoot, exePath, cwd string) (deployDir, rootDir string, err error) {
+	if trimmed := strings.TrimSpace(envRoot); trimmed != "" {
+		if !hasDeployKustomization(trimmed) {
+			return "", "", fmt.Errorf(
+				"KUEUE_OPTIMIZER_ROOT=%q is invalid: missing %s; set KUEUE_OPTIMIZER_ROOT to the kueue-optimizer repository root",
+				trimmed, filepath.Join(trimmed, "deploy", "base", "kustomization.yaml"),
+			)
+		}
+		return filepath.Join(trimmed, "deploy"), trimmed, nil
+	}
+	if strings.TrimSpace(exePath) != "" {
+		resolvedExe := exePath
+		if eval, evalErr := filepath.EvalSymlinks(exePath); evalErr == nil {
+			resolvedExe = eval
+		}
+		if d, r, ok := walkAncestorsForDeploy(filepath.Dir(resolvedExe)); ok {
+			return d, r, nil
+		}
+	}
+	if d, r, ok := walkAncestorsForDeploy(cwd); ok {
+		return d, r, nil
+	}
+	return "", "", errors.New("cannot locate kueue-optimizer deploy/ directory; set KUEUE_OPTIMIZER_ROOT or run from within the repository")
+}
+
+// ResolveDeployDirE locates the repository's `deploy/` and root directories in strict order:
+//  1. KUEUE_OPTIMIZER_ROOT env var (returns an explicit error if set to an invalid path),
+//  2. ancestors of os.Executable() (resolved through filepath.EvalSymlinks),
+//  3. ancestors of os.Getwd().
+func ResolveDeployDirE() (deployDir, rootDir string, err error) {
+	envRoot := os.Getenv("KUEUE_OPTIMIZER_ROOT")
+	exePath, _ := os.Executable()
+	cwd, _ := os.Getwd()
+	return resolveDeployDirFrom(envRoot, exePath, cwd)
+}
+
+// ResolveDeployDir locates the repository's `deploy/` directory via ResolveDeployDirE,
+// returning ("", "") on error rather than silently fabricating `<cwd>/deploy`.
+func ResolveDeployDir() (deployDir, rootDir string) {
+	d, r, err := ResolveDeployDirE()
+	if err != nil {
+		return "", ""
+	}
+	return d, r
 }
 
 // NewChamberManager validates options and initializes a ChamberManager.
@@ -235,13 +318,25 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 
 	deployDir := strings.TrimSpace(opts.DeployDir)
 	rootDir := strings.TrimSpace(opts.RootDir)
-	if deployDir == "" || rootDir == "" {
-		defDeploy, defRoot := ResolveDeployDir()
-		if deployDir == "" {
+	if deployDir == "" {
+		if rootDir != "" && hasDeployKustomization(rootDir) {
+			deployDir = filepath.Join(rootDir, "deploy")
+		} else {
+			defDeploy, defRoot, resolveErr := ResolveDeployDirE()
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
 			deployDir = defDeploy
+			if rootDir == "" {
+				rootDir = defRoot
+			}
+		}
+	} else {
+		if !isValidDeployDir(deployDir) {
+			return nil, fmt.Errorf("invalid deploy directory %q: missing base/kustomization.yaml; set KUEUE_OPTIMIZER_ROOT or pass a valid deploy directory", deployDir)
 		}
 		if rootDir == "" {
-			rootDir = defRoot
+			rootDir = filepath.Dir(deployDir)
 		}
 	}
 
@@ -254,6 +349,9 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 	}
 	if opts.RegistryPort != nil {
 		v := *opts.RegistryPort
+		expReg = &v
+	} else if opts.RegistryPortSet {
+		v := regPort
 		expReg = &v
 	}
 
@@ -284,6 +382,9 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		HostKubeconfigPath:          opts.HostKubeconfigPath,
 		explicitPrometheusPort:      expProm,
 		explicitRegistryPort:        expReg,
+		out:                         opts.Out,
+		errOut:                      opts.ErrOut,
+		dockerRunner:                opts.DockerRunner,
 		hostClient:                  opts.HostClient,
 		chamberClient:               opts.ChamberClient,
 		resolvedExtensionImages:     map[string]string{},
@@ -293,6 +394,93 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		mgr.chamberClient.SetWorkloadNamespace(workloadNS)
 	}
 	return mgr, nil
+}
+
+func (m *ChamberManager) printf(format string, args ...any) {
+	chamberPrintf(m.out, format, args...)
+}
+
+func (m *ChamberManager) warnf(format string, args ...any) {
+	chamberWarnf(m.errOut, format, args...)
+}
+
+func (m *ChamberManager) getDockerRunner() DockerCmdRunner {
+	m.mu.Lock()
+	r := m.dockerRunner
+	m.mu.Unlock()
+	if r != nil {
+		return r
+	}
+	return dockerCmdRunner
+}
+
+// EffectiveRegistryPort returns the current per-chamber registry NodePort in a thread-safe manner.
+func (m *ChamberManager) EffectiveRegistryPort() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.RegistryPort
+}
+
+func (m *ChamberManager) setRegistryPort(port int, resolved bool) {
+	m.mu.Lock()
+	m.RegistryPort = port
+	m.registryPortResolved = resolved
+	m.mu.Unlock()
+}
+
+// EffectivePrometheusPort returns the current local Prometheus port in a thread-safe manner.
+func (m *ChamberManager) EffectivePrometheusPort() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.PrometheusPort
+}
+
+func (m *ChamberManager) setPrometheusPort(port int) {
+	m.mu.Lock()
+	m.PrometheusPort = port
+	m.mu.Unlock()
+}
+
+func (m *ChamberManager) effectiveKueueImage() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.KueueImage
+}
+
+func (m *ChamberManager) shouldBuildKueueFromSource() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.KueueBuildDir != "" && !m.skipKueueBuild
+}
+
+func (m *ChamberManager) setSharedKueueBuildImage(tag string) {
+	m.mu.Lock()
+	m.KueueImage = tag
+	m.skipKueueBuild = true
+	m.mu.Unlock()
+}
+
+func (m *ChamberManager) ensureDeployDir() (string, error) {
+	m.mu.Lock()
+	dir := strings.TrimSpace(m.DeployDir)
+	m.mu.Unlock()
+	if dir == "" {
+		resolved, root, err := ResolveDeployDirE()
+		if err != nil {
+			return "", err
+		}
+		m.mu.Lock()
+		m.DeployDir = resolved
+		if m.RootDir == "" {
+			m.RootDir = root
+		}
+		m.mu.Unlock()
+		return resolved, nil
+	}
+	if !isValidDeployDir(dir) {
+		return "", fmt.Errorf("invalid deploy directory %q: missing base/kustomization.yaml; set KUEUE_OPTIMIZER_ROOT or pass a valid deploy directory", dir)
+	}
+	return dir, nil
 }
 
 // CreatedNamespaceInThisRun reports true only when this ChamberManager created a previously absent namespace.
@@ -349,6 +537,8 @@ func (m *ChamberManager) Close() {
 	m.mu.Lock()
 	cc := m.chamberClient
 	m.chamberClient = nil
+	tr := m.httpTransport
+	m.httpTransport = nil
 	tmpDeploy := m.tmpDeployDir
 	tmpPKI := m.tmpPKIDir
 	m.tmpDeployDir = ""
@@ -358,6 +548,9 @@ func (m *ChamberManager) Close() {
 
 	if cc != nil {
 		cc.Close()
+	}
+	if tr != nil {
+		tr.CloseIdleConnections()
 	}
 	if tmpDeploy != "" {
 		_ = os.RemoveAll(tmpDeploy)
@@ -387,6 +580,13 @@ func (m *ChamberManager) ChamberClient() *k8sclient.ChamberClient {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.chamberClient
+}
+
+// SetChamberClient injects a virtual KWOK apiserver client (used by tests and custom harnesses).
+func (m *ChamberManager) SetChamberClient(cc *k8sclient.ChamberClient) {
+	m.mu.Lock()
+	m.chamberClient = cc
+	m.mu.Unlock()
 }
 
 // InspectChamberNamespace fetches the target host Namespace and verifies the chamber ownership label.
@@ -479,13 +679,13 @@ func (m *ChamberManager) EnsurePKI(ctx context.Context, preferCluster, allowAdho
 // CleanupChamber closes handles, verifies namespace ownership, deletes the host namespace,
 // and removes the local chamber kubeconfig file.
 func (m *ChamberManager) CleanupChamber(ctx context.Context) error {
-	fmt.Printf("==> Cleaning up chamber in host cluster namespace '%s'...\n", m.ChamberNamespace)
+	m.printf("==> Cleaning up chamber in host cluster namespace '%s'...\n", m.ChamberNamespace)
 	m.Close()
 
 	removeKubeconfig := func() {
 		if m.KubeconfigPath != "" {
 			if err := os.Remove(m.KubeconfigPath); err == nil {
-				fmt.Printf("    Removed %s\n", m.KubeconfigPath)
+				m.printf("    Removed %s\n", m.KubeconfigPath)
 			}
 		}
 	}
@@ -496,7 +696,7 @@ func (m *ChamberManager) CleanupChamber(ctx context.Context) error {
 	}
 	if nsObj == nil {
 		removeKubeconfig()
-		fmt.Printf("==> Chamber namespace '%s' does not exist; cleanup complete.\n", m.ChamberNamespace)
+		m.printf("==> Chamber namespace '%s' does not exist; cleanup complete.\n", m.ChamberNamespace)
 		return nil
 	}
 
@@ -508,71 +708,6 @@ func (m *ChamberManager) CleanupChamber(ctx context.Context) error {
 		return fmt.Errorf("failed to delete chamber namespace %q: %w", m.ChamberNamespace, err)
 	}
 	removeKubeconfig()
-	fmt.Printf("==> Chamber '%s' cleanup complete.\n", m.ChamberNamespace)
+	m.printf("==> Chamber '%s' cleanup complete.\n", m.ChamberNamespace)
 	return nil
-}
-
-// SyncKueueConfigurationToKWOKAPIServer mirrors ConfigMap/kueue-manager-config into virtual
-// kueue-system inside kwok-kube-apiserver via idempotent SSA.
-func (m *ChamberManager) SyncKueueConfigurationToKWOKAPIServer(ctx context.Context) error {
-	m.mu.Lock()
-	cfgYAML := m.renderedControllerManagerConfigYAML
-	m.mu.Unlock()
-	if strings.TrimSpace(cfgYAML) == "" {
-		live, err := m.ReadLiveKueueConfigYAML(ctx)
-		if err != nil || strings.TrimSpace(live) == "" {
-			return nil
-		}
-		cfgYAML = live
-	}
-	cc := m.ChamberClient()
-	if cc == nil {
-		var err error
-		cc, err = m.EnsureKWOKConnection(ctx, true)
-		if err != nil {
-			return err
-		}
-	}
-	nsDoc := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Namespace",
-		"metadata":   map[string]any{"name": "kueue-system"},
-	}
-	if err := cc.SSAApplyDoc(ctx, nsDoc, ""); err != nil {
-		return err
-	}
-	cmDoc := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata": map[string]any{
-			"name":      "kueue-manager-config",
-			"namespace": "kueue-system",
-		},
-		"data": map[string]any{
-			"controller_manager_config.yaml": cfgYAML,
-		},
-	}
-	return cc.SSAApplyDoc(ctx, cmDoc, "")
-}
-
-// ApplyKWOKStages reads deploy/base/manifests/kwok-stages.yaml and SSA-applies all Stage docs concurrently.
-func (m *ChamberManager) ApplyKWOKStages(ctx context.Context) error {
-	cc := m.ChamberClient()
-	if cc == nil {
-		var err error
-		cc, err = m.EnsureKWOKConnection(ctx, true)
-		if err != nil {
-			return err
-		}
-	}
-	stagesPath := filepath.Join(m.DeployDir, "base", "manifests", "kwok-stages.yaml")
-	raw, err := os.ReadFile(stagesPath)
-	if err != nil {
-		return fmt.Errorf("read %q: %w", stagesPath, err)
-	}
-	docs, err := k8sclient.ParseYAMLDocuments(string(raw))
-	if err != nil {
-		return fmt.Errorf("parse %q: %w", stagesPath, err)
-	}
-	return cc.ApplyManifestsParallel(ctx, docs, 8, "")
 }

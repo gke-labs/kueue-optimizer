@@ -33,11 +33,21 @@ type CheckOptions struct {
 	Render      RenderOptions
 	// CheckReadmeFn optionally computes expected README.md text for a scenario directory
 	// when SkipReadmes is false, keeping selftests decoupled from pkg/scenarioreadme.
+	// Because rendered scenario READMEs embed paths relative to the repository root,
+	// checking a suite copy staged outside the repo requires setting SkipReadmes: true
+	// or supplying a CheckReadmeFn configured for that location.
 	CheckReadmeFn func(scDir string) (expected string, err error)
 	// ExtractWarningFn optionally extracts the chamber-length warning block from scDir/AGENTS.md.
 	// When nil, ExtractChamberLengthWarning is used.
 	ExtractWarningFn func(scDir string) string
 }
+
+// Test hooks allowing unit tests to reuse the immutable 101-scenario specs and 303
+// JSONL streams across subtests via sync.OnceValue(s) without mutating production behavior.
+var (
+	buildScenariosFn  = BuildAll101Scenarios
+	buildSuiteJSONLFn = buildSuiteJSONL
+)
 
 // BuildAll101Scenarios constructs all 101 deterministic single-cluster self-test scenarios (st01-st101).
 func BuildAll101Scenarios() []*ScenarioSpec {
@@ -58,10 +68,33 @@ func BuildAll101Scenarios() []*ScenarioSpec {
 	return scenarios
 }
 
+func buildSuiteJSONL(scenarios []*ScenarioSpec) (map[string]string, error) {
+	jsonl := make(map[string]string, len(scenarios)*3)
+	for _, sc := range scenarios {
+		dir := sc.DirName()
+		infraStr, err := common.FormatJSONL(sc.InfraEvents)
+		if err != nil {
+			return nil, fmt.Errorf("%s infra.json: %w", dir, err)
+		}
+		wfStr, err := common.FormatJSONL(sc.WorkflowEvents)
+		if err != nil {
+			return nil, fmt.Errorf("%s workflows.json: %w", dir, err)
+		}
+		exStr, err := common.FormatJSONL(sc.ExecEvents)
+		if err != nil {
+			return nil, fmt.Errorf("%s execution-time.json: %w", dir, err)
+		}
+		jsonl[path.Join(dir, "infra.json")] = infraStr
+		jsonl[path.Join(dir, "workflows.json")] = wfStr
+		jsonl[path.Join(dir, "execution-time.json")] = exStr
+	}
+	return jsonl, nil
+}
+
 // BuildExpectedSuiteFiles returns the exact relative-POSIX-path -> UTF-8 content map
 // for all 406 generator-owned self-test suite artifacts.
 func BuildExpectedSuiteFiles(opts *RenderOptions) (map[string]string, error) {
-	scenarios := BuildAll101Scenarios()
+	scenarios := buildScenariosFn()
 	byID := make(map[string]*ScenarioSpec, len(scenarios))
 	for _, sc := range scenarios {
 		byID[sc.ScenarioID] = sc
@@ -94,29 +127,21 @@ func BuildExpectedSuiteFiles(opts *RenderOptions) (map[string]string, error) {
 		}
 	}
 
+	jsonl, err := buildSuiteJSONLFn(scenarios)
+	if err != nil {
+		return nil, err
+	}
 	trCmd := effectiveTestrunnerCmd(opts)
-	expected := make(map[string]string, len(scenarios)*4+2)
+	expected := make(map[string]string, len(jsonl)+len(scenarios)+2)
+	for rel, content := range jsonl {
+		expected[rel] = content
+	}
 	for _, sc := range scenarios {
 		dir := sc.DirName()
-		infraStr, err := common.FormatJSONL(sc.InfraEvents)
-		if err != nil {
-			return nil, fmt.Errorf("%s infra.json: %w", dir, err)
-		}
-		wfStr, err := common.FormatJSONL(sc.WorkflowEvents)
-		if err != nil {
-			return nil, fmt.Errorf("%s workflows.json: %w", dir, err)
-		}
-		exStr, err := common.FormatJSONL(sc.ExecEvents)
-		if err != nil {
-			return nil, fmt.Errorf("%s execution-time.json: %w", dir, err)
-		}
 		agentsStr, err := generateScenarioAgentsMD(sc, byID, pairings, trCmd)
 		if err != nil {
 			return nil, fmt.Errorf("%s AGENTS.md: %w", dir, err)
 		}
-		expected[path.Join(dir, "infra.json")] = infraStr
-		expected[path.Join(dir, "workflows.json")] = wfStr
-		expected[path.Join(dir, "execution-time.json")] = exStr
 		expected[path.Join(dir, "AGENTS.md")] = agentsStr
 	}
 

@@ -104,7 +104,7 @@ var (
 
 func isReservedWorkerName(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
-	return lower == "__manager__" || schema.ReservedWorkerClusterNames[lower]
+	return lower == schema.ManagerSnapshotKey || schema.ReservedWorkerClusterNames[lower]
 }
 
 const (
@@ -319,7 +319,19 @@ func fetchSingleChamberPayload(
 			ns = ""
 			kc = ""
 		}
-		snapshot = LoadOrFetchClusterSnapshot(ctx, target.SnapshotJSONPath, ns, kc, opts.RootDir)
+		var snapErr error
+		snapshot, snapErr = loadOrFetchClusterSnapshotWithError(ctx, target.SnapshotJSONPath, ns, kc, opts.RootDir)
+		if snapErr != nil {
+			errOut := opts.ErrOut
+			if errOut == nil {
+				errOut = os.Stderr
+			}
+			_, _ = fmt.Fprintf(
+				errOut,
+				"WARNING: Failed to capture cluster saturation snapshot for chamber '%s' (%s): %s\n",
+				target.ChamberNamespace, target.ClusterName, sanitizeErrorSummary(snapErr.Error(), 180),
+			)
+		}
 	}
 
 	return &ChamberMetricsPayload{
@@ -347,19 +359,19 @@ func CollectMultiKueueMetrics(ctx context.Context, opts MultiKueueCollectOptions
 		effQueryEnd = *opts.QueryEndEpoch
 	}
 	if math.IsNaN(effQueryEnd) || math.IsInf(effQueryEnd, 0) {
-		return nil, fmt.Errorf("query_end_epoch (%v) must be finite.", effQueryEnd)
+		return nil, fmt.Errorf("query_end_epoch (%v) must be finite", effQueryEnd)
 	}
 	if effQueryEnd < opts.EndEpoch {
-		return nil, fmt.Errorf("query_end_epoch (%v) must be >= end_epoch (%v).", effQueryEnd, opts.EndEpoch)
+		return nil, fmt.Errorf("query_end_epoch (%v) must be >= end_epoch (%v)", effQueryEnd, opts.EndEpoch)
 	}
 
 	seenWorkers := make(map[string]bool, len(opts.WorkerTargets))
 	for _, wt := range opts.WorkerTargets {
 		if isReservedWorkerName(wt.ClusterName) {
-			return nil, fmt.Errorf("Worker cluster name '%s' is reserved (reserved: __manager__, management, manager).", wt.ClusterName)
+			return nil, fmt.Errorf("worker cluster name '%s' is reserved (reserved: %s, management, manager)", wt.ClusterName, schema.ManagerSnapshotKey)
 		}
 		if seenWorkers[wt.ClusterName] {
-			return nil, fmt.Errorf("Duplicate worker cluster name '%s'.", wt.ClusterName)
+			return nil, fmt.Errorf("duplicate worker cluster name '%s'", wt.ClusterName)
 		}
 		seenWorkers[wt.ClusterName] = true
 	}
@@ -390,7 +402,7 @@ func CollectMultiKueueMetrics(ctx context.Context, opts MultiKueueCollectOptions
 	if effectiveStep > opts.Step && opts.LogOut != nil {
 		_, _ = fmt.Fprintf(
 			opts.LogOut,
-			"  Note: Auto-scaled MultiKueue query step from %gs to %gs for %.0fs window (Prometheus point limit).\n",
+			"  Note: Auto-scaled MultiKueue query step from %.6gs to %.6gs for %.0fs window (Prometheus point limit).\n",
 			opts.Step, effectiveStep, effQueryEnd-baselineTime,
 		)
 	}
@@ -429,7 +441,7 @@ func CollectMultiKueueMetrics(ctx context.Context, opts MultiKueueCollectOptions
 	}
 	jobs := make([]jobSpec, 0, len(opts.WorkerTargets)+1)
 	if opts.ManagerTarget != nil {
-		jobs = append(jobs, jobSpec{key: "__manager__", target: *opts.ManagerTarget, isOffline: false, histEnd: effQueryEnd})
+		jobs = append(jobs, jobSpec{key: schema.ManagerSnapshotKey, target: *opts.ManagerTarget, isOffline: false, histEnd: effQueryEnd})
 	}
 	for _, wt := range opts.WorkerTargets {
 		isOff := offlineSet[wt.ClusterName]
@@ -459,9 +471,9 @@ func CollectMultiKueueMetrics(ctx context.Context, opts MultiKueueCollectOptions
 	}
 	wg.Wait()
 
-	mgrPayload := results["__manager__"]
-	if mgrPayload != nil && mgrPayload.Snapshot == nil && opts.PreCollectedSnapshots["__manager__"] != nil {
-		mgrPayload.Snapshot = opts.PreCollectedSnapshots["__manager__"]
+	mgrPayload := results[schema.ManagerSnapshotKey]
+	if mgrPayload != nil && mgrPayload.Snapshot == nil && opts.PreCollectedSnapshots[schema.ManagerSnapshotKey] != nil {
+		mgrPayload.Snapshot = opts.PreCollectedSnapshots[schema.ManagerSnapshotKey]
 		mgrPayload.SnapshotIsStale = true
 	}
 
@@ -498,20 +510,20 @@ func BuildWorkerTargetsFromArgs(
 	baseWorkerPrometheusPort *int,
 ) ([]WorkerTarget, error) {
 	if len(workerNamespaces) == 0 {
-		return nil, fmt.Errorf("At least one worker chamber namespace is required.")
+		return nil, fmt.Errorf("at least one worker chamber namespace is required")
 	}
 	n := len(workerNamespaces)
 	if workerClusterNames != nil && len(workerClusterNames) != n {
-		return nil, fmt.Errorf("--worker-cluster-names count (%d) must match --worker-namespaces count (%d).", len(workerClusterNames), n)
+		return nil, fmt.Errorf("--worker-cluster-names count (%d) must match --worker-namespaces count (%d)", len(workerClusterNames), n)
 	}
 	if workerPrometheusURLs != nil && len(workerPrometheusURLs) != n {
-		return nil, fmt.Errorf("--worker-prometheus-urls count (%d) must match --worker-namespaces count (%d).", len(workerPrometheusURLs), n)
+		return nil, fmt.Errorf("--worker-prometheus-urls count (%d) must match --worker-namespaces count (%d)", len(workerPrometheusURLs), n)
 	}
 	if workerSnapshotJSONs != nil && len(workerSnapshotJSONs) != n {
-		return nil, fmt.Errorf("--worker-snapshot-jsons count (%d) must match --worker-namespaces count (%d).", len(workerSnapshotJSONs), n)
+		return nil, fmt.Errorf("--worker-snapshot-jsons count (%d) must match --worker-namespaces count (%d)", len(workerSnapshotJSONs), n)
 	}
 	if workerKubeconfigs != nil && len(workerKubeconfigs) != n {
-		return nil, fmt.Errorf("--worker-kubeconfigs count (%d) must match --worker-namespaces count (%d).", len(workerKubeconfigs), n)
+		return nil, fmt.Errorf("--worker-kubeconfigs count (%d) must match --worker-namespaces count (%d)", len(workerKubeconfigs), n)
 	}
 
 	cleanNS := make([]string, n)
@@ -525,7 +537,7 @@ func BuildWorkerTargetsFromArgs(
 		seenNS[valid] = true
 	}
 	if len(seenNS) != n {
-		return nil, fmt.Errorf("--worker-namespaces must be unique, got %v.", cleanNS)
+		return nil, fmt.Errorf("--worker-namespaces must be unique, got %v", cleanNS)
 	}
 
 	padWidth := 2
@@ -541,7 +553,7 @@ func BuildWorkerTargetsFromArgs(
 		}
 		stripped := strings.TrimSpace(rawName)
 		if isReservedWorkerName(stripped) {
-			return nil, fmt.Errorf("Worker cluster name '%s' is reserved (reserved: __manager__, management, manager).", rawName)
+			return nil, fmt.Errorf("worker cluster name '%s' is reserved (reserved: %s, management, manager)", rawName, schema.ManagerSnapshotKey)
 		}
 		valid, err := schema.ValidateDNSSubdomain(stripped, "worker cluster name")
 		if err != nil {
@@ -551,7 +563,7 @@ func BuildWorkerTargetsFromArgs(
 		seenNames[valid] = true
 	}
 	if len(seenNames) != n {
-		return nil, fmt.Errorf("--worker-cluster-names must be unique, got %v.", cleanNames)
+		return nil, fmt.Errorf("--worker-cluster-names must be unique, got %v", cleanNames)
 	}
 
 	targets := make([]WorkerTarget, n)

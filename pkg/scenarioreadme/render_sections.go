@@ -25,7 +25,10 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals) []string {
+func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals, testrunnerLabel string) []string {
+	if testrunnerLabel == "" {
+		testrunnerLabel = DefaultTestrunnerLabel
+	}
 	md := []string{
 		"---",
 		"",
@@ -40,7 +43,10 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals)
 		md = append(md,
 			"### 5.0 Kueue Controller `Configuration` (`infra.json`)",
 			"",
-			"When replaying this scenario, `kueue-optimizer testrunner` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:",
+			fmt.Sprintf(
+				"When replaying this scenario, `%s` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:",
+				testrunnerLabel,
+			),
 			"",
 			"```yaml",
 			schema.ToCleanYAML(cfgObj),
@@ -230,9 +236,10 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals)
 		)
 
 		totalNomAcrossAll := make(map[string]float64)
-		for _, rg := range cohortRGCache {
-			for rk, rv := range rg.NomTotals {
-				totalNomAcrossAll[rk] += rv
+		for _, chName := range slices.Sorted(maps.Keys(cohortRGCache)) {
+			rg := cohortRGCache[chName]
+			for _, rk := range slices.Sorted(maps.Keys(rg.NomTotals)) {
+				totalNomAcrossAll[rk] += rg.NomTotals[rk]
 			}
 		}
 

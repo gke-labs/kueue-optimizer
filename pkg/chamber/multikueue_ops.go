@@ -78,8 +78,8 @@ func ExtractWorkerExternalKubeconfig(ctx context.Context, workerMgr *ChamberMana
 	return text, nil
 }
 
-func getSingleObject(ctx context.Context, cc *k8sclient.ChamberClient, path string) (map[string]any, string) {
-	stCode, raw, err := cc.APIRequest(ctx, http.MethodGet, path, nil, "", k8sclient.DefaultRequestOptions())
+func getSingleObject(ctx context.Context, cc *k8sclient.ChamberClient, path string, reqOpts k8sclient.RequestOptions) (map[string]any, string) {
+	stCode, raw, err := cc.APIRequest(ctx, http.MethodGet, path, nil, "", reqOpts)
 	if err != nil {
 		return nil, err.Error()
 	}
@@ -95,6 +95,14 @@ func getSingleObject(ctx context.Context, cc *k8sclient.ChamberClient, path stri
 // VerifyMultiKueueConnectivity queries MultiKueueCluster, AdmissionCheck, ClusterQueue,
 // and LocalQueue conditions on the management chamber.
 func VerifyMultiKueueConnectivity(ctx context.Context, federation *MultiKueueFederation) (*MultiKueueConnectivityReport, error) {
+	return verifyMultiKueueConnectivity(ctx, federation, k8sclient.DefaultRequestOptions())
+}
+
+func verifyMultiKueueConnectivity(
+	ctx context.Context,
+	federation *MultiKueueFederation,
+	reqOpts k8sclient.RequestOptions,
+) (*MultiKueueConnectivityReport, error) {
 	topo := federation.Topology
 	cc := federation.Manager.ChamberClient()
 	if cc == nil {
@@ -102,7 +110,7 @@ func VerifyMultiKueueConnectivity(ctx context.Context, federation *MultiKueueFed
 	}
 	const api = "/apis/kueue.x-k8s.io/v1beta2"
 
-	listedClusters, listErr := cc.ListItems(ctx, api+"/multikueueclusters", k8sclient.DefaultRequestOptions())
+	listedClusters, listErr := cc.ListItems(ctx, api+"/multikueueclusters", reqOpts)
 	mcByName := map[string]map[string]any{}
 	missingDetail := "MultiKueueCluster missing"
 	if listErr != nil {
@@ -129,7 +137,7 @@ func VerifyMultiKueueConnectivity(ctx context.Context, federation *MultiKueueFed
 	}
 
 	querySingleton := func(name, path string) ConnectivityConditionStatus {
-		obj, errMsg := getSingleObject(ctx, cc, path)
+		obj, errMsg := getSingleObject(ctx, cc, path, reqOpts)
 		if obj == nil {
 			return ConnectivityConditionStatus{Name: name, Active: false, Detail: errMsg}
 		}
@@ -162,8 +170,21 @@ func WaitForMultiKueueReady(ctx context.Context, federation *MultiKueueFederatio
 	deadline := time.Now().Add(timeout)
 	step := federation.Manager.effectivePollInterval(500 * time.Millisecond)
 	var lastReport *MultiKueueConnectivityReport
-	for {
-		rep, err := VerifyMultiKueueConnectivity(ctx, federation)
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return lastReport, err
+		}
+		rem := time.Until(deadline)
+		if attempt > 0 && rem <= 0 {
+			break
+		}
+		iterTimeout := 5 * time.Second
+		if rem > 0 && rem < iterTimeout {
+			iterTimeout = rem
+		}
+		iterCtx, cancel := context.WithTimeout(ctx, iterTimeout)
+		rep, err := verifyMultiKueueConnectivity(iterCtx, federation, k8sclient.FastFailRequestOptions(iterTimeout))
+		cancel()
 		if err != nil {
 			lastReport = &MultiKueueConnectivityReport{AllReady: false, Error: err.Error()}
 		} else {
@@ -172,10 +193,11 @@ func WaitForMultiKueueReady(ctx context.Context, federation *MultiKueueFederatio
 		if lastReport.AllReady {
 			return lastReport, nil
 		}
-		if time.Now().After(deadline) {
+		rem = time.Until(deadline)
+		if rem <= 0 {
 			break
 		}
-		if err := schema.SleepContext(ctx, step); err != nil {
+		if err := schema.SleepContext(ctx, min(step, rem)); err != nil {
 			return lastReport, err
 		}
 	}

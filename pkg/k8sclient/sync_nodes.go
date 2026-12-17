@@ -23,6 +23,8 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -40,11 +42,13 @@ func (c *ChamberClient) SyncKWOKNodes(
 	}
 
 	existingByName := make(map[string]map[string]any)
-	if existingItems, err := c.ListItems(ctx, "/api/v1/nodes", DefaultRequestOptions()); err == nil {
-		for _, item := range existingItems {
-			if name := schema.MetaName(item); name != "" {
-				existingByName[name] = item
-			}
+	existingItems, err := c.ListItems(ctx, "/api/v1/nodes", DefaultRequestOptions())
+	if err != nil {
+		return fmt.Errorf("list existing KWOK nodes before sync: %w", err)
+	}
+	for _, item := range existingItems {
+		if name := schema.MetaName(item); name != "" {
+			existingByName[name] = item
 		}
 	}
 
@@ -95,15 +99,29 @@ func (c *ChamberClient) SyncKWOKNodes(
 	synced := false
 
 	for {
-		items, err := c.ListItems(ctx, "/api/v1/nodes", DefaultRequestOptions())
+		reqCtx, cancel, opts, ok := pollRequestContextAndOpts(ctx, deadline)
+		if !ok {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			break
+		}
+		items, err := c.ListItems(reqCtx, "/api/v1/nodes", opts)
 		if err == nil {
 			if !staleDeleted {
 				staleNames := findStaleKWOKNodes(items, nodesByName)
 				if len(staleNames) > 0 {
-					errDel := schema.RunBounded(ctx, staleNames, defaultChamberParallelWorkers, func(ctx context.Context, name string) error {
-						return c.DeleteObj(ctx, "v1", "Node", "", name, true)
+					errDel := schema.RunBounded(reqCtx, staleNames, defaultChamberParallelWorkers, func(delCtx context.Context, name string) error {
+						return c.DeleteObj(delCtx, "v1", "Node", "", name, true)
 					})
 					if errDel != nil {
+						cancel()
+						if ctx != nil && ctx.Err() != nil {
+							return ctx.Err()
+						}
+						if errors.Is(errDel, context.DeadlineExceeded) && !time.Now().Before(deadline) {
+							break
+						}
 						return errDel
 					}
 				}
@@ -137,16 +155,19 @@ func (c *ChamberClient) SyncKWOKNodes(
 			}
 
 			if readyHealthy >= healthyCountTarget && presentUnhealthy >= len(unhealthyT0) {
+				cancel()
 				synced = true
 				break
 			}
 		}
+		cancel()
 
-		if time.Now().After(deadline) {
-			break
+		done, sleepErr := sleepPollStep(ctx, step, deadline)
+		if sleepErr != nil {
+			return sleepErr
 		}
-		if err := schema.SleepContext(ctx, step); err != nil {
-			return err
+		if done {
+			break
 		}
 	}
 
@@ -334,9 +355,29 @@ func staleResourceKeys(actual, expected map[string]any) []string {
 
 func resourceValuesDiffer(actual, expected map[string]any) bool {
 	for k, expVal := range expected {
-		if schema.AnyToString(actual[k]) != schema.AnyToString(expVal) {
+		if !resourceQuantitiesEqual(actual[k], expVal) {
 			return true
 		}
+	}
+	return false
+}
+
+func resourceQuantitiesEqual(actualVal, expectedVal any) bool {
+	if actualVal == nil && expectedVal == nil {
+		return true
+	}
+	if actualVal == nil || expectedVal == nil {
+		return false
+	}
+	actualStr := strings.TrimSpace(schema.AnyToString(actualVal))
+	expectedStr := strings.TrimSpace(schema.AnyToString(expectedVal))
+	if actualStr == expectedStr {
+		return true
+	}
+	aq, aErr := resource.ParseQuantity(actualStr)
+	eq, eErr := resource.ParseQuantity(expectedStr)
+	if aErr == nil && eErr == nil {
+		return aq.Cmp(eq) == 0
 	}
 	return false
 }

@@ -23,6 +23,8 @@ import (
 	"github.com/gke-labs/kueue-optimizer/internal/scenariogen/common"
 )
 
+// pyFloatStr formats a float matching Python's str(float(v)) (retaining ".0" for
+// integral values) for true-execution-time-seconds and missing-duration-multiplier annotations.
 func pyFloatStr(v float64) string {
 	s := strconv.FormatFloat(v, 'g', -1, 64)
 	if !strings.ContainsAny(s, ".eE") {
@@ -32,7 +34,7 @@ func pyFloatStr(v float64) string {
 }
 
 func fmtDurG(v float64) string {
-	return strconv.FormatFloat(v, 'g', -1, 64) + "s"
+	return common.PyFormatG(v) + "s"
 }
 
 type fpNodeOpts struct {

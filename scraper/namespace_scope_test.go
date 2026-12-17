@@ -466,7 +466,7 @@ func TestUnmanagedNodeAggregateLifecycleAndNoDoubleCounting(t *testing.T) {
 
 	evs := readInfraMaps(t, s)
 	if len(evs) != 4 {
-		t.Fatalf("expected 4 lifecycle events (New, Update, Update, Deleted), got %d:\n%+v", len(evs), evs)
+		t.Fatalf("expected 4 lifecycle events (New, Update, Update, Deleted), got %d:\n%s", len(evs), dumpEvents(t, evs))
 	}
 	wantTypes := []string{string(EventNew), string(EventUpdate), string(EventUpdate), string(EventDeleted)}
 	wantCounts := []float64{1, 2, 1, 1}
@@ -542,6 +542,6 @@ func TestNamespaceEnteringScopeTransitionsPodFromAggregateToPerPod(t *testing.T)
 		}
 	}
 	if aggNew != 1 || aggDel != 1 || podNew != 1 {
-		t.Fatalf("expected aggregate New(1), Deleted(1), and per-pod p1 New(1); got aggNew=%d aggDel=%d podNew=%d\nevs=%+v", aggNew, aggDel, podNew, evs)
+		t.Fatalf("expected aggregate New(1), Deleted(1), and per-pod p1 New(1); got aggNew=%d aggDel=%d podNew=%d\n%s", aggNew, aggDel, podNew, dumpEvents(t, evs))
 	}
 }

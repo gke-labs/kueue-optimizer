@@ -139,47 +139,27 @@ rm -rf /tmp/st99-anon /tmp/st99-dict.txt
   --scrape-dictionary-file /tmp/st99-dict.txt | tee /tmp/st99-orig.log
 
 # 2. Verify zero leaks, exact-domain HNC allowlist, consistent k-<32hex> keys & mode 0600 dictionary:
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-dict_path = Path("/tmp/st99-dict.txt")
-assert oct(dict_path.stat().st_mode & 0o777) == "0o600"
-infra_txt = Path("/tmp/st99-anon/infra.json").read_text(encoding="utf-8")
-wf_txt = Path("/tmp/st99-anon/workflows.json").read_text(encoding="utf-8")
-exec_txt = Path("/tmp/st99-anon/execution-time.json").read_text(encoding="utf-8")
-all_txt = "\n".join((infra_txt, wf_txt, exec_txt))
-
-leaked = [
-    "org-alpha.tree.hnc.x-k8s.io/depth", "org-beta.tree.hnc.x-k8s.io/depth",
-    "topology.kubernetes.io/zone", "secret-zone-west",
-    "custom.k8s.io/cluster-tier", "tier-gold",
-    "corp.internal/pool-class", "tpu-alpha",
-    "corp.internal/spread-ring", "ring-0",
-    "corp.internal/dedicated-pool", "alpha-reserved",
-    "corp.internal/rf-injected-taint", "injected-val",
-    "corp.internal/workload-group", "hnc-batch",
-    "corp.internal/spread-rev", "rev-1",
-    "corp.internal/cohort-tag", "alpha-tag", "beta-tag",
-]
-found = [t for t in leaked if t in all_txt]
-assert not found, f"Plaintext key/value leak(s) found: {found}"
-assert '"hnc.x-k8s.io/included-namespace":"true"' in infra_txt, "Allowlisted exact-domain HNC label must stay plain"
-
-dict_map = dict(line.split(" ", 1) for line in dict_path.read_text(encoding="utf-8").splitlines() if " " in line)
-inv = {v: k for k, v in dict_map.items()}
-for key in (
-    "org-alpha.tree.hnc.x-k8s.io/depth",
-    "topology.kubernetes.io/zone",
-    "custom.k8s.io/cluster-tier",
-    "corp.internal/spread-ring",
-    "corp.internal/spread-rev",
-    "corp.internal/dedicated-pool",
-    "corp.internal/workload-group",
-):
-    assert key in inv and inv[key].startswith("k-"), f"Missing k-<32hex> dictionary entry for {key}"
-print(f"OK: 0 leaks; HNC exact-domain preserved; {sum(1 for k in dict_map if k.startswith('k-'))} hashed keys verified.")
-PY
+( set -euo pipefail
+  mode=$(stat -c '%a' /tmp/st99-dict.txt 2>/dev/null || stat -f '%Lp' /tmp/st99-dict.txt)
+  [ "$mode" = "600" ] || { echo "ERROR: expected mode 600, got $mode" >&2; exit 1; }
+  for tok in org-alpha.tree.hnc.x-k8s.io/depth org-beta.tree.hnc.x-k8s.io/depth \
+    topology.kubernetes.io/zone secret-zone-west custom.k8s.io/cluster-tier tier-gold \
+    corp.internal/pool-class tpu-alpha corp.internal/spread-ring ring-0 \
+    corp.internal/dedicated-pool alpha-reserved corp.internal/rf-injected-taint injected-val \
+    corp.internal/workload-group hnc-batch corp.internal/spread-rev rev-1 \
+    corp.internal/cohort-tag alpha-tag beta-tag; do
+    if grep -Fq "$tok" /tmp/st99-anon/infra.json /tmp/st99-anon/workflows.json /tmp/st99-anon/execution-time.json; then
+      echo "ERROR: plaintext key/value leak found: $tok" >&2; exit 1
+    fi
+  done
+  grep -Fq '"hnc.x-k8s.io/included-namespace":"true"' /tmp/st99-anon/infra.json
+  for key in org-alpha.tree.hnc.x-k8s.io/depth topology.kubernetes.io/zone \
+    custom.k8s.io/cluster-tier corp.internal/spread-ring corp.internal/spread-rev \
+    corp.internal/dedicated-pool corp.internal/workload-group; do
+    awk -v want="$key" '$2 == want && $1 ~ /^k-/ { found=1 } END { exit !found }' /tmp/st99-dict.txt
+  done
+  echo "OK: 0 leaks; HNC exact-domain preserved; $(awk '$1 ~ /^k-/ { n++ } END { print n+0 }' /tmp/st99-dict.txt) hashed keys verified."
+)
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:
 ./bin/kueue-optimizer testrunner /tmp/st99-anon --dry-run

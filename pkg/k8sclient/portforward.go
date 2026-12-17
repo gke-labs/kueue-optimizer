@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,12 +27,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -72,27 +73,13 @@ func IsLocalhostPortOpen(port int, timeout time.Duration) bool {
 		}
 	}
 
-	// 2. Bind probe with SO_REUSEADDR (+ IPV6_V6ONLY) avoids TIME_WAIT false positives
-	// while still catching non-listening bound sockets and privileged ports.
+	// 2. Bind probe with SO_REUSEADDR (+ IPV6_V6ONLY on Unix) avoids TIME_WAIT false
+	// positives while still catching non-listening bound sockets and privileged ports.
 	for _, p := range probes {
-		lc := net.ListenConfig{
-			Control: func(_, _ string, c syscall.RawConn) error {
-				var ctrlErr error
-				err := c.Control(func(fd uintptr) {
-					_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
-					if p.ipv6 {
-						_ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 1)
-					}
-				})
-				if err != nil {
-					return err
-				}
-				return ctrlErr
-			},
-		}
+		lc := listenConfigForPortProbe(p.ipv6)
 		ln, err := lc.Listen(context.Background(), p.network, p.addr)
 		if err != nil {
-			if errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, syscall.EACCES) {
+			if isBindInUseOrAccessError(err) {
 				return true
 			}
 			continue
@@ -110,13 +97,18 @@ func WaitLocalhostPortFree(ctx context.Context, port int, wait time.Duration) bo
 	}
 	deadline := time.Now().Add(wait)
 	for {
-		if !IsLocalhostPortOpen(port, 200*time.Millisecond) {
+		probeTimeout := 200 * time.Millisecond
+		if rem := time.Until(deadline); rem > 0 && rem < probeTimeout {
+			probeTimeout = rem
+		}
+		if !IsLocalhostPortOpen(port, probeTimeout) {
 			return true
 		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		if !time.Now().Before(deadline) || ctx.Err() != nil {
 			return false
 		}
-		if err := schema.SleepContext(ctx, 100*time.Millisecond); err != nil {
+		sleepDur := min(100*time.Millisecond, time.Until(deadline))
+		if err := schema.SleepContext(ctx, sleepDur); err != nil {
 			return false
 		}
 	}
@@ -265,12 +257,20 @@ func buildPodSubresourceURL(restCfg *rest.Config, namespace, podName, subresourc
 		return nil, fmt.Errorf("parse rest.Config host %q: %w", restCfg.Host, err)
 	}
 	basePath := strings.TrimRight(u.Path, "/")
+	baseRawPath := strings.TrimRight(u.EscapedPath(), "/")
 	u.Path = fmt.Sprintf(
 		"%s/api/v1/namespaces/%s/pods/%s/%s",
 		basePath,
+		namespace,
+		podName,
+		subresource,
+	)
+	u.RawPath = fmt.Sprintf(
+		"%s/api/v1/namespaces/%s/pods/%s/%s",
+		baseRawPath,
 		url.PathEscape(namespace),
 		url.PathEscape(podName),
-		subresource,
+		url.PathEscape(subresource),
 	)
 	if len(query) > 0 {
 		u.RawQuery = query.Encode()
@@ -308,26 +308,107 @@ func (b *lockedBuffer) String() string {
 	return strings.TrimSpace(b.buf.String())
 }
 
-// ServicePortForward manages an in-process SPDY Kubernetes Service port-forward
-// bound exclusively on 127.0.0.1 with zero subprocesses.
-type ServicePortForward struct {
-	mu        sync.RWMutex
-	started   bool
-	localPort int
-	stopCh    chan struct{}
-	readyCh   chan struct{}
-	doneCh    chan struct{}
-	stopOnce  sync.Once
-	fw        *portforward.PortForwarder
-	err       error
+func shouldFallbackToSPDY(err error) bool {
+	return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
 }
 
-// NewServicePortForward allocates an unstarted ServicePortForward instance.
+func newPortForwardDialer(restCfg *rest.Config, reqURL *url.URL) (httpstream.Dialer, error) {
+	transport, upgrader, err := spdy.RoundTripperFor(restCfg)
+	if err != nil {
+		return nil, fmt.Errorf("create SPDY round tripper: %w", err)
+	}
+	spdyDialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, reqURL)
+	wsDialer, wsErr := portforward.NewSPDYOverWebsocketDialer(reqURL, restCfg)
+	if wsErr != nil {
+		return spdyDialer, nil
+	}
+	return portforward.NewFallbackDialer(wsDialer, spdyDialer, shouldFallbackToSPDY), nil
+}
+
+type portForwardRunner interface {
+	ForwardPorts() error
+	GetPorts() ([]portforward.ForwardedPort, error)
+	Close()
+}
+
+type portForwarderFactory func(
+	restCfg *rest.Config,
+	reqURL *url.URL,
+	portMapping string,
+	stopCh, readyCh chan struct{},
+	outBuf, errBuf io.Writer,
+) (portForwardRunner, error)
+
+func defaultPortForwarderFactory(
+	restCfg *rest.Config,
+	reqURL *url.URL,
+	portMapping string,
+	stopCh, readyCh chan struct{},
+	outBuf, errBuf io.Writer,
+) (portForwardRunner, error) {
+	dialer, err := newPortForwardDialer(restCfg, reqURL)
+	if err != nil {
+		return nil, err
+	}
+	return portforward.NewOnAddresses(dialer, []string{"127.0.0.1"}, []string{portMapping}, stopCh, readyCh, outBuf, errBuf)
+}
+
+// ServicePortForward manages a single-use in-process Kubernetes Service port-forward
+// (WebSocket with SPDY fallback) bound exclusively on 127.0.0.1 with zero subprocesses.
+type ServicePortForward struct {
+	mu           sync.RWMutex
+	started      bool
+	running      bool
+	closed       bool
+	localPort    int
+	stopCh       chan struct{}
+	readyCh      chan struct{}
+	doneCh       chan struct{}
+	stopOnce     sync.Once
+	readyOnce    sync.Once
+	doneOnce     sync.Once
+	fw           portForwardRunner
+	err          error
+	newForwarder portForwarderFactory
+}
+
+// NewServicePortForward allocates an unstarted single-use ServicePortForward instance.
 func NewServicePortForward() *ServicePortForward {
 	return &ServicePortForward{
+		stopCh:  make(chan struct{}),
 		readyCh: make(chan struct{}),
 		doneCh:  make(chan struct{}),
 	}
+}
+
+func (p *ServicePortForward) ensureChannelsLocked() {
+	if p.stopCh == nil {
+		p.stopCh = make(chan struct{})
+	}
+	if p.readyCh == nil {
+		p.readyCh = make(chan struct{})
+	}
+	if p.doneCh == nil {
+		p.doneCh = make(chan struct{})
+	}
+}
+
+func (p *ServicePortForward) closeStop(stopCh chan struct{}) {
+	p.stopOnce.Do(func() {
+		close(stopCh)
+	})
+}
+
+func (p *ServicePortForward) closeReady(readyCh chan struct{}) {
+	p.readyOnce.Do(func() {
+		close(readyCh)
+	})
+}
+
+func (p *ServicePortForward) closeDone(doneCh chan struct{}) {
+	p.doneOnce.Do(func() {
+		close(doneCh)
+	})
 }
 
 // StartServicePortForward creates and starts an in-process Service port-forward.
@@ -347,7 +428,8 @@ func StartServicePortForward(
 
 // Start resolves the Service to a ready backing Pod, checks local port availability
 // when localPort > 0, binds 127.0.0.1:<localPort> (or an OS-assigned ephemeral port
-// when localPort == 0), and runs SPDY port-forwarding in a background goroutine.
+// when localPort == 0), and runs WebSocket/SPDY port-forwarding in a background goroutine.
+// ServicePortForward is single-use; every error exit closes Ready() and Done().
 func (p *ServicePortForward) Start(
 	ctx context.Context,
 	clientset kubernetes.Interface,
@@ -355,114 +437,127 @@ func (p *ServicePortForward) Start(
 	namespace, serviceName string,
 	localPort, remotePort int,
 ) error {
-	if localPort < 0 || localPort > 65535 {
-		return fmt.Errorf("invalid local port %d", localPort)
-	}
-	if localPort > 0 && IsLocalhostPortOpen(localPort, 250*time.Millisecond) {
-		return fmt.Errorf(
-			"local port 127.0.0.1:%d is already in use; refusing to adopt an unverified listener for service %s/%s",
-			localPort, namespace, serviceName,
-		)
-	}
-
 	p.mu.Lock()
+	p.ensureChannelsLocked()
 	if p.started {
 		p.mu.Unlock()
 		return errors.New("ServicePortForward is already started")
 	}
-	if p.readyCh == nil {
-		p.readyCh = make(chan struct{})
+	if p.closed {
+		p.mu.Unlock()
+		return errors.New("ServicePortForward is already closed")
 	}
-	stopCh := make(chan struct{})
-	doneCh := make(chan struct{})
-	p.stopCh = stopCh
-	p.doneCh = doneCh
-	p.stopOnce = sync.Once{}
 	p.started = true
+	stopCh := p.stopCh
+	readyCh := p.readyCh
+	doneCh := p.doneCh
+	factory := p.newForwarder
 	p.mu.Unlock()
 
-	resetOnError := func() {
+	if factory == nil {
+		factory = defaultPortForwarderFactory
+	}
+
+	failBeforeRun := func(err error) error {
 		p.mu.Lock()
-		p.started = false
-		p.stopCh = nil
-		p.doneCh = nil
+		if p.err == nil {
+			p.err = err
+		}
 		p.mu.Unlock()
+		p.closeStop(stopCh)
+		p.closeReady(readyCh)
+		p.closeDone(doneCh)
+		return err
+	}
+
+	if localPort < 0 || localPort > 65535 {
+		return failBeforeRun(fmt.Errorf("invalid local port %d", localPort))
+	}
+	if localPort > 0 && IsLocalhostPortOpen(localPort, 250*time.Millisecond) {
+		return failBeforeRun(fmt.Errorf(
+			"local port 127.0.0.1:%d is already in use; refusing to adopt an unverified listener for service %s/%s",
+			localPort, namespace, serviceName,
+		))
 	}
 
 	podName, podPort, err := ResolveServiceTargetPod(ctx, clientset, namespace, serviceName, remotePort)
 	if err != nil {
-		resetOnError()
-		return err
+		return failBeforeRun(err)
 	}
 
 	reqURL, err := buildPodSubresourceURL(restCfg, namespace, podName, "portforward", nil)
 	if err != nil {
-		resetOnError()
-		return err
+		return failBeforeRun(err)
 	}
 
-	transport, upgrader, err := spdy.RoundTripperFor(restCfg)
-	if err != nil {
-		resetOnError()
-		return fmt.Errorf("create SPDY round tripper: %w", err)
-	}
-
-	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, reqURL)
 	fwReadyCh := make(chan struct{})
 	outBuf := &lockedBuffer{max: 8192}
 	errBuf := &lockedBuffer{max: 8192}
 	portMapping := fmt.Sprintf("%d:%d", localPort, podPort)
 
-	fw, err := portforward.NewOnAddresses(dialer, []string{"127.0.0.1"}, []string{portMapping}, stopCh, fwReadyCh, outBuf, errBuf)
+	fw, err := factory(restCfg, reqURL, portMapping, stopCh, fwReadyCh, outBuf, errBuf)
 	if err != nil {
-		resetOnError()
-		return fmt.Errorf("create port-forwarder for %s/%s (%s): %w", namespace, serviceName, portMapping, err)
+		return failBeforeRun(fmt.Errorf("create port-forwarder for %s/%s (%s): %w", namespace, serviceName, portMapping, err))
 	}
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		fw.Close()
+		return failBeforeRun(errors.New("ServicePortForward was closed before start completed"))
+	}
 	p.fw = fw
+	p.running = true
 	p.mu.Unlock()
 
 	errCh := make(chan error, 1)
 	go func() {
-		defer close(doneCh)
+		defer p.closeDone(doneCh)
 		runErr := fw.ForwardPorts()
 		p.mu.Lock()
-		p.err = runErr
+		if p.err == nil {
+			p.err = runErr
+		}
 		p.mu.Unlock()
 		errCh <- runErr
 	}()
+
+	failAfterRun := func(err error) error {
+		p.mu.Lock()
+		if p.err == nil {
+			p.err = err
+		}
+		p.mu.Unlock()
+		p.closeReady(readyCh)
+		p.Close()
+		return err
+	}
 
 	select {
 	case <-fwReadyCh:
 		forwarded, portErr := fw.GetPorts()
 		if portErr != nil || len(forwarded) == 0 {
-			p.Close()
-			return fmt.Errorf("read bound port for %s/%s: %w", namespace, serviceName, portErr)
+			return failAfterRun(fmt.Errorf("read bound port for %s/%s: %w", namespace, serviceName, portErr))
 		}
 		boundPort := int(forwarded[0].Local)
 		if localPort > 0 && boundPort != localPort {
-			p.Close()
-			return fmt.Errorf("expected port-forward on 127.0.0.1:%d, got %d", localPort, boundPort)
+			return failAfterRun(fmt.Errorf("expected port-forward on 127.0.0.1:%d, got %d", localPort, boundPort))
 		}
 		p.mu.Lock()
 		p.localPort = boundPort
-		readyCh := p.readyCh
 		p.mu.Unlock()
-		close(readyCh)
+		p.closeReady(readyCh)
 		return nil
 
 	case runErr := <-errCh:
-		p.Close()
 		detail := errBuf.String()
 		if detail != "" {
-			return fmt.Errorf("port-forward to %s/%s (pod %s:%d) failed: %w: %s", namespace, serviceName, podName, podPort, runErr, detail)
+			return failAfterRun(fmt.Errorf("port-forward to %s/%s (pod %s:%d) failed: %w: %s", namespace, serviceName, podName, podPort, runErr, detail))
 		}
-		return fmt.Errorf("port-forward to %s/%s (pod %s:%d) failed: %w", namespace, serviceName, podName, podPort, runErr)
+		return failAfterRun(fmt.Errorf("port-forward to %s/%s (pod %s:%d) failed: %w", namespace, serviceName, podName, podPort, runErr))
 
 	case <-ctx.Done():
-		p.Close()
-		return fmt.Errorf("port-forward to %s/%s timed out or cancelled: %w", namespace, serviceName, ctx.Err())
+		return failAfterRun(fmt.Errorf("port-forward to %s/%s timed out or cancelled: %w", namespace, serviceName, ctx.Err()))
 	}
 }
 
@@ -473,27 +568,25 @@ func (p *ServicePortForward) LocalPort() int {
 	return p.localPort
 }
 
-// Ready returns a channel that is closed once the local port is bound and forwarding is active.
+// Ready returns a channel that is closed once the local port is bound and forwarding is active
+// (or when Start exits with an error or Close is called).
 func (p *ServicePortForward) Ready() <-chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.readyCh == nil {
-		p.readyCh = make(chan struct{})
-	}
+	p.ensureChannelsLocked()
 	return p.readyCh
 }
 
-// Done returns a channel that is closed when the forwarding goroutine exits.
+// Done returns a channel that is closed when the forwarding goroutine exits
+// (or immediately when an unstarted instance is closed). Always returns the same channel.
 func (p *ServicePortForward) Done() <-chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.doneCh == nil {
-		p.doneCh = make(chan struct{})
-	}
+	p.ensureChannelsLocked()
 	return p.doneCh
 }
 
-// Err returns the terminal error from ForwardPorts, if any.
+// Err returns the terminal error from Start or ForwardPorts, if any.
 func (p *ServicePortForward) Err() error {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -501,29 +594,35 @@ func (p *ServicePortForward) Err() error {
 }
 
 // Close cleanly terminates the in-process port-forward and waits briefly for socket teardown.
+// Calling Close on an unstarted instance returns immediately without blocking.
 func (p *ServicePortForward) Close() {
-	p.mu.RLock()
+	p.mu.Lock()
+	p.ensureChannelsLocked()
+	p.closed = true
+	wasRunning := p.running
 	stopCh := p.stopCh
+	readyCh := p.readyCh
 	doneCh := p.doneCh
 	fw := p.fw
-	p.mu.RUnlock()
+	p.mu.Unlock()
 
-	if stopCh != nil {
-		p.stopOnce.Do(func() {
-			close(stopCh)
-		})
-	}
-	if doneCh != nil {
-		timer := time.NewTimer(2 * time.Second)
-		select {
-		case <-doneCh:
-		case <-timer.C:
-			if fw != nil {
-				fw.Close()
-			}
+	p.closeStop(stopCh)
+	if !wasRunning {
+		p.closeReady(readyCh)
+		p.closeDone(doneCh)
+		if fw != nil {
+			fw.Close()
 		}
-		timer.Stop()
-	} else if fw != nil {
-		fw.Close()
+		return
 	}
+
+	timer := time.NewTimer(2 * time.Second)
+	select {
+	case <-doneCh:
+	case <-timer.C:
+		if fw != nil {
+			fw.Close()
+		}
+	}
+	timer.Stop()
 }

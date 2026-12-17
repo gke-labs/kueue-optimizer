@@ -45,16 +45,15 @@ type podIncarnationMut struct {
 }
 
 type parsedInfra struct {
-	NodesByName              map[string]map[string]any
-	NodeOrder                []string
-	NamespacesByName         map[string]map[string]any
+	Nodes                    *orderedMap[string, map[string]any]
+	Namespaces               *orderedMap[string, map[string]any]
 	RuntimeClassesByName     map[string]map[string]any
-	TopologiesByName         map[string]map[string]any
+	Topologies               *orderedMap[string, map[string]any]
 	FlavorsByName            map[string]map[string]any
 	CohortsByName            map[string]map[string]any
 	PriorityClassesByName    map[string]map[string]any // WorkloadPriorityClass
 	K8sPriorityClasses       map[string]map[string]any // scheduling.k8s.io/v1 PriorityClass
-	CQsByName                map[string]map[string]any
+	CQs                      *orderedMap[string, map[string]any]
 	LQsByKey                 map[schema.NamespaceNameKey]map[string]any
 	AdmissionChecksByName    map[string]map[string]any
 	MultiKueueConfigsByName  map[string]map[string]any
@@ -83,12 +82,20 @@ type parseInfraOptions struct {
 	AdmissionCheckPolicy            *chamber.ExtensionAdmissionCheckPolicy
 }
 
-func isAggregatedUnmanagedPodPayload(pl map[string]any) bool {
+func aggregatedPodCount(pl map[string]any) (int, bool) {
 	if pl == nil {
-		return false
+		return 0, false
 	}
-	iv, ok := asIntExact(pl["aggregatedPodCount"])
-	return ok && iv > 0
+	iv, ok := schema.AsInt(pl["aggregatedPodCount"])
+	if !ok || iv <= 0 {
+		return 0, false
+	}
+	return iv, true
+}
+
+func isAggregatedUnmanagedPodPayload(pl map[string]any) bool {
+	_, ok := aggregatedPodCount(pl)
+	return ok
 }
 
 func parseInfraResources(
@@ -97,20 +104,19 @@ func parseInfraResources(
 	infFile string,
 	opts parseInfraOptions,
 ) (*parsedInfra, error) {
-	nodesByName := map[string]map[string]any{}
+	nodes := newOrderedMap[string, map[string]any]()
 	nodeIdxByName := map[string]int{}
-	var nodeOrder []string
 	var scheduledInfraEvents []ScheduledInfraEvent
 	infraSeq := 0
 
-	namespacesByName := map[string]map[string]any{}
+	namespaces := newOrderedMap[string, map[string]any]()
 	runtimeClassesByName := map[string]map[string]any{}
 	k8sPriorityClasses := map[string]map[string]any{}
-	topologiesByName := map[string]map[string]any{}
+	topologies := newOrderedMap[string, map[string]any]()
 	flavorsByName := map[string]map[string]any{}
 	cohortsByName := map[string]map[string]any{}
 	priorityClassesByName := map[string]map[string]any{}
-	cqsByName := map[string]map[string]any{}
+	cqs := newOrderedMap[string, map[string]any]()
 	lqsByKey := map[schema.NamespaceNameKey]map[string]any{}
 	admissionChecksByName := map[string]map[string]any{}
 	multiKueueConfigsByName := map[string]map[string]any{}
@@ -146,7 +152,6 @@ func parseInfraResources(
 
 	simpleClusterScopedMaps := map[string]map[string]map[string]any{
 		"RuntimeClass":          runtimeClassesByName,
-		"Topology":              topologiesByName,
 		"ResourceFlavor":        flavorsByName,
 		"Cohort":                cohortsByName,
 		"WorkloadPriorityClass": priorityClassesByName,
@@ -216,13 +221,12 @@ func parseInfraResources(
 			if !exists {
 				nIdx = len(nodeIdxByName)
 				nodeIdxByName[nName] = nIdx
-				nodeOrder = append(nodeOrder, nName)
 			}
 			if inInitialWindow {
 				if evType == "Deleted" {
-					delete(nodesByName, nName)
+					nodes.Delete(nName)
 				} else {
-					nodesByName[nName] = PrepareNodeManifest(pl, nIdx)
+					nodes.Set(nName, PrepareNodeManifest(pl, nIdx))
 				}
 			} else {
 				readySt := ExtractNodeReadyStatus(pl)
@@ -244,7 +248,7 @@ func parseInfraResources(
 				return nil, err
 			}
 			if !schema.SystemNamespaces[nsName] {
-				upsertOrEnqueueInfraDoc(inInitialWindow, evType, namespacesByName, nsName,
+				upsertOrEnqueueOrderedDoc(inInitialWindow, evType, namespaces, nsName,
 					func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
 					func(doc map[string]any) {
 						enqueuePostT0Infra(evEpoch, evTSStr, evType, "Namespace", nsName, "", doc, "", false, false, false, true)
@@ -287,7 +291,19 @@ func parseInfraResources(
 				}
 			}
 
-		case "RuntimeClass", "Topology", "ResourceFlavor", "Cohort", "WorkloadPriorityClass":
+		case "Topology":
+			objName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d Topology metadata.name", infFile, idx))
+			if err != nil {
+				return nil, err
+			}
+			upsertOrEnqueueOrderedDoc(inInitialWindow, evType, topologies, objName,
+				func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
+				func(doc map[string]any) {
+					enqueuePostT0Infra(evEpoch, evTSStr, evType, "Topology", objName, "", doc, "", false, false, false, true)
+				},
+			)
+
+		case "RuntimeClass", "ResourceFlavor", "Cohort", "WorkloadPriorityClass":
 			objName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d %s metadata.name", infFile, idx, kind))
 			if err != nil {
 				return nil, err
@@ -304,7 +320,7 @@ func parseInfraResources(
 			if err != nil {
 				return nil, err
 			}
-			upsertOrEnqueueInfraDoc(inInitialWindow, evType, cqsByName, cqName,
+			upsertOrEnqueueOrderedDoc(inInitialWindow, evType, cqs, cqName,
 				func() map[string]any {
 					return prepareKueueOrNSDoc(pl, "", opts.OverrideQueueingStrategy, opts.OverrideCQFairSharingPreemption, preserveCQChecksPass1, nil)
 				},
@@ -509,7 +525,7 @@ func parseInfraResources(
 		maps.Copy(allowedACNames, extPolicy.AttachedCheckNames())
 		maps.Copy(allowedACNames, extPolicy.PreservedDefinedCheckNames())
 
-		for _, cqDoc := range cqsByName {
+		for _, cqDoc := range cqs.Values() {
 			FilterCQAdmissionChecks(cqDoc, allowedACNames)
 			if len(extPolicy.AttachRules) > 0 {
 				AttachCQAdmissionChecks(cqDoc, extPolicy.AttachRules)
@@ -526,7 +542,7 @@ func parseInfraResources(
 		}
 	}
 
-	sort.Slice(scheduledInfraEvents, func(i, j int) bool {
+	sort.SliceStable(scheduledInfraEvents, func(i, j int) bool {
 		if scheduledInfraEvents[i].TargetWallOffsetSec != scheduledInfraEvents[j].TargetWallOffsetSec {
 			return scheduledInfraEvents[i].TargetWallOffsetSec < scheduledInfraEvents[j].TargetWallOffsetSec
 		}
@@ -545,16 +561,15 @@ func parseInfraResources(
 	}
 
 	return &parsedInfra{
-		NodesByName:              nodesByName,
-		NodeOrder:                nodeOrder,
-		NamespacesByName:         namespacesByName,
+		Nodes:                    nodes,
+		Namespaces:               namespaces,
 		RuntimeClassesByName:     runtimeClassesByName,
 		K8sPriorityClasses:       k8sPriorityClasses,
-		TopologiesByName:         topologiesByName,
+		Topologies:               topologies,
 		FlavorsByName:            flavorsByName,
 		CohortsByName:            cohortsByName,
 		PriorityClassesByName:    priorityClassesByName,
-		CQsByName:                cqsByName,
+		CQs:                      cqs,
 		LQsByKey:                 lqsByKey,
 		PostT0CQNames:            postT0CQNames,
 		PostT0LQKeys:             postT0LQKeys,
@@ -568,6 +583,29 @@ func parseInfraResources(
 		MultiKueueConfigsByName:  multiKueueConfigsByName,
 		MultiKueueClustersByName: multiKueueClustersByName,
 	}, nil
+}
+
+func upsertOrEnqueueOrderedDoc[K comparable](
+	inInitialWindow bool,
+	evType string,
+	target *orderedMap[K, map[string]any],
+	key K,
+	buildDoc func() map[string]any,
+	onPostT0 func(doc map[string]any),
+) {
+	if inInitialWindow {
+		if evType == "Deleted" {
+			target.Delete(key)
+		} else {
+			target.Set(key, buildDoc())
+		}
+		return
+	}
+	var doc map[string]any
+	if evType != "Deleted" {
+		doc = buildDoc()
+	}
+	onPostT0(doc)
 }
 
 func upsertOrEnqueueInfraDoc[K comparable](

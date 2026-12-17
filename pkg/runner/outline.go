@@ -222,8 +222,8 @@ func summarizeQueueLoad(lqDocs []map[string]any, scheduled []ScheduledWorkflow) 
 		out.totalWFCPU += wCPU
 		out.totalWFMemGi += wMem
 
-		cqName := lqToCQ[schema.NamespaceNameKey{Namespace: sw.Namespace, Name: sw.LocalQueueName}]
-		if cqName == "" {
+		cqName, mapped := lqToCQ[schema.NamespaceNameKey{Namespace: sw.Namespace, Name: sw.LocalQueueName}]
+		if !mapped {
 			cqName = firstNonEmpty(sw.LocalQueueName, "<unmapped>")
 		}
 		st := out.wfStatsByCQ[cqName]

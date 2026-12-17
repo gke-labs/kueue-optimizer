@@ -109,7 +109,7 @@ func TestLeaderWorkerSetMultiGroupAggregateWorkloadState(t *testing.T) {
 
 			evs := readWorkflowEvents(t, s)
 			if len(evs) != 1 || evs[0].EventType != EventNew {
-				t.Fatalf("expected 1 New LWS event, got %+v", evs)
+				t.Fatalf("expected 1 New LWS event, got:\n%s", dumpEvents(t, evs))
 			}
 			if evs[0].WorkloadState != tc.wantState {
 				t.Errorf("LWS workloadState = %q, want %q", evs[0].WorkloadState, tc.wantState)

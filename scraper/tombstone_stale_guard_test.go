@@ -150,7 +150,7 @@ func TestTombstonePruningAndAbsentDeletedPodEviction(t *testing.T) {
 		// 6. Exactly [New, Deleted] emitted in infra.json (no duplicate Deleted).
 		evs := readInfraEvents(t, s)
 		if len(evs) != 2 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted {
-			t.Fatalf("expected strictly [New, Deleted], got %d events: %+v", len(evs), evs)
+			t.Fatalf("expected strictly [New, Deleted], got %d events:\n%s", len(evs), dumpEvents(t, evs))
 		}
 	})
 }
@@ -254,7 +254,7 @@ func TestIsSnapshotStaleRVPrecedenceAndStaleUIDRejection(t *testing.T) {
 		evs := readInfraEvents(t, s)
 		wantTypes := []EventType{EventNew, EventDeleted, EventNew, EventDeleted}
 		if len(evs) != len(wantTypes) {
-			t.Fatalf("expected strictly 4 events [New(1), Deleted(1), New(2), Deleted(2)], got %d: %+v", len(evs), evs)
+			t.Fatalf("expected strictly 4 events [New(1), Deleted(1), New(2), Deleted(2)], got %d:\n%s", len(evs), dumpEvents(t, evs))
 		}
 		for i, want := range wantTypes {
 			if evs[i].EventType != want {
@@ -284,7 +284,7 @@ func TestStaleTerminalPodSnapshotDoesNotDeleteNewerSameNamePod(t *testing.T) {
 	}
 	for _, ev := range readInfraEvents(t, s) {
 		if ev.EventType == EventDeleted {
-			t.Fatalf("unexpected EventDeleted emitted for live uid-new from stale terminal snapshot: %+v", ev)
+			t.Fatalf("unexpected EventDeleted emitted for live uid-new from stale terminal snapshot:\n%s", dumpEvents(t, ev))
 		}
 	}
 }
@@ -344,7 +344,7 @@ func TestPR28R2DelayedPodOldUIDGuards(t *testing.T) {
 		}
 	}
 	if newCount != 2 || delCount != 1 {
-		t.Errorf("expected exactly 2 New (v1, v2) and 1 Deleted (v1), got new=%d del=%d (%+v)", newCount, delCount, infraEvs)
+		t.Errorf("expected exactly 2 New (v1, v2) and 1 Deleted (v1), got new=%d del=%d:\n%s", newCount, delCount, dumpEvents(t, infraEvs))
 	}
 
 	// Scenario B: force-deleted uid-A replaced directly by uid-B (never hit Succeeded) -> uid-B
@@ -372,7 +372,7 @@ func TestPR28R2DelayedPodOldUIDGuards(t *testing.T) {
 		}
 	}
 	if delCount2 != 1 {
-		t.Errorf("expected exactly 1 EventDeleted (for replaced uid-A, none for delayed watch.Deleted), got %d (%+v)", delCount2, infraEvs2)
+		t.Errorf("expected exactly 1 EventDeleted (for replaced uid-A, none for delayed watch.Deleted), got %d:\n%s", delCount2, dumpEvents(t, infraEvs2))
 	}
 }
 
@@ -400,7 +400,7 @@ func TestStalePodWatchDeletedDoesNotClobberNewerSameNamePod(t *testing.T) {
 	}
 	for _, ev := range readInfraEvents(t, s) {
 		if ev.EventType == EventDeleted {
-			t.Fatalf("unexpected EventDeleted emitted for uid-new on stale uid-old watch.Deleted: %+v", ev)
+			t.Fatalf("unexpected EventDeleted emitted for uid-new on stale uid-old watch.Deleted:\n%s", dumpEvents(t, ev))
 		}
 	}
 }

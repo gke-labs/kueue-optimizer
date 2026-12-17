@@ -16,6 +16,7 @@ package demo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -35,7 +36,7 @@ const (
 type multiKueueRuntimeHooks struct {
 	commonDemoHooks
 	createFederation    func(topo *chamber.MultiKueueTopology, opts chamber.CreateMultiKueueFederationOptions) (*chamber.MultiKueueFederation, error)
-	deployFederation    func(ctx context.Context, fed *chamber.MultiKueueFederation, opts chamber.DeployFederationOptions) ([]string, error)
+	deployFederation    func(ctx context.Context, fed *chamber.MultiKueueFederation, opts chamber.DeployFederationOptions) (*chamber.FederationDeployResult, error)
 	cleanupChambers     func(ctx context.Context, fed *chamber.MultiKueueFederation, onlyCreated bool) []string
 	cleanupWorkloads    func(ctx context.Context, fed *chamber.MultiKueueFederation) []string
 	removeDockerTags    func(ctx context.Context, tags []string)
@@ -135,13 +136,13 @@ func ManagerUnreachableError(
 ) error {
 	if watchTimeout != nil && now.Sub(watchStart) >= *watchTimeout {
 		return fmt.Errorf(
-			"Timed out after %.0fs waiting for MultiKueue JobSets to finish (manager chamber '%s' unreachable).",
+			"timed out after %.0fs waiting for MultiKueue JobSets to finish (manager chamber '%s' unreachable)",
 			watchTimeout.Seconds(), managerNamespace,
 		)
 	}
 	if now.Sub(lastProgress) >= stallTimeout {
 		return fmt.Errorf(
-			"MultiKueue demo watch stalled for %.0fs: manager chamber '%s' remains unreachable.",
+			"watch stalled for %.0fs: MultiKueue manager chamber '%s' remains unreachable",
 			now.Sub(lastProgress).Seconds(), managerNamespace,
 		)
 	}
@@ -195,7 +196,11 @@ func executeMultiKueueLiveDemo(
 
 	// Tear down federation chambers BEFORE removing temporary shared Docker build tags.
 	defer func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		cleanTimeout := o.CleanupTimeout
+		if cleanTimeout <= 0 {
+			cleanTimeout = multiKueueCleanupTimeout(topo.WorkerCount())
+		}
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanTimeout)
 		defer cancel()
 		if shouldCleanup {
 			onlyCreated := !runSucceeded
@@ -203,7 +208,7 @@ func executeMultiKueueLiveDemo(
 			if len(errs) > 0 {
 				msg := "MultiKueue chamber cleanup failed:\n  - " + strings.Join(errs, "\n  - ")
 				if runSucceeded && retErr == nil {
-					retErr = fmt.Errorf("%s", msg)
+					retErr = errors.New(msg)
 				} else {
 					_, _ = fmt.Fprintf(stderr, "WARN: %s\n", msg)
 				}
@@ -217,10 +222,12 @@ func executeMultiKueueLiveDemo(
 	}()
 
 	if !o.SkipChamberDeploy {
-		var err error
-		builtTags, err = h.deployFederation(ctx, fed, chamber.DeployFederationOptions{
+		deployRes, err := h.deployFederation(ctx, fed, chamber.DeployFederationOptions{
 			WorkerInitialNodes: workerNodeDocs,
 		})
+		if deployRes != nil {
+			builtTags = deployRes.BuiltTags
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -339,11 +346,9 @@ func watchMultiKueueJobSets(
 		mSt := stSnap.ManagerStatus
 		if !mSt.Reachable {
 			nowT := h.now()
-			if v.WatchTimeout != nil && nowT.Sub(watchStart) >= *v.WatchTimeout {
-				return 0, fmt.Errorf(
-					"Timed out after %.0fs waiting for MultiKueue JobSets to finish (manager chamber '%s' unreachable).",
-					v.WatchTimeout.Seconds(), topo.ManagerNamespace,
-				)
+			// Before attempting a potentially slow reconnect, fail fast if watchTimeout already elapsed.
+			if err := ManagerUnreachableError(nowT, watchStart, v.WatchTimeout, nowT, stallTimeout, topo.ManagerNamespace); err != nil {
+				return 0, err
 			}
 			_, _ = fmt.Fprintf(stdout, "  [MultiKueue] Manager chamber '%s' unreachable; reconnecting port-forward...\n", topo.ManagerNamespace)
 			reconnectOK := false
@@ -439,14 +444,14 @@ func watchMultiKueueJobSets(
 			lastProgress = nowT
 		} else if nowT.Sub(lastProgress) >= stallTimeout {
 			return 0, fmt.Errorf(
-				"MultiKueue demo watch stalled for %.0fs with %d/%d JobSets completed, 0 running worker pods, and %d/%d reachable worker(s).",
+				"watch stalled for %.0fs with %d/%d JobSets completed, 0 running worker pods, and %d/%d reachable worker(s)",
 				nowT.Sub(lastProgress).Seconds(), doneCount, jobSetCount, len(stSnap.WorkerStatuses), topo.WorkerCount(),
 			)
 		}
 
 		if v.WatchTimeout != nil && nowT.Sub(watchStart) >= *v.WatchTimeout {
 			return 0, fmt.Errorf(
-				"Timed out after %.0fs waiting for MultiKueue JobSets to finish (%d/%d completed).",
+				"timed out after %.0fs waiting for MultiKueue JobSets to finish (%d/%d completed)",
 				v.WatchTimeout.Seconds(), doneCount, jobSetCount,
 			)
 		}

@@ -185,7 +185,9 @@ func startMultiKueueScrapers(ctx context.Context, opts TestrunnerOptions, federa
 	clusterItems := mkBundle.ClusterBundles()
 	var scrapers []*ScraperProcessHandle
 	cleanupOnErr := func() {
-		StopClusterScrapers(scrapers, 0, 15*time.Second)
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		StopClusterScrapers(stopCtx, scrapers, 0, 15*time.Second)
 	}
 	for _, nb := range clusterItems {
 		cMgr := federation.Workers[nb.ClusterKey]
@@ -252,7 +254,14 @@ func hotSwapReusedChambersKueueImage(ctx context.Context, opts TestrunnerOptions
 		targetTag = "adhoc"
 		builtTags = append(builtTags, localTag)
 	}
-	defer chamber.RemoveLocalDockerTags(ctx, builtTags)
+	defer func() {
+		if len(builtTags) == 0 {
+			return
+		}
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer rmCancel()
+		chamber.RemoveLocalDockerTags(rmCtx, builtTags)
+	}()
 
 	// Restore any worker apiserver scaled to 0 by a prior --no-cleanup run before Kueue rollout.
 	workerMgrs := federation.OrderedWorkers()
@@ -304,10 +313,10 @@ func reportMultiKueueMetrics(
 	allMgrs := federation.AllManagers()
 	var scrapeEndMu sync.Mutex
 	queryEnd := replayResult.EndEpoch
-	runParallel(len(allMgrs), len(allMgrs), func(i int) {
+	runParallel(ctx, len(allMgrs), len(allMgrs), func(c context.Context, i int) {
 		m := allMgrs[i]
-		if port, err := m.EnsurePrometheusConnection(ctx, 30*time.Second); err == nil && port > 0 {
-			if ts, err := m.WaitForPrometheusScrape(ctx, replayResult.EndEpoch); err == nil && float64(ts) > 0 {
+		if port, err := m.EnsurePrometheusConnection(c, 30*time.Second); err == nil && port > 0 {
+			if ts, err := m.WaitForPrometheusScrape(c, replayResult.EndEpoch); err == nil && float64(ts) > 0 {
 				scrapeEndMu.Lock()
 				if float64(ts) > queryEnd {
 					queryEnd = float64(ts)
@@ -326,8 +335,8 @@ func reportMultiKueueMetrics(
 			KubeconfigPath:   ow.Manager.KubeconfigPath,
 			Snapshot:         preCollected[wName],
 		}
-		if ow.Manager.PrometheusPort > 0 {
-			wt.PrometheusURL = fmt.Sprintf("http://127.0.0.1:%d", ow.Manager.PrometheusPort)
+		if promPort := ow.Manager.EffectivePrometheusPort(); promPort > 0 {
+			wt.PrometheusURL = fmt.Sprintf("http://127.0.0.1:%d", promPort)
 		}
 		workerTargets = append(workerTargets, wt)
 	}

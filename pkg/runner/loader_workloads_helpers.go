@@ -16,6 +16,7 @@ package runner
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
@@ -76,8 +77,7 @@ type workflowIncarnation struct {
 	PendingNotAdmitted   *pendingNotAdmitted
 	DeletedEpoch         *float64
 	DeletedTSStr         string
-	MemberObjs           map[string]map[string]any
-	MemberOrder          []string
+	MemberObjs           *orderedMap[string, map[string]any]
 	ReadyReplicas        *int
 	LastSpecDigest       string
 	LastPreparedManifest map[string]any
@@ -184,7 +184,7 @@ func buildScheduledWorkflowItem(p buildScheduledWorkflowParams) ScheduledWorkflo
 }
 
 func sortScheduledWorkflows(items []ScheduledWorkflow) {
-	sort.Slice(items, func(i, j int) bool {
+	sort.SliceStable(items, func(i, j int) bool {
 		ri := roundTo(items[i].TargetWallOffsetSec, 6)
 		rj := roundTo(items[j].TargetWallOffsetSec, 6)
 		if ri != rj {
@@ -311,7 +311,7 @@ func extractDeploymentTemplateHash(manifest map[string]any) string {
 	return asString(asMap(asMap(asMap(asMap(manifest["spec"])["template"])["metadata"])["annotations"])["kueue-optimizer.gke.io/template-hash"])
 }
 
-func deploymentSpecDigest(manifest map[string]any) string {
+func deploymentSpecDigest(manifest map[string]any) (string, error) {
 	meta := asMap(manifest["metadata"])
 	labels := map[string]string{}
 	for k, v := range asMap(meta["labels"]) {
@@ -332,12 +332,15 @@ func deploymentSpecDigest(manifest map[string]any) string {
 	if spec == nil {
 		spec = map[string]any{}
 	}
-	raw, _ := json.Marshal(map[string]any{
+	raw, err := json.Marshal(map[string]any{
 		"annotations": anns,
 		"labels":      labels,
 		"spec":        spec,
 	})
-	return string(raw)
+	if err != nil {
+		return "", fmt.Errorf("marshal deployment spec digest: %w", err)
+	}
+	return string(raw), nil
 }
 
 func classifyDeploymentSpecUpdate(prevManifest, newManifest map[string]any, explicitTypes any) []string {
@@ -353,8 +356,14 @@ func classifyDeploymentSpecUpdate(prevManifest, newManifest map[string]any, expl
 	}
 	prevPaused := asBool(prevSpec["paused"])
 	newPaused := asBool(newSpec["paused"])
-	tplChanged := !reflect.DeepEqual(asMap(prevSpec["template"]), asMap(newSpec["template"]))
-	stratChanged := !reflect.DeepEqual(asMap(prevSpec["strategy"]), asMap(newSpec["strategy"]))
+	normMap := func(v any) map[string]any {
+		if m := asMap(v); m != nil {
+			return m
+		}
+		return map[string]any{}
+	}
+	tplChanged := !reflect.DeepEqual(normMap(prevSpec["template"]), normMap(newSpec["template"]))
+	stratChanged := !reflect.DeepEqual(normMap(prevSpec["strategy"]), normMap(newSpec["strategy"]))
 
 	var inferred []string
 	if newRep > prevRep {

@@ -274,7 +274,7 @@ func TestPR28WatchReliabilityRelistAndNegativeRSCache(t *testing.T) {
 		}
 	}
 	if newCount != 2 {
-		t.Errorf("expected 2 Pod New events across v1 -> Succeeded -> recreated v2 with new UID, got %d (%+v)", newCount, podEvs)
+		t.Errorf("expected 2 Pod New events across v1 -> Succeeded -> recreated v2 with new UID, got %d:\n%s", newCount, dumpEvents(t, podEvs))
 	}
 }
 
@@ -478,7 +478,7 @@ func TestPR32NominationWithdrawalAndPeriodicScrapeBackoff(t *testing.T) {
 		wfEvs := readWorkflowEvents(t, s)
 		lastWf := wfEvs[len(wfEvs)-1]
 		if lastWf.EventType != EventUpdate || len(lastWf.Payload.NominatedClusterNames) != 0 {
-			t.Errorf("expected synthetic Update without nominations after withdrawal, got %+v", lastWf)
+			t.Errorf("expected synthetic Update without nominations after withdrawal, got:\n%s", dumpEvents(t, lastWf))
 		}
 
 		// A later Pod event must not copy stale nominations back from the Workload state.

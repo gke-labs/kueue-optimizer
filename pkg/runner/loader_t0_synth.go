@@ -62,7 +62,7 @@ func bootstrapInitialDeployment(
 		depIsTAS = psGroupsDep[0].IsTAS
 	}
 
-	cqDocDep := pi.CQsByName[cqName]
+	cqDocDep := pi.CQs.Get(cqName)
 	var scrapedPSAs []map[string]any
 	if cand.ExecInfo != nil {
 		scrapedPSAs = cand.ExecInfo.PodSetAssignments
@@ -106,10 +106,8 @@ func bootstrapInitialDeployment(
 
 	flavorsCopy := make(map[string]map[string]any, len(pi.FlavorsByName))
 	maps.Copy(flavorsCopy, pi.FlavorsByName)
-	toposCopy := make(map[string]map[string]any, len(pi.TopologiesByName))
-	maps.Copy(toposCopy, pi.TopologiesByName)
-	nodesCopy := make(map[string]map[string]any, len(pi.NodesByName))
-	maps.Copy(nodesCopy, pi.NodesByName)
+	toposCopy := pi.Topologies.CloneMap()
+	nodesCopy := pi.Nodes.CloneMap()
 
 	return InitialDeploymentBootstrap{
 		Namespace:                cand.Namespace,
@@ -185,7 +183,7 @@ func synthesizeMissingT0Pods(
 		return outPods, nil
 	}
 
-	cqDocTmp := pi.CQsByName[cqName]
+	cqDocTmp := pi.CQs.Get(cqName)
 	var scrapedPSAs []map[string]any
 	if cand.ExecInfo != nil {
 		scrapedPSAs = cand.ExecInfo.PodSetAssignments
@@ -193,6 +191,12 @@ func synthesizeMissingT0Pods(
 	flvDocDefault := resolveCandidateFlavorDoc(cqDocTmp, pi, scrapedPSAs, "")
 
 	allowedTADomains := map[string]map[string]bool{}
+	addTADomain := func(lvlKey, val string) {
+		if allowedTADomains[lvlKey] == nil {
+			allowedTADomains[lvlKey] = map[string]bool{}
+		}
+		allowedTADomains[lvlKey][val] = true
+	}
 	for _, sPSA := range scrapedPSAs {
 		taObj := asMap(sPSA["topologyAssignment"])
 		if taObj == nil {
@@ -216,17 +220,14 @@ func synthesizeMissingT0Pods(
 					continue
 				}
 				lvlKey := taLevels[lIdx]
-				if allowedTADomains[lvlKey] == nil {
-					allowedTADomains[lvlKey] = map[string]bool{}
-				}
 				if lvObj["universal"] != nil {
-					allowedTADomains[lvlKey][asString(lvObj["universal"])] = true
+					addTADomain(lvlKey, asString(lvObj["universal"]))
 				}
 				if indiv := asMap(lvObj["individual"]); indiv != nil {
 					pfx := asString(indiv["prefix"])
 					sfx := asString(indiv["suffix"])
 					for _, rt := range asSlice(indiv["roots"]) {
-						allowedTADomains[lvlKey][pfx+asString(rt)+sfx] = true
+						addTADomain(lvlKey, pfx+asString(rt)+sfx)
 					}
 				}
 			}

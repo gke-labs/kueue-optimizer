@@ -51,7 +51,7 @@ func runUpstreamManifestsCmd(ctx context.Context, args []string, stdout, stderr 
 
 func runUpstreamSetNamespace(_ context.Context, args []string, stdout, stderr io.Writer) int {
 	deployDir, namespace, scrapeInterval := "", "", ""
-	fs := newFlagSet("upstream-manifests set-namespace", io.Discard)
+	fs := newFlagSet("upstream-manifests set-namespace")
 	fs.StringVar(&deployDir, "deploy-dir", "", "Path to deploy directory containing base/ and overlays/ (required)")
 	fs.StringVar(&namespace, "namespace", "", "Target RFC 1123 DNS-label namespace (required)")
 	fs.StringVar(&scrapeInterval, "scrape-interval", "", "Optional Prometheus scrape interval override")
@@ -69,7 +69,7 @@ func runUpstreamSetNamespace(_ context.Context, args []string, stdout, stderr io
 
 func runUpstreamPatchKWOKConfig(_ context.Context, args []string, stdout, stderr io.Writer) int {
 	configPath := ""
-	fs := newFlagSet("upstream-manifests patch-kwok-config", io.Discard)
+	fs := newFlagSet("upstream-manifests patch-kwok-config")
 	fs.StringVar(&configPath, "config-path", "", "Path to kwok.yaml config file (required)")
 
 	const usage = "Usage:\n  kueue-optimizer upstream-manifests patch-kwok-config --config-path <path>"
@@ -87,7 +87,7 @@ func runUpstreamRenderKWOKNodes(_ context.Context, args []string, stdout, stderr
 	nodeCount, nodeCPU, nodeMemGB := 0, 0, 0
 	outPath := ""
 
-	fs := newFlagSet("upstream-manifests render-kwok-nodes", io.Discard)
+	fs := newFlagSet("upstream-manifests render-kwok-nodes")
 	fs.IntVar(&nodeCount, "node-count", 0, "Number of simulated KWOK nodes (0..256, required)")
 	fs.IntVar(&nodeCPU, "node-cpu", 0, "CPUs per KWOK node (> 0, required)")
 	fs.IntVar(&nodeMemGB, "node-memory-gb", 0, "Memory in GiB per KWOK node (> 0, required)")
@@ -116,7 +116,7 @@ func runUpstreamRenderKWOKNodes(_ context.Context, args []string, stdout, stderr
 
 func runUpstreamUpdateKWOKHeartbeat(_ context.Context, args []string, stdout, stderr io.Writer) int {
 	stagesPath, heartbeatPath := "", ""
-	fs := newFlagSet("upstream-manifests update-kwok-heartbeat", io.Discard)
+	fs := newFlagSet("upstream-manifests update-kwok-heartbeat")
 	fs.StringVar(&stagesPath, "stages-path", "", "Path to kwok-stages.yaml to update in place (required)")
 	fs.StringVar(&heartbeatPath, "heartbeat-path", "", "Path to upstream heartbeat-with-lease YAML (defaults to stdin; '-' = stdin)")
 
@@ -145,7 +145,7 @@ func runUpstreamUpdateKWOKHeartbeat(_ context.Context, args []string, stdout, st
 
 func runUpstreamTransformKueue(_ context.Context, args []string, stdout, stderr io.Writer) int {
 	var opts chamber.TransformKueueOptions
-	fs := newFlagSet("upstream-manifests transform-kueue", io.Discard)
+	fs := newFlagSet("upstream-manifests transform-kueue")
 	req := bindTransformManifestFlags(
 		fs,
 		&opts.RawManifestPath, &opts.CABundle, &opts.ExternalName,
@@ -171,7 +171,7 @@ func runUpstreamTransformKueue(_ context.Context, args []string, stdout, stderr 
 
 func runUpstreamTransformJobSet(_ context.Context, args []string, stdout, stderr io.Writer) int {
 	var opts chamber.TransformJobSetOptions
-	fs := newFlagSet("upstream-manifests transform-jobset", io.Discard)
+	fs := newFlagSet("upstream-manifests transform-jobset")
 	req := bindTransformManifestFlags(
 		fs,
 		&opts.RawManifestPath, &opts.CABundle, &opts.ExternalName,

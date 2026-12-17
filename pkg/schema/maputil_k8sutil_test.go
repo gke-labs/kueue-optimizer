@@ -249,10 +249,10 @@ func TestRunBoundedAndSleepContext(t *testing.T) {
 		t.Fatalf("empty RunBounded: %v", err)
 	}
 
-	// Concurrency ceiling + deterministic error order.
+	// Concurrency ceiling on healthy items.
 	items := []int{0, 1, 2, 3, 4, 5, 6, 7}
 	var inFlight, maxInFlight atomic.Int32
-	err := RunBounded(ctx, items, 3, func(_ context.Context, n int) error {
+	if err := RunBounded(ctx, items, 3, func(_ context.Context, _ int) error {
 		cur := inFlight.Add(1)
 		for {
 			prev := maxInFlight.Load()
@@ -262,21 +262,71 @@ func TestRunBoundedAndSleepContext(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 		inFlight.Add(-1)
-		if n == 2 || n == 6 {
-			return fmt.Errorf("err-%d", n)
-		}
 		return nil
-	})
-	if err == nil {
-		t.Fatal("expected aggregated errors from RunBounded")
+	}); err != nil {
+		t.Fatalf("healthy RunBounded returned error: %v", err)
 	}
 	if maxInFlight.Load() > 3 {
 		t.Errorf("max concurrency = %d, exceeded maxWorkers=3", maxInFlight.Load())
 	}
-	errStr := err.Error()
-	idx2, idx6 := strings.Index(errStr, "err-2"), strings.Index(errStr, "err-6")
-	if idx2 < 0 || idx6 < 0 || idx2 >= idx6 {
-		t.Errorf("expected deterministic error ordering err-2 before err-6, got: %q", errStr)
+
+	// Sequential fail-fast stops on first failure.
+	var seqCalls atomic.Int32
+	seqErr := RunBounded(ctx, []int{0, 1, 2, 3}, 1, func(_ context.Context, n int) error {
+		seqCalls.Add(1)
+		if n == 1 {
+			return fmt.Errorf("seq-err-%d", n)
+		}
+		return nil
+	})
+	if seqErr == nil || seqErr.Error() != "seq-err-1" || seqCalls.Load() != 2 {
+		t.Fatalf("sequential fail-fast: err=%v calls=%d, want seq-err-1 and 2 calls", seqErr, seqCalls.Load())
+	}
+
+	// Concurrent fail-fast cancels in-flight context and skips remaining items.
+	var concCalls atomic.Int32
+	failFastErr := RunBounded(ctx, make([]int, 100), 2, func(runCtx context.Context, _ int) error {
+		n := concCalls.Add(1)
+		if n == 1 {
+			return errors.New("boom-first")
+		}
+		<-runCtx.Done()
+		return runCtx.Err()
+	})
+	if failFastErr == nil || !strings.Contains(failFastErr.Error(), "boom-first") {
+		t.Fatalf("concurrent fail-fast err = %v, want boom-first", failFastErr)
+	}
+	if strings.Contains(failFastErr.Error(), context.Canceled.Error()) {
+		t.Errorf("secondary context.Canceled from internal fail-fast should be filtered out, got: %v", failFastErr)
+	}
+	if concCalls.Load() >= 10 {
+		t.Errorf("fail-fast ran too many items: %d", concCalls.Load())
+	}
+
+	// Deterministic error order + cap at maxBoundedJoinedErrors when >5 workers fail simultaneously.
+	const simultaneous = 8
+	readyCh := make(chan struct{})
+	var arrived atomic.Int32
+	capErr := RunBounded(ctx, []int{0, 1, 2, 3, 4, 5, 6, 7}, simultaneous, func(_ context.Context, n int) error {
+		if arrived.Add(1) == simultaneous {
+			close(readyCh)
+		}
+		<-readyCh
+		return fmt.Errorf("err-%d", n)
+	})
+	if capErr == nil {
+		t.Fatal("expected capped error from RunBounded")
+	}
+	errStr := capErr.Error()
+	idx0, idx4 := strings.Index(errStr, "err-0"), strings.Index(errStr, "err-4")
+	if idx0 < 0 || idx4 < 0 || idx0 >= idx4 {
+		t.Errorf("expected deterministic ordering err-0 before err-4, got: %q", errStr)
+	}
+	if !strings.Contains(errStr, "... and 3 more error(s)") {
+		t.Errorf("expected capped error suffix '... and 3 more error(s)', got: %q", errStr)
+	}
+	if strings.Contains(errStr, "err-7") {
+		t.Errorf("expected err-7 to be omitted by cap, got: %q", errStr)
 	}
 
 	// Context cancellation in RunBounded.

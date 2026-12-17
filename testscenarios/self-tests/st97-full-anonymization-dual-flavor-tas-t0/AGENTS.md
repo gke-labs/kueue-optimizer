@@ -140,54 +140,28 @@ rm -rf /tmp/st97-anon /tmp/st97-dict.txt
   --scrape-dictionary-file /tmp/st97-dict.txt | tee /tmp/st97-orig.log
 
 # 2. Verify zero plaintext leaks, per-node unmanaged aggregate in 'infra-pods', anonymized flavors/nodes/topology, and dictionary:
-python3 - <<'PY'
-import json
-from pathlib import Path
-leaked_tokens = [
-    "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
-    "lq-vision-jobs", "lq-etl-jobs", "tenant-vision-tas", "tenant-cpu-batch",
-    "tas-7level-tree", "kwok-node-",
-    "pg-t0-vision-0", "bg-monitor-agent-0", "vis-train-0", "vis-train-1",
-    "etl-batch-0", "rj-vit-trainer", "maya-vision", "vision-lab",
-    "foundation-vit-v3", "liam-data", "data-platform", "clickstream-etl",
-]
-infra_txt = Path("/tmp/st97-anon/infra.json").read_text(encoding="utf-8")
-wf_txt = Path("/tmp/st97-anon/workflows.json").read_text(encoding="utf-8")
-exec_txt = Path("/tmp/st97-anon/execution-time.json").read_text(encoding="utf-8")
-all_txt = "\n".join((infra_txt, wf_txt, exec_txt))
-leaks = [t for t in leaked_tokens if t in all_txt]
-assert not leaks, f"Plaintext leak(s) found: {leaks}"
-infra_recs = [json.loads(line) for line in infra_txt.splitlines() if line.strip()]
-node_names = {
-    rec["payload"]["metadata"]["name"]
-    for rec in infra_recs
-    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "Node"
-}
-agg_pods = [
-    rec["payload"]
-    for rec in infra_recs
-    if rec.get("eventType") == "New"
-    and rec.get("payload", {}).get("kind") == "Pod"
-    and rec.get("payload", {}).get("namespace") == "infra-pods"
-    and str(rec.get("payload", {}).get("name", "")).startswith("unmanaged-pods-")
-]
-assert agg_pods, "Expected per-node unmanaged-pods-<hashed-node> aggregate in plaintext infra-pods!"
-assert any(
-    p.get("aggregatedPodCount") == 1
-    and p.get("placement") in node_names
-    and p.get("name") == f"unmanaged-pods-{p.get('placement')}"
-    for p in agg_pods
-), f"Unexpected unmanaged-pods aggregate payload(s): {agg_pods}"
-dict_lines = Path("/tmp/st97-dict.txt").read_text(encoding="utf-8").splitlines()
-mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {
-    "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
-    "tenant-vision-tas", "tas-7level-tree", "kwok-node-0", "kwok-node-7",
-} <= mapped
-assert "infra-pods" not in mapped, "Preserved system namespace infra-pods should not be anonymized"
-assert "bg-monitor-agent-0" not in mapped, "Out-of-scope infra-pods pod is aggregated per node, not hashed into dictionary"
-print(f"OK: 0 leaks; infra-pods unmanaged-pods-* aggregate verified; dictionary has {len(dict_lines)} mappings.")
-PY
+( set -euo pipefail
+  for tok in rf-tpu-tas rf-cpu-gen4 cq-vision-tas cq-cpu-etl \
+    lq-vision-jobs lq-etl-jobs tenant-vision-tas tenant-cpu-batch \
+    tas-7level-tree kwok-node- pg-t0-vision-0 bg-monitor-agent-0 \
+    vis-train-0 vis-train-1 etl-batch-0 rj-vit-trainer maya-vision \
+    vision-lab foundation-vit-v3 liam-data data-platform clickstream-etl; do
+    if grep -Fq "$tok" /tmp/st97-anon/infra.json /tmp/st97-anon/workflows.json /tmp/st97-anon/execution-time.json; then
+      echo "ERROR: plaintext leak found: $tok" >&2; exit 1
+    fi
+  done
+  jq -se '
+    ([.[] | select(.eventType=="New" and .payload.kind=="Node") | .payload.metadata.name]) as $nodes |
+    any(.[] | select(.eventType=="New" and .payload.kind=="Pod" and .payload.namespace=="infra-pods") | .payload;
+      .aggregatedPodCount == 1 and (.placement as $p | ($nodes | index($p)) != null) and .name == ("unmanaged-pods-" + .placement))
+  ' /tmp/st97-anon/infra.json > /dev/null
+  for orig in rf-tpu-tas rf-cpu-gen4 cq-vision-tas cq-cpu-etl \
+    tenant-vision-tas tas-7level-tree kwok-node-0 kwok-node-7; do
+    awk -v want="$orig" '$2 == want { found=1 } END { exit !found }' /tmp/st97-dict.txt
+  done
+  awk '$2 == "infra-pods" || $2 == "bg-monitor-agent-0" { bad=1 } END { exit bad }' /tmp/st97-dict.txt
+  echo "OK: 0 leaks; infra-pods unmanaged-pods-* aggregate verified; dictionary has $(wc -l < /tmp/st97-dict.txt) mappings."
+)
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:
 ./bin/kueue-optimizer testrunner /tmp/st97-anon --no-skip-initial-offset --dry-run

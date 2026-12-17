@@ -359,10 +359,12 @@ func ComputeHistogramDeltasByGroup(
 	var allSeriesMaps []map[float64]float64
 	allLESet := make(map[float64]struct{})
 
-	for gkey, seriesDict := range groupSeriesBuckets {
+	for _, gkey := range slices.Sorted(maps.Keys(groupSeriesBuckets)) {
+		seriesDict := groupSeriesBuckets[gkey]
 		gMaps := make([]map[float64]float64, 0, len(seriesDict))
 		gLESet := make(map[float64]struct{})
-		for _, leMap := range seriesDict {
+		for _, rawID := range slices.Sorted(maps.Keys(seriesDict)) {
+			leMap := seriesDict[rawID]
 			gMaps = append(gMaps, leMap)
 			for leVal := range leMap {
 				gLESet[leVal] = struct{}{}
@@ -444,7 +446,7 @@ func ReportHistogram(
 			if diff > 0 {
 				leLabel := "+Inf"
 				if !math.IsInf(b.Upper, 0) {
-					leLabel = fmt.Sprintf("%gs", b.Upper)
+					leLabel = fmt.Sprintf("%.6gs", b.Upper)
 				}
 				nonEmptyBins = append(nonEmptyBins, fmt.Sprintf("<=%s:%d", leLabel, diff))
 			}

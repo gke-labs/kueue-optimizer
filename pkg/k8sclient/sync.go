@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -32,7 +33,39 @@ const (
 	initialPodSelectorKey   = "kueue-optimizer.gke.io/initial-pod"
 	kueueExcludeLabelKey    = "kueue.x-k8s.io/exclude"
 	kueueAdmissionManager   = "kueue-admission"
+	maxPollRequestTimeout   = 15 * time.Second
 )
+
+func pollRequestContextAndOpts(parentCtx context.Context, deadline time.Time) (context.Context, context.CancelFunc, RequestOptions, bool) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		return nil, func() {}, RequestOptions{}, false
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil, func() {}, RequestOptions{}, false
+	}
+	reqCtx, cancel := context.WithDeadline(parentCtx, deadline)
+	opts := DefaultRequestOptions()
+	opts.Timeout = min(remaining, maxPollRequestTimeout)
+	return reqCtx, cancel, opts, true
+}
+
+func sleepPollStep(ctx context.Context, step time.Duration, deadline time.Time) (done bool, err error) {
+	if ctx != nil && ctx.Err() != nil {
+		return true, ctx.Err()
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return true, nil
+	}
+	if err := schema.SleepContext(ctx, min(step, remaining)); err != nil {
+		return true, err
+	}
+	return false, nil
+}
 
 // WaitForCRDs polls the virtual apiserver until every CRD in requiredCRDs reports Established=True.
 func (c *ChamberClient) WaitForCRDs(ctx context.Context, requiredCRDs []string, timeout time.Duration) error {
@@ -54,7 +87,15 @@ func (c *ChamberClient) WaitForCRDs(ctx context.Context, requiredCRDs []string, 
 	var lastEstablished map[string]struct{}
 
 	for {
-		items, err := c.ListItems(ctx, "/apis/apiextensions.k8s.io/v1/customresourcedefinitions", DefaultRequestOptions())
+		reqCtx, cancel, opts, ok := pollRequestContextAndOpts(ctx, deadline)
+		if !ok {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			break
+		}
+		items, err := c.ListItems(reqCtx, "/apis/apiextensions.k8s.io/v1/customresourcedefinitions", opts)
+		cancel()
 		if err == nil {
 			established := make(map[string]struct{}, len(items))
 			for _, item := range items {
@@ -68,11 +109,12 @@ func (c *ChamberClient) WaitForCRDs(ctx context.Context, requiredCRDs []string, 
 				return nil
 			}
 		}
-		if time.Now().After(deadline) {
-			break
+		done, sleepErr := sleepPollStep(ctx, step, deadline)
+		if sleepErr != nil {
+			return sleepErr
 		}
-		if err := schema.SleepContext(ctx, step); err != nil {
-			return err
+		if done {
+			break
 		}
 	}
 
@@ -109,8 +151,11 @@ func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Contex
 		if err != nil {
 			return err
 		}
-		if status != http.StatusOK || len(raw) == 0 {
+		if status == http.StatusNotFound {
 			continue
+		}
+		if status != http.StatusOK || len(raw) == 0 {
+			return c.buildAPIError(ctx, "GET", target.path, status, raw, nil)
 		}
 		var obj map[string]any
 		if err := json.Unmarshal(raw, &obj); err != nil {
@@ -226,14 +271,15 @@ func (c *ChamberClient) ClearWorkloadNamespace(ctx context.Context, workloadNS s
 	if ns == "" {
 		ns = c.WorkloadNamespace()
 	}
+	escNS := url.PathEscape(ns)
 	collections := []string{
-		fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", ns),
-		fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", ns),
-		fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets", ns),
-		fmt.Sprintf("/apis/apps/v1/namespaces/%s/replicasets", ns),
-		fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs", ns),
-		fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", ns),
-		fmt.Sprintf("/api/v1/namespaces/%s/pods", ns),
+		fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", escNS),
+		fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", escNS),
+		fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets", escNS),
+		fmt.Sprintf("/apis/apps/v1/namespaces/%s/replicasets", escNS),
+		fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs", escNS),
+		fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", escNS),
+		fmt.Sprintf("/api/v1/namespaces/%s/pods", escNS),
 	}
 	for _, colPath := range collections {
 		if err := c.DeleteCollection(ctx, colPath, false); err != nil {
@@ -304,8 +350,25 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 	lastLQs := make(map[[2]string]map[string]any)
 
 	for {
-		cqItems, cqErr := c.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", DefaultRequestOptions())
-		lqItems, lqErr := c.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/localqueues", DefaultRequestOptions())
+		reqCtx, cancel, opts, ok := pollRequestContextAndOpts(ctx, deadline)
+		if !ok {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			break
+		}
+		cqItems, cqErr := c.ListItems(reqCtx, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", opts)
+		var lqItems []map[string]any
+		var lqErr error
+		if cqErr == nil {
+			if rem := time.Until(deadline); rem > 0 {
+				opts.Timeout = min(rem, maxPollRequestTimeout)
+				lqItems, lqErr = c.ListItems(reqCtx, "/apis/kueue.x-k8s.io/v1beta2/localqueues", opts)
+			} else {
+				lqErr = context.DeadlineExceeded
+			}
+		}
+		cancel()
 		if cqErr == nil && lqErr == nil {
 			lastCQs = make(map[string]map[string]any, len(cqItems))
 			activeCQs := make(map[string]struct{}, len(cqItems))
@@ -322,7 +385,7 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 			for _, it := range lqItems {
 				ns := schema.MetaNamespace(it)
 				if ns == "" {
-					ns = "default"
+					ns = defaultNS
 				}
 				key := [2]string{ns, schema.MetaName(it)}
 				lastLQs[key] = it
@@ -336,11 +399,12 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 			}
 		}
 
-		if time.Now().After(deadline) {
-			break
+		done, sleepErr := sleepPollStep(ctx, step, deadline)
+		if sleepErr != nil {
+			return sleepErr
 		}
-		if err := schema.SleepContext(ctx, step); err != nil {
-			return err
+		if done {
+			break
 		}
 	}
 

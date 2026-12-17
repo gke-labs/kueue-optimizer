@@ -39,10 +39,10 @@ if [[ "${PROMETHEUS_SCRAPE_INTERVAL}" =~ ^[0-9]+$ ]]; then
   PROMETHEUS_SCRAPE_INTERVAL="${PROMETHEUS_SCRAPE_INTERVAL}s"
 fi
 
+# Always rebuild the unified Go CLI so source changes are never shadowed by a stale binary.
+(cd "${ROOT_DIR}" && go build -o ./bin/kueue-optimizer ./cmd/kueue-optimizer)
+
 run_upstream_manifests() {
-  if [[ ! -x "${ROOT_DIR}/bin/kueue-optimizer" ]]; then
-    (cd "${ROOT_DIR}" && go build -o ./bin/kueue-optimizer ./cmd/kueue-optimizer)
-  fi
   "${ROOT_DIR}/bin/kueue-optimizer" upstream-manifests "$@"
 }
 

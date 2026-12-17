@@ -72,7 +72,10 @@ func fmtSubsetDur(subset []*ParsedWorkload) string {
 	return fmt.Sprintf("`%.0fs / %.0fs / %.0fs / %.0fs`", dSt.P50, dSt.Avg, dSt.P90, dSt.P99)
 }
 
-func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals, plan5m, plan10m *TargetWindowPlan, testrunnerCmd string) []string {
+func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals, plan5m, plan10m *TargetWindowPlan, testrunnerCmd, testrunnerLabel string) []string {
+	if testrunnerLabel == "" {
+		testrunnerLabel = DefaultTestrunnerLabel
+	}
 	md := []string{
 		"---",
 		"",
@@ -145,7 +148,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 	}
 	md = append(md,
 		"",
-		"#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)",
+		fmt.Sprintf("#### Part 3 — Recommended `%s` Settings for `100%%` Saturation in `5m` (`300s`) & `10m` (`600s`)", testrunnerLabel),
 		"",
 	)
 

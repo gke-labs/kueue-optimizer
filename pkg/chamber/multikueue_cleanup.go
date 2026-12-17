@@ -16,8 +16,8 @@ package chamber
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"os"
 	"slices"
@@ -29,22 +29,50 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func deletePathsParallel(ctx context.Context, cc *k8sclient.ChamberClient, paths []string) {
-	_ = schema.RunBounded(ctx, paths, 24, func(c context.Context, p string) error {
-		_, _, _ = cc.APIRequest(c, http.MethodDelete, p, nil, "", k8sclient.DefaultRequestOptions())
+func deletePathsParallel(ctx context.Context, cc *k8sclient.ChamberClient, paths []string) error {
+	if len(paths) == 0 {
 		return nil
-	})
+	}
+	var (
+		mu   sync.Mutex
+		errs []error
+	)
+	if err := schema.RunBounded(ctx, paths, 24, func(c context.Context, p string) error {
+		if dErr := cc.DeleteCollection(c, p, false); dErr != nil {
+			if c.Err() != nil {
+				return dErr
+			}
+			mu.Lock()
+			errs = append(errs, dErr)
+			mu.Unlock()
+		}
+		return nil
+	}); err != nil {
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+	}
+	return errors.Join(errs...)
 }
 
 func deleteCollectionByPath(
 	ctx context.Context,
 	cc *k8sclient.ChamberClient,
 	listPath string,
+	listTimeout time.Duration,
 	deletePathFn func(map[string]any) string,
-) int {
-	items, err := cc.ListItems(ctx, listPath, k8sclient.DefaultRequestOptions())
-	if err != nil || len(items) == 0 {
-		return 0
+) (int, error) {
+	listCtx, cancel := context.WithTimeout(ctx, max(listTimeout, 15*time.Second))
+	items, err := cc.ListItems(listCtx, listPath, k8sclient.DefaultRequestOptions())
+	cancel()
+	if err != nil {
+		if k8sclient.IsStatusNotFound(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if len(items) == 0 {
+		return 0, nil
 	}
 	var paths []string
 	for _, obj := range items {
@@ -53,14 +81,13 @@ func deleteCollectionByPath(
 		}
 	}
 	if len(paths) == 0 {
-		return 0
+		return 0, nil
 	}
-	deletePathsParallel(ctx, cc, paths)
-	return len(paths)
+	return len(paths), deletePathsParallel(ctx, cc, paths)
 }
 
-func deleteAllByName(ctx context.Context, cc *k8sclient.ChamberClient, listPath string) int {
-	return deleteCollectionByPath(ctx, cc, listPath, func(o map[string]any) string {
+func deleteAllByName(ctx context.Context, cc *k8sclient.ChamberClient, listPath string, listTimeout time.Duration) (int, error) {
+	return deleteCollectionByPath(ctx, cc, listPath, listTimeout, func(o map[string]any) string {
 		if n := schema.MetaName(o); n != "" {
 			return listPath + "/" + n
 		}
@@ -74,10 +101,14 @@ func nameEquals(target string) func(map[string]any) bool {
 	}
 }
 
-func deleteSecretsSorted(ctx context.Context, cc *k8sclient.ChamberClient, secretNames map[string]bool) {
+func deleteSecretsSorted(ctx context.Context, cc *k8sclient.ChamberClient, secretNames map[string]bool) error {
+	var errs []error
 	for _, sn := range schema.SortedKeys(secretNames) {
-		_ = cc.DeleteObj(ctx, "v1", "Secret", "kueue-system", sn, true)
+		if err := cc.DeleteObj(ctx, "v1", "Secret", "kueue-system", sn, true); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // WaitCollectionEmpty polls listPath until no items satisfy predicate (or timeout expires).
@@ -93,8 +124,21 @@ func WaitCollectionEmpty(
 		timeout = 0
 	}
 	deadline := time.Now().Add(timeout)
-	for {
-		items, err := cc.ListItems(ctx, listPath, k8sclient.DefaultRequestOptions())
+	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		rem := time.Until(deadline)
+		if attempt > 0 && rem <= 0 {
+			break
+		}
+		reqTimeout := 5 * time.Second
+		if rem > 0 && rem < reqTimeout {
+			reqTimeout = rem
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+		items, err := cc.ListItems(reqCtx, listPath, k8sclient.FastFailRequestOptions(reqTimeout))
+		cancel()
 		if err == nil {
 			remaining := 0
 			for _, it := range items {
@@ -106,20 +150,22 @@ func WaitCollectionEmpty(
 				return true
 			}
 		}
-		if time.Now().After(deadline) {
-			if warnLabel != "" {
-				fmt.Fprintf(
-					os.Stderr,
-					"    WARNING: Timed out after %.0fs waiting for %s to clear in chamber '%s'; remaining objects may block downstream deletion.\n",
-					timeout.Seconds(), warnLabel, chamberNS,
-				)
-			}
-			return false
+		rem = time.Until(deadline)
+		if rem <= 0 {
+			break
 		}
-		if err := schema.SleepContext(ctx, 250*time.Millisecond); err != nil {
+		if err := schema.SleepContext(ctx, min(250*time.Millisecond, rem)); err != nil {
 			return false
 		}
 	}
+	if warnLabel != "" {
+		chamberWarnf(
+			os.Stderr,
+			"    WARNING: Timed out after %.0fs waiting for %s to clear in chamber '%s'; remaining objects may block downstream deletion.\n",
+			timeout.Seconds(), warnLabel, chamberNS,
+		)
+	}
+	return false
 }
 
 // ClearManagerMultiKueueCRsOptions configures ClearManagerMultiKueueCRs.
@@ -144,17 +190,27 @@ func ClearManagerMultiKueueCRs(ctx context.Context, mgr *ChamberManager, opts Cl
 		waitTimeout = 15 * time.Second
 	}
 	const api = "/apis/kueue.x-k8s.io/v1beta2"
+	var errs []error
+	recordErr := func(err error) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
 
 	if opts.DeleteAllQueues {
 		if opts.DeleteClusterQueuesFirst {
 			cqPath := api + "/clusterqueues"
-			if deleteAllByName(ctx, cc, cqPath) > 0 {
+			n, err := deleteAllByName(ctx, cc, cqPath, waitTimeout)
+			recordErr(err)
+			if n > 0 {
 				WaitCollectionEmpty(ctx, cc, cqPath, nil, min(waitTimeout, 15*time.Second), "ClusterQueues", mgr.ChamberNamespace)
 			}
 		}
 		for _, col := range []string{"admissionchecks", "multikueueconfigs", "multikueueclusters"} {
 			listPath := api + "/" + col
-			if deleteAllByName(ctx, cc, listPath) > 0 {
+			n, err := deleteAllByName(ctx, cc, listPath, waitTimeout)
+			recordErr(err)
+			if n > 0 {
 				WaitCollectionEmpty(ctx, cc, listPath, nil, min(waitTimeout, 10*time.Second), col, mgr.ChamberNamespace)
 			}
 		}
@@ -165,7 +221,14 @@ func ClearManagerMultiKueueCRs(ctx context.Context, mgr *ChamberManager, opts Cl
 				secretNames[s] = true
 			}
 		}
-		if secs, err := cc.ListItems(ctx, "/api/v1/namespaces/kueue-system/secrets", k8sclient.DefaultRequestOptions()); err == nil {
+		listCtx, listCancel := context.WithTimeout(ctx, max(waitTimeout, 15*time.Second))
+		secs, err := cc.ListItems(listCtx, "/api/v1/namespaces/kueue-system/secrets", k8sclient.DefaultRequestOptions())
+		listCancel()
+		if err != nil {
+			if !k8sclient.IsStatusNotFound(err) {
+				recordErr(err)
+			}
+		} else {
 			for _, sec := range secs {
 				name := schema.MetaName(sec)
 				if name == "" {
@@ -182,17 +245,17 @@ func ClearManagerMultiKueueCRs(ctx context.Context, mgr *ChamberManager, opts Cl
 				}
 			}
 		}
-		deleteSecretsSorted(ctx, cc, secretNames)
-		return nil
+		recordErr(deleteSecretsSorted(ctx, cc, secretNames))
+		return errors.Join(errs...)
 	}
 
 	if opts.AdmissionCheckName != "" {
-		_ = cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "AdmissionCheck", "", opts.AdmissionCheckName, true)
+		recordErr(cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "AdmissionCheck", "", opts.AdmissionCheckName, true))
 		WaitCollectionEmpty(ctx, cc, api+"/admissionchecks", nameEquals(opts.AdmissionCheckName),
 			min(waitTimeout, 10*time.Second), fmt.Sprintf("AdmissionCheck '%s'", opts.AdmissionCheckName), mgr.ChamberNamespace)
 	}
 	if opts.MultiKueueConfigName != "" {
-		_ = cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "MultiKueueConfig", "", opts.MultiKueueConfigName, true)
+		recordErr(cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "MultiKueueConfig", "", opts.MultiKueueConfigName, true))
 		WaitCollectionEmpty(ctx, cc, api+"/multikueueconfigs", nameEquals(opts.MultiKueueConfigName),
 			min(waitTimeout, 10*time.Second), fmt.Sprintf("MultiKueueConfig '%s'", opts.MultiKueueConfigName), mgr.ChamberNamespace)
 	}
@@ -201,7 +264,7 @@ func ClearManagerMultiKueueCRs(ctx context.Context, mgr *ChamberManager, opts Cl
 		for _, cname := range opts.WorkerClusterNames {
 			if cname != "" {
 				targets[cname] = true
-				_ = cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "MultiKueueCluster", "", cname, true)
+				recordErr(cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "MultiKueueCluster", "", cname, true))
 			}
 		}
 		if len(targets) > 0 {
@@ -218,15 +281,22 @@ func ClearManagerMultiKueueCRs(ctx context.Context, mgr *ChamberManager, opts Cl
 		}
 	}
 	lblSel := url.QueryEscape("app.kubernetes.io/part-of=" + schema.MultiKueuePartOfLabelValue)
-	if secs, err := cc.ListItems(ctx, "/api/v1/namespaces/kueue-system/secrets?labelSelector="+lblSel, k8sclient.DefaultRequestOptions()); err == nil {
+	listCtx, listCancel := context.WithTimeout(ctx, max(waitTimeout, 15*time.Second))
+	secs, err := cc.ListItems(listCtx, "/api/v1/namespaces/kueue-system/secrets?labelSelector="+lblSel, k8sclient.DefaultRequestOptions())
+	listCancel()
+	if err != nil {
+		if !k8sclient.IsStatusNotFound(err) {
+			recordErr(err)
+		}
+	} else {
 		for _, sec := range secs {
 			if sn := schema.MetaName(sec); sn != "" {
 				scopedSecrets[sn] = true
 			}
 		}
 	}
-	deleteSecretsSorted(ctx, cc, scopedSecrets)
-	return nil
+	recordErr(deleteSecretsSorted(ctx, cc, scopedSecrets))
+	return errors.Join(errs...)
 }
 
 // CleanupChamberKueueResourcesOptions configures CleanupChamberKueueResourcesViaAPI.
@@ -261,6 +331,12 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 	}
 	const api = "/apis/kueue.x-k8s.io/v1beta2"
 	wlNS := opts.WorkloadNamespace
+	var errs []error
+	recordErr := func(err error) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
 
 	targetNamespaces := map[string]bool{}
 	if wlNS != "" && !schema.CoreSystemNamespaces[wlNS] {
@@ -272,7 +348,14 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 		}
 	}
 	if opts.DeleteAllQueues {
-		if nsItems, err := cc.ListItems(ctx, "/api/v1/namespaces", k8sclient.DefaultRequestOptions()); err == nil {
+		listCtx, listCancel := context.WithTimeout(ctx, max(waitTimeout, 15*time.Second))
+		nsItems, err := cc.ListItems(listCtx, "/api/v1/namespaces", k8sclient.DefaultRequestOptions())
+		listCancel()
+		if err != nil {
+			if !k8sclient.IsStatusNotFound(err) {
+				recordErr(err)
+			}
+		} else {
 			for _, nsObj := range nsItems {
 				if n := schema.MetaName(nsObj); n != "" && !schema.SystemNamespaces[n] {
 					targetNamespaces[n] = true
@@ -280,12 +363,19 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 			}
 		}
 		for _, col := range []string{"workloads", "localqueues"} {
-			if items, err := cc.ListItems(ctx, api+"/"+col, k8sclient.DefaultRequestOptions()); err == nil {
-				for _, item := range items {
-					nsVal := strings.TrimSpace(schema.MetaNamespace(item))
-					if nsVal != "" && !schema.CoreSystemNamespaces[nsVal] {
-						targetNamespaces[nsVal] = true
-					}
+			cCtx, cCancel := context.WithTimeout(ctx, max(waitTimeout, 15*time.Second))
+			items, lErr := cc.ListItems(cCtx, api+"/"+col, k8sclient.DefaultRequestOptions())
+			cCancel()
+			if lErr != nil {
+				if !k8sclient.IsStatusNotFound(lErr) {
+					recordErr(lErr)
+				}
+				continue
+			}
+			for _, item := range items {
+				nsVal := strings.TrimSpace(schema.MetaNamespace(item))
+				if nsVal != "" && !schema.CoreSystemNamespaces[nsVal] {
+					targetNamespaces[nsVal] = true
 				}
 			}
 		}
@@ -326,7 +416,7 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 				paths = append(paths, fmt.Sprintf(tmpl, ns))
 			}
 		}
-		deletePathsParallel(ctx, cc, paths)
+		recordErr(deletePathsParallel(ctx, cc, paths))
 	}
 	if opts.DeleteAllQueues {
 		WaitCollectionEmpty(ctx, cc, "/api/v1/pods", inTargetNS, min(waitTimeout, 10*time.Second), "workload Pods", mgr.ChamberNamespace)
@@ -339,7 +429,7 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 	for _, ns := range sortedNS {
 		wlPaths = append(wlPaths, fmt.Sprintf("%s/namespaces/%s/workloads", api, ns))
 	}
-	deletePathsParallel(ctx, cc, wlPaths)
+	recordErr(deletePathsParallel(ctx, cc, wlPaths))
 	if opts.DeleteAllQueues {
 		WaitCollectionEmpty(ctx, cc, api+"/workloads", inTargetNS, min(waitTimeout, 15*time.Second), "Workloads", mgr.ChamberNamespace)
 	} else if wlNS != "" {
@@ -352,23 +442,26 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 		for _, ns := range sortedNS {
 			lqPaths = append(lqPaths, fmt.Sprintf("%s/namespaces/%s/localqueues", api, ns))
 		}
-		deletePathsParallel(ctx, cc, lqPaths)
+		recordErr(deletePathsParallel(ctx, cc, lqPaths))
 		if opts.BackgroundPropagation {
 			WaitCollectionEmpty(ctx, cc, api+"/localqueues", inTargetNS, min(waitTimeout, 10*time.Second), "LocalQueues", mgr.ChamberNamespace)
 		}
-		if deleteAllByName(ctx, cc, api+"/clusterqueues") > 0 {
+		n, err := deleteAllByName(ctx, cc, api+"/clusterqueues", waitTimeout)
+		recordErr(err)
+		if n > 0 {
 			WaitCollectionEmpty(ctx, cc, api+"/clusterqueues", nil, min(waitTimeout, 15*time.Second), "ClusterQueues", mgr.ChamberNamespace)
 		}
 	} else {
 		if opts.LocalQueueName != "" {
-			_ = cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "LocalQueue", wlNS, opts.LocalQueueName, true)
+			recordErr(cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "LocalQueue", wlNS, opts.LocalQueueName, true))
 		}
 		if opts.ClusterQueueName != "" {
-			_ = cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "ClusterQueue", "", opts.ClusterQueueName, true)
+			recordErr(cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "ClusterQueue", "", opts.ClusterQueueName, true))
 			WaitCollectionEmpty(ctx, cc, api+"/clusterqueues", nameEquals(opts.ClusterQueueName),
 				min(waitTimeout, 15*time.Second), "", mgr.ChamberNamespace)
 			if err := ctx.Err(); err != nil {
-				return err
+				recordErr(err)
+				return errors.Join(errs...)
 			}
 		}
 	}
@@ -384,14 +477,19 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 			WaitTimeout:              waitTimeout,
 			DeleteClusterQueuesFirst: false,
 		}); err != nil {
-			return err
+			recordErr(err)
+			if ctx.Err() != nil {
+				return errors.Join(errs...)
+			}
 		}
 	}
 
 	// Wave 5: Delete ResourceFlavors, TAS/scheduling prereqs, and optional workload Namespace.
 	if opts.DeleteAllQueues {
 		rfPath := api + "/resourceflavors"
-		if deleteAllByName(ctx, cc, rfPath) > 0 {
+		n, err := deleteAllByName(ctx, cc, rfPath, waitTimeout)
+		recordErr(err)
+		if n > 0 {
 			WaitCollectionEmpty(ctx, cc, rfPath, nil, min(waitTimeout, 10*time.Second), "ResourceFlavors", mgr.ChamberNamespace)
 		}
 		for _, listPath := range []string{
@@ -400,24 +498,26 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 			api + "/workloadpriorityclasses",
 			"/apis/node.k8s.io/v1/runtimeclasses",
 		} {
-			deleteAllByName(ctx, cc, listPath)
+			_, lErr := deleteAllByName(ctx, cc, listPath, waitTimeout)
+			recordErr(lErr)
 		}
 		const pcPath = "/apis/scheduling.k8s.io/v1/priorityclasses"
-		deleteCollectionByPath(ctx, cc, pcPath, func(o map[string]any) string {
+		_, pcErr := deleteCollectionByPath(ctx, cc, pcPath, waitTimeout, func(o map[string]any) string {
 			n := schema.MetaName(o)
 			if n != "" && !strings.HasPrefix(n, "system-") {
 				return pcPath + "/" + n
 			}
 			return ""
 		})
+		recordErr(pcErr)
 	} else if opts.ResourceFlavorName != "" {
-		_ = cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "ResourceFlavor", "", opts.ResourceFlavorName, true)
+		recordErr(cc.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "ResourceFlavor", "", opts.ResourceFlavorName, true))
 	}
 
 	if opts.DeleteNamespace && wlNS != "" && wlNS != "default" {
-		_ = cc.DeleteObj(ctx, "v1", "Namespace", "", wlNS, true)
+		recordErr(cc.DeleteObj(ctx, "v1", "Namespace", "", wlNS, true))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // CleanupMultiKueueWorkloadsViaAPI cleans workloads, queues, and MultiKueue CRs across all federation chambers.
@@ -448,7 +548,7 @@ func CleanupMultiKueueWorkloadsViaAPI(
 		mu   sync.Mutex
 		errs []string
 	)
-	_ = schema.RunBounded(context.Background(), targets, max(1, len(targets)), func(_ context.Context, t target) error {
+	_ = schema.RunBounded(context.Background(), targets, clampFederationWorkers(len(targets), 0), func(_ context.Context, t target) error {
 		if _, err := t.cm.EnsureKWOKConnection(ctx, false); err != nil {
 			mu.Lock()
 			errs = append(errs, fmt.Sprintf("%s: %v", t.cm.ChamberNamespace, err))

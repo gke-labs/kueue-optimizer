@@ -302,3 +302,75 @@ func TestScraperRunRemovesStaleReadyFileBeforeSync(t *testing.T) {
 		t.Fatalf("expected stale ReadyFile to be removed before Phase A, stat err=%v", err)
 	}
 }
+
+func TestScraperRunWithoutReadyFile(t *testing.T) {
+	kubeClient := kubefake.NewSimpleClientset(
+		testNode("node-initial", withNodeRV("1"), withNodePhase("Running")),
+	)
+	fw := watch.NewFake()
+	watchReady := make(chan struct{})
+	var readyOnce sync.Once
+	kubeClient.PrependWatchReactor("nodes", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		readyOnce.Do(func() { close(watchReady) })
+		return true, fw, nil
+	})
+
+	s := newTestScraper(t, Config{
+		Interval:           time.Hour,
+		ClusterName:        "no-ready-file",
+		DisableKueueConfig: true,
+		ReadyFile:          "",
+	}, kubeClient, nil, nil)
+	if s.cfg.ReadyFile != "" {
+		t.Fatalf("expected empty ReadyFile, got %q", s.cfg.ReadyFile)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- s.Run(ctx)
+	}()
+
+	// Wait for initial t0 infra event and live watch stream using log counts (no ReadyFile).
+	waitFor(t, 5*time.Second, "initial t0 Node event in infra.json", func() bool {
+		return len(readInfraEvents(t, s)) >= 1
+	})
+	select {
+	case <-watchReady:
+	case err := <-runDone:
+		cancel()
+		t.Fatalf("Run exited prematurely before node watch opened: %v", err)
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for node watch stream")
+	}
+
+	fw.Add(testNode("node-live", withNodeRV("2"), withNodePhase("Running")))
+	waitFor(t, 5*time.Second, "live watched Node event in infra.json", func() bool {
+		return len(readInfraEvents(t, s)) >= 2
+	})
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Scraper.Run with ReadyFile==\"\" returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Scraper.Run did not exit promptly after cancellation")
+	}
+
+	evs := readInfraEvents(t, s)
+	if len(evs) != 2 {
+		t.Fatalf("expected 2 Node infra events (initial + live), got %d:\n%s", len(evs), dumpEvents(t, evs))
+	}
+	entries, err := os.ReadDir(filepath.Dir(s.cfg.InfraFile))
+	if err != nil {
+		t.Fatalf("os.ReadDir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), "ready") {
+			t.Errorf("unexpected ready marker file %q created when ReadyFile==\"\"", e.Name())
+		}
+	}
+}

@@ -18,9 +18,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -210,10 +212,14 @@ func CreateMultiKueueFederation(topology *MultiKueueTopology, opts CreateMultiKu
 		regWasSet := false
 		if ovr != nil {
 			origReg := co.RegistryPort
+			origRegVal := 0
+			if origReg != nil {
+				origRegVal = *origReg
+			}
 			origImg := co.KueueImage
 			origDir := co.KueueBuildDir
 			ovr(&co)
-			if co.RegistryPort != origReg {
+			if co.RegistryPortSet || co.RegistryPort != origReg || (co.RegistryPort != nil && *co.RegistryPort != origRegVal) {
 				regWasSet = true
 			}
 			if co.KueueImage != origImg && co.KueueBuildDir == origDir && strings.TrimSpace(co.KueueImage) != "" {
@@ -274,16 +280,39 @@ func CreateMultiKueueFederation(topology *MultiKueueTopology, opts CreateMultiKu
 // AssignFreeRegistryPorts performs a single cluster-wide Service scan across all 1+N chambers
 // to allocate collision-free NodePorts before parallel deployment.
 func AssignFreeRegistryPorts(ctx context.Context, federation *MultiKueueFederation) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	allMgrs := federation.AllManagers()
 	if len(allMgrs) == 0 {
 		return nil
 	}
+	hasExplicit := false
+	for _, m := range allMgrs {
+		if m.explicitRegistryPort != nil {
+			hasExplicit = true
+			break
+		}
+	}
 	host, err := allMgrs[0].EnsureHostClient()
 	if err != nil {
+		if hasExplicit {
+			return fmt.Errorf("cannot verify explicit registry NodePort(s): failed to initialize host client: %w", err)
+		}
+		allMgrs[0].warnf("WARNING: Could not initialize host client to check federation NodePort collisions (keeping derived registry ports): %v\n", err)
 		return nil
 	}
-	svcList, err := host.ListAllServices(ctx)
+	listCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	svcList, err := host.ListAllServices(listCtx)
+	cancel()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if hasExplicit {
+			return fmt.Errorf("cannot verify explicit registry NodePort(s): failed to list host cluster Services: %w", err)
+		}
+		allMgrs[0].warnf("WARNING: Could not list host cluster Services to check federation NodePort collisions (keeping derived registry ports): %v\n", err)
 		return nil
 	}
 	return assignRegistryPortsFromServices(svcList, allMgrs, false)
@@ -294,7 +323,7 @@ func EnsureSharedKueueBuildTag(ctx context.Context, federation *MultiKueueFedera
 	byDir := map[string][]*ChamberManager{}
 	var dirOrder []string
 	for _, m := range federation.AllManagers() {
-		if m.KueueBuildDir != "" && m.KueueImage == "" {
+		if m.KueueBuildDir != "" && m.effectiveKueueImage() == "" {
 			if _, exists := byDir[m.KueueBuildDir]; !exists {
 				dirOrder = append(dirOrder, m.KueueBuildDir)
 			}
@@ -311,6 +340,10 @@ func EnsureSharedKueueBuildTag(ctx context.Context, federation *MultiKueueFedera
 		return nil, nil
 	}
 
+	var runner DockerCmdRunner
+	if federation.Manager != nil {
+		runner = federation.Manager.getDockerRunner()
+	}
 	var builtTags []string
 	for idx, srcDir := range sharedDirs {
 		mgrs := byDir[srcDir]
@@ -319,14 +352,21 @@ func EnsureSharedKueueBuildTag(ctx context.Context, federation *MultiKueueFedera
 			suffix = fmt.Sprintf("-%d", idx)
 		}
 		localTag := fmt.Sprintf("kueue-optimizer-multikueue-local:%s%s", federation.Topology.ManagerNamespace, suffix)
-		if _, err := BuildSharedKueueLocalImage(ctx, srcDir, localTag, fmt.Sprintf("for %d chambers", len(mgrs))); err != nil {
-			RemoveLocalDockerTags(context.Background(), builtTags)
+		var out io.Writer
+		if federation.Manager != nil {
+			out = federation.Manager.out
+		}
+		if _, err := buildSharedKueueLocalImageWithRunner(ctx, runner, out, srcDir, localTag, fmt.Sprintf("for %d chambers", len(mgrs))); err != nil {
+			if len(builtTags) > 0 {
+				rmCtx, rmCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				removeLocalDockerTagsWithRunner(rmCtx, runner, builtTags)
+				rmCancel()
+			}
 			return nil, err
 		}
 		builtTags = append(builtTags, localTag)
 		for _, m := range mgrs {
-			m.KueueImage = localTag
-			m.skipKueueBuild = true
+			m.setSharedKueueBuildImage(localTag)
 		}
 	}
 	return builtTags, nil
@@ -338,20 +378,58 @@ type DeployFederationOptions struct {
 	MaxWorkers         int
 }
 
+// FederationDeployResult describes temporary build artifacts produced by DeployMultiKueueFederation.
+// Callers should defer result.Cleanup() to remove temporary local Docker tags once chambers are torn down.
+type FederationDeployResult struct {
+	BuiltTags    []string
+	dockerRunner DockerCmdRunner
+}
+
+// Cleanup removes any temporary local Docker tags built for the federation using
+// a fresh 30s background timeout independent of any cancelled caller context.
+func (r *FederationDeployResult) Cleanup() {
+	if r == nil || len(r.BuiltTags) == 0 {
+		return
+	}
+	rmCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	removeLocalDockerTagsWithRunner(rmCtx, r.dockerRunner, r.BuiltTags)
+}
+
 // DeployMultiKueueFederation pre-checks namespaces, builds any shared Kueue image, assigns free
 // registry NodePorts, and deploys manager + workers in parallel with cooperative cancellation.
-func DeployMultiKueueFederation(ctx context.Context, federation *MultiKueueFederation, opts DeployFederationOptions) ([]string, error) {
+func DeployMultiKueueFederation(ctx context.Context, federation *MultiKueueFederation, opts DeployFederationOptions) (*FederationDeployResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrDeployCancelled, err)
+	}
 	for _, mgr := range federation.AllManagers() {
 		if _, err := mgr.EnsureNamespaceSafeForApply(ctx, false); err != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("%w: %w", ErrDeployCancelled, ctx.Err())
+			}
 			return nil, err
 		}
 	}
+	var runner DockerCmdRunner
+	if federation.Manager != nil {
+		runner = federation.Manager.getDockerRunner()
+	}
 	builtTags, err := EnsureSharedKueueBuildTag(ctx, federation)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("%w: %w", ErrDeployCancelled, ctx.Err())
+		}
 		return nil, err
 	}
+	res := &FederationDeployResult{
+		BuiltTags:    builtTags,
+		dockerRunner: runner,
+	}
 	if err := AssignFreeRegistryPorts(ctx, federation); err != nil {
-		RemoveLocalDockerTags(context.Background(), builtTags)
+		res.Cleanup()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("%w: %w", ErrDeployCancelled, ctx.Err())
+		}
 		return nil, err
 	}
 
@@ -374,28 +452,49 @@ func DeployMultiKueueFederation(ctx context.Context, federation *MultiKueueFeder
 		err error
 	}
 	var (
-		mu      sync.Mutex
-		errList []deployErr
+		mu          sync.Mutex
+		errList     []deployErr
+		siblingStop bool
 	)
 	_ = schema.RunBounded(deployCtx, targets, clampFederationWorkers(len(targets), opts.MaxWorkers), func(dCtx context.Context, t deployTarget) error {
-		if dErr := t.mgr.DeployChamber(dCtx, t.initialNodes, t.setInitialNodes); dErr != nil && !errors.Is(dErr, ErrDeployCancelled) {
-			mu.Lock()
-			errList = append(errList, deployErr{ns: t.mgr.ChamberNamespace, err: dErr})
-			mu.Unlock()
-			cancel()
+		var dErr error
+		if t.mgr.deployChamberHook != nil {
+			dErr = t.mgr.deployChamberHook(dCtx, t.initialNodes, t.setInitialNodes)
+		} else {
+			dErr = t.mgr.DeployChamber(dCtx, t.initialNodes, t.setInitialNodes)
 		}
+		if dErr == nil {
+			return nil
+		}
+		mu.Lock()
+		isSecondaryCancel := siblingStop && (errors.Is(dErr, ErrDeployCancelled) || errors.Is(dErr, context.Canceled))
+		if isSecondaryCancel {
+			mu.Unlock()
+			return nil
+		}
+		if ctx.Err() != nil && (errors.Is(dErr, ErrDeployCancelled) || errors.Is(dErr, context.Canceled) || errors.Is(dErr, context.DeadlineExceeded)) {
+			mu.Unlock()
+			return nil
+		}
+		errList = append(errList, deployErr{ns: t.mgr.ChamberNamespace, err: dErr})
+		siblingStop = true
+		mu.Unlock()
+		cancel()
 		return nil
 	})
 
 	if len(errList) == 1 {
-		return builtTags, errList[0].err
+		return res, errList[0].err
 	}
 	if len(errList) > 1 {
 		details := make([]string, len(errList))
 		for i, de := range errList {
 			details[i] = fmt.Sprintf("%s: %v", de.ns, de.err)
 		}
-		return builtTags, fmt.Errorf("MultiKueue chamber deployment failed across %d chambers (%s)", len(errList), strings.Join(details, "; "))
+		return res, fmt.Errorf("MultiKueue chamber deployment failed across %d chambers (%s)", len(errList), strings.Join(details, "; "))
 	}
-	return builtTags, nil
+	if err := ctx.Err(); err != nil {
+		return res, fmt.Errorf("%w: %w", ErrDeployCancelled, err)
+	}
+	return res, nil
 }

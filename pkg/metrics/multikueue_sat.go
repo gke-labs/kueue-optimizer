@@ -17,7 +17,6 @@ package metrics
 import (
 	"fmt"
 	"maps"
-	"math"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -98,8 +97,14 @@ func workerSnapshotStaleness(
 	wName string,
 	outageIntervalsByWorker map[string][]OutageInterval,
 ) (bool, *float64) {
+	if bundle == nil {
+		return false, nil
+	}
 	payload := bundle.Workers[wName]
-	rawSnap := payload.Snapshot
+	var rawSnap map[string]any
+	if payload != nil {
+		rawSnap = payload.Snapshot
+	}
 	var capturedAt *float64
 	if rawSnap != nil {
 		if f, ok := parseFloatAny(rawSnap["capturedAtEpoch"]); ok {
@@ -126,11 +131,12 @@ func workerSnapshotStaleness(
 			snapFlag = true
 		}
 	}
+	payloadStale := payload != nil && payload.SnapshotIsStale
 	isStale := bundle.OfflineWorkers[wName] ||
-		payload.SnapshotIsStale ||
+		payloadStale ||
 		snapFlag ||
 		capturedPreOrInOutage ||
-		(capturedAt != nil && *capturedAt < bundle.EndEpoch-2.0)
+		(capturedAt != nil && isFiniteFloat(bundle.EndEpoch) && *capturedAt < bundle.EndEpoch-2.0)
 
 	return isStale, capturedAt
 }
@@ -173,13 +179,17 @@ func workerSnapshotMissingCapacity(
 	wName string,
 	payload *ChamberMetricsPayload,
 ) (bool, string) {
-	if payload.Snapshot == nil {
+	if payload == nil || payload.Snapshot == nil {
+		ns := ""
+		if payload != nil {
+			ns = payload.Namespace
+		}
 		return true, fmt.Sprintf(
 			"Cluster snapshot missing for worker '%s' (%s); excluding '%s' workloads from worker fleet saturation to avoid inflating utilization without node capacity.",
-			wName, payload.Namespace, wName,
+			wName, ns, wName,
 		)
 	}
-	if bundle.OfflineWorkers[wName] &&
+	if bundle != nil && bundle.OfflineWorkers[wName] &&
 		len(schema.SliceOfMaps(payload.Snapshot["nodes"])) == 0 &&
 		len(schema.SliceOfMaps(payload.Snapshot["nodeCapacityTimeline"])) == 0 {
 		return true, fmt.Sprintf(
@@ -198,6 +208,9 @@ func reconcileMultiKueueWorkerSnapshots(
 	[]map[string]any,
 	[]string,
 ) {
+	if bundle == nil {
+		return map[string]map[string]any{}, map[string]WorkerSaturationProvenance{}, nil, []string{}
+	}
 	var mgrSnap map[string]any
 	if bundle.Manager != nil {
 		mgrSnap = bundle.Manager.Snapshot
@@ -260,7 +273,10 @@ func reconcileMultiKueueWorkerSnapshots(
 	if mgrSnap == nil {
 		for _, wName := range workerNames {
 			wIsStale, _ := workerSnapshotStaleness(bundle, wName, outageIntervalsByWorker)
-			rawSnap := bundle.Workers[wName].Snapshot
+			var rawSnap map[string]any
+			if payload := bundle.Workers[wName]; payload != nil {
+				rawSnap = payload.Snapshot
+			}
 			for _, wWL := range schema.SliceOfMaps(rawSnap["workloads"]) {
 				origin := strings.TrimSpace(schema.AnyToString(schema.MetaLabels(wWL)["kueue.x-k8s.io/multikueue-origin"]))
 				wWLName := schema.MetaName(wWL)
@@ -285,7 +301,10 @@ func reconcileMultiKueueWorkerSnapshots(
 		if _, missingWarn := workerSnapshotMissingCapacity(bundle, wName, payload); missingWarn != "" {
 			warnings = append(warnings, missingWarn)
 		}
-		rawSnap := payload.Snapshot
+		var rawSnap map[string]any
+		if payload != nil {
+			rawSnap = payload.Snapshot
+		}
 		nodes := schema.SliceOfMaps(rawSnap["nodes"])
 		rawLiveWls := schema.SliceOfMaps(rawSnap["workloads"])
 		rawPods := schema.SliceOfMaps(rawSnap["pods"])
@@ -390,8 +409,16 @@ func reconcileMultiKueueWorkerSnapshots(
 // AggregateFleetSaturation computes Section 5 fleet and per-worker effective uninterrupted saturation
 // in a single pass.
 func AggregateFleetSaturation(bundle *MultiKueueMetricsBundle) FleetSaturationReport {
+	if bundle == nil {
+		return FleetSaturationReport{
+			FleetRows:  [][]string{},
+			PerWorker:  map[string]WorkerSaturationReport{},
+			Provenance: map[string]WorkerSaturationProvenance{},
+			Warnings:   []string{},
+		}
+	}
 	workerSnaps, provenance, mgrUnassigned, warnings := reconcileMultiKueueWorkerSnapshots(bundle)
-	evalDuration := math.Max(0.0, bundle.EndEpoch-bundle.StartEpoch)
+	evalDuration, _ := validEvalWindow(bundle.StartEpoch, bundle.EndEpoch)
 
 	workerNames := schema.SortedKeys(bundle.Workers)
 	perWorker := make(map[string]WorkerSaturationReport, len(workerNames))

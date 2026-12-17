@@ -295,7 +295,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 
 		schedulePostT0NonKueuePods(pi, schedWFsOut, initWLs, initDeps, initPods, buildOpts, suppressedNamesRun)
 
-		sort.Slice(schedWFsOut, func(i, j int) bool {
+		sort.SliceStable(schedWFsOut, func(i, j int) bool {
 			ri := roundTo(schedWFsOut[i].RawOffsetFromT0Sec, 6)
 			rj := roundTo(schedWFsOut[j].RawOffsetFromT0Sec, 6)
 			if ri != rj {
@@ -397,8 +397,8 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 		}
 		skippedAdmitted = filtered
 	}
-	sort.Slice(res.schedUpds, func(i, j int) bool { return lessScheduledUpdate(res.schedUpds[i], res.schedUpds[j]) })
-	sort.Slice(res.schedDels, func(i, j int) bool { return lessScheduledDeletion(res.schedDels[i], res.schedDels[j]) })
+	sort.SliceStable(res.schedUpds, func(i, j int) bool { return lessScheduledUpdate(res.schedUpds[i], res.schedUpds[j]) })
+	sort.SliceStable(res.schedDels, func(i, j int) bool { return lessScheduledDeletion(res.schedDels[i], res.schedDels[j]) })
 
 	prereqAndQueueDocs, workloadNamespaces, err := synthesizeReferencedObjects(
 		pi, res.initWLs, res.initDeps, res.initPods, res.schedWFs, res.schedUpds, infraPodsNS,
@@ -444,15 +444,15 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 	if detectedStrategy == "" {
 		detectedStrategy = "StrictFIFO"
 	}
-	for _, cqName := range sortedMapKeys(pi.CQsByName) {
-		if stVal := asString(asMap(pi.CQsByName[cqName]["spec"])["queueingStrategy"]); stVal != "" {
+	for _, cqDoc := range pi.CQs.Values() {
+		if stVal := asString(asMap(cqDoc["spec"])["queueingStrategy"]); stVal != "" {
 			detectedStrategy = stVal
 			break
 		}
 	}
 
 	allCQSet := map[string]bool{}
-	for k := range pi.CQsByName {
+	for _, k := range pi.CQs.Keys() {
 		allCQSet[k] = true
 	}
 	for k := range pi.PostT0CQNames {
@@ -460,15 +460,13 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 	}
 	allCQNames := sortedMapKeys(allCQSet)
 
-	nodesList := make([]map[string]any, 0, len(pi.NodesByName))
-	for _, nName := range pi.NodeOrder {
-		if doc, ok := pi.NodesByName[nName]; ok {
-			nodesList = append(nodesList, doc)
-		}
+	nodesList := pi.Nodes.Values()
+	if nodesList == nil {
+		nodesList = []map[string]any{}
 	}
-	nsList := make([]map[string]any, 0, len(pi.NamespacesByName))
-	for _, nsName := range sortedMapKeys(pi.NamespacesByName) {
-		nsList = append(nsList, pi.NamespacesByName[nsName])
+	nsList := pi.Namespaces.Values()
+	if nsList == nil {
+		nsList = []map[string]any{}
 	}
 
 	acCopy := make(map[string]map[string]any, len(pi.AdmissionChecksByName))

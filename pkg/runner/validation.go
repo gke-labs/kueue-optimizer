@@ -117,9 +117,12 @@ var (
 func overheadRuntimeClassName(overhead map[string]any) string {
 	norm := make(map[string]string, len(overhead))
 	for k, v := range overhead {
-		norm[k] = asString(v)
+		norm[k] = pyStr(v)
 	}
-	raw, _ := json.Marshal(norm)
+	raw, err := json.Marshal(norm)
+	if err != nil {
+		panic(fmt.Sprintf("marshal pod overhead map: %v", err))
+	}
 	sum := sha256.Sum256(raw)
 	return "kueue-optimizer-overhead-" + hex.EncodeToString(sum[:])[:8]
 }
@@ -426,7 +429,10 @@ func PrepareNodeManifest(nodeObj map[string]any, nodeIdx int) map[string]any {
 		extraResources[rKey] = asString(alloc[rKey])
 	}
 	if len(extraResources) > 0 {
-		rawExtra, _ := json.Marshal(extraResources)
+		rawExtra, err := json.Marshal(extraResources)
+		if err != nil {
+			panic(fmt.Sprintf("marshal node extra resources: %v", err))
+		}
 		annotations["kueue-optimizer.gke.io/node-extra-resources"] = string(rawExtra)
 	} else {
 		delete(annotations, "kueue-optimizer.gke.io/node-extra-resources")

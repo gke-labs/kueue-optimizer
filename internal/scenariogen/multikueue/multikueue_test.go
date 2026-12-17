@@ -16,6 +16,7 @@ package multikueue
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -99,7 +100,7 @@ func TestValidateScenariosCallbacksAndErrorDetection(t *testing.T) {
 		ValidateCmdFlagsFn: func(tokens []string) error {
 			cmdFlagCalls++
 			if len(tokens) == 0 {
-				return fmt.Errorf("empty tokens")
+				return errors.New("empty tokens")
 			}
 			return nil
 		},
@@ -184,5 +185,52 @@ func TestGenerateAndCheckWithReadmeCallback(t *testing.T) {
 	}
 	if err := Check(customDir, &CheckOptions{SkipReadmes: true, Render: *customOpts}); err != nil {
 		t.Fatalf("Check with custom RenderOptions failed: %v", err)
+	}
+}
+
+func TestWorkerNamesDeterministicFallback(t *testing.T) {
+	spec := &MultiKueueScenarioSpec{
+		Management: &ClusterEvents{Name: Management},
+		Workers: map[string]*ClusterEvents{
+			"worker-04": {Name: "worker-04"},
+			"worker-01": {Name: "worker-01"},
+			"worker-03": {Name: "worker-03"},
+			"worker-02": {Name: "worker-02"},
+		},
+	}
+	wantSorted := []string{"worker-01", "worker-02", "worker-03", "worker-04"}
+	for range 50 {
+		if got := spec.WorkerNames(); !slices.Equal(got, wantSorted) {
+			t.Fatalf("WorkerNames() fallback = %v, want %v", got, wantSorted)
+		}
+	}
+
+	spec.WorkerOrder = []string{"worker-02", "worker-01", "worker-04", "worker-03"}
+	gotOrdered := spec.WorkerNames()
+	if !slices.Equal(gotOrdered, spec.WorkerOrder) {
+		t.Fatalf("WorkerNames() with WorkerOrder = %v, want %v", gotOrdered, spec.WorkerOrder)
+	}
+	gotOrdered[0] = "mutated"
+	if spec.WorkerOrder[0] != "worker-02" {
+		t.Fatalf("mutating WorkerNames() result mutated spec.WorkerOrder: %v", spec.WorkerOrder)
+	}
+}
+
+func TestFmtDurStrPrecision(t *testing.T) {
+	cases := []struct {
+		in   float64
+		want string
+	}{
+		{0.0, "0"},
+		{12.0, "12"},
+		{864000.0, "864000"},
+		{12.5, "12.5"},
+		{12.3456789, "12.3457"},
+		{1234567.5, "1.23457e+06"},
+	}
+	for _, tc := range cases {
+		if got := fmtDurStr(tc.in); got != tc.want {
+			t.Errorf("fmtDurStr(%g) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

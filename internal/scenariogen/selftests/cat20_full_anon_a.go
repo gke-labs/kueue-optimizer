@@ -154,7 +154,7 @@ func buildST96CohortReclaim() ([]common.OrderedObj, []common.OrderedObj, []commo
 		common.K("cost-center", "cc-7100"),
 	)
 	for i := 0; i < 4; i++ {
-		addJS(fmt.Sprintf("ads-eval-%02d", i), "org-ads-ranking", "lq-ads-prod", "cq-ads-serving", "rj-ads-eval", "prio-train-high", 1000, adsLabels, 8.0+0.05*float64(i), 10.0)
+		addJS(fmt.Sprintf("ads-eval-%02d", i), "org-ads-ranking", "lq-ads-prod", "cq-ads-serving", "rj-ads-eval", "prio-train-high", 1000, adsLabels, 8.0+float64(0.05*float64(i)), 10.0)
 	}
 
 	return infra, workflows, execs

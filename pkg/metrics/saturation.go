@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -30,6 +31,17 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func validEvalWindow(startEpoch, endEpoch float64) (float64, bool) {
+	if !(endEpoch > startEpoch) || !isFiniteFloat(startEpoch) || !isFiniteFloat(endEpoch) {
+		return 0.0, false
+	}
+	return endEpoch - startEpoch, true
+}
 
 // SaturationTableHeaders defines the exact column headers for Section 5.4 / MultiKueue Section 5 tables.
 var SaturationTableHeaders = []string{
@@ -133,6 +145,17 @@ func LoadOrFetchClusterSnapshot(
 	kubeconfigPath string,
 	rootDir string,
 ) map[string]any {
+	snap, _ := loadOrFetchClusterSnapshotWithError(ctx, snapshotJSONPath, chamberNamespace, kubeconfigPath, rootDir)
+	return snap
+}
+
+func loadOrFetchClusterSnapshotWithError(
+	ctx context.Context,
+	snapshotJSONPath string,
+	chamberNamespace string,
+	kubeconfigPath string,
+	rootDir string,
+) (map[string]any, error) {
 	if strings.TrimSpace(snapshotJSONPath) != "" {
 		if raw, err := os.ReadFile(snapshotJSONPath); err == nil {
 			var data map[string]any
@@ -140,10 +163,14 @@ func LoadOrFetchClusterSnapshot(
 				_, hasNodes := data["nodes"]
 				_, hasWorkloads := data["workloads"]
 				if hasNodes || hasWorkloads {
-					return data
+					return data, nil
 				}
 			}
 		}
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 
 	kcPath := ""
@@ -165,48 +192,42 @@ func LoadOrFetchClusterSnapshot(
 	}
 
 	if kcPath == "" {
-		return nil
+		return nil, nil
 	}
 
 	client, err := k8sclient.NewChamberClientFromKubeconfig(kcPath, nil)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("open chamber client from %q: %w", kcPath, err)
 	}
 	defer client.Close()
-	return FetchClusterSnapshotFromClient(ctx, client)
+	return FetchClusterSnapshotFromClientWithError(ctx, client)
 }
 
-// FetchClusterSnapshotFromClient fetches nodes (fail-fast), Kueue workloads (v1beta2 -> v1beta1),
-// and pods from an existing *k8sclient.ChamberClient.
-func FetchClusterSnapshotFromClient(ctx context.Context, client *k8sclient.ChamberClient) map[string]any {
+// FetchClusterSnapshotFromClientWithError fetches nodes, Kueue workloads (falling back
+// v1beta2 -> v1beta1 only on HTTP 404), and pods from an existing *k8sclient.ChamberClient.
+// Any context cancellation or non-404 API error is returned rather than producing a partial snapshot.
+func FetchClusterSnapshotFromClientWithError(ctx context.Context, client *k8sclient.ChamberClient) (map[string]any, error) {
 	if client == nil {
-		return nil
+		return nil, errors.New("chamber client must not be nil")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	opts := k8sclient.FastFailRequestOptions(15 * time.Second)
-	nodes, err := client.ListItems(ctx, "/api/v1/nodes", opts)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return client.CaptureClusterSaturationSnapshotWithError(ctx, 0, true, 15*time.Second, nil, nil)
+}
+
+// FetchClusterSnapshotFromClient fetches nodes (fail-fast), Kueue workloads (v1beta2 -> v1beta1
+// on 404 only), and pods from an existing *k8sclient.ChamberClient. Returns nil on ctx cancellation
+// or any list failure so callers never record a bogus 0.00% saturation from a partial snapshot.
+func FetchClusterSnapshotFromClient(ctx context.Context, client *k8sclient.ChamberClient) map[string]any {
+	snap, err := FetchClusterSnapshotFromClientWithError(ctx, client)
 	if err != nil {
 		return nil
 	}
-	workloads, err := client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/workloads", opts)
-	if err != nil {
-		workloads, err = client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta1/workloads", opts)
-		if err != nil {
-			workloads = []map[string]any{}
-		}
-	}
-	pods, err := client.ListItems(ctx, "/api/v1/pods", opts)
-	if err != nil {
-		pods = []map[string]any{}
-	}
-	return map[string]any{
-		"capturedAtEpoch": float64(time.Now().UnixNano()) / 1e9,
-		"nodes":           nodes,
-		"workloads":       workloads,
-		"pods":            pods,
-	}
+	return snap
 }
 
 func parseCapacityMapping(rawCap map[string]any) map[string]float64 {
@@ -236,8 +257,8 @@ func IntegrateClusterCapacity(
 	startEpoch, endEpoch float64,
 	nodeTimeline []map[string]any,
 ) (map[string]float64, map[string]float64) {
-	evalDuration := math.Max(0.0, endEpoch-startEpoch)
-	if evalDuration <= 0.0 {
+	evalDuration, ok := validEvalWindow(startEpoch, endEpoch)
+	if !ok {
 		return map[string]float64{}, map[string]float64{}
 	}
 
@@ -254,10 +275,11 @@ func IntegrateClusterCapacity(
 		if !ok {
 			continue
 		}
-		rawCap := schema.AsMap(entry["capacity"])
-		if rawCap == nil {
-			rawCap = schema.AsMap(entry["allocatable"])
+		rawCapVal := entry["capacity"]
+		if rawCapVal == nil {
+			rawCapVal = entry["allocatable"]
 		}
+		rawCap := schema.AsMap(rawCapVal)
 		parsedTimeline = append(parsedTimeline, timelinePoint{
 			epoch: ep,
 			cap:   parseCapacityMapping(rawCap),
@@ -340,8 +362,11 @@ func IntegrateClusterCapacity(
 
 // CompletedEffectiveDuration returns (dEff, dFull) for a completed workload/pod within [startEpoch, endEpoch].
 func CompletedEffectiveDuration(tStart, tFinish, startEpoch, endEpoch float64, cfgDur *float64) (float64, float64) {
-	evalDuration := math.Max(0.0, endEpoch-startEpoch)
-	hasCfg := cfgDur != nil && !math.IsNaN(*cfgDur) && !math.IsInf(*cfgDur, 0) && *cfgDur > 0.0
+	evalDuration, ok := validEvalWindow(startEpoch, endEpoch)
+	if !ok || !isFiniteFloat(tStart) || !isFiniteFloat(tFinish) {
+		return 0.0, 0.0
+	}
+	hasCfg := cfgDur != nil && isFiniteFloat(*cfgDur) && *cfgDur > 0.0
 
 	if tStart >= endEpoch || tFinish <= startEpoch {
 		if hasCfg {
@@ -374,9 +399,12 @@ func CompletedEffectiveDuration(tStart, tFinish, startEpoch, endEpoch float64, c
 
 // RunningEffectiveDuration returns (dEff, dFull) for an active pod/workload running uninterrupted at endEpoch.
 func RunningEffectiveDuration(tStart, startEpoch, endEpoch float64, cfgDur *float64) (float64, float64) {
+	if _, ok := validEvalWindow(startEpoch, endEpoch); !ok || !isFiniteFloat(tStart) {
+		return 0.0, 0.0
+	}
 	effectiveStart := math.Max(startEpoch, math.Min(tStart, endEpoch))
 	elapsed := math.Max(0.0, endEpoch-effectiveStart)
-	if cfgDur != nil && !math.IsNaN(*cfgDur) && !math.IsInf(*cfgDur, 0) && *cfgDur > 0.0 {
+	if cfgDur != nil && isFiniteFloat(*cfgDur) && *cfgDur > 0.0 {
 		dFull := *cfgDur
 		return math.Min(dFull, elapsed), dFull
 	}
@@ -422,6 +450,12 @@ func FormatSaturationReport(
 	acc *SaturationAccumulator,
 	evalDuration float64,
 ) ([][]string, string) {
+	if acc == nil {
+		acc = NewSaturationAccumulator()
+	}
+	if !isFiniteFloat(evalDuration) || evalDuration < 0.0 {
+		evalDuration = 0.0
+	}
 	var accelKeys []string
 	for rk, v := range capResSec {
 		if rk != "cpu" && rk != "memory" && rk != "pods" && v > 0.0 {
@@ -515,8 +549,10 @@ func FormatSaturationReport(
 
 // ComputeSaturationComponents computes raw (CapResSec, AvgCap, Acc) for a single cluster snapshot.
 func ComputeSaturationComponents(snapshot map[string]any, startEpoch, endEpoch float64) *SaturationComponents {
-	evalDuration := math.Max(0.0, endEpoch-startEpoch)
-	if snapshot == nil || evalDuration <= 0.0 {
+	if snapshot == nil {
+		return nil
+	}
+	if _, ok := validEvalWindow(startEpoch, endEpoch); !ok {
 		return nil
 	}
 	nodes := schema.SliceOfMaps(snapshot["nodes"])
@@ -544,7 +580,10 @@ func ComputeSaturationComponents(snapshot map[string]any, startEpoch, endEpoch f
 // ComputeEffectiveClusterSaturation computes Section 5.4 effective uninterrupted cluster saturation
 // rows and subtitle across all cluster resources.
 func ComputeEffectiveClusterSaturation(snapshot map[string]any, startEpoch, endEpoch float64) ([][]string, string) {
-	evalDuration := math.Max(0.0, endEpoch-startEpoch)
+	evalDuration, ok := validEvalWindow(startEpoch, endEpoch)
+	if !ok {
+		return [][]string{}, ""
+	}
 	comp := ComputeSaturationComponents(snapshot, startEpoch, endEpoch)
 	if comp == nil {
 		return [][]string{}, ""

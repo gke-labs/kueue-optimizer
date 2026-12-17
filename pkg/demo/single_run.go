@@ -224,7 +224,11 @@ func executeSingleLiveDemo(
 			return
 		}
 		if runSucceeded || mgr.CreatedNamespaceInThisRun() {
-			cleanCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			cleanTimeout := o.CleanupTimeout
+			if cleanTimeout <= 0 {
+				cleanTimeout = defaultSingleCleanupTimeout
+			}
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanTimeout)
 			defer cancel()
 			if cErr := h.cleanupChamber(cleanCtx, mgr); cErr != nil {
 				if runSucceeded && retErr == nil {
@@ -358,7 +362,7 @@ func executeSingleLiveDemo(
 		Namespace:         mgr.ChamberNamespace,
 		WorkloadNamespace: mgr.WorkloadNamespace,
 		QueueingStrategy:  v.QueueingStrategy,
-		PrometheusURL:     fmt.Sprintf("http://127.0.0.1:%d", mgr.PrometheusPort),
+		PrometheusURL:     fmt.Sprintf("http://127.0.0.1:%d", mgr.EffectivePrometheusPort()),
 		StartEpoch:        demoStartEpoch,
 		EndEpoch:          demoEndEpoch,
 		QueryEndEpoch:     float64(queryEndEpoch),
@@ -474,7 +478,7 @@ func printSingleKeepInstructions(stdout io.Writer, mgr *chamber.ChamberManager, 
 		opts.Namespace, portForwardCmd(opts.Namespace, opts.Port), mgr.KubeconfigPath, opts.WorkloadNamespace)
 	writeKeepSection(stdout, fmt.Sprintf("To query Prometheus Kueue metrics in namespace '%s':", opts.Namespace),
 		fmt.Sprintf(`kubectl get --raw "/api/v1/namespaces/%s/services/http:prometheus:9090/proxy/api/v1/query?query=kueue_admitted_active_workloads"`, opts.Namespace),
-		fmt.Sprintf("make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d", opts.Namespace, mgr.PrometheusPort),
+		fmt.Sprintf("make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d", opts.Namespace, mgr.EffectivePrometheusPort()),
 	)
 	writeKeepSection(stdout, "To clean up when done:",
 		fmt.Sprintf("kueue-optimizer demo --cleanup --namespace %s", opts.Namespace),

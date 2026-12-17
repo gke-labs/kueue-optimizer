@@ -70,23 +70,23 @@ func TestWorkloadExecutionTimeTracking(t *testing.T) {
 	execEvents := readExecEvents(t, scraper)
 
 	if len(execEvents) != 4 {
-		t.Fatalf("expected 4 execution-time events (Admitted, PartialExecution, Admitted, FullExecution), got %d", len(execEvents))
+		t.Fatalf("expected 4 execution-time events (Admitted, PartialExecution, Admitted, FullExecution), got %d:\n%s", len(execEvents), dumpEvents(t, execEvents))
 	}
 
 	if execEvents[0].EventType != ExecutionEventAdmitted || execEvents[0].WorkloadState != WorkloadStateAdmitted {
-		t.Errorf("event[0] expected Admitted with workloadState=Admitted, got %+v", execEvents[0])
+		t.Errorf("event[0] expected Admitted with workloadState=Admitted, got:\n%s", dumpEvents(t, execEvents[0]))
 	}
 	if execEvents[1].EventType != ExecutionEventPartial || execEvents[1].WorkloadState != WorkloadStateNotAdmitted || execEvents[1].Payload.ExecutionType != "Partial" || !execEvents[1].Payload.Preempted {
-		t.Errorf("event[1] expected PartialExecution with workloadState=NotAdmitted and preempted=true, got %+v", execEvents[1])
+		t.Errorf("event[1] expected PartialExecution with workloadState=NotAdmitted and preempted=true, got:\n%s", dumpEvents(t, execEvents[1]))
 	}
 	if execEvents[1].Payload.ExecutionDurationSeconds == nil || *execEvents[1].Payload.ExecutionDurationSeconds != 15.0 {
 		t.Errorf("event[1] expected 15s partial execution duration, got %v", execEvents[1].Payload.ExecutionDurationSeconds)
 	}
 	if execEvents[2].EventType != ExecutionEventAdmitted || execEvents[2].WorkloadState != WorkloadStateAdmitted {
-		t.Errorf("event[2] expected second Admitted event with workloadState=Admitted, got %+v", execEvents[2])
+		t.Errorf("event[2] expected second Admitted event with workloadState=Admitted, got:\n%s", dumpEvents(t, execEvents[2]))
 	}
 	if execEvents[3].EventType != ExecutionEventFull || execEvents[3].WorkloadState != WorkloadStateAdmitted || execEvents[3].Payload.ExecutionType != "Full" || execEvents[3].Payload.Preempted {
-		t.Errorf("event[3] expected FullExecution with workloadState=Admitted and preempted=false, got %+v", execEvents[3])
+		t.Errorf("event[3] expected FullExecution with workloadState=Admitted and preempted=false, got:\n%s", dumpEvents(t, execEvents[3]))
 	}
 	if execEvents[3].Payload.ExecutionDurationSeconds == nil || *execEvents[3].Payload.ExecutionDurationSeconds != 45.0 {
 		t.Errorf("event[3] expected 45s full execution duration, got %v", execEvents[3].Payload.ExecutionDurationSeconds)
@@ -209,21 +209,21 @@ func TestSuppressStaleAdmittedDuringActiveEvictionAndPreemption(t *testing.T) {
 
 	execEvents := readExecEvents(t, scraper)
 	if len(execEvents) != 4 {
-		t.Fatalf("expected strictly 4 events (Admitted@tAdmit1, PartialExecution@tPreempt, Admitted@tAdmit2, PartialExecution@PodsReadyTimeout), got %d: %+v", len(execEvents), execEvents)
+		t.Fatalf("expected strictly 4 events (Admitted@tAdmit1, PartialExecution@tPreempt, Admitted@tAdmit2, PartialExecution@PodsReadyTimeout), got %d:\n%s", len(execEvents), dumpEvents(t, execEvents))
 	}
 	if execEvents[0].EventType != ExecutionEventAdmitted || !execEvents[0].Payload.AdmittedTime.Time.Equal(tAdmit1) {
-		t.Errorf("event[0] expected Admitted at %v, got %+v", tAdmit1, execEvents[0])
+		t.Errorf("event[0] expected Admitted at %v, got:\n%s", tAdmit1, dumpEvents(t, execEvents[0]))
 	}
 	if execEvents[1].EventType != ExecutionEventPartial || *execEvents[1].Payload.ExecutionDurationSeconds != 15.0 ||
 		execEvents[1].Payload.InterruptionReason != InterruptionReasonPreempted || !execEvents[1].Payload.Preempted {
-		t.Errorf("event[1] expected PartialExecution (15s, Preempted), got %+v", execEvents[1])
+		t.Errorf("event[1] expected PartialExecution (15s, Preempted), got:\n%s", dumpEvents(t, execEvents[1]))
 	}
 	if execEvents[2].EventType != ExecutionEventAdmitted || !execEvents[2].Payload.AdmittedTime.Time.Equal(tAdmit2) || execEvents[2].Payload.PreemptionCount != 1 {
-		t.Errorf("event[2] expected Admitted at %v with preemptionCount=1, got %+v", tAdmit2, execEvents[2])
+		t.Errorf("event[2] expected Admitted at %v with preemptionCount=1, got:\n%s", tAdmit2, dumpEvents(t, execEvents[2]))
 	}
 	if execEvents[3].EventType != ExecutionEventPartial || *execEvents[3].Payload.ExecutionDurationSeconds != 10.0 ||
 		execEvents[3].Payload.InterruptionReason != InterruptionReasonPodsReadyTimeout || execEvents[3].Payload.Preempted {
-		t.Errorf("event[3] expected PartialExecution (10s, PodsReadyTimeout, preempted=false), got %+v", execEvents[3])
+		t.Errorf("event[3] expected PartialExecution (10s, PodsReadyTimeout, preempted=false), got:\n%s", dumpEvents(t, execEvents[3]))
 	}
 }
 
@@ -327,7 +327,7 @@ func TestFullExecutionWhenCompletionWinsPreemptionRace(t *testing.T) {
 
 			got := readExecEvents(t, scraper)
 			if len(got) != len(tc.want) {
-				t.Fatalf("expected %d events, got %d: %+v", len(tc.want), len(got), got)
+				t.Fatalf("expected %d events, got %d:\n%s", len(tc.want), len(got), dumpEvents(t, got))
 			}
 			for i, want := range tc.want {
 				if got[i].EventType != want.eventType {
@@ -408,7 +408,7 @@ func TestPartialExecutionNodeFailurePodsReadyTimeoutFailedAndScrapeEndedFlush(t 
 	// Verify A (wl-hotswap): Admitted + FullExecution(16s) with unhealthyNodes=["st-node-00"] and 0 PartialExecution
 	hsEvs := byWl["wl-hotswap"]
 	if len(hsEvs) != 2 || hsEvs[0].EventType != ExecutionEventAdmitted || hsEvs[1].EventType != ExecutionEventFull {
-		t.Fatalf("wl-hotswap expected [Admitted, FullExecution], got %+v", hsEvs)
+		t.Fatalf("wl-hotswap expected [Admitted, FullExecution], got:\n%s", dumpEvents(t, hsEvs))
 	}
 	if len(hsEvs[1].Payload.UnhealthyNodes) != 1 || hsEvs[1].Payload.UnhealthyNodes[0] != "st-node-00" {
 		t.Errorf("wl-hotswap FullExecution expected unhealthyNodes=[st-node-00], got %+v", hsEvs[1].Payload.UnhealthyNodes)
@@ -417,23 +417,23 @@ func TestPartialExecutionNodeFailurePodsReadyTimeoutFailedAndScrapeEndedFlush(t 
 	// Verify B (wl-nodefail): PartialExecution(7s, NodeFailure, preempted=false, trueDuration=42.5, mult=2.5)
 	nfEvs := byWl["wl-nodefail"]
 	if len(nfEvs) != 1 || nfEvs[0].EventType != ExecutionEventPartial || nfEvs[0].Payload.InterruptionReason != InterruptionReasonNodeFailure || nfEvs[0].Payload.Preempted {
-		t.Fatalf("wl-nodefail expected [PartialExecution(NodeFailure, preempted=false)], got %+v", nfEvs)
+		t.Fatalf("wl-nodefail expected [PartialExecution(NodeFailure, preempted=false)], got:\n%s", dumpEvents(t, nfEvs))
 	}
 	if nfEvs[0].Payload.TrueDurationSeconds == nil || *nfEvs[0].Payload.TrueDurationSeconds != 42.5 ||
 		nfEvs[0].Payload.MissingDurationMultiplier == nil || *nfEvs[0].Payload.MissingDurationMultiplier != 2.5 {
-		t.Errorf("wl-nodefail missing trueDurationSeconds/missingDurationMultiplier: %+v", nfEvs[0].Payload)
+		t.Errorf("wl-nodefail missing trueDurationSeconds/missingDurationMultiplier:\n%s", dumpEvents(t, nfEvs[0].Payload))
 	}
 
 	// Verify C (wl-failed): Admitted + PartialExecution(9s, Failed), NO FullExecution
 	flEvs := byWl["wl-failed"]
 	if len(flEvs) != 2 || flEvs[1].EventType != ExecutionEventPartial || flEvs[1].Payload.InterruptionReason != InterruptionReasonFailed || *flEvs[1].Payload.ExecutionDurationSeconds != 9.0 {
-		t.Fatalf("wl-failed expected [Admitted, PartialExecution(9s, Failed)], got %+v", flEvs)
+		t.Fatalf("wl-failed expected [Admitted, PartialExecution(9s, Failed)], got:\n%s", dumpEvents(t, flEvs))
 	}
 
 	// Verify D (wl-inflight): Admitted + PartialExecution(20s, ScrapeEnded, workloadState=Admitted)
 	ifEvs := byWl["wl-inflight"]
 	if len(ifEvs) != 2 || ifEvs[1].EventType != ExecutionEventPartial || ifEvs[1].Payload.InterruptionReason != InterruptionReasonScrapeEnded ||
 		ifEvs[1].WorkloadState != WorkloadStateAdmitted || *ifEvs[1].Payload.ExecutionDurationSeconds != 20.0 {
-		t.Fatalf("wl-inflight expected [Admitted, PartialExecution(20s, ScrapeEnded, state=Admitted)], got %+v", ifEvs)
+		t.Fatalf("wl-inflight expected [Admitted, PartialExecution(20s, ScrapeEnded, state=Admitted)], got:\n%s", dumpEvents(t, ifEvs))
 	}
 }

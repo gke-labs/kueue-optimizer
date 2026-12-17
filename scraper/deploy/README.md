@@ -257,7 +257,7 @@ make wait NAMESPACE="${NS}"
 ./bin/kueue-optimizer registry push kueue-cluster-scraper:chamber-test \
   --namespace "${NS}" --port "${PORT}" --repo cluster-scraper --tag chamber-test
 REG_ENDPOINT="$(./bin/kueue-optimizer registry status --namespace "${NS}" --port "${PORT}" --json \
-  | sed -n 's/.*"endpoint"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  | jq -r '.endpoint')"
 
 # 3. Generate chamber kubeconfig and open a temporary port-forward to kwok-kube-apiserver:
 ./bin/kueue-optimizer chamber local-kubeconfig --namespace "${NS}" --port "${PORT}"

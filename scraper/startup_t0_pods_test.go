@@ -222,7 +222,7 @@ func TestVanillaAndChamberT0ParityBoundPendingAndTerminalPodDeletion(t *testing.
 
 	watchEvs := readJSONLines[map[string]any](t, mustReadFile(t, watchLogPath))
 	if len(watchEvs) != 1 || watchEvs[0]["eventType"] != string(EventDeleted) {
-		t.Fatalf("expected exactly 1 Deleted event across PodSucceeded -> GC Deleted, got %d: %+v", len(watchEvs), watchEvs)
+		t.Fatalf("expected exactly 1 Deleted event across PodSucceeded -> GC Deleted, got %d:\n%s", len(watchEvs), dumpEvents(t, watchEvs))
 	}
 	delPl := watchEvs[0]["payload"].(map[string]any)
 	if delPl["deletionTime"] != tPodDone.Format(time.RFC3339) {
@@ -321,13 +321,13 @@ func TestPR28R2PhaseAPodGroupAndManagementOriginUID(t *testing.T) {
 		}
 	}
 	if pl, ok := byWl["wl-pg-alpha"]; !ok {
-		t.Fatalf("missing Admitted event for wl-pg-alpha: %+v", execEvs)
+		t.Fatalf("missing Admitted event for wl-pg-alpha:\n%s", dumpEvents(t, execEvs))
 	} else {
 		if pl.OwnerKind != "PodGroup" || pl.OwnerName != "pg-alpha" {
 			t.Errorf("expected PodGroup/pg-alpha owner, got %s/%s", pl.OwnerKind, pl.OwnerName)
 		}
 		if pl.TrueDurationSeconds == nil || *pl.TrueDurationSeconds != 90 || pl.MissingDurationMultiplier == nil || *pl.MissingDurationMultiplier != 1.5 {
-			t.Errorf("expected PodGroup duration hints (90, 1.5) from Phase A, got %+v", pl)
+			t.Errorf("expected PodGroup duration hints (90, 1.5) from Phase A, got:\n%s", dumpEvents(t, pl))
 		}
 	}
 	if pl, ok := byWl["pod-mgr-standalone-pod-abcde"]; !ok || pl.MultiKueueOriginUID != "mgr-pod-uid-777" {
@@ -466,8 +466,8 @@ func TestRunShutdownFlushDictionaryAndReadyMarkerRace(t *testing.T) {
 		}
 	}
 	if admittedCount != 2 || scrapeEndedCount != 2 {
-		t.Fatalf("expected 2 Admitted and 2 ScrapeEnded PartialExecution events on shutdown, got admitted=%d scrapeEnded=%d (%+v)",
-			admittedCount, scrapeEndedCount, execEvs)
+		t.Fatalf("expected 2 Admitted and 2 ScrapeEnded PartialExecution events on shutdown, got admitted=%d scrapeEnded=%d:\n%s",
+			admittedCount, scrapeEndedCount, dumpEvents(t, execEvs))
 	}
 
 	info, err := os.Stat(dictPath)

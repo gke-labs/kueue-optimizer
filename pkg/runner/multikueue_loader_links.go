@@ -43,7 +43,7 @@ func mergeChunkedIWLs(chunks []InitialWorkloadPodGroup) InitialWorkloadPodGroup 
 	}
 	ordered := make([]InitialWorkloadPodGroup, len(chunks))
 	copy(ordered, chunks)
-	sort.Slice(ordered, func(i, j int) bool {
+	sort.SliceStable(ordered, func(i, j int) bool {
 		return ordered[i].ChunkIndex < ordered[j].ChunkIndex
 	})
 	primary := ordered[0]

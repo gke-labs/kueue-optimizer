@@ -85,7 +85,7 @@ func captureAndReportMultiKueueMetrics(
 	}
 	ordered := fed.OrderedWorkers()
 	entries := make([]prepEntry, 0, 1+len(ordered))
-	entries = append(entries, prepEntry{idx: 0, snapKey: "__manager__", clusterLabel: "manager", mgr: fed.Manager})
+	entries = append(entries, prepEntry{idx: 0, snapKey: schema.ManagerSnapshotKey, clusterLabel: "manager", mgr: fed.Manager})
 	for i, ow := range ordered {
 		entries = append(entries, prepEntry{idx: i + 1, snapKey: ow.Spec.ClusterName, clusterLabel: ow.Spec.ClusterName, mgr: ow.Manager})
 	}
@@ -113,7 +113,7 @@ func captureAndReportMultiKueueMetrics(
 			prepared[ent.idx].promError = err.Error()
 			return nil
 		}
-		prepared[ent.idx].promURL = fmt.Sprintf("http://127.0.0.1:%d", ent.mgr.PrometheusPort)
+		prepared[ent.idx].promURL = fmt.Sprintf("http://127.0.0.1:%d", ent.mgr.EffectivePrometheusPort())
 		prepared[ent.idx].scrapeEpoch = float64(scrapeEp)
 		return nil
 	})
@@ -141,7 +141,7 @@ func captureAndReportMultiKueueMetrics(
 			Snapshot:         snapObj,
 			PrometheusError:  p.promError,
 		}
-		if p.entry.snapKey == "__manager__" {
+		if p.entry.snapKey == schema.ManagerSnapshotKey {
 			tCopy := target
 			mgrTarget = &tCopy
 		} else {
@@ -167,7 +167,7 @@ func captureAndReportMultiKueueMetrics(
 	}
 
 	// Preserve immediate end snapshots (clearing stale-fallback flags).
-	if mgrSnap := endSnaps["__manager__"]; mgrSnap != nil && bundle.Manager != nil {
+	if mgrSnap := endSnaps[schema.ManagerSnapshotKey]; mgrSnap != nil && bundle.Manager != nil {
 		bundle.Manager.Snapshot = mgrSnap
 		bundle.Manager.SnapshotIsStale = false
 	}

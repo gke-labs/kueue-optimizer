@@ -85,7 +85,7 @@ func IsFailedFinishCondition(reason, message string) bool {
 	return false
 }
 
-// GetCondition returns the first status.conditions entry on obj matching condType, or nil.
+// GetCondition returns the last status.conditions entry on obj matching condType, or nil.
 func GetCondition(obj map[string]any, condType string) map[string]any {
 	if obj == nil || condType == "" {
 		return nil
@@ -94,12 +94,13 @@ func GetCondition(obj map[string]any, condType string) map[string]any {
 	if st == nil {
 		return nil
 	}
+	var match map[string]any
 	for _, cm := range SliceOfMaps(st["conditions"]) {
 		if AsString(cm["type"]) == condType {
-			return cm
+			match = cm
 		}
 	}
-	return nil
+	return match
 }
 
 // HasConditionStatus reports whether obj has a status.conditions entry with matching type and status.

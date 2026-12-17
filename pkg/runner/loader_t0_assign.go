@@ -100,14 +100,12 @@ func resolveCQAndLQForCandidate(
 		}
 	}
 
-	if cqName == "" && len(pi.CQsByName) == 1 {
-		for k := range pi.CQsByName {
-			cqName = k
-		}
+	if cqName == "" && pi.CQs.Len() == 1 {
+		cqName = pi.CQs.Keys()[0]
 	}
 
 	if cqName != "" {
-		if _, exists := pi.CQsByName[cqName]; exists && lqName == "" {
+		if pi.CQs.Has(cqName) && lqName == "" {
 			synthLQ := schema.SanitizeK8sName(cqName+"-init-lq", MaxK8sNameLen)
 			k := schema.NamespaceNameKey{Namespace: ns, Name: synthLQ}
 			if _, ok := pi.LQsByKey[k]; !ok {
@@ -118,7 +116,7 @@ func resolveCQAndLQForCandidate(
 	}
 
 	if cqName != "" {
-		if _, exists := pi.CQsByName[cqName]; !exists {
+		if !pi.CQs.Has(cqName) {
 			return "", ""
 		}
 	}
@@ -153,7 +151,7 @@ func resolvePodSetAssignmentForGroup(
 	}
 	var sampleNode map[string]any
 	if firstPlaced != "" {
-		sampleNode = pi.NodesByName[firstPlaced]
+		sampleNode = pi.Nodes.Get(firstPlaced)
 	}
 
 	targetResources := selectTargetResources(reqs, coveredToFlavors, false)
@@ -253,7 +251,7 @@ func resolvePodSetAssignmentForGroup(
 	psa := entry.PSA
 	usesTAS := false
 	if entry.TASTopology != "" {
-		if topoDoc, ok := pi.TopologiesByName[entry.TASTopology]; ok {
+		if topoDoc, ok := pi.Topologies.Lookup(entry.TASTopology); ok {
 			topoLevels := extractTopologyLevels(topoDoc)
 			var validPlacements []string
 			for _, p := range placements {
@@ -266,7 +264,7 @@ func resolvePodSetAssignmentForGroup(
 				}
 			}
 			if len(validPlacements) == count {
-				if ta := schema.BuildTopologyAssignment(validPlacements, topoLevels, pi.NodesByName); ta != nil {
+				if ta := schema.BuildTopologyAssignment(validPlacements, topoLevels, pi.Nodes.RawMap()); ta != nil {
 					psa["topologyAssignment"] = ta
 					usesTAS = true
 				}
@@ -342,7 +340,7 @@ func pickFittingNodeForPod(
 	for rk, rv := range reqs {
 		parsedReqs = append(parsedReqs, reqPair{key: rk, val: schema.ParseK8sQuantity(rv, rk)})
 	}
-	allNodesUsed := len(usedNodes) >= len(pi.NodesByName)
+	allNodesUsed := len(usedNodes) >= pi.Nodes.Len()
 	type pass struct {
 		requireTA    bool
 		preferUnused bool
@@ -352,16 +350,13 @@ func pickFittingNodeForPod(
 		passes = []pass{{true, true}, {true, false}, {false, false}}
 	}
 
-	nodeNames := pi.NodeOrder
-	if len(nodeNames) == 0 {
-		nodeNames = sortedMapKeys(pi.NodesByName)
-	}
+	nodeNames := pi.Nodes.Keys()
 	for _, p := range passes {
 		if p.preferUnused && allNodesUsed {
 			continue
 		}
 		for _, nName := range nodeNames {
-			nDoc, exists := pi.NodesByName[nName]
+			nDoc, exists := pi.Nodes.Lookup(nName)
 			if !exists {
 				continue
 			}
@@ -406,7 +401,7 @@ func pickFittingNodeForPod(
 		}
 	}
 	for _, nName := range nodeNames {
-		if _, exists := pi.NodesByName[nName]; exists {
+		if pi.Nodes.Has(nName) {
 			return nName
 		}
 	}

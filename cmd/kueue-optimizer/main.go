@@ -19,11 +19,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"sync"
 	"sync/atomic"
-	"syscall"
 )
 
 const rootUsage = `kueue-optimizer — Unified CLI for isolated Kueue evaluation chambers
@@ -45,6 +47,9 @@ Subcommands:
   apply-option        Merge staged option YAML overrides onto a baseline infra.json trace
   verify              Run offline manifest and E2E verification checks (kustomize, scraper-manifests, e2e-*)
 
+Environment:
+  KUEUE_OPTIMIZER_ROOT  Path to the kueue-optimizer repository root when invoking the binary outside the repo
+
 Run 'kueue-optimizer <subcommand> --help' for subcommand-specific flags and usage.`
 
 var rootSubcommands = map[string]subcommandHandler{
@@ -62,31 +67,120 @@ var rootSubcommands = map[string]subcommandHandler{
 	"verify":             runVerifyCmd,
 }
 
-func main() {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+var errBrokenStdoutPipe = errors.New("stdout pipe closed")
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigCh)
+type pipeTrackingWriter struct {
+	w      io.Writer
+	broken atomic.Bool
+	onPipe func()
+	once   sync.Once
+}
 
-	var gotSig atomic.Int32
+func newPipeTrackingWriter(w io.Writer, onPipe func()) *pipeTrackingWriter {
+	return &pipeTrackingWriter{w: w, onPipe: onPipe}
+}
+
+func (p *pipeTrackingWriter) Write(b []byte) (int, error) {
+	if p.broken.Load() {
+		return 0, errBrokenStdoutPipe
+	}
+	n, err := p.w.Write(b)
+	if err != nil && isBrokenPipeErr(err) {
+		p.broken.Store(true)
+		if p.onPipe != nil {
+			p.once.Do(p.onPipe)
+		}
+		return n, err
+	}
+	return n, err
+}
+
+func (p *pipeTrackingWriter) BrokenPipe() bool {
+	return p.broken.Load()
+}
+
+// installSignalHandler translates the 1st interrupt signal into graceful ctx
+// cancellation and the 2nd interrupt signal into an immediate force-exit so a
+// slow or stuck teardown never swallows a second Ctrl-C. Callers must invoke
+// cleanup before exiting to stop signal delivery and release the watcher goroutine.
+func installSignalHandler(
+	parent context.Context,
+	sigCh <-chan os.Signal,
+	stderr io.Writer,
+	stopNotify func(),
+	resetSignals func(),
+	onForceExit func(code int),
+) (ctx context.Context, cancel context.CancelFunc, firstSigCode func() int, cleanup func()) {
+	ctx, cancel = context.WithCancel(parent)
+	done := make(chan struct{})
+	var gotSigCode atomic.Int32
+
 	go func() {
-		sig, ok := <-sigCh
-		if !ok {
+		select {
+		case <-done:
 			return
+		case sig, ok := <-sigCh:
+			if !ok {
+				return
+			}
+			gotSigCode.Store(int32(signalExitCode(sig)))
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, "==> Stopping gracefully; press Ctrl-C again to force exit")
+			}
+			cancel()
 		}
-		if s, ok := sig.(syscall.Signal); ok {
-			gotSig.Store(int32(s))
-		} else {
-			gotSig.Store(int32(syscall.SIGINT))
+
+		// A second interrupt signal forces immediate termination while graceful teardown runs.
+		select {
+		case <-done:
+			return
+		case sig, ok := <-sigCh:
+			if !ok {
+				return
+			}
+			if resetSignals != nil {
+				resetSignals()
+			}
+			if onForceExit != nil {
+				onForceExit(signalExitCode(sig))
+			}
 		}
-		cancel()
 	}()
 
+	var stopOnce sync.Once
+	cleanup = func() {
+		stopOnce.Do(func() {
+			if stopNotify != nil {
+				stopNotify()
+			}
+			close(done)
+			cancel()
+		})
+	}
+	firstSigCode = func() int {
+		return int(gotSigCode.Load())
+	}
+	return ctx, cancel, firstSigCode, cleanup
+}
+
+func main() {
+	ignoreSIGPIPE()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, interruptSignals...)
+	ctx, _, firstSigCode, stopSignals := installSignalHandler(
+		context.Background(),
+		sigCh,
+		os.Stderr,
+		func() { signal.Stop(sigCh) },
+		func() { signal.Reset(interruptSignals...) },
+		os.Exit,
+	)
+
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
-	if sigNum := int(gotSig.Load()); sigNum > 0 && code < 128 {
-		code = 128 + sigNum
+	stopSignals()
+	if sigCode := firstSigCode(); sigCode >= 128 && code < 128 {
+		code = sigCode
 	}
 	os.Exit(code)
 }
@@ -101,5 +195,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return dispatchSubcommand(ctx, "subcommand", rootUsage, args, stdout, stderr, rootSubcommands)
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	pw := newPipeTrackingWriter(stdout, cancelRun)
+	code := dispatchSubcommand(runCtx, "subcommand", rootUsage, args, pw, stderr, rootSubcommands)
+	if pw.BrokenPipe() && ctx.Err() == nil && code != 2 {
+		return 0
+	}
+	return code
 }

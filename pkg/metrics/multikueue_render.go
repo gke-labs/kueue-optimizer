@@ -44,7 +44,7 @@ type MultiKueueReportMetadata struct {
 	CollectionWarnings []string          `json:"collectionWarnings"`
 }
 
-// MultiKueueReport matches the exact JSON output schema of multikueue_metrics_report.py --json-out.
+// MultiKueueReport holds the structured JSON output schema for MultiKueue metrics reports (`--json-out`).
 type MultiKueueReport struct {
 	Metadata                  MultiKueueReportMetadata `json:"metadata"`
 	DispatchRows              [][]string               `json:"dispatchRows"`
@@ -120,6 +120,7 @@ func ComputeMultiKueueReport(bundle *MultiKueueMetricsBundle, opts MultiKueueRep
 		workerNSMap[wName] = bundle.Workers[wName].Namespace
 	}
 
+	evalDur, _ := validEvalWindow(bundle.StartEpoch, bundle.EndEpoch)
 	return &MultiKueueReport{
 		Metadata: MultiKueueReportMetadata{
 			ManagerNamespace:   mgrNS,
@@ -132,7 +133,7 @@ func ComputeMultiKueueReport(bundle *MultiKueueMetricsBundle, opts MultiKueueRep
 			StartEpoch:         bundle.StartEpoch,
 			EndEpoch:           bundle.EndEpoch,
 			QueryEndEpoch:      bundle.QueryEndEpoch,
-			DurationSec:        math.Max(0.0, bundle.EndEpoch-bundle.StartEpoch),
+			DurationSec:        evalDur,
 			StepSec:            bundle.Step,
 			CollectionWarnings: collectionWarnings,
 		},
@@ -191,7 +192,7 @@ func PrintMultiKueueReport(out io.Writer, report *MultiKueueReport) {
 		_, _ = fmt.Fprintf(out, "Workloads Submitted:  %d JobSets (%d total pods)\n", meta.JobSetCount, meta.TotalPods)
 	}
 	_, _ = fmt.Fprintf(out, "Eval Window:          %s -> %s (%.1fs)\n", startISO, endISO, meta.DurationSec)
-	_, _ = fmt.Fprintf(out, "Prometheus Query End: %s (step=%gs)\n", qEndISO, meta.StepSec)
+	_, _ = fmt.Fprintf(out, "Prometheus Query End: %s (step=%.6gs)\n", qEndISO, meta.StepSec)
 	for _, warning := range meta.CollectionWarnings {
 		_, _ = fmt.Fprintf(out, "WARNING: %s\n", warning)
 	}
@@ -365,7 +366,7 @@ func WriteReportJSON(path string, report *MultiKueueReport) error {
 	return nil
 }
 
-// ResolveMultiKueueQueryEndEpoch matches multikueue_metrics_report.py query_end_epoch resolution:
+// ResolveMultiKueueQueryEndEpoch resolves the MultiKueue Prometheus query upper bound:
 // when queryEndEpoch is nil -> endEpoch + 1.0; else finite check + integer +1.0 padding if >= endEpoch.
 func ResolveMultiKueueQueryEndEpoch(endEpoch float64, queryEndEpoch *float64) (float64, error) {
 	if queryEndEpoch == nil {
@@ -373,7 +374,7 @@ func ResolveMultiKueueQueryEndEpoch(endEpoch float64, queryEndEpoch *float64) (f
 	}
 	qEnd := *queryEndEpoch
 	if math.IsNaN(qEnd) || math.IsInf(qEnd, 0) {
-		return 0, fmt.Errorf("query_end_epoch (%v) must be finite.", qEnd)
+		return 0, fmt.Errorf("query_end_epoch (%v) must be finite", qEnd)
 	}
 	if qEnd >= endEpoch && qEnd == math.Trunc(qEnd) {
 		qEnd += 1.0

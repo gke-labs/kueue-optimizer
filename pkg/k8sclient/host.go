@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"strings"
 	"time"
@@ -30,6 +31,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -51,9 +54,12 @@ const (
 // HostClient wraps native client-go typed and dynamic clients for managing chambers
 // on the host Kubernetes cluster.
 type HostClient struct {
-	restConfig *rest.Config
-	clientset  kubernetes.Interface
-	dynamic    dynamic.Interface
+	restConfig         *rest.Config
+	clientset          kubernetes.Interface
+	dynamic            dynamic.Interface
+	gvrResolver        *discoveryGVRResolver
+	deletePollInterval time.Duration
+	newExecExecutor    func(cfg *rest.Config, reqURL *url.URL) (remotecommand.Executor, error)
 }
 
 // NewHostClient initializes a HostClient using standard clientcmd loading rules
@@ -89,18 +95,24 @@ func NewHostClientFromConfig(cfg *rest.Config) (*HostClient, error) {
 		return nil, fmt.Errorf("create host dynamic client: %w", err)
 	}
 	return &HostClient{
-		restConfig: cfgCopy,
-		clientset:  cs,
-		dynamic:    dyn,
+		restConfig:  cfgCopy,
+		clientset:   cs,
+		dynamic:     dyn,
+		gvrResolver: newDiscoveryGVRResolver(cs.Discovery()),
 	}, nil
 }
 
 // NewHostClientFromClients constructs a HostClient from explicit clients (primarily for testing).
 func NewHostClientFromClients(cfg *rest.Config, clientset kubernetes.Interface, dyn dynamic.Interface) *HostClient {
+	var disc discovery.DiscoveryInterface
+	if clientset != nil {
+		disc = clientset.Discovery()
+	}
 	return &HostClient{
-		restConfig: cfg,
-		clientset:  clientset,
-		dynamic:    dyn,
+		restConfig:  cfg,
+		clientset:   clientset,
+		dynamic:     dyn,
+		gvrResolver: newDiscoveryGVRResolver(disc),
 	}
 }
 
@@ -140,25 +152,30 @@ func (h *HostClient) DeleteNamespace(ctx context.Context, name string) error {
 		}
 		return annotateGKEAuthError(fmt.Errorf("delete namespace %q: %w", name, err))
 	}
-	deadline := time.Now().Add(5 * time.Minute)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
+	pollInterval := h.deletePollInterval
+	if pollInterval <= 0 {
+		pollInterval = 500 * time.Millisecond
 	}
-	for {
-		_, getErr := h.clientset.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+	pollErr := wait.PollUntilContextTimeout(ctx, pollInterval, 5*time.Minute, true, func(pollCtx context.Context) (bool, error) {
+		_, getErr := h.clientset.CoreV1().Namespaces().Get(pollCtx, name, metav1.GetOptions{})
 		if getErr != nil {
 			if apierrors.IsNotFound(getErr) {
-				return nil
+				return true, nil
 			}
-			return annotateGKEAuthError(fmt.Errorf("wait for namespace %q deletion: %w", name, getErr))
+			return false, annotateGKEAuthError(fmt.Errorf("wait for namespace %q deletion: %w", name, getErr))
 		}
-		if time.Now().After(deadline) {
+		return false, nil
+	})
+	if pollErr != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("wait for namespace %q deletion cancelled: %w", name, ctx.Err())
+		}
+		if errors.Is(pollErr, context.DeadlineExceeded) {
 			return fmt.Errorf("timed out waiting for namespace %q to finish terminating", name)
 		}
-		if err := schema.SleepContext(ctx, 500*time.Millisecond); err != nil {
-			return fmt.Errorf("wait for namespace %q deletion cancelled: %w", name, err)
-		}
+		return pollErr
 	}
+	return nil
 }
 
 // GetSecret retrieves a Secret from the host cluster.
@@ -273,7 +290,24 @@ func (h *HostClient) GetPodLogs(ctx context.Context, ns, podName, container stri
 	return string(raw), nil
 }
 
-// ExecInDeployment executes cmd inside a ready Pod belonging to depName using SPDY remotecommand.
+func newRemoteCommandExecutor(cfg *rest.Config, reqURL *url.URL) (remotecommand.Executor, error) {
+	spdyExec, err := remotecommand.NewSPDYExecutor(cfg, http.MethodPost, reqURL)
+	if err != nil {
+		return nil, err
+	}
+	wsExec, wsErr := remotecommand.NewWebSocketExecutor(cfg, http.MethodGet, reqURL.String())
+	if wsErr != nil {
+		return spdyExec, nil
+	}
+	fallbackExec, fbErr := remotecommand.NewFallbackExecutor(wsExec, spdyExec, shouldFallbackToSPDY)
+	if fbErr != nil {
+		return spdyExec, nil
+	}
+	return fallbackExec, nil
+}
+
+// ExecInDeployment executes cmd inside a ready Pod belonging to depName using WebSocket
+// remotecommand with automatic fallback to SPDY.
 func (h *HostClient) ExecInDeployment(ctx context.Context, ns, depName, container string, cmd []string) (stdout, stderr string, err error) {
 	if len(cmd) == 0 {
 		return "", "", errors.New("exec command must be non-empty")
@@ -318,9 +352,13 @@ func (h *HostClient) ExecInDeployment(ctx context.Context, ns, depName, containe
 		return "", "", err
 	}
 
-	executor, err := remotecommand.NewSPDYExecutor(h.restConfig, http.MethodPost, reqURL)
+	execFactory := h.newExecExecutor
+	if execFactory == nil {
+		execFactory = newRemoteCommandExecutor
+	}
+	executor, err := execFactory(h.restConfig, reqURL)
 	if err != nil {
-		return "", "", fmt.Errorf("create SPDY executor for %s/%s (pod %s): %w", ns, depName, pod.Name, err)
+		return "", "", fmt.Errorf("create remotecommand executor for %s/%s (pod %s): %w", ns, depName, pod.Name, err)
 	}
 
 	var outBuf, errBuf bytes.Buffer
@@ -332,7 +370,8 @@ func (h *HostClient) ExecInDeployment(ctx context.Context, ns, depName, containe
 }
 
 // SSAApplyDocs applies Kubernetes manifest documents via Server-Side Apply using
-// dynamic.Interface (Force=true), applying Namespace documents first.
+// dynamic.Interface (Force=true), applying Namespace documents first and consulting
+// API discovery for kinds not in the static GroupKind table.
 func (h *HostClient) SSAApplyDocs(ctx context.Context, docs []map[string]any, fieldManager string) error {
 	if h.dynamic == nil {
 		return errors.New("dynamic client must not be nil")
@@ -358,8 +397,7 @@ func (h *HostClient) SSAApplyDocs(ctx context.Context, docs []map[string]any, fi
 			return fmt.Errorf("manifest document must define kind and metadata.name (got kind=%q name=%q)", kind, name)
 		}
 
-		_, known := LookupResourceAPIInfo(kind)
-		gvr, namespaced := ResolveGVR(apiVersion, kind)
+		gvr, namespaced, _ := h.gvrResolver.Resolve(ctx, apiVersion, kind)
 		payload, err := json.Marshal(doc)
 		if err != nil {
 			return fmt.Errorf("marshal %s %s: %w", kind, name, err)
@@ -368,14 +406,10 @@ func (h *HostClient) SSAApplyDocs(ctx context.Context, docs []map[string]any, fi
 		var patchErr error
 		if namespaced {
 			effNS := ns
-			if effNS == "" && known {
+			if effNS == "" {
 				effNS = "default"
 			}
-			if effNS != "" {
-				_, patchErr = h.dynamic.Resource(gvr).Namespace(effNS).Patch(ctx, name, types.ApplyPatchType, payload, patchOpts)
-			} else {
-				_, patchErr = h.dynamic.Resource(gvr).Patch(ctx, name, types.ApplyPatchType, payload, patchOpts)
-			}
+			_, patchErr = h.dynamic.Resource(gvr).Namespace(effNS).Patch(ctx, name, types.ApplyPatchType, payload, patchOpts)
 		} else {
 			_, patchErr = h.dynamic.Resource(gvr).Patch(ctx, name, types.ApplyPatchType, payload, patchOpts)
 		}
@@ -393,10 +427,12 @@ func (h *HostClient) SSAApplyDocs(ctx context.Context, docs []map[string]any, fi
 }
 
 // ServiceProxyGet proxies an HTTP GET through the host Kubernetes API server to a Service.
+// On non-2xx responses, it returns any raw response body alongside the error so callers
+// (such as Prometheus API clients) can inspect structured upstream error payloads.
 func (h *HostClient) ServiceProxyGet(ctx context.Context, ns, schemeName, service, port, path string, query map[string]string) ([]byte, error) {
 	raw, err := h.clientset.CoreV1().Services(ns).ProxyGet(schemeName, service, port, path, query).DoRaw(ctx)
 	if err != nil {
-		return nil, annotateGKEAuthError(fmt.Errorf("service proxy GET %s/%s:%s%s: %w", ns, service, port, path, err))
+		return raw, annotateGKEAuthError(fmt.Errorf("service proxy GET %s/%s:%s%s: %w", ns, service, port, path, err))
 	}
 	return raw, nil
 }

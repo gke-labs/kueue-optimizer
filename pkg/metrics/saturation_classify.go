@@ -45,6 +45,9 @@ func ClassifyWorkloadForSaturation(
 	for _, s := range psSlices {
 		wlPodCount += s.PodCount
 	}
+	if _, ok := validEvalWindow(startEpoch, endEpoch); !ok {
+		return WorkloadSaturationClassification{Outcome: "out_of_window", PodCount: wlPodCount}
+	}
 
 	podPhases := make([]string, len(pods))
 	hasFailedPods := false
@@ -348,14 +351,17 @@ func accumulateKueueWorkloads(
 
 		seenPodIDs := make(map[string]struct{}, len(rawAssoc))
 		assocPods := make([]map[string]any, 0, len(rawAssoc))
-		for idx, p := range rawAssoc {
+		for _, p := range rawAssoc {
+			if p == nil {
+				continue
+			}
 			pm := schema.AsMap(p["metadata"])
 			pid := schema.AnyToString(pm["uid"])
 			if pid == "" {
 				pid = schema.AnyToString(pm["name"])
 			}
 			if pid == "" {
-				pid = fmt.Sprintf("anon-%d", idx)
+				pid = fmt.Sprintf("__ptr_%p", p)
 			}
 			if _, dup := seenPodIDs[pid]; !dup {
 				seenPodIDs[pid] = struct{}{}
@@ -399,6 +405,9 @@ func accumulateKueueWorkloads(
 }
 
 func accumulateInfraPods(acc *SaturationAccumulator, infraPods []map[string]any, startEpoch, endEpoch float64) {
+	if _, ok := validEvalWindow(startEpoch, endEpoch); !ok {
+		return
+	}
 	for _, pod := range infraPods {
 		if pod == nil {
 			continue

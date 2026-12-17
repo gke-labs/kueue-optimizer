@@ -325,12 +325,8 @@ type multiKueueReplaySession struct {
 	out               io.Writer
 	errOut            io.Writer
 
-	cachedSnapshots       map[string]map[string]any
-	offlineWorkers        map[string]bool
-	unreachableWorkers    map[string]bool
-	workerOutageEpochs    map[string]float64
-	workerOutageIntervals map[string][]metrics.OutageInterval
-	nodeTimelines         map[string][]map[string]any
+	health        *workerHealth
+	nodeTimelines map[string][]map[string]any
 
 	t0HeldTemplateWorkers        map[string]bool
 	t0HeldTemplateWLsByWorker    map[string]map[[2]string]bool
@@ -371,20 +367,22 @@ type multiKueueReplaySession struct {
 
 	stopRequested bool
 	receivedSig   int
-	stopReason    string
+	stopReason    StopReason
 	startEpoch    float64
 	t0Start       time.Time
 
 	lastPolledWorkloads map[string][]map[string]any
 	lastPollAt          time.Time
+	mgrPollFailures     int
 
-	stateMu           sync.Mutex
-	pendingDownCounts map[string]int
-	workerOutageCh    map[string]chan struct{}
-	outageWG          sync.WaitGroup
-	inFlightOutages   int
-	outageErrors      []error
-	loopExited        bool
+	stateMu         sync.Mutex
+	workerOutageCh  map[string]chan struct{}
+	outageWG        sync.WaitGroup
+	outageCtx       context.Context
+	outageCancel    context.CancelFunc
+	inFlightOutages int
+	outageErrors    []error
+	loopExited      bool
 }
 
 func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBundle *MultiKueueScenarioBundle, opts MultiKueueReplayOptions) (*multiKueueReplaySession, error) {
@@ -399,16 +397,12 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		federation:                   federation,
 		mkBundle:                     mkBundle,
 		maxRunSeconds:                opts.MaxRunSeconds,
-		statusIntervalSec:            opts.StatusIntervalSec,
+		statusIntervalSec:            math.Max(0.01, opts.StatusIntervalSec),
 		waitForCompletion:            opts.WaitForCompletion,
 		speedup:                      speedup,
 		out:                          opts.Out,
 		errOut:                       opts.ErrOut,
-		cachedSnapshots:              opts.CachedSnapshots,
-		offlineWorkers:               opts.OfflineWorkers,
-		unreachableWorkers:           opts.UnreachableWorkers,
-		workerOutageEpochs:           opts.WorkerOutageEpochs,
-		workerOutageIntervals:        opts.WorkerOutageIntervals,
+		health:                       newWorkerHealth(),
 		nodeTimelines:                make(map[string][]map[string]any),
 		t0HeldTemplateWorkers:        make(map[string]bool),
 		t0HeldTemplateWLsByWorker:    make(map[string]map[[2]string]bool),
@@ -431,25 +425,30 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		fifoGateByCluster:            make(map[string]float64),
 		deferredOfflineDeletes:       make(map[string][]ScheduledWorkflowDeletion),
 		skippedOfflineKeys:           make(map[string]map[OwnerKey]bool),
-		stopReason:                   "completed",
+		stopReason:                   StopReasonCompleted,
 		lastPolledWorkloads:          make(map[string][]map[string]any),
-		pendingDownCounts:            make(map[string]int),
 		workerOutageCh:               make(map[string]chan struct{}),
 	}
-	if s.cachedSnapshots == nil {
-		s.cachedSnapshots = make(map[string]map[string]any)
+	for k, v := range opts.CachedSnapshots {
+		if v != nil {
+			s.health.SetSnapshot(k, deepCopyMap(v))
+		}
 	}
-	if s.offlineWorkers == nil {
-		s.offlineWorkers = make(map[string]bool)
+	for k, v := range opts.OfflineWorkers {
+		if v {
+			s.health.offline[k] = true
+		}
 	}
-	if s.unreachableWorkers == nil {
-		s.unreachableWorkers = make(map[string]bool)
+	for k, v := range opts.UnreachableWorkers {
+		if v {
+			s.health.unreachable[k] = true
+		}
 	}
-	if s.workerOutageEpochs == nil {
-		s.workerOutageEpochs = make(map[string]float64)
+	for k, v := range opts.WorkerOutageEpochs {
+		s.health.outageEpochs[k] = v
 	}
-	if s.workerOutageIntervals == nil {
-		s.workerOutageIntervals = make(map[string][]metrics.OutageInterval)
+	for k, ivs := range opts.WorkerOutageIntervals {
+		s.health.outageIntervals[k] = append([]metrics.OutageInterval(nil), ivs...)
 	}
 	if opts.T0State != nil {
 		for w := range opts.T0State.T0HeldTemplateWorkers {

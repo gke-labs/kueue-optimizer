@@ -141,41 +141,29 @@ rm -rf /tmp/st100-anon /tmp/st100-dict.txt
   --scrape-dictionary-file /tmp/st100-dict.txt | tee /tmp/st100-orig.log
 
 # 2. Verify zero leaks, subdomain vs apex allowlist, Topology & TAS annotation key consistency:
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-dict_path = Path("/tmp/st100-dict.txt")
-assert oct(dict_path.stat().st_mode & 0o777) == "0o600"
-infra_txt = Path("/tmp/st100-anon/infra.json").read_text(encoding="utf-8")
-wf_txt = Path("/tmp/st100-anon/workflows.json").read_text(encoding="utf-8")
-exec_txt = Path("/tmp/st100-anon/execution-time.json").read_text(encoding="utf-8")
-all_txt = "\n".join((infra_txt, wf_txt, exec_txt))
-
-leaked = [
-    "corp.internal/fabric-block", "corp.internal/rack-slice",
-    "public.example.com/internal-fleet", "secret-fleet-9",
-    "blk-0", "blk-1", "rack-0", "rack-1", "rack-2", "rack-3",
-    "topo-corp-fabric", "rf-corp-tas", "cq-corp-tas", "ns-corp-tas",
-]
-found = [t for t in leaked if t in all_txt]
-assert not found, f"Plaintext leak(s) found: {found}"
-assert '"tier1.public.example.com/hw-class":"tpu-v7x"' in infra_txt, "Subdomain allowlist label must stay plain"
-
-dict_map = dict(line.split(" ", 1) for line in dict_path.read_text(encoding="utf-8").splitlines() if " " in line)
-inv = {v: k for k, v in dict_map.items()}
-k_fabric = inv["corp.internal/fabric-block"]
-k_rack = inv["corp.internal/rack-slice"]
-assert k_fabric.startswith("k-") and k_rack.startswith("k-")
-
-infra_recs = [json.loads(ln) for ln in infra_txt.splitlines() if ln.strip()]
-topos = [r["payload"] for r in infra_recs if r.get("eventType") == "New" and r.get("payload", {}).get("kind") == "Topology"]
-assert len(topos) == 1
-assert [lv["nodeLabel"] for lv in topos[0]["spec"]["levels"]] == [k_fabric, k_rack, "kubernetes.io/hostname"]
-assert f'"kueue.x-k8s.io/podset-required-topology":"{k_rack}"' in wf_txt
-assert f'"kueue.x-k8s.io/podset-preferred-topology":"{k_fabric}"' in wf_txt
-print(f"OK: 0 leaks; TAS Topology ({k_fabric}, {k_rack}, kubernetes.io/hostname) & subdomain allowlist verified.")
-PY
+( set -euo pipefail
+  mode=$(stat -c '%a' /tmp/st100-dict.txt 2>/dev/null || stat -f '%Lp' /tmp/st100-dict.txt)
+  [ "$mode" = "600" ] || { echo "ERROR: expected mode 600, got $mode" >&2; exit 1; }
+  for tok in corp.internal/fabric-block corp.internal/rack-slice \
+    public.example.com/internal-fleet secret-fleet-9 blk-0 blk-1 \
+    rack-0 rack-1 rack-2 rack-3 topo-corp-fabric rf-corp-tas cq-corp-tas ns-corp-tas; do
+    if grep -Fq "$tok" /tmp/st100-anon/infra.json /tmp/st100-anon/workflows.json /tmp/st100-anon/execution-time.json; then
+      echo "ERROR: plaintext leak found: $tok" >&2; exit 1
+    fi
+  done
+  grep -Fq '"tier1.public.example.com/hw-class":"tpu-v7x"' /tmp/st100-anon/infra.json
+  k_fabric=$(awk '$2 == "corp.internal/fabric-block" { print $1; exit }' /tmp/st100-dict.txt)
+  k_rack=$(awk '$2 == "corp.internal/rack-slice" { print $1; exit }' /tmp/st100-dict.txt)
+  case "$k_fabric:$k_rack" in k-*:k-*) ;; *) echo "ERROR: missing k- mappings ($k_fabric, $k_rack)" >&2; exit 1 ;; esac
+  jq -se --arg kf "$k_fabric" --arg kr "$k_rack" '
+    [.[] | select(.eventType=="New" and .payload.kind=="Topology") | .payload] as $topos |
+    ($topos | length) == 1 and
+    ([$topos[0].spec.levels[].nodeLabel] == [$kf, $kr, "kubernetes.io/hostname"])
+  ' /tmp/st100-anon/infra.json > /dev/null
+  grep -Fq "\"kueue.x-k8s.io/podset-required-topology\":\"$k_rack\"" /tmp/st100-anon/workflows.json
+  grep -Fq "\"kueue.x-k8s.io/podset-preferred-topology\":\"$k_fabric\"" /tmp/st100-anon/workflows.json
+  echo "OK: 0 leaks; TAS Topology ($k_fabric, $k_rack, kubernetes.io/hostname) & subdomain allowlist verified."
+)
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:
 ./bin/kueue-optimizer testrunner /tmp/st100-anon --no-skip-initial-offset --dry-run

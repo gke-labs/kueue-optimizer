@@ -296,7 +296,7 @@ func buildHashingPartA() []*ScenarioSpec {
 		hJS := hmacName(salt93, fmt.Sprintf("post-t0-train-%d", i))
 		hWL := hmacName(salt93, fmt.Sprintf("jobset-post-t0-train-%d-wl", i))
 		wfEv, exList := makeScrapedJobSet(jobOpts{
-			name: hJS, arrivalSec: 2.0 + float64(i)*0.2, durationSec: 12.0,
+			name: hJS, arrivalSec: 2.0 + float64(float64(i)*0.2), durationSec: 12.0,
 			lq: "lq-hash-t0", cq: "cq-hash-t0", numPods: 1, tpuPerPod: common.IntPtr(4), prio: "p-std",
 		})
 		setExecWorkloadName(exList, hWL)

@@ -318,7 +318,7 @@ func buildScalePartA() []*ScenarioSpec {
 		addScaleT0InfiniteDeployment(&inf, &wf, &ex, fmt.Sprintf("t0-mdep-%02d", i), "lq-scale-mixed", "cq-scale-mixed", 64+i, 4, "")
 	}
 	for i := 0; i < 800; i++ {
-		arrT := 1.0 + 4.0*float64(i/200)
+		arrT := 1.0 + float64(4.0*float64(i/200))
 		addScaleArrivingBatchJob(&wf, &ex, scaleArrBatchJobOpts{
 			name: fmt.Sprintf("arr-mjob-%03d", i), arrivalSec: arrT, durationSec: 8.0,
 			lq: "lq-scale-mixed", cq: "cq-scale-mixed", tpuPerPod: 4,
@@ -326,12 +326,12 @@ func buildScalePartA() []*ScenarioSpec {
 	}
 	for i := 0; i < 100; i++ {
 		addJob(&wf, &ex, jobOpts{
-			name: fmt.Sprintf("arr-mjs-%03d", i), arrivalSec: 3.0 + 5.0*float64(i/50), durationSec: 8.0,
+			name: fmt.Sprintf("arr-mjs-%03d", i), arrivalSec: 3.0 + float64(5.0*float64(i/50)), durationSec: 8.0,
 			lq: "lq-scale-mixed", cq: "cq-scale-mixed", tpuPerPod: common.IntPtr(4),
 		})
 	}
 	for i := 0; i < 100; i++ {
-		addScaleArrivingStandalonePod(&wf, &ex, fmt.Sprintf("arr-mpod-%03d", i), 6.0+5.0*float64(i/50), 8.0, "lq-scale-mixed", "cq-scale-mixed", 4, "")
+		addScaleArrivingStandalonePod(&wf, &ex, fmt.Sprintf("arr-mpod-%03d", i), 6.0+float64(5.0*float64(i/50)), 8.0, "lq-scale-mixed", "cq-scale-mixed", 4, "")
 	}
 	scenarios = append(scenarios, &ScenarioSpec{
 		ScenarioID:       "st50",
@@ -435,13 +435,13 @@ func buildScalePartA() []*ScenarioSpec {
 	}
 	for i := 0; i < 80; i++ {
 		addJob(&wf, &ex, jobOpts{
-			name: fmt.Sprintf("arr-pair-js-%03d", i), arrivalSec: 2.0 + 4.0*float64(i/40), durationSec: 9.0,
+			name: fmt.Sprintf("arr-pair-js-%03d", i), arrivalSec: 2.0 + float64(4.0*float64(i/40)), durationSec: 9.0,
 			lq: "lq-tas-slices", cq: "cq-tas-slices", numPods: 2, tpuPerPod: common.IntPtr(4),
 			tasLevel: "cloud.google.com/gke-tpu-partition-2x2x2-id",
 		})
 	}
 	for i := 0; i < 1000; i++ {
-		arrT := 1.0 + 4.0*float64(i/250)
+		arrT := 1.0 + float64(4.0*float64(i/250))
 		addScaleArrivingBatchJob(&wf, &ex, scaleArrBatchJobOpts{
 			name: fmt.Sprintf("arr-host-job-%04d", i), arrivalSec: arrT, durationSec: 8.0,
 			lq: "lq-tas-slices", cq: "cq-tas-slices", tpuPerPod: 4, tasRequired: "kubernetes.io/hostname",
@@ -494,7 +494,7 @@ func buildScalePartA() []*ScenarioSpec {
 		})
 	}
 	for i := 0; i < 1016; i++ {
-		arrT := 2.0 + 4.0*float64(i/254)
+		arrT := 2.0 + float64(4.0*float64(i/254))
 		addScaleArrivingBatchJob(&wf, &ex, scaleArrBatchJobOpts{
 			name: fmt.Sprintf("arr-bf-small-%04d", i), arrivalSec: arrT, durationSec: 8.0,
 			lq: "lq-tas-backfill", cq: "cq-tas-backfill", tpuPerPod: 4, tasRequired: "kubernetes.io/hostname",

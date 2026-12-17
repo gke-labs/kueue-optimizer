@@ -330,7 +330,7 @@ func RenderKueueControllerConfig(
 		)
 		if opts.EmitFeatureGateWarnings {
 			for _, w := range warnings {
-				fmt.Printf("WARN: %s\n", w)
+				chamberPrintf(nil, "WARN: %s\n", w)
 			}
 		}
 	}

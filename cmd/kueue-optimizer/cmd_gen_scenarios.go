@@ -49,12 +49,25 @@ func runGenScenariosCmd(ctx context.Context, args []string, stdout, stderr io.Wr
 	return dispatchSubcommand(ctx, "gen-scenarios suite", genScenariosRootUsage, args, stdout, stderr, genScenariosSubcommands)
 }
 
+func resolveSuiteOutputDir(explicitOut, explicitRoot, relSuite string) (outputDir, repoRoot string, err error) {
+	repoRoot = strings.TrimSpace(explicitRoot)
+	var rootErr error
+	if repoRoot == "" {
+		_, repoRoot, rootErr = chamber.ResolveDeployDirE()
+	}
+	if strings.TrimSpace(explicitOut) != "" {
+		return explicitOut, repoRoot, nil
+	}
+	if repoRoot == "" {
+		return "", "", fmt.Errorf("cannot determine default --output-dir: %w", rootErr)
+	}
+	return filepath.Join(repoRoot, "testscenarios", relSuite), repoRoot, nil
+}
+
 func runGenSampleScrape(_ context.Context, args []string, stdout, stderr io.Writer) int {
-	_, repoRoot := chamber.ResolveDeployDir()
-	fs := newFlagSet("gen-scenarios sample-scrape", io.Discard)
+	fs := newFlagSet("gen-scenarios sample-scrape")
 	opts := bindGenScenarioCheckFlags(
 		fs,
-		filepath.Join(repoRoot, "testscenarios", "sample-scrape"),
 		"Destination directory for infra.json, workflows.json, and execution-time.json",
 		"Verify committed JSONL files match the generator byte-for-byte without writing",
 		false,
@@ -65,15 +78,21 @@ func runGenSampleScrape(_ context.Context, args []string, stdout, stderr io.Writ
 		return code
 	}
 
+	outDir, _, err := resolveSuiteOutputDir(opts.outputDir, opts.rootDir, "sample-scrape")
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
+	}
+
 	if opts.check {
-		if err := samplescrape.Check(opts.outputDir); err != nil {
+		if err := samplescrape.Check(outDir); err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "OK: %s matches sample-scrape generator byte-for-byte (3/3 JSONL files).\n", opts.outputDir)
+		fmt.Fprintf(stdout, "OK: %s matches sample-scrape generator byte-for-byte (3/3 JSONL files).\n", outDir)
 		return 0
 	}
-	if err := samplescrape.Generate(opts.outputDir, stdout); err != nil {
+	if err := samplescrape.Generate(outDir, stdout); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
@@ -81,11 +100,9 @@ func runGenSampleScrape(_ context.Context, args []string, stdout, stderr io.Writ
 }
 
 func runGenSelfTests(_ context.Context, args []string, stdout, stderr io.Writer) int {
-	_, repoRoot := chamber.ResolveDeployDir()
-	fs := newFlagSet("gen-scenarios self-tests", io.Discard)
+	fs := newFlagSet("gen-scenarios self-tests")
 	opts := bindGenScenarioCheckFlags(
 		fs,
-		filepath.Join(repoRoot, "testscenarios", "self-tests"),
 		"Suite directory for st01-st101 scenarios, AGENTS.md, and README.md",
 		"Verify all generated JSONL, AGENTS.md, and README.md files match the generator with zero drift",
 		true,
@@ -94,6 +111,12 @@ func runGenSelfTests(_ context.Context, args []string, stdout, stderr io.Writer)
 	const usage = "Usage:\n  kueue-optimizer gen-scenarios self-tests [--output-dir <dir>] [--check] [--skip-readmes]"
 	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
+	}
+
+	outDir, repoRoot, err := resolveSuiteOutputDir(opts.outputDir, opts.rootDir, "self-tests")
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
 	}
 
 	renderOpts := selftests.RenderOptions{TestrunnerCmd: opts.testrunnerCmd}
@@ -108,19 +131,21 @@ func runGenSelfTests(_ context.Context, args []string, stdout, stderr io.Writer)
 				})
 			},
 		}
-		if err := selftests.Check(opts.outputDir, checkOpts); err != nil {
+		if err := selftests.Check(outDir, checkOpts); err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
+		specs := selftests.BuildAll101Scenarios()
+		fileCount := len(specs)*4 + 2
 		if opts.skipReadmes {
-			fmt.Fprintf(stdout, "OK: All 406 generated files in %s are 100%% in sync (README check skipped).\n", opts.outputDir)
+			fmt.Fprintf(stdout, "OK: All %d generated files in %s are 100%% in sync (README check skipped).\n", fileCount, outDir)
 		} else {
-			fmt.Fprintf(stdout, "OK: All 406 generated files + 101 per-scenario README.md files in %s are 100%% in sync.\n", opts.outputDir)
+			fmt.Fprintf(stdout, "OK: All %d generated files + %d per-scenario README.md files in %s are 100%% in sync.\n", fileCount, len(specs), outDir)
 		}
 		return 0
 	}
 
-	if err := selftests.Generate(opts.outputDir, &renderOpts, stdout); err != nil {
+	if err := selftests.Generate(outDir, &renderOpts, stdout); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
@@ -128,24 +153,28 @@ func runGenSelfTests(_ context.Context, args []string, stdout, stderr io.Writer)
 }
 
 func runGenMultiKueueSelfTests(_ context.Context, args []string, stdout, stderr io.Writer) int {
-	_, repoRoot := chamber.ResolveDeployDir()
-	fs := newFlagSet("gen-scenarios self-tests-multikueue", io.Discard)
+	fs := newFlagSet("gen-scenarios self-tests-multikueue")
 	opts := bindGenScenarioCheckFlags(
 		fs,
-		filepath.Join(repoRoot, "testscenarios", "self-test-multikueue"),
 		"Suite directory for mk01-mk30 MultiKueue scenarios and docs",
 		"Verify generated scenario files, per-cluster READMEs, and directory hygiene with zero drift",
 		true,
 	)
 
-	const usage = "Usage:\n  kueue-optimizer gen-scenarios self-tests-multikue [--output-dir <dir>] [--check] [--skip-readmes]"
+	const usage = "Usage:\n  kueue-optimizer gen-scenarios self-tests-multikueue [--output-dir <dir>] [--check] [--skip-readmes]"
 	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
 	}
 
+	outDir, repoRoot, err := resolveSuiteOutputDir(opts.outputDir, opts.rootDir, "self-test-multikueue")
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
+	}
+
 	renderOpts := multikueue.RenderOptions{TestrunnerCmd: opts.testrunnerCmd}
 	validateOpts := &multikueue.ValidateOptions{
-		ValidateCmdFlagsFn: ValidateTestrunnerCLIArgs,
+		ValidateCmdFlagsFn: validateTestrunnerCLIArgs,
 		ValidateConfigFn: func(cfg map[string]any, sourceDesc string) error {
 			_, err := chamber.ParseKueueConfigurationPayload(cfg, sourceDesc)
 			return err
@@ -161,15 +190,16 @@ func runGenMultiKueueSelfTests(_ context.Context, args []string, stdout, stderr 
 				return checkMultiKueueClusterReadmes(suiteDir, repoRoot, opts.testrunnerCmd)
 			},
 		}
-		if err := multikueue.Check(opts.outputDir, checkOpts); err != nil {
+		if err := multikueue.Check(outDir, checkOpts); err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "Successfully verified with zero drift: 30 MultiKueue scenarios under %s.\n", opts.outputDir)
+		mkSpecs, _ := multikueue.BuildAll30Scenarios(nil)
+		fmt.Fprintf(stdout, "Successfully verified with zero drift: %d MultiKueue scenarios under %s.\n", len(mkSpecs), outDir)
 		return 0
 	}
 
-	if err := multikueue.Generate(opts.outputDir, &renderOpts, validateOpts, stdout); err != nil {
+	if err := multikueue.Generate(outDir, &renderOpts, validateOpts, stdout); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
 	}

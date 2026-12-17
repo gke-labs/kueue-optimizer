@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,12 +32,50 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
+func newNoProxyHTTPTransport() *http.Transport {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	tr.Proxy = nil
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 4
+	tr.IdleConnTimeout = 30 * time.Second
+	return tr
+}
+
+var sharedNoProxyTransport = newNoProxyHTTPTransport()
+
 func noProxyHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy: nil,
-		},
+		Timeout:   timeout,
+		Transport: sharedNoProxyTransport,
+	}
+}
+
+func (m *ChamberManager) getHTTPTransport() *http.Transport {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.httpTransport == nil {
+		m.httpTransport = newNoProxyHTTPTransport()
+	}
+	return m.httpTransport
+}
+
+func (m *ChamberManager) noProxyClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: m.getHTTPTransport(),
 	}
 }
 
@@ -82,12 +121,13 @@ func (m *ChamberManager) EnsureKWOKConnection(ctx context.Context, allowAdhocFal
 	return m.startOrRestartAPIServerPFLocked(ctx, kcPath, 60*time.Second)
 }
 
-func probeHTTPReady(ctx context.Context, baseURL, path string, timeout time.Duration) bool {
+func probeHTTPReadyWithClient(ctx context.Context, client *http.Client, baseURL, path string, timeout time.Duration) bool {
 	if timeout <= 0 {
 		timeout = 1500 * time.Millisecond
 	}
-	client := noProxyHTTPClient(timeout)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+path, nil)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(baseURL, "/")+path, nil)
 	if err != nil {
 		return false
 	}
@@ -100,52 +140,102 @@ func probeHTTPReady(ctx context.Context, baseURL, path string, timeout time.Dura
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
-func probeUntilReady(ctx context.Context, deadline time.Time, maxProbes int, interval time.Duration, probeFn func() bool) (bool, error) {
-	for i := 0; (maxProbes <= 0 || i < maxProbes) && time.Now().Before(deadline); i++ {
-		if probeFn() {
+func probeHTTPReady(ctx context.Context, baseURL, path string, timeout time.Duration) bool {
+	return probeHTTPReadyWithClient(ctx, noProxyHTTPClient(0), baseURL, path, timeout)
+}
+
+func probeUntilReady(
+	ctx context.Context,
+	deadline time.Time,
+	maxProbes int,
+	interval time.Duration,
+	probeFn func(probeCtx context.Context, rem time.Duration) bool,
+) (bool, error) {
+	for i := 0; maxProbes <= 0 || i < maxProbes; i++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, rem)
+		ok := probeFn(probeCtx, rem)
+		cancel()
+		if ok {
 			return true, nil
 		}
-		if err := schema.SleepContext(ctx, interval); err != nil {
+		rem = time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		if err := schema.SleepContext(ctx, min(interval, rem)); err != nil {
 			return false, err
 		}
 	}
 	return false, nil
 }
 
-// connectFixedPortForwardLocked waits for localPort to be free, dials svcName:remotePort with retries
-// until timeout, and invokes onDial to verify readiness on each established port-forward.
-func (m *ChamberManager) connectFixedPortForwardLocked(
-	ctx context.Context,
-	svcName string,
-	localPort, remotePort int,
-	timeout, dialTimeout time.Duration,
-	inUseMsg, probeFailMsg, timeoutLabel string,
-	onDial func(pf *k8sclient.ServicePortForward, deadline time.Time) (ready bool, cleanup func(), err error),
-) (*k8sclient.ServicePortForward, error) {
-	if !k8sclient.WaitLocalhostPortFree(ctx, localPort, 1500*time.Millisecond) {
-		return nil, fmt.Errorf("%s", inUseMsg)
+type portForwardConnectSpec struct {
+	svcName        string
+	localPort      int
+	remotePort     int
+	timeout        time.Duration
+	dialTimeout    time.Duration
+	allowEphemeral bool
+	startEphemeral bool
+	maxAttempts    int
+	inUseMsg       string
+	probeFailMsg   func(boundPort int) string
+	timeoutMsg     func(lastTargetPort, attempts int, lastErr error) string
+	onDial         func(pf *k8sclient.ServicePortForward, deadline time.Time) (ready bool, cleanup func(), err error)
+}
+
+// connectPortForwardLocked waits for localPort (when fixed), dials svcName:remotePort with retries
+// bounded by spec.timeout, and invokes spec.onDial to verify readiness on each established port-forward.
+func (m *ChamberManager) connectPortForwardLocked(ctx context.Context, spec portForwardConnectSpec) (*k8sclient.ServicePortForward, error) {
+	if !spec.allowEphemeral && !spec.startEphemeral {
+		if !k8sclient.WaitLocalhostPortFree(ctx, spec.localPort, 1500*time.Millisecond) {
+			return nil, fmt.Errorf("%s", spec.inUseMsg)
+		}
 	}
 	host, err := m.EnsureHostClient()
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(timeout)
+	deadline := time.Now().Add(spec.timeout)
 	var lastErr error
+	lastTargetPort := spec.localPort
+	if spec.startEphemeral {
+		lastTargetPort = 0
+	}
+	attempts := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if spec.maxAttempts > 0 && attempts >= spec.maxAttempts {
+			break
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
 			break
 		}
-		pfCtx, pfCancel := context.WithTimeout(ctx, min(dialTimeout, rem))
-		pf, pfErr := host.PortForwardService(pfCtx, m.ChamberNamespace, svcName, localPort, remotePort)
+		reqPort := spec.localPort
+		if spec.startEphemeral || (spec.allowEphemeral && attempts > 0) {
+			reqPort = 0
+		}
+		lastTargetPort = reqPort
+		attempts++
+
+		pfCtx, pfCancel := context.WithTimeout(ctx, min(spec.dialTimeout, rem))
+		pf, pfErr := host.PortForwardService(pfCtx, m.ChamberNamespace, spec.svcName, reqPort, spec.remotePort)
 		pfCancel()
 		if pfErr != nil {
 			lastErr = pfErr
 		} else {
-			ready, cleanup, dialErr := onDial(pf, deadline)
+			boundPort := pf.LocalPort()
+			ready, cleanup, dialErr := spec.onDial(pf, deadline)
 			if dialErr != nil {
 				pf.Close()
 				if cleanup != nil {
@@ -160,16 +250,27 @@ func (m *ChamberManager) connectFixedPortForwardLocked(
 			if cleanup != nil {
 				cleanup()
 			}
-			lastErr = fmt.Errorf("%s", probeFailMsg)
+			if spec.probeFailMsg != nil {
+				lastErr = fmt.Errorf("%s", spec.probeFailMsg(boundPort))
+			} else {
+				lastErr = fmt.Errorf("readiness probe failed on localhost:%d", boundPort)
+			}
 		}
-		if time.Now().After(deadline) {
+		if spec.maxAttempts > 0 && attempts >= spec.maxAttempts {
 			break
 		}
-		if err := schema.SleepContext(ctx, 500*time.Millisecond); err != nil {
+		rem = time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		if err := schema.SleepContext(ctx, min(500*time.Millisecond, rem)); err != nil {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("timed out waiting to connect to %s: %v", timeoutLabel, lastErr)
+	if spec.timeoutMsg != nil {
+		return nil, fmt.Errorf("%s", spec.timeoutMsg(lastTargetPort, attempts, lastErr))
+	}
+	return nil, fmt.Errorf("timed out waiting to connect to svc/%s in namespace %q: %v", spec.svcName, m.ChamberNamespace, lastErr)
 }
 
 func (m *ChamberManager) startOrRestartAPIServerPFLocked(
@@ -194,17 +295,23 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 	}
 
 	var readyCC *k8sclient.ChamberClient
-	pf, err := m.connectFixedPortForwardLocked(
-		ctx,
-		"kwok-kube-apiserver", m.APIServerPort, 6443,
-		timeout, 15*time.Second,
-		fmt.Sprintf(
+	pf, err := m.connectPortForwardLocked(ctx, portForwardConnectSpec{
+		svcName:     "kwok-kube-apiserver",
+		localPort:   m.APIServerPort,
+		remotePort:  6443,
+		timeout:     timeout,
+		dialTimeout: 15 * time.Second,
+		inUseMsg: fmt.Sprintf(
 			"local port 127.0.0.1:%d is already in use by another process/chamber; refusing to adopt an unverified apiserver listener for namespace %q",
 			m.APIServerPort, m.ChamberNamespace,
 		),
-		fmt.Sprintf("kwok-kube-apiserver /readyz probe failed on 127.0.0.1:%d", m.APIServerPort),
-		fmt.Sprintf("svc/kwok-kube-apiserver in namespace %q on 127.0.0.1:%d", m.ChamberNamespace, m.APIServerPort),
-		func(_ *k8sclient.ServicePortForward, deadline time.Time) (bool, func(), error) {
+		probeFailMsg: func(boundPort int) string {
+			return fmt.Sprintf("kwok-kube-apiserver /readyz probe failed on 127.0.0.1:%d", boundPort)
+		},
+		timeoutMsg: func(_ int, _ int, lastErr error) string {
+			return fmt.Sprintf("timed out waiting to connect to svc/kwok-kube-apiserver in namespace %q on 127.0.0.1:%d: %v", m.ChamberNamespace, m.APIServerPort, lastErr)
+		},
+		onDial: func(_ *k8sclient.ServicePortForward, deadline time.Time) (bool, func(), error) {
 			reconnectFn := func(rCtx context.Context) error {
 				m.pfMu.Lock()
 				defer m.pfMu.Unlock()
@@ -216,8 +323,8 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 				return false, nil, ccErr
 			}
 			newCC.SetWorkloadNamespace(m.WorkloadNamespace)
-			ready, pErr := probeUntilReady(ctx, deadline, 10, 300*time.Millisecond, func() bool {
-				return newCC.ProbeReadyz(ctx, 2*time.Second)
+			ready, pErr := probeUntilReady(ctx, deadline, 10, 300*time.Millisecond, func(probeCtx context.Context, rem time.Duration) bool {
+				return newCC.ProbeReadyz(probeCtx, min(2*time.Second, rem))
 			})
 			if pErr != nil {
 				return false, newCC.Close, pErr
@@ -228,7 +335,7 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 			readyCC = newCC
 			return true, nil, nil
 		},
-	)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -247,7 +354,7 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 // falling back to an OS-assigned ephemeral local port (0) if the default derived port is occupied.
 func (m *ChamberManager) EnsurePrometheusConnection(ctx context.Context, timeout time.Duration) (int, error) {
 	if m.promBaseURLOverride != "" {
-		return m.PrometheusPort, nil
+		return m.EffectivePrometheusPort(), nil
 	}
 	if timeout <= 0 {
 		timeout = 15 * time.Second
@@ -256,9 +363,11 @@ func (m *ChamberManager) EnsurePrometheusConnection(ctx context.Context, timeout
 	m.pfMu.Lock()
 	defer m.pfMu.Unlock()
 
-	if m.promPF != nil && m.promPFPort == m.PrometheusPort &&
-		probeHTTPReady(ctx, fmt.Sprintf("http://127.0.0.1:%d", m.PrometheusPort), "/-/ready", 1500*time.Millisecond) {
-		return m.PrometheusPort, nil
+	curPort := m.EffectivePrometheusPort()
+	client := m.noProxyClient(0)
+	if m.promPF != nil && m.promPFPort == curPort &&
+		probeHTTPReadyWithClient(ctx, client, fmt.Sprintf("http://127.0.0.1:%d", curPort), "/-/ready", 1500*time.Millisecond) {
+		return curPort, nil
 	}
 	if m.promPF != nil {
 		m.promPF.Close()
@@ -266,85 +375,78 @@ func (m *ChamberManager) EnsurePrometheusConnection(ctx context.Context, timeout
 		m.promPFPort = 0
 	}
 
-	portOccupied := k8sclient.IsLocalhostPortOpen(m.PrometheusPort, 250*time.Millisecond) ||
-		probeHTTPReady(ctx, fmt.Sprintf("http://127.0.0.1:%d", m.PrometheusPort), "/-/ready", 500*time.Millisecond)
-	prevPort := m.PrometheusPort
+	portOccupied := k8sclient.IsLocalhostPortOpen(curPort, 250*time.Millisecond) ||
+		probeHTTPReadyWithClient(ctx, client, fmt.Sprintf("http://127.0.0.1:%d", curPort), "/-/ready", 500*time.Millisecond)
+	prevPort := curPort
 	useEphemeral := false
 	if portOccupied {
 		if m.explicitPrometheusPort != nil {
 			return 0, fmt.Errorf(
 				"requested local Prometheus port 127.0.0.1:%d is already in use by another process/chamber "+
 					"(not owned by chamber %q); choose an unused --prometheus-port to preserve per-chamber metrics isolation",
-				m.PrometheusPort, m.ChamberNamespace,
+				curPort, m.ChamberNamespace,
 			)
 		}
 		useEphemeral = true
-		fmt.Printf(
+		m.printf(
 			"    Note: Local Prometheus port %d is in use by another process; requesting an OS-assigned local port for chamber '%s'.\n",
 			prevPort, m.ChamberNamespace,
 		)
 	}
 
-	host, err := m.EnsureHostClient()
+	allowEphemeral := m.explicitPrometheusPort == nil
+	maxAttempts := 3
+	if !allowEphemeral {
+		maxAttempts = 1
+	}
+
+	pf, err := m.connectPortForwardLocked(ctx, portForwardConnectSpec{
+		svcName:        "prometheus",
+		localPort:      curPort,
+		remotePort:     9090,
+		timeout:        timeout,
+		dialTimeout:    min(10*time.Second, timeout),
+		allowEphemeral: allowEphemeral,
+		startEphemeral: useEphemeral,
+		maxAttempts:    maxAttempts,
+		inUseMsg: fmt.Sprintf(
+			"requested local Prometheus port 127.0.0.1:%d is already in use by another process/chamber "+
+				"(not owned by chamber %q); choose an unused --prometheus-port to preserve per-chamber metrics isolation",
+			curPort, m.ChamberNamespace,
+		),
+		probeFailMsg: func(boundPort int) string {
+			return fmt.Sprintf("prometheus /-/ready probe failed on localhost:%d", boundPort)
+		},
+		timeoutMsg: func(lastTargetPort, attempts int, lastErr error) string {
+			portDesc := "an OS-assigned local port"
+			if lastTargetPort > 0 {
+				portDesc = fmt.Sprintf("localhost:%d", lastTargetPort)
+			}
+			return fmt.Sprintf(
+				"timed out waiting to connect to Prometheus svc/prometheus in namespace %q on %s after %d attempt(s): %v",
+				m.ChamberNamespace, portDesc, attempts, lastErr,
+			)
+		},
+		onDial: func(pf *k8sclient.ServicePortForward, deadline time.Time) (bool, func(), error) {
+			baseURL := fmt.Sprintf("http://127.0.0.1:%d", pf.LocalPort())
+			ready, pErr := probeUntilReady(ctx, deadline, 0, time.Second, func(probeCtx context.Context, rem time.Duration) bool {
+				return probeHTTPReadyWithClient(probeCtx, client, baseURL, "/-/ready", min(1500*time.Millisecond, rem))
+			})
+			return ready, nil, pErr
+		},
+	})
 	if err != nil {
 		return 0, err
 	}
 
-	maxAttempts := 3
-	if m.explicitPrometheusPort != nil {
-		maxAttempts = 1
+	boundPort := pf.LocalPort()
+	m.promPF = pf
+	m.promPFPort = boundPort
+	m.setPrometheusPort(boundPort)
+	if boundPort != prevPort {
+		m.printf("    Note: Bound chamber '%s' Prometheus port-forward on localhost:%d.\n", m.ChamberNamespace, boundPort)
 	}
-	var lastErr error
-	lastTargetPort := m.PrometheusPort
-	if useEphemeral {
-		lastTargetPort = 0
-	}
-
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		reqPort := m.PrometheusPort
-		if useEphemeral || attempt > 0 {
-			reqPort = 0
-		}
-		lastTargetPort = reqPort
-
-		attemptDeadline := time.Now().Add(timeout)
-		pfCtx, pfCancel := context.WithTimeout(ctx, min(10*time.Second, timeout))
-		pf, pfErr := host.PortForwardService(pfCtx, m.ChamberNamespace, "prometheus", reqPort, 9090)
-		pfCancel()
-		if pfErr != nil {
-			lastErr = pfErr
-			continue
-		}
-		boundPort := pf.LocalPort()
-		baseURL := fmt.Sprintf("http://127.0.0.1:%d", boundPort)
-		ready, pErr := probeUntilReady(ctx, attemptDeadline, 0, time.Second, func() bool {
-			return probeHTTPReady(ctx, baseURL, "/-/ready", 1500*time.Millisecond)
-		})
-		if pErr != nil {
-			pf.Close()
-			return 0, pErr
-		}
-		if ready {
-			m.promPF = pf
-			m.PrometheusPort = boundPort
-			m.promPFPort = boundPort
-			if boundPort != prevPort {
-				fmt.Printf("    Note: Bound chamber '%s' Prometheus port-forward on localhost:%d.\n", m.ChamberNamespace, boundPort)
-			}
-			return boundPort, nil
-		}
-		pf.Close()
-		lastErr = fmt.Errorf("prometheus /-/ready probe failed on localhost:%d", boundPort)
-	}
-
-	portDesc := "an OS-assigned local port"
-	if lastTargetPort > 0 {
-		portDesc = fmt.Sprintf("localhost:%d", lastTargetPort)
-	}
-	return 0, fmt.Errorf(
-		"timed out waiting to connect to Prometheus svc/prometheus in namespace %q on %s after %d attempt(s): %v",
-		m.ChamberNamespace, portDesc, maxAttempts, lastErr,
-	)
+	return boundPort, nil
 }
 
 // WaitForPrometheusScrape waits for at least one Prometheus scrape of kueue-metrics at or after targetEpoch.
@@ -367,27 +469,38 @@ func (m *ChamberManager) WaitForPrometheusScrape(ctx context.Context, targetEpoc
 	const promQueryVal = `timestamp(up{job="kueue-metrics"}==1)`
 	const fullQueryPath = "/api/v1/query?query=timestamp(up%7Bjob%3D%22kueue-metrics%22%7D%3D%3D1)"
 
-	client := noProxyHTTPClient(3 * time.Second)
-	getLastScrapeTS := func() float64 {
+	client := m.noProxyClient(0)
+	getLastScrapeTS := func(rem time.Duration) float64 {
 		baseURL := m.promBaseURLOverride
 		if baseURL == "" {
-			baseURL = fmt.Sprintf("http://127.0.0.1:%d", m.PrometheusPort)
+			baseURL = fmt.Sprintf("http://127.0.0.1:%d", m.EffectivePrometheusPort())
 		}
 		var rawBytes []byte
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+fullQueryPath, nil)
+		httpTimeout := min(3*time.Second, rem)
+		if httpTimeout <= 0 {
+			httpTimeout = 500 * time.Millisecond
+		}
+		reqCtx, reqCancel := context.WithTimeout(ctx, httpTimeout)
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(baseURL, "/")+fullQueryPath, nil)
 		if reqErr == nil {
 			if resp, doErr := client.Do(req); doErr == nil {
 				if resp.StatusCode == http.StatusOK {
 					rawBytes, _ = io.ReadAll(resp.Body)
+				} else {
+					_, _ = io.Copy(io.Discard, resp.Body)
 				}
 				_ = resp.Body.Close()
 			}
 		}
-		if len(rawBytes) == 0 && m.promBaseURLOverride == "" {
+		reqCancel()
+		if len(rawBytes) == 0 && m.promBaseURLOverride == "" && ctx.Err() == nil {
 			if host, hErr := m.EnsureHostClient(); hErr == nil {
-				proxyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				rawBytes, _ = host.ServiceProxyGet(proxyCtx, m.ChamberNamespace, "http", "prometheus", "9090", promQueryPath, map[string]string{"query": promQueryVal})
-				cancel()
+				proxyTimeout := min(10*time.Second, rem)
+				if proxyTimeout > 0 {
+					proxyCtx, cancel := context.WithTimeout(ctx, proxyTimeout)
+					rawBytes, _ = host.ServiceProxyGet(proxyCtx, m.ChamberNamespace, "http", "prometheus", "9090", promQueryPath, map[string]string{"query": promQueryVal})
+					cancel()
+				}
 			}
 		}
 		if len(rawBytes) == 0 {
@@ -419,14 +532,18 @@ func (m *ChamberManager) WaitForPrometheusScrape(ctx context.Context, targetEpoc
 	deadline := time.Now().Add(time.Duration(maxWait * float64(time.Second)))
 	lastTS := 0.0
 	for {
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			break
-		}
-		lastTS = getLastScrapeTS()
-		if lastTS >= targetEpoch {
+		if ctx.Err() != nil {
 			break
 		}
 		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		lastTS = getLastScrapeTS(rem)
+		if lastTS >= targetEpoch {
+			break
+		}
+		rem = time.Until(deadline)
 		if rem <= 0 {
 			break
 		}

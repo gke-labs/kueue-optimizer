@@ -231,8 +231,9 @@ func buildInitialWorkloadsAndPods(
 		activeCandidates, qualifyingInitialPods, pi, execIndex, scheduledNotAdmittedOwners, opts,
 	)
 
-	remNodeAlloc := make(map[string]map[string]float64, len(pi.NodesByName))
-	for nName, nDoc := range pi.NodesByName {
+	remNodeAlloc := make(map[string]map[string]float64, pi.Nodes.Len())
+	for _, nName := range pi.Nodes.Keys() {
+		nDoc := pi.Nodes.Get(nName)
 		alloc := asMap(asMap(nDoc["status"])["allocatable"])
 		rem := make(map[string]float64, len(alloc))
 		for rk, rv := range alloc {
@@ -327,13 +328,13 @@ func buildInitialWorkloadsAndPods(
 		}
 	}
 
-	sort.Slice(initialWorkloads, func(i, j int) bool {
+	sort.SliceStable(initialWorkloads, func(i, j int) bool {
 		if initialWorkloads[i].OriginalAgeSec != initialWorkloads[j].OriginalAgeSec {
 			return initialWorkloads[i].OriginalAgeSec > initialWorkloads[j].OriginalAgeSec
 		}
 		return initialWorkloads[i].WorkloadName < initialWorkloads[j].WorkloadName
 	})
-	sort.Slice(initialDeployments, func(i, j int) bool {
+	sort.SliceStable(initialDeployments, func(i, j int) bool {
 		if initialDeployments[i].OriginalAgeSec != initialDeployments[j].OriginalAgeSec {
 			return initialDeployments[i].OriginalAgeSec > initialDeployments[j].OriginalAgeSec
 		}
@@ -351,7 +352,7 @@ func buildInitialWorkloadsAndPods(
 	}
 	sortScheduledWorkflows(scheduledWorkflows)
 
-	initialInfraPods := buildInitialInfraPods(qualifyingInitialPods, claimedPodIndices, opts, pi.NodesByName)
+	initialInfraPods := buildInitialInfraPods(qualifyingInitialPods, claimedPodIndices, opts, pi.Nodes.RawMap())
 
 	return initialWorkloads, initialDeployments, initialInfraPods, scheduledWorkflows, expiredInitialPodsCount, nil
 }

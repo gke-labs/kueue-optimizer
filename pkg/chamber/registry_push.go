@@ -36,10 +36,11 @@ func (m *ChamberManager) PushImageToChamberRegistry(
 	stageIfNeeded bool,
 ) (string, string, error) {
 	srcRef := strings.TrimSpace(sourceImage)
-	if err := EnsureDockerAvailable(ctx, fmt.Sprintf("push local image '%s'", srcRef)); err != nil {
+	runner := m.getDockerRunner()
+	if err := ensureDockerAvailableWithRunner(ctx, runner, fmt.Sprintf("push local image '%s'", srcRef)); err != nil {
 		return "", "", err
 	}
-	exists, err := DockerImageExistsLocally(ctx, srcRef)
+	exists, err := dockerImageExistsLocallyWithRunner(ctx, runner, srcRef)
 	if err != nil {
 		return "", "", err
 	}
@@ -63,16 +64,18 @@ func (m *ChamberManager) PushImageToChamberRegistry(
 	if cleanRepo == "" {
 		cleanRepo = "kueue"
 	}
-	targetRef := fmt.Sprintf("localhost:%d/%s:%s", m.RegistryPort, cleanRepo, cleanTag)
+	targetRef := fmt.Sprintf("localhost:%d/%s:%s", m.EffectiveRegistryPort(), cleanRepo, cleanTag)
 	taggedLocal := false
 	defer func() {
 		if taggedLocal {
-			RemoveEphemeralDockerTag(context.Background(), targetRef)
+			rmCtx, rmCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer rmCancel()
+			removeEphemeralDockerTagWithRunner(rmCtx, runner, targetRef)
 		}
 	}()
 
 	if srcRef != targetRef {
-		res, tagErr := dockerCmdRunner(ctx, 60*time.Second, false, "tag", srcRef, targetRef)
+		res, tagErr := runner(ctx, 60*time.Second, false, "tag", srcRef, targetRef)
 		if tagErr != nil {
 			if isExecNotFound(tagErr) {
 				return "", "", &DockerUnavailableError{
@@ -80,13 +83,13 @@ func (m *ChamberManager) PushImageToChamberRegistry(
 					Cause:   tagErr,
 				}
 			}
-			return "", "", fmt.Errorf("docker tag %q %q failed: %w: %s", srcRef, targetRef, tagErr, strings.TrimSpace(res.stderr))
+			return "", "", fmt.Errorf("docker tag %q %q failed: %w: %s", srcRef, targetRef, tagErr, strings.TrimSpace(res.Stderr))
 		}
 		taggedLocal = true
 	}
 
-	fmt.Printf("==> Pushing '%s' -> per-chamber in-memory registry '%s' (namespace '%s')...\n", srcRef, targetRef, m.ChamberNamespace)
-	res, pushErr := dockerCmdRunner(ctx, 300*time.Second, true, "push", targetRef)
+	m.printf("==> Pushing '%s' -> per-chamber in-memory registry '%s' (namespace '%s')...\n", srcRef, targetRef, m.ChamberNamespace)
+	res, pushErr := runner(ctx, 300*time.Second, true, "push", targetRef)
 	if pushErr != nil {
 		if isExecNotFound(pushErr) {
 			return "", "", &DockerUnavailableError{
@@ -94,18 +97,18 @@ func (m *ChamberManager) PushImageToChamberRegistry(
 				Cause:   pushErr,
 			}
 		}
-		return "", "", fmt.Errorf("docker push %q failed: %w: %s", targetRef, pushErr, strings.TrimSpace(res.stderr))
+		return "", "", fmt.Errorf("docker push %q failed: %w: %s", targetRef, pushErr, strings.TrimSpace(res.Stderr))
 	}
 
 	digest := ""
-	if d, dErr := FetchRegistryManifestDigest(ctx, m.registryBaseURL(), cleanRepo, cleanTag); dErr == nil {
+	if d, dErr := fetchRegistryManifestDigestWithClient(ctx, m.noProxyClient(0), m.registryBaseURL(), cleanRepo, cleanTag); dErr == nil {
 		digest = d
 	}
 	digestNote := ""
 	if digest != "" {
 		digestNote = " (" + digest + ")"
 	}
-	fmt.Printf("    Stored in chamber RAM registry: %s%s\n", targetRef, digestNote)
+	m.printf("    Stored in chamber RAM registry: %s%s\n", targetRef, digestNote)
 	return targetRef, digest, nil
 }
 
@@ -124,7 +127,8 @@ func (m *ChamberManager) BuildAndPushKueueImage(
 	if err != nil || !info.IsDir() {
 		return "", "", fmt.Errorf("Kueue build directory does not exist: %s", srcPath)
 	}
-	if err := EnsureDockerAvailable(ctx, fmt.Sprintf("build Kueue from '%s'", srcPath)); err != nil {
+	runner := m.getDockerRunner()
+	if err := ensureDockerAvailableWithRunner(ctx, runner, fmt.Sprintf("build Kueue from '%s'", srcPath)); err != nil {
 		return "", "", err
 	}
 	if err := m.ensureRegistryStagedOrConnected(ctx, stageIfNeeded); err != nil {
@@ -132,7 +136,7 @@ func (m *ChamberManager) BuildAndPushKueueImage(
 	}
 
 	cleanTag := sanitizeRegistryTag(tag)
-	localTag := fmt.Sprintf("localhost:%d/kueue:%s", m.RegistryPort, cleanTag)
+	localTag := fmt.Sprintf("localhost:%d/kueue:%s", m.EffectiveRegistryPort(), cleanTag)
 	args := []string{"build", "-t", localTag}
 	if strings.TrimSpace(dockerfile) != "" {
 		args = append(args, "-f", dockerfile)
@@ -144,15 +148,17 @@ func (m *ChamberManager) BuildAndPushKueueImage(
 	}
 	args = append(args, srcPath)
 
-	fmt.Printf("==> Building ad-hoc Kueue image from '%s' -> '%s'...\n", srcPath, localTag)
+	m.printf("==> Building ad-hoc Kueue image from '%s' -> '%s'...\n", srcPath, localTag)
 	builtLocal := false
 	defer func() {
 		if builtLocal {
-			RemoveEphemeralDockerTag(context.Background(), localTag)
+			rmCtx, rmCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer rmCancel()
+			removeEphemeralDockerTagWithRunner(rmCtx, runner, localTag)
 		}
 	}()
 
-	res, bErr := dockerCmdRunner(ctx, 900*time.Second, true, args...)
+	res, bErr := runner(ctx, 900*time.Second, true, args...)
 	if bErr != nil {
 		if isExecNotFound(bErr) {
 			return "", "", &DockerUnavailableError{
@@ -160,14 +166,14 @@ func (m *ChamberManager) BuildAndPushKueueImage(
 				Cause:   bErr,
 			}
 		}
-		return "", "", fmt.Errorf("docker build %q failed: %w: %s", localTag, bErr, strings.TrimSpace(res.stderr))
+		return "", "", fmt.Errorf("docker build %q failed: %w: %s", localTag, bErr, strings.TrimSpace(res.Stderr))
 	}
 	builtLocal = true
 	return m.PushImageToChamberRegistry(ctx, localTag, "kueue", cleanTag, false)
 }
 
 func (m *ChamberManager) checkIfImageIsLocal(ctx context.Context, rawImg, regHost string) (bool, error) {
-	exists, err := DockerImageExistsLocally(ctx, rawImg)
+	exists, err := dockerImageExistsLocallyWithRunner(ctx, m.getDockerRunner(), rawImg)
 	if err == nil {
 		return exists, nil
 	}
@@ -183,7 +189,7 @@ func (m *ChamberManager) checkIfImageIsLocal(ctx context.Context, rawImg, regHos
 				rawImg, err, hubHint,
 			)
 		}
-		fmt.Fprintf(os.Stderr, "WARN: Skipping local Docker check for '%s' (%v); treating as a remote or already-pushed registry reference.\n", rawImg, err)
+		m.warnf("WARN: Skipping local Docker check for '%s' (%v); treating as a remote or already-pushed registry reference.\n", rawImg, err)
 		return false, nil
 	}
 	return false, err
@@ -236,7 +242,7 @@ func (m *ChamberManager) pushIfLocalImage(
 
 // PrepareAdhocKueueImageBeforeDeploy builds or pushes a local Kueue image into the chamber RAM registry before deploy.
 func (m *ChamberManager) PrepareAdhocKueueImageBeforeDeploy(ctx context.Context) error {
-	if m.KueueBuildDir != "" && !m.skipKueueBuild {
+	if m.shouldBuildKueueFromSource() {
 		targetRef, digest, err := m.BuildAndPushKueueImage(ctx, m.KueueBuildDir, "adhoc", "", nil, true)
 		if err != nil {
 			return err
@@ -247,7 +253,7 @@ func (m *ChamberManager) PrepareAdhocKueueImageBeforeDeploy(ctx context.Context)
 		return nil
 	}
 
-	rawImg := strings.TrimSpace(m.KueueImage)
+	rawImg := strings.TrimSpace(m.effectiveKueueImage())
 	if rawImg == "" {
 		m.mu.Lock()
 		m.resolvedKueueImage = ""
@@ -333,7 +339,6 @@ func (m *ChamberManager) UpdateKueueImage(
 	pushIfLocal bool,
 ) (string, error) {
 	rawImg := strings.TrimSpace(kueueImage)
-	m.KueueImage = rawImg
 	regHost, repoPath, qual, err := schema.ParseImageRef(rawImg)
 	if err != nil {
 		return "", err
@@ -379,7 +384,7 @@ func (m *ChamberManager) UpdateKueueImage(
 	if err != nil {
 		return "", err
 	}
-	fmt.Printf("==> Updating deployment/kueue-controller-manager in '%s' -> %s\n", m.ChamberNamespace, resolved)
+	m.printf("==> Updating deployment/kueue-controller-manager in '%s' -> %s\n", m.ChamberNamespace, resolved)
 	if _, err := host.PatchDeployment(ctx, m.ChamberNamespace, "kueue-controller-manager", types.StrategicMergePatchType, patchBytes); err != nil {
 		return "", err
 	}

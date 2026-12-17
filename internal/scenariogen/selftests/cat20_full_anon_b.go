@@ -225,7 +225,7 @@ type roundTripMDOpts struct {
 	stepOffset       int
 	chamberAComment  string
 	verifyComment    string
-	pythonBody       string
+	verifyBody       string
 	cleanupComment   string
 }
 
@@ -266,9 +266,8 @@ func renderRoundTripMD(o roundTripMDOpts) string {
 	fmt.Fprintf(&b, "  --scrape-dictionary-file /tmp/%s-dict.txt | tee /tmp/%s-orig.log\n\n", o.id, o.id)
 
 	fmt.Fprintf(&b, "# %d. %s\n", s1+1, o.verifyComment)
-	b.WriteString("python3 - <<'PY'\n")
-	b.WriteString(o.pythonBody)
-	b.WriteString("\nPY\n\n")
+	b.WriteString(o.verifyBody)
+	b.WriteString("\n\n")
 
 	fmt.Fprintf(&b, "# %d. Validate and replay the anonymized scrape in a separate fresh Chamber B:\n", s1+2)
 	if o.extraRunFlag != "" {
@@ -297,31 +296,11 @@ var (
 		portB:          16596,
 		verifyComment:  "Verify zero plaintext leaks, mode 0600 permissions & the '<anonymized> <original>' dictionary:",
 		cleanupComment: "Verify zero leftover chambers on the host cluster:",
-		pythonBody: `from pathlib import Path
-dict_path = Path("/tmp/st96-dict.txt")
-mode = oct(dict_path.stat().st_mode & 0o777)
-assert mode == "0o600", f"Expected 0600 permissions on {dict_path}, got {mode}"
-tokens = [
-    "cohort-enterprise-ai", "rf-v7x-shared", "cq-research-gpu", "cq-ads-serving",
-    "org-ml-research", "org-ads-ranking", "lq-research-main", "lq-ads-prod",
-    "res-pretrain", "ads-eval", "rj-pretrain-worker", "rj-ads-eval",
-    "kwok-node-",
-    "alice", "research", "ai-research", "llm-pretrain-secret", "cc-4201",
-    "bob", "ads-ranking", "monetization", "ctr-ranker-secret", "cc-7100",
-]
-anon_text = "\n".join(
-    (Path("/tmp/st96-anon") / f).read_text(encoding="utf-8")
-    for f in ("infra.json", "workflows.json", "execution-time.json")
-)
-leaks = [t for t in tokens if t in anon_text]
-assert not leaks, f"Plaintext leak(s) found: {leaks}"
-dict_lines = dict_path.read_text(encoding="utf-8").splitlines()
-mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {
-    "cohort-enterprise-ai", "rf-v7x-shared", "cq-research-gpu",
-    "org-ml-research", "lq-research-main", "kwok-node-0",
-} <= mapped
-print(f"OK: mode {mode}; 0 leaks across anonymized trace; dictionary has {len(dict_lines)} mappings.")`,
+		verifyBody: `./bin/kueue-optimizer verify e2e-st96 \
+  --log /tmp/st96-orig.log \
+  --scrape-dir /tmp/st96-anon \
+  --dict-file /tmp/st96-dict.txt \
+  --check-namespaces=false`,
 	})
 
 	st97RoundTripMD = renderRoundTripMD(roundTripMDOpts{
@@ -332,52 +311,28 @@ print(f"OK: mode {mode}; 0 leaks across anonymized trace; dictionary has {len(di
 		portB:         16597,
 		extraRunFlag:  "--no-skip-initial-offset",
 		verifyComment: "Verify zero plaintext leaks, per-node unmanaged aggregate in 'infra-pods', anonymized flavors/nodes/topology, and dictionary:",
-		pythonBody: `import json
-from pathlib import Path
-leaked_tokens = [
-    "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
-    "lq-vision-jobs", "lq-etl-jobs", "tenant-vision-tas", "tenant-cpu-batch",
-    "tas-7level-tree", "kwok-node-",
-    "pg-t0-vision-0", "bg-monitor-agent-0", "vis-train-0", "vis-train-1",
-    "etl-batch-0", "rj-vit-trainer", "maya-vision", "vision-lab",
-    "foundation-vit-v3", "liam-data", "data-platform", "clickstream-etl",
-]
-infra_txt = Path("/tmp/st97-anon/infra.json").read_text(encoding="utf-8")
-wf_txt = Path("/tmp/st97-anon/workflows.json").read_text(encoding="utf-8")
-exec_txt = Path("/tmp/st97-anon/execution-time.json").read_text(encoding="utf-8")
-all_txt = "\n".join((infra_txt, wf_txt, exec_txt))
-leaks = [t for t in leaked_tokens if t in all_txt]
-assert not leaks, f"Plaintext leak(s) found: {leaks}"
-infra_recs = [json.loads(line) for line in infra_txt.splitlines() if line.strip()]
-node_names = {
-    rec["payload"]["metadata"]["name"]
-    for rec in infra_recs
-    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "Node"
-}
-agg_pods = [
-    rec["payload"]
-    for rec in infra_recs
-    if rec.get("eventType") == "New"
-    and rec.get("payload", {}).get("kind") == "Pod"
-    and rec.get("payload", {}).get("namespace") == "infra-pods"
-    and str(rec.get("payload", {}).get("name", "")).startswith("unmanaged-pods-")
-]
-assert agg_pods, "Expected per-node unmanaged-pods-<hashed-node> aggregate in plaintext infra-pods!"
-assert any(
-    p.get("aggregatedPodCount") == 1
-    and p.get("placement") in node_names
-    and p.get("name") == f"unmanaged-pods-{p.get('placement')}"
-    for p in agg_pods
-), f"Unexpected unmanaged-pods aggregate payload(s): {agg_pods}"
-dict_lines = Path("/tmp/st97-dict.txt").read_text(encoding="utf-8").splitlines()
-mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {
-    "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
-    "tenant-vision-tas", "tas-7level-tree", "kwok-node-0", "kwok-node-7",
-} <= mapped
-assert "infra-pods" not in mapped, "Preserved system namespace infra-pods should not be anonymized"
-assert "bg-monitor-agent-0" not in mapped, "Out-of-scope infra-pods pod is aggregated per node, not hashed into dictionary"
-print(f"OK: 0 leaks; infra-pods unmanaged-pods-* aggregate verified; dictionary has {len(dict_lines)} mappings.")`,
+		verifyBody: `( set -euo pipefail
+  for tok in rf-tpu-tas rf-cpu-gen4 cq-vision-tas cq-cpu-etl \
+    lq-vision-jobs lq-etl-jobs tenant-vision-tas tenant-cpu-batch \
+    tas-7level-tree kwok-node- pg-t0-vision-0 bg-monitor-agent-0 \
+    vis-train-0 vis-train-1 etl-batch-0 rj-vit-trainer maya-vision \
+    vision-lab foundation-vit-v3 liam-data data-platform clickstream-etl; do
+    if grep -Fq "$tok" /tmp/st97-anon/infra.json /tmp/st97-anon/workflows.json /tmp/st97-anon/execution-time.json; then
+      echo "ERROR: plaintext leak found: $tok" >&2; exit 1
+    fi
+  done
+  jq -se '
+    ([.[] | select(.eventType=="New" and .payload.kind=="Node") | .payload.metadata.name]) as $nodes |
+    any(.[] | select(.eventType=="New" and .payload.kind=="Pod" and .payload.namespace=="infra-pods") | .payload;
+      .aggregatedPodCount == 1 and (.placement as $p | ($nodes | index($p)) != null) and .name == ("unmanaged-pods-" + .placement))
+  ' /tmp/st97-anon/infra.json > /dev/null
+  for orig in rf-tpu-tas rf-cpu-gen4 cq-vision-tas cq-cpu-etl \
+    tenant-vision-tas tas-7level-tree kwok-node-0 kwok-node-7; do
+    awk -v want="$orig" '$2 == want { found=1 } END { exit !found }' /tmp/st97-dict.txt
+  done
+  awk '$2 == "infra-pods" || $2 == "bg-monitor-agent-0" { bad=1 } END { exit bad }' /tmp/st97-dict.txt
+  echo "OK: 0 leaks; infra-pods unmanaged-pods-* aggregate verified; dictionary has $(wc -l < /tmp/st97-dict.txt) mappings."
+)`,
 	})
 
 	st98RoundTripMD = renderRoundTripMD(roundTripMDOpts{
@@ -388,48 +343,29 @@ print(f"OK: 0 leaks; infra-pods unmanaged-pods-* aggregate verified; dictionary 
 		portB:         16598,
 		extraRunFlag:  "--duration 34s",
 		verifyComment: "Verify zero plaintext leaks, consistent namespaceSelector hashes, salted templateHash & dictionary:",
-		pythonBody: `import json
-from pathlib import Path
-
-leaked = [
-    "rf-finance-tpu", "cq-finance-prod", "app-finance-serving", "app-finance-batch",
-    "lq-finance-serving", "lq-finance-batch", "finance-core", "dep-risk-scorer",
-    "job-eod-reconcile", "kwok-node-", "carol", "dave", "eod-ledger-close",
-]
-infra_path = Path("/tmp/st98-anon/infra.json")
-wf_path = Path("/tmp/st98-anon/workflows.json")
-exec_path = Path("/tmp/st98-anon/execution-time.json")
-all_txt = "\n".join(p.read_text(encoding="utf-8") for p in (infra_path, wf_path, exec_path))
-found = [t for t in leaked if t in all_txt]
-assert not found, f"Plaintext leak(s) found: {found}"
-
-infra_recs = [json.loads(line) for line in infra_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-ns_docs = {
-    rec["payload"]["metadata"]["name"]: rec["payload"]["metadata"].get("labels", {})
-    for rec in infra_recs
-    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "Namespace"
-}
-cq_docs = [
-    rec["payload"]
-    for rec in infra_recs
-    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "ClusterQueue"
-]
-assert len(cq_docs) == 1
-nsel = cq_docs[0]["spec"]["namespaceSelector"]
-team_hash = nsel["matchLabels"]["team"]
-in_vals = set(nsel["matchExpressions"][0]["values"])
-assert in_vals <= set(ns_docs), f"namespaceSelector In values {in_vals} missing from Namespace names {set(ns_docs)}"
-for ns_name in in_vals:
-    assert ns_docs[ns_name].get("team") == team_hash
-    assert ns_docs[ns_name].get("kubernetes.io/metadata.name") == ns_name
-
-dict_lines = Path("/tmp/st98-dict.txt").read_text(encoding="utf-8").splitlines()
-mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {
-    "cq-finance-prod", "app-finance-serving", "app-finance-batch",
-    "finance-core", "dep-risk-scorer", "job-eod-reconcile", "kwok-node-0",
-} <= mapped
-print(f"OK: 0 leaks; namespaceSelector & {len(dict_lines)} dictionary entries verified.")`,
+		verifyBody: `( set -euo pipefail
+  for tok in rf-finance-tpu cq-finance-prod app-finance-serving app-finance-batch \
+    lq-finance-serving lq-finance-batch finance-core dep-risk-scorer \
+    job-eod-reconcile kwok-node- carol dave eod-ledger-close; do
+    if grep -Fq "$tok" /tmp/st98-anon/infra.json /tmp/st98-anon/workflows.json /tmp/st98-anon/execution-time.json; then
+      echo "ERROR: plaintext leak found: $tok" >&2; exit 1
+    fi
+  done
+  jq -se '
+    (reduce (.[] | select(.eventType=="New" and .payload.kind=="Namespace") | .payload.metadata) as $m ({}; .[$m.name] = ($m.labels // {}))) as $ns |
+    [.[] | select(.eventType=="New" and .payload.kind=="ClusterQueue") | .payload] as $cqs |
+    (($cqs | length) == 1) and
+    ($cqs[0].spec.namespaceSelector |
+      (.matchLabels.team) as $team |
+      (.matchExpressions[0].values | length > 0 and
+        all(.[]; ($ns[.] != null) and ($ns[.].team == $team) and ($ns[.]["kubernetes.io/metadata.name"] == .))))
+  ' /tmp/st98-anon/infra.json > /dev/null
+  for orig in cq-finance-prod app-finance-serving app-finance-batch \
+    finance-core dep-risk-scorer job-eod-reconcile kwok-node-0; do
+    awk -v want="$orig" '$2 == want { found=1 } END { exit !found }' /tmp/st98-dict.txt
+  done
+  echo "OK: 0 leaks; namespaceSelector & $(wc -l < /tmp/st98-dict.txt) dictionary entries verified."
+)`,
 	})
 )
 

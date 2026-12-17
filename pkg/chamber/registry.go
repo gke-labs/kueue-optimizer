@@ -31,6 +31,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -77,9 +78,14 @@ func ProbeRegistryReady(ctx context.Context, baseURL string, timeout time.Durati
 
 // FetchRegistryManifestDigest queries HEAD <baseURL>/v2/<repo>/manifests/<tag> and returns Docker-Content-Digest.
 func FetchRegistryManifestDigest(ctx context.Context, baseURL, repo, tag string) (string, error) {
-	client := noProxyHTTPClient(10 * time.Second)
+	return fetchRegistryManifestDigestWithClient(ctx, noProxyHTTPClient(10*time.Second), baseURL, repo, tag)
+}
+
+func fetchRegistryManifestDigestWithClient(ctx context.Context, client *http.Client, baseURL, repo, tag string) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	u := fmt.Sprintf("%s/v2/%s/manifests/%s", strings.TrimRight(baseURL, "/"), strings.Trim(repo, "/"), tag)
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, u, nil)
 	if err != nil {
 		return "", err
 	}
@@ -98,18 +104,25 @@ func FetchRegistryManifestDigest(ctx context.Context, baseURL, repo, tag string)
 
 // ListRegistryImages queries /v2/_catalog, /v2/<repo>/tags/list, and HEAD digests on an OCI v2 registry.
 func ListRegistryImages(ctx context.Context, baseURL, displayHost string) ([]RegistryImageEntry, error) {
-	client := noProxyHTTPClient(10 * time.Second)
+	return listRegistryImagesWithClient(ctx, noProxyHTTPClient(0), baseURL, displayHost)
+}
+
+func listRegistryImagesWithClient(ctx context.Context, client *http.Client, baseURL, displayHost string) ([]RegistryImageEntry, error) {
 	cleanBase := strings.TrimRight(baseURL, "/")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cleanBase+"/v2/_catalog", nil)
+	catCtx, catCancel := context.WithTimeout(ctx, 10*time.Second)
+	req, err := http.NewRequestWithContext(catCtx, http.MethodGet, cleanBase+"/v2/_catalog", nil)
 	if err != nil {
+		catCancel()
 		return nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		catCancel()
 		return nil, err
 	}
 	body, rErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	catCancel()
 	if rErr != nil {
 		return nil, rErr
 	}
@@ -126,7 +139,8 @@ func ListRegistryImages(ctx context.Context, baseURL, displayHost string) ([]Reg
 	var entries []RegistryImageEntry
 	for _, repo := range catalog.Repositories {
 		var tags []string
-		tReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/v2/%s/tags/list", cleanBase, repo), nil)
+		tCtx, tCancel := context.WithTimeout(ctx, 10*time.Second)
+		tReq, err := http.NewRequestWithContext(tCtx, http.MethodGet, fmt.Sprintf("%s/v2/%s/tags/list", cleanBase, repo), nil)
 		if err == nil {
 			if tResp, tErr := client.Do(tReq); tErr == nil {
 				tBody, _ := io.ReadAll(tResp.Body)
@@ -141,9 +155,10 @@ func ListRegistryImages(ctx context.Context, baseURL, displayHost string) ([]Reg
 				}
 			}
 		}
+		tCancel()
 		slices.Sort(tags)
 		for _, t := range tags {
-			digest, _ := FetchRegistryManifestDigest(ctx, cleanBase, repo, t)
+			digest, _ := fetchRegistryManifestDigestWithClient(ctx, client, cleanBase, repo, t)
 			ref := fmt.Sprintf("%s/%s:%s", displayHost, repo, t)
 			if displayHost == "" {
 				ref = fmt.Sprintf("%s:%s", repo, t)
@@ -161,12 +176,17 @@ func ListRegistryImages(ctx context.Context, baseURL, displayHost string) ([]Reg
 
 // DeleteRegistryManifest issues DELETE <baseURL>/v2/<repo>/manifests/<digest>.
 func DeleteRegistryManifest(ctx context.Context, baseURL, repo, digest string) error {
+	return deleteRegistryManifestWithClient(ctx, noProxyHTTPClient(0), baseURL, repo, digest)
+}
+
+func deleteRegistryManifestWithClient(ctx context.Context, client *http.Client, baseURL, repo, digest string) error {
 	if strings.TrimSpace(digest) == "" {
 		return errors.New("manifest digest must be non-empty")
 	}
-	client := noProxyHTTPClient(15 * time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	u := fmt.Sprintf("%s/v2/%s/manifests/%s", strings.TrimRight(baseURL, "/"), strings.Trim(repo, "/"), strings.TrimSpace(digest))
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, u, nil)
 	if err != nil {
 		return err
 	}
@@ -186,7 +206,7 @@ func (m *ChamberManager) registryBaseURL() string {
 	if m.registryBaseURLOverride != "" {
 		return strings.TrimRight(m.registryBaseURLOverride, "/")
 	}
-	return fmt.Sprintf("http://127.0.0.1:%d", m.RegistryPort)
+	return fmt.Sprintf("http://127.0.0.1:%d", m.EffectiveRegistryPort())
 }
 
 func assignRegistryPortsFromServices(svcList *corev1.ServiceList, mgrs []*ChamberManager, warnOnReassign bool) error {
@@ -225,7 +245,7 @@ func assignRegistryPortsFromServices(svcList *corev1.ServiceList, mgrs []*Chambe
 		if existing, ok := ownPorts[mgr.ChamberNamespace]; ok {
 			chosen = existing
 		} else {
-			cand := mgr.RegistryPort
+			cand := mgr.EffectiveRegistryPort()
 			if !reserved[cand] {
 				chosen = cand
 			} else {
@@ -254,8 +274,7 @@ func assignRegistryPortsFromServices(svcList *corev1.ServiceList, mgrs []*Chambe
 					return fmt.Errorf("no free Kubernetes NodePorts available in %d..%d for chamber %q", schema.NodePortMin, schema.NodePortMax, mgr.ChamberNamespace)
 				}
 				if warnOnReassign {
-					fmt.Fprintf(
-						os.Stderr,
+					mgr.warnf(
 						"    Note: NodePort %d is in use by '%s'; selected free per-chamber registry NodePort %d for '%s'.\n",
 						cand, holder, chosen, mgr.ChamberNamespace,
 					)
@@ -263,10 +282,7 @@ func assignRegistryPortsFromServices(svcList *corev1.ServiceList, mgrs []*Chambe
 			}
 			reserved[chosen] = true
 		}
-		mgr.mu.Lock()
-		mgr.RegistryPort = chosen
-		mgr.registryPortResolved = true
-		mgr.mu.Unlock()
+		mgr.setRegistryPort(chosen, true)
 	}
 	return nil
 }
@@ -274,29 +290,34 @@ func assignRegistryPortsFromServices(svcList *corev1.ServiceList, mgrs []*Chambe
 // ResolveClusterRegistryPort inspects all host Services to reuse an existing kwok-registry NodePort
 // or linear-probe a collision-free NodePort in 30000..32767.
 func (m *ChamberManager) ResolveClusterRegistryPort(ctx context.Context, checkCluster bool) (int, error) {
+	curPort := m.EffectiveRegistryPort()
 	if !checkCluster {
-		return m.RegistryPort, nil
+		return curPort, nil
 	}
 	host, err := m.EnsureHostClient()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "WARN: Could not initialize host client to check NodePort collisions (keeping registry port %d): %v\n", m.RegistryPort, err)
-		return m.RegistryPort, nil
+		m.warnf("WARN: Could not initialize host client to check NodePort collisions (keeping registry port %d): %v\n", curPort, err)
+		return curPort, nil
 	}
 	listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	svcList, err := host.ListAllServices(listCtx)
 	cancel()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "WARN: Could not list host cluster Services to check NodePort collisions (keeping registry port %d): %v\n", m.RegistryPort, err)
-		return m.RegistryPort, nil
+		m.warnf("WARN: Could not list host cluster Services to check NodePort collisions (keeping registry port %d): %v\n", curPort, err)
+		return curPort, nil
 	}
 	if err := assignRegistryPortsFromServices(svcList, []*ChamberManager{m}, true); err != nil {
 		return 0, err
 	}
-	return m.RegistryPort, nil
+	return m.EffectiveRegistryPort(), nil
 }
 
 // StageRegistryOnly deploys Namespace + per-chamber in-memory kwok-registry before full rollout and connects PF.
 func (m *ChamberManager) StageRegistryOnly(ctx context.Context, timeout time.Duration) (string, error) {
+	deployDir, err := m.ensureDeployDir()
+	if err != nil {
+		return "", err
+	}
 	if _, err := m.EnsureNamespaceSafeForApply(ctx, false); err != nil {
 		return "", err
 	}
@@ -314,7 +335,7 @@ func (m *ChamberManager) StageRegistryOnly(ctx context.Context, timeout time.Dur
 	defer os.RemoveAll(stageDir)
 
 	for _, fname := range []string{"namespace.yaml", "registry.yaml"} {
-		raw, rErr := os.ReadFile(filepath.Join(m.DeployDir, "base", fname))
+		raw, rErr := os.ReadFile(filepath.Join(deployDir, "base", fname))
 		if rErr != nil {
 			return "", fmt.Errorf("read deploy/base/%s: %w", fname, rErr)
 		}
@@ -322,10 +343,11 @@ func (m *ChamberManager) StageRegistryOnly(ctx context.Context, timeout time.Dur
 			return "", fmt.Errorf("write staged %s: %w", fname, wErr)
 		}
 	}
+	regPort := m.EffectiveRegistryPort()
 	if err := PatchNamespaceManifest(filepath.Join(stageDir, "namespace.yaml"), m.ChamberNamespace); err != nil {
 		return "", err
 	}
-	if err := PatchRegistryManifest(stageDir, m.RegistryPort, m.RegistryMemoryLimit); err != nil {
+	if err := PatchRegistryManifest(stageDir, regPort, m.RegistryMemoryLimit); err != nil {
 		return "", err
 	}
 	if err := PatchChamberResourceProfile(stageDir, m.ResourceProfile); err != nil {
@@ -339,9 +361,9 @@ func (m *ChamberManager) StageRegistryOnly(ctx context.Context, timeout time.Dur
 		return "", err
 	}
 
-	fmt.Printf(
+	m.printf(
 		"==> Staging per-chamber in-memory image registry in '%s' (NodePort %d, memory limit %s)...\n",
-		m.ChamberNamespace, m.RegistryPort, m.RegistryMemoryLimit,
+		m.ChamberNamespace, regPort, m.RegistryMemoryLimit,
 	)
 	if _, err := m.EnsureNamespaceSafeForApply(ctx, true); err != nil {
 		return "", err
@@ -361,7 +383,7 @@ func (m *ChamberManager) StageRegistryOnly(ctx context.Context, timeout time.Dur
 // EnsureRegistryConnection ensures an in-process SPDY ServicePortForward on 127.0.0.1:<RegistryPort> -> svc/kwok-registry:5000.
 func (m *ChamberManager) EnsureRegistryConnection(ctx context.Context, timeout time.Duration) (string, error) {
 	if m.registryBaseURLOverride != "" {
-		return fmt.Sprintf("localhost:%d", m.RegistryPort), nil
+		return fmt.Sprintf("localhost:%d", m.EffectiveRegistryPort()), nil
 	}
 	m.mu.Lock()
 	resolved := m.registryPortResolved
@@ -376,8 +398,11 @@ func (m *ChamberManager) EnsureRegistryConnection(ctx context.Context, timeout t
 	m.pfMu.Lock()
 	defer m.pfMu.Unlock()
 
-	if m.registryPF != nil && m.registryPFPort == m.RegistryPort && ProbeRegistryReady(ctx, m.registryBaseURL(), 1500*time.Millisecond) {
-		return fmt.Sprintf("localhost:%d", m.RegistryPort), nil
+	regPort := m.EffectiveRegistryPort()
+	client := m.noProxyClient(0)
+	regURL := m.registryBaseURL()
+	if m.registryPF != nil && m.registryPFPort == regPort && probeHTTPReadyWithClient(ctx, client, regURL, "/v2/", 1500*time.Millisecond) {
+		return fmt.Sprintf("localhost:%d", regPort), nil
 	}
 	if m.registryPF != nil {
 		m.registryPF.Close()
@@ -385,29 +410,35 @@ func (m *ChamberManager) EnsureRegistryConnection(ctx context.Context, timeout t
 		m.registryPFPort = 0
 	}
 
-	pf, err := m.connectFixedPortForwardLocked(
-		ctx,
-		"kwok-registry", m.RegistryPort, 5000,
-		timeout, 10*time.Second,
-		fmt.Sprintf(
+	pf, err := m.connectPortForwardLocked(ctx, portForwardConnectSpec{
+		svcName:     "kwok-registry",
+		localPort:   regPort,
+		remotePort:  5000,
+		timeout:     timeout,
+		dialTimeout: 10 * time.Second,
+		inUseMsg: fmt.Sprintf(
 			"local port 127.0.0.1:%d is already in use by another process/chamber; refusing to connect to an unverified registry for namespace %q",
-			m.RegistryPort, m.ChamberNamespace,
+			regPort, m.ChamberNamespace,
 		),
-		fmt.Sprintf("registry /v2/ probe failed on 127.0.0.1:%d", m.RegistryPort),
-		fmt.Sprintf("per-chamber registry svc/kwok-registry in namespace %q on localhost:%d", m.ChamberNamespace, m.RegistryPort),
-		func(_ *k8sclient.ServicePortForward, deadline time.Time) (bool, func(), error) {
-			ready, pErr := probeUntilReady(ctx, deadline, 10, 300*time.Millisecond, func() bool {
-				return ProbeRegistryReady(ctx, m.registryBaseURL(), 1500*time.Millisecond)
+		probeFailMsg: func(boundPort int) string {
+			return fmt.Sprintf("registry /v2/ probe failed on 127.0.0.1:%d", boundPort)
+		},
+		timeoutMsg: func(_ int, _ int, lastErr error) string {
+			return fmt.Sprintf("timed out waiting to connect to per-chamber registry svc/kwok-registry in namespace %q on localhost:%d: %v", m.ChamberNamespace, regPort, lastErr)
+		},
+		onDial: func(_ *k8sclient.ServicePortForward, deadline time.Time) (bool, func(), error) {
+			ready, pErr := probeUntilReady(ctx, deadline, 10, 300*time.Millisecond, func(probeCtx context.Context, rem time.Duration) bool {
+				return probeHTTPReadyWithClient(probeCtx, client, regURL, "/v2/", min(1500*time.Millisecond, rem))
 			})
 			return ready, nil, pErr
 		},
-	)
+	})
 	if err != nil {
 		return "", err
 	}
 	m.registryPF = pf
 	m.registryPFPort = pf.LocalPort()
-	return fmt.Sprintf("localhost:%d", m.RegistryPort), nil
+	return fmt.Sprintf("localhost:%d", regPort), nil
 }
 
 func (m *ChamberManager) ensureRegistryStagedOrConnected(ctx context.Context, stageIfNeeded bool) error {
@@ -423,6 +454,9 @@ func (m *ChamberManager) ensureRegistryStagedOrConnected(ctx context.Context, st
 		_, gErr := host.GetDeployment(checkCtx, m.ChamberNamespace, "kwok-registry")
 		cancel()
 		if gErr != nil {
+			if !apierrors.IsNotFound(gErr) {
+				return fmt.Errorf("check deployment/kwok-registry in namespace %q before staging: %w", m.ChamberNamespace, gErr)
+			}
 			_, err := m.StageRegistryOnly(ctx, 180*time.Second)
 			return err
 		}
@@ -436,7 +470,7 @@ func (m *ChamberManager) ListChamberRegistryImages(ctx context.Context) ([]Regis
 	if _, err := m.EnsureRegistryConnection(ctx, 30*time.Second); err != nil {
 		return nil, err
 	}
-	return ListRegistryImages(ctx, m.registryBaseURL(), fmt.Sprintf("localhost:%d", m.RegistryPort))
+	return listRegistryImagesWithClient(ctx, m.noProxyClient(0), m.registryBaseURL(), fmt.Sprintf("localhost:%d", m.EffectiveRegistryPort()))
 }
 
 // DeleteChamberRegistryImage deletes an image ref (tag or @sha256:digest) from the chamber registry
@@ -449,9 +483,10 @@ func (m *ChamberManager) DeleteChamberRegistryImage(ctx context.Context, imageRe
 	if err != nil {
 		return "", err
 	}
+	client := m.noProxyClient(0)
 	digest := qual
 	if !strings.HasPrefix(digest, "sha256:") {
-		d, dErr := FetchRegistryManifestDigest(ctx, m.registryBaseURL(), repoPath, qual)
+		d, dErr := fetchRegistryManifestDigestWithClient(ctx, client, m.registryBaseURL(), repoPath, qual)
 		if dErr != nil {
 			return "", dErr
 		}
@@ -460,7 +495,7 @@ func (m *ChamberManager) DeleteChamberRegistryImage(ctx context.Context, imageRe
 		}
 		digest = d
 	}
-	if err := DeleteRegistryManifest(ctx, m.registryBaseURL(), repoPath, digest); err != nil {
+	if err := deleteRegistryManifestWithClient(ctx, client, m.registryBaseURL(), repoPath, digest); err != nil {
 		return "", err
 	}
 	if runGC {
@@ -479,9 +514,18 @@ func (m *ChamberManager) GetChamberRegistryMemoryUsage(ctx context.Context) (*Re
 	}
 	execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	stdout, _, err := host.ExecInDeployment(execCtx, m.ChamberNamespace, "kwok-registry", "", []string{"df", "-k", "/var/lib/registry"})
-	if err != nil || strings.TrimSpace(stdout) == "" {
-		return nil, err
+	stdout, stderr, err := host.ExecInDeployment(execCtx, m.ChamberNamespace, "kwok-registry", "", []string{"df", "-k", "/var/lib/registry"})
+	if err != nil {
+		if msg := strings.TrimSpace(stderr); msg != "" {
+			return nil, fmt.Errorf("exec df in deployment/kwok-registry (%s): %w: %s", m.ChamberNamespace, err, msg)
+		}
+		return nil, fmt.Errorf("exec df in deployment/kwok-registry (%s): %w", m.ChamberNamespace, err)
+	}
+	if strings.TrimSpace(stdout) == "" {
+		if msg := strings.TrimSpace(stderr); msg != "" {
+			return nil, fmt.Errorf("df -k /var/lib/registry in deployment/kwok-registry (%s) produced empty stdout: %s", m.ChamberNamespace, msg)
+		}
+		return nil, fmt.Errorf("df -k /var/lib/registry in deployment/kwok-registry (%s) produced empty stdout", m.ChamberNamespace)
 	}
 	return parseDFOutput(stdout)
 }

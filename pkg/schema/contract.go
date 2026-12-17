@@ -27,7 +27,7 @@ import (
 //go:embed contract.json
 var ContractJSON []byte
 
-// SchemaContract defines the shared Go/Python schema contract loaded from
+// SchemaContract defines the shared schema contract loaded from
 // contract.json (kept byte-for-byte identical to scraper/contract.json).
 type SchemaContract struct {
 	EventTypes               []string `json:"eventTypes"`
@@ -143,6 +143,8 @@ const (
 	DefaultMultiKueueMinGCIntervalWallSec = 1.0
 	DefaultMultiKueueOrigin               = "multikueue"
 	DefaultMultiKueueDispatcherName       = "kueue.x-k8s.io/multikueue-dispatcher-all-at-once"
+	// ManagerSnapshotKey identifies the MultiKueue management cluster in snapshot and metrics maps.
+	ManagerSnapshotKey = "__manager__"
 
 	DefaultFlavorName   = "default-flavor"
 	DefaultTopologyName = "default-topology"
@@ -278,27 +280,5 @@ var (
 		"batch.kubernetes.io/controller-uid": true,
 		"kueue.x-k8s.io/queue-name":          true,
 		"kueue.x-k8s.io/priority-class":      true,
-	}
-
-	BinarySIFactors = map[string]float64{
-		"Ki": 1024.0,
-		"Mi": 1024.0 * 1024.0,
-		"Gi": 1024.0 * 1024.0 * 1024.0,
-		"Ti": 1024.0 * 1024.0 * 1024.0 * 1024.0,
-		"Pi": 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
-		"Ei": 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
-	}
-
-	DecimalSIFactors = map[string]float64{
-		"n": 1e-9,
-		"u": 1e-6,
-		"m": 1e-3,
-		"k": 1e3,
-		"K": 1e3,
-		"M": 1e6,
-		"G": 1e9,
-		"T": 1e12,
-		"P": 1e15,
-		"E": 1e18,
 	}
 )

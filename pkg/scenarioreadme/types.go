@@ -40,6 +40,8 @@ const (
 	DefaultGeneratorRef = "cmd/kueue-optimizer"
 	// DefaultTestrunnerCmd is the default testrunner command rendered in Section 7.0 bash blocks.
 	DefaultTestrunnerCmd = "./bin/kueue-optimizer testrunner"
+	// DefaultTestrunnerLabel is the default testrunner label rendered in Section 5.0 / 7.0 headings.
+	DefaultTestrunnerLabel = "kueue-optimizer testrunner"
 )
 
 // UniqueNodeLabelKeys contains per-node unique label keys excluded when fingerprinting node groups.
@@ -231,6 +233,7 @@ type RenderOptions struct {
 	RepoRoot             string
 	GeneratorRef         string
 	TestrunnerCmd        string
+	TestrunnerLabel      string
 	ChamberLengthWarning string
 	CommandRewrite       func(content, scenarioDir, relDir string) string
 }
@@ -246,6 +249,7 @@ type RunOptions struct {
 	RepoRoot           string
 	GeneratorRef       string
 	TestrunnerCmd      string
+	TestrunnerLabel    string
 	RegenCommandPrefix []string
 	CommandRewrite     func(content, scenarioDir, relDir string) string
 }

@@ -54,15 +54,23 @@ func runVerifyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 }
 
 func runVerifyKustomize(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	defaultDeployDir, _ := chamber.ResolveDeployDir()
-	deployDir := defaultDeployDir
+	deployDir := ""
 
-	fs := newFlagSet("verify kustomize", io.Discard)
-	fs.StringVar(&deployDir, "deploy-dir", deployDir, "Path to chamber deploy directory (default: auto-detected deploy/)")
+	fs := newFlagSet("verify kustomize")
+	fs.StringVar(&deployDir, "deploy-dir", "", "Path to chamber deploy directory (default: auto-detected deploy/)")
 
 	const usage = "Usage:\n  kueue-optimizer verify kustomize [--deploy-dir <dir>]"
 	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
+	}
+
+	if strings.TrimSpace(deployDir) == "" {
+		resolved, _, err := chamber.ResolveDeployDirE()
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		deployDir = resolved
 	}
 
 	absDeploy, err := filepath.Abs(deployDir)
@@ -134,16 +142,24 @@ func verifySingleKustomizeTarget(ctx context.Context, absDeploy, targetName stri
 }
 
 func runVerifyScraperManifests(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	_, repoRoot := chamber.ResolveDeployDir()
-	scraperDeployDir := filepath.Join(repoRoot, "scraper", "deploy")
+	scraperDeployDir := ""
 
-	fs := newFlagSet("verify scraper-manifests", io.Discard)
-	fs.StringVar(&scraperDeployDir, "scraper-deploy-dir", scraperDeployDir,
+	fs := newFlagSet("verify scraper-manifests")
+	fs.StringVar(&scraperDeployDir, "scraper-deploy-dir", "",
 		"Path to scraper deploy directory (default: auto-detected scraper/deploy)")
 
 	const usage = "Usage:\n  kueue-optimizer verify scraper-manifests [--scraper-deploy-dir <dir>]"
 	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
+	}
+
+	if strings.TrimSpace(scraperDeployDir) == "" {
+		_, repoRoot, err := chamber.ResolveDeployDirE()
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		scraperDeployDir = filepath.Join(repoRoot, "scraper", "deploy")
 	}
 
 	absScraperDeploy, err := filepath.Abs(scraperDeployDir)

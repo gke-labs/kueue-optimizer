@@ -28,9 +28,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -56,12 +56,13 @@ const (
 	maxTransportBackoffDelay       = 1 * time.Second
 )
 
-// RequestOptions configures retry, timeout, reconnect, and header behavior for ChamberClient.APIRequest.
+// RequestOptions configures retry, timeout, reconnect, keep-alive, and header behavior for ChamberClient.APIRequest.
 type RequestOptions struct {
 	MaxAttempts        int
 	Timeout            time.Duration
 	AllowReconnect     bool
 	RetryNonIdempotent bool
+	DisableKeepAlives  bool
 	Headers            map[string]string
 }
 
@@ -80,9 +81,10 @@ func FastFailRequestOptions(timeout time.Duration) RequestOptions {
 		timeout = 15 * time.Second
 	}
 	return RequestOptions{
-		MaxAttempts:    1,
-		Timeout:        timeout,
-		AllowReconnect: false,
+		MaxAttempts:       1,
+		Timeout:           timeout,
+		AllowReconnect:    false,
+		DisableKeepAlives: true,
 	}
 }
 
@@ -111,6 +113,7 @@ type ChamberClient struct {
 	restConfig  *rest.Config
 	clientset   kubernetes.Interface
 	dynamic     dynamic.Interface
+	gvrResolver *discoveryGVRResolver
 	httpClient  *http.Client
 	baseURL     string
 	reconnectFn func(context.Context) error
@@ -170,10 +173,22 @@ func NewChamberClientFromConfig(cfg *rest.Config, reconnectFn func(context.Conte
 		return nil, err
 	}
 
+	discCfg := rest.CopyConfig(cfgCopy)
+	if discCfg.Timeout <= 0 {
+		discCfg.Timeout = 10 * time.Second
+	}
+	var discClient discovery.DiscoveryInterface
+	if dc, discErr := discovery.NewDiscoveryClientForConfig(discCfg); discErr == nil {
+		discClient = dc
+	} else {
+		discClient = cs.Discovery()
+	}
+
 	return &ChamberClient{
 		restConfig:            cfgCopy,
 		clientset:             cs,
 		dynamic:               dyn,
+		gvrResolver:           newDiscoveryGVRResolver(discClient),
 		httpClient:            httpClient,
 		baseURL:               baseURL,
 		reconnectFn:           reconnectFn,
@@ -253,11 +268,11 @@ func (c *ChamberClient) ProbeReadyz(ctx context.Context, timeout time.Duration) 
 }
 
 // APIRequest executes an authenticated HTTP/mTLS request against the chamber apiserver
-// with k8s_client.py-compatible retry and reconnect semantics:
+// with resilient retry and reconnect semantics:
 //   - HTTP 429 always retries (honoring Retry-After capped at 5s)
 //   - HTTP 500/502/503/504 retry only if method != POST or opts.RetryNonIdempotent
 //   - Transport errors trigger reconnectFn when opts.AllowReconnect is true;
-//     ConnectionRefusedError may retry even for POST since the request was not sent
+//     connection-refused errors may retry even for POST since the request was not sent
 //   - Errors redact Secret payloads before formatting request bodies.
 func (c *ChamberClient) APIRequest(
 	ctx context.Context,
@@ -291,8 +306,12 @@ func (c *ChamberClient) APIRequest(
 	fullURL := c.baseURL + cleanPath
 	canRetryAfterSend := strings.ToUpper(method) != http.MethodPost || opts.RetryNonIdempotent
 
+	var lastReconnectErr error
 	for attempt := 0; attempt < attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
+			if lastReconnectErr != nil {
+				return 0, nil, fmt.Errorf("%w (last reconnect error: %w)", err, lastReconnectErr)
+			}
 			return 0, nil, err
 		}
 
@@ -313,7 +332,7 @@ func (c *ChamberClient) APIRequest(
 		for k, v := range opts.Headers {
 			req.Header.Set(k, v)
 		}
-		if !opts.AllowReconnect {
+		if opts.DisableKeepAlives {
 			req.Close = true
 		}
 
@@ -347,28 +366,43 @@ func (c *ChamberClient) APIRequest(
 		}
 
 		c.httpClient.CloseIdleConnections()
-		isConnRefused := errors.Is(doErr, syscall.ECONNREFUSED)
+		isConnRefused := isConnRefusedError(doErr)
 		canRetryExc := (attempt < attempts-1) && (canRetryAfterSend || isConnRefused) && ctx.Err() == nil
 		if !canRetryExc {
 			if len(payload) > 0 {
 				safeBody := RedactObjForLogging(payload, cleanPath, false)
 				prettyBody := FormatObjAsYAML(safeBody)
+				if lastReconnectErr != nil {
+					return 0, nil, fmt.Errorf(
+						"API request %s %s failed: %w (last reconnect error: %w)\n\n--- Object YAML that caused the issue (%s %s) ---\n%s\n---",
+						method, cleanPath, doErr, lastReconnectErr, method, cleanPath, prettyBody,
+					)
+				}
 				return 0, nil, fmt.Errorf(
 					"API request %s %s failed: %w\n\n--- Object YAML that caused the issue (%s %s) ---\n%s\n---",
 					method, cleanPath, doErr, method, cleanPath, prettyBody,
 				)
+			}
+			if lastReconnectErr != nil {
+				return 0, nil, fmt.Errorf("API request %s %s failed: %w (last reconnect error: %w)", method, cleanPath, doErr, lastReconnectErr)
 			}
 			return 0, nil, fmt.Errorf("API request %s %s failed: %w", method, cleanPath, doErr)
 		}
 
 		if opts.AllowReconnect && c.reconnectFn != nil {
 			c.reconnectMu.Lock()
-			_ = c.reconnectFn(ctx)
+			rErr := c.reconnectFn(ctx)
 			c.reconnectMu.Unlock()
+			if rErr != nil {
+				lastReconnectErr = rErr
+			}
 		}
 
 		delay := min(maxTransportBackoffDelay, c.baseReconnectDelay()*time.Duration(attempt+1))
 		if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
+			if lastReconnectErr != nil {
+				return 0, nil, fmt.Errorf("%w (last reconnect error: %w)", sleepErr, lastReconnectErr)
+			}
 			return 0, nil, sleepErr
 		}
 	}

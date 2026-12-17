@@ -90,16 +90,16 @@ func TestPR28MultiKueueFailoverUIDReuseAndSameSecondReadmission(t *testing.T) {
 	execEvs := readExecEvents(t, s)
 	// Expect: 1) Admitted(worker-01), 2) PartialExecution(worker-01, Evicted), 3) Admitted(worker-02, same-second!), 4) FullExecution(worker-02), 5) Admitted(v2), 6) FullExecution(v2).
 	if len(execEvs) != 6 {
-		t.Fatalf("expected 6 execution events across failover + same-second re-admit + UID reuse, got %d: %+v", len(execEvs), execEvs)
+		t.Fatalf("expected 6 execution events across failover + same-second re-admit + UID reuse, got %d:\n%s", len(execEvs), dumpEvents(t, execEvs))
 	}
 	if execEvs[1].EventType != ExecutionEventPartial || execEvs[1].Payload.AssignedClusterName != "worker-01" {
-		t.Errorf("expected PartialExecution to record evicted cluster worker-01, got %+v", execEvs[1])
+		t.Errorf("expected PartialExecution to record evicted cluster worker-01, got:\n%s", dumpEvents(t, execEvs[1]))
 	}
 	if execEvs[2].EventType != ExecutionEventAdmitted || execEvs[2].Payload.AssignedClusterName != "worker-02" {
-		t.Errorf("expected same-second re-Admitted on worker-02, got %+v", execEvs[2])
+		t.Errorf("expected same-second re-Admitted on worker-02, got:\n%s", dumpEvents(t, execEvs[2]))
 	}
 	if execEvs[4].EventType != ExecutionEventAdmitted || execEvs[4].Payload.WorkloadUID != "wl-uid-v2" || execEvs[5].EventType != ExecutionEventFull {
-		t.Errorf("expected recreated UID v2 to emit Admitted + FullExecution, got %+v / %+v", execEvs[4], execEvs[5])
+		t.Errorf("expected recreated UID v2 to emit Admitted + FullExecution, got:\n%s\n%s", dumpEvents(t, execEvs[4]), dumpEvents(t, execEvs[5]))
 	}
 
 	for _, ev := range readWorkflowEvents(t, s) {
@@ -157,7 +157,7 @@ func TestPR28R2MultiKueueEvictionClearingGracefulAndUIDMismatch(t *testing.T) {
 	wfEvs := readWorkflowEvents(t, s)
 	lastWf := wfEvs[len(wfEvs)-1]
 	if lastWf.EventType != EventUpdate || lastWf.WorkloadState != WorkloadStateNotAdmitted || lastWf.Payload.AssignedClusterName != "" || len(lastWf.Payload.NominatedClusterNames) != 0 {
-		t.Errorf("expected synthetic Update for evicted management standalone Pod clearing cluster & nominations, got %+v", lastWf)
+		t.Errorf("expected synthetic Update for evicted management standalone Pod clearing cluster & nominations, got:\n%s", dumpEvents(t, lastWf))
 	}
 
 	// 2. PodGroup eviction: subsequent member Pod watch.Modified must NOT resurrect stale AssignedClusterName.
@@ -211,13 +211,13 @@ func TestPR28R2MultiKueueEvictionClearingGracefulAndUIDMismatch(t *testing.T) {
 	sUID.handleWorkloadWatchEventAt(watch.Added, wlNewNoOwner, t0.Add(6*time.Second))
 	uidEvs := readExecEvents(t, sUID)
 	if len(uidEvs) != 3 {
-		t.Fatalf("expected 3 events [Admitted(old), PartialExecution(Deleted,old), Admitted(new)] across UID reuse, got %d (%+v)", len(uidEvs), uidEvs)
+		t.Fatalf("expected 3 events [Admitted(old), PartialExecution(Deleted,old), Admitted(new)] across UID reuse, got %d:\n%s", len(uidEvs), dumpEvents(t, uidEvs))
 	}
 	if uidEvs[1].EventType != ExecutionEventPartial || uidEvs[1].Payload.InterruptionReason != InterruptionReasonDeleted || uidEvs[1].Payload.WorkloadUID != "wl-uid-1" {
-		t.Errorf("expected uidEvs[1] to close out prior admitted UID wl-uid-1 as PartialExecution(Deleted), got %+v", uidEvs[1])
+		t.Errorf("expected uidEvs[1] to close out prior admitted UID wl-uid-1 as PartialExecution(Deleted), got:\n%s", dumpEvents(t, uidEvs[1]))
 	}
 	if uidEvs[2].EventType != ExecutionEventAdmitted || uidEvs[2].Payload.WorkloadUID != "wl-uid-2" {
-		t.Errorf("expected uidEvs[2] to be Admitted for wl-uid-2, got %+v", uidEvs[2])
+		t.Errorf("expected uidEvs[2] to be Admitted for wl-uid-2, got:\n%s", dumpEvents(t, uidEvs[2]))
 	}
 	if uidEvs[2].Payload.OwnerKind != "" || uidEvs[2].Payload.OwnerName != "" {
 		t.Errorf("expected new Workload UID without OwnerReferences NOT to inherit old-job, got %s/%s", uidEvs[2].Payload.OwnerKind, uidEvs[2].Payload.OwnerName)
@@ -256,7 +256,7 @@ func TestStandalonePodAndWorkloadConcurrentMultiKueueAdmissionNoTOCTOU(t *testin
 		}
 		last := evs[len(evs)-1]
 		if last.WorkloadState != WorkloadStateAdmitted || last.Payload.AssignedClusterName != "worker-01" {
-			t.Fatalf("iter %d: MultiKueue Admitted/assignedClusterName dropped by TOCTOU; events=%+v", iter, evs)
+			t.Fatalf("iter %d: MultiKueue Admitted/assignedClusterName dropped by TOCTOU; events:\n%s", iter, dumpEvents(t, evs))
 		}
 	}
 }

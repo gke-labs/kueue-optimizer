@@ -56,7 +56,7 @@ set-namespace: build-cli ## Update the target namespace and Prometheus scrape in
 	@$(KUEUE_OPTIMIZER_BIN) upstream-manifests set-namespace --deploy-dir ./deploy --namespace "$(NAMESPACE)" --scrape-interval "$(EFFECTIVE_SCRAPE_INTERVAL)"
 
 .PHONY: generate
-generate: ## Regenerate manifests and configs from ./kwok, ./kueue, and ./jobset for NAMESPACE (PKI is generated ad-hoc at deploy time)
+generate: build-cli ## Regenerate manifests and configs from ./kwok, ./kueue, and ./jobset for NAMESPACE (PKI is generated ad-hoc at deploy time)
 	NAMESPACE=$(NAMESPACE) PROMETHEUS_SCRAPE_INTERVAL=$(EFFECTIVE_SCRAPE_INTERVAL) ./deploy/scripts/generate.sh
 
 .PHONY: build
@@ -193,7 +193,7 @@ go-test: ## Run race-enabled Go unit tests across ./cmd, ./pkg, and ./internal w
 	KUBECONFIG=/dev/null go test -race -count=1 ./...
 
 .PHONY: fmt-check
-fmt-check: ## Verify all Go source files across ./cmd, ./pkg, ./internal, and ./scraper are formatted with gofmt
+fmt-check: scraper-fmt-check ## Verify all Go source files across ./cmd, ./pkg, ./internal, and ./scraper are formatted with gofmt
 	@unformatted=$$(gofmt -l ./cmd ./pkg ./internal); \
 	if [ -n "$$unformatted" ]; then \
 		echo "ERROR: Unformatted Go file(s) in ./cmd, ./pkg, or ./internal:" >&2; \
@@ -201,13 +201,13 @@ fmt-check: ## Verify all Go source files across ./cmd, ./pkg, ./internal, and ./
 		echo "Run: gofmt -w ./cmd ./pkg ./internal" >&2; \
 		exit 1; \
 	fi
-	@unformatted=$$(cd ./scraper && gofmt -l .); \
-	if [ -n "$$unformatted" ]; then \
-		echo "ERROR: Unformatted Go file(s) in ./scraper:" >&2; \
-		echo "$$unformatted" >&2; \
-		echo "Run: cd ./scraper && gofmt -w ." >&2; \
-		exit 1; \
-	fi
+
+.PHONY: mod-tidy-check
+mod-tidy-check: ## Verify root and ./scraper Go modules are tidy and build standalone with GOWORK=off
+	KUBECONFIG=/dev/null GOWORK=off go mod tidy -diff
+	cd ./scraper && KUBECONFIG=/dev/null GOWORK=off go mod tidy -diff
+	KUBECONFIG=/dev/null GOWORK=off go build ./...
+	cd ./scraper && KUBECONFIG=/dev/null GOWORK=off go build -o /dev/null .
 
 .PHONY: vet
 vet: ## Run go vet across the root module and ./scraper
@@ -230,4 +230,4 @@ kustomize-check: build-cli ## Verify offline Kustomize renders pure valid YAML f
 	KUBECONFIG=/dev/null $(KUEUE_OPTIMIZER_BIN) verify kustomize
 
 .PHONY: check
-check: test fmt-check vet drift-check kustomize-check ## Run all Go unit tests, gofmt, go vet, single-pass drift checks, and offline Kustomize render validation
+check: test fmt-check mod-tidy-check vet drift-check kustomize-check ## Run all Go unit tests, gofmt, standalone go.mod tidy/build, go vet, single-pass drift checks, and offline Kustomize render validation

@@ -55,13 +55,14 @@ jobs:
             go.sum
             scraper/go.sum
 
-      - name: Run Go format check, vet, builds, and race-enabled unit tests
+      - name: Run Go format check, standalone module tidy/build, vet, builds, and race-enabled unit tests
         env:
           KUBECONFIG: /dev/null
         run: |
-          make fmt-check vet build-cli scraper-build test
+          make fmt-check mod-tidy-check vet build-cli scraper-build test
           ./bin/kueue-optimizer --help >/dev/null
           ./scraper/cluster-scraper --help >/dev/null 2>&1
+          (cd /tmp && "${GITHUB_WORKSPACE}/bin/kueue-optimizer" chamber render --adhoc-only -n ci-smoke | head -c 64 >/dev/null)
 
   drift-and-manifests:
     name: Self-test drift, READMEs, and Kustomize render

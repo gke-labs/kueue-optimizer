@@ -19,6 +19,7 @@ package multikueue
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -121,7 +122,7 @@ func fmtDurStr(durationSec float64) string {
 	if !math.IsNaN(durationSec) && !math.IsInf(durationSec, 0) && math.Trunc(durationSec) == durationSec {
 		return strconv.FormatInt(int64(durationSec), 10)
 	}
-	return strconv.FormatFloat(durationSec, 'g', -1, 64)
+	return common.PyFormatG(durationSec)
 }
 
 // ClusterEvents holds the three-stream JSONL payload bundle for one named cluster
@@ -184,7 +185,8 @@ func (s *MultiKueueScenarioSpec) DirName() string {
 	return fmt.Sprintf("%s-%s", s.ScenarioID, s.Slug)
 }
 
-// WorkerNames returns the scenario's worker names in deterministic insertion order.
+// WorkerNames returns the scenario's worker names in WorkerOrder, or sorted
+// lexicographically when WorkerOrder is empty so map iteration never affects output order.
 func (s *MultiKueueScenarioSpec) WorkerNames() []string {
 	if len(s.WorkerOrder) > 0 {
 		out := make([]string, len(s.WorkerOrder))
@@ -195,6 +197,7 @@ func (s *MultiKueueScenarioSpec) WorkerNames() []string {
 	for k := range s.Workers {
 		out = append(out, k)
 	}
+	slices.Sort(out)
 	return out
 }
 

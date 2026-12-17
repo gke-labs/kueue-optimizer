@@ -43,6 +43,14 @@ type EvictionReasonKey struct {
 	PriorityClass   string
 }
 
+func compareEvictionReasonKey(a, b EvictionReasonKey) int {
+	return cmp.Or(
+		cmp.Compare(a.Reason, b.Reason),
+		cmp.Compare(a.UnderlyingCause, b.UnderlyingCause),
+		cmp.Compare(a.PriorityClass, b.PriorityClass),
+	)
+}
+
 // EvictionsAndReclaimsStats holds structured single-cluster or summed fleet eviction, reclaim, and preemption counters.
 type EvictionsAndReclaimsStats struct {
 	TotalEvictions          float64
@@ -128,7 +136,8 @@ func ComputeEvictionsAndReclaimsStats(rangeByName map[string][]Series, start flo
 
 	evictedInCohortReclam := 0.0
 	evictedReclaimWhileBorrowing := 0.0
-	for k, cnt := range stats.EvictionsByReasonCause {
+	for _, k := range slices.SortedFunc(maps.Keys(stats.EvictionsByReasonCause), compareEvictionReasonKey) {
+		cnt := stats.EvictionsByReasonCause[k]
 		if k.Reason == "InCohortReclamation" || k.UnderlyingCause == "InCohortReclamation" {
 			evictedInCohortReclam += cnt
 		}
@@ -214,13 +223,7 @@ func FormatEvictionsAndReclaimsRows(stats EvictionsAndReclaimsStats) (summaryRow
 		},
 	}
 
-	evKeys := slices.SortedFunc(maps.Keys(stats.EvictionsByReasonCause), func(a, b EvictionReasonKey) int {
-		return cmp.Or(
-			cmp.Compare(a.Reason, b.Reason),
-			cmp.Compare(a.UnderlyingCause, b.UnderlyingCause),
-			cmp.Compare(a.PriorityClass, b.PriorityClass),
-		)
-	})
+	evKeys := slices.SortedFunc(maps.Keys(stats.EvictionsByReasonCause), compareEvictionReasonKey)
 
 	breakdownRows = make([][]string, 0, len(evKeys)+len(stats.PreemptionsByReason))
 	for _, k := range evKeys {

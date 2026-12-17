@@ -15,8 +15,11 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -57,7 +60,7 @@ func runApplyOptionCmd(_ context.Context, args []string, stdout, stderr io.Write
 	optionDir := ""
 	outputPath := ""
 
-	fs := newFlagSet("apply-option", io.Discard)
+	fs := newFlagSet("apply-option")
 	fs.StringVar(&baseInfra, "base-infra", "", "Path to baseline infra.json (required)")
 	fs.StringVar(&optionDir, "option-dir", "", "Path to option or arm YAML directory (required)")
 	fs.StringVar(&outputPath, "output", "", "Destination infra.json path (required)")
@@ -118,53 +121,91 @@ func applyOptionToInfra(baseInfra, optionDir, outputPath string, stdout io.Write
 		}
 	}
 
-	baseBytes, err := os.ReadFile(baseInfra)
+	inFile, err := os.Open(baseInfra)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", baseInfra, err)
+		return fmt.Errorf("open %s: %w", baseInfra, err)
 	}
+	defer inFile.Close()
+
+	outDir := filepath.Dir(outputPath)
+	if outDir != "" && outDir != "." {
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			return fmt.Errorf("create output directory %s: %w", outDir, err)
+		}
+	}
+	tmpFile, err := os.CreateTemp(outDir, ".apply-option-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temporary output file in %s: %w", outDir, err)
+	}
+	tmpPath := tmpFile.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
 	matchedKeys := make(map[k8sObjKey]bool)
 	matchedConfig := false
-	var outLines []string
+	eventCount := 0
 
-	for lineNo, line := range strings.Split(string(baseBytes), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
+	reader := bufio.NewReaderSize(inFile, 256*1024)
+	writer := bufio.NewWriterSize(tmpFile, 256*1024)
+	lineNo := 0
+	for {
+		rawLine, readErr := reader.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return fmt.Errorf("read %s:%d: %w", baseInfra, lineNo+1, readErr)
 		}
-		var ev map[string]any
-		dec := json.NewDecoder(strings.NewReader(trimmed))
-		dec.UseNumber()
-		if err := dec.Decode(&ev); err != nil {
-			return fmt.Errorf("%s:%d: decode JSON: %w", baseInfra, lineNo+1, err)
-		}
-		payload := schema.AsMap(ev["payload"])
-		if payload == nil {
-			return fmt.Errorf("%s:%d: event missing object 'payload'", baseInfra, lineNo+1)
-		}
-		key, kErr := extractObjKey(payload)
-		if kErr != nil {
-			return fmt.Errorf("%s:%d: %w", baseInfra, lineNo+1, kErr)
-		}
-		if key.kind == "Configuration" && configOverride != nil {
-			ev["payload"] = configOverride
-			matchedConfig = true
-		} else if ov, exists := overrides[key]; exists {
-			replacement := schema.DeepCopyMap(ov)
-			if origMeta := schema.AsMap(payload["metadata"]); origMeta != nil {
-				if uid, hasUID := origMeta["uid"]; hasUID {
-					schema.EnsureMap(replacement, "metadata")["uid"] = uid
+		if len(rawLine) > 0 {
+			lineNo++
+			trimmed := bytes.TrimSpace(rawLine)
+			if len(trimmed) > 0 {
+				var ev map[string]any
+				dec := json.NewDecoder(bytes.NewReader(trimmed))
+				dec.UseNumber()
+				if err := dec.Decode(&ev); err != nil {
+					return fmt.Errorf("%s:%d: decode JSON: %w", baseInfra, lineNo, err)
 				}
-			}
-			ev["payload"] = replacement
-			matchedKeys[key] = true
-		}
+				payload := schema.AsMap(ev["payload"])
+				if payload == nil {
+					return fmt.Errorf("%s:%d: event missing object 'payload'", baseInfra, lineNo)
+				}
+				key, kErr := extractObjKey(payload)
+				if kErr != nil {
+					return fmt.Errorf("%s:%d: %w", baseInfra, lineNo, kErr)
+				}
+				if key.kind == "Configuration" && configOverride != nil {
+					ev["payload"] = configOverride
+					matchedConfig = true
+				} else if ov, exists := overrides[key]; exists {
+					replacement := schema.DeepCopyMap(ov)
+					if origMeta := schema.AsMap(payload["metadata"]); origMeta != nil {
+						if uid, hasUID := origMeta["uid"]; hasUID {
+							schema.EnsureMap(replacement, "metadata")["uid"] = uid
+						}
+					}
+					ev["payload"] = replacement
+					matchedKeys[key] = true
+				}
 
-		encoded, mErr := schema.MarshalJSONNoEscape(ev)
-		if mErr != nil {
-			return fmt.Errorf("%s:%d: encode JSON: %w", baseInfra, lineNo+1, mErr)
+				encoded, mErr := schema.MarshalJSONNoEscape(ev)
+				if mErr != nil {
+					return fmt.Errorf("%s:%d: encode JSON: %w", baseInfra, lineNo, mErr)
+				}
+				if _, wErr := writer.Write(encoded); wErr != nil {
+					return fmt.Errorf("write %s: %w", tmpPath, wErr)
+				}
+				if wErr := writer.WriteByte('\n'); wErr != nil {
+					return fmt.Errorf("write %s: %w", tmpPath, wErr)
+				}
+				eventCount++
+			}
 		}
-		outLines = append(outLines, string(encoded))
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
 	}
 
 	var unmatched []string
@@ -200,20 +241,24 @@ func applyOptionToInfra(baseInfra, optionDir, outputPath string, stdout io.Write
 		)
 	}
 
-	if dir := filepath.Dir(outputPath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create output directory %s: %w", dir, err)
-		}
+	if err := writer.Flush(); err != nil {
+		return fmt.Errorf("flush %s: %w", tmpPath, err)
 	}
-	content := ""
-	if len(outLines) > 0 {
-		content = strings.Join(outLines, "\n") + "\n"
+	if err := tmpFile.Chmod(0o644); err != nil {
+		return fmt.Errorf("chmod %s: %w", tmpPath, err)
 	}
-	if err := os.WriteFile(outputPath, []byte(content), 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", outputPath, err)
+	if err := tmpFile.Sync(); err != nil {
+		return fmt.Errorf("sync %s: %w", tmpPath, err)
 	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, outputPath); err != nil {
+		return fmt.Errorf("rename %s -> %s: %w", tmpPath, outputPath, err)
+	}
+	renamed = true
 	if stdout != nil {
-		fmt.Fprintf(stdout, "Wrote %s (%d events) from %s\n", outputPath, len(outLines), optionDir)
+		fmt.Fprintf(stdout, "Wrote %s (%d events) from %s\n", outputPath, eventCount, optionDir)
 	}
 	return nil
 }

@@ -18,14 +18,22 @@
 package k8sclient
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"go.yaml.in/yaml/v3"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/discovery/cached/memory"
+	"k8s.io/client-go/restmapper"
 )
 
 // ResourceAPIInfo describes default API routing and scoping metadata for a Kubernetes Kind.
@@ -37,51 +45,78 @@ type ResourceAPIInfo struct {
 	Namespaced        bool
 }
 
+type resourceAPIEntry struct {
+	kind string
+	info ResourceAPIInfo
+}
+
+var knownResourceAPIEntries = []resourceAPIEntry{
+	{"Node", newResourceAPIInfo("v1", "nodes", false)},
+	{"Namespace", newResourceAPIInfo("v1", "namespaces", false)},
+	{"Secret", newResourceAPIInfo("v1", "secrets", true)},
+	{"ConfigMap", newResourceAPIInfo("v1", "configmaps", true)},
+	{"Service", newResourceAPIInfo("v1", "services", true)},
+	{"ServiceAccount", newResourceAPIInfo("v1", "serviceaccounts", true)},
+	{"Pod", newResourceAPIInfo("v1", "pods", true)},
+	{"Job", newResourceAPIInfo("batch/v1", "jobs", true)},
+	{"CronJob", newResourceAPIInfo("batch/v1", "cronjobs", true)},
+	{"Deployment", newResourceAPIInfo("apps/v1", "deployments", true)},
+	{"StatefulSet", newResourceAPIInfo("apps/v1", "statefulsets", true)},
+	{"DaemonSet", newResourceAPIInfo("apps/v1", "daemonsets", true)},
+	{"ReplicaSet", newResourceAPIInfo("apps/v1", "replicasets", true)},
+	{"LeaderWorkerSet", newResourceAPIInfo("leaderworkerset.x-k8s.io/v1", "leaderworkersets", true)},
+	{"RayJob", newResourceAPIInfo("ray.io/v1", "rayjobs", true)},
+	{"RayCluster", newResourceAPIInfo("ray.io/v1", "rayclusters", true)},
+	{"RayService", newResourceAPIInfo("ray.io/v1", "rayservices", true)},
+	{"JobSet", newResourceAPIInfo("jobset.x-k8s.io/v1alpha2", "jobsets", true)},
+	{"Topology", newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "topologies", false)},
+	{"ResourceFlavor", newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "resourceflavors", false)},
+	{"AdmissionCheck", newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "admissionchecks", false)},
+	{"MultiKueueConfig", newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "multikueueconfigs", false)},
+	{"MultiKueueCluster", newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "multikueueclusters", false)},
+	{"ProvisioningRequestConfig", newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "provisioningrequestconfigs", false)},
+	{"ProvisioningRequest", newResourceAPIInfo("autoscaling.x-k8s.io/v1beta1", "provisioningrequests", true)},
+	{"WorkloadPriorityClass", newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "workloadpriorityclasses", false)},
+	{"PriorityClass", newResourceAPIInfo("scheduling.k8s.io/v1", "priorityclasses", false)},
+	{"RuntimeClass", newResourceAPIInfo("node.k8s.io/v1", "runtimeclasses", false)},
+	{"Cohort", newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "cohorts", false)},
+	{"ClusterQueue", newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "clusterqueues", false)},
+	{"LocalQueue", newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "localqueues", true)},
+	{"Workload", newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "workloads", true)},
+	{"Stage", newResourceAPIInfo("kwok.x-k8s.io/v1alpha1", "stages", false)},
+	{"MutatingWebhookConfiguration", newResourceAPIInfo("admissionregistration.k8s.io/v1", "mutatingwebhookconfigurations", false)},
+	{"ValidatingWebhookConfiguration", newResourceAPIInfo("admissionregistration.k8s.io/v1", "validatingwebhookconfigurations", false)},
+	{"ClusterRole", newResourceAPIInfo("rbac.authorization.k8s.io/v1", "clusterroles", false)},
+	{"ClusterRoleBinding", newResourceAPIInfo("rbac.authorization.k8s.io/v1", "clusterrolebindings", false)},
+	{"Role", newResourceAPIInfo("rbac.authorization.k8s.io/v1", "roles", true)},
+	{"RoleBinding", newResourceAPIInfo("rbac.authorization.k8s.io/v1", "rolebindings", true)},
+	{"CustomResourceDefinition", newResourceAPIInfo("apiextensions.k8s.io/v1", "customresourcedefinitions", false)},
+	{"APIService", newResourceAPIInfo("apiregistration.k8s.io/v1", "apiservices", false)},
+}
+
 // ResourceAPIInfoMap maps known Kubernetes, Kueue, JobSet, Ray, LWS, KWOK, RBAC,
-// and admission webhook Kinds to their default API version, plural resource name,
+// and admission webhook GroupKinds to their default API version, plural resource name,
 // and namespace scope.
-var ResourceAPIInfoMap = map[string]ResourceAPIInfo{
-	"Node":                           newResourceAPIInfo("v1", "nodes", false),
-	"Namespace":                      newResourceAPIInfo("v1", "namespaces", false),
-	"Secret":                         newResourceAPIInfo("v1", "secrets", true),
-	"ConfigMap":                      newResourceAPIInfo("v1", "configmaps", true),
-	"Service":                        newResourceAPIInfo("v1", "services", true),
-	"ServiceAccount":                 newResourceAPIInfo("v1", "serviceaccounts", true),
-	"Pod":                            newResourceAPIInfo("v1", "pods", true),
-	"Job":                            newResourceAPIInfo("batch/v1", "jobs", true),
-	"CronJob":                        newResourceAPIInfo("batch/v1", "cronjobs", true),
-	"Deployment":                     newResourceAPIInfo("apps/v1", "deployments", true),
-	"StatefulSet":                    newResourceAPIInfo("apps/v1", "statefulsets", true),
-	"DaemonSet":                      newResourceAPIInfo("apps/v1", "daemonsets", true),
-	"ReplicaSet":                     newResourceAPIInfo("apps/v1", "replicasets", true),
-	"LeaderWorkerSet":                newResourceAPIInfo("leaderworkerset.x-k8s.io/v1", "leaderworkersets", true),
-	"RayJob":                         newResourceAPIInfo("ray.io/v1", "rayjobs", true),
-	"RayCluster":                     newResourceAPIInfo("ray.io/v1", "rayclusters", true),
-	"RayService":                     newResourceAPIInfo("ray.io/v1", "rayservices", true),
-	"JobSet":                         newResourceAPIInfo("jobset.x-k8s.io/v1alpha2", "jobsets", true),
-	"Topology":                       newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "topologies", false),
-	"ResourceFlavor":                 newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "resourceflavors", false),
-	"AdmissionCheck":                 newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "admissionchecks", false),
-	"MultiKueueConfig":               newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "multikueueconfigs", false),
-	"MultiKueueCluster":              newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "multikueueclusters", false),
-	"ProvisioningRequestConfig":      newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "provisioningrequestconfigs", false),
-	"ProvisioningRequest":            newResourceAPIInfo("autoscaling.x-k8s.io/v1beta1", "provisioningrequests", true),
-	"WorkloadPriorityClass":          newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "workloadpriorityclasses", false),
-	"PriorityClass":                  newResourceAPIInfo("scheduling.k8s.io/v1", "priorityclasses", false),
-	"RuntimeClass":                   newResourceAPIInfo("node.k8s.io/v1", "runtimeclasses", false),
-	"Cohort":                         newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "cohorts", false),
-	"ClusterQueue":                   newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "clusterqueues", false),
-	"LocalQueue":                     newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "localqueues", true),
-	"Workload":                       newResourceAPIInfo("kueue.x-k8s.io/v1beta2", "workloads", true),
-	"Stage":                          newResourceAPIInfo("kwok.x-k8s.io/v1alpha1", "stages", false),
-	"MutatingWebhookConfiguration":   newResourceAPIInfo("admissionregistration.k8s.io/v1", "mutatingwebhookconfigurations", false),
-	"ValidatingWebhookConfiguration": newResourceAPIInfo("admissionregistration.k8s.io/v1", "validatingwebhookconfigurations", false),
-	"ClusterRole":                    newResourceAPIInfo("rbac.authorization.k8s.io/v1", "clusterroles", false),
-	"ClusterRoleBinding":             newResourceAPIInfo("rbac.authorization.k8s.io/v1", "clusterrolebindings", false),
-	"Role":                           newResourceAPIInfo("rbac.authorization.k8s.io/v1", "roles", true),
-	"RoleBinding":                    newResourceAPIInfo("rbac.authorization.k8s.io/v1", "rolebindings", true),
-	"CustomResourceDefinition":       newResourceAPIInfo("apiextensions.k8s.io/v1", "customresourcedefinitions", false),
-	"APIService":                     newResourceAPIInfo("apiregistration.k8s.io/v1", "apiservices", false),
+var ResourceAPIInfoMap = buildResourceAPIInfoMap()
+
+var resourceAPIInfoByKind = buildResourceAPIInfoByKind()
+
+func buildResourceAPIInfoMap() map[schema.GroupKind]ResourceAPIInfo {
+	m := make(map[schema.GroupKind]ResourceAPIInfo, len(knownResourceAPIEntries))
+	for _, e := range knownResourceAPIEntries {
+		m[schema.GroupKind{Group: e.info.Group, Kind: e.kind}] = e.info
+	}
+	return m
+}
+
+func buildResourceAPIInfoByKind() map[string]ResourceAPIInfo {
+	m := make(map[string]ResourceAPIInfo, len(knownResourceAPIEntries))
+	for _, e := range knownResourceAPIEntries {
+		if _, exists := m[e.kind]; !exists {
+			m[e.kind] = e.info
+		}
+	}
+	return m
 }
 
 func newResourceAPIInfo(defaultAPIVersion, resource string, namespaced bool) ResourceAPIInfo {
@@ -108,9 +143,27 @@ func ParseAPIVersion(apiVersion string) (group, version string) {
 	return "", clean
 }
 
-// LookupResourceAPIInfo returns metadata for a known Kubernetes Kind.
+// LookupResourceAPIInfo returns default metadata for a known Kubernetes Kind when
+// apiVersion/group is omitted.
 func LookupResourceAPIInfo(kind string) (ResourceAPIInfo, bool) {
-	info, ok := ResourceAPIInfoMap[strings.TrimSpace(kind)]
+	info, ok := resourceAPIInfoByKind[strings.TrimSpace(kind)]
+	return info, ok
+}
+
+// LookupResourceAPIInfoByGK returns metadata for a known (apiVersion, kind) pair using
+// GroupKind lookup. When apiVersion is empty, it falls back to matching by Kind alone.
+func LookupResourceAPIInfoByGK(apiVersion, kind string) (ResourceAPIInfo, bool) {
+	cleanKind := strings.TrimSpace(kind)
+	if cleanKind == "" {
+		return ResourceAPIInfo{}, false
+	}
+	cleanAPI := strings.TrimSpace(apiVersion)
+	if cleanAPI == "" {
+		info, ok := resourceAPIInfoByKind[cleanKind]
+		return info, ok
+	}
+	group, _ := ParseAPIVersion(cleanAPI)
+	info, ok := ResourceAPIInfoMap[schema.GroupKind{Group: group, Kind: cleanKind}]
 	return info, ok
 }
 
@@ -132,73 +185,139 @@ func PluralizeKind(kind string) string {
 	return lower + "s"
 }
 
-// ResolveGVR resolves (apiVersion, kind) to a GroupVersionResource and namespace scope.
-// Explicit apiVersion overrides the default API group/version for known kinds.
-// Unknown kinds default to namespaced=true with English pluralization fallback.
-func ResolveGVR(apiVersion, kind string) (schema.GroupVersionResource, bool) {
-	cleanKind := strings.TrimSpace(kind)
-	cleanAPI := strings.TrimSpace(apiVersion)
-
-	info, known := ResourceAPIInfoMap[cleanKind]
-	var resource string
-	var namespaced bool
+func resolveFromInfo(cleanAPI string, info ResourceAPIInfo) (schema.GroupVersionResource, bool) {
 	effAPI := cleanAPI
-	if known {
-		resource = info.Resource
-		namespaced = info.Namespaced
-		if effAPI == "" {
-			effAPI = info.DefaultAPIVersion
-		}
-	} else {
-		resource = PluralizeKind(cleanKind)
-		namespaced = true
-		if effAPI == "" {
-			effAPI = "v1"
-		}
+	if effAPI == "" {
+		effAPI = info.DefaultAPIVersion
 	}
 	group, version := ParseAPIVersion(effAPI)
 	return schema.GroupVersionResource{
 		Group:    group,
 		Version:  version,
-		Resource: resource,
-	}, namespaced
+		Resource: info.Resource,
+	}, info.Namespaced
+}
+
+// ResolveGVR resolves (apiVersion, kind) to a GroupVersionResource and namespace scope.
+// GroupKind lookup prevents collisions across API groups; explicit apiVersion overrides
+// the default version for matching groups. Unknown GroupKinds default to namespaced=true
+// with English pluralization fallback.
+func ResolveGVR(apiVersion, kind string) (schema.GroupVersionResource, bool) {
+	cleanKind := strings.TrimSpace(kind)
+	cleanAPI := strings.TrimSpace(apiVersion)
+
+	if info, known := LookupResourceAPIInfoByGK(cleanAPI, cleanKind); known {
+		return resolveFromInfo(cleanAPI, info)
+	}
+	effAPI := cleanAPI
+	if effAPI == "" {
+		effAPI = "v1"
+	}
+	group, version := ParseAPIVersion(effAPI)
+	return schema.GroupVersionResource{
+		Group:    group,
+		Version:  version,
+		Resource: PluralizeKind(cleanKind),
+	}, true
+}
+
+// BuildAPIPath builds a safely path-escaped Kubernetes REST API path from an already-resolved
+// GVR and namespace scope. For namespaced resources, an empty namespace falls back to
+// defaultNamespace when non-empty.
+func BuildAPIPath(gvr schema.GroupVersionResource, namespaced bool, namespace, name, defaultNamespace string) (string, error) {
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		return "", fmt.Errorf("resource name must be non-empty for resource %q", gvr.Resource)
+	}
+	var prefix string
+	if gvr.Group == "" {
+		prefix = "/api/" + url.PathEscape(gvr.Version)
+	} else {
+		prefix = "/apis/" + url.PathEscape(gvr.Group) + "/" + url.PathEscape(gvr.Version)
+	}
+	escRes := url.PathEscape(gvr.Resource)
+	escName := url.PathEscape(cleanName)
+	if !namespaced {
+		return fmt.Sprintf("%s/%s/%s", prefix, escRes, escName), nil
+	}
+	effNS := strings.TrimSpace(namespace)
+	if effNS == "" {
+		effNS = strings.TrimSpace(defaultNamespace)
+	}
+	if effNS != "" {
+		return fmt.Sprintf("%s/namespaces/%s/%s/%s", prefix, url.PathEscape(effNS), escRes, escName), nil
+	}
+	return fmt.Sprintf("%s/%s/%s", prefix, escRes, escName), nil
 }
 
 // ResourceRESTPath builds the Kubernetes REST API path for an object using unified
-// GVR/plural/scope metadata, defaulting empty namespaces on known namespaced kinds to "default".
+// GVR/plural/scope metadata, defaulting empty namespaces on namespaced kinds to "default".
 func ResourceRESTPath(apiVersion, kind, namespace, name string) (string, error) {
 	return ResourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, "default")
 }
 
 // ResourceRESTPathWithDefaultNS builds the Kubernetes REST API path for an object,
-// using defaultNamespace when a known namespaced kind omits namespace.
+// using defaultNamespace when a namespaced kind omits namespace.
 func ResourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, defaultNamespace string) (string, error) {
 	cleanName := strings.TrimSpace(name)
 	if cleanName == "" {
 		return "", fmt.Errorf("resource name must be non-empty for kind %q", kind)
 	}
+	gvr, namespaced := ResolveGVR(apiVersion, kind)
+	return BuildAPIPath(gvr, namespaced, namespace, cleanName, defaultNamespace)
+}
+
+// discoveryGVRResolver resolves unknown GroupKinds through a cached Kubernetes discovery
+// RESTMapper while keeping static GroupKind hits zero-RPC.
+type discoveryGVRResolver struct {
+	mu     sync.Mutex
+	disc   discovery.DiscoveryInterface
+	mapper *restmapper.DeferredDiscoveryRESTMapper
+}
+
+func newDiscoveryGVRResolver(disc discovery.DiscoveryInterface) *discoveryGVRResolver {
+	if disc == nil {
+		return nil
+	}
+	return &discoveryGVRResolver{disc: disc}
+}
+
+func (r *discoveryGVRResolver) Resolve(ctx context.Context, apiVersion, kind string) (gvr schema.GroupVersionResource, namespaced bool, known bool) {
 	cleanKind := strings.TrimSpace(kind)
-	_, known := ResourceAPIInfoMap[cleanKind]
-	gvr, namespaced := ResolveGVR(apiVersion, cleanKind)
+	cleanAPI := strings.TrimSpace(apiVersion)
+	if info, ok := LookupResourceAPIInfoByGK(cleanAPI, cleanKind); ok {
+		gvr, namespaced = resolveFromInfo(cleanAPI, info)
+		return gvr, namespaced, true
+	}
+	if r != nil && r.disc != nil && cleanKind != "" {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		group, version := ParseAPIVersion(cleanAPI)
+		gk := schema.GroupKind{Group: group, Kind: cleanKind}
+		var versions []string
+		if cleanAPI != "" && version != "" {
+			versions = []string{version}
+		}
 
-	var prefix string
-	if gvr.Group == "" {
-		prefix = "/api/" + gvr.Version
-	} else {
-		prefix = "/apis/" + gvr.Group + "/" + gvr.Version
-	}
+		r.mu.Lock()
+		if r.mapper == nil {
+			r.mapper = restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(r.disc))
+		}
+		mapping, err := r.mapper.RESTMappingWithContext(ctx, gk, versions...)
+		if err != nil && meta.IsNoMatchError(err) {
+			r.mapper.ResetWithContext(ctx)
+			mapping, err = r.mapper.RESTMappingWithContext(ctx, gk, versions...)
+		}
+		r.mu.Unlock()
 
-	if !namespaced {
-		return fmt.Sprintf("%s/%s/%s", prefix, gvr.Resource, cleanName), nil
+		if err == nil && mapping != nil {
+			isNS := mapping.Scope != nil && mapping.Scope.Name() == meta.RESTScopeNameNamespace
+			return mapping.Resource, isNS, true
+		}
 	}
-	effNS := strings.TrimSpace(namespace)
-	if effNS == "" && known {
-		effNS = strings.TrimSpace(defaultNamespace)
-	}
-	if effNS != "" {
-		return fmt.Sprintf("%s/namespaces/%s/%s/%s", prefix, effNS, gvr.Resource, cleanName), nil
-	}
-	return fmt.Sprintf("%s/%s/%s", prefix, gvr.Resource, cleanName), nil
+	gvr, namespaced = ResolveGVR(cleanAPI, cleanKind)
+	return gvr, namespaced, false
 }
 
 // ParseYAMLDocuments decodes a single- or multi-document YAML stream into normalized
@@ -254,6 +373,9 @@ func normalizeYAMLValue(v any) any {
 	case uint32:
 		return int64(tv)
 	case uint64:
+		if tv <= math.MaxInt64 {
+			return int64(tv)
+		}
 		return float64(tv)
 	case float32:
 		return float64(tv)

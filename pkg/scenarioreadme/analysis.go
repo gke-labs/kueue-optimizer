@@ -243,17 +243,26 @@ func selectPrimaryResources(
 
 func findRepoRootFrom(startDir string) string {
 	dir := resolvePathAbs(startDir)
+	gitFallback := ""
 	for {
 		if (isRegularFile(filepath.Join(dir, "go.mod")) && dirExists(filepath.Join(dir, "testscenarios"))) ||
 			isRegularFile(filepath.Join(dir, "deploy", "base", "kustomization.yaml")) {
 			return dir
 		}
+		if gitFallback == "" && pathExists(filepath.Join(dir, ".git")) {
+			gitFallback = dir
+		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return ""
+			return gitFallback
 		}
 		dir = parent
 	}
+}
+
+func pathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func isRegularFile(path string) bool {

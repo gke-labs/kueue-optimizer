@@ -497,6 +497,42 @@ func shouldWarnListErr(ctx context.Context, err error) bool {
 	return ctx.Err() == nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err)
 }
 
+func listRVOrZero(rv string) string {
+	if rv != "" {
+		return rv
+	}
+	return "0"
+}
+
+type ptrMetaObj[T any] interface {
+	*T
+	metav1.Object
+	runtime.Object
+}
+
+func adaptList[L any, T any](
+	listFn func(context.Context, metav1.ListOptions) (*L, error),
+	extract func(*L) ([]T, string),
+) func(context.Context) ([]T, string, error) {
+	return func(ctx context.Context) ([]T, string, error) {
+		l, err := listFn(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, "", err
+		}
+		if l == nil {
+			return nil, "", nil
+		}
+		items, rv := extract(l)
+		return items, rv, nil
+	}
+}
+
+func sortMetaItems[T any, PT ptrMetaObj[T]](items []T) {
+	sort.Slice(items, func(i, j int) bool {
+		return compareMetaOrder(PT(&items[i]), PT(&items[j]))
+	})
+}
+
 func listAndSort[T any, PT ptrMetaObj[T]](
 	ctx context.Context,
 	listLabel string,
@@ -509,9 +545,7 @@ func listAndSort[T any, PT ptrMetaObj[T]](
 		}
 		return nil, "", err
 	}
-	sort.Slice(items, func(i, j int) bool {
-		return compareMetaOrder(PT(&items[i]), PT(&items[j]))
-	})
+	sortMetaItems[T, PT](items)
 	return items, rv, nil
 }
 

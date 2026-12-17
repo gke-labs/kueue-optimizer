@@ -16,6 +16,7 @@ package samplescrape
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -49,7 +50,8 @@ func sampleArrivalSec(rng *common.PyRand, isHero bool) float64 {
 	for {
 		t := rng.Uniform(0.0, float64(WindowSeconds))
 		phase := 2.0 * math.Pi * t / float64(WindowSeconds)
-		intensity := 1.0 + 0.30*math.Sin(phase-0.6) + 0.18*math.Sin(3.0*phase)
+		// Explicit float64(...) forbids arm64 FMA contraction so arrival sampling is cross-arch deterministic.
+		intensity := 1.0 + float64(0.30*math.Sin(phase-0.6)) + float64(0.18*math.Sin(3.0*phase))
 		if rng.Uniform(0.0, 1.50) <= intensity {
 			return common.RoundDecimal(t, 3)
 		}
@@ -99,7 +101,7 @@ func calibrateDurations(records []WorkloadSpec, rng *common.PyRand) error {
 			}
 		}
 		if adjustableSum <= 0 {
-			return fmt.Errorf("cannot scale durations to meet TargetNodeSeconds")
+			return errors.New("cannot scale durations to meet TargetNodeSeconds")
 		}
 		factor := 1.0 + float64(diff)/float64(adjustableSum)
 		for i := range records {

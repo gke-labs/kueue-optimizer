@@ -123,7 +123,7 @@ func schedulePostT0NonKueuePods(
 		}
 	}
 
-	sort.Slice(podEntries, func(i, j int) bool {
+	sort.SliceStable(podEntries, func(i, j int) bool {
 		if podEntries[i].EvEpoch != podEntries[j].EvEpoch {
 			return podEntries[i].EvEpoch < podEntries[j].EvEpoch
 		}
@@ -186,7 +186,7 @@ func schedulePostT0NonKueuePods(
 		if isAgg {
 			aggCount = max(1, asInt(pl["aggregatedPodCount"], 1))
 		}
-		postNodeTols := tolerationsFromNodeTaints(pi.NodesByName[placement])
+		postNodeTols := tolerationsFromNodeTaints(pi.Nodes.Get(placement))
 		pAnns := map[string]string{
 			"kueue-optimizer.gke.io/pod-execution-time-seconds": execStr,
 			"kueue-optimizer.gke.io/original-name":              pe.PodName,
@@ -227,7 +227,7 @@ func schedulePostT0NonKueuePods(
 		nextSeq++
 	}
 
-	sort.Slice(pi.ScheduledInfraEvents, func(i, j int) bool {
+	sort.SliceStable(pi.ScheduledInfraEvents, func(i, j int) bool {
 		if pi.ScheduledInfraEvents[i].TargetWallOffsetSec != pi.ScheduledInfraEvents[j].TargetWallOffsetSec {
 			return pi.ScheduledInfraEvents[i].TargetWallOffsetSec < pi.ScheduledInfraEvents[j].TargetWallOffsetSec
 		}
@@ -245,7 +245,7 @@ func synthesizeReferencedObjects(
 	infraPodsNamespace string,
 ) ([]map[string]any, []string, error) {
 	referencedNS := map[string]bool{infraPodsNamespace: true}
-	for ns := range pi.NamespacesByName {
+	for _, ns := range pi.Namespaces.Keys() {
 		referencedNS[ns] = true
 	}
 	for lqKey := range pi.LQsByKey {
@@ -277,15 +277,15 @@ func synthesizeReferencedObjects(
 		referencedNS[su.Namespace] = true
 	}
 
-	pi.NamespacesByName[infraPodsNamespace] = chamber.BuildNamespaceManifest(
+	pi.Namespaces.Set(infraPodsNamespace, chamber.BuildNamespaceManifest(
 		infraPodsNamespace, "kueue-optimizer-testrunner", true, nil,
-	)
+	))
 	for _, nsName := range sortedMapKeys(referencedNS) {
 		if !schema.SystemNamespaces[nsName] {
-			if _, exists := pi.NamespacesByName[nsName]; !exists {
-				pi.NamespacesByName[nsName] = chamber.BuildNamespaceManifest(
+			if !pi.Namespaces.Has(nsName) {
+				pi.Namespaces.Set(nsName, chamber.BuildNamespaceManifest(
 					nsName, "kueue-optimizer-testrunner", nsName == infraPodsNamespace, nil,
-				)
+				))
 			}
 		}
 	}
@@ -302,8 +302,8 @@ func synthesizeReferencedObjects(
 		}
 		return nil
 	}
-	for _, cqName := range sortedMapKeys(pi.CQsByName) {
-		if err := ensureCohortForCQ(pi.CQsByName[cqName]); err != nil {
+	for _, cqDoc := range pi.CQs.Values() {
+		if err := ensureCohortForCQ(cqDoc); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -450,17 +450,17 @@ func synthesizeReferencedObjects(
 			prereqDocs = append(prereqDocs, m[k])
 		}
 	}
-	appendSorted(pi.NamespacesByName)
+	prereqDocs = append(prereqDocs, pi.Namespaces.Values()...)
 	appendSorted(pi.RuntimeClassesByName)
 	appendSorted(pi.K8sPriorityClasses)
-	appendSorted(pi.TopologiesByName)
+	prereqDocs = append(prereqDocs, pi.Topologies.Values()...)
 	appendSorted(pi.FlavorsByName)
 	appendSorted(pi.CohortsByName)
 	appendSorted(pi.PriorityClassesByName)
 	appendSorted(pi.MultiKueueClustersByName)
 	appendSorted(pi.MultiKueueConfigsByName)
 	appendSorted(pi.AdmissionChecksByName)
-	appendSorted(pi.CQsByName)
+	prereqDocs = append(prereqDocs, pi.CQs.Values()...)
 
 	for _, k := range sortedNSNameKeys(pi.LQsByKey) {
 		prereqDocs = append(prereqDocs, pi.LQsByKey[k])

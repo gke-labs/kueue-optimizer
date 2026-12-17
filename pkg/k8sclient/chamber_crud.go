@@ -27,17 +27,24 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
+func ssaQueryParams(fieldManager string) string {
+	q := url.Values{}
+	q.Set("fieldManager", fieldManager)
+	q.Set("force", "true")
+	return q.Encode()
+}
+
 // SSAApplyDoc Server-Side Applies a single Kubernetes manifest document.
 func (c *ChamberClient) SSAApplyDoc(ctx context.Context, doc map[string]any, fieldManager string) error {
 	fm := strings.TrimSpace(fieldManager)
 	if fm == "" {
 		fm = defaultChamberFieldManager
 	}
-	basePath, err := c.docRESTPath(doc)
+	basePath, err := c.docRESTPath(ctx, doc)
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("%s?fieldManager=%s&force=true", basePath, url.QueryEscape(fm))
+	path := basePath + "?" + ssaQueryParams(fm)
 	status, data, err := c.APIRequest(ctx, http.MethodPatch, path, doc, contentTypeApplyPatchYAML, DefaultRequestOptions())
 	if err != nil {
 		return err
@@ -54,11 +61,11 @@ func (c *ChamberClient) SSAPatchStatus(ctx context.Context, doc map[string]any, 
 	if fm == "" {
 		fm = defaultChamberFieldManager
 	}
-	basePath, err := c.docRESTPath(doc)
+	basePath, err := c.docRESTPath(ctx, doc)
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("%s/status?fieldManager=%s&force=true", basePath, url.QueryEscape(fm))
+	path := basePath + "/status?" + ssaQueryParams(fm)
 	status, data, err := c.APIRequest(ctx, http.MethodPatch, path, doc, contentTypeApplyPatchYAML, DefaultRequestOptions())
 	if err != nil {
 		return err
@@ -136,7 +143,7 @@ func (c *ChamberClient) SSAApplyNodeStatus(
 
 // MergePatch applies a JSON merge-patch to the target Kubernetes object.
 func (c *ChamberClient) MergePatch(ctx context.Context, apiVersion, kind, ns, name string, patch map[string]any) error {
-	path, err := ResourceRESTPathWithDefaultNS(apiVersion, kind, ns, name, c.WorkloadNamespace())
+	path, err := c.restPathFor(ctx, apiVersion, kind, ns, name)
 	if err != nil {
 		return err
 	}
@@ -152,7 +159,7 @@ func (c *ChamberClient) MergePatch(ctx context.Context, apiVersion, kind, ns, na
 
 // MergePatchStatus applies a JSON merge-patch to the target object's /status subresource.
 func (c *ChamberClient) MergePatchStatus(ctx context.Context, apiVersion, kind, ns, name string, patch map[string]any) error {
-	basePath, err := ResourceRESTPathWithDefaultNS(apiVersion, kind, ns, name, c.WorkloadNamespace())
+	basePath, err := c.restPathFor(ctx, apiVersion, kind, ns, name)
 	if err != nil {
 		return err
 	}
@@ -169,7 +176,7 @@ func (c *ChamberClient) MergePatchStatus(ctx context.Context, apiVersion, kind, 
 
 // GetObj fetches a single Kubernetes object as a decoded JSON map.
 func (c *ChamberClient) GetObj(ctx context.Context, apiVersion, kind, ns, name string) (map[string]any, error) {
-	path, err := ResourceRESTPathWithDefaultNS(apiVersion, kind, ns, name, c.WorkloadNamespace())
+	path, err := c.restPathFor(ctx, apiVersion, kind, ns, name)
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +223,7 @@ func (c *ChamberClient) ListItems(ctx context.Context, path string, opts Request
 
 // DeleteObj deletes a single Kubernetes object, optionally ignoring HTTP 404.
 func (c *ChamberClient) DeleteObj(ctx context.Context, apiVersion, kind, ns, name string, ignoreNotFound bool) error {
-	path, err := ResourceRESTPathWithDefaultNS(apiVersion, kind, ns, name, c.WorkloadNamespace())
+	path, err := c.restPathFor(ctx, apiVersion, kind, ns, name)
 	if err != nil {
 		return err
 	}
@@ -238,11 +245,13 @@ func (c *ChamberClient) DeleteObj(ctx context.Context, apiVersion, kind, ns, nam
 func (c *ChamberClient) DeleteCollection(ctx context.Context, path string, background bool) error {
 	targetPath := path
 	if background {
+		q := url.Values{}
+		q.Set("propagationPolicy", "Background")
 		sep := "?"
 		if strings.Contains(targetPath, "?") {
 			sep = "&"
 		}
-		targetPath += sep + "propagationPolicy=Background"
+		targetPath += sep + q.Encode()
 	}
 	status, data, err := c.APIRequest(ctx, http.MethodDelete, targetPath, nil, "", DefaultRequestOptions())
 	if err != nil {
@@ -257,8 +266,8 @@ func (c *ChamberClient) DeleteCollection(ctx context.Context, path string, backg
 	return nil
 }
 
-// ApplyManifestsParallel Server-Side Applies docs concurrently using a bounded worker pool
-// and aggregates all errors via errors.Join.
+// ApplyManifestsParallel Server-Side Applies docs concurrently using a bounded worker pool,
+// failing fast on errors and capping joined error output.
 func (c *ChamberClient) ApplyManifestsParallel(
 	ctx context.Context,
 	docs []map[string]any,
@@ -277,16 +286,28 @@ func (c *ChamberClient) ApplyManifestsParallel(
 	})
 }
 
-func (c *ChamberClient) docRESTPath(doc map[string]any) (string, error) {
+func (c *ChamberClient) restPathFor(ctx context.Context, apiVersion, kind, ns, name string) (string, error) {
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		return "", fmt.Errorf("resource name must be non-empty for kind %q", kind)
+	}
+	gvr, namespaced, _ := c.gvrResolver.Resolve(ctx, apiVersion, kind)
+	return BuildAPIPath(gvr, namespaced, ns, cleanName, c.WorkloadNamespace())
+}
+
+func (c *ChamberClient) docRESTPath(ctx context.Context, doc map[string]any) (string, error) {
 	if doc == nil {
 		return "", errors.New("manifest document must not be nil")
 	}
 	apiVersion := schema.AsString(doc["apiVersion"])
 	kind := schema.AsString(doc["kind"])
-	return ResourceRESTPathWithDefaultNS(apiVersion, kind, schema.MetaNamespace(doc), schema.MetaName(doc), c.WorkloadNamespace())
+	return c.restPathFor(ctx, apiVersion, kind, schema.MetaNamespace(doc), schema.MetaName(doc))
 }
 
 func (c *ChamberClient) fetchExistingObjectForError(ctx context.Context, path string) any {
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	cleanPath := strings.SplitN(path, "?", 2)[0]
 	cleanPath = strings.TrimSuffix(cleanPath, "/status")
 	status, raw, err := c.APIRequest(ctx, http.MethodGet, cleanPath, nil, "", FastFailRequestOptions(5*time.Second))

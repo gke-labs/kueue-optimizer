@@ -22,17 +22,24 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-// runParallel executes fn(i) for i in [0, n) with at most maxWorkers concurrent goroutines.
-func runParallel(n, maxWorkers int, fn func(i int)) {
+// runParallel executes fn(c, i) for i in [0, n) with at most maxWorkers concurrent goroutines,
+// honoring ctx cancellation so queued work does not start after cancellation.
+func runParallel(ctx context.Context, n, maxWorkers int, fn func(c context.Context, i int)) {
 	if n <= 0 {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	idxs := make([]int, n)
 	for i := range idxs {
 		idxs[i] = i
 	}
-	_ = schema.RunBounded(context.Background(), idxs, maxWorkers, func(_ context.Context, i int) error {
-		fn(i)
+	_ = schema.RunBounded(ctx, idxs, maxWorkers, func(c context.Context, i int) error {
+		if c.Err() != nil {
+			return c.Err()
+		}
+		fn(c, i)
 		return nil
 	})
 }
@@ -94,21 +101,23 @@ func lessOffsetSeq(offA float64, seqA int, offB float64, seqB int) bool {
 	return seqA < seqB
 }
 
-func lessScheduledWorkflow(a, b ScheduledWorkflow) bool {
-	return lessOffsetSeq(a.TargetWallOffsetSec, a.Seq, b.TargetWallOffsetSec, b.Seq)
+type scheduledOffsetSeq interface {
+	offsetSeq() (float64, int)
 }
 
-func lessScheduledUpdate(a, b ScheduledWorkflowUpdate) bool {
-	return lessOffsetSeq(a.TargetWallOffsetSec, a.Seq, b.TargetWallOffsetSec, b.Seq)
+func lessScheduled[T scheduledOffsetSeq](a, b T) bool {
+	offA, seqA := a.offsetSeq()
+	offB, seqB := b.offsetSeq()
+	return lessOffsetSeq(offA, seqA, offB, seqB)
 }
 
-func lessScheduledDeletion(a, b ScheduledWorkflowDeletion) bool {
-	return lessOffsetSeq(a.TargetWallOffsetSec, a.Seq, b.TargetWallOffsetSec, b.Seq)
-}
+func lessScheduledWorkflow(a, b ScheduledWorkflow) bool { return lessScheduled(a, b) }
 
-func lessScheduledInfra(a, b ScheduledInfraEvent) bool {
-	return lessOffsetSeq(a.TargetWallOffsetSec, a.Seq, b.TargetWallOffsetSec, b.Seq)
-}
+func lessScheduledUpdate(a, b ScheduledWorkflowUpdate) bool { return lessScheduled(a, b) }
+
+func lessScheduledDeletion(a, b ScheduledWorkflowDeletion) bool { return lessScheduled(a, b) }
+
+func lessScheduledInfra(a, b ScheduledInfraEvent) bool { return lessScheduled(a, b) }
 
 func lessMKEntry[T any](a, b mkHeapEntry[T]) bool {
 	if a.TargetWallOffsetSec != b.TargetWallOffsetSec {

@@ -370,7 +370,7 @@ func TestPR28R2DeletedInfraTombstoneAndScrapeOnceSkipping(t *testing.T) {
 
 	evs := readInfraEvents(t, s)
 	if len(evs) != 3 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted || evs[2].EventType != EventNew {
-		t.Fatalf("expected [New, Deleted, New] without resurrection or duplicate Deleted, got %+v", evs)
+		t.Fatalf("expected [New, Deleted, New] without resurrection or duplicate Deleted, got:\n%s", dumpEvents(t, evs))
 	}
 
 	// 2. ScrapeOnce-deleted Node (listRV=201) followed by late watch.Deleted(RV=201) must emit only ONE EventDeleted.
@@ -380,7 +380,7 @@ func TestPR28R2DeletedInfraTombstoneAndScrapeOnceSkipping(t *testing.T) {
 	sNode.handleNodeWatchEventAt(watch.Deleted, testNode("node-a", withNodeRV("201")), t0.Add(1100*time.Millisecond))
 	nodeEvs := readInfraEvents(t, sNode)
 	if len(nodeEvs) != 2 || nodeEvs[0].EventType != EventNew || nodeEvs[1].EventType != EventDeleted {
-		t.Fatalf("expected [New, Deleted] without duplicate watch.Deleted, got %+v", nodeEvs)
+		t.Fatalf("expected [New, Deleted] without duplicate watch.Deleted, got:\n%s", dumpEvents(t, nodeEvs))
 	}
 
 	// 3. ScrapeOnce skips active healthy watched kinds AND respects watchUnavailableBackoff on 403/404.
@@ -454,7 +454,7 @@ func TestRefactorGenericInfraWatchAndNodeDelegation(t *testing.T) {
 
 		evs := readInfraEvents(t, s)
 		if len(evs) != 3 {
-			t.Fatalf("expected 3 events [Deleted(unseen), New(cached), Deleted(cached)], got %d: %+v", len(evs), evs)
+			t.Fatalf("expected 3 events [Deleted(unseen), New(cached), Deleted(cached)], got %d:\n%s", len(evs), dumpEvents(t, evs))
 		}
 		if evs[0].EventType != EventDeleted || evs[1].EventType != EventNew || evs[2].EventType != EventDeleted {
 			t.Fatalf("unexpected event sequence: %v, %v, %v", evs[0].EventType, evs[1].EventType, evs[2].EventType)
@@ -591,7 +591,7 @@ func TestRefactorGenericInfraWatchAndNodeDelegation(t *testing.T) {
 			}
 		}
 		if !sawGoneDeleted || !sawNewAdded {
-			t.Errorf("expected reconciled Deleted for job-gone (%v) and New for job-new (%v), events=%+v", sawGoneDeleted, sawNewAdded, wfEvs)
+			t.Errorf("expected reconciled Deleted for job-gone (%v) and New for job-new (%v), events:\n%s", sawGoneDeleted, sawNewAdded, dumpEvents(t, wfEvs))
 		}
 	})
 }
