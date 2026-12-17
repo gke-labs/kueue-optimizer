@@ -1376,6 +1376,67 @@ class TestLoaderAndMultiKueueR2Fixes(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "--skip-chamber-deploy"):
                 resolve_chamber_controller_config(args_skip, None, max_run_seconds=None)
 
+    def test_unconfigured_wait_for_pods_ready_defaults_scale_with_speedup(self) -> None:
+        """Kueue's built-in waitForPodsReady defaults (30m timeout, 60s..3600s backoff) scale by 1/--speedup."""
+        clean_env = {
+            "FAIR_SHARING": "",
+            "FAIR_SHARING_STRATEGIES": "",
+            "AFS_USAGE_HALF_LIFE": "",
+            "AFS_SAMPLING_INTERVAL": "",
+            "AFS_RESOURCE_WEIGHTS": "",
+            "KUEUE_FEATURE_GATES": "",
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=False):
+            parser = testrunner.build_arg_parser()
+
+            def _wfpr(argv, sc_cfg=None, max_run=None):
+                cfg = resolve_chamber_controller_config(parser.parse_args(argv), sc_cfg, max_run_seconds=max_run)
+                assert cfg.wait_for_pods_ready is not None
+                return cfg.wait_for_pods_ready, cfg.kueue_feature_gates
+
+            # --speedup 1 keeps Kueue's own defaults: no waitForPodsReady section is rendered.
+            wfpr_1x, _ = _wfpr([])
+            self.assertTrue(wfpr_1x.enabled)
+            self.assertFalse(wfpr_1x.configured)
+            self.assertFalse(wfpr_1x.implicit_default_scaled)
+            self.assertIsNone(wfpr_1x.to_kueue_dict())
+
+            # --speedup 36 scales the defaults and does not clamp them to a short --duration.
+            wfpr_36x, gates_36x = _wfpr(["--speedup", "36"], max_run=60.0)
+            self.assertTrue(wfpr_36x.configured)
+            self.assertTrue(wfpr_36x.implicit_default_scaled)
+            self.assertEqual(
+                wfpr_36x.to_kueue_dict(),
+                {
+                    "timeout": "50s",
+                    "requeuingStrategy": {"timestamp": "Eviction", "backoffBaseSeconds": 2, "backoffMaxSeconds": 100},
+                },
+            )
+            self.assertIn("Kueue defaults scaled by 1/--speedup", wfpr_36x.summary_str())
+            self.assertEqual(gates_36x, {})
+
+            # Explicit settings (CLI or scenario Configuration) keep the existing scaling and are not marked implicit.
+            wfpr_cli, _ = _wfpr(["--speedup", "36", "--wait-for-pods-ready-timeout", "10m"])
+            self.assertTrue(wfpr_cli.configured)
+            self.assertFalse(wfpr_cli.implicit_default_scaled)
+            self.assertAlmostEqual(wfpr_cli.effective_timeout_sec, 600.0 / 36.0)
+            wfpr_sc, _ = _wfpr(["--speedup", "36"], KueueScenarioConfiguration(wfpr_raw={"timeout": "10m"}))
+            self.assertTrue(wfpr_sc.configured)
+            self.assertFalse(wfpr_sc.implicit_default_scaled)
+
+            # Disabled waitForPodsReady (CLI flag or scenario feature gate) stays disabled.
+            wfpr_off, _ = _wfpr(["--speedup", "36", "--no-wait-for-pods-ready"])
+            self.assertFalse(wfpr_off.enabled)
+            wfpr_gate, gates_gate = _wfpr(
+                ["--speedup", "36"], KueueScenarioConfiguration(raw_feature_gates={"DisableWaitForPodsReady": True})
+            )
+            self.assertFalse(wfpr_gate.enabled)
+            self.assertTrue(gates_gate.get("DisableWaitForPodsReady"))
+
+            # A reused chamber keeps the timers it was deployed with.
+            wfpr_reused, _ = _wfpr(["--speedup", "36", "--skip-chamber-deploy"])
+            self.assertFalse(wfpr_reused.configured)
+
     # --- #15 Scrape Interval fixes ---
 
     def test_scrape_interval_reexport_double_dash_and_finite_t0_only_bundle(self) -> None:

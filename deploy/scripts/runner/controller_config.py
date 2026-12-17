@@ -114,6 +114,25 @@ def has_cli_controller_override(args: argparse.Namespace, *, include_multikueue:
     return _normalize_override_value(os.environ.get("FAIR_SHARING")) is not None
 
 
+def _scaled_default_wait_for_pods_ready(speedup: float, min_wall_timeout: Any) -> WaitForPodsReadyConfig:
+    """Return Kueue's built-in `waitForPodsReady` defaults divided by `speedup`.
+
+    Kueue applies `timeout=30m` and requeue backoff `60s`..`3600s` when the `waitForPodsReady` section is
+    omitted. The result is not clamped to `--duration`: a timeout that would not fire within the original
+    trace window must not fire within the compressed one. `recoveryTimeout` stays unset because Kueue
+    defaults it to `timeout`.
+    """
+    cfg = resolve_wait_for_pods_ready_config(
+        enabled=True,
+        speedup=speedup,
+        max_run_seconds=None,
+        min_wall_timeout=min_wall_timeout,
+        cap_to_duration=False,
+    )
+    cfg.implicit_default_scaled = True
+    return cfg
+
+
 def resolve_chamber_controller_config(
     args: argparse.Namespace,
     sc_cfg: KueueScenarioConfiguration | None,
@@ -228,6 +247,17 @@ def resolve_chamber_controller_config(
         cli_wfpr_override=effective_cli_wfpr_override,
         cli_feature_gates=cli_feature_gates,
     )
+    if (
+        wfpr_cfg is not None
+        and wfpr_cfg.enabled
+        and not wfpr_cfg.configured
+        and float(args.speedup) > 1.0
+        and not getattr(args, "skip_chamber_deploy", False)
+    ):
+        # Kueue's built-in waitForPodsReady defaults are wall-clock timers too. Scale them like configured
+        # ones, so an unconfigured run does not keep a 30m timeout that lasts 30m x speedup of trace time.
+        # A reused chamber keeps the timers it was deployed with.
+        wfpr_cfg = _scaled_default_wait_for_pods_ready(float(args.speedup), args.wait_for_pods_ready_min_timeout)
 
     mk_cfg: MultiKueueConfigSettings | None = None
     raw_worker_lost_timeout = _normalize_override_value(getattr(args, "worker_lost_timeout", None))
