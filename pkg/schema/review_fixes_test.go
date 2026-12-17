@@ -199,3 +199,57 @@ func TestObjToPrettyYAMLAndToCleanYAMLOnGoStructs(t *testing.T) {
 		t.Fatalf("DescribeK8sObjHeader(*corev1.Secret) = %q, want Secret ns1/my-sec", hdr)
 	}
 }
+
+func TestIsWorkloadDeactivated(t *testing.T) {
+	mkWL := func(active *bool, admitted, evicted bool, evReason, clusterName string, checkStates ...string) map[string]any {
+		spec := map[string]any{}
+		if active != nil {
+			spec["active"] = *active
+		}
+		var conds []any
+		if admitted {
+			conds = append(conds, map[string]any{"type": "Admitted", "status": "True", "reason": "Admitted"})
+		} else {
+			conds = append(conds, map[string]any{"type": "Admitted", "status": "False", "reason": "Evicted"})
+		}
+		if evicted {
+			conds = append(conds, map[string]any{"type": "Evicted", "status": "True", "reason": evReason})
+		}
+		status := map[string]any{"conditions": conds}
+		if clusterName != "" {
+			status["clusterName"] = clusterName
+		}
+		if len(checkStates) > 0 {
+			checks := make([]any, 0, len(checkStates))
+			for i, st := range checkStates {
+				checks = append(checks, map[string]any{"name": "ac-" + string(rune('a'+i)), "state": st})
+			}
+			status["admissionChecks"] = checks
+		}
+		return map[string]any{"spec": spec, "status": status}
+	}
+	tVal, fVal := true, false
+	cases := []struct {
+		name string
+		wl   map[string]any
+		want bool
+	}{
+		{name: "nil workload", wl: nil, want: false},
+		{name: "active true", wl: mkWL(&tVal, false, false, "", ""), want: false},
+		{name: "active omitted", wl: mkWL(nil, false, false, "", ""), want: false},
+		{name: "standard single-cluster deactivated", wl: mkWL(&fVal, false, true, "DeactivatedDueToRequeuingLimitExceeded", ""), want: true},
+		{name: "admitted not yet evicted", wl: mkWL(&fVal, true, false, "", "", "Pending"), want: false},
+		{name: "multikueue latched admitted terminal deactivated", wl: mkWL(&fVal, true, true, "DeactivatedDueToRequeuingLimitExceeded", "", "Pending"), want: true},
+		{name: "multikueue deactivated still assigned to worker", wl: mkWL(&fVal, true, true, "DeactivatedDueToRequeuingLimitExceeded", "worker-02", "Pending"), want: false},
+		{name: "multikueue deactivated admission check still Ready", wl: mkWL(&fVal, true, true, "DeactivatedDueToRequeuingLimitExceeded", "", "Ready"), want: false},
+		{name: "single-cluster no admissionChecks still Admitted", wl: mkWL(&fVal, true, true, "DeactivatedDueToRequeuingLimitExceeded", ""), want: false},
+		{name: "non-deactivated eviction with latched Admitted", wl: mkWL(&fVal, true, true, "Preempted", "", "Pending"), want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsWorkloadDeactivated(tc.wl); got != tc.want {
+				t.Fatalf("IsWorkloadDeactivated(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}

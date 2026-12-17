@@ -22,6 +22,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -459,18 +460,23 @@ func (m *ChamberManager) WaitForPrometheusScrape(ctx context.Context, targetEpoc
 		intervalSec = parsed
 	}
 	maxWait := math.Max(3.0, intervalSec+5.0)
-	pollStep := math.Min(1.0, math.Max(0.1, intervalSec))
+	pollStep := math.Min(0.5, math.Max(0.1, intervalSec/2.0))
 	if m.pollInterval > 0 {
 		pollStep = m.pollInterval.Seconds()
 		maxWait = math.Min(maxWait, math.Max(0.5, pollStep*10.0))
 	}
 
+	// In PromQL, timestamp(up{...}==1) wraps a binary operator whose output sample
+	// timestamp is rewritten to the query evaluation time, causing this wait to return
+	// immediately without waiting for a fresh scrape. Applying timestamp() directly to
+	// the bare VectorSelector extracts the true TSDB scrape timestamp, while
+	// `and (up{...}==1)` filters out down targets (up==0).
 	const promQueryPath = "/api/v1/query"
-	const promQueryVal = `timestamp(up{job="kueue-metrics"}==1)`
-	const fullQueryPath = "/api/v1/query?query=timestamp(up%7Bjob%3D%22kueue-metrics%22%7D%3D%3D1)"
+	const promQueryVal = `timestamp(up{job="kueue-metrics"}) and (up{job="kueue-metrics"}==1)`
+	fullQueryPath := promQueryPath + "?query=" + url.QueryEscape(promQueryVal)
 
 	client := m.noProxyClient(0)
-	getLastScrapeTS := func(rem time.Duration) float64 {
+	getLastScrapeTS := func(rem time.Duration) (float64, float64) {
 		baseURL := m.promBaseURLOverride
 		if baseURL == "" {
 			baseURL = fmt.Sprintf("http://127.0.0.1:%d", m.EffectivePrometheusPort())
@@ -504,7 +510,7 @@ func (m *ChamberManager) WaitForPrometheusScrape(ctx context.Context, targetEpoc
 			}
 		}
 		if len(rawBytes) == 0 {
-			return 0.0
+			return 0.0, 0.0
 		}
 		var parsed struct {
 			Data struct {
@@ -514,23 +520,29 @@ func (m *ChamberManager) WaitForPrometheusScrape(ctx context.Context, targetEpoc
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(rawBytes, &parsed); err != nil || len(parsed.Data.Result) == 0 {
-			return 0.0
+			return 0.0, 0.0
 		}
-		maxTS := 0.0
+		maxSampleTS := 0.0
+		maxEvalTS := 0.0
 		for _, r := range parsed.Data.Result {
 			if len(r.Value) < 2 {
 				continue
 			}
 			ts, err := strconv.ParseFloat(schema.AnyToString(r.Value[1]), 64)
-			if err == nil && ts > maxTS {
-				maxTS = ts
+			if err == nil && ts > maxSampleTS {
+				maxSampleTS = ts
+			}
+			if ev, err := strconv.ParseFloat(schema.AnyToString(r.Value[0]), 64); err == nil && ev > maxEvalTS {
+				maxEvalTS = ev
 			}
 		}
-		return maxTS
+		return maxSampleTS, maxEvalTS
 	}
 
 	deadline := time.Now().Add(time.Duration(maxWait * float64(time.Second)))
 	lastTS := 0.0
+	effectiveTarget := targetEpoch
+	skewCalibrated := false
 	for {
 		if ctx.Err() != nil {
 			break
@@ -539,8 +551,20 @@ func (m *ChamberManager) WaitForPrometheusScrape(ctx context.Context, targetEpoc
 		if rem <= 0 {
 			break
 		}
-		lastTS = getLastScrapeTS(rem)
-		if lastTS >= targetEpoch {
+		tBefore := float64(time.Now().UnixNano()) / 1e9
+		sampleTS, evalTS := getLastScrapeTS(rem)
+		tAfter := float64(time.Now().UnixNano()) / 1e9
+		lastTS = sampleTS
+		if !skewCalibrated && evalTS > 0 {
+			skewCalibrated = true
+			localMid := (tBefore + tAfter) / 2.0
+			// Translate targetEpoch into Prometheus's server clock when querying a live
+			// instance (skip for synthetic/historical timestamps in tests).
+			if math.Abs(evalTS-localMid) < 60.0 && math.Abs(targetEpoch-localMid) < 3600.0 {
+				effectiveTarget = targetEpoch + (evalTS - localMid)
+			}
+		}
+		if lastTS >= effectiveTarget {
 			break
 		}
 		rem = time.Until(deadline)

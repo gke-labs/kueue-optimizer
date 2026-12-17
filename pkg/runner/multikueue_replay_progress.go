@@ -236,8 +236,7 @@ func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, nam
 		finCond := schema.GetCondition(wl, "Finished")
 		finTrue := finCond != nil && asString(finCond["status"]) == "True"
 		finSucceeded := finTrue && asString(finCond["reason"]) == "Succeeded"
-		specActive, hasActive := asMap(wl["spec"])["active"].(bool)
-		isDeactivated := hasActive && !specActive && !schema.HasConditionTrue(wl, "Admitted")
+		isDeactivated := schema.IsWorkloadDeactivated(wl)
 		isGroupWL := asString(asMap(meta["annotations"])["kueue.x-k8s.io/is-group-workload"]) == "true"
 		isEvictedOrPreempted := schema.HasConditionTrue(wl, "Evicted") || schema.HasConditionTrue(wl, "Preempted")
 

@@ -350,12 +350,7 @@ func SummarizeWorkloadsIntoSnapshot(
 		finTrue := finCond != nil && schema.AsString(finCond["status"]) == "True"
 		finSucceeded := finTrue && schema.AsString(finCond["reason"]) == "Succeeded"
 		admitted := schema.HasConditionTrue(it, "Admitted")
-		isDeactivated := false
-		if activeVal, hasAct := schema.AsMap(it["spec"])["active"]; hasAct {
-			if b, ok := schema.AsBool(activeVal); ok && !b && !admitted {
-				isDeactivated = true
-			}
-		}
+		isDeactivated := schema.IsWorkloadDeactivated(it)
 		isGroupWL := schema.AnyToString(schema.MetaAnnotations(it)["kueue.x-k8s.io/is-group-workload"]) == "true"
 		isEvictedOrPreempted := schema.HasConditionTrue(it, "Evicted") || schema.HasConditionTrue(it, "Preempted")
 

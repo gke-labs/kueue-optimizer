@@ -321,3 +321,54 @@ func TestApplyScenarioQueuesAndWaitCtxCancel(t *testing.T) {
 		t.Fatalf("expected context.DeadlineExceeded on cancelled wait, got %v", err)
 	}
 }
+
+// Regression test for mk29: MultiKueue Management Workloads deactivated via RequeuingLimitExceeded
+// can retain Admitted=True alongside spec.active=false, Evicted=True (Deactivated*), empty
+// clusterName, and Pending admissionChecks. pollWorkloadsDetailed must treat them as terminal so
+// MultiKueue replay does not hang waiting for completion.
+func TestPollWorkloadsDetailedMultiKueueDeactivatedLatchedAdmitted(t *testing.T) {
+	mgr := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "WorkloadList",
+			"items": []any{
+				map[string]any{
+					"metadata": map[string]any{
+						"namespace": "mk-workloads",
+						"name":      "jobset-js-stuck-never-ready-b2b6e",
+						"ownerReferences": []any{
+							map[string]any{"kind": "JobSet", "name": "js-stuck-never-ready"},
+						},
+					},
+					"spec": map[string]any{"active": false},
+					"status": map[string]any{
+						"admissionChecks": []any{
+							map[string]any{"name": "multikueue-ac", "state": "Pending"},
+						},
+						"conditions": []any{
+							map[string]any{"type": "Admitted", "status": "True", "reason": "Admitted"},
+							map[string]any{"type": "Evicted", "status": "True", "reason": "DeactivatedDueToRequeuingLimitExceeded"},
+						},
+					},
+				},
+			},
+		})
+	}))
+	obs, err := pollWorkloadsDetailed(context.Background(), mgr, []string{"mk-workloads"}, false, 5*time.Second)
+	if err != nil {
+		t.Fatalf("pollWorkloadsDetailed: %v", err)
+	}
+	wk := [2]string{"mk-workloads", "jobset-js-stuck-never-ready-b2b6e"}
+	if !obs.Finished[wk] {
+		t.Fatalf("expected deactivated MultiKueue workload %v to be marked finished", wk)
+	}
+
+	prog := newClusterProgress([]string{"mk-workloads"}, nil)
+	owner := OwnerKey{Namespace: "mk-workloads", Kind: "JobSet", Name: "js-stuck-never-ready"}
+	prog.Submitted = append(prog.Submitted, owner)
+	prog.Observe(obs.Finished, obs.WorkloadByOwner, obs.Present, time.Now())
+	if !prog.AllDone() {
+		t.Fatalf("expected clusterProgress.AllDone() == true after terminal MultiKueue deactivation")
+	}
+}

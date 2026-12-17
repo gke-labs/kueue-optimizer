@@ -424,6 +424,9 @@ func materializeInitialWorkloadChunks(
 					allPodsInf = false
 				}
 			}
+			if len(groupPodSpecs) == 0 && isWorkflowMarkedInfinite(cand.RawObj) {
+				allPodsInf = true
+			}
 			repExecP := schema.FormatPodExecutionSeconds(repRemSec, opts.MinPodDurationSec)
 			var extraAnns map[string]string
 			if allPodsInf {

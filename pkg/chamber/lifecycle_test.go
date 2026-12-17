@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -610,4 +611,104 @@ func TestVerifyChamberControlPlaneHealthStopsOnCancelDuringRetryDelay(t *testing
 	if got := attempts.Load(); got != 1 {
 		t.Errorf("attempts = %d, want 1 (should not perform extra poll after cancellation during retryDelay)", got)
 	}
+}
+
+func TestWaitForPrometheusScrapeUsesBareVectorTimestampAndWaitsForFreshScrape(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("query_expr_and_multi_poll", func(t *testing.T) {
+		var polls atomic.Int32
+		var seenQuery string
+		promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenQuery = r.URL.Query().Get("query")
+			n := polls.Add(1)
+			sampleTS := "1700000003.4"
+			if n >= 2 {
+				sampleTS = "1700000005.4"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "success",
+				"data": map[string]any{
+					"result": []any{
+						map[string]any{"value": []any{1700000004.0, sampleTS}},
+					},
+				},
+			})
+		}))
+		defer promSrv.Close()
+
+		mgr, err := NewChamberManager(ChamberOptions{
+			ChamberNamespace: "chamber-prom-wait-test",
+			ScrapeInterval:   "500ms",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+		mgr.promBaseURLOverride = promSrv.URL
+		mgr.pollInterval = 15 * time.Millisecond
+
+		ts, err := mgr.WaitForPrometheusScrape(ctx, 1700000005.0)
+		if err != nil {
+			t.Fatalf("WaitForPrometheusScrape returned error: %v", err)
+		}
+		wantQuery := `timestamp(up{job="kueue-metrics"}) and (up{job="kueue-metrics"}==1)`
+		if seenQuery != wantQuery {
+			t.Errorf("PromQL query = %q, want %q", seenQuery, wantQuery)
+		}
+		if got := polls.Load(); got != 2 {
+			t.Errorf("polls = %d, want 2 (must keep polling until sampleTS >= targetEpoch)", got)
+		}
+		if ts < 1700000006 {
+			t.Errorf("returned queryEnd = %d, want >= 1700000006", ts)
+		}
+	})
+
+	t.Run("clock_skew_compensation", func(t *testing.T) {
+		var polls atomic.Int32
+		now := float64(time.Now().UnixNano()) / 1e9
+		skew := 5.0
+		promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := polls.Add(1)
+			curLocal := float64(time.Now().UnixNano()) / 1e9
+			evalTS := curLocal + skew
+			// Poll 1: scrape at now+1.0 (ahead of local targetEpoch, but stale on Prom's +5s clock).
+			sampleTS := now + 1.0
+			if n >= 2 {
+				sampleTS = now + skew + 0.4
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "success",
+				"data": map[string]any{
+					"result": []any{
+						map[string]any{"value": []any{evalTS, fmt.Sprintf("%.3f", sampleTS)}},
+					},
+				},
+			})
+		}))
+		defer promSrv.Close()
+
+		mgr, err := NewChamberManager(ChamberOptions{
+			ChamberNamespace: "chamber-prom-skew-test",
+			ScrapeInterval:   "500ms",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+		mgr.promBaseURLOverride = promSrv.URL
+		mgr.pollInterval = 15 * time.Millisecond
+
+		ts, err := mgr.WaitForPrometheusScrape(ctx, now)
+		if err != nil {
+			t.Fatalf("WaitForPrometheusScrape returned error: %v", err)
+		}
+		if got := polls.Load(); got != 2 {
+			t.Errorf("polls = %d, want 2 (stale scrape on +5s skewed Prom clock must be rejected)", got)
+		}
+		wantMin := int64(now + skew + 0.4)
+		if ts < wantMin {
+			t.Errorf("returned queryEnd = %d, want >= %d to cover skewed scrape timestamp", ts, wantMin)
+		}
+	})
 }

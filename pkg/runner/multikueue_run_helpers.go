@@ -346,8 +346,8 @@ func reportMultiKueueMetrics(
 		KubeconfigPath:   federation.Manager.KubeconfigPath,
 		Snapshot:         preCollected[ManagementClusterKey],
 	}
-	if federation.Manager.PrometheusPort > 0 {
-		mgrTarget.PrometheusURL = fmt.Sprintf("http://127.0.0.1:%d", federation.Manager.PrometheusPort)
+	if mgrPromPort := federation.Manager.EffectivePrometheusPort(); mgrPromPort > 0 {
+		mgrTarget.PrometheusURL = fmt.Sprintf("http://127.0.0.1:%d", mgrPromPort)
 	}
 
 	hostClient, _ := federation.Manager.EnsureHostClient()

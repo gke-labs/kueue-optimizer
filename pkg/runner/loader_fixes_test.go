@@ -566,3 +566,93 @@ func TestLoaderParityAndEdgeCases(t *testing.T) {
 	}
 	_ = fmt.Sprintf("verified %s", merged.WorkloadName)
 }
+
+func TestResolveT0PodEndEpochPreservesInfiniteAnnotationAndMK09(t *testing.T) {
+	opts := initialBuildOptions{
+		EffectiveStartEpoch:    1000.0,
+		Speedup:                1.0,
+		MinPodDurationSec:      1.0,
+		InfinitePodDurationSec: 864000.0,
+	}
+
+	// Infinite t0 workflow with placeholder 864000s must stay infinite (nil endEpoch) when
+	// synthesized on a podless MultiKueue Management cluster (allowAnnotationFallback=true).
+	infCand := &admittedInitialCandidate{
+		Kind: "JobSet",
+		Name: "init-inf-0",
+		RawObj: map[string]any{
+			"apiVersion": "jobset.x-k8s.io/v1alpha2",
+			"kind":       "JobSet",
+			"metadata": map[string]any{
+				"name": "init-inf-0",
+				"annotations": map[string]any{
+					"kueue-optimizer.gke.io/pod-execution-time-seconds": "864000",
+					"kueue-optimizer.gke.io/infinite-duration":          "true",
+				},
+			},
+		},
+	}
+	gotInf, err := resolveT0PodEndEpoch(infCand, nil, opts, nil, nil, "full_duration", true)
+	if err != nil {
+		t.Fatalf("resolveT0PodEndEpoch(infinite): %v", err)
+	}
+	if gotInf != nil {
+		t.Fatalf("expected nil endEpoch for infinite-annotated workflow, got %.1f", *gotInf)
+	}
+
+	// Finite t0 workflow with explicit pod-execution-time-seconds and NO infinite marker still resolves finite.
+	finCand := &admittedInitialCandidate{
+		Kind: "JobSet",
+		Name: "init-fin-0",
+		RawObj: map[string]any{
+			"apiVersion": "jobset.x-k8s.io/v1alpha2",
+			"kind":       "JobSet",
+			"metadata": map[string]any{
+				"name": "init-fin-0",
+				"annotations": map[string]any{
+					"kueue-optimizer.gke.io/pod-execution-time-seconds": "32",
+				},
+			},
+		},
+	}
+	gotFin, err := resolveT0PodEndEpoch(finCand, nil, opts, nil, nil, "full_duration", true)
+	if err != nil {
+		t.Fatalf("resolveT0PodEndEpoch(finite): %v", err)
+	}
+	if gotFin == nil || *gotFin != 1032.0 {
+		t.Fatalf("expected endEpoch=1032.0 for finite-annotated workflow, got %v", gotFin)
+	}
+
+	// End-to-end load check on mk09 Management cluster: all 6 infinite t0 workloads must retain
+	// IsInfinite=true and kueue-optimizer.gke.io/infinite-duration="true" on their RawParentManifest
+	// pod templates so MultiKueue bootstrap does not inflate Section 5 FULL-DUR SAT by 864000s.
+	mk09Dir := filepath.Join("..", "..", "testscenarios", "self-test-multikueue", "mk09-t0-3w-infinite-t0-duration-cutoff")
+	mkBundle, err := LoadMultiKueueScenarioBundle(mk09Dir, LoadMultiKueueOptions{Speedup: 1.0})
+	if err != nil {
+		t.Fatalf("LoadMultiKueueScenarioBundle(mk09): %v", err)
+	}
+	if len(mkBundle.Management.InitialWorkloads) != 6 {
+		t.Fatalf("expected 6 management initial workloads in mk09, got %d", len(mkBundle.Management.InitialWorkloads))
+	}
+	for _, iwl := range mkBundle.Management.InitialWorkloads {
+		if len(iwl.Pods) == 0 {
+			t.Fatalf("mk09 management t0 %q has 0 pods", iwl.OwnerName)
+		}
+		for _, p := range iwl.Pods {
+			if !p.IsInfinite {
+				t.Fatalf("mk09 management t0 %q pod %q unexpectedly finite (rem=%.1fs)", iwl.OwnerName, p.Name, p.RemainingDurationSec)
+			}
+		}
+		if len(iwl.RawParentManifest) == 0 {
+			t.Fatalf("mk09 management t0 %q missing RawParentManifest", iwl.OwnerName)
+		}
+		if !isWorkflowMarkedInfinite(iwl.RawParentManifest) {
+			t.Fatalf("mk09 management t0 %q RawParentManifest lost infinite-duration annotation", iwl.OwnerName)
+		}
+		for _, tpl := range schema.IterWorkflowPodTemplates(iwl.RawParentManifest, "") {
+			if asString(schema.MetaAnnotations(tpl.Template)["kueue-optimizer.gke.io/infinite-duration"]) != "true" {
+				t.Fatalf("mk09 management t0 %q pod template missing infinite-duration=true: %+v", iwl.OwnerName, schema.MetaAnnotations(tpl.Template))
+			}
+		}
+	}
+}

@@ -498,13 +498,39 @@ func resolveT0PodEndEpoch(
 			}
 		}
 	}
-	if allowAnnotationFallback && effDelEp == nil && len(cand.RawObj) > 0 {
+	if allowAnnotationFallback && effDelEp == nil && len(cand.RawObj) > 0 && !isWorkflowMarkedInfinite(cand.RawObj) {
 		if existingAnnDur, ok := schema.ExtractExistingPodExecSeconds(cand.RawObj); ok && existingAnnDur > 0 {
 			v := opts.EffectiveStartEpoch + existingAnnDur
 			effDelEp = &v
 		}
 	}
 	return effDelEp, nil
+}
+
+// isWorkflowMarkedInfinite reports whether obj is explicitly annotated as an unbounded/infinite
+// workload (at top-level metadata or across all of its pod templates), so placeholder execution
+// durations such as 864000s are not misinterpreted as finite remaining lifetimes.
+func isWorkflowMarkedInfinite(obj map[string]any) bool {
+	if obj == nil {
+		return false
+	}
+	hasInfAnn := func(anns map[string]any) bool {
+		return strings.EqualFold(asString(anns["kueue-optimizer.gke.io/infinite-duration"]), "true") ||
+			strings.EqualFold(asString(anns["kueue-optimizer.gke.io/long-running-pod"]), "true")
+	}
+	if hasInfAnn(schema.MetaAnnotations(obj)) {
+		return true
+	}
+	tpls := schema.IterWorkflowPodTemplates(obj, "")
+	if len(tpls) == 0 {
+		return false
+	}
+	for _, tpl := range tpls {
+		if !hasInfAnn(schema.MetaAnnotations(tpl.Template)) {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveActivePreStartInterruptionEpoch(ei *schema.WorkloadExecutionInfo, effectiveStartEpoch float64, extraIntEpoch *float64) *float64 {

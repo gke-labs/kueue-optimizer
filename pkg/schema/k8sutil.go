@@ -114,6 +114,48 @@ func HasConditionTrue(obj map[string]any, condType string) bool {
 	return HasConditionStatus(obj, condType, "True")
 }
 
+// IsWorkloadDeactivated reports whether a Kueue Workload has been deactivated (spec.active == false)
+// and is no longer actively running. Beyond the standard !Admitted state, upstream MultiKueue can
+// leave Admitted=True latched on a deactivated Management Workload after setting Evicted=True
+// (reason Deactivated*), clearing status.clusterName, and resetting all admissionChecks out of Ready.
+func IsWorkloadDeactivated(wl map[string]any) bool {
+	if wl == nil {
+		return false
+	}
+	activeVal, hasAct := AsMap(wl["spec"])["active"]
+	if !hasAct {
+		return false
+	}
+	active, ok := AsBool(activeVal)
+	if !ok || active {
+		return false
+	}
+	if !HasConditionTrue(wl, "Admitted") {
+		return true
+	}
+	evCond := GetCondition(wl, "Evicted")
+	if evCond == nil || AsString(evCond["status"]) != "True" {
+		return false
+	}
+	if !strings.HasPrefix(AsString(evCond["reason"]), "Deactivated") {
+		return false
+	}
+	status := AsMap(wl["status"])
+	if strings.TrimSpace(AsString(status["clusterName"])) != "" {
+		return false
+	}
+	checks := SliceOfMaps(status["admissionChecks"])
+	if len(checks) == 0 {
+		return false
+	}
+	for _, ac := range checks {
+		if AsString(ac["state"]) == "Ready" {
+			return false
+		}
+	}
+	return true
+}
+
 // SummarizeObjectCondition returns a concise diagnostic string for condition condType on obj
 // ("missing" when obj is nil, "status=..., reason=...[, message=...]" when present, or
 // "<condType> condition not yet reported" when absent).
