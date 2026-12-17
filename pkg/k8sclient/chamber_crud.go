@@ -22,8 +22,9 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // SSAApplyDoc Server-Side Applies a single Kubernetes manifest document.
@@ -75,8 +76,7 @@ func (c *ChamberClient) SSAApplyNodeStatus(
 	nodeDoc map[string]any,
 	staleAllocKeys, staleCapKeys []string,
 ) error {
-	meta, _ := nodeDoc["metadata"].(map[string]any)
-	name := strings.TrimSpace(stringFromAny(meta["name"]))
+	name := strings.TrimSpace(schema.MetaName(nodeDoc))
 	if name == "" {
 		return errors.New("node metadata.name must be non-empty")
 	}
@@ -272,57 +272,18 @@ func (c *ChamberClient) ApplyManifestsParallel(
 	if limit <= 0 {
 		limit = defaultChamberParallelWorkers
 	}
-	if len(docs) == 1 || limit == 1 {
-		var errs []error
-		for _, doc := range docs {
-			if err := c.SSAApplyDoc(ctx, doc, fieldManager); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		return errors.Join(errs...)
-	}
-
-	if limit > len(docs) {
-		limit = len(docs)
-	}
-	jobs := make(chan map[string]any, len(docs))
-	for _, doc := range docs {
-		jobs <- doc
-	}
-	close(jobs)
-
-	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		errs []error
-	)
-	wg.Add(limit)
-	for range limit {
-		go func() {
-			defer wg.Done()
-			for doc := range jobs {
-				if err := c.SSAApplyDoc(ctx, doc, fieldManager); err != nil {
-					mu.Lock()
-					errs = append(errs, err)
-					mu.Unlock()
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	return errors.Join(errs...)
+	return schema.RunBounded(ctx, docs, limit, func(ctx context.Context, doc map[string]any) error {
+		return c.SSAApplyDoc(ctx, doc, fieldManager)
+	})
 }
 
 func (c *ChamberClient) docRESTPath(doc map[string]any) (string, error) {
 	if doc == nil {
 		return "", errors.New("manifest document must not be nil")
 	}
-	apiVersion := stringFromAny(doc["apiVersion"])
-	kind := stringFromAny(doc["kind"])
-	meta, _ := doc["metadata"].(map[string]any)
-	name := stringFromAny(meta["name"])
-	ns := stringFromAny(meta["namespace"])
-	return ResourceRESTPathWithDefaultNS(apiVersion, kind, ns, name, c.WorkloadNamespace())
+	apiVersion := schema.AsString(doc["apiVersion"])
+	kind := schema.AsString(doc["kind"])
+	return ResourceRESTPathWithDefaultNS(apiVersion, kind, schema.MetaNamespace(doc), schema.MetaName(doc), c.WorkloadNamespace())
 }
 
 func (c *ChamberClient) fetchExistingObjectForError(ctx context.Context, path string) any {
@@ -336,10 +297,10 @@ func (c *ChamberClient) fetchExistingObjectForError(ctx context.Context, path st
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil
 	}
-	if stringFromAny(parsed["kind"]) == "Status" {
+	if schema.AsString(parsed["kind"]) == "Status" {
 		return nil
 	}
-	if items, ok := asAnySlice(parsed["items"]); ok {
+	if items := schema.AsSlice(parsed["items"]); items != nil {
 		var out []any
 		secPath := IsSecretPath(cleanPath)
 		for _, it := range items {

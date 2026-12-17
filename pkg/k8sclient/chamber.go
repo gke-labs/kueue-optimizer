@@ -35,6 +35,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const (
@@ -324,14 +326,14 @@ func (c *ChamberClient) APIRequest(
 				if attempt < attempts-1 {
 					if resp.StatusCode == http.StatusTooManyRequests {
 						delay := computeRetryAfterDelay(resp.Header.Get("Retry-After"), attempt, c.baseRetryDelay())
-						if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+						if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
 							return 0, nil, sleepErr
 						}
 						continue
 					}
 					if isTransientServerStatus(resp.StatusCode) && canRetryAfterSend {
-						delay := minDuration(maxTransientStatusBackoffDelay, c.baseRetryDelay()*time.Duration(attempt+1))
-						if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+						delay := min(maxTransientStatusBackoffDelay, c.baseRetryDelay()*time.Duration(attempt+1))
+						if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
 							return 0, nil, sleepErr
 						}
 						continue
@@ -365,8 +367,8 @@ func (c *ChamberClient) APIRequest(
 			c.reconnectMu.Unlock()
 		}
 
-		delay := minDuration(maxTransportBackoffDelay, c.baseReconnectDelay()*time.Duration(attempt+1))
-		if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+		delay := min(maxTransportBackoffDelay, c.baseReconnectDelay()*time.Duration(attempt+1))
+		if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
 			return 0, nil, sleepErr
 		}
 	}
@@ -413,7 +415,7 @@ func isTransientServerStatus(code int) bool {
 }
 
 func computeRetryAfterDelay(rawHeader string, attempt int, baseDelay time.Duration) time.Duration {
-	delay := minDuration(maxTransientStatusBackoffDelay, baseDelay*time.Duration(attempt+1))
+	delay := min(maxTransientStatusBackoffDelay, baseDelay*time.Duration(attempt+1))
 	trimmed := strings.TrimSpace(rawHeader)
 	if trimmed == "" {
 		return delay
@@ -421,7 +423,7 @@ func computeRetryAfterDelay(rawHeader string, attempt int, baseDelay time.Durati
 	if sec, err := strconv.ParseFloat(trimmed, 64); err == nil {
 		if !math.IsNaN(sec) && !math.IsInf(sec, 0) && sec >= 0 {
 			d := time.Duration(sec * float64(time.Second))
-			return minDuration(maxRetryAfterDelay, d)
+			return min(maxRetryAfterDelay, d)
 		}
 	}
 	if t, err := http.ParseTime(trimmed); err == nil {
@@ -429,28 +431,7 @@ func computeRetryAfterDelay(rawHeader string, attempt int, baseDelay time.Durati
 		if d < 0 {
 			d = 0
 		}
-		return minDuration(maxRetryAfterDelay, d)
+		return min(maxRetryAfterDelay, d)
 	}
 	return delay
-}
-
-func minDuration(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func sleepWithContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }

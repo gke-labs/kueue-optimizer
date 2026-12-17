@@ -61,21 +61,12 @@ func RewriteWebhookClientConfig(whCfg map[string]any, caBundle string, port int)
 		port = 9443
 	}
 	whCfg["caBundle"] = caBundle
-	svc := mapVal(whCfg["service"])
-	if svc == nil {
-		svc = map[string]any{}
-		whCfg["service"] = svc
-	}
-	svc["port"] = port
+	schema.EnsureMap(whCfg, "service")["port"] = port
 }
 
 // RewriteExternalNameService converts a cluster-internal Service into an ExternalName Service.
 func RewriteExternalNameService(doc map[string]any, externalName string) {
-	spec := mapVal(doc["spec"])
-	if spec == nil {
-		spec = map[string]any{}
-		doc["spec"] = spec
-	}
+	spec := schema.EnsureMap(doc, "spec")
 	delete(spec, "ports")
 	delete(spec, "selector")
 	spec["type"] = "ExternalName"
@@ -112,31 +103,13 @@ func SetNamespace(deployDir, namespace, scrapeInterval string) error {
 // PatchKWOKConfig applies high-throughput KWOK controller parallelism settings in place
 // and prepends ApacheYAMLHeader.
 func PatchKWOKConfig(configPath string) error {
-	rawBytes, err := os.ReadFile(configPath)
-	if err != nil {
-		return fmt.Errorf("read %q: %w", configPath, err)
-	}
-	docs, err := decodeYAMLNodeDocs(string(rawBytes))
-	if err != nil {
-		return fmt.Errorf("parse %q: %w", configPath, err)
-	}
-	if len(docs) == 0 {
-		return fmt.Errorf("expected YAML mapping in %s, got empty file", configPath)
-	}
-	root := unwrapDocNode(docs[0])
-	if root == nil || root.Kind != yaml.MappingNode {
-		return fmt.Errorf("expected YAML mapping in %s", configPath)
-	}
-	opts := mappingEnsureMap(root, "options")
-	mappingSet(opts, "nodeLeaseParallelism", scalarIntNode(32))
-	mappingSet(opts, "podPlayStageParallelism", scalarIntNode(64))
-	mappingSet(opts, "nodePlayStageParallelism", scalarIntNode(32))
-
-	body, err := encodeYAMLNodeDocs(docs)
-	if err != nil {
-		return fmt.Errorf("encode %q: %w", configPath, err)
-	}
-	return os.WriteFile(configPath, []byte(ApacheYAMLHeader+body), 0o644)
+	return mutateYAMLMappingFile(configPath, ApacheYAMLHeader, func(root *yaml.Node) error {
+		opts := mappingEnsureMap(root, "options")
+		mappingSet(opts, "nodeLeaseParallelism", scalarIntNode(32))
+		mappingSet(opts, "podPlayStageParallelism", scalarIntNode(64))
+		mappingSet(opts, "nodePlayStageParallelism", scalarIntNode(32))
+		return nil
+	})
 }
 
 // RenderKWOKNodes renders 0..256 simulated KWOK Node YAML manifests with ApacheYAMLHeader.
@@ -206,7 +179,7 @@ func isHeartbeatStageDoc(doc map[string]any) bool {
 	if doc == nil {
 		return false
 	}
-	return strVal(doc["kind"]) == "Stage" && strVal(mapVal(doc["metadata"])["name"]) == "node-heartbeat-with-lease"
+	return schema.AsString(doc["kind"]) == "Stage" && schema.MetaName(doc) == "node-heartbeat-with-lease"
 }
 
 // PatchKWOKHeartbeatStageDocs parses upstream KWOK heartbeat Stage YAML and injects
@@ -323,7 +296,7 @@ func UpdateKWOKHeartbeat(stagesPath, upstreamHeartbeatYAML string) error {
 		insertIdx := len(outChunks)
 		for i, chunk := range outChunks {
 			docs, _ := parseYAMLDocsStrict(chunk)
-			if len(docs) == 1 && strVal(docs[0]["kind"]) == "Stage" && strVal(mapVal(docs[0]["metadata"])["name"]) == "node-initialize" {
+			if len(docs) == 1 && schema.AsString(docs[0]["kind"]) == "Stage" && schema.MetaName(docs[0]) == "node-initialize" {
 				insertIdx = i + 1
 				break
 			}

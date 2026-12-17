@@ -37,58 +37,99 @@ import (
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 )
 
+type startupInfraSlice[T any] struct {
+	items   []T
+	startAt time.Time
+	rv      string
+	present bool
+}
+
 type initialStartupSnapshot struct {
-	configPayload      map[string]any
-	hasConfig          bool
-	nodes              []corev1.Node
-	nodesStart         time.Time
-	nodesRV            string
-	hasNodes           bool
-	namespaces         []corev1.Namespace
-	namespacesStart    time.Time
-	namespacesRV       uint64
-	namespacesRVStr    string
-	hasNamespaces      bool
-	clusterQueues      []kueuev1beta2.ClusterQueue
-	clusterQueuesStart time.Time
-	clusterQueuesRV    string
-	hasClusterQueues   bool
-	cohorts            []kueuev1beta2.Cohort
-	cohortsStart       time.Time
-	cohortsRV          string
-	hasCohorts         bool
-	localQueues        []kueuev1beta2.LocalQueue
-	localQueuesStart   time.Time
-	localQueuesRV      string
-	hasLocalQueues     bool
-	resourceFlavors    []kueuev1beta2.ResourceFlavor
-	resourceFlavorsAt  time.Time
-	resourceFlavorsRV  string
-	hasResourceFlavors bool
-	topologies         []kueuev1beta2.Topology
-	topologiesAt       time.Time
-	topologiesRV       string
-	hasTopologies      bool
-	workloads          []kueuev1beta2.Workload
-	workloadsRV        string
-	jobSets            []jobsetv1alpha2.JobSet
-	jobSetsRV          string
-	jobs               []batchv1.Job
-	jobsRV             string
-	deployments        []appsv1.Deployment
-	deploymentsRV      string
-	replicaSets        []appsv1.ReplicaSet
-	replicaSetsRV      string
-	pods               []corev1.Pod
-	podsStart          time.Time
-	podsRV             string
-	podsListRV         uint64
-	rayJobs            []unstructured.Unstructured
-	rayJobsRV          string
-	lwsList            []unstructured.Unstructured
-	lwsRV              string
-	rayClusters        []unstructured.Unstructured
-	rayClustersRV      string
+	configPayload   map[string]any
+	hasConfig       bool
+	nodes           startupInfraSlice[corev1.Node]
+	namespaces      startupInfraSlice[corev1.Namespace]
+	clusterQueues   startupInfraSlice[kueuev1beta2.ClusterQueue]
+	cohorts         startupInfraSlice[kueuev1beta2.Cohort]
+	localQueues     startupInfraSlice[kueuev1beta2.LocalQueue]
+	resourceFlavors startupInfraSlice[kueuev1beta2.ResourceFlavor]
+	topologies      startupInfraSlice[kueuev1beta2.Topology]
+	workloads       []kueuev1beta2.Workload
+	workloadsRV     string
+	jobSets         []jobsetv1alpha2.JobSet
+	jobSetsRV       string
+	jobs            []batchv1.Job
+	jobsRV          string
+	deployments     []appsv1.Deployment
+	deploymentsRV   string
+	replicaSets     []appsv1.ReplicaSet
+	replicaSetsRV   string
+	pods            []corev1.Pod
+	podsStart       time.Time
+	podsRV          string
+	podsListRV      uint64
+	rayJobs         []unstructured.Unstructured
+	rayJobsRV       string
+	lwsList         []unstructured.Unstructured
+	lwsRV           string
+	rayClusters     []unstructured.Unstructured
+	rayClustersRV   string
+}
+
+func collectStartupList[T any, L any](
+	ctx context.Context,
+	s *Scraper,
+	unavailableKind string,
+	warnLabel string,
+	listFn func(context.Context, metav1.ListOptions) (*L, error),
+	extract func(*L) ([]T, string),
+) (items []T, rv string, ok bool) {
+	list, err := listFn(ctx, metav1.ListOptions{})
+	if err != nil {
+		if unavailableKind != "" && (apierrors.IsNotFound(err) || apierrors.IsForbidden(err)) {
+			s.logUnavailableOnce(unavailableKind, "listing", err)
+		} else {
+			log.Printf("WARN failed to list %s at startup: %v", warnLabel, err)
+		}
+		return nil, "", false
+	}
+	if list == nil {
+		return nil, "", false
+	}
+	if unavailableKind != "" {
+		s.clearUnavailable(unavailableKind)
+	}
+	items, rv = extract(list)
+	return items, rv, true
+}
+
+func collectStartupSorted[T any, PT ptrMetaObj[T], L any](
+	ctx context.Context,
+	s *Scraper,
+	unavailableKind string,
+	warnLabel string,
+	listFn func(context.Context, metav1.ListOptions) (*L, error),
+	extract func(*L) ([]T, string),
+) ([]T, string) {
+	items, rv, ok := collectStartupList(ctx, s, unavailableKind, warnLabel, listFn, extract)
+	if !ok {
+		return nil, ""
+	}
+	sort.Slice(items, func(i, j int) bool { return compareMetaOrder(PT(&items[i]), PT(&items[j])) })
+	return items, listRVOrZero(rv)
+}
+
+func collectStartupInfra[T any, L any](
+	ctx context.Context,
+	s *Scraper,
+	unavailableKind string,
+	warnLabel string,
+	listFn func(context.Context, metav1.ListOptions) (*L, error),
+	extract func(*L) ([]T, string),
+) startupInfraSlice[T] {
+	startAt := time.Now().UTC()
+	items, rv, ok := collectStartupList(ctx, s, unavailableKind, warnLabel, listFn, extract)
+	return startupInfraSlice[T]{items: items, startAt: startAt, rv: rv, present: ok}
 }
 
 func (s *Scraper) preindexWorkflowMetaLocked(kind, rawName, ns, apiVersion string, meta metav1.Object, managedBy string) {
@@ -189,99 +230,67 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 	}
 	s.logNamespaceScopeSelector(true)
 
-	// 2. List Namespaces once so s.namespaceLabels is warm before t0 workflow discovery.
+	// 2. List Namespaces and Nodes once so s.namespaceLabels is warm before t0 workflow discovery.
 	if s.kubeClient != nil && ctx.Err() == nil {
-		snap.namespacesStart = time.Now().UTC()
-		if nsList, err := s.kubeClient.CoreV1().Namespaces().List(ctx, metav1.ListOptions{}); err == nil && nsList != nil {
-			snap.namespaces = nsList.Items
-			snap.namespacesRV = parseResourceVersion(nsList.ResourceVersion)
-			snap.namespacesRVStr = listRVOrZero(nsList.ResourceVersion)
-			snap.hasNamespaces = true
-			nsLblMap := make(map[string]map[string]string, len(nsList.Items))
-			for i := range nsList.Items {
-				ns := &nsList.Items[i]
-				lblCopy := make(map[string]string, len(ns.Labels)+1)
-				for k, v := range ns.Labels {
-					lblCopy[k] = v
-				}
-				lblCopy["kubernetes.io/metadata.name"] = ns.Name
-				nsLblMap[ns.Name] = lblCopy
+		snap.namespaces = collectStartupInfra(ctx, s, "", "Namespaces",
+			s.kubeClient.CoreV1().Namespaces().List,
+			func(l *corev1.NamespaceList) ([]corev1.Namespace, string) { return l.Items, l.ResourceVersion })
+		if snap.namespaces.present {
+			nsLblMap := make(map[string]map[string]string, len(snap.namespaces.items))
+			for i := range snap.namespaces.items {
+				ns := &snap.namespaces.items[i]
+				nsLblMap[ns.Name] = cloneNamespaceLabels(ns)
 			}
 			s.mu.Lock()
 			s.namespaceLabels = nsLblMap
 			s.mu.Unlock()
-		} else if err != nil {
-			log.Printf("WARN failed to list Namespaces at startup: %v", err)
 		}
 
-		snap.nodesStart = time.Now().UTC()
-		if nodeList, err := s.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{}); err == nil && nodeList != nil {
-			snap.nodes = nodeList.Items
-			snap.nodesRV = nodeList.ResourceVersion
-			snap.hasNodes = true
-		} else if err != nil {
-			log.Printf("WARN failed to list Nodes at startup: %v", err)
-		}
-	}
+		snap.nodes = collectStartupInfra(ctx, s, "", "Nodes",
+			s.kubeClient.CoreV1().Nodes().List,
+			func(l *corev1.NodeList) ([]corev1.Node, string) { return l.Items, l.ResourceVersion })
 
-	// 3. List Deployments, ReplicaSets, and Pods ONCE each and index ownership maps.
-	if s.kubeClient != nil && ctx.Err() == nil {
-		if depList, err := s.kubeClient.AppsV1().Deployments("").List(ctx, metav1.ListOptions{}); err == nil && depList != nil {
-			sort.Slice(depList.Items, func(i, j int) bool { return compareMetaOrder(&depList.Items[i], &depList.Items[j]) })
-			snap.deployments = depList.Items
-			snap.deploymentsRV = listRVOrZero(depList.ResourceVersion)
-		} else if err != nil {
-			log.Printf("WARN failed to list Deployments at startup: %v", err)
-		}
+		// 3. List Deployments, ReplicaSets, and Pods ONCE each and index ownership maps.
+		snap.deployments, snap.deploymentsRV = collectStartupSorted[appsv1.Deployment, *appsv1.Deployment](ctx, s, "", "Deployments",
+			s.kubeClient.AppsV1().Deployments("").List,
+			func(l *appsv1.DeploymentList) ([]appsv1.Deployment, string) { return l.Items, l.ResourceVersion })
 
-		if rsList, err := s.kubeClient.AppsV1().ReplicaSets("").List(ctx, metav1.ListOptions{}); err == nil && rsList != nil {
-			snap.replicaSets = rsList.Items
-			snap.replicaSetsRV = listRVOrZero(rsList.ResourceVersion)
-		} else if err != nil {
-			log.Printf("WARN failed to list ReplicaSets at startup: %v", err)
+		if items, rv, ok := collectStartupList(ctx, s, "", "ReplicaSets",
+			s.kubeClient.AppsV1().ReplicaSets("").List,
+			func(l *appsv1.ReplicaSetList) ([]appsv1.ReplicaSet, string) { return l.Items, l.ResourceVersion }); ok {
+			snap.replicaSets = items
+			snap.replicaSetsRV = listRVOrZero(rv)
 		}
 
 		snap.podsStart = time.Now().UTC()
-		if podList, err := s.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{}); err == nil && podList != nil {
-			sort.Slice(podList.Items, func(i, j int) bool { return compareMetaOrder(&podList.Items[i], &podList.Items[j]) })
-			items := podList.Items
+		if items, rv, ok := collectStartupList(ctx, s, "", "Pods",
+			s.kubeClient.CoreV1().Pods("").List,
+			func(l *corev1.PodList) ([]corev1.Pod, string) { return l.Items, l.ResourceVersion }); ok {
+			sort.Slice(items, func(i, j int) bool { return compareMetaOrder(&items[i], &items[j]) })
 			if items == nil {
 				// Distinguish a successful 0-pod list from an unpopulated/failed list so startup
 				// does not issue a redundant second Pods().List().
 				items = []corev1.Pod{}
 			}
 			snap.pods = items
-			snap.podsRV = listRVOrZero(podList.ResourceVersion)
-			snap.podsListRV = parseResourceVersion(podList.ResourceVersion)
-		} else if err != nil {
-			log.Printf("WARN failed to list Pods at startup: %v", err)
+			snap.podsRV = listRVOrZero(rv)
+			snap.podsListRV = parseResourceVersion(rv)
 		}
 	}
 
 	// 4. List parent/child workflows and Kueue Workloads ONCE each.
 	if s.jobsetClient != nil && ctx.Err() == nil {
-		if list, err := s.jobsetClient.JobsetV1alpha2().JobSets("").List(ctx, metav1.ListOptions{}); err == nil && list != nil {
-			s.clearUnavailable("JobSet")
-			sort.Slice(list.Items, func(i, j int) bool { return compareMetaOrder(&list.Items[i], &list.Items[j]) })
-			snap.jobSets = list.Items
-			snap.jobSetsRV = listRVOrZero(list.ResourceVersion)
-		} else if err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-				s.logUnavailableOnce("JobSet", "listing", err)
-			} else {
-				log.Printf("WARN failed to list JobSets at startup: %v", err)
-			}
-		}
+		snap.jobSets, snap.jobSetsRV = collectStartupSorted[jobsetv1alpha2.JobSet, *jobsetv1alpha2.JobSet](ctx, s, "JobSet", "JobSets",
+			s.jobsetClient.JobsetV1alpha2().JobSets("").List,
+			func(l *jobsetv1alpha2.JobSetList) ([]jobsetv1alpha2.JobSet, string) {
+				return l.Items, l.ResourceVersion
+			})
 	}
 
 	if s.kubeClient != nil && ctx.Err() == nil {
-		if list, err := s.kubeClient.BatchV1().Jobs("").List(ctx, metav1.ListOptions{}); err == nil && list != nil {
-			sort.Slice(list.Items, func(i, j int) bool { return compareMetaOrder(&list.Items[i], &list.Items[j]) })
-			snap.jobs = list.Items
-			snap.jobsRV = listRVOrZero(list.ResourceVersion)
-		} else if err != nil {
-			log.Printf("WARN failed to list Jobs at startup: %v", err)
-		}
+		snap.jobs, snap.jobsRV = collectStartupSorted[batchv1.Job, *batchv1.Job](ctx, s, "", "Jobs",
+			s.kubeClient.BatchV1().Jobs("").List,
+			func(l *batchv1.JobList) ([]batchv1.Job, string) { return l.Items, l.ResourceVersion })
 	}
 
 	if s.dynamicClient != nil && ctx.Err() == nil {
@@ -291,90 +300,38 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 	}
 
 	if s.kueueClient != nil && ctx.Err() == nil {
-		if list, err := s.kueueClient.KueueV1beta2().Workloads("").List(ctx, metav1.ListOptions{}); err == nil && list != nil {
-			s.clearUnavailable("Workload")
-			sort.Slice(list.Items, func(i, j int) bool { return compareMetaOrder(&list.Items[i], &list.Items[j]) })
-			snap.workloads = list.Items
-			snap.workloadsRV = listRVOrZero(list.ResourceVersion)
-		} else if err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-				s.logUnavailableOnce("Workload", "listing", err)
-			} else {
-				log.Printf("WARN failed to list Kueue Workloads at startup: %v", err)
-			}
-		}
+		kc := s.kueueClient.KueueV1beta2()
+		snap.workloads, snap.workloadsRV = collectStartupSorted[kueuev1beta2.Workload, *kueuev1beta2.Workload](ctx, s, "Workload", "Kueue Workloads",
+			kc.Workloads("").List,
+			func(l *kueuev1beta2.WorkloadList) ([]kueuev1beta2.Workload, string) {
+				return l.Items, l.ResourceVersion
+			})
 
 		// List Kueue queues/cohorts/flavors once during Phase A so protected names are registered
 		// before Phase B emits any t0 events (and reuse these slices in scrapeInitialInfraAt).
-		snap.clusterQueuesStart = time.Now().UTC()
-		if list, err := s.kueueClient.KueueV1beta2().ClusterQueues().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
-			s.clearUnavailable("ClusterQueue")
-			snap.clusterQueues = list.Items
-			snap.clusterQueuesRV = list.ResourceVersion
-			snap.hasClusterQueues = true
-		} else if err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-				s.logUnavailableOnce("ClusterQueue", "listing", err)
-			} else {
-				log.Printf("WARN failed to list ClusterQueues at startup: %v", err)
-			}
-		}
-
-		snap.cohortsStart = time.Now().UTC()
-		if list, err := s.kueueClient.KueueV1beta2().Cohorts().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
-			s.clearUnavailable("Cohort")
-			snap.cohorts = list.Items
-			snap.cohortsRV = list.ResourceVersion
-			snap.hasCohorts = true
-		} else if err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-				s.logUnavailableOnce("Cohort", "listing", err)
-			} else {
-				log.Printf("WARN failed to list Cohorts at startup: %v", err)
-			}
-		}
-
-		snap.localQueuesStart = time.Now().UTC()
-		if list, err := s.kueueClient.KueueV1beta2().LocalQueues("").List(ctx, metav1.ListOptions{}); err == nil && list != nil {
-			s.clearUnavailable("LocalQueue")
-			snap.localQueues = list.Items
-			snap.localQueuesRV = list.ResourceVersion
-			snap.hasLocalQueues = true
-		} else if err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-				s.logUnavailableOnce("LocalQueue", "listing", err)
-			} else {
-				log.Printf("WARN failed to list LocalQueues at startup: %v", err)
-			}
-		}
-
-		snap.resourceFlavorsAt = time.Now().UTC()
-		if list, err := s.kueueClient.KueueV1beta2().ResourceFlavors().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
-			s.clearUnavailable("ResourceFlavor")
-			snap.resourceFlavors = list.Items
-			snap.resourceFlavorsRV = list.ResourceVersion
-			snap.hasResourceFlavors = true
-		} else if err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-				s.logUnavailableOnce("ResourceFlavor", "listing", err)
-			} else {
-				log.Printf("WARN failed to list ResourceFlavors at startup: %v", err)
-			}
-		}
-
-		snap.topologiesAt = time.Now().UTC()
-		if list, err := s.kueueClient.KueueV1beta2().Topologies().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
-			s.clearUnavailable("Topology")
-			snap.topologies = list.Items
-			snap.topologiesRV = list.ResourceVersion
-			snap.hasTopologies = true
-		} else if err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-				s.logUnavailableOnce("Topology", "listing", err)
-			} else {
-				log.Printf("WARN failed to list Topologies at startup: %v", err)
-			}
-		}
+		snap.clusterQueues = collectStartupInfra(ctx, s, "ClusterQueue", "ClusterQueues",
+			kc.ClusterQueues().List,
+			func(l *kueuev1beta2.ClusterQueueList) ([]kueuev1beta2.ClusterQueue, string) {
+				return l.Items, l.ResourceVersion
+			})
+		snap.cohorts = collectStartupInfra(ctx, s, "Cohort", "Cohorts",
+			kc.Cohorts().List,
+			func(l *kueuev1beta2.CohortList) ([]kueuev1beta2.Cohort, string) { return l.Items, l.ResourceVersion })
+		snap.localQueues = collectStartupInfra(ctx, s, "LocalQueue", "LocalQueues",
+			kc.LocalQueues("").List,
+			func(l *kueuev1beta2.LocalQueueList) ([]kueuev1beta2.LocalQueue, string) {
+				return l.Items, l.ResourceVersion
+			})
+		snap.resourceFlavors = collectStartupInfra(ctx, s, "ResourceFlavor", "ResourceFlavors",
+			kc.ResourceFlavors().List,
+			func(l *kueuev1beta2.ResourceFlavorList) ([]kueuev1beta2.ResourceFlavor, string) {
+				return l.Items, l.ResourceVersion
+			})
+		snap.topologies = collectStartupInfra(ctx, s, "Topology", "Topologies",
+			kc.Topologies().List,
+			func(l *kueuev1beta2.TopologyList) ([]kueuev1beta2.Topology, string) {
+				return l.Items, l.ResourceVersion
+			})
 	}
 
 	// Exclude workflows/workloads in namespaces outside the Kueue-managed namespace scope before
@@ -509,81 +466,33 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 	return snap
 }
 
-func registerClusterQueueProtectedNames(h SensitiveDataHasher, cq *kueuev1beta2.ClusterQueue) {
-	if cq == nil || !isFullAnonymization(h) {
-		return
-	}
-	registerProtectedName(h, "ClusterQueue", cq.Name)
-	if cq.Spec.CohortName != "" {
-		registerProtectedName(h, "Cohort", string(cq.Spec.CohortName))
-	}
-	for i := range cq.Spec.ResourceGroups {
-		for j := range cq.Spec.ResourceGroups[i].Flavors {
-			registerProtectedName(h, "ResourceFlavor", string(cq.Spec.ResourceGroups[i].Flavors[j].Name))
-		}
-	}
-	if cq.Spec.AdmissionChecksStrategy != nil {
-		for i := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks {
-			for _, flv := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks[i].OnFlavors {
-				if flv != "" {
-					registerProtectedName(h, "ResourceFlavor", string(flv))
-				}
-			}
-		}
-	}
-}
-
-func registerCohortProtectedNames(h SensitiveDataHasher, cohort *kueuev1beta2.Cohort) {
-	if cohort == nil || !isFullAnonymization(h) {
-		return
-	}
-	registerProtectedName(h, "Cohort", cohort.Name)
-	if cohort.Spec.ParentName != "" {
-		registerProtectedName(h, "Cohort", string(cohort.Spec.ParentName))
-	}
-	for i := range cohort.Spec.ResourceGroups {
-		for j := range cohort.Spec.ResourceGroups[i].Flavors {
-			registerProtectedName(h, "ResourceFlavor", string(cohort.Spec.ResourceGroups[i].Flavors[j].Name))
-		}
-	}
-}
-
 func (s *Scraper) registerProtectedNamesFromStartup(snap *initialStartupSnapshot) {
 	if snap == nil || !isFullAnonymization(s.hasher) {
 		return
 	}
-	for i := range snap.nodes {
-		registerProtectedName(s.hasher, "Node", snap.nodes[i].Name)
+	for i := range snap.nodes.items {
+		registerProtectedName(s.hasher, "Node", snap.nodes.items[i].Name)
 	}
 	// Register all Namespaces and LocalQueues unconditionally (even when out of scope) so their names
 	// never leak in plaintext if referenced by unmapped labels/taints/selectors on in-scope objects
 	// and remain consistently hashed if a namespace enters scope mid-run.
-	for i := range snap.namespaces {
-		registerProtectedName(s.hasher, "Namespace", snap.namespaces[i].Name)
+	for i := range snap.namespaces.items {
+		registerProtectedName(s.hasher, "Namespace", snap.namespaces.items[i].Name)
 	}
-	for i := range snap.clusterQueues {
-		registerClusterQueueProtectedNames(s.hasher, &snap.clusterQueues[i])
+	for i := range snap.clusterQueues.items {
+		registerClusterQueueProtectedNames(s.hasher, &snap.clusterQueues.items[i])
 	}
-	for i := range snap.cohorts {
-		registerCohortProtectedNames(s.hasher, &snap.cohorts[i])
+	for i := range snap.cohorts.items {
+		registerCohortProtectedNames(s.hasher, &snap.cohorts.items[i])
 	}
-	for i := range snap.localQueues {
-		lq := &snap.localQueues[i]
-		registerProtectedName(s.hasher, "LocalQueue", lq.Name)
-		registerProtectedName(s.hasher, "Namespace", lq.Namespace)
-		if lq.Spec.ClusterQueue != "" {
-			registerProtectedName(s.hasher, "ClusterQueue", string(lq.Spec.ClusterQueue))
-		}
+	for i := range snap.localQueues.items {
+		registerLocalQueueProtectedNames(s.hasher, &snap.localQueues.items[i])
 	}
-	for i := range snap.resourceFlavors {
-		rf := &snap.resourceFlavors[i]
-		registerProtectedName(s.hasher, "ResourceFlavor", rf.Name)
-		if rf.Spec.TopologyName != nil && *rf.Spec.TopologyName != "" {
-			registerProtectedName(s.hasher, "Topology", string(*rf.Spec.TopologyName))
-		}
+	for i := range snap.resourceFlavors.items {
+		registerResourceFlavorProtectedNames(s.hasher, &snap.resourceFlavors.items[i])
 	}
-	for i := range snap.topologies {
-		registerProtectedName(s.hasher, "Topology", snap.topologies[i].Name)
+	for i := range snap.topologies.items {
+		registerTopologyProtectedNames(s.hasher, &snap.topologies.items[i])
 	}
 }
 

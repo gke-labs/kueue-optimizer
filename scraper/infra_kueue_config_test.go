@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -125,15 +124,7 @@ waitForPodsReady:
 	scraper := newTestScraper(t, Config{}, nil, nil, nil)
 	scraper.scrapeKueueConfiguration(context.Background(), t0)
 
-	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      DefaultKueueConfigMapName,
-			Namespace: DefaultKueueNamespace,
-		},
-		Data: map[string]string{
-			"controller_manager_config.yaml": rawYAML,
-		},
-	}
+	cm := testKueueConfigMap(rawYAML)
 	if _, err := scraper.kubeClient.CoreV1().ConfigMaps(DefaultKueueNamespace).Create(context.Background(), cm, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create kueue-manager-config: %v", err)
 	}
@@ -156,13 +147,9 @@ waitForPodsReady:
 	scraper.scrapeKueueConfiguration(context.Background(), t0.Add(20*time.Second))
 	_ = scraper.infraLog.Sync()
 
-	rawInfra, err := os.ReadFile(scraper.cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("read infra.json: %v", err)
-	}
-	evs := readJSONLines[InfraEvent](t, rawInfra)
+	evs := readInfraEvents(t, scraper)
 	if len(evs) != 3 {
-		t.Fatalf("expected [New, Update, Deleted] Configuration events, got %d:\n%s", len(evs), string(rawInfra))
+		t.Fatalf("expected [New, Update, Deleted] Configuration events, got %d: %+v", len(evs), evs)
 	}
 	if evs[0].EventType != EventNew || evs[1].EventType != EventUpdate || evs[2].EventType != EventDeleted {
 		t.Errorf("unexpected Configuration event sequence: %+v", evs)
@@ -226,10 +213,7 @@ func TestScrapePriorityClassesDeploymentFeatureGatesAndInfraWatch(t *testing.T) 
 	scraper.scrapePriorityClasses(context.Background(), t0)
 
 	// Real-time ClusterQueue watch update when nominalQuota changes.
-	cq1 := &kueuev1beta2.ClusterQueue{
-		ObjectMeta: metav1.ObjectMeta{Name: "cq-dyn"},
-		Spec:       kueuev1beta2.ClusterQueueSpec{CohortName: "main-cohort"},
-	}
+	cq1 := testCQ("cq-dyn", func(c *kueuev1beta2.ClusterQueue) { c.Spec.CohortName = "main-cohort" })
 	cq2 := cq1.DeepCopy()
 	cq2.Spec.CohortName = "expanded-cohort"
 	scraper.handleInfraObjectWatchEventAt(watch.Added, "ClusterQueue", "cq-dyn", "cq-dyn", "", SanitizeClusterQueue(cq1, scraper.hasher), t0.Add(1*time.Second))
@@ -237,13 +221,9 @@ func TestScrapePriorityClassesDeploymentFeatureGatesAndInfraWatch(t *testing.T) 
 	scraper.handleInfraObjectWatchEventAt(watch.Modified, "ClusterQueue", "cq-dyn", "cq-dyn", "", SanitizeClusterQueue(cq2, scraper.hasher), t0.Add(3*time.Second))
 	_ = scraper.infraLog.Sync()
 
-	rawInfra, err := os.ReadFile(scraper.cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("read infra.json: %v", err)
-	}
-	evs := readJSONLines[InfraEvent](t, rawInfra)
+	evs := readInfraEvents(t, scraper)
 	if len(evs) != 4 {
-		t.Fatalf("expected 4 infra events [Configuration(New), PriorityClass(New), ClusterQueue(New), ClusterQueue(Update)], got %d:\n%s", len(evs), string(rawInfra))
+		t.Fatalf("expected 4 infra events [Configuration(New), PriorityClass(New), ClusterQueue(New), ClusterQueue(Update)], got %d: %+v", len(evs), evs)
 	}
 	cfgMap, _ := evs[0].Payload.(map[string]any)
 	fgMap, _ := cfgMap["featureGates"].(map[string]any)
@@ -370,12 +350,7 @@ func TestEmptyKueueNamespaceOrConfigMapDisablesConfigurationScraping(t *testing.
 					tc.wantNamespace, tc.wantConfigMap, tc.wantDisabled)
 			}
 
-			cm := &corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
-				Data: map[string]string{
-					"controller_manager_config.yaml": "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nmanageJobsWithoutQueueName: true\n",
-				},
-			}
+			cm := testKueueConfigMap("apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nmanageJobsWithoutQueueName: true\n")
 			kubeClient := kubefake.NewSimpleClientset(cm)
 			s := newTestScraper(t, cfg, kubeClient, nil, nil)
 			if s.cfg.KueueNamespace != tc.wantNamespace {
@@ -384,13 +359,9 @@ func TestEmptyKueueNamespaceOrConfigMapDisablesConfigurationScraping(t *testing.
 
 			s.scrapeKueueConfiguration(context.Background(), time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC))
 
-			rawInfra, err := os.ReadFile(s.cfg.InfraFile)
-			if err != nil {
-				t.Fatalf("read infra.json: %v", err)
-			}
-			evs := readJSONLines[InfraEvent](t, rawInfra)
+			evs := readInfraEvents(t, s)
 			if len(evs) != tc.wantConfigEvents {
-				t.Fatalf("expected %d Configuration events, got %d:\n%s", tc.wantConfigEvents, len(evs), string(rawInfra))
+				t.Fatalf("expected %d Configuration events, got %d: %+v", tc.wantConfigEvents, len(evs), evs)
 			}
 		})
 	}

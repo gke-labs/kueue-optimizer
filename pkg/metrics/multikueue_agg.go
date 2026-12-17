@@ -18,8 +18,11 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // WorkerDispatchStat holds per-worker dispatch, admission, completion, and eviction counts for JSON output.
@@ -104,39 +107,27 @@ func countSnapshotWorkloadsByCluster(
 		return admitted, finished
 	}
 
-	for _, wl := range IterDeduplicatedKueueWorkloads(asMapSlice(managerSnapshot["workloads"])) {
-		meta := asMap(wl["metadata"])
-		st := asMap(wl["status"])
-		cName := strings.TrimSpace(asString(st["clusterName"]))
+	for _, wl := range IterDeduplicatedKueueWorkloads(schema.SliceOfMaps(managerSnapshot["workloads"])) {
+		meta := schema.AsMap(wl["metadata"])
+		st := schema.AsMap(wl["status"])
+		cName := strings.TrimSpace(schema.AnyToString(st["clusterName"]))
 		if cName == "" {
 			continue
 		}
-		conds := make(map[string]map[string]any)
-		for _, c := range asMapSlice(st["conditions"]) {
-			if t := asString(c["type"]); t != "" {
-				conds[t] = c
-			}
-		}
-		cAdm := conds["Admitted"]
-		cFin := conds["Finished"]
-		isAdmitted := cAdm != nil && asString(cAdm["status"]) == "True"
-		isFinished := cFin != nil && asString(cFin["status"]) == "True"
+		cAdm := schema.GetCondition(wl, "Admitted")
+		cFin := schema.GetCondition(wl, "Finished")
+		isAdmitted := schema.HasConditionTrue(wl, "Admitted")
+		isFinished := schema.HasConditionTrue(wl, "Finished")
 		if !isAdmitted && !isFinished {
 			continue
 		}
 
-		finReason := strings.ToLower(asString(cFin["reason"]))
-		finMsg := strings.ToLower(asString(cFin["message"]))
-		isFailedFinish := false
-		if isFinished {
-			for _, tok := range failedFinishTokens {
-				if strings.Contains(finReason, tok) || strings.Contains(finMsg, tok) {
-					isFailedFinish = true
-					break
-				}
-			}
-		}
-		wasAdmitted := isAdmitted || (isFinished && !isFailedFinish && (len(asMap(st["admission"])) > 0 || finReason == "succeeded"))
+		finReason := strings.ToLower(schema.AnyToString(cFin["reason"]))
+		isFailedFinish := isFinished && schema.IsFailedFinishCondition(
+			schema.AnyToString(cFin["reason"]),
+			schema.AnyToString(cFin["message"]),
+		)
+		wasAdmitted := isAdmitted || (isFinished && !isFailedFinish && (len(schema.AsMap(st["admission"])) > 0 || finReason == "succeeded"))
 
 		var tAdm float64
 		hasTAdm := false
@@ -219,7 +210,7 @@ func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) 
 	snapAdm, _ := countSnapshotWorkloadsByCluster(mgrSnap, &startEp, &endEp)
 	hasMgrSnap := mgrSnap != nil
 
-	workerNames := sortedWorkerKeys(bundle.Workers)
+	workerNames := schema.SortedKeys(bundle.Workers)
 	perWorkerStats := make([]WorkerDispatchStat, 0, len(workerNames))
 	totNodes := 0
 	totMgrDisp := 0
@@ -234,7 +225,7 @@ func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) 
 	for _, wName := range workerNames {
 		payload := bundle.Workers[wName]
 		isOffline := bundle.OfflineWorkers[wName]
-		wNodes := len(asMapSlice(payload.Snapshot["nodes"]))
+		wNodes := len(schema.SliceOfMaps(payload.Snapshot["nodes"]))
 		wPromOK := payload.PrometheusError == "" && !(isOffline && len(payload.RangeByName) == 0)
 
 		var wAdm, wFin, wEvict *int
@@ -390,15 +381,9 @@ func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) 
 	minW, maxW := 0, 0
 	avgW := 0.0
 	if len(basisCounts) > 0 {
-		minW, maxW = basisCounts[0], basisCounts[0]
+		minW, maxW = slices.Min(basisCounts), slices.Max(basisCounts)
 		sumB := 0
 		for _, c := range basisCounts {
-			if c < minW {
-				minW = c
-			}
-			if c > maxW {
-				maxW = c
-			}
 			sumB += c
 		}
 		avgW = float64(sumB) / float64(len(basisCounts))
@@ -427,7 +412,7 @@ func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) 
 
 func mergeWorkerHistSeries(workers map[string]*ChamberMetricsPayload, useEnd bool) map[string][]Series {
 	merged := make(map[string][]Series)
-	for _, wName := range sortedWorkerKeys(workers) {
+	for _, wName := range schema.SortedKeys(workers) {
 		payload := workers[wName]
 		useQuotaReservedForAdm := len(payload.EndHistByName["kueue_admission_wait_time_seconds_bucket"]) == 0 &&
 			len(payload.EndHistByName["kueue_quota_reserved_wait_time_seconds_bucket"]) > 0
@@ -482,7 +467,7 @@ func AggregateWorkerAndManagerLatencies(bundle *MultiKueueMetricsBundle) MultiKu
 	workerExecRows := ReportAggregatedWaitTimeByPriority(mergedEnd, mergedStart, "kueue_execution_time_seconds", nil)
 
 	perWorkerWaitRows := make([][]string, 0)
-	for _, wName := range sortedWorkerKeys(bundle.Workers) {
+	for _, wName := range schema.SortedKeys(bundle.Workers) {
 		payload := bundle.Workers[wName]
 		var wResets []string
 		wRows := ReportAggregatedWaitTimeByPriority(
@@ -495,12 +480,7 @@ func AggregateWorkerAndManagerLatencies(bundle *MultiKueueMetricsBundle) MultiKu
 			payload.EndHistByName,
 			payload.StartHistByName,
 			"kueue_execution_time_seconds",
-			func(m map[string]string) string {
-				if pc := strings.TrimSpace(m["priority_class"]); pc != "" {
-					return pc
-				}
-				return "<none>"
-			},
+			priorityClassGroupKey,
 			&wResets,
 		)
 		for _, wr := range wRows {
@@ -547,7 +527,7 @@ func AggregateWorkerAndManagerLatencies(bundle *MultiKueueMetricsBundle) MultiKu
 
 // AggregateWorkerEvictionsAndReclaims sums Section 4 eviction, reclaim, and preemption counters across workers.
 func AggregateWorkerEvictionsAndReclaims(bundle *MultiKueueMetricsBundle) (fleetSummary [][]string, fleetBreakdown [][]string, perWorkerRows [][]string) {
-	workerNames := sortedWorkerKeys(bundle.Workers)
+	workerNames := schema.SortedKeys(bundle.Workers)
 	var perWorkerStats []EvictionsAndReclaimsStats
 	perWorkerRows = make([][]string, 0, len(workerNames))
 

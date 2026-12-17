@@ -15,13 +15,14 @@
 package metrics
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,9 +41,6 @@ var SaturationTableHeaders = []string{
 	"FULL-DUR SAT",
 	"EFFECTIVE / EVAL CAP",
 }
-
-// SatSystemNamespaces lists namespaces excluded from user workload saturation accounting.
-var SatSystemNamespaces = schema.SatSystemNamespaces
 
 const (
 	// AnnPodExecTime is the configured execution duration annotation on workloads/pod templates/pods.
@@ -213,18 +211,12 @@ func FetchClusterSnapshotFromClient(ctx context.Context, client *k8sclient.Chamb
 
 func parseCapacityMapping(rawCap map[string]any) map[string]float64 {
 	out := make(map[string]float64)
-	if rawCap == nil {
-		return out
-	}
 	for rk, rv := range rawCap {
 		if rk == "ephemeral-storage" || rv == nil {
 			continue
 		}
-		if _, isBool := rv.(bool); isBool {
-			continue
-		}
 		var val float64
-		if num, ok := numericValue(rv); ok {
+		if num, ok := schema.AsFloat64(rv); ok {
 			val = num
 		} else {
 			val = schema.ParseK8sQuantity(rv, rk)
@@ -258,20 +250,13 @@ func IntegrateClusterCapacity(
 		if entry == nil {
 			continue
 		}
-		rawEp, ok := entry["epoch"]
-		if !ok || rawEp == nil {
+		ep, ok := parseFloatAny(entry["epoch"])
+		if !ok {
 			continue
 		}
-		if _, isBool := rawEp.(bool); isBool {
-			continue
-		}
-		ep, ok := parseFloatAny(rawEp)
-		if !ok || math.IsNaN(ep) || math.IsInf(ep, 0) {
-			continue
-		}
-		rawCap := asMap(entry["capacity"])
+		rawCap := schema.AsMap(entry["capacity"])
 		if rawCap == nil {
-			rawCap = asMap(entry["allocatable"])
+			rawCap = schema.AsMap(entry["allocatable"])
 		}
 		parsedTimeline = append(parsedTimeline, timelinePoint{
 			epoch: ep,
@@ -281,8 +266,8 @@ func IntegrateClusterCapacity(
 
 	capResSec := make(map[string]float64)
 	if len(parsedTimeline) > 0 {
-		sort.SliceStable(parsedTimeline, func(i, j int) bool {
-			return parsedTimeline[i].epoch < parsedTimeline[j].epoch
+		slices.SortStableFunc(parsedTimeline, func(a, b timelinePoint) int {
+			return cmp.Compare(a.epoch, b.epoch)
 		})
 		curCap := map[string]float64{}
 		idx := 0
@@ -318,7 +303,7 @@ func IntegrateClusterCapacity(
 			if node == nil {
 				continue
 			}
-			meta := asMap(node["metadata"])
+			meta := schema.AsMap(node["metadata"])
 			tCreated, hasCreated := parseRFC3339Opt(meta["creationTimestamp"])
 			tDeleted, hasDeleted := parseRFC3339Opt(meta["deletionTimestamp"])
 			nStart := startEpoch
@@ -333,10 +318,10 @@ func IntegrateClusterCapacity(
 			if nDur <= 0.0 {
 				continue
 			}
-			st := asMap(node["status"])
-			alloc := asMap(st["allocatable"])
+			st := schema.AsMap(node["status"])
+			alloc := schema.AsMap(st["allocatable"])
 			if len(alloc) == 0 {
-				alloc = asMap(st["capacity"])
+				alloc = schema.AsMap(st["capacity"])
 			}
 			for rk, rv := range parseCapacityMapping(alloc) {
 				capResSec[rk] += rv * nDur
@@ -443,7 +428,7 @@ func FormatSaturationReport(
 			accelKeys = append(accelKeys, rk)
 		}
 	}
-	sort.Strings(accelKeys)
+	slices.Sort(accelKeys)
 
 	orderedRes := make([]string, 0, len(accelKeys)+3)
 	orderedRes = append(orderedRes, accelKeys...)
@@ -534,10 +519,10 @@ func ComputeSaturationComponents(snapshot map[string]any, startEpoch, endEpoch f
 	if snapshot == nil || evalDuration <= 0.0 {
 		return nil
 	}
-	nodes := asMapSlice(snapshot["nodes"])
-	nodeTimeline := asMapSlice(snapshot["nodeCapacityTimeline"])
-	workloads := asMapSlice(snapshot["workloads"])
-	pods := asMapSlice(snapshot["pods"])
+	nodes := schema.SliceOfMaps(snapshot["nodes"])
+	nodeTimeline := schema.SliceOfMaps(snapshot["nodeCapacityTimeline"])
+	workloads := schema.SliceOfMaps(snapshot["workloads"])
+	pods := schema.SliceOfMaps(snapshot["pods"])
 	if len(nodes) == 0 && len(nodeTimeline) == 0 {
 		return nil
 	}
@@ -565,9 +550,4 @@ func ComputeEffectiveClusterSaturation(snapshot map[string]any, startEpoch, endE
 		return [][]string{}, ""
 	}
 	return FormatSaturationReport(comp.CapResSec, comp.AvgCap, comp.Acc, evalDuration)
-}
-
-// ReportEffectiveUninterruptedSaturation is an alias for ComputeEffectiveClusterSaturation.
-func ReportEffectiveUninterruptedSaturation(snapshot map[string]any, startEpoch, endEpoch float64) ([][]string, string) {
-	return ComputeEffectiveClusterSaturation(snapshot, startEpoch, endEpoch)
 }

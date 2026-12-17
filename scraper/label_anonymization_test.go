@@ -26,12 +26,9 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
-	jobsetfake "sigs.k8s.io/jobset/client-go/clientset/versioned/fake"
-	kueuefake "sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
 )
 
 func TestParseAndValidateAllowPlainLabels(t *testing.T) {
@@ -376,60 +373,38 @@ func TestNodeAffinityGtLtValidationAndScraperRunFailure(t *testing.T) {
 	}
 
 	makeGtJob := func(name, key string, op corev1.NodeSelectorOperator, val string) *batchv1.Job {
-		return &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: "default",
-				Labels:    map[string]string{KueueQueueLabel: "lq-main"},
-			},
-			Spec: batchv1.JobSpec{
-				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						Affinity: &corev1.Affinity{
-							NodeAffinity: &corev1.NodeAffinity{
-								RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
-									NodeSelectorTerms: []corev1.NodeSelectorTerm{{
-										MatchExpressions: []corev1.NodeSelectorRequirement{{
-											Key: key, Operator: op, Values: []string{val},
-										}},
-									}},
-								},
-							},
-						},
-						Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}},
+		return testJob("default", name, "lq-main", func(j *batchv1.Job) {
+			j.Spec.Template.Spec.Affinity = &corev1.Affinity{
+				NodeAffinity: &corev1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+							MatchExpressions: []corev1.NodeSelectorRequirement{{
+								Key: key, Operator: op, Values: []string{val},
+							}},
+						}},
 					},
 				},
-			},
-		}
+			}
+		})
+	}
+
+	baseCfg := Config{
+		Interval:           5 * time.Second,
+		HashNames:          true,
+		FullAnonymization:  true,
+		HashAllLabels:      true,
+		HashLabelKeys:      true,
+		HashSalt:           salt,
+		DisableKueueConfig: true,
 	}
 
 	// 2. End-to-end Scraper.Run at t0: MUST fail before writing ReadyFile or emitting offending job.
 	t.Run("scraper-fails-at-t0-on-non-allowlisted-Gt", func(t *testing.T) {
-		tmp := t.TempDir()
 		readyFile := filepath.Join(t.TempDir(), "ready.json")
-		infraLog, _ := NewJSONEventLog(filepath.Join(tmp, "infra.json"))
-		wfLog, _ := NewJSONEventLog(filepath.Join(tmp, "workflows.json"))
-		execLog, _ := NewJSONEventLog(filepath.Join(tmp, "execution-time.json"))
-		defer func() {
-			_ = infraLog.Close()
-			_ = wfLog.Close()
-			_ = execLog.Close()
-		}()
-
+		cfg := baseCfg
+		cfg.ReadyFile = readyFile
 		kube := kubefake.NewSimpleClientset(makeGtJob("gt-job-t0", "hw.example.com/gpu-gen", corev1.NodeSelectorOpGt, "7"))
-		s := NewScraper(Config{
-			Interval:           5 * time.Second,
-			HashNames:          true,
-			FullAnonymization:  true,
-			HashAllLabels:      true,
-			HashLabelKeys:      true,
-			HashSalt:           salt,
-			DisableKueueConfig: true,
-			ReadyFile:          readyFile,
-			InfraFile:          filepath.Join(tmp, "infra.json"),
-			WorkflowsFile:      filepath.Join(tmp, "workflows.json"),
-			ExecutionTimeFile:  filepath.Join(tmp, "execution-time.json"),
-		}, kube, kueuefake.NewSimpleClientset(), jobsetfake.NewSimpleClientset(), nil, infraLog, wfLog, execLog)
+		s := newTestScraper(t, cfg, kube, nil, nil)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -440,39 +415,20 @@ func TestNodeAffinityGtLtValidationAndScraperRunFailure(t *testing.T) {
 		if _, statErr := os.Stat(readyFile); !os.IsNotExist(statErr) {
 			t.Errorf("ReadyFile should not exist when t0 fails Gt/Lt validation")
 		}
-		if wfLog.Count() != 0 {
-			t.Errorf("expected 0 workflow events written on failed Gt job, got %d", wfLog.Count())
+		if s.workflowsLog.Count() != 0 {
+			t.Errorf("expected 0 workflow events written on failed Gt job, got %d", s.workflowsLog.Count())
 		}
 	})
 
 	// 3. End-to-end Scraper.Run during watch (post-t0): MUST cancel runCtx and return Lt error immediately.
 	t.Run("scraper-fails-during-watch-on-non-allowlisted-Lt", func(t *testing.T) {
-		tmp := t.TempDir()
-		infraLog, _ := NewJSONEventLog(filepath.Join(tmp, "infra.json"))
-		wfLog, _ := NewJSONEventLog(filepath.Join(tmp, "workflows.json"))
-		execLog, _ := NewJSONEventLog(filepath.Join(tmp, "execution-time.json"))
-		defer func() {
-			_ = infraLog.Close()
-			_ = wfLog.Close()
-			_ = execLog.Close()
-		}()
-
 		kube := kubefake.NewSimpleClientset()
 		jobWatcher := watch.NewFake()
 		kube.PrependWatchReactor("jobs", k8stesting.DefaultWatchReactor(jobWatcher, nil))
 
-		s := NewScraper(Config{
-			Interval:           30 * time.Second,
-			HashNames:          true,
-			FullAnonymization:  true,
-			HashAllLabels:      true,
-			HashLabelKeys:      true,
-			HashSalt:           salt,
-			DisableKueueConfig: true,
-			InfraFile:          filepath.Join(tmp, "infra.json"),
-			WorkflowsFile:      filepath.Join(tmp, "workflows.json"),
-			ExecutionTimeFile:  filepath.Join(tmp, "execution-time.json"),
-		}, kube, kueuefake.NewSimpleClientset(), jobsetfake.NewSimpleClientset(), nil, infraLog, wfLog, execLog)
+		cfg := baseCfg
+		cfg.Interval = 30 * time.Second
+		s := newTestScraper(t, cfg, kube, nil, nil)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -497,38 +453,18 @@ func TestNodeAffinityGtLtValidationAndScraperRunFailure(t *testing.T) {
 
 	// 4. Positive end-to-end Scraper.Run with allowlisted Gt key succeeds cleanly.
 	t.Run("scraper-succeeds-when-Gt-key-allowlisted", func(t *testing.T) {
-		tmp := t.TempDir()
-		infraLog, _ := NewJSONEventLog(filepath.Join(tmp, "infra.json"))
-		wfLog, _ := NewJSONEventLog(filepath.Join(tmp, "workflows.json"))
-		execLog, _ := NewJSONEventLog(filepath.Join(tmp, "execution-time.json"))
-		defer func() {
-			_ = infraLog.Close()
-			_ = wfLog.Close()
-			_ = execLog.Close()
-		}()
-
+		cfg := baseCfg
+		cfg.AllowPlainLabels = []string{"hw.example.com/gpu-gen"}
 		kube := kubefake.NewSimpleClientset(makeGtJob("gt-job-ok", "hw.example.com/gpu-gen", corev1.NodeSelectorOpGt, "7"))
-		s := NewScraper(Config{
-			Interval:           5 * time.Second,
-			HashNames:          true,
-			FullAnonymization:  true,
-			HashAllLabels:      true,
-			HashLabelKeys:      true,
-			AllowPlainLabels:   []string{"hw.example.com/gpu-gen"},
-			HashSalt:           salt,
-			DisableKueueConfig: true,
-			InfraFile:          filepath.Join(tmp, "infra.json"),
-			WorkflowsFile:      filepath.Join(tmp, "workflows.json"),
-			ExecutionTimeFile:  filepath.Join(tmp, "execution-time.json"),
-		}, kube, kueuefake.NewSimpleClientset(), jobsetfake.NewSimpleClientset(), nil, infraLog, wfLog, execLog)
+		s := newTestScraper(t, cfg, kube, nil, nil)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 		if err := s.Run(ctx); err != nil {
 			t.Fatalf("Scraper.Run with allowlisted Gt key failed: %v", err)
 		}
-		if wfLog.Count() != 1 {
-			t.Fatalf("expected 1 workflow event written, got %d", wfLog.Count())
+		if s.workflowsLog.Count() != 1 {
+			t.Fatalf("expected 1 workflow event written, got %d", s.workflowsLog.Count())
 		}
 	})
 }

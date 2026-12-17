@@ -15,10 +15,10 @@
 package runner
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"sort"
 	"sync"
@@ -27,97 +27,8 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
-
-type mkInfraEntry struct {
-	TargetWallOffsetSec float64
-	ClusterKey          string
-	Seq                 int
-	Event               ScheduledInfraEvent
-}
-
-type mkInfraHeap []mkInfraEntry
-
-func (h mkInfraHeap) Len() int { return len(h) }
-func (h mkInfraHeap) Less(i, j int) bool {
-	if h[i].TargetWallOffsetSec != h[j].TargetWallOffsetSec {
-		return h[i].TargetWallOffsetSec < h[j].TargetWallOffsetSec
-	}
-	if h[i].ClusterKey != h[j].ClusterKey {
-		return h[i].ClusterKey < h[j].ClusterKey
-	}
-	return h[i].Seq < h[j].Seq
-}
-func (h mkInfraHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *mkInfraHeap) Push(x any)   { *h = append(*h, x.(mkInfraEntry)) }
-func (h *mkInfraHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
-}
-
-type mkDeleteEntry struct {
-	TargetWallOffsetSec float64
-	ClusterKey          string
-	Seq                 int
-	Event               ScheduledWorkflowDeletion
-}
-
-type mkDeleteHeap []mkDeleteEntry
-
-func (h mkDeleteHeap) Len() int { return len(h) }
-func (h mkDeleteHeap) Less(i, j int) bool {
-	if h[i].TargetWallOffsetSec != h[j].TargetWallOffsetSec {
-		return h[i].TargetWallOffsetSec < h[j].TargetWallOffsetSec
-	}
-	if h[i].ClusterKey != h[j].ClusterKey {
-		return h[i].ClusterKey < h[j].ClusterKey
-	}
-	return h[i].Seq < h[j].Seq
-}
-func (h mkDeleteHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *mkDeleteHeap) Push(x any)   { *h = append(*h, x.(mkDeleteEntry)) }
-func (h *mkDeleteHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
-}
-
-type clusterQueueTrackers struct {
-	LQToCQ      map[[2]string]string
-	CQToCohort  map[string]string
-	CQToFlavors map[string]map[string]bool
-}
-
-func buildQueueTrackers(bundle *ScenarioBundle) *clusterQueueTrackers {
-	qt := &clusterQueueTrackers{
-		LQToCQ:      make(map[[2]string]string),
-		CQToCohort:  make(map[string]string),
-		CQToFlavors: make(map[string]map[string]bool),
-	}
-	for _, doc := range bundle.PrereqAndQueueDocs {
-		meta := asMap(doc["metadata"])
-		name := asString(meta["name"])
-		if name == "" {
-			continue
-		}
-		switch asString(doc["kind"]) {
-		case "LocalQueue":
-			ns := asString(meta["namespace"])
-			if ns == "" {
-				ns = "default"
-			}
-			qt.LQToCQ[[2]string{ns, name}] = asString(asMap(doc["spec"])["clusterQueue"])
-		case "ClusterQueue":
-			qt.CQToCohort[name], qt.CQToFlavors[name] = ExtractCQFlavorsAndCohort(doc)
-		}
-	}
-	return qt
-}
 
 // clusterProgress tracks workload completion for one MultiKueue chamber.
 type clusterProgress struct {
@@ -322,13 +233,13 @@ func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, nam
 		wk := [2]string{ns, name}
 		res.Present[wk] = true
 
-		finCond := findCondition(wl, "Finished")
+		finCond := schema.GetCondition(wl, "Finished")
 		finTrue := finCond != nil && asString(finCond["status"]) == "True"
 		finSucceeded := finTrue && asString(finCond["reason"]) == "Succeeded"
 		specActive, hasActive := asMap(wl["spec"])["active"].(bool)
-		isDeactivated := hasActive && !specActive && !hasConditionTrue(wl, "Admitted")
+		isDeactivated := hasActive && !specActive && !schema.HasConditionTrue(wl, "Admitted")
 		isGroupWL := asString(asMap(meta["annotations"])["kueue.x-k8s.io/is-group-workload"]) == "true"
-		isEvictedOrPreempted := hasConditionTrue(wl, "Evicted") || hasConditionTrue(wl, "Preempted")
+		isEvictedOrPreempted := schema.HasConditionTrue(wl, "Evicted") || schema.HasConditionTrue(wl, "Preempted")
 
 		if isEvictedOrPreempted && !finSucceeded {
 			res.Evicted[wk] = true
@@ -430,9 +341,9 @@ type multiKueueReplaySession struct {
 	chambers              map[string]*chamber.ChamberManager
 	allWorkloadNamespaces []string
 
-	createHeaps  map[string]*workflowHeap
-	infraHeap    mkInfraHeap
-	deleteHeap   mkDeleteHeap
+	createHeaps  map[string]*minHeap[ScheduledWorkflow]
+	infraHeap    *minHeap[mkHeapEntry[ScheduledInfraEvent]]
+	deleteHeap   *minHeap[mkHeapEntry[ScheduledWorkflowDeletion]]
 	queueTracker map[string]*clusterQueueTrackers
 	progress     map[string]*clusterProgress
 	anyFinite    bool
@@ -505,7 +416,7 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		mgrT0ParentBySynthetic:       make(map[[2]string][2]string),
 		bundles:                      make(map[string]*ScenarioBundle),
 		chambers:                     make(map[string]*chamber.ChamberManager),
-		createHeaps:                  make(map[string]*workflowHeap),
+		createHeaps:                  make(map[string]*minHeap[ScheduledWorkflow]),
 		queueTracker:                 make(map[string]*clusterQueueTrackers),
 		progress:                     make(map[string]*clusterProgress),
 		initialWLByKey:               make(map[string]map[[2]string]InitialWorkloadPodGroup),
@@ -567,21 +478,22 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		s.chambers[w] = wm
 	}
 	allNSSet := make(map[string]bool)
+	var infraEntries []mkHeapEntry[ScheduledInfraEvent]
+	var deleteEntries []mkHeapEntry[ScheduledWorkflowDeletion]
 	for _, nb := range mkBundle.ClusterBundles() {
 		key, b := nb.ClusterKey, nb.Bundle
 		s.bundles[key] = b
 		for _, ns := range b.WorkloadNamespaces {
 			allNSSet[ns] = true
 		}
-		wh := append(workflowHeap(nil), b.ScheduledWorkflows...)
-		heap.Init(&wh)
-		s.createHeaps[key] = &wh
-		s.totalPlanned += len(wh)
+		wh := newMinHeap(b.ScheduledWorkflows, lessScheduledWorkflow)
+		s.createHeaps[key] = wh
+		s.totalPlanned += wh.Len()
 		for _, ie := range b.ScheduledInfraEvents {
-			s.infraHeap = append(s.infraHeap, mkInfraEntry{TargetWallOffsetSec: ie.TargetWallOffsetSec, ClusterKey: key, Seq: ie.Seq, Event: ie})
+			infraEntries = append(infraEntries, mkHeapEntry[ScheduledInfraEvent]{TargetWallOffsetSec: ie.TargetWallOffsetSec, ClusterKey: key, Seq: ie.Seq, Event: ie})
 		}
 		for _, de := range b.ScheduledWorkflowDeletions {
-			s.deleteHeap = append(s.deleteHeap, mkDeleteEntry{TargetWallOffsetSec: de.TargetWallOffsetSec, ClusterKey: key, Seq: de.Seq, Event: de})
+			deleteEntries = append(deleteEntries, mkHeapEntry[ScheduledWorkflowDeletion]{TargetWallOffsetSec: de.TargetWallOffsetSec, ClusterKey: key, Seq: de.Seq, Event: de})
 		}
 		s.queueTracker[key] = buildQueueTrackers(b)
 		finInit := opts.FiniteInitialWorkloadKeys[key]
@@ -660,22 +572,18 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		initAlloc := make(map[string]map[string]float64)
 		liveAlloc := make(map[string]map[string]float64)
 		for _, nd := range b.Nodes {
-			if nName := metaName(nd); nName != "" {
+			if nName := schema.MetaName(nd); nName != "" {
 				if nAlloc := ExtractNodeAlloc(nd); len(nAlloc) > 0 {
 					initAlloc[nName] = nAlloc
-					cp := make(map[string]float64, len(nAlloc))
-					for rk, rv := range nAlloc {
-						cp[rk] = rv
-					}
-					liveAlloc[nName] = cp
+					liveAlloc[nName] = maps.Clone(nAlloc)
 				}
 			}
 		}
 		s.initialNodeAlloc[key] = initAlloc
 		s.liveNodeAlloc[key] = liveAlloc
 	}
-	heap.Init(&s.infraHeap)
-	heap.Init(&s.deleteHeap)
+	s.infraHeap = newMinHeap(infraEntries, lessMKEntry[ScheduledInfraEvent])
+	s.deleteHeap = newMinHeap(deleteEntries, lessMKEntry[ScheduledWorkflowDeletion])
 	s.allWorkloadNamespaces = sortedMapKeys(allNSSet)
 	_, t0Pods := countT0WorkloadsAndPods(mkBundle, opts.T0State)
 	s.totalPodsSubmitted = t0Pods

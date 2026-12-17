@@ -252,12 +252,12 @@ func resolveWorkflowExecDuration(
 	incarnationIndex int,
 	parentJobSetName, pgName string,
 ) (float64, bool, bool, error) {
-	existingPodAnn, hasExplicit := extractExistingPodExecSeconds(rawObj)
+	existingPodAnn, hasExplicit := schema.ExtractExistingPodExecSeconds(rawObj)
 	fallbackDur := defaultExecSec
 	if hasExplicit && existingPodAnn > 0 {
 		fallbackDur = existingPodAnn
 	}
-	wfTrueDur, wfMult := extractWorkflowTrueDurationAndMultiplier(rawObj)
+	wfTrueDur, wfMult := schema.ExtractWorkflowTrueDurationAndMultiplier(rawObj)
 	durOpts := &schema.ResolveDurationOptions{
 		InterruptedDurationMultiplier: interruptedMult,
 		InterruptedDurationOverride:   interruptedOverride,

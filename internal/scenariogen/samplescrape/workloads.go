@@ -294,11 +294,7 @@ func BuildWorkloads() ([]common.OrderedObj, []common.OrderedObj, []WorkloadSpec,
 
 	wfEvents := make([]common.OrderedObj, 0, len(specs))
 	execEvents := make([]common.OrderedObj, 0, len(specs)*2)
-	res := common.Obj(
-		common.K("cpu", strconv.Itoa(PodCPURequest)),
-		common.K("memory", fmt.Sprintf("%dGi", PodMemGiRequest)),
-		common.K("google.com/tpu", strconv.Itoa(TPUsPerNode)),
-	)
+	res := common.MakeResourceMap(PodCPURequest, PodMemGiRequest, TPUsPerNode)
 
 	for i, r := range specs {
 		idx := i + 1
@@ -370,23 +366,13 @@ func BuildWorkloads() ([]common.OrderedObj, []common.OrderedObj, []WorkloadSpec,
 										)),
 										common.K("annotations", tasAnns.Clone()),
 									)),
-									common.K("spec", common.Obj(
-										common.K("restartPolicy", "Never"),
-										common.K("nodeSelector", common.Obj(
-											common.K("cloud.google.com/gke-tpu-accelerator", "tpu7x"),
-										)),
-										common.K("tolerations", []common.OrderedObj{common.KWOKFakeToleration()}),
-										common.K("containers", []common.OrderedObj{
-											common.Obj(
-												common.K("name", "tpu-worker"),
-												common.K("image", "registry.k8s.io/pause:3.10"),
-												common.K("resources", common.Obj(
-													common.K("requests", res.Clone()),
-													common.K("limits", res.Clone()),
-												)),
-											),
-										}),
-									)),
+									common.K("spec", common.MakeKWOKPodSpec(common.PodSpecOptions{
+										RestartPolicy:   "Never",
+										NodeSelector:    common.Obj(common.K("cloud.google.com/gke-tpu-accelerator", "tpu7x")),
+										NodeSelectorPos: common.NodeSelectorBeforeTolerations,
+										ContainerName:   "tpu-worker",
+										Resources:       res,
+									})),
 								)),
 							)),
 						)),
@@ -394,57 +380,24 @@ func BuildWorkloads() ([]common.OrderedObj, []common.OrderedObj, []WorkloadSpec,
 				}),
 			)),
 		)
-		wfEvents = append(wfEvents, common.Obj(
-			common.K("timestamp", arrTS),
-			common.K("eventType", "New"),
-			common.K("workloadState", "NotAdmitted"),
-			common.K("payload", common.Obj(
-				common.K("objectKind", "JobSet"),
-				common.K("name", name),
-				common.K("namespace", q.Namespace),
-				common.K("creationTime", arrTS),
-				common.K("localQueueName", LocalQueueName),
-				common.K("object", jobsetObj),
-			)),
-		))
-
-		baseExec := common.Obj(
-			common.K("workloadName", wlName),
-			common.K("namespace", q.Namespace),
-			common.K("ownerKind", "JobSet"),
-			common.K("ownerName", name),
-			common.K("ownerAPIVersion", "jobset.x-k8s.io/v1alpha2"),
-			common.K("localQueueName", LocalQueueName),
-			common.K("clusterQueueName", q.Name),
-			common.K("priority", PriorityValue[r.Priority]),
-			common.K("priorityClassName", r.Priority),
-			common.K("creationTime", arrTS),
-			common.K("admittedTime", arrTS),
-		)
-
-		admPayload := baseExec.Clone()
-		admPayload.Set("preempted", false)
-		admPayload.Set("reason", "Admitted")
-		execEvents = append(execEvents, common.Obj(
-			common.K("timestamp", arrTS),
-			common.K("eventType", "Admitted"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", admPayload),
-		))
-
-		fullPayload := common.Obj(common.K("executionType", "Full"))
-		fullPayload.Merge(baseExec)
-		fullPayload.Set("endTime", endTS)
-		fullPayload.Set("executionDurationSeconds", common.PyFloat(float64(r.Duration)))
-		fullPayload.Set("executionDuration", FmtDuration(r.Duration))
-		fullPayload.Set("preempted", false)
-		fullPayload.Set("reason", "Succeeded")
-		execEvents = append(execEvents, common.Obj(
-			common.K("timestamp", endTS),
-			common.K("eventType", "FullExecution"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", fullPayload),
-		))
+		wfEvents = append(wfEvents, common.MakeWorkflowEvent(arrTS, "New", "NotAdmitted", jobsetObj))
+		execEvents = append(execEvents, common.MakeAdmittedAndCompletedExecEvents(common.ExecPairOptions{
+			WorkloadName:           wlName,
+			Namespace:              q.Namespace,
+			OwnerKind:              "JobSet",
+			OwnerName:              name,
+			OwnerAPIVersion:        "jobset.x-k8s.io/v1alpha2",
+			LocalQueueName:         LocalQueueName,
+			ClusterQueueName:       q.Name,
+			Priority:               common.IntPtr(PriorityValue[r.Priority]),
+			PriorityClassName:      r.Priority,
+			CreationTime:           arrTS,
+			AdmittedTime:           arrTS,
+			EndTime:                endTS,
+			DurationSec:            float64(r.Duration),
+			DurationStr:            FmtDuration(r.Duration),
+			IncludePreemptedReason: true,
+		})...)
 	}
 
 	return wfEvents, execEvents, specs, nil

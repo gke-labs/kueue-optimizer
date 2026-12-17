@@ -25,10 +25,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -70,21 +72,7 @@ func sanitizeRegistryTag(raw string) string {
 
 // ProbeRegistryReady checks GET <baseURL>/v2/ bypassing any ambient HTTP proxy.
 func ProbeRegistryReady(ctx context.Context, baseURL string, timeout time.Duration) bool {
-	if timeout <= 0 {
-		timeout = 1500 * time.Millisecond
-	}
-	client := noProxyHTTPClient(timeout)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/v2/", nil)
-	if err != nil {
-		return false
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	return probeHTTPReady(ctx, baseURL, "/v2/", timeout)
 }
 
 // FetchRegistryManifestDigest queries HEAD <baseURL>/v2/<repo>/manifests/<tag> and returns Docker-Content-Digest.
@@ -153,7 +141,7 @@ func ListRegistryImages(ctx context.Context, baseURL, displayHost string) ([]Reg
 				}
 			}
 		}
-		sort.Strings(tags)
+		slices.Sort(tags)
 		for _, t := range tags {
 			digest, _ := FetchRegistryManifestDigest(ctx, cleanBase, repo, t)
 			ref := fmt.Sprintf("%s/%s:%s", displayHost, repo, t)
@@ -201,6 +189,88 @@ func (m *ChamberManager) registryBaseURL() string {
 	return fmt.Sprintf("http://127.0.0.1:%d", m.RegistryPort)
 }
 
+func assignRegistryPortsFromServices(svcList *corev1.ServiceList, mgrs []*ChamberManager, warnOnReassign bool) error {
+	targetNS := make(map[string]bool, len(mgrs))
+	for _, m := range mgrs {
+		targetNS[m.ChamberNamespace] = true
+	}
+
+	occupiedPorts := map[int]string{}
+	ownPorts := map[string]int{}
+	for _, svc := range svcList.Items {
+		for _, p := range svc.Spec.Ports {
+			if p.NodePort <= 0 {
+				continue
+			}
+			np := int(p.NodePort)
+			if targetNS[svc.Namespace] && svc.Name == "kwok-registry" {
+				ownPorts[svc.Namespace] = np
+			} else {
+				occupiedPorts[np] = fmt.Sprintf("%s/%s", svc.Namespace, svc.Name)
+			}
+		}
+	}
+
+	const span = schema.NodePortMax - schema.NodePortMin + 1
+	reserved := make(map[int]bool, len(occupiedPorts)+len(ownPorts))
+	for p := range occupiedPorts {
+		reserved[p] = true
+	}
+	for _, p := range ownPorts {
+		reserved[p] = true
+	}
+
+	for _, mgr := range mgrs {
+		var chosen int
+		if existing, ok := ownPorts[mgr.ChamberNamespace]; ok {
+			chosen = existing
+		} else {
+			cand := mgr.RegistryPort
+			if !reserved[cand] {
+				chosen = cand
+			} else {
+				holder := occupiedPorts[cand]
+				if mgr.explicitRegistryPort != nil {
+					if warnOnReassign {
+						return fmt.Errorf(
+							"requested --registry-port %d is already allocated by Service %q; choose an unused NodePort in %d..%d or tear down that chamber first",
+							cand, holder, schema.NodePortMin, schema.NodePortMax,
+						)
+					}
+					if holder == "" {
+						holder = "another federation chamber"
+					}
+					return fmt.Errorf("requested registry NodePort %d for chamber %q is already in use by %q", cand, mgr.ChamberNamespace, holder)
+				}
+				chosen = -1
+				for offset := 1; offset < span; offset++ {
+					probe := schema.NodePortMin + ((cand - schema.NodePortMin + offset) % span)
+					if !reserved[probe] {
+						chosen = probe
+						break
+					}
+				}
+				if chosen < 0 {
+					return fmt.Errorf("no free Kubernetes NodePorts available in %d..%d for chamber %q", schema.NodePortMin, schema.NodePortMax, mgr.ChamberNamespace)
+				}
+				if warnOnReassign {
+					fmt.Fprintf(
+						os.Stderr,
+						"    Note: NodePort %d is in use by '%s'; selected free per-chamber registry NodePort %d for '%s'.\n",
+						cand, holder, chosen, mgr.ChamberNamespace,
+					)
+				}
+			}
+			reserved[chosen] = true
+		}
+		mgr.mu.Lock()
+		mgr.RegistryPort = chosen
+		mgr.registryPortResolved = true
+		mgr.mu.Unlock()
+	}
+	return nil
+}
+
 // ResolveClusterRegistryPort inspects all host Services to reuse an existing kwok-registry NodePort
 // or linear-probe a collision-free NodePort in 30000..32767.
 func (m *ChamberManager) ResolveClusterRegistryPort(ctx context.Context, checkCluster bool) (int, error) {
@@ -219,59 +289,10 @@ func (m *ChamberManager) ResolveClusterRegistryPort(ctx context.Context, checkCl
 		fmt.Fprintf(os.Stderr, "WARN: Could not list host cluster Services to check NodePort collisions (keeping registry port %d): %v\n", m.RegistryPort, err)
 		return m.RegistryPort, nil
 	}
-
-	otherUsed := make(map[int]string)
-	for _, svc := range svcList.Items {
-		for _, p := range svc.Spec.Ports {
-			if p.NodePort <= 0 {
-				continue
-			}
-			np := int(p.NodePort)
-			if svc.Namespace == m.ChamberNamespace && svc.Name == "kwok-registry" {
-				m.mu.Lock()
-				m.RegistryPort = np
-				m.registryPortResolved = true
-				m.mu.Unlock()
-				return np, nil
-			}
-			otherUsed[np] = fmt.Sprintf("%s/%s", svc.Namespace, svc.Name)
-		}
+	if err := assignRegistryPortsFromServices(svcList, []*ChamberManager{m}, true); err != nil {
+		return 0, err
 	}
-
-	if _, conflict := otherUsed[m.RegistryPort]; !conflict {
-		m.mu.Lock()
-		m.registryPortResolved = true
-		m.mu.Unlock()
-		return m.RegistryPort, nil
-	}
-
-	if m.explicitRegistryPort != nil {
-		holder := otherUsed[m.RegistryPort]
-		return 0, fmt.Errorf(
-			"requested --registry-port %d is already allocated by Service %q; choose an unused NodePort in %d..%d or tear down that chamber first",
-			m.RegistryPort, holder, schema.NodePortMin, schema.NodePortMax,
-		)
-	}
-
-	prevPort := m.RegistryPort
-	holder := otherUsed[prevPort]
-	span := schema.NodePortMax - schema.NodePortMin + 1
-	for offset := 1; offset < span; offset++ {
-		cand := schema.NodePortMin + ((prevPort - schema.NodePortMin + offset) % span)
-		if _, taken := otherUsed[cand]; !taken {
-			m.mu.Lock()
-			m.RegistryPort = cand
-			m.registryPortResolved = true
-			m.mu.Unlock()
-			fmt.Fprintf(
-				os.Stderr,
-				"    Note: NodePort %d is in use by '%s'; selected free per-chamber registry NodePort %d for '%s'.\n",
-				prevPort, holder, cand, m.ChamberNamespace,
-			)
-			return cand, nil
-		}
-	}
-	return 0, fmt.Errorf("no free Kubernetes NodePorts available in %d..%d", schema.NodePortMin, schema.NodePortMax)
+	return m.RegistryPort, nil
 }
 
 // StageRegistryOnly deploys Namespace + per-chamber in-memory kwok-registry before full rollout and connects PF.
@@ -364,72 +385,29 @@ func (m *ChamberManager) EnsureRegistryConnection(ctx context.Context, timeout t
 		m.registryPFPort = 0
 	}
 
-	if !k8sclient.WaitLocalhostPortFree(ctx, m.RegistryPort, 1500*time.Millisecond) {
-		return "", fmt.Errorf(
+	pf, err := m.connectFixedPortForwardLocked(
+		ctx,
+		"kwok-registry", m.RegistryPort, 5000,
+		timeout, 10*time.Second,
+		fmt.Sprintf(
 			"local port 127.0.0.1:%d is already in use by another process/chamber; refusing to connect to an unverified registry for namespace %q",
 			m.RegistryPort, m.ChamberNamespace,
-		)
-	}
-
-	host, err := m.EnsureHostClient()
+		),
+		fmt.Sprintf("registry /v2/ probe failed on 127.0.0.1:%d", m.RegistryPort),
+		fmt.Sprintf("per-chamber registry svc/kwok-registry in namespace %q on localhost:%d", m.ChamberNamespace, m.RegistryPort),
+		func(_ *k8sclient.ServicePortForward, deadline time.Time) (bool, func(), error) {
+			ready, pErr := probeUntilReady(ctx, deadline, 10, 300*time.Millisecond, func() bool {
+				return ProbeRegistryReady(ctx, m.registryBaseURL(), 1500*time.Millisecond)
+			})
+			return ready, nil, pErr
+		},
+	)
 	if err != nil {
 		return "", err
 	}
-
-	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			break
-		}
-		pfCtx, pfCancel := context.WithTimeout(ctx, min(10*time.Second, rem))
-		pf, pfErr := host.PortForwardService(pfCtx, m.ChamberNamespace, "kwok-registry", m.RegistryPort, 5000)
-		pfCancel()
-		if pfErr != nil {
-			lastErr = pfErr
-		} else {
-			ready := false
-			for probe := 0; probe < 10 && time.Now().Before(deadline); probe++ {
-				if ProbeRegistryReady(ctx, m.registryBaseURL(), 1500*time.Millisecond) {
-					ready = true
-					break
-				}
-				timer := time.NewTimer(300 * time.Millisecond)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					pf.Close()
-					return "", ctx.Err()
-				case <-timer.C:
-				}
-			}
-			if ready {
-				m.registryPF = pf
-				m.registryPFPort = pf.LocalPort()
-				return fmt.Sprintf("localhost:%d", m.RegistryPort), nil
-			}
-			pf.Close()
-			lastErr = fmt.Errorf("registry /v2/ probe failed on 127.0.0.1:%d", m.RegistryPort)
-		}
-		if time.Now().After(deadline) {
-			break
-		}
-		timer := time.NewTimer(500 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", ctx.Err()
-		case <-timer.C:
-		}
-	}
-	return "", fmt.Errorf(
-		"timed out waiting to connect to per-chamber registry svc/kwok-registry in namespace %q on localhost:%d: %v",
-		m.ChamberNamespace, m.RegistryPort, lastErr,
-	)
+	m.registryPF = pf
+	m.registryPFPort = pf.LocalPort()
+	return fmt.Sprintf("localhost:%d", m.RegistryPort), nil
 }
 
 func (m *ChamberManager) ensureRegistryStagedOrConnected(ctx context.Context, stageIfNeeded bool) error {

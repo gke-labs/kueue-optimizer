@@ -26,38 +26,23 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
-	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestPodRelistAfter410ReconcilesStandaloneDeletionAndRecreate(t *testing.T) {
 	t0 := time.Date(2026, 11, 25, 7, 53, 14, 0, time.UTC)
 
 	mkStandaloneRunningPod := func(uid string, created time.Time) *corev1.Pod {
-		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "trainer-0",
-				Namespace:         "ai-lab",
-				UID:               k8stypes.UID(uid),
-				CreationTimestamp: metav1.NewTime(created),
-				Labels: map[string]string{
-					KueueQueueLabel:   "lq-main",
-					KueueManagedLabel: "true",
-				},
-			},
-			Spec: corev1.PodSpec{
-				NodeName:   "node-0",
-				Containers: []corev1.Container{{Name: "c", Image: "pause:3.10"}},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		}
+		return testPod("ai-lab", "trainer-0",
+			withPodUID(uid), withPodCreated(created),
+			withPodLabels(map[string]string{KueueQueueLabel: "lq-main", KueueManagedLabel: "true"}),
+			withPodRunning("node-0"),
+		)
 	}
 
 	tests := []struct {
@@ -87,14 +72,10 @@ func TestPodRelistAfter410ReconcilesStandaloneDeletionAndRecreate(t *testing.T) 
 			pod2 := mkStandaloneRunningPod(tc.uid2, t0.Add(time.Hour+5*time.Second))
 			s.handlePodWatchEventAt(watch.Added, pod2, t0.Add(time.Hour+5*time.Second), false)
 
-			rawWf, err := os.ReadFile(s.cfg.WorkflowsFile)
-			if err != nil {
-				t.Fatalf("read workflows.json: %v", err)
-			}
-			wfEvs := readJSONLines[WorkflowEvent](t, rawWf)
+			wfEvs := readWorkflowEvents(t, s)
 			wantWfTypes := []EventType{EventNew, EventDeleted, EventNew}
 			if len(wfEvs) != len(wantWfTypes) {
-				t.Fatalf("workflows.json got %d events, want %d:\n%s", len(wfEvs), len(wantWfTypes), string(rawWf))
+				t.Fatalf("workflows.json got %d events, want %d: %+v", len(wfEvs), len(wantWfTypes), wfEvs)
 			}
 			for i, want := range wantWfTypes {
 				if wfEvs[i].EventType != want {
@@ -102,14 +83,10 @@ func TestPodRelistAfter410ReconcilesStandaloneDeletionAndRecreate(t *testing.T) 
 				}
 			}
 
-			rawInfra, err := os.ReadFile(s.cfg.InfraFile)
-			if err != nil {
-				t.Fatalf("read infra.json: %v", err)
-			}
-			infEvs := readJSONLines[InfraEvent](t, rawInfra)
+			infEvs := readInfraEvents(t, s)
 			wantInfTypes := []EventType{EventNew, EventDeleted, EventNew}
 			if len(infEvs) != len(wantInfTypes) {
-				t.Fatalf("infra.json got %d events, want %d:\n%s", len(infEvs), len(wantInfTypes), string(rawInfra))
+				t.Fatalf("infra.json got %d events, want %d: %+v", len(infEvs), len(wantInfTypes), infEvs)
 			}
 			for i, want := range wantInfTypes {
 				if infEvs[i].EventType != want {
@@ -125,19 +102,7 @@ func TestStaleListDoesNotOverwriteNewerWatchState(t *testing.T) {
 
 	t.Run("stale Pod list does not resurrect Pod deleted by watch", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		p1 := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            "p1",
-				Namespace:       "ai-lab",
-				UID:             "uid-p1",
-				ResourceVersion: "10",
-			},
-			Spec: corev1.PodSpec{
-				NodeName:   "n1",
-				Containers: []corev1.Container{{Name: "c", Image: "pause:3.10"}},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		}
+		p1 := testPod("ai-lab", "p1", withPodUID("uid-p1"), withPodRV("10"), withPodRunning("n1"))
 
 		// Pod added at t0, then deleted by watch at t0+31s.
 		s.handlePodWatchEventAt(watch.Added, p1, t0, false)
@@ -148,26 +113,16 @@ func TestStaleListDoesNotOverwriteNewerWatchState(t *testing.T) {
 		// Next tick at t0+90s sees empty cluster.
 		s.scrapeScheduledAndRunningPodsWithList(context.Background(), t0.Add(90*time.Second), []corev1.Pod{})
 
-		rawInfra, err := os.ReadFile(s.cfg.InfraFile)
-		if err != nil {
-			t.Fatalf("read infra.json: %v", err)
-		}
-		evs := readJSONLines[InfraEvent](t, rawInfra)
+		evs := readInfraEvents(t, s)
 		if len(evs) != 2 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted {
-			t.Fatalf("expected strictly [New, Deleted] for p1, got %d events:\n%s", len(evs), string(rawInfra))
+			t.Fatalf("expected strictly [New, Deleted] for p1, got %d events: %+v", len(evs), evs)
 		}
 	})
 
 	t.Run("stale Node list does not resurrect deleted Node or drop newly watched Node", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		mkNode := func(name, rv string) *corev1.Node {
-			return &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{Name: name, ResourceVersion: rv},
-				Status:     corev1.NodeStatus{Phase: corev1.NodeRunning},
-			}
-		}
-		n1 := mkNode("n1", "10")
-		n2 := mkNode("n2", "12")
+		n1 := testNode("n1", withNodeRV("10"), withNodePhase(corev1.NodeRunning))
+		n2 := testNode("n2", withNodeRV("12"), withNodePhase(corev1.NodeRunning))
 
 		// n1 exists at t0; at t0+31s watch deletes n1 and adds n2.
 		s.handleNodeWatchEventAt(watch.Added, n1, t0)
@@ -180,13 +135,9 @@ func TestStaleListDoesNotOverwriteNewerWatchState(t *testing.T) {
 			"n1": {name: "n1", digest: canonicalDigest(n1Payload), payload: n1Payload},
 		})
 
-		rawInfra, err := os.ReadFile(s.cfg.InfraFile)
-		if err != nil {
-			t.Fatalf("read infra.json: %v", err)
-		}
-		evs := readJSONLines[InfraEvent](t, rawInfra)
+		evs := readInfraEvents(t, s)
 		if len(evs) != 3 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted || evs[2].EventType != EventNew {
-			t.Fatalf("expected strictly [New n1, Deleted n1, New n2], got %d events:\n%s", len(evs), string(rawInfra))
+			t.Fatalf("expected strictly [New n1, Deleted n1, New n2], got %d events: %+v", len(evs), evs)
 		}
 		s.mu.Lock()
 		_, n1Cached := s.infraCache["Node"]["n1"]
@@ -279,16 +230,8 @@ func TestRelistPodsAtEmptyClusterAndUIDReplacement(t *testing.T) {
 	})
 
 	t.Run("same-name Pod UID replacement across 410 gap emits Deleted for old UID and New for new UID", func(t *testing.T) {
-		pod1 := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "ai-lab", UID: "uid-1", ResourceVersion: "10"},
-			Spec:       corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{Name: "c", Image: "pause:3.10"}}},
-			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-		}
-		pod2 := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "ai-lab", UID: "uid-2", ResourceVersion: "25"},
-			Spec:       corev1.PodSpec{NodeName: "n2", Containers: []corev1.Container{{Name: "c", Image: "pause:3.10"}}},
-			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-		}
+		pod1 := testPod("ai-lab", "worker-0", withPodUID("uid-1"), withPodRV("10"), withPodRunning("n1"))
+		pod2 := testPod("ai-lab", "worker-0", withPodUID("uid-2"), withPodRV("25"), withPodRunning("n2"))
 
 		kubeClient := kubefake.NewSimpleClientset()
 		kubeClient.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -307,13 +250,9 @@ func TestRelistPodsAtEmptyClusterAndUIDReplacement(t *testing.T) {
 			t.Fatalf("relistPodsAt failed: %v", err)
 		}
 
-		rawInfra, err := os.ReadFile(s.cfg.InfraFile)
-		if err != nil {
-			t.Fatalf("read infra.json: %v", err)
-		}
-		evs := readJSONLines[InfraEvent](t, rawInfra)
+		evs := readInfraEvents(t, s)
 		if len(evs) != 3 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted || evs[2].EventType != EventNew {
-			t.Fatalf("expected strictly [New(uid-1), Deleted(uid-1), New(uid-2)], got %d events:\n%s", len(evs), string(rawInfra))
+			t.Fatalf("expected strictly [New(uid-1), Deleted(uid-1), New(uid-2)], got %d events: %+v", len(evs), evs)
 		}
 		s.mu.Lock()
 		st := s.podStates["ai-lab/worker-0"]
@@ -358,11 +297,7 @@ func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
 	// 2. scrapeScheduledAndRunningPodsWithList clamps DeletionTime & EventDeleted timestamp >= FirstNoticeTime.
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	sPod := newTestScraper(t, Config{}, nil, nil, nil)
-	runningPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "p-clamp", Namespace: "ai-lab", UID: "p-clamp-uid"},
-		Spec:       corev1.PodSpec{NodeName: "node-0", Containers: []corev1.Container{{Name: "c", Image: "img"}}},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	runningPod := testPod("ai-lab", "p-clamp", withPodUID("p-clamp-uid"), withPodRunning("node-0"))
 	// Pod noticed by watch at t0 + 100ms, then scrape runs with stale now=t0 and prelistedPods=[] (pod deleted).
 	sPod.handlePodWatchEventAt(watch.Added, runningPod, t0.Add(100*time.Millisecond), false)
 	sPod.scrapeScheduledAndRunningPodsWithList(context.Background(), t0.Add(200*time.Millisecond), []corev1.Pod{})
@@ -373,7 +308,7 @@ func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
 	termPod := runningPod.DeepCopy()
 	termPod.Status.Phase = corev1.PodSucceeded
 	sPod2.scrapeScheduledAndRunningPodsWithSnapshot(context.Background(), t0, firstNotice.Add(time.Second), 0, []corev1.Pod{*termPod})
-	podEvs := readJSONLines[InfraEvent](t, mustReadFile(t, sPod2.cfg.InfraFile))
+	podEvs := readInfraEvents(t, sPod2)
 	if len(podEvs) != 2 || podEvs[1].EventType != EventDeleted {
 		t.Fatalf("expected [New, Deleted] for clamped pod, got %+v", podEvs)
 	}
@@ -400,27 +335,17 @@ func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
 	if !sRelist.isPreT0Object(olderObj) {
 		t.Errorf("expected object created 1s before startupTime to be pre-t0")
 	}
-	trackedPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "t0-standalone",
-			Namespace:         "ai-lab",
-			UID:               "t0-sa-uid",
-			CreationTimestamp: metav1.NewTime(t0.Add(-5 * time.Second)),
-			Labels:            map[string]string{KueueQueueLabel: "lq"},
-		},
-		Spec: corev1.PodSpec{
-			SchedulingGates: []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}},
-			Containers:      []corev1.Container{{Name: "c", Image: "img"}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodPending},
-	}
+	trackedPod := testPod("ai-lab", "t0-standalone",
+		withPodUID("t0-sa-uid"), withPodCreated(t0.Add(-5*time.Second)),
+		withPodQueue("lq"), withPodGated(), withPodPhase(corev1.PodPending),
+	)
 	sRelist.handleStandalonePodWorkflowEventAt(watch.Added, trackedPod, t0, true)
 	trackedPodDone := trackedPod.DeepCopy()
 	trackedPodDone.Spec.SchedulingGates = nil
 	trackedPodDone.Status.Phase = corev1.PodSucceeded
 	// Relist with isInitialSync=true MUST still update already-tracked pod to Admitted!
 	sRelist.handleStandalonePodWorkflowEventAt(watch.Added, trackedPodDone, t0.Add(10*time.Second), true)
-	relistWfEvs := readJSONLines[WorkflowEvent](t, mustReadFile(t, sRelist.cfg.WorkflowsFile))
+	relistWfEvs := readWorkflowEvents(t, sRelist)
 	if len(relistWfEvs) != 2 || relistWfEvs[1].EventType != EventUpdate {
 		t.Errorf("expected relist of already-tracked terminal standalone Pod to emit Update, got %+v", relistWfEvs)
 	}
@@ -486,26 +411,17 @@ func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
 		}
 	}
 	sNaN := newTestScraper(t, Config{}, nil, nil, nil)
-	sNaN.handleWorkloadWatchEventAt(watch.Added, &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "wl-nan",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			Annotations: map[string]string{
-				"kueue-optimizer.gke.io/true-execution-time-seconds": "NaN",
-				"kueue-optimizer.gke.io/missing-duration-multiplier": "+Inf",
-			},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "j-nan", Controller: ptr.To(true)}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq"},
-			Conditions: []metav1.Condition{
-				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
-			},
-		},
-	}, t0.Add(time.Second))
-	nanEvs := readJSONLines[ExecutionTimeEvent](t, mustReadFile(t, sNaN.cfg.ExecutionTimeFile))
+	sNaN.handleWorkloadWatchEventAt(watch.Added, testWorkload("ai-lab", "wl-nan",
+		withWlCreated(t0),
+		withWlAnnotations(map[string]string{
+			"kueue-optimizer.gke.io/true-execution-time-seconds": "NaN",
+			"kueue-optimizer.gke.io/missing-duration-multiplier": "+Inf",
+		}),
+		withWlOwner("batch/v1", "Job", "j-nan", true),
+		withWlQueue("lq"),
+		withWlAdmitted("cq", t0.Add(time.Second)),
+	), t0.Add(time.Second))
+	nanEvs := readExecEvents(t, sNaN)
 	if len(nanEvs) != 1 || nanEvs[0].Payload.TrueDurationSeconds != nil || nanEvs[0].Payload.MissingDurationMultiplier != nil {
 		t.Errorf("expected NaN/+Inf annotations ignored and Admitted event emitted cleanly, got %+v", nanEvs)
 	}
@@ -538,19 +454,7 @@ func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
 
 	t.Run("workflow UID replacement emits Deleted+New without leaking old linkMeta or creationTime", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		job1 := &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "reused-job",
-				Namespace:         "ai-lab",
-				UID:               "uid-1",
-				CreationTimestamp: metav1.NewTime(t0),
-				Labels:            map[string]string{KueueQueueLabel: "lq-a"},
-			},
-			Spec: batchv1.JobSpec{
-				Suspend:  ptr.To(false),
-				Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}},
-			},
-		}
+		job1 := testJob("ai-lab", "reused-job", "lq-a", withJobUID("uid-1"), withJobCreated(t0), withJobSuspend(false))
 		s.mu.Lock()
 		s.ownerToWorkload["Job/ai-lab/reused-job"] = "old-wl"
 		s.ownerMultiKueue["Job/ai-lab/reused-job"] = workflowLinkMeta{workloadName: "old-wl", assignedClusterName: "worker-old"}
@@ -563,7 +467,7 @@ func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
 		job2.Spec.Suspend = ptr.To(true)
 		s.handleJobWatchEventAt(watch.Added, job2, t0.Add(30*time.Second), false)
 
-		evs := readJSONLines[WorkflowEvent](t, mustReadFile(t, s.cfg.WorkflowsFile))
+		evs := readWorkflowEvents(t, s)
 		if len(evs) != 3 {
 			t.Fatalf("expected [New(uid-1), Deleted(uid-1), New(uid-2)], got %d: %+v", len(evs), evs)
 		}
@@ -587,20 +491,7 @@ func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
 		s.mu.Unlock()
 
 		mkPod := func(uid string) *corev1.Pod {
-			return &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "web-pod-0",
-					Namespace:         "ai-lab",
-					UID:               k8stypes.UID(uid),
-					CreationTimestamp: metav1.NewTime(t0),
-					OwnerReferences:   []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web-rs", Controller: ptr.To(true)}},
-				},
-				Spec: corev1.PodSpec{
-					NodeName:   "n1",
-					Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}},
-				},
-				Status: corev1.PodStatus{Phase: corev1.PodRunning},
-			}
+			return testPod("ai-lab", "web-pod-0", withPodUID(uid), withPodCreated(t0), withPodOwner("apps/v1", "ReplicaSet", "web-rs", true), withPodRunning("n1"))
 		}
 		s.handlePodWatchEventAt(watch.Added, mkPod("pod-uid-1"), t0, false)
 		s.handlePodWatchEventAt(watch.Added, mkPod("pod-uid-2"), t0.Add(10*time.Second), false)
@@ -616,11 +507,7 @@ func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
 
 	t.Run("handlePodWatchEventAt clamps deletionTime >= firstNoticeTime under clock skew", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "skew-pod", Namespace: "ai-lab", UID: "skew-1", CreationTimestamp: metav1.NewTime(t0)},
-			Spec:       corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}},
-			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-		}
+		pod := testPod("ai-lab", "skew-pod", withPodUID("skew-1"), withPodCreated(t0), withPodRunning("n1"))
 		s.handlePodWatchEventAt(watch.Added, pod, t0, false)
 
 		term := pod.DeepCopy()
@@ -631,7 +518,7 @@ func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
 		}}
 		s.handlePodWatchEventAt(watch.Modified, term, t0.Add(2*time.Second), false)
 
-		evs := readJSONLines[map[string]any](t, mustReadFile(t, s.cfg.InfraFile))
+		evs := readInfraMaps(t, s)
 		delPl := evs[len(evs)-1]["payload"].(map[string]any)
 		if delPl["deletionTime"] != t0.Format(time.RFC3339) {
 			t.Fatalf("expected deletionTime clamped to firstNoticeTime %q, got %v", t0.Format(time.RFC3339), delPl["deletionTime"])
@@ -640,20 +527,11 @@ func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
 
 	t.Run("stale Workload watch.Deleted with mismatched UID does not clobber replacement", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		wlNew := &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "wl-same",
-				Namespace:         "ai-lab",
-				UID:               "uid-new",
-				CreationTimestamp: metav1.NewTime(t0),
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "job-same", Controller: ptr.To(true)}},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
-			Status: kueuev1beta2.WorkloadStatus{
-				Admission:  &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
-				Conditions: []metav1.Condition{{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0)}},
-			},
-		}
+		wlNew := testWorkload("ai-lab", "wl-same",
+			withWlUID("uid-new"), withWlCreated(t0),
+			withWlOwner("batch/v1", "Job", "job-same", true),
+			withWlQueue("lq-a"), withWlAdmitted("cq-a", t0),
+		)
 		s.handleWorkloadWatchEventAt(watch.Added, wlNew, t0)
 		wlStaleDel := wlNew.DeepCopy()
 		wlStaleDel.UID = "uid-old"
@@ -729,18 +607,18 @@ func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
 
 	t.Run("Node heartbeat fast-path suppresses unchanged heartbeats and still emits real updates", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		n := &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{Name: "fast-node", ResourceVersion: "10", Labels: map[string]string{"zone": "a"}},
-			Status: corev1.NodeStatus{
-				Phase:       corev1.NodeRunning,
-				Capacity:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
-				Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
-				Conditions: []corev1.NodeCondition{{
+		n := testNode("fast-node",
+			withNodeRV("10"),
+			withNodeLabels(map[string]string{"zone": "a"}),
+			withNodePhase(corev1.NodeRunning),
+			withNodeResources("cpu", "4"),
+			func(n *corev1.Node) {
+				n.Status.Conditions = []corev1.NodeCondition{{
 					Type: corev1.NodeReady, Status: corev1.ConditionTrue, Reason: "KubeletReady",
 					LastHeartbeatTime: metav1.NewTime(t0), LastTransitionTime: metav1.NewTime(t0),
-				}},
+				}}
 			},
-		}
+		)
 		s.handleNodeWatchEventAt(watch.Added, n, t0)
 		// Heartbeat only changes RV and LastHeartbeatTime -> fast-path skips SanitizeNode/EventUpdate.
 		hb := n.DeepCopy()
@@ -753,7 +631,7 @@ func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
 		cordoned.Spec.Unschedulable = true
 		s.handleNodeWatchEventAt(watch.Modified, cordoned, t0.Add(20*time.Second))
 
-		evs := readJSONLines[map[string]any](t, mustReadFile(t, s.cfg.InfraFile))
+		evs := readInfraMaps(t, s)
 		if len(evs) != 2 || evs[0]["eventType"] != string(EventNew) || evs[1]["eventType"] != string(EventUpdate) {
 			t.Fatalf("expected [New, Update] across heartbeat+cordon, got %d: %+v", len(evs), evs)
 		}

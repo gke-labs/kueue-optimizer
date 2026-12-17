@@ -17,8 +17,10 @@ package metrics
 import (
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -26,7 +28,32 @@ import (
 // MaxTerminalWidth is the maximum rendered terminal table width in columns.
 const MaxTerminalWidth = 120
 
-var wrapTokenRe = regexp.MustCompile(`[^_=\-/:]+[_=\-/:]*`)
+var (
+	wrapTokenRe = regexp.MustCompile(`[^_=\-/:]+[_=\-/:]*`)
+
+	quotaTableHeaders         = []string{"QUOTA SCOPE", "RESOURCE", "P50", "P90", "P99", "AVG", "AVG USED / QUOTA"}
+	waitTimePriorityHeaders   = []string{"PRIORITY CLASS", "P50", "P90", "P99", "AVG", "ADMISSIONS"}
+	evictionsSummaryHeaders   = []string{"CATEGORY", "METRIC", "TOTAL", "DETAILS"}
+	evictionsBreakdownHeaders = []string{"BREAKDOWN TYPE", "LABELS", "COUNT"}
+)
+
+func formatUTCSecondISO(epoch float64) string {
+	return time.Unix(int64(math.Floor(epoch)), 0).UTC().Format("2006-01-02T15:04:05Z")
+}
+
+func validateEpochAndStep(startEpoch, endEpoch, step float64) error {
+	if math.IsNaN(startEpoch) || math.IsInf(startEpoch, 0) ||
+		math.IsNaN(endEpoch) || math.IsInf(endEpoch, 0) {
+		return fmt.Errorf("start_epoch (%v) and end_epoch (%v) must be finite.", startEpoch, endEpoch)
+	}
+	if endEpoch < startEpoch {
+		return fmt.Errorf("end_epoch (%v) must be >= start_epoch (%v).", endEpoch, startEpoch)
+	}
+	if math.IsNaN(step) || math.IsInf(step, 0) || step <= 0.0 {
+		return fmt.Errorf("step (%v) must be finite and > 0.", step)
+	}
+	return nil
+}
 
 // FormatHistogramResetWarning formats a concise multi-series counter-reset warning line
 // for 2-snapshot histogram queries.
@@ -34,11 +61,7 @@ func FormatHistogramResetWarning(warnings []string, subject string) string {
 	if subject == "" {
 		subject = "histogram series"
 	}
-	limit := len(warnings)
-	if limit > 3 {
-		limit = 3
-	}
-	preview := strings.Join(warnings[:limit], ", ")
+	preview := strings.Join(warnings[:min(len(warnings), 3)], ", ")
 	more := ""
 	if len(warnings) > 3 {
 		more = ", ..."
@@ -68,13 +91,37 @@ func sliceRunes(s string, width int) []string {
 	runes := []rune(s)
 	out := make([]string, 0, (len(runes)+width-1)/width)
 	for i := 0; i < len(runes); i += width {
-		end := i + width
-		if end > len(runes) {
-			end = len(runes)
-		}
-		out = append(out, string(runes[i:end]))
+		out = append(out, string(runes[i:min(i+width, len(runes))]))
 	}
 	return out
+}
+
+func packDelimitedParts(parts []string, width int) []string {
+	var lines []string
+	cur := ""
+	for _, part := range parts {
+		candidate := part
+		if cur != "" {
+			candidate = cur + " " + part
+		}
+		if runeLen(candidate) <= width {
+			cur = candidate
+		} else {
+			if cur != "" {
+				lines = append(lines, wrapSingleLine(cur, width)...)
+			}
+			if runeLen(part) <= width {
+				cur = part
+			} else {
+				lines = append(lines, wrapSingleLine(part, width)...)
+				cur = ""
+			}
+		}
+	}
+	if cur != "" {
+		lines = append(lines, wrapSingleLine(cur, width)...)
+	}
+	return lines
 }
 
 func wrapSingleLine(line string, width int) []string {
@@ -84,76 +131,21 @@ func wrapSingleLine(line string, width int) []string {
 
 	// 1. Prefer wrapping comma-separated lists (e.g. labels or buckets "<=1s:5, <=10s:2").
 	if strings.Contains(line, ", ") {
-		rawParts := strings.Split(line, ", ")
-		parts := make([]string, len(rawParts))
-		for i, p := range rawParts {
-			if i < len(rawParts)-1 {
-				parts[i] = p + ","
-			} else {
-				parts[i] = p
-			}
+		parts := strings.Split(line, ", ")
+		for i := 0; i < len(parts)-1; i++ {
+			parts[i] += ","
 		}
-		var lines []string
-		cur := ""
-		for _, part := range parts {
-			candidate := part
-			if cur != "" {
-				candidate = cur + " " + part
-			}
-			if runeLen(candidate) <= width {
-				cur = candidate
-			} else {
-				if cur != "" {
-					lines = append(lines, wrapSingleLine(cur, width)...)
-				}
-				if runeLen(part) <= width {
-					cur = part
-				} else {
-					lines = append(lines, wrapSingleLine(part, width)...)
-					cur = ""
-				}
-			}
-		}
-		if cur != "" {
-			lines = append(lines, wrapSingleLine(cur, width)...)
-		}
-		return lines
+		return packDelimitedParts(parts, width)
 	}
 
 	// 2. Next prefer wrapping on spaces (e.g. SECTION names like "ClusterQueue Resources (Optional)").
 	if strings.Contains(line, " ") {
-		words := strings.Split(line, " ")
-		var lines []string
-		cur := ""
-		for _, word := range words {
-			candidate := word
-			if cur != "" {
-				candidate = cur + " " + word
-			}
-			if runeLen(candidate) <= width {
-				cur = candidate
-			} else {
-				if cur != "" {
-					lines = append(lines, wrapSingleLine(cur, width)...)
-				}
-				if runeLen(word) <= width {
-					cur = word
-				} else {
-					lines = append(lines, wrapSingleLine(word, width)...)
-					cur = ""
-				}
-			}
-		}
-		if cur != "" {
-			lines = append(lines, wrapSingleLine(cur, width)...)
-		}
-		return lines
+		return packDelimitedParts(strings.Split(line, " "), width)
 	}
 
 	// 3. Next wrap on identifier/label delimiters (_, =, -, /, :) so metric names
 	//    and key=value pairs break cleanly at token boundaries (e.g. "checks_wait_").
-	tokens := wrapTokenRe.FindAllString(line, -1)
-	if len(tokens) > 1 {
+	if tokens := wrapTokenRe.FindAllString(line, -1); len(tokens) > 1 {
 		var lines []string
 		cur := ""
 		for _, tok := range tokens {
@@ -214,10 +206,7 @@ func RenderTable(headers []string, rows [][]string, maxWidth int) string {
 	}
 	numCols := len(headers)
 	borderOverhead := 2 + 3*(numCols-1)
-	availableWidth := maxWidth - borderOverhead
-	if minAvail := numCols * 4; availableWidth < minAvail {
-		availableWidth = minAvail
-	}
+	availableWidth := max(maxWidth-borderOverhead, numCols*4)
 
 	cellAt := func(row []string, idx int) string {
 		if idx < len(row) {
@@ -228,19 +217,15 @@ func RenderTable(headers []string, rows [][]string, maxWidth int) string {
 
 	computeActualWidths := func(limits []int) []int {
 		widths := make([]int, numCols)
-		for i := 0; i < numCols; i++ {
+		for i := range numCols {
 			for _, ln := range WrapCell(headers[i], limits[i]) {
-				if rl := runeLen(ln); rl > widths[i] {
-					widths[i] = rl
-				}
+				widths[i] = max(widths[i], runeLen(ln))
 			}
 		}
 		for _, row := range rows {
-			for i := 0; i < numCols; i++ {
+			for i := range numCols {
 				for _, ln := range WrapCell(cellAt(row, i), limits[i]) {
-					if rl := runeLen(ln); rl > widths[i] {
-						widths[i] = rl
-					}
+					widths[i] = max(widths[i], runeLen(ln))
 				}
 			}
 		}
@@ -251,18 +236,14 @@ func RenderTable(headers []string, rows [][]string, maxWidth int) string {
 	headerLineMax := make([]int, numCols)
 	for i, h := range headers {
 		for _, ln := range splitLines(h) {
-			if rl := runeLen(ln); rl > headerLineMax[i] {
-				headerLineMax[i] = rl
-			}
+			headerLineMax[i] = max(headerLineMax[i], runeLen(ln))
 		}
 		naturalWidths[i] = headerLineMax[i]
 	}
 	for _, row := range rows {
-		for idx := 0; idx < numCols; idx++ {
+		for idx := range numCols {
 			for _, ln := range splitLines(cellAt(row, idx)) {
-				if rl := runeLen(ln); rl > naturalWidths[idx] {
-					naturalWidths[idx] = rl
-				}
+				naturalWidths[idx] = max(naturalWidths[idx], runeLen(ln))
 			}
 		}
 	}
@@ -284,38 +265,28 @@ func RenderTable(headers []string, rows [][]string, maxWidth int) string {
 
 	// Protect compact columns (<= 12 chars) from wrapping, iteratively shrinking the widest column.
 	minWidths := make([]int, numCols)
-	for i := 0; i < numCols; i++ {
+	for i := range numCols {
 		if naturalWidths[i] <= 12 {
 			minWidths[i] = colWidths[i]
 		} else {
-			mw := headerLineMax[i]
-			if mw > 14 {
-				mw = 14
-			}
-			if mw < 10 {
-				mw = 10
-			}
-			minWidths[i] = mw
+			minWidths[i] = min(max(headerLineMax[i], 10), 14)
 		}
 	}
 
-	for sumInts(colWidths) > availableWidth {
+	findWidestAbove := func(floor func(int) int) int {
 		widestIdx := -1
-		for i := 0; i < numCols; i++ {
-			if colWidths[i] > minWidths[i] {
-				if widestIdx == -1 || colWidths[i] > colWidths[widestIdx] {
-					widestIdx = i
-				}
+		for i := range numCols {
+			if colWidths[i] > floor(i) && (widestIdx == -1 || colWidths[i] > colWidths[widestIdx]) {
+				widestIdx = i
 			}
 		}
+		return widestIdx
+	}
+
+	for sumInts(colWidths) > availableWidth {
+		widestIdx := findWidestAbove(func(i int) int { return minWidths[i] })
 		if widestIdx == -1 {
-			for i := 0; i < numCols; i++ {
-				if colWidths[i] > 4 {
-					if widestIdx == -1 || colWidths[i] > colWidths[widestIdx] {
-						widestIdx = i
-					}
-				}
-			}
+			widestIdx = findWidestAbove(func(int) int { return 4 })
 			if widestIdx == -1 {
 				break
 			}
@@ -324,23 +295,29 @@ func RenderTable(headers []string, rows [][]string, maxWidth int) string {
 		colWidths = computeActualWidths(colWidths)
 	}
 
+	actualWidths := make([]int, numCols)
 	wrappedHeaders := make([][]string, numCols)
-	for i := 0; i < numCols; i++ {
+	for i := range numCols {
 		wrappedHeaders[i] = WrapCell(headers[i], colWidths[i])
+		for _, ln := range wrappedHeaders[i] {
+			actualWidths[i] = max(actualWidths[i], runeLen(ln))
+		}
 	}
 	wrappedRows := make([][][]string, len(rows))
 	hasMultilineRows := false
 	for rIdx, row := range rows {
 		wrow := make([][]string, numCols)
-		for i := 0; i < numCols; i++ {
+		for i := range numCols {
 			wrow[i] = WrapCell(cellAt(row, i), colWidths[i])
 			if len(wrow[i]) > 1 {
 				hasMultilineRows = true
 			}
+			for _, ln := range wrow[i] {
+				actualWidths[i] = max(actualWidths[i], runeLen(ln))
+			}
 		}
 		wrappedRows[rIdx] = wrow
 	}
-	actualWidths := computeActualWidths(colWidths)
 
 	formatLine := func(cells []string) string {
 		var lb strings.Builder
@@ -364,42 +341,31 @@ func RenderTable(headers []string, rows [][]string, maxWidth int) string {
 	sep := "  " + strings.Join(sepParts, "-+-")
 
 	var out strings.Builder
-	headerHeight := 0
-	for _, cellLines := range wrappedHeaders {
-		if len(cellLines) > headerHeight {
-			headerHeight = len(cellLines)
-		}
-	}
-	for lineIdx := 0; lineIdx < headerHeight; lineIdx++ {
-		lineCells := make([]string, numCols)
-		for colIdx := 0; colIdx < numCols; colIdx++ {
-			if lineIdx < len(wrappedHeaders[colIdx]) {
-				lineCells[colIdx] = wrappedHeaders[colIdx][lineIdx]
-			}
-		}
-		out.WriteString(formatLine(lineCells))
-		out.WriteByte('\n')
-	}
-	out.WriteString(sep)
-	out.WriteByte('\n')
-
-	for rowIdx, wrow := range wrappedRows {
-		rowHeight := 0
+	lineCells := make([]string, numCols)
+	emitWrappedRow := func(wrow [][]string) {
+		height := 0
 		for _, cellLines := range wrow {
-			if len(cellLines) > rowHeight {
-				rowHeight = len(cellLines)
-			}
+			height = max(height, len(cellLines))
 		}
-		for lineIdx := 0; lineIdx < rowHeight; lineIdx++ {
-			lineCells := make([]string, numCols)
-			for colIdx := 0; colIdx < numCols; colIdx++ {
+		for lineIdx := range height {
+			for colIdx := range numCols {
 				if lineIdx < len(wrow[colIdx]) {
 					lineCells[colIdx] = wrow[colIdx][lineIdx]
+				} else {
+					lineCells[colIdx] = ""
 				}
 			}
 			out.WriteString(formatLine(lineCells))
 			out.WriteByte('\n')
 		}
+	}
+
+	emitWrappedRow(wrappedHeaders)
+	out.WriteString(sep)
+	out.WriteByte('\n')
+
+	for rowIdx, wrow := range wrappedRows {
+		emitWrappedRow(wrow)
 		if hasMultilineRows && rowIdx < len(wrappedRows)-1 {
 			out.WriteString(sep)
 			out.WriteByte('\n')

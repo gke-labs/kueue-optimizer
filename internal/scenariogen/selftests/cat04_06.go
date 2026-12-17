@@ -31,10 +31,12 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 	// st16: Multi-CQ Strict Isolation (No Cohort)
 	inf := baseClusterInfra(baseInfraOpts{numNodes: 8})
 	var wf, ex []common.OrderedObj
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-alpha", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)})))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-beta", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-alpha", "cq-alpha")))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-beta", "cq-beta")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-alpha", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)}),
+		makeClusterQueue("cq-beta", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)}),
+		makeLocalQueue("lq-alpha", "cq-alpha"),
+		makeLocalQueue("lq-beta", "cq-beta"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-alpha-%d", i), arrivalSec: 0.0, durationSec: 20.0, lq: "lq-alpha", cq: "cq-alpha"})
 	}
@@ -44,7 +46,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "4. Multi-CQ & Cohort Borrowing/Reclaim",
 		Title:            "Multi-ClusterQueue Strict Quota Isolation Without a Cohort",
 		FeatureFocus:     "Per-CQ breakdown in `Section 5.1` when `cq-alpha` is 200% overloaded and `cq-beta` is 0% idle with no shared Cohort",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st16-multi-cq-isolated-no-cohort",
 		SetupSummary:     "8-node (`32`-TPU) cluster partitioned into two standalone `ClusterQueue`s (`cq-alpha`: `16` TPUs, `cq-beta`: `16` TPUs, **no `cohortName`**). 8 jobs (`32` TPUs total, `20s` each) arrive in `cq-alpha`; `0` jobs arrive in `cq-beta`.",
 		ExpectedBehavior: "Because `cq-alpha` and `cq-beta` do not belong to a cohort, `cq-alpha` CANNOT borrow a single TPU from idle `cq-beta`. `cq-alpha` runs 2 waves of 4 jobs (`16` TPUs) over `40s` while `cq-beta` sits at `0%`.",
 		ExpectedMetrics: []string{
@@ -67,11 +68,13 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 
 	// st17: Seamless Cohort Borrowing From Idle Peer (Twin of st16)
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeCohort("cohort-shared")))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-alpha", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-shared"})))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-beta", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-shared"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-alpha", "cq-alpha")))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-beta", "cq-beta")))
+	appendInfra(&inf,
+		makeCohort("cohort-shared"),
+		makeClusterQueue("cq-alpha", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-shared"}),
+		makeClusterQueue("cq-beta", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-shared"}),
+		makeLocalQueue("lq-alpha", "cq-alpha"),
+		makeLocalQueue("lq-beta", "cq-beta"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-alpha-%d", i), arrivalSec: 0.0, durationSec: 30.0, lq: "lq-alpha", cq: "cq-alpha"})
 	}
@@ -81,7 +84,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "4. Multi-CQ & Cohort Borrowing/Reclaim",
 		Title:            "100% Cohort Borrowing From Idle Sister ClusterQueue (`200%` of Nominal Quota — Twin of st16)",
 		FeatureFocus:     "Direct A/B twin of `st16` adding `cohortName: cohort-shared`: verifies `cq-alpha` reports `200%` of nominal quota while Cohort and Cluster report `100%`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim",
 		SetupSummary:     "Identical two `16`-TPU CQs (`cq-alpha`, `cq-beta`) as `st16`, now joined in `cohort-shared`. 8 jobs (`32` TPUs total, `30s`) arrive in `cq-alpha` at `t=0s`; `0` jobs in `cq-beta`.",
 		ExpectedBehavior: "`cq-alpha` immediately uses its own `16` nominal TPUs PLUS borrows all `16` idle TPUs from `cq-beta` (`32` TPUs total), admitting all 8 jobs at `t=0s` in a single `30s` wave with zero waiting and zero evictions.",
 		ExpectedMetrics: []string{
@@ -104,11 +106,13 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 
 	// st18: Instant Cohort Quota Reclaim on Lender Arrival (reclaimWithinCohort: Any)
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeCohort("cohort-reclaim")))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-borrower", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-reclaim", reclaimWithinCohort: "Any"})))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-lender", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-reclaim", reclaimWithinCohort: "Any"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-borrower", "cq-borrower")))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-lender", "cq-lender")))
+	appendInfra(&inf,
+		makeCohort("cohort-reclaim"),
+		makeClusterQueue("cq-borrower", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-reclaim", reclaimWithinCohort: "Any"}),
+		makeClusterQueue("cq-lender", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-reclaim", reclaimWithinCohort: "Any"}),
+		makeLocalQueue("lq-borrower", "cq-borrower"),
+		makeLocalQueue("lq-lender", "cq-lender"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-bor-%d", i), arrivalSec: 0.0, durationSec: 35.0, lq: "lq-borrower", cq: "cq-borrower"})
 	}
@@ -121,7 +125,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "4. Multi-CQ & Cohort Borrowing/Reclaim",
 		Title:            "Cohort Quota Reclaim When Lending Queue Submits Work (`reclaimWithinCohort: Any`)",
 		FeatureFocus:     "Cross-CQ quota reclaim eviction (`4` borrowed jobs evicted at `t=9s` so `cq-lender` immediately reclaims its `16` nominal TPUs)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `cohort-reclaim` (`cq-borrower`: `16` TPUs, `cq-lender`: `16` TPUs, `reclaimWithinCohort: Any`). At `t=0s`, `cq-borrower` starts 8 jobs (`32` TPUs, `35s`). At `t=9s`, `cq-lender` submits 4 jobs (`16` TPUs, `20s`).",
 		ExpectedBehavior: "At `t=9s`, Kueue sees `cq-borrower` is over its `16`-TPU nominal quota (`using 32`) while `cq-lender` is under its `16`-TPU nominal quota (`using 0`). Kueue immediately evicts **exactly 4** of `cq-borrower`'s jobs (`cq-borrower`'s own `16`-TPU nominal quota is untouchable), admits all 4 `cq-lender` jobs within `<2s`, and re-admits the 4 evicted `cq-borrower` jobs as soon as capacity frees at `t=29s`.",
 		ExpectedMetrics: []string{
@@ -145,11 +148,13 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 
 	// st19: Cohort Reclaim Disabled Control (reclaimWithinCohort: Never — Twin of st18)
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeCohort("cohort-no-reclaim")))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-borrower", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-no-reclaim", reclaimWithinCohort: "Never"})))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-lender", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-no-reclaim", reclaimWithinCohort: "Never"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-borrower", "cq-borrower")))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-lender", "cq-lender")))
+	appendInfra(&inf,
+		makeCohort("cohort-no-reclaim"),
+		makeClusterQueue("cq-borrower", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-no-reclaim", reclaimWithinCohort: "Never"}),
+		makeClusterQueue("cq-lender", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-no-reclaim", reclaimWithinCohort: "Never"}),
+		makeLocalQueue("lq-borrower", "cq-borrower"),
+		makeLocalQueue("lq-lender", "cq-lender"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-bor-%d", i), arrivalSec: 0.0, durationSec: 30.0, lq: "lq-borrower", cq: "cq-borrower"})
 	}
@@ -162,7 +167,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "4. Multi-CQ & Cohort Borrowing/Reclaim",
 		Title:            "Non-Preemptive Cohort Borrowing (`reclaimWithinCohort: Never` — Twin of st18)",
 		FeatureFocus:     "Direct A/B twin of `st18` with `reclaimWithinCohort: Never`: zero evictions, lender waits for borrowed leases to finish naturally",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st19-cohort-reclaim-disabled-lender-waits",
 		SetupSummary:     "Identical cohort and arrivals as `st18`, changing `reclaimWithinCohort` from `Any` to `Never`.",
 		ExpectedBehavior: "`cq-borrower` borrows all `32` TPUs at `t=0s`. When `cq-lender` submits 4 jobs at `t=9s`, `reclaimWithinCohort: Never` forbids killing running borrowers, so all 8 `cq-borrower` jobs finish cleanly at `t=30s` (`0` evictions), and `cq-lender`'s 4 jobs run from `t=30s` to `t=50s` (`wait ≈ 21s`).",
 		ExpectedMetrics: []string{
@@ -184,11 +188,13 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 
 	// st20: Explicit borrowingLimit and lendingLimit Enforcement
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeCohort("cohort-limits")))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-capped", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(96), memGiQuota: common.IntPtr(384), cohortName: "cohort-limits", tpuBorrowingLimit: common.IntPtr(8)})))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-donor", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-limits", tpuLendingLimit: common.IntPtr(12)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-capped", "cq-capped")))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-donor", "cq-donor")))
+	appendInfra(&inf,
+		makeCohort("cohort-limits"),
+		makeClusterQueue("cq-capped", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(96), memGiQuota: common.IntPtr(384), cohortName: "cohort-limits", tpuBorrowingLimit: common.IntPtr(8)}),
+		makeClusterQueue("cq-donor", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256), cohortName: "cohort-limits", tpuLendingLimit: common.IntPtr(12)}),
+		makeLocalQueue("lq-capped", "cq-capped"),
+		makeLocalQueue("lq-donor", "cq-donor"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-cap-%d", i), arrivalSec: 0.0, durationSec: 22.0, lq: "lq-capped", cq: "cq-capped"})
 	}
@@ -198,7 +204,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "4. Multi-CQ & Cohort Borrowing/Reclaim",
 		Title:            "Explicit Asymmetric `borrowingLimit: 8` vs. `lendingLimit: 12` Cap Verification",
 		FeatureFocus:     "Verifies `cq-capped` stops at exact `borrowingLimit: 8` (`16 + 8 = 24` TPUs = `150%` of nominal) even though `cq-donor` permits `lendingLimit: 12`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `cohort-limits`. `cq-capped` has `nominalQuota=16, borrowingLimit=8`; `cq-donor` has `nominalQuota=16, lendingLimit=12` (asymmetric so `borrowingLimit=8` is strictly the binding cap). 8 single-node (`4`-TPU, `22s`) jobs submitted to `cq-capped` at `t=0s`; `0` jobs in `cq-donor`.",
 		ExpectedBehavior: "Wave 1 admits **6 jobs** (`24` TPUs = `16` nominal + `8` borrowed = `150%` of nominal quota) because `cq-capped`'s `borrowingLimit: 8` binds strictly below `cq-donor`'s `lendingLimit: 12`, leaving 2 physical nodes (`8` TPUs) idle and keeping 2 jobs queued for `22s`. Wave 2 runs those last 2 jobs (`8` TPUs) from `22s` to `44s`.",
 		ExpectedMetrics: []string{
@@ -223,17 +228,16 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 
 	// st21: No Fair Sharing — First-Come Cohort Pool Starvation
 	inf = append([]common.OrderedObj{
-		makeInfraEvent(common.Obj(
-			common.K("apiVersion", "config.kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "Configuration"),
-		)),
+		makeInfraEvent(common.MakeKueueConfiguration(common.KueueConfigOptions{})),
 	}, baseClusterInfra(baseInfraOpts{numNodes: 8})...)
 	wf, ex = nil, nil
-	inf = append(inf, makeInfraEvent(makeCohort("cohort-nofs", cohortOpts{tpuQuota: 32, cpuQuota: 128, memGiQuota: 512})))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-hog", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-nofs"})))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-victim", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-nofs"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-hog", "cq-hog")))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-victim", "cq-victim")))
+	appendInfra(&inf,
+		makeCohort("cohort-nofs", cohortOpts{tpuQuota: 32, cpuQuota: 128, memGiQuota: 512}),
+		makeClusterQueue("cq-hog", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-nofs"}),
+		makeClusterQueue("cq-victim", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-nofs"}),
+		makeLocalQueue("lq-hog", "cq-hog"),
+		makeLocalQueue("lq-victim", "cq-victim"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-hog-%d", i), arrivalSec: 0.0, durationSec: 28.0, lq: "lq-hog", cq: "cq-hog"})
 	}
@@ -246,7 +250,7 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "5. Fair Sharing & Priority Thresholds",
 		Title:            "Zero-Nominal Shared Pool Without Fair Sharing (First-Mover Monopolization, `--no-fair-sharing`)",
 		FeatureFocus:     "Baseline control for `st22`: global Fair Sharing disabled (`Configuration` omitting `fairSharing` + `--no-fair-sharing`) on a shared `32`-TPU Cohort pool (`0` CQ nominal quotas, `reclaimWithinCohort: Never`)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st21-no-fair-sharing-fcfs-hogging --no-fair-sharing",
+		CmdFlags:         "--no-fair-sharing",
 		SetupSummary:     "8-node (`32`-TPU) cluster with global Fair Sharing disabled (`kind: Configuration` omitting `fairSharing` + `--no-fair-sharing`). All `32` TPUs live on `Cohort: cohort-nofs`; both `cq-hog` and `cq-victim` have `nominalQuota: 0` and `reclaimWithinCohort: Never`. `cq-hog` submits 8 jobs (`32` TPUs, `28s`) at `t=0s`; `cq-victim` submits 4 jobs (`16` TPUs, `18s`) at `t=4s`.",
 		ExpectedBehavior: "`kueue-optimizer testrunner` deploys `kueue-controller-manager` with Fair Sharing disabled. `cq-hog` grabs 100% of the shared `32`-TPU cohort pool at `t=0s`. When `cq-victim` arrives at `t=4s`, both disabled Fair Sharing and `reclaimWithinCohort: Never` prevent cohort preemption, so `cq-victim` waits (`0` TPUs) for `24s` until `cq-hog` finishes at `t=28s`.",
 		ExpectedMetrics: []string{
@@ -268,11 +272,13 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 
 	// st22: Equal Fair Sharing 50/50 Split (1:1 Weights — Twin of st21)
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeCohort("cohort-fs-eq", cohortOpts{tpuQuota: 32, cpuQuota: 128, memGiQuota: 512})))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-team-a", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-fs-eq", fairSharingWeight: common.StrPtr("1"), reclaimWithinCohort: "Any"})))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-team-b", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-fs-eq", fairSharingWeight: common.StrPtr("1"), reclaimWithinCohort: "Any"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-team-a", "cq-team-a")))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-team-b", "cq-team-b")))
+	appendInfra(&inf,
+		makeCohort("cohort-fs-eq", cohortOpts{tpuQuota: 32, cpuQuota: 128, memGiQuota: 512}),
+		makeClusterQueue("cq-team-a", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-fs-eq", fairSharingWeight: common.StrPtr("1"), reclaimWithinCohort: "Any"}),
+		makeClusterQueue("cq-team-b", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-fs-eq", fairSharingWeight: common.StrPtr("1"), reclaimWithinCohort: "Any"}),
+		makeLocalQueue("lq-team-a", "cq-team-a"),
+		makeLocalQueue("lq-team-b", "cq-team-b"),
+	)
 	for i := 0; i < 12; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-ta-%02d", i), arrivalSec: 0.0, durationSec: 16.0, lq: "lq-team-a", cq: "cq-team-a"})
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-tb-%02d", i), arrivalSec: 0.0, durationSec: 16.0, lq: "lq-team-b", cq: "cq-team-b"})
@@ -283,7 +289,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "5. Fair Sharing & Priority Thresholds",
 		Title:            "Equal-Weight (`1 : 1`) Cohort Fair Sharing Convergence Under Heavy Dual Backlog",
 		FeatureFocus:     "Equal `fairSharing.weight: '1'` across `cq-team-a` and `cq-team-b` splitting `32` Cohort TPUs symmetrically (`16` vs `16`)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st22-equal-fair-sharing-50-50-split",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `cohort-fs-eq` (`32` Cohort TPUs). `cq-team-a` (`weight: 1`) and `cq-team-b` (`weight: 1`) each submit 12 single-node (`4`-TPU, `16s`) jobs simultaneously at `t=0s` (24 jobs = `96` TPUs = 3 full cluster waves).",
 		ExpectedBehavior: "Across all 3 waves (`0s–48s`), Kueue DRF fair sharing allocates `16` TPUs (`4` nodes) to `cq-team-a` and `16` TPUs (`4` nodes) to `cq-team-b` in every wave, producing balanced wait-time distributions and `kueue_cluster_queue_weighted_share` values.",
 		ExpectedMetrics: []string{
@@ -305,11 +310,13 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 
 	// st23: Heavy Asymmetric Fair Sharing (7:1 Weight Ratio)
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeCohort("cohort-fs-skew", cohortOpts{tpuQuota: 32, cpuQuota: 128, memGiQuota: 512})))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-gold", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-fs-skew", fairSharingWeight: common.StrPtr("7"), reclaimWithinCohort: "Any"})))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-bronze", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-fs-skew", fairSharingWeight: common.StrPtr("1"), reclaimWithinCohort: "Any"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-gold", "cq-gold")))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-bronze", "cq-bronze")))
+	appendInfra(&inf,
+		makeCohort("cohort-fs-skew", cohortOpts{tpuQuota: 32, cpuQuota: 128, memGiQuota: 512}),
+		makeClusterQueue("cq-gold", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-fs-skew", fairSharingWeight: common.StrPtr("7"), reclaimWithinCohort: "Any"}),
+		makeClusterQueue("cq-bronze", cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-fs-skew", fairSharingWeight: common.StrPtr("1"), reclaimWithinCohort: "Any"}),
+		makeLocalQueue("lq-gold", "cq-gold"),
+		makeLocalQueue("lq-bronze", "cq-bronze"),
+	)
 	for i := 0; i < 14; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-gold-%02d", i), arrivalSec: 0.0, durationSec: 16.0, lq: "lq-gold", cq: "cq-gold"})
 	}
@@ -322,7 +329,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "5. Fair Sharing & Priority Thresholds",
 		Title:            "Heavy Asymmetric `7 : 1` Fair Sharing (`cq-gold = 28 TPUs [87.5%]` vs `cq-bronze = 4 TPUs [12.5%]`)",
 		FeatureFocus:     "Exact `7 : 1` weight ratio mapping onto 8 physical nodes (`7` nodes for `cq-gold`, `1` node for `cq-bronze`)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st23-heavy-asymmetric-fair-sharing-7-to-1",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `cohort-fs-skew` (`32` Cohort TPUs). `cq-gold` has `fairSharing.weight: 7` (exact integer `7/8 = 28` TPUs = `7` nodes); `cq-bronze` has `fairSharing.weight: 1` (`1/8 = 4` TPUs = `1` node). At `t=0s`, `cq-gold` submits 14 jobs (`2` waves of `7`) and `cq-bronze` submits 6 jobs (`6` waves; `1` active during `0s–32s`, then `4` concurrent in `32s–48s`).",
 		ExpectedBehavior: "Because `7 + 1 = 8` matches the 8-node cluster with zero rounding error, Kueue converges immediately (`< 1s`, using at most a few sub-second `InCohortFairSharing` convergence preemptions if parallel `t=0s` `JobSet` creation reconciles a `cq-bronze` job ahead of `cq-gold`) so `cq-gold` holds `7` nodes (`28` TPUs, `87.5%`) and finishes all 14 of its jobs in two clean waves (`~32s`). Meanwhile, `cq-bronze` holds `1` node (`4` TPUs, `12.5%`) during `0s–32s` and then inherits the idle cohort from `t=32s` onward to drain its remaining 4 jobs concurrently (`32s–48s`).",
 		ExpectedMetrics: []string{
@@ -344,7 +350,7 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 
 	// st24: Heavy 6-ClusterQueue Geometric Fair-Sharing Hierarchy
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 16}), nil, nil
-	inf = append(inf, makeInfraEvent(makeCohort("cohort-geo6", cohortOpts{tpuQuota: 64, cpuQuota: 256, memGiQuota: 1024})))
+	appendInfra(&inf, makeCohort("cohort-geo6", cohortOpts{tpuQuota: 64, cpuQuota: 256, memGiQuota: 1024}))
 	weights := []int{1, 2, 4, 8, 16, 32}
 	for idxQ, w := range weights {
 		cqN := fmt.Sprintf("cq-geo-%d", idxQ)
@@ -353,7 +359,7 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 			tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0),
 			cohortName: "cohort-geo6", fairSharingWeight: common.StrPtr(strconv.Itoa(w)), reclaimWithinCohort: "Any",
 		})))
-		inf = append(inf, makeInfraEvent(makeLocalQueue(lqN, cqN)))
+		appendInfra(&inf, makeLocalQueue(lqN, cqN))
 	}
 	for idxQ := len(weights) - 1; idxQ >= 0; idxQ-- {
 		cqN := fmt.Sprintf("cq-geo-%d", idxQ)
@@ -368,7 +374,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "5. Fair Sharing & Priority Thresholds",
 		Title:            "Heavy 6-ClusterQueue Geometric Fair-Sharing Hierarchy (`Weights 1, 2, 4, 8, 16, 32`)",
 		FeatureFocus:     "Multi-queue DRF stress test across 6 simultaneously backlogged ClusterQueues spanning a 32x weight range",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st24-geometric-6cq-fair-sharing-hierarchy",
 		SetupSummary:     "16-node (`64`-TPU) cluster, `cohort-geo6` (`64` Cohort TPUs). Six ClusterQueues `cq-geo-0` .. `cq-geo-5` with geometric weights `1, 2, 4, 8, 16, 32` each submit 6 single-node (`4`-TPU, `15s`) jobs simultaneously at `t=0s` (`36` jobs = `144` TPUs = `2.25` cluster waves).",
 		ExpectedBehavior: "Highest-weight queues (`cq-geo-5` weight `32`: `6` jobs, `cq-geo-4` weight `16`: `6` jobs, `cq-geo-3` weight `8`: `3` jobs, `cq-geo-2` weight `4`: `1` job = `16` nodes) saturate Wave 1 (`0s–15s`), medium/lower weights (`cq-geo-3`, `cq-geo-2`, `cq-geo-1`, `cq-geo-0`) fill all 16 nodes in Wave 2 (`15s–30s`), and the remaining 4 lowest-weight jobs (`cq-geo-0`, `cq-geo-1`) drain in Wave 3 (`30s–45s`).",
 		ExpectedMetrics: []string{
@@ -395,7 +400,7 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		priorityClasses: []prioPair{{"p-low", 100}, {"p-mid", 600}, {"p-high", 800}, {"p-vip", 900}},
 	})
 	wf, ex = nil, nil
-	inf = append(inf, makeInfraEvent(makeCohort("cohort-thresh", cohortOpts{tpuQuota: 16, cpuQuota: 64, memGiQuota: 256})))
+	appendInfra(&inf, makeCohort("cohort-thresh", cohortOpts{tpuQuota: 16, cpuQuota: 64, memGiQuota: 256}))
 	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-main", cqOpts{
 		tpuQuota: 8, cpuQuota: common.IntPtr(32), memGiQuota: common.IntPtr(128), cohortName: "cohort-thresh",
 		withinCQ: "LowerPriority", reclaimWithinCohort: "LowerPriority", borrowPolicy: common.StrPtr("LowerPriority"), borrowMaxPrioThreshold: common.IntPtr(500),
@@ -404,8 +409,10 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		tpuQuota: 8, cpuQuota: common.IntPtr(32), memGiQuota: common.IntPtr(128), cohortName: "cohort-thresh",
 		withinCQ: "LowerPriority", reclaimWithinCohort: "LowerPriority", borrowPolicy: common.StrPtr("LowerPriority"), borrowMaxPrioThreshold: common.IntPtr(500),
 	})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-main", "cq-main")))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-peer", "cq-peer")))
+	appendInfra(&inf,
+		makeLocalQueue("lq-main", "cq-main"),
+		makeLocalQueue("lq-peer", "cq-peer"),
+	)
 	for i := 0; i < 4; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-peer-mid-%d", i), arrivalSec: 0.0, durationSec: 28.0, lq: "lq-peer", cq: "cq-peer", prio: "p-mid"})
 	}
@@ -424,7 +431,7 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "5. Fair Sharing & Priority Thresholds",
 		Title:            "Classical Cohort Borrowing Preemption With `maxPriorityThreshold: 500` (`--no-fair-sharing`)",
 		FeatureFocus:     "Tests Classical Preemption (`--no-fair-sharing`) `InCohortReclaimWhileBorrowing` + `maxPriorityThreshold: 500` ceiling across peer ClusterQueues",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --no-fair-sharing",
+		CmdFlags:         "--no-fair-sharing",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `cohort-thresh` (`16` shared Cohort TPUs + `cq-main`: `8` TPUs + `cq-peer`: `8` TPUs = `32` TPUs) configured with `borrowWithinCohort: {policy: LowerPriority, maxPriorityThreshold: 500}` under `--no-fair-sharing`. At `t=0s`, `cq-peer` starts 4 `p-mid (600 > 500)` + 4 `p-low (100 <= 500)` jobs (`32` TPUs = `400%` of `cq-peer` nominal, `28s`). At `t=8s`, `cq-main` submits 4 `p-vip (900)` jobs (`16` TPUs = `200%` of `cq-main` nominal, `18s`), followed at `t=10s` by 2 `p-high (800)` jobs (`8` TPUs, `18s`).",
 		ExpectedBehavior: "At `t=8s`, `cq-main`'s first 2 `p-vip` jobs reclaim `cq-main`'s `8` nominal TPUs (`InCohortReclamation = 2`), AND its next 2 `p-vip` jobs borrow `8` shared Cohort TPUs (`cq-main = 200%`) by preempting `cq-peer`'s remaining 2 `p-low (100 <= 500)` jobs via **`InCohortReclaimWhileBorrowing = 2`**. At `t=10s`, `cq-main`'s 2 `p-high (800)` jobs attempt to borrow further (`24/8 = 300%`) against `cq-peer` (`16/8 = 200%`), but because `p-mid (600) > maxPriorityThreshold (500)`, `p-mid` is protected from preemption while `cq-main` borrows — forcing `p-high (800)` to wait `~16s` until `t=26s`.",
 		ExpectedMetrics: []string{
@@ -452,8 +459,10 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 
 	// st26: Pre-existing t0 Running Pods in infra-pods (kueue.x-k8s.io/exclude=true)
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-coexist", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-coexist", "cq-coexist")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-coexist", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)}),
+		makeLocalQueue("lq-coexist", "cq-coexist"),
+	)
 	for i := 0; i < 4; i++ {
 		inf = append(inf, makeInitialPodEvents(initialPodOpts{
 			podName:      fmt.Sprintf("legacy-pod-%d", i),
@@ -471,7 +480,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "6. Tricky Accounting & Edge Cases",
 		Title:            "Coexistence With Pre-Existing `t0` Unmanaged Pods (`infra-pods` Namespace)",
 		FeatureFocus:     "Verifies `infra-pods` (`kueue.x-k8s.io/exclude=true`) placement on `st-node-00..03` alongside Kueue jobs on `st-node-04..07`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st26-t0-initial-running-pods-baseline",
 		SetupSummary:     "8-node (`32`-TPU) cluster. At `t0`, 4 pre-existing unmanaged pods (`legacy-pod-0..3`, `4` TPUs each = `16` TPUs, `28s` remaining runtime) occupy `st-node-00..03`. `cq-coexist` (`16` TPUs) receives 4 Kueue jobs (`16` TPUs, `32s`) at `t=0s`.",
 		ExpectedBehavior: "`kueue-optimizer testrunner` creates namespace `infra-pods` with label `kueue.x-k8s.io/exclude: 'true'`, places all 4 `legacy-pod-*` onto `st-node-00..03` (`Initial Infra Pods: 4`), and schedules all 4 Kueue `JobSet` pods onto `st-node-04..07` with zero node resource collisions. In `Section 5.4`, both the 4 Kueue-managed workloads (`Qualifying Workloads: 4`) and the 4 pre-existing `infra-pods` (`Initial Infra Pods: 4`) are accounted for (`32/32` TPUs = **`~88%–96%`** effective uninterrupted cluster saturation).",
 		ExpectedMetrics: []string{
@@ -495,8 +503,10 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 	// st27: Memory/CPU Secondary Resource Bottleneck (100% Memory, 25% TPU)
 	inf = baseClusterInfra(baseInfraOpts{numNodes: 8, tpuPerNode: common.IntPtr(8), cpuPerNode: 16, memGiPerNode: 64})
 	wf, ex = nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-membnd", cqOpts{tpuQuota: 64, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-membnd", "cq-membnd")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-membnd", cqOpts{tpuQuota: 64, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-membnd", "cq-membnd"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{
 			name: fmt.Sprintf("js-mem-%d", i), arrivalSec: 0.0, durationSec: 35.0, lq: "lq-membnd", cq: "cq-membnd",
@@ -509,7 +519,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "6. Tricky Accounting & Edge Cases",
 		Title:            "Multi-Resource Bottleneck Inversion (`cpu` & `memory` at `100%`, `google.com/tpu` at `25%`)",
 		FeatureFocus:     "Per-resource reporting across `cpu`, `memory`, `pods`, and `google.com/tpu` in Sections `5.1` and `5.4` when non-TPU host memory/CPU saturates the cluster",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st27-cpu-memory-secondary-bottleneck",
 		SetupSummary:     "8-node cluster where each node has `8` TPUs (`64` total), `16` CPUs (`128` total), and `64Gi` RAM (`512Gi` total). 8 jobs arrive at `t=0s` requesting `16` CPU + `64Gi` RAM (`100%` of host CPU/RAM) but only `2` TPUs (`25%` of host TPUs) for `35s`.",
 		ExpectedBehavior: "All 8 jobs admit at `t=0s` (1 pod per node), saturating **100%** of cluster `cpu` (`128/128`) and `memory` (`512Gi/512Gi`) while utilizing **exact 25.0%** (`16/64`) of `google.com/tpu`.",
 		ExpectedMetrics: []string{
@@ -537,8 +546,10 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		common.K("handler", "kwok"),
 		common.K("overhead", common.Obj(common.K("podFixed", common.Obj(common.K("cpu", "2"))))),
 	)))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-init", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-init", "cq-init")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-init", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-init", "cq-init"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{
 			name: fmt.Sprintf("js-init-%d", i), arrivalSec: 0.0, durationSec: 35.0, lq: "lq-init", cq: "cq-init",
@@ -551,7 +562,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "6. Tricky Accounting & Edge Cases",
 		Title:            "Kubernetes `initContainers` High-Water Mark & `spec.overhead` Resource Formula",
 		FeatureFocus:     "Verifies `effective_req = max(max(initContainers), sum(containers)) + overhead` in `Section 5.4` matches Kueue `Section 5.1`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st28-init-container-and-pod-overhead",
 		SetupSummary:     "8-node (`32`-TPU, `128`-CPU) cluster. Each of 8 jobs (`35s`) defines an `initContainer` requesting `4` TPUs + a main `container` requesting only `2` TPUs (`effective = max(4, 2) = 4` TPUs), plus `6` container CPUs + `2` `spec.overhead.cpu` (`effective = 6 + 2 = 8` CPUs = `50%` of node's `16` CPUs).",
 		ExpectedBehavior: "Both Kueue (`Section 5.1`) and `pkg/metrics` (`Section 5.4`) apply the exact Kubernetes pod resource formula (`max(initContainers, sum(containers)) + overhead`), reporting **`100%` TPU saturation** (`8 × 4 = 32` TPUs, NOT `8 × 2 = 16` = `50%`) and **`50%` CPU saturation** (`8 × (6+2) = 64 / 128` CPUs, NOT `48/128 = 37.5%`).",
 		ExpectedMetrics: []string{
@@ -572,8 +582,10 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 
 	// st29: Multi-Role Heterogeneous JobSet (CPU Coordinator + Multi-TPU Worker PodSets)
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-mrole", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-mrole", "cq-mrole")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-mrole", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-mrole", "cq-mrole"),
+	)
 	for i := 0; i < 2; i++ {
 		addJob(&wf, &ex, jobOpts{
 			name: fmt.Sprintf("js-dist-train-%d", i), arrivalSec: 0.0, durationSec: 35.0, lq: "lq-mrole", cq: "cq-mrole",
@@ -586,7 +598,6 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "6. Tricky Accounting & Edge Cases",
 		Title:            "Multi-Role Heterogeneous `JobSet` (`1` CPU Coordinator + `4` TPU Workers per JobSet)",
 		FeatureFocus:     "Accumulation across multiple `spec.podSets` (`coord` with `0` TPUs + `w` with `4×4=16` TPUs) inside a single Kueue `Workload`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st29-multi-role-heterogeneous-jobset",
 		SetupSummary:     "8-node (`32`-TPU, `128`-CPU) cluster. 2 multi-role `JobSet`s (`js-dist-train-0`, `js-dist-train-1`, `35s` duration), each containing two `replicatedJobs`: `coord` (`1` pod × `0` TPUs, `4` CPUs) and `w` (`4` pods × `4` TPUs, `4` CPUs). Total across both JobSets: `2` workloads, `10` pods (`2` coordinators + `8` workers), `32/32` TPUs (`100%`), `40/128` CPUs (`31.25%`).",
 		ExpectedBehavior: "Both JobSets admit immediately at `t=0s`, launching all `10` pods across the 8 nodes and running to completion at `t=35s`.",
 		ExpectedMetrics: []string{
@@ -608,8 +619,10 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 
 	// st30: Permanently Inadmissible Oversized Workload Rejection & Non-Inflation
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-guard", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-guard", "cq-guard")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-guard", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-guard", "cq-guard"),
+	)
 	for i := 0; i < 4; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-valid-%d", i), arrivalSec: 0.0, durationSec: 35.0, lq: "lq-guard", cq: "cq-guard", numPods: 1, tpuPerPod: common.IntPtr(4)})
 	}
@@ -622,7 +635,7 @@ func buildCat04To06Scenarios() []*ScenarioSpec {
 		Category:         "6. Tricky Accounting & Edge Cases",
 		Title:            "Permanently Inadmissible Oversized Workloads (`64` TPUs Requested on a `32`-TPU Cluster)",
 		FeatureFocus:     "Graceful handling of permanently `inadmissible` jobs (`Unadmitted: 2 [32 pods]`) without hang, crash, or saturation inflation",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st30-inadmissible-oversized-workload-rejection --duration 42s",
+		CmdFlags:         "--duration 42s",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `cq-guard` (`32` TPUs). 4 valid 1-node (`4`-TPU, `35s`) jobs arrive at `t=0s` (`16` TPUs = `50%` of cluster), plus 2 impossible 16-node (`64`-TPU) jobs at `t=1s` that exceed both CQ quota and physical cluster size (bounded by `--duration 42s`).",
 		ExpectedBehavior: "All 4 valid jobs admit at `t=0s` and complete cleanly at `t=35s`. Both `js-oversized-*` workloads remain permanently `Pending` (`status=inadmissible` in `kueue_pending_workloads`) until `--duration 42s` concludes the test.",
 		ExpectedMetrics: []string{

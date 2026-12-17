@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -23,8 +24,44 @@ import (
 
 	"github.com/spf13/pflag"
 
+	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+type subcommandHandler func(ctx context.Context, args []string, stdout, stderr io.Writer) int
+
+// dispatchSubcommand routes nested CLI subcommands with uniform empty-args,
+// -h/--help, "help <subcmd>", and unknown-subcommand handling.
+func dispatchSubcommand(
+	ctx context.Context,
+	noun, usage string,
+	args []string,
+	stdout, stderr io.Writer,
+	handlers map[string]subcommandHandler,
+) int {
+	trimmedUsage := strings.TrimRight(usage, "\n")
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, trimmedUsage)
+		return 2
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "-h", "--help":
+		fmt.Fprintln(stdout, trimmedUsage)
+		return 0
+	case "help":
+		if len(rest) > 0 {
+			return dispatchSubcommand(ctx, noun, usage, append([]string{rest[0], "--help"}, rest[1:]...), stdout, stderr, handlers)
+		}
+		fmt.Fprintln(stdout, trimmedUsage)
+		return 0
+	}
+	if h, ok := handlers[sub]; ok {
+		return h(ctx, rest, stdout, stderr)
+	}
+	fmt.Fprintf(stderr, "ERROR: unknown %s %q\n\n%s\n", noun, sub, trimmedUsage)
+	return 2
+}
 
 // newFlagSet constructs a pflag.FlagSet with ContinueOnError and insertion-order help output.
 func newFlagSet(name string, out io.Writer) *pflag.FlagSet {
@@ -32,9 +69,7 @@ func newFlagSet(name string, out io.Writer) *pflag.FlagSet {
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
 	if out != nil {
-		fs.Usage = func() {
-			fs.PrintDefaults()
-		}
+		fs.Usage = func() { fs.PrintDefaults() }
 	}
 	return fs
 }
@@ -54,39 +89,82 @@ func parseFlags(fs *pflag.FlagSet, args []string, stdout, stderr io.Writer, usag
 	return true, 2
 }
 
+// checkRequiredFlags verifies that every named flag was explicitly supplied on fs.
+func checkRequiredFlags(fs *pflag.FlagSet, names ...string) error {
+	var missing []string
+	for _, n := range names {
+		if !fs.Changed(n) {
+			missing = append(missing, "--"+n)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required flag(s): %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// parseFlagsStrict parses args against fs, enforces maxPositional (when >= 0),
+// and validates that all required flag names were explicitly provided.
+func parseFlagsStrict(
+	fs *pflag.FlagSet,
+	args []string,
+	stdout, stderr io.Writer,
+	usageHeader string,
+	maxPositional int,
+	required ...string,
+) (bool, int) {
+	if done, code := parseFlags(fs, args, stdout, stderr, usageHeader); done {
+		return true, code
+	}
+	if maxPositional >= 0 && fs.NArg() > maxPositional {
+		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
+		return true, 2
+	}
+	if len(required) > 0 {
+		if err := checkRequiredFlags(fs, required...); err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return true, 2
+		}
+	}
+	return false, 0
+}
+
 func printFlagUsage(w io.Writer, header string, fs *pflag.FlagSet) {
 	if header != "" {
 		fmt.Fprintln(w, strings.TrimRight(header, "\n"))
 		fmt.Fprintln(w, "")
 	}
 	if fs != nil {
-		usages := fs.FlagUsages()
-		if strings.TrimSpace(usages) != "" {
+		if usages := fs.FlagUsages(); strings.TrimSpace(usages) != "" {
 			fmt.Fprintln(w, "Flags:")
 			fmt.Fprint(w, usages)
 		}
 	}
 }
 
-// boolOptFlag implements pflag.Value for tristate *bool flags supporting both
-// --foo / --no-foo and --foo=true / --foo=false with last-flag-wins semantics.
-type boolOptFlag struct {
-	dst    **bool
+// boolFuncFlag implements pflag.Value for paired --foo / --no-foo boolean flags
+// backed by getter/setter closures (supporting both concrete bool and tristate *bool).
+type boolFuncFlag struct {
+	get    func() (val bool, ok bool)
+	set    func(bool)
 	invert bool
 }
 
-func (b *boolOptFlag) String() string {
-	if b.dst == nil || *b.dst == nil {
+func (b *boolFuncFlag) String() string {
+	if b.get == nil {
 		return "false"
 	}
-	v := **b.dst
+	v, ok := b.get()
+	if !ok {
+		return "false"
+	}
 	if b.invert {
 		v = !v
 	}
 	return strconv.FormatBool(v)
 }
 
-func (b *boolOptFlag) Set(raw string) error {
+func (b *boolFuncFlag) Set(raw string) error {
 	v, err := strconv.ParseBool(strings.TrimSpace(raw))
 	if err != nil {
 		return fmt.Errorf("invalid boolean value %q: %w", raw, err)
@@ -94,102 +172,55 @@ func (b *boolOptFlag) Set(raw string) error {
 	if b.invert {
 		v = !v
 	}
-	val := v
-	*b.dst = &val
+	b.set(v)
 	return nil
 }
 
-func (b *boolOptFlag) Type() string { return "bool" }
+func (b *boolFuncFlag) Type() string { return "bool" }
+
+func registerBoolPair(fs *pflag.FlagSet, get func() (bool, bool), set func(bool), name, posUsage, negUsage string, def *bool) {
+	pos := fs.VarPF(&boolFuncFlag{get: get, set: set}, name, "", posUsage)
+	pos.NoOptDefVal = "true"
+	neg := fs.VarPF(&boolFuncFlag{get: get, set: set, invert: true}, "no-"+name, "", negUsage)
+	neg.NoOptDefVal = "true"
+	if def != nil {
+		pos.DefValue = strconv.FormatBool(*def)
+		neg.DefValue = strconv.FormatBool(!*def)
+	}
+}
+
+func boolPtrAccessors(dst *bool) (func() (bool, bool), func(bool)) {
+	return func() (bool, bool) {
+		if dst == nil {
+			return false, false
+		}
+		return *dst, true
+	}, func(v bool) { *dst = v }
+}
 
 // addBoolOptFlag registers --<name> and --no-<name> backed by the same *bool pointer.
 func addBoolOptFlag(fs *pflag.FlagSet, dst **bool, name, usage string) {
-	pos := fs.VarPF(&boolOptFlag{dst: dst, invert: false}, name, "", usage)
-	pos.NoOptDefVal = "true"
-	neg := fs.VarPF(&boolOptFlag{dst: dst, invert: true}, "no-"+name, "", fmt.Sprintf("Disable --%s", name))
-	neg.NoOptDefVal = "true"
-}
-
-// boolPairFlag implements pflag.Value for concrete bool flags with --foo / --no-foo pairs.
-type boolPairFlag struct {
-	dst    *bool
-	invert bool
-}
-
-func (b *boolPairFlag) String() string {
-	if b.dst == nil {
-		return "false"
+	get := func() (bool, bool) {
+		if dst == nil || *dst == nil {
+			return false, false
+		}
+		return **dst, true
 	}
-	v := *b.dst
-	if b.invert {
-		v = !v
-	}
-	return strconv.FormatBool(v)
+	set := func(v bool) { val := v; *dst = &val }
+	registerBoolPair(fs, get, set, name, usage, fmt.Sprintf("Disable --%s", name), nil)
 }
-
-func (b *boolPairFlag) Set(raw string) error {
-	v, err := strconv.ParseBool(strings.TrimSpace(raw))
-	if err != nil {
-		return fmt.Errorf("invalid boolean value %q: %w", raw, err)
-	}
-	if b.invert {
-		v = !v
-	}
-	*b.dst = v
-	return nil
-}
-
-func (b *boolPairFlag) Type() string { return "bool" }
 
 // addBoolPairFlag registers --<name> and --no-<name> backed by a concrete bool with default def.
 func addBoolPairFlag(fs *pflag.FlagSet, dst *bool, name string, def bool, usage string) {
 	*dst = def
-	pos := fs.VarPF(&boolPairFlag{dst: dst, invert: false}, name, "", usage)
-	pos.NoOptDefVal = "true"
-	pos.DefValue = strconv.FormatBool(def)
-	neg := fs.VarPF(&boolPairFlag{dst: dst, invert: true}, "no-"+name, "", fmt.Sprintf("Disable --%s", name))
-	neg.NoOptDefVal = "true"
-	neg.DefValue = strconv.FormatBool(!def)
+	get, set := boolPtrAccessors(dst)
+	registerBoolPair(fs, get, set, name, usage, fmt.Sprintf("Disable --%s", name), &def)
 }
 
 // addBoolPairAlias registers --<alias> and --no-<alias> pointing to the same bool variable.
 func addBoolPairAlias(fs *pflag.FlagSet, dst *bool, alias, canonical string) {
-	pos := fs.VarPF(&boolPairFlag{dst: dst, invert: false}, alias, "", fmt.Sprintf("Alias for --%s", canonical))
-	pos.NoOptDefVal = "true"
-	neg := fs.VarPF(&boolPairFlag{dst: dst, invert: true}, "no-"+alias, "", fmt.Sprintf("Alias for --no-%s", canonical))
-	neg.NoOptDefVal = "true"
-}
-
-// preprocessPairedBoolFlags rewrites --no-<name> tokens (before "--") into --<name>=false
-// (or --<name>=true for --no-<name>=false) while preserving option values of value-taking flags.
-func preprocessPairedBoolFlags(args []string, pairedNames map[string]bool, valueFlags map[string]bool) []string {
-	out := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		tok := args[i]
-		if tok == "--" {
-			out = append(out, args[i:]...)
-			break
-		}
-		if strings.HasPrefix(tok, "--no-") {
-			body := strings.TrimPrefix(tok, "--no-")
-			name, eqVal, hasEq := strings.Cut(body, "=")
-			if pairedNames[name] {
-				if !hasEq {
-					out = append(out, "--"+name+"=false")
-					continue
-				}
-				if b, err := strconv.ParseBool(strings.TrimSpace(eqVal)); err == nil {
-					out = append(out, "--"+name+"="+strconv.FormatBool(!b))
-					continue
-				}
-			}
-		}
-		out = append(out, tok)
-		if strings.HasPrefix(tok, "-") && !strings.ContainsRune(tok, '=') && valueFlags[tok] && i+1 < len(args) {
-			i++
-			out = append(out, args[i])
-		}
-	}
-	return out
+	get, set := boolPtrAccessors(dst)
+	registerBoolPair(fs, get, set, alias, fmt.Sprintf("Alias for --%s", canonical), fmt.Sprintf("Alias for --no-%s", canonical), nil)
 }
 
 // constStringFlag sets *dst to val when the bare boolean-style flag is supplied.
@@ -199,6 +230,7 @@ type constStringFlag struct {
 }
 
 func (c *constStringFlag) String() string { return "false" }
+func (c *constStringFlag) Type() string   { return "bool" }
 
 func (c *constStringFlag) Set(raw string) error {
 	b, err := strconv.ParseBool(strings.TrimSpace(raw))
@@ -211,108 +243,81 @@ func (c *constStringFlag) Set(raw string) error {
 	return nil
 }
 
-func (c *constStringFlag) Type() string { return "bool" }
-
 func addConstStringFlag(fs *pflag.FlagSet, dst *string, name, val, usage string) {
 	f := fs.VarPF(&constStringFlag{dst: dst, val: val}, name, "", usage)
 	f.NoOptDefVal = "true"
 }
 
-// optIntFlag implements pflag.Value for optional *int flags.
-type optIntFlag struct {
-	dst **int
+// optScalarFlag implements pflag.Value for optional *T pointer flags (e.g. *int, *float64).
+type optScalarFlag[T any] struct {
+	dst      **T
+	typeName string
+	parse    func(string) (T, error)
+	format   func(T) string
 }
 
-func (o *optIntFlag) String() string {
+func (o *optScalarFlag[T]) String() string {
 	if o.dst == nil || *o.dst == nil {
 		return ""
 	}
-	return strconv.Itoa(**o.dst)
+	return o.format(**o.dst)
 }
 
-func (o *optIntFlag) Set(raw string) error {
-	v, err := strconv.Atoi(strings.TrimSpace(raw))
+func (o *optScalarFlag[T]) Set(raw string) error {
+	v, err := o.parse(strings.TrimSpace(raw))
 	if err != nil {
-		return fmt.Errorf("invalid integer value %q: %w", raw, err)
+		return err
 	}
 	*o.dst = &v
 	return nil
 }
 
-func (o *optIntFlag) Type() string { return "int" }
+func (o *optScalarFlag[T]) Type() string { return o.typeName }
 
 func addOptIntFlag(fs *pflag.FlagSet, dst **int, name, shorthand, usage string) {
-	fs.VarPF(&optIntFlag{dst: dst}, name, shorthand, usage)
+	fs.VarPF(&optScalarFlag[int]{
+		dst:      dst,
+		typeName: "int",
+		parse: func(s string) (int, error) {
+			v, err := strconv.Atoi(s)
+			if err != nil {
+				return 0, fmt.Errorf("invalid integer value %q: %w", s, err)
+			}
+			return v, nil
+		},
+		format: strconv.Itoa,
+	}, name, shorthand, usage)
 }
-
-// optFloat64Flag implements pflag.Value for optional *float64 flags.
-type optFloat64Flag struct {
-	dst **float64
-}
-
-func (o *optFloat64Flag) String() string {
-	if o.dst == nil || *o.dst == nil {
-		return ""
-	}
-	return strconv.FormatFloat(**o.dst, 'g', -1, 64)
-}
-
-func (o *optFloat64Flag) Set(raw string) error {
-	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil {
-		return fmt.Errorf("invalid float value %q: %w", raw, err)
-	}
-	*o.dst = &v
-	return nil
-}
-
-func (o *optFloat64Flag) Type() string { return "float64" }
 
 func addOptFloat64Flag(fs *pflag.FlagSet, dst **float64, name, usage string) {
-	fs.VarPF(&optFloat64Flag{dst: dst}, name, "", usage)
+	fs.VarPF(&optScalarFlag[float64]{
+		dst:      dst,
+		typeName: "float64",
+		parse: func(s string) (float64, error) {
+			v, err := strconv.ParseFloat(s, 64)
+			if err != nil {
+				return 0, fmt.Errorf("invalid float value %q: %w", s, err)
+			}
+			return v, nil
+		},
+		format: func(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) },
+	}, name, "", usage)
 }
 
-// addStringAlias binds an alias flag to the same string variable as canonical.
 func addStringAlias(fs *pflag.FlagSet, dst *string, alias, canonical string) {
 	fs.StringVar(dst, alias, *dst, fmt.Sprintf("Alias for --%s", canonical))
 }
 
-// addBoolAlias binds an alias bool flag to the same bool variable as canonical.
 func addBoolAlias(fs *pflag.FlagSet, dst *bool, alias, canonical string) {
 	fs.BoolVar(dst, alias, *dst, fmt.Sprintf("Alias for --%s", canonical))
 }
 
-// addIntAlias binds an alias int flag to the same int variable as canonical.
 func addIntAlias(fs *pflag.FlagSet, dst *int, alias, canonical string) {
 	fs.IntVar(dst, alias, *dst, fmt.Sprintf("Alias for --%s", canonical))
 }
 
-// addFloat64Alias binds an alias float64 flag to the same float64 variable as canonical.
 func addFloat64Alias(fs *pflag.FlagSet, dst *float64, alias, canonical string) {
 	fs.Float64Var(dst, alias, *dst, fmt.Sprintf("Alias for --%s", canonical))
-}
-
-// argvBeforeDoubleDash returns all tokens preceding the first "--" separator.
-func argvBeforeDoubleDash(args []string) []string {
-	for i, tok := range args {
-		if tok == "--" {
-			return args[:i]
-		}
-	}
-	return args
-}
-
-// hasExplicitFlag reports whether any flag in names appears before "--" in args.
-func hasExplicitFlag(args []string, names ...string) bool {
-	before := argvBeforeDoubleDash(args)
-	for _, tok := range before {
-		for _, name := range names {
-			if tok == name || strings.HasPrefix(tok, name+"=") {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // validateChoice verifies val is one of allowed (optionally lowercasing first).
@@ -374,6 +379,220 @@ func addResourceProfileFlag(fs *pflag.FlagSet, dst *string, usage string) {
 		)
 	}
 	fs.StringVar(dst, "resource-profile", *dst, usage)
+}
+
+type registryTargetOpts struct {
+	namespace           string
+	port                int
+	registryPort        *int
+	registryMemoryLimit string
+	resourceProfile     string
+}
+
+func bindRegistryTargetFlags(fs *pflag.FlagSet, profileUsage string) (*registryTargetOpts, error) {
+	defaultPort, err := schema.EnvInt("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort)
+	if err != nil {
+		return nil, err
+	}
+	t := &registryTargetOpts{
+		namespace:           schema.EnvStr("NAMESPACE", schema.DefaultChamberNamespace),
+		port:                defaultPort,
+		registryMemoryLimit: schema.EnvStr("REGISTRY_MEMORY_LIMIT", schema.DefaultRegistryMemoryLimit),
+		resourceProfile:     schema.EnvStr("CHAMBER_RESOURCE_PROFILE", schema.DefaultResourceProfile),
+	}
+	fs.StringVarP(&t.namespace, "namespace", "n", t.namespace,
+		fmt.Sprintf("Target chamber namespace in the host cluster (default: %s)", schema.DefaultChamberNamespace))
+	fs.IntVar(&t.port, "port", t.port,
+		fmt.Sprintf("Chamber apiserver port offset used to derive default registry NodePort (default: %d)", schema.DefaultAPIServerPort))
+	addOptIntFlag(fs, &t.registryPort, "registry-port", "",
+		"Explicit Kubernetes NodePort (30000..32767) & local port-forward port for chamber registry")
+	fs.StringVar(&t.registryMemoryLimit, "registry-memory-limit", t.registryMemoryLimit,
+		fmt.Sprintf("RAM limit for tmpfs & container memory (default: %s)", schema.DefaultRegistryMemoryLimit))
+	addResourceProfileFlag(fs, &t.resourceProfile, profileUsage)
+	return t, nil
+}
+
+func (t *registryTargetOpts) toChamberOptions() (chamber.ChamberOptions, error) {
+	normProfile, err := validateChoice("--resource-profile", t.resourceProfile, schema.ValidResourceProfiles, true)
+	if err != nil {
+		return chamber.ChamberOptions{}, err
+	}
+	return chamber.ChamberOptions{
+		ChamberNamespace:    t.namespace,
+		APIServerPort:       t.port,
+		RegistryPort:        t.registryPort,
+		RegistryMemoryLimit: t.registryMemoryLimit,
+		ResourceProfile:     normProfile,
+	}, nil
+}
+
+func (t *registryTargetOpts) newChamberManager() (*chamber.ChamberManager, error) {
+	opts, err := t.toChamberOptions()
+	if err != nil {
+		return nil, err
+	}
+	return chamber.NewChamberManager(opts)
+}
+
+type singleChamberCommonTarget struct {
+	namespace           *string
+	workloadNamespace   *string
+	qfs                 queueingFairSharingTarget
+	pauseImage          *string
+	scrapeInterval      *string
+	scrapeIntervalUsage string
+	port                *int
+	prometheusPort      **int
+	registryPort        **int
+	registryMemoryLimit *string
+	resourceProfile     *string
+	kueueImage          *string
+	kueueBuildDir       *string
+	kueueFeatureGates   *string
+	skipChamberDeploy   *bool
+	cleanup             *bool
+	cleanupWorkloads    *bool
+	dryRun              *bool
+}
+
+func bindSingleChamberCommonFlags(fs *pflag.FlagSet, t singleChamberCommonTarget) {
+	fs.StringVarP(t.namespace, "namespace", "n", *t.namespace,
+		"Host cluster namespace for the kueue-optimizer chamber")
+	fs.StringVar(t.workloadNamespace, "workload-namespace", *t.workloadNamespace,
+		"Namespace inside the KWOK cluster for queues and workloads")
+	addQueueingAndFairSharingFlags(fs, t.qfs, true)
+	fs.StringVar(t.pauseImage, "pause-image", *t.pauseImage, "Container image for simulated KWOK pods")
+	scrapeUsage := t.scrapeIntervalUsage
+	if scrapeUsage == "" {
+		scrapeUsage = "Prometheus scrape interval for Kueue metrics"
+	}
+	fs.StringVar(t.scrapeInterval, "scrape-interval", *t.scrapeInterval, scrapeUsage)
+	fs.IntVar(t.port, "port", *t.port, "Local port for port-forwarding the KWOK kube-apiserver")
+	addOptIntFlag(fs, t.prometheusPort, "prometheus-port", "",
+		"Local port for port-forwarding chamber Prometheus (default: 19090 + port - 16443)")
+	addOptIntFlag(fs, t.registryPort, "registry-port", "",
+		"Kubernetes NodePort (30000..32767) & local port-forward port for per-chamber registry")
+	fs.StringVar(t.registryMemoryLimit, "registry-memory-limit", *t.registryMemoryLimit,
+		"RAM limit (tmpfs sizeLimit & container limit) for per-chamber in-memory image registry")
+	addResourceProfileFlag(fs, t.resourceProfile, "")
+	fs.StringVar(t.kueueImage, "kueue-image", *t.kueueImage,
+		"Override image for kueue-controller-manager (local Docker tag or remote registry ref)")
+	fs.StringVar(t.kueueBuildDir, "kueue-build-dir", *t.kueueBuildDir,
+		"Local Kueue source checkout to docker-build and push into per-chamber registry")
+	fs.StringVar(t.kueueFeatureGates, "kueue-feature-gates", *t.kueueFeatureGates,
+		"Comma-separated Kueue feature gate overrides rendered into controller_manager_config.yaml")
+	fs.BoolVar(t.skipChamberDeploy, "skip-chamber-deploy", false,
+		"Reuse an already-running chamber in --namespace instead of deploying")
+	addBoolAlias(fs, t.skipChamberDeploy, "reuse-chamber", "skip-chamber-deploy")
+	bindCleanupActionFlags(fs, t.cleanup, t.cleanupWorkloads, t.dryRun)
+}
+
+func bindCleanupActionFlags(fs *pflag.FlagSet, cleanup, cleanupWorkloads, dryRun *bool) {
+	fs.BoolVar(cleanup, "cleanup", *cleanup, "Tear down existing chamber(s) and exit")
+	addBoolAlias(fs, cleanup, "clean", "cleanup")
+	fs.BoolVar(cleanupWorkloads, "cleanup-workloads", *cleanupWorkloads, "Delete workloads and Kueue queues in the KWOK cluster and exit")
+	addBoolAlias(fs, cleanupWorkloads, "clean-workloads", "cleanup-workloads")
+	fs.BoolVar(dryRun, "dry-run", *dryRun, "Print generated manifests/outline and exit without mutating any cluster")
+}
+
+func bindCleanupTailFlags(fs *pflag.FlagSet, noCleanup, cleanupAfter *bool) {
+	fs.BoolVar(noCleanup, "no-cleanup", *noCleanup, "Keep the chamber(s) running after completion instead of tearing down")
+	addBoolAlias(fs, noCleanup, "keep", "no-cleanup")
+	fs.BoolVar(cleanupAfter, "cleanup-after", false, "Tear down the chamber(s) after watching workloads complete (overrides NO_CLEANUP env)")
+}
+
+type commonDemoNodeQueueTarget struct {
+	nodes, nodeCPU, nodeMemoryGB, nodePods   *int
+	resourceFlavor, clusterQueue, localQueue *string
+}
+
+func bindCommonDemoNodeQueueFlags(fs *pflag.FlagSet, t commonDemoNodeQueueTarget, withNodesPerWorkerAlias bool) {
+	fs.IntVar(t.nodes, "nodes", *t.nodes, "Number of simulated KWOK nodes")
+	if withNodesPerWorkerAlias {
+		addIntAlias(fs, t.nodes, "nodes-per-worker", "nodes")
+	}
+	fs.IntVar(t.nodeCPU, "node-cpu", *t.nodeCPU, "CPUs per simulated KWOK node")
+	fs.IntVar(t.nodeMemoryGB, "node-memory-gb", *t.nodeMemoryGB, "Memory (GiB) per simulated KWOK node")
+	fs.IntVar(t.nodePods, "node-pods", *t.nodePods, "Max pods per simulated KWOK node")
+	fs.StringVar(t.resourceFlavor, "resource-flavor", *t.resourceFlavor, "ResourceFlavor name")
+	fs.StringVar(t.clusterQueue, "cluster-queue", *t.clusterQueue, "ClusterQueue name")
+	fs.StringVar(t.localQueue, "local-queue", *t.localQueue, "LocalQueue name")
+}
+
+type commonDemoJobSetTarget struct {
+	jobSets, minPods, maxPods, minCPU, maxCPU, minMemGB, maxMemGB *int
+	execSeconds                                                   *string
+}
+
+func bindCommonDemoJobSetFlags(fs *pflag.FlagSet, t commonDemoJobSetTarget) {
+	fs.IntVar(t.jobSets, "jobsets", *t.jobSets, "Number of JobSets to create")
+	fs.IntVar(t.minPods, "min-pods", *t.minPods, "Minimum pods per JobSet")
+	fs.IntVar(t.maxPods, "max-pods", *t.maxPods, "Maximum pods per JobSet")
+	fs.IntVar(t.minCPU, "min-cpu", *t.minCPU, "Minimum CPU request per pod")
+	fs.IntVar(t.maxCPU, "max-cpu", *t.maxCPU, "Maximum CPU request per pod")
+	fs.IntVar(t.minMemGB, "min-mem-gb", *t.minMemGB, "Minimum memory request (GiB) per pod")
+	fs.IntVar(t.maxMemGB, "max-mem-gb", *t.maxMemGB, "Maximum memory request (GiB) per pod")
+	fs.StringVar(t.execSeconds, "exec-seconds", *t.execSeconds, "Pod execution duration in seconds")
+}
+
+type commonMetricsEpochTarget struct {
+	workloadNamespace, queueingStrategy *string
+	startEpoch, endEpoch, step          *float64
+	queryEndEpoch                       *float64
+	queryEndEpochOpt                    **float64
+	jobSetCount, totalPods              *int
+	countsRequired                      bool
+}
+
+func bindCommonMetricsEpochFlags(fs *pflag.FlagSet, t commonMetricsEpochTarget) {
+	fs.StringVar(t.workloadNamespace, "workload-namespace", *t.workloadNamespace, "Workload namespace inside KWOK chamber(s)")
+	fs.StringVar(t.queueingStrategy, "queueing-strategy", *t.queueingStrategy, "ClusterQueue queueingStrategy (StrictFIFO or BestEffortFIFO)")
+	fs.Float64Var(t.startEpoch, "start-epoch", 0, "Evaluation window start Unix epoch seconds (required)")
+	fs.Float64Var(t.endEpoch, "end-epoch", 0, "Evaluation window end Unix epoch seconds (required)")
+	if t.queryEndEpochOpt != nil {
+		addOptFloat64Flag(fs, t.queryEndEpochOpt, "query-end-epoch", "Optional Prometheus query upper bound (after final scrape)")
+	} else if t.queryEndEpoch != nil {
+		fs.Float64Var(t.queryEndEpoch, "query-end-epoch", 0, "Optional final Prometheus query epoch (after final scrape)")
+	}
+	fs.Float64Var(t.step, "step", *t.step, "Prometheus range query step in seconds (default: 1.0)")
+	suffix := "(display metadata)"
+	if t.countsRequired {
+		suffix = "(required)"
+	}
+	fs.IntVar(t.jobSetCount, "jobset-count", 0, "Total number of JobSets / Kueue Workloads "+suffix)
+	fs.IntVar(t.totalPods, "total-pods", 0, "Total workload pods across all JobSets "+suffix)
+}
+
+func bindTransformManifestFlags(
+	fs *pflag.FlagSet,
+	rawManifest, caBundle, externalName, outConfig, outCRDs, outBootstrap *string,
+	component, configDesc, crdsDesc, bootstrapDesc string,
+) []string {
+	fs.StringVar(rawManifest, "raw-manifest", "", fmt.Sprintf("Path to raw %s kustomize YAML (required)", component))
+	fs.StringVar(caBundle, "ca-bundle", "", "CA bundle placeholder or base64 value (required)")
+	fs.StringVar(externalName, "external-name", "", "ExternalName host for rewritten webhook/metrics Services (required)")
+	fs.StringVar(outConfig, "out-config", "", configDesc)
+	fs.StringVar(outCRDs, "out-crds", "", crdsDesc)
+	fs.StringVar(outBootstrap, "out-bootstrap", "", bootstrapDesc)
+	return []string{"raw-manifest", "ca-bundle", "external-name", "out-config", "out-crds", "out-bootstrap"}
+}
+
+type genScenarioCheckOpts struct {
+	outputDir     string
+	check         bool
+	skipReadmes   bool
+	testrunnerCmd string
+}
+
+func bindGenScenarioCheckFlags(fs *pflag.FlagSet, defaultOutDir, outDirUsage, checkUsage string, withReadmeOpts bool) *genScenarioCheckOpts {
+	o := &genScenarioCheckOpts{outputDir: defaultOutDir}
+	fs.StringVar(&o.outputDir, "output-dir", o.outputDir, outDirUsage)
+	fs.BoolVar(&o.check, "check", false, checkUsage)
+	if withReadmeOpts {
+		fs.BoolVar(&o.skipReadmes, "skip-readmes", false, "With --check, skip per-scenario/cluster README.md verification")
+		fs.StringVar(&o.testrunnerCmd, "testrunner-cmd", "", "Optional testrunner command prefix rendered into suite docs")
+	}
+	return o
 }
 
 // splitCSVPreserveEmpty splits a comma-separated CLI value into trimmed slots preserving empty slots.

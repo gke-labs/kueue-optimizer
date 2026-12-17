@@ -15,8 +15,10 @@
 package scenarioreadme
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -70,7 +72,7 @@ func fmtSubsetDur(subset []*ParsedWorkload) string {
 	return fmt.Sprintf("`%.0fs / %.0fs / %.0fs / %.0fs`", dSt.P50, dSt.Avg, dSt.P90, dSt.P99)
 }
 
-func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPlan, testrunnerCmd string) []string {
+func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals, plan5m, plan10m *TargetWindowPlan, testrunnerCmd string) []string {
 	md := []string{
 		"---",
 		"",
@@ -129,27 +131,16 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetW
 		}
 		sArrStr := "n/a ($T_{\\text{test}}=0$)"
 		if sArr != nil {
-			if isDom {
-				sArrStr = fmt.Sprintf("**%.2f%%**", *sArr)
-			} else {
-				sArrStr = fmt.Sprintf("%.2f%%", *sArr)
-			}
+			sArrStr = fmtSatCell(sArr, isDom)
 		}
-		s6hStr := "n/a"
-		if s6h != nil {
-			if isDom {
-				s6hStr = fmt.Sprintf("**%.2f%%**", *s6h)
-			} else {
-				s6hStr = fmt.Sprintf("%.2f%%", *s6h)
-			}
-		}
+		s6hStr := fmtSatCell(s6h, isDom)
 		t100Str := "n/a"
 		if t100RK != nil {
 			t100Str = schema.FormatDurationHuman(*t100RK)
 		}
 		md = append(md, fmt.Sprintf(
 			"| %s | %s | `%s` %s | `%s` | %s | %s |",
-			rkDisp, FmtQuantity(cVal, rk), formatCommaFloat(wHrs, 2), unitHr, t100Str, sArrStr, s6hStr,
+			rkDisp, FmtQuantity(cVal, rk), schema.FormatCommaFloat(wHrs, 2), unitHr, t100Str, sArrStr, s6hStr,
 		))
 	}
 	md = append(md,
@@ -170,7 +161,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetW
 				plan.SpeedupStr, plan.RecDurationFlag, plan.CompArrivalSec, plan.Note,
 			))
 		}
-		quotedRel := shlexQuote(a.RelDir)
+		quotedRel := schema.ShlexQuote(a.RelDir)
 		md = append(md,
 			"",
 			"```bash",
@@ -186,24 +177,20 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetW
 
 	md = append(md, "### 7.1 Workload Breakdown & Cluster Saturation by Priority Class", "")
 
+	effectivePriority := func(w *ParsedWorkload) int {
+		if v, ok := a.PriorityValueByName[w.PriorityClass]; ok {
+			return v
+		}
+		return w.PriorityValue
+	}
+
 	wfsByPrio := make(map[prioKey][]*ParsedWorkload)
 	for _, w := range a.UnadmittedWFs {
-		effVal := w.PriorityValue
-		if v, ok := a.PriorityValueByName[w.PriorityClass]; ok {
-			effVal = v
-		}
-		pk := prioKey{name: w.PriorityClass, val: effVal}
+		pk := prioKey{name: w.PriorityClass, val: effectivePriority(w)}
 		wfsByPrio[pk] = append(wfsByPrio[pk], w)
 	}
-	orderedPriorities := make([]prioKey, 0, len(wfsByPrio))
-	for pk := range wfsByPrio {
-		orderedPriorities = append(orderedPriorities, pk)
-	}
-	sort.Slice(orderedPriorities, func(i, j int) bool {
-		if orderedPriorities[i].val != orderedPriorities[j].val {
-			return orderedPriorities[i].val > orderedPriorities[j].val
-		}
-		return orderedPriorities[i].name < orderedPriorities[j].name
+	orderedPriorities := slices.SortedFunc(maps.Keys(wfsByPrio), func(a, b prioKey) int {
+		return cmp.Or(cmp.Compare(b.val, a.val), cmp.Compare(a.name, b.name))
 	})
 
 	var orderedPriorityNames []string
@@ -218,17 +205,15 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetW
 	hasAccel := a.PrimaryAccelResource != "" && a.TotalWFAccel > 0
 	primSat := a.PrimarySatResource
 
+	accelHdr, accelSep := "", ""
 	if hasAccel {
-		md = append(md,
-			fmt.Sprintf("| Priority Class | Priority Value | Workloads | Share | Total Pods | Gang Size (`min / P50 / P90 / max`) | Duration (`P50 / AVG / P90 / P99`) | %s | `%s` Saturation | `cpu` Saturation | `memory` Saturation |", offeredColHdr(primSat, false), a.PrimaryAccelResource),
-			"| :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: |",
-		)
-	} else {
-		md = append(md,
-			fmt.Sprintf("| Priority Class | Priority Value | Workloads | Share | Total Pods | Gang Size (`min / P50 / P90 / max`) | Duration (`P50 / AVG / P90 / P99`) | %s | `cpu` Saturation | `memory` Saturation |", offeredColHdr(primSat, false)),
-			"| :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: |",
-		)
+		accelHdr = fmt.Sprintf(" `%s` Saturation |", a.PrimaryAccelResource)
+		accelSep = " ---: |"
 	}
+	md = append(md,
+		fmt.Sprintf("| Priority Class | Priority Value | Workloads | Share | Total Pods | Gang Size (`min / P50 / P90 / max`) | Duration (`P50 / AVG / P90 / P99`) | %s |%s `cpu` Saturation | `memory` Saturation |", offeredColHdr(primSat, false), accelHdr),
+		fmt.Sprintf("| :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: |%s ---: | ---: |", accelSep),
+	)
 
 	formatPrioRow := func(labelStr, prioValStr string, subset []*ParsedWorkload, boldTotal bool) string {
 		wCnt := len(subset)
@@ -246,22 +231,18 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetW
 		primHrs := a.OfferedResourceSeconds(subset, primSat) / 3600.0
 		cSatS := fmtSatCell(a.SaturationPct(subset, "cpu"), primSat == "cpu" || boldTotal)
 		mSatS := fmtSatCell(a.SaturationPct(subset, "memory"), primSat == "memory" || boldTotal)
-		cntStr := formatCommaInt(int64(wCnt))
+		cntStr := schema.FormatCommaInt(int64(wCnt))
 		if boldTotal {
 			cntStr = "**" + cntStr + "**"
 		}
+		accelCell := ""
 		if hasAccel {
-			aSatS := fmtSatCell(a.SaturationPct(subset, a.PrimaryAccelResource), primSat == a.PrimaryAccelResource || boldTotal)
-			return fmt.Sprintf(
-				"| %s | %s | %s | %.1f%% | %s | %s | %s | %s | %s | %s | %s |",
-				labelStr, prioValStr, cntStr, wShare, formatCommaInt(int64(pSt.Sum)), gangStr, durStr,
-				formatCommaFloat(primHrs, 1), aSatS, cSatS, mSatS,
-			)
+			accelCell = fmt.Sprintf(" %s |", fmtSatCell(a.SaturationPct(subset, a.PrimaryAccelResource), primSat == a.PrimaryAccelResource || boldTotal))
 		}
 		return fmt.Sprintf(
-			"| %s | %s | %s | %.1f%% | %s | %s | %s | %s | %s | %s |",
-			labelStr, prioValStr, cntStr, wShare, formatCommaInt(int64(pSt.Sum)), gangStr, durStr,
-			formatCommaFloat(primHrs, 1), cSatS, mSatS,
+			"| %s | %s | %s | %.1f%% | %s | %s | %s | %s |%s %s | %s |",
+			labelStr, prioValStr, cntStr, wShare, schema.FormatCommaInt(int64(pSt.Sum)), gangStr, durStr,
+			schema.FormatCommaFloat(primHrs, 1), accelCell, cSatS, mSatS,
 		)
 	}
 
@@ -286,19 +267,8 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetW
 	for k := range wfsByLQ {
 		lqKeySet[k] = true
 	}
-	orderedLQKeys := make([]schema.NamespaceNameKey, 0, len(lqKeySet))
-	for k := range lqKeySet {
-		orderedLQKeys = append(orderedLQKeys, k)
-	}
-	sort.Slice(orderedLQKeys, func(i, j int) bool {
-		ci, cj := len(wfsByLQ[orderedLQKeys[i]]), len(wfsByLQ[orderedLQKeys[j]])
-		if ci != cj {
-			return ci > cj
-		}
-		if orderedLQKeys[i].Namespace != orderedLQKeys[j].Namespace {
-			return orderedLQKeys[i].Namespace < orderedLQKeys[j].Namespace
-		}
-		return orderedLQKeys[i].Name < orderedLQKeys[j].Name
+	orderedLQKeys := slices.SortedFunc(maps.Keys(lqKeySet), func(a, b schema.NamespaceNameKey) int {
+		return cmp.Or(cmp.Compare(len(wfsByLQ[b]), len(wfsByLQ[a])), cmpNamespaceNameKey(a, b))
 	})
 
 	lqCQSatHdr := "Target CQ Nominal Quota Saturation"
@@ -310,20 +280,15 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetW
 		"| :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :--- |",
 	)
 
-	cqNomCache := make(map[string]map[string]float64, len(a.CQsByName))
-	for cqN, cqO := range a.CQsByName {
-		cqNomCache[cqN] = ExtractRGTotals(asMap(cqO["spec"])).NomTotals
-	}
-
 	for _, lqK := range orderedLQKeys {
 		subset := wfsByLQ[lqK]
 		lqObj := a.LQsByKey[lqK]
-		targetCQRaw := strings.TrimSpace(pyStrOrEmpty(asMap(lqObj["spec"])["clusterQueue"]))
+		targetCQRaw := strings.TrimSpace(pyStrOrEmpty(schema.AsMap(lqObj["spec"])["clusterQueue"]))
 		targetCQDisp := "*(undeclared)*"
 		if targetCQRaw != "" {
 			targetCQDisp = fmt.Sprintf("`%s`", targetCQRaw)
 		}
-		cqNom := cqNomCache[targetCQRaw]
+		cqNom := cqRGCache[targetCQRaw].NomTotals
 
 		wCnt := len(subset)
 		wShare := 0.0
@@ -359,8 +324,8 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetW
 		}
 		md = append(md, fmt.Sprintf(
 			"| `%s/%s` | %s | **%s** | %.1f%% | %s | %s | %s | %s | %s | %s |",
-			lqK.Namespace, lqK.Name, targetCQDisp, formatCommaInt(int64(wCnt)), wShare,
-			formatCommaInt(int64(pSt.Sum)), durStr, formatCommaFloat(offeredSec/3600.0, 1),
+			lqK.Namespace, lqK.Name, targetCQDisp, schema.FormatCommaInt(int64(wCnt)), wShare,
+			schema.FormatCommaInt(int64(pSt.Sum)), durStr, schema.FormatCommaFloat(offeredSec/3600.0, 1),
 			fmtSatCell(clSat, true), fmtSatCell(cqSat, true), prioBrk,
 		))
 	}
@@ -387,14 +352,14 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetW
 				continue
 			}
 			lqObj := a.LQsByKey[lqK]
-			targetCQRaw := strings.TrimSpace(pyStrOrEmpty(asMap(lqObj["spec"])["clusterQueue"]))
+			targetCQRaw := strings.TrimSpace(pyStrOrEmpty(schema.AsMap(lqObj["spec"])["clusterQueue"]))
 			targetCQHTML := "<i>(undeclared)</i>"
 			if targetCQRaw != "" {
 				targetCQHTML = fmt.Sprintf("<code>%s</code>", targetCQRaw)
 			}
 			md = append(md,
 				"<details>",
-				fmt.Sprintf("<summary><b>LocalQueue <code>%s/%s</code> → ClusterQueue %s</b> (%s workloads)</summary>", lqK.Namespace, lqK.Name, targetCQHTML, formatCommaInt(int64(len(subset)))),
+				fmt.Sprintf("<summary><b>LocalQueue <code>%s/%s</code> → ClusterQueue %s</b> (%s workloads)</summary>", lqK.Namespace, lqK.Name, targetCQHTML, schema.FormatCommaInt(int64(len(subset)))),
 				"",
 				fmt.Sprintf("| Priority Class | Priority Value | Workloads | Share of LQ | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Cluster `%s` Saturation | Cluster `%s` Saturation |", detCol1, detCol2),
 				"| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |",
@@ -403,11 +368,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetW
 				var pSub []*ParsedWorkload
 				sumPods := 0
 				for _, w := range subset {
-					effVal := w.PriorityValue
-					if v, ok := a.PriorityValueByName[w.PriorityClass]; ok {
-						effVal = v
-					}
-					if w.PriorityClass == pk.name && effVal == pk.val {
+					if w.PriorityClass == pk.name && effectivePriority(w) == pk.val {
 						pSub = append(pSub, w)
 						sumPods += w.TotalPods
 					}
@@ -417,9 +378,9 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, plan5m, plan10m *TargetW
 				}
 				md = append(md, fmt.Sprintf(
 					"| `%s` | `%d` | **%s** | %.1f%% | %s | %s | %s | %s |",
-					pk.name, pk.val, formatCommaInt(int64(len(pSub))),
+					pk.name, pk.val, schema.FormatCommaInt(int64(len(pSub))),
 					100.0*float64(len(pSub))/float64(len(subset)),
-					formatCommaInt(int64(sumPods)), fmtSubsetDur(pSub),
+					schema.FormatCommaInt(int64(sumPods)), fmtSubsetDur(pSub),
 					fmtSatCell(a.SaturationPct(pSub, detCol1), false),
 					fmtSatCell(a.SaturationPct(pSub, detCol2), false),
 				))

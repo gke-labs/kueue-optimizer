@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 	"k8s.io/client-go/rest"
 )
 
@@ -140,7 +141,7 @@ func TestSnapshotD1NoAmbientKubeconfigAndLiveFailFast(t *testing.T) {
 	}
 	failNodes = false
 	snap := FetchClusterSnapshotFromClient(context.Background(), cc)
-	if snap == nil || len(asMapSlice(snap["nodes"])) != 1 {
+	if snap == nil || len(schema.SliceOfMaps(snap["nodes"])) != 1 {
 		t.Errorf("expected live snapshot with 1 node, got %v", snap)
 	}
 }

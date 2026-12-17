@@ -37,6 +37,8 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/utils/ptr"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const (
@@ -153,10 +155,8 @@ func (h *HostClient) DeleteNamespace(ctx context.Context, name string) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out waiting for namespace %q to finish terminating", name)
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("wait for namespace %q deletion cancelled: %w", name, ctx.Err())
-		case <-time.After(500 * time.Millisecond):
+		if err := schema.SleepContext(ctx, 500*time.Millisecond); err != nil {
+			return fmt.Errorf("wait for namespace %q deletion cancelled: %w", name, err)
 		}
 	}
 }
@@ -343,18 +343,17 @@ func (h *HostClient) SSAApplyDocs(ctx context.Context, docs []map[string]any, fi
 	}
 
 	flattened := flattenListDocs(docs)
-	ordered := orderNamespacesFirst(flattened)
+	ordered := schema.OrderNamespacesFirst(flattened)
 	patchOpts := metav1.PatchOptions{
 		FieldManager: fm,
 		Force:        ptr.To(true),
 	}
 
 	for _, doc := range ordered {
-		apiVersion := stringFromAny(doc["apiVersion"])
-		kind := stringFromAny(doc["kind"])
-		meta, _ := doc["metadata"].(map[string]any)
-		name := strings.TrimSpace(stringFromAny(meta["name"]))
-		ns := strings.TrimSpace(stringFromAny(meta["namespace"]))
+		apiVersion := schema.AsString(doc["apiVersion"])
+		kind := schema.AsString(doc["kind"])
+		name := strings.TrimSpace(schema.MetaName(doc))
+		ns := strings.TrimSpace(schema.MetaNamespace(doc))
 		if kind == "" || name == "" {
 			return fmt.Errorf("manifest document must define kind and metadata.name (got kind=%q name=%q)", kind, name)
 		}
@@ -437,8 +436,8 @@ func flattenListDocs(docs []map[string]any) []map[string]any {
 		if d == nil {
 			continue
 		}
-		if stringFromAny(d["kind"]) == "List" {
-			if items, ok := asAnySlice(d["items"]); ok {
+		if schema.AsString(d["kind"]) == "List" {
+			if items := schema.AsSlice(d["items"]); items != nil {
 				for _, it := range items {
 					if m, ok := it.(map[string]any); ok {
 						out = append(out, m)
@@ -450,19 +449,6 @@ func flattenListDocs(docs []map[string]any) []map[string]any {
 		out = append(out, d)
 	}
 	return out
-}
-
-func orderNamespacesFirst(docs []map[string]any) []map[string]any {
-	namespaces := make([]map[string]any, 0)
-	others := make([]map[string]any, 0, len(docs))
-	for _, d := range docs {
-		if stringFromAny(d["kind"]) == "Namespace" {
-			namespaces = append(namespaces, d)
-		} else {
-			others = append(others, d)
-		}
-	}
-	return append(namespaces, others...)
 }
 
 func annotateGKEAuthError(err error) error {

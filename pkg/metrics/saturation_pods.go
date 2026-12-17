@@ -15,31 +15,16 @@
 package metrics
 
 import (
+	"cmp"
 	"fmt"
 	"math"
-	"regexp"
-	"sort"
+	"slices"
 	"strings"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 var (
-	failedFinishTokens = []string{
-		"failed",
-		"failure",
-		"error",
-		"timeout",
-		"ownernotfound",
-		"outofsync",
-		"backofflimitexceeded",
-		"backoff limit",
-		"deadlineexceeded",
-		"deadline",
-		"exceeded",
-		"cancel",
-		"abort",
-		"podfailurepolicy",
-		"pods succeeded: 0/",
-	}
 	succeededFinishReasons = map[string]bool{
 		"succeeded": true,
 	}
@@ -48,78 +33,38 @@ var (
 		"succeeded",
 		"completed",
 	}
-	zeroFailedMsgRe   = regexp.MustCompile(`\b0\s+failed\b|\bfailed\s*[:=]\s*0\b`)
-	failedFinishMsgRe = []*regexp.Regexp{
-		regexp.MustCompile(`\bfailed\b`),
-		regexp.MustCompile(`\bfailure\b`),
-		regexp.MustCompile(`\berror(?:s|ed)?\b`),
-		regexp.MustCompile(`\btimeout\b`),
-		regexp.MustCompile(`\bownernotfound\b`),
-		regexp.MustCompile(`\boutofsync\b`),
-		regexp.MustCompile(`\bbackofflimitexceeded\b`),
-		regexp.MustCompile(`\bbackoff\s+limit\b`),
-		regexp.MustCompile(`\bdeadlineexceeded\b`),
-		regexp.MustCompile(`\bdeadline\b`),
-		regexp.MustCompile(`\bexceeded\b`),
-		regexp.MustCompile(`\bcancel`),
-		regexp.MustCompile(`\babort`),
-		regexp.MustCompile(`\bpodfailurepolicy\b`),
-	}
 )
 
 // IsFailedFinishCondition returns true when a Kueue Finished=True condition indicates failure rather than success.
 func IsFailedFinishCondition(finReason, finMsg string) bool {
-	reason := strings.ToLower(strings.TrimSpace(finReason))
-	msg := strings.ToLower(strings.TrimSpace(finMsg))
-	if succeededFinishReasons[reason] {
-		return strings.Contains(msg, "pods succeeded: 0/")
-	}
-	for _, tok := range failedFinishTokens {
-		if strings.Contains(reason, tok) {
-			return true
-		}
-	}
-	if msg == "" {
-		return false
-	}
-	cleanMsg := zeroFailedMsgRe.ReplaceAllString(msg, "")
-	if strings.Contains(cleanMsg, "pods succeeded: 0/") {
-		return true
-	}
-	for _, rx := range failedFinishMsgRe {
-		if rx.MatchString(cleanMsg) {
-			return true
-		}
-	}
-	return false
+	return schema.IsFailedFinishCondition(finReason, finMsg)
 }
 
 func podMatchesPodSet(pod map[string]any, psName string) bool {
 	if psName == "" || pod == nil {
 		return false
 	}
-	pMeta := asMap(pod["metadata"])
-	pLabels := asMap(pMeta["labels"])
-	pAnns := asMap(pMeta["annotations"])
+	pLabels := schema.MetaLabels(pod)
+	pAnns := schema.MetaAnnotations(pod)
 
 	for _, cand := range []string{
-		asString(pAnns["kueue.x-k8s.io/role-hash"]),
-		asString(pLabels["jobset.sigs.k8s.io/replicatedjob-name"]),
-		asString(pAnns["jobset.sigs.k8s.io/replicatedjob-name"]),
-		asString(pLabels["kueue.x-k8s.io/podset"]),
-		asString(pAnns["kueue.x-k8s.io/podset"]),
-		asString(pLabels["ray.io/group"]),
+		schema.AnyToString(pAnns["kueue.x-k8s.io/role-hash"]),
+		schema.AnyToString(pLabels["jobset.sigs.k8s.io/replicatedjob-name"]),
+		schema.AnyToString(pAnns["jobset.sigs.k8s.io/replicatedjob-name"]),
+		schema.AnyToString(pLabels["kueue.x-k8s.io/podset"]),
+		schema.AnyToString(pAnns["kueue.x-k8s.io/podset"]),
+		schema.AnyToString(pLabels["ray.io/group"]),
 	} {
 		if psName == cand {
 			return true
 		}
 	}
 	if psName == "head" &&
-		(asString(pLabels["ray.io/node-type"]) == "head" || asString(pLabels["ray.io/group"]) == "headgroup") {
+		(schema.AnyToString(pLabels["ray.io/node-type"]) == "head" || schema.AnyToString(pLabels["ray.io/group"]) == "headgroup") {
 		return true
 	}
 	if rawIdx, exists := pLabels["leaderworkerset.sigs.k8s.io/worker-index"]; exists && rawIdx != nil {
-		idxStr := strings.TrimSpace(asString(rawIdx))
+		idxStr := strings.TrimSpace(schema.AnyToString(rawIdx))
 		if psName == "leader" && idxStr == "0" {
 			return true
 		}
@@ -127,17 +72,14 @@ func podMatchesPodSet(pod map[string]any, psName string) bool {
 			return true
 		}
 	}
-	kfReplica := strings.TrimSpace(asString(pLabels["training.kubeflow.org/replica-type"]))
+	kfReplica := strings.TrimSpace(schema.AnyToString(pLabels["training.kubeflow.org/replica-type"]))
 	if kfReplica == "" {
-		kfReplica = strings.TrimSpace(asString(pLabels["kubeflow.org/replica-type"]))
+		kfReplica = strings.TrimSpace(schema.AnyToString(pLabels["kubeflow.org/replica-type"]))
 	}
 	if kfReplica == "" {
-		kfReplica = strings.TrimSpace(asString(pAnns["training.kubeflow.org/replica-type"]))
+		kfReplica = strings.TrimSpace(schema.AnyToString(pAnns["training.kubeflow.org/replica-type"]))
 	}
-	if kfReplica != "" && strings.EqualFold(kfReplica, psName) {
-		return true
-	}
-	return false
+	return kfReplica != "" && strings.EqualFold(kfReplica, psName)
 }
 
 type podPrefKey struct {
@@ -148,31 +90,25 @@ type podPrefKey struct {
 	uidOrName        string
 }
 
-func (a podPrefKey) greaterThan(b podPrefKey) bool {
-	if a.isSucceeded != b.isSucceeded {
-		return a.isSucceeded > b.isSucceeded
-	}
-	if a.isNotTerminating != b.isNotTerminating {
-		return a.isNotTerminating > b.isNotTerminating
-	}
-	if a.startEpoch != b.startEpoch {
-		return a.startEpoch > b.startEpoch
-	}
-	if a.createdEpoch != b.createdEpoch {
-		return a.createdEpoch > b.createdEpoch
-	}
-	return a.uidOrName > b.uidOrName
+func (a podPrefKey) compare(b podPrefKey) int {
+	return cmp.Or(
+		cmp.Compare(a.isSucceeded, b.isSucceeded),
+		cmp.Compare(a.isNotTerminating, b.isNotTerminating),
+		cmp.Compare(a.startEpoch, b.startEpoch),
+		cmp.Compare(a.createdEpoch, b.createdEpoch),
+		cmp.Compare(a.uidOrName, b.uidOrName),
+	)
 }
 
 func podDedupPreferenceKey(pod map[string]any) podPrefKey {
-	pMeta := asMap(pod["metadata"])
-	pStatus := asMap(pod["status"])
+	pMeta := schema.AsMap(pod["metadata"])
+	pStatus := schema.AsMap(pod["status"])
 	isSucceeded := 0
-	if asString(pStatus["phase"]) == "Succeeded" {
+	if schema.AnyToString(pStatus["phase"]) == "Succeeded" {
 		isSucceeded = 1
 	}
 	isNotTerminating := 1
-	if pMeta["deletionTimestamp"] != nil && asString(pMeta["deletionTimestamp"]) != "" {
+	if pMeta["deletionTimestamp"] != nil && schema.AnyToString(pMeta["deletionTimestamp"]) != "" {
 		isNotTerminating = 0
 	}
 	startEp := -1.0
@@ -183,9 +119,9 @@ func podDedupPreferenceKey(pod map[string]any) podPrefKey {
 	if t, ok := parseRFC3339Opt(pMeta["creationTimestamp"]); ok {
 		createdEp = t
 	}
-	uidOrName := asString(pMeta["uid"])
+	uidOrName := schema.AnyToString(pMeta["uid"])
 	if uidOrName == "" {
-		uidOrName = asString(pMeta["name"])
+		uidOrName = schema.AnyToString(pMeta["name"])
 	}
 	return podPrefKey{
 		isSucceeded:      isSucceeded,
@@ -214,16 +150,16 @@ func distinctPodSetPods(
 		if pod == nil {
 			continue
 		}
-		phase := asString(asMap(pod["status"])["phase"])
+		phase := schema.AnyToString(schema.AsMap(pod["status"])["phase"])
 		if !allowedPhases[phase] {
 			continue
 		}
 		if !isSinglePodSet && !podMatchesPodSet(pod, psName) {
 			continue
 		}
-		pMeta := asMap(pod["metadata"])
-		pLabels := asMap(pMeta["labels"])
-		pAnns := asMap(pMeta["annotations"])
+		pMeta := schema.AsMap(pod["metadata"])
+		pLabels := schema.AsMap(pMeta["labels"])
+		pAnns := schema.AsMap(pMeta["annotations"])
 
 		compIdx, hasComp := nonNilVal(pLabels, LabelJobCompletionIndex)
 		if !hasComp {
@@ -236,25 +172,25 @@ func distinctPodSetPods(
 
 		var key string
 		if hasComp {
-			rjName := asString(pLabels["jobset.sigs.k8s.io/replicatedjob-name"])
+			rjName := schema.AnyToString(pLabels["jobset.sigs.k8s.io/replicatedjob-name"])
 			if rjName == "" {
-				rjName = asString(pAnns["jobset.sigs.k8s.io/replicatedjob-name"])
+				rjName = schema.AnyToString(pAnns["jobset.sigs.k8s.io/replicatedjob-name"])
 			}
-			jobKey := asString(pLabels["jobset.sigs.k8s.io/job-index"])
+			jobKey := schema.AnyToString(pLabels["jobset.sigs.k8s.io/job-index"])
 			if jobKey == "" {
-				jobKey = asString(pLabels["batch.kubernetes.io/job-name"])
+				jobKey = schema.AnyToString(pLabels["batch.kubernetes.io/job-name"])
 			}
-			key = "idx\x00" + rjName + "\x00" + jobKey + "\x00" + asString(compIdx)
+			key = "idx\x00" + rjName + "\x00" + jobKey + "\x00" + schema.AnyToString(compIdx)
 		} else if hasPG {
-			roleHash := asString(pAnns["kueue.x-k8s.io/role-hash"])
+			roleHash := schema.AnyToString(pAnns["kueue.x-k8s.io/role-hash"])
 			if roleHash == "" {
 				roleHash = psName
 			}
-			key = "pg_idx\x00" + roleHash + "\x00" + asString(pgIdx)
+			key = "pg_idx\x00" + roleHash + "\x00" + schema.AnyToString(pgIdx)
 		} else {
-			pid := asString(pMeta["uid"])
+			pid := schema.AnyToString(pMeta["uid"])
 			if pid == "" {
-				pid = asString(pMeta["name"])
+				pid = schema.AnyToString(pMeta["name"])
 			}
 			if pid == "" {
 				pid = fmt.Sprintf("anon-%d", idx)
@@ -273,7 +209,7 @@ func distinctPodSetPods(
 			prevRank = podDedupPreferenceKey(prev.pod)
 		}
 		candRank := podDedupPreferenceKey(pod)
-		if candRank.greaterThan(prevRank) {
+		if candRank.compare(prevRank) > 0 {
 			byKey[key] = dedupEntry{hasRank: true, rank: candRank, pod: pod}
 		} else if !prev.hasRank {
 			byKey[key] = dedupEntry{hasRank: true, rank: prevRank, pod: prev.pod}
@@ -288,12 +224,12 @@ func distinctPodSetPods(
 }
 
 func podTerminatedFinishEpoch(pod map[string]any) (float64, bool) {
-	pMeta := asMap(pod["metadata"])
-	pStatus := asMap(pod["status"])
+	pMeta := schema.AsMap(pod["metadata"])
+	pStatus := schema.AsMap(pod["status"])
 	var maxFin float64
 	hasFin := false
-	for _, cs := range asMapSlice(pStatus["containerStatuses"]) {
-		term := asMap(asMap(cs["state"])["terminated"])
+	for _, cs := range schema.SliceOfMaps(pStatus["containerStatuses"]) {
+		term := schema.AsMap(schema.AsMap(cs["state"])["terminated"])
 		if t, ok := parseRFC3339Opt(term["finishedAt"]); ok {
 			if !hasFin || t > maxFin {
 				maxFin = t
@@ -310,10 +246,10 @@ func podTerminatedFinishEpoch(pod map[string]any) (float64, bool) {
 func podContainerStartEpoch(pStatus map[string]any) (float64, bool) {
 	var minStart float64
 	hasStart := false
-	for _, cs := range asMapSlice(pStatus["containerStatuses"]) {
-		state := asMap(cs["state"])
+	for _, cs := range schema.SliceOfMaps(pStatus["containerStatuses"]) {
+		state := schema.AsMap(cs["state"])
 		for _, phaseKey := range []string{"running", "terminated"} {
-			if t, ok := parseRFC3339Opt(asMap(state[phaseKey])["startedAt"]); ok {
+			if t, ok := parseRFC3339Opt(schema.AsMap(state[phaseKey])["startedAt"]); ok {
 				if !hasStart || t < minStart {
 					minStart = t
 					hasStart = true
@@ -325,8 +261,8 @@ func podContainerStartEpoch(pStatus map[string]any) (float64, bool) {
 }
 
 func resolvePodStartEpoch(pod map[string]any, tAdmit float64, requeueCnt int) float64 {
-	pMeta := asMap(pod["metadata"])
-	pStatus := asMap(pod["status"])
+	pMeta := schema.AsMap(pod["metadata"])
+	pStatus := schema.AsMap(pod["status"])
 	podStartRaw, ok := parseRFC3339Opt(pStatus["startTime"])
 	if !ok {
 		podStartRaw, ok = podContainerStartEpoch(pStatus)
@@ -355,7 +291,7 @@ func capPodSetPodsForCredit(ps PodSetSlice, distinctPods []map[string]any) []map
 	var runningPods []map[string]any
 	var succPods []map[string]any
 	for _, pod := range distinctPods {
-		switch asString(asMap(pod["status"])["phase"]) {
+		switch schema.AnyToString(schema.AsMap(pod["status"])["phase"]) {
 		case "Running":
 			runningPods = append(runningPods, pod)
 		case "Succeeded":
@@ -363,8 +299,8 @@ func capPodSetPodsForCredit(ps PodSetSlice, distinctPods []map[string]any) []map
 		}
 	}
 	if len(runningPods) > ps.PodCount {
-		sort.SliceStable(runningPods, func(i, j int) bool {
-			return podDedupPreferenceKey(runningPods[i]).greaterThan(podDedupPreferenceKey(runningPods[j]))
+		slices.SortStableFunc(runningPods, func(a, b map[string]any) int {
+			return podDedupPreferenceKey(b).compare(podDedupPreferenceKey(a))
 		})
 		runningPods = runningPods[:ps.PodCount]
 	}
@@ -388,7 +324,7 @@ func creditPodSetPerPod(
 		perPodRes[rk] = rv / float64(ps.PodCount)
 	}
 	for _, pod := range bounded {
-		phase := asString(asMap(pod["status"])["phase"])
+		phase := schema.AnyToString(schema.AsMap(pod["status"])["phase"])
 		podStart := resolvePodStartEpoch(pod, tAdmit, requeueCnt)
 		var dEffPod, dFullPod float64
 		switch phase {
@@ -416,16 +352,16 @@ func creditPodSetPerPod(
 	}
 }
 
-func partitionPodsByPodSet(pods []map[string]any, slices []PodSetSlice) map[string][]map[string]any {
-	byPS := make(map[string][]map[string]any, len(slices))
-	for _, ps := range slices {
+func partitionPodsByPodSet(pods []map[string]any, psSlices []PodSetSlice) map[string][]map[string]any {
+	byPS := make(map[string][]map[string]any, len(psSlices))
+	for _, ps := range psSlices {
 		byPS[ps.Name] = nil
 	}
 	for _, pod := range pods {
 		if pod == nil {
 			continue
 		}
-		for _, ps := range slices {
+		for _, ps := range psSlices {
 			if podMatchesPodSet(pod, ps.Name) {
 				byPS[ps.Name] = append(byPS[ps.Name], pod)
 				break
@@ -445,11 +381,11 @@ func hasAnyMappedPods(m map[string][]map[string]any) bool {
 }
 
 func isResubmittedT0Preemption(wl, meta map[string]any) bool {
-	if isTrueString(asMap(meta["annotations"])[AnnPreemptedT0Resubmit]) {
+	if isTrueString(schema.AsMap(meta["annotations"])[AnnPreemptedT0Resubmit]) {
 		return true
 	}
-	for _, ps := range asMapSlice(asMap(wl["spec"])["podSets"]) {
-		tplAnns := asMap(asMap(asMap(ps["template"])["metadata"])["annotations"])
+	for _, ps := range schema.SliceOfMaps(schema.AsMap(wl["spec"])["podSets"]) {
+		tplAnns := schema.MetaAnnotations(schema.AsMap(ps["template"]))
 		if isTrueString(tplAnns[AnnPreemptedT0Resubmit]) {
 			return true
 		}
@@ -462,24 +398,24 @@ var (
 	phaseRunningOrSucceeded = map[string]bool{"Running": true, "Succeeded": true}
 )
 
-func allPodSetsRecovered(slices []PodSetSlice, pods []map[string]any, podsByPS map[string][]map[string]any) bool {
-	isSinglePS := len(slices) == 1
+func allPodSetsRecovered(psSlices []PodSetSlice, pods []map[string]any, podsByPS map[string][]map[string]any) bool {
+	isSinglePS := len(psSlices) == 1
 	hasMatches := isSinglePS || hasAnyMappedPods(podsByPS)
 	if !hasMatches {
 		totalReq := 0
-		for _, s := range slices {
+		for _, s := range psSlices {
 			totalReq += s.PodCount
 		}
 		totalSucc := 0
 		for _, p := range pods {
-			if asString(asMap(p["status"])["phase"]) == "Succeeded" {
+			if schema.AnyToString(schema.AsMap(p["status"])["phase"]) == "Succeeded" {
 				totalSucc++
 			}
 		}
 		return totalReq > 0 && totalSucc >= totalReq
 	}
 	anyNonEmpty := false
-	for _, ps := range slices {
+	for _, ps := range psSlices {
 		if ps.PodCount <= 0 {
 			continue
 		}
@@ -495,5 +431,3 @@ func allPodSetsRecovered(slices []PodSetSlice, pods []map[string]any, podsByPS m
 	}
 	return anyNonEmpty
 }
-
-// ClassifyWorkloadForSaturation classifies one Kueue Workload and computes its per-PodSet

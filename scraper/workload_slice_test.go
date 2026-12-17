@@ -15,13 +15,11 @@
 package main
 
 import (
-	"os"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
-	"k8s.io/utils/ptr"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
@@ -51,49 +49,24 @@ func TestWorkloadSliceReplacedRecordedAsPartialExecution(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestScraper(t, Config{}, nil, nil, nil)
-			wl := &kueuev1beta2.Workload{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "job-elastic-1a2b3",
-					Namespace:         "ai-lab",
-					CreationTimestamp: metav1.NewTime(t0),
-					OwnerReferences: []metav1.OwnerReference{
-						{APIVersion: "batch/v1", Kind: "Job", Name: "elastic", Controller: ptr.To(true)},
-					},
-				},
-				Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-main"},
-				Status: kueuev1beta2.WorkloadStatus{
-					Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
-					Conditions: []metav1.Condition{
-						{
-							Type:               kueuev1beta2.WorkloadAdmitted,
-							Status:             metav1.ConditionTrue,
-							Reason:             "Admitted",
-							LastTransitionTime: metav1.NewTime(t0),
-						},
-					},
-				},
-			}
+			wl := testWorkload("ai-lab", "job-elastic-1a2b3",
+				withWlCreated(t0),
+				withWlOwner("batch/v1", "Job", "elastic", true),
+				withWlQueue("lq-main"),
+				withWlAdmitted("cq-main", t0),
+			)
 			s.handleWorkloadWatchEventAt(watch.Added, wl, t0)
 
 			wlDone := wl.DeepCopy()
-			wlDone.Status.Conditions = append(wlDone.Status.Conditions, metav1.Condition{
-				Type:               kueuev1beta2.WorkloadFinished,
-				Status:             metav1.ConditionTrue,
-				Reason:             tc.finishedReason,
-				Message:            "Workload finished with " + tc.finishedReason,
-				LastTransitionTime: metav1.NewTime(t0.Add(20 * time.Second)),
-			})
+			wlDone.Status.Conditions = append(wlDone.Status.Conditions,
+				wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, tc.finishedReason, t0.Add(20*time.Second), "Workload finished with "+tc.finishedReason))
 			s.handleWorkloadWatchEventAt(watch.Modified, wlDone, t0.Add(20*time.Second))
 			// Shutdown flush must NOT emit a duplicate ScrapeEnded for finished/replaced slice.
 			s.flushInFlightWorkloadsAsPartial(t0.Add(60 * time.Second))
 
-			rawExec, err := os.ReadFile(s.cfg.ExecutionTimeFile)
-			if err != nil {
-				t.Fatalf("read execution-time.json: %v", err)
-			}
-			evs := readJSONLines[ExecutionTimeEvent](t, rawExec)
+			evs := readExecEvents(t, s)
 			if len(evs) != 2 {
-				t.Fatalf("expected 2 events [Admitted, %s], got %d:\n%s", tc.wantEventType, len(evs), string(rawExec))
+				t.Fatalf("expected 2 events [Admitted, %s], got %d: %+v", tc.wantEventType, len(evs), evs)
 			}
 			if evs[1].EventType != tc.wantEventType {
 				t.Errorf("evs[1].EventType = %q, want %q", evs[1].EventType, tc.wantEventType)
@@ -115,21 +88,13 @@ func TestWorkloadSliceReplacedPredecessorAndLatchedPreempted(t *testing.T) {
 	t0 := time.Date(2026, 11, 25, 11, 0, 0, 0, time.UTC)
 
 	mkSlice := func(name string, conds ...metav1.Condition) *kueuev1beta2.Workload {
-		return &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              name,
-				Namespace:         "ai-lab",
-				CreationTimestamp: metav1.NewTime(t0),
-				OwnerReferences: []metav1.OwnerReference{
-					{APIVersion: "batch/v1", Kind: "Job", Name: "elastic-job", Controller: ptr.To(true)},
-				},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-main"},
-			Status: kueuev1beta2.WorkloadStatus{
-				Admission:  &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
-				Conditions: conds,
-			},
-		}
+		return testWorkload("ai-lab", name,
+			withWlCreated(t0),
+			withWlOwner("batch/v1", "Job", "elastic-job", true),
+			withWlQueue("lq-main"),
+			withWlAdmission("cq-main"),
+			withWlConds(conds...),
+		)
 	}
 
 	t.Run("predecessor WorkloadSliceReplaced and GC delete do not clobber active replacement slice", func(t *testing.T) {
@@ -137,24 +102,15 @@ func TestWorkloadSliceReplacedPredecessorAndLatchedPreempted(t *testing.T) {
 		oKey := "Job/ai-lab/elastic-job"
 
 		// 1. slice1 is admitted, then replacement slice2 is admitted first (standard Kueue elastic handoff).
-		slice1 := mkSlice("job-elastic-slice1", metav1.Condition{
-			Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0),
-		})
-		slice2 := mkSlice("job-elastic-slice2", metav1.Condition{
-			Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(15 * time.Second)),
-		})
+		slice1 := mkSlice("job-elastic-slice1", wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0))
+		slice2 := mkSlice("job-elastic-slice2", wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0.Add(15*time.Second)))
 		s.handleWorkloadWatchEventAt(watch.Added, slice1, t0)
 		s.handleWorkloadWatchEventAt(watch.Added, slice2, t0.Add(15*time.Second))
 
 		// 2. slice1 transitions to Finished=True (WorkloadSliceReplaced) AFTER slice2 is already Admitted.
 		slice1Replaced := slice1.DeepCopy()
-		slice1Replaced.Status.Conditions = append(slice1Replaced.Status.Conditions, metav1.Condition{
-			Type:               kueuev1beta2.WorkloadFinished,
-			Status:             metav1.ConditionTrue,
-			Reason:             kueuev1beta2.WorkloadSliceReplaced,
-			Message:            "Replaced by slice2",
-			LastTransitionTime: metav1.NewTime(t0.Add(16 * time.Second)),
-		})
+		slice1Replaced.Status.Conditions = append(slice1Replaced.Status.Conditions,
+			wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadSliceReplaced, t0.Add(16*time.Second), "Replaced by slice2"))
 		s.handleWorkloadWatchEventAt(watch.Modified, slice1Replaced, t0.Add(16*time.Second))
 
 		s.mu.Lock()
@@ -176,13 +132,9 @@ func TestWorkloadSliceReplacedPredecessorAndLatchedPreempted(t *testing.T) {
 			t.Fatalf("after predecessor GC delete: ownerToWorkload=%q ownerState=%q, want job-elastic-slice2 / Admitted", gotWl, gotState)
 		}
 
-		rawExec, err := os.ReadFile(s.cfg.ExecutionTimeFile)
-		if err != nil {
-			t.Fatalf("read execution-time.json: %v", err)
-		}
-		evs := readJSONLines[ExecutionTimeEvent](t, rawExec)
+		evs := readExecEvents(t, s)
 		if len(evs) != 3 {
-			t.Fatalf("expected 3 events [Admitted(slice1), Admitted(slice2), PartialExecution(slice1)], got %d:\n%s", len(evs), string(rawExec))
+			t.Fatalf("expected 3 events [Admitted(slice1), Admitted(slice2), PartialExecution(slice1)], got %d: %+v", len(evs), evs)
 		}
 		if evs[2].EventType != ExecutionEventPartial || evs[2].Payload.InterruptionReason != InterruptionReasonSliceReplaced || evs[2].Payload.WorkloadName != "job-elastic-slice1" {
 			t.Errorf("evs[2] = %+v, want PartialExecution(WorkloadSliceReplaced) for slice1", evs[2])
@@ -193,55 +145,35 @@ func TestWorkloadSliceReplacedPredecessorAndLatchedPreempted(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
 
 		// 1. Initial admission at t0.
-		slice1 := mkSlice("job-elastic-latched", metav1.Condition{
-			Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0),
-		})
+		slice1 := mkSlice("job-elastic-latched", wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0))
 		s.handleWorkloadWatchEventAt(watch.Added, slice1, t0)
 
 		// 2. Preempted at t0+10s.
-		preemptCond := metav1.Condition{
-			Type:               kueuev1beta2.WorkloadPreempted,
-			Status:             metav1.ConditionTrue,
-			Reason:             kueuev1beta2.InClusterQueueReason,
-			Message:            "Preempted in ClusterQueue",
-			LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second)),
-		}
+		preemptCond := wlCond(kueuev1beta2.WorkloadPreempted, metav1.ConditionTrue, kueuev1beta2.InClusterQueueReason, t0.Add(10*time.Second), "Preempted in ClusterQueue")
 		slice1Preempted := mkSlice("job-elastic-latched",
-			metav1.Condition{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: kueuev1beta2.WorkloadAdmittedReasonNoReservation, LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, kueuev1beta2.WorkloadAdmittedReasonNoReservation, t0.Add(10*time.Second)),
 			preemptCond,
 		)
 		s.handleWorkloadWatchEventAt(watch.Modified, slice1Preempted, t0.Add(10*time.Second))
 
 		// 3. Re-admitted at t0+20s (Preempted cleared on re-admission).
-		slice1Readmitted := mkSlice("job-elastic-latched",
-			metav1.Condition{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(20 * time.Second))},
-		)
+		slice1Readmitted := mkSlice("job-elastic-latched", wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0.Add(20*time.Second)))
 		s.handleWorkloadWatchEventAt(watch.Modified, slice1Readmitted, t0.Add(20*time.Second))
 
 		// 4. Finished=True (WorkloadSliceReplaced) at t0+35s while old Preempted=True (t0+10s) is still latched.
 		slice1Replaced := mkSlice("job-elastic-latched",
-			metav1.Condition{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(20 * time.Second))},
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0.Add(20*time.Second)),
 			preemptCond,
-			metav1.Condition{
-				Type:               kueuev1beta2.WorkloadFinished,
-				Status:             metav1.ConditionTrue,
-				Reason:             kueuev1beta2.WorkloadSliceReplaced,
-				Message:            "Superseded by scaled slice",
-				LastTransitionTime: metav1.NewTime(t0.Add(35 * time.Second)),
-			},
+			wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadSliceReplaced, t0.Add(35*time.Second), "Superseded by scaled slice"),
 		)
 		s.handleWorkloadWatchEventAt(watch.Modified, slice1Replaced, t0.Add(35*time.Second))
 
 		// 5. Shutdown flush must NOT emit a bogus ScrapeEnded.
 		s.flushInFlightWorkloadsAsPartial(t0.Add(60 * time.Second))
 
-		rawExec, err := os.ReadFile(s.cfg.ExecutionTimeFile)
-		if err != nil {
-			t.Fatalf("read execution-time.json: %v", err)
-		}
-		evs := readJSONLines[ExecutionTimeEvent](t, rawExec)
+		evs := readExecEvents(t, s)
 		if len(evs) != 4 {
-			t.Fatalf("expected 4 events [Admitted, Partial(Preempted), Admitted, Partial(WorkloadSliceReplaced)], got %d:\n%s", len(evs), string(rawExec))
+			t.Fatalf("expected 4 events [Admitted, Partial(Preempted), Admitted, Partial(WorkloadSliceReplaced)], got %d: %+v", len(evs), evs)
 		}
 		last := evs[3]
 		if last.EventType != ExecutionEventPartial || last.Payload.InterruptionReason != InterruptionReasonSliceReplaced {
@@ -296,47 +228,17 @@ func TestUnrecordedLatchedPreemptionDoesNotMaskLaterFinishedEvent(t *testing.T) 
 			s := newTestScraper(t, Config{}, nil, nil, nil)
 			// First time scraper sees this Workload (e.g., after t0 or 410 gap):
 			// Preempted=True at t+10s is still latched, re-admitted at t+20s, and Finished=True at t+35s.
-			wl := &kueuev1beta2.Workload{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "job-wl-1",
-					Namespace:         "ai-lab",
-					CreationTimestamp: metav1.NewTime(t0),
-					OwnerReferences: []metav1.OwnerReference{
-						{APIVersion: "batch/v1", Kind: "Job", Name: "job-1", Controller: ptr.To(true)},
-					},
-				},
-				Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-1"},
-				Status: kueuev1beta2.WorkloadStatus{
-					Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-1"},
-					Conditions: []metav1.Condition{
-						{
-							Type:               kueuev1beta2.WorkloadPreempted,
-							Status:             metav1.ConditionTrue,
-							Reason:             "InClusterQueue",
-							LastTransitionTime: metav1.NewTime(t0.Add(tc.preemptedAtOffset)),
-						},
-						{
-							Type:               kueuev1beta2.WorkloadAdmitted,
-							Status:             metav1.ConditionTrue,
-							Reason:             "Admitted",
-							LastTransitionTime: metav1.NewTime(t0.Add(20 * time.Second)),
-						},
-						{
-							Type:               kueuev1beta2.WorkloadFinished,
-							Status:             metav1.ConditionTrue,
-							Reason:             tc.finishedReason,
-							LastTransitionTime: metav1.NewTime(t0.Add(tc.finishedAtOffset)),
-						},
-					},
-				},
-			}
+			wl := testWorkload("ai-lab", "job-wl-1",
+				withWlCreated(t0),
+				withWlOwner("batch/v1", "Job", "job-1", true),
+				withWlQueue("lq-1"),
+				withWlPreempted("InClusterQueue", t0.Add(tc.preemptedAtOffset)),
+				withWlAdmitted("cq-1", t0.Add(20*time.Second)),
+				withWlFinished(tc.finishedReason, t0.Add(tc.finishedAtOffset)),
+			)
 			s.handleWorkloadWatchEventAt(watch.Added, wl, t0.Add(tc.finishedAtOffset))
 
-			execBytes, err := os.ReadFile(s.cfg.ExecutionTimeFile)
-			if err != nil {
-				t.Fatalf("read exec time file: %v", err)
-			}
-			evs := readJSONLines[ExecutionTimeEvent](t, execBytes)
+			evs := readExecEvents(t, s)
 			if len(evs) != 1 {
 				t.Fatalf("expected 1 terminal PartialExecution event, got %d: %+v", len(evs), evs)
 			}

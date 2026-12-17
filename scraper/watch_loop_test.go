@@ -34,7 +34,6 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
-	"k8s.io/utils/ptr"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
@@ -172,10 +171,7 @@ func TestPR28WatchReliabilityRelistAndNegativeRSCache(t *testing.T) {
 
 	// 1. reconcileInfraKindAt RV & listStartedAt freshness guards.
 	s := newTestScraper(t, Config{}, nil, nil, nil)
-	s.handleNodeWatchEventAt(watch.Added, &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "node-0", ResourceVersion: "100"},
-		Spec:       corev1.NodeSpec{Unschedulable: false},
-	}, t0.Add(10*time.Second))
+	s.handleNodeWatchEventAt(watch.Added, testNode("node-0", withNodeRV("100")), t0.Add(10*time.Second))
 	// Stale periodic list started at t0+5s with RV=90 and Unschedulable=true must NOT overwrite RV=100!
 	// And a node added by watch at t0+10s must NOT be spuriously deleted by a list started at t0+5s!
 	s.reconcileInfraKindAt("Node", t0.Add(11*time.Second), t0.Add(5*time.Second), 0, map[string]cachedObject{})
@@ -185,10 +181,7 @@ func TestPR28WatchReliabilityRelistAndNegativeRSCache(t *testing.T) {
 	}
 	s.mu.Unlock()
 
-	staleNode := SanitizeNode(&corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "node-0", ResourceVersion: "90"},
-		Spec:       corev1.NodeSpec{Unschedulable: true},
-	}, s.hasher)
+	staleNode := SanitizeNode(testNode("node-0", withNodeRV("90"), func(n *corev1.Node) { n.Spec.Unschedulable = true }), s.hasher)
 	s.reconcileInfraKindAt("Node", t0.Add(12*time.Second), t0.Add(12*time.Second), 90, map[string]cachedObject{
 		"node-0": {name: "node-0", digest: canonicalDigest(staleNode), resourceVersion: "90", payload: staleNode},
 	})
@@ -229,25 +222,13 @@ func TestPR28WatchReliabilityRelistAndNegativeRSCache(t *testing.T) {
 	})
 	sRS := newTestScraper(t, Config{}, kubeClient, nil, nil)
 	for i := 0; i < 3; i++ {
-		sRS.ensurePodDeploymentOwnership(context.Background(), &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            fmt.Sprintf("standalone-rs-pod-%d", i),
-				Namespace:       "ai-lab",
-				OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "standalone-rs", Controller: ptr.To(true)}},
-			},
-		})
+		sRS.ensurePodDeploymentOwnership(context.Background(), testPod("ai-lab", fmt.Sprintf("standalone-rs-pod-%d", i), withPodOwner("apps/v1", "ReplicaSet", "standalone-rs", true)))
 	}
 	if rsGets != 1 {
 		t.Errorf("expected negative RS cache to limit ReplicaSets.Get on standalone-rs to 1 call across 3 pods, got %d", rsGets)
 	}
 	// Transient 500 error must NOT be negatively cached.
-	sRS.ensurePodDeploymentOwnership(context.Background(), &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "transient-rs-pod-0",
-			Namespace:       "ai-lab",
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "transient-rs", Controller: ptr.To(true)}},
-		},
-	})
+	sRS.ensurePodDeploymentOwnership(context.Background(), testPod("ai-lab", "transient-rs-pod-0", withPodOwner("apps/v1", "ReplicaSet", "transient-rs", true)))
 	sRS.mu.Lock()
 	negCached := sRS.nonDeploymentReplicaSets["ai-lab/transient-rs"]
 	sRS.mu.Unlock()
@@ -256,14 +237,9 @@ func TestPR28WatchReliabilityRelistAndNegativeRSCache(t *testing.T) {
 	}
 
 	// 4. scrapeKueueConfiguration resets manageJobsWithoutQueueName & selector on NotFound.
-	cfgClient := kubefake.NewSimpleClientset(
-		&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
-			Data: map[string]string{
-				"controller_manager_config.yaml": "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nmanageJobsWithoutQueueName: true\nmanagedJobsNamespaceSelector:\n  matchLabels:\n    env: prod\n",
-			},
-		},
-	)
+	cfgClient := kubefake.NewSimpleClientset(testKueueConfigMap(
+		"apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nmanageJobsWithoutQueueName: true\nmanagedJobsNamespaceSelector:\n  matchLabels:\n    env: prod\n",
+	))
 	sCfg := newTestScraper(t, Config{}, cfgClient, nil, nil)
 	sCfg.scrapeKueueConfiguration(context.Background(), t0)
 	sCfg.mu.Lock()
@@ -281,24 +257,16 @@ func TestPR28WatchReliabilityRelistAndNegativeRSCache(t *testing.T) {
 
 	// 5. Recreated same-name Pod with a new UID is NOT permanently silenced if watch.Deleted was missed.
 	sPod := newTestScraper(t, Config{}, nil, nil, nil)
-	podV1 := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "recreated-pod", Namespace: "ai-lab", UID: "pod-uid-v1", CreationTimestamp: metav1.NewTime(t0)},
-		Spec:       corev1.PodSpec{NodeName: "node-0", Containers: []corev1.Container{{Name: "c", Image: "img:1"}}},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	podV1 := testPod("ai-lab", "recreated-pod", withPodUID("pod-uid-v1"), withPodCreated(t0), withPodRunning("node-0"))
 	sPod.handlePodWatchEventAt(watch.Added, podV1, t0, false)
 	podV1Done := podV1.DeepCopy()
 	podV1Done.Status.Phase = corev1.PodSucceeded
 	sPod.handlePodWatchEventAt(watch.Modified, podV1Done, t0.Add(5*time.Second), false)
 	// Simulate watch.Deleted missed; same-name pod recreated with new UID!
-	podV2 := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "recreated-pod", Namespace: "ai-lab", UID: "pod-uid-v2", CreationTimestamp: metav1.NewTime(t0.Add(10 * time.Second))},
-		Spec:       corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "c", Image: "img:1"}}},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	podV2 := testPod("ai-lab", "recreated-pod", withPodUID("pod-uid-v2"), withPodCreated(t0.Add(10*time.Second)), withPodRunning("node-1"))
 	sPod.handlePodWatchEventAt(watch.Added, podV2, t0.Add(10*time.Second), false)
 	sPod.syncLogs()
-	podEvs := readJSONLines[InfraEvent](t, mustReadFile(t, sPod.cfg.InfraFile))
+	podEvs := readInfraEvents(t, sPod)
 	newCount := 0
 	for _, ev := range podEvs {
 		if ev.EventType == EventNew {
@@ -471,37 +439,16 @@ func TestPR32NominationWithdrawalAndPeriodicScrapeBackoff(t *testing.T) {
 
 	t.Run("withdrawn nominations of a never-assigned Workload are dropped", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		mgrPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "mk-nom",
-				Namespace:         "ai-lab",
-				UID:               "mk-nom-uid-1",
-				CreationTimestamp: metav1.NewTime(t0),
-				Labels:            map[string]string{KueueQueueLabel: "lq-a"},
-			},
-			Spec: corev1.PodSpec{
-				SchedulingGates: []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}},
-				Containers:      []corev1.Container{{Name: "c", Image: "img"}},
-			},
-		}
+		mgrPod := testPod("ai-lab", "mk-nom", withPodUID("mk-nom-uid-1"), withPodCreated(t0), withPodQueue("lq-a"), withPodGated())
 		s.handlePodWatchEventAt(watch.Added, mgrPod, t0, false)
 
-		wl := &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "pod-mk-nom-12345",
-				Namespace:         "ai-lab",
-				UID:               "wl-mk-nom-uid-1",
-				CreationTimestamp: metav1.NewTime(t0),
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "mk-nom", UID: "mk-nom-uid-1", Controller: ptr.To(true)}},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
-			Status: kueuev1beta2.WorkloadStatus{
-				NominatedClusterNames: []string{"worker-01", "worker-02"},
-				Conditions: []metav1.Condition{
-					{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionFalse, Reason: "Pending", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
-				},
-			},
-		}
+		wl := testWorkload("ai-lab", "pod-mk-nom-12345",
+			withWlUID("wl-mk-nom-uid-1"), withWlCreated(t0),
+			withWlOwner("v1", "Pod", "mk-nom", true, "mk-nom-uid-1"),
+			withWlQueue("lq-a"),
+			withWlNominated("worker-01", "worker-02"),
+			withWlCond(kueuev1beta2.WorkloadQuotaReserved, metav1.ConditionFalse, "Pending", t0.Add(time.Second)),
+		)
 		nominatedOf := func() ([]string, []string) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -528,7 +475,7 @@ func TestPR32NominationWithdrawalAndPeriodicScrapeBackoff(t *testing.T) {
 		if len(wlNom) != 0 || len(ownerNom) != 0 {
 			t.Errorf("expected withdrawn nominations to be cleared, got workload=%v owner=%v", wlNom, ownerNom)
 		}
-		wfEvs := readJSONLines[WorkflowEvent](t, mustReadFile(t, s.cfg.WorkflowsFile))
+		wfEvs := readWorkflowEvents(t, s)
 		lastWf := wfEvs[len(wfEvs)-1]
 		if lastWf.EventType != EventUpdate || len(lastWf.Payload.NominatedClusterNames) != 0 {
 			t.Errorf("expected synthetic Update without nominations after withdrawal, got %+v", lastWf)
@@ -538,7 +485,7 @@ func TestPR32NominationWithdrawalAndPeriodicScrapeBackoff(t *testing.T) {
 		podTouched := mgrPod.DeepCopy()
 		podTouched.Annotations = map[string]string{"k8s.io/touch": "1"}
 		s.handlePodWatchEventAt(watch.Modified, podTouched, t0.Add(3*time.Second), false)
-		wfEvs = readJSONLines[WorkflowEvent](t, mustReadFile(t, s.cfg.WorkflowsFile))
+		wfEvs = readWorkflowEvents(t, s)
 		lastWf = wfEvs[len(wfEvs)-1]
 		if len(lastWf.Payload.NominatedClusterNames) != 0 {
 			t.Errorf("expected Pod update after withdrawal to carry no nominations, got %+v", lastWf.Payload)
@@ -546,10 +493,7 @@ func TestPR32NominationWithdrawalAndPeriodicScrapeBackoff(t *testing.T) {
 	})
 
 	t.Run("periodic Namespace and Configuration scrapes back off on 403 and clear on recovery", func(t *testing.T) {
-		kubeClient := kubefake.NewSimpleClientset(&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
-			Data:       map[string]string{"controller_manager_config.yaml": "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\n"},
-		})
+		kubeClient := kubefake.NewSimpleClientset(testKueueConfigMap("apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\n"))
 		forbidden := true
 		var nsLists, cmGets int
 		kubeClient.PrependReactor("list", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {

@@ -20,8 +20,6 @@ import (
 	"strings"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -156,49 +154,68 @@ func (s *Scraper) recomputeGroupOwnerStateLocked(groupMap map[string]map[string]
 	}
 }
 
-func (s *Scraper) recomputeDeploymentOwnerStateLocked(ownerKey string) {
-	s.recomputeGroupOwnerStateLocked(s.deploymentWlStates, ownerKey)
+func (s *Scraper) setGroupWorkloadStateLocked(groupMap map[string]map[string]WorkloadState, ownerKey, wlName string, state WorkloadState) {
+	wlMap := groupMap[ownerKey]
+	if wlMap == nil {
+		wlMap = make(map[string]WorkloadState)
+		groupMap[ownerKey] = wlMap
+	}
+	wlMap[wlName] = state
+	s.recomputeGroupOwnerStateLocked(groupMap, ownerKey)
 }
 
-func (s *Scraper) isStaleDeploymentWorkloadLocked(ownerKey, depUID string, wl *kueuev1beta2.Workload, isOwnerNotFound bool) bool {
-	if depUID != "" {
-		if s.deletedDeploymentUIDs[depUID] != "" {
+func (s *Scraper) deleteGroupWorkloadStateLocked(groupMap map[string]map[string]WorkloadState, ownerKey, rawWlName string, ownerMatchedWl bool) {
+	if wlMap, ok := groupMap[ownerKey]; ok {
+		delete(wlMap, rawWlName)
+		s.recomputeGroupOwnerStateLocked(groupMap, ownerKey)
+	}
+	if ownerMatchedWl {
+		delete(s.ownerToWorkload, ownerKey)
+		for remWl := range groupMap[ownerKey] {
+			s.ownerToWorkload[ownerKey] = remWl
+			break
+		}
+	}
+	if len(groupMap[ownerKey]) == 0 {
+		delete(s.ownerMultiKueue, ownerKey)
+	}
+}
+
+func (s *Scraper) isStaleGroupWorkloadLocked(
+	deletedUIDs map[string]string,
+	activeUIDs map[string]string,
+	groupWlStates map[string]map[string]WorkloadState,
+	ownerKey, ownerUID string,
+	wl *kueuev1beta2.Workload,
+	isOwnerNotFound bool,
+) bool {
+	if ownerUID != "" {
+		if deletedUIDs[ownerUID] != "" {
 			return true
 		}
-		if activeUID := s.activeDeploymentUID[ownerKey]; activeUID != "" && depUID != activeUID {
+		if activeUID := activeUIDs[ownerKey]; activeUID != "" && ownerUID != activeUID {
 			return true
 		}
 	}
 	if isOwnerNotFound && wl != nil {
-		if wlMap := s.deploymentWlStates[ownerKey]; wlMap == nil {
+		if wlMap := groupWlStates[ownerKey]; wlMap == nil {
 			return true
 		} else if _, exists := wlMap[wl.Name]; !exists {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *Scraper) isStaleDeploymentWorkloadLocked(ownerKey, depUID string, wl *kueuev1beta2.Workload, isOwnerNotFound bool) bool {
+	return s.isStaleGroupWorkloadLocked(s.deletedDeploymentUIDs, s.activeDeploymentUID, s.deploymentWlStates, ownerKey, depUID, wl, isOwnerNotFound)
 }
 
 // isStaleLWSWorkloadLocked reports whether a Workload belongs to a deleted or superseded
 // LeaderWorkerSet incarnation (by UID) or is a Finished=True (OwnerNotFound) Workload not
 // already tracked in lwsWlStates[ownerKey] and must not repopulate ownerStates/ownerToWorkload.
 func (s *Scraper) isStaleLWSWorkloadLocked(ownerKey, lwsUID string, wl *kueuev1beta2.Workload, isOwnerNotFound bool) bool {
-	if lwsUID != "" {
-		if s.deletedLWSUIDs[lwsUID] != "" {
-			return true
-		}
-		if activeUID := s.activeLWSUID[ownerKey]; activeUID != "" && lwsUID != activeUID {
-			return true
-		}
-	}
-	if isOwnerNotFound && wl != nil {
-		if wlMap := s.lwsWlStates[ownerKey]; wlMap == nil {
-			return true
-		} else if _, exists := wlMap[wl.Name]; !exists {
-			return true
-		}
-	}
-	return false
+	return s.isStaleGroupWorkloadLocked(s.deletedLWSUIDs, s.activeLWSUID, s.lwsWlStates, ownerKey, lwsUID, wl, isOwnerNotFound)
 }
 
 func (s *Scraper) resolveDeploymentOwnerForPodWorkload(ns, rawPodName string, wl *kueuev1beta2.Workload) (string, string) {
@@ -309,85 +326,7 @@ func (s *Scraper) resolveDeploymentOwnerForPodWorkload(ns, rawPodName string, wl
 	if err != nil || pod == nil {
 		return "", ""
 	}
-	var rsOwner, depOwner, depOwnerUID string
-	for _, ref := range pod.OwnerReferences {
-		switch ref.Kind {
-		case "Deployment":
-			depOwner = ref.Name
-			depOwnerUID = string(ref.UID)
-		case "ReplicaSet":
-			rsOwner = ref.Name
-		}
-	}
-	var rsGetErr error
-	rsQueried := false
-	rsNegCached := false
-	if depOwner == "" && rsOwner != "" {
-		rsKey := ns + "/" + rsOwner
-		s.mu.Lock()
-		depOwner = s.replicaSetToDeployment[rsKey]
-		depOwnerUID = s.replicaSetToDeploymentUID[rsKey]
-		rsNegCached = s.nonDeploymentReplicaSets[rsKey]
-		s.mu.Unlock()
-		if depOwner == "" && !rsNegCached {
-			rsQueried = true
-			var rs *appsv1.ReplicaSet
-			rs, rsGetErr = kubeClient.AppsV1().ReplicaSets(ns).Get(getCtx, rsOwner, metav1.GetOptions{})
-			if rsGetErr == nil && rs != nil {
-				for _, ref := range rs.OwnerReferences {
-					if ref.Kind == "Deployment" && ref.Name != "" {
-						depOwner = ref.Name
-						depOwnerUID = string(ref.UID)
-						break
-					}
-				}
-			}
-		}
-	}
-
-	s.mu.Lock()
-	if depOwner == "" && rsOwner != "" && pod.Labels != nil {
-		if pth := pod.Labels["pod-template-hash"]; pth != "" && strings.HasSuffix(rsOwner, "-"+pth) {
-			candDep := strings.TrimSuffix(rsOwner, "-"+pth)
-			wfKey := "Deployment/" + ns + "/" + candDep
-			activeUID := s.activeDeploymentUID[wfKey]
-			uidConflict := jobUID != "" && (s.deletedDeploymentUIDs[jobUID] != "" || (activeUID != "" && jobUID != activeUID))
-			if !uidConflict {
-				if _, tracked := s.workflowStates[wfKey]; tracked || s.deploymentWlStates[wfKey] != nil {
-					depOwner = candDep
-					if jobUID != "" {
-						depOwnerUID = jobUID
-					} else {
-						depOwnerUID = activeUID
-					}
-				}
-			}
-		}
-	}
-	if depOwnerUID == "" && jobUID != "" {
-		depOwnerUID = jobUID
-	}
-	if rsOwner != "" {
-		s.setPodReplicaSetLocked(podKey, ns, rsOwner)
-	}
-	if depOwner != "" {
-		if depOwnerUID == "" || s.deletedDeploymentUIDs[depOwnerUID] == "" {
-			if rsOwner != "" {
-				s.setReplicaSetDeploymentLocked(ns+"/"+rsOwner, ns, rsOwner, depOwner, depOwnerUID)
-			}
-			s.podToDeployment[podKey] = depOwner
-			if depOwnerUID != "" {
-				s.podToDeploymentUID[podKey] = depOwnerUID
-			}
-		}
-	} else if rsOwner == "" || rsNegCached || (rsQueried && (rsGetErr == nil || apierrors.IsForbidden(rsGetErr))) {
-		if rsOwner != "" && rsQueried && (rsGetErr == nil || apierrors.IsForbidden(rsGetErr)) {
-			s.nonDeploymentReplicaSets[ns+"/"+rsOwner] = true
-		}
-		s.nonDeploymentPods[podKey] = true
-	}
-	s.mu.Unlock()
-	return depOwner, depOwnerUID
+	return s.resolvePodDeploymentOwnerFromPod(getCtx, pod, jobUID, true)
 }
 
 type workloadConditionSummary struct {

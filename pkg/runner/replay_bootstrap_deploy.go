@@ -18,7 +18,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,62 +35,11 @@ func buildSinglePodDeploymentWorkloadStatus(idep InitialDeploymentBootstrap, wlD
 		}
 	}
 
-	cqRGs := asSlice(asMap(idep.CQDoc["spec"])["resourceGroups"])
-	coveredToFlavors := make(map[string][]string)
-	var allCQFlavors []string
-	seenFlv := make(map[string]bool)
-	for _, rawRG := range cqRGs {
-		rg := asMap(rawRG)
-		if rg == nil {
-			continue
-		}
-		var flvs []string
-		for _, rawF := range asSlice(rg["flavors"]) {
-			if fn := asString(asMap(rawF)["name"]); fn != "" {
-				flvs = append(flvs, fn)
-				if !seenFlv[fn] {
-					seenFlv[fn] = true
-					allCQFlavors = append(allCQFlavors, fn)
-				}
-			}
-		}
-		for _, rawCR := range asSlice(rg["coveredResources"]) {
-			if cr := asString(rawCR); cr != "" {
-				coveredToFlavors[cr] = flvs
-			}
-		}
-	}
+	coveredToFlavors, allCQFlavors := extractCQResourceGroupFlavors(idep.CQDoc)
 
 	var nodeDoc map[string]any
 	if placement != "" {
 		nodeDoc = idep.NodesByName[placement]
-	}
-	matchesFlv := func(nD, fD map[string]any) bool {
-		if nD == nil || fD == nil {
-			return true
-		}
-		reqLbls := asMap(asMap(fD["spec"])["nodeLabels"])
-		if len(reqLbls) == 0 {
-			return true
-		}
-		nLbls := asMap(asMap(nD["metadata"])["labels"])
-		for k, v := range reqLbls {
-			if asString(nLbls[k]) != asString(v) {
-				return false
-			}
-		}
-		return true
-	}
-	pickFlv := func(cands []string) string {
-		for _, fn := range cands {
-			if matchesFlv(nodeDoc, idep.FlavorsByName[fn]) {
-				return fn
-			}
-		}
-		if len(cands) > 0 {
-			return cands[0]
-		}
-		return "default-flavor"
 	}
 
 	scrapedFlavorsByRK := make(map[string]map[string]bool)
@@ -105,7 +54,7 @@ func buildSinglePodDeploymentWorkloadStatus(idep InitialDeploymentBootstrap, wlD
 			}
 		}
 	}
-	pickScrapedFlv := func(rk string) string {
+	pickScrapedFlv := func(rk string, _ []string) string {
 		cands := scrapedFlavorsByRK[rk]
 		if len(cands) == 0 {
 			return ""
@@ -113,7 +62,7 @@ func buildSinglePodDeploymentWorkloadStatus(idep InitialDeploymentBootstrap, wlD
 		sortedCands := sortedMapKeys(cands)
 		if nodeDoc != nil {
 			for _, fn := range sortedCands {
-				if matchesFlv(nodeDoc, idep.FlavorsByName[fn]) {
+				if nodeMatchesFlavor(nodeDoc, idep.FlavorsByName[fn]) {
 					return fn
 				}
 			}
@@ -125,113 +74,28 @@ func buildSinglePodDeploymentWorkloadStatus(idep InitialDeploymentBootstrap, wlD
 		return ""
 	}
 
-	var targetResources []string
-	for rk := range idep.PerPodRequests {
-		if _, ok := coveredToFlavors[rk]; ok {
-			targetResources = append(targetResources, rk)
-		}
-	}
-	if len(targetResources) == 0 {
-		for rk := range idep.PerPodRequests {
-			if rk != "ephemeral-storage" {
-				targetResources = append(targetResources, rk)
-			}
-		}
-	}
-	sort.Strings(targetResources)
-
-	flavorsMap := make(map[string]any, len(targetResources))
-	assignedFlvSet := make(map[string]bool, len(targetResources))
-	resourceUsage := make(map[string]any, len(targetResources))
-	assignedTASTopo := ""
-	for _, rk := range targetResources {
-		flvName := pickScrapedFlv(rk)
-		if flvName == "" {
-			cands := coveredToFlavors[rk]
-			if len(cands) == 0 {
-				cands = allCQFlavors
-			}
-			flvName = pickFlv(cands)
-		}
-		flavorsMap[rk] = flvName
-		assignedFlvSet[flvName] = true
-		rawReq := idep.PerPodRequests[rk]
-		if rawReq == "" {
-			rawReq = "0"
-		}
-		resourceUsage[rk] = schema.MultiplyK8sQuantityExact(rawReq, 1, rk)
-		if flvDoc := idep.FlavorsByName[flvName]; flvDoc != nil {
-			if topoRef := asString(asMap(flvDoc["spec"])["topologyName"]); topoRef != "" && assignedTASTopo == "" {
-				assignedTASTopo = topoRef
-			}
-		}
-	}
-
-	psa := map[string]any{
-		"name":          psName,
-		"count":         1,
-		"flavors":       flavorsMap,
-		"resourceUsage": resourceUsage,
-	}
-	if assignedTASTopo != "" && placement != "" {
-		if topoDoc, ok := idep.TopologiesByName[assignedTASTopo]; ok {
-			var topoLevels []string
-			for _, rawLv := range asSlice(asMap(topoDoc["spec"])["levels"]) {
-				if nl := asString(asMap(rawLv)["nodeLabel"]); nl != "" {
-					topoLevels = append(topoLevels, nl)
-				}
-			}
-			if ta := schema.BuildTopologyAssignment([]string{placement}, topoLevels, idep.NodesByName); ta != nil {
+	targetResources := selectTargetResources(idep.PerPodRequests, coveredToFlavors, false)
+	entry := buildPodSetAssignmentEntry(
+		psName, 1, targetResources, idep.PerPodRequests,
+		coveredToFlavors, allCQFlavors, idep.FlavorsByName, nodeDoc, nil, pickScrapedFlv,
+	)
+	psa := entry.PSA
+	if entry.TASTopology != "" && placement != "" {
+		if topoDoc, ok := idep.TopologiesByName[entry.TASTopology]; ok {
+			if ta := schema.BuildTopologyAssignment([]string{placement}, extractTopologyLevels(topoDoc), idep.NodesByName); ta != nil {
 				psa["topologyAssignment"] = ta
 			}
 		}
 	}
 
-	statusDoc := map[string]any{
-		"admission": map[string]any{
-			"clusterQueue":      idep.ClusterQueueName,
-			"podSetAssignments": []any{psa},
-		},
-		"conditions": []any{
-			map[string]any{
-				"type":               "QuotaReserved",
-				"status":             "True",
-				"reason":             "QuotaReserved",
-				"message":            "Pre-admitted initial Deployment replica at scenario start",
-				"lastTransitionTime": wlTS,
-				"observedGeneration": 1,
-			},
-			map[string]any{
-				"type":               "Admitted",
-				"status":             "True",
-				"reason":             "Admitted",
-				"message":            "Pre-admitted initial Deployment replica at scenario start",
-				"lastTransitionTime": wlTS,
-				"observedGeneration": 1,
-			},
-			map[string]any{
-				"type":               "PodsReady",
-				"status":             "True",
-				"reason":             "Started",
-				"message":            "All pods reached readiness and the workload is running",
-				"lastTransitionTime": wlTS,
-				"observedGeneration": 1,
-			},
-		},
-	}
-	if applicableChecks := CQApplicableAdmissionChecks(idep.CQDoc, assignedFlvSet); len(applicableChecks) > 0 {
-		acList := make([]any, 0, len(applicableChecks))
-		for _, acName := range applicableChecks {
-			acList = append(acList, map[string]any{
-				"name":               acName,
-				"state":              "Ready",
-				"lastTransitionTime": wlTS,
-				"message":            "Pre-admitted at t0",
-			})
-		}
-		statusDoc["admissionChecks"] = acList
-	}
-	return statusDoc
+	return buildPreAdmittedWorkloadStatus(
+		idep.ClusterQueueName,
+		[]any{psa},
+		wlTS,
+		"Pre-admitted initial Deployment replica at scenario start",
+		CQApplicableAdmissionChecks(idep.CQDoc, entry.AssignedFlvs),
+		"Pre-admitted at t0",
+	)
 }
 
 // BootstrapInitialDeployments bootstraps t0 apps/v1 Deployments (including paused unpause->ready->backdate->re-pause).
@@ -327,48 +191,34 @@ func BootstrapInitialDeployments(
 		for _, nsQ := range namespaces {
 			if rsItems, err := client.ListItems(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/replicasets", nsQ), k8sclient.DefaultRequestOptions()); err == nil {
 				for _, rsIt := range rsItems {
-					rsm := asMap(rsIt["metadata"])
-					rsn := asString(rsm["name"])
+					rsn := schema.MetaName(rsIt)
 					if rsn == "" {
 						continue
 					}
-					for _, rawRef := range asSlice(rsm["ownerReferences"]) {
-						ref := asMap(rawRef)
-						if ref != nil && asString(ref["kind"]) == "Deployment" && asString(ref["name"]) != "" {
-							k := [2]string{nsQ, asString(ref["name"])}
-							if rsByDep[k] == nil {
-								rsByDep[k] = make(map[string]bool)
-							}
-							rsByDep[k][rsn] = true
+					for _, depName := range schema.OwnerRefNames(rsIt, "Deployment") {
+						k := [2]string{nsQ, depName}
+						if rsByDep[k] == nil {
+							rsByDep[k] = make(map[string]bool)
 						}
+						rsByDep[k][rsn] = true
 					}
 				}
 			}
 			if podItems, err := client.ListItems(ctx, fmt.Sprintf("/api/v1/namespaces/%s/pods", nsQ), k8sclient.DefaultRequestOptions()); err == nil {
 				for _, pIt := range podItems {
-					pm := asMap(pIt["metadata"])
-					pn := asString(pm["name"])
+					pn := schema.MetaName(pIt)
 					if pn == "" {
 						continue
 					}
-					for _, rawRef := range asSlice(pm["ownerReferences"]) {
-						ref := asMap(rawRef)
-						if ref != nil && asString(ref["kind"]) == "ReplicaSet" && asString(ref["name"]) != "" {
-							k := [2]string{nsQ, asString(ref["name"])}
-							podsByRS[k] = append(podsByRS[k], pn)
-						}
+					for _, rsName := range schema.OwnerRefNames(pIt, "ReplicaSet") {
+						podsByRS[[2]string{nsQ, rsName}] = append(podsByRS[[2]string{nsQ, rsName}], pn)
 					}
 				}
 			}
 			if wlItems, err := client.ListItems(ctx, fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", nsQ), k8sclient.DefaultRequestOptions()); err == nil {
 				for _, wlIt := range wlItems {
-					wm := asMap(wlIt["metadata"])
-					for _, rawRef := range asSlice(wm["ownerReferences"]) {
-						ref := asMap(rawRef)
-						if ref != nil && asString(ref["kind"]) == "Pod" && asString(ref["name"]) != "" {
-							wlByPod[[2]string{nsQ, asString(ref["name"])}] = wlIt
-							break
-						}
+					if podNames := schema.OwnerRefNames(wlIt, "Pod"); len(podNames) > 0 {
+						wlByPod[[2]string{nsQ, podNames[0]}] = wlIt
 					}
 				}
 			}
@@ -384,7 +234,7 @@ func BootstrapInitialDeployments(
 			for rsn := range rsByDep[[2]string{ad.idep.Namespace, ad.idep.AppliedName}] {
 				ownedPods = append(ownedPods, podsByRS[[2]string{ad.idep.Namespace, rsn}]...)
 			}
-			sort.Strings(ownedPods)
+			slices.Sort(ownedPods)
 			var curPairs []podWLPair
 			for _, pn := range ownedPods {
 				if wlDoc, ok := wlByPod[[2]string{ad.idep.Namespace, pn}]; ok {
@@ -402,7 +252,9 @@ func BootstrapInitialDeployments(
 		if allReady {
 			break
 		}
-		time.Sleep(150 * time.Millisecond)
+		if schema.SleepContext(ctx, 150*time.Millisecond) != nil {
+			break
+		}
 	}
 
 	for _, ad := range activeDeps {

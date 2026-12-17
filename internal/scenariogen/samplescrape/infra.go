@@ -149,12 +149,19 @@ func FmtDuration(seconds int) string {
 }
 
 func infraNew(payload common.OrderedObj, offsetSec float64) common.OrderedObj {
-	return common.Obj(
-		common.K("timestamp", FmtTS(offsetSec)),
-		common.K("eventType", "New"),
-		common.K("payload", payload),
-	)
+	return common.MakeInfraEvent(FmtTS(offsetSec), "New", payload)
 }
+
+var tpuHealthLabels = common.Obj(
+	common.K("cloud.google.com/gke-tpu-node-health", "HEALTHY"),
+	common.K("cloud.google.com/gke-tpu-partition-4x4x4-state", "HEALTHY"),
+	common.K("cloud.google.com/gke-tpu-partition-2x4x4-state", "HEALTHY"),
+	common.K("cloud.google.com/gke-tpu-partition-2x2x4-state", "HEALTHY"),
+	common.K("cloud.google.com/gke-tpu-partition-2x2x2-state", "HEALTHY"),
+	common.K("cloud.google.com/gke-tpu-partition-2x2x1-state", "HEALTHY"),
+	common.K("cloud.google.com/gke-tpu-slice-health", "HEALTHY"),
+	common.K("cloud.google.com/gke-tpu-ici-health", "HEALTHY"),
+)
 
 // BuildNodes constructs all 320 TPU v7x KWOK Node infra events.
 func BuildNodes() []common.OrderedObj {
@@ -168,34 +175,14 @@ func BuildNodes() []common.OrderedObj {
 			poolName := fmt.Sprintf("tpu-v7x-pool-%02d", cubeIdx)
 			for localIdx := range NodesPerCube {
 				nodeName := fmt.Sprintf("tpu-node-%03d", nodeIdx)
-				labels := common.Obj(
-					common.K("type", "kwok"),
-					common.K("kubernetes.io/arch", "amd64"),
-					common.K("kubernetes.io/os", "linux"),
-					common.K("kubernetes.io/role", "agent"),
-					common.K("node-role.kubernetes.io/agent", ""),
-					common.K("kueue-optimizer.gke.io/node-role", "agent"),
-					common.K("kubernetes.io/hostname", nodeName),
+				labels := common.KWOKBaseNodeLabels(nodeName)
+				labels.Merge(common.Obj(
 					common.K("cloud.google.com/gce-machine-type", "tpu7x-standard-4t"),
 					common.K("cloud.google.com/gke-tpu-accelerator", "tpu7x"),
 					common.K("cloud.google.com/gke-nodepool", poolName),
-					// 7-level GKE TPU v7x topology labels (plus kubernetes.io/hostname above)
-					common.K("cloud.google.com/gce-topology-block", blockID),
-					common.K("cloud.google.com/gke-tpu-partition-4x4x4-id", cubeID),
-					common.K("cloud.google.com/gke-tpu-partition-2x4x4-id", fmt.Sprintf("%s-p244-%d", cubeID, localIdx/8)),
-					common.K("cloud.google.com/gke-tpu-partition-2x2x4-id", fmt.Sprintf("%s-p224-%d", cubeID, localIdx/4)),
-					common.K("cloud.google.com/gke-tpu-partition-2x2x2-id", fmt.Sprintf("%s-p222-%d", cubeID, localIdx/2)),
-					common.K("cloud.google.com/gke-tpu-partition-2x2x1-id", fmt.Sprintf("%s-p221-%02d", cubeID, localIdx)),
-					// TPU node, partition, slice, and ICI health labels
-					common.K("cloud.google.com/gke-tpu-node-health", "HEALTHY"),
-					common.K("cloud.google.com/gke-tpu-partition-4x4x4-state", "HEALTHY"),
-					common.K("cloud.google.com/gke-tpu-partition-2x4x4-state", "HEALTHY"),
-					common.K("cloud.google.com/gke-tpu-partition-2x2x4-state", "HEALTHY"),
-					common.K("cloud.google.com/gke-tpu-partition-2x2x2-state", "HEALTHY"),
-					common.K("cloud.google.com/gke-tpu-partition-2x2x1-state", "HEALTHY"),
-					common.K("cloud.google.com/gke-tpu-slice-health", "HEALTHY"),
-					common.K("cloud.google.com/gke-tpu-ici-health", "HEALTHY"),
-				)
+				))
+				labels.Merge(common.TASTopologyLabels(blockID, cubeID, localIdx/8, localIdx/4, localIdx/2, localIdx))
+				labels.Merge(tpuHealthLabels)
 				nodeObj := common.MakeKWOKNode(common.KWOKNodeOptions{
 					Name:         nodeName,
 					UID:          common.DetUID(fmt.Sprintf("sample-scrape:node:%s", nodeName)),
@@ -215,20 +202,6 @@ func BuildNodes() []common.OrderedObj {
 	return events
 }
 
-func resourceEntry(name, nominal string, lendingLimit, borrowingLimit *string) common.OrderedObj {
-	entry := common.Obj(
-		common.K("name", name),
-		common.K("nominalQuota", nominal),
-	)
-	if borrowingLimit != nil {
-		entry.Set("borrowingLimit", *borrowingLimit)
-	}
-	if lendingLimit != nil {
-		entry.Set("lendingLimit", *lendingLimit)
-	}
-	return entry
-}
-
 func makeFlavorResources(nominalNodes int, lendingNodes, borrowingNodes *int) []common.OrderedObj {
 	var cpuLend, cpuBorrow *string
 	var memLend, memBorrow *string
@@ -244,9 +217,21 @@ func makeFlavorResources(nominalNodes int, lendingNodes, borrowingNodes *int) []
 		tpuBorrow = common.StrPtr(strconv.Itoa(*borrowingNodes * TPUsPerNode))
 	}
 	return []common.OrderedObj{
-		resourceEntry("cpu", strconv.Itoa(nominalNodes*CPUPerNode), cpuLend, cpuBorrow),
-		resourceEntry("memory", fmt.Sprintf("%dGi", nominalNodes*MemGiPerNode), memLend, memBorrow),
-		resourceEntry("google.com/tpu", strconv.Itoa(nominalNodes*TPUsPerNode), tpuLend, tpuBorrow),
+		common.MakeResourceEntry("cpu", strconv.Itoa(nominalNodes*CPUPerNode), cpuBorrow, cpuLend),
+		common.MakeResourceEntry("memory", fmt.Sprintf("%dGi", nominalNodes*MemGiPerNode), memBorrow, memLend),
+		common.MakeResourceEntry("google.com/tpu", strconv.Itoa(nominalNodes*TPUsPerNode), tpuBorrow, tpuLend),
+	}
+}
+
+func makeSampleResourceGroup(nominalNodes int, lendingNodes, borrowingNodes *int) []common.OrderedObj {
+	return []common.OrderedObj{
+		common.MakeResourceGroup(
+			[]string{"cpu", "memory", "google.com/tpu"},
+			common.Obj(
+				common.K("name", FlavorName),
+				common.K("resources", makeFlavorResources(nominalNodes, lendingNodes, borrowingNodes)),
+			),
+		),
 	}
 }
 
@@ -255,105 +240,58 @@ func BuildInfra() []common.OrderedObj {
 	events := make([]common.OrderedObj, 0, 1+TotalNodes+len(QueueDefs)*3+10)
 
 	// Explicit Kueue controller Configuration enabling Preemption-Based Fair Sharing.
-	events = append(events, infraNew(common.Obj(
-		common.K("apiVersion", "config.kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "Configuration"),
-		common.K("fairSharing", common.Obj(
-			common.K("preemptionStrategies", []string{
-				"LessThanOrEqualToFinalShare",
-				"LessThanInitialShare",
-			}),
-		)),
-	), 0.0))
+	events = append(events, infraNew(common.MakeKueueConfiguration(common.KueueConfigOptions{
+		FairSharingStrategies: []string{
+			"LessThanOrEqualToFinalShare",
+			"LessThanInitialShare",
+		},
+	}), 0.0))
 
 	// 320 TPU v7x nodes
 	events = append(events, BuildNodes()...)
 
 	// 20 namespaces (1 per ClusterQueue)
 	for _, q := range QueueDefs {
-		events = append(events, infraNew(common.Obj(
-			common.K("apiVersion", "v1"),
-			common.K("kind", "Namespace"),
-			common.K("metadata", common.Obj(
-				common.K("name", q.Namespace),
-				common.K("uid", common.DetUID(fmt.Sprintf("sample-scrape:ns:%s", q.Namespace))),
-				common.K("labels", common.Obj(
-					common.K("kubernetes.io/metadata.name", q.Namespace),
-					common.K("kueue-optimizer.gke.io/cohort-group", q.Cohort),
-				)),
-			)),
+		events = append(events, infraNew(common.MakeNamespace(
+			q.Namespace,
+			fmt.Sprintf("sample-scrape:ns:%s", q.Namespace),
+			common.Obj(
+				common.K("kubernetes.io/metadata.name", q.Namespace),
+				common.K("kueue-optimizer.gke.io/cohort-group", q.Cohort),
+			),
 		), 0.0))
 	}
 
 	// 7-level TAS Topology and ResourceFlavor
-	topoLevels := make([]common.OrderedObj, len(common.TopologyLevels))
-	for i, lvl := range common.TopologyLevels {
-		topoLevels[i] = common.Obj(common.K("nodeLabel", lvl))
-	}
-	events = append(events, infraNew(common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "Topology"),
-		common.K("metadata", common.Obj(
-			common.K("name", TopologyName),
-			common.K("uid", common.DetUID(fmt.Sprintf("sample-scrape:topo:%s", TopologyName))),
-		)),
-		common.K("spec", common.Obj(
-			common.K("levels", topoLevels),
-		)),
-	), 0.0))
-	events = append(events, infraNew(common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "ResourceFlavor"),
-		common.K("metadata", common.Obj(
-			common.K("name", FlavorName),
-			common.K("uid", common.DetUID(fmt.Sprintf("sample-scrape:rf:%s", FlavorName))),
-		)),
-		common.K("spec", common.Obj(
-			common.K("nodeLabels", common.Obj(
+	events = append(events,
+		infraNew(common.MakeTopology(TopologyName, fmt.Sprintf("sample-scrape:topo:%s", TopologyName), nil), 0.0),
+		infraNew(common.MakeResourceFlavor(common.ResourceFlavorOptions{
+			Name:    FlavorName,
+			UIDSeed: fmt.Sprintf("sample-scrape:rf:%s", FlavorName),
+			NodeLabels: common.Obj(
 				common.K("cloud.google.com/gke-tpu-accelerator", "tpu7x"),
 				common.K("type", "kwok"),
-			)),
-			common.K("topologyName", TopologyName),
-		)),
-	), 0.0))
+			),
+			TopologyName: TopologyName,
+		}), 0.0),
+	)
 
 	// 4 WorkloadPriorityClasses
 	for _, pc := range PriorityClasses {
-		events = append(events, infraNew(common.Obj(
-			common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "WorkloadPriorityClass"),
-			common.K("metadata", common.Obj(
-				common.K("name", pc.Name),
-				common.K("uid", common.DetUID(fmt.Sprintf("sample-scrape:wpc:%s", pc.Name))),
-			)),
-			common.K("value", pc.Value),
+		events = append(events, infraNew(common.MakeWorkloadPriorityClass(
+			pc.Name, fmt.Sprintf("sample-scrape:wpc:%s", pc.Name), pc.Value,
 		), 0.0))
 	}
 
 	// Root cohort + 3 child cohorts
-	zeroRG := []common.OrderedObj{
-		common.Obj(
-			common.K("coveredResources", []string{"cpu", "memory", "google.com/tpu"}),
-			common.K("flavors", []common.OrderedObj{
-				common.Obj(
-					common.K("name", FlavorName),
-					common.K("resources", makeFlavorResources(0, nil, nil)),
-				),
-			}),
-		),
-	}
-	events = append(events, infraNew(common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "Cohort"),
-		common.K("metadata", common.Obj(
-			common.K("name", RootCohort),
-			common.K("uid", common.DetUID(fmt.Sprintf("sample-scrape:cohort:%s", RootCohort))),
-		)),
-		common.K("spec", common.Obj(
-			common.K("fairSharing", common.Obj(common.K("weight", 1))),
-			common.K("resourceGroups", zeroRG),
-		)),
-	), 0.0))
+	zeroRG := makeSampleResourceGroup(0, nil, nil)
+	events = append(events, infraNew(common.MakeCohort(common.CohortOptions{
+		Name:                       RootCohort,
+		UIDSeed:                    fmt.Sprintf("sample-scrape:cohort:%s", RootCohort),
+		FairSharingWeight:          1,
+		FairSharingBeforeResources: true,
+		ResourceGroups:             zeroRG,
+	}), 0.0))
 
 	cohortWeights := map[string]string{
 		"cohort-alpha": "0.5",
@@ -361,19 +299,14 @@ func BuildInfra() []common.OrderedObj {
 		"cohort-gamma": "4",
 	}
 	for _, childCohort := range []string{"cohort-alpha", "cohort-beta", "cohort-gamma"} {
-		events = append(events, infraNew(common.Obj(
-			common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "Cohort"),
-			common.K("metadata", common.Obj(
-				common.K("name", childCohort),
-				common.K("uid", common.DetUID(fmt.Sprintf("sample-scrape:cohort:%s", childCohort))),
-			)),
-			common.K("spec", common.Obj(
-				common.K("parentName", RootCohort),
-				common.K("fairSharing", common.Obj(common.K("weight", cohortWeights[childCohort]))),
-				common.K("resourceGroups", zeroRG),
-			)),
-		), 0.0))
+		events = append(events, infraNew(common.MakeCohort(common.CohortOptions{
+			Name:                       childCohort,
+			UIDSeed:                    fmt.Sprintf("sample-scrape:cohort:%s", childCohort),
+			ParentName:                 RootCohort,
+			FairSharingWeight:          cohortWeights[childCohort],
+			FairSharingBeforeResources: true,
+			ResourceGroups:             zeroRG,
+		}), 0.0))
 	}
 
 	// 20 ClusterQueues with intentionally suboptimal baseline policies
@@ -397,51 +330,29 @@ func BuildInfra() []common.OrderedObj {
 		if q.HeroWeight > 0 {
 			cqWeight = "0.5"
 		}
-		cqObj := common.Obj(
-			common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "ClusterQueue"),
-			common.K("metadata", common.Obj(
-				common.K("name", q.Name),
-				common.K("uid", common.DetUID(fmt.Sprintf("sample-scrape:cq:%s", q.Name))),
-			)),
-			common.K("spec", common.Obj(
-				common.K("namespaceSelector", common.Obj()),
-				common.K("queueingStrategy", "StrictFIFO"),
-				common.K("cohortName", q.Cohort),
-				common.K("fairSharing", common.Obj(common.K("weight", cqWeight))),
-				common.K("preemption", common.Obj(
-					common.K("withinClusterQueue", "LowerPriority"),
-					common.K("reclaimWithinCohort", "Any"),
-					common.K("borrowWithinCohort", common.Obj(common.K("policy", "LowerPriority"))),
-				)),
-				common.K("resourceGroups", []common.OrderedObj{
-					common.Obj(
-						common.K("coveredResources", []string{"cpu", "memory", "google.com/tpu"}),
-						common.K("flavors", []common.OrderedObj{
-							common.Obj(
-								common.K("name", FlavorName),
-								common.K("resources", makeFlavorResources(nom, common.IntPtr(lendingNodes), borrowingNodes)),
-							),
-						}),
-					),
-				}),
-			)),
-		)
+		cqObj := common.MakeClusterQueue(common.ClusterQueueOptions{
+			Name:                q.Name,
+			UIDSeed:             fmt.Sprintf("sample-scrape:cq:%s", q.Name),
+			QueueingStrategy:    "StrictFIFO",
+			CohortName:          q.Cohort,
+			FairSharingWeight:   cqWeight,
+			WithinClusterQueue:  "LowerPriority",
+			ReclaimWithinCohort: "Any",
+			BorrowPolicy:        common.StrPtr("LowerPriority"),
+			ResourceGroups:      makeSampleResourceGroup(nom, common.IntPtr(lendingNodes), borrowingNodes),
+			SpecOrder:           common.CQOrderCohortBeforePreemption,
+		})
 		events = append(events, infraNew(cqObj, 0.0))
 	}
 
 	// 20 LocalQueues (1 per namespace)
 	for _, q := range QueueDefs {
-		events = append(events, infraNew(common.Obj(
-			common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "LocalQueue"),
-			common.K("metadata", common.Obj(
-				common.K("name", LocalQueueName),
-				common.K("namespace", q.Namespace),
-				common.K("uid", common.DetUID(fmt.Sprintf("sample-scrape:lq:%s/%s", q.Namespace, LocalQueueName))),
-			)),
-			common.K("spec", common.Obj(common.K("clusterQueue", q.Name))),
-		), 0.0))
+		events = append(events, infraNew(common.MakeLocalQueue(common.LocalQueueOptions{
+			Name:         LocalQueueName,
+			Namespace:    q.Namespace,
+			UIDSeed:      fmt.Sprintf("sample-scrape:lq:%s/%s", q.Namespace, LocalQueueName),
+			ClusterQueue: q.Name,
+		}), 0.0))
 	}
 
 	return events

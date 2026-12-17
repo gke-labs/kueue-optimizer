@@ -17,9 +17,10 @@ package chamber
 import (
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -84,7 +85,7 @@ func loadManifestPath(baseDir string, rawEntry any, fieldName string) ([]map[str
 		if err != nil {
 			return nil, fmt.Errorf("walk %s directory %q: %w", fieldName, target, err)
 		}
-		sort.Strings(files)
+		slices.Sort(files)
 		if len(files) == 0 {
 			return nil, fmt.Errorf("%s directory %q contains no .yaml/.yml/.json files", fieldName, target)
 		}
@@ -103,7 +104,7 @@ func loadManifestPath(baseDir string, rawEntry any, fieldName string) ([]map[str
 			return nil, fmt.Errorf("failed to parse YAML/JSON in %q: %w", fpath, pErr)
 		}
 		for idx, doc := range parsed {
-			if strings.TrimSpace(strVal(doc["kind"])) == "" || strings.TrimSpace(strVal(doc["apiVersion"])) == "" {
+			if strings.TrimSpace(schema.AnyToString(doc["kind"])) == "" || strings.TrimSpace(schema.AnyToString(doc["apiVersion"])) == "" {
 				return nil, fmt.Errorf("%s document #%d: missing 'apiVersion' or 'kind'", fpath, idx)
 			}
 			docs = append(docs, doc)
@@ -116,7 +117,7 @@ func loadManifestList(baseDir string, rawEntries any, fieldName string) ([]map[s
 	if rawEntries == nil {
 		return nil, nil
 	}
-	items := sliceVal(rawEntries)
+	items := schema.AsSlice(rawEntries)
 	if items == nil {
 		return nil, fmt.Errorf("%s must be a list of file/directory paths", fieldName)
 	}
@@ -138,7 +139,7 @@ func checkUnknownKeys(m map[string]any, allowed map[string]bool) []string {
 			bad = append(bad, k)
 		}
 	}
-	sort.Strings(bad)
+	slices.Sort(bad)
 	return bad
 }
 
@@ -146,7 +147,7 @@ func parseExtensionStrList(raw any, fieldName string, validator func(string, str
 	if raw == nil {
 		return nil, nil
 	}
-	items := sliceVal(raw)
+	items := schema.AsSlice(raw)
 	if items == nil {
 		return nil, fmt.Errorf("%s must be a list of strings", fieldName)
 	}
@@ -182,7 +183,7 @@ func parseAdmissionCheckPolicy(extName string, rawAC any, defined []DefinedAdmis
 	if rawAC == nil {
 		return pol, nil
 	}
-	acMap := mapVal(rawAC)
+	acMap := schema.AsMap(rawAC)
 	if acMap == nil {
 		return pol, fmt.Errorf("extension %q: spec.admissionChecks must be a mapping", extName)
 	}
@@ -204,19 +205,19 @@ func parseAdmissionCheckPolicy(extName string, rawAC any, defined []DefinedAdmis
 		pol.PreserveNames[n] = true
 	}
 	if rawAttach := acMap["attachToClusterQueues"]; rawAttach != nil {
-		items := sliceVal(rawAttach)
+		items := schema.AsSlice(rawAttach)
 		if items == nil {
 			return pol, fmt.Errorf("extension %q: spec.admissionChecks.attachToClusterQueues must be a list", extName)
 		}
 		for idx, rawItem := range items {
-			im := mapVal(rawItem)
+			im := schema.AsMap(rawItem)
 			if im == nil {
 				return pol, fmt.Errorf("extension %q: spec.admissionChecks.attachToClusterQueues[%d] must be a mapping", extName, idx)
 			}
 			if bad := checkUnknownKeys(im, allowedAttachRuleKeys); len(bad) > 0 {
 				return pol, fmt.Errorf("extension %q: unknown key(s) in attachToClusterQueues[%d]: %s", extName, idx, strings.Join(bad, ", "))
 			}
-			acName, err := schema.ValidateDNSSubdomain(strVal(im["name"]), fmt.Sprintf("spec.admissionChecks.attachToClusterQueues[%d].name", idx))
+			acName, err := schema.ValidateDNSSubdomain(schema.AnyToString(im["name"]), fmt.Sprintf("spec.admissionChecks.attachToClusterQueues[%d].name", idx))
 			if err != nil {
 				return pol, err
 			}
@@ -242,21 +243,21 @@ func parseMetricsTargets(extName string, rawMetrics any) ([]ExtensionMetricsTarg
 	if rawMetrics == nil {
 		return nil, nil
 	}
-	items := sliceVal(rawMetrics)
+	items := schema.AsSlice(rawMetrics)
 	if items == nil {
 		return nil, fmt.Errorf("extension %q: spec.metrics must be a list", extName)
 	}
 	var targets []ExtensionMetricsTarget
 	seenJobs := make(map[string]bool)
 	for idx, rawItem := range items {
-		im := mapVal(rawItem)
+		im := schema.AsMap(rawItem)
 		if im == nil {
 			return nil, fmt.Errorf("extension %q: spec.metrics[%d] must be a mapping", extName, idx)
 		}
 		if bad := checkUnknownKeys(im, allowedMetricsKeys); len(bad) > 0 {
 			return nil, fmt.Errorf("extension %q: unknown key(s) in spec.metrics[%d]: %s", extName, idx, strings.Join(bad, ", "))
 		}
-		svc, err := schema.ValidateDNSLabel(strVal(im["service"]), fmt.Sprintf("spec.metrics[%d].service", idx))
+		svc, err := schema.ValidateDNSLabel(schema.AnyToString(im["service"]), fmt.Sprintf("spec.metrics[%d].service", idx))
 		if err != nil {
 			return nil, err
 		}
@@ -264,25 +265,25 @@ func parseMetricsTargets(extName string, rawMetrics any) ([]ExtensionMetricsTarg
 		if _, isBool := rawPort.(bool); isBool {
 			return nil, fmt.Errorf("extension %q: spec.metrics[%d].port must be an integer in 1..65535", extName, idx)
 		}
-		port, ok := intVal(rawPort)
+		port, ok := exactInt(rawPort)
 		if !ok || port < 1 || port > 65535 {
 			return nil, fmt.Errorf("extension %q: spec.metrics[%d].port must be an integer in 1..65535", extName, idx)
 		}
-		schemeStr := strings.ToLower(strings.TrimSpace(strVal(im["scheme"])))
+		schemeStr := strings.ToLower(strings.TrimSpace(schema.AnyToString(im["scheme"])))
 		if schemeStr == "" {
 			schemeStr = "http"
 		}
 		if schemeStr != "http" && schemeStr != "https" {
 			return nil, fmt.Errorf("extension %q: spec.metrics[%d].scheme must be 'http' or 'https' (got %q)", extName, idx, schemeStr)
 		}
-		mPath := strings.TrimSpace(strVal(im["path"]))
+		mPath := strings.TrimSpace(schema.AnyToString(im["path"]))
 		if mPath == "" {
 			mPath = "/metrics"
 		}
 		if !strings.HasPrefix(mPath, "/") {
 			mPath = "/" + mPath
 		}
-		jobName := strings.TrimSpace(strVal(im["jobName"]))
+		jobName := strings.TrimSpace(schema.AnyToString(im["jobName"]))
 		if jobName == "" {
 			jobName = fmt.Sprintf("ext-%s-%s", extName, svc)
 		}
@@ -296,7 +297,7 @@ func parseMetricsTargets(extName string, rawMetrics any) ([]ExtensionMetricsTarg
 
 		authToken := false
 		if rawAuth, hasAuth := im["authToken"]; hasAuth && rawAuth != nil {
-			b, bOk := boolVal(rawAuth)
+			b, bOk := schema.AsBool(rawAuth)
 			if !bOk {
 				return nil, fmt.Errorf("extension %q: spec.metrics[%d].authToken must be a boolean", extName, idx)
 			}
@@ -318,29 +319,24 @@ func extractVirtualWebhookServices(docs []map[string]any, extName string) ([]Vir
 	var out []VirtualWebhookService
 	seen := make(map[VirtualWebhookService]bool)
 	for _, doc := range docs {
-		kind := strVal(doc["kind"])
+		kind := schema.AsString(doc["kind"])
 		if kind != "ValidatingWebhookConfiguration" && kind != "MutatingWebhookConfiguration" {
 			continue
 		}
-		meta := mapVal(doc["metadata"])
-		whCfgName := strVal(meta["name"])
+		whCfgName := schema.MetaName(doc)
 		if whCfgName == "" {
 			whCfgName = "<unnamed>"
 		}
-		for _, rawWH := range sliceVal(doc["webhooks"]) {
-			wh := mapVal(rawWH)
-			if wh == nil {
-				continue
-			}
-			svcCfg := mapVal(mapVal(wh["clientConfig"])["service"])
+		for _, wh := range schema.SliceOfMaps(doc["webhooks"]) {
+			svcCfg := schema.AsMap(schema.AsMap(wh["clientConfig"])["service"])
 			if svcCfg == nil {
 				continue
 			}
-			ns, err := schema.ValidateDNSLabel(strVal(svcCfg["namespace"]), fmt.Sprintf("extension '%s' %s/%s clientConfig.service.namespace", extName, kind, whCfgName))
+			ns, err := schema.ValidateDNSLabel(schema.AnyToString(svcCfg["namespace"]), fmt.Sprintf("extension '%s' %s/%s clientConfig.service.namespace", extName, kind, whCfgName))
 			if err != nil {
 				return nil, err
 			}
-			name, err := schema.ValidateDNSLabel(strVal(svcCfg["name"]), fmt.Sprintf("extension '%s' %s/%s clientConfig.service.name", extName, kind, whCfgName))
+			name, err := schema.ValidateDNSLabel(schema.AnyToString(svcCfg["name"]), fmt.Sprintf("extension '%s' %s/%s clientConfig.service.name", extName, kind, whCfgName))
 			if err != nil {
 				return nil, err
 			}
@@ -368,13 +364,13 @@ func validateAndNormalizeHostDocs(extName string, hostDocs []map[string]any, has
 	var depNames, svcNames []string
 
 	for _, doc := range hostDocs {
-		cp := deepCopyMap(doc)
-		kind := strVal(cp["kind"])
-		meta := mapVal(cp["metadata"])
+		cp := schema.DeepCopyMap(doc)
+		kind := schema.AnyToString(cp["kind"])
+		meta := schema.AsMap(cp["metadata"])
 		if meta == nil {
 			return nil, nil, nil, fmt.Errorf("extension %q: host %s metadata must be a mapping", extName, kind)
 		}
-		objName, err := schema.ValidateDNSSubdomain(strVal(meta["name"]), fmt.Sprintf("extension '%s' host %s metadata.name", extName, kind))
+		objName, err := schema.ValidateDNSSubdomain(schema.AnyToString(meta["name"]), fmt.Sprintf("extension '%s' host %s metadata.name", extName, kind))
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -407,33 +403,28 @@ func validateAndNormalizeHostDocs(extName string, hostDocs []map[string]any, has
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			spec := mapVal(cp["spec"])
+			spec := schema.AsMap(cp["spec"])
 			if spec == nil {
 				return nil, nil, nil, fmt.Errorf("extension %q: Deployment/%s is missing spec", extName, depName)
 			}
-			tpl := mapVal(spec["template"])
+			tpl := schema.AsMap(spec["template"])
 			if tpl == nil {
 				return nil, nil, nil, fmt.Errorf("extension %q: Deployment/%s is missing spec.template", extName, depName)
 			}
-			podSpec := mapVal(tpl["spec"])
+			podSpec := schema.AsMap(tpl["spec"])
 			if podSpec == nil {
 				return nil, nil, nil, fmt.Errorf("extension %q: Deployment/%s is missing spec.template.spec", extName, depName)
 			}
 			delete(podSpec, "serviceAccountName")
 			delete(podSpec, "serviceAccount")
 			podSpec["automountServiceAccountToken"] = false
-			containers := sliceVal(podSpec["containers"])
-			if len(containers) == 0 {
+			if len(schema.AsSlice(podSpec["containers"])) == 0 {
 				return nil, nil, nil, fmt.Errorf("extension %q: Deployment/%s must define at least one container", extName, depName)
 			}
 			if len(reservedCtrNames) > 0 {
 				for _, ctrKey := range []string{"containers", "initContainers"} {
-					for _, rawCtr := range sliceVal(podSpec[ctrKey]) {
-						ctr := mapVal(rawCtr)
-						if ctr == nil {
-							continue
-						}
-						ctrName := strings.TrimSpace(strVal(ctr["name"]))
+					for _, ctr := range schema.SliceOfMaps(podSpec[ctrKey]) {
+						ctrName := strings.TrimSpace(schema.AnyToString(ctr["name"]))
 						if reservedCtrNames[ctrName] {
 							return nil, nil, nil, fmt.Errorf(
 								"extension %q: Deployment/%s %s entry %q collides with generated extension initContainer name %q",
@@ -537,13 +528,13 @@ func ApplyExtensionImageOverrides(extensions []*ChamberExtension, rawOverrides [
 		cp := *ext
 		cp.HostDocs = make([]map[string]any, len(ext.HostDocs))
 		for j, d := range ext.HostDocs {
-			cp.HostDocs[j] = deepCopyMap(d)
-			if strVal(d["kind"]) == "Deployment" {
-				depName := strVal(mapVal(d["metadata"])["name"])
-				podSpec := mapVal(mapVal(mapVal(d["spec"])["template"])["spec"])
+			cp.HostDocs[j] = schema.DeepCopyMap(d)
+			if schema.AsString(d["kind"]) == "Deployment" {
+				depName := schema.MetaName(d)
+				podSpec := schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["spec"])
 				for _, key := range []string{"containers", "initContainers"} {
-					for _, rawCtr := range sliceVal(podSpec[key]) {
-						if cName := strVal(mapVal(rawCtr)["name"]); cName != "" {
+					for _, ctr := range schema.SliceOfMaps(podSpec[key]) {
+						if cName := schema.AnyToString(ctr["name"]); cName != "" {
 							availableTargets = append(availableTargets, fmt.Sprintf("%s:%s/%s", ext.Name, depName, cName))
 						}
 					}
@@ -551,9 +542,7 @@ func ApplyExtensionImageOverrides(extensions []*ChamberExtension, rawOverrides [
 			}
 		}
 		cp.OverriddenContainers = make(map[[2]string]bool, len(ext.OverriddenContainers))
-		for k, v := range ext.OverriddenContainers {
-			cp.OverriddenContainers[k] = v
-		}
+		maps.Copy(cp.OverriddenContainers, ext.OverriddenContainers)
 		clonedExts[i] = &cp
 	}
 
@@ -569,21 +558,17 @@ func ApplyExtensionImageOverrides(extensions []*ChamberExtension, rawOverrides [
 				continue
 			}
 			for _, doc := range ext.HostDocs {
-				if strVal(doc["kind"]) != "Deployment" {
+				if schema.AsString(doc["kind"]) != "Deployment" {
 					continue
 				}
-				depName := strVal(mapVal(doc["metadata"])["name"])
+				depName := schema.MetaName(doc)
 				if depName != ov.DeploymentName {
 					continue
 				}
-				podSpec := mapVal(mapVal(mapVal(doc["spec"])["template"])["spec"])
+				podSpec := schema.AsMap(schema.AsMap(schema.AsMap(doc["spec"])["template"])["spec"])
 				for _, key := range []string{"containers", "initContainers"} {
-					for _, rawCtr := range sliceVal(podSpec[key]) {
-						ctr := mapVal(rawCtr)
-						if ctr == nil {
-							continue
-						}
-						cName := strVal(ctr["name"])
+					for _, ctr := range schema.SliceOfMaps(podSpec[key]) {
+						cName := schema.AnyToString(ctr["name"])
 						if ov.ContainerName != "" && cName != ov.ContainerName {
 							continue
 						}
@@ -602,13 +587,13 @@ func ApplyExtensionImageOverrides(extensions []*ChamberExtension, rawOverrides [
 		if len(matches) > 1 {
 			cands := make([]string, len(matches))
 			for i, m := range matches {
-				cands[i] = fmt.Sprintf("%s:%s/%s", m.ext.Name, m.dep, strVal(m.ctr["name"]))
+				cands[i] = fmt.Sprintf("%s:%s/%s", m.ext.Name, m.dep, schema.AnyToString(m.ctr["name"]))
 			}
 			return nil, fmt.Errorf("--extension-image target for deployment %q is ambiguous; disambiguate with EXT:DEPLOYMENT/CONTAINER (%s)", ov.DeploymentName, strings.Join(cands, ", "))
 		}
 		m := matches[0]
 		m.ctr["image"] = ov.Image
-		m.ext.OverriddenContainers[[2]string{m.dep, strVal(m.ctr["name"])}] = true
+		m.ext.OverriddenContainers[[2]string{m.dep, schema.AnyToString(m.ctr["name"])}] = true
 	}
 	return clonedExts, nil
 }

@@ -205,21 +205,21 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 	if bad := checkUnknownKeys(root, allowedTopKeys); len(bad) > 0 {
 		return nil, fmt.Errorf("ChamberExtension %q: unknown top-level key(s): %s", extFile, strings.Join(bad, ", "))
 	}
-	if strVal(root["apiVersion"]) != ExtensionAPIVersion {
-		return nil, fmt.Errorf("ChamberExtension %q: apiVersion must be %q (got %q)", extFile, ExtensionAPIVersion, strVal(root["apiVersion"]))
+	if schema.AsString(root["apiVersion"]) != ExtensionAPIVersion {
+		return nil, fmt.Errorf("ChamberExtension %q: apiVersion must be %q (got %q)", extFile, ExtensionAPIVersion, schema.AnyToString(root["apiVersion"]))
 	}
-	if strVal(root["kind"]) != ExtensionKind {
-		return nil, fmt.Errorf("ChamberExtension %q: kind must be %q (got %q)", extFile, ExtensionKind, strVal(root["kind"]))
+	if schema.AsString(root["kind"]) != ExtensionKind {
+		return nil, fmt.Errorf("ChamberExtension %q: kind must be %q (got %q)", extFile, ExtensionKind, schema.AnyToString(root["kind"]))
 	}
-	meta := mapVal(root["metadata"])
+	meta := schema.AsMap(root["metadata"])
 	if meta == nil {
 		return nil, fmt.Errorf("ChamberExtension %q: metadata must be a mapping", extFile)
 	}
-	extName, err := schema.ValidateDNSLabel(strVal(meta["name"]), fmt.Sprintf("ChamberExtension '%s' metadata.name", extFile))
+	extName, err := schema.ValidateDNSLabel(schema.AnyToString(meta["name"]), fmt.Sprintf("ChamberExtension '%s' metadata.name", extFile))
 	if err != nil {
 		return nil, err
 	}
-	spec := mapVal(root["spec"])
+	spec := schema.AsMap(root["spec"])
 	if spec == nil {
 		return nil, fmt.Errorf("ChamberExtension %q: spec must be a mapping", extFile)
 	}
@@ -227,7 +227,7 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 		return nil, fmt.Errorf("ChamberExtension %q: unknown spec key(s): %s", extName, strings.Join(bad, ", "))
 	}
 
-	tlsMountPath := strings.TrimSpace(strVal(spec["tlsCertMountPath"]))
+	tlsMountPath := strings.TrimSpace(schema.AnyToString(spec["tlsCertMountPath"]))
 	if tlsMountPath == "" {
 		tlsMountPath = DefaultExtensionTLSCertMountPath
 	}
@@ -241,10 +241,10 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 	}
 	crdNames := make([]string, 0, len(crdDocs))
 	for _, d := range crdDocs {
-		if strVal(d["kind"]) != "CustomResourceDefinition" {
-			return nil, fmt.Errorf("extension %q: spec.crds must contain only CustomResourceDefinition objects (got %q)", extName, strVal(d["kind"]))
+		if schema.AsString(d["kind"]) != "CustomResourceDefinition" {
+			return nil, fmt.Errorf("extension %q: spec.crds must contain only CustomResourceDefinition objects (got %q)", extName, schema.AnyToString(d["kind"]))
 		}
-		crdName, err := schema.ValidateDNSSubdomain(strVal(mapVal(d["metadata"])["name"]), fmt.Sprintf("extension '%s' CRD metadata.name", extName))
+		crdName, err := schema.ValidateDNSSubdomain(schema.MetaName(d), fmt.Sprintf("extension '%s' CRD metadata.name", extName))
 		if err != nil {
 			return nil, err
 		}
@@ -269,14 +269,14 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 	definedSet := map[DefinedAdmissionCheck]bool{}
 	var definedChecks []DefinedAdmissionCheck
 	for _, d := range allVirtualDocs {
-		if strVal(d["kind"]) != "AdmissionCheck" {
+		if schema.AsString(d["kind"]) != "AdmissionCheck" {
 			continue
 		}
-		acName, err := schema.ValidateDNSSubdomain(strVal(mapVal(d["metadata"])["name"]), fmt.Sprintf("extension '%s' AdmissionCheck metadata.name", extName))
+		acName, err := schema.ValidateDNSSubdomain(schema.MetaName(d), fmt.Sprintf("extension '%s' AdmissionCheck metadata.name", extName))
 		if err != nil {
 			return nil, err
 		}
-		ctrlName := strings.TrimSpace(strVal(mapVal(d["spec"])["controllerName"]))
+		ctrlName := strings.TrimSpace(schema.AnyToString(schema.AsMap(d["spec"])["controllerName"]))
 		dc := DefinedAdmissionCheck{Name: acName, ControllerName: ctrlName}
 		if !definedSet[dc] {
 			definedSet[dc] = true
@@ -365,7 +365,7 @@ func LoadChamberExtensions(paths []string, imageOverrides []string) ([]*ChamberE
 		}
 		seenExtNames[ext.Name] = true
 		for _, doc := range ext.HostDocs {
-			key := [2]string{strVal(doc["kind"]), strVal(mapVal(doc["metadata"])["name"])}
+			key := [2]string{schema.AnyToString(doc["kind"]), schema.MetaName(doc)}
 			if prevExt, exists := seenHostRes[key]; exists {
 				return nil, fmt.Errorf("host resource %s/%s in extension %q collides with extension %q", key[0], key[1], ext.Name, prevExt)
 			}
@@ -414,12 +414,7 @@ func CollectExtensionPKISANs(extensions []*ChamberExtension, chamberNamespace st
 	var sans []string
 	seen := map[string]bool{}
 	addSvc := func(svc, ns string) {
-		for _, entry := range []string{
-			svc,
-			fmt.Sprintf("%s.%s", svc, ns),
-			fmt.Sprintf("%s.%s.svc", svc, ns),
-			fmt.Sprintf("%s.%s.svc.cluster.local", svc, ns),
-		} {
+		for _, entry := range serviceDNSSANs(svc, ns) {
 			if !seen[entry] {
 				seen[entry] = true
 				sans = append(sans, entry)

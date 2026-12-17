@@ -19,80 +19,36 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
-	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // MultiKueueDemoOptions configures RunMultiKueueDemo.
 type MultiKueueDemoOptions struct {
+	CommonDemoOptions
+
 	Workers            *int
 	NamespacePrefix    string
 	ManagerNamespace   string
 	WorkerNamespaces   []string
 	WorkerClusterNames []string
-	WorkloadNamespace  string
+	AdmissionCheck     string
+	MultiKueueConfig   string
+	WatchTimeout       string
 
-	Nodes        int
-	NodeCPU      int
-	NodeMemoryGB int
-	NodePods     int
-
-	ResourceFlavor        string
-	ClusterQueue          string
-	LocalQueue            string
-	AdmissionCheck        string
-	MultiKueueConfig      string
-	QueueingMode          string
-	FairSharing           *bool
-	FairSharingStrategies string
-
-	JobSets      int
-	MinPods      int
-	MaxPods      int
-	MinCPU       int
-	MaxCPU       int
-	MinMemGB     int
-	MaxMemGB     int
-	ExecSeconds  string
-	WatchTimeout string
-	PauseImage   string
-
-	BasePort            int
-	BasePrometheusPort  *int
-	BaseRegistryPort    *int
-	RegistryMemoryLimit string
-	ResourceProfile     string
-	ScrapeInterval      string
-
-	KueueImage        string
-	ManagerKueueImage string
-	WorkerKueueImage  string
-	KueueBuildDir     string
-	KueueFeatureGates string
-
-	SetupOnly         bool
-	SkipChamberDeploy bool
-	Watch             bool
-	NoCleanup         bool
-	CleanupAfter      bool
-	Cleanup           bool
-	CleanupWorkloads  bool
-	DryRun            bool
-	ExplicitDryRun    bool
-	MetricsJSONOut    string
-
-	DeployDir          string
-	RootDir            string
-	HostKubeconfigPath string
-	PromClientFactory  func(ctx context.Context, opts metrics.PrometheusClientOptions) metrics.PromQuerier
-	PollInterval       time.Duration
+	BasePort           int
+	BasePrometheusPort *int
+	BaseRegistryPort   *int
+	ManagerKueueImage  string
+	WorkerKueueImage   string
+	SetupOnly          bool
+	ExplicitDryRun     bool
+	MetricsJSONOut     string
 
 	hooks *multiKueueRuntimeHooks
 }
@@ -117,47 +73,17 @@ type ValidatedMultiKueueDemo struct {
 // DefaultMultiKueueDemoOptions returns MultiKueueDemoOptions initialized with CLI and env defaults.
 func DefaultMultiKueueDemoOptions() MultiKueueDemoOptions {
 	return MultiKueueDemoOptions{
-		NamespacePrefix:       schema.EnvStr("MULTIKUEUE_NAMESPACE_PREFIX", schema.DefaultMultiKueueNamespacePrefix),
-		ManagerNamespace:      strings.TrimSpace(os.Getenv("MANAGER_NAMESPACE")),
-		WorkerNamespaces:      schema.SplitCSVArg(os.Getenv("WORKER_NAMESPACES")),
-		WorkerClusterNames:    schema.SplitCSVArg(os.Getenv("WORKER_CLUSTER_NAMES")),
-		WorkloadNamespace:     schema.EnvStr("WORKLOAD_NAMESPACE", DefaultDemoWorkloadNamespace),
-		Nodes:                 envIntOrDefault("NODE_COUNT", 8),
-		NodeCPU:               envIntOrDefault("NODE_CPU", 4),
-		NodeMemoryGB:          envIntOrDefault("NODE_MEMORY_GB", 16),
-		NodePods:              envIntOrDefault("NODE_PODS", 110),
-		ResourceFlavor:        schema.EnvStr("RESOURCE_FLAVOR_NAME", schema.DefaultFlavorName),
-		ClusterQueue:          schema.EnvStr("CLUSTER_QUEUE_NAME", DefaultDemoClusterQueue),
-		LocalQueue:            schema.EnvStr("LOCAL_QUEUE_NAME", DefaultDemoLocalQueue),
-		AdmissionCheck:        schema.EnvStr("ADMISSION_CHECK_NAME", schema.DefaultMultiKueueAdmissionCheckName),
-		MultiKueueConfig:      schema.EnvStr("MULTIKUEUE_CONFIG_NAME", schema.DefaultMultiKueueConfigName),
-		QueueingMode:          envQueueingMode("StrictFIFO"),
-		FairSharingStrategies: strings.TrimSpace(os.Getenv("FAIR_SHARING_STRATEGIES")),
-		JobSets:               envIntOrDefault("JOBSET_COUNT", 60),
-		MinPods:               envIntOrDefault("MIN_PODS", 5),
-		MaxPods:               envIntOrDefault("MAX_PODS", 10),
-		MinCPU:                envIntOrDefault("MIN_CPU", 1),
-		MaxCPU:                envIntOrDefault("MAX_CPU", 4),
-		MinMemGB:              envIntOrDefault("MIN_MEM_GB", 4),
-		MaxMemGB:              envIntOrDefault("MAX_MEM_GB", 12),
-		ExecSeconds:           schema.EnvStr("POD_EXECUTION_SECONDS", "10"),
-		WatchTimeout:          strings.TrimSpace(os.Getenv("WATCH_TIMEOUT")),
-		PauseImage:            schema.EnvStr("PAUSE_IMAGE", schema.DefaultPauseImage),
-		BasePort:              envIntOrDefault("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort),
-		RegistryMemoryLimit:   schema.EnvStr("REGISTRY_MEMORY_LIMIT", schema.DefaultRegistryMemoryLimit),
-		ResourceProfile:       strings.ToLower(schema.EnvStr("CHAMBER_RESOURCE_PROFILE", schema.DefaultResourceProfile)),
-		ScrapeInterval:        schema.EnvStr("PROMETHEUS_SCRAPE_INTERVAL", schema.DefaultScrapeInterval),
-		KueueImage:            strings.TrimSpace(os.Getenv("KUEUE_IMAGE")),
-		ManagerKueueImage:     strings.TrimSpace(os.Getenv("MANAGER_KUEUE_IMAGE")),
-		WorkerKueueImage:      strings.TrimSpace(os.Getenv("WORKER_KUEUE_IMAGE")),
-		KueueBuildDir:         strings.TrimSpace(os.Getenv("KUEUE_BUILD_DIR")),
-		KueueFeatureGates:     strings.TrimSpace(os.Getenv("KUEUE_FEATURE_GATES")),
-		Watch:                 schema.EnvBool("WATCH", true),
-		NoCleanup:             schema.EnvBool("NO_CLEANUP", false),
-		Cleanup:               schema.EnvBool("CLEANUP", false),
-		CleanupWorkloads:      schema.EnvBool("CLEANUP_WORKLOADS", false),
-		DryRun:                schema.EnvBool("DRY_RUN", false),
-		PollInterval:          defaultDemoPollInterval,
+		CommonDemoOptions:  defaultCommonDemoOptions(8, 60),
+		NamespacePrefix:    schema.EnvStr("MULTIKUEUE_NAMESPACE_PREFIX", schema.DefaultMultiKueueNamespacePrefix),
+		ManagerNamespace:   strings.TrimSpace(os.Getenv("MANAGER_NAMESPACE")),
+		WorkerNamespaces:   schema.SplitCSVArg(os.Getenv("WORKER_NAMESPACES")),
+		WorkerClusterNames: schema.SplitCSVArg(os.Getenv("WORKER_CLUSTER_NAMES")),
+		AdmissionCheck:     schema.EnvStr("ADMISSION_CHECK_NAME", schema.DefaultMultiKueueAdmissionCheckName),
+		MultiKueueConfig:   schema.EnvStr("MULTIKUEUE_CONFIG_NAME", schema.DefaultMultiKueueConfigName),
+		WatchTimeout:       strings.TrimSpace(os.Getenv("WATCH_TIMEOUT")),
+		BasePort:           envIntOrDefault("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort),
+		ManagerKueueImage:  strings.TrimSpace(os.Getenv("MANAGER_KUEUE_IMAGE")),
+		WorkerKueueImage:   strings.TrimSpace(os.Getenv("WORKER_KUEUE_IMAGE")),
 	}
 }
 
@@ -175,41 +101,10 @@ func resolveMultiKueueWorkerCount(opts MultiKueueDemoOptions) int {
 }
 
 func validateMultiKueueJobSetArgs(opts MultiKueueDemoOptions) (float64, error) {
-	if opts.JobSets < 0 {
-		return 0, fmt.Errorf("--jobsets must be >= 0, got %d", opts.JobSets)
-	}
-	for _, c := range []struct {
-		flag string
-		val  int
-	}{
-		{"--min-pods", opts.MinPods},
-		{"--max-pods", opts.MaxPods},
-		{"--min-cpu", opts.MinCPU},
-		{"--max-cpu", opts.MaxCPU},
-		{"--min-mem-gb", opts.MinMemGB},
-		{"--max-mem-gb", opts.MaxMemGB},
-	} {
-		if c.val < 1 {
-			return 0, fmt.Errorf("%s must be >= 1, got %d", c.flag, c.val)
-		}
-	}
-	if opts.MinPods > opts.MaxPods {
-		return 0, fmt.Errorf("--min-pods (%d) must be <= --max-pods (%d)", opts.MinPods, opts.MaxPods)
-	}
-	if opts.MinCPU > opts.MaxCPU {
-		return 0, fmt.Errorf("--min-cpu (%d) must be <= --max-cpu (%d)", opts.MinCPU, opts.MaxCPU)
-	}
-	if opts.MinMemGB > opts.MaxMemGB {
-		return 0, fmt.Errorf("--min-mem-gb (%d) must be <= --max-mem-gb (%d)", opts.MinMemGB, opts.MaxMemGB)
-	}
-	execSec, ok, err := schema.ParseDurationSeconds(opts.ExecSeconds)
-	if err != nil {
+	if err := validateDemoJobSetDims(opts.CommonDemoOptions, true); err != nil {
 		return 0, err
 	}
-	if !ok || math.IsNaN(execSec) || math.IsInf(execSec, 0) || execSec <= 0.0 {
-		return 0, fmt.Errorf("--exec-seconds must be > 0, got %q", opts.ExecSeconds)
-	}
-	return execSec, nil
+	return parsePositiveDurationSeconds(opts.ExecSeconds, "--exec-seconds", "must be > 0")
 }
 
 // ValidateMultiKueueDemoOptions validates MultiKueueDemoOptions and constructs the topology.
@@ -217,12 +112,9 @@ func validateMultiKueueJobSetArgs(opts MultiKueueDemoOptions) (float64, error) {
 // deploy-only controller checks, and JobSet validation, using dummy 1-node geometry so invalid
 // NODE_COUNT / POD_EXECUTION_SECONDS env vars never block cleanup.
 func ValidateMultiKueueDemoOptions(opts MultiKueueDemoOptions) (*ValidatedMultiKueueDemo, error) {
-	opts.FairSharingStrategies = strings.TrimSpace(opts.FairSharingStrategies)
-	opts.KueueFeatureGates = strings.TrimSpace(opts.KueueFeatureGates)
-	opts.KueueImage = strings.TrimSpace(opts.KueueImage)
+	opts.trimCommonStrings()
 	opts.ManagerKueueImage = strings.TrimSpace(opts.ManagerKueueImage)
 	opts.WorkerKueueImage = strings.TrimSpace(opts.WorkerKueueImage)
-	opts.KueueBuildDir = strings.TrimSpace(opts.KueueBuildDir)
 	opts.WatchTimeout = strings.TrimSpace(opts.WatchTimeout)
 	opts.MetricsJSONOut = strings.TrimSpace(opts.MetricsJSONOut)
 
@@ -284,26 +176,21 @@ func ValidateMultiKueueDemoOptions(opts MultiKueueDemoOptions) (*ValidatedMultiK
 
 	if opts.SkipChamberDeploy {
 		var deployOnly []string
-		if opts.FairSharing != nil {
-			deployOnly = append(deployOnly, "--fair-sharing / --no-fair-sharing")
-		}
-		if opts.FairSharingStrategies != "" {
-			deployOnly = append(deployOnly, "--fair-sharing-strategies")
-		}
-		if opts.KueueFeatureGates != "" {
-			deployOnly = append(deployOnly, "--kueue-feature-gates")
-		}
-		if opts.KueueImage != "" {
-			deployOnly = append(deployOnly, "--kueue-image")
-		}
-		if opts.ManagerKueueImage != "" {
-			deployOnly = append(deployOnly, "--manager-kueue-image")
-		}
-		if opts.WorkerKueueImage != "" {
-			deployOnly = append(deployOnly, "--worker-kueue-image")
-		}
-		if opts.KueueBuildDir != "" {
-			deployOnly = append(deployOnly, "--kueue-build-dir")
+		for _, chk := range []struct {
+			set  bool
+			flag string
+		}{
+			{opts.FairSharing != nil, "--fair-sharing / --no-fair-sharing"},
+			{opts.FairSharingStrategies != "", "--fair-sharing-strategies"},
+			{opts.KueueFeatureGates != "", "--kueue-feature-gates"},
+			{opts.KueueImage != "", "--kueue-image"},
+			{opts.ManagerKueueImage != "", "--manager-kueue-image"},
+			{opts.WorkerKueueImage != "", "--worker-kueue-image"},
+			{opts.KueueBuildDir != "", "--kueue-build-dir"},
+		} {
+			if chk.set {
+				deployOnly = append(deployOnly, chk.flag)
+			}
 		}
 		if len(deployOnly) > 0 {
 			return nil, fmt.Errorf(
@@ -313,43 +200,21 @@ func ValidateMultiKueueDemoOptions(opts MultiKueueDemoOptions) (*ValidatedMultiK
 		}
 	}
 
-	enableFS, err := schema.ResolveFairSharingSetting(opts.FairSharing, opts.SkipChamberDeploy, nil)
+	ctrlCfg, err := resolveCommonControllerConfig(opts.CommonDemoOptions, opts.SkipChamberDeploy, false)
 	if err != nil {
 		return nil, err
 	}
-	profile, err := schema.NormalizeResourceProfile(opts.ResourceProfile)
+	profile, scrapeInterval, err := normalizeProfileAndScrape(opts.CommonDemoOptions)
 	if err != nil {
 		return nil, err
 	}
-	scrapeInterval := schema.NormalizeScrapeInterval(opts.ScrapeInterval)
-
-	var fsStrats []string
-	if opts.FairSharingStrategies != "" {
-		fsStrats, err = parseFairSharingStrategiesCSV(opts.FairSharingStrategies)
-		if err != nil {
-			return nil, err
-		}
-	}
-	kueueFGs, err := chamber.ParseFeatureGatesArg(opts.KueueFeatureGates)
-	if err != nil {
-		return nil, err
-	}
-
-	watch, noCleanup := opts.Watch, opts.NoCleanup
-	if opts.CleanupAfter {
-		noCleanup, watch = false, true
-	} else if opts.SetupOnly || opts.SkipChamberDeploy || !watch {
-		noCleanup = true
-	}
+	watch, noCleanup := resolveWatchAndNoCleanup(opts.CommonDemoOptions, opts.SetupOnly)
 
 	var watchTimeout *time.Duration
 	if opts.WatchTimeout != "" {
-		wtSec, ok, wtErr := schema.ParseDurationSeconds(opts.WatchTimeout)
+		wtSec, wtErr := parsePositiveDurationSeconds(opts.WatchTimeout, "--watch-timeout", "must be > 0")
 		if wtErr != nil {
 			return nil, wtErr
-		}
-		if !ok || math.IsNaN(wtSec) || math.IsInf(wtSec, 0) || wtSec <= 0.0 {
-			return nil, fmt.Errorf("--watch-timeout must be > 0, got %q", opts.WatchTimeout)
 		}
 		d := time.Duration(wtSec * float64(time.Second))
 		watchTimeout = &d
@@ -372,9 +237,9 @@ func ValidateMultiKueueDemoOptions(opts MultiKueueDemoOptions) (*ValidatedMultiK
 		Topology:              topo,
 		WorkerCount:           workerCount,
 		IsCleanupMode:         false,
-		EnableFairSharing:     enableFS,
-		FairSharingStrategies: fsStrats,
-		KueueFeatureGates:     kueueFGs,
+		EnableFairSharing:     ctrlCfg.enableFairSharing,
+		FairSharingStrategies: ctrlCfg.fairSharingStrategies,
+		KueueFeatureGates:     ctrlCfg.kueueFeatureGates,
 		ExecSeconds:           execSec,
 		WatchTimeout:          watchTimeout,
 		ScrapeInterval:        scrapeInterval,
@@ -398,22 +263,15 @@ func MaxConcurrentPodsAcrossWorkers(topology *chamber.MultiKueueTopology, cpu, m
 			best = capPods
 		}
 	}
-	if best < 0 {
-		return 0
-	}
-	return best
+	return max(0, best)
 }
 
 func minWorkerSlots(topology *chamber.MultiKueueTopology, cpu, memGB int) (int, int) {
 	minCPU := topology.Workers[0].NodeCPU / cpu
 	minMem := topology.Workers[0].NodeMemoryGB / memGB
 	for _, w := range topology.Workers[1:] {
-		if c := w.NodeCPU / cpu; c < minCPU {
-			minCPU = c
-		}
-		if m := w.NodeMemoryGB / memGB; m < minMem {
-			minMem = m
-		}
+		minCPU = min(minCPU, w.NodeCPU/cpu)
+		minMem = min(minMem, w.NodeMemoryGB/memGB)
 	}
 	return minCPU, minMem
 }
@@ -438,83 +296,81 @@ func BuildDemoJobSetsForTopology(topology *chamber.MultiKueueTopology, opts Mult
 		if w.NodeCount < 1 || w.NodeCPU < 1 || w.NodeMemoryGB < 1 || w.NodePods < 1 {
 			return nil, 0, fmt.Errorf("worker %q has invalid node geometry", w.ClusterName)
 		}
-		if w.NodeCPU < minNodeCPU {
-			minNodeCPU = w.NodeCPU
-		}
-		if w.NodeMemoryGB < minNodeMem {
-			minNodeMem = w.NodeMemoryGB
-		}
+		minNodeCPU = min(minNodeCPU, w.NodeCPU)
+		minNodeMem = min(minNodeMem, w.NodeMemoryGB)
 	}
 
 	effMinCPU := min(opts.MinCPU, minNodeCPU)
 	effMaxCPU := min(max(effMinCPU, opts.MaxCPU), minNodeCPU)
 	effMinMem := min(opts.MinMemGB, minNodeMem)
 	effMaxMem := min(max(effMinMem, opts.MaxMemGB), minNodeMem)
-
-	podsSpan := max(1, opts.MaxPods-opts.MinPods+1)
-	cpuSpan := max(1, effMaxCPU-effMinCPU+1)
-	memSpan := max(1, effMaxMem-effMinMem+1)
-	pauseImg := opts.PauseImage
-	if strings.TrimSpace(pauseImg) == "" {
-		pauseImg = schema.DefaultPauseImage
-	}
-
 	minWorkerPods := topology.MinWorkerPods()
 	minWorkerCPU := topology.MinWorkerCPU()
 	minWorkerMem := topology.MinWorkerMemoryGB()
 
-	docs := make([]map[string]any, 0, opts.JobSets)
-	totalPods := 0
-	for idx := 1; idx <= opts.JobSets; idx++ {
-		name := fmt.Sprintf("jobset-%02d", idx)
-		pods := opts.MinPods + ((idx*7 + 3) % podsSpan)
-		cpu := effMinCPU + ((idx*3 + 1) % cpuSpan)
-		memGB := effMinMem + ((idx*5 + 2) % memSpan)
-
-		maxPack := MaxConcurrentPodsAcrossWorkers(topology, cpu, memGB)
-		for pods > maxPack {
-			cpuSlots, memSlots := minWorkerSlots(topology, cpu, memGB)
-			if cpuSlots <= memSlots && cpu > effMinCPU {
-				cpu--
-			} else if memGB > effMinMem {
-				memGB--
-			} else if cpu > effMinCPU {
-				cpu--
-			} else {
-				pods = max(1, maxPack)
-				break
+	docs, totalPods := buildDemoJobSetList(
+		opts.CommonDemoOptions, topology.WorkloadNamespace, topology.LocalQueueName,
+		effMinCPU, effMaxCPU, effMinMem, effMaxMem, execSec,
+		func(pods, cpu, memGB int) (int, int, int) {
+			maxPack := MaxConcurrentPodsAcrossWorkers(topology, cpu, memGB)
+			for pods > maxPack {
+				cpuSlots, memSlots := minWorkerSlots(topology, cpu, memGB)
+				if cpuSlots <= memSlots && cpu > effMinCPU {
+					cpu--
+				} else if memGB > effMinMem {
+					memGB--
+				} else if cpu > effMinCPU {
+					cpu--
+				} else {
+					pods = max(1, maxPack)
+					break
+				}
+				maxPack = MaxConcurrentPodsAcrossWorkers(topology, cpu, memGB)
 			}
-			maxPack = MaxConcurrentPodsAcrossWorkers(topology, cpu, memGB)
-		}
-
-		pods = max(1, min(pods, maxPack, minWorkerPods, minWorkerCPU/cpu, minWorkerMem/memGB))
-		totalPods += pods
-		docs = append(docs, chamber.BuildJobSetManifest(chamber.JobSetOptions{
-			Name:                name,
-			Namespace:           topology.WorkloadNamespace,
-			LocalQueueName:      topology.LocalQueueName,
-			Pods:                pods,
-			CPU:                 cpu,
-			MemGi:               memGB,
-			PodExecutionSeconds: execSec,
-			PauseImage:          pauseImg,
-		}))
-	}
+			pods = max(1, min(pods, maxPack, minWorkerPods, minWorkerCPU/cpu, minWorkerMem/memGB))
+			return pods, cpu, memGB
+		},
+	)
 	return docs, totalPods, nil
+}
+
+func runMultiKueueCleanupAction(
+	ctx context.Context,
+	topo *chamber.MultiKueueTopology,
+	opts MultiKueueDemoOptions,
+	h multiKueueRuntimeHooks,
+	dryRunMsg, errLabel, successMsg string,
+	action func(context.Context, *chamber.MultiKueueFederation) []string,
+	stdout, stderr io.Writer,
+) int {
+	if opts.ExplicitDryRun {
+		_, _ = fmt.Fprintln(stdout, dryRunMsg)
+		return 0
+	}
+	fed, fErr := h.createFederation(topo, chamber.CreateMultiKueueFederationOptions{
+		DeployDir:          opts.DeployDir,
+		RootDir:            opts.RootDir,
+		HostKubeconfigPath: opts.HostKubeconfigPath,
+	})
+	if fErr != nil {
+		_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", fErr)
+		return 1
+	}
+	defer fed.Close()
+	if errs := action(ctx, fed); len(errs) > 0 {
+		_, _ = fmt.Fprintf(stderr, "ERROR: %s:\n  - %s\n", errLabel, strings.Join(errs, "\n  - "))
+		return 1
+	}
+	if successMsg != "" {
+		_, _ = fmt.Fprintln(stdout, successMsg)
+	}
+	return 0
 }
 
 // RunMultiKueueDemo executes the MultiKueue 1-manager + N-worker synthetic demo workflow
 // directly in-process and returns a CLI exit code (0 on success, 2 on option error, 1 on runtime/JobSet failure).
 func RunMultiKueueDemo(ctx context.Context, opts MultiKueueDemoOptions, stdout, stderr io.Writer) int {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if stdout == nil {
-		stdout = os.Stdout
-	}
-	if stderr == nil {
-		stderr = os.Stderr
-	}
+	ctx, stdout, stderr = normalizeDemoIO(ctx, stdout, stderr)
 
 	v, err := ValidateMultiKueueDemoOptions(opts)
 	if err != nil {
@@ -525,54 +381,30 @@ func RunMultiKueueDemo(ctx context.Context, opts MultiKueueDemoOptions, stdout, 
 	topo := v.Topology
 
 	if v.Options.Cleanup {
-		if v.Options.ExplicitDryRun {
-			nsList := federationNamespaceList(topo)
-			_, _ = fmt.Fprintf(stdout, "[dry-run] Would tear down MultiKueue chambers: %s\n", strings.Join(nsList, ", "))
-			return 0
-		}
-		fed, fErr := h.createFederation(topo, chamber.CreateMultiKueueFederationOptions{
-			DeployDir:          v.Options.DeployDir,
-			RootDir:            v.Options.RootDir,
-			HostKubeconfigPath: v.Options.HostKubeconfigPath,
-		})
-		if fErr != nil {
-			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", fErr)
-			return 1
-		}
-		defer fed.Close()
-		if errs := h.cleanupChambers(ctx, fed, false); len(errs) > 0 {
-			_, _ = fmt.Fprintf(stderr, "ERROR: MultiKueue chamber cleanup failed:\n  - %s\n", strings.Join(errs, "\n  - "))
-			return 1
-		}
-		return 0
+		nsList := federationNamespaceList(topo)
+		return runMultiKueueCleanupAction(
+			ctx, topo, v.Options, h,
+			fmt.Sprintf("[dry-run] Would tear down MultiKueue chambers: %s", strings.Join(nsList, ", ")),
+			"MultiKueue chamber cleanup failed",
+			"",
+			func(runCtx context.Context, fed *chamber.MultiKueueFederation) []string {
+				return h.cleanupChambers(runCtx, fed, false)
+			},
+			stdout, stderr,
+		)
 	}
 
 	if v.Options.CleanupWorkloads {
-		if v.Options.ExplicitDryRun {
-			nsList := federationNamespaceList(topo)
-			_, _ = fmt.Fprintf(
-				stdout,
-				"[dry-run] Would delete workloads and MultiKueue objects across %d chamber(s) (workload namespace '%s'): %s\n",
-				len(nsList), topo.WorkloadNamespace, strings.Join(nsList, ", "),
-			)
-			return 0
-		}
-		fed, fErr := h.createFederation(topo, chamber.CreateMultiKueueFederationOptions{
-			DeployDir:          v.Options.DeployDir,
-			RootDir:            v.Options.RootDir,
-			HostKubeconfigPath: v.Options.HostKubeconfigPath,
-		})
-		if fErr != nil {
-			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", fErr)
-			return 1
-		}
-		defer fed.Close()
-		if errs := h.cleanupWorkloads(ctx, fed); len(errs) > 0 {
-			_, _ = fmt.Fprintf(stderr, "ERROR: MultiKueue workload cleanup failed:\n  - %s\n", strings.Join(errs, "\n  - "))
-			return 1
-		}
-		_, _ = fmt.Fprintf(stdout, "==> Cleaned up workloads and MultiKueue objects across %d chamber(s).\n", 1+topo.WorkerCount())
-		return 0
+		nsList := federationNamespaceList(topo)
+		return runMultiKueueCleanupAction(
+			ctx, topo, v.Options, h,
+			fmt.Sprintf("[dry-run] Would delete workloads and MultiKueue objects across %d chamber(s) (workload namespace '%s'): %s",
+				len(nsList), topo.WorkloadNamespace, strings.Join(nsList, ", ")),
+			"MultiKueue workload cleanup failed",
+			fmt.Sprintf("==> Cleaned up workloads and MultiKueue objects across %d chamber(s).", 1+topo.WorkerCount()),
+			h.cleanupWorkloads,
+			stdout, stderr,
+		)
 	}
 
 	if v.Options.DryRun || v.Options.ExplicitDryRun {

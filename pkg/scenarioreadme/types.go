@@ -18,7 +18,8 @@
 package scenarioreadme
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -27,13 +28,13 @@ import (
 const (
 	// DefaultSixHourSec is the 6-hour reference window (21,600s) used in saturation tables.
 	DefaultSixHourSec = 21600.0
-	// MaxK8sNameLen mirrors pkg/runner maxK8sNameLen (< 63 chars).
-	MaxK8sNameLen = 62
+	// MaxK8sNameLen mirrors schema.MaxK8sNameLen (< 63 chars).
+	MaxK8sNameLen = schema.MaxK8sNameLen
 
 	// ChamberLengthWarningBegin marks the start of an AGENTS.md chamber-length warning block.
-	ChamberLengthWarningBegin = "<!-- chamber-length-warning:begin -->"
+	ChamberLengthWarningBegin = schema.ChamberLengthWarningBegin
 	// ChamberLengthWarningEnd marks the end of an AGENTS.md chamber-length warning block.
-	ChamberLengthWarningEnd = "<!-- chamber-length-warning:end -->"
+	ChamberLengthWarningEnd = schema.ChamberLengthWarningEnd
 
 	// DefaultGeneratorRef is the default generator reference rendered in README headers.
 	DefaultGeneratorRef = "cmd/kueue-optimizer"
@@ -121,9 +122,7 @@ func (c *OrderedProfileCounter) Add(prof []KVStr, n int) {
 	key := encodeProfileKey(prof)
 	if _, exists := c.counts[key]; !exists {
 		c.order = append(c.order, key)
-		cp := make([]KVStr, len(prof))
-		copy(cp, prof)
-		c.profiles[key] = cp
+		c.profiles[key] = slices.Clone(prof)
 	}
 	c.counts[key] += n
 }
@@ -154,8 +153,8 @@ func (c *OrderedProfileCounter) MostCommon(limit int) []ProfileCount {
 			Count:   c.counts[key],
 		})
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		return items[i].Count > items[j].Count
+	slices.SortStableFunc(items, func(a, b ProfileCount) int {
+		return cmp.Compare(b.Count, a.Count)
 	})
 	if limit > 0 && len(items) > limit {
 		items = items[:limit]

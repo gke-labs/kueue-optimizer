@@ -194,7 +194,7 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 		ConfigFromScenario:    bundle.KueueConfiguration != nil,
 		Extensions:            mgr.Extensions,
 	})
-	announceAutoScrape(out, plan.ScrapeInterval, plan.AutoScrapePlannedSec)
+	announceAutoScrape(out, plan.ScrapeInterval, plan.AutoScrapePlannedSec, false)
 
 	hasDynamicNodeAdd := false
 	for _, ie := range bundle.ScheduledInfraEvents {
@@ -287,7 +287,7 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 		}
 	}
 	if opts.SkipChamberDeploy {
-		ResetReusedChamberWorkloads(ctx, client, mgr.ChamberNamespace, bundle.WorkloadNamespaces, bundle.InfraPodsNamespace, 60*time.Second, errOut)
+		ResetReusedChamberWorkloads(ctx, mgr, bundle.WorkloadNamespaces, bundle.InfraPodsNamespace, 60*time.Second, errOut)
 	}
 	mgr.WorkloadNamespace = bundle.PrimaryWorkloadNamespace
 	client.SetWorkloadNamespace(bundle.PrimaryWorkloadNamespace)
@@ -379,29 +379,12 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 				"==> Starting cluster-scraper at exact chamber t0 -> %s (hash_names=%v, full_anonymization=%v, hash_all_labels=%v, hash_label_keys=%v, interval=%s)...\n",
 				scrapeOutDir, opts.ScrapeHashNames, opts.ScrapeFullAnonymization, opts.ScrapeHashAllLabels, opts.ScrapeHashLabelKeys, opts.ScrapeIntervalSec,
 			)
-			handle, err := StartClusterScraper(StartScraperOptions{
-				ScraperBin:        scraperBin,
-				KubeconfigPath:    mgr.KubeconfigPath,
-				OutputDir:         scrapeOutDir,
-				IntervalSec:       opts.ScrapeIntervalSec,
-				HashNames:         opts.ScrapeHashNames,
-				FullAnonymization: opts.ScrapeFullAnonymization,
-				HashAllLabels:     opts.ScrapeHashAllLabels,
-				HashLabelKeys:     opts.ScrapeHashLabelKeys,
-				AllowPlainLabels:  opts.ScrapeAllowPlainLabels,
-				DictionaryFile:    resolvedDict,
-			})
+			handle, err := StartClusterScraper(buildStartScraperOptions(opts, scraperBin, mgr.KubeconfigPath, scrapeOutDir, resolvedDict, "", nil))
 			if err != nil {
 				return err
 			}
 			scrapers = append(scrapers, handle)
-			t0CQs := 0
-			for _, d := range bundle.PrereqAndQueueDocs {
-				if asString(d["kind"]) == "ClusterQueue" {
-					t0CQs++
-				}
-			}
-			if err := WaitForScraperT0Barrier(ctx, handle, len(bundle.Nodes), t0CQs, 0, 45*time.Second); err != nil {
+			if err := WaitForScraperT0Barrier(ctx, handle, len(bundle.Nodes), countClusterQueueDocs(bundle), 0, 45*time.Second); err != nil {
 				return err
 			}
 		}

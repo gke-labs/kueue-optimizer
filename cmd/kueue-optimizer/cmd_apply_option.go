@@ -15,7 +15,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -26,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const applyOptionUsageHeader = `kueue-optimizer apply-option — Merge staged option YAML manifests onto a baseline infra.json
@@ -40,38 +40,16 @@ type k8sObjKey struct {
 }
 
 func extractObjKey(doc map[string]any) (k8sObjKey, error) {
-	kind, _ := doc["kind"].(string)
+	kind := schema.AsString(doc["kind"])
 	if strings.TrimSpace(kind) == "" {
 		return k8sObjKey{}, fmt.Errorf("document missing required 'kind' field")
 	}
-	meta, _ := doc["metadata"].(map[string]any)
-	ns, _ := meta["namespace"].(string)
-	name, _ := meta["name"].(string)
-	return k8sObjKey{kind: kind, namespace: ns, name: name}, nil
-}
-
-func deepCopyJSONMap(src map[string]any) (map[string]any, error) {
-	raw, err := marshalCompactNoEscape(src)
-	if err != nil {
-		return nil, err
-	}
-	var dst map[string]any
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&dst); err != nil {
-		return nil, err
-	}
-	return dst, nil
-}
-
-func marshalCompactNoEscape(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	meta := schema.AsMap(doc["metadata"])
+	return k8sObjKey{
+		kind:      kind,
+		namespace: schema.AsString(meta["namespace"]),
+		name:      schema.AsString(meta["name"]),
+	}, nil
 }
 
 func runApplyOptionCmd(_ context.Context, args []string, stdout, stderr io.Writer) int {
@@ -84,16 +62,9 @@ func runApplyOptionCmd(_ context.Context, args []string, stdout, stderr io.Write
 	fs.StringVar(&optionDir, "option-dir", "", "Path to option or arm YAML directory (required)")
 	fs.StringVar(&outputPath, "output", "", "Destination infra.json path (required)")
 
-	if done, code := parseFlags(fs, args, stdout, stderr, applyOptionUsageHeader); done {
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, applyOptionUsageHeader, 0,
+		"base-infra", "option-dir", "output"); done {
 		return code
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
-	}
-	if err := checkRequiredFlags(fs, "base-infra", "option-dir", "output"); err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 2
 	}
 
 	if err := applyOptionToInfra(baseInfra, optionDir, outputPath, stdout); err != nil {
@@ -167,8 +138,8 @@ func applyOptionToInfra(baseInfra, optionDir, outputPath string, stdout io.Write
 		if err := dec.Decode(&ev); err != nil {
 			return fmt.Errorf("%s:%d: decode JSON: %w", baseInfra, lineNo+1, err)
 		}
-		payload, ok := ev["payload"].(map[string]any)
-		if !ok || payload == nil {
+		payload := schema.AsMap(ev["payload"])
+		if payload == nil {
 			return fmt.Errorf("%s:%d: event missing object 'payload'", baseInfra, lineNo+1)
 		}
 		key, kErr := extractObjKey(payload)
@@ -179,25 +150,17 @@ func applyOptionToInfra(baseInfra, optionDir, outputPath string, stdout io.Write
 			ev["payload"] = configOverride
 			matchedConfig = true
 		} else if ov, exists := overrides[key]; exists {
-			replacement, cErr := deepCopyJSONMap(ov)
-			if cErr != nil {
-				return fmt.Errorf("copy override for %s/%s: %w", key.kind, key.name, cErr)
-			}
-			if origMeta, ok := payload["metadata"].(map[string]any); ok {
+			replacement := schema.DeepCopyMap(ov)
+			if origMeta := schema.AsMap(payload["metadata"]); origMeta != nil {
 				if uid, hasUID := origMeta["uid"]; hasUID {
-					repMeta, _ := replacement["metadata"].(map[string]any)
-					if repMeta == nil {
-						repMeta = map[string]any{}
-						replacement["metadata"] = repMeta
-					}
-					repMeta["uid"] = uid
+					schema.EnsureMap(replacement, "metadata")["uid"] = uid
 				}
 			}
 			ev["payload"] = replacement
 			matchedKeys[key] = true
 		}
 
-		encoded, mErr := marshalCompactNoEscape(ev)
+		encoded, mErr := schema.MarshalJSONNoEscape(ev)
 		if mErr != nil {
 			return fmt.Errorf("%s:%d: encode JSON: %w", baseInfra, lineNo+1, mErr)
 		}

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"unicode/utf16"
 
@@ -38,14 +39,14 @@ type PyFloat = schema.PyFloat
 
 // OrderedObj is an insertion-ordered JSON object matching Python dict key-order
 // and dict.update() semantics.
-type OrderedObj []KV
+type OrderedObj = schema.OrderedObj
 
 // K creates a KV entry for constructing OrderedObj literals.
 func K(key string, val any) KV {
-	return KV{Key: key, Value: val}
+	return schema.K(key, val)
 }
 
-// Obj creates an OrderedObj from the given key/value entries in insertion order.
+// Obj creates an OrderedObj value from the given key/value entries in insertion order.
 func Obj(kvs ...KV) OrderedObj {
 	if len(kvs) == 0 {
 		return OrderedObj{}
@@ -55,237 +56,9 @@ func Obj(kvs ...KV) OrderedObj {
 	return out
 }
 
-// Set updates key in place if it already exists, or appends it at the end.
-func (o *OrderedObj) Set(key string, val any) *OrderedObj {
-	for i := range *o {
-		if (*o)[i].Key == key {
-			(*o)[i].Value = val
-			return o
-		}
-	}
-	*o = append(*o, KV{Key: key, Value: val})
-	return o
-}
-
-// Get returns the value stored under key and whether key was present.
-func (o OrderedObj) Get(key string) (any, bool) {
-	for _, kv := range o {
-		if kv.Key == key {
-			return kv.Value, true
-		}
-	}
-	return nil, false
-}
-
-// Has reports whether key is present in o.
-func (o OrderedObj) Has(key string) bool {
-	_, ok := o.Get(key)
-	return ok
-}
-
-// GetString returns the string value for key, or "" if absent or not a string.
-func (o OrderedObj) GetString(key string) string {
-	v, ok := o.Get(key)
-	if !ok {
-		return ""
-	}
-	s, _ := v.(string)
-	return s
-}
-
-// GetInt returns the int value for key if present and an integer type.
-func (o OrderedObj) GetInt(key string) (int, bool) {
-	v, ok := o.Get(key)
-	if !ok {
-		return 0, false
-	}
-	switch x := v.(type) {
-	case int:
-		return x, true
-	case int64:
-		return int(x), true
-	case int32:
-		return int(x), true
-	default:
-		return 0, false
-	}
-}
-
-// GetObj returns the nested OrderedObj stored under key.
-func (o OrderedObj) GetObj(key string) (OrderedObj, bool) {
-	v, ok := o.Get(key)
-	if !ok {
-		return nil, false
-	}
-	switch x := v.(type) {
-	case OrderedObj:
-		return x, true
-	case *OrderedObj:
-		if x == nil {
-			return nil, false
-		}
-		return *x, true
-	default:
-		return nil, false
-	}
-}
-
-// Delete removes key from o if present and reports whether it existed.
-func (o *OrderedObj) Delete(key string) bool {
-	for i := range *o {
-		if (*o)[i].Key == key {
-			*o = append((*o)[:i], (*o)[i+1:]...)
-			return true
-		}
-	}
-	return false
-}
-
-// Merge applies other onto o using Python dict.update() semantics: existing keys
-// are updated in their original position and new keys are appended in order.
-func (o *OrderedObj) Merge(other OrderedObj) *OrderedObj {
-	for _, kv := range other {
-		o.Set(kv.Key, kv.Value)
-	}
-	return o
-}
-
-// Clone returns a shallow copy of o (matching Python dict(d)).
-func (o OrderedObj) Clone() OrderedObj {
-	if o == nil {
-		return nil
-	}
-	out := make(OrderedObj, len(o))
-	copy(out, o)
-	return out
-}
-
-// DeepClone returns a recursive deep copy of o (matching Python copy.deepcopy(d)).
-func (o OrderedObj) DeepClone() OrderedObj {
-	if o == nil {
-		return nil
-	}
-	out := make(OrderedObj, len(o))
-	for i, kv := range o {
-		out[i] = KV{Key: kv.Key, Value: deepCloneValue(kv.Value)}
-	}
-	return out
-}
-
-func deepCloneValue(v any) any {
-	switch x := v.(type) {
-	case OrderedObj:
-		return x.DeepClone()
-	case *OrderedObj:
-		if x == nil {
-			return (*OrderedObj)(nil)
-		}
-		c := x.DeepClone()
-		return &c
-	case []OrderedObj:
-		if x == nil {
-			return ([]OrderedObj)(nil)
-		}
-		out := make([]OrderedObj, len(x))
-		for i := range x {
-			out[i] = x[i].DeepClone()
-		}
-		return out
-	case []any:
-		if x == nil {
-			return ([]any)(nil)
-		}
-		out := make([]any, len(x))
-		for i := range x {
-			out[i] = deepCloneValue(x[i])
-		}
-		return out
-	case []string:
-		if x == nil {
-			return ([]string)(nil)
-		}
-		out := make([]string, len(x))
-		copy(out, x)
-		return out
-	case map[string]string:
-		if x == nil {
-			return (map[string]string)(nil)
-		}
-		out := make(map[string]string, len(x))
-		for k, val := range x {
-			out[k] = val
-		}
-		return out
-	case map[string]any:
-		if x == nil {
-			return (map[string]any)(nil)
-		}
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			out[k] = deepCloneValue(val)
-		}
-		return out
-	default:
-		return v
-	}
-}
-
-// ToSchema converts o to schema.OrderedObj sharing the underlying slice.
-func (o OrderedObj) ToSchema() schema.OrderedObj {
-	return schema.OrderedObj(o)
-}
-
-// ToMap recursively converts o into a plain map[string]any for validators or YAML callers.
-func (o OrderedObj) ToMap() map[string]any {
-	out := make(map[string]any, len(o))
-	for _, kv := range o {
-		out[kv.Key] = toPlainValue(kv.Value)
-	}
-	return out
-}
-
-func toPlainValue(v any) any {
-	switch x := v.(type) {
-	case OrderedObj:
-		return x.ToMap()
-	case *OrderedObj:
-		if x == nil {
-			return nil
-		}
-		return x.ToMap()
-	case []OrderedObj:
-		out := make([]any, len(x))
-		for i := range x {
-			out[i] = x[i].ToMap()
-		}
-		return out
-	case []any:
-		out := make([]any, len(x))
-		for i := range x {
-			out[i] = toPlainValue(x[i])
-		}
-		return out
-	case []string:
-		out := make([]any, len(x))
-		for i, s := range x {
-			out[i] = s
-		}
-		return out
-	case PyFloat:
-		return float64(x)
-	default:
-		return v
-	}
-}
-
-// MarshalJSON encodes o as compact JSON preserving exact key insertion order
-// without HTML escaping, matching Python json.dumps(obj, separators=(",", ":")).
-func (o OrderedObj) MarshalJSON() ([]byte, error) {
-	var buf bytes.Buffer
-	if err := appendOrderedObj(&buf, o); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+// EqualOrderedObj reports whether two OrderedObj values serialize to identical JSON.
+func EqualOrderedObj(a, b OrderedObj) bool {
+	return schema.EqualOrderedObj(a, b)
 }
 
 func appendOrderedObj(buf *bytes.Buffer, o OrderedObj) error {
@@ -317,8 +90,6 @@ func appendJSONValue(buf *bytes.Buffer, v any) error {
 			return nil
 		}
 		return appendOrderedObj(buf, *x)
-	case schema.OrderedObj:
-		return appendOrderedObj(buf, OrderedObj(x))
 	case string:
 		appendPyJSONString(buf, x)
 		return nil
@@ -468,8 +239,9 @@ func appendUnicodeEscape(buf *bytes.Buffer, u uint16) {
 	buf.WriteByte(hexDigits[u&0xF])
 }
 
-// FormatJSONL serializes records into compact newline-terminated JSON Lines.
-// An empty slice produces an empty string (0 bytes), matching scenario_gen_common.format_jsonl.
+// FormatJSONL serializes records into compact newline-terminated JSON Lines using
+// Python json.dumps(..., ensure_ascii=True, separators=(",", ":")) semantics.
+// An empty slice produces an empty string (0 bytes).
 func FormatJSONL(records []OrderedObj) (string, error) {
 	if len(records) == 0 {
 		return "", nil
@@ -509,6 +281,29 @@ func WriteTextIfChanged(path string, content string) (bool, error) {
 	return true, nil
 }
 
+// WriteFilesSorted writes a relative-POSIX-path -> content map into baseDir in
+// deterministic sorted path order, returning the number of created or updated files.
+func WriteFilesSorted(baseDir string, files map[string]string) (int, error) {
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	written := 0
+	for _, rel := range keys {
+		fullPath := filepath.Join(baseDir, filepath.FromSlash(rel))
+		changed, err := WriteTextIfChanged(fullPath, files[rel])
+		if err != nil {
+			return written, fmt.Errorf("write %s: %w", fullPath, err)
+		}
+		if changed {
+			written++
+		}
+	}
+	return written, nil
+}
+
 // IntPtr returns a pointer to v.
 func IntPtr(v int) *int { return &v }
 
@@ -520,16 +315,3 @@ func StrPtr(v string) *string { return &v }
 
 // Float64Ptr returns a pointer to v.
 func Float64Ptr(v float64) *float64 { return &v }
-
-// EqualOrderedObj reports whether two OrderedObj values serialize to identical JSON.
-func EqualOrderedObj(a, b OrderedObj) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	ba, errA := a.MarshalJSON()
-	bb, errB := b.MarshalJSON()
-	if errA != nil || errB != nil {
-		return false
-	}
-	return bytes.Equal(ba, bb)
-}

@@ -20,11 +20,11 @@ import (
 	"io"
 	"math"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const (
@@ -33,25 +33,22 @@ const (
 )
 
 type multiKueueRuntimeHooks struct {
+	commonDemoHooks
 	createFederation    func(topo *chamber.MultiKueueTopology, opts chamber.CreateMultiKueueFederationOptions) (*chamber.MultiKueueFederation, error)
 	deployFederation    func(ctx context.Context, fed *chamber.MultiKueueFederation, opts chamber.DeployFederationOptions) ([]string, error)
 	cleanupChambers     func(ctx context.Context, fed *chamber.MultiKueueFederation, onlyCreated bool) []string
 	cleanupWorkloads    func(ctx context.Context, fed *chamber.MultiKueueFederation) []string
 	removeDockerTags    func(ctx context.Context, tags []string)
-	readLiveFairSharing func(ctx context.Context, mgr *chamber.ChamberManager) (*bool, error)
 	configureFederation func(ctx context.Context, fed *chamber.MultiKueueFederation, opts chamber.ConfigureMultiKueueFederationOptions) (*chamber.MultiKueueConnectivityReport, error)
 	applyJobSets        func(ctx context.Context, mgr *chamber.ChamberManager, docs []map[string]any) error
 	queryStatus         func(ctx context.Context, fed *chamber.MultiKueueFederation, opts chamber.QueryMultiKueueStatusOptions) chamber.MultiKueueStatus
 	reconnectChamber    func(ctx context.Context, mgr *chamber.ChamberManager) error
 	captureEndSnapshots func(ctx context.Context, fed *chamber.MultiKueueFederation, evalEpoch float64) map[string]map[string]any
-	waitForPromScrape   func(ctx context.Context, mgr *chamber.ChamberManager, targetEpoch float64) (int64, error)
 	collectMetrics      func(ctx context.Context, opts metrics.MultiKueueCollectOptions) (*metrics.MultiKueueMetricsBundle, error)
 	computeReport       func(bundle *metrics.MultiKueueMetricsBundle, opts metrics.MultiKueueReportOptions) *metrics.MultiKueueReport
 	printReport         func(out io.Writer, report *metrics.MultiKueueReport)
 	writeReportJSON     func(path string, report *metrics.MultiKueueReport) error
 	now                 func() time.Time
-	nowEpoch            func() float64
-	sleep               func(ctx context.Context, d time.Duration) error
 }
 
 func resolveMultiKueueHooks(custom *multiKueueRuntimeHooks) multiKueueRuntimeHooks {
@@ -59,6 +56,7 @@ func resolveMultiKueueHooks(custom *multiKueueRuntimeHooks) multiKueueRuntimeHoo
 	if custom != nil {
 		h = *custom
 	}
+	h.commonDemoHooks.fillDefaults()
 	if h.createFederation == nil {
 		h.createFederation = chamber.CreateMultiKueueFederation
 	}
@@ -77,11 +75,6 @@ func resolveMultiKueueHooks(custom *multiKueueRuntimeHooks) multiKueueRuntimeHoo
 	}
 	if h.removeDockerTags == nil {
 		h.removeDockerTags = chamber.RemoveLocalDockerTags
-	}
-	if h.readLiveFairSharing == nil {
-		h.readLiveFairSharing = func(ctx context.Context, mgr *chamber.ChamberManager) (*bool, error) {
-			return mgr.ReadLiveKueueFairSharing(ctx)
-		}
 	}
 	if h.configureFederation == nil {
 		h.configureFederation = chamber.ConfigureMultiKueueFederation
@@ -113,11 +106,6 @@ func resolveMultiKueueHooks(custom *multiKueueRuntimeHooks) multiKueueRuntimeHoo
 			return chamber.CaptureFederationEndSnapshots(ctx, fed, evalEpoch, nil, nil, 15*time.Second)
 		}
 	}
-	if h.waitForPromScrape == nil {
-		h.waitForPromScrape = func(ctx context.Context, mgr *chamber.ChamberManager, targetEpoch float64) (int64, error) {
-			return mgr.WaitForPrometheusScrape(ctx, targetEpoch)
-		}
-	}
 	if h.collectMetrics == nil {
 		h.collectMetrics = metrics.CollectMultiKueueMetrics
 	}
@@ -132,12 +120,6 @@ func resolveMultiKueueHooks(custom *multiKueueRuntimeHooks) multiKueueRuntimeHoo
 	}
 	if h.now == nil {
 		h.now = time.Now
-	}
-	if h.nowEpoch == nil {
-		h.nowEpoch = func() float64 { return float64(time.Now().UnixNano()) / 1e9 }
-	}
-	if h.sleep == nil {
-		h.sleep = sleepContext
 	}
 	return h
 }
@@ -338,10 +320,7 @@ func watchMultiKueueJobSets(
 	lastProgress := watchStart
 	lastDoneCount := -1
 
-	pollInterval := v.Options.PollInterval
-	if pollInterval <= 0 {
-		pollInterval = defaultDemoPollInterval
-	}
+	pollInterval := v.Options.effectivePollInterval()
 	statusOpts := chamber.QueryMultiKueueStatusOptions{
 		IncludeKueueWorkloads: false,
 		FastFail:              true,
@@ -387,14 +366,7 @@ func watchMultiKueueJobSets(
 			continue
 		}
 
-		mAdm := mSt.WorkloadsAdmitted
-		if val, ok := mSt.CQAdmittedByName[topo.ClusterQueueName]; ok {
-			mAdm = val
-		}
-		mPend := mSt.WorkloadsPending
-		if val, ok := mSt.CQPendingByName[topo.ClusterQueueName]; ok {
-			mPend = val
-		}
+		mAdm, mPend := clusterQueueWorkloadCounts(mSt, topo.ClusterQueueName)
 		resPart := ""
 		if mSt.WorkloadsQuotaReserved != 0 {
 			resPart = fmt.Sprintf(",res=%d", mSt.WorkloadsQuotaReserved)
@@ -501,39 +473,32 @@ func reconnectWorkersParallel(
 		ok   bool
 		err  error
 	}
-	for _, cName := range workersToReconnect {
+	type rcTask struct {
+		idx  int
+		name string
+	}
+	tasks := make([]rcTask, len(workersToReconnect))
+	results := make([]rcResult, len(workersToReconnect))
+	for i, cName := range workersToReconnect {
 		if fed.Workers[cName] != nil {
 			attemptsByWorker[cName]++
 		}
+		tasks[i] = rcTask{idx: i, name: cName}
+		results[i] = rcResult{name: cName}
 	}
 
-	results := make([]rcResult, len(workersToReconnect))
-	runOne := func(idx int, cName string) {
-		wMgr := fed.Workers[cName]
+	_ = schema.RunBounded(ctx, tasks, len(tasks), func(runCtx context.Context, task rcTask) error {
+		wMgr := fed.Workers[task.name]
 		if wMgr == nil {
-			results[idx] = rcResult{name: cName}
-			return
+			return nil
 		}
-		if err := h.reconnectChamber(ctx, wMgr); err != nil {
-			results[idx] = rcResult{name: cName, ok: false, err: err}
-			return
+		if err := h.reconnectChamber(runCtx, wMgr); err != nil {
+			results[task.idx].err = err
+			return nil
 		}
-		results[idx] = rcResult{name: cName, ok: true}
-	}
-
-	if len(workersToReconnect) == 1 {
-		runOne(0, workersToReconnect[0])
-	} else {
-		var wg sync.WaitGroup
-		wg.Add(len(workersToReconnect))
-		for i, cName := range workersToReconnect {
-			go func(idx int, name string) {
-				defer wg.Done()
-				runOne(idx, name)
-			}(i, cName)
-		}
-		wg.Wait()
-	}
+		results[task.idx].ok = true
+		return nil
+	})
 
 	reconnectedAny := false
 	for _, res := range results {

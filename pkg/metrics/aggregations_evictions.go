@@ -15,9 +15,11 @@
 package metrics
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -183,12 +185,7 @@ func FormatEvictionsAndReclaimsRows(stats EvictionsAndReclaimsStats) (summaryRow
 	if stats.ConfigurablePreemptions > 0 {
 		preemptionDetailParts = append(preemptionDetailParts, fmt.Sprintf("ConfigurablePreemption=%d", int(math.RoundToEven(stats.ConfigurablePreemptions))))
 	}
-	otherReasons := make([]string, 0, len(stats.OtherPreemptions))
-	for r := range stats.OtherPreemptions {
-		otherReasons = append(otherReasons, r)
-	}
-	sort.Strings(otherReasons)
-	for _, r := range otherReasons {
+	for _, r := range slices.Sorted(maps.Keys(stats.OtherPreemptions)) {
 		preemptionDetailParts = append(preemptionDetailParts, fmt.Sprintf("%s=%d", r, int(math.RoundToEven(stats.OtherPreemptions[r]))))
 	}
 
@@ -217,18 +214,12 @@ func FormatEvictionsAndReclaimsRows(stats EvictionsAndReclaimsStats) (summaryRow
 		},
 	}
 
-	evKeys := make([]EvictionReasonKey, 0, len(stats.EvictionsByReasonCause))
-	for k := range stats.EvictionsByReasonCause {
-		evKeys = append(evKeys, k)
-	}
-	sort.Slice(evKeys, func(i, j int) bool {
-		if evKeys[i].Reason != evKeys[j].Reason {
-			return evKeys[i].Reason < evKeys[j].Reason
-		}
-		if evKeys[i].UnderlyingCause != evKeys[j].UnderlyingCause {
-			return evKeys[i].UnderlyingCause < evKeys[j].UnderlyingCause
-		}
-		return evKeys[i].PriorityClass < evKeys[j].PriorityClass
+	evKeys := slices.SortedFunc(maps.Keys(stats.EvictionsByReasonCause), func(a, b EvictionReasonKey) int {
+		return cmp.Or(
+			cmp.Compare(a.Reason, b.Reason),
+			cmp.Compare(a.UnderlyingCause, b.UnderlyingCause),
+			cmp.Compare(a.PriorityClass, b.PriorityClass),
+		)
 	})
 
 	breakdownRows = make([][]string, 0, len(evKeys)+len(stats.PreemptionsByReason))
@@ -240,12 +231,7 @@ func FormatEvictionsAndReclaimsRows(stats EvictionsAndReclaimsStats) (summaryRow
 		})
 	}
 
-	preemptReasons := make([]string, 0, len(stats.PreemptionsByReason))
-	for r := range stats.PreemptionsByReason {
-		preemptReasons = append(preemptReasons, r)
-	}
-	sort.Strings(preemptReasons)
-	for _, r := range preemptReasons {
+	for _, r := range slices.Sorted(maps.Keys(stats.PreemptionsByReason)) {
 		breakdownRows = append(breakdownRows, []string{
 			"Preemption / Reclaim (by reason)",
 			fmt.Sprintf("reason=%s", r),

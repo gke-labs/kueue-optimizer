@@ -24,7 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +32,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // ApacheYAMLHeader is the standard Apache 2.0 YAML comment header emitted onto generated manifests.
@@ -230,8 +231,81 @@ func scalarStrNode(v string) *yaml.Node {
 	return n
 }
 
+// mutateYAMLFile reads path, decodes YAML node documents, invokes mutate(docs), and
+// when changed is true encodes and writes the result with header (preserving LeadingYAMLHeader
+// when headerOverride is empty). When missingOK is true, os.ErrNotExist returns ("", nil).
+func mutateYAMLFile(
+	path string,
+	missingOK bool,
+	headerOverride string,
+	mutate func(docs []*yaml.Node) (outDocs []*yaml.Node, changed bool, err error),
+) (string, error) {
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		if missingOK && os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read %q: %w", path, err)
+	}
+	rawText := string(rawBytes)
+	header := headerOverride
+	if header == "" {
+		header = LeadingYAMLHeader(rawText)
+	}
+	docs, err := decodeYAMLNodeDocs(rawText)
+	if err != nil {
+		return "", fmt.Errorf("parse %q: %w", path, err)
+	}
+	outDocs, changed, err := mutate(docs)
+	if err != nil {
+		return "", err
+	}
+	if !changed {
+		return rawText, nil
+	}
+	body, err := encodeYAMLNodeDocs(outDocs)
+	if err != nil {
+		return "", fmt.Errorf("encode %q: %w", path, err)
+	}
+	rendered := header + body
+	if err := os.WriteFile(path, []byte(rendered), 0o644); err != nil {
+		return "", fmt.Errorf("write %q: %w", path, err)
+	}
+	return rendered, nil
+}
+
+// mutateYAMLMappingFile is a convenience wrapper around mutateYAMLFile for single-mapping YAML files.
+func mutateYAMLMappingFile(
+	path string,
+	headerOverride string,
+	mutate func(root *yaml.Node) error,
+) error {
+	_, err := mutateYAMLFile(path, false, headerOverride, func(docs []*yaml.Node) ([]*yaml.Node, bool, error) {
+		if len(docs) == 0 {
+			return nil, false, fmt.Errorf("expected YAML mapping in %s, got empty file", path)
+		}
+		root := unwrapDocNode(docs[0])
+		if root == nil || root.Kind != yaml.MappingNode {
+			return nil, false, fmt.Errorf("expected YAML mapping in %s", path)
+		}
+		if err := mutate(root); err != nil {
+			return nil, false, err
+		}
+		return docs, true, nil
+	})
+	return err
+}
+
 func scalarIntNode(v int) *yaml.Node {
 	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: fmt.Sprintf("%d", v)}
+}
+
+func scalarBoolNode(v bool) *yaml.Node {
+	val := "false"
+	if v {
+		val = "true"
+	}
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: val}
 }
 
 func encodeValueToNode(v any) (*yaml.Node, error) {
@@ -241,21 +315,6 @@ func encodeValueToNode(v any) (*yaml.Node, error) {
 	}
 	applyLiteralStyleToMultilineStrings(&n)
 	return &n, nil
-}
-
-func deepCopyMap(m map[string]any) map[string]any {
-	if m == nil {
-		return nil
-	}
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return maps.Clone(m)
-	}
-	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return maps.Clone(m)
-	}
-	return out
 }
 
 func copyDirRecursive(src, dst string) error {
@@ -293,67 +352,23 @@ func parseYAMLDocsStrict(rawText string) ([]map[string]any, error) {
 	return k8sclient.ParseYAMLDocuments(rawText)
 }
 
-func strVal(v any) string {
-	if v == nil {
-		return ""
-	}
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return fmt.Sprint(v)
-}
-
-func mapVal(v any) map[string]any {
-	m, _ := v.(map[string]any)
-	return m
-}
-
-func sliceVal(v any) []any {
+// exactInt extracts an integral int via schema.AsInt while rejecting fractional floats and json.Number.
+func exactInt(v any) (int, bool) {
 	switch tv := v.(type) {
-	case []any:
-		return tv
-	case []map[string]any:
-		out := make([]any, len(tv))
-		for i, m := range tv {
-			out[i] = m
-		}
-		return out
-	case []string:
-		out := make([]any, len(tv))
-		for i, s := range tv {
-			out[i] = s
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-func intVal(v any) (int, bool) {
-	switch tv := v.(type) {
-	case int:
-		return tv, true
-	case int32:
-		return int(tv), true
-	case int64:
-		return int(tv), true
 	case float64:
-		if float64(int(tv)) == tv {
-			return int(tv), true
+		if math.Trunc(tv) != tv {
+			return 0, false
 		}
-		return 0, false
+	case float32:
+		if math.Trunc(float64(tv)) != float64(tv) {
+			return 0, false
+		}
 	case json.Number:
 		i, err := tv.Int64()
-		if err != nil {
+		if err != nil || i < math.MinInt || i > math.MaxInt {
 			return 0, false
 		}
 		return int(i), true
-	default:
-		return 0, false
 	}
-}
-
-func boolVal(v any) (bool, bool) {
-	b, ok := v.(bool)
-	return b, ok
+	return schema.AsInt(v)
 }

@@ -290,28 +290,27 @@ func synthesizeReferencedObjects(
 		}
 	}
 
-	for _, cqName := range sortedMapKeys(pi.CQsByName) {
-		cqDoc := pi.CQsByName[cqName]
+	ensureCohortForCQ := func(cqDoc map[string]any) error {
 		if cName := asString(asMap(cqDoc["spec"])["cohortName"]); cName != "" {
 			cClean, err := schema.ValidateDNSSubdomain(cName, "ClusterQueue spec.cohortName")
 			if err != nil {
-				return nil, nil, err
+				return err
 			}
 			if _, exists := pi.CohortsByName[cClean]; !exists {
 				pi.CohortsByName[cClean] = chamber.BuildCohortManifest(cClean)
 			}
 		}
+		return nil
+	}
+	for _, cqName := range sortedMapKeys(pi.CQsByName) {
+		if err := ensureCohortForCQ(pi.CQsByName[cqName]); err != nil {
+			return nil, nil, err
+		}
 	}
 	for _, ie := range pi.ScheduledInfraEvents {
 		if ie.ObjectKind == "ClusterQueue" && len(ie.Manifest) > 0 {
-			if cName := asString(asMap(ie.Manifest["spec"])["cohortName"]); cName != "" {
-				cClean, err := schema.ValidateDNSSubdomain(cName, "ClusterQueue spec.cohortName")
-				if err != nil {
-					return nil, nil, err
-				}
-				if _, exists := pi.CohortsByName[cClean]; !exists {
-					pi.CohortsByName[cClean] = chamber.BuildCohortManifest(cClean)
-				}
+			if err := ensureCohortForCQ(ie.Manifest); err != nil {
+				return nil, nil, err
 			}
 		}
 	}
@@ -463,17 +462,7 @@ func synthesizeReferencedObjects(
 	appendSorted(pi.AdmissionChecksByName)
 	appendSorted(pi.CQsByName)
 
-	lqKeys := make([]schema.NamespaceNameKey, 0, len(pi.LQsByKey))
-	for k := range pi.LQsByKey {
-		lqKeys = append(lqKeys, k)
-	}
-	sort.Slice(lqKeys, func(i, j int) bool {
-		if lqKeys[i].Namespace != lqKeys[j].Namespace {
-			return lqKeys[i].Namespace < lqKeys[j].Namespace
-		}
-		return lqKeys[i].Name < lqKeys[j].Name
-	})
-	for _, k := range lqKeys {
+	for _, k := range sortedNSNameKeys(pi.LQsByKey) {
 		prereqDocs = append(prereqDocs, pi.LQsByKey[k])
 	}
 

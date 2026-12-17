@@ -19,75 +19,10 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"sort"
 	"strconv"
-	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
-
-type canonResItem struct {
-	key string
-	val float64
-}
-
-func canonicalProfileFromReqs(reqs map[string]float64) []canonResItem {
-	keys := make([]string, 0, len(reqs))
-	for rk := range reqs {
-		if rk == "pods" || rk == "ephemeral-storage" {
-			continue
-		}
-		keys = append(keys, rk)
-	}
-	sort.Strings(keys)
-	var items []canonResItem
-	for _, rk := range keys {
-		val := math.RoundToEven(reqs[rk]*1e6) / 1e6
-		if val > 0.0 {
-			items = append(items, canonResItem{key: rk, val: val})
-		}
-	}
-	return items
-}
-
-func canonicalAccelProfileFromReqs(reqs map[string]float64) []canonResItem {
-	keys := make([]string, 0, len(reqs))
-	for rk := range reqs {
-		if isNonAccelResource(rk) {
-			continue
-		}
-		keys = append(keys, rk)
-	}
-	sort.Strings(keys)
-	var items []canonResItem
-	for _, rk := range keys {
-		val := math.RoundToEven(reqs[rk]*1e6) / 1e6
-		if val > 0.0 {
-			items = append(items, canonResItem{key: rk, val: val})
-		}
-	}
-	return items
-}
-
-func canonicalProfileKey(items []canonResItem) string {
-	var b strings.Builder
-	for _, it := range items {
-		fmt.Fprintf(&b, "%d:%s=%.6f;", len(it.key), it.key, it.val)
-	}
-	return b.String()
-}
-
-func canonicalProfilesEqual(a, b []canonResItem) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].key != b[i].key || a[i].val != b[i].val {
-			return false
-		}
-	}
-	return true
-}
 
 func formatProfileValue(rk string, val float64) string {
 	if rk == "memory" {
@@ -168,24 +103,15 @@ func resolveT0LQCQ(
 
 	if lqName != "" && cqName == "" {
 		if lqDoc := lqsByKey[schema.NamespaceNameKey{Namespace: ns, Name: lqName}]; lqDoc != nil {
-			cqName = pyStrOrEmpty(asMap(lqDoc["spec"])["clusterQueue"])
+			cqName = pyStrOrEmpty(schema.AsMap(lqDoc["spec"])["clusterQueue"])
 		}
 	}
 
-	sortedLQKeys := make([]schema.NamespaceNameKey, 0, len(lqsByKey))
-	for k := range lqsByKey {
-		sortedLQKeys = append(sortedLQKeys, k)
-	}
-	sort.Slice(sortedLQKeys, func(i, j int) bool {
-		if sortedLQKeys[i].Namespace != sortedLQKeys[j].Namespace {
-			return sortedLQKeys[i].Namespace < sortedLQKeys[j].Namespace
-		}
-		return sortedLQKeys[i].Name < sortedLQKeys[j].Name
-	})
+	sortedLQKeys := slices.SortedFunc(maps.Keys(lqsByKey), cmpNamespaceNameKey)
 
 	if lqName == "" && cqName != "" {
 		for _, k := range sortedLQKeys {
-			if k.Namespace == ns && pyStrOrEmpty(asMap(lqsByKey[k]["spec"])["clusterQueue"]) == cqName {
+			if k.Namespace == ns && pyStrOrEmpty(schema.AsMap(lqsByKey[k]["spec"])["clusterQueue"]) == cqName {
 				lqName = k.Name
 				break
 			}
@@ -202,7 +128,7 @@ func resolveT0LQCQ(
 		if len(nsLQs) == 1 {
 			lqName = nsLQs[0].Name
 			if cqName == "" {
-				cqName = pyStrOrEmpty(asMap(lqsByKey[nsLQs[0]]["spec"])["clusterQueue"])
+				cqName = pyStrOrEmpty(schema.AsMap(lqsByKey[nsLQs[0]]["spec"])["clusterQueue"])
 			}
 		}
 	}
@@ -241,12 +167,12 @@ func resolveSynthesizedT0EndEpoch(wf *ParsedWorkload, t0Epoch, effectiveStartEp 
 	var effDelEp *float64
 	execInfo := wf.ExecInfo
 	if execInfo != nil {
+		admEp := t0Epoch
+		if len(execInfo.AdmittedEpochs) > 0 {
+			admEp = slices.Min(execInfo.AdmittedEpochs)
+		}
 		hadInterruption := len(execInfo.PreemptedEpochs) > 0 || len(execInfo.InterruptedEpochs) > 0
 		if execInfo.FullDurationSec != nil && *execInfo.FullDurationSec > 0 && hadInterruption {
-			admEp := t0Epoch
-			if len(execInfo.AdmittedEpochs) > 0 {
-				admEp = slices.Min(execInfo.AdmittedEpochs)
-			}
 			endFromFull := admEp + *execInfo.FullDurationSec
 			if endFromFull <= effectiveStartEp {
 				endFromFull = effectiveStartEp + *execInfo.FullDurationSec
@@ -256,19 +182,11 @@ func resolveSynthesizedT0EndEpoch(wf *ParsedWorkload, t0Epoch, effectiveStartEp 
 			v := *execInfo.FullEndEpoch
 			effDelEp = &v
 		} else if execInfo.FullDurationSec != nil && *execInfo.FullDurationSec > 0 {
-			admEp := t0Epoch
-			if len(execInfo.AdmittedEpochs) > 0 {
-				admEp = slices.Min(execInfo.AdmittedEpochs)
-			}
 			endFromFull := admEp + *execInfo.FullDurationSec
 			if endFromFull > effectiveStartEp {
 				effDelEp = &endFromFull
 			}
 		} else if execInfo.IsInterruptedOnly() {
-			admEp := t0Epoch
-			if len(execInfo.AdmittedEpochs) > 0 {
-				admEp = slices.Min(execInfo.AdmittedEpochs)
-			}
 			v := admEp + wf.DurationSec
 			effDelEp = &v
 		}
@@ -344,7 +262,7 @@ func sortedFormattedProfile(reqs map[string]float64) []KVStr {
 			keys = append(keys, rk)
 		}
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	prof := make([]KVStr, 0, len(keys))
 	for _, rk := range keys {
 		prof = append(prof, KVStr{Key: rk, Value: formatProfileValue(rk, reqs[rk])})
@@ -390,20 +308,16 @@ func collectInitialPodStats(qualifying []schema.InitialPodEntry, effectiveStartE
 		stats.observedRealPods += podWeight
 		stats.nsCounts[entry.Namespace] += podWeight
 
-		placement := firstTruthyStr(pl["placement"], asMap(pl["spec"])["nodeName"])
+		placement := firstTruthyStr(pl["placement"], schema.AsMap(pl["spec"])["nodeName"])
 		if placement != "" {
 			stats.nodesUsed[placement] += podWeight
 		}
 
-		rawReq := asMap(pl["resourceRequest"])
+		rawReq := schema.AsMap(pl["resourceRequest"])
 		parsedSingle := make(map[string]float64)
 		if len(rawReq) > 0 {
 			if !isAggregate {
-				keys := make([]string, 0, len(rawReq))
-				for k := range rawReq {
-					keys = append(keys, k)
-				}
-				sort.Strings(keys)
+				keys := slices.Sorted(maps.Keys(rawReq))
 				prof := make([]KVStr, 0, len(keys))
 				for _, k := range keys {
 					prof = append(prof, KVStr{Key: k, Value: pyStr(rawReq[k])})
@@ -411,24 +325,19 @@ func collectInitialPodStats(qualifying []schema.InitialPodEntry, effectiveStartE
 				stats.podProfiles.Add(prof, 1)
 			}
 			for rk, rv := range rawReq {
-				qVal := schema.ParseK8sQuantity(rv, rk)
-				parsedSingle[rk] = qVal
-				stats.requestsSum[rk] += qVal
-				if isAggregate {
-					stats.aggregatedRequestsSum[rk] += qVal
-				}
+				parsedSingle[rk] = schema.ParseK8sQuantity(rv, rk)
 			}
 		} else {
-			pReqs := schema.ExtractPodSpecResources(asMap(pl["spec"]), false)
+			pReqs := schema.ExtractPodSpecResources(schema.AsMap(pl["spec"]), false)
 			if !isAggregate {
 				stats.podProfiles.Add(sortedFormattedProfile(pReqs), 1)
 			}
-			for rk, rv := range pReqs {
-				parsedSingle[rk] = rv
-				stats.requestsSum[rk] += rv
-				if isAggregate {
-					stats.aggregatedRequestsSum[rk] += rv
-				}
+			parsedSingle = pReqs
+		}
+		for rk, qVal := range parsedSingle {
+			stats.requestsSum[rk] += qVal
+			if isAggregate {
+				stats.aggregatedRequestsSum[rk] += qVal
 			}
 		}
 		stats.podParsedReqs = append(stats.podParsedReqs, parsedSingle)
@@ -483,12 +392,7 @@ func summarizeInitialPods(
 		effectiveStartEp = *tFirstUnadmitted
 	}
 
-	manageWithoutQueue := false
-	if kueueConfig != nil {
-		if b, ok := kueueConfig["manageJobsWithoutQueueName"].(bool); ok && b {
-			manageWithoutQueue = true
-		}
-	}
+	manageWithoutQueue := isManageJobsWithoutQueueName(kueueConfig)
 
 	var activeT0Indices []int
 	for i, wf := range admittedAtStart {

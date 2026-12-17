@@ -19,9 +19,9 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"unicode"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/scenarioreadme"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const scenarioReadmeUsageHeader = `kueue-optimizer scenario-readme — Generate or drift-check auto-generated scenario README.md summaries
@@ -60,7 +60,7 @@ func runScenarioReadmeCmd(_ context.Context, args []string, stdout, stderr io.Wr
 
 	opts.Scenarios = fs.Args()
 	if strings.TrimSpace(regenCmd) != "" {
-		prefix, err := splitShellTokens(regenCmd)
+		prefix, err := schema.ShlexSplit(regenCmd)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: invalid --regen-cmd %q: %v\n", regenCmd, err)
 			return 2
@@ -69,71 +69,4 @@ func runScenarioReadmeCmd(_ context.Context, args []string, stdout, stderr io.Wr
 	}
 
 	return scenarioreadme.Run(opts, stdout, stderr)
-}
-
-func splitShellTokens(input string) ([]string, error) {
-	var tokens []string
-	var cur strings.Builder
-	inToken := false
-	inSingle := false
-	inDouble := false
-	escaped := false
-
-	for _, r := range input {
-		if escaped {
-			cur.WriteRune(r)
-			inToken = true
-			escaped = false
-			continue
-		}
-		if inSingle {
-			if r == '\'' {
-				inSingle = false
-			} else {
-				cur.WriteRune(r)
-			}
-			continue
-		}
-		if inDouble {
-			switch r {
-			case '"':
-				inDouble = false
-			case '\\':
-				escaped = true
-			default:
-				cur.WriteRune(r)
-			}
-			continue
-		}
-		switch {
-		case r == '\\':
-			escaped = true
-			inToken = true
-		case r == '\'':
-			inSingle = true
-			inToken = true
-		case r == '"':
-			inDouble = true
-			inToken = true
-		case unicode.IsSpace(r):
-			if inToken {
-				tokens = append(tokens, cur.String())
-				cur.Reset()
-				inToken = false
-			}
-		default:
-			cur.WriteRune(r)
-			inToken = true
-		}
-	}
-	if escaped {
-		return nil, fmt.Errorf("trailing escape character")
-	}
-	if inSingle || inDouble {
-		return nil, fmt.Errorf("unclosed quotation")
-	}
-	if inToken {
-		tokens = append(tokens, cur.String())
-	}
-	return tokens, nil
 }

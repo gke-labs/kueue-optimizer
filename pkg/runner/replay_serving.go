@@ -17,6 +17,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -57,21 +58,12 @@ func isCurrentlyAdmittedServingWL(wlDoc map[string]any) bool {
 	if asString(asMap(stObj["admission"])["clusterQueue"]) != "" {
 		return true
 	}
-	for _, rawC := range conds {
-		c := asMap(rawC)
-		if c != nil && asString(c["type"]) == "Admitted" && asString(c["status"]) == "True" {
-			return true
-		}
-	}
-	return false
+	return schema.HasConditionTrue(wlDoc, "Admitted")
 }
 
 func ownerPodName(wlDoc map[string]any) string {
-	for _, rawO := range asSlice(asMap(wlDoc["metadata"])["ownerReferences"]) {
-		o := asMap(rawO)
-		if o != nil && asString(o["kind"]) == "Pod" && asString(o["name"]) != "" {
-			return asString(o["name"])
-		}
+	if names := schema.OwnerRefNames(wlDoc, "Pod"); len(names) > 0 {
+		return names[0]
 	}
 	return ""
 }
@@ -210,7 +202,7 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 			deployNSS = append(deployNSS, nsK)
 		}
 	}
-	sort.Strings(deployNSS)
+	slices.Sort(deployNSS)
 
 	nsScope := deployNSS
 	if targetNamespaces != nil {

@@ -224,16 +224,68 @@ func HoldFiniteT0PodCompletion(pods []InitialPodSpec) ([]map[string]any, [][2]st
 		}
 		doc := deepCopyMap(p.Manifest)
 		meta := ensureMap(doc, "metadata")
-		anns := ensureMap(meta, "annotations")
-		anns[T0CompletionHoldAnnotation] = "true"
-		manifests = append(manifests, doc)
 		name := asString(meta["name"])
 		if name == "" {
 			name = p.Name
 		}
-		held = append(held, [2]string{p.Namespace, name})
+		if name != "" {
+			ensureMap(meta, "annotations")[T0CompletionHoldAnnotation] = "true"
+			held = append(held, [2]string{p.Namespace, name})
+		}
+		manifests = append(manifests, doc)
 	}
 	return manifests, held
+}
+
+type podHoldTarget struct {
+	client  *k8sclient.ChamberClient
+	cluster string
+	ns      string
+	podName string
+}
+
+func releasePodCompletionHolds(
+	ctx context.Context,
+	targets []podHoldTarget,
+	clearFiniteHold bool,
+	maxWorkers int,
+) (map[[3]string]bool, int, error) {
+	if len(targets) == 0 {
+		return nil, 0, nil
+	}
+	clearAnns := map[string]any{T0CompletionHoldAnnotation: nil}
+	if clearFiniteHold {
+		clearAnns[FiniteT0HoldAnnotation] = nil
+	}
+	patchBody := map[string]any{"metadata": map[string]any{"annotations": clearAnns}}
+
+	var mu sync.Mutex
+	released := make(map[[3]string]bool, len(targets))
+	existingCount := 0
+	var firstErr error
+
+	runParallel(len(targets), min(maxWorkers, len(targets)), func(i int) {
+		t := targets[i]
+		stCode, _, err := CheckedAPIRequest(
+			ctx, t.client, "PATCH",
+			fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", t.ns, t.podName),
+			patchBody, "application/merge-patch+json", true,
+			fmt.Sprintf("Release t0 completion hold on Pod '%s/%s'", t.ns, t.podName),
+		)
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return
+		}
+		released[[3]string{t.cluster, t.ns, t.podName}] = true
+		if stCode != 404 {
+			existingCount++
+		}
+	})
+	return released, existingCount, firstErr
 }
 
 // ReleaseT0CompletionHold clears the completion hold on every tracked finite t0 Pod and returns how many existed.
@@ -249,47 +301,16 @@ func ReleaseT0CompletionHold(ctx context.Context, client *k8sclient.ChamberClien
 		return 0, nil
 	}
 
-	clearAnns := map[string]any{T0CompletionHoldAnnotation: nil}
-	if clearHoldPodCompletion {
-		clearAnns[FiniteT0HoldAnnotation] = nil
+	targets := make([]podHoldTarget, len(held))
+	for i, k := range held {
+		targets[i] = podHoldTarget{client: client, ns: k[0], podName: k[1]}
 	}
-	patchBody := map[string]any{"metadata": map[string]any{"annotations": clearAnns}}
-
-	var mu sync.Mutex
-	remaining := make(map[[2]string]bool, len(held))
-	for _, k := range held {
-		remaining[k] = true
-	}
-	releasedCount := 0
-	var firstErr error
-
-	workers := min(32, len(held))
-	runParallel(len(held), workers, func(i int) {
-		k := held[i]
-		stCode, _, err := CheckedAPIRequest(
-			ctx, client, "PATCH",
-			fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", k[0], k[1]),
-			patchBody, "application/merge-patch+json", true,
-			fmt.Sprintf("Release t0 completion hold on Pod '%s/%s'", k[0], k[1]),
-		)
-		mu.Lock()
-		defer mu.Unlock()
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			return
-		}
-		delete(remaining, k)
-		if stCode != 404 {
-			releasedCount++
-		}
-	})
+	released, releasedCount, firstErr := releasePodCompletionHolds(ctx, targets, clearHoldPodCompletion, 32)
 
 	hold.mu.Lock()
 	var stillHeld [][2]string
 	for _, k := range held {
-		if remaining[k] {
+		if !released[[3]string{"", k[0], k[1]}] {
 			stillHeld = append(stillHeld, k)
 		}
 	}
@@ -417,7 +438,9 @@ func CompensateFiniteT0PodsForBootstrapLag(
 				return
 			}
 			if attempt+1 < effAttempts && retryDelay > 0 {
-				time.Sleep(retryDelay * time.Duration(attempt+1))
+				if schema.SleepContext(ctx, retryDelay*time.Duration(attempt+1)) != nil {
+					break
+				}
 			}
 		}
 		outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (PATCH HTTP %d)", podRef, lastStatus), key: podKey, hasKey: true}

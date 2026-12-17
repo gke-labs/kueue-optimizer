@@ -127,7 +127,7 @@ func summarizeNodeGroups(nodes []map[string]any) clusterNodeSummary {
 
 		var accelParts []string
 		for _, rk := range sortedMapKeys(alloc) {
-			if rk != "cpu" && rk != "memory" && rk != "pods" && rk != "ephemeral-storage" && !strings.HasPrefix(rk, "hugepages-") {
+			if !schema.IsNonAccelResource(rk) {
 				rv := asString(alloc[rk])
 				accelParts = append(accelParts, rk+"="+rv)
 				out.totalAccels[rk] += int(math.Round(schema.ParseK8sQuantity(rv, rk)))
@@ -174,7 +174,7 @@ func summarizeInitialPodUsage(pods []InitialPodSpec) initialUsageSummary {
 		out.cpuUsed += schema.ParseK8sQuantity(ipod.ResourceRequest["cpu"], "cpu")
 		out.memUsedGi += schema.ParseK8sQuantity(ipod.ResourceRequest["memory"], "memory")
 		for rk, rv := range ipod.ResourceRequest {
-			if rk != "cpu" && rk != "memory" && rk != "pods" && rk != "ephemeral-storage" && !strings.HasPrefix(rk, "hugepages-") {
+			if !schema.IsNonAccelResource(rk) {
 				out.accelsUsed[rk] += int(math.Round(schema.ParseK8sQuantity(rv, rk)))
 			}
 		}

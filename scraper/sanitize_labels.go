@@ -498,6 +498,15 @@ func sanitizePodAffinityTermInPlace(term *corev1.PodAffinityTerm, hasher Sensiti
 	}
 }
 
+func sanitizePodAffinityTerms(req []corev1.PodAffinityTerm, pref []corev1.WeightedPodAffinityTerm, hasher SensitiveDataHasher) {
+	for i := range req {
+		sanitizePodAffinityTermInPlace(&req[i], hasher)
+	}
+	for i := range pref {
+		sanitizePodAffinityTermInPlace(&pref[i].PodAffinityTerm, hasher)
+	}
+}
+
 // SanitizeAffinity sanitizes NodeAffinity, PodAffinity, and PodAntiAffinity terms consistently with
 // Node, Namespace, and Pod label sanitization using a single top-level DeepCopy.
 func SanitizeAffinity(aff *corev1.Affinity, hasher SensitiveDataHasher) *corev1.Affinity {
@@ -539,20 +548,18 @@ func SanitizeAffinity(aff *corev1.Affinity, hasher SensitiveDataHasher) *corev1.
 		}
 	}
 	if cp.PodAffinity != nil {
-		for i := range cp.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
-			sanitizePodAffinityTermInPlace(&cp.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution[i], hasher)
-		}
-		for i := range cp.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
-			sanitizePodAffinityTermInPlace(&cp.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution[i].PodAffinityTerm, hasher)
-		}
+		sanitizePodAffinityTerms(
+			cp.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
+			cp.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution,
+			hasher,
+		)
 	}
 	if cp.PodAntiAffinity != nil {
-		for i := range cp.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
-			sanitizePodAffinityTermInPlace(&cp.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[i], hasher)
-		}
-		for i := range cp.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
-			sanitizePodAffinityTermInPlace(&cp.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[i].PodAffinityTerm, hasher)
-		}
+		sanitizePodAffinityTerms(
+			cp.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
+			cp.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution,
+			hasher,
+		)
 	}
 	if cp.NodeAffinity == nil && cp.PodAffinity == nil && cp.PodAntiAffinity == nil {
 		return nil

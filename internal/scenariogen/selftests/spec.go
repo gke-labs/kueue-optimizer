@@ -19,10 +19,10 @@ package selftests
 import (
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/internal/scenariogen/common"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const (
@@ -30,9 +30,9 @@ const (
 	DefaultTestrunnerCmd = "./bin/kueue-optimizer testrunner"
 
 	// ChamberLengthWarningBegin marks the start of a chamber-length warning block.
-	ChamberLengthWarningBegin = "<!-- chamber-length-warning:begin -->"
+	ChamberLengthWarningBegin = schema.ChamberLengthWarningBegin
 	// ChamberLengthWarningEnd marks the end of a chamber-length warning block.
-	ChamberLengthWarningEnd = "<!-- chamber-length-warning:end -->"
+	ChamberLengthWarningEnd = schema.ChamberLengthWarningEnd
 
 	defaultFlavor     = "st-tpu-flavor"
 	defaultTopology   = "st-slice-topology"
@@ -49,7 +49,7 @@ type ScenarioSpec struct {
 	Category           string
 	Title              string
 	FeatureFocus       string
-	RecommendedCmd     string
+	CmdFlags           string
 	SetupSummary       string
 	ExpectedBehavior   string
 	ExpectedMetrics    []string
@@ -93,24 +93,26 @@ func (s *ScenarioSpec) PrometheusPort() int {
 	return 19090 + (s.APIServerPort() - 16443)
 }
 
-// RecommendedCmdWith returns RecommendedCmd with testrunnerCmd substituted when non-empty.
+// RecommendedCmd returns the default testrunner launch command for s.
+func (s *ScenarioSpec) RecommendedCmd() string {
+	return s.RecommendedCmdWith(DefaultTestrunnerCmd)
+}
+
+// RecommendedCmdWith returns the testrunner launch command with testrunnerCmd substituted when non-empty.
 func (s *ScenarioSpec) RecommendedCmdWith(testrunnerCmd string) string {
-	return rewriteTestrunnerCmd(s.RecommendedCmd, testrunnerCmd)
+	if testrunnerCmd == "" {
+		testrunnerCmd = DefaultTestrunnerCmd
+	}
+	cmd := fmt.Sprintf("%s testscenarios/self-tests/%s", testrunnerCmd, s.DirName())
+	if s.CmdFlags != "" {
+		return cmd + " " + s.CmdFlags
+	}
+	return cmd
 }
 
 // IsolatedCmd returns the full isolated-chamber launch command for s.
 func (s *ScenarioSpec) IsolatedCmd(testrunnerCmd string) string {
 	return fmt.Sprintf("%s --namespace %s --port %d", s.RecommendedCmdWith(testrunnerCmd), s.ChamberNamespace(), s.APIServerPort())
-}
-
-func rewriteTestrunnerCmd(cmd, testrunnerCmd string) string {
-	if testrunnerCmd == "" || testrunnerCmd == DefaultTestrunnerCmd {
-		return cmd
-	}
-	if strings.HasPrefix(cmd, DefaultTestrunnerCmd) {
-		return testrunnerCmd + cmd[len(DefaultTestrunnerCmd):]
-	}
-	return cmd
 }
 
 type scenarioPairing struct {
@@ -144,14 +146,20 @@ func makeInfraEvent(obj common.OrderedObj) common.OrderedObj {
 }
 
 func makeInfraEventAt(obj common.OrderedObj, offsetSec float64, eventType string) common.OrderedObj {
-	if eventType == "" {
-		eventType = "New"
+	return common.MakeInfraEvent(fmtTS(offsetSec), eventType, obj)
+}
+
+func appendInfra(dst *[]common.OrderedObj, objs ...common.OrderedObj) {
+	for _, obj := range objs {
+		*dst = append(*dst, makeInfraEvent(obj))
 	}
-	return common.Obj(
-		common.K("timestamp", fmtTS(offsetSec)),
-		common.K("eventType", eventType),
-		common.K("payload", obj),
-	)
+}
+
+func appendInfraAt(dst *[]common.OrderedObj, base time.Time, objs ...common.OrderedObj) {
+	ts := common.FmtTS(base, 0.0)
+	for _, obj := range objs {
+		*dst = append(*dst, common.MakeInfraEvent(ts, "New", obj))
+	}
 }
 
 type nodeOpts struct {
@@ -188,24 +196,13 @@ func makeNode(idx int, opts ...nodeOpts) common.OrderedObj {
 	cubeIdx := idx / 16
 	localIdx := idx % 16
 	blockIdx := cubeIdx / 8
-	labels := common.Obj(
-		common.K("type", "kwok"),
-		common.K("kubernetes.io/arch", "amd64"),
-		common.K("kubernetes.io/os", "linux"),
-		common.K("kubernetes.io/role", "agent"),
-		common.K("node-role.kubernetes.io/agent", ""),
-		common.K("kueue-optimizer.gke.io/node-role", "agent"),
-		common.K("kubernetes.io/hostname", nodeName),
-		common.K("cloud.google.com/gke-tpu-accelerator", defaultAccelLabel),
-	)
+	labels := common.KWOKBaseNodeLabels(nodeName)
+	labels.Set("cloud.google.com/gke-tpu-accelerator", defaultAccelLabel)
 	if withTopology {
-		labels.Merge(common.Obj(
-			common.K("cloud.google.com/gce-topology-block", fmt.Sprintf("st-block-%02d", blockIdx)),
-			common.K("cloud.google.com/gke-tpu-partition-4x4x4-id", fmt.Sprintf("b%02d-c%02d", blockIdx, cubeIdx)),
-			common.K("cloud.google.com/gke-tpu-partition-2x4x4-id", fmt.Sprintf("b%02d-c%02d-p244-%d", blockIdx, cubeIdx, localIdx/8)),
-			common.K("cloud.google.com/gke-tpu-partition-2x2x4-id", fmt.Sprintf("b%02d-c%02d-p224-%d", blockIdx, cubeIdx, localIdx/4)),
-			common.K("cloud.google.com/gke-tpu-partition-2x2x2-id", fmt.Sprintf("b%02d-c%02d-p222-%d", blockIdx, cubeIdx, localIdx/2)),
-			common.K("cloud.google.com/gke-tpu-partition-2x2x1-id", fmt.Sprintf("b%02d-c%02d-p221-%02d", blockIdx, cubeIdx, localIdx)),
+		labels.Merge(common.TASTopologyLabels(
+			fmt.Sprintf("st-block-%02d", blockIdx),
+			fmt.Sprintf("b%02d-c%02d", blockIdx, cubeIdx),
+			localIdx/8, localIdx/4, localIdx/2, localIdx,
 		))
 	}
 	var accelCount *int
@@ -227,85 +224,32 @@ func makeNamespace(name string) common.OrderedObj {
 	if name == "" {
 		name = defaultNS
 	}
-	return common.Obj(
-		common.K("apiVersion", "v1"),
-		common.K("kind", "Namespace"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("uid", common.DetUID("ns:"+name)),
-		)),
-	)
+	return common.MakeNamespace(name, "", nil)
 }
 
 func makeTopology(name string) common.OrderedObj {
 	if name == "" {
 		name = defaultTopology
 	}
-	levels := make([]common.OrderedObj, len(common.TopologyLevels))
-	for i, lbl := range common.TopologyLevels {
-		levels[i] = common.Obj(common.K("nodeLabel", lbl))
-	}
-	return common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "Topology"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("uid", common.DetUID("topo:"+name)),
-		)),
-		common.K("spec", common.Obj(
-			common.K("levels", levels),
-		)),
-	)
+	return common.MakeTopology(name, "", nil)
 }
 
 func makeFlavor(name, topologyName string) common.OrderedObj {
 	if name == "" {
 		name = defaultFlavor
 	}
-	spec := common.Obj(
-		common.K("nodeLabels", common.Obj(
+	return common.MakeResourceFlavor(common.ResourceFlavorOptions{
+		Name: name,
+		NodeLabels: common.Obj(
 			common.K("cloud.google.com/gke-tpu-accelerator", defaultAccelLabel),
 			common.K("type", "kwok"),
-		)),
-	)
-	if topologyName != "" {
-		spec.Set("topologyName", topologyName)
-	}
-	return common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "ResourceFlavor"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("uid", common.DetUID("rf:"+name)),
-		)),
-		common.K("spec", spec),
-	)
+		),
+		TopologyName: topologyName,
+	})
 }
 
 func makePriorityClass(name string, value int) common.OrderedObj {
-	return common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "WorkloadPriorityClass"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("uid", common.DetUID("wpc:"+name)),
-		)),
-		common.K("value", value),
-	)
-}
-
-func makeResourceEntry(name, nominal string, borrowingLimit, lendingLimit *string) common.OrderedObj {
-	d := common.Obj(
-		common.K("name", name),
-		common.K("nominalQuota", nominal),
-	)
-	if borrowingLimit != nil {
-		d.Set("borrowingLimit", *borrowingLimit)
-	}
-	if lendingLimit != nil {
-		d.Set("lendingLimit", *lendingLimit)
-	}
-	return d
+	return common.MakeWorkloadPriorityClass(name, "", value)
 }
 
 type resourceGroupOpts struct {
@@ -331,19 +275,7 @@ func makeResourceGroup(o resourceGroupOpts) common.OrderedObj {
 		s := strconv.Itoa(*o.tpuLendingLimit)
 		lendLim = &s
 	}
-	return common.Obj(
-		common.K("coveredResources", []string{"cpu", "memory", "google.com/tpu"}),
-		common.K("flavors", []common.OrderedObj{
-			common.Obj(
-				common.K("name", flavorName),
-				common.K("resources", []common.OrderedObj{
-					makeResourceEntry("cpu", strconv.Itoa(o.cpuQuota), nil, nil),
-					makeResourceEntry("memory", fmt.Sprintf("%dGi", o.memGiQuota), nil, nil),
-					makeResourceEntry("google.com/tpu", strconv.Itoa(o.tpuQuota), borLim, lendLim),
-				}),
-			),
-		}),
-	)
+	return common.MakeStandardResourceGroup(flavorName, o.cpuQuota, o.memGiQuota, common.IntPtr(o.tpuQuota), borLim, lendLim)
 }
 
 type cohortOpts struct {
@@ -358,27 +290,21 @@ func makeCohort(name string, opts ...cohortOpts) common.OrderedObj {
 	if len(opts) > 0 {
 		o = opts[0]
 	}
-	spec := common.Obj(
-		common.K("resourceGroups", []common.OrderedObj{
+	var fsWeight any
+	if o.fairSharingWeight != nil {
+		fsWeight = *o.fairSharingWeight
+	}
+	return common.MakeCohort(common.CohortOptions{
+		Name:              name,
+		FairSharingWeight: fsWeight,
+		ResourceGroups: []common.OrderedObj{
 			makeResourceGroup(resourceGroupOpts{
 				tpuQuota:   o.tpuQuota,
 				cpuQuota:   o.cpuQuota,
 				memGiQuota: o.memGiQuota,
 			}),
-		}),
-	)
-	if o.fairSharingWeight != nil {
-		spec.Set("fairSharing", common.Obj(common.K("weight", *o.fairSharingWeight)))
-	}
-	return common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "Cohort"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("uid", common.DetUID("cohort:"+name)),
-		)),
-		common.K("spec", spec),
-	)
+		},
+	})
 }
 
 type cqOpts struct {
@@ -405,36 +331,24 @@ func makeClusterQueue(name string, o cqOpts) common.OrderedObj {
 	if o.memGiQuota != nil {
 		memGiQuota = *o.memGiQuota
 	}
-	queueingStrategy := o.queueingStrategy
-	if queueingStrategy == "" {
-		queueingStrategy = "BestEffortFIFO"
-	}
-	withinCQ := o.withinCQ
-	if withinCQ == "" {
-		withinCQ = "Never"
-	}
 	reclaim := o.reclaimWithinCohort
 	if reclaim == "" {
 		reclaim = "Never"
 	}
-
-	preemption := common.Obj(
-		common.K("withinClusterQueue", withinCQ),
-		common.K("reclaimWithinCohort", reclaim),
-	)
-	if o.borrowPolicy != nil {
-		bwc := common.Obj(common.K("policy", *o.borrowPolicy))
-		if o.borrowMaxPrioThreshold != nil {
-			bwc.Set("maxPriorityThreshold", *o.borrowMaxPrioThreshold)
-		}
-		preemption.Set("borrowWithinCohort", bwc)
+	var fsWeight string
+	if o.fairSharingWeight != nil {
+		fsWeight = *o.fairSharingWeight
 	}
-
-	spec := common.Obj(
-		common.K("namespaceSelector", common.Obj()),
-		common.K("queueingStrategy", queueingStrategy),
-		common.K("preemption", preemption),
-		common.K("resourceGroups", []common.OrderedObj{
+	return common.MakeClusterQueue(common.ClusterQueueOptions{
+		Name:                       name,
+		QueueingStrategy:           o.queueingStrategy,
+		WithinClusterQueue:         o.withinCQ,
+		ReclaimWithinCohort:        reclaim,
+		BorrowPolicy:               o.borrowPolicy,
+		BorrowMaxPriorityThreshold: o.borrowMaxPrioThreshold,
+		CohortName:                 o.cohortName,
+		FairSharingWeight:          fsWeight,
+		ResourceGroups: []common.OrderedObj{
 			makeResourceGroup(resourceGroupOpts{
 				tpuQuota:          o.tpuQuota,
 				cpuQuota:          cpuQuota,
@@ -442,24 +356,8 @@ func makeClusterQueue(name string, o cqOpts) common.OrderedObj {
 				tpuBorrowingLimit: o.tpuBorrowingLimit,
 				tpuLendingLimit:   o.tpuLendingLimit,
 			}),
-		}),
-	)
-	if o.cohortName != "" {
-		spec.Set("cohortName", o.cohortName)
-	}
-	if o.fairSharingWeight != nil {
-		spec.Set("fairSharing", common.Obj(common.K("weight", *o.fairSharingWeight)))
-	}
-
-	return common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "ClusterQueue"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("uid", common.DetUID("cq:"+name)),
-		)),
-		common.K("spec", spec),
-	)
+		},
+	})
 }
 
 func makeLocalQueue(name, clusterQueue string, namespace ...string) common.OrderedObj {
@@ -467,18 +365,11 @@ func makeLocalQueue(name, clusterQueue string, namespace ...string) common.Order
 	if len(namespace) > 0 && namespace[0] != "" {
 		ns = namespace[0]
 	}
-	return common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "LocalQueue"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("namespace", ns),
-			common.K("uid", common.DetUID("lq:"+ns+"/"+name)),
-		)),
-		common.K("spec", common.Obj(
-			common.K("clusterQueue", clusterQueue),
-		)),
-	)
+	return common.MakeLocalQueue(common.LocalQueueOptions{
+		Name:         name,
+		Namespace:    ns,
+		ClusterQueue: clusterQueue,
+	})
 }
 
 type prioPair struct {
@@ -514,24 +405,22 @@ func baseClusterInfra(opts ...baseInfraOpts) []common.OrderedObj {
 	}
 	var events []common.OrderedObj
 	for i := 0; i < o.numNodes; i++ {
-		events = append(events, makeInfraEvent(makeNode(i, nodeOpts{
+		appendInfra(&events, makeNode(i, nodeOpts{
 			tpuPerNode:   o.tpuPerNode,
 			cpuPerNode:   o.cpuPerNode,
 			memGiPerNode: o.memGiPerNode,
 			withTopology: o.withTopology,
-		})))
+		}))
 	}
-	events = append(events, makeInfraEvent(makeNamespace(defaultNS)))
-	if o.withTopology {
-		events = append(events, makeInfraEvent(makeTopology(defaultTopology)))
-	}
+	appendInfra(&events, makeNamespace(defaultNS))
 	topoName := ""
 	if o.withTopology {
 		topoName = defaultTopology
+		appendInfra(&events, makeTopology(defaultTopology))
 	}
-	events = append(events, makeInfraEvent(makeFlavor(defaultFlavor, topoName)))
+	appendInfra(&events, makeFlavor(defaultFlavor, topoName))
 	for _, pc := range o.priorityClasses {
-		events = append(events, makeInfraEvent(makePriorityClass(pc.name, pc.value)))
+		appendInfra(&events, makePriorityClass(pc.name, pc.value))
 	}
 	return events
 }

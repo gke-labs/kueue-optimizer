@@ -17,7 +17,6 @@ package runner
 import (
 	"fmt"
 	"math"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -36,20 +35,6 @@ type lqPodsKey struct {
 	Namespace string
 	LQ        string
 	PodCount  int
-}
-
-func computeMedian(vals []float64) float64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	cp := make([]float64, len(vals))
-	copy(cp, vals)
-	sort.Float64s(cp)
-	n := len(cp)
-	if n%2 == 1 {
-		return cp[n/2]
-	}
-	return 0.5 * (cp[n/2-1] + cp[n/2])
 }
 
 func applyMissingDurationPolicy(
@@ -231,7 +216,7 @@ func applyMissingDurationPolicy(
 				cands = globalDurs
 			}
 			if len(cands) > 0 {
-				chosenDur = computeMedian(cands)
+				chosenDur = schema.ComputeMedian(cands)
 			}
 		}
 

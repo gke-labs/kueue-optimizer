@@ -15,14 +15,30 @@
 package scenarioreadme
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+type countEntry struct {
+	key   string
+	count int
+}
+
+func sortedCountEntriesDesc(m map[string]int) []countEntry {
+	items := make([]countEntry, 0, len(m))
+	for k, c := range m {
+		items = append(items, countEntry{key: k, count: c})
+	}
+	slices.SortFunc(items, func(a, b countEntry) int {
+		return cmp.Or(cmp.Compare(b.count, a.count), cmp.Compare(a.key, b.key))
+	})
+	return items
+}
 
 func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 	md := []string{"---", "", "## 4. Initial Running Pods & Initial Cluster Utilization at $t_0$", ""}
@@ -44,46 +60,40 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 
 	lifeStats := schema.CalcSummaryStats(a.InitPodLifetimes)
 	observedPods := a.TotalInitialPods - a.SynthesizedInitialPods
-	freeNodes := a.TotalNodeCount - len(a.InitNodesUsed)
-	if freeNodes < 0 {
-		freeNodes = 0
-	}
-	denomNodes := a.TotalNodeCount
-	if denomNodes < 1 {
-		denomNodes = 1
-	}
+	freeNodes := max(0, a.TotalNodeCount-len(a.InitNodesUsed))
+	denomNodes := max(1, a.TotalNodeCount)
 	occPct := 100.0 * float64(len(a.InitNodesUsed)) / float64(denomNodes)
 
 	if a.SynthesizedInitialPods > 0 {
 		md = append(md, fmt.Sprintf(
 			"At scenario start ($t_0 = %s$), **`%s`** initial running `Pod` objects are accounted for: **`%s`** observed pod(s) placed across **`%s`** of the **`%s`** cluster nodes (`%.1f%%` of nodes occupied; `%s` nodes completely free), plus **`%s`** synthesized pod(s) (without recorded node placement) from pre-admitted $t_0$ workloads.",
 			schema.FormatEpochISO(a.T0Epoch, false),
-			formatCommaInt(int64(a.TotalInitialPods)),
-			formatCommaInt(int64(observedPods)),
-			formatCommaInt(int64(len(a.InitNodesUsed))),
-			formatCommaInt(int64(a.TotalNodeCount)),
+			schema.FormatCommaInt(int64(a.TotalInitialPods)),
+			schema.FormatCommaInt(int64(observedPods)),
+			schema.FormatCommaInt(int64(len(a.InitNodesUsed))),
+			schema.FormatCommaInt(int64(a.TotalNodeCount)),
 			occPct,
-			formatCommaInt(int64(freeNodes)),
-			formatCommaInt(int64(a.SynthesizedInitialPods)),
+			schema.FormatCommaInt(int64(freeNodes)),
+			schema.FormatCommaInt(int64(a.SynthesizedInitialPods)),
 		))
 	} else {
 		md = append(md, fmt.Sprintf(
 			"At scenario start ($t_0 = %s$), **`%s`** running `Pod` objects are pre-placed across **`%s`** of the **`%s`** cluster nodes (`%.1f%%` of nodes occupied; `%s` nodes completely free).",
 			schema.FormatEpochISO(a.T0Epoch, false),
-			formatCommaInt(int64(a.TotalInitialPods)),
-			formatCommaInt(int64(len(a.InitNodesUsed))),
-			formatCommaInt(int64(a.TotalNodeCount)),
+			schema.FormatCommaInt(int64(a.TotalInitialPods)),
+			schema.FormatCommaInt(int64(len(a.InitNodesUsed))),
+			schema.FormatCommaInt(int64(a.TotalNodeCount)),
 			occPct,
-			formatCommaInt(int64(freeNodes)),
+			schema.FormatCommaInt(int64(freeNodes)),
 		))
 	}
 
 	if a.AggregatedInitialNodeRecords > 0 {
 		md = append(md, fmt.Sprintf(
 			"Includes **`%s`** out-of-scope unmanaged pod(s) represented by **`%s`** per-node `unmanaged-pods-*` aggregate record(s) in `infra-pods` (occupying `%s` chamber pod slot(s)).",
-			formatCommaInt(int64(a.AggregatedInitialPods)),
-			formatCommaInt(int64(a.AggregatedInitialNodeRecords)),
-			formatCommaInt(int64(a.AggregatedInitialNodeRecords)),
+			schema.FormatCommaInt(int64(a.AggregatedInitialPods)),
+			schema.FormatCommaInt(int64(a.AggregatedInitialNodeRecords)),
+			schema.FormatCommaInt(int64(a.AggregatedInitialNodeRecords)),
 		))
 	}
 
@@ -99,31 +109,18 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 			}
 			md = append(md, fmt.Sprintf(
 				"Additionally, `workflows.json` records **`%s`** pre-existing `Admitted` `%s` warmup workflow object(s) at $t_0$.",
-				formatCommaInt(int64(len(a.AdmittedAtStartWFs))),
+				schema.FormatCommaInt(int64(len(a.AdmittedAtStartWFs))),
 				onlyKind,
 			))
 		} else {
-			type kc struct {
-				k string
-				c int
-			}
-			items := make([]kc, 0, len(kindCounts))
-			for k, c := range kindCounts {
-				items = append(items, kc{k, c})
-			}
-			sort.Slice(items, func(i, j int) bool {
-				if items[i].c != items[j].c {
-					return items[i].c > items[j].c
-				}
-				return items[i].k < items[j].k
-			})
+			items := sortedCountEntriesDesc(kindCounts)
 			kParts := make([]string, len(items))
 			for i, it := range items {
-				kParts[i] = fmt.Sprintf("%s `%s`", formatCommaInt(int64(it.c)), it.k)
+				kParts[i] = fmt.Sprintf("%s `%s`", schema.FormatCommaInt(int64(it.count)), it.key)
 			}
 			md = append(md, fmt.Sprintf(
 				"Additionally, `workflows.json` records **`%s`** pre-existing `Admitted` warmup workflow object(s) at $t_0$ (%s).",
-				formatCommaInt(int64(len(a.AdmittedAtStartWFs))),
+				schema.FormatCommaInt(int64(len(a.AdmittedAtStartWFs))),
 				strings.Join(kParts, ", "),
 			))
 		}
@@ -146,7 +143,7 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 			extraInitKeys = append(extraInitKeys, rk)
 		}
 	}
-	sort.Strings(extraInitKeys)
+	slices.Sort(extraInitKeys)
 	initResKeys := append(slices.Clone(a.OrderedResKeys), extraInitKeys...)
 
 	for _, rk := range initResKeys {
@@ -177,7 +174,7 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 	if len(a.InitPodLifetimes) > 0 {
 		md = append(md, fmt.Sprintf(
 			"- **Pods with Finite Remaining Lifetime (`deletionTime - t0`)**: **%s** pods — `min=%s`, `P50=%s`, `AVG=%s`, `P90=%s`, `P99=%s`, `max=%s`",
-			formatCommaInt(int64(len(a.InitPodLifetimes))),
+			schema.FormatCommaInt(int64(len(a.InitPodLifetimes))),
 			schema.FormatDurationShort(lifeStats.Min),
 			schema.FormatDurationShort(lifeStats.P50),
 			schema.FormatDurationShort(lifeStats.Avg),
@@ -189,7 +186,7 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 	if a.InitPodInfiniteCount > 0 {
 		md = append(md, fmt.Sprintf(
 			"- **Pods with No Deletion Event (Run Entire Scenario / Infinite Duration)**: **%s** pods",
-			formatCommaInt(int64(a.InitPodInfiniteCount)),
+			schema.FormatCommaInt(int64(a.InitPodInfiniteCount)),
 		))
 	}
 	if len(a.InitNodesUsed) > 0 {
@@ -202,11 +199,11 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 		if a.SynthesizedInitialPods > 0 {
 			occLabel = fmt.Sprintf(
 				"**Observed Pods per Occupied Node (`%s` active nodes; excludes `%s` synthesized pod(s) without recorded placement)**",
-				formatCommaInt(int64(len(a.InitNodesUsed))),
-				formatCommaInt(int64(a.SynthesizedInitialPods)),
+				schema.FormatCommaInt(int64(len(a.InitNodesUsed))),
+				schema.FormatCommaInt(int64(a.SynthesizedInitialPods)),
 			)
 		} else {
-			occLabel = fmt.Sprintf("**Pods per Occupied Node (`%s` active nodes)**", formatCommaInt(int64(len(a.InitNodesUsed))))
+			occLabel = fmt.Sprintf("**Pods per Occupied Node (`%s` active nodes)**", schema.FormatCommaInt(int64(len(a.InitNodesUsed))))
 		}
 		md = append(md, fmt.Sprintf(
 			"- %s: `min=%d`, `P50=%d`, `AVG=%.2f`, `P90=%d`, `max=%d`",
@@ -214,32 +211,19 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 		))
 	}
 	if len(a.InitNSCounts) > 0 {
-		type nc struct {
-			ns  string
-			cnt int
-		}
-		items := make([]nc, 0, len(a.InitNSCounts))
-		for ns, cnt := range a.InitNSCounts {
-			items = append(items, nc{ns, cnt})
-		}
-		sort.Slice(items, func(i, j int) bool {
-			if items[i].cnt != items[j].cnt {
-				return items[i].cnt > items[j].cnt
-			}
-			return items[i].ns < items[j].ns
-		})
+		items := sortedCountEntriesDesc(a.InitNSCounts)
 		nsParts := make([]string, len(items))
 		for i, it := range items {
-			if it.ns == "infra-pods" && a.AggregatedInitialNodeRecords > 0 {
+			if it.key == "infra-pods" && a.AggregatedInitialNodeRecords > 0 {
 				nsParts[i] = fmt.Sprintf(
 					"`%s`: **%s** (includes `%s` via `%s` per-node aggregate record(s))",
-					it.ns,
-					formatCommaInt(int64(it.cnt)),
-					formatCommaInt(int64(a.AggregatedInitialPods)),
-					formatCommaInt(int64(a.AggregatedInitialNodeRecords)),
+					it.key,
+					schema.FormatCommaInt(int64(it.count)),
+					schema.FormatCommaInt(int64(a.AggregatedInitialPods)),
+					schema.FormatCommaInt(int64(a.AggregatedInitialNodeRecords)),
 				)
 			} else {
-				nsParts[i] = fmt.Sprintf("`%s`: **%s**", it.ns, formatCommaInt(int64(it.cnt)))
+				nsParts[i] = fmt.Sprintf("`%s`: **%s**", it.key, schema.FormatCommaInt(int64(it.count)))
 			}
 		}
 		md = append(md, fmt.Sprintf("- **Initial Pods by Namespace**: %s", strings.Join(nsParts, ", ")))
@@ -257,7 +241,7 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 				otherAgg = append(otherAgg, rk)
 			}
 		}
-		sort.Strings(otherAgg)
+		slices.Sort(otherAgg)
 		aggResOrder = append(aggResOrder, otherAgg...)
 		aggResDesc := "*(unspecified)*"
 		if len(aggResOrder) > 0 {
@@ -269,8 +253,8 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 		}
 		md = append(md, fmt.Sprintf(
 			"- **Per-Node Unmanaged Aggregates (`infra-pods/unmanaged-pods-*`)**: **%s** node aggregate record(s) representing **%s** unmanaged pod(s) (%.1f%% of initial pods; summed requests: %s)",
-			formatCommaInt(int64(a.AggregatedInitialNodeRecords)),
-			formatCommaInt(int64(a.AggregatedInitialPods)),
+			schema.FormatCommaInt(int64(a.AggregatedInitialNodeRecords)),
+			schema.FormatCommaInt(int64(a.AggregatedInitialPods)),
 			100.0*float64(a.AggregatedInitialPods)/float64(a.TotalInitialPods),
 			aggResDesc,
 		))
@@ -293,7 +277,7 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 			}
 			md = append(md, fmt.Sprintf(
 				"| `%d` | %s | **%s** | %.1f%% |",
-				idx+1, profStr, formatCommaInt(int64(item.Count)), 100.0*float64(item.Count)/float64(a.TotalInitialPods),
+				idx+1, profStr, schema.FormatCommaInt(int64(item.Count)), 100.0*float64(item.Count)/float64(a.TotalInitialPods),
 			))
 		}
 		md = append(md, "")
@@ -302,5 +286,3 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 	}
 	return md
 }
-
-// RenderScenarioReadme renders a full scenario README.md document from a precomputed ScenarioAnalysis.

@@ -17,6 +17,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,7 +47,7 @@ type t0Link struct {
 }
 
 func (l *t0Link) Namespace() string    { return l.Link.ManagerIWL.Namespace }
-func (l *t0Link) WorkloadName() string { return metaName(l.MgrWorkload) }
+func (l *t0Link) WorkloadName() string { return schema.MetaName(l.MgrWorkload) }
 func (l *t0Link) IsFinite() bool       { return iwlIsFinite(l.Link.SourceIWL(), l.MgrParent) }
 
 func rfc3339FromEpoch(epoch float64) string {
@@ -189,7 +190,7 @@ func buildWorkerT0Parent(item *t0Link) map[string]any {
 	if wIWL != nil && len(wIWL.RawParentManifest) > 0 {
 		wRaw = wIWL.RawParentManifest
 	}
-	useWorkerRaw := wRaw != nil && asString(wRaw["kind"]) == item.Kind && (metaName(wRaw) == "" || metaName(wRaw) == item.Name)
+	useWorkerRaw := wRaw != nil && asString(wRaw["kind"]) == item.Kind && (schema.MetaName(wRaw) == "" || schema.MetaName(wRaw) == item.Name)
 	var doc map[string]any
 	if useWorkerRaw {
 		doc = deepCopyMap(wRaw)
@@ -231,15 +232,12 @@ func findOwnerWorkload(workloads []map[string]any, ownerKind, ownerName string) 
 		}
 	}
 	for _, wl := range live {
-		for _, rawRef := range asSlice(asMap(wl["metadata"])["ownerReferences"]) {
-			ref := asMap(rawRef)
-			if ref != nil && asString(ref["kind"]) == ownerKind && asString(ref["name"]) == ownerName {
-				return wl
-			}
+		if slices.Contains(schema.OwnerRefNames(wl, ownerKind), ownerName) {
+			return wl
 		}
 	}
 	for _, wl := range live {
-		if WorkloadNameMatchesOwner(metaName(wl), ownerKind, ownerName) {
+		if WorkloadNameMatchesOwner(schema.MetaName(wl), ownerKind, ownerName) {
 			return wl
 		}
 	}
@@ -261,71 +259,37 @@ func podBelongsToParent(podMeta map[string]any, kind, parentName, workloadName s
 }
 
 func preAdmittedStatus(clusterQueue string, psas []map[string]any, ts, role string) map[string]any {
-	cond := func(condType, reason, msg string) map[string]any {
-		return map[string]any{
-			"type":               condType,
-			"status":             "True",
-			"reason":             reason,
-			"message":            msg,
-			"lastTransitionTime": ts,
-			"observedGeneration": 1,
-		}
-	}
 	psaAny := make([]any, len(psas))
 	for i, p := range psas {
 		psaAny[i] = deepCopyMap(p)
 	}
-	admittedMsg := fmt.Sprintf("Pre-admitted MultiKueue %s initial workload at t0", role)
-	return map[string]any{
-		"admission": map[string]any{
-			"clusterQueue":      clusterQueue,
-			"podSetAssignments": psaAny,
-		},
-		"conditions": []any{
-			cond("QuotaReserved", "QuotaReserved", admittedMsg),
-			cond("Admitted", "Admitted", admittedMsg),
-			cond("PodsReady", "Started", "All pods reached readiness and the workload is running"),
-		},
-	}
+	return buildPreAdmittedWorkloadStatus(
+		clusterQueue, psaAny, ts,
+		fmt.Sprintf("Pre-admitted MultiKueue %s initial workload at t0", role),
+		nil, "",
+	)
 }
 
 func dispatchedStatus(worker string, admissionChecks []string, clusterQueue string, psas []map[string]any, ts string) map[string]any {
-	st := preAdmittedStatus(clusterQueue, psas, ts, "manager")
-	st["clusterName"] = worker
-	acList := make([]any, 0, len(admissionChecks))
-	for _, check := range admissionChecks {
-		acList = append(acList, map[string]any{
-			"name":               check,
-			"state":              "Ready",
-			"lastTransitionTime": ts,
-			"message":            fmt.Sprintf("The workload was admitted on %q", worker),
-		})
+	psaAny := make([]any, len(psas))
+	for i, p := range psas {
+		psaAny[i] = deepCopyMap(p)
 	}
-	st["admissionChecks"] = acList
+	st := buildPreAdmittedWorkloadStatus(
+		clusterQueue, psaAny, ts,
+		"Pre-admitted MultiKueue manager initial workload at t0",
+		admissionChecks,
+		fmt.Sprintf("The workload was admitted on %q", worker),
+	)
+	st["clusterName"] = worker
+	if _, ok := st["admissionChecks"]; !ok {
+		st["admissionChecks"] = []any{}
+	}
 	return st
 }
 
 func cqAdmissionChecks(cqDoc map[string]any, defaultCheck string) []string {
-	spec := asMap(cqDoc["spec"])
-	var checks []string
-	for _, key := range []string{"admissionChecksStrategy", "admissionCheckStrategy"} {
-		if acs := asMap(spec[key]); acs != nil {
-			for _, rawE := range asSlice(acs["admissionChecks"]) {
-				if name := asString(asMap(rawE)["name"]); name != "" {
-					checks = append(checks, name)
-				}
-			}
-		}
-		if len(checks) > 0 {
-			return checks
-		}
-	}
-	for _, rawC := range asSlice(spec["admissionChecks"]) {
-		if c := asString(rawC); c != "" {
-			checks = append(checks, c)
-		}
-	}
-	if len(checks) > 0 {
+	if checks := CQApplicableAdmissionChecks(cqDoc, nil); len(checks) > 0 {
 		return checks
 	}
 	if defaultCheck != "" {
@@ -384,7 +348,9 @@ func waitForMgrWorkloads(ctx context.Context, client *k8sclient.ChamberClient, i
 			}
 			return fmt.Errorf("timed out waiting for management t0 Workloads to be created: %v", missing)
 		}
-		time.Sleep(150 * time.Millisecond)
+		if err := schema.SleepContext(ctx, 150*time.Millisecond); err != nil {
+			return err
+		}
 	}
 }
 
@@ -409,7 +375,7 @@ func waitForMgrStandalonePods(ctx context.Context, client *k8sclient.ChamberClie
 		still := 0
 		for _, it := range missing {
 			for _, p := range podsByNS[it.Namespace()] {
-				if metaName(p) == it.Name && asMap(p["metadata"])["deletionTimestamp"] == nil {
+				if schema.MetaName(p) == it.Name && asMap(p["metadata"])["deletionTimestamp"] == nil {
 					it.MgrPod = p
 					break
 				}
@@ -430,7 +396,9 @@ func waitForMgrStandalonePods(ctx context.Context, client *k8sclient.ChamberClie
 			}
 			return fmt.Errorf("timed out fetching management standalone t0 Pod(s) for SA mount sync: %v", names)
 		}
-		time.Sleep(150 * time.Millisecond)
+		if err := schema.SleepContext(ctx, 150*time.Millisecond); err != nil {
+			return err
+		}
 	}
 }
 
@@ -476,7 +444,7 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 			wlIdx := make(map[[2]string]map[string]any)
 			for ns, list := range wlsByNS {
 				for _, w := range list {
-					if n := metaName(w); n != "" && asMap(w["metadata"])["deletionTimestamp"] == nil {
+					if n := schema.MetaName(w); n != "" && asMap(w["metadata"])["deletionTimestamp"] == nil {
 						wlIdx[[2]string{ns, n}] = w
 					}
 				}
@@ -486,12 +454,8 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 					continue
 				}
 				if wl := wlIdx[[2]string{it.Namespace(), it.WorkloadName()}]; wl != nil {
-					for _, rawRef := range asSlice(asMap(wl["metadata"])["ownerReferences"]) {
-						ref := asMap(rawRef)
-						if ref != nil && asString(ref["kind"]) == it.Kind && asString(ref["name"]) == it.WorkerParentName {
-							adopted[pos] = true
-							break
-						}
+					if slices.Contains(schema.OwnerRefNames(wl, it.Kind), it.WorkerParentName) {
+						adopted[pos] = true
 					}
 				}
 			}
@@ -528,7 +492,9 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 			}
 			return nil, fmt.Errorf("worker '%s' timed out bootstrapping prebuilt MultiKueue t0 workloads (adopted %d/%d); incomplete: %v", wName, len(adopted), len(items), short)
 		}
-		time.Sleep(150 * time.Millisecond)
+		if err := schema.SleepContext(ctx, 150*time.Millisecond); err != nil {
+			return nil, err
+		}
 	}
 }
 

@@ -70,28 +70,7 @@ func finalizeWorkflowIncarnations(
 
 			if isWorkerMultiKueueCopy(inc.MultiKueueOrigin, inc.PrebuiltWorkloadName, inc.MultiKueueOriginUID, info, opts.IsMultiKueueWorker) {
 				if inc.FirstSeenState != "NotAdmitted" {
-					admittedCandidates = append(admittedCandidates, &admittedInitialCandidate{
-						Namespace:            inc.NS,
-						OrigNamespace:        inc.OrigNS,
-						Kind:                 inc.Kind,
-						Name:                 inc.Name,
-						LocalQueueName:       inc.LQName,
-						RawObj:               inc.RawObj,
-						ExecInfo:             info,
-						FromWorkflowsJSON:    true,
-						MemberObjs:           orderedMembers,
-						FirstSeenEpoch:       inc.FirstSeenEpoch,
-						CreationEpoch:        inc.CreationEpoch,
-						DeletedEpoch:         inc.DeletedEpoch,
-						DeletedTSStr:         inc.DeletedTSStr,
-						IncarnationIndex:     inc.IncID,
-						ReadyReplicas:        inc.ReadyReplicas,
-						AssignedClusterName:  inc.AssignedClusterName,
-						MultiKueueOrigin:     inc.MultiKueueOrigin,
-						MultiKueueOriginUID:  inc.MultiKueueOriginUID,
-						PrebuiltWorkloadName: inc.PrebuiltWorkloadName,
-						ScrapedWorkloadName:  inc.ScrapedWorkloadName,
-					})
+					admittedCandidates = append(admittedCandidates, newAdmittedCandidateFromInc(inc, info, orderedMembers))
 				} else {
 					suppressedWorkerMKKeys[schema.NamespaceNameKey{Namespace: inc.NS, Name: inc.Name}] = true
 					addSuppressedMKName(inc.NS, inc.Name)
@@ -175,12 +154,12 @@ func finalizeWorkflowIncarnations(
 				if info != nil && len(candIntEpochs) > 0 {
 					preemptEpoch := candIntEpochs[0]
 					preemptFromExecIndex = true
-					existingPodAnn, hasExplicitPodAnn := extractExistingPodExecSeconds(inc.RawObj)
+					existingPodAnn, hasExplicitPodAnn := schema.ExtractExistingPodExecSeconds(inc.RawObj)
 					fallbackDur := opts.DefaultExecSec
 					if hasExplicitPodAnn && existingPodAnn > 0 {
 						fallbackDur = existingPodAnn
 					}
-					wfTrueDur, wfMult := extractWorkflowTrueDurationAndMultiplier(inc.RawObj)
+					wfTrueDur, wfMult := schema.ExtractWorkflowTrueDurationAndMultiplier(inc.RawObj)
 					rawDur, err := info.ResolvedDurationSec(fallbackDur, &schema.ResolveDurationOptions{
 						InterruptedDurationMultiplier: opts.InterruptedDurationMultiplier,
 						InterruptedDurationOverride:   opts.InterruptedDurationOverride,
@@ -232,31 +211,11 @@ func finalizeWorkflowIncarnations(
 			}
 
 			if inc.FirstSeenState != "NotAdmitted" {
-				admittedCandidates = append(admittedCandidates, &admittedInitialCandidate{
-					Namespace:                inc.NS,
-					OrigNamespace:            inc.OrigNS,
-					Kind:                     inc.Kind,
-					Name:                     inc.Name,
-					LocalQueueName:           inc.LQName,
-					RawObj:                   inc.RawObj,
-					ExecInfo:                 info,
-					PreemptItem:              inc.ScheduledItem,
-					FromWorkflowsJSON:        true,
-					MemberObjs:               orderedMembers,
-					FirstSeenEpoch:           inc.FirstSeenEpoch,
-					CreationEpoch:            inc.CreationEpoch,
-					DeletedEpoch:             inc.DeletedEpoch,
-					DeletedTSStr:             inc.DeletedTSStr,
-					IncarnationIndex:         inc.IncID,
-					ReadyReplicas:            inc.ReadyReplicas,
-					AssignedClusterName:      inc.AssignedClusterName,
-					MultiKueueOrigin:         inc.MultiKueueOrigin,
-					MultiKueueOriginUID:      inc.MultiKueueOriginUID,
-					PrebuiltWorkloadName:     inc.PrebuiltWorkloadName,
-					ScrapedWorkloadName:      inc.ScrapedWorkloadName,
-					PreemptItemFromExecIndex: preemptFromExecIndex,
-					NotAdmittedEpoch:         inc.NotAdmittedEpoch,
-				})
+				cand := newAdmittedCandidateFromInc(inc, info, orderedMembers)
+				cand.PreemptItem = inc.ScheduledItem
+				cand.PreemptItemFromExecIndex = preemptFromExecIndex
+				cand.NotAdmittedEpoch = inc.NotAdmittedEpoch
+				admittedCandidates = append(admittedCandidates, cand)
 			}
 
 			hasLaterIncarnation := (inc.IncID + 1) < len(incs)
@@ -350,18 +309,8 @@ func finalizeWorkflowIncarnations(
 	}
 
 	sortScheduledWorkflows(allScheduledItems)
-	sort.Slice(scheduledUpdates, func(i, j int) bool {
-		if scheduledUpdates[i].TargetWallOffsetSec != scheduledUpdates[j].TargetWallOffsetSec {
-			return scheduledUpdates[i].TargetWallOffsetSec < scheduledUpdates[j].TargetWallOffsetSec
-		}
-		return scheduledUpdates[i].Seq < scheduledUpdates[j].Seq
-	})
-	sort.Slice(scheduledDeletions, func(i, j int) bool {
-		if scheduledDeletions[i].TargetWallOffsetSec != scheduledDeletions[j].TargetWallOffsetSec {
-			return scheduledDeletions[i].TargetWallOffsetSec < scheduledDeletions[j].TargetWallOffsetSec
-		}
-		return scheduledDeletions[i].Seq < scheduledDeletions[j].Seq
-	})
+	sort.Slice(scheduledUpdates, func(i, j int) bool { return lessScheduledUpdate(scheduledUpdates[i], scheduledUpdates[j]) })
+	sort.Slice(scheduledDeletions, func(i, j int) bool { return lessScheduledDeletion(scheduledDeletions[i], scheduledDeletions[j]) })
 
 	return &scheduleWorkflowsResult{
 		ScheduledWorkflows:          allScheduledItems,
@@ -373,4 +322,29 @@ func finalizeWorkflowIncarnations(
 		SuppressedWorkerMKKeys:      suppressedWorkerMKKeys,
 		SuppressedWorkerMKNamesByNS: suppressedWorkerMKNamesByNS,
 	}, nil
+}
+
+func newAdmittedCandidateFromInc(inc *workflowIncarnation, info *schema.WorkloadExecutionInfo, orderedMembers []map[string]any) *admittedInitialCandidate {
+	return &admittedInitialCandidate{
+		Namespace:            inc.NS,
+		OrigNamespace:        inc.OrigNS,
+		Kind:                 inc.Kind,
+		Name:                 inc.Name,
+		LocalQueueName:       inc.LQName,
+		RawObj:               inc.RawObj,
+		ExecInfo:             info,
+		FromWorkflowsJSON:    true,
+		MemberObjs:           orderedMembers,
+		FirstSeenEpoch:       inc.FirstSeenEpoch,
+		CreationEpoch:        inc.CreationEpoch,
+		DeletedEpoch:         inc.DeletedEpoch,
+		DeletedTSStr:         inc.DeletedTSStr,
+		IncarnationIndex:     inc.IncID,
+		ReadyReplicas:        inc.ReadyReplicas,
+		AssignedClusterName:  inc.AssignedClusterName,
+		MultiKueueOrigin:     inc.MultiKueueOrigin,
+		MultiKueueOriginUID:  inc.MultiKueueOriginUID,
+		PrebuiltWorkloadName: inc.PrebuiltWorkloadName,
+		ScrapedWorkloadName:  inc.ScrapedWorkloadName,
+	}
 }

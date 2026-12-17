@@ -17,10 +17,8 @@ package chamber
 import (
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -53,8 +51,8 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 	if doc == nil {
 		return nil, fmt.Errorf("%s: expected object map for Kueue Configuration", sourceDesc)
 	}
-	apiVer := strVal(doc["apiVersion"])
-	kind := strVal(doc["kind"])
+	apiVer := schema.AnyToString(doc["apiVersion"])
+	kind := schema.AnyToString(doc["kind"])
 	if kind != "Configuration" || (apiVer != "config.kueue.x-k8s.io/v1beta2" && apiVer != "config.kueue.x-k8s.io/v1beta1") {
 		return nil, fmt.Errorf(
 			"%s: expected apiVersion 'config.kueue.x-k8s.io/v1beta2' (or v1beta1) and kind 'Configuration', got (%q, %q)",
@@ -65,12 +63,12 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 	fsEnabled := false
 	fsStrategies := slices.Clone(schema.DefaultFairSharingPreemptionStrategies)
 	if fsRaw, exists := doc["fairSharing"]; exists && fsRaw != nil {
-		fsMap := mapVal(fsRaw)
+		fsMap := schema.AsMap(fsRaw)
 		if fsMap == nil {
 			return nil, fmt.Errorf("%s: fairSharing must be a mapping or null, got %T", sourceDesc, fsRaw)
 		}
 		if enVal, hasEn := fsMap["enable"]; hasEn {
-			if b, ok := boolVal(enVal); ok && !b {
+			if b, ok := schema.AsBool(enVal); ok && !b {
 				fsEnabled = false
 			} else {
 				fsEnabled = true
@@ -80,7 +78,7 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 		}
 		if fsEnabled {
 			if rawStrats, hasStrats := fsMap["preemptionStrategies"]; hasStrats {
-				stratSlice := sliceVal(rawStrats)
+				stratSlice := schema.AsSlice(rawStrats)
 				if stratSlice == nil {
 					if s, ok := rawStrats.(string); ok {
 						parsed, err := ParseFairSharingStrategiesArg(s, sourceDesc+" fairSharing.preemptionStrategies")
@@ -94,7 +92,7 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 				} else {
 					rawStrs := make([]string, 0, len(stratSlice))
 					for _, item := range stratSlice {
-						rawStrs = append(rawStrs, strVal(item))
+						rawStrs = append(rawStrs, schema.AnyToString(item))
 					}
 					parsed, err := ParseFairSharingStrategies(rawStrs, sourceDesc+" fairSharing.preemptionStrategies")
 					if err != nil {
@@ -108,7 +106,7 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 
 	var afsRaw map[string]any
 	if raw, exists := doc["admissionFairSharing"]; exists && raw != nil {
-		m := mapVal(raw)
+		m := schema.AsMap(raw)
 		if m == nil {
 			return nil, fmt.Errorf("%s: admissionFairSharing must be a mapping or null, got %T", sourceDesc, raw)
 		}
@@ -119,18 +117,18 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 			return nil, err
 		}
 		if len(m) > 0 {
-			afsRaw = deepCopyMap(m)
+			afsRaw = schema.DeepCopyMap(m)
 		}
 	}
 
 	fgParsed := make(map[string]bool)
 	if rawFG, exists := doc["featureGates"]; exists && rawFG != nil {
-		m := mapVal(rawFG)
+		m := schema.AsMap(rawFG)
 		if m == nil {
 			return nil, fmt.Errorf("%s: featureGates must be a mapping of bools", sourceDesc)
 		}
 		for k, v := range m {
-			b, ok := boolVal(v)
+			b, ok := schema.AsBool(v)
 			if !ok {
 				return nil, fmt.Errorf("%s: featureGates[%q] must be a boolean, got %v", sourceDesc, k, v)
 			}
@@ -140,12 +138,12 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 
 	var wfprClean map[string]any
 	if rawWFPR, exists := doc["waitForPodsReady"]; exists && rawWFPR != nil {
-		m := mapVal(rawWFPR)
+		m := schema.AsMap(rawWFPR)
 		if m == nil {
 			return nil, fmt.Errorf("%s: waitForPodsReady must be a mapping or null, got %T", sourceDesc, rawWFPR)
 		}
 		if enVal, hasEn := m["enable"]; hasEn {
-			if b, ok := boolVal(enVal); ok && !b {
+			if b, ok := schema.AsBool(enVal); ok && !b {
 				if val, present := fgParsed["DisableWaitForPodsReady"]; present && !val {
 					return nil, fmt.Errorf("%s: waitForPodsReady.enable=false conflicts with featureGates.DisableWaitForPodsReady=false", sourceDesc)
 				}
@@ -162,14 +160,14 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 		}
 		var reqStrat map[string]any
 		if rawReq, hasReq := wfprClean["requeuingStrategy"]; hasReq && rawReq != nil {
-			reqStrat = mapVal(rawReq)
+			reqStrat = schema.AsMap(rawReq)
 			if reqStrat == nil {
 				return nil, fmt.Errorf("%s: waitForPodsReady.requeuingStrategy must be a mapping", sourceDesc)
 			}
 		}
 		var blockAdm *bool
 		if rawBA, hasBA := wfprClean["blockAdmission"]; hasBA && rawBA != nil {
-			b, ok := boolVal(rawBA)
+			b, ok := schema.AsBool(rawBA)
 			if !ok {
 				return nil, fmt.Errorf("%s: waitForPodsReady.blockAdmission must be a boolean", sourceDesc)
 			}
@@ -181,7 +179,7 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 				if _, isBool := rawBLC.(bool); isBool {
 					return nil, fmt.Errorf("%s: waitForPodsReady.requeuingStrategy.backoffLimitCount must be an integer", sourceDesc)
 				}
-				iv, ok := intVal(rawBLC)
+				iv, ok := exactInt(rawBLC)
 				if !ok {
 					return nil, fmt.Errorf("%s: waitForPodsReady.requeuingStrategy.backoffLimitCount must be an integer", sourceDesc)
 				}
@@ -192,7 +190,7 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 		var reqTS string
 		var rawBB, rawBM any
 		if reqStrat != nil {
-			reqTS = strVal(reqStrat["timestamp"])
+			reqTS = schema.AnyToString(reqStrat["timestamp"])
 			rawBB = reqStrat["backoffBaseSeconds"]
 			rawBM = reqStrat["backoffMaxSeconds"]
 		}
@@ -229,18 +227,18 @@ afterWFPR:
 
 	var resBlock map[string]any
 	if rawRes, exists := doc["resources"]; exists && rawRes != nil {
-		m := mapVal(rawRes)
+		m := schema.AsMap(rawRes)
 		if m == nil {
 			return nil, fmt.Errorf("%s: resources must be a mapping or null", sourceDesc)
 		}
 		if len(m) > 0 {
-			resBlock = deepCopyMap(m)
+			resBlock = schema.DeepCopyMap(m)
 		}
 	}
 
 	var mjwqn *bool
 	if rawMJ, exists := doc["manageJobsWithoutQueueName"]; exists && rawMJ != nil {
-		b, ok := boolVal(rawMJ)
+		b, ok := schema.AsBool(rawMJ)
 		if !ok {
 			return nil, fmt.Errorf("%s: manageJobsWithoutQueueName must be a boolean", sourceDesc)
 		}
@@ -249,7 +247,7 @@ afterWFPR:
 
 	var mkRaw map[string]any
 	if rawMK, exists := doc["multiKueue"]; exists && rawMK != nil {
-		m := mapVal(rawMK)
+		m := schema.AsMap(rawMK)
 		if m == nil {
 			return nil, fmt.Errorf("%s: multiKueue must be a mapping or null", sourceDesc)
 		}
@@ -260,7 +258,7 @@ afterWFPR:
 			return nil, err
 		}
 		if len(m) > 0 {
-			mkRaw = deepCopyMap(m)
+			mkRaw = schema.DeepCopyMap(m)
 		}
 	}
 
@@ -275,7 +273,7 @@ afterWFPR:
 		FeatureGateWarnings:        fgWarnings,
 		ResourcesBlock:             resBlock,
 		ManageJobsWithoutQueueName: mjwqn,
-		RawDoc:                     deepCopyMap(doc),
+		RawDoc:                     schema.DeepCopyMap(doc),
 	}, nil
 }
 
@@ -303,6 +301,19 @@ type RenderKueueControllerConfigOptions struct {
 	IntegrationsFrameworks     []string
 }
 
+func setOrDeleteYAMLSection(cfgNode *yaml.Node, key string, section map[string]any) error {
+	mappingDelete(cfgNode, key)
+	if len(section) == 0 {
+		return nil
+	}
+	node, err := encodeValueToNode(section)
+	if err != nil {
+		return err
+	}
+	mappingSet(cfgNode, key, node)
+	return nil
+}
+
 // RenderKueueControllerConfig renders `<baseDst>/config/controller_manager_config.yaml`
 // in a single structured YAML pass preserving sibling keys (e.g. integrations.podOptions),
 // extra YAML documents, leading Apache comment headers, and keeping internalCertManagement at bottom.
@@ -325,235 +336,107 @@ func RenderKueueControllerConfig(
 	}
 
 	cfgYAMLPath := filepath.Join(baseDst, "config", "controller_manager_config.yaml")
-	rawBytes, err := os.ReadFile(cfgYAMLPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", sanitizedFG, warnings, nil
+	rendered, err = mutateYAMLFile(cfgYAMLPath, true, "", func(docs []*yaml.Node) ([]*yaml.Node, bool, error) {
+		if len(docs) == 0 {
+			docs = []*yaml.Node{{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}}}
 		}
-		return "", nil, warnings, fmt.Errorf("read %q: %w", cfgYAMLPath, err)
-	}
-	rawText := string(rawBytes)
-	header := LeadingYAMLHeader(rawText)
 
-	docs, err := decodeYAMLNodeDocs(rawText)
-	if err != nil {
-		return "", nil, warnings, fmt.Errorf("parse %q: %w", cfgYAMLPath, err)
-	}
-	if len(docs) == 0 {
-		docs = []*yaml.Node{{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}}}
-	}
-
-	targetIdx := 0
-	for i, d := range docs {
-		root := unwrapDocNode(d)
-		if root != nil && root.Kind == yaml.MappingNode {
-			if kNode, idx := mappingGet(root, "kind"); idx >= 0 && kNode.Value == "Configuration" {
-				targetIdx = i
-				break
-			}
-		}
-	}
-
-	cfgNode := unwrapDocNode(docs[targetIdx])
-	if cfgNode == nil || cfgNode.Kind != yaml.MappingNode {
-		cfgNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		docs[targetIdx] = &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{cfgNode}}
-	}
-
-	// Keep internalCertManagement at the bottom if present, matching the default file layout.
-	internalCertNode, hasInternalCert := mappingDelete(cfgNode, "internalCertManagement")
-
-	if opts.EnableFairSharing != nil {
-		mappingDelete(cfgNode, "fairSharing")
-		if *opts.EnableFairSharing {
-			resolvedStrats, stratErr := ParseFairSharingStrategies(opts.FairSharingStrategies, "fairSharing.preemptionStrategies")
-			if stratErr != nil {
-				return "", nil, warnings, stratErr
-			}
-			fsNode, encErr := encodeValueToNode(map[string]any{"preemptionStrategies": resolvedStrats})
-			if encErr != nil {
-				return "", nil, warnings, encErr
-			}
-			mappingSet(cfgNode, "fairSharing", fsNode)
-		}
-	}
-
-	if opts.SetAFS {
-		mappingDelete(cfgNode, "admissionFairSharing")
-		if afsMap := opts.AFSConfig.ToKueueMap(); len(afsMap) > 0 {
-			afsNode, encErr := encodeValueToNode(afsMap)
-			if encErr != nil {
-				return "", nil, warnings, encErr
-			}
-			mappingSet(cfgNode, "admissionFairSharing", afsNode)
-		}
-	}
-
-	if opts.SetWFPR {
-		mappingDelete(cfgNode, "waitForPodsReady")
-		if wfprMap := opts.WFPRConfig.ToKueueMap(); len(wfprMap) > 0 {
-			wfprNode, encErr := encodeValueToNode(wfprMap)
-			if encErr != nil {
-				return "", nil, warnings, encErr
-			}
-			mappingSet(cfgNode, "waitForPodsReady", wfprNode)
-		}
-	}
-
-	if opts.SetMultiKueue {
-		mappingDelete(cfgNode, "multiKueue")
-		if mkMap := opts.MultiKueueConfig.ToKueueMap(); len(mkMap) > 0 {
-			mkNode, encErr := encodeValueToNode(mkMap)
-			if encErr != nil {
-				return "", nil, warnings, encErr
-			}
-			mappingSet(cfgNode, "multiKueue", mkNode)
-		}
-	}
-
-	if opts.SetFeatureGates {
-		mappingDelete(cfgNode, "featureGates")
-		if len(sanitizedFG) > 0 {
-			fgMapNode := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			keys := make([]string, 0, len(sanitizedFG))
-			for k := range sanitizedFG {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				vStr := "false"
-				if sanitizedFG[k] {
-					vStr = "true"
+		targetIdx := 0
+		for i, d := range docs {
+			root := unwrapDocNode(d)
+			if root != nil && root.Kind == yaml.MappingNode {
+				if kNode, idx := mappingGet(root, "kind"); idx >= 0 && kNode.Value == "Configuration" {
+					targetIdx = i
+					break
 				}
-				fgMapNode.Content = append(fgMapNode.Content,
-					&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k},
-					&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: vStr},
-				)
-			}
-			mappingSet(cfgNode, "featureGates", fgMapNode)
-		}
-	}
-
-	if opts.SetResources {
-		mappingDelete(cfgNode, "resources")
-		if len(opts.ResourcesBlock) > 0 {
-			resNode, encErr := encodeValueToNode(opts.ResourcesBlock)
-			if encErr != nil {
-				return "", nil, warnings, encErr
-			}
-			mappingSet(cfgNode, "resources", resNode)
-		}
-	}
-
-	if opts.SetManageJobsWithoutQueue {
-		mappingDelete(cfgNode, "manageJobsWithoutQueueName")
-		if opts.ManageJobsWithoutQueueName != nil {
-			vStr := "false"
-			if *opts.ManageJobsWithoutQueueName {
-				vStr = "true"
-			}
-			mappingSet(cfgNode, "manageJobsWithoutQueueName", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: vStr})
-		}
-	}
-
-	if len(opts.IntegrationsFrameworks) > 0 {
-		cleanFws := make([]string, 0, len(opts.IntegrationsFrameworks))
-		for _, fw := range opts.IntegrationsFrameworks {
-			if s := strings.TrimSpace(fw); s != "" {
-				cleanFws = append(cleanFws, s)
 			}
 		}
-		if len(cleanFws) > 0 {
-			intNode := mappingEnsureMap(cfgNode, "integrations")
-			fwSeq, encErr := encodeValueToNode(cleanFws)
-			if encErr != nil {
-				return "", nil, warnings, encErr
-			}
-			mappingSet(intNode, "frameworks", fwSeq)
+
+		cfgNode := unwrapDocNode(docs[targetIdx])
+		if cfgNode == nil || cfgNode.Kind != yaml.MappingNode {
+			cfgNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			docs[targetIdx] = &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{cfgNode}}
 		}
-	}
 
-	if hasInternalCert {
-		mappingSet(cfgNode, "internalCertManagement", internalCertNode)
-	}
+		// Keep internalCertManagement at the bottom if present, matching the default file layout.
+		internalCertNode, hasInternalCert := mappingDelete(cfgNode, "internalCertManagement")
 
-	body, err := encodeYAMLNodeDocs(docs)
+		if opts.EnableFairSharing != nil {
+			var fsMap map[string]any
+			if *opts.EnableFairSharing {
+				resolvedStrats, stratErr := ParseFairSharingStrategies(opts.FairSharingStrategies, "fairSharing.preemptionStrategies")
+				if stratErr != nil {
+					return nil, false, stratErr
+				}
+				fsMap = map[string]any{"preemptionStrategies": resolvedStrats}
+			}
+			if err := setOrDeleteYAMLSection(cfgNode, "fairSharing", fsMap); err != nil {
+				return nil, false, err
+			}
+		}
+		if opts.SetAFS {
+			if err := setOrDeleteYAMLSection(cfgNode, "admissionFairSharing", opts.AFSConfig.ToKueueMap()); err != nil {
+				return nil, false, err
+			}
+		}
+		if opts.SetWFPR {
+			if err := setOrDeleteYAMLSection(cfgNode, "waitForPodsReady", opts.WFPRConfig.ToKueueMap()); err != nil {
+				return nil, false, err
+			}
+		}
+		if opts.SetMultiKueue {
+			if err := setOrDeleteYAMLSection(cfgNode, "multiKueue", opts.MultiKueueConfig.ToKueueMap()); err != nil {
+				return nil, false, err
+			}
+		}
+		if opts.SetFeatureGates {
+			mappingDelete(cfgNode, "featureGates")
+			if len(sanitizedFG) > 0 {
+				fgMapNode := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+				for _, k := range schema.SortedKeys(sanitizedFG) {
+					fgMapNode.Content = append(fgMapNode.Content,
+						scalarStrNode(k),
+						scalarBoolNode(sanitizedFG[k]),
+					)
+				}
+				mappingSet(cfgNode, "featureGates", fgMapNode)
+			}
+		}
+		if opts.SetResources {
+			if err := setOrDeleteYAMLSection(cfgNode, "resources", opts.ResourcesBlock); err != nil {
+				return nil, false, err
+			}
+		}
+		if opts.SetManageJobsWithoutQueue {
+			mappingDelete(cfgNode, "manageJobsWithoutQueueName")
+			if opts.ManageJobsWithoutQueueName != nil {
+				mappingSet(cfgNode, "manageJobsWithoutQueueName", scalarBoolNode(*opts.ManageJobsWithoutQueueName))
+			}
+		}
+		if len(opts.IntegrationsFrameworks) > 0 {
+			cleanFws := make([]string, 0, len(opts.IntegrationsFrameworks))
+			for _, fw := range opts.IntegrationsFrameworks {
+				if s := strings.TrimSpace(fw); s != "" {
+					cleanFws = append(cleanFws, s)
+				}
+			}
+			if len(cleanFws) > 0 {
+				intNode := mappingEnsureMap(cfgNode, "integrations")
+				fwSeq, encErr := encodeValueToNode(cleanFws)
+				if encErr != nil {
+					return nil, false, encErr
+				}
+				mappingSet(intNode, "frameworks", fwSeq)
+			}
+		}
+
+		if hasInternalCert {
+			mappingSet(cfgNode, "internalCertManagement", internalCertNode)
+		}
+		return docs, true, nil
+	})
 	if err != nil {
-		return "", nil, warnings, fmt.Errorf("encode %q: %w", cfgYAMLPath, err)
-	}
-	rendered = header + body
-	if err := os.WriteFile(cfgYAMLPath, []byte(rendered), 0o644); err != nil {
-		return "", nil, warnings, fmt.Errorf("write %q: %w", cfgYAMLPath, err)
+		return "", nil, warnings, err
 	}
 	return rendered, sanitizedFG, warnings, nil
-}
-
-// PatchKueueFairSharingConfig enables or disables fairSharing in controller_manager_config.yaml.
-func PatchKueueFairSharingConfig(baseDst string, enableFairSharing bool, strategies []string) error {
-	_, _, _, err := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
-		EnableFairSharing:     &enableFairSharing,
-		FairSharingStrategies: strategies,
-	})
-	return err
-}
-
-// PatchKueueFeatureGatesConfig sanitizes and writes featureGates in controller_manager_config.yaml.
-func PatchKueueFeatureGatesConfig(baseDst string, featureGates map[string]bool, kueueBuildDir string, allowUnknown, emitWarnings bool) (map[string]bool, error) {
-	_, sanitized, _, err := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
-		SetFeatureGates:          true,
-		FeatureGates:             featureGates,
-		KueueBuildDir:            kueueBuildDir,
-		AllowUnknownFeatureGates: allowUnknown,
-		EmitFeatureGateWarnings:  emitWarnings,
-	})
-	return sanitized, err
-}
-
-// PatchKueueIntegrationsFrameworksConfig replaces integrations.frameworks preserving sibling keys.
-func PatchKueueIntegrationsFrameworksConfig(baseDst string, frameworks []string) error {
-	if len(frameworks) == 0 {
-		return nil
-	}
-	_, _, _, err := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
-		IntegrationsFrameworks: frameworks,
-	})
-	return err
-}
-
-// PatchKueueAdmissionFairSharingConfig configures or removes admissionFairSharing in controller_manager_config.yaml.
-func PatchKueueAdmissionFairSharingConfig(baseDst string, afsCfg *AdmissionFairSharingConfig) error {
-	_, _, _, err := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
-		SetAFS:    true,
-		AFSConfig: afsCfg,
-	})
-	return err
-}
-
-// PatchKueueWaitForPodsReadyConfig configures or removes waitForPodsReady in controller_manager_config.yaml.
-func PatchKueueWaitForPodsReadyConfig(baseDst string, wfprCfg *WaitForPodsReadyConfig) error {
-	_, _, _, err := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
-		SetWFPR:    true,
-		WFPRConfig: wfprCfg,
-	})
-	return err
-}
-
-// PatchKueueMultiKueueConfig configures or removes multiKueue in controller_manager_config.yaml.
-func PatchKueueMultiKueueConfig(baseDst string, mkCfg *MultiKueueConfigSettings) error {
-	_, _, _, err := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
-		SetMultiKueue:    true,
-		MultiKueueConfig: mkCfg,
-	})
-	return err
-}
-
-// PatchKueueExtraConfigurationFields configures resources and manageJobsWithoutQueueName in controller_manager_config.yaml.
-func PatchKueueExtraConfigurationFields(baseDst string, resourcesBlock map[string]any, manageJobsWithoutQueueName *bool) error {
-	_, _, _, err := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
-		SetResources:               true,
-		ResourcesBlock:             resourcesBlock,
-		SetManageJobsWithoutQueue:  true,
-		ManageJobsWithoutQueueName: manageJobsWithoutQueueName,
-	})
-	return err
 }

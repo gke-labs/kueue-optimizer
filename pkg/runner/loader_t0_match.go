@@ -16,6 +16,7 @@ package runner
 
 import (
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -59,25 +60,6 @@ func partitionAdmittedCandidates(
 		}
 	}
 
-	minFloat := func(s []float64) float64 {
-		m := s[0]
-		for _, v := range s[1:] {
-			if v < m {
-				m = v
-			}
-		}
-		return m
-	}
-	maxFloat := func(s []float64) float64 {
-		m := s[0]
-		for _, v := range s[1:] {
-			if v > m {
-				m = v
-			}
-		}
-		return m
-	}
-
 	jumpedPastT0 := opts.EffectiveStartEpoch > (opts.windowAnchorEpoch() + 1e-6)
 	localAnchor := max(opts.EffectiveStartEpoch, opts.windowAnchorEpoch())
 
@@ -88,7 +70,7 @@ func partitionAdmittedCandidates(
 			admittedBeforeEffStart := cand.IncarnationIndex == 0 &&
 				cand.ExecInfo != nil &&
 				len(cand.ExecInfo.AdmittedEpochs) > 0 &&
-				minFloat(cand.ExecInfo.AdmittedEpochs) < (opts.EffectiveStartEpoch-1e-6)
+				slices.Min(cand.ExecInfo.AdmittedEpochs) < (opts.EffectiveStartEpoch-1e-6)
 			admittedByT0 = !createdAfterEffStart && (cand.FirstSeenEpoch < (opts.EffectiveStartEpoch-1e-6) ||
 				admittedBeforeEffStart ||
 				(cand.CreationEpoch != nil && *cand.CreationEpoch < (opts.EffectiveStartEpoch-1e-6) &&
@@ -99,7 +81,7 @@ func partitionAdmittedCandidates(
 				(cand.IncarnationIndex == 0 &&
 					cand.ExecInfo != nil &&
 					len(cand.ExecInfo.AdmittedEpochs) > 0 &&
-					minFloat(cand.ExecInfo.AdmittedEpochs) <= (localAnchor+opts.InitialWindowSec+1e-6)))
+					slices.Min(cand.ExecInfo.AdmittedEpochs) <= (localAnchor+opts.InitialWindowSec+1e-6)))
 		}
 
 		if !admittedByT0 {
@@ -215,7 +197,7 @@ func partitionAdmittedCandidates(
 		if cand.ExecInfo != nil &&
 			cand.ExecInfo.TerminalEndEpoch != nil &&
 			*cand.ExecInfo.TerminalEndEpoch <= opts.EffectiveStartEpoch+1e-6 &&
-			!(len(cand.ExecInfo.AdmittedEpochs) > 0 && maxFloat(cand.ExecInfo.AdmittedEpochs) > *cand.ExecInfo.TerminalEndEpoch+1e-6) {
+			!(len(cand.ExecInfo.AdmittedEpochs) > 0 && slices.Max(cand.ExecInfo.AdmittedEpochs) > *cand.ExecInfo.TerminalEndEpoch+1e-6) {
 			if cand.PreemptItem != nil {
 				supersededPreemptSeqs[cand.PreemptItem.Seq] = true
 			}
@@ -247,18 +229,7 @@ func partitionAdmittedCandidates(
 
 	// Loop 2: discover t0-admitted Workloads in execution-time.json whose parent wasn't in workflows.json.
 	if execIndex != nil {
-		wlKeys := make([]schema.NamespaceNameKey, 0, len(execIndex.ByWorkloadName))
-		for k := range execIndex.ByWorkloadName {
-			wlKeys = append(wlKeys, k)
-		}
-		sort.Slice(wlKeys, func(i, j int) bool {
-			if wlKeys[i].Namespace != wlKeys[j].Namespace {
-				return wlKeys[i].Namespace < wlKeys[j].Namespace
-			}
-			return wlKeys[i].Name < wlKeys[j].Name
-		})
-
-		for _, wk := range wlKeys {
+		for _, wk := range sortedNSNameKeys(execIndex.ByWorkloadName) {
 			wInfo := execIndex.ByWorkloadName[wk]
 			origNS, wlName := wk.Namespace, wk.Name
 			effNS := origNS
@@ -284,14 +255,14 @@ func partitionAdmittedCandidates(
 				if wInfo.CreationEpoch != nil && *wInfo.CreationEpoch >= (opts.EffectiveStartEpoch-1e-6) {
 					continue
 				}
-				if len(wInfo.AdmittedEpochs) == 0 || minFloat(wInfo.AdmittedEpochs) >= (opts.EffectiveStartEpoch-1e-6) {
+				if len(wInfo.AdmittedEpochs) == 0 || slices.Min(wInfo.AdmittedEpochs) >= (opts.EffectiveStartEpoch-1e-6) {
 					continue
 				}
 			} else {
 				if wInfo.CreationEpoch != nil && *wInfo.CreationEpoch > (localAnchor+1e-6) {
 					continue
 				}
-				if len(wInfo.AdmittedEpochs) == 0 || minFloat(wInfo.AdmittedEpochs) > localAnchor+opts.InitialWindowSec {
+				if len(wInfo.AdmittedEpochs) == 0 || slices.Min(wInfo.AdmittedEpochs) > localAnchor+opts.InitialWindowSec {
 					continue
 				}
 			}
@@ -300,7 +271,7 @@ func partitionAdmittedCandidates(
 			}
 			if wInfo.TerminalEndEpoch != nil &&
 				*wInfo.TerminalEndEpoch <= opts.EffectiveStartEpoch+1e-6 &&
-				!(len(wInfo.AdmittedEpochs) > 0 && maxFloat(wInfo.AdmittedEpochs) > *wInfo.TerminalEndEpoch+1e-6) {
+				!(len(wInfo.AdmittedEpochs) > 0 && slices.Max(wInfo.AdmittedEpochs) > *wInfo.TerminalEndEpoch+1e-6) {
 				continue
 			}
 			if !wasReadmittedAfterPreStartInterruptions(wInfo, opts.EffectiveStartEpoch, nil) {
@@ -511,9 +482,8 @@ func matchInitialPodsToCandidates(
 		var allTopoKeys []string
 		seenTopoKey := map[string]bool{}
 		for _, tName := range sortedMapKeys(pi.TopologiesByName) {
-			tDoc := pi.TopologiesByName[tName]
-			for _, lvItem := range asSlice(asMap(tDoc["spec"])["levels"]) {
-				if nl := asString(asMap(lvItem)["nodeLabel"]); nl != "" && !seenTopoKey[nl] {
+			for _, nl := range extractTopologyLevels(pi.TopologiesByName[tName]) {
+				if !seenTopoKey[nl] {
 					seenTopoKey[nl] = true
 					allTopoKeys = append(allTopoKeys, nl)
 				}

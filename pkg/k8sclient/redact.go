@@ -15,17 +15,13 @@
 package k8sclient
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"regexp"
-	"sort"
 	"strings"
 
-	"go.yaml.in/yaml/v3"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -35,25 +31,7 @@ const (
 	lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 )
 
-var (
-	secretKindPattern = regexp.MustCompile(`(?:"kind"\s*:\s*"Secret"|\bkind\s*:\s*Secret\b)`)
-	k8sTopKeyOrder    = map[string]int{
-		"apiVersion": 0,
-		"kind":       1,
-		"metadata":   2,
-		"value":      3,
-		"spec":       4,
-		"status":     5,
-	}
-	k8sMetaKeyOrder = map[string]int{
-		"name":              0,
-		"namespace":         1,
-		"uid":               2,
-		"creationTimestamp": 3,
-		"labels":            4,
-		"annotations":       5,
-	}
-)
+var secretKindPattern = regexp.MustCompile(`(?:"kind"\s*:\s*"Secret"|\bkind\s*:\s*Secret\b)`)
 
 // IsSecretPath returns true if a Kubernetes REST API path targets Secrets.
 func IsSecretPath(path string) bool {
@@ -65,9 +43,9 @@ func redactSecretMap(doc map[string]any, forceSecret bool) map[string]any {
 	if doc == nil {
 		return nil
 	}
-	kind := stringFromAny(doc["kind"])
+	kind := schema.AsString(doc["kind"])
 	if kind == "List" || strings.HasSuffix(kind, "List") {
-		if items, ok := asAnySlice(doc["items"]); ok {
+		if items := schema.AsSlice(doc["items"]); items != nil {
 			itemForceSecret := forceSecret || kind == "SecretList"
 			out := maps.Clone(doc)
 			redactedItems := make([]any, len(items))
@@ -212,7 +190,7 @@ func redactTextToStructuredOrString(text string, isSecPath bool) any {
 		}
 	}
 
-	if docs, ok := tryParseYAMLMaps(stripped); ok && len(docs) > 0 {
+	if docs, err := ParseYAMLDocuments(stripped); err == nil && len(docs) > 0 {
 		redacted := make([]any, len(docs))
 		for i, d := range docs {
 			redacted[i] = redactSecretMap(d, isSecPath)
@@ -227,38 +205,6 @@ func redactTextToStructuredOrString(text string, isSecPath bool) any {
 		return redactedSecretPayload
 	}
 	return text
-}
-
-func tryParseYAMLMaps(text string) ([]map[string]any, bool) {
-	dec := yaml.NewDecoder(strings.NewReader(text))
-	var docs []map[string]any
-	for {
-		var node yaml.Node
-		err := dec.Decode(&node)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, false
-		}
-		if node.Kind == 0 {
-			continue
-		}
-		var raw any
-		if err := node.Decode(&raw); err != nil {
-			return nil, false
-		}
-		if raw == nil {
-			continue
-		}
-		norm := normalizeYAMLValue(raw)
-		m, ok := norm.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		docs = append(docs, m)
-	}
-	return docs, len(docs) > 0
 }
 
 // RedactRawTextForLogging redacts Secret payloads in raw JSON, YAML, or plain text
@@ -280,25 +226,7 @@ func RedactRawTextForLogging(raw, path string, forceSecret bool) string {
 
 // DescribeK8sObjHeader returns a short "<Kind> <ns>/<name>" or "<Kind> <name>" header.
 func DescribeK8sObjHeader(obj any) string {
-	m, ok := obj.(map[string]any)
-	if !ok || m == nil {
-		return "Object"
-	}
-	kind := stringFromAny(m["kind"])
-	if kind == "" {
-		kind = "Object"
-	}
-	meta, _ := m["metadata"].(map[string]any)
-	name := stringFromAny(meta["name"])
-	ns := stringFromAny(meta["namespace"])
-	switch {
-	case ns != "" && name != "":
-		return fmt.Sprintf("%s %s/%s", kind, ns, name)
-	case name != "":
-		return fmt.Sprintf("%s %s", kind, name)
-	default:
-		return kind
-	}
+	return schema.DescribeK8sObjHeader(obj)
 }
 
 // FormatObjAsYAML renders an arbitrary Go object as clean, Kubernetes-key-ordered YAML.
@@ -309,104 +237,7 @@ func FormatObjAsYAML(obj any) string {
 	if s, ok := obj.(string); ok {
 		return s
 	}
-	if docs, ok := obj.([]any); ok && len(docs) > 1 {
-		allMaps := true
-		for _, d := range docs {
-			if _, isMap := d.(map[string]any); !isMap {
-				allMaps = false
-				break
-			}
-		}
-		if allMaps {
-			parts := make([]string, 0, len(docs))
-			for _, d := range docs {
-				parts = append(parts, strings.TrimRight(FormatObjAsYAML(d), "\n"))
-			}
-			return strings.Join(parts, "\n---\n")
-		}
-	}
-
-	node, err := toOrderedYAMLNode(obj, 0, "")
-	if err != nil {
-		b, mErr := yaml.Marshal(obj)
-		if mErr != nil {
-			return fmt.Sprint(obj)
-		}
-		return strings.TrimRight(string(b), "\n")
-	}
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(node); err != nil {
-		return fmt.Sprint(obj)
-	}
-	_ = enc.Close()
-	return strings.TrimRight(buf.String(), "\n")
-}
-
-func toOrderedYAMLNode(v any, depth int, parentKey string) (*yaml.Node, error) {
-	switch tv := v.(type) {
-	case map[string]any:
-		keys := make([]string, 0, len(tv))
-		for k := range tv {
-			keys = append(keys, k)
-		}
-		sortK8sKeys(keys, depth, parentKey)
-		n := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		for _, k := range keys {
-			var kn yaml.Node
-			if err := kn.Encode(k); err != nil {
-				return nil, err
-			}
-			vn, err := toOrderedYAMLNode(tv[k], depth+1, k)
-			if err != nil {
-				return nil, err
-			}
-			n.Content = append(n.Content, &kn, vn)
-		}
-		return n, nil
-	case []any:
-		n := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-		for _, item := range tv {
-			in, err := toOrderedYAMLNode(item, depth+1, "")
-			if err != nil {
-				return nil, err
-			}
-			n.Content = append(n.Content, in)
-		}
-		return n, nil
-	default:
-		var n yaml.Node
-		if err := n.Encode(v); err != nil {
-			return nil, err
-		}
-		return &n, nil
-	}
-}
-
-func sortK8sKeys(keys []string, depth int, parentKey string) {
-	var order map[string]int
-	if depth == 0 {
-		order = k8sTopKeyOrder
-	} else if parentKey == "metadata" {
-		order = k8sMetaKeyOrder
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		if order != nil {
-			pi, oki := order[keys[i]]
-			pj, okj := order[keys[j]]
-			if !oki {
-				pi = 99
-			}
-			if !okj {
-				pj = 99
-			}
-			if pi != pj {
-				return pi < pj
-			}
-		}
-		return keys[i] < keys[j]
-	})
+	return strings.TrimRight(schema.ObjToPrettyYAML(obj), "\n")
 }
 
 // FormatAPIError builds a detailed Kubernetes API error message containing parsed Status
@@ -418,9 +249,9 @@ func FormatAPIError(operation, path string, status int, data []byte, obj, server
 	var statusLines []string
 	var errJSON map[string]any
 	if rawErr != "" && json.Unmarshal([]byte(rawErr), &errJSON) == nil {
-		if stringFromAny(errJSON["kind"]) == "Status" {
-			msg := stringFromAny(errJSON["message"])
-			reason := stringFromAny(errJSON["reason"])
+		if schema.AsString(errJSON["kind"]) == "Status" {
+			msg := schema.AsString(errJSON["message"])
+			reason := schema.AsString(errJSON["reason"])
 			if msg != "" || reason != "" {
 				if reason == "" {
 					reason = "Unknown"
@@ -430,25 +261,19 @@ func FormatAPIError(operation, path string, status int, data []byte, obj, server
 					"  Message: "+msg,
 				)
 			}
-			if details, ok := errJSON["details"].(map[string]any); ok {
-				if causes, ok := asAnySlice(details["causes"]); ok {
-					for _, c := range causes {
-						cm, ok := c.(map[string]any)
-						if !ok {
-							continue
-						}
-						cField := stringFromAny(cm["field"])
-						cReason := stringFromAny(cm["reason"])
-						cMsg := stringFromAny(cm["message"])
-						fieldPrefix := ""
-						if cField != "" {
-							fieldPrefix = fmt.Sprintf("[%s] ", cField)
-						}
-						statusLines = append(statusLines, fmt.Sprintf("  Cause  : %s%s: %s", fieldPrefix, cReason, cMsg))
+			if details := schema.AsMap(errJSON["details"]); details != nil {
+				for _, cm := range schema.SliceOfMaps(details["causes"]) {
+					cField := schema.AsString(cm["field"])
+					cReason := schema.AsString(cm["reason"])
+					cMsg := schema.AsString(cm["message"])
+					fieldPrefix := ""
+					if cField != "" {
+						fieldPrefix = fmt.Sprintf("[%s] ", cField)
 					}
+					statusLines = append(statusLines, fmt.Sprintf("  Cause  : %s%s: %s", fieldPrefix, cReason, cMsg))
 				}
 			}
-		} else if IsSecretPath(path) || stringFromAny(errJSON["kind"]) == "Secret" || stringFromAny(errJSON["kind"]) == "SecretList" {
+		} else if IsSecretPath(path) || schema.AsString(errJSON["kind"]) == "Secret" || schema.AsString(errJSON["kind"]) == "SecretList" {
 			displayErr = RedactRawTextForLogging(rawErr, path, false)
 		}
 	} else if rawErr != "" && (IsSecretPath(path) || secretKindPattern.MatchString(rawErr)) {
@@ -489,29 +314,4 @@ func FormatAPIError(operation, path string, status int, data []byte, obj, server
 	}
 
 	return strings.Join(lines, "\n")
-}
-
-func stringFromAny(v any) string {
-	if v == nil {
-		return ""
-	}
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return fmt.Sprint(v)
-}
-
-func asAnySlice(v any) ([]any, bool) {
-	switch tv := v.(type) {
-	case []any:
-		return tv, true
-	case []map[string]any:
-		out := make([]any, len(tv))
-		for i, m := range tv {
-			out[i] = m
-		}
-		return out, true
-	default:
-		return nil, false
-	}
 }

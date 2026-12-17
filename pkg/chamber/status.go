@@ -15,10 +15,11 @@
 package chamber
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // ComponentHealthStatus summarizes readiness, restarts, and pod UIDs for one control-plane deployment.
@@ -117,13 +119,13 @@ func ReadLiveKueueFairSharing(ctx context.Context, host *k8sclient.HostClient, c
 		f := false
 		return &f, nil
 	}
-	fsMap := mapVal(fsRaw)
+	fsMap := schema.AsMap(fsRaw)
 	if fsMap == nil {
 		f := false
 		return &f, nil
 	}
 	if enVal, hasEn := fsMap["enable"]; hasEn {
-		if b, ok := boolVal(enVal); ok && !b {
+		if b, ok := schema.AsBool(enVal); ok && !b {
 			f := false
 			return &f, nil
 		}
@@ -174,15 +176,12 @@ func CheckChamberHealthSnapshot(ctx context.Context, mgr *ChamberManager, compon
 		}
 	}
 
-	depsByLen := make([]string, 0, len(monitored))
-	for depName := range monitored {
-		depsByLen = append(depsByLen, depName)
-	}
-	sort.Slice(depsByLen, func(i, j int) bool {
-		if len(depsByLen[i]) != len(depsByLen[j]) {
-			return len(depsByLen[i]) > len(depsByLen[j])
+	depsByLen := slices.Collect(maps.Keys(monitored))
+	slices.SortFunc(depsByLen, func(a, b string) int {
+		if len(a) != len(b) {
+			return cmp.Compare(len(b), len(a))
 		}
-		return depsByLen[i] < depsByLen[j]
+		return cmp.Compare(a, b)
 	})
 
 	for i := range podList.Items {
@@ -245,7 +244,7 @@ func CheckChamberHealthSnapshot(ctx context.Context, mgr *ChamberManager, compon
 
 	compStatuses := make(map[string]ComponentHealthStatus, len(counts))
 	for depName, info := range counts {
-		sort.Strings(info.uids)
+		slices.Sort(info.uids)
 		compStatuses[depName] = ComponentHealthStatus{
 			Deployment:   depName,
 			ReadyPods:    info.ready,
@@ -281,17 +280,8 @@ func VerifyChamberControlPlaneHealth(
 			break
 		}
 		if attempt+1 < attempts {
-			if ctx.Err() != nil {
+			if err := schema.SleepContext(ctx, retryDelay); err != nil {
 				break
-			}
-			if retryDelay > 0 {
-				timer := time.NewTimer(retryDelay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					break
-				case <-timer.C:
-				}
 			}
 		}
 	}
@@ -303,14 +293,8 @@ func VerifyChamberControlPlaneHealth(
 		return false, []string{"failed to query chamber control-plane pods: " + errTxt}, snap
 	}
 
-	depNames := make([]string, 0, len(snap.Components))
-	for depName := range snap.Components {
-		depNames = append(depNames, depName)
-	}
-	sort.Strings(depNames)
-
 	var issues []string
-	for _, depName := range depNames {
+	for _, depName := range schema.SortedKeys(snap.Components) {
 		cur := snap.Components[depName]
 		if cur.TotalPods <= 0 || cur.ReadyPods <= 0 || cur.ReadyPods < cur.TotalPods {
 			issues = append(issues, fmt.Sprintf("%s unready (%d/%d pods ready)", depName, cur.ReadyPods, cur.TotalPods))

@@ -23,29 +23,6 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func podsAndRequestsFromShapes(shapes []schema.PodSetShape) (int, map[string]float64, map[string]float64) {
-	totalPods := 0
-	totalReqs := make(map[string]float64)
-	var samplePodReqs map[string]float64
-	for _, s := range shapes {
-		if len(s.PerPodRequests) > 0 && len(samplePodReqs) == 0 {
-			samplePodReqs = maps.Clone(s.PerPodRequests)
-		}
-		totalPods += s.PodCount
-		for rk, rv := range s.PerPodRequests {
-			totalReqs[rk] += rv * float64(s.PodCount)
-		}
-	}
-	if totalPods < 1 {
-		totalPods = 1
-	}
-	totalReqs["pods"] = float64(totalPods)
-	if samplePodReqs == nil {
-		samplePodReqs = make(map[string]float64)
-	}
-	return totalPods, totalReqs, samplePodReqs
-}
-
 func mergePodSetShapes(existing, incoming []schema.PodSetShape) []schema.PodSetShape {
 	byKey := make(map[string]int)
 	out := make([]schema.PodSetShape, 0, len(existing)+len(incoming))
@@ -53,7 +30,7 @@ func mergePodSetShapes(existing, incoming []schema.PodSetShape) []schema.PodSetS
 		if shape.PodCount <= 0 {
 			continue
 		}
-		gk := shape.PodSetName + "\x00" + canonicalProfileKey(canonicalProfileFromReqs(shape.PerPodRequests))
+		gk := shape.PodSetName + "\x00" + schema.CanonicalResourceProfile(shape.PerPodRequests)
 		if idx, exists := byKey[gk]; exists {
 			out[idx].PodCount += shape.PodCount
 		} else {
@@ -147,7 +124,7 @@ func extractWorkflowPriority(
 	))
 	if pcName == "" {
 		for _, tpl := range schema.IterWorkflowPodTemplates(obj, kind) {
-			pSpec := asMap(tpl.Template["spec"])
+			pSpec := schema.AsMap(tpl.Template["spec"])
 			if isTruthy(pSpec["priorityClassName"]) {
 				pcName = strings.TrimSpace(pyStr(pSpec["priorityClassName"]))
 				break
@@ -182,7 +159,7 @@ func extractReplicaCounts(
 ) (*int, *int, map[string]float64) {
 	var desiredReplicas *int
 	if kind == "Deployment" || kind == "StatefulSet" || kind == "ReplicaSet" {
-		rawRep := asMap(obj["spec"])["replicas"]
+		rawRep := schema.AsMap(obj["spec"])["replicas"]
 		rep := 1
 		if rawRep != nil {
 			if n, ok := asInt(rawRep); ok {
@@ -194,7 +171,7 @@ func extractReplicaCounts(
 		}
 		desiredReplicas = &rep
 		if len(perPodReqs) == 0 {
-			perPodReqs = schema.ExtractPodSpecResources(asMap(asMap(asMap(obj["spec"])["template"])["spec"]), false)
+			perPodReqs = schema.ExtractPodSpecResources(schema.AsMap(schema.AsMap(schema.AsMap(obj["spec"])["template"])["spec"]), false)
 		}
 	}
 	var readyReplicas *int
@@ -209,47 +186,14 @@ func extractReplicaCounts(
 	return desiredReplicas, readyReplicas, perPodReqs
 }
 
-func extractExistingPodExecSeconds(obj map[string]any) *float64 {
-	if obj == nil {
-		return nil
+func extractDurationHints(obj map[string]any) (*float64, *float64, *float64, float64) {
+	var annDur *float64
+	fallbackDur := schema.DefaultFallbackExecSec
+	if v, ok := schema.ExtractExistingPodExecSeconds(obj); ok {
+		annDur = &v
+		fallbackDur = v
 	}
-	durKeys := []string{
-		"kueue-optimizer.gke.io/pod-execution-time-seconds",
-		"kueue-optimizer.gke.io/real-duration-sec",
-	}
-	topAnns := asMap(asMap(obj["metadata"])["annotations"])
-	if v, ok := schema.ParsePositiveDurationAnnotation(topAnns, durKeys...); ok {
-		return &v
-	}
-	for _, tpl := range schema.IterWorkflowPodTemplates(obj, "") {
-		tplAnns := asMap(asMap(tpl.Template["metadata"])["annotations"])
-		if v, ok := schema.ParsePositiveDurationAnnotation(tplAnns, durKeys...); ok {
-			return &v
-		}
-	}
-	return nil
-}
-
-func extractDurationHints(obj, annotations map[string]any) (*float64, *float64, *float64, float64) {
-	annDur := extractExistingPodExecSeconds(obj)
-	var wfTrueDur *float64
-	if v, ok := schema.ParsePositiveDurationAnnotation(
-		annotations,
-		"kueue-optimizer.gke.io/true-execution-time-seconds",
-		"kueue-optimizer.gke.io/expected-execution-time-seconds",
-	); ok {
-		wfTrueDur = &v
-	}
-	var wfMult *float64
-	if rawM := annotations["kueue-optimizer.gke.io/missing-duration-multiplier"]; rawM != nil {
-		if f, ok := asFloat(rawM); ok && f > 1.0 {
-			wfMult = &f
-		}
-	}
-	fallbackDur := 10.0
-	if annDur != nil {
-		fallbackDur = *annDur
-	}
+	wfTrueDur, wfMult := schema.ExtractWorkflowTrueDurationAndMultiplier(obj)
 	return annDur, wfTrueDur, wfMult, fallbackDur
 }
 

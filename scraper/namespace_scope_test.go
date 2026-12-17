@@ -16,26 +16,18 @@ package main
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
-	"k8s.io/utils/ptr"
-	jobsetfake "sigs.k8s.io/jobset/client-go/clientset/versioned/fake"
-	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	kueuefake "sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
 )
 
@@ -199,18 +191,8 @@ func TestNamespaceScopeSelectorTableDriven(t *testing.T) {
 func TestNamespaceScopeLazyLabelFetch(t *testing.T) {
 	t.Run("explicit label selector fetches missing namespace once", func(t *testing.T) {
 		kubeClient := kubefake.NewSimpleClientset(
-			&corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:   "lazy-in",
-					Labels: map[string]string{"kubernetes.io/metadata.name": "lazy-in"},
-				},
-			},
-			&corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:   "lazy-out",
-					Labels: map[string]string{"kubernetes.io/metadata.name": "lazy-out", "kueue.x-k8s.io/exclude": "true"},
-				},
-			},
+			testNS("lazy-in", map[string]string{"kubernetes.io/metadata.name": "lazy-in"}),
+			testNS("lazy-out", map[string]string{"kubernetes.io/metadata.name": "lazy-out", "kueue.x-k8s.io/exclude": "true"}),
 		)
 		s := newTestScraper(t, Config{}, kubeClient, nil, nil)
 		sel, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
@@ -249,9 +231,7 @@ func TestNamespaceScopeLazyLabelFetch(t *testing.T) {
 	})
 
 	t.Run("default selector performs zero namespace get actions", func(t *testing.T) {
-		kubeClient := kubefake.NewSimpleClientset(&corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{Name: "default"},
-		})
+		kubeClient := kubefake.NewSimpleClientset(testNS("default"))
 		s := newTestScraper(t, Config{}, kubeClient, nil, nil)
 		if !s.namespaceInScope("default") {
 			t.Fatalf("expected default to be in scope")
@@ -267,12 +247,7 @@ func TestNamespaceScopeLazyLabelFetch(t *testing.T) {
 	})
 
 	t.Run("concurrent callers share single in-flight namespace get", func(t *testing.T) {
-		kubeClient := kubefake.NewSimpleClientset(&corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   "concurrent-ns",
-				Labels: map[string]string{"kubernetes.io/metadata.name": "concurrent-ns"},
-			},
-		})
+		kubeClient := kubefake.NewSimpleClientset(testNS("concurrent-ns", map[string]string{"kubernetes.io/metadata.name": "concurrent-ns"}))
 		firstStarted := make(chan struct{})
 		releaseGet := make(chan struct{})
 		var gateOnce sync.Once
@@ -330,12 +305,9 @@ func TestNamespaceScopeLazyLabelFetch(t *testing.T) {
 }
 
 func TestRunExcludesOutOfScopeNamespacesAndAggregatesNodeUsage(t *testing.T) {
-	t0 := metav1.NewTime(time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC))
+	t0 := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 
-	kueueCM := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
-		Data: map[string]string{
-			"controller_manager_config.yaml": `apiVersion: config.kueue.x-k8s.io/v1beta2
+	kueueCM := testKueueConfigMap(`apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 managedJobsNamespaceSelector:
   matchExpressions:
@@ -345,197 +317,37 @@ managedJobsNamespaceSelector:
     - key: kueue.x-k8s.io/exclude
       operator: NotIn
       values: ["true"]
-`,
-		},
-	}
-
-	nsTeamA := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}
-	nsExcluded := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "excluded-ns", Labels: map[string]string{"kueue.x-k8s.io/exclude": "true"}}}
-	nsKubeSys := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system"}}
-	nsKueueSys := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kueue-system"}}
-	nsInfra := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "infra-pods"}}
-
-	nodeA := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
-		Status: corev1.NodeStatus{
-			Capacity:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("16Gi")},
-			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("16Gi")},
-		},
-	}
-	nodeB := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "node-b"},
-		Status: corev1.NodeStatus{
-			Capacity:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("16Gi")},
-			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("16Gi")},
-		},
-	}
-
-	teamJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "inscope-job",
-			Namespace:         "team-a",
-			UID:               "uid-team-job",
-			CreationTimestamp: t0,
-			Labels:            map[string]string{KueueQueueLabel: "team-lq"},
-		},
-		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}}},
-	}
-	teamPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "inscope-pod", Namespace: "team-a", UID: "uid-team-pod", CreationTimestamp: t0},
-		Spec: corev1.PodSpec{
-			NodeName: "node-a",
-			Containers: []corev1.Container{{
-				Name:      "c",
-				Image:     DefaultPauseImage,
-				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}},
-			}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
-	excludedJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "excluded-job",
-			Namespace:         "excluded-ns",
-			UID:               "uid-excl-job",
-			CreationTimestamp: t0,
-			Labels:            map[string]string{KueueQueueLabel: "excluded-lq"},
-		},
-		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}}},
-	}
-	excludedPodA := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "excluded-pod-a", Namespace: "excluded-ns", UID: "uid-excl-pod-a", CreationTimestamp: t0},
-		Spec: corev1.PodSpec{
-			NodeName: "node-a",
-			Containers: []corev1.Container{{
-				Name:      "c",
-				Image:     DefaultPauseImage,
-				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m"), corev1.ResourceMemory: resource.MustParse("256Mi")}},
-			}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
-	kubeSysPodA := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "kube-sys-pod-a", Namespace: "kube-system", UID: "uid-ks-pod-a", CreationTimestamp: t0},
-		Spec: corev1.PodSpec{
-			NodeName: "node-a",
-			Containers: []corev1.Container{{
-				Name:      "c",
-				Image:     DefaultPauseImage,
-				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("300m"), corev1.ResourceMemory: resource.MustParse("128Mi")}},
-			}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
-	excludedPodB := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "excluded-pod-b", Namespace: "excluded-ns", UID: "uid-excl-pod-b", CreationTimestamp: t0},
-		Spec: corev1.PodSpec{
-			NodeName: "node-b",
-			Containers: []corev1.Container{{
-				Name:      "c",
-				Image:     DefaultPauseImage,
-				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")}},
-			}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
-
-	teamLQ := &kueuev1beta2.LocalQueue{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-lq", Namespace: "team-a"},
-		Spec:       kueuev1beta2.LocalQueueSpec{ClusterQueue: "cq-main"},
-	}
-	excludedLQ := &kueuev1beta2.LocalQueue{
-		ObjectMeta: metav1.ObjectMeta{Name: "excluded-lq", Namespace: "excluded-ns"},
-		Spec:       kueuev1beta2.LocalQueueSpec{ClusterQueue: "cq-main"},
-	}
-	teamWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "inscope-wl",
-			Namespace:         "team-a",
-			UID:               "uid-team-wl",
-			CreationTimestamp: t0,
-			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "inscope-job", Controller: ptr.To(true)}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "team-lq"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
-			Conditions: []metav1.Condition{{
-				Type:               kueuev1beta2.WorkloadAdmitted,
-				Status:             metav1.ConditionTrue,
-				Reason:             "Admitted",
-				LastTransitionTime: t0,
-			}},
-		},
-	}
-	excludedWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "excluded-wl",
-			Namespace:         "excluded-ns",
-			UID:               "uid-excl-wl",
-			CreationTimestamp: t0,
-			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "excluded-job", Controller: ptr.To(true)}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "excluded-lq"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
-			Conditions: []metav1.Condition{{
-				Type:               kueuev1beta2.WorkloadAdmitted,
-				Status:             metav1.ConditionTrue,
-				Reason:             "Admitted",
-				LastTransitionTime: t0,
-			}},
-		},
-	}
+`)
 
 	kubeClient := kubefake.NewSimpleClientset(
-		kueueCM, nsTeamA, nsExcluded, nsKubeSys, nsKueueSys, nsInfra,
-		nodeA, nodeB, teamJob, teamPod, excludedJob, excludedPodA, kubeSysPodA, excludedPodB,
+		kueueCM,
+		testNS("team-a"),
+		testNS("excluded-ns", map[string]string{"kueue.x-k8s.io/exclude": "true"}),
+		testNS("kube-system"),
+		testNS("kueue-system"),
+		testNS("infra-pods"),
+		testNode("node-a", withNodeResources("cpu", "8", "memory", "16Gi")),
+		testNode("node-b", withNodeResources("cpu", "8", "memory", "16Gi")),
+		testJob("team-a", "inscope-job", "team-lq", withJobUID("uid-team-job"), withJobCreated(t0)),
+		testPod("team-a", "inscope-pod", withPodUID("uid-team-pod"), withPodCreated(t0), withPodRunning("node-a"), withPodReqs("cpu", "500m")),
+		testJob("excluded-ns", "excluded-job", "excluded-lq", withJobUID("uid-excl-job"), withJobCreated(t0)),
+		testPod("excluded-ns", "excluded-pod-a", withPodUID("uid-excl-pod-a"), withPodCreated(t0), withPodRunning("node-a"), withPodReqs("cpu", "200m", "memory", "256Mi")),
+		testPod("kube-system", "kube-sys-pod-a", withPodUID("uid-ks-pod-a"), withPodCreated(t0), withPodRunning("node-a"), withPodReqs("cpu", "300m", "memory", "128Mi")),
+		testPod("excluded-ns", "excluded-pod-b", withPodUID("uid-excl-pod-b"), withPodCreated(t0), withPodRunning("node-b"), withPodReqs("cpu", "1", "memory", "1Gi")),
 	)
-	kueueClient := kueuefake.NewSimpleClientset(teamLQ, excludedLQ, teamWl, excludedWl)
-	jobsetClient := jobsetfake.NewSimpleClientset()
+	kueueClient := kueuefake.NewSimpleClientset(
+		testLQ("team-a", "team-lq", "cq-main"),
+		testLQ("excluded-ns", "excluded-lq", "cq-main"),
+		testWorkload("team-a", "inscope-wl", withWlUID("uid-team-wl"), withWlCreated(t0), withWlOwner("batch/v1", "Job", "inscope-job", true), withWlQueue("team-lq"), withWlAdmitted("cq-main", t0)),
+		testWorkload("excluded-ns", "excluded-wl", withWlUID("uid-excl-wl"), withWlCreated(t0), withWlOwner("batch/v1", "Job", "excluded-job", true), withWlQueue("excluded-lq"), withWlAdmitted("cq-main", t0)),
+	)
 
-	tmpDir := t.TempDir()
-	readyFile := filepath.Join(tmpDir, "ready.json")
-	cfg := Config{
-		Interval:          5 * time.Second,
-		InfraFile:         filepath.Join(tmpDir, "infra.json"),
-		WorkflowsFile:     filepath.Join(tmpDir, "workflows.json"),
-		ExecutionTimeFile: filepath.Join(tmpDir, "execution-time.json"),
-		ReadyFile:         readyFile,
-	}
-	infraLog, err := NewJSONEventLog(cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("NewJSONEventLog infra: %v", err)
-	}
-	wfLog, err := NewJSONEventLog(cfg.WorkflowsFile)
-	if err != nil {
-		t.Fatalf("NewJSONEventLog workflows: %v", err)
-	}
-	execLog, err := NewJSONEventLog(cfg.ExecutionTimeFile)
-	if err != nil {
-		t.Fatalf("NewJSONEventLog exec: %v", err)
-	}
-	s := NewScraper(cfg, kubeClient, kueueClient, jobsetClient, nil, infraLog, wfLog, execLog)
+	s := newTestScraper(t, Config{Interval: 5 * time.Second}, kubeClient, kueueClient, nil)
+	runScraperUntilReadyAndStop(t, s)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runDone := make(chan error, 1)
-	go func() { runDone <- s.Run(ctx) }()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(readyFile); err == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	cancel()
-	if err := <-runDone; err != nil {
-		t.Fatalf("Scraper.Run returned error: %v", err)
-	}
-
-	rawInfra := string(mustReadFile(t, cfg.InfraFile))
-	rawWf := string(mustReadFile(t, cfg.WorkflowsFile))
-	rawExec := string(mustReadFile(t, cfg.ExecutionTimeFile))
+	rawInfra := string(mustReadFile(t, s.cfg.InfraFile))
+	rawWf := string(mustReadFile(t, s.cfg.WorkflowsFile))
+	rawExec := string(mustReadFile(t, s.cfg.ExecutionTimeFile))
 
 	for _, forbidden := range []string{"excluded-ns", "excluded-job", "excluded-wl", "excluded-lq", "excluded-pod-a", "excluded-pod-b", "kube-sys-pod-a"} {
 		for fname, content := range map[string]string{"infra.json": rawInfra, "workflows.json": rawWf, "execution-time.json": rawExec} {
@@ -617,18 +429,7 @@ func TestUnmanagedNodeAggregateLifecycleAndNoDoubleCounting(t *testing.T) {
 	t5 := t1.Add(40 * time.Second)
 
 	mkSysPod := func(name, uid, node, cpu, mem string) *corev1.Pod {
-		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "kube-system", UID: k8stypes.UID(uid), ResourceVersion: "1"},
-			Spec: corev1.PodSpec{
-				NodeName: node,
-				Containers: []corev1.Container{{
-					Name:      "c",
-					Image:     DefaultPauseImage,
-					Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu), corev1.ResourceMemory: resource.MustParse(mem)}},
-				}},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		}
+		return testPod("kube-system", name, withPodUID(uid), withPodRV("1"), withPodRunning(node), withPodReqs("cpu", cpu, "memory", mem))
 	}
 
 	p1 := mkSysPod("sys-1", "uid-1", "n1", "100m", "128Mi")
@@ -663,7 +464,7 @@ func TestUnmanagedNodeAggregateLifecycleAndNoDoubleCounting(t *testing.T) {
 	s.flushUnmanagedNodeUsage(t5)
 	s.flushUnmanagedNodeUsage(t5.Add(time.Second))
 
-	evs := readJSONLines[map[string]any](t, mustReadFile(t, s.cfg.InfraFile))
+	evs := readInfraMaps(t, s)
 	if len(evs) != 4 {
 		t.Fatalf("expected 4 lifecycle events (New, Update, Update, Deleted), got %d:\n%+v", len(evs), evs)
 	}
@@ -706,18 +507,7 @@ func TestNamespaceEnteringScopeTransitionsPodFromAggregateToPerPod(t *testing.T)
 
 	t0 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	t1 := t0.Add(15 * time.Second)
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "team-enter", UID: "uid-p1", ResourceVersion: "1", CreationTimestamp: metav1.NewTime(t0)},
-		Spec: corev1.PodSpec{
-			NodeName: "n1",
-			Containers: []corev1.Container{{
-				Name:      "c",
-				Image:     DefaultPauseImage,
-				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")}},
-			}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	pod := testPod("team-enter", "p1", withPodUID("uid-p1"), withPodRV("1"), withPodCreated(t0), withPodRunning("n1"), withPodReqs("cpu", "250m"))
 
 	// Initially out of scope: aggregate emitted, no per-pod record.
 	s.scrapeScheduledAndRunningPodsWithSnapshot(context.Background(), t0, t0, 1, []corev1.Pod{*pod})
@@ -731,7 +521,7 @@ func TestNamespaceEnteringScopeTransitionsPodFromAggregateToPerPod(t *testing.T)
 	s.handlePodWatchEventAt(watch.Modified, podMod, t1, false)
 	s.flushUnmanagedNodeUsage(t1)
 
-	evs := readJSONLines[map[string]any](t, mustReadFile(t, s.cfg.InfraFile))
+	evs := readInfraMaps(t, s)
 	var aggNew, aggDel, podNew int
 	for _, ev := range evs {
 		pl := ev["payload"].(map[string]any)

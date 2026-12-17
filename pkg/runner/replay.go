@@ -15,13 +15,11 @@
 package runner
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"io"
 	"math"
-	"os"
-	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -82,28 +80,22 @@ func (s *singleClusterReplayState) printStatusLine(snap chamber.ClusterStatusSna
 	wallElapsed := now.Sub(s.t0Start).Seconds()
 	simElapsed := wallElapsed * s.speedup
 	var nextCands []float64
-	if len(s.evHeap) > 0 {
+	if s.evHeap.Len() > 0 {
 		effGate := s.effectiveFIFOGate()
-		nextCands = append(nextCands, math.Max(0, math.Max(s.evHeap[0].TargetWallOffsetSec, effGate)-wallElapsed))
+		nextCands = append(nextCands, math.Max(0, math.Max(s.evHeap.Peek().TargetWallOffsetSec, effGate)-wallElapsed))
 	}
-	if len(s.updHeap) > 0 {
-		nextCands = append(nextCands, math.Max(0, s.updHeap[0].TargetWallOffsetSec-wallElapsed))
+	if s.updHeap.Len() > 0 {
+		nextCands = append(nextCands, math.Max(0, s.updHeap.Peek().TargetWallOffsetSec-wallElapsed))
 	}
-	if len(s.delHeap) > 0 {
-		nextCands = append(nextCands, math.Max(0, s.delHeap[0].TargetWallOffsetSec-wallElapsed))
+	if s.delHeap.Len() > 0 {
+		nextCands = append(nextCands, math.Max(0, s.delHeap.Peek().TargetWallOffsetSec-wallElapsed))
 	}
-	if len(s.infHeap) > 0 {
-		nextCands = append(nextCands, math.Max(0, s.infHeap[0].TargetWallOffsetSec-wallElapsed))
+	if s.infHeap.Len() > 0 {
+		nextCands = append(nextCands, math.Max(0, s.infHeap.Peek().TargetWallOffsetSec-wallElapsed))
 	}
 	nextStr := "next_in=none"
 	if len(nextCands) > 0 {
-		minNext := nextCands[0]
-		for _, c := range nextCands[1:] {
-			if c < minNext {
-				minNext = c
-			}
-		}
-		nextStr = fmt.Sprintf("next_in=%.2fs", minNext)
+		nextStr = fmt.Sprintf("next_in=%.2fs", slices.Min(nextCands))
 	}
 	cqsStr := "none"
 	if len(snap.CQSummary) > 0 {
@@ -124,7 +116,7 @@ func (s *singleClusterReplayState) printStatusLine(snap chamber.ClusterStatusSna
 		time.Now().UTC().Format("15:04:05"),
 		schema.FormatDurationHMS(wallElapsed),
 		simElapsed,
-		s.submittedCount, s.totalPlanned, len(s.evHeap), nextStr,
+		s.submittedCount, s.totalPlanned, s.evHeap.Len(), nextStr,
 		snap.WorkloadsAdmitted, snap.WorkloadsPending, doneCount, doneDenom,
 		snap.PodsRunning, snap.PodsPending, snap.PodsSucceeded,
 		cqsStr, noteStr,
@@ -171,10 +163,6 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 	}
 	effHealthInterval = math.Max(1.0, effHealthInterval)
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
 	stopRequested := false
 	receivedSig := 0
 	stopReason := "completed"
@@ -183,32 +171,18 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 	bootstrapLagSec := 0.0
 	compensatedT0Pods := 0
 
+	sigGuard := newReplaySignalGuard(ctx, func(sigNum int, fromSignal bool) {
+		stopRequested = true
+		receivedSig = sigNum
+		stopReason = "interrupted"
+		if fromSignal && out != nil {
+			fmt.Fprintf(out, "\n==> Received signal %d; stopping testrunner gracefully...\n", receivedSig)
+		}
+	}, syscall.SIGINT, syscall.SIGTERM)
+	defer sigGuard.Stop()
+
 	checkSignals := func() bool {
-		if stopRequested {
-			return true
-		}
-		select {
-		case sig := <-sigCh:
-			stopRequested = true
-			if sNum, ok := sig.(syscall.Signal); ok {
-				receivedSig = int(sNum)
-			} else {
-				receivedSig = int(syscall.SIGINT)
-			}
-			stopReason = "interrupted"
-			if out != nil {
-				fmt.Fprintf(out, "\n==> Received signal %d; stopping testrunner gracefully...\n", receivedSig)
-			}
-			return true
-		default:
-		}
-		if ctx != nil && ctx.Err() != nil {
-			stopRequested = true
-			receivedSig = int(syscall.SIGINT)
-			stopReason = "interrupted"
-			return true
-		}
-		return false
+		return stopRequested || sigGuard.Poll()
 	}
 
 	if opts.CheckControlPlaneHealth && !checkSignals() {
@@ -297,13 +271,21 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 
 		nowElEv := time.Since(s.t0Start).Seconds()
 		var overdueCreates map[OwnerKey]float64
-		if (len(s.updHeap) > 0 || len(s.delHeap) > 0) && len(s.evHeap) > 0 {
+		if (s.updHeap.Len() > 0 || s.delHeap.Len() > 0) && s.evHeap.Len() > 0 {
 			overdueCreates = overdueCreateTSByKey(s.evHeap, nowElEv, s.cancelledUnsubmitted)
 		}
-		dueDelIdx := firstRunnableDeletion(s.delHeap, nowElEv, overdueCreates)
-		dueUpdIdx := firstRunnableUpdate(s.updHeap, nowElEv, overdueCreates)
+		dueDelIdx := firstRunnableIndex(
+			s.delHeap, nowElEv,
+			func(e ScheduledWorkflowDeletion) float64 { return e.TargetWallOffsetSec },
+			func(e ScheduledWorkflowDeletion) bool { return isDeletionHeldBehindCreate(e, overdueCreates) },
+		)
+		dueUpdIdx := firstRunnableIndex(
+			s.updHeap, nowElEv,
+			func(e ScheduledWorkflowUpdate) float64 { return e.TargetWallOffsetSec },
+			func(e ScheduledWorkflowUpdate) bool { return isUpdateHeldBehindCreate(e, overdueCreates) },
+		)
 		fifoGateOpen := nowElEv >= s.effectiveFIFOGate()
-		hasDueCreate := fifoGateOpen && len(s.evHeap) > 0 && s.evHeap[0].TargetWallOffsetSec <= nowElEv
+		hasDueCreate := fifoGateOpen && s.evHeap.Len() > 0 && s.evHeap.Peek().TargetWallOffsetSec <= nowElEv
 
 		type dueKind struct {
 			ts   float64
@@ -312,13 +294,13 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 		}
 		var dueKinds []dueKind
 		if dueDelIdx >= 0 {
-			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.delHeap[dueDelIdx].TargetWallOffsetSec, 6), prio: 0, kind: "delete"})
+			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.delHeap.Items()[dueDelIdx].TargetWallOffsetSec, 6), prio: 0, kind: "delete"})
 		}
 		if hasDueCreate {
-			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.evHeap[0].TargetWallOffsetSec, 6), prio: 1, kind: "create"})
+			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.evHeap.Peek().TargetWallOffsetSec, 6), prio: 1, kind: "create"})
 		}
 		if dueUpdIdx >= 0 {
-			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.updHeap[dueUpdIdx].TargetWallOffsetSec, 6), prio: 2, kind: "update"})
+			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.updHeap.Items()[dueUpdIdx].TargetWallOffsetSec, 6), prio: 2, kind: "update"})
 		}
 
 		var dueBatch []ScheduledWorkflow
@@ -331,30 +313,30 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 			})
 			switch dueKinds[0].kind {
 			case "delete":
-				delEv := heap.Remove(&s.delHeap, dueDelIdx).(ScheduledWorkflowDeletion)
+				delEv := s.delHeap.RemoveAt(dueDelIdx)
 				if err := s.executeWorkflowDeletion(ctx, delEv, time.Since(s.t0Start).Seconds()); err != nil {
 					return ReplayResult{}, err
 				}
 				continue
 			case "update":
-				updEv := heap.Remove(&s.updHeap, dueUpdIdx).(ScheduledWorkflowUpdate)
+				updEv := s.updHeap.RemoveAt(dueUpdIdx)
 				if err := s.executeWorkflowUpdate(ctx, updEv, time.Since(s.t0Start).Seconds()); err != nil {
 					return ReplayResult{}, err
 				}
 				continue
 			case "create":
-				nextSubTS := s.evHeap[0].TargetWallOffsetSec
+				nextSubTS := s.evHeap.Peek().TargetWallOffsetSec
 				batchCutoff := nowElEv
-				if len(s.delHeap) > 0 && s.delHeap[0].TargetWallOffsetSec <= batchCutoff {
-					batchCutoff = math.Min(batchCutoff, s.delHeap[0].TargetWallOffsetSec-1e-6)
+				if s.delHeap.Len() > 0 && s.delHeap.Peek().TargetWallOffsetSec <= batchCutoff {
+					batchCutoff = math.Min(batchCutoff, s.delHeap.Peek().TargetWallOffsetSec-1e-6)
 				}
-				if len(s.updHeap) > 0 && s.updHeap[0].TargetWallOffsetSec < batchCutoff {
-					batchCutoff = math.Min(batchCutoff, s.updHeap[0].TargetWallOffsetSec)
+				if s.updHeap.Len() > 0 && s.updHeap.Peek().TargetWallOffsetSec < batchCutoff {
+					batchCutoff = math.Min(batchCutoff, s.updHeap.Peek().TargetWallOffsetSec)
 				}
 				batchCutoff = math.Max(batchCutoff, nextSubTS)
 				poppedCancelled := false
-				for len(s.evHeap) > 0 && s.evHeap[0].TargetWallOffsetSec <= batchCutoff+1e-9 {
-					cand := heap.Pop(&s.evHeap).(ScheduledWorkflow)
+				for s.evHeap.Len() > 0 && s.evHeap.Peek().TargetWallOffsetSec <= batchCutoff+1e-9 {
+					cand := s.evHeap.PopItem()
 					cKey := OwnerKey{Namespace: cand.Namespace, Kind: cand.ObjectKind, Name: cand.Name, IncarnationIndex: cand.IncarnationIndex}
 					if s.cancelledUnsubmitted[cKey] {
 						delete(s.cancelledUnsubmitted, cKey)
@@ -395,7 +377,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 		}
 
 		dueStatus := !now.Before(nextStatusAt)
-		needFastPoll := (len(s.evHeap) == 0 && len(s.updHeap) == 0 && len(s.delHeap) == 0) || len(s.initialWLKeys) > 0 || len(s.knownDeployNamesByNS) > 0
+		needFastPoll := (s.evHeap.Len() == 0 && s.updHeap.Len() == 0 && s.delHeap.Len() == 0) || len(s.initialWLKeys) > 0 || len(s.knownDeployNamesByNS) > 0
 		duePoll := needFastPoll && !now.Before(nextPollAt)
 		if dueStatus || duePoll {
 			snap, err := s.pollCluster(ctx, now)
@@ -416,7 +398,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 				nextPollAt = nextPollAt.Add(pollStep)
 			}
 
-			if len(s.evHeap) == 0 && len(s.updHeap) == 0 && len(s.delHeap) == 0 {
+			if s.evHeap.Len() == 0 && s.updHeap.Len() == 0 && s.delHeap.Len() == 0 {
 				if !opts.WaitForCompletion {
 					if !statusPrinted {
 						s.printStatusLine(snap, now, "")
@@ -477,7 +459,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 						}
 						break
 					}
-					if s.submittedCount == 0 && initDone && (len(s.finiteInitialWLKey) > 0 || (len(s.infHeap) == 0 && snap.Reachable && snap.PodsRunning == 0 && snap.WorkloadsAdmitted == 0)) {
+					if s.submittedCount == 0 && initDone && (len(s.finiteInitialWLKey) > 0 || (s.infHeap.Len() == 0 && snap.Reachable && snap.PodsRunning == 0 && snap.WorkloadsAdmitted == 0)) {
 						if _, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, true, &stopRequested); err != nil {
 							return ReplayResult{}, err
 						}
@@ -492,7 +474,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 						}
 						break
 					}
-				} else if !hasWallCap && len(s.infHeap) == 0 && finiteBatchDone >= s.finiteBatchSubmitted && initDone && now.Sub(s.t0Start).Seconds() >= defaultServingSettleWallSec {
+				} else if !hasWallCap && s.infHeap.Len() == 0 && finiteBatchDone >= s.finiteBatchSubmitted && initDone && now.Sub(s.t0Start).Seconds() >= defaultServingSettleWallSec {
 					if _, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, true, &stopRequested); err != nil {
 						return ReplayResult{}, err
 					}
@@ -511,27 +493,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 		}
 
 		sleepDur := s.computeNextWake(time.Now(), nextStatusAt, nextPollAt, nextHealthAt, opts.CheckControlPlaneHealth, opts.MaxRunSeconds)
-		timer := time.NewTimer(sleepDur)
-		select {
-		case <-timer.C:
-		case sig := <-sigCh:
-			timer.Stop()
-			stopRequested = true
-			if sNum, ok := sig.(syscall.Signal); ok {
-				receivedSig = int(sNum)
-			} else {
-				receivedSig = int(syscall.SIGINT)
-			}
-			stopReason = "interrupted"
-			if out != nil {
-				fmt.Fprintf(out, "\n==> Received signal %d; stopping testrunner gracefully...\n", receivedSig)
-			}
-		case <-ctx.Done():
-			timer.Stop()
-			stopRequested = true
-			receivedSig = int(syscall.SIGINT)
-			stopReason = "interrupted"
-		}
+		sigGuard.Sleep(sleepDur)
 	}
 
 	if opts.CheckControlPlaneHealth && baselineHealth != nil && !stopRequested && stopReason != "control_plane_unhealthy" {
@@ -582,34 +544,34 @@ func (s *singleClusterReplayState) computeNextWake(
 ) time.Duration {
 	wallElapsed := now.Sub(s.t0Start).Seconds()
 	wake := nextStatusAt.Sub(now).Seconds()
-	if (len(s.evHeap) == 0 && len(s.updHeap) == 0 && len(s.delHeap) == 0) || len(s.initialWLKeys) > 0 || len(s.knownDeployNamesByNS) > 0 {
+	if (s.evHeap.Len() == 0 && s.updHeap.Len() == 0 && s.delHeap.Len() == 0) || len(s.initialWLKeys) > 0 || len(s.knownDeployNamesByNS) > 0 {
 		wake = math.Min(wake, nextPollAt.Sub(now).Seconds())
 	}
 	if effHealthCheck {
 		wake = math.Min(wake, nextHealthAt.Sub(now).Seconds())
 	}
-	if len(s.evHeap) > 0 {
-		wake = math.Min(wake, math.Max(s.evHeap[0].TargetWallOffsetSec, s.effectiveFIFOGate())-wallElapsed)
+	if s.evHeap.Len() > 0 {
+		wake = math.Min(wake, math.Max(s.evHeap.Peek().TargetWallOffsetSec, s.effectiveFIFOGate())-wallElapsed)
 	}
 	var overdue map[OwnerKey]float64
-	if (len(s.updHeap) > 0 || len(s.delHeap) > 0) && len(s.evHeap) > 0 {
+	if (s.updHeap.Len() > 0 || s.delHeap.Len() > 0) && s.evHeap.Len() > 0 {
 		overdue = overdueCreateTSByKey(s.evHeap, wallElapsed, s.cancelledUnsubmitted)
 	}
-	for _, ev := range s.updHeap {
+	for _, ev := range s.updHeap.Items() {
 		if !isUpdateHeldBehindCreate(ev, overdue) {
 			wake = math.Min(wake, ev.TargetWallOffsetSec-wallElapsed)
 		}
 	}
-	for _, ev := range s.delHeap {
+	for _, ev := range s.delHeap.Items() {
 		if !isDeletionHeldBehindCreate(ev, overdue) {
 			wake = math.Min(wake, ev.TargetWallOffsetSec-wallElapsed)
 		}
 	}
-	if len(s.infHeap) > 0 {
-		wake = math.Min(wake, s.infHeap[0].TargetWallOffsetSec-wallElapsed)
+	if s.infHeap.Len() > 0 {
+		wake = math.Min(wake, s.infHeap.Peek().TargetWallOffsetSec-wallElapsed)
 	}
-	if len(s.deferredQueueDeletes) > 0 {
-		wake = math.Min(wake, s.deferredQueueDeletes[0].TargetWallOffsetSec-wallElapsed)
+	if s.deferredQueueDeletes.Len() > 0 {
+		wake = math.Min(wake, s.deferredQueueDeletes.Peek().TargetWallOffsetSec-wallElapsed)
 	}
 	if maxRunSeconds != nil && *maxRunSeconds > 0 {
 		wake = math.Min(wake, *maxRunSeconds-wallElapsed)

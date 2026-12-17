@@ -276,60 +276,6 @@ func (w *WorkloadExecutionInfo) ResolvedDurationSec(defaultSec float64, opts *Re
 	return basePartial * effMult, nil
 }
 
-func asMap(v any) map[string]any {
-	switch m := v.(type) {
-	case map[string]any:
-		return m
-	case map[string]string:
-		if m == nil {
-			return nil
-		}
-		out := make(map[string]any, len(m))
-		for k, val := range m {
-			out[k] = val
-		}
-		return out
-	case OrderedObj:
-		out := make(map[string]any, len(m))
-		for _, kv := range m {
-			out[kv.Key] = kv.Value
-		}
-		return out
-	case *OrderedObj:
-		if m == nil {
-			return nil
-		}
-		out := make(map[string]any, len(*m))
-		for _, kv := range *m {
-			out[kv.Key] = kv.Value
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-func asAnySlice(v any) ([]any, bool) {
-	switch s := v.(type) {
-	case []any:
-		return s, true
-	case []map[string]any:
-		out := make([]any, len(s))
-		for i, item := range s {
-			out[i] = item
-		}
-		return out, true
-	case []string:
-		out := make([]any, len(s))
-		for i, item := range s {
-			out[i] = item
-		}
-		return out, true
-	default:
-		return nil, false
-	}
-}
-
 func asString(v any) string {
 	if v == nil {
 		return ""
@@ -344,14 +290,8 @@ func asString(v any) string {
 }
 
 func asInt(v any) (int, bool) {
-	if v == nil {
-		return 0, false
-	}
-	if _, isBool := v.(bool); isBool {
-		return 0, false
-	}
-	if f, ok := rawNumericToFloat(v); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
-		return int(f), true
+	if n, ok := AsInt(v); ok {
+		return n, true
 	}
 	if s, ok := v.(string); ok {
 		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
@@ -362,13 +302,7 @@ func asInt(v any) (int, bool) {
 }
 
 func asFloat(v any) (float64, bool) {
-	if v == nil {
-		return 0, false
-	}
-	if _, isBool := v.(bool); isBool {
-		return 0, false
-	}
-	if f, ok := rawNumericToFloat(v); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+	if f, ok := AsFloat64(v); ok {
 		return f, true
 	}
 	if s, ok := v.(string); ok {

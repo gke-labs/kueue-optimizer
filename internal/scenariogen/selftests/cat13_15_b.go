@@ -20,6 +20,37 @@ import (
 	"github.com/gke-labs/kueue-optimizer/internal/scenariogen/common"
 )
 
+func addT0PreemptedJobSet(infList, wfList, exList *[]common.OrderedObj, o t0JobOpts) {
+	t0Pods, t0WF, t0ExOrig := makeT0AdmittedJobSetEvents(o)
+	t0ExPl, _ := t0ExOrig[0].GetObj("payload")
+	t0WLName := t0ExPl.GetString("workloadName")
+	stripT0PodExecAnnotationKeepEmpty(&t0WF)
+	*wfList = append(*wfList, t0WF)
+	*infList = append(*infList, t0Pods...)
+	endTS := fmtTS(o.remainingSec)
+	*exList = append(*exList, t0ExOrig[0], common.MakeExecEvent(endTS, "PartialExecution", "NotAdmitted", common.Obj(
+		common.K("executionType", "Partial"),
+		common.K("workloadName", t0WLName),
+		common.K("namespace", defaultNS),
+		common.K("ownerKind", "JobSet"),
+		common.K("ownerName", o.name),
+		common.K("ownerAPIVersion", "jobset.x-k8s.io/v1alpha2"),
+		common.K("localQueueName", o.lq),
+		common.K("clusterQueueName", o.cq),
+		common.K("priorityClassName", o.prio),
+		common.K("creationTime", fmtTS(0.0)),
+		common.K("admittedTime", fmtTS(0.0)),
+		common.K("endTime", endTS),
+		common.K("executionDurationSeconds", common.PyFloat(o.remainingSec)),
+		common.K("executionDuration", fmt.Sprintf("%ds", pyRoundInt(o.remainingSec))),
+		common.K("preempted", true),
+		common.K("preemptionCount", 1),
+		common.K("interruptionReason", "Preempted"),
+		common.K("interruptionCount", 1),
+		common.K("reason", "Preempted"),
+	)))
+}
+
 func buildFailurePreemptionPartB() []*ScenarioSpec {
 	var scenarios []*ScenarioSpec
 
@@ -57,7 +88,7 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 		Category:         "14. waitForPodsReady Timeout Scaling (`--speedup` & `--duration`)",
 		Title:            "`waitForPodsReady.recoveryTimeout` Eviction After Mid-Run Node Failure Frees Healthy Nodes for Peers",
 		FeatureFocus:     "`waitForPodsReady.recoveryTimeout = 6s` evicting a running `4`-node `Job` whose replacement pod stalls `Pending` after `st-node-00` fails at `t=4s`, freeing the `3` healthy nodes for `1`-node peer jobs before `st-node-00` recovers at `t=18s`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st69-wfpr-recovery-timeout-after-node-failure --wait-for-pods-ready-timeout 20s --wait-for-pods-ready-recovery-timeout 6s --wait-for-pods-ready-backoff-limit 2 --wait-for-pods-ready-backoff-base 2s",
+		CmdFlags:         "--wait-for-pods-ready-timeout 20s --wait-for-pods-ready-recovery-timeout 6s --wait-for-pods-ready-backoff-limit 2 --wait-for-pods-ready-backoff-base 2s",
 		SetupSummary:     "4-node (`16`-TPU) non-TAS cluster with `timeout=20s`, `recoveryTimeout=6s`, `backoffLimit=2`, `backoffBase=2s`. `job-4n-recover` (`4` pods = `16` TPUs, `12s`) reaches `PodsReady=True` at `t=0s`; two `1`-node (`4`-TPU, `7s`) peer `Job`s arrive at `t=1s`. `st-node-00` fails at `t=4s` and recovers at `t=18s`.",
 		ExpectedBehavior: "At `t=4s`, `st-node-00` fails, killing 1 pod of `job-4n-recover`; its replacement pod stays `Pending` (`3` healthy nodes < `4` needed), flipping `PodsReady` to `False`. At `t≈10s` (`4s + 6s recoveryTimeout`), Kueue evicts `job-4n-recover` (`PodsReadyTimeout`), allowing both `1`-node peer `Job`s to run (`10s–17s`) on healthy nodes! Once `st-node-00` recovers at `t=18s`, `job-4n-recover` re-admits across all 4 nodes and succeeds.",
 		ExpectedMetrics: []string{
@@ -79,9 +110,9 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 
 	// st70: waitForPodsReady blockAdmission Head-of-Line Startup Gate
 	inf70 := makeFPBaseInfra(8, false, nil)
-	inf70 = append(inf70,
-		makeInfraEvent(makeClusterQueue("cq-wfpr-blk", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})),
-		makeInfraEvent(makeLocalQueue("lq-wfpr-blk", "cq-wfpr-blk")),
+	appendInfra(&inf70,
+		makeClusterQueue("cq-wfpr-blk", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-wfpr-blk", "cq-wfpr-blk"),
 	)
 	var wf70, ex70 []common.OrderedObj
 	wHead, eHead := makeFPJobSetPartialOrFullEvents(fpWorkOpts{
@@ -105,7 +136,7 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 		Category:         "14. waitForPodsReady Timeout Scaling (`--speedup` & `--duration`)",
 		Title:            "`waitForPodsReady.blockAdmission` Serializes Follower Admissions Behind `8s` Pod Startup Delay",
 		FeatureFocus:     "`--wait-for-pods-ready-block-admission` holding follower `JobSet` admissions for `~7s` until `js-slow-startup-head` (`pod-startup-delay-seconds: 8`) reaches `PodsReady=True` despite `75%` free cluster quota",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st70-wfpr-block-admission-startup-gate --wait-for-pods-ready-timeout 25s --wait-for-pods-ready-block-admission",
+		CmdFlags:         "--wait-for-pods-ready-timeout 25s --wait-for-pods-ready-block-admission",
 		SetupSummary:     "8-node (`32`-TPU) cluster with `--wait-for-pods-ready-timeout 25s --wait-for-pods-ready-block-admission`. `js-slow-startup-head` (`2` pods = `8` TPUs, `pod-startup-delay-seconds: 8`, `10s` run) arrives at `t=0s`; two `2`-pod (`8`-TPU, `0s` delay, `10s` run) followers arrive at `t=1s` (`24` TPUs of quota sit free).",
 		ExpectedBehavior: "`js-slow-startup-head` admits at `t=0s` (`8/32` TPUs) and stays `PodsReady=False` for `8s` (`< 25s` timeout, so `0` evictions). Because `blockAdmission=true`, Kueue blocks `js-follower-0` and `js-follower-1` until `t≈8s` when `js-slow-startup-head` transitions to `PodsReady=True`, after which both followers admit (`wait ≈ 7s`) and all `3` jobs succeed.",
 		ExpectedMetrics: []string{
@@ -132,9 +163,9 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 
 	// st71: Interrupted Preempted Workloads Replayed With CLI Multiplier (--interrupted-duration-multiplier 2.5)
 	inf71 := makeFPBaseInfra(4, false, nil)
-	inf71 = append(inf71,
-		makeInfraEvent(makeClusterQueue("cq-int-mult", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)})),
-		makeInfraEvent(makeLocalQueue("lq-int-mult", "cq-int-mult")),
+	appendInfra(&inf71,
+		makeClusterQueue("cq-int-mult", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)}),
+		makeLocalQueue("lq-int-mult", "cq-int-mult"),
 	)
 	var wf71, ex71 []common.OrderedObj
 	for i := 0; i < 4; i++ {
@@ -152,7 +183,7 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 		Category:         "15. Interrupted-Workload Recording, Multiplier & True-Length Replay",
 		Title:            "Preemption-Interrupted Workloads (`PartialExecution = 8s` Only) Replayed With `--interrupted-duration-multiplier 2.5` (`20s`)",
 		FeatureFocus:     "Workloads scraped from admission to preemption (`PartialExecution = 8.0s`, no `FullExecution`) replayed without preemption using `--interrupted-duration-multiplier 2.5` so each runs for `20.0s` (`> 8.0s` interrupted recording)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st71-partial-exec-preempted-multiplier-replay --interrupted-duration-multiplier 2.5",
+		CmdFlags:         "--interrupted-duration-multiplier 2.5",
 		SetupSummary:     "4-node (`16`-TPU) cluster where 4 `1`-node (`4`-TPU) `JobSet`s (`js-preempted-rec-0..3`) have ONLY `Admitted` (`t=0s`) + `PartialExecution` (`endTime=8s`, `executionDurationSeconds=8.0`, `interruptionReason='Preempted'`, no `FullExecution`, no pod annotation fallback). Replayed with `--interrupted-duration-multiplier 2.5`.",
 		ExpectedBehavior: "Because `FullExecution` is absent and no preemption occurs during replay, `kueue-optimizer testrunner` multiplies each job's observed `8.0s` partial duration by `2.5x` -> **`20.0s`** (`> 8.0s`). All 4 `JobSet`s run uninterrupted for `20s` across all `16` TPUs.",
 		ExpectedMetrics: []string{
@@ -176,9 +207,9 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 
 	// st72: Interrupted Preempted Workloads Replayed With True-Length Schema & CLI Override (Twin of st71)
 	inf72 := makeFPBaseInfra(4, false, nil)
-	inf72 = append(inf72,
-		makeInfraEvent(makeClusterQueue("cq-int-ov", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)})),
-		makeInfraEvent(makeLocalQueue("lq-int-ov", "cq-int-ov")),
+	appendInfra(&inf72,
+		makeClusterQueue("cq-int-ov", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)}),
+		makeLocalQueue("lq-int-ov", "cq-int-ov"),
 	)
 	var wf72, ex72 []common.OrderedObj
 	for i := 0; i < 4; i++ {
@@ -201,7 +232,7 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 		Category:         "15. Interrupted-Workload Recording, Multiplier & True-Length Replay",
 		Title:            "Preemption-Interrupted Workloads Replayed With Schema `trueDurationSeconds` & CLI `--interrupted-duration-override` (Twin of st71)",
 		FeatureFocus:     "Direct A/B twin of `st71`: explicit true lengths via schema `trueDurationSeconds` (`16s` on `js-0..1`) and CLI `--interrupted-duration-override js-preempted-rec-2=24s,js-preempted-rec-3=24s` (`> 8s` interrupted recording)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st72-partial-exec-preempted-true-length-override --interrupted-duration-override js-preempted-rec-2=24s,js-preempted-rec-3=24s",
+		CmdFlags:         "--interrupted-duration-override js-preempted-rec-2=24s,js-preempted-rec-3=24s",
 		SetupSummary:     "Identical 4-node (`16`-TPU) cluster and `8.0s` `PartialExecution`-only `JobSet`s as `st71`. `execution-time.json` carries `trueDurationSeconds: 16.0` on `js-0..1` and `22.0` on `js-2..3`, while CLI `--interrupted-duration-override` overrides `js-2..3` to `24s`.",
 		ExpectedBehavior: "`js-preempted-rec-0..1` run for exact **`16.0s`** (from schema `trueDurationSeconds`), while `js-preempted-rec-2..3` run for exact **`24.0s`** (CLI override taking highest precedence over schema `22.0s`), creating a clean two-step (`16s` -> `24s`) completion profile (`avg = 20s`, `~83%` cluster saturation over `24s`).",
 		ExpectedMetrics: []string{
@@ -224,9 +255,9 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 
 	// st73: Node-Failure Interrupted TAS Workloads Replayed With Schema missingDurationMultiplier Alongside FullExecution Peers
 	inf73 := makeFPBaseInfra(8, true, nil)
-	inf73 = append(inf73,
-		makeInfraEvent(makeClusterQueue("cq-nf-mult", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})),
-		makeInfraEvent(makeLocalQueue("lq-nf-mult", "cq-nf-mult")),
+	appendInfra(&inf73,
+		makeClusterQueue("cq-nf-mult", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-nf-mult", "cq-nf-mult"),
 	)
 	var wf73, ex73 []common.OrderedObj
 	for i := 0; i < 2; i++ {
@@ -256,7 +287,6 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 		Category:         "15. Interrupted-Workload Recording, Multiplier & True-Length Replay",
 		Title:            "Node-Failure Interrupted TAS Workloads (`PartialExecution = 7s`, `missingDurationMultiplier = 2.5`) Replayed Alongside `FullExecution` Peers",
 		FeatureFocus:     "Schema `interruptionReason: 'NodeFailure'` + `missingDurationMultiplier: 2.5` scaling interrupted TAS `JobSet`s from `7.0s -> 17.5s` while leaving `FullExecution = 14.0s` peer `JobSet`s untouched",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st73-partial-exec-node-failure-multiplier-replay",
 		SetupSummary:     "8-node (`32`-TPU) 7-level TAS cluster with 4 `2`-node (`8`-TPU, `2x2x2-id`) `JobSet`s at `t=0s`: `js-nf-interrupted-0..1` have ONLY `PartialExecution` (`7.0s`, `interruptionReason='NodeFailure'`, `missingDurationMultiplier=2.5`), while `js-full-peer-0..1` have `FullExecution` (`14.0s`).",
 		ExpectedBehavior: "On the healthy replay cluster, `js-nf-interrupted-0..1` run for **`7.0s * 2.5 = 17.5s`** (`> 7.0s`), while `js-full-peer-0..1` run for their exact **`14.0s`** `FullExecution` duration.",
 		ExpectedMetrics: []string{
@@ -279,47 +309,16 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 
 	// st74: Interrupted t0 Pre-Admitted Workloads + Scrape-End Cutoff PartialExecution Flush
 	inf74 := makeFPBaseInfra(8, false, nil)
-	inf74 = append(inf74,
-		makeInfraEvent(makeClusterQueue("cq-t0-cut", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})),
-		makeInfraEvent(makeLocalQueue("lq-t0-cut", "cq-t0-cut")),
+	appendInfra(&inf74,
+		makeClusterQueue("cq-t0-cut", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-t0-cut", "cq-t0-cut"),
 	)
 	var wf74, ex74 []common.OrderedObj
 	for i := 0; i < 4; i++ {
-		t0Pods, t0WF, t0ExOrig := makeT0AdmittedJobSetEvents(t0JobOpts{
+		addT0PreemptedJobSet(&inf74, &wf74, &ex74, t0JobOpts{
 			name: fmt.Sprintf("js-t0-interrupted-%d", i), remainingSec: 6.0, lq: "lq-t0-cut", cq: "cq-t0-cut",
 			nodeNames: []string{fmt.Sprintf("st-node-0%d", i)}, numPods: 1, prio: "p-standard",
 		})
-		t0ExPl, _ := t0ExOrig[0].GetObj("payload")
-		t0WLName := t0ExPl.GetString("workloadName")
-		stripT0PodExecAnnotationKeepEmpty(&t0WF)
-		wf74 = append(wf74, t0WF)
-		inf74 = append(inf74, t0Pods...)
-		ex74 = append(ex74, t0ExOrig[0], common.Obj(
-			common.K("timestamp", fmtTS(6.0)),
-			common.K("eventType", "PartialExecution"),
-			common.K("workloadState", "NotAdmitted"),
-			common.K("payload", common.Obj(
-				common.K("executionType", "Partial"),
-				common.K("workloadName", t0WLName),
-				common.K("namespace", defaultNS),
-				common.K("ownerKind", "JobSet"),
-				common.K("ownerName", fmt.Sprintf("js-t0-interrupted-%d", i)),
-				common.K("ownerAPIVersion", "jobset.x-k8s.io/v1alpha2"),
-				common.K("localQueueName", "lq-t0-cut"),
-				common.K("clusterQueueName", "cq-t0-cut"),
-				common.K("priorityClassName", "p-standard"),
-				common.K("creationTime", fmtTS(0.0)),
-				common.K("admittedTime", fmtTS(0.0)),
-				common.K("endTime", fmtTS(6.0)),
-				common.K("executionDurationSeconds", common.PyFloat(6.0)),
-				common.K("executionDuration", "6s"),
-				common.K("preempted", true),
-				common.K("preemptionCount", 1),
-				common.K("interruptionReason", "Preempted"),
-				common.K("interruptionCount", 1),
-				common.K("reason", "Preempted"),
-			)),
-		))
 	}
 	for i := 0; i < 4; i++ {
 		wEv, eEvs := makeFPJobSetPartialOrFullEvents(fpWorkOpts{
@@ -335,7 +334,7 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 		Category:         "15. Interrupted-Workload Recording, Multiplier & True-Length Replay",
 		Title:            "Interrupted `t0` `PodGroup` Multiplier Extension (`6s -> 15s`) + Mid-Flight `ScrapeEnded` Cutoff Recording",
 		FeatureFocus:     "Extends `t0` pre-admitted pods whose `deletionTime=6s` came from preemption (`PartialExecution` only) to `15.0s` (`2.5x`) when replayed without preemption, and verifies `cluster-scraper` flushes `PartialExecution (ScrapeEnded)` at `--duration 22s`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st74-partial-exec-t0-interrupted-and-scrape-cutoff --no-skip-initial-offset --duration 22s --interrupted-duration-multiplier 2.5",
+		CmdFlags:         "--no-skip-initial-offset --duration 22s --interrupted-duration-multiplier 2.5",
 		SetupSummary:     "8-node (`32`-TPU) cluster: 4 `t0` `PodGroup`s (`16` TPUs) recorded `PartialExecution = 6.0s` (`Preempted`, `deletionTime = t0+6s`, no `FullExecution`); 4 arriving `JobSet`s (`16` TPUs, `32s`) enter at `t=3s`. Run with `--no-skip-initial-offset --duration 22s --interrupted-duration-multiplier 2.5`.",
 		ExpectedBehavior: "Because the `4` `t0` workloads are NOT preempted during replay, `pkg/runner` extends their `t0` pod lifetimes from `6s` to **`6.0s * 2.5 = 15.0s`**, so they complete at `t≈15s` (`COMPLETED ONLY = 4`). Meanwhile, the `4` `t=3s` `JobSet`s (`32s`) are still running at `t=22s` (`ACTIVE AT END = 4`), and `cluster-scraper` flushes `PartialExecution` (`interruptionReason: 'ScrapeEnded'`, `~19s`) for all 4 in-flight jobs on shutdown!",
 		ExpectedMetrics: []string{
@@ -371,41 +370,10 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 		for k := 0; k < 4; k++ {
 			rackNodes[k] = fmt.Sprintf("st-node-%02d", rI*4+k)
 		}
-		t0Pods, t0WF, t0ExOrig := makeT0AdmittedJobSetEvents(t0JobOpts{
+		addT0PreemptedJobSet(&inf75, &wf75, &ex75, t0JobOpts{
 			name: fmt.Sprintf("js-t0-low-rack-%d", rI), remainingSec: 8.0, lq: "lq-combo", cq: "cq-combo",
 			nodeNames: rackNodes, numPods: 4, prio: "p-low", tasLevel: "cloud.google.com/gke-tpu-partition-2x2x4-id",
 		})
-		t0ExPl, _ := t0ExOrig[0].GetObj("payload")
-		t0WLName := t0ExPl.GetString("workloadName")
-		stripT0PodExecAnnotationKeepEmpty(&t0WF)
-		wf75 = append(wf75, t0WF)
-		inf75 = append(inf75, t0Pods...)
-		ex75 = append(ex75, t0ExOrig[0], common.Obj(
-			common.K("timestamp", fmtTS(8.0)),
-			common.K("eventType", "PartialExecution"),
-			common.K("workloadState", "NotAdmitted"),
-			common.K("payload", common.Obj(
-				common.K("executionType", "Partial"),
-				common.K("workloadName", t0WLName),
-				common.K("namespace", defaultNS),
-				common.K("ownerKind", "JobSet"),
-				common.K("ownerName", fmt.Sprintf("js-t0-low-rack-%d", rI)),
-				common.K("ownerAPIVersion", "jobset.x-k8s.io/v1alpha2"),
-				common.K("localQueueName", "lq-combo"),
-				common.K("clusterQueueName", "cq-combo"),
-				common.K("priorityClassName", "p-low"),
-				common.K("creationTime", fmtTS(0.0)),
-				common.K("admittedTime", fmtTS(0.0)),
-				common.K("endTime", fmtTS(8.0)),
-				common.K("executionDurationSeconds", common.PyFloat(8.0)),
-				common.K("executionDuration", "8s"),
-				common.K("preempted", true),
-				common.K("preemptionCount", 1),
-				common.K("interruptionReason", "Preempted"),
-				common.K("interruptionCount", 1),
-				common.K("reason", "Preempted"),
-			)),
-		))
 	}
 	for rI := 0; rI < 2; rI++ {
 		var unhealthy []string
@@ -444,7 +412,7 @@ func buildFailurePreemptionPartB() []*ScenarioSpec {
 		Category:         "15. Interrupted-Workload Recording, Multiplier & True-Length Replay",
 		Title:            "Combined Multi-Fault TAS Hot-Swap + `t0` Preemption Resubmit (`2.0x` Partial Multiplier) + `waitForPodsReady` Timeout",
 		FeatureFocus:     "End-to-end integration of all 4 capabilities: TAS failed-node hot-swap (`st-node-08` -> `st-node-11` with `0` node-failure evictions), `p-high` intra-CQ preemption of `2` `t0` `PodGroup`s, `2.0x` `--interrupted-duration-multiplier` (`8s -> 16s`) on resubmitted `t0` jobs, and `8s` `waitForPodsReady` deactivation of a stuck `JobSet`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st75-combined-tas-failure-hotswap-preemption-wfpr-stress --no-skip-initial-offset --interrupted-duration-multiplier 2.0 --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-recovery-timeout 18s --wait-for-pods-ready-backoff-limit 0",
+		CmdFlags:         "--no-skip-initial-offset --interrupted-duration-multiplier 2.0 --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-recovery-timeout 18s --wait-for-pods-ready-backoff-limit 0",
 		SetupSummary:     "16-node (`64`-TPU, `4` racks of `4` nodes) TAS cluster (`timeout=8s`, `recoveryTimeout=18s` exceeding `batch/v1` `Job`'s `10s` pod-recreation backoff, `backoffLimit=0`): `2` `t0` `p-low` `4`-node `PodGroup`s (`PartialExecution=8s`, scaled `2.0x -> 16s`), `2` `t=0s` `p-med` `3`-node `Job`s (`14s`), `st-node-08` fails at `t=4s`, `2` `t=5s` `p-high` `4`-node `JobSet`s (`10s`) preempt `t0` `p-low`, and `1` `t=6s` unready `p-low` `JobSet` hits `waitForPodsReady` (`8s`).",
 		ExpectedBehavior: "`st-node-08` failure at `t=4s` hot-swaps `p-med` onto `st-node-11` within `recoveryTimeout=18s` (`0` node-failure or recovery evictions); `p-high` preempts both `t0` `p-low` `PodGroup`s (`2` `InClusterQueue` evictions) which dynamically resubmit with **`16.0s`** (`8s * 2.0`) duration and complete on racks `0` & `1` after `p-high` finishes; `js-low-stuck-wfpr` never reaches `PodsReady=True` and gets evicted & deactivated after `timeout=8s` (`1` `PodsReadyTimeout`/`Deactivated` eviction).",
 		ExpectedMetrics: []string{

@@ -30,8 +30,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 	// st01: 50% Cluster Saturation via Single ClusterQueue Quota Cap
 	inf := baseClusterInfra(baseInfraOpts{numNodes: 8})
 	var wf, ex []common.OrderedObj
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-half", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-half", "cq-half")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-half", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)}),
+		makeLocalQueue("lq-half", "cq-half"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-half-%02d", i), arrivalSec: 0.0, durationSec: 20.0, lq: "lq-half", cq: "cq-half"})
 	}
@@ -41,7 +43,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "1. Baseline Saturation & Accounting",
 		Title:            "50% Cluster Saturation Limited by Single ClusterQueue Quota",
 		FeatureFocus:     "Single CQ quota ceiling (`16/32` TPUs = 50% of physical cluster) across 2 back-to-back waves",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st01-50pct-single-cq-quota-cap",
 		SetupSummary:     "8-node cluster (`32` TPUs total). Single `ClusterQueue` `cq-half` configured with `nominalQuota = 16` TPUs (`50%` of cluster) and no cohort. 8 single-node (`4`-TPU, `20s`) jobs arrive simultaneously at `t=0s`.",
 		ExpectedBehavior: "Wave 1 (4 jobs = `16` TPUs) admits at `t=0s` and runs from `0s` to `20s` while 4 physical nodes sit completely idle due to the CQ quota ceiling. Wave 2 (remaining 4 jobs = `16` TPUs) waits `20s` in queue, admits at `t=20s`, and finishes at `t=40s`.",
 		ExpectedMetrics: []string{
@@ -67,8 +68,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 
 	// st02: 100% Full Cluster Saturation (Zero Queueing)
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-full", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-full", "cq-full")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-full", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-full", "cq-full"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-full-%02d", i), arrivalSec: 0.0, durationSec: 35.0, lq: "lq-full", cq: "cq-full"})
 	}
@@ -78,7 +81,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "1. Baseline Saturation & Accounting",
 		Title:            "100% Full Cluster Saturation in a Single Immediate Wave",
 		FeatureFocus:     "Full `32/32` TPU saturation with zero queueing delay and zero evictions",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st02-100pct-full-cluster-saturation",
 		SetupSummary:     "8-node cluster (`32` TPUs). Single `ClusterQueue` `cq-full` with full `32`-TPU quota. 8 single-node (`4`-TPU, `35s`) workloads submitted at `t=0s`.",
 		ExpectedBehavior: "All 8 workloads admit immediately at `t=0s`, occupy all 8 nodes (`32/32` TPUs) continuously for `35s`, and finish together at `t=35s`.",
 		ExpectedMetrics: []string{
@@ -102,8 +104,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 
 	// st03: 25% Light Underloaded Cluster
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-light", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-light", "cq-light")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-light", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-light", "cq-light"),
+	)
 	for i := 0; i < 2; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-light-%02d", i), arrivalSec: 0.0, durationSec: 35.0, lq: "lq-light", cq: "cq-light"})
 	}
@@ -113,7 +117,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "1. Baseline Saturation & Accounting",
 		Title:            "25% Under-Saturated Cluster with Unrestricted Queue Quota",
 		FeatureFocus:     "Demand-limited (not quota-limited) 25% cluster utilization (`8/32` TPUs)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st03-25pct-light-underloaded-cluster",
 		SetupSummary:     "8-node cluster (`32` TPUs) and unrestricted `cq-light` (`32`-TPU quota), but only 2 single-node (`4`-TPU, `35s`) workloads submitted at `t=0s`.",
 		ExpectedBehavior: "Both jobs admit immediately (`8/32` TPUs used) while 6 nodes (`24` TPUs) remain idle throughout the `35s` run.",
 		ExpectedMetrics: []string{
@@ -136,8 +139,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 
 	// st04: Multi-Pod Per-Pod Resource Multiplication (2 pods x 4 TPU + 4 pods x 4 TPU)
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-mpod", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-mpod", "cq-mpod")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-mpod", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-mpod", "cq-mpod"),
+	)
 	addJob(&wf, &ex, jobOpts{name: "js-2pod-a", arrivalSec: 0.0, durationSec: 35.0, lq: "lq-mpod", cq: "cq-mpod", numPods: 2, tpuPerPod: common.IntPtr(4)})
 	addJob(&wf, &ex, jobOpts{name: "js-2pod-b", arrivalSec: 0.0, durationSec: 35.0, lq: "lq-mpod", cq: "cq-mpod", numPods: 2, tpuPerPod: common.IntPtr(4)})
 	addJob(&wf, &ex, jobOpts{name: "js-4pod-c", arrivalSec: 0.0, durationSec: 35.0, lq: "lq-mpod", cq: "cq-mpod", numPods: 4, tpuPerPod: common.IntPtr(4)})
@@ -147,7 +152,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "1. Baseline Saturation & Accounting",
 		Title:            "Multi-Pod Per-Pod Resource Scaling Verification (2-Pod & 4-Pod JobSets)",
 		FeatureFocus:     "Exact `num_pods × per_pod_tpu` accounting in `Section 5.4` + child Job/JobSet deduplication",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st04-multipod-4tpu-per-pod-saturation",
 		SetupSummary:     "8-node cluster (`32` TPUs = `8 × 4` TPUs). Only 3 `JobSet` objects submitted at `t=0s`: two 2-pod JobSets (`2 pods × 4 TPUs = 8 TPUs` each) and one 4-pod JobSet (`4 pods × 4 TPUs = 16 TPUs`), totaling `8 + 8 + 16 = 32 TPUs` (`8` pods across `3` workloads) for `35s`.",
 		ExpectedBehavior: "All 3 multi-pod JobSets admit together at `t=0s`, launching `2 + 2 + 4 = 8` pods that fill all 8 nodes (`32/32` TPUs) at 100% saturation.",
 		ExpectedMetrics: []string{
@@ -170,8 +174,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 
 	// st05: Mixed Completed Only + Active At End Split
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-split", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-split", "cq-split")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-split", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-split", "cq-split"),
+	)
 	for i := 0; i < 4; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-short-w1-%d", i), arrivalSec: 0.0, durationSec: 20.0, lq: "lq-split", cq: "cq-split"})
 	}
@@ -187,7 +193,7 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "1. Baseline Saturation & Accounting",
 		Title:            "50% Completed Workloads + 50% Active-at-End Workloads Decomposition",
 		FeatureFocus:     "Exact additive split `COMPLETED ONLY (~48%) + ACTIVE AT END (~50%) = EFFECTIVE SAT (~98%)` in Section 5.4",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st05-mixed-completed-and-active-at-end --duration 42s",
+		CmdFlags:         "--duration 42s",
 		SetupSummary:     "8-node cluster (`32` TPUs). Half the cluster (`4` nodes = `16` TPUs) runs two waves of short completed jobs (`20s` + `18s`); the other half (`4` nodes = `16` TPUs) runs 4 long `120s` jobs that are still actively running when `--duration 42s` ends the evaluation window.",
 		ExpectedBehavior: "8 short jobs complete cleanly before `t=42s` (`completed=8 [8 pods]`), while all 4 long jobs remain actively running at the exact end of the test (`active_at_end=4 [4 pods]`). Both groups contribute to `EFFECTIVE SAT`.",
 		ExpectedMetrics: []string{
@@ -213,8 +219,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 
 	// st06: StrictFIFO Head-of-Line Blocking
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-strict", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), queueingStrategy: "StrictFIFO"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-strict", "cq-strict")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-strict", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), queueingStrategy: "StrictFIFO"}),
+		makeLocalQueue("lq-strict", "cq-strict"),
+	)
 	addJob(&wf, &ex, jobOpts{name: "js-anchor-2n", arrivalSec: 0.0, durationSec: 30.0, lq: "lq-strict", cq: "cq-strict", numPods: 2})
 	addJob(&wf, &ex, jobOpts{name: "js-blocker-7n", arrivalSec: 1.0, durationSec: 15.0, lq: "lq-strict", cq: "cq-strict", numPods: 7})
 	for i := 0; i < 6; i++ {
@@ -226,7 +234,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "2. Queueing, Backfill & Topology",
 		Title:            "StrictFIFO Head-of-Line Blocking Under Heterogeneous Job Sizes",
 		FeatureFocus:     "`queueingStrategy: StrictFIFO` blocking 6 small 1-node jobs behind an inadmissible 7-node head-of-line job",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st06-strict-fifo-hol-blocking",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `cq-strict` (`StrictFIFO`). At `t=0s`, a 2-node (`8`-TPU, `30s`) anchor job starts, leaving `24` TPUs (`75%` of cluster) free. At `t=1s`, a 7-node (`28`-TPU, `15s`) blocker arrives. At `t=2s`, six 1-node (`4`-TPU, `15s`) jobs arrive.",
 		ExpectedBehavior: "Because `js-blocker-7n` needs `28` TPUs and only `24` are free, `StrictFIFO` keeps `js-blocker-7n` AND all 6 small jobs behind it pending for `29s` while 6 out of 8 cluster nodes sit idle. At `t=30s`, `js-anchor-2n` completes, `js-blocker-7n` + one 1-node job run (`30s–45s`), and the remaining 5 small jobs finish (`45s–60s`).",
 		ExpectedMetrics: []string{
@@ -249,8 +256,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 
 	// st07: BestEffortFIFO Backfill (Paired Twin of st06)
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-be", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), queueingStrategy: "BestEffortFIFO"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-be", "cq-be")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-be", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), queueingStrategy: "BestEffortFIFO"}),
+		makeLocalQueue("lq-be", "cq-be"),
+	)
 	addJob(&wf, &ex, jobOpts{name: "js-anchor-2n", arrivalSec: 0.0, durationSec: 30.0, lq: "lq-be", cq: "cq-be", numPods: 2})
 	addJob(&wf, &ex, jobOpts{name: "js-blocker-7n", arrivalSec: 1.0, durationSec: 15.0, lq: "lq-be", cq: "cq-be", numPods: 7})
 	for i := 0; i < 6; i++ {
@@ -262,7 +271,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "2. Queueing, Backfill & Topology",
 		Title:            "BestEffortFIFO Out-of-Order Backfill Eliminating Head-of-Line Blocking (Twin of st06)",
 		FeatureFocus:     "Direct A/B twin of `st06` with `queueingStrategy: BestEffortFIFO` proving out-of-order backfill",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st07-best-effort-fifo-backfill",
 		SetupSummary:     "Identical 8-node cluster, identical job sizes, and identical arrival timestamps as `st06`, changing ONLY `queueingStrategy` from `StrictFIFO` to `BestEffortFIFO`.",
 		ExpectedBehavior: "When `js-blocker-7n` cannot fit at `t=1s`, `BestEffortFIFO` immediately admits all 6 small 1-node jobs (`24` TPUs) at `t=2s` into the 6 free nodes (`100%` cluster fill from `t=2s` to `t=17s`), completes them all before `js-anchor-2n` finishes at `t=30s`, and then runs `js-blocker-7n` from `t=30s` to `t=45s` — cutting total makespan from `60s` (`st06`) down to `45s`.",
 		ExpectedMetrics: []string{
@@ -283,9 +291,11 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 
 	// st08: Single Priority Deep Backlog Staircase Waves
 	inf, wf, ex = baseClusterInfra(baseInfraOpts{numNodes: 8}), nil, nil
-	inf = append(inf, makeInfraEvent(makePriorityClass("p-standard", 100)))
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-waves", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-waves", "cq-waves")))
+	appendInfra(&inf,
+		makePriorityClass("p-standard", 100),
+		makeClusterQueue("cq-waves", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-waves", "cq-waves"),
+	)
 	for i := 0; i < 16; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-wave-%02d", i), arrivalSec: 0.0, durationSec: 12.0, lq: "lq-waves", cq: "cq-waves", numPods: 2, prio: "p-standard"})
 	}
@@ -295,7 +305,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "2. Queueing, Backfill & Topology",
 		Title:            "Deterministic 4-Wave Backlog Wait-Time Staircase (`0s, 12s, 24s, 36s`)",
 		FeatureFocus:     "Histogram percentile accuracy (`P50`, `P90`, `P99`, `AVG`) in Section 5.2 across 4 discrete admission waves",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st08-single-priority-deep-backlog-waves",
 		SetupSummary:     "8-node (`32`-TPU) cluster. 16 identical 2-node (`8`-TPU, `12s`) workloads with priority `p-standard (100)` submitted simultaneously at `t=0s` (4x cluster capacity).",
 		ExpectedBehavior: "Exactly 4 jobs (`32` TPUs) execute per wave across 4 crisp waves: Wave 1 waits `0s`, Wave 2 waits `12s`, Wave 3 waits `24s`, Wave 4 waits `36s`. All 16 complete at `t≈48s`.",
 		ExpectedMetrics: []string{
@@ -324,8 +333,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		},
 	})
 	wf, ex = nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-prio-order", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "Never"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-prio-order", "cq-prio-order")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-prio-order", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "Never"}),
+		makeLocalQueue("lq-prio-order", "cq-prio-order"),
+	)
 	for i := 0; i < 4; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-init-%d", i), arrivalSec: 0.0, durationSec: 15.0, lq: "lq-prio-order", cq: "cq-prio-order", numPods: 2, prio: "p-low"})
 	}
@@ -344,7 +355,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "2. Queueing, Backfill & Topology",
 		Title:            "Multi-Priority Queue Reordering Without Preemption (`withinClusterQueue: Never`)",
 		FeatureFocus:     "Per-priority wait-time breakdown in `Section 5.2` when `withinClusterQueue: Never`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st09-multi-priority-non-preemptive-ordering",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `withinClusterQueue: Never`. Initial wave of 4 `p-low (50)` jobs (`15s`) occupies `32/32` TPUs at `t=0s`. While full, 4 `p-low (50)` arrive at `t=2s`, 4 `p-high (500)` arrive at `t=3s`, and 4 `p-critical (1000)` arrive at `t=4s`.",
 		ExpectedBehavior: "Zero running `t=0` jobs are preempted (`withinClusterQueue: Never`). When the initial wave finishes at `t=15s`, `p-critical (1000)` jumps ahead of `p-high` and `p-low` (`wait ≈ 11s`), followed by `p-high (500)` at `t=27s` (`wait ≈ 24s`), and finally the queued `p-low (50)` jobs at `t=39s` (`wait ≈ 37s`).",
 		ExpectedMetrics: []string{
@@ -368,8 +378,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 	// st10: TAS Sub-Slice & Cube Topology Packing
 	inf = baseClusterInfra(baseInfraOpts{numNodes: 16, tpuPerNode: common.IntPtr(4), cpuPerNode: 32, memGiPerNode: 128, withTopology: true})
 	wf, ex = nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-tas", cqOpts{tpuQuota: 64, cpuQuota: common.IntPtr(512), memGiQuota: common.IntPtr(2048)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-tas", "cq-tas")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-tas", cqOpts{tpuQuota: 64, cpuQuota: common.IntPtr(512), memGiQuota: common.IntPtr(2048)}),
+		makeLocalQueue("lq-tas", "cq-tas"),
+	)
 	addJob(&wf, &ex, jobOpts{name: "js-tas-8n", arrivalSec: 0.0, durationSec: 35.0, lq: "lq-tas", cq: "cq-tas", numPods: 8, tasLevel: "cloud.google.com/gke-tpu-partition-2x4x4-id"})
 	addJob(&wf, &ex, jobOpts{name: "js-tas-4n", arrivalSec: 0.0, durationSec: 35.0, lq: "lq-tas", cq: "cq-tas", numPods: 4, tasLevel: "cloud.google.com/gke-tpu-partition-2x2x4-id"})
 	addJob(&wf, &ex, jobOpts{name: "js-tas-2n", arrivalSec: 0.0, durationSec: 35.0, lq: "lq-tas", cq: "cq-tas", numPods: 2, tasLevel: "cloud.google.com/gke-tpu-partition-2x2x2-id"})
@@ -381,7 +393,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "2. Queueing, Backfill & Topology",
 		Title:            "7-Level Topology-Aware Scheduling (TAS) Exact Binary Tree Cube Packing",
 		FeatureFocus:     "Kueue `Topology` + `ResourceFlavor.spec.topologyName` + `kueue.x-k8s.io/podset-required-topology` packing `8+4+2+1+1 = 16` nodes",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st10-tas-subslice-and-cube-packing",
 		SetupSummary:     "16-node (`64`-TPU) v7x cube with full 7-level hierarchy (`block -> 4x4x4 -> 2x4x4 -> 2x2x4 -> 2x2x2 -> 2x2x1 -> hostname`). 5 workloads submitted at `t=0s` whose binary partition sizes sum to `8 + 4 + 2 + 1 + 1 = 16` nodes (`64/64` TPUs).",
 		ExpectedBehavior: "Kueue TAS assigns each JobSet to a non-overlapping aligned sub-tree (`p244-0`, `p224-2`, `p222-6`, `p221-14`, `p221-15`) on the very first scheduling cycle with zero fragmentation.",
 		ExpectedMetrics: []string{
@@ -409,8 +420,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 	// st11: Preemption Disabled Control (withinClusterQueue: Never)
 	inf = baseClusterInfra(baseInfraOpts{numNodes: 8, priorityClasses: []prioPair{{"p-low", 100}, {"p-high", 1000}}})
 	wf, ex = nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-no-preempt", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "Never"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-no-preempt", "cq-no-preempt")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-no-preempt", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "Never"}),
+		makeLocalQueue("lq-no-preempt", "cq-no-preempt"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-low-%d", i), arrivalSec: 0.0, durationSec: 30.0, lq: "lq-no-preempt", cq: "cq-no-preempt", prio: "p-low"})
 	}
@@ -423,7 +436,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "3. Intra-CQ Preemption Matrix",
 		Title:            "Intra-CQ Preemption Disabled Control (`withinClusterQueue: Never`)",
 		FeatureFocus:     "Baseline control for `st12`: high-priority arrivals wait patiently without preempting running low-priority jobs",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st11-preempt-within-cq-never",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `withinClusterQueue: Never`. 8 `p-low (100)` jobs (`30s`) fill all `32` TPUs at `t=0s`. 4 `p-high (1000)` jobs (`20s`) arrive at `t=8s`.",
 		ExpectedBehavior: "All 8 `p-low` jobs run uninterrupted from `0s` to `30s`. All 4 `p-high` jobs wait `22s` (`t=8s -> t=30s`), then run from `30s` to `50s`. Zero work is lost.",
 		ExpectedMetrics: []string{
@@ -446,8 +458,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 	// st12: Intra-CQ Preemption Enabled (withinClusterQueue: LowerPriority — Twin of st11)
 	inf = baseClusterInfra(baseInfraOpts{numNodes: 8, priorityClasses: []prioPair{{"p-low", 100}, {"p-high", 1000}}})
 	wf, ex = nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-preempt", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "LowerPriority"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-preempt", "cq-preempt")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-preempt", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "LowerPriority"}),
+		makeLocalQueue("lq-preempt", "cq-preempt"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-low-%d", i), arrivalSec: 0.0, durationSec: 30.0, lq: "lq-preempt", cq: "cq-preempt", prio: "p-low"})
 	}
@@ -460,7 +474,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "3. Intra-CQ Preemption Matrix",
 		Title:            "Immediate Intra-CQ Preemption (`withinClusterQueue: LowerPriority` — Twin of st11)",
 		FeatureFocus:     "Direct A/B twin of `st11` enabling `withinClusterQueue: LowerPriority`: verifies eviction counters, `p-high` near-zero wait, and requeued completion",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st12-preempt-within-cq-lower-priority",
 		SetupSummary:     "Identical 8-node cluster and identical 12 workloads as `st11`, changing ONLY `withinClusterQueue` from `Never` to `LowerPriority`.",
 		ExpectedBehavior: "At `t=8s`, arrival of the 4 `p-high (1000)` jobs immediately preempts 4 of the 8 running `p-low (100)` jobs (`kueue_evicted_workloads_total` increments by `4`). The 4 `p-high` jobs start immediately (`wait < 2s`), finish at `t=28s`, and the 4 preempted `p-low` jobs are automatically re-admitted and run to completion.",
 		ExpectedMetrics: []string{
@@ -487,8 +500,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 	// st13: Equal-Priority Preemption (withinClusterQueue: LowerOrNewerEqualPriority)
 	inf = baseClusterInfra(baseInfraOpts{numNodes: 8, priorityClasses: []prioPair{{"p-equal", 500}}})
 	wf, ex = nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-equal-preempt", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "LowerOrNewerEqualPriority"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-equal-preempt", "cq-equal-preempt")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-equal-preempt", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "LowerOrNewerEqualPriority"}),
+		makeLocalQueue("lq-equal-preempt", "cq-equal-preempt"),
+	)
 	for i := 0; i < 5; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-eq-init-%d", i), arrivalSec: 0.0, durationSec: 30.0, lq: "lq-equal-preempt", cq: "cq-equal-preempt", prio: "p-equal"})
 	}
@@ -503,7 +518,6 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "3. Intra-CQ Preemption Matrix",
 		Title:            "Equal-Priority Timestamp Semantics (`withinClusterQueue: LowerOrNewerEqualPriority`)",
 		FeatureFocus:     "Verifies `LowerOrNewerEqualPriority` protects older `t=0s` incumbents while allowing an older `t=2s` waiting job to preempt newer `t=5s` equal-priority backfills without ping-pong loops",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st13-preempt-within-cq-lower-or-newer-equal",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `queueingStrategy: BestEffortFIFO`, `withinClusterQueue: LowerOrNewerEqualPriority`, single priority class `p-equal (500)`. 6 older `1-pod` jobs start at `t=0s` (`24/32` TPUs, one finishing at `t=12s`); 1 `3-pod` (`12`-TPU) job arrives at `t=2s` (blocked behind `t=0s` incumbents); 2 newer `1-pod` jobs arrive at `t=5s` and backfill to `32/32` TPUs until `t=12s`, when the older `t=2s` job preempts the newer `t=5s` jobs.",
 		ExpectedBehavior: "`t=0s` older incumbents are protected at `t=2s`; `t=5s` newer jobs backfill the `8` free TPUs (`t=5s..12s`); at `t=12s` the older `t=2s` job preempts the 2 newer `t=5s` jobs (`InClusterQueue = 2` evictions) with zero counter-preemption ping-pong loop, and all `9/9` jobs complete cleanly.",
 		ExpectedMetrics: []string{
@@ -531,8 +545,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		},
 	})
 	wf, ex = nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-cascade", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "LowerPriority"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-cascade", "cq-cascade")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-cascade", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "LowerPriority"}),
+		makeLocalQueue("lq-cascade", "cq-cascade"),
+	)
 	for i := 0; i < 4; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-t1-%d", i), arrivalSec: 0.0, durationSec: 35.0, lq: "lq-cascade", cq: "cq-cascade", numPods: 2, prio: "tier-1"})
 	}
@@ -551,7 +567,7 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "3. Intra-CQ Preemption Matrix",
 		Title:            "4-Tier Cascading Preemption Chain (`tier-1 -> tier-2 -> tier-3 -> tier-4`)",
 		FeatureFocus:     "Multi-wave cascading preemptions (`12` total evictions across 3 distinct priority transitions) and time-to-eviction histogram accuracy",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st14-multi-tier-cascading-preemption --duration 42s",
+		CmdFlags:         "--duration 42s",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `withinClusterQueue: LowerPriority`. Four 4-job (`32`-TPU) waves arrive every `7s` with strictly ascending priority: `tier-1 (100)` at `t=0s`, `tier-2 (300)` at `t=7s`, `tier-3 (600)` at `t=14s`, `tier-4 (1000)` at `t=21s` (`18s` duration), evaluated over `--duration 42s`.",
 		ExpectedBehavior: "`tier-1` runs `0s–7s` and gets evicted by `tier-2`; `tier-2` runs `7s–14s` and gets evicted by `tier-3`; `tier-3` runs `14s–21s` and gets evicted by `tier-4`; `tier-4` runs `21s–39s` to full completion.",
 		ExpectedMetrics: []string{
@@ -575,8 +591,10 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 	// st15: Adversarial Late-Preemption "Badput" Collapse Stress Test
 	inf = baseClusterInfra(baseInfraOpts{numNodes: 8, priorityClasses: []prioPair{{"p-batch", 100}, {"p-urgent", 1000}}})
 	wf, ex = nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-badput", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "LowerPriority"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-badput", "cq-badput")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-badput", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512), withinCQ: "LowerPriority"}),
+		makeLocalQueue("lq-badput", "cq-badput"),
+	)
 	for i := 0; i < 8; i++ {
 		addJob(&wf, &ex, jobOpts{name: fmt.Sprintf("js-victim-%d", i), arrivalSec: 0.0, durationSec: 30.0, lq: "lq-badput", cq: "cq-badput", prio: "p-batch"})
 	}
@@ -589,7 +607,7 @@ func buildCat01To03Scenarios() []*ScenarioSpec {
 		Category:         "3. Intra-CQ Preemption Matrix",
 		Title:            "Adversarial Late-Preemption Goodput Collapse (`Sec 5.1 ≈ 98%` vs `Sec 5.4 ≈ 35%`)",
 		FeatureFocus:     "Stress-tests the gap between raw quota occupancy (`Sec 5.1`) and uninterrupted effective saturation (`Sec 5.4`)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s",
+		CmdFlags:         "--duration 41s",
 		SetupSummary:     "8-node (`32`-TPU) cluster, `withinClusterQueue: LowerPriority`. 8 `p-batch (100)` jobs (`30s` duration) occupy `100%` of the cluster from `t=0s` to `t=26s` (`87%` done), when 8 `p-urgent (1000)` jobs (`14s` duration) arrive at `t=26s`, preempt ALL 8 batch jobs, and finish at `t=40s` (window cut at `--duration 41s`).",
 		ExpectedBehavior: "For `26s` out of `41s` (`63%` of wall-clock time), the cluster runs work that is killed right before completion. Only the 8 `p-urgent` jobs (`14s / 41s ≈ 34%` of wall-clock time) complete uninterrupted.",
 		ExpectedMetrics: []string{

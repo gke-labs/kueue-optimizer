@@ -48,47 +48,7 @@ type FleetSaturationReport struct {
 }
 
 func workloadClusterTarget(wl map[string]any) string {
-	return strings.TrimSpace(asString(asMap(wl["status"])["clusterName"]))
-}
-
-func withScopedNamespace(obj map[string]any, prefix string) map[string]any {
-	out := maps.Clone(obj)
-	if out == nil {
-		out = make(map[string]any)
-	}
-	meta := maps.Clone(asMap(obj["metadata"]))
-	if meta == nil {
-		meta = make(map[string]any)
-	}
-	ns := defaultNamespace(asString(meta["namespace"]))
-	if !SatSystemNamespaces[ns] {
-		meta["namespace"] = prefix + "__" + ns
-	}
-	out["metadata"] = meta
-	return out
-}
-
-func scopeSnapshotWorkloadsAndPods(workerName string, snap map[string]any) ([]map[string]any, []map[string]any) {
-	rawWls := asMapSlice(snap["workloads"])
-	scopedWls := make([]map[string]any, 0, len(rawWls))
-	for _, wl := range rawWls {
-		scopedWls = append(scopedWls, withScopedNamespace(wl, workerName))
-	}
-	rawPods := asMapSlice(snap["pods"])
-	scopedPods := make([]map[string]any, 0, len(rawPods))
-	for _, pod := range rawPods {
-		scopedPods = append(scopedPods, withScopedNamespace(pod, workerName))
-	}
-	return scopedWls, scopedPods
-}
-
-func workloadHasTrueCondition(wl map[string]any, condType string) bool {
-	for _, c := range asMapSlice(asMap(wl["status"])["conditions"]) {
-		if asString(c["type"]) == condType && asString(c["status"]) == "True" {
-			return true
-		}
-	}
-	return false
+	return strings.TrimSpace(schema.AnyToString(schema.AsMap(wl["status"])["clusterName"]))
 }
 
 func markWorkloadStaleInterrupted(wl map[string]any) map[string]any {
@@ -96,14 +56,14 @@ func markWorkloadStaleInterrupted(wl map[string]any) map[string]any {
 	if out == nil {
 		out = make(map[string]any)
 	}
-	st := maps.Clone(asMap(wl["status"]))
+	st := maps.Clone(schema.AsMap(wl["status"]))
 	if st == nil {
 		st = make(map[string]any)
 	}
-	existing := asMapSlice(st["conditions"])
+	existing := schema.SliceOfMaps(st["conditions"])
 	updated := make([]any, 0, len(existing)+2)
 	for _, c := range existing {
-		t := asString(c["type"])
+		t := schema.AnyToString(c["type"])
 		if t != "Admitted" && t != "Evicted" {
 			updated = append(updated, c)
 		}
@@ -118,14 +78,14 @@ func markWorkloadStaleInterrupted(wl map[string]any) map[string]any {
 }
 
 func reconcileWorkerWorkloadWithManager(wWL, mWL map[string]any, isWorkerStale bool) map[string]any {
-	mgrTerminal := workloadHasTrueCondition(mWL, "Finished") ||
-		workloadHasTrueCondition(mWL, "Evicted") ||
-		workloadHasTrueCondition(mWL, "Preempted")
+	mgrTerminal := schema.HasConditionTrue(mWL, "Finished") ||
+		schema.HasConditionTrue(mWL, "Evicted") ||
+		schema.HasConditionTrue(mWL, "Preempted")
 	if mgrTerminal {
 		return mWL
 	}
 	if isWorkerStale {
-		if workloadHasTrueCondition(mWL, "Admitted") || workloadHasTrueCondition(wWL, "Admitted") {
+		if schema.HasConditionTrue(mWL, "Admitted") || schema.HasConditionTrue(wWL, "Admitted") {
 			return markWorkloadStaleInterrupted(mWL)
 		}
 		return mWL
@@ -142,12 +102,8 @@ func workerSnapshotStaleness(
 	rawSnap := payload.Snapshot
 	var capturedAt *float64
 	if rawSnap != nil {
-		if rawCap, ok := rawSnap["capturedAtEpoch"]; ok && rawCap != nil {
-			if _, isBool := rawCap.(bool); !isBool {
-				if f, ok := parseFloatAny(rawCap); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
-					capturedAt = &f
-				}
-			}
+		if f, ok := parseFloatAny(rawSnap["capturedAtEpoch"]); ok {
+			capturedAt = &f
 		}
 	}
 
@@ -166,7 +122,7 @@ func workerSnapshotStaleness(
 
 	snapFlag := false
 	if rawSnap != nil {
-		if b, ok := rawSnap["snapshotIsStale"].(bool); ok && b {
+		if b, ok := schema.AsBool(rawSnap["snapshotIsStale"]); ok && b {
 			snapFlag = true
 		}
 	}
@@ -180,22 +136,16 @@ func workerSnapshotStaleness(
 }
 
 func mkOriginCopyRank(wWL map[string]any, isWorkerStale bool) int {
-	finishedOK := false
-	evicted := workloadHasTrueCondition(wWL, "Evicted") || workloadHasTrueCondition(wWL, "Preempted")
-	for _, cond := range asMapSlice(asMap(wWL["status"])["conditions"]) {
-		if asString(cond["type"]) == "Finished" && strings.EqualFold(asString(cond["status"]), "true") {
-			if !IsFailedFinishCondition(asString(cond["reason"]), asString(cond["message"])) {
-				finishedOK = true
-				break
-			}
-		}
-	}
+	evicted := schema.HasConditionTrue(wWL, "Evicted") || schema.HasConditionTrue(wWL, "Preempted")
+	cFin := schema.GetCondition(wWL, "Finished")
+	finishedOK := cFin != nil && isTrueString(cFin["status"]) &&
+		!schema.IsFailedFinishCondition(schema.AnyToString(cFin["reason"]), schema.AnyToString(cFin["message"]))
 	if finishedOK && !evicted {
 		return 3
 	}
 	if !isWorkerStale &&
-		workloadHasTrueCondition(wWL, "Admitted") &&
-		!workloadHasTrueCondition(wWL, "Finished") &&
+		schema.HasConditionTrue(wWL, "Admitted") &&
+		!schema.HasConditionTrue(wWL, "Finished") &&
 		!evicted {
 		return 2
 	}
@@ -206,16 +156,14 @@ func mkOriginCopyRank(wWL map[string]any, isWorkerStale bool) int {
 }
 
 func isManagementLocalRunningOrCompleted(wl map[string]any) bool {
-	if workloadHasTrueCondition(wl, "Evicted") || workloadHasTrueCondition(wl, "Preempted") {
+	if schema.HasConditionTrue(wl, "Evicted") || schema.HasConditionTrue(wl, "Preempted") {
 		return false
 	}
-	if workloadHasTrueCondition(wl, "Admitted") {
+	if schema.HasConditionTrue(wl, "Admitted") {
 		return true
 	}
-	for _, cond := range asMapSlice(asMap(wl["status"])["conditions"]) {
-		if asString(cond["type"]) == "Finished" && asString(cond["status"]) == "True" {
-			return !IsFailedFinishCondition(asString(cond["reason"]), asString(cond["message"]))
-		}
+	if cFin := schema.GetCondition(wl, "Finished"); cFin != nil && schema.AsString(cFin["status"]) == "True" {
+		return !schema.IsFailedFinishCondition(schema.AnyToString(cFin["reason"]), schema.AnyToString(cFin["message"]))
 	}
 	return false
 }
@@ -232,8 +180,8 @@ func workerSnapshotMissingCapacity(
 		)
 	}
 	if bundle.OfflineWorkers[wName] &&
-		len(asMapSlice(payload.Snapshot["nodes"])) == 0 &&
-		len(asMapSlice(payload.Snapshot["nodeCapacityTimeline"])) == 0 {
+		len(schema.SliceOfMaps(payload.Snapshot["nodes"])) == 0 &&
+		len(schema.SliceOfMaps(payload.Snapshot["nodeCapacityTimeline"])) == 0 {
 		return true, fmt.Sprintf(
 			"Offline worker '%s' (%s) snapshot has no nodes or nodeCapacityTimeline; excluding '%s' workloads from worker fleet saturation.",
 			wName, payload.Namespace, wName,
@@ -242,12 +190,10 @@ func workerSnapshotMissingCapacity(
 	return false, ""
 }
 
-func synthesizeMultiKueueWorkerSnapshotsDetailed(
+func reconcileMultiKueueWorkerSnapshots(
 	bundle *MultiKueueMetricsBundle,
-	buildFleetSnapshot bool,
 ) (
 	map[string]map[string]any,
-	map[string]any,
 	map[string]WorkerSaturationProvenance,
 	[]map[string]any,
 	[]string,
@@ -265,13 +211,12 @@ func synthesizeMultiKueueWorkerSnapshotsDetailed(
 	warnings := make([]string, 0)
 
 	if mgrSnap != nil {
-		for _, wl := range asMapSlice(mgrSnap["workloads"]) {
-			meta := asMap(wl["metadata"])
-			ns := defaultNamespace(asString(meta["namespace"]))
-			if SatSystemNamespaces[ns] {
+		for _, wl := range schema.SliceOfMaps(mgrSnap["workloads"]) {
+			ns := defaultNamespace(schema.MetaNamespace(wl))
+			if schema.SatSystemNamespaces[ns] {
 				continue
 			}
-			name := asString(meta["name"])
+			name := schema.MetaName(wl)
 			if name != "" {
 				mgrWLByKey[NamespacedKey{Namespace: ns, Name: name}] = wl
 			}
@@ -300,7 +245,7 @@ func synthesizeMultiKueueWorkerSnapshotsDetailed(
 	}
 
 	outageIntervalsByWorker := collectWorkerOutageIntervals(bundle)
-	workerNames := sortedWorkerKeys(bundle.Workers)
+	workerNames := schema.SortedKeys(bundle.Workers)
 
 	type originKey struct {
 		origin string
@@ -316,14 +261,13 @@ func synthesizeMultiKueueWorkerSnapshotsDetailed(
 		for _, wName := range workerNames {
 			wIsStale, _ := workerSnapshotStaleness(bundle, wName, outageIntervalsByWorker)
 			rawSnap := bundle.Workers[wName].Snapshot
-			for _, wWL := range asMapSlice(rawSnap["workloads"]) {
-				wMeta := asMap(wWL["metadata"])
-				origin := strings.TrimSpace(asString(asMap(wMeta["labels"])["kueue.x-k8s.io/multikueue-origin"]))
-				wWLName := asString(wMeta["name"])
+			for _, wWL := range schema.SliceOfMaps(rawSnap["workloads"]) {
+				origin := strings.TrimSpace(schema.AnyToString(schema.MetaLabels(wWL)["kueue.x-k8s.io/multikueue-origin"]))
+				wWLName := schema.MetaName(wWL)
 				if origin == "" || wWLName == "" {
 					continue
 				}
-				wNS := defaultNamespace(asString(wMeta["namespace"]))
+				wNS := defaultNamespace(schema.MetaNamespace(wWL))
 				okey := originKey{origin: origin, ns: wNS, name: wWLName}
 				rank := mkOriginCopyRank(wWL, wIsStale)
 				if prev, exists := mkOriginOwner[okey]; !exists || rank > prev.rank {
@@ -335,27 +279,23 @@ func synthesizeMultiKueueWorkerSnapshotsDetailed(
 
 	workerSnaps := make(map[string]map[string]any, len(workerNames))
 	provenance := make(map[string]WorkerSaturationProvenance, len(workerNames))
-	var fleetNodes []map[string]any
-	var fleetWorkloads []map[string]any
-	var fleetPods []map[string]any
 
 	for _, wName := range workerNames {
 		payload := bundle.Workers[wName]
-		missingCap, missingWarn := workerSnapshotMissingCapacity(bundle, wName, payload)
-		if missingWarn != "" {
+		if _, missingWarn := workerSnapshotMissingCapacity(bundle, wName, payload); missingWarn != "" {
 			warnings = append(warnings, missingWarn)
 		}
 		rawSnap := payload.Snapshot
-		nodes := asMapSlice(rawSnap["nodes"])
-		rawLiveWls := asMapSlice(rawSnap["workloads"])
-		rawPods := asMapSlice(rawSnap["pods"])
+		nodes := schema.SliceOfMaps(rawSnap["nodes"])
+		rawLiveWls := schema.SliceOfMaps(rawSnap["workloads"])
+		rawPods := schema.SliceOfMaps(rawSnap["pods"])
 
 		isWorkerStale, capturedAt := workerSnapshotStaleness(bundle, wName, outageIntervalsByWorker)
 
 		var pods []map[string]any
 		if isWorkerStale {
 			for _, p := range rawPods {
-				if defaultNamespace(asString(asMap(p["metadata"])["namespace"])) != schema.ChamberInfraNamespace {
+				if defaultNamespace(schema.MetaNamespace(p)) != schema.ChamberInfraNamespace {
 					pods = append(pods, p)
 				}
 			}
@@ -366,9 +306,8 @@ func synthesizeMultiKueueWorkerSnapshotsDetailed(
 		var reconciledWls []map[string]any
 		liveKeys := make(map[NamespacedKey]struct{})
 		for _, wWL := range rawLiveWls {
-			wMeta := asMap(wWL["metadata"])
-			wNS := defaultNamespace(asString(wMeta["namespace"]))
-			wWLName := asString(wMeta["name"])
+			wNS := defaultNamespace(schema.MetaNamespace(wWL))
+			wWLName := schema.MetaName(wWL)
 			wKey := NamespacedKey{Namespace: wNS, Name: wWLName}
 
 			var mWL map[string]any
@@ -383,13 +322,13 @@ func synthesizeMultiKueueWorkerSnapshotsDetailed(
 				effWL = reconcileWorkerWorkloadWithManager(wWL, mWL, isWorkerStale)
 			} else {
 				if mgrSnap == nil && wWLName != "" {
-					if origin := strings.TrimSpace(asString(asMap(wMeta["labels"])["kueue.x-k8s.io/multikueue-origin"])); origin != "" {
+					if origin := strings.TrimSpace(schema.AnyToString(schema.MetaLabels(wWL)["kueue.x-k8s.io/multikueue-origin"])); origin != "" {
 						if owner, ok := mkOriginOwner[originKey{origin: origin, ns: wNS, name: wWLName}]; ok && owner.wName != wName {
 							continue
 						}
 					}
 				}
-				if isWorkerStale && workloadHasTrueCondition(wWL, "Admitted") && !workloadHasTrueCondition(wWL, "Finished") {
+				if isWorkerStale && schema.HasConditionTrue(wWL, "Admitted") && !schema.HasConditionTrue(wWL, "Finished") {
 					effWL = markWorkloadStaleInterrupted(wWL)
 				} else {
 					effWL = wWL
@@ -403,14 +342,13 @@ func synthesizeMultiKueueWorkerSnapshotsDetailed(
 
 		supplemented := 0
 		for _, mWL := range mgrByWorker[wName] {
-			mMeta := asMap(mWL["metadata"])
 			mKey := NamespacedKey{
-				Namespace: defaultNamespace(asString(mMeta["namespace"])),
-				Name:      asString(mMeta["name"]),
+				Namespace: defaultNamespace(schema.MetaNamespace(mWL)),
+				Name:      schema.MetaName(mWL),
 			}
 			if _, exists := liveKeys[mKey]; !exists {
 				effMWL := mWL
-				if isWorkerStale && workloadHasTrueCondition(mWL, "Admitted") && !workloadHasTrueCondition(mWL, "Finished") {
+				if isWorkerStale && schema.HasConditionTrue(mWL, "Admitted") && !schema.HasConditionTrue(mWL, "Finished") {
 					effMWL = markWorkloadStaleInterrupted(mWL)
 				}
 				reconciledWls = append(reconciledWls, effMWL)
@@ -439,58 +377,23 @@ func synthesizeMultiKueueWorkerSnapshotsDetailed(
 			wSnap["snapshotIsStale"] = true
 		}
 		if rawSnap != nil && rawSnap["nodeCapacityTimeline"] != nil {
-			if tl := asMapSlice(rawSnap["nodeCapacityTimeline"]); len(tl) > 0 {
+			if tl := schema.SliceOfMaps(rawSnap["nodeCapacityTimeline"]); len(tl) > 0 {
 				wSnap["nodeCapacityTimeline"] = tl
 			}
 		}
 		workerSnaps[wName] = wSnap
-
-		if buildFleetSnapshot && !missingCap {
-			fleetNodes = append(fleetNodes, nodes...)
-			sWls, sPods := scopeSnapshotWorkloadsAndPods(wName, wSnap)
-			fleetWorkloads = append(fleetWorkloads, sWls...)
-			fleetPods = append(fleetPods, sPods...)
-		}
 	}
 
-	var fleetSnap map[string]any
-	if buildFleetSnapshot {
-		for _, uWL := range mgrUnassigned {
-			fleetWorkloads = append(fleetWorkloads, withScopedNamespace(uWL, "manager"))
-		}
-		fleetTimeline := synthesizeFleetNodeCapacityTimeline(workerSnaps, bundle.StartEpoch)
-		if len(fleetNodes) > 0 || len(fleetTimeline) > 0 {
-			fleetSnap = map[string]any{
-				"capturedAtEpoch": bundle.EndEpoch,
-				"nodes":           fleetNodes,
-				"workloads":       fleetWorkloads,
-				"pods":            fleetPods,
-			}
-			if len(fleetTimeline) > 0 {
-				fleetSnap["nodeCapacityTimeline"] = fleetTimeline
-			}
-		}
-	}
-
-	return workerSnaps, fleetSnap, provenance, mgrUnassigned, warnings
-}
-
-// SynthesizeMultiKueueWorkerSnapshots builds reconciled per-worker and fleet snapshots combining
-// live worker state with management Workload records (recovering GC'd finished workloads).
-func SynthesizeMultiKueueWorkerSnapshots(
-	bundle *MultiKueueMetricsBundle,
-) (map[string]map[string]any, map[string]any, map[string]WorkerSaturationProvenance) {
-	workerSnaps, fleetSnap, provenance, _, _ := synthesizeMultiKueueWorkerSnapshotsDetailed(bundle, true)
-	return workerSnaps, fleetSnap, provenance
+	return workerSnaps, provenance, mgrUnassigned, warnings
 }
 
 // AggregateFleetSaturation computes Section 5 fleet and per-worker effective uninterrupted saturation
 // in a single pass.
 func AggregateFleetSaturation(bundle *MultiKueueMetricsBundle) FleetSaturationReport {
-	workerSnaps, _, provenance, mgrUnassigned, warnings := synthesizeMultiKueueWorkerSnapshotsDetailed(bundle, false)
+	workerSnaps, provenance, mgrUnassigned, warnings := reconcileMultiKueueWorkerSnapshots(bundle)
 	evalDuration := math.Max(0.0, bundle.EndEpoch-bundle.StartEpoch)
 
-	workerNames := sortedWorkerKeys(bundle.Workers)
+	workerNames := schema.SortedKeys(bundle.Workers)
 	perWorker := make(map[string]WorkerSaturationReport, len(workerNames))
 	fleetCapResSec := make(map[string]float64)
 	var accumulators []*SaturationAccumulator
@@ -510,10 +413,10 @@ func AggregateFleetSaturation(bundle *MultiKueueMetricsBundle) FleetSaturationRe
 			wRows = [][]string{}
 			payload := bundle.Workers[wName]
 			missingCap, _ := workerSnapshotMissingCapacity(bundle, wName, payload)
-			if !missingCap && evalDuration > 0.0 && len(asMapSlice(wSnap["workloads"])) > 0 {
+			if !missingCap && evalDuration > 0.0 && len(schema.SliceOfMaps(wSnap["workloads"])) > 0 {
 				nodelessAcc := NewSaturationAccumulator()
-				pByWL, pByName, _ := PartitionAndIndexPods(asMapSlice(wSnap["pods"]))
-				accumulateKueueWorkloads(nodelessAcc, asMapSlice(wSnap["workloads"]), pByWL, pByName, bundle.StartEpoch, bundle.EndEpoch)
+				pByWL, pByName, _ := PartitionAndIndexPods(schema.SliceOfMaps(wSnap["pods"]))
+				accumulateKueueWorkloads(nodelessAcc, schema.SliceOfMaps(wSnap["workloads"]), pByWL, pByName, bundle.StartEpoch, bundle.EndEpoch)
 				accumulators = append(accumulators, nodelessAcc)
 			}
 		}

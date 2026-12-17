@@ -58,7 +58,6 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 		Category:         "13. Mid-Scenario Node Failures & Placement Hot-Swap",
 		Title:            "TAS Single-Node Failure In-Place Placement Hot-Swap (`0` Workload Evictions)",
 		FeatureFocus:     "Kueue `TASFailedNodeReplacement` + `TASReplaceNodeOnPodTermination` hot-swaps a failed rack node (`st-node-00`) to a healthy spare node (`st-node-03`) in the same `2x2x4-id` rack without evicting the Workload",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack",
 		SetupSummary:     "8-node (`32`-TPU, `2` racks of `4` nodes: `p224-0` = `st-node-00..03`, `p224-1` = `st-node-04..07`) 7-level TAS cluster. Two `3`-pod (`12`-TPU) `Indexed` `Job`s (`backoffLimit: 4`, `podset-required-topology: 2x2x4-id`, `16s`) admit at `t=0s`, leaving `1` spare node per rack. At `t=6s`, `st-node-00` fails (`Ready=False`).",
 		ExpectedBehavior: "Pod on `st-node-00` fails immediately (`NodeFailure`); `tas-node-reconciler` sets `unhealthyNodes=[st-node-00]`, Kueue hot-swaps `TopologyAssignment` in-place to spare `st-node-03` in `p224-0` with **zero Workload evictions**, `Job` controller creates 1 replacement pod ungated onto `st-node-03`, and both `Job`s complete cleanly. The replacement pod runs its full `16s` again, so the makespan is `6s + 16s = 22s` plus the `Job` controller's fixed `10s` pod-failure back-off (wall clock, not compressed by `--speedup`).",
 		ExpectedMetrics: []string{
@@ -118,7 +117,6 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 		Category:         "13. Mid-Scenario Node Failures & Placement Hot-Swap",
 		Title:            "TAS Mid-Run Node Deletion Hot-Swap + Post-`t0` Replacement Node Scale-Up",
 		FeatureFocus:     "`Node` `Deleted` hot-swap (`!nodeExists` immediate replacement onto spare `st-node-03`) followed by post-`t0` `Node` `New` (`st-node-08` joining rack `p224-0`) unblocking full-rack `4`-node Wave-2 `JobSet`s",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup",
 		SetupSummary:     "8-node (`32`-TPU) TAS cluster (`2` racks of `4` nodes). Wave 1 (`t=0s`): two `3`-pod TAS `JobSet`s (`backoffLimit: 4`, `14s`). At `t=5s`, `st-node-00` is **Deleted** (`EventDeleted`), triggering hot-swap to `st-node-03`. Wave 2 (`t=9s`): two `4`-pod full-rack TAS `JobSet`s (`10s`) arrive; at `t=11s`, replacement `st-node-08` joins `p224-0` (`EventNew`).",
 		ExpectedBehavior: "Wave 1 survives `st-node-00` deletion with `0` Workload evictions via hot-swap to `st-node-03`. Adding `st-node-08` restores `p224-0` to `4` healthy nodes (`st-node-01,02,03,08`), allowing both `4`-pod full-rack Wave-2 `JobSet`s to admit and succeed once Wave 1 finishes.",
 		ExpectedMetrics: []string{
@@ -176,7 +174,6 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 		Category:         "13. Mid-Scenario Node Failures & Placement Hot-Swap",
 		Title:            "TAS Node Failure With Zero Spare Nodes — `FailFast` `NodeFailures` Eviction & Recovery (Twin of st61)",
 		FeatureFocus:     "Direct A/B twin of `st61` using `4`-pod full-rack `Job`s (`0` spare nodes in `p224-0`): `TASFailedNodeReplacementFailFast` immediately evicts with `NodeFailures`, then re-admits once `st-node-00` recovers at `t=13s`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict",
 		SetupSummary:     "Identical 8-node (`32`-TPU, `2` racks of `4` nodes) TAS cluster and `t=6s` `st-node-00` failure as `st61`, except both `Job`s request **all `4` nodes (`16` TPUs) per rack** (`0` spare nodes). At `t=13s`, `st-node-00` recovers (`Ready=True`).",
 		ExpectedBehavior: "Healthy rack `p224-1`'s `Job` finishes uninterrupted at `t≈14s`. Affected rack `p224-0`'s `Job` cannot hot-swap (`0` spare nodes in `p224-0`), so Kueue immediately evicts its Workload (`NodeFailures`) at `t≈6s`, holds it suspended while `st-node-00` is down (`6s–13s`), and re-admits it at `t≈13s` to run `14s` to completion.",
 		ExpectedMetrics: []string{
@@ -200,9 +197,9 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 
 	// st64: Multi-Node Failure on Same TAS Workload
 	inf64 := makeFPBaseInfra(8, true, nil)
-	inf64 = append(inf64,
-		makeInfraEvent(makeClusterQueue("cq-tas-multi", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)})),
-		makeInfraEvent(makeLocalQueue("lq-tas-multi", "cq-tas-multi")),
+	appendInfra(&inf64,
+		makeClusterQueue("cq-tas-multi", cqOpts{tpuQuota: 32, cpuQuota: common.IntPtr(128), memGiQuota: common.IntPtr(512)}),
+		makeLocalQueue("lq-tas-multi", "cq-tas-multi"),
 	)
 	for _, f := range []struct {
 		idx int
@@ -226,7 +223,6 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 		Category:         "13. Mid-Scenario Node Failures & Placement Hot-Swap",
 		Title:            "TAS Sequential Dual-Node Failure — 1st Node Hot-Swaps, 2nd Node Evicts & Re-Admits on Healthy Spares",
 		FeatureFocus:     "Sequential two-node failure (`st-node-00` at `t=4s`, `st-node-01` at `t=8s`) on a `4`-pod block-level TAS `Job` with `8` block nodes (`6` remain healthy): verifies multi-node `NodeFailures` eviction and immediate re-admission onto the `6` remaining healthy nodes",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit",
 		SetupSummary:     "8-node (`32`-TPU) single-block (`st-block-00`) TAS cluster. One `4`-pod (`16`-TPU) `Job` (`backoffLimit: 8`, `podset-required-topology: gce-topology-block`, `13s`) admits at `t=0s`. `st-node-00` fails at `t=4s`; `st-node-01` fails at `t=8s` (`6` healthy nodes = `24` TPUs remain available in `st-block-00`).",
 		ExpectedBehavior: "At `t=4s`, `st-node-00` hot-swaps in-place to a spare node. Wait: if Kueue clears `unhealthyNodes` before `t=8s`, `st-node-01` ALSO hot-swaps in-place (`0` evictions), OR if both overlap in `unhealthyNodes`, Kueue evicts (`1` `NodeFailures` eviction) and immediately re-admits onto 4 of the 6 healthy nodes (`st-node-02..07`) — in both cases completing cleanly while `st-node-00/01` stay `NotReady`!",
 		ExpectedMetrics: []string{
@@ -290,7 +286,6 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 		Category:         "13. Mid-Scenario Node Failures & Placement Hot-Swap",
 		Title:            "Non-TAS `NoExecute` Node Failure Pod Rescheduling + `LowerPriority` Preemption + Node Recovery",
 		FeatureFocus:     "Quota-only (non-TAS) `NoExecute` node failure reschedules replacement pod onto spare node (`0` node-failure evictions), followed by `p-high` arrival preempting `2` `p-low` jobs (`40 > 32` TPUs) and `st-node-00` recovery",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st65-nontas-node-failure-reschedule-preemption-and-recovery",
 		SetupSummary:     "8-node (`32`-TPU) non-TAS cluster, `withinClusterQueue: LowerPriority`. Six `1`-node `p-low (100)` `Job`s (`24` TPUs, `16s`) start at `t=0s` (`2` spare nodes). At `t=5s`, `st-node-00` fails with `NoExecute` taint (pod reschedules to spare node). At `t=9s`, four `1`-node `p-high (1000)` `Job`s (`16` TPUs, `11s`) arrive (`24 + 16 = 40 > 32` quota). At `t=16s`, `st-node-00` recovers.",
 		ExpectedBehavior: "The `t=5s` node failure kills `1` pod, which `Job` controller reschedules onto an idle healthy node without Workload eviction. At `t=9s`, `4` `p-high` jobs preempt exact **`2` `p-low` jobs** (`InClusterQueue`). At `t=16s`, `st-node-00` recovers and all `10` jobs complete.",
 		ExpectedMetrics: []string{
@@ -318,9 +313,9 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 
 	// st66: waitForPodsReady Timeout Evicts Stuck Pods at Native 1.0x Speedup
 	inf66 := makeFPBaseInfra(4, false, nil)
-	inf66 = append(inf66,
-		makeInfraEvent(makeClusterQueue("cq-wfpr-1x", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)})),
-		makeInfraEvent(makeLocalQueue("lq-wfpr-1x", "cq-wfpr-1x")),
+	appendInfra(&inf66,
+		makeClusterQueue("cq-wfpr-1x", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)}),
+		makeLocalQueue("lq-wfpr-1x", "cq-wfpr-1x"),
 	)
 	var wf66, ex66 []common.OrderedObj
 	wStuck66, eStuck66 := makeFPJobSetPartialOrFullEvents(fpWorkOpts{
@@ -346,7 +341,7 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 		Category:         "14. waitForPodsReady Timeout Scaling (`--speedup` & `--duration`)",
 		Title:            "`waitForPodsReady` Timeout Evicts Unready Stuck Workload at Native `1.0x` Speedup",
 		FeatureFocus:     "Baseline `waitForPodsReady.timeout = 8s` (`--wait-for-pods-ready-backoff-limit 0`) evicting & deactivating a slow-starting `60s`-delay `JobSet` at `t≈8s` so healthy queued `JobSet`s admit and complete",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st66-wfpr-timeout-evicts-stuck-pods-native --wait-for-pods-ready-timeout 8s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 2s",
+		CmdFlags:         "--wait-for-pods-ready-timeout 8s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 2s",
 		SetupSummary:     "4-node (`16`-TPU) cluster with `--wait-for-pods-ready-timeout 8s --wait-for-pods-ready-backoff-limit 0`. `js-stuck-1x` (`4` pods = `16` TPUs, `pod-startup-delay-seconds: 60`) arrives at `t=0s`; two healthy `2`-pod (`8`-TPU, `10s`) `JobSet`s arrive at `t=1s`.",
 		ExpectedBehavior: "`js-stuck-1x` reserves `16/16` TPUs at `t=0s` but stays `PodsReady=False` past `8s`. At `t≈8s`, Kueue evicts and deactivates `js-stuck-1x` (`RequeuingLimitExceeded` / `PodsReadyTimeout`), freeing all `16` TPUs so `js-healthy-1x-0` and `js-healthy-1x-1` admit at `t≈8s` (`wait ≈ 7s–9s`) and finish at `t≈18s`.",
 		ExpectedMetrics: []string{
@@ -369,9 +364,9 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 
 	// st67: waitForPodsReady Timeout Scales Proportional to --speedup 5 (Exact Wall-Clock Twin of st66)
 	inf67 := makeFPBaseInfra(4, false, nil)
-	inf67 = append(inf67,
-		makeInfraEvent(makeClusterQueue("cq-wfpr-5x", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)})),
-		makeInfraEvent(makeLocalQueue("lq-wfpr-5x", "cq-wfpr-5x")),
+	appendInfra(&inf67,
+		makeClusterQueue("cq-wfpr-5x", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)}),
+		makeLocalQueue("lq-wfpr-5x", "cq-wfpr-5x"),
 	)
 	var wf67, ex67 []common.OrderedObj
 	wStuck67, eStuck67 := makeFPJobSetPartialOrFullEvents(fpWorkOpts{
@@ -397,7 +392,7 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 		Category:         "14. waitForPodsReady Timeout Scaling (`--speedup` & `--duration`)",
 		Title:            "`waitForPodsReady` Timeout Scaled by `--speedup 5` (`40s` Raw -> `8s` Wall — Exact Twin of st66)",
 		FeatureFocus:     "Direct `5x` time-compressed twin of `st66`: `--speedup 5 --wait-for-pods-ready-timeout 40s` automatically compresses `waitForPodsReady.timeout` (`40s -> 8s`), `backoffBaseSeconds` (`10s -> 2s`), and `pod-startup-delay-seconds` (`300s -> 60s`) to match `st66` wall-for-wall",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st67-wfpr-timeout-scales-with-speedup --speedup 5 --wait-for-pods-ready-timeout 40s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 10s",
+		CmdFlags:         "--speedup 5 --wait-for-pods-ready-timeout 40s --wait-for-pods-ready-backoff-limit 0 --wait-for-pods-ready-backoff-base 10s",
 		SetupSummary:     "Identical 4-node (`16`-TPU) cluster as `st66` with all raw trace timings multiplied by `5x` (`timeout=40s`, `startup-delay=300s`, healthy arrival `5s`, healthy duration `50s`), replayed at `--speedup 5`.",
 		ExpectedBehavior: "`ResolveWaitForPodsReadyConfig` divides `40s / 5 = 8s` wall timeout (`10s / 5 = 2s` backoff) and `pkg/runner` divides `300s / 5 = 60s` pod startup delay and `50s / 5 = 10s` execution — reproducing `st66`'s `~8s` wall eviction and `~18s` total wall runtime instead of stalling `40s`!",
 		ExpectedMetrics: []string{
@@ -419,9 +414,9 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 
 	// st68: waitForPodsReady Timeout Clamped to --duration Budget
 	inf68 := makeFPBaseInfra(4, false, nil)
-	inf68 = append(inf68,
-		makeInfraEvent(makeClusterQueue("cq-wfpr-cap", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)})),
-		makeInfraEvent(makeLocalQueue("lq-wfpr-cap", "cq-wfpr-cap")),
+	appendInfra(&inf68,
+		makeClusterQueue("cq-wfpr-cap", cqOpts{tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256)}),
+		makeLocalQueue("lq-wfpr-cap", "cq-wfpr-cap"),
 	)
 	var wf68, ex68 []common.OrderedObj
 	wStuck68, eStuck68 := makeFPJobSetPartialOrFullEvents(fpWorkOpts{
@@ -447,7 +442,7 @@ func buildFailurePreemptionPartA() []*ScenarioSpec {
 		Category:         "14. waitForPodsReady Timeout Scaling (`--speedup` & `--duration`)",
 		Title:            "`waitForPodsReady` Long `10m` Timeout Clamped to `--duration 24s` (`effective = 12s`)",
 		FeatureFocus:     "Automatic clamping of `--wait-for-pods-ready-timeout 10m` to `50%` of `--duration 24s` (`12s`) so `PodsReadyTimeout` fires inside bounded chamber runs and unblocks healthy peers before test cutoff",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st68-wfpr-timeout-clamped-to-duration --duration 24s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0",
+		CmdFlags:         "--duration 24s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0",
 		SetupSummary:     "4-node (`16`-TPU) cluster run with `--duration 24s --wait-for-pods-ready-timeout 10m --wait-for-pods-ready-backoff-limit 0`. `js-stuck-unready` (`pod-never-ready: true`, `16` TPUs) arrives at `t=0s`; two healthy `2`-pod (`8`-TPU, `8s`) `JobSet`s arrive at `t=1s`.",
 		ExpectedBehavior: "`resolve_wait_for_pods_ready_config` clamps `600s` (`10m`) down to `0.5 * 24s = 12s` (`clamped-to-duration`). At `t≈12s`, Kueue evicts and deactivates `js-stuck-unready`, and both `8s` healthy `JobSet`s admit at `t≈12s` and finish at `t≈20s` (well inside the `24s` test budget).",
 		ExpectedMetrics: []string{

@@ -15,7 +15,6 @@
 package main
 
 import (
-	"os"
 	"slices"
 	"testing"
 	"time"
@@ -25,7 +24,6 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/utils/ptr"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
@@ -38,53 +36,25 @@ func TestStandalonePodWorkloadDeletionCleansOwnerStatesOnRecreate(t *testing.T) 
 	t0 := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
 
 	mkStandalonePod := func(ts time.Time, gated bool) *corev1.Pod {
-		var gates []corev1.PodSchedulingGate
+		opts := []func(*corev1.Pod){
+			withPodCreated(ts),
+			withPodLabels(map[string]string{KueueQueueLabel: "lq-main", KueueManagedLabel: "true"}),
+			withPodContainer("c", DefaultPauseImage),
+			withPodPhase(corev1.PodPending),
+		}
 		if gated {
-			gates = []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}}
+			opts = append(opts, withPodGated())
 		}
-		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "solo-worker",
-				Namespace:         "ai-lab",
-				CreationTimestamp: metav1.NewTime(ts),
-				Labels: map[string]string{
-					KueueQueueLabel:   "lq-main",
-					KueueManagedLabel: "true",
-				},
-			},
-			Spec: corev1.PodSpec{
-				SchedulingGates: gates,
-				Containers:      []corev1.Container{{Name: "c", Image: "pause:3.9"}},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodPending},
-		}
+		return testPod("ai-lab", "solo-worker", opts...)
 	}
 
-	wlInc0 := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "pod-solo-worker-inc0",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences: []metav1.OwnerReference{
-				{APIVersion: "v1", Kind: "Pod", Name: "solo-worker"},
-			},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{
-			QueueName: "lq-main",
-			PodSets:   []kueuev1beta2.PodSet{{Name: "main", Count: 1}},
-		},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
-			Conditions: []metav1.Condition{
-				{
-					Type:               kueuev1beta2.WorkloadAdmitted,
-					Status:             metav1.ConditionTrue,
-					Reason:             "Admitted",
-					LastTransitionTime: metav1.NewTime(t0.Add(time.Second)),
-				},
-			},
-		},
-	}
+	wlInc0 := testWorkload("ai-lab", "pod-solo-worker-inc0",
+		withWlCreated(t0),
+		withWlOwner("v1", "Pod", "solo-worker", false),
+		withWlQueue("lq-main"),
+		withWlPodSets(kueuev1beta2.PodSet{Name: "main", Count: 1}),
+		withWlAdmitted("cq-main", t0.Add(time.Second)),
+	)
 
 	// Incarnation 0: Pod created gated -> Workload admitted -> Pod deleted -> Workload deleted.
 	scraper.handlePodWatchEventAt(watch.Added, mkStandalonePod(t0, true), t0, false)
@@ -105,13 +75,8 @@ func TestStandalonePodWorkloadDeletionCleansOwnerStatesOnRecreate(t *testing.T) 
 	// Incarnation 1: Same-name standalone Kueue Pod re-created gated -> must emit EventNew with WorkloadStateNotAdmitted!
 	scraper.handlePodWatchEventAt(watch.Added, mkStandalonePod(t0.Add(8*time.Second), true), t0.Add(8*time.Second), false)
 
-	rawWf, err := os.ReadFile(scraper.cfg.WorkflowsFile)
-	if err != nil {
-		t.Fatalf("read workflows.json: %v", err)
-	}
-	wfEvents := readJSONLines[WorkflowEvent](t, rawWf)
 	var newStates []WorkloadState
-	for _, ev := range wfEvents {
+	for _, ev := range readWorkflowEvents(t, scraper) {
 		if ev.EventType == EventNew && ev.Payload.ObjectKind == "Pod" && ev.Payload.Name == "solo-worker" {
 			newStates = append(newStates, ev.WorkloadState)
 		}
@@ -128,44 +93,18 @@ func TestStaleWorkflowDeleteDoesNotWipeLiveMaps(t *testing.T) {
 	t.Run("JobSet and child Job", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
 		mkJS := func(uid string) *jobsetv1alpha2.JobSet {
-			return &jobsetv1alpha2.JobSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:        "js-1",
-					Namespace:   "ai-lab",
-					UID:         k8stypes.UID(uid),
-					Labels:      map[string]string{KueueQueueLabel: "lq-main"},
-					Annotations: map[string]string{"kueue-optimizer.gke.io/true-execution-time-seconds": "42"},
-				},
-				Spec: jobsetv1alpha2.JobSetSpec{
-					Suspend: ptr.To(true),
-					ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
-						Name: "workers",
-						Template: batchv1.JobTemplateSpec{
-							Spec: batchv1.JobSpec{
-								Template: corev1.PodTemplateSpec{
-									Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
-								},
-							},
-						},
-					}},
-				},
-			}
+			return testJobSet("ai-lab", "js-1", "lq-main",
+				withJSUID(uid),
+				withJSAnnotations(map[string]string{"kueue-optimizer.gke.io/true-execution-time-seconds": "42"}),
+				withJSSuspend(true),
+			)
 		}
 		mkJob := func(uid string) *batchv1.Job {
-			return &batchv1.Job{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            "js-1-workers-0",
-					Namespace:       "ai-lab",
-					UID:             k8stypes.UID(uid),
-					OwnerReferences: []metav1.OwnerReference{{APIVersion: "jobset.x-k8s.io/v1alpha2", Kind: "JobSet", Name: "js-1"}},
-				},
-				Spec: batchv1.JobSpec{
-					Suspend: ptr.To(true),
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
-					},
-				},
-			}
+			return testJob("ai-lab", "js-1-workers-0", "",
+				withJobUID(uid),
+				withJobOwner("jobset.x-k8s.io/v1alpha2", "JobSet", "js-1", false),
+				withJobSuspend(true),
+			)
 		}
 
 		// Live incarnation 2 is tracked with active owner/linkage maps.
@@ -196,23 +135,7 @@ func TestStaleWorkflowDeleteDoesNotWipeLiveMaps(t *testing.T) {
 	t.Run("Deployment", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
 		mkDep := func(uid string) *appsv1.Deployment {
-			return &appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "web",
-					Namespace: "ai-lab",
-					UID:       k8stypes.UID(uid),
-					Labels:    map[string]string{KueueQueueLabel: "lq-main"},
-				},
-				Spec: appsv1.DeploymentSpec{
-					Replicas: ptr.To[int32](1),
-					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
-					Template: corev1.PodTemplateSpec{
-						ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
-						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
-					},
-				},
-				Status: appsv1.DeploymentStatus{Replicas: 1, ReadyReplicas: 1},
-			}
+			return testDeployment("ai-lab", "web", "lq-main", 1, withDeployUID(uid), withDeployReady(1, 1))
 		}
 
 		s.handleDeploymentWatchEventAt(watch.Added, mkDep("dep-uid-2"), t0)
@@ -241,23 +164,9 @@ func TestStaleWorkflowDeleteDoesNotWipeLiveMaps(t *testing.T) {
 	t.Run("LeaderWorkerSet", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
 		mkLWS := func(uid string) *leaderworkersetv1.LeaderWorkerSet {
-			return &leaderworkersetv1.LeaderWorkerSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "lws-1",
-					Namespace: "ai-lab",
-					UID:       k8stypes.UID(uid),
-					Labels:    map[string]string{KueueQueueLabel: "lq-main"},
-				},
-				Spec: leaderworkersetv1.LeaderWorkerSetSpec{
-					Replicas: ptr.To[int32](1),
-					LeaderWorkerTemplate: leaderworkersetv1.LeaderWorkerTemplate{
-						WorkerTemplate: corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
-						},
-					},
-				},
-				Status: leaderworkersetv1.LeaderWorkerSetStatus{Replicas: 1, ReadyReplicas: 1},
-			}
+			return testLWS("ai-lab", "lws-1", "lq-main", 1, withLWSUID(uid), withLWSReady(1, 1), func(l *leaderworkersetv1.LeaderWorkerSet) {
+				l.Spec.LeaderWorkerTemplate.WorkerTemplate = corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}}
+			})
 		}
 
 		s.handleLeaderWorkerSetWatchEventAt(watch.Added, mkLWS("lws-uid-2"), t0)
@@ -289,35 +198,12 @@ func TestStandaloneJobAndRayClusterDeleteClearsOwnerStatesAndPreventsRecreatedMi
 
 	t.Run("standalone Job deleted before Workload GC does not leak ownerStates or misclassify recreated suspended Job", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		job1 := &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "solo-job",
-				Namespace:         "ai-lab",
-				UID:               "job-uid-1",
-				CreationTimestamp: metav1.NewTime(t0),
-				Labels:            map[string]string{KueueQueueLabel: "lq-a"},
-			},
-			Spec: batchv1.JobSpec{
-				Suspend:  ptr.To(false),
-				Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}},
-			},
-		}
-		wl1 := &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "job-solo-job-11111",
-				Namespace:         "ai-lab",
-				UID:               "wl-uid-1",
-				CreationTimestamp: metav1.NewTime(t0),
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "solo-job", Controller: ptr.To(true)}},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
-			Status: kueuev1beta2.WorkloadStatus{
-				Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
-				Conditions: []metav1.Condition{
-					{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
-				},
-			},
-		}
+		job1 := testJob("ai-lab", "solo-job", "lq-a", withJobUID("job-uid-1"), withJobCreated(t0), withJobSuspend(false))
+		wl1 := testWorkload("ai-lab", "job-solo-job-11111",
+			withWlUID("wl-uid-1"), withWlCreated(t0),
+			withWlOwner("batch/v1", "Job", "solo-job", true),
+			withWlQueue("lq-a"), withWlAdmitted("cq-a", t0.Add(time.Second)),
+		)
 
 		s.handleJobWatchEventAt(watch.Added, job1, t0, false)
 		s.handleWorkloadWatchEventAt(watch.Added, wl1, t0.Add(time.Second))
@@ -341,7 +227,7 @@ func TestStandaloneJobAndRayClusterDeleteClearsOwnerStatesAndPreventsRecreatedMi
 		job2.Spec.Suspend = ptr.To(true)
 		s.handleJobWatchEventAt(watch.Added, job2, t0.Add(20*time.Second), false)
 
-		evs := readJSONLines[WorkflowEvent](t, mustReadFile(t, s.cfg.WorkflowsFile))
+		evs := readWorkflowEvents(t, s)
 		last := evs[len(evs)-1]
 		if last.EventType != EventNew || last.WorkloadState != WorkloadStateNotAdmitted {
 			t.Fatalf("recreated suspended Job = (%s, %s), want (New, NotAdmitted)", last.EventType, last.WorkloadState)
@@ -350,32 +236,16 @@ func TestStandaloneJobAndRayClusterDeleteClearsOwnerStatesAndPreventsRecreatedMi
 
 	t.Run("standalone RayCluster delete and relist workflow deletions clear ownerStates", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		rc := &rayv1.RayCluster{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "solo-rc",
-				Namespace:         "ai-lab",
-				UID:               "rc-uid-1",
-				CreationTimestamp: metav1.NewTime(t0),
-				Labels:            map[string]string{KueueQueueLabel: "lq-a"},
-			},
-			Spec: rayv1.RayClusterSpec{Suspend: ptr.To(false)},
-		}
-		wl := &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "rc-solo-rc-11111",
-				Namespace:         "ai-lab",
-				UID:               "wl-rc-1",
-				CreationTimestamp: metav1.NewTime(t0),
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: rayv1.GroupVersion.String(), Kind: "RayCluster", Name: "solo-rc", Controller: ptr.To(true)}},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
-			Status: kueuev1beta2.WorkloadStatus{
-				Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
-				Conditions: []metav1.Condition{
-					{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))},
-				},
-			},
-		}
+		rc := testRayCluster("ai-lab", "solo-rc", "lq-a", func(r *rayv1.RayCluster) {
+			r.UID = "rc-uid-1"
+			r.CreationTimestamp = metav1.NewTime(t0)
+			r.Spec.Suspend = ptr.To(false)
+		})
+		wl := testWorkload("ai-lab", "rc-solo-rc-11111",
+			withWlUID("wl-rc-1"), withWlCreated(t0),
+			withWlOwner(rayv1.GroupVersion.String(), "RayCluster", "solo-rc", true),
+			withWlQueue("lq-a"), withWlAdmitted("cq-a", t0.Add(time.Second)),
+		)
 		s.handleRayClusterWatchEventAt(watch.Added, rc, t0)
 		s.handleWorkloadWatchEventAt(watch.Added, wl, t0.Add(time.Second))
 		s.handleRayClusterWatchEventAt(watch.Deleted, rc, t0.Add(5*time.Second))
@@ -389,10 +259,7 @@ func TestStandaloneJobAndRayClusterDeleteClearsOwnerStatesAndPreventsRecreatedMi
 		}
 
 		// Relist deletion of a tracked Job must also clear ownerStates.
-		jobRelist := &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{Name: "relist-job", Namespace: "ai-lab", UID: "rj-1", CreationTimestamp: metav1.NewTime(t0), Labels: map[string]string{KueueQueueLabel: "lq-a"}},
-			Spec:       batchv1.JobSpec{Suspend: ptr.To(false), Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}}},
-		}
+		jobRelist := testJob("ai-lab", "relist-job", "lq-a", withJobUID("rj-1"), withJobCreated(t0), withJobSuspend(false))
 		s.handleJobWatchEventAt(watch.Added, jobRelist, t0, false)
 		s.mu.Lock()
 		s.ownerStates["Job/ai-lab/relist-job"] = WorkloadStateAdmitted

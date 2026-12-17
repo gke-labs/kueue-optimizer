@@ -22,9 +22,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
-	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -102,7 +100,7 @@ func ComputeMultiKueueReport(bundle *MultiKueueMetricsBundle, opts MultiKueueRep
 			bundle.Manager.Name, bundle.Manager.Namespace, sanitizeErrorSummary(bundle.Manager.PrometheusError, 180),
 		))
 	}
-	for _, wName := range sortedWorkerKeys(bundle.Workers) {
+	for _, wName := range schema.SortedKeys(bundle.Workers) {
 		p := bundle.Workers[wName]
 		if p != nil && p.PrometheusError != "" {
 			collectionWarnings = append(collectionWarnings, fmt.Sprintf(
@@ -118,7 +116,7 @@ func ComputeMultiKueueReport(bundle *MultiKueueMetricsBundle, opts MultiKueueRep
 		mgrNS = bundle.Manager.Namespace
 	}
 	workerNSMap := make(map[string]string, len(bundle.Workers))
-	for _, wName := range sortedWorkerKeys(bundle.Workers) {
+	for _, wName := range schema.SortedKeys(bundle.Workers) {
 		workerNSMap[wName] = bundle.Workers[wName].Namespace
 	}
 
@@ -152,10 +150,6 @@ func ComputeMultiKueueReport(bundle *MultiKueueMetricsBundle, opts MultiKueueRep
 	}
 }
 
-func formatGMTSecondISO(epoch float64) string {
-	return time.Unix(int64(epoch), 0).UTC().Format("2006-01-02T15:04:05Z")
-}
-
 // PrintMultiKueueReport writes the formatted MultiKueue fleet & worker statistics report to out.
 func PrintMultiKueueReport(out io.Writer, report *MultiKueueReport) {
 	if out == nil || report == nil {
@@ -166,15 +160,11 @@ func PrintMultiKueueReport(out io.Writer, report *MultiKueueReport) {
 	latencies := report.Latencies
 	sat := report.Saturation
 
-	startISO := formatGMTSecondISO(meta.StartEpoch)
-	endISO := formatGMTSecondISO(meta.EndEpoch)
-	qEndISO := formatGMTSecondISO(meta.QueryEndEpoch)
+	startISO := formatUTCSecondISO(meta.StartEpoch)
+	endISO := formatUTCSecondISO(meta.EndEpoch)
+	qEndISO := formatUTCSecondISO(meta.QueryEndEpoch)
 
-	wKeys := make([]string, 0, len(meta.WorkerNamespaces))
-	for k := range meta.WorkerNamespaces {
-		wKeys = append(wKeys, k)
-	}
-	sort.Strings(wKeys)
+	wKeys := schema.SortedKeys(meta.WorkerNamespaces)
 	workerDescParts := make([]string, len(wKeys))
 	for i, k := range wKeys {
 		workerDescParts[i] = fmt.Sprintf("%s=%s", k, meta.WorkerNamespaces[k])
@@ -251,24 +241,14 @@ func PrintMultiKueueReport(out io.Writer, report *MultiKueueReport) {
 	_, _ = fmt.Fprintln(out, "=== 2. Aggregated Worker ClusterQueue & Cohort Quota Utilization ===")
 	_, _ = fmt.Fprintln(out, "")
 	if len(report.QuotaRows) > 0 {
-		PrintTable(
-			out,
-			[]string{"QUOTA SCOPE", "RESOURCE", "P50", "P90", "P99", "AVG", "AVG USED / QUOTA"},
-			report.QuotaRows,
-			MaxTerminalWidth,
-		)
+		PrintTable(out, quotaTableHeaders, report.QuotaRows, MaxTerminalWidth)
 	} else {
 		_, _ = fmt.Fprintln(out, "  (No worker ClusterQueue or Cohort quota series recorded)")
 	}
 	if len(report.ManagerQuotaRows) > 0 {
 		_, _ = fmt.Fprintln(out, "")
 		_, _ = fmt.Fprintln(out, "  -- 2b. Management Cluster ClusterQueue & Cohort Quota Utilization --")
-		PrintTable(
-			out,
-			[]string{"QUOTA SCOPE", "RESOURCE", "P50", "P90", "P99", "AVG", "AVG USED / QUOTA"},
-			report.ManagerQuotaRows,
-			MaxTerminalWidth,
-		)
+		PrintTable(out, quotaTableHeaders, report.ManagerQuotaRows, MaxTerminalWidth)
 	}
 
 	_, _ = fmt.Fprintln(out, "")
@@ -279,7 +259,7 @@ func PrintMultiKueueReport(out io.Writer, report *MultiKueueReport) {
 	_, _ = fmt.Fprintln(out, "")
 	if len(latencies.WorkerAdmissionWait) > 0 {
 		_, _ = fmt.Fprintln(out, "  -- 3a. Worker Cluster Admission Wait Time (kueue_admission_wait_time_seconds across all workers) --")
-		PrintTable(out, []string{"PRIORITY CLASS", "P50", "P90", "P99", "AVG", "ADMISSIONS"}, latencies.WorkerAdmissionWait, MaxTerminalWidth)
+		PrintTable(out, waitTimePriorityHeaders, latencies.WorkerAdmissionWait, MaxTerminalWidth)
 	} else {
 		_, _ = fmt.Fprintln(out, "  (No worker admission wait time observations recorded)")
 	}
@@ -301,33 +281,33 @@ func PrintMultiKueueReport(out io.Writer, report *MultiKueueReport) {
 		_, _ = fmt.Fprintln(out, "  -- 3d. Management Cluster MultiKueue Dispatch & End-to-End Wait --")
 		if len(latencies.ManagerAdmissionCheckWait) > 0 {
 			_, _ = fmt.Fprintln(out, "  (Manager MultiKueue AdmissionCheck wait: kueue_admission_checks_wait_time_seconds)")
-			PrintTable(out, []string{"PRIORITY CLASS", "P50", "P90", "P99", "AVG", "ADMISSIONS"}, latencies.ManagerAdmissionCheckWait, MaxTerminalWidth)
+			PrintTable(out, waitTimePriorityHeaders, latencies.ManagerAdmissionCheckWait, MaxTerminalWidth)
 		}
 		if len(latencies.ManagerAdmissionWait) > 0 {
 			_, _ = fmt.Fprintln(out, "  (Manager total admission wait: kueue_admission_wait_time_seconds)")
-			PrintTable(out, []string{"PRIORITY CLASS", "P50", "P90", "P99", "AVG", "ADMISSIONS"}, latencies.ManagerAdmissionWait, MaxTerminalWidth)
+			PrintTable(out, waitTimePriorityHeaders, latencies.ManagerAdmissionWait, MaxTerminalWidth)
 		}
 	}
 
 	_, _ = fmt.Fprintln(out, "")
 	_, _ = fmt.Fprintln(out, "=== 4. Aggregated Worker Evictions, Reclaims & Preemptions ===")
 	_, _ = fmt.Fprintln(out, "")
-	PrintTable(out, []string{"CATEGORY", "METRIC", "TOTAL", "DETAILS"}, report.EvictionsSummary, MaxTerminalWidth)
+	PrintTable(out, evictionsSummaryHeaders, report.EvictionsSummary, MaxTerminalWidth)
 	if len(report.PerWorkerEvictions) > 0 {
 		_, _ = fmt.Fprintln(out, "")
 		PrintTable(out, []string{"WORKER CLUSTER", "CHAMBER NS", "EVICTIONS", "UNIQUE EVICTED", "RECLAIMS", "PREEMPTIONS"}, report.PerWorkerEvictions, MaxTerminalWidth)
 	}
 	if len(report.EvictionsBreakdown) > 0 {
 		_, _ = fmt.Fprintln(out, "")
-		PrintTable(out, []string{"BREAKDOWN TYPE", "LABELS", "COUNT"}, report.EvictionsBreakdown, MaxTerminalWidth)
+		PrintTable(out, evictionsBreakdownHeaders, report.EvictionsBreakdown, MaxTerminalWidth)
 	}
 	if len(report.ManagerEvictionsSummary) > 0 {
 		_, _ = fmt.Fprintln(out, "")
 		_, _ = fmt.Fprintln(out, "  -- 4b. Management Cluster Evictions, Reclaims & Preemptions --")
-		PrintTable(out, []string{"CATEGORY", "METRIC", "TOTAL", "DETAILS"}, report.ManagerEvictionsSummary, MaxTerminalWidth)
+		PrintTable(out, evictionsSummaryHeaders, report.ManagerEvictionsSummary, MaxTerminalWidth)
 		if len(report.ManagerEvictionsBreakdown) > 0 {
 			_, _ = fmt.Fprintln(out, "")
-			PrintTable(out, []string{"BREAKDOWN TYPE", "LABELS", "COUNT"}, report.ManagerEvictionsBreakdown, MaxTerminalWidth)
+			PrintTable(out, evictionsBreakdownHeaders, report.ManagerEvictionsBreakdown, MaxTerminalWidth)
 		}
 	}
 
@@ -344,12 +324,7 @@ func PrintMultiKueueReport(out io.Writer, report *MultiKueueReport) {
 		_, _ = fmt.Fprintln(out, "  (No worker Node/Workload snapshots available to compute fleet saturation)")
 	}
 
-	perWorkerKeys := make([]string, 0, len(sat.PerWorker))
-	for k := range sat.PerWorker {
-		perWorkerKeys = append(perWorkerKeys, k)
-	}
-	sort.Strings(perWorkerKeys)
-	for _, wName := range perWorkerKeys {
+	for _, wName := range schema.SortedKeys(sat.PerWorker) {
 		wSat := sat.PerWorker[wName]
 		provNote := fmt.Sprintf(
 			"live_wl=%d, mgr_gc_recovered=%d",

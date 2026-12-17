@@ -27,96 +27,42 @@ func fullAnonFmtTS(offsetSec float64) string {
 	return common.FmtTS(fullAnonBaseTime, offsetSec)
 }
 
-func fullAnonInfraNew(payload common.OrderedObj, offsetSec float64) common.OrderedObj {
-	return common.Obj(
-		common.K("timestamp", fullAnonFmtTS(offsetSec)),
-		common.K("eventType", "New"),
-		common.K("payload", payload),
-	)
-}
-
 func buildST96CohortReclaim() ([]common.OrderedObj, []common.OrderedObj, []common.OrderedObj) {
-	infra := []common.OrderedObj{
-		fullAnonInfraNew(common.Obj(
-			common.K("apiVersion", "config.kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "Configuration"),
-		), 0.0),
-	}
+	var infra []common.OrderedObj
+	appendInfraAt(&infra, fullAnonBaseTime, common.MakeKueueConfiguration(common.KueueConfigOptions{}))
 	for i := 0; i < 8; i++ {
-		infra = append(infra, fullAnonInfraNew(makeAnonKWOKNode(i, 16, 64, common.IntPtr(4), common.Obj(common.K("pool", "pool-prod-tpu")), nil), 0.0))
+		appendInfraAt(&infra, fullAnonBaseTime, makeAnonKWOKNode(i, 16, 64, common.IntPtr(4), common.Obj(common.K("pool", "pool-prod-tpu")), nil))
 	}
 
-	infra = append(infra,
-		fullAnonInfraNew(makeAnonNS("org-ml-research", common.Obj(common.K("team", "research"), common.K("department", "ai-research"))), 0.0),
-		fullAnonInfraNew(makeAnonNS("org-ads-ranking", common.Obj(common.K("team", "ads-ranking"), common.K("department", "monetization"))), 0.0),
-		fullAnonInfraNew(makeAnonRF("rf-v7x-shared", common.Obj(common.K("pool", "pool-prod-tpu"), common.K("type", "kwok")), ""), 0.0),
-		fullAnonInfraNew(common.Obj(
-			common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "Cohort"),
-			common.K("metadata", common.Obj(
-				common.K("name", "cohort-enterprise-ai"),
-				common.K("uid", common.DetUID("cohort:cohort-enterprise-ai")),
-			)),
-			common.K("spec", common.Obj(
-				common.K("resourceGroups", []common.OrderedObj{
-					common.Obj(
-						common.K("coveredResources", []string{"cpu", "memory", "google.com/tpu"}),
-						common.K("flavors", []common.OrderedObj{
-							common.Obj(
-								common.K("name", "rf-v7x-shared"),
-								common.K("resources", []common.OrderedObj{
-									common.Obj(common.K("name", "cpu"), common.K("nominalQuota", "0")),
-									common.Obj(common.K("name", "memory"), common.K("nominalQuota", "0Gi")),
-									common.Obj(common.K("name", "google.com/tpu"), common.K("nominalQuota", "0")),
-								}),
-							),
-						}),
-					),
-				}),
-			)),
-		), 0.0),
-		fullAnonInfraNew(makeAnonWPC("prio-batch-low", 100), 0.0),
-		fullAnonInfraNew(makeAnonWPC("prio-train-high", 1000), 0.0),
+	appendInfraAt(&infra, fullAnonBaseTime,
+		makeAnonNS("org-ml-research", common.Obj(common.K("team", "research"), common.K("department", "ai-research"))),
+		makeAnonNS("org-ads-ranking", common.Obj(common.K("team", "ads-ranking"), common.K("department", "monetization"))),
+		common.MakeResourceFlavor(common.ResourceFlavorOptions{
+			Name:       "rf-v7x-shared",
+			NodeLabels: common.Obj(common.K("pool", "pool-prod-tpu"), common.K("type", "kwok")),
+		}),
+		common.MakeCohort(common.CohortOptions{
+			Name:           "cohort-enterprise-ai",
+			ResourceGroups: []common.OrderedObj{common.MakeStandardResourceGroup("rf-v7x-shared", 0, 0, common.IntPtr(0), nil, nil)},
+		}),
+		common.MakeWorkloadPriorityClass("prio-batch-low", "", 100),
+		common.MakeWorkloadPriorityClass("prio-train-high", "", 1000),
 	)
 
 	for _, cqName := range []string{"cq-research-gpu", "cq-ads-serving"} {
-		infra = append(infra, fullAnonInfraNew(common.Obj(
-			common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "ClusterQueue"),
-			common.K("metadata", common.Obj(
-				common.K("name", cqName),
-				common.K("uid", common.DetUID("cq:"+cqName)),
-			)),
-			common.K("spec", common.Obj(
-				common.K("namespaceSelector", common.Obj()),
-				common.K("queueingStrategy", "BestEffortFIFO"),
-				common.K("preemption", common.Obj(
-					common.K("withinClusterQueue", "LowerPriority"),
-					common.K("reclaimWithinCohort", "Any"),
-				)),
-				common.K("cohortName", "cohort-enterprise-ai"),
-				common.K("resourceGroups", []common.OrderedObj{
-					common.Obj(
-						common.K("coveredResources", []string{"cpu", "memory", "google.com/tpu"}),
-						common.K("flavors", []common.OrderedObj{
-							common.Obj(
-								common.K("name", "rf-v7x-shared"),
-								common.K("resources", []common.OrderedObj{
-									common.Obj(common.K("name", "cpu"), common.K("nominalQuota", "64")),
-									common.Obj(common.K("name", "memory"), common.K("nominalQuota", "256Gi")),
-									common.Obj(common.K("name", "google.com/tpu"), common.K("nominalQuota", "16")),
-								}),
-							),
-						}),
-					),
-				}),
-			)),
-		), 0.0))
+		appendInfraAt(&infra, fullAnonBaseTime, common.MakeClusterQueue(common.ClusterQueueOptions{
+			Name:                cqName,
+			WithinClusterQueue:  "LowerPriority",
+			ReclaimWithinCohort: "Any",
+			CohortName:          "cohort-enterprise-ai",
+			SpecOrder:           common.CQOrderCohortBeforeResources,
+			ResourceGroups:      []common.OrderedObj{common.MakeStandardResourceGroup("rf-v7x-shared", 64, 256, common.IntPtr(16), nil, nil)},
+		}))
 	}
 
-	infra = append(infra,
-		fullAnonInfraNew(makeAnonLQ("org-ml-research", "lq-research-main", "cq-research-gpu"), 0.0),
-		fullAnonInfraNew(makeAnonLQ("org-ads-ranking", "lq-ads-prod", "cq-ads-serving"), 0.0),
+	appendInfraAt(&infra, fullAnonBaseTime,
+		common.MakeLocalQueue(common.LocalQueueOptions{Name: "lq-research-main", Namespace: "org-ml-research", ClusterQueue: "cq-research-gpu"}),
+		common.MakeLocalQueue(common.LocalQueueOptions{Name: "lq-ads-prod", Namespace: "org-ads-ranking", ClusterQueue: "cq-ads-serving"}),
 	)
 
 	var workflows, execs []common.OrderedObj
@@ -130,94 +76,61 @@ func buildST96CohortReclaim() ([]common.OrderedObj, []common.OrderedObj, []commo
 			common.K("kueue.x-k8s.io/priority-class", prioClass),
 		)
 		metaLabels.Merge(sensitiveLabels)
-		res := common.Obj(common.K("cpu", "16"), common.K("memory", "64Gi"), common.K("google.com/tpu", "4"))
 
-		workflows = append(workflows, common.Obj(
-			common.K("timestamp", ts),
-			common.K("eventType", "New"),
-			common.K("workloadState", "NotAdmitted"),
-			common.K("payload", common.Obj(
-				common.K("objectKind", "JobSet"),
+		jsObj := common.Obj(
+			common.K("apiVersion", "jobset.x-k8s.io/v1alpha2"),
+			common.K("kind", "JobSet"),
+			common.K("metadata", common.Obj(
 				common.K("name", name),
 				common.K("namespace", namespace),
-				common.K("creationTime", ts),
-				common.K("localQueueName", lq),
-				common.K("object", common.Obj(
-					common.K("apiVersion", "jobset.x-k8s.io/v1alpha2"),
-					common.K("kind", "JobSet"),
-					common.K("metadata", common.Obj(
-						common.K("name", name),
-						common.K("namespace", namespace),
-						common.K("uid", uid),
-						common.K("creationTimestamp", ts),
-						common.K("labels", metaLabels),
-					)),
-					common.K("spec", common.Obj(
-						common.K("suspend", true),
-						common.K("replicatedJobs", []common.OrderedObj{
-							common.Obj(
-								common.K("name", rjName),
-								common.K("replicas", 1),
-								common.K("template", common.Obj(
-									common.K("metadata", common.Obj()),
-									common.K("spec", common.Obj(
-										common.K("parallelism", 1),
-										common.K("completions", 1),
-										common.K("backoffLimit", 0),
-										common.K("template", common.Obj(
-											common.K("metadata", common.Obj(common.K("labels", sensitiveLabels.Clone()))),
-											common.K("spec", common.Obj(
-												common.K("restartPolicy", "Never"),
-												common.K("tolerations", []common.OrderedObj{common.KWOKFakeToleration()}),
-												common.K("containers", []common.OrderedObj{
-													common.Obj(
-														common.K("name", "trainer"),
-														common.K("image", "registry.k8s.io/pause:3.10"),
-														common.K("resources", common.Obj(
-															common.K("requests", res.Clone()),
-															common.K("limits", res.Clone()),
-														)),
-													),
-												}),
-											)),
-										)),
-									)),
-								)),
-							),
-						}),
-					)),
-				)),
+				common.K("uid", uid),
+				common.K("creationTimestamp", ts),
+				common.K("labels", metaLabels),
 			)),
-		))
-
-		baseExec := common.Obj(
-			common.K("workloadName", wlName),
-			common.K("namespace", namespace),
-			common.K("ownerKind", "JobSet"),
-			common.K("ownerName", name),
-			common.K("ownerAPIVersion", "jobset.x-k8s.io/v1alpha2"),
-			common.K("localQueueName", lq),
-			common.K("clusterQueueName", cq),
-			common.K("priority", prio),
-			common.K("priorityClassName", prioClass),
-			common.K("creationTime", ts),
-			common.K("admittedTime", ts),
+			common.K("spec", common.Obj(
+				common.K("suspend", true),
+				common.K("replicatedJobs", []common.OrderedObj{
+					common.Obj(
+						common.K("name", rjName),
+						common.K("replicas", 1),
+						common.K("template", common.Obj(
+							common.K("metadata", common.Obj()),
+							common.K("spec", common.Obj(
+								common.K("parallelism", 1),
+								common.K("completions", 1),
+								common.K("backoffLimit", 0),
+								common.K("template", common.Obj(
+									common.K("metadata", common.Obj(common.K("labels", sensitiveLabels.Clone()))),
+									common.K("spec", common.MakeKWOKPodSpec(common.PodSpecOptions{
+										RestartPolicy: "Never",
+										ContainerName: "trainer",
+										Resources:     common.MakeResourceMap(16, 64, 4),
+									})),
+								)),
+							)),
+						)),
+					),
+				}),
+			)),
 		)
-		admPl := baseExec.Clone()
-		admPl.Set("preempted", false)
-		admPl.Set("reason", "Admitted")
-		fullPl := common.Obj(common.K("executionType", "Full"))
-		fullPl.Merge(baseExec)
-		fullPl.Set("endTime", endTS)
-		fullPl.Set("executionDurationSeconds", common.PyFloat(durSec))
-		fullPl.Set("executionDuration", fmtDurG(durSec))
-		fullPl.Set("preempted", false)
-		fullPl.Set("reason", "Succeeded")
-
-		execs = append(execs,
-			common.Obj(common.K("timestamp", ts), common.K("eventType", "Admitted"), common.K("workloadState", "Admitted"), common.K("payload", admPl)),
-			common.Obj(common.K("timestamp", endTS), common.K("eventType", "FullExecution"), common.K("workloadState", "Admitted"), common.K("payload", fullPl)),
-		)
+		workflows = append(workflows, common.MakeWorkflowEvent(ts, "New", "NotAdmitted", jsObj))
+		execs = append(execs, common.MakeAdmittedAndCompletedExecEvents(common.ExecPairOptions{
+			WorkloadName:           wlName,
+			Namespace:              namespace,
+			OwnerKind:              "JobSet",
+			OwnerName:              name,
+			OwnerAPIVersion:        "jobset.x-k8s.io/v1alpha2",
+			LocalQueueName:         lq,
+			ClusterQueueName:       cq,
+			Priority:               common.IntPtr(prio),
+			PriorityClassName:      prioClass,
+			CreationTime:           ts,
+			AdmittedTime:           ts,
+			EndTime:                endTS,
+			DurationSec:            durSec,
+			DurationStr:            fmtDurG(durSec),
+			IncludePreemptedReason: true,
+		})...)
 	}
 
 	resLabels := common.Obj(
@@ -250,199 +163,105 @@ func buildST96CohortReclaim() ([]common.OrderedObj, []common.OrderedObj, []commo
 func buildST97DualFlavorTAST0() ([]common.OrderedObj, []common.OrderedObj, []common.OrderedObj) {
 	var infra []common.OrderedObj
 	for i := 0; i < 4; i++ {
-		infra = append(infra, fullAnonInfraNew(makeAnonKWOKNode(i, 16, 64, common.IntPtr(4), common.Obj(
-			common.K("pool-hw", "tpu-v7x"),
-			common.K("cloud.google.com/gce-topology-block", "st-block-00"),
-			common.K("cloud.google.com/gke-tpu-partition-4x4x4-id", "b00-c00"),
-			common.K("cloud.google.com/gke-tpu-partition-2x4x4-id", "b00-c00-p244-0"),
-			common.K("cloud.google.com/gke-tpu-partition-2x2x4-id", "b00-c00-p224-0"),
-			common.K("cloud.google.com/gke-tpu-partition-2x2x2-id", fmt.Sprintf("b00-c00-p222-%d", i/2)),
-			common.K("cloud.google.com/gke-tpu-partition-2x2x1-id", fmt.Sprintf("b00-c00-p221-%02d", i)),
-		), nil), 0.0))
+		extra := common.Obj(common.K("pool-hw", "tpu-v7x"))
+		extra.Merge(common.TASTopologyLabels("st-block-00", "b00-c00", 0, 0, i/2, i))
+		appendInfraAt(&infra, fullAnonBaseTime, makeAnonKWOKNode(i, 16, 64, common.IntPtr(4), extra, nil))
 	}
 	for i := 4; i < 8; i++ {
-		infra = append(infra, fullAnonInfraNew(makeAnonKWOKNode(i, 32, 128, nil, common.Obj(common.K("pool-hw", "cpu-gen4")), nil), 0.0))
+		appendInfraAt(&infra, fullAnonBaseTime, makeAnonKWOKNode(i, 32, 128, nil, common.Obj(common.K("pool-hw", "cpu-gen4")), nil))
 	}
 
-	topoLevels := make([]common.OrderedObj, len(common.TopologyLevels))
-	for i, lvl := range common.TopologyLevels {
-		topoLevels[i] = common.Obj(common.K("nodeLabel", lvl))
-	}
-
-	infra = append(infra,
-		fullAnonInfraNew(makeAnonNS("tenant-vision-tas", common.Obj(common.K("team", "vision-lab"))), 0.0),
-		fullAnonInfraNew(makeAnonNS("tenant-cpu-batch", common.Obj(common.K("team", "data-platform"))), 0.0),
-		fullAnonInfraNew(makeAnonNS("infra-pods", nil), 0.0),
-		fullAnonInfraNew(common.Obj(
-			common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "Topology"),
-			common.K("metadata", common.Obj(common.K("name", "tas-7level-tree"), common.K("uid", common.DetUID("topo:tas-7level-tree")))),
-			common.K("spec", common.Obj(common.K("levels", topoLevels))),
-		), 0.0),
-		fullAnonInfraNew(makeAnonRF("rf-tpu-tas", common.Obj(common.K("pool-hw", "tpu-v7x")), "tas-7level-tree"), 0.0),
-		fullAnonInfraNew(makeAnonRF("rf-cpu-gen4", common.Obj(common.K("pool-hw", "cpu-gen4")), ""), 0.0),
-		fullAnonInfraNew(makeAnonWPC("prio-std", 500), 0.0),
-		fullAnonInfraNew(common.Obj(
-			common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "ClusterQueue"),
-			common.K("metadata", common.Obj(common.K("name", "cq-vision-tas"), common.K("uid", common.DetUID("cq:cq-vision-tas")))),
-			common.K("spec", common.Obj(
-				common.K("namespaceSelector", common.Obj()),
-				common.K("queueingStrategy", "StrictFIFO"),
-				common.K("preemption", common.Obj(common.K("withinClusterQueue", "Never"), common.K("reclaimWithinCohort", "Never"))),
-				common.K("resourceGroups", []common.OrderedObj{
-					common.Obj(
-						common.K("coveredResources", []string{"cpu", "memory", "google.com/tpu"}),
-						common.K("flavors", []common.OrderedObj{
-							common.Obj(
-								common.K("name", "rf-tpu-tas"),
-								common.K("resources", []common.OrderedObj{
-									common.Obj(common.K("name", "cpu"), common.K("nominalQuota", "64")),
-									common.Obj(common.K("name", "memory"), common.K("nominalQuota", "256Gi")),
-									common.Obj(common.K("name", "google.com/tpu"), common.K("nominalQuota", "16")),
-								}),
-							),
-						}),
-					),
-				}),
-			)),
-		), 0.0),
-		fullAnonInfraNew(common.Obj(
-			common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "ClusterQueue"),
-			common.K("metadata", common.Obj(common.K("name", "cq-cpu-etl"), common.K("uid", common.DetUID("cq:cq-cpu-etl")))),
-			common.K("spec", common.Obj(
-				common.K("namespaceSelector", common.Obj()),
-				common.K("queueingStrategy", "BestEffortFIFO"),
-				common.K("preemption", common.Obj(common.K("withinClusterQueue", "Never"), common.K("reclaimWithinCohort", "Never"))),
-				common.K("resourceGroups", []common.OrderedObj{
-					common.Obj(
-						common.K("coveredResources", []string{"cpu", "memory"}),
-						common.K("flavors", []common.OrderedObj{
-							common.Obj(
-								common.K("name", "rf-cpu-gen4"),
-								common.K("resources", []common.OrderedObj{
-									common.Obj(common.K("name", "cpu"), common.K("nominalQuota", "96")),
-									common.Obj(common.K("name", "memory"), common.K("nominalQuota", "384Gi")),
-								}),
-							),
-						}),
-					),
-				}),
-			)),
-		), 0.0),
-		fullAnonInfraNew(makeAnonLQ("tenant-vision-tas", "lq-vision-jobs", "cq-vision-tas"), 0.0),
-		fullAnonInfraNew(makeAnonLQ("tenant-cpu-batch", "lq-etl-jobs", "cq-cpu-etl"), 0.0),
+	appendInfraAt(&infra, fullAnonBaseTime,
+		makeAnonNS("tenant-vision-tas", common.Obj(common.K("team", "vision-lab"))),
+		makeAnonNS("tenant-cpu-batch", common.Obj(common.K("team", "data-platform"))),
+		makeAnonNS("infra-pods", nil),
+		common.MakeTopology("tas-7level-tree", "", nil),
+		common.MakeResourceFlavor(common.ResourceFlavorOptions{
+			Name:         "rf-tpu-tas",
+			NodeLabels:   common.Obj(common.K("pool-hw", "tpu-v7x")),
+			TopologyName: "tas-7level-tree",
+		}),
+		common.MakeResourceFlavor(common.ResourceFlavorOptions{
+			Name:       "rf-cpu-gen4",
+			NodeLabels: common.Obj(common.K("pool-hw", "cpu-gen4")),
+		}),
+		common.MakeWorkloadPriorityClass("prio-std", "", 500),
+		common.MakeClusterQueue(common.ClusterQueueOptions{
+			Name:                "cq-vision-tas",
+			QueueingStrategy:    "StrictFIFO",
+			ReclaimWithinCohort: "Never",
+			ResourceGroups:      []common.OrderedObj{common.MakeStandardResourceGroup("rf-tpu-tas", 64, 256, common.IntPtr(16), nil, nil)},
+		}),
+		common.MakeClusterQueue(common.ClusterQueueOptions{
+			Name:                "cq-cpu-etl",
+			ReclaimWithinCohort: "Never",
+			ResourceGroups:      []common.OrderedObj{common.MakeStandardResourceGroup("rf-cpu-gen4", 96, 384, nil, nil, nil)},
+		}),
+		common.MakeLocalQueue(common.LocalQueueOptions{Name: "lq-vision-jobs", Namespace: "tenant-vision-tas", ClusterQueue: "cq-vision-tas"}),
+		common.MakeLocalQueue(common.LocalQueueOptions{Name: "lq-etl-jobs", Namespace: "tenant-cpu-batch", ClusterQueue: "cq-cpu-etl"}),
 	)
 
 	t0 := fullAnonFmtTS(0.0)
 	t14 := fullAnonFmtTS(14.0)
 	t20 := fullAnonFmtTS(20.0)
+	tpuRes := common.MakeResourceMap(16, 64, 4)
 	for i := 0; i < 2; i++ {
-		podName := fmt.Sprintf("pg-t0-vision-0-%d", i)
-		infra = append(infra,
-			fullAnonInfraNew(common.Obj(
-				common.K("apiVersion", "v1"),
-				common.K("kind", "Pod"),
-				common.K("name", podName),
-				common.K("namespace", "tenant-vision-tas"),
-				common.K("placement", fmt.Sprintf("kwok-node-%d", i)),
-				common.K("schedulingTime", t0),
-				common.K("firstNoticeTime", t0),
-				common.K("resourceRequest", common.Obj(common.K("cpu", "16"), common.K("memory", "64Gi"), common.K("google.com/tpu", "4"))),
-				common.K("workloadName", "pg-t0-vision-0"),
-				common.K("ownerKind", "PodGroup"),
-				common.K("ownerName", "pg-t0-vision-0"),
-				common.K("podSetName", "main"),
-				common.K("isTAS", true),
-			), 0.0),
-			common.Obj(
-				common.K("timestamp", t14),
-				common.K("eventType", "Deleted"),
-				common.K("payload", common.Obj(
-					common.K("apiVersion", "v1"),
-					common.K("kind", "Pod"),
-					common.K("name", podName),
-					common.K("namespace", "tenant-vision-tas"),
-					common.K("deletionTime", t14),
-				)),
-			),
-		)
+		infra = append(infra, common.MakeT0PodInfraEvents(common.T0PodInfraOptions{
+			EventTS:         t0,
+			Name:            fmt.Sprintf("pg-t0-vision-0-%d", i),
+			Namespace:       "tenant-vision-tas",
+			Placement:       fmt.Sprintf("kwok-node-%d", i),
+			ResourceRequest: tpuRes,
+			WorkloadName:    "pg-t0-vision-0",
+			OwnerKind:       "PodGroup",
+			OwnerName:       "pg-t0-vision-0",
+			PodSetName:      "main",
+			IsTAS:           true,
+			DeleteTS:        t14,
+		})...)
 	}
-
-	infra = append(infra,
-		fullAnonInfraNew(common.Obj(
-			common.K("apiVersion", "v1"),
-			common.K("kind", "Pod"),
-			common.K("name", "bg-monitor-agent-0"),
-			common.K("namespace", "infra-pods"),
-			common.K("placement", "kwok-node-7"),
-			common.K("schedulingTime", t0),
-			common.K("firstNoticeTime", t0),
-			common.K("resourceRequest", common.Obj(common.K("cpu", "32"), common.K("memory", "64Gi"))),
-		), 0.0),
-		common.Obj(
-			common.K("timestamp", t20),
-			common.K("eventType", "Deleted"),
-			common.K("payload", common.Obj(
-				common.K("apiVersion", "v1"),
-				common.K("kind", "Pod"),
-				common.K("name", "bg-monitor-agent-0"),
-				common.K("namespace", "infra-pods"),
-				common.K("deletionTime", t20),
-			)),
-		),
-	)
+	infra = append(infra, common.MakeT0PodInfraEvents(common.T0PodInfraOptions{
+		EventTS:         t0,
+		Name:            "bg-monitor-agent-0",
+		Namespace:       "infra-pods",
+		Placement:       "kwok-node-7",
+		ResourceRequest: common.MakeResourceMap(32, 64, 0),
+		DeleteTS:        t20,
+	})...)
 
 	var workflows, execs []common.OrderedObj
 	visionLabels := common.Obj(common.K("owner", "maya-vision"), common.K("team", "vision-lab"), common.K("project", "foundation-vit-v3"))
-	tpuRes := common.Obj(common.K("cpu", "16"), common.K("memory", "64Gi"), common.K("google.com/tpu", "4"))
 	tasKey := "cloud.google.com/gke-tpu-partition-2x2x2-id"
+	tpuSel := common.Obj(common.K("pool-hw", "tpu-v7x"))
 
 	for i := 0; i < 2; i++ {
 		podName := fmt.Sprintf("pg-t0-vision-0-%d", i)
 		podLabels := common.Obj(common.K("kueue.x-k8s.io/queue-name", "lq-vision-jobs"), common.K("kueue.x-k8s.io/priority-class", "prio-std"))
 		podLabels.Merge(visionLabels)
-		workflows = append(workflows, common.Obj(
-			common.K("timestamp", t0),
-			common.K("eventType", "New"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", common.Obj(
-				common.K("objectKind", "Pod"),
+		podObj := common.Obj(
+			common.K("apiVersion", "v1"),
+			common.K("kind", "Pod"),
+			common.K("metadata", common.Obj(
 				common.K("name", podName),
 				common.K("namespace", "tenant-vision-tas"),
-				common.K("creationTime", t0),
-				common.K("localQueueName", "lq-vision-jobs"),
-				common.K("object", common.Obj(
-					common.K("apiVersion", "v1"),
-					common.K("kind", "Pod"),
-					common.K("metadata", common.Obj(
-						common.K("name", podName),
-						common.K("namespace", "tenant-vision-tas"),
-						common.K("uid", common.DetUID(fmt.Sprintf("st97:pod:tenant-vision-tas/%s", podName))),
-						common.K("creationTimestamp", t0),
-						common.K("labels", podLabels),
-						common.K("annotations", common.Obj(
-							common.K("kueue.x-k8s.io/pod-group-name", "pg-t0-vision-0"),
-							common.K("kueue.x-k8s.io/pod-group-total-count", "2"),
-							common.K("kueue.x-k8s.io/podset-required-topology", tasKey),
-						)),
-					)),
-					common.K("spec", common.Obj(
-						common.K("restartPolicy", "Never"),
-						common.K("nodeSelector", common.Obj(common.K("pool-hw", "tpu-v7x"))),
-						common.K("tolerations", []common.OrderedObj{common.KWOKFakeToleration()}),
-						common.K("containers", []common.OrderedObj{
-							common.Obj(
-								common.K("name", "trainer"),
-								common.K("image", "registry.k8s.io/pause:3.10"),
-								common.K("resources", common.Obj(common.K("requests", tpuRes.Clone()), common.K("limits", tpuRes.Clone()))),
-							),
-						}),
-					)),
+				common.K("uid", common.DetUID(fmt.Sprintf("st97:pod:tenant-vision-tas/%s", podName))),
+				common.K("creationTimestamp", t0),
+				common.K("labels", podLabels),
+				common.K("annotations", common.Obj(
+					common.K("kueue.x-k8s.io/pod-group-name", "pg-t0-vision-0"),
+					common.K("kueue.x-k8s.io/pod-group-total-count", "2"),
+					common.K("kueue.x-k8s.io/podset-required-topology", tasKey),
 				)),
 			)),
-		))
+			common.K("spec", common.MakeKWOKPodSpec(common.PodSpecOptions{
+				RestartPolicy:   "Never",
+				NodeSelector:    tpuSel,
+				NodeSelectorPos: common.NodeSelectorBeforeTolerations,
+				ContainerName:   "trainer",
+				Resources:       tpuRes,
+			})),
+		)
+		workflows = append(workflows, common.MakeWorkflowEvent(t0, "New", "Admitted", podObj))
 	}
 
 	pgAssignments := []common.OrderedObj{
@@ -450,31 +269,25 @@ func buildST97DualFlavorTAST0() ([]common.OrderedObj, []common.OrderedObj, []com
 			common.K("name", "main"),
 			common.K("count", 2),
 			common.K("flavors", common.Obj(common.K("cpu", "rf-tpu-tas"), common.K("memory", "rf-tpu-tas"), common.K("google.com/tpu", "rf-tpu-tas"))),
-			common.K("resourceUsage", common.Obj(common.K("cpu", "32"), common.K("memory", "128Gi"), common.K("google.com/tpu", "8"))),
+			common.K("resourceUsage", common.MakeResourceMap(32, 128, 8)),
 		),
 	}
-	pgBaseExec := common.Obj(
-		common.K("workloadName", "pg-t0-vision-0"),
-		common.K("namespace", "tenant-vision-tas"),
-		common.K("ownerKind", "PodGroup"),
-		common.K("ownerName", "pg-t0-vision-0"),
-		common.K("localQueueName", "lq-vision-jobs"),
-		common.K("clusterQueueName", "cq-vision-tas"),
-		common.K("priority", 500),
-		common.K("priorityClassName", "prio-std"),
-		common.K("podSetAssignments", pgAssignments),
-		common.K("creationTime", t0),
-		common.K("admittedTime", t0),
-	)
-	pgFull := common.Obj(common.K("executionType", "Full"))
-	pgFull.Merge(pgBaseExec)
-	pgFull.Set("endTime", t14)
-	pgFull.Set("executionDurationSeconds", common.PyFloat(14.0))
-	pgFull.Set("executionDuration", "14s")
-	execs = append(execs,
-		common.Obj(common.K("timestamp", t0), common.K("eventType", "Admitted"), common.K("workloadState", "Admitted"), common.K("payload", pgBaseExec.Clone())),
-		common.Obj(common.K("timestamp", t14), common.K("eventType", "FullExecution"), common.K("workloadState", "Admitted"), common.K("payload", pgFull)),
-	)
+	execs = append(execs, common.MakeAdmittedAndCompletedExecEvents(common.ExecPairOptions{
+		WorkloadName:      "pg-t0-vision-0",
+		Namespace:         "tenant-vision-tas",
+		OwnerKind:         "PodGroup",
+		OwnerName:         "pg-t0-vision-0",
+		LocalQueueName:    "lq-vision-jobs",
+		ClusterQueueName:  "cq-vision-tas",
+		Priority:          common.IntPtr(500),
+		PriorityClassName: "prio-std",
+		PodSetAssignments: pgAssignments,
+		CreationTime:      t0,
+		AdmittedTime:      t0,
+		EndTime:           t14,
+		DurationSec:       14.0,
+		DurationStr:       "14s",
+	})...)
 
 	for idx, pair := range [][2]float64{{1.0, 1.0}, {1.2, 14.0}} {
 		name := fmt.Sprintf("vis-train-%d", idx)
@@ -485,91 +298,70 @@ func buildST97DualFlavorTAST0() ([]common.OrderedObj, []common.OrderedObj, []com
 		endTS := fullAnonFmtTS(pair[1] + 12.0)
 		metaLabels := common.Obj(common.K("kueue.x-k8s.io/queue-name", "lq-vision-jobs"), common.K("kueue.x-k8s.io/priority-class", "prio-std"))
 		metaLabels.Merge(visionLabels)
-		workflows = append(workflows, common.Obj(
-			common.K("timestamp", arrTS),
-			common.K("eventType", "New"),
-			common.K("workloadState", "NotAdmitted"),
-			common.K("payload", common.Obj(
-				common.K("objectKind", "JobSet"),
+		jsObj := common.Obj(
+			common.K("apiVersion", "jobset.x-k8s.io/v1alpha2"),
+			common.K("kind", "JobSet"),
+			common.K("metadata", common.Obj(
 				common.K("name", name),
 				common.K("namespace", "tenant-vision-tas"),
-				common.K("creationTime", arrTS),
-				common.K("localQueueName", "lq-vision-jobs"),
-				common.K("object", common.Obj(
-					common.K("apiVersion", "jobset.x-k8s.io/v1alpha2"),
-					common.K("kind", "JobSet"),
-					common.K("metadata", common.Obj(
-						common.K("name", name),
-						common.K("namespace", "tenant-vision-tas"),
-						common.K("uid", uid),
-						common.K("creationTimestamp", arrTS),
-						common.K("labels", metaLabels),
-						common.K("annotations", common.Obj(common.K("kueue.x-k8s.io/podset-required-topology", tasKey))),
-					)),
-					common.K("spec", common.Obj(
-						common.K("suspend", true),
-						common.K("replicatedJobs", []common.OrderedObj{
-							common.Obj(
-								common.K("name", "rj-vit-trainer"),
-								common.K("replicas", 1),
-								common.K("template", common.Obj(
-									common.K("metadata", common.Obj(common.K("annotations", common.Obj(common.K("kueue.x-k8s.io/podset-required-topology", tasKey))))),
-									common.K("spec", common.Obj(
-										common.K("parallelism", 2),
-										common.K("completions", 2),
-										common.K("backoffLimit", 0),
-										common.K("template", common.Obj(
-											common.K("metadata", common.Obj(
-												common.K("labels", visionLabels.Clone()),
-												common.K("annotations", common.Obj(common.K("kueue.x-k8s.io/podset-required-topology", tasKey))),
-											)),
-											common.K("spec", common.Obj(
-												common.K("restartPolicy", "Never"),
-												common.K("nodeSelector", common.Obj(common.K("pool-hw", "tpu-v7x"))),
-												common.K("tolerations", []common.OrderedObj{common.KWOKFakeToleration()}),
-												common.K("containers", []common.OrderedObj{
-													common.Obj(
-														common.K("name", "trainer"),
-														common.K("image", "registry.k8s.io/pause:3.10"),
-														common.K("resources", common.Obj(common.K("requests", tpuRes.Clone()), common.K("limits", tpuRes.Clone()))),
-													),
-												}),
-											)),
-										)),
-									)),
-								)),
-							),
-						}),
-					)),
-				)),
+				common.K("uid", uid),
+				common.K("creationTimestamp", arrTS),
+				common.K("labels", metaLabels),
+				common.K("annotations", common.Obj(common.K("kueue.x-k8s.io/podset-required-topology", tasKey))),
 			)),
-		))
-		baseExec := common.Obj(
-			common.K("workloadName", wlName),
-			common.K("namespace", "tenant-vision-tas"),
-			common.K("ownerKind", "JobSet"),
-			common.K("ownerName", name),
-			common.K("ownerAPIVersion", "jobset.x-k8s.io/v1alpha2"),
-			common.K("localQueueName", "lq-vision-jobs"),
-			common.K("clusterQueueName", "cq-vision-tas"),
-			common.K("priority", 500),
-			common.K("priorityClassName", "prio-std"),
-			common.K("creationTime", arrTS),
-			common.K("admittedTime", admTS),
+			common.K("spec", common.Obj(
+				common.K("suspend", true),
+				common.K("replicatedJobs", []common.OrderedObj{
+					common.Obj(
+						common.K("name", "rj-vit-trainer"),
+						common.K("replicas", 1),
+						common.K("template", common.Obj(
+							common.K("metadata", common.Obj(common.K("annotations", common.Obj(common.K("kueue.x-k8s.io/podset-required-topology", tasKey))))),
+							common.K("spec", common.Obj(
+								common.K("parallelism", 2),
+								common.K("completions", 2),
+								common.K("backoffLimit", 0),
+								common.K("template", common.Obj(
+									common.K("metadata", common.Obj(
+										common.K("labels", visionLabels.Clone()),
+										common.K("annotations", common.Obj(common.K("kueue.x-k8s.io/podset-required-topology", tasKey))),
+									)),
+									common.K("spec", common.MakeKWOKPodSpec(common.PodSpecOptions{
+										RestartPolicy:   "Never",
+										NodeSelector:    tpuSel,
+										NodeSelectorPos: common.NodeSelectorBeforeTolerations,
+										ContainerName:   "trainer",
+										Resources:       tpuRes,
+									})),
+								)),
+							)),
+						)),
+					),
+				}),
+			)),
 		)
-		fullPl := common.Obj(common.K("executionType", "Full"))
-		fullPl.Merge(baseExec)
-		fullPl.Set("endTime", endTS)
-		fullPl.Set("executionDurationSeconds", common.PyFloat(12.0))
-		fullPl.Set("executionDuration", "12s")
-		execs = append(execs,
-			common.Obj(common.K("timestamp", admTS), common.K("eventType", "Admitted"), common.K("workloadState", "Admitted"), common.K("payload", baseExec.Clone())),
-			common.Obj(common.K("timestamp", endTS), common.K("eventType", "FullExecution"), common.K("workloadState", "Admitted"), common.K("payload", fullPl)),
-		)
+		workflows = append(workflows, common.MakeWorkflowEvent(arrTS, "New", "NotAdmitted", jsObj))
+		execs = append(execs, common.MakeAdmittedAndCompletedExecEvents(common.ExecPairOptions{
+			WorkloadName:      wlName,
+			Namespace:         "tenant-vision-tas",
+			OwnerKind:         "JobSet",
+			OwnerName:         name,
+			OwnerAPIVersion:   "jobset.x-k8s.io/v1alpha2",
+			LocalQueueName:    "lq-vision-jobs",
+			ClusterQueueName:  "cq-vision-tas",
+			Priority:          common.IntPtr(500),
+			PriorityClassName: "prio-std",
+			CreationTime:      arrTS,
+			AdmittedTime:      admTS,
+			EndTime:           endTS,
+			DurationSec:       12.0,
+			DurationStr:       "12s",
+		})...)
 	}
 
 	etlLabels := common.Obj(common.K("owner", "liam-data"), common.K("team", "data-platform"), common.K("project", "clickstream-etl"))
-	cpuRes := common.Obj(common.K("cpu", "16"), common.K("memory", "64Gi"))
+	cpuRes := common.MakeResourceMap(16, 64, 0)
+	cpuSel := common.Obj(common.K("pool-hw", "cpu-gen4"))
 	for idx, pair := range [][2]float64{{2.0, 2.0}, {2.2, 2.2}, {2.4, 2.4}, {4.0, 14.0}} {
 		name := fmt.Sprintf("etl-batch-%d", idx)
 		uid := common.DetUID(fmt.Sprintf("st97:job:tenant-cpu-batch/%s", name))
@@ -581,72 +373,50 @@ func buildST97DualFlavorTAST0() ([]common.OrderedObj, []common.OrderedObj, []com
 		metaLabels.Merge(etlLabels)
 		tplLabels := common.Obj(common.K("app", name))
 		tplLabels.Merge(etlLabels)
-		workflows = append(workflows, common.Obj(
-			common.K("timestamp", arrTS),
-			common.K("eventType", "New"),
-			common.K("workloadState", "NotAdmitted"),
-			common.K("payload", common.Obj(
-				common.K("objectKind", "Job"),
+		jobObj := common.Obj(
+			common.K("apiVersion", "batch/v1"),
+			common.K("kind", "Job"),
+			common.K("metadata", common.Obj(
 				common.K("name", name),
 				common.K("namespace", "tenant-cpu-batch"),
-				common.K("creationTime", arrTS),
-				common.K("localQueueName", "lq-etl-jobs"),
-				common.K("object", common.Obj(
-					common.K("apiVersion", "batch/v1"),
-					common.K("kind", "Job"),
-					common.K("metadata", common.Obj(
-						common.K("name", name),
-						common.K("namespace", "tenant-cpu-batch"),
-						common.K("uid", uid),
-						common.K("creationTimestamp", arrTS),
-						common.K("labels", metaLabels),
-					)),
-					common.K("spec", common.Obj(
-						common.K("suspend", true),
-						common.K("parallelism", 2),
-						common.K("completions", 2),
-						common.K("backoffLimit", 0),
-						common.K("template", common.Obj(
-							common.K("metadata", common.Obj(common.K("labels", tplLabels))),
-							common.K("spec", common.Obj(
-								common.K("restartPolicy", "Never"),
-								common.K("nodeSelector", common.Obj(common.K("pool-hw", "cpu-gen4"))),
-								common.K("tolerations", []common.OrderedObj{common.KWOKFakeToleration()}),
-								common.K("containers", []common.OrderedObj{
-									common.Obj(
-										common.K("name", "etl-worker"),
-										common.K("image", "registry.k8s.io/pause:3.10"),
-										common.K("resources", common.Obj(common.K("requests", cpuRes.Clone()), common.K("limits", cpuRes.Clone()))),
-									),
-								}),
-							)),
-						)),
-					)),
+				common.K("uid", uid),
+				common.K("creationTimestamp", arrTS),
+				common.K("labels", metaLabels),
+			)),
+			common.K("spec", common.Obj(
+				common.K("suspend", true),
+				common.K("parallelism", 2),
+				common.K("completions", 2),
+				common.K("backoffLimit", 0),
+				common.K("template", common.Obj(
+					common.K("metadata", common.Obj(common.K("labels", tplLabels))),
+					common.K("spec", common.MakeKWOKPodSpec(common.PodSpecOptions{
+						RestartPolicy:   "Never",
+						NodeSelector:    cpuSel,
+						NodeSelectorPos: common.NodeSelectorBeforeTolerations,
+						ContainerName:   "etl-worker",
+						Resources:       cpuRes,
+					})),
 				)),
 			)),
-		))
-		baseExec := common.Obj(
-			common.K("workloadName", wlName),
-			common.K("namespace", "tenant-cpu-batch"),
-			common.K("ownerKind", "Job"),
-			common.K("ownerName", name),
-			common.K("ownerAPIVersion", "batch/v1"),
-			common.K("localQueueName", "lq-etl-jobs"),
-			common.K("clusterQueueName", "cq-cpu-etl"),
-			common.K("priority", 500),
-			common.K("priorityClassName", "prio-std"),
-			common.K("creationTime", arrTS),
-			common.K("admittedTime", admTS),
 		)
-		fullPl := common.Obj(common.K("executionType", "Full"))
-		fullPl.Merge(baseExec)
-		fullPl.Set("endTime", endTS)
-		fullPl.Set("executionDurationSeconds", common.PyFloat(12.0))
-		fullPl.Set("executionDuration", "12s")
-		execs = append(execs,
-			common.Obj(common.K("timestamp", admTS), common.K("eventType", "Admitted"), common.K("workloadState", "Admitted"), common.K("payload", baseExec.Clone())),
-			common.Obj(common.K("timestamp", endTS), common.K("eventType", "FullExecution"), common.K("workloadState", "Admitted"), common.K("payload", fullPl)),
-		)
+		workflows = append(workflows, common.MakeWorkflowEvent(arrTS, "New", "NotAdmitted", jobObj))
+		execs = append(execs, common.MakeAdmittedAndCompletedExecEvents(common.ExecPairOptions{
+			WorkloadName:      wlName,
+			Namespace:         "tenant-cpu-batch",
+			OwnerKind:         "Job",
+			OwnerName:         name,
+			OwnerAPIVersion:   "batch/v1",
+			LocalQueueName:    "lq-etl-jobs",
+			ClusterQueueName:  "cq-cpu-etl",
+			Priority:          common.IntPtr(500),
+			PriorityClassName: "prio-std",
+			CreationTime:      arrTS,
+			AdmittedTime:      admTS,
+			EndTime:           endTS,
+			DurationSec:       12.0,
+			DurationStr:       "12s",
+		})...)
 	}
 
 	return infra, workflows, execs

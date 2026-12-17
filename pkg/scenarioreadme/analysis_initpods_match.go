@@ -15,8 +15,8 @@
 package scenarioreadme
 
 import (
+	"cmp"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -89,27 +89,14 @@ func matchT0PodsLegacyProfile(
 		tentativeSet := make(map[int]bool)
 		allMatched := true
 		for _, grp := range psGroups {
-			wantFull := canonicalProfileFromReqs(grp.PerPodRequests)
-			wantAccel := canonicalAccelProfileFromReqs(grp.PerPodRequests)
+			wantFull := schema.CanonicalResourceProfile(grp.PerPodRequests)
+			wantAccel := schema.CanonicalAccelProfile(grp.PerPodRequests)
 			var chosen []int
 			chosenSet := make(map[int]bool)
-			if len(wantFull) > 0 {
-				for pIdx := range qualifying {
-					if len(chosen) >= grp.PodCount {
-						break
-					}
-					if claimedPodIndices[pIdx] || tentativeSet[pIdx] ||
-						parseAggregatedPodCount(qualifying[pIdx].Payload) != 0 ||
-						qualifying[pIdx].Namespace != wf.Namespace {
-						continue
-					}
-					if canonicalProfilesEqual(canonicalProfileFromReqs(podParsedReqs[pIdx]), wantFull) {
-						chosen = append(chosen, pIdx)
-						chosenSet[pIdx] = true
-					}
+			scanByProfile := func(want string, profileFn func(map[string]float64) string) {
+				if want == "" {
+					return
 				}
-			}
-			if len(chosen) < grp.PodCount && len(wantAccel) > 0 {
 				for pIdx := range qualifying {
 					if len(chosen) >= grp.PodCount {
 						break
@@ -119,11 +106,15 @@ func matchT0PodsLegacyProfile(
 						qualifying[pIdx].Namespace != wf.Namespace {
 						continue
 					}
-					if canonicalProfilesEqual(canonicalAccelProfileFromReqs(podParsedReqs[pIdx]), wantAccel) {
+					if profileFn(podParsedReqs[pIdx]) == want {
 						chosen = append(chosen, pIdx)
 						chosenSet[pIdx] = true
 					}
 				}
+			}
+			scanByProfile(wantFull, schema.CanonicalResourceProfile)
+			if len(chosen) < grp.PodCount {
+				scanByProfile(wantAccel, schema.CanonicalAccelProfile)
 			}
 			if len(chosen) == 0 {
 				allMatched = false
@@ -243,10 +234,10 @@ func allocateMatchedPodsToPodSets(psGroups []schema.PodSetShape, matchedPods []m
 	groupMatchedReqs := make([]map[string]float64, len(psGroups))
 
 	for gI, grp := range psGroups {
-		profGrp := canonicalProfileFromReqs(grp.PerPodRequests)
+		profGrp := schema.CanonicalResourceProfile(grp.PerPodRequests)
 		var still []matchedPodItem
 		for _, item := range unmatched {
-			if groupHave[gI] < grp.PodCount && canonicalProfilesEqual(canonicalProfileFromReqs(item.reqs), profGrp) {
+			if groupHave[gI] < grp.PodCount && schema.CanonicalResourceProfile(item.reqs) == profGrp {
 				groupHave[gI]++
 			} else {
 				still = append(still, item)
@@ -258,32 +249,24 @@ func allocateMatchedPodsToPodSets(psGroups []schema.PodSetShape, matchedPods []m
 		if len(unmatched) == 0 || groupHave[gI] >= grp.PodCount {
 			continue
 		}
-		accelGrp := canonicalAccelProfileFromReqs(grp.PerPodRequests)
+		accelGrp := schema.CanonicalAccelProfile(grp.PerPodRequests)
 		psName := grp.PodSetName
-		sort.SliceStable(unmatched, func(i, j int) bool {
-			ki0, kj0 := 1, 1
-			if pyStrOrEmpty(unmatched[i].payload["podSetName"]) == psName {
-				ki0 = 0
+		rankItem := func(it matchedPodItem) (int, int) {
+			r0, r1 := 1, 1
+			if pyStrOrEmpty(it.payload["podSetName"]) == psName {
+				r0 = 0
 			}
-			if pyStrOrEmpty(unmatched[j].payload["podSetName"]) == psName {
-				kj0 = 0
+			if accelGrp != "" && schema.CanonicalAccelProfile(it.reqs) == accelGrp {
+				r1 = 0
 			}
-			if ki0 != kj0 {
-				return ki0 < kj0
-			}
-			ki1, kj1 := 1, 1
-			if len(accelGrp) > 0 && canonicalProfilesEqual(canonicalAccelProfileFromReqs(unmatched[i].reqs), accelGrp) {
-				ki1 = 0
-			}
-			if len(accelGrp) > 0 && canonicalProfilesEqual(canonicalAccelProfileFromReqs(unmatched[j].reqs), accelGrp) {
-				kj1 = 0
-			}
-			return ki1 < kj1
-		})
-		takeCnt := grp.PodCount - groupHave[gI]
-		if takeCnt > len(unmatched) {
-			takeCnt = len(unmatched)
+			return r0, r1
 		}
+		slices.SortStableFunc(unmatched, func(a, b matchedPodItem) int {
+			a0, a1 := rankItem(a)
+			b0, b1 := rankItem(b)
+			return cmp.Or(cmp.Compare(a0, b0), cmp.Compare(a1, b1))
+		})
+		takeCnt := min(grp.PodCount-groupHave[gI], len(unmatched))
 		if takeCnt > 0 {
 			if len(unmatched[0].reqs) > 0 {
 				groupMatchedReqs[gI] = unmatched[0].reqs
@@ -319,11 +302,7 @@ func accountSynthesizedT0Pods(
 			matchedCnt := len(matchedPods)
 			var kAdmitted int
 			if wf.ReadyReplicas != nil {
-				r := *wf.ReadyReplicas
-				if r < 0 {
-					r = 0
-				}
-				kAdmitted = min(desired, r)
+				kAdmitted = min(desired, max(0, *wf.ReadyReplicas))
 				if kAdmitted == 0 && matchedCnt > 0 {
 					kAdmitted = min(desired, matchedCnt)
 				}

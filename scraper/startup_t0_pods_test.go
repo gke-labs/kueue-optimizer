@@ -26,16 +26,13 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
-	"k8s.io/utils/ptr"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	kueuefake "sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -45,178 +42,81 @@ func TestVanillaAndChamberT0ParityBoundPendingAndTerminalPodDeletion(t *testing.
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
 	// 1. Vanilla K8s bound Pod in PodPending ("ContainerCreating") at t0 -> MUST be captured in infra.json at t0!
-	vanillaBoundPendingPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "vanilla-job-0-abc",
-			Namespace:         "team-ns",
-			CreationTimestamp: metav1.NewTime(t0.Add(-10 * time.Second)),
-			Labels: map[string]string{
-				"job-name":               "vanilla-job",
-				"kueue.x-k8s.io/managed": "true",
-				KueueQueueLabel:          "team-lq",
-			},
-			OwnerReferences: []metav1.OwnerReference{
-				{APIVersion: "batch/v1", Kind: "Job", Name: "vanilla-job", Controller: ptr.To(true)},
-			},
-		},
-		Spec: corev1.PodSpec{
-			NodeName: "worker-0",
-			Containers: []corev1.Container{
-				{
-					Name:  "train",
-					Image: "gcr.io/corp/secret:v1",
-					Resources: corev1.ResourceRequirements{
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:                    resource.MustParse("4"),
-							corev1.ResourceMemory:                 resource.MustParse("16Gi"),
-							corev1.ResourceName("google.com/tpu"): resource.MustParse("4"),
-						},
-					},
-				},
-			},
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodPending,
-		},
-	}
+	vanillaBoundPendingPod := testPod("team-ns", "vanilla-job-0-abc",
+		withPodCreated(t0.Add(-10*time.Second)),
+		withPodLabels(map[string]string{
+			"job-name":               "vanilla-job",
+			"kueue.x-k8s.io/managed": "true",
+			KueueQueueLabel:          "team-lq",
+		}),
+		withPodOwner("batch/v1", "Job", "vanilla-job", true),
+		withPodContainer("train", "gcr.io/corp/secret:v1", testResList("cpu", "4", "memory", "16Gi", "google.com/tpu", "4")),
+		func(p *corev1.Pod) { p.Spec.NodeName = "worker-0"; p.Status.Phase = corev1.PodPending },
+	)
 
 	// 2. Chamber pre-admitted t0 PodGroup pod ("t0pg-init-0") at t0 -> MUST link to PodGroup Workload!
-	chamberPGPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "init-0-w-0",
-			Namespace:         "team-ns",
-			CreationTimestamp: metav1.NewTime(t0.Add(-5 * time.Second)),
-			Labels: map[string]string{
-				KueueManagedLabel:                    "true",
-				KueueQueueLabel:                      "team-lq",
-				KueuePodGroupNameLabel:               "t0pg-init-0",
-				"kueue-optimizer.gke.io/initial-pod": "true",
-			},
-		},
-		Spec: corev1.PodSpec{
-			NodeName: "worker-1",
-			Containers: []corev1.Container{
-				{
-					Name:  "pause",
-					Image: DefaultPauseImage,
-					Resources: corev1.ResourceRequirements{
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:                    resource.MustParse("4"),
-							corev1.ResourceName("google.com/tpu"): resource.MustParse("4"),
-						},
-					},
-				},
-			},
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-		},
-	}
+	chamberPGPod := testPod("team-ns", "init-0-w-0",
+		withPodCreated(t0.Add(-5*time.Second)),
+		withPodLabels(map[string]string{
+			KueueManagedLabel:                    "true",
+			KueueQueueLabel:                      "team-lq",
+			KueuePodGroupNameLabel:               "t0pg-init-0",
+			"kueue-optimizer.gke.io/initial-pod": "true",
+		}),
+		withPodContainer("pause", DefaultPauseImage, testResList("cpu", "4", "google.com/tpu", "4")),
+		withPodRunning("worker-1"),
+	)
 
 	// 3. Historical pre-t0 already-Succeeded Job & Pod -> MUST be skipped at initial sync!
 	histDoneTime := metav1.NewTime(t0.Add(-120 * time.Second))
-	historicalCompletedJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "old-finished-job",
-			Namespace:         "team-ns",
-			CreationTimestamp: metav1.NewTime(t0.Add(-300 * time.Second)),
-			Labels:            map[string]string{KueueQueueLabel: "team-lq"},
+	historicalCompletedJob := testJob("team-ns", "old-finished-job", "team-lq",
+		withJobCreated(t0.Add(-300*time.Second)),
+		withJobSuspend(false),
+		func(j *batchv1.Job) {
+			j.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
+			j.Status = batchv1.JobStatus{
+				CompletionTime: &histDoneTime,
+				Conditions:     []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}},
+			}
 		},
-		Spec: batchv1.JobSpec{
-			Suspend: ptr.To(false),
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyNever,
-					Containers:    []corev1.Container{{Name: "c", Image: "busybox"}},
-				},
-			},
-		},
-		Status: batchv1.JobStatus{
-			CompletionTime: &histDoneTime,
-			Conditions: []batchv1.JobCondition{
-				{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
-			},
-		},
-	}
-	historicalSucceededPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "old-standalone-pod",
-			Namespace:         "team-ns",
-			CreationTimestamp: metav1.NewTime(t0.Add(-300 * time.Second)),
-			Labels:            map[string]string{KueueQueueLabel: "team-lq", KueueManagedLabel: "true"},
-		},
-		Spec: corev1.PodSpec{
-			NodeName:   "worker-0",
-			Containers: []corev1.Container{{Name: "c", Image: "busybox"}},
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodSucceeded,
-		},
-	}
+	)
+	historicalSucceededPod := testPod("team-ns", "old-standalone-pod",
+		withPodCreated(t0.Add(-300*time.Second)),
+		withPodLabels(map[string]string{KueueQueueLabel: "team-lq", KueueManagedLabel: "true"}),
+		withPodRunning("worker-0"),
+		withPodPhase(corev1.PodSucceeded),
+	)
 
-	activeVanillaJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "vanilla-job",
-			Namespace:         "team-ns",
-			CreationTimestamp: metav1.NewTime(t0.Add(-10 * time.Second)),
-			Labels:            map[string]string{KueueQueueLabel: "team-lq"},
+	activeVanillaJob := testJob("team-ns", "vanilla-job", "team-lq",
+		withJobCreated(t0.Add(-10*time.Second)),
+		withJobSuspend(false),
+		func(j *batchv1.Job) {
+			j.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
+			j.Spec.Template.Spec.Containers = []corev1.Container{{Name: "train", Image: "gcr.io/corp/secret:v1"}}
 		},
-		Spec: batchv1.JobSpec{
-			Suspend: ptr.To(false),
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyNever,
-					Containers:    []corev1.Container{{Name: "train", Image: "gcr.io/corp/secret:v1"}},
-				},
-			},
-		},
-	}
+	)
 
-	vanillaWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "job-vanilla-job-12345",
-			Namespace:         "team-ns",
-			CreationTimestamp: metav1.NewTime(t0.Add(-10 * time.Second)),
-			OwnerReferences: []metav1.OwnerReference{
-				{APIVersion: "batch/v1", Kind: "Job", Name: "vanilla-job", Controller: ptr.To(true)},
-			},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{
-			QueueName: "team-lq",
-			PodSets:   []kueuev1beta2.PodSet{{Name: "main", Count: 1}},
-		},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "team-cq"},
-			Conditions: []metav1.Condition{
-				{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(-9 * time.Second))},
-				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(-9 * time.Second))},
-			},
-		},
-	}
-	chamberPGWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "t0pg-init-0",
-			Namespace:         "team-ns",
-			CreationTimestamp: metav1.NewTime(t0.Add(-5 * time.Second)),
-			Annotations:       map[string]string{"kueue.x-k8s.io/is-group-workload": "true"},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{
-			QueueName: "team-lq",
-			PodSets:   []kueuev1beta2.PodSet{{Name: "main", Count: 1}},
-		},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "team-cq"},
-			Conditions: []metav1.Condition{
-				{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(-5 * time.Second))},
-				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(-5 * time.Second))},
-			},
-		},
-	}
+	vanillaWl := testWorkload("team-ns", "job-vanilla-job-12345",
+		withWlCreated(t0.Add(-10*time.Second)),
+		withWlOwner("batch/v1", "Job", "vanilla-job", true),
+		withWlQueue("team-lq"),
+		withWlPodSets(kueuev1beta2.PodSet{Name: "main", Count: 1}),
+		withWlCond(kueuev1beta2.WorkloadQuotaReserved, metav1.ConditionTrue, "", t0.Add(-9*time.Second)),
+		withWlAdmitted("team-cq", t0.Add(-9*time.Second)),
+	)
+	chamberPGWl := testWorkload("team-ns", "t0pg-init-0",
+		withWlCreated(t0.Add(-5*time.Second)),
+		withWlAnnotations(map[string]string{"kueue.x-k8s.io/is-group-workload": "true"}),
+		withWlQueue("team-lq"),
+		withWlPodSets(kueuev1beta2.PodSet{Name: "main", Count: 1}),
+		withWlCond(kueuev1beta2.WorkloadQuotaReserved, metav1.ConditionTrue, "", t0.Add(-5*time.Second)),
+		withWlAdmitted("team-cq", t0.Add(-5*time.Second)),
+	)
 
 	kubeClient := kubefake.NewClientset(
-		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-0"}},
-		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}},
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-ns"}},
+		testNode("worker-0"),
+		testNode("worker-1"),
+		testNS("team-ns"),
 		vanillaBoundPendingPod,
 		chamberPGPod,
 		historicalCompletedJob,
@@ -236,16 +136,7 @@ func TestVanillaAndChamberT0ParityBoundPendingAndTerminalPodDeletion(t *testing.
 		t.Fatalf("Scraper.Run: %v", err)
 	}
 
-	rawInfra, err := os.ReadFile(scraper.cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("read infra.json: %v", err)
-	}
-	rawWf, err := os.ReadFile(scraper.cfg.WorkflowsFile)
-	if err != nil {
-		t.Fatalf("read workflows.json: %v", err)
-	}
-
-	infraEvents := readJSONLines[map[string]any](t, rawInfra)
+	infraEvents := readInfraMaps(t, scraper)
 	var firstTS string
 	podsAtT0 := make(map[string]map[string]any)
 	for _, ev := range infraEvents {
@@ -280,7 +171,7 @@ func TestVanillaAndChamberT0ParityBoundPendingAndTerminalPodDeletion(t *testing.
 	if _, exists := podsAtT0["old-standalone-pod"]; exists {
 		t.Errorf("expected pre-t0 Succeeded standalone pod to be excluded from infra.json")
 	}
-	wfEvents := readJSONLines[map[string]any](t, rawWf)
+	wfEvents := readWorkflowMaps(t, scraper)
 	wfNames := make(map[string]bool)
 	for _, ev := range wfEvents {
 		if ev["timestamp"].(string) != firstTS {
@@ -329,11 +220,7 @@ func TestVanillaAndChamberT0ParityBoundPendingAndTerminalPodDeletion(t *testing.
 	scraper.handlePodWatchEventAt(watch.Deleted, succPod, tPodDone.Add(30*time.Second), false)
 	_ = scraper.infraLog.Close()
 
-	watchRaw, err := os.ReadFile(watchLogPath)
-	if err != nil {
-		t.Fatalf("read watch-infra.json: %v", err)
-	}
-	watchEvs := readJSONLines[map[string]any](t, watchRaw)
+	watchEvs := readJSONLines[map[string]any](t, mustReadFile(t, watchLogPath))
 	if len(watchEvs) != 1 || watchEvs[0]["eventType"] != string(EventDeleted) {
 		t.Fatalf("expected exactly 1 Deleted event across PodSucceeded -> GC Deleted, got %d: %+v", len(watchEvs), watchEvs)
 	}
@@ -348,123 +235,61 @@ func TestPR28R2PhaseAPodGroupAndManagementOriginUID(t *testing.T) {
 
 	// 1. Phase A PodGroup indexing: duration hints + prebuiltWorkloadToOwner indexed under PodGroup,
 	//    and deleting one member Pod preserves PodGroup prebuiltWorkloadToOwner for remaining siblings.
-	pgPod0 := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "pg-member-0",
-			Namespace:         "ai-lab",
-			UID:               "pg-pod-uid-0",
-			CreationTimestamp: metav1.NewTime(t0.Add(-10 * time.Second)),
-			Labels: map[string]string{
-				KueueQueueLabel:            "lq-a",
-				KueuePodGroupNameLabel:     "pg-alpha",
-				KueuePrebuiltWorkloadLabel: "wl-pg-alpha",
-			},
-			Annotations: map[string]string{
-				"kueue-optimizer.gke.io/true-execution-time-seconds": "90",
-				"kueue-optimizer.gke.io/missing-duration-multiplier": "1.5",
-			},
-		},
-		Spec:   corev1.PodSpec{NodeName: "node-0", Containers: []corev1.Container{{Name: "c", Image: "img"}}},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	pgPod0 := testPod("ai-lab", "pg-member-0",
+		withPodUID("pg-pod-uid-0"),
+		withPodCreated(t0.Add(-10*time.Second)),
+		withPodLabels(map[string]string{
+			KueueQueueLabel:            "lq-a",
+			KueuePodGroupNameLabel:     "pg-alpha",
+			KueuePrebuiltWorkloadLabel: "wl-pg-alpha",
+		}),
+		withPodAnnotations(map[string]string{
+			"kueue-optimizer.gke.io/true-execution-time-seconds": "90",
+			"kueue-optimizer.gke.io/missing-duration-multiplier": "1.5",
+		}),
+		withPodRunning("node-0"),
+	)
 	pgPod1 := pgPod0.DeepCopy()
 	pgPod1.Name = "pg-member-1"
 	pgPod1.UID = "pg-pod-uid-1"
 
-	pgWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "wl-pg-alpha",
-			Namespace:         "ai-lab",
-			UID:               "wl-pg-uid-1",
-			CreationTimestamp: metav1.NewTime(t0.Add(-10 * time.Second)),
-			Labels:            map[string]string{KueueMultiKueueOriginLabel: "multikueue"},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
-			Conditions: []metav1.Condition{
-				{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(-8 * time.Second))},
-				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(-8 * time.Second))},
-			},
-		},
-	}
+	pgWl := testWorkload("ai-lab", "wl-pg-alpha",
+		withWlUID("wl-pg-uid-1"),
+		withWlCreated(t0.Add(-10*time.Second)),
+		withWlLabels(map[string]string{KueueMultiKueueOriginLabel: "multikueue"}),
+		withWlQueue("lq-a"),
+		withWlCond(kueuev1beta2.WorkloadQuotaReserved, metav1.ConditionTrue, "", t0.Add(-8*time.Second)),
+		withWlAdmitted("cq-a", t0.Add(-8*time.Second)),
+	)
 
 	// 2. Management LWS and standalone Pod (managedBy == "") admitted to worker-01 must emit
 	//    non-empty multiKueueOriginUID on execution-time.json Admitted events.
-	mgrPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "mgr-standalone-pod",
-			Namespace:         "ai-lab",
-			UID:               "mgr-pod-uid-777",
-			CreationTimestamp: metav1.NewTime(t0.Add(-10 * time.Second)),
-			Labels:            map[string]string{KueueQueueLabel: "lq-a"},
-		},
-		Spec: corev1.PodSpec{
-			SchedulingGates: []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}},
-			Containers:      []corev1.Container{{Name: "c", Image: "img"}},
-		},
-	}
-	mgrPodWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "pod-mgr-standalone-pod-abcde",
-			Namespace:         "ai-lab",
-			UID:               "wl-mgr-pod-uid",
-			CreationTimestamp: metav1.NewTime(t0.Add(-9 * time.Second)),
-			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "mgr-standalone-pod", UID: "mgr-pod-uid-777", Controller: ptr.To(true)}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
-		Status: kueuev1beta2.WorkloadStatus{
-			ClusterName: ptr.To("worker-01"),
-			Admission:   &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
-			Conditions: []metav1.Condition{
-				{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(-7 * time.Second))},
-				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(-7 * time.Second))},
-			},
-		},
-	}
+	mgrPod := testPod("ai-lab", "mgr-standalone-pod",
+		withPodUID("mgr-pod-uid-777"),
+		withPodCreated(t0.Add(-10*time.Second)),
+		withPodQueue("lq-a"),
+		withPodGated(),
+	)
+	mgrPodWl := testWorkload("ai-lab", "pod-mgr-standalone-pod-abcde",
+		withWlUID("wl-mgr-pod-uid"),
+		withWlCreated(t0.Add(-9*time.Second)),
+		withWlOwner("v1", "Pod", "mgr-standalone-pod", true, "mgr-pod-uid-777"),
+		withWlQueue("lq-a"),
+		withWlCluster("worker-01"),
+		withWlCond(kueuev1beta2.WorkloadQuotaReserved, metav1.ConditionTrue, "", t0.Add(-7*time.Second)),
+		withWlAdmitted("cq-a", t0.Add(-7*time.Second)),
+	)
 
-	mgrLWS := &unstructured.Unstructured{
-		Object: map[string]any{
-			"apiVersion": leaderworkersetv1.GroupVersion.String(),
-			"kind":       "LeaderWorkerSet",
-			"metadata": map[string]any{
-				"name":              "mgr-lws",
-				"namespace":         "ai-lab",
-				"uid":               "mgr-lws-uid-888",
-				"creationTimestamp": t0.Add(-10 * time.Second).Format(time.RFC3339),
-				"labels":            map[string]any{KueueQueueLabel: "lq-a"},
-			},
-			"spec": map[string]any{
-				"replicas": int64(1),
-				"leaderWorkerTemplate": map[string]any{
-					"size": int64(2),
-					"workerTemplate": map[string]any{
-						"spec": map[string]any{
-							"containers": []any{map[string]any{"name": "c", "image": "img"}},
-						},
-					},
-				},
-			},
-		},
-	}
-	mgrLWSWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "lws-mgr-lws-0-abcde",
-			Namespace:         "ai-lab",
-			UID:               "wl-mgr-lws-uid",
-			CreationTimestamp: metav1.NewTime(t0.Add(-9 * time.Second)),
-			OwnerReferences:   []metav1.OwnerReference{{APIVersion: leaderworkersetv1.GroupVersion.String(), Kind: "LeaderWorkerSet", Name: "mgr-lws", Controller: ptr.To(true)}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
-		Status: kueuev1beta2.WorkloadStatus{
-			ClusterName: ptr.To("worker-01"),
-			Admission:   &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
-			Conditions: []metav1.Condition{
-				{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(-6 * time.Second))},
-				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(-6 * time.Second))},
-			},
-		},
-	}
+	mgrLWS := testUnstructuredLWS("ai-lab", "mgr-lws", "lq-a", 1, 2, "mgr-lws-uid-888", t0.Add(-10*time.Second))
+	mgrLWSWl := testWorkload("ai-lab", "lws-mgr-lws-0-abcde",
+		withWlUID("wl-mgr-lws-uid"),
+		withWlCreated(t0.Add(-9*time.Second)),
+		withWlOwner(leaderworkersetv1.GroupVersion.String(), "LeaderWorkerSet", "mgr-lws", true),
+		withWlQueue("lq-a"),
+		withWlCluster("worker-01"),
+		withWlCond(kueuev1beta2.WorkloadQuotaReserved, metav1.ConditionTrue, "", t0.Add(-6*time.Second)),
+		withWlAdmitted("cq-a", t0.Add(-6*time.Second)),
+	)
 
 	scheme := runtime.NewScheme()
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
@@ -488,7 +313,7 @@ func TestPR28R2PhaseAPodGroupAndManagementOriginUID(t *testing.T) {
 	}
 
 	// Verify execution-time.json Admitted events have PodGroup duration hints + management LWS/Pod multiKueueOriginUID.
-	execEvs := readJSONLines[ExecutionTimeEvent](t, mustReadFile(t, s.cfg.ExecutionTimeFile))
+	execEvs := readExecEvents(t, s)
 	byWl := make(map[string]ExecutionTimePayload)
 	for _, ev := range execEvs {
 		if ev.EventType == ExecutionEventAdmitted {
@@ -568,38 +393,21 @@ func TestRunShutdownFlushDictionaryAndReadyMarkerRace(t *testing.T) {
 	readyPath := filepath.Join(tmpDir, "ready.json")
 
 	kubeClient := kubefake.NewSimpleClientset(
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-alpha"}},
-		&corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{Name: "node-0"},
-			Status:     corev1.NodeStatus{Capacity: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}},
-		},
+		testNS("team-alpha"),
+		testNode("node-0", withNodeResources("cpu", "4")),
 	)
 	kueueClient := kueuefake.NewSimpleClientset(
-		&kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "wl-t0",
-				Namespace:         "team-alpha",
-				UID:               "wl-uid-t0",
-				CreationTimestamp: metav1.NewTime(t0),
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "job-t0", Controller: ptr.To(true)}},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-alpha"},
-			Status: kueuev1beta2.WorkloadStatus{
-				Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-alpha"},
-				Conditions: []metav1.Condition{{
-					Type:               kueuev1beta2.WorkloadAdmitted,
-					Status:             metav1.ConditionTrue,
-					Reason:             "Admitted",
-					LastTransitionTime: metav1.NewTime(t0),
-				}},
-			},
-		},
+		testWorkload("team-alpha", "wl-t0",
+			withWlUID("wl-uid-t0"),
+			withWlCreated(t0),
+			withWlOwner("batch/v1", "Job", "job-t0", true),
+			withWlQueue("lq-alpha"),
+			withWlAdmitted("cq-alpha", t0),
+		),
 	)
 
 	wlWatcher := watch.NewFake()
-	kueueClient.PrependWatchReactor("workloads", func(action k8stesting.Action) (bool, watch.Interface, error) {
-		return true, wlWatcher, nil
-	})
+	kueueClient.PrependWatchReactor("workloads", k8stesting.DefaultWatchReactor(wlWatcher, nil))
 
 	cfg := Config{
 		ClusterName:        "cluster-a",
@@ -615,75 +423,37 @@ func TestRunShutdownFlushDictionaryAndReadyMarkerRace(t *testing.T) {
 		DisableKueueConfig: true,
 	}
 	s := newTestScraper(t, cfg, kubeClient, kueueClient, nil)
+	stop := startScraperAndWaitReady(t, s)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runErrCh := make(chan error, 1)
-	go func() {
-		runErrCh <- s.Run(ctx)
-	}()
-
-	// Wait for ReadyFile to be written once Phase A/B sync and initial watchers are ready.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(readyPath); err == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	readyBytes, err := os.ReadFile(readyPath)
-	if err != nil {
-		cancel()
-		<-runErrCh
-		t.Fatalf("expected ReadyFile %s to be written: %v", readyPath, err)
-	}
+	readyBytes := mustReadFile(t, readyPath)
 	var readyDoc struct {
 		Ready       bool   `json:"ready"`
 		ClusterName string `json:"clusterName"`
 	}
 	if err := json.Unmarshal(readyBytes, &readyDoc); err != nil || !readyDoc.Ready || readyDoc.ClusterName != "cluster-a" {
-		cancel()
-		<-runErrCh
 		t.Fatalf("unexpected ReadyFile content: %s (err=%v)", readyBytes, err)
 	}
 
 	// Inject a post-t0 Admitted Workload via the live watch stream, then shut down.
-	wlWatcher.Add(&kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "wl-live",
-			Namespace:         "team-alpha",
-			UID:               "wl-uid-live",
-			CreationTimestamp: metav1.NewTime(t0.Add(time.Second)),
-			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "job-live", Controller: ptr.To(true)}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-alpha"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-alpha"},
-			Conditions: []metav1.Condition{{
-				Type:               kueuev1beta2.WorkloadAdmitted,
-				Status:             metav1.ConditionTrue,
-				Reason:             "Admitted",
-				LastTransitionTime: metav1.NewTime(t0.Add(time.Second)),
-			}},
-		},
-	})
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	wlWatcher.Add(testWorkload("team-alpha", "wl-live",
+		withWlUID("wl-uid-live"),
+		withWlCreated(t0.Add(time.Second)),
+		withWlOwner("batch/v1", "Job", "job-live", true),
+		withWlQueue("lq-alpha"),
+		withWlAdmitted("cq-alpha", t0.Add(time.Second)),
+	))
+	waitFor(t, 5*time.Second, "wl-live tracked", func() bool {
 		s.mu.Lock()
+		defer s.mu.Unlock()
 		_, seenLive := s.workloadStates["team-alpha/wl-live"]
-		s.mu.Unlock()
-		if seenLive {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return seenLive
+	})
 
-	cancel()
-	if err := <-runErrCh; err != nil {
+	if err := stop(); err != nil {
 		t.Fatalf("Scraper.Run returned error on clean shutdown: %v", err)
 	}
 
-	execEvs := readJSONLines[ExecutionTimeEvent](t, mustReadFile(t, cfg.ExecutionTimeFile))
+	execEvs := readExecEvents(t, s)
 	var admittedCount, scrapeEndedCount int
 	for _, ev := range execEvs {
 		switch ev.EventType {

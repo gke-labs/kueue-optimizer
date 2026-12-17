@@ -19,11 +19,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -104,23 +101,24 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 	if len(rejected) == 0 {
 		return
 	}
-	dropped := make([]string, 0, len(rejected))
-	for g := range rejected {
-		dropped = append(dropped, g)
+	dropped := schema.SortedKeys(rejected)
+	for _, g := range dropped {
 		delete(fgState, g)
 	}
-	sort.Strings(dropped)
 	fmt.Printf(
 		"WARN: Chamber Kueue image rejected featureGate(s) [%s]; stripping from kueue-manager-config and restarting kueue-controller-manager...\n",
 		strings.Join(dropped, ", "),
 	)
 
 	allowUnknown := m.KueueImage != "" && m.KueueBuildDir == ""
-	_, _ = PatchKueueFeatureGatesConfig(baseDst, fgState, m.KueueBuildDir, allowUnknown, false)
-
-	cfgFile := filepath.Join(baseDst, "config", "controller_manager_config.yaml")
-	if updatedBytes, rErr := os.ReadFile(cfgFile); rErr == nil {
-		updatedCfg := string(updatedBytes)
+	updatedCfg, _, _, renderErr := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
+		SetFeatureGates:          true,
+		FeatureGates:             fgState,
+		KueueBuildDir:            m.KueueBuildDir,
+		AllowUnknownFeatureGates: allowUnknown,
+		EmitFeatureGateWarnings:  false,
+	})
+	if renderErr == nil && updatedCfg != "" {
 		m.mu.Lock()
 		m.renderedControllerManagerConfigYAML = updatedCfg
 		m.mu.Unlock()
@@ -202,12 +200,8 @@ func (m *ChamberManager) waitForAllChamberDeployments(
 		if time.Now().After(deadline) {
 			break
 		}
-		timer := time.NewTimer(step)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if err := schema.SleepContext(ctx, step); err != nil {
 			return m.checkCancelled(ctx, "while waiting for Deployments")
-		case <-timer.C:
 		}
 	}
 
@@ -249,12 +243,8 @@ func (m *ChamberManager) waitForDeploymentReady(ctx context.Context, depName str
 		if time.Now().After(deadline) {
 			break
 		}
-		timer := time.NewTimer(step)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if err := schema.SleepContext(ctx, step); err != nil {
+			return err
 		}
 	}
 	return fmt.Errorf("timed out waiting for deployment/%s in %q to become ready (%s)", depName, m.ChamberNamespace, lastDiag)

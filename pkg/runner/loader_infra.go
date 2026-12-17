@@ -239,45 +239,31 @@ func parseInfraResources(
 			}
 
 		case "Namespace":
-			nsName, err := schema.ValidateDNSLabel(asString(asMap(pl["metadata"])["name"]), fmt.Sprintf("%s event #%d Namespace metadata.name", infFile, idx))
+			nsName, err := schema.ValidateDNSLabel(schema.MetaName(pl), fmt.Sprintf("%s event #%d Namespace metadata.name", infFile, idx))
 			if err != nil {
 				return nil, err
 			}
 			if !schema.SystemNamespaces[nsName] {
-				if inInitialWindow {
-					if evType == "Deleted" {
-						delete(namespacesByName, nsName)
-					} else {
-						namespacesByName[nsName] = prepareKueueOrNSDoc(pl, "", "", false, false, nil)
-					}
-				} else {
-					var doc map[string]any
-					if evType != "Deleted" {
-						doc = prepareKueueOrNSDoc(pl, "", "", false, false, nil)
-					}
-					enqueuePostT0Infra(evEpoch, evTSStr, evType, "Namespace", nsName, "", doc, "", false, false, false, true)
-				}
+				upsertOrEnqueueInfraDoc(inInitialWindow, evType, namespacesByName, nsName,
+					func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
+					func(doc map[string]any) {
+						enqueuePostT0Infra(evEpoch, evTSStr, evType, "Namespace", nsName, "", doc, "", false, false, false, true)
+					},
+				)
 			}
 
 		case "PriorityClass":
-			pcName, err := schema.ValidateDNSSubdomain(asString(asMap(pl["metadata"])["name"]), fmt.Sprintf("%s event #%d PriorityClass metadata.name", infFile, idx))
+			pcName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d PriorityClass metadata.name", infFile, idx))
 			if err != nil {
 				return nil, err
 			}
 			if pcName != "system-cluster-critical" && pcName != "system-node-critical" {
-				if inInitialWindow {
-					if evType == "Deleted" {
-						delete(k8sPriorityClasses, pcName)
-					} else {
-						k8sPriorityClasses[pcName] = prepareKueueOrNSDoc(pl, "", "", false, false, nil)
-					}
-				} else {
-					var doc map[string]any
-					if evType != "Deleted" {
-						doc = prepareKueueOrNSDoc(pl, "", "", false, false, nil)
-					}
-					enqueuePostT0Infra(evEpoch, evTSStr, evType, "PriorityClass", pcName, "", doc, "", false, false, false, true)
-				}
+				upsertOrEnqueueInfraDoc(inInitialWindow, evType, k8sPriorityClasses, pcName,
+					func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
+					func(doc map[string]any) {
+						enqueuePostT0Infra(evEpoch, evTSStr, evType, "PriorityClass", pcName, "", doc, "", false, false, false, true)
+					},
+				)
 			}
 
 		case "Configuration":
@@ -302,58 +288,31 @@ func parseInfraResources(
 			}
 
 		case "RuntimeClass", "Topology", "ResourceFlavor", "Cohort", "WorkloadPriorityClass":
-			objName, err := schema.ValidateDNSSubdomain(asString(asMap(pl["metadata"])["name"]), fmt.Sprintf("%s event #%d %s metadata.name", infFile, idx, kind))
+			objName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d %s metadata.name", infFile, idx, kind))
 			if err != nil {
 				return nil, err
 			}
-			target := simpleClusterScopedMaps[kind]
-			if inInitialWindow {
-				if evType == "Deleted" {
-					delete(target, objName)
-				} else {
-					target[objName] = prepareKueueOrNSDoc(pl, "", "", false, false, nil)
-				}
-			} else {
-				var doc map[string]any
-				if evType != "Deleted" {
-					doc = prepareKueueOrNSDoc(pl, "", "", false, false, nil)
-				}
-				enqueuePostT0Infra(evEpoch, evTSStr, evType, kind, objName, "", doc, "", false, false, false, true)
-			}
+			upsertOrEnqueueInfraDoc(inInitialWindow, evType, simpleClusterScopedMaps[kind], objName,
+				func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
+				func(doc map[string]any) {
+					enqueuePostT0Infra(evEpoch, evTSStr, evType, kind, objName, "", doc, "", false, false, false, true)
+				},
+			)
 
 		case "ClusterQueue":
-			cqName, err := schema.ValidateDNSSubdomain(asString(asMap(pl["metadata"])["name"]), fmt.Sprintf("%s event #%d ClusterQueue metadata.name", infFile, idx))
+			cqName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d ClusterQueue metadata.name", infFile, idx))
 			if err != nil {
 				return nil, err
 			}
-			if inInitialWindow {
-				if evType == "Deleted" {
-					delete(cqsByName, cqName)
-				} else {
-					cqsByName[cqName] = prepareKueueOrNSDoc(
-						pl,
-						"",
-						opts.OverrideQueueingStrategy,
-						opts.OverrideCQFairSharingPreemption,
-						preserveCQChecksPass1,
-						nil,
-					)
-				}
-			} else {
-				postT0CQNames[cqName] = true
-				var doc map[string]any
-				if evType != "Deleted" {
-					doc = prepareKueueOrNSDoc(
-						pl,
-						"",
-						opts.OverrideQueueingStrategy,
-						opts.OverrideCQFairSharingPreemption,
-						preserveCQChecksPass1,
-						nil,
-					)
-				}
-				enqueuePostT0Infra(evEpoch, evTSStr, evType, "ClusterQueue", cqName, "", doc, "", false, false, false, true)
-			}
+			upsertOrEnqueueInfraDoc(inInitialWindow, evType, cqsByName, cqName,
+				func() map[string]any {
+					return prepareKueueOrNSDoc(pl, "", opts.OverrideQueueingStrategy, opts.OverrideCQFairSharingPreemption, preserveCQChecksPass1, nil)
+				},
+				func(doc map[string]any) {
+					postT0CQNames[cqName] = true
+					enqueuePostT0Infra(evEpoch, evTSStr, evType, "ClusterQueue", cqName, "", doc, "", false, false, false, true)
+				},
+			)
 
 		case "LocalQueue":
 			meta := asMap(pl["metadata"])
@@ -374,24 +333,19 @@ func parseInfraResources(
 				lqNS = opts.OverrideWorkloadNamespace
 			}
 			key := schema.NamespaceNameKey{Namespace: lqNS, Name: lqName}
-			if inInitialWindow {
-				if evType == "Deleted" {
-					delete(lqsByKey, key)
-				} else {
-					lqsByKey[key] = prepareKueueOrNSDoc(pl, opts.OverrideWorkloadNamespace, "", false, false, nil)
-				}
-			} else {
-				postT0LQKeys[key] = true
-				var doc map[string]any
-				if evType != "Deleted" {
-					doc = prepareKueueOrNSDoc(pl, opts.OverrideWorkloadNamespace, "", false, false, nil)
-				}
-				enqueuePostT0Infra(evEpoch, evTSStr, evType, "LocalQueue", lqName, lqNS, doc, "", false, false, false, true)
-			}
+			upsertOrEnqueueInfraDoc(inInitialWindow, evType, lqsByKey, key,
+				func() map[string]any {
+					return prepareKueueOrNSDoc(pl, opts.OverrideWorkloadNamespace, "", false, false, nil)
+				},
+				func(doc map[string]any) {
+					postT0LQKeys[key] = true
+					enqueuePostT0Infra(evEpoch, evTSStr, evType, "LocalQueue", lqName, lqNS, doc, "", false, false, false, true)
+				},
+			)
 
 		case "AdmissionCheck":
 			if keepMKCRs || extPolicy.IsActive() {
-				acName, err := schema.ValidateDNSSubdomain(asString(asMap(pl["metadata"])["name"]), fmt.Sprintf("%s event #%d AdmissionCheck metadata.name", infFile, idx))
+				acName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d AdmissionCheck metadata.name", infFile, idx))
 				if err != nil {
 					return nil, err
 				}
@@ -414,27 +368,21 @@ func parseInfraResources(
 					if isExtAC {
 						preservedExtACNames[acName] = true
 					}
+				} else if inInitialWindow {
+					delete(multikueueACNames, acName)
+					delete(preservedExtACNames, acName)
 				}
-				if inInitialWindow {
-					if evType == "Deleted" {
-						delete(admissionChecksByName, acName)
-						delete(multikueueACNames, acName)
-						delete(preservedExtACNames, acName)
-					} else {
-						admissionChecksByName[acName] = prepareKueueOrNSDoc(pl, "", "", false, true, nil)
-					}
-				} else {
-					var doc map[string]any
-					if evType != "Deleted" {
-						doc = prepareKueueOrNSDoc(pl, "", "", false, true, nil)
-					}
-					enqueuePostT0Infra(evEpoch, evTSStr, evType, "AdmissionCheck", acName, "", doc, "", false, false, false, true)
-				}
+				upsertOrEnqueueInfraDoc(inInitialWindow, evType, admissionChecksByName, acName,
+					func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, true, nil) },
+					func(doc map[string]any) {
+						enqueuePostT0Infra(evEpoch, evTSStr, evType, "AdmissionCheck", acName, "", doc, "", false, false, false, true)
+					},
+				)
 			}
 
 		case "MultiKueueConfig", "MultiKueueCluster":
 			if keepMKCRs {
-				mkName, err := schema.ValidateDNSSubdomain(asString(asMap(pl["metadata"])["name"]), fmt.Sprintf("%s event #%d %s metadata.name", infFile, idx, kind))
+				mkName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d %s metadata.name", infFile, idx, kind))
 				if err != nil {
 					return nil, err
 				}
@@ -442,19 +390,12 @@ func parseInfraResources(
 				if kind == "MultiKueueConfig" {
 					targetMap = multiKueueConfigsByName
 				}
-				if inInitialWindow {
-					if evType == "Deleted" {
-						delete(targetMap, mkName)
-					} else {
-						targetMap[mkName] = prepareKueueOrNSDoc(pl, "", "", false, true, nil)
-					}
-				} else {
-					var doc map[string]any
-					if evType != "Deleted" {
-						doc = prepareKueueOrNSDoc(pl, "", "", false, true, nil)
-					}
-					enqueuePostT0Infra(evEpoch, evTSStr, evType, kind, mkName, "", doc, "", false, false, false, true)
-				}
+				upsertOrEnqueueInfraDoc(inInitialWindow, evType, targetMap, mkName,
+					func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, true, nil) },
+					func(doc map[string]any) {
+						enqueuePostT0Infra(evEpoch, evTSStr, evType, kind, mkName, "", doc, "", false, false, false, true)
+					},
+				)
 			}
 
 		case "Pod":
@@ -627,4 +568,27 @@ func parseInfraResources(
 		MultiKueueConfigsByName:  multiKueueConfigsByName,
 		MultiKueueClustersByName: multiKueueClustersByName,
 	}, nil
+}
+
+func upsertOrEnqueueInfraDoc[K comparable](
+	inInitialWindow bool,
+	evType string,
+	target map[K]map[string]any,
+	key K,
+	buildDoc func() map[string]any,
+	onPostT0 func(doc map[string]any),
+) {
+	if inInitialWindow {
+		if evType == "Deleted" {
+			delete(target, key)
+		} else {
+			target[key] = buildDoc()
+		}
+		return
+	}
+	var doc map[string]any
+	if evType != "Deleted" {
+		doc = buildDoc()
+	}
+	onPostT0(doc)
 }

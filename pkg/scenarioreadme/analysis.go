@@ -15,11 +15,12 @@
 package scenarioreadme
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -194,12 +195,8 @@ func selectPrimaryResources(
 				tied = append(tied, rk)
 			}
 		}
-		sort.Slice(tied, func(i, j int) bool {
-			ri, rj := tieRank(tied[i]), tieRank(tied[j])
-			if ri != rj {
-				return ri < rj
-			}
-			return tied[i] < tied[j]
+		slices.SortFunc(tied, func(a, b string) int {
+			return cmp.Or(cmp.Compare(tieRank(a), tieRank(b)), cmp.Compare(a, b))
 		})
 		return tied[0]
 	}
@@ -257,6 +254,22 @@ func findRepoRootFrom(startDir string) string {
 		}
 		dir = parent
 	}
+}
+
+func isRegularFile(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
+}
+
+func resolvePathAbs(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	return abs
 }
 
 func dirExists(path string) bool {
@@ -317,7 +330,7 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 		scenarioTitle = baseName
 	}
 
-	orderedInfraEvents, infraEvents, err := loadOrderedJSONLEvents(filepath.Join(resolvedDir, "infra.json"), true)
+	orderedInfraEvents, err := schema.LoadJSONLOrdered(filepath.Join(resolvedDir, "infra.json"), true)
 	if err != nil {
 		return nil, err
 	}
@@ -331,24 +344,22 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 	}
 
 	var t0Epoch *float64
-	for _, ev := range infraEvents {
-		if ep := parseEpoch(ev["timestamp"]); ep != nil {
-			if t0Epoch == nil || *ep < *t0Epoch {
-				v := *ep
-				t0Epoch = &v
-			}
+	updateMinEpoch := func(raw any) {
+		if ep := parseEpoch(raw); ep != nil && (t0Epoch == nil || *ep < *t0Epoch) {
+			v := *ep
+			t0Epoch = &v
+		}
+	}
+	for _, ev := range orderedInfraEvents {
+		if ts, ok := ev.Get("timestamp"); ok {
+			updateMinEpoch(ts)
 		}
 	}
 	for _, ev := range workflowEvents {
-		if ep := parseEpoch(ev["timestamp"]); ep != nil {
-			if t0Epoch == nil || *ep < *t0Epoch {
-				v := *ep
-				t0Epoch = &v
-			}
-		}
+		updateMinEpoch(ev["timestamp"])
 	}
 
-	infra := parseInfraEvents(orderedInfraEvents, infraEvents, t0Epoch, 1.0)
+	infra := parseInfraEvents(orderedInfraEvents, t0Epoch, 1.0)
 	nodesInfo := classifyNodes(infra.nodesByName, infra.nodeOrder)
 	priorityValueByName, admittedAtStart, unadmitted, earliestAdmitByNS, depUpdateEvents, err := parseWorkflows(
 		workflowEvents, infra.wpcByName, execIndex, t0Epoch, infra.kueueConfiguration, infra.namespacesByName,
@@ -369,24 +380,14 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 	if len(unadmitted) > 0 {
 		first := unadmitted[0].ArrivalEpoch
 		last := unadmitted[len(unadmitted)-1].ArrivalEpoch
-		for _, ue := range updateEpochs {
-			if ue > last {
-				last = ue
-			}
+		if len(updateEpochs) > 0 {
+			last = max(last, slices.Max(updateEpochs))
 		}
 		tFirstUnadmitted = &first
 		tLastUnadmitted = &last
 		testLengthSec = math.Max(0.0, last-first)
 	} else if len(updateEpochs) > 0 {
-		minUE, maxUE := updateEpochs[0], updateEpochs[0]
-		for _, ue := range updateEpochs[1:] {
-			if ue < minUE {
-				minUE = ue
-			}
-			if ue > maxUE {
-				maxUE = ue
-			}
-		}
+		minUE, maxUE := slices.Min(updateEpochs), slices.Max(updateEpochs)
 		if t0Epoch != nil {
 			v := *t0Epoch
 			tFirstUnadmitted = &v
@@ -431,7 +432,7 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 		ScenarioDir:                  resolvedDir,
 		RelDir:                       relDir,
 		ScenarioTitle:                scenarioTitle,
-		InfraEventsCount:             len(infraEvents),
+		InfraEventsCount:             len(orderedInfraEvents),
 		WorkflowEventsCount:          len(workflowEvents),
 		ExecIndex:                    execIndex,
 		NodesByName:                  infra.nodesByName,

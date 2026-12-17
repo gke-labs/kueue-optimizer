@@ -418,6 +418,16 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 		opts.MetricsJSONOut = jsonOutPath
 		opts.PollInterval = time.Millisecond
 		opts.hooks = &multiKueueRuntimeHooks{
+			commonDemoHooks: commonDemoHooks{
+				waitForPromScrape: func(_ context.Context, mgr *chamber.ChamberManager, _ float64) (int64, error) {
+					if strings.HasSuffix(mgr.ChamberNamespace, "worker-02") {
+						return 0, errors.New("prom dead")
+					}
+					return 1205, nil
+				},
+				nowEpoch: func() float64 { return 1200.0 },
+				sleep:    func(context.Context, time.Duration) error { return nil },
+			},
 			deployFederation: func(context.Context, *chamber.MultiKueueFederation, chamber.DeployFederationOptions) ([]string, error) {
 				events = append(events, "deploy")
 				return []string{"kueue-optimizer-multikueue-local:tag0"}, nil
@@ -468,12 +478,6 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 					"worker-02":   {"capturedAtEpoch": 1200.0, "nodes": []any{}, "workloads": []any{}, "pods": []any{}},
 				}
 			},
-			waitForPromScrape: func(_ context.Context, mgr *chamber.ChamberManager, _ float64) (int64, error) {
-				if strings.HasSuffix(mgr.ChamberNamespace, "worker-02") {
-					return 0, errors.New("prom dead")
-				}
-				return 1205, nil
-			},
 			collectMetrics: func(_ context.Context, co metrics.MultiKueueCollectOptions) (*metrics.MultiKueueMetricsBundle, error) {
 				capturedTargets = slices.Clone(co.WorkerTargets)
 				capturedMgrTarget = co.ManagerTarget
@@ -494,8 +498,6 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 				defer mu.Unlock()
 				return curTime
 			},
-			nowEpoch: func() float64 { return 1200.0 },
-			sleep:    func(context.Context, time.Duration) error { return nil },
 		}
 
 		var out, errBuf bytes.Buffer
@@ -540,6 +542,11 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 		opts.JobSets = 2
 		opts.Watch = true
 		opts.hooks = &multiKueueRuntimeHooks{
+			commonDemoHooks: commonDemoHooks{
+				waitForPromScrape: func(context.Context, *chamber.ChamberManager, float64) (int64, error) { return 200, nil },
+				sleep:             func(context.Context, time.Duration) error { return nil },
+				nowEpoch:          func() float64 { return 100.0 },
+			},
 			deployFederation: func(context.Context, *chamber.MultiKueueFederation, chamber.DeployFederationOptions) ([]string, error) {
 				return nil, nil
 			},
@@ -565,7 +572,6 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 			captureEndSnapshots: func(context.Context, *chamber.MultiKueueFederation, float64) map[string]map[string]any {
 				return map[string]map[string]any{}
 			},
-			waitForPromScrape: func(context.Context, *chamber.ChamberManager, float64) (int64, error) { return 200, nil },
 			collectMetrics: func(_ context.Context, co metrics.MultiKueueCollectOptions) (*metrics.MultiKueueMetricsBundle, error) {
 				return &metrics.MultiKueueMetricsBundle{
 					Workers:       map[string]*metrics.ChamberMetricsPayload{"worker-01": {Name: "worker-01"}},
@@ -575,8 +581,6 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 					Step:          co.Step,
 				}, nil
 			},
-			sleep:    func(context.Context, time.Duration) error { return nil },
-			nowEpoch: func() float64 { return 100.0 },
 		}
 		var out, errBuf bytes.Buffer
 		rc := RunMultiKueueDemo(context.Background(), opts, &out, &errBuf)
@@ -595,6 +599,12 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 		opts.JobSets = 1
 		opts.Watch = true
 		opts.hooks = &multiKueueRuntimeHooks{
+			commonDemoHooks: commonDemoHooks{
+				sleep: func(context.Context, time.Duration) error {
+					curTime = curTime.Add(20 * time.Second)
+					return nil
+				},
+			},
 			deployFederation: func(context.Context, *chamber.MultiKueueFederation, chamber.DeployFederationOptions) ([]string, error) {
 				return nil, nil
 			},
@@ -615,10 +625,6 @@ func TestRunMultiKueueDemoWatchReconnectRepollAndReporting(t *testing.T) {
 				return errors.New("still down")
 			},
 			now: func() time.Time { return curTime },
-			sleep: func(context.Context, time.Duration) error {
-				curTime = curTime.Add(20 * time.Second)
-				return nil
-			},
 		}
 		var out, errBuf bytes.Buffer
 		rc := RunMultiKueueDemo(context.Background(), opts, &out, &errBuf)

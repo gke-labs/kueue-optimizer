@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -568,5 +569,43 @@ func TestApplyExtensionVirtualResources(t *testing.T) {
 	}
 	if strings.Contains(acPatchBody, schema.CABundlePlaceholder) || !strings.Contains(acPatchBody, "RkFLRS1DQS1DRVJUCg==") {
 		t.Errorf("expected CA bundle substituted in AdmissionCheck patch: %s", acPatchBody)
+	}
+}
+
+func TestVerifyChamberControlPlaneHealthStopsOnCancelDuringRetryDelay(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var attempts atomic.Int32
+	hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		// Cancel during the retry delay after the first failed query.
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer hostSrv.Close()
+
+	hc, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: hostSrv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-cancel-health",
+		HostClient:       hc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	ok, _, snap := VerifyChamberControlPlaneHealth(ctx, mgr, nil, map[string]string{"etcd": "kwok-etcd"}, 5, 5*time.Second)
+	if ok || snap.QueryOK {
+		t.Fatalf("expected failed query on cancelled context, got ok=%v snap=%+v", ok, snap)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Errorf("attempts = %d, want 1 (should not perform extra poll after cancellation during retryDelay)", got)
 	}
 }

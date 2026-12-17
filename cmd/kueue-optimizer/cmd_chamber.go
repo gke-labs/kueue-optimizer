@@ -37,81 +37,52 @@ Subcommands:
   local-kubeconfig  Write local chamber kubeconfig from cluster Secret/kwok-pki`
 
 func runChamberCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprintln(stderr, chamberRootUsage)
-		return 2
-	}
-	sub := args[0]
-	rest := args[1:]
-	switch sub {
-	case "-h", "--help", "help":
-		if sub == "help" && len(rest) > 0 {
-			return runChamberCmd(ctx, append([]string{rest[0], "--help"}, rest[1:]...), stdout, stderr)
-		}
-		fmt.Fprintln(stdout, chamberRootUsage)
-		return 0
-	case "render", "apply":
-		return runChamberRenderOrApply(ctx, sub, rest, stdout, stderr)
-	case "delete", "cleanup":
-		return runChamberDelete(ctx, sub, rest, stdout, stderr)
-	case "local-kubeconfig":
-		return runChamberLocalKubeconfig(ctx, rest, stdout, stderr)
-	default:
-		fmt.Fprintf(stderr, "ERROR: unknown chamber subcommand %q\n\n%s\n", sub, chamberRootUsage)
-		return 2
-	}
+	return dispatchSubcommand(ctx, "chamber subcommand", chamberRootUsage, args, stdout, stderr, map[string]subcommandHandler{
+		"render": func(c context.Context, a []string, o, e io.Writer) int {
+			return runChamberRenderOrApply(c, "render", a, o, e)
+		},
+		"apply": func(c context.Context, a []string, o, e io.Writer) int {
+			return runChamberRenderOrApply(c, "apply", a, o, e)
+		},
+		"delete": func(c context.Context, a []string, o, e io.Writer) int { return runChamberDelete(c, "delete", a, o, e) },
+		"cleanup": func(c context.Context, a []string, o, e io.Writer) int {
+			return runChamberDelete(c, "cleanup", a, o, e)
+		},
+		"local-kubeconfig": runChamberLocalKubeconfig,
+	})
 }
 
 func runChamberRenderOrApply(ctx context.Context, cmd string, args []string, stdout, stderr io.Writer) int {
-	defaultPort, err := schema.EnvInt("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort)
-	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 2
-	}
-	ns := schema.EnvStr("NAMESPACE", schema.DefaultChamberNamespace)
-	port := defaultPort
-	var regPort *int
-	regMem := schema.EnvStr("REGISTRY_MEMORY_LIMIT", schema.DefaultRegistryMemoryLimit)
-	profile := schema.EnvStr("CHAMBER_RESOURCE_PROFILE", schema.DefaultResourceProfile)
 	scrapeInterval := schema.EnvStr("PROMETHEUS_SCRAPE_INTERVAL", schema.DefaultScrapeInterval)
 	withSampleQueues := false
 	adhocOnly := false
 	fairSharing := schema.EnvBool("FAIR_SHARING", true)
 
 	fs := newFlagSet("chamber "+cmd, io.Discard)
-	fs.StringVarP(&ns, "namespace", "n", ns, "Target host cluster chamber namespace")
-	fs.IntVar(&port, "port", port, "Local apiserver port offset used to derive default registry NodePort")
-	addOptIntFlag(fs, &regPort, "registry-port", "", "Explicit Kubernetes NodePort (30000..32767) for kwok-registry")
-	fs.StringVar(&regMem, "registry-memory-limit", regMem, "tmpfs sizeLimit and memory limit for kwok-registry")
-	addResourceProfileFlag(fs, &profile, "")
+	target, err := bindRegistryTargetFlags(fs, "")
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
 	fs.StringVar(&scrapeInterval, "scrape-interval", scrapeInterval, "Prometheus scrape interval (e.g. '10s', '2s')")
 	fs.BoolVar(&withSampleQueues, "with-sample-queues", false, "Include overlays/with-sample-queues + root kustomization.yaml")
 	fs.BoolVar(&adhocOnly, "adhoc-only", false, "Force ad-hoc PKI generation and skip cluster port checks on render")
 	addBoolPairFlag(fs, &fairSharing, "fair-sharing", fairSharing, "Enable Preemption-Based Fair Sharing in Kueue config")
 
 	usage := fmt.Sprintf("Usage:\n  kueue-optimizer chamber %s [flags]", cmd)
-	if done, code := parseFlags(fs, args, stdout, stderr, usage); done {
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
 	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
-	}
-	normProfile, err := validateChoice("--resource-profile", profile, schema.ValidResourceProfiles, true)
+
+	opts, err := target.toChamberOptions()
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 2
 	}
+	opts.ScrapeInterval = scrapeInterval
+	opts.EnableFairSharing = &fairSharing
 
-	mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{
-		ChamberNamespace:    ns,
-		APIServerPort:       port,
-		RegistryPort:        regPort,
-		RegistryMemoryLimit: regMem,
-		ResourceProfile:     normProfile,
-		ScrapeInterval:      scrapeInterval,
-		EnableFairSharing:   &fairSharing,
-	})
+	mgr, err := chamber.NewChamberManager(opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
@@ -166,12 +137,8 @@ func runChamberDelete(ctx context.Context, cmd string, args []string, stdout, st
 	fs.StringVarP(&ns, "namespace", "n", ns, "Target host cluster chamber namespace to delete")
 
 	usage := fmt.Sprintf("Usage:\n  kueue-optimizer chamber %s [flags]", cmd)
-	if done, code := parseFlags(fs, args, stdout, stderr, usage); done {
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
 	}
 
 	mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{ChamberNamespace: ns})
@@ -203,12 +170,8 @@ func runChamberLocalKubeconfig(ctx context.Context, args []string, stdout, stder
 	fs.StringVar(&outPath, "out", "", "Output kubeconfig file path (default: KUBECONFIG_OUT env or <root>/kwok-<ns>.kubeconfig)")
 
 	const usage = "Usage:\n  kueue-optimizer chamber local-kubeconfig [flags]"
-	if done, code := parseFlags(fs, args, stdout, stderr, usage); done {
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
 	}
 
 	mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{

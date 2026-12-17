@@ -39,151 +39,111 @@ Suites:
   self-tests             Generate or verify the 101-scenario single-cluster self-test suite (st01-st101)
   self-tests-multikueue  Generate or verify the 30-scenario MultiKueue self-test suite (mk01-mk30)`
 
-func runGenScenariosCmd(_ context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprintln(stderr, genScenariosRootUsage)
-		return 2
-	}
-	sub := args[0]
-	rest := args[1:]
-	switch sub {
-	case "-h", "--help", "help":
-		if sub == "help" && len(rest) > 0 {
-			return runGenScenariosCmd(context.Background(), append([]string{rest[0], "--help"}, rest[1:]...), stdout, stderr)
-		}
-		fmt.Fprintln(stdout, genScenariosRootUsage)
-		return 0
-	case "sample-scrape":
-		return runGenSampleScrape(rest, stdout, stderr)
-	case "self-tests":
-		return runGenSelfTests(rest, stdout, stderr)
-	case "self-tests-multikueue":
-		return runGenMultiKueueSelfTests(rest, stdout, stderr)
-	default:
-		fmt.Fprintf(stderr, "ERROR: unknown gen-scenarios suite %q\n\n%s\n", sub, genScenariosRootUsage)
-		return 2
-	}
+var genScenariosSubcommands = map[string]subcommandHandler{
+	"sample-scrape":         runGenSampleScrape,
+	"self-tests":            runGenSelfTests,
+	"self-tests-multikueue": runGenMultiKueueSelfTests,
 }
 
-func runGenSampleScrape(args []string, stdout, stderr io.Writer) int {
-	_, repoRoot := chamber.ResolveDeployDir()
-	outputDir := filepath.Join(repoRoot, "testscenarios", "sample-scrape")
-	check := false
+func runGenScenariosCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return dispatchSubcommand(ctx, "gen-scenarios suite", genScenariosRootUsage, args, stdout, stderr, genScenariosSubcommands)
+}
 
+func runGenSampleScrape(_ context.Context, args []string, stdout, stderr io.Writer) int {
+	_, repoRoot := chamber.ResolveDeployDir()
 	fs := newFlagSet("gen-scenarios sample-scrape", io.Discard)
-	fs.StringVar(&outputDir, "output-dir", outputDir,
-		"Destination directory for infra.json, workflows.json, and execution-time.json")
-	fs.BoolVar(&check, "check", false,
-		"Verify committed JSONL files match the generator byte-for-byte without writing")
+	opts := bindGenScenarioCheckFlags(
+		fs,
+		filepath.Join(repoRoot, "testscenarios", "sample-scrape"),
+		"Destination directory for infra.json, workflows.json, and execution-time.json",
+		"Verify committed JSONL files match the generator byte-for-byte without writing",
+		false,
+	)
 
 	const usage = "Usage:\n  kueue-optimizer gen-scenarios sample-scrape [--output-dir <dir>] [--check]"
-	if done, code := parseFlags(fs, args, stdout, stderr, usage); done {
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
 	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
-	}
 
-	if check {
-		if err := samplescrape.Check(outputDir); err != nil {
+	if opts.check {
+		if err := samplescrape.Check(opts.outputDir); err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "OK: %s matches sample-scrape generator byte-for-byte (3/3 JSONL files).\n", outputDir)
+		fmt.Fprintf(stdout, "OK: %s matches sample-scrape generator byte-for-byte (3/3 JSONL files).\n", opts.outputDir)
 		return 0
 	}
-	if err := samplescrape.Generate(outputDir, stdout); err != nil {
+	if err := samplescrape.Generate(opts.outputDir, stdout); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
-func runGenSelfTests(args []string, stdout, stderr io.Writer) int {
+func runGenSelfTests(_ context.Context, args []string, stdout, stderr io.Writer) int {
 	_, repoRoot := chamber.ResolveDeployDir()
-	outputDir := filepath.Join(repoRoot, "testscenarios", "self-tests")
-	check := false
-	skipReadmes := false
-	testrunnerCmd := ""
-
 	fs := newFlagSet("gen-scenarios self-tests", io.Discard)
-	fs.StringVar(&outputDir, "output-dir", outputDir,
-		"Suite directory for st01-st101 scenarios, AGENTS.md, and README.md")
-	fs.BoolVar(&check, "check", false,
-		"Verify all generated JSONL, AGENTS.md, and README.md files match the generator with zero drift")
-	fs.BoolVar(&skipReadmes, "skip-readmes", false,
-		"With --check, skip per-scenario README.md verification")
-	fs.StringVar(&testrunnerCmd, "testrunner-cmd", "",
-		"Optional testrunner command prefix rendered into suite docs")
+	opts := bindGenScenarioCheckFlags(
+		fs,
+		filepath.Join(repoRoot, "testscenarios", "self-tests"),
+		"Suite directory for st01-st101 scenarios, AGENTS.md, and README.md",
+		"Verify all generated JSONL, AGENTS.md, and README.md files match the generator with zero drift",
+		true,
+	)
 
 	const usage = "Usage:\n  kueue-optimizer gen-scenarios self-tests [--output-dir <dir>] [--check] [--skip-readmes]"
-	if done, code := parseFlags(fs, args, stdout, stderr, usage); done {
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
 	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
-	}
 
-	renderOpts := selftests.RenderOptions{TestrunnerCmd: testrunnerCmd}
-	if check {
+	renderOpts := selftests.RenderOptions{TestrunnerCmd: opts.testrunnerCmd}
+	if opts.check {
 		checkOpts := &selftests.CheckOptions{
-			SkipReadmes: skipReadmes,
+			SkipReadmes: opts.skipReadmes,
 			Render:      renderOpts,
 			CheckReadmeFn: func(scDir string) (string, error) {
 				return scenarioreadme.GenerateReadmeForScenarioWithOptions(scDir, scenarioreadme.RenderOptions{
 					RepoRoot:      repoRoot,
-					TestrunnerCmd: testrunnerCmd,
+					TestrunnerCmd: opts.testrunnerCmd,
 				})
 			},
 		}
-		if err := selftests.Check(outputDir, checkOpts); err != nil {
+		if err := selftests.Check(opts.outputDir, checkOpts); err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		if skipReadmes {
-			fmt.Fprintf(stdout, "OK: All 406 generated files in %s are 100%% in sync (README check skipped).\n", outputDir)
+		if opts.skipReadmes {
+			fmt.Fprintf(stdout, "OK: All 406 generated files in %s are 100%% in sync (README check skipped).\n", opts.outputDir)
 		} else {
-			fmt.Fprintf(stdout, "OK: All 406 generated files + 101 per-scenario README.md files in %s are 100%% in sync.\n", outputDir)
+			fmt.Fprintf(stdout, "OK: All 406 generated files + 101 per-scenario README.md files in %s are 100%% in sync.\n", opts.outputDir)
 		}
 		return 0
 	}
 
-	if err := selftests.Generate(outputDir, &renderOpts, stdout); err != nil {
+	if err := selftests.Generate(opts.outputDir, &renderOpts, stdout); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
-func runGenMultiKueueSelfTests(args []string, stdout, stderr io.Writer) int {
+func runGenMultiKueueSelfTests(_ context.Context, args []string, stdout, stderr io.Writer) int {
 	_, repoRoot := chamber.ResolveDeployDir()
-	outputDir := filepath.Join(repoRoot, "testscenarios", "self-test-multikueue")
-	check := false
-	skipReadmes := false
-	testrunnerCmd := ""
-
 	fs := newFlagSet("gen-scenarios self-tests-multikueue", io.Discard)
-	fs.StringVar(&outputDir, "output-dir", outputDir,
-		"Suite directory for mk01-mk30 MultiKueue scenarios and docs")
-	fs.BoolVar(&check, "check", false,
-		"Verify generated scenario files, per-cluster READMEs, and directory hygiene with zero drift")
-	fs.BoolVar(&skipReadmes, "skip-readmes", false,
-		"With --check, skip per-cluster README.md verification")
-	fs.StringVar(&testrunnerCmd, "testrunner-cmd", "",
-		"Optional testrunner command prefix rendered into suite docs")
+	opts := bindGenScenarioCheckFlags(
+		fs,
+		filepath.Join(repoRoot, "testscenarios", "self-test-multikueue"),
+		"Suite directory for mk01-mk30 MultiKueue scenarios and docs",
+		"Verify generated scenario files, per-cluster READMEs, and directory hygiene with zero drift",
+		true,
+	)
 
-	const usage = "Usage:\n  kueue-optimizer gen-scenarios self-tests-multikueue [--output-dir <dir>] [--check] [--skip-readmes]"
-	if done, code := parseFlags(fs, args, stdout, stderr, usage); done {
+	const usage = "Usage:\n  kueue-optimizer gen-scenarios self-tests-multikue [--output-dir <dir>] [--check] [--skip-readmes]"
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
 	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
-	}
 
-	renderOpts := multikueue.RenderOptions{TestrunnerCmd: testrunnerCmd}
+	renderOpts := multikueue.RenderOptions{TestrunnerCmd: opts.testrunnerCmd}
 	validateOpts := &multikueue.ValidateOptions{
 		ValidateCmdFlagsFn: ValidateTestrunnerCLIArgs,
 		ValidateConfigFn: func(cfg map[string]any, sourceDesc string) error {
@@ -192,24 +152,24 @@ func runGenMultiKueueSelfTests(args []string, stdout, stderr io.Writer) int {
 		},
 	}
 
-	if check {
+	if opts.check {
 		checkOpts := &multikueue.CheckOptions{
-			SkipReadmes: skipReadmes,
+			SkipReadmes: opts.skipReadmes,
 			Render:      renderOpts,
 			Validate:    validateOpts,
 			CheckReadmesFn: func(suiteDir string) error {
-				return checkMultiKueueClusterReadmes(suiteDir, repoRoot, testrunnerCmd)
+				return checkMultiKueueClusterReadmes(suiteDir, repoRoot, opts.testrunnerCmd)
 			},
 		}
-		if err := multikueue.Check(outputDir, checkOpts); err != nil {
+		if err := multikueue.Check(opts.outputDir, checkOpts); err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "Successfully verified with zero drift: 30 MultiKueue scenarios under %s.\n", outputDir)
+		fmt.Fprintf(stdout, "Successfully verified with zero drift: 30 MultiKueue scenarios under %s.\n", opts.outputDir)
 		return 0
 	}
 
-	if err := multikueue.Generate(outputDir, &renderOpts, validateOpts, stdout); err != nil {
+	if err := multikueue.Generate(opts.outputDir, &renderOpts, validateOpts, stdout); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
 	}

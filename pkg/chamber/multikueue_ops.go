@@ -109,7 +109,7 @@ func VerifyMultiKueueConnectivity(ctx context.Context, federation *MultiKueueFed
 		missingDetail = "MultiKueueCluster list failed"
 	} else {
 		for _, it := range listedClusters {
-			mcByName[strVal(mapVal(it["metadata"])["name"])] = it
+			mcByName[schema.MetaName(it)] = it
 		}
 	}
 
@@ -117,8 +117,8 @@ func VerifyMultiKueueConnectivity(ctx context.Context, federation *MultiKueueFed
 	allClustersActive := len(topo.Workers) > 0
 	for _, ws := range topo.Workers {
 		if item, ok := mcByName[ws.ClusterName]; ok {
-			active, detail := summarizeObjectCondition(item, "Active")
-			clusters[ws.ClusterName] = ConnectivityConditionStatus{Active: active, Detail: detail}
+			active := schema.HasConditionTrue(item, "Active")
+			clusters[ws.ClusterName] = ConnectivityConditionStatus{Active: active, Detail: schema.SummarizeObjectCondition(item, "Active")}
 			if !active {
 				allClustersActive = false
 			}
@@ -133,8 +133,11 @@ func VerifyMultiKueueConnectivity(ctx context.Context, federation *MultiKueueFed
 		if obj == nil {
 			return ConnectivityConditionStatus{Name: name, Active: false, Detail: errMsg}
 		}
-		active, detail := summarizeObjectCondition(obj, "Active")
-		return ConnectivityConditionStatus{Name: name, Active: active, Detail: detail}
+		return ConnectivityConditionStatus{
+			Name:   name,
+			Active: schema.HasConditionTrue(obj, "Active"),
+			Detail: schema.SummarizeObjectCondition(obj, "Active"),
+		}
 	}
 
 	acStatus := querySingleton(topo.AdmissionCheckName, fmt.Sprintf("%s/admissionchecks/%s", api, topo.AdmissionCheckName))
@@ -172,12 +175,8 @@ func WaitForMultiKueueReady(ctx context.Context, federation *MultiKueueFederatio
 		if time.Now().After(deadline) {
 			break
 		}
-		timer := time.NewTimer(step)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return lastReport, ctx.Err()
-		case <-timer.C:
+		if err := schema.SleepContext(ctx, step); err != nil {
+			return lastReport, err
 		}
 	}
 	diagBytes, _ := json.MarshalIndent(lastReport, "", "  ")
@@ -232,8 +231,8 @@ func ConfigureMultiKueueFederation(
 		allInit = append(allInit, initEntry{cm: ow.Manager, isManager: false})
 	}
 
-	initOne := func(entry initEntry) error {
-		cc, err := entry.cm.EnsureKWOKConnection(ctx, opts.AllowAdhocFallback)
+	initOne := func(runCtx context.Context, entry initEntry) error {
+		cc, err := entry.cm.EnsureKWOKConnection(runCtx, opts.AllowAdhocFallback)
 		if err != nil {
 			return err
 		}
@@ -241,13 +240,13 @@ func ConfigureMultiKueueFederation(
 		if entry.isManager {
 			crds = append(crds, schema.MultiKueueCRDs...)
 		}
-		if err := cc.WaitForCRDs(ctx, crds, readinessTimeout); err != nil {
+		if err := cc.WaitForCRDs(runCtx, crds, readinessTimeout); err != nil {
 			return err
 		}
-		if err := entry.cm.ApplyKWOKStages(ctx); err != nil {
+		if err := entry.cm.ApplyKWOKStages(runCtx); err != nil {
 			return err
 		}
-		if err := entry.cm.SyncKueueConfigurationToKWOKAPIServer(ctx); err != nil {
+		if err := entry.cm.SyncKueueConfigurationToKWOKAPIServer(runCtx); err != nil {
 			return err
 		}
 		if opts.CleanupExistingWorkloads {
@@ -255,7 +254,7 @@ func ConfigureMultiKueueFederation(
 			if entry.isManager {
 				secNames = workerSecretNames
 			}
-			if err := CleanupChamberKueueResourcesViaAPI(ctx, entry.cm, CleanupChamberKueueResourcesOptions{
+			if err := CleanupChamberKueueResourcesViaAPI(runCtx, entry.cm, CleanupChamberKueueResourcesOptions{
 				WorkloadNamespace:     topo.WorkloadNamespace,
 				IsManager:             entry.isManager,
 				DeleteAllQueues:       true,
@@ -270,7 +269,7 @@ func ConfigureMultiKueueFederation(
 		return nil
 	}
 
-	if err := runFederationParallel(allInit, initOne); err != nil {
+	if err := schema.RunBounded(ctx, allInit, maxFederationPoolWorkers, initOne); err != nil {
 		return nil, err
 	}
 
@@ -278,7 +277,7 @@ func ConfigureMultiKueueFederation(
 		kcMu           sync.Mutex
 		workerKConfigs = make(map[string]string, len(topo.Workers))
 	)
-	configureWorker := func(ow OrderedWorkerHandle) error {
+	configureWorker := func(runCtx context.Context, ow OrderedWorkerHandle) error {
 		var nodeDocs, queueDocs []map[string]any
 		if bundle, ok := opts.WorkerManifestsByCluster[ow.Spec.ClusterName]; ok {
 			nodeDocs, queueDocs = bundle.Nodes, bundle.Queues
@@ -290,13 +289,13 @@ func ConfigureMultiKueueFederation(
 			}
 		}
 		cc := ow.Manager.ChamberClient()
-		if err := cc.SyncKWOKNodes(ctx, nodeDocs, true, 180*time.Second); err != nil {
+		if err := cc.SyncKWOKNodes(runCtx, nodeDocs, true, 180*time.Second); err != nil {
 			return err
 		}
-		if err := cc.ApplyAndWaitQueues(ctx, queueDocs, readinessTimeout); err != nil {
+		if err := cc.ApplyAndWaitQueues(runCtx, queueDocs, readinessTimeout); err != nil {
 			return err
 		}
-		kcText, err := ExtractWorkerExternalKubeconfig(ctx, ow.Manager, true, opts.AllowAdhocFallback)
+		kcText, err := ExtractWorkerExternalKubeconfig(runCtx, ow.Manager, true, opts.AllowAdhocFallback)
 		if err != nil {
 			return err
 		}
@@ -306,7 +305,7 @@ func ConfigureMultiKueueFederation(
 		return nil
 	}
 
-	if err := runFederationParallel(federation.OrderedWorkers(), configureWorker); err != nil {
+	if err := schema.RunBounded(ctx, federation.OrderedWorkers(), maxFederationPoolWorkers, configureWorker); err != nil {
 		return nil, err
 	}
 
@@ -317,7 +316,7 @@ func ConfigureMultiKueueFederation(
 
 	var secretDocs, clusterDocs, cfgACDocs []map[string]any
 	for _, d := range mkDocs {
-		switch strVal(d["kind"]) {
+		switch schema.AsString(d["kind"]) {
 		case "Secret":
 			secretDocs = append(secretDocs, d)
 		case "MultiKueueCluster":
@@ -352,44 +351,6 @@ func ConfigureMultiKueueFederation(
 	return WaitForMultiKueueReady(ctx, federation, readinessTimeout)
 }
 
-func runFederationParallel[T any](items []T, fn func(T) error) error {
-	if len(items) == 0 {
-		return nil
-	}
-	if len(items) == 1 {
-		return fn(items[0])
-	}
-	poolSize := min(len(items), maxFederationPoolWorkers)
-	ch := make(chan T, len(items))
-	for _, it := range items {
-		ch <- it
-	}
-	close(ch)
-
-	var (
-		wg       sync.WaitGroup
-		mu       sync.Mutex
-		firstErr error
-	)
-	wg.Add(poolSize)
-	for range poolSize {
-		go func() {
-			defer wg.Done()
-			for it := range ch {
-				if err := fn(it); err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					mu.Unlock()
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	return firstErr
-}
-
 // QueryMultiKueueStatusOptions configures QueryMultiKueueStatus.
 type QueryMultiKueueStatusOptions struct {
 	IncludeKueueWorkloads     bool
@@ -401,105 +362,6 @@ type QueryMultiKueueStatusOptions struct {
 	IncludeJobSets            bool
 	PreloadedManagerWorkloads []map[string]any
 	PreloadedWorkerWorkloads  map[string][]map[string]any
-}
-
-func queryLightweightClusterStatus(
-	ctx context.Context,
-	mgr *ChamberManager,
-	nsScope []string,
-	includeWorkloads, includePods bool,
-	preloaded []map[string]any,
-	fastFail bool,
-	requestTimeout time.Duration,
-) ClusterStatusSnapshot {
-	snap := newClusterStatusSnapshot()
-	cc := mgr.ChamberClient()
-	if cc == nil && preloaded == nil {
-		snap.Reachable = false
-		return snap
-	}
-	var nsFilter map[string]bool
-	if len(nsScope) > 0 {
-		nsFilter = make(map[string]bool, len(nsScope))
-		for _, ns := range nsScope {
-			nsFilter[ns] = true
-		}
-	}
-	reqOpts := k8sclient.DefaultRequestOptions()
-	if fastFail {
-		to := requestTimeout
-		if to <= 0 {
-			to = 3 * time.Second
-		}
-		reqOpts = k8sclient.FastFailRequestOptions(to)
-	}
-	anyOK := false
-
-	if includeWorkloads {
-		if preloaded != nil {
-			anyOK = true
-			SummarizeWorkloadsIntoSnapshot(&snap, preloaded, nsFilter, false)
-		} else if cc != nil {
-			wlPath := "/apis/kueue.x-k8s.io/v1beta2/workloads"
-			if len(nsScope) == 1 {
-				wlPath = fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", nsScope[0])
-			}
-			if stCode, raw, err := cc.APIRequest(ctx, http.MethodGet, wlPath, nil, "", reqOpts); err == nil && stCode == http.StatusOK && len(raw) > 0 {
-				anyOK = true
-				var parsed struct {
-					Items []map[string]any `json:"items"`
-				}
-				if json.Unmarshal(raw, &parsed) == nil {
-					SummarizeWorkloadsIntoSnapshot(&snap, parsed.Items, nsFilter, false)
-				}
-			} else if err != nil && fastFail && !anyOK {
-				snap.Reachable = false
-				return snap
-			}
-		}
-	}
-
-	if includePods && cc != nil {
-		podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", mgr.WorkloadNamespace)
-		if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgr.WorkloadNamespace]) {
-			podPath = "/api/v1/pods"
-		}
-		if stCode, raw, err := cc.APIRequest(ctx, http.MethodGet, podPath, nil, "", reqOpts); err == nil && stCode == http.StatusOK && len(raw) > 0 {
-			anyOK = true
-			var parsed struct {
-				Items []map[string]any `json:"items"`
-			}
-			if json.Unmarshal(raw, &parsed) == nil {
-				for _, p := range parsed.Items {
-					ns := strVal(mapVal(p["metadata"])["namespace"])
-					if ns == "" {
-						ns = "default"
-					}
-					if nsFilter != nil && !nsFilter[ns] {
-						continue
-					}
-					switch strVal(mapVal(p["status"])["phase"]) {
-					case "Running":
-						snap.PodsRunning++
-					case "Pending":
-						snap.PodsPending++
-					case "Succeeded":
-						snap.PodsSucceeded++
-					case "Failed":
-						snap.PodsFailed++
-					}
-				}
-			}
-		} else if err != nil && fastFail && !anyOK {
-			snap.Reachable = false
-			return snap
-		}
-	}
-
-	if fastFail && !anyOK {
-		snap.Reachable = false
-	}
-	return snap
 }
 
 // QueryMultiKueueStatus concurrently inspects manager and online worker chambers,
@@ -532,10 +394,15 @@ func QueryMultiKueueStatus(ctx context.Context, federation *MultiKueueFederation
 		defer wg.Done()
 		var snap ClusterStatusSnapshot
 		if lightweight {
-			snap = queryLightweightClusterStatus(
-				ctx, federation.Manager, nsScope, true, false,
-				opts.PreloadedManagerWorkloads, opts.FastFail, opts.RequestTimeout,
-			)
+			snap = queryClusterStatusCore(ctx, federation.Manager, clusterStatusQuerySpec{
+				WorkloadNamespaces:      nsScope,
+				IncludeWorkloads:        true,
+				ScopeSingleNSWorkloads:  true,
+				PreloadedWorkloads:      opts.PreloadedManagerWorkloads,
+				FastFail:                opts.FastFail,
+				RequestTimeout:          opts.RequestTimeout,
+				ReachableUnlessFastFail: true,
+			})
 		} else {
 			snap = QueryClusterStatus(ctx, federation.Manager, QueryClusterStatusOptions{
 				WorkloadNamespaces:    nsScope,
@@ -545,21 +412,17 @@ func QueryMultiKueueStatus(ctx context.Context, federation *MultiKueueFederation
 			})
 		}
 		for _, wl := range snap.RawWorkloads {
-			st := mapVal(wl["status"])
+			st := schema.AsMap(wl["status"])
 			// Count only confirmed status.clusterName dispatches (never speculative nominatedClusterNames).
-			cluster := strings.TrimSpace(strVal(st["clusterName"]))
+			cluster := strings.TrimSpace(schema.AnyToString(st["clusterName"]))
 			if cluster == "" {
 				continue
 			}
 			mu.Lock()
 			dispatched[cluster]++
-			for _, rawC := range sliceVal(st["conditions"]) {
-				cm := mapVal(rawC)
-				if cm != nil && strVal(cm["type"]) == "Finished" && strVal(cm["status"]) == "True" {
-					if !IsFailedFinishCondition(strVal(cm["reason"]), strVal(cm["message"])) {
-						finished[cluster]++
-					}
-					break
+			if fin := schema.GetCondition(wl, "Finished"); fin != nil && schema.AsString(fin["status"]) == "True" {
+				if !IsFailedFinishCondition(schema.AnyToString(fin["reason"]), schema.AnyToString(fin["message"])) {
+					finished[cluster]++
 				}
 			}
 			mu.Unlock()
@@ -582,10 +445,16 @@ func QueryMultiKueueStatus(ctx context.Context, federation *MultiKueueFederation
 				if opts.PreloadedWorkerWorkloads != nil {
 					preWLs = opts.PreloadedWorkerWorkloads[ow.Spec.ClusterName]
 				}
-				wSnap = queryLightweightClusterStatus(
-					ctx, ow.Manager, nsScope, opts.IncludeKueueWorkloads, true,
-					preWLs, opts.FastFail, opts.RequestTimeout,
-				)
+				wSnap = queryClusterStatusCore(ctx, ow.Manager, clusterStatusQuerySpec{
+					WorkloadNamespaces:      nsScope,
+					IncludeWorkloads:        opts.IncludeKueueWorkloads,
+					IncludePods:             true,
+					ScopeSingleNSWorkloads:  true,
+					PreloadedWorkloads:      preWLs,
+					FastFail:                opts.FastFail,
+					RequestTimeout:          opts.RequestTimeout,
+					ReachableUnlessFastFail: true,
+				})
 			} else {
 				wSnap = QueryClusterStatus(ctx, ow.Manager, QueryClusterStatusOptions{
 					WorkloadNamespaces:    nsScope,

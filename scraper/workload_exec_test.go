@@ -15,15 +15,12 @@
 package main
 
 import (
-	"os"
 	"testing"
 	"time"
 
-	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/utils/ptr"
-	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
@@ -36,37 +33,12 @@ func TestWorkloadExecutionTimeTracking(t *testing.T) {
 	tAdmit2 := t0.Add(30 * time.Second)
 	tFinish := t0.Add(75 * time.Second) // 45s full execution
 
-	wl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "jobset-train-01-wl",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences: []metav1.OwnerReference{
-				{
-					APIVersion: "jobset.x-k8s.io/v1alpha2",
-					Kind:       "JobSet",
-					Name:       "jobset-train-01",
-					Controller: ptr.To(true),
-				},
-			},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{
-			QueueName: "ai-lab-lq",
-		},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{
-				ClusterQueue: "ai-lab-cq",
-			},
-			Conditions: []metav1.Condition{
-				{
-					Type:               kueuev1beta2.WorkloadAdmitted,
-					Status:             metav1.ConditionTrue,
-					Reason:             "Admitted",
-					LastTransitionTime: metav1.NewTime(tAdmit1),
-				},
-			},
-		},
-	}
+	wl := testWorkload("ai-lab", "jobset-train-01-wl",
+		withWlCreated(t0),
+		withWlOwner("jobset.x-k8s.io/v1alpha2", "JobSet", "jobset-train-01", true),
+		withWlQueue("ai-lab-lq"),
+		withWlAdmitted("ai-lab-cq", tAdmit1),
+	)
 
 	// 1. Workload gets admitted.
 	scraper.handleWorkloadWatchEvent(watch.Added, wl)
@@ -74,53 +46,28 @@ func TestWorkloadExecutionTimeTracking(t *testing.T) {
 	// 2. Workload gets preempted after 15s.
 	wlPreempted := wl.DeepCopy()
 	wlPreempted.Status.Conditions = []metav1.Condition{
-		{
-			Type:               kueuev1beta2.WorkloadAdmitted,
-			Status:             metav1.ConditionFalse,
-			Reason:             "NoReservation",
-			LastTransitionTime: metav1.NewTime(tPreempt),
-		},
-		{
-			Type:               kueuev1beta2.WorkloadPreempted,
-			Status:             metav1.ConditionTrue,
-			Reason:             kueuev1beta2.InClusterQueueReason,
-			Message:            "Preempted by higher-priority workload",
-			LastTransitionTime: metav1.NewTime(tPreempt),
-		},
+		wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, "NoReservation", tPreempt),
+		wlCond(kueuev1beta2.WorkloadPreempted, metav1.ConditionTrue, kueuev1beta2.InClusterQueueReason, tPreempt, "Preempted by higher-priority workload"),
 	}
 	scraper.handleWorkloadWatchEvent(watch.Modified, wlPreempted)
 
 	// 3. Workload gets re-admitted at tAdmit2.
 	wlReadmitted := wl.DeepCopy()
 	wlReadmitted.Status.Conditions = []metav1.Condition{
-		{
-			Type:               kueuev1beta2.WorkloadAdmitted,
-			Status:             metav1.ConditionTrue,
-			Reason:             "Admitted",
-			LastTransitionTime: metav1.NewTime(tAdmit2),
-		},
+		wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", tAdmit2),
 	}
 	scraper.handleWorkloadWatchEvent(watch.Modified, wlReadmitted)
 
 	// 4. Workload finishes without preemption at tFinish (45s execution).
 	wlFinished := wlReadmitted.DeepCopy()
-	wlFinished.Status.Conditions = append(wlFinished.Status.Conditions, metav1.Condition{
-		Type:               kueuev1beta2.WorkloadFinished,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueuev1beta2.WorkloadFinishedReasonSucceeded,
-		Message:            "JobSet completed successfully",
-		LastTransitionTime: metav1.NewTime(tFinish),
-	})
+	wlFinished.Status.Conditions = append(wlFinished.Status.Conditions,
+		wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadFinishedReasonSucceeded, tFinish, "JobSet completed successfully"))
 	scraper.handleWorkloadWatchEvent(watch.Modified, wlFinished)
 
 	// 5. Subsequent metadata/finalizer update on finished workload must NOT re-emit Admitted.
 	scraper.handleWorkloadWatchEvent(watch.Modified, wlFinished)
 
-	rawExec, err := os.ReadFile(scraper.cfg.ExecutionTimeFile)
-	if err != nil {
-		t.Fatalf("read execution-time.json: %v", err)
-	}
-	execEvents := readJSONLines[ExecutionTimeEvent](t, rawExec)
+	execEvents := readExecEvents(t, scraper)
 
 	if len(execEvents) != 4 {
 		t.Fatalf("expected 4 execution-time events (Admitted, PartialExecution, Admitted, FullExecution), got %d", len(execEvents))
@@ -162,47 +109,25 @@ func TestWorkloadExecutionTimeTracking(t *testing.T) {
 	}
 
 	// Verify workflow state progression: NotAdmitted -> AdmissionInProgress -> Admitted.
-	jsSuspended := &jobsetv1alpha2.JobSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "jobset-state-test",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			Labels:            map[string]string{KueueQueueLabel: "ai-lab-lq"},
-		},
-		Spec: jobsetv1alpha2.JobSetSpec{
-			Suspend: ptr.To(true),
-		},
-	}
+	jsSuspended := testJobSet("ai-lab", "jobset-state-test", "ai-lab-lq", withJSCreated(t0), withJSSuspend(true))
 	scraper.handleJobSetWatchEvent(watch.Added, jsSuspended)
 
 	jsUnsuspended := jsSuspended.DeepCopy()
 	jsUnsuspended.Spec.Suspend = ptr.To(false)
 	scraper.handleJobSetWatchEvent(watch.Modified, jsUnsuspended)
 
-	childJobSuspended := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "jobset-state-test-workers-0",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences: []metav1.OwnerReference{
-				{APIVersion: "jobset.x-k8s.io/v1alpha2", Kind: "JobSet", Name: "jobset-state-test"},
-			},
-		},
-		Spec: batchv1.JobSpec{
-			Suspend: ptr.To(true),
-		},
-	}
+	childJobSuspended := testJob("ai-lab", "jobset-state-test-workers-0", "",
+		withJobCreated(t0),
+		withJobOwner("jobset.x-k8s.io/v1alpha2", "JobSet", "jobset-state-test", false),
+		withJobSuspend(true),
+	)
 	scraper.handleJobWatchEvent(watch.Added, childJobSuspended)
 
 	childJobUnsuspended := childJobSuspended.DeepCopy()
 	childJobUnsuspended.Spec.Suspend = ptr.To(false)
 	scraper.handleJobWatchEvent(watch.Modified, childJobUnsuspended)
 
-	rawWf, err := os.ReadFile(scraper.cfg.WorkflowsFile)
-	if err != nil {
-		t.Fatalf("read workflows.json: %v", err)
-	}
-	wfEvents := readJSONLines[WorkflowEvent](t, rawWf)
+	wfEvents := readWorkflowEvents(t, scraper)
 	if len(wfEvents) != 4 {
 		t.Fatalf("expected 4 workflow events, got %d", len(wfEvents))
 	}
@@ -227,33 +152,12 @@ func TestSuppressStaleAdmittedDuringActiveEvictionAndPreemption(t *testing.T) {
 	tPreempt := t0.Add(20 * time.Second)
 	tAdmit2 := t0.Add(35 * time.Second)
 
-	wl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "wl-stale-admit",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences: []metav1.OwnerReference{
-				{
-					APIVersion: "jobset.x-k8s.io/v1alpha2",
-					Kind:       "JobSet",
-					Name:       "jobset-stale-admit",
-					Controller: ptr.To(true),
-				},
-			},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "ai-lab-lq"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "ai-lab-cq"},
-			Conditions: []metav1.Condition{
-				{
-					Type:               kueuev1beta2.WorkloadAdmitted,
-					Status:             metav1.ConditionTrue,
-					Reason:             "Admitted",
-					LastTransitionTime: metav1.NewTime(tAdmit1),
-				},
-			},
-		},
-	}
+	wl := testWorkload("ai-lab", "wl-stale-admit",
+		withWlCreated(t0),
+		withWlOwner("jobset.x-k8s.io/v1alpha2", "JobSet", "jobset-stale-admit", true),
+		withWlQueue("ai-lab-lq"),
+		withWlAdmitted("ai-lab-cq", tAdmit1),
+	)
 
 	// 1. Initial admission at tAdmit1.
 	scraper.handleWorkloadWatchEvent(watch.Added, wl)
@@ -261,37 +165,16 @@ func TestSuppressStaleAdmittedDuringActiveEvictionAndPreemption(t *testing.T) {
 	// 2. Preemption starts at tPreempt while Admitted=True (tAdmit1) is STILL latched during two-phase eviction.
 	wlEvicting := wl.DeepCopy()
 	wlEvicting.Status.Conditions = []metav1.Condition{
-		{
-			Type:               kueuev1beta2.WorkloadAdmitted,
-			Status:             metav1.ConditionTrue,
-			Reason:             "Admitted",
-			LastTransitionTime: metav1.NewTime(tAdmit1),
-		},
-		{
-			Type:               kueuev1beta2.WorkloadEvicted,
-			Status:             metav1.ConditionTrue,
-			Reason:             kueuev1beta2.WorkloadEvictedByPreemption,
-			Message:            "Preempted to accommodate higher-priority workload",
-			LastTransitionTime: metav1.NewTime(tPreempt),
-		},
-		{
-			Type:               kueuev1beta2.WorkloadPreempted,
-			Status:             metav1.ConditionTrue,
-			Reason:             kueuev1beta2.InClusterQueueReason,
-			Message:            "Preempted in ClusterQueue",
-			LastTransitionTime: metav1.NewTime(tPreempt),
-		},
+		wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", tAdmit1),
+		wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, kueuev1beta2.WorkloadEvictedByPreemption, tPreempt, "Preempted to accommodate higher-priority workload"),
+		wlCond(kueuev1beta2.WorkloadPreempted, metav1.ConditionTrue, kueuev1beta2.InClusterQueueReason, tPreempt, "Preempted in ClusterQueue"),
 	}
 	scraper.handleWorkloadWatchEvent(watch.Modified, wlEvicting)
 
 	// 3. Additional pod/condition updates arrive while eviction is STILL active and Admitted=True (tAdmit1) remains latched.
 	wlEvictingUpdate := wlEvicting.DeepCopy()
-	wlEvictingUpdate.Status.Conditions = append(wlEvictingUpdate.Status.Conditions, metav1.Condition{
-		Type:               kueuev1beta2.WorkloadPodsReady,
-		Status:             metav1.ConditionFalse,
-		Reason:             "PodsTerminating",
-		LastTransitionTime: metav1.NewTime(tPreempt.Add(1 * time.Second)),
-	})
+	wlEvictingUpdate.Status.Conditions = append(wlEvictingUpdate.Status.Conditions,
+		wlCond(kueuev1beta2.WorkloadPodsReady, metav1.ConditionFalse, "PodsTerminating", tPreempt.Add(time.Second)))
 	scraper.handleWorkloadWatchEvent(watch.Modified, wlEvictingUpdate)
 	if !scraper.workloadStates["ai-lab/wl-stale-admit"].currentlyAdmitted {
 		t.Errorf("expected currentlyAdmitted to stay consistent with Kueue Admitted=True while eviction is in flight")
@@ -299,9 +182,7 @@ func TestSuppressStaleAdmittedDuringActiveEvictionAndPreemption(t *testing.T) {
 
 	// 4. Eviction completes and Kueue flips Admitted=False -> currentlyAdmitted becomes false.
 	wlEvictedDone := wlEvicting.DeepCopy()
-	wlEvictedDone.Status.Conditions[0].Status = metav1.ConditionFalse
-	wlEvictedDone.Status.Conditions[0].Reason = kueuev1beta2.WorkloadAdmittedReasonNoReservation
-	wlEvictedDone.Status.Conditions[0].LastTransitionTime = metav1.NewTime(tPreempt.Add(2 * time.Second))
+	wlEvictedDone.Status.Conditions[0] = wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, kueuev1beta2.WorkloadAdmittedReasonNoReservation, tPreempt.Add(2*time.Second))
 	scraper.handleWorkloadWatchEvent(watch.Modified, wlEvictedDone)
 	if scraper.workloadStates["ai-lab/wl-stale-admit"].currentlyAdmitted {
 		t.Errorf("expected currentlyAdmitted=false once Kueue sets Admitted=False")
@@ -310,47 +191,25 @@ func TestSuppressStaleAdmittedDuringActiveEvictionAndPreemption(t *testing.T) {
 	// 5. Even if Preempted/Evicted are cleared before Admitted updates its LastTransitionTime away from tAdmit1,
 	// stale tAdmit1 must NOT re-emit Admitted.
 	wlStaleAdmittedTimestamp := wl.DeepCopy()
-	wlStaleAdmittedTimestamp.Status.Conditions = []metav1.Condition{
-		{
-			Type:               kueuev1beta2.WorkloadAdmitted,
-			Status:             metav1.ConditionTrue,
-			Reason:             "Admitted",
-			LastTransitionTime: metav1.NewTime(tAdmit1),
-		},
-	}
+	wlStaleAdmittedTimestamp.Status.Conditions = []metav1.Condition{wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", tAdmit1)}
 	scraper.handleWorkloadWatchEvent(watch.Modified, wlStaleAdmittedTimestamp)
 
 	// 6. Genuine re-admission at tAdmit2 emits a fresh Admitted event.
 	wlReadmitted := wl.DeepCopy()
-	wlReadmitted.Status.Conditions = []metav1.Condition{
-		{
-			Type:               kueuev1beta2.WorkloadAdmitted,
-			Status:             metav1.ConditionTrue,
-			Reason:             "Admitted",
-			LastTransitionTime: metav1.NewTime(tAdmit2),
-		},
-	}
+	wlReadmitted.Status.Conditions = []metav1.Condition{wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", tAdmit2)}
 	scraper.handleWorkloadWatchEvent(watch.Modified, wlReadmitted)
 
 	// 7. Non-preemption eviction (e.g. PodsReadyTimeout) while Admitted=True (tAdmit2) is still latched must NOT emit
 	// duplicate Admitted, and must record a deduplicated PartialExecution with interruptionReason=PodsReadyTimeout.
 	wlNonPreemptEvict := wlReadmitted.DeepCopy()
-	wlNonPreemptEvict.Status.Conditions = append(wlNonPreemptEvict.Status.Conditions, metav1.Condition{
-		Type:               kueuev1beta2.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueuev1beta2.WorkloadEvictedByPodsReadyTimeout,
-		LastTransitionTime: metav1.NewTime(tAdmit2.Add(10 * time.Second)),
-	})
+	wlNonPreemptEvict.Status.Conditions = append(wlNonPreemptEvict.Status.Conditions,
+		wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, kueuev1beta2.WorkloadEvictedByPodsReadyTimeout, tAdmit2.Add(10*time.Second)))
 	scraper.handleWorkloadWatchEvent(watch.Modified, wlNonPreemptEvict)
 	scraper.handleWorkloadWatchEvent(watch.Modified, wlNonPreemptEvict)
 
-	rawExec, err := os.ReadFile(scraper.cfg.ExecutionTimeFile)
-	if err != nil {
-		t.Fatalf("read execution-time.json: %v", err)
-	}
-	execEvents := readJSONLines[ExecutionTimeEvent](t, rawExec)
+	execEvents := readExecEvents(t, scraper)
 	if len(execEvents) != 4 {
-		t.Fatalf("expected strictly 4 events (Admitted@tAdmit1, PartialExecution@tPreempt, Admitted@tAdmit2, PartialExecution@PodsReadyTimeout), got %d:\n%s", len(execEvents), string(rawExec))
+		t.Fatalf("expected strictly 4 events (Admitted@tAdmit1, PartialExecution@tPreempt, Admitted@tAdmit2, PartialExecution@PodsReadyTimeout), got %d: %+v", len(execEvents), execEvents)
 	}
 	if execEvents[0].EventType != ExecutionEventAdmitted || !execEvents[0].Payload.AdmittedTime.Time.Equal(tAdmit1) {
 		t.Errorf("event[0] expected Admitted at %v, got %+v", tAdmit1, execEvents[0])
@@ -374,84 +233,31 @@ func TestFullExecutionWhenCompletionWinsPreemptionRace(t *testing.T) {
 	tPreempt := t0.Add(24 * time.Second)
 	tFinish := t0.Add(25 * time.Second)
 
-	ownerRef := []metav1.OwnerReference{
-		{
-			APIVersion: "jobset.x-k8s.io/v1alpha2",
-			Kind:       "JobSet",
-			Name:       "jobset-preempt-race",
-			Controller: ptr.To(true),
-		},
-	}
-
-	wlAdmitted := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "wl-preempt-race",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences:   ownerRef,
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "ai-lab-lq"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "ai-lab-cq"},
-			Conditions: []metav1.Condition{
-				{
-					Type:               kueuev1beta2.WorkloadAdmitted,
-					Status:             metav1.ConditionTrue,
-					Reason:             "Admitted",
-					LastTransitionTime: metav1.NewTime(tAdmit),
-				},
-			},
-		},
-	}
+	wlAdmitted := testWorkload("ai-lab", "wl-preempt-race",
+		withWlCreated(t0),
+		withWlOwner("jobset.x-k8s.io/v1alpha2", "JobSet", "jobset-preempt-race", true),
+		withWlQueue("ai-lab-lq"),
+		withWlAdmitted("ai-lab-cq", tAdmit),
+	)
 
 	wlPreempting := wlAdmitted.DeepCopy()
-	wlPreempting.Status.Conditions = append(wlPreempting.Status.Conditions, metav1.Condition{
-		Type:               kueuev1beta2.WorkloadPreempted,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueuev1beta2.InClusterQueueReason,
-		LastTransitionTime: metav1.NewTime(tPreempt),
-	})
+	wlPreempting.Status.Conditions = append(wlPreempting.Status.Conditions,
+		wlCond(kueuev1beta2.WorkloadPreempted, metav1.ConditionTrue, kueuev1beta2.InClusterQueueReason, tPreempt))
 
 	wlSucceededWithLatchedPreempted := wlPreempting.DeepCopy()
-	wlSucceededWithLatchedPreempted.Status.Conditions = append(wlSucceededWithLatchedPreempted.Status.Conditions, metav1.Condition{
-		Type:               kueuev1beta2.WorkloadFinished,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueuev1beta2.WorkloadFinishedReasonSucceeded,
-		Message:            "Job completed successfully before eviction",
-		LastTransitionTime: metav1.NewTime(tFinish),
-	})
+	wlSucceededWithLatchedPreempted.Status.Conditions = append(wlSucceededWithLatchedPreempted.Status.Conditions,
+		wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadFinishedReasonSucceeded, tFinish, "Job completed successfully before eviction"))
 
-	wlFailedPreempted := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "wl-preempt-failed",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences:   ownerRef,
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "ai-lab-lq"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Conditions: []metav1.Condition{
-				{
-					Type:               kueuev1beta2.WorkloadAdmitted,
-					Status:             metav1.ConditionFalse,
-					Reason:             kueuev1beta2.WorkloadAdmittedReasonNoReservation,
-					LastTransitionTime: metav1.NewTime(tPreempt),
-				},
-				{
-					Type:               kueuev1beta2.WorkloadPreempted,
-					Status:             metav1.ConditionTrue,
-					Reason:             kueuev1beta2.InClusterQueueReason,
-					LastTransitionTime: metav1.NewTime(tPreempt),
-				},
-				{
-					Type:               kueuev1beta2.WorkloadFinished,
-					Status:             metav1.ConditionTrue,
-					Reason:             kueuev1beta2.WorkloadFinishedReasonFailed,
-					LastTransitionTime: metav1.NewTime(tFinish),
-				},
-			},
-		},
-	}
+	wlFailedPreempted := testWorkload("ai-lab", "wl-preempt-failed",
+		withWlCreated(t0),
+		withWlOwner("jobset.x-k8s.io/v1alpha2", "JobSet", "jobset-preempt-race", true),
+		withWlQueue("ai-lab-lq"),
+		withWlConds(
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, kueuev1beta2.WorkloadAdmittedReasonNoReservation, tPreempt),
+			wlCond(kueuev1beta2.WorkloadPreempted, metav1.ConditionTrue, kueuev1beta2.InClusterQueueReason, tPreempt),
+			wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadFinishedReasonFailed, tFinish),
+		),
+	)
 
 	wlUnowned := wlSucceededWithLatchedPreempted.DeepCopy()
 	wlUnowned.Name = "wl-unowned"
@@ -519,13 +325,9 @@ func TestFullExecutionWhenCompletionWinsPreemptionRace(t *testing.T) {
 				scraper.handleWorkloadWatchEvent(step.eventType, step.workload)
 			}
 
-			rawExec, err := os.ReadFile(scraper.cfg.ExecutionTimeFile)
-			if err != nil {
-				t.Fatalf("read execution-time.json: %v", err)
-			}
-			got := readJSONLines[ExecutionTimeEvent](t, rawExec)
+			got := readExecEvents(t, scraper)
 			if len(got) != len(tc.want) {
-				t.Fatalf("expected %d events, got %d:\n%s", len(tc.want), len(got), string(rawExec))
+				t.Fatalf("expected %d events, got %d: %+v", len(tc.want), len(got), got)
 			}
 			for i, want := range tc.want {
 				if got[i].EventType != want.eventType {
@@ -545,33 +347,18 @@ func TestPartialExecutionNodeFailurePodsReadyTimeoutFailedAndScrapeEndedFlush(t 
 	scraper := newTestScraper(t, Config{}, nil, nil, nil)
 	t0 := time.Date(2026, 11, 22, 2, 0, 0, 0, time.UTC)
 
-	ownerRef := func(name string) []metav1.OwnerReference {
-		return []metav1.OwnerReference{
-			{
-				APIVersion: "batch/v1",
-				Kind:       "Job",
-				Name:       name,
-				Controller: ptr.To(true),
-			},
+	mkJobWl := func(wlName, jobName string, created, admitted time.Time, opts ...func(*kueuev1beta2.Workload)) *kueuev1beta2.Workload {
+		base := []func(*kueuev1beta2.Workload){
+			withWlCreated(created),
+			withWlOwner("batch/v1", "Job", jobName, true),
+			withWlQueue("lq-main"),
+			withWlAdmitted("cq-main", admitted),
 		}
+		return testWorkload("ai-lab", wlName, append(base, opts...)...)
 	}
 
 	// A. TAS Hot-Swap (unhealthyNodes populated transiently, then cleared by Kueue while staying Admitted -> FullExecution retains unhealthyNodes!)
-	wlHotSwap := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "wl-hotswap",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences:   ownerRef("job-hotswap"),
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-main"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
-			Conditions: []metav1.Condition{
-				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0)},
-			},
-		},
-	}
+	wlHotSwap := mkJobWl("wl-hotswap", "job-hotswap", t0, t0)
 	scraper.handleWorkloadWatchEventAt(watch.Added, wlHotSwap, t0)
 
 	wlHotSwapFault := wlHotSwap.DeepCopy()
@@ -580,85 +367,38 @@ func TestPartialExecutionNodeFailurePodsReadyTimeoutFailedAndScrapeEndedFlush(t 
 
 	wlHotSwapDone := wlHotSwap.DeepCopy()
 	wlHotSwapDone.Status.UnhealthyNodes = nil // Kueue clears unhealthyNodes after swapping
-	wlHotSwapDone.Status.Conditions = append(wlHotSwapDone.Status.Conditions, metav1.Condition{
-		Type: kueuev1beta2.WorkloadFinished, Status: metav1.ConditionTrue, Reason: kueuev1beta2.WorkloadFinishedReasonSucceeded,
-		LastTransitionTime: metav1.NewTime(t0.Add(16 * time.Second)),
-	})
+	wlHotSwapDone.Status.Conditions = append(wlHotSwapDone.Status.Conditions,
+		wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadFinishedReasonSucceeded, t0.Add(16*time.Second)))
 	scraper.handleWorkloadWatchEventAt(watch.Modified, wlHotSwapDone, t0.Add(16*time.Second))
 
 	// B. NodeFailure Eviction with trueDurationSeconds & missingDurationMultiplier annotations
-	wlNodeFail := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "wl-nodefail",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences:   ownerRef("job-nodefail"),
-			Annotations: map[string]string{
-				"kueue-optimizer.gke.io/true-execution-time-seconds": "42.5",
-				"kueue-optimizer.gke.io/missing-duration-multiplier": "2.5",
-			},
+	wlNodeFail := mkJobWl("wl-nodefail", "job-nodefail", t0, t0,
+		withWlAnnotations(map[string]string{
+			"kueue-optimizer.gke.io/true-execution-time-seconds": "42.5",
+			"kueue-optimizer.gke.io/missing-duration-multiplier": "2.5",
+		}),
+		withWlEvicted(kueuev1beta2.WorkloadEvictedDueToNodeFailures, t0.Add(7*time.Second)),
+		func(w *kueuev1beta2.Workload) {
+			w.Status.UnhealthyNodes = []kueuev1beta2.UnhealthyNode{{Name: "st-node-01"}}
 		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-main"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission:      &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
-			UnhealthyNodes: []kueuev1beta2.UnhealthyNode{{Name: "st-node-01"}},
-			Conditions: []metav1.Condition{
-				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0)},
-				{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueuev1beta2.WorkloadEvictedDueToNodeFailures, LastTransitionTime: metav1.NewTime(t0.Add(7 * time.Second))},
-			},
-		},
-	}
+	)
 	scraper.handleWorkloadWatchEventAt(watch.Added, wlNodeFail, t0.Add(7*time.Second))
 
 	// C. Terminal Failed Workload (must emit PartialExecution with InterruptionReasonFailed, NEVER FullExecution!)
-	wlFailed := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "wl-failed",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences:   ownerRef("job-failed"),
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-main"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
-			Conditions: []metav1.Condition{
-				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(2 * time.Second))},
-			},
-		},
-	}
+	wlFailed := mkJobWl("wl-failed", "job-failed", t0, t0.Add(2*time.Second))
 	scraper.handleWorkloadWatchEventAt(watch.Added, wlFailed, t0.Add(2*time.Second))
 	wlFailedTerm := wlFailed.DeepCopy()
-	wlFailedTerm.Status.Conditions = append(wlFailedTerm.Status.Conditions, metav1.Condition{
-		Type: kueuev1beta2.WorkloadFinished, Status: metav1.ConditionTrue, Reason: kueuev1beta2.WorkloadFinishedReasonFailed,
-		LastTransitionTime: metav1.NewTime(t0.Add(11 * time.Second)),
-	})
+	wlFailedTerm.Status.Conditions = append(wlFailedTerm.Status.Conditions,
+		wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadFinishedReasonFailed, t0.Add(11*time.Second)))
 	scraper.handleWorkloadWatchEventAt(watch.Modified, wlFailedTerm, t0.Add(11*time.Second))
 
 	// D. In-Flight Admitted Workload flushed on Shutdown -> PartialExecution (InterruptionReasonScrapeEnded)
-	wlInFlight := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "wl-inflight",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0.Add(5 * time.Second)),
-			OwnerReferences:   ownerRef("job-inflight"),
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-main"},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
-			Conditions: []metav1.Condition{
-				{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(5 * time.Second))},
-			},
-		},
-	}
+	wlInFlight := mkJobWl("wl-inflight", "job-inflight", t0.Add(5*time.Second), t0.Add(5*time.Second))
 	scraper.handleWorkloadWatchEventAt(watch.Added, wlInFlight, t0.Add(5*time.Second))
 	scraper.flushInFlightWorkloadsAsPartial(t0.Add(25 * time.Second))
 	_ = scraper.execTimeLog.Sync()
 
-	rawExec, err := os.ReadFile(scraper.cfg.ExecutionTimeFile)
-	if err != nil {
-		t.Fatalf("read execution-time.json: %v", err)
-	}
-	execEvs := readJSONLines[ExecutionTimeEvent](t, rawExec)
+	execEvs := readExecEvents(t, scraper)
 
 	byWl := make(map[string][]ExecutionTimeEvent)
 	for _, ev := range execEvs {

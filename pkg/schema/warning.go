@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package scenarioreadme
+package schema
 
 import (
 	"os"
@@ -21,7 +21,14 @@ import (
 	"strings"
 )
 
-var fenceOpenRe = regexp.MustCompile("^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+const (
+	// ChamberLengthWarningBegin marks the start of an AGENTS.md chamber-length warning block.
+	ChamberLengthWarningBegin = "<!-- chamber-length-warning:begin -->"
+	// ChamberLengthWarningEnd marks the end of an AGENTS.md chamber-length warning block.
+	ChamberLengthWarningEnd = "<!-- chamber-length-warning:end -->"
+)
+
+var warningFenceOpenRe = regexp.MustCompile("^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
 func isRegularFile(path string) bool {
 	fi, err := os.Stat(path)
@@ -80,22 +87,11 @@ func splitLinesPython(text string) []string {
 	return lines
 }
 
-// ExtractChamberLengthWarning returns the marked chamber-length warning block of AGENTS.md
-// (markers included), or empty string if absent.
-//
-// Matches only standalone marker lines (outside fenced or 4-space/tab-indented code blocks),
-// supports MultiKueue parent AGENTS.md fallback, overwrites an unclosed earlier begin marker,
-// and skips empty/whitespace-only bodies between markers.
-func ExtractChamberLengthWarning(scenarioDir string) (string, error) {
-	agentsMD := resolveAgentsMDForWarning(scenarioDir)
-	if agentsMD == "" {
-		return "", nil
-	}
-	raw, err := os.ReadFile(agentsMD)
-	if err != nil {
-		return "", err
-	}
-	lines := splitLinesPython(string(raw))
+// ExtractChamberLengthWarningFromText extracts the marked chamber-length warning block
+// (markers included) from raw Markdown text, ignoring fenced or 4-space/tab-indented
+// code blocks, overwriting an unclosed earlier begin marker, and skipping empty bodies.
+func ExtractChamberLengthWarningFromText(raw string) string {
+	lines := splitLinesPython(raw)
 	var fenceChar byte
 	fenceLen := 0
 	beginIdx := -1
@@ -113,7 +109,7 @@ func ExtractChamberLengthWarning(scenarioDir string) (string, error) {
 			}
 			continue
 		}
-		if m := fenceOpenRe.FindStringSubmatch(line); m != nil {
+		if m := warningFenceOpenRe.FindStringSubmatch(line); m != nil {
 			markerRun, info := m[1], m[2]
 			if markerRun[0] == '~' || !strings.ContainsRune(info, '`') {
 				fenceChar = markerRun[0]
@@ -132,10 +128,31 @@ func ExtractChamberLengthWarning(scenarioDir string) (string, error) {
 		} else if stripped == ChamberLengthWarningEnd && beginIdx >= 0 {
 			body := strings.TrimSpace(strings.Join(lines[beginIdx+1:idx], "\n"))
 			if body != "" {
-				return strings.TrimSpace(strings.Join(lines[beginIdx:idx+1], "\n")), nil
+				return strings.TrimSpace(strings.Join(lines[beginIdx:idx+1], "\n"))
 			}
 			beginIdx = -1
 		}
 	}
-	return "", nil
+	return ""
+}
+
+// ExtractChamberLengthWarningE returns the marked chamber-length warning block of AGENTS.md
+// (markers included) with MultiKueue parent AGENTS.md fallback, returning any file read error.
+func ExtractChamberLengthWarningE(scenarioDir string) (string, error) {
+	agentsMD := resolveAgentsMDForWarning(scenarioDir)
+	if agentsMD == "" {
+		return "", nil
+	}
+	raw, err := os.ReadFile(agentsMD)
+	if err != nil {
+		return "", err
+	}
+	return ExtractChamberLengthWarningFromText(string(raw)), nil
+}
+
+// ExtractChamberLengthWarning returns the marked chamber-length warning block of AGENTS.md
+// (markers included) with MultiKueue parent AGENTS.md fallback, or "" if absent or unreadable.
+func ExtractChamberLengthWarning(scenarioDir string) string {
+	w, _ := ExtractChamberLengthWarningE(scenarioDir)
+	return w
 }

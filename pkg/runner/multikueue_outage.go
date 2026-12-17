@@ -18,7 +18,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -51,26 +51,18 @@ type outageState struct {
 }
 
 func waitPodsDeleted(ctx context.Context, host *k8sclient.HostClient, ns, labelSelector string, timeout time.Duration, stopCheck func() bool) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		if stopCheck != nil && stopCheck() {
-			return nil
-		}
-		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
-		}
-		pods, err := host.ListPods(ctx, ns, labelSelector)
-		if err == nil && (pods == nil || len(pods.Items) == 0) {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			if err != nil {
-				return err
+	return pollUntil(ctx, timeout, 250*time.Millisecond, stopCheck,
+		func() (bool, error) {
+			pods, err := host.ListPods(ctx, ns, labelSelector)
+			return err == nil && (pods == nil || len(pods.Items) == 0), err
+		},
+		func(lastErr error) error {
+			if lastErr != nil {
+				return lastErr
 			}
 			return fmt.Errorf("timed out waiting for pods (%s) in %s to terminate", labelSelector, ns)
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
+		},
+	)
 }
 
 func simulateWorkerClusterOutage(
@@ -302,7 +294,7 @@ func restoreSimulatedOutageWorkers(ctx context.Context, federation *chamber.Mult
 			toRestore = append(toRestore, w)
 		}
 	}
-	sort.Strings(toRestore)
+	slices.Sort(toRestore)
 	if len(toRestore) == 0 {
 		return
 	}

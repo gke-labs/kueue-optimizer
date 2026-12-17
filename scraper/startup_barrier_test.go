@@ -37,7 +37,7 @@ import (
 )
 
 func TestRunStartupBarrierLinksKueuePodsAndSeparatesInfraPods(t *testing.T) {
-	t0 := metav1.NewTime(time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC))
+	t0 := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	secretJSName := testSecretNamePrefix + "train-js"
 	secretJobName := secretJSName + "-worker-0"
 	secretWlName := "jobset-" + secretJSName + "-abcde"
@@ -52,107 +52,62 @@ func TestRunStartupBarrierLinksKueuePodsAndSeparatesInfraPods(t *testing.T) {
 	unmanagedJobName := testSecretNamePrefix + "cron-clean"
 	unmanagedJobPodName := unmanagedJobName + "-p0"
 
-	node := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "tpu-node-0",
-			Labels: map[string]string{
-				"kubernetes.io/hostname": "tpu-node-0",
-				"corp.io/rack":           testSecretValue,
-			},
-		},
-		Status: corev1.NodeStatus{
-			Phase:       corev1.NodeRunning,
-			Capacity:    corev1.ResourceList{"google.com/tpu": resource.MustParse("8")},
-			Allocatable: corev1.ResourceList{"google.com/tpu": resource.MustParse("8")},
-		},
-	}
+	node := testNode("tpu-node-0",
+		withNodeLabels(map[string]string{"kubernetes.io/hostname": "tpu-node-0", "corp.io/rack": testSecretValue}),
+		withNodePhase(corev1.NodeRunning),
+		withNodeResources("google.com/tpu", "8"),
+	)
 
-	js := &jobsetv1alpha2.JobSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              secretJSName,
-			Namespace:         "ai-lab",
-			CreationTimestamp: t0,
-			Labels: map[string]string{
-				KueueQueueLabel:         "tpu-lq",
-				KueuePriorityClassLabel: "high-prio",
-			},
-		},
-		Spec: jobsetv1alpha2.JobSetSpec{
-			Suspend: ptr.To(false),
-			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{
-				{
-					Name:     "worker",
-					Replicas: 1,
-					Template: batchv1.JobTemplateSpec{
-						Spec: batchv1.JobSpec{
-							Parallelism: ptr.To[int32](1),
-							Completions: ptr.To[int32](1),
-							Template: corev1.PodTemplateSpec{
-								ObjectMeta: metav1.ObjectMeta{
-									Annotations: map[string]string{
-										KueuePodSetRequiredTopologyAnnot: "corp.io/rack",
-									},
-								},
-								Spec: corev1.PodSpec{
-									Containers: []corev1.Container{{
-										Name:  "trainer",
-										Image: testSecretImage,
-										Resources: corev1.ResourceRequirements{
-											Requests: corev1.ResourceList{"google.com/tpu": resource.MustParse("4")},
-										},
-									}},
-								},
+	js := testJobSet("ai-lab", secretJSName, "tpu-lq",
+		withJSCreated(t0),
+		withJSLabels(map[string]string{KueuePriorityClassLabel: "high-prio"}),
+		withJSSuspend(false),
+		func(j *jobsetv1alpha2.JobSet) {
+			j.Spec.ReplicatedJobs = []jobsetv1alpha2.ReplicatedJob{{
+				Name:     "worker",
+				Replicas: 1,
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Parallelism: ptr.To[int32](1),
+						Completions: ptr.To[int32](1),
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{KueuePodSetRequiredTopologyAnnot: "corp.io/rack"},
+							},
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{
+									Name:      "trainer",
+									Image:     testSecretImage,
+									Resources: corev1.ResourceRequirements{Requests: testResList("google.com/tpu", "4")},
+								}},
 							},
 						},
 					},
 				},
-			},
+			}}
 		},
-	}
-	childJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              secretJobName,
-			Namespace:         "ai-lab",
-			CreationTimestamp: t0,
-			Labels:            map[string]string{"jobset.sigs.k8s.io/jobset-name": secretJSName},
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "jobset.x-k8s.io/v1alpha2",
-				Kind:       "JobSet",
-				Name:       secretJSName,
-				Controller: ptr.To(true),
-			}},
-		},
-		Spec: batchv1.JobSpec{
-			Suspend:  ptr.To(false),
-			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: testSecretImage}}}},
-		},
-	}
-	jsWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              secretWlName,
-			Namespace:         "ai-lab",
-			CreationTimestamp: t0,
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "jobset.x-k8s.io/v1alpha2",
-				Kind:       "JobSet",
-				Name:       secretJSName,
-				Controller: ptr.To(true),
-			}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{
-			QueueName:        "tpu-lq",
-			PriorityClassRef: kueuev1beta2.NewWorkloadPriorityClassRef("high-prio"),
-			Priority:         ptr.To[int32](500),
-			PodSets: []kueuev1beta2.PodSet{{
-				Name:  "worker",
-				Count: 1,
-				TopologyRequest: &kueuev1beta2.PodSetTopologyRequest{
-					Required: ptr.To("corp.io/rack"),
-				},
-			}},
-		},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{
+	)
+	childJob := testJob("ai-lab", secretJobName, "",
+		withJobCreated(t0),
+		withJobLabels(map[string]string{"jobset.sigs.k8s.io/jobset-name": secretJSName}),
+		withJobOwner("jobset.x-k8s.io/v1alpha2", "JobSet", secretJSName, true),
+		withJobSuspend(false),
+		func(j *batchv1.Job) { j.Spec.Template.Spec.Containers[0].Image = testSecretImage },
+	)
+	jsWl := testWorkload("ai-lab", secretWlName,
+		withWlCreated(t0),
+		withWlOwner("jobset.x-k8s.io/v1alpha2", "JobSet", secretJSName, true),
+		withWlQueue("tpu-lq"),
+		withWlAdmitted("", t0),
+		func(w *kueuev1beta2.Workload) {
+			w.Spec.PriorityClassRef = kueuev1beta2.NewWorkloadPriorityClassRef("high-prio")
+			w.Spec.Priority = ptr.To[int32](500)
+			w.Spec.PodSets = []kueuev1beta2.PodSet{{
+				Name:            "worker",
+				Count:           1,
+				TopologyRequest: &kueuev1beta2.PodSetTopologyRequest{Required: ptr.To("corp.io/rack")},
+			}}
+			w.Status.Admission = &kueuev1beta2.Admission{
 				ClusterQueue: "tpu-cq",
 				PodSetAssignments: []kueuev1beta2.PodSetAssignment{{
 					Name:          "worker",
@@ -171,225 +126,89 @@ func TestRunStartupBarrierLinksKueuePodsAndSeparatesInfraPods(t *testing.T) {
 						}},
 					},
 				}},
-			},
-			Conditions: []metav1.Condition{{
-				Type:               kueuev1beta2.WorkloadAdmitted,
-				Status:             metav1.ConditionTrue,
-				Reason:             "Admitted",
-				LastTransitionTime: t0,
-			}},
+			}
 		},
-	}
-	jsPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              secretJSPodName,
-			Namespace:         "ai-lab",
-			CreationTimestamp: t0,
-			Labels: map[string]string{
-				"batch.kubernetes.io/job-name":          secretJobName,
-				"jobset.sigs.k8s.io/replicatedjob-name": "worker",
-			},
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "batch/v1",
-				Kind:       "Job",
-				Name:       secretJobName,
-				Controller: ptr.To(true),
-			}},
-		},
-		Spec: corev1.PodSpec{
-			NodeName: "tpu-node-0",
-			Containers: []corev1.Container{{
-				Name:  "trainer",
-				Image: testSecretImage,
-				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{"google.com/tpu": resource.MustParse("4")},
-				},
-			}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	)
+	jsPod := testPod("ai-lab", secretJSPodName,
+		withPodCreated(t0),
+		withPodLabels(map[string]string{
+			"batch.kubernetes.io/job-name":          secretJobName,
+			"jobset.sigs.k8s.io/replicatedjob-name": "worker",
+		}),
+		withPodOwner("batch/v1", "Job", secretJobName, true),
+		withPodContainer("trainer", testSecretImage, testResList("google.com/tpu", "4")),
+		withPodRunning("tpu-node-0"),
+	)
 
-	pgWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              secretPGName,
-			Namespace:         "ai-lab",
-			CreationTimestamp: t0,
-			Annotations:       map[string]string{KueueIsGroupWorkloadAnnotation: "true"},
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "v1",
-				Kind:       "Pod",
-				Name:       secretPGPodName,
-			}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{
-			QueueName: "tpu-lq",
-			PodSets:   []kueuev1beta2.PodSet{{Name: "abcd1234", Count: 1}},
-		},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "tpu-cq"},
-			Conditions: []metav1.Condition{{
-				Type:               kueuev1beta2.WorkloadAdmitted,
-				Status:             metav1.ConditionTrue,
-				Reason:             "Admitted",
-				LastTransitionTime: t0,
-			}},
-		},
-	}
-	pgPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              secretPGPodName,
-			Namespace:         "ai-lab",
-			CreationTimestamp: t0,
-			Labels: map[string]string{
-				KueueQueueLabel:        "tpu-lq",
-				KueueManagedLabel:      "true",
-				KueuePodGroupNameLabel: secretPGName,
-			},
-			Annotations: map[string]string{
-				KueueRoleHashAnnotation: "abcd1234",
-				KueueWorkloadAnnot:      secretPGName,
-			},
-		},
-		Spec: corev1.PodSpec{
-			NodeName: "tpu-node-0",
-			Containers: []corev1.Container{{
-				Name:      "w",
-				Image:     testSecretImage,
-				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{"google.com/tpu": resource.MustParse("2")}},
-			}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	pgWl := testWorkload("ai-lab", secretPGName,
+		withWlCreated(t0),
+		withWlAnnotations(map[string]string{KueueIsGroupWorkloadAnnotation: "true"}),
+		withWlOwner("v1", "Pod", secretPGPodName, false),
+		withWlQueue("tpu-lq"),
+		withWlPodSets(kueuev1beta2.PodSet{Name: "abcd1234", Count: 1}),
+		withWlAdmitted("tpu-cq", t0),
+	)
+	pgPod := testPod("ai-lab", secretPGPodName,
+		withPodCreated(t0),
+		withPodLabels(map[string]string{
+			KueueQueueLabel:        "tpu-lq",
+			KueueManagedLabel:      "true",
+			KueuePodGroupNameLabel: secretPGName,
+		}),
+		withPodAnnotations(map[string]string{
+			KueueRoleHashAnnotation: "abcd1234",
+			KueueWorkloadAnnot:      secretPGName,
+		}),
+		withPodContainer("w", testSecretImage, testResList("google.com/tpu", "2")),
+		withPodRunning("tpu-node-0"),
+	)
 
-	deploy := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              secretDeployName,
-			Namespace:         "ai-lab",
-			CreationTimestamp: t0,
-			Labels:            map[string]string{KueueQueueLabel: "tpu-lq"},
+	deploy := testDeployment("ai-lab", secretDeployName, "tpu-lq", 1,
+		withDeployCreated(t0),
+		withDeployTemplateLabels(map[string]string{KueueQueueLabel: "tpu-lq"}),
+		withDeployReady(1, 1),
+		func(d *appsv1.Deployment) {
+			d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "srv", Image: testSecretImage}}
 		},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: ptr.To[int32](1),
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": secretDeployName}},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": secretDeployName, KueueQueueLabel: "tpu-lq"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "srv", Image: testSecretImage}}},
-			},
-		},
-		Status: appsv1.DeploymentStatus{Replicas: 1, ReadyReplicas: 1},
-	}
-	rs := &appsv1.ReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      secretRSName,
-			Namespace: "ai-lab",
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "apps/v1",
-				Kind:       "Deployment",
-				Name:       secretDeployName,
-				Controller: ptr.To(true),
-			}},
-		},
-	}
-	deployWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              secretDeployWl,
-			Namespace:         "ai-lab",
-			CreationTimestamp: t0,
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "apps/v1",
-				Kind:       "Deployment",
-				Name:       secretDeployName,
-				Controller: ptr.To(true),
-			}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{
-			QueueName: "tpu-lq",
-			PodSets:   []kueuev1beta2.PodSet{{Name: "main", Count: 1}},
-		},
-		Status: kueuev1beta2.WorkloadStatus{
-			Admission: &kueuev1beta2.Admission{ClusterQueue: "tpu-cq"},
-			Conditions: []metav1.Condition{{
-				Type:               kueuev1beta2.WorkloadAdmitted,
-				Status:             metav1.ConditionTrue,
-				Reason:             "Admitted",
-				LastTransitionTime: t0,
-			}},
-		},
-	}
-	deployPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              secretDeployPodName,
-			Namespace:         "ai-lab",
-			CreationTimestamp: t0,
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "apps/v1",
-				Kind:       "ReplicaSet",
-				Name:       secretRSName,
-				Controller: ptr.To(true),
-			}},
-		},
-		Spec: corev1.PodSpec{
-			NodeName: "tpu-node-0",
-			Containers: []corev1.Container{{
-				Name:      "srv",
-				Image:     testSecretImage,
-				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{"google.com/tpu": resource.MustParse("1")}},
-			}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	)
+	rs := testReplicaSet("ai-lab", secretRSName, secretDeployName)
+	deployWl := testWorkload("ai-lab", secretDeployWl,
+		withWlCreated(t0),
+		withWlOwner("apps/v1", "Deployment", secretDeployName, true),
+		withWlQueue("tpu-lq"),
+		withWlPodSets(kueuev1beta2.PodSet{Name: "main", Count: 1}),
+		withWlAdmitted("tpu-cq", t0),
+	)
+	deployPod := testPod("ai-lab", secretDeployPodName,
+		withPodCreated(t0),
+		withPodOwner("apps/v1", "ReplicaSet", secretRSName, true),
+		withPodContainer("srv", testSecretImage, testResList("google.com/tpu", "1")),
+		withPodRunning("tpu-node-0"),
+	)
 
-	unmanagedSysPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      unmanagedSysPodName,
-			Namespace: "kube-system",
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "apps/v1",
-				Kind:       "DaemonSet",
-				Name:       "fluentbit",
-				Controller: ptr.To(true),
-			}},
-		},
-		Spec: corev1.PodSpec{
-			NodeName: "tpu-node-0",
-			Containers: []corev1.Container{{
-				Name:      "agent",
-				Image:     testSecretImage,
-				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}},
-			}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
-	unmanagedJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: unmanagedJobName, Namespace: "ai-lab", CreationTimestamp: t0},
-		Spec:       batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: testSecretImage}}}}},
-	}
-	unmanagedJobPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      unmanagedJobPodName,
-			Namespace: "ai-lab",
-			Labels:    map[string]string{"job-name": unmanagedJobName},
-		},
-		Spec: corev1.PodSpec{
-			NodeName: "tpu-node-0",
-			Containers: []corev1.Container{{
-				Name:      "c",
-				Image:     testSecretImage,
-				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{"google.com/tpu": resource.MustParse("1")}},
-			}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	unmanagedSysPod := testPod("kube-system", unmanagedSysPodName,
+		withPodOwner("apps/v1", "DaemonSet", "fluentbit", true),
+		withPodContainer("agent", testSecretImage, testResList("cpu", "100m")),
+		withPodRunning("tpu-node-0"),
+	)
+	unmanagedJob := testJob("ai-lab", unmanagedJobName, "",
+		withJobCreated(t0),
+		func(j *batchv1.Job) { j.Spec.Template.Spec.Containers[0].Image = testSecretImage },
+	)
+	unmanagedJobPod := testPod("ai-lab", unmanagedJobPodName,
+		withPodLabels(map[string]string{"job-name": unmanagedJobName}),
+		withPodContainer("c", testSecretImage, testResList("google.com/tpu", "1")),
+		withPodRunning("tpu-node-0"),
+	)
 
 	kubeClient := kubefake.NewSimpleClientset(node, childJob, unmanagedJob, deploy, rs, jsPod, pgPod, deployPod, unmanagedSysPod, unmanagedJobPod)
 	kueueClient := kueuefake.NewSimpleClientset(jsWl, pgWl, deployWl)
 	jobsetClient := jobsetfake.NewSimpleClientset(js)
-	scraper := newTestScraper(t, Config{
+	scraper := newTestScraperWithJobSet(t, Config{
 		HashNames:       true,
 		Interval:        10 * time.Hour,
 		ExtraHashLabels: []string{"corp.io/*"},
-	}, kubeClient, kueueClient, nil)
-	scraper.jobsetClient = jobsetClient
+	}, kubeClient, kueueClient, jobsetClient, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -398,30 +217,17 @@ func TestRunStartupBarrierLinksKueuePodsAndSeparatesInfraPods(t *testing.T) {
 	}()
 
 	// Wait briefly for the synchronous startup barrier + initial ScrapeOnce to flush, then stop Run().
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if scraper.infraLog.Count() >= 6 && scraper.execTimeLog.Count() >= 3 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitFor(t, 3*time.Second, "startup infra and exec logs", func() bool {
+		return scraper.infraLog.Count() >= 6 && scraper.execTimeLog.Count() >= 3
+	})
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("Run() returned unexpected error: %v", err)
 	}
 
-	rawInfra, err := os.ReadFile(scraper.cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("read infra.json: %v", err)
-	}
-	rawWf, err := os.ReadFile(scraper.cfg.WorkflowsFile)
-	if err != nil {
-		t.Fatalf("read workflows.json: %v", err)
-	}
-	rawExec, err := os.ReadFile(scraper.cfg.ExecutionTimeFile)
-	if err != nil {
-		t.Fatalf("read execution-time.json: %v", err)
-	}
+	rawInfra := mustReadFile(t, scraper.cfg.InfraFile)
+	rawWf := mustReadFile(t, scraper.cfg.WorkflowsFile)
+	rawExec := mustReadFile(t, scraper.cfg.ExecutionTimeFile)
 
 	for name, blob := range map[string]string{
 		"infra.json":          string(rawInfra),
@@ -536,134 +342,51 @@ func TestPR28TwoPhaseT0OrderingAndReadyMarker(t *testing.T) {
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
 	kubeClient := kubefake.NewSimpleClientset(
-		&corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   "custom-ns",
-				Labels: map[string]string{"team-managed": "yes"},
-			},
-		},
-		&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
-			Data: map[string]string{
-				"controller_manager_config.yaml": `
+		testNS("custom-ns", map[string]string{"team-managed": "yes"}),
+		testKueueConfigMap(`
 apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 manageJobsWithoutQueueName: true
 managedJobsNamespaceSelector:
   matchLabels:
     team-managed: "yes"
-`,
-			},
-		},
+`),
 		// Queue-less t0 Job in custom-labeled namespace.
-		&batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "queueless-job",
-				Namespace:         "custom-ns",
-				CreationTimestamp: metav1.NewTime(t0.Add(-10 * time.Second)),
-			},
-			Spec: batchv1.JobSpec{
-				Suspend: ptr.To(false),
-				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img:1"}}},
-				},
-			},
-		},
+		testJob("custom-ns", "queueless-job", "", withJobCreated(t0.Add(-10*time.Second)), withJobSuspend(false)),
 		// Already-ungated t0 standalone Pod without queue label in custom-labeled namespace.
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "queueless-pod",
-				Namespace:         "custom-ns",
-				UID:               "uid-queueless-pod",
-				CreationTimestamp: metav1.NewTime(t0.Add(-10 * time.Second)),
-			},
-			Spec: corev1.PodSpec{
-				NodeName:   "node-0",
-				Containers: []corev1.Container{{Name: "c", Image: "img:1"}},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		},
+		testPod("custom-ns", "queueless-pod", withPodUID("uid-queueless-pod"), withPodCreated(t0.Add(-10*time.Second)), withPodRunning("node-0")),
 	)
 
 	// Worker t0 prebuilt JobSet + Admitted Workload WITHOUT OwnerReferences yet!
 	jsClient := jobsetfake.NewSimpleClientset(
-		&jobsetv1alpha2.JobSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "mk-t0-js",
-				Namespace:         "custom-ns",
-				UID:               "worker-js-uid",
-				CreationTimestamp: metav1.NewTime(t0.Add(-15 * time.Second)),
-				Labels: map[string]string{
-					KueueQueueLabel:            "lq",
-					KueueMultiKueueOriginLabel: "multikueue",
-					KueuePrebuiltWorkloadLabel: "jobset-mk-t0-js-12345",
-				},
-				Annotations: map[string]string{
-					KueueMultiKueueOriginUIDAnnotation:                   "mgr-js-uid-9999",
-					"kueue-optimizer.gke.io/true-execution-time-seconds": "120",
-					"kueue-optimizer.gke.io/missing-duration-multiplier": "2.5",
-				},
-			},
-			Spec: jobsetv1alpha2.JobSetSpec{
-				Suspend: ptr.To(false),
-				ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{
-					{
-						Name:     "workers",
-						Replicas: 1,
-						Template: batchv1.JobTemplateSpec{
-							Spec: batchv1.JobSpec{
-								Template: corev1.PodTemplateSpec{
-									Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "w", Image: "img:1"}}},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
+		testJobSet("custom-ns", "mk-t0-js", "lq",
+			withJSUID("worker-js-uid"),
+			withJSCreated(t0.Add(-15*time.Second)),
+			withJSLabels(map[string]string{
+				KueueMultiKueueOriginLabel: "multikueue",
+				KueuePrebuiltWorkloadLabel: "jobset-mk-t0-js-12345",
+			}),
+			withJSAnnotations(map[string]string{
+				KueueMultiKueueOriginUIDAnnotation:                   "mgr-js-uid-9999",
+				"kueue-optimizer.gke.io/true-execution-time-seconds": "120",
+				"kueue-optimizer.gke.io/missing-duration-multiplier": "2.5",
+			}),
+			withJSSuspend(false),
+		),
 	)
 	kueueClient := kueuefake.NewSimpleClientset(
-		&kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "jobset-mk-t0-js-12345",
-				Namespace:         "custom-ns",
-				UID:               "wl-uid-1",
-				CreationTimestamp: metav1.NewTime(t0.Add(-16 * time.Second)),
-				Labels:            map[string]string{KueueMultiKueueOriginLabel: "multikueue"},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq"},
-			Status: kueuev1beta2.WorkloadStatus{
-				Admission: &kueuev1beta2.Admission{ClusterQueue: "cq"},
-				Conditions: []metav1.Condition{
-					{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(-14 * time.Second))},
-				},
-			},
-		},
+		testWorkload("custom-ns", "jobset-mk-t0-js-12345",
+			withWlUID("wl-uid-1"),
+			withWlCreated(t0.Add(-16*time.Second)),
+			withWlLabels(map[string]string{KueueMultiKueueOriginLabel: "multikueue"}),
+			withWlQueue("lq"),
+			withWlAdmitted("cq", t0.Add(-14*time.Second)),
+		),
 	)
 
 	outDir := t.TempDir()
-	readyDir := t.TempDir()
-	readyPath := filepath.Join(readyDir, "scraper.ready")
-
-	infraLog, err := NewJSONEventLog(filepath.Join(outDir, "infra.json"))
-	if err != nil {
-		t.Fatalf("NewJSONEventLog(infra): %v", err)
-	}
-	wfLog, err := NewJSONEventLog(filepath.Join(outDir, "workflows.json"))
-	if err != nil {
-		t.Fatalf("NewJSONEventLog(wf): %v", err)
-	}
-	execLog, err := NewJSONEventLog(filepath.Join(outDir, "execution-time.json"))
-	if err != nil {
-		t.Fatalf("NewJSONEventLog(exec): %v", err)
-	}
-	t.Cleanup(func() {
-		_ = infraLog.Close()
-		_ = wfLog.Close()
-		_ = execLog.Close()
-	})
-
-	s := NewScraper(Config{
+	readyPath := filepath.Join(t.TempDir(), "scraper.ready")
+	s := newTestScraperWithJobSet(t, Config{
 		ClusterName:       "worker-01",
 		Interval:          time.Hour,
 		Duration:          40 * time.Millisecond,
@@ -671,8 +394,7 @@ managedJobsNamespaceSelector:
 		WorkflowsFile:     filepath.Join(outDir, "workflows.json"),
 		ExecutionTimeFile: filepath.Join(outDir, "execution-time.json"),
 		ReadyFile:         readyPath,
-		PauseImage:        DefaultPauseImage,
-	}, kubeClient, kueueClient, jsClient, nil, infraLog, wfLog, execLog)
+	}, kubeClient, kueueClient, jsClient, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -681,10 +403,7 @@ managedJobsNamespaceSelector:
 	}
 
 	// Verify ready marker written atomically outside OutputDir, and OutputDir has ONLY the 3 trace files.
-	readyBytes, err := os.ReadFile(readyPath)
-	if err != nil {
-		t.Fatalf("expected ReadyFile at %s: %v", readyPath, err)
-	}
+	readyBytes := mustReadFile(t, readyPath)
 	var marker map[string]any
 	if err := json.Unmarshal(readyBytes, &marker); err != nil {
 		t.Fatalf("invalid ReadyFile JSON: %v (%s)", err, readyBytes)
@@ -701,11 +420,7 @@ managedJobsNamespaceSelector:
 	}
 
 	// Verify t0 Admitted Workload event received backfilled owner, prebuiltWorkloadName, originUID, and duration hints!
-	execRaw, err := os.ReadFile(s.cfg.ExecutionTimeFile)
-	if err != nil {
-		t.Fatalf("read execution-time.json: %v", err)
-	}
-	execEvs := readJSONLines[ExecutionTimeEvent](t, execRaw)
+	execEvs := readExecEvents(t, s)
 	if len(execEvs) < 1 {
 		t.Fatalf("expected at least 1 t0 Admitted execution event, got 0")
 	}
@@ -718,12 +433,8 @@ managedJobsNamespaceSelector:
 	}
 
 	// Verify custom-label managedJobsNamespaceSelector captured queue-less t0 Job and ungated standalone Pod!
-	wfRaw, err := os.ReadFile(s.cfg.WorkflowsFile)
-	if err != nil {
-		t.Fatalf("read workflows.json: %v", err)
-	}
 	wfKinds := map[string]bool{}
-	for _, ev := range readJSONLines[WorkflowEvent](t, wfRaw) {
+	for _, ev := range readWorkflowEvents(t, s) {
 		wfKinds[ev.Payload.ObjectKind+"/"+ev.Payload.Name] = true
 	}
 	if !wfKinds["Job/queueless-job"] || !wfKinds["Pod/queueless-pod"] || !wfKinds["JobSet/mk-t0-js"] {

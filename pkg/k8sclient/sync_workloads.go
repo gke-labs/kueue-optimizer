@@ -16,13 +16,13 @@ package k8sclient
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"sort"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // PreAdmittedWorkload pairs a Kueue Workload object manifest with its /status payload.
@@ -74,21 +74,20 @@ func (c *ChamberClient) WaitForPodsRunning(
 			readyKeys := make(map[[2]string]struct{}, len(target))
 			var failedPods []string
 			for _, it := range items {
-				meta, _ := it["metadata"].(map[string]any)
-				ns := stringFromAny(meta["namespace"])
+				ns := schema.MetaNamespace(it)
 				if ns == "" {
 					ns = "default"
 				}
-				pKey := [2]string{ns, stringFromAny(meta["name"])}
+				pKey := [2]string{ns, schema.MetaName(it)}
 				if _, wanted := target[pKey]; !wanted {
 					continue
 				}
-				st := mapOrNil(it["status"])
-				phase := stringFromAny(st["phase"])
+				st := schema.AsMap(it["status"])
+				phase := schema.AsString(st["phase"])
 				switch phase {
 				case "Failed":
-					reason := stringFromAny(st["reason"])
-					msg := stringFromAny(st["message"])
+					reason := schema.AsString(st["reason"])
+					msg := schema.AsString(st["message"])
 					detail := ""
 					if reason != "" || msg != "" {
 						detail = fmt.Sprintf(" (%s: %s)", reason, msg)
@@ -97,7 +96,7 @@ func (c *ChamberClient) WaitForPodsRunning(
 				case "Succeeded":
 					readyKeys[pKey] = struct{}{}
 				case "Running":
-					if !requireReady || hasConditionStatus(it, "Ready", "True") {
+					if !requireReady || schema.HasConditionTrue(it, "Ready") {
 						readyKeys[pKey] = struct{}{}
 					}
 				}
@@ -124,7 +123,7 @@ func (c *ChamberClient) WaitForPodsRunning(
 		if time.Now().After(deadline) {
 			break
 		}
-		if err := sleepWithContext(ctx, step); err != nil {
+		if err := schema.SleepContext(ctx, step); err != nil {
 			return err
 		}
 	}
@@ -158,13 +157,12 @@ func (c *ChamberClient) ApplyPreAdmittedWorkload(ctx context.Context, wlDoc, sta
 	if err := c.SSAApplyDoc(ctx, wlDoc, ""); err != nil {
 		return err
 	}
-	meta, _ := wlDoc["metadata"].(map[string]any)
-	ns := strings.TrimSpace(stringFromAny(meta["namespace"]))
+	ns := strings.TrimSpace(schema.MetaNamespace(wlDoc))
 	if ns == "" {
 		ns = c.WorkloadNamespace()
 	}
-	name := strings.TrimSpace(stringFromAny(meta["name"]))
-	apiVersion := strings.TrimSpace(stringFromAny(wlDoc["apiVersion"]))
+	name := strings.TrimSpace(schema.MetaName(wlDoc))
+	apiVersion := strings.TrimSpace(schema.AsString(wlDoc["apiVersion"]))
 	if apiVersion == "" {
 		apiVersion = "kueue.x-k8s.io/v1beta2"
 	}
@@ -189,14 +187,9 @@ func (c *ChamberClient) ApplyPreAdmittedWorkloadsParallel(ctx context.Context, i
 	if limit <= 0 {
 		limit = defaultChamberParallelWorkers
 	}
-	return runBounded(ctx, items, limit, func(it PreAdmittedWorkload) error {
+	return schema.RunBounded(ctx, items, limit, func(ctx context.Context, it PreAdmittedWorkload) error {
 		return c.ApplyPreAdmittedWorkload(ctx, it.Workload, it.Status)
 	})
-}
-
-func mapOrNil(v any) map[string]any {
-	m, _ := v.(map[string]any)
-	return m
 }
 
 func cloneMapOrEmpty(v any) map[string]any {
@@ -224,29 +217,6 @@ func isSubsetPair(sub, sup map[[2]string]struct{}) bool {
 	return true
 }
 
-func sortedMapKeys(m map[string]struct{}) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func sortedPairKeys(m map[[2]string]struct{}) [][2]string {
-	out := make([][2]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i][0] != out[j][0] {
-			return out[i][0] < out[j][0]
-		}
-		return out[i][1] < out[j][1]
-	})
-	return out
-}
-
 func sortedPairKeysMap[V any](m map[[2]string]V) [][2]string {
 	out := make([][2]string, 0, len(m))
 	for k := range m {
@@ -259,59 +229,4 @@ func sortedPairKeysMap[V any](m map[[2]string]V) [][2]string {
 		return out[i][1] < out[j][1]
 	})
 	return out
-}
-
-func runBounded[T any](ctx context.Context, items []T, maxWorkers int, fn func(T) error) error {
-	if len(items) == 0 {
-		return nil
-	}
-	if maxWorkers <= 1 || len(items) == 1 {
-		var errs []error
-		for _, item := range items {
-			if err := ctx.Err(); err != nil {
-				errs = append(errs, err)
-				break
-			}
-			if err := fn(item); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		return errors.Join(errs...)
-	}
-	workers := maxWorkers
-	if workers > len(items) {
-		workers = len(items)
-	}
-	ch := make(chan T, len(items))
-	for _, item := range items {
-		ch <- item
-	}
-	close(ch)
-
-	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		errs []error
-	)
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for item := range ch {
-				if err := ctx.Err(); err != nil {
-					mu.Lock()
-					errs = append(errs, err)
-					mu.Unlock()
-					return
-				}
-				if err := fn(item); err != nil {
-					mu.Lock()
-					errs = append(errs, err)
-					mu.Unlock()
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	return errors.Join(errs...)
 }

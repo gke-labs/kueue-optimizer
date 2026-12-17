@@ -113,33 +113,35 @@ func SanitizeWorkflowObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHas
 	meta.OwnerReferences = SanitizeOwnerReferences(meta.OwnerReferences, hasher)
 }
 
+func scrubSecurityContextFields(
+	seccomp **corev1.SeccompProfile,
+	appArmor **corev1.AppArmorProfile,
+	seLinux **corev1.SELinuxOptions,
+	windows **corev1.WindowsSecurityContextOptions,
+) {
+	if *seccomp != nil && ((*seccomp).Type == corev1.SeccompProfileTypeLocalhost || (*seccomp).LocalhostProfile != nil) {
+		*seccomp = nil
+	}
+	if *appArmor != nil && ((*appArmor).Type == corev1.AppArmorProfileTypeLocalhost || (*appArmor).LocalhostProfile != nil) {
+		*appArmor = nil
+	}
+	*seLinux = nil
+	*windows = nil
+}
+
 func sanitizePodSecurityContext(sc *corev1.PodSecurityContext) {
 	if sc == nil {
 		return
 	}
-	if sc.SeccompProfile != nil && (sc.SeccompProfile.Type == corev1.SeccompProfileTypeLocalhost || sc.SeccompProfile.LocalhostProfile != nil) {
-		sc.SeccompProfile = nil
-	}
-	if sc.AppArmorProfile != nil && (sc.AppArmorProfile.Type == corev1.AppArmorProfileTypeLocalhost || sc.AppArmorProfile.LocalhostProfile != nil) {
-		sc.AppArmorProfile = nil
-	}
-	sc.SELinuxOptions = nil
+	scrubSecurityContextFields(&sc.SeccompProfile, &sc.AppArmorProfile, &sc.SELinuxOptions, &sc.WindowsOptions)
 	sc.Sysctls = nil
-	sc.WindowsOptions = nil
 }
 
 func sanitizeContainerSecurityContext(sc *corev1.SecurityContext) {
 	if sc == nil {
 		return
 	}
-	if sc.SeccompProfile != nil && (sc.SeccompProfile.Type == corev1.SeccompProfileTypeLocalhost || sc.SeccompProfile.LocalhostProfile != nil) {
-		sc.SeccompProfile = nil
-	}
-	if sc.AppArmorProfile != nil && (sc.AppArmorProfile.Type == corev1.AppArmorProfileTypeLocalhost || sc.AppArmorProfile.LocalhostProfile != nil) {
-		sc.AppArmorProfile = nil
-	}
-	sc.SELinuxOptions = nil
-	sc.WindowsOptions = nil
+	scrubSecurityContextFields(&sc.SeccompProfile, &sc.AppArmorProfile, &sc.SELinuxOptions, &sc.WindowsOptions)
 }
 
 // SanitizePodSpec strips business-specific fields and hashes sensitive label selectors, tolerations, and container names in a PodSpec:
@@ -243,26 +245,10 @@ func sanitizeContainer(c *corev1.Container, pauseImage string, hasher SensitiveD
 }
 
 func sanitizeEphemeralContainer(c *corev1.EphemeralContainer, pauseImage string, hasher SensitiveDataHasher) {
-	c.Name = hasher.HashName(c.Name)
+	sanitizeContainer((*corev1.Container)(&c.EphemeralContainerCommon), pauseImage, hasher)
 	if c.TargetContainerName != "" {
 		c.TargetContainerName = hasher.HashName(c.TargetContainerName)
 	}
-	c.Image = pauseImage
-	c.Command = nil
-	c.Args = nil
-	c.WorkingDir = ""
-	c.Ports = nil
-	c.TerminationMessagePath = ""
-	c.Resources.Claims = nil
-	c.Env = nil
-	c.EnvFrom = nil
-	c.VolumeMounts = nil
-	c.VolumeDevices = nil
-	c.LivenessProbe = nil
-	c.ReadinessProbe = nil
-	c.StartupProbe = nil
-	c.Lifecycle = nil
-	sanitizeContainerSecurityContext(c.SecurityContext)
 }
 
 func sanitizePodTemplateSpec(tpl *corev1.PodTemplateSpec, pauseImage string, hasher SensitiveDataHasher, stripLongRunning bool) {

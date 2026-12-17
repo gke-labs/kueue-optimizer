@@ -115,21 +115,12 @@ func buildWorkflowObject(p workflowObjectParams) common.OrderedObj {
 		common.K("annotations", topAnns),
 	)
 
-	podSpec := common.Obj(
-		common.K("restartPolicy", "Never"),
-		common.K("tolerations", []common.OrderedObj{common.KWOKFakeToleration()}),
-		common.K("nodeSelector", common.Obj(common.K(AccelNodeLabel, p.accelLabel))),
-		common.K("containers", []common.OrderedObj{
-			common.Obj(
-				common.K("name", "worker"),
-				common.K("image", "registry.k8s.io/pause:3.10"),
-				common.K("resources", common.Obj(
-					common.K("requests", podRequests()),
-					common.K("limits", podRequests()),
-				)),
-			),
-		}),
-	)
+	podSpec := common.MakeKWOKPodSpec(common.PodSpecOptions{
+		RestartPolicy: "Never",
+		NodeSelector:  common.Obj(common.K(AccelNodeLabel, p.accelLabel)),
+		ContainerName: "worker",
+		Resources:     podRequests(),
+	})
 
 	if p.objectKind == "Pod" {
 		labels.Set("kueue.x-k8s.io/managed", "true")

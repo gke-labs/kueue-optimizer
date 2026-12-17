@@ -293,23 +293,11 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 		switch rawOwnerKind {
 		case "Deployment":
 			if !staleDeploymentWl {
-				wlMap := s.deploymentWlStates[ownerKey]
-				if wlMap == nil {
-					wlMap = make(map[string]WorkloadState)
-					s.deploymentWlStates[ownerKey] = wlMap
-				}
-				wlMap[wl.Name] = thisWlState
-				s.recomputeDeploymentOwnerStateLocked(ownerKey)
+				s.setGroupWorkloadStateLocked(s.deploymentWlStates, ownerKey, wl.Name, thisWlState)
 			}
 		case "LeaderWorkerSet":
 			if !staleLWSWl && !supersededSliceWl {
-				wlMap := s.lwsWlStates[ownerKey]
-				if wlMap == nil {
-					wlMap = make(map[string]WorkloadState)
-					s.lwsWlStates[ownerKey] = wlMap
-				}
-				wlMap[wl.Name] = thisWlState
-				s.recomputeGroupOwnerStateLocked(s.lwsWlStates, ownerKey)
+				s.setGroupWorkloadStateLocked(s.lwsWlStates, ownerKey, wl.Name, thisWlState)
 			}
 		default:
 			if !supersededSliceWl {

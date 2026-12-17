@@ -17,13 +17,10 @@ package main
 import (
 	"context"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 )
@@ -84,11 +81,7 @@ func TestTombstonePruningAndAbsentDeletedPodEviction(t *testing.T) {
 		s.mu.Unlock()
 
 		// Deleting one more pod at t0+10m pushes len(deletedPods) > tombstonePruneThreshold and triggers pruning.
-		freshPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "fresh-del", Namespace: "ai-lab", UID: "u-fresh", ResourceVersion: "9999"},
-			Spec:       corev1.PodSpec{NodeName: "n1"},
-			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-		}
+		freshPod := testPod("ai-lab", "fresh-del", withPodUID("u-fresh"), withPodRV("9999"), withPodRunning("n1"))
 		s.handlePodWatchEventAt(watch.Deleted, freshPod, t0.Add(10*time.Minute), false)
 
 		s.mu.Lock()
@@ -105,11 +98,7 @@ func TestTombstonePruningAndAbsentDeletedPodEviction(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
 		s.tombstoneRetention = 5 * time.Minute
 
-		podRunning := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "term-pod", Namespace: "ai-lab", UID: "uid-term", ResourceVersion: "10"},
-			Spec:       corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{Name: "c", Image: "pause:3.10"}}},
-			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-		}
+		podRunning := testPod("ai-lab", "term-pod", withPodUID("uid-term"), withPodRV("10"), withPodRunning("n1"))
 		podSucceeded := podRunning.DeepCopy()
 		podSucceeded.ResourceVersion = "20"
 		podSucceeded.Status.Phase = corev1.PodSucceeded
@@ -159,13 +148,9 @@ func TestTombstonePruningAndAbsentDeletedPodEviction(t *testing.T) {
 		}
 
 		// 6. Exactly [New, Deleted] emitted in infra.json (no duplicate Deleted).
-		rawInfra, err := os.ReadFile(s.cfg.InfraFile)
-		if err != nil {
-			t.Fatalf("read infra.json: %v", err)
-		}
-		evs := readJSONLines[InfraEvent](t, rawInfra)
+		evs := readInfraEvents(t, s)
 		if len(evs) != 2 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted {
-			t.Fatalf("expected strictly [New, Deleted], got %d events:\n%s", len(evs), string(rawInfra))
+			t.Fatalf("expected strictly [New, Deleted], got %d events: %+v", len(evs), evs)
 		}
 	})
 }
@@ -243,19 +228,7 @@ func TestIsSnapshotStaleRVPrecedenceAndStaleUIDRejection(t *testing.T) {
 
 	t.Run("stale older-UID Pod snapshot is rejected after newer-UID tombstone or active replacement", func(t *testing.T) {
 		mkPod := func(uid, rv string) *corev1.Pod {
-			return &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            "worker-0",
-					Namespace:       "ai-lab",
-					UID:             k8stypes.UID(uid),
-					ResourceVersion: rv,
-				},
-				Spec: corev1.PodSpec{
-					NodeName:   "n1",
-					Containers: []corev1.Container{{Name: "c", Image: "pause:3.10"}},
-				},
-				Status: corev1.PodStatus{Phase: corev1.PodRunning},
-			}
+			return testPod("ai-lab", "worker-0", withPodUID(uid), withPodRV(rv), withPodRunning("n1"))
 		}
 
 		s := newTestScraper(t, Config{}, nil, nil, nil)
@@ -278,14 +251,10 @@ func TestIsSnapshotStaleRVPrecedenceAndStaleUIDRejection(t *testing.T) {
 		// 4. Stale snapshot (RV=10) carrying older uid-1 arrives after uid-2 tombstone -> must NOT resurrect uid-1!
 		s.scrapeScheduledAndRunningPodsWithSnapshot(context.Background(), t0.Add(2*time.Second), t0.Add(2*time.Second), 10, []corev1.Pod{*p1})
 
-		rawInfra, err := os.ReadFile(s.cfg.InfraFile)
-		if err != nil {
-			t.Fatalf("read infra.json: %v", err)
-		}
-		evs := readJSONLines[InfraEvent](t, rawInfra)
+		evs := readInfraEvents(t, s)
 		wantTypes := []EventType{EventNew, EventDeleted, EventNew, EventDeleted}
 		if len(evs) != len(wantTypes) {
-			t.Fatalf("expected strictly 4 events [New(1), Deleted(1), New(2), Deleted(2)], got %d:\n%s", len(evs), string(rawInfra))
+			t.Fatalf("expected strictly 4 events [New(1), Deleted(1), New(2), Deleted(2)], got %d: %+v", len(evs), evs)
 		}
 		for i, want := range wantTypes {
 			if evs[i].EventType != want {
@@ -300,36 +269,12 @@ func TestStaleTerminalPodSnapshotDoesNotDeleteNewerSameNamePod(t *testing.T) {
 	s := newTestScraper(t, Config{}, nil, nil, nil)
 
 	// 1. Newer live incarnation uid-new is already tracked at RV=12 via real-time Pod watch.
-	liveNew := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "worker-0",
-			Namespace:       "ai-lab",
-			UID:             "uid-new",
-			ResourceVersion: "12",
-		},
-		Spec:   corev1.PodSpec{NodeName: "node-2"},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	liveNew := testPod("ai-lab", "worker-0", withPodUID("uid-new"), withPodRV("12"), withPodRunning("node-2"))
 	s.handlePodWatchEventAt(watch.Added, liveNew, t0.Add(2*time.Second), false)
 
 	// 2. Older Pods().List() (listRV=10) observed the terminated old incarnation uid-old.
-	oldTerm := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "worker-0",
-			Namespace:       "ai-lab",
-			UID:             "uid-old",
-			ResourceVersion: "10",
-		},
-		Spec:   corev1.PodSpec{NodeName: "node-1"},
-		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
-	}
-	s.scrapeScheduledAndRunningPodsWithSnapshot(
-		context.Background(),
-		t0.Add(3*time.Second),
-		t0,
-		10,
-		[]corev1.Pod{*oldTerm},
-	)
+	oldTerm := testPod("ai-lab", "worker-0", withPodUID("uid-old"), withPodRV("10"), withPodRunning("node-1"), withPodPhase(corev1.PodSucceeded))
+	s.scrapeScheduledAndRunningPodsWithSnapshot(context.Background(), t0.Add(3*time.Second), t0, 10, []corev1.Pod{*oldTerm})
 
 	s.mu.Lock()
 	st := s.podStates["ai-lab/worker-0"]
@@ -337,11 +282,7 @@ func TestStaleTerminalPodSnapshotDoesNotDeleteNewerSameNamePod(t *testing.T) {
 	if st == nil || st.deleted || st.uid != "uid-new" || st.lastRV != 12 {
 		t.Fatalf("stale terminal Pod snapshot clobbered live uid-new: st=%+v", st)
 	}
-	infraBytes, err := os.ReadFile(s.cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("read infra file: %v", err)
-	}
-	for _, ev := range readJSONLines[InfraEvent](t, infraBytes) {
+	for _, ev := range readInfraEvents(t, s) {
 		if ev.EventType == EventDeleted {
 			t.Fatalf("unexpected EventDeleted emitted for live uid-new from stale terminal snapshot: %+v", ev)
 		}
@@ -353,25 +294,12 @@ func TestPR28R2DelayedPodOldUIDGuards(t *testing.T) {
 
 	// Scenario A: podV1 -> Succeeded -> recreated podV2 -> delayed watch.Deleted(podV1) must NOT wipe podV2.
 	s := newTestScraper(t, Config{}, nil, nil, nil)
-	mkPod := func(uid k8stypes.UID, phase corev1.PodPhase, node string, gated bool) *corev1.Pod {
-		p := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "web-0",
-				Namespace:         "ai-lab",
-				UID:               uid,
-				CreationTimestamp: metav1.NewTime(t0),
-				Labels:            map[string]string{KueueQueueLabel: "lq-a"},
-			},
-			Spec: corev1.PodSpec{
-				NodeName:   node,
-				Containers: []corev1.Container{{Name: "c", Image: "img:1"}},
-			},
-			Status: corev1.PodStatus{Phase: phase},
-		}
+	mkPod := func(uid string, phase corev1.PodPhase, node string, gated bool) *corev1.Pod {
+		opts := []func(*corev1.Pod){withPodUID(uid), withPodCreated(t0), withPodQueue("lq-a"), withPodRunning(node), withPodPhase(phase)}
 		if gated {
-			p.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}}
+			opts = append(opts, withPodGated())
 		}
-		return p
+		return testPod("ai-lab", "web-0", opts...)
 	}
 	s.handlePodWatchEventAt(watch.Added, mkPod("uid-v1", corev1.PodRunning, "node-0", false), t0, false)
 	s.handlePodWatchEventAt(watch.Modified, mkPod("uid-v1", corev1.PodSucceeded, "node-0", false), t0.Add(2*time.Second), false)
@@ -405,7 +333,7 @@ func TestPR28R2DelayedPodOldUIDGuards(t *testing.T) {
 	if !wfOK || wfSt.rawUID != "uid-v2" {
 		t.Fatalf("expected active workflowStates to retain uid-v2 after delayed uid-v1 delete, got ok=%v st=%+v", wfOK, wfSt)
 	}
-	infraEvs := readJSONLines[InfraEvent](t, mustReadFile(t, s.cfg.InfraFile))
+	infraEvs := readInfraEvents(t, s)
 	var newCount, delCount int
 	for _, ev := range infraEvs {
 		switch ev.EventType {
@@ -432,7 +360,7 @@ func TestPR28R2DelayedPodOldUIDGuards(t *testing.T) {
 	if !ok2 || st2.deleted || st2.uid != "uid-B" {
 		t.Fatalf("expected active podStates to retain uid-B after delayed uid-A delete, got ok=%v st=%+v", ok2, st2)
 	}
-	infraEvs2 := readJSONLines[InfraEvent](t, mustReadFile(t, s2.cfg.InfraFile))
+	infraEvs2 := readInfraEvents(t, s2)
 	var delCount2 int
 	for _, ev := range infraEvs2 {
 		if ev.EventType == EventDeleted {
@@ -453,29 +381,11 @@ func TestStalePodWatchDeletedDoesNotClobberNewerSameNamePod(t *testing.T) {
 	s := newTestScraper(t, Config{}, nil, nil, nil)
 
 	// 1. Newer live incarnation uid-new is active in s.podStates at RV=20.
-	liveNew := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "worker-0",
-			Namespace:       "ai-lab",
-			UID:             "uid-new",
-			ResourceVersion: "20",
-		},
-		Spec:   corev1.PodSpec{NodeName: "node-2"},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	liveNew := testPod("ai-lab", "worker-0", withPodUID("uid-new"), withPodRV("20"), withPodRunning("node-2"))
 	s.handlePodWatchEventAt(watch.Added, liveNew, t0.Add(2*time.Second), false)
 
 	// 2. Delayed watch.Deleted arrives for old incarnation uid-old (RV=15).
-	oldDeleted := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "worker-0",
-			Namespace:       "ai-lab",
-			UID:             "uid-old",
-			ResourceVersion: "15",
-		},
-		Spec:   corev1.PodSpec{NodeName: "node-1"},
-		Status: corev1.PodStatus{Phase: corev1.PodFailed},
-	}
+	oldDeleted := testPod("ai-lab", "worker-0", withPodUID("uid-old"), withPodRV("15"), withPodRunning("node-1"), withPodPhase(corev1.PodFailed))
 	s.handlePodWatchEventAt(watch.Deleted, oldDeleted, t0.Add(3*time.Second), false)
 
 	s.mu.Lock()
@@ -488,11 +398,7 @@ func TestStalePodWatchDeletedDoesNotClobberNewerSameNamePod(t *testing.T) {
 	if hasTomb {
 		t.Fatalf("delayed watch.Deleted for uid-old should not write deletedPods tombstone over active uid-new")
 	}
-	infraBytes, err := os.ReadFile(s.cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("read infra file: %v", err)
-	}
-	for _, ev := range readJSONLines[InfraEvent](t, infraBytes) {
+	for _, ev := range readInfraEvents(t, s) {
 		if ev.EventType == EventDeleted {
 			t.Fatalf("unexpected EventDeleted emitted for uid-new on stale uid-old watch.Deleted: %+v", ev)
 		}

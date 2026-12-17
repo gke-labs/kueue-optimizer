@@ -147,45 +147,8 @@ func syncPodServiceAccountMounts(workerSpec, mgrPodDoc map[string]any) {
 			}
 		}
 	}
-	var mVols []map[string]any
-	for _, rawV := range asSlice(mSpec["volumes"]) {
-		if v := asMap(rawV); v != nil {
-			mVols = append(mVols, v)
-		}
-	}
-	if len(mVols) > 0 {
-		var wVols []map[string]any
-		for _, rawV := range asSlice(workerSpec["volumes"]) {
-			if v := asMap(rawV); v != nil {
-				wVols = append(wVols, v)
-			}
-		}
-		if len(wVols) == 0 {
-			cp := make([]any, len(mVols))
-			for i, v := range mVols {
-				cp[i] = deepCopyMap(v)
-			}
-			workerSpec["volumes"] = cp
-		} else {
-			var mSAVols []map[string]any
-			for _, v := range mVols {
-				if strings.HasPrefix(asString(v["name"]), "kube-api-access-") {
-					mSAVols = append(mSAVols, v)
-				}
-			}
-			if len(mSAVols) > 0 {
-				var kept []any
-				for _, v := range wVols {
-					if !strings.HasPrefix(asString(v["name"]), "kube-api-access-") {
-						kept = append(kept, v)
-					}
-				}
-				for _, v := range mSAVols {
-					kept = append(kept, deepCopyMap(v))
-				}
-				workerSpec["volumes"] = kept
-			}
-		}
+	if merged, ok := mergeKubeAPIAccessNamedEntries(workerSpec["volumes"], mSpec["volumes"]); ok {
+		workerSpec["volumes"] = merged
 	}
 	for _, cField := range []string{"containers", "initContainers"} {
 		mgrContainers := make(map[string]map[string]any)
@@ -203,47 +166,53 @@ func syncPodServiceAccountMounts(workerSpec, mgrPodDoc map[string]any) {
 			if mc == nil {
 				continue
 			}
-			var mMounts []map[string]any
-			for _, rawM := range asSlice(mc["volumeMounts"]) {
-				if m := asMap(rawM); m != nil {
-					mMounts = append(mMounts, m)
-				}
-			}
-			if len(mMounts) == 0 {
-				continue
-			}
-			var wMounts []map[string]any
-			for _, rawM := range asSlice(wc["volumeMounts"]) {
-				if m := asMap(rawM); m != nil {
-					wMounts = append(wMounts, m)
-				}
-			}
-			if len(wMounts) == 0 {
-				cp := make([]any, len(mMounts))
-				for i, m := range mMounts {
-					cp[i] = deepCopyMap(m)
-				}
-				wc["volumeMounts"] = cp
-			} else {
-				var mSAMounts []map[string]any
-				for _, m := range mMounts {
-					if strings.HasPrefix(asString(m["name"]), "kube-api-access-") {
-						mSAMounts = append(mSAMounts, m)
-					}
-				}
-				if len(mSAMounts) > 0 {
-					var kept []any
-					for _, m := range wMounts {
-						if !strings.HasPrefix(asString(m["name"]), "kube-api-access-") {
-							kept = append(kept, m)
-						}
-					}
-					for _, m := range mSAMounts {
-						kept = append(kept, deepCopyMap(m))
-					}
-					wc["volumeMounts"] = kept
-				}
+			if merged, ok := mergeKubeAPIAccessNamedEntries(wc["volumeMounts"], mc["volumeMounts"]); ok {
+				wc["volumeMounts"] = merged
 			}
 		}
 	}
+}
+
+func mergeKubeAPIAccessNamedEntries(dstRaw, srcRaw any) ([]any, bool) {
+	var srcItems []map[string]any
+	for _, raw := range asSlice(srcRaw) {
+		if m := asMap(raw); m != nil {
+			srcItems = append(srcItems, m)
+		}
+	}
+	if len(srcItems) == 0 {
+		return nil, false
+	}
+	var dstItems []map[string]any
+	for _, raw := range asSlice(dstRaw) {
+		if m := asMap(raw); m != nil {
+			dstItems = append(dstItems, m)
+		}
+	}
+	if len(dstItems) == 0 {
+		cp := make([]any, len(srcItems))
+		for i, m := range srcItems {
+			cp[i] = deepCopyMap(m)
+		}
+		return cp, true
+	}
+	var srcSA []map[string]any
+	for _, m := range srcItems {
+		if strings.HasPrefix(asString(m["name"]), "kube-api-access-") {
+			srcSA = append(srcSA, m)
+		}
+	}
+	if len(srcSA) == 0 {
+		return nil, false
+	}
+	var kept []any
+	for _, m := range dstItems {
+		if !strings.HasPrefix(asString(m["name"]), "kube-api-access-") {
+			kept = append(kept, m)
+		}
+	}
+	for _, m := range srcSA {
+		kept = append(kept, deepCopyMap(m))
+	}
+	return kept, true
 }

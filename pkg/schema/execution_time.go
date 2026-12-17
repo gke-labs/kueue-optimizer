@@ -287,17 +287,17 @@ func applyExecutionPayloadMetadata(info *WorkloadExecutionInfo, pl map[string]an
 	if mm, ok := asFloat(pl["missingDurationMultiplier"]); ok && mm > 1.0 {
 		info.MissingDurationMultiplier = &mm
 	}
-	if unhealthyRaw, ok := asAnySlice(pl["unhealthyNodes"]); ok {
+	if unhealthyRaw := AsSlice(pl["unhealthyNodes"]); len(unhealthyRaw) > 0 {
 		for _, un := range unhealthyRaw {
 			if unS := strings.TrimSpace(asString(un)); unS != "" && !slices.Contains(info.UnhealthyNodes, unS) {
 				info.UnhealthyNodes = append(info.UnhealthyNodes, unS)
 			}
 		}
 	}
-	if psaRaw, ok := asAnySlice(pl["podSetAssignments"]); ok && len(psaRaw) > 0 {
+	if psaRaw := AsSlice(pl["podSetAssignments"]); len(psaRaw) > 0 {
 		copied := make([]map[string]any, 0, len(psaRaw))
 		for _, item := range psaRaw {
-			if m := asMap(item); m != nil {
+			if m := AsMap(item); m != nil {
 				copied = append(copied, maps.Clone(m))
 			}
 		}
@@ -365,7 +365,7 @@ func IndexExecutionTimes(executionTimePath string, missingOK, strictTimestamps b
 			}
 		}
 
-		pl := asMap(ev["payload"])
+		pl := AsMap(ev["payload"])
 		wlName := asString(pl["workloadName"])
 		ns := asString(pl["namespace"])
 		if ns == "" {

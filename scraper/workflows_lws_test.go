@@ -16,12 +16,10 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/utils/ptr"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -32,60 +30,27 @@ func TestLeaderWorkerSetMultiGroupAggregateWorkloadState(t *testing.T) {
 	t0 := time.Date(2026, 11, 25, 8, 30, 0, 0, time.UTC)
 
 	mkGroupWl := func(name string, admitted, quotaReserved bool) *kueuev1beta2.Workload {
-		var conds []metav1.Condition
+		opts := []func(*kueuev1beta2.Workload){
+			withWlCreated(t0),
+			withWlAnnotations(map[string]string{
+				KueueIsGroupWorkloadAnnotation: "true",
+				KueueJobOwnerGVKAnnotation:     "leaderworkerset.x-k8s.io/v1, Kind=LeaderWorkerSet",
+				KueueJobOwnerNameAnnotation:    "serve",
+			}),
+			withWlOwner("leaderworkerset.x-k8s.io/v1", "LeaderWorkerSet", "serve", false),
+			withWlQueue("lq-main"),
+		}
 		if admitted {
-			conds = append(conds, metav1.Condition{
-				Type:               kueuev1beta2.WorkloadAdmitted,
-				Status:             metav1.ConditionTrue,
-				Reason:             "Admitted",
-				LastTransitionTime: metav1.NewTime(t0),
-			})
+			opts = append(opts, withWlAdmitted("", t0))
 		}
 		if quotaReserved {
-			conds = append(conds, metav1.Condition{
-				Type:               kueuev1beta2.WorkloadQuotaReserved,
-				Status:             metav1.ConditionTrue,
-				Reason:             "QuotaReserved",
-				LastTransitionTime: metav1.NewTime(t0),
-			})
+			opts = append(opts, withWlCond(kueuev1beta2.WorkloadQuotaReserved, metav1.ConditionTrue, "QuotaReserved", t0))
 		}
-		return &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              name,
-				Namespace:         "ai-lab",
-				CreationTimestamp: metav1.NewTime(t0),
-				Annotations: map[string]string{
-					KueueIsGroupWorkloadAnnotation: "true",
-					KueueJobOwnerGVKAnnotation:     "leaderworkerset.x-k8s.io/v1, Kind=LeaderWorkerSet",
-					KueueJobOwnerNameAnnotation:    "serve",
-				},
-				OwnerReferences: []metav1.OwnerReference{
-					{APIVersion: "leaderworkerset.x-k8s.io/v1", Kind: "LeaderWorkerSet", Name: "serve"},
-				},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-main"},
-			Status: kueuev1beta2.WorkloadStatus{
-				Conditions: conds,
-			},
-		}
+		return testWorkload("ai-lab", name, opts...)
 	}
 
 	mkLWS := func(ready, replicas int32) *leaderworkersetv1.LeaderWorkerSet {
-		return &leaderworkersetv1.LeaderWorkerSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "serve",
-				Namespace:         "ai-lab",
-				CreationTimestamp: metav1.NewTime(t0),
-				Labels:            map[string]string{KueueQueueLabel: "lq-main"},
-			},
-			Spec: leaderworkersetv1.LeaderWorkerSetSpec{
-				Replicas: ptr.To(replicas),
-			},
-			Status: leaderworkersetv1.LeaderWorkerSetStatus{
-				Replicas:      replicas,
-				ReadyReplicas: ready,
-			},
-		}
+		return testLWS("ai-lab", "serve", "lq-main", replicas, withLWSCreated(t0), withLWSReady(replicas, ready))
 	}
 
 	tests := []struct {
@@ -142,11 +107,7 @@ func TestLeaderWorkerSetMultiGroupAggregateWorkloadState(t *testing.T) {
 
 			s.handleLeaderWorkerSetWatchEventAt(watch.Added, mkLWS(tc.readyReplicas, 2), t0.Add(3*time.Second))
 
-			rawWf, err := os.ReadFile(s.cfg.WorkflowsFile)
-			if err != nil {
-				t.Fatalf("read workflows.json: %v", err)
-			}
-			evs := readJSONLines[WorkflowEvent](t, rawWf)
+			evs := readWorkflowEvents(t, s)
 			if len(evs) != 1 || evs[0].EventType != EventNew {
 				t.Fatalf("expected 1 New LWS event, got %+v", evs)
 			}
@@ -161,44 +122,27 @@ func TestLeaderWorkerSetRejectsStaleOwnerNotFoundAfterDeletion(t *testing.T) {
 	t0 := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 
 	mkLWS := func() *leaderworkersetv1.LeaderWorkerSet {
-		return &leaderworkersetv1.LeaderWorkerSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "serve",
-				Namespace:         "ai-lab",
-				CreationTimestamp: metav1.NewTime(t0),
-				Labels:            map[string]string{KueueQueueLabel: "lq-main"},
-			},
-			Spec:   leaderworkersetv1.LeaderWorkerSetSpec{Replicas: ptr.To[int32](1)},
-			Status: leaderworkersetv1.LeaderWorkerSetStatus{Replicas: 1, ReadyReplicas: 1},
-		}
+		return testLWS("ai-lab", "serve", "lq-main", 1, withLWSCreated(t0), withLWSReady(1, 1))
 	}
 	mkLWSWl := func(name string, conds ...metav1.Condition) *kueuev1beta2.Workload {
-		return &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              name,
-				Namespace:         "ai-lab",
-				CreationTimestamp: metav1.NewTime(t0),
-				Annotations: map[string]string{
-					KueueIsGroupWorkloadAnnotation: "true",
-					KueueJobOwnerGVKAnnotation:     "leaderworkerset.x-k8s.io/v1, Kind=LeaderWorkerSet",
-					KueueJobOwnerNameAnnotation:    "serve",
-				},
-				OwnerReferences: []metav1.OwnerReference{
-					{APIVersion: "leaderworkerset.x-k8s.io/v1", Kind: "LeaderWorkerSet", Name: "serve"},
-				},
-			},
-			Spec:   kueuev1beta2.WorkloadSpec{QueueName: "lq-main"},
-			Status: kueuev1beta2.WorkloadStatus{Conditions: conds},
-		}
+		return testWorkload("ai-lab", name,
+			withWlCreated(t0),
+			withWlAnnotations(map[string]string{
+				KueueIsGroupWorkloadAnnotation: "true",
+				KueueJobOwnerGVKAnnotation:     "leaderworkerset.x-k8s.io/v1, Kind=LeaderWorkerSet",
+				KueueJobOwnerNameAnnotation:    "serve",
+			}),
+			withWlOwner("leaderworkerset.x-k8s.io/v1", "LeaderWorkerSet", "serve", false),
+			withWlQueue("lq-main"),
+			withWlConds(conds...),
+		)
 	}
 
 	s := newTestScraper(t, Config{}, nil, nil, nil)
 	oKey := "LeaderWorkerSet/ai-lab/serve"
 
 	// 1. LWS and its group Workload are active and Admitted.
-	s.handleWorkloadWatchEventAt(watch.Added, mkLWSWl("lws-serve-0", metav1.Condition{
-		Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0),
-	}), t0)
+	s.handleWorkloadWatchEventAt(watch.Added, mkLWSWl("lws-serve-0", wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0)), t0)
 	s.handleLeaderWorkerSetWatchEventAt(watch.Added, mkLWS(), t0)
 
 	// 2. LWS is deleted via watch -> all owner/lws maps and workflowState cleared atomically.
@@ -220,12 +164,7 @@ func TestLeaderWorkerSetRejectsStaleOwnerNotFoundAfterDeletion(t *testing.T) {
 	s.mu.Unlock()
 
 	// 3. Stale Finished=True (OwnerNotFound) Workload arrives after LWS deletion -> must NOT repopulate maps.
-	staleWl := mkLWSWl("lws-serve-0", metav1.Condition{
-		Type:               kueuev1beta2.WorkloadFinished,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueuev1beta2.WorkloadFinishedReasonOwnerNotFound,
-		LastTransitionTime: metav1.NewTime(t0.Add(12 * time.Second)),
-	})
+	staleWl := mkLWSWl("lws-serve-0", wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadFinishedReasonOwnerNotFound, t0.Add(12*time.Second)))
 	s.handleWorkloadWatchEventAt(watch.Modified, staleWl, t0.Add(12*time.Second))
 
 	s.mu.Lock()
@@ -239,15 +178,8 @@ func TestLeaderWorkerSetRejectsStaleOwnerNotFoundAfterDeletion(t *testing.T) {
 	}
 
 	// 4. Recreated same-name LWS gets active Workload lws-serve-new-0; another stale OwnerNotFound Workload must not pollute it.
-	s.handleWorkloadWatchEventAt(watch.Added, mkLWSWl("lws-serve-new-0", metav1.Condition{
-		Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(20 * time.Second)),
-	}), t0.Add(20*time.Second))
-	s.handleWorkloadWatchEventAt(watch.Modified, mkLWSWl("lws-serve-old-1", metav1.Condition{
-		Type:               kueuev1beta2.WorkloadFinished,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueuev1beta2.WorkloadFinishedReasonOwnerNotFound,
-		LastTransitionTime: metav1.NewTime(t0.Add(21 * time.Second)),
-	}), t0.Add(21*time.Second))
+	s.handleWorkloadWatchEventAt(watch.Added, mkLWSWl("lws-serve-new-0", wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0.Add(20*time.Second))), t0.Add(20*time.Second))
+	s.handleWorkloadWatchEventAt(watch.Modified, mkLWSWl("lws-serve-old-1", wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadFinishedReasonOwnerNotFound, t0.Add(21*time.Second))), t0.Add(21*time.Second))
 
 	s.mu.Lock()
 	gotWl := s.ownerToWorkload[oKey]
@@ -261,27 +193,17 @@ func TestLeaderWorkerSetRejectsStaleOwnerNotFoundAfterDeletion(t *testing.T) {
 
 func TestLeaderWorkerSetUIDReplacementDropsPreviousIncarnationDurationHints(t *testing.T) {
 	t0 := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
-	mkLWS := func(ann map[string]string) *leaderworkersetv1.LeaderWorkerSet {
-		return &leaderworkersetv1.LeaderWorkerSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "serve",
-				Namespace:         "ai-lab",
-				CreationTimestamp: metav1.NewTime(t0),
-				Labels:            map[string]string{KueueQueueLabel: "lq-main"},
-				Annotations:       ann,
-			},
-			Spec:   leaderworkersetv1.LeaderWorkerSetSpec{Replicas: ptr.To[int32](1)},
-			Status: leaderworkersetv1.LeaderWorkerSetStatus{Replicas: 1, ReadyReplicas: 1},
-		}
+	mkLWS := func(uid string, ann map[string]string) *leaderworkersetv1.LeaderWorkerSet {
+		return testLWS("ai-lab", "serve", "lq-main", 1, withLWSUID(uid), withLWSCreated(t0), withLWSReady(1, 1), func(l *leaderworkersetv1.LeaderWorkerSet) {
+			l.Annotations = ann
+		})
 	}
 
 	s := newTestScraper(t, Config{}, nil, nil, nil)
 	oKey := "LeaderWorkerSet/ai-lab/serve"
 
 	// 1. The first incarnation carries a true-execution-time hint.
-	first := mkLWS(map[string]string{"kueue-optimizer.gke.io/true-execution-time-seconds": "10"})
-	first.UID = "lws-uid-1"
-	s.handleLeaderWorkerSetWatchEventAt(watch.Added, first, t0)
+	s.handleLeaderWorkerSetWatchEventAt(watch.Added, mkLWS("lws-uid-1", map[string]string{"kueue-optimizer.gke.io/true-execution-time-seconds": "10"}), t0)
 	s.mu.Lock()
 	_, hadHint := s.ownerDurationHints[oKey]
 	s.mu.Unlock()
@@ -290,9 +212,7 @@ func TestLeaderWorkerSetUIDReplacementDropsPreviousIncarnationDurationHints(t *t
 	}
 
 	// 2. The same name reappears with a new UID and no hint before any Deleted event is observed.
-	second := mkLWS(nil)
-	second.UID = "lws-uid-2"
-	s.handleLeaderWorkerSetWatchEventAt(watch.Added, second, t0.Add(10*time.Second))
+	s.handleLeaderWorkerSetWatchEventAt(watch.Added, mkLWS("lws-uid-2", nil), t0.Add(10*time.Second))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -310,51 +230,25 @@ func TestTrailingNonOwnerNotFoundLWSWorkloadDoesNotRepopulateDeletedLWS(t *testi
 
 	oKey := "LeaderWorkerSet/ai-lab/lws-serve"
 	mkLWS := func(uid string, ts time.Time) *leaderworkersetv1.LeaderWorkerSet {
-		return &leaderworkersetv1.LeaderWorkerSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "lws-serve",
-				Namespace:         "ai-lab",
-				UID:               k8stypes.UID(uid),
-				CreationTimestamp: metav1.NewTime(ts),
-				Labels:            map[string]string{KueueQueueLabel: "lq-serve"},
-			},
-			Spec: leaderworkersetv1.LeaderWorkerSetSpec{
-				Replicas: ptr.To(int32(2)),
-			},
-		}
+		return testLWS("ai-lab", "lws-serve", "lq-serve", 2, withLWSUID(uid), withLWSCreated(ts))
 	}
 	mkLWSWl := func(wlName, lwsUID string, conds ...metav1.Condition) *kueuev1beta2.Workload {
-		return &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      wlName,
-				Namespace: "ai-lab",
-				OwnerReferences: []metav1.OwnerReference{
-					{
-						APIVersion: "leaderworkerset.x-k8s.io/v1",
-						Kind:       "LeaderWorkerSet",
-						Name:       "lws-serve",
-						UID:        k8stypes.UID(lwsUID),
-					},
-				},
-			},
-			Spec:   kueuev1beta2.WorkloadSpec{QueueName: "lq-serve"},
-			Status: kueuev1beta2.WorkloadStatus{Conditions: conds},
-		}
+		return testWorkload("ai-lab", wlName,
+			withWlOwner("leaderworkerset.x-k8s.io/v1", "LeaderWorkerSet", "lws-serve", false, lwsUID),
+			withWlQueue("lq-serve"),
+			withWlConds(conds...),
+		)
 	}
 
 	// 1. Create LWS incarnation lws-uid-1 and admit its Workload.
 	s.handleLeaderWorkerSetWatchEventAt(watch.Added, mkLWS("lws-uid-1", t0), t0)
-	s.handleWorkloadWatchEventAt(watch.Added, mkLWSWl("lws-serve-old-0", "lws-uid-1", metav1.Condition{
-		Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(1 * time.Second)),
-	}), t0.Add(1*time.Second))
+	s.handleWorkloadWatchEventAt(watch.Added, mkLWSWl("lws-serve-old-0", "lws-uid-1", wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0.Add(time.Second))), t0.Add(time.Second))
 
 	// 2. Delete LWS lws-uid-1.
 	s.handleLeaderWorkerSetWatchEventAt(watch.Deleted, mkLWS("lws-uid-1", t0), t0.Add(5*time.Second))
 
 	// 3. Trailing non-OwnerNotFound MODIFIED update (e.g., Evicted=True during teardown) arrives for lws-uid-1.
-	s.handleWorkloadWatchEventAt(watch.Modified, mkLWSWl("lws-serve-old-0", "lws-uid-1", metav1.Condition{
-		Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Deactivated", LastTransitionTime: metav1.NewTime(t0.Add(6 * time.Second)),
-	}), t0.Add(6*time.Second))
+	s.handleWorkloadWatchEventAt(watch.Modified, mkLWSWl("lws-serve-old-0", "lws-uid-1", wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, "Deactivated", t0.Add(6*time.Second))), t0.Add(6*time.Second))
 
 	s.mu.Lock()
 	_, hasLWSMap := s.lwsWlStates[oKey]
@@ -368,12 +262,8 @@ func TestTrailingNonOwnerNotFoundLWSWorkloadDoesNotRepopulateDeletedLWS(t *testi
 
 	// 4. Recreated LWS lws-uid-2 gets its own active Workload; trailing updates for lws-uid-1 must not clobber it.
 	s.handleLeaderWorkerSetWatchEventAt(watch.Added, mkLWS("lws-uid-2", t0.Add(10*time.Second)), t0.Add(10*time.Second))
-	s.handleWorkloadWatchEventAt(watch.Added, mkLWSWl("lws-serve-new-0", "lws-uid-2", metav1.Condition{
-		Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(11 * time.Second)),
-	}), t0.Add(11*time.Second))
-	s.handleWorkloadWatchEventAt(watch.Modified, mkLWSWl("lws-serve-old-0", "lws-uid-1", metav1.Condition{
-		Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Deactivated", LastTransitionTime: metav1.NewTime(t0.Add(12 * time.Second)),
-	}), t0.Add(12*time.Second))
+	s.handleWorkloadWatchEventAt(watch.Added, mkLWSWl("lws-serve-new-0", "lws-uid-2", wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0.Add(11*time.Second))), t0.Add(11*time.Second))
+	s.handleWorkloadWatchEventAt(watch.Modified, mkLWSWl("lws-serve-old-0", "lws-uid-1", wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, "Deactivated", t0.Add(12*time.Second))), t0.Add(12*time.Second))
 
 	s.mu.Lock()
 	gotWl := s.ownerToWorkload[oKey]
@@ -403,45 +293,21 @@ func TestDeletedLWSUIDCapAndEmptyClusterNameClearing(t *testing.T) {
 
 	t.Run("non-nil empty Status.ClusterName clears assignedClusterName on eviction", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		wl := &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "wl-mk",
-				Namespace: "ai-lab",
-				UID:       "wl-uid-1",
-				OwnerReferences: []metav1.OwnerReference{
-					{APIVersion: "batch/v1", Kind: "Job", Name: "job-mk", Controller: ptr.To(true)},
-				},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-main"},
-			Status: kueuev1beta2.WorkloadStatus{
-				ClusterName: ptr.To("worker-01"),
-				Admission:   &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
-				Conditions: []metav1.Condition{{
-					Type:               kueuev1beta2.WorkloadAdmitted,
-					Status:             metav1.ConditionTrue,
-					Reason:             "Admitted",
-					LastTransitionTime: metav1.NewTime(t0),
-				}},
-			},
-		}
+		wl := testWorkload("ai-lab", "wl-mk",
+			withWlUID("wl-uid-1"),
+			withWlOwner("batch/v1", "Job", "job-mk", true),
+			withWlQueue("lq-main"),
+			withWlCluster("worker-01"),
+			withWlAdmitted("cq-main", t0),
+		)
 		s.handleWorkloadWatchEventAt(watch.Added, wl, t0)
 
 		evicted := wl.DeepCopy()
 		evicted.Status.ClusterName = ptr.To("")
 		evicted.Status.NominatedClusterNames = []string{"worker-02"}
 		evicted.Status.Conditions = []metav1.Condition{
-			{
-				Type:               kueuev1beta2.WorkloadAdmitted,
-				Status:             metav1.ConditionFalse,
-				Reason:             "EvictedByPreemption",
-				LastTransitionTime: metav1.NewTime(t0.Add(5 * time.Second)),
-			},
-			{
-				Type:               kueuev1beta2.WorkloadEvicted,
-				Status:             metav1.ConditionTrue,
-				Reason:             kueuev1beta2.WorkloadEvictedByPreemption,
-				LastTransitionTime: metav1.NewTime(t0.Add(5 * time.Second)),
-			},
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, "EvictedByPreemption", t0.Add(5*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, kueuev1beta2.WorkloadEvictedByPreemption, t0.Add(5*time.Second)),
 		}
 		s.handleWorkloadWatchEventAt(watch.Modified, evicted, t0.Add(5*time.Second))
 

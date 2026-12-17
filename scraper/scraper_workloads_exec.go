@@ -175,35 +175,9 @@ func (s *Scraper) handleDeletedWorkloadKeyLocked(key string, deletionTime *metav
 		}
 		switch ownerRef.kind {
 		case "Deployment":
-			if wlMap, ok := s.deploymentWlStates[oKey]; ok {
-				delete(wlMap, rawWlName)
-				s.recomputeDeploymentOwnerStateLocked(oKey)
-			}
-			if ownerMatchedWl {
-				delete(s.ownerToWorkload, oKey)
-				for remWl := range s.deploymentWlStates[oKey] {
-					s.ownerToWorkload[oKey] = remWl
-					break
-				}
-			}
-			if len(s.deploymentWlStates[oKey]) == 0 {
-				delete(s.ownerMultiKueue, oKey)
-			}
+			s.deleteGroupWorkloadStateLocked(s.deploymentWlStates, oKey, rawWlName, ownerMatchedWl)
 		case "LeaderWorkerSet":
-			if wlMap, ok := s.lwsWlStates[oKey]; ok {
-				delete(wlMap, rawWlName)
-				s.recomputeGroupOwnerStateLocked(s.lwsWlStates, oKey)
-			}
-			if ownerMatchedWl {
-				delete(s.ownerToWorkload, oKey)
-				for remWl := range s.lwsWlStates[oKey] {
-					s.ownerToWorkload[oKey] = remWl
-					break
-				}
-			}
-			if len(s.lwsWlStates[oKey]) == 0 {
-				delete(s.ownerMultiKueue, oKey)
-			}
+			s.deleteGroupWorkloadStateLocked(s.lwsWlStates, oKey, rawWlName, ownerMatchedWl)
 		default:
 			if ownerMatchedWl {
 				delete(s.ownerToWorkload, oKey)

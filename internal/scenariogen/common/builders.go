@@ -23,6 +23,13 @@ import (
 	"time"
 )
 
+const (
+	// KueueAPIVersion is the Kueue API version emitted across generated scenarios.
+	KueueAPIVersion = "kueue.x-k8s.io/v1beta2"
+	// PauseImage is the standard placeholder container image used in KWOK scenarios.
+	PauseImage = "registry.k8s.io/pause:3.10"
+)
+
 // TopologyLevels lists the 7-level GKE TPU v7x TAS topology hierarchy from block to hostname.
 var TopologyLevels = []string{
 	"cloud.google.com/gce-topology-block",
@@ -72,6 +79,58 @@ func FmtTS(baseTime time.Time, offsetSec float64) string {
 		offsetSec = 0
 	}
 	return FmtTSOffset(baseTime, offsetSec)
+}
+
+// MakeInfraEvent wraps payload in a single-cluster infra.json event envelope.
+func MakeInfraEvent(ts, eventType string, payload OrderedObj) OrderedObj {
+	if eventType == "" {
+		eventType = "New"
+	}
+	return Obj(
+		K("timestamp", ts),
+		K("eventType", eventType),
+		K("payload", payload),
+	)
+}
+
+// KWOKBaseNodeLabels returns the standard 7 KWOK agent node labels ending with kubernetes.io/hostname.
+func KWOKBaseNodeLabels(hostname string) OrderedObj {
+	return Obj(
+		K("type", "kwok"),
+		K("kubernetes.io/arch", "amd64"),
+		K("kubernetes.io/os", "linux"),
+		K("kubernetes.io/role", "agent"),
+		K("node-role.kubernetes.io/agent", ""),
+		K("kueue-optimizer.gke.io/node-role", "agent"),
+		K("kubernetes.io/hostname", hostname),
+	)
+}
+
+// KWOKBetaNodeLabels returns the 9 beta-prefixed KWOK agent node labels (used by Kueue config & anonymization scenarios).
+func KWOKBetaNodeLabels(hostname string) OrderedObj {
+	return Obj(
+		K("beta.kubernetes.io/arch", "amd64"),
+		K("beta.kubernetes.io/os", "linux"),
+		K("kubernetes.io/arch", "amd64"),
+		K("kubernetes.io/hostname", hostname),
+		K("kubernetes.io/os", "linux"),
+		K("kubernetes.io/role", "agent"),
+		K("node-role.kubernetes.io/agent", ""),
+		K("type", "kwok"),
+		K("kueue-optimizer.gke.io/node-role", "agent"),
+	)
+}
+
+// TASTopologyLabels returns the 6 GKE TPU v7x TAS partition labels (all levels above kubernetes.io/hostname).
+func TASTopologyLabels(blockID, cubeID string, p244, p224, p222, p221 int) OrderedObj {
+	return Obj(
+		K("cloud.google.com/gce-topology-block", blockID),
+		K("cloud.google.com/gke-tpu-partition-4x4x4-id", cubeID),
+		K("cloud.google.com/gke-tpu-partition-2x4x4-id", fmt.Sprintf("%s-p244-%d", cubeID, p244)),
+		K("cloud.google.com/gke-tpu-partition-2x2x4-id", fmt.Sprintf("%s-p224-%d", cubeID, p224)),
+		K("cloud.google.com/gke-tpu-partition-2x2x2-id", fmt.Sprintf("%s-p222-%d", cubeID, p222)),
+		K("cloud.google.com/gke-tpu-partition-2x2x1-id", fmt.Sprintf("%s-p221-%02d", cubeID, p221)),
+	)
 }
 
 // KueueConfigOptions configures MakeKueueConfiguration.

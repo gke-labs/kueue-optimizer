@@ -49,7 +49,7 @@ func argvBeforeDoubleDash(rawArgv []string) []string {
 	return out
 }
 
-func parsePositiveDurationFlag(raw string, defaultSec float64, flagName string) (float64, error) {
+func parseDurationFlag(raw, flagName string, defaultSec float64, allowZero bool) (float64, error) {
 	if strings.TrimSpace(raw) == "" {
 		return defaultSec, nil
 	}
@@ -61,10 +61,113 @@ func parsePositiveDurationFlag(raw string, defaultSec float64, flagName string) 
 	if ok {
 		val = parsed
 	}
-	if math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
-		return 0, fmt.Errorf("%s must be finite and > 0 (got %q)", flagName, raw)
+	if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 || (!allowZero && val <= 0) {
+		op := "> 0"
+		if allowZero {
+			op = ">= 0"
+		}
+		return 0, fmt.Errorf("%s must be finite and %s (got %q)", flagName, op, raw)
 	}
 	return val, nil
+}
+
+type parsedCommonRunFlags struct {
+	MaxRunSeconds               *float64
+	StatusIntervalSec           float64
+	MinPodDurationSec           float64
+	DefaultExecSec              float64
+	InfinitePodDurationSec      float64
+	InitialWindowSec            float64
+	OverrideQueueingStrategy    string
+	InfraPodsNamespace          string
+	InterruptedDurationOverride *schema.InterruptedDurationOverride
+}
+
+func parseCommonRunFlags(opts TestrunnerOptions) (parsedCommonRunFlags, error) {
+	var out parsedCommonRunFlags
+	var err error
+	if strings.TrimSpace(opts.QueueingMode) != "" {
+		if out.OverrideQueueingStrategy, err = schema.NormalizeQueueingStrategy(opts.QueueingMode); err != nil {
+			return out, err
+		}
+	}
+	if out.StatusIntervalSec, err = parseDurationFlag(opts.StatusInterval, "--status-interval", 3.0, false); err != nil {
+		return out, err
+	}
+	if out.MinPodDurationSec, err = parseDurationFlag(opts.MinPodDuration, "--min-pod-duration", 0.1, false); err != nil {
+		return out, err
+	}
+	if out.DefaultExecSec, err = parseDurationFlag(opts.DefaultExecSeconds, "--default-exec-seconds", schema.DefaultFallbackExecSec, false); err != nil {
+		return out, err
+	}
+	if out.InfinitePodDurationSec, err = parseDurationFlag(opts.InfinitePodDuration, "--infinite-pod-duration", DefaultInfinitePodDurationSec, false); err != nil {
+		return out, err
+	}
+	if out.InitialWindowSec, err = parseDurationFlag(opts.InitialWindow, "--initial-window", 1.0, true); err != nil {
+		return out, err
+	}
+	if strings.TrimSpace(opts.Duration) != "" {
+		parsed, ok, pErr := schema.ParseDurationSeconds(opts.Duration)
+		if pErr != nil {
+			return out, fmt.Errorf("--duration: %w", pErr)
+		}
+		if ok {
+			out.MaxRunSeconds = &parsed
+		}
+	}
+	if strings.TrimSpace(opts.InterruptedDurationOverride) != "" {
+		if out.InterruptedDurationOverride, err = schema.ParseInterruptedDurationOverride(opts.InterruptedDurationOverride); err != nil {
+			return out, err
+		}
+	}
+	out.InfraPodsNamespace = strings.TrimSpace(opts.InfraPodsNamespace)
+	if out.InfraPodsNamespace == "" {
+		out.InfraPodsNamespace = schema.DefaultInfraPodsNamespace
+	}
+	return out, nil
+}
+
+func resolveAutoScrapeInterval(opts TestrunnerOptions, computePlanned func() float64) (string, *float64) {
+	scrapeInterval := schema.NormalizeScrapeInterval(opts.ScrapeInterval)
+	if !opts.SkipChamberDeploy && !ScrapeIntervalExplicitlySet(opts.RawArgv, nil) {
+		plannedSec := computePlanned()
+		chosen := DefaultScrapeInterval(plannedSec, scrapeInterval)
+		if chosen != scrapeInterval {
+			return chosen, &plannedSec
+		}
+	}
+	return scrapeInterval, nil
+}
+
+func buildStartScraperOptions(
+	opts TestrunnerOptions,
+	scraperBin, kubeconfigPath, outputDir, dictFile, clusterName string,
+	env map[string]string,
+) StartScraperOptions {
+	return StartScraperOptions{
+		ScraperBin:        scraperBin,
+		KubeconfigPath:    kubeconfigPath,
+		OutputDir:         outputDir,
+		IntervalSec:       opts.ScrapeIntervalSec,
+		HashNames:         opts.ScrapeHashNames,
+		FullAnonymization: opts.ScrapeFullAnonymization,
+		HashAllLabels:     opts.ScrapeHashAllLabels,
+		HashLabelKeys:     opts.ScrapeHashLabelKeys,
+		AllowPlainLabels:  opts.ScrapeAllowPlainLabels,
+		DictionaryFile:    dictFile,
+		ClusterName:       clusterName,
+		Env:               env,
+	}
+}
+
+func countClusterQueueDocs(bundle *ScenarioBundle) int {
+	n := 0
+	for _, d := range bundle.PrereqAndQueueDocs {
+		if asString(d["kind"]) == "ClusterQueue" {
+			n++
+		}
+	}
+	return n
 }
 
 func loadDefaultChamberKWOKNodes(rootDir string) []map[string]any {
@@ -111,7 +214,7 @@ func ValidateTestrunnerFlags(opts TestrunnerOptions, isMultiKueue bool) error {
 		return fmt.Errorf("--dry-run-limit must be >= 0 (got %d).", opts.DryRunLimit)
 	}
 	if !opts.Cleanup && !opts.CleanupWorkloads {
-		if _, err := parsePositiveDurationFlag(opts.ScrapeIntervalSec, 30.0, "--scrape-interval-sec"); err != nil {
+		if _, err := parseDurationFlag(opts.ScrapeIntervalSec, "--scrape-interval-sec", 30.0, false); err != nil {
 			return err
 		}
 	}
@@ -202,54 +305,9 @@ func ValidateTestrunnerFlags(opts TestrunnerOptions, isMultiKueue bool) error {
 }
 
 func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
-	var overrideQS string
-	if strings.TrimSpace(opts.QueueingMode) != "" {
-		var err error
-		overrideQS, err = schema.NormalizeQueueingStrategy(opts.QueueingMode)
-		if err != nil {
-			return nil, err
-		}
-	}
-	statusIntervalSec, err := parsePositiveDurationFlag(opts.StatusInterval, 3.0, "--status-interval")
+	common, err := parseCommonRunFlags(opts)
 	if err != nil {
 		return nil, err
-	}
-	minPodDurationSec, err := parsePositiveDurationFlag(opts.MinPodDuration, 0.1, "--min-pod-duration")
-	if err != nil {
-		return nil, err
-	}
-	defaultExecSec, err := parsePositiveDurationFlag(opts.DefaultExecSeconds, schema.DefaultFallbackExecSec, "--default-exec-seconds")
-	if err != nil {
-		return nil, err
-	}
-	infinitePodSec, err := parsePositiveDurationFlag(opts.InfinitePodDuration, DefaultInfinitePodDurationSec, "--infinite-pod-duration")
-	if err != nil {
-		return nil, err
-	}
-	initWindowSec := 1.0
-	if strings.TrimSpace(opts.InitialWindow) != "" {
-		parsed, ok, pErr := schema.ParseDurationSeconds(opts.InitialWindow)
-		if pErr != nil {
-			return nil, fmt.Errorf("--initial-window: %w", pErr)
-		}
-		if ok {
-			initWindowSec = parsed
-		}
-	}
-	var maxRunSeconds *float64
-	if strings.TrimSpace(opts.Duration) != "" {
-		parsed, ok, pErr := schema.ParseDurationSeconds(opts.Duration)
-		if pErr != nil {
-			return nil, fmt.Errorf("--duration: %w", pErr)
-		}
-		if ok {
-			maxRunSeconds = &parsed
-		}
-	}
-
-	infraPodsNS := strings.TrimSpace(opts.InfraPodsNamespace)
-	if infraPodsNS == "" {
-		infraPodsNS = schema.DefaultInfraPodsNamespace
 	}
 
 	extensions, err := chamber.LoadChamberExtensions(opts.Extensions, opts.ExtensionImages)
@@ -264,8 +322,8 @@ func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
 
 	skipInit := opts.SkipInitialOffset
 	var intrOverride any
-	if strings.TrimSpace(opts.InterruptedDurationOverride) != "" {
-		intrOverride = opts.InterruptedDurationOverride
+	if common.InterruptedDurationOverride != nil {
+		intrOverride = common.InterruptedDurationOverride
 	}
 	bundle, err := LoadScenarioBundle(LoadScenarioOptions{
 		ScenarioDir:                     opts.ScenarioDir,
@@ -273,16 +331,16 @@ func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
 		WorkflowsPath:                   opts.WorkflowsFile,
 		ExecutionTimePath:               opts.ExecutionTimeFile,
 		Speedup:                         opts.Speedup,
-		MinPodDurationSec:               minPodDurationSec,
-		InfinitePodDurationSec:          infinitePodSec,
-		DefaultExecSec:                  defaultExecSec,
-		InitialWindowSec:                &initWindowSec,
+		MinPodDurationSec:               common.MinPodDurationSec,
+		InfinitePodDurationSec:          common.InfinitePodDurationSec,
+		DefaultExecSec:                  common.DefaultExecSec,
+		InitialWindowSec:                &common.InitialWindowSec,
 		SkipInitialOffset:               &skipInit,
 		PauseImageOverride:              opts.PauseImage,
 		OverrideWorkloadNamespace:       strings.TrimSpace(opts.WorkloadNamespace),
-		OverrideQueueingStrategy:        overrideQS,
+		OverrideQueueingStrategy:        common.OverrideQueueingStrategy,
 		OverrideCQFairSharingPreemption: opts.CQFairSharingPreemption,
-		InfraPodsNamespace:              infraPodsNS,
+		InfraPodsNamespace:              common.InfraPodsNamespace,
 		InterruptedDurationMultiplier:   opts.InterruptedDurationMultiplier,
 		InterruptedDurationOverride:     intrOverride,
 		MissingDurationPolicy:           opts.MissingDurationPolicy,
@@ -293,7 +351,7 @@ func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
 	}
 
 	scCfg := bundle.KueueConfiguration
-	ctrlCfg, err := ResolveChamberControllerConfig(opts, scCfg, maxRunSeconds, false)
+	ctrlCfg, err := ResolveChamberControllerConfig(opts, scCfg, common.MaxRunSeconds, false)
 	if err != nil {
 		return nil, err
 	}
@@ -305,16 +363,9 @@ func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
 		)
 	}
 
-	scrapeInterval := schema.NormalizeScrapeInterval(opts.ScrapeInterval)
-	var autoScrapePlanned *float64
-	if !opts.SkipChamberDeploy && !ScrapeIntervalExplicitlySet(opts.RawArgv, nil) {
-		plannedSec := PlannedReplaySeconds(bundle, opts.Speedup, maxRunSeconds)
-		chosen := DefaultScrapeInterval(plannedSec, scrapeInterval)
-		if chosen != scrapeInterval {
-			scrapeInterval = chosen
-			autoScrapePlanned = &plannedSec
-		}
-	}
+	scrapeInterval, autoScrapePlanned := resolveAutoScrapeInterval(opts, func() float64 {
+		return PlannedReplaySeconds(bundle, opts.Speedup, common.MaxRunSeconds)
+	})
 
 	chamberOpts := chamber.ChamberOptions{
 		ChamberNamespace:    opts.Namespace,
@@ -340,8 +391,8 @@ func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
 		Bundle:               bundle,
 		ControllerCfg:        ctrlCfg,
 		Mgr:                  mgr,
-		MaxRunSeconds:        maxRunSeconds,
-		StatusIntervalSec:    statusIntervalSec,
+		MaxRunSeconds:        common.MaxRunSeconds,
+		StatusIntervalSec:    common.StatusIntervalSec,
 		AutoScrapePlannedSec: autoScrapePlanned,
 		ScrapeInterval:       scrapeInterval,
 	}, nil

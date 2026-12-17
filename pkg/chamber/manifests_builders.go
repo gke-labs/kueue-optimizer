@@ -208,27 +208,6 @@ func BuildRuntimeClassManifest(name, handler string) map[string]any {
 	}
 }
 
-// BuildTopologyManifest builds a Kueue v1beta2 Topology manifest from ordered nodeLabel levels.
-func BuildTopologyManifest(name string, levels []string) map[string]any {
-	if name == "" {
-		name = schema.DefaultTopologyName
-	}
-	lvlItems := make([]any, 0, len(levels))
-	for _, l := range levels {
-		if trimmed := strings.TrimSpace(l); trimmed != "" {
-			lvlItems = append(lvlItems, map[string]any{"nodeLabel": trimmed})
-		}
-	}
-	return map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2",
-		"kind":       "Topology",
-		"metadata":   map[string]any{"name": name},
-		"spec": map[string]any{
-			"levels": lvlItems,
-		},
-	}
-}
-
 // BuildCohortManifest builds a Kueue v1beta2 Cohort manifest.
 func BuildCohortManifest(name string) map[string]any {
 	return map[string]any{

@@ -39,15 +39,31 @@ type ptrMetaObj[T any] interface {
 	runtime.Object
 }
 
+func adaptList[L any, T any](
+	listFn func(context.Context, metav1.ListOptions) (*L, error),
+	extract func(*L) ([]T, string),
+) func(context.Context) ([]T, string, error) {
+	return func(ctx context.Context) ([]T, string, error) {
+		l, err := listFn(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, "", err
+		}
+		if l == nil {
+			return nil, "", nil
+		}
+		items, rv := extract(l)
+		return items, rv, nil
+	}
+}
+
 type kueueInfraSpec[T any, PT ptrMetaObj[T]] struct {
-	kind           string
-	namespaced     bool
-	list           func(context.Context) ([]T, string, error)
-	watch          func(context.Context, metav1.ListOptions) (watch.Interface, error)
-	inScope        func(PT) bool
-	sanitize       func(PT, SensitiveDataHasher) map[string]any
-	preRegister    func([]T)
-	preRegisterOne func(PT)
+	kind        string
+	namespaced  bool
+	list        func(context.Context) ([]T, string, error)
+	watch       func(context.Context, metav1.ListOptions) (watch.Interface, error)
+	inScope     func(PT) bool
+	sanitize    func(PT, SensitiveDataHasher) map[string]any
+	preRegister func(SensitiveDataHasher, PT)
 }
 
 type kueueInfraBinding struct {
@@ -72,6 +88,17 @@ func reconcileInfraSpec[T any, PT ptrMetaObj[T]](
 	listStartedAt time.Time,
 	rv string,
 ) string {
+	var preReg func([]T)
+	if spec.preRegister != nil {
+		preReg = func(list []T) {
+			if !isFullAnonymization(s.hasher) {
+				return
+			}
+			for i := range list {
+				spec.preRegister(s.hasher, PT(&list[i]))
+			}
+		}
+	}
 	return reconcileInfraItems(
 		s,
 		spec.kind,
@@ -79,7 +106,7 @@ func reconcileInfraSpec[T any, PT ptrMetaObj[T]](
 		listStartedAt,
 		rv,
 		items,
-		spec.preRegister,
+		preReg,
 		func(item *T) (string, string, string, string, map[string]any, bool) {
 			obj := PT(item)
 			if spec.inScope != nil && !spec.inScope(obj) {
@@ -99,10 +126,11 @@ func scrapeInfraSpec[T any, PT ptrMetaObj[T]](
 	now time.Time,
 ) (string, error) {
 	return scrapeInfraListWithReconcile(
+		ctx,
 		s,
 		spec.kind,
 		now,
-		func() ([]T, string, error) { return spec.list(ctx) },
+		spec.list,
 		func(items []T, ts, listStartedAt time.Time, rv string) string {
 			return reconcileInfraSpec(s, spec, items, ts, listStartedAt, rv)
 		},
@@ -132,8 +160,8 @@ func watchInfraSpec[T any, PT ptrMetaObj[T]](
 			if name == "" {
 				return
 			}
-			if spec.preRegisterOne != nil {
-				spec.preRegisterOne(obj)
+			if spec.preRegister != nil {
+				spec.preRegister(s.hasher, obj)
 			}
 			// Check namespace scope BEFORE allocating an infraWriter sequence number or building
 			// deferred delete payloads so out-of-scope watches never HOL-block infra.json.
@@ -155,7 +183,7 @@ func watchInfraSpec[T any, PT ptrMetaObj[T]](
 func newKueueInfraBinding[T any, PT ptrMetaObj[T]](
 	s *Scraper,
 	spec kueueInfraSpec[T, PT],
-	fromSnap func(*initialStartupSnapshot) ([]T, time.Time, string, bool),
+	fromSnap func(*initialStartupSnapshot) startupInfraSlice[T],
 ) kueueInfraBinding {
 	return kueueInfraBinding{
 		kind: spec.kind,
@@ -166,14 +194,15 @@ func newKueueInfraBinding[T any, PT ptrMetaObj[T]](
 			if snap == nil || fromSnap == nil {
 				return "", false
 			}
-			items, startAt, rv, ok := fromSnap(snap)
-			if !ok {
+			sl := fromSnap(snap)
+			if !sl.present {
 				return "", false
 			}
+			startAt := sl.startAt
 			if startAt.IsZero() {
 				startAt = snapshotStartTime(now)
 			}
-			return reconcileInfraSpec(s, spec, items, now, startAt, rv), true
+			return reconcileInfraSpec(s, spec, sl.items, now, startAt, sl.rv), true
 		},
 		watch: func(ctx context.Context, initialRV string, onReady func()) {
 			watchInfraSpec(s, spec, ctx, initialRV, onReady)
@@ -189,201 +218,90 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 	return []kueueInfraBinding{
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.ClusterQueue, *kueuev1beta2.ClusterQueue]{
 			kind: "ClusterQueue",
-			list: func(ctx context.Context) ([]kueuev1beta2.ClusterQueue, string, error) {
-				l, err := kc.ClusterQueues().List(ctx, metav1.ListOptions{})
-				if err != nil {
-					return nil, "", err
-				}
-				return l.Items, l.ResourceVersion, nil
-			},
-			watch:    kc.ClusterQueues().Watch,
-			sanitize: SanitizeClusterQueue,
-			preRegisterOne: func(cq *kueuev1beta2.ClusterQueue) {
-				registerClusterQueueProtectedNames(s.hasher, cq)
-			},
-			preRegister: func(list []kueuev1beta2.ClusterQueue) {
-				if !isFullAnonymization(s.hasher) {
-					return
-				}
-				for i := range list {
-					registerClusterQueueProtectedNames(s.hasher, &list[i])
-				}
-			},
-		}, func(snap *initialStartupSnapshot) ([]kueuev1beta2.ClusterQueue, time.Time, string, bool) {
-			return snap.clusterQueues, snap.clusterQueuesStart, snap.clusterQueuesRV, snap.hasClusterQueues
+			list: adaptList(kc.ClusterQueues().List, func(l *kueuev1beta2.ClusterQueueList) ([]kueuev1beta2.ClusterQueue, string) {
+				return l.Items, l.ResourceVersion
+			}),
+			watch:       kc.ClusterQueues().Watch,
+			sanitize:    SanitizeClusterQueue,
+			preRegister: registerClusterQueueProtectedNames,
+		}, func(snap *initialStartupSnapshot) startupInfraSlice[kueuev1beta2.ClusterQueue] {
+			return snap.clusterQueues
 		}),
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.Cohort, *kueuev1beta2.Cohort]{
-			kind: "Cohort",
-			list: func(ctx context.Context) ([]kueuev1beta2.Cohort, string, error) {
-				l, err := kc.Cohorts().List(ctx, metav1.ListOptions{})
-				if err != nil {
-					return nil, "", err
-				}
-				return l.Items, l.ResourceVersion, nil
-			},
-			watch:    kc.Cohorts().Watch,
-			sanitize: SanitizeCohort,
-			preRegisterOne: func(cohort *kueuev1beta2.Cohort) {
-				registerCohortProtectedNames(s.hasher, cohort)
-			},
-			preRegister: func(list []kueuev1beta2.Cohort) {
-				if !isFullAnonymization(s.hasher) {
-					return
-				}
-				for i := range list {
-					registerCohortProtectedNames(s.hasher, &list[i])
-				}
-			},
-		}, func(snap *initialStartupSnapshot) ([]kueuev1beta2.Cohort, time.Time, string, bool) {
-			return snap.cohorts, snap.cohortsStart, snap.cohortsRV, snap.hasCohorts
+			kind:        "Cohort",
+			list:        adaptList(kc.Cohorts().List, func(l *kueuev1beta2.CohortList) ([]kueuev1beta2.Cohort, string) { return l.Items, l.ResourceVersion }),
+			watch:       kc.Cohorts().Watch,
+			sanitize:    SanitizeCohort,
+			preRegister: registerCohortProtectedNames,
+		}, func(snap *initialStartupSnapshot) startupInfraSlice[kueuev1beta2.Cohort] {
+			return snap.cohorts
 		}),
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.LocalQueue, *kueuev1beta2.LocalQueue]{
 			kind:       "LocalQueue",
 			namespaced: true,
-			list: func(ctx context.Context) ([]kueuev1beta2.LocalQueue, string, error) {
-				l, err := kc.LocalQueues("").List(ctx, metav1.ListOptions{})
-				if err != nil {
-					return nil, "", err
-				}
-				return l.Items, l.ResourceVersion, nil
-			},
+			list: adaptList(kc.LocalQueues("").List, func(l *kueuev1beta2.LocalQueueList) ([]kueuev1beta2.LocalQueue, string) {
+				return l.Items, l.ResourceVersion
+			}),
 			watch: kc.LocalQueues("").Watch,
 			inScope: func(lq *kueuev1beta2.LocalQueue) bool {
 				return lq != nil && s.namespaceInScope(lq.Namespace)
 			},
-			sanitize: SanitizeLocalQueue,
-			preRegisterOne: func(lq *kueuev1beta2.LocalQueue) {
-				if !isFullAnonymization(s.hasher) || lq == nil {
-					return
-				}
-				registerProtectedName(s.hasher, "LocalQueue", lq.Name)
-				registerProtectedName(s.hasher, "Namespace", lq.Namespace)
-				if lq.Spec.ClusterQueue != "" {
-					registerProtectedName(s.hasher, "ClusterQueue", string(lq.Spec.ClusterQueue))
-				}
-			},
-			preRegister: func(list []kueuev1beta2.LocalQueue) {
-				if !isFullAnonymization(s.hasher) {
-					return
-				}
-				for i := range list {
-					registerProtectedName(s.hasher, "LocalQueue", list[i].Name)
-					registerProtectedName(s.hasher, "Namespace", list[i].Namespace)
-					if list[i].Spec.ClusterQueue != "" {
-						registerProtectedName(s.hasher, "ClusterQueue", string(list[i].Spec.ClusterQueue))
-					}
-				}
-			},
-		}, func(snap *initialStartupSnapshot) ([]kueuev1beta2.LocalQueue, time.Time, string, bool) {
-			return snap.localQueues, snap.localQueuesStart, snap.localQueuesRV, snap.hasLocalQueues
+			sanitize:    SanitizeLocalQueue,
+			preRegister: registerLocalQueueProtectedNames,
+		}, func(snap *initialStartupSnapshot) startupInfraSlice[kueuev1beta2.LocalQueue] {
+			return snap.localQueues
 		}),
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.ResourceFlavor, *kueuev1beta2.ResourceFlavor]{
 			kind: "ResourceFlavor",
-			list: func(ctx context.Context) ([]kueuev1beta2.ResourceFlavor, string, error) {
-				l, err := kc.ResourceFlavors().List(ctx, metav1.ListOptions{})
-				if err != nil {
-					return nil, "", err
-				}
-				return l.Items, l.ResourceVersion, nil
-			},
-			watch:    kc.ResourceFlavors().Watch,
-			sanitize: SanitizeResourceFlavor,
-			preRegisterOne: func(rf *kueuev1beta2.ResourceFlavor) {
-				if !isFullAnonymization(s.hasher) || rf == nil {
-					return
-				}
-				registerProtectedName(s.hasher, "ResourceFlavor", rf.Name)
-				if rf.Spec.TopologyName != nil && *rf.Spec.TopologyName != "" {
-					registerProtectedName(s.hasher, "Topology", string(*rf.Spec.TopologyName))
-				}
-			},
-			preRegister: func(list []kueuev1beta2.ResourceFlavor) {
-				if !isFullAnonymization(s.hasher) {
-					return
-				}
-				for i := range list {
-					registerProtectedName(s.hasher, "ResourceFlavor", list[i].Name)
-					if list[i].Spec.TopologyName != nil && *list[i].Spec.TopologyName != "" {
-						registerProtectedName(s.hasher, "Topology", string(*list[i].Spec.TopologyName))
-					}
-				}
-			},
-		}, func(snap *initialStartupSnapshot) ([]kueuev1beta2.ResourceFlavor, time.Time, string, bool) {
-			return snap.resourceFlavors, snap.resourceFlavorsAt, snap.resourceFlavorsRV, snap.hasResourceFlavors
+			list: adaptList(kc.ResourceFlavors().List, func(l *kueuev1beta2.ResourceFlavorList) ([]kueuev1beta2.ResourceFlavor, string) {
+				return l.Items, l.ResourceVersion
+			}),
+			watch:       kc.ResourceFlavors().Watch,
+			sanitize:    SanitizeResourceFlavor,
+			preRegister: registerResourceFlavorProtectedNames,
+		}, func(snap *initialStartupSnapshot) startupInfraSlice[kueuev1beta2.ResourceFlavor] {
+			return snap.resourceFlavors
 		}),
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.Topology, *kueuev1beta2.Topology]{
 			kind: "Topology",
-			list: func(ctx context.Context) ([]kueuev1beta2.Topology, string, error) {
-				l, err := kc.Topologies().List(ctx, metav1.ListOptions{})
-				if err != nil {
-					return nil, "", err
-				}
-				return l.Items, l.ResourceVersion, nil
-			},
-			watch:    kc.Topologies().Watch,
-			sanitize: SanitizeTopology,
-			preRegisterOne: func(topo *kueuev1beta2.Topology) {
-				if !isFullAnonymization(s.hasher) || topo == nil {
-					return
-				}
-				registerProtectedName(s.hasher, "Topology", topo.Name)
-			},
-			preRegister: func(list []kueuev1beta2.Topology) {
-				if !isFullAnonymization(s.hasher) {
-					return
-				}
-				for i := range list {
-					registerProtectedName(s.hasher, "Topology", list[i].Name)
-				}
-			},
-		}, func(snap *initialStartupSnapshot) ([]kueuev1beta2.Topology, time.Time, string, bool) {
-			return snap.topologies, snap.topologiesAt, snap.topologiesRV, snap.hasTopologies
+			list: adaptList(kc.Topologies().List, func(l *kueuev1beta2.TopologyList) ([]kueuev1beta2.Topology, string) {
+				return l.Items, l.ResourceVersion
+			}),
+			watch:       kc.Topologies().Watch,
+			sanitize:    SanitizeTopology,
+			preRegister: registerTopologyProtectedNames,
+		}, func(snap *initialStartupSnapshot) startupInfraSlice[kueuev1beta2.Topology] {
+			return snap.topologies
 		}),
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.WorkloadPriorityClass, *kueuev1beta2.WorkloadPriorityClass]{
 			kind: "WorkloadPriorityClass",
-			list: func(ctx context.Context) ([]kueuev1beta2.WorkloadPriorityClass, string, error) {
-				l, err := kc.WorkloadPriorityClasses().List(ctx, metav1.ListOptions{})
-				if err != nil {
-					return nil, "", err
-				}
-				return l.Items, l.ResourceVersion, nil
-			},
+			list: adaptList(kc.WorkloadPriorityClasses().List, func(l *kueuev1beta2.WorkloadPriorityClassList) ([]kueuev1beta2.WorkloadPriorityClass, string) {
+				return l.Items, l.ResourceVersion
+			}),
 			watch:    kc.WorkloadPriorityClasses().Watch,
 			sanitize: SanitizeWorkloadPriorityClass,
 		}, nil),
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.AdmissionCheck, *kueuev1beta2.AdmissionCheck]{
 			kind: "AdmissionCheck",
-			list: func(ctx context.Context) ([]kueuev1beta2.AdmissionCheck, string, error) {
-				l, err := kc.AdmissionChecks().List(ctx, metav1.ListOptions{})
-				if err != nil {
-					return nil, "", err
-				}
-				return l.Items, l.ResourceVersion, nil
-			},
+			list: adaptList(kc.AdmissionChecks().List, func(l *kueuev1beta2.AdmissionCheckList) ([]kueuev1beta2.AdmissionCheck, string) {
+				return l.Items, l.ResourceVersion
+			}),
 			watch:    kc.AdmissionChecks().Watch,
 			sanitize: SanitizeAdmissionCheck,
 		}, nil),
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.MultiKueueConfig, *kueuev1beta2.MultiKueueConfig]{
 			kind: "MultiKueueConfig",
-			list: func(ctx context.Context) ([]kueuev1beta2.MultiKueueConfig, string, error) {
-				l, err := kc.MultiKueueConfigs().List(ctx, metav1.ListOptions{})
-				if err != nil {
-					return nil, "", err
-				}
-				return l.Items, l.ResourceVersion, nil
-			},
+			list: adaptList(kc.MultiKueueConfigs().List, func(l *kueuev1beta2.MultiKueueConfigList) ([]kueuev1beta2.MultiKueueConfig, string) {
+				return l.Items, l.ResourceVersion
+			}),
 			watch:    kc.MultiKueueConfigs().Watch,
 			sanitize: SanitizeMultiKueueConfig,
 		}, nil),
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.MultiKueueCluster, *kueuev1beta2.MultiKueueCluster]{
 			kind: "MultiKueueCluster",
-			list: func(ctx context.Context) ([]kueuev1beta2.MultiKueueCluster, string, error) {
-				l, err := kc.MultiKueueClusters().List(ctx, metav1.ListOptions{})
-				if err != nil {
-					return nil, "", err
-				}
-				return l.Items, l.ResourceVersion, nil
-			},
+			list: adaptList(kc.MultiKueueClusters().List, func(l *kueuev1beta2.MultiKueueClusterList) ([]kueuev1beta2.MultiKueueCluster, string) {
+				return l.Items, l.ResourceVersion
+			}),
 			watch:    kc.MultiKueueClusters().Watch,
 			sanitize: SanitizeMultiKueueCluster,
 		}, nil),
@@ -395,16 +313,11 @@ func (s *Scraper) scrapeRuntimeClasses(ctx context.Context, now time.Time) {
 		return
 	}
 	_, _ = scrapeInfraList(
+		ctx,
 		s,
 		"RuntimeClass",
 		now,
-		func() ([]nodev1.RuntimeClass, string, error) {
-			list, err := s.kubeClient.NodeV1().RuntimeClasses().List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return nil, "", err
-			}
-			return list.Items, list.ResourceVersion, nil
-		},
+		adaptList(s.kubeClient.NodeV1().RuntimeClasses().List, func(l *nodev1.RuntimeClassList) ([]nodev1.RuntimeClass, string) { return l.Items, l.ResourceVersion }),
 		func(rc *nodev1.RuntimeClass) (string, string, string, string, map[string]any, bool) {
 			return rc.Name, rc.Name, "", rc.ResourceVersion, SanitizeRuntimeClass(rc, s.hasher), true
 		},
@@ -416,16 +329,13 @@ func (s *Scraper) scrapePriorityClasses(ctx context.Context, now time.Time) {
 		return
 	}
 	_, _ = scrapeInfraList(
+		ctx,
 		s,
 		"PriorityClass",
 		now,
-		func() ([]schedulingv1.PriorityClass, string, error) {
-			list, err := s.kubeClient.SchedulingV1().PriorityClasses().List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return nil, "", err
-			}
-			return list.Items, list.ResourceVersion, nil
-		},
+		adaptList(s.kubeClient.SchedulingV1().PriorityClasses().List, func(l *schedulingv1.PriorityClassList) ([]schedulingv1.PriorityClass, string) {
+			return l.Items, l.ResourceVersion
+		}),
 		func(pc *schedulingv1.PriorityClass) (string, string, string, string, map[string]any, bool) {
 			if pc.Name == "system-cluster-critical" || pc.Name == "system-node-critical" {
 				return "", "", "", "", nil, false

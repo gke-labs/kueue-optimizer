@@ -29,22 +29,9 @@ func isSyntheticT0WorkloadName(name string) bool {
 }
 
 func cqHasMultiKueueAdmissionCheck(cqDoc map[string]any, mkACNames map[string]bool) bool {
-	spec := asMap(cqDoc["spec"])
-	if spec == nil {
-		return false
-	}
-	for _, rawName := range asSlice(spec["admissionChecks"]) {
-		if mkACNames[asString(rawName)] {
+	for _, acName := range CQApplicableAdmissionChecks(cqDoc, nil) {
+		if mkACNames[acName] {
 			return true
-		}
-	}
-	for _, key := range []string{"admissionChecksStrategy", "admissionCheckStrategy"} {
-		if acs := asMap(spec[key]); acs != nil {
-			for _, rawEntry := range asSlice(acs["admissionChecks"]) {
-				if entry := asMap(rawEntry); entry != nil && mkACNames[asString(entry["name"])] {
-					return true
-				}
-			}
 		}
 	}
 	return false

@@ -233,7 +233,7 @@ func synthesizeMissingT0Pods(
 		}
 	}
 
-	wfTrue, wfMult := extractWorkflowTrueDurationAndMultiplier(cand.RawObj)
+	wfTrue, wfMult := schema.ExtractWorkflowTrueDurationAndMultiplier(cand.RawObj)
 	synthDelEp, err := resolveT0PodEndEpoch(cand, nil, opts, wfTrue, wfMult, "full_duration", true)
 	if err != nil {
 		return nil, err

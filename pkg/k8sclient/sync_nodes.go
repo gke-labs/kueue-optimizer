@@ -22,6 +22,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // SyncKWOKNodes applies simulated KWOK nodes concurrently, preserves immutable podCIDR/podCIDRs,
@@ -40,8 +42,7 @@ func (c *ChamberClient) SyncKWOKNodes(
 	existingByName := make(map[string]map[string]any)
 	if existingItems, err := c.ListItems(ctx, "/api/v1/nodes", DefaultRequestOptions()); err == nil {
 		for _, item := range existingItems {
-			meta, _ := item["metadata"].(map[string]any)
-			if name := stringFromAny(meta["name"]); name != "" {
+			if name := schema.MetaName(item); name != "" {
 				existingByName[name] = item
 			}
 		}
@@ -71,8 +72,8 @@ func (c *ChamberClient) SyncKWOKNodes(
 	// Immediately stamp Ready=False + full allocatable/capacity onto t0-NotReady nodes.
 	if len(unhealthyT0) > 0 {
 		nowISO := time.Now().UTC().Format(time.RFC3339)
-		sortedUnhealthy := sortedMapKeys(unhealthyT0)
-		errStamp := runBounded(ctx, sortedUnhealthy, defaultChamberParallelWorkers, func(uName string) error {
+		sortedUnhealthy := schema.SortedKeys(unhealthyT0)
+		errStamp := schema.RunBounded(ctx, sortedUnhealthy, defaultChamberParallelWorkers, func(ctx context.Context, uName string) error {
 			statusPatch := buildT0NotReadyStatusPatch(nodesByName[uName], existingByName[uName], nowISO)
 			return c.MergePatchStatus(ctx, "v1", "Node", "", uName, statusPatch)
 		})
@@ -99,7 +100,7 @@ func (c *ChamberClient) SyncKWOKNodes(
 			if !staleDeleted {
 				staleNames := findStaleKWOKNodes(items, nodesByName)
 				if len(staleNames) > 0 {
-					errDel := runBounded(ctx, staleNames, defaultChamberParallelWorkers, func(name string) error {
+					errDel := schema.RunBounded(ctx, staleNames, defaultChamberParallelWorkers, func(ctx context.Context, name string) error {
 						return c.DeleteObj(ctx, "v1", "Node", "", name, true)
 					})
 					if errDel != nil {
@@ -114,21 +115,20 @@ func (c *ChamberClient) SyncKWOKNodes(
 			needsStatusPatch = needsStatusPatch[:0]
 
 			for _, item := range items {
-				meta, _ := item["metadata"].(map[string]any)
-				name := stringFromAny(meta["name"])
+				name := schema.MetaName(item)
 				targetDoc, tracked := nodesByName[name]
 				if !tracked {
 					continue
 				}
 				staleAlloc, staleCap, differs := diffNodeResourceStatus(item, targetDoc)
 				if _, isUnhealthy := unhealthyT0[name]; isUnhealthy {
-					if hasConditionStatus(item, "Ready", "False") {
+					if schema.HasConditionStatus(item, "Ready", "False") {
 						presentUnhealthy++
 						if differs {
 							needsStatusPatch = append(needsStatusPatch, statusPatchTask{targetDoc, staleAlloc, staleCap})
 						}
 					}
-				} else if hasConditionStatus(item, "Ready", "True") {
+				} else if schema.HasConditionTrue(item, "Ready") {
 					readyHealthy++
 					if differs {
 						needsStatusPatch = append(needsStatusPatch, statusPatchTask{targetDoc, staleAlloc, staleCap})
@@ -145,7 +145,7 @@ func (c *ChamberClient) SyncKWOKNodes(
 		if time.Now().After(deadline) {
 			break
 		}
-		if err := sleepWithContext(ctx, step); err != nil {
+		if err := schema.SleepContext(ctx, step); err != nil {
 			return err
 		}
 	}
@@ -158,7 +158,7 @@ func (c *ChamberClient) SyncKWOKNodes(
 	}
 
 	if len(needsStatusPatch) > 0 {
-		return runBounded(ctx, needsStatusPatch, defaultChamberParallelWorkers, func(t statusPatchTask) error {
+		return schema.RunBounded(ctx, needsStatusPatch, defaultChamberParallelWorkers, func(ctx context.Context, t statusPatchTask) error {
 			return c.SSAApplyNodeStatus(ctx, t.node, t.staleAlloc, t.staleCap)
 		})
 	}
@@ -176,7 +176,7 @@ func prepareKWOKNodeForSync(
 		meta = map[string]any{}
 	}
 	nd["metadata"] = meta
-	nname := strings.TrimSpace(stringFromAny(meta["name"]))
+	nname := strings.TrimSpace(schema.AsString(meta["name"]))
 	if nname == "" {
 		return nil, "", false, errors.New("KWOK node manifest missing metadata.name")
 	}
@@ -188,9 +188,9 @@ func prepareKWOKNodeForSync(
 	}
 
 	if exNode, exists := existingByName[nname]; exists {
-		exSpec, _ := exNode["spec"].(map[string]any)
-		exCIDR := stringFromAny(exSpec["podCIDR"])
-		exCIDRs, _ := asAnySlice(exSpec["podCIDRs"])
+		exSpec := schema.AsMap(exNode["spec"])
+		exCIDR := schema.AsString(exSpec["podCIDR"])
+		exCIDRs := schema.AsSlice(exSpec["podCIDRs"])
 		if exCIDR != "" || len(exCIDRs) > 0 {
 			if specBlk == nil {
 				specBlk = map[string]any{}
@@ -210,17 +210,17 @@ func prepareKWOKNodeForSync(
 		}
 	}
 
-	if strings.EqualFold(stringFromAny(anns[nodeFailedAnnotationKey]), "true") {
+	if strings.EqualFold(schema.AnyToString(anns[nodeFailedAnnotationKey]), "true") {
 		isUnhealthy = true
 		if specBlk == nil {
 			specBlk = map[string]any{}
 		}
-		existingTaints, _ := asAnySlice(specBlk["taints"])
+		existingTaints := schema.AsSlice(specBlk["taints"])
 		taints := make([]any, len(existingTaints))
 		copy(taints, existingTaints)
 		hasNotReadyTaint := false
 		for _, rawT := range taints {
-			if tm, ok := rawT.(map[string]any); ok && stringFromAny(tm["key"]) == "node.kubernetes.io/not-ready" {
+			if tm, ok := rawT.(map[string]any); ok && schema.AsString(tm["key"]) == "node.kubernetes.io/not-ready" {
 				hasNotReadyTaint = true
 				break
 			}
@@ -245,19 +245,19 @@ func prepareKWOKNodeForSync(
 }
 
 func buildT0NotReadyStatusPatch(uDoc, exNode map[string]any, nowISO string) map[string]any {
-	uSt, _ := uDoc["status"].(map[string]any)
+	uSt := schema.AsMap(uDoc["status"])
 	expAlloc := cloneMapOrEmpty(uSt["allocatable"])
 	expCap := cloneMapOrEmpty(uSt["capacity"])
 	if len(expCap) == 0 {
 		expCap = maps.Clone(expAlloc)
 	}
-	exSt, _ := exNode["status"].(map[string]any)
+	exSt := schema.AsMap(exNode["status"])
 	allocPatch := maps.Clone(expAlloc)
-	for _, sk := range staleResourceKeys(mapOrNil(exSt["allocatable"]), expAlloc) {
+	for _, sk := range staleResourceKeys(schema.AsMap(exSt["allocatable"]), expAlloc) {
 		allocPatch[sk] = nil
 	}
 	capPatch := maps.Clone(expCap)
-	for _, sk := range staleResourceKeys(mapOrNil(exSt["capacity"]), expCap) {
+	for _, sk := range staleResourceKeys(schema.AsMap(exSt["capacity"]), expCap) {
 		capPatch[sk] = nil
 	}
 	return map[string]any{
@@ -283,14 +283,13 @@ func buildT0NotReadyStatusPatch(uDoc, exNode map[string]any, nowISO string) map[
 func findStaleKWOKNodes(items []map[string]any, keepByName map[string]map[string]any) []string {
 	var staleNames []string
 	for _, item := range items {
-		meta, _ := item["metadata"].(map[string]any)
-		name := stringFromAny(meta["name"])
+		name := schema.MetaName(item)
 		if _, keep := keepByName[name]; keep || name == "" {
 			continue
 		}
-		lbls := mapOrNil(meta["labels"])
-		anns := mapOrNil(meta["annotations"])
-		if stringFromAny(lbls["type"]) == "kwok" || stringFromAny(anns[kwokNodeAnnotationKey]) == "fake" {
+		lbls := schema.MetaLabels(item)
+		anns := schema.MetaAnnotations(item)
+		if schema.AsString(lbls["type"]) == "kwok" || schema.AsString(anns[kwokNodeAnnotationKey]) == "fake" {
 			staleNames = append(staleNames, name)
 		}
 	}
@@ -298,15 +297,15 @@ func findStaleKWOKNodes(items []map[string]any, keepByName map[string]map[string
 }
 
 func diffNodeResourceStatus(actualItem, targetDoc map[string]any) (staleAlloc, staleCap []string, differs bool) {
-	actualSt := mapOrNil(actualItem["status"])
-	expectedSt := mapOrNil(targetDoc["status"])
-	expectedAlloc := mapOrNil(expectedSt["allocatable"])
-	expectedCap := mapOrNil(expectedSt["capacity"])
+	actualSt := schema.AsMap(actualItem["status"])
+	expectedSt := schema.AsMap(targetDoc["status"])
+	expectedAlloc := schema.AsMap(expectedSt["allocatable"])
+	expectedCap := schema.AsMap(expectedSt["capacity"])
 	if len(expectedCap) == 0 {
 		expectedCap = expectedAlloc
 	}
-	actualAlloc := mapOrNil(actualSt["allocatable"])
-	actualCap := mapOrNil(actualSt["capacity"])
+	actualAlloc := schema.AsMap(actualSt["allocatable"])
+	actualCap := schema.AsMap(actualSt["capacity"])
 
 	staleAlloc = staleResourceKeys(actualAlloc, expectedAlloc)
 	if len(actualCap) > 0 {
@@ -335,7 +334,7 @@ func staleResourceKeys(actual, expected map[string]any) []string {
 
 func resourceValuesDiffer(actual, expected map[string]any) bool {
 	for k, expVal := range expected {
-		if stringFromAny(actual[k]) != stringFromAny(expVal) {
+		if schema.AnyToString(actual[k]) != schema.AnyToString(expVal) {
 			return true
 		}
 	}

@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -371,7 +372,7 @@ func TestBuildDemoJobSetsDeterministicSizing(t *testing.T) {
 	for i, d := range docs {
 		idx := i + 1
 		meta := d["metadata"].(map[string]any)
-		if gotName := meta["name"].(string); gotName != "jobset-"+twoDigit(idx) {
+		if gotName := meta["name"].(string); gotName != fmt.Sprintf("jobset-%02d", idx) {
 			t.Errorf("docs[%d].name = %q", i, gotName)
 		}
 		if lbls := meta["labels"].(map[string]any); lbls["kueue.x-k8s.io/queue-name"] != DefaultDemoLocalQueue {
@@ -421,13 +422,6 @@ func TestBuildDemoJobSetsDeterministicSizing(t *testing.T) {
 			t.Errorf("tight JobSet %v (%dx %dCPU/%dGi) exceeds 8CPU/32Gi quota", d["metadata"].(map[string]any)["name"], pods, cpu, mem)
 		}
 	}
-}
-
-func twoDigit(n int) string {
-	if n < 10 {
-		return "0" + string(rune('0'+n))
-	}
-	return string(rune('0'+n/10)) + string(rune('0'+n%10))
 }
 
 func TestRunSingleDemoDryRunCleanupAndLiveFlow(t *testing.T) {
@@ -549,6 +543,14 @@ func TestRunSingleDemoDryRunCleanupAndLiveFlow(t *testing.T) {
 			o.PollInterval = time.Millisecond
 			o.ChamberClient = fakeCC
 			o.hooks = &singleRuntimeHooks{
+				commonDemoHooks: commonDemoHooks{
+					readLiveFairSharing: func(context.Context, *chamber.ChamberManager) (*bool, error) {
+						return ptr.To(false), nil
+					},
+					waitForPromScrape: func(context.Context, *chamber.ChamberManager, float64) (int64, error) { return 200, nil },
+					sleep:             func(context.Context, time.Duration) error { return nil },
+					nowEpoch:          func() float64 { return 100.0 },
+				},
 				deployChamber: func(context.Context, *chamber.ChamberManager, []map[string]any) error {
 					deployed = true
 					return nil
@@ -556,9 +558,6 @@ func TestRunSingleDemoDryRunCleanupAndLiveFlow(t *testing.T) {
 				cleanupChamber: func(context.Context, *chamber.ChamberManager) error {
 					cleanedUp = true
 					return nil
-				},
-				readLiveFairSharing: func(context.Context, *chamber.ChamberManager) (*bool, error) {
-					return ptr.To(false), nil
 				},
 				updateKueueImage: func(_ context.Context, _ *chamber.ChamberManager, img string, _ bool) error {
 					updatedImg = img
@@ -588,7 +587,6 @@ func TestRunSingleDemoDryRunCleanupAndLiveFlow(t *testing.T) {
 				captureSnapshot: func(context.Context, *k8sclient.ChamberClient, float64) map[string]any {
 					return map[string]any{"nodes": []any{}}
 				},
-				waitForPromScrape: func(context.Context, *chamber.ChamberManager, float64) (int64, error) { return 200, nil },
 				runSingleReport: func(_ context.Context, ro metrics.SingleChamberReportOptions, w io.Writer) error {
 					reported = true
 					if ro.JobSetCount != 2 || ro.TotalPods < 4 {
@@ -597,8 +595,6 @@ func TestRunSingleDemoDryRunCleanupAndLiveFlow(t *testing.T) {
 					_, _ = io.WriteString(w, "SINGLE_REPORT_OK\n")
 					return nil
 				},
-				sleep:    func(context.Context, time.Duration) error { return nil },
-				nowEpoch: func() float64 { return 100.0 },
 			}
 
 			rc := RunSingleDemo(context.Background(), o, &stdout, &stderr)

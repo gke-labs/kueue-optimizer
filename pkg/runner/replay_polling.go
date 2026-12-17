@@ -15,11 +15,11 @@
 package runner
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"io"
-	"math"
+	"maps"
+	"slices"
 	"sort"
 	"time"
 
@@ -67,11 +67,11 @@ type singleClusterReplayState struct {
 	nodeCapacityTimeline    []map[string]any
 	retiredServingWorkloads map[[2]string]map[string]any
 
-	evHeap               workflowHeap
-	updHeap              updateHeap
-	infHeap              infraHeap
-	deferredQueueDeletes infraHeap
-	delHeap              deletionHeap
+	evHeap               *minHeap[ScheduledWorkflow]
+	updHeap              *minHeap[ScheduledWorkflowUpdate]
+	infHeap              *minHeap[ScheduledInfraEvent]
+	deferredQueueDeletes *minHeap[ScheduledInfraEvent]
+	delHeap              *minHeap[ScheduledWorkflowDeletion]
 
 	initialWLByKey     map[[2]string]InitialWorkloadPodGroup
 	initialWLKeys      map[[2]string]bool
@@ -137,22 +137,7 @@ type singleClusterReplayState struct {
 }
 
 func (s *singleClusterReplayState) recordNodeCapacitySnapshot(epoch float64) {
-	totals := make(map[string]float64)
-	for _, allocMap := range s.liveNodeAlloc {
-		for rk, rv := range allocMap {
-			if rv > 0 {
-				totals[rk] += rv
-			}
-		}
-	}
-	capAny := make(map[string]any, len(totals))
-	for rk, rv := range totals {
-		capAny[rk] = rv
-	}
-	s.nodeCapacityTimeline = append(s.nodeCapacityTimeline, map[string]any{
-		"epoch":    epoch,
-		"capacity": capAny,
-	})
+	s.nodeCapacityTimeline = append(s.nodeCapacityTimeline, buildNodeCapacitySnapshot(s.liveNodeAlloc, epoch))
 }
 
 func newSingleClusterReplayState(mgr *chamber.ChamberManager, bundle *ScenarioBundle, opts ReplayOptions) *singleClusterReplayState {
@@ -214,14 +199,11 @@ func newSingleClusterReplayState(mgr *chamber.ChamberManager, bundle *ScenarioBu
 		}
 	}
 
-	s.evHeap = append(workflowHeap(nil), bundle.ScheduledWorkflows...)
-	heap.Init(&s.evHeap)
-	s.updHeap = append(updateHeap(nil), bundle.ScheduledWorkflowUpdates...)
-	heap.Init(&s.updHeap)
-	s.infHeap = append(infraHeap(nil), bundle.ScheduledInfraEvents...)
-	heap.Init(&s.infHeap)
-	s.delHeap = append(deletionHeap(nil), bundle.ScheduledWorkflowDeletions...)
-	heap.Init(&s.delHeap)
+	s.evHeap = newMinHeap(bundle.ScheduledWorkflows, lessScheduledWorkflow)
+	s.updHeap = newMinHeap(bundle.ScheduledWorkflowUpdates, lessScheduledUpdate)
+	s.infHeap = newMinHeap(bundle.ScheduledInfraEvents, lessScheduledInfra)
+	s.deferredQueueDeletes = newMinHeap[ScheduledInfraEvent](nil, lessScheduledInfra)
+	s.delHeap = newMinHeap(bundle.ScheduledWorkflowDeletions, lessScheduledDeletion)
 
 	for _, w := range bundle.InitialWorkloads {
 		k := [2]string{w.Namespace, w.WorkloadName}
@@ -262,24 +244,10 @@ func newSingleClusterReplayState(mgr *chamber.ChamberManager, bundle *ScenarioBu
 			s.recreatedNames[[2]string{d.Namespace, d.AppliedName}] = true
 		}
 	}
-	for _, qDoc := range bundle.PrereqAndQueueDocs {
-		qKind := asString(qDoc["kind"])
-		qMeta := asMap(qDoc["metadata"])
-		qName := asString(qMeta["name"])
-		if qKind == "LocalQueue" && qName != "" {
-			qNS := asString(qMeta["namespace"])
-			if qNS == "" {
-				qNS = "default"
-			}
-			if cqRef := asString(asMap(qDoc["spec"])["clusterQueue"]); cqRef != "" {
-				s.lqToCQ[[2]string{qNS, qName}] = cqRef
-			}
-		} else if qKind == "ClusterQueue" && qName != "" {
-			cRef, flvs := ExtractCQFlavorsAndCohort(qDoc)
-			s.cqToCohort[qName] = cRef
-			s.cqToFlavors[qName] = flvs
-		}
-	}
+	qt := buildQueueTrackers(bundle)
+	s.lqToCQ = qt.LQToCQ
+	s.cqToCohort = qt.CQToCohort
+	s.cqToFlavors = qt.CQToFlavors
 	for _, ip := range bundle.InitialPods {
 		addStringSet(s.knownStandalonePodNamesByNS, ip.Namespace, ip.Name)
 		if ap := asString(asMap(ip.Manifest["metadata"])["name"]); ap != "" {
@@ -479,8 +447,7 @@ func (s *singleClusterReplayState) reconcileVanishedUnseenWorkflows(ctx context.
 	if accounted+s.finiteBatchCancelled >= s.finiteBatchSubmitted {
 		return
 	}
-	graceSec := math.Max(2.0, s.pollIntervalSec*2.0)
-	cooldownSec := math.Max(5.0, s.pollIntervalSec*4.0)
+	graceSec, cooldownSec := vanishProbeThresholds(s.pollIntervalSec)
 	const maxProbesPerPoll = 16
 
 	knownByNS := make(map[string][]string)
@@ -525,34 +492,8 @@ func (s *singleClusterReplayState) reconcileVanishedUnseenWorkflows(ctx context.
 	limit := min(maxProbesPerPoll, len(cands))
 	for _, c := range cands[:limit] {
 		c.rec.LastProbeAt = now
-		if c.rec.Kind == "PodGroup" && len(c.rec.MemberPodNames) > 0 {
-			allGone := true
-			for _, mpName := range c.rec.MemberPodNames {
-				mpPath, err := deleteRESTPath("v1", "Pod", c.rec.Namespace, mpName)
-				if err != nil {
-					allGone = false
-					break
-				}
-				stMP, _, _ := s.client.APIRequest(ctx, "GET", mpPath, nil, "", k8sclient.DefaultRequestOptions())
-				if stMP != 404 {
-					allGone = false
-					break
-				}
-			}
-			if allGone {
-				vKey := [2]string{c.rec.Namespace, fmt.Sprintf("__vanished__/%s/%s#%d", c.rec.Kind, c.rec.AppliedName, c.key.IncarnationIndex)}
-				s.everFinishedSchedWLs[vKey] = true
-				delete(s.submittedBatchRecords, c.key)
-			}
-			continue
-		}
-		parentPath, err := deleteRESTPath(c.rec.APIVersion, c.rec.Kind, c.rec.Namespace, c.rec.AppliedName)
-		if err != nil {
-			continue
-		}
-		stParent, _, _ := s.client.APIRequest(ctx, "GET", parentPath, nil, "", k8sclient.DefaultRequestOptions())
-		if stParent == 404 {
-			vKey := [2]string{c.rec.Namespace, fmt.Sprintf("__vanished__/%s/%s#%d", c.rec.Kind, c.rec.AppliedName, c.key.IncarnationIndex)}
+		if probeParentVanished(ctx, s.client, k8sclient.DefaultRequestOptions(), c.rec.APIVersion, c.rec.Kind, c.rec.Namespace, c.rec.AppliedName, c.rec.MemberPodNames) {
+			vKey := [2]string{c.rec.Namespace, vanishedSyntheticWLName(c.rec.Kind, c.rec.AppliedName, c.key.IncarnationIndex)}
 			s.everFinishedSchedWLs[vKey] = true
 			delete(s.submittedBatchRecords, c.key)
 		}
@@ -568,31 +509,12 @@ func (s *singleClusterReplayState) checkAndResubmitEvictedInitialWorkloads(ctx c
 			s.everFinishedInitWLs[wk] = true
 		}
 	}
-	detectedEvicted := make(map[[2]string]bool)
-	for wk := range snap.EvictedWorkloadKeys {
-		if s.initialWLKeys[wk] && !s.everFinishedInitWLs[wk] {
-			detectedEvicted[wk] = true
-		}
-	}
-	if snap.WorkloadsQueryOK {
-		for wk := range s.initialWLKeys {
-			if !snap.PresentWorkloadKeys[wk] && !snap.FinishedWorkloadKeys[wk] && !s.everFinishedInitWLs[wk] {
-				detectedEvicted[wk] = true
-			}
-		}
-	}
-	var newlyEvicted [][2]string
-	for wk := range detectedEvicted {
-		if !s.resubmittedInitialWLs[wk] && !s.everFinishedInitWLs[wk] {
-			newlyEvicted = append(newlyEvicted, wk)
-		}
-	}
-	sort.Slice(newlyEvicted, func(i, j int) bool {
-		if newlyEvicted[i][0] != newlyEvicted[j][0] {
-			return newlyEvicted[i][0] < newlyEvicted[j][0]
-		}
-		return newlyEvicted[i][1] < newlyEvicted[j][1]
-	})
+	newlyEvicted := collectSortedEvictedT0Keys(
+		slices.Collect(maps.Keys(s.initialWLKeys)),
+		snap.PresentWorkloadKeys, snap.FinishedWorkloadKeys, snap.EvictedWorkloadKeys,
+		snap.WorkloadsQueryOK,
+		func(wk [2]string) bool { return s.resubmittedInitialWLs[wk] || s.everFinishedInitWLs[wk] },
+	)
 
 	for _, wlKey := range newlyEvicted {
 		s.resubmittedInitialWLs[wlKey] = true
@@ -604,20 +526,13 @@ func (s *singleClusterReplayState) checkAndResubmitEvictedInitialWorkloads(ctx c
 		if err := s.client.SSAApplyDoc(ctx, it.Manifest, ""); err != nil {
 			return err
 		}
-		resubApplied := asString(asMap(it.Manifest["metadata"])["name"])
-		if resubApplied == "" {
-			resubApplied = it.Name
-		}
+		resubApplied, resubKind := appliedNameAndKind(it.Manifest, it.Name, it.ObjectKind)
 		s.submittedNonCancelled[[2]string{it.Namespace, resubApplied}] = [3]string{it.Namespace, it.LocalQueueName, resubApplied}
 		s.totalPlanned++
 		s.submittedCount++
 		s.resubmittedExtraWLs++
 		resubLKey := logicalWLKey(it)
 		s.submittedLogicalWLs[resubLKey] = true
-		resubKind := asString(it.Manifest["kind"])
-		if resubKind == "" {
-			resubKind = it.ObjectKind
-		}
 		s.clearCancelledOwnerSpecsFor(it.Namespace, resubKind, resubApplied)
 		if pgName := itemPodGroupName(it); pgName != "" {
 			s.clearCancelledOwnerSpecsFor(it.Namespace, "PodGroup", pgName)

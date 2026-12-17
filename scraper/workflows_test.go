@@ -17,7 +17,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +36,6 @@ import (
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
-	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	kueuefake "sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 )
@@ -379,10 +377,7 @@ func TestWorkflowsSanitizationAndRecording(t *testing.T) {
 	uMap, _ := runtime.DefaultUnstructuredConverter.ToUnstructured(lws)
 	scraper.handleLeaderWorkerSetUnstructured(watch.Modified, &unstructured.Unstructured{Object: uMap})
 
-	rawWorkflows, err := os.ReadFile(scraper.cfg.WorkflowsFile)
-	if err != nil {
-		t.Fatalf("read workflows.json: %v", err)
-	}
+	rawWorkflows := mustReadFile(t, scraper.cfg.WorkflowsFile)
 	wfEvents := readJSONLines[WorkflowEvent](t, rawWorkflows)
 
 	if len(wfEvents) != 7 {
@@ -440,26 +435,10 @@ func TestSuppressOrphanDeletedForUnseenPreT0TerminalWorkflows(t *testing.T) {
 		{
 			name: "pre-t0 terminal Job deleted later emits no orphan Deleted",
 			run: func(s *Scraper) {
-				job := &batchv1.Job{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:              "old-finished",
-						Namespace:         "ai-lab",
-						CreationTimestamp: metav1.NewTime(t0.Add(-time.Hour)),
-						Labels:            map[string]string{KueueQueueLabel: "lq-main"},
-					},
-					Spec: batchv1.JobSpec{
-						Suspend: ptr.To(false),
-						Template: corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								RestartPolicy: corev1.RestartPolicyNever,
-								Containers:    []corev1.Container{{Name: "c", Image: "pause:3.10"}},
-							},
-						},
-					},
-					Status: batchv1.JobStatus{
-						Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}},
-					},
-				}
+				job := testJob("ai-lab", "old-finished", "lq-main", withJobCreated(t0.Add(-time.Hour)), withJobSuspend(false), func(j *batchv1.Job) {
+					j.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
+					j.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+				})
 				// Skipped during initial sync, then GC'd later via watch.Deleted.
 				s.handleJobWatchEventAt(watch.Added, job, t0, true)
 				s.handleJobWatchEventAt(watch.Deleted, job, t0.Add(10*time.Second), false)
@@ -468,22 +447,7 @@ func TestSuppressOrphanDeletedForUnseenPreT0TerminalWorkflows(t *testing.T) {
 		{
 			name: "unseen Deployment deleted via watch emits no orphan Deleted",
 			run: func(s *Scraper) {
-				deploy := &appsv1.Deployment{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:              "unseen-deploy",
-						Namespace:         "ai-lab",
-						CreationTimestamp: metav1.NewTime(t0),
-						Labels:            map[string]string{KueueQueueLabel: "lq-main"},
-					},
-					Spec: appsv1.DeploymentSpec{
-						Replicas: ptr.To[int32](1),
-						Template: corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{{Name: "c", Image: "pause:3.10"}},
-							},
-						},
-					},
-				}
+				deploy := testDeployment("ai-lab", "unseen-deploy", "lq-main", 1, withDeployCreated(t0))
 				s.handleDeploymentWatchEventAt(watch.Deleted, deploy, t0.Add(5*time.Second))
 			},
 		},
@@ -494,13 +458,9 @@ func TestSuppressOrphanDeletedForUnseenPreT0TerminalWorkflows(t *testing.T) {
 			s := newTestScraper(t, Config{}, nil, nil, nil)
 			tc.run(s)
 
-			rawWf, err := os.ReadFile(s.cfg.WorkflowsFile)
-			if err != nil {
-				t.Fatalf("read workflows.json: %v", err)
-			}
-			evs := readJSONLines[WorkflowEvent](t, rawWf)
+			evs := readWorkflowEvents(t, s)
 			if len(evs) != 0 {
-				t.Fatalf("expected 0 workflow events (no orphan Deleted), got %d:\n%s", len(evs), string(rawWf))
+				t.Fatalf("expected 0 workflow events (no orphan Deleted), got %d: %+v", len(evs), evs)
 			}
 		})
 	}
@@ -511,62 +471,27 @@ func TestSimpleWorkflowPreCheckRunsOnLockedBeforeParentCheck(t *testing.T) {
 
 	t.Run("out-of-order RayCluster before RayJob links child Pods to RayJob and Workload", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		rc := &rayv1.RayCluster{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "rj-parent-raycluster-abcde",
-				Namespace:         "ai-lab",
-				UID:               "rc-uid-1",
-				CreationTimestamp: metav1.NewTime(t0),
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: rayv1.GroupVersion.String(), Kind: "RayJob", Name: "rj-parent", Controller: ptr.To(true)}},
-			},
-			Spec: rayv1.RayClusterSpec{
-				Suspend: ptr.To(false),
-				HeadGroupSpec: rayv1.HeadGroupSpec{
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: DefaultPauseImage}}},
-					},
-				},
-			},
-		}
-		rj := &rayv1.RayJob{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "rj-parent",
-				Namespace:         "ai-lab",
-				UID:               "rj-uid-1",
-				CreationTimestamp: metav1.NewTime(t0),
-				Labels:            map[string]string{KueueQueueLabel: "lq-a"},
-			},
-			Spec: rayv1.RayJobSpec{Suspend: false},
-		}
-		wl := &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "rayjob-rj-parent-11111",
-				Namespace:         "ai-lab",
-				UID:               "wl-uid-rj",
-				CreationTimestamp: metav1.NewTime(t0),
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: rayv1.GroupVersion.String(), Kind: "RayJob", Name: "rj-parent", Controller: ptr.To(true)}},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
-			Status: kueuev1beta2.WorkloadStatus{
-				Admission:  &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
-				Conditions: []metav1.Condition{{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))}},
-			},
-		}
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "rj-parent-raycluster-abcde-head-xyz",
-				Namespace:         "ai-lab",
-				UID:               "pod-uid-rj",
-				CreationTimestamp: metav1.NewTime(t0.Add(2 * time.Second)),
-				Labels:            map[string]string{"ray.io/cluster": rc.Name, "ray.io/node-type": "head"},
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: rayv1.GroupVersion.String(), Kind: "RayCluster", Name: rc.Name, Controller: ptr.To(true)}},
-			},
-			Spec: corev1.PodSpec{
-				NodeName:   "n1",
-				Containers: []corev1.Container{{Name: "ray-head", Image: DefaultPauseImage}},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		}
+		rc := testRayCluster("ai-lab", "rj-parent-raycluster-abcde", "", func(r *rayv1.RayCluster) {
+			r.UID = "rc-uid-1"
+			r.CreationTimestamp = metav1.NewTime(t0)
+			r.OwnerReferences = []metav1.OwnerReference{testOwnerRef(rayv1.GroupVersion.String(), "RayJob", "rj-parent", true)}
+			r.Spec.Suspend = ptr.To(false)
+		})
+		rj := testRayJob("ai-lab", "rj-parent", "lq-a", func(r *rayv1.RayJob) {
+			r.UID = "rj-uid-1"
+			r.CreationTimestamp = metav1.NewTime(t0)
+		})
+		wl := testWorkload("ai-lab", "rayjob-rj-parent-11111",
+			withWlUID("wl-uid-rj"), withWlCreated(t0),
+			withWlOwner(rayv1.GroupVersion.String(), "RayJob", "rj-parent", true),
+			withWlQueue("lq-a"), withWlAdmitted("cq-a", t0.Add(time.Second)),
+		)
+		pod := testPod("ai-lab", "rj-parent-raycluster-abcde-head-xyz",
+			withPodUID("pod-uid-rj"), withPodCreated(t0.Add(2*time.Second)),
+			withPodLabels(map[string]string{"ray.io/cluster": rc.Name, "ray.io/node-type": "head"}),
+			withPodOwner(rayv1.GroupVersion.String(), "RayCluster", rc.Name, true),
+			withPodRunning("n1"),
+		)
 
 		// Out-of-order watch arrival: child RayCluster arrives before parent RayJob.
 		s.handleRayClusterWatchEventAt(watch.Added, rc, t0)
@@ -574,7 +499,7 @@ func TestSimpleWorkflowPreCheckRunsOnLockedBeforeParentCheck(t *testing.T) {
 		s.handleWorkloadWatchEventAt(watch.Added, wl, t0.Add(2*time.Second))
 		s.handlePodWatchEventAt(watch.Added, pod, t0.Add(3*time.Second), false)
 
-		evs := readJSONLines[InfraEvent](t, mustReadFile(t, s.cfg.InfraFile))
+		evs := readInfraEvents(t, s)
 		if len(evs) != 1 || evs[0].Payload == nil {
 			t.Fatalf("expected 1 Pod InfraEvent, got %d: %+v", len(evs), evs)
 		}
@@ -590,66 +515,23 @@ func TestSimpleWorkflowPreCheckRunsOnLockedBeforeParentCheck(t *testing.T) {
 
 	t.Run("out-of-order Job before JobSet links child Pods to JobSet and Workload", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
-		job := &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "js-parent-workers-0",
-				Namespace:         "ai-lab",
-				UID:               "job-uid-js",
-				CreationTimestamp: metav1.NewTime(t0),
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: jobsetv1alpha2.GroupVersion.String(), Kind: "JobSet", Name: "js-parent", Controller: ptr.To(true)}},
-			},
-			Spec: batchv1.JobSpec{
-				Suspend:  ptr.To(false),
-				Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}},
-			},
-		}
-		js := &jobsetv1alpha2.JobSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "js-parent",
-				Namespace:         "ai-lab",
-				UID:               "js-uid-1",
-				CreationTimestamp: metav1.NewTime(t0),
-				Labels:            map[string]string{KueueQueueLabel: "lq-a"},
-			},
-			Spec: jobsetv1alpha2.JobSetSpec{
-				Suspend: ptr.To(false),
-				ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
-					Name: "workers",
-					Template: batchv1.JobTemplateSpec{
-						Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}}},
-					},
-				}},
-			},
-		}
-		wl := &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "jobset-js-parent-11111",
-				Namespace:         "ai-lab",
-				UID:               "wl-uid-js",
-				CreationTimestamp: metav1.NewTime(t0),
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: jobsetv1alpha2.GroupVersion.String(), Kind: "JobSet", Name: "js-parent", Controller: ptr.To(true)}},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq-a"},
-			Status: kueuev1beta2.WorkloadStatus{
-				Admission:  &kueuev1beta2.Admission{ClusterQueue: "cq-a"},
-				Conditions: []metav1.Condition{{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))}},
-			},
-		}
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "js-parent-workers-0-0-abc",
-				Namespace:         "ai-lab",
-				UID:               "pod-uid-js",
-				CreationTimestamp: metav1.NewTime(t0.Add(2 * time.Second)),
-				Labels:            map[string]string{"batch.kubernetes.io/job-name": job.Name},
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, Controller: ptr.To(true)}},
-			},
-			Spec: corev1.PodSpec{
-				NodeName:   "n1",
-				Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		}
+		job := testJob("ai-lab", "js-parent-workers-0", "",
+			withJobUID("job-uid-js"), withJobCreated(t0),
+			withJobOwner(jobsetv1alpha2.GroupVersion.String(), "JobSet", "js-parent", true),
+			withJobSuspend(false),
+		)
+		js := testJobSet("ai-lab", "js-parent", "lq-a", withJSUID("js-uid-1"), withJSCreated(t0), withJSSuspend(false))
+		wl := testWorkload("ai-lab", "jobset-js-parent-11111",
+			withWlUID("wl-uid-js"), withWlCreated(t0),
+			withWlOwner(jobsetv1alpha2.GroupVersion.String(), "JobSet", "js-parent", true),
+			withWlQueue("lq-a"), withWlAdmitted("cq-a", t0.Add(time.Second)),
+		)
+		pod := testPod("ai-lab", "js-parent-workers-0-0-abc",
+			withPodUID("pod-uid-js"), withPodCreated(t0.Add(2*time.Second)),
+			withPodLabels(map[string]string{"batch.kubernetes.io/job-name": job.Name}),
+			withPodOwner("batch/v1", "Job", job.Name, true),
+			withPodRunning("n1"),
+		)
 
 		// Out-of-order watch arrival: child Job arrives before parent JobSet.
 		s.handleJobWatchEventAt(watch.Added, job, t0, false)
@@ -657,7 +539,7 @@ func TestSimpleWorkflowPreCheckRunsOnLockedBeforeParentCheck(t *testing.T) {
 		s.handleWorkloadWatchEventAt(watch.Added, wl, t0.Add(2*time.Second))
 		s.handlePodWatchEventAt(watch.Added, pod, t0.Add(3*time.Second), false)
 
-		evs := readJSONLines[InfraEvent](t, mustReadFile(t, s.cfg.InfraFile))
+		evs := readInfraEvents(t, s)
 		if len(evs) != 1 || evs[0].Payload == nil {
 			t.Fatalf("expected 1 Pod InfraEvent, got %d: %+v", len(evs), evs)
 		}
@@ -672,28 +554,14 @@ func TestSimpleWorkflowPreCheckRunsOnLockedBeforeParentCheck(t *testing.T) {
 	})
 
 	t.Run("Phase-A non-Kueue child Job and RayCluster watch.Deleted cleans map entries without leak", func(t *testing.T) {
-		nonKueueJob := &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            "nk-js-job-0",
-				Namespace:       "ai-lab",
-				UID:             "nk-job-uid",
-				OwnerReferences: []metav1.OwnerReference{{APIVersion: jobsetv1alpha2.GroupVersion.String(), Kind: "JobSet", Name: "nk-js", Controller: ptr.To(true)}},
-			},
-			Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: DefaultPauseImage}}}}},
-		}
-		nonKueueRC := &rayv1.RayCluster{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            "nk-rj-rc",
-				Namespace:       "ai-lab",
-				UID:             "nk-rc-uid",
-				OwnerReferences: []metav1.OwnerReference{{APIVersion: rayv1.GroupVersion.String(), Kind: "RayJob", Name: "nk-rj", Controller: ptr.To(true)}},
-			},
-			Spec: rayv1.RayClusterSpec{
-				HeadGroupSpec: rayv1.HeadGroupSpec{
-					Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "ray-head", Image: DefaultPauseImage}}}},
-				},
-			},
-		}
+		nonKueueJob := testJob("ai-lab", "nk-js-job-0", "",
+			withJobUID("nk-job-uid"),
+			withJobOwner(jobsetv1alpha2.GroupVersion.String(), "JobSet", "nk-js", true),
+		)
+		nonKueueRC := testRayCluster("ai-lab", "nk-rj-rc", "", func(r *rayv1.RayCluster) {
+			r.UID = "nk-rc-uid"
+			r.OwnerReferences = []metav1.OwnerReference{testOwnerRef(rayv1.GroupVersion.String(), "RayJob", "nk-rj", true)}
+		})
 		rcUnstructured, err := runtime.DefaultUnstructuredConverter.ToUnstructured(nonKueueRC)
 		if err != nil {
 			t.Fatalf("to unstructured: %v", err)
@@ -701,10 +569,7 @@ func TestSimpleWorkflowPreCheckRunsOnLockedBeforeParentCheck(t *testing.T) {
 		rcU := &unstructured.Unstructured{Object: rcUnstructured}
 		rcU.SetGroupVersionKind(rayv1.GroupVersion.WithKind("RayCluster"))
 
-		kubeClient := kubefake.NewSimpleClientset(
-			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ai-lab"}},
-			nonKueueJob,
-		)
+		kubeClient := kubefake.NewSimpleClientset(testNS("ai-lab"), nonKueueJob)
 		scheme := runtime.NewScheme()
 		dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
 			rayClusterGVR: "RayClusterList",

@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func TestMockAdmissionCheckExtensionAndOfflineKustomize(t *testing.T) {
@@ -51,12 +52,12 @@ func TestMockAdmissionCheckExtensionAndOfflineKustomize(t *testing.T) {
 	// Find the first Deployment image in ext.HostDocs to test image rewriting.
 	var origImg string
 	for _, d := range ext.HostDocs {
-		if strVal(d["kind"]) != "Deployment" {
+		if schema.AsString(d["kind"]) != "Deployment" {
 			continue
 		}
-		ctrs := sliceVal(mapVal(mapVal(mapVal(d["spec"])["template"])["spec"])["containers"])
+		ctrs := schema.AsSlice(schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["spec"])["containers"])
 		if len(ctrs) > 0 {
-			origImg = strVal(mapVal(ctrs[0])["image"])
+			origImg = schema.AnyToString(schema.AsMap(ctrs[0])["image"])
 			break
 		}
 	}
@@ -70,38 +71,38 @@ func TestMockAdmissionCheckExtensionAndOfflineKustomize(t *testing.T) {
 	})
 	foundDep := false
 	for _, d := range rendered {
-		if strVal(d["kind"]) != "Deployment" {
+		if schema.AsString(d["kind"]) != "Deployment" {
 			continue
 		}
 		foundDep = true
-		depName := strVal(mapVal(d["metadata"])["name"])
-		tplMeta := mapVal(mapVal(mapVal(d["spec"])["template"])["metadata"])
-		if strVal(mapVal(tplMeta["labels"])["kueue-optimizer.gke.io/deployment"]) != depName {
+		depName := schema.MetaName(d)
+		tplMeta := schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["metadata"])
+		if schema.AnyToString(schema.AsMap(tplMeta["labels"])["kueue-optimizer.gke.io/deployment"]) != depName {
 			t.Errorf("expected pod template deployment label %q", depName)
 		}
-		podSpec := mapVal(mapVal(mapVal(d["spec"])["template"])["spec"])
+		podSpec := schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["spec"])
 		if podSpec["automountServiceAccountToken"] != false {
 			t.Errorf("expected automountServiceAccountToken=false")
 		}
 		if _, hasSA := podSpec["serviceAccountName"]; hasSA {
 			t.Errorf("serviceAccountName should be stripped")
 		}
-		inits := sliceVal(podSpec["initContainers"])
+		inits := schema.AsSlice(podSpec["initContainers"])
 		if len(inits) < 2 {
 			t.Fatalf("expected apply-ext-crds + wait-ext-crds initContainers, got %d", len(inits))
 		}
-		firstInit := mapVal(inits[0])
-		if strVal(firstInit["name"]) != "apply-ext-crds" {
+		firstInit := schema.AsMap(inits[0])
+		if schema.AnyToString(firstInit["name"]) != "apply-ext-crds" {
 			t.Errorf("first initContainer = %q, want apply-ext-crds", firstInit["name"])
 		}
-		runAsUser, _ := intVal(mapVal(firstInit["securityContext"])["runAsUser"])
+		runAsUser, _ := schema.AsInt(schema.AsMap(firstInit["securityContext"])["runAsUser"])
 		if runAsUser != 65532 {
 			t.Errorf("initContainer runAsUser = %d, want 65532", runAsUser)
 		}
-		ctr := mapVal(sliceVal(podSpec["containers"])[0])
+		ctr := schema.AsMap(schema.AsSlice(podSpec["containers"])[0])
 		hasKC := false
-		for _, e := range sliceVal(ctr["env"]) {
-			if strVal(mapVal(e)["name"]) == "KUBECONFIG" && strVal(mapVal(e)["value"]) == ChamberKubeconfigPath {
+		for _, e := range schema.SliceOfMaps(ctr["env"]) {
+			if schema.AnyToString(e["name"]) == "KUBECONFIG" && schema.AnyToString(e["value"]) == ChamberKubeconfigPath {
 				hasKC = true
 			}
 		}
@@ -146,8 +147,8 @@ func TestMockAdmissionCheckExtensionAndOfflineKustomize(t *testing.T) {
 		foundExtCM := false
 		foundExtDep := false
 		for _, d := range docs {
-			k := strVal(d["kind"])
-			n := strVal(mapVal(d["metadata"])["name"])
+			k := schema.AsString(d["kind"])
+			n := schema.MetaName(d)
 			if k == "ConfigMap" && n == "ext-mock-admission-check-crds" {
 				foundExtCM = true
 			}
@@ -252,7 +253,7 @@ spec:
 		{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "ns-a"}},
 	}
 	ordered := OrderNamespacesFirst(bootDocs)
-	if strVal(ordered[0]["kind"]) != "Namespace" {
+	if schema.AsString(ordered[0]["kind"]) != "Namespace" {
 		t.Errorf("expected Namespace first, got %v", ordered[0]["kind"])
 	}
 	bootYAML, err := RenderExtensionBootstrapYAML(bootDocs, []byte("CA-PEM"))

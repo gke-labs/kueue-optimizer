@@ -37,6 +37,8 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // IsLocalhostPortOpen reports whether localhost:<port> (IPv4 127.0.0.1 or IPv6 ::1)
@@ -114,12 +116,8 @@ func WaitLocalhostPortFree(ctx context.Context, port int, wait time.Duration) bo
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			return false
 		}
-		timer := time.NewTimer(100 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if err := schema.SleepContext(ctx, 100*time.Millisecond); err != nil {
 			return false
-		case <-timer.C:
 		}
 	}
 }

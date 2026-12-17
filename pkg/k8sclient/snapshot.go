@@ -18,6 +18,8 @@ import (
 	"context"
 	"maps"
 	"time"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // CaptureClusterSaturationSnapshot captures exact Node capacities, Kueue Workloads
@@ -119,24 +121,14 @@ func mergeRetiredServingWorkloads(live, retired []map[string]any) []map[string]a
 }
 
 func workloadObjectKey(w map[string]any) [2]string {
-	meta, _ := w["metadata"].(map[string]any)
-	ns := stringFromAny(meta["namespace"])
+	ns := schema.MetaNamespace(w)
 	if ns == "" {
 		ns = "default"
 	}
-	return [2]string{ns, stringFromAny(meta["name"])}
+	return [2]string{ns, schema.MetaName(w)}
 }
 
 func isPreGCOwnerNotFound(w map[string]any) bool {
-	st := mapOrNil(w["status"])
-	conds, _ := asAnySlice(st["conditions"])
-	for _, rawC := range conds {
-		cm, ok := rawC.(map[string]any)
-		if ok && stringFromAny(cm["type"]) == "Finished" &&
-			stringFromAny(cm["status"]) == "True" &&
-			stringFromAny(cm["reason"]) == "OwnerNotFound" {
-			return true
-		}
-	}
-	return false
+	cm := schema.GetCondition(w, "Finished")
+	return cm != nil && schema.AsString(cm["status"]) == "True" && schema.AsString(cm["reason"]) == "OwnerNotFound"
 }

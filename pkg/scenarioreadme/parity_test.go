@@ -23,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func firstLineDiff(got, want string) string {
@@ -34,11 +36,11 @@ func firstLineDiff(got, want string) string {
 	}
 	for i := 0; i < n; i++ {
 		if gotLines[i] != wantLines[i] {
-			return "line " + formatCommaInt(int64(i+1)) + ":\n  got:  " + gotLines[i] + "\n  want: " + wantLines[i]
+			return "line " + schema.FormatCommaInt(int64(i+1)) + ":\n  got:  " + gotLines[i] + "\n  want: " + wantLines[i]
 		}
 	}
 	if len(gotLines) != len(wantLines) {
-		return "line count mismatch: got " + formatCommaInt(int64(len(gotLines))) + " vs want " + formatCommaInt(int64(len(wantLines)))
+		return "line count mismatch: got " + schema.FormatCommaInt(int64(len(gotLines))) + " vs want " + schema.FormatCommaInt(int64(len(wantLines)))
 	}
 	return "unknown diff"
 }
@@ -102,7 +104,7 @@ func TestParityAllCommittedScenarios(t *testing.T) {
 					if n <= 15 {
 						mu.Lock()
 						errs = append(errs, rel+": byte-for-byte drift ("+
-							formatCommaInt(int64(len(got)))+" got vs "+formatCommaInt(int64(len(wantBytes)))+" want bytes):\n"+
+							schema.FormatCommaInt(int64(len(got)))+" got vs "+schema.FormatCommaInt(int64(len(wantBytes)))+" want bytes):\n"+
 							firstLineDiff(got, string(wantBytes)))
 						mu.Unlock()
 					}

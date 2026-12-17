@@ -41,7 +41,7 @@ const (
 	DefaultCQ         = "cq-mk"
 	DefaultLQ         = "lq-mk"
 
-	KueueAPIVersion      = "kueue.x-k8s.io/v1beta2"
+	KueueAPIVersion      = common.KueueAPIVersion
 	MultiKueueController = "kueue.x-k8s.io/multikueue"
 	AccelNodeLabel       = "cloud.google.com/gke-tpu-accelerator"
 	TPUResource          = "google.com/tpu"
@@ -104,11 +104,7 @@ func NodeQuota(numNodes int) QuotaSpec {
 var ZeroQuota = NodeQuota(0)
 
 func podRequests() common.OrderedObj {
-	return common.Obj(
-		common.K("cpu", "4"),
-		common.K("memory", "16Gi"),
-		common.K(TPUResource, "4"),
-	)
+	return common.MakeResourceMap(4, 16, 4)
 }
 
 // FmtTS formats BaseTime + max(0, offsetSec) as RFC3339 UTC.
@@ -261,14 +257,7 @@ func kueueObject(kind, uidPrefix, name string, extra ...common.KV) common.Ordere
 
 // MakeNamespace builds the default workload Namespace object.
 func MakeNamespace() common.OrderedObj {
-	return common.Obj(
-		common.K("apiVersion", "v1"),
-		common.K("kind", "Namespace"),
-		common.K("metadata", common.Obj(
-			common.K("name", DefaultNS),
-			common.K("uid", common.DetUID(fmt.Sprintf("ns:%s", DefaultNS))),
-		)),
-	)
+	return common.MakeNamespace(DefaultNS, "", nil)
 }
 
 // MakeNode builds a healthy standard KWOK Node for a worker, optionally labeled for 7-level TAS.
@@ -278,29 +267,16 @@ func MakeNode(worker *ClusterEvents, node int, withTopology bool, accelLabel str
 	}
 	name := worker.NodeName(node)
 	shortW := worker.ShortName()
-	labels := common.Obj(
-		common.K("type", "kwok"),
-		common.K("kubernetes.io/arch", "amd64"),
-		common.K("kubernetes.io/os", "linux"),
-		common.K("kubernetes.io/role", "agent"),
-		common.K("node-role.kubernetes.io/agent", ""),
-		common.K("kueue-optimizer.gke.io/node-role", "agent"),
-		common.K("kubernetes.io/hostname", name),
-		common.K(AccelNodeLabel, accelLabel),
-	)
+	labels := common.KWOKBaseNodeLabels(name)
+	labels.Set(AccelNodeLabel, accelLabel)
 	if withTopology {
 		blockID := node / 64
 		clusterID := node / 16
 		localIdx := node % 16
 		rackID := localIdx / 4
 		cTag := fmt.Sprintf("%s-c%02d", shortW, clusterID)
-		labels.Merge(common.Obj(
-			common.K("cloud.google.com/gce-topology-block", fmt.Sprintf("%s-blk-%02d", shortW, blockID)),
-			common.K("cloud.google.com/gke-tpu-partition-4x4x4-id", cTag),
-			common.K("cloud.google.com/gke-tpu-partition-2x4x4-id", fmt.Sprintf("%s-p244-%d", cTag, rackID/2)),
-			common.K(RackLevel, fmt.Sprintf("%s-p224-%d", cTag, rackID)),
-			common.K("cloud.google.com/gke-tpu-partition-2x2x2-id", fmt.Sprintf("%s-p222-%d", cTag, localIdx/2)),
-			common.K("cloud.google.com/gke-tpu-partition-2x2x1-id", fmt.Sprintf("%s-p221-%02d", cTag, node)),
+		labels.Merge(common.TASTopologyLabels(
+			fmt.Sprintf("%s-blk-%02d", shortW, blockID), cTag, rackID/2, rackID, localIdx/2, node,
 		))
 	}
 	return common.MakeKWOKNode(common.KWOKNodeOptions{
@@ -317,11 +293,7 @@ func MakeNode(worker *ClusterEvents, node int, withTopology bool, accelLabel str
 
 // MakeTopology builds the default 7-level TAS Topology object.
 func MakeTopology() common.OrderedObj {
-	levels := make([]common.OrderedObj, len(common.TopologyLevels))
-	for i, lbl := range common.TopologyLevels {
-		levels[i] = common.Obj(common.K("nodeLabel", lbl))
-	}
-	return kueueObject("Topology", "topo", DefaultTopology, common.K("spec", common.Obj(common.K("levels", levels))))
+	return common.MakeTopology(DefaultTopology, "", nil)
 }
 
 // MakeFlavor builds a ResourceFlavor object.
@@ -332,45 +304,35 @@ func MakeFlavor(name string, withTopology bool, accelLabel string) common.Ordere
 	if accelLabel == "" {
 		accelLabel = DefaultAccelLabel
 	}
-	spec := common.Obj(
-		common.K("nodeLabels", common.Obj(
+	topoName := ""
+	if withTopology {
+		topoName = DefaultTopology
+	}
+	return common.MakeResourceFlavor(common.ResourceFlavorOptions{
+		Name: name,
+		NodeLabels: common.Obj(
 			common.K(AccelNodeLabel, accelLabel),
 			common.K("type", "kwok"),
-		)),
-	)
-	if withTopology {
-		spec.Set("topologyName", DefaultTopology)
-	}
-	return kueueObject("ResourceFlavor", "rf", name, common.K("spec", spec))
+		),
+		TopologyName: topoName,
+	})
 }
 
 // MakePriorityClass builds a WorkloadPriorityClass object.
 func MakePriorityClass(name string, value int) common.OrderedObj {
-	return kueueObject("WorkloadPriorityClass", "wpc", name, common.K("value", value))
+	return common.MakeWorkloadPriorityClass(name, "", value)
 }
 
 func resourceGroup(tpuQuota, cpuQuota, memGiQuota int, flavorName string) common.OrderedObj {
-	return common.Obj(
-		common.K("coveredResources", []string{"cpu", "memory", TPUResource}),
-		common.K("flavors", []common.OrderedObj{
-			common.Obj(
-				common.K("name", flavorName),
-				common.K("resources", []common.OrderedObj{
-					common.Obj(common.K("name", "cpu"), common.K("nominalQuota", strconv.Itoa(cpuQuota))),
-					common.Obj(common.K("name", "memory"), common.K("nominalQuota", fmt.Sprintf("%dGi", memGiQuota))),
-					common.Obj(common.K("name", TPUResource), common.K("nominalQuota", strconv.Itoa(tpuQuota))),
-				}),
-			),
-		}),
-	)
+	return common.MakeStandardResourceGroup(flavorName, cpuQuota, memGiQuota, common.IntPtr(tpuQuota), nil, nil)
 }
 
 // MakeCohort builds a Cohort object with optional quota (defaulting to 0).
 func MakeCohort(name string, quota QuotaSpec) common.OrderedObj {
-	group := resourceGroup(quota.TPU, quota.CPU, quota.MemGi, DefaultFlavor)
-	return kueueObject("Cohort", "cohort", name, common.K("spec", common.Obj(
-		common.K("resourceGroups", []common.OrderedObj{group}),
-	)))
+	return common.MakeCohort(common.CohortOptions{
+		Name:           name,
+		ResourceGroups: []common.OrderedObj{resourceGroup(quota.TPU, quota.CPU, quota.MemGi, DefaultFlavor)},
+	})
 }
 
 // ClusterQueueOptions configures MakeClusterQueue.
@@ -410,65 +372,31 @@ func MakeClusterQueue(opts ClusterQueueOptions) common.OrderedObj {
 	if flavorName == "" {
 		flavorName = DefaultFlavor
 	}
-	queueingStrategy := opts.QueueingStrategy
-	if queueingStrategy == "" {
-		queueingStrategy = "BestEffortFIFO"
-	}
-	withinCQ := opts.WithinCQ
-	if withinCQ == "" {
-		withinCQ = "Never"
-	}
 	reclaim := opts.ReclaimWithinCohort
 	if reclaim == "" {
 		reclaim = "Never"
 	}
-
-	spec := common.Obj(
-		common.K("namespaceSelector", common.Obj()),
-		common.K("queueingStrategy", queueingStrategy),
-		common.K("preemption", common.Obj(
-			common.K("withinClusterQueue", withinCQ),
-			common.K("reclaimWithinCohort", reclaim),
-		)),
-		common.K("resourceGroups", []common.OrderedObj{
-			resourceGroup(tpuQ, cpuQ, memQ, flavorName),
-		}),
-	)
-	if opts.CohortName != "" {
-		spec.Set("cohortName", opts.CohortName)
-	}
-	if opts.FairSharingWeight != "" {
-		spec.Set("fairSharing", common.Obj(common.K("weight", opts.FairSharingWeight)))
-	}
-	if len(opts.AdmissionChecks) > 0 {
-		acs := make([]common.OrderedObj, len(opts.AdmissionChecks))
-		for i, ac := range opts.AdmissionChecks {
-			acs[i] = common.Obj(common.K("name", ac))
-		}
-		spec.Set("admissionChecksStrategy", common.Obj(common.K("admissionChecks", acs)))
-	}
-	if opts.AdmissionMode != "" {
-		spec.Set("admissionScope", common.Obj(common.K("admissionMode", opts.AdmissionMode)))
-	}
-	return kueueObject("ClusterQueue", "cq", opts.Name, common.K("spec", spec))
+	return common.MakeClusterQueue(common.ClusterQueueOptions{
+		Name:                opts.Name,
+		QueueingStrategy:    opts.QueueingStrategy,
+		WithinClusterQueue:  opts.WithinCQ,
+		ReclaimWithinCohort: reclaim,
+		CohortName:          opts.CohortName,
+		FairSharingWeight:   opts.FairSharingWeight,
+		AdmissionChecks:     opts.AdmissionChecks,
+		AdmissionMode:       opts.AdmissionMode,
+		ResourceGroups:      []common.OrderedObj{resourceGroup(tpuQ, cpuQ, memQ, flavorName)},
+	})
 }
 
 // MakeLocalQueue builds a LocalQueue object in DefaultNS.
 func MakeLocalQueue(name, clusterQueue, fairSharingWeight string) common.OrderedObj {
-	spec := common.Obj(common.K("clusterQueue", clusterQueue))
-	if fairSharingWeight != "" {
-		spec.Set("fairSharing", common.Obj(common.K("weight", fairSharingWeight)))
-	}
-	return common.Obj(
-		common.K("apiVersion", KueueAPIVersion),
-		common.K("kind", "LocalQueue"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("namespace", DefaultNS),
-			common.K("uid", common.DetUID(fmt.Sprintf("lq:%s/%s", DefaultNS, name))),
-		)),
-		common.K("spec", spec),
-	)
+	return common.MakeLocalQueue(common.LocalQueueOptions{
+		Name:              name,
+		Namespace:         DefaultNS,
+		ClusterQueue:      clusterQueue,
+		FairSharingWeight: fairSharingWeight,
+	})
 }
 
 // MakeMultiKueueCluster builds a MultiKueueCluster object, with optional cluster-outage annotation.

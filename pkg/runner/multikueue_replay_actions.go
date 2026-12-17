@@ -15,7 +15,6 @@
 package runner
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"math"
@@ -23,6 +22,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func (s *multiKueueReplaySession) resolveInitWLKey(key string, wlKey [2]string) [2]string {
@@ -96,20 +96,9 @@ func (s *multiKueueReplaySession) isStoppedOrExited() bool {
 }
 
 func (s *multiKueueReplaySession) recordNodeCapacitySnapshot(key string, epoch float64) {
-	totals := make(map[string]float64)
-	for _, allocMap := range s.liveNodeAlloc[key] {
-		for rk, rv := range allocMap {
-			if rv > 0 {
-				totals[rk] += rv
-			}
-		}
-	}
-	capAny := make(map[string]any, len(totals))
-	for rk, rv := range totals {
-		capAny[rk] = rv
-	}
+	snap := buildNodeCapacitySnapshot(s.liveNodeAlloc[key], epoch)
 	s.stateMu.Lock()
-	s.nodeTimelines[key] = append(s.nodeTimelines[key], map[string]any{"epoch": epoch, "capacity": capAny})
+	s.nodeTimelines[key] = append(s.nodeTimelines[key], snap)
 	s.stateMu.Unlock()
 }
 
@@ -193,7 +182,7 @@ func (s *multiKueueReplaySession) executeInfraEvent(ctx context.Context, key str
 
 	qt := s.queueTracker[key]
 	prog := s.progress[key]
-	pendingItems := append([]ScheduledWorkflow(nil), (*s.createHeaps[key])...)
+	pendingItems := append([]ScheduledWorkflow(nil), s.createHeaps[key].Items()...)
 	var activeInit []InitialWorkloadPodGroup
 	for _, w := range s.activeInitialWLs[key] {
 		rawK := [2]string{w.Namespace, w.WorkloadName}
@@ -236,37 +225,8 @@ func (s *multiKueueReplaySession) executeInfraEvent(ctx context.Context, key str
 		return &resched, nil
 	}
 
-	if ie.ObjectKind == "Node" && ie.Name != "" {
-		liveAlloc := s.liveNodeAlloc[key]
-		if reason == "not_found" {
-			delete(liveAlloc, ie.Name)
-		} else if ie.EventType == "Deleted" {
-			if _, ok := liveAlloc[ie.Name]; ok {
-				delete(liveAlloc, ie.Name)
-				s.recordNodeCapacitySnapshot(key, float64(time.Now().UnixNano())/1e9)
-			}
-		} else if ie.EventType == "New" && ie.Manifest != nil {
-			if newAlloc := ExtractNodeAlloc(ie.Manifest); len(newAlloc) > 0 && !floatMapEqual(newAlloc, liveAlloc[ie.Name]) {
-				liveAlloc[ie.Name] = newAlloc
-				s.recordNodeCapacitySnapshot(key, float64(time.Now().UnixNano())/1e9)
-			}
-		} else if ie.EventType == "Update" {
-			if ie.HasExplicitCapacity && ie.Manifest != nil {
-				if newAlloc := ExtractNodeAlloc(ie.Manifest); len(newAlloc) > 0 && !floatMapEqual(newAlloc, liveAlloc[ie.Name]) {
-					liveAlloc[ie.Name] = newAlloc
-					s.recordNodeCapacitySnapshot(key, float64(time.Now().UnixNano())/1e9)
-				}
-			} else if _, exists := liveAlloc[ie.Name]; !exists {
-				if orig, ok := s.initialNodeAlloc[key][ie.Name]; ok {
-					cp := make(map[string]float64, len(orig))
-					for rk, rv := range orig {
-						cp[rk] = rv
-					}
-					liveAlloc[ie.Name] = cp
-					s.recordNodeCapacitySnapshot(key, float64(time.Now().UnixNano())/1e9)
-				}
-			}
-		}
+	if applyNodeInfraCapacityUpdate(s.liveNodeAlloc[key], s.initialNodeAlloc[key], ie, reason, false) {
+		s.recordNodeCapacitySnapshot(key, float64(time.Now().UnixNano())/1e9)
 	}
 	return nil, nil
 }
@@ -284,7 +244,7 @@ func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string,
 		if s.cancelledUnsubmitted[key][incKey] {
 			return nil
 		}
-		for _, item := range *s.createHeaps[key] {
+		for _, item := range s.createHeaps[key].Items() {
 			if item.Namespace == delEv.Namespace && item.ObjectKind == delEv.ObjectKind && item.Name == delEv.Name && item.IncarnationIndex == delEv.IncarnationIndex {
 				s.cancelledUnsubmitted[key][incKey] = true
 				s.totalPlanned = max(0, s.totalPlanned-1)
@@ -349,19 +309,7 @@ func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string,
 			if iwlPrimary, ok := s.initialWLByKey[key][synthKey]; ok && iwlPrimary.RawParentManifest != nil {
 				parentAPIVer = asString(iwlPrimary.RawParentManifest["apiVersion"])
 			}
-			hasFutureParent := pendingCreateNames[parentName]
-			if !hasFutureParent {
-				for _, item := range *s.createHeaps[key] {
-					n := metaName(item.Manifest)
-					if n == "" {
-						n = item.Name
-					}
-					if item.Namespace == delEv.Namespace && n == parentName {
-						hasFutureParent = true
-						break
-					}
-				}
-			}
+			hasFutureParent := pendingCreateNames[parentName] || hasFutureSameNameCreate(s.createHeaps[key].Items(), delEv.Namespace, parentName)
 			pDelEv := delEv
 			pDelEv.ObjectKind = parentKind
 			pDelEv.ManifestKind = parentKind
@@ -375,18 +323,8 @@ func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string,
 		} else {
 			for _, sk := range sibSynthKeys {
 				if iwl, ok := s.initialWLByKey[key][sk]; ok {
-					for _, pSpec := range iwl.Pods {
-						pmName := metaName(pSpec.Manifest)
-						if pmName == "" {
-							pmName = pSpec.Name
-						}
-						if _, _, err := CheckedAPIRequest(
-							ctx, client, "DELETE",
-							fmt.Sprintf("/api/v1/namespaces/%s/pods/%s?gracePeriodSeconds=0", delEv.Namespace, pmName),
-							nil, "", true, fmt.Sprintf("Delete t0 Pod '%s/%s'", delEv.Namespace, pmName),
-						); err != nil {
-							return err
-						}
+					if err := deleteT0WorkloadPods(ctx, client, delEv.Namespace, iwl.Pods); err != nil {
+						return err
 					}
 				}
 			}
@@ -407,19 +345,7 @@ func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string,
 		return nil
 	}
 
-	hasFutureSame := pendingCreateNames[delEv.AppliedName]
-	if !hasFutureSame {
-		for _, item := range *s.createHeaps[key] {
-			n := metaName(item.Manifest)
-			if n == "" {
-				n = item.Name
-			}
-			if item.Namespace == delEv.Namespace && n == delEv.AppliedName {
-				hasFutureSame = true
-				break
-			}
-		}
-	}
+	hasFutureSame := pendingCreateNames[delEv.AppliedName] || hasFutureSameNameCreate(s.createHeaps[key].Items(), delEv.Namespace, delEv.AppliedName)
 	if err := DeleteWorkflowAndChildren(ctx, client, delEv, delEv.DeleteReason == "before_recreate" || hasFutureSame); err != nil {
 		return err
 	}
@@ -452,7 +378,7 @@ func (s *multiKueueReplaySession) createBatch(ctx context.Context, key string, b
 	if len(s.deferredOfflineDeletes[key]) > 0 {
 		pendingNames := make(map[string]bool, len(batch))
 		for _, x := range batch {
-			n := metaName(x.Manifest)
+			n := schema.MetaName(x.Manifest)
 			if n == "" {
 				n = x.Name
 			}
@@ -469,25 +395,13 @@ func (s *multiKueueReplaySession) createBatch(ctx context.Context, key string, b
 
 	plan := PlanCreationBatch(batch, s.maxRunSeconds, wallElapsed)
 	client := s.chambers[key].ChamberClient()
-	var created []ScheduledWorkflow
-	for idx := 0; idx < len(plan.CreateNow); idx += maxApplyBatchChunk {
-		if s.stopRequested {
-			break
-		}
-		end := min(len(plan.CreateNow), idx+maxApplyBatchChunk)
-		chunk := plan.CreateNow[idx:end]
-		docs := make([]map[string]any, len(chunk))
-		for i, x := range chunk {
-			docs[i] = x.Manifest
-		}
-		if err := client.ApplyManifestsParallel(ctx, docs, plan.MaxWorkers, ""); err != nil {
-			return err
-		}
-		created = append(created, chunk...)
+	created, err := applyWorkflowsInChunks(ctx, client, plan.CreateNow, plan.MaxWorkers, maxApplyBatchChunk, func() bool { return s.stopRequested })
+	if err != nil {
+		return err
 	}
 	if !s.stopRequested {
 		for _, x := range plan.Deferred {
-			heap.Push(s.createHeaps[key], x)
+			s.createHeaps[key].PushItem(x)
 		}
 		if plan.WaitNextSecond {
 			s.fifoGateByCluster[key] = time.Since(s.t0Start).Seconds() + SecondsUntilNextCreationSecond(time.Now())
@@ -502,14 +416,7 @@ func (s *multiKueueReplaySession) createBatch(ctx context.Context, key string, b
 	prog := s.progress[key]
 	for _, x := range created {
 		podSum += x.PodCount
-		appliedKind := asString(x.Manifest["kind"])
-		if appliedKind == "" {
-			appliedKind = x.ObjectKind
-		}
-		appliedName := metaName(x.Manifest)
-		if appliedName == "" {
-			appliedName = x.Name
-		}
+		appliedName, appliedKind := appliedNameAndKind(x.Manifest, x.Name, x.ObjectKind)
 		s.submittedNonCancelled[key][[2]string{x.Namespace, appliedName}] = [3]string{x.Namespace, x.LocalQueueName, appliedName}
 		ok := OwnerKey{Namespace: x.Namespace, Kind: appliedKind, Name: appliedName, IncarnationIndex: x.IncarnationIndex}
 		if appliedKind == "Deployment" || x.ObjectKind == "Deployment" {

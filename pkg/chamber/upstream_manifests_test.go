@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func TestUpstreamRenderNodesPatchConfigAndHeartbeat(t *testing.T) {
@@ -44,7 +45,7 @@ func TestUpstreamRenderNodesPatchConfigAndHeartbeat(t *testing.T) {
 	if err != nil || len(nodeDocs) != 3 {
 		t.Fatalf("parsed nodes = %d, err=%v", len(nodeDocs), err)
 	}
-	if strVal(mapVal(nodeDocs[2]["spec"])["podCIDR"]) != "10.244.2.0/24" {
+	if schema.AnyToString(schema.AsMap(nodeDocs[2]["spec"])["podCIDR"]) != "10.244.2.0/24" {
 		t.Errorf("unexpected podCIDR: %v", nodeDocs[2]["spec"])
 	}
 
@@ -257,7 +258,7 @@ spec:
 	if err := json.Unmarshal(jsCRDBytes, &listObj); err != nil {
 		t.Fatalf("parse jobset crds JSON: %v", err)
 	}
-	if strVal(listObj["kind"]) != "List" || len(sliceVal(listObj["items"])) != 2 {
+	if schema.AsString(listObj["kind"]) != "List" || len(schema.AsSlice(listObj["items"])) != 2 {
 		t.Errorf("expected v1 List of 2 JobSet CRDs, got %v", listObj)
 	}
 }

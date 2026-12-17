@@ -310,7 +310,7 @@ func materializeInitialWorkloadChunks(
 		}
 	}
 
-	candWFTrue, candWFMult := extractWorkflowTrueDurationAndMultiplier(cand.RawObj)
+	candWFTrue, candWFMult := schema.ExtractWorkflowTrueDurationAndMultiplier(cand.RawObj)
 	origAgeSec := computeInitialAgeSec(cand, opts.EffectiveStartEpoch, opts.Speedup)
 	var outWorkloads []InitialWorkloadPodGroup
 
@@ -406,38 +406,11 @@ func materializeInitialWorkloadChunks(
 			},
 			"spec": wlSpec,
 		}
-		wlStatus := map[string]any{
-			"admission": map[string]any{
-				"clusterQueue":      cqName,
-				"podSetAssignments": podSetAssignments,
-			},
-			"conditions": []any{
-				map[string]any{
-					"type":               "QuotaReserved",
-					"status":             "True",
-					"reason":             "QuotaReserved",
-					"message":            "Pre-admitted initial running workload at scenario start",
-					"lastTransitionTime": admitISO,
-					"observedGeneration": 1,
-				},
-				map[string]any{
-					"type":               "Admitted",
-					"status":             "True",
-					"reason":             "Admitted",
-					"message":            "Pre-admitted initial running workload at scenario start",
-					"lastTransitionTime": admitISO,
-					"observedGeneration": 1,
-				},
-				map[string]any{
-					"type":               "PodsReady",
-					"status":             "True",
-					"reason":             "Started",
-					"message":            "All pods reached readiness and the workload is running",
-					"lastTransitionTime": admitISO,
-					"observedGeneration": 1,
-				},
-			},
-		}
+		wlStatus := buildPreAdmittedWorkloadStatus(
+			cqName, podSetAssignments, admitISO,
+			"Pre-admitted initial running workload at scenario start",
+			nil, "",
+		)
 
 		var rawParentDoc map[string]any
 		if chunkIdx == 0 && opts.PreserveMultiKueue && cand.FromWorkflowsJSON && len(cand.RawObj) > 0 && cand.Kind != "PodGroup" {

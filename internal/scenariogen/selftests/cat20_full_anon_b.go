@@ -16,27 +16,18 @@ package selftests
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/internal/scenariogen/common"
 )
 
 func makeAnonKWOKNode(idx, cpu, memGi int, tpu *int, extraLabels common.OrderedObj, extraTaints []common.OrderedObj) common.OrderedObj {
 	name := fmt.Sprintf("kwok-node-%d", idx)
-	labels := common.Obj(
-		common.K("beta.kubernetes.io/arch", "amd64"),
-		common.K("beta.kubernetes.io/os", "linux"),
-		common.K("kubernetes.io/arch", "amd64"),
-		common.K("kubernetes.io/hostname", name),
-		common.K("kubernetes.io/os", "linux"),
-		common.K("kubernetes.io/role", "agent"),
-		common.K("node-role.kubernetes.io/agent", ""),
-		common.K("type", "kwok"),
-		common.K("kueue-optimizer.gke.io/node-role", "agent"),
-	)
+	labels := common.KWOKBetaNodeLabels(name)
 	if len(extraLabels) > 0 {
 		labels.Merge(extraLabels)
 	}
-	node := common.MakeKWOKNode(common.KWOKNodeOptions{
+	return common.MakeKWOKNode(common.KWOKNodeOptions{
 		Name:         name,
 		UID:          common.DetUID("node:" + name),
 		Labels:       labels,
@@ -44,21 +35,8 @@ func makeAnonKWOKNode(idx, cpu, memGi int, tpu *int, extraLabels common.OrderedO
 		MemGi:        memGi,
 		AccelCount:   tpu,
 		IncludePhase: true,
+		ExtraTaints:  extraTaints,
 	})
-	if len(extraTaints) > 0 {
-		spec, _ := node.GetObj("spec")
-		specCopy := spec.Clone()
-		var taints []common.OrderedObj
-		if raw, ok := specCopy.Get("taints"); ok {
-			if existing, ok := raw.([]common.OrderedObj); ok {
-				taints = append(taints, existing...)
-			}
-		}
-		taints = append(taints, extraTaints...)
-		specCopy.Set("taints", taints)
-		node.Set("spec", specCopy)
-	}
-	return node
 }
 
 func makeAnonNS(name string, extraLabels common.OrderedObj) common.OrderedObj {
@@ -66,126 +44,48 @@ func makeAnonNS(name string, extraLabels common.OrderedObj) common.OrderedObj {
 	if len(extraLabels) > 0 {
 		labels.Merge(extraLabels)
 	}
-	return common.Obj(
-		common.K("apiVersion", "v1"),
-		common.K("kind", "Namespace"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("uid", common.DetUID("ns:"+name)),
-			common.K("labels", labels),
-		)),
-	)
-}
-
-func makeAnonRF(name string, nodeLabels common.OrderedObj, topologyName string) common.OrderedObj {
-	spec := common.Obj(common.K("nodeLabels", nodeLabels.Clone()))
-	if topologyName != "" {
-		spec.Set("topologyName", topologyName)
-	}
-	return common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "ResourceFlavor"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("uid", common.DetUID("rf:"+name)),
-		)),
-		common.K("spec", spec),
-	)
-}
-
-func makeAnonWPC(name string, value int) common.OrderedObj {
-	return common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "WorkloadPriorityClass"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("uid", common.DetUID("wpc:"+name)),
-		)),
-		common.K("value", value),
-	)
-}
-
-func makeAnonLQ(namespace, name, clusterQueue string) common.OrderedObj {
-	return common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "LocalQueue"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("namespace", namespace),
-			common.K("uid", common.DetUID(fmt.Sprintf("lq:%s/%s", namespace, name))),
-		)),
-		common.K("spec", common.Obj(common.K("clusterQueue", clusterQueue))),
-	)
+	return common.MakeNamespace(name, "", labels)
 }
 
 func buildST98DeploymentNSSelector() ([]common.OrderedObj, []common.OrderedObj, []common.OrderedObj) {
 	var infra []common.OrderedObj
 	for i := 0; i < 4; i++ {
-		infra = append(infra, fullAnonInfraNew(makeAnonKWOKNode(i, 16, 64, common.IntPtr(4), nil, nil), 0.0))
+		appendInfraAt(&infra, fullAnonBaseTime, makeAnonKWOKNode(i, 16, 64, common.IntPtr(4), nil, nil))
 	}
-	infra = append(infra,
-		fullAnonInfraNew(makeAnonNS("app-finance-serving", common.Obj(common.K("team", "finance-core"))), 0.0),
-		fullAnonInfraNew(makeAnonNS("app-finance-batch", common.Obj(common.K("team", "finance-core"))), 0.0),
-		fullAnonInfraNew(makeAnonRF("rf-finance-tpu", common.Obj(common.K("type", "kwok")), ""), 0.0),
-		fullAnonInfraNew(makeAnonWPC("prio-prod", 500), 0.0),
-		fullAnonInfraNew(common.Obj(
-			common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-			common.K("kind", "ClusterQueue"),
-			common.K("metadata", common.Obj(common.K("name", "cq-finance-prod"), common.K("uid", common.DetUID("cq:cq-finance-prod")))),
-			common.K("spec", common.Obj(
-				common.K("namespaceSelector", common.Obj(
-					common.K("matchLabels", common.Obj(common.K("team", "finance-core"))),
-					common.K("matchExpressions", []common.OrderedObj{
-						common.Obj(
-							common.K("key", "kubernetes.io/metadata.name"),
-							common.K("operator", "In"),
-							common.K("values", []string{"app-finance-serving", "app-finance-batch"}),
-						),
-					}),
-				)),
-				common.K("queueingStrategy", "StrictFIFO"),
-				common.K("preemption", common.Obj(common.K("withinClusterQueue", "Never"), common.K("reclaimWithinCohort", "Never"))),
-				common.K("resourceGroups", []common.OrderedObj{
+	appendInfraAt(&infra, fullAnonBaseTime,
+		makeAnonNS("app-finance-serving", common.Obj(common.K("team", "finance-core"))),
+		makeAnonNS("app-finance-batch", common.Obj(common.K("team", "finance-core"))),
+		common.MakeResourceFlavor(common.ResourceFlavorOptions{
+			Name:       "rf-finance-tpu",
+			NodeLabels: common.Obj(common.K("type", "kwok")),
+		}),
+		common.MakeWorkloadPriorityClass("prio-prod", "", 500),
+		common.MakeClusterQueue(common.ClusterQueueOptions{
+			Name: "cq-finance-prod",
+			NamespaceSelector: common.Obj(
+				common.K("matchLabels", common.Obj(common.K("team", "finance-core"))),
+				common.K("matchExpressions", []common.OrderedObj{
 					common.Obj(
-						common.K("coveredResources", []string{"cpu", "memory", "google.com/tpu"}),
-						common.K("flavors", []common.OrderedObj{
-							common.Obj(
-								common.K("name", "rf-finance-tpu"),
-								common.K("resources", []common.OrderedObj{
-									common.Obj(common.K("name", "cpu"), common.K("nominalQuota", "32")),
-									common.Obj(common.K("name", "memory"), common.K("nominalQuota", "128Gi")),
-									common.Obj(common.K("name", "google.com/tpu"), common.K("nominalQuota", "8")),
-								}),
-							),
-						}),
+						common.K("key", "kubernetes.io/metadata.name"),
+						common.K("operator", "In"),
+						common.K("values", []string{"app-finance-serving", "app-finance-batch"}),
 					),
 				}),
-			)),
-		), 0.0),
-		fullAnonInfraNew(makeAnonLQ("app-finance-serving", "lq-finance-serving", "cq-finance-prod"), 0.0),
-		fullAnonInfraNew(makeAnonLQ("app-finance-batch", "lq-finance-batch", "cq-finance-prod"), 0.0),
+			),
+			QueueingStrategy:    "StrictFIFO",
+			ReclaimWithinCohort: "Never",
+			ResourceGroups:      []common.OrderedObj{common.MakeStandardResourceGroup("rf-finance-tpu", 32, 128, common.IntPtr(8), nil, nil)},
+		}),
+		common.MakeLocalQueue(common.LocalQueueOptions{Name: "lq-finance-serving", Namespace: "app-finance-serving", ClusterQueue: "cq-finance-prod"}),
+		common.MakeLocalQueue(common.LocalQueueOptions{Name: "lq-finance-batch", Namespace: "app-finance-batch", ClusterQueue: "cq-finance-prod"}),
 	)
 
 	t0 := fullAnonFmtTS(0.0)
 	depUID := common.DetUID("st98:deployment:app-finance-serving/dep-risk-scorer")
-	depRes := common.Obj(common.K("cpu", "8"), common.K("memory", "32Gi"), common.K("google.com/tpu", "2"))
+	depRes := common.MakeResourceMap(8, 32, 2)
 
 	makeDepEvent := func(offsetSec float64, eventType, wlState string, replicas, readyReplicas int, templateHash string, updateTypes []string) common.OrderedObj {
-		payload := common.Obj(
-			common.K("objectKind", "Deployment"),
-			common.K("name", "dep-risk-scorer"),
-			common.K("namespace", "app-finance-serving"),
-			common.K("creationTime", t0),
-			common.K("localQueueName", "lq-finance-serving"),
-			common.K("replicas", replicas),
-			common.K("readyReplicas", readyReplicas),
-			common.K("paused", false),
-			common.K("templateHash", templateHash),
-		)
-		if updateTypes != nil {
-			payload.Set("updateTypes", updateTypes)
-		}
-		payload.Set("object", common.Obj(
+		depObj := common.Obj(
 			common.K("apiVersion", "apps/v1"),
 			common.K("kind", "Deployment"),
 			common.K("metadata", common.Obj(
@@ -224,26 +124,23 @@ func buildST98DeploymentNSSelector() ([]common.OrderedObj, []common.OrderedObj, 
 							common.K("kueue-optimizer.gke.io/template-hash", templateHash),
 						)),
 					)),
-					common.K("spec", common.Obj(
-						common.K("restartPolicy", "Always"),
-						common.K("tolerations", []common.OrderedObj{common.KWOKFakeToleration()}),
-						common.K("containers", []common.OrderedObj{
-							common.Obj(
-								common.K("name", "risk-serving"),
-								common.K("image", "registry.k8s.io/pause:3.10"),
-								common.K("resources", common.Obj(common.K("requests", depRes.Clone()), common.K("limits", depRes.Clone()))),
-							),
-						}),
-					)),
+					common.K("spec", common.MakeKWOKPodSpec(common.PodSpecOptions{
+						RestartPolicy: "Always",
+						ContainerName: "risk-serving",
+						Resources:     depRes,
+					})),
 				)),
 			)),
-		))
-		return common.Obj(
-			common.K("timestamp", fullAnonFmtTS(offsetSec)),
-			common.K("eventType", eventType),
-			common.K("workloadState", wlState),
-			common.K("payload", payload),
 		)
+		return makeDepWFEvent(depWFOpts{
+			eventTS:                 fullAnonFmtTS(offsetSec),
+			eventType:               eventType,
+			workloadState:           wlState,
+			readyReplicas:           readyReplicas,
+			deployObj:               depObj,
+			updateTypes:             updateTypes,
+			updateTypesBeforeObject: true,
+		})
 	}
 
 	jobUID := common.DetUID("st98:job:app-finance-batch/job-eod-reconcile")
@@ -251,277 +148,290 @@ func buildST98DeploymentNSSelector() ([]common.OrderedObj, []common.OrderedObj, 
 	t16 := fullAnonFmtTS(16.0)
 	t18 := fullAnonFmtTS(18.0)
 	t24 := fullAnonFmtTS(24.0)
-	jobRes := common.Obj(common.K("cpu", "16"), common.K("memory", "64Gi"), common.K("google.com/tpu", "4"))
+	jobObj := common.Obj(
+		common.K("apiVersion", "batch/v1"),
+		common.K("kind", "Job"),
+		common.K("metadata", common.Obj(
+			common.K("name", "job-eod-reconcile"),
+			common.K("namespace", "app-finance-batch"),
+			common.K("uid", jobUID),
+			common.K("creationTimestamp", t16),
+			common.K("labels", common.Obj(
+				common.K("kueue.x-k8s.io/queue-name", "lq-finance-batch"),
+				common.K("kueue.x-k8s.io/priority-class", "prio-prod"),
+				common.K("owner", "dave"),
+				common.K("team", "finance-core"),
+				common.K("project", "eod-ledger-close"),
+			)),
+		)),
+		common.K("spec", common.Obj(
+			common.K("suspend", true),
+			common.K("parallelism", 1),
+			common.K("completions", 1),
+			common.K("backoffLimit", 0),
+			common.K("template", common.Obj(
+				common.K("metadata", common.Obj(common.K("labels", common.Obj(
+					common.K("app", "job-eod-reconcile"),
+					common.K("owner", "dave"),
+					common.K("team", "finance-core"),
+					common.K("project", "eod-ledger-close"),
+				)))),
+				common.K("spec", common.MakeKWOKPodSpec(common.PodSpecOptions{
+					RestartPolicy: "Never",
+					ContainerName: "reconciler",
+					Resources:     common.MakeResourceMap(16, 64, 4),
+				})),
+			)),
+		)),
+	)
 
 	workflows := []common.OrderedObj{
 		makeDepEvent(0.0, "New", "NotAdmitted", 4, 0, "th-0000000000000001", nil),
 		makeDepEvent(8.0, "Update", "Admitted", 4, 4, "th-0000000000000002", []string{"Upgrade"}),
-		common.Obj(
-			common.K("timestamp", t16),
-			common.K("eventType", "New"),
-			common.K("workloadState", "NotAdmitted"),
-			common.K("payload", common.Obj(
-				common.K("objectKind", "Job"),
-				common.K("name", "job-eod-reconcile"),
-				common.K("namespace", "app-finance-batch"),
-				common.K("creationTime", t16),
-				common.K("localQueueName", "lq-finance-batch"),
-				common.K("object", common.Obj(
-					common.K("apiVersion", "batch/v1"),
-					common.K("kind", "Job"),
-					common.K("metadata", common.Obj(
-						common.K("name", "job-eod-reconcile"),
-						common.K("namespace", "app-finance-batch"),
-						common.K("uid", jobUID),
-						common.K("creationTimestamp", t16),
-						common.K("labels", common.Obj(
-							common.K("kueue.x-k8s.io/queue-name", "lq-finance-batch"),
-							common.K("kueue.x-k8s.io/priority-class", "prio-prod"),
-							common.K("owner", "dave"),
-							common.K("team", "finance-core"),
-							common.K("project", "eod-ledger-close"),
-						)),
-					)),
-					common.K("spec", common.Obj(
-						common.K("suspend", true),
-						common.K("parallelism", 1),
-						common.K("completions", 1),
-						common.K("backoffLimit", 0),
-						common.K("template", common.Obj(
-							common.K("metadata", common.Obj(common.K("labels", common.Obj(
-								common.K("app", "job-eod-reconcile"),
-								common.K("owner", "dave"),
-								common.K("team", "finance-core"),
-								common.K("project", "eod-ledger-close"),
-							)))),
-							common.K("spec", common.Obj(
-								common.K("restartPolicy", "Never"),
-								common.K("tolerations", []common.OrderedObj{common.KWOKFakeToleration()}),
-								common.K("containers", []common.OrderedObj{
-									common.Obj(
-										common.K("name", "reconciler"),
-										common.K("image", "registry.k8s.io/pause:3.10"),
-										common.K("resources", common.Obj(common.K("requests", jobRes.Clone()), common.K("limits", jobRes.Clone()))),
-									),
-								}),
-							)),
-						)),
-					)),
-				)),
-			)),
-		),
+		common.MakeWorkflowEvent(t16, "New", "NotAdmitted", jobObj),
 		makeDepEvent(18.0, "Update", "Admitted", 2, 4, "th-0000000000000002", []string{"ScaleDown"}),
 		makeDepEvent(26.0, "Update", "NotAdmitted", 0, 0, "th-0000000000000002", []string{"ScaleDown", "StateTransition"}),
 	}
 
-	jobBaseExec := common.Obj(
-		common.K("workloadName", jobWL),
-		common.K("namespace", "app-finance-batch"),
-		common.K("ownerKind", "Job"),
-		common.K("ownerName", "job-eod-reconcile"),
-		common.K("ownerAPIVersion", "batch/v1"),
-		common.K("localQueueName", "lq-finance-batch"),
-		common.K("clusterQueueName", "cq-finance-prod"),
-		common.K("priority", 500),
-		common.K("priorityClassName", "prio-prod"),
-		common.K("creationTime", t16),
-		common.K("admittedTime", t18),
-	)
-	jobFull := common.Obj(common.K("executionType", "Full"))
-	jobFull.Merge(jobBaseExec)
-	jobFull.Set("endTime", t24)
-	jobFull.Set("executionDurationSeconds", common.PyFloat(6.0))
-	jobFull.Set("executionDuration", "6s")
-
-	execs := []common.OrderedObj{
-		common.Obj(common.K("timestamp", t18), common.K("eventType", "Admitted"), common.K("workloadState", "Admitted"), common.K("payload", jobBaseExec.Clone())),
-		common.Obj(common.K("timestamp", t24), common.K("eventType", "FullExecution"), common.K("workloadState", "Admitted"), common.K("payload", jobFull)),
-	}
+	execs := common.MakeAdmittedAndCompletedExecEvents(common.ExecPairOptions{
+		WorkloadName:      jobWL,
+		Namespace:         "app-finance-batch",
+		OwnerKind:         "Job",
+		OwnerName:         "job-eod-reconcile",
+		OwnerAPIVersion:   "batch/v1",
+		LocalQueueName:    "lq-finance-batch",
+		ClusterQueueName:  "cq-finance-prod",
+		Priority:          common.IntPtr(500),
+		PriorityClassName: "prio-prod",
+		CreationTime:      t16,
+		AdmittedTime:      t18,
+		EndTime:           t24,
+		DurationSec:       6.0,
+		DurationStr:       "6s",
+	})
 	return infra, workflows, execs
 }
 
-const st96RoundTripMD = "### Round-Trip `--scrape-full-anonymization` & Dictionary Verification Protocol\n\n" +
-	"Run Chamber A with `--scrape-full-anonymization` and `--scrape-dictionary-file`, verify zero plaintext leaks across all three trace files and mode `0600` dictionary permissions, then replay the anonymized trace in a separate fresh Chamber B (`--port 16596`):\n\n" +
-	"```bash\n" +
-	"# 1. Run Original Chamber A and scrape with --scrape-full-anonymization + dictionary export:\n" +
-	"rm -rf /tmp/st96-anon /tmp/st96-dict.txt\n" +
-	"./bin/kueue-optimizer testrunner testscenarios/self-tests/st96-full-anonymization-cohort-reclaim \\\n" +
-	"  --namespace kueue-optimizer-chamber-st96 \\\n" +
-	"  --port 16496 \\\n" +
-	"  --scrape-output-dir /tmp/st96-anon \\\n" +
-	"  --scrape-full-anonymization \\\n" +
-	"  --scrape-dictionary-file /tmp/st96-dict.txt | tee /tmp/st96-orig.log\n\n" +
-	"# 2. Verify zero plaintext leaks, mode 0600 permissions & the '<anonymized> <original>' dictionary:\n" +
-	"python3 - <<'PY'\n" +
-	"from pathlib import Path\n" +
-	"dict_path = Path(\"/tmp/st96-dict.txt\")\n" +
-	"mode = oct(dict_path.stat().st_mode & 0o777)\n" +
-	"assert mode == \"0o600\", f\"Expected 0600 permissions on {dict_path}, got {mode}\"\n" +
-	"tokens = [\n" +
-	"    \"cohort-enterprise-ai\", \"rf-v7x-shared\", \"cq-research-gpu\", \"cq-ads-serving\",\n" +
-	"    \"org-ml-research\", \"org-ads-ranking\", \"lq-research-main\", \"lq-ads-prod\",\n" +
-	"    \"res-pretrain\", \"ads-eval\", \"rj-pretrain-worker\", \"rj-ads-eval\",\n" +
-	"    \"kwok-node-\",\n" +
-	"    \"alice\", \"research\", \"ai-research\", \"llm-pretrain-secret\", \"cc-4201\",\n" +
-	"    \"bob\", \"ads-ranking\", \"monetization\", \"ctr-ranker-secret\", \"cc-7100\",\n" +
-	"]\n" +
-	"anon_text = \"\\n\".join(\n" +
-	"    (Path(\"/tmp/st96-anon\") / f).read_text(encoding=\"utf-8\")\n" +
-	"    for f in (\"infra.json\", \"workflows.json\", \"execution-time.json\")\n" +
-	")\n" +
-	"leaks = [t for t in tokens if t in anon_text]\n" +
-	"assert not leaks, f\"Plaintext leak(s) found: {leaks}\"\n" +
-	"dict_lines = dict_path.read_text(encoding=\"utf-8\").splitlines()\n" +
-	"mapped = {line.split(\" \", 1)[1] for line in dict_lines if \" \" in line}\n" +
-	"assert {\n" +
-	"    \"cohort-enterprise-ai\", \"rf-v7x-shared\", \"cq-research-gpu\",\n" +
-	"    \"org-ml-research\", \"lq-research-main\", \"kwok-node-0\",\n" +
-	"} <= mapped\n" +
-	"print(f\"OK: mode {mode}; 0 leaks across anonymized trace; dictionary has {len(dict_lines)} mappings.\")\n" +
-	"PY\n\n" +
-	"# 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:\n" +
-	"./bin/kueue-optimizer testrunner /tmp/st96-anon --dry-run\n" +
-	"./bin/kueue-optimizer testrunner /tmp/st96-anon \\\n" +
-	"  --namespace kueue-optimizer-chamber-st96-anon \\\n" +
-	"  --port 16596 | tee /tmp/st96-anon.log\n\n" +
-	"# 4. Verify zero leftover chambers on the host cluster:\n" +
-	"kubectl get ns -l kueue-optimizer.gke.io/chamber=true\n" +
-	"```"
+type roundTripMDOpts struct {
+	heading          string
+	intro            string
+	id               string
+	slug             string
+	portA            int
+	portB            int
+	extraRunFlag     string
+	extraScrapeFlags []string
+	preStepBlock     string
+	stepOffset       int
+	chamberAComment  string
+	verifyComment    string
+	pythonBody       string
+	cleanupComment   string
+}
 
-const st97RoundTripMD = "### Round-Trip `--scrape-full-anonymization` & Dictionary Verification Protocol\n\n" +
-	"Run Chamber A with `--no-skip-initial-offset`, `--scrape-full-anonymization`, and `--scrape-dictionary-file`, verify zero plaintext leaks while `infra-pods` stays plaintext, then replay the anonymized trace in a separate fresh Chamber B (`--port 16597`):\n\n" +
-	"```bash\n" +
-	"# 1. Run Original Chamber A and scrape with --scrape-full-anonymization + dictionary export:\n" +
-	"rm -rf /tmp/st97-anon /tmp/st97-dict.txt\n" +
-	"./bin/kueue-optimizer testrunner testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 \\\n" +
-	"  --no-skip-initial-offset \\\n" +
-	"  --namespace kueue-optimizer-chamber-st97 \\\n" +
-	"  --port 16497 \\\n" +
-	"  --scrape-output-dir /tmp/st97-anon \\\n" +
-	"  --scrape-full-anonymization \\\n" +
-	"  --scrape-dictionary-file /tmp/st97-dict.txt | tee /tmp/st97-orig.log\n\n" +
-	"# 2. Verify zero plaintext leaks, per-node unmanaged aggregate in 'infra-pods', anonymized flavors/nodes/topology, and dictionary:\n" +
-	"python3 - <<'PY'\n" +
-	"import json\n" +
-	"from pathlib import Path\n" +
-	"leaked_tokens = [\n" +
-	"    \"rf-tpu-tas\", \"rf-cpu-gen4\", \"cq-vision-tas\", \"cq-cpu-etl\",\n" +
-	"    \"lq-vision-jobs\", \"lq-etl-jobs\", \"tenant-vision-tas\", \"tenant-cpu-batch\",\n" +
-	"    \"tas-7level-tree\", \"kwok-node-\",\n" +
-	"    \"pg-t0-vision-0\", \"bg-monitor-agent-0\", \"vis-train-0\", \"vis-train-1\",\n" +
-	"    \"etl-batch-0\", \"rj-vit-trainer\", \"maya-vision\", \"vision-lab\",\n" +
-	"    \"foundation-vit-v3\", \"liam-data\", \"data-platform\", \"clickstream-etl\",\n" +
-	"]\n" +
-	"infra_txt = Path(\"/tmp/st97-anon/infra.json\").read_text(encoding=\"utf-8\")\n" +
-	"wf_txt = Path(\"/tmp/st97-anon/workflows.json\").read_text(encoding=\"utf-8\")\n" +
-	"exec_txt = Path(\"/tmp/st97-anon/execution-time.json\").read_text(encoding=\"utf-8\")\n" +
-	"all_txt = \"\\n\".join((infra_txt, wf_txt, exec_txt))\n" +
-	"leaks = [t for t in leaked_tokens if t in all_txt]\n" +
-	"assert not leaks, f\"Plaintext leak(s) found: {leaks}\"\n" +
-	"infra_recs = [json.loads(line) for line in infra_txt.splitlines() if line.strip()]\n" +
-	"node_names = {\n" +
-	"    rec[\"payload\"][\"metadata\"][\"name\"]\n" +
-	"    for rec in infra_recs\n" +
-	"    if rec.get(\"eventType\") == \"New\" and rec.get(\"payload\", {}).get(\"kind\") == \"Node\"\n" +
-	"}\n" +
-	"agg_pods = [\n" +
-	"    rec[\"payload\"]\n" +
-	"    for rec in infra_recs\n" +
-	"    if rec.get(\"eventType\") == \"New\"\n" +
-	"    and rec.get(\"payload\", {}).get(\"kind\") == \"Pod\"\n" +
-	"    and rec.get(\"payload\", {}).get(\"namespace\") == \"infra-pods\"\n" +
-	"    and str(rec.get(\"payload\", {}).get(\"name\", \"\")).startswith(\"unmanaged-pods-\")\n" +
-	"]\n" +
-	"assert agg_pods, \"Expected per-node unmanaged-pods-<hashed-node> aggregate in plaintext infra-pods!\"\n" +
-	"assert any(\n" +
-	"    p.get(\"aggregatedPodCount\") == 1\n" +
-	"    and p.get(\"placement\") in node_names\n" +
-	"    and p.get(\"name\") == f\"unmanaged-pods-{p.get('placement')}\"\n" +
-	"    for p in agg_pods\n" +
-	"), f\"Unexpected unmanaged-pods aggregate payload(s): {agg_pods}\"\n" +
-	"dict_lines = Path(\"/tmp/st97-dict.txt\").read_text(encoding=\"utf-8\").splitlines()\n" +
-	"mapped = {line.split(\" \", 1)[1] for line in dict_lines if \" \" in line}\n" +
-	"assert {\n" +
-	"    \"rf-tpu-tas\", \"rf-cpu-gen4\", \"cq-vision-tas\", \"cq-cpu-etl\",\n" +
-	"    \"tenant-vision-tas\", \"tas-7level-tree\", \"kwok-node-0\", \"kwok-node-7\",\n" +
-	"} <= mapped\n" +
-	"assert \"infra-pods\" not in mapped, \"Preserved system namespace infra-pods should not be anonymized\"\n" +
-	"assert \"bg-monitor-agent-0\" not in mapped, \"Out-of-scope infra-pods pod is aggregated per node, not hashed into dictionary\"\n" +
-	"print(f\"OK: 0 leaks; infra-pods unmanaged-pods-* aggregate verified; dictionary has {len(dict_lines)} mappings.\")\n" +
-	"PY\n\n" +
-	"# 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:\n" +
-	"./bin/kueue-optimizer testrunner /tmp/st97-anon --no-skip-initial-offset --dry-run\n" +
-	"./bin/kueue-optimizer testrunner /tmp/st97-anon \\\n" +
-	"  --no-skip-initial-offset \\\n" +
-	"  --namespace kueue-optimizer-chamber-st97-anon \\\n" +
-	"  --port 16597 | tee /tmp/st97-anon.log\n\n" +
-	"# 4. Verify zero leftover chambers:\n" +
-	"kubectl get ns -l kueue-optimizer.gke.io/chamber=true\n" +
-	"```"
+func renderRoundTripMD(o roundTripMDOpts) string {
+	heading := o.heading
+	if heading == "" {
+		heading = "Round-Trip `--scrape-full-anonymization` & Dictionary Verification Protocol"
+	}
+	chamberAComment := o.chamberAComment
+	if chamberAComment == "" {
+		chamberAComment = "Run Original Chamber A and scrape with --scrape-full-anonymization + dictionary export:"
+	}
+	cleanupComment := o.cleanupComment
+	if cleanupComment == "" {
+		cleanupComment = "Verify zero leftover chambers:"
+	}
+	s1 := 1 + o.stepOffset
 
-const st98RoundTripMD = "### Round-Trip `--scrape-full-anonymization` & Dictionary Verification Protocol\n\n" +
-	"Always pass matching `--duration 34s` in both Chamber A and Chamber B because `Deployment` workloads are long-running/event-driven. Verify zero plaintext leaks, consistent `ClusterQueue.spec.namespaceSelector` hashes, salted `templateHash`, and dictionary entries before replaying in Chamber B (`--port 16598`):\n\n" +
-	"```bash\n" +
-	"# 1. Run Original Chamber A and scrape with --scrape-full-anonymization + dictionary export:\n" +
-	"rm -rf /tmp/st98-anon /tmp/st98-dict.txt\n" +
-	"./bin/kueue-optimizer testrunner testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector \\\n" +
-	"  --duration 34s \\\n" +
-	"  --namespace kueue-optimizer-chamber-st98 \\\n" +
-	"  --port 16498 \\\n" +
-	"  --scrape-output-dir /tmp/st98-anon \\\n" +
-	"  --scrape-full-anonymization \\\n" +
-	"  --scrape-dictionary-file /tmp/st98-dict.txt | tee /tmp/st98-orig.log\n\n" +
-	"# 2. Verify zero plaintext leaks, consistent namespaceSelector hashes, salted templateHash & dictionary:\n" +
-	"python3 - <<'PY'\n" +
-	"import json\n" +
-	"from pathlib import Path\n\n" +
-	"leaked = [\n" +
-	"    \"rf-finance-tpu\", \"cq-finance-prod\", \"app-finance-serving\", \"app-finance-batch\",\n" +
-	"    \"lq-finance-serving\", \"lq-finance-batch\", \"finance-core\", \"dep-risk-scorer\",\n" +
-	"    \"job-eod-reconcile\", \"kwok-node-\", \"carol\", \"dave\", \"eod-ledger-close\",\n" +
-	"]\n" +
-	"infra_path = Path(\"/tmp/st98-anon/infra.json\")\n" +
-	"wf_path = Path(\"/tmp/st98-anon/workflows.json\")\n" +
-	"exec_path = Path(\"/tmp/st98-anon/execution-time.json\")\n" +
-	"all_txt = \"\\n\".join(p.read_text(encoding=\"utf-8\") for p in (infra_path, wf_path, exec_path))\n" +
-	"found = [t for t in leaked if t in all_txt]\n" +
-	"assert not found, f\"Plaintext leak(s) found: {found}\"\n\n" +
-	"infra_recs = [json.loads(line) for line in infra_path.read_text(encoding=\"utf-8\").splitlines() if line.strip()]\n" +
-	"ns_docs = {\n" +
-	"    rec[\"payload\"][\"metadata\"][\"name\"]: rec[\"payload\"][\"metadata\"].get(\"labels\", {})\n" +
-	"    for rec in infra_recs\n" +
-	"    if rec.get(\"eventType\") == \"New\" and rec.get(\"payload\", {}).get(\"kind\") == \"Namespace\"\n" +
-	"}\n" +
-	"cq_docs = [\n" +
-	"    rec[\"payload\"]\n" +
-	"    for rec in infra_recs\n" +
-	"    if rec.get(\"eventType\") == \"New\" and rec.get(\"payload\", {}).get(\"kind\") == \"ClusterQueue\"\n" +
-	"]\n" +
-	"assert len(cq_docs) == 1\n" +
-	"nsel = cq_docs[0][\"spec\"][\"namespaceSelector\"]\n" +
-	"team_hash = nsel[\"matchLabels\"][\"team\"]\n" +
-	"in_vals = set(nsel[\"matchExpressions\"][0][\"values\"])\n" +
-	"assert in_vals <= set(ns_docs), f\"namespaceSelector In values {in_vals} missing from Namespace names {set(ns_docs)}\"\n" +
-	"for ns_name in in_vals:\n" +
-	"    assert ns_docs[ns_name].get(\"team\") == team_hash\n" +
-	"    assert ns_docs[ns_name].get(\"kubernetes.io/metadata.name\") == ns_name\n\n" +
-	"dict_lines = Path(\"/tmp/st98-dict.txt\").read_text(encoding=\"utf-8\").splitlines()\n" +
-	"mapped = {line.split(\" \", 1)[1] for line in dict_lines if \" \" in line}\n" +
-	"assert {\n" +
-	"    \"cq-finance-prod\", \"app-finance-serving\", \"app-finance-batch\",\n" +
-	"    \"finance-core\", \"dep-risk-scorer\", \"job-eod-reconcile\", \"kwok-node-0\",\n" +
-	"} <= mapped\n" +
-	"print(f\"OK: 0 leaks; namespaceSelector & {len(dict_lines)} dictionary entries verified.\")\n" +
-	"PY\n\n" +
-	"# 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:\n" +
-	"./bin/kueue-optimizer testrunner /tmp/st98-anon --duration 34s --dry-run\n" +
-	"./bin/kueue-optimizer testrunner /tmp/st98-anon \\\n" +
-	"  --duration 34s \\\n" +
-	"  --namespace kueue-optimizer-chamber-st98-anon \\\n" +
-	"  --port 16598 | tee /tmp/st98-anon.log\n\n" +
-	"# 4. Verify zero leftover chambers:\n" +
-	"kubectl get ns -l kueue-optimizer.gke.io/chamber=true\n" +
-	"```"
+	var b strings.Builder
+	fmt.Fprintf(&b, "### %s\n\n%s\n\n```bash\n", heading, o.intro)
+	if o.preStepBlock != "" {
+		b.WriteString(o.preStepBlock)
+		b.WriteString("\n\n")
+	}
+	fmt.Fprintf(&b, "# %d. %s\n", s1, chamberAComment)
+	fmt.Fprintf(&b, "rm -rf /tmp/%s-anon /tmp/%s-dict.txt\n", o.id, o.id)
+	fmt.Fprintf(&b, "%s testscenarios/self-tests/%s-%s \\\n", DefaultTestrunnerCmd, o.id, o.slug)
+	if o.extraRunFlag != "" {
+		fmt.Fprintf(&b, "  %s \\\n", o.extraRunFlag)
+	}
+	fmt.Fprintf(&b, "  --namespace kueue-optimizer-chamber-%s \\\n", o.id)
+	fmt.Fprintf(&b, "  --port %d \\\n", o.portA)
+	fmt.Fprintf(&b, "  --scrape-output-dir /tmp/%s-anon \\\n", o.id)
+	b.WriteString("  --scrape-full-anonymization \\\n")
+	for _, fl := range o.extraScrapeFlags {
+		fmt.Fprintf(&b, "  %s \\\n", fl)
+	}
+	fmt.Fprintf(&b, "  --scrape-dictionary-file /tmp/%s-dict.txt | tee /tmp/%s-orig.log\n\n", o.id, o.id)
+
+	fmt.Fprintf(&b, "# %d. %s\n", s1+1, o.verifyComment)
+	b.WriteString("python3 - <<'PY'\n")
+	b.WriteString(o.pythonBody)
+	b.WriteString("\nPY\n\n")
+
+	fmt.Fprintf(&b, "# %d. Validate and replay the anonymized scrape in a separate fresh Chamber B:\n", s1+2)
+	if o.extraRunFlag != "" {
+		fmt.Fprintf(&b, "%s /tmp/%s-anon %s --dry-run\n", DefaultTestrunnerCmd, o.id, o.extraRunFlag)
+	} else {
+		fmt.Fprintf(&b, "%s /tmp/%s-anon --dry-run\n", DefaultTestrunnerCmd, o.id)
+	}
+	fmt.Fprintf(&b, "%s /tmp/%s-anon \\\n", DefaultTestrunnerCmd, o.id)
+	if o.extraRunFlag != "" {
+		fmt.Fprintf(&b, "  %s \\\n", o.extraRunFlag)
+	}
+	fmt.Fprintf(&b, "  --namespace kueue-optimizer-chamber-%s-anon \\\n", o.id)
+	fmt.Fprintf(&b, "  --port %d | tee /tmp/%s-anon.log\n\n", o.portB, o.id)
+
+	fmt.Fprintf(&b, "# %d. %s\n", s1+3, cleanupComment)
+	b.WriteString("kubectl get ns -l kueue-optimizer.gke.io/chamber=true\n```")
+	return b.String()
+}
+
+var (
+	st96RoundTripMD = renderRoundTripMD(roundTripMDOpts{
+		intro:          "Run Chamber A with `--scrape-full-anonymization` and `--scrape-dictionary-file`, verify zero plaintext leaks across all three trace files and mode `0600` dictionary permissions, then replay the anonymized trace in a separate fresh Chamber B (`--port 16596`):",
+		id:             "st96",
+		slug:           "full-anonymization-cohort-reclaim",
+		portA:          16496,
+		portB:          16596,
+		verifyComment:  "Verify zero plaintext leaks, mode 0600 permissions & the '<anonymized> <original>' dictionary:",
+		cleanupComment: "Verify zero leftover chambers on the host cluster:",
+		pythonBody: `from pathlib import Path
+dict_path = Path("/tmp/st96-dict.txt")
+mode = oct(dict_path.stat().st_mode & 0o777)
+assert mode == "0o600", f"Expected 0600 permissions on {dict_path}, got {mode}"
+tokens = [
+    "cohort-enterprise-ai", "rf-v7x-shared", "cq-research-gpu", "cq-ads-serving",
+    "org-ml-research", "org-ads-ranking", "lq-research-main", "lq-ads-prod",
+    "res-pretrain", "ads-eval", "rj-pretrain-worker", "rj-ads-eval",
+    "kwok-node-",
+    "alice", "research", "ai-research", "llm-pretrain-secret", "cc-4201",
+    "bob", "ads-ranking", "monetization", "ctr-ranker-secret", "cc-7100",
+]
+anon_text = "\n".join(
+    (Path("/tmp/st96-anon") / f).read_text(encoding="utf-8")
+    for f in ("infra.json", "workflows.json", "execution-time.json")
+)
+leaks = [t for t in tokens if t in anon_text]
+assert not leaks, f"Plaintext leak(s) found: {leaks}"
+dict_lines = dict_path.read_text(encoding="utf-8").splitlines()
+mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
+assert {
+    "cohort-enterprise-ai", "rf-v7x-shared", "cq-research-gpu",
+    "org-ml-research", "lq-research-main", "kwok-node-0",
+} <= mapped
+print(f"OK: mode {mode}; 0 leaks across anonymized trace; dictionary has {len(dict_lines)} mappings.")`,
+	})
+
+	st97RoundTripMD = renderRoundTripMD(roundTripMDOpts{
+		intro:         "Run Chamber A with `--no-skip-initial-offset`, `--scrape-full-anonymization`, and `--scrape-dictionary-file`, verify zero plaintext leaks while `infra-pods` stays plaintext, then replay the anonymized trace in a separate fresh Chamber B (`--port 16597`):",
+		id:            "st97",
+		slug:          "full-anonymization-dual-flavor-tas-t0",
+		portA:         16497,
+		portB:         16597,
+		extraRunFlag:  "--no-skip-initial-offset",
+		verifyComment: "Verify zero plaintext leaks, per-node unmanaged aggregate in 'infra-pods', anonymized flavors/nodes/topology, and dictionary:",
+		pythonBody: `import json
+from pathlib import Path
+leaked_tokens = [
+    "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
+    "lq-vision-jobs", "lq-etl-jobs", "tenant-vision-tas", "tenant-cpu-batch",
+    "tas-7level-tree", "kwok-node-",
+    "pg-t0-vision-0", "bg-monitor-agent-0", "vis-train-0", "vis-train-1",
+    "etl-batch-0", "rj-vit-trainer", "maya-vision", "vision-lab",
+    "foundation-vit-v3", "liam-data", "data-platform", "clickstream-etl",
+]
+infra_txt = Path("/tmp/st97-anon/infra.json").read_text(encoding="utf-8")
+wf_txt = Path("/tmp/st97-anon/workflows.json").read_text(encoding="utf-8")
+exec_txt = Path("/tmp/st97-anon/execution-time.json").read_text(encoding="utf-8")
+all_txt = "\n".join((infra_txt, wf_txt, exec_txt))
+leaks = [t for t in leaked_tokens if t in all_txt]
+assert not leaks, f"Plaintext leak(s) found: {leaks}"
+infra_recs = [json.loads(line) for line in infra_txt.splitlines() if line.strip()]
+node_names = {
+    rec["payload"]["metadata"]["name"]
+    for rec in infra_recs
+    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "Node"
+}
+agg_pods = [
+    rec["payload"]
+    for rec in infra_recs
+    if rec.get("eventType") == "New"
+    and rec.get("payload", {}).get("kind") == "Pod"
+    and rec.get("payload", {}).get("namespace") == "infra-pods"
+    and str(rec.get("payload", {}).get("name", "")).startswith("unmanaged-pods-")
+]
+assert agg_pods, "Expected per-node unmanaged-pods-<hashed-node> aggregate in plaintext infra-pods!"
+assert any(
+    p.get("aggregatedPodCount") == 1
+    and p.get("placement") in node_names
+    and p.get("name") == f"unmanaged-pods-{p.get('placement')}"
+    for p in agg_pods
+), f"Unexpected unmanaged-pods aggregate payload(s): {agg_pods}"
+dict_lines = Path("/tmp/st97-dict.txt").read_text(encoding="utf-8").splitlines()
+mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
+assert {
+    "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
+    "tenant-vision-tas", "tas-7level-tree", "kwok-node-0", "kwok-node-7",
+} <= mapped
+assert "infra-pods" not in mapped, "Preserved system namespace infra-pods should not be anonymized"
+assert "bg-monitor-agent-0" not in mapped, "Out-of-scope infra-pods pod is aggregated per node, not hashed into dictionary"
+print(f"OK: 0 leaks; infra-pods unmanaged-pods-* aggregate verified; dictionary has {len(dict_lines)} mappings.")`,
+	})
+
+	st98RoundTripMD = renderRoundTripMD(roundTripMDOpts{
+		intro:         "Always pass matching `--duration 34s` in both Chamber A and Chamber B because `Deployment` workloads are long-running/event-driven. Verify zero plaintext leaks, consistent `ClusterQueue.spec.namespaceSelector` hashes, salted `templateHash`, and dictionary entries before replaying in Chamber B (`--port 16598`):",
+		id:            "st98",
+		slug:          "full-anonymization-deployment-ns-selector",
+		portA:         16498,
+		portB:         16598,
+		extraRunFlag:  "--duration 34s",
+		verifyComment: "Verify zero plaintext leaks, consistent namespaceSelector hashes, salted templateHash & dictionary:",
+		pythonBody: `import json
+from pathlib import Path
+
+leaked = [
+    "rf-finance-tpu", "cq-finance-prod", "app-finance-serving", "app-finance-batch",
+    "lq-finance-serving", "lq-finance-batch", "finance-core", "dep-risk-scorer",
+    "job-eod-reconcile", "kwok-node-", "carol", "dave", "eod-ledger-close",
+]
+infra_path = Path("/tmp/st98-anon/infra.json")
+wf_path = Path("/tmp/st98-anon/workflows.json")
+exec_path = Path("/tmp/st98-anon/execution-time.json")
+all_txt = "\n".join(p.read_text(encoding="utf-8") for p in (infra_path, wf_path, exec_path))
+found = [t for t in leaked if t in all_txt]
+assert not found, f"Plaintext leak(s) found: {found}"
+
+infra_recs = [json.loads(line) for line in infra_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+ns_docs = {
+    rec["payload"]["metadata"]["name"]: rec["payload"]["metadata"].get("labels", {})
+    for rec in infra_recs
+    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "Namespace"
+}
+cq_docs = [
+    rec["payload"]
+    for rec in infra_recs
+    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "ClusterQueue"
+]
+assert len(cq_docs) == 1
+nsel = cq_docs[0]["spec"]["namespaceSelector"]
+team_hash = nsel["matchLabels"]["team"]
+in_vals = set(nsel["matchExpressions"][0]["values"])
+assert in_vals <= set(ns_docs), f"namespaceSelector In values {in_vals} missing from Namespace names {set(ns_docs)}"
+for ns_name in in_vals:
+    assert ns_docs[ns_name].get("team") == team_hash
+    assert ns_docs[ns_name].get("kubernetes.io/metadata.name") == ns_name
+
+dict_lines = Path("/tmp/st98-dict.txt").read_text(encoding="utf-8").splitlines()
+mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
+assert {
+    "cq-finance-prod", "app-finance-serving", "app-finance-batch",
+    "finance-core", "dep-risk-scorer", "job-eod-reconcile", "kwok-node-0",
+} <= mapped
+print(f"OK: 0 leaks; namespaceSelector & {len(dict_lines)} dictionary entries verified.")`,
+	})
+)
 
 func buildFullAnonymization3Scenarios() []*ScenarioSpec {
 	const cat = "20. Full Infrastructure & Queue Anonymization (--full-anonymization)"
@@ -536,7 +446,6 @@ func buildFullAnonymization3Scenarios() []*ScenarioSpec {
 			Category:         cat,
 			Title:            "`--full-anonymization` Round-Trip: Multi-Namespace `Cohort` Borrowing & Reclaim",
 			FeatureFocus:     "End-to-end `--full-anonymization` + `--dictionary-file` round-trip covering `Cohort`, `ResourceFlavor`, `ClusterQueue`, `LocalQueue`, non-system `Namespace`s, custom `ReplicatedJob` names, and sensitive org labels under classical cohort reclamation",
-			RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st96-full-anonymization-cohort-reclaim",
 			SetupSummary:     "`8` KWOK TPU nodes (`kwok-node-0`..`7`, `4` TPU / `16` CPU / `64Gi`, `pool=pool-prod-tpu`). Explicit `config.kueue.x-k8s.io/v1beta2` `Configuration` omitting `fairSharing` (classical cohort preemption). `rf-v7x-shared`, `cohort-enterprise-ai`, `cq-research-gpu` & `cq-ads-serving` (`16` TPU each, `BestEffortFIFO`, `withinClusterQueue: LowerPriority`, `reclaimWithinCohort: Any`), `org-ml-research/lq-research-main` (`team=research, department=ai-research`), and `org-ads-ranking/lq-ads-prod` (`team=ads-ranking, department=monetization`). `8` `prio-batch-low` (`100`) `JobSet`s (`res-pretrain-00..07`, `t=0s..0.5s`, `4` TPU × `24s`, `rj-pretrain-worker`) and `4` `prio-train-high` (`1000`) `JobSet`s (`ads-eval-00..03`, `t=8.0s..8.15s`, `4` TPU × `10s`, `rj-ads-eval`).",
 			ExpectedBehavior: "`res-pretrain-00..07` borrow `cq-ads-serving`'s idle `16` TPUs (`cq-research-gpu` at `200%` during `0s..8s`). At `t=8s`, `ads-eval-00..03` trigger `4` Cohort reclaims (`reclaimWithinCohort: Any`), leaving `cq-research-gpu`'s `16` nominal TPUs running; reclaimed jobs re-admit once `ads-eval-*` finish at `t=18s`. Scraping with `--scrape-full-anonymization --scrape-dictionary-file` must anonymize every queue, cohort, flavor, node (`kwok-node-*`), non-system namespace, workload, PodSet, and sensitive label while preserving priority classes, system namespaces, hardware node labels, and replay metrics in Chamber B.",
 			ExpectedMetrics: []string{
@@ -567,7 +476,7 @@ func buildFullAnonymization3Scenarios() []*ScenarioSpec {
 			Category:         cat,
 			Title:            "`--full-anonymization` Round-Trip: Dual-Flavor 7-Level TAS, `t0` `PodGroup` & `infra-pods`",
 			FeatureFocus:     "End-to-end `--full-anonymization` + `--dictionary-file` round-trip covering dual heterogeneous `ResourceFlavor`s (`TPU TAS` + `CPU-only`), pre-admitted `t0` `PodGroup` `podSetAssignments[].flavors`, 7-level `Topology`, and preserved plaintext `infra-pods` namespace",
-			RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset",
+			CmdFlags:         "--no-skip-initial-offset",
 			SetupSummary:     "`8` KWOK nodes split into `2` pools: `kwok-node-0..3` (`pool-hw=tpu-v7x`, `4` TPU / `16` CPU / `64Gi`, 7-level `tas-7level-tree`: `b00-c00-p222-0` on `0..1`, `b00-c00-p222-1` on `2..3`) and `kwok-node-4..7` (`pool-hw=cpu-gen4`, `32` CPU / `128Gi`, `0` TPU). `rf-tpu-tas` -> `cq-vision-tas` (`16` TPU / `64` CPU / `256Gi`, `StrictFIFO`) <- `tenant-vision-tas/lq-vision-jobs`; `rf-cpu-gen4` -> `cq-cpu-etl` (`96` CPU / `384Gi`, `BestEffortFIFO`) <- `tenant-cpu-batch/lq-etl-jobs`. At `t0`: pre-admitted TAS `PodGroup` `pg-t0-vision-0` (`2` pods on `kwok-node-0..1`, `14s`, `podSetAssignments[].flavors` referencing `rf-tpu-tas`) and non-Kueue pod `bg-monitor-agent-0` in `infra-pods` on `kwok-node-7` (`32` CPU / `64Gi`, `20s`). Arrivals: `2` TAS `JobSet`s (`vis-train-0..1`, `t=1.0s, 1.2s`, `2×4` TPU, `12s`, `2x2x2-id`) and `4` CPU `Job`s (`etl-batch-0..3`, `t=2.0s, 2.2s, 2.4s, 4.0s`, `2×16` CPU, `12s`).",
 			ExpectedBehavior: "`pg-t0-vision-0` holds `b00-c00-p222-0` until `t=14s`, so `vis-train-0` admits immediately onto `b00-c00-p222-1` while `vis-train-1` waits `~12s–13s`. `etl-batch-0..2` saturate `cq-cpu-etl` (`96/96` CPU) while `etl-batch-3` waits `~10s–11s`. `bg-monitor-agent-0` occupies `kwok-node-7` as an unmanaged `infra-pods` pod (`20s`). Under `--scrape-full-anonymization`, tenant namespaces, flavors, queues, workloads, `Node` names (`kwok-node-*`), and `Topology` (`tas-7level-tree`) are anonymized to `h-<32hex>`, while out-of-scope `infra-pods` pod `bg-monitor-agent-0` is aggregated per node into `unmanaged-pods-<hashed-node>` (`aggregatedPodCount: 1`) in plaintext `infra-pods`, and priority class `prio-std` plus hardware node labels stay plaintext.",
 			ExpectedMetrics: []string{
@@ -599,7 +508,7 @@ func buildFullAnonymization3Scenarios() []*ScenarioSpec {
 			Category:         cat,
 			Title:            "`--full-anonymization` Round-Trip: `namespaceSelector`, `Deployment` Upgrade & Batch `Job`",
 			FeatureFocus:     "End-to-end `--full-anonymization` + `--dictionary-file` round-trip verifying `ClusterQueue.spec.namespaceSelector` (`matchLabels` + `matchExpressions` on `kubernetes.io/metadata.name`), salted `th-<16hex>` `Deployment` rolling `Upgrade` + `ScaleDown`, and cross-namespace batch `Job` admission",
-			RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st98-full-anonymization-deployment-ns-selector --duration 34s",
+			CmdFlags:         "--duration 34s",
 			SetupSummary:     "`4` KWOK nodes (`kwok-node-0..3`, `4` TPU / `16` CPU / `64Gi`, `type=kwok`). `rf-finance-tpu`, `app-finance-serving` & `app-finance-batch` (`team=finance-core`), `cq-finance-prod` (`StrictFIFO`, `8` TPU / `32` CPU / `128Gi`) with `namespaceSelector` requiring `matchLabels: {team: finance-core}` AND `matchExpressions: kubernetes.io/metadata.name In [app-finance-serving, app-finance-batch]`. `t=0s`: `Deployment` `dep-risk-scorer` (`replicas: 4`, `2` TPU/pod = `8` TPUs, `maxUnavailable: 1, maxSurge: 0`, `th-0000000000000001`). `t=8s`: rolling `Upgrade` (`th-0000000000000002`). `t=16s`: batch `Job` `job-eod-reconcile` (`1×4` TPU, `6s`) in `app-finance-batch`. `t=18s`: `ScaleDown` (`4 -> 2`). `t=26s`: `ScaleDown` (`2 -> 0`). `--duration 34s`.",
 			ExpectedBehavior: "`dep-risk-scorer` fills `8/8` TPUs at `t=0s` and performs a rolling `Upgrade` at `t=8s` (`4` v1 pods -> `4` v2 pods). `job-eod-reconcile` queues at `t=16s` and admits upon `ScaleDown 4 -> 2` at `t=18s` (`wait ~1.5s–3.5s`, runs `6s`). `ScaleDown 2 -> 0` retires remaining serving pods at `t=26s`. Under `--scrape-full-anonymization`, `namespaceSelector.matchLabels.team` and `matchExpressions[].values` for `kubernetes.io/metadata.name` must match the anonymized `Namespace` labels and names identically, and `templateHash` values must be re-keyed by HMAC salt without collapsing.",
 			ExpectedMetrics: []string{

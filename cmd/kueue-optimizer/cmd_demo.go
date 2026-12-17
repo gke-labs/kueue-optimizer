@@ -16,7 +16,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"io"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/demo"
@@ -37,71 +36,57 @@ func runDemoCmd(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	opts := demo.DefaultSingleDemoOptions()
 
 	fs := newFlagSet("demo", io.Discard)
-	fs.StringVarP(&opts.Namespace, "namespace", "n", opts.Namespace,
-		"Host cluster namespace for the kueue-optimizer chamber")
-	fs.StringVar(&opts.WorkloadNamespace, "workload-namespace", opts.WorkloadNamespace,
-		"Namespace inside the KWOK cluster for queues and workloads")
-	addQueueingAndFairSharingFlags(fs, queueingFairSharingTarget{
-		queueingMode:          &opts.QueueingMode,
-		fairSharing:           &opts.FairSharing,
-		fairSharingStrategies: &opts.FairSharingStrategies,
-		admissionFairSharing:  &opts.AdmissionFairSharing,
-		afsUsageHalfLife:      &opts.AFSUsageHalfLife,
-		afsSamplingInterval:   &opts.AFSSamplingInterval,
-		afsResourceWeights:    &opts.AFSResourceWeights,
-	}, true)
-	fs.StringVar(&opts.PauseImage, "pause-image", opts.PauseImage, "Container image for simulated KWOK pods")
-	fs.StringVar(&opts.ScrapeInterval, "scrape-interval", opts.ScrapeInterval, "Prometheus scrape interval for Kueue metrics")
-	fs.IntVar(&opts.Port, "port", opts.Port, "Local port for port-forwarding the KWOK kube-apiserver")
-	addOptIntFlag(fs, &opts.PrometheusPort, "prometheus-port", "",
-		"Local port for port-forwarding chamber Prometheus (default: 19090 + port - 16443)")
-	addOptIntFlag(fs, &opts.RegistryPort, "registry-port", "",
-		"Kubernetes NodePort (30000..32767) & local port-forward port for per-chamber registry")
-	fs.StringVar(&opts.RegistryMemoryLimit, "registry-memory-limit", opts.RegistryMemoryLimit,
-		"RAM limit (tmpfs sizeLimit & container memory limit) for per-chamber registry")
-	addResourceProfileFlag(fs, &opts.ResourceProfile, "")
-	fs.StringVar(&opts.KueueImage, "kueue-image", opts.KueueImage,
-		"Override image for kueue-controller-manager (local Docker tag or remote ref)")
-	fs.StringVar(&opts.KueueBuildDir, "kueue-build-dir", opts.KueueBuildDir,
-		"Local Kueue source checkout to docker-build and push into per-chamber registry")
-	fs.StringVar(&opts.KueueFeatureGates, "kueue-feature-gates", opts.KueueFeatureGates,
-		"Comma-separated Kueue feature gate overrides rendered into controller_manager_config.yaml")
-	fs.BoolVar(&opts.SkipChamberDeploy, "skip-chamber-deploy", false,
-		"Reuse an already-running chamber in --namespace instead of deploying")
-	addBoolAlias(fs, &opts.SkipChamberDeploy, "reuse-chamber", "skip-chamber-deploy")
-	fs.BoolVar(&opts.Cleanup, "cleanup", opts.Cleanup, "Tear down existing chamber in --namespace and exit")
-	addBoolAlias(fs, &opts.Cleanup, "clean", "cleanup")
-	fs.BoolVar(&opts.CleanupWorkloads, "cleanup-workloads", opts.CleanupWorkloads,
-		"Delete demo workloads and queues in the KWOK cluster and exit")
-	addBoolAlias(fs, &opts.CleanupWorkloads, "clean-workloads", "cleanup-workloads")
-	fs.BoolVar(&opts.DryRun, "dry-run", opts.DryRun, "Print generated manifests and exit without cluster access")
-
-	fs.IntVar(&opts.Nodes, "nodes", opts.Nodes, "Number of simulated KWOK nodes")
-	fs.IntVar(&opts.NodeCPU, "node-cpu", opts.NodeCPU, "CPUs per simulated KWOK node")
-	fs.IntVar(&opts.NodeMemoryGB, "node-memory-gb", opts.NodeMemoryGB, "Memory (GiB) per simulated KWOK node")
-	fs.IntVar(&opts.NodePods, "node-pods", opts.NodePods, "Max pods per simulated KWOK node")
-	fs.StringVar(&opts.ResourceFlavor, "resource-flavor", opts.ResourceFlavor, "ResourceFlavor name")
-	fs.StringVar(&opts.ClusterQueue, "cluster-queue", opts.ClusterQueue, "ClusterQueue name")
-	fs.StringVar(&opts.LocalQueue, "local-queue", opts.LocalQueue, "LocalQueue name")
-	fs.IntVar(&opts.JobSets, "jobsets", opts.JobSets, "Number of JobSets to create")
-	fs.IntVar(&opts.MinPods, "min-pods", opts.MinPods, "Minimum pods per JobSet")
-	fs.IntVar(&opts.MaxPods, "max-pods", opts.MaxPods, "Maximum pods per JobSet")
-	fs.IntVar(&opts.MinCPU, "min-cpu", opts.MinCPU, "Minimum CPU request per pod")
-	fs.IntVar(&opts.MaxCPU, "max-cpu", opts.MaxCPU, "Maximum CPU request per pod")
-	fs.IntVar(&opts.MinMemGB, "min-mem-gb", opts.MinMemGB, "Minimum memory request (GiB) per pod")
-	fs.IntVar(&opts.MaxMemGB, "max-mem-gb", opts.MaxMemGB, "Maximum memory request (GiB) per pod")
-	fs.StringVar(&opts.ExecSeconds, "exec-seconds", opts.ExecSeconds, "Pod execution duration in seconds")
+	bindSingleChamberCommonFlags(fs, singleChamberCommonTarget{
+		namespace:         &opts.Namespace,
+		workloadNamespace: &opts.WorkloadNamespace,
+		qfs: queueingFairSharingTarget{
+			queueingMode:          &opts.QueueingMode,
+			fairSharing:           &opts.FairSharing,
+			fairSharingStrategies: &opts.FairSharingStrategies,
+			admissionFairSharing:  &opts.AdmissionFairSharing,
+			afsUsageHalfLife:      &opts.AFSUsageHalfLife,
+			afsSamplingInterval:   &opts.AFSSamplingInterval,
+			afsResourceWeights:    &opts.AFSResourceWeights,
+		},
+		pauseImage:          &opts.PauseImage,
+		scrapeInterval:      &opts.ScrapeInterval,
+		port:                &opts.Port,
+		prometheusPort:      &opts.PrometheusPort,
+		registryPort:        &opts.RegistryPort,
+		registryMemoryLimit: &opts.RegistryMemoryLimit,
+		resourceProfile:     &opts.ResourceProfile,
+		kueueImage:          &opts.KueueImage,
+		kueueBuildDir:       &opts.KueueBuildDir,
+		kueueFeatureGates:   &opts.KueueFeatureGates,
+		skipChamberDeploy:   &opts.SkipChamberDeploy,
+		cleanup:             &opts.Cleanup,
+		cleanupWorkloads:    &opts.CleanupWorkloads,
+		dryRun:              &opts.DryRun,
+	})
+	bindCommonDemoNodeQueueFlags(fs, commonDemoNodeQueueTarget{
+		nodes:          &opts.Nodes,
+		nodeCPU:        &opts.NodeCPU,
+		nodeMemoryGB:   &opts.NodeMemoryGB,
+		nodePods:       &opts.NodePods,
+		resourceFlavor: &opts.ResourceFlavor,
+		clusterQueue:   &opts.ClusterQueue,
+		localQueue:     &opts.LocalQueue,
+	}, false)
+	bindCommonDemoJobSetFlags(fs, commonDemoJobSetTarget{
+		jobSets:     &opts.JobSets,
+		minPods:     &opts.MinPods,
+		maxPods:     &opts.MaxPods,
+		minCPU:      &opts.MinCPU,
+		maxCPU:      &opts.MaxCPU,
+		minMemGB:    &opts.MinMemGB,
+		maxMemGB:    &opts.MaxMemGB,
+		execSeconds: &opts.ExecSeconds,
+	})
 	addBoolPairFlag(fs, &opts.Watch, "watch", opts.Watch, "Watch JobSets until all complete (default: true)")
-	fs.BoolVar(&opts.NoCleanup, "no-cleanup", opts.NoCleanup, "Keep the chamber running after the demo")
-	addBoolAlias(fs, &opts.NoCleanup, "keep", "no-cleanup")
-	fs.BoolVar(&opts.CleanupAfter, "cleanup-after", false, "Tear down the chamber after watching JobSets complete")
+	bindCleanupTailFlags(fs, &opts.NoCleanup, &opts.CleanupAfter)
 
-	if done, code := parseFlags(fs, normalized, stdout, stderr, demoUsageHeader); done {
+	if done, code := parseFlagsStrict(fs, normalized, stdout, stderr, demoUsageHeader, 0); done {
 		return code
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
 	}
 	opts.ExplicitNoCleanup = fs.Changed("no-cleanup") || fs.Changed("keep")
 	return demo.RunSingleDemo(ctx, opts, stdout, stderr)
@@ -131,15 +116,15 @@ func runMultiKueueDemoCmd(ctx context.Context, args []string, stdout, stderr io.
 	fs.StringVar(&opts.WorkloadNamespace, "workload-namespace", opts.WorkloadNamespace,
 		"Mirrored workload namespace across manager and worker clusters")
 
-	fs.IntVar(&opts.Nodes, "nodes", opts.Nodes, "Simulated KWOK nodes per worker chamber")
-	addIntAlias(fs, &opts.Nodes, "nodes-per-worker", "nodes")
-	fs.IntVar(&opts.NodeCPU, "node-cpu", opts.NodeCPU, "CPUs per simulated KWOK worker node")
-	fs.IntVar(&opts.NodeMemoryGB, "node-memory-gb", opts.NodeMemoryGB, "Memory (GiB) per simulated KWOK worker node")
-	fs.IntVar(&opts.NodePods, "node-pods", opts.NodePods, "Max pods per simulated KWOK worker node")
-
-	fs.StringVar(&opts.ResourceFlavor, "resource-flavor", opts.ResourceFlavor, "ResourceFlavor name")
-	fs.StringVar(&opts.ClusterQueue, "cluster-queue", opts.ClusterQueue, "ClusterQueue name")
-	fs.StringVar(&opts.LocalQueue, "local-queue", opts.LocalQueue, "Mirrored LocalQueue name across manager and workers")
+	bindCommonDemoNodeQueueFlags(fs, commonDemoNodeQueueTarget{
+		nodes:          &opts.Nodes,
+		nodeCPU:        &opts.NodeCPU,
+		nodeMemoryGB:   &opts.NodeMemoryGB,
+		nodePods:       &opts.NodePods,
+		resourceFlavor: &opts.ResourceFlavor,
+		clusterQueue:   &opts.ClusterQueue,
+		localQueue:     &opts.LocalQueue,
+	}, true)
 	fs.StringVar(&opts.AdmissionCheck, "admission-check", opts.AdmissionCheck,
 		"MultiKueue AdmissionCheck name on management cluster")
 	fs.StringVar(&opts.MultiKueueConfig, "multikueue-config", opts.MultiKueueConfig,
@@ -150,14 +135,16 @@ func runMultiKueueDemoCmd(ctx context.Context, args []string, stdout, stderr io.
 		fairSharingStrategies: &opts.FairSharingStrategies,
 	}, false)
 
-	fs.IntVar(&opts.JobSets, "jobsets", opts.JobSets, "Number of JobSets to submit to management cluster")
-	fs.IntVar(&opts.MinPods, "min-pods", opts.MinPods, "Minimum pods per JobSet")
-	fs.IntVar(&opts.MaxPods, "max-pods", opts.MaxPods, "Maximum pods per JobSet")
-	fs.IntVar(&opts.MinCPU, "min-cpu", opts.MinCPU, "Minimum CPU request per pod")
-	fs.IntVar(&opts.MaxCPU, "max-cpu", opts.MaxCPU, "Maximum CPU request per pod")
-	fs.IntVar(&opts.MinMemGB, "min-mem-gb", opts.MinMemGB, "Minimum memory request (GiB) per pod")
-	fs.IntVar(&opts.MaxMemGB, "max-mem-gb", opts.MaxMemGB, "Maximum memory request (GiB) per pod")
-	fs.StringVar(&opts.ExecSeconds, "exec-seconds", opts.ExecSeconds, "Pod execution duration in seconds")
+	bindCommonDemoJobSetFlags(fs, commonDemoJobSetTarget{
+		jobSets:     &opts.JobSets,
+		minPods:     &opts.MinPods,
+		maxPods:     &opts.MaxPods,
+		minCPU:      &opts.MinCPU,
+		maxCPU:      &opts.MaxCPU,
+		minMemGB:    &opts.MinMemGB,
+		maxMemGB:    &opts.MaxMemGB,
+		execSeconds: &opts.ExecSeconds,
+	})
 	fs.StringVar(&opts.WatchTimeout, "watch-timeout", opts.WatchTimeout,
 		"Optional maximum wall-clock duration to wait for JobSets to complete (e.g. '10m', '300s')")
 	fs.StringVar(&opts.PauseImage, "pause-image", opts.PauseImage, "Container image for simulated KWOK pods")
@@ -191,26 +178,13 @@ func runMultiKueueDemoCmd(ctx context.Context, args []string, stdout, stderr io.
 		"Reuse already-running manager and worker chambers instead of deploying")
 	addBoolAlias(fs, &opts.SkipChamberDeploy, "reuse-chambers", "skip-chamber-deploy")
 	addBoolPairFlag(fs, &opts.Watch, "watch", opts.Watch, "Watch JobSets until all complete (default: true)")
-	fs.BoolVar(&opts.NoCleanup, "no-cleanup", opts.NoCleanup, "Keep all 1+N chambers running after completion")
-	addBoolAlias(fs, &opts.NoCleanup, "keep", "no-cleanup")
-	fs.BoolVar(&opts.CleanupAfter, "cleanup-after", false, "Tear down all 1+N chambers after watching JobSets complete")
-	fs.BoolVar(&opts.Cleanup, "cleanup", opts.Cleanup,
-		"Tear down existing manager + N worker chambers matching topology flags and exit")
-	addBoolAlias(fs, &opts.Cleanup, "clean", "cleanup")
-	fs.BoolVar(&opts.CleanupWorkloads, "cleanup-workloads", opts.CleanupWorkloads,
-		"Delete workloads and queues inside all 1+N chambers without deleting namespaces")
-	addBoolAlias(fs, &opts.CleanupWorkloads, "clean-workloads", "cleanup-workloads")
-	fs.BoolVar(&opts.DryRun, "dry-run", opts.DryRun,
-		"Print generated topology, worker/manager manifests, and JobSets without cluster access")
+	bindCleanupTailFlags(fs, &opts.NoCleanup, &opts.CleanupAfter)
+	bindCleanupActionFlags(fs, &opts.Cleanup, &opts.CleanupWorkloads, &opts.DryRun)
 	fs.StringVar(&opts.MetricsJSONOut, "metrics-json-out", "",
 		"Optional path to save the aggregated MultiKueue worker statistics JSON report")
 
-	if done, code := parseFlags(fs, args, stdout, stderr, multiKueueDemoUsageHeader); done {
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, multiKueueDemoUsageHeader, 0); done {
 		return code
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
 	}
 	if fs.Changed("worker-namespaces") {
 		opts.WorkerNamespaces = schema.SplitCSVArg(workerNSRaw)

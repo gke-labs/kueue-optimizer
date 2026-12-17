@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
@@ -179,15 +180,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 		if len(wfRes.ScheduledUpdates) > 0 {
 			candRawOffsets = append(candRawOffsets, max(0.0, wfRes.ScheduledUpdates[0].RawOffsetFromT0Sec))
 		}
-		schedWFDelKeys := map[OwnerKey]bool{}
-		for _, w := range wfRes.ScheduledWorkflows {
-			schedWFDelKeys[OwnerKey{Namespace: w.Namespace, Kind: w.ObjectKind, Name: w.Name, IncarnationIndex: w.IncarnationIndex}] = true
-			if w.ObjectKind == "Pod" {
-				if pgN := getPodMetaAnnotationOrLabel(asMap(w.Manifest["metadata"]), "kueue.x-k8s.io/pod-group-name"); pgN != "" {
-					schedWFDelKeys[OwnerKey{Namespace: w.Namespace, Kind: "PodGroup", Name: pgN, IncarnationIndex: w.IncarnationIndex}] = true
-				}
-			}
-		}
+		schedWFDelKeys := collectScheduledWorkflowDeletionKeys(wfRes.ScheduledWorkflows)
 		for _, d := range wfRes.ScheduledDeletions {
 			if schedWFDelKeys[OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}] {
 				candRawOffsets = append(candRawOffsets, max(0.0, d.RawOffsetFromT0Sec))
@@ -195,12 +188,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 			}
 		}
 		if len(candRawOffsets) > 0 {
-			initialJumpRawSec = candRawOffsets[0]
-			for _, v := range candRawOffsets[1:] {
-				if v < initialJumpRawSec {
-					initialJumpRawSec = v
-				}
-			}
+			initialJumpRawSec = slices.Min(candRawOffsets)
 		}
 		initialJumpWallSec = initialJumpRawSec / opts.Speedup
 	}
@@ -208,12 +196,11 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 	effectiveStartEpoch := t0Epoch + initialJumpRawSec
 	effectiveStartISO := schema.FormatEpochISO(&effectiveStartEpoch, true)
 
-	baseScheduledWorkflows := cloneScheduledWorkflows(wfRes.ScheduledWorkflows)
-	baseScheduledUpdates := cloneScheduledUpdates(wfRes.ScheduledUpdates)
+	baseScheduledWorkflows := slices.Clone(wfRes.ScheduledWorkflows)
+	baseScheduledUpdates := slices.Clone(wfRes.ScheduledUpdates)
 	baseScheduledDeletions := cloneScheduledDeletions(wfRes.ScheduledDeletions)
-	baseInfraEvents := append([]ScheduledInfraEvent(nil), pi.ScheduledInfraEvents...)
-	baseLQsByKey := make(map[schema.NamespaceNameKey]map[string]any, len(pi.LQsByKey))
-	maps.Copy(baseLQsByKey, pi.LQsByKey)
+	baseInfraEvents := slices.Clone(pi.ScheduledInfraEvents)
+	baseLQsByKey := maps.Clone(pi.LQsByKey)
 
 	type buildPassResult struct {
 		initWLs    []InitialWorkloadPodGroup
@@ -228,11 +215,10 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 	}
 
 	buildForEffectiveStart := func(effStartEp float64) (*buildPassResult, error) {
-		pi.ScheduledInfraEvents = append([]ScheduledInfraEvent(nil), baseInfraEvents...)
-		pi.LQsByKey = make(map[schema.NamespaceNameKey]map[string]any, len(baseLQsByKey))
-		maps.Copy(pi.LQsByKey, baseLQsByKey)
+		pi.ScheduledInfraEvents = slices.Clone(baseInfraEvents)
+		pi.LQsByKey = maps.Clone(baseLQsByKey)
 
-		schedWFsIn := cloneScheduledWorkflows(baseScheduledWorkflows)
+		schedWFsIn := slices.Clone(baseScheduledWorkflows)
 		schedDelsIn := cloneScheduledDeletions(baseScheduledDeletions)
 		buildOpts := initialBuildOptions{
 			T0Epoch:                       t0Epoch,
@@ -288,15 +274,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 			}
 		}
 
-		liveDelTargets := map[OwnerKey]bool{}
-		for _, w := range schedWFsOut {
-			liveDelTargets[OwnerKey{Namespace: w.Namespace, Kind: w.ObjectKind, Name: w.Name, IncarnationIndex: w.IncarnationIndex}] = true
-			if w.ObjectKind == "Pod" {
-				if pgN := getPodMetaAnnotationOrLabel(asMap(w.Manifest["metadata"]), "kueue.x-k8s.io/pod-group-name"); pgN != "" {
-					liveDelTargets[OwnerKey{Namespace: w.Namespace, Kind: "PodGroup", Name: pgN, IncarnationIndex: w.IncarnationIndex}] = true
-				}
-			}
-		}
+		liveDelTargets := collectScheduledWorkflowDeletionKeys(schedWFsOut)
 		for _, d := range initDeps {
 			liveDelTargets[OwnerKey{Namespace: d.Namespace, Kind: "Deployment", Name: d.Name, IncarnationIndex: d.IncarnationIndex}] = true
 		}
@@ -366,15 +344,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 				recalcOffsets = append(recalcOffsets, max(0.0, res.schedUpds[0].RawOffsetFromT0Sec))
 			}
 			if len(res.schedDels) > 0 {
-				schedWFDelKeysR := map[OwnerKey]bool{}
-				for _, w := range res.schedWFs {
-					schedWFDelKeysR[OwnerKey{Namespace: w.Namespace, Kind: w.ObjectKind, Name: w.Name, IncarnationIndex: w.IncarnationIndex}] = true
-					if w.ObjectKind == "Pod" {
-						if pgN := getPodMetaAnnotationOrLabel(asMap(w.Manifest["metadata"]), "kueue.x-k8s.io/pod-group-name"); pgN != "" {
-							schedWFDelKeysR[OwnerKey{Namespace: w.Namespace, Kind: "PodGroup", Name: pgN, IncarnationIndex: w.IncarnationIndex}] = true
-						}
-					}
-				}
+				schedWFDelKeysR := collectScheduledWorkflowDeletionKeys(res.schedWFs)
 				for _, d := range res.schedDels {
 					if d.InitialWorkloadName == "" && schedWFDelKeysR[OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}] {
 						recalcOffsets = append(recalcOffsets, max(0.0, d.RawOffsetFromT0Sec))
@@ -384,12 +354,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 			}
 			recalcJump := 0.0
 			if len(recalcOffsets) > 0 {
-				recalcJump = recalcOffsets[0]
-				for _, v := range recalcOffsets[1:] {
-					if v < recalcJump {
-						recalcJump = v
-					}
-				}
+				recalcJump = slices.Min(recalcOffsets)
 			}
 			if math.Abs(recalcJump-initialJumpRawSec) <= 1e-6 {
 				break
@@ -432,18 +397,8 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 		}
 		skippedAdmitted = filtered
 	}
-	sort.Slice(res.schedUpds, func(i, j int) bool {
-		if res.schedUpds[i].TargetWallOffsetSec != res.schedUpds[j].TargetWallOffsetSec {
-			return res.schedUpds[i].TargetWallOffsetSec < res.schedUpds[j].TargetWallOffsetSec
-		}
-		return res.schedUpds[i].Seq < res.schedUpds[j].Seq
-	})
-	sort.Slice(res.schedDels, func(i, j int) bool {
-		if res.schedDels[i].TargetWallOffsetSec != res.schedDels[j].TargetWallOffsetSec {
-			return res.schedDels[i].TargetWallOffsetSec < res.schedDels[j].TargetWallOffsetSec
-		}
-		return res.schedDels[i].Seq < res.schedDels[j].Seq
-	})
+	sort.Slice(res.schedUpds, func(i, j int) bool { return lessScheduledUpdate(res.schedUpds[i], res.schedUpds[j]) })
+	sort.Slice(res.schedDels, func(i, j int) bool { return lessScheduledDeletion(res.schedDels[i], res.schedDels[j]) })
 
 	prereqAndQueueDocs, workloadNamespaces, err := synthesizeReferencedObjects(
 		pi, res.initWLs, res.initDeps, res.initPods, res.schedWFs, res.schedUpds, infraPodsNS,

@@ -43,33 +43,8 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 		maxSurge:       2,
 	})
 	wf86 := []common.OrderedObj{
-		makeDepWFEvent(depWFOpts{
-			eventOffsetSec:    0.0,
-			creationOffsetSec: 0.0,
-			eventType:         "New",
-			workloadState:     "NotAdmitted",
-			name:              "model-server",
-			localQueue:        "lq-dep-upgrade",
-			replicas:          4,
-			readyReplicas:     0,
-			paused:            false,
-			templateHash:      "th-0000000000000001",
-			deployObj:         d86V1,
-		}),
-		makeDepWFEvent(depWFOpts{
-			eventOffsetSec:    12.0,
-			creationOffsetSec: 0.0,
-			eventType:         "Update",
-			workloadState:     "Admitted",
-			name:              "model-server",
-			localQueue:        "lq-dep-upgrade",
-			replicas:          4,
-			readyReplicas:     4,
-			paused:            false,
-			templateHash:      "th-0000000000000002",
-			deployObj:         d86V2,
-			updateTypes:       []string{"Upgrade"},
-		}),
+		makeDepWFEvent(depWFOpts{eventOffsetSec: 0.0, eventType: "New", workloadState: "NotAdmitted", readyReplicas: 0, deployObj: d86V1}),
+		makeDepWFEvent(depWFOpts{eventOffsetSec: 12.0, eventType: "Update", workloadState: "Admitted", readyReplicas: 4, deployObj: d86V2, updateTypes: []string{"Upgrade"}}),
 	}
 	scenarios = append(scenarios, &ScenarioSpec{
 		ScenarioID:       "st86",
@@ -77,7 +52,7 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 		Category:         cat18,
 		Title:            "`Deployment` Rolling Upgrade Surge Quota Deadlock (`maxUnavailable: 0, maxSurge: 2` — Twin of st85)",
 		FeatureFocus:     "Direct A/B twin of `st85` changing ONLY `rollingUpdate` to `{maxUnavailable: 0, maxSurge: 2}` in the same `8`-TPU `ClusterQueue`: `2` surge `v2` pods block on Kueue admission gate while `4` `v1` pods hold `8/8` TPUs, reproducing the classic Kueue surge rollout deadlock",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st86-deployment-rolling-upgrade-surge-deadlock --duration 40s",
+		CmdFlags:         "--duration 40s",
 		SetupSummary:     "Identical 4 nodes (`16` physical TPUs), `8`-TPU `ClusterQueue`, and `model-server` `v1 -> v2` `Upgrade` at `t=+12s` as `st85`, changing ONLY `strategy.rollingUpdate` from `{maxUnavailable: 1, maxSurge: 0}` to `{maxUnavailable: 0, maxSurge: 2}` (`--duration 40s`).",
 		ExpectedBehavior: "At `t=0s`, `4` `v1` pods fill `8/8` CQ TPUs. At `t=+12s`, `deployment-controller` creates `2` surge `v2` pods WITHOUT terminating any `v1` pod (`maxUnavailable: 0`). Because `8/8` CQ TPUs are already held by `v1`, both `v2` surge `Workload`s stay `QuotaReserved=False` (`pending=2`), freezing the rollout at `4` `v1` running + `2` `v2` gated (`4` total admissions vs. `8` in `st85`).",
 		ExpectedMetrics: []string{
@@ -119,19 +94,7 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 			templateHash: "th-0000000000000010",
 		})
 		wfPR := []common.OrderedObj{
-			makeDepWFEvent(depWFOpts{
-				eventOffsetSec:    0.0,
-				creationOffsetSec: 0.0,
-				eventType:         "New",
-				workloadState:     "NotAdmitted",
-				name:              "embed-svc",
-				localQueue:        lqName,
-				replicas:          3,
-				readyReplicas:     0,
-				paused:            false,
-				templateHash:      "th-0000000000000010",
-				deployObj:         dInit1TPU,
-			}),
+			makeDepWFEvent(depWFOpts{eventOffsetSec: 0.0, eventType: "New", workloadState: "NotAdmitted", readyReplicas: 0, deployObj: dInit1TPU}),
 		}
 
 		if withPause {
@@ -157,48 +120,9 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 				templateHash: "th-0000000000000020",
 			})
 			wfPR = append(wfPR,
-				makeDepWFEvent(depWFOpts{
-					eventOffsetSec:    8.0,
-					creationOffsetSec: 0.0,
-					eventType:         "Update",
-					workloadState:     "Admitted",
-					name:              "embed-svc",
-					localQueue:        lqName,
-					replicas:          3,
-					readyReplicas:     3,
-					paused:            true,
-					templateHash:      "th-0000000000000010",
-					deployObj:         dPaused,
-					updateTypes:       []string{"Paused"},
-				}),
-				makeDepWFEvent(depWFOpts{
-					eventOffsetSec:    11.0,
-					creationOffsetSec: 0.0,
-					eventType:         "Update",
-					workloadState:     "Admitted",
-					name:              "embed-svc",
-					localQueue:        lqName,
-					replicas:          3,
-					readyReplicas:     3,
-					paused:            true,
-					templateHash:      "th-0000000000000020",
-					deployObj:         dUpgWhilePaused,
-					updateTypes:       []string{"Upgrade"},
-				}),
-				makeDepWFEvent(depWFOpts{
-					eventOffsetSec:    24.0,
-					creationOffsetSec: 0.0,
-					eventType:         "Update",
-					workloadState:     "Admitted",
-					name:              "embed-svc",
-					localQueue:        lqName,
-					replicas:          3,
-					readyReplicas:     3,
-					paused:            false,
-					templateHash:      "th-0000000000000020",
-					deployObj:         dResumed,
-					updateTypes:       []string{"Resumed"},
-				}),
+				makeDepWFEvent(depWFOpts{eventOffsetSec: 8.0, eventType: "Update", workloadState: "Admitted", readyReplicas: 3, deployObj: dPaused, updateTypes: []string{"Paused"}}),
+				makeDepWFEvent(depWFOpts{eventOffsetSec: 11.0, eventType: "Update", workloadState: "Admitted", readyReplicas: 3, deployObj: dUpgWhilePaused, updateTypes: []string{"Upgrade"}}),
+				makeDepWFEvent(depWFOpts{eventOffsetSec: 24.0, eventType: "Update", workloadState: "Admitted", readyReplicas: 3, deployObj: dResumed, updateTypes: []string{"Resumed"}}),
 			)
 			scenarios = append(scenarios, &ScenarioSpec{
 				ScenarioID:       scID,
@@ -206,7 +130,7 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 				Category:         cat18,
 				Title:            "`Deployment` Pause (`spec.paused: true`) Deferring `1 -> 4` TPU Upgrade Until Resume",
 				FeatureFocus:     "Verifies `Paused` (`t=+8s`) freezes `Deployment` rollout when a `1 -> 4` TPU/pod `Upgrade` arrives at `t=+11s` (keeping usage at `3/16` TPUs across `t=0..24s`), and `Resumed` (`spec.paused: false` via Server-Side Apply at `t=+24s`) triggers the `12`-TPU rollout",
-				RecommendedCmd:   fmt.Sprintf("./bin/kueue-optimizer testrunner testscenarios/self-tests/%s-%s --duration 40s", scID, slug),
+				CmdFlags:         "--duration 40s",
 				SetupSummary:     "4 nodes (`16` TPUs), `cq-dep-paused` (`16` TPUs), `--duration 40s`. `embed-svc` (`replicas: 3`, `1` TPU/pod = `3` TPUs) starts at `t=0s`, pauses at `t=+8s`, upgrades template to `4` TPUs/pod (`12` TPUs) at `t=+11s` while paused, and resumes at `t=+24s`.",
 				ExpectedBehavior: "During `t=0..24s`, `embed-svc` consumes only `3/16` TPUs (`18.75%`) because `spec.paused: true` blocks `deployment-controller` from rolling out the `t=+11s` `4`-TPU template. At `t=+24s`, `spec.paused: false` unblocks the rollout, jumping quota usage to `12/16` TPUs (`75%`) for `t=24..40s` (`AVG ≈ 35%–46%`).",
 				ExpectedMetrics: []string{
@@ -235,27 +159,14 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 				paused:       false,
 				templateHash: "th-0000000000000020",
 			})
-			wfPR = append(wfPR, makeDepWFEvent(depWFOpts{
-				eventOffsetSec:    11.0,
-				creationOffsetSec: 0.0,
-				eventType:         "Update",
-				workloadState:     "Admitted",
-				name:              "embed-svc",
-				localQueue:        lqName,
-				replicas:          3,
-				readyReplicas:     3,
-				paused:            false,
-				templateHash:      "th-0000000000000020",
-				deployObj:         dUpgImmediate,
-				updateTypes:       []string{"Upgrade"},
-			}))
+			wfPR = append(wfPR, makeDepWFEvent(depWFOpts{eventOffsetSec: 11.0, eventType: "Update", workloadState: "Admitted", readyReplicas: 3, deployObj: dUpgImmediate, updateTypes: []string{"Upgrade"}}))
 			scenarios = append(scenarios, &ScenarioSpec{
 				ScenarioID:       scID,
 				Slug:             slug,
 				Category:         cat18,
 				Title:            "Unpaused `Deployment` Immediate `1 -> 4` TPU Upgrade at `t=+11s` (Control Twin of st87)",
 				FeatureFocus:     "Direct A/B control twin of `st87` omitting `Paused`/`Resumed`: the `t=+11s` `1 -> 4` TPU/pod `Upgrade` rolls out `13s` earlier (`t=11s` vs. `t=24s`), lifting time-weighted TPU utilization and `Section 5.4` saturation by `~16–20pp`",
-				RecommendedCmd:   fmt.Sprintf("./bin/kueue-optimizer testrunner testscenarios/self-tests/%s-%s --duration 40s", scID, slug),
+				CmdFlags:         "--duration 40s",
 				SetupSummary:     "Identical 4 nodes (`16` TPUs), `cq-dep-unpaused` (`16` TPUs), `embed-svc` (`replicas: 3`, `1` TPU/pod at `t=0s`), and `4`-TPU/pod `Upgrade` at `t=+11s` as `st87`, omitting the `t=+8s` `Paused` and `t=+24s` `Resumed` events (`--duration 40s`).",
 				ExpectedBehavior: "At `t=+11s`, `embed-svc` immediately rolls from `3 x 1` TPU (`18.75%`) to `3 x 4` TPUs (`12/16 = 75%`) and runs at `12` TPUs for `~29s` (`t=11..40s`) instead of `~16s` (`t=24..40s` in `st87`).",
 				ExpectedMetrics: []string{
@@ -289,19 +200,7 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 		priorityClass: "p-std",
 		templateHash:  "th-0000000000000089",
 	})
-	wf89 = append(wf89, makeDepWFEvent(depWFOpts{
-		eventOffsetSec:    0.0,
-		creationOffsetSec: 0.0,
-		eventType:         "New",
-		workloadState:     "Admitted",
-		name:              "steady-srv",
-		localQueue:        "lq-dep-t0",
-		replicas:          2,
-		readyReplicas:     2,
-		paused:            false,
-		templateHash:      "th-0000000000000089",
-		deployObj:         dSteady,
-	}))
+	wf89 = append(wf89, makeDepWFEvent(depWFOpts{eventOffsetSec: 0.0, eventType: "New", workloadState: "Admitted", readyReplicas: 2, deployObj: dSteady}))
 	for rI := 0; rI < 2; rI++ {
 		pEv, eEvs := makeDepT0PodAndExec(depT0PodOpts{
 			deployName:    "steady-srv",
@@ -323,19 +222,7 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 		priorityClass: "p-low",
 		templateHash:  "th-0000000000000089",
 	})
-	wf89 = append(wf89, makeDepWFEvent(depWFOpts{
-		eventOffsetSec:    0.0,
-		creationOffsetSec: 0.0,
-		eventType:         "New",
-		workloadState:     "Admitted",
-		name:              "bg-embed",
-		localQueue:        "lq-dep-t0",
-		replicas:          2,
-		readyReplicas:     2,
-		paused:            false,
-		templateHash:      "th-0000000000000089",
-		deployObj:         dBG,
-	}))
+	wf89 = append(wf89, makeDepWFEvent(depWFOpts{eventOffsetSec: 0.0, eventType: "New", workloadState: "Admitted", readyReplicas: 2, deployObj: dBG}))
 	for rI := 0; rI < 2; rI++ {
 		pEv, eEvs := makeDepT0PodAndExec(depT0PodOpts{
 			deployName:    "bg-embed",
@@ -357,19 +244,7 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 		priorityClass: "p-low",
 		templateHash:  "th-0000000000000089",
 	})
-	wf89 = append(wf89, makeDepWFEvent(depWFOpts{
-		eventOffsetSec:    0.0,
-		creationOffsetSec: 0.0,
-		eventType:         "New",
-		workloadState:     "Admitted",
-		name:              "partial-api",
-		localQueue:        "lq-dep-t0",
-		replicas:          6,
-		readyReplicas:     4,
-		paused:            false,
-		templateHash:      "th-0000000000000089",
-		deployObj:         dPartial,
-	}))
+	wf89 = append(wf89, makeDepWFEvent(depWFOpts{eventOffsetSec: 0.0, eventType: "New", workloadState: "Admitted", readyReplicas: 4, deployObj: dPartial}))
 	for rI := 0; rI < 4; rI++ {
 		pEv, eEvs := makeDepT0PodAndExec(depT0PodOpts{
 			deployName:    "partial-api",
@@ -407,7 +282,7 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 		Category:         cat18,
 		Title:            "`t0` `Deployment` Full (`2/2`) & Partial (`4/6`) Readiness + `LowerPriority` Preemption & Recovery",
 		FeatureFocus:     "Verifies `InitialDeploymentBootstrap` pre-admits exact `readyReplicas` (`steady-srv` `2/2`, `bg-embed` `2/2`, `partial-api` `4/6` with `2` gated in `LocalQueue`) at `t0` with `0` extra `admitted_workloads_total`, then preempts `4` `p-low` serving replicas when `p-high` `urgent-eval` (`8` TPUs, `10s`) arrives at `t=+8s`, and automatically heals via `ReplicaSet` after `t=+18s`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st89-deployment-t0-partial-status-and-preemption --no-skip-initial-offset --duration 38s",
+		CmdFlags:         "--no-skip-initial-offset --duration 38s",
 		SetupSummary:     "4 nodes (`16` TPUs), `cq-dep-t0-preempt` (`16` TPUs, `withinClusterQueue: LowerPriority`), `--no-skip-initial-offset --duration 38s`. At `t0`: `steady-srv` (`p-std=100`, `2/2` = `4` TPUs), `bg-embed` (`p-low=50`, `2/2` = `4` TPUs), and partially admitted `partial-api` (`p-low=50`, `4/6` = `8` TPUs running + `2` pending = `16/16` TPUs full). At `t=+8s`: `urgent-eval` (`p-high=200`, `8` TPUs, `10s` `Job`) arrives.",
 		ExpectedBehavior: "At `t0`, `8` replica `Workload`s are pre-admitted (`8/10` desired replicas) and `partial-api`'s remaining `2` replicas stay queued in `LocalQueue`. At `t=+8s`, `urgent-eval` (`p-high=200`) preempts `4` `p-low` serving replicas (`8` TPUs) while protecting `steady-srv` (`p-std=100`); `ReplicaSet` immediately creates `4` replacement gated pods. Once `urgent-eval` finishes at `~t=18.5s`, `4` queued `p-low` serving replicas re-admit (`admitted=8, pending=2` restored).",
 		ExpectedMetrics: []string{
@@ -442,19 +317,7 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 		creationOffsetSec: 0.0,
 		incarnation:       0,
 	})
-	wf90 = append(wf90, makeDepWFEvent(depWFOpts{
-		eventOffsetSec:    0.0,
-		creationOffsetSec: 0.0,
-		eventType:         "New",
-		workloadState:     "Admitted",
-		name:              "ephemeral-srv",
-		localQueue:        "lq-dep-lifecycle",
-		replicas:          4,
-		readyReplicas:     4,
-		paused:            false,
-		templateHash:      "th-0000000000000090",
-		deployObj:         dEphInc0,
-	}))
+	wf90 = append(wf90, makeDepWFEvent(depWFOpts{eventOffsetSec: 0.0, eventType: "New", workloadState: "Admitted", readyReplicas: 4, deployObj: dEphInc0}))
 	for rI := 0; rI < 4; rI++ {
 		pEv, eEvs := makeDepT0PodAndExec(depT0PodOpts{
 			deployName:    "ephemeral-srv",
@@ -470,19 +333,7 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 		ex90 = append(ex90, eEvs...)
 	}
 
-	wf90 = append(wf90, makeDepWFEvent(depWFOpts{
-		eventOffsetSec:    8.0,
-		creationOffsetSec: 0.0,
-		eventType:         "Deleted",
-		workloadState:     "Admitted",
-		name:              "ephemeral-srv",
-		localQueue:        "lq-dep-lifecycle",
-		replicas:          4,
-		readyReplicas:     4,
-		paused:            false,
-		templateHash:      "th-0000000000000090",
-		deployObj:         dEphInc0,
-	}))
+	wf90 = append(wf90, makeDepWFEvent(depWFOpts{eventOffsetSec: 8.0, eventType: "Deleted", workloadState: "Admitted", readyReplicas: 4, deployObj: dEphInc0}))
 
 	dEphInc1 := makeDepObj("ephemeral-srv", depObjOpts{
 		localQueue:        "lq-dep-lifecycle",
@@ -501,45 +352,9 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 		incarnation:       0,
 	})
 	wf90 = append(wf90,
-		makeDepWFEvent(depWFOpts{
-			eventOffsetSec:    12.0,
-			creationOffsetSec: 12.0,
-			eventType:         "New",
-			workloadState:     "NotAdmitted",
-			name:              "ephemeral-srv",
-			localQueue:        "lq-dep-lifecycle",
-			replicas:          6,
-			readyReplicas:     0,
-			paused:            false,
-			templateHash:      "th-0000000000000091",
-			deployObj:         dEphInc1,
-		}),
-		makeDepWFEvent(depWFOpts{
-			eventOffsetSec:    12.0,
-			creationOffsetSec: 12.0,
-			eventType:         "New",
-			workloadState:     "NotAdmitted",
-			name:              "canary-srv",
-			localQueue:        "lq-dep-lifecycle",
-			replicas:          2,
-			readyReplicas:     0,
-			paused:            false,
-			templateHash:      "th-0000000000000092",
-			deployObj:         dCanary,
-		}),
-		makeDepWFEvent(depWFOpts{
-			eventOffsetSec:    26.0,
-			creationOffsetSec: 12.0,
-			eventType:         "Deleted",
-			workloadState:     "Admitted",
-			name:              "canary-srv",
-			localQueue:        "lq-dep-lifecycle",
-			replicas:          2,
-			readyReplicas:     2,
-			paused:            false,
-			templateHash:      "th-0000000000000092",
-			deployObj:         dCanary,
-		}),
+		makeDepWFEvent(depWFOpts{eventOffsetSec: 12.0, eventType: "New", workloadState: "NotAdmitted", readyReplicas: 0, deployObj: dEphInc1}),
+		makeDepWFEvent(depWFOpts{eventOffsetSec: 12.0, eventType: "New", workloadState: "NotAdmitted", readyReplicas: 0, deployObj: dCanary}),
+		makeDepWFEvent(depWFOpts{eventOffsetSec: 26.0, eventType: "Deleted", workloadState: "Admitted", readyReplicas: 2, deployObj: dCanary}),
 	)
 
 	scenarios = append(scenarios, &ScenarioSpec{
@@ -548,7 +363,7 @@ func buildDeploymentsPartB() []*ScenarioSpec {
 		Category:         cat18,
 		Title:            "`t0` `Deployment` Deletion, Same-Name Incarnation-`1` Re-Creation & Canary Creation/Deletion",
 		FeatureFocus:     "Verifies full `Deployment` deletion & creation lifecycle: `t0` `ephemeral-srv` (`4/4` = `8` TPUs) is deleted at `t=+8s` (freeing `100%` of its ReplicaSet/Pods/Workloads), re-created with the same name at `t=+12s` (`replicas: 6` = `12` TPUs) alongside new `canary-srv` (`replicas: 2` = `4` TPUs -> `16/16` TPUs), and `canary-srv` is deleted at `t=+26s` without touching `ephemeral-srv`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st90-deployment-t0-delete-and-recreate-lifecycle --no-skip-initial-offset --duration 38s",
+		CmdFlags:         "--no-skip-initial-offset --duration 38s",
 		SetupSummary:     "4 nodes (`16` TPUs), `cq-dep-lifecycle` (`16` TPUs), `--no-skip-initial-offset --duration 38s`. `t0`: `ephemeral-srv` inc `0` (`4/4` = `8` TPUs); `t=+8s`: `Deleted` `ephemeral-srv` inc `0`; `t=+12s`: `New` `ephemeral-srv` inc `1` (`replicas: 6` = `12` TPUs) + `New` `canary-srv` (`replicas: 2` = `4` TPUs); `t=+26s`: `Deleted` `canary-srv`.",
 		ExpectedBehavior: "At `t=+8s`, `_execute_workflow_deletion` deletes `ephemeral-srv` inc `0`, its `ReplicaSet`, and its `4` pods (`wait_gone=True`), dropping usage `8 -> 0` TPUs and crediting `4` cleanly retired serving replicas. At `t=+12s`, `ephemeral-srv` inc `1` (`6` pods) and `canary-srv` (`2` pods) admit cleanly (`16/16` TPUs = `100%`). At `t=+26s`, deleting `canary-srv` removes only `canary-srv`'s `ReplicaSet`/pods (`16 -> 12` TPUs = `75%`), leaving `ephemeral-srv` inc `1`'s `6` pods running (`completed=6`, `active_at_end=6`, `Excluded=0`).",
 		ExpectedMetrics: []string{

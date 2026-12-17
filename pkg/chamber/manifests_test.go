@@ -56,21 +56,20 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 	}
 	foundAPI := false
 	for _, d := range apiDocs {
-		if strVal(d["kind"]) != "Deployment" || strVal(mapVal(d["metadata"])["name"]) != "kwok-kube-apiserver" {
+		if schema.AsString(d["kind"]) != "Deployment" || schema.MetaName(d) != "kwok-kube-apiserver" {
 			continue
 		}
 		foundAPI = true
-		ctrs := sliceVal(mapVal(mapVal(mapVal(d["spec"])["template"])["spec"])["containers"])
-		ctr := mapVal(ctrs[0])
-		reqs := mapVal(mapVal(ctr["resources"])["requests"])
-		if strVal(reqs["cpu"]) != "150m" || strVal(reqs["memory"]) != "256Mi" {
+		ctrs := schema.AsSlice(schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["spec"])["containers"])
+		ctr := schema.AsMap(ctrs[0])
+		reqs := schema.AsMap(schema.AsMap(ctr["resources"])["requests"])
+		if schema.AnyToString(reqs["cpu"]) != "150m" || schema.AnyToString(reqs["memory"]) != "256Mi" {
 			t.Errorf("apiserver small requests = %v, want 150m/256Mi", reqs)
 		}
 		gotGOMEM := ""
-		for _, e := range sliceVal(ctr["env"]) {
-			em := mapVal(e)
-			if strVal(em["name"]) == "GOMEMLIMIT" {
-				gotGOMEM = strVal(em["value"])
+		for _, em := range schema.SliceOfMaps(ctr["env"]) {
+			if schema.AnyToString(em["name"]) == "GOMEMLIMIT" {
+				gotGOMEM = schema.AnyToString(em["value"])
 			}
 		}
 		if gotGOMEM != "205MiB" {
@@ -91,17 +90,17 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, d := range regDocs {
-		if strVal(d["kind"]) == "Service" && strVal(mapVal(d["metadata"])["name"]) == "kwok-registry" {
-			ports := sliceVal(mapVal(d["spec"])["ports"])
-			np, _ := intVal(mapVal(ports[0])["nodePort"])
+		if schema.AsString(d["kind"]) == "Service" && schema.MetaName(d) == "kwok-registry" {
+			ports := schema.AsSlice(schema.AsMap(d["spec"])["ports"])
+			np, _ := schema.AsInt(schema.AsMap(ports[0])["nodePort"])
 			if np != 30555 {
 				t.Errorf("registry Service nodePort = %d, want 30555", np)
 			}
 		}
-		if strVal(d["kind"]) == "Deployment" && strVal(mapVal(d["metadata"])["name"]) == "kwok-registry" {
-			ctrs := sliceVal(mapVal(mapVal(mapVal(d["spec"])["template"])["spec"])["containers"])
-			reqs := mapVal(mapVal(mapVal(ctrs[0])["resources"])["requests"])
-			if strVal(reqs["memory"]) != "32Mi" || strVal(reqs["cpu"]) != "25m" {
+		if schema.AsString(d["kind"]) == "Deployment" && schema.MetaName(d) == "kwok-registry" {
+			ctrs := schema.AsSlice(schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["spec"])["containers"])
+			reqs := schema.AsMap(schema.AsMap(schema.AsMap(ctrs[0])["resources"])["requests"])
+			if schema.AnyToString(reqs["memory"]) != "32Mi" || schema.AnyToString(reqs["cpu"]) != "25m" {
 				t.Errorf("registry small clamped requests = %v, want 25m/32Mi", reqs)
 			}
 		}
@@ -201,16 +200,16 @@ internalCertManagement:
 	}
 	cfg := docs[0]
 	// Sibling integrations.podOptions preserved.
-	if mapVal(mapVal(cfg["integrations"])["podOptions"]) == nil {
+	if schema.AsMap(schema.AsMap(cfg["integrations"])["podOptions"]) == nil {
 		t.Errorf("integrations.podOptions sibling key was lost")
 	}
-	if gotFws := sliceVal(mapVal(cfg["integrations"])["frameworks"]); len(gotFws) != 2 {
+	if gotFws := schema.AsSlice(schema.AsMap(cfg["integrations"])["frameworks"]); len(gotFws) != 2 {
 		t.Errorf("integrations.frameworks = %v, want 2 entries", gotFws)
 	}
-	if mapVal(cfg["admissionFairSharing"]) == nil {
+	if schema.AsMap(cfg["admissionFairSharing"]) == nil {
 		t.Errorf("admissionFairSharing block missing")
 	}
-	if mapVal(cfg["waitForPodsReady"]) == nil {
+	if schema.AsMap(cfg["waitForPodsReady"]) == nil {
 		t.Errorf("waitForPodsReady block missing")
 	}
 }
@@ -338,7 +337,7 @@ images:
 
 	// Builders smoke checks.
 	node := BuildKWOKNodeManifest(KWOKNodeOptions{Name: "kwok-node-0", NodeIdx: 0, CPU: 4, MemGi: 16, AccelResource: "nvidia.com/gpu", AccelCount: 2, UseLegacyCIDR: true})
-	if strVal(mapVal(node["spec"])["podCIDR"]) != "10.244.0.0/24" {
+	if schema.AnyToString(schema.AsMap(node["spec"])["podCIDR"]) != "10.244.0.0/24" {
 		t.Errorf("unexpected legacy CIDR: %v", node["spec"])
 	}
 	cq, err := BuildClusterQueueManifest(ClusterQueueOptions{
@@ -352,7 +351,7 @@ images:
 	if err != nil {
 		t.Fatalf("BuildClusterQueueManifest: %v", err)
 	}
-	if mapVal(mapVal(cq["spec"])["preemption"])["borrowWithinCohort"] == nil {
+	if schema.AsMap(schema.AsMap(cq["spec"])["preemption"])["borrowWithinCohort"] == nil {
 		t.Errorf("expected borrowWithinCohort when fairSharing=false")
 	}
 	if _, err := BuildClusterQueueManifest(ClusterQueueOptions{Name: "cq-dup", AdmissionChecks: []string{"ac-1", "ac-1"}}); err == nil {
@@ -362,16 +361,13 @@ images:
 		t.Errorf("expected error for 0 clusters in MultiKueueConfig")
 	}
 	js := BuildJobSetManifest(JobSetOptions{Name: "js-1", Namespace: "ai-lab", LocalQueueName: "lq-1", Pods: 4, CPU: 2, MemGi: 8, PodExecutionSeconds: 10})
-	if strVal(js["kind"]) != "JobSet" {
+	if schema.AsString(js["kind"]) != "JobSet" {
 		t.Errorf("unexpected JobSet kind: %v", js["kind"])
 	}
-	if strVal(BuildTopologyManifest("topo", []string{"zone", "kubernetes.io/hostname"})["kind"]) != "Topology" {
-		t.Errorf("unexpected Topology manifest")
-	}
-	if strVal(BuildRuntimeClassManifest("rc", "gvisor")["handler"]) != "gvisor" {
+	if schema.AsString(BuildRuntimeClassManifest("rc", "gvisor")["handler"]) != "gvisor" {
 		t.Errorf("unexpected RuntimeClass manifest")
 	}
-	if strVal(BuildPriorityClassManifest("pc", 100, false, "desc")["kind"]) != "PriorityClass" {
+	if schema.AsString(BuildPriorityClassManifest("pc", 100, false, "desc")["kind"]) != "PriorityClass" {
 		t.Errorf("unexpected PriorityClass manifest")
 	}
 }

@@ -31,7 +31,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -369,26 +368,24 @@ func TestPR28R2DeletedInfraTombstoneAndScrapeOnceSkipping(t *testing.T) {
 		"worker-02": {name: "worker-02", digest: canonicalDigest(pl105), resourceVersion: "105", observedAt: t0.Add(2 * time.Second), payload: pl105},
 	})
 
-	evs := readJSONLines[InfraEvent](t, mustReadFile(t, s.cfg.InfraFile))
+	evs := readInfraEvents(t, s)
 	if len(evs) != 3 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted || evs[2].EventType != EventNew {
 		t.Fatalf("expected [New, Deleted, New] without resurrection or duplicate Deleted, got %+v", evs)
 	}
 
 	// 2. ScrapeOnce-deleted Node (listRV=201) followed by late watch.Deleted(RV=201) must emit only ONE EventDeleted.
 	sNode := newTestScraper(t, Config{}, nil, nil, nil)
-	n200 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", ResourceVersion: "200"}}
-	sNode.handleNodeWatchEventAt(watch.Added, n200, t0)
+	sNode.handleNodeWatchEventAt(watch.Added, testNode("node-a", withNodeRV("200")), t0)
 	sNode.reconcileInfraKindAt("Node", t0.Add(time.Second), t0.Add(time.Second), 201, map[string]cachedObject{})
-	n201 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", ResourceVersion: "201"}}
-	sNode.handleNodeWatchEventAt(watch.Deleted, n201, t0.Add(1100*time.Millisecond))
-	nodeEvs := readJSONLines[InfraEvent](t, mustReadFile(t, sNode.cfg.InfraFile))
+	sNode.handleNodeWatchEventAt(watch.Deleted, testNode("node-a", withNodeRV("201")), t0.Add(1100*time.Millisecond))
+	nodeEvs := readInfraEvents(t, sNode)
 	if len(nodeEvs) != 2 || nodeEvs[0].EventType != EventNew || nodeEvs[1].EventType != EventDeleted {
 		t.Fatalf("expected [New, Deleted] without duplicate watch.Deleted, got %+v", nodeEvs)
 	}
 
 	// 3. ScrapeOnce skips active healthy watched kinds AND respects watchUnavailableBackoff on 403/404.
-	kubeClient := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n-0"}})
-	kueueClient := kueuefake.NewSimpleClientset(&kueuev1beta2.ClusterQueue{ObjectMeta: metav1.ObjectMeta{Name: "cq-0"}})
+	kubeClient := kubefake.NewSimpleClientset(testNode("n-0"))
+	kueueClient := kueuefake.NewSimpleClientset(testCQ("cq-0"))
 	var cohortLists int
 	kueueClient.PrependReactor("list", "cohorts", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		cohortLists++
@@ -439,13 +436,9 @@ func TestRefactorGenericInfraWatchAndNodeDelegation(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
 
 		mkNode := func(name, rv, cpu string) *corev1.Node {
-			return &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{Name: name, ResourceVersion: rv},
-				Status: corev1.NodeStatus{
-					Capacity: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)},
-					NodeInfo: corev1.NodeSystemInfo{KernelVersion: "strip-me"},
-				},
-			}
+			return testNode(name, withNodeRV(rv), withNodeResources("cpu", cpu), func(n *corev1.Node) {
+				n.Status.NodeInfo.KernelVersion = "strip-me"
+			})
 		}
 
 		// 1. Deleting an unseen Node lazily sanitizes and emits EventDeleted.
@@ -459,7 +452,7 @@ func TestRefactorGenericInfraWatchAndNodeDelegation(t *testing.T) {
 		// Duplicate same-RV delete of cached Node must also be suppressed by tombstone.
 		s.handleNodeWatchEventAt(watch.Deleted, mkNode("node-cached", "61", "99"), t0.Add(4*time.Second))
 
-		evs := readJSONLines[InfraEvent](t, mustReadFile(t, s.cfg.InfraFile))
+		evs := readInfraEvents(t, s)
 		if len(evs) != 3 {
 			t.Fatalf("expected 3 events [Deleted(unseen), New(cached), Deleted(cached)], got %d: %+v", len(evs), evs)
 		}
@@ -506,21 +499,7 @@ func TestRefactorGenericInfraWatchAndNodeDelegation(t *testing.T) {
 	t.Run("watchWorkflowResourceLoop reconciles missed deletions after 410 relist", func(t *testing.T) {
 		s := newTestScraper(t, Config{}, nil, nil, nil)
 		mkJob := func(name string, created time.Time) *batchv1.Job {
-			return &batchv1.Job{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              name,
-					Namespace:         "ai-lab",
-					UID:               k8stypes.UID("uid-" + name),
-					CreationTimestamp: metav1.NewTime(created),
-					Labels:            map[string]string{KueueQueueLabel: "lq-main"},
-				},
-				Spec: batchv1.JobSpec{
-					Suspend: ptr.To(true),
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
-					},
-				},
-			}
+			return testJob("ai-lab", name, "lq-main", withJobUID("uid-"+name), withJobCreated(created), withJobSuspend(true))
 		}
 
 		jobKeep := mkJob("job-keep", t0)
@@ -601,7 +580,7 @@ func TestRefactorGenericInfraWatchAndNodeDelegation(t *testing.T) {
 			t.Errorf("expected Job watch active flag to be cleared on loop exit")
 		}
 
-		wfEvs := readJSONLines[WorkflowEvent](t, mustReadFile(t, s.cfg.WorkflowsFile))
+		wfEvs := readWorkflowEvents(t, s)
 		var sawGoneDeleted, sawNewAdded bool
 		for _, ev := range wfEvs {
 			if ev.Payload.ObjectKind == "Job" && ev.Payload.Name == "job-gone" && ev.EventType == EventDeleted {

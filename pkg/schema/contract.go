@@ -160,6 +160,8 @@ const (
 	DefaultScrapeInterval                = "10s"
 	DefaultFallbackExecSec               = 10.0
 	DefaultInterruptedDurationMultiplier = 1.5
+	// MaxK8sNameLen is the safe maximum generated Kubernetes object name length (< 63-char DNS label limit).
+	MaxK8sNameLen = 62
 
 	ChamberNamespaceLabelKey   = "kueue-optimizer.gke.io/chamber"
 	ChamberNamespaceLabelValue = "true"

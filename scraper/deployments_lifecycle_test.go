@@ -16,7 +16,6 @@ package main
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
@@ -24,9 +23,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
-	"k8s.io/utils/ptr"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
@@ -36,32 +33,12 @@ func TestNonKueueFilteringWatchRelistAndStalePodListProtection(t *testing.T) {
 	t0 := time.Date(2026, 11, 22, 11, 0, 0, 0, time.UTC)
 
 	mkJob := func(ns, name, lq string, complete bool) *batchv1.Job {
-		var labels map[string]string
-		if lq != "" {
-			labels = map[string]string{KueueQueueLabel: lq}
-		}
-		var conds []batchv1.JobCondition
-		if complete {
-			conds = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
-		}
-		return &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              name,
-				Namespace:         ns,
-				CreationTimestamp: metav1.NewTime(t0),
-				Labels:            labels,
-			},
-			Spec: batchv1.JobSpec{
-				Suspend: ptr.To(lq != ""),
-				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						RestartPolicy: corev1.RestartPolicyNever,
-						Containers:    []corev1.Container{{Name: "c", Image: "busybox"}},
-					},
-				},
-			},
-			Status: batchv1.JobStatus{Conditions: conds},
-		}
+		return testJob(ns, name, lq, withJobCreated(t0), withJobSuspend(lq != ""), func(j *batchv1.Job) {
+			j.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
+			if complete {
+				j.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+			}
+		})
 	}
 
 	// 1. Non-Kueue kube-system Job and unqueued user Job are ignored; queued Job is recorded.
@@ -75,11 +52,7 @@ func TestNonKueueFilteringWatchRelistAndStalePodListProtection(t *testing.T) {
 	scraper.reconcileWorkflowDeletionsOnRelist("Job", map[string]bool{}, t0.Add(5*time.Second))
 	_ = scraper.workflowsLog.Sync()
 
-	rawWf, err := os.ReadFile(scraper.cfg.WorkflowsFile)
-	if err != nil {
-		t.Fatalf("read workflows.json: %v", err)
-	}
-	wfEvs := readJSONLines[WorkflowEvent](t, rawWf)
+	wfEvs := readWorkflowEvents(t, scraper)
 	if len(wfEvs) != 2 || wfEvs[0].EventType != EventNew || wfEvs[0].Payload.Name != "kueue-job-1" ||
 		wfEvs[1].EventType != EventDeleted || wfEvs[1].Payload.Name != "kueue-job-1" {
 		t.Fatalf("expected strictly [New(kueue-job-1), Deleted(kueue-job-1)], got %+v", wfEvs)
@@ -87,30 +60,14 @@ func TestNonKueueFilteringWatchRelistAndStalePodListProtection(t *testing.T) {
 
 	// 3. Real-time Pod watch emits New immediately, and a stale periodic Pods().List() snapshot taken
 	// BEFORE the pod bound does NOT emit a false Deleted event!
-	boundPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "rt-pod-1",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0.Add(10 * time.Second)),
-			Labels:            map[string]string{KueueQueueLabel: "lq-main"},
-		},
-		Spec: corev1.PodSpec{
-			NodeName:   "node-1",
-			Containers: []corev1.Container{{Name: "c", Image: "busybox"}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	boundPod := testPod("ai-lab", "rt-pod-1", withPodCreated(t0.Add(10*time.Second)), withPodQueue("lq-main"), withPodRunning("node-1"))
 	scraper.handlePodWatchEventAt(watch.Added, boundPod, t0.Add(12*time.Second), false)
 	// Simulate scrapeScheduledAndRunningPods where listStartedAt would be before firstNoticeTime:
 	// pass empty prelistedPods with now == t0+11s (< firstNoticeTime t0+12s).
 	scraper.scrapeScheduledAndRunningPodsWithList(context.Background(), t0.Add(11*time.Second), []corev1.Pod{})
 	_ = scraper.infraLog.Sync()
 
-	rawInfra, err := os.ReadFile(scraper.cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("read infra.json: %v", err)
-	}
-	infEvs := readJSONLines[InfraEvent](t, rawInfra)
+	infEvs := readInfraEvents(t, scraper)
 	if len(infEvs) != 1 || infEvs[0].EventType != EventNew {
 		t.Fatalf("expected real-time Pod New with zero false Deleted from stale list, got %+v", infEvs)
 	}
@@ -412,19 +369,10 @@ func TestResolvePodWorkloadLinkagePodGroupNameAnnotation(t *testing.T) {
 	s := newTestScraper(t, Config{}, nil, nil, nil)
 
 	// Annotation-only pod-group-name (Kueue v0.18+ standard).
-	podAnn := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pg-pod-0",
-			Namespace: "ai-lab",
-			Labels: map[string]string{
-				KueueQueueLabel:   "lq-a",
-				KueueManagedLabel: "true",
-			},
-			Annotations: map[string]string{
-				KueuePodGroupNameLabel: "pg-from-annotation",
-			},
-		},
-	}
+	podAnn := testPod("ai-lab", "pg-pod-0",
+		withPodLabels(map[string]string{KueueQueueLabel: "lq-a", KueueManagedLabel: "true"}),
+		withPodAnnotations(map[string]string{KueuePodGroupNameLabel: "pg-from-annotation"}),
+	)
 	s.mu.Lock()
 	link := s.resolvePodWorkloadLinkageLocked(podAnn)
 	s.mu.Unlock()
@@ -444,22 +392,12 @@ func TestResolvePodWorkloadLinkagePodGroupNameAnnotation(t *testing.T) {
 }
 
 func TestSanitizeDeploymentStripsRevisionAnnotationAndManageWithoutQueueName(t *testing.T) {
-	deploy := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "web",
-			Namespace: "ai-lab",
-			Annotations: map[string]string{
-				"deployment.kubernetes.io/revision": "3",
-				"kueue.x-k8s.io/custom":             "keep",
-			},
-		},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: ptr.To[int32](1),
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "pause:3.9"}}},
-			},
-		},
-	}
+	deploy := testDeployment("ai-lab", "web", "", 1, func(d *appsv1.Deployment) {
+		d.Annotations = map[string]string{
+			"deployment.kubernetes.io/revision": "3",
+			"kueue.x-k8s.io/custom":             "keep",
+		}
+	})
 	san := SanitizeDeployment(deploy, "pause:3.9", NoopHasher{})
 	meta, _ := san["metadata"].(map[string]any)
 	anns, _ := meta["annotations"].(map[string]any)
@@ -493,69 +431,25 @@ func TestDeploymentTrailingWorkloadEventsDoNotReviveDeletedIncarnationState(t *t
 	const oKey = "Deployment/ai-lab/web"
 
 	mkDep := func(uid string, created time.Time, ready int32) *appsv1.Deployment {
-		return &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "web",
-				Namespace:         "ai-lab",
-				UID:               k8stypes.UID(uid),
-				CreationTimestamp: metav1.NewTime(created),
-				Labels:            map[string]string{KueueQueueLabel: "lq-main"},
-			},
-			Spec: appsv1.DeploymentSpec{
-				Replicas: ptr.To[int32](1),
-				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
-				Template: corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
-					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "app:v1"}}},
-				},
-			},
-			Status: appsv1.DeploymentStatus{Replicas: 1, ReadyReplicas: ready},
-		}
+		return testDeployment("ai-lab", "web", "lq-main", 1, withDeployUID(uid), withDeployCreated(created), withDeployReady(1, ready))
 	}
 	// Both incarnations use the same pod template, so both get the ReplicaSet name "web-7d9f".
 	mkWl := func(podSuffix, jobUID string, created time.Time, ownerNotFound bool) *kueuev1beta2.Workload {
-		conds := []metav1.Condition{{
-			Type:               kueuev1beta2.WorkloadAdmitted,
-			Status:             metav1.ConditionTrue,
-			Reason:             "Admitted",
-			LastTransitionTime: metav1.NewTime(created),
-		}}
+		opts := []func(*kueuev1beta2.Workload){
+			withWlCreated(created),
+			withWlLabels(map[string]string{KueueJobUIDLabel: jobUID}),
+			withWlOwner("v1", "Pod", "web-7d9f-"+podSuffix, false),
+			withWlQueue("lq-main"),
+			withWlPodSets(kueuev1beta2.PodSet{Name: "main", Count: 1}),
+			withWlAdmitted("cq-main", created),
+		}
 		if ownerNotFound {
-			conds = append(conds, metav1.Condition{
-				Type:               kueuev1beta2.WorkloadFinished,
-				Status:             metav1.ConditionTrue,
-				Reason:             kueuev1beta2.WorkloadFinishedReasonOwnerNotFound,
-				LastTransitionTime: metav1.NewTime(created.Add(11 * time.Second)),
-			})
+			opts = append(opts, withWlFinished(kueuev1beta2.WorkloadFinishedReasonOwnerNotFound, created.Add(11*time.Second)))
 		}
-		return &kueuev1beta2.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "pod-web-7d9f-" + podSuffix,
-				Namespace:         "ai-lab",
-				CreationTimestamp: metav1.NewTime(created),
-				Labels:            map[string]string{KueueJobUIDLabel: jobUID},
-				OwnerReferences:   []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "web-7d9f-" + podSuffix}},
-			},
-			Spec: kueuev1beta2.WorkloadSpec{
-				QueueName: "lq-main",
-				PodSets:   []kueuev1beta2.PodSet{{Name: "main", Count: 1}},
-			},
-			Status: kueuev1beta2.WorkloadStatus{
-				Admission:  &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
-				Conditions: conds,
-			},
-		}
+		return testWorkload("ai-lab", "pod-web-7d9f-"+podSuffix, opts...)
 	}
 	mkRS := func(depUID string) *appsv1.ReplicaSet {
-		return &appsv1.ReplicaSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "web-7d9f",
-				Namespace: "ai-lab",
-				OwnerReferences: []metav1.OwnerReference{
-					{APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: k8stypes.UID(depUID)},
-				},
-			},
-		}
+		return testReplicaSet("ai-lab", "web-7d9f", "web", depUID)
 	}
 	ownerState := func() (WorkloadState, bool) {
 		s.mu.Lock()
@@ -633,12 +527,8 @@ func TestDeploymentTrailingWorkloadEventsDoNotReviveDeletedIncarnationState(t *t
 		t.Fatalf("expected out-of-order brand-new incarnation-2 Workload NOT to be dropped, got %q (present=%v)", st, ok)
 	}
 
-	rawWf, err := os.ReadFile(s.cfg.WorkflowsFile)
-	if err != nil {
-		t.Fatalf("read workflows.json: %v", err)
-	}
 	var newStates []WorkloadState
-	for _, ev := range readJSONLines[WorkflowEvent](t, rawWf) {
+	for _, ev := range readWorkflowEvents(t, s) {
 		if ev.EventType == EventNew && ev.Payload.ObjectKind == "Deployment" && ev.Payload.Name == "web" {
 			newStates = append(newStates, ev.WorkloadState)
 		}
@@ -651,25 +541,12 @@ func TestDeploymentTrailingWorkloadEventsDoNotReviveDeletedIncarnationState(t *t
 func TestUnlabeledDeploymentPendingStateWithManageJobsWithoutQueueName(t *testing.T) {
 	t0 := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
 	mkDep := func(ns string) *appsv1.Deployment {
-		return &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: ns, UID: "uid-web", CreationTimestamp: metav1.NewTime(t0)},
-			Spec: appsv1.DeploymentSpec{
-				Replicas: ptr.To[int32](2),
-				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "app:v1"}}},
-				},
-			},
-			// The gated pods exist but none is ready, and no Workload was seen yet.
-			Status: appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 0},
-		}
+		// The gated pods exist but none is ready, and no Workload was seen yet.
+		return testDeployment(ns, "web", "", 2, withDeployUID("uid-web"), withDeployCreated(t0), withDeployReady(2, 0))
 	}
 	newState := func(s *Scraper) WorkloadState {
 		t.Helper()
-		rawWf, err := os.ReadFile(s.cfg.WorkflowsFile)
-		if err != nil {
-			t.Fatalf("read workflows.json: %v", err)
-		}
-		evs := readJSONLines[WorkflowEvent](t, rawWf)
+		evs := readWorkflowEvents(t, s)
 		if len(evs) != 1 || evs[0].EventType != EventNew {
 			t.Fatalf("expected exactly one New Deployment event, got %+v", evs)
 		}

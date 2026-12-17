@@ -61,6 +61,18 @@ type KV struct {
 // OrderedObj is an insertion-ordered JSON object matching Python dict key-order semantics.
 type OrderedObj []KV
 
+// K creates a KV entry for constructing OrderedObj values.
+func K(key string, val any) KV {
+	return KV{Key: key, Value: val}
+}
+
+// Obj allocates an *OrderedObj from kvs in insertion order.
+func Obj(kvs ...KV) *OrderedObj {
+	out := make(OrderedObj, len(kvs))
+	copy(out, kvs)
+	return &out
+}
+
 // Set updates key in place if present, or appends a new entry preserving insertion order.
 func (o *OrderedObj) Set(key string, value any) {
 	for i := range *o {
@@ -82,6 +94,54 @@ func (o OrderedObj) Get(key string) (any, bool) {
 	return nil, false
 }
 
+// Has reports whether key is present in o.
+func (o OrderedObj) Has(key string) bool {
+	_, ok := o.Get(key)
+	return ok
+}
+
+// GetString returns the string value stored under key, or "" if absent or not a string.
+func (o OrderedObj) GetString(key string) string {
+	v, ok := o.Get(key)
+	if !ok {
+		return ""
+	}
+	return AsString(v)
+}
+
+// GetInt returns the integer value stored under key, or (0, false) if absent or not numeric.
+func (o OrderedObj) GetInt(key string) (int, bool) {
+	v, ok := o.Get(key)
+	if !ok {
+		return 0, false
+	}
+	return AsInt(v)
+}
+
+// GetObj returns the nested OrderedObj stored under key.
+func (o OrderedObj) GetObj(key string) (OrderedObj, bool) {
+	v, ok := o.Get(key)
+	if !ok {
+		return nil, false
+	}
+	return AsOrderedObj(v)
+}
+
+// AsOrderedObj extracts an OrderedObj from an OrderedObj or *OrderedObj value.
+func AsOrderedObj(v any) (OrderedObj, bool) {
+	switch x := v.(type) {
+	case OrderedObj:
+		return x, true
+	case *OrderedObj:
+		if x == nil {
+			return nil, false
+		}
+		return *x, true
+	default:
+		return nil, false
+	}
+}
+
 // Delete removes key from o if present, returning whether it existed.
 func (o *OrderedObj) Delete(key string) bool {
 	for i := range *o {
@@ -91,6 +151,103 @@ func (o *OrderedObj) Delete(key string) bool {
 		}
 	}
 	return false
+}
+
+// Merge applies other onto o using Python dict.update() semantics: existing keys
+// are updated in place and new keys are appended in order.
+func (o *OrderedObj) Merge(other OrderedObj) *OrderedObj {
+	for _, kv := range other {
+		o.Set(kv.Key, kv.Value)
+	}
+	return o
+}
+
+// Clone returns a shallow copy of o, preserving nil.
+func (o OrderedObj) Clone() OrderedObj {
+	if o == nil {
+		return nil
+	}
+	out := make(OrderedObj, len(o))
+	copy(out, o)
+	return out
+}
+
+// DeepClone returns a recursive deep copy of o, preserving nil.
+func (o OrderedObj) DeepClone() OrderedObj {
+	if o == nil {
+		return nil
+	}
+	out := make(OrderedObj, len(o))
+	for i, kv := range o {
+		out[i] = KV{Key: kv.Key, Value: DeepCopy(kv.Value)}
+	}
+	return out
+}
+
+// ToPlainMap recursively converts o into a plain map[string]any for validators or YAML callers.
+func (o OrderedObj) ToPlainMap() map[string]any {
+	out := make(map[string]any, len(o))
+	for _, kv := range o {
+		out[kv.Key] = OrderedToPlain(kv.Value)
+	}
+	return out
+}
+
+// OrderedToPlain recursively converts OrderedObj, *OrderedObj, slices, and PyFloat into
+// plain Go maps, slices, and float64 scalars.
+func OrderedToPlain(v any) any {
+	switch x := v.(type) {
+	case OrderedObj:
+		return x.ToPlainMap()
+	case *OrderedObj:
+		if x == nil {
+			return nil
+		}
+		return x.ToPlainMap()
+	case []OrderedObj:
+		out := make([]any, len(x))
+		for i := range x {
+			out[i] = x[i].ToPlainMap()
+		}
+		return out
+	case []*OrderedObj:
+		out := make([]any, len(x))
+		for i, item := range x {
+			if item != nil {
+				out[i] = item.ToPlainMap()
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = OrderedToPlain(item)
+		}
+		return out
+	case []string:
+		out := make([]any, len(x))
+		for i, s := range x {
+			out[i] = s
+		}
+		return out
+	case PyFloat:
+		return float64(x)
+	default:
+		return v
+	}
+}
+
+// EqualOrderedObj reports whether two OrderedObj values serialize to identical JSON.
+func EqualOrderedObj(a, b OrderedObj) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ba, errA := a.MarshalJSON()
+	bb, errB := b.MarshalJSON()
+	if errA != nil || errB != nil {
+		return false
+	}
+	return bytes.Equal(ba, bb)
 }
 
 // MarshalJSONNoEscape encodes v as compact JSON without escaping HTML characters (<, >, &).
@@ -132,58 +289,121 @@ func (o OrderedObj) MarshalJSON() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// UnmarshalJSON decodes a JSON object into OrderedObj preserving key order.
-func (o *OrderedObj) UnmarshalJSON(data []byte) error {
+func parseJSONNumber(num json.Number) any {
+	s := num.String()
+	if !strings.ContainsAny(s, ".eE") {
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return n
+		}
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return f
+	}
+	return s
+}
+
+func decodeOrderedValue(dec *json.Decoder) (any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	return decodeOrderedFromToken(dec, tok)
+}
+
+func decodeOrderedFromToken(dec *json.Decoder, tok json.Token) (any, error) {
+	switch v := tok.(type) {
+	case json.Delim:
+		switch v {
+		case '{':
+			obj := make(OrderedObj, 0)
+			for dec.More() {
+				kTok, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, ok := kTok.(string)
+				if !ok {
+					return nil, fmt.Errorf("expected JSON object key string, got %T", kTok)
+				}
+				val, err := decodeOrderedValue(dec)
+				if err != nil {
+					return nil, err
+				}
+				obj.Set(key, val)
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			if d, ok := endTok.(json.Delim); !ok || d != '}' {
+				return nil, fmt.Errorf("expected closing '}' in JSON object, got %v", endTok)
+			}
+			return obj, nil
+		case '[':
+			arr := make([]any, 0)
+			for dec.More() {
+				val, err := decodeOrderedValue(dec)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, val)
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			if d, ok := endTok.(json.Delim); !ok || d != ']' {
+				return nil, fmt.Errorf("expected closing ']' in JSON array, got %v", endTok)
+			}
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("unexpected JSON delimiter %q", v)
+		}
+	case json.Number:
+		return parseJSONNumber(v), nil
+	default:
+		return tok, nil
+	}
+}
+
+// DecodeOrderedJSON recursively decodes JSON into OrderedObj (for objects), []any (for arrays),
+// int64 (for integer numbers), float64 (for floating-point numbers), string, bool, or nil,
+// preserving exact key insertion order at every nesting level.
+func DecodeOrderedJSON(data []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	tok, err := dec.Token()
+	val, err := decodeOrderedValue(dec)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("unexpected trailing JSON content")
+	}
+	return val, nil
+}
+
+// UnmarshalJSON recursively decodes a JSON object into OrderedObj preserving key order.
+func (o *OrderedObj) UnmarshalJSON(data []byte) error {
+	val, err := DecodeOrderedJSON(data)
 	if err != nil {
 		return err
 	}
-	if tok == nil {
+	if val == nil {
 		*o = nil
 		return nil
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return fmt.Errorf("expected JSON object for OrderedObj, got %v", tok)
+	obj, ok := val.(OrderedObj)
+	if !ok {
+		return fmt.Errorf("expected JSON object for OrderedObj, got %T", val)
 	}
-	var res OrderedObj
-	for dec.More() {
-		kTok, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		key, ok := kTok.(string)
-		if !ok {
-			return fmt.Errorf("expected string key in OrderedObj, got %T", kTok)
-		}
-		var val any
-		if err := dec.Decode(&val); err != nil {
-			return err
-		}
-		res.Set(key, normalizeJSONValue(val))
-	}
-	if _, err := dec.Token(); err != nil {
-		return err
-	}
-	*o = res
+	*o = obj
 	return nil
 }
 
 func normalizeJSONValue(v any) any {
 	switch x := v.(type) {
 	case json.Number:
-		s := x.String()
-		if !strings.ContainsAny(s, ".eE") {
-			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-				return n
-			}
-		}
-		if f, err := strconv.ParseFloat(s, 64); err == nil {
-			return f
-		}
-		return s
+		return parseJSONNumber(x)
 	case map[string]any:
 		for k, val := range x {
 			x[k] = normalizeJSONValue(val)
@@ -213,14 +433,17 @@ func decodeNormalizedJSON(data []byte) (any, error) {
 	return normalizeJSONValue(v), nil
 }
 
-// LoadJSONLEvents reads an NDJSON file one line at a time, also supporting legacy JSON array files.
-// Integer JSON numbers are preserved as int64 and floating-point numbers as float64.
-func LoadJSONLEvents(path string, missingOK bool) ([]map[string]any, error) {
+func loadJSONLItems[T any](
+	path string,
+	missingOK bool,
+	decodeFn func([]byte) (any, error),
+	convertElem func(any) (T, bool),
+) ([]T, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if missingOK {
-				return []map[string]any{}, nil
+				return []T{}, nil
 			}
 			return nil, fmt.Errorf("scenario file not found: %s: %w", path, err)
 		}
@@ -229,7 +452,7 @@ func LoadJSONLEvents(path string, missingOK bool) ([]map[string]any, error) {
 	defer f.Close()
 
 	reader := bufio.NewReaderSize(f, 64*1024)
-	events := []map[string]any{}
+	items := []T{}
 	checkedFirst := false
 	for {
 		line, readErr := reader.ReadBytes('\n')
@@ -248,41 +471,62 @@ func LoadJSONLEvents(path string, missingOK bool) ([]map[string]any, error) {
 					if err != nil {
 						return nil, fmt.Errorf("reading %s: %w", path, err)
 					}
-					parsed, err := decodeNormalizedJSON(allBytes)
+					parsed, err := decodeFn(allBytes)
 					if err != nil {
 						return nil, fmt.Errorf("parsing JSON array %s: %w", path, err)
 					}
 					arr, ok := parsed.([]any)
 					if !ok {
 						if missingOK {
-							return []map[string]any{}, nil
+							return []T{}, nil
 						}
 						return nil, fmt.Errorf("unexpected JSON root in %s", path)
 					}
-					out := make([]map[string]any, 0, len(arr))
+					out := make([]T, 0, len(arr))
 					for i, elem := range arr {
-						m, ok := elem.(map[string]any)
+						conv, ok := convertElem(elem)
 						if !ok {
 							return nil, fmt.Errorf("expected JSON object at %s[%d], got %T", path, i, elem)
 						}
-						out = append(out, m)
+						out = append(out, conv)
 					}
 					return out, nil
 				}
 			}
-			parsed, err := decodeNormalizedJSON(trimmed)
+			parsed, err := decodeFn(trimmed)
 			if err != nil {
 				return nil, fmt.Errorf("parsing NDJSON line in %s: %w", path, err)
 			}
-			m, ok := parsed.(map[string]any)
+			conv, ok := convertElem(parsed)
 			if !ok {
 				return nil, fmt.Errorf("expected JSON object line in %s, got %T", path, parsed)
 			}
-			events = append(events, m)
+			items = append(items, conv)
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
 	}
-	return events, nil
+	return items, nil
+}
+
+// LoadJSONLEvents reads an NDJSON file one line at a time, also supporting legacy JSON array files.
+// Integer JSON numbers are preserved as int64 and floating-point numbers as float64.
+func LoadJSONLEvents(path string, missingOK bool) ([]map[string]any, error) {
+	return loadJSONLItems(path, missingOK, decodeNormalizedJSON, func(v any) (map[string]any, bool) {
+		m, ok := v.(map[string]any)
+		return m, ok
+	})
+}
+
+// LoadJSONLOrdered reads an NDJSON file (or legacy JSON array file) into recursively key-ordered
+// *OrderedObj values, preserving integer numbers as int64 and floating-point numbers as float64.
+func LoadJSONLOrdered(path string, missingOK bool) ([]*OrderedObj, error) {
+	return loadJSONLItems(path, missingOK, DecodeOrderedJSON, func(v any) (*OrderedObj, bool) {
+		obj, ok := v.(OrderedObj)
+		if !ok {
+			return nil, false
+		}
+		return &obj, true
+	})
 }

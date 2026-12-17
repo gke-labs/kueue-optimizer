@@ -23,6 +23,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func TestBuildWorkerTargetsValidation(t *testing.T) {
@@ -341,8 +343,8 @@ func TestMultiKueueReportJSONSchemaSynthesisAndRendering(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
 		t.Fatalf("invalid JSON output: %v", err)
 	}
-	meta := asMap(decoded["metadata"])
-	ds := asMap(decoded["dispatchSummary"])
+	meta := schema.AsMap(decoded["metadata"])
+	ds := schema.AsMap(decoded["dispatchSummary"])
 	if int(meta["workerCount"].(float64)) != 2 || int(meta["jobsetCount"].(float64)) != 1 {
 		t.Errorf("JSON metadata mismatch: %v", meta)
 	}
@@ -426,24 +428,23 @@ func TestMultiKueueManagerlessRankStaleReconAndTimelineParity(t *testing.T) {
 		},
 	}
 
-	wSnaps, fleetSnap, _ := SynthesizeMultiKueueWorkerSnapshots(bundle)
-	if len(asMapSlice(wSnaps["worker-01"]["pods"])) != 0 {
+	wSnaps, _, _, _ := reconcileMultiKueueWorkerSnapshots(bundle)
+	if len(schema.SliceOfMaps(wSnaps["worker-01"]["pods"])) != 0 {
 		t.Errorf("stale offline worker-01 should have infra-pods stripped")
 	}
-	if len(asMapSlice(wSnaps["worker-01"]["workloads"])) != 0 {
+	if len(schema.SliceOfMaps(wSnaps["worker-01"]["workloads"])) != 0 {
 		t.Errorf("#24 managerless dedup should drop stale worker-01 copy in favor of finished worker-02")
-	}
-	if fleetSnap == nil || len(asMapSlice(fleetSnap["nodeCapacityTimeline"])) == 0 {
-		t.Fatalf("expected synthesized fleet nodeCapacityTimeline")
 	}
 
 	satFleet := AggregateFleetSaturation(bundle)
-	snapRows, snapSub := ComputeEffectiveClusterSaturation(fleetSnap, 100, 200)
-	if len(satFleet.FleetRows) != len(snapRows) || satFleet.FleetSubtitle != snapSub {
-		t.Errorf("#21 parity mismatch between AggregateFleetSaturation and SynthesizeMultiKueueWorkerSnapshots:\nagg=%v / %s\nsnap=%v / %s", satFleet.FleetRows, satFleet.FleetSubtitle, snapRows, snapSub)
+	// Total fleet CPU = 4 (worker-01 nodes) + 4 (worker-02 timeline) = 8; only worker-02's 4-cpu finished workload counts -> 50.00%.
+	if len(satFleet.FleetRows) == 0 || satFleet.FleetRows[0][0] != "cpu" || satFleet.FleetRows[0][1] != "8 cores" || satFleet.FleetRows[0][2] != "50.00%" {
+		t.Errorf("expected 50.00%% fleet CPU saturation on 8-core capacity, got %+v", satFleet.FleetRows)
 	}
-	// Total fleet CPU = 4 + 4 = 8; only worker-02's 4-cpu finished workload counts -> 50.00%.
-	if satFleet.FleetRows[0][0] != "cpu" || satFleet.FleetRows[0][2] != "50.00%" {
-		t.Errorf("expected 50.00%% fleet CPU saturation, got %+v", satFleet.FleetRows)
+	if !strings.Contains(satFleet.FleetSubtitle, "completed=1 [1 pods]") || !strings.Contains(satFleet.FleetSubtitle, "Unadmitted: 1 [1 pods]") {
+		t.Errorf("expected completed=1 and scale-to-zero worker-03 Unadmitted=1 in fleet subtitle, got %s", satFleet.FleetSubtitle)
+	}
+	if strings.Contains(satFleet.FleetSubtitle, "Initial Infra Pods") {
+		t.Errorf("stale offline worker-01 infra-pod should not appear in fleet subtitle, got %s", satFleet.FleetSubtitle)
 	}
 }

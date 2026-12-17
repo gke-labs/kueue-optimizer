@@ -17,7 +17,6 @@ package chamber
 import (
 	"fmt"
 	"math"
-	"sort"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -43,11 +42,7 @@ func (c *AdmissionFairSharingConfig) SummaryString() string {
 		fmt.Sprintf("usageSamplingInterval=%s (raw %s)", FormatGoDurationSeconds(c.EffectiveUsageSamplingIntervalSec), FormatGoDurationSeconds(c.RawUsageSamplingIntervalSec)),
 	}
 	if len(c.ResourceWeights) > 0 {
-		keys := make([]string, 0, len(c.ResourceWeights))
-		for k := range c.ResourceWeights {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
+		keys := schema.SortedKeys(c.ResourceWeights)
 		rwParts := make([]string, 0, len(keys))
 		for _, k := range keys {
 			rwParts = append(rwParts, fmt.Sprintf("%s=%g", k, c.ResourceWeights[k]))
@@ -256,12 +251,12 @@ func (c *MultiKueueConfigSettings) ToKueueMap() map[string]any {
 	if len(c.ExternalFrameworks) > 0 {
 		copied := make([]any, len(c.ExternalFrameworks))
 		for i, fw := range c.ExternalFrameworks {
-			copied[i] = deepCopyMap(fw)
+			copied[i] = schema.DeepCopyMap(fw)
 		}
 		out["externalFrameworks"] = copied
 	}
 	if len(c.IncrementalDispatcherConfig) > 0 {
-		out["incrementalDispatcherConfig"] = deepCopyMap(c.IncrementalDispatcherConfig)
+		out["incrementalDispatcherConfig"] = schema.DeepCopyMap(c.IncrementalDispatcherConfig)
 	}
 	if len(out) == 0 {
 		return nil
@@ -329,26 +324,26 @@ func ResolveMultiKueueConfig(opts ResolveMultiKueueConfigOptions) (*MultiKueueCo
 
 	effOrigin := strings.TrimSpace(opts.Origin)
 	if effOrigin == "" && opts.ScenarioMultiKueue != nil {
-		effOrigin = strings.TrimSpace(strVal(opts.ScenarioMultiKueue["origin"]))
+		effOrigin = strings.TrimSpace(schema.AnyToString(opts.ScenarioMultiKueue["origin"]))
 	}
 	effDisp := strings.TrimSpace(opts.DispatcherName)
 	if effDisp == "" && opts.ScenarioMultiKueue != nil {
-		effDisp = strings.TrimSpace(strVal(opts.ScenarioMultiKueue["dispatcherName"]))
+		effDisp = strings.TrimSpace(schema.AnyToString(opts.ScenarioMultiKueue["dispatcherName"]))
 	}
 
 	var parsedExtFws []map[string]any
 	if opts.ScenarioMultiKueue != nil {
 		if rawFws, exists := opts.ScenarioMultiKueue["externalFrameworks"]; exists && rawFws != nil {
-			items := sliceVal(rawFws)
+			items := schema.AsSlice(rawFws)
 			if items == nil {
 				return nil, fmt.Errorf("multiKueue.externalFrameworks must be a list of objects")
 			}
 			for idx, item := range items {
-				m := mapVal(item)
+				m := schema.AsMap(item)
 				if m == nil {
 					return nil, fmt.Errorf("multiKueue.externalFrameworks[%d] must be a mapping/object, got %T", idx, item)
 				}
-				parsedExtFws = append(parsedExtFws, deepCopyMap(m))
+				parsedExtFws = append(parsedExtFws, schema.DeepCopyMap(m))
 			}
 		}
 	}
@@ -356,7 +351,7 @@ func ResolveMultiKueueConfig(opts ResolveMultiKueueConfigOptions) (*MultiKueueCo
 	var parsedIncDisp map[string]any
 	if opts.ScenarioMultiKueue != nil {
 		if rawInc, exists := opts.ScenarioMultiKueue["incrementalDispatcherConfig"]; exists && rawInc != nil {
-			m := mapVal(rawInc)
+			m := schema.AsMap(rawInc)
 			if m == nil {
 				return nil, fmt.Errorf("multiKueue.incrementalDispatcherConfig must be a mapping, got %T", rawInc)
 			}
@@ -364,13 +359,13 @@ func ResolveMultiKueueConfig(opts ResolveMultiKueueConfigOptions) (*MultiKueueCo
 				if _, isBool := ss.(bool); isBool {
 					return nil, fmt.Errorf("multiKueue.incrementalDispatcherConfig.stepSize must be an integer >= 1, got %v", ss)
 				}
-				iv, ok := intVal(ss)
+				iv, ok := exactInt(ss)
 				if !ok || iv < 1 {
 					return nil, fmt.Errorf("multiKueue.incrementalDispatcherConfig.stepSize must be an integer >= 1, got %v", ss)
 				}
 			}
 			if len(m) > 0 {
-				parsedIncDisp = deepCopyMap(m)
+				parsedIncDisp = schema.DeepCopyMap(m)
 			}
 		}
 	}

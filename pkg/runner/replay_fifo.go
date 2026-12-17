@@ -59,14 +59,7 @@ func PlanCreationBatch(dueBatch []ScheduledWorkflow, maxRunSeconds *float64, ela
 
 	groups := splitCreationTiers(sorted)
 	numTiers := len(groups)
-	hasWallCap := maxRunSeconds != nil && *maxRunSeconds > 0
-	var remainingRunSec *float64
-	if hasWallCap {
-		rem := math.Max(0.0, *maxRunSeconds-math.Max(0.0, elapsedWallSec))
-		remainingRunSec = &rem
-	}
-	canSpaceFIFO := numTiers > 1 && numTiers <= 12 && len(sorted) <= 24 &&
-		(remainingRunSec == nil || *remainingRunSec >= float64(numTiers)*2.5)
+	canSpaceFIFO := numTiers > 1 && canSpaceFIFOTiers(numTiers, len(sorted), maxRunSeconds, elapsedWallSec)
 	if canSpaceFIFO {
 		firstGrp := groups[0]
 		var deferred []ScheduledWorkflow
@@ -251,15 +244,8 @@ func ExtractNodeAlloc(nodeDoc map[string]any) map[string]float64 {
 	if len(allocBlk) == 0 {
 		return nil
 	}
-	out := make(map[string]float64, len(allocBlk))
-	for rk, rv := range allocBlk {
-		if rk == "ephemeral-storage" {
-			continue
-		}
-		if val := schema.ParseK8sQuantity(rv, rk); val > 0 {
-			out[rk] = val
-		}
-	}
+	out := schema.ParseResourceQuantityMap(allocBlk)
+	delete(out, "ephemeral-storage")
 	return out
 }
 
@@ -277,20 +263,9 @@ func ExtractCQFlavorsAndCohort(cqDoc map[string]any) (string, map[string]bool) {
 	if cohort == "" {
 		cohort = strings.TrimSpace(asString(spec["cohort"]))
 	}
-	for _, rgRaw := range asSlice(spec["resourceGroups"]) {
-		rg := asMap(rgRaw)
-		if rg == nil {
-			continue
-		}
-		for _, flvRaw := range asSlice(rg["flavors"]) {
-			flv := asMap(flvRaw)
-			if flv == nil {
-				continue
-			}
-			if fn := asString(flv["name"]); fn != "" {
-				flavors[fn] = true
-			}
-		}
+	_, allFlvs := extractCQResourceGroupFlavors(cqDoc)
+	for _, fn := range allFlvs {
+		flavors[fn] = true
 	}
 	return cohort, flavors
 }
@@ -369,19 +344,7 @@ func itemPodGroupName(item ScheduledWorkflow) string {
 	if item.ObjectKind != "Pod" || item.Manifest == nil {
 		return ""
 	}
-	meta := asMap(item.Manifest["metadata"])
-	if meta == nil {
-		return ""
-	}
-	if anns := asMap(meta["annotations"]); anns != nil {
-		if val := strings.TrimSpace(asString(anns["kueue.x-k8s.io/pod-group-name"])); val != "" {
-			return val
-		}
-	}
-	if lbls := asMap(meta["labels"]); lbls != nil {
-		return strings.TrimSpace(asString(lbls["kueue.x-k8s.io/pod-group-name"]))
-	}
-	return ""
+	return getPodMetaAnnotationOrLabel(asMap(item.Manifest["metadata"]), "kueue.x-k8s.io/pod-group-name")
 }
 
 func canReuseSnapRawWorkloads(snap chamber.ClusterStatusSnapshot) bool {

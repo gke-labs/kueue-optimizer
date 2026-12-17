@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,12 +29,12 @@ import (
 )
 
 type singleRuntimeHooks struct {
+	commonDemoHooks
 	deployChamber        func(ctx context.Context, mgr *chamber.ChamberManager, nodes []map[string]any) error
 	cleanupChamber       func(ctx context.Context, mgr *chamber.ChamberManager) error
 	cleanupWorkloads     func(ctx context.Context, mgr *chamber.ChamberManager, rf, cq, lq string) error
 	buildAndPushKueue    func(ctx context.Context, mgr *chamber.ChamberManager, dir string) (string, string, error)
 	updateKueueImage     func(ctx context.Context, mgr *chamber.ChamberManager, img string, pushIfLocal bool) error
-	readLiveFairSharing  func(ctx context.Context, mgr *chamber.ChamberManager) (*bool, error)
 	ensureKWOKConnection func(ctx context.Context, mgr *chamber.ChamberManager) (*k8sclient.ChamberClient, error)
 	waitForCRDs          func(ctx context.Context, cc *k8sclient.ChamberClient) error
 	applyKWOKStages      func(ctx context.Context, mgr *chamber.ChamberManager) error
@@ -45,44 +44,14 @@ type singleRuntimeHooks struct {
 	applyJobSets         func(ctx context.Context, cc *k8sclient.ChamberClient, jobsets []map[string]any) error
 	queryStatus          func(ctx context.Context, mgr *chamber.ChamberManager) chamber.ClusterStatusSnapshot
 	captureSnapshot      func(ctx context.Context, cc *k8sclient.ChamberClient, evalEpoch float64) map[string]any
-	waitForPromScrape    func(ctx context.Context, mgr *chamber.ChamberManager, targetEpoch float64) (int64, error)
 	runSingleReport      func(ctx context.Context, opts metrics.SingleChamberReportOptions, out io.Writer) error
-	sleep                func(ctx context.Context, d time.Duration) error
-	nowEpoch             func() float64
-}
-
-func envIntOrDefault(name string, def int) int {
-	val, err := schema.EnvInt(name, def)
-	if err != nil {
-		return def
-	}
-	return val
-}
-
-func envQueueingMode(def string) string {
-	if v := schema.EnvStr("QUEUEING_MODE", ""); v != "" {
-		return v
-	}
-	return schema.EnvStr("QUEUEING_STRATEGY", def)
-}
-
-func parseFairSharingStrategiesCSV(raw string) ([]string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return slices.Clone(schema.DefaultFairSharingPreemptionStrategies), nil
-	}
-	parts := schema.SplitCSVArg(trimmed)
-	if parts == nil {
-		parts = []string{}
-	}
-	return chamber.ParseFairSharingStrategies(parts, "--fair-sharing-strategies")
 }
 
 func optStringAny(s string) any {
-	if strings.TrimSpace(s) == "" {
-		return nil
+	if trimmed := strings.TrimSpace(s); trimmed != "" {
+		return trimmed
 	}
-	return strings.TrimSpace(s)
+	return nil
 }
 
 // BuildDemoNodes builds nodeCount simulated KWOK Node manifests for the single-chamber demo.
@@ -135,14 +104,9 @@ func BuildDemoQueues(
 
 func renderSingleDryRun(stdout io.Writer, v *ValidatedSingleDemo, nodeDocs, queueDocs, jobsetDocs []map[string]any) {
 	o := v.Options
-	_, _ = fmt.Fprintf(stdout, "# === KWOK Nodes (%d nodes: %d CPU, %dGi RAM each) ===\n", o.Nodes, o.NodeCPU, o.NodeMemoryGB)
-	_, _ = io.WriteString(stdout, schema.DocsToPrettyYAML(nodeDocs))
-	_, _ = fmt.Fprintln(stdout, "---")
-	_, _ = fmt.Fprintf(stdout, "# === Namespace (%s), ResourceFlavor, ClusterQueue (%s, quota=%d CPU / %dGi RAM), LocalQueue ===\n", o.WorkloadNamespace, v.QueueingStrategy, v.TotalCPU, v.TotalMemoryGB)
-	_, _ = io.WriteString(stdout, schema.DocsToPrettyYAML(queueDocs))
-	_, _ = fmt.Fprintln(stdout, "---")
-	_, _ = fmt.Fprintf(stdout, "# === %d JobSets (%d..%d pods, %d..%d CPU, %d..%dGi RAM) ===\n", o.JobSets, o.MinPods, o.MaxPods, o.MinCPU, o.MaxCPU, o.MinMemGB, o.MaxMemGB)
-	_, _ = io.WriteString(stdout, schema.DocsToPrettyYAML(jobsetDocs))
+	writeDryRunManifestSection(stdout, true, fmt.Sprintf("KWOK Nodes (%d nodes: %d CPU, %dGi RAM each)", o.Nodes, o.NodeCPU, o.NodeMemoryGB), nodeDocs)
+	writeDryRunManifestSection(stdout, false, fmt.Sprintf("Namespace (%s), ResourceFlavor, ClusterQueue (%s, quota=%d CPU / %dGi RAM), LocalQueue", o.WorkloadNamespace, v.QueueingStrategy, v.TotalCPU, v.TotalMemoryGB), queueDocs)
+	writeDryRunManifestSection(stdout, false, fmt.Sprintf("%d JobSets (%d..%d pods, %d..%d CPU, %d..%dGi RAM)", o.JobSets, o.MinPods, o.MaxPods, o.MinCPU, o.MaxCPU, o.MinMemGB, o.MaxMemGB), jobsetDocs)
 }
 
 func resolveSingleHooks(custom *singleRuntimeHooks) singleRuntimeHooks {
@@ -150,6 +114,7 @@ func resolveSingleHooks(custom *singleRuntimeHooks) singleRuntimeHooks {
 	if custom != nil {
 		h = *custom
 	}
+	h.commonDemoHooks.fillDefaults()
 	if h.deployChamber == nil {
 		h.deployChamber = func(ctx context.Context, mgr *chamber.ChamberManager, nodes []map[string]any) error {
 			return mgr.DeployChamber(ctx, nodes, true)
@@ -184,11 +149,6 @@ func resolveSingleHooks(custom *singleRuntimeHooks) singleRuntimeHooks {
 		h.updateKueueImage = func(ctx context.Context, mgr *chamber.ChamberManager, img string, pushIfLocal bool) error {
 			_, err := mgr.UpdateKueueImage(ctx, img, "", 180*time.Second, pushIfLocal)
 			return err
-		}
-	}
-	if h.readLiveFairSharing == nil {
-		h.readLiveFairSharing = func(ctx context.Context, mgr *chamber.ChamberManager) (*bool, error) {
-			return mgr.ReadLiveKueueFairSharing(ctx)
 		}
 	}
 	if h.ensureKWOKConnection == nil {
@@ -239,35 +199,10 @@ func resolveSingleHooks(custom *singleRuntimeHooks) singleRuntimeHooks {
 			return cc.CaptureClusterSaturationSnapshot(ctx, evalEpoch, false, 15*time.Second, nil, nil)
 		}
 	}
-	if h.waitForPromScrape == nil {
-		h.waitForPromScrape = func(ctx context.Context, mgr *chamber.ChamberManager, targetEpoch float64) (int64, error) {
-			return mgr.WaitForPrometheusScrape(ctx, targetEpoch)
-		}
-	}
 	if h.runSingleReport == nil {
 		h.runSingleReport = metrics.RunSingleChamberReport
 	}
-	if h.sleep == nil {
-		h.sleep = sleepContext
-	}
-	if h.nowEpoch == nil {
-		h.nowEpoch = func() float64 { return float64(time.Now().UnixNano()) / 1e9 }
-	}
 	return h
-}
-
-func sleepContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }
 
 func executeSingleLiveDemo(
@@ -318,10 +253,8 @@ func executeSingleLiveDemo(
 			if err := h.updateKueueImage(ctx, mgr, targetRef, false); err != nil {
 				return 0, err
 			}
-		} else {
-			if err := h.updateKueueImage(ctx, mgr, o.KueueImage, true); err != nil {
-				return 0, err
-			}
+		} else if err := h.updateKueueImage(ctx, mgr, o.KueueImage, true); err != nil {
+			return 0, err
 		}
 	}
 
@@ -365,10 +298,7 @@ func executeSingleLiveDemo(
 
 	printSingleClusterSummary(ctx, mgr, cc, o.ClusterQueue, stdout)
 
-	pollInterval := o.PollInterval
-	if pollInterval <= 0 {
-		pollInterval = defaultDemoPollInterval
-	}
+	pollInterval := o.effectivePollInterval()
 	if v.Watch {
 		_, _ = fmt.Fprintf(stdout, "\n==> Watching JobSets and Workloads in '%s' until all %d JobSets complete...\n", o.WorkloadNamespace, o.JobSets)
 		for {
@@ -376,14 +306,7 @@ func executeSingleLiveDemo(
 				return failedJobSets, err
 			}
 			snap := h.queryStatus(ctx, mgr)
-			adm := snap.WorkloadsAdmitted
-			if val, ok := snap.CQAdmittedByName[o.ClusterQueue]; ok {
-				adm = val
-			}
-			pend := snap.WorkloadsPending
-			if val, ok := snap.CQPendingByName[o.ClusterQueue]; ok {
-				pend = val
-			}
+			adm, pend := clusterQueueWorkloadCounts(snap, o.ClusterQueue)
 			failedPart := ""
 			if snap.JobSetsFailed > 0 {
 				failedPart = fmt.Sprintf(" | JobSets Failed: %2d", snap.JobSetsFailed)
@@ -465,31 +388,32 @@ func printSingleClusterSummary(ctx context.Context, mgr *chamber.ChamberManager,
 	if nodes, err := cc.ListItems(ctx, "/api/v1/nodes", k8sclient.DefaultRequestOptions()); err == nil && len(nodes) > 0 {
 		rows := make([][]string, 0, len(nodes))
 		for _, n := range nodes {
-			meta, _ := n["metadata"].(map[string]any)
-			st, _ := n["status"].(map[string]any)
-			alloc, _ := st["allocatable"].(map[string]any)
+			alloc := schema.AsMap(schema.AsMap(n["status"])["allocatable"])
 			readySt := "<none>"
-			if conds, ok := st["conditions"].([]any); ok {
-				for _, rawC := range conds {
-					if cm, ok := rawC.(map[string]any); ok && fmtStr(cm["type"]) == "Ready" {
-						readySt = fmtStr(cm["status"])
-						break
-					}
-				}
+			if cond := schema.GetCondition(n, "Ready"); cond != nil {
+				readySt = schema.AnyToString(cond["status"])
 			}
-			rows = append(rows, []string{fmtStr(meta["name"]), readySt, fmtStr(alloc["cpu"]), fmtStr(alloc["memory"])})
+			rows = append(rows, []string{
+				schema.MetaName(n),
+				readySt,
+				schema.AnyToString(alloc["cpu"]),
+				schema.AnyToString(alloc["memory"]),
+			})
 		}
 		metrics.PrintTable(stdout, []string{"NAME", "STATUS", "CPU", "MEMORY"}, rows, metrics.MaxTerminalWidth)
 	}
 	_, _ = fmt.Fprintln(stdout, "")
 	if cq, err := cc.GetObj(ctx, "kueue.x-k8s.io/v1beta2", "ClusterQueue", "", clusterQueueName); err == nil && cq != nil {
-		meta, _ := cq["metadata"].(map[string]any)
-		spec, _ := cq["spec"].(map[string]any)
-		st, _ := cq["status"].(map[string]any)
+		spec := schema.AsMap(cq["spec"])
+		st := schema.AsMap(cq["status"])
 		cpuQuota, memQuota := extractCQFirstTwoQuotas(spec)
 		rows := [][]string{{
-			fmtStr(meta["name"]), fmtStr(spec["queueingStrategy"]), cpuQuota, memQuota,
-			fmtStrDefault(st["admittedWorkloads"], "0"), fmtStrDefault(st["pendingWorkloads"], "0"),
+			schema.MetaName(cq),
+			schema.AnyToString(spec["queueingStrategy"]),
+			cpuQuota,
+			memQuota,
+			fmtStrDefault(st["admittedWorkloads"], "0"),
+			fmtStrDefault(st["pendingWorkloads"], "0"),
 		}}
 		metrics.PrintTable(stdout, []string{"NAME", "STRATEGY", "CPU_QUOTA", "MEM_QUOTA", "ADMITTED", "PENDING"}, rows, metrics.MaxTerminalWidth)
 	}
@@ -498,19 +422,18 @@ func printSingleClusterSummary(ctx context.Context, mgr *chamber.ChamberManager,
 	if jobsets, err := cc.ListItems(ctx, jsPath, k8sclient.DefaultRequestOptions()); err == nil && len(jobsets) > 0 {
 		rows := make([][]string, 0, len(jobsets))
 		for _, js := range jobsets {
-			meta, _ := js["metadata"].(map[string]any)
-			anns, _ := meta["annotations"].(map[string]any)
-			spec, _ := js["spec"].(map[string]any)
-			st, _ := js["status"].(map[string]any)
+			anns := schema.MetaAnnotations(js)
+			spec := schema.AsMap(js["spec"])
+			st := schema.AsMap(js["status"])
 			readyStr, succStr := "<none>", "<none>"
-			if rjSts, ok := st["replicatedJobsStatus"].([]any); ok && len(rjSts) > 0 {
-				if first, ok := rjSts[0].(map[string]any); ok {
+			if rjSts := schema.AsSlice(st["replicatedJobsStatus"]); len(rjSts) > 0 {
+				if first := schema.AsMap(rjSts[0]); first != nil {
 					readyStr = fmtStrDefault(first["ready"], "0")
 					succStr = fmtStrDefault(first["succeeded"], "0")
 				}
 			}
 			rows = append(rows, []string{
-				fmtStr(meta["name"]),
+				schema.MetaName(js),
 				fmtStrDefault(anns["kueue-optimizer.gke.io/pod-count"], "<none>"),
 				fmtStrDefault(anns["kueue-optimizer.gke.io/pod-cpu"], "<none>"),
 				fmtStrDefault(anns["kueue-optimizer.gke.io/pod-memory"], "<none>"),
@@ -523,63 +446,37 @@ func printSingleClusterSummary(ctx context.Context, mgr *chamber.ChamberManager,
 }
 
 func extractCQFirstTwoQuotas(spec map[string]any) (string, string) {
-	rgs, ok := spec["resourceGroups"].([]any)
-	if !ok || len(rgs) == 0 {
+	rgs := schema.AsSlice(spec["resourceGroups"])
+	if len(rgs) == 0 {
 		return "<none>", "<none>"
 	}
-	rg0, _ := rgs[0].(map[string]any)
-	flvs, ok := rg0["flavors"].([]any)
-	if !ok || len(flvs) == 0 {
+	flvs := schema.AsSlice(schema.AsMap(rgs[0])["flavors"])
+	if len(flvs) == 0 {
 		return "<none>", "<none>"
 	}
-	flv0, _ := flvs[0].(map[string]any)
-	resList, ok := flv0["resources"].([]any)
-	if !ok {
-		return "<none>", "<none>"
+	resList := schema.AsSlice(schema.AsMap(flvs[0])["resources"])
+	q := [2]string{"<none>", "<none>"}
+	for i := 0; i < min(2, len(resList)); i++ {
+		q[i] = fmtStrDefault(schema.AsMap(resList[i])["nominalQuota"], "<none>")
 	}
-	q0, q1 := "<none>", "<none>"
-	if len(resList) > 0 {
-		if r0, ok := resList[0].(map[string]any); ok {
-			q0 = fmtStrDefault(r0["nominalQuota"], "<none>")
-		}
-	}
-	if len(resList) > 1 {
-		if r1, ok := resList[1].(map[string]any); ok {
-			q1 = fmtStrDefault(r1["nominalQuota"], "<none>")
-		}
-	}
-	return q0, q1
-}
-
-func fmtStr(v any) string {
-	if v == nil {
-		return ""
-	}
-	return fmt.Sprint(v)
+	return q[0], q[1]
 }
 
 func fmtStrDefault(v any, def string) string {
-	if v == nil {
-		return def
-	}
-	if s := fmt.Sprint(v); s != "" {
+	if s := schema.AnyToString(v); s != "" {
 		return s
 	}
 	return def
 }
 
 func printSingleKeepInstructions(stdout io.Writer, mgr *chamber.ChamberManager, opts SingleDemoOptions) {
-	_, _ = fmt.Fprintln(stdout, "")
-	_, _ = fmt.Fprintf(stdout, "Chamber '%s' left running (--no-cleanup).\n", opts.Namespace)
-	_, _ = fmt.Fprintln(stdout, "To inspect the KWOK cluster directly:")
-	_, _ = fmt.Fprintf(stdout, "  make port-forward NAMESPACE=%s LOCAL_APISERVER_PORT=%d\n", opts.Namespace, opts.Port)
-	_, _ = fmt.Fprintf(stdout, "  export KUBECONFIG=%s\n", mgr.KubeconfigPath)
-	_, _ = fmt.Fprintf(stdout, "  kubectl -n %s get jobsets,workloads,jobs,pods\n", opts.WorkloadNamespace)
-	_, _ = fmt.Fprintln(stdout, "")
-	_, _ = fmt.Fprintf(stdout, "To query Prometheus Kueue metrics in namespace '%s':\n", opts.Namespace)
-	_, _ = fmt.Fprintf(stdout, "  kubectl get --raw \"/api/v1/namespaces/%s/services/http:prometheus:9090/proxy/api/v1/query?query=kueue_admitted_active_workloads\"\n", opts.Namespace)
-	_, _ = fmt.Fprintf(stdout, "  make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d\n", opts.Namespace, mgr.PrometheusPort)
-	_, _ = fmt.Fprintln(stdout, "")
-	_, _ = fmt.Fprintln(stdout, "To clean up when done:")
-	_, _ = fmt.Fprintf(stdout, "  kueue-optimizer demo --cleanup --namespace %s\n", opts.Namespace)
+	_, _ = fmt.Fprintf(stdout, "\nChamber '%s' left running (--no-cleanup).\nTo inspect the KWOK cluster directly:\n  %s\n  export KUBECONFIG=%s\n  kubectl -n %s get jobsets,workloads,jobs,pods\n",
+		opts.Namespace, portForwardCmd(opts.Namespace, opts.Port), mgr.KubeconfigPath, opts.WorkloadNamespace)
+	writeKeepSection(stdout, fmt.Sprintf("To query Prometheus Kueue metrics in namespace '%s':", opts.Namespace),
+		fmt.Sprintf(`kubectl get --raw "/api/v1/namespaces/%s/services/http:prometheus:9090/proxy/api/v1/query?query=kueue_admitted_active_workloads"`, opts.Namespace),
+		fmt.Sprintf("make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d", opts.Namespace, mgr.PrometheusPort),
+	)
+	writeKeepSection(stdout, "To clean up when done:",
+		fmt.Sprintf("kueue-optimizer demo --cleanup --namespace %s", opts.Namespace),
+	)
 }

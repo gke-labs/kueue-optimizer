@@ -17,6 +17,8 @@ package metrics
 import (
 	"math"
 	"testing"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func TestFailedFinishConditionR2_17AndZeroFailedRegex(t *testing.T) {
@@ -144,7 +146,7 @@ func TestSaturationC35C36R2_19AndSurgeCapping(t *testing.T) {
 	}
 	d1 := distinctPodSetPods([]map[string]any{retryA, retryB}, "main", true, phaseRunningOrSucceeded)
 	d2 := distinctPodSetPods([]map[string]any{retryB, retryA}, "main", true, phaseRunningOrSucceeded)
-	if len(d1) != 1 || len(d2) != 1 || asString(asMap(d1[0]["metadata"])["name"]) != "j-0-new" || asString(asMap(d2[0]["metadata"])["name"]) != "j-0-new" {
+	if len(d1) != 1 || len(d2) != 1 || schema.MetaName(d1[0]) != "j-0-new" || schema.MetaName(d2[0]) != "j-0-new" {
 		t.Errorf("order-independent Indexed dedup failed: d1=%v d2=%v", d1, d2)
 	}
 }

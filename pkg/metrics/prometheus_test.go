@@ -104,7 +104,7 @@ func TestCounterResetD2AndMergeInstant(t *testing.T) {
 	}
 }
 
-func TestExtractObservedGaugeTimestampsAndInstantValues(t *testing.T) {
+func TestExtractObservedGaugeTimestamps(t *testing.T) {
 	// M9: CQ anchor prioritized over kueue_build_info.
 	end := 200.0
 	rbn := map[string][]Series{
@@ -123,15 +123,6 @@ func TestExtractObservedGaugeTimestampsAndInstantValues(t *testing.T) {
 	}
 	if _, ok := tsSet[100]; ok {
 		t.Errorf("pre-CQ scrape ts 100 should not be in CQ anchor set")
-	}
-
-	vals := ExtractInstantMetricValues([]Series{
-		{Metric: map[string]string{"__name__": "up", "job": "a"}, Value: &SamplePair{100, "1"}},
-		{Metric: map[string]string{"__name__": "up", "job": "b"}, Value: &SamplePair{100, "1"}},
-		{Metric: map[string]string{"__name__": "up", "job": "c"}, Value: &SamplePair{100, "NaN"}},
-	})
-	if vals["up"] != 2.0 {
-		t.Errorf("ExtractInstantMetricValues: want 2.0, got %v", vals["up"])
 	}
 }
 

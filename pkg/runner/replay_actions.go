@@ -15,15 +15,16 @@
 package runner
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, delEv ScheduledWorkflowDeletion, wallElapsed float64) error {
@@ -36,18 +37,8 @@ func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, 
 			wlKey := [2]string{delEv.Namespace, initWLN}
 			s.resubmittedInitialWLs[wlKey] = true
 			if iwl, ok := s.initialWLByKey[wlKey]; ok {
-				for _, pSpec := range iwl.Pods {
-					pmName := asString(asMap(pSpec.Manifest["metadata"])["name"])
-					if pmName == "" {
-						pmName = pSpec.Name
-					}
-					if _, _, err := CheckedAPIRequest(
-						ctx, s.client, "DELETE",
-						fmt.Sprintf("/api/v1/namespaces/%s/pods/%s?gracePeriodSeconds=0", delEv.Namespace, pmName),
-						nil, "", true, fmt.Sprintf("Delete t0 Pod '%s/%s'", delEv.Namespace, pmName),
-					); err != nil {
-						return err
-					}
+				if err := deleteT0WorkloadPods(ctx, s.client, delEv.Namespace, iwl.Pods); err != nil {
+					return err
 				}
 			}
 			_ = s.client.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "Workload", delEv.Namespace, initWLN, true)
@@ -87,7 +78,7 @@ func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, 
 	isPGMemberDel := logicalIncKey != incKey
 
 	var matchingUnsub []ScheduledWorkflow
-	for _, w := range s.evHeap {
+	for _, w := range s.evHeap.Items() {
 		wKey := OwnerKey{Namespace: w.Namespace, Kind: w.ObjectKind, Name: w.Name, IncarnationIndex: w.IncarnationIndex}
 		if wKey == incKey || logicalWLKey(w) == incKey {
 			matchingUnsub = append(matchingUnsub, w)
@@ -101,18 +92,11 @@ func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, 
 			removedSeqs[w.Seq] = true
 			delete(s.fifoDeferredSeqs, w.Seq)
 		}
-		nextHeap := make(workflowHeap, 0, len(s.evHeap)-len(matchingUnsub))
-		for _, w := range s.evHeap {
-			if !removedSeqs[w.Seq] {
-				nextHeap = append(nextHeap, w)
-			}
-		}
-		s.evHeap = nextHeap
-		heap.Init(&s.evHeap)
+		s.evHeap.Filter(func(w ScheduledWorkflow) bool { return !removedSeqs[w.Seq] })
 		s.totalPlanned = max(0, s.totalPlanned-len(matchingUnsub))
 		if !s.submittedLogicalWLs[logicalIncKey] {
 			stillInHeap := false
-			for _, w := range s.evHeap {
+			for _, w := range s.evHeap.Items() {
 				if logicalWLKey(w) == logicalIncKey {
 					stillInHeap = true
 					break
@@ -173,18 +157,12 @@ func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, 
 		if wlN != "" && (preExisting[wlKey] || s.initialWLKeys[wlKey]) {
 			continue
 		}
-		ownerHit := false
-		for _, rawO := range asSlice(wM["ownerReferences"]) {
-			if asString(asMap(rawO)["name"]) == delEv.AppliedName {
-				ownerHit = true
-				break
-			}
-		}
+		ownerHit := slices.Contains(schema.OwnerRefNames(wlIt, ""), delEv.AppliedName)
 		if ownerHit || (wlN != "" && (wlN == delOwnerName || WorkloadNameMatchesOwner(wlN, delOwnerKind, delOwnerName))) {
 			if wlN != "" && !s.initialWLKeys[wlKey] {
 				matchedWLKeys[wlKey] = true
 			}
-			if hasConditionTrue(wlIt, "Finished") {
+			if schema.HasConditionTrue(wlIt, "Finished") {
 				alreadyFinished = true
 				if wlN != "" && !s.initialWLKeys[wlKey] {
 					s.everFinishedSchedWLs[wlKey] = true
@@ -213,17 +191,7 @@ func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, 
 		delete(s.upgradeActiveDeps, depDelKey)
 	}
 
-	hasFutureSameName := false
-	for _, w := range s.evHeap {
-		wApp := asString(asMap(w.Manifest["metadata"])["name"])
-		if wApp == "" {
-			wApp = w.Name
-		}
-		if w.Namespace == delEv.Namespace && wApp == delEv.AppliedName {
-			hasFutureSameName = true
-			break
-		}
-	}
+	hasFutureSameName := hasFutureSameNameCreate(s.evHeap.Items(), delEv.Namespace, delEv.AppliedName)
 	if err := DeleteWorkflowAndChildren(ctx, s.client, delEv, delEv.DeleteReason == "before_recreate" || hasFutureSameName); err != nil {
 		return err
 	}
@@ -383,22 +351,11 @@ func (s *singleClusterReplayState) submitDueCreateBatch(
 		}
 	}
 
-	hasWallCap := maxRunSeconds != nil && *maxRunSeconds > 0
 	var submitted []ScheduledWorkflow
 	if leadIsColliding || leadIsDraining {
-		var remRun *float64
-		if hasWallCap {
-			rem := math.Max(0, *maxRunSeconds-math.Max(0, nowElEv))
-			remRun = &rem
-		}
-		canSpace := len(leadTiers) <= 12 && len(leading) <= 24 && (remRun == nil || *remRun >= float64(len(leadTiers))*2.5)
-		if canSpace {
+		if canSpaceFIFOTiers(len(leadTiers), len(leading), maxRunSeconds, nowElEv) {
 			firstGrp := leadTiers[0]
-			docs := make([]map[string]any, len(firstGrp))
-			for i, it := range firstGrp {
-				docs[i] = it.Manifest
-			}
-			if err := s.client.ApplyManifestsParallel(ctx, docs, min(24, max(1, len(firstGrp))), ""); err != nil {
+			if _, err := applyWorkflowsInChunks(ctx, s.client, firstGrp, min(24, max(1, len(firstGrp))), 0, nil); err != nil {
 				return err
 			}
 			for _, it := range firstGrp {
@@ -406,13 +363,13 @@ func (s *singleClusterReplayState) submitDueCreateBatch(
 			}
 			for _, grp := range leadTiers[1:] {
 				for _, it := range grp {
-					heap.Push(&s.evHeap, it)
+					s.evHeap.PushItem(it)
 					s.fifoDeferredSeqs[it.Seq] = true
 				}
 			}
 			for _, cl := range laterClusters {
 				for _, it := range cl {
-					heap.Push(&s.evHeap, it)
+					s.evHeap.PushItem(it)
 				}
 			}
 			afterNow := time.Now()
@@ -431,11 +388,7 @@ func (s *singleClusterReplayState) submitDueCreateBatch(
 			if leadIsColliding && len(orderedLead) <= 24 {
 				leadWorkers = 1
 			}
-			docs := make([]map[string]any, len(orderedLead))
-			for i, it := range orderedLead {
-				docs[i] = it.Manifest
-			}
-			if err := s.client.ApplyManifestsParallel(ctx, docs, leadWorkers, ""); err != nil {
+			if _, err := applyWorkflowsInChunks(ctx, s.client, orderedLead, leadWorkers, 0, nil); err != nil {
 				return err
 			}
 			for _, it := range orderedLead {
@@ -443,7 +396,7 @@ func (s *singleClusterReplayState) submitDueCreateBatch(
 			}
 			for _, cl := range laterClusters {
 				for _, it := range cl {
-					heap.Push(&s.evHeap, it)
+					s.evHeap.PushItem(it)
 				}
 			}
 			submitted = orderedLead
@@ -468,7 +421,7 @@ func (s *singleClusterReplayState) submitDueCreateBatch(
 		}
 		for _, cl := range clusters[suffixStart:] {
 			for _, itS := range cl {
-				heap.Push(&s.evHeap, itS)
+				s.evHeap.PushItem(itS)
 			}
 		}
 		prefixTiers := splitCreationTiers(prefix)
@@ -476,11 +429,7 @@ func (s *singleClusterReplayState) submitDueCreateBatch(
 		if len(prefix) == 1 || (len(prefixTiers) > 1 && len(prefix) <= 24) {
 			prefixWorkers = 1
 		}
-		docs := make([]map[string]any, len(prefix))
-		for i, it := range prefix {
-			docs[i] = it.Manifest
-		}
-		if err := s.client.ApplyManifestsParallel(ctx, docs, prefixWorkers, ""); err != nil {
+		if _, err := applyWorkflowsInChunks(ctx, s.client, prefix, prefixWorkers, 0, nil); err != nil {
 			return err
 		}
 		for _, it := range prefix {
@@ -491,17 +440,10 @@ func (s *singleClusterReplayState) submitDueCreateBatch(
 
 	nowOff := time.Since(s.t0Start).Seconds()
 	for _, item := range submitted {
-		itApplied := asString(asMap(item.Manifest["metadata"])["name"])
-		if itApplied == "" {
-			itApplied = item.Name
-		}
+		itApplied, itKind := appliedNameAndKind(item.Manifest, item.Name, item.ObjectKind)
 		itLKey := logicalWLKey(item)
 		s.submittedLogicalWLs[itLKey] = true
 		if item.ObjectKind == "Deployment" {
-			itKind := asString(item.Manifest["kind"])
-			if itKind == "" {
-				itKind = item.ObjectKind
-			}
 			s.clearCancelledOwnerSpecsFor(item.Namespace, itKind, itApplied)
 			itSpec := asMap(item.Manifest["spec"])
 			itRep := 1
@@ -535,24 +477,13 @@ func (s *singleClusterReplayState) submitDueCreateBatch(
 						PreExistingWLKeys: pgPre, MemberPodNames: []string{itApplied},
 					}
 				} else if rec := s.submittedBatchRecords[itLKey]; rec != nil {
-					found := false
-					for _, mp := range rec.MemberPodNames {
-						if mp == itApplied {
-							found = true
-							break
-						}
-					}
-					if !found {
+					if !slices.Contains(rec.MemberPodNames, itApplied) {
 						rec.MemberPodNames = append(rec.MemberPodNames, itApplied)
 					}
 				}
 			} else {
 				s.submittedFiniteLogicalWLs[itLKey] = true
 				s.finiteBatchSubmitted++
-				itKind := asString(item.Manifest["kind"])
-				if itKind == "" {
-					itKind = item.ObjectKind
-				}
 				s.clearCancelledOwnerSpecsFor(item.Namespace, itKind, itApplied)
 				itIncKey := OwnerKey{Namespace: item.Namespace, Kind: item.ObjectKind, Name: item.Name, IncarnationIndex: item.IncarnationIndex}
 				itPre := s.snapshotMatchingWLKeys(item.Namespace, itKind, itApplied)

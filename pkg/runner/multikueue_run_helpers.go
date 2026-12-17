@@ -25,6 +25,7 @@ import (
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // PrintMultiKueueDryRun prints the MultiKueue federation plan without touching the host cluster.
@@ -204,20 +205,7 @@ func startMultiKueueScrapers(ctx context.Context, opts TestrunnerOptions, federa
 				return nil, dErr
 			}
 		}
-		handle, sErr := StartClusterScraper(StartScraperOptions{
-			ScraperBin:        scraperBin,
-			KubeconfigPath:    cMgr.KubeconfigPath,
-			OutputDir:         filepath.Join(scrapeRoot, nb.ClusterKey),
-			IntervalSec:       opts.ScrapeIntervalSec,
-			HashNames:         opts.ScrapeHashNames,
-			FullAnonymization: opts.ScrapeFullAnonymization,
-			HashAllLabels:     opts.ScrapeHashAllLabels,
-			HashLabelKeys:     opts.ScrapeHashLabelKeys,
-			AllowPlainLabels:  opts.ScrapeAllowPlainLabels,
-			DictionaryFile:    dictForCluster,
-			ClusterName:       nb.ClusterKey,
-			Env:               env,
-		})
+		handle, sErr := StartClusterScraper(buildStartScraperOptions(opts, scraperBin, cMgr.KubeconfigPath, filepath.Join(scrapeRoot, nb.ClusterKey), dictForCluster, nb.ClusterKey, env))
 		if sErr != nil {
 			cleanupOnErr()
 			return nil, sErr
@@ -225,27 +213,19 @@ func startMultiKueueScrapers(ctx context.Context, opts TestrunnerOptions, federa
 		scrapers = append(scrapers, handle)
 	}
 
-	var waitMu sync.Mutex
-	var waitErr error
-	runParallel(len(scrapers), len(scrapers), func(i int) {
-		b := clusterItems[i].Bundle
-		t0CQs := 0
-		for _, d := range b.PrereqAndQueueDocs {
-			if asString(d["kind"]) == "ClusterQueue" {
-				t0CQs++
-			}
-		}
-		if err := WaitForScraperT0Barrier(ctx, scrapers[i], len(b.Nodes), t0CQs, len(b.MultiKueueClusters), 45*time.Second); err != nil {
-			waitMu.Lock()
-			if waitErr == nil {
-				waitErr = err
-			}
-			waitMu.Unlock()
-		}
-	})
-	if waitErr != nil {
+	type scraperWaitItem struct {
+		handle *ScraperProcessHandle
+		bundle *ScenarioBundle
+	}
+	waitItems := make([]scraperWaitItem, len(scrapers))
+	for i := range scrapers {
+		waitItems[i] = scraperWaitItem{handle: scrapers[i], bundle: clusterItems[i].Bundle}
+	}
+	if err := schema.RunBounded(ctx, waitItems, len(waitItems), func(c context.Context, it scraperWaitItem) error {
+		return WaitForScraperT0Barrier(c, it.handle, len(it.bundle.Nodes), countClusterQueueDocs(it.bundle), len(it.bundle.MultiKueueClusters), 45*time.Second)
+	}); err != nil {
 		cleanupOnErr()
-		return nil, waitErr
+		return nil, err
 	}
 	if out != nil {
 		fmt.Fprintf(out, "==> Started %d cluster-scraper instance(s) under %s at t0.\n", len(scrapers), scrapeRoot)
@@ -276,35 +256,16 @@ func hotSwapReusedChambersKueueImage(ctx context.Context, opts TestrunnerOptions
 
 	// Restore any worker apiserver scaled to 0 by a prior --no-cleanup run before Kueue rollout.
 	workerMgrs := federation.OrderedWorkers()
-	if len(workerMgrs) > 0 {
-		var mu sync.Mutex
-		var firstErr error
-		runParallel(len(workerMgrs), len(workerMgrs), func(i int) {
-			if err := EnsureWorkerAPIServerRunningIfScaledDown(ctx, workerMgrs[i].Manager, out); err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
-			}
-		})
-		if firstErr != nil {
-			return firstErr
-		}
+	if err := schema.RunBounded(ctx, workerMgrs, len(workerMgrs), func(c context.Context, w chamber.OrderedWorkerHandle) error {
+		return EnsureWorkerAPIServerRunningIfScaledDown(c, w.Manager, out)
+	}); err != nil {
+		return err
 	}
 
-	var mu sync.Mutex
-	var firstErr error
-	runParallel(len(managers), max(1, len(managers)), func(i int) {
-		if _, err := managers[i].UpdateKueueImage(ctx, imageToPush, targetTag, 180*time.Second, true); err != nil {
-			mu.Lock()
-			if firstErr == nil {
-				firstErr = err
-			}
-			mu.Unlock()
-		}
+	return schema.RunBounded(ctx, managers, max(1, len(managers)), func(c context.Context, m *chamber.ChamberManager) error {
+		_, err := m.UpdateKueueImage(c, imageToPush, targetTag, 180*time.Second, true)
+		return err
 	})
-	return firstErr
 }
 
 func reportMultiKueueMetrics(

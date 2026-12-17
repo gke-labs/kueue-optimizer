@@ -18,13 +18,14 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 var staticPrereqKinds = []string{
@@ -103,66 +104,30 @@ func iwlIsFinite(iwl InitialWorkloadPodGroup, parentDoc map[string]any) bool {
 	return parentTemplateHasFinitePod(doc)
 }
 
-func releaseHeldPod(ctx context.Context, mgr *chamber.ChamberManager, namespace, podName string) error {
-	body := map[string]any{
-		"metadata": map[string]any{
-			"annotations": map[string]any{
-				T0CompletionHoldAnnotation: nil,
-			},
-		},
-	}
-	_, _, err := CheckedAPIRequest(
-		ctx, mgr.ChamberClient(), "PATCH",
-		fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", namespace, podName),
-		body, "application/merge-patch+json", true,
-		fmt.Sprintf("Release t0 completion hold on Pod '%s/%s'", namespace, podName),
-	)
-	return err
-}
-
-func releaseHeldPodTargets(ctx context.Context, federation *chamber.MultiKueueFederation, t0State *FederationT0State) error {
+// ReleaseT0PodCompletionHold starts the completion countdown of every held finite t0 Pod across the federation.
+func ReleaseT0PodCompletionHold(ctx context.Context, federation *chamber.MultiKueueFederation, t0State *FederationT0State) error {
 	if t0State == nil || federation == nil {
 		return nil
 	}
-	type task struct {
-		clusterKey string
-		mgr        *chamber.ChamberManager
-		ns         string
-		podName    string
-	}
-	var tasks []task
+	var targets []podHoldTarget
 	for _, pk := range t0State.HeldPodsByManager {
-		tasks = append(tasks, task{clusterKey: ManagementClusterKey, mgr: federation.Manager, ns: pk[0], podName: pk[1]})
+		targets = append(targets, podHoldTarget{client: federation.Manager.ChamberClient(), cluster: ManagementClusterKey, ns: pk[0], podName: pk[1]})
 	}
 	for wName, podKeys := range t0State.HeldPodsByWorker {
 		wMgr, ok := federation.Workers[wName]
 		if !ok {
 			continue
 		}
+		wClient := wMgr.ChamberClient()
 		for _, pk := range podKeys {
-			tasks = append(tasks, task{clusterKey: wName, mgr: wMgr, ns: pk[0], podName: pk[1]})
+			targets = append(targets, podHoldTarget{client: wClient, cluster: wName, ns: pk[0], podName: pk[1]})
 		}
 	}
-	if len(tasks) == 0 {
+	if len(targets) == 0 {
 		return nil
 	}
 
-	var mu sync.Mutex
-	released := make(map[[3]string]bool, len(tasks))
-	var firstErr error
-	runParallel(len(tasks), min(24, len(tasks)), func(i int) {
-		t := tasks[i]
-		err := releaseHeldPod(ctx, t.mgr, t.ns, t.podName)
-		mu.Lock()
-		defer mu.Unlock()
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			return
-		}
-		released[[3]string{t.clusterKey, t.ns, t.podName}] = true
-	})
+	released, _, firstErr := releasePodCompletionHolds(ctx, targets, false, 24)
 
 	var nextMgr [][2]string
 	for _, pk := range t0State.HeldPodsByManager {
@@ -184,16 +149,6 @@ func releaseHeldPodTargets(ctx context.Context, federation *chamber.MultiKueueFe
 	return firstErr
 }
 
-// ReleaseT0PodCompletionHold starts the completion countdown of every held finite t0 Pod across the federation.
-func ReleaseT0PodCompletionHold(ctx context.Context, federation *chamber.MultiKueueFederation, t0State *FederationT0State) error {
-	return releaseHeldPodTargets(ctx, federation, t0State)
-}
-
-// RestorePodCompleteStages releases any remaining held finite t0 Pods (safe no-op if already released).
-func RestorePodCompleteStages(ctx context.Context, federation *chamber.MultiKueueFederation, t0State *FederationT0State) error {
-	return releaseHeldPodTargets(ctx, federation, t0State)
-}
-
 func applyHeldT0Pods(
 	ctx context.Context,
 	client *k8sclient.ChamberClient,
@@ -203,22 +158,14 @@ func applyHeldT0Pods(
 	if len(pods) == 0 {
 		return nil, nil
 	}
-	var heldPods [][2]string
-	podDocs := make([]map[string]any, 0, len(pods))
-	podKeys := make([][2]string, 0, len(pods))
-	for _, pod := range pods {
-		doc := deepCopyMap(pod.Manifest)
-		meta := ensureMap(doc, "metadata")
-		name := asString(meta["name"])
+	podDocs, heldPods := HoldFiniteT0PodCompletion(pods)
+	podKeys := make([][2]string, len(pods))
+	for i, pod := range pods {
+		name := schema.MetaName(podDocs[i])
 		if name == "" {
 			name = pod.Name
 		}
-		if name != "" && !pod.IsInfinite {
-			ensureMap(meta, "annotations")[T0CompletionHoldAnnotation] = "true"
-			heldPods = append(heldPods, [2]string{pod.Namespace, name})
-		}
-		podDocs = append(podDocs, doc)
-		podKeys = append(podKeys, [2]string{pod.Namespace, name})
+		podKeys[i] = [2]string{pod.Namespace, name}
 	}
 	if onHeldPods != nil && len(heldPods) > 0 {
 		onHeldPods(append([][2]string(nil), heldPods...))
@@ -230,6 +177,70 @@ func applyHeldT0Pods(
 		return heldPods, err
 	}
 	return heldPods, nil
+}
+
+func appendUniquePodKeys(dst *[][2]string, podKeys [][2]string) {
+	if len(podKeys) == 0 {
+		return
+	}
+	seen := make(map[[2]string]bool, len(*dst))
+	for _, pk := range *dst {
+		seen[pk] = true
+	}
+	for _, pk := range podKeys {
+		if !seen[pk] {
+			*dst = append(*dst, pk)
+			seen[pk] = true
+		}
+	}
+}
+
+func bootstrapClusterLocalInitialState(
+	ctx context.Context,
+	client *k8sclient.ChamberClient,
+	bundle *ScenarioBundle,
+	localIWLs []InitialWorkloadPodGroup,
+	clusterLabel string,
+	nowTime time.Time,
+	onHeldPods func([][2]string),
+	out io.Writer,
+) ([][2]string, [][2]string, error) {
+	var finiteKeys [][2]string
+	if len(localIWLs) > 0 {
+		if out != nil {
+			fmt.Fprintf(out, "    -> %s: bootstrapping %d local t0 PodGroup workload(s)...\n", clusterLabel, len(localIWLs))
+		}
+		stamped := StampInitialWorkloadsForBootstrap(localIWLs, nowTime)
+		if err := client.ApplyPreAdmittedWorkloadsParallel(ctx, stamped, 16); err != nil {
+			return nil, nil, err
+		}
+		for _, iwl := range localIWLs {
+			wlName := schema.MetaName(iwl.WorkloadManifest)
+			if wlName == "" {
+				wlName = iwl.WorkloadName
+			}
+			if wlName != "" && iwlIsFinite(iwl, nil) {
+				finiteKeys = append(finiteKeys, [2]string{iwl.Namespace, wlName})
+			}
+		}
+	}
+
+	var allLocalPods []InitialPodSpec
+	for _, iwl := range localIWLs {
+		allLocalPods = append(allLocalPods, iwl.Pods...)
+	}
+	allLocalPods = append(allLocalPods, bundle.InitialPods...)
+	heldPods, err := applyHeldT0Pods(ctx, client, allLocalPods, onHeldPods)
+	if err != nil {
+		return finiteKeys, heldPods, err
+	}
+
+	if len(bundle.InitialDeployments) > 0 {
+		if err := BootstrapInitialDeployments(ctx, client, bundle.InitialDeployments, out); err != nil {
+			return finiteKeys, heldPods, err
+		}
+	}
+	return finiteKeys, heldPods, nil
 }
 
 func bootstrapWorkerLocalInitialState(
@@ -248,43 +259,7 @@ func bootstrapWorkerLocalInitialState(
 	if err := client.ApplyManifestsParallel(ctx, docsOfKind(bundle, staticPrereqKinds...), 16, ""); err != nil {
 		return nil, nil, err
 	}
-
-	var finiteKeys [][2]string
-	if len(wb.LocalInitialWorkloads) > 0 {
-		if out != nil {
-			fmt.Fprintf(out, "    -> Worker '%s': bootstrapping %d local t0 PodGroup workload(s)...\n", wb.ClusterName, len(wb.LocalInitialWorkloads))
-		}
-		stamped := StampInitialWorkloadsForBootstrap(wb.LocalInitialWorkloads, nowTime)
-		if err := client.ApplyPreAdmittedWorkloadsParallel(ctx, stamped, 16); err != nil {
-			return nil, nil, err
-		}
-		for _, iwl := range wb.LocalInitialWorkloads {
-			wlName := metaName(iwl.WorkloadManifest)
-			if wlName == "" {
-				wlName = iwl.WorkloadName
-			}
-			if wlName != "" && iwlIsFinite(iwl, nil) {
-				finiteKeys = append(finiteKeys, [2]string{iwl.Namespace, wlName})
-			}
-		}
-	}
-
-	var allLocalPods []InitialPodSpec
-	for _, iwl := range wb.LocalInitialWorkloads {
-		allLocalPods = append(allLocalPods, iwl.Pods...)
-	}
-	allLocalPods = append(allLocalPods, bundle.InitialPods...)
-	heldPods, err := applyHeldT0Pods(ctx, client, allLocalPods, onHeldPods)
-	if err != nil {
-		return finiteKeys, heldPods, err
-	}
-
-	if len(bundle.InitialDeployments) > 0 {
-		if err := BootstrapInitialDeployments(ctx, client, bundle.InitialDeployments, out); err != nil {
-			return finiteKeys, heldPods, err
-		}
-	}
-	return finiteKeys, heldPods, nil
+	return bootstrapClusterLocalInitialState(ctx, client, bundle, wb.LocalInitialWorkloads, fmt.Sprintf("Worker '%s'", wb.ClusterName), nowTime, onHeldPods, out)
 }
 
 // SetupAndActivateFederation initializes 1+N chambers, bootstraps t0 state, wires Secrets/CRs, and waits until Active.
@@ -306,42 +281,14 @@ func SetupAndActivateFederation(
 	for _, w := range workers {
 		knownSecrets = append(knownSecrets, mkBundle.Workers[w].SecretName())
 	}
-	sort.Strings(knownSecrets)
+	slices.Sort(knownSecrets)
 
 	hasMgrNodes := len(mgrB.Nodes) > 0
 	var mgrLocalIWLs []InitialWorkloadPodGroup
 	if hasMgrNodes {
 		mgrLocalIWLs = append(mgrLocalIWLs, mkBundle.ManagementLocalInitialWorkloads...)
 	}
-
-	t0WLCount := len(mkBundle.InitialLinks) + len(mgrLocalIWLs) + mkBundle.TotalInitialWorkerLocalWorkloads()
-	if hasMgrNodes {
-		t0WLCount += len(mgrB.InitialDeployments)
-	}
-	t0PodCount := 0
-	for _, lk := range mkBundle.InitialLinks {
-		t0PodCount += len(lk.SourceIWL().Pods)
-	}
-	for _, iwl := range mgrLocalIWLs {
-		t0PodCount += len(iwl.Pods)
-	}
-	if hasMgrNodes {
-		t0PodCount += len(mgrB.InitialPods)
-		for _, d := range mgrB.InitialDeployments {
-			t0PodCount += d.AdmittedReplicas
-		}
-	}
-	for _, w := range workers {
-		wb := mkBundle.Workers[w]
-		t0WLCount += len(wb.Bundle.InitialDeployments)
-		for _, iwl := range wb.LocalInitialWorkloads {
-			t0PodCount += len(iwl.Pods)
-		}
-		t0PodCount += len(wb.Bundle.InitialPods)
-		for _, d := range wb.Bundle.InitialDeployments {
-			t0PodCount += d.AdmittedReplicas
-		}
-	}
+	t0WLCount, t0PodCount := countT0WorkloadsAndPods(mkBundle, nil)
 
 	state := &FederationT0State{
 		FiniteWorkloadKeys:              make(map[string]map[[2]string]bool, 1+len(workers)),
@@ -362,70 +309,38 @@ func SetupAndActivateFederation(
 
 	var heldMu sync.Mutex
 	recordWorkerHeldPods := func(wName string, podKeys [][2]string) {
-		if len(podKeys) == 0 {
-			return
-		}
 		heldMu.Lock()
 		defer heldMu.Unlock()
-		seen := make(map[[2]string]bool, len(state.HeldPodsByWorker[wName]))
-		for _, pk := range state.HeldPodsByWorker[wName] {
-			seen[pk] = true
-		}
-		for _, pk := range podKeys {
-			if !seen[pk] {
-				state.HeldPodsByWorker[wName] = append(state.HeldPodsByWorker[wName], pk)
-				seen[pk] = true
-			}
-		}
+		cur := state.HeldPodsByWorker[wName]
+		appendUniquePodKeys(&cur, podKeys)
+		state.HeldPodsByWorker[wName] = cur
 	}
 	recordMgrHeldPods := func(podKeys [][2]string) {
-		if len(podKeys) == 0 {
-			return
-		}
 		heldMu.Lock()
 		defer heldMu.Unlock()
-		seen := make(map[[2]string]bool, len(state.HeldPodsByManager))
-		for _, pk := range state.HeldPodsByManager {
-			seen[pk] = true
-		}
-		for _, pk := range podKeys {
-			if !seen[pk] {
-				state.HeldPodsByManager = append(state.HeldPodsByManager, pk)
-				seen[pk] = true
-			}
-		}
+		appendUniquePodKeys(&state.HeldPodsByManager, podKeys)
 	}
 
 	if out != nil {
 		fmt.Fprintf(out, "==> Initializing %d MultiKueue chamber API servers, CRDs, stages, and nodes...\n", 1+len(workers))
 	}
 	clusterBundles := mkBundle.ClusterBundles()
-	var initMu sync.Mutex
-	var initErr error
-	runParallel(len(clusterBundles), min(24, len(clusterBundles)), func(i int) {
-		nb := clusterBundles[i]
+	if err := schema.RunBounded(ctx, clusterBundles, min(24, len(clusterBundles)), func(c context.Context, nb NamedScenarioBundle) error {
 		isMgr := nb.ClusterKey == ManagementClusterKey
 		cMgr := federation.Workers[nb.ClusterKey]
 		if isMgr {
 			cMgr = mgr
 		}
-		if err := initMultiKueueChamber(ctx, cMgr, nb.Bundle, isMgr, timeout, knownSecrets, skipDeploy, out); err != nil {
-			initMu.Lock()
-			if initErr == nil {
-				initErr = err
-			}
-			initMu.Unlock()
-		}
-	})
-	if initErr != nil {
-		return state, initErr
+		return initMultiKueueChamber(c, cMgr, nb.Bundle, isMgr, timeout, knownSecrets, skipDeploy, out)
+	}); err != nil {
+		return state, err
 	}
 
 	bootstrapRefTime := time.Now().UTC()
 	var setupErr error
 	defer func() {
 		if setupErr != nil {
-			if rErr := RestorePodCompleteStages(ctx, federation, state); rErr != nil && errOut != nil {
+			if rErr := ReleaseT0PodCompletionHold(ctx, federation, state); rErr != nil && errOut != nil {
 				fmt.Fprintf(errOut, "WARNING: could not clean up t0 completion holds: %v\n", rErr)
 			}
 		}
@@ -475,44 +390,15 @@ func SetupAndActivateFederation(
 		}
 	}
 	if hasMgrNodes {
-		if len(mgrLocalIWLs) > 0 {
-			if out != nil {
-				fmt.Fprintf(out, "    -> Management: bootstrapping %d local t0 PodGroup workload(s)...\n", len(mgrLocalIWLs))
-			}
-			stamped := StampInitialWorkloadsForBootstrap(mgrLocalIWLs, bootstrapRefTime)
-			if err := mgrClient.ApplyPreAdmittedWorkloadsParallel(ctx, stamped, 16); err != nil {
-				setupErr = err
-				return state, err
-			}
-			for _, iwl := range mgrLocalIWLs {
-				wlName := metaName(iwl.WorkloadManifest)
-				if wlName == "" {
-					wlName = iwl.WorkloadName
-				}
-				if wlName != "" && iwlIsFinite(iwl, nil) {
-					state.FiniteWorkloadKeys[ManagementClusterKey][[2]string{iwl.Namespace, wlName}] = true
-				}
-			}
+		fk, hp, err := bootstrapClusterLocalInitialState(ctx, mgrClient, mgrB, mgrLocalIWLs, "Management", bootstrapRefTime, recordMgrHeldPods, out)
+		if err != nil {
+			setupErr = err
+			return state, err
 		}
-		var allMgrPods []InitialPodSpec
-		for _, iwl := range mgrLocalIWLs {
-			allMgrPods = append(allMgrPods, iwl.Pods...)
+		for _, k := range fk {
+			state.FiniteWorkloadKeys[ManagementClusterKey][k] = true
 		}
-		allMgrPods = append(allMgrPods, mgrB.InitialPods...)
-		if len(allMgrPods) > 0 {
-			hp, err := applyHeldT0Pods(ctx, mgrClient, allMgrPods, recordMgrHeldPods)
-			if err != nil {
-				setupErr = err
-				return state, err
-			}
-			recordMgrHeldPods(hp)
-		}
-		if len(mgrB.InitialDeployments) > 0 {
-			if err := BootstrapInitialDeployments(ctx, mgrClient, mgrB.InitialDeployments, out); err != nil {
-				setupErr = err
-				return state, err
-			}
-		}
+		recordMgrHeldPods(hp)
 	} else if len(mgrB.InitialPods) > 0 || len(mgrB.InitialDeployments) > 0 || len(mkBundle.ManagementLocalInitialWorkloads) > 0 {
 		if errOut != nil {
 			fmt.Fprintf(
@@ -582,7 +468,7 @@ func SetupAndActivateFederation(
 	var clusterDocs []map[string]any
 	for _, d := range docsOfKind(mgrB, "MultiKueueCluster") {
 		dc := deepCopyMap(d)
-		cName := metaName(dc)
+		cName := schema.MetaName(dc)
 		if wb, ok := mkBundle.Workers[cName]; ok {
 			EnsureMultiKueueClusterKubeconfig(dc, wb.SecretName(), true)
 		}
@@ -605,14 +491,14 @@ func SetupAndActivateFederation(
 
 	expectedClusters := make(map[string]bool)
 	for _, d := range clusterDocs {
-		if n := metaName(d); n != "" {
+		if n := schema.MetaName(d); n != "" {
 			expectedClusters[n] = true
 		}
 	}
 	expectedACs := make(map[string]bool)
 	for _, d := range cfgACDocs {
 		if asString(d["kind"]) == "AdmissionCheck" {
-			if n := metaName(d); n != "" {
+			if n := schema.MetaName(d); n != "" {
 				expectedACs[n] = true
 			}
 		}
@@ -621,7 +507,7 @@ func SetupAndActivateFederation(
 	expectedLQs := make(map[[2]string]bool)
 	for _, d := range queueDocs {
 		kind := asString(d["kind"])
-		n := metaName(d)
+		n := schema.MetaName(d)
 		if n == "" {
 			continue
 		}

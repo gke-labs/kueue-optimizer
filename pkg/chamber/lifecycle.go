@@ -273,7 +273,7 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		WaitForPodsReady:            opts.WaitForPodsReady,
 		MultiKueueConfig:            opts.MultiKueueConfig,
 		KueueFeatureGates:           fgMap,
-		KueueResourcesConfig:        deepCopyMap(opts.KueueResourcesConfig),
+		KueueResourcesConfig:        schema.DeepCopyMap(opts.KueueResourcesConfig),
 		ManageJobsWithoutQueueName:  opts.ManageJobsWithoutQueueName,
 		KueueIntegrationsFrameworks: cleanFws,
 		Extensions:                  slices.Clone(opts.Extensions),
@@ -430,40 +430,31 @@ func (m *ChamberManager) EnsureNamespaceSafeForApply(ctx context.Context, record
 	return true, nil
 }
 
+func (m *ChamberManager) ensureTempDir(slot *string, prefix, label string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if *slot != "" {
+		if _, err := os.Stat(*slot); err == nil {
+			return *slot, nil
+		}
+	}
+	dir, err := os.MkdirTemp("", prefix)
+	if err != nil {
+		return "", fmt.Errorf("create temp %s dir: %w", label, err)
+	}
+	*slot = dir
+	return dir, nil
+}
+
 // EnsurePKI obtains chamber PKI from host Secret/kwok-pki or generates ad-hoc pure-Go PKI.
 func (m *ChamberManager) EnsurePKI(ctx context.Context, preferCluster, allowAdhocFallback bool) (string, error) {
-	m.mu.Lock()
-	pkiDir := m.tmpPKIDir
-	if pkiDir == "" {
-		dir, err := os.MkdirTemp("", "kueue-optimizer-pki-")
-		if err != nil {
-			m.mu.Unlock()
-			return "", fmt.Errorf("create temp PKI dir: %w", err)
-		}
-		pkiDir = dir
-		m.tmpPKIDir = dir
-	} else if _, err := os.Stat(pkiDir); err != nil {
-		dir, mkErr := os.MkdirTemp("", "kueue-optimizer-pki-")
-		if mkErr != nil {
-			m.mu.Unlock()
-			return "", fmt.Errorf("recreate temp PKI dir: %w", mkErr)
-		}
-		pkiDir = dir
-		m.tmpPKIDir = dir
-	}
-	m.mu.Unlock()
-
-	allCached := true
-	for _, k := range schema.PKIRequiredKeys {
-		if _, err := os.Stat(filepath.Join(pkiDir, k)); err != nil {
-			allCached = false
-			break
-		}
+	pkiDir, err := m.ensureTempDir(&m.tmpPKIDir, "kueue-optimizer-pki-", "PKI")
+	if err != nil {
+		return "", err
 	}
 
 	var host *k8sclient.HostClient
-	if preferCluster && !allCached {
-		var err error
+	if preferCluster && !allPKIFilesCached(pkiDir) {
 		host, err = m.EnsureHostClient()
 		if err != nil {
 			return "", err

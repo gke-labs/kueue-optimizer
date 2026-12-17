@@ -15,8 +15,11 @@
 package runner
 
 import (
+	"container/heap"
+	"context"
 	"sort"
-	"sync"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // runParallel executes fn(i) for i in [0, n) with at most maxWorkers concurrent goroutines.
@@ -24,109 +27,97 @@ func runParallel(n, maxWorkers int, fn func(i int)) {
 	if n <= 0 {
 		return
 	}
-	if n == 1 || maxWorkers <= 1 {
-		for i := 0; i < n; i++ {
-			fn(i)
+	idxs := make([]int, n)
+	for i := range idxs {
+		idxs[i] = i
+	}
+	_ = schema.RunBounded(context.Background(), idxs, maxWorkers, func(_ context.Context, i int) error {
+		fn(i)
+		return nil
+	})
+}
+
+// minHeap is a generic container/heap priority queue ordered by less.
+type minHeap[T any] struct {
+	items []T
+	less  func(a, b T) bool
+}
+
+func newMinHeap[T any](items []T, less func(a, b T) bool) *minHeap[T] {
+	h := &minHeap[T]{
+		items: append([]T(nil), items...),
+		less:  less,
+	}
+	heap.Init(h)
+	return h
+}
+
+func (h *minHeap[T]) Len() int           { return len(h.items) }
+func (h *minHeap[T]) Less(i, j int) bool { return h.less(h.items[i], h.items[j]) }
+func (h *minHeap[T]) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *minHeap[T]) Push(x any)         { h.items = append(h.items, x.(T)) }
+func (h *minHeap[T]) Pop() any {
+	n := len(h.items)
+	item := h.items[n-1]
+	h.items = h.items[:n-1]
+	return item
+}
+
+func (h *minHeap[T]) Peek() T            { return h.items[0] }
+func (h *minHeap[T]) PushItem(v T)       { heap.Push(h, v) }
+func (h *minHeap[T]) PopItem() T         { return heap.Pop(h).(T) }
+func (h *minHeap[T]) RemoveAt(idx int) T { return heap.Remove(h, idx).(T) }
+func (h *minHeap[T]) Items() []T         { return h.items }
+
+func (h *minHeap[T]) Filter(keep func(T) bool) {
+	next := h.items[:0]
+	for _, item := range h.items {
+		if keep(item) {
+			next = append(next, item)
 		}
-		return
 	}
-	workers := min(maxWorkers, n)
-	jobs := make(chan int, n)
-	for i := 0; i < n; i++ {
-		jobs <- i
+	h.items = next
+	heap.Init(h)
+}
+
+type mkHeapEntry[T any] struct {
+	TargetWallOffsetSec float64
+	ClusterKey          string
+	Seq                 int
+	Event               T
+}
+
+func lessOffsetSeq(offA float64, seqA int, offB float64, seqB int) bool {
+	if offA != offB {
+		return offA < offB
 	}
-	close(jobs)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for w := 0; w < workers; w++ {
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				fn(idx)
-			}
-		}()
+	return seqA < seqB
+}
+
+func lessScheduledWorkflow(a, b ScheduledWorkflow) bool {
+	return lessOffsetSeq(a.TargetWallOffsetSec, a.Seq, b.TargetWallOffsetSec, b.Seq)
+}
+
+func lessScheduledUpdate(a, b ScheduledWorkflowUpdate) bool {
+	return lessOffsetSeq(a.TargetWallOffsetSec, a.Seq, b.TargetWallOffsetSec, b.Seq)
+}
+
+func lessScheduledDeletion(a, b ScheduledWorkflowDeletion) bool {
+	return lessOffsetSeq(a.TargetWallOffsetSec, a.Seq, b.TargetWallOffsetSec, b.Seq)
+}
+
+func lessScheduledInfra(a, b ScheduledInfraEvent) bool {
+	return lessOffsetSeq(a.TargetWallOffsetSec, a.Seq, b.TargetWallOffsetSec, b.Seq)
+}
+
+func lessMKEntry[T any](a, b mkHeapEntry[T]) bool {
+	if a.TargetWallOffsetSec != b.TargetWallOffsetSec {
+		return a.TargetWallOffsetSec < b.TargetWallOffsetSec
 	}
-	wg.Wait()
-}
-
-// workflowHeap implements container/heap ordered by (TargetWallOffsetSec, Seq).
-type workflowHeap []ScheduledWorkflow
-
-func (h workflowHeap) Len() int { return len(h) }
-func (h workflowHeap) Less(i, j int) bool {
-	if h[i].TargetWallOffsetSec != h[j].TargetWallOffsetSec {
-		return h[i].TargetWallOffsetSec < h[j].TargetWallOffsetSec
+	if a.ClusterKey != b.ClusterKey {
+		return a.ClusterKey < b.ClusterKey
 	}
-	return h[i].Seq < h[j].Seq
-}
-func (h workflowHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *workflowHeap) Push(x any)   { *h = append(*h, x.(ScheduledWorkflow)) }
-func (h *workflowHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
-}
-
-// updateHeap implements container/heap ordered by (TargetWallOffsetSec, Seq).
-type updateHeap []ScheduledWorkflowUpdate
-
-func (h updateHeap) Len() int { return len(h) }
-func (h updateHeap) Less(i, j int) bool {
-	if h[i].TargetWallOffsetSec != h[j].TargetWallOffsetSec {
-		return h[i].TargetWallOffsetSec < h[j].TargetWallOffsetSec
-	}
-	return h[i].Seq < h[j].Seq
-}
-func (h updateHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *updateHeap) Push(x any)   { *h = append(*h, x.(ScheduledWorkflowUpdate)) }
-func (h *updateHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
-}
-
-// deletionHeap implements container/heap ordered by (TargetWallOffsetSec, Seq).
-type deletionHeap []ScheduledWorkflowDeletion
-
-func (h deletionHeap) Len() int { return len(h) }
-func (h deletionHeap) Less(i, j int) bool {
-	if h[i].TargetWallOffsetSec != h[j].TargetWallOffsetSec {
-		return h[i].TargetWallOffsetSec < h[j].TargetWallOffsetSec
-	}
-	return h[i].Seq < h[j].Seq
-}
-func (h deletionHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *deletionHeap) Push(x any)   { *h = append(*h, x.(ScheduledWorkflowDeletion)) }
-func (h *deletionHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
-}
-
-// infraHeap implements container/heap ordered by (TargetWallOffsetSec, Seq).
-type infraHeap []ScheduledInfraEvent
-
-func (h infraHeap) Len() int { return len(h) }
-func (h infraHeap) Less(i, j int) bool {
-	if h[i].TargetWallOffsetSec != h[j].TargetWallOffsetSec {
-		return h[i].TargetWallOffsetSec < h[j].TargetWallOffsetSec
-	}
-	return h[i].Seq < h[j].Seq
-}
-func (h infraHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *infraHeap) Push(x any)   { *h = append(*h, x.(ScheduledInfraEvent)) }
-func (h *infraHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
+	return a.Seq < b.Seq
 }
 
 func logicalWLKey(item ScheduledWorkflow) OwnerKey {
@@ -136,108 +127,85 @@ func logicalWLKey(item ScheduledWorkflow) OwnerKey {
 	return OwnerKey{Namespace: item.Namespace, Kind: item.ObjectKind, Name: item.Name, IncarnationIndex: item.IncarnationIndex}
 }
 
-func overdueCreateTSByKey(evHeap workflowHeap, nowEl float64, cancelledUnsub map[OwnerKey]bool) map[OwnerKey]float64 {
-	if len(evHeap) == 0 || evHeap[0].TargetWallOffsetSec > nowEl {
-		return nil
-	}
-	out := make(map[OwnerKey]float64)
-	for _, w := range evHeap {
-		if w.TargetWallOffsetSec > nowEl {
+func addOverdueCreates[K comparable](
+	out map[K]float64,
+	items []ScheduledWorkflow,
+	cutoff float64,
+	cancelledUnsub map[OwnerKey]bool,
+	makeKey func(OwnerKey) K,
+) {
+	for _, w := range items {
+		if w.TargetWallOffsetSec > cutoff {
 			continue
 		}
-		k := OwnerKey{Namespace: w.Namespace, Kind: w.ObjectKind, Name: w.Name, IncarnationIndex: w.IncarnationIndex}
-		if cancelledUnsub[k] {
+		ok := OwnerKey{Namespace: w.Namespace, Kind: w.ObjectKind, Name: w.Name, IncarnationIndex: w.IncarnationIndex}
+		if cancelledUnsub[ok] {
 			continue
 		}
-		if cur, ok := out[k]; !ok || w.TargetWallOffsetSec < cur {
+		k := makeKey(ok)
+		if cur, exists := out[k]; !exists || w.TargetWallOffsetSec < cur {
 			out[k] = w.TargetWallOffsetSec
 		}
 	}
+}
+
+func overdueCreateTSByKey(evHeap *minHeap[ScheduledWorkflow], nowEl float64, cancelledUnsub map[OwnerKey]bool) map[OwnerKey]float64 {
+	if evHeap.Len() == 0 || evHeap.Peek().TargetWallOffsetSec > nowEl {
+		return nil
+	}
+	out := make(map[OwnerKey]float64)
+	addOverdueCreates(out, evHeap.Items(), nowEl, cancelledUnsub, func(k OwnerKey) OwnerKey { return k })
 	return out
 }
 
-func isDeletionHeldBehindCreate(ev ScheduledWorkflowDeletion, overdueCreates map[OwnerKey]float64) bool {
-	if len(overdueCreates) == 0 || ev.InitialWorkloadName != "" {
-		return false
-	}
-	k := OwnerKey{Namespace: ev.Namespace, Kind: ev.ObjectKind, Name: ev.Name, IncarnationIndex: ev.IncarnationIndex}
-	createTS, ok := overdueCreates[k]
-	if !ok {
-		return false
-	}
-	return createTS < ev.TargetWallOffsetSec-1e-9
-}
-
-func isUpdateHeldBehindCreate(ev ScheduledWorkflowUpdate, overdueCreates map[OwnerKey]float64) bool {
+func isEventHeldBehindCreate[K comparable](key K, targetWallOffsetSec float64, strictBefore bool, overdueCreates map[K]float64) bool {
 	if len(overdueCreates) == 0 {
 		return false
 	}
-	k := OwnerKey{Namespace: ev.Namespace, Kind: ev.ObjectKind, Name: ev.Name, IncarnationIndex: ev.IncarnationIndex}
-	createTS, ok := overdueCreates[k]
+	createTS, ok := overdueCreates[key]
 	if !ok {
 		return false
 	}
-	return createTS <= ev.TargetWallOffsetSec+1e-9
+	if strictBefore {
+		return createTS < targetWallOffsetSec-1e-9
+	}
+	return createTS <= targetWallOffsetSec+1e-9
 }
 
-// firstRunnableDeletion returns the heap index of the earliest due deletion not held behind its own pending create, or -1.
-func firstRunnableDeletion(h deletionHeap, nowEl float64, overdueCreates map[OwnerKey]float64) int {
-	if len(h) == 0 || h[0].TargetWallOffsetSec > nowEl {
+func isDeletionHeldBehindCreate(ev ScheduledWorkflowDeletion, overdueCreates map[OwnerKey]float64) bool {
+	if ev.InitialWorkloadName != "" {
+		return false
+	}
+	k := OwnerKey{Namespace: ev.Namespace, Kind: ev.ObjectKind, Name: ev.Name, IncarnationIndex: ev.IncarnationIndex}
+	return isEventHeldBehindCreate(k, ev.TargetWallOffsetSec, true, overdueCreates)
+}
+
+func isUpdateHeldBehindCreate(ev ScheduledWorkflowUpdate, overdueCreates map[OwnerKey]float64) bool {
+	k := OwnerKey{Namespace: ev.Namespace, Kind: ev.ObjectKind, Name: ev.Name, IncarnationIndex: ev.IncarnationIndex}
+	return isEventHeldBehindCreate(k, ev.TargetWallOffsetSec, false, overdueCreates)
+}
+
+// firstRunnableIndex returns the heap index of the earliest due event not held behind a pending create, or -1.
+func firstRunnableIndex[T any](h *minHeap[T], nowEl float64, offsetOf func(T) float64, held func(T) bool) int {
+	if h.Len() == 0 || offsetOf(h.Peek()) > nowEl {
 		return -1
 	}
-	if !isDeletionHeldBehindCreate(h[0], overdueCreates) {
+	if !held(h.Peek()) {
 		return 0
 	}
 	type idxEv struct {
 		idx int
-		ev  ScheduledWorkflowDeletion
+		ev  T
 	}
 	var due []idxEv
-	for i, ev := range h {
-		if ev.TargetWallOffsetSec <= nowEl {
+	for i, ev := range h.items {
+		if offsetOf(ev) <= nowEl {
 			due = append(due, idxEv{idx: i, ev: ev})
 		}
 	}
-	sort.Slice(due, func(i, j int) bool {
-		if due[i].ev.TargetWallOffsetSec != due[j].ev.TargetWallOffsetSec {
-			return due[i].ev.TargetWallOffsetSec < due[j].ev.TargetWallOffsetSec
-		}
-		return due[i].ev.Seq < due[j].ev.Seq
-	})
+	sort.Slice(due, func(i, j int) bool { return h.less(due[i].ev, due[j].ev) })
 	for _, cand := range due {
-		if !isDeletionHeldBehindCreate(cand.ev, overdueCreates) {
-			return cand.idx
-		}
-	}
-	return -1
-}
-
-// firstRunnableUpdate returns the heap index of the earliest due update not held behind its own pending create, or -1.
-func firstRunnableUpdate(h updateHeap, nowEl float64, overdueCreates map[OwnerKey]float64) int {
-	if len(h) == 0 || h[0].TargetWallOffsetSec > nowEl {
-		return -1
-	}
-	if !isUpdateHeldBehindCreate(h[0], overdueCreates) {
-		return 0
-	}
-	type idxEv struct {
-		idx int
-		ev  ScheduledWorkflowUpdate
-	}
-	var due []idxEv
-	for i, ev := range h {
-		if ev.TargetWallOffsetSec <= nowEl {
-			due = append(due, idxEv{idx: i, ev: ev})
-		}
-	}
-	sort.Slice(due, func(i, j int) bool {
-		if due[i].ev.TargetWallOffsetSec != due[j].ev.TargetWallOffsetSec {
-			return due[i].ev.TargetWallOffsetSec < due[j].ev.TargetWallOffsetSec
-		}
-		return due[i].ev.Seq < due[j].ev.Seq
-	})
-	for _, cand := range due {
-		if !isUpdateHeldBehindCreate(cand.ev, overdueCreates) {
+		if !held(cand.ev) {
 			return cand.idx
 		}
 	}

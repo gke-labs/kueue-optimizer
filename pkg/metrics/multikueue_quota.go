@@ -17,9 +17,11 @@ package metrics
 import (
 	"maps"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // ==============================================================================
@@ -201,8 +203,49 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 	workerLiveScrapeTS := make(map[string]map[float64]struct{})
 	fleetGridSet := make(map[float64]struct{})
 
-	workerNames := sortedWorkerKeys(bundle.Workers)
-	for _, wName := range workerNames {
+	parseQuotaSamples := func(wName string, values []SamplePair, isStatic bool) (map[float64]string, *string) {
+		ptsByTS := make(map[float64]string)
+		preStartTS := math.Inf(-1)
+		var preStartVal *string
+		for _, sp := range values {
+			rawT := sp.Timestamp
+			if math.IsNaN(rawT) || math.IsInf(rawT, 0) {
+				continue
+			}
+			if rawT < startF-0.001 {
+				if rawT >= preStartTS {
+					preStartTS = rawT
+					v := sp.Value
+					preStartVal = &v
+				}
+				continue
+			}
+			gTS, ok := parseInWindowGridTS(rawT, startF, endF, stepF)
+			if !ok {
+				continue
+			}
+			if isStatic {
+				fleetGridSet[gTS] = struct{}{}
+			}
+			if !isWorkerDownAt(wName, gTS) {
+				ptsByTS[gTS] = sp.Value
+				if isStatic {
+					if workerLiveScrapeTS[wName] == nil {
+						workerLiveScrapeTS[wName] = make(map[float64]struct{})
+					}
+					workerLiveScrapeTS[wName][gTS] = struct{}{}
+				}
+			} else if isStatic {
+				if _, exists := ptsByTS[gTS]; !exists && preStartVal == nil {
+					v := sp.Value
+					preStartVal = &v
+				}
+			}
+		}
+		return ptsByTS, preStartVal
+	}
+
+	for _, wName := range schema.SortedKeys(bundle.Workers) {
 		payload := bundle.Workers[wName]
 		if payload.PrometheusError != "" {
 			continue
@@ -222,65 +265,11 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 
 				switch {
 				case mkQuotaStaticMetrics[mname]:
-					ptsByTS := make(map[float64]string)
-					preStartTS := math.Inf(-1)
-					var preStartVal *string
-					for _, sp := range rawS.Values {
-						rawT := sp.Timestamp
-						if math.IsNaN(rawT) || math.IsInf(rawT, 0) {
-							continue
-						}
-						if rawT < startF-0.001 {
-							if rawT >= preStartTS {
-								preStartTS = rawT
-								v := sp.Value
-								preStartVal = &v
-							}
-							continue
-						}
-						gTS, ok := parseInWindowGridTS(rawT, startF, endF, stepF)
-						if !ok {
-							continue
-						}
-						fleetGridSet[gTS] = struct{}{}
-						if !isWorkerDownAt(wName, gTS) {
-							ptsByTS[gTS] = sp.Value
-							if workerLiveScrapeTS[wName] == nil {
-								workerLiveScrapeTS[wName] = make(map[float64]struct{})
-							}
-							workerLiveScrapeTS[wName][gTS] = struct{}{}
-						} else if _, exists := ptsByTS[gTS]; !exists && preStartVal == nil {
-							v := sp.Value
-							preStartVal = &v
-						}
-					}
+					ptsByTS, preStartVal := parseQuotaSamples(wName, rawS.Values, true)
 					parsedStatic = append(parsedStatic, parsedQuotaSeries{wName, mname, metricCopy, ptsByTS, preStartVal})
 
 				case mkQuotaUsageMetrics[mname]:
-					ptsByTS := make(map[float64]string)
-					preStartTS := math.Inf(-1)
-					var preStartVal *string
-					for _, sp := range rawS.Values {
-						rawT := sp.Timestamp
-						if math.IsNaN(rawT) || math.IsInf(rawT, 0) {
-							continue
-						}
-						if rawT < startF-0.001 {
-							if rawT >= preStartTS {
-								preStartTS = rawT
-								v := sp.Value
-								preStartVal = &v
-							}
-							continue
-						}
-						gTS, ok := parseInWindowGridTS(rawT, startF, endF, stepF)
-						if !ok {
-							continue
-						}
-						if !isWorkerDownAt(wName, gTS) {
-							ptsByTS[gTS] = sp.Value
-						}
-					}
+					ptsByTS, preStartVal := parseQuotaSamples(wName, rawS.Values, false)
 					parsedUsage = append(parsedUsage, parsedQuotaSeries{wName, mname, metricCopy, ptsByTS, preStartVal})
 
 				default:
@@ -301,11 +290,11 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 			fleetGridSet[ts] = struct{}{}
 		}
 	}
-	fleetGrid := sortedFloatSet(fleetGridSet)
+	fleetGrid := slices.Sorted(maps.Keys(fleetGridSet))
 
 	workerLiveSorted := make(map[string][]float64, len(workerLiveScrapeTS))
 	for wName, tsSet := range workerLiveScrapeTS {
-		workerLiveSorted[wName] = sortedFloatSet(tsSet)
+		workerLiveSorted[wName] = slices.Sorted(maps.Keys(tsSet))
 	}
 	workerDownTSSorted := make(map[string][]float64, len(upByWorker))
 	for wName, upMap := range upByWorker {
@@ -315,7 +304,7 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 				downs = append(downs, ts)
 			}
 		}
-		sort.Float64s(downs)
+		slices.Sort(downs)
 		workerDownTSSorted[wName] = downs
 	}
 
@@ -334,7 +323,7 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 			}
 		}
 		if downList := workerDownTSSorted[wName]; len(downList) > 0 {
-			idx := sort.Search(len(downList), func(i int) bool { return downList[i] > lo-1e-6 })
+			idx := bisectRightFloat(downList, lo-1e-6)
 			if idx < len(downList) && downList[idx] < hi-1e-6 {
 				return true
 			}
@@ -343,7 +332,7 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 	}
 
 	for _, item := range parsedStatic {
-		obsTSSorted := sortedFloatMapKeys(item.ptsByTS)
+		obsTSSorted := slices.Sorted(maps.Keys(item.ptsByTS))
 		if len(obsTSSorted) == 0 && item.preStartVal == nil {
 			continue
 		}
@@ -415,7 +404,7 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 		wLiveSet := workerLiveScrapeTS[item.wName]
 		wLiveList := workerLiveSorted[item.wName]
 		if len(wLiveList) == 0 || len(fleetGrid) == 0 {
-			obsTS := sortedFloatMapKeys(item.ptsByTS)
+			obsTS := slices.Sorted(maps.Keys(item.ptsByTS))
 			alignedVals := make([]SamplePair, len(obsTS))
 			for i, ts := range obsTS {
 				alignedVals[i] = SamplePair{Timestamp: ts, Value: item.ptsByTS[ts]}

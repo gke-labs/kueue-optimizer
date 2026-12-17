@@ -17,56 +17,10 @@ package runner
 import (
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
-
-func extractExistingPodExecSeconds(obj map[string]any) (float64, bool) {
-	if obj == nil {
-		return 0, false
-	}
-	durKeys := []string{
-		"kueue-optimizer.gke.io/pod-execution-time-seconds",
-		"kueue-optimizer.gke.io/real-duration-sec",
-	}
-	if top, ok := schema.ParsePositiveDurationAnnotation(asMap(asMap(obj["metadata"])["annotations"]), durKeys...); ok {
-		return top, true
-	}
-	for _, tpl := range schema.IterWorkflowPodTemplates(obj, "") {
-		tplAnn := asMap(asMap(tpl.Template["metadata"])["annotations"])
-		if val, ok := schema.ParsePositiveDurationAnnotation(tplAnn, durKeys...); ok {
-			return val, true
-		}
-	}
-	return 0, false
-}
-
-func extractWorkflowTrueDurationAndMultiplier(rawObj map[string]any) (*float64, *float64) {
-	if rawObj == nil {
-		return nil, nil
-	}
-	ann := asMap(asMap(rawObj["metadata"])["annotations"])
-	if ann == nil {
-		return nil, nil
-	}
-	var trueDur *float64
-	if td, ok := schema.ParsePositiveDurationAnnotation(
-		ann,
-		"kueue-optimizer.gke.io/true-execution-time-seconds",
-		"kueue-optimizer.gke.io/expected-execution-time-seconds",
-	); ok {
-		trueDur = &td
-	}
-	var mult *float64
-	if rawMult, ok := ann["kueue-optimizer.gke.io/missing-duration-multiplier"]; ok && rawMult != nil {
-		if mv, err := strconv.ParseFloat(strings.TrimSpace(asString(rawMult)), 64); err == nil && !math.IsNaN(mv) && !math.IsInf(mv, 0) && mv > 1.0 {
-			mult = &mv
-		}
-	}
-	return trueDur, mult
-}
 
 func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
@@ -209,6 +163,20 @@ func TranslateUnsupportedWorkflowToJobSet(
 		return tpl
 	}
 
+	makeReplicatedJob := func(name string, replicas, parallelism int, tpl map[string]any) map[string]any {
+		return map[string]any{
+			"name":     name,
+			"replicas": replicas,
+			"template": map[string]any{
+				"spec": map[string]any{
+					"parallelism": parallelism,
+					"completions": parallelism,
+					"template":    tpl,
+				},
+			},
+		}
+	}
+
 	var replicatedJobs []any
 	switch kind {
 	case "LeaderWorkerSet":
@@ -228,45 +196,15 @@ func TranslateUnsupportedWorkflowToJobSet(
 			}
 			workerTpl := ensurePodTpl(workerRaw)
 			replicatedJobs = append(replicatedJobs,
-				map[string]any{
-					"name":     "leader",
-					"replicas": replicas,
-					"template": map[string]any{
-						"spec": map[string]any{
-							"parallelism": 1,
-							"completions": 1,
-							"template":    leaderTpl,
-						},
-					},
-				},
-				map[string]any{
-					"name":     "worker",
-					"replicas": replicas,
-					"template": map[string]any{
-						"spec": map[string]any{
-							"parallelism": size - 1,
-							"completions": size - 1,
-							"template":    workerTpl,
-						},
-					},
-				},
+				makeReplicatedJob("leader", replicas, 1, leaderTpl),
+				makeReplicatedJob("worker", replicas, size-1, workerTpl),
 			)
 		} else {
 			onlyRaw := lwt["workerTemplate"]
 			if hasLeader || onlyRaw == nil {
 				onlyRaw = lwt["leaderTemplate"]
 			}
-			replicatedJobs = append(replicatedJobs, map[string]any{
-				"name":     "worker",
-				"replicas": replicas,
-				"template": map[string]any{
-					"spec": map[string]any{
-						"parallelism": size,
-						"completions": size,
-						"template":    ensurePodTpl(onlyRaw),
-					},
-				},
-			})
+			replicatedJobs = append(replicatedJobs, makeReplicatedJob("worker", replicas, size, ensurePodTpl(onlyRaw)))
 		}
 
 	case "RayJob", "RayCluster":
@@ -276,17 +214,7 @@ func TranslateUnsupportedWorkflowToJobSet(
 		}
 		if rcs != nil {
 			if headGrp := asMap(rcs["headGroupSpec"]); len(headGrp) > 0 {
-				replicatedJobs = append(replicatedJobs, map[string]any{
-					"name":     "head",
-					"replicas": 1,
-					"template": map[string]any{
-						"spec": map[string]any{
-							"parallelism": 1,
-							"completions": 1,
-							"template":    ensurePodTpl(headGrp["template"]),
-						},
-					},
-				})
+				replicatedJobs = append(replicatedJobs, makeReplicatedJob("head", 1, 1, ensurePodTpl(headGrp["template"])))
 			}
 			seenRJNames := map[string]bool{"head": true, "submitter": true}
 			for idx, wgItem := range asSlice(rcs["workerGroupSpecs"]) {
@@ -331,48 +259,18 @@ func TranslateUnsupportedWorkflowToJobSet(
 					wgName = candidate
 				}
 				seenRJNames[wgName] = true
-				replicatedJobs = append(replicatedJobs, map[string]any{
-					"name":     wgName,
-					"replicas": 1,
-					"template": map[string]any{
-						"spec": map[string]any{
-							"parallelism": wgPods,
-							"completions": wgPods,
-							"template":    ensurePodTpl(wg["template"]),
-						},
-					},
-				})
+				replicatedJobs = append(replicatedJobs, makeReplicatedJob(wgName, 1, wgPods, ensurePodTpl(wg["template"])))
 			}
 		}
 		subMode := strings.TrimSpace(asString(spec["submissionMode"]))
 		subTpl := asMap(spec["submitterPodTemplate"])
 		if kind == "RayJob" && len(subTpl) > 0 && (subMode == "" || subMode == "K8sJobMode" || len(replicatedJobs) == 0) {
-			replicatedJobs = append(replicatedJobs, map[string]any{
-				"name":     "submitter",
-				"replicas": 1,
-				"template": map[string]any{
-					"spec": map[string]any{
-						"parallelism": 1,
-						"completions": 1,
-						"template":    ensurePodTpl(subTpl),
-					},
-				},
-			})
+			replicatedJobs = append(replicatedJobs, makeReplicatedJob("submitter", 1, 1, ensurePodTpl(subTpl)))
 		}
 	}
 
 	if len(replicatedJobs) == 0 {
-		replicatedJobs = append(replicatedJobs, map[string]any{
-			"name":     "main",
-			"replicas": 1,
-			"template": map[string]any{
-				"spec": map[string]any{
-					"parallelism": 1,
-					"completions": 1,
-					"template":    ensurePodTpl(nil),
-				},
-			},
-		})
+		replicatedJobs = append(replicatedJobs, makeReplicatedJob("main", 1, 1, ensurePodTpl(nil)))
 	}
 
 	jsSpec := map[string]any{

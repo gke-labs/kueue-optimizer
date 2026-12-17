@@ -15,18 +15,21 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	jobsetclientset "sigs.k8s.io/jobset/client-go/clientset/versioned"
 	jobsetfake "sigs.k8s.io/jobset/client-go/clientset/versioned/fake"
 	kueueclientset "sigs.k8s.io/kueue/client-go/clientset/versioned"
 	kueuefake "sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
@@ -82,6 +85,18 @@ func newTestScraper(
 	dynamicClient dynamic.Interface,
 ) *Scraper {
 	t.Helper()
+	return newTestScraperWithJobSet(t, cfg, kubeClient, kueueClient, nil, dynamicClient)
+}
+
+func newTestScraperWithJobSet(
+	t *testing.T,
+	cfg Config,
+	kubeClient kubernetes.Interface,
+	kueueClient kueueclientset.Interface,
+	jobsetClient jobsetclientset.Interface,
+	dynamicClient dynamic.Interface,
+) *Scraper {
+	t.Helper()
 	tmpDir := t.TempDir()
 	if cfg.Interval == 0 {
 		cfg.Interval = 60 * time.Second
@@ -103,6 +118,9 @@ func newTestScraper(
 	}
 	if kueueClient == nil {
 		kueueClient = kueuefake.NewSimpleClientset()
+	}
+	if jobsetClient == nil {
+		jobsetClient = jobsetfake.NewSimpleClientset()
 	}
 
 	infraLog, err := NewJSONEventLog(cfg.InfraFile)
@@ -127,12 +145,99 @@ func newTestScraper(
 		cfg,
 		kubeClient,
 		kueueClient,
-		jobsetfake.NewSimpleClientset(),
+		jobsetClient,
 		dynamicClient,
 		infraLog,
 		workflowsLog,
 		execTimeLog,
 	)
+}
+
+func startScraperAndWaitReady(t *testing.T, s *Scraper) func() error {
+	t.Helper()
+	if s.cfg.ReadyFile == "" {
+		s.cfg.ReadyFile = filepath.Join(t.TempDir(), "ready.json")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- s.Run(ctx) }()
+
+	var (
+		stopOnce sync.Once
+		runErr   error
+	)
+	stop := func() error {
+		stopOnce.Do(func() {
+			cancel()
+			runErr = <-runDone
+		})
+		return runErr
+	}
+	t.Cleanup(func() { _ = stop() })
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(s.cfg.ReadyFile); err == nil {
+			return stop
+		}
+		select {
+		case err := <-runDone:
+			stopOnce.Do(func() {
+				cancel()
+				runErr = err
+			})
+			t.Fatalf("Scraper.Run exited before writing ready file %s: %v", s.cfg.ReadyFile, err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	_ = stop()
+	t.Fatalf("timed out waiting for ready file %s", s.cfg.ReadyFile)
+	return stop
+}
+
+func runScraperUntilReadyAndStop(t *testing.T, s *Scraper) {
+	t.Helper()
+	stop := startScraperAndWaitReady(t, s)
+	if err := stop(); err != nil {
+		t.Fatalf("Scraper.Run returned error: %v", err)
+	}
+}
+
+func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func readInfraEvents(t *testing.T, s *Scraper) []InfraEvent {
+	t.Helper()
+	return readJSONLines[InfraEvent](t, mustReadFile(t, s.cfg.InfraFile))
+}
+
+func readInfraMaps(t *testing.T, s *Scraper) []map[string]any {
+	t.Helper()
+	return readJSONLines[map[string]any](t, mustReadFile(t, s.cfg.InfraFile))
+}
+
+func readWorkflowEvents(t *testing.T, s *Scraper) []WorkflowEvent {
+	t.Helper()
+	return readJSONLines[WorkflowEvent](t, mustReadFile(t, s.cfg.WorkflowsFile))
+}
+
+func readWorkflowMaps(t *testing.T, s *Scraper) []map[string]any {
+	t.Helper()
+	return readJSONLines[map[string]any](t, mustReadFile(t, s.cfg.WorkflowsFile))
+}
+
+func readExecEvents(t *testing.T, s *Scraper) []ExecutionTimeEvent {
+	t.Helper()
+	return readJSONLines[ExecutionTimeEvent](t, mustReadFile(t, s.cfg.ExecutionTimeFile))
 }
 
 type customTestHasher struct {

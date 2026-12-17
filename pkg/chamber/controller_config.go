@@ -157,6 +157,24 @@ func ParseFairSharingStrategiesArg(raw string, fieldDesc string) ([]string, erro
 	return ParseFairSharingStrategies(strings.Split(raw, ","), fieldDesc)
 }
 
+func addAFSWeight(out map[string]float64, fieldDesc, key string, val float64, entryCtx string) error {
+	rk := strings.TrimSpace(key)
+	if rk == "" {
+		if entryCtx != "" {
+			return fmt.Errorf("invalid %s entry %q: empty resource name", fieldDesc, entryCtx)
+		}
+		return fmt.Errorf("invalid empty resource key in %s", fieldDesc)
+	}
+	if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+		if entryCtx != "" {
+			return fmt.Errorf("invalid weight in %s entry %q: must be a finite number >= 0", fieldDesc, entryCtx)
+		}
+		return fmt.Errorf("invalid weight in %s[%q]=%v: must be a finite number >= 0", fieldDesc, rk, val)
+	}
+	out[rk] = val
+	return nil
+}
+
 // ParseAFSResourceWeights parses "resA=1,resB=0" or a map into validated non-negative resource weights.
 func ParseAFSResourceWeights(raw any, fieldDesc string) (map[string]float64, error) {
 	if fieldDesc == "" {
@@ -169,14 +187,9 @@ func ParseAFSResourceWeights(raw any, fieldDesc string) (map[string]float64, err
 	switch tv := raw.(type) {
 	case map[string]float64:
 		for k, v := range tv {
-			rk := strings.TrimSpace(k)
-			if rk == "" {
-				return nil, fmt.Errorf("invalid empty resource key in %s", fieldDesc)
+			if err := addAFSWeight(out, fieldDesc, k, v, ""); err != nil {
+				return nil, err
 			}
-			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
-				return nil, fmt.Errorf("invalid weight in %s[%q]=%v: must be a finite number >= 0", fieldDesc, rk, v)
-			}
-			out[rk] = v
 		}
 		return out, nil
 	case map[string]any:
@@ -192,10 +205,9 @@ func ParseAFSResourceWeights(raw any, fieldDesc string) (map[string]float64, err
 			if !ok {
 				return nil, fmt.Errorf("invalid numeric weight in %s[%q]=%v", fieldDesc, rk, v)
 			}
-			if math.IsNaN(fval) || math.IsInf(fval, 0) || fval < 0 {
-				return nil, fmt.Errorf("invalid weight in %s[%q]=%v: must be a finite number >= 0", fieldDesc, rk, fval)
+			if err := addAFSWeight(out, fieldDesc, rk, fval, ""); err != nil {
+				return nil, err
 			}
-			out[rk] = fval
 		}
 		return out, nil
 	case string:
@@ -208,18 +220,16 @@ func ParseAFSResourceWeights(raw any, fieldDesc string) (map[string]float64, err
 			if !hasEq {
 				return nil, fmt.Errorf("invalid %s entry %q: expected <resource>=<non-negative-float>", fieldDesc, item)
 			}
-			rkClean := strings.TrimSpace(rk)
-			if rkClean == "" {
+			if strings.TrimSpace(rk) == "" {
 				return nil, fmt.Errorf("invalid %s entry %q: empty resource name", fieldDesc, item)
 			}
 			fval, err := strconv.ParseFloat(strings.TrimSpace(rv), 64)
 			if err != nil {
 				return nil, fmt.Errorf("invalid numeric weight in %s entry %q: %w", fieldDesc, item, err)
 			}
-			if math.IsNaN(fval) || math.IsInf(fval, 0) || fval < 0 {
-				return nil, fmt.Errorf("invalid weight in %s entry %q: must be a finite number >= 0", fieldDesc, item)
+			if err := addAFSWeight(out, fieldDesc, rk, fval, item); err != nil {
+				return nil, err
 			}
-			out[rkClean] = fval
 		}
 		return out, nil
 	default:
@@ -228,27 +238,14 @@ func ParseAFSResourceWeights(raw any, fieldDesc string) (map[string]float64, err
 }
 
 func anyToFloat(v any) (float64, bool) {
-	switch tv := v.(type) {
-	case int:
-		return float64(tv), true
-	case int32:
-		return float64(tv), true
-	case int64:
-		return float64(tv), true
-	case uint:
-		return float64(tv), true
-	case uint64:
-		return float64(tv), true
-	case float32:
-		return float64(tv), true
-	case float64:
-		return tv, true
-	case string:
-		f, err := strconv.ParseFloat(strings.TrimSpace(tv), 64)
-		return f, err == nil
-	default:
-		return 0, false
+	if f, ok := schema.AsFloat64(v); ok {
+		return f, true
 	}
+	if s, ok := v.(string); ok {
+		f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		return f, err == nil
+	}
+	return 0, false
 }
 
 // WaitForPodsReadyConfig holds resolved Kueue waitForPodsReady settings adjusted for --speedup and --duration.
@@ -273,20 +270,6 @@ type WaitForPodsReadyConfig struct {
 	EffectiveBackoffBaseSec      *int
 	RawBackoffMaxSec             *float64
 	EffectiveBackoffMaxSec       *int
-}
-
-// RequiredFeatureGates returns Kueue feature gates required to realize this WaitForPodsReadyConfig.
-func (c *WaitForPodsReadyConfig) RequiredFeatureGates() map[string]bool {
-	if c == nil {
-		return map[string]bool{}
-	}
-	if !c.Enabled {
-		return map[string]bool{"DisableWaitForPodsReady": true}
-	}
-	if c.Configured && c.EffectiveUnscheduledTimeout != nil {
-		return map[string]bool{"WaitForPodsReadyUnscheduledTimeout": true}
-	}
-	return map[string]bool{}
 }
 
 // SummaryString renders a concise human-readable summary of WaitForPodsReadyConfig.

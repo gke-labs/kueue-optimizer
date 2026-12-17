@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"hash"
 	"log"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -230,16 +231,11 @@ func (s *Scraper) scrapeNodes(ctx context.Context, now time.Time) (string, error
 		return "", nil
 	}
 	return scrapeInfraListWithReconcile(
+		ctx,
 		s,
 		"Node",
 		now,
-		func() ([]corev1.Node, string, error) {
-			list, err := s.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return nil, "", err
-			}
-			return list.Items, list.ResourceVersion, nil
-		},
+		adaptList(s.kubeClient.CoreV1().Nodes().List, func(l *corev1.NodeList) ([]corev1.Node, string) { return l.Items, l.ResourceVersion }),
 		func(items []corev1.Node, ts, listStartedAt time.Time, rv string) string {
 			return s.reconcileNodesList(items, ts, listStartedAt, rv)
 		},
@@ -328,16 +324,18 @@ func (s *Scraper) hasTrackedObjectsInNamespaceLocked(nsName string) bool {
 	return false
 }
 
+func cloneNamespaceLabels(ns *corev1.Namespace) map[string]string {
+	lblCopy := make(map[string]string, len(ns.Labels)+1)
+	maps.Copy(lblCopy, ns.Labels)
+	lblCopy["kubernetes.io/metadata.name"] = ns.Name
+	return lblCopy
+}
+
 func (s *Scraper) reconcileNamespacesList(items []corev1.Namespace, now, listStartedAt time.Time, listRV uint64) {
 	nsLblMap := make(map[string]map[string]string, len(items))
 	for i := range items {
 		ns := &items[i]
-		lblCopy := make(map[string]string, len(ns.Labels)+1)
-		for k, v := range ns.Labels {
-			lblCopy[k] = v
-		}
-		lblCopy["kubernetes.io/metadata.name"] = ns.Name
-		nsLblMap[ns.Name] = lblCopy
+		nsLblMap[ns.Name] = cloneNamespaceLabels(ns)
 	}
 	inScope := make([]bool, len(items))
 	s.mu.Lock()
@@ -424,11 +422,7 @@ func (s *Scraper) handleNamespaceWatchEventAt(eventType watch.EventType, ns *cor
 	}
 	switch eventType {
 	case watch.Added, watch.Modified:
-		lblCopy := make(map[string]string, len(ns.Labels)+1)
-		for k, v := range ns.Labels {
-			lblCopy[k] = v
-		}
-		lblCopy["kubernetes.io/metadata.name"] = ns.Name
+		lblCopy := cloneNamespaceLabels(ns)
 		s.mu.Lock()
 		// If a deleted Namespace is recreated (absent from namespaceLabels) and has no remaining
 		// tracked objects, drop any stale scope latch before evaluating its new labels.
@@ -585,13 +579,8 @@ func (s *Scraper) ensureNamespaceLabels(ns string) {
 		}
 		s.mu.Lock()
 		if err == nil && nsObj != nil {
-			lblCopy := make(map[string]string, len(nsObj.Labels)+1)
-			for k, v := range nsObj.Labels {
-				lblCopy[k] = v
-			}
-			lblCopy["kubernetes.io/metadata.name"] = nsObj.Name
 			if s.namespaceLabels[ns] == nil {
-				s.namespaceLabels[ns] = lblCopy
+				s.namespaceLabels[ns] = cloneNamespaceLabels(nsObj)
 			}
 			delete(s.namespaceLabelFetchAt, ns)
 			if s.isNamespaceInScopeLocked(ns) {

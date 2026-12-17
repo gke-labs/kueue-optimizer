@@ -28,74 +28,57 @@ func FilterCQAdmissionChecks(cqDoc map[string]any, allowedChecks map[string]bool
 		return nil
 	}
 	var stripped []string
-	if allowedChecks == nil {
-		if rawAC, ok := cqSpec["admissionChecks"]; ok {
+	if rawAC, ok := cqSpec["admissionChecks"]; ok {
+		var kept []any
+		for _, x := range asSlice(rawAC) {
+			name := asString(x)
+			if allowedChecks != nil && allowedChecks[name] {
+				kept = append(kept, x)
+			} else if name != "" {
+				stripped = append(stripped, name)
+			}
+		}
+		if len(kept) > 0 {
+			cqSpec["admissionChecks"] = kept
+		} else {
 			delete(cqSpec, "admissionChecks")
-			for _, x := range asSlice(rawAC) {
-				if s := asString(x); s != "" {
-					stripped = append(stripped, s)
-				}
-			}
 		}
-		for _, acsKey := range []string{"admissionChecksStrategy", "admissionCheckStrategy"} {
-			if rawACS, ok := cqSpec[acsKey]; ok {
-				delete(cqSpec, acsKey)
-				if acsMap := asMap(rawACS); acsMap != nil {
-					for _, entry := range asSlice(acsMap["admissionChecks"]) {
-						if eMap := asMap(entry); eMap != nil {
-							if name := asString(eMap["name"]); name != "" {
-								stripped = append(stripped, name)
-							}
-						}
-					}
-				}
-			}
+	}
+	for _, acsKey := range []string{"admissionChecksStrategy", "admissionCheckStrategy"} {
+		rawACS, ok := cqSpec[acsKey]
+		if !ok {
+			continue
 		}
-	} else {
-		if rawAC := asSlice(cqSpec["admissionChecks"]); rawAC != nil {
-			var kept []any
-			for _, x := range rawAC {
-				name := asString(x)
-				if allowedChecks[name] {
-					kept = append(kept, x)
-				} else if name != "" {
+		acsMap := asMap(rawACS)
+		if allowedChecks == nil {
+			delete(cqSpec, acsKey)
+			for _, entry := range asSlice(acsMap["admissionChecks"]) {
+				if name := asString(asMap(entry)["name"]); name != "" {
 					stripped = append(stripped, name)
 				}
 			}
-			if len(kept) > 0 {
-				cqSpec["admissionChecks"] = kept
+			continue
+		}
+		if acsMap == nil {
+			continue
+		}
+		entries := asSlice(acsMap["admissionChecks"])
+		if entries == nil {
+			continue
+		}
+		var kept []any
+		for _, entry := range entries {
+			eName := asString(asMap(entry)["name"])
+			if eName == "" || allowedChecks[eName] {
+				kept = append(kept, entry)
 			} else {
-				delete(cqSpec, "admissionChecks")
+				stripped = append(stripped, eName)
 			}
 		}
-		for _, acsKey := range []string{"admissionChecksStrategy", "admissionCheckStrategy"} {
-			acsMap := asMap(cqSpec[acsKey])
-			if acsMap == nil {
-				continue
-			}
-			entries := asSlice(acsMap["admissionChecks"])
-			if entries == nil {
-				continue
-			}
-			var kept []any
-			for _, entry := range entries {
-				eMap := asMap(entry)
-				if eMap != nil && asString(eMap["name"]) != "" {
-					eName := asString(eMap["name"])
-					if allowedChecks[eName] {
-						kept = append(kept, entry)
-					} else {
-						stripped = append(stripped, eName)
-					}
-				} else {
-					kept = append(kept, entry)
-				}
-			}
-			if len(kept) > 0 {
-				acsMap["admissionChecks"] = kept
-			} else {
-				delete(cqSpec, acsKey)
-			}
+		if len(kept) > 0 {
+			acsMap["admissionChecks"] = kept
+		} else {
+			delete(cqSpec, acsKey)
 		}
 	}
 	if len(stripped) > 0 {
@@ -129,20 +112,10 @@ func AttachCQAdmissionChecks(cqDoc map[string]any, rules []chamber.AdmissionChec
 	cqName := strings.TrimSpace(asString(asMap(cqDoc["metadata"])["name"]))
 	cqSpec := ensureMap(cqDoc, "spec")
 
-	cqFlavors := map[string]bool{}
-	for _, rgItem := range asSlice(cqSpec["resourceGroups"]) {
-		rg := asMap(rgItem)
-		if rg == nil {
-			continue
-		}
-		for _, flvItem := range asSlice(rg["flavors"]) {
-			flv := asMap(flvItem)
-			if flv != nil {
-				if fn := asString(flv["name"]); fn != "" {
-					cqFlavors[fn] = true
-				}
-			}
-		}
+	_, allFlvs := extractCQResourceGroupFlavors(cqDoc)
+	cqFlavors := make(map[string]bool, len(allFlvs))
+	for _, fn := range allFlvs {
+		cqFlavors[fn] = true
 	}
 
 	type applicableRule struct {

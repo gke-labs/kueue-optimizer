@@ -16,8 +16,9 @@ package metrics
 
 import (
 	"fmt"
+	"maps"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -127,11 +128,7 @@ func buildQuotaScopeRows(
 	aggregateTotalsFn func(res string, ts float64, qByEntity, uByEntity map[string]float64) (float64, float64),
 	zeroQuotaFallbackFn func(res string, ts float64, entity string) float64,
 ) [][]string {
-	resources := make([]string, 0, len(quotaMap))
-	for res := range quotaMap {
-		resources = append(resources, res)
-	}
-	sort.Strings(resources)
+	resources := slices.Sorted(maps.Keys(quotaMap))
 
 	var rows [][]string
 	for _, res := range resources {
@@ -139,11 +136,7 @@ func buildQuotaScopeRows(
 		tsQuota := quotaMap[res]
 		tsUsage := usageMap[res]
 
-		timestamps := make([]float64, 0, len(tsQuota))
-		for ts := range tsQuota {
-			timestamps = append(timestamps, ts)
-		}
-		sort.Float64s(timestamps)
+		timestamps := slices.Sorted(maps.Keys(tsQuota))
 
 		var totalUtilSamples []float64
 		var perEntityUtilSamples []float64
@@ -183,11 +176,7 @@ func buildQuotaScopeRows(
 			for e := range uByEntity {
 				entitySet[e] = struct{}{}
 			}
-			entities := make([]string, 0, len(entitySet))
-			for e := range entitySet {
-				entities = append(entities, e)
-			}
-			sort.Strings(entities)
+			entities := slices.Sorted(maps.Keys(entitySet))
 
 			for _, entity := range entities {
 				allEntitiesSeen[entity] = struct{}{}
@@ -236,11 +225,7 @@ func buildQuotaScopeRows(
 			}
 		}
 
-		sortedEntities := make([]string, 0, len(allEntitiesSeen))
-		for e := range allEntitiesSeen {
-			sortedEntities = append(sortedEntities, e)
-		}
-		sort.Strings(sortedEntities)
+		sortedEntities := slices.Sorted(maps.Keys(allEntitiesSeen))
 
 		for _, entity := range sortedEntities {
 			eAvgU := meanSlice(perEntityUsedByName[entity])
@@ -559,36 +544,30 @@ func ReportAggregatedQuotaUtilization(rangeByName map[string][]Series, start flo
 					for c := range missingC {
 						cohsQ[res][c] = struct{}{}
 					}
-					if cohq[res] == nil {
-						cohq[res] = make(map[float64]map[entityFlavorKey]float64)
-					}
-					for ts, entries := range cqCohQ[res] {
-						for ef, val := range entries {
-							if _, ok := missingC[ef.entity]; ok {
-								if cohq[res][ts] == nil {
-									cohq[res][ts] = make(map[entityFlavorKey]float64)
+					mergeMissing := func(dst, src quotaResourceMap, track map[string]map[string]struct{}) {
+						if dst[res] == nil {
+							dst[res] = make(map[float64]map[entityFlavorKey]float64)
+						}
+						for ts, entries := range src[res] {
+							for ef, val := range entries {
+								if _, ok := missingC[ef.entity]; !ok {
+									continue
 								}
-								putMaxQuotaSample(cohq[res][ts], ef, val)
+								if track != nil {
+									if track[res] == nil {
+										track[res] = make(map[string]struct{})
+									}
+									track[res][ef.entity] = struct{}{}
+								}
+								if dst[res][ts] == nil {
+									dst[res][ts] = make(map[entityFlavorKey]float64)
+								}
+								putMaxQuotaSample(dst[res][ts], ef, val)
 							}
 						}
 					}
-					if cohu[res] == nil {
-						cohu[res] = make(map[float64]map[entityFlavorKey]float64)
-					}
-					for ts, entries := range cqCohU[res] {
-						for ef, val := range entries {
-							if _, ok := missingC[ef.entity]; ok {
-								if cohsU[res] == nil {
-									cohsU[res] = make(map[string]struct{})
-								}
-								cohsU[res][ef.entity] = struct{}{}
-								if cohu[res][ts] == nil {
-									cohu[res][ts] = make(map[entityFlavorKey]float64)
-								}
-								putMaxQuotaSample(cohu[res][ts], ef, val)
-							}
-						}
-					}
+					mergeMissing(cohq, cqCohQ, nil)
+					mergeMissing(cohu, cqCohU, cohsU)
 				}
 			}
 		} else {
@@ -613,20 +592,12 @@ func ReportAggregatedQuotaUtilization(rangeByName map[string][]Series, start flo
 	}
 
 	allCohortsByRes := make(map[string]map[string]struct{})
-	for res, names := range allCohortsQ {
-		if allCohortsByRes[res] == nil {
-			allCohortsByRes[res] = make(map[string]struct{})
-		}
-		for c := range names {
-			allCohortsByRes[res][c] = struct{}{}
-		}
-	}
-	for res, names := range allCohortsU {
-		if allCohortsByRes[res] == nil {
-			allCohortsByRes[res] = make(map[string]struct{})
-		}
-		for c := range names {
-			allCohortsByRes[res][c] = struct{}{}
+	for _, src := range []map[string]map[string]struct{}{allCohortsQ, allCohortsU} {
+		for res, names := range src {
+			if allCohortsByRes[res] == nil {
+				allCohortsByRes[res] = make(map[string]struct{})
+			}
+			maps.Copy(allCohortsByRes[res], names)
 		}
 	}
 

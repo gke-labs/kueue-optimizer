@@ -26,7 +26,7 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-func sanitizeNamespaceObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
+func sanitizeObjectMetaWithLabels(meta *metav1.ObjectMeta, hasher SensitiveDataHasher, sanitizeLabels func(map[string]string, SensitiveDataHasher) map[string]string) {
 	hasher = effectiveHasher(hasher)
 	meta.ManagedFields = nil
 	meta.Finalizers = nil
@@ -34,32 +34,99 @@ func sanitizeNamespaceObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHa
 		meta.UID = ""
 	}
 	meta.Annotations = FilterAnnotations(meta.Annotations, hasher)
-	meta.Labels = sanitizeLabelsFunc(meta.Labels, shouldHashNamespaceOrQueueLabelFunc(hasher), false, true, hasher)
+	meta.Labels = sanitizeLabels(meta.Labels, hasher)
 	meta.OwnerReferences = SanitizeOwnerReferences(meta.OwnerReferences, hasher)
+}
+
+func sanitizeNamespaceOrQueueLabels(matchNamespaceKeys bool) func(map[string]string, SensitiveDataHasher) map[string]string {
+	return func(labels map[string]string, hasher SensitiveDataHasher) map[string]string {
+		return sanitizeLabelsFunc(labels, shouldHashNamespaceOrQueueLabelFunc(hasher), false, matchNamespaceKeys, hasher)
+	}
 }
 
 func sanitizeQueueObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
-	hasher = effectiveHasher(hasher)
-	meta.ManagedFields = nil
-	meta.Finalizers = nil
-	if hasher.IsEnabled() {
-		meta.UID = ""
-	}
-	meta.Annotations = FilterAnnotations(meta.Annotations, hasher)
-	meta.Labels = sanitizeLabelsFunc(meta.Labels, shouldHashNamespaceOrQueueLabelFunc(hasher), false, false, hasher)
-	meta.OwnerReferences = SanitizeOwnerReferences(meta.OwnerReferences, hasher)
+	sanitizeObjectMetaWithLabels(meta, hasher, sanitizeNamespaceOrQueueLabels(false))
 }
 
 func sanitizeInfraObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher) {
-	hasher = effectiveHasher(hasher)
-	meta.ManagedFields = nil
-	meta.Finalizers = nil
-	if hasher.IsEnabled() {
-		meta.UID = ""
+	sanitizeObjectMetaWithLabels(meta, hasher, SanitizeInfraLabels)
+}
+
+func registerResourceGroupFlavorNames(h SensitiveDataHasher, rgs []kueuev1beta2.ResourceGroup) {
+	for i := range rgs {
+		for j := range rgs[i].Flavors {
+			registerProtectedName(h, "ResourceFlavor", string(rgs[i].Flavors[j].Name))
+		}
 	}
-	meta.Annotations = FilterAnnotations(meta.Annotations, hasher)
-	meta.Labels = SanitizeInfraLabels(meta.Labels, hasher)
-	meta.OwnerReferences = SanitizeOwnerReferences(meta.OwnerReferences, hasher)
+}
+
+func anonymizeResourceGroupFlavors(rgs []kueuev1beta2.ResourceGroup, hasher SensitiveDataHasher) {
+	for i := range rgs {
+		for j := range rgs[i].Flavors {
+			if flvName := string(rgs[i].Flavors[j].Name); flvName != "" {
+				rgs[i].Flavors[j].Name = kueuev1beta2.ResourceFlavorReference(hashKindName(hasher, "ResourceFlavor", flvName))
+			}
+		}
+	}
+}
+
+func registerClusterQueueProtectedNames(h SensitiveDataHasher, cq *kueuev1beta2.ClusterQueue) {
+	if cq == nil || !isFullAnonymization(h) {
+		return
+	}
+	registerProtectedName(h, "ClusterQueue", cq.Name)
+	if cq.Spec.CohortName != "" {
+		registerProtectedName(h, "Cohort", string(cq.Spec.CohortName))
+	}
+	registerResourceGroupFlavorNames(h, cq.Spec.ResourceGroups)
+	if cq.Spec.AdmissionChecksStrategy != nil {
+		for i := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks {
+			for _, flv := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks[i].OnFlavors {
+				if flv != "" {
+					registerProtectedName(h, "ResourceFlavor", string(flv))
+				}
+			}
+		}
+	}
+}
+
+func registerCohortProtectedNames(h SensitiveDataHasher, cohort *kueuev1beta2.Cohort) {
+	if cohort == nil || !isFullAnonymization(h) {
+		return
+	}
+	registerProtectedName(h, "Cohort", cohort.Name)
+	if cohort.Spec.ParentName != "" {
+		registerProtectedName(h, "Cohort", string(cohort.Spec.ParentName))
+	}
+	registerResourceGroupFlavorNames(h, cohort.Spec.ResourceGroups)
+}
+
+func registerLocalQueueProtectedNames(h SensitiveDataHasher, lq *kueuev1beta2.LocalQueue) {
+	if lq == nil || !isFullAnonymization(h) {
+		return
+	}
+	registerProtectedName(h, "LocalQueue", lq.Name)
+	registerProtectedName(h, "Namespace", lq.Namespace)
+	if lq.Spec.ClusterQueue != "" {
+		registerProtectedName(h, "ClusterQueue", string(lq.Spec.ClusterQueue))
+	}
+}
+
+func registerResourceFlavorProtectedNames(h SensitiveDataHasher, rf *kueuev1beta2.ResourceFlavor) {
+	if rf == nil || !isFullAnonymization(h) {
+		return
+	}
+	registerProtectedName(h, "ResourceFlavor", rf.Name)
+	if rf.Spec.TopologyName != nil && *rf.Spec.TopologyName != "" {
+		registerProtectedName(h, "Topology", string(*rf.Spec.TopologyName))
+	}
+}
+
+func registerTopologyProtectedNames(h SensitiveDataHasher, topo *kueuev1beta2.Topology) {
+	if topo == nil || !isFullAnonymization(h) {
+		return
+	}
+	registerProtectedName(h, "Topology", topo.Name)
 }
 
 // SanitizeNode prepares a Node for infra.json, retaining only scheduling-relevant spec fields
@@ -149,7 +216,7 @@ func SanitizeNamespace(ns *corev1.Namespace, hasher SensitiveDataHasher) map[str
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}
 	registerProtectedName(hasher, "Namespace", cp.Name)
 	cp.Name = hashKindName(hasher, "Namespace", cp.Name)
-	sanitizeNamespaceObjectMeta(&cp.ObjectMeta, hasher)
+	sanitizeObjectMetaWithLabels(&cp.ObjectMeta, hasher, sanitizeNamespaceOrQueueLabels(true))
 	cp.Spec.Finalizers = nil
 	return toMapWithoutStatus(cp)
 }
@@ -167,24 +234,7 @@ func SanitizeClusterQueue(cq *kueuev1beta2.ClusterQueue, hasher SensitiveDataHas
 	shallow.Status = kueuev1beta2.ClusterQueueStatus{}
 	cp := shallow.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "ClusterQueue"}
-	registerProtectedName(hasher, "ClusterQueue", cp.Name)
-	if cp.Spec.CohortName != "" {
-		registerProtectedName(hasher, "Cohort", string(cp.Spec.CohortName))
-	}
-	for i := range cp.Spec.ResourceGroups {
-		for j := range cp.Spec.ResourceGroups[i].Flavors {
-			registerProtectedName(hasher, "ResourceFlavor", string(cp.Spec.ResourceGroups[i].Flavors[j].Name))
-		}
-	}
-	if cp.Spec.AdmissionChecksStrategy != nil {
-		for i := range cp.Spec.AdmissionChecksStrategy.AdmissionChecks {
-			for _, flv := range cp.Spec.AdmissionChecksStrategy.AdmissionChecks[i].OnFlavors {
-				if flv != "" {
-					registerProtectedName(hasher, "ResourceFlavor", string(flv))
-				}
-			}
-		}
-	}
+	registerClusterQueueProtectedNames(hasher, cp)
 	cp.Name = hashKindName(hasher, "ClusterQueue", cp.Name)
 	sanitizeQueueObjectMeta(&cp.ObjectMeta, hasher)
 	cp.Spec.NamespaceSelector = SanitizeNamespaceLabelSelector(cp.Spec.NamespaceSelector, hasher)
@@ -192,14 +242,7 @@ func SanitizeClusterQueue(cq *kueuev1beta2.ClusterQueue, hasher SensitiveDataHas
 		if cp.Spec.CohortName != "" {
 			cp.Spec.CohortName = kueuev1beta2.CohortReference(hashKindName(hasher, "Cohort", string(cp.Spec.CohortName)))
 		}
-		for i := range cp.Spec.ResourceGroups {
-			for j := range cp.Spec.ResourceGroups[i].Flavors {
-				flvName := string(cp.Spec.ResourceGroups[i].Flavors[j].Name)
-				if flvName != "" {
-					cp.Spec.ResourceGroups[i].Flavors[j].Name = kueuev1beta2.ResourceFlavorReference(hashKindName(hasher, "ResourceFlavor", flvName))
-				}
-			}
-		}
+		anonymizeResourceGroupFlavors(cp.Spec.ResourceGroups, hasher)
 		if cp.Spec.AdmissionChecksStrategy != nil {
 			for i := range cp.Spec.AdmissionChecksStrategy.AdmissionChecks {
 				acRule := &cp.Spec.AdmissionChecksStrategy.AdmissionChecks[i]
@@ -228,29 +271,14 @@ func SanitizeCohort(cohort *kueuev1beta2.Cohort, hasher SensitiveDataHasher) map
 	shallow.Status = kueuev1beta2.CohortStatus{}
 	cp := shallow.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "Cohort"}
-	registerProtectedName(hasher, "Cohort", cp.Name)
-	if cp.Spec.ParentName != "" {
-		registerProtectedName(hasher, "Cohort", string(cp.Spec.ParentName))
-	}
-	for i := range cp.Spec.ResourceGroups {
-		for j := range cp.Spec.ResourceGroups[i].Flavors {
-			registerProtectedName(hasher, "ResourceFlavor", string(cp.Spec.ResourceGroups[i].Flavors[j].Name))
-		}
-	}
+	registerCohortProtectedNames(hasher, cp)
 	cp.Name = hashKindName(hasher, "Cohort", cp.Name)
 	sanitizeQueueObjectMeta(&cp.ObjectMeta, hasher)
 	if isFullAnonymization(hasher) {
 		if cp.Spec.ParentName != "" {
 			cp.Spec.ParentName = kueuev1beta2.CohortReference(hashKindName(hasher, "Cohort", string(cp.Spec.ParentName)))
 		}
-		for i := range cp.Spec.ResourceGroups {
-			for j := range cp.Spec.ResourceGroups[i].Flavors {
-				flvName := string(cp.Spec.ResourceGroups[i].Flavors[j].Name)
-				if flvName != "" {
-					cp.Spec.ResourceGroups[i].Flavors[j].Name = kueuev1beta2.ResourceFlavorReference(hashKindName(hasher, "ResourceFlavor", flvName))
-				}
-			}
-		}
+		anonymizeResourceGroupFlavors(cp.Spec.ResourceGroups, hasher)
 	}
 	return toMapWithoutStatus(cp)
 }
@@ -268,11 +296,7 @@ func SanitizeLocalQueue(lq *kueuev1beta2.LocalQueue, hasher SensitiveDataHasher)
 	shallow.Status = kueuev1beta2.LocalQueueStatus{}
 	cp := shallow.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "LocalQueue"}
-	registerProtectedName(hasher, "LocalQueue", cp.Name)
-	registerProtectedName(hasher, "Namespace", cp.Namespace)
-	if cp.Spec.ClusterQueue != "" {
-		registerProtectedName(hasher, "ClusterQueue", string(cp.Spec.ClusterQueue))
-	}
+	registerLocalQueueProtectedNames(hasher, cp)
 	cp.Name = hashKindName(hasher, "LocalQueue", cp.Name)
 	if cp.Namespace != "" {
 		cp.Namespace = hashKindName(hasher, "Namespace", cp.Namespace)
@@ -294,10 +318,9 @@ func SanitizeResourceFlavor(rf *kueuev1beta2.ResourceFlavor, hasher SensitiveDat
 	hasher = effectiveHasher(hasher)
 	cp := rf.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "ResourceFlavor"}
-	registerProtectedName(hasher, "ResourceFlavor", cp.Name)
+	registerResourceFlavorProtectedNames(hasher, cp)
 	cp.Name = hashKindName(hasher, "ResourceFlavor", cp.Name)
 	if cp.Spec.TopologyName != nil && *cp.Spec.TopologyName != "" {
-		registerProtectedName(hasher, "Topology", string(*cp.Spec.TopologyName))
 		hashed := kueuev1beta2.TopologyReference(hashKindName(hasher, "Topology", string(*cp.Spec.TopologyName)))
 		cp.Spec.TopologyName = &hashed
 	}
@@ -320,7 +343,7 @@ func SanitizeTopology(topo *kueuev1beta2.Topology, hasher SensitiveDataHasher) m
 	shallow.ManagedFields = nil
 	cp := shallow.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "Topology"}
-	registerProtectedName(hasher, "Topology", cp.Name)
+	registerTopologyProtectedNames(hasher, cp)
 	cp.Name = hashKindName(hasher, "Topology", cp.Name)
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
 	if len(cp.Spec.Levels) > 0 {

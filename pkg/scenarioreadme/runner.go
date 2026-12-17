@@ -18,9 +18,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // DiscoverScenarioDirs finds all unique sorted directories under root containing a file named infra.json.
@@ -42,12 +45,10 @@ func DiscoverScenarioDirs(root string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	dirs := make([]string, 0, len(dirSet))
-	for d := range dirSet {
-		dirs = append(dirs, d)
+	if len(dirSet) == 0 {
+		return []string{}, nil
 	}
-	sort.Strings(dirs)
-	return dirs, nil
+	return slices.Sorted(maps.Keys(dirSet)), nil
 }
 
 // Run executes scenario README generation or byte-for-byte drift checking
@@ -181,7 +182,7 @@ func Run(opts RunOptions, stdout, stderr io.Writer) int {
 				unchanged = true
 			}
 		}
-		byteCountStr := formatCommaInt(int64(len(content)))
+		byteCountStr := schema.FormatCommaInt(int64(len(content)))
 		if unchanged {
 			fmt.Fprintf(stdout, "[%2d/%2d] Unchanged %s (%s bytes)\n", idx, total, relOut, byteCountStr)
 		} else {
@@ -207,9 +208,7 @@ func Run(opts RunOptions, stdout, stderr io.Writer) int {
 			if len(regenParts) == 0 {
 				regenParts = []string{"./bin/kueue-optimizer", "scenario-readme"}
 			} else {
-				cp := make([]string, len(regenParts))
-				copy(cp, regenParts)
-				regenParts = cp
+				regenParts = slices.Clone(regenParts)
 			}
 			if opts.All || len(opts.Scenarios) == 0 {
 				regenParts = append(regenParts, "--all")
@@ -224,7 +223,7 @@ func Run(opts RunOptions, stdout, stderr io.Writer) int {
 			if opts.Output != "" {
 				regenParts = append(regenParts, "--output", opts.Output)
 			}
-			fmt.Fprintf(stderr, "Run: %s\n", shlexJoin(regenParts))
+			fmt.Fprintf(stderr, "Run: %s\n", schema.ShlexJoin(regenParts))
 			return 1
 		}
 		fmt.Fprintf(stdout, "OK: All %d scenario README file(s) are in sync with zero drift.\n", total)

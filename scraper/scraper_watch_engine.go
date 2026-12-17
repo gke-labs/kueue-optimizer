@@ -156,6 +156,23 @@ func runWatchLoop(ctx context.Context, cfg watchLoopConfig) {
 		}
 	}
 	loggedMissingCRD := false
+	handleUnavailable := func(action string, err error) bool {
+		if !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+			return false
+		}
+		if cfg.onUnavailable != nil {
+			cfg.onUnavailable(action, err)
+		} else if action == "listing" && apierrors.IsNotFound(err) && cfg.logMissingCRD != "" && !loggedMissingCRD {
+			log.Printf("INFO CRD for %s (%s) is not installed on cluster; will retry periodically", cfg.name, cfg.logMissingCRD)
+			loggedMissingCRD = true
+		}
+		backoff := cfg.notFoundBackoff
+		if backoff <= 0 {
+			backoff = retryBackoff
+		}
+		sleepFn(ctx, backoff)
+		return true
+	}
 	rv := cfg.initialRV
 	consecutiveFailures := 0
 	consecutiveFast410s := 0
@@ -171,18 +188,7 @@ func runWatchLoop(ctx context.Context, cfg watchLoopConfig) {
 				if ctx.Err() != nil {
 					return
 				}
-				if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-					if cfg.onUnavailable != nil {
-						cfg.onUnavailable("listing", err)
-					} else if apierrors.IsNotFound(err) && cfg.logMissingCRD != "" && !loggedMissingCRD {
-						log.Printf("INFO CRD for %s (%s) is not installed on cluster; will retry periodically", cfg.name, cfg.logMissingCRD)
-						loggedMissingCRD = true
-					}
-					backoff := cfg.notFoundBackoff
-					if backoff <= 0 {
-						backoff = retryBackoff
-					}
-					sleepFn(ctx, backoff)
+				if handleUnavailable("listing", err) {
 					continue
 				}
 				log.Printf("WARN failed to list %s: %v", cfg.name, err)
@@ -221,15 +227,7 @@ func runWatchLoop(ctx context.Context, cfg watchLoopConfig) {
 				}
 				continue
 			}
-			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-				if cfg.onUnavailable != nil {
-					cfg.onUnavailable("watching", err)
-				}
-				backoff := cfg.notFoundBackoff
-				if backoff <= 0 {
-					backoff = retryBackoff
-				}
-				sleepFn(ctx, backoff)
+			if handleUnavailable("watching", err) {
 				continue
 			}
 			if !cfg.silentWatchErr {
@@ -270,15 +268,7 @@ func runWatchLoop(ctx context.Context, cfg watchLoopConfig) {
 		}
 		rv = res.nextRV
 		if res.watchErr != nil {
-			if apierrors.IsNotFound(res.watchErr) || apierrors.IsForbidden(res.watchErr) {
-				if cfg.onUnavailable != nil {
-					cfg.onUnavailable("watching", res.watchErr)
-				}
-				backoff := cfg.notFoundBackoff
-				if backoff <= 0 {
-					backoff = retryBackoff
-				}
-				sleepFn(ctx, backoff)
+			if handleUnavailable("watching", res.watchErr) {
 				continue
 			}
 			if !cfg.silentWatchErr {

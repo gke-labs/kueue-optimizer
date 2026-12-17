@@ -20,7 +20,6 @@ import (
 	"io"
 	"math"
 	"strings"
-	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 )
@@ -57,10 +56,6 @@ func DefaultSingleChamberReportOptions() SingleChamberReportOptions {
 	}
 }
 
-func formatUTCSecondISO(epoch float64) string {
-	return time.Unix(int64(math.Floor(epoch)), 0).UTC().Format("2006-01-02T15:04:05Z")
-}
-
 // RunSingleChamberReport fetches Kueue Prometheus catalog metrics (in exactly 3 queries) plus
 // the Section 5.4 cluster snapshot, and writes the complete single-chamber metrics report to out.
 func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions, out io.Writer) error {
@@ -71,15 +66,8 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 		out = io.Discard
 	}
 
-	if math.IsNaN(opts.StartEpoch) || math.IsInf(opts.StartEpoch, 0) ||
-		math.IsNaN(opts.EndEpoch) || math.IsInf(opts.EndEpoch, 0) {
-		return fmt.Errorf("start_epoch (%v) and end_epoch (%v) must be finite.", opts.StartEpoch, opts.EndEpoch)
-	}
-	if opts.EndEpoch < opts.StartEpoch {
-		return fmt.Errorf("end_epoch (%v) must be >= start_epoch (%v).", opts.EndEpoch, opts.StartEpoch)
-	}
-	if math.IsNaN(opts.Step) || math.IsInf(opts.Step, 0) || opts.Step <= 0.0 {
-		return fmt.Errorf("step (%v) must be > 0.", opts.Step)
+	if err := validateEpochAndStep(opts.StartEpoch, opts.EndEpoch, opts.Step); err != nil {
+		return err
 	}
 
 	queryEnd, err := ResolveQueryEndEpoch(opts.EndEpoch, opts.QueryEndEpoch)
@@ -124,12 +112,7 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 		HostClient:        opts.HostClient,
 		HostKubeconfig:    opts.HostKubeconfig,
 	}
-	var client PromQuerier
-	if opts.PromClientFactory != nil {
-		client = opts.PromClientFactory(ctx, clientOpts)
-	} else {
-		client = NewPrometheusClient(ctx, clientOpts)
-	}
+	client := openPromClient(ctx, opts.PromClientFactory, clientOpts)
 	defer client.Close()
 
 	// Batch-fetch all Kueue & MultiKueue Gauge/Counter range series and Histogram
@@ -321,12 +304,7 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	_, _ = fmt.Fprintln(out, "=== 5.1 ClusterQueue & Cohort Quota Utilization per Resource Type (P50, P90, P99, AVG) ===")
 	_, _ = fmt.Fprintln(out, "")
 	if len(quotaUtilRows) > 0 {
-		PrintTable(
-			out,
-			[]string{"QUOTA SCOPE", "RESOURCE", "P50", "P90", "P99", "AVG", "AVG USED / QUOTA"},
-			quotaUtilRows,
-			MaxTerminalWidth,
-		)
+		PrintTable(out, quotaTableHeaders, quotaUtilRows, MaxTerminalWidth)
 	} else {
 		_, _ = fmt.Fprintln(out, "  (No ClusterQueue or Cohort quota series recorded)")
 	}
@@ -339,7 +317,7 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	}
 	_, _ = fmt.Fprintln(out, "")
 	if len(waitTimePrioRows) > 0 {
-		PrintTable(out, []string{"PRIORITY CLASS", "P50", "P90", "P99", "AVG", "ADMISSIONS"}, waitTimePrioRows, MaxTerminalWidth)
+		PrintTable(out, waitTimePriorityHeaders, waitTimePrioRows, MaxTerminalWidth)
 	} else {
 		_, _ = fmt.Fprintln(out, "  (No admission wait time observations recorded)")
 	}
@@ -347,10 +325,10 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	_, _ = fmt.Fprintln(out, "")
 	_, _ = fmt.Fprintln(out, "=== 5.3 Total Evictions and Reclaims ===")
 	_, _ = fmt.Fprintln(out, "")
-	PrintTable(out, []string{"CATEGORY", "METRIC", "TOTAL", "DETAILS"}, evictSummaryRows, MaxTerminalWidth)
+	PrintTable(out, evictionsSummaryHeaders, evictSummaryRows, MaxTerminalWidth)
 	if len(evictBreakdownRows) > 0 {
 		_, _ = fmt.Fprintln(out, "")
-		PrintTable(out, []string{"BREAKDOWN TYPE", "LABELS", "COUNT"}, evictBreakdownRows, MaxTerminalWidth)
+		PrintTable(out, evictionsBreakdownHeaders, evictBreakdownRows, MaxTerminalWidth)
 	}
 
 	_, _ = fmt.Fprintln(out, "")

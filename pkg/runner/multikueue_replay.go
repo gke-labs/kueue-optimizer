@@ -15,13 +15,10 @@
 package runner
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"io"
 	"math"
-	"os"
-	"os/signal"
 	"syscall"
 	"time"
 
@@ -52,7 +49,7 @@ func (s *multiKueueReplaySession) hasWallCap() bool {
 
 func (s *multiKueueReplaySession) hasPendingCreates() bool {
 	for _, h := range s.createHeaps {
-		if len(*h) > 0 {
+		if h.Len() > 0 {
 			return true
 		}
 	}
@@ -89,34 +86,22 @@ type mkIncKey struct {
 func (s *multiKueueReplaySession) overdueCreateTSByKey(wallElapsed float64) map[mkIncKey]float64 {
 	out := make(map[mkIncKey]float64)
 	for key, h := range s.createHeaps {
-		cancelled := s.cancelledUnsubmitted[key]
-		for _, item := range *h {
-			if item.TargetWallOffsetSec > wallElapsed+1e-9 {
-				continue
-			}
-			incK := OwnerKey{Namespace: item.Namespace, Kind: item.ObjectKind, Name: item.Name, IncarnationIndex: item.IncarnationIndex}
-			if cancelled[incK] {
-				continue
-			}
-			fullK := mkIncKey{cluster: key, owner: incK}
-			if prev, ok := out[fullK]; !ok || item.TargetWallOffsetSec < prev {
-				out[fullK] = item.TargetWallOffsetSec
-			}
-		}
+		addOverdueCreates(out, h.Items(), wallElapsed+1e-9, s.cancelledUnsubmitted[key], func(ok OwnerKey) mkIncKey {
+			return mkIncKey{cluster: key, owner: ok}
+		})
 	}
 	return out
 }
 
 func deleteHeldBehindMKCreate(key string, delEv ScheduledWorkflowDeletion, overdue map[mkIncKey]float64) bool {
-	if delEv.InitialWorkloadName != "" || len(overdue) == 0 {
+	if delEv.InitialWorkloadName != "" {
 		return false
 	}
 	fullK := mkIncKey{
 		cluster: key,
 		owner:   OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: delEv.Name, IncarnationIndex: delEv.IncarnationIndex},
 	}
-	createTS, ok := overdue[fullK]
-	return ok && createTS < delEv.TargetWallOffsetSec-1e-9
+	return isEventHeldBehindCreate(fullK, delEv.TargetWallOffsetSec, true, overdue)
 }
 
 // RunMultiKueueScenarioReplay executes synchronized MultiKueue arrivals, failures, and completion polling.
@@ -126,35 +111,16 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		return ReplayResult{}, nil, err
 	}
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigCh)
+	sigGuard := newReplaySignalGuard(ctx, func(sigNum int, _ bool) {
+		s.stateMu.Lock()
+		s.stopRequested = true
+		s.receivedSig = sigNum
+		s.stateMu.Unlock()
+	}, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer sigGuard.Stop()
 
 	checkSig := func() bool {
-		if s.stopRequested {
-			return true
-		}
-		select {
-		case sig := <-sigCh:
-			s.stateMu.Lock()
-			s.stopRequested = true
-			if sn, ok := sig.(syscall.Signal); ok {
-				s.receivedSig = int(sn)
-			} else {
-				s.receivedSig = int(syscall.SIGINT)
-			}
-			s.stateMu.Unlock()
-			return true
-		default:
-		}
-		if ctx != nil && ctx.Err() != nil {
-			s.stateMu.Lock()
-			s.stopRequested = true
-			s.receivedSig = int(syscall.SIGINT)
-			s.stateMu.Unlock()
-			return true
-		}
-		return false
+		return s.stopRequested || sigGuard.Poll()
 	}
 
 	defer func() {
@@ -197,23 +163,23 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			break
 		}
 
-		if len(s.infraHeap) > 0 && s.infraHeap[0].TargetWallOffsetSec <= wallElapsed {
-			var deferredInfra []mkInfraEntry
+		if s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= wallElapsed {
+			var deferredInfra []mkHeapEntry[ScheduledInfraEvent]
 			ranAny := false
-			for !checkSig() && len(s.infraHeap) > 0 && s.infraHeap[0].TargetWallOffsetSec <= wallElapsed {
-				ent := heap.Pop(&s.infraHeap).(mkInfraEntry)
+			for !checkSig() && s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= wallElapsed {
+				ent := s.infraHeap.PopItem()
 				resched, err := s.executeInfraEvent(ctx, ent.ClusterKey, ent.Event, wallElapsed)
 				if err != nil {
 					return ReplayResult{}, s.nodeTimelines, err
 				}
 				if resched != nil {
-					deferredInfra = append(deferredInfra, mkInfraEntry{TargetWallOffsetSec: resched.TargetWallOffsetSec, ClusterKey: ent.ClusterKey, Seq: ent.Seq, Event: *resched})
+					deferredInfra = append(deferredInfra, mkHeapEntry[ScheduledInfraEvent]{TargetWallOffsetSec: resched.TargetWallOffsetSec, ClusterKey: ent.ClusterKey, Seq: ent.Seq, Event: *resched})
 				} else {
 					ranAny = true
 				}
 			}
 			for _, d := range deferredInfra {
-				heap.Push(&s.infraHeap, d)
+				s.infraHeap.PushItem(d)
 			}
 			if ranAny {
 				continue
@@ -228,15 +194,15 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			continue
 		}
 
-		if len(s.deleteHeap) > 0 && s.deleteHeap[0].TargetWallOffsetSec <= wallElapsed+1e-9 {
+		if s.deleteHeap.Len() > 0 && s.deleteHeap.Peek().TargetWallOffsetSec <= wallElapsed+1e-9 {
 			var overdue map[mkIncKey]float64
 			if s.hasPendingCreates() {
 				overdue = s.overdueCreateTSByKey(wallElapsed)
 			}
-			var heldDels []mkDeleteEntry
+			var heldDels []mkHeapEntry[ScheduledWorkflowDeletion]
 			ranDel := false
-			for !checkSig() && len(s.deleteHeap) > 0 && s.deleteHeap[0].TargetWallOffsetSec <= wallElapsed+1e-9 {
-				ent := heap.Pop(&s.deleteHeap).(mkDeleteEntry)
+			for !checkSig() && s.deleteHeap.Len() > 0 && s.deleteHeap.Peek().TargetWallOffsetSec <= wallElapsed+1e-9 {
+				ent := s.deleteHeap.PopItem()
 				if deleteHeldBehindMKCreate(ent.ClusterKey, ent.Event, overdue) {
 					heldDels = append(heldDels, ent)
 					continue
@@ -248,7 +214,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 				break
 			}
 			for _, hd := range heldDels {
-				heap.Push(&s.deleteHeap, hd)
+				s.deleteHeap.PushItem(hd)
 			}
 			if ranDel {
 				continue
@@ -256,7 +222,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		}
 
 		earliestDelByCluster := make(map[string]float64)
-		for _, de := range s.deleteHeap {
+		for _, de := range s.deleteHeap.Items() {
 			if de.TargetWallOffsetSec <= wallElapsed+1e-9 {
 				if prev, ok := earliestDelByCluster[de.ClusterKey]; !ok || de.TargetWallOffsetSec < prev {
 					earliestDelByCluster[de.ClusterKey] = de.TargetWallOffsetSec
@@ -267,14 +233,14 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		ranCreate := false
 		for _, key := range sortedMapKeys(s.createHeaps) {
 			h := s.createHeaps[key]
-			if len(*h) == 0 || wallElapsed < s.fifoGateByCluster[key] {
+			if h.Len() == 0 || wallElapsed < s.fifoGateByCluster[key] {
 				continue
 			}
 			delCutoff, hasDelCutoff := earliestDelByCluster[key]
 			cancelled := s.cancelledUnsubmitted[key]
 			var batch []ScheduledWorkflow
-			for len(*h) > 0 {
-				top := (*h)[0].TargetWallOffsetSec
+			for h.Len() > 0 {
+				top := h.Peek().TargetWallOffsetSec
 				if hasDelCutoff {
 					if top >= delCutoff-1e-9 {
 						break
@@ -282,7 +248,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 				} else if top > wallElapsed+1e-9 {
 					break
 				}
-				item := heap.Pop(h).(ScheduledWorkflow)
+				item := h.PopItem()
 				if cancelled[OwnerKey{Namespace: item.Namespace, Kind: item.ObjectKind, Name: item.Name, IncarnationIndex: item.IncarnationIndex}] {
 					continue
 				}
@@ -304,7 +270,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 
 		now := time.Now()
 		hasOnlineDefDel := s.hasOnlineDeferredDeletes()
-		allSubmitted := !s.hasPendingCreates() && len(s.deleteHeap) == 0 && !hasOnlineDefDel
+		allSubmitted := !s.hasPendingCreates() && s.deleteHeap.Len() == 0 && !hasOnlineDefDel
 		hasSubmittedAny := false
 		for _, prog := range s.progress {
 			if len(prog.Submitted) > 0 {
@@ -332,7 +298,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			}
 
 			if allSubmitted && !s.hasInFlightOutages() && !s.hasOnlineDeferredDeletes() &&
-				(!s.waitForCompletion || (len(s.infraHeap) == 0 && s.allWorkloadsFinished())) {
+				(!s.waitForCompletion || (s.infraHeap.Len() == 0 && s.allWorkloadsFinished())) {
 				if !s.waitForCompletion {
 					if !dueStatus {
 						s.printStatus(ctx, "")
@@ -379,19 +345,19 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			wake = math.Min(wake, nextPollAt.Sub(now).Seconds())
 		}
 		for key, h := range s.createHeaps {
-			if len(*h) > 0 {
-				wake = math.Min(wake, math.Max((*h)[0].TargetWallOffsetSec, s.fifoGateByCluster[key])-wallElapsed)
+			if h.Len() > 0 {
+				wake = math.Min(wake, math.Max(h.Peek().TargetWallOffsetSec, s.fifoGateByCluster[key])-wallElapsed)
 			}
 		}
-		if len(s.infraHeap) > 0 {
-			wake = math.Min(wake, s.infraHeap[0].TargetWallOffsetSec-wallElapsed)
+		if s.infraHeap.Len() > 0 {
+			wake = math.Min(wake, s.infraHeap.Peek().TargetWallOffsetSec-wallElapsed)
 		}
-		if len(s.deleteHeap) > 0 {
+		if s.deleteHeap.Len() > 0 {
 			var overdue map[mkIncKey]float64
 			if s.hasPendingCreates() {
 				overdue = s.overdueCreateTSByKey(wallElapsed)
 			}
-			for _, de := range s.deleteHeap {
+			for _, de := range s.deleteHeap.Items() {
 				if !deleteHeldBehindMKCreate(de.ClusterKey, de.Event, overdue) {
 					wake = math.Min(wake, de.TargetWallOffsetSec-wallElapsed)
 				}
@@ -405,26 +371,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			}
 		}
 		sleepDur := time.Duration(math.Min(math.Max(0.01, wake), 1.0) * float64(time.Second))
-		timer := time.NewTimer(sleepDur)
-		select {
-		case <-timer.C:
-		case sig := <-sigCh:
-			timer.Stop()
-			s.stateMu.Lock()
-			s.stopRequested = true
-			if sn, ok := sig.(syscall.Signal); ok {
-				s.receivedSig = int(sn)
-			} else {
-				s.receivedSig = int(syscall.SIGINT)
-			}
-			s.stateMu.Unlock()
-		case <-ctx.Done():
-			timer.Stop()
-			s.stateMu.Lock()
-			s.stopRequested = true
-			s.receivedSig = int(syscall.SIGINT)
-			s.stateMu.Unlock()
-		}
+		sigGuard.Sleep(sleepDur)
 	}
 
 	if s.skippedCount > 0 && s.out != nil {

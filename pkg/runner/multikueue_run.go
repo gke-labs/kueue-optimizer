@@ -120,55 +120,8 @@ func resolveMultiKueueChamberAddressOpts(opts TestrunnerOptions) (PlanMultiKueue
 	}, nil
 }
 
-func parseDurationFlag(raw, flagName string, defaultVal float64, allowZero bool) (float64, error) {
-	if strings.TrimSpace(raw) == "" {
-		return defaultVal, nil
-	}
-	parsed, ok, err := schema.ParseDurationSeconds(raw)
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", flagName, err)
-	}
-	if !ok {
-		return defaultVal, nil
-	}
-	if parsed < 0 || (!allowZero && parsed <= 0) {
-		op := "> 0"
-		if allowZero {
-			op = ">= 0"
-		}
-		return 0, fmt.Errorf("%s must be %s (got %q)", flagName, op, raw)
-	}
-	return parsed, nil
-}
-
 func planMultiKueueRun(opts TestrunnerOptions, errOut io.Writer) (*multiKueueRunPlan, error) {
-	var maxRunSeconds *float64
-	if strings.TrimSpace(opts.Duration) != "" {
-		d, ok, err := schema.ParseDurationSeconds(opts.Duration)
-		if err != nil {
-			return nil, fmt.Errorf("--duration: %w", err)
-		}
-		if ok {
-			maxRunSeconds = &d
-		}
-	}
-	statusIntervalSec, err := parseDurationFlag(opts.StatusInterval, "--status-interval", 3.0, false)
-	if err != nil {
-		return nil, err
-	}
-	minPodDur, err := parseDurationFlag(opts.MinPodDuration, "--min-pod-duration", 0.1, false)
-	if err != nil {
-		return nil, err
-	}
-	infPodDur, err := parseDurationFlag(opts.InfinitePodDuration, "--infinite-pod-duration", DefaultInfinitePodDurationSec, false)
-	if err != nil {
-		return nil, err
-	}
-	defExecSec, err := parseDurationFlag(opts.DefaultExecSeconds, "--default-exec-seconds", schema.DefaultFallbackExecSec, false)
-	if err != nil {
-		return nil, err
-	}
-	initWin, err := parseDurationFlag(opts.InitialWindow, "--initial-window", 1.0, true)
+	common, err := parseCommonRunFlags(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -177,43 +130,24 @@ func planMultiKueueRun(opts TestrunnerOptions, errOut io.Writer) (*multiKueueRun
 		return nil, err
 	}
 
-	var normQS string
-	if strings.TrimSpace(opts.QueueingMode) != "" {
-		normQS, err = schema.NormalizeQueueingStrategy(opts.QueueingMode)
-		if err != nil {
-			return nil, err
-		}
-	}
-	var intrOverride *schema.InterruptedDurationOverride
-	if strings.TrimSpace(opts.InterruptedDurationOverride) != "" {
-		intrOverride, err = schema.ParseInterruptedDurationOverride(opts.InterruptedDurationOverride)
-		if err != nil {
-			return nil, err
-		}
-	}
-	infraNS := strings.TrimSpace(opts.InfraPodsNamespace)
-	if infraNS == "" {
-		infraNS = schema.DefaultInfraPodsNamespace
-	}
-
 	mkBundle, err := LoadMultiKueueScenarioBundle(opts.ScenarioDir, LoadMultiKueueOptions{
 		NamespacePrefix:                 addrOpts.NamespacePrefix,
 		BasePort:                        addrOpts.BasePort,
 		BasePrometheusPort:              addrOpts.BasePrometheusPort,
 		BaseRegistryPort:                addrOpts.BaseRegistryPort,
 		Speedup:                         opts.Speedup,
-		MinPodDurationSec:               minPodDur,
-		InfinitePodDurationSec:          infPodDur,
-		DefaultExecSec:                  defExecSec,
-		InitialWindowSec:                &initWin,
+		MinPodDurationSec:               common.MinPodDurationSec,
+		InfinitePodDurationSec:          common.InfinitePodDurationSec,
+		DefaultExecSec:                  common.DefaultExecSec,
+		InitialWindowSec:                &common.InitialWindowSec,
 		SkipInitialOffset:               opts.SkipInitialOffset,
 		PauseImageOverride:              opts.PauseImage,
 		OverrideWorkloadNamespace:       strings.TrimSpace(opts.WorkloadNamespace),
-		OverrideQueueingStrategy:        normQS,
+		OverrideQueueingStrategy:        common.OverrideQueueingStrategy,
 		OverrideCQFairSharingPreemption: opts.CQFairSharingPreemption,
-		InfraPodsNamespace:              infraNS,
+		InfraPodsNamespace:              common.InfraPodsNamespace,
 		InterruptedDurationMultiplier:   opts.InterruptedDurationMultiplier,
-		InterruptedDurationOverride:     intrOverride,
+		InterruptedDurationOverride:     common.InterruptedDurationOverride,
 		MissingDurationPolicy:           opts.MissingDurationPolicy,
 		ErrOut:                          errOut,
 	})
@@ -237,24 +171,17 @@ func planMultiKueueRun(opts TestrunnerOptions, errOut io.Writer) (*multiKueueRun
 		)
 	}
 
-	scrapeInterval := schema.NormalizeScrapeInterval(opts.ScrapeInterval)
-	var autoScrapePlanned *float64
-	if !opts.SkipChamberDeploy && !ScrapeIntervalExplicitlySet(opts.RawArgv, nil) {
+	scrapeInterval, autoScrapePlanned := resolveAutoScrapeInterval(opts, func() float64 {
 		var allBundles []*ScenarioBundle
 		for _, nb := range mkBundle.ClusterBundles() {
 			allBundles = append(allBundles, nb.Bundle)
 		}
-		plannedSec := PlannedMultiKueueReplaySeconds(allBundles, opts.Speedup, maxRunSeconds)
-		chosen := DefaultScrapeInterval(plannedSec, scrapeInterval)
-		if chosen != scrapeInterval {
-			scrapeInterval = chosen
-			autoScrapePlanned = &plannedSec
-		}
-	}
+		return PlannedMultiKueueReplaySeconds(allBundles, opts.Speedup, common.MaxRunSeconds)
+	})
 
 	ctrlConfigs := make(map[string]*ResolvedChamberControllerConfig, 1+len(mkBundle.WorkerOrder))
 	for _, nb := range mkBundle.ClusterBundles() {
-		cfg, err := ResolveChamberControllerConfig(opts, nb.Bundle.KueueConfiguration, maxRunSeconds, nb.ClusterKey == ManagementClusterKey)
+		cfg, err := ResolveChamberControllerConfig(opts, nb.Bundle.KueueConfiguration, common.MaxRunSeconds, nb.ClusterKey == ManagementClusterKey)
 		if err != nil {
 			return nil, err
 		}
@@ -263,8 +190,8 @@ func planMultiKueueRun(opts TestrunnerOptions, errOut io.Writer) (*multiKueueRun
 
 	return &multiKueueRunPlan{
 		MKBundle:             mkBundle,
-		MaxRunSeconds:        maxRunSeconds,
-		StatusIntervalSec:    statusIntervalSec,
+		MaxRunSeconds:        common.MaxRunSeconds,
+		StatusIntervalSec:    common.StatusIntervalSec,
 		ControllerConfigs:    ctrlConfigs,
 		AutoScrapePlannedSec: autoScrapePlanned,
 		ScrapeInterval:       scrapeInterval,
@@ -300,12 +227,8 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 			return 1, nil, err
 		}
 	}
-	if plan.AutoScrapePlannedSec != nil && out != nil {
-		fmt.Fprintf(
-			out,
-			"==> Prometheus scrape interval: %s (auto-selected: the MultiKueue replay is planned to last %.0fs, which is at most %.0fs; pass --scrape-interval to override)\n",
-			plan.ScrapeInterval, *plan.AutoScrapePlannedSec, ShortRunMaxPlannedSec,
-		)
+	if out != nil {
+		announceAutoScrape(out, plan.ScrapeInterval, plan.AutoScrapePlannedSec, true)
 	}
 
 	mkBundle := plan.MKBundle
@@ -386,7 +309,7 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 	runErr := func() error {
 		defer func() {
 			if t0State != nil {
-				if rErr := RestorePodCompleteStages(context.Background(), federation, t0State); rErr != nil && errOut != nil {
+				if rErr := ReleaseT0PodCompletionHold(context.Background(), federation, t0State); rErr != nil && errOut != nil {
 					fmt.Fprintf(errOut, "WARNING: could not release t0 holds / restore stages: %v\n", rErr)
 				}
 			}

@@ -16,7 +16,6 @@ package main
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -291,10 +290,7 @@ func TestInfraScrapeAndPodWatchEvents(t *testing.T) {
 	// Simulate watch deletion of the running pod.
 	scraper.handlePodWatchEvent(watch.Deleted, runningPod)
 
-	rawInfra, err := os.ReadFile(scraper.cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("read infra.json: %v", err)
-	}
+	rawInfra := mustReadFile(t, scraper.cfg.InfraFile)
 	events := readJSONLines[map[string]any](t, rawInfra)
 
 	if len(events) != 11 {
@@ -415,14 +411,7 @@ func TestInfraScrapeAndPodWatchEvents(t *testing.T) {
 }
 
 func TestCanonicalDigestIgnoresResourceVersion(t *testing.T) {
-	nodeV1 := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "kwok-node-0",
-			ResourceVersion: "100",
-			Labels:          map[string]string{"role": "worker"},
-		},
-		Spec: corev1.NodeSpec{PodCIDR: "10.0.0.0/24"},
-	}
+	nodeV1 := testNode("kwok-node-0", withNodeRV("100"), withNodeLabels(map[string]string{"role": "worker"}), func(n *corev1.Node) { n.Spec.PodCIDR = "10.0.0.0/24" })
 	nodeV2 := nodeV1.DeepCopy()
 	nodeV2.ResourceVersion = "205"
 
@@ -541,10 +530,7 @@ func TestCohortScrapeLifecycle(t *testing.T) {
 	}
 	scraper.ScrapeOnce(ctx)
 
-	rawInfra, err := os.ReadFile(scraper.cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("read infra.json: %v", err)
-	}
+	rawInfra := mustReadFile(t, scraper.cfg.InfraFile)
 	events := readJSONLines[InfraEvent](t, rawInfra)
 	if len(events) != 3 {
 		t.Fatalf("expected 3 Cohort lifecycle events (New, Update, Deleted), got %d:\n%s", len(events), string(rawInfra))
@@ -607,20 +593,14 @@ func TestCohortScrapeLifecycle(t *testing.T) {
 }
 
 func TestCohortScrapeMissingCRD(t *testing.T) {
-	cqOnlyClient := kueuefake.NewSimpleClientset(&kueuev1beta2.ClusterQueue{
-		ObjectMeta: metav1.ObjectMeta{Name: "ai-lab-cq"},
-	})
+	cqOnlyClient := kueuefake.NewSimpleClientset(testCQ("ai-lab-cq"))
 	cqOnlyClient.PrependReactor("list", "cohorts", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "cohorts"}, "")
 	})
 	scraper := newTestScraper(t, Config{}, nil, cqOnlyClient, nil)
 	scraper.ScrapeOnce(context.Background())
 
-	rawMissing, err := os.ReadFile(scraper.cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("read missing-CRD infra.json: %v", err)
-	}
-	missingEvents := readJSONLines[InfraEvent](t, rawMissing)
+	missingEvents := readInfraEvents(t, scraper)
 	if len(missingEvents) != 1 {
 		t.Fatalf("expected 1 ClusterQueue event when Cohort CRD is absent, got %d", len(missingEvents))
 	}
@@ -634,30 +614,19 @@ func TestNodeWatchRealTimeFailureRecoveryDeletionAndHeartbeatSuppression(t *test
 	scraper := newTestScraper(t, Config{}, nil, nil, nil)
 	t0 := time.Date(2026, 11, 22, 1, 0, 0, 0, time.UTC)
 
-	makeNode := func(name string, ready corev1.ConditionStatus, hb time.Time, trans time.Time, taints []corev1.Taint) *corev1.Node {
-		return &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            name,
-				ResourceVersion: hb.Format(time.RFC3339Nano),
-				Labels: map[string]string{
-					"kubernetes.io/hostname": name,
-				},
+	makeNode := func(name string, ready corev1.ConditionStatus, hb, trans time.Time, taints []corev1.Taint) *corev1.Node {
+		return testNode(name,
+			withNodeRV(hb.Format(time.RFC3339Nano)),
+			withNodeLabels(map[string]string{"kubernetes.io/hostname": name}),
+			withNodePhase(corev1.NodeRunning),
+			withNodeTaints(taints...),
+			func(n *corev1.Node) {
+				n.Status.Conditions = []corev1.NodeCondition{{
+					Type: corev1.NodeReady, Status: ready,
+					LastHeartbeatTime: metav1.NewTime(hb), LastTransitionTime: metav1.NewTime(trans),
+				}}
 			},
-			Spec: corev1.NodeSpec{
-				Taints: taints,
-			},
-			Status: corev1.NodeStatus{
-				Phase: corev1.NodeRunning,
-				Conditions: []corev1.NodeCondition{
-					{
-						Type:               corev1.NodeReady,
-						Status:             ready,
-						LastHeartbeatTime:  metav1.NewTime(hb),
-						LastTransitionTime: metav1.NewTime(trans),
-					},
-				},
-			},
-		}
+		)
 	}
 
 	// 1. Initial Added -> EventNew
@@ -682,14 +651,10 @@ func TestNodeWatchRealTimeFailureRecoveryDeletionAndHeartbeatSuppression(t *test
 	scraper.handleNodeWatchEventAt(watch.Deleted, n0Recovered, t0.Add(35*time.Second))
 
 	_ = scraper.infraLog.Sync()
-	rawInfra, err := os.ReadFile(scraper.cfg.InfraFile)
-	if err != nil {
-		t.Fatalf("read infra.json: %v", err)
-	}
-	evs := readJSONLines[InfraEvent](t, rawInfra)
+	evs := readInfraEvents(t, scraper)
 	wantTypes := []EventType{EventNew, EventUpdate, EventUpdate, EventDeleted}
 	if len(evs) != len(wantTypes) {
-		t.Fatalf("expected %d Node events (heartbeat suppressed), got %d:\n%s", len(wantTypes), len(evs), string(rawInfra))
+		t.Fatalf("expected %d Node events (heartbeat suppressed), got %d: %+v", len(wantTypes), len(evs), evs)
 	}
 	for i, wt := range wantTypes {
 		if evs[i].EventType != wt {

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -26,9 +27,9 @@ import (
 func CollectKnownParentWorkflows(workflowEvents []map[string]any, overrideWorkloadNamespace string) map[OwnerKindNameKey]bool {
 	knownParents := make(map[OwnerKindNameKey]bool)
 	for _, ev := range workflowEvents {
-		pl := asMap(ev["payload"])
-		obj := asMap(pl["object"])
-		meta := asMap(obj["metadata"])
+		pl := AsMap(ev["payload"])
+		obj := AsMap(pl["object"])
+		meta := AsMap(obj["metadata"])
 		kind := asString(pl["objectKind"])
 		if kind == "" {
 			kind = asString(obj["kind"])
@@ -61,9 +62,9 @@ func IsChildWorkflowOwnedByTrackedParent(
 	objectKind, namespace string,
 	knownParents map[OwnerKindNameKey]bool,
 ) (bool, string) {
-	meta := asMap(obj["metadata"])
-	labels := asMap(meta["labels"])
-	annotations := asMap(meta["annotations"])
+	meta := AsMap(obj["metadata"])
+	labels := AsMap(meta["labels"])
+	annotations := AsMap(meta["annotations"])
 
 	jsName := asString(labels["jobset.sigs.k8s.io/jobset-name"])
 	if jsName == "" {
@@ -75,20 +76,14 @@ func IsChildWorkflowOwnedByTrackedParent(
 		}
 	}
 
-	if refs, ok := asAnySlice(meta["ownerReferences"]); ok {
-		for _, item := range refs {
-			ref := asMap(item)
-			if ref == nil {
-				continue
+	for _, ref := range SliceOfMaps(meta["ownerReferences"]) {
+		refKind := asString(ref["kind"])
+		refName := asString(ref["name"])
+		if refKind != "" && refName != "" && knownParents[OwnerKindNameKey{Namespace: namespace, Kind: refKind, Name: refName}] {
+			if refKind == "JobSet" {
+				return true, refName
 			}
-			refKind := asString(ref["kind"])
-			refName := asString(ref["name"])
-			if refKind != "" && refName != "" && knownParents[OwnerKindNameKey{Namespace: namespace, Kind: refKind, Name: refName}] {
-				if refKind == "JobSet" {
-					return true, refName
-				}
-				return true, ""
-			}
+			return true, ""
 		}
 	}
 
@@ -115,12 +110,12 @@ func CollectNotAdmittedWorkflowAdmitEpochs(
 			return nil, err
 		}
 		wlState := asString(ev["workloadState"])
-		pl := asMap(ev["payload"])
-		rawObj := asMap(pl["object"])
+		pl := AsMap(ev["payload"])
+		rawObj := AsMap(pl["object"])
 		if rawObj == nil {
 			continue
 		}
-		meta := asMap(rawObj["metadata"])
+		meta := AsMap(rawObj["metadata"])
 		kind := asString(pl["objectKind"])
 		if kind == "" {
 			kind = asString(rawObj["kind"])
@@ -146,7 +141,7 @@ func CollectNotAdmittedWorkflowAdmitEpochs(
 			continue
 		}
 		if wlState == "" {
-			spec := asMap(rawObj["spec"])
+			spec := AsMap(rawObj["spec"])
 			if suspend, ok := spec["suspend"].(bool); ok && suspend {
 				wlState = "NotAdmitted"
 			} else {
@@ -384,7 +379,7 @@ func BuildTopologyAssignment(
 	var counts []int64
 	for _, nodeName := range validPlacements {
 		nd := nodesByName[nodeName]
-		labels := asMap(asMap(nd["metadata"])["labels"])
+		labels := MetaLabels(nd)
 		vals := make([]string, 0, len(effLevels))
 		for _, lk := range effLevels {
 			if lk == "kubernetes.io/hostname" {
@@ -466,4 +461,114 @@ func BuildTopologyAssignment(
 			},
 		},
 	}
+}
+
+// IsNonAccelResource reports whether resourceKey is a standard non-accelerator resource
+// (cpu, memory, pods, ephemeral-storage, or hugepages-*).
+func IsNonAccelResource(resourceKey string) bool {
+	return resourceKey == "cpu" ||
+		resourceKey == "memory" ||
+		resourceKey == "pods" ||
+		resourceKey == "ephemeral-storage" ||
+		strings.HasPrefix(resourceKey, "hugepages-")
+}
+
+// ParseResourceQuantityMap parses a raw Kubernetes resource mapping (e.g. Node allocatable/capacity
+// or pod resourceRequest) into base numeric units via ParseK8sQuantity, retaining positive entries.
+func ParseResourceQuantityMap(raw map[string]any) map[string]float64 {
+	if len(raw) == 0 {
+		return map[string]float64{}
+	}
+	out := make(map[string]float64, len(raw))
+	for rk, rv := range raw {
+		if q := ParseK8sQuantity(rv, rk); q > 0.0 {
+			out[rk] = q
+		}
+	}
+	return out
+}
+
+func formatCanonicalProfile(req map[string]float64, skip func(string) bool) string {
+	if len(req) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, rk := range SortedKeys(req) {
+		if skip(rk) {
+			continue
+		}
+		raw := req[rk]
+		if math.IsNaN(raw) || math.IsInf(raw, 0) {
+			continue
+		}
+		val := math.RoundToEven(raw*1e6) / 1e6
+		if val > 0.0 {
+			fmt.Fprintf(&b, "%d:%s=%.6f;", len(rk), rk, val)
+		}
+	}
+	return b.String()
+}
+
+// CanonicalResourceProfile returns a collision-free canonical profile key for positive
+// resource requests in req (excluding "pods" and "ephemeral-storage"), rounded to 6 decimals.
+func CanonicalResourceProfile(req map[string]float64) string {
+	return formatCanonicalProfile(req, func(rk string) bool {
+		return rk == "pods" || rk == "ephemeral-storage"
+	})
+}
+
+// CanonicalAccelProfile returns a collision-free canonical profile key for positive
+// accelerator resource requests in req (excluding standard non-accelerator resources).
+func CanonicalAccelProfile(req map[string]float64) string {
+	return formatCanonicalProfile(req, IsNonAccelResource)
+}
+
+var podExecTimeAnnotationKeys = []string{
+	"kueue-optimizer.gke.io/pod-execution-time-seconds",
+	"kueue-optimizer.gke.io/real-duration-sec",
+}
+
+// ExtractExistingPodExecSeconds returns the first positive execution duration (in seconds)
+// annotated on obj's top-level metadata or any of its extracted pod templates.
+func ExtractExistingPodExecSeconds(obj map[string]any) (float64, bool) {
+	if obj == nil {
+		return 0, false
+	}
+	if top, ok := ParsePositiveDurationAnnotation(MetaAnnotations(obj), podExecTimeAnnotationKeys...); ok {
+		return top, true
+	}
+	for _, tpl := range IterWorkflowPodTemplates(obj, "") {
+		tplAnn := MetaAnnotations(tpl.Template)
+		if val, ok := ParsePositiveDurationAnnotation(tplAnn, podExecTimeAnnotationKeys...); ok {
+			return val, true
+		}
+	}
+	return 0, false
+}
+
+// ExtractWorkflowTrueDurationAndMultiplier extracts optional true-execution-time and
+// missing-duration-multiplier (> 1.0) hints from obj.metadata.annotations.
+func ExtractWorkflowTrueDurationAndMultiplier(obj map[string]any) (trueDurSec *float64, missingMult *float64) {
+	ann := MetaAnnotations(obj)
+	if ann == nil {
+		return nil, nil
+	}
+	if td, ok := ParsePositiveDurationAnnotation(
+		ann,
+		"kueue-optimizer.gke.io/true-execution-time-seconds",
+		"kueue-optimizer.gke.io/expected-execution-time-seconds",
+	); ok {
+		trueDurSec = &td
+	}
+	if rawMult, ok := ann["kueue-optimizer.gke.io/missing-duration-multiplier"]; ok && rawMult != nil {
+		if f, ok := AsFloat64(rawMult); ok && f > 1.0 {
+			missingMult = &f
+		} else if s, ok := rawMult.(string); ok {
+			if mv, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil &&
+				!math.IsNaN(mv) && !math.IsInf(mv, 0) && mv > 1.0 {
+				missingMult = &mv
+			}
+		}
+	}
+	return trueDurSec, missingMult
 }

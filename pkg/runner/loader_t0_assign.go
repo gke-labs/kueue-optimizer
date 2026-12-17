@@ -74,16 +74,7 @@ func resolveCQAndLQForCandidate(
 		}
 	}
 
-	sortedLQKeys := make([]schema.NamespaceNameKey, 0, len(pi.LQsByKey))
-	for k := range pi.LQsByKey {
-		sortedLQKeys = append(sortedLQKeys, k)
-	}
-	sort.Slice(sortedLQKeys, func(i, j int) bool {
-		if sortedLQKeys[i].Namespace != sortedLQKeys[j].Namespace {
-			return sortedLQKeys[i].Namespace < sortedLQKeys[j].Namespace
-		}
-		return sortedLQKeys[i].Name < sortedLQKeys[j].Name
-	})
+	sortedLQKeys := sortedNSNameKeys(pi.LQsByKey)
 
 	if lqName == "" && cqName != "" {
 		for _, k := range sortedLQKeys {
@@ -151,31 +142,7 @@ func resolvePodSetAssignmentForGroup(
 	psHint string,
 	groupIndex, totalGroups int,
 ) (map[string]any, bool) {
-	cqRGs := asSlice(asMap(cqDoc["spec"])["resourceGroups"])
-	coveredToFlavors := map[string][]string{}
-	var allCQFlavors []string
-	seenAllFlv := map[string]bool{}
-	for _, rgItem := range cqRGs {
-		rg := asMap(rgItem)
-		if rg == nil {
-			continue
-		}
-		var flvs []string
-		for _, fItem := range asSlice(rg["flavors"]) {
-			if fm := asMap(fItem); fm != nil {
-				if fn := asString(fm["name"]); fn != "" {
-					flvs = append(flvs, fn)
-					if !seenAllFlv[fn] {
-						seenAllFlv[fn] = true
-						allCQFlavors = append(allCQFlavors, fn)
-					}
-				}
-			}
-		}
-		for _, cr := range asSlice(rg["coveredResources"]) {
-			coveredToFlavors[asString(cr)] = flvs
-		}
-	}
+	coveredToFlavors, allCQFlavors := extractCQResourceGroupFlavors(cqDoc)
 
 	firstPlaced := ""
 	for _, p := range placements {
@@ -189,32 +156,7 @@ func resolvePodSetAssignmentForGroup(
 		sampleNode = pi.NodesByName[firstPlaced]
 	}
 
-	pickFlavor := func(candidates []string) string {
-		for _, fn := range candidates {
-			if nodeMatchesFlavor(sampleNode, pi.FlavorsByName[fn]) {
-				return fn
-			}
-		}
-		if len(candidates) > 0 {
-			return candidates[0]
-		}
-		return "default-flavor"
-	}
-
-	var targetResources []string
-	for rk := range reqs {
-		if _, ok := coveredToFlavors[rk]; ok {
-			targetResources = append(targetResources, rk)
-		}
-	}
-	if len(targetResources) == 0 {
-		for rk := range reqs {
-			if rk != "ephemeral-storage" {
-				targetResources = append(targetResources, rk)
-			}
-		}
-	}
-	sort.Strings(targetResources)
+	targetResources := selectTargetResources(reqs, coveredToFlavors, false)
 
 	validPSAFlavors := func(sPSA map[string]any) map[string]string {
 		out := map[string]string{}
@@ -303,50 +245,16 @@ func resolvePodSetAssignmentForGroup(
 		}
 	}
 
-	flavorsMap := map[string]any{}
-	resourceUsage := map[string]any{}
-	assignedTASTopology := ""
-
-	for _, rk := range targetResources {
-		flvName := scrapedFlavors[rk]
-		if flvName == "" {
-			cands := coveredToFlavors[rk]
-			if len(cands) == 0 {
-				cands = allCQFlavors
-			}
-			flvName = pickFlavor(cands)
-		}
-		flavorsMap[rk] = flvName
-		rawQty := reqs[rk]
-		if rawQty == "" {
-			rawQty = "0"
-		}
-		resourceUsage[rk] = schema.MultiplyK8sQuantityExact(rawQty, count, rk)
-		if flvDoc := pi.FlavorsByName[flvName]; flvDoc != nil {
-			if topoRef := asString(asMap(flvDoc["spec"])["topologyName"]); topoRef != "" && assignedTASTopology == "" {
-				assignedTASTopology = topoRef
-			}
-		}
-	}
-
-	psa := map[string]any{
-		"name":          roleHash,
-		"count":         count,
-		"flavors":       flavorsMap,
-		"resourceUsage": resourceUsage,
-	}
-
+	entry := buildPodSetAssignmentEntry(
+		roleHash, count, targetResources, reqs,
+		coveredToFlavors, allCQFlavors, pi.FlavorsByName, sampleNode, nil,
+		func(rk string, _ []string) string { return scrapedFlavors[rk] },
+	)
+	psa := entry.PSA
 	usesTAS := false
-	if assignedTASTopology != "" {
-		if topoDoc, ok := pi.TopologiesByName[assignedTASTopology]; ok {
-			var topoLevels []string
-			for _, lvItem := range asSlice(asMap(topoDoc["spec"])["levels"]) {
-				if lv := asMap(lvItem); lv != nil {
-					if nl := asString(lv["nodeLabel"]); nl != "" {
-						topoLevels = append(topoLevels, nl)
-					}
-				}
-			}
+	if entry.TASTopology != "" {
+		if topoDoc, ok := pi.TopologiesByName[entry.TASTopology]; ok {
+			topoLevels := extractTopologyLevels(topoDoc)
 			var validPlacements []string
 			for _, p := range placements {
 				ep := p
@@ -369,12 +277,8 @@ func resolvePodSetAssignmentForGroup(
 }
 
 func firstCQFlavorDoc(cqDoc map[string]any, pi *parsedInfra) map[string]any {
-	for _, rgItem := range asSlice(asMap(cqDoc["spec"])["resourceGroups"]) {
-		for _, flvItem := range asSlice(asMap(rgItem)["flavors"]) {
-			if fn := asString(asMap(flvItem)["name"]); fn != "" {
-				return pi.FlavorsByName[fn]
-			}
-		}
+	if _, all := extractCQResourceGroupFlavors(cqDoc); len(all) > 0 {
+		return pi.FlavorsByName[all[0]]
 	}
 	return nil
 }
@@ -600,7 +504,7 @@ func resolveT0PodEndEpoch(
 		}
 	}
 	if allowAnnotationFallback && effDelEp == nil && len(cand.RawObj) > 0 {
-		if existingAnnDur, ok := extractExistingPodExecSeconds(cand.RawObj); ok && existingAnnDur > 0 {
+		if existingAnnDur, ok := schema.ExtractExistingPodExecSeconds(cand.RawObj); ok && existingAnnDur > 0 {
 			v := opts.EffectiveStartEpoch + existingAnnDur
 			effDelEp = &v
 		}

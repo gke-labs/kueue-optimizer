@@ -574,38 +574,33 @@ func LoadMultiKueueScenarioBundle(scenarioDir string, opts LoadMultiKueueOptions
 	}
 
 	primaryLQ := ""
-	for _, doc := range mgrBundle.PrereqAndQueueDocs {
-		if asString(doc["kind"]) == "LocalQueue" {
-			meta := asMap(doc["metadata"])
-			ns := asString(meta["namespace"])
-			if ns == "" {
-				ns = "default"
-			}
-			if ns == mgrBundle.PrimaryWorkloadNamespace {
-				primaryLQ = asString(meta["name"])
-				break
-			}
+	fallbackLQ := ""
+	for _, doc := range docsOfKind(mgrBundle, "LocalQueue") {
+		ns := schema.MetaNamespace(doc)
+		if ns == "" {
+			ns = "default"
+		}
+		name := schema.MetaName(doc)
+		if fallbackLQ == "" {
+			fallbackLQ = name
+		}
+		if ns == mgrBundle.PrimaryWorkloadNamespace {
+			primaryLQ = name
+			break
 		}
 	}
 	if primaryLQ == "" {
-		for _, doc := range mgrBundle.PrereqAndQueueDocs {
-			if asString(doc["kind"]) == "LocalQueue" {
-				primaryLQ = asString(asMap(doc["metadata"])["name"])
-				break
-			}
-		}
+		primaryLQ = fallbackLQ
 	}
 	if primaryLQ == "" {
 		primaryLQ = "default-lq"
 	}
 
 	primaryRF := ""
-	for _, doc := range mgrBundle.PrereqAndQueueDocs {
-		if asString(doc["kind"]) == "ResourceFlavor" {
-			if name := asString(asMap(doc["metadata"])["name"]); name != "" {
-				primaryRF = name
-				break
-			}
+	for _, doc := range docsOfKind(mgrBundle, "ResourceFlavor") {
+		if name := schema.MetaName(doc); name != "" {
+			primaryRF = name
+			break
 		}
 	}
 	if primaryRF == "" {

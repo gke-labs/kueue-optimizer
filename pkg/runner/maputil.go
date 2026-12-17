@@ -17,62 +17,24 @@ package runner
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func deepCopyAny(v any) any {
-	switch tv := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(tv))
-		for k, val := range tv {
-			out[k] = deepCopyAny(val)
-		}
-		return out
-	case []any:
-		out := make([]any, len(tv))
-		for i, item := range tv {
-			out[i] = deepCopyAny(item)
-		}
-		return out
-	case map[string]string:
-		out := make(map[string]string, len(tv))
-		for k, val := range tv {
-			out[k] = val
-		}
-		return out
-	case []string:
-		out := make([]string, len(tv))
-		copy(out, tv)
-		return out
-	default:
-		return v
-	}
-}
+func deepCopyAny(v any) any { return schema.DeepCopy(v) }
 
-func deepCopyMap(m map[string]any) map[string]any {
-	if m == nil {
-		return nil
-	}
-	return deepCopyAny(m).(map[string]any)
-}
+func deepCopyMap(m map[string]any) map[string]any { return schema.DeepCopyMap(m) }
 
-func asMap(v any) map[string]any {
-	if m, ok := v.(map[string]any); ok {
-		return m
-	}
-	return nil
-}
+func asMap(v any) map[string]any { return schema.AsMap(v) }
 
-func asSlice(v any) []any {
-	if s, ok := v.([]any); ok {
-		return s
-	}
-	return nil
-}
+func asSlice(v any) []any { return schema.AsSlice(v) }
 
+// asString preserves runner's compact formatting for integral float64 values (<1e15 without ".0").
 func asString(v any) string {
 	if v == nil {
 		return ""
@@ -97,52 +59,23 @@ func asString(v any) string {
 }
 
 func asInt(v any, def int) int {
-	if v == nil {
-		return def
-	}
-	switch n := v.(type) {
-	case int:
+	if n, ok := schema.AsInt(v); ok {
 		return n
-	case int64:
-		return int(n)
-	case int32:
-		return int(n)
-	case float64:
-		if math.IsNaN(n) || math.IsInf(n, 0) {
-			return def
-		}
-		return int(n)
-	case json.Number:
-		if iv, err := n.Int64(); err == nil {
-			return int(iv)
-		}
-		if fv, err := n.Float64(); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
-			return int(fv)
-		}
-		return def
-	case string:
-		if iv, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+	}
+	if s, ok := v.(string); ok {
+		if iv, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
 			return iv
 		}
-		return def
-	default:
-		return def
 	}
+	return def
 }
 
 func asIntExact(v any) (int, bool) {
-	if v == nil {
-		return 0, false
-	}
 	switch n := v.(type) {
-	case bool:
+	case nil, bool:
 		return 0, false
-	case int:
-		return n, true
-	case int64:
-		return int(n), true
-	case int32:
-		return int(n), true
+	case int, int32, int64:
+		return schema.AsInt(n)
 	case float64:
 		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
 			return 0, false
@@ -162,43 +95,41 @@ func asIntExact(v any) (int, bool) {
 }
 
 func asBool(v any) bool {
-	if b, ok := v.(bool); ok {
-		return b
-	}
-	return false
+	b, _ := schema.AsBool(v)
+	return b
 }
 
 func copyStringAnyMap(m map[string]any) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = v
+	if len(m) == 0 {
+		return map[string]any{}
 	}
-	return out
+	return maps.Clone(m)
 }
 
 func copyStringMap(m map[string]string) map[string]string {
-	out := make(map[string]string, len(m))
-	for k, v := range m {
-		out[k] = v
+	if len(m) == 0 {
+		return map[string]string{}
 	}
-	return out
+	return maps.Clone(m)
 }
 
 func ensureMap(parent map[string]any, key string) map[string]any {
-	if m, ok := parent[key].(map[string]any); ok && m != nil {
-		return m
-	}
-	m := map[string]any{}
-	parent[key] = m
-	return m
+	return schema.EnsureMap(parent, key)
 }
 
-func sortedMapKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
+func sortedMapKeys[V any](m map[string]V) []string { return schema.SortedKeys(m) }
+
+func sortedNSNameKeys[V any](m map[schema.NamespaceNameKey]V) []schema.NamespaceNameKey {
+	keys := make([]schema.NamespaceNameKey, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.SortFunc(keys, func(a, b schema.NamespaceNameKey) int {
+		if c := strings.Compare(a.Namespace, b.Namespace); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
 	return keys
 }
 

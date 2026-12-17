@@ -43,36 +43,24 @@ func renderMultiKueueDryRun(stdout io.Writer, v *ValidatedMultiKueueDemo) error 
 			w.NodeCount, w.NodeCPU, w.NodeMemoryGB, w.TotalCPU(), w.TotalMemoryGB(),
 		)
 	}
-	_, _ = fmt.Fprintln(stdout, "# === Manager MultiKueue Resources (placeholder kubeconfigs rendered offline) ===")
-	_, _ = io.WriteString(stdout, schema.DocsToPrettyYAML(mgrMKDocs))
-	_, _ = fmt.Fprintln(stdout, "---")
-	_, _ = fmt.Fprintf(stdout, "# === Manager Queues (%s, totalQuota=%d CPU / %dGi RAM, AdmissionCheck='%s') ===\n", topo.QueueingStrategy, topo.TotalCPU(), topo.TotalMemoryGB(), topo.AdmissionCheckName)
-	_, _ = io.WriteString(stdout, schema.DocsToPrettyYAML(mgrQDocs))
 
 	firstW := topo.Workers[0]
 	wNodeDocs, wQDocs, err := chamber.BuildWorkerChamberManifests(topo, firstW, v.EnableFairSharing, nil)
 	if err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintln(stdout, "---")
-	_, _ = fmt.Fprintf(stdout, "# === Sample Worker '%s' Nodes (%dx %d CPU / %dGi RAM) ===\n", firstW.ClusterName, firstW.NodeCount, firstW.NodeCPU, firstW.NodeMemoryGB)
-	_, _ = io.WriteString(stdout, schema.DocsToPrettyYAML(wNodeDocs))
-	_, _ = fmt.Fprintln(stdout, "---")
-	_, _ = fmt.Fprintf(stdout, "# === Sample Worker '%s' Queues ===\n", firstW.ClusterName)
-	_, _ = io.WriteString(stdout, schema.DocsToPrettyYAML(wQDocs))
+
+	writeDryRunManifestSection(stdout, true, "Manager MultiKueue Resources (placeholder kubeconfigs rendered offline)", mgrMKDocs)
+	writeDryRunManifestSection(stdout, false, fmt.Sprintf("Manager Queues (%s, totalQuota=%d CPU / %dGi RAM, AdmissionCheck='%s')", topo.QueueingStrategy, topo.TotalCPU(), topo.TotalMemoryGB(), topo.AdmissionCheckName), mgrQDocs)
+	writeDryRunManifestSection(stdout, false, fmt.Sprintf("Sample Worker '%s' Nodes (%dx %d CPU / %dGi RAM)", firstW.ClusterName, firstW.NodeCount, firstW.NodeCPU, firstW.NodeMemoryGB), wNodeDocs)
+	writeDryRunManifestSection(stdout, false, fmt.Sprintf("Sample Worker '%s' Queues", firstW.ClusterName), wQDocs)
 
 	if !v.Options.SetupOnly && v.Options.JobSets > 0 {
 		jobsetDocs, totalPods, err := BuildDemoJobSetsForTopology(topo, v.Options)
 		if err != nil {
 			return err
 		}
-		_, _ = fmt.Fprintln(stdout, "---")
-		_, _ = fmt.Fprintf(
-			stdout,
-			"# === %d JobSets submitted to Manager (%d pods total, clamped to fit per-worker %d CPU / %dGi) ===\n",
-			v.Options.JobSets, totalPods, topo.MinWorkerCPU(), topo.MinWorkerMemoryGB(),
-		)
-		_, _ = io.WriteString(stdout, schema.DocsToPrettyYAML(jobsetDocs))
+		writeDryRunManifestSection(stdout, false, fmt.Sprintf("%d JobSets submitted to Manager (%d pods total, clamped to fit per-worker %d CPU / %dGi)", v.Options.JobSets, totalPods, topo.MinWorkerCPU(), topo.MinWorkerMemoryGB()), jobsetDocs)
 	}
 	return nil
 }
@@ -90,15 +78,16 @@ func captureAndReportMultiKueueMetrics(
 	endSnaps := h.captureEndSnapshots(ctx, fed, endEpoch)
 
 	type prepEntry struct {
+		idx          int
 		snapKey      string
 		clusterLabel string
 		mgr          *chamber.ChamberManager
 	}
 	ordered := fed.OrderedWorkers()
 	entries := make([]prepEntry, 0, 1+len(ordered))
-	entries = append(entries, prepEntry{snapKey: "__manager__", clusterLabel: "manager", mgr: fed.Manager})
-	for _, ow := range ordered {
-		entries = append(entries, prepEntry{snapKey: ow.Spec.ClusterName, clusterLabel: ow.Spec.ClusterName, mgr: ow.Manager})
+	entries = append(entries, prepEntry{idx: 0, snapKey: "__manager__", clusterLabel: "manager", mgr: fed.Manager})
+	for i, ow := range ordered {
+		entries = append(entries, prepEntry{idx: i + 1, snapKey: ow.Spec.ClusterName, clusterLabel: ow.Spec.ClusterName, mgr: ow.Manager})
 	}
 
 	_, _ = fmt.Fprintln(stdout, "==> Waiting concurrently for final Prometheus scrapes across chambers...")
@@ -110,45 +99,28 @@ func captureAndReportMultiKueueMetrics(
 		scrapeEpoch float64
 	}
 	prepared := make([]prepResult, len(entries))
-	sem := make(chan struct{}, min(len(entries), maxMultiKueuePrepWorkers))
-	var (
-		wg    sync.WaitGroup
-		errMu sync.Mutex
-	)
-	for i, e := range entries {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(idx int, ent prepEntry) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			scrapeEp, err := h.waitForPromScrape(ctx, ent.mgr, endEpoch)
-			if err != nil {
-				errMu.Lock()
-				_, _ = fmt.Fprintf(stderr, "WARNING: Prometheus scrape wait failed for chamber '%s' (%s): %v\n", ent.mgr.ChamberNamespace, ent.snapKey, err)
-				errMu.Unlock()
-				prepared[idx] = prepResult{
-					entry:       ent,
-					promURL:     "",
-					promError:   err.Error(),
-					scrapeEpoch: endEpoch,
-				}
-				return
-			}
-			prepared[idx] = prepResult{
-				entry:       ent,
-				promURL:     fmt.Sprintf("http://127.0.0.1:%d", ent.mgr.PrometheusPort),
-				promError:   "",
-				scrapeEpoch: float64(scrapeEp),
-			}
-		}(i, e)
+	for i, ent := range entries {
+		prepared[i] = prepResult{entry: ent, scrapeEpoch: endEpoch}
 	}
-	wg.Wait()
+
+	var errMu sync.Mutex
+	_ = schema.RunBounded(ctx, entries, maxMultiKueuePrepWorkers, func(runCtx context.Context, ent prepEntry) error {
+		scrapeEp, err := h.waitForPromScrape(runCtx, ent.mgr, endEpoch)
+		if err != nil {
+			errMu.Lock()
+			_, _ = fmt.Fprintf(stderr, "WARNING: Prometheus scrape wait failed for chamber '%s' (%s): %v\n", ent.mgr.ChamberNamespace, ent.snapKey, err)
+			errMu.Unlock()
+			prepared[ent.idx].promError = err.Error()
+			return nil
+		}
+		prepared[ent.idx].promURL = fmt.Sprintf("http://127.0.0.1:%d", ent.mgr.PrometheusPort)
+		prepared[ent.idx].scrapeEpoch = float64(scrapeEp)
+		return nil
+	})
 
 	queryEndEpoch := endEpoch + 1.0
 	for _, p := range prepared {
-		if p.scrapeEpoch+1.0 > queryEndEpoch {
-			queryEndEpoch = p.scrapeEpoch + 1.0
-		}
+		queryEndEpoch = max(queryEndEpoch, p.scrapeEpoch+1.0)
 	}
 
 	var mgrTarget *metrics.WorkerTarget
@@ -241,26 +213,21 @@ func federationNamespaceList(topo *chamber.MultiKueueTopology) []string {
 
 func printMultiKueueKeepInstructions(stdout io.Writer, fed *chamber.MultiKueueFederation) {
 	topo := fed.Topology
-	_, _ = fmt.Fprintln(stdout, "")
-	_, _ = fmt.Fprintf(stdout, "MultiKueue chambers kept running (manager='%s'):\n", topo.ManagerNamespace)
-	_, _ = fmt.Fprintln(stdout, "  Note: background port-forwards stopped on exit; restart port-forwarding before running kubectl.")
-	_, _ = fmt.Fprintf(stdout, "  Manager KUBECONFIG=%s\n", fed.Manager.KubeconfigPath)
-	_, _ = fmt.Fprintf(stdout, "  make port-forward NAMESPACE=%s LOCAL_APISERVER_PORT=%d\n", topo.ManagerNamespace, topo.ManagerAPIServerPort)
+	_, _ = fmt.Fprintf(stdout, "\nMultiKueue chambers kept running (manager='%s'):\n  Note: background port-forwards stopped on exit; restart port-forwarding before running kubectl.\n  Manager KUBECONFIG=%s\n  %s\n",
+		topo.ManagerNamespace, fed.Manager.KubeconfigPath, portForwardCmd(topo.ManagerNamespace, topo.ManagerAPIServerPort))
 	workerNSs := make([]string, 0, len(topo.Workers))
 	for _, ow := range fed.OrderedWorkers() {
 		workerNSs = append(workerNSs, ow.Spec.ChamberNamespace)
-		_, _ = fmt.Fprintf(stdout, "  Worker '%s': ns=%s, port=%d, kubeconfig=%s\n", ow.Spec.ClusterName, ow.Spec.ChamberNamespace, ow.Spec.APIServerPort, ow.Manager.KubeconfigPath)
-		_, _ = fmt.Fprintf(stdout, "    make port-forward NAMESPACE=%s LOCAL_APISERVER_PORT=%d\n", ow.Spec.ChamberNamespace, ow.Spec.APIServerPort)
+		_, _ = fmt.Fprintf(stdout, "  Worker '%s': ns=%s, port=%d, kubeconfig=%s\n    %s\n",
+			ow.Spec.ClusterName, ow.Spec.ChamberNamespace, ow.Spec.APIServerPort, ow.Manager.KubeconfigPath,
+			portForwardCmd(ow.Spec.ChamberNamespace, ow.Spec.APIServerPort))
 	}
-	_, _ = fmt.Fprintln(stdout, "")
-	_, _ = fmt.Fprintln(stdout, "To inspect MultiKueue clusters, queues, and workloads on management (after restarting port-forward):")
-	_, _ = fmt.Fprintf(stdout, "  kubectl --kubeconfig=%s get multikueueclusters,admissionchecks,clusterqueues\n", fed.Manager.KubeconfigPath)
-	_, _ = fmt.Fprintf(stdout, "  kubectl --kubeconfig=%s -n %s get jobsets,workloads\n", fed.Manager.KubeconfigPath, topo.WorkloadNamespace)
-	_, _ = fmt.Fprintln(stdout, "")
-	_, _ = fmt.Fprintln(stdout, "To clean up all federation chambers when done:")
-	_, _ = fmt.Fprintf(
-		stdout,
-		"  kueue-optimizer multikueue-demo --cleanup --workers %d --manager-namespace %s --worker-namespaces %s\n",
-		topo.WorkerCount(), topo.ManagerNamespace, strings.Join(workerNSs, ","),
+	writeKeepSection(stdout, "To inspect MultiKueue clusters, queues, and workloads on management (after restarting port-forward):",
+		fmt.Sprintf("kubectl --kubeconfig=%s get multikueueclusters,admissionchecks,clusterqueues", fed.Manager.KubeconfigPath),
+		fmt.Sprintf("kubectl --kubeconfig=%s -n %s get jobsets,workloads", fed.Manager.KubeconfigPath, topo.WorkloadNamespace),
+	)
+	writeKeepSection(stdout, "To clean up all federation chambers when done:",
+		fmt.Sprintf("kueue-optimizer multikueue-demo --cleanup --workers %d --manager-namespace %s --worker-namespaces %s",
+			topo.WorkerCount(), topo.ManagerNamespace, strings.Join(workerNSs, ",")),
 	)
 }

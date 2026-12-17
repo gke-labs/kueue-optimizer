@@ -31,43 +31,45 @@ const metricsUsageHeader = `kueue-optimizer metrics — Print single-chamber Kue
 Usage:
   kueue-optimizer metrics --namespace <ns> --start-epoch <f> --end-epoch <f> --jobset-count <n> --total-pods <n> [flags]`
 
+func validateMetricsEpochAndStep(startEpoch, endEpoch, step float64) error {
+	if math.IsNaN(startEpoch) || math.IsInf(startEpoch, 0) || math.IsNaN(endEpoch) || math.IsInf(endEpoch, 0) {
+		return fmt.Errorf("start_epoch (%v) and end_epoch (%v) must be finite.", startEpoch, endEpoch)
+	}
+	if math.IsNaN(step) || math.IsInf(step, 0) || step <= 0 {
+		return fmt.Errorf("step (%v) must be > 0.", step)
+	}
+	return nil
+}
+
 func runMetricsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	opts := metrics.DefaultSingleChamberReportOptions()
-	_, rootDir := chamber.ResolveDeployDir()
-	opts.RootDir = rootDir
+	_, opts.RootDir = chamber.ResolveDeployDir()
 
 	fs := newFlagSet("metrics", io.Discard)
 	fs.StringVar(&opts.Namespace, "namespace", "", "Host cluster namespace for the chamber (required)")
-	fs.StringVar(&opts.WorkloadNamespace, "workload-namespace", opts.WorkloadNamespace, "Workload namespace in KWOK cluster")
-	fs.StringVar(&opts.QueueingStrategy, "queueing-strategy", opts.QueueingStrategy, "ClusterQueue queueingStrategy (StrictFIFO or BestEffortFIFO)")
 	fs.StringVar(&opts.PrometheusURL, "prometheus-url", "", "Optional local Prometheus HTTP URL (e.g. http://127.0.0.1:19090)")
-	fs.Float64Var(&opts.StartEpoch, "start-epoch", 0, "Evaluation window start Unix epoch seconds (required)")
-	fs.Float64Var(&opts.EndEpoch, "end-epoch", 0, "Evaluation window end Unix epoch seconds (required)")
-	fs.Float64Var(&opts.QueryEndEpoch, "query-end-epoch", 0, "Optional final Prometheus query epoch (after final scrape)")
-	fs.IntVar(&opts.JobSetCount, "jobset-count", 0, "Total number of JobSets / Kueue Workloads (required)")
-	fs.IntVar(&opts.TotalPods, "total-pods", 0, "Total number of Pods across all JobSets (required)")
-	fs.Float64Var(&opts.Step, "step", opts.Step, "Query range resolution step in seconds (default: 1.0)")
+	bindCommonMetricsEpochFlags(fs, commonMetricsEpochTarget{
+		workloadNamespace: &opts.WorkloadNamespace,
+		queueingStrategy:  &opts.QueueingStrategy,
+		startEpoch:        &opts.StartEpoch,
+		endEpoch:          &opts.EndEpoch,
+		queryEndEpoch:     &opts.QueryEndEpoch,
+		step:              &opts.Step,
+		jobSetCount:       &opts.JobSetCount,
+		totalPods:         &opts.TotalPods,
+		countsRequired:    true,
+	})
 	fs.StringVar(&opts.ClusterSnapshotJSON, "cluster-snapshot-json", "", "Optional JSON snapshot path for Section 5.4 saturation")
 	fs.StringVar(&opts.Kubeconfig, "kubeconfig", "", "Optional chamber kubeconfig path for live cluster snapshot fallback")
 
-	if done, code := parseFlags(fs, args, stdout, stderr, metricsUsageHeader); done {
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, metricsUsageHeader, 0,
+		"namespace", "start-epoch", "end-epoch", "jobset-count", "total-pods"); done {
 		return code
 	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
+	if err := validateMetricsEpochAndStep(opts.StartEpoch, opts.EndEpoch, opts.Step); err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
 	}
-	var missing []string
-	for _, req := range []string{"namespace", "start-epoch", "end-epoch", "jobset-count", "total-pods"} {
-		if !fs.Changed(req) {
-			missing = append(missing, "--"+req)
-		}
-	}
-	if len(missing) > 0 {
-		fmt.Fprintf(stderr, "ERROR: missing required flag(s): %s\n", strings.Join(missing, ", "))
-		return 2
-	}
-
 	if err := metrics.RunSingleChamberReport(ctx, opts, stdout); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
@@ -80,210 +82,177 @@ const multiKueueMetricsUsageHeader = `kueue-optimizer multikueue-metrics — Agg
 Usage:
   kueue-optimizer multikueue-metrics --start-epoch <f> --end-epoch <f> [flags]`
 
-func runMultiKueueMetricsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	_, rootDir := chamber.ResolveDeployDir()
+type mkTargetInputs struct {
+	nsPrefix       string
+	workers        int
+	workloadNS     string
+	mgrFlagChanged bool
+	mgrNSRaw       string
+	workerNSRaw    string
+	clusterNames   string
+	promURLs       string
+	snapJSONs      string
+	kubeconfigs    string
+}
 
-	nsPrefix := schema.DefaultMultiKueueNamespacePrefix
-	workers := 3
-	mgrNSRaw := ""
-	workerNSRaw := ""
-	workerClusterNamesRaw := ""
-	mgrPromURL := ""
-	workerPromURLsRaw := ""
-	mgrSnapJSON := ""
-	workerSnapJSONsRaw := ""
-	mgrKubeconfig := ""
-	workerKubeconfigsRaw := ""
-	workloadNS := "ai-lab"
-	queueingStrategy := ""
-	startEpoch := 0.0
-	endEpoch := 0.0
-	var queryEndEpoch *float64
-	step := 1.0
-	jobSetCount := 0
-	totalPods := 0
-	jsonOut := ""
+func resolveMultiKueueTargets(in mkTargetInputs) (string, []metrics.WorkerTarget, error) {
+	explicitWorkerNS := splitCSVPreserveEmpty(in.workerNSRaw)
+	explicitClusterNames := splitCSVPreserveEmpty(in.clusterNames)
+	omitManager := in.mgrFlagChanged && strings.TrimSpace(in.mgrNSRaw) == ""
 
-	fs := newFlagSet("multikueue-metrics", io.Discard)
-	fs.StringVar(&nsPrefix, "namespace-prefix", nsPrefix,
-		"Chamber namespace prefix used when --worker-namespaces / --manager-namespace are omitted")
-	fs.IntVar(&workers, "workers", workers, "Number of default worker chambers when --worker-namespaces is omitted")
-	fs.StringVar(&mgrNSRaw, "manager-namespace", "",
-		`Host namespace of the MultiKueue management chamber (default: <namespace-prefix>-mgr; pass "" to omit)`)
-	fs.StringVar(&workerNSRaw, "worker-namespaces", "",
-		"Comma-separated worker chamber host namespaces (default: <prefix>-worker-01..NN)")
-	fs.StringVar(&workerClusterNamesRaw, "worker-cluster-names", "",
-		"Comma-separated MultiKueueCluster names matching --worker-namespaces")
-	fs.StringVar(&mgrPromURL, "manager-prometheus-url", "", "Optional Prometheus URL for management chamber")
-	fs.StringVar(&workerPromURLsRaw, "worker-prometheus-urls", "",
-		"Optional comma-separated Prometheus URLs matching --worker-namespaces")
-	fs.StringVar(&mgrSnapJSON, "manager-snapshot-json", "", "Optional test-end cluster snapshot JSON for management chamber")
-	fs.StringVar(&workerSnapJSONsRaw, "worker-snapshot-jsons", "",
-		"Optional comma-separated test-end cluster snapshot JSON paths for worker chambers")
-	fs.StringVar(&mgrKubeconfig, "manager-kubeconfig", "", "Optional kubeconfig path for management KWOK apiserver")
-	fs.StringVar(&workerKubeconfigsRaw, "worker-kubeconfigs", "",
-		"Optional comma-separated kubeconfig paths for worker KWOK apiservers")
-	fs.StringVar(&workloadNS, "workload-namespace", workloadNS, "Workload namespace inside the MultiKueue chambers")
-	fs.StringVar(&queueingStrategy, "queueing-strategy", "", "ClusterQueue queueingStrategy label for display")
-	fs.Float64Var(&startEpoch, "start-epoch", 0, "Evaluation window start Unix epoch seconds (required)")
-	fs.Float64Var(&endEpoch, "end-epoch", 0, "Evaluation window end Unix epoch seconds (required)")
-	addOptFloat64Flag(fs, &queryEndEpoch, "query-end-epoch",
-		"Optional Prometheus query upper bound (after final scrape)")
-	fs.Float64Var(&step, "step", step, "Prometheus range query step in seconds (default: 1.0)")
-	fs.IntVar(&jobSetCount, "jobset-count", 0, "Total JobSets submitted to the management cluster (display metadata)")
-	fs.IntVar(&totalPods, "total-pods", 0, "Total workload pods across submitted JobSets (display metadata)")
-	fs.StringVar(&jsonOut, "json-out", "", "Optional output path to write full structured MultiKueue report JSON")
-
-	if done, code := parseFlags(fs, args, stdout, stderr, multiKueueMetricsUsageHeader); done {
-		return code
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
-	}
-	var missing []string
-	for _, req := range []string{"start-epoch", "end-epoch"} {
-		if !fs.Changed(req) {
-			missing = append(missing, "--"+req)
-		}
-	}
-	if len(missing) > 0 {
-		fmt.Fprintf(stderr, "ERROR: missing required flag(s): %s\n", strings.Join(missing, ", "))
-		return 2
-	}
-
-	if fs.Changed("worker-namespaces") && strings.TrimSpace(workerNSRaw) == "" {
-		fmt.Fprintln(stderr, "ERROR: --worker-namespaces cannot be empty; omit the flag to use default worker namespaces.")
-		return 1
-	}
-
-	explicitWorkerNS := splitCSVPreserveEmpty(workerNSRaw)
-	explicitClusterNames := splitCSVPreserveEmpty(workerClusterNamesRaw)
-	explicitPromURLs := splitCSVPreserveEmpty(workerPromURLsRaw)
-	explicitSnapJSONs := splitCSVPreserveEmpty(workerSnapJSONsRaw)
-	explicitKubeconfigs := splitCSVPreserveEmpty(workerKubeconfigsRaw)
-
-	mgrFlagChanged := fs.Changed("manager-namespace")
-	omitManager := mgrFlagChanged && strings.TrimSpace(mgrNSRaw) == ""
-
-	var mgrNS string
-	var workerTargets []metrics.WorkerTarget
-	var err error
-
+	var (
+		mgrNS       string
+		wNS, wNames []string
+		err         error
+	)
 	if explicitWorkerNS != nil {
-		workerTargets, err = metrics.BuildWorkerTargetsFromArgs(
-			explicitWorkerNS, explicitClusterNames, explicitPromURLs, explicitSnapJSONs, explicitKubeconfigs, nil,
-		)
-		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
-			return 1
-		}
+		wNS, wNames = explicitWorkerNS, explicitClusterNames
 		switch {
 		case omitManager:
-			mgrNS = ""
-		case mgrFlagChanged:
-			mgrNS, err = schema.ValidateDNSLabel(mgrNSRaw, "manager namespace")
-			if err != nil {
-				fmt.Fprintf(stderr, "ERROR: %v\n", err)
-				return 1
+		case in.mgrFlagChanged:
+			if mgrNS, err = schema.ValidateDNSLabel(in.mgrNSRaw, "manager namespace"); err != nil {
+				return "", nil, err
 			}
 		default:
-			cleanPrefix, pErr := schema.ValidateDNSLabel(nsPrefix, "namespace prefix")
+			cleanPrefix, pErr := schema.ValidateDNSLabel(in.nsPrefix, "namespace prefix")
 			if pErr != nil {
-				fmt.Fprintf(stderr, "ERROR: %v\n", pErr)
-				return 1
+				return "", nil, pErr
 			}
-			mgrNS, err = chamber.ManagerChamberNamespace(cleanPrefix)
-			if err != nil {
-				fmt.Fprintf(stderr, "ERROR: %v\n", err)
-				return 1
-			}
-		}
-		if mgrNS != "" {
-			for _, wt := range workerTargets {
-				if wt.ChamberNamespace == mgrNS {
-					fmt.Fprintf(stderr, "ERROR: Manager namespace '%s' collides with one of --worker-namespaces.\n", mgrNS)
-					return 1
-				}
+			if mgrNS, err = chamber.ManagerChamberNamespace(cleanPrefix); err != nil {
+				return "", nil, err
 			}
 		}
 	} else {
 		topoMgrNS := ""
-		if !omitManager && mgrFlagChanged {
-			topoMgrNS = mgrNSRaw
+		if !omitManager && in.mgrFlagChanged {
+			topoMgrNS = in.mgrNSRaw
 		}
 		topo, tErr := chamber.BuildMultiKueueTopology(chamber.MultiKueueTopologyOptions{
-			WorkerCount:        workers,
-			NamespacePrefix:    nsPrefix,
+			WorkerCount:        in.workers,
+			NamespacePrefix:    in.nsPrefix,
 			ManagerNamespace:   topoMgrNS,
 			WorkerClusterNames: explicitClusterNames,
-			WorkloadNamespace:  workloadNS,
+			WorkloadNamespace:  in.workloadNS,
 		})
 		if tErr != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", tErr)
-			return 1
+			return "", nil, tErr
 		}
 		if !omitManager {
 			mgrNS = topo.ManagerNamespace
 		}
-		wNS := make([]string, len(topo.Workers))
-		wNames := make([]string, len(topo.Workers))
+		wNS = make([]string, len(topo.Workers))
+		wNames = make([]string, len(topo.Workers))
 		for i, w := range topo.Workers {
 			wNS[i] = w.ChamberNamespace
 			wNames[i] = w.ClusterName
 		}
-		workerTargets, err = metrics.BuildWorkerTargetsFromArgs(
-			wNS, wNames, explicitPromURLs, explicitSnapJSONs, explicitKubeconfigs, nil,
-		)
-		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
-			return 1
-		}
 	}
 
-	var mgrTarget *metrics.WorkerTarget
+	workerTargets, err := metrics.BuildWorkerTargetsFromArgs(
+		wNS, wNames,
+		splitCSVPreserveEmpty(in.promURLs),
+		splitCSVPreserveEmpty(in.snapJSONs),
+		splitCSVPreserveEmpty(in.kubeconfigs),
+		nil,
+	)
+	if err != nil {
+		return "", nil, err
+	}
+	if explicitWorkerNS != nil && mgrNS != "" {
+		for _, wt := range workerTargets {
+			if wt.ChamberNamespace == mgrNS {
+				return "", nil, fmt.Errorf("Manager namespace '%s' collides with one of --worker-namespaces.", mgrNS)
+			}
+		}
+	}
+	return mgrNS, workerTargets, nil
+}
+
+func runMultiKueueMetricsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	_, rootDir := chamber.ResolveDeployDir()
+	in := mkTargetInputs{
+		nsPrefix: schema.DefaultMultiKueueNamespacePrefix,
+		workers:  3,
+	}
+	collectOpts := metrics.MultiKueueCollectOptions{
+		Step:    1.0,
+		RootDir: rootDir,
+		LogOut:  stdout,
+		ErrOut:  stderr,
+	}
+	reportOpts := metrics.MultiKueueReportOptions{WorkloadNamespace: "ai-lab"}
+	mgrPromURL, mgrSnapJSON, mgrKubeconfig := "", "", ""
+	var queryEndEpoch *float64
+
+	fs := newFlagSet("multikueue-metrics", io.Discard)
+	fs.StringVar(&in.nsPrefix, "namespace-prefix", in.nsPrefix,
+		"Chamber namespace prefix used when --worker-namespaces / --manager-namespace are omitted")
+	fs.IntVar(&in.workers, "workers", in.workers, "Number of default worker chambers when --worker-namespaces is omitted")
+	fs.StringVar(&in.mgrNSRaw, "manager-namespace", "",
+		`Host namespace of the MultiKueue management chamber (default: <namespace-prefix>-mgr; pass "" to omit)`)
+	fs.StringVar(&in.workerNSRaw, "worker-namespaces", "",
+		"Comma-separated worker chamber host namespaces (default: <prefix>-worker-01..NN)")
+	fs.StringVar(&in.clusterNames, "worker-cluster-names", "",
+		"Comma-separated MultiKueueCluster names matching --worker-namespaces")
+	fs.StringVar(&mgrPromURL, "manager-prometheus-url", "", "Optional Prometheus URL for management chamber")
+	fs.StringVar(&in.promURLs, "worker-prometheus-urls", "",
+		"Optional comma-separated Prometheus URLs matching --worker-namespaces")
+	fs.StringVar(&mgrSnapJSON, "manager-snapshot-json", "", "Optional test-end cluster snapshot JSON for management chamber")
+	fs.StringVar(&in.snapJSONs, "worker-snapshot-jsons", "",
+		"Optional comma-separated test-end cluster snapshot JSON paths for worker chambers")
+	fs.StringVar(&mgrKubeconfig, "manager-kubeconfig", "", "Optional kubeconfig path for management KWOK apiserver")
+	fs.StringVar(&in.kubeconfigs, "worker-kubeconfigs", "",
+		"Optional comma-separated kubeconfig paths for worker KWOK apiservers")
+	bindCommonMetricsEpochFlags(fs, commonMetricsEpochTarget{
+		workloadNamespace: &reportOpts.WorkloadNamespace,
+		queueingStrategy:  &reportOpts.QueueingStrategy,
+		startEpoch:        &collectOpts.StartEpoch,
+		endEpoch:          &collectOpts.EndEpoch,
+		queryEndEpochOpt:  &queryEndEpoch,
+		step:              &collectOpts.Step,
+		jobSetCount:       &reportOpts.JobSetCount,
+		totalPods:         &reportOpts.TotalPods,
+	})
+	fs.StringVar(&reportOpts.JSONOutPath, "json-out", "", "Optional output path to write full structured MultiKueue report JSON")
+
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, multiKueueMetricsUsageHeader, 0,
+		"start-epoch", "end-epoch"); done {
+		return code
+	}
+	if fs.Changed("worker-namespaces") && strings.TrimSpace(in.workerNSRaw) == "" {
+		fmt.Fprintln(stderr, "ERROR: --worker-namespaces cannot be empty; omit the flag to use default worker namespaces.")
+		return 1
+	}
+
+	in.workloadNS = reportOpts.WorkloadNamespace
+	in.mgrFlagChanged = fs.Changed("manager-namespace")
+	mgrNS, workerTargets, err := resolveMultiKueueTargets(in)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
+	}
+
+	if err := validateMetricsEpochAndStep(collectOpts.StartEpoch, collectOpts.EndEpoch, collectOpts.Step); err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
+	}
+	qEnd, err := metrics.ResolveMultiKueueQueryEndEpoch(collectOpts.EndEpoch, queryEndEpoch)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
+	}
+
+	collectOpts.WorkerTargets = workerTargets
+	collectOpts.QueryEndEpoch = &qEnd
+	reportOpts.ManagerNamespace = mgrNS
 	if mgrNS != "" {
-		mgrTarget = &metrics.WorkerTarget{
+		collectOpts.ManagerTarget = &metrics.WorkerTarget{
 			ClusterName:      "manager",
 			ChamberNamespace: mgrNS,
 			PrometheusURL:    mgrPromURL,
 			SnapshotJSONPath: mgrSnapJSON,
 			KubeconfigPath:   mgrKubeconfig,
 		}
-	}
-
-	if math.IsNaN(startEpoch) || math.IsInf(startEpoch, 0) || math.IsNaN(endEpoch) || math.IsInf(endEpoch, 0) {
-		fmt.Fprintf(stderr, "ERROR: start_epoch (%v) and end_epoch (%v) must be finite.\n", startEpoch, endEpoch)
-		return 1
-	}
-	if math.IsNaN(step) || math.IsInf(step, 0) || step <= 0 {
-		fmt.Fprintf(stderr, "ERROR: step (%v) must be > 0.\n", step)
-		return 1
-	}
-	qEnd, err := metrics.ResolveMultiKueueQueryEndEpoch(endEpoch, queryEndEpoch)
-	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 1
-	}
-
-	collectOpts := metrics.MultiKueueCollectOptions{
-		WorkerTargets: workerTargets,
-		ManagerTarget: mgrTarget,
-		StartEpoch:    startEpoch,
-		EndEpoch:      endEpoch,
-		QueryEndEpoch: &qEnd,
-		Step:          step,
-		RootDir:       rootDir,
-		LogOut:        stdout,
-		ErrOut:        stderr,
-	}
-	reportOpts := metrics.MultiKueueReportOptions{
-		ManagerNamespace:  mgrNS,
-		WorkloadNamespace: workloadNS,
-		QueueingStrategy:  queueingStrategy,
-		JobSetCount:       jobSetCount,
-		TotalPods:         totalPods,
-		JSONOutPath:       jsonOut,
 	}
 	if _, err := metrics.RunMultiKueueReport(ctx, collectOpts, reportOpts, stdout); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)

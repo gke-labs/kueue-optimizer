@@ -30,8 +30,10 @@ func buildScalePartA() []*ScenarioSpec {
 	// st46: 128 Nodes (1,024 TPUs), 1,056 Workloads — Quota-Only Full Saturation with 128 t0 Jobs
 	inf := makeScaleInfra(128, false, nil)
 	var wf, ex []common.OrderedObj
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-scale-full", cqOpts{tpuQuota: 1024, cpuQuota: common.IntPtr(4096), memGiQuota: common.IntPtr(16384)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-scale-full", "cq-scale-full")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-scale-full", cqOpts{tpuQuota: 1024, cpuQuota: common.IntPtr(4096), memGiQuota: common.IntPtr(16384)}),
+		makeLocalQueue("lq-scale-full", "cq-scale-full"),
+	)
 	for i := 0; i < 128; i++ {
 		addScaleT0BatchJob(&inf, &wf, &ex, scaleT0BatchJobOpts{
 			name: fmt.Sprintf("t0-qsat-%03d", i), remainingSec: 12.0, fullDurationSec: 12.0,
@@ -57,7 +59,7 @@ func buildScalePartA() []*ScenarioSpec {
 		Category:         "10. Large-Scale Quota-Only Admission (>100 Nodes, >1,000 Workloads — No TAS)",
 		Title:            "128-Node, 1,056-Workload Quota-Only Full Saturation with 128 In-Flight `t0` Jobs",
 		FeatureFocus:     "Validates chamber throughput, `t0` quota accounting (`512/1,024` TPUs), and live `cluster-scraper` parity at >100 nodes and >1,000 workloads without TAS",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st46-scale-quota-saturation-128n-1056w --no-skip-initial-offset",
+		CmdFlags:         "--no-skip-initial-offset",
 		SetupSummary:     "128 simulated KWOK nodes (`8` TPUs/node = `1,024` TPUs, no TAS), single `cq-scale-full` (`1,024` TPUs). At `t0`, `128` `Admitted` `batch/v1` `Job`s (`4` TPUs each = `512` TPUs, `12s` remaining) run across `st-node-000..127`. `928` `NotAdmitted` `Job`s (`4` TPUs, `9s`) arrive across 4 waves (`128` at `t=1s`, `256` at `t=3s`, `256` at `t=6s`, `288` at `t=9s`) for **`1,056` total workloads**.",
 		ExpectedBehavior: "`128` `t0` `PodGroup`s hold `512/1,024` TPUs immediately at `t0`; the first `128` arrivals at `t=1s` fill the remaining `512` TPUs (`1,024/1,024 = 100%`), while the remaining `800` arrivals drain across waves with `0` evictions and `1,056/1,056` completed workloads.",
 		ExpectedMetrics: []string{
@@ -81,8 +83,10 @@ func buildScalePartA() []*ScenarioSpec {
 
 	// st47: 128 Nodes (1,024 TPUs), 1,080 Workloads — Quota-Only Intra-CQ Preemption & Dynamic t0 Resubmit
 	inf, wf, ex = makeScaleInfra(128, false, []prioPair{{"p-low", 100}, {"p-high", 1000}}), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-scale-preempt", cqOpts{tpuQuota: 1024, cpuQuota: common.IntPtr(4096), memGiQuota: common.IntPtr(16384), withinCQ: "LowerPriority"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-scale-preempt", "cq-scale-preempt")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-scale-preempt", cqOpts{tpuQuota: 1024, cpuQuota: common.IntPtr(4096), memGiQuota: common.IntPtr(16384), withinCQ: "LowerPriority"}),
+		makeLocalQueue("lq-scale-preempt", "cq-scale-preempt"),
+	)
 	for i := 0; i < 64; i++ {
 		addScaleT0BatchJob(&inf, &wf, &ex, scaleT0BatchJobOpts{
 			name: fmt.Sprintf("t0-qlow-%03d", i), remainingSec: 34.0, fullDurationSec: 9.0,
@@ -124,7 +128,7 @@ func buildScalePartA() []*ScenarioSpec {
 		Category:         "10. Large-Scale Quota-Only Admission (>100 Nodes, >1,000 Workloads — No TAS)",
 		Title:            "128-Node, 1,080-Workload Quota-Only Intra-CQ Preemption & `t0` Resubmission",
 		FeatureFocus:     "Stress-tests `withinClusterQueue: LowerPriority` evicting `64` `t0` `p-low` `PodGroup`s (`512` TPUs) at `t=3s` and dynamically resubmitting all `64` parent `Job`s alongside `888` arrivals",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st47-scale-quota-preemption-128n-1080w --no-skip-initial-offset",
+		CmdFlags:         "--no-skip-initial-offset",
 		SetupSummary:     "128 nodes (`1,024` TPUs, no TAS), `cq-scale-preempt` (`withinClusterQueue: LowerPriority`). At `t0`, `64` `p-low (100)` `8`-TPU `Job`s (`512` TPUs, `34s` remaining) + `128` `p-high (1000)` `4`-TPU `Job`s (`512` TPUs, `20s` remaining) fill `100%` of quota (`192` `t0` workloads). At `t=3s`, `64` `p-high` `8`-TPU `Job`s arrive, followed by `824` `4`-TPU `p-high`/`p-low` `Job`s across `t=8s..18s` (**`1,080` configured workloads**).",
 		ExpectedBehavior: "At `t=3s`, Kueue evicts `64` `t0` `p-low` `PodGroup`s (`InClusterQueue`), admits the `64` `p-high` `8`-TPU burst jobs immediately, dynamically resubmits the `64` preempted `t0` `Job`s (`[+64 preempted-t0 resubmit]`), and drains all `1,080` workloads to completion.",
 		ExpectedMetrics: []string{
@@ -147,12 +151,12 @@ func buildScalePartA() []*ScenarioSpec {
 
 	// st48: 144 Nodes (1,152 TPUs), 1,116 Workloads — Quota-Only Cohort Borrowing & Reclaim
 	inf, wf, ex = makeScaleInfra(144, false, nil), nil, nil
-	inf = append(inf,
-		makeInfraEvent(makeCohort("cohort-scale-quota")),
-		makeInfraEvent(makeClusterQueue("cq-scale-borrower", cqOpts{tpuQuota: 576, cpuQuota: common.IntPtr(2304), memGiQuota: common.IntPtr(9216), cohortName: "cohort-scale-quota", reclaimWithinCohort: "Any"})),
-		makeInfraEvent(makeClusterQueue("cq-scale-lender", cqOpts{tpuQuota: 576, cpuQuota: common.IntPtr(2304), memGiQuota: common.IntPtr(9216), cohortName: "cohort-scale-quota", reclaimWithinCohort: "Any"})),
-		makeInfraEvent(makeLocalQueue("lq-scale-borrower", "cq-scale-borrower")),
-		makeInfraEvent(makeLocalQueue("lq-scale-lender", "cq-scale-lender")),
+	appendInfra(&inf,
+		makeCohort("cohort-scale-quota"),
+		makeClusterQueue("cq-scale-borrower", cqOpts{tpuQuota: 576, cpuQuota: common.IntPtr(2304), memGiQuota: common.IntPtr(9216), cohortName: "cohort-scale-quota", reclaimWithinCohort: "Any"}),
+		makeClusterQueue("cq-scale-lender", cqOpts{tpuQuota: 576, cpuQuota: common.IntPtr(2304), memGiQuota: common.IntPtr(9216), cohortName: "cohort-scale-quota", reclaimWithinCohort: "Any"}),
+		makeLocalQueue("lq-scale-borrower", "cq-scale-borrower"),
+		makeLocalQueue("lq-scale-lender", "cq-scale-lender"),
 	)
 	for i := 0; i < 144; i++ {
 		addScaleT0BatchJob(&inf, &wf, &ex, scaleT0BatchJobOpts{
@@ -192,7 +196,7 @@ func buildScalePartA() []*ScenarioSpec {
 		Category:         "10. Large-Scale Quota-Only Admission (>100 Nodes, >1,000 Workloads — No TAS)",
 		Title:            "144-Node, 1,116-Workload Quota-Only Cohort Borrowing (`200%`) & Instant Reclamation",
 		FeatureFocus:     "Verifies Cohort borrowing (`1,152/576 = 200%`) at `t0` across `144` nodes and exact `72`-workload (`576`-TPU) reclamation when `cq-scale-lender` arrives at `t=3s`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st48-scale-quota-cohort-reclaim-144n-1116w --no-skip-initial-offset",
+		CmdFlags:         "--no-skip-initial-offset",
 		SetupSummary:     "144 nodes (`1,152` TPUs, no TAS), `cohort-scale-quota` (`cq-scale-borrower`: `576` TPUs, `cq-scale-lender`: `576` TPUs, `reclaimWithinCohort: Any`). At `t0`, `cq-scale-borrower` runs `144` `8`-TPU `Job`s (`1,152` TPUs = `200%` of nominal). At `t=3s`, `cq-scale-lender` submits `72` `8`-TPU `Job`s (`576` TPUs), followed by `900` `4`-TPU `Job`s (`450` per CQ) across `t=10s..20s` (**`1,116` workloads**).",
 		ExpectedBehavior: "`cq-scale-borrower` starts at `200%` (`1,152/576`); at `t=3s` Kueue reclaims **exact `72`** `t0` `PodGroup`s so `cq-scale-borrower` and `cq-scale-lender` run side-by-side at `576` TPUs (`100%` each), dynamically resubmitting the `72` reclaimed `Job`s and completing all `1,116` workloads.",
 		ExpectedMetrics: []string{
@@ -215,13 +219,13 @@ func buildScalePartA() []*ScenarioSpec {
 
 	// st49: 160 Nodes (1,280 TPUs), 1,160 Workloads — Quota-Only 4-CQ Preemption-Based Fair Sharing
 	inf, wf, ex = makeScaleInfra(160, false, nil), nil, nil
-	inf = append(inf, makeInfraEvent(makeCohort("cohort-scale-fs", cohortOpts{tpuQuota: 1280, cpuQuota: 5120, memGiQuota: 20480})))
+	appendInfra(&inf, makeCohort("cohort-scale-fs", cohortOpts{tpuQuota: 1280, cpuQuota: 5120, memGiQuota: 20480}))
 	for k := 1; k <= 4; k++ {
 		cqN := fmt.Sprintf("cq-fs-q%d", k)
 		lqN := fmt.Sprintf("lq-fs-q%d", k)
-		inf = append(inf,
-			makeInfraEvent(makeClusterQueue(cqN, cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-scale-fs", fairSharingWeight: common.StrPtr("1"), reclaimWithinCohort: "Any"})),
-			makeInfraEvent(makeLocalQueue(lqN, cqN)),
+		appendInfra(&inf,
+			makeClusterQueue(cqN, cqOpts{tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0), cohortName: "cohort-scale-fs", fairSharingWeight: common.StrPtr("1"), reclaimWithinCohort: "Any"}),
+			makeLocalQueue(lqN, cqN),
 		)
 	}
 	for i := 0; i < 160; i++ {
@@ -261,7 +265,7 @@ func buildScalePartA() []*ScenarioSpec {
 		Category:         "10. Large-Scale Quota-Only Admission (>100 Nodes, >1,000 Workloads — No TAS)",
 		Title:            "160-Node, 1,160-Workload 4-CQ Preemption-Based Fair Sharing Against `t0` Monopolizer",
 		FeatureFocus:     "Verifies `InCohortFairSharing` across `160` nodes (`1,280` TPUs) when `cq-fs-q1` holds `100%` of the cohort at `t0` (`160` jobs) and 3 equal-weight peer CQs arrive at `t=3s`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st49-scale-quota-fair-sharing-160n-1160w --no-skip-initial-offset",
+		CmdFlags:         "--no-skip-initial-offset",
 		SetupSummary:     "160 nodes (`1,280` TPUs, no TAS), `cohort-scale-fs` (`1,280` TPUs) shared by `cq-fs-q1..q4` (`nominalQuota=0`, `fairSharing.weight=1`, `reclaimWithinCohort: Any`). At `t0`, `cq-fs-q1` monopolizes all `1,280` TPUs (`160` `8`-TPU `Job`s, `28s` remaining). At `t=3s`, `cq-fs-q2..q4` each submit `40` `8`-TPU `Job`s (`320` TPUs each), followed by `880` `4`-TPU `Job`s (`220` per CQ) across `t=11s..21s` (**`1,160` workloads**).",
 		ExpectedBehavior: "At `t=3s`, Fair Sharing preempts `120` of `cq-fs-q1`'s `160` `t0` `PodGroup`s (`InCohortFairSharing`), equalizing all 4 CQs at `320` TPUs (`25%` each), dynamically resubmits the `120` preempted `Job`s, and completes all `1,160` workloads.",
 		ExpectedMetrics: []string{
@@ -284,8 +288,10 @@ func buildScalePartA() []*ScenarioSpec {
 
 	// st50: 128 Nodes (1,024 TPUs), 1,064 Kueue Workloads + 16 Infra Pods — Multi-API Vanilla K8s & Chamber Parity
 	inf, wf, ex = makeScaleInfra(128, false, nil), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-scale-mixed", cqOpts{tpuQuota: 1024, cpuQuota: common.IntPtr(4096), memGiQuota: common.IntPtr(16384)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-scale-mixed", "cq-scale-mixed")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-scale-mixed", cqOpts{tpuQuota: 1024, cpuQuota: common.IntPtr(4096), memGiQuota: common.IntPtr(16384)}),
+		makeLocalQueue("lq-scale-mixed", "cq-scale-mixed"),
+	)
 	for i := 0; i < 16; i++ {
 		inf = append(inf, makeInitialPodEvents(initialPodOpts{
 			podName: fmt.Sprintf("sys-daemon-%02d", i), nodeName: fmt.Sprintf("st-node-%03d", i),
@@ -333,7 +339,7 @@ func buildScalePartA() []*ScenarioSpec {
 		Category:         "10. Large-Scale Quota-Only Admission (>100 Nodes, >1,000 Workloads — No TAS)",
 		Title:            "128-Node, 1,064-Workload Multi-API Quota-Only (`JobSet` + `Job` + `PodGroup` + `Deployment` + `infra-pods`)",
 		FeatureFocus:     "Validates vanilla K8s & chamber `t0` parity across 4 `t0` API kinds (`JobSet`, `Job`, native `PodGroup`, infinite `Deployment`) + `16` unmanaged `infra-pods` + `1,000` multi-API arrivals",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st50-scale-quota-mixed-apis-infra-128n-1064w --no-skip-initial-offset --duration 85s",
+		CmdFlags:         "--no-skip-initial-offset --duration 85s",
 		SetupSummary:     "128 nodes (`1,024` TPUs, no TAS), `cq-scale-mixed` (`1,024` TPUs), `--duration 85s`. At `t0`: `16` unmanaged `infra-pods` (`64` TPUs, `14s`) + `64` Kueue `t0` workloads (`16` `JobSet`s, `16` `Job`s, `16` `2`-pod vanilla `PodGroup`s, and `16` infinite `Deployment`s = `256` TPUs, `80` Kueue `t0` pods). Arrivals: `800` `Job`s + `100` `JobSet`s + `100` standalone `Pod`s (**`1,064` Kueue workloads** + `16` `infra-pods`).",
 		ExpectedBehavior: "Loader coalesces the `16` `2`-pod vanilla `PodGroup`s without phantom pod duplication (`48` `InitialWorkloadPodGroup`s with `64` pods + `16` `Deployment`s with `16` pods = `64` Kueue `t0` workloads and `80` Kueue `t0` pods, plus `16` `infra-pods`), drains all `1,048` finite Kueue workloads well before `85s`, and keeps the `16` infinite `t0` `Deployment`s active at `85s` (`ACTIVE AT END` without `864,000s` `FULL-DUR SAT` inflation).",
 		ExpectedMetrics: []string{
@@ -359,8 +365,10 @@ func buildScalePartA() []*ScenarioSpec {
 
 	// st51: 128 Nodes (32 Racks, 1,024 TPUs), 1,088 Workloads — TAS Pair/Host Packing
 	inf, wf, ex = makeScaleInfra(128, true, nil), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-tas-pack", cqOpts{tpuQuota: 1024, cpuQuota: common.IntPtr(4096), memGiQuota: common.IntPtr(16384)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-tas-pack", "cq-tas-pack")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-tas-pack", cqOpts{tpuQuota: 1024, cpuQuota: common.IntPtr(4096), memGiQuota: common.IntPtr(16384)}),
+		makeLocalQueue("lq-tas-pack", "cq-tas-pack"),
+	)
 	for i := 0; i < 64; i++ {
 		addScaleT0BatchJob(&inf, &wf, &ex, scaleT0BatchJobOpts{
 			name: fmt.Sprintf("t0-taspack-%03d", i), remainingSec: 12.0, fullDurationSec: 12.0,
@@ -387,7 +395,7 @@ func buildScalePartA() []*ScenarioSpec {
 		Category:         "11. Large-Scale TAS Packing, Slices & Multi-Pool (>100 Nodes, >1,000 Workloads)",
 		Title:            "128-Node, 1,088-Workload 7-Level TAS Pair & Host Packing with `64` `t0` TAS Jobs",
 		FeatureFocus:     "Validates 7-level TAS `topologyAssignment` seeding across `64` `2`-node `t0` TAS `PodGroup`s (`512` TPUs) and `1,024` arriving TAS jobs on `128` nodes",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --no-skip-initial-offset",
+		CmdFlags:         "--no-skip-initial-offset",
 		SetupSummary:     "128 nodes (`8` cubes / `32` racks, `8` TPUs/node = `1,024` TPUs) with 7-level `st-slice-topology`. At `t0`, `64` `Admitted` `2`-pod (`8`-TPU) TAS `Job`s (`podset-required-topology: 2x2x2-id`, `12s` remaining) occupy `4` TPUs on every node (`512/1,024` TPUs). `1,024` `1`-pod (`4`-TPU) TAS `Job`s (`hostname`, `9s`) arrive in 4 waves of `256` (`t=1s, 4s, 8s, 12s`) for **`1,088` total TAS workloads**.",
 		ExpectedBehavior: "Kueue's TAS cache ingests all `64` `t0` `topologyAssignment`s (`4/8` TPUs used per node), packs the first `128` arrivals onto the remaining `4` TPUs of each node (`1,024/1,024` TPUs), and completes all `1,088` TAS workloads with `0` evictions.",
 		ExpectedMetrics: []string{
@@ -410,8 +418,10 @@ func buildScalePartA() []*ScenarioSpec {
 
 	// st52: 160 Nodes (40 Racks, 1,280 TPUs), 1,120 Workloads — Multi-Node TAS Rack & Pair Slices
 	inf, wf, ex = makeScaleInfra(160, true, nil), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-tas-slices", cqOpts{tpuQuota: 1280, cpuQuota: common.IntPtr(5120), memGiQuota: common.IntPtr(20480)})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-tas-slices", "cq-tas-slices")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-tas-slices", cqOpts{tpuQuota: 1280, cpuQuota: common.IntPtr(5120), memGiQuota: common.IntPtr(20480)}),
+		makeLocalQueue("lq-tas-slices", "cq-tas-slices"),
+	)
 	for r := 0; r < 40; r++ {
 		nodes := make([]string, 4)
 		for k := 0; k < 4; k++ {
@@ -443,7 +453,7 @@ func buildScalePartA() []*ScenarioSpec {
 		Category:         "11. Large-Scale TAS Packing, Slices & Multi-Pool (>100 Nodes, >1,000 Workloads)",
 		Title:            "160-Node, 1,120-Workload Mixed `4`-Node Rack, `2`-Node Pair & `1`-Node TAS Slices",
 		FeatureFocus:     "Co-schedules `40` `4`-pod `t0` rack `JobSet`s (`160` pods), `80` `2`-pod pair `JobSet`s (`160` pods), and `1,000` `1`-pod TAS `Job`s across `40` racks (`160` nodes)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st52-scale-tas-mixed-slices-160n-1120w --no-skip-initial-offset",
+		CmdFlags:         "--no-skip-initial-offset",
 		SetupSummary:     "160 nodes (`10` cubes / `40` racks, `8` TPUs/node = `1,280` TPUs) with TAS. At `t0`, `40` `4`-pod (`16`-TPU) `JobSet`s (`2x2x4-id`, `12s` remaining) span all `40` racks (`640` TPUs). Arrivals: `80` `2`-pod (`8`-TPU) TAS `JobSet`s (`2x2x2-id`, `9s`) + `1,000` `1`-pod (`4`-TPU) TAS `Job`s (`hostname`, `8s`) (**`1,120` workloads**, `1,320` pods).",
 		ExpectedBehavior: "All three TAS slice granularities (`4`-node rack, `2`-node pair, `1`-node host) pack cleanly across `160` nodes without topology fragmentation deadlocks, completing all `1,120` workloads.",
 		ExpectedMetrics: []string{
@@ -464,8 +474,10 @@ func buildScalePartA() []*ScenarioSpec {
 
 	// st53: 128 Nodes (32 Racks, 1,024 TPUs), 1,056 Workloads — TAS Rack Fragmentation & BestEffortFIFO Backfill
 	inf, wf, ex = makeScaleInfra(128, true, nil), nil, nil
-	inf = append(inf, makeInfraEvent(makeClusterQueue("cq-tas-backfill", cqOpts{tpuQuota: 1024, cpuQuota: common.IntPtr(4096), memGiQuota: common.IntPtr(16384), queueingStrategy: "BestEffortFIFO"})))
-	inf = append(inf, makeInfraEvent(makeLocalQueue("lq-tas-backfill", "cq-tas-backfill")))
+	appendInfra(&inf,
+		makeClusterQueue("cq-tas-backfill", cqOpts{tpuQuota: 1024, cpuQuota: common.IntPtr(4096), memGiQuota: common.IntPtr(16384), queueingStrategy: "BestEffortFIFO"}),
+		makeLocalQueue("lq-tas-backfill", "cq-tas-backfill"),
+	)
 	for r := 0; r < 32; r++ {
 		addScaleT0BatchJob(&inf, &wf, &ex, scaleT0BatchJobOpts{
 			name: fmt.Sprintf("t0-rack-pin-%02d", r), remainingSec: 16.0, fullDurationSec: 16.0,
@@ -494,7 +506,7 @@ func buildScalePartA() []*ScenarioSpec {
 		Category:         "11. Large-Scale TAS Packing, Slices & Multi-Pool (>100 Nodes, >1,000 Workloads)",
 		Title:            "128-Node, 1,056-Workload TAS Rack-Fragmentation Blocking & `BestEffortFIFO` Backfill",
 		FeatureFocus:     "Pins 1 full node (`8` TPUs) in every one of the `32` racks at `t0` (`256/1,024` TPUs), proving `4`-node full-rack TAS jobs block on topology while `1,016` `4`-TPU jobs backfill `768` free TPUs",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st53-scale-tas-backfill-best-effort-128n-1056w --no-skip-initial-offset",
+		CmdFlags:         "--no-skip-initial-offset",
 		SetupSummary:     "128 nodes (`32` `4`-node racks, `8` TPUs/node = `1,024` TPUs), `BestEffortFIFO`. At `t0`, `32` `8`-TPU TAS jobs pin `1` node in each of the `32` racks (`16s` remaining -> `0` completely empty `32`-TPU racks, `768` TPUs free). At `t=1s`, `8` full-rack `32`-TPU (`4×8`) TAS jobs (`2x2x4-id`) arrive, followed by `1,016` `4`-TPU `hostname` TAS jobs across `t=2s..14s` (**`1,056` workloads**).",
 		ExpectedBehavior: "`arr-fullrack-00..07` cannot fit any single `2x2x4-id` rack at `t=1s` despite `768` free TPUs (`32 × 8 = 256` needed), proving TAS enforces rack-level `t0` occupancy; meanwhile `BestEffortFIFO` backfills the `768` free TPUs with `arr-bf-small-*` jobs and drains all `1,056` workloads once racks clear.",
 		ExpectedMetrics: []string{

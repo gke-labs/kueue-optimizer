@@ -15,9 +15,10 @@
 package scenarioreadme
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -43,7 +44,7 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 		"",
 		fmt.Sprintf(
 			"The cluster contains **%s** `v1/Node` objects partitioned into **%d** distinct hardware/label configuration group(s).",
-			formatCommaInt(int64(a.TotalNodeCount)),
+			schema.FormatCommaInt(int64(a.TotalNodeCount)),
 			len(a.NodeGroups),
 		),
 		"",
@@ -51,7 +52,7 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 		"",
 		"| Resource | Total Capacity | Total Allocatable | Per-Node Average (Capacity) |",
 		"| :--- | ---: | ---: | ---: |",
-		fmt.Sprintf("| `nodes` | **%s** | **%s** | `%s` |", formatCommaInt(int64(a.TotalNodeCount)), formatCommaInt(int64(a.TotalNodeCount)), perNodeAvgNodes),
+		fmt.Sprintf("| `nodes` | **%s** | **%s** | `%s` |", schema.FormatCommaInt(int64(a.TotalNodeCount)), schema.FormatCommaInt(int64(a.TotalNodeCount)), perNodeAvgNodes),
 	}
 
 	for _, rk := range a.OrderedResKeys {
@@ -95,34 +96,24 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 		if a.TotalNodeCount > 0 {
 			gShare = 100.0 * float64(gCnt) / float64(a.TotalNodeCount)
 		}
-		nMeta := asMap(sampleN["metadata"])
-		nLabels := asMap(nMeta["labels"])
-		nCap := asMap(asMap(sampleN["status"])["capacity"])
+		nMeta := schema.AsMap(sampleN["metadata"])
+		nLabels := schema.AsMap(nMeta["labels"])
+		nCap := schema.AsMap(schema.AsMap(sampleN["status"])["capacity"])
 		gTitle := DescribeNodeGroup(sampleN, gIdx, grp)
 
 		accelCells := "none"
 		if len(a.AccelResources) > 0 {
 			cells := make([]string, len(a.AccelResources))
 			for i, ar := range a.AccelResources {
-				if v, ok := nCap[ar]; ok {
-					cells[i] = pyStr(v)
-				} else {
-					cells[i] = "0"
-				}
+				cells[i] = mapStrOr(nCap, ar, "0")
 			}
 			accelCells = strings.Join(cells, " | ")
 		}
 
-		labelKeys := make([]string, 0, len(nLabels))
-		for k := range nLabels {
-			labelKeys = append(labelKeys, k)
-		}
-		sort.Strings(labelKeys)
 		var keyLblItems []string
-		for _, k := range labelKeys {
+		for _, k := range slices.Sorted(maps.Keys(nLabels)) {
 			if a.NonUniqueLabelKeys[k] && !standardIgnoredNodeLabels[k] {
-				vs := pyStr(nLabels[k])
-				if vs != "" {
+				if vs := pyStr(nLabels[k]); vs != "" {
 					keyLblItems = append(keyLblItems, fmt.Sprintf("`%s=%s`", k, vs))
 				}
 			}
@@ -135,26 +126,14 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 			keyLblStr = strings.Join(keyLblItems, ", ")
 		}
 
-		nodeName := "?"
-		if v, ok := nMeta["name"]; ok {
-			nodeName = pyStr(v)
-		}
-		cpuCap := "?"
-		if v, ok := nCap["cpu"]; ok {
-			cpuCap = pyStr(v)
-		}
-		memCap := "?"
-		if v, ok := nCap["memory"]; ok {
-			memCap = pyStr(v)
-		}
-		podsCap := "?"
-		if v, ok := nCap["pods"]; ok {
-			podsCap = pyStr(v)
-		}
-
 		md = append(md, fmt.Sprintf(
 			"| **%s** | **%s** | %.1f%% | `%s` | `%s` | `%s` | `%s` | %s | %s |",
-			gTitle, formatCommaInt(int64(gCnt)), gShare, nodeName, cpuCap, memCap, podsCap, accelCells, keyLblStr,
+			gTitle, schema.FormatCommaInt(int64(gCnt)), gShare,
+			mapStrOr(nMeta, "name", "?"),
+			mapStrOr(nCap, "cpu", "?"),
+			mapStrOr(nCap, "memory", "?"),
+			mapStrOr(nCap, "pods", "?"),
+			accelCells, keyLblStr,
 		))
 	}
 	md = append(md, "", "### 2.3 Sample Node Manifest (YAML) from Each Distinct Group", "")
@@ -162,17 +141,13 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 	for gIdx, grp := range a.NodeGroups {
 		sampleN := grp[0]
 		gTitle := DescribeNodeGroup(sampleN, gIdx, grp)
-		nMeta := asMap(sampleN["metadata"])
-		nName := fmt.Sprintf("node-%d", gIdx)
-		if v, ok := nMeta["name"]; ok {
-			nName = pyStr(v)
-		}
+		nName := mapStrOr(schema.AsMap(sampleN["metadata"]), "name", fmt.Sprintf("node-%d", gIdx))
 		var yamlObj any = sampleN
 		if ord, ok := a.OrderedNodes[nName]; ok {
 			yamlObj = ord
 		}
 		md = append(md,
-			fmt.Sprintf("#### %s — Sample Node `%s` (%s nodes in group)", gTitle, nName, formatCommaInt(int64(len(grp)))),
+			fmt.Sprintf("#### %s — Sample Node `%s` (%s nodes in group)", gTitle, nName, schema.FormatCommaInt(int64(len(grp)))),
 			"",
 			"```yaml",
 			schema.ToCleanYAML(yamlObj),
@@ -186,15 +161,27 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 func countNonEmptyNodeLabels(nodes []map[string]any, labelKey string) map[string]int {
 	counts := make(map[string]int)
 	for _, nObj := range nodes {
-		labels := asMap(asMap(nObj["metadata"])["labels"])
+		labels := schema.AsMap(schema.AsMap(nObj["metadata"])["labels"])
 		if val, ok := labels[labelKey]; ok && val != nil {
-			vs := pyStr(val)
-			if vs != "" {
+			if vs := pyStr(val); vs != "" {
 				counts[vs]++
 			}
 		}
 	}
 	return counts
+}
+
+func buildDomainSizeHist(domCounts map[string]int) ([]int, map[int]int, schema.SummaryStats) {
+	cntVals := make([]float64, 0, len(domCounts))
+	sizeHist := make(map[int]int)
+	for _, c := range domCounts {
+		cntVals = append(cntVals, float64(c))
+		sizeHist[c]++
+	}
+	sizes := slices.SortedFunc(maps.Keys(sizeHist), func(a, b int) int {
+		return cmp.Compare(b, a)
+	})
+	return sizes, sizeHist, schema.CalcSummaryStats(cntVals)
 }
 
 var extraTopoSubstrings = []string{"topology", "partition", "rack", "island", "cube", "zone", "block", "switch"}
@@ -207,18 +194,12 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 			fmt.Sprintf("This scenario defines **%d** Kueue `Topology` resource(s) for Topology-Aware Scheduling (`TAS`):", len(a.TopologiesByName)),
 			"",
 		)
-		topoNames := make([]string, 0, len(a.TopologiesByName))
-		for tName := range a.TopologiesByName {
-			topoNames = append(topoNames, tName)
-		}
-		sort.Strings(topoNames)
-
-		for idx, tName := range topoNames {
+		for idx, tName := range slices.Sorted(maps.Keys(a.TopologiesByName)) {
 			tIdx := idx + 1
 			tObj := a.TopologiesByName[tName]
 			var levels []string
-			for _, rawLv := range asSlice(asMap(tObj["spec"])["levels"]) {
-				lv := asMap(rawLv)
+			for _, rawLv := range schema.AsSlice(schema.AsMap(tObj["spec"])["levels"]) {
+				lv := schema.AsMap(rawLv)
 				if lv != nil && isTruthy(lv["nodeLabel"]) {
 					levels = append(levels, pyStr(lv["nodeLabel"]))
 				}
@@ -251,17 +232,11 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 				if len(domCounts) == 0 {
 					md = append(md, fmt.Sprintf(
 						"| `L%d` | `%s` | `0` | `0 / %s` | — | — | — | — | Unused | *(label absent on nodes)* |",
-						lvIdx, lblKey, formatCommaInt(int64(a.TotalNodeCount)),
+						lvIdx, lblKey, schema.FormatCommaInt(int64(a.TotalNodeCount)),
 					))
 					continue
 				}
-				cntVals := make([]float64, 0, len(domCounts))
-				distOfSizes := make(map[int]int)
-				for _, c := range domCounts {
-					cntVals = append(cntVals, float64(c))
-					distOfSizes[c]++
-				}
-				stC := schema.CalcSummaryStats(cntVals)
+				sizes, distOfSizes, stC := buildDomainSizeHist(domCounts)
 				covered := int64(stC.Sum)
 				balanced := "Uniform"
 				if stC.Min != stC.Max {
@@ -269,15 +244,7 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 				}
 				var sampleDoms string
 				if len(distOfSizes) == 1 {
-					var sizeVal int
-					for sz := range distOfSizes {
-						sizeVal = sz
-					}
-					domNames := make([]string, 0, len(domCounts))
-					for d := range domCounts {
-						domNames = append(domNames, d)
-					}
-					sort.Strings(domNames)
+					domNames := slices.Sorted(maps.Keys(domCounts))
 					limit := min(3, len(domNames))
 					sParts := make([]string, limit)
 					for j := 0; j < limit; j++ {
@@ -286,14 +253,9 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 					}
 					sampleDoms = strings.Join(sParts, ", ")
 					if len(domCounts) > 3 {
-						sampleDoms += fmt.Sprintf(", … (%dx `%d` nodes)", len(domCounts), sizeVal)
+						sampleDoms += fmt.Sprintf(", … (%dx `%d` nodes)", len(domCounts), sizes[0])
 					}
 				} else {
-					sizes := make([]int, 0, len(distOfSizes))
-					for sz := range distOfSizes {
-						sizes = append(sizes, sz)
-					}
-					sort.Sort(sort.Reverse(sort.IntSlice(sizes)))
 					sParts := make([]string, len(sizes))
 					for j, sz := range sizes {
 						numD := distOfSizes[sz]
@@ -303,8 +265,8 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 				}
 				md = append(md, fmt.Sprintf(
 					"| `L%d` | `%s` | **%s** | `%s / %s` | `%d` | `%d` | `%.1f` | `%d` | %s | %s |",
-					lvIdx, lblKey, formatCommaInt(int64(len(domCounts))),
-					formatCommaInt(covered), formatCommaInt(int64(a.TotalNodeCount)),
+					lvIdx, lblKey, schema.FormatCommaInt(int64(len(domCounts))),
+					schema.FormatCommaInt(covered), schema.FormatCommaInt(int64(a.TotalNodeCount)),
 					int(stC.Min), int(stC.P50), stC.Avg, int(stC.Max), balanced, sampleDoms,
 				))
 			}
@@ -315,7 +277,7 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 					fmt.Sprintf("#### Hierarchical Tree Branching Summary (`%s`)", tName),
 					"",
 					"```text",
-					fmt.Sprintf("Cluster Total: %s nodes", formatCommaInt(int64(a.TotalNodeCount))),
+					fmt.Sprintf("Cluster Total: %s nodes", schema.FormatCommaInt(int64(a.TotalNodeCount))),
 				)
 				for i, lblKey := range levels {
 					lvIdx := i + 1
@@ -325,22 +287,14 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 						md = append(md, fmt.Sprintf("%s└── L%d [%s]: 0 domains (not labeled on nodes)", indentStr, lvIdx, lblKey))
 						continue
 					}
-					sizeHist := make(map[int]int)
-					for _, c := range domCounts {
-						sizeHist[c]++
-					}
-					sizes := make([]int, 0, len(sizeHist))
-					for sz := range sizeHist {
-						sizes = append(sizes, sz)
-					}
-					sort.Sort(sort.Reverse(sort.IntSlice(sizes)))
+					sizes, sizeHist, _ := buildDomainSizeHist(domCounts)
 					hParts := make([]string, len(sizes))
 					for j, sz := range sizes {
 						hParts[j] = fmt.Sprintf("%d domain(s) of %d node(s)", sizeHist[sz], sz)
 					}
 					md = append(md, fmt.Sprintf(
 						"%s└── L%d [%s]: %s total domains (%s)",
-						indentStr, lvIdx, lblKey, formatCommaInt(int64(len(domCounts))), strings.Join(hParts, ", "),
+						indentStr, lvIdx, lblKey, schema.FormatCommaInt(int64(len(domCounts))), strings.Join(hParts, ", "),
 					))
 				}
 				md = append(md, "```", "")
@@ -355,21 +309,15 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 
 	coveredTopoKeys := make(map[string]bool)
 	for _, tObj := range a.TopologiesByName {
-		for _, rawLv := range asSlice(asMap(tObj["spec"])["levels"]) {
-			if lv := asMap(rawLv); lv != nil {
+		for _, rawLv := range schema.AsSlice(schema.AsMap(tObj["spec"])["levels"]) {
+			if lv := schema.AsMap(rawLv); lv != nil {
 				coveredTopoKeys[pyStrOrEmpty(lv["nodeLabel"])] = true
 			}
 		}
 	}
 
-	allLabelKeys := make([]string, 0, len(a.LabelValSets))
-	for lk := range a.LabelValSets {
-		allLabelKeys = append(allLabelKeys, lk)
-	}
-	sort.Strings(allLabelKeys)
-
 	var extraTopoKeys []string
-	for _, lk := range allLabelKeys {
+	for _, lk := range slices.Sorted(maps.Keys(a.LabelValSets)) {
 		if coveredTopoKeys[lk] || lk == "kubernetes.io/hostname" {
 			continue
 		}
@@ -409,25 +357,14 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 			if len(domCounts) == 0 {
 				continue
 			}
-			cntVals := make([]float64, 0, len(domCounts))
-			sizeHist := make(map[int]int)
-			for _, c := range domCounts {
-				cntVals = append(cntVals, float64(c))
-				sizeHist[c]++
-			}
-			stC := schema.CalcSummaryStats(cntVals)
-			sizes := make([]int, 0, len(sizeHist))
-			for sz := range sizeHist {
-				sizes = append(sizes, sz)
-			}
-			sort.Sort(sort.Reverse(sort.IntSlice(sizes)))
+			sizes, sizeHist, stC := buildDomainSizeHist(domCounts)
 			hParts := make([]string, len(sizes))
 			for j, sz := range sizes {
 				hParts[j] = fmt.Sprintf("%d × %d nodes", sizeHist[sz], sz)
 			}
 			md = append(md, fmt.Sprintf(
 				"| `%s` | **%s** | `%d` | `%d` | `%.1f` | `%d` | %s |",
-				lk, formatCommaInt(int64(len(domCounts))), int(stC.Min), int(stC.P50), stC.Avg, int(stC.Max), strings.Join(hParts, ", "),
+				lk, schema.FormatCommaInt(int64(len(domCounts))), int(stC.Min), int(stC.P50), stC.Avg, int(stC.Max), strings.Join(hParts, ", "),
 			))
 		}
 		md = append(md, "")

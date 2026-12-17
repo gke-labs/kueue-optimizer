@@ -16,7 +16,6 @@ package runner
 
 import (
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
@@ -335,17 +334,7 @@ func resolveCandidatePriority(
 }
 
 func canonicalResourceProfileKey(reqs map[string]any) string {
-	var parts []string
-	for _, rk := range sortedMapKeys(reqs) {
-		if rk == "pods" || rk == "ephemeral-storage" {
-			continue
-		}
-		val := roundTo(schema.ParseK8sQuantity(reqs[rk], rk), 6)
-		if val > 0 {
-			parts = append(parts, fmt.Sprintf("%s=%.6f", rk, val))
-		}
-	}
-	return strings.Join(parts, "|")
+	return schema.CanonicalResourceProfile(schema.ParseResourceQuantityMap(reqs))
 }
 
 func canonicalResourceProfileKeyStr(reqs map[string]string) string {
@@ -353,17 +342,7 @@ func canonicalResourceProfileKeyStr(reqs map[string]string) string {
 }
 
 func canonicalAccelProfileKey(reqs map[string]any) string {
-	var parts []string
-	for _, rk := range sortedMapKeys(reqs) {
-		if rk == "cpu" || rk == "memory" || rk == "pods" || rk == "ephemeral-storage" || strings.HasPrefix(rk, "hugepages-") {
-			continue
-		}
-		val := roundTo(schema.ParseK8sQuantity(reqs[rk], rk), 6)
-		if val > 0 {
-			parts = append(parts, fmt.Sprintf("%s=%.6f", rk, val))
-		}
-	}
-	return strings.Join(parts, "|")
+	return schema.CanonicalAccelProfile(schema.ParseResourceQuantityMap(reqs))
 }
 
 func canonicalAccelProfileKeyStr(reqs map[string]string) string {
@@ -445,26 +424,7 @@ func extractWorkflowPodSetTemplates(obj map[string]any, kind string) []workflowP
 			len(asMap(pSpec["overhead"])) > 0 ||
 			len(asMap(pSpec["resources"])) > 0 ||
 			limitsDiffer {
-			rawReqs = map[string]string{}
-			for rk, val := range parsed {
-				switch rk {
-				case "cpu":
-					mcpu := int(math.Round(val * 1000))
-					if mcpu%1000 == 0 {
-						rawReqs[rk] = strconv.Itoa(mcpu / 1000)
-					} else {
-						rawReqs[rk] = fmt.Sprintf("%dm", mcpu)
-					}
-				case "memory":
-					if math.Abs(val-math.Round(val)) < 1e-6 {
-						rawReqs[rk] = fmt.Sprintf("%dGi", int(math.Round(val)))
-					} else {
-						rawReqs[rk] = fmt.Sprintf("%dMi", int(math.Round(val*1024)))
-					}
-				default:
-					rawReqs[rk] = strconv.Itoa(int(math.Round(val)))
-				}
-			}
+			rawReqs = formatRequestQuantities(parsed)
 		}
 		if len(rawReqs) == 0 {
 			rawReqs = map[string]string{"cpu": "1", "memory": "1Gi"}
@@ -477,23 +437,6 @@ func extractWorkflowPodSetTemplates(obj map[string]any, kind string) []workflowP
 		})
 	}
 	return groups
-}
-
-func nodeMatchesFlavor(nodeDoc, flavorDoc map[string]any) bool {
-	if nodeDoc == nil || flavorDoc == nil {
-		return true
-	}
-	reqLabels := asMap(asMap(flavorDoc["spec"])["nodeLabels"])
-	if len(reqLabels) == 0 {
-		return true
-	}
-	nLabels := asMap(asMap(nodeDoc["metadata"])["labels"])
-	for k, v := range reqLabels {
-		if asString(nLabels[k]) != asString(v) {
-			return false
-		}
-	}
-	return true
 }
 
 func getPodMetaAnnotationOrLabel(meta map[string]any, key string) string {

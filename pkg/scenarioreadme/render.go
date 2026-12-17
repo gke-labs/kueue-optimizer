@@ -16,39 +16,80 @@ package scenarioreadme
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
+// ExtractChamberLengthWarning returns the marked chamber-length warning block of AGENTS.md
+// (markers included) with MultiKueue parent AGENTS.md fallback, or empty string if absent.
+func ExtractChamberLengthWarning(scenarioDir string) (string, error) {
+	return schema.ExtractChamberLengthWarningE(scenarioDir)
+}
+
 func FmtQuantity(val float64, resourceName string) string {
 	return schema.FormatResourceQuantity(val, resourceName, true)
 }
 
+func joinCodeList(items []string, emptyFallback string) string {
+	if len(items) == 0 {
+		return emptyFallback
+	}
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = fmt.Sprintf("`%s`", item)
+	}
+	return strings.Join(quoted, ", ")
+}
+
+func formatCodeKVMap[V any](m map[string]V) string {
+	keys := slices.Sorted(maps.Keys(m))
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = fmt.Sprintf("`%s=%s`", k, pyStr(m[k]))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatSortedCodeCounts(counts map[string]int) string {
+	keys := slices.Sorted(maps.Keys(counts))
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = fmt.Sprintf("%d `%s`", counts[k], k)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatDeploymentUpdateCounts(events []DeploymentUpdateEvent) string {
+	counts := make(map[string]int)
+	for _, du := range events {
+		for _, ut := range du.UpdateTypes {
+			counts[ut]++
+		}
+	}
+	return formatSortedCodeCounts(counts)
+}
+
 func formatNamespaceSelector(selector map[string]any) string {
 	var parts []string
-	if matchLabels := asMap(selector["matchLabels"]); matchLabels != nil {
-		keys := make([]string, 0, len(matchLabels))
-		for k := range matchLabels {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
+	if matchLabels := schema.AsMap(selector["matchLabels"]); matchLabels != nil {
+		for _, k := range slices.Sorted(maps.Keys(matchLabels)) {
 			parts = append(parts, fmt.Sprintf("%s=%s", k, pyStr(matchLabels[k])))
 		}
 	}
-	if matchExprs := asSlice(selector["matchExpressions"]); matchExprs != nil {
+	if matchExprs := schema.AsSlice(selector["matchExpressions"]); matchExprs != nil {
 		for _, rawExpr := range matchExprs {
-			expr := asMap(rawExpr)
+			expr := schema.AsMap(rawExpr)
 			if expr == nil {
 				continue
 			}
 			key := pyStrOrEmpty(expr["key"])
 			op := pyStrOrEmpty(expr["operator"])
-			rawVals := asSlice(expr["values"])
+			rawVals := schema.AsSlice(expr["values"])
 			vals := make([]string, 0, len(rawVals))
 			for _, rv := range rawVals {
 				vals = append(vals, pyStr(rv))
@@ -117,7 +158,7 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 	totalWFPodStats := schema.CalcSummaryStats(allPods)
 
 	capSummaryParts := []string{
-		fmt.Sprintf("**%s nodes**", formatCommaInt(int64(a.TotalNodeCount))),
+		fmt.Sprintf("**%s nodes**", schema.FormatCommaInt(int64(a.TotalNodeCount))),
 		fmt.Sprintf("`%s`", FmtQuantity(a.ClusterCap["cpu"], "cpu")),
 		fmt.Sprintf("`%s`", FmtQuantity(a.ClusterCap["memory"], "memory")),
 	}
@@ -129,9 +170,9 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 	md = append(md, fmt.Sprintf("| **Scenario Directory** | `%s` |", a.RelDir))
 	md = append(md, fmt.Sprintf(
 		"| **Raw Event Counts** | `infra.json`: **%s** events · `workflows.json`: **%s** events · `execution-time.json`: **%s** events |",
-		formatCommaInt(int64(a.InfraEventsCount)),
-		formatCommaInt(int64(a.WorkflowEventsCount)),
-		formatCommaInt(int64(a.ExecIndex.TotalEvents)),
+		schema.FormatCommaInt(int64(a.InfraEventsCount)),
+		schema.FormatCommaInt(int64(a.WorkflowEventsCount)),
+		schema.FormatCommaInt(int64(a.ExecIndex.TotalEvents)),
 	))
 
 	postT0NodeNote := ""
@@ -140,16 +181,7 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 		for _, e := range a.PostT0NodeEvents {
 			evCounts[e.EventType]++
 		}
-		evKeys := make([]string, 0, len(evCounts))
-		for k := range evCounts {
-			evKeys = append(evKeys, k)
-		}
-		sort.Strings(evKeys)
-		descParts := make([]string, 0, len(evKeys))
-		for _, k := range evKeys {
-			descParts = append(descParts, fmt.Sprintf("%d `%s`", evCounts[k], k))
-		}
-		postT0NodeNote = fmt.Sprintf("; +%d post-$t_0$ `Node` event(s): %s", len(a.PostT0NodeEvents), strings.Join(descParts, ", "))
+		postT0NodeNote = fmt.Sprintf("; +%d post-$t_0$ `Node` event(s): %s", len(a.PostT0NodeEvents), formatSortedCodeCounts(evCounts))
 	}
 	md = append(md, fmt.Sprintf(
 		"| **Cluster Capacity** | %s (%d distinct node group%s%s) |",
@@ -159,19 +191,7 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 		postT0NodeNote,
 	))
 
-	topoNames := make([]string, 0, len(a.TopologiesByName))
-	for t := range a.TopologiesByName {
-		topoNames = append(topoNames, t)
-	}
-	sort.Strings(topoNames)
-	topoListStr := "none"
-	if len(topoNames) > 0 {
-		quoted := make([]string, len(topoNames))
-		for i, t := range topoNames {
-			quoted[i] = fmt.Sprintf("`%s`", t)
-		}
-		topoListStr = strings.Join(quoted, ", ")
-	}
+	topoListStr := joinCodeList(slices.Sorted(maps.Keys(a.TopologiesByName)), "none")
 	md = append(md, fmt.Sprintf("| **Topology Configuration** | **%d** `Topology` CRD(s) (%s) |", len(a.TopologiesByName), topoListStr))
 
 	initPrimPct := 0.0
@@ -180,13 +200,13 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 	}
 	var initNotes []string
 	if a.SynthesizedInitialPods > 0 {
-		initNotes = append(initNotes, fmt.Sprintf("includes %s synthesized from pre-admitted $t_0$ workloads", formatCommaInt(int64(a.SynthesizedInitialPods))))
+		initNotes = append(initNotes, fmt.Sprintf("includes %s synthesized from pre-admitted $t_0$ workloads", schema.FormatCommaInt(int64(a.SynthesizedInitialPods))))
 	}
 	if a.AggregatedInitialNodeRecords > 0 {
 		initNotes = append(initNotes, fmt.Sprintf(
 			"includes %s unmanaged pod(s) from %s per-node aggregate record(s)",
-			formatCommaInt(int64(a.AggregatedInitialPods)),
-			formatCommaInt(int64(a.AggregatedInitialNodeRecords)),
+			schema.FormatCommaInt(int64(a.AggregatedInitialPods)),
+			schema.FormatCommaInt(int64(a.AggregatedInitialNodeRecords)),
 		))
 	}
 	extraInitNote := ""
@@ -195,9 +215,9 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 	}
 	md = append(md, fmt.Sprintf(
 		"| **Initial In-Flight Pods at $t_0$** | **%s** pods across **%s** / %s nodes (initial `%s` utilization: **%.2f%%**%s) |",
-		formatCommaInt(int64(a.TotalInitialPods)),
-		formatCommaInt(int64(len(a.InitNodesUsed))),
-		formatCommaInt(int64(a.TotalNodeCount)),
+		schema.FormatCommaInt(int64(a.TotalInitialPods)),
+		schema.FormatCommaInt(int64(len(a.InitNodesUsed))),
+		schema.FormatCommaInt(int64(a.TotalNodeCount)),
 		a.PrimarySatResource,
 		initPrimPct,
 		extraInitNote,
@@ -212,40 +232,34 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 	))
 
 	if a.KueueConfiguration != nil {
-		fsBlk := asMap(a.KueueConfiguration["fairSharing"])
+		fsBlk := schema.AsMap(a.KueueConfiguration["fairSharing"])
 		var fsSummary string
-		fsDisabled := false
-		if fsBlk == nil {
-			fsDisabled = true
-		} else if en, ok := fsBlk["enable"].(bool); ok && !en {
-			fsDisabled = true
+		fsDisabled := fsBlk == nil
+		if !fsDisabled {
+			if en, ok := schema.AsBool(fsBlk["enable"]); ok && !en {
+				fsDisabled = true
+			}
 		}
 		if !fsDisabled {
-			rawStrats := asSlice(fsBlk["preemptionStrategies"])
+			rawStrats := schema.AsSlice(fsBlk["preemptionStrategies"])
 			var strats []string
 			if len(rawStrats) > 0 {
 				for _, x := range rawStrats {
 					strats = append(strats, pyStr(x))
 				}
 			} else {
-				strats = []string{"LessThanOrEqualToFinalShare", "LessThanInitialShare"}
+				strats = schema.DefaultFairSharingPreemptionStrategies
 			}
 			fsSummary = fmt.Sprintf("enabled (`[%s]`)", strings.Join(strats, ", "))
 		} else {
 			fsSummary = "**disabled globally** (`Classical Preemption`)"
 		}
 
-		afsBlk := asMap(a.KueueConfiguration["admissionFairSharing"])
+		afsBlk := schema.AsMap(a.KueueConfiguration["admissionFairSharing"])
 		afsSummary := "disabled"
 		if afsBlk != nil {
-			hl := "0s"
-			if v, ok := afsBlk["usageHalfLifeTime"]; ok {
-				hl = pyStr(v)
-			}
-			si := "5m"
-			if v, ok := afsBlk["usageSamplingInterval"]; ok {
-				si = pyStr(v)
-			}
+			hl := mapStrOr(afsBlk, "usageHalfLifeTime", "0s")
+			si := mapStrOr(afsBlk, "usageSamplingInterval", "5m")
 			afsSummary = fmt.Sprintf("enabled (`usageHalfLifeTime=%s`, `usageSamplingInterval=%s`)", hl, si)
 		}
 
@@ -255,13 +269,13 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 		}
 		if mjwqRaw, ok := a.KueueConfiguration["manageJobsWithoutQueueName"]; ok && mjwqRaw != nil {
 			mjwq := "false"
-			if b, ok := mjwqRaw.(bool); ok && b {
+			if b, ok := schema.AsBool(mjwqRaw); ok && b {
 				mjwq = "true"
 			}
 			cfgParts = append(cfgParts, fmt.Sprintf("`manageJobsWithoutQueueName`: `%s`", mjwq))
 		}
 		if rawSel, exists := a.KueueConfiguration["managedJobsNamespaceSelector"]; exists {
-			if sel := asMap(rawSel); sel != nil {
+			if sel := schema.AsMap(rawSel); sel != nil {
 				cfgParts = append(cfgParts, fmt.Sprintf("`managedJobsNamespaceSelector`: %s", formatNamespaceSelector(sel)))
 			}
 		}
@@ -277,22 +291,7 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 
 	depUpdNote := ""
 	if len(a.DeploymentUpdateEvents) > 0 {
-		updTypeCounts := make(map[string]int)
-		for _, du := range a.DeploymentUpdateEvents {
-			for _, ut := range du.UpdateTypes {
-				updTypeCounts[ut]++
-			}
-		}
-		utKeys := make([]string, 0, len(updTypeCounts))
-		for k := range updTypeCounts {
-			utKeys = append(utKeys, k)
-		}
-		sort.Strings(utKeys)
-		utParts := make([]string, 0, len(utKeys))
-		for _, k := range utKeys {
-			utParts = append(utParts, fmt.Sprintf("%d `%s`", updTypeCounts[k], k))
-		}
-		depUpdNote = fmt.Sprintf(" + **%s** `Deployment` `Update` event(s) (%s)", formatCommaInt(int64(len(a.DeploymentUpdateEvents))), strings.Join(utParts, ", "))
+		depUpdNote = fmt.Sprintf(" + **%s** `Deployment` `Update` event(s) (%s)", schema.FormatCommaInt(int64(len(a.DeploymentUpdateEvents))), formatDeploymentUpdateCounts(a.DeploymentUpdateEvents))
 	}
 
 	if len(a.UnadmittedWFs) > 0 {
@@ -313,24 +312,24 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 					peakTotal += w.TotalPods
 				}
 			}
-			peakNote = fmt.Sprintf(", peak %s after `ScaleUp`", formatCommaInt(int64(peakTotal)))
+			peakNote = fmt.Sprintf(", peak %s after `ScaleUp`", schema.FormatCommaInt(int64(peakTotal)))
 		}
 		md = append(md, fmt.Sprintf(
 			"| **Unadmitted Workloads** | **%s** `NotAdmitted` arrivals (%s total pods%s; gang size min=%d, p50=%d, p90=%d, max=%d) + **%s** pre-admitted at $t_0$%s |",
-			formatCommaInt(int64(len(a.UnadmittedWFs))),
-			formatCommaInt(int64(totalWFPodStats.Sum)),
+			schema.FormatCommaInt(int64(len(a.UnadmittedWFs))),
+			schema.FormatCommaInt(int64(totalWFPodStats.Sum)),
 			peakNote,
 			int(totalWFPodStats.Min),
 			int(totalWFPodStats.P50),
 			int(totalWFPodStats.P90),
 			int(totalWFPodStats.Max),
-			formatCommaInt(int64(len(a.AdmittedAtStartWFs))),
+			schema.FormatCommaInt(int64(len(a.AdmittedAtStartWFs))),
 			depUpdNote,
 		))
 	} else {
 		md = append(md, fmt.Sprintf(
 			"| **Unadmitted Workloads** | **0** `NotAdmitted` arrivals + **%s** pre-admitted at $t_0$%s |",
-			formatCommaInt(int64(len(a.AdmittedAtStartWFs))),
+			schema.FormatCommaInt(int64(len(a.AdmittedAtStartWFs))),
 			depUpdNote,
 		))
 	}
@@ -338,7 +337,7 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 	if len(finiteUnadmitted) > 0 {
 		lrNote := ""
 		if longRunningDeps > 0 {
-			lrNote = fmt.Sprintf(" *(excludes %s long-running `Deployment` workload(s))*", formatCommaInt(int64(longRunningDeps)))
+			lrNote = fmt.Sprintf(" *(excludes %s long-running `Deployment` workload(s))*", schema.FormatCommaInt(int64(longRunningDeps)))
 		}
 		md = append(md, fmt.Sprintf(
 			"| **Execution Duration Quantiles** | `min=%s`, `P50=%s`, `AVG=%s`, `P90=%s`, `P99=%s`, `max=%s`%s |",
@@ -353,7 +352,7 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 	} else if longRunningDeps > 0 {
 		md = append(md, fmt.Sprintf(
 			"| **Execution Duration Quantiles** | n/a *(all %s unadmitted workload(s) are long-running `Deployment`s without finite duration)* |",
-			formatCommaInt(int64(longRunningDeps)),
+			schema.FormatCommaInt(int64(longRunningDeps)),
 		))
 	} else {
 		md = append(md, "| **Execution Duration Quantiles** | n/a |")
@@ -403,6 +402,8 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 	md = append(md, "")
 	return md
 }
+
+// RenderScenarioReadme renders a full scenario README.md document from a precomputed ScenarioAnalysis.
 func RenderScenarioReadme(analysis *ScenarioAnalysis, opts RenderOptions) string {
 	repoRoot := resolveRepoRoot(analysis.ScenarioDir, opts.RepoRoot)
 	genRef := opts.GeneratorRef
@@ -422,6 +423,10 @@ func RenderScenarioReadme(analysis *ScenarioAnalysis, opts RenderOptions) string
 
 	plan5m := analysis.BuildTargetWindowPlan(300.0, "5m")
 	plan10m := analysis.BuildTargetWindowPlan(600.0, "10m")
+	cqRGCache := make(map[string]RGTotals, len(analysis.CQsByName))
+	for cqName, cqObj := range analysis.CQsByName {
+		cqRGCache[cqName] = ExtractRGTotals(schema.AsMap(cqObj["spec"]))
+	}
 
 	md := []string{
 		fmt.Sprintf("# Test Scenario Summary: `%s`", analysis.ScenarioTitle),
@@ -439,9 +444,9 @@ func RenderScenarioReadme(analysis *ScenarioAnalysis, opts RenderOptions) string
 	md = append(md, renderNodesSection(analysis)...)
 	md = append(md, renderTopologySection(analysis)...)
 	md = append(md, renderInitialPodsSection(analysis)...)
-	md = append(md, renderKueueSetupSection(analysis)...)
+	md = append(md, renderKueueSetupSection(analysis, cqRGCache)...)
 	md = append(md, renderTimelineSection(analysis)...)
-	md = append(md, renderWorkloadAnalysisSection(analysis, plan5m, plan10m, testrunnerCmd)...)
+	md = append(md, renderWorkloadAnalysisSection(analysis, cqRGCache, plan5m, plan10m, testrunnerCmd)...)
 
 	out := strings.TrimRightFunc(strings.Join(md, "\n"), unicode.IsSpace) + "\n"
 	if opts.CommandRewrite != nil {

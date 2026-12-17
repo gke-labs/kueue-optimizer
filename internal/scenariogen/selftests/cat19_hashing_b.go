@@ -16,7 +16,6 @@ package selftests
 
 import (
 	"fmt"
-	"strconv"
 
 	"github.com/gke-labs/kueue-optimizer/internal/scenariogen/common"
 )
@@ -34,11 +33,6 @@ func makeHashBatchJobWFAndExec(
 	if len(extraLabels) > 0 {
 		labels.Merge(extraLabels)
 	}
-	res := common.Obj(
-		common.K("cpu", strconv.Itoa(tpuPerPod*2)),
-		common.K("memory", fmt.Sprintf("%dGi", tpuPerPod*8)),
-		common.K("google.com/tpu", strconv.Itoa(tpuPerPod)),
-	)
 	jobObj := common.Obj(
 		common.K("apiVersion", "batch/v1"),
 		common.K("kind", "Job"),
@@ -55,73 +49,30 @@ func makeHashBatchJobWFAndExec(
 			common.K("completions", parallelism),
 			common.K("template", common.Obj(
 				common.K("metadata", common.Obj(common.K("labels", common.Obj(common.K("app", name))))),
-				common.K("spec", common.Obj(
-					common.K("restartPolicy", "Never"),
-					common.K("containers", []common.OrderedObj{
-						common.Obj(
-							common.K("name", "worker"),
-							common.K("image", "registry.k8s.io/pause:3.10"),
-							common.K("resources", common.Obj(
-								common.K("requests", res.Clone()),
-								common.K("limits", res.Clone()),
-							)),
-						),
-					}),
-				)),
+				common.K("spec", common.MakeKWOKPodSpec(common.PodSpecOptions{
+					RestartPolicy:       "Never",
+					NoDefaultToleration: true,
+					Resources:           common.MakeResourceMap(tpuPerPod*2, tpuPerPod*8, tpuPerPod),
+				})),
 			)),
 		)),
 	)
-	wfEv := common.Obj(
-		common.K("timestamp", fmtTS(arrivalSec)),
-		common.K("eventType", "New"),
-		common.K("workloadState", "NotAdmitted"),
-		common.K("payload", common.Obj(
-			common.K("objectKind", "Job"),
-			common.K("name", name),
-			common.K("namespace", defaultNS),
-			common.K("creationTime", fmtTS(arrivalSec)),
-			common.K("localQueueName", localQueue),
-			common.K("object", jobObj),
-		)),
-	)
-	execEvs := []common.OrderedObj{
-		common.Obj(
-			common.K("timestamp", fmtTS(admitSec)),
-			common.K("eventType", "Admitted"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", common.Obj(
-				common.K("workloadName", wlName),
-				common.K("namespace", defaultNS),
-				common.K("ownerKind", "Job"),
-				common.K("ownerName", name),
-				common.K("localQueueName", localQueue),
-				common.K("clusterQueueName", "cq-hash-dep"),
-				common.K("priority", priority),
-				common.K("priorityClassName", priorityClass),
-				common.K("admittedTime", fmtTS(admitSec)),
-			)),
-		),
-		common.Obj(
-			common.K("timestamp", fmtTS(admitSec+execSec)),
-			common.K("eventType", "FullExecution"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", common.Obj(
-				common.K("workloadName", wlName),
-				common.K("namespace", defaultNS),
-				common.K("ownerKind", "Job"),
-				common.K("ownerName", name),
-				common.K("localQueueName", localQueue),
-				common.K("clusterQueueName", "cq-hash-dep"),
-				common.K("priority", priority),
-				common.K("priorityClassName", priorityClass),
-				common.K("admittedTime", fmtTS(admitSec)),
-				common.K("endTime", fmtTS(admitSec+execSec)),
-				common.K("executionDurationSeconds", common.PyFloat(execSec)),
-				common.K("executionDuration", fmt.Sprintf("%ds", int(execSec))),
-				common.K("executionType", "Full"),
-			)),
-		),
-	}
+	wfEv := common.MakeWorkflowEvent(fmtTS(arrivalSec), "New", "NotAdmitted", jobObj)
+	execEvs := common.MakeAdmittedAndCompletedExecEvents(common.ExecPairOptions{
+		WorkloadName:      wlName,
+		Namespace:         defaultNS,
+		OwnerKind:         "Job",
+		OwnerName:         name,
+		LocalQueueName:    localQueue,
+		ClusterQueueName:  "cq-hash-dep",
+		Priority:          common.IntPtr(priority),
+		PriorityClassName: priorityClass,
+		AdmittedTime:      fmtTS(admitSec),
+		EndTime:           fmtTS(admitSec + execSec),
+		DurationSec:       execSec,
+		DurationStr:       fmt.Sprintf("%ds", int(execSec)),
+		ExecutionTypeLast: true,
+	})
 	return wfEv, execEvs
 }
 
@@ -138,11 +89,6 @@ func makeHashedDeploymentObj(
 	depLabels.Merge(sensitiveLabels)
 	tplLabels := common.Obj(common.K("app", selectorVal))
 	tplLabels.Merge(sensitiveLabels)
-	res := common.Obj(
-		common.K("cpu", strconv.Itoa(tpuPerPod*2)),
-		common.K("memory", fmt.Sprintf("%dGi", tpuPerPod*8)),
-		common.K("google.com/tpu", strconv.Itoa(tpuPerPod)),
-	)
 	return common.Obj(
 		common.K("apiVersion", "apps/v1"),
 		common.K("kind", "Deployment"),
@@ -171,19 +117,12 @@ func makeHashedDeploymentObj(
 						common.K("kueue-optimizer.gke.io/template-hash", templateHash),
 					)),
 				)),
-				common.K("spec", common.Obj(
-					common.K("restartPolicy", "Always"),
-					common.K("containers", []common.OrderedObj{
-						common.Obj(
-							common.K("name", "server"),
-							common.K("image", "registry.k8s.io/pause:3.10"),
-							common.K("resources", common.Obj(
-								common.K("requests", res.Clone()),
-								common.K("limits", res.Clone()),
-							)),
-						),
-					}),
-				)),
+				common.K("spec", common.MakeKWOKPodSpec(common.PodSpecOptions{
+					RestartPolicy:       "Always",
+					NoDefaultToleration: true,
+					ContainerName:       "server",
+					Resources:           common.MakeResourceMap(tpuPerPod*2, tpuPerPod*8, tpuPerPod),
+				})),
 			)),
 		)),
 	)
@@ -206,18 +145,19 @@ func buildHashingPartB() []*ScenarioSpec {
 	hBatchJob := hmacName(salt94, "offline-eval-01")
 	hBatchWL := hmacName(salt94, "job-offline-eval-01-wl")
 
-	inf94 := []common.OrderedObj{makeInfraEvent(makeNamespace(defaultNS))}
+	var inf94 []common.OrderedObj
+	appendInfra(&inf94, makeNamespace(defaultNS))
 	for i := 0; i < 4; i++ {
-		inf94 = append(inf94, makeInfraEvent(makeNode(i, nodeOpts{tpuPerNode: common.IntPtr(4), cpuPerNode: 16, memGiPerNode: 64})))
+		appendInfra(&inf94, makeNode(i, nodeOpts{tpuPerNode: common.IntPtr(4), cpuPerNode: 16, memGiPerNode: 64}))
 	}
-	inf94 = append(inf94,
-		makeInfraEvent(makeFlavor(defaultFlavor, "")),
-		makeInfraEvent(makePriorityClass("p-std", 500)),
-		makeInfraEvent(makeClusterQueue("cq-hash-dep", cqOpts{
+	appendInfra(&inf94,
+		makeFlavor(defaultFlavor, ""),
+		makePriorityClass("p-std", 500),
+		makeClusterQueue("cq-hash-dep", cqOpts{
 			tpuQuota: 8, cpuQuota: common.IntPtr(32), memGiQuota: common.IntPtr(128),
 			queueingStrategy: "StrictFIFO", withinCQ: "Never", reclaimWithinCohort: "Never",
-		})),
-		makeInfraEvent(makeLocalQueue("lq-hash-dep", "cq-hash-dep", defaultNS)),
+		}),
+		makeLocalQueue("lq-hash-dep", "cq-hash-dep", defaultNS),
 	)
 
 	depV1R4 := makeHashedDeploymentObj(hDep, hAppLbl, "lq-hash-dep", "p-std", 4, 2, thV1, hDepSens)
@@ -228,78 +168,11 @@ func buildHashingPartB() []*ScenarioSpec {
 	batchWF94, batchEx94 := makeHashBatchJobWFAndExec(hBatchJob, hBatchWL, "lq-hash-dep", "p-std", 500, 4, 1, 6.0, 16.0, 18.0, hDepSens)
 
 	wf94 := []common.OrderedObj{
-		common.Obj(
-			common.K("timestamp", fmtTS(0.0)),
-			common.K("eventType", "New"),
-			common.K("workloadState", "NotAdmitted"),
-			common.K("payload", common.Obj(
-				common.K("objectKind", "Deployment"),
-				common.K("name", hDep),
-				common.K("namespace", defaultNS),
-				common.K("creationTime", fmtTS(0.0)),
-				common.K("localQueueName", "lq-hash-dep"),
-				common.K("replicas", 4),
-				common.K("readyReplicas", 0),
-				common.K("paused", false),
-				common.K("templateHash", thV1),
-				common.K("object", depV1R4),
-			)),
-		),
-		common.Obj(
-			common.K("timestamp", fmtTS(8.0)),
-			common.K("eventType", "Update"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", common.Obj(
-				common.K("objectKind", "Deployment"),
-				common.K("name", hDep),
-				common.K("namespace", defaultNS),
-				common.K("creationTime", fmtTS(0.0)),
-				common.K("localQueueName", "lq-hash-dep"),
-				common.K("replicas", 4),
-				common.K("readyReplicas", 4),
-				common.K("paused", false),
-				common.K("templateHash", thV2),
-				common.K("updateTypes", []string{"Upgrade"}),
-				common.K("object", depV2R4),
-			)),
-		),
+		makeDepWFEvent(depWFOpts{eventOffsetSec: 0.0, eventType: "New", workloadState: "NotAdmitted", readyReplicas: 0, deployObj: depV1R4, updateTypesBeforeObject: true}),
+		makeDepWFEvent(depWFOpts{eventOffsetSec: 8.0, eventType: "Update", workloadState: "Admitted", readyReplicas: 4, deployObj: depV2R4, updateTypes: []string{"Upgrade"}, updateTypesBeforeObject: true}),
 		batchWF94,
-		common.Obj(
-			common.K("timestamp", fmtTS(18.0)),
-			common.K("eventType", "Update"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", common.Obj(
-				common.K("objectKind", "Deployment"),
-				common.K("name", hDep),
-				common.K("namespace", defaultNS),
-				common.K("creationTime", fmtTS(0.0)),
-				common.K("localQueueName", "lq-hash-dep"),
-				common.K("replicas", 2),
-				common.K("readyReplicas", 4),
-				common.K("paused", false),
-				common.K("templateHash", thV2),
-				common.K("updateTypes", []string{"ScaleDown"}),
-				common.K("object", depV2R2),
-			)),
-		),
-		common.Obj(
-			common.K("timestamp", fmtTS(26.0)),
-			common.K("eventType", "Update"),
-			common.K("workloadState", "NotAdmitted"),
-			common.K("payload", common.Obj(
-				common.K("objectKind", "Deployment"),
-				common.K("name", hDep),
-				common.K("namespace", defaultNS),
-				common.K("creationTime", fmtTS(0.0)),
-				common.K("localQueueName", "lq-hash-dep"),
-				common.K("replicas", 0),
-				common.K("readyReplicas", 0),
-				common.K("paused", false),
-				common.K("templateHash", thV2),
-				common.K("updateTypes", []string{"ScaleDown", "StateTransition"}),
-				common.K("object", depV2R0),
-			)),
-		),
+		makeDepWFEvent(depWFOpts{eventOffsetSec: 18.0, eventType: "Update", workloadState: "Admitted", readyReplicas: 4, deployObj: depV2R2, updateTypes: []string{"ScaleDown"}, updateTypesBeforeObject: true}),
+		makeDepWFEvent(depWFOpts{eventOffsetSec: 26.0, eventType: "Update", workloadState: "NotAdmitted", readyReplicas: 0, deployObj: depV2R0, updateTypes: []string{"ScaleDown", "StateTransition"}, updateTypesBeforeObject: true}),
 	}
 
 	scenarios = append(scenarios, &ScenarioSpec{
@@ -308,7 +181,7 @@ func buildHashingPartB() []*ScenarioSpec {
 		Category:         cat,
 		Title:            "`--hash-names` `Deployment` Salted `templateHash` Rolling `Upgrade` & `ScaleDown -> 0`",
 		FeatureFocus:     "Verifies an anonymized `Deployment` (`h-<32hex>` name & matching hashed selectors) rolls over cleanly across distinct HMAC-salted `th-<16hex>` `templateHash` annotations, releases quota on `ScaleDown 4 -> 2` to unblock a hashed batch `Job`, and credits all retired replicas on `ScaleDown -> 0`",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st94-hash-names-deployment-salted-upgrade-and-scale --duration 34s",
+		CmdFlags:         "--duration 34s",
 		SetupSummary:     fmt.Sprintf("4 nodes (`16` TPUs), `cq-hash-dep` (`8` TPUs). Hashed `Deployment` (`replicas: 4`, `2` TPUs/pod = `8` TPUs, `maxUnavailable: 1, maxSurge: 0`) rolls from salted `%s` to `%s` at `t=+8s`; hashed batch `Job` (`4` TPUs, `6s`) arrives at `t=+16s`; `ScaleDown 4 -> 2` at `t=+18s` unblocks it; `ScaleDown 2 -> 0` at `t=+26s`.", thV1, thV2),
 		ExpectedBehavior: "Distinct salted `templateHash` triggers a real `ReplicaSet` rollover (`4` v1 pods cleanly replaced by `4` v2 pods under `8`-TPU cap). At `t=+18s`, `ScaleDown 4 -> 2` frees `4` TPUs so the hashed batch `Job` admits (`wait ~2s`) and finishes at `~t=24s`. At `t=+26s`, `ScaleDown 2 -> 0` retires the last `2` replicas cleanly (`0` evictions).",
 		ExpectedMetrics: []string{
@@ -332,20 +205,21 @@ func buildHashingPartB() []*ScenarioSpec {
 
 	// st95: Hashed 7-Level TAS + Annotation-Only t0 PodGroup + Preemption
 	salt95 := []byte("st95-kueue-optimizer-hmac-salt-v1")
-	inf95 := []common.OrderedObj{makeInfraEvent(makeNamespace(defaultNS))}
+	var inf95 []common.OrderedObj
+	appendInfra(&inf95, makeNamespace(defaultNS))
 	for i := 0; i < 4; i++ {
-		inf95 = append(inf95, makeInfraEvent(makeNode(i, nodeOpts{tpuPerNode: common.IntPtr(4), cpuPerNode: 16, memGiPerNode: 64, withTopology: true})))
+		appendInfra(&inf95, makeNode(i, nodeOpts{tpuPerNode: common.IntPtr(4), cpuPerNode: 16, memGiPerNode: 64, withTopology: true}))
 	}
-	inf95 = append(inf95,
-		makeInfraEvent(makeTopology(defaultTopology)),
-		makeInfraEvent(makeFlavor(defaultFlavor, defaultTopology)),
-		makeInfraEvent(makePriorityClass("p-low", 100)),
-		makeInfraEvent(makePriorityClass("p-high", 1000)),
-		makeInfraEvent(makeClusterQueue("cq-hash-tas", cqOpts{
+	appendInfra(&inf95,
+		makeTopology(defaultTopology),
+		makeFlavor(defaultFlavor, defaultTopology),
+		makePriorityClass("p-low", 100),
+		makePriorityClass("p-high", 1000),
+		makeClusterQueue("cq-hash-tas", cqOpts{
 			tpuQuota: 16, cpuQuota: common.IntPtr(64), memGiQuota: common.IntPtr(256),
 			queueingStrategy: "StrictFIFO", withinCQ: "LowerPriority", reclaimWithinCohort: "Never",
-		})),
-		makeInfraEvent(makeLocalQueue("lq-hash-tas", "cq-hash-tas", defaultNS)),
+		}),
+		makeLocalQueue("lq-hash-tas", "cq-hash-tas", defaultNS),
 	)
 
 	var wf95, ex95 []common.OrderedObj
@@ -371,75 +245,32 @@ func buildHashingPartB() []*ScenarioSpec {
 					common.K("kueue.x-k8s.io/podset-required-topology", "kubernetes.io/hostname"),
 				)),
 			)),
-			common.K("spec", common.Obj(
-				common.K("restartPolicy", "Never"),
-				common.K("containers", []common.OrderedObj{
-					common.Obj(
-						common.K("name", "worker"),
-						common.K("image", "registry.k8s.io/pause:3.10"),
-						common.K("resources", common.Obj(
-							common.K("requests", common.Obj(common.K("cpu", "8"), common.K("memory", "32Gi"), common.K("google.com/tpu", "4"))),
-							common.K("limits", common.Obj(common.K("cpu", "8"), common.K("memory", "32Gi"), common.K("google.com/tpu", "4"))),
-						)),
-					),
-				}),
-			)),
+			common.K("spec", common.MakeKWOKPodSpec(common.PodSpecOptions{
+				RestartPolicy:       "Never",
+				NoDefaultToleration: true,
+				Resources:           common.MakeResourceMap(8, 32, 4),
+			})),
 		)
-		wf95 = append(wf95, common.Obj(
-			common.K("timestamp", fmtTS(0.0)),
-			common.K("eventType", "New"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", common.Obj(
-				common.K("objectKind", "Pod"),
-				common.K("name", hPod),
-				common.K("namespace", defaultNS),
-				common.K("creationTime", fmtTS(0.0)),
-				common.K("localQueueName", "lq-hash-tas"),
-				common.K("object", podObj),
-			)),
-		))
+		wf95 = append(wf95, common.MakeWorkflowEvent(fmtTS(0.0), "New", "Admitted", podObj))
 		inf95 = append(inf95, makeHashT0PodInfraEvent(hashT0PodOpts{
 			podName: hPod, namespace: defaultNS, placement: fmt.Sprintf("st-node-%02d", i),
 			tpuPerPod: 4, workloadName: hPG, ownerKind: "PodGroup", ownerName: hPG, podSetName: "main", isTAS: true,
 		}))
-		ex95 = append(ex95,
-			common.Obj(
-				common.K("timestamp", fmtTS(0.0)),
-				common.K("eventType", "Admitted"),
-				common.K("workloadState", "Admitted"),
-				common.K("payload", common.Obj(
-					common.K("workloadName", hPG),
-					common.K("namespace", defaultNS),
-					common.K("ownerKind", "PodGroup"),
-					common.K("ownerName", hPG),
-					common.K("localQueueName", "lq-hash-tas"),
-					common.K("clusterQueueName", "cq-hash-tas"),
-					common.K("priority", 100),
-					common.K("priorityClassName", "p-low"),
-					common.K("admittedTime", fmtTS(0.0)),
-				)),
-			),
-			common.Obj(
-				common.K("timestamp", fmtTS(12.0)),
-				common.K("eventType", "FullExecution"),
-				common.K("workloadState", "Admitted"),
-				common.K("payload", common.Obj(
-					common.K("workloadName", hPG),
-					common.K("namespace", defaultNS),
-					common.K("ownerKind", "PodGroup"),
-					common.K("ownerName", hPG),
-					common.K("localQueueName", "lq-hash-tas"),
-					common.K("clusterQueueName", "cq-hash-tas"),
-					common.K("priority", 100),
-					common.K("priorityClassName", "p-low"),
-					common.K("admittedTime", fmtTS(0.0)),
-					common.K("endTime", fmtTS(12.0)),
-					common.K("executionDurationSeconds", common.PyFloat(12.0)),
-					common.K("executionDuration", "12s"),
-					common.K("executionType", "Full"),
-				)),
-			),
-		)
+		ex95 = append(ex95, common.MakeAdmittedAndCompletedExecEvents(common.ExecPairOptions{
+			WorkloadName:      hPG,
+			Namespace:         defaultNS,
+			OwnerKind:         "PodGroup",
+			OwnerName:         hPG,
+			LocalQueueName:    "lq-hash-tas",
+			ClusterQueueName:  "cq-hash-tas",
+			Priority:          common.IntPtr(100),
+			PriorityClassName: "p-low",
+			AdmittedTime:      fmtTS(0.0),
+			EndTime:           fmtTS(12.0),
+			DurationSec:       12.0,
+			DurationStr:       "12s",
+			ExecutionTypeLast: true,
+		})...)
 	}
 
 	for i := 0; i < 2; i++ {
@@ -472,7 +303,7 @@ func buildHashingPartB() []*ScenarioSpec {
 		Category:         cat,
 		Title:            "`--hash-names` 7-Level TAS, Annotation-Only `t0` `PodGroup` & `LowerPriority` Preemption",
 		FeatureFocus:     "Verifies `--hash-names` works end-to-end with 7-level TAS topology placement, annotation-only `kueue.x-k8s.io/pod-group-name: h-<32hex>` `t0` `PodGroup`s, and `LowerPriority` preemption of hashed workloads",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st95-hash-names-tas-podgroup-annotation-and-preemption --no-skip-initial-offset",
+		CmdFlags:         "--no-skip-initial-offset",
 		SetupSummary:     "4 TAS nodes (`16` TPUs, `st-slice-topology`), `cq-hash-tas` (`16` TPUs, `withinClusterQueue: LowerPriority`). At `t0`: 2 annotation-only hashed `PodGroup`s (`p-low`, `4` TPUs × `12s`, `st-node-00..01`). At `t=0s`: 2 hashed `p-low` TAS `JobSet`s (`4` TPUs × `16s`) fill `16/16` TPUs. At `t=+4s`: 1 hashed `p-high` TAS `JobSet` (`4` TPUs × `8s`) arrives.",
 		ExpectedBehavior: "Loader groups the 2 annotation-only hashed `Pod`s into 2 pre-admitted TAS `InitialWorkloadPodGroup`s (occupying `st-node-00..01`). At `t=+4s`, the `p-high` hashed TAS `JobSet` preempts 1 `p-low` hashed workload (`wait < 2.5s`), runs for `8s`, and the preempted `p-low` workload re-admits and completes cleanly.",
 		ExpectedMetrics: []string{

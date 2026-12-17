@@ -402,6 +402,22 @@ func findStrayFiles(suiteDir string, specs []*MultiKueueScenarioSpec, files map[
 	return errs, nil
 }
 
+func prepareSuite(suiteDir string, renderOpts *RenderOptions, validateOpts *ValidateOptions) ([]*MultiKueueScenarioSpec, map[string]string, []string, error) {
+	specs, err := BuildAll30Scenarios(validateOpts)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	files, err := RenderSuiteFiles(specs, renderOpts)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	staleDirs, err := findStaleDirs(suiteDir, files)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return specs, files, staleDirs, nil
+}
+
 // Check validates all 30 scenarios and verifies zero drift, zero stale directories,
 // zero stray files, and (when !SkipReadmes and CheckReadmesFn is set) per-cluster README parity.
 func Check(suiteDir string, opts *CheckOptions) error {
@@ -416,15 +432,7 @@ func Check(suiteDir string, opts *CheckOptions) error {
 		checkReadmesFn = opts.CheckReadmesFn
 	}
 
-	specs, err := BuildAll30Scenarios(validateOpts)
-	if err != nil {
-		return err
-	}
-	files, err := RenderSuiteFiles(specs, renderOpts)
-	if err != nil {
-		return err
-	}
-	staleDirs, err := findStaleDirs(suiteDir, files)
+	specs, files, staleDirs, err := prepareSuite(suiteDir, renderOpts, validateOpts)
 	if err != nil {
 		return err
 	}
@@ -467,15 +475,7 @@ func Check(suiteDir string, opts *CheckOptions) error {
 
 // Generate removes stale mk* directories and writes all 392 generator-owned files idempotently.
 func Generate(suiteDir string, renderOpts *RenderOptions, validateOpts *ValidateOptions, out io.Writer) error {
-	specs, err := BuildAll30Scenarios(validateOpts)
-	if err != nil {
-		return err
-	}
-	files, err := RenderSuiteFiles(specs, renderOpts)
-	if err != nil {
-		return err
-	}
-	staleDirs, err := findStaleDirs(suiteDir, files)
+	specs, files, staleDirs, err := prepareSuite(suiteDir, renderOpts, validateOpts)
 	if err != nil {
 		return err
 	}
@@ -485,21 +485,9 @@ func Generate(suiteDir string, renderOpts *RenderOptions, validateOpts *Validate
 		}
 	}
 
-	keys := make([]string, 0, len(files))
-	for k := range files {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-
-	written := 0
-	for _, relPath := range keys {
-		changed, err := common.WriteTextIfChanged(filepath.Join(suiteDir, filepath.FromSlash(relPath)), files[relPath])
-		if err != nil {
-			return err
-		}
-		if changed {
-			written++
-		}
+	written, err := common.WriteFilesSorted(suiteDir, files)
+	if err != nil {
+		return err
 	}
 	if out != nil {
 		fmt.Fprintf(out, "Successfully generated cleanly: %d MultiKueue scenarios under %s (%d/%d file(s) updated).\n", len(specs), suiteDir, written, len(files))

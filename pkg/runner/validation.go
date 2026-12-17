@@ -288,19 +288,7 @@ func cleanMetadata(meta map[string]any, keepAnnotations, copyMeta bool) map[stri
 
 // ExtractNodeReadyStatus returns the Node's Ready condition status ("True", "False", "Unknown") or "".
 func ExtractNodeReadyStatus(nodeObj map[string]any) string {
-	st := asMap(nodeObj["status"])
-	if st == nil {
-		return ""
-	}
-	for _, item := range asSlice(st["conditions"]) {
-		cond := asMap(item)
-		if cond != nil && asString(cond["type"]) == "Ready" {
-			if status := asString(cond["status"]); status != "" {
-				return status
-			}
-		}
-	}
-	return ""
+	return asString(schema.GetCondition(nodeObj, "Ready")["status"])
 }
 
 // IsNodePayloadUnhealthy returns (isNotReady, hasNoExecuteTaint) for a Node object.
@@ -396,7 +384,7 @@ func PrepareNodeManifest(nodeObj map[string]any, nodeIdx int) map[string]any {
 	}
 	var accelCandidates []accelCandidate
 	for rKey, rVal := range alloc {
-		if rKey == "cpu" || rKey == "memory" || rKey == "pods" || rKey == "ephemeral-storage" || strings.HasPrefix(rKey, "hugepages-") {
+		if schema.IsNonAccelResource(rKey) {
 			continue
 		}
 		if schema.ParseK8sQuantity(rVal, rKey) <= 0 {

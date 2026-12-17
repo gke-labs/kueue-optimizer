@@ -18,13 +18,12 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func bootstrapWorkerT0Links(
@@ -115,7 +114,7 @@ func bootstrapWorkerT0Links(
 		if it.IsFinite() && (it.Kind == "Job" || it.Kind == "JobSet") {
 			heldTemplateWLKeys[[2]string{it.Namespace(), it.WorkloadName()}] = true
 		}
-		it.WorkerParentName = metaName(parent)
+		it.WorkerParentName = schema.MetaName(parent)
 		if it.WorkerParentName == "" {
 			it.WorkerParentName = it.Name
 		}
@@ -207,7 +206,7 @@ func bootstrapWorkerT0Links(
 		}
 	}
 	if hasStandalonePod {
-		time.Sleep(250 * time.Millisecond)
+		_ = schema.SleepContext(ctx, 250*time.Millisecond)
 	}
 	if onHeldPods != nil && len(standaloneHeld) > 0 {
 		onHeldPods(standaloneHeld)
@@ -271,22 +270,10 @@ func bootstrapWorkerT0Links(
 		return heldPods, heldTemplateWLKeys, err
 	}
 
-	if len(finalStatuses) > 0 {
-		var mu sync.Mutex
-		var firstErr error
-		runParallel(len(finalStatuses), min(24, len(finalStatuses)), func(i int) {
-			f := finalStatuses[i]
-			if err := ssaApplyWorkloadStatus(ctx, client, f.it.Namespace(), f.it.WorkloadName(), f.status); err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
-			}
-		})
-		if firstErr != nil {
-			return heldPods, heldTemplateWLKeys, firstErr
-		}
+	if err := schema.RunBounded(ctx, finalStatuses, min(24, len(finalStatuses)), func(c context.Context, f finalStatusEntry) error {
+		return ssaApplyWorkloadStatus(c, client, f.it.Namespace(), f.it.WorkloadName(), f.status)
+	}); err != nil {
+		return heldPods, heldTemplateWLKeys, err
 	}
 	return heldPods, heldTemplateWLKeys, nil
 }
@@ -322,7 +309,7 @@ func admitMgrT0Links(ctx context.Context, mgr *chamber.ChamberManager, mkBundle 
 			}
 		}
 		effCQName, cqDoc := resolveCQFromCatalog(cat, cqCands)
-		if n := metaName(cqDoc); n != "" {
+		if n := schema.MetaName(cqDoc); n != "" {
 			effCQName = n
 		}
 		if effCQName == "" {
@@ -346,62 +333,35 @@ func admitMgrT0Links(ctx context.Context, mgr *chamber.ChamberManager, mkBundle 
 		entries = append(entries, prepared{it: it, worker: worker, nowStatus: nowSt, finalStatus: finSt})
 	}
 
-	var mu sync.Mutex
-	var firstErr error
-	runParallel(len(entries), min(24, len(entries)), func(i int) {
-		e := entries[i]
+	return schema.RunBounded(ctx, entries, min(24, len(entries)), func(c context.Context, e prepared) error {
 		// SSA nominate then admit with fieldManager=kueue-admission so nominatedClusterNames is cleared atomically.
-		if err := ssaApplyWorkloadStatus(ctx, client, e.it.Namespace(), e.it.WorkloadName(), map[string]any{"nominatedClusterNames": []any{e.worker}}); err != nil {
-			mu.Lock()
-			if firstErr == nil {
-				firstErr = err
-			}
-			mu.Unlock()
-			return
+		if err := ssaApplyWorkloadStatus(c, client, e.it.Namespace(), e.it.WorkloadName(), map[string]any{"nominatedClusterNames": []any{e.worker}}); err != nil {
+			return err
 		}
-		if err := ssaApplyWorkloadStatus(ctx, client, e.it.Namespace(), e.it.WorkloadName(), e.nowStatus); err != nil {
-			mu.Lock()
-			if firstErr == nil {
-				firstErr = err
-			}
-			mu.Unlock()
-			return
+		if err := ssaApplyWorkloadStatus(c, client, e.it.Namespace(), e.it.WorkloadName(), e.nowStatus); err != nil {
+			return err
 		}
 		if e.it.Kind != "Pod" {
 			path, err := deleteRESTPath(asString(e.it.MgrParent["apiVersion"]), e.it.Kind, e.it.Namespace(), e.it.Name)
 			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
-				return
+				return err
 			}
 			if _, _, err := CheckedAPIRequest(
-				ctx, client, "PATCH", path,
+				c, client, "PATCH", path,
 				map[string]any{"spec": map[string]any{"suspend": false}},
 				"application/merge-patch+json", false,
 				fmt.Sprintf("Unsuspend management t0 parent '%s'", path),
 			); err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
-				return
+				return err
 			}
 		}
 		if e.finalStatus != nil {
-			if err := ssaApplyWorkloadStatus(ctx, client, e.it.Namespace(), e.it.WorkloadName(), e.finalStatus); err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
+			if err := ssaApplyWorkloadStatus(c, client, e.it.Namespace(), e.it.WorkloadName(), e.finalStatus); err != nil {
+				return err
 			}
 		}
+		return nil
 	})
-	return firstErr
 }
 
 func bootstrapMultiKueueInitialWorkloads(
@@ -446,7 +406,7 @@ func bootstrapMultiKueueInitialWorkloads(
 	mgrParents := make([]map[string]any, 0, len(links))
 	for i, lk := range links {
 		parent := buildMgrT0Parent(lk.ManagerIWL)
-		pName := metaName(parent)
+		pName := schema.MetaName(parent)
 		if pName == "" {
 			pName = lk.ManagerIWL.OwnerName
 		}
@@ -477,15 +437,11 @@ func bootstrapMultiKueueInitialWorkloads(
 	}
 
 	itemsByWorker := make(map[string][]*t0Link)
-	var workerNames []string
 	for _, it := range items {
 		w := it.Link.WorkerClusterName
-		if _, ok := itemsByWorker[w]; !ok {
-			workerNames = append(workerNames, w)
-		}
 		itemsByWorker[w] = append(itemsByWorker[w], it)
 	}
-	sort.Strings(workerNames)
+	workerNames := schema.SortedKeys(itemsByWorker)
 
 	type wOut struct {
 		heldPods [][2]string

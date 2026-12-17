@@ -21,10 +21,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/internal/scenariogen/common"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 var expectedFileNames = []string{
@@ -118,7 +118,7 @@ func Generate(outputDir string, out io.Writer) error {
 	fmt.Fprintf(
 		out,
 		"Generated into %s: %d nodes (%d TPUs), %d workloads, %d pods, %s TPU-s (%.4f%% of 6h cluster capacity).\n",
-		outputDir, TotalNodes, TotalTPUs, len(specs), totalPods, formatWithCommas(totalTPUS), offeredPct,
+		outputDir, TotalNodes, TotalTPUs, len(specs), totalPods, schema.FormatCommaInt(int64(totalTPUS)), offeredPct,
 	)
 	for _, pc := range PriorityClasses {
 		count := 0
@@ -172,26 +172,4 @@ func Generate(outputDir string, out io.Writer) error {
 		)
 	}
 	return nil
-}
-
-func formatWithCommas(n int) string {
-	s := strconv.Itoa(n)
-	if len(s) <= 3 {
-		return s
-	}
-	var b strings.Builder
-	rem := len(s) % 3
-	if rem > 0 {
-		b.WriteString(s[:rem])
-		if len(s) > rem {
-			b.WriteByte(',')
-		}
-	}
-	for i := rem; i < len(s); i += 3 {
-		if i > rem {
-			b.WriteByte(',')
-		}
-		b.WriteString(s[i : i+3])
-	}
-	return b.String()
 }

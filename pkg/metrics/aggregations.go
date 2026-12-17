@@ -15,8 +15,9 @@
 package metrics
 
 import (
+	"maps"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -56,6 +57,7 @@ type CounterRow struct {
 	TotalInc string
 }
 
+// ReportGauge computes P50, P90, P99, and AVG over [start, end] for Gauge series,
 // merging restarted pods/HA replicas by timestamp (`max`) and zero-filling deleted-at-0 non-static gauges.
 func ReportGauge(
 	seriesList []Series,
@@ -204,8 +206,8 @@ func ReportGauge(
 		})
 	}
 
-	sort.Slice(rows, func(i, j int) bool {
-		return rows[i].Labels < rows[j].Labels
+	slices.SortFunc(rows, func(a, b GaugeRow) int {
+		return strings.Compare(a.Labels, b.Labels)
 	})
 	return rows
 }
@@ -255,13 +257,7 @@ func ReportCounter(
 			groupIncreases[lblStr] = increases
 		}
 
-		startIdx := sort.Search(len(pts), func(i int) bool {
-			return pts[i].Timestamp > start-1e-9
-		}) - 1
-		baselineAtStart := 0.0
-		if startIdx >= 0 {
-			baselineAtStart = pts[startIdx].Value
-		}
+		baselineAtStart := counterBaselineAtStart(pts, start)
 
 		nPts := len(pts)
 		curIdx := -1
@@ -294,11 +290,7 @@ func ReportCounter(
 		}
 	}
 
-	keys := make([]string, 0, len(groupIncreases))
-	for k := range groupIncreases {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(groupIncreases))
 
 	rows := make([]CounterRow, 0, len(keys))
 	for _, lblStr := range keys {
@@ -317,5 +309,3 @@ func ReportCounter(
 	}
 	return rows
 }
-
-// HistogramQuantileFromBuckets implements standard Prometheus histogram_quantile

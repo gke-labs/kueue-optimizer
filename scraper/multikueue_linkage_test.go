@@ -16,7 +16,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -26,7 +25,6 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/utils/ptr"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
@@ -57,67 +55,36 @@ func TestMultiKueueManagementToWorkerWorkloadLinkage(t *testing.T) {
 			rawWlUID := "wl-uid-1111-2222"
 
 			// --- Management Cluster Sequence ---
-			mgrJS := &jobsetv1alpha2.JobSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              rawJSName,
-					Namespace:         "ai-lab",
-					UID:               k8stypes.UID(rawMgrUID),
-					CreationTimestamp: metav1.NewTime(t0),
-					Labels: map[string]string{
-						KueueQueueLabel: "ai-lab-lq",
-					},
+			mgrJS := testJobSet("ai-lab", rawJSName, "ai-lab-lq",
+				withJSUID(rawMgrUID),
+				withJSCreated(t0),
+				withJSManagedBy(KueueMultiKueueControllerName),
+				withJSSuspend(true),
+				func(js *jobsetv1alpha2.JobSet) {
+					js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers = []corev1.Container{{Name: "trainer", Image: testSecretImage}}
 				},
-				Spec: jobsetv1alpha2.JobSetSpec{
-					ManagedBy: ptr.To(KueueMultiKueueControllerName),
-					Suspend:   ptr.To(true),
-					ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{
-						{
-							Name:     "workers",
-							Replicas: 1,
-							Template: batchv1.JobTemplateSpec{
-								Spec: batchv1.JobSpec{
-									Template: corev1.PodTemplateSpec{
-										Spec: corev1.PodSpec{
-											Containers: []corev1.Container{{Name: "trainer", Image: testSecretImage}},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			}
+			)
 			mgrScraper.handleJobSetWatchEventAt(watch.Added, mgrJS, t0, false)
 
 			// Management Workload first gets nominated clusters + Pending MultiKueue AdmissionCheck.
-			mgrWl := &kueuev1beta2.Workload{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              rawWlName,
-					Namespace:         "ai-lab",
-					UID:               k8stypes.UID(rawWlUID),
-					CreationTimestamp: metav1.NewTime(t0),
-					OwnerReferences: []metav1.OwnerReference{
-						{APIVersion: "jobset.x-k8s.io/v1alpha2", Kind: "JobSet", Name: rawJSName, UID: k8stypes.UID(rawMgrUID), Controller: ptr.To(true)},
-					},
+			mgrWl := testWorkload("ai-lab", rawWlName,
+				withWlUID(rawWlUID),
+				withWlCreated(t0),
+				withWlOwner("jobset.x-k8s.io/v1alpha2", "JobSet", rawJSName, true, rawMgrUID),
+				withWlQueue("ai-lab-lq"),
+				withWlNominated("worker-01", "worker-02"),
+				withWlAdmission("fleet-cq"),
+				withWlCond(kueuev1beta2.WorkloadQuotaReserved, metav1.ConditionTrue, "QuotaReserved", t0.Add(time.Second)),
+				func(w *kueuev1beta2.Workload) {
+					w.Status.AdmissionChecks = []kueuev1beta2.AdmissionCheckState{{
+						Name:               "multikueue-ac",
+						State:              kueuev1beta2.CheckStatePending,
+						LastTransitionTime: metav1.NewTime(t0.Add(time.Second)),
+						Message:            "secret internal failure detail https://10.128.99.42",
+					}}
 				},
-				Spec: kueuev1beta2.WorkloadSpec{QueueName: "ai-lab-lq"},
-				Status: kueuev1beta2.WorkloadStatus{
-					NominatedClusterNames: []string{"worker-01", "worker-02"},
-					Admission:             &kueuev1beta2.Admission{ClusterQueue: "fleet-cq"},
-					AdmissionChecks: []kueuev1beta2.AdmissionCheckState{
-						{
-							Name:               "multikueue-ac",
-							State:              kueuev1beta2.CheckStatePending,
-							LastTransitionTime: metav1.NewTime(t0.Add(1 * time.Second)),
-							Message:            "secret internal failure detail https://10.128.99.42",
-						},
-					},
-					Conditions: []metav1.Condition{
-						{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue, Reason: "QuotaReserved", LastTransitionTime: metav1.NewTime(t0.Add(1 * time.Second))},
-					},
-				},
-			}
-			mgrScraper.handleWorkloadWatchEventAt(watch.Added, mgrWl, t0.Add(1*time.Second))
+			)
+			mgrScraper.handleWorkloadWatchEventAt(watch.Added, mgrWl, t0.Add(time.Second))
 
 			// Management Workload admitted on worker-01 (ClusterName set, NominatedClusterNames cleared, AC Ready).
 			// Include sensitive Message & PodSetUpdates directly on the EMITTED Admitted AdmissionChecks
@@ -125,129 +92,78 @@ func TestMultiKueueManagementToWorkerWorkloadLinkage(t *testing.T) {
 			mgrWlAdmit := mgrWl.DeepCopy()
 			mgrWlAdmit.Status.ClusterName = ptr.To("worker-01")
 			mgrWlAdmit.Status.NominatedClusterNames = nil
-			mgrWlAdmit.Status.AdmissionChecks = []kueuev1beta2.AdmissionCheckState{
-				{
-					Name:               "multikueue-ac",
-					State:              kueuev1beta2.CheckStateReady,
-					LastTransitionTime: metav1.NewTime(t0.Add(3 * time.Second)),
-					Message:            `The workload was admitted on "worker-01" (secret internal failure detail https://10.128.99.42)`,
-					PodSetUpdates: []kueuev1beta2.PodSetUpdate{
-						{
-							Name:        "workers",
-							Annotations: map[string]string{"corp.internal/token": "leaked-podset-update-token"},
-						},
-					},
-				},
-			}
-			mgrWlAdmit.Status.Conditions = append(mgrWlAdmit.Status.Conditions, metav1.Condition{
-				Type:               kueuev1beta2.WorkloadAdmitted,
-				Status:             metav1.ConditionTrue,
-				Reason:             "Admitted",
+			mgrWlAdmit.Status.AdmissionChecks = []kueuev1beta2.AdmissionCheckState{{
+				Name:               "multikueue-ac",
+				State:              kueuev1beta2.CheckStateReady,
 				LastTransitionTime: metav1.NewTime(t0.Add(3 * time.Second)),
-			})
+				Message:            `The workload was admitted on "worker-01" (secret internal failure detail https://10.128.99.42)`,
+				PodSetUpdates: []kueuev1beta2.PodSetUpdate{{
+					Name:        "workers",
+					Annotations: map[string]string{"corp.internal/token": "leaked-podset-update-token"},
+				}},
+			}}
+			mgrWlAdmit.Status.Conditions = append(mgrWlAdmit.Status.Conditions,
+				wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0.Add(3*time.Second)))
 			mgrScraper.handleWorkloadWatchEventAt(watch.Modified, mgrWlAdmit, t0.Add(3*time.Second))
 
-			mgrJSSynced := mgrJS.DeepCopy()
-			mgrScraper.handleJobSetWatchEventAt(watch.Modified, mgrJSSynced, t0.Add(4*time.Second), false)
+			mgrScraper.handleJobSetWatchEventAt(watch.Modified, mgrJS.DeepCopy(), t0.Add(4*time.Second), false)
 
 			mgrWlDone := mgrWlAdmit.DeepCopy()
-			mgrWlDone.Status.Conditions = append(mgrWlDone.Status.Conditions, metav1.Condition{
-				Type:               kueuev1beta2.WorkloadFinished,
-				Status:             metav1.ConditionTrue,
-				Reason:             kueuev1beta2.WorkloadFinishedReasonSucceeded,
-				LastTransitionTime: metav1.NewTime(t0.Add(23 * time.Second)),
-			})
+			mgrWlDone.Status.Conditions = append(mgrWlDone.Status.Conditions,
+				wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadFinishedReasonSucceeded, t0.Add(23*time.Second)))
 			mgrScraper.handleWorkloadWatchEventAt(watch.Modified, mgrWlDone, t0.Add(23*time.Second))
 
 			// --- Worker Cluster Sequence ---
 			// Step 1: Management cloneForCreate creates remote Workload WITHOUT OwnerReferences first and worker Kueue admits it!
-			workerWlInit := &kueuev1beta2.Workload{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              rawWlName,
-					Namespace:         "ai-lab",
-					UID:               "worker-wl-uid-5555",
-					CreationTimestamp: metav1.NewTime(t0.Add(2 * time.Second)),
-					Labels: map[string]string{
-						KueueMultiKueueOriginLabel: "corp-mk",
-					},
-				},
-				Spec: kueuev1beta2.WorkloadSpec{QueueName: "ai-lab-lq"},
-				Status: kueuev1beta2.WorkloadStatus{
-					Admission: &kueuev1beta2.Admission{ClusterQueue: "worker-cq"},
-					Conditions: []metav1.Condition{
-						{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(3 * time.Second))},
-					},
-				},
-			}
+			workerWlInit := testWorkload("ai-lab", rawWlName,
+				withWlUID("worker-wl-uid-5555"),
+				withWlCreated(t0.Add(2*time.Second)),
+				withWlLabels(map[string]string{KueueMultiKueueOriginLabel: "corp-mk"}),
+				withWlQueue("ai-lab-lq"),
+				withWlAdmitted("worker-cq", t0.Add(3*time.Second)),
+			)
 			workerScraper.handleWorkloadWatchEventAt(watch.Modified, workerWlInit, t0.Add(3*time.Second))
 
 			// Step 2: Management SyncJob creates remote JobSet with prebuilt-workload-name + multikueue-origin + origin-uid.
-			workerJS := &jobsetv1alpha2.JobSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              rawJSName,
-					Namespace:         "ai-lab",
-					UID:               "worker-js-uid-7777",
-					CreationTimestamp: metav1.NewTime(t0.Add(3 * time.Second)),
-					Labels: map[string]string{
-						KueueQueueLabel:            "ai-lab-lq",
-						KueueMultiKueueOriginLabel: "corp-mk",
-						KueuePrebuiltWorkloadLabel: rawWlName,
-					},
-					Annotations: map[string]string{
-						KueueMultiKueueOriginUIDAnnotation: rawMgrUID,
-					},
+			workerJS := testJobSet("ai-lab", rawJSName, "ai-lab-lq",
+				withJSUID("worker-js-uid-7777"),
+				withJSCreated(t0.Add(3*time.Second)),
+				withJSLabels(map[string]string{
+					KueueMultiKueueOriginLabel: "corp-mk",
+					KueuePrebuiltWorkloadLabel: rawWlName,
+				}),
+				withJSAnnotations(map[string]string{KueueMultiKueueOriginUIDAnnotation: rawMgrUID}),
+				withJSSuspend(false),
+				func(js *jobsetv1alpha2.JobSet) {
+					js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers = []corev1.Container{{Name: "trainer", Image: testSecretImage}}
 				},
-				Spec: jobsetv1alpha2.JobSetSpec{
-					Suspend: ptr.To(false),
-					ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{
-						{
-							Name:     "workers",
-							Replicas: 1,
-							Template: batchv1.JobTemplateSpec{
-								Spec: batchv1.JobSpec{
-									Template: corev1.PodTemplateSpec{
-										Spec: corev1.PodSpec{
-											Containers: []corev1.Container{{Name: "trainer", Image: testSecretImage}},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			}
+			)
 			workerScraper.handleJobSetWatchEventAt(watch.Added, workerJS, t0.Add(4*time.Second), false)
 
 			// Step 2b: Worker JobSet controller creates child batch/v1 Job with controller-uid labels and job-key.
 			rawChildJobUID := "child-job-uid-314159-26535"
 			rawJobKey := "jobkey-deadbeef-01234567"
-			workerChildJob := &batchv1.Job{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              rawJSName + "-workers-0",
-					Namespace:         "ai-lab",
-					UID:               k8stypes.UID(rawChildJobUID),
-					CreationTimestamp: metav1.NewTime(t0.Add(4 * time.Second)),
-					OwnerReferences: []metav1.OwnerReference{
-						{APIVersion: "jobset.x-k8s.io/v1alpha2", Kind: "JobSet", Name: rawJSName, UID: "worker-js-uid-7777", Controller: ptr.To(true)},
-					},
-					Labels: map[string]string{
+			workerChildJob := testJob("ai-lab", rawJSName+"-workers-0", "",
+				withJobUID(rawChildJobUID),
+				withJobCreated(t0.Add(4*time.Second)),
+				withJobOwner("jobset.x-k8s.io/v1alpha2", "JobSet", rawJSName, true, "worker-js-uid-7777"),
+				withJobLabels(map[string]string{
+					"jobset.sigs.k8s.io/jobset-name": rawJSName,
+					"jobset.sigs.k8s.io/job-key":     rawJobKey,
+				}),
+				withJobSuspend(false),
+				func(j *batchv1.Job) {
+					j.Annotations = map[string]string{
 						"jobset.sigs.k8s.io/jobset-name": rawJSName,
 						"jobset.sigs.k8s.io/job-key":     rawJobKey,
-					},
-					Annotations: map[string]string{
-						"jobset.sigs.k8s.io/jobset-name": rawJSName,
-						"jobset.sigs.k8s.io/job-key":     rawJobKey,
-					},
-				},
-				Spec: batchv1.JobSpec{
-					Suspend: ptr.To(false),
-					Selector: &metav1.LabelSelector{
+					}
+					j.Spec.Selector = &metav1.LabelSelector{
 						MatchLabels: map[string]string{
 							"batch.kubernetes.io/controller-uid": rawChildJobUID,
 							"controller-uid":                     rawChildJobUID,
 						},
-					},
-					Template: corev1.PodTemplateSpec{
+					}
+					j.Spec.Template = corev1.PodTemplateSpec{
 						ObjectMeta: metav1.ObjectMeta{
 							Labels: map[string]string{
 								"batch.kubernetes.io/controller-uid": rawChildJobUID,
@@ -260,46 +176,26 @@ func TestMultiKueueManagementToWorkerWorkloadLinkage(t *testing.T) {
 								KueueWorkloadAnnot:           rawWlName,
 							},
 						},
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{{Name: "trainer", Image: testSecretImage}},
-						},
-					},
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: testSecretImage}}},
+					}
 				},
-			}
+			)
 			workerScraper.handleJobWatchEventAt(watch.Added, workerChildJob, t0.Add(5*time.Second), false)
 
 			// Step 3: Worker Workload adopts OwnerReference & finishes cleanly.
 			workerWlDone := workerWlInit.DeepCopy()
-			workerWlDone.OwnerReferences = []metav1.OwnerReference{
-				{APIVersion: "jobset.x-k8s.io/v1alpha2", Kind: "JobSet", Name: rawJSName, UID: "worker-js-uid-7777", Controller: ptr.To(true)},
-			}
-			workerWlDone.Status.Conditions = append(workerWlDone.Status.Conditions, metav1.Condition{
-				Type:               kueuev1beta2.WorkloadFinished,
-				Status:             metav1.ConditionTrue,
-				Reason:             kueuev1beta2.WorkloadFinishedReasonSucceeded,
-				LastTransitionTime: metav1.NewTime(t0.Add(22 * time.Second)),
-			})
+			workerWlDone.OwnerReferences = []metav1.OwnerReference{testOwnerRef("jobset.x-k8s.io/v1alpha2", "JobSet", rawJSName, true, "worker-js-uid-7777")}
+			workerWlDone.Status.Conditions = append(workerWlDone.Status.Conditions,
+				wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadFinishedReasonSucceeded, t0.Add(22*time.Second)))
 			workerScraper.handleWorkloadWatchEventAt(watch.Modified, workerWlDone, t0.Add(22*time.Second))
 
 			mgrScraper.syncLogs()
 			workerScraper.syncLogs()
 
-			mgrExecRaw, err := os.ReadFile(mgrScraper.cfg.ExecutionTimeFile)
-			if err != nil {
-				t.Fatalf("read mgr execution-time.json: %v", err)
-			}
-			workerExecRaw, err := os.ReadFile(workerScraper.cfg.ExecutionTimeFile)
-			if err != nil {
-				t.Fatalf("read worker execution-time.json: %v", err)
-			}
-			mgrWfRaw, err := os.ReadFile(mgrScraper.cfg.WorkflowsFile)
-			if err != nil {
-				t.Fatalf("read mgr workflows.json: %v", err)
-			}
-			workerWfRaw, err := os.ReadFile(workerScraper.cfg.WorkflowsFile)
-			if err != nil {
-				t.Fatalf("read worker workflows.json: %v", err)
-			}
+			mgrExecRaw := mustReadFile(t, mgrScraper.cfg.ExecutionTimeFile)
+			workerExecRaw := mustReadFile(t, workerScraper.cfg.ExecutionTimeFile)
+			mgrWfRaw := mustReadFile(t, mgrScraper.cfg.WorkflowsFile)
+			workerWfRaw := mustReadFile(t, workerScraper.cfg.WorkflowsFile)
 
 			mgrExec := readJSONLines[ExecutionTimeEvent](t, mgrExecRaw)
 			workerExec := readJSONLines[ExecutionTimeEvent](t, workerExecRaw)
@@ -394,104 +290,39 @@ func TestPR28ComposableJobMultiKueueAndChildPropagation(t *testing.T) {
 	s := newTestScraper(t, Config{ClusterName: "management"}, nil, nil, nil)
 
 	// 1. Management standalone Pod keeping kueue.x-k8s.io/admission gate while Workload is Admitted.
-	mgrPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "mk-solo-pod",
-			Namespace:         "ai-lab",
-			UID:               "pod-uid-1",
-			CreationTimestamp: metav1.NewTime(t0),
-			Labels:            map[string]string{KueueQueueLabel: "lq"},
-		},
-		Spec: corev1.PodSpec{
-			SchedulingGates: []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}},
-			Containers:      []corev1.Container{{Name: "c", Image: "img:1"}},
-		},
-	}
+	mgrPod := testPod("ai-lab", "mk-solo-pod", withPodUID("pod-uid-1"), withPodCreated(t0), withPodQueue("lq"), withPodGated())
 	s.handlePodWatchEventAt(watch.Added, mgrPod, t0, false)
-	podWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "pod-mk-solo-pod-abc",
-			Namespace:         "ai-lab",
-			UID:               "pod-wl-uid-1",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "mk-solo-pod", Controller: ptr.To(true)}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq"},
-		Status: kueuev1beta2.WorkloadStatus{
-			ClusterName: ptr.To("worker-01"),
-			Admission:   &kueuev1beta2.Admission{ClusterQueue: "cq"},
-			Conditions:  []metav1.Condition{{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(time.Second))}},
-		},
-	}
+	podWl := testWorkload("ai-lab", "pod-mk-solo-pod-abc",
+		withWlUID("pod-wl-uid-1"), withWlCreated(t0),
+		withWlOwner("v1", "Pod", "mk-solo-pod", true),
+		withWlQueue("lq"), withWlCluster("worker-01"), withWlAdmitted("cq", t0.Add(time.Second)),
+	)
 	s.handleWorkloadWatchEventAt(watch.Added, podWl, t0.Add(time.Second))
 
 	// 2. Management PodGroup member Pod resolves state via PodGroup/ns/wlName.
-	pgPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "pg-member-0",
-			Namespace:         "ai-lab",
-			UID:               "pg-pod-uid-0",
-			CreationTimestamp: metav1.NewTime(t0),
-			Labels: map[string]string{
-				KueueQueueLabel:        "lq",
-				KueuePodGroupNameLabel: "pg-wl-1",
-			},
-		},
-		Spec: corev1.PodSpec{
-			SchedulingGates: []corev1.PodSchedulingGate{{Name: KueueAdmissionGateName}},
-			Containers:      []corev1.Container{{Name: "c", Image: "img:1"}},
-		},
-	}
+	pgPod := testPod("ai-lab", "pg-member-0",
+		withPodUID("pg-pod-uid-0"), withPodCreated(t0),
+		withPodLabels(map[string]string{KueueQueueLabel: "lq", KueuePodGroupNameLabel: "pg-wl-1"}),
+		withPodGated(),
+	)
 	s.handlePodWatchEventAt(watch.Added, pgPod, t0, false)
-	pgWl := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "pg-wl-1",
-			Namespace:         "ai-lab",
-			UID:               "pg-wl-uid-1",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "pg-member-0"}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq"},
-		Status: kueuev1beta2.WorkloadStatus{
-			ClusterName: ptr.To("worker-01"),
-			Admission:   &kueuev1beta2.Admission{ClusterQueue: "cq"},
-			Conditions:  []metav1.Condition{{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(2 * time.Second))}},
-		},
-	}
+	pgWl := testWorkload("ai-lab", "pg-wl-1",
+		withWlUID("pg-wl-uid-1"), withWlCreated(t0),
+		withWlOwner("v1", "Pod", "pg-member-0", false),
+		withWlQueue("lq"), withWlCluster("worker-01"), withWlAdmitted("cq", t0.Add(2*time.Second)),
+	)
 	s.handleWorkloadWatchEventAt(watch.Added, pgWl, t0.Add(2*time.Second))
 
 	// 3. Multi-Workload management LeaderWorkerSet emits synthetic Admitted Update with linkage and avoids single-entry clobber.
-	lws := &leaderworkersetv1.LeaderWorkerSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "mk-lws",
-			Namespace:         "ai-lab",
-			UID:               "lws-uid-42",
-			CreationTimestamp: metav1.NewTime(t0),
-			Labels:            map[string]string{KueueQueueLabel: "lq"},
-		},
-		Spec: leaderworkersetv1.LeaderWorkerSetSpec{
-			Replicas: ptr.To[int32](2),
-			LeaderWorkerTemplate: leaderworkersetv1.LeaderWorkerTemplate{
-				WorkerTemplate: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "w", Image: "img:1"}}}},
-			},
-		},
-	}
+	lws := testLWS("ai-lab", "mk-lws", "lq", 2, withLWSUID("lws-uid-42"), withLWSCreated(t0), func(l *leaderworkersetv1.LeaderWorkerSet) {
+		l.Spec.LeaderWorkerTemplate.WorkerTemplate = corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "w", Image: DefaultPauseImage}}}}
+	})
 	s.handleLeaderWorkerSetWatchEventAt(watch.Added, lws, t0)
-	lwsWl0 := &kueuev1beta2.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "lws-mk-lws-0",
-			Namespace:         "ai-lab",
-			UID:               "lws-wl-0",
-			CreationTimestamp: metav1.NewTime(t0),
-			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "leaderworkerset.x-k8s.io/v1", Kind: "LeaderWorkerSet", Name: "mk-lws", Controller: ptr.To(true)}},
-		},
-		Spec: kueuev1beta2.WorkloadSpec{QueueName: "lq"},
-		Status: kueuev1beta2.WorkloadStatus{
-			ClusterName: ptr.To("worker-01"),
-			Admission:   &kueuev1beta2.Admission{ClusterQueue: "cq"},
-			Conditions:  []metav1.Condition{{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(3 * time.Second))}},
-		},
-	}
+	lwsWl0 := testWorkload("ai-lab", "lws-mk-lws-0",
+		withWlUID("lws-wl-0"), withWlCreated(t0),
+		withWlOwner("leaderworkerset.x-k8s.io/v1", "LeaderWorkerSet", "mk-lws", true),
+		withWlQueue("lq"), withWlCluster("worker-01"), withWlAdmitted("cq", t0.Add(3*time.Second)),
+	)
 	lwsWl1Pending := lwsWl0.DeepCopy()
 	lwsWl1Pending.Name = "lws-mk-lws-1"
 	lwsWl1Pending.UID = "lws-wl-1"
@@ -509,63 +340,33 @@ func TestPR28ComposableJobMultiKueueAndChildPropagation(t *testing.T) {
 
 	// 4. Worker-side: RayCluster inherits parent RayJob MultiKueue linkage; ScrapedPodPayload populates MultiKueueOrigin + annotation prebuilt fallback.
 	ws := newTestScraper(t, Config{ClusterName: "worker-01"}, nil, nil, nil)
-	rj := &rayv1.RayJob{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "mk-rayjob",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0),
-			Labels: map[string]string{
-				KueueQueueLabel:            "lq",
-				KueueMultiKueueOriginLabel: "fleet-mk",
-				KueuePrebuiltWorkloadLabel: "rayjob-mk-rayjob-123",
-			},
-			Annotations: map[string]string{
-				KueueMultiKueueOriginUIDAnnotation: "mgr-rayjob-uid-1",
-			},
-		},
-		Spec: rayv1.RayJobSpec{
-			Suspend: true,
-			RayClusterSpec: &rayv1.RayClusterSpec{
-				HeadGroupSpec: rayv1.HeadGroupSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "head", Image: "img:1"}}}}},
-			},
-		},
-	}
+	rj := testRayJob("ai-lab", "mk-rayjob", "lq", func(r *rayv1.RayJob) {
+		r.CreationTimestamp = metav1.NewTime(t0)
+		r.Labels[KueueMultiKueueOriginLabel] = "fleet-mk"
+		r.Labels[KueuePrebuiltWorkloadLabel] = "rayjob-mk-rayjob-123"
+		r.Annotations = map[string]string{KueueMultiKueueOriginUIDAnnotation: "mgr-rayjob-uid-1"}
+		r.Spec.Suspend = true
+	})
 	ws.handleRayJobWatchEventAt(watch.Added, rj, t0, false)
-	rc := &rayv1.RayCluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "mk-rayjob-raycluster-xyz",
-			Namespace:         "ai-lab",
-			CreationTimestamp: metav1.NewTime(t0.Add(time.Second)),
-			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "ray.io/v1", Kind: "RayJob", Name: "mk-rayjob", Controller: ptr.To(true)}},
-		},
-		Spec: rayv1.RayClusterSpec{
-			HeadGroupSpec: rayv1.HeadGroupSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "head", Image: "img:1"}}}}},
-		},
-	}
+	rc := testRayCluster("ai-lab", "mk-rayjob-raycluster-xyz", "", func(r *rayv1.RayCluster) {
+		r.CreationTimestamp = metav1.NewTime(t0.Add(time.Second))
+		r.OwnerReferences = []metav1.OwnerReference{testOwnerRef("ray.io/v1", "RayJob", "mk-rayjob", true)}
+	})
 	ws.handleRayClusterWatchEventAt(watch.Added, rc, t0.Add(time.Second))
 
 	// Worker Pod carrying prebuilt-workload-name via ANNOTATION (v0.20.4 fallback) and resolving MultiKueueOrigin via ownerMultiKueue fallback!
-	rcPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "mk-rayjob-head-0",
-			Namespace:         "ai-lab",
-			UID:               "rc-pod-uid-0",
-			CreationTimestamp: metav1.NewTime(t0.Add(2 * time.Second)),
-			OwnerReferences:   []metav1.OwnerReference{{APIVersion: "ray.io/v1", Kind: "RayCluster", Name: "mk-rayjob-raycluster-xyz", Controller: ptr.To(true)}},
-			Annotations:       map[string]string{KueuePrebuiltWorkloadLabel: "rayjob-mk-rayjob-123"},
-		},
-		Spec: corev1.PodSpec{
-			NodeName:   "node-0",
-			Containers: []corev1.Container{{Name: "head", Image: "img:1"}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
+	rcPod := testPod("ai-lab", "mk-rayjob-head-0",
+		withPodUID("rc-pod-uid-0"), withPodCreated(t0.Add(2*time.Second)),
+		withPodOwner("ray.io/v1", "RayCluster", "mk-rayjob-raycluster-xyz", true),
+		withPodAnnotations(map[string]string{KueuePrebuiltWorkloadLabel: "rayjob-mk-rayjob-123"}),
+		withPodRunning("node-0"),
+	)
 	ws.handlePodWatchEventAt(watch.Added, rcPod, t0.Add(2*time.Second), false)
 
 	s.syncLogs()
 	ws.syncLogs()
 
-	mgrWfs := readJSONLines[WorkflowEvent](t, mustReadFile(t, s.cfg.WorkflowsFile))
+	mgrWfs := readWorkflowEvents(t, s)
 	sawPodAdmit, sawPGAdmit, sawLWSAdmit := false, false, false
 	for _, ev := range mgrWfs {
 		if ev.Payload.ObjectKind == "Pod" && ev.Payload.Name == "mk-solo-pod" && ev.WorkloadState == WorkloadStateAdmitted && ev.Payload.AssignedClusterName == "worker-01" {
@@ -582,7 +383,7 @@ func TestPR28ComposableJobMultiKueueAndChildPropagation(t *testing.T) {
 		t.Errorf("expected synthetic Admitted workflow updates for Pod=%v, PodGroup=%v, LWS=%v", sawPodAdmit, sawPGAdmit, sawLWSAdmit)
 	}
 
-	wrkWfs := readJSONLines[WorkflowEvent](t, mustReadFile(t, ws.cfg.WorkflowsFile))
+	wrkWfs := readWorkflowEvents(t, ws)
 	sawChildRC := false
 	for _, ev := range wrkWfs {
 		if ev.Payload.ObjectKind == "RayCluster" && ev.Payload.Name == "mk-rayjob-raycluster-xyz" {
@@ -595,7 +396,7 @@ func TestPR28ComposableJobMultiKueueAndChildPropagation(t *testing.T) {
 		t.Errorf("expected child RayCluster to inherit RayJob MultiKueue metadata, got %+v", wrkWfs)
 	}
 
-	wrkInfra := readJSONLines[map[string]any](t, mustReadFile(t, ws.cfg.InfraFile))
+	wrkInfra := readInfraMaps(t, ws)
 	sawPodOrigin := false
 	for _, ev := range wrkInfra {
 		pl, _ := ev["payload"].(map[string]any)

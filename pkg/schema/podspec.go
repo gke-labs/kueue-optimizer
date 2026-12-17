@@ -38,7 +38,7 @@ type PodSetShape struct {
 }
 
 func asNonNilMap(v any) map[string]any {
-	if m := asMap(v); m != nil {
+	if m := AsMap(v); m != nil {
 		return m
 	}
 	return map[string]any{}
@@ -59,15 +59,15 @@ func nonnegInt(raw any, def int) int {
 }
 
 func podLevelRequests(pSpec map[string]any, containerReqs map[string]float64) map[string]float64 {
-	podRes := asMap(pSpec["resources"])
+	podRes := AsMap(pSpec["resources"])
 	if podRes == nil {
 		return nil
 	}
 	podReqs := make(map[string]any)
-	for rk, rv := range asMap(podRes["requests"]) {
+	for rk, rv := range AsMap(podRes["requests"]) {
 		podReqs[rk] = rv
 	}
-	for rk, rv := range asMap(podRes["limits"]) {
+	for rk, rv := range AsMap(podRes["limits"]) {
 		_, hasContainerReq := containerReqs[rk]
 		if (rk == "cpu" || rk == "memory") && hasContainerReq {
 			continue
@@ -86,15 +86,15 @@ func podLevelRequests(pSpec map[string]any, containerReqs map[string]float64) ma
 }
 
 func effectiveContainerRequests(c map[string]any) map[string]any {
-	resBlock := asMap(c["resources"])
+	resBlock := AsMap(c["resources"])
 	if resBlock == nil {
 		return nil
 	}
 	eff := make(map[string]any)
-	for rk, rv := range asMap(resBlock["limits"]) {
+	for rk, rv := range AsMap(resBlock["limits"]) {
 		eff[rk] = rv
 	}
-	for rk, rv := range asMap(resBlock["requests"]) {
+	for rk, rv := range AsMap(resBlock["requests"]) {
 		eff[rk] = rv
 	}
 	return eff
@@ -114,41 +114,35 @@ func ExtractPodSpecResources(pSpec map[string]any, includeEphemeralStorage bool)
 
 	runningSidecars := make(map[string]float64)
 	initPeak := make(map[string]float64)
-	if initContainers, ok := asAnySlice(pSpec["initContainers"]); ok {
-		for _, item := range initContainers {
-			ic := asMap(item)
-			if ic == nil {
+	for _, ic := range SliceOfMaps(pSpec["initContainers"]) {
+		icParsed := make(map[string]float64)
+		for rk, rv := range effectiveContainerRequests(ic) {
+			if !includeEphemeralStorage && rk == "ephemeral-storage" {
 				continue
 			}
-			icParsed := make(map[string]float64)
-			for rk, rv := range effectiveContainerRequests(ic) {
-				if !includeEphemeralStorage && rk == "ephemeral-storage" {
-					continue
-				}
-				icParsed[rk] = ParseK8sQuantity(rv, rk)
+			icParsed[rk] = ParseK8sQuantity(rv, rk)
+		}
+		if asString(ic["restartPolicy"]) == "Always" {
+			for rk, q := range icParsed {
+				runningSidecars[rk] += q
 			}
-			if asString(ic["restartPolicy"]) == "Always" {
-				for rk, q := range icParsed {
-					runningSidecars[rk] += q
+			for rk, sq := range runningSidecars {
+				if cur, exists := initPeak[rk]; !exists || sq > cur {
+					initPeak[rk] = sq
 				}
-				for rk, sq := range runningSidecars {
-					if cur, exists := initPeak[rk]; !exists || sq > cur {
-						initPeak[rk] = sq
-					}
-				}
-			} else {
-				keys := make(map[string]struct{}, len(runningSidecars)+len(icParsed))
-				for rk := range runningSidecars {
-					keys[rk] = struct{}{}
-				}
-				for rk := range icParsed {
-					keys[rk] = struct{}{}
-				}
-				for rk := range keys {
-					concurrent := runningSidecars[rk] + icParsed[rk]
-					if cur, exists := initPeak[rk]; !exists || concurrent > cur {
-						initPeak[rk] = concurrent
-					}
+			}
+		} else {
+			keys := make(map[string]struct{}, len(runningSidecars)+len(icParsed))
+			for rk := range runningSidecars {
+				keys[rk] = struct{}{}
+			}
+			for rk := range icParsed {
+				keys[rk] = struct{}{}
+			}
+			for rk := range keys {
+				concurrent := runningSidecars[rk] + icParsed[rk]
+				if cur, exists := initPeak[rk]; !exists || concurrent > cur {
+					initPeak[rk] = concurrent
 				}
 			}
 		}
@@ -158,18 +152,12 @@ func ExtractPodSpecResources(pSpec map[string]any, includeEphemeralStorage bool)
 	if appContainers == nil {
 		appContainers = make(map[string]float64)
 	}
-	if containers, ok := asAnySlice(pSpec["containers"]); ok {
-		for _, item := range containers {
-			c := asMap(item)
-			if c == nil {
+	for _, c := range SliceOfMaps(pSpec["containers"]) {
+		for rk, rv := range effectiveContainerRequests(c) {
+			if !includeEphemeralStorage && rk == "ephemeral-storage" {
 				continue
 			}
-			for rk, rv := range effectiveContainerRequests(c) {
-				if !includeEphemeralStorage && rk == "ephemeral-storage" {
-					continue
-				}
-				appContainers[rk] += ParseK8sQuantity(rv, rk)
-			}
+			appContainers[rk] += ParseK8sQuantity(rv, rk)
 		}
 	}
 
@@ -187,7 +175,7 @@ func ExtractPodSpecResources(pSpec map[string]any, includeEphemeralStorage bool)
 		perPod[rk] = rv
 	}
 
-	for rk, rv := range asMap(pSpec["overhead"]) {
+	for rk, rv := range AsMap(pSpec["overhead"]) {
 		if !includeEphemeralStorage && rk == "ephemeral-storage" {
 			continue
 		}
@@ -213,15 +201,7 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 	var templates []PodTemplateInfo
 
 	appendJobSetTemplates := func(replicatedJobs any) {
-		rjs, ok := asAnySlice(replicatedJobs)
-		if !ok {
-			return
-		}
-		for _, item := range rjs {
-			rj := asMap(item)
-			if rj == nil {
-				continue
-			}
+		for _, rj := range SliceOfMaps(replicatedJobs) {
 			rjName := asString(rj["name"])
 			if rjName == "" {
 				rjName = "main"
@@ -242,7 +222,7 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 		if rawSize, ok := asInt(lwt["size"]); ok && rawSize > 1 {
 			size = rawSize
 		}
-		leaderTpl := asMap(lwt["leaderTemplate"])
+		leaderTpl := AsMap(lwt["leaderTemplate"])
 		workerTpl := asNonNilMap(lwt["workerTemplate"])
 		if len(leaderTpl) > 0 {
 			templates = append(templates,
@@ -255,41 +235,35 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 	}
 
 	appendRayClusterTemplates := func(raySpec map[string]any) {
-		if head := asMap(raySpec["headGroupSpec"]); head != nil {
+		if head := AsMap(raySpec["headGroupSpec"]); head != nil {
 			templates = append(templates, PodTemplateInfo{
 				PodSetName: "head",
 				Replicas:   1,
 				Template:   asNonNilMap(head["template"]),
 			})
 		}
-		if wgs, ok := asAnySlice(raySpec["workerGroupSpecs"]); ok {
-			for idxWG, item := range wgs {
-				wg := asMap(item)
-				if wg == nil {
-					continue
-				}
-				wgName := asString(wg["groupName"])
-				if wgName == "" {
-					wgName = fmt.Sprintf("worker-%d", idxWG)
-				}
-				wgReplicas := nonnegInt(wg["replicas"], 1)
-				wgHosts := nonnegInt(wg["numOfHosts"], 1)
-				templates = append(templates, PodTemplateInfo{
-					PodSetName: wgName,
-					Replicas:   wgReplicas * wgHosts,
-					Template:   asNonNilMap(wg["template"]),
-				})
+		for idxWG, item := range AsSlice(raySpec["workerGroupSpecs"]) {
+			wg := AsMap(item)
+			if wg == nil {
+				continue
 			}
+			wgName := asString(wg["groupName"])
+			if wgName == "" {
+				wgName = fmt.Sprintf("worker-%d", idxWG)
+			}
+			wgReplicas := nonnegInt(wg["replicas"], 1)
+			wgHosts := nonnegInt(wg["numOfHosts"], 1)
+			templates = append(templates, PodTemplateInfo{
+				PodSetName: wgName,
+				Replicas:   wgReplicas * wgHosts,
+				Template:   asNonNilMap(wg["template"]),
+			})
 		}
 	}
 
 	appendWorkloadTemplates := func(podSets any) {
-		psList, ok := asAnySlice(podSets)
-		if !ok {
-			return
-		}
-		for idxPS, item := range psList {
-			ps := asMap(item)
+		for idxPS, item := range AsSlice(podSets) {
+			ps := AsMap(item)
 			if ps == nil {
 				continue
 			}
@@ -316,7 +290,7 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 	case "LeaderWorkerSet":
 		appendLWSTemplates(asNonNilMap(spec["leaderWorkerTemplate"]), nonnegInt(spec["replicas"], 1))
 	case "RayJob":
-		if subTpl := asMap(spec["submitterPodTemplate"]); len(subTpl) > 0 {
+		if subTpl := AsMap(spec["submitterPodTemplate"]); len(subTpl) > 0 {
 			templates = append(templates, PodTemplateInfo{PodSetName: "submitter", Replicas: 1, Template: subTpl})
 		}
 		appendRayClusterTemplates(asNonNilMap(spec["rayClusterSpec"]))
@@ -333,29 +307,29 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 			Template:   map[string]any{"metadata": asNonNilMap(obj["metadata"]), "spec": spec},
 		})
 	case "":
-		if rjs, ok := asAnySlice(spec["replicatedJobs"]); ok && len(rjs) > 0 {
+		if rjs := AsSlice(spec["replicatedJobs"]); len(rjs) > 0 {
 			appendJobSetTemplates(rjs)
 		}
-		if lwt := asMap(spec["leaderWorkerTemplate"]); lwt != nil {
+		if lwt := AsMap(spec["leaderWorkerTemplate"]); lwt != nil {
 			appendLWSTemplates(lwt, nonnegInt(spec["replicas"], 1))
 		}
-		if subTpl := asMap(spec["submitterPodTemplate"]); len(subTpl) > 0 {
+		if subTpl := AsMap(spec["submitterPodTemplate"]); len(subTpl) > 0 {
 			templates = append(templates, PodTemplateInfo{PodSetName: "submitter", Replicas: 1, Template: subTpl})
 		}
-		if rcs := asMap(spec["rayClusterSpec"]); rcs != nil {
-			if rcsSub := asMap(rcs["submitterPodTemplate"]); len(rcsSub) > 0 {
+		if rcs := AsMap(spec["rayClusterSpec"]); rcs != nil {
+			if rcsSub := AsMap(rcs["submitterPodTemplate"]); len(rcsSub) > 0 {
 				templates = append(templates, PodTemplateInfo{PodSetName: "submitter", Replicas: 1, Template: rcsSub})
 			}
 			appendRayClusterTemplates(rcs)
 		}
-		if rcc := asMap(spec["rayClusterConfig"]); rcc != nil {
+		if rcc := AsMap(spec["rayClusterConfig"]); rcc != nil {
 			appendRayClusterTemplates(rcc)
 		}
 		appendRayClusterTemplates(spec)
-		if ps, ok := asAnySlice(spec["podSets"]); ok && len(ps) > 0 {
+		if ps := AsSlice(spec["podSets"]); len(ps) > 0 {
 			appendWorkloadTemplates(ps)
 		}
-		if tpl := asMap(spec["template"]); tpl != nil {
+		if tpl := AsMap(spec["template"]); tpl != nil {
 			var replicas int
 			if spec["replicas"] != nil {
 				replicas = nonnegInt(spec["replicas"], 1)
@@ -419,13 +393,13 @@ func HasKueueQueueOrDomain(rawObj map[string]any, lqName string, ignoreNoneSenti
 	if rawObj == nil {
 		return false
 	}
-	if meta := asMap(rawObj["metadata"]); meta != nil {
+	if meta := AsMap(rawObj["metadata"]); meta != nil {
 		if DictHasKueueDomain(meta["labels"]) || DictHasKueueDomain(meta["annotations"]) {
 			return true
 		}
 	}
 	for _, tpl := range IterWorkflowPodTemplates(rawObj, "") {
-		if tMeta := asMap(tpl.Template["metadata"]); tMeta != nil {
+		if tMeta := AsMap(tpl.Template["metadata"]); tMeta != nil {
 			if DictHasKueueDomain(tMeta["labels"]) || DictHasKueueDomain(tMeta["annotations"]) {
 				return true
 			}
@@ -449,6 +423,31 @@ func ExtractWorkflowPodSetShapes(obj map[string]any, kind string) []PodSetShape 
 		})
 	}
 	return shapes
+}
+
+// SummarizePodSetShapes aggregates total pod count, total resource requests across all pods,
+// and representative per-pod requests from a slice of PodSetShape entries.
+func SummarizePodSetShapes(shapes []PodSetShape) (int, map[string]float64, map[string]float64) {
+	totalPods := 0
+	totalReqs := make(map[string]float64)
+	var samplePodReqs map[string]float64
+	for _, s := range shapes {
+		if len(s.PerPodRequests) > 0 && len(samplePodReqs) == 0 {
+			samplePodReqs = maps.Clone(s.PerPodRequests)
+		}
+		totalPods += s.PodCount
+		for rk, rv := range s.PerPodRequests {
+			totalReqs[rk] += rv * float64(s.PodCount)
+		}
+	}
+	if totalPods < 1 {
+		totalPods = 1
+	}
+	totalReqs["pods"] = float64(totalPods)
+	if samplePodReqs == nil {
+		samplePodReqs = map[string]float64{}
+	}
+	return totalPods, totalReqs, samplePodReqs
 }
 
 // ExtractWorkflowPodsAndRequests returns (totalPods, totalRequestsAcrossAllPods, representativePerPodRequests).

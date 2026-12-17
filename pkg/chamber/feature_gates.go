@@ -19,8 +19,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // KnownKueueFeatureGates lists known Kueue feature gates (v0.19 - v0.21+) used to strip
@@ -360,16 +361,10 @@ func SanitizeKueueFeatureGates(
 		defaultOffGates = disc.DefaultOff
 	}
 
-	keys := make([]string, 0, len(featureGates))
-	for k := range featureGates {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
 	cleaned := make(map[string]bool)
 	var warnings []string
 
-	for _, rawK := range keys {
+	for _, rawK := range schema.SortedKeys(featureGates) {
 		k := strings.TrimSpace(rawK)
 		if k == "" {
 			continue
@@ -403,13 +398,7 @@ func SanitizeKueueFeatureGates(
 	}
 
 	// Enforce transitive parent feature-gate dependencies.
-	cleanedKeys := make([]string, 0, len(cleaned))
-	for k := range cleaned {
-		cleanedKeys = append(cleanedKeys, k)
-	}
-	sort.Strings(cleanedKeys)
-
-	for _, gate := range cleanedKeys {
+	for _, gate := range schema.SortedKeys(cleaned) {
 		if !cleaned[gate] {
 			continue
 		}

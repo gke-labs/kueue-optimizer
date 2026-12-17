@@ -16,6 +16,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"strings"
 
@@ -123,36 +124,17 @@ var controllerWorkloadNameLabelKeys = map[string]bool{
 
 // labelKeysHoldingWorkloadNames lists label keys (all lowercase) whose values represent
 // workload/job/pod/cluster/deployment names that should be hashed when SHA-256 name replacement is enabled.
+// Populated with controllerWorkloadNameLabelKeys during init() so the two sets stay in sync.
 var labelKeysHoldingWorkloadNames = map[string]bool{
-	"app":                                      true,
-	"k8s-app":                                  true,
-	"app.kubernetes.io/name":                   true,
-	"app.kubernetes.io/instance":               true,
-	"job-name":                                 true,
-	"batch.kubernetes.io/job-name":             true,
-	"controller-uid":                           true,
-	"batch.kubernetes.io/controller-uid":       true,
-	"jobset.sigs.k8s.io/jobset-name":           true,
-	"jobset.sigs.k8s.io/jobset-uid":            true,
-	"jobset.sigs.k8s.io/job-key":               true,
-	"jobset.sigs.k8s.io/coordinator":           true,
-	"alpha.jobset.sigs.k8s.io/namespaced-job":  true,
-	"leaderworkerset.sigs.k8s.io/name":         true,
-	"leaderworkerset.sigs.k8s.io/leader-name":  true,
-	"leaderworkerset.sigs.k8s.io/group-key":    true,
-	"leaderworkerset.sigs.k8s.io/subgroup-key": true,
-	"disaggregatedset.x-k8s.io/name":           true,
-	"ray.io/cluster":                           true,
-	"ray.io/originated-from-cr-name":           true,
-	"ray.io/identifier":                        true,
-	"ray.io/headless-worker-svc":               true,
-	"ray.io/worker-group-replica-name":         true,
-	"ray.io/cronjob-name":                      true,
-	KueuePrebuiltWorkloadLabel:                 true,
-	KueuePodGroupNameLabel:                     true,
-	KueueWorkloadAnnot:                         true,
-	KueueJobUIDLabel:                           true,
-	KueueMultiKueueOriginUIDAnnotation:         true,
+	"app":                              true,
+	"k8s-app":                          true,
+	"app.kubernetes.io/name":           true,
+	"app.kubernetes.io/instance":       true,
+	"disaggregatedset.x-k8s.io/name":   true,
+	"ray.io/identifier":                true,
+	"ray.io/headless-worker-svc":       true,
+	"ray.io/worker-group-replica-name": true,
+	"ray.io/cronjob-name":              true,
 }
 
 // infraWorkloadLabelKeys lists strictly workload-scoped label keys (all lowercase) that can also
@@ -296,6 +278,7 @@ var deniedAnnotationKeys = map[string]bool{
 }
 
 func init() {
+	maps.Copy(labelKeysHoldingWorkloadNames, controllerWorkloadNameLabelKeys)
 	for key := range schemaContract.LeakedRuntimeAnnotationKeys() {
 		deniedAnnotationKeys[key] = true
 	}

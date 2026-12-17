@@ -551,7 +551,7 @@ func DescribeK8sObjHeader(obj any) string {
 	if kind == "" {
 		kind = "Object"
 	}
-	meta := asMap(m["metadata"])
+	meta := AsMap(m["metadata"])
 	name := asString(meta["name"])
 	ns := asString(meta["namespace"])
 	if ns != "" && name != "" {

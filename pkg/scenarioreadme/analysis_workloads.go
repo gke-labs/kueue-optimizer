@@ -15,13 +15,18 @@
 package scenarioreadme
 
 import (
+	"cmp"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+func isManageJobsWithoutQueueName(kueueConfig map[string]any) bool {
+	b, ok := schema.AsBool(kueueConfig["manageJobsWithoutQueueName"])
+	return ok && b
+}
 
 var defaultUnmanagedNamespaces = map[string]bool{
 	"kube-system":  true,
@@ -31,7 +36,7 @@ var defaultUnmanagedNamespaces = map[string]bool{
 
 func namespaceLabels(ns string, namespacesByName map[string]map[string]any) map[string]string {
 	nsObj := namespacesByName[ns]
-	rawLabels := asMap(asMap(nsObj["metadata"])["labels"])
+	rawLabels := schema.AsMap(schema.AsMap(nsObj["metadata"])["labels"])
 	labels := make(map[string]string, len(rawLabels)+1)
 	for k, v := range rawLabels {
 		labels[k] = pyStr(v)
@@ -43,7 +48,7 @@ func namespaceLabels(ns string, namespacesByName map[string]map[string]any) map[
 }
 
 func matchesLabelSelector(labels map[string]string, selector map[string]any) bool {
-	if matchLabels := asMap(selector["matchLabels"]); matchLabels != nil {
+	if matchLabels := schema.AsMap(selector["matchLabels"]); matchLabels != nil {
 		for k, v := range matchLabels {
 			actual, present := labels[k]
 			if !present || actual != pyStr(v) {
@@ -51,16 +56,16 @@ func matchesLabelSelector(labels map[string]string, selector map[string]any) boo
 			}
 		}
 	}
-	if matchExprs := asSlice(selector["matchExpressions"]); matchExprs != nil {
+	if matchExprs := schema.AsSlice(selector["matchExpressions"]); matchExprs != nil {
 		for _, rawExpr := range matchExprs {
-			expr := asMap(rawExpr)
+			expr := schema.AsMap(rawExpr)
 			if expr == nil {
 				continue
 			}
 			key := pyStrOrEmpty(expr["key"])
 			op := pyStrOrEmpty(expr["operator"])
 			vals := make(map[string]bool)
-			for _, rv := range asSlice(expr["values"]) {
+			for _, rv := range schema.AsSlice(expr["values"]) {
 				vals[pyStr(rv)] = true
 			}
 			actual, present := labels[key]
@@ -91,7 +96,7 @@ func isNamespaceKueueManaged(ns string, namespacesByName map[string]map[string]a
 	labels := namespaceLabels(ns, namespacesByName)
 	if kueueConfig != nil {
 		if rawSel, exists := kueueConfig["managedJobsNamespaceSelector"]; exists {
-			if sel := asMap(rawSel); sel != nil {
+			if sel := schema.AsMap(rawSel); sel != nil {
 				return matchesLabelSelector(labels, sel)
 			}
 		}
@@ -148,14 +153,12 @@ func partitionAdmittedVsUnadmitted(
 		}
 	}
 
-	sort.SliceStable(unadmitted, func(i, j int) bool {
-		if unadmitted[i].ArrivalEpoch != unadmitted[j].ArrivalEpoch {
-			return unadmitted[i].ArrivalEpoch < unadmitted[j].ArrivalEpoch
-		}
-		if unadmitted[i].Name != unadmitted[j].Name {
-			return unadmitted[i].Name < unadmitted[j].Name
-		}
-		return unadmitted[i].IncarnationIndex < unadmitted[j].IncarnationIndex
+	slices.SortStableFunc(unadmitted, func(a, b *ParsedWorkload) int {
+		return cmp.Or(
+			cmp.Compare(a.ArrivalEpoch, b.ArrivalEpoch),
+			cmp.Compare(a.Name, b.Name),
+			cmp.Compare(a.IncarnationIndex, b.IncarnationIndex),
+		)
 	})
 	return admittedAtStart, unadmitted
 }
@@ -182,12 +185,7 @@ func parseWorkflows(
 		priorityValueByName[wpcName] = v
 	}
 
-	manageJobsWithoutQueueName := false
-	if kueueConfig != nil {
-		if b, ok := kueueConfig["manageJobsWithoutQueueName"].(bool); ok && b {
-			manageJobsWithoutQueueName = true
-		}
-	}
+	manageJobsWithoutQueueName := isManageJobsWithoutQueueName(kueueConfig)
 
 	knownParents := schema.CollectKnownParentWorkflows(workflowEvents, "")
 	earliestAdmitByNS, err := schema.CollectNotAdmittedWorkflowAdmitEpochs(workflowEvents, knownParents, "", false)
@@ -204,15 +202,15 @@ func parseWorkflows(
 		if evType != "New" && evType != "Update" && evType != "Deleted" && evType != "" {
 			continue
 		}
-		pl := asMap(ev["payload"])
-		obj := asMap(pl["object"])
+		pl := schema.AsMap(ev["payload"])
+		obj := schema.AsMap(pl["object"])
 		if obj == nil {
 			obj = map[string]any{}
 		}
 		rawWLState := strings.TrimSpace(pyStrOrEmpty(ev["workloadState"]))
 		wlState := rawWLState
 		if wlState == "" {
-			if suspend, ok := asMap(obj["spec"])["suspend"].(bool); ok && suspend {
+			if suspend, ok := schema.AsBool(schema.AsMap(obj["spec"])["suspend"]); ok && suspend {
 				wlState = "NotAdmitted"
 			} else {
 				wlState = "Admitted"
@@ -222,7 +220,7 @@ func parseWorkflows(
 		if kind == "" {
 			kind = "JobSet"
 		}
-		meta := asMap(obj["metadata"])
+		meta := schema.AsMap(obj["metadata"])
 		wfName := firstTruthyStr(pl["name"], meta["name"])
 		wfNS := firstTruthyStr(pl["namespace"], meta["namespace"])
 		if wfNS == "" {
@@ -237,11 +235,11 @@ func parseWorkflows(
 			continue
 		}
 
-		labels := maps.Clone(asMap(meta["labels"]))
+		labels := maps.Clone(schema.AsMap(meta["labels"]))
 		if labels == nil {
 			labels = map[string]any{}
 		}
-		annotations := maps.Clone(asMap(meta["annotations"]))
+		annotations := maps.Clone(schema.AsMap(meta["annotations"]))
 		if annotations == nil {
 			annotations = map[string]any{}
 		}
@@ -259,7 +257,7 @@ func parseWorkflows(
 				continue
 			}
 			var updTypes []string
-			for _, rawU := range asSlice(pl["updateTypes"]) {
+			for _, rawU := range schema.AsSlice(pl["updateTypes"]) {
 				if isTruthy(rawU) {
 					us := pyStr(rawU)
 					if us != "StateTransition" {
@@ -269,7 +267,7 @@ func parseWorkflows(
 			}
 			rawNewRep := pl["replicas"]
 			if rawNewRep == nil {
-				rawNewRep = asMap(obj["spec"])["replicas"]
+				rawNewRep = schema.AsMap(obj["spec"])["replicas"]
 			}
 			var newRep *int
 			if rawNewRep != nil {
@@ -365,9 +363,9 @@ func parseWorkflows(
 		}
 		pcName, pcVal := extractWorkflowPriority(obj, labels, annotations, priorityValueByName, kind)
 		podSetShapes := schema.ExtractWorkflowPodSetShapes(obj, kind)
-		totalPods, totalReqs, perPodReqs := podsAndRequestsFromShapes(podSetShapes)
+		totalPods, totalReqs, perPodReqs := schema.SummarizePodSetShapes(podSetShapes)
 		desiredReplicas, readyReplicas, perPodReqs := extractReplicaCounts(obj, pl, kind, perPodReqs)
-		annDur, wfTrueDur, wfMult, fallbackDur := extractDurationHints(obj, annotations)
+		annDur, wfTrueDur, wfMult, fallbackDur := extractDurationHints(obj)
 
 		if pgName != "" {
 			if err := handlePodGroupMemberEvent(

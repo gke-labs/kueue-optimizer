@@ -56,49 +56,34 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*pflag.FlagSet, err
 		"Explicit path to execution-time.json (defaults to <scenario-dir>/execution-time.json)")
 
 	// Shared chamber & controller flags.
-	fs.StringVarP(&opts.Namespace, "namespace", "n", opts.Namespace,
-		"Host cluster namespace for the kueue-optimizer chamber")
-	fs.StringVar(&opts.WorkloadNamespace, "workload-namespace", opts.WorkloadNamespace,
-		"Override virtual cluster namespace for queues and workloads")
-	addQueueingAndFairSharingFlags(fs, queueingFairSharingTarget{
-		queueingMode:          &opts.QueueingMode,
-		fairSharing:           &opts.FairSharing,
-		fairSharingStrategies: &opts.FairSharingStrategies,
-		admissionFairSharing:  &opts.AdmissionFairSharing,
-		afsUsageHalfLife:      &opts.AFSUsageHalfLife,
-		afsSamplingInterval:   &opts.AFSSamplingInterval,
-		afsResourceWeights:    &opts.AFSResourceWeights,
-	}, true)
-	fs.StringVar(&opts.PauseImage, "pause-image", opts.PauseImage,
-		"Container image for simulated KWOK pods")
-	fs.StringVar(&opts.ScrapeInterval, "scrape-interval", opts.ScrapeInterval,
-		"Prometheus scrape interval (auto-selects 2s for replays <= 120s unless explicitly set)")
-	fs.IntVar(&opts.Port, "port", opts.Port,
-		"Local port for port-forwarding the KWOK kube-apiserver")
-	addOptIntFlag(fs, &opts.PrometheusPort, "prometheus-port", "",
-		"Local port for port-forwarding chamber Prometheus (default: 19090 + port - 16443)")
-	addOptIntFlag(fs, &opts.RegistryPort, "registry-port", "",
-		"Kubernetes NodePort (30000..32767) & local port-forward port for per-chamber registry")
-	fs.StringVar(&opts.RegistryMemoryLimit, "registry-memory-limit", opts.RegistryMemoryLimit,
-		"RAM limit (tmpfs sizeLimit & container limit) for per-chamber in-memory image registry")
-	addResourceProfileFlag(fs, &opts.ResourceProfile, "")
-	fs.StringVar(&opts.KueueImage, "kueue-image", opts.KueueImage,
-		"Override image for kueue-controller-manager (local Docker tag or remote registry ref)")
-	fs.StringVar(&opts.KueueBuildDir, "kueue-build-dir", opts.KueueBuildDir,
-		"Local Kueue source checkout to docker-build and push into per-chamber registry")
-	fs.StringVar(&opts.KueueFeatureGates, "kueue-feature-gates", opts.KueueFeatureGates,
-		"Comma-separated Kueue feature gate overrides rendered into controller_manager_config.yaml")
-	fs.BoolVar(&opts.SkipChamberDeploy, "skip-chamber-deploy", false,
-		"Reuse an already-running chamber in --namespace instead of deploying")
-	addBoolAlias(fs, &opts.SkipChamberDeploy, "reuse-chamber", "skip-chamber-deploy")
-	fs.BoolVar(&opts.Cleanup, "cleanup", opts.Cleanup,
-		"Tear down existing chamber(s) in --namespace / --namespace-prefix and exit")
-	addBoolAlias(fs, &opts.Cleanup, "clean", "cleanup")
-	fs.BoolVar(&opts.CleanupWorkloads, "cleanup-workloads", opts.CleanupWorkloads,
-		"Delete workloads and Kueue queues in the KWOK cluster and exit")
-	addBoolAlias(fs, &opts.CleanupWorkloads, "clean-workloads", "cleanup-workloads")
-	fs.BoolVar(&opts.DryRun, "dry-run", opts.DryRun,
-		"Print scenario outline & sample manifests without mutating any cluster")
+	bindSingleChamberCommonFlags(fs, singleChamberCommonTarget{
+		namespace:         &opts.Namespace,
+		workloadNamespace: &opts.WorkloadNamespace,
+		qfs: queueingFairSharingTarget{
+			queueingMode:          &opts.QueueingMode,
+			fairSharing:           &opts.FairSharing,
+			fairSharingStrategies: &opts.FairSharingStrategies,
+			admissionFairSharing:  &opts.AdmissionFairSharing,
+			afsUsageHalfLife:      &opts.AFSUsageHalfLife,
+			afsSamplingInterval:   &opts.AFSSamplingInterval,
+			afsResourceWeights:    &opts.AFSResourceWeights,
+		},
+		pauseImage:          &opts.PauseImage,
+		scrapeInterval:      &opts.ScrapeInterval,
+		scrapeIntervalUsage: "Prometheus scrape interval (auto-selects 2s for replays <= 120s unless explicitly set)",
+		port:                &opts.Port,
+		prometheusPort:      &opts.PrometheusPort,
+		registryPort:        &opts.RegistryPort,
+		registryMemoryLimit: &opts.RegistryMemoryLimit,
+		resourceProfile:     &opts.ResourceProfile,
+		kueueImage:          &opts.KueueImage,
+		kueueBuildDir:       &opts.KueueBuildDir,
+		kueueFeatureGates:   &opts.KueueFeatureGates,
+		skipChamberDeploy:   &opts.SkipChamberDeploy,
+		cleanup:             &opts.Cleanup,
+		cleanupWorkloads:    &opts.CleanupWorkloads,
+		dryRun:              &opts.DryRun,
+	})
 
 	// Replay, timing, duration, WFPR & queue rewrite flags.
 	fs.Float64VarP(&opts.Speedup, "speedup", "s", opts.Speedup,
@@ -159,11 +144,7 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*pflag.FlagSet, err
 	addBoolPairAlias(fs, &opts.WaitForCompletion, "watch", "wait-for-completion")
 	addBoolPairFlag(fs, &opts.MetricsReport, "metrics-report", true,
 		"Run the Prometheus Kueue metrics report at the end of the scenario run (default: true)")
-	fs.BoolVar(&opts.NoCleanup, "no-cleanup", opts.NoCleanup,
-		"Keep the chamber running after the test run completes instead of tearing it down")
-	addBoolAlias(fs, &opts.NoCleanup, "keep", "no-cleanup")
-	fs.BoolVar(&opts.CleanupAfter, "cleanup-after", false,
-		"Tear down the chamber after watching workflows to completion (overrides NO_CLEANUP env)")
+	bindCleanupTailFlags(fs, &opts.NoCleanup, &opts.CleanupAfter)
 	fs.StringVar(&opts.InfraPodsNamespace, "infra-pods-namespace", opts.InfraPodsNamespace,
 		"Dedicated Kueue-excluded namespace for Class 2 initial/unmanaged Pods")
 	fs.BoolVar(&opts.CQFairSharingPreemption, "cq-fair-sharing-preemption", false,

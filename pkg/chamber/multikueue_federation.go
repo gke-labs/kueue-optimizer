@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 
@@ -81,6 +80,14 @@ func (f *MultiKueueFederation) CleanupChambers(ctx context.Context, onlyCreated 
 	return CleanupChamberTargets(ctx, targets, maxWorkers)
 }
 
+func clampFederationWorkers(n, maxWorkers int) int {
+	poolSize := min(n, maxFederationPoolWorkers)
+	if maxWorkers > 0 && maxWorkers < poolSize {
+		poolSize = maxWorkers
+	}
+	return max(1, poolSize)
+}
+
 // CleanupChamberTargets tears down targets concurrently, closing every handle even on failure.
 func CleanupChamberTargets(ctx context.Context, targets []*ChamberManager, maxWorkers int) []string {
 	if len(targets) == 0 {
@@ -91,40 +98,19 @@ func CleanupChamberTargets(ctx context.Context, targets []*ChamberManager, maxWo
 			m.Close()
 		}
 	}()
-	poolSize := min(len(targets), maxFederationPoolWorkers)
-	if maxWorkers > 0 && maxWorkers < poolSize {
-		poolSize = maxWorkers
-	}
-	if poolSize < 1 {
-		poolSize = 1
-	}
-
-	ch := make(chan *ChamberManager, len(targets))
-	for _, t := range targets {
-		ch <- t
-	}
-	close(ch)
-
 	var (
-		wg   sync.WaitGroup
 		mu   sync.Mutex
 		errs []string
 	)
-	wg.Add(poolSize)
-	for range poolSize {
-		go func() {
-			defer wg.Done()
-			for m := range ch {
-				if err := m.CleanupChamber(ctx); err != nil {
-					mu.Lock()
-					errs = append(errs, fmt.Sprintf("%s: %v", m.ChamberNamespace, err))
-					mu.Unlock()
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	sort.Strings(errs)
+	_ = schema.RunBounded(context.Background(), targets, clampFederationWorkers(len(targets), maxWorkers), func(_ context.Context, m *ChamberManager) error {
+		if err := m.CleanupChamber(ctx); err != nil {
+			mu.Lock()
+			errs = append(errs, fmt.Sprintf("%s: %v", m.ChamberNamespace, err))
+			mu.Unlock()
+		}
+		return nil
+	})
+	slices.Sort(errs)
 	return errs
 }
 
@@ -162,7 +148,7 @@ func CreateMultiKueueFederation(topology *MultiKueueTopology, opts CreateMultiKu
 		}
 	}
 	if len(unknown) > 0 {
-		sort.Strings(unknown)
+		slices.Sort(unknown)
 		return nil, fmt.Errorf("unknown worker cluster name(s) in WorkerOverrides: %v", unknown)
 	}
 
@@ -300,73 +286,7 @@ func AssignFreeRegistryPorts(ctx context.Context, federation *MultiKueueFederati
 	if err != nil {
 		return nil
 	}
-
-	allNS := make(map[string]bool, len(allMgrs))
-	for _, m := range allMgrs {
-		allNS[m.ChamberNamespace] = true
-	}
-
-	occupiedPorts := map[int]string{}
-	ownPorts := map[string]int{}
-	for _, svc := range svcList.Items {
-		for _, p := range svc.Spec.Ports {
-			if p.NodePort <= 0 {
-				continue
-			}
-			np := int(p.NodePort)
-			if allNS[svc.Namespace] && svc.Name == "kwok-registry" {
-				ownPorts[svc.Namespace] = np
-			} else {
-				occupiedPorts[np] = fmt.Sprintf("%s/%s", svc.Namespace, svc.Name)
-			}
-		}
-	}
-
-	const span = schema.NodePortMax - schema.NodePortMin + 1
-	reserved := map[int]bool{}
-	for p := range occupiedPorts {
-		reserved[p] = true
-	}
-	for _, p := range ownPorts {
-		reserved[p] = true
-	}
-
-	for _, mgr := range allMgrs {
-		var chosen int
-		if existing, ok := ownPorts[mgr.ChamberNamespace]; ok {
-			chosen = existing
-		} else {
-			cand := mgr.RegistryPort
-			if reserved[cand] {
-				if mgr.explicitRegistryPort != nil {
-					holder := occupiedPorts[cand]
-					if holder == "" {
-						holder = "another federation chamber"
-					}
-					return fmt.Errorf("requested registry NodePort %d for chamber %q is already in use by %q", cand, mgr.ChamberNamespace, holder)
-				}
-				chosen = -1
-				for offset := 1; offset < span; offset++ {
-					probe := schema.NodePortMin + ((cand - schema.NodePortMin + offset) % span)
-					if !reserved[probe] {
-						chosen = probe
-						break
-					}
-				}
-				if chosen < 0 {
-					return fmt.Errorf("no free Kubernetes NodePort available in %d..%d for chamber %q", schema.NodePortMin, schema.NodePortMax, mgr.ChamberNamespace)
-				}
-			} else {
-				chosen = cand
-			}
-			reserved[chosen] = true
-		}
-		mgr.mu.Lock()
-		mgr.RegistryPort = chosen
-		mgr.registryPortResolved = true
-		mgr.mu.Unlock()
-	}
-	return nil
+	return assignRegistryPortsFromServices(svcList, allMgrs, false)
 }
 
 // EnsureSharedKueueBuildTag builds a shared local Kueue image once when >1 chamber shares KueueBuildDir.
@@ -446,50 +366,26 @@ func DeployMultiKueueFederation(ctx context.Context, federation *MultiKueueFeder
 		targets = append(targets, deployTarget{mgr: ow.Manager, initialNodes: nodes, setInitialNodes: hasNodes})
 	}
 
-	poolSize := min(len(targets), maxFederationPoolWorkers)
-	if opts.MaxWorkers > 0 && opts.MaxWorkers < poolSize {
-		poolSize = opts.MaxWorkers
-	}
-	if poolSize < 1 {
-		poolSize = 1
-	}
-
 	deployCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	ch := make(chan deployTarget, len(targets))
-	for _, t := range targets {
-		ch <- t
-	}
-	close(ch)
 
 	type deployErr struct {
 		ns  string
 		err error
 	}
 	var (
-		wg      sync.WaitGroup
 		mu      sync.Mutex
 		errList []deployErr
 	)
-	wg.Add(poolSize)
-	for range poolSize {
-		go func() {
-			defer wg.Done()
-			for t := range ch {
-				if deployCtx.Err() != nil {
-					return
-				}
-				if dErr := t.mgr.DeployChamber(deployCtx, t.initialNodes, t.setInitialNodes); dErr != nil && !errors.Is(dErr, ErrDeployCancelled) {
-					mu.Lock()
-					errList = append(errList, deployErr{ns: t.mgr.ChamberNamespace, err: dErr})
-					mu.Unlock()
-					cancel()
-				}
-			}
-		}()
-	}
-	wg.Wait()
+	_ = schema.RunBounded(deployCtx, targets, clampFederationWorkers(len(targets), opts.MaxWorkers), func(dCtx context.Context, t deployTarget) error {
+		if dErr := t.mgr.DeployChamber(dCtx, t.initialNodes, t.setInitialNodes); dErr != nil && !errors.Is(dErr, ErrDeployCancelled) {
+			mu.Lock()
+			errList = append(errList, deployErr{ns: t.mgr.ChamberNamespace, err: dErr})
+			mu.Unlock()
+			cancel()
+		}
+		return nil
+	})
 
 	if len(errList) == 1 {
 		return builtTags, errList[0].err

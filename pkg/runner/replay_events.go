@@ -20,10 +20,11 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // ProtectedPrereqInfraKinds are never deleted during replay so delayed arrivals and end-of-run metrics remain readable.
@@ -229,6 +230,41 @@ func FailPodsBoundToNode(
 	return failedCount, nil
 }
 
+func patchNodeStatusMap(
+	ctx context.Context,
+	client *k8sclient.ChamberClient,
+	nodeName string,
+	statusBody map[string]any,
+	extraStatus map[string]any,
+	ignoreNotFound bool,
+	reqContext string,
+) (bool, error) {
+	if extraStatus != nil {
+		for _, k := range []string{"allocatable", "capacity", "nodeInfo"} {
+			if v, ok := extraStatus[k]; ok && v != nil {
+				if m, isMap := v.(map[string]any); !isMap || len(m) > 0 {
+					statusBody[k] = v
+				}
+			}
+		}
+	}
+	if len(statusBody) == 0 {
+		return true, nil
+	}
+	stCode, _, err := CheckedAPIRequest(
+		ctx, client, "PATCH",
+		fmt.Sprintf("/api/v1/nodes/%s/status", nodeName),
+		map[string]any{"status": statusBody},
+		"application/merge-patch+json",
+		ignoreNotFound,
+		reqContext,
+	)
+	if err != nil {
+		return false, err
+	}
+	return stCode != 404, nil
+}
+
 // PatchNodeReadyCondition patches Node /status Ready condition while preserving allocatable/capacity.
 // Returns (false, nil) only when ignoreNotFound is true and the Node returned HTTP 404.
 func PatchNodeReadyCondition(
@@ -252,27 +288,7 @@ func PatchNodeReadyCondition(
 		},
 		"phase": "Running",
 	}
-	if extraStatus != nil {
-		for _, k := range []string{"allocatable", "capacity", "nodeInfo"} {
-			if v, ok := extraStatus[k]; ok && v != nil {
-				if m, isMap := v.(map[string]any); !isMap || len(m) > 0 {
-					statusBody[k] = v
-				}
-			}
-		}
-	}
-	stCode, _, err := CheckedAPIRequest(
-		ctx, client, "PATCH",
-		fmt.Sprintf("/api/v1/nodes/%s/status", nodeName),
-		map[string]any{"status": statusBody},
-		"application/merge-patch+json",
-		ignoreNotFound,
-		fmt.Sprintf("Patch Node '%s' status", nodeName),
-	)
-	if err != nil {
-		return false, err
-	}
-	return stCode != 404, nil
+	return patchNodeStatusMap(ctx, client, nodeName, statusBody, extraStatus, ignoreNotFound, fmt.Sprintf("Patch Node '%s' status", nodeName))
 }
 
 // PatchNodeStatusResources patches Node /status allocatable/capacity/nodeInfo fields without modifying Ready.
@@ -286,29 +302,7 @@ func PatchNodeStatusResources(
 	if extraStatus == nil {
 		return true, nil
 	}
-	statusBody := make(map[string]any)
-	for _, k := range []string{"allocatable", "capacity", "nodeInfo"} {
-		if v, ok := extraStatus[k]; ok && v != nil {
-			if m, isMap := v.(map[string]any); !isMap || len(m) > 0 {
-				statusBody[k] = v
-			}
-		}
-	}
-	if len(statusBody) == 0 {
-		return true, nil
-	}
-	stCode, _, err := CheckedAPIRequest(
-		ctx, client, "PATCH",
-		fmt.Sprintf("/api/v1/nodes/%s/status", nodeName),
-		map[string]any{"status": statusBody},
-		"application/merge-patch+json",
-		ignoreNotFound,
-		fmt.Sprintf("Patch Node '%s' status resources", nodeName),
-	)
-	if err != nil {
-		return false, err
-	}
-	return stCode != 404, nil
+	return patchNodeStatusMap(ctx, client, nodeName, make(map[string]any), extraStatus, ignoreNotFound, fmt.Sprintf("Patch Node '%s' status resources", nodeName))
 }
 
 // InfraEventDeps carries replay queue-dependency tracking for ExecuteScheduledInfraEvent.
@@ -407,31 +401,20 @@ func IsKueueInfraObjectStillInUse(
 			wNS = "default"
 		}
 		wName := asString(wMeta["name"])
-		for _, rawOref := range asSlice(wMeta["ownerReferences"]) {
-			oref := asMap(rawOref)
-			if oref != nil && asString(oref["name"]) != "" {
-				if seenOwnerNamesByNS[wNS] == nil {
-					seenOwnerNamesByNS[wNS] = make(map[string]bool)
-				}
-				seenOwnerNamesByNS[wNS][asString(oref["name"])] = true
+		for _, orefName := range schema.OwnerRefNames(wl, "") {
+			if seenOwnerNamesByNS[wNS] == nil {
+				seenOwnerNamesByNS[wNS] = make(map[string]bool)
 			}
+			seenOwnerNamesByNS[wNS][orefName] = true
 		}
 		wSpec := asMap(wl["spec"])
 		if active, ok := wSpec["active"].(bool); ok && !active {
 			continue
 		}
-		wStatus := asMap(wl["status"])
-		isFinished := false
-		for _, rawC := range asSlice(wStatus["conditions"]) {
-			c := asMap(rawC)
-			if c != nil && asString(c["type"]) == "Finished" && asString(c["status"]) == "True" {
-				isFinished = true
-				break
-			}
-		}
-		if isFinished {
+		if schema.HasConditionTrue(wl, "Finished") {
 			continue
 		}
+		wStatus := asMap(wl["status"])
 		wLQ := asString(wSpec["queueName"])
 		admCQ := asString(asMap(wStatus["admission"])["clusterQueue"])
 		if kind == "LocalQueue" && wNS == targetNS && wLQ == targetName {
@@ -533,16 +516,8 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 					continue
 				}
 				jlbls := asMap(jm["labels"])
-				matched := asString(jlbls["jobset.sigs.k8s.io/jobset-name"]) == delEv.AppliedName
-				if !matched {
-					for _, rawRef := range asSlice(jm["ownerReferences"]) {
-						if ref := asMap(rawRef); ref != nil && asString(ref["kind"]) == "JobSet" && asString(ref["name"]) == delEv.AppliedName {
-							matched = true
-							break
-						}
-					}
-				}
-				if matched {
+				if asString(jlbls["jobset.sigs.k8s.io/jobset-name"]) == delEv.AppliedName ||
+					slices.Contains(schema.OwnerRefNames(jIt, "JobSet"), delEv.AppliedName) {
 					ownedJobNames[jn] = true
 				}
 			}
@@ -550,16 +525,9 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 	} else if delEv.ManifestKind == "Deployment" {
 		if items, listErr := client.ListItems(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/replicasets", delEv.Namespace), k8sclient.DefaultRequestOptions()); listErr == nil {
 			for _, rsIt := range items {
-				rsm := asMap(rsIt["metadata"])
-				rsn := asString(rsm["name"])
-				if rsn == "" {
-					continue
-				}
-				for _, rawRef := range asSlice(rsm["ownerReferences"]) {
-					if ref := asMap(rawRef); ref != nil && asString(ref["kind"]) == "Deployment" && asString(ref["name"]) == delEv.AppliedName {
-						ownedRSNames[rsn] = true
-						break
-					}
+				rsn := schema.MetaName(rsIt)
+				if rsn != "" && slices.Contains(schema.OwnerRefNames(rsIt, "Deployment"), delEv.AppliedName) {
+					ownedRSNames[rsn] = true
 				}
 			}
 		}
@@ -568,22 +536,12 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 	if _, _, err := CheckedAPIRequest(ctx, client, "DELETE", delPath, delOpts, "application/json", true, fmt.Sprintf("Delete %s '%s/%s'", delEv.ManifestKind, delEv.Namespace, delEv.AppliedName)); err != nil {
 		return err
 	}
-	jobNames := make([]string, 0, len(ownedJobNames))
-	for jn := range ownedJobNames {
-		jobNames = append(jobNames, jn)
-	}
-	sort.Strings(jobNames)
-	for _, jn := range jobNames {
+	for _, jn := range schema.SortedKeys(ownedJobNames) {
 		if _, _, err := CheckedAPIRequest(ctx, client, "DELETE", fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs/%s", delEv.Namespace, jn), delOpts, "application/json", true, fmt.Sprintf("Delete owned Job '%s/%s'", delEv.Namespace, jn)); err != nil {
 			return err
 		}
 	}
-	rsNames := make([]string, 0, len(ownedRSNames))
-	for rsn := range ownedRSNames {
-		rsNames = append(rsNames, rsn)
-	}
-	sort.Strings(rsNames)
-	for _, rsn := range rsNames {
+	for _, rsn := range schema.SortedKeys(ownedRSNames) {
 		if _, _, err := CheckedAPIRequest(ctx, client, "DELETE", fmt.Sprintf("/apis/apps/v1/namespaces/%s/replicasets/%s", delEv.Namespace, rsn), delOpts, "application/json", true, fmt.Sprintf("Delete owned ReplicaSet '%s/%s'", delEv.Namespace, rsn)); err != nil {
 			return err
 		}
@@ -611,7 +569,9 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 			if stChk == 404 {
 				break
 			}
-			time.Sleep(100 * time.Millisecond)
+			if schema.SleepContext(ctx, 100*time.Millisecond) != nil {
+				break
+			}
 		}
 	}
 	return nil

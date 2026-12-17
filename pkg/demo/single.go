@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package demo implements single-chamber and MultiKueue synthetic demos
-// directly in-process over pkg/chamber, pkg/k8sclient, and pkg/metrics.
 package demo
 
 import (
@@ -21,25 +19,13 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
-	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
-)
-
-// Default demo queue and namespace names.
-const (
-	DefaultDemoWorkloadNamespace = "ai-lab"
-	DefaultDemoClusterQueue      = "ai-lab-cq"
-	DefaultDemoLocalQueue        = "ai-lab-lq"
-
-	defaultDemoPollInterval = 3 * time.Second
 )
 
 // ShorthandPositionalFlags maps the 11 bare positional shorthand tokens accepted
@@ -119,57 +105,20 @@ func NormalizeDemoShorthandArgsWithArity(rawArgs []string, optArity map[string]i
 
 // SingleDemoOptions configures RunSingleDemo.
 type SingleDemoOptions struct {
-	Namespace             string
-	WorkloadNamespace     string
-	QueueingMode          string
-	FairSharing           *bool
-	FairSharingStrategies string
-	AdmissionFairSharing  *bool
-	AFSUsageHalfLife      string
-	AFSSamplingInterval   string
-	AFSResourceWeights    string
-	PauseImage            string
-	ScrapeInterval        string
-	Port                  int
-	PrometheusPort        *int
-	RegistryPort          *int
-	RegistryMemoryLimit   string
-	ResourceProfile       string
-	KueueImage            string
-	KueueBuildDir         string
-	KueueFeatureGates     string
-	SkipChamberDeploy     bool
-	Cleanup               bool
-	CleanupWorkloads      bool
-	DryRun                bool
+	CommonDemoOptions
 
-	Nodes             int
-	NodeCPU           int
-	NodeMemoryGB      int
-	NodePods          int
-	ResourceFlavor    string
-	ClusterQueue      string
-	LocalQueue        string
-	JobSets           int
-	MinPods           int
-	MaxPods           int
-	MinCPU            int
-	MaxCPU            int
-	MinMemGB          int
-	MaxMemGB          int
-	ExecSeconds       string
-	Watch             bool
-	NoCleanup         bool
-	ExplicitNoCleanup bool
-	CleanupAfter      bool
+	Namespace            string
+	AdmissionFairSharing *bool
+	AFSUsageHalfLife     string
+	AFSSamplingInterval  string
+	AFSResourceWeights   string
+	Port                 int
+	PrometheusPort       *int
+	RegistryPort         *int
+	ExplicitNoCleanup    bool
 
-	DeployDir          string
-	RootDir            string
-	HostKubeconfigPath string
-	HostClient         *k8sclient.HostClient
-	ChamberClient      *k8sclient.ChamberClient
-	PromClientFactory  func(ctx context.Context, opts metrics.PrometheusClientOptions) metrics.PromQuerier
-	PollInterval       time.Duration
+	HostClient    *k8sclient.HostClient
+	ChamberClient *k8sclient.ChamberClient
 
 	hooks *singleRuntimeHooks
 }
@@ -222,55 +171,22 @@ func (v *ValidatedSingleDemo) ChamberOptions() chamber.ChamberOptions {
 // DefaultSingleDemoOptions returns SingleDemoOptions initialized with CLI and environment defaults.
 func DefaultSingleDemoOptions() SingleDemoOptions {
 	return SingleDemoOptions{
-		Namespace:             schema.EnvStr("NAMESPACE", schema.DefaultChamberNamespace),
-		WorkloadNamespace:     schema.EnvStr("WORKLOAD_NAMESPACE", DefaultDemoWorkloadNamespace),
-		QueueingMode:          envQueueingMode("StrictFIFO"),
-		FairSharingStrategies: strings.TrimSpace(os.Getenv("FAIR_SHARING_STRATEGIES")),
-		AFSUsageHalfLife:      strings.TrimSpace(os.Getenv("AFS_USAGE_HALF_LIFE")),
-		AFSSamplingInterval:   strings.TrimSpace(os.Getenv("AFS_SAMPLING_INTERVAL")),
-		AFSResourceWeights:    strings.TrimSpace(os.Getenv("AFS_RESOURCE_WEIGHTS")),
-		PauseImage:            schema.EnvStr("PAUSE_IMAGE", schema.DefaultPauseImage),
-		ScrapeInterval:        schema.EnvStr("PROMETHEUS_SCRAPE_INTERVAL", schema.DefaultScrapeInterval),
-		Port:                  envIntOrDefault("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort),
-		RegistryMemoryLimit:   schema.EnvStr("REGISTRY_MEMORY_LIMIT", schema.DefaultRegistryMemoryLimit),
-		ResourceProfile:       strings.ToLower(schema.EnvStr("CHAMBER_RESOURCE_PROFILE", schema.DefaultResourceProfile)),
-		KueueImage:            strings.TrimSpace(os.Getenv("KUEUE_IMAGE")),
-		KueueBuildDir:         strings.TrimSpace(os.Getenv("KUEUE_BUILD_DIR")),
-		KueueFeatureGates:     strings.TrimSpace(os.Getenv("KUEUE_FEATURE_GATES")),
-		Cleanup:               schema.EnvBool("CLEANUP", false),
-		CleanupWorkloads:      schema.EnvBool("CLEANUP_WORKLOADS", false),
-		DryRun:                schema.EnvBool("DRY_RUN", false),
-		Nodes:                 envIntOrDefault("NODE_COUNT", 10),
-		NodeCPU:               envIntOrDefault("NODE_CPU", 4),
-		NodeMemoryGB:          envIntOrDefault("NODE_MEMORY_GB", 16),
-		NodePods:              envIntOrDefault("NODE_PODS", 110),
-		ResourceFlavor:        schema.EnvStr("RESOURCE_FLAVOR_NAME", schema.DefaultFlavorName),
-		ClusterQueue:          schema.EnvStr("CLUSTER_QUEUE_NAME", DefaultDemoClusterQueue),
-		LocalQueue:            schema.EnvStr("LOCAL_QUEUE_NAME", DefaultDemoLocalQueue),
-		JobSets:               envIntOrDefault("JOBSET_COUNT", 20),
-		MinPods:               envIntOrDefault("MIN_PODS", 5),
-		MaxPods:               envIntOrDefault("MAX_PODS", 10),
-		MinCPU:                envIntOrDefault("MIN_CPU", 1),
-		MaxCPU:                envIntOrDefault("MAX_CPU", 4),
-		MinMemGB:              envIntOrDefault("MIN_MEM_GB", 4),
-		MaxMemGB:              envIntOrDefault("MAX_MEM_GB", 12),
-		ExecSeconds:           schema.EnvStr("POD_EXECUTION_SECONDS", "10"),
-		Watch:                 schema.EnvBool("WATCH", true),
-		NoCleanup:             schema.EnvBool("NO_CLEANUP", false),
-		PollInterval:          defaultDemoPollInterval,
+		CommonDemoOptions:   defaultCommonDemoOptions(10, 20),
+		Namespace:           schema.EnvStr("NAMESPACE", schema.DefaultChamberNamespace),
+		AFSUsageHalfLife:    strings.TrimSpace(os.Getenv("AFS_USAGE_HALF_LIFE")),
+		AFSSamplingInterval: strings.TrimSpace(os.Getenv("AFS_SAMPLING_INTERVAL")),
+		AFSResourceWeights:  strings.TrimSpace(os.Getenv("AFS_RESOURCE_WEIGHTS")),
+		Port:                envIntOrDefault("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort),
 	}
 }
 
 // ValidateSingleDemoOptions normalizes and validates SingleDemoOptions, including flag
 // conflicts, controller-config overrides under --skip-chamber-deploy, and cluster capacity bounds.
 func ValidateSingleDemoOptions(opts SingleDemoOptions) (*ValidatedSingleDemo, error) {
-	opts.FairSharingStrategies = strings.TrimSpace(opts.FairSharingStrategies)
+	opts.trimCommonStrings()
 	opts.AFSUsageHalfLife = strings.TrimSpace(opts.AFSUsageHalfLife)
 	opts.AFSSamplingInterval = strings.TrimSpace(opts.AFSSamplingInterval)
 	opts.AFSResourceWeights = strings.TrimSpace(opts.AFSResourceWeights)
-	opts.KueueFeatureGates = strings.TrimSpace(opts.KueueFeatureGates)
-	opts.KueueImage = strings.TrimSpace(opts.KueueImage)
-	opts.KueueBuildDir = strings.TrimSpace(opts.KueueBuildDir)
 
 	if opts.ExplicitNoCleanup {
 		opts.NoCleanup = true
@@ -299,11 +215,10 @@ func ValidateSingleDemoOptions(opts SingleDemoOptions) (*ValidatedSingleDemo, er
 	if _, err := schema.ValidateDNSLabel(opts.Namespace, "chamber namespace"); err != nil {
 		return nil, err
 	}
-	profile, err := schema.NormalizeResourceProfile(opts.ResourceProfile)
+	profile, scrapeInterval, err := normalizeProfileAndScrape(opts.CommonDemoOptions)
 	if err != nil {
 		return nil, err
 	}
-	scrapeInterval := schema.NormalizeScrapeInterval(opts.ScrapeInterval)
 	opts.ResourceProfile = profile
 	opts.ScrapeInterval = scrapeInterval
 
@@ -314,28 +229,20 @@ func ValidateSingleDemoOptions(opts SingleDemoOptions) (*ValidatedSingleDemo, er
 		return nil, err
 	}
 
-	enableFS, err := schema.ResolveFairSharingSetting(opts.FairSharing, opts.SkipChamberDeploy && !opts.CleanupWorkloads, nil)
+	ctrlCfg, err := resolveCommonControllerConfig(opts.CommonDemoOptions, opts.SkipChamberDeploy && !opts.CleanupWorkloads, true)
 	if err != nil {
 		return nil, err
 	}
 
-	watch, noCleanup := opts.Watch, opts.NoCleanup
-	if opts.CleanupAfter {
-		noCleanup, watch = false, true
-	} else if opts.SkipChamberDeploy || !watch {
-		noCleanup = true
-	}
+	watch, noCleanup := resolveWatchAndNoCleanup(opts.CommonDemoOptions, false)
 
 	queueingStrategy, err := schema.NormalizeQueueingStrategy(opts.QueueingMode)
 	if err != nil {
 		return nil, err
 	}
-	execSec, ok, err := schema.ParseDurationSeconds(opts.ExecSeconds)
+	execSec, err := parsePositiveDurationSeconds(opts.ExecSeconds, "--exec-seconds", "must be finite and > 0")
 	if err != nil {
-		return nil, fmt.Errorf("--exec-seconds: %w", err)
-	}
-	if !ok || math.IsNaN(execSec) || math.IsInf(execSec, 0) || execSec <= 0.0 {
-		return nil, fmt.Errorf("--exec-seconds must be finite and > 0, got %q", opts.ExecSeconds)
+		return nil, err
 	}
 
 	totalCPU, totalMemGB, totalPods, err := validateSingleCapacity(opts)
@@ -352,20 +259,12 @@ func ValidateSingleDemoOptions(opts SingleDemoOptions) (*ValidatedSingleDemo, er
 		}
 	}
 
-	fsStrats, err := parseFairSharingStrategiesCSV(opts.FairSharingStrategies)
-	if err != nil {
-		return nil, err
-	}
 	afsCfg, err := chamber.ResolveAdmissionFairSharingConfig(chamber.ResolveAdmissionFairSharingOptions{
 		Enabled:                  opts.AdmissionFairSharing,
 		RawUsageHalfLife:         optStringAny(opts.AFSUsageHalfLife),
 		RawUsageSamplingInterval: optStringAny(opts.AFSSamplingInterval),
 		ResourceWeights:          optStringAny(opts.AFSResourceWeights),
 	})
-	if err != nil {
-		return nil, err
-	}
-	kueueFGs, err := chamber.ParseFeatureGatesArg(opts.KueueFeatureGates)
 	if err != nil {
 		return nil, err
 	}
@@ -393,10 +292,10 @@ func ValidateSingleDemoOptions(opts SingleDemoOptions) (*ValidatedSingleDemo, er
 		TotalCPU:              totalCPU,
 		TotalMemoryGB:         totalMemGB,
 		TotalPods:             totalPods,
-		EnableFairSharing:     enableFS,
-		FairSharingStrategies: fsStrats,
+		EnableFairSharing:     ctrlCfg.enableFairSharing,
+		FairSharingStrategies: ctrlCfg.fairSharingStrategies,
 		AdmissionFairSharing:  afsCfg,
-		KueueFeatureGates:     kueueFGs,
+		KueueFeatureGates:     ctrlCfg.kueueFeatureGates,
 		ScrapeInterval:        scrapeInterval,
 		ResourceProfile:       profile,
 		Watch:                 watch,
@@ -405,7 +304,7 @@ func ValidateSingleDemoOptions(opts SingleDemoOptions) (*ValidatedSingleDemo, er
 }
 
 func validateSingleCapacity(opts SingleDemoOptions) (int, int, int, error) {
-	posChecks := []struct {
+	for _, c := range []struct {
 		flag string
 		val  int
 	}{
@@ -413,26 +312,13 @@ func validateSingleCapacity(opts SingleDemoOptions) (int, int, int, error) {
 		{"--node-cpu", opts.NodeCPU},
 		{"--node-memory-gb", opts.NodeMemoryGB},
 		{"--node-pods", opts.NodePods},
-		{"--min-pods", opts.MinPods},
-		{"--min-cpu", opts.MinCPU},
-		{"--min-mem-gb", opts.MinMemGB},
-	}
-	for _, c := range posChecks {
+	} {
 		if c.val <= 0 {
 			return 0, 0, 0, fmt.Errorf("%s must be > 0, got %d", c.flag, c.val)
 		}
 	}
-	if opts.JobSets < 0 {
-		return 0, 0, 0, fmt.Errorf("--jobsets must be >= 0, got %d", opts.JobSets)
-	}
-	if opts.MinPods > opts.MaxPods {
-		return 0, 0, 0, fmt.Errorf("--min-pods (%d) must be <= --max-pods (%d)", opts.MinPods, opts.MaxPods)
-	}
-	if opts.MinCPU > opts.MaxCPU {
-		return 0, 0, 0, fmt.Errorf("--min-cpu (%d) must be <= --max-cpu (%d)", opts.MinCPU, opts.MaxCPU)
-	}
-	if opts.MinMemGB > opts.MaxMemGB {
-		return 0, 0, 0, fmt.Errorf("--min-mem-gb (%d) must be <= --max-mem-gb (%d)", opts.MinMemGB, opts.MaxMemGB)
+	if err := validateDemoJobSetDims(opts.CommonDemoOptions, false); err != nil {
+		return 0, 0, 0, err
 	}
 
 	totalCPU := opts.Nodes * opts.NodeCPU
@@ -464,12 +350,9 @@ func validateSingleCapacity(opts SingleDemoOptions) (int, int, int, error) {
 // BuildDemoJobSets builds deterministic pseudo-random JobSets clamped to per-node capacity
 // and total ClusterQueue quota, returning (manifests, totalPods).
 func BuildDemoJobSets(opts SingleDemoOptions) ([]map[string]any, int, error) {
-	execSec, ok, err := schema.ParseDurationSeconds(opts.ExecSeconds)
+	execSec, err := parsePositiveDurationSeconds(opts.ExecSeconds, "--exec-seconds", "must be finite and > 0")
 	if err != nil {
-		return nil, 0, fmt.Errorf("--exec-seconds: %w", err)
-	}
-	if !ok || math.IsNaN(execSec) || math.IsInf(execSec, 0) || execSec <= 0.0 {
-		return nil, 0, fmt.Errorf("--exec-seconds must be finite and > 0, got %q", opts.ExecSeconds)
+		return nil, 0, err
 	}
 	if opts.JobSets <= 0 {
 		return []map[string]any{}, 0, nil
@@ -478,71 +361,41 @@ func BuildDemoJobSets(opts SingleDemoOptions) ([]map[string]any, int, error) {
 	totalCPU := opts.Nodes * opts.NodeCPU
 	totalMemGB := opts.Nodes * opts.NodeMemoryGB
 	totalPodsCap := opts.Nodes * opts.NodePods
-	podsSpan := max(1, opts.MaxPods-opts.MinPods+1)
-	cpuSpan := max(1, opts.MaxCPU-opts.MinCPU+1)
-	memSpan := max(1, opts.MaxMemGB-opts.MinMemGB+1)
-	pauseImg := opts.PauseImage
-	if strings.TrimSpace(pauseImg) == "" {
-		pauseImg = schema.DefaultPauseImage
-	}
-
-	docs := make([]map[string]any, 0, opts.JobSets)
-	totalPods := 0
-	for idx := 1; idx <= opts.JobSets; idx++ {
-		name := fmt.Sprintf("jobset-%02d", idx)
-		pods := opts.MinPods + ((idx*7 + 3) % podsSpan)
-		cpu := opts.MinCPU + ((idx*3 + 1) % cpuSpan)
-		memGB := opts.MinMemGB + ((idx*5 + 2) % memSpan)
-
-		if opts.NodeCPU > 0 && cpu > opts.NodeCPU {
-			cpu = max(opts.MinCPU, opts.NodeCPU)
-		}
-		if opts.NodeMemoryGB > 0 && memGB > opts.NodeMemoryGB {
-			memGB = max(opts.MinMemGB, opts.NodeMemoryGB)
-		}
-		if totalPodsCap > 0 && pods > totalPodsCap {
-			pods = max(opts.MinPods, totalPodsCap)
-		}
-		for pods*cpu > totalCPU && cpu > opts.MinCPU {
-			cpu--
-		}
-		for pods*memGB > totalMemGB && memGB > opts.MinMemGB {
-			memGB--
-		}
-		for pods*cpu > totalCPU && pods > opts.MinPods {
-			pods--
-		}
-		for pods*memGB > totalMemGB && pods > opts.MinPods {
-			pods--
-		}
-
-		totalPods += pods
-		docs = append(docs, chamber.BuildJobSetManifest(chamber.JobSetOptions{
-			Name:                name,
-			Namespace:           opts.WorkloadNamespace,
-			LocalQueueName:      opts.LocalQueue,
-			Pods:                pods,
-			CPU:                 cpu,
-			MemGi:               memGB,
-			PodExecutionSeconds: execSec,
-			PauseImage:          pauseImg,
-		}))
-	}
+	docs, totalPods := buildDemoJobSetList(
+		opts.CommonDemoOptions, opts.WorkloadNamespace, opts.LocalQueue,
+		opts.MinCPU, opts.MaxCPU, opts.MinMemGB, opts.MaxMemGB, execSec,
+		func(pods, cpu, memGB int) (int, int, int) {
+			if opts.NodeCPU > 0 && cpu > opts.NodeCPU {
+				cpu = max(opts.MinCPU, opts.NodeCPU)
+			}
+			if opts.NodeMemoryGB > 0 && memGB > opts.NodeMemoryGB {
+				memGB = max(opts.MinMemGB, opts.NodeMemoryGB)
+			}
+			if totalPodsCap > 0 && pods > totalPodsCap {
+				pods = max(opts.MinPods, totalPodsCap)
+			}
+			for pods*cpu > totalCPU && cpu > opts.MinCPU {
+				cpu--
+			}
+			for pods*memGB > totalMemGB && memGB > opts.MinMemGB {
+				memGB--
+			}
+			for pods*cpu > totalCPU && pods > opts.MinPods {
+				pods--
+			}
+			for pods*memGB > totalMemGB && pods > opts.MinPods {
+				pods--
+			}
+			return pods, cpu, memGB
+		},
+	)
 	return docs, totalPods, nil
 }
 
 // RunSingleDemo executes the single-chamber synthetic Kueue demo workflow in-process
 // and returns a CLI exit code (0 on success, 2 on option validation error, 1 on runtime/JobSet failure).
 func RunSingleDemo(ctx context.Context, opts SingleDemoOptions, stdout, stderr io.Writer) int {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if stdout == nil {
-		stdout = os.Stdout
-	}
-	if stderr == nil {
-		stderr = os.Stderr
-	}
+	ctx, stdout, stderr = normalizeDemoIO(ctx, stdout, stderr)
 
 	v, err := ValidateSingleDemoOptions(opts)
 	if err != nil {

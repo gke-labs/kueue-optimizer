@@ -201,15 +201,14 @@ func applyLoadScenarioDefaults(opts *LoadScenarioOptions) {
 	}
 }
 
-func cloneScheduledWorkflows(in []ScheduledWorkflow) []ScheduledWorkflow {
-	out := make([]ScheduledWorkflow, len(in))
-	copy(out, in)
-	return out
-}
-
-func cloneScheduledUpdates(in []ScheduledWorkflowUpdate) []ScheduledWorkflowUpdate {
-	out := make([]ScheduledWorkflowUpdate, len(in))
-	copy(out, in)
+func collectScheduledWorkflowDeletionKeys(wfs []ScheduledWorkflow) map[OwnerKey]bool {
+	out := make(map[OwnerKey]bool, len(wfs))
+	for _, w := range wfs {
+		out[OwnerKey{Namespace: w.Namespace, Kind: w.ObjectKind, Name: w.Name, IncarnationIndex: w.IncarnationIndex}] = true
+		if pgN := itemPodGroupName(w); pgN != "" {
+			out[OwnerKey{Namespace: w.Namespace, Kind: "PodGroup", Name: pgN, IncarnationIndex: w.IncarnationIndex}] = true
+		}
+	}
 	return out
 }
 
@@ -217,9 +216,7 @@ func cloneScheduledDeletions(in []ScheduledWorkflowDeletion) []ScheduledWorkflow
 	out := make([]ScheduledWorkflowDeletion, len(in))
 	for i, d := range in {
 		if len(d.InitialWorkloadNames) > 0 {
-			cp := make([]string, len(d.InitialWorkloadNames))
-			copy(cp, d.InitialWorkloadNames)
-			d.InitialWorkloadNames = cp
+			d.InitialWorkloadNames = append([]string(nil), d.InitialWorkloadNames...)
 		}
 		out[i] = d
 	}

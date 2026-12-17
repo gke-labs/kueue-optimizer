@@ -51,33 +51,8 @@ func buildDeploymentsPartA() []*ScenarioSpec {
 			templateHash: "th-0000000000000001",
 		})
 		wf := []common.OrderedObj{
-			makeDepWFEvent(depWFOpts{
-				eventOffsetSec:    0.0,
-				creationOffsetSec: 0.0,
-				eventType:         "New",
-				workloadState:     "NotAdmitted",
-				name:              "infer-api",
-				localQueue:        lqName,
-				replicas:          2,
-				readyReplicas:     0,
-				paused:            false,
-				templateHash:      "th-0000000000000001",
-				deployObj:         dInit,
-			}),
-			makeDepWFEvent(depWFOpts{
-				eventOffsetSec:    10.0,
-				creationOffsetSec: 0.0,
-				eventType:         "Update",
-				workloadState:     "Admitted",
-				name:              "infer-api",
-				localQueue:        lqName,
-				replicas:          6,
-				readyReplicas:     2,
-				paused:            false,
-				templateHash:      "th-0000000000000001",
-				deployObj:         dUp,
-				updateTypes:       []string{"ScaleUp"},
-			}),
+			makeDepWFEvent(depWFOpts{eventOffsetSec: 0.0, eventType: "New", workloadState: "NotAdmitted", readyReplicas: 0, deployObj: dInit}),
+			makeDepWFEvent(depWFOpts{eventOffsetSec: 10.0, eventType: "Update", workloadState: "Admitted", readyReplicas: 2, deployObj: dUp, updateTypes: []string{"ScaleUp"}}),
 		}
 
 		if !isCapped {
@@ -87,7 +62,7 @@ func buildDeploymentsPartA() []*ScenarioSpec {
 				Category:         "17. Deployment Scaling & Rolling Upgrades",
 				Title:            "`Deployment` Scale-Up (`2 -> 6` Replicas) With Full `ClusterQueue` Headroom",
 				FeatureFocus:     "Verifies post-`t0` `Deployment` `ScaleUp` (`updateTypes: ['ScaleUp']`, `replicas: 2 -> 6` at `t=+10s`) creates `4` additional per-pod Kueue `Workload`s that admit immediately onto `16`-TPU `ClusterQueue` (`0` pending, long-running pods never prematurely terminated by KWOK `Stage/pod-complete`)",
-				RecommendedCmd:   fmt.Sprintf("./bin/kueue-optimizer testrunner testscenarios/self-tests/%s-%s --duration 36s", scID, slug),
+				CmdFlags:         "--duration 36s",
 				SetupSummary:     "4 nodes (`16` TPUs), `cq-dep-scaleup` (`16` TPUs), `--duration 36s`. `Deployment` `infer-api` (`2` TPUs/pod, `restartPolicy: Always`) arrives at `t=0s` with `replicas: 2` (`4` TPUs) and scales up to `replicas: 6` (`12` TPUs) at `t=+10s`.",
 				ExpectedBehavior: "At `t=0s`, `2` replica `Workload`s admit (`4/16` TPUs = `25%`). At `t=+10s`, `ScheduledWorkflowUpdate` applies `replicas: 6`; `replicaset-controller` creates `4` new pods, `mpod.kb.io` gates them, and Kueue admits all `4` (`12/16` TPUs = `75%`). All `6` serving pods remain `Running` until `36s` (`succeeded=0`, `pending=0`).",
 				ExpectedMetrics: []string{
@@ -115,7 +90,7 @@ func buildDeploymentsPartA() []*ScenarioSpec {
 				Category:         "17. Deployment Scaling & Rolling Upgrades",
 				Title:            "`Deployment` Scale-Up (`2 -> 6` Replicas) Capped at `8`-TPU `ClusterQueue` Ceiling (Twin of st81)",
 				FeatureFocus:     "Direct A/B twin of `st81` halving `ClusterQueue` quota from `16` to `8` TPUs: `ScaleUp 2 -> 6` at `t=+10s` admits `2` new replicas (`4/6` running = `8/8` TPUs) while holding exact `2` excess replica `Workload`s gated in `LocalQueue` (`pending=2`, `Unadmitted: 2`)",
-				RecommendedCmd:   fmt.Sprintf("./bin/kueue-optimizer testrunner testscenarios/self-tests/%s-%s --duration 36s", scID, slug),
+				CmdFlags:         "--duration 36s",
 				SetupSummary:     "Identical 4 nodes (`16` physical TPUs) and `infer-api` `Deployment` (`2 -> 6` replicas at `t=+10s`, `2` TPUs/pod) as `st81`, changing ONLY `cq-dep-scaleup-cap` `nominalQuota` from `16` to `8` TPUs (`--duration 36s`).",
 				ExpectedBehavior: "At `t=0s`, `2` replicas admit (`4/8` CQ TPUs = `50%`). At `t=+10s`, `infer-api` scales to `6` replicas: Kueue admits `2` more replicas (`8/8` CQ TPUs = `100%`) and keeps the remaining `2` pods gated (`schedulingGates: [kueue.x-k8s.io/admission]`, `pending=2`).",
 				ExpectedMetrics: []string{
@@ -159,19 +134,7 @@ func buildDeploymentsPartA() []*ScenarioSpec {
 			templateHash: "th-0000000000000001",
 		})
 		wfList := []common.OrderedObj{
-			makeDepWFEvent(depWFOpts{
-				eventOffsetSec:    0.0,
-				creationOffsetSec: 0.0,
-				eventType:         "New",
-				workloadState:     "NotAdmitted",
-				name:              "srv-pool",
-				localQueue:        lqName,
-				replicas:          8,
-				readyReplicas:     0,
-				paused:            false,
-				templateHash:      "th-0000000000000001",
-				deployObj:         d8,
-			}),
+			makeDepWFEvent(depWFOpts{eventOffsetSec: 0.0, eventType: "New", workloadState: "NotAdmitted", readyReplicas: 0, deployObj: d8}),
 		}
 		var exList []common.OrderedObj
 		for bIdx := 0; bIdx < 2; bIdx++ {
@@ -211,34 +174,8 @@ func buildDeploymentsPartA() []*ScenarioSpec {
 				templateHash: "th-0000000000000001",
 			})
 			wfList = append(wfList,
-				makeDepWFEvent(depWFOpts{
-					eventOffsetSec:    10.0,
-					creationOffsetSec: 0.0,
-					eventType:         "Update",
-					workloadState:     "Admitted",
-					name:              "srv-pool",
-					localQueue:        lqName,
-					replicas:          4,
-					readyReplicas:     8,
-					paused:            false,
-					templateHash:      "th-0000000000000001",
-					deployObj:         d4,
-					updateTypes:       []string{"ScaleDown"},
-				}),
-				makeDepWFEvent(depWFOpts{
-					eventOffsetSec:    26.0,
-					creationOffsetSec: 0.0,
-					eventType:         "Update",
-					workloadState:     "NotAdmitted",
-					name:              "srv-pool",
-					localQueue:        lqName,
-					replicas:          0,
-					readyReplicas:     0,
-					paused:            false,
-					templateHash:      "th-0000000000000001",
-					deployObj:         d0,
-					updateTypes:       []string{"ScaleDown", "StateTransition"},
-				}),
+				makeDepWFEvent(depWFOpts{eventOffsetSec: 10.0, eventType: "Update", workloadState: "Admitted", readyReplicas: 8, deployObj: d4, updateTypes: []string{"ScaleDown"}}),
+				makeDepWFEvent(depWFOpts{eventOffsetSec: 26.0, eventType: "Update", workloadState: "NotAdmitted", readyReplicas: 0, deployObj: d0, updateTypes: []string{"ScaleDown", "StateTransition"}}),
 			)
 			scenarios = append(scenarios, &ScenarioSpec{
 				ScenarioID:       scID,
@@ -246,7 +183,7 @@ func buildDeploymentsPartA() []*ScenarioSpec {
 				Category:         "17. Deployment Scaling & Rolling Upgrades",
 				Title:            "`Deployment` Scale-Down (`8 -> 4 -> 0`) Unblocking Batch `Job`s & Scale-to-Zero",
 				FeatureFocus:     "Verifies `ScaleDown` (`8 -> 4` at `t=+10s`) releases `8` TPUs of `ClusterQueue` quota so `2` queued `4`-TPU batch `Job`s admit and complete, followed by full scale-to-zero (`4 -> 0` at `t=+26s`) crediting all `8` retired serving replicas + `2` batch `Job`s in `Section 5.4`",
-				RecommendedCmd:   fmt.Sprintf("./bin/kueue-optimizer testrunner testscenarios/self-tests/%s-%s --duration 34s", scID, slug),
+				CmdFlags:         "--duration 34s",
 				SetupSummary:     "4 nodes (`16` TPUs), `cq-dep-scaledown` (`16` TPUs), `--duration 34s`. `srv-pool` (`replicas: 8`, `2` TPUs/pod = `16` TPUs) saturates quota at `t=0s`; `batch-0` & `batch-1` (`4` TPUs each, `8s`) queue at `t=+2s`; `srv-pool` scales `8 -> 4` at `t=+10s` and `4 -> 0` at `t=+26s`.",
 				ExpectedBehavior: "`batch-0` and `batch-1` stay queued (`t=2..10s`) while `srv-pool` holds `16/16` TPUs. At `t=+10s`, `ScaleDown 8 -> 4` terminates `4` serving pods (`8` TPUs freed), unblocking both batch `Job`s (`wait ≈ 8s–10.5s`, finishing at `~t=19s`). At `t=+26s`, `ScaleDown 4 -> 0` retires the last `4` serving pods (`replicas: 0` preserved, never coerced to `1`), and replay completes cleanly with `10` completed Qualifying Workloads (`8` retired serving + `2` batch).",
 				ExpectedMetrics: []string{
@@ -274,7 +211,7 @@ func buildDeploymentsPartA() []*ScenarioSpec {
 				Category:         "17. Deployment Scaling & Rolling Upgrades",
 				Title:            "Unscaled `8`-Replica `Deployment` Blocking Queued Batch `Job`s (Control Twin of st83)",
 				FeatureFocus:     "Direct A/B control twin of `st83` omitting `ScaleDown` updates: `srv-pool` holds `16/16` TPUs continuously, keeping both `batch-0` and `batch-1` `Unadmitted: 2` for the entire `34s` window",
-				RecommendedCmd:   fmt.Sprintf("./bin/kueue-optimizer testrunner testscenarios/self-tests/%s-%s --duration 34s", scID, slug),
+				CmdFlags:         "--duration 34s",
 				SetupSummary:     "Identical 4 nodes (`16` TPUs), `cq-dep-unscaled` (`16` TPUs), `srv-pool` (`replicas: 8`, `16` TPUs at `t=0s`), and `2` `4`-TPU batch `Job`s (`t=+2s`) as `st83`, omitting the `t=+10s` and `t=+26s` `ScaleDown` updates (`--duration 34s`).",
 				ExpectedBehavior: "`srv-pool` occupies `16/16` TPUs (`100%`) across the full `34s` window (`withinClusterQueue: Never`), so `batch-0` and `batch-1` never admit (`pending=2`, `pods succeeded=0`).",
 				ExpectedMetrics: []string{
@@ -316,33 +253,8 @@ func buildDeploymentsPartA() []*ScenarioSpec {
 		maxSurge:       0,
 	})
 	wf85 := []common.OrderedObj{
-		makeDepWFEvent(depWFOpts{
-			eventOffsetSec:    0.0,
-			creationOffsetSec: 0.0,
-			eventType:         "New",
-			workloadState:     "NotAdmitted",
-			name:              "model-server",
-			localQueue:        "lq-dep-upgrade",
-			replicas:          4,
-			readyReplicas:     0,
-			paused:            false,
-			templateHash:      "th-0000000000000001",
-			deployObj:         d85V1,
-		}),
-		makeDepWFEvent(depWFOpts{
-			eventOffsetSec:    12.0,
-			creationOffsetSec: 0.0,
-			eventType:         "Update",
-			workloadState:     "Admitted",
-			name:              "model-server",
-			localQueue:        "lq-dep-upgrade",
-			replicas:          4,
-			readyReplicas:     4,
-			paused:            false,
-			templateHash:      "th-0000000000000002",
-			deployObj:         d85V2,
-			updateTypes:       []string{"Upgrade"},
-		}),
+		makeDepWFEvent(depWFOpts{eventOffsetSec: 0.0, eventType: "New", workloadState: "NotAdmitted", readyReplicas: 0, deployObj: d85V1}),
+		makeDepWFEvent(depWFOpts{eventOffsetSec: 12.0, eventType: "Update", workloadState: "Admitted", readyReplicas: 4, deployObj: d85V2, updateTypes: []string{"Upgrade"}}),
 	}
 	scenarios = append(scenarios, &ScenarioSpec{
 		ScenarioID:       "st85",
@@ -350,7 +262,7 @@ func buildDeploymentsPartA() []*ScenarioSpec {
 		Category:         "17. Deployment Scaling & Rolling Upgrades",
 		Title:            "`Deployment` Rolling Upgrade (`templateHash` `v1 -> v2`) With `maxUnavailable: 1, maxSurge: 0`",
 		FeatureFocus:     "Verifies privacy-preserving `kueue-optimizer.gke.io/template-hash` rolling `Upgrade` at `t=+12s` completes all `4` `v2` replicas inside a tight `8`-TPU `ClusterQueue` when `maxUnavailable: 1, maxSurge: 0` releases `1` `v1` pod before creating each `v2` pod",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st85-deployment-rolling-upgrade-max-unavailable --duration 40s",
+		CmdFlags:         "--duration 40s",
 		SetupSummary:     "4 nodes (`16` physical TPUs), `cq-dep-upgrade-clean` (`8`-TPU quota = exact `4` pods × `2` TPUs), `--duration 40s`. `model-server` (`replicas: 4`, `maxUnavailable: 1, maxSurge: 0`) starts on `th-0000000000000001` at `t=0s` and upgrades to `th-0000000000000002` at `t=+12s`.",
 		ExpectedBehavior: "At `t=0s`, `4` `v1` pods fill `8/8` CQ TPUs. At `t=+12s`, `template-hash` changes to `th-0000000000000002`: `deployment-controller` scales down `v1` by `1` -> freeing `2` TPUs -> `1` `v2` pod admits and becomes `Ready` -> repeating 4 times until all `4` `v2` pods are `Running` (`8` total Kueue admissions = `4` cleanly retired `v1` + `4` active `v2`, `pending=0`).",
 		ExpectedMetrics: []string{

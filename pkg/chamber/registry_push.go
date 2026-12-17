@@ -57,15 +57,7 @@ func (m *ChamberManager) PushImageToChamberRegistry(
 	if err != nil {
 		return "", "", err
 	}
-	var cleanTag string
-	switch {
-	case strings.TrimSpace(tag) != "":
-		cleanTag = sanitizeRegistryTag(tag)
-	case parsedQual != "" && !strings.HasPrefix(parsedQual, "sha256:"):
-		cleanTag = sanitizeRegistryTag(parsedQual)
-	default:
-		cleanTag = "adhoc"
-	}
+	cleanTag := sanitizeRegistryTag(resolveRegistryTargetTag(tag, parsedQual))
 
 	cleanRepo := strings.Trim(strings.TrimSpace(repo), "/")
 	if cleanRepo == "" {
@@ -197,6 +189,51 @@ func (m *ChamberManager) checkIfImageIsLocal(ctx context.Context, rawImg, regHos
 	return false, err
 }
 
+func pinImageDigest(ref, digest string) string {
+	if digest != "" {
+		return ref + "@" + digest
+	}
+	return ref
+}
+
+func resolveRegistryTargetTag(overrideTag, parsedQual string) string {
+	if t := strings.TrimSpace(overrideTag); t != "" {
+		return t
+	}
+	if parsedQual != "" && !strings.HasPrefix(parsedQual, "sha256:") {
+		return parsedQual
+	}
+	return "adhoc"
+}
+
+func leafRepoName(repoPath, fallback string) string {
+	if repoPath != "" {
+		parts := strings.Split(repoPath, "/")
+		return parts[len(parts)-1]
+	}
+	return fallback
+}
+
+func (m *ChamberManager) pushIfLocalImage(
+	ctx context.Context,
+	rawImg, regHost, repoPath, qual, defaultRepo, overrideTag string,
+) (string, bool, error) {
+	isLocal, err := m.checkIfImageIsLocal(ctx, rawImg, regHost)
+	if err != nil {
+		return "", false, err
+	}
+	if !isLocal {
+		return rawImg, false, nil
+	}
+	targetRef, digest, err := m.PushImageToChamberRegistry(
+		ctx, rawImg, leafRepoName(repoPath, defaultRepo), resolveRegistryTargetTag(overrideTag, qual), true,
+	)
+	if err != nil {
+		return "", false, err
+	}
+	return pinImageDigest(targetRef, digest), true, nil
+}
+
 // PrepareAdhocKueueImageBeforeDeploy builds or pushes a local Kueue image into the chamber RAM registry before deploy.
 func (m *ChamberManager) PrepareAdhocKueueImageBeforeDeploy(ctx context.Context) error {
 	if m.KueueBuildDir != "" && !m.skipKueueBuild {
@@ -204,12 +241,8 @@ func (m *ChamberManager) PrepareAdhocKueueImageBeforeDeploy(ctx context.Context)
 		if err != nil {
 			return err
 		}
-		resolved := targetRef
-		if digest != "" {
-			resolved = targetRef + "@" + digest
-		}
 		m.mu.Lock()
-		m.resolvedKueueImage = resolved
+		m.resolvedKueueImage = pinImageDigest(targetRef, digest)
 		m.mu.Unlock()
 		return nil
 	}
@@ -226,36 +259,12 @@ func (m *ChamberManager) PrepareAdhocKueueImageBeforeDeploy(ctx context.Context)
 	if err != nil {
 		return err
 	}
-	isLocal, err := m.checkIfImageIsLocal(ctx, rawImg, regHost)
+	resolved, _, err := m.pushIfLocalImage(ctx, rawImg, regHost, repoPath, qual, "kueue", "")
 	if err != nil {
 		return err
 	}
-	if isLocal {
-		leafRepo := "kueue"
-		if repoPath != "" {
-			parts := strings.Split(repoPath, "/")
-			leafRepo = parts[len(parts)-1]
-		}
-		targetTag := "adhoc"
-		if qual != "" && !strings.HasPrefix(qual, "sha256:") {
-			targetTag = qual
-		}
-		targetRef, digest, err := m.PushImageToChamberRegistry(ctx, rawImg, leafRepo, targetTag, true)
-		if err != nil {
-			return err
-		}
-		resolved := targetRef
-		if digest != "" {
-			resolved = targetRef + "@" + digest
-		}
-		m.mu.Lock()
-		m.resolvedKueueImage = resolved
-		m.mu.Unlock()
-		return nil
-	}
-
 	m.mu.Lock()
-	m.resolvedKueueImage = rawImg
+	m.resolvedKueueImage = resolved
 	m.mu.Unlock()
 	return nil
 }
@@ -268,26 +277,22 @@ func (m *ChamberManager) PrepareExtensionImagesBeforeDeploy(ctx context.Context)
 	}
 	for _, ext := range m.Extensions {
 		for _, doc := range ext.HostDocs {
-			if strVal(doc["kind"]) != "Deployment" {
+			if schema.AsString(doc["kind"]) != "Deployment" {
 				continue
 			}
-			depName := strVal(mapVal(doc["metadata"])["name"])
-			podSpec := mapVal(mapVal(mapVal(doc["spec"])["template"])["spec"])
+			depName := schema.MetaName(doc)
+			podSpec := schema.AsMap(schema.AsMap(schema.AsMap(doc["spec"])["template"])["spec"])
 			for _, key := range []string{"containers", "initContainers"} {
-				for _, rawCtr := range sliceVal(podSpec[key]) {
-					ctr := mapVal(rawCtr)
-					if ctr == nil {
-						continue
-					}
-					rawImg := strings.TrimSpace(strVal(ctr["image"]))
+				for _, ctr := range schema.SliceOfMaps(podSpec[key]) {
+					rawImg := strings.TrimSpace(schema.AnyToString(ctr["image"]))
 					if rawImg == "" {
 						continue
 					}
 					if _, done := resolved[rawImg]; done {
 						continue
 					}
-					ctrName := strVal(ctr["name"])
-					pullPolicy := strings.TrimSpace(strVal(ctr["imagePullPolicy"]))
+					ctrName := schema.AnyToString(ctr["name"])
+					pullPolicy := strings.TrimSpace(schema.AnyToString(ctr["imagePullPolicy"]))
 					wasOverridden := ext.OverriddenContainers[[2]string{depName, ctrName}]
 					regHost, repoPath, qual, err := schema.ParseImageRef(rawImg)
 					if err != nil {
@@ -296,42 +301,23 @@ func (m *ChamberManager) PrepareExtensionImagesBeforeDeploy(ctx context.Context)
 					if regHost != "" && pullPolicy != "Never" && !wasOverridden {
 						continue
 					}
-					isLocal, err := m.checkIfImageIsLocal(ctx, rawImg, regHost)
+					defaultRepo := "ext"
+					if ctrName != "" {
+						defaultRepo = ctrName
+					} else if depName != "" {
+						defaultRepo = depName
+					}
+					ref, pushed, err := m.pushIfLocalImage(ctx, rawImg, regHost, repoPath, qual, defaultRepo, "")
 					if err != nil {
 						return nil, err
 					}
-					if isLocal {
-						leafRepo := "ext"
-						if repoPath != "" {
-							parts := strings.Split(repoPath, "/")
-							leafRepo = parts[len(parts)-1]
-						} else if ctrName != "" {
-							leafRepo = ctrName
-						} else if depName != "" {
-							leafRepo = depName
-						}
-						targetTag := "adhoc"
-						if qual != "" && !strings.HasPrefix(qual, "sha256:") {
-							targetTag = qual
-						}
-						targetRef, digest, err := m.PushImageToChamberRegistry(ctx, rawImg, leafRepo, targetTag, true)
-						if err != nil {
-							return nil, err
-						}
-						if digest != "" {
-							resolved[rawImg] = targetRef + "@" + digest
-						} else {
-							resolved[rawImg] = targetRef
-						}
-					} else {
-						if pullPolicy == "Never" {
-							return nil, fmt.Errorf(
-								"extension %q Deployment %q container %q specifies image %q with imagePullPolicy=Never, which was not found in local Docker",
-								ext.Name, depName, ctrName, rawImg,
-							)
-						}
-						resolved[rawImg] = rawImg
+					if !pushed && pullPolicy == "Never" {
+						return nil, fmt.Errorf(
+							"extension %q Deployment %q container %q specifies image %q with imagePullPolicy=Never, which was not found in local Docker",
+							ext.Name, depName, ctrName, rawImg,
+						)
 					}
+					resolved[rawImg] = ref
 				}
 			}
 		}
@@ -355,33 +341,10 @@ func (m *ChamberManager) UpdateKueueImage(
 
 	resolved := rawImg
 	if pushIfLocal {
-		isLocal, lErr := m.checkIfImageIsLocal(ctx, rawImg, regHost)
-		if lErr != nil {
-			return "", lErr
-		}
-		if isLocal {
-			leafRepo := "kueue"
-			if repoPath != "" {
-				parts := strings.Split(repoPath, "/")
-				leafRepo = parts[len(parts)-1]
-			}
-			targetTag := tag
-			if strings.TrimSpace(targetTag) == "" {
-				if qual != "" && !strings.HasPrefix(qual, "sha256:") {
-					targetTag = qual
-				} else {
-					targetTag = "adhoc"
-				}
-			}
-			targetRef, digest, pErr := m.PushImageToChamberRegistry(ctx, rawImg, leafRepo, targetTag, true)
-			if pErr != nil {
-				return "", pErr
-			}
-			if digest != "" {
-				resolved = targetRef + "@" + digest
-			} else {
-				resolved = targetRef
-			}
+		var pErr error
+		resolved, _, pErr = m.pushIfLocalImage(ctx, rawImg, regHost, repoPath, qual, "kueue", tag)
+		if pErr != nil {
+			return "", pErr
 		}
 	}
 

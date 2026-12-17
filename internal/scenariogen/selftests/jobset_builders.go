@@ -71,61 +71,34 @@ func buildJobSetObject(o jobSetBuildOpts) common.OrderedObj {
 		podAnnotations.Set("kueue.x-k8s.io/podset-required-topology", o.tasRequiredLevel)
 	}
 
-	reqs := common.Obj(
-		common.K("cpu", strconv.Itoa(o.cpuPerPod)),
-		common.K("memory", fmt.Sprintf("%dGi", o.memGiPerPod)),
-	)
-	if o.tpuPerPod > 0 {
-		reqs.Set("google.com/tpu", strconv.Itoa(o.tpuPerPod))
-	}
+	reqs := common.MakeResourceMap(o.cpuPerPod, o.memGiPerPod, o.tpuPerPod)
+	accelSel := common.Obj(common.K("cloud.google.com/gke-tpu-accelerator", defaultAccelLabel))
 
-	podSpec := common.Obj(
-		common.K("restartPolicy", "Never"),
-		common.K("tolerations", []common.OrderedObj{common.KWOKFakeToleration()}),
-		common.K("nodeSelector", common.Obj(
-			common.K("cloud.google.com/gke-tpu-accelerator", defaultAccelLabel),
-		)),
-		common.K("containers", []common.OrderedObj{
-			common.Obj(
-				common.K("name", "worker"),
-				common.K("image", "registry.k8s.io/pause:3.10"),
-				common.K("resources", common.Obj(
-					common.K("requests", reqs.Clone()),
-					common.K("limits", reqs.Clone()),
-				)),
-			),
-		}),
-	)
-
+	var initContainers []common.OrderedObj
 	if o.initContainerTPU != nil {
-		initReqs := common.Obj(
-			common.K("cpu", strconv.Itoa(o.cpuPerPod)),
-			common.K("memory", fmt.Sprintf("%dGi", o.memGiPerPod)),
-			common.K("google.com/tpu", strconv.Itoa(*o.initContainerTPU)),
-		)
-		podSpec.Set("initContainers", []common.OrderedObj{
-			common.Obj(
-				common.K("name", "tpu-init-warmup"),
-				common.K("image", "registry.k8s.io/pause:3.10"),
-				common.K("resources", common.Obj(
-					common.K("requests", initReqs.Clone()),
-					common.K("limits", initReqs.Clone()),
-				)),
-			),
-		})
+		initReqs := common.MakeResourceMap(o.cpuPerPod, o.memGiPerPod, 0)
+		initReqs.Set("google.com/tpu", strconv.Itoa(*o.initContainerTPU))
+		initContainers = []common.OrderedObj{common.MakePauseContainer("tpu-init-warmup", initReqs)}
 	}
 
+	var rcName string
+	var overhead common.OrderedObj
 	if o.podOverheadCPU != nil {
-		podSpec.Set("runtimeClassName", "st-overhead-rc")
-		podSpec.Set("overhead", common.Obj(common.K("cpu", strconv.Itoa(*o.podOverheadCPU))))
+		rcName = "st-overhead-rc"
+		overhead = common.Obj(common.K("cpu", strconv.Itoa(*o.podOverheadCPU)))
 	}
+
+	podSpec := common.MakeKWOKPodSpec(common.PodSpecOptions{
+		RestartPolicy:    "Never",
+		NodeSelector:     accelSel,
+		Resources:        reqs,
+		InitContainers:   initContainers,
+		RuntimeClassName: rcName,
+		Overhead:         overhead,
+	})
 
 	var replicatedJobs []common.OrderedObj
 	if o.extraCoordinatorRole {
-		coordReqs := common.Obj(
-			common.K("cpu", "4"),
-			common.K("memory", "8Gi"),
-		)
 		coordAnns := common.Obj(
 			common.K("kueue-optimizer.gke.io/pod-execution-time-seconds", durStr),
 		)
@@ -140,23 +113,12 @@ func buildJobSetObject(o jobSetBuildOpts) common.OrderedObj {
 					common.K("backoffLimit", 0),
 					common.K("template", common.Obj(
 						common.K("metadata", common.Obj(common.K("annotations", coordAnns.Clone()))),
-						common.K("spec", common.Obj(
-							common.K("restartPolicy", "Never"),
-							common.K("tolerations", []common.OrderedObj{common.KWOKFakeToleration()}),
-							common.K("nodeSelector", common.Obj(
-								common.K("cloud.google.com/gke-tpu-accelerator", defaultAccelLabel),
-							)),
-							common.K("containers", []common.OrderedObj{
-								common.Obj(
-									common.K("name", "coordinator"),
-									common.K("image", "registry.k8s.io/pause:3.10"),
-									common.K("resources", common.Obj(
-										common.K("requests", coordReqs.Clone()),
-										common.K("limits", coordReqs.Clone()),
-									)),
-								),
-							}),
-						)),
+						common.K("spec", common.MakeKWOKPodSpec(common.PodSpecOptions{
+							RestartPolicy: "Never",
+							NodeSelector:  accelSel,
+							ContainerName: "coordinator",
+							Resources:     common.MakeResourceMap(4, 8, 0),
+						})),
 					)),
 				)),
 			)),
@@ -261,64 +223,24 @@ func makeJobSetAndExecEvents(o jobOpts) (common.OrderedObj, []common.OrderedObj)
 		suspend:              true,
 	})
 
-	wfEvent := common.Obj(
-		common.K("timestamp", tsCreate),
-		common.K("eventType", "New"),
-		common.K("workloadState", "NotAdmitted"),
-		common.K("payload", common.Obj(
-			common.K("objectKind", "JobSet"),
-			common.K("name", o.name),
-			common.K("namespace", ns),
-			common.K("creationTime", tsCreate),
-			common.K("localQueueName", o.lq),
-			common.K("object", jsObj),
-		)),
-	)
-
-	execEvents := []common.OrderedObj{
-		common.Obj(
-			common.K("timestamp", tsCreate),
-			common.K("eventType", "Admitted"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", common.Obj(
-				common.K("workloadName", wlName),
-				common.K("namespace", ns),
-				common.K("ownerKind", "JobSet"),
-				common.K("ownerName", o.name),
-				common.K("ownerAPIVersion", "jobset.x-k8s.io/v1alpha2"),
-				common.K("localQueueName", o.lq),
-				common.K("clusterQueueName", o.cq),
-				common.K("creationTime", tsCreate),
-				common.K("admittedTime", tsCreate),
-				common.K("preempted", false),
-				common.K("reason", "Admitted"),
-				common.K("message", "The workload is admitted"),
-			)),
-		),
-		common.Obj(
-			common.K("timestamp", tsEnd),
-			common.K("eventType", "FullExecution"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", common.Obj(
-				common.K("executionType", "Full"),
-				common.K("workloadName", wlName),
-				common.K("namespace", ns),
-				common.K("ownerKind", "JobSet"),
-				common.K("ownerName", o.name),
-				common.K("ownerAPIVersion", "jobset.x-k8s.io/v1alpha2"),
-				common.K("localQueueName", o.lq),
-				common.K("clusterQueueName", o.cq),
-				common.K("creationTime", tsCreate),
-				common.K("admittedTime", tsCreate),
-				common.K("endTime", tsEnd),
-				common.K("executionDurationSeconds", common.PyFloat(o.durationSec)),
-				common.K("executionDuration", fmt.Sprintf("%ds", pyRoundInt(o.durationSec))),
-				common.K("preempted", false),
-				common.K("reason", "Succeeded"),
-				common.K("message", "jobset completed successfully"),
-			)),
-		),
-	}
+	wfEvent := common.MakeWorkflowEvent(tsCreate, "New", "NotAdmitted", jsObj)
+	execEvents := common.MakeAdmittedAndCompletedExecEvents(common.ExecPairOptions{
+		WorkloadName:           wlName,
+		Namespace:              ns,
+		OwnerKind:              "JobSet",
+		OwnerName:              o.name,
+		OwnerAPIVersion:        "jobset.x-k8s.io/v1alpha2",
+		LocalQueueName:         o.lq,
+		ClusterQueueName:       o.cq,
+		CreationTime:           tsCreate,
+		AdmittedTime:           tsCreate,
+		EndTime:                tsEnd,
+		DurationSec:            o.durationSec,
+		DurationStr:            fmt.Sprintf("%ds", pyRoundInt(o.durationSec)),
+		IncludePreemptedReason: true,
+		AdmittedMessage:        "The workload is admitted",
+		CompletedMessage:       "jobset completed successfully",
+	})
 	return wfEvent, execEvents
 }
 
@@ -404,19 +326,7 @@ func makeT0AdmittedJobSetEvents(o t0JobOpts) ([]common.OrderedObj, common.Ordere
 		suspend:              false,
 	})
 
-	wfEvent := common.Obj(
-		common.K("timestamp", tStart),
-		common.K("eventType", "New"),
-		common.K("workloadState", "Admitted"),
-		common.K("payload", common.Obj(
-			common.K("objectKind", "JobSet"),
-			common.K("name", o.name),
-			common.K("namespace", ns),
-			common.K("creationTime", tStart),
-			common.K("localQueueName", o.lq),
-			common.K("object", jsObj),
-		)),
-	)
+	wfEvent := common.MakeWorkflowEvent(tStart, "New", "Admitted", jsObj)
 
 	admPayload := common.Obj(
 		common.K("workloadName", wlName),
@@ -440,12 +350,7 @@ func makeT0AdmittedJobSetEvents(o t0JobOpts) ([]common.OrderedObj, common.Ordere
 	}
 
 	execEvents := []common.OrderedObj{
-		common.Obj(
-			common.K("timestamp", tStart),
-			common.K("eventType", "Admitted"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", admPayload),
-		),
+		common.MakeExecEvent(tStart, "Admitted", "Admitted", admPayload),
 	}
 	if !o.isInfinite {
 		tEnd := fmtTS(o.remainingSec)
@@ -458,12 +363,7 @@ func makeT0AdmittedJobSetEvents(o t0JobOpts) ([]common.OrderedObj, common.Ordere
 			common.K("reason", "Succeeded"),
 			common.K("message", "t0 workload completed"),
 		))
-		execEvents = append(execEvents, common.Obj(
-			common.K("timestamp", tEnd),
-			common.K("eventType", "FullExecution"),
-			common.K("workloadState", "Admitted"),
-			common.K("payload", fullPayload),
-		))
+		execEvents = append(execEvents, common.MakeExecEvent(tEnd, "FullExecution", "Admitted", fullPayload))
 	}
 
 	var infraPodEvents []common.OrderedObj
@@ -484,45 +384,27 @@ func makeT0AdmittedJobSetEvents(o t0JobOpts) ([]common.OrderedObj, common.Ordere
 			pPrefix = o.name
 		}
 
+		delTS := ""
+		if !o.isInfinite {
+			delTS = fmtTS(o.remainingSec)
+		}
 		appendPod := func(pName, plc string, reqs common.OrderedObj, roleName string, isTAS bool) {
-			newPl := common.Obj(
-				common.K("apiVersion", "v1"),
-				common.K("kind", "Pod"),
-				common.K("name", pName),
-				common.K("namespace", ns),
-				common.K("placement", plc),
-				common.K("schedulingTime", tStart),
-				common.K("firstNoticeTime", tStart),
-				common.K("resourceRequest", reqs.Clone()),
-			)
+			podOpts := common.T0PodInfraOptions{
+				EventTS:         tStart,
+				Name:            pName,
+				Namespace:       ns,
+				Placement:       plc,
+				ResourceRequest: reqs,
+				DeleteTS:        delTS,
+			}
 			if podMode == "enriched" {
-				newPl.Set("workloadName", wlName)
-				newPl.Set("ownerKind", "JobSet")
-				newPl.Set("ownerName", o.name)
-				newPl.Set("podSetName", roleName)
-				if isTAS {
-					newPl.Set("isTAS", true)
-				}
+				podOpts.WorkloadName = wlName
+				podOpts.OwnerKind = "JobSet"
+				podOpts.OwnerName = o.name
+				podOpts.PodSetName = roleName
+				podOpts.IsTAS = isTAS
 			}
-			infraPodEvents = append(infraPodEvents, common.Obj(
-				common.K("timestamp", tStart),
-				common.K("eventType", "New"),
-				common.K("payload", newPl),
-			))
-			if !o.isInfinite {
-				tDel := fmtTS(o.remainingSec)
-				infraPodEvents = append(infraPodEvents, common.Obj(
-					common.K("timestamp", tDel),
-					common.K("eventType", "Deleted"),
-					common.K("payload", common.Obj(
-						common.K("apiVersion", "v1"),
-						common.K("kind", "Pod"),
-						common.K("name", pName),
-						common.K("namespace", ns),
-						common.K("deletionTime", tDel),
-					)),
-				))
-			}
+			infraPodEvents = append(infraPodEvents, common.MakeT0PodInfraEvents(podOpts)...)
 		}
 
 		if o.extraCoordinator {
@@ -530,30 +412,12 @@ func makeT0AdmittedJobSetEvents(o t0JobOpts) ([]common.OrderedObj, common.Ordere
 			if cNode == "" {
 				cNode = placements[0]
 			}
-			appendPod(
-				pPrefix+"-coord-0",
-				cNode,
-				common.Obj(common.K("cpu", "4"), common.K("memory", "8Gi")),
-				"coord",
-				false,
-			)
+			appendPod(pPrefix+"-coord-0", cNode, common.MakeResourceMap(4, 8, 0), "coord", false)
 		}
 
-		wReqs := common.Obj(
-			common.K("cpu", strconv.Itoa(cpuPerPod)),
-			common.K("memory", fmt.Sprintf("%dGi", memGiPerPod)),
-		)
-		if tpuPerPod > 0 {
-			wReqs.Set("google.com/tpu", strconv.Itoa(tpuPerPod))
-		}
+		wReqs := common.MakeResourceMap(cpuPerPod, memGiPerPod, tpuPerPod)
 		for idxP, plc := range placements {
-			appendPod(
-				fmt.Sprintf("%s-w-%d", pPrefix, idxP),
-				plc,
-				wReqs,
-				"w",
-				o.tasLevel != "",
-			)
+			appendPod(fmt.Sprintf("%s-w-%d", pPrefix, idxP), plc, wReqs, "w", o.tasLevel != "")
 		}
 	}
 
@@ -594,44 +458,16 @@ func makeInitialPodEvents(o initialPodOpts) []common.OrderedObj {
 	if ns == "" {
 		ns = "legacy-preexisting"
 	}
-
-	tStart := fmtTS(0.0)
-	reqs := common.Obj(
-		common.K("cpu", strconv.Itoa(cpuReq)),
-		common.K("memory", fmt.Sprintf("%dGi", memGiReq)),
-	)
-	if tpuReq > 0 {
-		reqs.Set("google.com/tpu", strconv.Itoa(tpuReq))
-	}
-	evs := []common.OrderedObj{
-		common.Obj(
-			common.K("timestamp", tStart),
-			common.K("eventType", "New"),
-			common.K("payload", common.Obj(
-				common.K("apiVersion", "v1"),
-				common.K("kind", "Pod"),
-				common.K("name", o.podName),
-				common.K("namespace", ns),
-				common.K("placement", o.nodeName),
-				common.K("schedulingTime", tStart),
-				common.K("firstNoticeTime", tStart),
-				common.K("resourceRequest", reqs),
-			)),
-		),
-	}
+	delTS := ""
 	if o.remainingSec != nil {
-		tDel := fmtTS(*o.remainingSec)
-		evs = append(evs, common.Obj(
-			common.K("timestamp", tDel),
-			common.K("eventType", "Deleted"),
-			common.K("payload", common.Obj(
-				common.K("apiVersion", "v1"),
-				common.K("kind", "Pod"),
-				common.K("name", o.podName),
-				common.K("namespace", ns),
-				common.K("deletionTime", tDel),
-			)),
-		))
+		delTS = fmtTS(*o.remainingSec)
 	}
-	return evs
+	return common.MakeT0PodInfraEvents(common.T0PodInfraOptions{
+		EventTS:         fmtTS(0.0),
+		Name:            o.podName,
+		Namespace:       ns,
+		Placement:       o.nodeName,
+		ResourceRequest: common.MakeResourceMap(cpuReq, memGiReq, tpuReq),
+		DeleteTS:        delTS,
+	})
 }

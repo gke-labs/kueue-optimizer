@@ -15,12 +15,16 @@
 package metrics
 
 import (
+	"cmp"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 )
 
+// BuildMonotonicCounterPoints converts raw Prometheus counter samples into reset-adjusted
 // cumulative CounterPoints (matching Prometheus increase()).
 func BuildMonotonicCounterPoints(values []SamplePair) []CounterPoint {
 	rawPts := make([]CounterPoint, 0, len(values))
@@ -37,8 +41,8 @@ func BuildMonotonicCounterPoints(values []SamplePair) []CounterPoint {
 	if len(rawPts) == 0 {
 		return nil
 	}
-	sort.SliceStable(rawPts, func(i, j int) bool {
-		return rawPts[i].Timestamp < rawPts[j].Timestamp
+	slices.SortStableFunc(rawPts, func(a, b CounterPoint) int {
+		return cmp.Compare(a.Timestamp, b.Timestamp)
 	})
 	cumPts := make([]CounterPoint, len(rawPts))
 	cumPts[0] = rawPts[0]
@@ -57,20 +61,23 @@ func BuildMonotonicCounterPoints(values []SamplePair) []CounterPoint {
 	return cumPts
 }
 
+func counterBaselineAtStart(pts []CounterPoint, start float64) float64 {
+	startIdx := sort.Search(len(pts), func(i int) bool {
+		return pts[i].Timestamp > start-1e-9
+	}) - 1
+	if startIdx >= 0 {
+		return pts[startIdx].Value
+	}
+	return 0.0
+}
+
 // CounterSeriesTotalIncrease computes the total monotonic increase of a counter series over [start, end].
 func CounterSeriesTotalIncrease(series Series, start float64) float64 {
 	pts := BuildMonotonicCounterPoints(series.Values)
 	if len(pts) == 0 {
 		return 0.0
 	}
-	startIdx := sort.Search(len(pts), func(i int) bool {
-		return pts[i].Timestamp > start-1e-9
-	}) - 1
-	baseline := 0.0
-	if startIdx >= 0 {
-		baseline = pts[startIdx].Value
-	}
-	return math.Max(0.0, pts[len(pts)-1].Value-baseline)
+	return math.Max(0.0, pts[len(pts)-1].Value-counterBaselineAtStart(pts, start))
 }
 
 // IndexSeriesByName groups Prometheus series by their `__name__` label.
@@ -131,11 +138,7 @@ func MergeInstantCounterSamples(rangeByName map[string][]Series, instantSeries [
 			existing = appended[key]
 		}
 		if existing == nil {
-			metricCopy := make(map[string]string, len(item.Metric))
-			for k, v := range item.Metric {
-				metricCopy[k] = v
-			}
-			ns := &Series{Metric: metricCopy, Values: []SamplePair{pt}}
+			ns := &Series{Metric: maps.Clone(item.Metric), Values: []SamplePair{pt}}
 			appended[key] = ns
 			appendedOrder = append(appendedOrder, key)
 			continue
@@ -191,30 +194,5 @@ func ExtractObservedGaugeTimestamps(rangeByName map[string][]Series, start float
 	if fbTS := collectTimestampsForMetrics(rangeByName, fallbackAnchorGaugeMetrics, start, end); len(fbTS) > 0 {
 		return fbTS
 	}
-	allNames := make([]string, 0, len(rangeByName))
-	for name := range rangeByName {
-		allNames = append(allNames, name)
-	}
-	return collectTimestampsForMetrics(rangeByName, allNames, start, end)
-}
-
-// ExtractInstantMetricValues sums finite numeric sample values from an instant query result,
-// grouped by each series' `__name__` label.
-func ExtractInstantMetricValues(series []Series) map[string]float64 {
-	out := make(map[string]float64)
-	for _, s := range series {
-		if s.Value == nil {
-			continue
-		}
-		name := s.Metric["__name__"]
-		if name == "" {
-			continue
-		}
-		v, err := strconv.ParseFloat(strings.TrimSpace(s.Value.Value), 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-			continue
-		}
-		out[name] += v
-	}
-	return out
+	return collectTimestampsForMetrics(rangeByName, slices.Collect(maps.Keys(rangeByName)), start, end)
 }

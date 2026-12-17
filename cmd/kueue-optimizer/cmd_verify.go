@@ -24,6 +24,7 @@ import (
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const verifyRootUsage = `kueue-optimizer verify — Offline manifest and E2E verification checks
@@ -39,36 +40,17 @@ Checks:
   e2e-ext-st96       Verify mock AdmissionCheck extension E2E run artifacts
   e2e-mk01           Verify mk01 MultiKueue 1+2 federation E2E metrics report`
 
+var verifySubcommands = map[string]subcommandHandler{
+	"kustomize":         runVerifyKustomize,
+	"scraper-manifests": runVerifyScraperManifests,
+	"e2e-st02":          runVerifyE2EST02,
+	"e2e-st96":          runVerifyE2EST96,
+	"e2e-ext-st96":      runVerifyE2EExtST96,
+	"e2e-mk01":          runVerifyE2EMK01,
+}
+
 func runVerifyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprintln(stderr, verifyRootUsage)
-		return 2
-	}
-	sub := args[0]
-	rest := args[1:]
-	switch sub {
-	case "-h", "--help", "help":
-		if sub == "help" && len(rest) > 0 {
-			return runVerifyCmd(ctx, append([]string{rest[0], "--help"}, rest[1:]...), stdout, stderr)
-		}
-		fmt.Fprintln(stdout, verifyRootUsage)
-		return 0
-	case "kustomize":
-		return runVerifyKustomize(ctx, rest, stdout, stderr)
-	case "scraper-manifests":
-		return runVerifyScraperManifests(ctx, rest, stdout, stderr)
-	case "e2e-st02":
-		return runVerifyE2EST02(ctx, rest, stdout, stderr)
-	case "e2e-st96":
-		return runVerifyE2EST96(ctx, rest, stdout, stderr)
-	case "e2e-ext-st96":
-		return runVerifyE2EExtST96(ctx, rest, stdout, stderr)
-	case "e2e-mk01":
-		return runVerifyE2EMK01(ctx, rest, stdout, stderr)
-	default:
-		fmt.Fprintf(stderr, "ERROR: unknown verify check %q\n\n%s\n", sub, verifyRootUsage)
-		return 2
-	}
+	return dispatchSubcommand(ctx, "verify check", verifyRootUsage, args, stdout, stderr, verifySubcommands)
 }
 
 func runVerifyKustomize(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -79,12 +61,8 @@ func runVerifyKustomize(ctx context.Context, args []string, stdout, stderr io.Wr
 	fs.StringVar(&deployDir, "deploy-dir", deployDir, "Path to chamber deploy directory (default: auto-detected deploy/)")
 
 	const usage = "Usage:\n  kueue-optimizer verify kustomize [--deploy-dir <dir>]"
-	if done, code := parseFlags(fs, args, stdout, stderr, usage); done {
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
 	}
 
 	absDeploy, err := filepath.Abs(deployDir)
@@ -147,9 +125,7 @@ func verifySingleKustomizeTarget(ctx context.Context, absDeploy, targetName stri
 		return fmt.Errorf("expected >= 20 rendered YAML docs from %s, got %d", targetName, len(docs))
 	}
 	for i, doc := range docs {
-		apiVer, _ := doc["apiVersion"].(string)
-		kind, _ := doc["kind"].(string)
-		if strings.TrimSpace(apiVer) == "" || strings.TrimSpace(kind) == "" {
+		if strings.TrimSpace(schema.AsString(doc["apiVersion"])) == "" || strings.TrimSpace(schema.AsString(doc["kind"])) == "" {
 			return fmt.Errorf("malformed manifest document #%d in %s: missing apiVersion or kind", i+1, targetName)
 		}
 	}
@@ -166,12 +142,8 @@ func runVerifyScraperManifests(ctx context.Context, args []string, stdout, stder
 		"Path to scraper deploy directory (default: auto-detected scraper/deploy)")
 
 	const usage = "Usage:\n  kueue-optimizer verify scraper-manifests [--scraper-deploy-dir <dir>]"
-	if done, code := parseFlags(fs, args, stdout, stderr, usage); done {
+	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "ERROR: unexpected positional arguments: %v\n", fs.Args())
-		return 2
 	}
 
 	absScraperDeploy, err := filepath.Abs(scraperDeployDir)

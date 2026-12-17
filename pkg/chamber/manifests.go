@@ -20,7 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -30,6 +30,22 @@ import (
 
 const defaultKueueImageRepo = "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue"
 
+func yamlDeploymentPodSpec(root *yaml.Node) *yaml.Node {
+	specNode, sIdx := mappingGet(root, "spec")
+	if sIdx < 0 || specNode.Kind != yaml.MappingNode {
+		return nil
+	}
+	tplNode, tIdx := mappingGet(specNode, "template")
+	if tIdx < 0 || tplNode.Kind != yaml.MappingNode {
+		return nil
+	}
+	podSpec, psIdx := mappingGet(tplNode, "spec")
+	if psIdx < 0 || podSpec.Kind != yaml.MappingNode {
+		return nil
+	}
+	return podSpec
+}
+
 // PatchNamespaceManifest structurally sets metadata.name on all Namespace documents in nsPath,
 // preserving leading comments.
 func PatchNamespaceManifest(nsPath, namespace string) error {
@@ -37,37 +53,25 @@ func PatchNamespaceManifest(nsPath, namespace string) error {
 	if err != nil {
 		return err
 	}
-	rawBytes, err := os.ReadFile(nsPath)
-	if err != nil {
-		return fmt.Errorf("read %q: %w", nsPath, err)
-	}
-	rawText := string(rawBytes)
-	header := LeadingYAMLHeader(rawText)
-	docs, err := decodeYAMLNodeDocs(rawText)
-	if err != nil {
-		return fmt.Errorf("parse %q: %w", nsPath, err)
-	}
-
-	updated := false
-	for _, doc := range docs {
-		root := unwrapDocNode(doc)
-		if root == nil || root.Kind != yaml.MappingNode {
-			continue
+	_, err = mutateYAMLFile(nsPath, false, "", func(docs []*yaml.Node) ([]*yaml.Node, bool, error) {
+		updated := false
+		for _, doc := range docs {
+			root := unwrapDocNode(doc)
+			if root == nil || root.Kind != yaml.MappingNode {
+				continue
+			}
+			if kNode, idx := mappingGet(root, "kind"); idx >= 0 && kNode.Value == "Namespace" {
+				meta := mappingEnsureMap(root, "metadata")
+				mappingSet(meta, "name", scalarStrNode(ns))
+				updated = true
+			}
 		}
-		if kNode, idx := mappingGet(root, "kind"); idx >= 0 && kNode.Value == "Namespace" {
-			meta := mappingEnsureMap(root, "metadata")
-			mappingSet(meta, "name", scalarStrNode(ns))
-			updated = true
+		if !updated {
+			return nil, false, fmt.Errorf("no Namespace manifest found in %s", nsPath)
 		}
-	}
-	if !updated {
-		return fmt.Errorf("no Namespace manifest found in %s", nsPath)
-	}
-	body, err := encodeYAMLNodeDocs(docs)
-	if err != nil {
-		return fmt.Errorf("encode %q: %w", nsPath, err)
-	}
-	return os.WriteFile(nsPath, []byte(header+body), 0o644)
+		return docs, true, nil
+	})
+	return err
 }
 
 // PatchKustomizationNamespace structurally sets top-level namespace in a Kustomization YAML file,
@@ -77,71 +81,31 @@ func PatchKustomizationNamespace(kustPath, namespace string) error {
 	if err != nil {
 		return err
 	}
-	rawBytes, err := os.ReadFile(kustPath)
-	if err != nil {
-		return fmt.Errorf("read %q: %w", kustPath, err)
-	}
-	rawText := string(rawBytes)
-	header := LeadingYAMLHeader(rawText)
-	docs, err := decodeYAMLNodeDocs(rawText)
-	if err != nil {
-		return fmt.Errorf("parse %q: %w", kustPath, err)
-	}
-	if len(docs) == 0 {
-		return fmt.Errorf("expected YAML mapping in %s, got empty file", kustPath)
-	}
-	root := unwrapDocNode(docs[0])
-	if root == nil || root.Kind != yaml.MappingNode {
-		return fmt.Errorf("expected YAML mapping in %s", kustPath)
-	}
-	mappingSet(root, "namespace", scalarStrNode(ns))
-	body, err := encodeYAMLNodeDocs(docs)
-	if err != nil {
-		return fmt.Errorf("encode %q: %w", kustPath, err)
-	}
-	return os.WriteFile(kustPath, []byte(header+body), 0o644)
+	return mutateYAMLMappingFile(kustPath, "", func(root *yaml.Node) error {
+		mappingSet(root, "namespace", scalarStrNode(ns))
+		return nil
+	})
 }
 
 // PatchPrometheusScrapeInterval updates global.scrape_interval, global.evaluation_interval,
 // and scrape_interval on every scrape_configs entry that already defines it.
 func PatchPrometheusScrapeInterval(promPath, scrapeInterval string) error {
 	interval := schema.NormalizeScrapeInterval(scrapeInterval)
-	rawBytes, err := os.ReadFile(promPath)
-	if err != nil {
-		return fmt.Errorf("read %q: %w", promPath, err)
-	}
-	rawText := string(rawBytes)
-	header := LeadingYAMLHeader(rawText)
-	docs, err := decodeYAMLNodeDocs(rawText)
-	if err != nil {
-		return fmt.Errorf("parse %q: %w", promPath, err)
-	}
-	if len(docs) == 0 {
-		return fmt.Errorf("expected YAML mapping in %s, got empty file", promPath)
-	}
-	root := unwrapDocNode(docs[0])
-	if root == nil || root.Kind != yaml.MappingNode {
-		return fmt.Errorf("expected YAML mapping in %s", promPath)
-	}
-
-	globalBlk := mappingEnsureMap(root, "global")
-	mappingSet(globalBlk, "scrape_interval", scalarStrNode(interval))
-	mappingSet(globalBlk, "evaluation_interval", scalarStrNode(interval))
-
-	if scNode, idx := mappingGet(root, "scrape_configs"); idx >= 0 && scNode.Kind == yaml.SequenceNode {
-		for _, item := range scNode.Content {
-			if item.Kind == yaml.MappingNode {
-				if _, hasSI := mappingGet(item, "scrape_interval"); hasSI >= 0 {
-					mappingSet(item, "scrape_interval", scalarStrNode(interval))
+	return mutateYAMLMappingFile(promPath, "", func(root *yaml.Node) error {
+		globalBlk := mappingEnsureMap(root, "global")
+		mappingSet(globalBlk, "scrape_interval", scalarStrNode(interval))
+		mappingSet(globalBlk, "evaluation_interval", scalarStrNode(interval))
+		if scNode, idx := mappingGet(root, "scrape_configs"); idx >= 0 && scNode.Kind == yaml.SequenceNode {
+			for _, item := range scNode.Content {
+				if item.Kind == yaml.MappingNode {
+					if _, hasSI := mappingGet(item, "scrape_interval"); hasSI >= 0 {
+						mappingSet(item, "scrape_interval", scalarStrNode(interval))
+					}
 				}
 			}
 		}
-	}
-	body, err := encodeYAMLNodeDocs(docs)
-	if err != nil {
-		return fmt.Errorf("encode %q: %w", promPath, err)
-	}
-	return os.WriteFile(promPath, []byte(header+body), 0o644)
+		return nil
+	})
 }
 
 // PatchChamberResourceProfile scales container CPU/memory requests and GOMEMLIMIT for "small" profile.
@@ -159,138 +123,106 @@ func PatchChamberResourceProfile(baseDst, resourceProfile string) error {
 	if err != nil {
 		return fmt.Errorf("glob %q: %w", baseDst, err)
 	}
-	sort.Strings(matches)
+	slices.Sort(matches)
 
 	for _, yamlPath := range matches {
 		baseName := filepath.Base(yamlPath)
 		if baseName == "kustomization.yaml" || baseName == "namespace.yaml" {
 			continue
 		}
-		rawBytes, err := os.ReadFile(yamlPath)
-		if err != nil {
-			return fmt.Errorf("read %q: %w", yamlPath, err)
-		}
-		rawText := string(rawBytes)
-		header := LeadingYAMLHeader(rawText)
-		docs, err := decodeYAMLNodeDocs(rawText)
-		if err != nil {
-			return fmt.Errorf("parse %q: %w", yamlPath, err)
-		}
-		if len(docs) == 0 {
-			continue
-		}
-
-		changed := false
-		for _, doc := range docs {
-			root := unwrapDocNode(doc)
-			if root == nil || root.Kind != yaml.MappingNode {
-				continue
-			}
-			kNode, kIdx := mappingGet(root, "kind")
-			if kIdx < 0 || kNode.Value != "Deployment" {
-				continue
-			}
-			metaNode, mIdx := mappingGet(root, "metadata")
-			if mIdx < 0 || metaNode.Kind != yaml.MappingNode {
-				continue
-			}
-			nameNode, nIdx := mappingGet(metaNode, "name")
-			if nIdx < 0 {
-				continue
-			}
-			targetReq, ok := schema.SmallChamberResourceRequests[nameNode.Value]
-			if !ok {
-				continue
-			}
-
-			specNode, sIdx := mappingGet(root, "spec")
-			if sIdx < 0 || specNode.Kind != yaml.MappingNode {
-				continue
-			}
-			tplNode, tIdx := mappingGet(specNode, "template")
-			if tIdx < 0 || tplNode.Kind != yaml.MappingNode {
-				continue
-			}
-			podSpec, psIdx := mappingGet(tplNode, "spec")
-			if psIdx < 0 || podSpec.Kind != yaml.MappingNode {
-				continue
-			}
-			containers, cIdx := mappingGet(podSpec, "containers")
-			if cIdx < 0 || containers.Kind != yaml.SequenceNode {
-				continue
-			}
-
-			resKeys := make([]string, 0, len(targetReq))
-			for rk := range targetReq {
-				resKeys = append(resKeys, rk)
-			}
-			sort.Strings(resKeys)
-
-			for _, ctr := range containers.Content {
-				if ctr.Kind != yaml.MappingNode {
+		_, err := mutateYAMLFile(yamlPath, false, "", func(docs []*yaml.Node) ([]*yaml.Node, bool, error) {
+			changed := false
+			for _, doc := range docs {
+				root := unwrapDocNode(doc)
+				if root == nil || root.Kind != yaml.MappingNode {
 					continue
 				}
-				resNode := mappingEnsureMap(ctr, "resources")
-				limNode, _ := mappingGet(resNode, "limits")
-				reqNode := mappingEnsureMap(resNode, "requests")
+				kNode, kIdx := mappingGet(root, "kind")
+				if kIdx < 0 || kNode.Value != "Deployment" {
+					continue
+				}
+				metaNode, mIdx := mappingGet(root, "metadata")
+				if mIdx < 0 || metaNode.Kind != yaml.MappingNode {
+					continue
+				}
+				nameNode, nIdx := mappingGet(metaNode, "name")
+				if nIdx < 0 {
+					continue
+				}
+				targetReq, ok := schema.SmallChamberResourceRequests[nameNode.Value]
+				if !ok {
+					continue
+				}
+				podSpec := yamlDeploymentPodSpec(root)
+				if podSpec == nil {
+					continue
+				}
+				containers, cIdx := mappingGet(podSpec, "containers")
+				if cIdx < 0 || containers.Kind != yaml.SequenceNode {
+					continue
+				}
 
-				for _, resKey := range resKeys {
-					desiredVal := targetReq[resKey]
-					effVal := desiredVal
-					if limNode != nil && limNode.Kind == yaml.MappingNode {
-						if lv, lvIdx := mappingGet(limNode, resKey); lvIdx >= 0 && lv.Value != "" {
-							desiredNum := schema.ParseK8sQuantity(desiredVal, resKey)
-							limNum := schema.ParseK8sQuantity(lv.Value, resKey)
-							if limNum > 0 && desiredNum > limNum {
-								effVal = lv.Value
+				resKeys := schema.SortedKeys(targetReq)
+				for _, ctr := range containers.Content {
+					if ctr.Kind != yaml.MappingNode {
+						continue
+					}
+					resNode := mappingEnsureMap(ctr, "resources")
+					limNode, _ := mappingGet(resNode, "limits")
+					reqNode := mappingEnsureMap(resNode, "requests")
+
+					for _, resKey := range resKeys {
+						desiredVal := targetReq[resKey]
+						effVal := desiredVal
+						if limNode != nil && limNode.Kind == yaml.MappingNode {
+							if lv, lvIdx := mappingGet(limNode, resKey); lvIdx >= 0 && lv.Value != "" {
+								desiredNum := schema.ParseK8sQuantity(desiredVal, resKey)
+								limNum := schema.ParseK8sQuantity(lv.Value, resKey)
+								if limNum > 0 && desiredNum > limNum {
+									effVal = lv.Value
+								}
+							}
+						}
+						mappingSet(reqNode, resKey, scalarStrNode(effVal))
+					}
+
+					// Scale GOMEMLIMIT proportionally when memory request is shrunk (e.g. 256Mi -> 205MiB).
+					envNode, envIdx := mappingGet(ctr, "env")
+					reqMemNode, reqMemIdx := mappingGet(reqNode, "memory")
+					if envIdx >= 0 && envNode.Kind == yaml.SequenceNode && reqMemIdx >= 0 && reqMemNode.Value != "" {
+						reqMemGiB := schema.ParseK8sQuantity(reqMemNode.Value, "memory")
+						if reqMemGiB > 0 {
+							targetMiB := max(64, int(math.Round(reqMemGiB*1024.0*0.8)))
+							for _, envItem := range envNode.Content {
+								if envItem.Kind != yaml.MappingNode {
+									continue
+								}
+								en, enIdx := mappingGet(envItem, "name")
+								if enIdx < 0 || en.Value != "GOMEMLIMIT" {
+									continue
+								}
+								curVal := ""
+								if ev, evIdx := mappingGet(envItem, "value"); evIdx >= 0 {
+									curVal = strings.TrimSpace(ev.Value)
+								}
+								curK8s := strings.TrimSuffix(curVal, "B")
+								curGiB := 0.0
+								if curK8s != "" {
+									curGiB = schema.ParseK8sQuantity(curK8s, "memory")
+								}
+								if curGiB <= 0 || (curGiB*1024.0) > float64(targetMiB) {
+									mappingSet(envItem, "value", scalarStrNode(fmt.Sprintf("%dMiB", targetMiB)))
+								}
 							}
 						}
 					}
-					mappingSet(reqNode, resKey, scalarStrNode(effVal))
+					changed = true
 				}
-
-				// Scale GOMEMLIMIT proportionally when memory request is shrunk (e.g. 256Mi -> 205MiB).
-				envNode, envIdx := mappingGet(ctr, "env")
-				reqMemNode, reqMemIdx := mappingGet(reqNode, "memory")
-				if envIdx >= 0 && envNode.Kind == yaml.SequenceNode && reqMemIdx >= 0 && reqMemNode.Value != "" {
-					reqMemGiB := schema.ParseK8sQuantity(reqMemNode.Value, "memory")
-					if reqMemGiB > 0 {
-						targetMiB := max(64, int(math.Round(reqMemGiB*1024.0*0.8)))
-						for _, envItem := range envNode.Content {
-							if envItem.Kind != yaml.MappingNode {
-								continue
-							}
-							en, enIdx := mappingGet(envItem, "name")
-							if enIdx < 0 || en.Value != "GOMEMLIMIT" {
-								continue
-							}
-							curVal := ""
-							if ev, evIdx := mappingGet(envItem, "value"); evIdx >= 0 {
-								curVal = strings.TrimSpace(ev.Value)
-							}
-							curK8s := strings.TrimSuffix(curVal, "B")
-							curGiB := 0.0
-							if curK8s != "" {
-								curGiB = schema.ParseK8sQuantity(curK8s, "memory")
-							}
-							if curGiB <= 0 || (curGiB*1024.0) > float64(targetMiB) {
-								mappingSet(envItem, "value", scalarStrNode(fmt.Sprintf("%dMiB", targetMiB)))
-							}
-						}
-					}
-				}
-				changed = true
 			}
-		}
-
-		if changed {
-			body, err := encodeYAMLNodeDocs(docs)
-			if err != nil {
-				return fmt.Errorf("encode %q: %w", yamlPath, err)
-			}
-			if err := os.WriteFile(yamlPath, []byte(header+body), 0o644); err != nil {
-				return fmt.Errorf("write %q: %w", yamlPath, err)
-			}
+			return docs, changed, nil
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -298,8 +230,10 @@ func PatchChamberResourceProfile(baseDst, resourceProfile string) error {
 
 var nodePortLineRe = regexp.MustCompile(`(?m)^([ \t]*nodePort:[ \t]*)\d+`)
 
-// MatchYAMLSectionField returns the scalar value of fieldKey inside an indented YAML mapping sectionKey.
-func MatchYAMLSectionField(yamlText, sectionKey, fieldKey string) (string, bool) {
+// scanYAMLSectionField finds fieldKey inside indented YAML mapping sectionKey.
+// When replaceVal is nil, it returns the first matched scalar value; otherwise it replaces
+// every occurrence in place and returns the updated YAML text.
+func scanYAMLSectionField(yamlText, sectionKey, fieldKey string, replaceVal *string) (string, bool, string) {
 	lines := strings.Split(yamlText, "\n")
 	secPrefix := sectionKey + ":"
 	fldPrefix := fieldKey + ":"
@@ -327,53 +261,22 @@ func MatchYAMLSectionField(yamlText, sectionKey, fieldKey string) (string, bool)
 				break
 			}
 			if strings.HasPrefix(cTrim, fldPrefix) {
-				val := strings.TrimSpace(cTrim[len(fldPrefix):])
-				if idx := strings.IndexByte(val, '#'); idx >= 0 {
-					val = strings.TrimSpace(val[:idx])
+				if replaceVal == nil {
+					val := strings.TrimSpace(cTrim[len(fldPrefix):])
+					if idx := strings.IndexByte(val, '#'); idx >= 0 {
+						val = strings.TrimSpace(val[:idx])
+					}
+					return val, true, yamlText
 				}
-				return val, true
-			}
-		}
-	}
-	return "", false
-}
-
-// ReplaceYAMLSectionField replaces the scalar value of fieldKey inside every YAML mapping sectionKey.
-func ReplaceYAMLSectionField(yamlText, sectionKey, fieldKey, newValue string) string {
-	lines := strings.Split(yamlText, "\n")
-	secPrefix := sectionKey + ":"
-	fldPrefix := fieldKey + ":"
-	for i := 0; i < len(lines); i++ {
-		trimmed := strings.TrimLeft(lines[i], " \t")
-		indent := len(lines[i]) - len(trimmed)
-		afterDash := trimmed
-		if strings.HasPrefix(afterDash, "- ") || strings.HasPrefix(afterDash, "-\t") {
-			afterDash = strings.TrimLeft(afterDash[1:], " \t")
-		}
-		if !strings.HasPrefix(afterDash, secPrefix) {
-			continue
-		}
-		rest := strings.TrimSpace(afterDash[len(secPrefix):])
-		if rest != "" && !strings.HasPrefix(rest, "#") {
-			continue
-		}
-		for j := i + 1; j < len(lines); j++ {
-			if strings.TrimSpace(lines[j]) == "" {
-				break
-			}
-			cTrim := strings.TrimLeft(lines[j], " \t")
-			cIndent := len(lines[j]) - len(cTrim)
-			if cIndent <= indent {
-				break
-			}
-			if strings.HasPrefix(cTrim, fldPrefix) {
-				leadingWS := lines[j][:cIndent]
-				lines[j] = leadingWS + fldPrefix + " " + newValue
+				lines[j] = lines[j][:cIndent] + fldPrefix + " " + *replaceVal
 				break
 			}
 		}
 	}
-	return strings.Join(lines, "\n")
+	if replaceVal == nil {
+		return "", false, yamlText
+	}
+	return "", true, strings.Join(lines, "\n")
 }
 
 // PatchRegistryManifest patches Service/kwok-registry nodePort and Deployment/kwok-registry memory limit/request.
@@ -392,19 +295,19 @@ func PatchRegistryManifest(baseDst string, nodePort int, memoryLimit string) err
 
 	docs, parseErr := decodeYAMLNodeDocs(regText)
 	allFullK8s := parseErr == nil && len(docs) > 0
-	if allFullK8s {
-		for _, d := range docs {
-			root := unwrapDocNode(d)
-			if root == nil || root.Kind != yaml.MappingNode {
-				allFullK8s = false
-				break
-			}
-			_, hasKind := mappingGet(root, "kind")
-			_, hasAPI := mappingGet(root, "apiVersion")
-			if hasKind < 0 || hasAPI < 0 {
-				allFullK8s = false
-				break
-			}
+	for _, d := range docs {
+		if !allFullK8s {
+			break
+		}
+		root := unwrapDocNode(d)
+		if root == nil || root.Kind != yaml.MappingNode {
+			allFullK8s = false
+			break
+		}
+		_, hasKind := mappingGet(root, "kind")
+		_, hasAPI := mappingGet(root, "apiVersion")
+		if hasKind < 0 || hasAPI < 0 {
+			allFullK8s = false
 		}
 	}
 
@@ -441,16 +344,8 @@ func PatchRegistryManifest(baseDst string, nodePort int, memoryLimit string) err
 					}
 				}
 			case kNode.Value == "Deployment" && name == "kwok-registry" && memLim != "":
-				specNode, sIdx := mappingGet(root, "spec")
-				if sIdx < 0 {
-					continue
-				}
-				tplNode, tIdx := mappingGet(specNode, "template")
-				if tIdx < 0 {
-					continue
-				}
-				podSpec, psIdx := mappingGet(tplNode, "spec")
-				if psIdx < 0 || podSpec.Kind != yaml.MappingNode {
+				podSpec := yamlDeploymentPodSpec(root)
+				if podSpec == nil {
 					continue
 				}
 				if vols, vIdx := mappingGet(podSpec, "volumes"); vIdx >= 0 && vols.Kind == yaml.SequenceNode {
@@ -494,13 +389,13 @@ func PatchRegistryManifest(baseDst string, nodePort int, memoryLimit string) err
 	// Fragment fallback for partial YAML snippets lacking full Kubernetes document headers.
 	regText = nodePortLineRe.ReplaceAllString(regText, fmt.Sprintf("${1}%d", nodePort))
 	if memLim != "" {
-		regText = ReplaceYAMLSectionField(regText, "emptyDir", "sizeLimit", memLim)
-		regText = ReplaceYAMLSectionField(regText, "limits", "memory", memLim)
-		if curReq, ok := MatchYAMLSectionField(regText, "requests", "memory"); ok {
+		_, _, regText = scanYAMLSectionField(regText, "emptyDir", "sizeLimit", &memLim)
+		_, _, regText = scanYAMLSectionField(regText, "limits", "memory", &memLim)
+		if curReq, ok, _ := scanYAMLSectionField(regText, "requests", "memory", nil); ok {
 			reqGiB := schema.ParseK8sQuantity(curReq, "memory")
 			limGiB := schema.ParseK8sQuantity(memLim, "memory")
 			if limGiB > 0 && reqGiB > limGiB {
-				regText = ReplaceYAMLSectionField(regText, "requests", "memory", memLim)
+				_, _, regText = scanYAMLSectionField(regText, "requests", "memory", &memLim)
 			}
 		}
 	}
@@ -515,14 +410,7 @@ func PatchKustomizeKueueImage(baseDst, imageRef string) error {
 		return nil
 	}
 
-	kueueYAML := filepath.Join(baseDst, "kueue.yaml")
-	if rawBytes, err := os.ReadFile(kueueYAML); err == nil {
-		rawText := string(rawBytes)
-		header := LeadingYAMLHeader(rawText)
-		docs, pErr := decodeYAMLNodeDocs(rawText)
-		if pErr != nil {
-			return fmt.Errorf("parse %q: %w", kueueYAML, pErr)
-		}
+	_, err := mutateYAMLFile(filepath.Join(baseDst, "kueue.yaml"), true, "", func(docs []*yaml.Node) ([]*yaml.Node, bool, error) {
 		changed := false
 		for _, doc := range docs {
 			root := unwrapDocNode(doc)
@@ -533,9 +421,10 @@ func PatchKustomizeKueueImage(baseDst, imageRef string) error {
 			if kIdx < 0 || kNode.Value != "Deployment" {
 				continue
 			}
-			specNode, _ := mappingGet(root, "spec")
-			tplNode, _ := mappingGet(specNode, "template")
-			podSpec, _ := mappingGet(tplNode, "spec")
+			podSpec := yamlDeploymentPodSpec(root)
+			if podSpec == nil {
+				continue
+			}
 			ctrs, cIdx := mappingGet(podSpec, "containers")
 			if cIdx < 0 || ctrs.Kind != yaml.SequenceNode {
 				continue
@@ -551,57 +440,39 @@ func PatchKustomizeKueueImage(baseDst, imageRef string) error {
 				}
 			}
 		}
-		if changed {
-			body, eErr := encodeYAMLNodeDocs(docs)
-			if eErr != nil {
-				return fmt.Errorf("encode %q: %w", kueueYAML, eErr)
-			}
-			if wErr := os.WriteFile(kueueYAML, []byte(header+body), 0o644); wErr != nil {
-				return fmt.Errorf("write %q: %w", kueueYAML, wErr)
-			}
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("read %q: %w", kueueYAML, err)
+		return docs, changed, nil
+	})
+	if err != nil {
+		return err
 	}
 
-	kustYAML := filepath.Join(baseDst, "kustomization.yaml")
-	if rawBytes, err := os.ReadFile(kustYAML); err == nil {
-		rawText := string(rawBytes)
-		header := LeadingYAMLHeader(rawText)
-		docs, pErr := decodeYAMLNodeDocs(rawText)
-		if pErr != nil {
-			return fmt.Errorf("parse %q: %w", kustYAML, pErr)
+	_, err = mutateYAMLFile(filepath.Join(baseDst, "kustomization.yaml"), true, "", func(docs []*yaml.Node) ([]*yaml.Node, bool, error) {
+		if len(docs) == 0 {
+			return docs, false, nil
 		}
-		if len(docs) > 0 {
-			root := unwrapDocNode(docs[0])
-			if imgs, imgIdx := mappingGet(root, "images"); imgIdx >= 0 && imgs.Kind == yaml.SequenceNode {
-				filtered := make([]*yaml.Node, 0, len(imgs.Content))
-				for _, item := range imgs.Content {
-					if item.Kind == yaml.MappingNode {
-						if nm, nmIdx := mappingGet(item, "name"); nmIdx >= 0 && nm.Value == defaultKueueImageRepo {
-							continue
-						}
-					}
-					filtered = append(filtered, item)
-				}
-				if len(filtered) != len(imgs.Content) {
-					if len(filtered) > 0 {
-						imgs.Content = filtered
-					} else {
-						mappingDelete(root, "images")
-					}
-					body, eErr := encodeYAMLNodeDocs(docs)
-					if eErr != nil {
-						return fmt.Errorf("encode %q: %w", kustYAML, eErr)
-					}
-					if wErr := os.WriteFile(kustYAML, []byte(header+body), 0o644); wErr != nil {
-						return fmt.Errorf("write %q: %w", kustYAML, wErr)
-					}
+		root := unwrapDocNode(docs[0])
+		imgs, imgIdx := mappingGet(root, "images")
+		if imgIdx < 0 || imgs.Kind != yaml.SequenceNode {
+			return docs, false, nil
+		}
+		filtered := make([]*yaml.Node, 0, len(imgs.Content))
+		for _, item := range imgs.Content {
+			if item.Kind == yaml.MappingNode {
+				if nm, nmIdx := mappingGet(item, "name"); nmIdx >= 0 && nm.Value == defaultKueueImageRepo {
+					continue
 				}
 			}
+			filtered = append(filtered, item)
 		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("read %q: %w", kustYAML, err)
-	}
-	return nil
+		if len(filtered) == len(imgs.Content) {
+			return docs, false, nil
+		}
+		if len(filtered) > 0 {
+			imgs.Content = filtered
+		} else {
+			mappingDelete(root, "images")
+		}
+		return docs, true, nil
+	})
+	return err
 }

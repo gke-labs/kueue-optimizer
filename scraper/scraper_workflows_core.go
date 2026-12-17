@@ -223,6 +223,37 @@ func (s *Scraper) registerWorkflowMultiKueueLocked(
 	}
 }
 
+func linkMetaFromWorkloadState(wlSt *workloadExecState) workflowLinkMeta {
+	if wlSt == nil {
+		return workflowLinkMeta{}
+	}
+	return workflowLinkMeta{
+		assignedClusterName:   wlSt.assignedClusterName,
+		nominatedClusterNames: wlSt.nominatedClusterNames,
+		multiKueueOrigin:      wlSt.multiKueueOrigin,
+		prebuiltWorkloadName:  wlSt.rawPrebuiltWorkloadName,
+		multiKueueOriginUID:   wlSt.rawMultiKueueOriginUID,
+	}
+}
+
+func fillLinkMetaMultiKueueFields(dst *workflowLinkMeta, src workflowLinkMeta) {
+	if dst.assignedClusterName == "" && !dst.assignedClusterCleared && src.assignedClusterName != "" {
+		dst.assignedClusterName = src.assignedClusterName
+	}
+	if len(dst.nominatedClusterNames) == 0 && len(src.nominatedClusterNames) > 0 {
+		dst.nominatedClusterNames = slices.Clone(src.nominatedClusterNames)
+	}
+	if dst.multiKueueOrigin == "" && src.multiKueueOrigin != "" {
+		dst.multiKueueOrigin = src.multiKueueOrigin
+	}
+	if dst.prebuiltWorkloadName == "" && src.prebuiltWorkloadName != "" {
+		dst.prebuiltWorkloadName = src.prebuiltWorkloadName
+	}
+	if dst.multiKueueOriginUID == "" && src.multiKueueOriginUID != "" {
+		dst.multiKueueOriginUID = src.multiKueueOriginUID
+	}
+}
+
 func (s *Scraper) enrichChildWorkflowMultiKueueLocked(
 	childKind string,
 	childNS string,
@@ -263,21 +294,7 @@ func (s *Scraper) enrichChildWorkflowMultiKueueLocked(
 			linkMeta.multiKueueOrigin = s.workloadOrigin[childNS+"/"+rawWl]
 		}
 		if wlSt, ok := s.workloadStates[childNS+"/"+rawWl]; ok {
-			if linkMeta.assignedClusterName == "" && !linkMeta.assignedClusterCleared && wlSt.assignedClusterName != "" {
-				linkMeta.assignedClusterName = wlSt.assignedClusterName
-			}
-			if len(linkMeta.nominatedClusterNames) == 0 && len(wlSt.nominatedClusterNames) > 0 {
-				linkMeta.nominatedClusterNames = slices.Clone(wlSt.nominatedClusterNames)
-			}
-			if linkMeta.multiKueueOrigin == "" && wlSt.multiKueueOrigin != "" {
-				linkMeta.multiKueueOrigin = wlSt.multiKueueOrigin
-			}
-			if linkMeta.prebuiltWorkloadName == "" && wlSt.rawPrebuiltWorkloadName != "" {
-				linkMeta.prebuiltWorkloadName = wlSt.rawPrebuiltWorkloadName
-			}
-			if linkMeta.multiKueueOriginUID == "" && wlSt.rawMultiKueueOriginUID != "" {
-				linkMeta.multiKueueOriginUID = wlSt.rawMultiKueueOriginUID
-			}
+			fillLinkMetaMultiKueueFields(linkMeta, linkMetaFromWorkloadState(wlSt))
 		}
 	}
 	if parentKey != "" {
@@ -285,21 +302,7 @@ func (s *Scraper) enrichChildWorkflowMultiKueueLocked(
 		if wfParent, ok := s.workflowStates[parentKey]; ok {
 			pMeta = mergeWorkflowLinkMeta(pMeta, wfParent.linkMeta)
 		}
-		if linkMeta.assignedClusterName == "" && !linkMeta.assignedClusterCleared && pMeta.assignedClusterName != "" {
-			linkMeta.assignedClusterName = pMeta.assignedClusterName
-		}
-		if len(linkMeta.nominatedClusterNames) == 0 && len(pMeta.nominatedClusterNames) > 0 {
-			linkMeta.nominatedClusterNames = slices.Clone(pMeta.nominatedClusterNames)
-		}
-		if linkMeta.multiKueueOrigin == "" && pMeta.multiKueueOrigin != "" {
-			linkMeta.multiKueueOrigin = pMeta.multiKueueOrigin
-		}
-		if linkMeta.prebuiltWorkloadName == "" && pMeta.prebuiltWorkloadName != "" {
-			linkMeta.prebuiltWorkloadName = pMeta.prebuiltWorkloadName
-		}
-		if linkMeta.multiKueueOriginUID == "" && pMeta.multiKueueOriginUID != "" {
-			linkMeta.multiKueueOriginUID = pMeta.multiKueueOriginUID
-		}
+		fillLinkMetaMultiKueueFields(linkMeta, pMeta)
 	}
 	if eventType == watch.Deleted && parentKey != "" {
 		delete(s.ownerToWorkload, wfKey)

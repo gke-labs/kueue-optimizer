@@ -23,7 +23,6 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -182,6 +181,17 @@ func ResolveQueryEndEpoch(endEpoch, queryEndEpoch float64) (float64, error) {
 		padded = queryEndEpoch + 0.005
 	}
 	return math.Max(endEpoch, padded), nil
+}
+
+func openPromClient(
+	ctx context.Context,
+	factory func(context.Context, PrometheusClientOptions) PromQuerier,
+	opts PrometheusClientOptions,
+) PromQuerier {
+	if factory != nil {
+		return factory(ctx, opts)
+	}
+	return NewPrometheusClient(ctx, opts)
 }
 
 // NewPrometheusClient initializes a PrometheusClient and establishes an HTTP connection
@@ -380,13 +390,8 @@ func (c *PrometheusClient) getJSON(ctx context.Context, path string, params map[
 		ctx = context.Background()
 	}
 	values := url.Values{}
-	keys := make([]string, 0, len(params))
-	for k := range params {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		values.Set(k, params[k])
+	for k, v := range params {
+		values.Set(k, v)
 	}
 	fullPath := path + "?" + values.Encode()
 
@@ -500,5 +505,3 @@ func (c *PrometheusClient) QueryRange(ctx context.Context, expr string, start, e
 	}
 	return extractPromResult(resp)
 }
-
-// BuildMonotonicCounterPoints converts raw Prometheus counter samples into reset-adjusted

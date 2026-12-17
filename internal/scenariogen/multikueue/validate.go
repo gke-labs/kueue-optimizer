@@ -20,9 +20,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/gke-labs/kueue-optimizer/internal/scenariogen/common"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // ExpectedScenarioIDs lists the canonical 30 scenario IDs mk01..mk30.
@@ -214,7 +214,7 @@ func queueAndPriorityProblems(cluster *ClusterEvents, opts *ValidateOptions) []s
 
 	for _, cfg := range infraObjects(cluster, "Configuration") {
 		if opts != nil && opts.ValidateConfigFn != nil {
-			if err := opts.ValidateConfigFn(cfg.ToMap(), fmt.Sprintf("%s Configuration", cluster.Name)); err != nil {
+			if err := opts.ValidateConfigFn(cfg.ToPlainMap(), fmt.Sprintf("%s Configuration", cluster.Name)); err != nil {
 				problems = append(problems, err.Error())
 			}
 		}
@@ -508,7 +508,7 @@ func scenarioProblems(spec *MultiKueueScenarioSpec, byID map[string]*MultiKueueS
 	}
 
 	if spec.CmdFlags != "" {
-		tokens, err := shlexSplit(spec.CmdFlags)
+		tokens, err := schema.ShlexSplit(spec.CmdFlags)
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("invalid cmd_flags %q: %v", spec.CmdFlags, err))
 		} else if opts != nil && opts.ValidateCmdFlagsFn != nil {
@@ -644,72 +644,4 @@ func BuildAll30Scenarios(opts *ValidateOptions) ([]*MultiKueueScenarioSpec, erro
 		return nil, err
 	}
 	return all, nil
-}
-
-// shlexSplit performs POSIX-style shell word splitting (matching Python shlex.split).
-func shlexSplit(input string) ([]string, error) {
-	var tokens []string
-	var cur strings.Builder
-	inToken := false
-	inSingle := false
-	inDouble := false
-	escaped := false
-
-	for _, r := range input {
-		if escaped {
-			cur.WriteRune(r)
-			inToken = true
-			escaped = false
-			continue
-		}
-		if inSingle {
-			if r == '\'' {
-				inSingle = false
-			} else {
-				cur.WriteRune(r)
-			}
-			continue
-		}
-		if inDouble {
-			switch r {
-			case '"':
-				inDouble = false
-			case '\\':
-				escaped = true
-			default:
-				cur.WriteRune(r)
-			}
-			continue
-		}
-		switch {
-		case r == '\\':
-			escaped = true
-			inToken = true
-		case r == '\'':
-			inSingle = true
-			inToken = true
-		case r == '"':
-			inDouble = true
-			inToken = true
-		case unicode.IsSpace(r):
-			if inToken {
-				tokens = append(tokens, cur.String())
-				cur.Reset()
-				inToken = false
-			}
-		default:
-			cur.WriteRune(r)
-			inToken = true
-		}
-	}
-	if escaped {
-		return nil, fmt.Errorf("no escaped character")
-	}
-	if inSingle || inDouble {
-		return nil, fmt.Errorf("no closing quotation")
-	}
-	if inToken {
-		tokens = append(tokens, cur.String())
-	}
-	return tokens, nil
 }

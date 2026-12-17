@@ -19,13 +19,48 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
 )
+
+const rootUsage = `kueue-optimizer — Unified CLI for isolated Kueue evaluation chambers
+
+Usage:
+  kueue-optimizer <subcommand> [flags] [args]
+
+Subcommands:
+  testrunner          Replay single-cluster or MultiKueue scraped scenarios in chambers
+  chamber             Manage chamber manifests and lifecycle (render, apply, delete, cleanup, local-kubeconfig)
+  registry            Manage per-chamber in-memory OCI image registry (status, stage, push, build-kueue, delete, gc, port-forward)
+  metrics             Print single-chamber Kueue Prometheus catalog & saturation report
+  multikueue-metrics  Aggregate Kueue Prometheus & saturation statistics across MultiKueue chambers
+  demo                Run the synthetic single-chamber Kueue demo
+  multikueue-demo     Run the synthetic 1-manager + N-worker MultiKueue federation demo
+  scenario-readme     Generate or drift-check auto-generated scenario README.md summaries
+  upstream-manifests  Transform upstream KWOK/Kueue/JobSet manifests and patch Kustomize namespaces
+  gen-scenarios       Generate or drift-check deterministic scenario suites (sample-scrape, self-tests, self-tests-multikueue)
+  apply-option        Merge staged option YAML overrides onto a baseline infra.json trace
+  verify              Run offline manifest and E2E verification checks (kustomize, scraper-manifests, e2e-*)
+
+Run 'kueue-optimizer <subcommand> --help' for subcommand-specific flags and usage.`
+
+var rootSubcommands = map[string]subcommandHandler{
+	"testrunner":         runTestrunnerCmd,
+	"chamber":            runChamberCmd,
+	"registry":           runRegistryCmd,
+	"metrics":            runMetricsCmd,
+	"multikueue-metrics": runMultiKueueMetricsCmd,
+	"demo":               runDemoCmd,
+	"multikueue-demo":    runMultiKueueDemoCmd,
+	"scenario-readme":    runScenarioReadmeCmd,
+	"upstream-manifests": runUpstreamManifestsCmd,
+	"gen-scenarios":      runGenScenariosCmd,
+	"apply-option":       runApplyOptionCmd,
+	"verify":             runVerifyCmd,
+}
 
 func main() {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -66,76 +101,5 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
-	if len(args) == 0 {
-		printRootUsage(stderr)
-		return 2
-	}
-
-	sub := args[0]
-	rest := args[1:]
-
-	switch sub {
-	case "-h", "--help":
-		printRootUsage(stdout)
-		return 0
-	case "help":
-		if len(rest) > 0 {
-			return run(ctx, append([]string{rest[0], "--help"}, rest[1:]...), stdout, stderr)
-		}
-		printRootUsage(stdout)
-		return 0
-	case "testrunner":
-		return runTestrunnerCmd(ctx, rest, stdout, stderr)
-	case "chamber":
-		return runChamberCmd(ctx, rest, stdout, stderr)
-	case "registry":
-		return runRegistryCmd(ctx, rest, stdout, stderr)
-	case "metrics":
-		return runMetricsCmd(ctx, rest, stdout, stderr)
-	case "multikueue-metrics":
-		return runMultiKueueMetricsCmd(ctx, rest, stdout, stderr)
-	case "demo":
-		return runDemoCmd(ctx, rest, stdout, stderr)
-	case "multikueue-demo":
-		return runMultiKueueDemoCmd(ctx, rest, stdout, stderr)
-	case "scenario-readme":
-		return runScenarioReadmeCmd(ctx, rest, stdout, stderr)
-	case "upstream-manifests":
-		return runUpstreamManifestsCmd(ctx, rest, stdout, stderr)
-	case "gen-scenarios":
-		return runGenScenariosCmd(ctx, rest, stdout, stderr)
-	case "apply-option":
-		return runApplyOptionCmd(ctx, rest, stdout, stderr)
-	case "verify":
-		return runVerifyCmd(ctx, rest, stdout, stderr)
-	default:
-		fmt.Fprintf(stderr, "ERROR: unknown subcommand %q\n\n", sub)
-		printRootUsage(stderr)
-		return 2
-	}
-}
-
-func printRootUsage(w io.Writer) {
-	fmt.Fprint(w, `kueue-optimizer — Unified CLI for isolated Kueue evaluation chambers
-
-Usage:
-  kueue-optimizer <subcommand> [flags] [args]
-
-Subcommands:
-  testrunner          Replay single-cluster or MultiKueue scraped scenarios in chambers
-  chamber             Manage chamber manifests and lifecycle (render, apply, delete, cleanup, local-kubeconfig)
-  registry            Manage per-chamber in-memory OCI image registry (status, stage, push, build-kueue, delete, gc, port-forward)
-  metrics             Print single-chamber Kueue Prometheus catalog & saturation report
-  multikueue-metrics  Aggregate Kueue Prometheus & saturation statistics across MultiKueue chambers
-  demo                Run the synthetic single-chamber Kueue demo
-  multikueue-demo     Run the synthetic 1-manager + N-worker MultiKueue federation demo
-  scenario-readme     Generate or drift-check auto-generated scenario README.md summaries
-  upstream-manifests  Transform upstream KWOK/Kueue/JobSet manifests and patch Kustomize namespaces
-  gen-scenarios       Generate or drift-check deterministic scenario suites (sample-scrape, self-tests, self-tests-multikueue)
-  apply-option        Merge staged option YAML overrides onto a baseline infra.json trace
-  verify              Run offline manifest and E2E verification checks (kustomize, scraper-manifests, e2e-*)
-
-Run 'kueue-optimizer <subcommand> --help' for subcommand-specific flags and usage.
-`)
+	return dispatchSubcommand(ctx, "subcommand", rootUsage, args, stdout, stderr, rootSubcommands)
 }

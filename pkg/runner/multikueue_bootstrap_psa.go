@@ -15,9 +15,7 @@
 package runner
 
 import (
-	"fmt"
-	"math"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -57,7 +55,7 @@ func buildClusterResourceCatalog(bundle *ScenarioBundle) *clusterResourceCatalog
 	}
 	if bundle != nil {
 		for _, n := range bundle.Nodes {
-			if name := metaName(n); name != "" {
+			if name := schema.MetaName(n); name != "" {
 				cat.NodesByName[name] = n
 			}
 		}
@@ -75,10 +73,6 @@ func buildClusterResourceCatalog(bundle *ScenarioBundle) *clusterResourceCatalog
 		}
 	}
 	return cat
-}
-
-func metaName(doc map[string]any) string {
-	return asString(asMap(doc["metadata"])["name"])
 }
 
 func docsOfKind(bundle *ScenarioBundle, kinds ...string) []map[string]any {
@@ -101,80 +95,11 @@ func docsOfKind(bundle *ScenarioBundle, kinds ...string) []map[string]any {
 func docsByName(bundle *ScenarioBundle, kind string) map[string]map[string]any {
 	out := make(map[string]map[string]any)
 	for _, d := range docsOfKind(bundle, kind) {
-		if n := metaName(d); n != "" {
+		if n := schema.MetaName(d); n != "" {
 			out[n] = d
 		}
 	}
 	return out
-}
-
-func formatRequestQuantities(parsed map[string]float64) map[string]string {
-	out := make(map[string]string, len(parsed))
-	for res, val := range parsed {
-		if val <= 0 {
-			continue
-		}
-		switch res {
-		case "cpu":
-			mcpu := int64(math.Round(val * 1000))
-			if mcpu <= 0 {
-				continue
-			}
-			if mcpu%1000 == 0 {
-				out[res] = fmt.Sprintf("%d", mcpu/1000)
-			} else {
-				out[res] = fmt.Sprintf("%dm", mcpu)
-			}
-		case "memory":
-			const (
-				ki = int64(1024)
-				mi = ki * 1024
-				gi = mi * 1024
-			)
-			memBytes := int64(math.Round(val * float64(gi)))
-			if memBytes <= 0 {
-				continue
-			}
-			switch {
-			case memBytes%gi == 0:
-				out[res] = fmt.Sprintf("%dGi", memBytes/gi)
-			case memBytes%mi == 0:
-				out[res] = fmt.Sprintf("%dMi", memBytes/mi)
-			case memBytes%ki == 0:
-				out[res] = fmt.Sprintf("%dKi", memBytes/ki)
-			default:
-				out[res] = fmt.Sprintf("%d", memBytes)
-			}
-		default:
-			out[res] = fmt.Sprintf("%d", int64(math.Round(val)))
-		}
-	}
-	return out
-}
-
-func canonicalProfileString(reqs map[string]any) string {
-	keys := sortedMapKeys(reqs)
-	var parts []string
-	for _, rk := range keys {
-		if rk == "ephemeral-storage" {
-			continue
-		}
-		var val float64
-		switch v := reqs[rk].(type) {
-		case float64:
-			val = v
-		case int:
-			val = float64(v)
-		case int64:
-			val = float64(v)
-		default:
-			val = schema.ParseK8sQuantity(v, rk)
-		}
-		if val > 0 {
-			parts = append(parts, fmt.Sprintf("%s=%.6f", rk, roundTo(val, 6)))
-		}
-	}
-	return strings.Join(parts, "|")
 }
 
 func matchPodPlacementsForPodSets(podSets []map[string]any, placements []string, pods []InitialPodSpec) [][]string {
@@ -212,7 +137,7 @@ func matchPodPlacementsForPodSets(podSets []map[string]any, placements []string,
 			}
 		}
 		podHints[i] = hints
-		podProfiles[i] = canonicalProfileString(strMapToAnyMap(pod.ResourceRequest))
+		podProfiles[i] = canonicalResourceProfileKeyStr(pod.ResourceRequest)
 	}
 
 	type psInfo struct {
@@ -230,12 +155,7 @@ func matchPodPlacementsForPodSets(podSets []map[string]any, placements []string,
 		prof := ""
 		if cnt > 0 {
 			psSpec := asMap(asMap(ps["template"])["spec"])
-			parsed := schema.ExtractPodSpecResources(psSpec, false)
-			anyMap := make(map[string]any, len(parsed))
-			for rk, rv := range parsed {
-				anyMap[rk] = rv
-			}
-			prof = canonicalProfileString(anyMap)
+			prof = schema.CanonicalResourceProfile(schema.ExtractPodSpecResources(psSpec, false))
 		}
 		psInfos[i] = psInfo{name: psName, cnt: cnt, prof: prof}
 	}
@@ -315,33 +235,6 @@ func podSetCount(ps map[string]any) int {
 	return 1
 }
 
-func flavorFitsNode(nodeDoc, flvDoc, podSpec map[string]any) bool {
-	if flvDoc == nil {
-		return true
-	}
-	flvSpec := asMap(flvDoc["spec"])
-	if nodeDoc != nil {
-		required := asMap(flvSpec["nodeLabels"])
-		if len(required) > 0 {
-			nodeLabels := asMap(asMap(nodeDoc["metadata"])["labels"])
-			for k, v := range required {
-				nv, exists := nodeLabels[k]
-				if !exists || asString(nv) != asString(v) {
-					return false
-				}
-			}
-		}
-	}
-	if podSpec != nil {
-		for _, rawT := range asSlice(flvSpec["nodeTaints"]) {
-			if t := asMap(rawT); t != nil && !PodToleratesTaint(podSpec, t, false) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func hasTopologyRequest(topoReq map[string]any) bool {
 	if topoReq == nil {
 		return false
@@ -369,30 +262,7 @@ func buildPodSetAssignments(opts buildPSAOptions) ([]map[string]any, map[string]
 	if cat == nil {
 		cat = buildClusterResourceCatalog(opts.Bundle)
 	}
-	coveredToFlavors := make(map[string][]string)
-	var allCQFlavors []string
-	seenFlv := make(map[string]bool)
-	for _, rawRG := range asSlice(asMap(opts.CQDoc["spec"])["resourceGroups"]) {
-		rg := asMap(rawRG)
-		if rg == nil {
-			continue
-		}
-		var flvs []string
-		for _, rawF := range asSlice(rg["flavors"]) {
-			if fn := asString(asMap(rawF)["name"]); fn != "" {
-				flvs = append(flvs, fn)
-				if !seenFlv[fn] {
-					seenFlv[fn] = true
-					allCQFlavors = append(allCQFlavors, fn)
-				}
-			}
-		}
-		for _, rawCR := range asSlice(rg["coveredResources"]) {
-			if cr := asString(rawCR); cr != "" {
-				coveredToFlavors[cr] = flvs
-			}
-		}
-	}
+	coveredToFlavors, allCQFlavors := extractCQResourceGroupFlavors(opts.CQDoc)
 
 	scrapedByName := make(map[string]map[string]any)
 	for _, s := range opts.ScrapedPSAs {
@@ -434,21 +304,7 @@ func buildPodSetAssignments(opts buildPSAOptions) ([]map[string]any, map[string]
 				reqs["pods"] = "1"
 			}
 		}
-		var targetRes []string
-		if len(coveredToFlavors) > 0 {
-			for r := range reqs {
-				if _, ok := coveredToFlavors[r]; ok {
-					targetRes = append(targetRes, r)
-				}
-			}
-		} else {
-			for r := range reqs {
-				if r != "ephemeral-storage" {
-					targetRes = append(targetRes, r)
-				}
-			}
-		}
-		sort.Strings(targetRes)
+		targetRes := selectTargetResources(reqs, coveredToFlavors, true)
 
 		sPSA := scrapedByName[psName]
 		if sPSA == nil && len(opts.ScrapedPSAs) == 1 {
@@ -456,55 +312,18 @@ func buildPodSetAssignments(opts buildPSAOptions) ([]map[string]any, map[string]
 		}
 		rawScrapedFlvs := asMap(sPSA["flavors"])
 
-		flavorsMap := make(map[string]any, len(targetRes))
-		resourceUsage := make(map[string]any, len(targetRes))
-		tasTopology := ""
-		for _, res := range targetRes {
-			cands := coveredToFlavors[res]
-			if len(cands) == 0 {
-				cands = allCQFlavors
-			}
-			candSet := make(map[string]bool, len(cands))
-			for _, c := range cands {
-				candSet[c] = true
-			}
-			scrapedFlv := asString(rawScrapedFlvs[res])
-			flavor := ""
-			if scrapedFlv != "" && (len(candSet) == 0 || candSet[scrapedFlv]) && flavorFitsNode(sampleNode, cat.FlavorsByName[scrapedFlv], psPodSpec) {
-				flavor = scrapedFlv
-			}
-			if flavor == "" {
-				for _, c := range cands {
-					if flavorFitsNode(sampleNode, cat.FlavorsByName[c], psPodSpec) {
-						flavor = c
-						break
-					}
+		entry := buildPodSetAssignmentEntry(
+			psName, cnt, targetRes, reqs,
+			coveredToFlavors, allCQFlavors, cat.FlavorsByName, sampleNode, psPodSpec,
+			func(res string, cands []string) string {
+				scrapedFlv := asString(rawScrapedFlvs[res])
+				if scrapedFlv != "" && (len(cands) == 0 || slices.Contains(cands, scrapedFlv)) && flavorFitsNode(sampleNode, cat.FlavorsByName[scrapedFlv], psPodSpec) {
+					return scrapedFlv
 				}
-				if flavor == "" {
-					if len(cands) > 0 {
-						flavor = cands[0]
-					} else {
-						flavor = "default-flavor"
-					}
-				}
-			}
-			flavorsMap[res] = flavor
-			rawReq := reqs[res]
-			if rawReq == "" {
-				rawReq = "0"
-			}
-			resourceUsage[res] = schema.MultiplyK8sQuantityExact(rawReq, cnt, res)
-			if tasTopology == "" {
-				tasTopology = asString(asMap(cat.FlavorsByName[flavor]["spec"])["topologyName"])
-			}
-		}
-
-		psa := map[string]any{
-			"name":          psName,
-			"count":         cnt,
-			"flavors":       flavorsMap,
-			"resourceUsage": resourceUsage,
-		}
+				return ""
+			},
+		)
+		psa := entry.PSA
 		hasTopoReq := hasTopologyRequest(asMap(ps["topologyRequest"]))
 		var assignment map[string]any
 		fromOverride := false
@@ -512,7 +331,7 @@ func buildPodSetAssignments(opts buildPSAOptions) ([]map[string]any, map[string]
 		if ov, ok := opts.OverrideTASByPS[psName]; ok && ov != nil {
 			assignment = deepCopyMap(ov)
 			fromOverride = true
-		} else if topoDoc, hasTopo := cat.TopologiesByName[tasTopology]; hasTopo && cnt > 0 && len(validPlacements) == cnt && hasTopoReq {
+		} else if topoDoc, hasTopo := cat.TopologiesByName[entry.TASTopology]; hasTopo && cnt > 0 && len(validPlacements) == cnt && hasTopoReq {
 			allKnown := true
 			for _, p := range validPlacements {
 				if _, ok := cat.NodesByName[p]; !ok {
@@ -521,13 +340,7 @@ func buildPodSetAssignments(opts buildPSAOptions) ([]map[string]any, map[string]
 				}
 			}
 			if allKnown {
-				var levels []string
-				for _, rawLv := range asSlice(asMap(topoDoc["spec"])["levels"]) {
-					if nl := asString(asMap(rawLv)["nodeLabel"]); nl != "" {
-						levels = append(levels, nl)
-					}
-				}
-				assignment = schema.BuildTopologyAssignment(validPlacements, levels, cat.NodesByName)
+				assignment = schema.BuildTopologyAssignment(validPlacements, extractTopologyLevels(topoDoc), cat.NodesByName)
 				computedHere = true
 			}
 		} else if sPSA != nil && asMap(sPSA["topologyAssignment"]) != nil && hasTopoReq {

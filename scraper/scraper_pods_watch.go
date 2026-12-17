@@ -19,7 +19,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 )
 
@@ -488,12 +487,7 @@ func (s *Scraper) handlePodWatchEventAt(eventType watch.EventType, pod *corev1.P
 				if isInitialSync {
 					st, ok := s.podStates[key]
 					if ok && !st.deleted && st.emittedNew && st.uid != "" && podUID != "" && podUID != st.uid {
-						delPayload := st.lastPayload
-						t := metav1.NewTime(now.UTC())
-						delPayload.DeletionTime = &t
-						infraEvents = append(infraEvents, s.newInfraEvent(now, EventDeleted, delPayload))
-						s.cleanupPodOwnershipLocked(key)
-						s.indexPodDeploymentOwnershipLocked(pod)
+						infraEvents = append(infraEvents, s.closeReplacedPodIncarnationLocked(key, st, pod, now))
 						st = &trackedPodState{
 							uid:             podUID,
 							firstNoticeTime: now,
@@ -524,13 +518,7 @@ func (s *Scraper) handlePodWatchEventAt(eventType watch.EventType, pod *corev1.P
 					}
 				} else {
 					if st, ok := s.podStates[key]; ok && !st.deleted && st.emittedNew && st.uid != "" && podUID != "" && podUID != st.uid {
-						delPayload := st.lastPayload
-						t := metav1.NewTime(now.UTC())
-						delPayload.DeletionTime = &t
-						infraEvents = append(infraEvents, s.newInfraEvent(now, EventDeleted, delPayload))
-						delete(s.podStates, key)
-						s.cleanupPodOwnershipLocked(key)
-						s.indexPodDeploymentOwnershipLocked(pod)
+						infraEvents = append(infraEvents, s.closeReplacedPodIncarnationLocked(key, st, pod, now))
 					}
 					if ev := s.observeScheduledRunningPodLocked(pod, pm, now); ev != nil {
 						infraEvents = append(infraEvents, *ev)
@@ -551,40 +539,8 @@ func (s *Scraper) handlePodWatchEventAt(eventType watch.EventType, pod *corev1.P
 				return
 			}
 			if ok && !st.deleted && (st.emittedNew || st.lastPayload.Placement != "") {
-				endTime := ExtractPodEndTime(pod, now)
-				if endTime.Before(st.firstNoticeTime) {
-					endTime = st.firstNoticeTime
-				}
-				linkage := s.resolvePodWorkloadLinkageLocked(pod)
-				if !st.emittedNew {
-					newPayload := st.lastPayload
-					if newPayload.Name == "" {
-						newPayload = buildScrapedPodPayloadPrecomputed(pod, pm, st.firstNoticeTime, nil, linkage, s.hasher)
-					}
-					st.emittedNew = true
-					st.lastPayload = newPayload
-					infraEvents = append(infraEvents, s.newInfraEvent(st.firstNoticeTime, EventNew, newPayload))
-				}
-				delPayload := buildScrapedPodPayloadPrecomputed(pod, pm, st.firstNoticeTime, &endTime, linkage, s.hasher)
-				if delPayload.Placement == "" && st.lastPayload.Placement != "" {
-					delPayload.Placement = st.lastPayload.Placement
-				}
-				if delPayload.SchedulingTime == nil && st.lastPayload.SchedulingTime != nil {
-					delPayload.SchedulingTime = st.lastPayload.SchedulingTime
-				}
-				mergePreservedPodLinkage(&delPayload, st.lastPayload)
-				if podUID != "" {
-					st.uid = podUID
-				}
-				st.deleted = true
-				st.deletedAt = now
-				st.lastEventTime = now
-				if podRV > st.lastRV {
-					st.lastRV = podRV
-				}
-				st.lastPayload = ScrapedPodPayload{}
-				s.cleanupPodOwnershipLocked(key)
-				infraEvents = append(infraEvents, s.newInfraEvent(now, EventDeleted, delPayload))
+				infraEvents = append(infraEvents, s.buildTerminalPodEventsLocked(pod, st, pm, now)...)
+				s.markPodStateTerminalLocked(key, st, pod, now, 0)
 			}
 		}
 	case watch.Deleted:
@@ -631,31 +587,8 @@ func (s *Scraper) handlePodWatchEventAt(eventType watch.EventType, pod *corev1.P
 			}
 		}
 		if st != nil && !st.deleted && (st.emittedNew || pod.Spec.NodeName != "" || st.lastPayload.Placement != "") {
-			delTime := ExtractPodEndTime(pod, now)
-			if delTime.Before(st.firstNoticeTime) {
-				delTime = st.firstNoticeTime
-			}
-			linkage := s.resolvePodWorkloadLinkageLocked(pod)
-			if !st.emittedNew {
-				newPayload := st.lastPayload
-				if newPayload.Name == "" {
-					newPayload = buildScrapedPodPayloadPrecomputed(pod, pm, st.firstNoticeTime, nil, linkage, s.hasher)
-				}
-				st.emittedNew = true
-				st.lastPayload = newPayload
-				infraEvents = append(infraEvents, s.newInfraEvent(st.firstNoticeTime, EventNew, newPayload))
-			}
-
-			delPayload := buildScrapedPodPayloadPrecomputed(pod, pm, st.firstNoticeTime, &delTime, linkage, s.hasher)
-			if delPayload.Placement == "" && st.lastPayload.Placement != "" {
-				delPayload.Placement = st.lastPayload.Placement
-			}
-			if delPayload.SchedulingTime == nil && st.lastPayload.SchedulingTime != nil {
-				delPayload.SchedulingTime = st.lastPayload.SchedulingTime
-			}
-			mergePreservedPodLinkage(&delPayload, st.lastPayload)
+			infraEvents = append(infraEvents, s.buildTerminalPodEventsLocked(pod, st, pm, now)...)
 			st.deleted = true
-			infraEvents = append(infraEvents, s.newInfraEvent(now, EventDeleted, delPayload))
 		}
 		s.deletedPods[key] = podDeletionTombstone{
 			uid:       effectiveUID,

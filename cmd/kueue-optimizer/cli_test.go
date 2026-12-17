@@ -34,6 +34,13 @@ func runCLI(t *testing.T, args ...string) (int, string, string) {
 	return code, stdout.String(), stderr.String()
 }
 
+func mustWriteFile(t *testing.T, path, content string, perm os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), perm); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func repoRootForTest(t *testing.T) string {
 	t.Helper()
 	_, root := chamber.ResolveDeployDir()
@@ -51,12 +58,14 @@ func TestHelpRootAndAllSubcommands(t *testing.T) {
 		{"help", "testrunner"},
 		{"testrunner", "--help"},
 		{"chamber", "--help"},
+		{"chamber", "help", "render"},
 		{"chamber", "render", "--help"},
 		{"chamber", "apply", "--help"},
 		{"chamber", "delete", "--help"},
 		{"chamber", "cleanup", "--help"},
 		{"chamber", "local-kubeconfig", "--help"},
 		{"registry", "--help"},
+		{"registry", "help", "status"},
 		{"registry", "status", "--help"},
 		{"registry", "stage", "--help"},
 		{"registry", "push", "--help"},
@@ -70,6 +79,7 @@ func TestHelpRootAndAllSubcommands(t *testing.T) {
 		{"multikueue-demo", "--help"},
 		{"scenario-readme", "--help"},
 		{"upstream-manifests", "--help"},
+		{"upstream-manifests", "help", "render-kwok-nodes"},
 		{"upstream-manifests", "set-namespace", "--help"},
 		{"upstream-manifests", "patch-kwok-config", "--help"},
 		{"upstream-manifests", "render-kwok-nodes", "--help"},
@@ -77,11 +87,13 @@ func TestHelpRootAndAllSubcommands(t *testing.T) {
 		{"upstream-manifests", "transform-kueue", "--help"},
 		{"upstream-manifests", "transform-jobset", "--help"},
 		{"gen-scenarios", "--help"},
+		{"gen-scenarios", "help", "self-tests"},
 		{"gen-scenarios", "sample-scrape", "--help"},
 		{"gen-scenarios", "self-tests", "--help"},
 		{"gen-scenarios", "self-tests-multikueue", "--help"},
 		{"apply-option", "--help"},
 		{"verify", "--help"},
+		{"verify", "help", "kustomize"},
 		{"verify", "kustomize", "--help"},
 		{"verify", "scraper-manifests", "--help"},
 		{"verify", "e2e-st02", "--help"},
@@ -175,6 +187,22 @@ func TestPairedBoolFlagsAndAliases(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit_false_on_negated_bool_flags", func(t *testing.T) {
+		opts, _, _, err := parseTestrunnerArgs([]string{
+			"--no-fair-sharing=false",
+			"--no-watch", "--no-watch=false",
+		})
+		if err != nil {
+			t.Fatalf("parseTestrunnerArgs: %v", err)
+		}
+		if opts.FairSharing == nil || !*opts.FairSharing {
+			t.Fatalf("expected FairSharing=true via --no-fair-sharing=false, got %v", opts.FairSharing)
+		}
+		if !opts.WaitForCompletion {
+			t.Fatalf("expected WaitForCompletion=true via --no-watch=false")
+		}
+	})
+
 	t.Run("aliases_and_interspersed_positional_args", func(t *testing.T) {
 		opts, _, _, err := parseTestrunnerArgs([]string{
 			"--test-dir", "ignored-dir",
@@ -237,18 +265,6 @@ func TestPairedBoolFlagsAndAliases(t *testing.T) {
 		}
 		if opts.NoCleanup || opts.NoCleanupExplicit {
 			t.Fatalf("expected --cleanup-after to clear env NO_CLEANUP, got NoCleanup=%v Explicit=%v", opts.NoCleanup, opts.NoCleanupExplicit)
-		}
-	})
-
-	t.Run("preprocess_paired_bool_flags", func(t *testing.T) {
-		got := preprocessPairedBoolFlags(
-			[]string{"--namespace", "--no-fair-sharing", "--no-fair-sharing", "--no-watch=false", "--", "--no-watch"},
-			map[string]bool{"fair-sharing": true, "watch": true},
-			map[string]bool{"--namespace": true},
-		)
-		want := []string{"--namespace", "--no-fair-sharing", "--fair-sharing=false", "--watch=true", "--", "--no-watch"}
-		if strings.Join(got, "|") != strings.Join(want, "|") {
-			t.Fatalf("got %v, want %v", got, want)
 		}
 	})
 
@@ -388,9 +404,7 @@ func TestApplyOptionToInfra(t *testing.T) {
 		`{"timestamp":"2026-06-01T00:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"LocalQueue","metadata":{"name":"lq-1","namespace":"ns-1","uid":"uid-lq-1"},"spec":{"clusterQueue":"cq-a"}}}`,
 		`{"timestamp":"2026-06-01T00:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"LocalQueue","metadata":{"name":"lq-1","namespace":"ns-2","uid":"uid-lq-2"},"spec":{"clusterQueue":"cq-a"}}}`,
 	}, "\n") + "\n"
-	if err := os.WriteFile(baseInfra, []byte(baseContent), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, baseInfra, baseContent, 0o644)
 
 	overrideYAML := `apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
@@ -413,9 +427,7 @@ metadata:
 spec:
   clusterQueue: cq-b
 `
-	if err := os.WriteFile(filepath.Join(optionDir, "01-overrides.yaml"), []byte(overrideYAML), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(optionDir, "01-overrides.yaml"), overrideYAML, 0o644)
 
 	code, out, errOut := runCLI(t, "apply-option", "--base-infra", baseInfra, "--option-dir", optionDir, "--output", outInfra)
 	if code != 0 {
@@ -470,9 +482,8 @@ spec:
 	if err := os.MkdirAll(badDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(badDir, "extra.yaml"), []byte("apiVersion: kueue.x-k8s.io/v1beta2\nkind: ClusterQueue\nmetadata:\n  name: does-not-exist\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(badDir, "extra.yaml"),
+		"apiVersion: kueue.x-k8s.io/v1beta2\nkind: ClusterQueue\nmetadata:\n  name: does-not-exist\n", 0o644)
 	code, _, errOut = runCLI(t, "apply-option", "--base-infra", baseInfra, "--option-dir", badDir, "--output", outInfra)
 	if code != 1 || !strings.Contains(errOut, "ClusterQueue/does-not-exist") {
 		t.Fatalf("expected exit 1 with unmatched ClusterQueue/does-not-exist, got code=%d stderr=%q", code, errOut)
@@ -508,30 +519,20 @@ func TestVerifyE2ESubcommands(t *testing.T) {
 			"Total Evictions | kueue_evicted_workloads_total | 0",
 			"=== 5.4 Effective Uninterrupted Cluster Saturation ===",
 		}, "\n")
-		if err := os.WriteFile(logPath, []byte(validLog), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, logPath, validLog, 0o644)
 		var infraLines []string
 		for i := 0; i < 8; i++ {
 			infraLines = append(infraLines, `{"eventType":"New","payload":{"kind":"Node"}}`)
 		}
 		infraLines = append(infraLines, `{"eventType":"New","payload":{"kind":"ClusterQueue"}}`)
-		if err := os.WriteFile(filepath.Join(scrapeDir, "infra.json"), []byte(strings.Join(infraLines, "\n")+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(scrapeDir, "workflows.json"), []byte(`{"eventType":"New","payload":{"objectKind":"JobSet"}}`+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(scrapeDir, "infra.json"), strings.Join(infraLines, "\n")+"\n", 0o644)
+		mustWriteFile(t, filepath.Join(scrapeDir, "workflows.json"), `{"eventType":"New","payload":{"objectKind":"JobSet"}}`+"\n", 0o644)
 		var execLines []string
 		for i := 0; i < 8; i++ {
 			execLines = append(execLines, `{"eventType":"FullExecution","payload":{}}`)
 		}
-		if err := os.WriteFile(filepath.Join(scrapeDir, "execution-time.json"), []byte(strings.Join(execLines, "\n")+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(scrapeDir, "README.md"), []byte("# Scenario\n## 1. Scenario Overview\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(scrapeDir, "execution-time.json"), strings.Join(execLines, "\n")+"\n", 0o644)
+		mustWriteFile(t, filepath.Join(scrapeDir, "README.md"), "# Scenario\n## 1. Scenario Overview\n", 0o644)
 
 		code, out, errOut := runCLI(t, "verify", "e2e-st02", "--log", logPath, "--scrape-dir", scrapeDir, "--check-namespaces=false")
 		if code != 0 || !strings.Contains(out, "OK: st02 verified (infra=9, workflows=1, full_exec=8).") {
@@ -539,10 +540,7 @@ func TestVerifyE2ESubcommands(t *testing.T) {
 		}
 
 		// Non-zero eviction must fail.
-		badLog := strings.ReplaceAll(validLog, "| 0", "| 1")
-		if err := os.WriteFile(logPath, []byte(badLog), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, logPath, strings.ReplaceAll(validLog, "| 0", "| 1"), 0o644)
 		code, _, errOut = runCLI(t, "verify", "e2e-st02", "--log", logPath, "--scrape-dir", scrapeDir, "--check-namespaces=false")
 		if code != 1 || !strings.Contains(errOut, "expected 0 evictions") {
 			t.Fatalf("expected e2e-st02 eviction failure, got code=%d stderr=%q", code, errOut)
@@ -563,21 +561,13 @@ func TestVerifyE2ESubcommands(t *testing.T) {
 			"Total Evictions | kueue_evicted_workloads_total | 2",
 			"Total Reclaims  | kueue_preempted_workloads_total | 2",
 		}, "\n")
-		if err := os.WriteFile(logPath, []byte(validLog), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, logPath, validLog, 0o644)
 		for _, fn := range []string{"infra.json", "workflows.json", "execution-time.json"} {
-			if err := os.WriteFile(filepath.Join(scrapeDir, fn), []byte(`{"eventType":"New","payload":{"name":"anon-001"}}`+"\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, filepath.Join(scrapeDir, fn), `{"eventType":"New","payload":{"name":"anon-001"}}`+"\n", 0o644)
 		}
-		if err := os.WriteFile(filepath.Join(scrapeDir, "README.md"), []byte("## 1. Scenario Overview\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(scrapeDir, "README.md"), "## 1. Scenario Overview\n", 0o644)
 		dictContent := "cohort-enterprise-ai -> c-1\ncq-research-gpu -> cq-1\ncq-ads-serving -> cq-2\norg-ml-research -> ns-1\nkwok-node-0 -> n-0\n"
-		if err := os.WriteFile(dictPath, []byte(dictContent), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, dictPath, dictContent, 0o600)
 		if err := os.Chmod(dictPath, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -588,18 +578,14 @@ func TestVerifyE2ESubcommands(t *testing.T) {
 		}
 
 		// Plaintext leak into anonymized file must fail.
-		if err := os.WriteFile(filepath.Join(scrapeDir, "workflows.json"), []byte(`{"payload":{"user":"alice"}}`+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(scrapeDir, "workflows.json"), `{"payload":{"user":"alice"}}`+"\n", 0o644)
 		code, _, errOut = runCLI(t, "verify", "e2e-st96", "--log", logPath, "--scrape-dir", scrapeDir, "--dict-file", dictPath, "--check-namespaces=false")
 		if code != 1 || !strings.Contains(errOut, `plaintext token "alice" leaked`) {
 			t.Fatalf("expected e2e-st96 leak failure, got code=%d stderr=%q", code, errOut)
 		}
 
 		// Non-0600 dict permissions must fail.
-		if err := os.WriteFile(filepath.Join(scrapeDir, "workflows.json"), []byte(`{"eventType":"New"}`+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(scrapeDir, "workflows.json"), `{"eventType":"New"}`+"\n", 0o644)
 		if err := os.Chmod(dictPath, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -622,19 +608,14 @@ func TestVerifyE2ESubcommands(t *testing.T) {
 			"=== 4. Catalog Metrics Not Emitted in This Run ===",
 			"other_unused_metric",
 		}, "\n")
-		if err := os.WriteFile(logPath, []byte(validLog), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, logPath, validLog, 0o644)
 		code, out, errOut := runCLI(t, "verify", "e2e-ext-st96", "--log", logPath, "--check-namespaces=false")
 		if code != 0 || !strings.Contains(out, "OK: ext-st96 verified (evictions=1, reclaims=1).") {
 			t.Fatalf("expected e2e-ext-st96 pass, got code=%d stdout=%q stderr=%q", code, out, errOut)
 		}
 
 		// Metric appearing in Section 4 (not emitted) must fail.
-		badLog := validLog + "\nkueue_admission_checks_wait_time_seconds\n"
-		if err := os.WriteFile(logPath, []byte(badLog), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, logPath, validLog+"\nkueue_admission_checks_wait_time_seconds\n", 0o644)
 		code, _, errOut = runCLI(t, "verify", "e2e-ext-st96", "--log", logPath, "--check-namespaces=false")
 		if code != 1 || !strings.Contains(errOut, "kueue_admission_checks_wait_time_seconds") {
 			t.Fatalf("expected e2e-ext-st96 section 4 failure, got code=%d stderr=%q", code, errOut)
@@ -645,9 +626,7 @@ func TestVerifyE2ESubcommands(t *testing.T) {
 		tmp := t.TempDir()
 		metricsPath := filepath.Join(tmp, "mk01-metrics.json")
 		validJSON := `{"metadata":{"workerCount":2,"jobsetCount":12,"collectionWarnings":[]},"dispatchSummary":{"totalNodes":8,"totalWorkerFinished":12,"totalEvicted":0,"minWorkerAdmitted":5}}`
-		if err := os.WriteFile(metricsPath, []byte(validJSON), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, metricsPath, validJSON, 0o644)
 		code, out, errOut := runCLI(t, "verify", "e2e-mk01", "--metrics-json", metricsPath, "--check-namespaces=false")
 		if code != 0 || !strings.Contains(out, "OK: mk01 verified (workers=2, finished=12, min_worker_adm=5, evicted=0).") {
 			t.Fatalf("expected e2e-mk01 pass, got code=%d stdout=%q stderr=%q", code, out, errOut)
@@ -655,9 +634,7 @@ func TestVerifyE2ESubcommands(t *testing.T) {
 
 		// Non-empty collectionWarnings must fail.
 		warnJSON := `{"metadata":{"workerCount":2,"jobsetCount":12,"collectionWarnings":["prom timeout"]},"dispatchSummary":{"totalNodes":8,"totalWorkerFinished":12,"totalEvicted":0,"minWorkerAdmitted":5}}`
-		if err := os.WriteFile(metricsPath, []byte(warnJSON), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, metricsPath, warnJSON, 0o644)
 		code, _, errOut = runCLI(t, "verify", "e2e-mk01", "--metrics-json", metricsPath, "--check-namespaces=false")
 		if code != 1 || !strings.Contains(errOut, "unexpected collectionWarnings") {
 			t.Fatalf("expected e2e-mk01 warnings failure, got code=%d stderr=%q", code, errOut)

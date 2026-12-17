@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -98,13 +99,13 @@ var (
 	// PromCounterInstantExpr selects the 8 MultiKueue cumulative counters for end-boundary merge.
 	PromCounterInstantExpr = `{__name__=~"` + strings.Join(mkCounterMetrics, "|") + `"}`
 
-	reservedWorkerNames = map[string]bool{
-		"management":  true,
-		"manager":     true,
-		"__manager__": true,
-	}
 	proxyPathRe = regexp.MustCompile(`/api/v1/[^\s\)"']+`)
 )
+
+func isReservedWorkerName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return lower == "__manager__" || schema.ReservedWorkerClusterNames[lower]
+}
 
 const (
 	maxCollectionWorkers      = 16
@@ -237,12 +238,7 @@ func fetchSingleChamberPayload(
 			HostClient:        opts.HostClient,
 			HostKubeconfig:    opts.HostKubeconfig,
 		}
-		var client PromQuerier
-		if opts.PromClientFactory != nil {
-			client = opts.PromClientFactory(ctx, clientOpts)
-		} else {
-			client = NewPrometheusClient(ctx, clientOpts)
-		}
+		client := openPromClient(ctx, opts.PromClientFactory, clientOpts)
 		func() {
 			defer client.Close()
 			rawRange, err := client.QueryRange(ctx, PromRangeExpr, baselineTime, queryEnd, step)
@@ -343,12 +339,8 @@ func CollectMultiKueueMetrics(ctx context.Context, opts MultiKueueCollectOptions
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if math.IsNaN(opts.StartEpoch) || math.IsInf(opts.StartEpoch, 0) ||
-		math.IsNaN(opts.EndEpoch) || math.IsInf(opts.EndEpoch, 0) {
-		return nil, fmt.Errorf("start_epoch (%v) and end_epoch (%v) must be finite.", opts.StartEpoch, opts.EndEpoch)
-	}
-	if opts.EndEpoch < opts.StartEpoch {
-		return nil, fmt.Errorf("end_epoch (%v) must be >= start_epoch (%v).", opts.EndEpoch, opts.StartEpoch)
+	if err := validateEpochAndStep(opts.StartEpoch, opts.EndEpoch, opts.Step); err != nil {
+		return nil, err
 	}
 	effQueryEnd := opts.EndEpoch
 	if opts.QueryEndEpoch != nil {
@@ -360,13 +352,10 @@ func CollectMultiKueueMetrics(ctx context.Context, opts MultiKueueCollectOptions
 	if effQueryEnd < opts.EndEpoch {
 		return nil, fmt.Errorf("query_end_epoch (%v) must be >= end_epoch (%v).", effQueryEnd, opts.EndEpoch)
 	}
-	if math.IsNaN(opts.Step) || math.IsInf(opts.Step, 0) || opts.Step <= 0.0 {
-		return nil, fmt.Errorf("step (%v) must be finite and > 0.", opts.Step)
-	}
 
 	seenWorkers := make(map[string]bool, len(opts.WorkerTargets))
 	for _, wt := range opts.WorkerTargets {
-		if reservedWorkerNames[strings.ToLower(strings.TrimSpace(wt.ClusterName))] {
+		if isReservedWorkerName(wt.ClusterName) {
 			return nil, fmt.Errorf("Worker cluster name '%s' is reserved (reserved: __manager__, management, manager).", wt.ClusterName)
 		}
 		if seenWorkers[wt.ClusterName] {
@@ -424,10 +413,10 @@ func CollectMultiKueueMetrics(ctx context.Context, opts MultiKueueCollectOptions
 			}
 		}
 		if len(openDowns) > 0 {
-			return math.Max(baselineTime, math.Min(effQueryEnd, maxFloatSlice(openDowns)))
+			return math.Max(baselineTime, math.Min(effQueryEnd, slices.Max(openDowns)))
 		}
 		if len(allDowns) > 0 {
-			return math.Max(baselineTime, math.Min(effQueryEnd, maxFloatSlice(allDowns)))
+			return math.Max(baselineTime, math.Min(effQueryEnd, slices.Max(allDowns)))
 		}
 		return effQueryEnd
 	}
@@ -551,7 +540,7 @@ func BuildWorkerTargetsFromArgs(
 			rawName = workerClusterNames[idx]
 		}
 		stripped := strings.TrimSpace(rawName)
-		if reservedWorkerNames[strings.ToLower(stripped)] {
+		if isReservedWorkerName(stripped) {
 			return nil, fmt.Errorf("Worker cluster name '%s' is reserved (reserved: __manager__, management, manager).", rawName)
 		}
 		valid, err := schema.ValidateDNSSubdomain(stripped, "worker cluster name")
@@ -591,33 +580,6 @@ func BuildWorkerTargetsFromArgs(
 		}
 	}
 	return targets, nil
-}
-
-func sortedWorkerKeys(m map[string]*ChamberMetricsPayload) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func sortedFloatSet(m map[float64]struct{}) []float64 {
-	out := make([]float64, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Float64s(out)
-	return out
-}
-
-func sortedFloatMapKeys(m map[float64]string) []float64 {
-	out := make([]float64, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Float64s(out)
-	return out
 }
 
 func bisectRightFloat(sorted []float64, x float64) int {

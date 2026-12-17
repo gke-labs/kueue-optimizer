@@ -206,19 +206,18 @@ func ApplyScenarioQueuesAndWait(
 		if cqErr == nil && lqErr == nil {
 			activeCQs := make(map[string]bool)
 			for _, it := range cqs {
-				if hasConditionTrue(it, "Active") {
-					activeCQs[asString(asMap(it["metadata"])["name"])] = true
+				if schema.HasConditionTrue(it, "Active") {
+					activeCQs[schema.MetaName(it)] = true
 				}
 			}
 			activeLQs := make(map[[2]string]bool)
 			for _, it := range lqs {
-				if hasConditionTrue(it, "Active") {
-					meta := asMap(it["metadata"])
-					ns := asString(meta["namespace"])
+				if schema.HasConditionTrue(it, "Active") {
+					ns := schema.MetaNamespace(it)
 					if ns == "" {
 						ns = "default"
 					}
-					activeLQs[[2]string{ns, asString(meta["name"])}] = true
+					activeLQs[[2]string{ns, schema.MetaName(it)}] = true
 				}
 			}
 			allOK := true
@@ -247,39 +246,27 @@ func ApplyScenarioQueuesAndWait(
 		} else if waited < 5.0 {
 			sleepD = 250 * time.Millisecond
 		}
-		time.Sleep(sleepD)
+		if schema.SleepContext(ctx, sleepD) != nil {
+			break
+		}
 	}
 
 	var diagParts []string
 	if cqs, err := client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", k8sclient.DefaultRequestOptions()); err == nil {
 		cqByN := make(map[string]map[string]any, len(cqs))
 		for _, it := range cqs {
-			cqByN[asString(asMap(it["metadata"])["name"])] = it
+			cqByN[schema.MetaName(it)] = it
 		}
 		for _, cqN := range sortedMapKeys(cqNames) {
-			obj := cqByN[cqN]
-			cond := findCondition(obj, "Active")
-			if cond == nil || asString(cond["status"]) != "True" {
-				if cond != nil {
-					diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: status=%s, reason=%s, message=%s", cqN, asString(cond["status"]), asString(cond["reason"]), asString(cond["message"])))
-				} else if obj == nil {
-					diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: missing", cqN))
-				} else {
-					diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: Active condition unset", cqN))
-				}
+			if obj := cqByN[cqN]; !schema.HasConditionTrue(obj, "Active") {
+				diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: %s", cqN, schema.SummarizeObjectCondition(obj, "Active")))
 			}
 		}
 	}
 	if acs, err := client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/admissionchecks", k8sclient.DefaultRequestOptions()); err == nil {
 		for _, acIt := range acs {
-			acN := asString(asMap(acIt["metadata"])["name"])
-			cond := findCondition(acIt, "Active")
-			if cond == nil || asString(cond["status"]) != "True" {
-				if cond != nil {
-					diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: status=%s, reason=%s, message=%s", acN, asString(cond["status"]), asString(cond["reason"]), asString(cond["message"])))
-				} else {
-					diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: Active condition unset", acN))
-				}
+			if !schema.HasConditionTrue(acIt, "Active") {
+				diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: %s", schema.MetaName(acIt), schema.SummarizeObjectCondition(acIt, "Active")))
 			}
 		}
 	}
@@ -293,8 +280,7 @@ func ApplyScenarioQueuesAndWait(
 // ResetReusedChamberWorkloads clears prior workloads, controllers, pods, and queues on chamber reuse.
 func ResetReusedChamberWorkloads(
 	ctx context.Context,
-	client *k8sclient.ChamberClient,
-	chamberNamespace string,
+	mgr *chamber.ChamberManager,
 	workloadNamespaces []string,
 	infraPodsNamespace string,
 	waitTimeout time.Duration,
@@ -303,79 +289,22 @@ func ResetReusedChamberWorkloads(
 	if waitTimeout <= 0 {
 		waitTimeout = 60 * time.Second
 	}
-	var targetNS []string
-	seenNS := make(map[string]bool)
-	addNS := func(ns string) {
-		if ns != "" && !seenNS[ns] && !(schema.SystemNamespaces[ns] && ns != "default") {
-			seenNS[ns] = true
-			targetNS = append(targetNS, ns)
-		}
-	}
-	for _, ns := range workloadNamespaces {
-		addNS(ns)
-	}
+	extraNS := append([]string(nil), workloadNamespaces...)
 	if infraPodsNamespace != "" {
-		addNS(infraPodsNamespace)
+		extraNS = append(extraNS, infraPodsNamespace)
 	}
-	if liveNS, err := client.ListItems(ctx, "/api/v1/namespaces", k8sclient.DefaultRequestOptions()); err == nil {
-		for _, item := range liveNS {
-			addNS(asString(asMap(item["metadata"])["name"]))
-		}
-	}
-
-	var waitPaths []string
-	for _, ns := range targetNS {
-		for _, path := range []string{
-			fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", ns),
-			fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets", ns),
-			fmt.Sprintf("/apis/apps/v1/namespaces/%s/replicasets", ns),
-			fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", ns),
-			fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs", ns),
-			fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", ns),
-			fmt.Sprintf("/api/v1/namespaces/%s/pods", ns),
-			fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/localqueues", ns),
-		} {
-			_ = client.DeleteCollection(ctx, path, false)
-		}
-		waitPaths = append(waitPaths, fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/localqueues", ns))
-	}
-	finalizedClusterPaths := []string{
-		"/apis/kueue.x-k8s.io/v1beta2/clusterqueues",
-		"/apis/kueue.x-k8s.io/v1beta2/resourceflavors",
-		"/apis/kueue.x-k8s.io/v1beta2/topologies",
-		"/apis/kueue.x-k8s.io/v1beta2/cohorts",
-	}
-	for _, cp := range append(append([]string(nil), finalizedClusterPaths...), "/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses") {
-		_ = client.DeleteCollection(ctx, cp, false)
-	}
-	waitPaths = append(waitPaths, finalizedClusterPaths...)
-
-	deadline := time.Now().Add(waitTimeout)
-	pending := waitPaths
-	for len(pending) > 0 {
-		var still []string
-		for _, path := range pending {
-			items, err := client.ListItems(ctx, path, k8sclient.DefaultRequestOptions())
-			if err != nil || len(items) > 0 {
-				still = append(still, path)
-			}
-		}
-		if len(still) == 0 {
-			break
-		}
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			if errOut != nil {
-				fmt.Fprintf(
-					errOut,
-					"    WARNING: Timed out after %.1fs waiting for deleted Kueue resources to clear in chamber '%s': %s\n",
-					waitTimeout.Seconds(), chamberNamespace, strings.Join(still, ", "),
-				)
-			}
-			break
-		}
-		time.Sleep(min(500*time.Millisecond, rem))
-		pending = still
+	if err := chamber.CleanupChamberKueueResourcesViaAPI(ctx, mgr, chamber.CleanupChamberKueueResourcesOptions{
+		ExtraNamespaces:         extraNS,
+		DeleteAllQueues:         true,
+		BackgroundPropagation:   true,
+		IncludeDefaultNamespace: true,
+		WaitTimeout:             waitTimeout,
+	}); err != nil && errOut != nil {
+		fmt.Fprintf(
+			errOut,
+			"    WARNING: Failed to reset reused chamber '%s': %v\n",
+			mgr.ChamberNamespace, err,
+		)
 	}
 }
 
@@ -400,7 +329,7 @@ func CleanupScenarioWorkloads(ctx context.Context, mgr *chamber.ChamberManager, 
 	var discoveredNS []string
 	if items, listErr := client.ListItems(ctx, "/api/v1/namespaces", k8sclient.DefaultRequestOptions()); listErr == nil {
 		for _, it := range items {
-			rawNS := asString(asMap(it["metadata"])["name"])
+			rawNS := schema.MetaName(it)
 			if rawNS == "" || (schema.SystemNamespaces[rawNS] && rawNS != "default") {
 				continue
 			}
@@ -422,37 +351,18 @@ func CleanupScenarioWorkloads(ctx context.Context, mgr *chamber.ChamberManager, 
 			mgr.ChamberNamespace, strings.Join(cleanupNS, ", "),
 		)
 	}
-	for _, ns := range cleanupNS {
-		for _, path := range []string{
-			fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", ns),
-			fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs", ns),
-			fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", ns),
-			fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets", ns),
-			fmt.Sprintf("/api/v1/namespaces/%s/pods", ns),
-			fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", ns),
-			fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/localqueues", ns),
-		} {
-			_ = client.DeleteCollection(ctx, path, false)
-		}
-	}
-	for _, cp := range []string{
-		"/apis/kueue.x-k8s.io/v1beta2/clusterqueues",
-		"/apis/kueue.x-k8s.io/v1beta2/resourceflavors",
-		"/apis/kueue.x-k8s.io/v1beta2/topologies",
-		"/apis/kueue.x-k8s.io/v1beta2/cohorts",
-		"/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses",
-		"/apis/kueue.x-k8s.io/v1beta2/admissionchecks",
-		"/apis/kueue.x-k8s.io/v1beta2/multikueueconfigs",
-		"/apis/kueue.x-k8s.io/v1beta2/multikueueclusters",
-		"/apis/node.k8s.io/v1/runtimeclasses",
-	} {
-		_ = client.DeleteCollection(ctx, cp, false)
-	}
+	_ = chamber.CleanupChamberKueueResourcesViaAPI(ctx, mgr, chamber.CleanupChamberKueueResourcesOptions{
+		ExtraNamespaces:         cleanupNS,
+		IsManager:               true,
+		DeleteAllQueues:         true,
+		IncludeDefaultNamespace: true,
+		WaitTimeout:             30 * time.Second,
+	})
 
 	seenDel := make(map[string]bool)
 	var nsToDelete []string
 	for _, nsDoc := range bundle.Namespaces {
-		name, err := schema.ValidateDNSLabel(asString(asMap(nsDoc["metadata"])["name"]), "scenario namespace")
+		name, err := schema.ValidateDNSLabel(schema.MetaName(nsDoc), "scenario namespace")
 		if err != nil {
 			return err
 		}
@@ -474,21 +384,4 @@ func CleanupScenarioWorkloads(ctx context.Context, mgr *chamber.ChamberManager, 
 		fmt.Fprintln(out, "==> Scenario workload & queue cleanup complete.")
 	}
 	return nil
-}
-
-func findCondition(obj map[string]any, condType string) map[string]any {
-	if obj == nil {
-		return nil
-	}
-	for _, rawC := range asSlice(asMap(obj["status"])["conditions"]) {
-		if c := asMap(rawC); c != nil && asString(c["type"]) == condType {
-			return c
-		}
-	}
-	return nil
-}
-
-func hasConditionTrue(obj map[string]any, condType string) bool {
-	c := findCondition(obj, condType)
-	return c != nil && asString(c["status"]) == "True"
 }

@@ -313,7 +313,7 @@ func FormatDurationHuman(sec float64) string {
 	if sec < 3600 {
 		return fmt.Sprintf("%.1fs (%.1fm)", sec, sec/60.0)
 	}
-	return fmt.Sprintf("%ss (%.2fh / %s)", formatCommaFloat(sec, 1), sec/3600.0, FormatDurationHMS(sec))
+	return fmt.Sprintf("%ss (%.2fh / %s)", FormatCommaFloat(sec, 1), sec/3600.0, FormatDurationHMS(sec))
 }
 
 // FormatDurationShort formats seconds compactly for tables and labels.
@@ -445,7 +445,8 @@ func CalcSummaryStats(vals []float64) SummaryStats {
 	}
 }
 
-func formatCommaDigits(intPart string) string {
+// FormatCommaDigits inserts ASCII comma thousands separators into a non-negative integer digit string.
+func FormatCommaDigits(intPart string) string {
 	if len(intPart) <= 3 {
 		return intPart
 	}
@@ -462,22 +463,24 @@ func formatCommaDigits(intPart string) string {
 	return b.String()
 }
 
-func formatCommaInt(n int64) string {
+// FormatCommaInt formats n in base-10 with comma thousands separators.
+func FormatCommaInt(n int64) string {
 	s := strconv.FormatInt(n, 10)
 	if n < 0 {
-		return "-" + formatCommaDigits(s[1:])
+		return "-" + FormatCommaDigits(s[1:])
 	}
-	return formatCommaDigits(s)
+	return FormatCommaDigits(s)
 }
 
-func formatCommaFloat(v float64, prec int) string {
+// FormatCommaFloat formats v with prec decimal places and comma thousands separators.
+func FormatCommaFloat(v float64, prec int) string {
 	raw := strconv.FormatFloat(v, 'f', prec, 64)
 	neg := strings.HasPrefix(raw, "-")
 	if neg {
 		raw = raw[1:]
 	}
 	intPart, fracPart, hasDot := strings.Cut(raw, ".")
-	out := formatCommaDigits(intPart)
+	out := FormatCommaDigits(intPart)
 	if hasDot {
 		out += "." + fracPart
 	}
@@ -494,27 +497,27 @@ func FormatResourceQuantity(val float64, resourceName string, showTiBParen bool)
 			tib := val / 1024.0
 			roundedTiB := math.RoundToEven(tib*10.0) / 10.0
 			if showTiBParen && math.Abs(tib-roundedTiB) < 0.05 {
-				return fmt.Sprintf("%s GiB (%s TiB)", formatCommaFloat(val, 0), formatCommaFloat(tib, 1))
+				return fmt.Sprintf("%s GiB (%s TiB)", FormatCommaFloat(val, 0), FormatCommaFloat(tib, 1))
 			}
 			if !showTiBParen {
-				return fmt.Sprintf("%s TiB", formatCommaFloat(tib, 1))
+				return fmt.Sprintf("%s TiB", FormatCommaFloat(tib, 1))
 			}
 		}
 		if math.Abs(val-math.RoundToEven(val)) < 1e-2 {
-			return fmt.Sprintf("%s GiB", formatCommaInt(int64(math.RoundToEven(val))))
+			return fmt.Sprintf("%s GiB", FormatCommaInt(int64(math.RoundToEven(val))))
 		}
-		return fmt.Sprintf("%s GiB", formatCommaFloat(val, 2))
+		return fmt.Sprintf("%s GiB", FormatCommaFloat(val, 2))
 	}
 	if resourceName == "cpu" {
 		if math.Abs(val-math.RoundToEven(val)) < 1e-2 {
-			return fmt.Sprintf("%s cores", formatCommaInt(int64(math.RoundToEven(val))))
+			return fmt.Sprintf("%s cores", FormatCommaInt(int64(math.RoundToEven(val))))
 		}
-		return fmt.Sprintf("%s cores", formatCommaFloat(val, 2))
+		return fmt.Sprintf("%s cores", FormatCommaFloat(val, 2))
 	}
 	if math.Abs(val-math.RoundToEven(val)) < 1e-2 {
-		return formatCommaInt(int64(math.RoundToEven(val)))
+		return FormatCommaInt(int64(math.RoundToEven(val)))
 	}
-	return formatCommaFloat(val, 2)
+	return FormatCommaFloat(val, 2)
 }
 
 // FormatCompactSI formats val using compact B/M/k suffixes.

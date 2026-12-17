@@ -15,7 +15,6 @@
 package runner
 
 import (
-	"container/heap"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -446,17 +445,17 @@ func (s *singleClusterReplayState) drainDueInfraEvents(
 	stopRequested *bool,
 ) (bool, error) {
 	var dueInfra []ScheduledInfraEvent
-	for len(s.infHeap) > 0 && s.infHeap[0].TargetWallOffsetSec <= nowElBound {
-		dueInfra = append(dueInfra, heap.Pop(&s.infHeap).(ScheduledInfraEvent))
+	for s.infHeap.Len() > 0 && s.infHeap.Peek().TargetWallOffsetSec <= nowElBound {
+		dueInfra = append(dueInfra, s.infHeap.PopItem())
 	}
 	if includeDeferred {
 		if forceDeferred {
-			for len(s.deferredQueueDeletes) > 0 {
-				dueInfra = append(dueInfra, heap.Pop(&s.deferredQueueDeletes).(ScheduledInfraEvent))
+			for s.deferredQueueDeletes.Len() > 0 {
+				dueInfra = append(dueInfra, s.deferredQueueDeletes.PopItem())
 			}
 		} else {
-			for len(s.deferredQueueDeletes) > 0 && s.deferredQueueDeletes[0].TargetWallOffsetSec <= nowElBound {
-				dueInfra = append(dueInfra, heap.Pop(&s.deferredQueueDeletes).(ScheduledInfraEvent))
+			for s.deferredQueueDeletes.Len() > 0 && s.deferredQueueDeletes.Peek().TargetWallOffsetSec <= nowElBound {
+				dueInfra = append(dueInfra, s.deferredQueueDeletes.PopItem())
 			}
 		}
 	}
@@ -475,7 +474,7 @@ func (s *singleClusterReplayState) drainDueInfraEvents(
 		subNonCancel = append(subNonCancel, v)
 	}
 	deps := &InfraEventDeps{
-		EventHeap:                s.evHeap,
+		EventHeap:                s.evHeap.Items(),
 		CancelledUnsubmittedKeys: s.cancelledUnsubmitted,
 		ActiveInitialWLs:         activeInitWLs,
 		LQToCQ:                   s.lqToCQ,
@@ -507,38 +506,10 @@ func (s *singleClusterReplayState) drainDueInfraEvents(
 				}
 			}
 			ie.TargetWallOffsetSec = nowEl + math.Max(1.0, s.pollIntervalSec)
-			heap.Push(&s.deferredQueueDeletes, ie)
-		} else if ie.ObjectKind == "Node" && ie.Name != "" {
-			if reason == "not_found" {
-				delete(s.liveNodeAlloc, ie.Name)
-			} else if ie.EventType == "Deleted" {
-				if _, existed := s.liveNodeAlloc[ie.Name]; existed {
-					delete(s.liveNodeAlloc, ie.Name)
-					s.recordNodeCapacitySnapshot(float64(time.Now().UnixNano()) / 1e9)
-				}
-			} else if ie.Manifest != nil {
-				_, exists := s.liveNodeAlloc[ie.Name]
-				if ie.EventType == "New" || (ie.EventType == "Update" && ie.HasExplicitCapacity && exists) {
-					newAlloc := ExtractNodeAlloc(ie.Manifest)
-					if len(newAlloc) > 0 && !floatMapEqual(newAlloc, s.liveNodeAlloc[ie.Name]) {
-						s.liveNodeAlloc[ie.Name] = newAlloc
-						s.recordNodeCapacitySnapshot(float64(time.Now().UnixNano()) / 1e9)
-					}
-				}
-			}
+			s.deferredQueueDeletes.PushItem(ie)
+		} else if applyNodeInfraCapacityUpdate(s.liveNodeAlloc, nil, ie, reason, true) {
+			s.recordNodeCapacitySnapshot(float64(time.Now().UnixNano()) / 1e9)
 		}
 	}
 	return true, nil
-}
-
-func floatMapEqual(a, b map[string]float64) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, va := range a {
-		if vb, ok := b[k]; !ok || va != vb {
-			return false
-		}
-	}
-	return true
 }

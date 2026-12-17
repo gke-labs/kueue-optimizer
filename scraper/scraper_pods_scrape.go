@@ -29,9 +29,9 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 )
 
-func (s *Scraper) ensurePodDeploymentOwnership(ctx context.Context, pod *corev1.Pod) {
+func (s *Scraper) resolvePodDeploymentOwnerFromPod(ctx context.Context, pod *corev1.Pod, jobUID string, cacheStandalone bool) (string, string) {
 	if pod == nil || s.kubeClient == nil {
-		return
+		return "", ""
 	}
 	if ctx == nil {
 		ctx = s.baseCtx()
@@ -47,26 +47,37 @@ func (s *Scraper) ensurePodDeploymentOwnership(ctx context.Context, pod *corev1.
 			rsOwner = ref.Name
 		}
 	}
-	if depOwner == "" && rsOwner == "" {
-		return
+	if depOwner == "" && rsOwner == "" && !cacheStandalone {
+		return "", ""
 	}
 	rsKey := pod.Namespace + "/" + rsOwner
 	s.mu.Lock()
-	if s.podToDeployment[podKey] != "" || s.nonDeploymentPods[podKey] {
+	if dep := s.podToDeployment[podKey]; dep != "" {
+		depUID := s.podToDeploymentUID[podKey]
+		if depUID == "" && jobUID != "" {
+			depUID = jobUID
+		}
 		s.mu.Unlock()
-		return
+		return dep, depUID
+	}
+	if s.nonDeploymentPods[podKey] {
+		s.mu.Unlock()
+		return "", ""
 	}
 	if depOwner == "" && rsOwner != "" {
 		if s.nonDeploymentReplicaSets[rsKey] {
 			s.setPodReplicaSetLocked(podKey, pod.Namespace, rsOwner)
 			s.nonDeploymentPods[podKey] = true
 			s.mu.Unlock()
-			return
+			return "", ""
 		}
 		depOwner = s.replicaSetToDeployment[rsKey]
 		depOwnerUID = s.replicaSetToDeploymentUID[rsKey]
 	}
 	if depOwner != "" {
+		if depOwnerUID == "" && jobUID != "" {
+			depOwnerUID = jobUID
+		}
 		if depOwnerUID == "" || s.deletedDeploymentUIDs[depOwnerUID] == "" {
 			if rsOwner != "" {
 				s.setReplicaSetDeploymentLocked(rsKey, pod.Namespace, rsOwner, depOwner, depOwnerUID)
@@ -78,12 +89,21 @@ func (s *Scraper) ensurePodDeploymentOwnership(ctx context.Context, pod *corev1.
 			}
 		}
 		s.mu.Unlock()
-		return
+		return depOwner, depOwnerUID
+	}
+	if rsOwner == "" {
+		s.nonDeploymentPods[podKey] = true
+		s.mu.Unlock()
+		return "", ""
 	}
 	s.mu.Unlock()
 
-	getCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
+	getCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		getCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+	}
 	rs, rsErr := s.kubeClient.AppsV1().ReplicaSets(pod.Namespace).Get(getCtx, rsOwner, metav1.GetOptions{})
 	if rsErr == nil && rs != nil {
 		for _, ref := range rs.OwnerReferences {
@@ -99,32 +119,99 @@ func (s *Scraper) ensurePodDeploymentOwnership(ctx context.Context, pod *corev1.
 		if pth := pod.Labels["pod-template-hash"]; pth != "" && strings.HasSuffix(rsOwner, "-"+pth) {
 			candDep := strings.TrimSuffix(rsOwner, "-"+pth)
 			wfKey := "Deployment/" + pod.Namespace + "/" + candDep
-			if _, tracked := s.workflowStates[wfKey]; tracked || s.deploymentWlStates[wfKey] != nil {
-				depOwner = candDep
-				depOwnerUID = s.activeDeploymentUID[wfKey]
+			activeUID := s.activeDeploymentUID[wfKey]
+			uidConflict := jobUID != "" && (s.deletedDeploymentUIDs[jobUID] != "" || (activeUID != "" && jobUID != activeUID))
+			if !uidConflict {
+				if _, tracked := s.workflowStates[wfKey]; tracked || s.deploymentWlStates[wfKey] != nil {
+					depOwner = candDep
+					if jobUID != "" {
+						depOwnerUID = jobUID
+					} else {
+						depOwnerUID = activeUID
+					}
+				}
 			}
 		}
 	}
-	if rsOwner != "" {
-		s.setPodReplicaSetLocked(podKey, pod.Namespace, rsOwner)
+	if depOwner != "" && depOwnerUID == "" && jobUID != "" {
+		depOwnerUID = jobUID
 	}
+	s.setPodReplicaSetLocked(podKey, pod.Namespace, rsOwner)
 	if depOwner != "" {
 		if depOwnerUID == "" || s.deletedDeploymentUIDs[depOwnerUID] == "" {
-			if rsOwner != "" {
-				s.setReplicaSetDeploymentLocked(rsKey, pod.Namespace, rsOwner, depOwner, depOwnerUID)
-			}
+			s.setReplicaSetDeploymentLocked(rsKey, pod.Namespace, rsOwner, depOwner, depOwnerUID)
 			s.podToDeployment[podKey] = depOwner
 			if depOwnerUID != "" {
 				s.podToDeploymentUID[podKey] = depOwnerUID
 			}
 		}
-	} else if rsOwner == "" || rsErr == nil || apierrors.IsForbidden(rsErr) {
-		if rsOwner != "" && (rsErr == nil || apierrors.IsForbidden(rsErr)) {
-			s.nonDeploymentReplicaSets[rsKey] = true
-		}
+	} else if rsErr == nil || apierrors.IsForbidden(rsErr) {
+		s.nonDeploymentReplicaSets[rsKey] = true
 		s.nonDeploymentPods[podKey] = true
 	}
 	s.mu.Unlock()
+	return depOwner, depOwnerUID
+}
+
+func (s *Scraper) ensurePodDeploymentOwnership(ctx context.Context, pod *corev1.Pod) {
+	_, _ = s.resolvePodDeploymentOwnerFromPod(ctx, pod, "", false)
+}
+
+func (s *Scraper) closeReplacedPodIncarnationLocked(key string, st *trackedPodState, replacement *corev1.Pod, now time.Time) InfraEvent {
+	delPayload := st.lastPayload
+	t := metav1.NewTime(now.UTC())
+	delPayload.DeletionTime = &t
+	delete(s.podStates, key)
+	s.cleanupPodOwnershipLocked(key)
+	s.indexPodDeploymentOwnershipLocked(replacement)
+	return s.newInfraEvent(now, EventDeleted, delPayload)
+}
+
+func (s *Scraper) buildTerminalPodEventsLocked(
+	pod *corev1.Pod,
+	st *trackedPodState,
+	pm precomputedPodMetrics,
+	eventTime time.Time,
+) []InfraEvent {
+	endTime := ExtractPodEndTime(pod, eventTime)
+	if endTime.Before(st.firstNoticeTime) {
+		endTime = st.firstNoticeTime
+	}
+	linkage := s.resolvePodWorkloadLinkageLocked(pod)
+	var evs []InfraEvent
+	if !st.emittedNew {
+		newPayload := st.lastPayload
+		if newPayload.Name == "" {
+			newPayload = buildScrapedPodPayloadPrecomputed(pod, pm, st.firstNoticeTime, nil, linkage, s.hasher)
+		}
+		st.emittedNew = true
+		st.lastPayload = newPayload
+		evs = append(evs, s.newInfraEvent(st.firstNoticeTime, EventNew, newPayload))
+	}
+	delPayload := buildScrapedPodPayloadPrecomputed(pod, pm, st.firstNoticeTime, &endTime, linkage, s.hasher)
+	if delPayload.Placement == "" && st.lastPayload.Placement != "" {
+		delPayload.Placement = st.lastPayload.Placement
+	}
+	if delPayload.SchedulingTime == nil && st.lastPayload.SchedulingTime != nil {
+		delPayload.SchedulingTime = st.lastPayload.SchedulingTime
+	}
+	mergePreservedPodLinkage(&delPayload, st.lastPayload)
+	evs = append(evs, s.newInfraEvent(eventTime, EventDeleted, delPayload))
+	return evs
+}
+
+func (s *Scraper) markPodStateTerminalLocked(key string, st *trackedPodState, pod *corev1.Pod, at time.Time, minRV uint64) {
+	if pod.UID != "" {
+		st.uid = string(pod.UID)
+	}
+	st.deleted = true
+	st.deletedAt = at
+	st.lastEventTime = at
+	if rv := max(parseResourceVersion(pod.ResourceVersion), minRV); rv > st.lastRV {
+		st.lastRV = rv
+	}
+	st.lastPayload = ScrapedPodPayload{}
+	s.cleanupPodOwnershipLocked(key)
 }
 
 func (s *Scraper) scrapeScheduledAndRunningPods(ctx context.Context, now time.Time) {
@@ -261,13 +348,7 @@ func (s *Scraper) scrapeScheduledAndRunningPodsWithSnapshot(ctx context.Context,
 				} else if st.emittedNew && st.uid != "" && podUID != "" && podUID != st.uid {
 					// Same-name Pod was replaced by a different UID during a watch gap:
 					// emit Deleted for the old incarnation before recording New for the new one.
-					delPayload := st.lastPayload
-					t := metav1.NewTime(now.UTC())
-					delPayload.DeletionTime = &t
-					events = append(events, s.newInfraEvent(now, EventDeleted, delPayload))
-					delete(s.podStates, key)
-					s.cleanupPodOwnershipLocked(key)
-					s.indexPodDeploymentOwnershipLocked(pod)
+					events = append(events, s.closeReplacedPodIncarnationLocked(key, st, pod, now))
 				}
 			}
 			presentActive[key] = true
@@ -327,39 +408,12 @@ func (s *Scraper) scrapeScheduledAndRunningPodsWithSnapshot(ctx context.Context,
 			if delEventTime.Before(st.firstNoticeTime) {
 				delEventTime = st.firstNoticeTime
 			}
-			endTime := delEventTime
-			var delPayload ScrapedPodPayload
 			if termPod, ok := terminalPods[k]; ok {
-				endTime = ExtractPodEndTime(termPod, delEventTime)
-				if endTime.Before(st.firstNoticeTime) {
-					endTime = st.firstNoticeTime
-				}
-				linkage := s.resolvePodWorkloadLinkageLocked(termPod)
-				delPayload = buildScrapedPodPayloadPrecomputed(termPod, precomputed[k], st.firstNoticeTime, &endTime, linkage, s.hasher)
-				if delPayload.Placement == "" && st.lastPayload.Placement != "" {
-					delPayload.Placement = st.lastPayload.Placement
-				}
-				if delPayload.SchedulingTime == nil && st.lastPayload.SchedulingTime != nil {
-					delPayload.SchedulingTime = st.lastPayload.SchedulingTime
-				}
-				mergePreservedPodLinkage(&delPayload, st.lastPayload)
-				if termPod.UID != "" {
-					st.uid = string(termPod.UID)
-				}
-				st.deleted = true
-				st.deletedAt = delEventTime
-				st.lastEventTime = delEventTime
-				if termRV := parseResourceVersion(termPod.ResourceVersion); termRV > st.lastRV {
-					st.lastRV = termRV
-				}
-				if listRV > st.lastRV {
-					st.lastRV = listRV
-				}
-				st.lastPayload = ScrapedPodPayload{}
-				s.cleanupPodOwnershipLocked(k)
+				events = append(events, s.buildTerminalPodEventsLocked(termPod, st, precomputed[k], delEventTime)...)
+				s.markPodStateTerminalLocked(k, st, termPod, delEventTime, listRV)
 			} else {
-				delPayload = st.lastPayload
-				t := metav1.NewTime(endTime.UTC())
+				delPayload := st.lastPayload
+				t := metav1.NewTime(delEventTime.UTC())
 				delPayload.DeletionTime = &t
 				s.deletedPods[k] = podDeletionTombstone{
 					uid:       st.uid,
@@ -368,13 +422,13 @@ func (s *Scraper) scrapeScheduledAndRunningPodsWithSnapshot(ctx context.Context,
 				}
 				delete(s.podStates, k)
 				s.cleanupPodOwnershipLocked(k)
+				events = append(events, s.newInfraEvent(delEventTime, EventDeleted, delPayload))
 			}
 			if st.uid != "" {
 				s.deletedPodUIDs[st.uid] = delEventTime
 			} else {
 				s.deletedPodUIDs[k] = delEventTime
 			}
-			events = append(events, s.newInfraEvent(delEventTime, EventDeleted, delPayload))
 		}
 	}
 	s.maybePruneTombstonesLocked(now, len(s.deletedPods))

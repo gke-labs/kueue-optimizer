@@ -22,6 +22,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const (
@@ -56,9 +58,8 @@ func (c *ChamberClient) WaitForCRDs(ctx context.Context, requiredCRDs []string, 
 		if err == nil {
 			established := make(map[string]struct{}, len(items))
 			for _, item := range items {
-				meta, _ := item["metadata"].(map[string]any)
-				name := stringFromAny(meta["name"])
-				if hasConditionStatus(item, "Established", "True") {
+				name := schema.MetaName(item)
+				if schema.HasConditionTrue(item, "Established") {
 					established[name] = struct{}{}
 				}
 			}
@@ -70,7 +71,7 @@ func (c *ChamberClient) WaitForCRDs(ctx context.Context, requiredCRDs []string, 
 		if time.Now().After(deadline) {
 			break
 		}
-		if err := sleepWithContext(ctx, step); err != nil {
+		if err := schema.SleepContext(ctx, step); err != nil {
 			return err
 		}
 	}
@@ -116,18 +117,17 @@ func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Contex
 			return fmt.Errorf("decode %s: %w", target.path, err)
 		}
 
-		webhooks, ok := asAnySlice(obj["webhooks"])
-		if !ok || len(webhooks) == 0 {
+		webhooks := schema.AsSlice(obj["webhooks"])
+		if len(webhooks) == 0 {
 			continue
 		}
 
 		changed := patchWebhookSelectors(target.kind, webhooks, excludedNamespaces)
 		if changed {
-			meta, _ := obj["metadata"].(map[string]any)
 			patchDoc := map[string]any{
 				"apiVersion": "admissionregistration.k8s.io/v1",
 				"kind":       target.kind,
-				"metadata":   map[string]any{"name": stringFromAny(meta["name"])},
+				"metadata":   map[string]any{"name": schema.MetaName(obj)},
 				"webhooks":   webhooks,
 			}
 			if err := c.SSAApplyDoc(ctx, patchDoc, ""); err != nil {
@@ -149,15 +149,15 @@ func patchWebhookSelectors(kind string, webhooks []any, excludedNamespaces []str
 		if !ok || nsSel == nil {
 			continue
 		}
-		exprs, _ := asAnySlice(nsSel["matchExpressions"])
+		exprs := schema.AsSlice(nsSel["matchExpressions"])
 		var nameExpr, exclLabelExpr map[string]any
 		for _, rawEx := range exprs {
 			ex, ok := rawEx.(map[string]any)
 			if !ok {
 				continue
 			}
-			key := stringFromAny(ex["key"])
-			op := stringFromAny(ex["operator"])
+			key := schema.AsString(ex["key"])
+			op := schema.AsString(ex["operator"])
 			if key == "kubernetes.io/metadata.name" && op == "NotIn" {
 				nameExpr = ex
 			} else if key == kueueExcludeLabelKey && op == "NotIn" {
@@ -166,10 +166,10 @@ func patchWebhookSelectors(kind string, webhooks []any, excludedNamespaces []str
 		}
 
 		if nameExpr != nil {
-			vals, _ := asAnySlice(nameExpr["values"])
+			vals := schema.AsSlice(nameExpr["values"])
 			existing := make(map[string]struct{}, len(vals))
 			for _, v := range vals {
-				existing[stringFromAny(v)] = struct{}{}
+				existing[schema.AnyToString(v)] = struct{}{}
 			}
 			for _, nsName := range excludedNamespaces {
 				if nsName == "" {
@@ -194,17 +194,13 @@ func patchWebhookSelectors(kind string, webhooks []any, excludedNamespaces []str
 		}
 		nsSel["matchExpressions"] = exprs
 
-		if kind == "MutatingWebhookConfiguration" && stringFromAny(wh["name"]) == "mpod.kb.io" {
-			objSel, ok := wh["objectSelector"].(map[string]any)
-			if !ok || objSel == nil {
-				objSel = map[string]any{}
-				wh["objectSelector"] = objSel
-			}
-			objExprs, _ := asAnySlice(objSel["matchExpressions"])
+		if kind == "MutatingWebhookConfiguration" && schema.AsString(wh["name"]) == "mpod.kb.io" {
+			objSel := schema.EnsureMap(wh, "objectSelector")
+			objExprs := schema.AsSlice(objSel["matchExpressions"])
 			hasInitialPodExcl := false
 			for _, rawEx := range objExprs {
 				ex, ok := rawEx.(map[string]any)
-				if ok && stringFromAny(ex["key"]) == initialPodSelectorKey && stringFromAny(ex["operator"]) == "NotIn" {
+				if ok && schema.AsString(ex["key"]) == initialPodSelectorKey && schema.AsString(ex["operator"]) == "NotIn" {
 					hasInitialPodExcl = true
 					break
 				}
@@ -264,9 +260,8 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 
 	var nsDocs, prereqDocs, cqLQDocs []map[string]any
 	for _, doc := range queueDocs {
-		kind := stringFromAny(doc["kind"])
-		meta, _ := doc["metadata"].(map[string]any)
-		name := strings.TrimSpace(stringFromAny(meta["name"]))
+		kind := schema.AsString(doc["kind"])
+		name := strings.TrimSpace(schema.MetaName(doc))
 		switch kind {
 		case "Namespace":
 			nsDocs = append(nsDocs, doc)
@@ -278,7 +273,7 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 		case "LocalQueue":
 			cqLQDocs = append(cqLQDocs, doc)
 			if name != "" {
-				ns := strings.TrimSpace(stringFromAny(meta["namespace"]))
+				ns := strings.TrimSpace(schema.MetaNamespace(doc))
 				if ns == "" {
 					ns = defaultNS
 				}
@@ -315,10 +310,9 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 			lastCQs = make(map[string]map[string]any, len(cqItems))
 			activeCQs := make(map[string]struct{}, len(cqItems))
 			for _, it := range cqItems {
-				meta, _ := it["metadata"].(map[string]any)
-				name := stringFromAny(meta["name"])
+				name := schema.MetaName(it)
 				lastCQs[name] = it
-				if hasConditionStatus(it, "Active", "True") {
+				if schema.HasConditionTrue(it, "Active") {
 					activeCQs[name] = struct{}{}
 				}
 			}
@@ -326,14 +320,13 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 			lastLQs = make(map[[2]string]map[string]any, len(lqItems))
 			activeLQs := make(map[[2]string]struct{}, len(lqItems))
 			for _, it := range lqItems {
-				meta, _ := it["metadata"].(map[string]any)
-				ns := stringFromAny(meta["namespace"])
+				ns := schema.MetaNamespace(it)
 				if ns == "" {
 					ns = "default"
 				}
-				key := [2]string{ns, stringFromAny(meta["name"])}
+				key := [2]string{ns, schema.MetaName(it)}
 				lastLQs[key] = it
-				if hasConditionStatus(it, "Active", "True") {
+				if schema.HasConditionTrue(it, "Active") {
 					activeLQs[key] = struct{}{}
 				}
 			}
@@ -346,22 +339,22 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 		if time.Now().After(deadline) {
 			break
 		}
-		if err := sleepWithContext(ctx, step); err != nil {
+		if err := schema.SleepContext(ctx, step); err != nil {
 			return err
 		}
 	}
 
 	var diagParts []string
-	for _, name := range sortedMapKeys(cqNames) {
+	for _, name := range schema.SortedKeys(cqNames) {
 		obj := lastCQs[name]
-		if !hasConditionStatus(obj, "Active", "True") {
-			diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: %s", name, activeConditionDiag(obj)))
+		if !schema.HasConditionTrue(obj, "Active") {
+			diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: %s", name, schema.SummarizeObjectCondition(obj, "Active")))
 		}
 	}
-	for _, key := range sortedPairKeys(lqKeys) {
+	for _, key := range sortedPairKeysMap(lqKeys) {
 		obj := lastLQs[key]
-		if !hasConditionStatus(obj, "Active", "True") {
-			diagParts = append(diagParts, fmt.Sprintf("LocalQueue/%s/%s: %s", key[0], key[1], activeConditionDiag(obj)))
+		if !schema.HasConditionTrue(obj, "Active") {
+			diagParts = append(diagParts, fmt.Sprintf("LocalQueue/%s/%s: %s", key[0], key[1], schema.SummarizeObjectCondition(obj, "Active")))
 		}
 	}
 	suffix := ""
@@ -376,40 +369,4 @@ func (c *ChamberClient) effectivePollInterval(fallback time.Duration) time.Durat
 		return c.pollInterval
 	}
 	return fallback
-}
-
-func hasConditionStatus(obj map[string]any, condType, wantStatus string) bool {
-	if obj == nil {
-		return false
-	}
-	st := mapOrNil(obj["status"])
-	conds, _ := asAnySlice(st["conditions"])
-	for _, rawC := range conds {
-		cm, ok := rawC.(map[string]any)
-		if ok && stringFromAny(cm["type"]) == condType && stringFromAny(cm["status"]) == wantStatus {
-			return true
-		}
-	}
-	return false
-}
-
-func activeConditionDiag(obj map[string]any) string {
-	if obj == nil {
-		return "missing"
-	}
-	st := mapOrNil(obj["status"])
-	conds, _ := asAnySlice(st["conditions"])
-	for _, rawC := range conds {
-		cm, ok := rawC.(map[string]any)
-		if ok && stringFromAny(cm["type"]) == "Active" {
-			reason := stringFromAny(cm["reason"])
-			msg := stringFromAny(cm["message"])
-			out := fmt.Sprintf("status=%s, reason=%s", stringFromAny(cm["status"]), reason)
-			if msg != "" {
-				out += ", message=" + msg
-			}
-			return out
-		}
-	}
-	return "Active condition not yet reported"
 }

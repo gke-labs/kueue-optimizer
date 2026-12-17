@@ -21,7 +21,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -47,26 +46,10 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 		}
 	}
 
-	m.mu.Lock()
-	deployTmp := m.tmpDeployDir
-	if deployTmp == "" {
-		d, err := os.MkdirTemp("", "kueue-optimizer-chamber-deploy-")
-		if err != nil {
-			m.mu.Unlock()
-			return "", fmt.Errorf("create temp deploy dir: %w", err)
-		}
-		deployTmp = d
-		m.tmpDeployDir = d
-	} else if _, err := os.Stat(deployTmp); err != nil {
-		d, err := os.MkdirTemp("", "kueue-optimizer-chamber-deploy-")
-		if err != nil {
-			m.mu.Unlock()
-			return "", fmt.Errorf("recreate temp deploy dir: %w", err)
-		}
-		deployTmp = d
-		m.tmpDeployDir = d
+	deployTmp, err := m.ensureTempDir(&m.tmpDeployDir, "kueue-optimizer-chamber-deploy-", "deploy")
+	if err != nil {
+		return "", err
 	}
-	m.mu.Unlock()
 
 	baseDst := filepath.Join(deployTmp, "base")
 	_ = os.RemoveAll(baseDst)
@@ -430,7 +413,7 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 		// Apply Namespace docs first, then remaining manifests.
 		var nsDocs, restDocs []map[string]any
 		for _, d := range ordered {
-			if strVal(d["kind"]) == "Namespace" {
+			if schema.AsString(d["kind"]) == "Namespace" {
 				nsDocs = append(nsDocs, d)
 			} else {
 				restDocs = append(restDocs, d)
@@ -459,9 +442,9 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 			lastACMap = make(map[string]map[string]any, len(items))
 			active := map[string]bool{}
 			for _, it := range items {
-				name := strVal(mapVal(it["metadata"])["name"])
+				name := schema.MetaName(it)
 				lastACMap[name] = it
-				if ok, _ := summarizeObjectCondition(it, "Active"); ok {
+				if schema.HasConditionTrue(it, "Active") {
 					active[name] = true
 				}
 			}
@@ -489,26 +472,16 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 		if m.pollInterval > 0 && m.pollInterval < step {
 			step = m.pollInterval
 		}
-		timer := time.NewTimer(step)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if err := schema.SleepContext(ctx, step); err != nil {
+			return err
 		}
 	}
 
 	sortedACs := slices.Clone(allACNames)
-	sort.Strings(sortedACs)
+	slices.Sort(sortedACs)
 	diagParts := make([]string, 0, len(sortedACs))
 	for _, acName := range sortedACs {
-		obj := lastACMap[acName]
-		if obj == nil {
-			diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: missing", acName))
-			continue
-		}
-		_, detail := summarizeObjectCondition(obj, "Active")
-		diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: %s", acName, detail))
+		diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: %s", acName, schema.SummarizeObjectCondition(lastACMap[acName], "Active")))
 	}
 	return fmt.Errorf("timed out waiting for extension AdmissionCheck(s) to become Active: %s", strings.Join(diagParts, "; "))
 }

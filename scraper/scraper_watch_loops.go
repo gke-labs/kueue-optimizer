@@ -138,13 +138,8 @@ func watchWorkflowResourceLoop[T any, PT ptrMetaObj[T]](
 
 func (s *Scraper) relistPodsAt(ctx context.Context, relistNow time.Time) (string, error) {
 	listStartedAt := relistNow
-	items, rv, err := listAndSort[corev1.Pod, *corev1.Pod](ctx, "Pods for watch relist", func(ctx context.Context) ([]corev1.Pod, string, error) {
-		list, err := s.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return nil, "", err
-		}
-		return list.Items, list.ResourceVersion, nil
-	})
+	items, rv, err := listAndSort[corev1.Pod, *corev1.Pod](ctx, "Pods for watch relist",
+		adaptList(s.kubeClient.CoreV1().Pods("").List, func(l *corev1.PodList) ([]corev1.Pod, string) { return l.Items, l.ResourceVersion }))
 	if err != nil {
 		return "", err
 	}
@@ -195,15 +190,9 @@ func (s *Scraper) watchJobsLoop(ctx context.Context, initialRV string, onReady f
 	}
 	jobs := s.kubeClient.BatchV1().Jobs("")
 	watchWorkflowResourceLoop(s, ctx, initialRV, onReady, workflowWatchSpec[batchv1.Job, *batchv1.Job]{
-		kind:      "Job",
-		listLabel: "Jobs",
-		list: func(ctx context.Context) ([]batchv1.Job, string, error) {
-			l, err := jobs.List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return nil, "", err
-			}
-			return l.Items, l.ResourceVersion, nil
-		},
+		kind:        "Job",
+		listLabel:   "Jobs",
+		list:        adaptList(jobs.List, func(l *batchv1.JobList) ([]batchv1.Job, string) { return l.Items, l.ResourceVersion }),
 		watch:       jobs.Watch,
 		handleEvent: s.handleJobWatchEventAt,
 	})
@@ -217,14 +206,8 @@ func (s *Scraper) watchDeploymentsLoop(ctx context.Context, initialRV string, on
 	watchWorkflowResourceLoop(s, ctx, initialRV, onReady, workflowWatchSpec[appsv1.Deployment, *appsv1.Deployment]{
 		kind:      "Deployment",
 		listLabel: "Deployments",
-		list: func(ctx context.Context) ([]appsv1.Deployment, string, error) {
-			l, err := deploys.List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return nil, "", err
-			}
-			return l.Items, l.ResourceVersion, nil
-		},
-		watch: deploys.Watch,
+		list:      adaptList(deploys.List, func(l *appsv1.DeploymentList) ([]appsv1.Deployment, string) { return l.Items, l.ResourceVersion }),
+		watch:     deploys.Watch,
 		handleEvent: func(et watch.EventType, d *appsv1.Deployment, now time.Time, _ bool) {
 			s.handleDeploymentWatchEventAt(et, d, now)
 		},
@@ -239,14 +222,8 @@ func (s *Scraper) watchReplicaSetsLoop(ctx context.Context, initialRV string, on
 	watchWorkflowResourceLoop(s, ctx, initialRV, onReady, workflowWatchSpec[appsv1.ReplicaSet, *appsv1.ReplicaSet]{
 		kind:      "ReplicaSet",
 		listLabel: "ReplicaSets",
-		list: func(ctx context.Context) ([]appsv1.ReplicaSet, string, error) {
-			l, err := rss.List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return nil, "", err
-			}
-			return l.Items, l.ResourceVersion, nil
-		},
-		watch: rss.Watch,
+		list:      adaptList(rss.List, func(l *appsv1.ReplicaSetList) ([]appsv1.ReplicaSet, string) { return l.Items, l.ResourceVersion }),
+		watch:     rss.Watch,
 		presentKey: func(rs *appsv1.ReplicaSet) string {
 			return rs.Namespace + "/" + rs.Name
 		},
@@ -267,13 +244,9 @@ func (s *Scraper) watchJobSetsLoop(ctx context.Context, initialRV string, onRead
 	watchWorkflowResourceLoop(s, ctx, initialRV, onReady, workflowWatchSpec[jobsetv1alpha2.JobSet, *jobsetv1alpha2.JobSet]{
 		kind:      "JobSet",
 		listLabel: "JobSets",
-		list: func(ctx context.Context) ([]jobsetv1alpha2.JobSet, string, error) {
-			l, err := jobSets.List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return nil, "", err
-			}
-			return l.Items, l.ResourceVersion, nil
-		},
+		list: adaptList(jobSets.List, func(l *jobsetv1alpha2.JobSetList) ([]jobsetv1alpha2.JobSet, string) {
+			return l.Items, l.ResourceVersion
+		}),
 		watch:       jobSets.Watch,
 		handleEvent: s.handleJobSetWatchEventAt,
 	})
@@ -287,13 +260,9 @@ func (s *Scraper) watchWorkloadsLoop(ctx context.Context, initialRV string, onRe
 	watchWorkflowResourceLoop(s, ctx, initialRV, onReady, workflowWatchSpec[kueuev1beta2.Workload, *kueuev1beta2.Workload]{
 		kind:      "Workload",
 		listLabel: "Kueue Workloads",
-		list: func(ctx context.Context) ([]kueuev1beta2.Workload, string, error) {
-			l, err := workloads.List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return nil, "", err
-			}
-			return l.Items, l.ResourceVersion, nil
-		},
+		list: adaptList(workloads.List, func(l *kueuev1beta2.WorkloadList) ([]kueuev1beta2.Workload, string) {
+			return l.Items, l.ResourceVersion
+		}),
 		watch: workloads.Watch,
 		presentKey: func(wl *kueuev1beta2.Workload) string {
 			return wl.Namespace + "/" + wl.Name
@@ -317,13 +286,9 @@ func (s *Scraper) watchDynamicResourceLoop(
 	res := s.dynamicClient.Resource(gvr).Namespace(metav1.NamespaceAll)
 	watchWorkflowResourceLoop(s, ctx, initialRV, onReady, workflowWatchSpec[unstructured.Unstructured, *unstructured.Unstructured]{
 		kind: kindName,
-		list: func(ctx context.Context) ([]unstructured.Unstructured, string, error) {
-			l, err := res.List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return nil, "", err
-			}
-			return l.Items, l.GetResourceVersion(), nil
-		},
+		list: adaptList(res.List, func(l *unstructured.UnstructuredList) ([]unstructured.Unstructured, string) {
+			return l.Items, l.GetResourceVersion()
+		}),
 		watch:       res.Watch,
 		handleEvent: handler,
 	})

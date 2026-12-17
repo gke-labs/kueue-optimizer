@@ -194,12 +194,8 @@ func printOutlineQueuesSection(w io.Writer, cqDocs, lqDocs, rfDocs, topoDocs, co
 	if len(topoDocs) > 0 {
 		var parts []string
 		for _, t := range topoDocs {
-			tName := firstNonEmpty(asString(asMap(t["metadata"])["name"]), "?")
-			var lvs []string
-			for _, lv := range asSlice(asMap(t["spec"])["levels"]) {
-				lvs = append(lvs, asString(asMap(lv)["nodeLabel"]))
-			}
-			parts = append(parts, fmt.Sprintf("%s[levels=%s]", tName, strings.Join(lvs, "->")))
+			tName := firstNonEmpty(schema.MetaName(t), "?")
+			parts = append(parts, fmt.Sprintf("%s[levels=%s]", tName, strings.Join(extractTopologyLevels(t), "->")))
 		}
 		fmt.Fprintf(w, "      Topologies            : %s\n", strings.Join(parts, ", "))
 	}
@@ -351,7 +347,7 @@ func PrintDryRunOutput(
 	dryRunLimit int,
 ) {
 	PrintScenarioOutline(w, bundle, outlineOpts)
-	announceAutoScrape(w, scrapeInterval, autoScrapePlannedSec)
+	announceAutoScrape(w, scrapeInterval, autoScrapePlannedSec, false)
 
 	limit := dryRunLimit
 	sliceEnd := func(total int) int {
@@ -448,12 +444,16 @@ func PrintDryRunOutput(
 	fmt.Fprint(w, schema.DocsToPrettyYAML(wfDocs))
 }
 
-func announceAutoScrape(w io.Writer, scrapeInterval string, plannedSec *float64) {
-	if plannedSec == nil {
+func announceAutoScrape(w io.Writer, scrapeInterval string, plannedSec *float64, isMultiKueue bool) {
+	if plannedSec == nil || w == nil {
 		return
 	}
+	replayDesc := "the replay"
+	if isMultiKueue {
+		replayDesc = "the MultiKueue replay"
+	}
 	fmt.Fprintf(w,
-		"==> Prometheus scrape interval: %s (auto-selected: the replay is planned to last %.0fs, which is at most %.0fs; pass --scrape-interval to override)\n",
-		scrapeInterval, *plannedSec, ShortRunMaxPlannedSec,
+		"==> Prometheus scrape interval: %s (auto-selected: %s is planned to last %.0fs, which is at most %.0fs; pass --scrape-interval to override)\n",
+		scrapeInterval, replayDesc, *plannedSec, ShortRunMaxPlannedSec,
 	)
 }

@@ -17,7 +17,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,7 +25,6 @@ import (
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
@@ -35,79 +33,39 @@ import (
 
 func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) {
 	t0 := time.Date(2026, 8, 1, 9, 0, 0, 0, time.UTC)
-	tmpDir := t.TempDir()
 	dictDir := t.TempDir()
 	dictPath := filepath.Join(dictDir, "anon.dict")
 	readyPath := filepath.Join(dictDir, "scraper.ready")
 
 	fix := buildFullAnonymizationFixtures(t, t0)
-
-	infraLog, err := NewJSONEventLog(filepath.Join(tmpDir, "infra.json"))
-	if err != nil {
-		t.Fatalf("NewJSONEventLog infra: %v", err)
-	}
-	wfLog, err := NewJSONEventLog(filepath.Join(tmpDir, "workflows.json"))
-	if err != nil {
-		t.Fatalf("NewJSONEventLog workflows: %v", err)
-	}
-	execLog, err := NewJSONEventLog(filepath.Join(tmpDir, "execution-time.json"))
-	if err != nil {
-		t.Fatalf("NewJSONEventLog exec: %v", err)
-	}
-
 	saltSum := sha256.Sum256([]byte(fullAnonRawSharedSaltSeed))
-	cfg := Config{
+	scraper := newTestScraperWithJobSet(t, Config{
 		Interval:           40 * time.Millisecond,
 		HashNames:          true,
 		FullAnonymization:  true,
 		DictionaryFile:     dictPath,
 		ReadyFile:          readyPath,
 		HashSalt:           saltSum[:],
-		InfraFile:          filepath.Join(tmpDir, "infra.json"),
-		WorkflowsFile:      filepath.Join(tmpDir, "workflows.json"),
-		ExecutionTimeFile:  filepath.Join(tmpDir, "execution-time.json"),
 		DisableKueueConfig: true,
-	}
-	scraper := NewScraper(cfg, fix.kubeClient, fix.kueueClient, fix.jobsetClient, nil, infraLog, wfLog, execLog)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- scraper.Run(ctx) }()
+	}, fix.kubeClient, fix.kueueClient, fix.jobsetClient, nil)
 
-	deadline := time.Now().Add(5 * time.Second)
-	readySeen := false
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(readyPath); err == nil && scraper.infraLog.Count() >= 10 && scraper.workflowsLog.Count() >= 3 && scraper.execTimeLog.Count() >= 3 {
-			readySeen = true
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !readySeen {
-		t.Fatalf("timed out waiting for t0 readiness marker and initial logs")
-	}
+	stop := startScraperAndWaitReady(t, scraper)
+	waitFor(t, 5*time.Second, "t0 initial logs", func() bool {
+		return scraper.infraLog.Count() >= 10 && scraper.workflowsLog.Count() >= 3 && scraper.execTimeLog.Count() >= 3
+	})
 	t0DictBytes, err := os.ReadFile(dictPath)
 	if err != nil || !strings.Contains(string(t0DictBytes), fullAnonRawNSAlpha) {
 		t.Fatalf("expected t0 dictionary on disk right after ready marker, err=%v content=%q", err, string(t0DictBytes))
 	}
 
+	ctx := context.Background()
 	finishedJobWl := fix.jobWl.DeepCopy()
-	finishedJobWl.Status.Conditions = append(finishedJobWl.Status.Conditions, metav1.Condition{
-		Type:               kueuev1beta2.WorkloadFinished,
-		Status:             metav1.ConditionTrue,
-		Reason:             "Succeeded",
-		Message:            "job " + fullAnonRawJobName + " finished",
-		LastTransitionTime: metav1.NewTime(t0.Add(11 * time.Second)),
-	})
+	finishedJobWl.Status.Conditions = append(finishedJobWl.Status.Conditions,
+		wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, "Succeeded", t0.Add(11*time.Second), "job "+fullAnonRawJobName+" finished"))
 	if _, err := fix.kueueClient.KueueV1beta2().Workloads(fullAnonRawNSBeta).UpdateStatus(ctx, finishedJobWl, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("UpdateStatus finished fix.jobWl: %v", err)
 	}
-	deadlineFull := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadlineFull) {
-		if scraper.execTimeLog.Count() >= 4 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitFor(t, 3*time.Second, "execTimeLog count >= 4", func() bool { return scraper.execTimeLog.Count() >= 4 })
 
 	// Emit workflow Update & Deleted events for fix.jobObj (verifying Namespace/LocalQueueName anonymization on Update/Delete).
 	updJob := fix.jobObj.DeepCopy()
@@ -118,83 +76,53 @@ func TestFullAnonymizationScrapeConsistencyAndDictionaryRoundTrip(t *testing.T) 
 	}
 
 	// Create new post-t0 infra + workflow objects and assert mid-run dictionary append BEFORE shutdown.
-	postNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: fullAnonRawPostNS}}
-	postCQ := &kueuev1beta2.ClusterQueue{ObjectMeta: metav1.ObjectMeta{Name: fullAnonRawPostCQ}}
-	postLQ := &kueuev1beta2.LocalQueue{
-		ObjectMeta: metav1.ObjectMeta{Name: fullAnonRawPostLQ, Namespace: fullAnonRawPostNS},
-		Spec:       kueuev1beta2.LocalQueueSpec{ClusterQueue: kueuev1beta2.ClusterQueueReference(fullAnonRawPostCQ)},
-	}
-	postJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              fullAnonRawPostJob,
-			Namespace:         fullAnonRawPostNS,
-			CreationTimestamp: metav1.NewTime(t0.Add(15 * time.Second)),
-			Labels:            map[string]string{KueueQueueLabel: fullAnonRawPostLQ, "dedicated": fullAnonRawPostNS},
-		},
-		Spec: fix.jobObj.Spec,
-	}
-	if _, err := fix.kubeClient.CoreV1().Namespaces().Create(ctx, postNS, metav1.CreateOptions{}); err != nil {
+	postJob := testJob(fullAnonRawPostNS, fullAnonRawPostJob, fullAnonRawPostLQ,
+		withJobCreated(t0.Add(15*time.Second)),
+		withJobLabels(map[string]string{"dedicated": fullAnonRawPostNS}),
+		func(j *batchv1.Job) { j.Spec = fix.jobObj.Spec },
+	)
+	if _, err := fix.kubeClient.CoreV1().Namespaces().Create(ctx, testNS(fullAnonRawPostNS), metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Create postNS: %v", err)
 	}
-	if _, err := fix.kueueClient.KueueV1beta2().ClusterQueues().Create(ctx, postCQ, metav1.CreateOptions{}); err != nil {
+	if _, err := fix.kueueClient.KueueV1beta2().ClusterQueues().Create(ctx, testCQ(fullAnonRawPostCQ), metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Create postCQ: %v", err)
 	}
-	if _, err := fix.kueueClient.KueueV1beta2().LocalQueues(fullAnonRawPostNS).Create(ctx, postLQ, metav1.CreateOptions{}); err != nil {
+	if _, err := fix.kueueClient.KueueV1beta2().LocalQueues(fullAnonRawPostNS).Create(ctx, testLQ(fullAnonRawPostNS, fullAnonRawPostLQ, fullAnonRawPostCQ), metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Create postLQ: %v", err)
 	}
 	if _, err := fix.kubeClient.BatchV1().Jobs(fullAnonRawPostNS).Create(ctx, postJob, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Create postJob: %v", err)
 	}
 
-	midRunUpdated := false
-	deadlinePost := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadlinePost) {
+	waitFor(t, 5*time.Second, "mid-run dictionary update", func() bool {
 		curDict, _ := os.ReadFile(dictPath)
 		s := string(curDict)
-		if scraper.workflowsLog.Count() >= 5 &&
-			strings.Contains(s, fullAnonRawPostNS) &&
-			strings.Contains(s, fullAnonRawPostCQ) &&
-			strings.Contains(s, fullAnonRawPostLQ) &&
-			strings.Contains(s, fullAnonRawPostJob) {
-			midRunUpdated = true
-			if !strings.HasPrefix(s, string(t0DictBytes)) {
-				t.Errorf("expected post-t0 dictionary update to preserve t0 prefix cleanly")
-			}
-			break
+		if scraper.workflowsLog.Count() < 5 ||
+			!strings.Contains(s, fullAnonRawPostNS) ||
+			!strings.Contains(s, fullAnonRawPostCQ) ||
+			!strings.Contains(s, fullAnonRawPostLQ) ||
+			!strings.Contains(s, fullAnonRawPostJob) {
+			return false
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !midRunUpdated {
-		curDict, _ := os.ReadFile(dictPath)
-		t.Fatalf("dictionary file was not updated mid-run after t0 objects arrived; dict=%q", string(curDict))
-	}
+		if !strings.HasPrefix(s, string(t0DictBytes)) {
+			t.Errorf("expected post-t0 dictionary update to preserve t0 prefix cleanly")
+		}
+		return true
+	})
 
 	if err := fix.kubeClient.BatchV1().Jobs(fullAnonRawNSBeta).Delete(ctx, fullAnonRawJobName, metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("Delete fix.jobObj: %v", err)
 	}
-	deadlineDel := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadlineDel) {
-		if scraper.workflowsLog.Count() >= 6 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitFor(t, 3*time.Second, "workflowsLog count >= 6", func() bool { return scraper.workflowsLog.Count() >= 6 })
 
-	cancel()
-	if err := <-done; err != nil {
+	if err := stop(); err != nil {
 		t.Fatalf("scraper.Run returned error: %v", err)
 	}
-	if err := errors.Join(infraLog.Close(), wfLog.Close(), execLog.Close()); err != nil {
-		t.Fatalf("closing event logs: %v", err)
-	}
 
-	rawInfra, _ := os.ReadFile(cfg.InfraFile)
-	rawWf, _ := os.ReadFile(cfg.WorkflowsFile)
-	rawExec, _ := os.ReadFile(cfg.ExecutionTimeFile)
-	rawDict, err := os.ReadFile(dictPath)
-	if err != nil {
-		t.Fatalf("read dictionary file: %v", err)
-	}
+	rawInfra := mustReadFile(t, scraper.cfg.InfraFile)
+	rawWf := mustReadFile(t, scraper.cfg.WorkflowsFile)
+	rawExec := mustReadFile(t, scraper.cfg.ExecutionTimeFile)
+	rawDict := mustReadFile(t, dictPath)
 
 	// Verify 0600 permissions on dictionary file.
 	dictInfo, err := os.Stat(dictPath)

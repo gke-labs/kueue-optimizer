@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -25,58 +26,17 @@ import (
 // IterDeduplicatedKueueWorkloads returns non-system Kueue Workloads, skipping duplicate child
 // Job Workloads owned by a JobSet that already has its own Workload in the same namespace.
 func IterDeduplicatedKueueWorkloads(workloads []map[string]any) []map[string]any {
-	jobsetOwners := make(map[NamespacedKey]struct{})
-	for _, wl := range workloads {
-		if wl == nil {
-			continue
-		}
-		meta := asMap(wl["metadata"])
-		wlNS := defaultNamespace(asString(meta["namespace"]))
-		for _, oref := range asMapSlice(meta["ownerReferences"]) {
-			if asString(oref["kind"]) == "JobSet" {
-				if name := asString(oref["name"]); name != "" {
-					jobsetOwners[NamespacedKey{Namespace: wlNS, Name: name}] = struct{}{}
-				}
-			}
-		}
-	}
-
+	jobSetWLs := schema.BuildJobSetWorkloadNamespaceSet(workloads)
 	out := make([]map[string]any, 0, len(workloads))
 	for _, wl := range workloads {
 		if wl == nil {
 			continue
 		}
-		meta := asMap(wl["metadata"])
-		wlNS := defaultNamespace(asString(meta["namespace"]))
-		if SatSystemNamespaces[wlNS] {
+		if schema.SatSystemNamespaces[defaultNamespace(schema.MetaNamespace(wl))] {
 			continue
 		}
-		orefs := asMapSlice(meta["ownerReferences"])
-		hasJobSetOwner := false
-		for _, o := range orefs {
-			if asString(o["kind"]) == "JobSet" {
-				hasJobSetOwner = true
-				break
-			}
-		}
-		if len(jobsetOwners) > 0 && !hasJobSetOwner {
-			parentJS := asString(asMap(meta["labels"])["jobset.sigs.k8s.io/jobset-name"])
-			if parentJS == "" {
-				spec := asMap(wl["spec"])
-				for _, ps := range asMapSlice(spec["podSets"]) {
-					tpl := asMap(ps["template"])
-					tplLabels := asMap(asMap(tpl["metadata"])["labels"])
-					if v := asString(tplLabels["jobset.sigs.k8s.io/jobset-name"]); v != "" {
-						parentJS = v
-						break
-					}
-				}
-			}
-			if parentJS != "" {
-				if _, dup := jobsetOwners[NamespacedKey{Namespace: wlNS, Name: parentJS}]; dup {
-					continue
-				}
-			}
+		if schema.IsChildJobWorkloadOfTrackedJobSet(wl, jobSetWLs) {
+			continue
 		}
 		out = append(out, wl)
 	}
@@ -95,21 +55,21 @@ func PartitionAndIndexPods(
 		if pod == nil {
 			continue
 		}
-		pMeta := asMap(pod["metadata"])
-		pNS := defaultNamespace(asString(pMeta["namespace"]))
+		pMeta := schema.AsMap(pod["metadata"])
+		pNS := defaultNamespace(schema.AnyToString(pMeta["namespace"]))
 		if pNS == schema.ChamberInfraNamespace {
 			infraPods = append(infraPods, pod)
 			continue
 		}
-		if SatSystemNamespaces[pNS] {
+		if schema.SatSystemNamespaces[pNS] {
 			continue
 		}
-		if pName := asString(pMeta["name"]); pName != "" {
+		if pName := schema.AnyToString(pMeta["name"]); pName != "" {
 			k := NamespacedKey{Namespace: pNS, Name: pName}
 			podsByPodName[k] = append(podsByPodName[k], pod)
 		}
-		pLabels := asMap(pMeta["labels"])
-		pAnns := asMap(pMeta["annotations"])
+		pLabels := schema.AsMap(pMeta["labels"])
+		pAnns := schema.AsMap(pMeta["annotations"])
 
 		candidateSet := make(map[string]struct{})
 		addCandidate := func(v string) {
@@ -117,25 +77,25 @@ func PartitionAndIndexPods(
 				candidateSet[v] = struct{}{}
 			}
 		}
-		addCandidate(asString(pAnns["kueue.x-k8s.io/pod-group-name"]))
-		addCandidate(asString(pLabels["kueue.x-k8s.io/pod-group-name"]))
-		addCandidate(asString(pAnns["kueue.x-k8s.io/prebuilt-workload-name"]))
-		addCandidate(asString(pLabels["kueue.x-k8s.io/prebuilt-workload-name"]))
-		addCandidate(asString(pAnns["kueue.x-k8s.io/workload"]))
-		addCandidate(asString(pAnns["kueue.x-k8s.io/workload-slice-name"]))
-		addCandidate(asString(pLabels["jobset.sigs.k8s.io/jobset-name"]))
-		addCandidate(asString(pAnns["jobset.sigs.k8s.io/jobset-name"]))
-		addCandidate(asString(pLabels["batch.kubernetes.io/job-name"]))
-		addCandidate(asString(pLabels["job-name"]))
-		addCandidate(asString(pLabels["leaderworkerset.sigs.k8s.io/name"]))
-		addCandidate(asString(pLabels["ray.io/cluster"]))
-		addCandidate(asString(pLabels["ray.io/job"]))
-		addCandidate(asString(pLabels["training.kubeflow.org/job-name"]))
-		addCandidate(asString(pLabels["kubeflow.org/job-name"]))
+		addCandidate(schema.AnyToString(pAnns["kueue.x-k8s.io/pod-group-name"]))
+		addCandidate(schema.AnyToString(pLabels["kueue.x-k8s.io/pod-group-name"]))
+		addCandidate(schema.AnyToString(pAnns["kueue.x-k8s.io/prebuilt-workload-name"]))
+		addCandidate(schema.AnyToString(pLabels["kueue.x-k8s.io/prebuilt-workload-name"]))
+		addCandidate(schema.AnyToString(pAnns["kueue.x-k8s.io/workload"]))
+		addCandidate(schema.AnyToString(pAnns["kueue.x-k8s.io/workload-slice-name"]))
+		addCandidate(schema.AnyToString(pLabels["jobset.sigs.k8s.io/jobset-name"]))
+		addCandidate(schema.AnyToString(pAnns["jobset.sigs.k8s.io/jobset-name"]))
+		addCandidate(schema.AnyToString(pLabels["batch.kubernetes.io/job-name"]))
+		addCandidate(schema.AnyToString(pLabels["job-name"]))
+		addCandidate(schema.AnyToString(pLabels["leaderworkerset.sigs.k8s.io/name"]))
+		addCandidate(schema.AnyToString(pLabels["ray.io/cluster"]))
+		addCandidate(schema.AnyToString(pLabels["ray.io/job"]))
+		addCandidate(schema.AnyToString(pLabels["training.kubeflow.org/job-name"]))
+		addCandidate(schema.AnyToString(pLabels["kubeflow.org/job-name"]))
 
-		for _, oref := range asMapSlice(pMeta["ownerReferences"]) {
-			if podOwnerRefKinds[asString(oref["kind"])] {
-				addCandidate(asString(oref["name"]))
+		for _, oref := range schema.SliceOfMaps(pMeta["ownerReferences"]) {
+			if podOwnerRefKinds[schema.AnyToString(oref["kind"])] {
+				addCandidate(schema.AnyToString(oref["name"]))
 			}
 		}
 		for kName := range candidateSet {
@@ -151,9 +111,9 @@ func podSpecHasMissingResourceKey(podSpec map[string]any, existingTotals map[str
 		return false
 	}
 	for _, section := range []string{"containers", "initContainers"} {
-		for _, c := range asMapSlice(podSpec[section]) {
-			res := asMap(c["resources"])
-			for _, bucket := range []map[string]any{asMap(res["requests"]), asMap(res["limits"])} {
+		for _, c := range schema.SliceOfMaps(podSpec[section]) {
+			res := schema.AsMap(c["resources"])
+			for _, bucket := range []map[string]any{schema.AsMap(res["requests"]), schema.AsMap(res["limits"])} {
 				for rk := range bucket {
 					if rk != "ephemeral-storage" && existingTotals[rk] <= 0.0 {
 						return true
@@ -162,7 +122,7 @@ func podSpecHasMissingResourceKey(podSpec map[string]any, existingTotals map[str
 			}
 		}
 	}
-	for rk := range asMap(podSpec["overhead"]) {
+	for rk := range schema.AsMap(podSpec["overhead"]) {
 		if rk != "ephemeral-storage" && existingTotals[rk] <= 0.0 {
 			return true
 		}
@@ -171,7 +131,7 @@ func podSpecHasMissingResourceKey(podSpec map[string]any, existingTotals map[str
 }
 
 func supplementSlicesFromPSA(
-	slices []PodSetSlice,
+	psSlices []PodSetSlice,
 	psaList []map[string]any,
 	wlDur *float64,
 	wlIsInf bool,
@@ -182,7 +142,7 @@ func supplementSlicesFromPSA(
 		if c, ok := asIntVal(psa["count"]); ok && c > 0 {
 			psaPodCount += c
 		}
-		for rk, rv := range asMap(psa["resourceUsage"]) {
+		for rk, rv := range schema.AsMap(psa["resourceUsage"]) {
 			if rk == "ephemeral-storage" {
 				continue
 			}
@@ -193,7 +153,7 @@ func supplementSlicesFromPSA(
 		}
 	}
 
-	if len(slices) == 0 {
+	if len(psSlices) == 0 {
 		if psaPodCount > 0 {
 			psaTotals["pods"] = float64(psaPodCount)
 		}
@@ -208,7 +168,7 @@ func supplementSlicesFromPSA(
 
 	existingTotals := make(map[string]float64)
 	totalPodsCur := 0
-	for _, s := range slices {
+	for _, s := range psSlices {
 		totalPodsCur += s.PodCount
 		for rk, rv := range s.Resources {
 			existingTotals[rk] += rv
@@ -221,15 +181,15 @@ func supplementSlicesFromPSA(
 		}
 	}
 	if len(extraByRK) == 0 && psaPodCount <= totalPodsCur {
-		return slices
+		return psSlices
 	}
 
-	updated := make([]PodSetSlice, len(slices))
-	weightDenom := float64(len(slices))
+	updated := make([]PodSetSlice, len(psSlices))
+	weightDenom := float64(len(psSlices))
 	if totalPodsCur > 0 {
 		weightDenom = float64(totalPodsCur)
 	}
-	for idx, s := range slices {
+	for idx, s := range psSlices {
 		newRes := maps.Clone(s.Resources)
 		if newRes == nil {
 			newRes = make(map[string]float64)
@@ -259,22 +219,22 @@ func supplementSlicesFromPSA(
 }
 
 func supplementSlicesFromPods(
-	slices []PodSetSlice,
+	psSlices []PodSetSlice,
 	validPods []map[string]any,
 	wlDur *float64,
 	wlIsInf bool,
 ) []PodSetSlice {
-	if len(slices) == 0 {
+	if len(psSlices) == 0 {
 		podResTotals := map[string]float64{"pods": float64(len(validPods))}
 		var podDurs []float64
 		for _, pod := range validPods {
-			pAnns := asMap(asMap(pod["metadata"])["annotations"])
+			pAnns := schema.MetaAnnotations(pod)
 			if !isTrueString(pAnns[AnnInfiniteDuration]) {
 				if d, ok := schema.ParsePositiveDurationAnnotation(pAnns, AnnPodExecTime); ok {
 					podDurs = append(podDurs, d)
 				}
 			}
-			for rk, rv := range schema.ExtractPodSpecResources(asMap(pod["spec"]), false) {
+			for rk, rv := range schema.ExtractPodSpecResources(schema.AsMap(pod["spec"]), false) {
 				if !math.IsNaN(rv) && !math.IsInf(rv, 0) && rv > 0.0 {
 					podResTotals[rk] += rv
 				}
@@ -282,7 +242,7 @@ func supplementSlicesFromPods(
 		}
 		cfgDur := wlDur
 		if len(podDurs) > 0 {
-			maxD := maxFloatSlice(podDurs)
+			maxD := slices.Max(podDurs)
 			cfgDur = &maxD
 		}
 		return []PodSetSlice{{
@@ -296,7 +256,7 @@ func supplementSlicesFromPods(
 
 	existingTotals := make(map[string]float64)
 	totalPods := 0
-	for _, s := range slices {
+	for _, s := range psSlices {
 		totalPods += s.PodCount
 		for rk, rv := range s.Resources {
 			existingTotals[rk] += rv
@@ -307,7 +267,7 @@ func supplementSlicesFromPods(
 	hasMissing := false
 	if totalPods > 0 {
 		for _, p := range validPods {
-			if podSpecHasMissingResourceKey(asMap(p["spec"]), existingTotals) {
+			if podSpecHasMissingResourceKey(schema.AsMap(p["spec"]), existingTotals) {
 				hasMissing = true
 				break
 			}
@@ -317,7 +277,7 @@ func supplementSlicesFromPods(
 		podResList := make([]map[string]float64, len(validPods))
 		allPodKeys := make(map[string]struct{})
 		for i, p := range validPods {
-			pr := schema.ExtractPodSpecResources(asMap(p["spec"]), false)
+			pr := schema.ExtractPodSpecResources(schema.AsMap(p["spec"]), false)
 			podResList[i] = pr
 			for rk := range pr {
 				allPodKeys[rk] = struct{}{}
@@ -336,9 +296,7 @@ func supplementSlicesFromPods(
 			} else {
 				maxV := 0.0
 				for _, pr := range podResList {
-					if pr[rk] > maxV {
-						maxV = pr[rk]
-					}
+					maxV = max(maxV, pr[rk])
 				}
 				missingKeyTotals[rk] = maxV * float64(totalPods)
 			}
@@ -347,14 +305,14 @@ func supplementSlicesFromPods(
 
 	needDur := false
 	var sliceNamesNeedingDur []string
-	for _, s := range slices {
+	for _, s := range psSlices {
 		if s.CfgDurSec == nil && !s.IsInfinite {
 			needDur = true
 			sliceNamesNeedingDur = append(sliceNamesNeedingDur, s.Name)
 		}
 	}
 	if len(missingKeyTotals) == 0 && !needDur {
-		return slices
+		return psSlices
 	}
 
 	var allPodDurs []float64
@@ -362,7 +320,7 @@ func supplementSlicesFromPods(
 	matchedBySlice := make(map[string][]map[string]any)
 	if needDur {
 		for _, p := range validPods {
-			pAnns := asMap(asMap(p["metadata"])["annotations"])
+			pAnns := schema.MetaAnnotations(p)
 			if isTrueString(pAnns[AnnInfiniteDuration]) {
 				anyPodInf = true
 			} else if d, ok := schema.ParsePositiveDurationAnnotation(pAnns, AnnPodExecTime); ok {
@@ -387,8 +345,8 @@ func supplementSlicesFromPods(
 		}
 	}
 
-	updated := make([]PodSetSlice, len(slices))
-	for i, s := range slices {
+	updated := make([]PodSetSlice, len(psSlices))
+	for i, s := range psSlices {
 		newRes := maps.Clone(s.Resources)
 		if newRes == nil {
 			newRes = make(map[string]float64)
@@ -407,7 +365,7 @@ func supplementSlicesFromPods(
 				var matchedDurs []float64
 				matchedHasInf := false
 				for _, p := range matchedPods {
-					pAnns := asMap(asMap(p["metadata"])["annotations"])
+					pAnns := schema.MetaAnnotations(p)
 					if isTrueString(pAnns[AnnInfiniteDuration]) {
 						matchedHasInf = true
 						continue
@@ -417,14 +375,14 @@ func supplementSlicesFromPods(
 					}
 				}
 				if len(matchedDurs) > 0 {
-					maxD := maxFloatSlice(matchedDurs)
+					maxD := slices.Max(matchedDurs)
 					newDur = &maxD
 				} else if matchedHasInf {
 					newIsInf = true
 				}
-			} else if len(slices) == 1 {
+			} else if len(psSlices) == 1 {
 				if len(allPodDurs) > 0 {
-					maxD := maxFloatSlice(allPodDurs)
+					maxD := slices.Max(allPodDurs)
 					newDur = &maxD
 				} else if anyPodInf {
 					newIsInf = true
@@ -450,13 +408,12 @@ func supplementSlicesFromPods(
 // for a Kueue Workload, handling partial admission, zero-count PodSets, per-PodSet durations/infinite,
 // non-1:1 podSetAssignments, and supplementation from associated Kubernetes Pods.
 func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) []PodSetSlice {
-	meta := asMap(wl["metadata"])
-	spec := asMap(wl["spec"])
-	validPodSets := asMapSlice(spec["podSets"])
-	admission := asMap(asMap(wl["status"])["admission"])
-	psaList := asMapSlice(admission["podSetAssignments"])
+	spec := schema.AsMap(wl["spec"])
+	validPodSets := schema.SliceOfMaps(spec["podSets"])
+	admission := schema.AsMap(schema.AsMap(wl["status"])["admission"])
+	psaList := schema.SliceOfMaps(admission["podSetAssignments"])
 
-	wlAnns := asMap(meta["annotations"])
+	wlAnns := schema.MetaAnnotations(wl)
 	wlIsInf := isTrueString(wlAnns[AnnInfiniteDuration])
 	var wlDur *float64
 	if !wlIsInf {
@@ -467,14 +424,14 @@ func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) 
 
 	psaByName := make(map[string]map[string]any, len(psaList))
 	for _, psa := range psaList {
-		if name := asString(psa["name"]); name != "" {
+		if name := schema.AnyToString(psa["name"]); name != "" {
 			psaByName[name] = psa
 		}
 	}
 	psNames := make([]string, len(validPodSets))
 	allPSInPSA := true
 	for i, ps := range validPodSets {
-		psNames[i] = asString(ps["name"])
+		psNames[i] = schema.AnyToString(ps["name"])
 		if _, ok := psaByName[psNames[i]]; !ok {
 			allPSInPSA = false
 		}
@@ -482,7 +439,7 @@ func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) 
 	is1to1PSA := len(psaList) > 0 && len(psaList) == len(validPodSets) &&
 		((len(psaByName) == len(psaList) && allPSInPSA) || len(validPodSets) == 1)
 
-	slices := make([]PodSetSlice, 0, len(validPodSets))
+	psSlices := make([]PodSetSlice, 0, len(validPodSets))
 	for idx, ps := range validPodSets {
 		psName := psNames[idx]
 		if psName == "" {
@@ -491,10 +448,7 @@ func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) 
 		psSpecCount := 1
 		if rawCnt, exists := ps["count"]; exists && rawCnt != nil {
 			if c, ok := asIntVal(rawCnt); ok {
-				if c < 0 {
-					c = 0
-				}
-				psSpecCount = c
+				psSpecCount = max(c, 0)
 			}
 		}
 
@@ -510,10 +464,7 @@ func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) 
 		effCount := psSpecCount
 		if matchedPSA != nil && matchedPSA["count"] != nil {
 			if c, ok := asIntVal(matchedPSA["count"]); ok {
-				if c < 0 {
-					c = 0
-				}
-				effCount = c
+				effCount = max(c, 0)
 			}
 		}
 		var reqCount *int
@@ -522,8 +473,8 @@ func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) 
 			reqCount = &rc
 		}
 
-		tpl := asMap(ps["template"])
-		tplAnns := asMap(asMap(tpl["metadata"])["annotations"])
+		tpl := schema.AsMap(ps["template"])
+		tplAnns := schema.MetaAnnotations(tpl)
 		var tplDur *float64
 		if d, ok := schema.ParsePositiveDurationAnnotation(tplAnns, AnnPodExecTime); ok {
 			tplDur = &d
@@ -540,14 +491,14 @@ func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) 
 
 		psRes := make(map[string]float64)
 		if effCount > 0 {
-			perPod := schema.ExtractPodSpecResources(asMap(tpl["spec"]), false)
+			perPod := schema.ExtractPodSpecResources(schema.AsMap(tpl["spec"]), false)
 			for rk, rv := range perPod {
 				if !math.IsNaN(rv) && !math.IsInf(rv, 0) && rv > 0.0 {
 					psRes[rk] = rv * float64(effCount)
 				}
 			}
 			if matchedPSA != nil {
-				for rk, rv := range asMap(matchedPSA["resourceUsage"]) {
+				for rk, rv := range schema.AsMap(matchedPSA["resourceUsage"]) {
 					if rk == "ephemeral-storage" {
 						continue
 					}
@@ -560,7 +511,7 @@ func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) 
 			psRes["pods"] = float64(effCount)
 		}
 
-		slices = append(slices, PodSetSlice{
+		psSlices = append(psSlices, PodSetSlice{
 			Name:              psName,
 			PodCount:          effCount,
 			Resources:         psRes,
@@ -571,7 +522,7 @@ func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) 
 	}
 
 	if len(psaList) > 0 && !is1to1PSA {
-		slices = supplementSlicesFromPSA(slices, psaList, wlDur, wlIsInf)
+		psSlices = supplementSlicesFromPSA(psSlices, psaList, wlDur, wlIsInf)
 	}
 
 	validPods := make([]map[string]any, 0, len(assocPods))
@@ -581,34 +532,8 @@ func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) 
 		}
 	}
 	if len(validPods) > 0 {
-		slices = supplementSlicesFromPods(slices, validPods, wlDur, wlIsInf)
+		psSlices = supplementSlicesFromPods(psSlices, validPods, wlDur, wlIsInf)
 	}
 
-	return slices
-}
-
-// ExtractWorkloadResourceSizeAndCfgDuration returns total workload resource requests
-// and maximum configured execution duration across PodSets.
-func ExtractWorkloadResourceSizeAndCfgDuration(wl map[string]any, assocPods []map[string]any) (map[string]float64, *float64) {
-	slices := ExtractWorkloadPodSetSlices(wl, assocPods)
-	totals := make(map[string]float64)
-	var cfgDurs []float64
-	totalPods := 0
-	for _, s := range slices {
-		totalPods += s.PodCount
-		for rk, rv := range s.Resources {
-			totals[rk] += rv
-		}
-		if s.CfgDurSec != nil {
-			cfgDurs = append(cfgDurs, *s.CfgDurSec)
-		}
-	}
-	if _, ok := totals["pods"]; !ok {
-		totals["pods"] = float64(totalPods)
-	}
-	if len(cfgDurs) == 0 {
-		return totals, nil
-	}
-	maxD := maxFloatSlice(cfgDurs)
-	return totals, &maxD
+	return psSlices
 }

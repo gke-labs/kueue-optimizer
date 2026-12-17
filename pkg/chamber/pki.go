@@ -60,6 +60,33 @@ func PKIFileMode(key string) os.FileMode {
 	return 0o644
 }
 
+func stageTempFile(dir, baseName string, data []byte, mode os.FileMode) (string, error) {
+	tmp, err := os.CreateTemp(dir, fmt.Sprintf(".%s.tmp.*", baseName))
+	if err != nil {
+		return "", fmt.Errorf("create temp file for %q: %w", baseName, err)
+	}
+	tmpPath := tmp.Name()
+	fail := func(step string, err error) (string, error) {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("%s temp file for %q: %w", step, baseName, err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return fail("chmod", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fail("write", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fail("close", err)
+	}
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		return fail("enforce permissions on", err)
+	}
+	return tmpPath, nil
+}
+
 // WriteFileMode atomically writes data to path with strict POSIX permissions,
 // avoiding any transient world-readable window.
 func WriteFileMode(path string, data []byte, mode os.FileMode) error {
@@ -67,90 +94,46 @@ func WriteFileMode(path string, data []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create parent directory %q: %w", dir, err)
 	}
-	tmp, err := os.CreateTemp(dir, fmt.Sprintf(".%s.tmp.*", filepath.Base(path)))
+	tmpName, err := stageTempFile(dir, filepath.Base(path), data, mode)
 	if err != nil {
-		return fmt.Errorf("create temp file for %q: %w", path, err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp file for %q: %w", path, err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file for %q: %w", path, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file for %q: %w", path, err)
-	}
-	if err := os.Chmod(tmpName, mode); err != nil {
-		return fmt.Errorf("enforce permissions on %q: %w", path, err)
+		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
 		return fmt.Errorf("rename temp file to %q: %w", path, err)
 	}
-	cleanup = false
 	return nil
+}
+
+func serviceDNSSANs(svc, ns string) [4]string {
+	return [4]string{
+		svc,
+		svc + "." + ns,
+		svc + "." + ns + ".svc",
+		svc + "." + ns + ".svc.cluster.local",
+	}
 }
 
 // BasePKIDNSSANs returns the 41 base DNS SANs included on every chamber admin/server/webhook certificate.
 func BasePKIDNSSANs(chamberNamespace string) []string {
-	const (
-		apiserverSvc  = "kwok-kube-apiserver"
-		controllerSvc = "kwok-controller"
-		kueueSvc      = "kwok-kueue"
-		jobsetSvc     = "kwok-jobset"
-	)
-	return []string{
-		"kubernetes",
-		"kubernetes.default",
-		"kubernetes.default.svc",
-		"kubernetes.default.svc.cluster.local",
-		apiserverSvc,
-		fmt.Sprintf("%s.%s", apiserverSvc, chamberNamespace),
-		fmt.Sprintf("%s.%s.svc", apiserverSvc, chamberNamespace),
-		fmt.Sprintf("%s.%s.svc.cluster.local", apiserverSvc, chamberNamespace),
-		controllerSvc,
-		fmt.Sprintf("%s.%s", controllerSvc, chamberNamespace),
-		fmt.Sprintf("%s.%s.svc", controllerSvc, chamberNamespace),
-		fmt.Sprintf("%s.%s.svc.cluster.local", controllerSvc, chamberNamespace),
-		kueueSvc,
-		fmt.Sprintf("%s.%s", kueueSvc, chamberNamespace),
-		fmt.Sprintf("%s.%s.svc", kueueSvc, chamberNamespace),
-		fmt.Sprintf("%s.%s.svc.cluster.local", kueueSvc, chamberNamespace),
-		"kueue-webhook-service",
-		"kueue-webhook-service.kueue-system",
-		"kueue-webhook-service.kueue-system.svc",
-		"kueue-webhook-service.kueue-system.svc.cluster.local",
-		"kueue-visibility-server",
-		"kueue-visibility-server.kueue-system",
-		"kueue-visibility-server.kueue-system.svc",
-		"kueue-visibility-server.kueue-system.svc.cluster.local",
-		"kueue-controller-manager-metrics-service",
-		"kueue-controller-manager-metrics-service.kueue-system",
-		"kueue-controller-manager-metrics-service.kueue-system.svc",
-		"kueue-controller-manager-metrics-service.kueue-system.svc.cluster.local",
-		jobsetSvc,
-		fmt.Sprintf("%s.%s", jobsetSvc, chamberNamespace),
-		fmt.Sprintf("%s.%s.svc", jobsetSvc, chamberNamespace),
-		fmt.Sprintf("%s.%s.svc.cluster.local", jobsetSvc, chamberNamespace),
-		"jobset-webhook-service",
-		"jobset-webhook-service.jobset-system",
-		"jobset-webhook-service.jobset-system.svc",
-		"jobset-webhook-service.jobset-system.svc.cluster.local",
-		"jobset-controller-manager-metrics-service",
-		"jobset-controller-manager-metrics-service.jobset-system",
-		"jobset-controller-manager-metrics-service.jobset-system.svc",
-		"jobset-controller-manager-metrics-service.jobset-system.svc.cluster.local",
-		"localhost",
+	services := [][2]string{
+		{"kubernetes", "default"},
+		{"kwok-kube-apiserver", chamberNamespace},
+		{"kwok-controller", chamberNamespace},
+		{"kwok-kueue", chamberNamespace},
+		{"kueue-webhook-service", "kueue-system"},
+		{"kueue-visibility-server", "kueue-system"},
+		{"kueue-controller-manager-metrics-service", "kueue-system"},
+		{"kwok-jobset", chamberNamespace},
+		{"jobset-webhook-service", "jobset-system"},
+		{"jobset-controller-manager-metrics-service", "jobset-system"},
 	}
+	sans := make([]string, 0, len(services)*4+1)
+	for _, svc := range services {
+		v := serviceDNSSANs(svc[0], svc[1])
+		sans = append(sans, v[:]...)
+	}
+	return append(sans, "localhost")
 }
 
 // BuildKubeconfigYAML renders a self-contained mTLS kubeconfig YAML document targeting serverURL.
@@ -361,32 +344,12 @@ func writePKIFilesAtomic(targetPKIDir string, files map[string][]byte) error {
 	}
 
 	for key, rawBytes := range files {
-		tmp, err := os.CreateTemp(targetPKIDir, fmt.Sprintf(".%s.tmp.*", key))
+		tmpPath, err := stageTempFile(targetPKIDir, key, rawBytes, PKIFileMode(key))
 		if err != nil {
 			cleanupAll()
-			return fmt.Errorf("create temp PKI file for %q: %w", key, err)
+			return err
 		}
-		tmpPath := tmp.Name()
 		staged = append(staged, stagedFile{tmpPath: tmpPath, dstPath: filepath.Join(targetPKIDir, key)})
-		mode := PKIFileMode(key)
-		if err := tmp.Chmod(mode); err != nil {
-			_ = tmp.Close()
-			cleanupAll()
-			return fmt.Errorf("chmod temp PKI file for %q: %w", key, err)
-		}
-		if _, err := tmp.Write(rawBytes); err != nil {
-			_ = tmp.Close()
-			cleanupAll()
-			return fmt.Errorf("write temp PKI file for %q: %w", key, err)
-		}
-		if err := tmp.Close(); err != nil {
-			cleanupAll()
-			return fmt.Errorf("close temp PKI file for %q: %w", key, err)
-		}
-		if err := os.Chmod(tmpPath, mode); err != nil {
-			cleanupAll()
-			return fmt.Errorf("set permissions on temp PKI file for %q: %w", key, err)
-		}
 	}
 
 	for _, sf := range staged {
@@ -446,6 +409,15 @@ func FetchPKIFromCluster(ctx context.Context, host *k8sclient.HostClient, chambe
 	return true, nil
 }
 
+func allPKIFilesCached(dir string) bool {
+	for _, k := range schema.PKIRequiredKeys {
+		if _, err := os.Stat(filepath.Join(dir, k)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // EnsurePKIDir ensures all required PKI files exist in targetPKIDir, returning (dir, source, err)
 // where source is "cached", "cluster", or "adhoc".
 func EnsurePKIDir(
@@ -455,14 +427,7 @@ func EnsurePKIDir(
 	preferCluster, allowAdhocFallback bool,
 	extraSANs []string,
 ) (string, string, error) {
-	allCached := true
-	for _, k := range schema.PKIRequiredKeys {
-		if _, err := os.Stat(filepath.Join(targetPKIDir, k)); err != nil {
-			allCached = false
-			break
-		}
-	}
-	if allCached {
+	if allPKIFilesCached(targetPKIDir) {
 		tokenPath := filepath.Join(targetPKIDir, "token.csv")
 		if _, err := os.Stat(tokenPath); os.IsNotExist(err) {
 			if err := WriteFileMode(tokenPath, []byte(schema.MetricsTokenCSV), PKIFileMode("token.csv")); err != nil {

@@ -17,6 +17,7 @@ package scenarioreadme
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -56,7 +57,7 @@ func formatBarRow(label string, count, total, peak, maxBarWidth int) string {
 		barLen = 1
 	}
 	bar := strings.Repeat("█", barLen)
-	countStr := formatCommaInt(int64(count))
+	countStr := schema.FormatCommaInt(int64(count))
 	return fmt.Sprintf("  %s | %5s (%5.1f%%) | %s", label, countStr, pct, bar)
 }
 
@@ -90,20 +91,12 @@ func RenderDurationHistogram(title string, durations []float64, bins []DurationB
 		}
 	}
 
-	peak := 1
-	if len(binCounts) > 0 {
-		peak = binCounts[0]
-		for _, c := range binCounts[1:] {
-			if c > peak {
-				peak = c
-			}
-		}
-	}
+	peak := max(1, slices.Max(binCounts))
 
 	header := fmt.Sprintf(
 		"=== %s | count=%s | min=%.0fs, p50=%.0fs (%.1fm), avg=%.1fs (%.1fm), p90=%.0fs (%.1fm), p99=%.0fs (%.1fm), max=%.0fs ===",
 		title,
-		formatCommaInt(int64(n)),
+		schema.FormatCommaInt(int64(n)),
 		st.Min,
 		st.P50, st.P50/60.0,
 		st.Avg, st.Avg/60.0,
@@ -118,14 +111,7 @@ func RenderDurationHistogram(title string, durations []float64, bins []DurationB
 			lastNonZero = i
 		}
 	}
-	minVisible := len(bins)
-	if minVisible > 6 {
-		minVisible = 6
-	}
-	visibleEnd := lastNonZero + 1
-	if visibleEnd < minVisible {
-		visibleEnd = minVisible
-	}
+	visibleEnd := max(lastNonZero+1, min(len(bins), 6))
 
 	lines := make([]string, 0, 1+visibleEnd)
 	lines = append(lines, header)
@@ -148,7 +134,7 @@ func RenderTimelineArrivalHistogram(arrivalsOffsetSec []float64, testDurationSec
 		return "  (no unadmitted workload arrivals)"
 	}
 	if testDurationSec <= 0 {
-		return fmt.Sprintf("  All %s unadmitted workloads arrive simultaneously at t = 0.0s.", formatCommaInt(int64(len(arrivalsOffsetSec))))
+		return fmt.Sprintf("  All %s unadmitted workloads arrive simultaneously at t = 0.0s.", schema.FormatCommaInt(int64(len(arrivalsOffsetSec))))
 	}
 
 	bucketWidth := testDurationSec / float64(numBuckets)
@@ -156,33 +142,19 @@ func RenderTimelineArrivalHistogram(arrivalsOffsetSec []float64, testDurationSec
 	for _, off := range arrivalsOffsetSec {
 		b := 0
 		if bucketWidth > 0 {
-			b = int(off / bucketWidth)
-		}
-		if b < 0 {
-			b = 0
-		}
-		if b >= numBuckets {
-			b = numBuckets - 1
+			b = min(max(int(off/bucketWidth), 0), numBuckets-1)
 		}
 		counts[b]++
 	}
 
 	n := len(arrivalsOffsetSec)
-	peak := 1
-	if len(counts) > 0 {
-		peak = counts[0]
-		for _, c := range counts[1:] {
-			if c > peak {
-				peak = c
-			}
-		}
-	}
+	peak := max(1, slices.Max(counts))
 
 	lines := make([]string, 0, 1+numBuckets)
 	lines = append(lines, fmt.Sprintf(
 		"=== Unadmitted Workload Arrival Distribution Across %d Equal Time Windows (total=%s, span=%s) ===",
 		numBuckets,
-		formatCommaInt(int64(n)),
+		schema.FormatCommaInt(int64(n)),
 		schema.FormatDurationHuman(testDurationSec),
 	))
 	for b := 0; b < numBuckets; b++ {

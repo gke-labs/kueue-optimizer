@@ -78,22 +78,22 @@ func (s *Scraper) scrapeKueueInfraAt(ctx context.Context, now time.Time, snap *i
 
 func (s *Scraper) scrapeInitialInfraAt(ctx context.Context, now time.Time, snap initialStartupSnapshot) map[string]string {
 	out := make(map[string]string)
-	if snap.hasNodes {
-		startAt := snap.nodesStart
+	if snap.nodes.present {
+		startAt := snap.nodes.startAt
 		if startAt.IsZero() {
 			startAt = snapshotStartTime(now)
 		}
-		out["Node"] = s.reconcileNodesList(snap.nodes, now, startAt, snap.nodesRV)
+		out["Node"] = s.reconcileNodesList(snap.nodes.items, now, startAt, snap.nodes.rv)
 	} else {
 		out["Node"], _ = s.scrapeNodes(ctx, now)
 	}
-	if snap.hasNamespaces {
-		startAt := snap.namespacesStart
+	if snap.namespaces.present {
+		startAt := snap.namespaces.startAt
 		if startAt.IsZero() {
 			startAt = snapshotStartTime(now)
 		}
-		s.reconcileNamespacesList(snap.namespaces, now, startAt, snap.namespacesRV)
-		out["Namespace"] = snap.namespacesRVStr
+		s.reconcileNamespacesList(snap.namespaces.items, now, startAt, parseResourceVersion(snap.namespaces.rv))
+		out["Namespace"] = listRVOrZero(snap.namespaces.rv)
 	} else {
 		out["Namespace"], _ = s.scrapeNamespaces(ctx, now)
 	}
@@ -256,40 +256,21 @@ func normalizeMapForDigest(m map[string]any) map[string]any {
 }
 
 func canonicalDigest(payload any) string {
-	// Fast path for flat typed structs without volatile k8s metadata/conditions (ScrapedPodPayload, DeploymentStrategy).
+	var target any = payload
 	switch v := payload.(type) {
-	case ScrapedPodPayload:
-		raw, err := json.Marshal(v)
-		if err != nil {
-			return ""
-		}
-		sum := sha256.Sum256(raw)
-		return hex.EncodeToString(sum[:])
 	case *ScrapedPodPayload:
 		if v == nil {
 			return ""
 		}
-		raw, err := json.Marshal(v)
-		if err != nil {
-			return ""
-		}
-		sum := sha256.Sum256(raw)
-		return hex.EncodeToString(sum[:])
 	case map[string]any:
-		raw, err := json.Marshal(normalizeMapForDigest(v))
-		if err != nil {
-			return ""
-		}
-		sum := sha256.Sum256(raw)
-		return hex.EncodeToString(sum[:])
-	default:
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return ""
-		}
-		sum := sha256.Sum256(raw)
-		return hex.EncodeToString(sum[:])
+		target = normalizeMapForDigest(v)
 	}
+	raw, err := json.Marshal(target)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func parseResourceVersion(rv string) uint64 {
@@ -469,13 +450,15 @@ func (s *Scraper) reconcileInfraKindAt(kind string, now, listStartedAt time.Time
 }
 
 func scrapeInfraList[T any](
+	ctx context.Context,
 	s *Scraper,
 	kind string,
 	now time.Time,
-	listFn func() ([]T, string, error),
+	listFn func(context.Context) ([]T, string, error),
 	buildFn func(*T) (key, name, ns, rv string, payload map[string]any, include bool),
 ) (string, error) {
 	return scrapeInfraListWithReconcile(
+		ctx,
 		s,
 		kind,
 		now,
@@ -487,14 +470,15 @@ func scrapeInfraList[T any](
 }
 
 func scrapeInfraListWithReconcile[T any](
+	ctx context.Context,
 	s *Scraper,
 	kind string,
 	now time.Time,
-	listFn func() ([]T, string, error),
+	listFn func(context.Context) ([]T, string, error),
 	reconcileFn func(items []T, now, listStartedAt time.Time, rv string) string,
 ) (string, error) {
 	listStartedAt := snapshotStartTime(now)
-	items, rv, err := listFn()
+	items, rv, err := listFn(ctx)
 	if err != nil {
 		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
 			s.logUnavailableOnce(kind, "listing", err)
@@ -653,6 +637,12 @@ func (s *Scraper) handleInfraWatchEventWithRawSigAt(
 				s.mu.Unlock()
 				return
 			}
+		}
+		if !existed || prev.digest != digest {
+			evType := EventNew
+			if existed {
+				evType = EventUpdate
+			}
 			delete(delMap, cacheKey)
 			kindCache[cacheKey] = cachedObject{
 				name:            name,
@@ -665,24 +655,7 @@ func (s *Scraper) handleInfraWatchEventWithRawSigAt(
 				observedAt:      now,
 				payload:         payload,
 			}
-			evVal := s.newInfraEvent(now, EventNew, payload)
-			ev = &evVal
-			seq = s.allocInfraSeqLocked()
-			hasSeq = true
-		} else if prev.digest != digest {
-			delete(delMap, cacheKey)
-			kindCache[cacheKey] = cachedObject{
-				name:            name,
-				namespace:       namespace,
-				digest:          digest,
-				rawSig:          rawSig,
-				rawSigGen:       rawSigGen,
-				resourceVersion: rv,
-				rv:              eventRV,
-				observedAt:      now,
-				payload:         payload,
-			}
-			evVal := s.newInfraEvent(now, EventUpdate, payload)
+			evVal := s.newInfraEvent(now, evType, payload)
 			ev = &evVal
 			seq = s.allocInfraSeqLocked()
 			hasSeq = true

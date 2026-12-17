@@ -16,7 +16,6 @@ package chamber
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -25,7 +24,7 @@ import (
 )
 
 func injectExtensionContainerWiring(ctr map[string]any, tlsCertMountPath string, resolvedImages map[string]string) {
-	rawImg := strings.TrimSpace(strVal(ctr["image"]))
+	rawImg := strings.TrimSpace(schema.AnyToString(ctr["image"]))
 	if rawImg != "" {
 		if rewritten, ok := resolvedImages[rawImg]; ok && rewritten != "" {
 			ctr["image"] = rewritten
@@ -35,10 +34,10 @@ func injectExtensionContainerWiring(ctr map[string]any, tlsCertMountPath string,
 		}
 	}
 
-	envList := sliceVal(ctr["env"])
+	envList := schema.AsSlice(ctr["env"])
 	hasKubeconfig := false
-	for _, rawE := range envList {
-		if em := mapVal(rawE); em != nil && strVal(em["name"]) == "KUBECONFIG" {
+	for _, em := range schema.SliceOfMaps(envList) {
+		if schema.AnyToString(em["name"]) == "KUBECONFIG" {
 			hasKubeconfig = true
 			break
 		}
@@ -51,12 +50,10 @@ func injectExtensionContainerWiring(ctr map[string]any, tlsCertMountPath string,
 	}
 	ctr["env"] = envList
 
-	mounts := sliceVal(ctr["volumeMounts"])
+	mounts := schema.AsSlice(ctr["volumeMounts"])
 	existingPaths := map[string]bool{}
-	for _, rawM := range mounts {
-		if mm := mapVal(rawM); mm != nil {
-			existingPaths[strVal(mm["mountPath"])] = true
-		}
+	for _, mm := range schema.SliceOfMaps(mounts) {
+		existingPaths[schema.AnyToString(mm["mountPath"])] = true
 	}
 	if !existingPaths["/etc/kubernetes/pki"] {
 		mounts = append(mounts, map[string]any{
@@ -146,63 +143,31 @@ func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[stri
 
 	rendered := make([]map[string]any, 0, len(ext.HostDocs))
 	for _, doc := range ext.HostDocs {
-		cp := deepCopyMap(doc)
-		meta := mapVal(cp["metadata"])
-		if meta == nil {
-			meta = map[string]any{}
-			cp["metadata"] = meta
-		}
-		labels := map[string]any{}
-		for k, v := range mapVal(meta["labels"]) {
-			labels[k] = v
-		}
+		cp := schema.DeepCopyMap(doc)
+		meta := schema.EnsureMap(cp, "metadata")
+		labels := schema.EnsureMap(meta, "labels")
 		labels["app.kubernetes.io/part-of"] = schema.ChamberPartOfLabelValue
 		labels["kueue-optimizer.gke.io/extension"] = ext.Name
-		meta["labels"] = labels
 
-		if strVal(cp["kind"]) == "Deployment" {
-			depName := strVal(meta["name"])
-			spec := mapVal(cp["spec"])
-			if spec == nil {
-				spec = map[string]any{}
-				cp["spec"] = spec
-			}
-			tpl := mapVal(spec["template"])
-			if tpl == nil {
-				tpl = map[string]any{}
-				spec["template"] = tpl
-			}
-			tMeta := mapVal(tpl["metadata"])
-			if tMeta == nil {
-				tMeta = map[string]any{}
-				tpl["metadata"] = tMeta
-			}
-			tLabels := map[string]any{}
-			for k, v := range mapVal(tMeta["labels"]) {
-				tLabels[k] = v
-			}
+		if schema.AsString(cp["kind"]) == "Deployment" {
+			depName := schema.AnyToString(meta["name"])
+			tpl := schema.EnsureMap(schema.EnsureMap(cp, "spec"), "template")
+			tLabels := schema.EnsureMap(schema.EnsureMap(tpl, "metadata"), "labels")
 			tLabels["app.kubernetes.io/part-of"] = schema.ChamberPartOfLabelValue
 			tLabels["kueue-optimizer.gke.io/extension"] = ext.Name
 			if depName != "" {
 				tLabels["kueue-optimizer.gke.io/deployment"] = depName
 			}
-			tMeta["labels"] = tLabels
 
-			podSpec := mapVal(tpl["spec"])
-			if podSpec == nil {
-				podSpec = map[string]any{}
-				tpl["spec"] = podSpec
-			}
+			podSpec := schema.EnsureMap(tpl, "spec")
 			delete(podSpec, "serviceAccountName")
 			delete(podSpec, "serviceAccount")
 			podSpec["automountServiceAccountToken"] = false
 
-			volumes := sliceVal(podSpec["volumes"])
+			volumes := schema.AsSlice(podSpec["volumes"])
 			existingVols := map[string]bool{}
-			for _, rawV := range volumes {
-				if vm := mapVal(rawV); vm != nil {
-					existingVols[strVal(vm["name"])] = true
-				}
+			for _, vm := range schema.SliceOfMaps(volumes) {
+				existingVols[schema.AnyToString(vm["name"])] = true
 			}
 			if !existingVols["kwok-pki"] {
 				volumes = append(volumes, map[string]any{
@@ -244,17 +209,13 @@ func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[stri
 			}
 			podSpec["volumes"] = volumes
 
-			for _, rawCtr := range sliceVal(podSpec["containers"]) {
-				if ctr := mapVal(rawCtr); ctr != nil {
-					injectExtensionContainerWiring(ctr, ext.TLSCertMountPath, resolvedImages)
-				}
+			for _, ctr := range schema.SliceOfMaps(podSpec["containers"]) {
+				injectExtensionContainerWiring(ctr, ext.TLSCertMountPath, resolvedImages)
 			}
 			var userInits []any
-			for _, rawICtr := range sliceVal(podSpec["initContainers"]) {
-				if ictr := mapVal(rawICtr); ictr != nil {
-					injectExtensionContainerWiring(ictr, ext.TLSCertMountPath, resolvedImages)
-					userInits = append(userInits, ictr)
-				}
+			for _, ictr := range schema.SliceOfMaps(podSpec["initContainers"]) {
+				injectExtensionContainerWiring(ictr, ext.TLSCertMountPath, resolvedImages)
+				userInits = append(userInits, ictr)
 			}
 			var prependInits []any
 			if hasCRDs {
@@ -291,85 +252,64 @@ func PatchPrometheusExtensionScrapes(promPath string, extensions []*ChamberExten
 		return nil
 	}
 
-	rawBytes, err := os.ReadFile(promPath)
-	if err != nil {
-		return fmt.Errorf("read %q: %w", promPath, err)
-	}
-	rawText := string(rawBytes)
-	header := LeadingYAMLHeader(rawText)
-	docs, err := decodeYAMLNodeDocs(rawText)
-	if err != nil {
-		return fmt.Errorf("parse %q: %w", promPath, err)
-	}
-	if len(docs) == 0 {
-		return fmt.Errorf("expected YAML mapping in %s, got empty file", promPath)
-	}
-	root := unwrapDocNode(docs[0])
-	if root == nil || root.Kind != yaml.MappingNode {
-		return fmt.Errorf("expected YAML mapping in %s", promPath)
-	}
-
-	interval := "10s"
-	if globalNode, gIdx := mappingGet(root, "global"); gIdx >= 0 && globalNode.Kind == yaml.MappingNode {
-		if siNode, siIdx := mappingGet(globalNode, "scrape_interval"); siIdx >= 0 && siNode.Value != "" {
-			interval = siNode.Value
-		}
-	}
-
-	scrapeSeq := mappingEnsureSeq(root, "scrape_configs")
-	existingJobs := map[string]bool{}
-	for _, item := range scrapeSeq.Content {
-		if item.Kind == yaml.MappingNode {
-			if jn, jIdx := mappingGet(item, "job_name"); jIdx >= 0 && jn.Value != "" {
-				existingJobs[jn.Value] = true
+	return mutateYAMLMappingFile(promPath, "", func(root *yaml.Node) error {
+		interval := "10s"
+		if globalNode, gIdx := mappingGet(root, "global"); gIdx >= 0 && globalNode.Kind == yaml.MappingNode {
+			if siNode, siIdx := mappingGet(globalNode, "scrape_interval"); siIdx >= 0 && siNode.Value != "" {
+				interval = siNode.Value
 			}
 		}
-	}
 
-	for _, et := range targets {
-		if existingJobs[et.tgt.JobName] {
-			return fmt.Errorf("duplicate Prometheus job_name %q in %s", et.tgt.JobName, promPath)
+		scrapeSeq := mappingEnsureSeq(root, "scrape_configs")
+		existingJobs := map[string]bool{}
+		for _, item := range scrapeSeq.Content {
+			if item.Kind == yaml.MappingNode {
+				if jn, jIdx := mappingGet(item, "job_name"); jIdx >= 0 && jn.Value != "" {
+					existingJobs[jn.Value] = true
+				}
+			}
 		}
-		existingJobs[et.tgt.JobName] = true
-		entry := map[string]any{
-			"job_name":        et.tgt.JobName,
-			"scrape_interval": interval,
-			"metrics_path":    et.tgt.Path,
-			"scheme":          et.tgt.Scheme,
-			"static_configs": []any{
-				map[string]any{
-					"targets": []any{fmt.Sprintf("%s:%d", et.tgt.Service, et.tgt.Port)},
-					"labels": map[string]any{
-						"component": "extension-" + et.extName,
-						"extension": et.extName,
+
+		for _, et := range targets {
+			if existingJobs[et.tgt.JobName] {
+				return fmt.Errorf("duplicate Prometheus job_name %q in %s", et.tgt.JobName, promPath)
+			}
+			existingJobs[et.tgt.JobName] = true
+			entry := map[string]any{
+				"job_name":        et.tgt.JobName,
+				"scrape_interval": interval,
+				"metrics_path":    et.tgt.Path,
+				"scheme":          et.tgt.Scheme,
+				"static_configs": []any{
+					map[string]any{
+						"targets": []any{fmt.Sprintf("%s:%d", et.tgt.Service, et.tgt.Port)},
+						"labels": map[string]any{
+							"component": "extension-" + et.extName,
+							"extension": et.extName,
+						},
 					},
 				},
-			},
-		}
-		if et.tgt.Scheme == "https" {
-			entry["tls_config"] = map[string]any{
-				"ca_file":     "/etc/kubernetes/pki/ca.crt",
-				"server_name": et.tgt.Service,
 			}
-		}
-		if et.tgt.AuthToken {
-			entry["authorization"] = map[string]any{
-				"type":        "Bearer",
-				"credentials": "kwok-metrics-reader-token",
+			if et.tgt.Scheme == "https" {
+				entry["tls_config"] = map[string]any{
+					"ca_file":     "/etc/kubernetes/pki/ca.crt",
+					"server_name": et.tgt.Service,
+				}
 			}
+			if et.tgt.AuthToken {
+				entry["authorization"] = map[string]any{
+					"type":        "Bearer",
+					"credentials": "kwok-metrics-reader-token",
+				}
+			}
+			node, encErr := encodeValueToNode(entry)
+			if encErr != nil {
+				return fmt.Errorf("encode Prometheus job %q: %w", et.tgt.JobName, encErr)
+			}
+			scrapeSeq.Content = append(scrapeSeq.Content, node)
 		}
-		node, encErr := encodeValueToNode(entry)
-		if encErr != nil {
-			return fmt.Errorf("encode Prometheus job %q: %w", et.tgt.JobName, encErr)
-		}
-		scrapeSeq.Content = append(scrapeSeq.Content, node)
-	}
-
-	body, err := encodeYAMLNodeDocs(docs)
-	if err != nil {
-		return fmt.Errorf("encode %q: %w", promPath, err)
-	}
-	return os.WriteFile(promPath, []byte(header+body), 0o644)
+		return nil
+	})
 }
 
 // PatchKustomizationExtensions registers extension host manifest files and CRD/bootstrap
@@ -378,79 +318,50 @@ func PatchKustomizationExtensions(kustPath string, extensionResourceFiles []stri
 	if len(extensionResourceFiles) == 0 && len(crdConfigMaps) == 0 {
 		return nil
 	}
-	rawBytes, err := os.ReadFile(kustPath)
-	if err != nil {
-		return fmt.Errorf("read %q: %w", kustPath, err)
-	}
-	rawText := string(rawBytes)
-	header := LeadingYAMLHeader(rawText)
-	docs, err := decodeYAMLNodeDocs(rawText)
-	if err != nil {
-		return fmt.Errorf("parse %q: %w", kustPath, err)
-	}
-	if len(docs) == 0 {
-		return fmt.Errorf("expected YAML mapping in %s, got empty file", kustPath)
-	}
-	root := unwrapDocNode(docs[0])
-	if root == nil || root.Kind != yaml.MappingNode {
-		return fmt.Errorf("expected YAML mapping in %s", kustPath)
-	}
-
-	resSeq := mappingEnsureSeq(root, "resources")
-	existingRes := map[string]bool{}
-	for _, r := range resSeq.Content {
-		existingRes[r.Value] = true
-	}
-	for _, rf := range extensionResourceFiles {
-		if !existingRes[rf] {
-			resSeq.Content = append(resSeq.Content, scalarStrNode(rf))
-			existingRes[rf] = true
+	return mutateYAMLMappingFile(kustPath, "", func(root *yaml.Node) error {
+		resSeq := mappingEnsureSeq(root, "resources")
+		existingRes := map[string]bool{}
+		for _, r := range resSeq.Content {
+			existingRes[r.Value] = true
 		}
-	}
-
-	cmSeq := mappingEnsureSeq(root, "configMapGenerator")
-	existingCMs := map[string]bool{}
-	for _, cm := range cmSeq.Content {
-		if cm.Kind == yaml.MappingNode {
-			if nNode, idx := mappingGet(cm, "name"); idx >= 0 && nNode.Value != "" {
-				existingCMs[nNode.Value] = true
+		for _, rf := range extensionResourceFiles {
+			if !existingRes[rf] {
+				resSeq.Content = append(resSeq.Content, scalarStrNode(rf))
+				existingRes[rf] = true
 			}
 		}
-	}
-	for _, pair := range crdConfigMaps {
-		cmName, relFile := pair[0], pair[1]
-		if existingCMs[cmName] {
-			continue
-		}
-		cmNode, encErr := encodeValueToNode(map[string]any{
-			"name":  cmName,
-			"files": []any{relFile},
-		})
-		if encErr != nil {
-			return fmt.Errorf("encode configMapGenerator %q: %w", cmName, encErr)
-		}
-		cmSeq.Content = append(cmSeq.Content, cmNode)
-		existingCMs[cmName] = true
-	}
 
-	body, err := encodeYAMLNodeDocs(docs)
-	if err != nil {
-		return fmt.Errorf("encode %q: %w", kustPath, err)
-	}
-	return os.WriteFile(kustPath, []byte(header+body), 0o644)
+		cmSeq := mappingEnsureSeq(root, "configMapGenerator")
+		existingCMs := map[string]bool{}
+		for _, cm := range cmSeq.Content {
+			if cm.Kind == yaml.MappingNode {
+				if nNode, idx := mappingGet(cm, "name"); idx >= 0 && nNode.Value != "" {
+					existingCMs[nNode.Value] = true
+				}
+			}
+		}
+		for _, pair := range crdConfigMaps {
+			cmName, relFile := pair[0], pair[1]
+			if existingCMs[cmName] {
+				continue
+			}
+			cmNode, encErr := encodeValueToNode(map[string]any{
+				"name":  cmName,
+				"files": []any{relFile},
+			})
+			if encErr != nil {
+				return fmt.Errorf("encode configMapGenerator %q: %w", cmName, encErr)
+			}
+			cmSeq.Content = append(cmSeq.Content, cmNode)
+			existingCMs[cmName] = true
+		}
+		return nil
+	})
 }
 
 // OrderNamespacesFirst returns manifest documents with Namespace objects first, preserving relative order.
 func OrderNamespacesFirst(docs []map[string]any) []map[string]any {
-	var nsDocs, otherDocs []map[string]any
-	for _, d := range docs {
-		if strVal(d["kind"]) == "Namespace" {
-			nsDocs = append(nsDocs, d)
-		} else {
-			otherDocs = append(otherDocs, d)
-		}
-	}
-	return append(nsDocs, otherDocs...)
+	return schema.OrderNamespacesFirst(docs)
 }
 
 // SubstituteCABundleInDocs substitutes __KWOK_CA_BUNDLE__ and caBundle fields inside virtual manifest maps.

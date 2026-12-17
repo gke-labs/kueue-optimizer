@@ -24,13 +24,9 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
-	jobsetfake "sigs.k8s.io/jobset/client-go/clientset/versioned/fake"
-	kueuefake "sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
 )
 
 func TestRunPropagatesOutputLogWriteSyncAndCloseIOErrors(t *testing.T) {
@@ -74,10 +70,7 @@ func TestRunPropagatesOutputLogWriteSyncAndCloseIOErrors(t *testing.T) {
 		}
 
 		// Emit a live watch event; the resulting Append failure must call cancelRun() and abort Run().
-		fw.Add(&corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{Name: "node-io-fail", ResourceVersion: "10"},
-			Status:     corev1.NodeStatus{Phase: corev1.NodeRunning},
-		})
+		fw.Add(testNode("node-io-fail", withNodeRV("10"), withNodePhase("Running")))
 
 		select {
 		case err := <-runDone:
@@ -287,37 +280,17 @@ func TestCheckReadyMarkerFileCLI(t *testing.T) {
 }
 
 func TestScraperRunRemovesStaleReadyFileBeforeSync(t *testing.T) {
-	tmpDir := t.TempDir()
 	readyPath := filepath.Join(t.TempDir(), "ready.json")
 	staleTime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	if err := writeReadyMarkerFile(readyPath, staleTime, "stale"); err != nil {
 		t.Fatalf("write stale ready marker: %v", err)
 	}
 
-	infraLog, err := NewJSONEventLog(filepath.Join(tmpDir, "infra.json"))
-	if err != nil {
-		t.Fatalf("NewJSONEventLog infra: %v", err)
-	}
-	defer func() { _ = infraLog.Close() }()
-	wfLog, err := NewJSONEventLog(filepath.Join(tmpDir, "workflows.json"))
-	if err != nil {
-		t.Fatalf("NewJSONEventLog workflows: %v", err)
-	}
-	defer func() { _ = wfLog.Close() }()
-	execLog, err := NewJSONEventLog(filepath.Join(tmpDir, "execution-time.json"))
-	if err != nil {
-		t.Fatalf("NewJSONEventLog exec: %v", err)
-	}
-	defer func() { _ = execLog.Close() }()
-
-	s := NewScraper(Config{
-		Interval:          5 * time.Second,
-		ClusterName:       "fresh",
-		ReadyFile:         readyPath,
-		InfraFile:         filepath.Join(tmpDir, "infra.json"),
-		WorkflowsFile:     filepath.Join(tmpDir, "workflows.json"),
-		ExecutionTimeFile: filepath.Join(tmpDir, "execution-time.json"),
-	}, kubefake.NewSimpleClientset(), kueuefake.NewSimpleClientset(), jobsetfake.NewSimpleClientset(), nil, infraLog, wfLog, execLog)
+	s := newTestScraper(t, Config{
+		Interval:    5 * time.Second,
+		ClusterName: "fresh",
+		ReadyFile:   readyPath,
+	}, nil, nil, nil)
 
 	// Pre-canceled context exits immediately without writing a new ready marker; the stale one must be gone.
 	ctx, cancel := context.WithCancel(context.Background())

@@ -15,9 +15,10 @@
 package scenarioreadme
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -34,12 +35,6 @@ var (
 		"slice",
 		"rack",
 		"island",
-	}
-	baseNodeResourceKeys = map[string]bool{
-		"cpu":               true,
-		"memory":            true,
-		"pods":              true,
-		"ephemeral-storage": true,
 	}
 )
 
@@ -77,8 +72,19 @@ func normalizeGroupLabelValue(labelKey, labelVal string) string {
 	return labelVal
 }
 
-func isNonAccelResource(resourceKey string) bool {
-	return baseNodeResourceKeys[resourceKey] || strings.HasPrefix(resourceKey, "hugepages-")
+func sortPairList(pairs [][2]string) {
+	slices.SortFunc(pairs, func(a, b [2]string) int {
+		return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1]))
+	})
+}
+
+func sortedPlainPairs(m map[string]any) [][2]string {
+	pairs := make([][2]string, 0, len(m))
+	for k, v := range m {
+		pairs = append(pairs, [2]string{k, pyStr(v)})
+	}
+	sortPairList(pairs)
+	return pairs
 }
 
 func encodePairList(b *strings.Builder, pairs [][2]string) {
@@ -91,12 +97,12 @@ func encodePairList(b *strings.Builder, pairs [][2]string) {
 
 // NodeGroupFingerprint computes a deterministic signature defining a distinct hardware/label node group.
 func NodeGroupFingerprint(nodeObj map[string]any, nonUniqueLabelKeys map[string]bool) string {
-	meta := asMap(nodeObj["metadata"])
-	labels := asMap(meta["labels"])
-	spec := asMap(nodeObj["spec"])
-	status := asMap(nodeObj["status"])
-	capMap := asMap(status["capacity"])
-	allocMap := asMap(status["allocatable"])
+	meta := schema.AsMap(nodeObj["metadata"])
+	labels := schema.AsMap(meta["labels"])
+	spec := schema.AsMap(nodeObj["spec"])
+	status := schema.AsMap(nodeObj["status"])
+	capMap := schema.AsMap(status["capacity"])
+	allocMap := schema.AsMap(status["allocatable"])
 	if len(allocMap) == 0 {
 		allocMap = capMap
 	}
@@ -107,38 +113,13 @@ func NodeGroupFingerprint(nodeObj map[string]any, nonUniqueLabelKeys map[string]
 			groupLabels = append(groupLabels, [2]string{k, normalizeGroupLabelValue(k, pyStr(v))})
 		}
 	}
-	sort.Slice(groupLabels, func(i, j int) bool {
-		if groupLabels[i][0] != groupLabels[j][0] {
-			return groupLabels[i][0] < groupLabels[j][0]
-		}
-		return groupLabels[i][1] < groupLabels[j][1]
-	})
-
-	capSig := make([][2]string, 0, len(capMap))
-	for k, v := range capMap {
-		capSig = append(capSig, [2]string{k, pyStr(v)})
-	}
-	sort.Slice(capSig, func(i, j int) bool {
-		if capSig[i][0] != capSig[j][0] {
-			return capSig[i][0] < capSig[j][0]
-		}
-		return capSig[i][1] < capSig[j][1]
-	})
-
-	allocSig := make([][2]string, 0, len(allocMap))
-	for k, v := range allocMap {
-		allocSig = append(allocSig, [2]string{k, pyStr(v)})
-	}
-	sort.Slice(allocSig, func(i, j int) bool {
-		if allocSig[i][0] != allocSig[j][0] {
-			return allocSig[i][0] < allocSig[j][0]
-		}
-		return allocSig[i][1] < allocSig[j][1]
-	})
+	sortPairList(groupLabels)
+	capSig := sortedPlainPairs(capMap)
+	allocSig := sortedPlainPairs(allocMap)
 
 	var taintsSig [][3]string
-	for _, rawT := range asSlice(spec["taints"]) {
-		t := asMap(rawT)
+	for _, rawT := range schema.AsSlice(spec["taints"]) {
+		t := schema.AsMap(rawT)
 		if t == nil {
 			continue
 		}
@@ -148,14 +129,8 @@ func NodeGroupFingerprint(nodeObj map[string]any, nonUniqueLabelKeys map[string]
 			pyStrOrEmpty(t["effect"]),
 		})
 	}
-	sort.Slice(taintsSig, func(i, j int) bool {
-		if taintsSig[i][0] != taintsSig[j][0] {
-			return taintsSig[i][0] < taintsSig[j][0]
-		}
-		if taintsSig[i][1] != taintsSig[j][1] {
-			return taintsSig[i][1] < taintsSig[j][1]
-		}
-		return taintsSig[i][2] < taintsSig[j][2]
+	slices.SortFunc(taintsSig, func(a, b [3]string) int {
+		return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1]), cmp.Compare(a[2], b[2]))
 	})
 
 	var b strings.Builder
@@ -173,10 +148,19 @@ func NodeGroupFingerprint(nodeObj map[string]any, nonUniqueLabelKeys map[string]
 	return b.String()
 }
 
+func nodePoolLabel(labels map[string]any) string {
+	return firstTruthyStr(
+		labels["cloud.google.com/gke-nodepool"],
+		labels["kueue.x-k8s.io/resource-flavor"],
+		labels["kueue-optimizer.gke.io/node-pool"],
+		labels["node-role.kubernetes.io/role"],
+	)
+}
+
 // DescribeNodeGroup produces a concise human-readable title for a node group.
 func DescribeNodeGroup(sampleNode map[string]any, groupIdx int, groupNodes []map[string]any) string {
-	labels := asMap(asMap(sampleNode["metadata"])["labels"])
-	capMap := asMap(asMap(sampleNode["status"])["capacity"])
+	labels := schema.AsMap(schema.AsMap(sampleNode["metadata"])["labels"])
+	capMap := schema.AsMap(schema.AsMap(sampleNode["status"])["capacity"])
 
 	machine := firstTruthyStr(
 		labels["node.kubernetes.io/instance-type"],
@@ -190,12 +174,7 @@ func DescribeNodeGroup(sampleNode map[string]any, groupIdx int, groupNodes []map
 		labels["cloud.google.com/gke-accelerator"],
 		labels["kueue-optimizer.gke.io/accelerator"],
 	)
-	pool := firstTruthyStr(
-		labels["cloud.google.com/gke-nodepool"],
-		labels["kueue.x-k8s.io/resource-flavor"],
-		labels["kueue-optimizer.gke.io/node-pool"],
-		labels["node-role.kubernetes.io/role"],
-	)
+	pool := nodePoolLabel(labels)
 
 	var parts []string
 	if machine != "" {
@@ -207,14 +186,7 @@ func DescribeNodeGroup(sampleNode map[string]any, groupIdx int, groupNodes []map
 	if pool != "" && !strings.Contains(machine, pool) {
 		distinctPools := make(map[string]bool)
 		for _, gn := range groupNodes {
-			gl := asMap(asMap(gn["metadata"])["labels"])
-			gp := firstTruthyStr(
-				gl["cloud.google.com/gke-nodepool"],
-				gl["kueue.x-k8s.io/resource-flavor"],
-				gl["kueue-optimizer.gke.io/node-pool"],
-				gl["node-role.kubernetes.io/role"],
-			)
-			if gp != "" {
+			if gp := nodePoolLabel(schema.AsMap(schema.AsMap(gn["metadata"])["labels"])); gp != "" {
 				distinctPools[gp] = true
 			}
 		}
@@ -241,23 +213,17 @@ func DescribeNodeGroup(sampleNode map[string]any, groupIdx int, groupNodes []map
 	if len(parts) == 0 {
 		capKeys := make([]string, 0, len(capMap))
 		for k := range capMap {
-			if !isNonAccelResource(k) {
+			if !schema.IsNonAccelResource(k) {
 				capKeys = append(capKeys, k)
 			}
 		}
-		sort.Strings(capKeys)
+		slices.Sort(capKeys)
 		accelRes := make([]string, 0, len(capKeys))
 		for _, k := range capKeys {
 			accelRes = append(accelRes, fmt.Sprintf("%sx %s", pyStr(capMap[k]), k))
 		}
-		cpuS := "?"
-		if v, ok := capMap["cpu"]; ok {
-			cpuS = pyStr(v)
-		}
-		memS := "?"
-		if v, ok := capMap["memory"]; ok {
-			memS = pyStr(v)
-		}
+		cpuS := mapStrOr(capMap, "cpu", "?")
+		memS := mapStrOr(capMap, "memory", "?")
 		if len(accelRes) > 0 {
 			parts = append(parts, fmt.Sprintf("%s (%s CPU, %s RAM)", strings.Join(accelRes, ", "), cpuS, memS))
 		} else {
@@ -286,13 +252,13 @@ func ExtractRGTotals(objSpec map[string]any) RGTotals {
 	}
 	seenFlavors := make(map[string]bool)
 	seenNom := make(map[string]bool)
-	for _, rawRG := range asSlice(objSpec["resourceGroups"]) {
-		rg := asMap(rawRG)
+	for _, rawRG := range schema.AsSlice(objSpec["resourceGroups"]) {
+		rg := schema.AsMap(rawRG)
 		if rg == nil {
 			continue
 		}
-		for _, rawFlv := range asSlice(rg["flavors"]) {
-			flv := asMap(rawFlv)
+		for _, rawFlv := range schema.AsSlice(rg["flavors"]) {
+			flv := schema.AsMap(rawFlv)
 			if flv == nil {
 				continue
 			}
@@ -301,8 +267,8 @@ func ExtractRGTotals(objSpec map[string]any) RGTotals {
 				seenFlavors[fName] = true
 				res.FlavorsUsed = append(res.FlavorsUsed, fName)
 			}
-			for _, rawRE := range asSlice(flv["resources"]) {
-				re := asMap(rawRE)
+			for _, rawRE := range schema.AsSlice(flv["resources"]) {
+				re := schema.AsMap(rawRE)
 				if re == nil {
 					continue
 				}
@@ -353,7 +319,7 @@ func classifyNodes(nodesByName map[string]map[string]any, nodeOrder []string) *c
 
 	labelValSets := make(map[string]map[string]bool)
 	for _, nObj := range allNodes {
-		labels := asMap(asMap(nObj["metadata"])["labels"])
+		labels := schema.AsMap(schema.AsMap(nObj["metadata"])["labels"])
 		for lk, lv := range labels {
 			if labelValSets[lk] == nil {
 				labelValSets[lk] = make(map[string]bool)
@@ -363,10 +329,7 @@ func classifyNodes(nodesByName map[string]map[string]any, nodeOrder []string) *c
 	}
 
 	nonUniqueLabelKeys := make(map[string]bool)
-	maxDistinct := totalNodeCount / 8
-	if maxDistinct < 8 {
-		maxDistinct = 8
-	}
+	maxDistinct := max(totalNodeCount/8, 8)
 	for lk, vset := range labelValSets {
 		if isUniqueNodeLabel(lk) {
 			continue
@@ -390,21 +353,21 @@ func classifyNodes(nodesByName map[string]map[string]any, nodeOrder []string) *c
 	for _, fp := range fpOrder {
 		nodeGroups = append(nodeGroups, groupedMap[fp])
 	}
-	sort.SliceStable(nodeGroups, func(i, j int) bool {
-		if len(nodeGroups[i]) != len(nodeGroups[j]) {
-			return len(nodeGroups[i]) > len(nodeGroups[j])
+	slices.SortStableFunc(nodeGroups, func(a, b []map[string]any) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
 		}
-		ni := pyStrOrEmpty(asMap(nodeGroups[i][0]["metadata"])["name"])
-		nj := pyStrOrEmpty(asMap(nodeGroups[j][0]["metadata"])["name"])
-		return ni < nj
+		na := pyStrOrEmpty(schema.AsMap(a[0]["metadata"])["name"])
+		nb := pyStrOrEmpty(schema.AsMap(b[0]["metadata"])["name"])
+		return cmp.Compare(na, nb)
 	})
 
 	clusterCap := make(map[string]float64)
 	clusterAlloc := make(map[string]float64)
 	for _, nObj := range allNodes {
-		st := asMap(nObj["status"])
-		capMap := asMap(st["capacity"])
-		allocMap := asMap(st["allocatable"])
+		st := schema.AsMap(nObj["status"])
+		capMap := schema.AsMap(st["capacity"])
+		allocMap := schema.AsMap(st["allocatable"])
 		if len(allocMap) == 0 {
 			allocMap = capMap
 		}
@@ -419,15 +382,15 @@ func classifyNodes(nodesByName map[string]map[string]any, nodeOrder []string) *c
 	var accelResources []string
 	var otherRes []string
 	for rk := range clusterCap {
-		if !isNonAccelResource(rk) {
+		if !schema.IsNonAccelResource(rk) {
 			accelResources = append(accelResources, rk)
 		}
 		if rk != "cpu" && rk != "memory" && rk != "pods" {
 			otherRes = append(otherRes, rk)
 		}
 	}
-	sort.Strings(accelResources)
-	sort.Strings(otherRes)
+	slices.Sort(accelResources)
+	slices.Sort(otherRes)
 
 	primaryAccel := ""
 	if len(accelResources) > 0 {

@@ -20,11 +20,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/internal/scenariogen/common"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // CheckOptions configures drift and hygiene checks against a self-tests suite directory.
@@ -38,8 +38,6 @@ type CheckOptions struct {
 	// When nil, ExtractChamberLengthWarning is used.
 	ExtractWarningFn func(scDir string) string
 }
-
-var fenceOpenRe = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
 
 // BuildAll101Scenarios constructs all 101 deterministic single-cluster self-test scenarios (st01-st101).
 func BuildAll101Scenarios() []*ScenarioSpec {
@@ -130,50 +128,7 @@ func BuildExpectedSuiteFiles(opts *RenderOptions) (map[string]string, error) {
 // ExtractChamberLengthWarning extracts the marked chamber-length warning block
 // (markers included) from scDir/AGENTS.md, matching pkg/scenarioreadme.
 func ExtractChamberLengthWarning(scDir string) string {
-	agentsPath := filepath.Join(scDir, "AGENTS.md")
-	data, err := os.ReadFile(agentsPath)
-	if err != nil {
-		return ""
-	}
-	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
-	var fenceChar byte
-	fenceLen := 0
-	beginIdx := -1
-	for idx, line := range lines {
-		if fenceChar != 0 {
-			strippedLead := strings.TrimLeft(line, " ")
-			leadSpaces := len(line) - len(strippedLead)
-			if leadSpaces <= 3 && strings.HasPrefix(strippedLead, strings.Repeat(string(fenceChar), fenceLen)) &&
-				strings.Trim(strings.TrimSpace(strippedLead), string(fenceChar)) == "" {
-				fenceChar = 0
-				fenceLen = 0
-			}
-			continue
-		}
-		if m := fenceOpenRe.FindStringSubmatch(line); m != nil {
-			markerRun, info := m[1], m[2]
-			if markerRun[0] == '~' || !strings.ContainsRune(info, '`') {
-				fenceChar = markerRun[0]
-				fenceLen = len(markerRun)
-				continue
-			}
-		}
-		leadingWS := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
-		if strings.ContainsRune(leadingWS, '\t') || len(leadingWS) > 3 {
-			continue
-		}
-		stripped := strings.TrimSpace(line)
-		if stripped == ChamberLengthWarningBegin {
-			beginIdx = idx
-		} else if stripped == ChamberLengthWarningEnd && beginIdx >= 0 {
-			body := strings.TrimSpace(strings.Join(lines[beginIdx+1:idx], "\n"))
-			if body != "" {
-				return strings.TrimSpace(strings.Join(lines[beginIdx:idx+1], "\n"))
-			}
-			beginIdx = -1
-		}
-	}
-	return ""
+	return schema.ExtractChamberLengthWarning(scDir)
 }
 
 // CheckSuiteSync compares suiteDir on disk against the generator output and returns
@@ -322,22 +277,9 @@ func Generate(suiteDir string, opts *RenderOptions, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	relKeys := make([]string, 0, len(expected))
-	for k := range expected {
-		relKeys = append(relKeys, k)
-	}
-	sort.Strings(relKeys)
-
-	written := 0
-	for _, rel := range relKeys {
-		fullPath := filepath.Join(suiteDir, filepath.FromSlash(rel))
-		changed, err := common.WriteTextIfChanged(fullPath, expected[rel])
-		if err != nil {
-			return fmt.Errorf("write %s: %w", fullPath, err)
-		}
-		if changed {
-			written++
-		}
+	written, err := common.WriteFilesSorted(suiteDir, expected)
+	if err != nil {
+		return err
 	}
 	if out != nil {
 		numScenarios := (len(expected) - 2) / 4

@@ -17,7 +17,8 @@ package runner
 import (
 	"context"
 	"fmt"
-	"math"
+	"maps"
+	"slices"
 	"sort"
 	"time"
 
@@ -73,21 +74,13 @@ func (s *multiKueueReplaySession) resubmitEvictedLocalT0(ctx context.Context, ke
 		return nil
 	}
 	prog := s.progress[key]
-	var detected [][2]string
-	for wlKey := range resubMap {
-		if prog.Finished[wlKey] || prog.CancelledInit[wlKey] || prog.ResubmittedInit[wlKey] {
-			continue
-		}
-		if evicted[wlKey] || (!present[wlKey] && !finished[wlKey]) {
-			detected = append(detected, wlKey)
-		}
-	}
-	sort.Slice(detected, func(i, j int) bool {
-		if detected[i][0] != detected[j][0] {
-			return detected[i][0] < detected[j][0]
-		}
-		return detected[i][1] < detected[j][1]
-	})
+	detected := collectSortedEvictedT0Keys(
+		slices.Collect(maps.Keys(resubMap)),
+		present, finished, evicted, true,
+		func(wk [2]string) bool {
+			return prog.Finished[wk] || prog.CancelledInit[wk] || prog.ResubmittedInit[wk]
+		},
+	)
 	client := s.chambers[key].ChamberClient()
 	for _, wlKey := range detected {
 		iwl := resubMap[wlKey]
@@ -100,14 +93,7 @@ func (s *multiKueueReplaySession) resubmitEvictedLocalT0(ctx context.Context, ke
 			return err
 		}
 		prog.ResubmittedInit[wlKey] = true
-		appliedName := metaName(it.Manifest)
-		if appliedName == "" {
-			appliedName = it.Name
-		}
-		appliedKind := asString(it.Manifest["kind"])
-		if appliedKind == "" {
-			appliedKind = it.ObjectKind
-		}
+		appliedName, appliedKind := appliedNameAndKind(it.Manifest, it.Name, it.ObjectKind)
 		s.submittedNonCancelled[key][[2]string{it.Namespace, appliedName}] = [3]string{it.Namespace, it.LocalQueueName, appliedName}
 		s.totalPlanned++
 		s.submittedCount++
@@ -136,8 +122,7 @@ func (s *multiKueueReplaySession) resubmitEvictedLocalT0(ctx context.Context, ke
 }
 
 func (s *multiKueueReplaySession) probeVanishedUnseenWorkflows(ctx context.Context, key string, prog *clusterProgress, now time.Time, isWorker bool) {
-	graceSec := math.Max(2.0, s.pollIntervalSec*2.0)
-	cooldownSec := math.Max(5.0, s.pollIntervalSec*4.0)
+	graceSec, cooldownSec := vanishProbeThresholds(s.pollIntervalSec)
 	type cand struct {
 		last  time.Time
 		owner OwnerKey
@@ -171,16 +156,8 @@ func (s *multiKueueReplaySession) probeVanishedUnseenWorkflows(ctx context.Conte
 	limit := min(16, len(cands))
 	for _, c := range cands[:limit] {
 		prog.LastProbeAt[c.owner] = now
-		pPath, err := deleteRESTPath(prog.OwnerAPIVersion[c.owner], c.owner.Kind, c.owner.Namespace, c.owner.Name)
-		if err != nil {
-			continue
-		}
-		st, _, err := client.APIRequest(ctx, "GET", pPath, nil, "", reqOpts)
-		if err != nil && st == 0 {
-			continue
-		}
-		if st == 404 {
-			vWL := fmt.Sprintf("__vanished__/%s/%s#%d", c.owner.Kind, c.owner.Name, c.owner.IncarnationIndex)
+		if probeParentVanished(ctx, client, reqOpts, prog.OwnerAPIVersion[c.owner], c.owner.Kind, c.owner.Namespace, c.owner.Name, nil) {
+			vWL := vanishedSyntheticWLName(c.owner.Kind, c.owner.Name, c.owner.IncarnationIndex)
 			prog.WorkloadOf[c.owner] = vWL
 			prog.Finished[[2]string{c.owner.Namespace, vWL}] = true
 			nameKey := [2]string{c.owner.Namespace, c.owner.Name}

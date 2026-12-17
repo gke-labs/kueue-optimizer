@@ -16,28 +16,18 @@ package selftests
 
 import (
 	"fmt"
-	"strconv"
 
 	"github.com/gke-labs/kueue-optimizer/internal/scenariogen/common"
 )
 
 func makeKueueConfigNode(idx int) common.OrderedObj {
 	name := fmt.Sprintf("st-node-%02d", idx)
+	labels := common.KWOKBetaNodeLabels(name)
+	labels.Set("cloud.google.com/gke-tpu-accelerator", defaultAccelLabel)
 	return common.MakeKWOKNode(common.KWOKNodeOptions{
-		Name: name,
-		UID:  common.DetUID("node:" + name),
-		Labels: common.Obj(
-			common.K("beta.kubernetes.io/arch", "amd64"),
-			common.K("beta.kubernetes.io/os", "linux"),
-			common.K("kubernetes.io/arch", "amd64"),
-			common.K("kubernetes.io/hostname", name),
-			common.K("kubernetes.io/os", "linux"),
-			common.K("kubernetes.io/role", "agent"),
-			common.K("node-role.kubernetes.io/agent", ""),
-			common.K("type", "kwok"),
-			common.K("kueue-optimizer.gke.io/node-role", "agent"),
-			common.K("cloud.google.com/gke-tpu-accelerator", defaultAccelLabel),
-		),
+		Name:                           name,
+		UID:                            common.DetUID("node:" + name),
+		Labels:                         labels,
 		CPU:                            16,
 		MemGi:                          64,
 		AccelCount:                     common.IntPtr(4),
@@ -47,87 +37,32 @@ func makeKueueConfigNode(idx int) common.OrderedObj {
 	})
 }
 
-func makeAFSClusterQueue(name string, tpuQuota, cpuQuota, memGiQuota int, admissionMode string) common.OrderedObj {
-	return common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "ClusterQueue"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("uid", common.DetUID("cq:"+name)),
-		)),
-		common.K("spec", common.Obj(
-			common.K("namespaceSelector", common.Obj()),
-			common.K("queueingStrategy", "BestEffortFIFO"),
-			common.K("preemption", common.Obj(
-				common.K("withinClusterQueue", "Never"),
-				common.K("reclaimWithinCohort", "Never"),
-			)),
-			common.K("admissionScope", common.Obj(
-				common.K("admissionMode", admissionMode),
-			)),
-			common.K("resourceGroups", []common.OrderedObj{
-				common.Obj(
-					common.K("coveredResources", []string{"cpu", "memory", "google.com/tpu"}),
-					common.K("flavors", []common.OrderedObj{
-						common.Obj(
-							common.K("name", defaultFlavor),
-							common.K("resources", []common.OrderedObj{
-								common.Obj(common.K("name", "cpu"), common.K("nominalQuota", strconv.Itoa(cpuQuota))),
-								common.Obj(common.K("name", "memory"), common.K("nominalQuota", fmt.Sprintf("%dGi", memGiQuota))),
-								common.Obj(common.K("name", "google.com/tpu"), common.K("nominalQuota", strconv.Itoa(tpuQuota))),
-							}),
-						),
-					}),
-				),
-			}),
-		)),
-	)
-}
-
-func makeWeightedLocalQueue(name, clusterQueue, weight string) common.OrderedObj {
-	return common.Obj(
-		common.K("apiVersion", "kueue.x-k8s.io/v1beta2"),
-		common.K("kind", "LocalQueue"),
-		common.K("metadata", common.Obj(
-			common.K("name", name),
-			common.K("namespace", defaultNS),
-			common.K("uid", common.DetUID("lq:"+defaultNS+"/"+name)),
-		)),
-		common.K("spec", common.Obj(
-			common.K("clusterQueue", clusterQueue),
-			common.K("fairSharing", common.Obj(
-				common.K("weight", weight),
-			)),
-		)),
-	)
-}
-
 func buildKueueConfig5Scenarios() []*ScenarioSpec {
 	var scenarios []*ScenarioSpec
 
 	buildTriadFixture := func(configObj common.OrderedObj) ([]common.OrderedObj, []common.OrderedObj, []common.OrderedObj) {
 		inf := []common.OrderedObj{makeInfraEvent(configObj)}
 		for i := 0; i < 8; i++ {
-			inf = append(inf, makeInfraEvent(makeKueueConfigNode(i)))
+			appendInfra(&inf, makeKueueConfigNode(i))
 		}
-		inf = append(inf,
-			makeInfraEvent(makeNamespace(defaultNS)),
-			makeInfraEvent(makeFlavor(defaultFlavor, "")),
-			makeInfraEvent(makePriorityClass("p-beta-small", 100)),
-			makeInfraEvent(makePriorityClass("p-beta-large", 200)),
-			makeInfraEvent(makePriorityClass("p-alpha", 300)),
-			makeInfraEvent(makeCohort("cohort-fs-cfg", cohortOpts{tpuQuota: 32, cpuQuota: 128, memGiQuota: 512})),
+		appendInfra(&inf,
+			makeNamespace(defaultNS),
+			makeFlavor(defaultFlavor, ""),
+			makePriorityClass("p-beta-small", 100),
+			makePriorityClass("p-beta-large", 200),
+			makePriorityClass("p-alpha", 300),
+			makeCohort("cohort-fs-cfg", cohortOpts{tpuQuota: 32, cpuQuota: 128, memGiQuota: 512}),
 		)
 		for _, cqN := range []string{"cq-beta", "cq-alpha"} {
-			inf = append(inf, makeInfraEvent(makeClusterQueue(cqN, cqOpts{
+			appendInfra(&inf, makeClusterQueue(cqN, cqOpts{
 				tpuQuota: 0, cpuQuota: common.IntPtr(0), memGiQuota: common.IntPtr(0),
 				cohortName: "cohort-fs-cfg", withinCQ: "Never", reclaimWithinCohort: "Any",
 				borrowPolicy: common.StrPtr("Never"), fairSharingWeight: common.StrPtr("1"),
-			})))
+			}))
 		}
-		inf = append(inf,
-			makeInfraEvent(makeLocalQueue("lq-beta", "cq-beta")),
-			makeInfraEvent(makeLocalQueue("lq-alpha", "cq-alpha")),
+		appendInfra(&inf,
+			makeLocalQueue("lq-beta", "cq-beta"),
+			makeLocalQueue("lq-alpha", "cq-alpha"),
 		)
 
 		var wf, ex []common.OrderedObj
@@ -160,7 +95,6 @@ func buildKueueConfig5Scenarios() []*ScenarioSpec {
 		Category:         "16. Kueue Controller Configuration (`FairSharing` & `AdmissionFairSharing`)",
 		Title:            "Declarative Kueue `Configuration` Enabling Global Fair Sharing (`[LessThanOrEqualToFinalShare, LessThanInitialShare]`)",
 		FeatureFocus:     "Declarative `kind: Configuration` in `infra.json` enabling global Fair Sharing with both `LessThanOrEqualToFinalShare` (S2-a) and `LessThanInitialShare` (S2-b), evicting all `3` `cq-beta` incumbents (`2×4` TPUs + `1×24` TPUs) so all `4` `cq-alpha` challengers start immediately",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st76-config-fair-sharing-enabled-default",
 		SetupSummary:     "8-node (`32`-TPU) cluster with `kind: Configuration` (`fairSharing.preemptionStrategies: [LessThanOrEqualToFinalShare, LessThanInitialShare]`). `cohort-fs-cfg` holds `32` TPUs; `cq-beta` and `cq-alpha` both have `nominalQuota: 0`, `fairSharing.weight: 1`, `reclaimWithinCohort: Any`, `borrowWithinCohort.policy: Never`. At `t=0s`, `cq-beta` starts `2` `4`-TPU jobs (`p-beta-small=100`, `24s`) + `1` `24`-TPU job (`p-beta-large=200`, `24s`). At `t=5s`, `cq-alpha` submits `4` `4`-TPU jobs (`p-alpha=300`, `20s`).",
 		ExpectedBehavior: "`kueue-optimizer testrunner` reads `Configuration` from `infra.json` and deploys `kueue-controller-manager` with both S2-a and S2-b active. At `t=5s`, `js-alpha-0` and `js-alpha-1` evict `js-beta-small-0/1` via `LessThanOrEqualToFinalShare`, while `js-alpha-2` falls back to `LessThanInitialShare` (`0.375 < 0.75`) to evict `js-beta-large-0`, admitting all `4/4` `p-alpha` jobs in `< 2.5s`.",
 		ExpectedMetrics: []string{
@@ -190,7 +124,6 @@ func buildKueueConfig5Scenarios() []*ScenarioSpec {
 		Category:         "16. Kueue Controller Configuration (`FairSharing` & `AdmissionFairSharing`)",
 		Title:            "Declarative Kueue `Configuration` Disabling Fair Sharing Globally (Classical Preemption — Twin of st76)",
 		FeatureFocus:     "Declarative `kind: Configuration` (with `fairSharing` omitted) automatically deploying the `kueue-optimizer` chamber with global Fair Sharing disabled — without `--no-fair-sharing` CLI flags — switching Kueue to Classical Preemption (`0` evictions, `~19s–23s` wait)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st77-config-fair-sharing-disabled-globally",
 		SetupSummary:     "Identical 8-node (`32`-TPU) cluster, `cohort-fs-cfg`, `ClusterQueue`s (`reclaimWithinCohort: Any`, `fairSharing.weight: 1`), and 7 workloads as `st76`, changing ONLY `kind: Configuration` in `infra.json` to omit `fairSharing` (`cfg.FairSharing == nil`).",
 		ExpectedBehavior: "`kueue-optimizer testrunner` reads `Configuration` from `infra.json` and deploys `kueue-controller-manager` with `fairSharing` removed from `ConfigMap/kueue-manager-config`. Under Classical Preemption, `cq-alpha` (`nominalQuota: 0`, `borrowWithinCohort.policy: Never`) cannot preempt while borrowing even with `reclaimWithinCohort: Any` and `p-alpha=300`, so `0` jobs are evicted and all `4` `p-alpha` jobs wait `~19s` until `t=24s`.",
 		ExpectedMetrics: []string{
@@ -222,7 +155,6 @@ func buildKueueConfig5Scenarios() []*ScenarioSpec {
 		Category:         "16. Kueue Controller Configuration (`FairSharing` & `AdmissionFairSharing`)",
 		Title:            "Declarative Kueue `Configuration` Changing Fair Sharing Rules (`[LessThanOrEqualToFinalShare]` Only — Twin of st76)",
 		FeatureFocus:     "Declarative `kind: Configuration` restricting `fairSharing.preemptionStrategies` to `[LessThanOrEqualToFinalShare]` (Rule S2-a only): evicts the `2` small `4`-TPU jobs (`2` evictions) while protecting the lumpy `24`-TPU job (`TargetNewShare=0.00 < PreemptorNewShare=0.375`)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st78-config-fair-sharing-final-share-rule-only",
 		SetupSummary:     "Identical 8-node (`32`-TPU) cluster, `cohort-fs-cfg`, `ClusterQueue`s, and 7 workloads as `st76` and `st77`, changing ONLY `Configuration.fairSharing.preemptionStrategies` in `infra.json` to `['LessThanOrEqualToFinalShare']`.",
 		ExpectedBehavior: "At `t=5s`, `js-alpha-0` (`0.125 <= 0.875`) and `js-alpha-1` (`0.25 <= 0.75`) satisfy `LessThanOrEqualToFinalShare` and evict `js-beta-small-0/1` (`2` evictions, `2` `p-alpha` jobs start in `< 2s` and hold `8` TPUs until `t=25.5s`). `js-alpha-2/3` (`0.375 > TargetNewShare=0.00`) fail `LessThanOrEqualToFinalShare`, and because `LessThanInitialShare` is disabled in `Configuration`, `js-beta-large-0` (`24` TPUs) runs uninterrupted to `t=24s` (`0` `p-beta-large` evictions) while `js-alpha-2/3` wait `~19s`.",
 		ExpectedMetrics: []string{
@@ -246,16 +178,24 @@ func buildKueueConfig5Scenarios() []*ScenarioSpec {
 	buildAFSPairFixture := func(configObj common.OrderedObj) ([]common.OrderedObj, []common.OrderedObj, []common.OrderedObj) {
 		inf := []common.OrderedObj{makeInfraEvent(configObj)}
 		for i := 0; i < 4; i++ {
-			inf = append(inf, makeInfraEvent(makeKueueConfigNode(i)))
+			appendInfra(&inf, makeKueueConfigNode(i))
 		}
-		inf = append(inf,
-			makeInfraEvent(makeNamespace(defaultNS)),
-			makeInfraEvent(makeFlavor(defaultFlavor, "")),
-			makeInfraEvent(makePriorityClass("p-heavy", 100)),
-			makeInfraEvent(makePriorityClass("p-light", 100)),
-			makeInfraEvent(makeAFSClusterQueue("cq-afs", 16, 64, 256, "UsageBasedAdmissionFairSharing")),
-			makeInfraEvent(makeWeightedLocalQueue("lq-heavy", "cq-afs", "1")),
-			makeInfraEvent(makeWeightedLocalQueue("lq-light", "cq-afs", "1")),
+		appendInfra(&inf,
+			makeNamespace(defaultNS),
+			makeFlavor(defaultFlavor, ""),
+			makePriorityClass("p-heavy", 100),
+			makePriorityClass("p-light", 100),
+			common.MakeClusterQueue(common.ClusterQueueOptions{
+				Name:                "cq-afs",
+				ReclaimWithinCohort: "Never",
+				AdmissionMode:       "UsageBasedAdmissionFairSharing",
+				SpecOrder:           common.CQOrderAdmissionScopeBeforeResources,
+				ResourceGroups: []common.OrderedObj{
+					makeResourceGroup(resourceGroupOpts{tpuQuota: 16, cpuQuota: 64, memGiQuota: 256}),
+				},
+			}),
+			common.MakeLocalQueue(common.LocalQueueOptions{Name: "lq-heavy", Namespace: defaultNS, ClusterQueue: "cq-afs", FairSharingWeight: "1"}),
+			common.MakeLocalQueue(common.LocalQueueOptions{Name: "lq-light", Namespace: defaultNS, ClusterQueue: "cq-afs", FairSharingWeight: "1"}),
 		)
 
 		var wf, ex []common.OrderedObj
@@ -293,7 +233,6 @@ func buildKueueConfig5Scenarios() []*ScenarioSpec {
 		Category:         "16. Kueue Controller Configuration (`FairSharing` & `AdmissionFairSharing`)",
 		Title:            "Declarative Kueue `Configuration` Enabling Admission-Based Fair Sharing (`AdmissionFairSharing`)",
 		FeatureFocus:     "Declarative `kind: Configuration` enabling `admissionFairSharing` (`usageHalfLifeTime: 20s`, `usageSamplingInterval: 1s`, `google.com/tpu: 1`): `lq-light` (`t=3s`, `0` prior usage) jumps ahead of `8` older `t=0s` `lq-heavy` backlog jobs at Wave 2 (`t=8s`, `wait ≈ 5s`)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st79-config-admission-fair-sharing-enabled",
 		SetupSummary:     "4-node (`16`-TPU) cluster with `kind: Configuration` setting `admissionFairSharing` (`usageHalfLifeTime: 20s`, `usageSamplingInterval: 1s`, `resourceWeights: {google.com/tpu: 1, cpu: 0, memory: 0}`). `cq-afs` (`16` TPUs) sets `admissionScope.admissionMode: UsageBasedAdmissionFairSharing`; `lq-heavy` (`weight: 1`, `p-heavy=100`) submits `12` `4`-TPU `8s` jobs at `t=0s`; `lq-light` (`weight: 1`, `p-light=100`) submits `4` `4`-TPU `8s` jobs at `t=3s`.",
 		ExpectedBehavior: "During Wave 1 (`0s–8s`), `lq-heavy` consumes `16` TPUs (`kueue_local_queue_admission_fair_sharing_usage{name='lq-heavy'} > 0`) while `lq-light` usage stays `0`. When Wave 1 finishes at `t=8s`, `AdmissionFairSharing` orders `lq-light` ahead of `lq-heavy`'s `8` older `t=0s` jobs (`0.0 + penalty < ~3.88`), running all `4` `lq-light` jobs in Wave 2 (`8s–16s`, `wait ≈ 5s`) before `lq-heavy` finishes in Waves 3–4 (`16s–32s`).",
 		ExpectedMetrics: []string{
@@ -325,7 +264,6 @@ func buildKueueConfig5Scenarios() []*ScenarioSpec {
 		Category:         "16. Kueue Controller Configuration (`FairSharing` & `AdmissionFairSharing`)",
 		Title:            "Declarative Kueue `Configuration` Without Admission-Based Fair Sharing (FIFO Control — Twin of st79)",
 		FeatureFocus:     "Direct A/B twin of `st79` omitting `admissionFairSharing` in `kind: Configuration`: even though `cq-afs` declares `UsageBasedAdmissionFairSharing`, Kueue disables AFS globally and falls back to FIFO (`p-light` waits `~27s–28s` in Wave 4)",
-		RecommendedCmd:   "./bin/kueue-optimizer testrunner testscenarios/self-tests/st80-config-admission-fair-sharing-disabled",
 		SetupSummary:     "Identical 4-node (`16`-TPU) cluster, `cq-afs` (`admissionScope.admissionMode: UsageBasedAdmissionFairSharing`), `lq-heavy` / `lq-light` (`weight: 1`), and 16 workloads (`12` `p-heavy` at `t=0s`, `4` `p-light` at `t=3s`) as `st79`, changing ONLY `kind: Configuration` in `infra.json` to omit `admissionFairSharing`.",
 		ExpectedBehavior: "Because `cfg.AdmissionFairSharing == nil` in the chamber's deployed `Configuration`, Kueue ignores `LocalQueue` AFS usage and orders equal-priority (`100 == 100`) workloads strictly by creation timestamp (`t=0s < t=3s`). All `12` `lq-heavy` jobs run first across Waves 1–3 (`0s–24s`), pushing all `4` `lq-light` jobs to Wave 4 (`24s–32s`, `AVG ≈ 27s–28s`).",
 		ExpectedMetrics: []string{

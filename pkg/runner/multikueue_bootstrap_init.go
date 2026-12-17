@@ -26,13 +26,13 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-// waitDeploymentReady polls a host deployment until chamber.IsDeploymentReady returns true or stopCheck/timeout triggers.
-func waitDeploymentReady(
+// pollUntil repeatedly invokes check until it returns true, stopCheck fires, ctx cancels, or timeout expires.
+func pollUntil(
 	ctx context.Context,
-	host *k8sclient.HostClient,
-	ns, name string,
-	timeout time.Duration,
+	timeout, interval time.Duration,
 	stopCheck func() bool,
+	check func() (bool, error),
+	onTimeout func(lastErr error) error,
 ) error {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -42,18 +42,39 @@ func waitDeploymentReady(
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		dep, err := host.GetDeployment(ctx, ns, name)
-		if err == nil && chamber.IsDeploymentReady(dep) {
+		done, err := check()
+		if done {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			if err != nil {
-				return fmt.Errorf("timed out waiting for %s/deployment/%s rollout: %w", ns, name, err)
+			return onTimeout(err)
+		}
+		if sleepErr := schema.SleepContext(ctx, interval); sleepErr != nil {
+			return sleepErr
+		}
+	}
+}
+
+// waitDeploymentReady polls a host deployment until chamber.IsDeploymentReady returns true or stopCheck/timeout triggers.
+func waitDeploymentReady(
+	ctx context.Context,
+	host *k8sclient.HostClient,
+	ns, name string,
+	timeout time.Duration,
+	stopCheck func() bool,
+) error {
+	return pollUntil(ctx, timeout, 250*time.Millisecond, stopCheck,
+		func() (bool, error) {
+			dep, err := host.GetDeployment(ctx, ns, name)
+			return err == nil && chamber.IsDeploymentReady(dep), err
+		},
+		func(lastErr error) error {
+			if lastErr != nil {
+				return fmt.Errorf("timed out waiting for %s/deployment/%s rollout: %w", ns, name, lastErr)
 			}
 			return fmt.Errorf("timed out waiting for %s/deployment/%s rollout", ns, name)
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
+		},
+	)
 }
 
 // EnsureWorkerAPIServerRunningIfScaledDown restores a worker's kwok-kube-apiserver to 1 replica if left at 0.
@@ -158,6 +179,52 @@ func initMultiKueueChamber(
 	return nil
 }
 
+func inspectActiveObjects[K comparable](
+	ctx context.Context,
+	client *k8sclient.ChamberClient,
+	resource string,
+	wanted map[K]bool,
+	keyOf func(map[string]any) (K, bool),
+	labelOf func(K) string,
+) map[string]string {
+	if len(wanted) == 0 {
+		return nil
+	}
+	byKey := make(map[K]map[string]any)
+	if items, err := client.ListItems(ctx, kueueAPI+"/"+resource, k8sclient.DefaultRequestOptions()); err == nil {
+		for _, obj := range items {
+			if k, ok := keyOf(obj); ok {
+				byKey[k] = obj
+			}
+		}
+	}
+	details := make(map[string]string)
+	for k := range wanted {
+		lbl := labelOf(k)
+		obj := byKey[k]
+		if obj == nil {
+			details[lbl] = "not found"
+			continue
+		}
+		if schema.HasConditionTrue(obj, "Active") {
+			continue
+		}
+		if cond := schema.GetCondition(obj, "Active"); cond != nil {
+			msg := asString(cond["message"])
+			if len(msg) > 200 {
+				msg = msg[:200]
+			}
+			details[lbl] = fmt.Sprintf("status=%q, reason=%q, message=%q", asString(cond["status"]), asString(cond["reason"]), msg)
+		} else {
+			details[lbl] = "Active condition not yet reported"
+		}
+	}
+	if len(details) == 0 {
+		return nil
+	}
+	return details
+}
+
 func waitForFederationActive(
 	ctx context.Context,
 	mgr *chamber.ChamberManager,
@@ -169,109 +236,46 @@ func waitForFederationActive(
 		timeout = 120 * time.Second
 	}
 	client := mgr.ChamberClient()
-	inspectNames := func(resource string, wanted map[string]bool) map[string]string {
-		if len(wanted) == 0 {
-			return nil
-		}
-		byName := make(map[string]map[string]any)
-		if items, err := client.ListItems(ctx, kueueAPI+"/"+resource, k8sclient.DefaultRequestOptions()); err == nil {
-			for _, obj := range items {
-				if n := metaName(obj); n != "" {
-					byName[n] = obj
-				}
-			}
-		}
-		details := make(map[string]string)
-		for _, key := range sortedMapKeys(wanted) {
-			obj := byName[key]
-			if obj == nil {
-				details[key] = "not found"
-				continue
-			}
-			if hasConditionTrue(obj, "Active") {
-				continue
-			}
-			if cond := findCondition(obj, "Active"); cond != nil {
-				msg := asString(cond["message"])
-				if len(msg) > 200 {
-					msg = msg[:200]
-				}
-				details[key] = fmt.Sprintf("status=%q, reason=%q, message=%q", asString(cond["status"]), asString(cond["reason"]), msg)
-			} else {
-				details[key] = "Active condition not yet reported"
-			}
-		}
-		if len(details) == 0 {
-			return nil
-		}
-		return details
+	nameKey := func(obj map[string]any) (string, bool) {
+		n := schema.MetaName(obj)
+		return n, n != ""
 	}
-	inspectLQs := func(wanted map[[2]string]bool) map[string]string {
-		if len(wanted) == 0 {
-			return nil
+	lqKey := func(obj map[string]any) ([2]string, bool) {
+		n := schema.MetaName(obj)
+		if n == "" {
+			return [2]string{}, false
 		}
-		byKey := make(map[[2]string]map[string]any)
-		if items, err := client.ListItems(ctx, kueueAPI+"/localqueues", k8sclient.DefaultRequestOptions()); err == nil {
-			for _, obj := range items {
-				meta := asMap(obj["metadata"])
-				ns := asString(meta["namespace"])
-				if ns == "" {
-					ns = "default"
-				}
-				if n := asString(meta["name"]); n != "" {
-					byKey[[2]string{ns, n}] = obj
-				}
-			}
+		ns := schema.MetaNamespace(obj)
+		if ns == "" {
+			ns = "default"
 		}
-		details := make(map[string]string)
-		for k := range wanted {
-			lbl := k[0] + "/" + k[1]
-			obj := byKey[k]
-			if obj == nil {
-				details[lbl] = "not found"
-				continue
-			}
-			if hasConditionTrue(obj, "Active") {
-				continue
-			}
-			if cond := findCondition(obj, "Active"); cond != nil {
-				msg := asString(cond["message"])
-				if len(msg) > 200 {
-					msg = msg[:200]
-				}
-				details[lbl] = fmt.Sprintf("status=%q, reason=%q, message=%q", asString(cond["status"]), asString(cond["reason"]), msg)
-			} else {
-				details[lbl] = "Active condition not yet reported"
-			}
-		}
-		if len(details) == 0 {
-			return nil
-		}
-		return details
+		return [2]string{ns, n}, true
 	}
+	idLabel := func(s string) string { return s }
+	lqLabel := func(k [2]string) string { return k[0] + "/" + k[1] }
 
-	deadline := time.Now().Add(timeout)
-	for {
-		missing := make(map[string]map[string]string)
-		if m := inspectNames("multikueueclusters", clusters); len(m) > 0 {
-			missing["multikueueclusters"] = m
-		}
-		if m := inspectNames("admissionchecks", admissionChecks); len(m) > 0 {
-			missing["admissionchecks"] = m
-		}
-		if m := inspectNames("clusterqueues", clusterQueues); len(m) > 0 {
-			missing["clusterqueues"] = m
-		}
-		if m := inspectLQs(localQueues); len(m) > 0 {
-			missing["localqueues"] = m
-		}
-		if len(missing) == 0 {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			raw, _ := json.Marshal(missing)
+	var lastMissing map[string]map[string]string
+	return pollUntil(ctx, timeout, 350*time.Millisecond, nil,
+		func() (bool, error) {
+			missing := make(map[string]map[string]string)
+			if m := inspectActiveObjects(ctx, client, "multikueueclusters", clusters, nameKey, idLabel); len(m) > 0 {
+				missing["multikueueclusters"] = m
+			}
+			if m := inspectActiveObjects(ctx, client, "admissionchecks", admissionChecks, nameKey, idLabel); len(m) > 0 {
+				missing["admissionchecks"] = m
+			}
+			if m := inspectActiveObjects(ctx, client, "clusterqueues", clusterQueues, nameKey, idLabel); len(m) > 0 {
+				missing["clusterqueues"] = m
+			}
+			if m := inspectActiveObjects(ctx, client, "localqueues", localQueues, lqKey, lqLabel); len(m) > 0 {
+				missing["localqueues"] = m
+			}
+			lastMissing = missing
+			return len(missing) == 0, nil
+		},
+		func(_ error) error {
+			raw, _ := json.Marshal(lastMissing)
 			return fmt.Errorf("timed out waiting for MultiKueue federation readiness on manager '%s'; not Active: %s", mgr.ChamberNamespace, string(raw))
-		}
-		time.Sleep(350 * time.Millisecond)
-	}
+		},
+	)
 }

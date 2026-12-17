@@ -15,10 +15,11 @@
 package metrics
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -46,16 +47,15 @@ type HistogramDeltas struct {
 	AllCount     float64
 }
 
-// ReportGauge computes P50, P90, P99, and AVG over [start, end] for Gauge series,
+// HistogramQuantileFromBuckets implements standard Prometheus histogram_quantile
 // over cumulative (Upper, Count) bucket pairs.
 func HistogramQuantileFromBuckets(q float64, buckets []BucketPoint) float64 {
 	if len(buckets) == 0 {
 		return math.NaN()
 	}
-	sortedB := make([]BucketPoint, len(buckets))
-	copy(sortedB, buckets)
-	sort.Slice(sortedB, func(i, j int) bool {
-		return sortedB[i].Upper < sortedB[j].Upper
+	sortedB := slices.Clone(buckets)
+	slices.SortFunc(sortedB, func(a, b BucketPoint) int {
+		return cmp.Compare(a.Upper, b.Upper)
 	})
 	total := sortedB[len(sortedB)-1].Count
 	if total <= 0 {
@@ -91,6 +91,13 @@ var excludeLELabel = map[string]bool{"le": true}
 type histScalarEntry struct {
 	metric map[string]string
 	val    float64
+}
+
+func priorityClassGroupKey(m map[string]string) string {
+	if pc := strings.TrimSpace(m["priority_class"]); pc != "" {
+		return pc
+	}
+	return "<none>"
 }
 
 func parseHistogramBucketMap(
@@ -150,25 +157,71 @@ func parseHistogramScalarMap(items []Series) map[string]histScalarEntry {
 	return out
 }
 
-func histogramSeriesWasReset(
-	rawID string,
-	endBMap map[float64]float64,
-	startBMap map[float64]float64,
-	endCntByRaw map[string]histScalarEntry,
-	startCntByRaw map[string]histScalarEntry,
-	endSumByRaw map[string]histScalarEntry,
-	startSumByRaw map[string]histScalarEntry,
-) bool {
-	if ec, ok := endCntByRaw[rawID]; ok {
-		if sc, ok2 := startCntByRaw[rawID]; ok2 && ec.val < sc.val-1e-9 {
+type parsedHistogramSeries struct {
+	endBByRaw     map[string]map[float64]float64
+	startBByRaw   map[string]map[float64]float64
+	endSumByRaw   map[string]histScalarEntry
+	startSumByRaw map[string]histScalarEntry
+	endCntByRaw   map[string]histScalarEntry
+	startCntByRaw map[string]histScalarEntry
+	rawGroup      map[string]string
+	allRawIDs     []string
+}
+
+func parseHistogramSeries(
+	endByName map[string][]Series,
+	startByName map[string][]Series,
+	metricName string,
+	groupKeyFn func(map[string]string) string,
+) (*parsedHistogramSeries, bool) {
+	endBuckets := endByName[metricName+"_bucket"]
+	if len(endBuckets) == 0 {
+		return nil, false
+	}
+	rawGroup := make(map[string]string)
+	p := &parsedHistogramSeries{
+		startBByRaw:   parseHistogramBucketMap(startByName[metricName+"_bucket"], nil, nil),
+		endBByRaw:     parseHistogramBucketMap(endBuckets, groupKeyFn, rawGroup),
+		endSumByRaw:   parseHistogramScalarMap(endByName[metricName+"_sum"]),
+		startSumByRaw: parseHistogramScalarMap(startByName[metricName+"_sum"]),
+		endCntByRaw:   parseHistogramScalarMap(endByName[metricName+"_count"]),
+		startCntByRaw: parseHistogramScalarMap(startByName[metricName+"_count"]),
+		rawGroup:      rawGroup,
+	}
+	for _, m := range []map[string]histScalarEntry{p.endSumByRaw, p.endCntByRaw} {
+		for rawID, entry := range m {
+			if _, exists := rawGroup[rawID]; !exists {
+				rawGroup[rawID] = groupKeyFn(entry.metric)
+			}
+		}
+	}
+	rawIDSet := make(map[string]struct{}, len(p.endBByRaw)+len(p.endSumByRaw)+len(p.endCntByRaw))
+	for k := range p.endBByRaw {
+		rawIDSet[k] = struct{}{}
+	}
+	for k := range p.endSumByRaw {
+		rawIDSet[k] = struct{}{}
+	}
+	for k := range p.endCntByRaw {
+		rawIDSet[k] = struct{}{}
+	}
+	p.allRawIDs = slices.Sorted(maps.Keys(rawIDSet))
+	return p, true
+}
+
+func (p *parsedHistogramSeries) isReset(rawID string) bool {
+	if ec, ok := p.endCntByRaw[rawID]; ok {
+		if sc, ok2 := p.startCntByRaw[rawID]; ok2 && ec.val < sc.val-1e-9 {
 			return true
 		}
 	}
-	if es, ok := endSumByRaw[rawID]; ok {
-		if ss, ok2 := startSumByRaw[rawID]; ok2 && es.val < ss.val-1e-9 {
+	if es, ok := p.endSumByRaw[rawID]; ok {
+		if ss, ok2 := p.startSumByRaw[rawID]; ok2 && es.val < ss.val-1e-9 {
 			return true
 		}
 	}
+	endBMap := p.endBByRaw[rawID]
+	startBMap := p.startBByRaw[rawID]
 	if len(endBMap) > 0 && len(startBMap) > 0 {
 		for leVal, endC := range endBMap {
 			if startC, ok := startBMap[leVal]; ok && endC < startC-1e-9 {
@@ -197,59 +250,14 @@ func DetectHistogramResets(
 	groupKeyFn func(map[string]string) string,
 	resetWarnings *[]string,
 ) {
-	endBuckets := endByName[metricName+"_bucket"]
-	if len(endBuckets) == 0 {
+	p, ok := parseHistogramSeries(endByName, startByName, metricName, groupKeyFn)
+	if !ok {
 		return
 	}
-	startBByRaw := parseHistogramBucketMap(startByName[metricName+"_bucket"], nil, nil)
-	rawGroup := make(map[string]string)
-	endBByRaw := parseHistogramBucketMap(endBuckets, groupKeyFn, rawGroup)
-
-	endSumByRaw := parseHistogramScalarMap(endByName[metricName+"_sum"])
-	startSumByRaw := parseHistogramScalarMap(startByName[metricName+"_sum"])
-	endCntByRaw := parseHistogramScalarMap(endByName[metricName+"_count"])
-	startCntByRaw := parseHistogramScalarMap(startByName[metricName+"_count"])
-
-	for rawID, entry := range endSumByRaw {
-		if _, exists := rawGroup[rawID]; !exists {
-			rawGroup[rawID] = groupKeyFn(entry.metric)
+	for _, rawID := range p.allRawIDs {
+		if p.isReset(rawID) {
+			appendUniqueString(resetWarnings, fmt.Sprintf("%s (%s)", metricName, p.rawGroup[rawID]))
 		}
-	}
-	for rawID, entry := range endCntByRaw {
-		if _, exists := rawGroup[rawID]; !exists {
-			rawGroup[rawID] = groupKeyFn(entry.metric)
-		}
-	}
-
-	rawIDSet := make(map[string]struct{}, len(endBByRaw)+len(endSumByRaw)+len(endCntByRaw))
-	for k := range endBByRaw {
-		rawIDSet[k] = struct{}{}
-	}
-	for k := range endSumByRaw {
-		rawIDSet[k] = struct{}{}
-	}
-	for k := range endCntByRaw {
-		rawIDSet[k] = struct{}{}
-	}
-	allRawIDs := make([]string, 0, len(rawIDSet))
-	for k := range rawIDSet {
-		allRawIDs = append(allRawIDs, k)
-	}
-	sort.Strings(allRawIDs)
-
-	for _, rawID := range allRawIDs {
-		if !histogramSeriesWasReset(
-			rawID,
-			endBByRaw[rawID],
-			startBByRaw[rawID],
-			endCntByRaw,
-			startCntByRaw,
-			endSumByRaw,
-			startSumByRaw,
-		) {
-			continue
-		}
-		appendUniqueString(resetWarnings, fmt.Sprintf("%s (%s)", metricName, rawGroup[rawID]))
 	}
 }
 
@@ -280,46 +288,10 @@ func ComputeHistogramDeltasByGroup(
 	groupKeyFn func(map[string]string) string,
 	resetWarnings *[]string,
 ) HistogramDeltas {
-	endBuckets := endByName[metricName+"_bucket"]
-	if len(endBuckets) == 0 {
+	p, ok := parseHistogramSeries(endByName, startByName, metricName, groupKeyFn)
+	if !ok {
 		return HistogramDeltas{}
 	}
-
-	startBByRaw := parseHistogramBucketMap(startByName[metricName+"_bucket"], nil, nil)
-	rawGroup := make(map[string]string)
-	endBByRaw := parseHistogramBucketMap(endBuckets, groupKeyFn, rawGroup)
-
-	endSumByRaw := parseHistogramScalarMap(endByName[metricName+"_sum"])
-	startSumByRaw := parseHistogramScalarMap(startByName[metricName+"_sum"])
-	endCntByRaw := parseHistogramScalarMap(endByName[metricName+"_count"])
-	startCntByRaw := parseHistogramScalarMap(startByName[metricName+"_count"])
-
-	for rawID, entry := range endSumByRaw {
-		if _, exists := rawGroup[rawID]; !exists {
-			rawGroup[rawID] = groupKeyFn(entry.metric)
-		}
-	}
-	for rawID, entry := range endCntByRaw {
-		if _, exists := rawGroup[rawID]; !exists {
-			rawGroup[rawID] = groupKeyFn(entry.metric)
-		}
-	}
-
-	rawIDSet := make(map[string]struct{}, len(endBByRaw)+len(endSumByRaw)+len(endCntByRaw))
-	for k := range endBByRaw {
-		rawIDSet[k] = struct{}{}
-	}
-	for k := range endSumByRaw {
-		rawIDSet[k] = struct{}{}
-	}
-	for k := range endCntByRaw {
-		rawIDSet[k] = struct{}{}
-	}
-	allRawIDs := make([]string, 0, len(rawIDSet))
-	for k := range rawIDSet {
-		allRawIDs = append(allRawIDs, k)
-	}
-	sort.Strings(allRawIDs)
 
 	groupSeriesBuckets := make(map[string]map[string]map[float64]float64)
 	groupSums := make(map[string]float64)
@@ -327,20 +299,12 @@ func ComputeHistogramDeltasByGroup(
 	allSum := 0.0
 	allCnt := 0.0
 
-	for _, rawID := range allRawIDs {
-		gkey := rawGroup[rawID]
-		endBMap := endBByRaw[rawID]
-		startBMap := startBByRaw[rawID]
+	for _, rawID := range p.allRawIDs {
+		gkey := p.rawGroup[rawID]
+		endBMap := p.endBByRaw[rawID]
+		startBMap := p.startBByRaw[rawID]
 
-		isReset := histogramSeriesWasReset(
-			rawID,
-			endBMap,
-			startBMap,
-			endCntByRaw,
-			startCntByRaw,
-			endSumByRaw,
-			startSumByRaw,
-		)
+		isReset := p.isReset(rawID)
 		if isReset && resetWarnings != nil {
 			appendUniqueString(resetWarnings, fmt.Sprintf("%s (%s)", metricName, gkey))
 		}
@@ -361,20 +325,20 @@ func ComputeHistogramDeltasByGroup(
 			groupSeriesBuckets[gkey][rawID] = deltaLEMap
 		}
 
-		if es, ok := endSumByRaw[rawID]; ok {
+		if es, ok := p.endSumByRaw[rawID]; ok {
 			startS := 0.0
 			if !isReset {
-				startS = startSumByRaw[rawID].val
+				startS = p.startSumByRaw[rawID].val
 			}
 			deltaS := math.Max(0.0, es.val-startS)
 			groupSums[gkey] += deltaS
 			allSum += deltaS
 		}
 
-		if ec, ok := endCntByRaw[rawID]; ok {
+		if ec, ok := p.endCntByRaw[rawID]; ok {
 			startC := 0.0
 			if !isReset {
-				startC = startCntByRaw[rawID].val
+				startC = p.startCntByRaw[rawID].val
 			}
 			deltaC := math.Max(0.0, ec.val-startC)
 			groupCnts[gkey] += deltaC
@@ -383,9 +347,7 @@ func ComputeHistogramDeltasByGroup(
 			fallbackC, okInf := deltaLEMap[math.Inf(1)]
 			if !okInf {
 				for _, v := range deltaLEMap {
-					if v > fallbackC {
-						fallbackC = v
-					}
+					fallbackC = max(fallbackC, v)
 				}
 			}
 			groupCnts[gkey] += fallbackC
@@ -408,24 +370,14 @@ func ComputeHistogramDeltasByGroup(
 			}
 		}
 		if len(gLESet) > 0 {
-			gLEs := make([]float64, 0, len(gLESet))
-			for leVal := range gLESet {
-				gLEs = append(gLEs, leVal)
-			}
-			sort.Float64s(gLEs)
-			groupBuckets[gkey] = sumMonotonicSeries(gMaps, gLEs)
+			groupBuckets[gkey] = sumMonotonicSeries(gMaps, slices.Sorted(maps.Keys(gLESet)))
 			allSeriesMaps = append(allSeriesMaps, gMaps...)
 		}
 	}
 
 	var allBuckets []BucketPoint
 	if len(allLESet) > 0 {
-		allLEs := make([]float64, 0, len(allLESet))
-		for leVal := range allLESet {
-			allLEs = append(allLEs, leVal)
-		}
-		sort.Float64s(allLEs)
-		allBuckets = sumMonotonicSeries(allSeriesMaps, allLEs)
+		allBuckets = sumMonotonicSeries(allSeriesMaps, slices.Sorted(maps.Keys(allLESet)))
 	}
 
 	return HistogramDeltas{
@@ -456,12 +408,7 @@ func ReportHistogram(
 		return nil
 	}
 
-	gkeys := make([]string, 0, len(deltas.GroupBuckets))
-	for k := range deltas.GroupBuckets {
-		gkeys = append(gkeys, k)
-	}
-	sort.Strings(gkeys)
-
+	gkeys := slices.Sorted(maps.Keys(deltas.GroupBuckets))
 	rows := make([]HistogramRow, 0, len(gkeys))
 	for _, gkey := range gkeys {
 		bSorted := deltas.GroupBuckets[gkey]
@@ -506,11 +453,7 @@ func ReportHistogram(
 		if len(nonEmptyBins) > 0 {
 			var lines []string
 			for i := 0; i < len(nonEmptyBins); i += 2 {
-				endIdx := i + 2
-				if endIdx > len(nonEmptyBins) {
-					endIdx = len(nonEmptyBins)
-				}
-				lines = append(lines, strings.Join(nonEmptyBins[i:endIdx], ", "))
+				lines = append(lines, strings.Join(nonEmptyBins[i:min(i+2, len(nonEmptyBins))], ", "))
 			}
 			bucketSummary = strings.Join(lines, "\n")
 		}
@@ -526,6 +469,17 @@ func ReportHistogram(
 		})
 	}
 	return rows
+}
+
+func formatWaitTimeRow(label string, buckets []BucketPoint, totalSum, totalCnt float64) []string {
+	return []string{
+		label,
+		schema.FormatNum(HistogramQuantileFromBuckets(0.50, buckets), "s", false),
+		schema.FormatNum(HistogramQuantileFromBuckets(0.90, buckets), "s", false),
+		schema.FormatNum(HistogramQuantileFromBuckets(0.99, buckets), "s", false),
+		schema.FormatNum(totalSum/totalCnt, "s", false),
+		strconv.Itoa(int(math.RoundToEven(totalCnt))),
+	}
 }
 
 // ReportAggregatedWaitTimeByPriority computes P50, P90, P99, AVG, and ADMISSIONS aggregated
@@ -553,26 +507,14 @@ func ReportAggregatedWaitTimeByPriority(
 		endByName,
 		startByName,
 		metricName,
-		func(m map[string]string) string {
-			if pc := strings.TrimSpace(m["priority_class"]); pc != "" {
-				return pc
-			}
-			return "<none>"
-		},
+		priorityClassGroupKey,
 		resetWarnings,
 	)
 	if len(deltas.GroupBuckets) == 0 {
 		return [][]string{}
 	}
 
-	prios := make([]string, 0, len(deltas.GroupBuckets))
-	for p := range deltas.GroupBuckets {
-		prios = append(prios, p)
-	}
-	sort.Slice(prios, func(i, j int) bool {
-		return ComparePriorityClass(prios[i], prios[j]) < 0
-	})
-
+	prios := slices.SortedFunc(maps.Keys(deltas.GroupBuckets), ComparePriorityClass)
 	rows := make([][]string, 0, len(prios)+1)
 	for _, prio := range prios {
 		bSorted := deltas.GroupBuckets[prio]
@@ -583,22 +525,10 @@ func ReportAggregatedWaitTimeByPriority(
 		if !hasCnt {
 			totalCnt = bSorted[len(bSorted)-1].Count
 		}
-		totalSum := deltas.GroupSums[prio]
 		if totalCnt <= 0 {
 			continue
 		}
-		p50 := HistogramQuantileFromBuckets(0.50, bSorted)
-		p90 := HistogramQuantileFromBuckets(0.90, bSorted)
-		p99 := HistogramQuantileFromBuckets(0.99, bSorted)
-		avg := totalSum / totalCnt
-		rows = append(rows, []string{
-			prio,
-			schema.FormatNum(p50, "s", false),
-			schema.FormatNum(p90, "s", false),
-			schema.FormatNum(p99, "s", false),
-			schema.FormatNum(avg, "s", false),
-			strconv.Itoa(int(math.RoundToEven(totalCnt))),
-		})
+		rows = append(rows, formatWaitTimeRow(prio, bSorted, deltas.GroupSums[prio], totalCnt))
 	}
 
 	if len(rows) > 1 && len(deltas.AllBuckets) > 0 {
@@ -607,18 +537,7 @@ func ReportAggregatedWaitTimeByPriority(
 			totalCnt = deltas.AllBuckets[len(deltas.AllBuckets)-1].Count
 		}
 		if totalCnt > 0 {
-			p50 := HistogramQuantileFromBuckets(0.50, deltas.AllBuckets)
-			p90 := HistogramQuantileFromBuckets(0.90, deltas.AllBuckets)
-			p99 := HistogramQuantileFromBuckets(0.99, deltas.AllBuckets)
-			avg := deltas.AllSum / totalCnt
-			rows = append(rows, []string{
-				"ALL (Across All Priorities)",
-				schema.FormatNum(p50, "s", false),
-				schema.FormatNum(p90, "s", false),
-				schema.FormatNum(p99, "s", false),
-				schema.FormatNum(avg, "s", false),
-				strconv.Itoa(int(math.RoundToEven(totalCnt))),
-			})
+			rows = append(rows, formatWaitTimeRow("ALL (Across All Priorities)", deltas.AllBuckets, deltas.AllSum, totalCnt))
 		}
 	}
 
