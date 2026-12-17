@@ -62,6 +62,14 @@ Over `20` isolated `kueue-optimizer` chambers — each evaluating the full **`6h
 
 ---
 
+## Choosing Chamber Duration & Speedup (`--duration` / `--speedup`)
+
+Time compression (`--speedup`) shrinks simulated job arrivals and durations while Kubernetes, Kueue, JobSet, and KWOK control-plane reconciliation still execute in real wall-clock seconds. Compressing a trace too aggressively adds systematic bias (fixed pod startup/teardown time consumes compressed runtime) and high run-to-run volatility (control-plane API saturation).
+
+For volatility thresholds, recommended chamber durations and `--speedup` targets, trace-content sizing rules, host-cluster concurrency limits, and post-run sanity checks, see [`SPEEDUP.md`](SPEEDUP.md).
+
+---
+
 ## Getting Started (Prompt-Driven)
 
 ### 1. Prepare Your Tools
@@ -158,6 +166,7 @@ See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefil
 | :--- | :--- |
 | [`DETAILS.md`](DETAILS.md) | Chamber architecture & container images, full directory layout, exact host prerequisites & per-chamber sizing, and full manual CLI / `Makefile` workflows |
 | [`TESTRUNNER.md`](TESTRUNNER.md) | Complete `testrunner.py` CLI flags, controller-config precedence, `2s` auto-scrape behavior, and how to read report Sections `5.1`–`5.4` |
+| [`SPEEDUP.md`](SPEEDUP.md) | Volatility thresholds, recommended chamber durations and `--speedup` targets, trace-content sizing rules, host-cluster concurrency limits, and post-run sanity checks |
 | [`scraper/README.md`](scraper/README.md) | Live cluster trace scraper usage, CLI flags, anonymization options, and read-only RBAC |
 | [`scraper/deploy/README.md`](scraper/deploy/README.md) | Deploying `cluster-scraper` inside a running Kubernetes cluster writing to a persistent disk (`Job`, `Deployment`, `--full-anonymization`, `copy-pod.yaml`, and chamber verification) |
 | [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) | Field-by-field JSON Lines specification for `infra.json`, `workflows.json`, and `execution-time.json` |
