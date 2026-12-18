@@ -46,6 +46,7 @@ type initialBuildOptions struct {
 	ManageJobsWithoutQueueName    bool
 	PreserveMultiKueue            bool
 	IsMultiKueueWorker            bool
+	excludedMultiWLOwnerEndEp     map[schema.NamespaceNameKey]float64
 }
 
 func (o initialBuildOptions) pauseImg() string {

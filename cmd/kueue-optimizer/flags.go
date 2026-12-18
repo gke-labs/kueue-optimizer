@@ -415,6 +415,25 @@ func bindRegistryTargetFlags(fs *cliFlagSet, profileUsage string) (*registryTarg
 	return t, nil
 }
 
+func validateChamberAPIPortAndPrometheus(port int) (int, error) {
+	apiPort := port
+	if apiPort == 0 {
+		apiPort = schema.DefaultAPIServerPort
+	}
+	apiPort, err := schema.ValidateTCPPort(apiPort, "apiserver")
+	if err != nil {
+		return 0, err
+	}
+	promPort, err := schema.ComputePrometheusPort(apiPort, nil)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := schema.ValidateTCPPort(promPort, "Prometheus"); err != nil {
+		return 0, err
+	}
+	return apiPort, nil
+}
+
 func (t *registryTargetOpts) toChamberOptions(stdout, stderr io.Writer) (chamber.ChamberOptions, error) {
 	chamberNS := t.namespace
 	if strings.TrimSpace(chamberNS) != "" {
@@ -424,11 +443,8 @@ func (t *registryTargetOpts) toChamberOptions(stdout, stderr io.Writer) (chamber
 			return chamber.ChamberOptions{}, err
 		}
 	}
-	apiPort := t.port
-	if apiPort == 0 {
-		apiPort = schema.DefaultAPIServerPort
-	}
-	if _, err := schema.ComputePrometheusPort(apiPort, nil); err != nil {
+	apiPort, err := validateChamberAPIPortAndPrometheus(t.port)
+	if err != nil {
 		return chamber.ChamberOptions{}, err
 	}
 	if _, err := schema.ComputeRegistryPort(apiPort, t.registryPort); err != nil {
@@ -522,7 +538,7 @@ type commonMetricsEpochTarget struct {
 }
 
 func bindCommonMetricsEpochFlags(fs *cliFlagSet, t commonMetricsEpochTarget) {
-	fs.StringVar(t.workloadNamespace, "workload-namespace", *t.workloadNamespace, "Workload namespace inside KWOK chamber(s)")
+	fs.StringVar(t.workloadNamespace, "workload-namespace", *t.workloadNamespace, "Workload namespace inside kueue-optimizer chamber(s)")
 	fs.StringVar(t.queueingStrategy, "queueing-strategy", *t.queueingStrategy, "ClusterQueue queueingStrategy (StrictFIFO or BestEffortFIFO)")
 	fs.Float64Var(t.startEpoch, "start-epoch", 0, "Evaluation window start Unix epoch seconds (required)")
 	fs.Float64Var(t.endEpoch, "end-epoch", 0, "Evaluation window end Unix epoch seconds (required)")

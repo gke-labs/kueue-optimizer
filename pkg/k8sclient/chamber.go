@@ -632,8 +632,7 @@ func (c *ChamberClient) APIRequest(
 		canRetryExc := (attempt < attempts-1) && (canRetryAfterSend || isConnRefused) && ctx.Err() == nil
 		if !canRetryExc {
 			if len(payload) > 0 {
-				safeBody := RedactObjForLogging(payload, cleanPath, false)
-				prettyBody := FormatObjAsYAML(safeBody)
+				prettyBody := formatRedactedObjAsYAML(RedactObjForLogging(payload, cleanPath, false))
 				if lastReconnectErr != nil {
 					return 0, nil, fmt.Errorf(
 						"API request %s %s failed: %w (last reconnect error: %w)\n\n--- Object YAML that caused the issue (%s %s) ---\n%s\n---",

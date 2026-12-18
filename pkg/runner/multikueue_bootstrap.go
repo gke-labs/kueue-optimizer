@@ -431,6 +431,17 @@ func SetupAndActivateFederation(
 		for w, hp := range mkRes.HeldPodsByWorker {
 			recordWorkerHeldPods(w, hp)
 		}
+		for w := range mkRes.HeldTemplateWorkers {
+			state.T0HeldTemplateWorkers[w] = true
+		}
+		for w, wls := range mkRes.HeldTemplateWorkloadsByWorker {
+			if state.T0HeldTemplateWorkloadsByWorker[w] == nil {
+				state.T0HeldTemplateWorkloadsByWorker[w] = make(map[[2]string]bool)
+			}
+			for k := range wls {
+				state.T0HeldTemplateWorkloadsByWorker[w][k] = true
+			}
+		}
 	}
 	if err != nil {
 		setupErr = err
@@ -438,17 +449,6 @@ func SetupAndActivateFederation(
 	}
 	for k := range mkRes.FiniteMgrKeys {
 		state.FiniteWorkloadKeys[ManagementClusterKey][k] = true
-	}
-	for w := range mkRes.HeldTemplateWorkers {
-		state.T0HeldTemplateWorkers[w] = true
-	}
-	for w, wls := range mkRes.HeldTemplateWorkloadsByWorker {
-		if state.T0HeldTemplateWorkloadsByWorker[w] == nil {
-			state.T0HeldTemplateWorkloadsByWorker[w] = make(map[[2]string]bool)
-		}
-		for k := range wls {
-			state.T0HeldTemplateWorkloadsByWorker[w][k] = true
-		}
 	}
 	for k, v := range mkRes.MgrLiveWorkloadBySynthetic {
 		state.MgrT0LiveWorkloadBySynthetic[k] = v

@@ -15,12 +15,20 @@
 package runner
 
 import (
+	"errors"
+	"fmt"
 	"maps"
+	"math"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+// MaxSynthesizedT0PodsPerWorkload caps synthesized or bootstrapped T0 pods for a single
+// workload so malformed scenario JSON fails fast instead of looping or panicking with OOM.
+const MaxSynthesizedT0PodsPerWorkload = 100000
 
 func bootstrapInitialDeployment(
 	cand *admittedInitialCandidate,
@@ -45,6 +53,9 @@ func bootstrapInitialDeployment(
 		kAdmitted = min(desiredReplicas, len(candPods))
 	} else {
 		kAdmitted = desiredReplicas
+	}
+	if kAdmitted > MaxSynthesizedT0PodsPerWorkload {
+		return InitialDeploymentBootstrap{}, fmt.Errorf("Deployment %s/%s requires %d admitted T0 pods, exceeding maximum supported %d", cand.Namespace, cand.Name, kAdmitted, MaxSynthesizedT0PodsPerWorkload)
 	}
 
 	psGroupsDep := extractWorkflowPodSetTemplates(cand.RawObj, "Deployment")
@@ -158,7 +169,11 @@ func synthesizeMissingT0Pods(
 				for _, grp := range extractWorkflowPodSetTemplates(mObj, "Pod") {
 					gk := pgKey{psName: grp.PodSetName, profile: canonicalResourceProfileKeyStr(grp.Reqs)}
 					if idx, exists := psMap[gk]; exists {
-						psGroups[idx].Count += grp.Count
+						if grp.Count > math.MaxInt-psGroups[idx].Count {
+							psGroups[idx].Count = math.MaxInt
+						} else {
+							psGroups[idx].Count += grp.Count
+						}
 						psGroups[idx].IsTAS = psGroups[idx].IsTAS || grp.IsTAS
 					} else {
 						psMap[gk] = len(psGroups)
@@ -167,9 +182,15 @@ func synthesizeMissingT0Pods(
 				}
 			}
 			if len(psGroups) == 1 && len(cand.MemberObjs) > 0 {
-				pgTotStr := getPodMetaAnnotationOrLabel(asMap(cand.MemberObjs[0]["metadata"]), "kueue.x-k8s.io/pod-group-total-count")
-				if pgTot, err := strconv.Atoi(pgTotStr); err == nil && pgTot > psGroups[0].Count {
-					psGroups[0].Count = pgTot
+				pgTotStr := strings.TrimSpace(getPodMetaAnnotationOrLabel(asMap(cand.MemberObjs[0]["metadata"]), "kueue.x-k8s.io/pod-group-total-count"))
+				if pgTotStr != "" {
+					pgTot, err := strconv.Atoi(pgTotStr)
+					if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(pgTotStr, "-") {
+						return nil, fmt.Errorf("PodGroup %s/%s specifies out-of-range pod-group-total-count=%q, exceeding maximum supported %d", cand.Namespace, cand.Name, pgTotStr, MaxSynthesizedT0PodsPerWorkload)
+					}
+					if err == nil && pgTot > psGroups[0].Count {
+						psGroups[0].Count = pgTot
+					}
 				}
 			}
 		} else if len(cand.RawObj) > 0 {
@@ -179,7 +200,13 @@ func synthesizeMissingT0Pods(
 
 	expectedTotal := 0
 	for _, g := range psGroups {
+		if g.Count > MaxSynthesizedT0PodsPerWorkload || g.Count > math.MaxInt-expectedTotal {
+			return nil, fmt.Errorf("%s %s/%s requires T0 pod count exceeding maximum supported %d (PodSet %q count=%d)", cand.Kind, cand.Namespace, cand.Name, MaxSynthesizedT0PodsPerWorkload, g.PodSetName, g.Count)
+		}
 		expectedTotal += g.Count
+	}
+	if expectedTotal > MaxSynthesizedT0PodsPerWorkload {
+		return nil, fmt.Errorf("%s %s/%s expects %d T0 pods, exceeding maximum supported %d", cand.Kind, cand.Namespace, cand.Name, expectedTotal, MaxSynthesizedT0PodsPerWorkload)
 	}
 	if len(psGroups) == 0 || len(outPods) >= expectedTotal {
 		return outPods, nil

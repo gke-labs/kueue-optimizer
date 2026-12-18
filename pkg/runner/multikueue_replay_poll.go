@@ -78,7 +78,19 @@ func (s *multiKueueReplaySession) resubmitEvictedLocalT0(ctx context.Context, ke
 		slices.Collect(maps.Keys(resubMap)),
 		present, finished, evicted, true,
 		func(wk [2]string) bool {
-			return prog.Finished[wk] || prog.CancelledInit[wk] || prog.ResubmittedInit[wk]
+			if prog.CancelledInit[wk] || prog.ResubmittedInit[wk] {
+				return true
+			}
+			iwl := resubMap[wk]
+			if prog.Finished[wk] && (iwl.ResubmitItem == nil || !prog.VanishedAssumedFinished[wk]) {
+				return true
+			}
+			// Wait for VanishedWorkloadGraceSec (via VanishedAssumedFinished) before treating a
+			// temporarily absent finite local t0 workload as evicted/resubmitted on a single poll.
+			if !present[wk] && !evicted[wk] && prog.FiniteInit[wk] && !prog.VanishedAssumedFinished[wk] {
+				return true
+			}
+			return false
 		},
 	)
 	client := s.chambers[key].ChamberClient()

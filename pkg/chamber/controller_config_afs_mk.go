@@ -122,7 +122,7 @@ func ResolveAdmissionFairSharingConfig(opts ResolveAdmissionFairSharingOptions) 
 	}
 	siSrc := opts.RawUsageSamplingInterval
 	if siSrc == nil {
-		if v, ok := opts.ScenarioAFS["usageSamplingInterval"]; ok {
+		if v, ok := opts.ScenarioAFS["usageSamplingInterval"]; ok && v != nil {
 			siSrc = v
 		} else {
 			siSrc = "5m"

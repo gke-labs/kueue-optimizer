@@ -76,9 +76,8 @@ func (c *ChamberClient) wrapDynamicError(op, path string, err error, obj any) er
 		}
 	}
 	if obj != nil {
-		safeObj := RedactObjForLogging(obj, path, false)
 		return fmt.Errorf("%s %s failed: %w\n\n--- Object YAML that caused the issue (%s %s) ---\n%s\n---",
-			op, path, err, op, path, FormatObjAsYAML(safeObj))
+			op, path, err, op, path, formatRedactedObjAsYAML(RedactObjForLogging(obj, path, false)))
 	}
 	return fmt.Errorf("%s %s failed: %w", op, path, err)
 }

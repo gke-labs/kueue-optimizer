@@ -408,8 +408,10 @@ func assignRegistryPortsFromServices(svcList *corev1.ServiceList, mgrs []*Chambe
 // AdoptExistingRegistryNodePort inspects only this chamber's own kwok-registry Service
 // (never listing unrelated namespaces' Services or printing collision warnings) and adopts
 // its live NodePort whenever one is assigned (including when --registry-port was set,
-// matching assignRegistryPortsFromServices). It records that adoption was attempted so
-// EnsureRegistryConnection does not fall back to a cluster-wide Service list, while setting
+// matching assignRegistryPortsFromServices). It latches registryPortAdoptAttempted only
+// when a NodePort is adopted or the Service lookup returns NotFound/Forbidden (so
+// EnsureRegistryConnection does not fall back to a cluster-wide Service list, while
+// transient client/timeout/5xx/network errors remain retryable). It sets
 // registryPortResolved only when an existing Service NodePort was actually adopted so a
 // subsequent DeployChamber or StageRegistryOnly still runs cluster-wide collision checks
 // when the Service does not exist.
@@ -417,6 +419,7 @@ func (m *ChamberManager) AdoptExistingRegistryNodePort(ctx context.Context) int 
 	var (
 		chosen  int
 		adopted bool
+		latch   bool
 	)
 	if host, err := m.EnsureHostClient(); err == nil && host != nil && host.Clientset() != nil {
 		svcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -430,10 +433,14 @@ func (m *ChamberManager) AdoptExistingRegistryNodePort(ctx context.Context) int 
 					break
 				}
 			}
+		} else if apierrors.IsNotFound(getErr) || apierrors.IsForbidden(getErr) {
+			latch = true
 		}
 	}
 	m.mu.Lock()
-	m.registryPortAdoptAttempted = true
+	if adopted || latch {
+		m.registryPortAdoptAttempted = true
+	}
 	if adopted {
 		m.RegistryPort = chosen
 		m.registryPortResolved = true

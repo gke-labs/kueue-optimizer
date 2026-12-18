@@ -19,7 +19,9 @@ package runner
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
@@ -143,9 +145,43 @@ type TestrunnerOptions struct {
 	HostKubeconfigPath string
 }
 
-// DefaultTestrunnerOptions returns TestrunnerOptions populated with canonical CLI defaults.
-func DefaultTestrunnerOptions() TestrunnerOptions {
-	_, rootDir := chamber.ResolveDeployDir()
+// DefaultTestrunnerOptionsWithEnv returns TestrunnerOptions populated with canonical CLI defaults,
+// reading environment-backed fields via lookupEnv when non-nil (using schema.EnvStr / schema.EnvBool
+// trimming and boolean semantics) and resolving RootDir via chamber.ResolveDeployDir. When lookupEnv
+// is nil, no environment variables are read and chamber.ResolveDeployDir is not called.
+func DefaultTestrunnerOptionsWithEnv(lookupEnv func(string) (string, bool)) TestrunnerOptions {
+	envStr := func(name, def string) string {
+		if lookupEnv == nil {
+			return def
+		}
+		val, ok := lookupEnv(name)
+		if !ok {
+			return def
+		}
+		if stripped := strings.TrimSpace(val); stripped != "" {
+			return stripped
+		}
+		return def
+	}
+	envBool := func(name string, def bool) bool {
+		if lookupEnv == nil {
+			return def
+		}
+		val, ok := lookupEnv(name)
+		if !ok || strings.TrimSpace(val) == "" {
+			return def
+		}
+		switch strings.ToLower(strings.TrimSpace(val)) {
+		case "1", "true", "yes", "y", "on":
+			return true
+		default:
+			return false
+		}
+	}
+	rootDir := ""
+	if lookupEnv != nil {
+		_, rootDir = chamber.ResolveDeployDir()
+	}
 	capToDur := true
 	defaultScenarioDir := filepath.Join("testscenarios", "demo")
 	defaultScraperBin := "cluster-scraper"
@@ -154,25 +190,25 @@ func DefaultTestrunnerOptions() TestrunnerOptions {
 		defaultScraperBin = filepath.Join(rootDir, "scraper", "cluster-scraper")
 	}
 	return TestrunnerOptions{
-		ScenarioDir:                   schema.EnvStr("SCENARIO_DIR", defaultScenarioDir),
-		Namespace:                     schema.EnvStr("NAMESPACE", schema.DefaultChamberNamespace),
-		WorkloadNamespace:             schema.EnvStr("WORKLOAD_NAMESPACE", ""),
-		QueueingMode:                  firstNonEmpty(schema.EnvStr("QUEUEING_MODE", ""), schema.EnvStr("QUEUEING_STRATEGY", "")),
-		FairSharingStrategies:         schema.EnvStr("FAIR_SHARING_STRATEGIES", ""),
-		AFSUsageHalfLife:              schema.EnvStr("AFS_USAGE_HALF_LIFE", ""),
-		AFSSamplingInterval:           schema.EnvStr("AFS_SAMPLING_INTERVAL", ""),
-		AFSResourceWeights:            schema.EnvStr("AFS_RESOURCE_WEIGHTS", ""),
-		PauseImage:                    schema.EnvStr("PAUSE_IMAGE", schema.DefaultPauseImage),
-		ScrapeInterval:                schema.EnvStr("PROMETHEUS_SCRAPE_INTERVAL", schema.DefaultScrapeInterval),
+		ScenarioDir:                   envStr("SCENARIO_DIR", defaultScenarioDir),
+		Namespace:                     envStr("NAMESPACE", schema.DefaultChamberNamespace),
+		WorkloadNamespace:             envStr("WORKLOAD_NAMESPACE", ""),
+		QueueingMode:                  firstNonEmpty(envStr("QUEUEING_MODE", ""), envStr("QUEUEING_STRATEGY", "")),
+		FairSharingStrategies:         envStr("FAIR_SHARING_STRATEGIES", ""),
+		AFSUsageHalfLife:              envStr("AFS_USAGE_HALF_LIFE", ""),
+		AFSSamplingInterval:           envStr("AFS_SAMPLING_INTERVAL", ""),
+		AFSResourceWeights:            envStr("AFS_RESOURCE_WEIGHTS", ""),
+		PauseImage:                    envStr("PAUSE_IMAGE", schema.DefaultPauseImage),
+		ScrapeInterval:                envStr("PROMETHEUS_SCRAPE_INTERVAL", schema.DefaultScrapeInterval),
 		Port:                          schema.DefaultAPIServerPort,
-		RegistryMemoryLimit:           schema.EnvStr("REGISTRY_MEMORY_LIMIT", schema.DefaultRegistryMemoryLimit),
-		ResourceProfile:               schema.EnvStr("CHAMBER_RESOURCE_PROFILE", schema.DefaultResourceProfile),
-		KueueImage:                    schema.EnvStr("KUEUE_IMAGE", ""),
-		KueueBuildDir:                 schema.EnvStr("KUEUE_BUILD_DIR", ""),
-		KueueFeatureGates:             schema.EnvStr("KUEUE_FEATURE_GATES", ""),
-		Cleanup:                       schema.EnvBool("CLEANUP", false),
-		CleanupWorkloads:              schema.EnvBool("CLEANUP_WORKLOADS", false),
-		DryRun:                        schema.EnvBool("DRY_RUN", false),
+		RegistryMemoryLimit:           envStr("REGISTRY_MEMORY_LIMIT", schema.DefaultRegistryMemoryLimit),
+		ResourceProfile:               envStr("CHAMBER_RESOURCE_PROFILE", schema.DefaultResourceProfile),
+		KueueImage:                    envStr("KUEUE_IMAGE", ""),
+		KueueBuildDir:                 envStr("KUEUE_BUILD_DIR", ""),
+		KueueFeatureGates:             envStr("KUEUE_FEATURE_GATES", ""),
+		Cleanup:                       envBool("CLEANUP", false),
+		CleanupWorkloads:              envBool("CLEANUP_WORKLOADS", false),
+		DryRun:                        envBool("DRY_RUN", false),
 		Speedup:                       1.0,
 		StatusInterval:                "3s",
 		DefaultExecSeconds:            fmt.Sprintf("%g", schema.DefaultFallbackExecSec),
@@ -185,14 +221,19 @@ func DefaultTestrunnerOptions() TestrunnerOptions {
 		SkipInitialOffset:             true,
 		WaitForCompletion:             true,
 		MetricsReport:                 true,
-		NoCleanup:                     schema.EnvBool("NO_CLEANUP", false),
-		InfraPodsNamespace:            schema.EnvStr("INFRA_PODS_NAMESPACE", schema.DefaultInfraPodsNamespace),
+		NoCleanup:                     envBool("NO_CLEANUP", false),
+		InfraPodsNamespace:            envStr("INFRA_PODS_NAMESPACE", schema.DefaultInfraPodsNamespace),
 		DryRunLimit:                   5,
-		ScrapeOutputDir:               schema.EnvStr("SCRAPE_OUTPUT_DIR", ""),
-		ScrapeIntervalSec:             schema.EnvStr("CLUSTER_SCRAPER_INTERVAL", "30s"),
-		ScraperBin:                    schema.EnvStr("CLUSTER_SCRAPER_BIN", defaultScraperBin),
+		ScrapeOutputDir:               envStr("SCRAPE_OUTPUT_DIR", ""),
+		ScrapeIntervalSec:             envStr("CLUSTER_SCRAPER_INTERVAL", "30s"),
+		ScraperBin:                    envStr("CLUSTER_SCRAPER_BIN", defaultScraperBin),
 		RootDir:                       rootDir,
 	}
+}
+
+// DefaultTestrunnerOptions returns TestrunnerOptions populated with canonical CLI defaults.
+func DefaultTestrunnerOptions() TestrunnerOptions {
+	return DefaultTestrunnerOptionsWithEnv(os.LookupEnv)
 }
 
 func firstNonEmpty(vals ...string) string {

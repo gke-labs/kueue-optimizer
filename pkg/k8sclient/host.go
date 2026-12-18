@@ -291,11 +291,19 @@ func (h *HostClient) GetPodLogs(ctx context.Context, ns, podName, container stri
 }
 
 func newRemoteCommandExecutor(cfg *rest.Config, reqURL *url.URL) (remotecommand.Executor, error) {
-	spdyExec, err := remotecommand.NewSPDYExecutor(cfg, http.MethodPost, reqURL)
+	cfgCopy, dialTimeout, err := prepareUpgradeConfig(cfg, nil)
 	if err != nil {
 		return nil, err
 	}
-	wsExec, wsErr := remotecommand.NewWebSocketExecutor(cfg, http.MethodGet, reqURL.String())
+	transport, upgrader, err := newTrackedSPDYRoundTripperFor(cfgCopy, dialTimeout)
+	if err != nil {
+		return nil, err
+	}
+	spdyExec, err := remotecommand.NewSPDYExecutorForTransports(transport, upgrader, http.MethodPost, reqURL)
+	if err != nil {
+		return nil, err
+	}
+	wsExec, wsErr := remotecommand.NewWebSocketExecutor(cfgCopy, http.MethodGet, reqURL.String())
 	if wsErr != nil {
 		return spdyExec, nil
 	}
@@ -416,7 +424,7 @@ func (h *HostClient) SSAApplyDocs(ctx context.Context, docs []map[string]any, fi
 		if patchErr != nil {
 			safeObj := RedactObjForLogging(doc, "", kind == "Secret")
 			hdr := DescribeK8sObjHeader(safeObj)
-			yamlStr := FormatObjAsYAML(safeObj)
+			yamlStr := formatRedactedObjAsYAML(safeObj)
 			return annotateGKEAuthError(fmt.Errorf(
 				"SSA apply %s failed: %w\n\n--- Object YAML that caused the issue (%s) ---\n%s\n---",
 				hdr, patchErr, hdr, yamlStr,

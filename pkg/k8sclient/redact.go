@@ -34,13 +34,12 @@ const (
 
 var (
 	secretKindPattern = regexp.MustCompile(
-		`(?:"kind"\s*:\s*"Secret(?:List)?"|\bkind\s*:\s*(?:"Secret(?:List)?"|'Secret(?:List)?'|Secret(?:List)?\b))`,
+		`(?:\\?"kind\\?"\s*:\s*\\?"Secret(?:List)?\\?"|\bkind\s*:\s*(?:"Secret(?:List)?"|'Secret(?:List)?'|Secret(?:List)?\b))`,
 	)
 	explicitKindPattern  = regexp.MustCompile(`(?:"kind"\s*:\s*"([^"]+)"|\bkind\s*:\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+)))`)
-	rawStringDataPattern = regexp.MustCompile(`(?m)(?:"stringData"\s*:|\bstringData\s*:)`)
-	rawDataFieldPattern  = regexp.MustCompile(`(?m)(?:"data"\s*:|\bdata\s*:)`)
-	rawTypeFieldPattern  = regexp.MustCompile(`(?m)(?:"type"\s*:|\btype\s*:)`)
-	jsonSecretKeys       = []string{"data", "stringData", "secrets", lastAppliedAnnotation}
+	rawStringDataPattern = regexp.MustCompile(`(?:\\?["']stringData\\?["']\s*:|\bstringData\s*:)`)
+	rawDataFieldPattern  = regexp.MustCompile(`(?:\\?["']data\\?["']\s*:|\bdata\s*:)`)
+	rawTypeFieldPattern  = regexp.MustCompile(`(?:\\?["']type\\?["']\s*:|\btype\s*:)`)
 )
 
 // IsSecretPath returns true if a Kubernetes REST API path targets Secrets.
@@ -126,8 +125,17 @@ func redactSecretMap(doc map[string]any, forceSecret bool) map[string]any {
 	}
 
 	if meta, ok := redacted["metadata"].(map[string]any); ok {
-		if anns, ok := meta["annotations"].(map[string]any); ok {
-			if _, hasLastApplied := anns[lastAppliedAnnotation]; hasLastApplied {
+		switch anns := meta["annotations"].(type) {
+		case map[string]any:
+			if _, ok := anns[lastAppliedAnnotation]; ok {
+				newMeta := maps.Clone(meta)
+				newAnns := maps.Clone(anns)
+				newAnns[lastAppliedAnnotation] = redactedPlaceholder
+				newMeta["annotations"] = newAnns
+				redacted["metadata"] = newMeta
+			}
+		case map[string]string:
+			if _, ok := anns[lastAppliedAnnotation]; ok {
 				newMeta := maps.Clone(meta)
 				newAnns := maps.Clone(anns)
 				newAnns[lastAppliedAnnotation] = redactedPlaceholder
@@ -213,8 +221,8 @@ func redactMarshaledObject(obj any, path string, isSecPath bool) any {
 	return obj
 }
 
-func hasExplicitNonSecretKind(text string) bool {
-	matches := explicitKindPattern.FindAllStringSubmatch(text, -1)
+func hasExplicitNonSecretKind(doc string) bool {
+	matches := explicitKindPattern.FindAllStringSubmatch(doc, -1)
 	if len(matches) == 0 {
 		return false
 	}
@@ -229,7 +237,7 @@ func hasExplicitNonSecretKind(text string) bool {
 		if k == "" {
 			k = m[4]
 		}
-		if k == "Secret" || k == "SecretList" {
+		if k == "Secret" || k == "SecretList" || k == "List" {
 			return false
 		}
 	}
@@ -237,308 +245,29 @@ func hasExplicitNonSecretKind(text string) bool {
 }
 
 func isUnparseableSecretText(text string) bool {
-	if secretKindPattern.MatchString(text) {
+	if secretKindPattern.MatchString(text) || rawStringDataPattern.MatchString(text) {
 		return true
 	}
-	if rawStringDataPattern.MatchString(text) {
-		return true
+	var doc strings.Builder
+	checkDoc := func() bool {
+		if doc.Len() == 0 {
+			return false
+		}
+		seg := doc.String()
+		doc.Reset()
+		return !hasExplicitNonSecretKind(seg) && rawDataFieldPattern.MatchString(seg) && rawTypeFieldPattern.MatchString(seg)
 	}
-	if !hasExplicitNonSecretKind(text) && rawDataFieldPattern.MatchString(text) && rawTypeFieldPattern.MatchString(text) {
-		return true
-	}
-	return false
-}
-
-func isJSONWhitespace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
-}
-
-func precededByOddBackslashes(s string, idx int) bool {
-	count := 0
-	for p := idx - 1; p >= 0 && s[p] == '\\'; p-- {
-		count++
-	}
-	return count%2 == 1
-}
-
-// matchJSONSecretKeyAt checks whether text[start:] begins with a double-quoted secret field
-// key followed by optional whitespace and ':'. It returns the index of ':' on match.
-func matchJSONSecretKeyAt(text string, start int) (colonIdx int, ok bool) {
-	if start >= len(text) || text[start] != '"' || precededByOddBackslashes(text, start) {
-		return 0, false
-	}
-	for _, key := range jsonSecretKeys {
-		endQuote := start + 1 + len(key)
-		if endQuote >= len(text) || text[endQuote] != '"' || text[start+1:endQuote] != key {
-			continue
-		}
-		p := endQuote + 1
-		for p < len(text) && isJSONWhitespace(text[p]) {
-			p++
-		}
-		if p < len(text) && text[p] == ':' {
-			return p, true
-		}
-	}
-	return 0, false
-}
-
-// scanJSONStringEnd returns the index immediately after the closing quote of a JSON string
-// starting at start. If the string is unclosed or contains a raw CR/LF, it fails closed by
-// returning len(text).
-func scanJSONStringEnd(text string, start int) int {
-	escaped := false
-	for p := start + 1; p < len(text); p++ {
-		ch := text[p]
-		if ch == '\n' || ch == '\r' {
-			return len(text)
-		}
-		if escaped {
-			escaped = false
-			continue
-		}
-		if ch == '\\' {
-			escaped = true
-			continue
-		}
-		if ch == '"' {
-			return p + 1
-		}
-	}
-	return len(text)
-}
-
-// scanJSONBalancedEnd returns the index immediately after the matching '}' or ']' for the
-// JSON container starting at start, tracking quoted strings and backslash escapes across lines.
-// Unclosed containers, mismatched delimiters, or raw CR/LF inside strings fail closed to len(text).
-func scanJSONBalancedEnd(text string, start int) int {
-	var stack []byte
-	inString := false
-	escaped := false
-	for p := start; p < len(text); p++ {
-		ch := text[p]
-		if inString {
-			if ch == '\n' || ch == '\r' {
-				return len(text)
-			}
-			if escaped {
-				escaped = false
-			} else if ch == '\\' {
-				escaped = true
-			} else if ch == '"' {
-				inString = false
+	for line := range strings.SplitSeq(text, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed == "---" || trimmed == "..." {
+			if checkDoc() {
+				return true
 			}
 			continue
 		}
-		switch ch {
-		case '"':
-			inString = true
-		case '{':
-			stack = append(stack, '}')
-		case '[':
-			stack = append(stack, ']')
-		case '}', ']':
-			if len(stack) == 0 || stack[len(stack)-1] != ch {
-				return len(text)
-			}
-			stack = stack[:len(stack)-1]
-			if len(stack) == 0 {
-				return p + 1
-			}
-		}
+		doc.WriteString(line)
+		doc.WriteByte('\n')
 	}
-	return len(text)
-}
-
-// redactJSONSecretFields scans text for JSON-style secret fields (single- or multi-line)
-// using brace/quote/escape-aware scanning and replaces their values with redactedPlaceholder,
-// failing closed to EOF whenever a value is unclosed or structurally malformed.
-func redactJSONSecretFields(text string) (string, bool) {
-	var b strings.Builder
-	redactedAny := false
-	lastEmit := 0
-	for i := 0; i < len(text); {
-		colonIdx, ok := matchJSONSecretKeyAt(text, i)
-		if !ok {
-			i++
-			continue
-		}
-		afterColon := colonIdx + 1
-		for afterColon < len(text) && (text[afterColon] == ' ' || text[afterColon] == '\t') {
-			afterColon++
-		}
-		valStart := afterColon
-		for valStart < len(text) && isJSONWhitespace(text[valStart]) {
-			valStart++
-		}
-		var valEnd int
-		if valStart >= len(text) {
-			valEnd = len(text)
-		} else {
-			switch text[valStart] {
-			case '{', '[':
-				valEnd = scanJSONBalancedEnd(text, valStart)
-			case '"':
-				valEnd = scanJSONStringEnd(text, valStart)
-			default:
-				valEnd = valStart
-				for valEnd < len(text) && !isJSONWhitespace(text[valEnd]) && text[valEnd] != ',' && text[valEnd] != '}' && text[valEnd] != ']' {
-					valEnd++
-				}
-			}
-		}
-		b.WriteString(text[lastEmit:afterColon])
-		if afterColon == colonIdx+1 && valStart > afterColon {
-			b.WriteByte(' ')
-		}
-		b.WriteString(redactedPlaceholder)
-		redactedAny = true
-		lastEmit = valEnd
-		i = valEnd
-	}
-	if !redactedAny {
-		return text, false
-	}
-	b.WriteString(text[lastEmit:])
-	return b.String(), true
-}
-
-// advanceYAMLFlowStack tracks brace/bracket nesting across a line of a YAML flow collection.
-// Returns ok=false on mismatched closers or unclosed quoted strings so callers fail closed.
-func advanceYAMLFlowStack(line string, stack []byte) ([]byte, bool) {
-	var quote byte
-	escaped := false
-	for i := 0; i < len(line); i++ {
-		ch := line[i]
-		if quote == '"' {
-			if escaped {
-				escaped = false
-			} else if ch == '\\' {
-				escaped = true
-			} else if ch == '"' {
-				quote = 0
-			}
-			continue
-		}
-		if quote == '\'' {
-			if ch == '\'' {
-				if i+1 < len(line) && line[i+1] == '\'' {
-					i++
-				} else {
-					quote = 0
-				}
-			}
-			continue
-		}
-		switch ch {
-		case '"', '\'':
-			quote = ch
-		case '#':
-			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
-				return stack, true
-			}
-		case '{':
-			stack = append(stack, '}')
-		case '[':
-			stack = append(stack, ']')
-		case '}', ']':
-			if len(stack) == 0 || stack[len(stack)-1] != ch {
-				return nil, false
-			}
-			stack = stack[:len(stack)-1]
-		}
-	}
-	if quote != 0 {
-		return nil, false
-	}
-	return stack, true
-}
-
-// redactUnparseableSecretFields scrubs data:/stringData: values in raw malformed
-// YAML or JSON-like Secret text so partial payloads never leak credentials.
-func redactUnparseableSecretFields(text string) (string, bool) {
-	if !isUnparseableSecretText(text) {
-		return text, false
-	}
-	scrubbed, redactedAny := redactJSONSecretFields(text)
-	lines := strings.Split(scrubbed, "\n")
-	out := make([]string, len(lines))
-	inSecretBlock := false
-	blockIndent := 0
-	var flowStack []byte
-	flowFailClosed := false
-
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		indent := len(line) - len(strings.TrimLeft(line, " \t"))
-
-		if flowFailClosed {
-			out[i] = line[:indent] + redactedPlaceholder
-			redactedAny = true
-			continue
-		}
-		if len(flowStack) > 0 {
-			nextStack, ok := advanceYAMLFlowStack(line, flowStack)
-			if !ok {
-				flowStack = nil
-				flowFailClosed = true
-			} else {
-				flowStack = nextStack
-			}
-			out[i] = line[:indent] + redactedPlaceholder
-			redactedAny = true
-			continue
-		}
-
-		if inSecretBlock {
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-				out[i] = line
-				continue
-			}
-			if indent > blockIndent {
-				prefix := line[:indent]
-				if colonIdx := strings.IndexByte(trimmed, ':'); colonIdx > 0 {
-					out[i] = prefix + trimmed[:colonIdx+1] + " " + redactedPlaceholder
-				} else {
-					out[i] = prefix + redactedPlaceholder
-				}
-				redactedAny = true
-				continue
-			}
-			inSecretBlock = false
-		}
-
-		// Handle YAML-style data: / stringData: keys (block or inline/multi-line flow value).
-		if strings.HasPrefix(trimmed, "data:") || strings.HasPrefix(trimmed, "stringData:") ||
-			strings.HasPrefix(trimmed, "'data':") || strings.HasPrefix(trimmed, "'stringData':") {
-			colonIdx := strings.IndexByte(line, ':')
-			rest := strings.TrimSpace(line[colonIdx+1:])
-			if rest == "" || strings.HasPrefix(rest, "#") {
-				out[i] = line
-				inSecretBlock = true
-				blockIndent = indent
-			} else {
-				if strings.HasPrefix(rest, "{") || strings.HasPrefix(rest, "[") {
-					nextStack, ok := advanceYAMLFlowStack(rest, nil)
-					if !ok {
-						flowFailClosed = true
-					} else if len(nextStack) > 0 {
-						flowStack = nextStack
-					}
-				}
-				out[i] = line[:colonIdx+1] + " " + redactedPlaceholder
-				redactedAny = true
-			}
-			continue
-		}
-
-		out[i] = line
-	}
-
-	if !redactedAny {
-		return redactedSecretPayload, true
-	}
-	return strings.Join(out, "\n"), true
+	return checkDoc()
 }
 
 func redactTextToStructuredOrString(text string, isSecPath bool) any {
@@ -568,6 +297,9 @@ func redactTextToStructuredOrString(text string, isSecPath bool) any {
 	if docs, err := ParseYAMLDocuments(stripped); err == nil && len(docs) > 0 {
 		redacted := make([]any, len(docs))
 		for i, d := range docs {
+			if !isSecPath && !isSecretShapedMap(d) && schema.AsString(d["kind"]) == "" && d["items"] == nil && isUnparseableSecretText(stripped) {
+				return redactedSecretPayload
+			}
 			redacted[i] = redactSecretMap(d, isSecPath)
 		}
 		if len(redacted) == 1 {
@@ -576,11 +308,8 @@ func redactTextToStructuredOrString(text string, isSecPath bool) any {
 		return redacted
 	}
 
-	if isSecPath || secretKindPattern.MatchString(stripped) {
+	if isSecPath || isUnparseableSecretText(stripped) {
 		return redactedSecretPayload
-	}
-	if scrubbed, ok := redactUnparseableSecretFields(text); ok {
-		return scrubbed
 	}
 	return text
 }
@@ -589,17 +318,10 @@ func redactTextToStructuredOrString(text string, isSecPath bool) any {
 // before emitting them to logs or error strings.
 func RedactRawTextForLogging(raw, path string, forceSecret bool) string {
 	isSecPath := forceSecret || IsSecretPath(path)
-	stripped := strings.TrimSpace(raw)
-	if stripped == "" {
+	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
-	redacted := redactTextToStructuredOrString(raw, isSecPath)
-	switch v := redacted.(type) {
-	case string:
-		return v
-	default:
-		return strings.TrimRight(FormatObjAsYAML(v), "\n")
-	}
+	return formatRedactedObjAsYAML(redactTextToStructuredOrString(raw, isSecPath))
 }
 
 // DescribeK8sObjHeader returns a short "<Kind> <ns>/<name>" or "<Kind> <name>" header.
@@ -607,17 +329,20 @@ func DescribeK8sObjHeader(obj any) string {
 	return schema.DescribeK8sObjHeader(obj)
 }
 
-// FormatObjAsYAML renders an arbitrary Go object as clean, Kubernetes-key-ordered YAML,
-// defensively scrubbing Secret data before formatting.
-func FormatObjAsYAML(obj any) string {
-	if obj == nil {
+func formatRedactedObjAsYAML(safe any) string {
+	if safe == nil {
 		return ""
 	}
-	safe := RedactObjForLogging(obj, "", false)
 	if s, ok := safe.(string); ok {
 		return s
 	}
 	return strings.TrimRight(schema.ObjToPrettyYAML(safe), "\n")
+}
+
+// FormatObjAsYAML renders an arbitrary Go object as clean, Kubernetes-key-ordered YAML,
+// defensively scrubbing Secret data before formatting.
+func FormatObjAsYAML(obj any) string {
+	return formatRedactedObjAsYAML(RedactObjForLogging(obj, "", false))
 }
 
 // FormatAPIError builds a detailed Kubernetes API error message containing parsed Status
@@ -625,13 +350,22 @@ func FormatObjAsYAML(obj any) string {
 func FormatAPIError(operation, path string, status int, data []byte, obj, serverObj any) string {
 	rawErr := strings.TrimSpace(string(data))
 	displayErr := rawErr
+	isSecPath := IsSecretPath(path)
 
 	var statusLines []string
 	var errJSON map[string]any
 	if rawErr != "" && json.Unmarshal([]byte(rawErr), &errJSON) == nil {
-		if schema.AsString(errJSON["kind"]) == "Status" {
+		kind := schema.AsString(errJSON["kind"])
+		if kind == "Status" {
 			msg := schema.AsString(errJSON["message"])
 			reason := schema.AsString(errJSON["reason"])
+			scrubStatus := isSecPath || isUnparseableSecretText(rawErr)
+			if scrubStatus {
+				if isUnparseableSecretText(msg) {
+					msg = redactedSecretPayload
+				}
+				displayErr = redactedSecretPayload
+			}
 			if msg != "" || reason != "" {
 				if reason == "" {
 					reason = "Unknown"
@@ -646,6 +380,9 @@ func FormatAPIError(operation, path string, status int, data []byte, obj, server
 					cField := schema.AsString(cm["field"])
 					cReason := schema.AsString(cm["reason"])
 					cMsg := schema.AsString(cm["message"])
+					if scrubStatus && isUnparseableSecretText(cMsg) {
+						cMsg = redactedSecretPayload
+					}
 					fieldPrefix := ""
 					if cField != "" {
 						fieldPrefix = fmt.Sprintf("[%s] ", cField)
@@ -653,44 +390,31 @@ func FormatAPIError(operation, path string, status int, data []byte, obj, server
 					statusLines = append(statusLines, fmt.Sprintf("  Cause  : %s%s: %s", fieldPrefix, cReason, cMsg))
 				}
 			}
-		} else if IsSecretPath(path) || isSecretShapedMap(errJSON) || schema.AsString(errJSON["kind"]) == "SecretList" {
-			displayErr = RedactRawTextForLogging(rawErr, path, false)
+		} else if isSecPath || isSecretShapedMap(errJSON) || kind == "List" || strings.HasSuffix(kind, "List") || (kind == "" && errJSON["items"] != nil) {
+			displayErr = formatRedactedObjAsYAML(redactSecretMap(errJSON, isSecPath))
 		}
-	} else if rawErr != "" && (IsSecretPath(path) || isUnparseableSecretText(rawErr)) {
+	} else if rawErr != "" && (isSecPath || isUnparseableSecretText(rawErr)) {
 		displayErr = RedactRawTextForLogging(rawErr, path, false)
 	}
 
 	lines := []string{fmt.Sprintf("%s %s failed with HTTP %d: %s", operation, path, status, displayErr)}
 	lines = append(lines, statusLines...)
 
-	if obj != nil {
-		safeObj := RedactObjForLogging(obj, path, false)
-		hdr := DescribeK8sObjHeader(safeObj)
-		yamlStr := strings.TrimRight(FormatObjAsYAML(safeObj), "\n")
+	appendObj := func(heading string, target any) {
+		safe := RedactObjForLogging(target, path, false)
 		lines = append(lines,
-			fmt.Sprintf("\n--- Object YAML that caused the issue (%s) ---", hdr),
-			yamlStr,
+			fmt.Sprintf(heading, DescribeK8sObjHeader(safe)),
+			formatRedactedObjAsYAML(safe),
 			"---",
 		)
+	}
+	if obj != nil {
+		appendObj("\n--- Object YAML that caused the issue (%s) ---", obj)
 		if serverObj != nil {
-			safeSrv := RedactObjForLogging(serverObj, path, false)
-			srvHdr := DescribeK8sObjHeader(safeSrv)
-			srvYAML := strings.TrimRight(FormatObjAsYAML(safeSrv), "\n")
-			lines = append(lines,
-				fmt.Sprintf("--- Existing Object YAML on API Server (%s) ---", srvHdr),
-				srvYAML,
-				"---",
-			)
+			appendObj("--- Existing Object YAML on API Server (%s) ---", serverObj)
 		}
 	} else if serverObj != nil {
-		safeSrv := RedactObjForLogging(serverObj, path, false)
-		hdr := DescribeK8sObjHeader(safeSrv)
-		yamlStr := strings.TrimRight(FormatObjAsYAML(safeSrv), "\n")
-		lines = append(lines,
-			fmt.Sprintf("\n--- Object YAML that caused the issue (%s) ---", hdr),
-			yamlStr,
-			"---",
-		)
+		appendObj("\n--- Object YAML that caused the issue (%s) ---", serverObj)
 	}
 
 	return strings.Join(lines, "\n")

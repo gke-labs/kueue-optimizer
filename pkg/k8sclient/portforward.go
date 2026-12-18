@@ -27,12 +27,14 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"golang.org/x/net/proxy"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -326,11 +328,14 @@ func shouldFallbackToSPDY(err error) bool {
 		httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
 }
 
-const defaultPortForwardDialTimeout = 15 * time.Second
+const (
+	defaultPortForwardDialTimeout = 15 * time.Second
+	defaultPortForwardCloseWait   = 2 * time.Second
+)
 
 type (
 	upgradeGuardContextKey struct{}
-	spdyProxyContextKey    struct{}
+	upgradeReqContextKey   struct{}
 )
 
 // upgradeConnGuard tracks connections dialed during an in-flight HTTP upgrade handshake,
@@ -367,8 +372,17 @@ func (g *upgradeConnGuard) track(c net.Conn) error {
 			return err
 		}
 	}
-	g.conns = append(g.conns, c)
+	if !slices.Contains(g.conns, c) {
+		g.conns = append(g.conns, c)
+	}
 	g.mu.Unlock()
+	return nil
+}
+
+func trackUpgradeConn(ctx context.Context, conn net.Conn) error {
+	if guard, ok := ctx.Value(upgradeGuardContextKey{}).(*upgradeConnGuard); ok && guard != nil {
+		return guard.track(conn)
+	}
 	return nil
 }
 
@@ -436,7 +450,11 @@ func (c *cleanupReadCloser) Close() error {
 
 // upgradeTimeoutRoundTripper bounds only the HTTP upgrade dial/handshake (including stalled
 // post-connect writes/reads before HTTP 101 and any non-101 error body, never the hijacked
-// long-lived WebSocket or SPDY stream) and aborts promptly when stopCh closes.
+// long-lived WebSocket or SPDY stream) and aborts promptly when req.Context() is done or
+// stopCh closes. For WebSocket upgrades through an HTTP(S) proxy, client-go's
+// websocket.RoundTripper applies the context deadline to CONNECT while firing GotConn only
+// after CONNECT returns, so timeout bounds a stalled CONNECT and stopCh/ctx.Done() aborts
+// post-CONNECT handshakes promptly.
 type upgradeTimeoutRoundTripper struct {
 	base    http.RoundTripper
 	timeout time.Duration
@@ -471,9 +489,10 @@ func (u *upgradeTimeoutRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 	deadline, _ := dCtx.Deadline()
 	guard := &upgradeConnGuard{deadline: deadline}
 	dCtx = context.WithValue(dCtx, upgradeGuardContextKey{}, guard)
-	// gorilla/websocket reports its dialed net.Conn via httptrace.ClientTrace.GotConn even though
-	// client-go's websocket.RoundTripper does not expose a custom NetDialContext hook; tracking it
-	// lets stopCh close abort a stalled post-connect WebSocket handshake without waiting for deadline.
+	dCtx = context.WithValue(dCtx, upgradeReqContextKey{}, req)
+	// gorilla/websocket reports its dialed net.Conn via httptrace.ClientTrace.GotConn after any
+	// proxy CONNECT completes; tracking it lets stopCh/ctx.Done() abort post-CONNECT handshakes
+	// without waiting for the deadline (while the context deadline itself bounds CONNECT).
 	dCtx = httptrace.WithClientTrace(dCtx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			_ = guard.track(info.Conn)
@@ -550,10 +569,13 @@ func dialHTTPProxyTunnel(
 	tlsConfig *tls.Config,
 	targetAddr string,
 ) (net.Conn, error) {
+	// Match upstream streamspdy: only explicit "http" uses plaintext/port 80;
+	// "https" and schemeless proxy URLs default to TLS/port 443.
+	useTLS := !strings.EqualFold(proxyURL.Scheme, "http")
 	proxyHost := proxyURL.Hostname()
 	proxyPort := proxyURL.Port()
 	if proxyPort == "" {
-		if strings.EqualFold(proxyURL.Scheme, "https") {
+		if useTLS {
 			proxyPort = "443"
 		} else {
 			proxyPort = "80"
@@ -563,16 +585,15 @@ func dialHTTPProxyTunnel(
 	if err != nil {
 		return nil, err
 	}
-	if strings.EqualFold(proxyURL.Scheme, "https") {
+	if useTLS {
 		var pTLS *tls.Config
 		if tlsConfig != nil {
 			pTLS = tlsConfig.Clone()
 		} else {
 			pTLS = &tls.Config{}
 		}
-		if pTLS.ServerName == "" {
-			pTLS.ServerName = proxyHost
-		}
+		pTLS.ServerName = proxyHost
+		pTLS.NextProtos = []string{"http/1.1"}
 		tConn := tls.Client(conn, pTLS)
 		if err := tConn.HandshakeContext(ctx); err != nil {
 			_ = conn.Close()
@@ -611,43 +632,49 @@ func dialHTTPProxyTunnel(
 	return conn, nil
 }
 
-type proxyAwareSPDYRoundTripper struct {
-	proxyFn    func(*http.Request) (*url.URL, error)
-	directRT   *streamspdy.SpdyRoundTripper
-	fallbackRT *streamspdy.SpdyRoundTripper
+type contextDialerFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
-	mu     sync.Mutex
-	lastRT *streamspdy.SpdyRoundTripper
+func (f contextDialerFunc) Dial(network, addr string) (net.Conn, error) {
+	return f(context.Background(), network, addr)
 }
 
-func (p *proxyAwareSPDYRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	proxyURL, err := p.proxyFn(req)
-	if err != nil {
-		return nil, err
-	}
-	target := p.directRT
-	if proxyURL != nil {
-		switch strings.ToLower(proxyURL.Scheme) {
-		case "", "http", "https":
-			req = req.Clone(context.WithValue(req.Context(), spdyProxyContextKey{}, proxyURL))
-		default:
-			target = p.fallbackRT
+func (f contextDialerFunc) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return f(ctx, network, addr)
+}
+
+func dialThroughProxy(
+	ctx context.Context,
+	trackedDial func(ctx context.Context, network, addr string) (net.Conn, error),
+	proxyURL *url.URL,
+	tlsConfig *tls.Config,
+	network, addr string,
+) (net.Conn, error) {
+	switch strings.ToLower(proxyURL.Scheme) {
+	case "", "http", "https":
+		return dialHTTPProxyTunnel(ctx, trackedDial, proxyURL, tlsConfig, addr)
+	case "socks5":
+		u := *proxyURL
+		u.Scheme = "socks5"
+		d, err := proxy.FromURL(&u, contextDialerFunc(trackedDial))
+		if err != nil {
+			return nil, err
 		}
+		cd, ok := d.(proxy.ContextDialer)
+		if !ok {
+			return nil, errors.New("SOCKS5 dialer must implement proxy.ContextDialer")
+		}
+		conn, err := cd.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		// x/net/proxy clears the conn deadline when the SOCKS5 handshake returns; re-arm it.
+		if err := trackUpgradeConn(ctx, conn); err != nil {
+			return nil, err
+		}
+		return conn, nil
+	default:
+		return nil, fmt.Errorf("proxy URL scheme not supported: %s", proxyURL.Scheme)
 	}
-	p.mu.Lock()
-	p.lastRT = target
-	p.mu.Unlock()
-	return target.RoundTrip(req)
-}
-
-func (p *proxyAwareSPDYRoundTripper) NewConnection(resp *http.Response) (streamhttp.Connection, error) {
-	p.mu.Lock()
-	target := p.lastRT
-	p.mu.Unlock()
-	if target == nil {
-		target = p.directRT
-	}
-	return target.NewConnection(resp)
 }
 
 func newTrackedSPDYRoundTripperFor(cfg *rest.Config, dialTimeout time.Duration) (http.RoundTripper, spdy.Upgrader, error) {
@@ -675,44 +702,34 @@ func newTrackedSPDYRoundTripperFor(cfg *rest.Config, dialTimeout time.Duration) 
 		if dErr != nil {
 			return nil, dErr
 		}
-		if guard, ok := ctx.Value(upgradeGuardContextKey{}).(*upgradeConnGuard); ok && guard != nil {
-			if tErr := guard.track(conn); tErr != nil {
-				return nil, tErr
-			}
+		if tErr := trackUpgradeConn(ctx, conn); tErr != nil {
+			return nil, tErr
 		}
 		return conn, nil
 	}
 	upgradeTransport := &http.Transport{
 		TLSClientConfig: transportTLS,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if proxyURL, ok := ctx.Value(spdyProxyContextKey{}).(*url.URL); ok && proxyURL != nil {
-				return dialHTTPProxyTunnel(ctx, trackedDial, proxyURL, tlsConfig, addr)
+			proxyReq, ok := ctx.Value(upgradeReqContextKey{}).(*http.Request)
+			if !ok || proxyReq == nil {
+				proxyReq = &http.Request{URL: &url.URL{Scheme: "https", Host: addr}}
+			}
+			proxyURL, pErr := proxyFn(proxyReq)
+			if pErr != nil {
+				return nil, pErr
+			}
+			if proxyURL != nil {
+				return dialThroughProxy(ctx, trackedDial, proxyURL, tlsConfig, network, addr)
 			}
 			return trackedDial(ctx, network, addr)
 		},
 	}
-	const spdyPingPeriod = 5 * time.Second
-	directRT, err := streamspdy.NewRoundTripperWithConfig(streamspdy.RoundTripperConfig{
-		PingPeriod:       spdyPingPeriod,
+	spdyRT, err := streamspdy.NewRoundTripperWithConfig(streamspdy.RoundTripperConfig{
+		PingPeriod:       5 * time.Second,
 		UpgradeTransport: upgradeTransport,
 	})
 	if err != nil {
 		return nil, nil, err
-	}
-	// Retain streamspdy's built-in dialer solely for non-HTTP proxy schemes (e.g. socks5).
-	fallbackRT, err := streamspdy.NewRoundTripperWithConfig(streamspdy.RoundTripperConfig{
-		TLS:        tlsConfig,
-		Proxier:    proxyFn,
-		PingPeriod: spdyPingPeriod,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	fallbackRT.Dialer = &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
-	spdyRT := &proxyAwareSPDYRoundTripper{
-		proxyFn:    proxyFn,
-		directRT:   directRT,
-		fallbackRT: fallbackRT,
 	}
 	wrapper, err := rest.HTTPWrappersForConfig(cfg, spdyRT)
 	if err != nil {
@@ -721,13 +738,9 @@ func newTrackedSPDYRoundTripperFor(cfg *rest.Config, dialTimeout time.Duration) 
 	return wrapper, spdy.NewUpgraderForStreaming(spdyRT), nil
 }
 
-func newPortForwardDialer(restCfg *rest.Config, reqURL *url.URL) (httpstream.Dialer, error) {
-	return newPortForwardDialerWithStop(restCfg, reqURL, nil)
-}
-
-func newPortForwardDialerWithStop(restCfg *rest.Config, reqURL *url.URL, stopCh <-chan struct{}) (httpstream.Dialer, error) {
+func prepareUpgradeConfig(restCfg *rest.Config, stopCh <-chan struct{}) (*rest.Config, time.Duration, error) {
 	if restCfg == nil {
-		return nil, errors.New("rest.Config must not be nil")
+		return nil, 0, errors.New("rest.Config must not be nil")
 	}
 	cfgCopy := rest.CopyConfig(restCfg)
 	dialTimeout := cfgCopy.Timeout
@@ -735,12 +748,10 @@ func newPortForwardDialerWithStop(restCfg *rest.Config, reqURL *url.URL, stopCh 
 		dialTimeout = defaultPortForwardDialTimeout
 		cfgCopy.Timeout = dialTimeout
 	}
-	// client-go's websocket.RoundTripper ignores rest.Config.Timeout and does not cancel an
-	// already-dialed handshake on ctx.Done(), while streamspdy's SpdyRoundTripper only uses
-	// req.Context() for TCP/TLS dial and never sets deadlines or watches ctx.Done() during
-	// CONNECT/Write/ReadResponse. Tracking the in-flight pre-101 net.Conn (via httptrace.GotConn
-	// for WebSocket and a custom UpgradeTransport DialContext for SPDY) bounds both upgrade
-	// handshakes and aborts promptly on stopCh, then clears deadlines once HTTP 101 completes.
+	// Wrap both WebSocket and SPDY round trippers so pre-101 upgrade handshakes share one
+	// bounded timeout and abort promptly on stopCh/ctx.Done() (client-go's websocket.RoundTripper
+	// relies on the context deadline during proxy CONNECT because GotConn fires after CONNECT;
+	// SPDY tracks the socket directly inside UpgradeTransport.DialContext, including proxy dials).
 	prevWrap := cfgCopy.WrapTransport
 	cfgCopy.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
 		if prevWrap != nil {
@@ -748,18 +759,73 @@ func newPortForwardDialerWithStop(restCfg *rest.Config, reqURL *url.URL, stopCh 
 		}
 		return &upgradeTimeoutRoundTripper{base: rt, timeout: dialTimeout, stopCh: stopCh}
 	}
+	return cfgCopy, dialTimeout, nil
+}
+
+func newPortForwardDialer(restCfg *rest.Config, reqURL *url.URL) (httpstream.Dialer, error) {
+	return newPortForwardDialerWithStop(restCfg, reqURL, nil)
+}
+
+func newPortForwardDialerWithStop(restCfg *rest.Config, reqURL *url.URL, stopCh <-chan struct{}) (httpstream.Dialer, error) {
+	cfgCopy, dialTimeout, err := prepareUpgradeConfig(restCfg, stopCh)
+	if err != nil {
+		return nil, err
+	}
 	transport, upgrader, err := newTrackedSPDYRoundTripperFor(cfgCopy, dialTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("create SPDY round tripper: %w", err)
 	}
-	// spdy.Negotiate closes resp.Body immediately after reading the 101 upgrade response and
-	// hands off the raw upgraded net.Conn separately, so Timeout only bounds the upgrade RPC.
-	spdyDialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport, Timeout: dialTimeout}, http.MethodPost, reqURL)
+	// upgradeTimeoutRoundTripper is the single timeout mechanism for the SPDY upgrade handshake.
+	spdyDialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, reqURL)
 	wsDialer, wsErr := portforward.NewSPDYOverWebsocketDialer(reqURL, cfgCopy)
 	if wsErr != nil {
 		return spdyDialer, nil
 	}
 	return portforward.NewFallbackDialer(wsDialer, spdyDialer, shouldFallbackToSPDY), nil
+}
+
+// stopClosingDialer closes each established httpstream.Connection as soon as stopCh closes,
+// without racing on PortForwarder's unlocked listeners slice.
+type stopClosingDialer struct {
+	base   httpstream.Dialer
+	stopCh <-chan struct{}
+}
+
+func (d *stopClosingDialer) Dial(protocols ...string) (httpstream.Connection, string, error) {
+	conn, proto, err := d.base.Dial(protocols...)
+	if err != nil || conn == nil || d.stopCh == nil {
+		return conn, proto, err
+	}
+	select {
+	case <-d.stopCh:
+		_ = conn.Close()
+		return nil, "", context.Canceled
+	default:
+	}
+	go func() {
+		select {
+		case <-d.stopCh:
+			_ = conn.Close()
+		case <-conn.CloseChan():
+		}
+	}()
+	return conn, proto, nil
+}
+
+type onceClosePortForwarder struct {
+	*portforward.PortForwarder
+	started bool
+}
+
+func (f *onceClosePortForwarder) ForwardPorts() error {
+	f.started = true
+	return f.PortForwarder.ForwardPorts()
+}
+
+func (f *onceClosePortForwarder) Close() {
+	if !f.started {
+		f.PortForwarder.Close()
+	}
 }
 
 type portForwardRunner interface {
@@ -787,7 +853,12 @@ func defaultPortForwarderFactory(
 	if err != nil {
 		return nil, err
 	}
-	return portforward.NewOnAddresses(dialer, []string{"127.0.0.1"}, []string{portMapping}, stopCh, readyCh, outBuf, errBuf)
+	dialer = &stopClosingDialer{base: dialer, stopCh: stopCh}
+	fw, err := portforward.NewOnAddresses(dialer, []string{"127.0.0.1"}, []string{portMapping}, stopCh, readyCh, outBuf, errBuf)
+	if err != nil {
+		return nil, err
+	}
+	return &onceClosePortForwarder{PortForwarder: fw}, nil
 }
 
 // ServicePortForward manages a single-use in-process Kubernetes Service port-forward
@@ -807,6 +878,7 @@ type ServicePortForward struct {
 	fw           portForwardRunner
 	err          error
 	newForwarder portForwarderFactory
+	closeWait    time.Duration
 }
 
 // NewServicePortForward allocates an unstarted single-use ServicePortForward instance.
@@ -950,6 +1022,7 @@ func (p *ServicePortForward) Start(
 	errCh := make(chan error, 1)
 	go func() {
 		defer p.closeDone(doneCh)
+		defer fw.Close()
 		runErr := fw.ForwardPorts()
 		p.mu.Lock()
 		if p.err == nil {
@@ -1044,6 +1117,7 @@ func (p *ServicePortForward) Close() {
 	readyCh := p.readyCh
 	doneCh := p.doneCh
 	fw := p.fw
+	wait := p.closeWait
 	p.mu.Unlock()
 
 	p.closeStop(stopCh)
@@ -1056,13 +1130,15 @@ func (p *ServicePortForward) Close() {
 		return
 	}
 
-	timer := time.NewTimer(2 * time.Second)
+	if wait <= 0 {
+		wait = defaultPortForwardCloseWait
+	}
+	// Do not call fw.Close() here if ForwardPorts is still running; it runs via defer on the
+	// ForwardPorts goroutine so it cannot race on PortForwarder's unlocked listeners slice.
+	timer := time.NewTimer(wait)
 	select {
 	case <-doneCh:
 	case <-timer.C:
-		if fw != nil {
-			fw.Close()
-		}
 	}
 	timer.Stop()
 }

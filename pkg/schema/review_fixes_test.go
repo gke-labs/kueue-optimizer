@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"sync"
@@ -323,6 +324,16 @@ type uncomparableSliceWriter []byte
 
 func (uncomparableSliceWriter) Write(p []byte) (int, error) { return len(p), nil }
 
+type ifaceWrappedWriter struct {
+	inner any
+}
+
+func (ifaceWrappedWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+type arrayWrappedWriter [1]io.Writer
+
+func (a arrayWrappedWriter) Write(p []byte) (int, error) { return a[0].Write(p) }
+
 func TestNewSyncWriterPair(t *testing.T) {
 	// (a) Aliased *bytes.Buffer shares a single wrapper and survives concurrent writes under -race.
 	var shared bytes.Buffer
@@ -371,10 +382,26 @@ func TestNewSyncWriterPair(t *testing.T) {
 		t.Fatalf("expected distinct buffers to get distinct wrappers")
 	}
 
-	// (d) Uncomparable io.Writer values must not panic.
+	// (d) Uncomparable io.Writer values (including structs/arrays wrapping interfaces holding
+	// uncomparable dynamic values) must not panic.
 	u1, u2 := uncomparableSliceWriter{}, uncomparableSliceWriter{}
 	if x, y := NewSyncWriterPair(u1, u2); x == nil || y == nil {
 		t.Fatalf("expected non-nil wrappers for uncomparable writers")
+	}
+	iw1, iw2 := ifaceWrappedWriter{inner: []byte{1}}, ifaceWrappedWriter{inner: []byte{1}}
+	if x, y := NewSyncWriterPair(iw1, iw2); x == nil || y == nil {
+		t.Fatalf("expected non-nil wrappers for struct-wrapped uncomparable interface writers")
+	}
+	if x, y := NewSyncWriterPair(ifaceWrappedWriter{inner: nil}, iw2); x == nil || y == nil {
+		t.Fatalf("expected non-nil wrappers when one wrapped interface is nil and the other uncomparable")
+	}
+	aw1, aw2 := arrayWrappedWriter{u1}, arrayWrappedWriter{u2}
+	if x, y := NewSyncWriterPair(aw1, aw2); x == nil || y == nil {
+		t.Fatalf("expected non-nil wrappers for array-wrapped uncomparable writers")
+	}
+	cw := ifaceWrappedWriter{inner: &buf1}
+	if x, y := NewSyncWriterPair(cw, cw); x == nil || x != y {
+		t.Fatalf("expected identical comparable struct-wrapped writers to share a single syncWriter")
 	}
 
 	// (e) Nil inputs remain nil.
@@ -420,16 +447,21 @@ func TestPass8FilterInitialRunningPodsExcludedKeys(t *testing.T) {
 	}
 
 	// Enriched pods: distinct workloadName survives ExcludedOwnerNames, is dropped by ExcludedWorkloadNames
-	// or ExcludedOwnerNamesAnyWorkload.
+	// or ExcludedOwnerNamesAnyWorkload, and bare PodName collisions never drop pods with explicit pWL or pOwner.
 	enriched := []InitialPodEntry{
 		{Namespace: "ns1", PodName: "foo-old-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "foo", "workloadName": "job-foo-old"}},
 		{Namespace: "ns1", PodName: "foo-new-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "foo", "workloadName": "job-foo-new"}},
 		{Namespace: "ns1", PodName: "foo-nowl-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "foo"}},
 		{Namespace: "ns1", PodName: "unlinked-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "unlinked", "workloadName": "job-unlinked-1"}},
+		{Namespace: "ns1", PodName: "unlinked", EvEpoch: 0, Payload: map[string]any{"ownerName": "other", "workloadName": "job-other-1"}},
+		{Namespace: "ns1", PodName: "foo", EvEpoch: 0, Payload: map[string]any{"ownerName": "other"}},
+		{Namespace: "ns1", PodName: "pending", EvEpoch: 0, Payload: map[string]any{"ownerName": "other", "workloadName": "job-other-2"}},
+		{Namespace: "ns1", PodName: "job-foo-old", EvEpoch: 0, Payload: map[string]any{"ownerName": "other"}},
 	}
 	qualEnr, _, err := FilterInitialRunningPods(nil, nil, FilterInitialRunningPodsOptions{
 		T0Epoch:                       t0,
 		EffectiveStartEpoch:           t0,
+		NotAdmittedWorkflowNames:      []NamespaceNameKey{{Namespace: "ns1", Name: "pending"}},
 		ExcludedWorkloadNames:         []NamespaceNameKey{{Namespace: "ns1", Name: "job-foo-old"}},
 		ExcludedOwnerNames:            []NamespaceNameKey{{Namespace: "ns1", Name: "foo"}},
 		ExcludedOwnerNamesAnyWorkload: []NamespaceNameKey{{Namespace: "ns1", Name: "unlinked"}},
@@ -438,7 +470,92 @@ func TestPass8FilterInitialRunningPodsExcludedKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FilterInitialRunningPods(enriched): %v", err)
 	}
-	if len(qualEnr) != 1 || qualEnr[0].PodName != "foo-new-0" {
-		t.Fatalf("enriched qualifying pods = %+v, want only foo-new-0", qualEnr)
+	gotEnrNames := make([]string, 0, len(qualEnr))
+	for _, p := range qualEnr {
+		gotEnrNames = append(gotEnrNames, p.PodName)
+	}
+	wantEnr := "foo,foo-new-0,job-foo-old,pending,unlinked"
+	if got := strings.Join(gotEnrNames, ","); got != wantEnr {
+		t.Fatalf("enriched qualifying pods = %q, want %q", got, wantEnr)
+	}
+}
+
+func TestPass9IterWorkflowPodTemplatesMulOverflow(t *testing.T) {
+	huge := math.MaxInt/2 + 2
+	cases := []struct {
+		name   string
+		kind   string
+		obj    map[string]any
+		podSet string
+	}{
+		{
+			name:   "JobSet",
+			kind:   "JobSet",
+			podSet: "rj",
+			obj: map[string]any{
+				"spec": map[string]any{
+					"replicatedJobs": []any{
+						map[string]any{
+							"name":     "rj",
+							"replicas": huge,
+							"template": map[string]any{"spec": map[string]any{"parallelism": 4}},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:   "LWSWorkerOnly",
+			kind:   "LeaderWorkerSet",
+			podSet: "main",
+			obj: map[string]any{
+				"spec": map[string]any{
+					"replicas":             huge,
+					"leaderWorkerTemplate": map[string]any{"size": 4},
+				},
+			},
+		},
+		{
+			name:   "LWSWithLeader",
+			kind:   "LeaderWorkerSet",
+			podSet: "worker",
+			obj: map[string]any{
+				"spec": map[string]any{
+					"replicas": huge,
+					"leaderWorkerTemplate": map[string]any{
+						"size":           4,
+						"leaderTemplate": map[string]any{"spec": map[string]any{}},
+					},
+				},
+			},
+		},
+		{
+			name:   "RayCluster",
+			kind:   "RayCluster",
+			podSet: "wg",
+			obj: map[string]any{
+				"spec": map[string]any{
+					"workerGroupSpecs": []any{
+						map[string]any{"groupName": "wg", "replicas": huge, "numOfHosts": 4},
+					},
+				},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			found := false
+			for _, tpl := range IterWorkflowPodTemplates(tc.obj, tc.kind) {
+				if tpl.PodSetName == tc.podSet {
+					found = true
+					if tpl.Replicas != math.MaxInt {
+						t.Fatalf("%s/%s Replicas = %d, want math.MaxInt (%d)", tc.name, tc.podSet, tpl.Replicas, math.MaxInt)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("podSet %q not found for %s", tc.podSet, tc.name)
+			}
+		})
 	}
 }

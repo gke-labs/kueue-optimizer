@@ -242,7 +242,7 @@ func bootstrapWorkerT0Links(
 	}
 
 	if err := client.ApplyPreAdmittedWorkloadsParallel(ctx, workloadPairs, 16); err != nil {
-		return nil, heldTemplateWLKeys, err
+		return nil, nil, err
 	}
 	hasStandalonePod := false
 	hasFiniteLink := false

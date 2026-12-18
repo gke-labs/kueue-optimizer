@@ -24,9 +24,28 @@ import (
 )
 
 type candidateIdentityKeys struct {
-	workloadKeys   map[schema.NamespaceNameKey]bool
-	ownerKeys      map[schema.NamespaceNameKey]bool
-	ownerAnyWLKeys map[schema.NamespaceNameKey]bool
+	workloadKeys      map[schema.NamespaceNameKey]bool
+	ownerKeys         map[schema.NamespaceNameKey]bool
+	ownerAnyWLKeys    map[schema.NamespaceNameKey]bool
+	multiWLOwnerEndEp map[schema.NamespaceNameKey]float64
+}
+
+func (k *candidateIdentityKeys) recordMultiWLOwnerEnd(ns string, ownerNames []string, endEp float64) {
+	if k == nil {
+		return
+	}
+	for _, n := range ownerNames {
+		if n == "" {
+			continue
+		}
+		key := schema.NamespaceNameKey{Namespace: ns, Name: n}
+		if k.multiWLOwnerEndEp == nil {
+			k.multiWLOwnerEndEp = map[schema.NamespaceNameKey]float64{}
+		}
+		if prev, exists := k.multiWLOwnerEndEp[key]; !exists || endEp > prev {
+			k.multiWLOwnerEndEp[key] = endEp
+		}
+	}
 }
 
 func (k *candidateIdentityKeys) record(ns string, wlNames, ownerNames []string) {
@@ -72,6 +91,43 @@ func recordCandidateIdentityKeys(dst *candidateIdentityKeys, c *admittedInitialC
 		execOwner = c.ExecInfo.OwnerName
 	}
 	dst.record(c.Namespace, []string{execWL, c.ScrapedWorkloadName, c.PrebuiltWorkloadName}, []string{c.Name, execOwner})
+}
+
+func recordExcludedCandidateIdentityKeys(dst *candidateIdentityKeys, c *admittedInitialCandidate, endEp *float64) {
+	recordCandidateIdentityKeys(dst, c)
+	if dst == nil || c == nil || endEp == nil || c.Kind != "LeaderWorkerSet" {
+		return
+	}
+	var execOwner string
+	if c.ExecInfo != nil {
+		execOwner = c.ExecInfo.OwnerName
+	}
+	dst.recordMultiWLOwnerEnd(c.Namespace, []string{c.Name, execOwner, c.SplitLWSOwnerName}, *endEp)
+}
+
+func isExecInfoInactiveAtStart(wInfo *schema.WorkloadExecutionInfo, effectiveStartEpoch float64) bool {
+	if wInfo == nil {
+		return false
+	}
+	if wInfo.FullEndEpoch != nil && *wInfo.FullEndEpoch <= effectiveStartEpoch+1e-6 {
+		return true
+	}
+	if wInfo.TerminalEndEpoch != nil &&
+		*wInfo.TerminalEndEpoch <= effectiveStartEpoch+1e-6 &&
+		!(len(wInfo.AdmittedEpochs) > 0 && slices.Max(wInfo.AdmittedEpochs) > *wInfo.TerminalEndEpoch+1e-6) {
+		return true
+	}
+	return !wasReadmittedAfterPreStartInterruptions(wInfo, effectiveStartEpoch, nil)
+}
+
+func isExecInfoNewerThan(wInfo *schema.WorkloadExecutionInfo, endEp float64) bool {
+	if wInfo == nil {
+		return false
+	}
+	if wInfo.CreationEpoch != nil {
+		return *wInfo.CreationEpoch > endEp+1e-6
+	}
+	return len(wInfo.AdmittedEpochs) > 0 && slices.Min(wInfo.AdmittedEpochs) > endEp+1e-6
 }
 
 func partitionAdmittedCandidates(
@@ -246,7 +302,7 @@ func partitionAdmittedCandidates(
 			for _, pSeq := range cand.preemptSeqs() {
 				supersededPreemptSeqs[pSeq] = true
 			}
-			recordCandidateIdentityKeys(excludedKeysOut, cand)
+			recordExcludedCandidateIdentityKeys(excludedKeysOut, cand, cand.DeletedEpoch)
 			recordKnown(cand)
 			continue
 		}
@@ -254,7 +310,7 @@ func partitionAdmittedCandidates(
 			for _, pSeq := range cand.preemptSeqs() {
 				supersededPreemptSeqs[pSeq] = true
 			}
-			recordCandidateIdentityKeys(excludedKeysOut, cand)
+			recordExcludedCandidateIdentityKeys(excludedKeysOut, cand, cand.ExecInfo.FullEndEpoch)
 			recordKnown(cand)
 			continue
 		}
@@ -265,7 +321,7 @@ func partitionAdmittedCandidates(
 			for _, pSeq := range cand.preemptSeqs() {
 				supersededPreemptSeqs[pSeq] = true
 			}
-			recordCandidateIdentityKeys(excludedKeysOut, cand)
+			recordExcludedCandidateIdentityKeys(excludedKeysOut, cand, cand.ExecInfo.TerminalEndEpoch)
 			recordKnown(cand)
 			continue
 		}
@@ -295,6 +351,14 @@ func partitionAdmittedCandidates(
 		recordKnown(cand)
 	}
 
+	activeOwnerKeys := make(map[schema.NamespaceNameKey]bool, len(activeCandidates))
+	for _, ac := range activeCandidates {
+		activeOwnerKeys[schema.NamespaceNameKey{Namespace: ac.Namespace, Name: ac.Name}] = true
+		if ac.ExecInfo != nil && ac.ExecInfo.OwnerName != "" {
+			activeOwnerKeys[schema.NamespaceNameKey{Namespace: ac.Namespace, Name: ac.ExecInfo.OwnerName}] = true
+		}
+	}
+
 	// Loop 2: discover t0-admitted Workloads in execution-time.json whose parent wasn't in workflows.json.
 	if execIndex != nil {
 		for _, wk := range sortedNSNameKeys(execIndex.ByWorkloadName) {
@@ -312,7 +376,18 @@ func partitionAdmittedCandidates(
 				scheduledNotAdmittedOwners[effWLKey] ||
 				suppressedMKKeys[effWLKey] ||
 				(wInfo.PrebuiltWorkloadName != "" && suppressedMKKeys[effPrebuiltKey]) ||
-				(wInfo.OwnerName != "" && (knownOwnerKeys[effOwnerKey] || scheduledNotAdmittedOwners[effOwnerKey] || suppressedMKKeys[effOwnerKey])) {
+				(wInfo.OwnerName != "" && (scheduledNotAdmittedOwners[effOwnerKey] || suppressedMKKeys[effOwnerKey])) {
+				continue
+			}
+			if wInfo.OwnerName != "" && knownOwnerKeys[effOwnerKey] {
+				if isExecInfoInactiveAtStart(wInfo, opts.EffectiveStartEpoch) {
+					excludedKeysOut.record(effNS, []string{wlName, wInfo.PrebuiltWorkloadName}, []string{wInfo.OwnerName})
+				} else if excludedKeysOut != nil && !activeOwnerKeys[effOwnerKey] &&
+					(wInfo.OwnerKind == "" || wInfo.OwnerKind == "LeaderWorkerSet") {
+					if endEp, ok := excludedKeysOut.multiWLOwnerEndEp[effOwnerKey]; ok && !isExecInfoNewerThan(wInfo, endEp) {
+						excludedKeysOut.record(effNS, []string{wlName, wInfo.PrebuiltWorkloadName}, []string{wInfo.OwnerName})
+					}
+				}
 				continue
 			}
 			if isWorkerMultiKueueCopy("", "", "", wInfo, opts.IsMultiKueueWorker) &&
@@ -334,21 +409,8 @@ func partitionAdmittedCandidates(
 					continue
 				}
 			}
-			recordExcludedExec := func() {
+			if isExecInfoInactiveAtStart(wInfo, opts.EffectiveStartEpoch) {
 				excludedKeysOut.record(effNS, []string{wlName, wInfo.PrebuiltWorkloadName}, []string{wInfo.OwnerName})
-			}
-			if wInfo.FullEndEpoch != nil && *wInfo.FullEndEpoch <= opts.EffectiveStartEpoch+1e-6 {
-				recordExcludedExec()
-				continue
-			}
-			if wInfo.TerminalEndEpoch != nil &&
-				*wInfo.TerminalEndEpoch <= opts.EffectiveStartEpoch+1e-6 &&
-				!(len(wInfo.AdmittedEpochs) > 0 && slices.Max(wInfo.AdmittedEpochs) > *wInfo.TerminalEndEpoch+1e-6) {
-				recordExcludedExec()
-				continue
-			}
-			if !wasReadmittedAfterPreStartInterruptions(wInfo, opts.EffectiveStartEpoch, nil) {
-				recordExcludedExec()
 				continue
 			}
 			ownerKind := wInfo.OwnerKind
@@ -413,6 +475,7 @@ func matchInitialPodsToCandidates(
 
 	matchedPodsByCand := make(map[int][]schema.InitialPodEntry, len(candidates))
 	claimedPodIndices := map[int]bool{}
+	rejectedTier1WLs := map[schema.NamespaceNameKey]bool{}
 
 	// Tier 1: exact enriched linkage (workloadName / ownerKind+ownerName / ownerName).
 	for pIdx, pe := range qualifyingInitialPods {
@@ -426,8 +489,9 @@ func matchInitialPodsToCandidates(
 			continue
 		}
 		targetIdx := -1
+		wlKey := schema.NamespaceNameKey{Namespace: pe.Namespace, Name: pWL}
 		if pWL != "" {
-			if idx, ok := candByWL[schema.NamespaceNameKey{Namespace: pe.Namespace, Name: pWL}]; ok {
+			if idx, ok := candByWL[wlKey]; ok {
 				targetIdx = idx
 			}
 		}
@@ -441,10 +505,13 @@ func matchInitialPodsToCandidates(
 				targetIdx = idx
 			}
 		}
+		if targetIdx < 0 && pWL != "" && rejectedTier1WLs[wlKey] {
+			claimedPodIndices[pIdx] = true
+			continue
+		}
 		if targetIdx < 0 && pWL != "" &&
-			!scheduledNotAdmittedOwners[schema.NamespaceNameKey{Namespace: pe.Namespace, Name: pWL}] &&
+			!scheduledNotAdmittedOwners[wlKey] &&
 			(pOName == "" || !scheduledNotAdmittedOwners[schema.NamespaceNameKey{Namespace: pe.Namespace, Name: pOName}]) {
-			newIdx := len(candidates)
 			origPNS := strings.TrimSpace(asString(pe.Payload["namespace"]))
 			if origPNS == "" {
 				origPNS = strings.TrimSpace(asString(asMap(pe.Payload["metadata"])["namespace"]))
@@ -456,9 +523,31 @@ func matchInitialPodsToCandidates(
 			if execIndex != nil {
 				wInfo = execIndex.ByWorkloadName[schema.NamespaceNameKey{Namespace: origPNS, Name: pWL}]
 				if wInfo == nil && origPNS != pe.Namespace {
-					wInfo = execIndex.ByWorkloadName[schema.NamespaceNameKey{Namespace: pe.Namespace, Name: pWL}]
+					wInfo = execIndex.ByWorkloadName[wlKey]
 				}
 			}
+			rejectTier1 := isExecInfoInactiveAtStart(wInfo, opts.EffectiveStartEpoch)
+			if !rejectTier1 && len(opts.excludedMultiWLOwnerEndEp) > 0 {
+				ownerNameForCheck := pOName
+				if ownerNameForCheck == "" && wInfo != nil {
+					ownerNameForCheck = wInfo.OwnerName
+				}
+				ownerKindForCheck := pOKind
+				if wInfo != nil && wInfo.OwnerKind != "" {
+					ownerKindForCheck = wInfo.OwnerKind
+				}
+				if ownerNameForCheck != "" && (ownerKindForCheck == "" || ownerKindForCheck == "LeaderWorkerSet") {
+					if endEp, ok := opts.excludedMultiWLOwnerEndEp[schema.NamespaceNameKey{Namespace: pe.Namespace, Name: ownerNameForCheck}]; ok && !isExecInfoNewerThan(wInfo, endEp) {
+						rejectTier1 = true
+					}
+				}
+			}
+			if rejectTier1 {
+				rejectedTier1WLs[wlKey] = true
+				claimedPodIndices[pIdx] = true
+				continue
+			}
+			newIdx := len(candidates)
 			kind := pOKind
 			if kind == "" {
 				kind = "PodGroup"

@@ -177,6 +177,10 @@ func runChamberLocalKubeconfig(ctx context.Context, args []string, stdout, stder
 	if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
 		return code
 	}
+	if _, err := validateChamberAPIPortAndPrometheus(port); err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
 
 	mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{
 		ChamberNamespace: ns,

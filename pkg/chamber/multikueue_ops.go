@@ -312,6 +312,9 @@ func ConfigureMultiKueueFederation(
 			}
 		}
 		cc := ow.Manager.ChamberClient()
+		if cc == nil {
+			return fmt.Errorf("worker chamber %q is not connected", ow.Manager.ChamberNamespace)
+		}
 		if err := cc.SyncKWOKNodes(runCtx, nodeDocs, true, 180*time.Second); err != nil {
 			return err
 		}
@@ -350,6 +353,9 @@ func ConfigureMultiKueueFederation(
 	}
 
 	mgrCC := mgr.ChamberClient()
+	if mgrCC == nil {
+		return nil, fmt.Errorf("manager chamber %q is not connected", topo.ManagerNamespace)
+	}
 	if err := mgrCC.ApplyManifestsParallel(ctx, secretDocs, 8, ""); err != nil {
 		return nil, err
 	}
@@ -360,7 +366,7 @@ func ConfigureMultiKueueFederation(
 		return nil, err
 	}
 	if err := mgrCC.ApplyAndWaitQueues(ctx, mgrQueueDocs, readinessTimeout); err != nil {
-		if (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) || errors.Is(err, context.Canceled) {
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
 			return nil, err
 		}
 		const diagTimeout = 10 * time.Second

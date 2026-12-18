@@ -281,6 +281,22 @@ func formatRawResourceProfile(rawReq map[string]any) string {
 	return strings.Join(parts, ", ")
 }
 
+// maxAggregatedPodLifetimeSamples caps repeated lifetime samples appended for a single
+// synthesized or aggregated initial-pod record so malformed counts (e.g., 1e9) cannot OOM
+// README analysis while leaving normal scenarios unchanged.
+const maxAggregatedPodLifetimeSamples = 10000
+
+func (s *initialPodStats) appendLifetimeSamples(remSec float64, count int) {
+	n := min(count, maxAggregatedPodLifetimeSamples)
+	if n <= 0 {
+		return
+	}
+	s.lifetimes = slices.Grow(s.lifetimes, n)
+	for range n {
+		s.lifetimes = append(s.lifetimes, remSec)
+	}
+}
+
 func (s *initialPodStats) recordSynthesized(wfNS string, count int, reqs map[string]float64, endEp *float64, effectiveStartEp float64) {
 	if count <= 0 {
 		return
@@ -296,9 +312,7 @@ func (s *initialPodStats) recordSynthesized(wfNS string, count int, reqs map[str
 	s.podProfiles[formatParsedResourceProfile(reqs)] += count
 	if endEp != nil {
 		remLife := math.Max(0.0, *endEp-effectiveStartEp)
-		for i := 0; i < count; i++ {
-			s.lifetimes = append(s.lifetimes, remLife)
-		}
+		s.appendLifetimeSamples(remLife, count)
 	} else {
 		s.infiniteCount += count
 	}
@@ -354,9 +368,7 @@ func collectInitialPodStats(qualifying []schema.InitialPodEntry, effectiveStartE
 
 		if entry.DeleteEpoch != nil {
 			rem := math.Max(0.0, *entry.DeleteEpoch-effectiveStartEp)
-			for i := 0; i < podWeight; i++ {
-				stats.lifetimes = append(stats.lifetimes, rem)
-			}
+			stats.appendLifetimeSamples(rem, podWeight)
 		} else {
 			stats.infiniteCount += podWeight
 		}

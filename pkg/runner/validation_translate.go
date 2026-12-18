@@ -17,8 +17,11 @@ package runner
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -400,6 +403,36 @@ const MaxLeaderWorkerSetReplicas = 10000
 func parseBoundedLWSReplicas(raw any, ns, name string, def int) (int, error) {
 	if raw == nil {
 		return def, nil
+	}
+	switch v := raw.(type) {
+	case float32:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies non-finite replicas=%v", ns, name, raw)
+		}
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies non-finite replicas=%v", ns, name, raw)
+		}
+	case json.Number:
+		if _, err := v.Int64(); err != nil {
+			f, fErr := v.Float64()
+			if errors.Is(fErr, strconv.ErrRange) || (fErr == nil && (math.IsNaN(f) || math.IsInf(f, 0))) {
+				return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies out-of-range or non-finite replicas=%q", ns, name, v)
+			}
+			if fErr == nil && f > float64(MaxLeaderWorkerSetReplicas) {
+				return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%v, exceeding maximum supported expansion of %d", ns, name, raw, MaxLeaderWorkerSetReplicas)
+			}
+		}
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if _, err := strconv.Atoi(trimmed); errors.Is(err, strconv.ErrRange) {
+			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies out-of-range replicas=%q", ns, name, v)
+		}
+		if f, err := strconv.ParseFloat(trimmed, 64); errors.Is(err, strconv.ErrRange) || (err == nil && (math.IsNaN(f) || math.IsInf(f, 0))) {
+			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies out-of-range or non-finite replicas=%q", ns, name, v)
+		} else if err == nil && f > float64(MaxLeaderWorkerSetReplicas) {
+			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%q, exceeding maximum supported expansion of %d", ns, name, v, MaxLeaderWorkerSetReplicas)
+		}
 	}
 	if n, ok := parseIntAny(raw); ok {
 		if n > MaxLeaderWorkerSetReplicas {

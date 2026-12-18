@@ -90,7 +90,6 @@ func (s *multiKueueReplaySession) nodeTimelineSnapshot(key string) []map[string]
 }
 
 func (s *multiKueueReplaySession) launchWorkerOutageAsync(ctx context.Context, clusterName string, down bool, wallElapsed float64) {
-	s.out, s.errOut = schema.NewSyncWriterPair(s.out, s.errOut)
 	runCtx := s.outageCtx
 	if runCtx == nil {
 		runCtx = ctx

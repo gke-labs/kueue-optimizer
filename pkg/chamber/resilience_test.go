@@ -45,6 +45,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func makeFakeRepoRoot(t *testing.T) string {
@@ -1485,9 +1486,20 @@ func TestPass7RegistryListHeadErrorsPaginationEscapingAndAdoptPort(t *testing.T)
 		}
 		return false, nil, nil
 	})
+	var failErr500 atomic.Bool
+	failErr500.Store(true)
 	cs.PrependReactor("get", "services", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
-		if action.GetNamespace() == "forbidden-reg" {
+		switch action.GetNamespace() {
+		case "forbidden-reg":
 			return true, nil, apierrors.NewForbidden(corev1.Resource("services"), "kwok-registry", errors.New("denied"))
+		case "err500-reg":
+			if failErr500.Load() {
+				return true, nil, apierrors.NewInternalError(errors.New("transient apiserver failure"))
+			}
+			return true, &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "kwok-registry", Namespace: "err500-reg"},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 5000, NodePort: 30912}}},
+			}, nil
 		}
 		return false, nil, nil
 	})
@@ -1574,6 +1586,170 @@ func TestPass7RegistryListHeadErrorsPaginationEscapingAndAdoptPort(t *testing.T)
 	if listSvcCalls.Load() != beforeExpMiss+1 {
 		t.Fatalf("DeployChamber after explicit 404 expected 1 cluster Service list, got %d", listSvcCalls.Load()-beforeExpMiss)
 	}
+
+	// Transient 500 error MUST NOT latch registryPortAdoptAttempted: EnsureRegistryConnection still
+	// attempts cluster resolution and a subsequent AdoptExistingRegistryNodePort adopts the live port.
+	m500, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "err500-reg", HostClient: host})
+	defer m500.Close()
+	if got := m500.AdoptExistingRegistryNodePort(ctx); got != m500.EffectiveRegistryPort() {
+		t.Fatalf("AdoptExistingRegistryNodePort(500) = %d", got)
+	}
+	checkFlags(t, m500, false, false)
+	before500 := listSvcCalls.Load()
+	eCtx, eCancel := context.WithCancel(ctx)
+	cancelOnList.Store(&eCancel)
+	_, _ = m500.EnsureRegistryConnection(eCtx, time.Second)
+	eCancel()
+	if listSvcCalls.Load() != before500+1 {
+		t.Fatalf("EnsureRegistryConnection after 500 listed cluster Services %d time(s), want 1", listSvcCalls.Load()-before500)
+	}
+	failErr500.Store(false)
+	if got := m500.AdoptExistingRegistryNodePort(ctx); got != 30912 {
+		t.Fatalf("AdoptExistingRegistryNodePort(after 500 recovery) = %d, want 30912", got)
+	}
+	checkFlags(t, m500, true, true)
+
+	// EnsureHostClient failure MUST NOT latch registryPortAdoptAttempted either.
+	mNoHost, _ := NewChamberManager(ChamberOptions{
+		ChamberNamespace:   "no-host-reg",
+		HostKubeconfigPath: filepath.Join(t.TempDir(), "missing-host.kubeconfig"),
+	})
+	defer mNoHost.Close()
+	_ = mNoHost.AdoptExistingRegistryNodePort(ctx)
+	checkFlags(t, mNoHost, false, false)
+}
+
+func TestPass9CleanupChamberResetsRegistryPortState(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("LOCAL_REGISTRY_PORT", "")
+
+	cs := fake.NewClientset(
+		&corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "owned-auto",
+				Labels: map[string]string{schema.ChamberNamespaceLabelKey: schema.ChamberNamespaceLabelValue},
+			},
+		},
+		&corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "owned-exp",
+				Labels: map[string]string{schema.ChamberNamespaceLabelKey: schema.ChamberNamespaceLabelValue},
+			},
+		},
+		&corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: "foreign-ns"},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "kwok-registry", Namespace: "owned-auto"},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 5000, NodePort: 30777}}},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "kwok-registry", Namespace: "owned-exp"},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 5000, NodePort: 30778}}},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "kwok-registry", Namespace: "foreign-ns"},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 5000, NodePort: 30779}}},
+		},
+	)
+	var listSvcCalls atomic.Int32
+	var cancelOnList atomic.Pointer[context.CancelFunc]
+	cs.PrependReactor("list", "services", func(_ k8stesting.Action) (bool, k8sruntime.Object, error) {
+		listSvcCalls.Add(1)
+		if fn := cancelOnList.Swap(nil); fn != nil {
+			(*fn)()
+		}
+		return false, nil, nil
+	})
+	host := k8sclient.NewHostClientFromClients(nil, cs, nil)
+
+	assertState := func(t *testing.T, m *ChamberManager, wantPort int, wantResolved, wantAttempted bool) {
+		t.Helper()
+		m.mu.Lock()
+		gotPort, gotRes, gotAtt := m.RegistryPort, m.registryPortResolved, m.registryPortAdoptAttempted
+		m.mu.Unlock()
+		if gotPort != wantPort || gotRes != wantResolved || gotAtt != wantAttempted {
+			t.Fatalf("%s: (port=%d, resolved=%v, attempted=%v), want (%d, %v, %v)",
+				m.ChamberNamespace, gotPort, gotRes, gotAtt, wantPort, wantResolved, wantAttempted)
+		}
+	}
+
+	// 1. Owned namespace with auto registry port: CleanupChamber deletes namespace, resets flags,
+	// restores computed default port, and a subsequent DeployChamber re-runs collision checks.
+	mAuto, err := NewChamberManager(ChamberOptions{ChamberNamespace: "owned-auto", APIServerPort: 16450, HostClient: host})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mAuto.Close()
+	wantAutoDefault, err := schema.ComputeRegistryPort(16450, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mAuto.AdoptExistingRegistryNodePort(ctx); got != 30777 {
+		t.Fatalf("adopted = %d, want 30777", got)
+	}
+	assertState(t, mAuto, 30777, true, true)
+	if err := mAuto.CleanupChamber(ctx); err != nil {
+		t.Fatalf("CleanupChamber(owned-auto): %v", err)
+	}
+	assertState(t, mAuto, wantAutoDefault, false, false)
+	dCtx, dCancel := context.WithCancel(ctx)
+	cancelOnList.Store(&dCancel)
+	_ = mAuto.DeployChamber(dCtx, nil, false)
+	dCancel()
+	if listSvcCalls.Load() != 1 {
+		t.Fatalf("DeployChamber after CleanupChamber listed Services %d time(s), want 1", listSvcCalls.Load())
+	}
+
+	// 2. Owned namespace with explicit --registry-port: restores explicit port on cleanup.
+	expPort := 31234
+	mExp, err := NewChamberManager(ChamberOptions{ChamberNamespace: "owned-exp", RegistryPort: &expPort, HostClient: host})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mExp.Close()
+	if got := mExp.AdoptExistingRegistryNodePort(ctx); got != 30778 {
+		t.Fatalf("adopted = %d, want 30778", got)
+	}
+	assertState(t, mExp, 30778, true, true)
+	if err := mExp.CleanupChamber(ctx); err != nil {
+		t.Fatalf("CleanupChamber(owned-exp): %v", err)
+	}
+	assertState(t, mExp, expPort, false, false)
+
+	// 3. Already-absent namespace (nsObj == nil branch): also resets flags and restores port.
+	mGone, err := NewChamberManager(ChamberOptions{ChamberNamespace: "gone-ns", APIServerPort: 16451, HostClient: host})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mGone.Close()
+	wantGoneDefault, err := schema.ComputeRegistryPort(16451, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mGone.mu.Lock()
+	mGone.RegistryPort = 30999
+	mGone.registryPortResolved = true
+	mGone.registryPortAdoptAttempted = true
+	mGone.mu.Unlock()
+	if err := mGone.CleanupChamber(ctx); err != nil {
+		t.Fatalf("CleanupChamber(gone-ns): %v", err)
+	}
+	assertState(t, mGone, wantGoneDefault, false, false)
+
+	// 4. Foreign namespace refused: preserves existing registry port state.
+	mForeign, err := NewChamberManager(ChamberOptions{ChamberNamespace: "foreign-ns", HostClient: host})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mForeign.Close()
+	if got := mForeign.AdoptExistingRegistryNodePort(ctx); got != 30779 {
+		t.Fatalf("adopted = %d, want 30779", got)
+	}
+	if err := mForeign.CleanupChamber(ctx); err == nil {
+		t.Fatal("expected CleanupChamber(foreign-ns) error")
+	}
+	assertState(t, mForeign, 30779, true, true)
 }
 
 func TestPass7ConfigValidationDurationStatusStripAndCleanup(t *testing.T) {
@@ -1901,17 +2077,22 @@ func TestPass8RestartAPIServerPFMarksUnhealthyAfterClose(t *testing.T) {
 		for time.Now().Before(waitEnd) && !wc.IsHealthy() {
 			time.Sleep(10 * time.Millisecond)
 		}
-		if wc.IsHealthy() {
-			watch2.Add(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-stale-event", Namespace: "default", ResourceVersion: "2"}})
+		if !wc.IsHealthy() {
+			pf.Close()
+			pfClosed.Store(true)
+			t.Fatalf("expected watch cache to become healthy via stale List+Watch before apiserverPF.Close()")
 		}
+		watch2.Add(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-stale-event", Namespace: "default", ResourceVersion: "2"}})
 		pf.Close()
 		pfClosed.Store(true)
 	}
 
-	mgrPF.pfMu.Lock()
-	mgrPF.apiserverPF = k8sclient.NewServicePortForward()
-	_, _ = mgrPF.startOrRestartAPIServerPFLocked(ctx, filepath.Join(t.TempDir(), "missing"), "", nil, mgrPF.closeGen.Load(), 50*time.Millisecond)
-	mgrPF.pfMu.Unlock()
+	func() {
+		mgrPF.pfMu.Lock()
+		defer mgrPF.pfMu.Unlock()
+		mgrPF.apiserverPF = k8sclient.NewServicePortForward()
+		_, _ = mgrPF.startOrRestartAPIServerPFLocked(ctx, filepath.Join(t.TempDir(), "missing"), "", nil, mgrPF.closeGen.Load(), 50*time.Millisecond)
+	}()
 
 	if !unhealthyDuringTeardown {
 		t.Fatal("expected watch cache to be marked unhealthy before apiserverPF.Close() started")

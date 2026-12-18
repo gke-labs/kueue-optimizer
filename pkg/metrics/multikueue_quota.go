@@ -191,11 +191,13 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 	}
 
 	type parsedQuotaSeries struct {
-		wName       string
-		mname       string
-		metric      map[string]string
-		ptsByTS     map[float64]string
-		preStartVal *string
+		wName           string
+		mname           string
+		metric          map[string]string
+		ptsByTS         map[float64]string
+		preStartVal     *string
+		earliestDownTS  float64
+		earliestDownVal *string
 	}
 	var parsedStatic []parsedQuotaSeries
 	var parsedUsage []parsedQuotaSeries
@@ -203,10 +205,12 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 	workerLiveScrapeTS := make(map[string]map[float64]struct{})
 	fleetGridSet := make(map[float64]struct{})
 
-	parseQuotaSamples := func(wName string, values []SamplePair, isStatic bool) (map[float64]string, *string) {
+	parseQuotaSamples := func(wName string, values []SamplePair, isStatic bool) (map[float64]string, *string, float64, *string) {
 		ptsByTS := make(map[float64]string)
 		preStartTS := math.Inf(-1)
 		var preStartVal *string
+		earliestDownTS := math.Inf(1)
+		var earliestDownVal *string
 		for _, sp := range values {
 			rawT := sp.Timestamp
 			if math.IsNaN(rawT) || math.IsInf(rawT, 0) {
@@ -236,13 +240,16 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 					workerLiveScrapeTS[wName][gTS] = struct{}{}
 				}
 			} else if isStatic {
-				if _, exists := ptsByTS[gTS]; !exists && preStartVal == nil {
+				// Keep in-window down-timestamp samples separate from preStartVal so a
+				// later outage never leaks backward into earlier online timestamps.
+				if _, exists := ptsByTS[gTS]; !exists && (earliestDownVal == nil || gTS < earliestDownTS) {
+					earliestDownTS = gTS
 					v := sp.Value
-					preStartVal = &v
+					earliestDownVal = &v
 				}
 			}
 		}
-		return ptsByTS, preStartVal
+		return ptsByTS, preStartVal, earliestDownTS, earliestDownVal
 	}
 
 	for _, wName := range schema.SortedKeys(bundle.Workers) {
@@ -265,12 +272,12 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 
 				switch {
 				case mkQuotaStaticMetrics[mname]:
-					ptsByTS, preStartVal := parseQuotaSamples(wName, rawS.Values, true)
-					parsedStatic = append(parsedStatic, parsedQuotaSeries{wName, mname, metricCopy, ptsByTS, preStartVal})
+					ptsByTS, preStartVal, earliestDownTS, earliestDownVal := parseQuotaSamples(wName, rawS.Values, true)
+					parsedStatic = append(parsedStatic, parsedQuotaSeries{wName, mname, metricCopy, ptsByTS, preStartVal, earliestDownTS, earliestDownVal})
 
 				case mkQuotaUsageMetrics[mname]:
-					ptsByTS, preStartVal := parseQuotaSamples(wName, rawS.Values, false)
-					parsedUsage = append(parsedUsage, parsedQuotaSeries{wName, mname, metricCopy, ptsByTS, preStartVal})
+					ptsByTS, preStartVal, earliestDownTS, earliestDownVal := parseQuotaSamples(wName, rawS.Values, false)
+					parsedUsage = append(parsedUsage, parsedQuotaSeries{wName, mname, metricCopy, ptsByTS, preStartVal, earliestDownTS, earliestDownVal})
 
 				default:
 					var alignedVals []SamplePair
@@ -331,9 +338,27 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 		return false
 	}
 
+	type quotaSeriesIdentity struct {
+		worker       string
+		clusterQueue string
+		cohort       string
+		flavor       string
+		resource     string
+	}
+	seriesIdentity := func(metric map[string]string) quotaSeriesIdentity {
+		return quotaSeriesIdentity{
+			worker:       strings.TrimSpace(metric["kueue_optimizer_worker"]),
+			clusterQueue: strings.TrimSpace(metric["cluster_queue"]),
+			cohort:       strings.TrimSpace(metric["cohort"]),
+			flavor:       strings.TrimSpace(metric["flavor"]),
+			resource:     strings.TrimSpace(metric["resource"]),
+		}
+	}
+	staticPresentAtWFirst := make(map[quotaSeriesIdentity]bool)
+
 	for _, item := range parsedStatic {
 		obsTSSorted := slices.Sorted(maps.Keys(item.ptsByTS))
-		if len(obsTSSorted) == 0 && item.preStartVal == nil {
+		if len(obsTSSorted) == 0 && item.preStartVal == nil && item.earliestDownVal == nil {
 			continue
 		}
 		wLiveSet := workerLiveScrapeTS[item.wName]
@@ -347,6 +372,9 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 		var seriesFirst float64
 		if hasSeriesFirst {
 			seriesFirst = obsTSSorted[0]
+		}
+		if hasWFirst && hasSeriesFirst && seriesFirst == wFirst {
+			staticPresentAtWFirst[seriesIdentity(item.metric)] = true
 		}
 
 		var filledVals []SamplePair
@@ -363,6 +391,8 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 					carry, hasCarry = item.ptsByTS[wLiveList[prevWIdx]]
 				} else if item.preStartVal != nil {
 					carry, hasCarry = *item.preStartVal, true
+				} else if item.earliestDownVal != nil && gTS >= item.earliestDownTS-1e-6 {
+					carry, hasCarry = *item.earliestDownVal, true
 				}
 				if hasCarry {
 					filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: carry})
@@ -410,6 +440,7 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 			continue
 		}
 		wFirst := wLiveList[0]
+		hasStaticAtWFirst := staticPresentAtWFirst[seriesIdentity(item.metric)]
 		var filledVals []SamplePair
 		for _, gTS := range fleetGrid {
 			if isWorkerDownAt(item.wName, gTS) {
@@ -422,10 +453,11 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 			if _, inLive := wLiveSet[gTS]; inLive {
 				continue
 			}
-			// Carry pre-start usage into grid timestamps gTS < wFirst when online and no
-			// outage intervened, without backward-filling future samples when preStartVal is absent.
+			// Carry pre-start usage into grid timestamps gTS < wFirst only when the
+			// corresponding static quota series was still present at wFirst and no outage
+			// intervened, so deleted/recreated CQs do not emit stale pre-start usage.
 			if gTS < wFirst {
-				if item.preStartVal != nil && !outageBetween(item.wName, startF, gTS) {
+				if item.preStartVal != nil && hasStaticAtWFirst && !outageBetween(item.wName, startF, gTS) {
 					filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: *item.preStartVal})
 				}
 				continue

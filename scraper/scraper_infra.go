@@ -200,10 +200,12 @@ func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods
 			stagedNamespaces = nsList.Items
 			nsListRV = nsList.ResourceVersion
 			hasStagedNS = true
-			if isFullAnonymization(s.hasher) {
+			if isFullAnonymization(s.hasher) && len(stagedNamespaces) > 0 {
+				names := make([]string, len(stagedNamespaces))
 				for i := range stagedNamespaces {
-					registerProtectedName(s.hasher, "Namespace", stagedNamespaces[i].Name)
+					names[i] = stagedNamespaces[i].Name
 				}
+				registerProtectedNames(s.hasher, "Namespace", names)
 			}
 		} else if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
 			s.logUnavailableOnce("Namespace", "listing", err)
@@ -225,10 +227,12 @@ func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods
 			stagedNodes = nList.Items
 			nodeListRV = nList.ResourceVersion
 			hasStagedNode = true
-			if isFullAnonymization(s.hasher) {
+			if isFullAnonymization(s.hasher) && len(stagedNodes) > 0 {
+				names := make([]string, len(stagedNodes))
 				for i := range stagedNodes {
-					registerProtectedName(s.hasher, "Node", stagedNodes[i].Name)
+					names[i] = stagedNodes[i].Name
 				}
+				registerProtectedNames(s.hasher, "Node", names)
 			}
 		} else if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
 			s.logUnavailableOnce("Node", "listing", err)

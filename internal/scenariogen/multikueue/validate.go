@@ -533,12 +533,12 @@ func scenarioProblems(spec *MultiKueueScenarioSpec, byID map[string]*MultiKueueS
 	if !slices.Equal(workerNames, expectedWorkers) {
 		problems = append(problems, fmt.Sprintf("workers must be named worker-01..worker-NN in order, got %v", workerNames))
 	}
-	if spec.Management == nil || spec.Management.Name != Management {
-		gotName := ""
-		if spec.Management != nil {
-			gotName = spec.Management.Name
-		}
-		problems = append(problems, fmt.Sprintf("management events are named '%s', expected '%s'", gotName, Management))
+	if spec.Management == nil {
+		problems = append(problems, fmt.Sprintf("management events are missing, expected '%s'", Management))
+		return problems
+	}
+	if spec.Management.Name != Management {
+		problems = append(problems, fmt.Sprintf("management events are named '%s', expected '%s'", spec.Management.Name, Management))
 	}
 	for _, wn := range workerNames {
 		if w, ok := spec.Workers[wn]; !ok || w == nil || w.Name != wn {

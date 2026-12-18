@@ -35,7 +35,7 @@ type kueueInfraSpec[T any, PT ptrMetaObj[T]] struct {
 	watch       func(context.Context, metav1.ListOptions) (watch.Interface, error)
 	inScope     func(PT) bool
 	sanitize    func(PT, SensitiveDataHasher) map[string]any
-	preRegister func(SensitiveDataHasher, PT)
+	preRegister func(*protectedNameBatch, PT)
 }
 
 type kueueInfraBinding struct {
@@ -64,12 +64,14 @@ func reconcileInfraSpec[T any, PT ptrMetaObj[T]](
 	var preReg func([]T)
 	if spec.preRegister != nil {
 		preReg = func(list []T) {
-			if !isFullAnonymization(s.hasher) {
+			if !isFullAnonymization(s.hasher) || len(list) == 0 {
 				return
 			}
+			var batch protectedNameBatch
 			for i := range list {
-				spec.preRegister(s.hasher, PT(&list[i]))
+				spec.preRegister(&batch, PT(&list[i]))
 			}
+			batch.flush(s.hasher)
 		}
 	}
 	return reconcileInfraItems(
@@ -133,8 +135,10 @@ func watchInfraSpec[T any, PT ptrMetaObj[T]](
 			if name == "" {
 				return
 			}
-			if spec.preRegister != nil {
-				spec.preRegister(s.hasher, obj)
+			if spec.preRegister != nil && isFullAnonymization(s.hasher) {
+				var batch protectedNameBatch
+				spec.preRegister(&batch, obj)
+				batch.flush(s.hasher)
 			}
 			// Check namespace scope BEFORE allocating an infraWriter sequence number or building
 			// deferred delete payloads so out-of-scope watches never HOL-block infra.json.
@@ -175,10 +179,12 @@ func newKueueInfraBinding[T any, PT ptrMetaObj[T]](
 				return nil, false
 			}
 			s.clearUnavailable(spec.kind)
-			if spec.preRegister != nil && isFullAnonymization(s.hasher) {
+			if spec.preRegister != nil && isFullAnonymization(s.hasher) && len(items) > 0 {
+				var batch protectedNameBatch
 				for i := range items {
-					spec.preRegister(s.hasher, PT(&items[i]))
+					spec.preRegister(&batch, PT(&items[i]))
 				}
+				batch.flush(s.hasher)
 			}
 			return func() string {
 				return reconcileInfraSpec(s, spec, items, now, listStartedAt, rv)
@@ -217,7 +223,7 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 			}),
 			watch:       kc.ClusterQueues().Watch,
 			sanitize:    SanitizeClusterQueue,
-			preRegister: registerClusterQueueProtectedNames,
+			preRegister: collectClusterQueueProtectedNames,
 		}, func(snap *initialStartupSnapshot) startupInfraSlice[kueuev1beta2.ClusterQueue] {
 			return snap.clusterQueues
 		}),
@@ -226,7 +232,7 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 			list:        adaptList(kc.Cohorts().List, func(l *kueuev1beta2.CohortList) ([]kueuev1beta2.Cohort, string) { return l.Items, l.ResourceVersion }),
 			watch:       kc.Cohorts().Watch,
 			sanitize:    SanitizeCohort,
-			preRegister: registerCohortProtectedNames,
+			preRegister: collectCohortProtectedNames,
 		}, func(snap *initialStartupSnapshot) startupInfraSlice[kueuev1beta2.Cohort] {
 			return snap.cohorts
 		}),
@@ -241,7 +247,7 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 				return lq != nil && s.namespaceInScope(lq.Namespace)
 			},
 			sanitize:    SanitizeLocalQueue,
-			preRegister: registerLocalQueueProtectedNames,
+			preRegister: collectLocalQueueProtectedNames,
 		}, func(snap *initialStartupSnapshot) startupInfraSlice[kueuev1beta2.LocalQueue] {
 			return snap.localQueues
 		}),
@@ -252,7 +258,7 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 			}),
 			watch:       kc.ResourceFlavors().Watch,
 			sanitize:    SanitizeResourceFlavor,
-			preRegister: registerResourceFlavorProtectedNames,
+			preRegister: collectResourceFlavorProtectedNames,
 		}, func(snap *initialStartupSnapshot) startupInfraSlice[kueuev1beta2.ResourceFlavor] {
 			return snap.resourceFlavors
 		}),
@@ -263,7 +269,7 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 			}),
 			watch:       kc.Topologies().Watch,
 			sanitize:    SanitizeTopology,
-			preRegister: registerTopologyProtectedNames,
+			preRegister: collectTopologyProtectedNames,
 		}, func(snap *initialStartupSnapshot) startupInfraSlice[kueuev1beta2.Topology] {
 			return snap.topologies
 		}),

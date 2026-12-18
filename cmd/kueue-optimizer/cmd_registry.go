@@ -405,6 +405,7 @@ func runRegistryPush(ctx context.Context, args []string, stdout, stderr io.Write
 			fs.BoolVar(&setKueue, "set-kueue", false, "Patch and roll out deployment/kueue-controller-manager with the pushed image")
 		},
 		func(mgr *chamber.ChamberManager, sourceImage string) int {
+			_ = mgr.AdoptExistingRegistryNodePort(ctx)
 			ref, digest, err := mgr.PushImageToChamberRegistry(ctx, sourceImage, repo, tag, true)
 			if err != nil {
 				fmt.Fprintf(stderr, "ERROR: %v\n", err)
@@ -429,6 +430,7 @@ func runRegistryBuildKueue(ctx context.Context, args []string, stdout, stderr io
 			fs.BoolVar(&setKueue, "set-kueue", false, "Patch and roll out deployment/kueue-controller-manager with the built image")
 		},
 		func(mgr *chamber.ChamberManager, kueueDir string) int {
+			_ = mgr.AdoptExistingRegistryNodePort(ctx)
 			ref, digest, err := mgr.BuildAndPushKueueImage(ctx, kueueDir, tag, dockerfile, buildArgs, true)
 			if err != nil {
 				fmt.Fprintf(stderr, "ERROR: %v\n", err)
@@ -457,6 +459,7 @@ func runRegistryDelete(ctx context.Context, args []string, stdout, stderr io.Wri
 				fmt.Fprintf(stderr, "ERROR: could not parse repository from %q; expected '<repo>:<tag>'\n", imageRef)
 				return 1
 			}
+			_ = mgr.AdoptExistingRegistryNodePort(ctx)
 			digest, err := mgr.DeleteChamberRegistryImage(ctx, imageRef, false)
 			if err != nil {
 				fmt.Fprintf(stderr, "ERROR: %v\n", err)

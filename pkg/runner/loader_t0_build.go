@@ -269,8 +269,18 @@ func buildInitialWorkloadsAndPods(
 		return nil, nil, nil, nil, 0, err
 	}
 
+	matchOpts := opts
+	if len(excludedCandidateKeys.multiWLOwnerEndEp) > 0 {
+		filtered := make(map[schema.NamespaceNameKey]float64, len(excludedCandidateKeys.multiWLOwnerEndEp))
+		for k, endEp := range excludedCandidateKeys.multiWLOwnerEndEp {
+			if !activeCandidateKeys.ownerKeys[k] && !activeCandidateKeys.workloadKeys[k] {
+				filtered[k] = endEp
+			}
+		}
+		matchOpts.excludedMultiWLOwnerEndEp = filtered
+	}
 	activeCandidates, matchedPodsByCand, claimedPodIndices := matchInitialPodsToCandidates(
-		activeCandidates, qualifyingInitialPods, pi, execIndex, scheduledNotAdmittedOwners, opts,
+		activeCandidates, qualifyingInitialPods, pi, execIndex, scheduledNotAdmittedOwners, matchOpts,
 	)
 
 	remNodeAlloc := make(map[string]map[string]float64, len(pi.Nodes))
@@ -328,6 +338,14 @@ func buildInitialWorkloadsAndPods(
 				supersededPreemptSeqs[pSeq] = true
 			}
 			continue
+		}
+
+		if cand.Kind == "LeaderWorkerSet" && len(cand.RawObj) > 0 {
+			if lwsSpec := asMap(cand.RawObj["spec"]); lwsSpec != nil && lwsSpec["replicas"] != nil {
+				if _, err := parseBoundedLWSReplicas(lwsSpec["replicas"], cand.Namespace, cand.Name, 1); err != nil {
+					return nil, nil, nil, nil, 0, err
+				}
+			}
 		}
 
 		candPods, err = synthesizeMissingT0Pods(cand, candPods, lqName, cqName, pi, remNodeAlloc, opts)

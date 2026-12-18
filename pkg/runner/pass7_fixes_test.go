@@ -577,6 +577,81 @@ func TestPass8ExecuteInfraEventIgnoresResubmittedInit(t *testing.T) {
 	if gotCount != len(events) {
 		t.Fatalf("expected %d DELETE calls after ResubmittedInit, got %d (%+v)", len(events), gotCount, deletedPaths)
 	}
+
+	// #13: newMultiKueueReplaySession must populate worker activeInitialWLs from
+	// LocalInitialWorkloads only, so paired and skipped-MK InitialWorkloads do not hang
+	// worker LocalQueue/ClusterQueue deletion when no live workloads remain.
+	var mkDelMu sync.Mutex
+	mkDeleted := map[string]bool{}
+	mkWorkerMgr := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			mkDelMu.Lock()
+			mkDeleted[r.URL.Path] = true
+			mkDelMu.Unlock()
+			_, _ = w.Write([]byte(`{"status":"Success"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	mkMgr := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	pairedIWL := InitialWorkloadPodGroup{
+		Namespace: "default", WorkloadName: "t0-paired-worker", LocalQueueName: "lq-1", ClusterQueueName: "cq-1",
+		MultiKueueOrigin: "origin-1",
+		Pods:             []InitialPodSpec{{Name: "pp0", Namespace: "default", RemainingDurationSec: 30}},
+	}
+	skippedMKIWL := InitialWorkloadPodGroup{
+		Namespace: "default", WorkloadName: "t0-skipped-mk", LocalQueueName: "lq-1", ClusterQueueName: "cq-1",
+		MultiKueueOrigin: "origin-1",
+		Pods:             []InitialPodSpec{{Name: "sp0", Namespace: "default", RemainingDurationSec: 30}},
+	}
+	mkBundle := &MultiKueueScenarioBundle{
+		Management:  &ScenarioBundle{WorkloadNamespaces: []string{"default"}},
+		WorkerOrder: []string{"worker-1"},
+		Workers: map[string]*MultiKueueWorkerBundle{
+			"worker-1": {
+				ClusterName: "worker-1",
+				Bundle: &ScenarioBundle{
+					WorkloadNamespaces: []string{"default"},
+					InitialWorkloads:   []InitialWorkloadPodGroup{pairedIWL, skippedMKIWL},
+					PrereqAndQueueDocs: []map[string]any{
+						{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": map[string]any{"name": "cq-1"}},
+						{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "LocalQueue", "metadata": map[string]any{"name": "lq-1", "namespace": "default"}, "spec": map[string]any{"clusterQueue": "cq-1"}},
+					},
+				},
+				LocalInitialWorkloads: nil,
+			},
+		},
+	}
+	sess, err := newMultiKueueReplaySession(
+		&chamber.MultiKueueFederation{Manager: mkMgr, Workers: map[string]*chamber.ChamberManager{"worker-1": mkWorkerMgr}},
+		mkBundle,
+		MultiKueueReplayOptions{StatusIntervalSec: 1},
+	)
+	if err != nil {
+		t.Fatalf("newMultiKueueReplaySession: %v", err)
+	}
+	if len(sess.activeInitialWLs["worker-1"]) != 0 {
+		t.Fatalf("expected 0 worker activeInitialWLs for paired/skipped-MK only, got %+v", sess.activeInitialWLs["worker-1"])
+	}
+	for _, ev := range []ScheduledInfraEvent{
+		{Seq: 10, EventType: "Deleted", ObjectKind: "LocalQueue", Namespace: "default", Name: "lq-1"},
+		{Seq: 11, EventType: "Deleted", ObjectKind: "ClusterQueue", Name: "cq-1"},
+	} {
+		resched, err := sess.executeInfraEvent(context.Background(), "worker-1", ev, 1.0)
+		if err != nil || resched != nil {
+			t.Fatalf("expected worker %s %s deleted without deferral, got resched=%+v err=%v", ev.ObjectKind, ev.Name, resched, err)
+		}
+	}
+	mkDelMu.Lock()
+	mkDelCount := len(mkDeleted)
+	mkDelMu.Unlock()
+	if mkDelCount != 2 {
+		t.Fatalf("expected 2 worker DELETE calls, got %d (%+v)", mkDelCount, mkDeleted)
+	}
 }
 
 func makeTestWorkerT0JobLink(ns, jobName, wlName string, isInfinite bool) *t0Link {
@@ -757,6 +832,23 @@ func TestPass8BootstrapWorkerT0LinksPartialHeldDiscovery(t *testing.T) {
 	if resD == nil || len(resD.HeldPodsByWorker["worker-1"]) != 1 || resD.HeldPodsByWorker["worker-1"][0] != ([2]string{"default", "job-ok-0"}) {
 		t.Fatalf("expected HeldPodsByWorker populated on error, got %+v", resD)
 	}
+	if !resD.HeldTemplateWorkers["worker-1"] || len(resD.HeldTemplateWorkloadsByWorker["worker-1"]) == 0 {
+		t.Fatalf("expected HeldTemplateWorkers and HeldTemplateWorkloadsByWorker populated after parent apply attempt, got %+v", resD)
+	}
+
+	// (e) ApplyPreAdmittedWorkloadsParallel fails before any parentDocs are applied -> nil heldTemplateWLKeys.
+	wMgrE := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"workload rejected"}`))
+	}))
+	gotE, tplKeysE, errE := bootstrapWorkerT0Links(context.Background(), wMgrE, wb, []*t0Link{makeTestWorkerT0JobLink("default", "job-wl-fail", "wl-wl-fail", false)}, 100, time.Second, nil, nil)
+	if errE == nil {
+		t.Fatalf("expected error when ApplyPreAdmittedWorkloadsParallel fails")
+	}
+	if len(gotE) != 0 || tplKeysE != nil {
+		t.Fatalf("expected nil heldPods and nil heldTemplateWLKeys when workload apply fails, got (%+v, %+v)", gotE, tplKeysE)
+	}
 }
 
 func TestPass8ExcludedCandidateKeysNoFalsePositives(t *testing.T) {
@@ -850,6 +942,77 @@ func TestPass8ExcludedCandidateKeysNoFalsePositives(t *testing.T) {
 	if len(initPodsEn) != 0 {
 		t.Fatalf("expected no leaked infra pods from excluded workloads, got %+v", initPodsEn)
 	}
+
+	// (c) Enriched trace: pre-start finished/preempted workloads under excluded Job/foo must not
+	// resurrect; deleted multi-replica LeaderWorkerSet excludes sibling workloads (unless newer);
+	// and an enriched pod whose PodName collides with unlinked excluded Job/bar but has distinct
+	// ownerName/workloadName must survive.
+	lateFinEp := t0 - 1.0
+	preStartPreEp := t0 - 1.5
+	lwsNewCreEp := t0 - 2.0
+	lwsOldCreEp := t0 - 20.0
+	piEn2 := &parsedInfra{
+		Nodes:    piUn.Nodes,
+		CQs:      piUn.CQs,
+		LQsByKey: piUn.LQsByKey,
+		PodIncarnations: []schema.InitialPodEntry{
+			{Namespace: "default", PodName: "foo-fin-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-fin", "placement": "n0"}},
+			{Namespace: "default", PodName: "foo-pre-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-pre", "placement": "n0"}},
+			{Namespace: "default", PodName: "lws-dead-0-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "LeaderWorkerSet", "ownerName": "lws-dead", "workloadName": "lws-dead-0", "placement": "n0"}},
+			{Namespace: "default", PodName: "lws-dead-1-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "LeaderWorkerSet", "ownerName": "lws-dead", "workloadName": "lws-dead-1", "placement": "n0"}},
+			{Namespace: "default", PodName: "lws-dead-2-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "LeaderWorkerSet", "ownerName": "lws-dead", "workloadName": "lws-dead-2", "placement": "n0"}},
+			{Namespace: "default", PodName: "lws-dead-new-0", EvEpoch: t0 - 2, Payload: map[string]any{"namespace": "default", "ownerKind": "LeaderWorkerSet", "ownerName": "lws-dead", "workloadName": "lws-dead-new", "placement": "n0"}},
+			{Namespace: "default", PodName: "bar", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "other", "workloadName": "job-other-0", "placement": "n0"}},
+		},
+	}
+	execEn2 := &schema.ExecutionTimeIndex{
+		ByWorkloadName: map[schema.NamespaceNameKey]*schema.WorkloadExecutionInfo{
+			{Namespace: "default", Name: "job-foo-old"}:  {Namespace: "default", WorkloadName: "job-foo-old", OwnerKind: "Job", OwnerName: "foo", LocalQueueName: "lq", ClusterQueueName: "cq"},
+			{Namespace: "default", Name: "job-foo-fin"}:  {Namespace: "default", WorkloadName: "job-foo-fin", OwnerKind: "Job", OwnerName: "foo", LocalQueueName: "lq", ClusterQueueName: "cq", FullEndEpoch: &lateFinEp},
+			{Namespace: "default", Name: "job-foo-pre"}:  {Namespace: "default", WorkloadName: "job-foo-pre", OwnerKind: "Job", OwnerName: "foo", LocalQueueName: "lq", ClusterQueueName: "cq", AdmittedEpochs: []float64{t0 - 10}, PreemptedEpochs: []float64{preStartPreEp}},
+			{Namespace: "default", Name: "lws-dead-0"}:   {Namespace: "default", WorkloadName: "lws-dead-0", OwnerKind: "LeaderWorkerSet", OwnerName: "lws-dead", LocalQueueName: "lq", ClusterQueueName: "cq", CreationEpoch: &lwsOldCreEp},
+			{Namespace: "default", Name: "lws-dead-1"}:   {Namespace: "default", WorkloadName: "lws-dead-1", OwnerKind: "LeaderWorkerSet", OwnerName: "lws-dead", LocalQueueName: "lq", ClusterQueueName: "cq", CreationEpoch: &lwsOldCreEp, AdmittedEpochs: []float64{t0 - 15}},
+			{Namespace: "default", Name: "lws-dead-new"}: {Namespace: "default", WorkloadName: "lws-dead-new", OwnerKind: "LeaderWorkerSet", OwnerName: "lws-dead", LocalQueueName: "lq", ClusterQueueName: "cq", CreationEpoch: &lwsNewCreEp, AdmittedEpochs: []float64{t0 - 2}},
+			{Namespace: "default", Name: "job-other-0"}:  {Namespace: "default", WorkloadName: "job-other-0", OwnerKind: "Job", OwnerName: "other", LocalQueueName: "lq", ClusterQueueName: "cq", AdmittedEpochs: []float64{t0 - 10}},
+		},
+	}
+	initWLsEn2, _, initPodsEn2, _, _, err := buildInitialWorkloadsAndPods(
+		piEn2,
+		[]*admittedInitialCandidate{
+			{Namespace: "default", OrigNamespace: "default", Kind: "Job", Name: "foo", IncarnationIndex: 0, FirstSeenEpoch: t0 - 20, DeletedEpoch: &delEp, ScrapedWorkloadName: "job-foo-old"},
+			{Namespace: "default", OrigNamespace: "default", Kind: "Job", Name: "bar", IncarnationIndex: 0, FirstSeenEpoch: t0 - 20, DeletedEpoch: &delEp},
+			{Namespace: "default", OrigNamespace: "default", Kind: "LeaderWorkerSet", Name: "lws-dead", IncarnationIndex: 0, FirstSeenEpoch: t0 - 20, DeletedEpoch: &delEp, ScrapedWorkloadName: "lws-dead-0"},
+		},
+		nil, nil, nil, execEn2, opts, nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("buildInitialWorkloadsAndPods(enriched-2): %v", err)
+	}
+	gotScraped := map[string]bool{}
+	for _, w := range initWLsEn2 {
+		gotScraped[w.ScrapedWorkloadName] = true
+	}
+	if len(gotScraped) != 2 || !gotScraped["lws-dead-new"] || !gotScraped["job-other-0"] {
+		t.Fatalf("expected only lws-dead-new and job-other-0, got %+v", gotScraped)
+	}
+	if len(initPodsEn2) != 0 {
+		t.Fatalf("expected 0 leaked infra pods, got %+v", initPodsEn2)
+	}
+
+	// (d) Direct matchInitialPodsToCandidates Tier-1 guard rejects pre-start finished/preempted
+	// workloads and claims all sibling pods so none leak as unmanaged infra pods.
+	t1Cands, _, t1Claimed := matchInitialPodsToCandidates(
+		nil,
+		[]schema.InitialPodEntry{
+			{Namespace: "default", PodName: "f-0", EvEpoch: t0 - 5, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-fin"}},
+			{Namespace: "default", PodName: "f-1", EvEpoch: t0 - 5, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-fin"}},
+			{Namespace: "default", PodName: "p-0", EvEpoch: t0 - 5, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-pre"}},
+		},
+		piUn, execEn2, map[schema.NamespaceNameKey]bool{}, opts,
+	)
+	if len(t1Cands) != 0 || len(t1Claimed) != 3 {
+		t.Fatalf("Tier-1 must reject inactive workloads and claim all 3 pods, got cands=%d claimed=%+v", len(t1Cands), t1Claimed)
+	}
 }
 
 func TestPass8BuildLocalResubmitMapNilResubmitItem(t *testing.T) {
@@ -931,5 +1094,177 @@ func TestPass8BuildLocalResubmitMapNilResubmitItem(t *testing.T) {
 	}
 	if !s.progress["worker-1"].AllDone() || !s.allWorkloadsFinished() {
 		t.Fatalf("expected AllDone() and allWorkloadsFinished() true after eviction of nil-ResubmitItem finite workloads")
+	}
+
+	// Transient absence (!present) of a finite local t0 workload must NOT permanently mark
+	// ResubmittedInit on a single poll; it must wait for VanishedWorkloadGraceSec.
+	transNilKey := [2]string{"default", "t0-trans-nil"}
+	transResubKey := [2]string{"default", "t0-trans-resub"}
+	var transWrites atomic.Int32
+	transWorker := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+			transWrites.Add(1)
+			_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"trans-resub","namespace":"default"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	transResub := &ScheduledWorkflow{
+		Namespace: "default", ObjectKind: "Job", Name: "trans-resub", PodCount: 1,
+		Manifest: map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": map[string]any{"name": "trans-resub", "namespace": "default"}, "spec": map[string]any{}},
+	}
+	sTrans, err := newMultiKueueReplaySession(
+		&chamber.MultiKueueFederation{Manager: mgr, Workers: map[string]*chamber.ChamberManager{"worker-1": transWorker}},
+		&MultiKueueScenarioBundle{
+			Management:  &ScenarioBundle{WorkloadNamespaces: []string{"default"}},
+			WorkerOrder: []string{"worker-1"},
+			Workers: map[string]*MultiKueueWorkerBundle{
+				"worker-1": {
+					ClusterName: "worker-1",
+					Bundle:      &ScenarioBundle{WorkloadNamespaces: []string{"default"}},
+					LocalInitialWorkloads: []InitialWorkloadPodGroup{
+						{Namespace: "default", WorkloadName: "t0-trans-nil", OwnerKind: "PodGroup", Pods: []InitialPodSpec{{Name: "p0", RemainingDurationSec: 10}}},
+						{Namespace: "default", WorkloadName: "t0-trans-resub", OwnerKind: "Job", ResubmitItem: transResub, Pods: []InitialPodSpec{{Name: "p1", RemainingDurationSec: 10}}},
+					},
+				},
+			},
+		},
+		MultiKueueReplayOptions{
+			StatusIntervalSec: 1,
+			FiniteInitialWorkloadKeys: map[string]map[[2]string]bool{
+				"worker-1": {transNilKey: true, transResubKey: true},
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("newMultiKueueReplaySession(transient): %v", err)
+	}
+	now := time.Now()
+	empty := map[[2]string]bool{}
+	sTrans.progress["worker-1"].Observe(empty, nil, empty, now)
+	if err := sTrans.resubmitEvictedLocalT0(context.Background(), "worker-1", empty, empty, empty, 0); err != nil {
+		t.Fatalf("resubmitEvictedLocalT0(t0): %v", err)
+	}
+	if sTrans.progress["worker-1"].ResubmittedInit[transNilKey] || sTrans.progress["worker-1"].ResubmittedInit[transResubKey] || transWrites.Load() != 0 {
+		t.Fatalf("single absent poll must not mark ResubmittedInit or resubmit, got %+v writes=%d", sTrans.progress["worker-1"].ResubmittedInit, transWrites.Load())
+	}
+	if sTrans.progress["worker-1"].AllDone() {
+		t.Fatalf("expected AllDone()=false before VanishedWorkloadGraceSec")
+	}
+	// After VanishedWorkloadGraceSec elapses, nil-ResubmitItem finishes via VanishedAssumedFinished
+	// (still allowing reappearance) and non-nil ResubmitItem is resubmitted once.
+	sTrans.progress["worker-1"].Observe(empty, nil, empty, now.Add(time.Duration(VanishedWorkloadGraceSec+1)*time.Second))
+	if err := sTrans.resubmitEvictedLocalT0(context.Background(), "worker-1", empty, empty, empty, VanishedWorkloadGraceSec+1); err != nil {
+		t.Fatalf("resubmitEvictedLocalT0(after grace): %v", err)
+	}
+	if sTrans.progress["worker-1"].ResubmittedInit[transNilKey] || !sTrans.progress["worker-1"].VanishedAssumedFinished[transNilKey] {
+		t.Fatalf("expected nil-ResubmitItem tracked via VanishedAssumedFinished rather than ResubmittedInit")
+	}
+	if !sTrans.progress["worker-1"].ResubmittedInit[transResubKey] || transWrites.Load() != 1 {
+		t.Fatalf("expected non-nil ResubmitItem resubmitted once after grace, got resub=%v writes=%d", sTrans.progress["worker-1"].ResubmittedInit[transResubKey], transWrites.Load())
+	}
+	// Reappearance of nil-ResubmitItem unfinished restores it to active.
+	sTrans.progress["worker-1"].Observe(empty, nil, map[[2]string]bool{transNilKey: true}, now.Add(time.Duration(VanishedWorkloadGraceSec+2)*time.Second))
+	if sTrans.progress["worker-1"].Finished[transNilKey] || sTrans.progress["worker-1"].VanishedAssumedFinished[transNilKey] {
+		t.Fatalf("expected reappeared nil-ResubmitItem workload restored to active")
+	}
+}
+
+func TestPass9EnvAndFlagContractsAndPorts(t *testing.T) {
+	t.Setenv("NAMESPACE", "ambient-ns")
+	t.Setenv("SCENARIO_DIR", "ambient-dir")
+	t.Setenv("CLUSTER_SCRAPER_BIN", "ambient-bin")
+	t.Setenv("CLEANUP", "true")
+	t.Setenv("DRY_RUN", "1")
+	t.Setenv("KUEUE_OPTIMIZER_HASH_SALT", "short")
+
+	noEnv := DefaultTestrunnerOptionsWithEnv(nil)
+	if noEnv.RootDir != "" || noEnv.ScenarioDir != filepath.Join("testscenarios", "demo") || noEnv.ScraperBin != "cluster-scraper" {
+		t.Fatalf("DefaultTestrunnerOptionsWithEnv(nil) resolved paths/env: %+v", noEnv)
+	}
+	if noEnv.Namespace != schema.DefaultChamberNamespace || noEnv.Cleanup || noEnv.DryRun {
+		t.Fatalf("DefaultTestrunnerOptionsWithEnv(nil) leaked ambient env: ns=%q cleanup=%v dryRun=%v", noEnv.Namespace, noEnv.Cleanup, noEnv.DryRun)
+	}
+
+	custom := map[string]string{
+		"NAMESPACE":         "  custom-ns  ",
+		"QUEUEING_MODE":     "   ",
+		"QUEUEING_STRATEGY": " StrictFIFO ",
+		"CLEANUP":           " YES ",
+		"NO_CLEANUP":        "0",
+		"DRY_RUN":           "   ",
+	}
+	withEnv := DefaultTestrunnerOptionsWithEnv(func(k string) (string, bool) {
+		v, ok := custom[k]
+		return v, ok
+	})
+	if withEnv.Namespace != "custom-ns" || withEnv.QueueingMode != "StrictFIFO" || !withEnv.Cleanup || withEnv.NoCleanup || withEnv.DryRun {
+		t.Fatalf("DefaultTestrunnerOptionsWithEnv(custom) mismatch: ns=%q qm=%q cleanup=%v noCleanup=%v dryRun=%v",
+			withEnv.Namespace, withEnv.QueueingMode, withEnv.Cleanup, withEnv.NoCleanup, withEnv.DryRun)
+	}
+
+	// ValidateTestrunnerFlagsWithOptions skips only ValidateHashSaltEnv when SkipHashSaltEnvCheck=true.
+	scrapeDir := t.TempDir()
+	saltOpts := DefaultTestrunnerOptionsWithEnv(nil)
+	saltOpts.ScrapeOutputDir = scrapeDir
+	saltOpts.ScrapeHashNames = true
+	if err := ValidateTestrunnerFlags(saltOpts, false); err == nil {
+		t.Fatalf("expected ValidateTestrunnerFlags to reject short KUEUE_OPTIMIZER_HASH_SALT")
+	}
+	if err := ValidateTestrunnerFlagsWithOptions(saltOpts, false, ValidateTestrunnerFlagsOptions{SkipHashSaltEnvCheck: true}); err != nil {
+		t.Fatalf("expected SkipHashSaltEnvCheck=true to succeed, got %v", err)
+	}
+	saltOpts.ScrapeDictionaryFile = filepath.Join(scrapeDir, "dict.json")
+	if err := ValidateTestrunnerFlagsWithOptions(saltOpts, false, ValidateTestrunnerFlagsOptions{SkipHashSaltEnvCheck: true}); err == nil {
+		t.Fatalf("expected SkipHashSaltEnvCheck=true to still reject dictionary inside scrape output dir")
+	}
+	labelOpts := DefaultTestrunnerOptionsWithEnv(nil)
+	labelOpts.ScrapeOutputDir = scrapeDir
+	labelOpts.ScrapeHashAllLabels = true
+	if err := ValidateTestrunnerFlagsWithOptions(labelOpts, false, ValidateTestrunnerFlagsOptions{SkipHashSaltEnvCheck: true}); err == nil {
+		t.Fatalf("expected SkipHashSaltEnvCheck=true to still enforce scrape-hash-all-labels prerequisites")
+	}
+
+	// Port bounds validation (#14): Port=0 remains valid (default), out-of-range Port/PrometheusPort fail.
+	okPort := DefaultTestrunnerOptionsWithEnv(nil)
+	okPort.Port = 0
+	if err := ValidateTestrunnerFlags(okPort, false); err != nil {
+		t.Fatalf("expected Port=0 accepted as default, got %v", err)
+	}
+	for _, bad := range []int{-1, 65536} {
+		o := DefaultTestrunnerOptionsWithEnv(nil)
+		o.Port = bad
+		if err := ValidateTestrunnerFlags(o, false); err == nil {
+			t.Errorf("expected Port=%d rejected", bad)
+		}
+		if code := RunTestrunner(context.Background(), o, nil, nil); code != 2 {
+			t.Errorf("RunTestrunner(Port=%d) exit = %d, want 2", bad, code)
+		}
+	}
+	for _, bad := range []int{-1, 0, 65536} {
+		p := bad
+		o := DefaultTestrunnerOptionsWithEnv(nil)
+		o.PrometheusPort = &p
+		o.DryRun = true
+		if err := ValidateTestrunnerFlags(o, false); err == nil {
+			t.Errorf("expected PrometheusPort=%d rejected", bad)
+		}
+		if code := RunTestrunner(context.Background(), o, nil, nil); code != 2 {
+			t.Errorf("RunTestrunner(PrometheusPort=%d, DryRun) exit = %d, want 2", bad, code)
+		}
+	}
+
+	// Normalized chamber namespace in cleanup dry-run output.
+	var cleanupOut bytes.Buffer
+	co := DefaultTestrunnerOptionsWithEnv(nil)
+	co.Cleanup = true
+	co.DryRun = true
+	co.Namespace = "   "
+	if code := RunTestrunner(context.Background(), co, &cleanupOut, nil); code != 0 {
+		t.Fatalf("RunTestrunner(cleanup dry-run) exit = %d", code)
+	}
+	if !strings.Contains(cleanupOut.String(), schema.DefaultChamberNamespace) {
+		t.Fatalf("cleanup dry-run output = %q, want normalized %q", cleanupOut.String(), schema.DefaultChamberNamespace)
 	}
 }

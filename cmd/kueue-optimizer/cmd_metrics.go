@@ -79,6 +79,10 @@ func runMetricsCmd(ctx context.Context, args []string, stdout, stderr io.Writer)
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 2
 	}
+	if fs.Changed("query-end-epoch") && opts.QueryEndEpoch < 0 {
+		fmt.Fprintf(stderr, "ERROR: query_end_epoch (%v) must be >= 0\n", opts.QueryEndEpoch)
+		return 2
+	}
 	if err := metrics.RunSingleChamberReport(ctx, opts, stdout); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1

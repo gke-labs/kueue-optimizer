@@ -120,11 +120,8 @@ func WaitCollectionEmpty(
 	timeout time.Duration,
 	warnLabel, chamberNS string,
 ) bool {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || timeout <= 0 {
 		return false
-	}
-	if timeout < 0 {
-		timeout = 0
 	}
 	deadline := time.Now().Add(timeout)
 	for {
@@ -139,6 +136,9 @@ func WaitCollectionEmpty(
 		reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
 		items, err := cc.ListItems(reqCtx, listPath, k8sclient.FastFailRequestOptions(reqTimeout))
 		cancel()
+		if k8sclient.IsStatusNotFound(err) {
+			return true
+		}
 		if err == nil {
 			remaining := 0
 			for _, it := range items {

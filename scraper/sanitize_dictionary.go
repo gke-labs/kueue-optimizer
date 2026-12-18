@@ -239,6 +239,59 @@ func (p *protectedValueSet) Register(kind, val string) {
 	p.gen.Add(1)
 }
 
+func (p *protectedValueSet) RegisterBatch(kind string, vals []string) {
+	if p == nil || len(vals) == 0 || !isProtectedValueKind(kind) {
+		return
+	}
+	cur := p.snapshot.Load()
+	hasCandidate := false
+	for _, val := range vals {
+		if isSafeProtectedMatchValue(val) && (cur == nil || !(*cur)[val]) {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cur = p.snapshot.Load()
+	var toAdd []string
+	var seen map[string]struct{}
+	for _, val := range vals {
+		if !isSafeProtectedMatchValue(val) || (cur != nil && (*cur)[val]) {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, dup := seen[val]; dup {
+			continue
+		}
+		seen[val] = struct{}{}
+		toAdd = append(toAdd, val)
+	}
+	if len(toAdd) == 0 {
+		return
+	}
+	var prevLen int
+	if cur != nil {
+		prevLen = len(*cur)
+	}
+	next := make(map[string]bool, prevLen+len(toAdd))
+	if cur != nil {
+		for k, v := range *cur {
+			next[k] = v
+		}
+	}
+	for _, val := range toAdd {
+		next[val] = true
+	}
+	p.snapshot.Store(&next)
+	p.gen.Add(1)
+}
+
 func (p *protectedValueSet) Contains(val string) bool {
 	if p == nil || val == "" {
 		return false

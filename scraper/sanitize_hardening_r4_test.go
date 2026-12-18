@@ -757,3 +757,69 @@ func TestR4SanitizationAndAnonymizationFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestProtectedValueSetRegisterBatch(t *testing.T) {
+	var nilSet *protectedValueSet
+	nilSet.RegisterBatch("Node", []string{"node-a"})
+
+	p := newProtectedValueSet()
+	if got := p.Gen(); got != 0 {
+		t.Fatalf("initial Gen = %d, want 0", got)
+	}
+
+	// No-op batches must not bump generation.
+	p.RegisterBatch("Node", nil)
+	p.RegisterBatch("Node", []string{})
+	p.RegisterBatch("Pod", []string{"pod-ignored"})
+	p.RegisterBatch("Namespace", []string{"", "kube-system", "123", "true"})
+	if got := p.Gen(); got != 0 {
+		t.Fatalf("Gen after no-op batches = %d, want 0", got)
+	}
+
+	// Mixed valid, duplicate, and unsafe values increment gen exactly once.
+	p.RegisterBatch("Node", []string{"node-a", "node-b", "node-a", "", "kube-system", "node-c", "node-b", "42"})
+	if got := p.Gen(); got != 1 {
+		t.Fatalf("Gen after first populated batch = %d, want 1", got)
+	}
+	for _, want := range []string{"node-a", "node-b", "node-c"} {
+		if !p.Contains(want) {
+			t.Errorf("expected protectedValueSet to contain %q", want)
+		}
+	}
+	for _, unwant := range []string{"", "kube-system", "42", "pod-ignored"} {
+		if p.Contains(unwant) {
+			t.Errorf("did not expect protectedValueSet to contain %q", unwant)
+		}
+	}
+
+	// Re-registering only already-present values is a no-op (0 gen bumps).
+	p.RegisterBatch("Node", []string{"node-a", "node-c", "node-a"})
+	if got := p.Gen(); got != 1 {
+		t.Fatalf("Gen after duplicate-only batch = %d, want 1", got)
+	}
+
+	// Adding a batch with existing + new entries bumps gen once.
+	p.RegisterBatch("Namespace", []string{"node-a", "tenant-1", "tenant-2", "tenant-1"})
+	if got := p.Gen(); got != 2 {
+		t.Fatalf("Gen after incremental batch = %d, want 2", got)
+	}
+	if !p.Contains("tenant-1") || !p.Contains("tenant-2") {
+		t.Errorf("expected tenant-1 and tenant-2 to be registered")
+	}
+
+	// registerProtectedNames wires through full-anonymization hasher only.
+	salt := []byte("0123456789abcdef0123456789abcdef")
+	hPlain := NewSensitiveDataHasherWithOptions(HasherOptions{Salt: salt, FullAnonymization: false})
+	registerProtectedNames(hPlain, "Node", []string{"n1", "n2"})
+	if protectedValueSetGen(hPlain) != 0 || isProtectedValue(hPlain, "n1") {
+		t.Errorf("expected non-full-anonymization hasher to ignore registerProtectedNames")
+	}
+	hFull := NewSensitiveDataHasherWithOptions(HasherOptions{Salt: salt, FullAnonymization: true})
+	registerProtectedNames(hFull, "Node", []string{"n1", "n2", "n1", "kube-system"})
+	if got := protectedValueSetGen(hFull); got != 1 {
+		t.Errorf("full-anonymization hasher gen = %d, want 1", got)
+	}
+	if !isProtectedValue(hFull, "n1") || !isProtectedValue(hFull, "n2") {
+		t.Errorf("expected n1 and n2 registered in full-anonymization hasher")
+	}
+}

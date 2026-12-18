@@ -495,7 +495,8 @@ func NewSyncWriterPair(a, b io.Writer) (io.Writer, io.Writer) {
 	ua, ub := unwrapSyncWriter(a), unwrapSyncWriter(b)
 	if ua != nil && ub != nil {
 		ta, tb := reflect.TypeOf(ua), reflect.TypeOf(ub)
-		if ta == tb && ta.Comparable() && ua == ub {
+		va, vb := reflect.ValueOf(ua), reflect.ValueOf(ub)
+		if ta == tb && va.Comparable() && vb.Comparable() && ua == ub {
 			if _, ok := a.(*syncWriter); ok {
 				return a, a
 			}

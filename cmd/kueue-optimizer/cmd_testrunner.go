@@ -21,7 +21,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -36,39 +35,6 @@ const testrunnerUsageHeader = `kueue-optimizer testrunner — Replay a single-cl
 Usage:
   kueue-optimizer testrunner [scenario-dir] [flags]`
 
-// defaultTestrunnerOptionsWithoutEnv preserves runner.DefaultTestrunnerOptions's
-// non-environment defaults while resetting every environment-backed field to its
-// canonical default so deterministic CLI validation does not depend on ambient env vars.
-func defaultTestrunnerOptionsWithoutEnv() runner.TestrunnerOptions {
-	opts := runner.DefaultTestrunnerOptions()
-	opts.ScenarioDir = filepath.Join("testscenarios", "demo")
-	opts.Namespace = schema.DefaultChamberNamespace
-	opts.WorkloadNamespace = ""
-	opts.QueueingMode = ""
-	opts.FairSharingStrategies = ""
-	opts.AFSUsageHalfLife = ""
-	opts.AFSSamplingInterval = ""
-	opts.AFSResourceWeights = ""
-	opts.PauseImage = schema.DefaultPauseImage
-	opts.ScrapeInterval = schema.DefaultScrapeInterval
-	opts.Port = schema.DefaultAPIServerPort
-	opts.RegistryMemoryLimit = schema.DefaultRegistryMemoryLimit
-	opts.ResourceProfile = schema.DefaultResourceProfile
-	opts.KueueImage = ""
-	opts.KueueBuildDir = ""
-	opts.KueueFeatureGates = ""
-	opts.Cleanup = false
-	opts.CleanupWorkloads = false
-	opts.DryRun = false
-	opts.NoCleanup = false
-	opts.InfraPodsNamespace = schema.DefaultInfraPodsNamespace
-	opts.ScrapeOutputDir = ""
-	opts.ScrapeIntervalSec = "30s"
-	opts.ScraperBin = "cluster-scraper"
-	opts.RootDir = ""
-	return opts
-}
-
 func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions, useEnv bool) (*cliFlagSet, error) {
 	if useEnv {
 		*opts = runner.DefaultTestrunnerOptions()
@@ -78,7 +44,7 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions, useEnv bool) (*cliFl
 		}
 		opts.Port = port
 	} else {
-		*opts = defaultTestrunnerOptionsWithoutEnv()
+		*opts = runner.DefaultTestrunnerOptionsWithEnv(nil)
 	}
 
 	fs := newFlagSet("testrunner")
@@ -303,39 +269,20 @@ func parseTestrunnerArgsWithEnv(args []string, useEnv bool) (runner.TestrunnerOp
 // without reading ambient environment variables.
 // Used by `gen-scenarios self-tests-multikueue` to validate every scenario's spec.CmdFlags.
 func validateTestrunnerCLIArgs(args []string) error {
-	opts, _, helpShown, err := parseTestrunnerArgsWithEnv(args, false)
+	opts, fs, helpShown, err := parseTestrunnerArgsWithEnv(args, false)
 	if err != nil {
 		return err
 	}
 	if helpShown {
 		return errors.New("help flag is not allowed in scenario cmd_flags")
 	}
-	valOpts := opts
-	scrapeOutRaw := strings.TrimSpace(valOpts.ScrapeOutputDir)
-	rawDict := strings.TrimSpace(valOpts.ScrapeDictionaryFile)
-	checkDict := false
-	if scrapeOutRaw != "" && (valOpts.ScrapeHashNames || valOpts.ScrapeFullAnonymization) {
-		// runner.ValidateTestrunnerFlags calls ValidateHashSaltEnv(nil) against the live
-		// process environment whenever scrape output and name hashing are both enabled.
-		// Clear the hash-dependent fields on the copy (their prerequisite flags are
-		// already satisfied here) and validate --scrape-dictionary-file directly below
-		// so deterministic drift checks stay isolated from KUEUE_OPTIMIZER_HASH_SALT
-		// without mutating process-wide environment variables.
-		checkDict = rawDict != ""
-		valOpts.ScrapeHashNames = false
-		valOpts.ScrapeFullAnonymization = false
-		valOpts.ScrapeHashAllLabels = false
-		valOpts.ScrapeHashLabelKeys = false
-		valOpts.ScrapeAllowPlainLabels = nil
-		valOpts.ScrapeDictionaryFile = ""
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments in scenario cmd_flags: %v", fs.Args())
 	}
-	if err := runner.ValidateTestrunnerFlags(valOpts, true); err != nil {
+	if err := runner.ValidateTestrunnerFlagsWithOptions(opts, true, runner.ValidateTestrunnerFlagsOptions{
+		SkipHashSaltEnvCheck: true,
+	}); err != nil {
 		return err
-	}
-	if checkDict {
-		if _, err := runner.ResolveAndValidateDictionaryPath(rawDict, scrapeOutRaw); err != nil {
-			return err
-		}
 	}
 	if strings.TrimSpace(opts.Duration) != "" {
 		d, ok, dErr := schema.ParseDurationSeconds(opts.Duration)

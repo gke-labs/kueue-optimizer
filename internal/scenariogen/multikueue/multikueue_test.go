@@ -234,3 +234,18 @@ func TestFmtDurStrPrecision(t *testing.T) {
 		}
 	}
 }
+
+func TestScenarioProblemsNilManagementReturnsEarly(t *testing.T) {
+	specs, err := BuildAll30Scenarios(nil)
+	if err != nil {
+		t.Fatalf("BuildAll30Scenarios: %v", err)
+	}
+	specs[0].Management = nil
+	err = ValidateScenarios(specs, nil)
+	if err == nil {
+		t.Fatalf("expected validation error when spec.Management is nil, got nil")
+	}
+	if !strings.Contains(err.Error(), "management events are missing") {
+		t.Errorf("expected missing management events error, got: %v", err)
+	}
+}

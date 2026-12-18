@@ -253,9 +253,9 @@ afterWFPR:
 		if m == nil {
 			return nil, fmt.Errorf("%s: managedJobsNamespaceSelector must be a mapping or null", sourceDesc)
 		}
-		if len(m) > 0 {
-			mjnsSel = schema.DeepCopyMap(m)
-		}
+		// Preserve an explicit empty managedJobsNamespaceSelector: {} mapping (non-nil),
+		// which selects all namespaces in Kueue; null and omitted remain nil.
+		mjnsSel = schema.DeepCopyMap(m)
 	}
 
 	var mkRaw map[string]any
@@ -319,8 +319,16 @@ type RenderKueueControllerConfigOptions struct {
 }
 
 func setOrDeleteYAMLSection(cfgNode *yaml.Node, key string, section map[string]any) error {
+	return setOrDeleteYAMLSectionWithEmpty(cfgNode, key, section, false)
+}
+
+func setOrDeleteYAMLSectionKeepEmpty(cfgNode *yaml.Node, key string, section map[string]any) error {
+	return setOrDeleteYAMLSectionWithEmpty(cfgNode, key, section, true)
+}
+
+func setOrDeleteYAMLSectionWithEmpty(cfgNode *yaml.Node, key string, section map[string]any, keepEmpty bool) error {
 	mappingDelete(cfgNode, key)
-	if len(section) == 0 {
+	if section == nil || (!keepEmpty && len(section) == 0) {
 		return nil
 	}
 	node, err := encodeValueToNode(section)
@@ -431,7 +439,7 @@ func RenderKueueControllerConfig(
 			}
 		}
 		if opts.SetManagedJobsNamespaceSelector {
-			if err := setOrDeleteYAMLSection(cfgNode, "managedJobsNamespaceSelector", opts.ManagedJobsNamespaceSelector); err != nil {
+			if err := setOrDeleteYAMLSectionKeepEmpty(cfgNode, "managedJobsNamespaceSelector", opts.ManagedJobsNamespaceSelector); err != nil {
 				return nil, false, err
 			}
 		}

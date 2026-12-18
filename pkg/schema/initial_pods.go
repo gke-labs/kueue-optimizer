@@ -290,37 +290,36 @@ func FilterInitialRunningPods(
 		pName := entry.PodName
 		pl := entry.Payload
 		podKey := NamespaceNameKey{Namespace: pNS, Name: pName}
-
-		if notAdmittedExact[podKey] || excludedOwnerAnyWL[podKey] {
-			continue
-		}
 		pOwner := asString(pl["ownerName"])
 		pWL := asString(pl["workloadName"])
-		if pWL != "" {
-			if excludedWL[NamespaceNameKey{Namespace: pNS, Name: pWL}] ||
-				(pOwner != "" && excludedOwnerAnyWL[NamespaceNameKey{Namespace: pNS, Name: pOwner}]) {
+
+		if pWL == "" && pOwner == "" {
+			if notAdmittedExact[podKey] || excludedOwnerAnyWL[podKey] || excludedWL[podKey] || excludedOwner[podKey] {
 				continue
 			}
-		} else if excludedWL[podKey] || excludedOwner[podKey] ||
-			(pOwner != "" && (excludedOwner[NamespaceNameKey{Namespace: pNS, Name: pOwner}] || excludedOwnerAnyWL[NamespaceNameKey{Namespace: pNS, Name: pOwner}])) {
-			continue
-		}
-		if pOwner != "" || pWL != "" {
-			if (pOwner != "" && notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pOwner}]) ||
-				(pWL != "" && notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pWL}]) {
-				continue
-			}
-		} else if !hasEnrichedLinkage {
-			matchedPrefix := false
-			for _, pfx := range prefixesByNS[pNS] {
-				if strings.HasPrefix(pName, pfx) {
-					matchedPrefix = true
-					break
+			if !hasEnrichedLinkage {
+				matchedPrefix := false
+				for _, pfx := range prefixesByNS[pNS] {
+					if strings.HasPrefix(pName, pfx) {
+						matchedPrefix = true
+						break
+					}
+				}
+				if matchedPrefix {
+					continue
 				}
 			}
-			if matchedPrefix {
+		} else if pWL != "" {
+			if notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pWL}] ||
+				excludedWL[NamespaceNameKey{Namespace: pNS, Name: pWL}] ||
+				(pOwner != "" && (notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pOwner}] ||
+					excludedOwnerAnyWL[NamespaceNameKey{Namespace: pNS, Name: pOwner}])) {
 				continue
 			}
+		} else if notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pOwner}] ||
+			excludedOwner[NamespaceNameKey{Namespace: pNS, Name: pOwner}] ||
+			excludedOwnerAnyWL[NamespaceNameKey{Namespace: pNS, Name: pOwner}] {
+			continue
 		}
 
 		schedEp, hasSched, err := ParseRFC3339Epoch(asString(pl["schedulingTime"]), opts.StrictTimestamps)

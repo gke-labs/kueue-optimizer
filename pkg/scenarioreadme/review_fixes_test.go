@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func TestTestrunnerLabelAndCustomCmdHeadings(t *testing.T) {
@@ -1011,5 +1013,38 @@ func TestPass7ScenarioReadmeFixes(t *testing.T) {
 		if !strings.Contains(md, want) {
 			t.Errorf("rendered README missing %q", want)
 		}
+	}
+}
+
+func TestPass9AggregatedPodLifetimeSamplesCapped(t *testing.T) {
+	const hugeCount = 1_000_000_000
+	delEp := 142.0
+	stats := collectInitialPodStats([]schema.InitialPodEntry{
+		{
+			Namespace:   "infra-pods",
+			PodName:     "unmanaged-pods-node-0",
+			DeleteEpoch: &delEp,
+			Payload: map[string]any{
+				"aggregatedPodCount": hugeCount,
+				"placement":          "node-0",
+				"resourceRequest":    map[string]any{"cpu": "4"},
+			},
+		},
+	}, 100.0)
+	if stats.aggregatedRealPods != hugeCount || stats.observedRealPods != hugeCount {
+		t.Fatalf("expected raw pod counts preserved (%d), got agg=%d obs=%d", hugeCount, stats.aggregatedRealPods, stats.observedRealPods)
+	}
+	if len(stats.lifetimes) != maxAggregatedPodLifetimeSamples {
+		t.Fatalf("len(stats.lifetimes) = %d, want capped at %d", len(stats.lifetimes), maxAggregatedPodLifetimeSamples)
+	}
+	summary := schema.CalcSummaryStats(stats.lifetimes)
+	if summary.Min != 42.0 || summary.P50 != 42.0 || summary.Max != 42.0 {
+		t.Errorf("unexpected lifetime summary: %+v, want all 42", summary)
+	}
+
+	synthEnd := 160.0
+	stats.recordSynthesized("team-a", hugeCount, map[string]float64{"cpu": 1}, &synthEnd, 100.0)
+	if len(stats.lifetimes) != 2*maxAggregatedPodLifetimeSamples {
+		t.Fatalf("len(stats.lifetimes) after recordSynthesized = %d, want %d", len(stats.lifetimes), 2*maxAggregatedPodLifetimeSamples)
 	}
 }

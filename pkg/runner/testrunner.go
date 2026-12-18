@@ -74,7 +74,11 @@ func RunTestrunner(ctx context.Context, opts TestrunnerOptions, stdout, stderr i
 
 	if opts.Cleanup {
 		if opts.DryRun {
-			fmt.Fprintf(stdout, "[dry-run] Would tear down chamber in host namespace '%s'.\n", opts.Namespace)
+			chamberNS := strings.TrimSpace(opts.Namespace)
+			if chamberNS == "" {
+				chamberNS = schema.DefaultChamberNamespace
+			}
+			fmt.Fprintf(stdout, "[dry-run] Would tear down chamber in host namespace '%s'.\n", chamberNS)
 			return 0
 		}
 		wlNS := strings.TrimSpace(opts.WorkloadNamespace)
@@ -118,7 +122,7 @@ func RunTestrunner(ctx context.Context, opts TestrunnerOptions, stdout, stderr i
 			fmt.Fprintf(
 				stdout,
 				"[dry-run] Would delete workloads and queues in chamber '%s' (namespaces: %s).\n",
-				opts.Namespace, strings.Join(plan.Bundle.WorkloadNamespaces, ", "),
+				plan.Mgr.ChamberNamespace, strings.Join(plan.Bundle.WorkloadNamespaces, ", "),
 			)
 			return 0
 		}
@@ -260,7 +264,7 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 		}
 	}
 
-	fmt.Fprintf(out, "==> Connecting to chamber KWOK kube-apiserver in '%s' on localhost:%d...\n", opts.Namespace, opts.Port)
+	fmt.Fprintf(out, "==> Connecting to chamber KWOK kube-apiserver in '%s' on localhost:%d...\n", mgr.ChamberNamespace, mgr.APIServerPort)
 	client, err := mgr.EnsureKWOKConnection(ctx, false)
 	if err != nil {
 		return 1, err
@@ -465,14 +469,14 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 		return exitCode, nil
 	}
 
-	fmt.Fprintf(out, "\nChamber '%s' left running (--no-cleanup).\n", opts.Namespace)
+	fmt.Fprintf(out, "\nChamber '%s' left running (--no-cleanup).\n", mgr.ChamberNamespace)
 	fmt.Fprintln(out, "  Note: background port-forwards stopped on exit; restart port-forwarding before running kubectl.")
-	fmt.Fprintf(out, "  make port-forward NAMESPACE=%s LOCAL_APISERVER_PORT=%d\n", opts.Namespace, opts.Port)
-	fmt.Fprintf(out, "  make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d\n", opts.Namespace, mgr.EffectivePrometheusPort())
+	fmt.Fprintf(out, "  make port-forward NAMESPACE=%s LOCAL_APISERVER_PORT=%d\n", mgr.ChamberNamespace, mgr.APIServerPort)
+	fmt.Fprintf(out, "  make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d\n", mgr.ChamberNamespace, mgr.EffectivePrometheusPort())
 	fmt.Fprintf(out, "  export KUBECONFIG=%s\n", mgr.KubeconfigPath)
 	fmt.Fprintf(out, "  kubectl -n %s get clusterqueues,localqueues,jobsets,workloads,pods\n", bundle.PrimaryWorkloadNamespace)
-	fmt.Fprintf(out, "To clean up workloads only: kueue-optimizer testrunner --cleanup-workloads --namespace %s\n", opts.Namespace)
-	fmt.Fprintf(out, "To tear down the chamber  : kueue-optimizer testrunner --cleanup --namespace %s\n", opts.Namespace)
+	fmt.Fprintf(out, "To clean up workloads only: kueue-optimizer testrunner --cleanup-workloads --namespace %s\n", mgr.ChamberNamespace)
+	fmt.Fprintf(out, "To tear down the chamber  : kueue-optimizer testrunner --cleanup --namespace %s\n", mgr.ChamberNamespace)
 	return exitCode, nil
 }
 

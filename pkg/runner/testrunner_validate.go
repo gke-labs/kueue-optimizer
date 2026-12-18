@@ -221,8 +221,19 @@ func loadDefaultChamberKWOKNodes(rootDir string) []map[string]any {
 	return out
 }
 
+// ValidateTestrunnerFlagsOptions configures optional environment checks in ValidateTestrunnerFlagsWithOptions.
+type ValidateTestrunnerFlagsOptions struct {
+	SkipHashSaltEnvCheck bool
+}
+
 // ValidateTestrunnerFlags validates cleanup, scraper, extension, and single-cluster vs MultiKueue flag rules.
 func ValidateTestrunnerFlags(opts TestrunnerOptions, isMultiKueue bool) error {
+	return ValidateTestrunnerFlagsWithOptions(opts, isMultiKueue, ValidateTestrunnerFlagsOptions{})
+}
+
+// ValidateTestrunnerFlagsWithOptions validates cleanup, port, scraper, extension, and single-cluster vs
+// MultiKueue flag rules, optionally skipping ValidateHashSaltEnv(nil) when vopts.SkipHashSaltEnvCheck is true.
+func ValidateTestrunnerFlagsWithOptions(opts TestrunnerOptions, isMultiKueue bool, vopts ValidateTestrunnerFlagsOptions) error {
 	if !opts.Cleanup && (math.IsNaN(opts.Speedup) || math.IsInf(opts.Speedup, 0) || opts.Speedup <= 0) {
 		return errors.New("--speedup / --time-compression must be a finite number > 0")
 	}
@@ -255,6 +266,16 @@ func ValidateTestrunnerFlags(opts TestrunnerOptions, isMultiKueue bool) error {
 	if opts.DryRunLimit < 0 {
 		return fmt.Errorf("--dry-run-limit must be >= 0 (got %d).", opts.DryRunLimit)
 	}
+	if opts.Port != 0 {
+		if _, err := schema.ValidateTCPPort(opts.Port, "--port"); err != nil {
+			return err
+		}
+	}
+	if opts.PrometheusPort != nil {
+		if _, err := schema.ValidateTCPPort(*opts.PrometheusPort, "--prometheus-port"); err != nil {
+			return err
+		}
+	}
 	if !opts.Cleanup && !opts.CleanupWorkloads {
 		if _, err := parseDurationFlag(opts.ScrapeIntervalSec, "--scrape-interval-sec", 30.0, false); err != nil {
 			return err
@@ -262,7 +283,7 @@ func ValidateTestrunnerFlags(opts TestrunnerOptions, isMultiKueue bool) error {
 	}
 	scrapeOutRaw := strings.TrimSpace(opts.ScrapeOutputDir)
 	scrapeHashEnabled := opts.ScrapeHashNames || opts.ScrapeFullAnonymization
-	if !opts.Cleanup && !opts.CleanupWorkloads && scrapeOutRaw != "" && scrapeHashEnabled {
+	if !vopts.SkipHashSaltEnvCheck && !opts.Cleanup && !opts.CleanupWorkloads && scrapeOutRaw != "" && scrapeHashEnabled {
 		if _, err := ValidateHashSaltEnv(nil); err != nil {
 			return err
 		}

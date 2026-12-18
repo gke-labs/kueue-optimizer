@@ -15,7 +15,12 @@
 package chamber
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -449,6 +454,231 @@ func TestParseKueueConfigurationPreservesEmptyAFS(t *testing.T) {
 		cfg, err := ResolveAdmissionFairSharingConfig(ResolveAdmissionFairSharingOptions{ScenarioAFS: p.AFSRaw, Speedup: 1.0})
 		if err != nil || cfg.Enabled {
 			t.Errorf("%s: expected AFS disabled, got enabled=%v err=%v", tc.name, cfg != nil && cfg.Enabled, err)
+		}
+	}
+}
+
+func TestPass9ManagedJobsNamespaceSelectorAndAFSNullSampling(t *testing.T) {
+	// 1. ParseKueueConfigurationPayload preserves explicit empty {} while keeping null/omitted nil.
+	parsedEmpty, err := ParseKueueConfigurationPayload(map[string]any{
+		"apiVersion":                   "config.kueue.x-k8s.io/v1beta2",
+		"kind":                         "Configuration",
+		"managedJobsNamespaceSelector": map[string]any{},
+	}, "empty-selector")
+	if err != nil {
+		t.Fatalf("ParseKueueConfigurationPayload(empty selector): %v", err)
+	}
+	if parsedEmpty.ManagedJobsNamespaceSelector == nil || len(parsedEmpty.ManagedJobsNamespaceSelector) != 0 {
+		t.Fatalf("expected non-nil empty ManagedJobsNamespaceSelector, got %#v", parsedEmpty.ManagedJobsNamespaceSelector)
+	}
+
+	for _, tc := range []struct {
+		name string
+		doc  map[string]any
+	}{
+		{"null", map[string]any{"apiVersion": "config.kueue.x-k8s.io/v1beta2", "kind": "Configuration", "managedJobsNamespaceSelector": nil}},
+		{"omitted", map[string]any{"apiVersion": "config.kueue.x-k8s.io/v1beta2", "kind": "Configuration"}},
+	} {
+		p, err := ParseKueueConfigurationPayload(tc.doc, tc.name)
+		if err != nil {
+			t.Fatalf("ParseKueueConfigurationPayload(%s): %v", tc.name, err)
+		}
+		if p.ManagedJobsNamespaceSelector != nil {
+			t.Errorf("%s: expected nil ManagedJobsNamespaceSelector, got %#v", tc.name, p.ManagedJobsNamespaceSelector)
+		}
+	}
+
+	// 2. RenderKueueControllerConfig emits `{}` for non-nil empty map and deletes key for nil.
+	renderWith := func(set bool, sel map[string]any) (string, map[string]any) {
+		t.Helper()
+		dir := t.TempDir()
+		cfgDir := filepath.Join(dir, "config")
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		orig := `apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+managedJobsNamespaceSelector:
+  matchLabels:
+    team: alpha
+internalCertManagement:
+  enable: false
+`
+		if err := os.WriteFile(filepath.Join(cfgDir, "controller_manager_config.yaml"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rendered, _, _, err := RenderKueueControllerConfig(dir, RenderKueueControllerConfigOptions{
+			SetManagedJobsNamespaceSelector: set,
+			ManagedJobsNamespaceSelector:    sel,
+		})
+		if err != nil {
+			t.Fatalf("RenderKueueControllerConfig: %v", err)
+		}
+		docs, err := k8sclient.ParseYAMLDocuments(rendered)
+		if err != nil || len(docs) != 1 {
+			t.Fatalf("re-parse rendered config: len=%d err=%v", len(docs), err)
+		}
+		return rendered, docs[0]
+	}
+
+	renderedEmpty, docEmpty := renderWith(true, parsedEmpty.ManagedJobsNamespaceSelector)
+	if !strings.Contains(renderedEmpty, "managedJobsNamespaceSelector: {}") {
+		t.Errorf("expected rendered YAML to contain `managedJobsNamespaceSelector: {}`, got:\n%s", renderedEmpty)
+	}
+	rawSel, exists := docEmpty["managedJobsNamespaceSelector"]
+	if !exists {
+		t.Fatalf("expected managedJobsNamespaceSelector key present in re-parsed doc")
+	}
+	if m := schema.AsMap(rawSel); m == nil || len(m) != 0 {
+		t.Errorf("expected re-parsed empty map for managedJobsNamespaceSelector, got %#v", rawSel)
+	}
+
+	_, docNil := renderWith(true, nil)
+	if _, exists := docNil["managedJobsNamespaceSelector"]; exists {
+		t.Errorf("expected managedJobsNamespaceSelector deleted when nil and SetManagedJobsNamespaceSelector=true, got %#v", docNil["managedJobsNamespaceSelector"])
+	}
+
+	_, docUnset := renderWith(false, nil)
+	if schema.AsMap(docUnset["managedJobsNamespaceSelector"]) == nil {
+		t.Errorf("expected existing managedJobsNamespaceSelector preserved when SetManagedJobsNamespaceSelector=false")
+	}
+
+	// 3. admissionFairSharing.usageSamplingInterval: null defaults to 5m (matching usageHalfLifeTime: null).
+	afsDoc := map[string]any{
+		"apiVersion": "config.kueue.x-k8s.io/v1beta2",
+		"kind":       "Configuration",
+		"admissionFairSharing": map[string]any{
+			"usageHalfLifeTime":     nil,
+			"usageSamplingInterval": nil,
+		},
+	}
+	parsedAFS, err := ParseKueueConfigurationPayload(afsDoc, "afs-null-sampling")
+	if err != nil {
+		t.Fatalf("ParseKueueConfigurationPayload(afs-null-sampling): %v", err)
+	}
+	afsCfg, err := ResolveAdmissionFairSharingConfig(ResolveAdmissionFairSharingOptions{
+		ScenarioAFS: parsedAFS.AFSRaw,
+		Speedup:     1.0,
+	})
+	if err != nil {
+		t.Fatalf("ResolveAdmissionFairSharingConfig(null sampling): %v", err)
+	}
+	if !afsCfg.Enabled || afsCfg.RawUsageHalfLifeSec != 0 || afsCfg.RawUsageSamplingIntervalSec != 300 {
+		t.Errorf("unexpected AFS config for null fields: enabled=%v halfLife=%v sampling=%v, want (true, 0, 300)",
+			afsCfg.Enabled, afsCfg.RawUsageHalfLifeSec, afsCfg.RawUsageSamplingIntervalSec)
+	}
+}
+
+func TestPass9FeatureGateTablesSyncedWithKueueV021(t *testing.T) {
+	cleaned, _ := SanitizeKueueFeatureGates(map[string]bool{
+		"AssignQueueLabelsForPods":                   false,
+		"RemoveFinalizersWithStrictPatch":            false,
+		"TASHandleOverlappingFlavors":                false,
+		"TASProfileMixed":                            false,
+		"MultiKueueManagerQuotaAutomation":           true,
+		"TASReplaceNodeDueToNotReadyOverFixedTime":   true,
+		"DeferRayServiceFinalizationForRedisCleanup": true,
+		"DisableWaitForPodsReady":                    true,
+		"DQOLocalCapacityProvider":                   true,
+		"AllowAddingPodTemplateTolerations":          false,
+	}, "", false)
+
+	for _, dropped := range []string{
+		"AssignQueueLabelsForPods",
+		"RemoveFinalizersWithStrictPatch",
+		"TASHandleOverlappingFlavors",
+		"TASProfileMixed",
+		"MultiKueueManagerQuotaAutomation",
+		"TASReplaceNodeDueToNotReadyOverFixedTime",
+		"DeferRayServiceFinalizationForRedisCleanup",
+	} {
+		if _, ok := cleaned[dropped]; ok {
+			t.Errorf("expected feature gate %q to be dropped, got %v", dropped, cleaned)
+		}
+	}
+	if !cleaned["DisableWaitForPodsReady"] {
+		t.Errorf("expected DisableWaitForPodsReady=true preserved (not treated as dropped deprecated gate), got %v", cleaned)
+	}
+	if !cleaned["DQOLocalCapacityProvider"] || !cleaned["DynamicQuotaOrchestration"] {
+		t.Errorf("expected DQOLocalCapacityProvider=true and auto-enabled DynamicQuotaOrchestration=true, got %v", cleaned)
+	}
+	if v, ok := cleaned["AllowAddingPodTemplateTolerations"]; !ok || v {
+		t.Errorf("expected AllowAddingPodTemplateTolerations=false preserved, got (%v, %v)", v, ok)
+	}
+
+	// Verify exact parity with the pinned sigs.k8s.io/kueue module's kube_features.go.
+	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/kueue")
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Skipf("skipping module parity check (go list sigs.k8s.io/kueue failed: %v)", err)
+	}
+	kueueDir := strings.TrimSpace(string(out))
+	disc, ok := DiscoverKueueFeatureGatesFromSource(kueueDir)
+	if !ok {
+		t.Fatalf("DiscoverKueueFeatureGatesFromSource(%q) returned ok=false", kueueDir)
+	}
+	if !maps.Equal(KnownKueueFeatureGates, disc.Known) {
+		t.Errorf("KnownKueueFeatureGates drifted from sigs.k8s.io/kueue (got %d, want %d)", len(KnownKueueFeatureGates), len(disc.Known))
+	}
+	if !maps.Equal(LockedGAKueueFeatureGates, disc.Locked) {
+		t.Errorf("LockedGAKueueFeatureGates drifted from sigs.k8s.io/kueue: got=%v want=%v", LockedGAKueueFeatureGates, disc.Locked)
+	}
+	wantDep := maps.Clone(disc.Deprecated)
+	delete(wantDep, "DisableWaitForPodsReady")
+	if !maps.Equal(DeprecatedKueueFeatureGates, wantDep) {
+		t.Errorf("DeprecatedKueueFeatureGates drifted from sigs.k8s.io/kueue: got=%v want=%v", DeprecatedKueueFeatureGates, wantDep)
+	}
+	wantDefOff := maps.Clone(disc.DefaultOff)
+	wantDefOff["DisableWaitForPodsReady"] = true
+	if !maps.Equal(DefaultOffKueueFeatureGates, wantDefOff) {
+		t.Errorf("DefaultOffKueueFeatureGates drifted from sigs.k8s.io/kueue (got %d, want %d)", len(DefaultOffKueueFeatureGates), len(wantDefOff))
+	}
+
+	// Verify KueueFeatureGateDependencies matches defaultFeatureGateDependencies.
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filepath.Join(kueueDir, "pkg", "features", "kube_features.go"), nil, 0)
+	if err != nil {
+		t.Fatalf("parse kube_features.go: %v", err)
+	}
+	wantDeps := make(map[string][]string)
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if name.Name != "defaultFeatureGateDependencies" || i >= len(vs.Values) {
+					continue
+				}
+				cl := vs.Values[i].(*ast.CompositeLit)
+				for _, elt := range cl.Elts {
+					kv := elt.(*ast.KeyValueExpr)
+					child := kv.Key.(*ast.Ident).Name
+					plist := kv.Value.(*ast.CompositeLit)
+					parents := make([]string, 0, len(plist.Elts))
+					for _, pe := range plist.Elts {
+						parents = append(parents, pe.(*ast.Ident).Name)
+					}
+					slices.Sort(parents)
+					wantDeps[child] = parents
+				}
+			}
+		}
+	}
+	if len(KueueFeatureGateDependencies) != len(wantDeps) {
+		t.Errorf("KueueFeatureGateDependencies len = %d, want %d", len(KueueFeatureGateDependencies), len(wantDeps))
+	}
+	for k, wantP := range wantDeps {
+		gotP := slices.Clone(KueueFeatureGateDependencies[k])
+		slices.Sort(gotP)
+		if !slices.Equal(gotP, wantP) {
+			t.Errorf("KueueFeatureGateDependencies[%q] = %v, want %v", k, gotP, wantP)
 		}
 	}
 }

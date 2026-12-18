@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -721,6 +722,7 @@ func TestPass8CLIFixes(t *testing.T) {
 			{"metrics_query_end_nan", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "NaN"), "query_end_epoch"},
 			{"metrics_query_end_pos_inf", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "+Inf"), "query_end_epoch"},
 			{"metrics_query_end_neg_inf", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch=-Inf"), "query_end_epoch"},
+			{"metrics_query_end_neg", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch=-1"), "query_end_epoch"},
 			{"metrics_step_zero", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--step", "0"), "step"},
 			{"metrics_step_neg", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--step=-1"), "step"},
 			{"metrics_step_nan", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--step", "NaN"), "step"},
@@ -835,19 +837,22 @@ func TestPass8CLIFixes(t *testing.T) {
 			"KUEUE_OPTIMIZER_ROOT":     filepath.Join(tmp, "missing-root"),
 		}
 
-		// Verify defaultTestrunnerOptionsWithoutEnv matches clean runner.DefaultTestrunnerOptions
-		// (modulo root-derived paths) when every testrunner env var is cleared.
+		// Verify runner.DefaultTestrunnerOptionsWithEnv(nil) matches clean
+		// runner.DefaultTestrunnerOptions (modulo root-derived paths when skipped)
+		// when every testrunner env var is cleared.
 		t.Run("matches_clean_runner_defaults", func(t *testing.T) {
 			for k := range poisonEnv {
 				t.Setenv(k, "")
 			}
 			want := runner.DefaultTestrunnerOptions()
-			want.ScenarioDir = filepath.Join("testscenarios", "demo")
-			want.ScraperBin = "cluster-scraper"
-			want.RootDir = ""
-			got := defaultTestrunnerOptionsWithoutEnv()
+			got := runner.DefaultTestrunnerOptionsWithEnv(nil)
+			if got.RootDir == "" {
+				want.ScenarioDir = filepath.Join("testscenarios", "demo")
+				want.ScraperBin = "cluster-scraper"
+				want.RootDir = ""
+			}
 			if !reflect.DeepEqual(got, want) {
-				t.Errorf("defaultTestrunnerOptionsWithoutEnv drifted from runner.DefaultTestrunnerOptions:\ngot:  %+v\nwant: %+v", got, want)
+				t.Errorf("runner.DefaultTestrunnerOptionsWithEnv(nil) drifted from runner.DefaultTestrunnerOptions:\ngot:  %+v\nwant: %+v", got, want)
 			}
 		})
 
@@ -878,20 +883,25 @@ func TestPass8CLIFixes(t *testing.T) {
 			}
 		}
 
-		invalidArgs := [][]string{
-			{"--speedup", "-1"},
-			{"--speedup", "0"},
-			{"--scrape-interval-sec", "0"},
-			{"--scrape-interval-sec", "-5s"},
-			{"--scrape-dictionary-file", outsideDict},
-			{"--scrape-output-dir", scrapeDir, "--scrape-hash-all-labels"},
-			{"--scrape-output-dir", scrapeDir, "--scrape-hash-names", "--scrape-dictionary-file", insideDict},
-			{"--scrape-output-dir", scrapeDir, "--scrape-hash-names", "--extension", "ext.yaml"},
-			{"--cleanup-after", "--no-watch"},
+		invalidArgs := []struct {
+			args    []string
+			wantSub string
+		}{
+			{[]string{"--speedup", "-1"}, "--speedup"},
+			{[]string{"--speedup", "0"}, "--speedup"},
+			{[]string{"--scrape-interval-sec", "0"}, "--scrape-interval-sec"},
+			{[]string{"--scrape-interval-sec", "-5s"}, "--scrape-interval-sec"},
+			{[]string{"--scrape-dictionary-file", outsideDict}, "requires --scrape-output-dir"},
+			{[]string{"--scrape-output-dir", scrapeDir, "--scrape-hash-all-labels"}, "require --scrape-hash-names"},
+			{[]string{"--scrape-output-dir", scrapeDir, "--scrape-hash-names", "--scrape-dictionary-file", insideDict}, "must not reside inside --scrape-output-dir"},
+			{[]string{"--scrape-output-dir", scrapeDir, "--scrape-hash-names", "--extension", "ext.yaml"}, "--extension"},
+			{[]string{"--cleanup-after", "--no-watch"}, "--cleanup-after"},
+			{[]string{"unexpected-scenario-dir"}, "unexpected positional arguments"},
 		}
-		for _, args := range invalidArgs {
-			if err := validateTestrunnerCLIArgs(args); err == nil {
-				t.Errorf("validateTestrunnerCLIArgs(%v) = nil under poisoned env, want error", args)
+		for _, tc := range invalidArgs {
+			err := validateTestrunnerCLIArgs(tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("validateTestrunnerCLIArgs(%v) = %v under poisoned env, want error containing %q", tc.args, err, tc.wantSub)
 			}
 		}
 
@@ -964,5 +974,180 @@ func TestPass8CLIFixes(t *testing.T) {
 		t.Run("explicit_nonzero_port", func(t *testing.T) {
 			checkCase(t, "https://127.0.0.1:16455", "--port", "16455")
 		})
+	})
+}
+
+func TestPass9CLIFixes(t *testing.T) {
+	// 1. (#14) chamber local-kubeconfig, chamber render, and registry subcommands reject
+	//    out-of-range TCP ports (and invalid LOCAL_PROMETHEUS_PORT) upfront with exit 2.
+	t.Run("invalid_tcp_ports_exit_2", func(t *testing.T) {
+		t.Setenv("KUBECONFIG", "/dev/null")
+		t.Setenv("LOCAL_APISERVER_PORT", "")
+		t.Setenv("LOCAL_PROMETHEUS_PORT", "")
+		t.Setenv("LOCAL_REGISTRY_PORT", "")
+
+		for _, tc := range []struct {
+			name    string
+			args    []string
+			wantSub string
+		}{
+			{"local_kubeconfig_neg", []string{"chamber", "local-kubeconfig", "--port", "-1"}, "1..65535"},
+			{"local_kubeconfig_high", []string{"chamber", "local-kubeconfig", "--port", "70000"}, "1..65535"},
+			{"chamber_render_neg", []string{"chamber", "render", "--adhoc-only", "--port", "-1"}, "1..65535"},
+			{"chamber_render_high", []string{"chamber", "render", "--adhoc-only", "--port", "70000"}, "1..65535"},
+			{"registry_status_neg", []string{"registry", "status", "--port", "-1"}, "1..65535"},
+			{"registry_status_high", []string{"registry", "status", "--port", "70000"}, "1..65535"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				code, stdout, stderr := runCLI(t, tc.args...)
+				if code != 2 || !strings.Contains(stderr, tc.wantSub) {
+					t.Errorf("args %v: got code=%d stdout=%q stderr=%q, want exit 2 containing %q", tc.args, code, stdout, stderr, tc.wantSub)
+				}
+			})
+		}
+
+		t.Run("registry_status_json_invalid_port", func(t *testing.T) {
+			code, stdout, stderr := runCLI(t, "registry", "status", "--json", "--port", "70000")
+			if code != 2 || stderr != "" {
+				t.Fatalf("got code=%d stdout=%q stderr=%q, want exit 2 with empty stderr", code, stdout, stderr)
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(stdout), &parsed); err != nil {
+				t.Fatalf("invalid JSON stdout: %v (%q)", err, stdout)
+			}
+			if errMsg, _ := parsed["error"].(string); !strings.Contains(errMsg, "1..65535") {
+				t.Errorf("expected TCP range error in JSON payload, got %+v", parsed)
+			}
+		})
+
+		t.Run("invalid_local_prometheus_port_env", func(t *testing.T) {
+			t.Setenv("LOCAL_PROMETHEUS_PORT", "70000")
+			for _, args := range [][]string{
+				{"chamber", "local-kubeconfig"},
+				{"chamber", "render", "--adhoc-only"},
+			} {
+				code, _, stderr := runCLI(t, args...)
+				if code != 2 || !strings.Contains(stderr, "1..65535") {
+					t.Errorf("args %v: got code=%d stderr=%q, want exit 2 containing 1..65535", args, code, stderr)
+				}
+			}
+		})
+	})
+
+	// 2. (#15) registry status, port-forward, delete, push, and build-kueue adopt a live
+	//    svc/kwok-registry NodePort (30777) over --registry-port 30888 without calling
+	//    cluster-wide ListAllServices (which returns 403).
+	t.Run("registry_adopts_live_nodeport_over_flag_and_403_list", func(t *testing.T) {
+		var listAllSvcCalls atomic.Int32
+		var getSvcCalls atomic.Int32
+		var readyReplicas atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/services":
+				listAllSvcCalls.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403,"message":"forbidden"}`))
+			case "/apis/apps/v1/namespaces/ch-reg9/deployments/kwok-registry":
+				w.WriteHeader(http.StatusOK)
+				payload, _ := json.Marshal(map[string]any{
+					"apiVersion": "apps/v1",
+					"kind":       "Deployment",
+					"metadata":   map[string]any{"name": "kwok-registry", "namespace": "ch-reg9"},
+					"status":     map[string]any{"readyReplicas": readyReplicas.Load()},
+				})
+				_, _ = w.Write(payload)
+			case "/api/v1/namespaces/ch-reg9/services/kwok-registry":
+				getSvcCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Service","metadata":{"name":"kwok-registry","namespace":"ch-reg9"},"spec":{"selector":{"app":"kwok-registry"},"ports":[{"port":5000,"nodePort":30777}]}}`))
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","code":500,"message":"boom"}`))
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("KUBECONFIG", writeTestKubeconfig(t, srv.URL))
+		t.Setenv("LOCAL_APISERVER_PORT", "")
+		t.Setenv("LOCAL_PROMETHEUS_PORT", "")
+		t.Setenv("LOCAL_REGISTRY_PORT", "")
+
+		t.Run("status", func(t *testing.T) {
+			listAllSvcCalls.Store(0)
+			getSvcCalls.Store(0)
+			readyReplicas.Store(0)
+			code, stdout, stderr := runCLI(t, "registry", "status", "--namespace", "ch-reg9", "--registry-port", "30888", "--json")
+			if code != 0 {
+				t.Fatalf("expected exit 0, got %d (stdout=%q stderr=%q)", code, stdout, stderr)
+			}
+			if listAllSvcCalls.Load() != 0 || getSvcCalls.Load() == 0 {
+				t.Errorf("listAllSvcCalls=%d getSvcCalls=%d, want 0 and >=1", listAllSvcCalls.Load(), getSvcCalls.Load())
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(stdout), &parsed); err != nil {
+				t.Fatalf("invalid JSON stdout: %v (stdout=%q)", err, stdout)
+			}
+			if parsed["node_port"] != float64(30777) || parsed["endpoint"] != "localhost:30777" {
+				t.Errorf("expected adopted port 30777, got %+v", parsed)
+			}
+		})
+
+		t.Run("port_forward", func(t *testing.T) {
+			listAllSvcCalls.Store(0)
+			getSvcCalls.Store(0)
+			ctxShort, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			var outBuf, errBuf bytes.Buffer
+			_ = run(ctxShort, []string{"registry", "port-forward", "--namespace", "ch-reg9", "--registry-port", "30888"}, &outBuf, &errBuf)
+			if listAllSvcCalls.Load() != 0 || getSvcCalls.Load() == 0 {
+				t.Errorf("listAllSvcCalls=%d getSvcCalls=%d, want 0 and >=1", listAllSvcCalls.Load(), getSvcCalls.Load())
+			}
+			if !strings.Contains(outBuf.String(), "localhost:30777") || strings.Contains(outBuf.String(), "30888") {
+				t.Errorf("expected adopted port localhost:30777 (not 30888), got stdout=%q stderr=%q", outBuf.String(), errBuf.String())
+			}
+		})
+
+		// Occupy 127.0.0.1:30777 so EnsureRegistryConnection fails deterministically on
+		// WaitLocalhostPortFree with an error naming the exact adopted port.
+		if ln, err := net.Listen("tcp", "127.0.0.1:30777"); err == nil {
+			defer ln.Close()
+		}
+		readyReplicas.Store(1)
+
+		assertAdopts30777 := func(t *testing.T, args ...string) {
+			t.Helper()
+			listAllSvcCalls.Store(0)
+			getSvcCalls.Store(0)
+			ctxShort, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var outBuf, errBuf bytes.Buffer
+			code := run(ctxShort, args, &outBuf, &errBuf)
+			if code != 1 {
+				t.Fatalf("args %v: expected exit 1, got %d (stdout=%q stderr=%q)", args, code, outBuf.String(), errBuf.String())
+			}
+			if listAllSvcCalls.Load() != 0 || getSvcCalls.Load() == 0 {
+				t.Errorf("args %v: listAllSvcCalls=%d getSvcCalls=%d, want 0 and >=1", args, listAllSvcCalls.Load(), getSvcCalls.Load())
+			}
+			if !strings.Contains(errBuf.String(), "127.0.0.1:30777") || strings.Contains(errBuf.String(), "30888") {
+				t.Errorf("args %v: expected stderr naming adopted 127.0.0.1:30777 (not 30888), got %q", args, errBuf.String())
+			}
+		}
+
+		t.Run("delete", func(t *testing.T) {
+			assertAdopts30777(t, "registry", "delete", "kueue:v1", "--namespace", "ch-reg9", "--registry-port", "30888", "--no-gc")
+		})
+
+		if runtime.GOOS != "windows" {
+			binDir := t.TempDir()
+			mustWriteFile(t, filepath.Join(binDir, "docker"), "#!/bin/sh\nexit 0\n", 0o755)
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Run("push", func(t *testing.T) {
+				assertAdopts30777(t, "registry", "push", "local/kueue:dev", "--namespace", "ch-reg9", "--registry-port", "30888")
+			})
+			t.Run("build_kueue", func(t *testing.T) {
+				assertAdopts30777(t, "registry", "build-kueue", t.TempDir(), "--namespace", "ch-reg9", "--registry-port", "30888")
+			})
+		}
 	})
 }

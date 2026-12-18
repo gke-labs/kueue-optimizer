@@ -52,10 +52,10 @@ func sanitizeInfraObjectMeta(meta *metav1.ObjectMeta, hasher SensitiveDataHasher
 	sanitizeObjectMetaWithLabels(meta, hasher, SanitizeInfraLabels)
 }
 
-func registerResourceGroupFlavorNames(h SensitiveDataHasher, rgs []kueuev1beta2.ResourceGroup) {
+func collectResourceGroupFlavorNames(b *protectedNameBatch, rgs []kueuev1beta2.ResourceGroup) {
 	for i := range rgs {
 		for j := range rgs[i].Flavors {
-			registerProtectedName(h, "ResourceFlavor", string(rgs[i].Flavors[j].Name))
+			b.add("ResourceFlavor", string(rgs[i].Flavors[j].Name))
 		}
 	}
 }
@@ -70,45 +70,74 @@ func anonymizeResourceGroupFlavors(rgs []kueuev1beta2.ResourceGroup, hasher Sens
 	}
 }
 
+func collectClusterQueueProtectedNames(b *protectedNameBatch, cq *kueuev1beta2.ClusterQueue) {
+	if cq == nil {
+		return
+	}
+	b.add("ClusterQueue", cq.Name)
+	b.add("Cohort", string(cq.Spec.CohortName))
+	collectResourceGroupFlavorNames(b, cq.Spec.ResourceGroups)
+	if cq.Spec.AdmissionChecksStrategy != nil {
+		for i := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks {
+			for _, flv := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks[i].OnFlavors {
+				b.add("ResourceFlavor", string(flv))
+			}
+		}
+	}
+}
+
 func registerClusterQueueProtectedNames(h SensitiveDataHasher, cq *kueuev1beta2.ClusterQueue) {
 	if cq == nil || !isFullAnonymization(h) {
 		return
 	}
-	registerProtectedName(h, "ClusterQueue", cq.Name)
-	if cq.Spec.CohortName != "" {
-		registerProtectedName(h, "Cohort", string(cq.Spec.CohortName))
+	var b protectedNameBatch
+	collectClusterQueueProtectedNames(&b, cq)
+	b.flush(h)
+}
+
+func collectCohortProtectedNames(b *protectedNameBatch, cohort *kueuev1beta2.Cohort) {
+	if cohort == nil {
+		return
 	}
-	registerResourceGroupFlavorNames(h, cq.Spec.ResourceGroups)
-	if cq.Spec.AdmissionChecksStrategy != nil {
-		for i := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks {
-			for _, flv := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks[i].OnFlavors {
-				if flv != "" {
-					registerProtectedName(h, "ResourceFlavor", string(flv))
-				}
-			}
-		}
-	}
+	b.add("Cohort", cohort.Name)
+	b.add("Cohort", string(cohort.Spec.ParentName))
+	collectResourceGroupFlavorNames(b, cohort.Spec.ResourceGroups)
 }
 
 func registerCohortProtectedNames(h SensitiveDataHasher, cohort *kueuev1beta2.Cohort) {
 	if cohort == nil || !isFullAnonymization(h) {
 		return
 	}
-	registerProtectedName(h, "Cohort", cohort.Name)
-	if cohort.Spec.ParentName != "" {
-		registerProtectedName(h, "Cohort", string(cohort.Spec.ParentName))
+	var b protectedNameBatch
+	collectCohortProtectedNames(&b, cohort)
+	b.flush(h)
+}
+
+func collectLocalQueueProtectedNames(b *protectedNameBatch, lq *kueuev1beta2.LocalQueue) {
+	if lq == nil {
+		return
 	}
-	registerResourceGroupFlavorNames(h, cohort.Spec.ResourceGroups)
+	b.add("LocalQueue", lq.Name)
+	b.add("Namespace", lq.Namespace)
+	b.add("ClusterQueue", string(lq.Spec.ClusterQueue))
 }
 
 func registerLocalQueueProtectedNames(h SensitiveDataHasher, lq *kueuev1beta2.LocalQueue) {
 	if lq == nil || !isFullAnonymization(h) {
 		return
 	}
-	registerProtectedName(h, "LocalQueue", lq.Name)
-	registerProtectedName(h, "Namespace", lq.Namespace)
-	if lq.Spec.ClusterQueue != "" {
-		registerProtectedName(h, "ClusterQueue", string(lq.Spec.ClusterQueue))
+	var b protectedNameBatch
+	collectLocalQueueProtectedNames(&b, lq)
+	b.flush(h)
+}
+
+func collectResourceFlavorProtectedNames(b *protectedNameBatch, rf *kueuev1beta2.ResourceFlavor) {
+	if rf == nil {
+		return
+	}
+	b.add("ResourceFlavor", rf.Name)
+	if rf.Spec.TopologyName != nil {
+		b.add("Topology", string(*rf.Spec.TopologyName))
 	}
 }
 
@@ -116,10 +145,16 @@ func registerResourceFlavorProtectedNames(h SensitiveDataHasher, rf *kueuev1beta
 	if rf == nil || !isFullAnonymization(h) {
 		return
 	}
-	registerProtectedName(h, "ResourceFlavor", rf.Name)
-	if rf.Spec.TopologyName != nil && *rf.Spec.TopologyName != "" {
-		registerProtectedName(h, "Topology", string(*rf.Spec.TopologyName))
+	var b protectedNameBatch
+	collectResourceFlavorProtectedNames(&b, rf)
+	b.flush(h)
+}
+
+func collectTopologyProtectedNames(b *protectedNameBatch, topo *kueuev1beta2.Topology) {
+	if topo == nil {
+		return
 	}
+	b.add("Topology", topo.Name)
 }
 
 func registerTopologyProtectedNames(h SensitiveDataHasher, topo *kueuev1beta2.Topology) {

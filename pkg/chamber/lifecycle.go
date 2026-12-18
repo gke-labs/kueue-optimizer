@@ -271,7 +271,15 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 	if apiPort == 0 {
 		apiPort = schema.DefaultAPIServerPort
 	}
+	apiPort, err = schema.ValidateTCPPort(apiPort, "apiserver")
+	if err != nil {
+		return nil, err
+	}
 	promPort, err := schema.ComputePrometheusPort(apiPort, opts.PrometheusPort)
+	if err != nil {
+		return nil, err
+	}
+	promPort, err = schema.ValidateTCPPort(promPort, "Prometheus")
 	if err != nil {
 		return nil, err
 	}
@@ -811,12 +819,24 @@ func (m *ChamberManager) CleanupChamber(ctx context.Context) error {
 			}
 		}
 	}
+	resetRegistryPort := func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.registryPortResolved = false
+		m.registryPortAdoptAttempted = false
+		if m.explicitRegistryPort != nil {
+			m.RegistryPort = *m.explicitRegistryPort
+		} else if defPort, pErr := schema.ComputeRegistryPort(m.APIServerPort, nil); pErr == nil {
+			m.RegistryPort = defPort
+		}
+	}
 
 	nsObj, err := m.InspectChamberNamespace(ctx, "before cleanup", "refusing to delete namespace")
 	if err != nil {
 		return err
 	}
 	if nsObj == nil {
+		resetRegistryPort()
 		removeKubeconfig()
 		m.printf("==> Chamber namespace '%s' does not exist; cleanup complete.\n", m.ChamberNamespace)
 		return nil
@@ -829,6 +849,7 @@ func (m *ChamberManager) CleanupChamber(ctx context.Context) error {
 	if err := host.DeleteNamespace(ctx, m.ChamberNamespace); err != nil {
 		return fmt.Errorf("failed to delete chamber namespace %q: %w", m.ChamberNamespace, err)
 	}
+	resetRegistryPort()
 	removeKubeconfig()
 	m.printf("==> Chamber '%s' cleanup complete.\n", m.ChamberNamespace)
 	return nil

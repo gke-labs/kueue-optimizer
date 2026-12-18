@@ -826,3 +826,54 @@ func TestQueryClusterStatusUsesWatchCache(t *testing.T) {
 		t.Errorf("ChamberManager.Close() did not stop/clear WatchCache: ptr=%v synced=%v healthy=%v", mgr.WatchCache(), wc.HasSynced(), wc.IsHealthy())
 	}
 }
+
+func TestPass9NewChamberManagerPortValidationAndPromCancel(t *testing.T) {
+	t.Setenv("LOCAL_PROMETHEUS_PORT", "")
+	t.Setenv("LOCAL_REGISTRY_PORT", "")
+
+	// Zero APIServerPort normalizes to DefaultAPIServerPort (16443).
+	mgr, err := NewChamberManager(ChamberOptions{ChamberNamespace: "port-default", APIServerPort: 0})
+	if err != nil {
+		t.Fatalf("NewChamberManager(APIServerPort=0): %v", err)
+	}
+	defer mgr.Close()
+	if mgr.APIServerPort != schema.DefaultAPIServerPort {
+		t.Fatalf("APIServerPort = %d, want %d", mgr.APIServerPort, schema.DefaultAPIServerPort)
+	}
+
+	for _, bad := range []int{-1, 65536, 70000} {
+		if _, err := NewChamberManager(ChamberOptions{ChamberNamespace: "port-bad-api", APIServerPort: bad}); err == nil {
+			t.Errorf("NewChamberManager(APIServerPort=%d) succeeded, want error", bad)
+		}
+	}
+	for _, bad := range []int{-1, 0, 70000} {
+		if _, err := NewChamberManager(ChamberOptions{ChamberNamespace: "port-bad-prom", PrometheusPort: ptr.To(bad)}); err == nil {
+			t.Errorf("NewChamberManager(PrometheusPort=%d) succeeded, want error", bad)
+		}
+	}
+	for _, bad := range []int{-1, 70000} {
+		if _, err := NewChamberManager(ChamberOptions{ChamberNamespace: "port-bad-reg", RegistryPort: ptr.To(bad)}); err == nil {
+			t.Errorf("NewChamberManager(RegistryPort=%d) succeeded, want error", bad)
+		}
+	}
+	t.Run("invalid LOCAL_PROMETHEUS_PORT", func(t *testing.T) {
+		t.Setenv("LOCAL_PROMETHEUS_PORT", "70000")
+		if _, err := NewChamberManager(ChamberOptions{ChamberNamespace: "port-bad-env-prom"}); err == nil {
+			t.Errorf("NewChamberManager with LOCAL_PROMETHEUS_PORT=70000 succeeded, want error")
+		}
+	})
+
+	// WaitForPrometheusScrape returns (0, ctx.Err()) immediately when ctx is already done.
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Errorf("unexpected Prometheus HTTP request on canceled context")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer promSrv.Close()
+	mgr.promBaseURLOverride = promSrv.URL
+
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if ts, err := mgr.WaitForPrometheusScrape(cCtx, 1700000000.0); ts != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForPrometheusScrape(canceled) = (%d, %v), want (0, context.Canceled)", ts, err)
+	}
+}

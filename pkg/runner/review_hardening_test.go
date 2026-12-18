@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1007,7 +1008,7 @@ func TestPass5RunnerFixes(t *testing.T) {
 		}
 	}
 
-	// 2. (Item 4b) Partial-scrape T0 LWS where scraped r0 pods lack podSetName while synthesized
+	// 2. (Item 4b) Partial-scrape T0 LWS where scraped r0 leader and r1 worker pods lack podSetName while synthesized
 	// unassigned pods set podSetName MUST balance uniformly by resource profile (1 leader + 1 worker per replica).
 	t0 := 1000.0
 	pi := &parsedInfra{
@@ -1641,7 +1642,25 @@ func TestMultiKueueReplayErrorPreservesOutageReportForRestore(t *testing.T) {
 }
 
 func TestLeaderWorkerSetReplicaBoundRejectsOversized(t *testing.T) {
-	for _, rawRep := range []any{MaxLeaderWorkerSetReplicas + 1, 1_000_000_000, float64(1e20)} {
+	if got, err := parseBoundedLWSReplicas(json.Number("2"), "default", "ok-lws", 1); err != nil || got != 2 {
+		t.Fatalf("parseBoundedLWSReplicas(json.Number(2)) = (%d, %v), want (2, nil)", got, err)
+	}
+	badReplicas := []any{
+		MaxLeaderWorkerSetReplicas + 1,
+		1_000_000_000,
+		float64(1e20),
+		json.Number("1e309"),
+		math.Inf(1),
+		math.Inf(-1),
+		math.NaN(),
+		float32(math.Inf(1)),
+		"999999999999999999999",
+		"1e309",
+	}
+	for _, rawRep := range badReplicas {
+		if _, err := parseBoundedLWSReplicas(rawRep, "default", "huge-lws", 1); err == nil {
+			t.Errorf("parseBoundedLWSReplicas accepted invalid/oversized replicas=%#v", rawRep)
+		}
 		rawLWS := map[string]any{
 			"apiVersion": "leaderworkerset.x-k8s.io/v1",
 			"kind":       "LeaderWorkerSet",
@@ -1668,7 +1687,7 @@ func TestLeaderWorkerSetReplicaBoundRejectsOversized(t *testing.T) {
 		}
 		nextSeq := 2
 		if _, err := expandLeaderWorkerSetScheduledItems(sw, rawLWS, &nextSeq); err == nil {
-			t.Errorf("expandLeaderWorkerSetScheduledItems accepted oversized replicas=%v", rawRep)
+			t.Errorf("expandLeaderWorkerSetScheduledItems accepted oversized replicas=%#v", rawRep)
 		}
 		if _, err := materializeInitialWorkloadsForCandidate(
 			&admittedInitialCandidate{Namespace: "default", Kind: "LeaderWorkerSet", Name: "huge-lws", RawObj: rawLWS},
@@ -1676,13 +1695,75 @@ func TestLeaderWorkerSetReplicaBoundRejectsOversized(t *testing.T) {
 			map[string]map[string]bool{}, map[string]map[string]bool{},
 			"2026-01-01T00:00:00Z", nil, initialBuildOptions{},
 		); err == nil {
-			t.Errorf("materializeInitialWorkloadsForCandidate accepted oversized replicas=%v", rawRep)
+			t.Errorf("materializeInitialWorkloadsForCandidate accepted oversized replicas=%#v", rawRep)
 		}
 	}
 
-	// End-to-end LoadScenarioBundle (used by --dry-run) must reject oversized LWS spec.replicas without panicking.
-	scDir := t.TempDir()
-	writeJSONLFile(t, filepath.Join(scDir, "infra.json"), []any{
+	// Direct synthesis and deployment bootstrap bounds checks (including overflowing replicas*size).
+	piBound := &parsedInfra{
+		CQs: map[string]map[string]any{"cq-a": {"metadata": map[string]any{"name": "cq-a"}}},
+	}
+	synthCases := []struct {
+		name string
+		cand *admittedInitialCandidate
+	}{
+		{
+			name: "LWS-replicas-times-size",
+			cand: &admittedInitialCandidate{
+				Namespace: "default", Kind: "LeaderWorkerSet", Name: "huge-lws-size", FromWorkflowsJSON: true,
+				RawObj: map[string]any{"spec": map[string]any{"replicas": 1000, "leaderWorkerTemplate": map[string]any{"size": 200}}},
+			},
+		},
+		{
+			name: "LWS-mul-overflow",
+			cand: &admittedInitialCandidate{
+				Namespace: "default", Kind: "LeaderWorkerSet", Name: "huge-lws-ovf", FromWorkflowsJSON: true,
+				RawObj: map[string]any{"spec": map[string]any{"replicas": math.MaxInt/2 + 2, "leaderWorkerTemplate": map[string]any{"size": 4}}},
+			},
+		},
+		{
+			name: "Job-parallelism",
+			cand: &admittedInitialCandidate{
+				Namespace: "default", Kind: "Job", Name: "huge-job", FromWorkflowsJSON: true,
+				RawObj: map[string]any{"spec": map[string]any{"parallelism": 1_000_000_000}},
+			},
+		},
+		{
+			name: "PodGroup-total-count",
+			cand: &admittedInitialCandidate{
+				Namespace: "default", Kind: "PodGroup", Name: "huge-pg", FromWorkflowsJSON: true,
+				MemberObjs: []map[string]any{{
+					"metadata": map[string]any{"name": "p0", "annotations": map[string]any{"kueue.x-k8s.io/pod-group-total-count": "1000000000"}},
+					"spec":     map[string]any{"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}},
+				}},
+			},
+		},
+		{
+			name: "PodGroup-total-count-overflow",
+			cand: &admittedInitialCandidate{
+				Namespace: "default", Kind: "PodGroup", Name: "huge-pg-ovf", FromWorkflowsJSON: true,
+				MemberObjs: []map[string]any{{
+					"metadata": map[string]any{"name": "p0", "annotations": map[string]any{"kueue.x-k8s.io/pod-group-total-count": "999999999999999999999"}},
+					"spec":     map[string]any{"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}},
+				}},
+			},
+		},
+	}
+	for _, tc := range synthCases {
+		if _, err := synthesizeMissingT0Pods(tc.cand, nil, "lq-a", "cq-a", piBound, map[string]map[string]float64{}, initialBuildOptions{Speedup: 1, DefaultExecSec: 10}); err == nil {
+			t.Errorf("synthesizeMissingT0Pods accepted oversized %s", tc.name)
+		}
+	}
+	hugeDepCand := &admittedInitialCandidate{
+		Namespace: "default", Kind: "Deployment", Name: "huge-dep", FromWorkflowsJSON: true,
+		RawObj: map[string]any{"metadata": map[string]any{"name": "huge-dep", "namespace": "default"}, "spec": map[string]any{"replicas": 1_000_000_000}},
+	}
+	if _, err := bootstrapInitialDeployment(hugeDepCand, nil, "lq-a", "cq-a", piBound, map[string]map[string]float64{}, initialBuildOptions{Speedup: 1}); err == nil {
+		t.Errorf("bootstrapInitialDeployment accepted Deployment with replicas=1_000_000_000")
+	}
+
+	// End-to-end LoadScenarioBundle (used by --dry-run) must reject oversized LWS/Job/Deployment specs without panicking.
+	infraDocs := []any{
 		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
 			"apiVersion": "v1", "kind": "Node", "metadata": map[string]any{"name": "n1"},
 			"status": map[string]any{"capacity": map[string]any{"cpu": "4", "memory": "8Gi"}, "allocatable": map[string]any{"cpu": "4", "memory": "8Gi"}},
@@ -1698,32 +1779,92 @@ func TestLeaderWorkerSetReplicaBoundRejectsOversized(t *testing.T) {
 			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "LocalQueue", "metadata": map[string]any{"name": "lq-a", "namespace": "default"},
 			"spec": map[string]any{"clusterQueue": "cq-a"},
 		}},
-	})
-	writeJSONLFile(t, filepath.Join(scDir, "workflows.json"), []any{
-		map[string]any{
-			"timestamp":     "2026-01-01T00:00:10Z",
-			"eventType":     "New",
-			"workloadState": "NotAdmitted",
-			"payload": map[string]any{
-				"objectKind": "LeaderWorkerSet",
-				"name":       "huge-lws",
-				"namespace":  "default",
-				"object": map[string]any{
-					"apiVersion": "leaderworkerset.x-k8s.io/v1",
-					"kind":       "LeaderWorkerSet",
-					"metadata":   map[string]any{"name": "huge-lws", "namespace": "default", "labels": map[string]any{"kueue.x-k8s.io/queue-name": "lq-a"}},
-					"spec": map[string]any{
-						"replicas": 1_000_000_000,
-						"leaderWorkerTemplate": map[string]any{
-							"size":           1,
-							"workerTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "w", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}}},
+	}
+	e2eCases := []struct {
+		name  string
+		event map[string]any
+	}{
+		{
+			name: "NotAdmitted-LWS",
+			event: map[string]any{
+				"timestamp": "2026-01-01T00:00:10Z", "eventType": "New", "workloadState": "NotAdmitted",
+				"payload": map[string]any{
+					"objectKind": "LeaderWorkerSet", "name": "huge-lws", "namespace": "default",
+					"object": map[string]any{
+						"apiVersion": "leaderworkerset.x-k8s.io/v1", "kind": "LeaderWorkerSet",
+						"metadata": map[string]any{"name": "huge-lws", "namespace": "default", "labels": map[string]any{"kueue.x-k8s.io/queue-name": "lq-a"}},
+						"spec": map[string]any{
+							"replicas": 1_000_000_000,
+							"leaderWorkerTemplate": map[string]any{
+								"size":           1,
+								"workerTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "w", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}}},
+							},
 						},
 					},
 				},
 			},
 		},
-	})
-	if _, err := LoadScenarioBundle(LoadScenarioOptions{ScenarioDir: scDir, Speedup: 1.0, MissingDurationPolicy: "fallback", DefaultExecSec: 10}); err == nil {
-		t.Fatalf("LoadScenarioBundle accepted LeaderWorkerSet with replicas=1_000_000_000")
+		{
+			name: "T0-Admitted-LWS",
+			event: map[string]any{
+				"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "workloadState": "Admitted",
+				"payload": map[string]any{
+					"objectKind": "LeaderWorkerSet", "name": "huge-lws-t0", "namespace": "default",
+					"object": map[string]any{
+						"apiVersion": "leaderworkerset.x-k8s.io/v1", "kind": "LeaderWorkerSet",
+						"metadata": map[string]any{"name": "huge-lws-t0", "namespace": "default", "labels": map[string]any{"kueue.x-k8s.io/queue-name": "lq-a"}},
+						"spec": map[string]any{
+							"replicas": 1_000_000_000,
+							"leaderWorkerTemplate": map[string]any{
+								"size":           1,
+								"workerTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "w", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}}},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "T0-Admitted-Job",
+			event: map[string]any{
+				"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "workloadState": "Admitted",
+				"payload": map[string]any{
+					"objectKind": "Job", "name": "huge-job-t0", "namespace": "default",
+					"object": map[string]any{
+						"apiVersion": "batch/v1", "kind": "Job",
+						"metadata": map[string]any{"name": "huge-job-t0", "namespace": "default", "labels": map[string]any{"kueue.x-k8s.io/queue-name": "lq-a"}},
+						"spec": map[string]any{
+							"parallelism": 1_000_000_000,
+							"template":    map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "c", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}}},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "T0-Admitted-Deployment",
+			event: map[string]any{
+				"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "workloadState": "Admitted",
+				"payload": map[string]any{
+					"objectKind": "Deployment", "name": "huge-dep-t0", "namespace": "default",
+					"object": map[string]any{
+						"apiVersion": "apps/v1", "kind": "Deployment",
+						"metadata": map[string]any{"name": "huge-dep-t0", "namespace": "default", "labels": map[string]any{"kueue.x-k8s.io/queue-name": "lq-a"}},
+						"spec": map[string]any{
+							"replicas": 1_000_000_000,
+							"template": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "c", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}}},
+						},
+					},
+				},
+			},
+		},
+	}
+	for _, tc := range e2eCases {
+		scDir := t.TempDir()
+		writeJSONLFile(t, filepath.Join(scDir, "infra.json"), infraDocs)
+		writeJSONLFile(t, filepath.Join(scDir, "workflows.json"), []any{tc.event})
+		if _, err := LoadScenarioBundle(LoadScenarioOptions{ScenarioDir: scDir, Speedup: 1.0, MissingDurationPolicy: "fallback", DefaultExecSec: 10}); err == nil {
+			t.Errorf("LoadScenarioBundle accepted oversized %s", tc.name)
+		}
 	}
 }

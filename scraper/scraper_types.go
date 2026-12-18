@@ -57,7 +57,6 @@ var (
 
 const (
 	watchInitialBackoff       = 200 * time.Millisecond
-	watchMaxBackoff           = 5 * time.Second
 	maxWatchBackoff           = 30 * time.Second
 	watchUnavailableBackoff   = 30 * time.Second
 	deletedPodUIDRetention    = 5 * time.Minute

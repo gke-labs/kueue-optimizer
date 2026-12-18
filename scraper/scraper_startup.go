@@ -460,30 +460,32 @@ func (s *Scraper) registerProtectedNamesFromStartup(snap *initialStartupSnapshot
 	if snap == nil || !isFullAnonymization(s.hasher) {
 		return
 	}
+	var batch protectedNameBatch
 	for i := range snap.nodes.items {
-		registerProtectedName(s.hasher, "Node", snap.nodes.items[i].Name)
+		batch.add("Node", snap.nodes.items[i].Name)
 	}
 	// Register all Namespaces and LocalQueues unconditionally (even when out of scope) so their names
 	// never leak in plaintext if referenced by unmapped labels/taints/selectors on in-scope objects
 	// and remain consistently hashed if a namespace enters scope mid-run.
 	for i := range snap.namespaces.items {
-		registerProtectedName(s.hasher, "Namespace", snap.namespaces.items[i].Name)
+		batch.add("Namespace", snap.namespaces.items[i].Name)
 	}
 	for i := range snap.clusterQueues.items {
-		registerClusterQueueProtectedNames(s.hasher, &snap.clusterQueues.items[i])
+		collectClusterQueueProtectedNames(&batch, &snap.clusterQueues.items[i])
 	}
 	for i := range snap.cohorts.items {
-		registerCohortProtectedNames(s.hasher, &snap.cohorts.items[i])
+		collectCohortProtectedNames(&batch, &snap.cohorts.items[i])
 	}
 	for i := range snap.localQueues.items {
-		registerLocalQueueProtectedNames(s.hasher, &snap.localQueues.items[i])
+		collectLocalQueueProtectedNames(&batch, &snap.localQueues.items[i])
 	}
 	for i := range snap.resourceFlavors.items {
-		registerResourceFlavorProtectedNames(s.hasher, &snap.resourceFlavors.items[i])
+		collectResourceFlavorProtectedNames(&batch, &snap.resourceFlavors.items[i])
 	}
 	for i := range snap.topologies.items {
-		registerTopologyProtectedNames(s.hasher, &snap.topologies.items[i])
+		collectTopologyProtectedNames(&batch, &snap.topologies.items[i])
 	}
+	batch.flush(s.hasher)
 }
 
 // Run performs a two-phase deterministic startup barrier (Phase A: single-list metadata indexing;

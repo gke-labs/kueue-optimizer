@@ -192,10 +192,12 @@ func (s *Scraper) nodeFastPathGen() uint64 {
 
 func (s *Scraper) reconcileNodesList(items []corev1.Node, now, listStartedAt time.Time, rv string) string {
 	s.clearUnavailable("Node")
-	if isFullAnonymization(s.hasher) {
+	if isFullAnonymization(s.hasher) && len(items) > 0 {
+		names := make([]string, len(items))
 		for i := range items {
-			registerProtectedName(s.hasher, "Node", items[i].Name)
+			names[i] = items[i].Name
 		}
+		registerProtectedNames(s.hasher, "Node", names)
 	}
 	listRV := parseResourceVersion(rv)
 	hashEnabled := s.hasher.IsEnabled()
@@ -363,10 +365,12 @@ func (s *Scraper) reconcileNamespacesList(items []corev1.Namespace, now, listSta
 	}
 	s.mu.Unlock()
 
-	if isFullAnonymization(s.hasher) {
+	if isFullAnonymization(s.hasher) && len(items) > 0 {
+		names := make([]string, len(items))
 		for i := range items {
-			registerProtectedName(s.hasher, "Namespace", items[i].Name)
+			names[i] = items[i].Name
 		}
+		registerProtectedNames(s.hasher, "Namespace", names)
 	}
 
 	current := make(map[string]cachedObject, len(items))

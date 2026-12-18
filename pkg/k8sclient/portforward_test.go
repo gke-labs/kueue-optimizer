@@ -17,13 +17,23 @@ package k8sclient
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,10 +44,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/client-go/transport/spdy"
 	streamhttp "k8s.io/streaming/pkg/httpstream"
 )
 
@@ -46,16 +58,19 @@ type fakePortForwarder struct {
 	readyCh chan struct{}
 	errBuf  io.Writer
 
-	ports        []portforward.ForwardedPort
-	portsErr     error
-	forwardErr   error
-	blockOnStart bool
-	stderrMsg    string
-	closeCalled  chan struct{}
-	closeOnce    sync.Once
+	ports          []portforward.ForwardedPort
+	portsErr       error
+	forwardErr     error
+	blockOnStart   bool
+	releaseForward <-chan struct{}
+	stderrMsg      string
+	closeCalled    chan struct{}
+	closeOnce      sync.Once
+	unlockedState  int
 }
 
 func (f *fakePortForwarder) ForwardPorts() error {
+	f.unlockedState++
 	if f.stderrMsg != "" && f.errBuf != nil {
 		_, _ = io.WriteString(f.errBuf, f.stderrMsg)
 	}
@@ -67,6 +82,11 @@ func (f *fakePortForwarder) ForwardPorts() error {
 		return nil
 	}
 	close(f.readyCh)
+	if f.releaseForward != nil {
+		<-f.releaseForward
+		f.unlockedState++
+		return nil
+	}
 	<-f.stopCh
 	return nil
 }
@@ -76,6 +96,7 @@ func (f *fakePortForwarder) GetPorts() ([]portforward.ForwardedPort, error) {
 }
 
 func (f *fakePortForwarder) Close() {
+	f.unlockedState++
 	f.closeOnce.Do(func() {
 		if f.closeCalled != nil {
 			close(f.closeCalled)
@@ -517,6 +538,8 @@ func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer ln.Close()
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
 		spdySeen := make(chan struct{})
 		var spdyOnce sync.Once
 		go func() {
@@ -533,7 +556,7 @@ func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
 						return
 					}
 					spdyOnce.Do(func() { close(spdySeen) })
-					<-time.After(5 * time.Second)
+					<-done
 				}(c)
 			}
 		}()
@@ -566,6 +589,8 @@ func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer ln.Close()
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
 		accepted := make(chan struct{})
 		var once sync.Once
 		go func() {
@@ -578,7 +603,7 @@ func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
 					defer conn.Close()
 					_ = readUpgradeHeader(conn)
 					once.Do(func() { close(accepted) })
-					<-time.After(10 * time.Second)
+					<-done
 				}(c)
 			}
 		}()
@@ -623,6 +648,8 @@ func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer ln.Close()
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
 		spdyAccepted := make(chan struct{})
 		var once sync.Once
 		go func() {
@@ -638,7 +665,7 @@ func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
 						return
 					}
 					once.Do(func() { close(spdyAccepted) })
-					<-time.After(10 * time.Second)
+					<-done
 				}(c)
 			}
 		}()
@@ -684,6 +711,8 @@ func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer ln.Close()
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
 		go func() {
 			for {
 				c, aErr := ln.Accept()
@@ -697,7 +726,7 @@ func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
 						return
 					}
 					_, _ = io.WriteString(conn, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\n")
-					<-time.After(5 * time.Second)
+					<-done
 				}(c)
 			}
 		}()
@@ -828,6 +857,526 @@ func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
 		}
 		if dialCount.Load() != 0 {
 			t.Fatalf("expected 0 dials on pre-closed stopCh, got %d", dialCount.Load())
+		}
+	})
+}
+
+type fakeHTTPStreamConn struct {
+	closeOnce sync.Once
+	closeCh   chan bool
+}
+
+func newFakeHTTPStreamConn() *fakeHTTPStreamConn {
+	return &fakeHTTPStreamConn{closeCh: make(chan bool)}
+}
+
+func (c *fakeHTTPStreamConn) CreateStream(http.Header) (httpstream.Stream, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (c *fakeHTTPStreamConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closeCh) })
+	return nil
+}
+
+func (c *fakeHTTPStreamConn) CloseChan() <-chan bool             { return c.closeCh }
+func (c *fakeHTTPStreamConn) SetIdleTimeout(time.Duration)       {}
+func (c *fakeHTTPStreamConn) RemoveStreams(...httpstream.Stream) {}
+
+type fakeHTTPStreamDialer struct {
+	conn *fakeHTTPStreamConn
+}
+
+func (d fakeHTTPStreamDialer) Dial(protocols ...string) (httpstream.Connection, string, error) {
+	proto := ""
+	if len(protocols) > 0 {
+		proto = protocols[0]
+	}
+	return d.conn, proto, nil
+}
+
+func generateTestSelfSignedCert(t *testing.T, dnsName string) (tls.Certificate, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{dnsName},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func newTestSPDYDialer(t *testing.T, cfg *rest.Config, reqURL *url.URL, stopCh <-chan struct{}) (http.RoundTripper, httpstream.Dialer) {
+	t.Helper()
+	cfgCopy, dialTimeout, err := prepareUpgradeConfig(cfg, stopCh)
+	if err != nil {
+		t.Fatalf("prepareUpgradeConfig: %v", err)
+	}
+	transport, upgrader, err := newTrackedSPDYRoundTripperFor(cfgCopy, dialTimeout)
+	if err != nil {
+		t.Fatalf("newTrackedSPDYRoundTripperFor: %v", err)
+	}
+	return transport, spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, reqURL)
+}
+
+func TestPass9PortForwardProxyAndExecAndClose(t *testing.T) {
+	const spdy101 = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n"
+
+	serveConnectThenSPDY := func(conn net.Conn, done <-chan struct{}) (target, proxyAuth string, err error) {
+		br := bufio.NewReader(conn)
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		connectReq, err := http.ReadRequest(br)
+		if err != nil {
+			return "", "", err
+		}
+		if connectReq.Method != http.MethodConnect {
+			return "", "", fmt.Errorf("expected CONNECT, got %s", connectReq.Method)
+		}
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return "", "", err
+		}
+		upgReq, err := http.ReadRequest(br)
+		_ = conn.SetReadDeadline(time.Time{})
+		if err != nil {
+			return "", "", err
+		}
+		if !strings.HasPrefix(strings.ToUpper(upgReq.Header.Get("Upgrade")), "SPDY/") {
+			return "", "", fmt.Errorf("expected SPDY upgrade, got %q", upgReq.Header.Get("Upgrade"))
+		}
+		if _, err := io.WriteString(conn, spdy101); err != nil {
+			return "", "", err
+		}
+		<-done
+		return connectReq.Host, connectReq.Header.Get("Proxy-Authorization"), nil
+	}
+
+	t.Run("http_proxy_connect_with_auth", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		done := make(chan struct{})
+		var doneOnce sync.Once
+		closeDone := func() { doneOnce.Do(func() { close(done) }) }
+		t.Cleanup(closeDone)
+
+		var (
+			mu       sync.Mutex
+			gotHost  string
+			gotAuth  string
+			serveErr error
+		)
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			defer c.Close()
+			h, a, sErr := serveConnectThenSPDY(c, done)
+			mu.Lock()
+			gotHost, gotAuth, serveErr = h, a, sErr
+			mu.Unlock()
+		}()
+
+		proxyURL, _ := url.Parse("http://alice:s3cr3t@" + ln.Addr().String())
+		targetURL, _ := url.Parse("http://apiserver.example.test:8080/api/v1/namespaces/ch/pods/p/portforward")
+		cfg := &rest.Config{
+			Host:    "http://apiserver.example.test:8080",
+			Timeout: 2 * time.Second,
+			Proxy:   http.ProxyURL(proxyURL),
+		}
+		_, dialer := newTestSPDYDialer(t, cfg, targetURL, nil)
+		conn, proto, err := dialer.Dial("portforward.k8s.io")
+		if err != nil {
+			t.Fatalf("Dial via HTTP proxy failed: %v", err)
+		}
+		_ = conn.Close()
+		if proto != "portforward.k8s.io" {
+			t.Fatalf("proto = %q, want portforward.k8s.io", proto)
+		}
+		closeDone()
+		<-served
+
+		mu.Lock()
+		defer mu.Unlock()
+		wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:s3cr3t"))
+		if serveErr != nil || gotHost != "apiserver.example.test:8080" || gotAuth != wantAuth {
+			t.Fatalf("proxy CONNECT = (host=%q auth=%q err=%v), want (apiserver.example.test:8080, %q, nil)", gotHost, gotAuth, serveErr, wantAuth)
+		}
+	})
+
+	proxyCert, proxyCertPEM := generateTestSelfSignedCert(t, "proxy.example.test")
+
+	startTLSProxy := func(t *testing.T) (addr string, getHello func() (string, []string)) {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
+
+		var (
+			mu     sync.Mutex
+			sni    string
+			protos []string
+		)
+		tlsCfg := &tls.Config{
+			Certificates: []tls.Certificate{proxyCert},
+			NextProtos:   []string{"h2", "http/1.1"},
+			GetConfigForClient: func(hi *tls.ClientHelloInfo) (*tls.Config, error) {
+				mu.Lock()
+				sni = hi.ServerName
+				protos = append([]string(nil), hi.SupportedProtos...)
+				mu.Unlock()
+				return nil, nil
+			},
+		}
+		go func() {
+			for {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(raw net.Conn) {
+					defer raw.Close()
+					tc := tls.Server(raw, tlsCfg)
+					_, _, _ = serveConnectThenSPDY(tc, done)
+				}(c)
+			}
+		}()
+		return ln.Addr().String(), func() (string, []string) {
+			mu.Lock()
+			defer mu.Unlock()
+			return sni, append([]string(nil), protos...)
+		}
+	}
+
+	t.Run("https_proxy_overrides_servername_and_nextprotos", func(t *testing.T) {
+		proxyAddr, getHello := startTLSProxy(t)
+		proxyURL, _ := url.Parse("https://proxy.example.test:8443")
+		targetURL, _ := url.Parse("http://apiserver.example.test:8080/api/v1/namespaces/ch/pods/p/portforward")
+		cfg := &rest.Config{
+			Host:    "http://apiserver.example.test:8080",
+			Timeout: 2 * time.Second,
+			TLSClientConfig: rest.TLSClientConfig{
+				CAData:     proxyCertPEM,
+				ServerName: "apiserver.example.test",
+				NextProtos: []string{"h2", "http/1.1"},
+			},
+			Proxy: http.ProxyURL(proxyURL),
+			Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr != "proxy.example.test:8443" {
+					return nil, fmt.Errorf("unexpected dial addr %q", addr)
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, proxyAddr)
+			},
+		}
+		transport, dialer := newTestSPDYDialer(t, cfg, targetURL, nil)
+		conn, _, err := dialer.Dial("portforward.k8s.io")
+		if err != nil {
+			t.Fatalf("Dial via HTTPS proxy failed: %v", err)
+		}
+		_ = conn.Close()
+
+		gotSNI, gotProtos := getHello()
+		if gotSNI != "proxy.example.test" {
+			t.Fatalf("HTTPS proxy SNI = %q, want proxy.example.test", gotSNI)
+		}
+		if !slices.Equal(gotProtos, []string{"http/1.1"}) {
+			t.Fatalf("HTTPS proxy ALPN = %v, want [http/1.1]", gotProtos)
+		}
+		// TLSClientConfigHolder remains intact and unmutated on the wrapped transport.
+		holderTLS, err := utilnet.TLSClientConfig(transport)
+		if err != nil || holderTLS == nil || holderTLS.ServerName != "apiserver.example.test" {
+			t.Fatalf("TLSClientConfig(transport) = (%v, %v), want ServerName apiserver.example.test", holderTLS, err)
+		}
+	})
+
+	t.Run("schemeless_proxy_defaults_to_tls_and_443", func(t *testing.T) {
+		proxyAddr, getHello := startTLSProxy(t)
+		targetURL, _ := url.Parse("http://apiserver.example.test:8080/api/v1/namespaces/ch/pods/p/portforward")
+
+		// Without explicit port, defaults to port 443 (not 80).
+		var dialedAddr string
+		sentinel := errors.New("stop-after-addr")
+		cfgNoPort := &rest.Config{
+			Host:    "http://apiserver.example.test:8080",
+			Timeout: time.Second,
+			Proxy:   func(*http.Request) (*url.URL, error) { return &url.URL{Host: "proxy.example.test"}, nil },
+			Dial: func(_ context.Context, _, addr string) (net.Conn, error) {
+				dialedAddr = addr
+				return nil, sentinel
+			},
+		}
+		_, dNoPort := newTestSPDYDialer(t, cfgNoPort, targetURL, nil)
+		if _, _, err := dNoPort.Dial("portforward.k8s.io"); err == nil || dialedAddr != "proxy.example.test:443" {
+			t.Fatalf("schemeless proxy without port dialed %q (err=%v), want proxy.example.test:443", dialedAddr, err)
+		}
+
+		// With explicit port, uses TLS (not plaintext).
+		cfgWithPort := &rest.Config{
+			Host:            "http://apiserver.example.test:8080",
+			Timeout:         2 * time.Second,
+			TLSClientConfig: rest.TLSClientConfig{CAData: proxyCertPEM},
+			Proxy:           func(*http.Request) (*url.URL, error) { return &url.URL{Host: "proxy.example.test:8443"}, nil },
+			Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, proxyAddr)
+			},
+		}
+		_, dWithPort := newTestSPDYDialer(t, cfgWithPort, targetURL, nil)
+		conn, _, err := dWithPort.Dial("portforward.k8s.io")
+		if err != nil {
+			t.Fatalf("schemeless proxy TLS Dial failed: %v", err)
+		}
+		_ = conn.Close()
+		if gotSNI, _ := getHello(); gotSNI != "proxy.example.test" {
+			t.Fatalf("schemeless proxy SNI = %q, want proxy.example.test", gotSNI)
+		}
+	})
+
+	t.Run("socks5_proxy_routing_and_unsupported_scheme", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
+
+		var (
+			mu          sync.Mutex
+			seenVersion byte
+		)
+		go func() {
+			for {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					hdr := make([]byte, 2)
+					if _, rErr := io.ReadFull(conn, hdr); rErr == nil {
+						mu.Lock()
+						seenVersion = hdr[0]
+						mu.Unlock()
+						methods := make([]byte, hdr[1])
+						_, _ = io.ReadFull(conn, methods)
+						_, _ = conn.Write([]byte{0x04, 0x00}) // invalid SOCKS version reply
+					}
+					<-done
+				}(c)
+			}
+		}()
+
+		targetURL, _ := url.Parse("http://apiserver.example.test:8080/api/v1/namespaces/ch/pods/p/portforward")
+		socksURL, _ := url.Parse("socks5://user:pass@" + ln.Addr().String())
+		_, socksDialer := newTestSPDYDialer(t, &rest.Config{
+			Host:    "http://apiserver.example.test:8080",
+			Timeout: time.Second,
+			Proxy:   http.ProxyURL(socksURL),
+		}, targetURL, nil)
+		if conn, _, dErr := socksDialer.Dial("portforward.k8s.io"); dErr == nil {
+			_ = conn.Close()
+			t.Fatal("expected SOCKS5 error on invalid proxy reply")
+		}
+		mu.Lock()
+		ver := seenVersion
+		mu.Unlock()
+		if ver != 0x05 {
+			t.Fatalf("SOCKS greeting version = 0x%02x, want 0x05", ver)
+		}
+
+		// Unsupported proxy scheme returns a clear error matching streamspdy.
+		ftpURL, _ := url.Parse("ftp://proxy.example.test:21")
+		_, ftpDialer := newTestSPDYDialer(t, &rest.Config{
+			Host:    "http://apiserver.example.test:8080",
+			Timeout: time.Second,
+			Proxy:   http.ProxyURL(ftpURL),
+		}, targetURL, nil)
+		if conn, _, dErr := ftpDialer.Dial("portforward.k8s.io"); dErr == nil || !strings.Contains(dErr.Error(), "proxy URL scheme not supported: ftp") {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			t.Fatalf("expected unsupported scheme error, got %v", dErr)
+		}
+	})
+
+	t.Run("exec_spdy_post_connect_stall_bounded_by_ctx", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
+
+		spdySeen := make(chan struct{}, 2)
+		go func() {
+			for {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+					req, rErr := http.ReadRequest(bufio.NewReader(conn))
+					_ = conn.SetReadDeadline(time.Time{})
+					if rErr != nil {
+						return
+					}
+					if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
+						_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						return
+					}
+					spdySeen <- struct{}{}
+					<-done
+				}(c)
+			}
+		}()
+
+		execURL, _ := url.Parse("http://" + ln.Addr().String() + "/api/v1/namespaces/ch/pods/p/exec?command=true&stdout=true")
+		cfg := &rest.Config{Host: "http://" + ln.Addr().String(), Timeout: 10 * time.Second}
+
+		// Bounded by ctx timeout shorter than cfg.Timeout.
+		exec1, err := newRemoteCommandExecutor(cfg, execURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tCtx, tCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer tCancel()
+		start := time.Now()
+		if sErr := exec1.StreamWithContext(tCtx, remotecommand.StreamOptions{Stdout: io.Discard}); sErr == nil {
+			t.Fatal("expected exec SPDY stall to fail on ctx timeout")
+		} else if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("exec SPDY stall took %v, want bounded near 120ms (err=%v)", elapsed, sErr)
+		}
+		select {
+		case <-spdySeen:
+		default:
+			t.Fatal("expected SPDY fallback connection before ctx timeout")
+		}
+
+		// Bounded by early ctx cancel.
+		exec2, err := newRemoteCommandExecutor(cfg, execURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cCtx, cCancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- exec2.StreamWithContext(cCtx, remotecommand.StreamOptions{Stdout: io.Discard})
+		}()
+		select {
+		case <-spdySeen:
+		case <-time.After(2 * time.Second):
+			cCancel()
+			t.Fatal("timed out waiting for second SPDY exec connection")
+		}
+		cancelAt := time.Now()
+		cCancel()
+		select {
+		case sErr := <-errCh:
+			if sErr == nil {
+				t.Fatal("expected error on ctx cancel")
+			}
+			if elapsed := time.Since(cancelAt); elapsed > time.Second {
+				t.Fatalf("exec SPDY cancel took %v, want prompt return", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("exec SPDY stall did not abort on ctx cancel")
+		}
+	})
+
+	t.Run("close_timeout_does_not_race_and_stopCh_closes_streamConn", func(t *testing.T) {
+		// stopClosingDialer closes the active httpstream.Connection when stopCh closes.
+		stopCh := make(chan struct{})
+		streamConn := newFakeHTTPStreamConn()
+		wrapped := &stopClosingDialer{base: fakeHTTPStreamDialer{conn: streamConn}, stopCh: stopCh}
+		if _, _, err := wrapped.Dial("portforward.k8s.io"); err != nil {
+			t.Fatalf("stopClosingDialer.Dial: %v", err)
+		}
+		close(stopCh)
+		select {
+		case <-streamConn.CloseChan():
+		case <-time.After(time.Second):
+			t.Fatal("expected stopCh close to close active streamConn")
+		}
+
+		// Pre-closed stopCh closes the returned connection immediately and returns context.Canceled.
+		preConn := newFakeHTTPStreamConn()
+		preWrapped := &stopClosingDialer{base: fakeHTTPStreamDialer{conn: preConn}, stopCh: stopCh}
+		if _, _, err := preWrapped.Dial("portforward.k8s.io"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled for pre-closed stopCh, got %v", err)
+		}
+		select {
+		case <-preConn.CloseChan():
+		default:
+			t.Fatal("expected pre-closed stopCh to close streamConn immediately")
+		}
+
+		// ServicePortForward.Close returns after closeWait without calling fw.Close() concurrently
+		// while ForwardPorts() is still blocked; fw.Close() runs once ForwardPorts() exits.
+		release := make(chan struct{})
+		closeCalled := make(chan struct{})
+		pf := NewServicePortForward()
+		pf.closeWait = 80 * time.Millisecond
+		pf.newForwarder = func(_ *rest.Config, _ *url.URL, _ string, sc, rc chan struct{}, _, errBuf io.Writer) (portForwardRunner, error) {
+			return &fakePortForwarder{
+				stopCh:         sc,
+				readyCh:        rc,
+				errBuf:         errBuf,
+				ports:          []portforward.ForwardedPort{{Local: 43210, Remote: 6443}},
+				releaseForward: release,
+				closeCalled:    closeCalled,
+			}, nil
+		}
+		if err := pf.Start(context.Background(), newFakeServiceClientset(), &rest.Config{Host: "https://127.0.0.1:6443"}, "ch1", "kwok-api", 0, 443); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		closeAt := time.Now()
+		pf.Close()
+		if elapsed := time.Since(closeAt); elapsed > time.Second {
+			t.Fatalf("Close() blocked %v, want bounded near 80ms", elapsed)
+		}
+		select {
+		case <-closeCalled:
+			t.Fatal("fw.Close() must not run while ForwardPorts() is still executing")
+		default:
+		}
+		select {
+		case <-pf.Done():
+			t.Fatal("Done() must not close while ForwardPorts() is still executing")
+		default:
+		}
+
+		close(release)
+		select {
+		case <-closeCalled:
+		case <-time.After(time.Second):
+			t.Fatal("expected fw.Close() to run once ForwardPorts() exited")
+		}
+		select {
+		case <-pf.Done():
+		case <-time.After(time.Second):
+			t.Fatal("expected Done() to close once ForwardPorts() exited")
 		}
 	})
 }

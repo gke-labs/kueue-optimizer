@@ -432,15 +432,29 @@ func TestPass8WaitCollectionEmptyExpiredSharedDeadline(t *testing.T) {
 	}
 	defer cc.Close()
 
-	// Non-positive timeout must return false immediately without issuing any RPC.
-	if ok := WaitCollectionEmpty(context.Background(), cc, "/api/v1/pods", nil, 0, "", "ch"); ok {
+	// Non-positive timeout must return false immediately without issuing any RPC (or warning).
+	if ok := WaitCollectionEmpty(context.Background(), cc, "/api/v1/pods", nil, 0, "Pods", "ch"); ok {
 		t.Fatal("expected WaitCollectionEmpty(0) = false")
 	}
-	if ok := WaitCollectionEmpty(context.Background(), cc, "/api/v1/pods", nil, -10*time.Millisecond, "", "ch"); ok {
+	if ok := WaitCollectionEmpty(context.Background(), cc, "/api/v1/pods", nil, -10*time.Millisecond, "Pods", "ch"); ok {
 		t.Fatal("expected WaitCollectionEmpty(-10ms) = false")
 	}
 	if got := getCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 GET calls for non-positive timeouts, got %d", got)
+	}
+
+	// HTTP 404 from ListItems is treated as empty and returns true immediately.
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv404.Close()
+	cc404, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv404.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc404.Close()
+	if ok := WaitCollectionEmpty(context.Background(), cc404, "/api/v1/namespaces/gone/pods", nil, time.Second, "", "ch"); !ok {
+		t.Fatal("expected WaitCollectionEmpty on HTTP 404 = true")
 	}
 
 	// Shared deadline across 5 namespaces must not grant a full 5s RPC to each remaining namespace.
@@ -463,6 +477,9 @@ func TestPass8WaitCollectionEmptyExpiredSharedDeadline(t *testing.T) {
 	})
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("CleanupChamberKueueResourcesViaAPI across 5 namespaces took %v with 30ms WaitTimeout", elapsed)
+	}
+	if got := getCalls.Load(); got > 2 {
+		t.Fatalf("expected <= 2 GET calls across 5 namespaces under expired shared deadlines (pods + workloads), got %d", got)
 	}
 }
 

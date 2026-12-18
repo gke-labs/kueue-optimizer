@@ -74,6 +74,7 @@ type sanitizeErrorRecorder interface {
 
 type protectedValueHasher interface {
 	registerProtectedValue(kind, val string)
+	registerProtectedValues(kind string, vals []string)
 	isProtectedValue(val string) bool
 	protectedValueGen() uint64
 }
@@ -165,6 +166,38 @@ func hashKindName(h SensitiveDataHasher, kind, name string) string {
 func registerProtectedName(h SensitiveDataHasher, kind, val string) {
 	if pvh, ok := h.(protectedValueHasher); ok {
 		pvh.registerProtectedValue(kind, val)
+	}
+}
+
+func registerProtectedNames(h SensitiveDataHasher, kind string, vals []string) {
+	if len(vals) == 0 {
+		return
+	}
+	if pvh, ok := h.(protectedValueHasher); ok {
+		pvh.registerProtectedValues(kind, vals)
+	}
+}
+
+type protectedNameBatch struct {
+	byKind map[string][]string
+}
+
+func (b *protectedNameBatch) add(kind, val string) {
+	if val == "" {
+		return
+	}
+	if b.byKind == nil {
+		b.byKind = make(map[string][]string)
+	}
+	b.byKind[kind] = append(b.byKind[kind], val)
+}
+
+func (b *protectedNameBatch) flush(h SensitiveDataHasher) {
+	if len(b.byKind) == 0 {
+		return
+	}
+	for kind, vals := range b.byKind {
+		registerProtectedNames(h, kind, vals)
 	}
 }
 
@@ -457,6 +490,13 @@ func (h *hmacSensitiveDataHasher) registerProtectedValue(kind, val string) {
 		return
 	}
 	h.protected.Register(kind, val)
+}
+
+func (h *hmacSensitiveDataHasher) registerProtectedValues(kind string, vals []string) {
+	if !h.fullAnonymization {
+		return
+	}
+	h.protected.RegisterBatch(kind, vals)
 }
 
 func (h *hmacSensitiveDataHasher) isProtectedValue(val string) bool {

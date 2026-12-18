@@ -588,7 +588,7 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 			}
 			s.localResubmitWLByKey[key] = buildLocalResubmitMap(mkBundle.ManagementLocalInitialWorkloads, finInit, dropped)
 		} else {
-			s.activeInitialWLs[key] = append([]InitialWorkloadPodGroup(nil), b.InitialWorkloads...)
+			s.activeInitialWLs[key] = append([]InitialWorkloadPodGroup(nil), mkBundle.Workers[key].LocalInitialWorkloads...)
 			s.localResubmitWLByKey[key] = buildLocalResubmitMap(mkBundle.Workers[key].LocalInitialWorkloads, finInit, nil)
 		}
 

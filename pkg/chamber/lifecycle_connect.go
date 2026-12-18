@@ -714,7 +714,7 @@ func (m *ChamberManager) WaitForPrometheusScrape(ctx context.Context, targetEpoc
 	skewCalibrated := false
 	for {
 		if ctx.Err() != nil {
-			break
+			return 0, ctx.Err()
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {

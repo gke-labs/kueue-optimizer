@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -43,6 +44,16 @@ func asNonNilMap(v any) map[string]any {
 		return m
 	}
 	return map[string]any{}
+}
+
+func saturatingMulNonNeg(a, b int) int {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt/b {
+		return math.MaxInt
+	}
+	return a * b
 }
 
 func nonnegInt(raw any, def int) int {
@@ -189,7 +200,7 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 			parallelism := jobConcurrentPods(jSpec)
 			templates = append(templates, PodTemplateInfo{
 				PodSetName: rjName,
-				Replicas:   replicas * parallelism,
+				Replicas:   saturatingMulNonNeg(replicas, parallelism),
 				Template:   asNonNilMap(jSpec["template"]),
 			})
 		}
@@ -208,13 +219,13 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 			}
 			templates = append(templates,
 				PodTemplateInfo{PodSetName: "leader", Replicas: replicas, Template: leaderTpl},
-				PodTemplateInfo{PodSetName: "worker", Replicas: replicas * max(0, size-1), Template: workerTpl},
+				PodTemplateInfo{PodSetName: "worker", Replicas: saturatingMulNonNeg(replicas, max(0, size-1)), Template: workerTpl},
 			)
 		} else {
 			if workerTpl == nil {
 				workerTpl = map[string]any{}
 			}
-			templates = append(templates, PodTemplateInfo{PodSetName: "main", Replicas: replicas * size, Template: workerTpl})
+			templates = append(templates, PodTemplateInfo{PodSetName: "main", Replicas: saturatingMulNonNeg(replicas, size), Template: workerTpl})
 		}
 	}
 
@@ -239,7 +250,7 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 			wgHosts := nonnegInt(wg["numOfHosts"], 1)
 			templates = append(templates, PodTemplateInfo{
 				PodSetName: wgName,
-				Replicas:   wgReplicas * wgHosts,
+				Replicas:   saturatingMulNonNeg(wgReplicas, wgHosts),
 				Template:   asNonNilMap(wg["template"]),
 			})
 		}
