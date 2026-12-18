@@ -405,3 +405,50 @@ images:
 		t.Errorf("unexpected PriorityClass manifest")
 	}
 }
+
+func TestParseKueueConfigurationPreservesEmptyAFS(t *testing.T) {
+	parsed, err := ParseKueueConfigurationPayload(map[string]any{
+		"apiVersion":           "config.kueue.x-k8s.io/v1beta2",
+		"kind":                 "Configuration",
+		"admissionFairSharing": map[string]any{},
+	}, "empty-afs")
+	if err != nil {
+		t.Fatalf("ParseKueueConfigurationPayload(empty AFS): %v", err)
+	}
+	if parsed.AFSRaw == nil || len(parsed.AFSRaw) != 0 {
+		t.Fatalf("expected non-nil empty AFSRaw for admissionFairSharing: {}, got %#v", parsed.AFSRaw)
+	}
+	afsCfg, err := ResolveAdmissionFairSharingConfig(ResolveAdmissionFairSharingOptions{
+		ScenarioAFS: parsed.AFSRaw,
+		Speedup:     1.0,
+	})
+	if err != nil {
+		t.Fatalf("ResolveAdmissionFairSharingConfig(empty AFS): %v", err)
+	}
+	if !afsCfg.Enabled {
+		t.Fatalf("expected AFS enabled with Kueue defaults for admissionFairSharing: {}, got disabled")
+	}
+	if len(afsCfg.ToKueueMap()) == 0 {
+		t.Fatalf("expected non-empty ToKueueMap for default-enabled AFS")
+	}
+
+	for _, tc := range []struct {
+		name string
+		doc  map[string]any
+	}{
+		{"null", map[string]any{"apiVersion": "config.kueue.x-k8s.io/v1beta2", "kind": "Configuration", "admissionFairSharing": nil}},
+		{"omitted", map[string]any{"apiVersion": "config.kueue.x-k8s.io/v1beta2", "kind": "Configuration"}},
+	} {
+		p, err := ParseKueueConfigurationPayload(tc.doc, tc.name)
+		if err != nil {
+			t.Fatalf("ParseKueueConfigurationPayload(%s): %v", tc.name, err)
+		}
+		if p.AFSRaw != nil {
+			t.Errorf("%s: expected nil AFSRaw, got %#v", tc.name, p.AFSRaw)
+		}
+		cfg, err := ResolveAdmissionFairSharingConfig(ResolveAdmissionFairSharingOptions{ScenarioAFS: p.AFSRaw, Speedup: 1.0})
+		if err != nil || cfg.Enabled {
+			t.Errorf("%s: expected AFS disabled, got enabled=%v err=%v", tc.name, cfg != nil && cfg.Enabled, err)
+		}
+	}
+}

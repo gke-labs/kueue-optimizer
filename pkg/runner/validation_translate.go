@@ -393,37 +393,67 @@ func formatLWSReplicaName(origOwner, baseName string, rIdx, maxLen int, repAnn m
 	return repName
 }
 
+// MaxLeaderWorkerSetReplicas caps LeaderWorkerSet per-replica expansion so malformed
+// scenario JSON with an unbounded spec.replicas fails cleanly instead of panicking with OOM.
+const MaxLeaderWorkerSetReplicas = 10000
+
+func parseBoundedLWSReplicas(raw any, ns, name string, def int) (int, error) {
+	if raw == nil {
+		return def, nil
+	}
+	if n, ok := parseIntAny(raw); ok {
+		if n > MaxLeaderWorkerSetReplicas {
+			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%d, exceeding maximum supported expansion of %d", ns, name, n, MaxLeaderWorkerSetReplicas)
+		}
+		return max(0, n), nil
+	}
+	if f, ok := schema.AsFloat64(raw); ok && f > float64(MaxLeaderWorkerSetReplicas) {
+		return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%v, exceeding maximum supported expansion of %d", ns, name, raw, MaxLeaderWorkerSetReplicas)
+	}
+	return def, nil
+}
+
 // expandLeaderWorkerSetScheduledItems splits a translated multi-replica LeaderWorkerSet
 // (replicas > 1) into independent per-replica JobSets (each replicas=1, size=S) so Kueue
 // admits and preempts each LWS replica as an independent Workload, matching upstream Kueue LWS semantics.
 // Replica 0 retains sw.Seq; additional replicas allocate unique monotonic Seqs from nextSeq.
-func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string]any, nextSeq *int) []ScheduledWorkflow {
+func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string]any, nextSeq *int) ([]ScheduledWorkflow, error) {
 	if sw.Manifest == nil {
-		return []ScheduledWorkflow{sw}
+		return []ScheduledWorkflow{sw}, nil
 	}
+	origOwner := sw.OwnerName()
 	// Derive replica count from the translated manifest first so it always matches sw.Manifest
 	// even if later Update events mutated inc.RawObj after sw was built.
 	replicas := 0
 	if mSpec := asMap(sw.Manifest["spec"]); mSpec != nil {
 		for _, rawRJ := range asSlice(mSpec["replicatedJobs"]) {
 			if rj := asMap(rawRJ); rj != nil {
-				if r := max(0, asInt(rj["replicas"], 0)); r > replicas {
+				r, err := parseBoundedLWSReplicas(rj["replicas"], sw.Namespace, origOwner, 0)
+				if err != nil {
+					return nil, err
+				}
+				if r > replicas {
 					replicas = r
 				}
 			}
 		}
 	}
-	if replicas <= 0 && rawLWS != nil {
+	if rawLWS != nil {
 		lwsSpec := asMap(rawLWS["spec"])
 		if lwsSpec != nil && lwsSpec["replicas"] != nil {
-			replicas = max(0, asInt(lwsSpec["replicas"], 1))
+			rawReplicas, err := parseBoundedLWSReplicas(lwsSpec["replicas"], sw.Namespace, origOwner, 1)
+			if err != nil {
+				return nil, err
+			}
+			if replicas <= 0 {
+				replicas = rawReplicas
+			}
 		}
 	}
 	if replicas <= 1 {
-		return []ScheduledWorkflow{sw}
+		return []ScheduledWorkflow{sw}, nil
 	}
 
-	origOwner := sw.OwnerName()
 	out := make([]ScheduledWorkflow, 0, replicas)
 	for rIdx := 0; rIdx < replicas; rIdx++ {
 		cp := sw
@@ -464,7 +494,7 @@ func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string
 		cp.Manifest = repManifest
 		out = append(out, cp)
 	}
-	return out
+	return out, nil
 }
 
 // ScaleActiveDeadlineSeconds scales Kubernetes activeDeadlineSeconds by 1/speedup

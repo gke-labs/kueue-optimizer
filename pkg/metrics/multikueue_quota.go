@@ -344,6 +344,10 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 			wFirst = wLiveList[0]
 		}
 		hasSeriesFirst := len(obsTSSorted) > 0
+		var seriesFirst float64
+		if hasSeriesFirst {
+			seriesFirst = obsTSSorted[0]
+		}
 
 		var filledVals []SamplePair
 		for _, gTS := range fleetGrid {
@@ -374,8 +378,13 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 			if _, inLive := wLiveSet[gTS]; inLive {
 				continue
 			}
-			// Only include a worker in the aggregate at grid timestamps gTS >= wFirst.
+			// Carry pre-start quota into grid timestamps gTS < wFirst when the series was
+			// already present before StartEpoch and still present at wFirst, without
+			// backward-filling future samples when preStartVal is absent.
 			if hasWFirst && gTS < wFirst {
+				if item.preStartVal != nil && seriesFirst == wFirst {
+					filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: *item.preStartVal})
+				}
 				continue
 			}
 			prevWIdx := bisectRightFloat(wLiveList, gTS) - 1
@@ -403,10 +412,6 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 		wFirst := wLiveList[0]
 		var filledVals []SamplePair
 		for _, gTS := range fleetGrid {
-			// Do not backward-fill a worker's usage into timestamps earlier than wFirst.
-			if gTS < wFirst {
-				continue
-			}
 			if isWorkerDownAt(item.wName, gTS) {
 				continue
 			}
@@ -415,6 +420,14 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 				continue
 			}
 			if _, inLive := wLiveSet[gTS]; inLive {
+				continue
+			}
+			// Carry pre-start usage into grid timestamps gTS < wFirst when online and no
+			// outage intervened, without backward-filling future samples when preStartVal is absent.
+			if gTS < wFirst {
+				if item.preStartVal != nil && !outageBetween(item.wName, startF, gTS) {
+					filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: *item.preStartVal})
+				}
 				continue
 			}
 			prevWIdx := bisectRightFloat(wLiveList, gTS) - 1

@@ -201,7 +201,11 @@ func partitionAdmittedCandidates(
 					ScaleByWaves:                 foundLate || !hasExplicitAnn,
 				})
 				if cand.Kind == "LeaderWorkerSet" {
-					postT0Items = append(postT0Items, expandLeaderWorkerSetScheduledItems(lateSW, cand.RawObj, &nextPostT0Seq)...)
+					expanded, err := expandLeaderWorkerSetScheduledItems(lateSW, cand.RawObj, &nextPostT0Seq)
+					if err != nil {
+						return nil, nil, nil, err
+					}
+					postT0Items = append(postT0Items, expanded...)
 				} else {
 					postT0Items = append(postT0Items, lateSW)
 				}

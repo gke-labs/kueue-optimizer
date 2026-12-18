@@ -319,3 +319,88 @@ func TestMultiKueueConnectivityStatusAnd5WaveCleanup(t *testing.T) {
 		t.Errorf("5-wave delete order violated: %v", deleteOrder)
 	}
 }
+
+func TestCleanupChamberWaitsForTopologiesAndCohortsFinalizers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var (
+		mu              sync.Mutex
+		topoDeleted     bool
+		cohortDeleted   bool
+		topoPostPolls   int
+		cohortPostPolls int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/topologies/tas-topo"):
+			topoDeleted = true
+			_, _ = w.Write([]byte(`{}`))
+			return
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/cohorts/cohort-a"):
+			cohortDeleted = true
+			_, _ = w.Write([]byte(`{}`))
+			return
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/topologies"):
+			if !topoDeleted {
+				_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"tas-topo"}}]}`))
+				return
+			}
+			topoPostPolls++
+			if topoPostPolls < 2 {
+				_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"tas-topo","deletionTimestamp":"2026-01-01T00:00:00Z"}}]}`))
+				return
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/cohorts"):
+			if !cohortDeleted {
+				_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"cohort-a"}}]}`))
+				return
+			}
+			cohortPostPolls++
+			if cohortPostPolls < 2 {
+				_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"cohort-a","deletionTimestamp":"2026-01-01T00:00:00Z"}}]}`))
+				return
+			}
+		}
+		if r.Method == http.MethodDelete {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer srv.Close()
+
+	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace:  "chamber-cleanup-finalizers",
+		WorkloadNamespace: "default",
+		ChamberClient:     cc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	if err := CleanupChamberKueueResourcesViaAPI(ctx, mgr, CleanupChamberKueueResourcesOptions{
+		WorkloadNamespace: "default",
+		DeleteAllQueues:   true,
+		WaitTimeout:       5 * time.Second,
+	}); err != nil {
+		t.Fatalf("CleanupChamberKueueResourcesViaAPI: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !topoDeleted || topoPostPolls < 2 {
+		t.Errorf("expected cleanup to delete Topology and poll until empty: deleted=%v postPolls=%d", topoDeleted, topoPostPolls)
+	}
+	if !cohortDeleted || cohortPostPolls < 2 {
+		t.Errorf("expected cleanup to delete Cohort and poll until empty: deleted=%v postPolls=%d", cohortDeleted, cohortPostPolls)
+	}
+}

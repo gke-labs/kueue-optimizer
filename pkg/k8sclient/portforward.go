@@ -38,6 +38,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
+	streamhttp "k8s.io/streaming/pkg/httpstream"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -313,7 +314,10 @@ func (b *lockedBuffer) String() string {
 }
 
 func shouldFallbackToSPDY(err error) bool {
-	return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
+	// client-go's WebSocket round-tripper returns error types from k8s.io/streaming/pkg/httpstream,
+	// while legacy callers/dialers may wrap k8s.io/apimachinery/pkg/util/httpstream types.
+	return streamhttp.IsUpgradeFailure(err) || streamhttp.IsHTTPSProxyError(err) ||
+		httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
 }
 
 const defaultPortForwardDialTimeout = 15 * time.Second

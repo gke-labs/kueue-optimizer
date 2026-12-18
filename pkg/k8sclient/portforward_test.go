@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -33,6 +35,8 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/portforward"
+	"k8s.io/client-go/tools/remotecommand"
+	streamhttp "k8s.io/streaming/pkg/httpstream"
 )
 
 type fakePortForwarder struct {
@@ -374,11 +378,70 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 	if _, err := newRemoteCommandExecutor(cfg, u); err != nil {
 		t.Fatalf("newRemoteCommandExecutor: %v", err)
 	}
+	if !shouldFallbackToSPDY(&streamhttp.UpgradeFailureError{Cause: errors.New("403")}) {
+		t.Fatal("expected shouldFallbackToSPDY to return true for k8s.io/streaming UpgradeFailureError")
+	}
 	if !shouldFallbackToSPDY(&httpstream.UpgradeFailureError{Cause: errors.New("403")}) {
-		t.Fatal("expected shouldFallbackToSPDY to return true for UpgradeFailureError")
+		t.Fatal("expected shouldFallbackToSPDY to return true for apimachinery UpgradeFailureError")
 	}
 	if shouldFallbackToSPDY(errors.New("unrelated")) {
 		t.Fatal("expected shouldFallbackToSPDY to return false for unrelated error")
+	}
+
+	// Real HTTP server rejecting WebSocket upgrades must trigger SPDY fallback for both
+	// newPortForwardDialer and newRemoteCommandExecutor (client-go emits streaming httpstream errors).
+	var (
+		reqMu     sync.Mutex
+		reqProtos []string
+	)
+	wsRejectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqMu.Lock()
+		reqProtos = append(reqProtos, r.Method+":"+r.Header.Get("Upgrade"))
+		reqMu.Unlock()
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			http.Error(w, "websocket upgrade disabled", http.StatusForbidden)
+			return
+		}
+		http.Error(w, "spdy reached", http.StatusTeapot)
+	}))
+	defer wsRejectSrv.Close()
+	wsRejectCfg := &rest.Config{Host: wsRejectSrv.URL, Timeout: 2 * time.Second}
+	pfURL, err := url.Parse(wsRejectSrv.URL + "/api/v1/namespaces/ch/pods/p/portforward")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fbDialer, err := newPortForwardDialer(wsRejectCfg, pfURL)
+	if err != nil {
+		t.Fatalf("newPortForwardDialer(wsReject): %v", err)
+	}
+	if conn, _, dErr := fbDialer.Dial("portforward.k8s.io"); dErr == nil {
+		_ = conn.Close()
+		t.Fatal("expected port-forward fallback dial to return error from rejected SPDY endpoint")
+	}
+	reqMu.Lock()
+	gotPF := append([]string(nil), reqProtos...)
+	reqProtos = nil
+	reqMu.Unlock()
+	if len(gotPF) != 2 || !strings.EqualFold(gotPF[0], "GET:websocket") || !strings.HasPrefix(strings.ToUpper(gotPF[1]), "POST:SPDY/") {
+		t.Fatalf("port-forward WebSocket rejection did not fall back to SPDY: saw requests %v", gotPF)
+	}
+
+	execURL, err := url.Parse(wsRejectSrv.URL + "/api/v1/namespaces/ch/pods/p/exec?command=true&stdout=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fbExec, err := newRemoteCommandExecutor(wsRejectCfg, execURL)
+	if err != nil {
+		t.Fatalf("newRemoteCommandExecutor(wsReject): %v", err)
+	}
+	if sErr := fbExec.StreamWithContext(context.Background(), remotecommand.StreamOptions{Stdout: io.Discard}); sErr == nil {
+		t.Fatal("expected exec fallback stream to return error from rejected SPDY endpoint")
+	}
+	reqMu.Lock()
+	gotExec := append([]string(nil), reqProtos...)
+	reqMu.Unlock()
+	if len(gotExec) != 2 || !strings.EqualFold(gotExec[0], "GET:websocket") || !strings.HasPrefix(strings.ToUpper(gotExec[1]), "POST:SPDY/") {
+		t.Fatalf("exec WebSocket rejection did not fall back to SPDY: saw requests %v", gotExec)
 	}
 
 	// Hanging HTTP upgrade handshake must be bounded by restCfg.Timeout without hanging indefinitely.

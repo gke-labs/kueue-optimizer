@@ -256,12 +256,20 @@ func materializeInitialWorkloadsForCandidate(
 		lwsSpec := asMap(cand.RawObj["spec"])
 		replicas := 1
 		if lwsSpec != nil && lwsSpec["replicas"] != nil {
-			replicas = max(0, asInt(lwsSpec["replicas"], 1))
+			var err error
+			replicas, err = parseBoundedLWSReplicas(lwsSpec["replicas"], cand.Namespace, cand.Name, 1)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if replicas > 1 {
 			var repResubs []ScheduledWorkflow
 			if resubmitItem != nil {
-				repResubs = expandLeaderWorkerSetScheduledItems(*resubmitItem, cand.RawObj, nextResubSeq)
+				var err error
+				repResubs, err = expandLeaderWorkerSetScheduledItems(*resubmitItem, cand.RawObj, nextResubSeq)
+				if err != nil {
+					return nil, err
+				}
 			}
 			podsByReplica := make([][]schema.InitialPodEntry, replicas)
 			var unassigned []schema.InitialPodEntry

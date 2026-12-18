@@ -492,20 +492,21 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 
 	// Wave 5: Delete ResourceFlavors, TAS/scheduling prereqs, and optional workload Namespace.
 	if opts.DeleteAllQueues {
-		rfPath := api + "/resourceflavors"
-		n, err := deleteAllByName(ctx, cc, rfPath, waitTimeout)
-		recordErr(err)
-		if n > 0 {
-			WaitCollectionEmpty(ctx, cc, rfPath, nil, min(waitTimeout, 10*time.Second), "ResourceFlavors", mgr.ChamberNamespace)
-		}
-		for _, listPath := range []string{
-			api + "/topologies",
-			api + "/cohorts",
-			api + "/workloadpriorityclasses",
-			"/apis/node.k8s.io/v1/runtimeclasses",
+		for _, col := range []struct {
+			path  string
+			label string
+		}{
+			{api + "/resourceflavors", "ResourceFlavors"},
+			{api + "/topologies", "Topologies"},
+			{api + "/cohorts", "Cohorts"},
+			{api + "/workloadpriorityclasses", ""},
+			{"/apis/node.k8s.io/v1/runtimeclasses", ""},
 		} {
-			_, lErr := deleteAllByName(ctx, cc, listPath, waitTimeout)
+			n, lErr := deleteAllByName(ctx, cc, col.path, waitTimeout)
 			recordErr(lErr)
+			if n > 0 && col.label != "" {
+				WaitCollectionEmpty(ctx, cc, col.path, nil, min(waitTimeout, 10*time.Second), col.label, mgr.ChamberNamespace)
+			}
 		}
 		const pcPath = "/apis/scheduling.k8s.io/v1/priorityclasses"
 		_, pcErr := deleteCollectionByPath(ctx, cc, pcPath, waitTimeout, func(o map[string]any) string {

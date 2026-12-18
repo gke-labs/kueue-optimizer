@@ -159,6 +159,43 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 	}
 	defer joinOutages()
 
+	finalizeOutageReport := func() *MultiKueueOutageReport {
+		// Cancel and join all background outage goroutines BEFORE building immutable snapshots
+		// so callers can read OutageReport and mirrored maps with zero race risk.
+		joinOutages()
+		report := s.health.Report()
+		if opts.OfflineWorkers != nil {
+			clear(opts.OfflineWorkers)
+			maps.Copy(opts.OfflineWorkers, report.OfflineWorkers)
+		}
+		if opts.UnreachableWorkers != nil {
+			clear(opts.UnreachableWorkers)
+			maps.Copy(opts.UnreachableWorkers, report.UnreachableWorkers)
+		}
+		if opts.WorkerOutageEpochs != nil {
+			clear(opts.WorkerOutageEpochs)
+			maps.Copy(opts.WorkerOutageEpochs, report.WorkerOutageEpochs)
+		}
+		if opts.WorkerOutageIntervals != nil {
+			clear(opts.WorkerOutageIntervals)
+			maps.Copy(opts.WorkerOutageIntervals, report.WorkerOutageIntervals)
+		}
+		if opts.CachedSnapshots != nil {
+			clear(opts.CachedSnapshots)
+			maps.Copy(opts.CachedSnapshots, report.CachedSnapshots)
+		}
+		return report
+	}
+	failResult := func(err error) (ReplayResult, map[string][]map[string]any, error) {
+		return ReplayResult{
+			StartEpoch:     s.startEpoch,
+			EndEpoch:       float64(time.Now().UnixNano()) / 1e9,
+			SubmittedCount: s.submittedCount,
+			TotalPods:      s.totalPodsSubmitted,
+			OutageReport:   finalizeOutageReport(),
+		}, nil, err
+	}
+
 	sigGuard := newReplaySignalGuard(ctx, func(sigNum int, _ bool) {
 		s.stateMu.Lock()
 		s.stopRequested = true
@@ -202,7 +239,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			if isGracefulInterrupt(oErr) {
 				break
 			}
-			return ReplayResult{}, nil, oErr
+			return failResult(oErr)
 		}
 		wallElapsed := time.Since(s.t0Start).Seconds()
 		if s.hasWallCap() && wallElapsed >= *s.maxRunSeconds {
@@ -210,7 +247,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 				if isGracefulInterrupt(err) {
 					break
 				}
-				return ReplayResult{}, nil, err
+				return failResult(err)
 			}
 			s.printStatus(ctx, "run duration reached")
 			s.stopReason = StopReasonDurationReached
@@ -229,7 +266,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 						interrupted = true
 						break
 					}
-					return ReplayResult{}, nil, err
+					return failResult(err)
 				}
 				if resched != nil {
 					deferredInfra = append(deferredInfra, mkHeapEntry[ScheduledInfraEvent]{TargetWallOffsetSec: resched.TargetWallOffsetSec, ClusterKey: ent.ClusterKey, Seq: ent.Seq, Event: *resched})
@@ -253,7 +290,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			if isGracefulInterrupt(err) {
 				break
 			}
-			return ReplayResult{}, nil, err
+			return failResult(err)
 		}
 		if drainedDef {
 			continue
@@ -278,7 +315,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 						interrupted = true
 						break
 					}
-					return ReplayResult{}, nil, err
+					return failResult(err)
 				}
 				ranDel = true
 				break
@@ -337,7 +374,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 						interruptedCreate = true
 						break
 					}
-					return ReplayResult{}, nil, err
+					return failResult(err)
 				}
 				ranCreate = true
 			}
@@ -367,7 +404,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 				if isGracefulInterrupt(err) {
 					break
 				}
-				return ReplayResult{}, nil, err
+				return failResult(err)
 			}
 			if dueStatus {
 				s.printStatus(ctx, "")
@@ -452,31 +489,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		sigGuard.Sleep(sleepDur)
 	}
 
-	// Cancel and join all background outage goroutines BEFORE building immutable snapshots
-	// so callers can read OutageReport and nodeTimelines with zero race risk.
-	joinOutages()
-
-	report := s.health.Report()
-	if opts.OfflineWorkers != nil {
-		clear(opts.OfflineWorkers)
-		maps.Copy(opts.OfflineWorkers, report.OfflineWorkers)
-	}
-	if opts.UnreachableWorkers != nil {
-		clear(opts.UnreachableWorkers)
-		maps.Copy(opts.UnreachableWorkers, report.UnreachableWorkers)
-	}
-	if opts.WorkerOutageEpochs != nil {
-		clear(opts.WorkerOutageEpochs)
-		maps.Copy(opts.WorkerOutageEpochs, report.WorkerOutageEpochs)
-	}
-	if opts.WorkerOutageIntervals != nil {
-		clear(opts.WorkerOutageIntervals)
-		maps.Copy(opts.WorkerOutageIntervals, report.WorkerOutageIntervals)
-	}
-	if opts.CachedSnapshots != nil {
-		clear(opts.CachedSnapshots)
-		maps.Copy(opts.CachedSnapshots, report.CachedSnapshots)
-	}
+	report := finalizeOutageReport()
 
 	timelinesCopy := make(map[string][]map[string]any, len(s.nodeTimelines))
 	for k, tl := range s.nodeTimelines {

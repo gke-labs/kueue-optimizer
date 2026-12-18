@@ -373,14 +373,16 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 			Out:                       out,
 			ErrOut:                    errOut,
 		})
+		// Record partial OutageReport even on replay error so --no-cleanup still restores offline workers.
+		if replayResult.OutageReport != nil {
+			outageReport = replayResult.OutageReport
+		} else if outageReport == nil {
+			outageReport = &MultiKueueOutageReport{}
+		}
 		if err != nil {
 			return err
 		}
 		replayCompletedCleanly = !replayResult.Interrupted()
-		outageReport = replayResult.OutageReport
-		if outageReport == nil {
-			outageReport = &MultiKueueOutageReport{}
-		}
 		if opts.MetricsReport && !replayResult.Interrupted() {
 			endSnapshots = chamber.CaptureFederationEndSnapshots(
 				ctx, federation, replayResult.EndEpoch,

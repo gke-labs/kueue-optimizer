@@ -116,9 +116,8 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 		}); err != nil {
 			return nil, err
 		}
-		if len(m) > 0 {
-			afsRaw = schema.DeepCopyMap(m)
-		}
+		// Preserve an explicit empty admissionFairSharing: {} mapping (non-nil) so AFS stays enabled with Kueue defaults.
+		afsRaw = schema.DeepCopyMap(m)
 	}
 
 	fgParsed := make(map[string]bool)

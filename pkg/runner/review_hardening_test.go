@@ -402,7 +402,10 @@ func TestPass3LWSLongNameCollisionPostT0FastDeletionAndJobParallelism(t *testing
 		Manifest:   sanitized,
 	}
 	nextSeq := 2
-	expanded := expandLeaderWorkerSetScheduledItems(sw, rawLWS, &nextSeq)
+	expanded, err := expandLeaderWorkerSetScheduledItems(sw, rawLWS, &nextSeq)
+	if err != nil {
+		t.Fatalf("expandLeaderWorkerSetScheduledItems: %v", err)
+	}
 	if len(expanded) != 3 {
 		t.Fatalf("expected 3 expanded replicas, got %d", len(expanded))
 	}
@@ -990,7 +993,10 @@ func TestPass5RunnerFixes(t *testing.T) {
 		Manifest:   translatedJS,
 	}
 	nextSeq := 2
-	expanded := expandLeaderWorkerSetScheduledItems(sw, lwsLongRaw, &nextSeq)
+	expanded, err := expandLeaderWorkerSetScheduledItems(sw, lwsLongRaw, &nextSeq)
+	if err != nil {
+		t.Fatalf("expandLeaderWorkerSetScheduledItems: %v", err)
+	}
 	if len(expanded) != 2 {
 		t.Fatalf("expected 2 expanded LWS replicas, got %d", len(expanded))
 	}
@@ -1022,13 +1028,15 @@ func TestPass5RunnerFixes(t *testing.T) {
 		FromWorkflowsJSON: true,
 		FirstSeenEpoch:    t0,
 	}
-	// r0 already has scraped leader(cpu=1) + worker(cpu=2) WITHOUT podSetName;
-	// unassigned synthesized pods HAVE podSetName="leader"/"worker".
+	// r0 has a scraped leader(cpu=1) and r1 has a scraped worker(cpu=2), both WITHOUT podSetName;
+	// unassigned synthesized pods HAVE podSetName="leader"/"worker" and use "resourceRequest"
+	// (the field read by extractPodResourceRequests). Without profile matching, synth-leader
+	// would land on r0 (giving r0 two cpu=1 pods and r1 two cpu=2 pods).
 	candPods := []schema.InitialPodEntry{
-		{Namespace: "default", PodName: lwsLong + "-0", Payload: map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "0"}, "requests": map[string]any{"cpu": "1"}}},
-		{Namespace: "default", PodName: lwsLong + "-0-1", Payload: map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "0"}, "requests": map[string]any{"cpu": "2"}}},
-		{Namespace: "default", PodName: "synth-leader", Payload: map[string]any{"podSetName": "leader", "requests": map[string]any{"cpu": "1"}}},
-		{Namespace: "default", PodName: "synth-worker", Payload: map[string]any{"podSetName": "worker", "requests": map[string]any{"cpu": "2"}}},
+		{Namespace: "default", PodName: lwsLong + "-0", Payload: map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "0"}, "resourceRequest": map[string]any{"cpu": "1"}}},
+		{Namespace: "default", PodName: lwsLong + "-1-1", Payload: map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "1"}, "resourceRequest": map[string]any{"cpu": "2"}}},
+		{Namespace: "default", PodName: "synth-leader", Payload: map[string]any{"podSetName": "leader", "resourceRequest": map[string]any{"cpu": "1"}}},
+		{Namespace: "default", PodName: "synth-worker", Payload: map[string]any{"podSetName": "worker", "resourceRequest": map[string]any{"cpu": "2"}}},
 	}
 	nextResub := 10
 	iwls, err := materializeInitialWorkloadsForCandidate(
@@ -1054,6 +1062,13 @@ func TestPass5RunnerFixes(t *testing.T) {
 		}
 		if len(iwl.Pods) != 2 {
 			t.Errorf("replica %d got %d pods (imbalanced partial-scrape podSetName/profile mismatch), want 2", i, len(iwl.Pods))
+		}
+		cpuCounts := map[string]int{}
+		for _, p := range iwl.Pods {
+			cpuCounts[p.ResourceRequest["cpu"]]++
+		}
+		if cpuCounts["1"] != 1 || cpuCounts["2"] != 1 {
+			t.Errorf("replica %d resource profile counts = %v, want 1x cpu=1 and 1x cpu=2", i, cpuCounts)
 		}
 		if iwl.RawParentManifest == nil {
 			t.Fatalf("replica %d missing RawParentManifest", i)
@@ -1374,14 +1389,16 @@ func TestPass6RunnerFixes(t *testing.T) {
 	}
 	swDrift := []ScheduledWorkflow{
 		{Namespace: "default", ObjectKind: "Job", Name: "drift-job", LocalQueueName: "lq-main", CreationEpoch: ceWF, PodCount: 1, IndexedFromExecutionTime: true, ExecutionDurationSec: 50, Manifest: map[string]any{"kind": "Job"}},
-		{Namespace: "default", ObjectKind: "Job", Name: "missing-job", LocalQueueName: "lq-main", CreationEpoch: 1500, PodCount: 1, IndexedFromExecutionTime: false, ExecutionDurationSec: 5, Manifest: map[string]any{"kind": "Job", "metadata": map[string]any{}}},
+		// Use an unindexed queue so missing-job falls through to globalDurs (where durDup=999.0 would leak if 2.0s tolerance regressed to 0.5s).
+		{Namespace: "default", ObjectKind: "Job", Name: "missing-job", LocalQueueName: "lq-unseen", CreationEpoch: 1500, PodCount: 1, IndexedFromExecutionTime: false, ExecutionDurationSec: 5, Manifest: map[string]any{"kind": "Job", "metadata": map[string]any{}}},
 	}
 	_, impCnt, err := applyMissingDurationPolicy(swDrift, execIdxDrift, "impute", 5, 1.0, 0.1, nil, nil, "")
 	if err != nil || impCnt != 1 {
 		t.Fatalf("applyMissingDurationPolicy(2s drift) = (%d, %v)", impCnt, err)
 	}
-	if swDrift[1].ExecutionDurationSec != 50.0 {
-		t.Errorf("1.2s CreationEpoch drift double-counted execIndex entry into imputation: got %v, want 50.0", swDrift[1].ExecutionDurationSec)
+	// With durDup deduplicated, globalDurs is [50, 20] -> median 35.0 (if leaked, [20, 50, 999] -> 50.0).
+	if swDrift[1].ExecutionDurationSec != 35.0 {
+		t.Errorf("1.2s CreationEpoch drift double-counted execIndex entry into imputation: got %v, want 35.0", swDrift[1].ExecutionDurationSec)
 	}
 
 	// 4. (Item #16) matchInitialPodsToCandidates under --workload-namespace looks up execIndex.ByWorkloadName
@@ -1449,5 +1466,264 @@ func TestPass6RunnerFixes(t *testing.T) {
 	oConflictWaitArgv.RawArgv = []string{"--cleanup-after", "--no-watch"}
 	if err := ValidateTestrunnerFlags(oConflictWaitArgv, false); err == nil {
 		t.Errorf("ValidateTestrunnerFlags accepted --cleanup-after + --no-watch via RawArgv")
+	}
+}
+
+func TestMultiKueueReplayErrorPreservesOutageReportForRestore(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var (
+		scaleMu       sync.Mutex
+		scaleHistory  []int32
+		scaledDownCh  = make(chan struct{})
+		scaledDownPin sync.Once
+	)
+	hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/deployments/kwok-kube-apiserver") {
+			body, _ := io.ReadAll(r.Body)
+			var patch struct {
+				Spec struct {
+					Replicas int32 `json:"replicas"`
+				} `json:"spec"`
+			}
+			_ = json.Unmarshal(body, &patch)
+			scaleMu.Lock()
+			scaleHistory = append(scaleHistory, patch.Spec.Replicas)
+			scaleMu.Unlock()
+			if patch.Spec.Replicas == 0 {
+				scaledDownPin.Do(func() { close(scaledDownCh) })
+			}
+			_, _ = fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"kwok-kube-apiserver"},"spec":{"replicas":%d}}`, patch.Spec.Replicas)
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods") {
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"PodList","items":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer hostSrv.Close()
+
+	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/clusterqueues") {
+			// Wait until worker w1 has been scaled down to 0 before failing the next infra event.
+			select {
+			case <-scaledDownCh:
+			case <-ctx.Done():
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":403,"message":"simulated replay failure"}`))
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/clusterqueues/cq-fail") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":404,"reason":"NotFound"}`))
+			return
+		}
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"items":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mgrSrv.Close()
+
+	hostClient, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: hostSrv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrCC, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: mgrSrv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgrCC.Close()
+
+	mgrCM, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "chamber-mk-mgr-err",
+		ChamberClient:    mgrCC,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgrCM.Close()
+
+	w1CM, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "chamber-mk-w1-err",
+		HostClient:       hostClient,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w1CM.Close()
+
+	fed := &chamber.MultiKueueFederation{
+		Manager: mgrCM,
+		Workers: map[string]*chamber.ChamberManager{"w1": w1CM},
+		Topology: &chamber.MultiKueueTopology{
+			ManagerNamespace: "chamber-mk-mgr-err",
+			Workers:          []chamber.WorkerChamberSpec{{ClusterName: "w1", ChamberNamespace: "chamber-mk-w1-err"}},
+		},
+	}
+	mkBundle := &MultiKueueScenarioBundle{
+		Management: &ScenarioBundle{
+			WorkloadNamespaces: []string{"default"},
+			ScheduledInfraEvents: []ScheduledInfraEvent{
+				{
+					TargetWallOffsetSec: 0.0,
+					Seq:                 1,
+					EventType:           "Update",
+					ObjectKind:          "MultiKueueCluster",
+					Name:                "w1",
+					Manifest: map[string]any{
+						"apiVersion": "kueue.x-k8s.io/v1beta2",
+						"kind":       "MultiKueueCluster",
+						"metadata": map[string]any{
+							"name":        "w1",
+							"annotations": map[string]any{ClusterOutageAnnotation: "true"},
+						},
+					},
+				},
+				{
+					TargetWallOffsetSec: 0.02,
+					Seq:                 2,
+					EventType:           "New",
+					ObjectKind:          "ClusterQueue",
+					Name:                "cq-fail",
+					Manifest: map[string]any{
+						"apiVersion": "kueue.x-k8s.io/v1beta2",
+						"kind":       "ClusterQueue",
+						"metadata":   map[string]any{"name": "cq-fail"},
+					},
+				},
+			},
+		},
+		Workers: map[string]*MultiKueueWorkerBundle{
+			"w1": {ClusterName: "w1", Bundle: &ScenarioBundle{WorkloadNamespaces: []string{"default"}}},
+		},
+		WorkerOrder: []string{"w1"},
+		Topology:    fed.Topology,
+	}
+
+	mirroredOffline := map[string]bool{}
+	res, _, replayErr := RunMultiKueueScenarioReplay(ctx, fed, mkBundle, MultiKueueReplayOptions{
+		StatusIntervalSec: 5.0,
+		WaitForCompletion: true,
+		OfflineWorkers:    mirroredOffline,
+		Speedup:           1.0,
+		EnableWatchCache:  false,
+		Out:               &bytes.Buffer{},
+		ErrOut:            &bytes.Buffer{},
+	})
+	if replayErr == nil {
+		t.Fatalf("expected replay error from simulated 403 ClusterQueue create")
+	}
+	if res.OutageReport == nil || !res.OutageReport.OfflineWorkers["w1"] {
+		t.Fatalf("expected partial OutageReport to retain offline worker w1 on replay error, got %+v", res.OutageReport)
+	}
+	if !mirroredOffline["w1"] {
+		t.Errorf("expected opts.OfflineWorkers to be mirrored with w1 on replay error, got %+v", mirroredOffline)
+	}
+
+	restoreSimulatedOutageWorkers(ctx, fed, res.OutageReport.OfflineWorkers, &bytes.Buffer{}, &bytes.Buffer{})
+	scaleMu.Lock()
+	gotScales := append([]int32(nil), scaleHistory...)
+	scaleMu.Unlock()
+	if len(gotScales) != 2 || gotScales[0] != 0 || gotScales[1] != 1 {
+		t.Fatalf("expected w1 kwok-kube-apiserver scale sequence [0, 1], got %v", gotScales)
+	}
+}
+
+func TestLeaderWorkerSetReplicaBoundRejectsOversized(t *testing.T) {
+	for _, rawRep := range []any{MaxLeaderWorkerSetReplicas + 1, 1_000_000_000, float64(1e20)} {
+		rawLWS := map[string]any{
+			"apiVersion": "leaderworkerset.x-k8s.io/v1",
+			"kind":       "LeaderWorkerSet",
+			"metadata":   map[string]any{"name": "huge-lws", "namespace": "default"},
+			"spec": map[string]any{
+				"replicas": rawRep,
+				"leaderWorkerTemplate": map[string]any{
+					"size":           1,
+					"workerTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "w", "image": "pause"}}}},
+				},
+			},
+		}
+		sw := ScheduledWorkflow{
+			Seq:        1,
+			ObjectKind: "LeaderWorkerSet",
+			Name:       "huge-lws",
+			Namespace:  "default",
+			Manifest: map[string]any{
+				"apiVersion": "jobset.x-k8s.io/v1alpha2",
+				"kind":       "JobSet",
+				"metadata":   map[string]any{"name": "huge-lws", "namespace": "default"},
+				"spec":       map[string]any{"replicatedJobs": []any{map[string]any{"name": "worker", "replicas": 1}}},
+			},
+		}
+		nextSeq := 2
+		if _, err := expandLeaderWorkerSetScheduledItems(sw, rawLWS, &nextSeq); err == nil {
+			t.Errorf("expandLeaderWorkerSetScheduledItems accepted oversized replicas=%v", rawRep)
+		}
+		if _, err := materializeInitialWorkloadsForCandidate(
+			&admittedInitialCandidate{Namespace: "default", Kind: "LeaderWorkerSet", Name: "huge-lws", RawObj: rawLWS},
+			nil, 0, &nextSeq, "lq-a", "cq-a", &parsedInfra{},
+			map[string]map[string]bool{}, map[string]map[string]bool{},
+			"2026-01-01T00:00:00Z", nil, initialBuildOptions{},
+		); err == nil {
+			t.Errorf("materializeInitialWorkloadsForCandidate accepted oversized replicas=%v", rawRep)
+		}
+	}
+
+	// End-to-end LoadScenarioBundle (used by --dry-run) must reject oversized LWS spec.replicas without panicking.
+	scDir := t.TempDir()
+	writeJSONLFile(t, filepath.Join(scDir, "infra.json"), []any{
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "v1", "kind": "Node", "metadata": map[string]any{"name": "n1"},
+			"status": map[string]any{"capacity": map[string]any{"cpu": "4", "memory": "8Gi"}, "allocatable": map[string]any{"cpu": "4", "memory": "8Gi"}},
+		}},
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ResourceFlavor", "metadata": map[string]any{"name": "default-flavor"},
+		}},
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": map[string]any{"name": "cq-a"},
+			"spec": map[string]any{"resourceGroups": []any{map[string]any{"coveredResources": []any{"cpu"}, "flavors": []any{map[string]any{"name": "default-flavor", "resources": []any{map[string]any{"name": "cpu", "nominalQuota": "4"}}}}}}},
+		}},
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "LocalQueue", "metadata": map[string]any{"name": "lq-a", "namespace": "default"},
+			"spec": map[string]any{"clusterQueue": "cq-a"},
+		}},
+	})
+	writeJSONLFile(t, filepath.Join(scDir, "workflows.json"), []any{
+		map[string]any{
+			"timestamp":     "2026-01-01T00:00:10Z",
+			"eventType":     "New",
+			"workloadState": "NotAdmitted",
+			"payload": map[string]any{
+				"objectKind": "LeaderWorkerSet",
+				"name":       "huge-lws",
+				"namespace":  "default",
+				"object": map[string]any{
+					"apiVersion": "leaderworkerset.x-k8s.io/v1",
+					"kind":       "LeaderWorkerSet",
+					"metadata":   map[string]any{"name": "huge-lws", "namespace": "default", "labels": map[string]any{"kueue.x-k8s.io/queue-name": "lq-a"}},
+					"spec": map[string]any{
+						"replicas": 1_000_000_000,
+						"leaderWorkerTemplate": map[string]any{
+							"size":           1,
+							"workerTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "w", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}}},
+						},
+					},
+				},
+			},
+		},
+	})
+	if _, err := LoadScenarioBundle(LoadScenarioOptions{ScenarioDir: scDir, Speedup: 1.0, MissingDurationPolicy: "fallback", DefaultExecSec: 10}); err == nil {
+		t.Fatalf("LoadScenarioBundle accepted LeaderWorkerSet with replicas=1_000_000_000")
 	}
 }

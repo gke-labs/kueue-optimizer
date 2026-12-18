@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -363,6 +364,122 @@ func TestMultiKueueQuotaNoBackwardFillBeforeWorkerFirstSample(t *testing.T) {
 	}
 	if !foundW2 || !foundFleet {
 		t.Fatalf("missing expected rows: %+v", rows)
+	}
+}
+
+func TestMultiKueueQuotaPreStartValBeforeWorkerFirstSample(t *testing.T) {
+	// worker-01 starts at t=100 (10/16 at 100, 110, 120).
+	// worker-02's first in-window scrape is wFirst=110 (staggered scrape), with pre-start
+	// samples at t=95 (usage=8, quota=16). Both static quota and usage MUST carry preStartVal
+	// into t=100 so Worker Fleet Total (All) is not understated (32 nominal quota, not 26.67).
+	bundle := &MultiKueueMetricsBundle{
+		StartEpoch: 100,
+		EndEpoch:   120,
+		Step:       10,
+		Workers: map[string]*ChamberMetricsPayload{
+			"worker-01": {
+				Name:      "worker-01",
+				Namespace: "mk-w1",
+				RangeByName: map[string][]Series{
+					"kueue_cluster_queue_nominal_quota": {
+						{Metric: map[string]string{"cluster_queue": "cq", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "16"}, {110, "16"}, {120, "16"}}},
+					},
+					"kueue_cluster_queue_resource_usage": {
+						{Metric: map[string]string{"cluster_queue": "cq", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "8"}, {110, "8"}, {120, "8"}}},
+					},
+				},
+			},
+			"worker-02": {
+				Name:      "worker-02",
+				Namespace: "mk-w2",
+				RangeByName: map[string][]Series{
+					"kueue_cluster_queue_nominal_quota": {
+						{Metric: map[string]string{"cluster_queue": "cq", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{95, "16"}, {110, "16"}, {120, "16"}}},
+						// Recreated CQ with pre-start sample but absent at wFirst=110 (seriesFirst=120) must NOT fill at t=100.
+						{Metric: map[string]string{"cluster_queue": "cq-recreated", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{95, "4"}, {120, "4"}}},
+					},
+					"kueue_cluster_queue_resource_usage": {
+						{Metric: map[string]string{"cluster_queue": "cq", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{95, "8"}, {110, "8"}, {120, "8"}}},
+					},
+				},
+			},
+		},
+	}
+
+	merged := mergeWorkerQuotaSeries(bundle)
+	findSeries := func(metric, cq string) []SamplePair {
+		for _, s := range merged[metric] {
+			if s.Metric["cluster_queue"] == cq {
+				return s.Values
+			}
+		}
+		return nil
+	}
+	wantFull16 := []SamplePair{{100, "16"}, {110, "16"}, {120, "16"}}
+	wantFull8 := []SamplePair{{100, "8"}, {110, "8"}, {120, "8"}}
+	if got := findSeries("kueue_cluster_queue_nominal_quota", "worker-02/cq"); fmt.Sprint(got) != fmt.Sprint(wantFull16) {
+		t.Errorf("worker-02/cq nominal quota = %v, want %v", got, wantFull16)
+	}
+	if got := findSeries("kueue_cluster_queue_resource_usage", "worker-02/cq"); fmt.Sprint(got) != fmt.Sprint(wantFull8) {
+		t.Errorf("worker-02/cq usage = %v, want %v", got, wantFull8)
+	}
+	wantRecreated := []SamplePair{{120, "4"}}
+	if got := findSeries("kueue_cluster_queue_nominal_quota", "worker-02/cq-recreated"); fmt.Sprint(got) != fmt.Sprint(wantRecreated) {
+		t.Errorf("worker-02/cq-recreated nominal quota = %v, want %v (must not fill when seriesFirst > wFirst)", got, wantRecreated)
+	}
+
+	// Usage preStartVal must NOT be emitted when the worker is down at gTS or had an outage in [StartEpoch, gTS).
+	upAt := 105.0
+	outageBundle := &MultiKueueMetricsBundle{
+		StartEpoch: 100,
+		EndEpoch:   120,
+		Step:       5,
+		WorkerOutageIntervals: map[string][]OutageInterval{
+			"worker-02": {{DownAt: 100, UpAt: &upAt}},
+		},
+		Workers: map[string]*ChamberMetricsPayload{
+			"worker-01": {
+				Name:      "worker-01",
+				Namespace: "mk-w1",
+				RangeByName: map[string][]Series{
+					"kueue_cluster_queue_nominal_quota": {
+						{Metric: map[string]string{"cluster_queue": "cq", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "16"}, {105, "16"}, {110, "16"}, {120, "16"}}},
+					},
+				},
+			},
+			"worker-02": {
+				Name:      "worker-02",
+				Namespace: "mk-w2",
+				RangeByName: map[string][]Series{
+					"kueue_cluster_queue_nominal_quota": {
+						{Metric: map[string]string{"cluster_queue": "cq", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{95, "16"}, {110, "16"}, {120, "16"}}},
+					},
+					"kueue_cluster_queue_resource_usage": {
+						{Metric: map[string]string{"cluster_queue": "cq", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{95, "8"}, {110, "8"}, {120, "8"}}},
+					},
+				},
+			},
+		},
+	}
+	mergedOutage := mergeWorkerQuotaSeries(outageBundle)
+	var gotQuota, gotUsage []SamplePair
+	for _, s := range mergedOutage["kueue_cluster_queue_nominal_quota"] {
+		if s.Metric["cluster_queue"] == "worker-02/cq" {
+			gotQuota = s.Values
+		}
+	}
+	for _, s := range mergedOutage["kueue_cluster_queue_resource_usage"] {
+		if s.Metric["cluster_queue"] == "worker-02/cq" {
+			gotUsage = s.Values
+		}
+	}
+	wantQuotaOutage := []SamplePair{{100, "16"}, {105, "16"}, {110, "16"}, {120, "16"}}
+	wantUsageOutage := []SamplePair{{110, "8"}, {120, "8"}}
+	if fmt.Sprint(gotQuota) != fmt.Sprint(wantQuotaOutage) {
+		t.Errorf("outage worker-02/cq nominal quota = %v, want %v", gotQuota, wantQuotaOutage)
+	}
+	if fmt.Sprint(gotUsage) != fmt.Sprint(wantUsageOutage) {
+		t.Errorf("outage worker-02/cq usage = %v, want %v (must suppress preStartVal at down t=100 and post-outage t=105)", gotUsage, wantUsageOutage)
 	}
 }
 

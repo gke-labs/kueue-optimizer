@@ -209,7 +209,11 @@ func finalizeWorkflowIncarnations(
 					if inc.PendingNotAdmitted != nil && inc.PendingNotAdmitted.RawObj != nil {
 						lwsSrc = inc.PendingNotAdmitted.RawObj
 					}
-					expandedLWS = expandLeaderWorkerSetScheduledItems(*inc.ScheduledItem, lwsSrc, &seq)
+					var err error
+					expandedLWS, err = expandLeaderWorkerSetScheduledItems(*inc.ScheduledItem, lwsSrc, &seq)
+					if err != nil {
+						return nil, err
+					}
 					allScheduledItems = append(allScheduledItems, expandedLWS...)
 				} else {
 					allScheduledItems = append(allScheduledItems, *inc.ScheduledItem)
