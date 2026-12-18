@@ -18,7 +18,8 @@
 | **Execution Duration Quantiles** | `min=300s (5.0m)`, `P50=652s (10.9m)`, `AVG=871s (14.5m)`, `P90=1648s (27.5m)`, `P99=3697s (1.03h)`, `max=7200s (2.00h)` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **200.00%** · `cpu`: **196.43%** · `memory`: **187.50%** *(over $T_{\text{test}} = 21600s (6.00h)$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **200.00%** · `cpu`: **196.43%** · `memory`: **187.50%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 144.0 --duration 5m` · **10m (`600s`)**: `--speedup 72.00 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 43,200.0s (12.00h / 12:00:00)$)* |
+| **3. `100%`-Saturation Replay Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 144.0 --duration 5m` *(smoke-only)* · **10m (`600s`)**: `--speedup 72.00 --duration 10m` *(smoke-only)* *(bottleneck: `google.com/tpu`, $T_{100\%} = 43,200.0s (12.00h / 12:00:00)$)* |
+| **4. Time-Compression Fidelity Limits (`SPEEDUP.md`)** | decision-grade: `--speedup <= 21` *(limited by workload arrival rate)* · screening: `--speedup <= 35` *(limited by workload arrival rate)*. Faster replays are smoke-only. |
 
 ---
 
@@ -292,7 +293,7 @@ fairSharing:
 
 ## 7. Workload Priorities, Cluster Saturation, Per-LocalQueue Dissection & Duration Histograms
 
-### 7.0 Three-Part Offered Cluster Saturation & Recommended `5m` / `10m` Replay Settings
+### 7.0 Three-Part Offered Cluster Saturation & `5m` / `10m` Replay Settings
 
 For any resource $r \in \{\text{accelerators}, \text{cpu}, \text{memory}\}$ with physical cluster capacity $C_{\text{cluster}}(r)$ and total offered resource-seconds $W(r) = \sum_{w} \left(\text{size}_w(r) \times \text{duration}_w\right)$, let $T_{100\%}(r) = W(r) / C_{\text{cluster}}(r)$ denote the ideal `1.0x` full-cluster service time required at continuous `100%` utilization:
 
@@ -306,12 +307,12 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 71,680 cores | `844,800.00` core-h | `42,428.6s (11.79h / 11:47:09)` | 196.43% | 196.43% |
 | `memory` | 307,200 GiB (300.0 TiB) | `3,456,000.00` GiB-h | `40,500.0s (11.25h / 11:15:00)` | 187.50% | 187.50% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — `testrunner.py` Settings for `100%` Offered Saturation in `5m` (`300s`) & `10m` (`600s`)
 
-| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
+| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | `--speedup` ($N_{100\%}$) | `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 144.0`** | **`--duration 5m`** | `150.0s` | All arrivals submit within `150.0s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. |
-| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 72.00`** | **`--duration 10m`** | `300.0s` | All arrivals submit within `300.0s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. |
+| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 144.0`** | **`--duration 5m`** | `150.0s` | All arrivals submit within `150.0s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. **Time-compression fidelity (`SPEEDUP.md`): smoke-only, it exceeds the screening limits and scheduling metrics are not representative.** |
+| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 72.00`** | **`--duration 10m`** | `300.0s` | All arrivals submit within `300.0s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. **Time-compression fidelity (`SPEEDUP.md`): smoke-only, it exceeds the screening limits and scheduling metrics are not representative.** |
 
 ```bash
 # Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
@@ -320,6 +321,15 @@ python3 deploy/scripts/testrunner.py testscenarios/sample-scrape --speedup 144.0
 # Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
 python3 deploy/scripts/testrunner.py testscenarios/sample-scrape --speedup 72.00 --duration 10m
 ```
+
+#### `SPEEDUP.md` Trace-Content Limits: Largest `--speedup` for This Trace
+
+Part 3 only matches offered work to cluster capacity. The limits below apply rules 1 and 2 of `SPEEDUP.md` to this trace: harmonic-mean job duration `592s (9.9m)`, shortest job `300s (5.0m)`, and average arrival rates `0.185` workloads/s and `0.485` pods/s. They do not cover peak arrival bursts, host-cluster parallelism, or the post-run sanity checks. Replays are not deterministic, so run the listed number of replicates per arm.
+
+| Evaluation Goal | Largest `--speedup` | Limited By | `--duration` for the Full Arrival Window | Replicates per Arm |
+| :--- | :---: | :--- | :---: | :---: |
+| **decision-grade** | `--speedup 21` | workload arrival rate | `--duration 1029s` (`17.1m`) | 3 |
+| **screening** | `--speedup 35` | workload arrival rate | `--duration 618s` (`10.3m`) | 2–3 |
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 

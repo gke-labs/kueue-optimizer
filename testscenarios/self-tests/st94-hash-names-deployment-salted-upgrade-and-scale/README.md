@@ -17,7 +17,7 @@
 | **Execution Duration Quantiles** | `min=6.0s`, `P50=6.0s`, `AVG=6.0s`, `P90=6.0s`, `P99=6.0s`, `max=6.0s` *(excludes 1 long-running `Deployment` workload(s))* |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **5.77%** · `cpu`: **2.88%** · `memory`: **2.88%** *(over $T_{\text{test}} = 26s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.01%** · `cpu`: **0.00%** · `memory`: **0.00%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.005 --duration 5m` · **10m (`600s`)**: `--speedup 0.003 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 1.5s$)* |
+| **3. `100%`-Saturation Replay Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.005 --duration 5m` · **10m (`600s`)**: `--speedup 0.003 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 1.5s$)* |
 
 ---
 
@@ -168,7 +168,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 ## 7. Workload Priorities, Cluster Saturation, Per-LocalQueue Dissection & Duration Histograms
 
-### 7.0 Three-Part Offered Cluster Saturation & Recommended `5m` / `10m` Replay Settings
+### 7.0 Three-Part Offered Cluster Saturation & `5m` / `10m` Replay Settings
 
 For any resource $r \in \{\text{accelerators}, \text{cpu}, \text{memory}\}$ with physical cluster capacity $C_{\text{cluster}}(r)$ and total offered resource-seconds $W(r) = \sum_{w} \left(\text{size}_w(r) \times \text{duration}_w\right)$, let $T_{100\%}(r) = W(r) / C_{\text{cluster}}(r)$ denote the ideal `1.0x` full-cluster service time required at continuous `100%` utilization:
 
@@ -182,9 +182,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 64 cores | `0.01` core-h | `0.8s` | 2.88% | 0.00% |
 | `memory` | 256 GiB | `0.05` GiB-h | `0.8s` | 2.88% | 0.00% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — `testrunner.py` Settings for `100%` Offered Saturation in `5m` (`300s`) & `10m` (`600s`)
 
-| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
+| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | `--speedup` ($N_{100\%}$) | `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.005`** | **`--duration 5m`** | `5200.0s` | Offered work equals `100.0%` of `5m` (`300s`), while compressed arrivals span `5200.0s` (since arrival-window saturation < `100%`); use `--duration 5m` for a hard `5m` wall-clock window or `--duration 6400s` to admit all late arrivals. |
 | **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.003`** | **`--duration 10m`** | `10400.0s` | Offered work equals `100.0%` of `10m` (`600s`), while compressed arrivals span `10400.0s` (since arrival-window saturation < `100%`); use `--duration 10m` for a hard `10m` wall-clock window or `--duration 12800s` to admit all late arrivals. |

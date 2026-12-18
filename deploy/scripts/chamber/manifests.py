@@ -379,6 +379,8 @@ class WaitForPodsReadyConfig:
     effective_backoff_base_sec: int | None = None
     raw_backoff_max_sec: float | None = None
     effective_backoff_max_sec: int | None = None
+    # True when Kueue's built-in defaults were scaled by 1/--speedup because the run did not configure waitForPodsReady.
+    implicit_default_scaled: bool = False
 
     def required_feature_gates(self) -> dict[str, bool]:
         """Return Kueue feature gates required to realize this waitForPodsReady configuration."""
@@ -432,7 +434,10 @@ class WaitForPodsReadyConfig:
             notes.append(f"backoffMax={self.effective_backoff_max_sec}s")
         if self.backoff_limit_count is not None:
             notes.append(f"backoffLimit={self.backoff_limit_count}")
-        return ", ".join(notes)
+        summary = ", ".join(notes)
+        if self.implicit_default_scaled:
+            return f"Kueue defaults scaled by 1/--speedup: {summary}"
+        return summary
 
     def to_kueue_dict(self) -> dict[str, Any] | None:
         """Render the `waitForPodsReady` Kueue Configuration mapping, or None when inactive/default."""

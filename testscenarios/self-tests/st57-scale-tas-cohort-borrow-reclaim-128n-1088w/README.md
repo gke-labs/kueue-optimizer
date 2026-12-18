@@ -17,7 +17,7 @@
 | **Execution Duration Quantiles** | `min=8.0s`, `P50=8.0s`, `AVG=8.1s`, `P90=8.0s`, `P99=10s`, `max=10s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **194.12%** · `cpu`: **48.53%** · `memory`: **48.53%** *(over $T_{\text{test}} = 17s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.15%** · `cpu`: **0.04%** · `memory`: **0.04%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.110 --duration 5m` · **10m (`600s`)**: `--speedup 0.055 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 33.0s$)* |
+| **3. `100%`-Saturation Replay Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.110 --duration 5m` · **10m (`600s`)**: `--speedup 0.055 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 33.0s$)* |
 
 ---
 
@@ -242,7 +242,7 @@ Additionally, `workflows.json` records **`128`** pre-existing `Admitted` `Job` w
 
 ## 7. Workload Priorities, Cluster Saturation, Per-LocalQueue Dissection & Duration Histograms
 
-### 7.0 Three-Part Offered Cluster Saturation & Recommended `5m` / `10m` Replay Settings
+### 7.0 Three-Part Offered Cluster Saturation & `5m` / `10m` Replay Settings
 
 For any resource $r \in \{\text{accelerators}, \text{cpu}, \text{memory}\}$ with physical cluster capacity $C_{\text{cluster}}(r)$ and total offered resource-seconds $W(r) = \sum_{w} \left(\text{size}_w(r) \times \text{duration}_w\right)$, let $T_{100\%}(r) = W(r) / C_{\text{cluster}}(r)$ denote the ideal `1.0x` full-cluster service time required at continuous `100%` utilization:
 
@@ -256,9 +256,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 4,096 cores | `9.39` core-h | `8.2s` | 48.53% | 0.04% |
 | `memory` | 16,384 GiB (16.0 TiB) | `37.55` GiB-h | `8.2s` | 48.53% | 0.04% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — `testrunner.py` Settings for `100%` Offered Saturation in `5m` (`300s`) & `10m` (`600s`)
 
-| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
+| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | `--speedup` ($N_{100\%}$) | `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.110`** | **`--duration 5m`** | `154.5s` | All arrivals submit within `154.5s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. |
 | **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.055`** | **`--duration 10m`** | `309.1s` | All arrivals submit within `309.1s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. |
