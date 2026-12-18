@@ -34,7 +34,7 @@ This document provides comprehensive reference documentation for [`testrunner.py
 
 ## 1. End-to-End Execution Pipeline
 
-`testrunner.py` reads a scenario directory containing three JSON Lines files conforming to [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) (`infra.json`, `workflows.json`, `execution-time.json`) and executes a deterministic 6-stage benchmark pipeline:
+`testrunner.py` reads a scenario directory containing three JSON Lines files conforming to [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) (`infra.json`, `workflows.json`, `execution-time.json`) and executes a fixed 6-stage benchmark pipeline:
 
 ```mermaid
 flowchart TD
@@ -47,7 +47,7 @@ flowchart TD
 
 ### Key Replay Mechanics to Keep in Mind When Reading Output
 
-- **Time Compression (`--speedup S`)**: Every arrival offset $\Delta t_{\text{raw}}$ and every pod execution duration $d_{\text{raw}}$ from `execution-time.json` is divided by $S$ (floored at `--min-pod-duration`, default `0.1s`). Because both arrivals and durations scale by $1/S$, **dimensionless cluster saturation and queue utilization ratios are invariant under $S$** as long as $d_{\text{raw}} / S \gg$ controller scheduling overhead (`~0.2s–1.0s`).
+- **Time Compression (`--speedup S`)**: Every arrival offset $\Delta t_{\text{raw}}$ and every pod execution duration $d_{\text{raw}}$ from `execution-time.json` is divided by $S$ (floored at `--min-pod-duration`, default `0.1s`). Both arrivals and durations scale by $1/S$, so cluster saturation and queue utilization are ratios that do not depend on $S$ in theory. In practice, these ratios stay close to their uncompressed values only while compressed job durations stay far above the fixed control-plane latency (about `2s`–`3s` per admission). Above about `36x` on a typical `6h` trace, they are biased low and vary between runs. [`SPEEDUP.md`](SPEEDUP.md) lists the measured limits and the timers that `--speedup` does not scale.
 - **Initial Jump (`--skip-initial-offset`, default `True`)**: If `infra.json` begins minutes before the first new workflow submission in `workflows.json`, `testrunner.py` fast-forwards immediately to the timestamp of the first workflow (`effective_start_epoch`), deducts that elapsed jump from the remaining lifetime of initial running pods from `t0`, and skips initial pods that already finished during the jump.
 - **Initial `t0` Cluster & Quota Synchronization (`InitialWorkloadPodGroup`s + `infra-pods`)**: Running pods present at `effective_start_epoch` are partitioned into two synchronized classes before `ClusterQueue`s and `LocalQueue`s activate:
   1. **Already-admitted Kueue workloads (`InitialWorkloadPodGroup`s)**: Instantiated in their real workload namespaces as pre-admitted Kueue `PodGroup` (`ComposableJob`) `Workload` CRs (`kueue.x-k8s.io/is-group-workload: "true"`, `QuotaReserved=True`, `Admitted=True`, exact `status.admission.podSetAssignments` and TAS `topologyAssignment` when applicable) paired with pre-bound member `Pod`s (`spec.nodeName = payload.placement`, `kueue-optimizer.gke.io/initial-pod: "true"`, and `kueue.x-k8s.io/podset-unconstrained-topology: "true"` on TAS flavors so Kueue's `PodUsageReconciler` never double-counts them in `nonTasUsage`). When `ClusterQueue`s activate, `Cache.AddClusterQueue` atomically loads their quota, Cohort FairSharing usage, and TAS domain occupancy. If Kueue preempts an initial `PodGroup` `Workload` during replay (`Evicted=True`), `testrunner.py` dynamically re-submits its suspended parent workflow (`JobSet`/`Job`/etc.) so it queues and re-runs naturally.
@@ -88,7 +88,7 @@ flowchart TD
 | `--missing-duration-policy` | `impute` | Policy for never-admitted/unindexed workflows missing from `execution-time.json`: `impute` (peer median from same queue/shape with warning), `fallback` (`--default-exec-seconds` with warning), or `error` (fail fast). |
 | `--interrupted-duration-multiplier` | `1.5` (external interruptions) | Multiplier (`> 1.0`) applied to observed `PartialExecution` duration for workloads interrupted by preemption, node failure, `PodsReadyTimeout`, or scrape cutoff that lack a `FullExecution` entry (`Failed`/`Deleted`-only partials default to `1.0x` unless explicitly overridden). |
 | `--interrupted-duration-override` | `None` | Explicit true uninterrupted duration (`> observed partial duration`) for `PartialExecution`-only workloads: scalar (`45s`), `name=dur` pairs (`job-a=40s,job-b=60s`), or JSON map file (`@overrides.json`). |
-| `--wait-for-pods-ready` / `--no-wait-for-pods-ready` | Kueue default (`30m`) | Configures or disables Kueue `waitForPodsReady` in `controller_manager_config.yaml` (in Kueue `> v0.19`, `waitForPodsReady` is enabled by default at `timeout=30m`; `--no-wait-for-pods-ready` sets `featureGates.DisableWaitForPodsReady=true`). Automatically scales `timeout`, `recoveryTimeout`, `unscheduledTimeout`, and `requeuingStrategy` backoffs by `1 / --speedup` and clamps to `<= 50%` of `--duration` (`--no-wait-for-pods-ready-cap-to-duration` disables clamping). |
+| `--wait-for-pods-ready` / `--no-wait-for-pods-ready` | Kueue default (`30m`) | Configures or disables Kueue `waitForPodsReady` in `controller_manager_config.yaml` (in Kueue `> v0.19`, `waitForPodsReady` is enabled by default at `timeout=30m`; `--no-wait-for-pods-ready` sets `featureGates.DisableWaitForPodsReady=true`). Automatically scales `timeout`, `recoveryTimeout`, `unscheduledTimeout`, and `requeuingStrategy` backoffs by `1 / --speedup` and clamps to `<= 50%` of `--duration` (`--no-wait-for-pods-ready-cap-to-duration` disables clamping). When omitted from both the scenario `Configuration` and CLI flags, Kueue's built-in defaults (`timeout=30m`, backoff `60s`..`3600s`) stay in wall-clock time. |
 | `--wait-for-pods-ready-timeout` | `30m` (raw) | Raw trace `waitForPodsReady.timeout`, scaled by `1 / --speedup` (floored at `--wait-for-pods-ready-min-timeout`, default `2s`) and clamped to `--duration`. |
 | `--wait-for-pods-ready-min-timeout` | `2s` | Minimum wall-clock `waitForPodsReady` timeout floor after `--speedup` scaling. |
 | `--wait-for-pods-ready-cap-to-duration` / `--no-wait-for-pods-ready-cap-to-duration` | `True` | Clamps scaled `waitForPodsReady` timeouts to `<= 50%` of `--duration` when `--duration` is set (`--no-wait-for-pods-ready-cap-to-duration` disables clamping). |
@@ -148,13 +148,13 @@ A scenario directory with `management/infra.json` plus worker subdirectories is 
 
 ```bash
 # 1. Inspect scenario structure, node capacity, queue hierarchy, and compressed timings without deploying:
-python3 deploy/scripts/testrunner.py testscenarios/demo --speedup 120 --dry-run
+python3 deploy/scripts/testrunner.py testscenarios/sample-scrape --speedup 20 --dry-run
 
-# 2. Run a full scenario to completion at 100x compression and print the full Kueue metrics & saturation report:
-python3 deploy/scripts/testrunner.py testscenarios/demo --speedup 100
+# 2. Run the short demo scenario to completion at native speed and print the full Kueue metrics & saturation report:
+python3 deploy/scripts/testrunner.py testscenarios/demo
 
-# 3. Run a large trace at the 10-minute 100%-saturation setting from the scenario README and keep the chamber alive after:
-python3 deploy/scripts/testrunner.py testscenarios/demo --speedup 60 --duration 10m --no-cleanup
+# 3. Replay the 6h sample trace in 18 minutes (20x, within the decision-grade range in SPEEDUP.md) and keep the chamber alive after:
+python3 deploy/scripts/testrunner.py testscenarios/sample-scrape --speedup 20 --duration 18m --no-cleanup
 
 # 4. Run a multi-cluster MultiKueue scenario directory (auto-detected when management/infra.json + workers exist):
 python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline \
@@ -181,10 +181,10 @@ Before deploying or modifying any cluster state, `testrunner.py` prints `KUEUE-O
 
 1. **`[1] TEST CASE LENGTH & TIMELINE`**:
    - Shows `Scenario Start (t0)`, `First Workload Start` (if fast-forwarded), `Scenario End (t_end)`, `Total Scraped Span`, `Workflow Arrival Span`, and `Active Execution Span` in both raw trace seconds and compressed wall-clock seconds at `--speedup`.
-   - **Sanity check**: Verify that `Active Execution Span` at your chosen `--speedup` is neither too short (`< 15s`, where even the `2s` scrape interval that `testrunner.py` uses for replays of at most `120s` captures only a handful of data points) nor longer than intended. Aim for at least **45s–600s of wall-clock execution** so 30s sliding-window counter metrics (`Section 2`) and gauge percentiles (`Section 1` & `Section 5.1`) have rich statistical coverage.
+   - **Sanity check**: Verify that `Active Execution Span` at your chosen `--speedup` is neither too short (`< 15s`, where even the `2s` scrape interval that `testrunner.py` uses for replays of at most `120s` captures only a handful of data points) nor longer than intended. Aim for at least **45s–600s of wall-clock execution** so 30s sliding-window counter metrics (`Section 2`) and gauge percentiles (`Section 1` & `Section 5.1`) have rich statistical coverage. This range applies to short synthetic scenarios that replay near native speed. For a compressed multi-hour trace, use the chamber lengths in [`SPEEDUP.md`](SPEEDUP.md): at least `10m`, and `15m`–`20m` for decision-grade results on a `6h` trace.
 2. **`[2] WORKLOAD EXECUTION TIME INDEX`**:
    - Reports total indexed workloads and event counts (`Admitted`, `PartialExecution`, `FullExecution`) plus `min / p50 / avg / p90 / max` durations both raw and at `--speedup`.
-   - **Sanity check**: If compressed `p50` duration drops below `0.5s` (`min_d / speedup < 0.5s`), Kubernetes controller reconciliation latency (`~0.1s–0.3s` per pod/JobSet transition) becomes a non-trivial fraction of pod runtime and artificially lowers effective saturation (`Section 5.4`). Reduce `--speedup` so typical pods run for at least `2s–15s` of wall-clock time.
+   - **Sanity check**: If compressed `p50` duration drops below `0.5s` (`min_d / speedup < 0.5s`), Kubernetes controller reconciliation latency (`~0.1s–0.3s` per pod/JobSet transition) becomes a non-trivial fraction of pod runtime and artificially lowers effective saturation (`Section 5.4`). Reduce `--speedup` until the harmonic-mean compressed duration is at least `15s` (`25s` for decision-grade results) and the shortest jobs run for at least `2.5s`–`5s`. [`SPEEDUP.md`](SPEEDUP.md) explains these limits.
 3. **`[3] CLUSTER NODES & INITIAL USAGE AT START`**:
    - Lists node pools (`ROLE`, `NODE TYPE`, `NODES`, `PER-NODE CAPACITY`, `POOL TOTAL CAPACITY`, `NODE LABELS / SELECTORS`) and initial background load from `t0` running pods in `infra-pods`.
 4. **`[4] KUEUE QUEUES — QUOTA, PREEMPTION, FAIR SHARING & RECLAIM SETTINGS`**:
@@ -534,11 +534,11 @@ Use this quick-reference scorecard at the end of any `testrunner.py` run:
 - **Meaning**: Kueue reserved quota and removed scheduling gates, but Kubernetes `kube-scheduler` could not bind pods onto KWOK nodes (typically missing `kwok.x-k8s.io/node=fake:NoSchedule` toleration, missing node label required by `nodeSelector`, or missing extended resource on `Node.status.allocatable`).
 - **Remediation**: Re-run with `--no-cleanup`, restart port-forwarding (`make port-forward NAMESPACE=<ns> LOCAL_APISERVER_PORT=<port>`, since `testrunner.py` closes background port-forwards on exit), and inspect `kubectl --kubeconfig ./kwok-<ns>.kubeconfig describe pod <pending-pod>` to see the exact `FailedScheduling` event message.
 
-### Pattern 4: Effective Saturation Drops from `96%` at `--speedup 60` to `72%` at `--speedup 2000`
+### Pattern 4: Effective Saturation Drops as `--speedup` Rises
 
 - **Signature**: Zero evictions, zero pending pods, everything completes (`100%` `finished`), yet `Section 5.4 EFFECTIVE SAT` declines when `--speedup` is pushed very high.
-- **Meaning**: **Compression overhead dilution**. When a 600s raw job is compressed by `2000x`, its simulated runtime is `0.30s`, while real Kubernetes + JobSet + Kueue controller reconciliation (`Create JobSet -> Create Workload -> Admit -> Remove Gate -> Schedule Pod -> KWOK Stage -> Complete JobSet -> Finish Workload`) takes `~0.15s–0.30s` of fixed wall-clock latency per job.
-- **Remediation**: Keep `--speedup` in the sweet spot where `p50_raw_duration / speedup >= 3s–10s` (as automatically calculated in each scenario's generated `README.md` under *Recommended Settings for 100% Cluster Saturation in 5m / 10m*).
+- **Meaning**: **Compression overhead dilution**. Job durations shrink with `--speedup`. Kubernetes, JobSet, and Kueue reconciliation (`Create JobSet -> Create Workload -> Admit -> Remove Gate -> Schedule Pod -> KWOK Stage -> Complete JobSet -> Finish Workload`) takes about `2s`–`3s` of wall-clock time per admission at any `--speedup`. On `testscenarios/sample-scrape`, effective saturation at `24x` is within `1.6%` of the `12x` value. It is about `10%` lower at `36x`, `30%`–`50%` lower at `72x` and above, and `80%`–`87%` lower at `180x`–`360x`.
+- **Remediation**: Keep `--speedup` within the limits in [`SPEEDUP.md`](SPEEDUP.md). Do not rely on the fixed `5m` / `10m` `100%`-saturation settings in generated scenario `README.md` files when they exceed those limits.
 
 ### Pattern 5: Metrics Miss Their Expected Bands in a Chamber of About `1 min`, but Not in a Longer One
 
