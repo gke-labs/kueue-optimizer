@@ -186,21 +186,36 @@ type detailedWorkloadPoll struct {
 }
 
 func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, namespaces []string, fastFail bool, timeout time.Duration) (*detailedWorkloadPoll, error) {
-	client := mgr.ChamberClient()
-	if client == nil {
-		return nil, fmt.Errorf("chamber client is nil")
-	}
-	path := kueueAPI + "/workloads"
-	if len(namespaces) == 1 {
-		path = fmt.Sprintf("%s/namespaces/%s/workloads", kueueAPI, namespaces[0])
-	}
-	reqOpts := k8sclient.DefaultRequestOptions()
-	if fastFail {
-		reqOpts = k8sclient.FastFailRequestOptions(timeout)
-	}
-	workloads, err := client.ListItems(ctx, path, reqOpts)
-	if err != nil {
-		return nil, err
+	var (
+		workloads []map[string]any
+		err       error
+	)
+	if wc := mgr.WatchCache(); wc != nil && wc.HasSynced() {
+		singleNS := ""
+		if len(namespaces) == 1 {
+			singleNS = namespaces[0]
+		}
+		workloads, err = wc.ListWorkloads(singleNS)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		client := mgr.ChamberClient()
+		if client == nil {
+			return nil, fmt.Errorf("chamber client is nil")
+		}
+		path := kueueAPI + "/workloads"
+		if len(namespaces) == 1 {
+			path = fmt.Sprintf("%s/namespaces/%s/workloads", kueueAPI, namespaces[0])
+		}
+		reqOpts := k8sclient.DefaultRequestOptions()
+		if fastFail {
+			reqOpts = k8sclient.FastFailRequestOptions(timeout)
+		}
+		workloads, err = client.ListItems(ctx, path, reqOpts)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	nsFilter := make(map[string]bool, len(namespaces))
@@ -314,6 +329,11 @@ func countT0WorkloadsAndPods(mkBundle *MultiKueueScenarioBundle, t0State *Federa
 	return wlCnt, podCnt
 }
 
+type deferredInfraKey struct {
+	cluster string
+	seq     int
+}
+
 type multiKueueReplaySession struct {
 	federation        *chamber.MultiKueueFederation
 	mkBundle          *MultiKueueScenarioBundle
@@ -349,7 +369,7 @@ type multiKueueReplaySession struct {
 	activeInitialWLs       map[string][]InitialWorkloadPodGroup
 	cancelledUnsubmitted   map[string]map[OwnerKey]bool
 	submittedNonCancelled  map[string]map[[2]string][3]string
-	deferredInfraLogged    map[[2]any]bool
+	deferredInfraLogged    map[deferredInfraKey]bool
 	initialNodeAlloc       map[string]map[string]map[string]float64
 	liveNodeAlloc          map[string]map[string]map[string]float64
 	fifoGateByCluster      map[string]float64
@@ -418,7 +438,7 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		activeInitialWLs:             make(map[string][]InitialWorkloadPodGroup),
 		cancelledUnsubmitted:         make(map[string]map[OwnerKey]bool),
 		submittedNonCancelled:        make(map[string]map[[2]string][3]string),
-		deferredInfraLogged:          make(map[[2]any]bool),
+		deferredInfraLogged:          make(map[deferredInfraKey]bool),
 		initialNodeAlloc:             make(map[string]map[string]map[string]float64),
 		liveNodeAlloc:                make(map[string]map[string]map[string]float64),
 		fifoGateByCluster:            make(map[string]float64),

@@ -31,8 +31,9 @@ const MaxTerminalWidth = 120
 var (
 	wrapTokenRe = regexp.MustCompile(`[^_=\-/:]+[_=\-/:]*`)
 
-	quotaTableHeaders         = []string{"QUOTA SCOPE", "RESOURCE", "P50", "P90", "P99", "AVG", "AVG USED / QUOTA"}
+	quotaTableHeaders         = []string{"QUOTA SCOPE", "RESOURCE", "P50", "P90", "P99", "AVG", "MAX", "AVG USED / QUOTA"}
 	waitTimePriorityHeaders   = []string{"PRIORITY CLASS", "P50", "P90", "P99", "AVG", "ADMISSIONS"}
+	exactWaitTimeHeaders      = []string{"PRIORITY CLASS", "P50", "P90", "P99", "AVG", "MAX", "WORKLOADS"}
 	evictionsSummaryHeaders   = []string{"CATEGORY", "METRIC", "TOTAL", "DETAILS"}
 	evictionsBreakdownHeaders = []string{"BREAKDOWN TYPE", "LABELS", "COUNT"}
 )

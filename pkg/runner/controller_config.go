@@ -16,7 +16,6 @@ package runner
 
 import (
 	"maps"
-	"os"
 	"slices"
 	"strings"
 
@@ -26,14 +25,15 @@ import (
 
 // ResolvedChamberControllerConfig holds the effective Kueue controller settings for one chamber.
 type ResolvedChamberControllerConfig struct {
-	EnableFairSharing          bool
-	FairSharingStrategies      []string
-	AdmissionFairSharing       *chamber.AdmissionFairSharingConfig
-	WaitForPodsReady           *chamber.WaitForPodsReadyConfig
-	KueueFeatureGates          map[string]bool
-	KueueResourcesConfig       map[string]any
-	ManageJobsWithoutQueueName *bool
-	MultiKueueConfig           *chamber.MultiKueueConfigSettings
+	EnableFairSharing            bool
+	FairSharingStrategies        []string
+	AdmissionFairSharing         *chamber.AdmissionFairSharingConfig
+	WaitForPodsReady             *chamber.WaitForPodsReadyConfig
+	KueueFeatureGates            map[string]bool
+	KueueResourcesConfig         map[string]any
+	ManageJobsWithoutQueueName   *bool
+	ManagedJobsNamespaceSelector map[string]any
+	MultiKueueConfig             *chamber.MultiKueueConfigSettings
 }
 
 // ApplyToChamberOptions copies resolved controller settings onto chamber.ChamberOptions.
@@ -51,6 +51,9 @@ func (c *ResolvedChamberControllerConfig) ApplyToChamberOptions(opts *chamber.Ch
 	if c.ManageJobsWithoutQueueName != nil {
 		v := *c.ManageJobsWithoutQueueName
 		opts.ManageJobsWithoutQueueName = &v
+	}
+	if c.ManagedJobsNamespaceSelector != nil {
+		opts.ManagedJobsNamespaceSelector = deepCopyMap(c.ManagedJobsNamespaceSelector)
 	}
 	if c.MultiKueueConfig != nil {
 		opts.MultiKueueConfig = c.MultiKueueConfig
@@ -90,7 +93,7 @@ func HasCLIControllerOverride(opts TestrunnerOptions, includeMultiKueue bool) bo
 			return true
 		}
 	}
-	return strings.TrimSpace(os.Getenv("FAIR_SHARING")) != ""
+	return false
 }
 
 // ResolveChamberControllerConfig resolves one chamber's controller settings from CLI flags
@@ -345,19 +348,22 @@ func ResolveChamberControllerConfig(
 
 	var resBlock map[string]any
 	var manageWithoutQueue *bool
+	var managedNSSelector map[string]any
 	if scCfg != nil {
 		resBlock = scCfg.ResourcesBlock
 		manageWithoutQueue = scCfg.ManageJobsWithoutQueueName
+		managedNSSelector = scCfg.ManagedJobsNamespaceSelector
 	}
 
 	return &ResolvedChamberControllerConfig{
-		EnableFairSharing:          enableFS,
-		FairSharingStrategies:      fsStrategies,
-		AdmissionFairSharing:       afsCfg,
-		WaitForPodsReady:           wfprCfg,
-		KueueFeatureGates:          featureGates,
-		KueueResourcesConfig:       resBlock,
-		ManageJobsWithoutQueueName: manageWithoutQueue,
-		MultiKueueConfig:           mkCfg,
+		EnableFairSharing:            enableFS,
+		FairSharingStrategies:        fsStrategies,
+		AdmissionFairSharing:         afsCfg,
+		WaitForPodsReady:             wfprCfg,
+		KueueFeatureGates:            featureGates,
+		KueueResourcesConfig:         resBlock,
+		ManageJobsWithoutQueueName:   manageWithoutQueue,
+		ManagedJobsNamespaceSelector: managedNSSelector,
+		MultiKueueConfig:             mkCfg,
 	}, nil
 }

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -39,6 +40,7 @@ type ReplayOptions struct {
 	HoldState               *T0HoldState
 	CheckControlPlaneHealth bool
 	HealthCheckIntervalSec  float64
+	EnableWatchCache        bool
 	Out                     io.Writer
 }
 
@@ -141,6 +143,21 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 	}
 
 	s := newSingleClusterReplayState(mgr, bundle, opts)
+	if opts.EnableWatchCache && mgr != nil && mgr.WatchCache() == nil {
+		if cc := mgr.ChamberClient(); cc != nil && cc.Clientset() != nil && cc.Dynamic() != nil {
+			if wc, wcErr := k8sclient.NewClusterWatchCache(cc, true); wcErr == nil {
+				if wc.Start(ctx, 5*time.Second) == nil {
+					mgr.SetWatchCache(wc)
+					defer func() {
+						mgr.SetWatchCache(nil)
+						wc.Stop()
+					}()
+				} else {
+					wc.Stop()
+				}
+			}
+		}
+	}
 	defaultServingSettleWallSec := math.Max(5.0, (bundle.TEndEpoch-bundle.EffectiveStartEpoch)/math.Max(1e-6, opts.Speedup)+5.0)
 	hasWallCap := opts.MaxRunSeconds != nil && *opts.MaxRunSeconds > 0
 

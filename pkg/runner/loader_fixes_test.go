@@ -151,7 +151,7 @@ func TestPodGroupDeleteAndReaddNoDoubleCount(t *testing.T) {
 		t.Fatalf("expected 2 PodGroup members after delete+re-add, got %d", len(members))
 	}
 	gotNames := []string{schema.MetaName(members[0]), schema.MetaName(members[1])}
-	wantNames := []string{"p2", "p1"}
+	wantNames := []string{"p1", "p2"}
 	if !reflect.DeepEqual(gotNames, wantNames) {
 		t.Fatalf("member order = %v, want %v", gotNames, wantNames)
 	}
@@ -306,15 +306,15 @@ func TestTranslateLWSWorkerTemplateFallback(t *testing.T) {
 // when >12 pods share identical (topology, node, podName) sort keys.
 func TestTier3UnclaimedPodSortIsStable(t *testing.T) {
 	pi := &parsedInfra{
-		Nodes:      newOrderedMap[string, map[string]any](),
-		Topologies: newOrderedMap[string, map[string]any](),
-		CQs:        newOrderedMap[string, map[string]any](),
-		Namespaces: newOrderedMap[string, map[string]any](),
+		Nodes:      map[string]map[string]any{},
+		Topologies: map[string]map[string]any{},
+		CQs:        map[string]map[string]any{},
+		Namespaces: map[string]map[string]any{},
 		LQsByKey:   map[schema.NamespaceNameKey]map[string]any{},
 	}
-	pi.Nodes.Set("node-1", map[string]any{"metadata": map[string]any{"name": "node-1", "labels": map[string]any{"zone": "z1"}}})
-	pi.Topologies.Set("topo-1", map[string]any{"metadata": map[string]any{"name": "topo-1"}, "spec": map[string]any{"levels": []any{map[string]any{"nodeLabel": "zone"}}}})
-	pi.CQs.Set("cq-1", map[string]any{"metadata": map[string]any{"name": "cq-1"}})
+	pi.Nodes["node-1"] = map[string]any{"metadata": map[string]any{"name": "node-1", "labels": map[string]any{"zone": "z1"}}}
+	pi.Topologies["topo-1"] = map[string]any{"metadata": map[string]any{"name": "topo-1"}, "spec": map[string]any{"levels": []any{map[string]any{"nodeLabel": "zone"}}}}
+	pi.CQs["cq-1"] = map[string]any{"metadata": map[string]any{"name": "cq-1"}}
 	pi.LQsByKey[schema.NamespaceNameKey{Namespace: "default", Name: "lq-1"}] = map[string]any{
 		"metadata": map[string]any{"namespace": "default", "name": "lq-1"},
 		"spec":     map[string]any{"clusterQueue": "cq-1"},
@@ -368,24 +368,8 @@ func TestTier3UnclaimedPodSortIsStable(t *testing.T) {
 	}
 }
 
-// Regression test for runner_loader [4]: orderedMap insertion & delete-then-reinsert order
-// determines QueueingStrategy detection and first-fit node selection.
-func TestOrderedMapAndInsertionOrderSemantics(t *testing.T) {
-	om := newOrderedMap[string, int]()
-	om.Set("b", 1)
-	om.Set("a", 2)
-	om.Set("b", 3) // update preserves position
-	if !reflect.DeepEqual(om.Keys(), []string{"b", "a"}) {
-		t.Fatalf("keys after update = %v, want [b a]", om.Keys())
-	}
-	om.Delete("b")
-	om.Set("b", 4) // re-insert appends to end
-	if !reflect.DeepEqual(om.Keys(), []string{"a", "b"}) {
-		t.Fatalf("keys after delete+reinsert = %v, want [a b]", om.Keys())
-	}
-
-	// Build a minimal scenario where "z-strict" appears BEFORE "a-besteffort" in infra.json,
-	// and node-0 is deleted and re-added after node-1 so node-1 comes first in insertion order.
+func TestDeterministicSortedInfraOrderAndEdgeCases(t *testing.T) {
+	// Verify deterministic sorted ordering of Nodes and CQs regardless of infra.json event order.
 	dir := t.TempDir()
 	nodeDoc := func(name string) map[string]any {
 		return map[string]any{
@@ -416,41 +400,39 @@ func TestOrderedMapAndInsertionOrderSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadScenarioBundle: %v", err)
 	}
-	if bundle.QueueingStrategy != "StrictFIFO" {
-		t.Fatalf("QueueingStrategy = %q, want StrictFIFO (first CQ in infra.json order)", bundle.QueueingStrategy)
+	if bundle.QueueingStrategy != "BestEffortFIFO" {
+		t.Fatalf("QueueingStrategy = %q, want BestEffortFIFO (deterministic sorted CQ order)", bundle.QueueingStrategy)
 	}
-	if len(bundle.Nodes) != 2 || schema.MetaName(bundle.Nodes[0]) != "node-1" || schema.MetaName(bundle.Nodes[1]) != "node-0" {
-		t.Fatalf("Nodes order = [%s, %s], want [node-1, node-0] after delete+re-add",
+	if len(bundle.Nodes) != 2 || schema.MetaName(bundle.Nodes[0]) != "node-0" || schema.MetaName(bundle.Nodes[1]) != "node-1" {
+		t.Fatalf("Nodes order = [%s, %s], want sorted [node-0, node-1]",
 			schema.MetaName(bundle.Nodes[0]), schema.MetaName(bundle.Nodes[1]))
 	}
 }
 
-// Regression test for runner_loader [5], [7], [9], [10], [12], [16].
-func TestLoaderParityAndEdgeCases(t *testing.T) {
-	// [5] pyReprResourceProfile matches Python repr(tuple) for sha256 role-hash parity.
-	prof1 := pyReprResourceProfile(map[string]string{"cpu": "1"})
-	if prof1 != "(('cpu', 1.0),)" {
-		t.Fatalf("pyReprResourceProfile(cpu=1) = %q, want %q", prof1, "(('cpu', 1.0),)")
+func TestLoaderCanonicalProfilesAndEdgeCases(t *testing.T) {
+	prof1 := canonicalResourceProfile(map[string]string{"cpu": "1"})
+	if prof1 != "cpu=1" {
+		t.Fatalf("canonicalResourceProfile(cpu=1) = %q, want %q", prof1, "cpu=1")
 	}
-	prof2 := pyReprResourceProfile(map[string]string{"memory": "4Gi", "cpu": "2", "pods": "1"})
-	if prof2 != "(('cpu', 2.0), ('memory', 4.0))" {
-		t.Fatalf("pyReprResourceProfile(cpu=2,mem=4Gi) = %q", prof2)
+	prof2 := canonicalResourceProfile(map[string]string{"memory": "4Gi", "cpu": "2", "pods": "1"})
+	if prof2 != "cpu=2,memory=4" {
+		t.Fatalf("canonicalResourceProfile(cpu=2,mem=4Gi) = %q, want cpu=2,memory=4", prof2)
 	}
-	wantHash := sha256.Sum256([]byte("0:main:(('cpu', 1.0),)"))
+	wantHash := sha256.Sum256([]byte("0:main:" + prof1))
 	if got := hex.EncodeToString(wantHash[:])[:8]; len(got) != 8 {
 		t.Fatalf("unexpected hash len: %s", got)
 	}
 
-	// [7] Lazy allowedTADomains: empty level must NOT create an empty allowed set blocking preferUnused.
+	// Lazy allowedTADomains: empty level must NOT create an empty allowed set blocking preferUnused.
 	pi := &parsedInfra{
-		Nodes:      newOrderedMap[string, map[string]any](),
-		Topologies: newOrderedMap[string, map[string]any](),
-		CQs:        newOrderedMap[string, map[string]any](),
-		Namespaces: newOrderedMap[string, map[string]any](),
+		Nodes:      map[string]map[string]any{},
+		Topologies: map[string]map[string]any{},
+		CQs:        map[string]map[string]any{},
+		Namespaces: map[string]map[string]any{},
 	}
-	pi.Nodes.Set("n0", map[string]any{"metadata": map[string]any{"name": "n0", "labels": map[string]any{"rack": "r1"}}})
-	pi.Nodes.Set("n1", map[string]any{"metadata": map[string]any{"name": "n1", "labels": map[string]any{"rack": "r2"}}})
-	pi.CQs.Set("cq1", map[string]any{"metadata": map[string]any{"name": "cq1"}})
+	pi.Nodes["n0"] = map[string]any{"metadata": map[string]any{"name": "n0", "labels": map[string]any{"rack": "r1"}}}
+	pi.Nodes["n1"] = map[string]any{"metadata": map[string]any{"name": "n1", "labels": map[string]any{"rack": "r2"}}}
+	pi.CQs["cq1"] = map[string]any{"metadata": map[string]any{"name": "cq1"}}
 	remAlloc := map[string]map[string]float64{
 		"n0": {"cpu": 8},
 		"n1": {"cpu": 8},
@@ -489,32 +471,32 @@ func TestLoaderParityAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected unused node n1 when TA level has no roots/universal, got %q", plc)
 	}
 
-	// [9] pyInt coerces floats & numeric strings, rejects bool/nil/NaN.
-	if v, ok := pyInt("42"); !ok || v != 42 {
-		t.Fatalf("pyInt(\"42\") = (%d, %v)", v, ok)
+	// parseIntAny coerces floats & numeric strings, rejects bool/nil/NaN.
+	if v, ok := parseIntAny("42"); !ok || v != 42 {
+		t.Fatalf("parseIntAny(\"42\") = (%d, %v)", v, ok)
 	}
-	if v, ok := pyInt(2.9); !ok || v != 2 {
-		t.Fatalf("pyInt(2.9) = (%d, %v)", v, ok)
+	if v, ok := parseIntAny(2.9); !ok || v != 2 {
+		t.Fatalf("parseIntAny(2.9) = (%d, %v)", v, ok)
 	}
-	if _, ok := pyInt(true); ok {
-		t.Fatalf("pyInt(true) should be false")
+	if _, ok := parseIntAny(true); ok {
+		t.Fatalf("parseIntAny(true) should be false")
 	}
 
-	// [10] classifyDeploymentSpecUpdate treats nil and {} strategy as identical (no StrategyChange/Upgrade).
+	// classifyDeploymentSpecUpdate treats nil and {} strategy as identical (no StrategyChange/Upgrade).
 	prevDep := map[string]any{"spec": map[string]any{"replicas": 2, "template": map[string]any{}}}
 	newDep := map[string]any{"spec": map[string]any{"replicas": 2, "strategy": map[string]any{}, "template": map[string]any{}}}
 	if upd := classifyDeploymentSpecUpdate(prevDep, newDep, nil); !reflect.DeepEqual(upd, []string{"SpecUpdate"}) {
 		t.Fatalf("expected fallback [SpecUpdate] without StrategyChange/Upgrade for nil vs {} strategy, got %v", upd)
 	}
 
-	// [12] overheadRuntimeClassName formats 1.0 as "1.0" (matching Python str(1.0)).
-	rcFloat := overheadRuntimeClassName(map[string]any{"cpu": 1.0})
-	rcStr := overheadRuntimeClassName(map[string]any{"cpu": "1.0"})
-	if rcFloat != rcStr {
-		t.Fatalf("overheadRuntimeClassName(1.0)=%q != overheadRuntimeClassName(\"1.0\")=%q", rcFloat, rcStr)
+	// overheadRuntimeClassName hashes normalized values deterministically.
+	rcInt := overheadRuntimeClassName(map[string]any{"cpu": 1})
+	rcStr := overheadRuntimeClassName(map[string]any{"cpu": "1"})
+	if rcInt != rcStr {
+		t.Fatalf("overheadRuntimeClassName(1)=%q != overheadRuntimeClassName(\"1\")=%q", rcInt, rcStr)
 	}
 
-	// [12] outline summarizeQueueLoad uses comma-ok on lqToCQ (empty clusterQueue stays "", not lq name).
+	// outline summarizeQueueLoad uses comma-ok on lqToCQ (empty clusterQueue stays "", not lq name).
 	lqs := []map[string]any{
 		{"metadata": map[string]any{"namespace": "default", "name": "lq-empty-cq"}, "spec": map[string]any{"clusterQueue": ""}},
 	}
@@ -529,7 +511,7 @@ func TestLoaderParityAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected load under empty CQ key, got %+v", ql.wfStatsByCQ)
 	}
 
-	// [16] iterMultiKueueClusterInfraEvents skips non-object JSON lines mentioning MultiKueueCluster.
+	// iterMultiKueueClusterInfraEvents skips non-object JSON lines mentioning MultiKueueCluster.
 	infraPath := filepath.Join(t.TempDir(), "infra.json")
 	writeJSONLFile(t, infraPath, []any{
 		`"MultiKueueCluster"`,
@@ -544,7 +526,7 @@ func TestLoaderParityAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected 1 valid MultiKueueCluster event after skipping non-objects, got %d", len(mkEvs))
 	}
 
-	// [6] allocateK8sName 63-char dedup + mergeChunkedIWLs stable order.
+	// allocateK8sName 63-char dedup + mergeChunkedIWLs stable order.
 	used := map[string]bool{}
 	longBase := strings.Repeat("a", 70)
 	n1 := allocateK8sName(longBase, used, "p", false)
@@ -560,9 +542,8 @@ func TestLoaderParityAndEdgeCases(t *testing.T) {
 		t.Fatalf("mergeChunkedIWLs unstable primary: %+v", merged)
 	}
 
-	// Verify pyG formats to 6 significant digits matching Python {:g}.
-	if got := pyG(12.3456789); got != "12.3457" {
-		t.Fatalf("pyG(12.3456789) = %q, want 12.3457", got)
+	if got := fmtCompactFloat(12.3456789); got != "12.3457" {
+		t.Fatalf("fmtCompactFloat(12.3456789) = %q, want 12.3457", got)
 	}
 	_ = fmt.Sprintf("verified %s", merged.WorkloadName)
 }

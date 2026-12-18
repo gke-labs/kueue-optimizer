@@ -45,7 +45,8 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 		t.Fatalf("PatchChamberResourceProfile(small): %v", err)
 	}
 
-	// Verify kwok-kube-apiserver requests + GOMEMLIMIT scaling (256Mi -> 205MiB).
+	// Verify kwok-kube-apiserver small requests shrink to 150m/256Mi while GOMEMLIMIT stays
+	// anchored to limits.memory (21Gi * 0.8 > 7GiB, so 7GiB is preserved rather than throttled to 205MiB).
 	apiBytes, err := os.ReadFile(filepath.Join(tmpBase, "kube-apiserver.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -72,12 +73,50 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 				gotGOMEM = schema.AnyToString(em["value"])
 			}
 		}
-		if gotGOMEM != "205MiB" {
-			t.Errorf("apiserver GOMEMLIMIT = %q, want 205MiB", gotGOMEM)
+		if gotGOMEM != "7GiB" {
+			t.Errorf("apiserver GOMEMLIMIT = %q, want 7GiB (bounded by limits.memory, not requests.memory)", gotGOMEM)
 		}
 	}
 	if !foundAPI {
 		t.Fatalf("kwok-kube-apiserver Deployment not found")
+	}
+
+	// Verify GOMEMLIMIT IS capped to 80% of limits.memory when limits.memory is tight (512Mi -> 410MiB).
+	tightBase := filepath.Join(t.TempDir(), "tight")
+	if err := os.MkdirAll(tightBase, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tightYAML := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kwok-kube-apiserver
+spec:
+  template:
+    spec:
+      containers:
+      - name: kube-apiserver
+        env:
+        - name: GOMEMLIMIT
+          value: 7GiB
+        resources:
+          requests:
+            cpu: "1"
+            memory: 256Mi
+          limits:
+            memory: 512Mi
+`
+	if err := os.WriteFile(filepath.Join(tightBase, "kube-apiserver.yaml"), []byte(tightYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := PatchChamberResourceProfile(tightBase, "small"); err != nil {
+		t.Fatalf("PatchChamberResourceProfile(tight): %v", err)
+	}
+	tightBytes, err := os.ReadFile(filepath.Join(tightBase, "kube-apiserver.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tightBytes), "410MiB") {
+		t.Errorf("expected GOMEMLIMIT capped to 410MiB (80%% of 512Mi limit), got:\n%s", string(tightBytes))
 	}
 
 	// Verify kwok-registry clamped 64Mi small request down to 32Mi limit.

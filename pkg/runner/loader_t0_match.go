@@ -150,7 +150,7 @@ func partitionAdmittedCandidates(
 				if cand.CreationEpoch != nil {
 					creEp = *cand.CreationEpoch
 				}
-				postT0Items = append(postT0Items, buildScheduledWorkflowItem(buildScheduledWorkflowParams{
+				lateSW := buildScheduledWorkflowItem(buildScheduledWorkflowParams{
 					RawObj:                       cand.RawObj,
 					Kind:                         cand.Kind,
 					Name:                         cand.Name,
@@ -173,7 +173,12 @@ func partitionAdmittedCandidates(
 					OverrideWorkloadNamespace:    opts.OverrideWorkloadNamespace,
 					PreserveMultiKueue:           opts.PreserveMultiKueue,
 					ScaleByWaves:                 foundLate || !hasExplicitAnn,
-				}))
+				})
+				if cand.Kind == "LeaderWorkerSet" {
+					postT0Items = append(postT0Items, expandLeaderWorkerSetScheduledItems(lateSW, cand.RawObj)...)
+				} else {
+					postT0Items = append(postT0Items, lateSW)
+				}
 				nextPostT0Seq++
 			}
 			recordKnown(cand)
@@ -481,7 +486,7 @@ func matchInitialPodsToCandidates(
 		// Tier 3: topology-contiguous resource-profile matching with per-bucket cursors & full rollback.
 		var allTopoKeys []string
 		seenTopoKey := map[string]bool{}
-		for _, tDoc := range pi.Topologies.Values() {
+		for _, tDoc := range sortedMapValues(pi.Topologies) {
 			for _, nl := range extractTopologyLevels(tDoc) {
 				if !seenTopoKey[nl] {
 					seenTopoKey[nl] = true
@@ -501,8 +506,8 @@ func matchInitialPodsToCandidates(
 			pjEntry := qualifyingInitialPods[unclaimed[j]]
 			ni := asString(piEntry.Payload["placement"])
 			nj := asString(pjEntry.Payload["placement"])
-			li := asMap(asMap(pi.Nodes.Get(ni)["metadata"])["labels"])
-			lj := asMap(asMap(pi.Nodes.Get(nj)["metadata"])["labels"])
+			li := asMap(asMap(pi.Nodes[ni]["metadata"])["labels"])
+			lj := asMap(asMap(pi.Nodes[nj]["metadata"])["labels"])
 			for _, k := range allTopoKeys {
 				vi, vj := asString(li[k]), asString(lj[k])
 				if vi != vj {

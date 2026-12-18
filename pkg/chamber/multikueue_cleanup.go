@@ -89,7 +89,7 @@ func deleteCollectionByPath(
 func deleteAllByName(ctx context.Context, cc *k8sclient.ChamberClient, listPath string, listTimeout time.Duration) (int, error) {
 	return deleteCollectionByPath(ctx, cc, listPath, listTimeout, func(o map[string]any) string {
 		if n := schema.MetaName(o); n != "" {
-			return listPath + "/" + n
+			return listPath + "/" + url.PathEscape(n)
 		}
 		return ""
 	})
@@ -412,8 +412,9 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 	for _, wave := range waves {
 		var paths []string
 		for _, ns := range sortedNS {
+			escNS := url.PathEscape(ns)
 			for _, tmpl := range wave {
-				paths = append(paths, fmt.Sprintf(tmpl, ns))
+				paths = append(paths, fmt.Sprintf(tmpl, escNS))
 			}
 		}
 		recordErr(deletePathsParallel(ctx, cc, paths))
@@ -421,26 +422,26 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 	if opts.DeleteAllQueues {
 		WaitCollectionEmpty(ctx, cc, "/api/v1/pods", inTargetNS, min(waitTimeout, 10*time.Second), "workload Pods", mgr.ChamberNamespace)
 	} else if wlNS != "" {
-		WaitCollectionEmpty(ctx, cc, fmt.Sprintf("/api/v1/namespaces/%s/pods", wlNS), nil, min(waitTimeout, 10*time.Second), "", mgr.ChamberNamespace)
+		WaitCollectionEmpty(ctx, cc, fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(wlNS)), nil, min(waitTimeout, 10*time.Second), "", mgr.ChamberNamespace)
 	}
 
 	// Wave 2: Delete Workloads + wait empty.
 	wlPaths := make([]string, 0, len(sortedNS))
 	for _, ns := range sortedNS {
-		wlPaths = append(wlPaths, fmt.Sprintf("%s/namespaces/%s/workloads", api, ns))
+		wlPaths = append(wlPaths, fmt.Sprintf("%s/namespaces/%s/workloads", api, url.PathEscape(ns)))
 	}
 	recordErr(deletePathsParallel(ctx, cc, wlPaths))
 	if opts.DeleteAllQueues {
 		WaitCollectionEmpty(ctx, cc, api+"/workloads", inTargetNS, min(waitTimeout, 15*time.Second), "Workloads", mgr.ChamberNamespace)
 	} else if wlNS != "" {
-		WaitCollectionEmpty(ctx, cc, fmt.Sprintf("%s/namespaces/%s/workloads", api, wlNS), nil, min(waitTimeout, 15*time.Second), "", mgr.ChamberNamespace)
+		WaitCollectionEmpty(ctx, cc, fmt.Sprintf("%s/namespaces/%s/workloads", api, url.PathEscape(wlNS)), nil, min(waitTimeout, 15*time.Second), "", mgr.ChamberNamespace)
 	}
 
 	// Wave 3: Delete LocalQueues -> ClusterQueues + wait ClusterQueues empty.
 	if opts.DeleteAllQueues {
 		lqPaths := make([]string, 0, len(sortedNS))
 		for _, ns := range sortedNS {
-			lqPaths = append(lqPaths, fmt.Sprintf("%s/namespaces/%s/localqueues", api, ns))
+			lqPaths = append(lqPaths, fmt.Sprintf("%s/namespaces/%s/localqueues", api, url.PathEscape(ns)))
 		}
 		recordErr(deletePathsParallel(ctx, cc, lqPaths))
 		if opts.BackgroundPropagation {

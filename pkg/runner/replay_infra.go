@@ -220,7 +220,9 @@ func ExecuteScheduledInfraEvent(
 	}
 	var liveNode map[string]any
 	if len(rawLive) > 0 {
-		_ = json.Unmarshal(rawLive, &liveNode)
+		if uErr := json.Unmarshal(rawLive, &liveNode); uErr != nil {
+			return false, "", fmt.Errorf("decode live Node %q: %w", ie.Name, uErr)
+		}
 	}
 	liveMeta := asMap(liveNode["metadata"])
 	liveLabels := asMap(liveMeta["labels"])

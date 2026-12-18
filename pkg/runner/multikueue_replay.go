@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
 )
 
@@ -39,6 +40,7 @@ type MultiKueueReplayOptions struct {
 	WorkerOutageIntervals     map[string][]metrics.OutageInterval
 	UnreachableWorkers        map[string]bool
 	Speedup                   float64
+	EnableWatchCache          bool
 	Out                       io.Writer
 	ErrOut                    io.Writer
 }
@@ -109,6 +111,40 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 	s, err := newMultiKueueReplaySession(federation, mkBundle, opts)
 	if err != nil {
 		return ReplayResult{}, nil, err
+	}
+	if opts.EnableWatchCache {
+		var attachedCaches []struct {
+			mgr *chamber.ChamberManager
+			wc  *k8sclient.ClusterWatchCache
+		}
+		for _, mgr := range federation.AllManagers() {
+			if mgr == nil || mgr.WatchCache() != nil {
+				continue
+			}
+			cc := mgr.ChamberClient()
+			if cc == nil || cc.Clientset() == nil || cc.Dynamic() == nil {
+				continue
+			}
+			wc, wcErr := k8sclient.NewClusterWatchCache(cc, true)
+			if wcErr != nil {
+				continue
+			}
+			if wc.Start(ctx, 5*time.Second) == nil {
+				mgr.SetWatchCache(wc)
+				attachedCaches = append(attachedCaches, struct {
+					mgr *chamber.ChamberManager
+					wc  *k8sclient.ClusterWatchCache
+				}{mgr: mgr, wc: wc})
+			} else {
+				wc.Stop()
+			}
+		}
+		defer func() {
+			for _, entry := range attachedCaches {
+				entry.mgr.SetWatchCache(nil)
+				entry.wc.Stop()
+			}
+		}()
 	}
 
 	s.outageCtx, s.outageCancel = context.WithCancel(ctx)

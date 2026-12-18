@@ -16,9 +16,11 @@ package chamber
 
 import (
 	"fmt"
-	"os"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"path/filepath"
-	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -252,61 +254,103 @@ type DiscoveredFeatureGates struct {
 	DefaultOff map[string]bool
 }
 
-var (
-	fgConstRe = regexp.MustCompile(`(?m)^\t(\w+)\s+featuregate\.Feature\s*=\s*"(\w+)"`)
-	fgBlockRe = regexp.MustCompile(`(?ms)^\t(\w+):\s*\{(.*?)^\t\},`)
-	fgSpecRe  = regexp.MustCompile(`Default:\s*(true|false),\s*PreRelease:\s*featuregate\.(\w+)(?:,\s*LockToDefault:\s*(true|false))?`)
-)
-
-// DiscoverKueueFeatureGatesFromSource inspects `<kueueBuildDir>/pkg/features/kube_features.go`
-// when building from a custom Kueue source checkout.
+// DiscoverKueueFeatureGatesFromSource parses `<kueueBuildDir>/pkg/features/kube_features.go`
+// via go/parser + go/ast when building from a custom Kueue source checkout.
 func DiscoverKueueFeatureGatesFromSource(kueueBuildDir string) (*DiscoveredFeatureGates, bool) {
 	if strings.TrimSpace(kueueBuildDir) == "" {
 		return nil, false
 	}
 	fgPath := filepath.Join(kueueBuildDir, "pkg", "features", "kube_features.go")
-	raw, err := os.ReadFile(fgPath)
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, fgPath, nil, 0)
 	if err != nil {
 		return nil, false
 	}
-	text := string(raw)
-	constMatches := fgConstRe.FindAllStringSubmatch(text, -1)
-	if len(constMatches) == 0 {
-		return nil, false
-	}
 
-	consts := make(map[string]string, len(constMatches))
-	known := make(map[string]bool, len(constMatches))
-	for _, m := range constMatches {
-		consts[m[1]] = m[2]
-		known[m[2]] = true
-	}
-
+	consts := make(map[string]string)
+	known := make(map[string]bool)
 	locked := make(map[string]bool)
 	deprecated := make(map[string]bool)
 	defaultOff := make(map[string]bool)
 
-	if _, after, found := strings.Cut(text, "var defaultVersionedFeatureGates ="); found {
-		vblock, _, _ := strings.Cut(after, "\n}\n")
-		for _, bm := range fgBlockRe.FindAllStringSubmatch(vblock, -1) {
-			cname, body := bm[1], bm[2]
-			gname, ok := consts[cname]
-			if !ok {
-				gname = cname
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok || !isFeatureGateFeatureType(vs.Type) {
+				continue
 			}
-			known[gname] = true
-			specs := fgSpecRe.FindAllStringSubmatch(body, -1)
-			if len(specs) > 0 {
-				last := specs[len(specs)-1]
-				defBool := last[1] == "true"
-				preRel := last[2]
-				lockToDef := last[3]
-				if lockToDef == "true" || preRel == "GA" {
-					locked[gname] = defBool
-				} else if preRel == "Deprecated" {
-					deprecated[gname] = defBool
-				} else if !defBool {
-					defaultOff[gname] = true
+			for i, name := range vs.Names {
+				if i >= len(vs.Values) {
+					continue
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				val, uErr := strconv.Unquote(lit.Value)
+				if uErr != nil || val == "" {
+					continue
+				}
+				consts[name.Name] = val
+				known[val] = true
+			}
+		}
+	}
+	if len(consts) == 0 {
+		return nil, false
+	}
+
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if name.Name != "defaultVersionedFeatureGates" || i >= len(vs.Values) {
+					continue
+				}
+				cl, ok := vs.Values[i].(*ast.CompositeLit)
+				if !ok {
+					continue
+				}
+				for _, elt := range cl.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					gname := resolveGateKey(kv.Key, consts)
+					if gname == "" {
+						continue
+					}
+					known[gname] = true
+					specList, ok := kv.Value.(*ast.CompositeLit)
+					if !ok || len(specList.Elts) == 0 {
+						continue
+					}
+					lastSpec, ok := specList.Elts[len(specList.Elts)-1].(*ast.CompositeLit)
+					if !ok {
+						continue
+					}
+					defBool, preRel, lockToDef, hasSpec := parseVersionedFeatureSpec(lastSpec)
+					if !hasSpec {
+						continue
+					}
+					if lockToDef || preRel == "GA" {
+						locked[gname] = defBool
+					} else if preRel == "Deprecated" {
+						deprecated[gname] = defBool
+					} else if !defBool {
+						defaultOff[gname] = true
+					}
 				}
 			}
 		}
@@ -318,6 +362,63 @@ func DiscoverKueueFeatureGatesFromSource(kueueBuildDir string) (*DiscoveredFeatu
 		Deprecated: deprecated,
 		DefaultOff: defaultOff,
 	}, true
+}
+
+func isFeatureGateFeatureType(expr ast.Expr) bool {
+	sel, ok := expr.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == "featuregate" && sel.Sel.Name == "Feature"
+}
+
+func resolveGateKey(expr ast.Expr, consts map[string]string) string {
+	switch k := expr.(type) {
+	case *ast.Ident:
+		if v, ok := consts[k.Name]; ok {
+			return v
+		}
+		return k.Name
+	case *ast.BasicLit:
+		if k.Kind == token.STRING {
+			if v, err := strconv.Unquote(k.Value); err == nil {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func parseVersionedFeatureSpec(spec *ast.CompositeLit) (defBool bool, preRel string, lockToDef bool, ok bool) {
+	var hasDefault, hasPreRel bool
+	for _, elt := range spec.Elts {
+		kv, isKV := elt.(*ast.KeyValueExpr)
+		if !isKV {
+			continue
+		}
+		key, isIdent := kv.Key.(*ast.Ident)
+		if !isIdent {
+			continue
+		}
+		switch key.Name {
+		case "Default":
+			if val, isID := kv.Value.(*ast.Ident); isID {
+				defBool = val.Name == "true"
+				hasDefault = true
+			}
+		case "PreRelease":
+			if sel, isSel := kv.Value.(*ast.SelectorExpr); isSel {
+				preRel = sel.Sel.Name
+				hasPreRel = true
+			}
+		case "LockToDefault":
+			if val, isID := kv.Value.(*ast.Ident); isID {
+				lockToDef = val.Name == "true"
+			}
+		}
+	}
+	return defBool, preRel, lockToDef, hasDefault && hasPreRel
 }
 
 func allFeatureGateAncestors(gate string) []string {

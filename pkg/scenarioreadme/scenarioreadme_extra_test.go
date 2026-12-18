@@ -63,7 +63,7 @@ func TestSpecOnlyInitPodsMultiTopologyAndLegacyWorkloadState(t *testing.T) {
 			"timestamp": t1, "eventType": "New",
 			"payload": map[string]any{
 				"objectKind": "Job", "name": "legacy-job", "namespace": "team-a", "localQueueName": "lq-main",
-				"object": makeTestJob("legacy-job", "team-a", "lq-main", "4", "8Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "60"}),
+				"object": makeTestJob("legacy-job", "team-a", "lq-main", "4", "8Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "4800"}),
 			},
 		},
 	})
@@ -76,8 +76,8 @@ func TestSpecOnlyInitPodsMultiTopologyAndLegacyWorkloadState(t *testing.T) {
 	if len(a.UnadmittedWFs) != 1 || a.UnadmittedWFs[0].Name != "legacy-job" {
 		t.Fatalf("expected legacy-job inferred as NotAdmitted via spec.suspend, got %d", len(a.UnadmittedWFs))
 	}
-	if a.InitPodProfiles.CountOf([]KVStr{{"cpu", "2"}, {"memory", "16Gi"}}) != 1 {
-		t.Fatalf("expected spec-only pod profile with 16Gi memory")
+	if a.InitPodProfiles["`cpu: 2`, `memory: 16Gi`"] != 1 {
+		t.Fatalf("expected spec-only pod profile with 16Gi memory, got %v", a.InitPodProfiles)
 	}
 
 	md, err := GenerateReadmeForScenarioWithOptions(scDir, RenderOptions{

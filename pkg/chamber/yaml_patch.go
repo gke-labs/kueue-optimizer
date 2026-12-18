@@ -26,7 +26,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -318,34 +317,10 @@ func encodeValueToNode(v any) (*yaml.Node, error) {
 }
 
 func copyDirRecursive(src, dst string) error {
-	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		if d.IsDir() {
-			info, statErr := d.Info()
-			perm := os.FileMode(0o755)
-			if statErr == nil {
-				perm = info.Mode().Perm()
-			}
-			return os.MkdirAll(target, perm)
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		info, statErr := d.Info()
-		perm := os.FileMode(0o644)
-		if statErr == nil {
-			perm = info.Mode().Perm()
-		}
-		return os.WriteFile(target, data, perm)
-	})
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	return os.CopyFS(dst, os.DirFS(src))
 }
 
 func parseYAMLDocsStrict(rawText string) ([]map[string]any, error) {

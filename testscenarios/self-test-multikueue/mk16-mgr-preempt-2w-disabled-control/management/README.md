@@ -96,7 +96,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:04Z` (offset `+4.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **4.0s** |
 | **Unadmitted Workload Submission Count** | **12** workloads (plus **0** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **180.00 workloads/min** (**10800.0 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **165.00 workloads/min** (**9900.0 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=0.36s`, `P90=0.00s`, `P99=3.60s`, `max=4.00s` |
 
 ```text
@@ -131,6 +131,8 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | :--- | ---: | ---: | ---: | ---: | ---: |
 
 #### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+
+*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 

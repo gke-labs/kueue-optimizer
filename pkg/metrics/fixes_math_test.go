@@ -1,0 +1,763 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package metrics
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+)
+
+func TestCounterExactStartBaselineAndEndEpochBound(t *testing.T) {
+	// Pre-existing series starting at exact startEpoch (100) with value 10 must use 10 as baseline
+	// (delta = 15 - 10 = 5, NOT 15). Post-run sample at 125 must be excluded by endEpoch = 120.
+	existing := Series{
+		Metric: map[string]string{"cluster_queue": "cq1"},
+		Values: []SamplePair{
+			{Timestamp: 100, Value: "10"},
+			{Timestamp: 110, Value: "13"},
+			{Timestamp: 120, Value: "15"},
+			{Timestamp: 125, Value: "99"},
+		},
+	}
+	if got := CounterSeriesTotalIncreaseInWindow(existing, 100, 120); math.Abs(got-5.0) > 1e-9 {
+		t.Fatalf("existing series at exact startEpoch with endEpoch bound: want 5.0, got %v", got)
+	}
+
+	// Brand-new series appearing strictly after startEpoch (105 > 100) has baseline 0.0 -> delta 7.0.
+	brandNew := Series{
+		Metric: map[string]string{"cluster_queue": "cq2"},
+		Values: []SamplePair{
+			{Timestamp: 105, Value: "3"},
+			{Timestamp: 120, Value: "7"},
+			{Timestamp: 130, Value: "50"},
+		},
+	}
+	if got := CounterSeriesTotalIncreaseInWindow(brandNew, 100, 120); math.Abs(got-7.0) > 1e-9 {
+		t.Fatalf("brand-new series after startEpoch bounded by endEpoch: want 7.0, got %v", got)
+	}
+
+	// Series appearing ONLY after endEpoch (post-run cleanup) must contribute 0 and be omitted from ReportCounter.
+	postRunOnly := Series{
+		Metric: map[string]string{"cluster_queue": "cleanup-only"},
+		Values: []SamplePair{
+			{Timestamp: 125, Value: "4"},
+		},
+	}
+	if got := CounterSeriesTotalIncreaseInWindow(postRunOnly, 100, 120); got != 0.0 {
+		t.Fatalf("post-run only series must return 0, got %v", got)
+	}
+
+	// Counter reset mid-window starting from exact startEpoch baseline 10:
+	// raw 10 -> 18 (+8) -> 2 (+2) -> 6 (+4) => 14, ignoring post-end 130 -> 50.
+	withReset := Series{
+		Metric: map[string]string{"cluster_queue": "cq-reset"},
+		Values: []SamplePair{
+			{Timestamp: 100, Value: "10"},
+			{Timestamp: 110, Value: "18"},
+			{Timestamp: 115, Value: "2"},
+			{Timestamp: 120, Value: "6"},
+			{Timestamp: 130, Value: "50"},
+		},
+	}
+	if got := CounterSeriesTotalIncreaseInWindow(withReset, 100, 120); math.Abs(got-14.0) > 1e-9 {
+		t.Fatalf("exact startEpoch + reset + endEpoch bound: want 14.0, got %v", got)
+	}
+
+	// ReportCounter must respect both exact startEpoch baseline and endEpoch upper bound.
+	rows := ReportCounter([]Series{existing, brandNew, postRunOnly}, 100, 120, 5, 30)
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 in-window counter rows (cleanup-only excluded), got %+v", rows)
+	}
+	if rows[0].Labels != "cluster_queue=cq1" || rows[0].TotalInc != "5.00" {
+		t.Errorf("cq1 TotalInc mismatch: got %+v", rows[0])
+	}
+	if rows[1].Labels != "cluster_queue=cq2" || rows[1].TotalInc != "7.00" {
+		t.Errorf("cq2 TotalInc mismatch: got %+v", rows[1])
+	}
+}
+
+func TestReportCounterExcludes30sRampUpPrefix(t *testing.T) {
+	// Constant rate of 1/sec over [100, 190] (span = 90s >= 30s).
+	// Excluding truncated ramp-up prefix t < 130 gives exact 30.00 across all percentiles and AVG.
+	vals := make([]SamplePair, 0, 91)
+	for i := 0; i <= 90; i++ {
+		vals = append(vals, SamplePair{
+			Timestamp: 100.0 + float64(i),
+			Value:     strconv.Itoa(100 + i), // pre-existing baseline 100 at t=100
+		})
+	}
+	rows := ReportCounter([]Series{{
+		Metric: map[string]string{"cluster_queue": "steady"},
+		Values: vals,
+	}}, 100, 190, 1.0, 30.0)
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 counter row, got %+v", rows)
+	}
+	r := rows[0]
+	if r.P50 != "30.00" || r.P90 != "30.00" || r.P99 != "30.00" || r.Avg != "30.00" || r.TotalInc != "90.00" {
+		t.Fatalf("30s ramp-up exclusion failed: want all 30.00 / TotalInc 90.00, got %+v", r)
+	}
+
+	// Exact boundary span == windowSec (30s): evaluates single full window [100, 130] -> 30.00.
+	boundaryRows := ReportCounter([]Series{{
+		Metric: map[string]string{"cluster_queue": "boundary"},
+		Values: vals[:31],
+	}}, 100, 130, 1.0, 30.0)
+	if len(boundaryRows) != 1 || boundaryRows[0].Avg != "30.00" || boundaryRows[0].TotalInc != "30.00" {
+		t.Fatalf("exact windowSec boundary failed: got %+v", boundaryRows)
+	}
+
+	// Short run (span = 10s < 30s) falls back to all timestamps without dropping the series.
+	shortRows := ReportCounter([]Series{{
+		Metric: map[string]string{"cluster_queue": "short"},
+		Values: vals[:11],
+	}}, 100, 110, 1.0, 30.0)
+	if len(shortRows) != 1 || shortRows[0].P50 != "5.00" || shortRows[0].TotalInc != "10.00" {
+		t.Fatalf("short run fallback failed: got %+v", shortRows)
+	}
+}
+
+func TestHistogramUpperBoundAndExactWorkloadWaitTimes(t *testing.T) {
+	// 1. Finite populated upper bound (<=5s, ignoring empty le=10s bucket).
+	finiteEnd := map[string][]Series{
+		"kueue_admission_wait_time_seconds_bucket": {
+			{Metric: map[string]string{"cluster_queue": "cq1", "le": "1"}, Value: &SamplePair{200, "2"}},
+			{Metric: map[string]string{"cluster_queue": "cq1", "le": "5"}, Value: &SamplePair{200, "5"}},
+			{Metric: map[string]string{"cluster_queue": "cq1", "le": "10"}, Value: &SamplePair{200, "5"}},
+			{Metric: map[string]string{"cluster_queue": "cq1", "le": "+Inf"}, Value: &SamplePair{200, "5"}},
+		},
+		"kueue_admission_wait_time_seconds_sum":   {{Metric: map[string]string{"cluster_queue": "cq1"}, Value: &SamplePair{200, "12"}}},
+		"kueue_admission_wait_time_seconds_count": {{Metric: map[string]string{"cluster_queue": "cq1"}, Value: &SamplePair{200, "5"}}},
+	}
+	hRows := ReportHistogram(finiteEnd, nil, MetricSpec{Name: "kueue_admission_wait_time_seconds", MetricType: MetricTypeHistogram}, nil)
+	if len(hRows) != 1 || hRows[0].Max != "<=5s" {
+		t.Fatalf("expected honest upper populated finite bucket bound <=5s, got %+v", hRows)
+	}
+
+	// 2. Overflow into +Inf bucket: must report >5s (never bogus 5.00s).
+	overflowEnd := map[string][]Series{
+		"kueue_admission_wait_time_seconds_bucket": {
+			{Metric: map[string]string{"cluster_queue": "cq1", "le": "1"}, Value: &SamplePair{200, "1"}},
+			{Metric: map[string]string{"cluster_queue": "cq1", "le": "5"}, Value: &SamplePair{200, "3"}},
+			{Metric: map[string]string{"cluster_queue": "cq1", "le": "+Inf"}, Value: &SamplePair{200, "5"}},
+		},
+		"kueue_admission_wait_time_seconds_sum":   {{Metric: map[string]string{"cluster_queue": "cq1"}, Value: &SamplePair{200, "80"}}},
+		"kueue_admission_wait_time_seconds_count": {{Metric: map[string]string{"cluster_queue": "cq1"}, Value: &SamplePair{200, "5"}}},
+	}
+	ovRows := ReportHistogram(overflowEnd, nil, MetricSpec{Name: "kueue_admission_wait_time_seconds", MetricType: MetricTypeHistogram}, nil)
+	if len(ovRows) != 1 || ovRows[0].Max != ">5s" {
+		t.Fatalf("expected honest overflow bound >5s, got %+v", ovRows)
+	}
+
+	// 3. Exact Workload wait times from typed ClusterSnapshot workloads sorted by WorkloadPriorityClass.Value.
+	makePrioWL := func(name, pc string, createdEp, admitEp float64) map[string]any {
+		wl := makeWorkload(name, "ai-lab",
+			[]any{makePodSet("main", 1, "1", nil, nil)},
+			[]any{map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(admitEp)}},
+			map[string]any{"creationTimestamp": iso(createdEp)},
+			nil,
+		)
+		wl["spec"].(map[string]any)["priorityClassRef"] = map[string]any{
+			"group": "kueue.x-k8s.io",
+			"kind":  "WorkloadPriorityClass",
+			"name":  pc,
+		}
+		return wl
+	}
+	snap := map[string]any{
+		"priorityClasses": map[string]any{
+			"zebra-top":    1000,
+			"critical-low": 10,
+		},
+		"workloads": []any{
+			makePrioWL("wl-z1", "zebra-top", 100, 102),    // wait = 2s
+			makePrioWL("wl-z2", "zebra-top", 100, 106),    // wait = 6s
+			makePrioWL("wl-c1", "critical-low", 100, 110), // wait = 10s
+			makePrioWL("wl-c2", "critical-low", 100, 130), // wait = 30s
+			makePrioWL("wl-pre", "zebra-top", 50, 60),     // pre-window -> excluded
+			makePrioWL("wl-post", "zebra-top", 210, 220),  // post-window -> excluded
+		},
+	}
+	exact := ComputeExactWorkloadWaitTimesFromSnapshot(snap, 100, 200)
+	if exact == nil || len(exact.ByPriority) != 2 || exact.Overall == nil {
+		t.Fatalf("unexpected exact wait summary: %+v", exact)
+	}
+	// zebra-top (1000) must sort BEFORE critical-low (10) despite name heuristic!
+	if exact.ByPriority[0].PriorityClass != "zebra-top" || exact.ByPriority[1].PriorityClass != "critical-low" {
+		t.Fatalf("expected priority sort by WorkloadPriorityClass.Value descending, got %+v", exact.ByPriority)
+	}
+	if exact.ByPriority[0].Count != 2 || exact.ByPriority[0].AvgSec != 4.0 || exact.ByPriority[0].MaxSec != 6.0 {
+		t.Errorf("zebra-top exact wait mismatch: %+v", exact.ByPriority[0])
+	}
+	if exact.ByPriority[1].Count != 2 || exact.ByPriority[1].AvgSec != 20.0 || exact.ByPriority[1].MaxSec != 30.0 {
+		t.Errorf("critical-low exact wait mismatch: %+v", exact.ByPriority[1])
+	}
+	// Overall waits: [2, 6, 10, 30] -> P50 = 8, AVG = 12, MAX = 30.
+	if exact.Overall.Count != 4 || exact.Overall.P50Sec != 8.0 || exact.Overall.AvgSec != 12.0 || exact.Overall.MaxSec != 30.0 {
+		t.Errorf("overall exact wait mismatch: %+v", exact.Overall)
+	}
+	rows := FormatExactWaitTimeRows(exact)
+	if len(rows) != 3 || rows[2][0] != "ALL (Across All Priorities)" || rows[2][5] != "30.00s" || rows[2][6] != "4" {
+		t.Errorf("FormatExactWaitTimeRows mismatch: %+v", rows)
+	}
+}
+
+func TestQuotaPerCQEntityAveragingUsageVsReservationAndJainFairness(t *testing.T) {
+	// CQ-A has 10 timestamps at 10% (time-avg = 10%), CQ-B has 2 timestamps at 90% (time-avg = 90%).
+	// Pooling raw samples would give AVG 23.33% and P50 10%.
+	// Per-entity time-averaging first gives entity averages [10, 90]:
+	// P50 = 50.00%, P90 = 82.00%, P99 = 89.20%, AVG = 50.00%, MAX = 90.00%.
+	cqAQ := make([]SamplePair, 0, 10)
+	cqAU := make([]SamplePair, 0, 10)
+	for i := 0; i < 10; i++ {
+		ts := 100.0 + float64(i)
+		cqAQ = append(cqAQ, SamplePair{ts, "10"})
+		cqAU = append(cqAU, SamplePair{ts, "1"})
+	}
+	end := 110.0
+	rbn := map[string][]Series{
+		"kueue_cluster_queue_nominal_quota": {
+			{Metric: map[string]string{"cluster_queue": "cq-a", "cohort": "coh-1", "flavor": "f", "resource": "cpu"}, Values: cqAQ},
+			{Metric: map[string]string{"cluster_queue": "cq-b", "cohort": "coh-1", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}, {101, "10"}}},
+		},
+		"kueue_cluster_queue_resource_usage": {
+			{Metric: map[string]string{"cluster_queue": "cq-a", "cohort": "coh-1", "flavor": "f", "resource": "cpu"}, Values: cqAU},
+			{Metric: map[string]string{"cluster_queue": "cq-b", "cohort": "coh-1", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "9"}, {101, "9"}}},
+		},
+		// Reservation differs from usage (e.g., quota-reserved awaiting AdmissionCheck) -> used for Cohort fallback, NOT CQ usage!
+		"kueue_cluster_queue_resource_reservation": {
+			{Metric: map[string]string{"cluster_queue": "cq-a", "cohort": "coh-1", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "5"}, {101, "5"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-b", "cohort": "coh-1", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}, {101, "10"}}},
+		},
+	}
+
+	rows, fairness := ReportAggregatedQuotaUtilizationWithFairness(rbn, 100, &end)
+	foundPerCQ := false
+	foundCohort := false
+	for _, r := range rows {
+		if r[0] == "ClusterQueue Quotas (Per-CQ, n=2)" {
+			foundPerCQ = true
+			if r[2] != "50.00%" || r[3] != "82.00%" || r[4] != "89.20%" || r[5] != "50.00%" || r[6] != "90.00%" {
+				t.Errorf("Per-CQ entity-averaged stats mismatch: %v", r)
+			}
+		}
+		if r[0] == "Cohort: coh-1" {
+			foundCohort = true
+			// At t=100,101 reservations = 5+10 = 15 out of 20 -> 75%; t=102..109 reservation=0/10 -> 0%
+			// Confirms Cohort fallback used reservations (max 75%), NOT usage (max 50%)!
+			if r[6] != "75.00%" {
+				t.Errorf("Cohort fallback should use reservation metric (max 75.00%%), got %v", r)
+			}
+		}
+	}
+	if !foundPerCQ || !foundCohort {
+		t.Fatalf("missing expected Per-CQ or Cohort rows: %+v", rows)
+	}
+
+	// Jain's fairness for [10, 90]: (100)^2 / (2 * (100 + 8100)) = 10000 / 16400 = 0.609756...
+	wantJain := (100.0 * 100.0) / (2.0 * (10.0*10.0 + 90.0*90.0))
+	if len(fairness.ByResource) != 1 || fairness.ByResource[0].Resource != "cpu" ||
+		fairness.ByResource[0].ActiveCQCount != 2 || math.Abs(fairness.ByResource[0].JainFairnessIndex-wantJain) > 1e-6 {
+		t.Fatalf("Jain fairness mismatch: want %.6f, got %+v", wantJain, fairness)
+	}
+
+	// Direct JainFairnessIndex edge cases.
+	if got := JainFairnessIndex([]float64{50, 50}); math.Abs(got-1.0) > 1e-9 {
+		t.Errorf("equal allocations Jain: want 1.0, got %v", got)
+	}
+	if got := JainFairnessIndex([]float64{100, 0}); math.Abs(got-0.5) > 1e-9 {
+		t.Errorf("1-of-2 allocation Jain: want 0.5, got %v", got)
+	}
+	if got := JainFairnessIndex([]float64{100, 0, 0, 0}); math.Abs(got-0.25) > 1e-9 {
+		t.Errorf("1-of-4 allocation Jain: want 0.25, got %v", got)
+	}
+	if got := JainFairnessIndex([]float64{0, 0}); math.Abs(got-1.0) > 1e-9 {
+		t.Errorf("all-zero allocation Jain: want 1.0, got %v", got)
+	}
+	if got := JainFairnessIndex(nil); got != 0.0 {
+		t.Errorf("empty Jain: want 0.0, got %v", got)
+	}
+}
+
+func TestMultiKueueQuotaNoBackwardFillBeforeWorkerFirstSample(t *testing.T) {
+	// worker-01 starts at t=100 (100% util at 100, 110, 120).
+	// worker-02's first observed scrape is wFirst = 110 (100% at 110, 0% at 120).
+	// worker-02 MUST NOT be backward-filled into t=100!
+	bundle := &MultiKueueMetricsBundle{
+		StartEpoch: 100,
+		EndEpoch:   120,
+		Step:       10,
+		Workers: map[string]*ChamberMetricsPayload{
+			"worker-01": {
+				Name:      "worker-01",
+				Namespace: "mk-w1",
+				RangeByName: map[string][]Series{
+					"kueue_cluster_queue_nominal_quota": {
+						{Metric: map[string]string{"cluster_queue": "cq", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}, {110, "10"}, {120, "10"}}},
+					},
+					"kueue_cluster_queue_resource_usage": {
+						{Metric: map[string]string{"cluster_queue": "cq", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}, {110, "10"}, {120, "10"}}},
+					},
+				},
+			},
+			"worker-02": {
+				Name:      "worker-02",
+				Namespace: "mk-w2",
+				RangeByName: map[string][]Series{
+					"kueue_cluster_queue_nominal_quota": {
+						{Metric: map[string]string{"cluster_queue": "cq", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{110, "10"}, {120, "10"}}},
+					},
+					"kueue_cluster_queue_resource_usage": {
+						{Metric: map[string]string{"cluster_queue": "cq", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{110, "10"}, {120, "0"}}},
+					},
+				},
+			},
+		},
+	}
+
+	rows := AggregateWorkerQuotaUtilization(bundle)
+	foundW2 := false
+	foundFleet := false
+	for _, r := range rows {
+		if r[0] == "Worker: worker-02/cq" {
+			foundW2 = true
+			// Observed only at 110 (100%) and 120 (0%) -> AVG = 50.00% (old buggy backward-fill gave 66.67%!).
+			if r[5] != "50.00%" {
+				t.Errorf("worker-02 must not backward-fill into t=100: want AVG 50.00%%, got %v", r)
+			}
+		}
+		if r[0] == "Worker Fleet Total (All)" {
+			foundFleet = true
+			// t=100: worker-01 only (10/10=100%); t=110: both (20/20=100%); t=120: both (10/20=50%) -> AVG = 83.33%.
+			if r[5] != "83.33%" {
+				t.Errorf("fleet total must exclude worker-02 before wFirst=110: want AVG 83.33%%, got %v", r)
+			}
+		}
+	}
+	if !foundW2 || !foundFleet {
+		t.Fatalf("missing expected rows: %+v", rows)
+	}
+}
+
+func TestEvictionsVsReclaimsLabelsAndPreemptedDueToCQReclaim(t *testing.T) {
+	// Non-reclaim evictions (Deactivated, InClusterQueue) must NOT be counted as Total Reclaims;
+	// PreemptedDueToClusterQueueReclaim MUST be attributed to Total Reclaims;
+	// post-endEpoch events at t=130 must be ignored when end=120.
+	rbn := map[string][]Series{
+		"kueue_evicted_workloads_total": {
+			{Metric: map[string]string{"reason": "Deactivated", "priority_class": "low"}, Values: []SamplePair{{100, "0"}, {115, "3"}, {130, "10"}}},
+			{Metric: map[string]string{"reason": "Preempted", "underlying_cause": "InClusterQueue", "priority_class": "low"}, Values: []SamplePair{{100, "0"}, {115, "2"}}},
+			{Metric: map[string]string{"reason": "PreemptedDueToClusterQueueReclaim", "priority_class": "low"}, Values: []SamplePair{{100, "0"}, {115, "4"}, {130, "9"}}},
+		},
+		"kueue_preempted_workloads_total": {
+			{Metric: map[string]string{"reason": "InClusterQueue"}, Values: []SamplePair{{100, "0"}, {115, "2"}}},
+			{Metric: map[string]string{"reason": "PreemptedDueToClusterQueueReclaim"}, Values: []SamplePair{{100, "0"}, {115, "4"}, {130, "9"}}},
+		},
+	}
+	stats := ComputeEvictionsAndReclaimsStatsInWindow(rbn, 100, 120)
+	if stats.TotalEvictions != 9 {
+		t.Errorf("TotalEvictions bounded to [100,120]: want 9 (3+2+4), got %v", stats.TotalEvictions)
+	}
+	if stats.TotalReclaims != 4 || stats.ClusterQueueReclaim != 4 {
+		t.Errorf("TotalReclaims must only count reclaim reasons (PreemptedDueToClusterQueueReclaim=4), got %+v", stats)
+	}
+	summary, breakdown := FormatEvictionsAndReclaimsRows(stats)
+	if summary[0][0] != "Total Evictions" || summary[0][1] != "kueue_evicted_workloads_total" || summary[0][2] != "9" {
+		t.Errorf("Total Evictions row mismatch: %v", summary[0])
+	}
+	if summary[1][0] != "Total Reclaims" || summary[1][1] != "kueue_preempted_workloads_total" || summary[1][2] != "4" || !strings.Contains(summary[1][3], "PreemptedDueToClusterQueueReclaim=4") {
+		t.Errorf("Total Reclaims row mismatch: %v", summary[1])
+	}
+	foundReclaimBrk := false
+	foundPreemptBrk := false
+	for _, b := range breakdown {
+		if b[0] == "Reclaim (by reason)" && b[1] == "reason=PreemptedDueToClusterQueueReclaim" && b[2] == "4" {
+			foundReclaimBrk = true
+		}
+		if b[0] == "Preemption (by reason)" && b[1] == "reason=InClusterQueue" && b[2] == "2" {
+			foundPreemptBrk = true
+		}
+	}
+	if !foundReclaimBrk || !foundPreemptBrk {
+		t.Errorf("expected separated Reclaim vs Preemption breakdown labels, got %+v", breakdown)
+	}
+}
+
+func TestDispatchSummaryConsistencyAndEndEpochBounds(t *testing.T) {
+	bundle := &MultiKueueMetricsBundle{
+		StartEpoch: 100,
+		EndEpoch:   200,
+		Step:       1,
+		Manager: &ChamberMetricsPayload{
+			Name:      "manager",
+			Namespace: "mk-mgr",
+			RangeByName: map[string][]Series{
+				"multikueue_workloads_dispatched_total": {
+					{Metric: map[string]string{"cluster": "worker-01"}, Values: []SamplePair{{100, "0"}, {190, "9"}, {220, "99"}}},
+					{Metric: map[string]string{"cluster": "worker-02"}, Values: []SamplePair{{100, "0"}, {190, "3"}, {220, "99"}}},
+				},
+				"multikueue_workloads_admitted_total": {
+					{Metric: map[string]string{"cluster": "worker-01"}, Values: []SamplePair{{100, "0"}, {190, "9"}, {220, "99"}}},
+					{Metric: map[string]string{"cluster": "worker-02"}, Values: []SamplePair{{100, "0"}, {190, "3"}, {220, "99"}}},
+				},
+			},
+		},
+		Workers: map[string]*ChamberMetricsPayload{
+			"worker-01": {
+				Name:      "worker-01",
+				Namespace: "mk-w1",
+				RangeByName: map[string][]Series{
+					"kueue_admitted_workloads_total": {{Metric: map[string]string{"cluster_queue": "cq"}, Values: []SamplePair{{100, "0"}, {190, "9"}, {220, "50"}}}},
+					"kueue_finished_workloads_total": {{Metric: map[string]string{"cluster_queue": "cq"}, Values: []SamplePair{{100, "0"}, {190, "9"}, {220, "50"}}}},
+				},
+			},
+			"worker-02": {
+				Name:      "worker-02",
+				Namespace: "mk-w2",
+				RangeByName: map[string][]Series{
+					"kueue_admitted_workloads_total": {{Metric: map[string]string{"cluster_queue": "cq"}, Values: []SamplePair{{100, "0"}, {190, "3"}, {220, "50"}}}},
+					"kueue_finished_workloads_total": {{Metric: map[string]string{"cluster_queue": "cq"}, Values: []SamplePair{{100, "0"}, {190, "3"}, {220, "50"}}}},
+				},
+			},
+		},
+	}
+
+	_, ds := AggregateMultiKueueDispatchAndLoadBalance(bundle)
+	if ds.TotalManagerAdmitted != 12 || ds.TotalWorkerFinished != 12 {
+		t.Fatalf("expected post-endEpoch (220) counter jumps excluded: got %+v", ds)
+	}
+	if ds.MinWorkerShareCount != 3 || ds.MaxWorkerShareCount != 9 || ds.AvgWorkerShareCount != 6.0 {
+		t.Errorf("share count stats mismatch: %+v", ds)
+	}
+	if ds.MinWorkerAdmitted != 3 || ds.MaxWorkerAdmitted != 9 || ds.AvgWorkerAdmitted != 6.0 {
+		t.Errorf("compat admitted stats mismatch: %+v", ds)
+	}
+	if math.Abs(ds.ImbalanceRatio-1.5) > 1e-9 {
+		t.Errorf("ImbalanceRatio: want 1.5 (9/6), got %v", ds.ImbalanceRatio)
+	}
+
+	// Zero-share worker must produce finite JSON-serializable ImbalanceRatio (never +Inf/NaN).
+	bundle.Manager.RangeByName["multikueue_workloads_admitted_total"][1].Values = []SamplePair{{100, "0"}, {190, "0"}}
+	_, dsZero := AggregateMultiKueueDispatchAndLoadBalance(bundle)
+	if math.Abs(dsZero.ImbalanceRatio-2.0) > 1e-9 {
+		t.Errorf("zero-min ImbalanceRatio: want 2.0 (9/4.5), got %v", dsZero.ImbalanceRatio)
+	}
+	if _, err := json.Marshal(dsZero); err != nil {
+		t.Fatalf("DispatchSummary must marshal cleanly to JSON: %v", err)
+	}
+}
+
+func TestFormatSaturationMemorySecondsAndSIUnitsNoBCollision(t *testing.T) {
+	acc := NewSaturationAccumulator()
+	acc.EffResSecCompleted["memory"] = 1536.0 // 1.50 TiB-s
+	acc.EffResSecCompleted["cpu"] = 2.5e9     // 2.50G core-s
+	acc.EffResSecCompleted["nvidia.com/gpu"] = 5e6
+	capRes := map[string]float64{
+		"memory":         2048.0,
+		"cpu":            5.0e9,
+		"nvidia.com/gpu": 1.0e7,
+	}
+	avgCap := map[string]float64{
+		"memory":         20.48,
+		"cpu":            5.0e7,
+		"nvidia.com/gpu": 1.0e5,
+	}
+	rows, _ := FormatSaturationReport(capRes, avgCap, acc, 100.0)
+	byRes := map[string]string{}
+	for _, r := range rows {
+		byRes[r[0]] = r[6]
+	}
+	if byRes["memory"] != "1.50 / 2.00 TiB-s" {
+		t.Errorf("memory TiB-s formatting: want '1.50 / 2.00 TiB-s', got %q", byRes["memory"])
+	}
+	if byRes["cpu"] != "2.50G / 5.00G core-s" {
+		t.Errorf("cpu G core-s formatting: want '2.50G / 5.00G core-s', got %q", byRes["cpu"])
+	}
+	if byRes["nvidia.com/gpu"] != "5.00M / 10.00M gpu-s" {
+		t.Errorf("gpu M gpu-s formatting: want '5.00M / 10.00M gpu-s', got %q", byRes["nvidia.com/gpu"])
+	}
+
+	// Huge memory-seconds (PiB-s and EiB-s) must NEVER contain "B GiB-s".
+	for _, tc := range []struct {
+		used, cap float64
+		wantUnit  string
+	}{
+		{2.0 * 1024 * 1024, 4.0 * 1024 * 1024, "PiB-s"},
+		{2.0 * 1024 * 1024 * 1024, 4.0 * 1024 * 1024 * 1024, "EiB-s"},
+	} {
+		got := formatMemorySecondsPair(tc.used, tc.cap)
+		if !strings.HasSuffix(got, tc.wantUnit) || strings.Contains(got, "B GiB-s") {
+			t.Errorf("formatMemorySecondsPair(%v, %v) = %q, want suffix %q without B collision", tc.used, tc.cap, got, tc.wantUnit)
+		}
+	}
+}
+
+func TestPrioritySortKeyTokenBoundaryAndNegation(t *testing.T) {
+	cases := []struct {
+		name     string
+		wantTier int
+	}{
+		{"non-critical", 4},
+		{"non_critical", 4},
+		{"not-critical", 4},
+		{"non-urgent", 4},
+		{"not-high", 4},
+		{"non-critical-low", 3},
+		{"webgpu", 4},
+		{"subgraph", 4},
+		{"subgraph-eval", 4},
+		{"critical", 0},
+		{"prod-critical", 0},
+		{"bg-batch", 3},
+		{"team/bg.worker", 3},
+		{"medium-tier", 2},
+		{"prio-train-high", 1},
+	}
+	for _, tc := range cases {
+		tier, _ := PrioritySortKey(tc.name)
+		if tier != tc.wantTier {
+			t.Errorf("PrioritySortKey(%q): want tier %d, got %d", tc.name, tc.wantTier, tier)
+		}
+	}
+}
+
+func TestTypedSnapshotLimitDefaultingAndStarvationAndSingleChamberJSONOut(t *testing.T) {
+	// Typed snapshot with:
+	// - Pod template using limits-only (tests schema.ExtractTypedPodResources limit->request defaulting)
+	// - WorkloadPriorityClasses overriding name heuristic (zebra-p1=500 > critical-p2=10)
+	// - 1 admitted workload (wait=5s), 2 unadmitted workloads (waits 90s and 40s), 1 deactivated workload (ignored)
+	wlAdmitted := makeWorkload("wl-adm", "ai-lab",
+		[]any{
+			map[string]any{
+				"name":  "main",
+				"count": 1,
+				"template": map[string]any{
+					"metadata": map[string]any{"annotations": map[string]any{AnnPodExecTime: "50"}},
+					"spec": map[string]any{
+						"containers": []any{
+							map[string]any{
+								"name": "c",
+								// Limits-only: ExtractTypedPodResources defaults requests from limits!
+								"resources": map[string]any{"limits": map[string]any{"cpu": "2", "memory": "4Gi"}},
+							},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(105)},
+			map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(155)},
+		},
+		map[string]any{"creationTimestamp": iso(100)},
+		nil,
+	)
+	wlAdmitted["spec"].(map[string]any)["priorityClassRef"] = map[string]any{"name": "zebra-p1"}
+
+	wlStarvedLong := makeWorkload("wl-starve-long", "ai-lab",
+		[]any{makePodSet("main", 1, "2", nil, nil)},
+		nil,
+		map[string]any{"creationTimestamp": iso(110)},
+		nil,
+	)
+	wlStarvedShort := makeWorkload("wl-starve-short", "ai-lab",
+		[]any{makePodSet("main", 1, "2", nil, nil)},
+		[]any{map[string]any{"type": "Admitted", "status": "False"}},
+		map[string]any{"creationTimestamp": iso(160)},
+		nil,
+	)
+	wlDeactivated := makeWorkload("wl-deactivated", "ai-lab",
+		[]any{makePodSet("main", 1, "2", nil, nil)},
+		nil,
+		map[string]any{"creationTimestamp": iso(100)},
+		nil,
+	)
+	wlDeactivated["spec"].(map[string]any)["active"] = false
+
+	snap := map[string]any{
+		"nodes": []any{makeNode("n1", "4", "8Gi", iso(90), "")},
+		"priorityClasses": map[string]any{
+			"zebra-p1":    500,
+			"critical-p2": 10,
+		},
+		"workloads": []any{wlAdmitted, wlStarvedLong, wlStarvedShort, wlDeactivated},
+		"pods":      []any{},
+	}
+
+	// Verify typed decoding + limit->request defaulting.
+	typedSnap := k8sclient.DecodeTypedClusterSnapshot(snap)
+	if typedSnap == nil || len(typedSnap.Nodes) != 1 || len(typedSnap.Workloads) != 4 || typedSnap.PriorityClasses["zebra-p1"] != 500 {
+		t.Fatalf("DecodeTypedClusterSnapshot unexpected result: %+v", typedSnap)
+	}
+	comp := computeTypedSaturationComponents(typedSnap, 100, 200)
+	// 2 cores * 50s = 100 core-s out of 4*100=400 -> 25% CPU; 4Gi * 50s = 200 GiB-s.
+	if comp == nil || math.Abs(comp.Acc.EffResSecCompleted["cpu"]-100.0) > 1e-6 || math.Abs(comp.Acc.EffResSecCompleted["memory"]-200.0) > 1e-6 {
+		t.Fatalf("typed limit->request defaulting saturation mismatch: %+v", comp)
+	}
+
+	// Starvation summary: 2 active unadmitted (110 -> 90s, 160 -> 40s), deactivated excluded.
+	starv := ComputeStarvationSummary(typedSnap, 100, 200)
+	if starv == nil || starv.UnadmittedCount != 2 || math.Abs(starv.MaxUnadmittedWaitSec-90.0) > 1e-6 {
+		t.Fatalf("StarvationSummary mismatch: want count=2 maxWait=90s, got %+v", starv)
+	}
+
+	// End-to-end RunSingleChamberReport with JSONOut, post-end cleanup leak guard,
+	// Section 5.1 Jain fairness, Section 5.2 WorkloadPriorityClass sorting + 5.2b exact wait times,
+	// Section 5.4 starvation.
+	fake := &fakePromQuerier{
+		rangeData: []Series{
+			{
+				Metric: map[string]string{"__name__": "kueue_cluster_queue_nominal_quota", "cluster_queue": "cq-1", "flavor": "f", "resource": "cpu"},
+				Values: []SamplePair{{100, "10"}, {150, "10"}, {200, "10"}},
+			},
+			{
+				Metric: map[string]string{"__name__": "kueue_cluster_queue_nominal_quota", "cluster_queue": "cq-2", "flavor": "f", "resource": "cpu"},
+				Values: []SamplePair{{100, "10"}, {150, "10"}, {200, "10"}},
+			},
+			{
+				Metric: map[string]string{"__name__": "kueue_cluster_queue_resource_usage", "cluster_queue": "cq-1", "flavor": "f", "resource": "cpu"},
+				Values: []SamplePair{{100, "10"}, {150, "10"}, {200, "10"}},
+			},
+			{
+				Metric: map[string]string{"__name__": "kueue_cluster_queue_resource_usage", "cluster_queue": "cq-2", "flavor": "f", "resource": "cpu"},
+				Values: []SamplePair{{100, "0"}, {150, "0"}, {200, "0"}},
+			},
+			{
+				Metric: map[string]string{"__name__": "kueue_evicted_workloads_total", "reason": "Deactivated"},
+				// Only occurs at t=210 (after QueryEndEpoch=203 cleanup!) -> MUST NOT leak into Section 5.3!
+				Values: []SamplePair{{210, "5"}},
+			},
+			{
+				Metric: map[string]string{"__name__": "kueue_finished_workloads_total", "cluster_queue": "cq-1"},
+				// Arrives on the final Prometheus scrape flush at t=202 (between EndEpoch=200 and QueryEndEpoch=203).
+				Values: []SamplePair{{202, "4"}},
+			},
+		},
+		endInstant: []Series{
+			{Metric: map[string]string{"__name__": "kueue_admission_wait_time_seconds_bucket", "priority_class": "critical-p2", "le": "10"}, Value: &SamplePair{201, "1"}},
+			{Metric: map[string]string{"__name__": "kueue_admission_wait_time_seconds_bucket", "priority_class": "critical-p2", "le": "+Inf"}, Value: &SamplePair{201, "1"}},
+			{Metric: map[string]string{"__name__": "kueue_admission_wait_time_seconds_sum", "priority_class": "critical-p2"}, Value: &SamplePair{201, "8"}},
+			{Metric: map[string]string{"__name__": "kueue_admission_wait_time_seconds_count", "priority_class": "critical-p2"}, Value: &SamplePair{201, "1"}},
+			{Metric: map[string]string{"__name__": "kueue_admission_wait_time_seconds_bucket", "priority_class": "zebra-p1", "le": "10"}, Value: &SamplePair{201, "1"}},
+			{Metric: map[string]string{"__name__": "kueue_admission_wait_time_seconds_bucket", "priority_class": "zebra-p1", "le": "+Inf"}, Value: &SamplePair{201, "1"}},
+			{Metric: map[string]string{"__name__": "kueue_admission_wait_time_seconds_sum", "priority_class": "zebra-p1"}, Value: &SamplePair{201, "5"}},
+			{Metric: map[string]string{"__name__": "kueue_admission_wait_time_seconds_count", "priority_class": "zebra-p1"}, Value: &SamplePair{201, "1"}},
+		},
+	}
+
+	jsonPath := filepath.Join(t.TempDir(), "out", "single-report.json")
+	opts := DefaultSingleChamberReportOptions()
+	opts.Namespace = "chamber-json"
+	opts.StartEpoch = 100
+	opts.EndEpoch = 200
+	opts.QueryEndEpoch = 203
+	opts.JobSetCount = 4
+	opts.TotalPods = 4
+	opts.Snapshot = snap
+	opts.JSONOut = jsonPath
+	opts.PromClientFactory = func(_ context.Context, _ PrometheusClientOptions) PromQuerier { return fake }
+
+	var buf bytes.Buffer
+	if err := RunSingleChamberReport(context.Background(), opts, &buf); err != nil {
+		t.Fatalf("RunSingleChamberReport failed: %v", err)
+	}
+	textOut := buf.String()
+	for _, want := range []string{
+		"Jain's Fairness Index (active CQs' time-avg utilization): cpu=0.5000 (n=2)",
+		"-- 5.2b. Exact Admission Wait Time from ClusterSnapshot Workloads",
+		"Starvation: UnadmittedCount=2, MaxUnadmittedWaitSec=90.0s",
+		"Wrote single-chamber metrics JSON to " + jsonPath,
+	} {
+		if !strings.Contains(textOut, want) {
+			t.Errorf("report missing %q\nGOT:\n%s", want, textOut)
+		}
+	}
+
+	raw, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatalf("read JSONOut %s: %v", jsonPath, err)
+	}
+	var decoded SingleChamberReport
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal SingleChamberReport: %v", err)
+	}
+	if decoded.Metadata.ChamberNamespace != "chamber-json" || decoded.Metadata.DurationSec != 100.0 {
+		t.Errorf("JSON metadata mismatch: %+v", decoded.Metadata)
+	}
+	// Section 5.2 Prometheus rows must sort zebra-p1 (500) before critical-p2 (10)!
+	if len(decoded.WaitTimeByPriority) != 3 || decoded.WaitTimeByPriority[0][0] != "zebra-p1" || decoded.WaitTimeByPriority[1][0] != "critical-p2" {
+		t.Errorf("Section 5.2 priority sort by WorkloadPriorityClass.Value failed: %+v", decoded.WaitTimeByPriority)
+	}
+	// Post-end eviction at t=210 must NOT leak -> Total Evictions == "0".
+	if len(decoded.EvictionsSummary) == 0 || decoded.EvictionsSummary[0][2] != "0" {
+		t.Errorf("post-endEpoch cleanup eviction leaked into JSON EvictionsSummary: %+v", decoded.EvictionsSummary)
+	}
+	if len(decoded.Fairness.ByResource) != 1 || math.Abs(decoded.Fairness.ByResource[0].JainFairnessIndex-0.5) > 1e-6 {
+		t.Errorf("JSON fairness mismatch: %+v", decoded.Fairness)
+	}
+	if decoded.ExactWaitTimes == nil || decoded.ExactWaitTimes.Overall == nil || decoded.ExactWaitTimes.Overall.MaxSec != 5.0 {
+		t.Errorf("JSON exactWaitTimes mismatch: %+v", decoded.ExactWaitTimes)
+	}
+	if decoded.Starvation == nil || decoded.Starvation.UnadmittedCount != 2 || decoded.Starvation.MaxUnadmittedWaitSec != 90.0 {
+		t.Errorf("JSON starvation mismatch: %+v", decoded.Starvation)
+	}
+}
+
+func TestQueryEndEpochIncludesFinalFlushScrapeAndExcludesLaterSamples(t *testing.T) {
+	// Final counter scrape arrives at QueryEndEpoch=203 (after EndEpoch=200 when workloads finished);
+	// a post-cleanup spike at t=210 (after QueryEndEpoch) must still be excluded.
+	series := []Series{
+		{
+			Metric: map[string]string{"cluster_queue": "cq-a"},
+			Values: []SamplePair{
+				{Timestamp: 199.0, Value: "5"},
+				{Timestamp: 202.0, Value: "8"}, // final scrape flush waited for by waitForPromScrape
+				{Timestamp: 210.0, Value: "99"},
+			},
+		},
+	}
+	rows := ReportCounterWithQueryEnd(series, 100.0, 200.0, 203.0, 1.0, 30.0)
+	if len(rows) != 1 || rows[0].TotalInc != "8.00" {
+		t.Fatalf("ReportCounterWithQueryEnd TOTAL_INC = %+v, want 8.00 (including t=202 flush, excluding t=210)", rows)
+	}
+
+	// Same for MultiKueue dispatch summary when QueryEndEpoch > EndEpoch.
+	bundle := &MultiKueueMetricsBundle{
+		StartEpoch:    100.0,
+		EndEpoch:      200.0,
+		QueryEndEpoch: 203.0,
+		Workers: map[string]*ChamberMetricsPayload{
+			"worker-01": {
+				Namespace: "mk-w1",
+				RangeByName: map[string][]Series{
+					"kueue_finished_workloads_total": series,
+				},
+			},
+		},
+	}
+	_, summary := AggregateMultiKueueDispatchAndLoadBalance(bundle)
+	if summary.TotalWorkerFinished != 8 {
+		t.Fatalf("TotalWorkerFinished = %d, want 8 (including QueryEndEpoch flush, excluding t=210)", summary.TotalWorkerFinished)
+	}
+}

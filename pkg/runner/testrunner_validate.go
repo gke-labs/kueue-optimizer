@@ -129,7 +129,7 @@ func parseCommonRunFlags(opts TestrunnerOptions) (parsedCommonRunFlags, error) {
 
 func resolveAutoScrapeInterval(opts TestrunnerOptions, computePlanned func() float64) (string, *float64) {
 	scrapeInterval := schema.NormalizeScrapeInterval(opts.ScrapeInterval)
-	if !opts.SkipChamberDeploy && !ScrapeIntervalExplicitlySet(opts.RawArgv, nil) {
+	if !opts.SkipChamberDeploy && !opts.ScrapeIntervalExplicit && !ScrapeIntervalExplicitlySet(opts.RawArgv, nil) {
 		plannedSec := computePlanned()
 		chosen := DefaultScrapeInterval(plannedSec, scrapeInterval)
 		if chosen != scrapeInterval {
@@ -200,11 +200,13 @@ func ValidateTestrunnerFlags(opts TestrunnerOptions, isMultiKueue bool) error {
 	if opts.Cleanup && opts.CleanupWorkloads {
 		return errors.New("--cleanup and --cleanup-workloads cannot be combined.")
 	}
-	explicitNoCleanup := false
-	for _, tok := range argvBeforeDoubleDash(opts.RawArgv) {
-		if tok == "--no-cleanup" || tok == "--keep" {
-			explicitNoCleanup = true
-			break
+	explicitNoCleanup := opts.NoCleanupExplicit
+	if !explicitNoCleanup {
+		for _, tok := range argvBeforeDoubleDash(opts.RawArgv) {
+			if tok == "--no-cleanup" || tok == "--keep" {
+				explicitNoCleanup = true
+				break
+			}
 		}
 	}
 	if opts.CleanupAfter && (explicitNoCleanup || opts.NoCleanup) {
@@ -283,9 +285,6 @@ func ValidateTestrunnerFlags(opts TestrunnerOptions, isMultiKueue bool) error {
 	}
 	if strings.TrimSpace(opts.MultiKueueGCInterval) != "" {
 		mkOtherFlags = append(mkOtherFlags, "--multikueue-gc-interval")
-	}
-	if strings.TrimSpace(opts.MetricsJSONOut) != "" {
-		mkOtherFlags = append(mkOtherFlags, "--metrics-json-out")
 	}
 	if opts.Cleanup && len(mkAddrFlags) > 0 {
 		return fmt.Errorf(
@@ -379,7 +378,9 @@ func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
 		KueueImage:          opts.KueueImage,
 		KueueBuildDir:       opts.KueueBuildDir,
 		Extensions:          extensions,
+		DeployDir:           opts.DeployDir,
 		RootDir:             opts.RootDir,
+		HostKubeconfigPath:  opts.HostKubeconfigPath,
 	}
 	ctrlCfg.ApplyToChamberOptions(&chamberOpts)
 	mgr, err := chamber.NewChamberManager(chamberOpts)

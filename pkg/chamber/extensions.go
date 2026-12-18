@@ -15,10 +15,15 @@
 package chamber
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"go.yaml.in/yaml/v3"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -36,13 +41,51 @@ const (
 	extBootstrapInitContainer = "apply-ext-bootstrap"
 )
 
-var (
-	allowedTopKeys        = map[string]bool{"apiVersion": true, "kind": true, "metadata": true, "spec": true}
-	allowedSpecKeys       = map[string]bool{"crds": true, "bootstrapManifests": true, "manifests": true, "deployments": true, "admissionChecks": true, "metrics": true, "tlsCertMountPath": true}
-	allowedACPolicyKeys   = map[string]bool{"preserveControllers": true, "preserveNames": true, "attachToClusterQueues": true}
-	allowedAttachRuleKeys = map[string]bool{"name": true, "clusterQueues": true, "onFlavors": true}
-	allowedMetricsKeys    = map[string]bool{"service": true, "port": true, "scheme": true, "path": true, "jobName": true, "authToken": true}
+type chamberExtensionDoc struct {
+	APIVersion string                   `yaml:"apiVersion"`
+	Kind       string                   `yaml:"kind"`
+	Metadata   *chamberExtensionMeta    `yaml:"metadata"`
+	Spec       *chamberExtensionSpecDoc `yaml:"spec"`
+}
 
+type chamberExtensionMeta struct {
+	Name        string            `yaml:"name"`
+	Labels      map[string]string `yaml:"labels,omitempty"`
+	Annotations map[string]string `yaml:"annotations,omitempty"`
+}
+
+type chamberExtensionSpecDoc struct {
+	CRDs               []string                   `yaml:"crds"`
+	BootstrapManifests []string                   `yaml:"bootstrapManifests"`
+	Manifests          []string                   `yaml:"manifests"`
+	Deployments        []string                   `yaml:"deployments"`
+	AdmissionChecks    *rawAdmissionCheckPolicy   `yaml:"admissionChecks"`
+	Metrics            []rawExtensionMetricsEntry `yaml:"metrics"`
+	TLSCertMountPath   string                     `yaml:"tlsCertMountPath"`
+}
+
+type rawAdmissionCheckPolicy struct {
+	PreserveControllers   []string                 `yaml:"preserveControllers"`
+	PreserveNames         []string                 `yaml:"preserveNames"`
+	AttachToClusterQueues []rawAdmissionAttachRule `yaml:"attachToClusterQueues"`
+}
+
+type rawAdmissionAttachRule struct {
+	Name          string   `yaml:"name"`
+	ClusterQueues []string `yaml:"clusterQueues"`
+	OnFlavors     []string `yaml:"onFlavors"`
+}
+
+type rawExtensionMetricsEntry struct {
+	Service   string `yaml:"service"`
+	Port      int    `yaml:"port"`
+	Scheme    string `yaml:"scheme"`
+	Path      string `yaml:"path"`
+	JobName   string `yaml:"jobName"`
+	AuthToken bool   `yaml:"authToken"`
+}
+
+var (
 	// AllowedHostKinds lists the host-cluster resource kinds permitted inside spec.deployments.
 	AllowedHostKinds = map[string]bool{
 		"Deployment": true,
@@ -194,40 +237,43 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read ChamberExtension %q: %w", extFile, err)
 	}
-	docs, err := parseYAMLDocsStrict(string(rawBytes))
-	if err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(rawBytes))
+	dec.KnownFields(true)
+	var doc chamberExtensionDoc
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("ChamberExtension file %q must contain exactly one YAML mapping document", extFile)
+		}
 		return nil, fmt.Errorf("failed to parse ChamberExtension file %q: %w", extFile, err)
 	}
-	if len(docs) != 1 {
-		return nil, fmt.Errorf("ChamberExtension file %q must contain exactly one YAML mapping document", extFile)
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse ChamberExtension file %q: %w", extFile, err)
+		}
+		if extra != nil {
+			return nil, fmt.Errorf("ChamberExtension file %q must contain exactly one YAML mapping document", extFile)
+		}
 	}
-	root := docs[0]
-	if bad := checkUnknownKeys(root, allowedTopKeys); len(bad) > 0 {
-		return nil, fmt.Errorf("ChamberExtension %q: unknown top-level key(s): %s", extFile, strings.Join(bad, ", "))
+
+	if doc.APIVersion != ExtensionAPIVersion {
+		return nil, fmt.Errorf("ChamberExtension %q: apiVersion must be %q (got %q)", extFile, ExtensionAPIVersion, doc.APIVersion)
 	}
-	if schema.AsString(root["apiVersion"]) != ExtensionAPIVersion {
-		return nil, fmt.Errorf("ChamberExtension %q: apiVersion must be %q (got %q)", extFile, ExtensionAPIVersion, schema.AnyToString(root["apiVersion"]))
+	if doc.Kind != ExtensionKind {
+		return nil, fmt.Errorf("ChamberExtension %q: kind must be %q (got %q)", extFile, ExtensionKind, doc.Kind)
 	}
-	if schema.AsString(root["kind"]) != ExtensionKind {
-		return nil, fmt.Errorf("ChamberExtension %q: kind must be %q (got %q)", extFile, ExtensionKind, schema.AnyToString(root["kind"]))
-	}
-	meta := schema.AsMap(root["metadata"])
-	if meta == nil {
+	if doc.Metadata == nil {
 		return nil, fmt.Errorf("ChamberExtension %q: metadata must be a mapping", extFile)
 	}
-	extName, err := schema.ValidateDNSLabel(schema.AnyToString(meta["name"]), fmt.Sprintf("ChamberExtension '%s' metadata.name", extFile))
+	extName, err := schema.ValidateDNSLabel(doc.Metadata.Name, fmt.Sprintf("ChamberExtension '%s' metadata.name", extFile))
 	if err != nil {
 		return nil, err
 	}
-	spec := schema.AsMap(root["spec"])
-	if spec == nil {
+	if doc.Spec == nil {
 		return nil, fmt.Errorf("ChamberExtension %q: spec must be a mapping", extFile)
 	}
-	if bad := checkUnknownKeys(spec, allowedSpecKeys); len(bad) > 0 {
-		return nil, fmt.Errorf("ChamberExtension %q: unknown spec key(s): %s", extName, strings.Join(bad, ", "))
-	}
 
-	tlsMountPath := strings.TrimSpace(schema.AnyToString(spec["tlsCertMountPath"]))
+	tlsMountPath := strings.TrimSpace(doc.Spec.TLSCertMountPath)
 	if tlsMountPath == "" {
 		tlsMountPath = DefaultExtensionTLSCertMountPath
 	}
@@ -235,7 +281,7 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 		return nil, fmt.Errorf("extension %q: spec.tlsCertMountPath must be an absolute container path", extName)
 	}
 
-	crdDocs, err := loadManifestList(baseDir, spec["crds"], "spec.crds")
+	crdDocs, err := loadManifestList(baseDir, doc.Spec.CRDs, "spec.crds")
 	if err != nil {
 		return nil, err
 	}
@@ -251,11 +297,11 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 		crdNames = append(crdNames, crdName)
 	}
 
-	bootstrapDocs, err := loadManifestList(baseDir, spec["bootstrapManifests"], "spec.bootstrapManifests")
+	bootstrapDocs, err := loadManifestList(baseDir, doc.Spec.BootstrapManifests, "spec.bootstrapManifests")
 	if err != nil {
 		return nil, err
 	}
-	manifestDocs, err := loadManifestList(baseDir, spec["manifests"], "spec.manifests")
+	manifestDocs, err := loadManifestList(baseDir, doc.Spec.Manifests, "spec.manifests")
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +339,7 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 		return nil, err
 	}
 
-	rawHostDocs, err := loadManifestList(baseDir, spec["deployments"], "spec.deployments")
+	rawHostDocs, err := loadManifestList(baseDir, doc.Spec.Deployments, "spec.deployments")
 	if err != nil {
 		return nil, err
 	}
@@ -302,11 +348,11 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 		return nil, err
 	}
 
-	acPolicy, err := parseAdmissionCheckPolicy(extName, spec["admissionChecks"], definedChecks)
+	acPolicy, err := parseAdmissionCheckPolicy(extName, doc.Spec.AdmissionChecks, definedChecks)
 	if err != nil {
 		return nil, err
 	}
-	metricsTargets, err := parseMetricsTargets(extName, spec["metrics"])
+	metricsTargets, err := parseMetricsTargets(extName, doc.Spec.Metrics)
 	if err != nil {
 		return nil, err
 	}

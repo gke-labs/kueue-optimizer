@@ -52,45 +52,45 @@ metadata:
   name: w02-node-00
   uid: 66f2ebe0-b135-992b-cec3-0ff908776fb4
   labels:
-    type: kwok
+    cloud.google.com/gce-topology-block: w02-blk-00
+    cloud.google.com/gke-tpu-accelerator: tpu-tas
+    cloud.google.com/gke-tpu-partition-2x2x1-id: w02-c00-p221-00
+    cloud.google.com/gke-tpu-partition-2x2x2-id: w02-c00-p222-0
+    cloud.google.com/gke-tpu-partition-2x2x4-id: w02-c00-p224-0
+    cloud.google.com/gke-tpu-partition-2x4x4-id: w02-c00-p244-0
+    cloud.google.com/gke-tpu-partition-4x4x4-id: w02-c00
     kubernetes.io/arch: amd64
+    kubernetes.io/hostname: w02-node-00
     kubernetes.io/os: linux
     kubernetes.io/role: agent
-    node-role.kubernetes.io/agent: ""
     kueue-optimizer.gke.io/node-role: agent
-    kubernetes.io/hostname: w02-node-00
-    cloud.google.com/gke-tpu-accelerator: tpu-tas
-    cloud.google.com/gce-topology-block: w02-blk-00
-    cloud.google.com/gke-tpu-partition-4x4x4-id: w02-c00
-    cloud.google.com/gke-tpu-partition-2x4x4-id: w02-c00-p244-0
-    cloud.google.com/gke-tpu-partition-2x2x4-id: w02-c00-p224-0
-    cloud.google.com/gke-tpu-partition-2x2x2-id: w02-c00-p222-0
-    cloud.google.com/gke-tpu-partition-2x2x1-id: w02-c00-p221-00
+    node-role.kubernetes.io/agent: ""
+    type: kwok
   annotations:
-    kwok.x-k8s.io/node: fake
-    node.alpha.kubernetes.io/ttl: "0"
+    kueue-optimizer.gke.io/node-accel-count: "4"
+    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
     kueue-optimizer.gke.io/node-cpu: "16"
     kueue-optimizer.gke.io/node-memory: 64Gi
     kueue-optimizer.gke.io/node-pods: "110"
-    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
-    kueue-optimizer.gke.io/node-accel-count: "4"
+    kwok.x-k8s.io/node: fake
+    node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  capacity:
-    cpu: "16"
-    memory: 64Gi
-    pods: "110"
-    google.com/tpu: "4"
   allocatable:
     cpu: "16"
+    google.com/tpu: "4"
     memory: 64Gi
     pods: "110"
+  capacity:
+    cpu: "16"
     google.com/tpu: "4"
+    memory: 64Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kwok kubelet is posting ready status"
+    - message: kwok kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
 ```
 
 ---
@@ -109,13 +109,13 @@ metadata:
   uid: c7edc38e-7d58-4251-16a9-48058bb5c750
 spec:
   levels:
-  - nodeLabel: cloud.google.com/gce-topology-block
-  - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
-  - nodeLabel: kubernetes.io/hostname
+    - nodeLabel: cloud.google.com/gce-topology-block
+    - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
+    - nodeLabel: kubernetes.io/hostname
 ```
 
 #### Node Distribution Across `mk-slice-topology` Hierarchy Levels
@@ -215,6 +215,8 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 #### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
+*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*
+
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
 | Priority Class | Priority Value | Workloads | Share | Total Pods | Gang Size (`min / P50 / P90 / max`) | Duration (`P50 / AVG / P90 / P99`) | Offered `google.com/tpu`-Hours | `cpu` Saturation | `memory` Saturation |
@@ -226,9 +228,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :--- |
 | `mk-workloads/lq-tas` | `cq-tas` | **0** | 0.0% | 0 | — | 0.0 | n/a | n/a | none |
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === ALL PRIORITIES (Aggregated) (count=0) ===

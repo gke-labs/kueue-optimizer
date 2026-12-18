@@ -20,59 +20,75 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func mergeOrderedNodeUpdate(existing, update schema.OrderedObj) schema.OrderedObj {
-	merged := existing.Clone()
-	for _, kv := range update {
-		if kv.Key != "metadata" && kv.Key != "spec" && kv.Key != "status" && kv.Value != nil {
-			merged.Set(kv.Key, kv.Value)
+func mergeNodeUpdate(existing, update map[string]any) map[string]any {
+	merged := schema.DeepCopyMap(existing)
+	if merged == nil {
+		merged = make(map[string]any)
+	}
+	for k, v := range update {
+		if k != "metadata" && k != "spec" && k != "status" && v != nil {
+			merged[k] = schema.DeepCopy(v)
 		}
 	}
 
-	oldMeta, _ := existing.GetObj("metadata")
-	newMeta, _ := update.GetObj("metadata")
+	oldMeta := schema.AsMap(existing["metadata"])
+	newMeta := schema.AsMap(update["metadata"])
 	if len(oldMeta) > 0 || len(newMeta) > 0 {
-		mergedMeta := oldMeta.Clone()
-		for _, kv := range newMeta {
-			if kv.Key == "labels" || kv.Key == "annotations" {
-				if mv, ok := schema.AsOrderedObj(kv.Value); ok && len(mv) > 0 {
-					oldSub, _ := oldMeta.GetObj(kv.Key)
-					mergedSub := oldSub.Clone()
-					mergedSub.Merge(mv)
-					mergedMeta.Set(kv.Key, mergedSub)
+		mergedMeta := schema.DeepCopyMap(oldMeta)
+		if mergedMeta == nil {
+			mergedMeta = make(map[string]any)
+		}
+		for k, v := range newMeta {
+			if k == "labels" || k == "annotations" {
+				if mv := schema.AsMap(v); len(mv) > 0 {
+					mergedSub := schema.DeepCopyMap(schema.AsMap(oldMeta[k]))
+					if mergedSub == nil {
+						mergedSub = make(map[string]any, len(mv))
+					}
+					for sk, sv := range mv {
+						mergedSub[sk] = schema.DeepCopy(sv)
+					}
+					mergedMeta[k] = mergedSub
 				}
-			} else if kv.Value != nil {
-				mergedMeta.Set(kv.Key, kv.Value)
+			} else if v != nil {
+				mergedMeta[k] = schema.DeepCopy(v)
 			}
 		}
-		merged.Set("metadata", mergedMeta)
+		merged["metadata"] = mergedMeta
 	}
 
-	oldSpec, _ := existing.GetObj("spec")
-	newSpec, _ := update.GetObj("spec")
+	oldSpec := schema.AsMap(existing["spec"])
+	newSpec := schema.AsMap(update["spec"])
 	if len(oldSpec) > 0 || len(newSpec) > 0 {
-		mergedSpec := oldSpec.Clone()
-		for _, kv := range newSpec {
-			if kv.Value != nil {
-				mergedSpec.Set(kv.Key, kv.Value)
+		mergedSpec := schema.DeepCopyMap(oldSpec)
+		if mergedSpec == nil {
+			mergedSpec = make(map[string]any)
+		}
+		for k, v := range newSpec {
+			if v != nil {
+				mergedSpec[k] = schema.DeepCopy(v)
 			}
 		}
-		merged.Set("spec", mergedSpec)
+		merged["spec"] = mergedSpec
 	}
 
-	oldStatus, _ := existing.GetObj("status")
-	newStatus, _ := update.GetObj("status")
+	oldStatus := schema.AsMap(existing["status"])
+	newStatus := schema.AsMap(update["status"])
 	if len(oldStatus) > 0 || len(newStatus) > 0 {
-		mergedStatus := oldStatus.Clone()
-		for _, kv := range newStatus {
-			if kv.Key == "capacity" || kv.Key == "allocatable" {
-				if stv, ok := schema.AsOrderedObj(kv.Value); ok && len(stv) > 0 {
-					mergedStatus.Set(kv.Key, stv.Clone())
+		mergedStatus := schema.DeepCopyMap(oldStatus)
+		if mergedStatus == nil {
+			mergedStatus = make(map[string]any)
+		}
+		for k, v := range newStatus {
+			if k == "capacity" || k == "allocatable" {
+				if stv := schema.AsMap(v); len(stv) > 0 {
+					mergedStatus[k] = schema.DeepCopyMap(stv)
 				}
-			} else if kv.Value != nil {
-				mergedStatus.Set(kv.Key, kv.Value)
+			} else if v != nil {
+				mergedStatus[k] = schema.DeepCopy(v)
 			}
 		}
-		merged.Set("status", mergedStatus)
+		merged["status"] = mergedStatus
 	}
 
 	return merged
@@ -104,11 +120,9 @@ func applyInfraMapEvent[K comparable, V any](
 
 type parsedInfra struct {
 	nodesByName        map[string]map[string]any
-	orderedNodes       map[string]schema.OrderedObj
 	nodeOrder          []string
 	postT0NodeEvents   []PostT0NodeEvent
 	topologiesByName   map[string]map[string]any
-	orderedTopologies  map[string]schema.OrderedObj
 	flavorsByName      map[string]map[string]any
 	wpcByName          map[string]map[string]any
 	cohortsByName      map[string]map[string]any
@@ -116,7 +130,6 @@ type parsedInfra struct {
 	lqsByKey           map[schema.NamespaceNameKey]map[string]any
 	namespacesByName   map[string]map[string]any
 	kueueConfiguration map[string]any
-	orderedKueueConfig *schema.OrderedObj
 	podNewEvents       map[schema.NamespaceNameKey]schema.InitialPodEvent
 	podDeleteEpochs    map[schema.NamespaceNameKey]float64
 	podIncarnations    []schema.InitialPodEntry
@@ -133,23 +146,21 @@ type podIncMut struct {
 }
 
 func parseInfraEvents(
-	orderedEvents []*schema.OrderedObj,
+	events []map[string]any,
 	t0Epoch *float64,
 	initialWindowSec float64,
 ) *parsedInfra {
 	out := &parsedInfra{
-		nodesByName:       make(map[string]map[string]any),
-		orderedNodes:      make(map[string]schema.OrderedObj),
-		topologiesByName:  make(map[string]map[string]any),
-		orderedTopologies: make(map[string]schema.OrderedObj),
-		flavorsByName:     make(map[string]map[string]any),
-		wpcByName:         make(map[string]map[string]any),
-		cohortsByName:     make(map[string]map[string]any),
-		cqsByName:         make(map[string]map[string]any),
-		lqsByKey:          make(map[schema.NamespaceNameKey]map[string]any),
-		namespacesByName:  make(map[string]map[string]any),
-		podNewEvents:      make(map[schema.NamespaceNameKey]schema.InitialPodEvent),
-		podDeleteEpochs:   make(map[schema.NamespaceNameKey]float64),
+		nodesByName:      make(map[string]map[string]any),
+		topologiesByName: make(map[string]map[string]any),
+		flavorsByName:    make(map[string]map[string]any),
+		wpcByName:        make(map[string]map[string]any),
+		cohortsByName:    make(map[string]map[string]any),
+		cqsByName:        make(map[string]map[string]any),
+		lqsByKey:         make(map[schema.NamespaceNameKey]map[string]any),
+		namespacesByName: make(map[string]map[string]any),
+		podNewEvents:     make(map[schema.NamespaceNameKey]schema.InitialPodEvent),
+		podDeleteEpochs:  make(map[schema.NamespaceNameKey]float64),
 	}
 
 	namedKindMaps := map[string]map[string]map[string]any{
@@ -164,30 +175,24 @@ func parseInfraEvents(
 	var podIncsMut []*podIncMut
 	activePodIncByKey := make(map[schema.NamespaceNameKey]*podIncMut)
 
-	for _, orderedEv := range orderedEvents {
-		if orderedEv == nil {
+	for _, ev := range events {
+		if ev == nil {
 			continue
 		}
-		tsRaw, _ := orderedEv.Get("timestamp")
-		ep := parseEpoch(tsRaw)
+		ep := parseEpoch(ev["timestamp"])
 		if ep != nil {
 			out.infraTimestamps = append(out.infraTimestamps, *ep)
 		}
 		inInitialWindow := t0Epoch == nil || ep == nil || *ep <= (*t0Epoch+initialWindowSec+1e-6)
-		evTypeRaw, _ := orderedEv.Get("eventType")
-		evType := pyStrOrEmpty(evTypeRaw)
-		orderedPL, ok := orderedEv.GetObj("payload")
-		if !ok {
+		evType := schema.AsString(ev["eventType"])
+		pl := schema.AsMap(ev["payload"])
+		if pl == nil {
 			continue
 		}
 
-		rawKind, _ := orderedPL.Get("kind")
-		rawObjKind, _ := orderedPL.Get("objectKind")
-		kind := firstTruthyStr(rawKind, rawObjKind)
-		orderedMeta, _ := orderedPL.GetObj("metadata")
-		rawMetaName, _ := orderedMeta.Get("name")
-		rawPLName, _ := orderedPL.Get("name")
-		name := firstTruthyStr(rawMetaName, rawPLName)
+		kind := firstNonEmpty(pl["kind"], pl["objectKind"])
+		meta := schema.AsMap(pl["metadata"])
+		name := firstNonEmpty(meta["name"], pl["name"])
 
 		switch kind {
 		case "Node":
@@ -207,35 +212,30 @@ func parseInfraEvents(
 				continue
 			}
 			if evType == "Deleted" {
-				if _, exists := out.orderedNodes[name]; exists {
-					delete(out.orderedNodes, name)
+				if _, exists := out.nodesByName[name]; exists {
+					delete(out.nodesByName, name)
 					if idx := slices.Index(out.nodeOrder, name); idx >= 0 {
 						out.nodeOrder = slices.Delete(out.nodeOrder, idx, idx+1)
 					}
 				}
 			} else if evType == "Update" {
-				if exOrd, exists := out.orderedNodes[name]; exists {
-					out.orderedNodes[name] = mergeOrderedNodeUpdate(exOrd, orderedPL)
+				if existing, exists := out.nodesByName[name]; exists {
+					out.nodesByName[name] = mergeNodeUpdate(existing, pl)
 				} else {
-					out.orderedNodes[name] = orderedPL
+					out.nodesByName[name] = pl
 					out.nodeOrder = append(out.nodeOrder, name)
 				}
 			} else if evType == "New" || evType == "" {
-				_, exists := out.orderedNodes[name]
-				out.orderedNodes[name] = orderedPL
+				_, exists := out.nodesByName[name]
+				out.nodesByName[name] = pl
 				if !exists {
 					out.nodeOrder = append(out.nodeOrder, name)
 				}
 			}
 		case "Topology", "ResourceFlavor", "WorkloadPriorityClass", "Cohort", "ClusterQueue", "Namespace":
-			pl := orderedPL.ToPlainMap()
 			applyInfraMapEvent(namedKindMaps[kind], name, name != "", evType, pl, inInitialWindow)
-			if kind == "Topology" {
-				applyInfraMapEvent(out.orderedTopologies, name, name != "", evType, orderedPL, inInitialWindow)
-			}
 		case "LocalQueue":
-			pl := orderedPL.ToPlainMap()
-			ns := firstTruthyStr(schema.AsMap(pl["metadata"])["namespace"], pl["namespace"])
+			ns := firstNonEmpty(meta["namespace"], pl["namespace"])
 			if ns == "" {
 				ns = "default"
 			}
@@ -243,18 +243,14 @@ func parseInfraEvents(
 		case "Configuration":
 			if evType == "Deleted" {
 				out.kueueConfiguration = nil
-				out.orderedKueueConfig = nil
 			} else if evType == "New" || evType == "Update" || evType == "" {
-				out.kueueConfiguration = orderedPL.ToPlainMap()
-				cp := orderedPL.Clone()
-				out.orderedKueueConfig = &cp
+				out.kueueConfiguration = pl
 			}
 		case "Pod":
 			if name == "" {
 				continue
 			}
-			pl := orderedPL.ToPlainMap()
-			ns := firstTruthyStr(schema.AsMap(pl["metadata"])["namespace"], pl["namespace"])
+			ns := firstNonEmpty(meta["namespace"], pl["namespace"])
 			if ns == "" {
 				ns = "default"
 			}
@@ -302,10 +298,6 @@ func parseInfraEvents(
 				}
 			}
 		}
-	}
-
-	for name, ord := range out.orderedNodes {
-		out.nodesByName[name] = ord.ToPlainMap()
 	}
 
 	out.podIncarnations = make([]schema.InitialPodEntry, 0, len(podIncsMut))

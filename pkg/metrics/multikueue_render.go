@@ -209,14 +209,26 @@ func PrintMultiKueueReport(out io.Writer, report *MultiKueueReport) {
 	}
 	_, _ = fmt.Fprintln(out, "")
 	_, _ = fmt.Fprintln(out, "=== 1. MultiKueue Dispatch & Per-Worker Load Balance ===")
-	_, _ = fmt.Fprintf(
-		out,
-		"    %s: min=%d, avg=%s, max=%d\n",
-		basisLabel,
-		dispatchSummary.MinWorkerAdmitted,
-		schema.FormatNum(dispatchSummary.AvgWorkerAdmitted, "", false),
-		dispatchSummary.MaxWorkerAdmitted,
-	)
+	if dispatchSummary.ImbalanceRatio > 0 {
+		_, _ = fmt.Fprintf(
+			out,
+			"    %s: min=%d, avg=%s, max=%d, imbalance=%.2fx\n",
+			basisLabel,
+			dispatchSummary.MinWorkerShareCount,
+			schema.FormatNum(dispatchSummary.AvgWorkerShareCount, "", false),
+			dispatchSummary.MaxWorkerShareCount,
+			dispatchSummary.ImbalanceRatio,
+		)
+	} else {
+		_, _ = fmt.Fprintf(
+			out,
+			"    %s: min=%d, avg=%s, max=%d\n",
+			basisLabel,
+			dispatchSummary.MinWorkerShareCount,
+			schema.FormatNum(dispatchSummary.AvgWorkerShareCount, "", false),
+			dispatchSummary.MaxWorkerShareCount,
+		)
+	}
 	_, _ = fmt.Fprintln(
 		out,
 		"    Note: WRK ADMITTED includes speculative AllAtOnce worker admissions later deleted by MultiKueue; SHARE uses MGR ADM when available.",
@@ -240,6 +252,7 @@ func PrintMultiKueueReport(out io.Writer, report *MultiKueueReport) {
 
 	_, _ = fmt.Fprintln(out, "")
 	_, _ = fmt.Fprintln(out, "=== 2. Aggregated Worker ClusterQueue & Cohort Quota Utilization ===")
+	_, _ = fmt.Fprintln(out, "    Note: ClusterQueue rows measure admitted usage (kueue_cluster_queue_resource_usage); Cohort rows measure subtree reservations (kueue_cohort_subtree_resource_reservations / kueue_cluster_queue_resource_reservation).")
 	_, _ = fmt.Fprintln(out, "")
 	if len(report.QuotaRows) > 0 {
 		PrintTable(out, quotaTableHeaders, report.QuotaRows, MaxTerminalWidth)

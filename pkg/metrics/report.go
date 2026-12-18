@@ -15,10 +15,14 @@
 package metrics
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
@@ -39,12 +43,46 @@ type SingleChamberReportOptions struct {
 	ClusterSnapshotJSON string
 	Kubeconfig          string
 	RootDir             string
+	JSONOut             string
 
 	// Optional programmatic dependencies (used by runners and unit tests).
 	HostClient        *k8sclient.HostClient
 	HostKubeconfig    string
 	PromClientFactory func(ctx context.Context, opts PrometheusClientOptions) PromQuerier
 	Snapshot          map[string]any
+}
+
+// SingleChamberReportMetadata holds top-level run metadata in single-chamber JSON reports.
+type SingleChamberReportMetadata struct {
+	ChamberNamespace  string  `json:"chamberNamespace"`
+	WorkloadNamespace string  `json:"workloadNamespace"`
+	QueueingStrategy  string  `json:"queueingStrategy"`
+	StartEpoch        float64 `json:"startEpoch"`
+	EndEpoch          float64 `json:"endEpoch"`
+	QueryEndEpoch     float64 `json:"queryEndEpoch"`
+	DurationSec       float64 `json:"durationSec"`
+	StepSec           float64 `json:"stepSec"`
+	JobSetCount       int     `json:"jobsetCount"`
+	TotalPods         int     `json:"totalPods"`
+}
+
+// SingleChamberReport holds the structured single-chamber metrics report written when JSONOut is set.
+type SingleChamberReport struct {
+	Metadata           SingleChamberReportMetadata `json:"metadata"`
+	GaugeRows          [][]string                  `json:"gaugeRows"`
+	CounterRows        [][]string                  `json:"counterRows"`
+	HistogramRows      [][]string                  `json:"histogramRows"`
+	UnrecordedMetrics  [][]string                  `json:"unrecordedMetrics"`
+	QuotaRows          [][]string                  `json:"quotaRows"`
+	Fairness           FairnessSummary             `json:"fairness"`
+	WaitTimeByPriority [][]string                  `json:"waitTimeByPriority"`
+	ExactWaitTimes     *ExactWorkloadWaitSummary   `json:"exactWaitTimes,omitempty"`
+	Starvation         *StarvationSummary          `json:"starvation,omitempty"`
+	EvictionsSummary   [][]string                  `json:"evictionsSummary"`
+	EvictionsBreakdown [][]string                  `json:"evictionsBreakdown"`
+	SaturationRows     [][]string                  `json:"saturationRows"`
+	SaturationSubtitle string                      `json:"saturationSubtitle"`
+	Warnings           []string                    `json:"warnings"`
 }
 
 // DefaultSingleChamberReportOptions returns options initialized with CLI defaults.
@@ -56,8 +94,33 @@ func DefaultSingleChamberReportOptions() SingleChamberReportOptions {
 	}
 }
 
+// WriteSingleChamberReportJSON writes report as pretty-printed JSON (2-space indent) to path,
+// creating parent directories as needed.
+func WriteSingleChamberReportJSON(path string, report *SingleChamberReport) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("JSON output path must be non-empty")
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create output directory %q: %w", dir, err)
+		}
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(report); err != nil {
+		return fmt.Errorf("marshal single-chamber report JSON: %w", err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		return fmt.Errorf("write single-chamber report JSON %q: %w", path, err)
+	}
+	return nil
+}
+
 // RunSingleChamberReport fetches Kueue Prometheus catalog metrics (in exactly 3 queries) plus
-// the Section 5.4 cluster snapshot, and writes the complete single-chamber metrics report to out.
+// the Section 5.4 cluster snapshot, writes the complete single-chamber metrics report to out,
+// and optionally writes a structured JSON report when opts.JSONOut is non-empty.
 func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions, out io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -193,7 +256,7 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 			}
 
 		case MetricTypeCounter:
-			res := ReportCounter(rangeByName[spec.Name], opts.StartEpoch, queryEnd, effectiveStep, counterWindowSec)
+			res := ReportCounterWithQueryEnd(rangeByName[spec.Name], opts.StartEpoch, opts.EndEpoch, queryEnd, effectiveStep, counterWindowSec)
 			if len(res) == 0 {
 				unrecordedMetrics = append(unrecordedMetrics, []string{spec.Section, spec.Name, string(spec.MetricType)})
 			}
@@ -250,8 +313,9 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	}
 
 	_, _ = fmt.Fprintln(out, "")
-	_, _ = fmt.Fprintln(out, "=== 3. Kueue Histogram Metrics (P50, P90, MAX, AVG, COUNT, Bucket Distribution) ===")
+	_, _ = fmt.Fprintln(out, "=== 3. Kueue Histogram Metrics (P50, P90, MAX_BOUND, AVG, COUNT, Bucket Distribution) ===")
 	_, _ = fmt.Fprintln(out, "    Ref: https://kueue.sigs.k8s.io/docs/reference/metrics/")
+	_, _ = fmt.Fprintln(out, "    Note: MAX_BOUND is the upper populated Prometheus histogram bucket bound (<=Xs or >max_le), not an exact sample maximum.")
 	if len(histogramResetWarnings) > 0 {
 		_, _ = fmt.Fprintln(out, FormatHistogramResetWarning(histogramResetWarnings, "histogram series"))
 	}
@@ -259,7 +323,7 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	if len(histogramRows) > 0 {
 		PrintTable(
 			out,
-			[]string{"SECTION", "METRIC (HISTOGRAM)", "LABELS", "P50", "P90", "MAX", "AVG", "COUNT", "POPULATED_BUCKETS"},
+			[]string{"SECTION", "METRIC (HISTOGRAM)", "LABELS", "P50", "P90", "MAX_BOUND", "AVG", "COUNT", "POPULATED_BUCKETS"},
 			histogramRows,
 			MaxTerminalWidth,
 		)
@@ -273,16 +337,6 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 		PrintTable(out, []string{"SECTION", "METRIC", "TYPE"}, unrecordedMetrics, MaxTerminalWidth)
 	}
 
-	quotaUtilRows := ReportAggregatedQuotaUtilization(rangeByName, opts.StartEpoch, &endEpochPtr)
-	var waitTimeResetWarnings []string
-	waitTimePrioRows := ReportAggregatedWaitTimeByPriority(
-		endHistByName,
-		startHistByName,
-		"kueue_admission_wait_time_seconds",
-		&waitTimeResetWarnings,
-	)
-	evictSummaryRows, evictBreakdownRows := ReportAggregatedEvictionsAndReclaims(rangeByName, opts.StartEpoch)
-
 	clusterSnapshot := opts.Snapshot
 	var snapshotErr error
 	if clusterSnapshot == nil {
@@ -294,7 +348,32 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 			opts.RootDir,
 		)
 	}
-	effSatRows, effSatSubtitle := ComputeEffectiveClusterSaturation(clusterSnapshot, opts.StartEpoch, opts.EndEpoch)
+	typedSnap := k8sclient.DecodeTypedClusterSnapshot(clusterSnapshot)
+	legacyPrioNames := extractLegacyPriorityClassNames(clusterSnapshot)
+	priorityValues := ExtractPriorityClassValues(typedSnap, legacyPrioNames)
+
+	quotaUtilRows, fairness := ReportAggregatedQuotaUtilizationWithFairness(rangeByName, opts.StartEpoch, &endEpochPtr)
+	var waitTimeResetWarnings []string
+	waitTimePrioRows := ReportAggregatedWaitTimeByPriorityWithValues(
+		endHistByName,
+		startHistByName,
+		"kueue_admission_wait_time_seconds",
+		priorityValues,
+		&waitTimeResetWarnings,
+	)
+	exactWait := ComputeExactWorkloadWaitTimes(typedSnap, opts.StartEpoch, opts.EndEpoch, legacyPrioNames)
+	exactWaitRows := FormatExactWaitTimeRows(exactWait)
+
+	evictSummaryRows, evictBreakdownRows := ReportAggregatedEvictionsAndReclaimsInWindow(rangeByName, opts.StartEpoch, queryEnd)
+
+	var effSatRows [][]string
+	var effSatSubtitle string
+	if evalDur, ok := validEvalWindow(opts.StartEpoch, opts.EndEpoch); ok {
+		if comp := computeTypedSaturationComponents(typedSnap, opts.StartEpoch, opts.EndEpoch); comp != nil {
+			effSatRows, effSatSubtitle = FormatSaturationReport(comp.CapResSec, comp.AvgCap, comp.Acc, evalDur)
+		}
+	}
+	starvation := ComputeStarvationSummary(typedSnap, opts.StartEpoch, opts.EndEpoch)
 
 	_, _ = fmt.Fprintln(out, "")
 	_, _ = fmt.Fprintln(out, "================================================================================")
@@ -302,10 +381,18 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	_, _ = fmt.Fprintln(out, "================================================================================")
 
 	_, _ = fmt.Fprintln(out, "")
-	_, _ = fmt.Fprintln(out, "=== 5.1 ClusterQueue & Cohort Quota Utilization per Resource Type (P50, P90, P99, AVG) ===")
+	_, _ = fmt.Fprintln(out, "=== 5.1 ClusterQueue & Cohort Quota Utilization per Resource Type (P50, P90, P99, AVG, MAX) ===")
+	_, _ = fmt.Fprintln(out, "    Note: ClusterQueue rows measure admitted usage (kueue_cluster_queue_resource_usage, falling back to reservation if absent); Cohort rows measure subtree reservations (kueue_cohort_subtree_resource_reservations / kueue_cluster_queue_resource_reservation).")
 	_, _ = fmt.Fprintln(out, "")
 	if len(quotaUtilRows) > 0 {
 		PrintTable(out, quotaTableHeaders, quotaUtilRows, MaxTerminalWidth)
+		if len(fairness.ByResource) > 0 {
+			parts := make([]string, len(fairness.ByResource))
+			for i, rf := range fairness.ByResource {
+				parts[i] = fmt.Sprintf("%s=%.4f (n=%d)", rf.Resource, rf.JainFairnessIndex, rf.ActiveCQCount)
+			}
+			_, _ = fmt.Fprintf(out, "    Jain's Fairness Index (active CQs' time-avg utilization): %s\n", strings.Join(parts, ", "))
+		}
 	} else {
 		_, _ = fmt.Fprintln(out, "  (No ClusterQueue or Cohort quota series recorded)")
 	}
@@ -321,6 +408,11 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 		PrintTable(out, waitTimePriorityHeaders, waitTimePrioRows, MaxTerminalWidth)
 	} else {
 		_, _ = fmt.Fprintln(out, "  (No admission wait time observations recorded)")
+	}
+	if len(exactWaitRows) > 0 {
+		_, _ = fmt.Fprintln(out, "")
+		_, _ = fmt.Fprintln(out, "  -- 5.2b. Exact Admission Wait Time from ClusterSnapshot Workloads (CreationTimestamp -> Admitted) --")
+		PrintTable(out, exactWaitTimeHeaders, exactWaitRows, MaxTerminalWidth)
 	}
 
 	_, _ = fmt.Fprintln(out, "")
@@ -340,6 +432,14 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	if effSatSubtitle != "" {
 		_, _ = fmt.Fprintln(out, effSatSubtitle)
 	}
+	if starvation != nil {
+		_, _ = fmt.Fprintf(
+			out,
+			"    Starvation: UnadmittedCount=%d, MaxUnadmittedWaitSec=%.1fs\n",
+			starvation.UnadmittedCount,
+			starvation.MaxUnadmittedWaitSec,
+		)
+	}
 	_, _ = fmt.Fprintln(out, "")
 	if len(effSatRows) > 0 {
 		PrintTable(out, SaturationTableHeaders, effSatRows, MaxTerminalWidth)
@@ -348,5 +448,55 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	}
 
 	_, _ = fmt.Fprintln(out, "================================================================================")
+
+	if strings.TrimSpace(opts.JSONOut) != "" {
+		warnings := make([]string, 0, len(histogramResetWarnings)+len(waitTimeResetWarnings)+1)
+		if snapshotErr != nil {
+			warnings = append(warnings, fmt.Sprintf("Failed to capture live cluster snapshot: %s", sanitizeErrorSummary(snapshotErr.Error(), 180)))
+		}
+		if len(histogramResetWarnings) > 0 {
+			warnings = append(warnings, strings.TrimSpace(FormatHistogramResetWarning(histogramResetWarnings, "histogram series")))
+		}
+		if len(waitTimeResetWarnings) > 0 {
+			warnings = append(warnings, strings.TrimSpace(FormatHistogramResetWarning(waitTimeResetWarnings, "priority series")))
+		}
+		fairnessByRes := fairness.ByResource
+		if fairnessByRes == nil {
+			fairnessByRes = []ResourceFairness{}
+		}
+		report := &SingleChamberReport{
+			Metadata: SingleChamberReportMetadata{
+				ChamberNamespace:  opts.Namespace,
+				WorkloadNamespace: workloadNS,
+				QueueingStrategy:  queueingStrategy,
+				StartEpoch:        opts.StartEpoch,
+				EndEpoch:          opts.EndEpoch,
+				QueryEndEpoch:     queryEnd,
+				DurationSec:       durationSec,
+				StepSec:           effectiveStep,
+				JobSetCount:       opts.JobSetCount,
+				TotalPods:         opts.TotalPods,
+			},
+			GaugeRows:          nonNilRows(gaugeRows),
+			CounterRows:        nonNilRows(counterRows),
+			HistogramRows:      nonNilRows(histogramRows),
+			UnrecordedMetrics:  nonNilRows(unrecordedMetrics),
+			QuotaRows:          nonNilRows(quotaUtilRows),
+			Fairness:           FairnessSummary{ByResource: fairnessByRes},
+			WaitTimeByPriority: nonNilRows(waitTimePrioRows),
+			ExactWaitTimes:     exactWait,
+			Starvation:         starvation,
+			EvictionsSummary:   nonNilRows(evictSummaryRows),
+			EvictionsBreakdown: nonNilRows(evictBreakdownRows),
+			SaturationRows:     nonNilRows(effSatRows),
+			SaturationSubtitle: effSatSubtitle,
+			Warnings:           warnings,
+		}
+		if err := WriteSingleChamberReportJSON(opts.JSONOut, report); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(out, "Wrote single-chamber metrics JSON to %s\n", opts.JSONOut)
+	}
+
 	return nil
 }

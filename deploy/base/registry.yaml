@@ -82,7 +82,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: registry
-        image: mirror.gcr.io/library/registry:2
+        image: mirror.gcr.io/library/registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
         imagePullPolicy: IfNotPresent
         env:
         - name: REGISTRY_HTTP_ADDR
@@ -127,7 +127,7 @@ spec:
             memory: 691Mi
           limits:
             cpu: 2700m
-            memory: 11059Mi
+            memory: 4Gi
         volumeMounts:
         - name: storage
           mountPath: /var/lib/registry

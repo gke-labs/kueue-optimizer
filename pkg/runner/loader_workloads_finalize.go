@@ -61,7 +61,7 @@ func finalizeWorkflowIncarnations(
 				IncarnationIndex: &incIdx,
 			})
 
-			orderedMembers := inc.MemberObjs.Values()
+			orderedMembers := sortedMapValues(inc.MemberObjs)
 			if orderedMembers == nil {
 				orderedMembers = []map[string]any{}
 			}
@@ -202,8 +202,14 @@ func finalizeWorkflowIncarnations(
 				}
 			}
 
+			var expandedLWS []ScheduledWorkflow
 			if inc.ScheduledItem != nil {
-				allScheduledItems = append(allScheduledItems, *inc.ScheduledItem)
+				if inc.Kind == "LeaderWorkerSet" {
+					expandedLWS = expandLeaderWorkerSetScheduledItems(*inc.ScheduledItem, inc.RawObj)
+					allScheduledItems = append(allScheduledItems, expandedLWS...)
+				} else {
+					allScheduledItems = append(allScheduledItems, *inc.ScheduledItem)
+				}
 			} else {
 				skippedAdmitted = append(skippedAdmitted, [3]string{key.Namespace, key.Kind, key.Name})
 			}
@@ -284,23 +290,49 @@ func finalizeWorkflowIncarnations(
 					if completedCleanly && hasLaterIncarnation {
 						delReason = "before_recreate"
 					}
-					scheduledDeletions = append(scheduledDeletions, ScheduledWorkflowDeletion{
-						TargetWallOffsetSec: rawDelOff / opts.Speedup,
-						Seq:                 delSeq,
-						RawOffsetSec:        rawDelOff,
-						RawOffsetFromT0Sec:  rawDelOff,
-						EventTimestamp:      effDelTSStr,
-						ObjectKind:          inc.Kind,
-						ManifestKind:        mKind,
-						ManifestAPIVersion:  mAPI,
-						Name:                inc.Name,
-						AppliedName:         appliedName,
-						Namespace:           inc.NS,
-						DeleteReason:        delReason,
-						IncarnationIndex:    inc.IncID,
-						HasLaterIncarnation: hasLaterIncarnation,
-					})
-					delSeq++
+					if len(expandedLWS) > 1 {
+						for _, repSW := range expandedLWS {
+							repApplied := asString(asMap(repSW.Manifest["metadata"])["name"])
+							if repApplied == "" {
+								repApplied = repSW.Name
+							}
+							scheduledDeletions = append(scheduledDeletions, ScheduledWorkflowDeletion{
+								TargetWallOffsetSec: rawDelOff / opts.Speedup,
+								Seq:                 delSeq,
+								RawOffsetSec:        rawDelOff,
+								RawOffsetFromT0Sec:  rawDelOff,
+								EventTimestamp:      effDelTSStr,
+								ObjectKind:          inc.Kind,
+								ManifestKind:        mKind,
+								ManifestAPIVersion:  mAPI,
+								Name:                repSW.Name,
+								AppliedName:         repApplied,
+								Namespace:           inc.NS,
+								DeleteReason:        delReason,
+								IncarnationIndex:    inc.IncID,
+								HasLaterIncarnation: hasLaterIncarnation,
+							})
+							delSeq++
+						}
+					} else {
+						scheduledDeletions = append(scheduledDeletions, ScheduledWorkflowDeletion{
+							TargetWallOffsetSec: rawDelOff / opts.Speedup,
+							Seq:                 delSeq,
+							RawOffsetSec:        rawDelOff,
+							RawOffsetFromT0Sec:  rawDelOff,
+							EventTimestamp:      effDelTSStr,
+							ObjectKind:          inc.Kind,
+							ManifestKind:        mKind,
+							ManifestAPIVersion:  mAPI,
+							Name:                inc.Name,
+							AppliedName:         appliedName,
+							Namespace:           inc.NS,
+							DeleteReason:        delReason,
+							IncarnationIndex:    inc.IncID,
+							HasLaterIncarnation: hasLaterIncarnation,
+						})
+						delSeq++
+					}
 				}
 			}
 		}

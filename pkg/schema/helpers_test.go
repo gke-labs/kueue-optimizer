@@ -15,7 +15,6 @@
 package schema
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -162,120 +161,6 @@ func TestFormatCommaHelpers(t *testing.T) {
 	}
 	if got := FormatCommaFloat(-9876.5, 0); got != "-9,876" && got != "-9,877" {
 		t.Errorf("FormatCommaFloat(neg, 0) = %q", got)
-	}
-}
-
-func TestOrderedObjMethodsDecodeAndLoadJSONLOrdered(t *testing.T) {
-	o := Obj(
-		K("z", "last-alpha"),
-		K("n", int64(42)),
-		K("nested", *Obj(K("b", 2), K("a", 1))),
-	)
-	if !o.Has("z") || o.Has("missing") {
-		t.Fatalf("OrderedObj.Has mismatch")
-	}
-	if o.GetString("z") != "last-alpha" || o.GetString("n") != "" || o.GetString("missing") != "" {
-		t.Fatalf("OrderedObj.GetString mismatch")
-	}
-	if n, ok := o.GetInt("n"); !ok || n != 42 {
-		t.Fatalf("OrderedObj.GetInt(n) = (%d, %v)", n, ok)
-	}
-	if _, ok := o.GetInt("z"); ok {
-		t.Fatalf("OrderedObj.GetInt(string) expected false")
-	}
-	nested, ok := o.GetObj("nested")
-	if !ok || len(nested) != 2 || nested[0].Key != "b" {
-		t.Fatalf("OrderedObj.GetObj = (%+v, %v)", nested, ok)
-	}
-
-	// Merge updates existing keys in place and appends new ones.
-	o.Merge(OrderedObj{K("n", 99), K("added", true)})
-	if (*o)[1].Key != "n" || (*o)[1].Value != 99 || (*o)[3].Key != "added" {
-		t.Fatalf("OrderedObj.Merge order mismatch: %+v", *o)
-	}
-
-	// Clone & DeepClone isolation.
-	deep := o.DeepClone()
-	if !EqualOrderedObj(*o, deep) {
-		t.Fatalf("EqualOrderedObj(o, deep) expected true")
-	}
-	deepNested, _ := deep.GetObj("nested")
-	deepNested.Set("b", 999)
-	deep.Set("nested", deepNested)
-	origNested, _ := o.GetObj("nested")
-	if v, _ := origNested.Get("b"); v != 2 {
-		t.Fatalf("DeepClone did not isolate nested OrderedObj: %v", v)
-	}
-	if EqualOrderedObj(*o, deep) {
-		t.Fatalf("EqualOrderedObj expected false after mutation")
-	}
-
-	// ToPlainMap
-	plain := o.ToPlainMap()
-	if plain["z"] != "last-alpha" || plain["nested"].(map[string]any)["b"] != 2 {
-		t.Fatalf("ToPlainMap = %+v", plain)
-	}
-
-	// Recursive DecodeOrderedJSON and UnmarshalJSON preserve nested object key order.
-	raw := []byte(`{"z":{"second":2,"first":1},"arr":[{"y":true,"x":3.5}]}`)
-	decodedAny, err := DecodeOrderedJSON(raw)
-	if err != nil {
-		t.Fatalf("DecodeOrderedJSON: %v", err)
-	}
-	top := decodedAny.(OrderedObj)
-	inner, ok := top.GetObj("z")
-	if !ok || inner[0].Key != "second" || inner[1].Key != "first" || inner[0].Value != int64(2) {
-		t.Fatalf("nested object order/types not preserved: %+v", inner)
-	}
-	arrRaw, _ := top.Get("arr")
-	arrElem := arrRaw.([]any)[0].(OrderedObj)
-	if arrElem[0].Key != "y" || arrElem[1].Key != "x" || arrElem[1].Value != float64(3.5) {
-		t.Fatalf("array element order/types not preserved: %+v", arrElem)
-	}
-	if _, err := DecodeOrderedJSON([]byte(`{"a":1} {"b":2}`)); err == nil {
-		t.Fatalf("DecodeOrderedJSON expected error on trailing content")
-	}
-
-	var viaUnmarshal OrderedObj
-	if err := json.Unmarshal(raw, &viaUnmarshal); err != nil {
-		t.Fatalf("OrderedObj.UnmarshalJSON: %v", err)
-	}
-	if !EqualOrderedObj(top, viaUnmarshal) {
-		t.Fatalf("UnmarshalJSON mismatch vs DecodeOrderedJSON")
-	}
-	if err := json.Unmarshal([]byte(`null`), &viaUnmarshal); err != nil || viaUnmarshal != nil {
-		t.Fatalf("UnmarshalJSON(null) = (%v, %v)", viaUnmarshal, err)
-	}
-
-	// LoadJSONLOrdered: NDJSON + legacy array + missingOK.
-	tmp := t.TempDir()
-	ndjsonPath := filepath.Join(tmp, "events.jsonl")
-	content := "{\"z\":1,\"a\":{\"k2\":2,\"k1\":1}}\n\n{\"b\":3}\n"
-	if err := os.WriteFile(ndjsonPath, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	objs, err := LoadJSONLOrdered(ndjsonPath, false)
-	if err != nil || len(objs) != 2 || (*objs[0])[0].Key != "z" || (*objs[0])[1].Key != "a" {
-		t.Fatalf("LoadJSONLOrdered(NDJSON) = (%+v, %v)", objs, err)
-	}
-	subA, ok := objs[0].GetObj("a")
-	if !ok || subA[0].Key != "k2" || subA[1].Key != "k1" {
-		t.Fatalf("LoadJSONLOrdered nested order mismatch: %+v", subA)
-	}
-
-	arrPath := filepath.Join(tmp, "arr.json")
-	if err := os.WriteFile(arrPath, []byte(`[{"k2":2,"k1":1}]`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	arrObjs, err := LoadJSONLOrdered(arrPath, false)
-	if err != nil || len(arrObjs) != 1 || (*arrObjs[0])[0].Key != "k2" {
-		t.Fatalf("LoadJSONLOrdered(array) = (%+v, %v)", arrObjs, err)
-	}
-	if empty, err := LoadJSONLOrdered(filepath.Join(tmp, "absent.jsonl"), true); err != nil || len(empty) != 0 {
-		t.Fatalf("LoadJSONLOrdered(missingOK=true) = (%v, %v)", empty, err)
-	}
-	if _, err := LoadJSONLOrdered(filepath.Join(tmp, "absent.jsonl"), false); err == nil {
-		t.Fatalf("LoadJSONLOrdered(missingOK=false) expected error")
 	}
 }
 

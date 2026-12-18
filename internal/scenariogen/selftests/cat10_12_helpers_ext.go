@@ -32,7 +32,7 @@ func addScaleT0VanillaPodGroup(
 	reqs := common.MakeResourceMap(cpuPerPod, memGiPerPod, 0)
 	reqs.Set("google.com/tpu", strconv.Itoa(tpuPerPod))
 	anns := common.Obj(
-		common.K("kueue-optimizer.gke.io/pod-execution-time-seconds", strconv.Itoa(pyRoundInt(remainingSec))),
+		common.K("kueue-optimizer.gke.io/pod-execution-time-seconds", strconv.Itoa(roundInt(remainingSec))),
 	)
 	if tasRequired != "" {
 		anns.Set("kueue.x-k8s.io/podset-required-topology", tasRequired)
@@ -99,7 +99,7 @@ func addScaleT0VanillaPodGroup(
 		AdmittedTime:           t0Str,
 		EndTime:                tEnd,
 		DurationSec:            remainingSec,
-		DurationStr:            fmt.Sprintf("%ds", pyRoundInt(remainingSec)),
+		DurationStr:            fmt.Sprintf("%ds", roundInt(remainingSec)),
 		IncludePreemptedReason: true,
 		AdmittedMessage:        "PodGroup already admitted at t0",
 		CompletedMessage:       "PodGroup completed successfully",
@@ -192,7 +192,7 @@ func addScaleArrivingStandalonePod(
 	wlName := fmt.Sprintf("pod-%s-%s", name, wlHash)
 	reqs := common.MakeResourceMap(4, 16, 0)
 	reqs.Set("google.com/tpu", strconv.Itoa(tpuReq))
-	anns := common.Obj(common.K("kueue-optimizer.gke.io/pod-execution-time-seconds", strconv.Itoa(pyRoundInt(durationSec))))
+	anns := common.Obj(common.K("kueue-optimizer.gke.io/pod-execution-time-seconds", strconv.Itoa(roundInt(durationSec))))
 	if tasRequired != "" {
 		anns.Set("kueue.x-k8s.io/podset-required-topology", tasRequired)
 	}
@@ -226,7 +226,7 @@ func addScaleArrivingStandalonePod(
 		AdmittedTime:           tsCreate,
 		EndTime:                tsEnd,
 		DurationSec:            durationSec,
-		DurationStr:            fmt.Sprintf("%ds", pyRoundInt(durationSec)),
+		DurationStr:            fmt.Sprintf("%ds", roundInt(durationSec)),
 		IncludePreemptedReason: true,
 		AdmittedMessage:        "Standalone Pod admitted",
 		CompletedMessage:       "Pod completed successfully",

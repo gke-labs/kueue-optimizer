@@ -36,10 +36,6 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 		"",
 	}
 	if a.KueueConfiguration != nil {
-		var cfgObj any = a.KueueConfiguration
-		if a.OrderedKueueConfig != nil {
-			cfgObj = *a.OrderedKueueConfig
-		}
 		md = append(md,
 			"### 5.0 Kueue Controller `Configuration` (`infra.json`)",
 			"",
@@ -49,7 +45,7 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 			),
 			"",
 			"```yaml",
-			schema.ToCleanYAML(cfgObj),
+			schema.ToCleanYAML(a.KueueConfiguration),
 			"```",
 			"",
 		)
@@ -63,7 +59,7 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 		)
 		for _, rfName := range slices.Sorted(maps.Keys(a.FlavorsByName)) {
 			rfSpec := schema.AsMap(a.FlavorsByName[rfName]["spec"])
-			topoRaw := strings.TrimSpace(pyStrOrEmpty(rfSpec["topologyName"]))
+			topoRaw := strings.TrimSpace(schema.AsString(rfSpec["topologyName"]))
 			topoRef := "*(none)*"
 			if topoRaw != "" {
 				topoRef = fmt.Sprintf("`%s`", topoRaw)
@@ -101,26 +97,24 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 		)
 		wpcs := slices.Collect(maps.Values(a.WPCByName))
 		slices.SortFunc(wpcs, func(a, b map[string]any) int {
-			va, _ := asInt(a["value"])
-			vb, _ := asInt(b["value"])
+			va, _ := schema.AsInt(a["value"])
+			vb, _ := schema.AsInt(b["value"])
 			if c := cmp.Compare(vb, va); c != 0 {
 				return c
 			}
-			na := pyStrOrEmpty(schema.AsMap(a["metadata"])["name"])
-			nb := pyStrOrEmpty(schema.AsMap(b["metadata"])["name"])
-			return cmp.Compare(na, nb)
+			return cmp.Compare(schema.MetaName(a), schema.MetaName(b))
 		})
 		for _, wObj := range wpcs {
 			wm := schema.AsMap(wObj["metadata"])
-			wDesc := pyStrOrEmpty(wObj["description"])
+			wDesc := schema.AsString(wObj["description"])
 			if wDesc == "" {
 				wDesc = "—"
 			}
 			md = append(md, fmt.Sprintf(
 				"| `%s` | **`%s`** | `%s` | %s |",
-				mapStrOr(wm, "name", "?"),
-				mapStrOr(wObj, "value", "0"),
-				mapStrOr(wObj, "apiVersion", ""),
+				mapStringOr(wm, "name", "?"),
+				mapStringOr(wObj, "value", "0"),
+				mapStringOr(wObj, "apiVersion", ""),
 				wDesc,
 			))
 		}
@@ -168,7 +162,7 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 	}
 	for _, cqObj := range a.CQsByName {
 		cSpec := schema.AsMap(cqObj["spec"])
-		if cRef := strings.TrimSpace(firstTruthyStr(cSpec["cohortName"], cSpec["cohort"])); cRef != "" {
+		if cRef := strings.TrimSpace(firstNonEmpty(cSpec["cohortName"], cSpec["cohort"])); cRef != "" {
 			allCohortSet[cRef] = true
 		}
 	}
@@ -189,19 +183,19 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 			if hasExplicit {
 				hasCRD = "Yes"
 			}
-			parentRaw := strings.TrimSpace(firstTruthyStr(chSpec["parentName"], chSpec["parent"]))
+			parentRaw := strings.TrimSpace(firstNonEmpty(chSpec["parentName"], chSpec["parent"]))
 			parentC := "*(root)*"
 			if parentRaw != "" {
 				parentC = fmt.Sprintf("`%s`", parentRaw)
 			}
-			fsW := pyStrOrEmpty(schema.AsMap(chSpec["fairSharing"])["weight"])
+			fsW := schema.AnyToString(schema.AsMap(chSpec["fairSharing"])["weight"])
 			if fsW == "" {
 				fsW = "1 (default)"
 			}
 			var memberCQs []string
 			for _, cqN := range cqNamesSorted {
 				cqSpec := schema.AsMap(a.CQsByName[cqN]["spec"])
-				if firstTruthyStr(cqSpec["cohortName"], cqSpec["cohort"]) == chName {
+				if firstNonEmpty(cqSpec["cohortName"], cqSpec["cohort"]) == chName {
 					memberCQs = append(memberCQs, cqN)
 				}
 			}
@@ -245,16 +239,16 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 
 		for _, cqName := range cqNamesSorted {
 			cqSpec := schema.AsMap(a.CQsByName[cqName]["spec"])
-			cRaw := strings.TrimSpace(firstTruthyStr(cqSpec["cohortName"], cqSpec["cohort"]))
+			cRaw := strings.TrimSpace(firstNonEmpty(cqSpec["cohortName"], cqSpec["cohort"]))
 			cRef := "*(standalone)*"
 			if cRaw != "" {
 				cRef = fmt.Sprintf("`%s`", cRaw)
 			}
-			qStrat := pyStrOrEmpty(cqSpec["queueingStrategy"])
+			qStrat := schema.AsString(cqSpec["queueingStrategy"])
 			if qStrat == "" {
 				qStrat = "BestEffortFIFO"
 			}
-			fsW := pyStrOrEmpty(schema.AsMap(cqSpec["fairSharing"])["weight"])
+			fsW := schema.AnyToString(schema.AsMap(cqSpec["fairSharing"])["weight"])
 			if fsW == "" {
 				fsW = "1"
 			}
@@ -281,22 +275,22 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 			}
 
 			pre := schema.AsMap(cqSpec["preemption"])
-			wCQ := pyStrOrEmpty(pre["withinClusterQueue"])
+			wCQ := schema.AsString(pre["withinClusterQueue"])
 			if wCQ == "" {
 				wCQ = "Never"
 			}
-			rec := pyStrOrEmpty(pre["reclaimWithinCohort"])
+			rec := schema.AsString(pre["reclaimWithinCohort"])
 			if rec == "" {
 				rec = "Never"
 			}
 			bwc := "Never"
 			if bwcRaw, ok := pre["borrowWithinCohort"]; ok && bwcRaw != nil {
 				if bwcMap := schema.AsMap(bwcRaw); bwcMap != nil {
-					if p := pyStrOrEmpty(bwcMap["policy"]); p != "" {
+					if p := schema.AsString(bwcMap["policy"]); p != "" {
 						bwc = p
 					}
-				} else {
-					bwc = pyStr(bwcRaw)
+				} else if s := schema.AnyToString(bwcRaw); s != "" {
+					bwc = s
 				}
 			}
 			preStr := fmt.Sprintf("`%s` / `%s` / `%s`", wCQ, rec, bwc)
@@ -348,14 +342,14 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 			"| :--- | :--- | :--- | :---: | :--- | ---: |",
 		)
 		for _, k := range slices.SortedFunc(maps.Keys(a.LQsByKey), cmpNamespaceNameKey) {
-			targetCQ := pyStrOrEmpty(schema.AsMap(a.LQsByKey[k]["spec"])["clusterQueue"])
+			targetCQ := schema.AsString(schema.AsMap(a.LQsByKey[k]["spec"])["clusterQueue"])
 			cqObj, cqExists := a.CQsByName[targetCQ]
 			targetCohort := "*(missing CQ)*"
 			cqExistsStr := "**NO**"
 			if cqExists {
 				cqExistsStr = "Yes"
 				cqSpec := schema.AsMap(cqObj["spec"])
-				tcRaw := strings.TrimSpace(firstTruthyStr(cqSpec["cohortName"], cqSpec["cohort"]))
+				tcRaw := strings.TrimSpace(firstNonEmpty(cqSpec["cohortName"], cqSpec["cohort"]))
 				if tcRaw != "" {
 					targetCohort = fmt.Sprintf("`%s`", tcRaw)
 				} else {
@@ -395,11 +389,13 @@ func renderTimelineSection(a *ScenarioAnalysis) []string {
 		interArrivals = append(interArrivals, a.UnadmittedWFs[i].ArrivalEpoch-a.UnadmittedWFs[i-1].ArrivalEpoch)
 	}
 	iaStats := schema.CalcSummaryStats(interArrivals)
+	nArrivals := len(a.UnadmittedWFs)
+	hasArrivalRate := nArrivals > 1 && a.TestLengthSec >= 1.0
 	arrivalRatePerMin := 0.0
 	arrivalRatePerHr := 0.0
-	if a.TestLengthSec > 0 {
-		arrivalRatePerMin = float64(len(a.UnadmittedWFs)) / (a.TestLengthSec / 60.0)
-		arrivalRatePerHr = float64(len(a.UnadmittedWFs)) / (a.TestLengthSec / 3600.0)
+	if hasArrivalRate {
+		arrivalRatePerMin = float64(nArrivals-1) / a.TestLengthSec * 60.0
+		arrivalRatePerHr = float64(nArrivals-1) / a.TestLengthSec * 3600.0
 	}
 
 	t0Val := 0.0
@@ -432,7 +428,7 @@ func renderTimelineSection(a *ScenarioAnalysis) []string {
 			formatDeploymentUpdateCounts(a.DeploymentUpdateEvents),
 		))
 	}
-	if a.TestLengthSec > 0 {
+	if hasArrivalRate {
 		md = append(md, fmt.Sprintf(
 			"| **Mean Arrival Rate ($\\lambda$)** | **%.2f workloads/min** (**%.1f workloads/hour**) |",
 			arrivalRatePerMin, arrivalRatePerHr,

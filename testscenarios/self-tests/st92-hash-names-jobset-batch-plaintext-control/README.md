@@ -17,7 +17,7 @@
 | **Execution Duration Quantiles** | `min=10s`, `P50=10s`, `AVG=10s`, `P90=10s`, `P99=10s`, `max=10s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **2857.14%** · `cpu`: **714.29%** · `memory`: **714.29%** *(over $T_{\text{test}} = 0.7s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.09%** · `cpu`: **0.02%** · `memory`: **0.02%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.067 --duration 5m` · **10m (`600s`)**: `--speedup 0.033 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 20.0s$)* |
+| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 20.0s < 5\text{m}$; run at `--speedup 1`)* |
 
 ---
 
@@ -52,39 +52,39 @@ metadata:
   name: st-node-00
   uid: 16751fe1-f5c4-cfa8-517e-0eb6a9ba0d70
   labels:
-    type: kwok
+    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
     kubernetes.io/arch: amd64
+    kubernetes.io/hostname: st-node-00
     kubernetes.io/os: linux
     kubernetes.io/role: agent
-    node-role.kubernetes.io/agent: ""
     kueue-optimizer.gke.io/node-role: agent
-    kubernetes.io/hostname: st-node-00
-    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
+    node-role.kubernetes.io/agent: ""
+    type: kwok
   annotations:
-    kwok.x-k8s.io/node: fake
-    node.alpha.kubernetes.io/ttl: "0"
+    kueue-optimizer.gke.io/node-accel-count: "4"
+    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
     kueue-optimizer.gke.io/node-cpu: "16"
     kueue-optimizer.gke.io/node-memory: 64Gi
     kueue-optimizer.gke.io/node-pods: "110"
-    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
-    kueue-optimizer.gke.io/node-accel-count: "4"
+    kwok.x-k8s.io/node: fake
+    node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  capacity:
-    cpu: "16"
-    memory: 64Gi
-    pods: "110"
-    google.com/tpu: "4"
   allocatable:
     cpu: "16"
+    google.com/tpu: "4"
     memory: 64Gi
     pods: "110"
+  capacity:
+    cpu: "16"
     google.com/tpu: "4"
+    memory: 64Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kwok kubelet is posting ready status"
+    - message: kwok kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
 ```
 
 ---
@@ -144,23 +144,10 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-06-01T00:00:00.700Z` (offset `+0.70s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **0.7s** |
 | **Unadmitted Workload Submission Count** | **8** workloads (plus **0** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **685.71 workloads/min** (**41142.9 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.10s`, `P50=0.10s`, `AVG=0.10s`, `P90=0.10s`, `P99=0.10s`, `max=0.10s` |
 
 ```text
-=== Unadmitted Workload Arrival Distribution Across 12 Equal Time Windows (total=8, span=0.7s) ===
-  [   0.0s -    0.1s] |     1 ( 12.5%) | ████████████████████████████████
-  [   0.1s -    0.1s] |     1 ( 12.5%) | ████████████████████████████████
-  [   0.1s -    0.2s] |     0 (  0.0%) | 
-  [   0.2s -    0.2s] |     1 ( 12.5%) | ████████████████████████████████
-  [   0.2s -    0.3s] |     0 (  0.0%) | 
-  [   0.3s -    0.4s] |     1 ( 12.5%) | ████████████████████████████████
-  [   0.4s -    0.4s] |     1 ( 12.5%) | ████████████████████████████████
-  [   0.4s -    0.5s] |     0 (  0.0%) | 
-  [   0.5s -    0.5s] |     1 ( 12.5%) | ████████████████████████████████
-  [   0.5s -    0.6s] |     0 (  0.0%) | 
-  [   0.6s -    0.6s] |     1 ( 12.5%) | ████████████████████████████████
-  [   0.6s -    0.7s] |     1 ( 12.5%) | ████████████████████████████████
+  All 8 unadmitted workloads arrive within a sub-second burst (span=0.700s).
 ```
 
 ---
@@ -183,18 +170,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 #### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
-| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.067`** | **`--duration 5m`** | `10.5s` | All arrivals submit within `10.5s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. |
-| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.033`** | **`--duration 10m`** | `21.0s` | All arrivals submit within `21.0s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. |
-
-```bash
-# Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-./bin/kueue-optimizer testrunner testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --speedup 0.067 --duration 5m
-
-# Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-./bin/kueue-optimizer testrunner testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --speedup 0.033 --duration 10m
-```
+*(Ideal `1.0x` full-cluster service time $T_{100\%} = 20.0s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
@@ -220,21 +196,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 </details>
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
-
-```text
-=== ALL PRIORITIES (Aggregated) | count=8 | min=10s, p50=10s (0.2m), avg=10.0s (0.2m), p90=10s (0.2m), p99=10s (0.2m), max=10s ===
-  < 1m   (0-60s)       |     8 (100.0%) | ████████████████████████████████
-  1-5m   (60-300s)     |     0 (  0.0%) | 
-  5-10m  (300-600s)    |     0 (  0.0%) | 
-  10-15m (600-900s)    |     0 (  0.0%) | 
-  15-20m (900-1200s)   |     0 (  0.0%) | 
-  20-30m (1200-1800s)  |     0 (  0.0%) | 
-```
-
-#### Per-Priority Duration Histograms
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === Priority: p-std (value=500) | count=8 | min=10s, p50=10s (0.2m), avg=10.0s (0.2m), p90=10s (0.2m), p99=10s (0.2m), max=10s ===

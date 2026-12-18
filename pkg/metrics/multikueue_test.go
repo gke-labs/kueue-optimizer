@@ -428,11 +428,11 @@ func TestMultiKueueManagerlessRankStaleReconAndTimelineParity(t *testing.T) {
 		},
 	}
 
-	wSnaps, _, _, _ := reconcileMultiKueueWorkerSnapshots(bundle)
-	if len(schema.SliceOfMaps(wSnaps["worker-01"]["pods"])) != 0 {
+	wSnaps, _, _, _, _ := reconcileMultiKueueTypedSnapshots(bundle)
+	if len(wSnaps["worker-01"].Pods) != 0 {
 		t.Errorf("stale offline worker-01 should have infra-pods stripped")
 	}
-	if len(schema.SliceOfMaps(wSnaps["worker-01"]["workloads"])) != 0 {
+	if len(wSnaps["worker-01"].Workloads) != 0 {
 		t.Errorf("#24 managerless dedup should drop stale worker-01 copy in favor of finished worker-02")
 	}
 

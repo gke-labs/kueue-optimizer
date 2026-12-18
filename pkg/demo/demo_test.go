@@ -481,7 +481,9 @@ func TestRunSingleDemoDryRunCleanupAndLiveFlow(t *testing.T) {
 			}}})
 		case "/apis/kueue.x-k8s.io/v1beta2/clusterqueues/ai-lab-cq":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"metadata": map[string]any{"name": "ai-lab-cq"},
+				"apiVersion": "kueue.x-k8s.io/v1beta2",
+				"kind":       "ClusterQueue",
+				"metadata":   map[string]any{"name": "ai-lab-cq"},
 				"spec": map[string]any{
 					"queueingStrategy": "StrictFIFO",
 					"resourceGroups": []any{map[string]any{"flavors": []any{map[string]any{"resources": []any{

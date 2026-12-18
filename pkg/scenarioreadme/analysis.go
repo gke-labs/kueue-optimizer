@@ -27,7 +27,7 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-// FormatSpeedupVal formats a numeric speedup multiplier matching Python's format_speedup_val.
+// FormatSpeedupVal formats a numeric speedup multiplier for CLI display.
 func FormatSpeedupVal(val float64) string {
 	if val >= 100.0 {
 		return fmt.Sprintf("%.1f", val)
@@ -85,9 +85,10 @@ func (a *ScenarioAnalysis) IdealFullCapacitySec(workloadsSubset []*ParsedWorkloa
 
 // BuildTargetWindowPlan computes recommended --speedup and --duration settings so offered work
 // on PrimarySatResource saturates 100% of the cluster over targetSec wall-clock seconds.
+// Returns nil when ideal 1.0x service time is shorter than targetSec (never recommends slow-motion --speedup < 1.0).
 func (a *ScenarioAnalysis) BuildTargetWindowPlan(targetSec float64, targetLabel string) *TargetWindowPlan {
 	t100 := a.IdealFullCapacitySec(a.UnadmittedWFs, a.PrimarySatResource)
-	if t100 == nil || *t100 <= 0.0 || targetSec <= 0.0 {
+	if t100 == nil || *t100 <= 0.0 || targetSec <= 0.0 || *t100 < targetSec {
 		return nil
 	}
 	speedup100 := *t100 / targetSec
@@ -95,7 +96,7 @@ func (a *ScenarioAnalysis) BuildTargetWindowPlan(targetSec float64, targetLabel 
 	if a.TestLengthSec > 0.0 {
 		compArrivalSec = a.TestLengthSec / speedup100
 	}
-	compP50DurSec := 0.0
+	compP90DurSec := 0.0
 	if len(a.UnadmittedWFs) > 0 {
 		durs := make([]float64, 0, len(a.UnadmittedWFs))
 		for _, w := range a.UnadmittedWFs {
@@ -103,7 +104,7 @@ func (a *ScenarioAnalysis) BuildTargetWindowPlan(targetSec float64, targetLabel 
 				durs = append(durs, w.DurationSec)
 			}
 		}
-		compP50DurSec = schema.CalcSummaryStats(durs).P50 / speedup100
+		compP90DurSec = schema.CalcSummaryStats(durs).P90 / speedup100
 	}
 	recDurationFlag := targetLabel
 	var note string
@@ -113,7 +114,7 @@ func (a *ScenarioAnalysis) BuildTargetWindowPlan(targetSec float64, targetLabel 
 			compArrivalSec, targetSec, targetLabel, targetLabel,
 		)
 	} else {
-		fullDrainSec := int(math.Ceil(compArrivalSec + compP50DurSec))
+		fullDrainSec := int(math.Ceil(compArrivalSec + compP90DurSec))
 		note = fmt.Sprintf(
 			"Offered work equals `100.0%%` of `%s` (`%.0fs`), while compressed arrivals span `%.1fs` (since arrival-window saturation < `100%%`); "+
 				"use `--duration %s` for a hard `%s` wall-clock window or `--duration %ds` to admit all late arrivals.",
@@ -339,7 +340,7 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 		scenarioTitle = baseName
 	}
 
-	orderedInfraEvents, err := schema.LoadJSONLOrdered(filepath.Join(resolvedDir, "infra.json"), true)
+	infraEvents, err := schema.LoadJSONLEvents(filepath.Join(resolvedDir, "infra.json"), true)
 	if err != nil {
 		return nil, err
 	}
@@ -359,16 +360,14 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 			t0Epoch = &v
 		}
 	}
-	for _, ev := range orderedInfraEvents {
-		if ts, ok := ev.Get("timestamp"); ok {
-			updateMinEpoch(ts)
-		}
+	for _, ev := range infraEvents {
+		updateMinEpoch(ev["timestamp"])
 	}
 	for _, ev := range workflowEvents {
 		updateMinEpoch(ev["timestamp"])
 	}
 
-	infra := parseInfraEvents(orderedInfraEvents, t0Epoch, 1.0)
+	infra := parseInfraEvents(infraEvents, t0Epoch, 1.0)
 	nodesInfo := classifyNodes(infra.nodesByName, infra.nodeOrder)
 	priorityValueByName, admittedAtStart, unadmitted, earliestAdmitByNS, depUpdateEvents, err := parseWorkflows(
 		workflowEvents, infra.wpcByName, execIndex, t0Epoch, infra.kueueConfiguration, infra.namespacesByName,
@@ -441,14 +440,12 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 		ScenarioDir:                  resolvedDir,
 		RelDir:                       relDir,
 		ScenarioTitle:                scenarioTitle,
-		InfraEventsCount:             len(orderedInfraEvents),
+		InfraEventsCount:             len(infraEvents),
 		WorkflowEventsCount:          len(workflowEvents),
 		ExecIndex:                    execIndex,
 		NodesByName:                  infra.nodesByName,
-		OrderedNodes:                 infra.orderedNodes,
 		NodeOrder:                    infra.nodeOrder,
 		TopologiesByName:             infra.topologiesByName,
-		OrderedTopologies:            infra.orderedTopologies,
 		FlavorsByName:                infra.flavorsByName,
 		WPCByName:                    infra.wpcByName,
 		CohortsByName:                infra.cohortsByName,
@@ -456,7 +453,6 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 		LQsByKey:                     infra.lqsByKey,
 		NamespacesByName:             infra.namespacesByName,
 		KueueConfiguration:           infra.kueueConfiguration,
-		OrderedKueueConfig:           infra.orderedKueueConfig,
 		AllNodes:                     nodesInfo.allNodes,
 		TotalNodeCount:               nodesInfo.totalNodeCount,
 		LabelValSets:                 nodesInfo.labelValSets,

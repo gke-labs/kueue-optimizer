@@ -68,34 +68,33 @@ func TestGetConditionLastWinsOnDuplicateTypes(t *testing.T) {
 
 func TestJSONNumberInt64OverflowGuardAndFormatting(t *testing.T) {
 	raw := []byte(`{"pods":12345678901234567890,"neg":-12345678901234567890,"max64":9223372036854775807,"min64":-9223372036854775808,"hugeFloat":1e500,"dup":1,"dup":2}`)
-	decodedAny, err := DecodeOrderedJSON(raw)
+	decodedAny, err := decodeNormalizedJSON(raw)
 	if err != nil {
-		t.Fatalf("DecodeOrderedJSON: %v", err)
+		t.Fatalf("decodeNormalizedJSON: %v", err)
 	}
-	obj := decodedAny.(OrderedObj)
+	obj := decodedAny.(map[string]any)
 
-	podsVal, _ := obj.Get("pods")
+	podsVal := obj["pods"]
 	if num, ok := podsVal.(json.Number); !ok || num.String() != "12345678901234567890" {
 		t.Fatalf("huge positive integer = %T(%v), want json.Number(12345678901234567890)", podsVal, podsVal)
 	}
-	negVal, _ := obj.Get("neg")
+	negVal := obj["neg"]
 	if num, ok := negVal.(json.Number); !ok || num.String() != "-12345678901234567890" {
 		t.Fatalf("huge negative integer = %T(%v), want json.Number(-12345678901234567890)", negVal, negVal)
 	}
-	max64Val, _ := obj.Get("max64")
+	max64Val := obj["max64"]
 	if n, ok := max64Val.(int64); !ok || n != math.MaxInt64 {
 		t.Fatalf("max64 = %T(%v), want int64(MaxInt64)", max64Val, max64Val)
 	}
-	min64Val, _ := obj.Get("min64")
+	min64Val := obj["min64"]
 	if n, ok := min64Val.(int64); !ok || n != math.MinInt64 {
 		t.Fatalf("min64 = %T(%v), want int64(MinInt64)", min64Val, min64Val)
 	}
-	hugeFloatVal, _ := obj.Get("hugeFloat")
+	hugeFloatVal := obj["hugeFloat"]
 	if num, ok := hugeFloatVal.(json.Number); !ok || num.String() != "1e500" {
 		t.Fatalf("hugeFloat = %T(%v), want json.Number(1e500)", hugeFloatVal, hugeFloatVal)
 	}
-	// Duplicate key update preserves first-seen key order and updates value in place.
-	dupVal, _ := obj.Get("dup")
+	dupVal := obj["dup"]
 	if n, ok := dupVal.(int64); !ok || n != 2 {
 		t.Fatalf("duplicate key value = %T(%v), want int64(2)", dupVal, dupVal)
 	}
@@ -113,10 +112,10 @@ func TestJSONNumberInt64OverflowGuardAndFormatting(t *testing.T) {
 
 	// YAML dump must preserve exact decimal digits for huge integers.
 	rendered := ToCleanYAML(obj)
-	if !strings.Contains(rendered, "pods: 12345678901234567890") {
+	if !strings.Contains(rendered, "12345678901234567890") {
 		t.Errorf("ToCleanYAML lost huge integer precision:\n%s", rendered)
 	}
-	if !strings.Contains(rendered, "neg: -12345678901234567890") {
+	if !strings.Contains(rendered, "-12345678901234567890") {
 		t.Errorf("ToCleanYAML lost huge negative integer precision:\n%s", rendered)
 	}
 

@@ -19,8 +19,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -76,6 +79,7 @@ type QueryClusterStatusOptions struct {
 	IncludeKueueWorkloads bool
 	FastFail              bool
 	RequestTimeout        time.Duration
+	WatchCache            *k8sclient.ClusterWatchCache
 }
 
 type clusterStatusQuerySpec struct {
@@ -88,12 +92,13 @@ type clusterStatusQuerySpec struct {
 	PreserveCQIfEmpty       bool
 	ScopeSingleNSWorkloads  bool
 	PreloadedWorkloads      []map[string]any
+	WatchCache              *k8sclient.ClusterWatchCache
 	FastFail                bool
 	RequestTimeout          time.Duration
 	ReachableUnlessFastFail bool
 }
 
-func fetchListItems(
+func listItemsChecked(
 	ctx context.Context,
 	cc *k8sclient.ChamberClient,
 	path string,
@@ -104,13 +109,13 @@ func fetchListItems(
 		return nil, false, err
 	}
 	if stCode != http.StatusOK || len(raw) == 0 {
-		return nil, false, nil
+		return nil, false, fmt.Errorf("GET %s returned HTTP %d", path, stCode)
 	}
 	var parsed struct {
 		Items []map[string]any `json:"items"`
 	}
-	if json.Unmarshal(raw, &parsed) != nil {
-		return nil, true, nil
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, false, fmt.Errorf("decode %s list: %w", path, err)
 	}
 	return parsed.Items, true, nil
 }
@@ -132,6 +137,7 @@ func QueryClusterStatus(ctx context.Context, mgr *ChamberManager, opts QueryClus
 		IncludeWorkloads:     opts.IncludeKueueWorkloads,
 		IncludePods:          true,
 		PreserveCQIfEmpty:    true,
+		WatchCache:           opts.WatchCache,
 		FastFail:             opts.FastFail,
 		RequestTimeout:       opts.RequestTimeout,
 	})
@@ -140,7 +146,12 @@ func QueryClusterStatus(ctx context.Context, mgr *ChamberManager, opts QueryClus
 func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clusterStatusQuerySpec) ClusterStatusSnapshot {
 	snap := newClusterStatusSnapshot()
 	cc := mgr.ChamberClient()
-	if cc == nil && spec.PreloadedWorkloads == nil {
+	wc := spec.WatchCache
+	if wc == nil && mgr != nil {
+		wc = mgr.WatchCache()
+	}
+	useWatchCache := wc != nil && wc.HasSynced()
+	if cc == nil && !useWatchCache && spec.PreloadedWorkloads == nil {
 		snap.Reachable = false
 		return snap
 	}
@@ -157,6 +168,12 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			nsFilter = nil
 		}
 	}
+	singleNS := ""
+	if len(nsFilter) == 1 {
+		for ns := range nsFilter {
+			singleNS = ns
+		}
+	}
 
 	reqOpts := k8sclient.DefaultRequestOptions()
 	if spec.FastFail {
@@ -169,8 +186,18 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	anyOK := false
 
 	// 1. ClusterQueues
-	if spec.IncludeClusterQueues && cc != nil {
-		items, ok, err := fetchListItems(ctx, cc, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", reqOpts)
+	if spec.IncludeClusterQueues && (useWatchCache || cc != nil) {
+		var (
+			items []map[string]any
+			ok    bool
+			err   error
+		)
+		if useWatchCache {
+			items, err = wc.ListClusterQueues()
+			ok = err == nil
+		} else {
+			items, ok, err = listItemsChecked(ctx, cc, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", reqOpts)
+		}
 		if ok {
 			anyOK = true
 			for _, item := range items {
@@ -210,12 +237,22 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	}
 
 	// 2. JobSets
-	if spec.IncludeJobSets && cc != nil {
-		jsPath := fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", mgr.WorkloadNamespace)
-		if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgr.WorkloadNamespace]) {
-			jsPath = "/apis/jobset.x-k8s.io/v1alpha2/jobsets"
+	if spec.IncludeJobSets && (useWatchCache || cc != nil) {
+		var (
+			items []map[string]any
+			ok    bool
+			err   error
+		)
+		if useWatchCache {
+			items, err = wc.ListJobSets(singleNS)
+			ok = err == nil
+		} else {
+			jsPath := fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", url.PathEscape(mgr.WorkloadNamespace))
+			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgr.WorkloadNamespace]) {
+				jsPath = "/apis/jobset.x-k8s.io/v1alpha2/jobsets"
+			}
+			items, ok, err = listItemsChecked(ctx, cc, jsPath, reqOpts)
 		}
-		items, ok, err := fetchListItems(ctx, cc, jsPath, reqOpts)
 		if ok {
 			anyOK = true
 			for _, item := range items {
@@ -258,12 +295,21 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 		if spec.PreloadedWorkloads != nil {
 			anyOK = true
 			SummarizeWorkloadsIntoSnapshot(&snap, spec.PreloadedWorkloads, nsFilter, spec.PreserveCQIfEmpty)
+		} else if useWatchCache {
+			items, err := wc.ListWorkloads(singleNS)
+			if err == nil {
+				anyOK = true
+				SummarizeWorkloadsIntoSnapshot(&snap, items, nsFilter, spec.PreserveCQIfEmpty)
+			} else if spec.FastFail && !anyOK {
+				snap.Reachable = false
+				return snap
+			}
 		} else if cc != nil {
 			wlPath := "/apis/kueue.x-k8s.io/v1beta2/workloads"
 			if spec.ScopeSingleNSWorkloads && len(spec.WorkloadNamespaces) == 1 {
-				wlPath = fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", spec.WorkloadNamespaces[0])
+				wlPath = fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", url.PathEscape(spec.WorkloadNamespaces[0]))
 			}
-			items, ok, err := fetchListItems(ctx, cc, wlPath, reqOpts)
+			items, ok, err := listItemsChecked(ctx, cc, wlPath, reqOpts)
 			if ok {
 				anyOK = true
 				SummarizeWorkloadsIntoSnapshot(&snap, items, nsFilter, spec.PreserveCQIfEmpty)
@@ -275,32 +321,64 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	}
 
 	// 4. Pods
-	if spec.IncludePods && cc != nil {
-		podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", mgr.WorkloadNamespace)
-		if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgr.WorkloadNamespace]) {
-			podPath = "/api/v1/pods"
-		}
-		items, ok, err := fetchListItems(ctx, cc, podPath, reqOpts)
-		if ok {
-			anyOK = true
-			for _, item := range items {
-				if nsFilter != nil && !nsFilter[defaultObjNamespace(item)] {
-					continue
+	if spec.IncludePods && (useWatchCache || cc != nil) {
+		if useWatchCache {
+			pods, err := wc.ListPods(singleNS)
+			if err == nil {
+				anyOK = true
+				for _, pod := range pods {
+					if pod == nil {
+						continue
+					}
+					ns := pod.Namespace
+					if ns == "" {
+						ns = schema.DefaultNamespace
+					}
+					if nsFilter != nil && !nsFilter[ns] {
+						continue
+					}
+					switch pod.Status.Phase {
+					case corev1.PodRunning:
+						snap.PodsRunning++
+					case corev1.PodPending:
+						snap.PodsPending++
+					case corev1.PodSucceeded:
+						snap.PodsSucceeded++
+					case corev1.PodFailed:
+						snap.PodsFailed++
+					}
 				}
-				switch schema.AsString(schema.AsMap(item["status"])["phase"]) {
-				case "Running":
-					snap.PodsRunning++
-				case "Pending":
-					snap.PodsPending++
-				case "Succeeded":
-					snap.PodsSucceeded++
-				case "Failed":
-					snap.PodsFailed++
-				}
+			} else if spec.FastFail && !anyOK {
+				snap.Reachable = false
+				return snap
 			}
-		} else if err != nil && spec.FastFail && !anyOK {
-			snap.Reachable = false
-			return snap
+		} else {
+			podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(mgr.WorkloadNamespace))
+			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgr.WorkloadNamespace]) {
+				podPath = "/api/v1/pods"
+			}
+			items, ok, err := listItemsChecked(ctx, cc, podPath, reqOpts)
+			if ok {
+				anyOK = true
+				for _, item := range items {
+					if nsFilter != nil && !nsFilter[defaultObjNamespace(item)] {
+						continue
+					}
+					switch schema.AsString(schema.AsMap(item["status"])["phase"]) {
+					case "Running":
+						snap.PodsRunning++
+					case "Pending":
+						snap.PodsPending++
+					case "Succeeded":
+						snap.PodsSucceeded++
+					case "Failed":
+						snap.PodsFailed++
+					}
+				}
+			} else if err != nil && spec.FastFail && !anyOK {
+				snap.Reachable = false
+				return snap
+			}
 		}
 	}
 

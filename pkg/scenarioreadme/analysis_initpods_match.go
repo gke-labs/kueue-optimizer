@@ -146,7 +146,7 @@ func matchT0PodsToWorkloads(
 ) map[int][]matchedPodItem {
 	hasEnrichedLinkage := false
 	for _, entry := range qualifying {
-		if isTruthy(entry.Payload["workloadName"]) || isTruthy(entry.Payload["ownerName"]) {
+		if schema.AsString(entry.Payload["workloadName"]) != "" || schema.AsString(entry.Payload["ownerName"]) != "" {
 			hasEnrichedLinkage = true
 			break
 		}
@@ -188,9 +188,9 @@ func matchT0PodsToWorkloads(
 		if parseAggregatedPodCount(pl) > 0 {
 			continue
 		}
-		pWL := pyStrOrEmpty(pl["workloadName"])
-		pOKind := pyStrOrEmpty(pl["ownerKind"])
-		pOwner := pyStrOrEmpty(pl["ownerName"])
+		pWL := schema.AsString(pl["workloadName"])
+		pOKind := schema.AsString(pl["ownerKind"])
+		pOwner := schema.AsString(pl["ownerName"])
 		if pWL == "" && pOwner == "" {
 			continue
 		}
@@ -253,7 +253,7 @@ func allocateMatchedPodsToPodSets(psGroups []schema.PodSetShape, matchedPods []m
 		psName := grp.PodSetName
 		rankItem := func(it matchedPodItem) (int, int) {
 			r0, r1 := 1, 1
-			if pyStrOrEmpty(it.payload["podSetName"]) == psName {
+			if schema.AsString(it.payload["podSetName"]) == psName {
 				r0 = 0
 			}
 			if accelGrp != "" && schema.CanonicalAccelProfile(it.reqs) == accelGrp {

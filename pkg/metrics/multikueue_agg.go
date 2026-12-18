@@ -22,6 +22,9 @@ import (
 	"strconv"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -53,6 +56,10 @@ type DispatchSummary struct {
 	MinWorkerAdmitted    int                  `json:"minWorkerAdmitted"`
 	MaxWorkerAdmitted    int                  `json:"maxWorkerAdmitted"`
 	AvgWorkerAdmitted    float64              `json:"avgWorkerAdmitted"`
+	MinWorkerShareCount  int                  `json:"minWorkerShareCount"`
+	MaxWorkerShareCount  int                  `json:"maxWorkerShareCount"`
+	AvgWorkerShareCount  float64              `json:"avgWorkerShareCount"`
+	ImbalanceRatio       float64              `json:"imbalanceRatio"`
 	Workers              []WorkerDispatchStat `json:"workers"`
 }
 
@@ -70,7 +77,7 @@ type MultiKueueLatencies struct {
 // Section 1: Dispatch & load balance
 // ==============================================================================
 
-func sumCounterByCluster(seriesList []Series, startEpoch float64, clusterLabel string) map[string]float64 {
+func sumCounterByClusterInWindow(seriesList []Series, startEpoch, endEpoch float64, clusterLabel string) map[string]float64 {
 	if clusterLabel == "" {
 		clusterLabel = "cluster"
 	}
@@ -80,17 +87,21 @@ func sumCounterByCluster(seriesList []Series, startEpoch float64, clusterLabel s
 		if cName == "" {
 			continue
 		}
-		if inc := CounterSeriesTotalIncrease(s, startEpoch); inc > 0.0 {
+		if inc := CounterSeriesTotalIncreaseInWindow(s, startEpoch, endEpoch); inc > 0.0 {
 			totals[cName] += inc
 		}
 	}
 	return totals
 }
 
-func sumCounterTotal(seriesList []Series, startEpoch float64) float64 {
+func sumCounterByCluster(seriesList []Series, startEpoch float64, clusterLabel string) map[string]float64 {
+	return sumCounterByClusterInWindow(seriesList, startEpoch, math.Inf(1), clusterLabel)
+}
+
+func sumCounterTotalInWindow(seriesList []Series, startEpoch, endEpoch float64) float64 {
 	total := 0.0
 	for _, s := range seriesList {
-		if inc := CounterSeriesTotalIncrease(s, startEpoch); inc > 0.0 {
+		if inc := CounterSeriesTotalIncreaseInWindow(s, startEpoch, endEpoch); inc > 0.0 {
 			total += inc
 		}
 	}
@@ -106,41 +117,45 @@ func countSnapshotWorkloadsByCluster(
 	if managerSnapshot == nil {
 		return admitted, finished
 	}
+	typedSnap := k8sclient.DecodeTypedClusterSnapshot(managerSnapshot)
+	if typedSnap == nil {
+		return admitted, finished
+	}
 
-	for _, wl := range IterDeduplicatedKueueWorkloads(schema.SliceOfMaps(managerSnapshot["workloads"])) {
-		meta := schema.AsMap(wl["metadata"])
-		st := schema.AsMap(wl["status"])
-		cName := strings.TrimSpace(schema.AnyToString(st["clusterName"]))
+	for _, wl := range iterDeduplicatedTypedWorkloads(typedSnap.Workloads) {
+		cName := typedWorkloadClusterTarget(wl)
 		if cName == "" {
 			continue
 		}
-		cAdm := schema.GetCondition(wl, "Admitted")
-		cFin := schema.GetCondition(wl, "Finished")
-		isAdmitted := schema.HasConditionTrue(wl, "Admitted")
-		isFinished := schema.HasConditionTrue(wl, "Finished")
+		cAdm := getTypedCondition(wl.Status.Conditions, "Admitted")
+		cFin := getTypedCondition(wl.Status.Conditions, "Finished")
+		isAdmitted := cAdm != nil && cAdm.Status == metav1.ConditionTrue
+		isFinished := cFin != nil && cFin.Status == metav1.ConditionTrue
 		if !isAdmitted && !isFinished {
 			continue
 		}
 
-		finReason := strings.ToLower(schema.AnyToString(cFin["reason"]))
-		isFailedFinish := isFinished && schema.IsFailedFinishCondition(
-			schema.AnyToString(cFin["reason"]),
-			schema.AnyToString(cFin["message"]),
-		)
-		wasAdmitted := isAdmitted || (isFinished && !isFailedFinish && (len(schema.AsMap(st["admission"])) > 0 || finReason == "succeeded"))
+		finReason := ""
+		finMsg := ""
+		if cFin != nil {
+			finReason = strings.ToLower(cFin.Reason)
+			finMsg = cFin.Message
+		}
+		isFailedFinish := isFinished && schema.IsFailedFinishCondition(finReason, finMsg)
+		wasAdmitted := isAdmitted || (isFinished && !isFailedFinish && (wl.Status.Admission != nil || finReason == "succeeded"))
 
 		var tAdm float64
 		hasTAdm := false
 		if isAdmitted {
-			tAdm, hasTAdm = parseRFC3339Opt(cAdm["lastTransitionTime"])
+			tAdm, hasTAdm = timeToEpoch(cAdm.LastTransitionTime.Time)
 		}
 		if !hasTAdm {
-			tAdm, hasTAdm = parseRFC3339Opt(meta["creationTimestamp"])
+			tAdm, hasTAdm = timeToEpoch(wl.CreationTimestamp.Time)
 		}
 		var tFin float64
 		hasTFin := false
 		if isFinished {
-			tFin, hasTFin = parseRFC3339Opt(cFin["lastTransitionTime"])
+			tFin, hasTFin = timeToEpoch(cFin.LastTransitionTime.Time)
 		}
 
 		if startEpoch != nil && isFinished && hasTFin && tFin <= *startEpoch {
@@ -186,6 +201,16 @@ func fmtOptInt(p *int) string {
 	return strconv.Itoa(*p)
 }
 
+func counterWindowEnd(bundle *MultiKueueMetricsBundle) float64 {
+	if bundle == nil {
+		return 0
+	}
+	if isFiniteFloat(bundle.QueryEndEpoch) && bundle.QueryEndEpoch > bundle.EndEpoch {
+		return bundle.QueryEndEpoch
+	}
+	return bundle.EndEpoch
+}
+
 // AggregateMultiKueueDispatchAndLoadBalance aggregates Section 1 dispatch, admission,
 // completion, and eviction distribution across workers.
 func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) ([][]string, DispatchSummary) {
@@ -199,8 +224,9 @@ func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) 
 	hasMgrMKDispSeries := mgrPromOK && hasMgrDispKey
 	hasMgrMKAdmSeries := mgrPromOK && hasMgrAdmKey
 
-	mgrDisp := sumCounterByCluster(mgrRange["multikueue_workloads_dispatched_total"], bundle.StartEpoch, "cluster")
-	mgrAdm := sumCounterByCluster(mgrRange["multikueue_workloads_admitted_total"], bundle.StartEpoch, "cluster")
+	counterEnd := counterWindowEnd(bundle)
+	mgrDisp := sumCounterByClusterInWindow(mgrRange["multikueue_workloads_dispatched_total"], bundle.StartEpoch, counterEnd, "cluster")
+	mgrAdm := sumCounterByClusterInWindow(mgrRange["multikueue_workloads_admitted_total"], bundle.StartEpoch, counterEnd, "cluster")
 
 	var mgrSnap map[string]any
 	if bundle.Manager != nil {
@@ -231,9 +257,9 @@ func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) 
 		var wAdm, wFin, wEvict *int
 		if wPromOK {
 			anyWrkProm = true
-			va := int(math.RoundToEven(sumCounterTotal(payload.RangeByName["kueue_admitted_workloads_total"], bundle.StartEpoch)))
-			vf := int(math.RoundToEven(sumCounterTotal(payload.RangeByName["kueue_finished_workloads_total"], bundle.StartEpoch)))
-			ve := int(math.RoundToEven(sumCounterTotal(payload.RangeByName["kueue_evicted_workloads_total"], bundle.StartEpoch)))
+			va := int(math.RoundToEven(sumCounterTotalInWindow(payload.RangeByName["kueue_admitted_workloads_total"], bundle.StartEpoch, counterEnd)))
+			vf := int(math.RoundToEven(sumCounterTotalInWindow(payload.RangeByName["kueue_finished_workloads_total"], bundle.StartEpoch, counterEnd)))
+			ve := int(math.RoundToEven(sumCounterTotalInWindow(payload.RangeByName["kueue_evicted_workloads_total"], bundle.StartEpoch, counterEnd)))
 			wAdm, wFin, wEvict = intPtr(va), intPtr(vf), intPtr(ve)
 			totWrkAdm += va
 			totWrkFin += vf
@@ -380,6 +406,7 @@ func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) 
 
 	minW, maxW := 0, 0
 	avgW := 0.0
+	imbalanceRatio := 0.0
 	if len(basisCounts) > 0 {
 		minW, maxW = slices.Min(basisCounts), slices.Max(basisCounts)
 		sumB := 0
@@ -387,6 +414,9 @@ func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) 
 			sumB += c
 		}
 		avgW = float64(sumB) / float64(len(basisCounts))
+		if avgW > 0.0 {
+			imbalanceRatio = float64(maxW) / avgW
+		}
 	}
 
 	summary := DispatchSummary{
@@ -401,6 +431,10 @@ func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) 
 		MinWorkerAdmitted:    minW,
 		MaxWorkerAdmitted:    maxW,
 		AvgWorkerAdmitted:    avgW,
+		MinWorkerShareCount:  minW,
+		MaxWorkerShareCount:  maxW,
+		AvgWorkerShareCount:  avgW,
+		ImbalanceRatio:       imbalanceRatio,
 		Workers:              perWorkerStats,
 	}
 	return rows, summary
@@ -457,23 +491,55 @@ func mergeWorkerHistSeries(workers map[string]*ChamberMetricsPayload, useEnd boo
 	return merged
 }
 
+func collectMultiKueuePriorityValues(bundle *MultiKueueMetricsBundle) map[string]int32 {
+	if bundle == nil {
+		return nil
+	}
+	merged := make(map[string]int32)
+	mergeFrom := func(snap map[string]any) {
+		if snap == nil {
+			return
+		}
+		typed := k8sclient.DecodeTypedClusterSnapshot(snap)
+		for k, v := range ExtractPriorityClassValues(typed, extractLegacyPriorityClassNames(snap)) {
+			if _, exists := merged[k]; !exists {
+				merged[k] = v
+			}
+		}
+	}
+	if bundle.Manager != nil {
+		mergeFrom(bundle.Manager.Snapshot)
+	}
+	for _, wName := range schema.SortedKeys(bundle.Workers) {
+		if p := bundle.Workers[wName]; p != nil {
+			mergeFrom(p.Snapshot)
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	return merged
+}
+
 // AggregateWorkerAndManagerLatencies computes Section 3 wait and execution histograms across workers and manager.
 func AggregateWorkerAndManagerLatencies(bundle *MultiKueueMetricsBundle) MultiKueueLatencies {
 	mergedEnd := mergeWorkerHistSeries(bundle.Workers, true)
 	mergedStart := mergeWorkerHistSeries(bundle.Workers, false)
 	resetWarnings := make([]string, 0)
+	priorityValues := collectMultiKueuePriorityValues(bundle)
 
-	workerWaitRows := ReportAggregatedWaitTimeByPriority(mergedEnd, mergedStart, "kueue_admission_wait_time_seconds", nil)
-	workerExecRows := ReportAggregatedWaitTimeByPriority(mergedEnd, mergedStart, "kueue_execution_time_seconds", nil)
+	workerWaitRows := ReportAggregatedWaitTimeByPriorityWithValues(mergedEnd, mergedStart, "kueue_admission_wait_time_seconds", priorityValues, nil)
+	workerExecRows := ReportAggregatedWaitTimeByPriorityWithValues(mergedEnd, mergedStart, "kueue_execution_time_seconds", priorityValues, nil)
 
 	perWorkerWaitRows := make([][]string, 0)
 	for _, wName := range schema.SortedKeys(bundle.Workers) {
 		payload := bundle.Workers[wName]
 		var wResets []string
-		wRows := ReportAggregatedWaitTimeByPriority(
+		wRows := ReportAggregatedWaitTimeByPriorityWithValues(
 			payload.EndHistByName,
 			payload.StartHistByName,
 			"kueue_admission_wait_time_seconds",
+			priorityValues,
 			&wResets,
 		)
 		DetectHistogramResets(
@@ -498,16 +564,18 @@ func AggregateWorkerAndManagerLatencies(bundle *MultiKueueMetricsBundle) MultiKu
 	mgrCheckRows := make([][]string, 0)
 	if bundle.Manager != nil {
 		var mgrResets []string
-		mgrAdmRows = ReportAggregatedWaitTimeByPriority(
+		mgrAdmRows = ReportAggregatedWaitTimeByPriorityWithValues(
 			bundle.Manager.EndHistByName,
 			bundle.Manager.StartHistByName,
 			"kueue_admission_wait_time_seconds",
+			priorityValues,
 			&mgrResets,
 		)
-		mgrCheckRows = ReportAggregatedWaitTimeByPriority(
+		mgrCheckRows = ReportAggregatedWaitTimeByPriorityWithValues(
 			bundle.Manager.EndHistByName,
 			bundle.Manager.StartHistByName,
 			"kueue_admission_checks_wait_time_seconds",
+			priorityValues,
 			&mgrResets,
 		)
 		for _, warn := range mgrResets {
@@ -531,6 +599,7 @@ func AggregateWorkerEvictionsAndReclaims(bundle *MultiKueueMetricsBundle) (fleet
 	var perWorkerStats []EvictionsAndReclaimsStats
 	perWorkerRows = make([][]string, 0, len(workerNames))
 
+	counterEnd := counterWindowEnd(bundle)
 	for _, wName := range workerNames {
 		payload := bundle.Workers[wName]
 		isOffline := bundle.OfflineWorkers[wName]
@@ -539,7 +608,7 @@ func AggregateWorkerEvictionsAndReclaims(bundle *MultiKueueMetricsBundle) (fleet
 			perWorkerRows = append(perWorkerRows, []string{wName, payload.Namespace, "N/A", "N/A", "N/A", "N/A"})
 			continue
 		}
-		wStats := ComputeEvictionsAndReclaimsStats(payload.RangeByName, bundle.StartEpoch)
+		wStats := ComputeEvictionsAndReclaimsStatsInWindow(payload.RangeByName, bundle.StartEpoch, counterEnd)
 		perWorkerStats = append(perWorkerStats, wStats)
 		perWorkerRows = append(perWorkerRows, []string{
 			wName,
@@ -563,6 +632,6 @@ func AggregateManagerQuotaAndEvictions(bundle *MultiKueueMetricsBundle) (mgrQuot
 	}
 	endEpoch := bundle.EndEpoch
 	mgrQuota = ReportAggregatedQuotaUtilization(bundle.Manager.RangeByName, bundle.StartEpoch, &endEpoch)
-	mgrEvSum, mgrEvBrk = ReportAggregatedEvictionsAndReclaims(bundle.Manager.RangeByName, bundle.StartEpoch)
+	mgrEvSum, mgrEvBrk = ReportAggregatedEvictionsAndReclaimsInWindow(bundle.Manager.RangeByName, bundle.StartEpoch, counterWindowEnd(bundle))
 	return mgrQuota, mgrEvSum, mgrEvBrk
 }

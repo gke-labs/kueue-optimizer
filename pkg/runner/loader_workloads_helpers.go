@@ -77,7 +77,7 @@ type workflowIncarnation struct {
 	PendingNotAdmitted   *pendingNotAdmitted
 	DeletedEpoch         *float64
 	DeletedTSStr         string
-	MemberObjs           *orderedMap[string, map[string]any]
+	MemberObjs           map[string]map[string]any
 	ReadyReplicas        *int
 	LastSpecDigest       string
 	LastPreparedManifest map[string]any

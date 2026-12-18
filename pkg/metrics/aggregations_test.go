@@ -93,8 +93,10 @@ func TestReportCounterTrailingEndRestartAndStaleSkip(t *testing.T) {
 	if len(rows) != 1 || rows[0].Labels != "cluster_queue=cq1" {
 		t.Fatalf("expected only cq1 row (stale suppressed), got %+v", rows)
 	}
-	if rows[0].TotalInc != "8.00" {
-		t.Errorf("expected restarted-pod TotalInc 8.00, got %+v", rows[0])
+	// pod-1 starts at exact startEpoch (100) with baseline 2 -> delta 5-2 = 3;
+	// pod-2 appears after startEpoch (102) with baseline 0 -> delta 3; total = 6.00.
+	if rows[0].TotalInc != "6.00" {
+		t.Errorf("expected restarted-pod TotalInc 6.00, got %+v", rows[0])
 	}
 }
 
@@ -206,7 +208,7 @@ func TestSection51QuotaD9M7AndR2_22(t *testing.T) {
 		}
 		if r[0] == "ClusterQueue: cq2" {
 			foundPureBorrower = true
-			if r[5] != "50.00% (cohort)" || !strings.Contains(r[6], "(borrowed)") {
+			if r[5] != "50.00% (cohort)" || r[6] != "50.00% (cohort)" || !strings.Contains(r[7], "(borrowed)") {
 				t.Errorf("M7 pure borrower row mismatch: %v", r)
 			}
 		}
@@ -293,10 +295,10 @@ func TestRunSingleChamberReportEndToEndContract(t *testing.T) {
 			},
 		},
 		endInstant: []Series{
-			// Trailing instant counter sample merged in 3 total queries!
+			// Trailing instant counter sample at EndEpoch merged in 3 total queries!
 			{
 				Metric: map[string]string{"__name__": "kueue_admitted_workloads_total", "cluster_queue": "cq1"},
-				Value:  &SamplePair{121, "4"},
+				Value:  &SamplePair{120, "4"},
 			},
 			// Admission checks histogram for checks_wait_ CI contract.
 			{
@@ -338,9 +340,9 @@ func TestRunSingleChamberReportEndToEndContract(t *testing.T) {
 		"KUEUE-OPTIMIZER CHAMBER SUMMARY",
 		"=== 1. Kueue Gauge Metrics (P50, P90, P99, AVG over demo run) ===",
 		"=== 2. Kueue Counter Metrics (P50, P90, P99, AVG of 30s-window increase) ===",
-		"=== 3. Kueue Histogram Metrics (P50, P90, MAX, AVG, COUNT, Bucket Distribution) ===",
+		"=== 3. Kueue Histogram Metrics (P50, P90, MAX_BOUND, AVG, COUNT, Bucket Distribution) ===",
 		"=== 4. Catalog Metrics Not Emitted in This Run (Inactive Features / Zero Events) ===",
-		"=== 5.1 ClusterQueue & Cohort Quota Utilization per Resource Type (P50, P90, P99, AVG) ===",
+		"=== 5.1 ClusterQueue & Cohort Quota Utilization per Resource Type (P50, P90, P99, AVG, MAX) ===",
 		"=== 5.2 Wait Time Across All ClusterQueues per Workload Priority (P50, P90, P99, AVG) ===",
 		"re-admissions after preemption/eviction",
 		"=== 5.3 Total Evictions and Reclaims ===",

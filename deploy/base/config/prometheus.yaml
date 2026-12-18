@@ -23,7 +23,7 @@ scrape_configs:
   scheme: https
   authorization:
     type: Bearer
-    credentials: kwok-metrics-reader-token
+    credentials_file: /etc/kubernetes/pki/metrics-reader-token
   tls_config:
     ca_file: /etc/kubernetes/pki/ca.crt
     server_name: kwok-kueue

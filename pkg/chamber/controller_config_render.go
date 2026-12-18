@@ -29,17 +29,18 @@ import (
 // ParsedKueueConfiguration holds a validated Kueue Configuration statement extracted
 // from a test scenario (infra.json or kueue-config.json).
 type ParsedKueueConfiguration struct {
-	FairSharingEnabled         bool
-	FairSharingStrategies      []string
-	AFSRaw                     map[string]any
-	WFPRRaw                    map[string]any
-	MultiKueueRaw              map[string]any
-	FeatureGates               map[string]bool
-	RawFeatureGates            map[string]bool
-	FeatureGateWarnings        []string
-	ResourcesBlock             map[string]any
-	ManageJobsWithoutQueueName *bool
-	RawDoc                     map[string]any
+	FairSharingEnabled           bool
+	FairSharingStrategies        []string
+	AFSRaw                       map[string]any
+	WFPRRaw                      map[string]any
+	MultiKueueRaw                map[string]any
+	FeatureGates                 map[string]bool
+	RawFeatureGates              map[string]bool
+	FeatureGateWarnings          []string
+	ResourcesBlock               map[string]any
+	ManageJobsWithoutQueueName   *bool
+	ManagedJobsNamespaceSelector map[string]any
+	RawDoc                       map[string]any
 }
 
 // ParseKueueConfigurationPayload validates and parses a Kueue config.kueue.x-k8s.io/v1beta2
@@ -245,6 +246,17 @@ afterWFPR:
 		mjwqn = &b
 	}
 
+	var mjnsSel map[string]any
+	if rawSel, exists := doc["managedJobsNamespaceSelector"]; exists && rawSel != nil {
+		m := schema.AsMap(rawSel)
+		if m == nil {
+			return nil, fmt.Errorf("%s: managedJobsNamespaceSelector must be a mapping or null", sourceDesc)
+		}
+		if len(m) > 0 {
+			mjnsSel = schema.DeepCopyMap(m)
+		}
+	}
+
 	var mkRaw map[string]any
 	if rawMK, exists := doc["multiKueue"]; exists && rawMK != nil {
 		m := schema.AsMap(rawMK)
@@ -263,17 +275,18 @@ afterWFPR:
 	}
 
 	return &ParsedKueueConfiguration{
-		FairSharingEnabled:         fsEnabled,
-		FairSharingStrategies:      fsStrategies,
-		AFSRaw:                     afsRaw,
-		WFPRRaw:                    wfprClean,
-		MultiKueueRaw:              mkRaw,
-		FeatureGates:               fgSanitized,
-		RawFeatureGates:            rawFGCopy,
-		FeatureGateWarnings:        fgWarnings,
-		ResourcesBlock:             resBlock,
-		ManageJobsWithoutQueueName: mjwqn,
-		RawDoc:                     schema.DeepCopyMap(doc),
+		FairSharingEnabled:           fsEnabled,
+		FairSharingStrategies:        fsStrategies,
+		AFSRaw:                       afsRaw,
+		WFPRRaw:                      wfprClean,
+		MultiKueueRaw:                mkRaw,
+		FeatureGates:                 fgSanitized,
+		RawFeatureGates:              rawFGCopy,
+		FeatureGateWarnings:          fgWarnings,
+		ResourcesBlock:               resBlock,
+		ManageJobsWithoutQueueName:   mjwqn,
+		ManagedJobsNamespaceSelector: mjnsSel,
+		RawDoc:                       schema.DeepCopyMap(doc),
 	}, nil
 }
 
@@ -281,24 +294,26 @@ afterWFPR:
 // `<baseDst>/config/controller_manager_config.yaml`. Only sections marked as Set
 // (via pointer/bool flags) are modified; sibling keys and leading comments are preserved.
 type RenderKueueControllerConfigOptions struct {
-	EnableFairSharing          *bool
-	FairSharingStrategies      []string
-	SetAFS                     bool
-	AFSConfig                  *AdmissionFairSharingConfig
-	SetWFPR                    bool
-	WFPRConfig                 *WaitForPodsReadyConfig
-	SetMultiKueue              bool
-	MultiKueueConfig           *MultiKueueConfigSettings
-	SetFeatureGates            bool
-	FeatureGates               map[string]bool
-	KueueBuildDir              string
-	AllowUnknownFeatureGates   bool
-	EmitFeatureGateWarnings    bool
-	SetResources               bool
-	ResourcesBlock             map[string]any
-	SetManageJobsWithoutQueue  bool
-	ManageJobsWithoutQueueName *bool
-	IntegrationsFrameworks     []string
+	EnableFairSharing               *bool
+	FairSharingStrategies           []string
+	SetAFS                          bool
+	AFSConfig                       *AdmissionFairSharingConfig
+	SetWFPR                         bool
+	WFPRConfig                      *WaitForPodsReadyConfig
+	SetMultiKueue                   bool
+	MultiKueueConfig                *MultiKueueConfigSettings
+	SetFeatureGates                 bool
+	FeatureGates                    map[string]bool
+	KueueBuildDir                   string
+	AllowUnknownFeatureGates        bool
+	EmitFeatureGateWarnings         bool
+	SetResources                    bool
+	ResourcesBlock                  map[string]any
+	SetManageJobsWithoutQueue       bool
+	ManageJobsWithoutQueueName      *bool
+	SetManagedJobsNamespaceSelector bool
+	ManagedJobsNamespaceSelector    map[string]any
+	IntegrationsFrameworks          []string
 }
 
 func setOrDeleteYAMLSection(cfgNode *yaml.Node, key string, section map[string]any) error {
@@ -411,6 +426,11 @@ func RenderKueueControllerConfig(
 			mappingDelete(cfgNode, "manageJobsWithoutQueueName")
 			if opts.ManageJobsWithoutQueueName != nil {
 				mappingSet(cfgNode, "manageJobsWithoutQueueName", scalarBoolNode(*opts.ManageJobsWithoutQueueName))
+			}
+		}
+		if opts.SetManagedJobsNamespaceSelector {
+			if err := setOrDeleteYAMLSection(cfgNode, "managedJobsNamespaceSelector", opts.ManagedJobsNamespaceSelector); err != nil {
+				return nil, false, err
 			}
 		}
 		if len(opts.IntegrationsFrameworks) > 0 {

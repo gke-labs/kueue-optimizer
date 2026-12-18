@@ -20,6 +20,9 @@ import (
 	"slices"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -28,68 +31,52 @@ func isManageJobsWithoutQueueName(kueueConfig map[string]any) bool {
 	return ok && b
 }
 
-var defaultUnmanagedNamespaces = map[string]bool{
-	"kube-system":  true,
-	"kueue-system": true,
-	"infra-pods":   true,
-}
+var defaultUnmanagedNamespaces = schema.Contract.SystemNamespacesWithoutDefault()
 
 func namespaceLabels(ns string, namespacesByName map[string]map[string]any) map[string]string {
 	nsObj := namespacesByName[ns]
 	rawLabels := schema.AsMap(schema.AsMap(nsObj["metadata"])["labels"])
-	labels := make(map[string]string, len(rawLabels)+1)
+	nsLabels := make(map[string]string, len(rawLabels)+1)
 	for k, v := range rawLabels {
-		labels[k] = pyStr(v)
+		nsLabels[k] = schema.AnyToString(v)
 	}
-	if _, ok := labels["kubernetes.io/metadata.name"]; !ok {
-		labels["kubernetes.io/metadata.name"] = ns
+	if _, ok := nsLabels["kubernetes.io/metadata.name"]; !ok {
+		nsLabels["kubernetes.io/metadata.name"] = ns
 	}
-	return labels
+	return nsLabels
 }
 
-func matchesLabelSelector(labels map[string]string, selector map[string]any) bool {
-	if matchLabels := schema.AsMap(selector["matchLabels"]); matchLabels != nil {
+func matchesLabelSelector(nsLabels map[string]string, selector map[string]any) bool {
+	ls := &metav1.LabelSelector{}
+	if matchLabels := schema.AsMap(selector["matchLabels"]); len(matchLabels) > 0 {
+		ls.MatchLabels = make(map[string]string, len(matchLabels))
 		for k, v := range matchLabels {
-			actual, present := labels[k]
-			if !present || actual != pyStr(v) {
-				return false
-			}
+			ls.MatchLabels[k] = schema.AnyToString(v)
 		}
 	}
-	if matchExprs := schema.AsSlice(selector["matchExpressions"]); matchExprs != nil {
+	if matchExprs := schema.AsSlice(selector["matchExpressions"]); len(matchExprs) > 0 {
+		ls.MatchExpressions = make([]metav1.LabelSelectorRequirement, 0, len(matchExprs))
 		for _, rawExpr := range matchExprs {
 			expr := schema.AsMap(rawExpr)
 			if expr == nil {
 				continue
 			}
-			key := pyStrOrEmpty(expr["key"])
-			op := pyStrOrEmpty(expr["operator"])
-			vals := make(map[string]bool)
+			var vals []string
 			for _, rv := range schema.AsSlice(expr["values"]) {
-				vals[pyStr(rv)] = true
+				vals = append(vals, schema.AnyToString(rv))
 			}
-			actual, present := labels[key]
-			switch op {
-			case "In":
-				if !present || !vals[actual] {
-					return false
-				}
-			case "NotIn":
-				if present && vals[actual] {
-					return false
-				}
-			case "Exists":
-				if !present {
-					return false
-				}
-			case "DoesNotExist":
-				if present {
-					return false
-				}
-			}
+			ls.MatchExpressions = append(ls.MatchExpressions, metav1.LabelSelectorRequirement{
+				Key:      schema.AsString(expr["key"]),
+				Operator: metav1.LabelSelectorOperator(schema.AsString(expr["operator"])),
+				Values:   vals,
+			})
 		}
 	}
-	return true
+	sel, err := metav1.LabelSelectorAsSelector(ls)
+	if err != nil {
+		return false
+	}
+	return sel.Matches(labels.Set(nsLabels))
 }
 
 func isNamespaceKueueManaged(ns string, namespacesByName map[string]map[string]any, kueueConfig map[string]any) bool {
@@ -179,7 +166,7 @@ func parseWorkflows(
 	priorityValueByName := make(map[string]int, len(wpcByName))
 	for wpcName, wpcObj := range wpcByName {
 		v := 0
-		if n, ok := asInt(wpcObj["value"]); ok {
+		if n, ok := schema.AsInt(wpcObj["value"]); ok {
 			v = n
 		}
 		priorityValueByName[wpcName] = v
@@ -198,7 +185,7 @@ func parseWorkflows(
 	latestDepReplicas := make(map[schema.OwnerKindNameKey]int)
 
 	for _, ev := range workflowEvents {
-		evType := pyStrOrEmpty(ev["eventType"])
+		evType := schema.AsString(ev["eventType"])
 		if evType != "New" && evType != "Update" && evType != "Deleted" && evType != "" {
 			continue
 		}
@@ -207,7 +194,7 @@ func parseWorkflows(
 		if obj == nil {
 			obj = map[string]any{}
 		}
-		rawWLState := strings.TrimSpace(pyStrOrEmpty(ev["workloadState"]))
+		rawWLState := strings.TrimSpace(schema.AsString(ev["workloadState"]))
 		wlState := rawWLState
 		if wlState == "" {
 			if suspend, ok := schema.AsBool(schema.AsMap(obj["spec"])["suspend"]); ok && suspend {
@@ -216,13 +203,13 @@ func parseWorkflows(
 				wlState = "Admitted"
 			}
 		}
-		kind := firstTruthyStr(pl["objectKind"], obj["kind"])
+		kind := firstNonEmpty(pl["objectKind"], obj["kind"])
 		if kind == "" {
 			kind = "JobSet"
 		}
 		meta := schema.AsMap(obj["metadata"])
-		wfName := firstTruthyStr(pl["name"], meta["name"])
-		wfNS := firstTruthyStr(pl["namespace"], meta["namespace"])
+		wfName := firstNonEmpty(pl["name"], meta["name"])
+		wfNS := firstNonEmpty(pl["namespace"], meta["namespace"])
 		if wfNS == "" {
 			wfNS = "default"
 		}
@@ -245,7 +232,7 @@ func parseWorkflows(
 		}
 		pgName := ""
 		if kind == "Pod" {
-			pgName = strings.TrimSpace(firstTruthyStr(
+			pgName = strings.TrimSpace(firstNonEmpty(
 				annotations["kueue.x-k8s.io/pod-group-name"],
 				labels["kueue.x-k8s.io/pod-group-name"],
 			))
@@ -258,11 +245,8 @@ func parseWorkflows(
 			}
 			var updTypes []string
 			for _, rawU := range schema.AsSlice(pl["updateTypes"]) {
-				if isTruthy(rawU) {
-					us := pyStr(rawU)
-					if us != "StateTransition" {
-						updTypes = append(updTypes, us)
-					}
+				if us := schema.AsString(rawU); us != "" && us != "StateTransition" {
+					updTypes = append(updTypes, us)
 				}
 			}
 			rawNewRep := pl["replicas"]
@@ -271,7 +255,7 @@ func parseWorkflows(
 			}
 			var newRep *int
 			if rawNewRep != nil {
-				if n, ok := asInt(rawNewRep); ok {
+				if n, ok := schema.AsInt(rawNewRep); ok {
 					if n < 0 {
 						n = 0
 					}
@@ -353,7 +337,7 @@ func parseWorkflows(
 			arrEp = *t0Epoch
 		}
 
-		lqName := firstTruthyStr(
+		lqName := firstNonEmpty(
 			pl["localQueueName"],
 			labels["kueue.x-k8s.io/queue-name"],
 			annotations["kueue.x-k8s.io/queue-name"],

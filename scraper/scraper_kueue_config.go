@@ -29,26 +29,27 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-func parseKueueConfigurationYAML(rawYAML string) (map[string]any, labels.Selector, bool) {
+func parseKueueConfigurationYAML(rawYAML string) (map[string]any, labels.Selector, *metav1.LabelSelector, bool) {
 	trimmed := strings.TrimSpace(rawYAML)
 	if trimmed == "" {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	jsonBytes, err := yaml.YAMLToJSON([]byte(trimmed))
 	if err != nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	var raw map[string]any
 	if err := json.Unmarshal(jsonBytes, &raw); err != nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	kind, _ := raw["kind"].(string)
 	apiVer, _ := raw["apiVersion"].(string)
 	if kind != "Configuration" || !strings.HasPrefix(apiVer, "config.kueue.x-k8s.io/") {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 
 	var nsSel labels.Selector
+	var rawNSLabelSel *metav1.LabelSelector
 	if rawSel, exists := raw["managedJobsNamespaceSelector"]; exists && rawSel != nil {
 		if selBytes, err := json.Marshal(rawSel); err != nil {
 			log.Printf("WARN failed to parse managedJobsNamespaceSelector in Kueue Configuration; falling back to default: %v", err)
@@ -60,6 +61,8 @@ func parseKueueConfigurationYAML(rawYAML string) (map[string]any, labels.Selecto
 				log.Printf("WARN failed to parse managedJobsNamespaceSelector in Kueue Configuration; falling back to default: %v", err)
 			} else {
 				nsSel = sel
+				lsCopy := ls
+				rawNSLabelSel = &lsCopy
 			}
 		}
 	}
@@ -181,20 +184,45 @@ func parseKueueConfigurationYAML(rawYAML string) (map[string]any, labels.Selecto
 		}
 	}
 
-	return out, nsSel, true
+	return out, nsSel, rawNSLabelSel, true
+}
+
+func attachSanitizedManagedJobsNSSelector(out map[string]any, rawLS *metav1.LabelSelector, hasher SensitiveDataHasher) {
+	if out == nil || rawLS == nil {
+		return
+	}
+	sanLS := SanitizeNamespaceLabelSelector(rawLS, hasher)
+	if sanLS == nil {
+		return
+	}
+	b, err := json.Marshal(sanLS)
+	if err != nil {
+		return
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err == nil {
+		if m == nil {
+			m = map[string]any{}
+		}
+		out["managedJobsNamespaceSelector"] = m
+	}
 }
 
 // SanitizeKueueConfigurationYAML parses a Kueue controller_manager_config.yaml document
 // and retains strictly scheduler/admission policy fields (fairSharing, admissionFairSharing,
-// waitForPodsReady, featureGates, resources, manageJobsWithoutQueueName, allowlisted multiKueue),
-// stripping all cluster-internal networking, webhook, TLS, leader-election, and client-connection settings.
+// waitForPodsReady, featureGates, resources, manageJobsWithoutQueueName, managedJobsNamespaceSelector,
+// allowlisted multiKueue), stripping all cluster-internal networking, webhook, TLS, leader-election,
+// and client-connection settings.
 func SanitizeKueueConfigurationYAML(rawYAML string) (map[string]any, bool) {
-	out, _, ok := parseKueueConfigurationYAML(rawYAML)
+	out, _, rawLS, ok := parseKueueConfigurationYAML(rawYAML)
+	if ok && rawLS != nil {
+		attachSanitizedManagedJobsNSSelector(out, rawLS, nil)
+	}
 	return out, ok
 }
 
 func parseManagedJobsNamespaceSelectorYAML(rawYAML string) labels.Selector {
-	_, sel, _ := parseKueueConfigurationYAML(rawYAML)
+	_, sel, _, _ := parseKueueConfigurationYAML(rawYAML)
 	return sel
 }
 
@@ -335,12 +363,15 @@ func (s *Scraper) fetchKueueConfiguration(ctx context.Context) (map[string]any, 
 			}
 		}
 	}
-	payload, nsSel, ok := parseKueueConfigurationYAML(rawYAML)
+	payload, nsSel, rawNSLS, ok := parseKueueConfigurationYAML(rawYAML)
 	if !ok {
 		if strings.TrimSpace(rawYAML) != "" {
 			log.Printf("WARN ConfigMap %s/%s did not contain a valid Kueue Configuration YAML; retaining previous configuration", s.cfg.KueueNamespace, cm.Name)
 		}
 		return nil, false
+	}
+	if rawNSLS != nil {
+		attachSanitizedManagedJobsNSSelector(payload, rawNSLS, s.hasher)
 	}
 	if len(cliFeatureGates) > 0 {
 		fgMap, _ := payload["featureGates"].(map[string]any)

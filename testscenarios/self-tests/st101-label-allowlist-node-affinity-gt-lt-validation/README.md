@@ -18,7 +18,7 @@
 | **Execution Duration Quantiles** | `min=12s`, `P50=14s`, `AVG=14s`, `P90=14s`, `P99=14s`, `max=14s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **88.82%** · `cpu`: **88.82%** · `memory`: **88.82%** *(over $T_{\text{test}} = 15s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.06%** · `cpu`: **0.06%** · `memory`: **0.06%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.045 --duration 5m` · **10m (`600s`)**: `--speedup 0.022 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 13.5s$)* |
+| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 13.5s < 5\text{m}$; run at `--speedup 1`)* |
 
 ---
 
@@ -56,43 +56,43 @@ metadata:
   labels:
     beta.kubernetes.io/arch: amd64
     beta.kubernetes.io/os: linux
-    kubernetes.io/arch: amd64
-    kubernetes.io/hostname: kwok-node-0
-    kubernetes.io/os: linux
-    kubernetes.io/role: agent
-    node-role.kubernetes.io/agent: ""
-    type: kwok
-    kueue-optimizer.gke.io/node-role: agent
     corp.internal/fleet-id: fleet-gtlt
     corp.internal/rack-zone: secret-rack-a
     hw.example.com/gpu-gen: "8"
     hw.example.com/rack-power-kw: "90"
+    kubernetes.io/arch: amd64
+    kubernetes.io/hostname: kwok-node-0
+    kubernetes.io/os: linux
+    kubernetes.io/role: agent
+    kueue-optimizer.gke.io/node-role: agent
+    node-role.kubernetes.io/agent: ""
+    type: kwok
   annotations:
-    kwok.x-k8s.io/node: fake
-    node.alpha.kubernetes.io/ttl: "0"
+    kueue-optimizer.gke.io/node-accel-count: "4"
+    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
     kueue-optimizer.gke.io/node-cpu: "16"
     kueue-optimizer.gke.io/node-memory: 64Gi
     kueue-optimizer.gke.io/node-pods: "110"
-    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
-    kueue-optimizer.gke.io/node-accel-count: "4"
+    kwok.x-k8s.io/node: fake
+    node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  phase: Running
-  capacity:
-    cpu: "16"
-    memory: 64Gi
-    pods: "110"
-    google.com/tpu: "4"
   allocatable:
     cpu: "16"
+    google.com/tpu: "4"
     memory: 64Gi
     pods: "110"
+  capacity:
+    cpu: "16"
     google.com/tpu: "4"
+    memory: 64Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kwok kubelet is posting ready status"
+    - message: kwok kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
+  phase: Running
 ```
 
 #### Group 2: 4x google.com/tpu (16 CPU, 64Gi RAM) — Sample Node `kwok-node-4` (4 nodes in group)
@@ -106,43 +106,43 @@ metadata:
   labels:
     beta.kubernetes.io/arch: amd64
     beta.kubernetes.io/os: linux
-    kubernetes.io/arch: amd64
-    kubernetes.io/hostname: kwok-node-4
-    kubernetes.io/os: linux
-    kubernetes.io/role: agent
-    node-role.kubernetes.io/agent: ""
-    type: kwok
-    kueue-optimizer.gke.io/node-role: agent
     corp.internal/fleet-id: fleet-gtlt
     corp.internal/rack-zone: secret-rack-b
     hw.example.com/gpu-gen: "6"
     hw.example.com/rack-power-kw: "150"
+    kubernetes.io/arch: amd64
+    kubernetes.io/hostname: kwok-node-4
+    kubernetes.io/os: linux
+    kubernetes.io/role: agent
+    kueue-optimizer.gke.io/node-role: agent
+    node-role.kubernetes.io/agent: ""
+    type: kwok
   annotations:
-    kwok.x-k8s.io/node: fake
-    node.alpha.kubernetes.io/ttl: "0"
+    kueue-optimizer.gke.io/node-accel-count: "4"
+    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
     kueue-optimizer.gke.io/node-cpu: "16"
     kueue-optimizer.gke.io/node-memory: 64Gi
     kueue-optimizer.gke.io/node-pods: "110"
-    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
-    kueue-optimizer.gke.io/node-accel-count: "4"
+    kwok.x-k8s.io/node: fake
+    node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  phase: Running
-  capacity:
-    cpu: "16"
-    memory: 64Gi
-    pods: "110"
-    google.com/tpu: "4"
   allocatable:
     cpu: "16"
+    google.com/tpu: "4"
     memory: 64Gi
     pods: "110"
+  capacity:
+    cpu: "16"
     google.com/tpu: "4"
+    memory: 64Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kwok kubelet is posting ready status"
+    - message: kwok kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
+  phase: Running
 ```
 
 ---
@@ -218,7 +218,7 @@ kind: Configuration
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-09-01T00:00:15.200Z` (offset `+15.20s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **15.2s** |
 | **Unadmitted Workload Submission Count** | **8** workloads (plus **0** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **31.58 workloads/min** (**1894.7 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **27.63 workloads/min** (**1657.9 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.10s`, `P50=0.10s`, `AVG=2.17s`, `P90=5.88s`, `P99=13.55s`, `max=14.40s` |
 
 ```text
@@ -257,18 +257,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 #### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
-| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.045`** | **`--duration 5m`** | `337.8s` | Offered work equals `100.0%` of `5m` (`300s`), while compressed arrivals span `337.8s` (since arrival-window saturation < `100%`); use `--duration 5m` for a hard `5m` wall-clock window or `--duration 649s` to admit all late arrivals. |
-| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.022`** | **`--duration 10m`** | `675.6s` | Offered work equals `100.0%` of `10m` (`600s`), while compressed arrivals span `675.6s` (since arrival-window saturation < `100%`); use `--duration 10m` for a hard `10m` wall-clock window or `--duration 1298s` to admit all late arrivals. |
-
-```bash
-# Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-./bin/kueue-optimizer testrunner testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation --speedup 0.045 --duration 5m
-
-# Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-./bin/kueue-optimizer testrunner testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation --speedup 0.022 --duration 10m
-```
+*(Ideal `1.0x` full-cluster service time $T_{100\%} = 13.5s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
@@ -294,21 +283,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 </details>
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
-
-```text
-=== ALL PRIORITIES (Aggregated) | count=8 | min=12s, p50=14s (0.2m), avg=13.5s (0.2m), p90=14s (0.2m), p99=14s (0.2m), max=14s ===
-  < 1m   (0-60s)       |     8 (100.0%) | ████████████████████████████████
-  1-5m   (60-300s)     |     0 (  0.0%) | 
-  5-10m  (300-600s)    |     0 (  0.0%) | 
-  10-15m (600-900s)    |     0 (  0.0%) | 
-  15-20m (900-1200s)   |     0 (  0.0%) | 
-  20-30m (1200-1800s)  |     0 (  0.0%) | 
-```
-
-#### Per-Priority Duration Histograms
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === Priority: prio-hw-std (value=500) | count=8 | min=12s, p50=14s (0.2m), avg=13.5s (0.2m), p90=14s (0.2m), p99=14s (0.2m), max=14s ===

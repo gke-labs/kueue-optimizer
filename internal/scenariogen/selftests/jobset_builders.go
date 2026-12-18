@@ -29,8 +29,8 @@ func shortSHA256Hex5(s string) string {
 	return hex.EncodeToString(sum[:])[:5]
 }
 
-func pyRoundInt(v float64) int {
-	return int(math.RoundToEven(v))
+func roundInt(v float64) int {
+	return int(math.Round(v))
 }
 
 type jobSetBuildOpts struct {
@@ -63,7 +63,7 @@ func buildJobSetObject(o jobSetBuildOpts) common.OrderedObj {
 		labels.Set("kueue.x-k8s.io/priority-class", o.priorityClass)
 	}
 
-	durStr := strconv.Itoa(pyRoundInt(o.durationSec))
+	durStr := strconv.Itoa(roundInt(o.durationSec))
 	podAnnotations := common.Obj(
 		common.K("kueue-optimizer.gke.io/pod-execution-time-seconds", durStr),
 	)
@@ -236,7 +236,7 @@ func makeJobSetAndExecEvents(o jobOpts) (common.OrderedObj, []common.OrderedObj)
 		AdmittedTime:           tsCreate,
 		EndTime:                tsEnd,
 		DurationSec:            o.durationSec,
-		DurationStr:            fmt.Sprintf("%ds", pyRoundInt(o.durationSec)),
+		DurationStr:            fmt.Sprintf("%ds", roundInt(o.durationSec)),
 		IncludePreemptedReason: true,
 		AdmittedMessage:        "The workload is admitted",
 		CompletedMessage:       "jobset completed successfully",
@@ -358,8 +358,8 @@ func makeT0AdmittedJobSetEvents(o t0JobOpts) ([]common.OrderedObj, common.Ordere
 		fullPayload.Merge(common.Obj(
 			common.K("executionType", "Full"),
 			common.K("endTime", tEnd),
-			common.K("executionDurationSeconds", common.PyFloat(effFullDur)),
-			common.K("executionDuration", fmt.Sprintf("%ds", pyRoundInt(effFullDur))),
+			common.K("executionDurationSeconds", effFullDur),
+			common.K("executionDuration", fmt.Sprintf("%ds", roundInt(effFullDur))),
 			common.K("reason", "Succeeded"),
 			common.K("message", "t0 workload completed"),
 		))

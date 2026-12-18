@@ -27,8 +27,8 @@ import (
 	"time"
 )
 
-// AsMap converts v to a map[string]any when v is a map[string]any, map[string]string,
-// OrderedObj, or *OrderedObj. Returns nil for nil or unsupported types.
+// AsMap converts v to a map[string]any when v is a map[string]any or map[string]string.
+// Returns nil for nil or unsupported types.
 // When v is already a map[string]any, it is returned directly without copying.
 func AsMap(v any) map[string]any {
 	switch m := v.(type) {
@@ -41,24 +41,6 @@ func AsMap(v any) map[string]any {
 		out := make(map[string]any, len(m))
 		for k, val := range m {
 			out[k] = val
-		}
-		return out
-	case OrderedObj:
-		if m == nil {
-			return nil
-		}
-		out := make(map[string]any, len(m))
-		for _, kv := range m {
-			out[kv.Key] = kv.Value
-		}
-		return out
-	case *OrderedObj:
-		if m == nil {
-			return nil
-		}
-		out := make(map[string]any, len(*m))
-		for _, kv := range *m {
-			out[kv.Key] = kv.Value
 		}
 		return out
 	default:
@@ -112,7 +94,7 @@ func AnyToString(v any) string {
 	return fmt.Sprint(v)
 }
 
-// AsInt64 extracts an int64 from numeric types (int*, uint*, float32, float64, PyFloat)
+// AsInt64 extracts an int64 from numeric types (int*, uint*, float32, float64)
 // and json.Number. Booleans, strings, NaN, Inf, and out-of-range values return (0, false).
 func AsInt64(v any) (int64, bool) {
 	switch x := v.(type) {
@@ -155,12 +137,6 @@ func AsInt64(v any) (int64, bool) {
 			return 0, false
 		}
 		return int64(x), true
-	case PyFloat:
-		f := float64(x)
-		if math.IsNaN(f) || math.IsInf(f, 0) || f < float64(math.MinInt64) || f >= float64(math.MaxInt64) {
-			return 0, false
-		}
-		return int64(f), true
 	case json.Number:
 		if n, err := x.Int64(); err == nil {
 			return n, true
@@ -185,7 +161,7 @@ func AsInt(v any) (int, bool) {
 	return int(n), true
 }
 
-// AsFloat64 extracts a finite float64 from numeric types (int*, uint*, float*, PyFloat)
+// AsFloat64 extracts a finite float64 from numeric types (int*, uint*, float*)
 // and json.Number. Booleans, strings, NaN, and Inf return (0, false).
 func AsFloat64(v any) (float64, bool) {
 	if v == nil {
@@ -201,19 +177,13 @@ func AsFloat64(v any) (float64, bool) {
 	return f, true
 }
 
-// AsFloat64Finite extracts a finite float64 from numeric types and json.Number,
-// rejecting booleans, NaN, and Inf.
-func AsFloat64Finite(v any) (float64, bool) {
-	return AsFloat64(v)
-}
-
 // AsBool returns v when it is a bool, or (false, false) otherwise.
 func AsBool(v any) (bool, bool) {
 	b, ok := v.(bool)
 	return b, ok
 }
 
-// SliceOfMaps extracts non-nil map[string]any elements from []map[string]any, []any, or []OrderedObj.
+// SliceOfMaps extracts non-nil map[string]any elements from []map[string]any or []any.
 // Returns nil when v is nil or not a supported slice type.
 func SliceOfMaps(v any) []map[string]any {
 	switch s := v.(type) {
@@ -239,48 +209,9 @@ func SliceOfMaps(v any) []map[string]any {
 			}
 		}
 		return out
-	case []OrderedObj:
-		if s == nil {
-			return nil
-		}
-		out := make([]map[string]any, 0, len(s))
-		for _, item := range s {
-			if m := AsMap(item); m != nil {
-				out = append(out, m)
-			}
-		}
-		return out
 	default:
 		return nil
 	}
-}
-
-// StringMap converts map[string]string, map[string]any, or OrderedObj into a freshly allocated
-// map[string]string, skipping nil values and stringifying non-string scalar values.
-// Returns nil when v is nil or not a supported map type.
-func StringMap(v any) map[string]string {
-	if v == nil {
-		return nil
-	}
-	if ms, ok := v.(map[string]string); ok {
-		return maps.Clone(ms)
-	}
-	m := AsMap(v)
-	if m == nil {
-		return nil
-	}
-	out := make(map[string]string, len(m))
-	for k, val := range m {
-		if val == nil {
-			continue
-		}
-		if s, ok := val.(string); ok {
-			out[k] = s
-		} else {
-			out[k] = fmt.Sprint(val)
-		}
-	}
-	return out
 }
 
 // EnsureMap returns parent[key] if it is a non-nil map[string]any, or allocates,
@@ -326,7 +257,7 @@ func MetaAnnotations(obj map[string]any) map[string]any {
 	return AsMap(AsMap(obj["metadata"])["annotations"])
 }
 
-// DeepCopy recursively copies unstructured maps, slices, OrderedObj values, and typed scalar collections.
+// DeepCopy recursively copies unstructured maps, slices, and typed scalar collections.
 func DeepCopy(v any) any {
 	switch tv := v.(type) {
 	case nil:
@@ -354,35 +285,6 @@ func DeepCopy(v any) any {
 		return slices.Clone(tv)
 	case []byte:
 		return slices.Clone(tv)
-	case OrderedObj:
-		return tv.DeepClone()
-	case *OrderedObj:
-		if tv == nil {
-			return (*OrderedObj)(nil)
-		}
-		c := tv.DeepClone()
-		return &c
-	case []OrderedObj:
-		if tv == nil {
-			return ([]OrderedObj)(nil)
-		}
-		out := make([]OrderedObj, len(tv))
-		for i := range tv {
-			out[i] = tv[i].DeepClone()
-		}
-		return out
-	case []*OrderedObj:
-		if tv == nil {
-			return ([]*OrderedObj)(nil)
-		}
-		out := make([]*OrderedObj, len(tv))
-		for i, item := range tv {
-			if item != nil {
-				c := item.DeepClone()
-				out[i] = &c
-			}
-		}
-		return out
 	default:
 		return v
 	}

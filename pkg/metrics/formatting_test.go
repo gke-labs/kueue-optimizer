@@ -209,7 +209,7 @@ func TestWrapCellFourTiersAndChecksWaitContract(t *testing.T) {
 		"",
 	}, "\n")
 	if rendered != wantExact {
-		t.Errorf("Section 3 120-col table byte-for-byte mismatch vs Python:\nWANT:\n%s\nGOT:\n%s", wantExact, rendered)
+		t.Errorf("Section 3 120-col table layout mismatch:\nWANT:\n%s\nGOT:\n%s", wantExact, rendered)
 	}
 	if !strings.Contains(rendered, "checks_wait_") {
 		t.Errorf("Section 3 120-col table must wrap kueue_admission_checks_wait_time_seconds to contain checks_wait_, got:\n%s", rendered)

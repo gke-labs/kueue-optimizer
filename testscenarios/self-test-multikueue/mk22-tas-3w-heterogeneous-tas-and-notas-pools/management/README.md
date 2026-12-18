@@ -54,13 +54,13 @@ metadata:
   uid: c7edc38e-7d58-4251-16a9-48058bb5c750
 spec:
   levels:
-  - nodeLabel: cloud.google.com/gce-topology-block
-  - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
-  - nodeLabel: kubernetes.io/hostname
+    - nodeLabel: cloud.google.com/gce-topology-block
+    - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
+    - nodeLabel: kubernetes.io/hostname
 ```
 
 #### Node Distribution Across `mk-slice-topology` Hierarchy Levels
@@ -165,6 +165,8 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 #### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
+*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*
+
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
 | Priority Class | Priority Value | Workloads | Share | Total Pods | Gang Size (`min / P50 / P90 / max`) | Duration (`P50 / AVG / P90 / P99`) | Offered Core-Hours | `cpu` Saturation | `memory` Saturation |
@@ -199,21 +201,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 </details>
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
-
-```text
-=== ALL PRIORITIES (Aggregated) | count=8 | min=8s, p50=8s (0.1m), avg=8.0s (0.1m), p90=8s (0.1m), p99=8s (0.1m), max=8s ===
-  < 1m   (0-60s)       |     8 (100.0%) | ████████████████████████████████
-  1-5m   (60-300s)     |     0 (  0.0%) | 
-  5-10m  (300-600s)    |     0 (  0.0%) | 
-  10-15m (600-900s)    |     0 (  0.0%) | 
-  15-20m (900-1200s)   |     0 (  0.0%) | 
-  20-30m (1200-1800s)  |     0 (  0.0%) | 
-```
-
-#### Per-Priority Duration Histograms
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === Priority: p-std (value=100) | count=8 | min=8s, p50=8s (0.1m), avg=8.0s (0.1m), p90=8s (0.1m), p99=8s (0.1m), max=8s ===

@@ -221,9 +221,9 @@ func queueAndPriorityProblems(cluster *ClusterEvents, opts *ValidateOptions) []s
 		}
 		if afs, ok := cfg.GetObj("admissionFairSharing"); ok {
 			if rw, ok := afs.GetObj("resourceWeights"); ok {
-				for _, kv := range rw {
-					if b, isBool := kv.Value.(bool); isBool {
-						problems = append(problems, fmt.Sprintf("Configuration.admissionFairSharing.resourceWeights[%q] must be numeric, not bool: %v", kv.Key, b))
+				for _, k := range schema.SortedKeys(rw) {
+					if b, isBool := rw[k].(bool); isBool {
+						problems = append(problems, fmt.Sprintf("Configuration.admissionFairSharing.resourceWeights[%q] must be numeric, not bool: %v", k, b))
 					}
 				}
 			}

@@ -51,8 +51,7 @@ func KWOKFakeToleration() OrderedObj {
 	)
 }
 
-// DetUID returns a deterministic UUID-shaped identifier derived from seedStr,
-// matching scenario_gen_common.det_uid.
+// DetUID returns a deterministic UUID-shaped identifier derived from seedStr.
 func DetUID(seedStr string) string {
 	sum := sha256.Sum256([]byte(seedStr))
 	h := hex.EncodeToString(sum[:])[:32]
@@ -60,17 +59,8 @@ func DetUID(seedStr string) string {
 }
 
 // FmtTSOffset formats baseTime + offsetSec as RFC3339 UTC, allowing negative offsets.
-// Matches CPython's datetime + timedelta(seconds=float(offset_sec)) with round-half-to-even
-// microsecond conversion and 6-digit microsecond zero-padding when non-zero.
 func FmtTSOffset(baseTime time.Time, offsetSec float64) string {
-	intPart, fracPart := math.Modf(offsetSec)
-	us := int64(intPart)*1_000_000 + int64(math.RoundToEven(fracPart*1_000_000))
-	dt := baseTime.UTC().Add(time.Duration(us) * time.Microsecond)
-	micro := dt.Nanosecond() / 1000
-	if micro != 0 {
-		return fmt.Sprintf("%s.%06dZ", dt.Format("2006-01-02T15:04:05"), micro)
-	}
-	return dt.Format("2006-01-02T15:04:05Z")
+	return baseTime.UTC().Add(time.Duration(math.Round(offsetSec * 1e9))).Format(time.RFC3339Nano)
 }
 
 // FmtTS formats baseTime + max(0.0, offsetSec) as RFC3339 UTC.
@@ -147,8 +137,7 @@ type KueueConfigOptions struct {
 	FeatureGates OrderedObj
 }
 
-// MakeKueueConfiguration builds a config.kueue.x-k8s.io/v1beta2 Configuration object
-// for infra.json in exact scenario_gen_common.make_kueue_configuration key order.
+// MakeKueueConfiguration builds a config.kueue.x-k8s.io/v1beta2 Configuration object for infra.json.
 func MakeKueueConfiguration(opts KueueConfigOptions) OrderedObj {
 	cfg := Obj(
 		K("apiVersion", "config.kueue.x-k8s.io/v1beta2"),
@@ -229,7 +218,7 @@ type KWOKNodeOptions struct {
 	ExtraTaints   []OrderedObj
 }
 
-// MakeKWOKNode builds a simulated KWOK v1/Node manifest matching scenario_gen_common.make_kwok_node.
+// MakeKWOKNode builds a simulated KWOK v1/Node manifest.
 func MakeKWOKNode(opts KWOKNodeOptions) OrderedObj {
 	pods := opts.Pods
 	if pods <= 0 {

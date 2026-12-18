@@ -101,7 +101,9 @@ func TestSyncKWOKNodesPreservesPodCIDRStampsNotReadyAndCleansStale(t *testing.T)
 			_ = json.Unmarshal(body, &doc)
 			name := strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")
 			appliedNodes[name] = doc
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
 
 		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/status"):
 			var doc map[string]any
@@ -112,11 +114,15 @@ func TestSyncKWOKNodesPreservesPodCIDRStampsNotReadyAndCleansStale(t *testing.T)
 			} else {
 				statusSSABody[name] = doc
 			}
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "Node", "metadata": map[string]any{"name": name}})
 
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/nodes/"):
 			deletedNodes = append(deletedNodes, strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/"))
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
 
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -208,6 +214,7 @@ func TestEnsureKueueWebhookNamespaceExclusions(t *testing.T) {
 		defer mu.Unlock()
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "kueue-mutating-webhook-configuration"):
+			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"apiVersion": "admissionregistration.k8s.io/v1",
 				"kind":       "MutatingWebhookConfiguration",
@@ -224,12 +231,17 @@ func TestEnsureKueueWebhookNamespaceExclusions(t *testing.T) {
 				},
 			})
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "kueue-validating-webhook-configuration"):
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}`))
 		case r.Method == http.MethodPatch:
+			body, _ := io.ReadAll(r.Body)
 			var doc map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&doc)
+			_ = json.Unmarshal(body, &doc)
 			patched[r.URL.Path] = doc
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
 		}
 	}))
 	defer srv.Close()
@@ -268,8 +280,11 @@ func TestApplyAndWaitQueuesWavesAndTimeoutDiagnostics(t *testing.T) {
 		defer mu.Unlock()
 		switch {
 		case r.Method == http.MethodPatch:
+			body, _ := io.ReadAll(r.Body)
 			applySeq = append(applySeq, r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
 		case r.Method == http.MethodGet && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/clusterqueues":
 			status := "False"
 			reason := "FlavorNotFound"
@@ -407,13 +422,18 @@ func TestWaitForCRDsClearNamespaceAndPreAdmittedWorkload(t *testing.T) {
 			})
 		case r.Method == http.MethodDelete:
 			deletedPaths = append(deletedPaths, r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
 		case r.Method == http.MethodPatch:
+			body, _ := io.ReadAll(r.Body)
 			if strings.HasSuffix(r.URL.Path, "/status") {
 				statusPatchURL = r.URL.Path
 				statusFM = r.URL.Query().Get("fieldManager")
 			}
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
 		}
 	}))
 	defer srv.Close()
@@ -524,16 +544,24 @@ func TestChamberClientCRUDHelpersAndReadyz(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("ok"))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/ns1/configmaps/cm1":
-			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "ConfigMap", "metadata": map[string]any{"name": "cm1"}})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm1", "namespace": "ns1"}})
 		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/namespaces/ns1/configmaps/cm1":
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm1", "namespace": "ns1"}})
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/ns1/configmaps/missing":
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"kind":"Status","reason":"NotFound","message":"not found"}`))
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","message":"not found","code":404}`))
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/ns1/pods":
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
 		default:
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
 		}
 	}))
 	defer srv.Close()

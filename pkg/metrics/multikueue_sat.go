@@ -16,9 +16,13 @@ package metrics
 
 import (
 	"fmt"
-	"maps"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -46,50 +50,46 @@ type FleetSaturationReport struct {
 	Warnings      []string                              `json:"warnings"`
 }
 
-func workloadClusterTarget(wl map[string]any) string {
-	return strings.TrimSpace(schema.AnyToString(schema.AsMap(wl["status"])["clusterName"]))
+func typedWorkloadClusterTarget(wl *kueuev1beta2.Workload) string {
+	if wl == nil || wl.Status.ClusterName == nil {
+		return ""
+	}
+	return strings.TrimSpace(*wl.Status.ClusterName)
 }
 
-func markWorkloadStaleInterrupted(wl map[string]any) map[string]any {
-	out := maps.Clone(wl)
-	if out == nil {
-		out = make(map[string]any)
+func markTypedWorkloadStaleInterrupted(wl *kueuev1beta2.Workload) kueuev1beta2.Workload {
+	if wl == nil {
+		return kueuev1beta2.Workload{}
 	}
-	st := maps.Clone(schema.AsMap(wl["status"]))
-	if st == nil {
-		st = make(map[string]any)
-	}
-	existing := schema.SliceOfMaps(st["conditions"])
-	updated := make([]any, 0, len(existing)+2)
-	for _, c := range existing {
-		t := schema.AnyToString(c["type"])
-		if t != "Admitted" && t != "Evicted" {
+	cp := wl.DeepCopy()
+	updated := make([]metav1.Condition, 0, len(cp.Status.Conditions)+2)
+	for _, c := range cp.Status.Conditions {
+		if c.Type != "Admitted" && c.Type != "Evicted" {
 			updated = append(updated, c)
 		}
 	}
 	updated = append(updated,
-		map[string]any{"type": "Admitted", "status": "False", "reason": "WorkerOfflineStaleSnapshot"},
-		map[string]any{"type": "Evicted", "status": "True", "reason": "WorkerOfflineStaleSnapshot"},
+		metav1.Condition{Type: "Admitted", Status: metav1.ConditionFalse, Reason: "WorkerOfflineStaleSnapshot"},
+		metav1.Condition{Type: "Evicted", Status: metav1.ConditionTrue, Reason: "WorkerOfflineStaleSnapshot"},
 	)
-	st["conditions"] = updated
-	out["status"] = st
-	return out
+	cp.Status.Conditions = updated
+	return *cp
 }
 
-func reconcileWorkerWorkloadWithManager(wWL, mWL map[string]any, isWorkerStale bool) map[string]any {
-	mgrTerminal := schema.HasConditionTrue(mWL, "Finished") ||
-		schema.HasConditionTrue(mWL, "Evicted") ||
-		schema.HasConditionTrue(mWL, "Preempted")
+func reconcileTypedWorkerWorkloadWithManager(wWL, mWL *kueuev1beta2.Workload, isWorkerStale bool) kueuev1beta2.Workload {
+	mgrTerminal := hasTypedConditionTrue(mWL.Status.Conditions, "Finished") ||
+		hasTypedConditionTrue(mWL.Status.Conditions, "Evicted") ||
+		hasTypedConditionTrue(mWL.Status.Conditions, "Preempted")
 	if mgrTerminal {
-		return mWL
+		return *mWL.DeepCopy()
 	}
 	if isWorkerStale {
-		if schema.HasConditionTrue(mWL, "Admitted") || schema.HasConditionTrue(wWL, "Admitted") {
-			return markWorkloadStaleInterrupted(mWL)
+		if hasTypedConditionTrue(mWL.Status.Conditions, "Admitted") || hasTypedConditionTrue(wWL.Status.Conditions, "Admitted") {
+			return markTypedWorkloadStaleInterrupted(mWL)
 		}
-		return mWL
+		return *mWL.DeepCopy()
 	}
-	return wWL
+	return *wWL.DeepCopy()
 }
 
 func workerSnapshotStaleness(
@@ -141,17 +141,21 @@ func workerSnapshotStaleness(
 	return isStale, capturedAt
 }
 
-func mkOriginCopyRank(wWL map[string]any, isWorkerStale bool) int {
-	evicted := schema.HasConditionTrue(wWL, "Evicted") || schema.HasConditionTrue(wWL, "Preempted")
-	cFin := schema.GetCondition(wWL, "Finished")
-	finishedOK := cFin != nil && isTrueString(cFin["status"]) &&
-		!schema.IsFailedFinishCondition(schema.AnyToString(cFin["reason"]), schema.AnyToString(cFin["message"]))
+func mkOriginCopyRankTyped(wWL *kueuev1beta2.Workload, isWorkerStale bool) int {
+	if wWL == nil {
+		return 0
+	}
+	conds := wWL.Status.Conditions
+	evicted := hasTypedConditionTrue(conds, "Evicted") || hasTypedConditionTrue(conds, "Preempted")
+	cFin := getTypedCondition(conds, "Finished")
+	finishedOK := cFin != nil && cFin.Status == metav1.ConditionTrue &&
+		!schema.IsFailedFinishCondition(cFin.Reason, cFin.Message)
 	if finishedOK && !evicted {
 		return 3
 	}
 	if !isWorkerStale &&
-		schema.HasConditionTrue(wWL, "Admitted") &&
-		!schema.HasConditionTrue(wWL, "Finished") &&
+		hasTypedConditionTrue(conds, "Admitted") &&
+		!hasTypedConditionTrue(conds, "Finished") &&
 		!evicted {
 		return 2
 	}
@@ -161,25 +165,30 @@ func mkOriginCopyRank(wWL map[string]any, isWorkerStale bool) int {
 	return 1
 }
 
-func isManagementLocalRunningOrCompleted(wl map[string]any) bool {
-	if schema.HasConditionTrue(wl, "Evicted") || schema.HasConditionTrue(wl, "Preempted") {
+func isManagementLocalRunningOrCompletedTyped(wl *kueuev1beta2.Workload) bool {
+	if wl == nil {
 		return false
 	}
-	if schema.HasConditionTrue(wl, "Admitted") {
+	conds := wl.Status.Conditions
+	if hasTypedConditionTrue(conds, "Evicted") || hasTypedConditionTrue(conds, "Preempted") {
+		return false
+	}
+	if hasTypedConditionTrue(conds, "Admitted") {
 		return true
 	}
-	if cFin := schema.GetCondition(wl, "Finished"); cFin != nil && schema.AsString(cFin["status"]) == "True" {
-		return !schema.IsFailedFinishCondition(schema.AnyToString(cFin["reason"]), schema.AnyToString(cFin["message"]))
+	if cFin := getTypedCondition(conds, "Finished"); cFin != nil && cFin.Status == metav1.ConditionTrue {
+		return !schema.IsFailedFinishCondition(cFin.Reason, cFin.Message)
 	}
 	return false
 }
 
-func workerSnapshotMissingCapacity(
+func workerSnapshotMissingCapacityTyped(
 	bundle *MultiKueueMetricsBundle,
 	wName string,
 	payload *ChamberMetricsPayload,
+	typedSnap *k8sclient.TypedClusterSnapshot,
 ) (bool, string) {
-	if payload == nil || payload.Snapshot == nil {
+	if payload == nil || payload.Snapshot == nil || typedSnap == nil {
 		ns := ""
 		if payload != nil {
 			ns = payload.Namespace
@@ -190,8 +199,8 @@ func workerSnapshotMissingCapacity(
 		)
 	}
 	if bundle != nil && bundle.OfflineWorkers[wName] &&
-		len(schema.SliceOfMaps(payload.Snapshot["nodes"])) == 0 &&
-		len(schema.SliceOfMaps(payload.Snapshot["nodeCapacityTimeline"])) == 0 {
+		len(typedSnap.Nodes) == 0 &&
+		len(typedSnap.NodeCapacityTimeline) == 0 {
 		return true, fmt.Sprintf(
 			"Offline worker '%s' (%s) snapshot has no nodes or nodeCapacityTimeline; excluding '%s' workloads from worker fleet saturation.",
 			wName, payload.Namespace, wName,
@@ -200,57 +209,64 @@ func workerSnapshotMissingCapacity(
 	return false, ""
 }
 
-func reconcileMultiKueueWorkerSnapshots(
+func reconcileMultiKueueTypedSnapshots(
 	bundle *MultiKueueMetricsBundle,
 ) (
-	map[string]map[string]any,
+	map[string]*k8sclient.TypedClusterSnapshot,
 	map[string]WorkerSaturationProvenance,
-	[]map[string]any,
+	[]kueuev1beta2.Workload,
+	map[string]bool,
 	[]string,
 ) {
 	if bundle == nil {
-		return map[string]map[string]any{}, map[string]WorkerSaturationProvenance{}, nil, []string{}
+		return map[string]*k8sclient.TypedClusterSnapshot{},
+			map[string]WorkerSaturationProvenance{},
+			nil,
+			map[string]bool{},
+			[]string{}
 	}
-	var mgrSnap map[string]any
-	if bundle.Manager != nil {
-		mgrSnap = bundle.Manager.Snapshot
+
+	var mgrTypedSnap *k8sclient.TypedClusterSnapshot
+	if bundle.Manager != nil && bundle.Manager.Snapshot != nil {
+		mgrTypedSnap = k8sclient.DecodeTypedClusterSnapshot(bundle.Manager.Snapshot)
 	}
-	mgrByWorker := make(map[string][]map[string]any, len(bundle.Workers))
+
+	mgrByWorker := make(map[string][]*kueuev1beta2.Workload, len(bundle.Workers))
 	for w := range bundle.Workers {
 		mgrByWorker[w] = nil
 	}
-	mgrWLByKey := make(map[NamespacedKey]map[string]any)
-	var mgrUnassigned []map[string]any
+	mgrWLByKey := make(map[NamespacedKey]*kueuev1beta2.Workload)
+	var mgrUnassigned []kueuev1beta2.Workload
 	warnings := make([]string, 0)
 
-	if mgrSnap != nil {
-		for _, wl := range schema.SliceOfMaps(mgrSnap["workloads"]) {
-			ns := defaultNamespace(schema.MetaNamespace(wl))
+	if mgrTypedSnap != nil {
+		for i := range mgrTypedSnap.Workloads {
+			wl := &mgrTypedSnap.Workloads[i]
+			ns := defaultNamespace(wl.Namespace)
 			if schema.SatSystemNamespaces[ns] {
 				continue
 			}
-			name := schema.MetaName(wl)
-			if name != "" {
-				mgrWLByKey[NamespacedKey{Namespace: ns, Name: name}] = wl
+			if wl.Name != "" {
+				mgrWLByKey[NamespacedKey{Namespace: ns, Name: wl.Name}] = wl
 			}
-			target := workloadClusterTarget(wl)
+			target := typedWorkloadClusterTarget(wl)
 			if _, knownWorker := mgrByWorker[target]; knownWorker {
 				mgrByWorker[target] = append(mgrByWorker[target], wl)
 			} else if target == "" {
-				if !isManagementLocalRunningOrCompleted(wl) {
-					mgrUnassigned = append(mgrUnassigned, wl)
+				if !isManagementLocalRunningOrCompletedTyped(wl) {
+					mgrUnassigned = append(mgrUnassigned, *wl)
 				}
 			} else {
-				if isManagementLocalRunningOrCompleted(wl) {
+				if isManagementLocalRunningOrCompletedTyped(wl) {
 					warnings = append(warnings, fmt.Sprintf(
 						"Manager workload '%s/%s' references unrecognized clusterName '%s'; skipped as management-local.",
-						ns, name, target,
+						ns, wl.Name, target,
 					))
 				} else {
-					mgrUnassigned = append(mgrUnassigned, wl)
+					mgrUnassigned = append(mgrUnassigned, *wl)
 					warnings = append(warnings, fmt.Sprintf(
 						"Manager workload '%s/%s' references unrecognized clusterName '%s'; routed to fleet-level unassigned.",
-						ns, name, target,
+						ns, wl.Name, target,
 					))
 				}
 			}
@@ -259,6 +275,13 @@ func reconcileMultiKueueWorkerSnapshots(
 
 	outageIntervalsByWorker := collectWorkerOutageIntervals(bundle)
 	workerNames := schema.SortedKeys(bundle.Workers)
+
+	rawWorkerTyped := make(map[string]*k8sclient.TypedClusterSnapshot, len(workerNames))
+	for _, wName := range workerNames {
+		if payload := bundle.Workers[wName]; payload != nil && payload.Snapshot != nil {
+			rawWorkerTyped[wName] = k8sclient.DecodeTypedClusterSnapshot(payload.Snapshot)
+		}
+	}
 
 	type originKey struct {
 		origin string
@@ -270,22 +293,22 @@ func reconcileMultiKueueWorkerSnapshots(
 		wName string
 	}
 	mkOriginOwner := make(map[originKey]originOwner)
-	if mgrSnap == nil {
+	if mgrTypedSnap == nil {
 		for _, wName := range workerNames {
 			wIsStale, _ := workerSnapshotStaleness(bundle, wName, outageIntervalsByWorker)
-			var rawSnap map[string]any
-			if payload := bundle.Workers[wName]; payload != nil {
-				rawSnap = payload.Snapshot
+			wTyped := rawWorkerTyped[wName]
+			if wTyped == nil {
+				continue
 			}
-			for _, wWL := range schema.SliceOfMaps(rawSnap["workloads"]) {
-				origin := strings.TrimSpace(schema.AnyToString(schema.MetaLabels(wWL)["kueue.x-k8s.io/multikueue-origin"]))
-				wWLName := schema.MetaName(wWL)
-				if origin == "" || wWLName == "" {
+			for i := range wTyped.Workloads {
+				wWL := &wTyped.Workloads[i]
+				origin := strings.TrimSpace(wWL.Labels["kueue.x-k8s.io/multikueue-origin"])
+				if origin == "" || wWL.Name == "" {
 					continue
 				}
-				wNS := defaultNamespace(schema.MetaNamespace(wWL))
-				okey := originKey{origin: origin, ns: wNS, name: wWLName}
-				rank := mkOriginCopyRank(wWL, wIsStale)
+				wNS := defaultNamespace(wWL.Namespace)
+				okey := originKey{origin: origin, ns: wNS, name: wWL.Name}
+				rank := mkOriginCopyRankTyped(wWL, wIsStale)
 				if prev, exists := mkOriginOwner[okey]; !exists || rank > prev.rank {
 					mkOriginOwner[okey] = originOwner{rank: rank, wName: wName}
 				}
@@ -293,68 +316,78 @@ func reconcileMultiKueueWorkerSnapshots(
 		}
 	}
 
-	workerSnaps := make(map[string]map[string]any, len(workerNames))
+	workerSnaps := make(map[string]*k8sclient.TypedClusterSnapshot, len(workerNames))
 	provenance := make(map[string]WorkerSaturationProvenance, len(workerNames))
+	missingCapByWorker := make(map[string]bool, len(workerNames))
 
 	for _, wName := range workerNames {
 		payload := bundle.Workers[wName]
-		if _, missingWarn := workerSnapshotMissingCapacity(bundle, wName, payload); missingWarn != "" {
+		wTyped := rawWorkerTyped[wName]
+		missingCap, missingWarn := workerSnapshotMissingCapacityTyped(bundle, wName, payload, wTyped)
+		missingCapByWorker[wName] = missingCap
+		if missingWarn != "" {
 			warnings = append(warnings, missingWarn)
 		}
-		var rawSnap map[string]any
-		if payload != nil {
-			rawSnap = payload.Snapshot
+
+		var nodes []corev1.Node
+		var rawLiveWls []kueuev1beta2.Workload
+		var rawPods []corev1.Pod
+		var nodeTimeline []map[string]any
+		var priorityClasses map[string]int32
+		if wTyped != nil {
+			nodes = wTyped.Nodes
+			rawLiveWls = wTyped.Workloads
+			rawPods = wTyped.Pods
+			nodeTimeline = wTyped.NodeCapacityTimeline
+			priorityClasses = wTyped.PriorityClasses
 		}
-		nodes := schema.SliceOfMaps(rawSnap["nodes"])
-		rawLiveWls := schema.SliceOfMaps(rawSnap["workloads"])
-		rawPods := schema.SliceOfMaps(rawSnap["pods"])
 
 		isWorkerStale, capturedAt := workerSnapshotStaleness(bundle, wName, outageIntervalsByWorker)
 
-		var pods []map[string]any
+		var pods []corev1.Pod
 		if isWorkerStale {
-			for _, p := range rawPods {
-				if defaultNamespace(schema.MetaNamespace(p)) != schema.ChamberInfraNamespace {
-					pods = append(pods, p)
+			for i := range rawPods {
+				if defaultNamespace(rawPods[i].Namespace) != schema.ChamberInfraNamespace {
+					pods = append(pods, rawPods[i])
 				}
 			}
 		} else {
 			pods = rawPods
 		}
 
-		var reconciledWls []map[string]any
+		var reconciledWls []kueuev1beta2.Workload
 		liveKeys := make(map[NamespacedKey]struct{})
-		for _, wWL := range rawLiveWls {
-			wNS := defaultNamespace(schema.MetaNamespace(wWL))
-			wWLName := schema.MetaName(wWL)
-			wKey := NamespacedKey{Namespace: wNS, Name: wWLName}
+		for i := range rawLiveWls {
+			wWL := &rawLiveWls[i]
+			wNS := defaultNamespace(wWL.Namespace)
+			wKey := NamespacedKey{Namespace: wNS, Name: wWL.Name}
 
-			var mWL map[string]any
-			if wWLName != "" {
+			var mWL *kueuev1beta2.Workload
+			if wWL.Name != "" {
 				mWL = mgrWLByKey[wKey]
 			}
-			var effWL map[string]any
+			var effWL kueuev1beta2.Workload
 			if mWL != nil {
-				if workloadClusterTarget(mWL) != wName {
+				if typedWorkloadClusterTarget(mWL) != wName {
 					continue
 				}
-				effWL = reconcileWorkerWorkloadWithManager(wWL, mWL, isWorkerStale)
+				effWL = reconcileTypedWorkerWorkloadWithManager(wWL, mWL, isWorkerStale)
 			} else {
-				if mgrSnap == nil && wWLName != "" {
-					if origin := strings.TrimSpace(schema.AnyToString(schema.MetaLabels(wWL)["kueue.x-k8s.io/multikueue-origin"])); origin != "" {
-						if owner, ok := mkOriginOwner[originKey{origin: origin, ns: wNS, name: wWLName}]; ok && owner.wName != wName {
+				if mgrTypedSnap == nil && wWL.Name != "" {
+					if origin := strings.TrimSpace(wWL.Labels["kueue.x-k8s.io/multikueue-origin"]); origin != "" {
+						if owner, ok := mkOriginOwner[originKey{origin: origin, ns: wNS, name: wWL.Name}]; ok && owner.wName != wName {
 							continue
 						}
 					}
 				}
-				if isWorkerStale && schema.HasConditionTrue(wWL, "Admitted") && !schema.HasConditionTrue(wWL, "Finished") {
-					effWL = markWorkloadStaleInterrupted(wWL)
+				if isWorkerStale && hasTypedConditionTrue(wWL.Status.Conditions, "Admitted") && !hasTypedConditionTrue(wWL.Status.Conditions, "Finished") {
+					effWL = markTypedWorkloadStaleInterrupted(wWL)
 				} else {
-					effWL = wWL
+					effWL = *wWL
 				}
 			}
 			reconciledWls = append(reconciledWls, effWL)
-			if wWLName != "" {
+			if wWL.Name != "" {
 				liveKeys[wKey] = struct{}{}
 			}
 		}
@@ -362,13 +395,13 @@ func reconcileMultiKueueWorkerSnapshots(
 		supplemented := 0
 		for _, mWL := range mgrByWorker[wName] {
 			mKey := NamespacedKey{
-				Namespace: defaultNamespace(schema.MetaNamespace(mWL)),
-				Name:      schema.MetaName(mWL),
+				Namespace: defaultNamespace(mWL.Namespace),
+				Name:      mWL.Name,
 			}
 			if _, exists := liveKeys[mKey]; !exists {
-				effMWL := mWL
-				if isWorkerStale && schema.HasConditionTrue(mWL, "Admitted") && !schema.HasConditionTrue(mWL, "Finished") {
-					effMWL = markWorkloadStaleInterrupted(mWL)
+				effMWL := *mWL
+				if isWorkerStale && hasTypedConditionTrue(mWL.Status.Conditions, "Admitted") && !hasTypedConditionTrue(mWL.Status.Conditions, "Finished") {
+					effMWL = markTypedWorkloadStaleInterrupted(mWL)
 				}
 				reconciledWls = append(reconciledWls, effMWL)
 				liveKeys[mKey] = struct{}{}
@@ -382,32 +415,27 @@ func reconcileMultiKueueWorkerSnapshots(
 			ManagerRecoveredAfterGC: supplemented,
 			LiveWorkerPods:          len(pods),
 		}
-		wSnap := map[string]any{
-			"nodes":     nodes,
-			"workloads": reconciledWls,
-			"pods":      pods,
-		}
+		capAt := 0.0
 		if capturedAt != nil {
-			wSnap["capturedAtEpoch"] = *capturedAt
+			capAt = *capturedAt
 		} else if !isWorkerStale {
-			wSnap["capturedAtEpoch"] = bundle.EndEpoch
+			capAt = bundle.EndEpoch
 		}
-		if isWorkerStale {
-			wSnap["snapshotIsStale"] = true
+		workerSnaps[wName] = &k8sclient.TypedClusterSnapshot{
+			CapturedAtEpoch:      capAt,
+			Nodes:                nodes,
+			Pods:                 pods,
+			Workloads:            reconciledWls,
+			PriorityClasses:      priorityClasses,
+			NodeCapacityTimeline: nodeTimeline,
 		}
-		if rawSnap != nil && rawSnap["nodeCapacityTimeline"] != nil {
-			if tl := schema.SliceOfMaps(rawSnap["nodeCapacityTimeline"]); len(tl) > 0 {
-				wSnap["nodeCapacityTimeline"] = tl
-			}
-		}
-		workerSnaps[wName] = wSnap
 	}
 
-	return workerSnaps, provenance, mgrUnassigned, warnings
+	return workerSnaps, provenance, mgrUnassigned, missingCapByWorker, warnings
 }
 
 // AggregateFleetSaturation computes Section 5 fleet and per-worker effective uninterrupted saturation
-// in a single pass.
+// in a single pass using typed Kubernetes structs.
 func AggregateFleetSaturation(bundle *MultiKueueMetricsBundle) FleetSaturationReport {
 	if bundle == nil {
 		return FleetSaturationReport{
@@ -417,7 +445,7 @@ func AggregateFleetSaturation(bundle *MultiKueueMetricsBundle) FleetSaturationRe
 			Warnings:   []string{},
 		}
 	}
-	workerSnaps, provenance, mgrUnassigned, warnings := reconcileMultiKueueWorkerSnapshots(bundle)
+	workerSnaps, provenance, mgrUnassigned, missingCapByWorker, warnings := reconcileMultiKueueTypedSnapshots(bundle)
 	evalDuration, _ := validEvalWindow(bundle.StartEpoch, bundle.EndEpoch)
 
 	workerNames := schema.SortedKeys(bundle.Workers)
@@ -427,7 +455,7 @@ func AggregateFleetSaturation(bundle *MultiKueueMetricsBundle) FleetSaturationRe
 
 	for _, wName := range workerNames {
 		wSnap := workerSnaps[wName]
-		comp := ComputeSaturationComponents(wSnap, bundle.StartEpoch, bundle.EndEpoch)
+		comp := computeTypedSaturationComponents(wSnap, bundle.StartEpoch, bundle.EndEpoch)
 		var wRows [][]string
 		var wSub string
 		if comp != nil {
@@ -438,12 +466,10 @@ func AggregateFleetSaturation(bundle *MultiKueueMetricsBundle) FleetSaturationRe
 			accumulators = append(accumulators, comp.Acc)
 		} else {
 			wRows = [][]string{}
-			payload := bundle.Workers[wName]
-			missingCap, _ := workerSnapshotMissingCapacity(bundle, wName, payload)
-			if !missingCap && evalDuration > 0.0 && len(schema.SliceOfMaps(wSnap["workloads"])) > 0 {
+			if !missingCapByWorker[wName] && evalDuration > 0.0 && wSnap != nil && len(wSnap.Workloads) > 0 {
 				nodelessAcc := NewSaturationAccumulator()
-				pByWL, pByName, _ := PartitionAndIndexPods(schema.SliceOfMaps(wSnap["pods"]))
-				accumulateKueueWorkloads(nodelessAcc, schema.SliceOfMaps(wSnap["workloads"]), pByWL, pByName, bundle.StartEpoch, bundle.EndEpoch)
+				pByWL, pByName, _ := partitionAndIndexTypedPods(wSnap.Pods)
+				accumulateTypedKueueWorkloads(nodelessAcc, wSnap.Workloads, pByWL, pByName, bundle.StartEpoch, bundle.EndEpoch)
 				accumulators = append(accumulators, nodelessAcc)
 			}
 		}
@@ -456,8 +482,8 @@ func AggregateFleetSaturation(bundle *MultiKueueMetricsBundle) FleetSaturationRe
 
 	if len(mgrUnassigned) > 0 && evalDuration > 0.0 {
 		unassignedAcc := NewSaturationAccumulator()
-		for _, uWL := range IterDeduplicatedKueueWorkloads(mgrUnassigned) {
-			cls := ClassifyWorkloadForSaturation(uWL, nil, bundle.StartEpoch, bundle.EndEpoch)
+		for _, uWL := range iterDeduplicatedTypedWorkloads(mgrUnassigned) {
+			cls := classifyTypedWorkloadForSaturation(uWL, nil, bundle.StartEpoch, bundle.EndEpoch)
 			switch cls.Outcome {
 			case "excluded_interrupted":
 				unassignedAcc.CntExcludedInterrupted++

@@ -238,7 +238,7 @@ func TranslateUnsupportedWorkflowToJobSet(
 				if rawWGName == "" {
 					rawWGName = fmt.Sprintf("wg%d", idx)
 				}
-				wgName := schema.SanitizeK8sName(rawWGName, 12)
+				wgName := schema.SanitizeK8sName(rawWGName, 32)
 				if wgName == "" {
 					wgName = fmt.Sprintf("wg%d", idx)
 				}
@@ -248,7 +248,7 @@ func TranslateUnsupportedWorkflowToJobSet(
 					for seenRJNames[candidate] {
 						suf := fmt.Sprintf("-%d", dedup)
 						base := fmt.Sprintf("wg%d", idx)
-						maxBase := max(1, 12-len(suf))
+						maxBase := max(1, 32-len(suf))
 						if len(base) > maxBase {
 							base = base[:maxBase]
 						}
@@ -307,6 +307,57 @@ func TranslateUnsupportedWorkflowToJobSet(
 	maxJSLen := maxWorkflowNameLen(jsDoc, "JobSet")
 	normalizeWorkflowName(meta, ann, maxJSLen)
 	return jsDoc
+}
+
+// expandLeaderWorkerSetScheduledItems splits a translated multi-replica LeaderWorkerSet
+// (replicas > 1) into independent per-replica JobSets (each replicas=1, size=S) so Kueue
+// admits and preempts each LWS replica as an independent Workload, matching upstream Kueue LWS semantics.
+func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string]any) []ScheduledWorkflow {
+	if rawLWS == nil || sw.Manifest == nil {
+		return []ScheduledWorkflow{sw}
+	}
+	lwsSpec := asMap(rawLWS["spec"])
+	replicas := 1
+	if lwsSpec != nil && lwsSpec["replicas"] != nil {
+		replicas = max(0, asInt(lwsSpec["replicas"], 1))
+	}
+	if replicas <= 1 {
+		return []ScheduledWorkflow{sw}
+	}
+
+	perReplicaPods := max(1, sw.PodCount/replicas)
+	out := make([]ScheduledWorkflow, 0, replicas)
+	for rIdx := 0; rIdx < replicas; rIdx++ {
+		cp := sw
+		cp.Seq = sw.Seq*1000 + rIdx
+		cp.PodCount = perReplicaPods
+		repManifest := deepCopyMap(sw.Manifest)
+		repSpec := asMap(repManifest["spec"])
+		if repSpec != nil {
+			for _, rawRJ := range asSlice(repSpec["replicatedJobs"]) {
+				if rj := asMap(rawRJ); rj != nil {
+					rj["replicas"] = 1
+				}
+			}
+		}
+		repMeta := ensureMap(repManifest, "metadata")
+		repLabels := ensureMap(repMeta, "labels")
+		repAnn := ensureMap(repMeta, "annotations")
+		baseName := asString(repMeta["name"])
+		if baseName == "" {
+			baseName = sw.Name
+		}
+		repName := fmt.Sprintf("%s-r%d", baseName, rIdx)
+		repMeta["name"] = repName
+		repLabels["leaderworkerset.sigs.k8s.io/name"] = sw.Name
+		repLabels["leaderworkerset.sigs.k8s.io/group-index"] = fmt.Sprintf("%d", rIdx)
+		maxLen := maxWorkflowNameLen(repManifest, "JobSet")
+		normalizeWorkflowName(repMeta, repAnn, maxLen)
+		cp.Name = fmt.Sprintf("%s-r%d", sw.Name, rIdx)
+		cp.Manifest = repManifest
+		out = append(out, cp)
+	}
+	return out
 }
 
 // ScaleActiveDeadlineSeconds scales Kubernetes activeDeadlineSeconds by 1/speedup

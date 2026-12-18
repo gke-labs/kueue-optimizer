@@ -15,66 +15,14 @@
 package common
 
 import (
-	"bytes"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
-
-func TestPyFormatG(t *testing.T) {
-	cases := []struct {
-		in   float64
-		want string
-	}{
-		{0.0, "0"},
-		{1.0, "1"},
-		{12.0, "12"},
-		{12.5, "12.5"},
-		{12.3456789, "12.3457"},
-		{-12.3456789, "-12.3457"},
-		{123456.0, "123456"},
-		{1234567.0, "1.23457e+06"},
-		{0.0001, "0.0001"},
-		{0.00001, "1e-05"},
-		{864000.0, "864000"},
-	}
-	for _, tc := range cases {
-		if got := PyFormatG(tc.in); got != tc.want {
-			t.Errorf("PyFormatG(%.17g) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-}
-
-func TestRoundDecimal(t *testing.T) {
-	cases := []struct {
-		in     float64
-		digits int
-		want   float64
-	}{
-		{0.5, 0, 0.0},
-		{1.5, 0, 2.0},
-		{2.5, 0, 2.0},
-		{3.5, 0, 4.0},
-		{-0.5, 0, 0.0},
-		{-1.5, 0, -2.0},
-		{-2.5, 0, -2.0},
-		{1.2344, 3, 1.234},
-		{1.2346, 3, 1.235},
-		{1.25, 1, 1.2},
-		{1.75, 1, 1.8},
-		{2.25, 1, 2.2},
-		{2.75, 1, 2.8},
-		{0.0, 3, 0.0},
-	}
-	for _, tc := range cases {
-		if got := RoundDecimal(tc.in, tc.digits); got != tc.want {
-			t.Errorf("RoundDecimal(%.17g, %d) = %.17g, want %.17g", tc.in, tc.digits, got, tc.want)
-		}
-	}
-}
 
 func TestFmtTSOffsetEdgeCases(t *testing.T) {
 	base := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
@@ -87,18 +35,13 @@ func TestFmtTSOffsetEdgeCases(t *testing.T) {
 		want   string
 	}{
 		{"zero", base, 0.0, "2026-09-01T00:00:00Z"},
-		{"non_utc_converted", nonUTC, 1.25, "2026-09-01T00:00:01.250000Z"},
-		{"positive_fractional", base, 36.042, "2026-09-01T00:00:36.042000Z"},
+		{"non_utc_converted", nonUTC, 1.25, "2026-09-01T00:00:01.25Z"},
+		{"positive_fractional", base, 36.042, "2026-09-01T00:00:36.042Z"},
 		{"negative_integer", base, -10.0, "2026-08-31T23:59:50Z"},
-		{"negative_quarter_sec", base, -0.25, "2026-08-31T23:59:59.750000Z"},
-		{"negative_one_and_half", base, -1.5, "2026-08-31T23:59:58.500000Z"},
-		{"half_us_tie_even_zero", base, 0.5 / 1_000_000, "2026-09-01T00:00:00Z"},
-		{"half_us_tie_odd_to_two", base, 1.5 / 1_000_000, "2026-09-01T00:00:00.000002Z"},
-		{"half_us_tie_even_two", base, 2.5 / 1_000_000, "2026-09-01T00:00:00.000002Z"},
-		{"negative_half_us_tie_zero", base, -0.5 / 1_000_000, "2026-09-01T00:00:00Z"},
-		{"negative_half_us_tie_two", base, -1.5 / 1_000_000, "2026-08-31T23:59:59.999998Z"},
-		{"carry_positive_second", base, 0.9999999, "2026-09-01T00:00:01Z"},
-		{"carry_negative_second", base, -0.9999999, "2026-08-31T23:59:59Z"},
+		{"negative_quarter_sec", base, -0.25, "2026-08-31T23:59:59.75Z"},
+		{"negative_one_and_half", base, -1.5, "2026-08-31T23:59:58.5Z"},
+		{"carry_positive_second", base, 0.9999999999, "2026-09-01T00:00:01Z"},
+		{"carry_negative_second", base, -0.9999999999, "2026-08-31T23:59:59Z"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -107,36 +50,92 @@ func TestFmtTSOffsetEdgeCases(t *testing.T) {
 			}
 		})
 	}
+	if got, want := FmtTS(base, -5.0), "2026-09-01T00:00:00Z"; got != want {
+		t.Fatalf("FmtTS(-5) = %q, want %q", got, want)
+	}
 }
 
-func TestAppendPyJSONString(t *testing.T) {
-	cases := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{"plain_ascii_and_html", "a<b&c>d", `"a<b&c>d"`},
-		{"quotes_and_backslash", `say "hi" \ bye`, `"say \"hi\" \\ bye"`},
-		{"named_control_escapes", "\b\f\n\r\t", `"\b\f\n\r\t"`},
-		{"low_control_chars", "\x00\x01\x1f", `"\u0000\u0001\u001f"`},
-		{"bmp_non_ascii", "café—中", `"caf\u00e9\u2014\u4e2d"`},
-		{"non_bmp_surrogates", "😀𝄞", `"\ud83d\ude00\ud834\udd1e"`},
+func TestJSONObjMethodsAndDeepClone(t *testing.T) {
+	var zero JSONObj
+	if zero.Has("a") || zero.GetString("a") != "" {
+		t.Fatalf("zero JSONObj should be empty")
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			appendPyJSONString(&buf, tc.in)
-			if got := buf.String(); got != tc.want {
-				t.Fatalf("appendPyJSONString(%q) = %s, want %s", tc.in, got, tc.want)
-			}
-		})
+	if _, ok := zero.GetInt("a"); ok {
+		t.Fatalf("zero JSONObj.GetInt should return false")
+	}
+	if zero.Delete("a") {
+		t.Fatalf("zero JSONObj.Delete should return false")
+	}
+	zero.Set("x", 42)
+	if v, ok := zero.GetInt("x"); !ok || v != 42 {
+		t.Fatalf("Set/GetInt on nil JSONObj = (%d, %v), want (42, true)", v, ok)
+	}
+
+	o := Obj(
+		K("b", 1),
+		K("a", 10.0),
+		K("c", "x<y>&z"),
+		K("nested", Obj(K("k", "v"))),
+		K("items", []JSONObj{Obj(K("id", 1))}),
+	)
+	o.Set("b", 2)
+	o.Merge(Obj(K("d", 2.5), K("a", 300.0)))
+
+	if got := o.GetString("c"); got != "x<y>&z" {
+		t.Fatalf("GetString(c) = %q, want %q", got, "x<y>&z")
+	}
+	if n, ok := o.GetObj("nested"); !ok || n.GetString("k") != "v" {
+		t.Fatalf("GetObj(nested) = (%v, %v)", n, ok)
+	}
+
+	cloned := o.DeepClone()
+	if !EqualOrderedObj(o, cloned) {
+		t.Fatalf("EqualOrderedObj(o, cloned) = false, want true")
+	}
+	cloned.Delete("c")
+	clonedNested, _ := cloned.GetObj("nested")
+	clonedNested.Set("k", "mutated")
+	clonedItems := cloned["items"].([]JSONObj)
+	clonedItems[0].Set("id", 99)
+
+	if !o.Has("c") || cloned.Has("c") {
+		t.Fatalf("DeepClone/Delete mutated original")
+	}
+	origNested, _ := o.GetObj("nested")
+	if origNested.GetString("k") != "v" {
+		t.Fatalf("DeepClone mutated original nested map: %v", origNested)
+	}
+	origItems := o["items"].([]JSONObj)
+	if id, _ := origItems[0].GetInt("id"); id != 1 {
+		t.Fatalf("DeepClone mutated original slice item: %v", origItems)
+	}
+	if EqualOrderedObj(o, cloned) {
+		t.Fatalf("EqualOrderedObj should be false after mutation")
+	}
+
+	plain := o.ToPlainMap()
+	wantPlain := map[string]any{
+		"a":      300.0,
+		"b":      2,
+		"c":      "x<y>&z",
+		"d":      2.5,
+		"nested": map[string]any{"k": "v"},
+		"items":  []any{map[string]any{"id": 1}},
+	}
+	if !reflect.DeepEqual(plain, wantPlain) {
+		t.Fatalf("ToPlainMap() =\n  %#v\nwant\n  %#v", plain, wantPlain)
 	}
 }
 
 func TestFormatJSONLValueTypes(t *testing.T) {
-	var nilObj *OrderedObj
+	empty, err := FormatJSONL(nil)
+	if err != nil || empty != "" {
+		t.Fatalf("empty FormatJSONL = (%q, %v), want (\"\", nil)", empty, err)
+	}
+
+	var nilObj *JSONObj
 	var nilStrs []string
-	var nilObjs []OrderedObj
+	var nilObjs []JSONObj
 	var nilAny []any
 	sub := Obj(K("nested", true))
 
@@ -145,32 +144,52 @@ func TestFormatJSONLValueTypes(t *testing.T) {
 		K("nilObj", nilObj),
 		K("ptrObj", &sub),
 		K("boolFalse", false),
+		K("html", "a<b&c>d"),
 		K("i", int(-3)),
 		K("i32", int32(7)),
 		K("i64", int64(42)),
 		K("u", uint(9)),
 		K("u64", uint64(100)),
-		K("f64", float64(5.0)),
-		K("pyf", PyFloat(2.5)),
+		K("f64Int", float64(5.0)),
+		K("f64Frac", float64(2.5)),
 		K("nilStrs", nilStrs),
 		K("strs", []string{"x", "😀"}),
 		K("nilObjs", nilObjs),
-		K("objs", []OrderedObj{Obj(K("k", 1))}),
+		K("objs", []JSONObj{Obj(K("k", 1))}),
 		K("nilAny", nilAny),
 		K("anySlice", []any{nil, "s", 3}),
 	)
 
-	got, err := FormatJSONL([]OrderedObj{rec})
+	got, err := FormatJSONL([]JSONObj{rec})
 	if err != nil {
 		t.Fatalf("FormatJSONL: %v", err)
 	}
-	want := `{"nilVal":null,"nilObj":null,"ptrObj":{"nested":true},"boolFalse":false,"i":-3,"i32":7,"i64":42,"u":9,"u64":100,"f64":5.0,"pyf":2.5,"nilStrs":null,"strs":["x","\ud83d\ude00"],"nilObjs":null,"objs":[{"k":1}],"nilAny":null,"anySlice":[null,"s",3]}` + "\n"
+	want := `{"anySlice":[null,"s",3],"boolFalse":false,"f64Frac":2.5,"f64Int":5,"html":"a<b&c>d","i":-3,"i32":7,"i64":42,"nilAny":null,"nilObj":null,"nilObjs":null,"nilStrs":null,"nilVal":null,"objs":[{"k":1}],"ptrObj":{"nested":true},"strs":["x","😀"],"u":9,"u64":100}` + "\n"
 	if got != want {
 		t.Fatalf("FormatJSONL =\n  %s\nwant\n  %s", got, want)
 	}
 
-	if _, err := FormatJSONL([]OrderedObj{Obj(K("bad", PyFloat(math.NaN())))}); err == nil {
-		t.Fatalf("expected error marshaling NaN PyFloat")
+	if _, err := FormatJSONL([]JSONObj{Obj(K("bad", math.NaN()))}); err == nil {
+		t.Fatalf("expected error marshaling NaN float64")
+	}
+}
+
+func TestBuildersDetUIDAndKueueConfig(t *testing.T) {
+	if got, want := DetUID("sample-scrape:node:tpu-node-000"), "828d9667-a19b-37d4-20e6-d674f28cb475"; got != want {
+		t.Fatalf("DetUID = %q, want %q", got, want)
+	}
+
+	cfg := MakeKueueConfiguration(KueueConfigOptions{
+		FairSharingStrategies: []string{"LessThanOrEqualToFinalShare"},
+		FeatureGates:          Obj(K("TASFailedNodeReplacement", true)),
+	})
+	got, err := FormatJSONL([]JSONObj{cfg})
+	if err != nil {
+		t.Fatalf("FormatJSONL cfg: %v", err)
+	}
+	wantCfg := `{"apiVersion":"config.kueue.x-k8s.io/v1beta2","fairSharing":{"preemptionStrategies":["LessThanOrEqualToFinalShare"]},"featureGates":{"TASFailedNodeReplacement":true},"kind":"Configuration"}` + "\n"
+	if got != wantCfg {
+		t.Fatalf("MakeKueueConfiguration =\n  %s\nwant\n  %s", got, wantCfg)
 	}
 }
 

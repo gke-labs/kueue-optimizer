@@ -61,28 +61,15 @@ func resolveAgentsMDForWarning(scenarioDir string) string {
 	return ""
 }
 
-// splitLinesPython mirrors Python str.splitlines() for UTF-8 Markdown files (handles \r\n, \n, \r).
-func splitLinesPython(text string) []string {
+// splitMarkdownLines splits UTF-8 Markdown text on \r\n, \n, or \r without retaining line endings.
+func splitMarkdownLines(text string) []string {
 	if text == "" {
 		return nil
 	}
-	var lines []string
-	start := 0
-	for i := 0; i < len(text); i++ {
-		switch text[i] {
-		case '\n':
-			lines = append(lines, text[start:i])
-			start = i + 1
-		case '\r':
-			lines = append(lines, text[start:i])
-			if i+1 < len(text) && text[i+1] == '\n' {
-				i++
-			}
-			start = i + 1
-		}
-	}
-	if start < len(text) {
-		lines = append(lines, text[start:])
+	normalized := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
 	}
 	return lines
 }
@@ -91,7 +78,7 @@ func splitLinesPython(text string) []string {
 // (markers included) from raw Markdown text, ignoring fenced or 4-space/tab-indented
 // code blocks, overwriting an unclosed earlier begin marker, and skipping empty bodies.
 func ExtractChamberLengthWarningFromText(raw string) string {
-	lines := splitLinesPython(raw)
+	lines := splitMarkdownLines(raw)
 	var fenceChar byte
 	fenceLen := 0
 	beginIdx := -1

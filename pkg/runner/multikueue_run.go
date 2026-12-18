@@ -245,7 +245,9 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 		ResourceProfile:     opts.ResourceProfile,
 		KueueImage:          opts.KueueImage,
 		KueueBuildDir:       opts.KueueBuildDir,
+		DeployDir:           opts.DeployDir,
 		RootDir:             opts.RootDir,
+		HostKubeconfigPath:  opts.HostKubeconfigPath,
 		ManagerOverrides: func(co *chamber.ChamberOptions) {
 			mgrCfg.ApplyToChamberOptions(co)
 		},
@@ -354,6 +356,7 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 			FiniteInitialWorkloadKeys: t0State.FiniteWorkloadKeys,
 			T0State:                   t0State,
 			Speedup:                   opts.Speedup,
+			EnableWatchCache:          true,
 			Out:                       out,
 			ErrOut:                    errOut,
 		})

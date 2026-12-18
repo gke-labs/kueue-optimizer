@@ -116,6 +116,7 @@ func writeJSONFile(path string, payload any, label string) error {
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", label, err)
 	}
+	rawJSON = append(rawJSON, '\n')
 	if err := os.WriteFile(path, rawJSON, 0o644); err != nil {
 		return fmt.Errorf("write %q: %w", path, err)
 	}
@@ -253,6 +254,10 @@ func TransformKueue(opts TransformKueueOptions) error {
 				delete(anns, "cert-manager.io/inject-ca-from")
 			}
 			spec := schema.EnsureMap(doc, "spec")
+			delete(spec, "insecureSkipTLSVerify")
+			if opts.CABundle != "" {
+				spec["caBundle"] = opts.CABundle
+			}
 			port := 9443
 			if schema.AsString(spec["group"]) == "visibility.kueue.x-k8s.io" {
 				port = 8082

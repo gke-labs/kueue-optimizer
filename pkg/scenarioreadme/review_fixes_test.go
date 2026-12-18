@@ -16,90 +16,12 @@ package scenarioreadme
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
-
-func TestPyStrFloatFormattingParity(t *testing.T) {
-	negZero := math.Copysign(0, -1)
-	cases := []struct {
-		name string
-		in   any
-		want string
-	}{
-		{"zero", 0.0, "0.0"},
-		{"neg_zero", negZero, "-0.0"},
-		{"one", 1.0, "1.0"},
-		{"neg_one", -1.0, "-1.0"},
-		{"eight", 8.0, "8.0"},
-		{"hundred", 100.0, "100.0"},
-		{"half", 1.5, "1.5"},
-		{"1e12", 1e12, "1000000000000.0"},
-		{"1e15", 1e15, "1000000000000000.0"},
-		{"below_1e16", 9999999999999998.0, "9999999999999998.0"},
-		{"1e16", 1e16, "1e+16"},
-		{"neg_1e16", -1e16, "-1e+16"},
-		{"1.5e16", 1.5e16, "1.5e+16"},
-		{"1e-4", 1e-4, "0.0001"},
-		{"below_1e-4", math.Nextafter(1e-4, 0), "9.999999999999999e-05"},
-		{"1e-5", 1e-5, "1e-05"},
-		{"neg_1e-5", -1e-5, "-1e-05"},
-		{"1.23e-5", 1.23e-5, "1.23e-05"},
-		{"nan", math.NaN(), "nan"},
-		{"pos_inf", math.Inf(1), "inf"},
-		{"neg_inf", math.Inf(-1), "-inf"},
-		{"float32", float32(4.0), "4.0"},
-		{"pyfloat", schema.PyFloat(8.0), "8.0"},
-		{"json_number_big", json.Number("12345678901234567890"), "12345678901234567890"},
-		{"nil", nil, "None"},
-		{"true", true, "True"},
-		{"false", false, "False"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := pyStr(tc.in); got != tc.want {
-				t.Errorf("pyStr(%#v) = %q, want %q", tc.in, got, tc.want)
-			}
-		})
-	}
-
-	// End-to-end README rendering with float borrowingLimit, lendingLimit, and node capacity.
-	t0 := "2026-08-01T00:00:00Z"
-	scDir := filepath.Join(t.TempDir(), "float-limits")
-	if err := os.MkdirAll(scDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	rawInfra := strings.Join([]string{
-		`{"timestamp":"` + t0 + `","eventType":"New","payload":{"apiVersion":"v1","kind":"Node","metadata":{"name":"n-0","labels":{"kubernetes.io/hostname":"n-0"}},"status":{"capacity":{"cpu":"16","memory":"64Gi","pods":"110","google.com/tpu":4.0},"allocatable":{"cpu":"16","memory":"64Gi","pods":"110","google.com/tpu":4.0}}}}`,
-		`{"timestamp":"` + t0 + `","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"ClusterQueue","metadata":{"name":"cq-float"},"spec":{"resourceGroups":[{"coveredResources":["cpu","google.com/tpu"],"flavors":[{"name":"f1","resources":[{"name":"cpu","nominalQuota":"16","lendingLimit":1000000000000.0},{"name":"google.com/tpu","nominalQuota":"4","borrowingLimit":8.0}]}]}]}}}`,
-	}, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(scDir, "infra.json"), []byte(rawInfra), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	writeJSONL(t, filepath.Join(scDir, "workflows.json"), nil)
-	writeJSONL(t, filepath.Join(scDir, "execution-time.json"), nil)
-
-	md, err := GenerateReadmeForScenario(scDir)
-	if err != nil {
-		t.Fatalf("GenerateReadmeForScenario: %v", err)
-	}
-	for _, want := range []string{
-		"borrow: `google.com/tpu=8.0`",
-		"lend: `cpu=1000000000000.0`",
-		"| 4.0 |",
-	} {
-		if !strings.Contains(md, want) {
-			t.Errorf("README missing Python-formatted float %q", want)
-		}
-	}
-}
 
 func TestTestrunnerLabelAndCustomCmdHeadings(t *testing.T) {
 	labelCases := []struct {
@@ -141,7 +63,7 @@ func TestTestrunnerLabelAndCustomCmdHeadings(t *testing.T) {
 			"timestamp": t1, "eventType": "New", "workloadState": "NotAdmitted",
 			"payload": map[string]any{
 				"objectKind": "Job", "name": "j1", "namespace": "team-a", "localQueueName": "lq",
-				"object": makeTestJob("j1", "team-a", "lq", "4", "8Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "60"}),
+				"object": makeTestJob("j1", "team-a", "lq", "4", "8Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "1800"}),
 			},
 		},
 	})
@@ -348,6 +270,259 @@ func TestDeterministicCohortNominalQuotaSummation(t *testing.T) {
 		got := RenderScenarioReadme(a, RenderOptions{})
 		if got != first {
 			t.Fatalf("non-deterministic README render on iteration %d:\n%s", i, firstLineDiff(got, first))
+		}
+	}
+}
+
+func TestSystemNamespacesAndLabelSelectorMatching(t *testing.T) {
+	// Default unmanaged namespaces must match schema.Contract.SystemNamespacesWithoutDefault().
+	for _, sysNS := range []string{"kube-system", "kube-public", "kube-node-lease", "kueue-system", "jobset-system", "infra-pods"} {
+		if isNamespaceKueueManaged(sysNS, nil, nil) {
+			t.Errorf("system namespace %q should be unmanaged by default", sysNS)
+		}
+	}
+	for _, userNS := range []string{"default", "team-a"} {
+		if !isNamespaceKueueManaged(userNS, nil, nil) {
+			t.Errorf("user namespace %q should be managed by default", userNS)
+		}
+	}
+
+	nsLabels := map[string]string{
+		"kubernetes.io/metadata.name": "team-a",
+		"env":                         "prod",
+		"tier":                        "gold",
+	}
+	cases := []struct {
+		name string
+		sel  map[string]any
+		want bool
+	}{
+		{"empty_matches_all", map[string]any{}, true},
+		{"matchLabels_hit", map[string]any{"matchLabels": map[string]any{"env": "prod"}}, true},
+		{"matchLabels_miss", map[string]any{"matchLabels": map[string]any{"env": "dev"}}, false},
+		{"expr_In_hit", map[string]any{"matchExpressions": []any{map[string]any{"key": "tier", "operator": "In", "values": []any{"gold", "silver"}}}}, true},
+		{"expr_NotIn_miss", map[string]any{"matchExpressions": []any{map[string]any{"key": "env", "operator": "NotIn", "values": []any{"prod"}}}}, false},
+		{"expr_Exists_hit", map[string]any{"matchExpressions": []any{map[string]any{"key": "tier", "operator": "Exists"}}}, true},
+		{"expr_DoesNotExist_hit", map[string]any{"matchExpressions": []any{map[string]any{"key": "exclude", "operator": "DoesNotExist"}}}, true},
+		{"invalid_operator_fails_closed", map[string]any{"matchExpressions": []any{map[string]any{"key": "env", "operator": "BogusOp", "values": []any{"prod"}}}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := matchesLabelSelector(nsLabels, tc.sel); got != tc.want {
+				t.Errorf("matchesLabelSelector(%v) = %v, want %v", tc.sel, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildTargetWindowPlanNoSlowMotionAndP90Drain(t *testing.T) {
+	// 1. Short scenario (T100 = 120s < 300s): never recommend slow-motion (--speedup < 1.0).
+	shortA := &ScenarioAnalysis{
+		ClusterCap:         map[string]float64{"cpu": 10},
+		PrimarySatResource: "cpu",
+		PrimarySatLabel:    "`cpu`",
+		TestLengthSec:      60,
+		UnadmittedWFs: []*ParsedWorkload{
+			{Kind: "Job", TotalRequests: map[string]float64{"cpu": 10}, DurationSec: 120, FoundDuration: true},
+		},
+	}
+	if p := shortA.BuildTargetWindowPlan(300.0, "5m"); p != nil {
+		t.Errorf("expected nil 5m plan for T100=120s, got %+v", p)
+	}
+	if p := shortA.BuildTargetWindowPlan(600.0, "10m"); p != nil {
+		t.Errorf("expected nil 10m plan for T100=120s, got %+v", p)
+	}
+
+	// 2. Medium scenario (T100 = 450s): 5m plan >= 1.0x succeeds, 10m plan returns nil.
+	medA := &ScenarioAnalysis{
+		ClusterCap:         map[string]float64{"cpu": 10},
+		PrimarySatResource: "cpu",
+		PrimarySatLabel:    "`cpu`",
+		TestLengthSec:      100,
+		UnadmittedWFs: []*ParsedWorkload{
+			{Kind: "Job", TotalRequests: map[string]float64{"cpu": 10}, DurationSec: 450, FoundDuration: true},
+		},
+	}
+	p5 := medA.BuildTargetWindowPlan(300.0, "5m")
+	if p5 == nil || p5.SpeedupStr != "1.500" {
+		t.Fatalf("expected 5m plan with speedup 1.500, got %+v", p5)
+	}
+	if p10 := medA.BuildTargetWindowPlan(600.0, "10m"); p10 != nil {
+		t.Errorf("expected nil 10m plan for T100=450s, got %+v", p10)
+	}
+
+	// 3. Heavy-tail durations with compArrivalSec > targetSec: fullDrainSec must use P90, not P50.
+	// 9 jobs at 10s + 1 job at 1000s (each 10 CPU on 10 CPU cluster):
+	// T100 = 1090s, targetSec = 300s -> speedup = 1090/300 = 3.6333...
+	// TestLengthSec = 3000s -> compArrivalSec = 3000 / 3.6333 = 825.688s (> 300s).
+	// P50 = 10s -> compP50 = 2.75s -> ceil(828.44) = 829s.
+	// P90 = 109s (linear interp at pos=0.9*9=8.1 -> 10 + 0.1*990 = 109s) -> compP90 = 30.0s -> ceil(855.69) = 856s.
+	wfs := make([]*ParsedWorkload, 0, 10)
+	for i := range 9 {
+		wfs = append(wfs, &ParsedWorkload{
+			Name: fmt.Sprintf("short-%d", i), Kind: "Job",
+			TotalRequests: map[string]float64{"cpu": 10}, DurationSec: 10, FoundDuration: true,
+		})
+	}
+	wfs = append(wfs, &ParsedWorkload{
+		Name: "tail", Kind: "Job",
+		TotalRequests: map[string]float64{"cpu": 10}, DurationSec: 1000, FoundDuration: true,
+	})
+	tailA := &ScenarioAnalysis{
+		ClusterCap:         map[string]float64{"cpu": 10},
+		PrimarySatResource: "cpu",
+		PrimarySatLabel:    "`cpu`",
+		TestLengthSec:      3000,
+		UnadmittedWFs:      wfs,
+	}
+	pTail := tailA.BuildTargetWindowPlan(300.0, "5m")
+	if pTail == nil {
+		t.Fatal("expected non-nil 5m plan for heavy-tail scenario")
+	}
+	if !strings.Contains(pTail.Note, "--duration 856s") {
+		t.Errorf("expected P90-based fullDrainSec (--duration 856s), got note: %s", pTail.Note)
+	}
+}
+
+func TestExtractRGTotalsMultiFlavorLimitsNoOverwrite(t *testing.T) {
+	// Single-flavor CQ keeps plain value without flavor prefix.
+	single := ExtractRGTotals(map[string]any{
+		"resourceGroups": []any{map[string]any{
+			"flavors": []any{map[string]any{
+				"name": "f1",
+				"resources": []any{
+					map[string]any{"name": "cpu", "nominalQuota": "16", "borrowingLimit": "8", "lendingLimit": "4"},
+				},
+			}},
+		}},
+	})
+	if single.BorrowLimits["cpu"] != "8" || single.LendLimits["cpu"] != "4" {
+		t.Fatalf("unexpected single-flavor limits: borrow=%v lend=%v", single.BorrowLimits, single.LendLimits)
+	}
+
+	// Multi-flavor CQ preserves per-flavor limits instead of overwriting previous flavor.
+	multi := ExtractRGTotals(map[string]any{
+		"resourceGroups": []any{map[string]any{
+			"flavors": []any{
+				map[string]any{
+					"name": "flavor-a",
+					"resources": []any{
+						map[string]any{"name": "cpu", "nominalQuota": "16", "borrowingLimit": "10", "lendingLimit": "5"},
+						map[string]any{"name": "google.com/tpu", "nominalQuota": "4", "borrowingLimit": "2"},
+					},
+				},
+				map[string]any{
+					"name": "flavor-b",
+					"resources": []any{
+						map[string]any{"name": "cpu", "nominalQuota": "32", "borrowingLimit": "20", "lendingLimit": "15"},
+						map[string]any{"name": "google.com/tpu", "nominalQuota": "8"},
+					},
+				},
+			},
+		}},
+	})
+	if got := multi.BorrowLimits["cpu"]; got != "flavor-a:10, flavor-b:20" {
+		t.Errorf("multi-flavor cpu BorrowLimits = %q, want %q", got, "flavor-a:10, flavor-b:20")
+	}
+	if got := multi.LendLimits["cpu"]; got != "flavor-a:5, flavor-b:15" {
+		t.Errorf("multi-flavor cpu LendLimits = %q, want %q", got, "flavor-a:5, flavor-b:15")
+	}
+	if got := multi.BorrowLimits["google.com/tpu"]; got != "flavor-a:2" {
+		t.Errorf("multi-flavor partial tpu BorrowLimits = %q, want %q", got, "flavor-a:2")
+	}
+}
+
+func TestArrivalRateFencepostSinglePriorityAndSubSecondHistogram(t *testing.T) {
+	t0 := "2026-08-01T00:00:00Z"
+	t1 := "2026-08-01T00:01:00Z"
+
+	// 1. Two arrivals 60s apart, single priority -> (2-1)/60s = 1.00/min (60.0/hr), and ONLY 1 duration histogram.
+	scFence := filepath.Join(t.TempDir(), "fencepost")
+	if err := os.MkdirAll(scFence, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeJSONL(t, filepath.Join(scFence, "infra.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "payload": makeTestNode("n-0", "8", "32Gi", "110", nil, nil)},
+	})
+	writeJSONL(t, filepath.Join(scFence, "workflows.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{
+			"objectKind": "Job", "name": "j1", "namespace": "team-a", "localQueueName": "lq",
+			"object": makeTestJob("j1", "team-a", "lq", "4", "8Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "60"}),
+		}},
+		{"timestamp": t1, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{
+			"objectKind": "Job", "name": "j2", "namespace": "team-a", "localQueueName": "lq",
+			"object": makeTestJob("j2", "team-a", "lq", "4", "8Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "60"}),
+		}},
+	})
+	writeJSONL(t, filepath.Join(scFence, "execution-time.json"), nil)
+
+	mdFence, err := GenerateReadmeForScenario(scFence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mdFence, "**1.00 workloads/min** (**60.0 workloads/hour**)") {
+		t.Errorf("expected fencepost-corrected arrival rate 1.00/min (60.0/hr):\n%s", mdFence)
+	}
+	if strings.Contains(mdFence, "#### Per-Priority Duration Histograms") {
+		t.Errorf("single priority class must not duplicate duration histogram")
+	}
+	if strings.Contains(mdFence, "--speedup 0.") {
+		t.Errorf("short scenario must not recommend slow-motion --speedup < 1.0")
+	}
+
+	// 2. Sub-second burst (0.3s span): skip arrival rate AND skip degenerate arrival histogram bins.
+	burstH := RenderTimelineArrivalHistogram([]float64{0.0, 0.1, 0.2, 0.3}, 0.3, 12, 32)
+	if !strings.Contains(burstH, "sub-second burst") || strings.Contains(burstH, "0.1s -") {
+		t.Errorf("expected sub-second burst summary without duplicate bins, got:\n%s", burstH)
+	}
+
+	// 3. 1.0s span with 12 buckets uses 2-decimal precision so no [x - x] duplicate endpoints appear.
+	oneSecH := RenderTimelineArrivalHistogram([]float64{0.0, 0.5, 1.0}, 1.0, 12, 32)
+	for _, line := range strings.Split(oneSecH, "\n") {
+		if strings.Contains(line, "[") && strings.Contains(line, " - ") {
+			start := strings.Index(line, "[")
+			end := strings.Index(line, "]")
+			if start >= 0 && end > start {
+				lo, hi, ok := strings.Cut(line[start+1:end], " - ")
+				if ok && strings.TrimSpace(lo) == strings.TrimSpace(hi) {
+					t.Errorf("found degenerate equal bin endpoints in %q", line)
+				}
+			}
+		}
+	}
+
+	// 4. Two priority classes must emit BOTH aggregated and per-priority duration histograms.
+	scMultiP := filepath.Join(t.TempDir(), "multi-prio")
+	if err := os.MkdirAll(scMultiP, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeJSONL(t, filepath.Join(scMultiP, "infra.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "payload": makeTestNode("n-0", "8", "32Gi", "110", nil, nil)},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "WorkloadPriorityClass", "metadata": map[string]any{"name": "high"}, "value": 100}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "WorkloadPriorityClass", "metadata": map[string]any{"name": "low"}, "value": 10}},
+	})
+	jHigh := makeTestJob("j-hi", "team-a", "lq", "2", "4Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "30"})
+	jHigh["metadata"].(map[string]any)["labels"].(map[string]any)["kueue.x-k8s.io/priority-class"] = "high"
+	jLow := makeTestJob("j-lo", "team-a", "lq", "2", "4Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "90"})
+	jLow["metadata"].(map[string]any)["labels"].(map[string]any)["kueue.x-k8s.io/priority-class"] = "low"
+	writeJSONL(t, filepath.Join(scMultiP, "workflows.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Job", "name": "j-hi", "namespace": "team-a", "localQueueName": "lq", "object": jHigh}},
+		{"timestamp": t1, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Job", "name": "j-lo", "namespace": "team-a", "localQueueName": "lq", "object": jLow}},
+	})
+	writeJSONL(t, filepath.Join(scMultiP, "execution-time.json"), nil)
+
+	mdMultiP, err := GenerateReadmeForScenario(scMultiP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"#### Aggregated Duration Histogram (All Unadmitted Workloads)",
+		"#### Per-Priority Duration Histograms",
+		"Priority: high (value=100)",
+		"Priority: low (value=10)",
+	} {
+		if !strings.Contains(mdMultiP, want) {
+			t.Errorf("multi-priority README missing %q", want)
 		}
 	}
 }

@@ -19,6 +19,10 @@ import (
 	"math"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -29,18 +33,18 @@ func addScaledResSec(effResSec, fullResSec, res map[string]float64, dEff, dFull,
 	}
 }
 
-// ClassifyWorkloadForSaturation classifies one Kueue Workload and computes its per-PodSet
-// effective and full-duration resource-seconds over [startEpoch, endEpoch].
-func ClassifyWorkloadForSaturation(
-	wl map[string]any,
-	assocPods []map[string]any,
+func classifyTypedWorkloadForSaturation(
+	wl *kueuev1beta2.Workload,
+	assocPods []*corev1.Pod,
 	startEpoch, endEpoch float64,
 ) WorkloadSaturationClassification {
-	meta := schema.AsMap(wl["metadata"])
+	if wl == nil {
+		return WorkloadSaturationClassification{Outcome: "out_of_window"}
+	}
 	pods := assocPods
 	evalEndWithTol := endEpoch + 2.0
 
-	psSlices := ExtractWorkloadPodSetSlices(wl, pods)
+	psSlices := extractTypedWorkloadPodSetSlices(wl, pods)
 	wlPodCount := 0
 	for _, s := range psSlices {
 		wlPodCount += s.PodCount
@@ -49,50 +53,54 @@ func ClassifyWorkloadForSaturation(
 		return WorkloadSaturationClassification{Outcome: "out_of_window", PodCount: wlPodCount}
 	}
 
-	podPhases := make([]string, len(pods))
 	hasFailedPods := false
 	hasPendingPods := false
 	succeededPods := 0
 	activePodCnt := 0
-	for i, p := range pods {
-		ph := schema.AnyToString(schema.AsMap(p["status"])["phase"])
-		podPhases[i] = ph
-		switch ph {
-		case "Failed":
+	for _, p := range pods {
+		if p == nil {
+			continue
+		}
+		switch p.Status.Phase {
+		case corev1.PodFailed:
 			hasFailedPods = true
-		case "Pending":
+		case corev1.PodPending:
 			hasPendingPods = true
-		case "Succeeded":
+		case corev1.PodSucceeded:
 			succeededPods++
 			activePodCnt++
-		case "Running":
+		case corev1.PodRunning:
 			activePodCnt++
 		}
 	}
-	allPodsSucceeded := len(podPhases) > 0 && succeededPods == len(podPhases)
+	allPodsSucceeded := len(pods) > 0 && succeededPods == len(pods)
 	isSinglePS := len(psSlices) == 1
-	var podsByPS map[string][]map[string]any
+	var podsByPS map[string][]*corev1.Pod
 	ensurePodsByPS := func() {
 		if len(pods) > 0 && !isSinglePS && podsByPS == nil {
-			podsByPS = partitionPodsByPodSet(pods, psSlices)
+			podsByPS = partitionTypedPodsByPodSet(pods, psSlices)
 		}
 	}
-	psPodsFor := func(psName string) []map[string]any {
+	psPodsFor := func(psName string) []*corev1.Pod {
 		if isSinglePS {
 			return pods
 		}
 		return podsByPS[psName]
 	}
 
-	st := schema.AsMap(wl["status"])
-	cFinished := schema.GetCondition(wl, "Finished")
-	cAdmitted := schema.GetCondition(wl, "Admitted")
-	cQuota := schema.GetCondition(wl, "QuotaReserved")
-	cEvicted := schema.GetCondition(wl, "Evicted")
+	conds := wl.Status.Conditions
+	cFinished := getTypedCondition(conds, "Finished")
+	cAdmitted := getTypedCondition(conds, "Admitted")
+	cQuota := getTypedCondition(conds, "QuotaReserved")
+	cEvicted := getTypedCondition(conds, "Evicted")
 
-	isFinishedTrue := schema.HasConditionTrue(wl, "Finished")
-	finReason := strings.ToLower(schema.AnyToString(cFinished["reason"]))
-	finMsg := strings.ToLower(schema.AnyToString(cFinished["message"]))
+	isFinishedTrue := cFinished != nil && cFinished.Status == metav1.ConditionTrue
+	finReason := ""
+	finMsg := ""
+	if cFinished != nil {
+		finReason = strings.ToLower(cFinished.Reason)
+		finMsg = strings.ToLower(cFinished.Message)
+	}
 	isFailedFinish := IsFailedFinishCondition(finReason, finMsg)
 
 	hasSuccessMsg := false
@@ -106,49 +114,44 @@ func ClassifyWorkloadForSaturation(
 		(succeededFinishReasons[finReason] || (finReason == "jobfinished" && (hasSuccessMsg || allPodsSucceeded)))
 	if !isSucceededFinish && isFinishedTrue && !isFailedFinish && finReason == "jobfinished" && hasFailedPods && succeededPods >= 1 {
 		ensurePodsByPS()
-		if allPodSetsRecovered(psSlices, pods, podsByPS) {
+		if allTypedPodSetsRecovered(psSlices, pods, podsByPS) {
 			isSucceededFinish = true
 		}
 	}
 
-	isEvictedTrue := schema.HasConditionTrue(wl, "Evicted")
-	isPreemptedTrue := schema.HasConditionTrue(wl, "Preempted")
-	isAdmittedTrue := schema.HasConditionTrue(wl, "Admitted")
-	requeueCnt, _ := asIntVal(schema.AsMap(st["requeueState"])["count"])
+	isEvictedTrue := cEvicted != nil && cEvicted.Status == metav1.ConditionTrue
+	isPreemptedTrue := hasTypedConditionTrue(conds, "Preempted")
+	isAdmittedTrue := cAdmitted != nil && cAdmitted.Status == metav1.ConditionTrue
+	requeueCnt := 0
+	if wl.Status.RequeueState != nil && wl.Status.RequeueState.Count != nil {
+		requeueCnt = int(*wl.Status.RequeueState.Count)
+	}
 
 	var tAdmit float64
 	if isAdmittedTrue {
-		if t, ok := parseRFC3339Opt(cAdmitted["lastTransitionTime"]); ok {
+		if t, ok := timeToEpoch(cAdmitted.LastTransitionTime.Time); ok {
 			tAdmit = t
 		} else {
-			tAdmit = resolveFallbackAdmitEpoch(pods, podPhases, cQuota, true, meta, startEpoch)
+			tAdmit = resolveTypedFallbackAdmitEpoch(pods, cQuota, true, wl, startEpoch)
 		}
 	} else {
-		tAdmit = resolveFallbackAdmitEpoch(pods, podPhases, cQuota, false, meta, startEpoch)
+		tAdmit = resolveTypedFallbackAdmitEpoch(pods, cQuota, false, wl, startEpoch)
 	}
-	if requeueCnt > 0 {
-		if tEv, ok := parseRFC3339Opt(cEvicted["lastTransitionTime"]); ok && tEv > tAdmit {
+	if requeueCnt > 0 && cEvicted != nil {
+		if tEv, ok := timeToEpoch(cEvicted.LastTransitionTime.Time); ok && tEv > tAdmit {
 			tAdmit = tEv
 		}
 	}
 
 	tFinish := endEpoch
-	if t, ok := parseRFC3339Opt(cFinished["lastTransitionTime"]); ok {
-		tFinish = t
+	if cFinished != nil {
+		if t, ok := timeToEpoch(cFinished.LastTransitionTime.Time); ok {
+			tFinish = t
+		} else if allPodsSucceeded {
+			tFinish = resolveTypedPodsFinishEpoch(pods, endEpoch)
+		}
 	} else if allPodsSucceeded {
-		var maxPodFin float64
-		hasPodFin := false
-		for _, p := range pods {
-			if tf, ok := podTerminatedFinishEpoch(p); ok {
-				if !hasPodFin || tf > maxPodFin {
-					maxPodFin = tf
-					hasPodFin = true
-				}
-			}
-		}
-		if hasPodFin {
-			tFinish = maxPodFin
-		}
+		tFinish = resolveTypedPodsFinishEpoch(pods, endEpoch)
 	}
 
 	if isFinishedTrue && (tFinish <= startEpoch || tAdmit >= endEpoch) {
@@ -158,7 +161,7 @@ func ClassifyWorkloadForSaturation(
 	allPodsRecovered := false
 	if !isFinishedTrue && allPodsSucceeded && !isEvictedTrue && !isPreemptedTrue && !isFailedFinish && tFinish <= evalEndWithTol {
 		ensurePodsByPS()
-		allPodsRecovered = allPodSetsRecovered(psSlices, pods, podsByPS)
+		allPodsRecovered = allTypedPodSetsRecovered(psSlices, pods, podsByPS)
 	}
 
 	// Case 1: Fully completed (succeeded) during the evaluation window.
@@ -175,7 +178,7 @@ func ClassifyWorkloadForSaturation(
 		effResSec := make(map[string]float64)
 		fullResSec := make(map[string]float64)
 		ensurePodsByPS()
-		hasMatches := isSinglePS || hasAnyMappedPods(podsByPS)
+		hasMatches := isSinglePS || hasAnyMappedTypedPods(podsByPS)
 		unmatchedSuccScale := 1.0
 		if len(pods) > 0 && !hasMatches && hasFailedPods && wlPodCount > 0 {
 			unmatchedSuccScale = math.Min(1.0, float64(succeededPods)/float64(wlPodCount))
@@ -186,13 +189,13 @@ func ClassifyWorkloadForSaturation(
 			}
 			psPods := psPodsFor(ps.Name)
 			needPerPod := false
-			var distinctSucc []map[string]any
+			var distinctSucc []*corev1.Pod
 			if ps.PodCount > 0 && len(pods) > 0 && hasMatches && (hasFailedPods || len(psPods) > ps.PodCount) {
-				distinctSucc = distinctPodSetPods(psPods, ps.Name, true, phaseSucceededOnly)
+				distinctSucc = distinctTypedPodSetPods(psPods, ps.Name, true, phaseSucceededOnly)
 				needPerPod = hasFailedPods || len(distinctSucc) > ps.PodCount
 			}
 			if needPerPod {
-				creditPodSetPerPod(ps, distinctSucc, tAdmit, requeueCnt, startEpoch, endEpoch, tFinish, effResSec, fullResSec)
+				creditTypedPodSetPerPod(ps, distinctSucc, tAdmit, requeueCnt, startEpoch, endEpoch, tFinish, effResSec, fullResSec)
 			} else {
 				psCfgDur := ps.CfgDurSec
 				if len(pods) == 0 && psCfgDur != nil && *psCfgDur > 0.0 && ps.RequestedPodCount != nil && *ps.RequestedPodCount > ps.PodCount && ps.PodCount > 0 {
@@ -217,7 +220,7 @@ func ClassifyWorkloadForSaturation(
 	}
 
 	// Case 2: Actively running uninterrupted at endEpoch.
-	hasActivePods := len(podPhases) == 0 || activePodCnt > 0
+	hasActivePods := len(pods) == 0 || activePodCnt > 0
 	if isAdmittedTrue &&
 		!isEvictedTrue &&
 		!isPreemptedTrue &&
@@ -228,7 +231,7 @@ func ClassifyWorkloadForSaturation(
 		effResSec := make(map[string]float64)
 		fullResSec := make(map[string]float64)
 		ensurePodsByPS()
-		hasMatches := isSinglePS || hasAnyMappedPods(podsByPS)
+		hasMatches := isSinglePS || hasAnyMappedTypedPods(podsByPS)
 		unmatchedActiveScale := 1.0
 		if len(pods) > 0 && !hasMatches && wlPodCount > 0 {
 			unmatchedActiveScale = math.Min(1.0, float64(activePodCnt)/float64(wlPodCount))
@@ -238,18 +241,21 @@ func ClassifyWorkloadForSaturation(
 				continue
 			}
 			psPods := psPodsFor(ps.Name)
-			var distinctActive []map[string]any
+			var distinctActive []*corev1.Pod
 			if ps.PodCount > 0 && len(pods) > 0 && hasMatches {
-				distinctActive = distinctPodSetPods(psPods, ps.Name, true, phaseRunningOrSucceeded)
+				distinctActive = distinctTypedPodSetPods(psPods, ps.Name, true, phaseRunningOrSucceeded)
 			}
 			onlyStalePreRequeue := false
 			if requeueCnt > 0 && !hasFailedPods && !hasPendingPods && len(distinctActive) > 0 && len(distinctActive) < ps.PodCount {
 				onlyStalePreRequeue = true
 				for _, p := range distinctActive {
-					pStatus := schema.AsMap(p["status"])
-					rs, ok := parseRFC3339Opt(pStatus["startTime"])
+					var rs float64
+					ok := false
+					if p.Status.StartTime != nil {
+						rs, ok = timeToEpoch(p.Status.StartTime.Time)
+					}
 					if !ok {
-						rs, ok = podContainerStartEpoch(pStatus)
+						rs, ok = podContainerStartEpochTyped(p)
 					}
 					if !ok || rs >= tAdmit {
 						onlyStalePreRequeue = false
@@ -258,7 +264,7 @@ func ClassifyWorkloadForSaturation(
 				}
 			}
 			if ps.PodCount > 0 && len(pods) > 0 && hasMatches && !onlyStalePreRequeue {
-				creditPodSetPerPod(ps, distinctActive, tAdmit, requeueCnt, startEpoch, endEpoch, endEpoch, effResSec, fullResSec)
+				creditTypedPodSetPerPod(ps, distinctActive, tAdmit, requeueCnt, startEpoch, endEpoch, endEpoch, effResSec, fullResSec)
 			} else {
 				dEff, dFull := RunningEffectiveDuration(tAdmit, startEpoch, endEpoch, ps.CfgDurSec)
 				addScaledResSec(effResSec, fullResSec, ps.Resources, dEff, dFull, unmatchedActiveScale)
@@ -273,7 +279,7 @@ func ClassifyWorkloadForSaturation(
 	}
 
 	// Case 3: Excluded (interrupted) vs admitted-with-pending-pods vs unadmitted.
-	wasInterrupted := isEvictedTrue || isPreemptedTrue || isFailedFinish || hasFailedPods || requeueCnt > 0 || isResubmittedT0Preemption(wl, meta)
+	wasInterrupted := isEvictedTrue || isPreemptedTrue || isFailedFinish || hasFailedPods || requeueCnt > 0 || isResubmittedT0PreemptionTyped(wl)
 	outcome := "pending"
 	if wasInterrupted {
 		outcome = "excluded_interrupted"
@@ -283,21 +289,47 @@ func ClassifyWorkloadForSaturation(
 	return WorkloadSaturationClassification{Outcome: outcome, PodCount: wlPodCount}
 }
 
-func resolveFallbackAdmitEpoch(
-	pods []map[string]any,
-	podPhases []string,
-	cQuota map[string]any,
+// ClassifyWorkloadForSaturation classifies one Kueue Workload and computes its per-PodSet
+// effective and full-duration resource-seconds over [startEpoch, endEpoch].
+func ClassifyWorkloadForSaturation(
+	wl map[string]any,
+	assocPods []map[string]any,
+	startEpoch, endEpoch float64,
+) WorkloadSaturationClassification {
+	return classifyTypedWorkloadForSaturation(decodeTypedWorkload(wl), decodeTypedPodSlice(assocPods), startEpoch, endEpoch)
+}
+
+func resolveTypedPodsFinishEpoch(pods []*corev1.Pod, fallback float64) float64 {
+	var maxPodFin float64
+	hasPodFin := false
+	for _, p := range pods {
+		if tf, ok := podTerminatedFinishEpochTyped(p); ok {
+			if !hasPodFin || tf > maxPodFin {
+				maxPodFin = tf
+				hasPodFin = true
+			}
+		}
+	}
+	if hasPodFin {
+		return maxPodFin
+	}
+	return fallback
+}
+
+func resolveTypedFallbackAdmitEpoch(
+	pods []*corev1.Pod,
+	cQuota *metav1.Condition,
 	isAdmittedTrue bool,
-	meta map[string]any,
+	wl *kueuev1beta2.Workload,
 	startEpoch float64,
 ) float64 {
 	var minPodStart float64
 	hasPodStart := false
-	for i, p := range pods {
-		if podPhases[i] == "Failed" {
+	for _, p := range pods {
+		if p == nil || p.Status.Phase == corev1.PodFailed || p.Status.StartTime == nil {
 			continue
 		}
-		if t, ok := parseRFC3339Opt(schema.AsMap(p["status"])["startTime"]); ok {
+		if t, ok := timeToEpoch(p.Status.StartTime.Time); ok {
 			if !hasPodStart || t < minPodStart {
 				minPodStart = t
 				hasPodStart = true
@@ -307,58 +339,56 @@ func resolveFallbackAdmitEpoch(
 	if hasPodStart {
 		return minPodStart
 	}
-	if isAdmittedTrue {
-		if t, ok := parseRFC3339Opt(cQuota["lastTransitionTime"]); ok {
+	if isAdmittedTrue && cQuota != nil {
+		if t, ok := timeToEpoch(cQuota.LastTransitionTime.Time); ok {
 			return t
 		}
 	}
-	if t, ok := parseRFC3339Opt(meta["creationTimestamp"]); ok {
-		return t
+	if wl != nil {
+		if t, ok := timeToEpoch(wl.CreationTimestamp.Time); ok {
+			return t
+		}
 	}
 	return startEpoch
 }
 
-func accumulateKueueWorkloads(
+func accumulateTypedKueueWorkloads(
 	acc *SaturationAccumulator,
-	workloads []map[string]any,
-	podsByWLKey map[NamespacedKey][]map[string]any,
-	podsByPodName map[NamespacedKey][]map[string]any,
+	workloads []kueuev1beta2.Workload,
+	podsByWLKey map[NamespacedKey][]*corev1.Pod,
+	podsByPodName map[NamespacedKey][]*corev1.Pod,
 	startEpoch, endEpoch float64,
 ) {
-	for _, wl := range IterDeduplicatedKueueWorkloads(workloads) {
-		meta := schema.AsMap(wl["metadata"])
-		wlNS := defaultNamespace(schema.AnyToString(meta["namespace"]))
-		wlName := schema.AnyToString(meta["name"])
-		orefs := schema.SliceOfMaps(meta["ownerReferences"])
+	for _, wl := range iterDeduplicatedTypedWorkloads(workloads) {
+		wlNS := defaultNamespace(wl.Namespace)
+		wlName := wl.Name
 
-		var rawAssoc []map[string]any
+		var rawAssoc []*corev1.Pod
 		rawAssoc = append(rawAssoc, podsByWLKey[NamespacedKey{Namespace: wlNS, Name: wlName}]...)
-		for _, oref := range orefs {
-			oName := schema.AnyToString(oref["name"])
-			if oName == "" {
+		for _, oref := range wl.OwnerReferences {
+			if oref.Name == "" {
 				continue
 			}
-			key := NamespacedKey{Namespace: wlNS, Name: oName}
-			if schema.AnyToString(oref["kind"]) == "Pod" && podsByPodName != nil {
+			key := NamespacedKey{Namespace: wlNS, Name: oref.Name}
+			if oref.Kind == "Pod" && podsByPodName != nil {
 				rawAssoc = append(rawAssoc, podsByPodName[key]...)
 			} else {
 				rawAssoc = append(rawAssoc, podsByWLKey[key]...)
 			}
 		}
-		if len(orefs) == 0 && len(rawAssoc) == 0 && podsByPodName != nil {
+		if len(wl.OwnerReferences) == 0 && len(rawAssoc) == 0 && podsByPodName != nil {
 			rawAssoc = append(rawAssoc, podsByPodName[NamespacedKey{Namespace: wlNS, Name: wlName}]...)
 		}
 
 		seenPodIDs := make(map[string]struct{}, len(rawAssoc))
-		assocPods := make([]map[string]any, 0, len(rawAssoc))
+		assocPods := make([]*corev1.Pod, 0, len(rawAssoc))
 		for _, p := range rawAssoc {
 			if p == nil {
 				continue
 			}
-			pm := schema.AsMap(p["metadata"])
-			pid := schema.AnyToString(pm["uid"])
+			pid := string(p.UID)
 			if pid == "" {
-				pid = schema.AnyToString(pm["name"])
+				pid = p.Name
 			}
 			if pid == "" {
 				pid = fmt.Sprintf("__ptr_%p", p)
@@ -369,7 +399,7 @@ func accumulateKueueWorkloads(
 			}
 		}
 
-		res := ClassifyWorkloadForSaturation(wl, assocPods, startEpoch, endEpoch)
+		res := classifyTypedWorkloadForSaturation(wl, assocPods, startEpoch, endEpoch)
 		switch res.Outcome {
 		case "out_of_window":
 			continue
@@ -404,7 +434,7 @@ func accumulateKueueWorkloads(
 	}
 }
 
-func accumulateInfraPods(acc *SaturationAccumulator, infraPods []map[string]any, startEpoch, endEpoch float64) {
+func accumulateTypedInfraPods(acc *SaturationAccumulator, infraPods []*corev1.Pod, startEpoch, endEpoch float64) {
 	if _, ok := validEvalWindow(startEpoch, endEpoch); !ok {
 		return
 	}
@@ -412,34 +442,32 @@ func accumulateInfraPods(acc *SaturationAccumulator, infraPods []map[string]any,
 		if pod == nil {
 			continue
 		}
-		pMeta := schema.AsMap(pod["metadata"])
-		if defaultNamespace(schema.AnyToString(pMeta["namespace"])) != schema.ChamberInfraNamespace {
+		if defaultNamespace(pod.Namespace) != schema.ChamberInfraNamespace {
 			continue
 		}
-		perPodRes := schema.ExtractPodSpecResources(schema.AsMap(pod["spec"]), false)
+		perPodRes := schema.ExtractTypedPodResources(pod, false)
 		if len(perPodRes) == 0 {
 			continue
 		}
 		perPodRes["pods"] = 1.0
-		pAnns := schema.AsMap(pMeta["annotations"])
 		var cfgDur *float64
-		if !isTrueString(pAnns[AnnInfiniteDuration]) {
-			if d, ok := schema.ParsePositiveDurationAnnotation(pAnns, AnnPodExecTime); ok {
+		if !isTrueStr(pod.Annotations[AnnInfiniteDuration]) {
+			if d, ok := parsePositiveDurationAnnotationStr(pod.Annotations, AnnPodExecTime); ok {
 				cfgDur = &d
 			}
 		}
-		pStatus := schema.AsMap(pod["status"])
-		phase := schema.AnyToString(pStatus["phase"])
 		tStart := startEpoch
-		if t, ok := parseRFC3339Opt(pStatus["startTime"]); ok {
-			tStart = t
-		} else if t, ok := parseRFC3339Opt(pMeta["creationTimestamp"]); ok {
+		if pod.Status.StartTime != nil {
+			if t, ok := timeToEpoch(pod.Status.StartTime.Time); ok {
+				tStart = t
+			}
+		} else if t, ok := timeToEpoch(pod.CreationTimestamp.Time); ok {
 			tStart = t
 		}
-		tPodFin, hasPodFin := podTerminatedFinishEpoch(pod)
+		tPodFin, hasPodFin := podTerminatedFinishEpochTyped(pod)
 
-		switch phase {
-		case "Succeeded":
+		switch pod.Status.Phase {
+		case corev1.PodSucceeded:
 			if (hasPodFin && tPodFin <= startEpoch) || tStart >= endEpoch {
 				continue
 			}
@@ -450,7 +478,7 @@ func accumulateInfraPods(acc *SaturationAccumulator, infraPods []map[string]any,
 			}
 			dEff, dFull := CompletedEffectiveDuration(tStart, tPFin, startEpoch, endEpoch, cfgDur)
 			addScaledResSec(acc.EffResSecCompleted, acc.FullDurResSecQual, perPodRes, dEff, dFull, 1.0)
-		case "Running":
+		case corev1.PodRunning:
 			if tStart >= endEpoch {
 				continue
 			}

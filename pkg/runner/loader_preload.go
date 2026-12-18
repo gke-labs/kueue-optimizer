@@ -73,15 +73,15 @@ func DefaultLoadScenarioOptions() LoadScenarioOptions {
 
 // PreloadScenarioInputs parses and validates a scenario directory's JSONL trace files once for reuse.
 func PreloadScenarioInputs(scenarioDir, infraPath, workflowsPath, executionTimePath string) (*PreloadedScenarioInputs, error) {
-	resolvedDir, err := resolveRealPath(scenarioDir)
+	resolvedDir, err := resolveCleanPath(scenarioDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve scenario_dir %q: %w", scenarioDir, err)
 	}
 	resolveFile := func(explicit, defName string) (string, error) {
 		if explicit != "" {
-			return resolveRealPath(explicit)
+			return resolveCleanPath(explicit)
 		}
-		return resolveRealPath(filepath.Join(resolvedDir, defName))
+		return resolveCleanPath(filepath.Join(resolvedDir, defName))
 	}
 	infFile, err := resolveFile(infraPath, "infra.json")
 	if err != nil {

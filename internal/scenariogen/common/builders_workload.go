@@ -268,7 +268,7 @@ func MakeAdmittedAndCompletedExecEvents(o ExecPairOptions) []OrderedObj {
 		compPl = base.Clone()
 	}
 	compPl.Set("endTime", o.EndTime)
-	compPl.Set("executionDurationSeconds", PyFloat(o.DurationSec))
+	compPl.Set("executionDurationSeconds", o.DurationSec)
 	compPl.Set("executionDuration", o.DurationStr)
 	if o.ExecutionTypeLast {
 		compPl.Set("executionType", execTypeVal)

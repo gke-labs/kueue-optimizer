@@ -54,13 +54,13 @@ metadata:
   uid: c7edc38e-7d58-4251-16a9-48058bb5c750
 spec:
   levels:
-  - nodeLabel: cloud.google.com/gce-topology-block
-  - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
-  - nodeLabel: kubernetes.io/hostname
+    - nodeLabel: cloud.google.com/gce-topology-block
+    - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
+    - nodeLabel: kubernetes.io/hostname
 ```
 
 #### Node Distribution Across `mk-slice-topology` Hierarchy Levels
@@ -142,23 +142,23 @@ Cluster Total: 0 nodes
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:02Z` (offset `+2.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **1.0s** |
 | **Unadmitted Workload Submission Count** | **2** workloads (plus **7** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **120.00 workloads/min** (**7200.0 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **60.00 workloads/min** (**3600.0 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=1.00s`, `P50=1.00s`, `AVG=1.00s`, `P90=1.00s`, `P99=1.00s`, `max=1.00s` |
 
 ```text
 === Unadmitted Workload Arrival Distribution Across 12 Equal Time Windows (total=2, span=1.0s) ===
-  [   0.0s -    0.1s] |     1 ( 50.0%) | ████████████████████████████████
-  [   0.1s -    0.2s] |     0 (  0.0%) | 
-  [   0.2s -    0.2s] |     0 (  0.0%) | 
-  [   0.2s -    0.3s] |     0 (  0.0%) | 
-  [   0.3s -    0.4s] |     0 (  0.0%) | 
-  [   0.4s -    0.5s] |     0 (  0.0%) | 
-  [   0.5s -    0.6s] |     0 (  0.0%) | 
-  [   0.6s -    0.7s] |     0 (  0.0%) | 
-  [   0.7s -    0.8s] |     0 (  0.0%) | 
-  [   0.8s -    0.8s] |     0 (  0.0%) | 
-  [   0.8s -    0.9s] |     0 (  0.0%) | 
-  [   0.9s -    1.0s] |     1 ( 50.0%) | ████████████████████████████████
+  [  0.00s -   0.08s] |     1 ( 50.0%) | ████████████████████████████████
+  [  0.08s -   0.17s] |     0 (  0.0%) | 
+  [  0.17s -   0.25s] |     0 (  0.0%) | 
+  [  0.25s -   0.33s] |     0 (  0.0%) | 
+  [  0.33s -   0.42s] |     0 (  0.0%) | 
+  [  0.42s -   0.50s] |     0 (  0.0%) | 
+  [  0.50s -   0.58s] |     0 (  0.0%) | 
+  [  0.58s -   0.67s] |     0 (  0.0%) | 
+  [  0.67s -   0.75s] |     0 (  0.0%) | 
+  [  0.75s -   0.83s] |     0 (  0.0%) | 
+  [  0.83s -   0.92s] |     0 (  0.0%) | 
+  [  0.92s -   1.00s] |     1 ( 50.0%) | ████████████████████████████████
 ```
 
 ---
@@ -177,6 +177,8 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | :--- | ---: | ---: | ---: | ---: | ---: |
 
 #### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+
+*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 

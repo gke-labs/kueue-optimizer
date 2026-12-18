@@ -23,87 +23,50 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
-type suffixFactor struct {
+var binaryUnits = []struct {
 	suffix string
-	factor float64
+	bytes  *big.Int
+}{
+	{"Ti", new(big.Int).Lsh(big.NewInt(1), 40)},
+	{"Gi", new(big.Int).Lsh(big.NewInt(1), 30)},
+	{"Mi", new(big.Int).Lsh(big.NewInt(1), 20)},
+	{"Ki", new(big.Int).Lsh(big.NewInt(1), 10)},
 }
 
-var binarySIFactorList = []suffixFactor{
-	{"Ki", 1024.0},
-	{"Mi", 1024.0 * 1024.0},
-	{"Gi", 1024.0 * 1024.0 * 1024.0},
-	{"Ti", 1024.0 * 1024.0 * 1024.0 * 1024.0},
-	{"Pi", 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0},
-	{"Ei", 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0},
-}
-
-var decimalSIFactorList = []suffixFactor{
-	{"n", 1e-9},
-	{"u", 1e-6},
-	{"m", 1e-3},
-	{"k", 1e3},
-	{"K", 1e3},
-	{"M", 1e6},
-	{"G", 1e9},
-	{"T", 1e12},
-	{"P", 1e15},
-	{"E", 1e18},
-}
-
-type suffixRat struct {
-	suffix string
-	mult   *big.Rat
-}
-
-var (
-	binarySIRats  []suffixRat
-	decimalSIRats []suffixRat
-	binaryUnits   []struct {
-		suffix string
-		bytes  *big.Int
-	}
-)
-
-func init() {
-	kibi := big.NewInt(1024)
-	cur := big.NewInt(1)
-	for _, suf := range []string{"Ki", "Mi", "Gi", "Ti", "Pi", "Ei"} {
-		cur = new(big.Int).Mul(cur, kibi)
-		binarySIRats = append(binarySIRats, suffixRat{suf, new(big.Rat).SetInt(cur)})
-	}
-	decimalSIRats = []suffixRat{
-		{"n", big.NewRat(1, 1_000_000_000)},
-		{"u", big.NewRat(1, 1_000_000)},
-		{"m", big.NewRat(1, 1_000)},
-		{"k", big.NewRat(1_000, 1)},
-		{"K", big.NewRat(1_000, 1)},
-		{"M", big.NewRat(1_000_000, 1)},
-		{"G", big.NewRat(1_000_000_000, 1)},
-		{"T", big.NewRat(1_000_000_000_000, 1)},
-		{"P", big.NewRat(1_000_000_000_000_000, 1)},
-		{"E", big.NewRat(1_000_000_000_000_000_000, 1)},
-	}
-	binaryUnits = []struct {
-		suffix string
-		bytes  *big.Int
-	}{
-		{"Ti", new(big.Int).Lsh(big.NewInt(1), 40)},
-		{"Gi", new(big.Int).Lsh(big.NewInt(1), 30)},
-		{"Mi", new(big.Int).Lsh(big.NewInt(1), 20)},
-		{"Ki", new(big.Int).Lsh(big.NewInt(1), 10)},
-	}
-}
-
-// ParseK8sQuantity parses a Kubernetes resource quantity into standard base units:
+// QuantityToStandardFloat converts a typed Kubernetes resource.Quantity into standard base units:
 // memory / ephemeral-storage -> GiB; cpu -> cores; all other resources -> scalar base units.
+func QuantityToStandardFloat(q resource.Quantity, resourceName string) float64 {
+	baseVal := q.AsApproximateFloat64()
+	if math.IsNaN(baseVal) || math.IsInf(baseVal, 0) {
+		return 0.0
+	}
+	if resourceName == "memory" || resourceName == "ephemeral-storage" {
+		return baseVal / (1024.0 * 1024.0 * 1024.0)
+	}
+	return baseVal
+}
+
+// ParseK8sQuantity parses a Kubernetes resource quantity using apimachinery's resource.ParseQuantity
+// into standard base units: memory / ephemeral-storage -> GiB; cpu -> cores; all others -> scalar.
 func ParseK8sQuantity(raw any, resourceName string) float64 {
 	if raw == nil {
 		return 0.0
 	}
 	if _, isBool := raw.(bool); isBool {
 		return 0.0
+	}
+	if q, ok := raw.(resource.Quantity); ok {
+		return QuantityToStandardFloat(q, resourceName)
+	}
+	if qp, ok := raw.(*resource.Quantity); ok {
+		if qp == nil {
+			return 0.0
+		}
+		return QuantityToStandardFloat(*qp, resourceName)
 	}
 	if val, ok := rawNumericToFloat(raw); ok {
 		if math.IsNaN(val) || math.IsInf(val, 0) {
@@ -122,137 +85,81 @@ func ParseK8sQuantity(raw any, resourceName string) float64 {
 	if s == "" {
 		return 0.0
 	}
-	factor := 1.0
-	numStr := s
-	matched := false
-	for _, sf := range binarySIFactorList {
-		if strings.HasSuffix(s, sf.suffix) {
-			numStr = s[:len(s)-len(sf.suffix)]
-			factor = sf.factor
-			matched = true
-			break
-		}
-	}
-	if !matched {
-		for _, sf := range decimalSIFactorList {
-			if strings.HasSuffix(s, sf.suffix) {
-				numStr = s[:len(s)-len(sf.suffix)]
-				factor = sf.factor
-				break
-			}
-		}
-	}
-	num, err := strconv.ParseFloat(numStr, 64)
+	q, err := resource.ParseQuantity(s)
 	if err != nil {
 		return 0.0
 	}
-	baseVal := num * factor
-	if math.IsNaN(baseVal) || math.IsInf(baseVal, 0) {
-		return 0.0
-	}
-	if resourceName == "memory" || resourceName == "ephemeral-storage" {
-		return baseVal / (1024.0 * 1024.0 * 1024.0)
-	}
-	return baseVal
+	return QuantityToStandardFloat(q, resourceName)
 }
 
-func ceilRat(r *big.Rat) *big.Int {
-	quo, rem := new(big.Int).QuoRem(r.Num(), r.Denom(), new(big.Int))
-	if rem.Sign() > 0 {
-		quo.Add(quo, big.NewInt(1))
+func rawQuantityString(raw any) string {
+	switch v := raw.(type) {
+	case nil, bool:
+		return ""
+	case resource.Quantity:
+		return v.String()
+	case *resource.Quantity:
+		if v == nil {
+			return ""
+		}
+		return v.String()
+	case string:
+		return strings.TrimSpace(strings.Trim(strings.TrimSpace(v), "\"'"))
+	case json.Number:
+		return strings.TrimSpace(v.String())
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return ""
+		}
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return ""
+		}
+		return strconv.FormatFloat(f, 'g', -1, 32)
+	default:
+		return strings.TrimSpace(strings.Trim(strings.TrimSpace(fmt.Sprint(raw)), "\"'"))
 	}
-	return quo
 }
 
 // MultiplyK8sQuantityExact multiplies a per-pod Kubernetes resource.Quantity by count with exact
-// integer divisibility (Amount % count == 0), using exact big.Rat ceiling arithmetic.
+// integer divisibility (Amount % count == 0), using apimachinery's resource.ParseQuantity and
+// exact ceiling arithmetic.
 func MultiplyK8sQuantityExact(raw any, count int, resourceName string) string {
 	if count <= 0 {
 		return "0"
 	}
-	var s string
-	switch v := raw.(type) {
-	case nil:
-		return "0"
-	case string:
-		s = v
-	case json.Number:
-		s = v.String()
-	case float64:
-		s = strconv.FormatFloat(v, 'g', -1, 64)
-	case float32:
-		s = strconv.FormatFloat(float64(v), 'g', -1, 32)
-	case PyFloat:
-		s = strconv.FormatFloat(float64(v), 'g', -1, 64)
-	default:
-		s = fmt.Sprint(raw)
-	}
-	s = strings.TrimSpace(strings.Trim(strings.TrimSpace(s), "\"'"))
+	s := rawQuantityString(raw)
 	if s == "" {
 		return "0"
 	}
-
-	isBinary := false
-	mult := big.NewRat(1, 1)
-	numStr := s
-	matched := false
-	for _, sr := range binarySIRats {
-		if strings.HasSuffix(s, sr.suffix) {
-			numStr = s[:len(s)-len(sr.suffix)]
-			mult = sr.mult
-			isBinary = true
-			matched = true
-			break
-		}
-	}
-	if !matched {
-		for _, sr := range decimalSIRats {
-			if strings.HasSuffix(s, sr.suffix) {
-				numStr = s[:len(s)-len(sr.suffix)]
-				mult = sr.mult
-				break
-			}
-		}
-	}
-
-	var rat *big.Rat
-	if !strings.Contains(numStr, "/") {
-		if parsed, ok := new(big.Rat).SetString(numStr); ok {
-			rat = new(big.Rat).Mul(parsed, mult)
-		}
-	}
-	if rat == nil {
-		fallback := ParseK8sQuantity(raw, resourceName)
-		rat, _ = new(big.Rat).SetString(strconv.FormatFloat(fallback, 'g', -1, 64))
-		if rat == nil {
-			rat = new(big.Rat)
-		}
-		if resourceName == "memory" || resourceName == "ephemeral-storage" {
-			rat.Mul(rat, new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), 30)))
-			isBinary = true
-		}
+	q, err := resource.ParseQuantity(s)
+	if err != nil {
+		return "0"
 	}
 
 	bigCount := big.NewInt(int64(count))
 	if resourceName == "cpu" {
-		milli := new(big.Rat).Mul(rat, big.NewRat(1000, 1))
-		perPodMcpu := ceilRat(milli)
+		// ScaledValue(resource.Milli) rounds up (inf.RoundUp) to whole millicores.
+		perPodMcpu := big.NewInt(q.ScaledValue(resource.Milli))
 		totMcpu := new(big.Int).Mul(perPodMcpu, bigCount)
-		q, r := new(big.Int).QuoRem(totMcpu, big.NewInt(1000), new(big.Int))
-		if r.Sign() == 0 {
-			return q.String()
+		quo, rem := new(big.Int).QuoRem(totMcpu, big.NewInt(1000), new(big.Int))
+		if rem.Sign() == 0 {
+			return quo.String()
 		}
 		return totMcpu.String() + "m"
 	}
 
-	perPodUnits := ceilRat(rat)
+	// Value() rounds up (inf.RoundUp) to whole base units.
+	perPodUnits := big.NewInt(q.Value())
 	totUnits := new(big.Int).Mul(perPodUnits, bigCount)
-	if isBinary || resourceName == "memory" || resourceName == "ephemeral-storage" || strings.HasPrefix(resourceName, "hugepages-") {
+	if q.Format == resource.BinarySI || resourceName == "memory" || resourceName == "ephemeral-storage" || strings.HasPrefix(resourceName, "hugepages-") {
 		if totUnits.Sign() > 0 {
 			for _, u := range binaryUnits {
-				q, r := new(big.Int).QuoRem(totUnits, u.bytes, new(big.Int))
-				if r.Sign() == 0 {
-					return q.String() + u.suffix
+				quo, rem := new(big.Int).QuoRem(totUnits, u.bytes, new(big.Int))
+				if rem.Sign() == 0 {
+					return quo.String() + u.suffix
 				}
 			}
 		}
@@ -401,20 +308,6 @@ type SummaryStats struct {
 	Avg   float64 `json:"avg"`
 	Max   float64 `json:"max"`
 	Sum   float64 `json:"sum"`
-}
-
-// ToMap returns the stats as a string-keyed map matching Python's calc_summary_stats dict.
-func (s SummaryStats) ToMap() map[string]float64 {
-	return map[string]float64{
-		"count": s.Count,
-		"min":   s.Min,
-		"p50":   s.P50,
-		"p90":   s.P90,
-		"p99":   s.P99,
-		"avg":   s.Avg,
-		"max":   s.Max,
-		"sum":   s.Sum,
-	}
 }
 
 // CalcSummaryStats returns count, min, p50, p90, p99, avg, max, and sum for finite values.

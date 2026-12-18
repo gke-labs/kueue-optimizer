@@ -69,7 +69,7 @@ func printOutlineNodesAndInitialUsage(w io.Writer, bundle *ScenarioBundle, ns cl
 		accelTotStr = ", " + strings.Join(parts, ", ")
 	}
 	fmt.Fprintf(w, "  [3] CLUSTER NODES & INITIAL USAGE AT START (%d Nodes: %s CPU, %sGi Memory, %d Pods%s)\n",
-		len(bundle.Nodes), pyG(ns.totalCPU), pyG(ns.totalMemGi), ns.totalPods, accelTotStr)
+		len(bundle.Nodes), fmtCompactFloat(ns.totalCPU), fmtCompactFloat(ns.totalMemGi), ns.totalPods, accelTotStr)
 	if len(ns.groups) > 0 {
 		fmt.Fprintf(w, "      %-8s  %-16s  %5s  %-30s  %-28s  %s\n",
 			"ROLE", "NODE TYPE", "NODES", "PER-NODE CAPACITY", "POOL TOTAL CAPACITY", "NODE LABELS / SELECTORS")
@@ -81,7 +81,7 @@ func printOutlineNodesAndInitialUsage(w io.Writer, bundle *ScenarioBundle, ns cl
 			if grp.accelStr != "-" {
 				perNode += ", " + grp.accelStr
 			}
-			totPool := fmt.Sprintf("%s CPU, %sGi Mem, %d pods", pyG(float64(grp.count)*grp.cpuVal), pyG(float64(grp.count)*grp.memVal), grp.count*grp.podsVal)
+			totPool := fmt.Sprintf("%s CPU, %sGi Mem, %d pods", fmtCompactFloat(float64(grp.count)*grp.cpuVal), fmtCompactFloat(float64(grp.count)*grp.memVal), grp.count*grp.podsVal)
 			namesPreview := strings.Join(grp.nodeNames, ", ")
 			if grp.count > 2 {
 				namesPreview = grp.nodeNames[0] + ".." + grp.nodeNames[len(grp.nodeNames)-1]
@@ -129,8 +129,8 @@ func printOutlineNodesAndInitialUsage(w io.Writer, bundle *ScenarioBundle, ns cl
 		accelLoadStr = ", " + strings.Join(parts, ", ")
 	}
 	fmt.Fprintf(w, "      Initial Resource Load : CPU=%s/%s cores (%.1f%%), Memory=%s/%sGi (%.1f%%), Pods=%d/%d (%.1f%%)%s\n",
-		pyG(iu.cpuUsed), pyG(ns.totalCPU), pct(iu.cpuUsed, ns.totalCPU),
-		pyG(iu.memUsedGi), pyG(ns.totalMemGi), pct(iu.memUsedGi, ns.totalMemGi),
+		fmtCompactFloat(iu.cpuUsed), fmtCompactFloat(ns.totalCPU), pct(iu.cpuUsed, ns.totalCPU),
+		fmtCompactFloat(iu.memUsedGi), fmtCompactFloat(ns.totalMemGi), pct(iu.memUsedGi, ns.totalMemGi),
 		totalInitPods, ns.totalPods, pct(float64(totalInitPods), float64(ns.totalPods)), accelLoadStr)
 
 	if totalInitPods > 0 {
@@ -161,7 +161,7 @@ func printOutlineNodesAndInitialUsage(w io.Writer, bundle *ScenarioBundle, ns cl
 				nMem += schema.ParseK8sQuantity(p.ResourceRequest["memory"], "memory")
 				nCnt += p.EffectivePodCount()
 			}
-			fmt.Fprintf(w, "        - %s: %d pod(s) requesting %s CPU, %sGi Memory\n", nName, nCnt, pyG(nCPU), pyG(nMem))
+			fmt.Fprintf(w, "        - %s: %d pod(s) requesting %s CPU, %sGi Memory\n", nName, nCnt, fmtCompactFloat(nCPU), fmtCompactFloat(nMem))
 		}
 	}
 }
@@ -237,7 +237,7 @@ func printOutlineQueuesSection(w io.Writer, cqDocs, lqDocs, rfDocs, topoDocs, co
 			}
 			fsStr := "none"
 			if fsObj := asMap(spec["fairSharing"]); fsObj != nil && fsObj["weight"] != nil {
-				fsStr = fmt.Sprintf("weight=%s", pyStr(fsObj["weight"]))
+				fsStr = fmt.Sprintf("weight=%s", asString(fsObj["weight"]))
 			}
 			preempt := asMap(spec["preemption"])
 			withinCQ := firstNonEmpty(asString(preempt["withinClusterQueue"]), "Never")
@@ -245,7 +245,7 @@ func printOutlineQueuesSection(w io.Writer, cqDocs, lqDocs, rfDocs, topoDocs, co
 			borrowObj := asMap(preempt["borrowWithinCohort"])
 			borrowPol := firstNonEmpty(asString(borrowObj["policy"]), "Never")
 			if borrowObj != nil && borrowObj["maxPriorityThreshold"] != nil {
-				borrowPol += fmt.Sprintf("(maxPrio=%s)", pyStr(borrowObj["maxPriorityThreshold"]))
+				borrowPol += fmt.Sprintf("(maxPrio=%s)", asString(borrowObj["maxPriorityThreshold"]))
 			}
 			preemptStr := fmt.Sprintf("within=%s, reclaim=%s, borrow=%s", withinCQ, reclaimCoh, borrowPol)
 			mappedLQs := "-"
@@ -278,10 +278,10 @@ func printOutlineQueuesSection(w io.Writer, cqDocs, lqDocs, rfDocs, topoDocs, co
 						nom := firstNonEmpty(asString(res["nominalQuota"]), "0")
 						var extras []string
 						if res["borrowingLimit"] != nil {
-							extras = append(extras, fmt.Sprintf("borrowLimit=%s", pyStr(res["borrowingLimit"])))
+							extras = append(extras, fmt.Sprintf("borrowLimit=%s", asString(res["borrowingLimit"])))
 						}
 						if res["lendingLimit"] != nil {
-							extras = append(extras, fmt.Sprintf("lendLimit=%s", pyStr(res["lendingLimit"])))
+							extras = append(extras, fmt.Sprintf("lendLimit=%s", asString(res["lendingLimit"])))
 						}
 						extraS := ""
 						if len(extras) > 0 {
@@ -299,7 +299,7 @@ func printOutlineQueuesSection(w io.Writer, cqDocs, lqDocs, rfDocs, topoDocs, co
 			}
 			if wSt := ql.wfStatsByCQ[cqName]; wSt != nil {
 				fmt.Fprintf(w, "        -> scenario load: %d workflow(s), %d pod(s), total demand=%s CPU, %sGi Memory\n",
-					wSt.workflows, wSt.pods, pyG(wSt.cpu), pyG(wSt.memGi))
+					wSt.workflows, wSt.pods, fmtCompactFloat(wSt.cpu), fmtCompactFloat(wSt.memGi))
 			}
 		}
 	} else {
@@ -320,7 +320,7 @@ func printOutlineWorkflowsSection(w io.Writer, bundle *ScenarioBundle, ql queueL
 		return strings.Join(parts, ", ")
 	}
 	fmt.Fprintf(w, "  [5] WORKFLOWS TO CREATE (%d top-level NotAdmitted workflows, %d total pods, %s CPU, %sGi Memory)\n",
-		len(bundle.ScheduledWorkflows), ql.totalWFPods, pyG(ql.totalWFCPU), pyG(ql.totalWFMemGi))
+		len(bundle.ScheduledWorkflows), ql.totalWFPods, fmtCompactFloat(ql.totalWFCPU), fmtCompactFloat(ql.totalWFMemGi))
 	fmt.Fprintf(w, "      By Resource Kind      : %s\n", formatCounts(ql.wfCountsByKind))
 	fmt.Fprintf(w, "      By Trigger Reason     : %s\n", formatCounts(ql.wfCountsByReas))
 	if len(bundle.ScheduledWorkflowUpdates) > 0 {

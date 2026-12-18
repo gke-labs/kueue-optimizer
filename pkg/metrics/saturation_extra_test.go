@@ -252,13 +252,13 @@ func TestSaturationAnonymousPodPointerDedupAndDistinctness(t *testing.T) {
 		},
 		"status": map[string]any{"phase": "Running", "startTime": iso(100)},
 	}
-	distinct := distinctPodSetPods([]map[string]any{anonA, anonB}, "main", true, phaseRunningOrSucceeded)
+	distinct := distinctTypedPodSetPods(decodeTypedPodSlice([]map[string]any{anonA, anonB}), "main", true, phaseRunningOrSucceeded)
 	if len(distinct) != 2 {
 		t.Fatalf("two distinct anonymous pods must stay distinct, got %d", len(distinct))
 	}
 
 	// The SAME anonymous pod object listed twice must deduplicate by pointer identity (count=1, not 2).
-	dedupSame := distinctPodSetPods([]map[string]any{anonA, anonA}, "main", true, phaseRunningOrSucceeded)
+	dedupSame := distinctTypedPodSetPods(decodeTypedPodSlice([]map[string]any{anonA, anonA}), "main", true, phaseRunningOrSucceeded)
 	if len(dedupSame) != 1 {
 		t.Fatalf("duplicate pointer to same anonymous pod must deduplicate to 1, got %d", len(dedupSame))
 	}

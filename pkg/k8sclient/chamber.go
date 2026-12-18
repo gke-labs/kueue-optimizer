@@ -30,11 +30,13 @@ import (
 	"sync"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/flowcontrol"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -95,26 +97,36 @@ type APIError struct {
 	StatusCode int
 	RawBody    []byte
 	Message    string
+	Err        error
 }
 
 func (e *APIError) Error() string {
 	return e.Message
 }
 
-// IsStatusNotFound reports whether err wraps an APIError with HTTP 404.
+func (e *APIError) Unwrap() error {
+	return e.Err
+}
+
+// IsStatusNotFound reports whether err is a Kubernetes 404 NotFound error (either from client-go
+// apierrors or wrapped in an APIError).
 func IsStatusNotFound(err error) bool {
+	if apierrors.IsNotFound(err) {
+		return true
+	}
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
 }
 
 // ChamberClient connects to a chamber's virtual kwok-kube-apiserver via mTLS
-// using client-go typed, dynamic, and HTTP clients with QPS=500, Burst=1000.
+// using client-go typed, dynamic, informer, and rate-limited HTTP clients with QPS=500, Burst=1000.
 type ChamberClient struct {
 	restConfig  *rest.Config
 	clientset   kubernetes.Interface
 	dynamic     dynamic.Interface
 	gvrResolver *discoveryGVRResolver
 	httpClient  *http.Client
+	rateLimiter flowcontrol.RateLimiter
 	baseURL     string
 	reconnectFn func(context.Context) error
 
@@ -125,6 +137,103 @@ type ChamberClient struct {
 	pollInterval          time.Duration
 	retryBaseDelay        time.Duration
 	reconnectBackoffDelay time.Duration
+}
+
+type reconnectRoundTripper struct {
+	base   http.RoundTripper
+	client *ChamberClient
+}
+
+func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	// Watch streams are managed by client-go's Reflector; only trigger reconnect on initial dial error.
+	if req.URL != nil && req.URL.Query().Get("watch") == "true" {
+		resp, err := rt.base.RoundTrip(req)
+		if err != nil && ctx.Err() == nil && rt.client != nil && rt.client.reconnectFn != nil {
+			rt.closeIdle()
+			rt.client.triggerReconnect(ctx)
+		}
+		return resp, err
+	}
+
+	canReplayBody := req.Body == nil || req.GetBody != nil
+	canRetryAfterSend := strings.ToUpper(req.Method) != http.MethodPost
+	maxAttempts := defaultChamberRetryAttempts
+	if !canReplayBody {
+		maxAttempts = 1
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		attemptReq := req
+		if attempt > 0 {
+			attemptReq = req.Clone(ctx)
+			if req.Body != nil {
+				bodyCopy, err := req.GetBody()
+				if err != nil {
+					return nil, err
+				}
+				attemptReq.Body = bodyCopy
+			}
+		}
+
+		resp, err := rt.base.RoundTrip(attemptReq)
+		if err == nil {
+			if attempt < maxAttempts-1 {
+				if resp.StatusCode == http.StatusTooManyRequests {
+					delay := computeRetryAfterDelay(resp.Header.Get("Retry-After"), attempt, rt.client.baseRetryDelay())
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
+						return nil, sleepErr
+					}
+					continue
+				}
+				if isTransientServerStatus(resp.StatusCode) && canRetryAfterSend {
+					delay := min(maxTransientStatusBackoffDelay, rt.client.baseRetryDelay()*time.Duration(attempt+1))
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
+						return nil, sleepErr
+					}
+					continue
+				}
+			}
+			return resp, nil
+		}
+
+		lastErr = err
+		rt.closeIdle()
+		if attempt >= maxAttempts-1 || ctx.Err() != nil || (!canRetryAfterSend && !isConnRefusedError(err)) {
+			return nil, err
+		}
+		if rt.client != nil && rt.client.reconnectFn != nil {
+			rt.client.triggerReconnect(ctx)
+		}
+		delay := min(maxTransportBackoffDelay, rt.client.baseReconnectDelay()*time.Duration(attempt+1))
+		if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
+			return nil, sleepErr
+		}
+	}
+	return nil, lastErr
+}
+
+func (rt *reconnectRoundTripper) closeIdle() {
+	if c, ok := rt.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
+func (c *ChamberClient) triggerReconnect(ctx context.Context) error {
+	if c == nil || c.reconnectFn == nil {
+		return nil
+	}
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+	return c.reconnectFn(ctx)
 }
 
 // NewChamberClientFromKubeconfig loads a chamber kubeconfig file and returns a ChamberClient.
@@ -154,6 +263,39 @@ func NewChamberClientFromConfig(cfg *rest.Config, reconnectFn func(context.Conte
 	cfgCopy.QPS = chamberClientQPS
 	cfgCopy.Burst = chamberClientBurst
 
+	baseURL, err := normalizeBaseURL(cfgCopy.Host)
+	if err != nil {
+		return nil, err
+	}
+
+	cc := &ChamberClient{
+		baseURL:               baseURL,
+		reconnectFn:           reconnectFn,
+		rateLimiter:           flowcontrol.NewTokenBucketRateLimiter(chamberClientQPS, chamberClientBurst),
+		workloadNamespace:     "default",
+		retryBaseDelay:        defaultChamberRetryBaseDelay,
+		reconnectBackoffDelay: defaultChamberReconnectDelay,
+	}
+
+	// Build raw HTTP client before wrapping WrapTransport so APIRequest manages its own
+	// explicit RequestOptions (e.g. FastFailRequestOptions with MaxAttempts=1, AllowReconnect=false).
+	rawHTTPClient, err := rest.HTTPClientFor(cfgCopy)
+	if err != nil {
+		return nil, fmt.Errorf("create chamber HTTP client: %w", err)
+	}
+	rawHTTPClient.Timeout = 0
+	cc.httpClient = rawHTTPClient
+
+	// Attach reconnect+retry RoundTripper onto cfgCopy for client-go Clientset, Dynamic,
+	// Discovery, and SharedInformers (which also enforce cfgCopy.QPS/Burst via RESTClientFor).
+	existingWrap := cfgCopy.WrapTransport
+	cfgCopy.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
+		if existingWrap != nil {
+			rt = existingWrap(rt)
+		}
+		return &reconnectRoundTripper{base: rt, client: cc}
+	}
+
 	cs, err := kubernetes.NewForConfig(cfgCopy)
 	if err != nil {
 		return nil, fmt.Errorf("create chamber kubernetes clientset: %w", err)
@@ -161,16 +303,6 @@ func NewChamberClientFromConfig(cfg *rest.Config, reconnectFn func(context.Conte
 	dyn, err := dynamic.NewForConfig(cfgCopy)
 	if err != nil {
 		return nil, fmt.Errorf("create chamber dynamic client: %w", err)
-	}
-	httpClient, err := rest.HTTPClientFor(cfgCopy)
-	if err != nil {
-		return nil, fmt.Errorf("create chamber HTTP client: %w", err)
-	}
-	httpClient.Timeout = 0
-
-	baseURL, err := normalizeBaseURL(cfgCopy.Host)
-	if err != nil {
-		return nil, err
 	}
 
 	discCfg := rest.CopyConfig(cfgCopy)
@@ -184,18 +316,11 @@ func NewChamberClientFromConfig(cfg *rest.Config, reconnectFn func(context.Conte
 		discClient = cs.Discovery()
 	}
 
-	return &ChamberClient{
-		restConfig:            cfgCopy,
-		clientset:             cs,
-		dynamic:               dyn,
-		gvrResolver:           newDiscoveryGVRResolver(discClient),
-		httpClient:            httpClient,
-		baseURL:               baseURL,
-		reconnectFn:           reconnectFn,
-		workloadNamespace:     "default",
-		retryBaseDelay:        defaultChamberRetryBaseDelay,
-		reconnectBackoffDelay: defaultChamberReconnectDelay,
-	}, nil
+	cc.restConfig = cfgCopy
+	cc.clientset = cs
+	cc.dynamic = dyn
+	cc.gvrResolver = newDiscoveryGVRResolver(discClient)
+	return cc, nil
 }
 
 func normalizeBaseURL(host string) (string, error) {
@@ -313,6 +438,11 @@ func (c *ChamberClient) APIRequest(
 				return 0, nil, fmt.Errorf("%w (last reconnect error: %w)", err, lastReconnectErr)
 			}
 			return 0, nil, err
+		}
+		if c.rateLimiter != nil {
+			if err := c.rateLimiter.Wait(ctx); err != nil {
+				return 0, nil, err
+			}
 		}
 
 		reqCtx, cancel := context.WithTimeout(ctx, timeout)

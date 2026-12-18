@@ -22,12 +22,19 @@ import (
 )
 
 func TestResolveChamberControllerConfigPrecedenceAndScaling(t *testing.T) {
-	t.Setenv("KUEUE_ENABLE_FAIR_SHARING", "  ") // blank env must be ignored
-	t.Setenv("KUEUE_FAIR_SHARING_STRATEGIES", "")
+	t.Setenv("FAIR_SHARING", "  ") // blank env must be ignored
+	t.Setenv("FAIR_SHARING_STRATEGIES", "")
 
 	opts := DefaultTestrunnerOptions()
 	opts.RootDir = "."
 	opts.Speedup = 10.0
+
+	// HasCLIControllerOverride must NOT treat FAIR_SHARING env as a non-fair-sharing controller override.
+	t.Setenv("FAIR_SHARING", "true")
+	if HasCLIControllerOverride(opts, false) {
+		t.Fatalf("HasCLIControllerOverride should be false when only FAIR_SHARING env is set")
+	}
+	t.Setenv("FAIR_SHARING", "  ")
 
 	scCfg := &chamber.ParsedKueueConfiguration{
 		FairSharingEnabled: true,

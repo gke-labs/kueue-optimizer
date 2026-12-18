@@ -81,7 +81,7 @@ func sortPairList(pairs [][2]string) {
 func sortedPlainPairs(m map[string]any) [][2]string {
 	pairs := make([][2]string, 0, len(m))
 	for k, v := range m {
-		pairs = append(pairs, [2]string{k, pyStr(v)})
+		pairs = append(pairs, [2]string{k, schema.AnyToString(v)})
 	}
 	sortPairList(pairs)
 	return pairs
@@ -110,7 +110,7 @@ func NodeGroupFingerprint(nodeObj map[string]any, nonUniqueLabelKeys map[string]
 	groupLabels := make([][2]string, 0)
 	for k := range nonUniqueLabelKeys {
 		if v, ok := labels[k]; ok {
-			groupLabels = append(groupLabels, [2]string{k, normalizeGroupLabelValue(k, pyStr(v))})
+			groupLabels = append(groupLabels, [2]string{k, normalizeGroupLabelValue(k, schema.AnyToString(v))})
 		}
 	}
 	sortPairList(groupLabels)
@@ -124,9 +124,9 @@ func NodeGroupFingerprint(nodeObj map[string]any, nonUniqueLabelKeys map[string]
 			continue
 		}
 		taintsSig = append(taintsSig, [3]string{
-			pyStrOrEmpty(t["key"]),
-			pyStrOrEmpty(t["value"]),
-			pyStrOrEmpty(t["effect"]),
+			schema.AnyToString(t["key"]),
+			schema.AnyToString(t["value"]),
+			schema.AnyToString(t["effect"]),
 		})
 	}
 	slices.SortFunc(taintsSig, func(a, b [3]string) int {
@@ -149,7 +149,7 @@ func NodeGroupFingerprint(nodeObj map[string]any, nonUniqueLabelKeys map[string]
 }
 
 func nodePoolLabel(labels map[string]any) string {
-	return firstTruthyStr(
+	return firstNonEmpty(
 		labels["cloud.google.com/gke-nodepool"],
 		labels["kueue.x-k8s.io/resource-flavor"],
 		labels["kueue-optimizer.gke.io/node-pool"],
@@ -162,13 +162,13 @@ func DescribeNodeGroup(sampleNode map[string]any, groupIdx int, groupNodes []map
 	labels := schema.AsMap(schema.AsMap(sampleNode["metadata"])["labels"])
 	capMap := schema.AsMap(schema.AsMap(sampleNode["status"])["capacity"])
 
-	machine := firstTruthyStr(
+	machine := firstNonEmpty(
 		labels["node.kubernetes.io/instance-type"],
 		labels["beta.kubernetes.io/instance-type"],
 		labels["cloud.google.com/gce-machine-type"],
 		labels["kueue-optimizer.gke.io/machine-type"],
 	)
-	accel := firstTruthyStr(
+	accel := firstNonEmpty(
 		labels["cloud.google.com/gke-tpu-accelerator"],
 		labels["nvidia.com/gpu.product"],
 		labels["cloud.google.com/gke-accelerator"],
@@ -220,10 +220,10 @@ func DescribeNodeGroup(sampleNode map[string]any, groupIdx int, groupNodes []map
 		slices.Sort(capKeys)
 		accelRes := make([]string, 0, len(capKeys))
 		for _, k := range capKeys {
-			accelRes = append(accelRes, fmt.Sprintf("%sx %s", pyStr(capMap[k]), k))
+			accelRes = append(accelRes, fmt.Sprintf("%sx %s", schema.AnyToString(capMap[k]), k))
 		}
-		cpuS := mapStrOr(capMap, "cpu", "?")
-		memS := mapStrOr(capMap, "memory", "?")
+		cpuS := mapStringOr(capMap, "cpu", "?")
+		memS := mapStringOr(capMap, "memory", "?")
 		if len(accelRes) > 0 {
 			parts = append(parts, fmt.Sprintf("%s (%s CPU, %s RAM)", strings.Join(accelRes, ", "), cpuS, memS))
 		} else {
@@ -250,6 +250,13 @@ func ExtractRGTotals(objSpec map[string]any) RGTotals {
 		BorrowLimits: make(map[string]string),
 		LendLimits:   make(map[string]string),
 	}
+	type flavorLimit struct {
+		flavor string
+		limit  string
+	}
+	borrowEntries := make(map[string][]flavorLimit)
+	lendEntries := make(map[string][]flavorLimit)
+	resFlavorCount := make(map[string]int)
 	seenFlavors := make(map[string]bool)
 	seenNom := make(map[string]bool)
 	for _, rawRG := range schema.AsSlice(objSpec["resourceGroups"]) {
@@ -262,7 +269,7 @@ func ExtractRGTotals(objSpec map[string]any) RGTotals {
 			if flv == nil {
 				continue
 			}
-			fName := pyStrOrEmpty(flv["name"])
+			fName := schema.AsString(flv["name"])
 			if fName != "" && !seenFlavors[fName] {
 				seenFlavors[fName] = true
 				res.FlavorsUsed = append(res.FlavorsUsed, fName)
@@ -272,10 +279,11 @@ func ExtractRGTotals(objSpec map[string]any) RGTotals {
 				if re == nil {
 					continue
 				}
-				rName := pyStrOrEmpty(re["name"])
+				rName := schema.AsString(re["name"])
 				if rName == "" {
 					continue
 				}
+				resFlavorCount[rName]++
 				if nomVal, exists := re["nominalQuota"]; exists && nomVal != nil {
 					if !seenNom[rName] {
 						seenNom[rName] = true
@@ -284,14 +292,37 @@ func ExtractRGTotals(objSpec map[string]any) RGTotals {
 					res.NomTotals[rName] += schema.ParseK8sQuantity(nomVal, rName)
 				}
 				if bl := re["borrowingLimit"]; bl != nil {
-					res.BorrowLimits[rName] = pyStr(bl)
+					if s := schema.AnyToString(bl); s != "" {
+						borrowEntries[rName] = append(borrowEntries[rName], flavorLimit{flavor: fName, limit: s})
+					}
 				}
 				if ll := re["lendingLimit"]; ll != nil {
-					res.LendLimits[rName] = pyStr(ll)
+					if s := schema.AnyToString(ll); s != "" {
+						lendEntries[rName] = append(lendEntries[rName], flavorLimit{flavor: fName, limit: s})
+					}
 				}
 			}
 		}
 	}
+	formatLimits := func(entries map[string][]flavorLimit, dst map[string]string) {
+		for rName, list := range entries {
+			if len(list) == 1 && resFlavorCount[rName] <= 1 {
+				dst[rName] = list[0].limit
+				continue
+			}
+			parts := make([]string, 0, len(list))
+			for _, item := range list {
+				if item.flavor != "" {
+					parts = append(parts, fmt.Sprintf("%s:%s", item.flavor, item.limit))
+				} else {
+					parts = append(parts, item.limit)
+				}
+			}
+			dst[rName] = strings.Join(parts, ", ")
+		}
+	}
+	formatLimits(borrowEntries, res.BorrowLimits)
+	formatLimits(lendEntries, res.LendLimits)
 	return res
 }
 
@@ -324,7 +355,7 @@ func classifyNodes(nodesByName map[string]map[string]any, nodeOrder []string) *c
 			if labelValSets[lk] == nil {
 				labelValSets[lk] = make(map[string]bool)
 			}
-			labelValSets[lk][pyStr(lv)] = true
+			labelValSets[lk][schema.AnyToString(lv)] = true
 		}
 	}
 
@@ -357,8 +388,8 @@ func classifyNodes(nodesByName map[string]map[string]any, nodeOrder []string) *c
 		if c := cmp.Compare(len(b), len(a)); c != 0 {
 			return c
 		}
-		na := pyStrOrEmpty(schema.AsMap(a[0]["metadata"])["name"])
-		nb := pyStrOrEmpty(schema.AsMap(b[0]["metadata"])["name"])
+		na := schema.MetaName(a[0])
+		nb := schema.MetaName(b[0])
 		return cmp.Compare(na, nb)
 	})
 

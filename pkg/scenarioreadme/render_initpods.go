@@ -261,23 +261,23 @@ func renderInitialPodsSection(a *ScenarioAnalysis) []string {
 	}
 	md = append(md, "")
 
-	if a.InitPodProfiles.Len() > 0 {
+	if len(a.InitPodProfiles) > 0 {
 		md = append(md,
 			"| Rank | Initial Pod Resource Request Profile | Pod Count | Share of Initial Pods |",
 			"| :---: | :--- | ---: | ---: |",
 		)
-		for idx, item := range a.InitPodProfiles.MostCommon(10) {
-			profStr := "*(unspecified)*"
-			if len(item.Profile) > 0 {
-				pParts := make([]string, len(item.Profile))
-				for i, kv := range item.Profile {
-					pParts[i] = fmt.Sprintf("`%s: %s`", kv.Key, kv.Value)
-				}
-				profStr = strings.Join(pParts, ", ")
+		items := sortedCountEntriesDesc(a.InitPodProfiles)
+		if len(items) > 10 {
+			items = items[:10]
+		}
+		for idx, item := range items {
+			profStr := item.key
+			if profStr == "" {
+				profStr = "*(unspecified)*"
 			}
 			md = append(md, fmt.Sprintf(
 				"| `%d` | %s | **%s** | %.1f%% |",
-				idx+1, profStr, schema.FormatCommaInt(int64(item.Count)), 100.0*float64(item.Count)/float64(a.TotalInitialPods),
+				idx+1, profStr, schema.FormatCommaInt(int64(item.count)), 100.0*float64(item.count)/float64(a.TotalInitialPods),
 			))
 		}
 		md = append(md, "")

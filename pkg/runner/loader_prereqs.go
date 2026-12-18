@@ -15,6 +15,8 @@
 package runner
 
 import (
+	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -186,7 +188,7 @@ func schedulePostT0NonKueuePods(
 		if isAgg {
 			aggCount = max(1, asInt(pl["aggregatedPodCount"], 1))
 		}
-		postNodeTols := tolerationsFromNodeTaints(pi.Nodes.Get(placement))
+		postNodeTols := tolerationsFromNodeTaints(pi.Nodes[placement])
 		pAnns := map[string]string{
 			"kueue-optimizer.gke.io/pod-execution-time-seconds": execStr,
 			"kueue-optimizer.gke.io/original-name":              pe.PodName,
@@ -245,7 +247,7 @@ func synthesizeReferencedObjects(
 	infraPodsNamespace string,
 ) ([]map[string]any, []string, error) {
 	referencedNS := map[string]bool{infraPodsNamespace: true}
-	for _, ns := range pi.Namespaces.Keys() {
+	for ns := range pi.Namespaces {
 		referencedNS[ns] = true
 	}
 	for lqKey := range pi.LQsByKey {
@@ -277,15 +279,15 @@ func synthesizeReferencedObjects(
 		referencedNS[su.Namespace] = true
 	}
 
-	pi.Namespaces.Set(infraPodsNamespace, chamber.BuildNamespaceManifest(
+	pi.Namespaces[infraPodsNamespace] = chamber.BuildNamespaceManifest(
 		infraPodsNamespace, "kueue-optimizer-testrunner", true, nil,
-	))
+	)
 	for _, nsName := range sortedMapKeys(referencedNS) {
 		if !schema.SystemNamespaces[nsName] {
-			if !pi.Namespaces.Has(nsName) {
-				pi.Namespaces.Set(nsName, chamber.BuildNamespaceManifest(
+			if _, exists := pi.Namespaces[nsName]; !exists {
+				pi.Namespaces[nsName] = chamber.BuildNamespaceManifest(
 					nsName, "kueue-optimizer-testrunner", nsName == infraPodsNamespace, nil,
-				))
+				)
 			}
 		}
 	}
@@ -302,7 +304,7 @@ func synthesizeReferencedObjects(
 		}
 		return nil
 	}
-	for _, cqDoc := range pi.CQs.Values() {
+	for _, cqDoc := range sortedMapValues(pi.CQs) {
 		if err := ensureCohortForCQ(cqDoc); err != nil {
 			return nil, nil, err
 		}
@@ -315,12 +317,14 @@ func synthesizeReferencedObjects(
 		}
 	}
 
-	for idx, iwl := range initialWorkloads {
+	for _, iwl := range initialWorkloads {
 		if iwl.PriorityClassName != "" {
 			if _, exists := pi.PriorityClassesByName[iwl.PriorityClassName]; !exists {
-				prioVal := 1000 - idx
+				prioVal := 0
 				if iwl.Priority != nil {
 					prioVal = *iwl.Priority
+				} else {
+					fmt.Fprintf(os.Stderr, "WARNING: WorkloadPriorityClass %q referenced by t0 workload %q not found in infra.json; synthesizing with neutral priority 0\n", iwl.PriorityClassName, iwl.WorkloadName)
 				}
 				pi.PriorityClassesByName[iwl.PriorityClassName] = chamber.BuildWorkloadPriorityClassManifest(
 					iwl.PriorityClassName, prioVal,
@@ -341,12 +345,14 @@ func synthesizeReferencedObjects(
 		}
 	}
 
-	for idx, idep := range initialDeployments {
+	for _, idep := range initialDeployments {
 		if idep.PriorityClassName != "" {
 			if _, exists := pi.PriorityClassesByName[idep.PriorityClassName]; !exists {
-				prioVal := 1000 - idx
+				prioVal := 0
 				if idep.Priority != nil {
 					prioVal = *idep.Priority
+				} else {
+					fmt.Fprintf(os.Stderr, "WARNING: WorkloadPriorityClass %q referenced by t0 Deployment %q not found in infra.json; synthesizing with neutral priority 0\n", idep.PriorityClassName, idep.Name)
 				}
 				pi.PriorityClassesByName[idep.PriorityClassName] = chamber.BuildWorkloadPriorityClassManifest(
 					idep.PriorityClassName, prioVal,
@@ -375,7 +381,7 @@ func synthesizeReferencedObjects(
 		allWFManifests = append(allWFManifests, wfEntry{kind: su.ObjectKind, manifest: su.Manifest})
 	}
 
-	for idx, item := range allWFManifests {
+	for _, item := range allWFManifests {
 		wMeta := asMap(item.manifest["metadata"])
 		wLabels := asMap(wMeta["labels"])
 		wAnn := asMap(wMeta["annotations"])
@@ -397,9 +403,11 @@ func synthesizeReferencedObjects(
 						prioVal = &iv
 					}
 				}
-				effPrio := 1000 - idx
+				effPrio := 0
 				if prioVal != nil {
 					effPrio = *prioVal
+				} else {
+					fmt.Fprintf(os.Stderr, "WARNING: WorkloadPriorityClass %q not found in infra.json; synthesizing with neutral priority 0\n", pcClean)
 				}
 				pi.PriorityClassesByName[pcClean] = chamber.BuildWorkloadPriorityClassManifest(pcClean, effPrio)
 			}
@@ -450,17 +458,17 @@ func synthesizeReferencedObjects(
 			prereqDocs = append(prereqDocs, m[k])
 		}
 	}
-	prereqDocs = append(prereqDocs, pi.Namespaces.Values()...)
+	appendSorted(pi.Namespaces)
 	appendSorted(pi.RuntimeClassesByName)
 	appendSorted(pi.K8sPriorityClasses)
-	prereqDocs = append(prereqDocs, pi.Topologies.Values()...)
+	appendSorted(pi.Topologies)
 	appendSorted(pi.FlavorsByName)
 	appendSorted(pi.CohortsByName)
 	appendSorted(pi.PriorityClassesByName)
 	appendSorted(pi.MultiKueueClustersByName)
 	appendSorted(pi.MultiKueueConfigsByName)
 	appendSorted(pi.AdmissionChecksByName)
-	prereqDocs = append(prereqDocs, pi.CQs.Values()...)
+	appendSorted(pi.CQs)
 
 	for _, k := range sortedNSNameKeys(pi.LQsByKey) {
 		prereqDocs = append(prereqDocs, pi.LQsByKey[k])

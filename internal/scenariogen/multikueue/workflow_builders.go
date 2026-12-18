@@ -235,7 +235,7 @@ func ownerFields(objectKind, name, lq, cq string) common.OrderedObj {
 func completionFields(endTS string, durationSec float64) common.OrderedObj {
 	return common.Obj(
 		common.K("endTime", endTS),
-		common.K("executionDurationSeconds", common.PyFloat(durationSec)),
+		common.K("executionDurationSeconds", durationSec),
 		common.K("executionDuration", fmt.Sprintf("%ss", fmtDurStr(durationSec))),
 	)
 }
@@ -327,7 +327,7 @@ func AddScheduledWorkflow(cluster *ClusterEvents, opts ScheduledWorkflowOptions)
 		pl.Set("reason", "PodsReadyTimeout")
 		pl.Set("priorityClassName", opts.Prio)
 		if opts.TrueDurationSec != nil {
-			pl.Set("trueDurationSeconds", common.PyFloat(*opts.TrueDurationSec))
+			pl.Set("trueDurationSeconds", *opts.TrueDurationSec)
 		}
 		addExecRecord(cluster, tsEnd, "PartialExecution", pl)
 		return

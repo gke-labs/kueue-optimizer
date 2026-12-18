@@ -16,6 +16,7 @@ package scenarioreadme
 
 import (
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -118,15 +119,15 @@ func extractWorkflowPriority(
 	priorityValueByName map[string]int,
 	kind string,
 ) (string, int) {
-	pcName := strings.TrimSpace(firstTruthyStr(
+	pcName := strings.TrimSpace(firstNonEmpty(
 		labels["kueue.x-k8s.io/priority-class"],
 		annotations["kueue.x-k8s.io/priority-class"],
 	))
 	if pcName == "" {
 		for _, tpl := range schema.IterWorkflowPodTemplates(obj, kind) {
 			pSpec := schema.AsMap(tpl.Template["spec"])
-			if isTruthy(pSpec["priorityClassName"]) {
-				pcName = strings.TrimSpace(pyStr(pSpec["priorityClassName"]))
+			if s := strings.TrimSpace(schema.AsString(pSpec["priorityClassName"])); s != "" {
+				pcName = s
 				break
 			}
 		}
@@ -139,8 +140,12 @@ func extractWorkflowPriority(
 	}
 	if rawPrio, exists := annotations["kueue-optimizer.gke.io/priority"]; exists {
 		pcVal := 0
-		if f, ok := asFloat(rawPrio); ok {
+		if f, ok := schema.AsFloat64(rawPrio); ok {
 			pcVal = int(f)
+		} else if s, ok := rawPrio.(string); ok {
+			if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				pcVal = int(f)
+			}
 		}
 		if pcName != "<default>" {
 			if _, exists := priorityValueByName[pcName]; !exists {
@@ -162,7 +167,7 @@ func extractReplicaCounts(
 		rawRep := schema.AsMap(obj["spec"])["replicas"]
 		rep := 1
 		if rawRep != nil {
-			if n, ok := asInt(rawRep); ok {
+			if n, ok := schema.AsInt(rawRep); ok {
 				if n < 0 {
 					n = 0
 				}
@@ -176,7 +181,7 @@ func extractReplicaCounts(
 	}
 	var readyReplicas *int
 	if kind == "Deployment" && pl["readyReplicas"] != nil {
-		if n, ok := asInt(pl["readyReplicas"]); ok {
+		if n, ok := schema.AsInt(pl["readyReplicas"]); ok {
 			if n < 0 {
 				n = 0
 			}
@@ -374,7 +379,7 @@ func handlePodGroupMemberEvent(
 	state.podToPGKey[schema.NamespaceNameKey{Namespace: wfNS, Name: wfName}] = pgKey
 	state.activeTopWorkflows[wfKey] = evCreationEp
 
-	pgTotRaw := strings.TrimSpace(firstTruthyStr(
+	pgTotRaw := strings.TrimSpace(firstNonEmpty(
 		annotations["kueue.x-k8s.io/pod-group-total-count"],
 		labels["kueue.x-k8s.io/pod-group-total-count"],
 	))

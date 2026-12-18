@@ -40,16 +40,6 @@ func TestMapSliceAndScalarAccessors(t *testing.T) {
 	if got := AsMap(map[string]string(nil)); got != nil {
 		t.Errorf("AsMap(nil map[string]string) = %v, want nil", got)
 	}
-	ord := Obj(K("x", 10), K("y", "z"))
-	if got := AsMap(*ord); !reflect.DeepEqual(got, map[string]any{"x": 10, "y": "z"}) {
-		t.Errorf("AsMap(OrderedObj) = %v", got)
-	}
-	if got := AsMap(ord); !reflect.DeepEqual(got, map[string]any{"x": 10, "y": "z"}) {
-		t.Errorf("AsMap(*OrderedObj) = %v", got)
-	}
-	if got := AsMap((*OrderedObj)(nil)); got != nil {
-		t.Errorf("AsMap(nil *OrderedObj) = %v, want nil", got)
-	}
 	if got := AsMap("nope"); got != nil {
 		t.Errorf("AsMap(string) = %v, want nil", got)
 	}
@@ -96,7 +86,6 @@ func TestMapSliceAndScalarAccessors(t *testing.T) {
 		{uint64(99), 99},
 		{float32(3.0), 3},
 		{float64(42.0), 42},
-		{PyFloat(15), 15},
 		{json.Number("1234"), 1234},
 		{json.Number("12.0"), 12},
 	}
@@ -117,19 +106,16 @@ func TestMapSliceAndScalarAccessors(t *testing.T) {
 		}
 	}
 
-	// AsFloat64 / AsFloat64Finite
+	// AsFloat64
 	if f, ok := AsFloat64(json.Number("3.25")); !ok || f != 3.25 {
 		t.Errorf("AsFloat64(json.Number) = (%v, %v)", f, ok)
 	}
-	if f, ok := AsFloat64Finite(uint32(8)); !ok || f != 8.0 {
-		t.Errorf("AsFloat64Finite(uint32) = (%v, %v)", f, ok)
+	if f, ok := AsFloat64(uint32(8)); !ok || f != 8.0 {
+		t.Errorf("AsFloat64(uint32) = (%v, %v)", f, ok)
 	}
 	for _, bad := range []any{nil, true, false, "3.14", math.NaN(), math.Inf(1), math.Inf(-1), json.Number("NaN")} {
 		if _, ok := AsFloat64(bad); ok {
 			t.Errorf("AsFloat64(%T %v) expected false", bad, bad)
-		}
-		if _, ok := AsFloat64Finite(bad); ok {
-			t.Errorf("AsFloat64Finite(%T %v) expected false", bad, bad)
 		}
 	}
 
@@ -152,22 +138,6 @@ func TestMapSliceAndScalarAccessors(t *testing.T) {
 	}
 	if SliceOfMaps("nope") != nil {
 		t.Errorf("SliceOfMaps(string) expected nil")
-	}
-
-	// StringMap
-	origSM := map[string]string{"a": "1"}
-	clonedSM := StringMap(origSM)
-	clonedSM["a"] = "mutated"
-	if origSM["a"] != "1" {
-		t.Errorf("StringMap aliased input map[string]string")
-	}
-	fromAny := StringMap(map[string]any{"s": "val", "n": 42, "nil": nil, "empty": ""})
-	wantSM := map[string]string{"s": "val", "n": "42", "empty": ""}
-	if !reflect.DeepEqual(fromAny, wantSM) {
-		t.Errorf("StringMap(map[string]any) = %+v, want %+v", fromAny, wantSM)
-	}
-	if StringMap(nil) != nil || StringMap(123) != nil {
-		t.Errorf("StringMap invalid inputs expected nil")
 	}
 
 	// EnsureMap + Meta helpers
@@ -199,24 +169,16 @@ func TestDeepCopyAndComputeMedian(t *testing.T) {
 		"nested": map[string]any{"arr": []any{map[string]any{"k": "v"}}},
 		"strMap": map[string]string{"a": "b"},
 		"strs":   []string{"x", "y"},
-		"ord":    *Obj(K("inner", []any{"p"})),
 	}
 	cp := DeepCopyMap(orig)
 	cp["nested"].(map[string]any)["arr"].([]any)[0].(map[string]any)["k"] = "changed"
 	cp["strMap"].(map[string]string)["a"] = "changed"
 	cp["strs"].([]string)[0] = "changed"
-	ordCp := cp["ord"].(OrderedObj)
-	v, _ := ordCp.Get("inner")
-	v.([]any)[0] = "changed"
 
 	if orig["nested"].(map[string]any)["arr"].([]any)[0].(map[string]any)["k"] != "v" ||
 		orig["strMap"].(map[string]string)["a"] != "b" ||
 		orig["strs"].([]string)[0] != "x" {
 		t.Fatalf("DeepCopyMap did not isolate nested mutations")
-	}
-	origOrdV, _ := orig["ord"].(OrderedObj).Get("inner")
-	if origOrdV.([]any)[0] != "p" {
-		t.Fatalf("DeepCopyMap did not isolate nested OrderedObj mutations")
 	}
 
 	// ComputeMedian

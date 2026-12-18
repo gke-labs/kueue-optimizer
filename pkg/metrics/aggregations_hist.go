@@ -392,7 +392,59 @@ func ComputeHistogramDeltasByGroup(
 	}
 }
 
-// ReportHistogram computes P50, P90, MAX, AVG, COUNT, and differential bucket distribution for spec.
+// HistogramUpperBound returns an honest upper-bound string for a Prometheus histogram's
+// populated buckets: "<=Xs" for the highest populated finite bucket, or ">Xs" when observations
+// exceed the highest finite `le` bucket (falling into `+Inf`).
+func HistogramUpperBound(buckets []BucketPoint, totalCnt float64) string {
+	if len(buckets) == 0 {
+		return "n/a"
+	}
+	sortedB := slices.Clone(buckets)
+	slices.SortFunc(sortedB, func(a, b BucketPoint) int {
+		return cmp.Compare(a.Upper, b.Upper)
+	})
+	prevCum := 0.0
+	highestFiniteLE := math.NaN()
+	lastFiniteCount := 0.0
+	upperPopulatedFiniteLE := math.NaN()
+	infOverflow := false
+	for _, b := range sortedB {
+		diff := b.Count - prevCum
+		if b.Count > prevCum {
+			prevCum = b.Count
+		}
+		if math.IsInf(b.Upper, 1) {
+			if diff > 1e-9 {
+				infOverflow = true
+			}
+			continue
+		}
+		if math.IsNaN(b.Upper) || math.IsInf(b.Upper, -1) {
+			continue
+		}
+		highestFiniteLE = b.Upper
+		lastFiniteCount = prevCum
+		if diff > 1e-9 {
+			upperPopulatedFiniteLE = b.Upper
+		}
+	}
+	if !infOverflow && isFiniteFloat(totalCnt) && totalCnt > lastFiniteCount+1e-9 {
+		infOverflow = true
+	}
+	if infOverflow {
+		if !math.IsNaN(highestFiniteLE) {
+			return fmt.Sprintf(">%.6gs", highestFiniteLE)
+		}
+		return "+Inf"
+	}
+	if !math.IsNaN(upperPopulatedFiniteLE) {
+		return fmt.Sprintf("<=%.6gs", upperPopulatedFiniteLE)
+	}
+	return "n/a"
+}
+
+// ReportHistogram computes P50, P90, MAX_BOUND (upper populated bucket bound), AVG, COUNT,
+// and differential bucket distribution for spec.
 func ReportHistogram(
 	endByName map[string][]Series,
 	startByName map[string][]Series,
@@ -428,13 +480,8 @@ func ReportHistogram(
 
 		p50 := HistogramQuantileFromBuckets(0.50, bSorted)
 		p90 := HistogramQuantileFromBuckets(0.90, bSorted)
-		histMax := HistogramQuantileFromBuckets(1.00, bSorted)
+		maxBound := HistogramUpperBound(bSorted, totalCnt)
 		avg := totalSum / totalCnt
-		if totalCnt == 1 && totalSum > 0 {
-			histMax = totalSum
-		} else if !math.IsNaN(avg) && histMax < avg {
-			histMax = avg
-		}
 
 		var nonEmptyBins []string
 		prevCum := 0.0
@@ -464,7 +511,7 @@ func ReportHistogram(
 			Labels:           gkey,
 			P50:              schema.FormatNum(p50, "s", false),
 			P90:              schema.FormatNum(p90, "s", false),
-			Max:              schema.FormatNum(histMax, "s", false),
+			Max:              maxBound,
 			Avg:              schema.FormatNum(avg, "s", false),
 			Count:            strconv.Itoa(int(math.RoundToEven(totalCnt))),
 			PopulatedBuckets: bucketSummary,
@@ -484,14 +531,14 @@ func formatWaitTimeRow(label string, buckets []BucketPoint, totalSum, totalCnt f
 	}
 }
 
-// ReportAggregatedWaitTimeByPriority computes P50, P90, P99, AVG, and ADMISSIONS aggregated
-// across all ClusterQueues per workload priority class (Section 5.2).
-// When metricName is empty or "kueue_admission_wait_time_seconds" and its `_bucket` series are
-// absent, automatically falls back to "kueue_quota_reserved_wait_time_seconds".
-func ReportAggregatedWaitTimeByPriority(
+// ReportAggregatedWaitTimeByPriorityWithValues computes P50, P90, P99, AVG, and ADMISSIONS
+// aggregated across all ClusterQueues per workload priority class (Section 5.2), sorting priority
+// classes descending by numeric WorkloadPriorityClass.Value when present in priorityValues.
+func ReportAggregatedWaitTimeByPriorityWithValues(
 	endByName map[string][]Series,
 	startByName map[string][]Series,
 	metricName string,
+	priorityValues map[string]int32,
 	resetWarnings *[]string,
 ) [][]string {
 	if metricName == "" {
@@ -500,7 +547,7 @@ func ReportAggregatedWaitTimeByPriority(
 	if len(endByName[metricName+"_bucket"]) == 0 && metricName == "kueue_admission_wait_time_seconds" {
 		alt := "kueue_quota_reserved_wait_time_seconds"
 		if len(endByName[alt+"_bucket"]) > 0 {
-			return ReportAggregatedWaitTimeByPriority(endByName, startByName, alt, resetWarnings)
+			return ReportAggregatedWaitTimeByPriorityWithValues(endByName, startByName, alt, priorityValues, resetWarnings)
 		}
 		return [][]string{}
 	}
@@ -516,7 +563,9 @@ func ReportAggregatedWaitTimeByPriority(
 		return [][]string{}
 	}
 
-	prios := slices.SortedFunc(maps.Keys(deltas.GroupBuckets), ComparePriorityClass)
+	prios := slices.SortedFunc(maps.Keys(deltas.GroupBuckets), func(a, b string) int {
+		return ComparePriorityClassWithValues(a, b, priorityValues)
+	})
 	rows := make([][]string, 0, len(prios)+1)
 	for _, prio := range prios {
 		bSorted := deltas.GroupBuckets[prio]
@@ -544,4 +593,17 @@ func ReportAggregatedWaitTimeByPriority(
 	}
 
 	return rows
+}
+
+// ReportAggregatedWaitTimeByPriority computes P50, P90, P99, AVG, and ADMISSIONS aggregated
+// across all ClusterQueues per workload priority class (Section 5.2).
+// When metricName is empty or "kueue_admission_wait_time_seconds" and its `_bucket` series are
+// absent, automatically falls back to "kueue_quota_reserved_wait_time_seconds".
+func ReportAggregatedWaitTimeByPriority(
+	endByName map[string][]Series,
+	startByName map[string][]Series,
+	metricName string,
+	resetWarnings *[]string,
+) [][]string {
+	return ReportAggregatedWaitTimeByPriorityWithValues(endByName, startByName, metricName, nil, resetWarnings)
 }

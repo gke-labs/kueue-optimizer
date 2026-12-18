@@ -22,58 +22,133 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func ssaQueryParams(fieldManager string) string {
-	q := url.Values{}
-	q.Set("fieldManager", fieldManager)
-	q.Set("force", "true")
-	return q.Encode()
+func (c *ChamberClient) dynamicResourceClient(
+	ctx context.Context,
+	apiVersion, kind, ns, name string,
+) (dynamic.ResourceInterface, string, error) {
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		return nil, "", fmt.Errorf("resource name must be non-empty for kind %q", kind)
+	}
+	gvr, namespaced, _ := c.gvrResolver.Resolve(ctx, apiVersion, kind)
+	path, err := BuildAPIPath(gvr, namespaced, ns, cleanName, c.WorkloadNamespace())
+	if err != nil {
+		return nil, "", err
+	}
+	if !namespaced {
+		return c.dynamic.Resource(gvr), path, nil
+	}
+	effNS := strings.TrimSpace(ns)
+	if effNS == "" {
+		effNS = c.WorkloadNamespace()
+	}
+	return c.dynamic.Resource(gvr).Namespace(effNS), path, nil
 }
 
-// SSAApplyDoc Server-Side Applies a single Kubernetes manifest document.
+func (c *ChamberClient) wrapDynamicError(op, path string, err error, obj any) error {
+	if err == nil {
+		return nil
+	}
+	var statusErr *apierrors.StatusError
+	if errors.As(err, &statusErr) {
+		code := int(statusErr.Status().Code)
+		if code == 0 {
+			code = http.StatusInternalServerError
+		}
+		rawBody, _ := json.Marshal(statusErr.Status())
+		return &APIError{
+			Operation:  op,
+			Path:       path,
+			StatusCode: code,
+			RawBody:    rawBody,
+			Message:    FormatAPIError(op, path, code, rawBody, obj, nil),
+			Err:        err,
+		}
+	}
+	if obj != nil {
+		safeObj := RedactObjForLogging(obj, path, false)
+		return fmt.Errorf("%s %s failed: %w\n\n--- Object YAML that caused the issue (%s %s) ---\n%s\n---",
+			op, path, err, op, path, FormatObjAsYAML(safeObj))
+	}
+	return fmt.Errorf("%s %s failed: %w", op, path, err)
+}
+
+func (c *ChamberClient) withDefaultTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultChamberRequestTimeout)
+}
+
+// SSAApplyDoc Server-Side Applies a single Kubernetes manifest document via client-go dynamic.Interface.
 func (c *ChamberClient) SSAApplyDoc(ctx context.Context, doc map[string]any, fieldManager string) error {
+	if doc == nil {
+		return errors.New("manifest document must not be nil")
+	}
 	fm := strings.TrimSpace(fieldManager)
 	if fm == "" {
 		fm = defaultChamberFieldManager
 	}
-	basePath, err := c.docRESTPath(ctx, doc)
+	apiVersion := schema.AsString(doc["apiVersion"])
+	kind := schema.AsString(doc["kind"])
+	name := strings.TrimSpace(schema.MetaName(doc))
+	resClient, path, err := c.dynamicResourceClient(ctx, apiVersion, kind, schema.MetaNamespace(doc), name)
 	if err != nil {
 		return err
 	}
-	path := basePath + "?" + ssaQueryParams(fm)
-	status, data, err := c.APIRequest(ctx, http.MethodPatch, path, doc, contentTypeApplyPatchYAML, DefaultRequestOptions())
+	payload, err := json.Marshal(doc)
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal SSA document %s: %w", path, err)
 	}
-	if status < 200 || status >= 300 {
-		return c.buildAPIError(ctx, "SSA PATCH", path, status, data, doc)
-	}
-	return nil
+	reqCtx, cancel := c.withDefaultTimeout(ctx)
+	defer cancel()
+	_, err = resClient.Patch(reqCtx, name, types.ApplyPatchType, payload, metav1.PatchOptions{
+		FieldManager: fm,
+		Force:        ptr.To(true),
+	})
+	return c.wrapDynamicError("SSA PATCH", path, err, doc)
 }
 
-// SSAPatchStatus Server-Side Applies the /status subresource of a Kubernetes object document.
+// SSAPatchStatus Server-Side Applies the /status subresource of a Kubernetes object via client-go dynamic.Interface.
 func (c *ChamberClient) SSAPatchStatus(ctx context.Context, doc map[string]any, fieldManager string) error {
+	if doc == nil {
+		return errors.New("manifest document must not be nil")
+	}
 	fm := strings.TrimSpace(fieldManager)
 	if fm == "" {
 		fm = defaultChamberFieldManager
 	}
-	basePath, err := c.docRESTPath(ctx, doc)
+	apiVersion := schema.AsString(doc["apiVersion"])
+	kind := schema.AsString(doc["kind"])
+	name := strings.TrimSpace(schema.MetaName(doc))
+	resClient, basePath, err := c.dynamicResourceClient(ctx, apiVersion, kind, schema.MetaNamespace(doc), name)
 	if err != nil {
 		return err
 	}
-	path := basePath + "/status?" + ssaQueryParams(fm)
-	status, data, err := c.APIRequest(ctx, http.MethodPatch, path, doc, contentTypeApplyPatchYAML, DefaultRequestOptions())
+	payload, err := json.Marshal(doc)
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal SSA status document %s/status: %w", basePath, err)
 	}
-	if status < 200 || status >= 300 {
-		return c.buildAPIError(ctx, "SSA PATCH", path, status, data, doc)
-	}
-	return nil
+	reqCtx, cancel := c.withDefaultTimeout(ctx)
+	defer cancel()
+	_, err = resClient.Patch(reqCtx, name, types.ApplyPatchType, payload, metav1.PatchOptions{
+		FieldManager: fm,
+		Force:        ptr.To(true),
+	}, "status")
+	return c.wrapDynamicError("SSA PATCH", basePath+"/status", err, doc)
 }
 
 // SSAApplyNodeStatus ensures a Node's .status.allocatable and .status.capacity match nodeDoc,
@@ -141,57 +216,54 @@ func (c *ChamberClient) SSAApplyNodeStatus(
 	return c.SSAPatchStatus(ctx, statusDoc, defaultChamberFieldManager)
 }
 
-// MergePatch applies a JSON merge-patch to the target Kubernetes object.
+// MergePatch applies a JSON merge-patch to the target Kubernetes object via client-go dynamic.Interface.
 func (c *ChamberClient) MergePatch(ctx context.Context, apiVersion, kind, ns, name string, patch map[string]any) error {
-	path, err := c.restPathFor(ctx, apiVersion, kind, ns, name)
+	resClient, path, err := c.dynamicResourceClient(ctx, apiVersion, kind, ns, name)
 	if err != nil {
 		return err
 	}
-	status, data, err := c.APIRequest(ctx, http.MethodPatch, path, patch, contentTypeMergePatchJSON, DefaultRequestOptions())
+	payload, err := json.Marshal(patch)
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal merge patch %s: %w", path, err)
 	}
-	if status < 200 || status >= 300 {
-		return c.buildAPIError(ctx, "MERGE PATCH", path, status, data, patch)
-	}
-	return nil
+	reqCtx, cancel := c.withDefaultTimeout(ctx)
+	defer cancel()
+	_, err = resClient.Patch(reqCtx, strings.TrimSpace(name), types.MergePatchType, payload, metav1.PatchOptions{})
+	return c.wrapDynamicError("MERGE PATCH", path, err, patch)
 }
 
-// MergePatchStatus applies a JSON merge-patch to the target object's /status subresource.
+// MergePatchStatus applies a JSON merge-patch to the target object's /status subresource via client-go dynamic.Interface.
 func (c *ChamberClient) MergePatchStatus(ctx context.Context, apiVersion, kind, ns, name string, patch map[string]any) error {
-	basePath, err := c.restPathFor(ctx, apiVersion, kind, ns, name)
+	resClient, basePath, err := c.dynamicResourceClient(ctx, apiVersion, kind, ns, name)
 	if err != nil {
 		return err
 	}
-	path := basePath + "/status"
-	status, data, err := c.APIRequest(ctx, http.MethodPatch, path, patch, contentTypeMergePatchJSON, DefaultRequestOptions())
+	payload, err := json.Marshal(patch)
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal status merge patch %s/status: %w", basePath, err)
 	}
-	if status < 200 || status >= 300 {
-		return c.buildAPIError(ctx, "MERGE PATCH", path, status, data, patch)
-	}
-	return nil
+	reqCtx, cancel := c.withDefaultTimeout(ctx)
+	defer cancel()
+	_, err = resClient.Patch(reqCtx, strings.TrimSpace(name), types.MergePatchType, payload, metav1.PatchOptions{}, "status")
+	return c.wrapDynamicError("MERGE PATCH", basePath+"/status", err, patch)
 }
 
-// GetObj fetches a single Kubernetes object as a decoded JSON map.
+// GetObj fetches a single Kubernetes object via client-go dynamic.Interface.
 func (c *ChamberClient) GetObj(ctx context.Context, apiVersion, kind, ns, name string) (map[string]any, error) {
-	path, err := c.restPathFor(ctx, apiVersion, kind, ns, name)
+	resClient, path, err := c.dynamicResourceClient(ctx, apiVersion, kind, ns, name)
 	if err != nil {
 		return nil, err
 	}
-	status, data, err := c.APIRequest(ctx, http.MethodGet, path, nil, "", DefaultRequestOptions())
+	reqCtx, cancel := c.withDefaultTimeout(ctx)
+	defer cancel()
+	u, err := resClient.Get(reqCtx, strings.TrimSpace(name), metav1.GetOptions{})
 	if err != nil {
-		return nil, err
+		return nil, c.wrapDynamicError("GET", path, err, nil)
 	}
-	if status < 200 || status >= 300 {
-		return nil, c.buildAPIError(ctx, "GET", path, status, data, nil)
+	if u == nil {
+		return map[string]any{}, nil
 	}
-	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, fmt.Errorf("decode GET %s response: %w", path, err)
-	}
-	return out, nil
+	return u.Object, nil
 }
 
 // ListItems fetches a Kubernetes list endpoint and returns its decoded `items` slice.
@@ -221,23 +293,19 @@ func (c *ChamberClient) ListItems(ctx context.Context, path string, opts Request
 	return parsed.Items, nil
 }
 
-// DeleteObj deletes a single Kubernetes object, optionally ignoring HTTP 404.
+// DeleteObj deletes a single Kubernetes object via client-go dynamic.Interface, optionally ignoring HTTP 404.
 func (c *ChamberClient) DeleteObj(ctx context.Context, apiVersion, kind, ns, name string, ignoreNotFound bool) error {
-	path, err := c.restPathFor(ctx, apiVersion, kind, ns, name)
+	resClient, path, err := c.dynamicResourceClient(ctx, apiVersion, kind, ns, name)
 	if err != nil {
 		return err
 	}
-	status, data, err := c.APIRequest(ctx, http.MethodDelete, path, nil, "", DefaultRequestOptions())
-	if err != nil {
-		return err
-	}
-	if ignoreNotFound && status == http.StatusNotFound {
+	reqCtx, cancel := c.withDefaultTimeout(ctx)
+	defer cancel()
+	err = resClient.Delete(reqCtx, strings.TrimSpace(name), metav1.DeleteOptions{})
+	if ignoreNotFound && apierrors.IsNotFound(err) {
 		return nil
 	}
-	if status < 200 || status >= 300 {
-		return c.buildAPIError(ctx, "DELETE", path, status, data, nil)
-	}
-	return nil
+	return c.wrapDynamicError("DELETE", path, err, nil)
 }
 
 // DeleteCollection issues a DELETE against a Kubernetes collection endpoint,
@@ -261,7 +329,7 @@ func (c *ChamberClient) DeleteCollection(ctx context.Context, path string, backg
 		return nil
 	}
 	if status < 200 || status >= 300 {
-		return c.buildAPIError(ctx, "DELETE", targetPath, status, data, nil)
+		return c.buildAPIError("DELETE", targetPath, status, data, nil)
 	}
 	return nil
 }
@@ -286,64 +354,12 @@ func (c *ChamberClient) ApplyManifestsParallel(
 	})
 }
 
-func (c *ChamberClient) restPathFor(ctx context.Context, apiVersion, kind, ns, name string) (string, error) {
-	cleanName := strings.TrimSpace(name)
-	if cleanName == "" {
-		return "", fmt.Errorf("resource name must be non-empty for kind %q", kind)
-	}
-	gvr, namespaced, _ := c.gvrResolver.Resolve(ctx, apiVersion, kind)
-	return BuildAPIPath(gvr, namespaced, ns, cleanName, c.WorkloadNamespace())
-}
-
-func (c *ChamberClient) docRESTPath(ctx context.Context, doc map[string]any) (string, error) {
-	if doc == nil {
-		return "", errors.New("manifest document must not be nil")
-	}
-	apiVersion := schema.AsString(doc["apiVersion"])
-	kind := schema.AsString(doc["kind"])
-	return c.restPathFor(ctx, apiVersion, kind, schema.MetaNamespace(doc), schema.MetaName(doc))
-}
-
-func (c *ChamberClient) fetchExistingObjectForError(ctx context.Context, path string) any {
-	if ctx != nil && ctx.Err() != nil {
-		return nil
-	}
-	cleanPath := strings.SplitN(path, "?", 2)[0]
-	cleanPath = strings.TrimSuffix(cleanPath, "/status")
-	status, raw, err := c.APIRequest(ctx, http.MethodGet, cleanPath, nil, "", FastFailRequestOptions(5*time.Second))
-	if err != nil || status < 200 || status >= 300 || len(raw) == 0 {
-		return nil
-	}
-	var parsed map[string]any
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil
-	}
-	if schema.AsString(parsed["kind"]) == "Status" {
-		return nil
-	}
-	if items := schema.AsSlice(parsed["items"]); items != nil {
-		var out []any
-		secPath := IsSecretPath(cleanPath)
-		for _, it := range items {
-			if m, ok := it.(map[string]any); ok {
-				out = append(out, redactSecretMap(m, secPath))
-			}
-		}
-		return out
-	}
-	return redactSecretMap(parsed, IsSecretPath(cleanPath))
-}
-
-func (c *ChamberClient) buildAPIError(ctx context.Context, op, path string, status int, data []byte, obj any) error {
-	var serverObj any
-	if op != "GET" {
-		serverObj = c.fetchExistingObjectForError(ctx, path)
-	}
+func (c *ChamberClient) buildAPIError(op, path string, status int, data []byte, obj any) error {
 	return &APIError{
 		Operation:  op,
 		Path:       path,
 		StatusCode: status,
 		RawBody:    data,
-		Message:    FormatAPIError(op, path, status, data, obj, serverObj),
+		Message:    FormatAPIError(op, path, status, data, obj, nil),
 	}
 }

@@ -269,10 +269,11 @@ func ResourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, defaultNam
 
 // discoveryGVRResolver resolves unknown GroupKinds through a cached Kubernetes discovery
 // RESTMapper while keeping static GroupKind hits zero-RPC.
+// DeferredDiscoveryRESTMapper is internally synchronized, so network RPCs never hold an outer mutex.
 type discoveryGVRResolver struct {
-	mu     sync.Mutex
-	disc   discovery.DiscoveryInterface
-	mapper *restmapper.DeferredDiscoveryRESTMapper
+	disc       discovery.DiscoveryInterface
+	mapperOnce sync.Once
+	mapper     *restmapper.DeferredDiscoveryRESTMapper
 }
 
 func newDiscoveryGVRResolver(disc discovery.DiscoveryInterface) *discoveryGVRResolver {
@@ -280,6 +281,13 @@ func newDiscoveryGVRResolver(disc discovery.DiscoveryInterface) *discoveryGVRRes
 		return nil
 	}
 	return &discoveryGVRResolver{disc: disc}
+}
+
+func (r *discoveryGVRResolver) getMapper() *restmapper.DeferredDiscoveryRESTMapper {
+	r.mapperOnce.Do(func() {
+		r.mapper = restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(r.disc))
+	})
+	return r.mapper
 }
 
 func (r *discoveryGVRResolver) Resolve(ctx context.Context, apiVersion, kind string) (gvr schema.GroupVersionResource, namespaced bool, known bool) {
@@ -300,16 +308,12 @@ func (r *discoveryGVRResolver) Resolve(ctx context.Context, apiVersion, kind str
 			versions = []string{version}
 		}
 
-		r.mu.Lock()
-		if r.mapper == nil {
-			r.mapper = restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(r.disc))
-		}
-		mapping, err := r.mapper.RESTMappingWithContext(ctx, gk, versions...)
+		mapper := r.getMapper()
+		mapping, err := mapper.RESTMappingWithContext(ctx, gk, versions...)
 		if err != nil && meta.IsNoMatchError(err) {
-			r.mapper.ResetWithContext(ctx)
-			mapping, err = r.mapper.RESTMappingWithContext(ctx, gk, versions...)
+			mapper.ResetWithContext(ctx)
+			mapping, err = mapper.RESTMappingWithContext(ctx, gk, versions...)
 		}
-		r.mu.Unlock()
 
 		if err == nil && mapping != nil {
 			isNS := mapping.Scope != nil && mapping.Scope.Name() == meta.RESTScopeNameNamespace

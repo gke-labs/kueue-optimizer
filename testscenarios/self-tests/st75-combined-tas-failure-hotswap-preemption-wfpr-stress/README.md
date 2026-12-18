@@ -17,7 +17,7 @@
 | **Execution Duration Quantiles** | `min=10s`, `P50=12s`, `AVG=12s`, `P90=14s`, `P99=14s`, `max=14s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **195.83%** · `cpu`: **97.92%** · `memory`: **97.92%** *(over $T_{\text{test}} = 6.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.05%** · `cpu`: **0.03%** · `memory`: **0.03%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.039 --duration 5m` · **10m (`600s`)**: `--speedup 0.020 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 11.8s$)* |
+| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 11.8s < 5\text{m}$; run at `--speedup 1`)* |
 
 ---
 
@@ -52,45 +52,45 @@ metadata:
   name: st-node-00
   uid: 16751fe1-f5c4-cfa8-517e-0eb6a9ba0d70
   labels:
-    type: kwok
+    cloud.google.com/gce-topology-block: st-block-00
+    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
+    cloud.google.com/gke-tpu-partition-2x2x1-id: b00-c00-p221-00
+    cloud.google.com/gke-tpu-partition-2x2x2-id: b00-c00-p222-0
+    cloud.google.com/gke-tpu-partition-2x2x4-id: b00-c00-p224-0
+    cloud.google.com/gke-tpu-partition-2x4x4-id: b00-c00-p244-0
+    cloud.google.com/gke-tpu-partition-4x4x4-id: b00-c00
     kubernetes.io/arch: amd64
+    kubernetes.io/hostname: st-node-00
     kubernetes.io/os: linux
     kubernetes.io/role: agent
-    node-role.kubernetes.io/agent: ""
     kueue-optimizer.gke.io/node-role: agent
-    kubernetes.io/hostname: st-node-00
-    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
-    cloud.google.com/gce-topology-block: st-block-00
-    cloud.google.com/gke-tpu-partition-4x4x4-id: b00-c00
-    cloud.google.com/gke-tpu-partition-2x4x4-id: b00-c00-p244-0
-    cloud.google.com/gke-tpu-partition-2x2x4-id: b00-c00-p224-0
-    cloud.google.com/gke-tpu-partition-2x2x2-id: b00-c00-p222-0
-    cloud.google.com/gke-tpu-partition-2x2x1-id: b00-c00-p221-00
+    node-role.kubernetes.io/agent: ""
+    type: kwok
   annotations:
-    kwok.x-k8s.io/node: fake
-    node.alpha.kubernetes.io/ttl: "0"
+    kueue-optimizer.gke.io/node-accel-count: "4"
+    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
     kueue-optimizer.gke.io/node-cpu: "16"
     kueue-optimizer.gke.io/node-memory: 64Gi
     kueue-optimizer.gke.io/node-pods: "110"
-    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
-    kueue-optimizer.gke.io/node-accel-count: "4"
+    kwok.x-k8s.io/node: fake
+    node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  capacity:
-    cpu: "16"
-    memory: 64Gi
-    pods: "110"
-    google.com/tpu: "4"
   allocatable:
     cpu: "16"
+    google.com/tpu: "4"
     memory: 64Gi
     pods: "110"
+  capacity:
+    cpu: "16"
     google.com/tpu: "4"
+    memory: 64Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kwok kubelet is posting ready status"
+    - message: kwok kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
 ```
 
 ---
@@ -109,13 +109,13 @@ metadata:
   uid: 0cd5b908-2180-912b-496d-01327038d8c0
 spec:
   levels:
-  - nodeLabel: cloud.google.com/gce-topology-block
-  - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
-  - nodeLabel: kubernetes.io/hostname
+    - nodeLabel: cloud.google.com/gce-topology-block
+    - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
+    - nodeLabel: kubernetes.io/hostname
 ```
 
 #### Node Distribution Across `st-slice-topology` Hierarchy Levels
@@ -215,7 +215,7 @@ Additionally, `workflows.json` records **`2`** pre-existing `Admitted` `JobSet` 
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-06-01T00:00:06Z` (offset `+6.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **6.0s** |
 | **Unadmitted Workload Submission Count** | **5** workloads (plus **2** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **50.00 workloads/min** (**3000.0 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **40.00 workloads/min** (**2400.0 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.50s`, `AVG=1.50s`, `P90=3.80s`, `P99=4.88s`, `max=5.00s` |
 
 ```text
@@ -254,18 +254,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 #### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
-| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.039`** | **`--duration 5m`** | `153.2s` | All arrivals submit within `153.2s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. |
-| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.020`** | **`--duration 10m`** | `306.4s` | All arrivals submit within `306.4s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. |
-
-```bash
-# Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-./bin/kueue-optimizer testrunner testscenarios/self-tests/st75-combined-tas-failure-hotswap-preemption-wfpr-stress --speedup 0.039 --duration 5m
-
-# Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-./bin/kueue-optimizer testrunner testscenarios/self-tests/st75-combined-tas-failure-hotswap-preemption-wfpr-stress --speedup 0.020 --duration 10m
-```
+*(Ideal `1.0x` full-cluster service time $T_{100\%} = 11.8s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 

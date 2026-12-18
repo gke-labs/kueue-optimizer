@@ -33,6 +33,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -73,7 +74,7 @@ spec:
       - name: pki
         secret:
           secretName: kwok-pki
-          defaultMode: 0444
+          defaultMode: 0440
       - name: sample-queues
         configMap:
           name: kueue-sample-queues

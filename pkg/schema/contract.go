@@ -149,7 +149,7 @@ const (
 	DefaultFlavorName   = "default-flavor"
 	DefaultTopologyName = "default-topology"
 	DefaultPauseImage   = "registry.k8s.io/pause:3.10"
-	DefaultKueueImage   = "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:main"
+	DefaultKueueImage   = "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:main@sha256:689c862a73a247156da7b9c8781e637dd9fad69c127a25b0e47316427c68a1eb"
 
 	DefaultAPIServerPort       = 16443
 	DefaultPrometheusBasePort  = 19090
@@ -171,9 +171,12 @@ const (
 	MultiKueuePartOfLabelValue = "kueue-optimizer-multikueue"
 
 	CABundlePlaceholder = "__KWOK_CA_BUNDLE__"
-	// MetricsTokenCSV is bound strictly to read-only nonResourceURLs /metrics via
-	// ClusterRole/kueue-metrics-reader in kueue-bootstrap.yaml.
-	MetricsTokenCSV = "kwok-metrics-reader-token,kwok-metrics-reader,1001,\"kwok-metrics-readers\"\n"
+	// LegacyMetricsReaderToken is the fallback token for pre-existing chambers deployed before
+	// per-chamber random token generation; new chambers generate a 256-bit random token.
+	LegacyMetricsReaderToken = "kwok-metrics-reader-token"
+	// MetricsTokenCSV is the legacy static token.csv fallback, bound strictly to read-only
+	// nonResourceURLs /metrics via ClusterRole/kueue-metrics-reader in kueue-bootstrap.yaml.
+	MetricsTokenCSV = LegacyMetricsReaderToken + ",kwok-metrics-reader,1001,\"kwok-metrics-readers\"\n"
 	PKISecretName   = "kwok-pki"
 )
 

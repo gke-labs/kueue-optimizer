@@ -16,13 +16,15 @@ package k8sclient
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/url"
 	"sort"
 	"strings"
 	"time"
+
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -130,138 +132,135 @@ func (c *ChamberClient) WaitForCRDs(ctx context.Context, requiredCRDs []string, 
 
 // EnsureKueueWebhookNamespaceExclusions ensures Kueue's mutating and validating webhooks
 // exclude excludedNamespaces, label kueue.x-k8s.io/exclude=true, and (on mpod.kb.io)
-// object label kueue-optimizer.gke.io/initial-pod=true.
+// object label kueue-optimizer.gke.io/initial-pod=true, using typed client-go AdmissionregistrationV1.
 func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Context, excludedNamespaces []string) error {
-	targets := []struct {
-		kind string
-		path string
-	}{
-		{
-			kind: "MutatingWebhookConfiguration",
-			path: "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/kueue-mutating-webhook-configuration",
-		},
-		{
-			kind: "ValidatingWebhookConfiguration",
-			path: "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/kueue-validating-webhook-configuration",
-		},
-	}
+	reqCtx, cancel := c.withDefaultTimeout(ctx)
+	defer cancel()
 
-	for _, target := range targets {
-		status, raw, err := c.APIRequest(ctx, http.MethodGet, target.path, nil, "", DefaultRequestOptions())
-		if err != nil {
-			return err
+	// 1. MutatingWebhookConfiguration
+	const mwhName = "kueue-mutating-webhook-configuration"
+	mwh, err := c.clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(reqCtx, mwhName, metav1.GetOptions{})
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			return c.wrapDynamicError("GET", "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/"+mwhName, err, nil)
 		}
-		if status == http.StatusNotFound {
-			continue
-		}
-		if status != http.StatusOK || len(raw) == 0 {
-			return c.buildAPIError(ctx, "GET", target.path, status, raw, nil)
-		}
-		var obj map[string]any
-		if err := json.Unmarshal(raw, &obj); err != nil {
-			return fmt.Errorf("decode %s: %w", target.path, err)
-		}
-
-		webhooks := schema.AsSlice(obj["webhooks"])
-		if len(webhooks) == 0 {
-			continue
-		}
-
-		changed := patchWebhookSelectors(target.kind, webhooks, excludedNamespaces)
-		if changed {
-			patchDoc := map[string]any{
-				"apiVersion": "admissionregistration.k8s.io/v1",
-				"kind":       target.kind,
-				"metadata":   map[string]any{"name": schema.MetaName(obj)},
-				"webhooks":   webhooks,
+	} else if len(mwh.Webhooks) > 0 {
+		changed := false
+		for i := range mwh.Webhooks {
+			wh := &mwh.Webhooks[i]
+			if wh.NamespaceSelector == nil {
+				continue
 			}
-			if err := c.SSAApplyDoc(ctx, patchDoc, ""); err != nil {
+			if ensureTypedNamespaceSelectorExclusions(wh.NamespaceSelector, excludedNamespaces) {
+				changed = true
+			}
+			if wh.Name == "mpod.kb.io" {
+				if wh.ObjectSelector == nil {
+					wh.ObjectSelector = &metav1.LabelSelector{}
+				}
+				if ensureLabelSelectorNotIn(wh.ObjectSelector, initialPodSelectorKey, "true") {
+					changed = true
+				}
+			}
+		}
+		if changed {
+			patchObj := map[string]any{
+				"apiVersion": "admissionregistration.k8s.io/v1",
+				"kind":       "MutatingWebhookConfiguration",
+				"metadata":   map[string]any{"name": mwh.Name},
+				"webhooks":   mwh.Webhooks,
+			}
+			if err := c.SSAApplyDoc(reqCtx, patchObj, ""); err != nil {
 				return err
 			}
 		}
 	}
+
+	// 2. ValidatingWebhookConfiguration
+	const vwhName = "kueue-validating-webhook-configuration"
+	vwh, err := c.clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(reqCtx, vwhName, metav1.GetOptions{})
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			return c.wrapDynamicError("GET", "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/"+vwhName, err, nil)
+		}
+	} else if len(vwh.Webhooks) > 0 {
+		changed := false
+		for i := range vwh.Webhooks {
+			wh := &vwh.Webhooks[i]
+			if wh.NamespaceSelector == nil {
+				continue
+			}
+			if ensureTypedNamespaceSelectorExclusions(wh.NamespaceSelector, excludedNamespaces) {
+				changed = true
+			}
+		}
+		if changed {
+			patchObj := map[string]any{
+				"apiVersion": "admissionregistration.k8s.io/v1",
+				"kind":       "ValidatingWebhookConfiguration",
+				"metadata":   map[string]any{"name": vwh.Name},
+				"webhooks":   vwh.Webhooks,
+			}
+			if err := c.SSAApplyDoc(reqCtx, patchObj, ""); err != nil {
+				return err
+			}
+		}
+	}
+
+	_ = admissionregistrationv1.SchemeGroupVersion
 	return nil
 }
 
-func patchWebhookSelectors(kind string, webhooks []any, excludedNamespaces []string) bool {
+func ensureTypedNamespaceSelectorExclusions(sel *metav1.LabelSelector, excludedNamespaces []string) bool {
+	if sel == nil {
+		return false
+	}
 	changed := false
-	for _, rawWH := range webhooks {
-		wh, ok := rawWH.(map[string]any)
-		if !ok {
-			continue
-		}
-		nsSel, ok := wh["namespaceSelector"].(map[string]any)
-		if !ok || nsSel == nil {
-			continue
-		}
-		exprs := schema.AsSlice(nsSel["matchExpressions"])
-		var nameExpr, exclLabelExpr map[string]any
-		for _, rawEx := range exprs {
-			ex, ok := rawEx.(map[string]any)
-			if !ok {
-				continue
-			}
-			key := schema.AsString(ex["key"])
-			op := schema.AsString(ex["operator"])
-			if key == "kubernetes.io/metadata.name" && op == "NotIn" {
-				nameExpr = ex
-			} else if key == kueueExcludeLabelKey && op == "NotIn" {
-				exclLabelExpr = ex
-			}
-		}
-
-		if nameExpr != nil {
-			vals := schema.AsSlice(nameExpr["values"])
-			existing := make(map[string]struct{}, len(vals))
-			for _, v := range vals {
-				existing[schema.AnyToString(v)] = struct{}{}
+	hasExclLabel := false
+	for i := range sel.MatchExpressions {
+		ex := &sel.MatchExpressions[i]
+		if ex.Key == "kubernetes.io/metadata.name" && ex.Operator == metav1.LabelSelectorOpNotIn {
+			existing := make(map[string]struct{}, len(ex.Values))
+			for _, v := range ex.Values {
+				existing[v] = struct{}{}
 			}
 			for _, nsName := range excludedNamespaces {
 				if nsName == "" {
 					continue
 				}
 				if _, present := existing[nsName]; !present {
-					vals = append(vals, nsName)
+					ex.Values = append(ex.Values, nsName)
 					existing[nsName] = struct{}{}
 					changed = true
 				}
 			}
-			nameExpr["values"] = vals
-		}
-
-		if exclLabelExpr == nil {
-			exprs = append(exprs, map[string]any{
-				"key":      kueueExcludeLabelKey,
-				"operator": "NotIn",
-				"values":   []any{"true"},
-			})
-			changed = true
-		}
-		nsSel["matchExpressions"] = exprs
-
-		if kind == "MutatingWebhookConfiguration" && schema.AsString(wh["name"]) == "mpod.kb.io" {
-			objSel := schema.EnsureMap(wh, "objectSelector")
-			objExprs := schema.AsSlice(objSel["matchExpressions"])
-			hasInitialPodExcl := false
-			for _, rawEx := range objExprs {
-				ex, ok := rawEx.(map[string]any)
-				if ok && schema.AsString(ex["key"]) == initialPodSelectorKey && schema.AsString(ex["operator"]) == "NotIn" {
-					hasInitialPodExcl = true
-					break
-				}
-			}
-			if !hasInitialPodExcl {
-				objExprs = append(objExprs, map[string]any{
-					"key":      initialPodSelectorKey,
-					"operator": "NotIn",
-					"values":   []any{"true"},
-				})
-				objSel["matchExpressions"] = objExprs
-				changed = true
-			}
+		} else if ex.Key == kueueExcludeLabelKey && ex.Operator == metav1.LabelSelectorOpNotIn {
+			hasExclLabel = true
 		}
 	}
+	if !hasExclLabel {
+		sel.MatchExpressions = append(sel.MatchExpressions, metav1.LabelSelectorRequirement{
+			Key:      kueueExcludeLabelKey,
+			Operator: metav1.LabelSelectorOpNotIn,
+			Values:   []string{"true"},
+		})
+		changed = true
+	}
 	return changed
+}
+
+func ensureLabelSelectorNotIn(sel *metav1.LabelSelector, key, value string) bool {
+	for _, ex := range sel.MatchExpressions {
+		if ex.Key == key && ex.Operator == metav1.LabelSelectorOpNotIn {
+			return false
+		}
+	}
+	sel.MatchExpressions = append(sel.MatchExpressions, metav1.LabelSelectorRequirement{
+		Key:      key,
+		Operator: metav1.LabelSelectorOpNotIn,
+		Values:   []string{value},
+	})
+	return true
 }
 
 // ClearWorkloadNamespace deletes workload collections in parent-before-child order

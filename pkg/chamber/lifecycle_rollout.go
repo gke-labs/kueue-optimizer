@@ -143,9 +143,14 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 		return fmt.Errorf("patch ConfigMap/kueue-manager-config to drop featureGate(s) [%s]: %w", strings.Join(dropped, ", "), patchErr)
 	}
 
-	// Mutate fgState, update in-memory config, and trigger restart ONLY after PatchConfigMap succeeds.
+	// Mutate fgState, update in-memory config and effectiveFeatureGates, and trigger restart ONLY after PatchConfigMap succeeds.
 	m.mu.Lock()
 	m.renderedControllerManagerConfigYAML = updatedCfg
+	if m.effectiveFeatureGates != nil {
+		for _, g := range dropped {
+			delete(m.effectiveFeatureGates, g)
+		}
+	}
 	m.mu.Unlock()
 	for _, g := range dropped {
 		delete(fgState, g)

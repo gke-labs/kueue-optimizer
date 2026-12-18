@@ -125,6 +125,44 @@ func resolveRootCohort(cohortName string, cohortParentMap map[string]string, kno
 	return best
 }
 
+// ResourceFairness holds Jain's fairness index across active ClusterQueues' time-averaged
+// utilization for one resource type.
+type ResourceFairness struct {
+	Resource          string  `json:"resource"`
+	ActiveCQCount     int     `json:"activeCQCount"`
+	JainFairnessIndex float64 `json:"jainFairnessIndex"`
+}
+
+// FairnessSummary holds Jain's fairness index results across all resources.
+type FairnessSummary struct {
+	ByResource []ResourceFairness `json:"byResource"`
+}
+
+// JainFairnessIndex computes Jain's fairness index: (sum x_i)^2 / (n * sum x_i^2)
+// across non-negative finite values. Returns 0 when empty, and 1.0 when all values are 0.
+func JainFairnessIndex(vals []float64) float64 {
+	var finite []float64
+	for _, v := range vals {
+		if isFiniteFloat(v) && v >= 0.0 {
+			finite = append(finite, v)
+		}
+	}
+	n := len(finite)
+	if n == 0 {
+		return 0.0
+	}
+	sum := 0.0
+	sumSq := 0.0
+	for _, v := range finite {
+		sum += v
+		sumSq += v * v
+	}
+	if sumSq == 0.0 {
+		return 1.0
+	}
+	return (sum * sum) / (float64(n) * sumSq)
+}
+
 func buildQuotaScopeRows(
 	quotaMap quotaResourceMap,
 	usageMap quotaResourceMap,
@@ -134,6 +172,7 @@ func buildQuotaScopeRows(
 	entityPrefix string,
 	aggregateTotalsFn func(res string, ts float64, qByEntity, uByEntity map[string]float64) (float64, float64),
 	zeroQuotaFallbackFn func(res string, ts float64, entity string) float64,
+	fairnessOut *[]ResourceFairness,
 ) [][]string {
 	resources := slices.Sorted(maps.Keys(quotaMap))
 
@@ -146,7 +185,6 @@ func buildQuotaScopeRows(
 		timestamps := slices.Sorted(maps.Keys(tsQuota))
 
 		var totalUtilSamples []float64
-		var perEntityUtilSamples []float64
 		perEntityUtilByName := make(map[string][]float64)
 		perEntityFallbackUtilByName := make(map[string][]float64)
 		perEntityUsedByName := make(map[string][]float64)
@@ -194,7 +232,6 @@ func buildQuotaScopeRows(
 				if eQ > 0 {
 					activeEntitiesForRatio[entity] = struct{}{}
 					ratio := (eU / eQ) * 100.0
-					perEntityUtilSamples = append(perEntityUtilSamples, ratio)
 					perEntityUtilByName[entity] = append(perEntityUtilByName[entity], ratio)
 				} else if zeroQuotaFallbackFn != nil {
 					if fbQ := zeroQuotaFallbackFn(res, ts, entity); fbQ > 0 {
@@ -204,29 +241,48 @@ func buildQuotaScopeRows(
 			}
 		}
 
-		if p50, p90, p99, avg, ok := schema.SummarizeSamples(totalUtilSamples); ok {
+		if totStats := schema.CalcSummaryStats(totalUtilSamples); totStats.Count > 0 {
 			avgU := meanSlice(totalUsedSamples)
 			avgQ := meanSlice(totalQuotaSamples)
 			rows = append(rows, []string{
 				fmt.Sprintf("%s (All)", scopePlural),
 				res,
-				schema.FormatPct(p50),
-				schema.FormatPct(p90),
-				schema.FormatPct(p99),
-				schema.FormatPct(avg),
+				schema.FormatPct(totStats.P50),
+				schema.FormatPct(totStats.P90),
+				schema.FormatPct(totStats.P99),
+				schema.FormatPct(totStats.Avg),
+				schema.FormatPct(totStats.Max),
 				fmt.Sprintf("%s / %s", schema.FormatNum(avgU, "", isBytes), schema.FormatNum(avgQ, "", isBytes)),
 			})
 		}
 
-		if len(activeEntitiesForRatio) > 1 && len(perEntityUtilSamples) > 0 {
-			if p50, p90, p99, avg, ok := schema.SummarizeSamples(perEntityUtilSamples); ok {
+		// Compute time-averaged utilization per active entity first, then summarize
+		// (P50 / P90 / P99 / AVG / MAX) and Jain's fairness across entities so entities
+		// with different sample counts receive equal weight.
+		activeEntitiesSorted := slices.Sorted(maps.Keys(activeEntitiesForRatio))
+		entityTimeAvgs := make([]float64, 0, len(activeEntitiesSorted))
+		for _, entity := range activeEntitiesSorted {
+			if samples := perEntityUtilByName[entity]; len(samples) > 0 {
+				entityTimeAvgs = append(entityTimeAvgs, meanSlice(samples))
+			}
+		}
+		if fairnessOut != nil && len(entityTimeAvgs) > 0 {
+			*fairnessOut = append(*fairnessOut, ResourceFairness{
+				Resource:          res,
+				ActiveCQCount:     len(entityTimeAvgs),
+				JainFairnessIndex: JainFairnessIndex(entityTimeAvgs),
+			})
+		}
+		if len(entityTimeAvgs) > 1 {
+			if entStats := schema.CalcSummaryStats(entityTimeAvgs); entStats.Count > 0 {
 				rows = append(rows, []string{
-					fmt.Sprintf("%s (%s, n=%d)", scopePlural, perEntityTag, len(activeEntitiesForRatio)),
+					fmt.Sprintf("%s (%s, n=%d)", scopePlural, perEntityTag, len(entityTimeAvgs)),
 					res,
-					schema.FormatPct(p50),
-					schema.FormatPct(p90),
-					schema.FormatPct(p99),
-					schema.FormatPct(avg),
+					schema.FormatPct(entStats.P50),
+					schema.FormatPct(entStats.P90),
+					schema.FormatPct(entStats.P99),
+					schema.FormatPct(entStats.Avg),
+					schema.FormatPct(entStats.Max),
 					perEntityNote,
 				})
 			}
@@ -237,14 +293,15 @@ func buildQuotaScopeRows(
 		for _, entity := range sortedEntities {
 			eAvgU := meanSlice(perEntityUsedByName[entity])
 			eAvgQ := meanSlice(perEntityQuotaByName[entity])
-			if eP50, eP90, eP99, eAvg, ok := schema.SummarizeSamples(perEntityUtilByName[entity]); ok {
+			if eStats := schema.CalcSummaryStats(perEntityUtilByName[entity]); eStats.Count > 0 {
 				rows = append(rows, []string{
 					fmt.Sprintf("%s: %s", entityPrefix, entity),
 					res,
-					schema.FormatPct(eP50),
-					schema.FormatPct(eP90),
-					schema.FormatPct(eP99),
-					schema.FormatPct(eAvg),
+					schema.FormatPct(eStats.P50),
+					schema.FormatPct(eStats.P90),
+					schema.FormatPct(eStats.P99),
+					schema.FormatPct(eStats.Avg),
+					schema.FormatPct(eStats.Max),
 					fmt.Sprintf("%s / %s", schema.FormatNum(eAvgU, "", isBytes), schema.FormatNum(eAvgQ, "", isBytes)),
 				})
 			} else {
@@ -252,20 +309,22 @@ func buildQuotaScopeRows(
 				if eAvgU > 0 {
 					usedQuotaStr += " (borrowed)"
 				}
-				if fbP50, fbP90, fbP99, fbAvg, ok := schema.SummarizeSamples(perEntityFallbackUtilByName[entity]); ok {
+				if fbStats := schema.CalcSummaryStats(perEntityFallbackUtilByName[entity]); fbStats.Count > 0 {
 					rows = append(rows, []string{
 						fmt.Sprintf("%s: %s", entityPrefix, entity),
 						res,
-						fmt.Sprintf("%s (cohort)", schema.FormatPct(fbP50)),
-						fmt.Sprintf("%s (cohort)", schema.FormatPct(fbP90)),
-						fmt.Sprintf("%s (cohort)", schema.FormatPct(fbP99)),
-						fmt.Sprintf("%s (cohort)", schema.FormatPct(fbAvg)),
+						fmt.Sprintf("%s (cohort)", schema.FormatPct(fbStats.P50)),
+						fmt.Sprintf("%s (cohort)", schema.FormatPct(fbStats.P90)),
+						fmt.Sprintf("%s (cohort)", schema.FormatPct(fbStats.P99)),
+						fmt.Sprintf("%s (cohort)", schema.FormatPct(fbStats.Avg)),
+						fmt.Sprintf("%s (cohort)", schema.FormatPct(fbStats.Max)),
 						usedQuotaStr,
 					})
 				} else {
 					rows = append(rows, []string{
 						fmt.Sprintf("%s: %s", entityPrefix, entity),
 						res,
+						"N/A (0 quota)",
 						"N/A (0 quota)",
 						"N/A (0 quota)",
 						"N/A (0 quota)",
@@ -297,6 +356,7 @@ func buildCQQuotaRows(
 	cqCohortByName map[string]string,
 	allCohortsByRes map[string]map[string]struct{},
 	cohortParentMap map[string]string,
+	fairnessOut *[]ResourceFairness,
 ) [][]string {
 	cohortQByResTS := make(map[string]map[float64]map[string]float64, len(cohortQuotaMap))
 	for res, tsMap := range cohortQuotaMap {
@@ -370,10 +430,11 @@ func buildCQQuotaRows(
 		cqUsageMap,
 		"ClusterQueue Quotas",
 		"Per-CQ",
-		"per-queue ratio",
+		"per-CQ time-avg usage",
 		"ClusterQueue",
 		cqTotals,
 		cqZeroQuotaFallback,
+		fairnessOut,
 	)
 }
 
@@ -425,9 +486,10 @@ func buildCohortQuotaRows(
 		cohortUsageMap,
 		"Cohort Quotas",
 		"Per-Cohort",
-		"per-cohort ratio",
+		"per-cohort time-avg resv",
 		"Cohort",
 		cohortTotals,
+		nil,
 		nil,
 	)
 }
@@ -455,9 +517,14 @@ func hasAnyQuotaSamples(m quotaResourceMap) bool {
 	return false
 }
 
-// ReportAggregatedQuotaUtilization computes P50, P90, P99, and AVG utilization (%) of
-// ClusterQueue and Cohort quotas per resource type (Section 5.1).
-func ReportAggregatedQuotaUtilization(rangeByName map[string][]Series, start float64, end *float64) [][]string {
+// ReportAggregatedQuotaUtilizationWithFairness computes P50, P90, P99, AVG, and MAX utilization (%)
+// of ClusterQueue (admitted usage) and Cohort (subtree reservations) quotas per resource type
+// (Section 5.1), along with Jain's fairness index across active ClusterQueues' time-averaged utilization.
+func ReportAggregatedQuotaUtilizationWithFairness(
+	rangeByName map[string][]Series,
+	start float64,
+	end *float64,
+) ([][]string, FairnessSummary) {
 	cqQuotaSeries := rangeByName["kueue_cluster_queue_nominal_quota"]
 	cqUsageRaw := rangeByName["kueue_cluster_queue_resource_usage"]
 	cqResvRaw := rangeByName["kueue_cluster_queue_resource_reservation"]
@@ -471,6 +538,38 @@ func ReportAggregatedQuotaUtilization(rangeByName map[string][]Series, start flo
 		res string
 	}
 
+	mergePrimaryWithFallback := func(primary, fallback []Series, upperEnd *float64) []Series {
+		if len(primary) == 0 {
+			return fallback
+		}
+		if len(fallback) == 0 {
+			return primary
+		}
+		covered := make(map[cqFlvRes]struct{}, len(primary))
+		for _, s := range primary {
+			if seriesHasInWindowSample(s, start, upperEnd) {
+				covered[cqFlvRes{
+					cq:  strings.TrimSpace(s.Metric["cluster_queue"]),
+					flv: strings.TrimSpace(s.Metric["flavor"]),
+					res: strings.TrimSpace(s.Metric["resource"]),
+				}] = struct{}{}
+			}
+		}
+		merged := make([]Series, len(primary), len(primary)+len(fallback))
+		copy(merged, primary)
+		for _, s := range fallback {
+			key := cqFlvRes{
+				cq:  strings.TrimSpace(s.Metric["cluster_queue"]),
+				flv: strings.TrimSpace(s.Metric["flavor"]),
+				res: strings.TrimSpace(s.Metric["resource"]),
+			}
+			if _, ok := covered[key]; !ok {
+				merged = append(merged, s)
+			}
+		}
+		return merged
+	}
+
 	indexAll := func(upperEnd *float64) (
 		map[string]string,
 		quotaResourceMap,
@@ -480,35 +579,10 @@ func ReportAggregatedQuotaUtilization(rangeByName map[string][]Series, start flo
 		map[string]map[string]struct{},
 		map[string]map[string]struct{},
 	) {
-		var cqUsageSeries []Series
-		if len(cqUsageRaw) == 0 {
-			cqUsageSeries = cqResvRaw
-		} else if len(cqResvRaw) == 0 {
-			cqUsageSeries = cqUsageRaw
-		} else {
-			covered := make(map[cqFlvRes]struct{}, len(cqUsageRaw))
-			for _, s := range cqUsageRaw {
-				if seriesHasInWindowSample(s, start, upperEnd) {
-					covered[cqFlvRes{
-						cq:  strings.TrimSpace(s.Metric["cluster_queue"]),
-						flv: strings.TrimSpace(s.Metric["flavor"]),
-						res: strings.TrimSpace(s.Metric["resource"]),
-					}] = struct{}{}
-				}
-			}
-			cqUsageSeries = make([]Series, len(cqUsageRaw), len(cqUsageRaw)+len(cqResvRaw))
-			copy(cqUsageSeries, cqUsageRaw)
-			for _, s := range cqResvRaw {
-				key := cqFlvRes{
-					cq:  strings.TrimSpace(s.Metric["cluster_queue"]),
-					flv: strings.TrimSpace(s.Metric["flavor"]),
-					res: strings.TrimSpace(s.Metric["resource"]),
-				}
-				if _, ok := covered[key]; !ok {
-					cqUsageSeries = append(cqUsageSeries, s)
-				}
-			}
-		}
+		// CQ rows measure usage (falling back to reservation only if usage is absent).
+		cqUsageSeries := mergePrimaryWithFallback(cqUsageRaw, cqResvRaw, upperEnd)
+		// Cohort fallback rows measure reservations (falling back to usage only if reservation is absent).
+		cqResvForCohortFallback := mergePrimaryWithFallback(cqResvRaw, cqUsageRaw, upperEnd)
 
 		cohortByName := make(map[string]string)
 		cqq, _ := indexQuotaSeriesByResource(cqQuotaSeries, start, "cluster_queue", upperEnd, false, cohortByName, true)
@@ -534,7 +608,7 @@ func ReportAggregatedQuotaUtilization(rangeByName map[string][]Series, start flo
 			}
 			if hasMissingCohort {
 				cqCohQ, cqCohsQ := indexQuotaSeriesByResource(cqQuotaSeries, start, "cohort", upperEnd, true, nil, false)
-				cqCohU, _ := indexQuotaSeriesByResource(cqUsageSeries, start, "cohort", upperEnd, true, nil, false)
+				cqCohU, _ := indexQuotaSeriesByResource(cqResvForCohortFallback, start, "cohort", upperEnd, true, nil, false)
 				for res, cNames := range cqCohsQ {
 					missingC := make(map[string]struct{})
 					for c := range cNames {
@@ -579,7 +653,7 @@ func ReportAggregatedQuotaUtilization(rangeByName map[string][]Series, start flo
 			}
 		} else {
 			cohq, cohsQ = indexQuotaSeriesByResource(cqQuotaSeries, start, "cohort", upperEnd, true, nil, false)
-			cohu, cohsU = indexQuotaSeriesByResource(cqUsageSeries, start, "cohort", upperEnd, true, nil, false)
+			cohu, cohsU = indexQuotaSeriesByResource(cqResvForCohortFallback, start, "cohort", upperEnd, true, nil, false)
 		}
 		return cohortByName, cqq, cqu, cohq, cohu, cohsQ, cohsU
 	}
@@ -608,10 +682,18 @@ func ReportAggregatedQuotaUtilization(rangeByName map[string][]Series, start flo
 		}
 	}
 
-	rows := buildCQQuotaRows(cqQuotaMap, cqUsageMap, cohortQuotaMap, cqCohortByName, allCohortsByRes, cohortParentMap)
+	fairnessByRes := make([]ResourceFairness, 0)
+	rows := buildCQQuotaRows(cqQuotaMap, cqUsageMap, cohortQuotaMap, cqCohortByName, allCohortsByRes, cohortParentMap, &fairnessByRes)
 	rows = append(rows, buildCohortQuotaRows(cohortQuotaMap, cohortUsageMap, allCohortsByRes, cohortParentMap)...)
 	if rows == nil {
-		return [][]string{}
+		rows = [][]string{}
 	}
+	return rows, FairnessSummary{ByResource: fairnessByRes}
+}
+
+// ReportAggregatedQuotaUtilization computes P50, P90, P99, AVG, and MAX utilization (%) of
+// ClusterQueue and Cohort quotas per resource type (Section 5.1).
+func ReportAggregatedQuotaUtilization(rangeByName map[string][]Series, start float64, end *float64) [][]string {
+	rows, _ := ReportAggregatedQuotaUtilizationWithFairness(rangeByName, start, end)
 	return rows
 }

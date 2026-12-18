@@ -146,8 +146,16 @@ func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, 
 				nsWLItems = append(nsWLItems, w)
 			}
 		}
+	} else if wc := s.mgr.WatchCache(); wc != nil && wc.HasSynced() {
+		if items, wErr := wc.ListWorkloads(delEv.Namespace); wErr == nil {
+			nsWLItems = items
+		}
 	} else {
-		nsWLItems, _ = s.client.ListItems(ctx, fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", delEv.Namespace), k8sclient.DefaultRequestOptions())
+		var listErr error
+		nsWLItems, listErr = s.client.ListItems(ctx, fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", delEv.Namespace), k8sclient.DefaultRequestOptions())
+		if listErr != nil && s.out != nil {
+			fmt.Fprintf(s.out, "  ! [warn] failed listing Workloads in '%s' before delete: %v\n", delEv.Namespace, listErr)
+		}
 	}
 
 	for _, wlIt := range nsWLItems {

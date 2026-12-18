@@ -136,11 +136,13 @@ func CleanupMultiKueueChambers(ctx context.Context, opts TestrunnerOptions, out 
 		promP := a.PrometheusPort
 		regP := a.RegistryPort
 		m, err := chamber.NewChamberManager(chamber.ChamberOptions{
-			ChamberNamespace: a.ChamberNamespace,
-			APIServerPort:    a.APIServerPort,
-			PrometheusPort:   &promP,
-			RegistryPort:     &regP,
-			RootDir:          opts.RootDir,
+			ChamberNamespace:   a.ChamberNamespace,
+			APIServerPort:      a.APIServerPort,
+			PrometheusPort:     &promP,
+			RegistryPort:       &regP,
+			DeployDir:          opts.DeployDir,
+			RootDir:            opts.RootDir,
+			HostKubeconfigPath: opts.HostKubeconfigPath,
 		})
 		if err != nil {
 			for _, prev := range managers {

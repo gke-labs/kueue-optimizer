@@ -500,7 +500,7 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 		return err
 	}
 	delOpts := map[string]any{
-		"apiVersion":        "meta/v1",
+		"apiVersion":        "v1",
 		"kind":              "DeleteOptions",
 		"propagationPolicy": "Foreground",
 	}
@@ -565,8 +565,8 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 	if waitGone {
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			stChk, _, _ := client.APIRequest(ctx, "GET", delPath, nil, "", k8sclient.DefaultRequestOptions())
-			if stChk == 404 {
+			stChk, _, chkErr := client.APIRequest(ctx, "GET", delPath, nil, "", k8sclient.DefaultRequestOptions())
+			if chkErr == nil && stChk == 404 {
 				break
 			}
 			if schema.SleepContext(ctx, 100*time.Millisecond) != nil {

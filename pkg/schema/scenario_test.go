@@ -305,7 +305,8 @@ func TestExtractPodSpecResourcesAndTemplates(t *testing.T) {
 		{"JobSet", map[string]any{"kind": "JobSet", "spec": map[string]any{"replicatedJobs": []any{
 			map[string]any{"name": "w", "replicas": 2, "template": map[string]any{"spec": map[string]any{"parallelism": 3, "template": podTpl}}},
 		}}}, 1, 6},
-		{"Job", map[string]any{"kind": "Job", "spec": map[string]any{"completions": 4, "template": podTpl}}, 1, 4},
+		{"JobSequentialDefaultParallelism", map[string]any{"kind": "Job", "spec": map[string]any{"completions": 4, "template": podTpl}}, 1, 1},
+		{"JobExplicitParallelism", map[string]any{"kind": "Job", "spec": map[string]any{"parallelism": 4, "completions": 4, "template": podTpl}}, 1, 4},
 		{"Deployment", map[string]any{"kind": "Deployment", "spec": map[string]any{"replicas": 3, "template": podTpl}}, 1, 3},
 		{"StatefulSet", map[string]any{"kind": "StatefulSet", "spec": map[string]any{"replicas": 2, "template": podTpl}}, 1, 2},
 		{"ReplicaSet", map[string]any{"kind": "ReplicaSet", "spec": map[string]any{"replicas": 5, "template": podTpl}}, 1, 5},

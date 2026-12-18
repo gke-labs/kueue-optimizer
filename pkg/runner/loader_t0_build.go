@@ -231,9 +231,9 @@ func buildInitialWorkloadsAndPods(
 		activeCandidates, qualifyingInitialPods, pi, execIndex, scheduledNotAdmittedOwners, opts,
 	)
 
-	remNodeAlloc := make(map[string]map[string]float64, pi.Nodes.Len())
-	for _, nName := range pi.Nodes.Keys() {
-		nDoc := pi.Nodes.Get(nName)
+	remNodeAlloc := make(map[string]map[string]float64, len(pi.Nodes))
+	for _, nName := range sortedMapKeys(pi.Nodes) {
+		nDoc := pi.Nodes[nName]
 		alloc := asMap(asMap(nDoc["status"])["allocatable"])
 		rem := make(map[string]float64, len(alloc))
 		for rk, rv := range alloc {
@@ -352,7 +352,7 @@ func buildInitialWorkloadsAndPods(
 	}
 	sortScheduledWorkflows(scheduledWorkflows)
 
-	initialInfraPods := buildInitialInfraPods(qualifyingInitialPods, claimedPodIndices, opts, pi.Nodes.RawMap())
+	initialInfraPods := buildInitialInfraPods(qualifyingInitialPods, claimedPodIndices, opts, pi.Nodes)
 
 	return initialWorkloads, initialDeployments, initialInfraPods, scheduledWorkflows, expiredInitialPodsCount, nil
 }

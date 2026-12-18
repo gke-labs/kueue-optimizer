@@ -154,8 +154,8 @@ func scheduleWorkflows(
 				}
 				pgKey := schema.OwnerKindNameKey{Namespace: ns, Kind: "PodGroup", Name: pgName}
 				if curPG := activeIncByKey[pgKey]; curPG != nil {
-					curPG.MemberObjs.Delete(name)
-					if curPG.MemberObjs.Len() == 0 {
+					delete(curPG.MemberObjs, name)
+					if len(curPG.MemberObjs) == 0 {
 						epCopy := evEpoch
 						curPG.DeletedEpoch = &epCopy
 						curPG.DeletedTSStr = evTSStr
@@ -223,7 +223,7 @@ func scheduleWorkflows(
 						CreationEpoch:  evCreationEp,
 						RawObj:         rawObj,
 						LQName:         lqName,
-						MemberObjs:     newOrderedMap[string, map[string]any](),
+						MemberObjs:     map[string]map[string]any{},
 					}
 					incarnationsByKey[pgKey] = append(incarnationsByKey[pgKey], curPG)
 					activeIncByKey[pgKey] = curPG
@@ -233,7 +233,7 @@ func scheduleWorkflows(
 					curPG.LQName = lqName
 				}
 				mergeMKFields(curPG, evAssigned, evMKOrigin, evPrebuilt, evScrapedWL, evMKOriginUID)
-				curPG.MemberObjs.Set(name, rawObj)
+				curPG.MemberObjs[name] = rawObj
 				if wlState == "NotAdmitted" && curPG.FirstSeenState != "NotAdmitted" {
 					if curPG.NotAdmittedEpoch == nil || evEpoch < *curPG.NotAdmittedEpoch {
 						epCopy := evEpoch
@@ -257,7 +257,7 @@ func scheduleWorkflows(
 			}
 			var initRR *int
 			if kind == "Deployment" && pl["readyReplicas"] != nil {
-				if iv, ok := pyInt(pl["readyReplicas"]); ok {
+				if iv, ok := parseIntAny(pl["readyReplicas"]); ok {
 					v := max(0, iv)
 					initRR = &v
 				}
@@ -274,7 +274,7 @@ func scheduleWorkflows(
 				CreationEpoch:        evCreationEp,
 				RawObj:               rawObj,
 				LQName:               lqName,
-				MemberObjs:           newOrderedMap[string, map[string]any](),
+				MemberObjs:           map[string]map[string]any{},
 				ReadyReplicas:        initRR,
 				AssignedClusterName:  evAssigned,
 				MultiKueueOrigin:     evMKOrigin,
@@ -318,7 +318,7 @@ func scheduleWorkflows(
 					curInc.LastPreparedManifest = updDoc
 					curInc.LastSpecDigest = updDigest
 					if pl["readyReplicas"] != nil {
-						if iv, ok := pyInt(pl["readyReplicas"]); ok {
+						if iv, ok := parseIntAny(pl["readyReplicas"]); ok {
 							v := max(0, iv)
 							curInc.ReadyReplicas = &v
 						}

@@ -63,7 +63,7 @@ func BuildMonotonicCounterPoints(values []SamplePair) []CounterPoint {
 
 func counterBaselineAtStart(pts []CounterPoint, start float64) float64 {
 	startIdx := sort.Search(len(pts), func(i int) bool {
-		return pts[i].Timestamp > start-1e-9
+		return pts[i].Timestamp > start+1e-9
 	}) - 1
 	if startIdx >= 0 {
 		return pts[startIdx].Value
@@ -71,13 +71,28 @@ func counterBaselineAtStart(pts []CounterPoint, start float64) float64 {
 	return 0.0
 }
 
-// CounterSeriesTotalIncrease computes the total monotonic increase of a counter series over [start, end].
-func CounterSeriesTotalIncrease(series Series, start float64) float64 {
+// CounterSeriesTotalIncreaseInWindow computes the total monotonic increase of a counter series
+// bounded to [start, end] (inclusive of samples with Timestamp <= end + 1e-9).
+func CounterSeriesTotalIncreaseInWindow(series Series, start, end float64) float64 {
+	if !isFiniteFloat(start) || math.IsNaN(end) || end < start-1e-9 {
+		return 0.0
+	}
 	pts := BuildMonotonicCounterPoints(series.Values)
 	if len(pts) == 0 {
 		return 0.0
 	}
-	return math.Max(0.0, pts[len(pts)-1].Value-counterBaselineAtStart(pts, start))
+	endIdx := sort.Search(len(pts), func(i int) bool {
+		return pts[i].Timestamp > end+1e-9
+	}) - 1
+	if endIdx < 0 || pts[endIdx].Timestamp < start-1e-9 {
+		return 0.0
+	}
+	return math.Max(0.0, pts[endIdx].Value-counterBaselineAtStart(pts, start))
+}
+
+// CounterSeriesTotalIncrease computes the total monotonic increase of a counter series from start onward.
+func CounterSeriesTotalIncrease(series Series, start float64) float64 {
+	return CounterSeriesTotalIncreaseInWindow(series, start, math.Inf(1))
 }
 
 // IndexSeriesByName groups Prometheus series by their `__name__` label.

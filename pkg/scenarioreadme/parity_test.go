@@ -45,7 +45,7 @@ func firstLineDiff(got, want string) string {
 	return "unknown diff"
 }
 
-func TestParityAllCommittedScenarios(t *testing.T) {
+func TestCommittedScenarioReadmesInSync(t *testing.T) {
 	repoRoot := resolvePathAbs(filepath.Join("..", ".."))
 	testScenariosRoot := filepath.Join(repoRoot, "testscenarios")
 
@@ -103,7 +103,7 @@ func TestParityAllCommittedScenarios(t *testing.T) {
 					n := drifted.Add(1)
 					if n <= 15 {
 						mu.Lock()
-						errs = append(errs, rel+": byte-for-byte drift ("+
+						errs = append(errs, rel+": README drift ("+
 							schema.FormatCommaInt(int64(len(got)))+" got vs "+schema.FormatCommaInt(int64(len(wantBytes)))+" want bytes):\n"+
 							firstLineDiff(got, string(wantBytes)))
 						mu.Unlock()
@@ -142,5 +142,5 @@ func TestParityAllCommittedScenarios(t *testing.T) {
 	if !strings.Contains(stdout.String(), "OK: All 6 scenario README file(s) are in sync with zero drift.") {
 		t.Fatalf("unexpected Run stdout: %q", stdout.String())
 	}
-	t.Logf("Verified 100%% byte-for-byte parity across all %d committed scenario README.md files!", len(dirs))
+	t.Logf("Verified all %d committed scenario README.md files are in sync with zero drift.", len(dirs))
 }

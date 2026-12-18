@@ -186,7 +186,7 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*cliFlagSet, error)
 	fs.StringVar(&opts.MultiKueueGCInterval, "multikueue-gc-interval", "",
 		"Override Configuration.multiKueue.gcInterval on MultiKueue manager (scaled by 1/--speedup)")
 	fs.StringVar(&opts.MetricsJSONOut, "metrics-json-out", "",
-		"Optional output path to save structured JSON metrics report for MultiKueue scenarios")
+		"Optional output path to save structured JSON metrics report (single-cluster and MultiKueue)")
 
 	// Single-cluster extension flags.
 	fs.StringArrayVar(&opts.Extensions, "extension", nil,

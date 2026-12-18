@@ -444,7 +444,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 	if detectedStrategy == "" {
 		detectedStrategy = "StrictFIFO"
 	}
-	for _, cqDoc := range pi.CQs.Values() {
+	for _, cqDoc := range sortedMapValues(pi.CQs) {
 		if stVal := asString(asMap(cqDoc["spec"])["queueingStrategy"]); stVal != "" {
 			detectedStrategy = stVal
 			break
@@ -452,7 +452,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 	}
 
 	allCQSet := map[string]bool{}
-	for _, k := range pi.CQs.Keys() {
+	for k := range pi.CQs {
 		allCQSet[k] = true
 	}
 	for k := range pi.PostT0CQNames {
@@ -460,11 +460,11 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 	}
 	allCQNames := sortedMapKeys(allCQSet)
 
-	nodesList := pi.Nodes.Values()
+	nodesList := sortedMapValues(pi.Nodes)
 	if nodesList == nil {
 		nodesList = []map[string]any{}
 	}
-	nsList := pi.Namespaces.Values()
+	nsList := sortedMapValues(pi.Namespaces)
 	if nsList == nil {
 		nsList = []map[string]any{}
 	}

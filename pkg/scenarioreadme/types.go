@@ -19,8 +19,6 @@ package scenarioreadme
 
 import (
 	"cmp"
-	"slices"
-	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -84,84 +82,36 @@ var CommonTopologyLabelCandidates = []string{
 	"kubernetes.io/hostname",
 }
 
-// KVStr represents an ordered key/value string pair (e.g., a pod resource request profile entry).
-type KVStr struct {
-	Key   string
-	Value string
+func cmpNamespaceNameKey(a, b schema.NamespaceNameKey) int {
+	return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
 }
 
-// ProfileCount pairs a resource request profile with its occurrence count.
-type ProfileCount struct {
-	Profile []KVStr
-	Count   int
-}
-
-// OrderedProfileCounter preserves first-insertion order for deterministic tie-breaking
-// identical to Python's collections.Counter.most_common().
-type OrderedProfileCounter struct {
-	order    []string
-	counts   map[string]int
-	profiles map[string][]KVStr
-}
-
-func encodeProfileKey(prof []KVStr) string {
-	var b strings.Builder
-	for _, kv := range prof {
-		b.WriteString(kv.Key)
-		b.WriteByte(0)
-		b.WriteString(kv.Value)
-		b.WriteByte(1)
+func firstNonEmpty(vals ...any) string {
+	for _, v := range vals {
+		if s := schema.AnyToString(v); s != "" {
+			return s
+		}
 	}
-	return b.String()
+	return ""
 }
 
-// Add increments the count for prof by n.
-func (c *OrderedProfileCounter) Add(prof []KVStr, n int) {
-	if c.counts == nil {
-		c.counts = make(map[string]int)
-		c.profiles = make(map[string][]KVStr)
+func mapStringOr(m map[string]any, key, def string) string {
+	if s := schema.AnyToString(m[key]); s != "" {
+		return s
 	}
-	key := encodeProfileKey(prof)
-	if _, exists := c.counts[key]; !exists {
-		c.order = append(c.order, key)
-		c.profiles[key] = slices.Clone(prof)
-	}
-	c.counts[key] += n
+	return def
 }
 
-// Len returns the number of distinct profiles recorded.
-func (c *OrderedProfileCounter) Len() int {
-	return len(c.order)
-}
-
-// CountOf returns the count for the given sorted profile.
-func (c *OrderedProfileCounter) CountOf(prof []KVStr) int {
-	if c.counts == nil {
-		return 0
-	}
-	return c.counts[encodeProfileKey(prof)]
-}
-
-// MostCommon returns up to limit profiles ordered by descending count, breaking ties
-// by first-insertion order (matching Python's Counter.most_common).
-func (c *OrderedProfileCounter) MostCommon(limit int) []ProfileCount {
-	if len(c.order) == 0 {
+func parseEpoch(v any) *float64 {
+	s := schema.AsString(v)
+	if s == "" {
 		return nil
 	}
-	items := make([]ProfileCount, 0, len(c.order))
-	for _, key := range c.order {
-		items = append(items, ProfileCount{
-			Profile: c.profiles[key],
-			Count:   c.counts[key],
-		})
+	ep, ok, err := schema.ParseRFC3339Epoch(s, false)
+	if err != nil || !ok {
+		return nil
 	}
-	slices.SortStableFunc(items, func(a, b ProfileCount) int {
-		return cmp.Compare(b.Count, a.Count)
-	})
-	if limit > 0 && len(items) > limit {
-		items = items[:limit]
-	}
-	return items
+	return &ep
 }
 
 // PostT0NodeEvent records a Node infra event occurring after the initial t0 window.
@@ -264,10 +214,8 @@ type ScenarioAnalysis struct {
 	ExecIndex           *schema.ExecutionTimeIndex
 
 	NodesByName        map[string]map[string]any
-	OrderedNodes       map[string]schema.OrderedObj
 	NodeOrder          []string
 	TopologiesByName   map[string]map[string]any
-	OrderedTopologies  map[string]schema.OrderedObj
 	FlavorsByName      map[string]map[string]any
 	WPCByName          map[string]map[string]any
 	CohortsByName      map[string]map[string]any
@@ -275,7 +223,6 @@ type ScenarioAnalysis struct {
 	LQsByKey           map[schema.NamespaceNameKey]map[string]any
 	NamespacesByName   map[string]map[string]any
 	KueueConfiguration map[string]any
-	OrderedKueueConfig *schema.OrderedObj
 
 	AllNodes             []map[string]any
 	TotalNodeCount       int
@@ -302,7 +249,7 @@ type ScenarioAnalysis struct {
 	InitPodInfiniteCount         int
 	InitNodesUsed                map[string]int
 	InitNSCounts                 map[string]int
-	InitPodProfiles              OrderedProfileCounter
+	InitPodProfiles              map[string]int
 	TotalWFAccel                 float64
 	PrimarySatResource           string
 	PrimarySatLabel              string

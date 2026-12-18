@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -388,10 +389,11 @@ func TestSyncKueueConfigurationToKWOKAPIServerAndApplyKWOKStages(t *testing.T) {
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPatch {
+			body, _ := io.ReadAll(r.Body)
 			mu.Lock()
 			patchPaths = append(patchPaths, r.URL.Path)
 			mu.Unlock()
-			_, _ = w.Write([]byte(`{}`))
+			_, _ = w.Write(body)
 			return
 		}
 		w.WriteHeader(http.StatusOK)

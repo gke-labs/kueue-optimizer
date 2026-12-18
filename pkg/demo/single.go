@@ -22,6 +22,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
@@ -54,7 +55,7 @@ var defaultSingleDemoOptionArity = func() map[string]int {
 		"--nodes", "--node-cpu", "--node-memory-gb", "--node-pods",
 		"--resource-flavor", "--cluster-queue", "--local-queue",
 		"--jobsets", "--min-pods", "--max-pods", "--min-cpu", "--max-cpu", "--min-mem-gb", "--max-mem-gb",
-		"--exec-seconds",
+		"--exec-seconds", "--watch-timeout",
 	}
 	m := make(map[string]int, len(valueFlags))
 	for _, f := range valueFlags {
@@ -115,6 +116,7 @@ type SingleDemoOptions struct {
 	Port                 int
 	PrometheusPort       *int
 	RegistryPort         *int
+	WatchTimeout         string
 	ExplicitNoCleanup    bool
 
 	HostClient    *k8sclient.HostClient
@@ -137,6 +139,7 @@ type ValidatedSingleDemo struct {
 	KueueFeatureGates     map[string]bool
 	ScrapeInterval        string
 	ResourceProfile       string
+	WatchTimeout          *time.Duration
 	Watch                 bool
 	NoCleanup             bool
 }
@@ -250,6 +253,15 @@ func ValidateSingleDemoOptions(opts SingleDemoOptions) (*ValidatedSingleDemo, er
 	if err != nil {
 		return nil, err
 	}
+	var watchTimeout *time.Duration
+	if strings.TrimSpace(opts.WatchTimeout) != "" {
+		wtSec, wtErr := parsePositiveDurationSeconds(opts.WatchTimeout, "--watch-timeout", "must be > 0")
+		if wtErr != nil {
+			return nil, wtErr
+		}
+		d := time.Duration(wtSec * float64(time.Second))
+		watchTimeout = &d
+	}
 
 	totalCPU, totalMemGB, totalPods, err := validateSingleCapacity(opts)
 	if err != nil {
@@ -304,6 +316,7 @@ func ValidateSingleDemoOptions(opts SingleDemoOptions) (*ValidatedSingleDemo, er
 		KueueFeatureGates:     ctrlCfg.kueueFeatureGates,
 		ScrapeInterval:        scrapeInterval,
 		ResourceProfile:       profile,
+		WatchTimeout:          watchTimeout,
 		Watch:                 watch,
 		NoCleanup:             noCleanup,
 	}, nil

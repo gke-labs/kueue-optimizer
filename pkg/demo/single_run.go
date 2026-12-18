@@ -304,7 +304,24 @@ func executeSingleLiveDemo(
 
 	pollInterval := o.effectivePollInterval()
 	if v.Watch {
+		if o.hooks == nil && mgr.WatchCache() == nil && cc != nil && cc.Clientset() != nil && cc.Dynamic() != nil {
+			if wc, wcErr := k8sclient.NewClusterWatchCache(cc, true); wcErr == nil {
+				if wc.Start(ctx, 5*time.Second) == nil {
+					mgr.SetWatchCache(wc)
+					defer func() {
+						mgr.SetWatchCache(nil)
+						wc.Stop()
+					}()
+				} else {
+					wc.Stop()
+				}
+			}
+		}
 		_, _ = fmt.Fprintf(stdout, "\n==> Watching JobSets and Workloads in '%s' until all %d JobSets complete...\n", o.WorkloadNamespace, o.JobSets)
+		watchStart := time.Now()
+		lastProgress := watchStart
+		lastDone := -1
+		stallTimeout := max(10*time.Minute, time.Duration(v.ExecSeconds*float64(max(1, o.JobSets))*3.0)*time.Second)
 		for {
 			if err := ctx.Err(); err != nil {
 				return failedJobSets, err
@@ -320,7 +337,8 @@ func executeSingleLiveDemo(
 				"  [Status] JobSets Completed: %2d/%2d%s | CQ Admitted: %2d | CQ Pending: %2d | Pods Running: %3d | Pods Succeeded: %3d\n",
 				snap.JobSetsComplete, o.JobSets, failedPart, adm, pend, snap.PodsRunning, snap.PodsSucceeded,
 			)
-			if snap.JobSetsComplete+snap.JobSetsFailed >= o.JobSets {
+			doneCount := snap.JobSetsComplete + snap.JobSetsFailed
+			if doneCount >= o.JobSets {
 				failedJobSets = snap.JobSetsFailed
 				if failedJobSets > 0 {
 					_, _ = fmt.Fprintf(stdout, "==> All %d JobSets reached terminal state (%d completed, %d failed).\n", o.JobSets, snap.JobSetsComplete, failedJobSets)
@@ -328,6 +346,17 @@ func executeSingleLiveDemo(
 					_, _ = fmt.Fprintf(stdout, "==> All %d JobSets completed!\n", o.JobSets)
 				}
 				break
+			}
+			nowT := time.Now()
+			if doneCount != lastDone || snap.PodsRunning > 0 || adm > 0 {
+				lastDone = doneCount
+				lastProgress = nowT
+			}
+			if v.WatchTimeout != nil && nowT.Sub(watchStart) >= *v.WatchTimeout {
+				return failedJobSets, fmt.Errorf("demo watch timed out after %.0fs (%d/%d JobSets finished)", v.WatchTimeout.Seconds(), doneCount, o.JobSets)
+			}
+			if nowT.Sub(lastProgress) >= stallTimeout {
+				return failedJobSets, fmt.Errorf("demo watch stalled for %.0fs with no active or completing workloads (%d/%d JobSets finished)", stallTimeout.Seconds(), doneCount, o.JobSets)
 			}
 			if err := h.sleep(ctx, pollInterval); err != nil {
 				return failedJobSets, err

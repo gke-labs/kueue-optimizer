@@ -91,7 +91,7 @@ func applyMissingDurationPolicy(
 		if targetSpec == nil {
 			return
 		}
-		curDL, ok := pyInt(targetSpec["activeDeadlineSeconds"])
+		curDL, ok := parseIntAny(targetSpec["activeDeadlineSeconds"])
 		if !ok || curDL <= 0 {
 			return
 		}

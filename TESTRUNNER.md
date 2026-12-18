@@ -128,7 +128,7 @@ flowchart TD
 | `--base-port` | Value of `--port` (`16443`) | Starting localhost API-server port when deploying a multi-cluster MultiKueue federation (`<base-port>` for management, `<base-port> + i` for workers). |
 | `--worker-lost-timeout` | Scenario `Configuration` (else Kueue default) | Overrides `Configuration.multiKueue.workerLostTimeout` on the MultiKueue management chamber (scaled by `1 / --speedup`). |
 | `--multikueue-gc-interval` | Scenario `Configuration` (else Kueue default) | Overrides `Configuration.multiKueue.gcInterval` on the MultiKueue management chamber (scaled by `1 / --speedup`). |
-| `--metrics-json-out` | `""` | Writes the structured MultiKueue fleet & worker JSON metrics report when running a multi-cluster MultiKueue scenario (`metadata.collectionWarnings` lists every chamber whose Prometheus data was missing or partial). |
+| `--metrics-json-out` | `""` | Writes the structured JSON metrics report for both single-cluster scenarios (including exact wait times, saturation, starvation, and Jain's fairness index) and MultiKueue scenarios (`metadata.collectionWarnings` lists every chamber whose Prometheus data was missing or partial). |
 | `--cleanup-workloads` | `False` | Deletes only scenario workloads/queues/namespaces inside `kwok-kube-apiserver` while keeping the chamber running. Not supported for MultiKueue scenario directories (use `--cleanup`). |
 | `--cleanup` | `False` | Tears down the host chamber namespace (verified strictly via `kueue-optimizer.gke.io/chamber=true`) and local kubeconfig (or all `management + workers` chambers for a MultiKueue scenario directory; passing MultiKueue flags without a scenario directory fails instead of falling back to `testscenarios/demo`). |
 

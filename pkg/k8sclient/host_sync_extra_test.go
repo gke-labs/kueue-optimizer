@@ -267,11 +267,17 @@ func TestDiscoveryRESTMapperFallbackHostAndChamber(t *testing.T) {
 				},
 			})
 		default:
+			body, _ := io.ReadAll(r.Body)
 			mu.Lock()
 			chamberPaths = append(chamberPaths, r.URL.Path)
 			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{}`))
+			if len(body) > 0 {
+				_, _ = w.Write(body)
+			} else {
+				_, _ = w.Write([]byte(`{"apiVersion":"example.com/v1","kind":"ClusterWidget","metadata":{"name":"ok"}}`))
+			}
 		}
 	}))
 	defer srv.Close()
@@ -308,7 +314,14 @@ func TestWaitLoopsBoundHungRequestsToTimeout(t *testing.T) {
 			return
 		}
 		if r.Method == http.MethodPatch {
+			body, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			if len(body) > 0 {
+				_, _ = w.Write(body)
+			} else {
+				_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
+			}
 			return
 		}
 		// Hang until request context expires.
@@ -379,10 +392,24 @@ func TestSyncKWOKNodesQuantityEquivalenceAndSilentFailureFixes(t *testing.T) {
 				},
 			})
 		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/status"):
+			body, _ := io.ReadAll(r.Body)
 			statusPatches.Add(1)
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			if len(body) > 0 {
+				_, _ = w.Write(body)
+			} else {
+				_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Node","metadata":{"name":"n1"}}`))
+			}
 		case r.Method == http.MethodPatch:
+			body, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			if len(body) > 0 {
+				_, _ = w.Write(body)
+			} else {
+				_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Node","metadata":{"name":"n1"}}`))
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -408,8 +435,9 @@ func TestSyncKWOKNodesQuantityEquivalenceAndSilentFailureFixes(t *testing.T) {
 
 	// 2. EnsureKueueWebhookNamespaceExclusions fails on 403 (does not silently skip non-404).
 	srv403 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"kind":"Status","reason":"Forbidden","message":"denied"}`))
+		_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","message":"denied","code":403}`))
 	}))
 	defer srv403.Close()
 	cc403 := newTestChamberClient(t, srv403.URL, nil)
@@ -438,19 +466,22 @@ func TestSyncKWOKNodesQuantityEquivalenceAndSilentFailureFixes(t *testing.T) {
 		t.Fatalf("expected wrapped reconnectFn error, got: %v", err)
 	}
 
-	// 5. fetchExistingObjectForError skips GET when ctx is cancelled.
+	// 5. Failed SSAApplyDoc does NOT trigger an extra synchronous GET storm for error formatting.
 	var getCalls atomic.Int32
 	srvGet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		getCalls.Add(1)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"kind":"ConfigMap"}`))
+		if r.Method == http.MethodGet {
+			getCalls.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"invalid","code":422}`))
 	}))
 	defer srvGet.Close()
 	ccGet := newTestChamberClient(t, srvGet.URL, nil)
-	cancelCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if got := ccGet.fetchExistingObjectForError(cancelCtx, "/api/v1/namespaces/ns/configmaps/cm1"); got != nil || getCalls.Load() != 0 {
-		t.Fatalf("fetchExistingObjectForError should skip GET on cancelled ctx: got=%v calls=%d", got, getCalls.Load())
+	if err := ccGet.SSAApplyDoc(context.Background(), map[string]any{
+		"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm1", "namespace": "ns"},
+	}, ""); err == nil || getCalls.Load() != 0 {
+		t.Fatalf("failed SSAApplyDoc should return error without extra GET: err=%v getCalls=%d", err, getCalls.Load())
 	}
 
 	// 6. CaptureClusterSaturationSnapshotWithError returns error on 500 without falling back to v1beta1.

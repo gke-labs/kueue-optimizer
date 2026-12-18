@@ -193,7 +193,7 @@ func (s *multiKueueReplaySession) executeInfraEvent(ctx context.Context, key str
 		return nil, err
 	}
 	if deferred {
-		logKey := [2]any{key, ie.Seq}
+		logKey := deferredInfraKey{cluster: key, seq: ie.Seq}
 		if !s.deferredInfraLogged[logKey] {
 			s.deferredInfraLogged[logKey] = true
 			targetLbl := ie.Name
@@ -228,15 +228,19 @@ func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string,
 		if s.cancelledUnsubmitted[key][incKey] {
 			return nil
 		}
+		matchedUnsubmitted := 0
 		for _, item := range s.createHeaps[key].Items() {
 			if item.Namespace == delEv.Namespace && item.ObjectKind == delEv.ObjectKind && item.Name == delEv.Name && item.IncarnationIndex == delEv.IncarnationIndex {
-				s.cancelledUnsubmitted[key][incKey] = true
-				s.totalPlanned = max(0, s.totalPlanned-1)
-				if s.out != nil {
-					fmt.Fprintf(s.out, "  - [t=%.2fs wall / %s] Cancelled pending unsubmitted %s '%s/%s' (incarnation=%d, reason=%s)\n", wallElapsed, key, delEv.ObjectKind, delEv.Namespace, delEv.Name, delEv.IncarnationIndex, delEv.DeleteReason)
-				}
-				return nil
+				matchedUnsubmitted++
 			}
+		}
+		if matchedUnsubmitted > 0 {
+			s.cancelledUnsubmitted[key][incKey] = true
+			s.totalPlanned = max(0, s.totalPlanned-matchedUnsubmitted)
+			if s.out != nil {
+				fmt.Fprintf(s.out, "  - [t=%.2fs wall / %s] Cancelled %d pending unsubmitted %s '%s/%s' (incarnation=%d, reason=%s)\n", wallElapsed, key, matchedUnsubmitted, delEv.ObjectKind, delEv.Namespace, delEv.Name, delEv.IncarnationIndex, delEv.DeleteReason)
+			}
+			return nil
 		}
 	}
 

@@ -18,6 +18,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -219,8 +220,22 @@ func ReportCounter(
 	seriesList []Series,
 	start, end, step, windowSec float64,
 ) []CounterRow {
+	return ReportCounterWithQueryEnd(seriesList, start, end, end, step, windowSec)
+}
+
+// ReportCounterWithQueryEnd evaluates sliding-window counter percentiles across [start, end]
+// while integrating TOTAL_INC up to counterEnd = max(end, queryEnd) so the final Prometheus
+// scrape waited for after end (and merged via MergeInstantCounterSamples) is not truncated.
+func ReportCounterWithQueryEnd(
+	seriesList []Series,
+	start, end, queryEnd, step, windowSec float64,
+) []CounterRow {
 	if !isFiniteFloat(start) || !isFiniteFloat(end) {
 		return nil
+	}
+	counterEnd := end
+	if isFiniteFloat(queryEnd) && queryEnd > counterEnd {
+		counterEnd = queryEnd
 	}
 	effStep := step
 	if math.IsNaN(effStep) || math.IsInf(effStep, 0) || effStep <= 0 {
@@ -241,6 +256,20 @@ func ReportCounter(
 	if evalTimes[len(evalTimes)-1] < end-1e-6 {
 		evalTimes = append(evalTimes, end)
 	}
+	// Exclude truncated ramp-up prefix timestamps (t < start + windowSec) whenever the
+	// evaluation window is at least windowSec long so rolling-window percentiles are not biased low.
+	if span >= windowSec-1e-9 {
+		cutoff := start + windowSec - 1e-9
+		fullWinTimes := make([]float64, 0, len(evalTimes))
+		for _, t := range evalTimes {
+			if t >= cutoff {
+				fullWinTimes = append(fullWinTimes, t)
+			}
+		}
+		if len(fullWinTimes) > 0 {
+			evalTimes = fullWinTimes
+		}
+	}
 
 	groupIncreases := make(map[string][]float64)
 	groupTotals := make(map[string]float64)
@@ -250,10 +279,15 @@ func ReportCounter(
 		if len(pts) == 0 {
 			continue
 		}
-		// Skip stale pre-run series with no samples at or after start.
-		if pts[len(pts)-1].Timestamp < start-1e-9 {
+		// Bound counter integration to [start, counterEnd] so post-query events (t > counterEnd)
+		// and stale pre-run series (t < start) are excluded while preserving the final scrape at queryEnd.
+		endIdx := sort.Search(len(pts), func(i int) bool {
+			return pts[i].Timestamp > counterEnd+1e-9
+		}) - 1
+		if endIdx < 0 || pts[endIdx].Timestamp < start-1e-9 {
 			continue
 		}
+		boundedPts := pts[:endIdx+1]
 		lblStr := FormatLabels(s.Metric, nil)
 		increases := groupIncreases[lblStr]
 		if increases == nil {
@@ -261,27 +295,27 @@ func ReportCounter(
 			groupIncreases[lblStr] = increases
 		}
 
-		baselineAtStart := counterBaselineAtStart(pts, start)
+		baselineAtStart := counterBaselineAtStart(boundedPts, start)
 
-		nPts := len(pts)
+		nPts := len(boundedPts)
 		curIdx := -1
 		prevIdx := -1
 		for idxT, t := range evalTimes {
-			for curIdx+1 < nPts && pts[curIdx+1].Timestamp <= t+1e-9 {
+			for curIdx+1 < nPts && boundedPts[curIdx+1].Timestamp <= t+1e-9 {
 				curIdx++
 			}
 			curVal := baselineAtStart
 			if curIdx >= 0 {
-				curVal = pts[curIdx].Value
+				curVal = boundedPts[curIdx].Value
 			}
 			prevT := t - windowSec
 			prevVal := baselineAtStart
 			if prevT >= start-1e-9 {
-				for prevIdx+1 < nPts && pts[prevIdx+1].Timestamp <= prevT+1e-9 {
+				for prevIdx+1 < nPts && boundedPts[prevIdx+1].Timestamp <= prevT+1e-9 {
 					prevIdx++
 				}
 				if prevIdx >= 0 {
-					prevVal = pts[prevIdx].Value
+					prevVal = boundedPts[prevIdx].Value
 				}
 			}
 			if diff := curVal - prevVal; diff > 0 {
@@ -289,7 +323,7 @@ func ReportCounter(
 			}
 		}
 
-		if totalInc := pts[nPts-1].Value - baselineAtStart; totalInc > 0 {
+		if totalInc := boundedPts[nPts-1].Value - baselineAtStart; totalInc > 0 {
 			groupTotals[lblStr] += totalInc
 		}
 	}

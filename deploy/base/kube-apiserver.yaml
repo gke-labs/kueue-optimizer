@@ -51,11 +51,12 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       initContainers:
       - name: wait-etcd
-        image: mirror.gcr.io/library/registry:2
+        image: mirror.gcr.io/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
         imagePullPolicy: IfNotPresent
         command:
         - /bin/sh

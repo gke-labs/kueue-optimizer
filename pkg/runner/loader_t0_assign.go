@@ -15,6 +15,8 @@
 package runner
 
 import (
+	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -100,12 +102,12 @@ func resolveCQAndLQForCandidate(
 		}
 	}
 
-	if cqName == "" && pi.CQs.Len() == 1 {
-		cqName = pi.CQs.Keys()[0]
+	if cqName == "" && len(pi.CQs) == 1 {
+		cqName = sortedMapKeys(pi.CQs)[0]
 	}
 
 	if cqName != "" {
-		if pi.CQs.Has(cqName) && lqName == "" {
+		if _, hasCQ := pi.CQs[cqName]; hasCQ && lqName == "" {
 			synthLQ := schema.SanitizeK8sName(cqName+"-init-lq", MaxK8sNameLen)
 			k := schema.NamespaceNameKey{Namespace: ns, Name: synthLQ}
 			if _, ok := pi.LQsByKey[k]; !ok {
@@ -116,7 +118,7 @@ func resolveCQAndLQForCandidate(
 	}
 
 	if cqName != "" {
-		if !pi.CQs.Has(cqName) {
+		if _, hasCQ := pi.CQs[cqName]; !hasCQ {
 			return "", ""
 		}
 	}
@@ -151,7 +153,7 @@ func resolvePodSetAssignmentForGroup(
 	}
 	var sampleNode map[string]any
 	if firstPlaced != "" {
-		sampleNode = pi.Nodes.Get(firstPlaced)
+		sampleNode = pi.Nodes[firstPlaced]
 	}
 
 	targetResources := selectTargetResources(reqs, coveredToFlavors, false)
@@ -251,7 +253,7 @@ func resolvePodSetAssignmentForGroup(
 	psa := entry.PSA
 	usesTAS := false
 	if entry.TASTopology != "" {
-		if topoDoc, ok := pi.Topologies.Lookup(entry.TASTopology); ok {
+		if topoDoc, ok := pi.Topologies[entry.TASTopology]; ok {
 			topoLevels := extractTopologyLevels(topoDoc)
 			var validPlacements []string
 			for _, p := range placements {
@@ -264,7 +266,7 @@ func resolvePodSetAssignmentForGroup(
 				}
 			}
 			if len(validPlacements) == count {
-				if ta := schema.BuildTopologyAssignment(validPlacements, topoLevels, pi.Nodes.RawMap()); ta != nil {
+				if ta := schema.BuildTopologyAssignment(validPlacements, topoLevels, pi.Nodes); ta != nil {
 					psa["topologyAssignment"] = ta
 					usesTAS = true
 				}
@@ -340,7 +342,7 @@ func pickFittingNodeForPod(
 	for rk, rv := range reqs {
 		parsedReqs = append(parsedReqs, reqPair{key: rk, val: schema.ParseK8sQuantity(rv, rk)})
 	}
-	allNodesUsed := len(usedNodes) >= pi.Nodes.Len()
+	allNodesUsed := len(usedNodes) >= len(pi.Nodes)
 	type pass struct {
 		requireTA    bool
 		preferUnused bool
@@ -350,13 +352,13 @@ func pickFittingNodeForPod(
 		passes = []pass{{true, true}, {true, false}, {false, false}}
 	}
 
-	nodeNames := pi.Nodes.Keys()
+	nodeNames := sortedMapKeys(pi.Nodes)
 	for _, p := range passes {
 		if p.preferUnused && allNodesUsed {
 			continue
 		}
 		for _, nName := range nodeNames {
-			nDoc, exists := pi.Nodes.Lookup(nName)
+			nDoc, exists := pi.Nodes[nName]
 			if !exists {
 				continue
 			}
@@ -400,12 +402,45 @@ func pickFittingNodeForPod(
 			}
 		}
 	}
-	for _, nName := range nodeNames {
-		if pi.Nodes.Has(nName) {
-			return nName
+	// No node had sufficient remaining allocatable capacity: warn explicitly and choose the
+	// least-oversubscribed flavor-matching node (falling back to any node only if no node matches flavor)
+	// rather than silently dumping onto nodeNames[0].
+	bestNode := ""
+	bestDeficit := 0.0
+	for _, requireFlavor := range []bool{true, false} {
+		for _, nName := range nodeNames {
+			nDoc := pi.Nodes[nName]
+			if requireFlavor && !nodeMatchesFlavor(nDoc, flvDoc) {
+				continue
+			}
+			deficit := 0.0
+			if nodeRem := remNodeAlloc[nName]; nodeRem != nil {
+				for _, rq := range parsedReqs {
+					if avail, tracked := nodeRem[rq.key]; tracked && avail < rq.val {
+						deficit += rq.val - avail
+					}
+				}
+			}
+			if bestNode == "" || deficit < bestDeficit {
+				bestNode = nName
+				bestDeficit = deficit
+			}
+		}
+		if bestNode != "" {
+			break
 		}
 	}
-	return ""
+	if bestNode != "" {
+		if nodeRem := remNodeAlloc[bestNode]; nodeRem != nil {
+			for _, rq := range parsedReqs {
+				if _, tracked := nodeRem[rq.key]; tracked {
+					nodeRem[rq.key] -= rq.val
+				}
+			}
+		}
+		fmt.Fprintf(os.Stderr, "WARNING: synthetic t0 pod requests %v exceed remaining capacity on all matching nodes; oversubscribing node %q\n", reqs, bestNode)
+	}
+	return bestNode
 }
 
 func resolveT0PodEndEpoch(

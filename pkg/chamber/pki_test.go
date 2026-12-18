@@ -81,8 +81,8 @@ func TestGenerateAdhocPKI(t *testing.T) {
 		t.Errorf("pki dir mode = %o, want 0700", got)
 	}
 
-	// Verify required files and permissions.
-	for _, fname := range append(slices.Clone(pkgschema.PKIRequiredKeys), "token.csv") {
+	// Verify required files and permissions, including per-chamber random metrics-reader-token.
+	for _, fname := range append(slices.Clone(pkgschema.PKIRequiredKeys), "token.csv", "metrics-reader-token") {
 		p := filepath.Join(dir, fname)
 		st, err := os.Stat(p)
 		if err != nil {
@@ -94,6 +94,21 @@ func TestGenerateAdhocPKI(t *testing.T) {
 		if got, want := st.Mode().Perm(), PKIFileMode(fname); got != want {
 			t.Errorf("file %q mode = %o, want %o", fname, got, want)
 		}
+	}
+	tokValBytes, err := os.ReadFile(filepath.Join(dir, "metrics-reader-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokVal := strings.TrimSpace(string(tokValBytes))
+	if len(tokVal) != 64 || tokVal == "metrics-reader-token" {
+		t.Errorf("expected 64-char random hex metrics-reader-token, got %q", tokVal)
+	}
+	tokCSVBytes, err := os.ReadFile(filepath.Join(dir, "token.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(tokCSVBytes), tokVal+",kwok-metrics-reader,") {
+		t.Errorf("token.csv %q does not match metrics-reader-token %q", string(tokCSVBytes), tokVal)
 	}
 
 	// Verify CA certificate properties.
@@ -290,16 +305,16 @@ func TestInjectCABundle(t *testing.T) {
 	caPEM := []byte("-----BEGIN CERTIFICATE-----\nFAKECA\n-----END CERTIFICATE-----\n")
 	wantB64 := base64.StdEncoding.EncodeToString(caPEM)
 
-	yamlIn := "clientConfig:\n  caBundle: __KWOK_CA_BUNDLE__\nother:\n  caBundle: OLDVAL==\n"
+	yamlIn := "clientConfig:\n  caBundle: __KWOK_CA_BUNDLE__\nother:\n  caBundle: OLDVAL==\nquoted:\n  caBundle: 'OLDQUOTED=='\nempty:\n  caBundle: \"\"\n"
 	out, changed := InjectCABundleText(yamlIn, caPEM)
 	if !changed {
 		t.Fatalf("expected changed=true")
 	}
-	if strings.Contains(out, "__KWOK_CA_BUNDLE__") || strings.Contains(out, "OLDVAL==") {
+	if strings.Contains(out, "__KWOK_CA_BUNDLE__") || strings.Contains(out, "OLDVAL==") || strings.Contains(out, "OLDQUOTED==") {
 		t.Errorf("unreplaced caBundle in %q", out)
 	}
-	if strings.Count(out, wantB64) != 2 {
-		t.Errorf("expected 2 occurrences of %q in %q", wantB64, out)
+	if strings.Count(out, wantB64) != 4 {
+		t.Errorf("expected 4 occurrences of %q in %q", wantB64, out)
 	}
 
 	dir := t.TempDir()

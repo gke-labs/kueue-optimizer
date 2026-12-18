@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/util/validation"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -90,12 +92,14 @@ func extractPodResourceRequests(pl map[string]any) map[string]string {
 }
 
 func allocateK8sName(rawName string, usedNames map[string]bool, prefix string, allowDots bool) string {
-	validRe := schema.DNSLabelRe
-	if allowDots {
-		validRe = schema.DNSSubdomainRe
+	isValidName := func(s string) bool {
+		if allowDots {
+			return len(validation.IsDNS1123Subdomain(s)) == 0
+		}
+		return len(validation.IsDNS1123Label(s)) == 0
 	}
 	var baseK8sName string
-	if rawName != "" && len(rawName) <= MaxK8sNameLen && isASCIIAlpha(rawName[0]) && validRe.MatchString(rawName) {
+	if rawName != "" && len(rawName) <= MaxK8sNameLen && isASCIIAlpha(rawName[0]) && isValidName(rawName) {
 		baseK8sName = rawName
 	} else {
 		sanitized := schema.SanitizeK8sName(rawName, MaxK8sNameLen)

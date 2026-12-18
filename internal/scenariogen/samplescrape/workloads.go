@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 
@@ -37,28 +38,50 @@ type WorkloadSpec struct {
 	Pinned   bool
 }
 
-func sampleClampedLognormal(rng *common.PyRand, median, sigma float64, low, high int) int {
-	val := rng.LognormVariate(math.Log(median), sigma)
-	clamped := math.Max(float64(low), math.Min(float64(high), val))
-	return int(math.RoundToEven(clamped))
+func roundDecimal(v float64, digits int) float64 {
+	scale := math.Pow10(digits)
+	return math.Round(v*scale) / scale
 }
 
-func sampleArrivalSec(rng *common.PyRand, isHero bool) float64 {
+func weightedChoice[T any](rng *rand.Rand, pop []T, weights []float64) T {
+	total := 0.0
+	for _, w := range weights {
+		total += w
+	}
+	target := rng.Float64() * total
+	acc := 0.0
+	for i, w := range weights {
+		acc += w
+		if target < acc {
+			return pop[i]
+		}
+	}
+	return pop[len(pop)-1]
+}
+
+func sampleClampedLognormal(rng *rand.Rand, median, sigma float64, low, high int) int {
+	// Explicit float64(...) forbids arm64 FMA contraction for cross-arch determinism.
+	val := math.Exp(math.Log(median) + float64(sigma*rng.NormFloat64()))
+	clamped := math.Max(float64(low), math.Min(float64(high), val))
+	return int(math.Round(clamped))
+}
+
+func sampleArrivalSec(rng *rand.Rand, isHero bool) float64 {
 	if isHero {
-		return common.RoundDecimal(rng.Uniform(180.0, float64(WindowSeconds-1800)), 3)
+		return roundDecimal(180.0+float64(float64(WindowSeconds-1800-180)*rng.Float64()), 3)
 	}
 	for {
-		t := rng.Uniform(0.0, float64(WindowSeconds))
+		t := float64(WindowSeconds) * rng.Float64()
 		phase := 2.0 * math.Pi * t / float64(WindowSeconds)
 		// Explicit float64(...) forbids arm64 FMA contraction so arrival sampling is cross-arch deterministic.
 		intensity := 1.0 + float64(0.30*math.Sin(phase-0.6)) + float64(0.18*math.Sin(3.0*phase))
-		if rng.Uniform(0.0, 1.50) <= intensity {
-			return common.RoundDecimal(t, 3)
+		if 1.50*rng.Float64() <= intensity {
+			return roundDecimal(t, 3)
 		}
 	}
 }
 
-func calibrateDurations(records []WorkloadSpec, rng *common.PyRand) error {
+func calibrateDurations(records []WorkloadSpec, rng *rand.Rand) error {
 	minLowIdx := -1
 	maxHeroIdx := -1
 	for i := range records {
@@ -109,7 +132,7 @@ func calibrateDurations(records []WorkloadSpec, rng *common.PyRand) error {
 			if r.Pinned {
 				continue
 			}
-			newD := int(math.RoundToEven(float64(r.Duration) * factor))
+			newD := int(math.Round(float64(r.Duration) * factor))
 			if newD < r.MinD {
 				newD = r.MinD
 			} else if newD > r.MaxD {
@@ -130,7 +153,9 @@ func calibrateDurations(records []WorkloadSpec, rng *common.PyRand) error {
 			oneNodeIndices = append(oneNodeIndices, i)
 		}
 	}
-	common.Shuffle(rng, oneNodeIndices)
+	rng.Shuffle(len(oneNodeIndices), func(i, j int) {
+		oneNodeIndices[i], oneNodeIndices[j] = oneNodeIndices[j], oneNodeIndices[i]
+	})
 	idxPtr := 0
 	for diff != 0 {
 		r := &records[oneNodeIndices[idxPtr%len(oneNodeIndices)]]
@@ -165,7 +190,7 @@ func calibrateDurations(records []WorkloadSpec, rng *common.PyRand) error {
 // BuildWorkloads deterministically generates the 4,000 JobSet workflow events,
 // their 8,000 execution-time events, and the underlying WorkloadSpec slice.
 func BuildWorkloads() ([]common.OrderedObj, []common.OrderedObj, []WorkloadSpec, error) {
-	rng := common.NewPyRand(Seed)
+	rng := rand.New(rand.NewPCG(uint64(Seed), uint64(Seed)^0x9e3779b97f4a7c15))
 
 	allCQs := make([]QueueDef, len(QueueDefs))
 	copy(allCQs, QueueDefs)
@@ -193,18 +218,20 @@ func BuildWorkloads() ([]common.OrderedObj, []common.OrderedObj, []WorkloadSpec,
 	for range 2 {
 		heroSizes = append(heroSizes, 128)
 	}
-	common.Shuffle(rng, heroSizes)
+	rng.Shuffle(len(heroSizes), func(i, j int) {
+		heroSizes[i], heroSizes[j] = heroSizes[j], heroSizes[i]
+	})
 	heroTop2 := []QueueDef{QueueDefs[0], QueueDefs[1]}
 	heroTop5Weights := []float64{10, 8, 6, 5, 3}
 	for _, nodes := range heroSizes {
 		var q QueueDef
 		switch nodes {
 		case 128:
-			q = common.Choice(rng, heroTop2)
+			q = heroTop2[rng.IntN(len(heroTop2))]
 		case 64:
-			q = common.ChoicesOne(rng, heroCQs[:5], heroTop5Weights)
+			q = weightedChoice(rng, heroCQs[:5], heroTop5Weights)
 		default:
-			q = common.ChoicesOne(rng, heroCQs, heroCQWeights)
+			q = weightedChoice(rng, heroCQs, heroCQWeights)
 		}
 		specs = append(specs, WorkloadSpec{
 			Priority: "herojob",
@@ -221,8 +248,8 @@ func BuildWorkloads() ([]common.OrderedObj, []common.OrderedObj, []WorkloadSpec,
 	highSizeChoices := []int{1, 2, 4, 8, 16}
 	highSizeWeights := []float64{0.15, 0.20, 0.25, 0.25, 0.15}
 	for range 264 {
-		nodes := common.ChoicesOne(rng, highSizeChoices, highSizeWeights)
-		q := common.ChoicesOne(rng, allCQs, allCQWeights)
+		nodes := weightedChoice(rng, highSizeChoices, highSizeWeights)
+		q := weightedChoice(rng, allCQs, allCQWeights)
 		specs = append(specs, WorkloadSpec{
 			Priority: "high",
 			Nodes:    nodes,
@@ -238,8 +265,8 @@ func BuildWorkloads() ([]common.OrderedObj, []common.OrderedObj, []WorkloadSpec,
 	medSizeChoices := []int{1, 2, 4, 8, 16}
 	medSizeWeights := []float64{0.45, 0.25, 0.18, 0.09, 0.03}
 	for range 1100 {
-		nodes := common.ChoicesOne(rng, medSizeChoices, medSizeWeights)
-		q := common.ChoicesOne(rng, allCQs, allCQWeights)
+		nodes := weightedChoice(rng, medSizeChoices, medSizeWeights)
+		q := weightedChoice(rng, allCQs, allCQWeights)
 		specs = append(specs, WorkloadSpec{
 			Priority: "medium",
 			Nodes:    nodes,
@@ -255,8 +282,8 @@ func BuildWorkloads() ([]common.OrderedObj, []common.OrderedObj, []WorkloadSpec,
 	lowSizeChoices := []int{1, 2, 4, 8}
 	lowSizeWeights := []float64{0.68, 0.20, 0.09, 0.03}
 	for range 2600 {
-		nodes := common.ChoicesOne(rng, lowSizeChoices, lowSizeWeights)
-		q := common.ChoicesOne(rng, allCQs, allCQWeights)
+		nodes := weightedChoice(rng, lowSizeChoices, lowSizeWeights)
+		q := weightedChoice(rng, allCQs, allCQWeights)
 		specs = append(specs, WorkloadSpec{
 			Priority: "low",
 			Nodes:    nodes,

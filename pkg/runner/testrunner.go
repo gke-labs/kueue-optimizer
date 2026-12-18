@@ -90,7 +90,9 @@ func RunTestrunner(ctx context.Context, opts TestrunnerOptions, stdout, stderr i
 			RegistryMemoryLimit: opts.RegistryMemoryLimit,
 			KueueImage:          opts.KueueImage,
 			KueueBuildDir:       opts.KueueBuildDir,
+			DeployDir:           opts.DeployDir,
 			RootDir:             opts.RootDir,
+			HostKubeconfigPath:  opts.HostKubeconfigPath,
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
@@ -310,7 +312,10 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 			return 1, err
 		}
 	} else if useDefaultNodesFallback {
-		liveNodes, _ := client.ListItems(ctx, "/api/v1/nodes", k8sclient.DefaultRequestOptions())
+		liveNodes, listErr := client.ListItems(ctx, "/api/v1/nodes", k8sclient.DefaultRequestOptions())
+		if listErr != nil {
+			fmt.Fprintf(errOut, "WARNING: failed listing live KWOK nodes before default fallback: %v\n", listErr)
+		}
 		if len(liveNodes) == 0 {
 			defaultNodes := loadDefaultChamberKWOKNodes(opts.RootDir)
 			if len(defaultNodes) > 0 {
@@ -412,6 +417,7 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 			HoldState:               holdState,
 			CheckControlPlaneHealth: true,
 			HealthCheckIntervalSec:  15.0,
+			EnableWatchCache:        true,
 			Out:                     out,
 		})
 		if err != nil {
@@ -588,5 +594,6 @@ func runSingleChamberMetricsReport(
 	repOpts.RootDir = opts.RootDir
 	repOpts.HostClient = hostClient
 	repOpts.Snapshot = snap
+	repOpts.JSONOut = opts.MetricsJSONOut
 	return metrics.RunSingleChamberReport(ctx, repOpts, out)
 }

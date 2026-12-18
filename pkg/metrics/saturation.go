@@ -23,10 +23,16 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -41,6 +47,113 @@ func validEvalWindow(startEpoch, endEpoch float64) (float64, bool) {
 		return 0.0, false
 	}
 	return endEpoch - startEpoch, true
+}
+
+func timeToEpoch(t time.Time) (float64, bool) {
+	if t.IsZero() {
+		return 0, false
+	}
+	return float64(t.Unix()) + float64(t.Nanosecond())/1e9, true
+}
+
+func isTrueStr(s string) bool {
+	return strings.EqualFold(strings.TrimSpace(s), "true")
+}
+
+func parsePositiveDurationAnnotationStr(anns map[string]string, key string) (float64, bool) {
+	if anns == nil {
+		return 0, false
+	}
+	raw, ok := anns[key]
+	if !ok || raw == "" {
+		return 0, false
+	}
+	val, ok, err := schema.ParseDurationSeconds(raw)
+	if err != nil || !ok || !isFiniteFloat(val) || val <= 0.0 {
+		return 0, false
+	}
+	return val, true
+}
+
+func getTypedCondition(conds []metav1.Condition, condType string) *metav1.Condition {
+	var match *metav1.Condition
+	for i := range conds {
+		if conds[i].Type == condType {
+			match = &conds[i]
+		}
+	}
+	return match
+}
+
+func hasTypedConditionTrue(conds []metav1.Condition, condType string) bool {
+	c := getTypedCondition(conds, condType)
+	return c != nil && c.Status == metav1.ConditionTrue
+}
+
+func parseTypedResourceList(rl corev1.ResourceList) map[string]float64 {
+	out := make(map[string]float64, len(rl))
+	for rName, qty := range rl {
+		rk := string(rName)
+		if rk == string(corev1.ResourceEphemeralStorage) {
+			continue
+		}
+		val := schema.QuantityToStandardFloat(qty, rk)
+		if isFiniteFloat(val) && val > 0.0 {
+			out[rk] = val
+		}
+	}
+	return out
+}
+
+func decodeTypedObject[T any](m map[string]any) *T {
+	if len(m) == 0 {
+		return nil
+	}
+	var obj T
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(m, &obj); err == nil {
+		return &obj
+	}
+	if b, err := json.Marshal(m); err == nil {
+		if json.Unmarshal(b, &obj) == nil {
+			return &obj
+		}
+	}
+	return nil
+}
+
+func decodeTypedWorkload(m map[string]any) *kueuev1beta2.Workload {
+	return decodeTypedObject[kueuev1beta2.Workload](m)
+}
+
+func decodeTypedPod(m map[string]any) *corev1.Pod {
+	return decodeTypedObject[corev1.Pod](m)
+}
+
+func decodeTypedPodSlice(rawPods []map[string]any) []*corev1.Pod {
+	if len(rawPods) == 0 {
+		return nil
+	}
+	cache := make(map[uintptr]*corev1.Pod, len(rawPods))
+	out := make([]*corev1.Pod, 0, len(rawPods))
+	for _, m := range rawPods {
+		if m == nil {
+			continue
+		}
+		ptr := reflect.ValueOf(m).Pointer()
+		if cached, ok := cache[ptr]; ok {
+			out = append(out, cached)
+			continue
+		}
+		if p := decodeTypedPod(m); p != nil {
+			cache[ptr] = p
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func decodeTypedNode(m map[string]any) *corev1.Node {
+	return decodeTypedObject[corev1.Node](m)
 }
 
 // SaturationTableHeaders defines the exact column headers for Section 5.4 / MultiKueue Section 5 tables.
@@ -242,18 +355,15 @@ func parseCapacityMapping(rawCap map[string]any) map[string]float64 {
 		} else {
 			val = schema.ParseK8sQuantity(rv, rk)
 		}
-		if !math.IsNaN(val) && !math.IsInf(val, 0) && val > 0.0 {
+		if isFiniteFloat(val) && val > 0.0 {
 			out[rk] = val
 		}
 	}
 	return out
 }
 
-// IntegrateClusterCapacity integrates physical cluster capacity (resource-seconds) over [startEpoch, endEpoch],
-// returning (capResSec, avgCap). Uses piecewise-constant nodeTimeline when provided; otherwise integrates
-// surviving nodes clipped to [creationTimestamp, deletionTimestamp].
-func IntegrateClusterCapacity(
-	nodes []map[string]any,
+func integrateTypedClusterCapacity(
+	nodes []corev1.Node,
 	startEpoch, endEpoch float64,
 	nodeTimeline []map[string]any,
 ) (map[string]float64, map[string]float64) {
@@ -321,13 +431,14 @@ func IntegrateClusterCapacity(
 			}
 		}
 	} else {
-		for _, node := range nodes {
-			if node == nil {
-				continue
+		for i := range nodes {
+			node := &nodes[i]
+			tCreated, hasCreated := timeToEpoch(node.CreationTimestamp.Time)
+			var tDeleted float64
+			hasDeleted := false
+			if node.DeletionTimestamp != nil {
+				tDeleted, hasDeleted = timeToEpoch(node.DeletionTimestamp.Time)
 			}
-			meta := schema.AsMap(node["metadata"])
-			tCreated, hasCreated := parseRFC3339Opt(meta["creationTimestamp"])
-			tDeleted, hasDeleted := parseRFC3339Opt(meta["deletionTimestamp"])
 			nStart := startEpoch
 			if hasCreated && tCreated > nStart {
 				nStart = tCreated
@@ -340,12 +451,11 @@ func IntegrateClusterCapacity(
 			if nDur <= 0.0 {
 				continue
 			}
-			st := schema.AsMap(node["status"])
-			alloc := schema.AsMap(st["allocatable"])
+			alloc := node.Status.Allocatable
 			if len(alloc) == 0 {
-				alloc = schema.AsMap(st["capacity"])
+				alloc = node.Status.Capacity
 			}
-			for rk, rv := range parseCapacityMapping(alloc) {
+			for rk, rv := range parseTypedResourceList(alloc) {
 				capResSec[rk] += rv * nDur
 			}
 		}
@@ -358,6 +468,23 @@ func IntegrateClusterCapacity(
 		}
 	}
 	return capResSec, avgCap
+}
+
+// IntegrateClusterCapacity integrates physical cluster capacity (resource-seconds) over [startEpoch, endEpoch],
+// returning (capResSec, avgCap). Uses piecewise-constant nodeTimeline when provided; otherwise integrates
+// surviving nodes clipped to [creationTimestamp, deletionTimestamp].
+func IntegrateClusterCapacity(
+	nodes []map[string]any,
+	startEpoch, endEpoch float64,
+	nodeTimeline []map[string]any,
+) (map[string]float64, map[string]float64) {
+	typedNodes := make([]corev1.Node, 0, len(nodes))
+	for _, m := range nodes {
+		if n := decodeTypedNode(m); n != nil {
+			typedNodes = append(typedNodes, *n)
+		}
+	}
+	return integrateTypedClusterCapacity(typedNodes, startEpoch, endEpoch, nodeTimeline)
 }
 
 // CompletedEffectiveDuration returns (dEff, dFull) for a completed workload/pod within [startEpoch, endEpoch].
@@ -443,6 +570,56 @@ func MergeSaturationAccumulators(accumulators []*SaturationAccumulator) *Saturat
 	return merged
 }
 
+func formatCompactSISafe(val float64) string {
+	absV := math.Abs(val)
+	switch {
+	case absV >= 1e12:
+		return fmt.Sprintf("%.2fT", val/1e12)
+	case absV >= 1e9:
+		return fmt.Sprintf("%.2fG", val/1e9)
+	case absV >= 1e6:
+		return fmt.Sprintf("%.2fM", val/1e6)
+	case absV >= 1e4:
+		return fmt.Sprintf("%.2fk", val/1e3)
+	default:
+		return fmt.Sprintf("%.1f", val)
+	}
+}
+
+func formatMemorySecondsPair(usedGiBSec, capGiBSec float64) string {
+	maxV := math.Max(math.Abs(usedGiBSec), math.Abs(capGiBSec))
+	const (
+		tibInGiB = 1024.0
+		pibInGiB = 1024.0 * 1024.0
+		eibInGiB = 1024.0 * 1024.0 * 1024.0
+	)
+	switch {
+	case maxV >= eibInGiB:
+		return fmt.Sprintf("%.2f / %.2f EiB-s", usedGiBSec/eibInGiB, capGiBSec/eibInGiB)
+	case maxV >= pibInGiB:
+		return fmt.Sprintf("%.2f / %.2f PiB-s", usedGiBSec/pibInGiB, capGiBSec/pibInGiB)
+	case maxV >= tibInGiB:
+		return fmt.Sprintf("%.2f / %.2f TiB-s", usedGiBSec/tibInGiB, capGiBSec/tibInGiB)
+	default:
+		return fmt.Sprintf("%.1f / %.1f GiB-s", usedGiBSec, capGiBSec)
+	}
+}
+
+func formatResourceSecondsPair(used, cap float64, rk string) string {
+	if rk == "memory" || rk == "ephemeral-storage" {
+		return formatMemorySecondsPair(used, cap)
+	}
+	unitLbl := ""
+	switch rk {
+	case "cpu":
+		unitLbl = "core-s"
+	default:
+		parts := strings.Split(rk, "/")
+		unitLbl = parts[len(parts)-1] + "-s"
+	}
+	return fmt.Sprintf("%s / %s %s", formatCompactSISafe(used), formatCompactSISafe(cap), unitLbl)
+}
+
 // FormatSaturationReport formats integrated capacity and accumulated workload work into Section 5.4 rows & subtitle.
 func FormatSaturationReport(
 	capResSec map[string]float64,
@@ -489,16 +666,6 @@ func FormatSaturationReport(
 		actPct := (actS / denom) * 100.0
 		fullPct := (fullS / denom) * 100.0
 
-		unitLbl := ""
-		switch rk {
-		case "cpu":
-			unitLbl = "core-s"
-		case "memory":
-			unitLbl = "GiB-s"
-		default:
-			parts := strings.Split(rk, "/")
-			unitLbl = parts[len(parts)-1] + "-s"
-		}
 		rows = append(rows, []string{
 			rk,
 			schema.FormatResourceQuantity(cVal, rk, false),
@@ -506,7 +673,7 @@ func FormatSaturationReport(
 			fmt.Sprintf("%.2f%%", compPct),
 			fmt.Sprintf("%.2f%%", actPct),
 			fmt.Sprintf("%.2f%%", fullPct),
-			fmt.Sprintf("%s / %s %s", schema.FormatCompactSI(totEffS), schema.FormatCompactSI(denom), unitLbl),
+			formatResourceSecondsPair(totEffS, denom, rk),
 		})
 	}
 
@@ -547,34 +714,41 @@ func FormatSaturationReport(
 	return rows, subtitle
 }
 
-// ComputeSaturationComponents computes raw (CapResSec, AvgCap, Acc) for a single cluster snapshot.
-func ComputeSaturationComponents(snapshot map[string]any, startEpoch, endEpoch float64) *SaturationComponents {
-	if snapshot == nil {
+func computeTypedSaturationComponents(
+	typedSnap *k8sclient.TypedClusterSnapshot,
+	startEpoch, endEpoch float64,
+) *SaturationComponents {
+	if typedSnap == nil {
 		return nil
 	}
 	if _, ok := validEvalWindow(startEpoch, endEpoch); !ok {
 		return nil
 	}
-	nodes := schema.SliceOfMaps(snapshot["nodes"])
-	nodeTimeline := schema.SliceOfMaps(snapshot["nodeCapacityTimeline"])
-	workloads := schema.SliceOfMaps(snapshot["workloads"])
-	pods := schema.SliceOfMaps(snapshot["pods"])
-	if len(nodes) == 0 && len(nodeTimeline) == 0 {
+	if len(typedSnap.Nodes) == 0 && len(typedSnap.NodeCapacityTimeline) == 0 {
 		return nil
 	}
-	capResSec, avgCap := IntegrateClusterCapacity(nodes, startEpoch, endEpoch, nodeTimeline)
+	capResSec, avgCap := integrateTypedClusterCapacity(typedSnap.Nodes, startEpoch, endEpoch, typedSnap.NodeCapacityTimeline)
 	if len(capResSec) == 0 {
 		return nil
 	}
-	podsByWLKey, podsByPodName, infraPods := PartitionAndIndexPods(pods)
+	podsByWLKey, podsByPodName, infraPods := partitionAndIndexTypedPods(typedSnap.Pods)
 	acc := NewSaturationAccumulator()
-	accumulateKueueWorkloads(acc, workloads, podsByWLKey, podsByPodName, startEpoch, endEpoch)
-	accumulateInfraPods(acc, infraPods, startEpoch, endEpoch)
+	accumulateTypedKueueWorkloads(acc, typedSnap.Workloads, podsByWLKey, podsByPodName, startEpoch, endEpoch)
+	accumulateTypedInfraPods(acc, infraPods, startEpoch, endEpoch)
 	return &SaturationComponents{
 		CapResSec: capResSec,
 		AvgCap:    avgCap,
 		Acc:       acc,
 	}
+}
+
+// ComputeSaturationComponents computes raw (CapResSec, AvgCap, Acc) for a single cluster snapshot.
+func ComputeSaturationComponents(snapshot map[string]any, startEpoch, endEpoch float64) *SaturationComponents {
+	if snapshot == nil {
+		return nil
+	}
+	typedSnap := k8sclient.DecodeTypedClusterSnapshot(snapshot)
+	return computeTypedSaturationComponents(typedSnap, startEpoch, endEpoch)
 }
 
 // ComputeEffectiveClusterSaturation computes Section 5.4 effective uninterrupted cluster saturation

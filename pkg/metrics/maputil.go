@@ -29,21 +29,6 @@ func defaultNamespace(ns string) string {
 	return ns
 }
 
-func nonNilVal(m map[string]any, key string) (any, bool) {
-	if m == nil {
-		return nil, false
-	}
-	v, ok := m[key]
-	if !ok || v == nil {
-		return nil, false
-	}
-	return v, true
-}
-
-func isTrueString(v any) bool {
-	return strings.EqualFold(strings.TrimSpace(schema.AnyToString(v)), "true")
-}
-
 func parseFloatAny(v any) (float64, bool) {
 	if f, ok := schema.AsFloat64(v); ok {
 		return f, true
@@ -54,32 +39,4 @@ func parseFloatAny(v any) (float64, bool) {
 		}
 	}
 	return 0, false
-}
-
-func asIntVal(v any) (int, bool) {
-	if n, ok := schema.AsInt(v); ok {
-		return n, true
-	}
-	if s, ok := v.(string); ok {
-		s = strings.TrimSpace(s)
-		if i, err := strconv.Atoi(s); err == nil {
-			return i, true
-		}
-		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			return int(f), true
-		}
-	}
-	return 0, false
-}
-
-func parseRFC3339Opt(v any) (float64, bool) {
-	s := schema.AnyToString(v)
-	if s == "" {
-		return 0, false
-	}
-	ep, ok, err := schema.ParseRFC3339Epoch(s, false)
-	if err != nil || !ok {
-		return 0, false
-	}
-	return ep, true
 }

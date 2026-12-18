@@ -59,66 +59,68 @@ var ErrDeployCancelled = errors.New("chamber deployment cancelled")
 
 // ChamberOptions configures NewChamberManager.
 type ChamberOptions struct {
-	ChamberNamespace            string
-	WorkloadNamespace           string
-	APIServerPort               int
-	PrometheusPort              *int
-	ScrapeInterval              string
-	KubeconfigOut               string
-	ScopeKubeconfigByNamespace  bool
-	RegistryPort                *int
-	RegistryPortSet             bool
-	RegistryMemoryLimit         string
-	ResourceProfile             string
-	KueueImage                  string
-	KueueBuildDir               string
-	EnableFairSharing           *bool
-	FairSharingStrategies       []string
-	AdmissionFairSharing        *AdmissionFairSharingConfig
-	WaitForPodsReady            *WaitForPodsReadyConfig
-	MultiKueueConfig            *MultiKueueConfigSettings
-	KueueFeatureGates           map[string]bool
-	KueueFeatureGatesRaw        string
-	KueueResourcesConfig        map[string]any
-	ManageJobsWithoutQueueName  *bool
-	KueueIntegrationsFrameworks []string
-	Extensions                  []*ChamberExtension
-	DeployDir                   string
-	RootDir                     string
-	HostKubeconfigPath          string
-	HostClient                  *k8sclient.HostClient
-	ChamberClient               *k8sclient.ChamberClient
-	Out                         io.Writer
-	ErrOut                      io.Writer
-	DockerRunner                DockerCmdRunner
+	ChamberNamespace             string
+	WorkloadNamespace            string
+	APIServerPort                int
+	PrometheusPort               *int
+	ScrapeInterval               string
+	KubeconfigOut                string
+	ScopeKubeconfigByNamespace   bool
+	RegistryPort                 *int
+	RegistryPortSet              bool
+	RegistryMemoryLimit          string
+	ResourceProfile              string
+	KueueImage                   string
+	KueueBuildDir                string
+	EnableFairSharing            *bool
+	FairSharingStrategies        []string
+	AdmissionFairSharing         *AdmissionFairSharingConfig
+	WaitForPodsReady             *WaitForPodsReadyConfig
+	MultiKueueConfig             *MultiKueueConfigSettings
+	KueueFeatureGates            map[string]bool
+	KueueFeatureGatesRaw         string
+	KueueResourcesConfig         map[string]any
+	ManageJobsWithoutQueueName   *bool
+	ManagedJobsNamespaceSelector map[string]any
+	KueueIntegrationsFrameworks  []string
+	Extensions                   []*ChamberExtension
+	DeployDir                    string
+	RootDir                      string
+	HostKubeconfigPath           string
+	HostClient                   *k8sclient.HostClient
+	ChamberClient                *k8sclient.ChamberClient
+	Out                          io.Writer
+	ErrOut                       io.Writer
+	DockerRunner                 DockerCmdRunner
 }
 
 // ChamberManager manages a kueue-optimizer chamber on the host Kubernetes cluster and its virtual KWOK apiserver.
 type ChamberManager struct {
-	ChamberNamespace            string
-	WorkloadNamespace           string
-	APIServerPort               int
-	PrometheusPort              int
-	RegistryPort                int
-	RegistryMemoryLimit         string
-	ResourceProfile             string
-	KueueImage                  string
-	KueueBuildDir               string
-	EnableFairSharing           bool
-	FairSharingStrategies       []string
-	AdmissionFairSharing        *AdmissionFairSharingConfig
-	WaitForPodsReady            *WaitForPodsReadyConfig
-	MultiKueueConfig            *MultiKueueConfigSettings
-	KueueFeatureGates           map[string]bool
-	KueueResourcesConfig        map[string]any
-	ManageJobsWithoutQueueName  *bool
-	KueueIntegrationsFrameworks []string
-	Extensions                  []*ChamberExtension
-	ScrapeInterval              string
-	KubeconfigPath              string
-	DeployDir                   string
-	RootDir                     string
-	HostKubeconfigPath          string
+	ChamberNamespace             string
+	WorkloadNamespace            string
+	APIServerPort                int
+	PrometheusPort               int
+	RegistryPort                 int
+	RegistryMemoryLimit          string
+	ResourceProfile              string
+	KueueImage                   string
+	KueueBuildDir                string
+	EnableFairSharing            bool
+	FairSharingStrategies        []string
+	AdmissionFairSharing         *AdmissionFairSharingConfig
+	WaitForPodsReady             *WaitForPodsReadyConfig
+	MultiKueueConfig             *MultiKueueConfigSettings
+	KueueFeatureGates            map[string]bool
+	KueueResourcesConfig         map[string]any
+	ManageJobsWithoutQueueName   *bool
+	ManagedJobsNamespaceSelector map[string]any
+	KueueIntegrationsFrameworks  []string
+	Extensions                   []*ChamberExtension
+	ScrapeInterval               string
+	KubeconfigPath               string
+	DeployDir                    string
+	RootDir                      string
+	HostKubeconfigPath           string
 
 	explicitPrometheusPort *int
 	explicitRegistryPort   *int
@@ -133,6 +135,7 @@ type ChamberManager struct {
 	httpTransport                       *http.Transport
 	hostClient                          *k8sclient.HostClient
 	chamberClient                       *k8sclient.ChamberClient
+	watchCache                          *k8sclient.ClusterWatchCache
 	apiserverPF                         *k8sclient.ServicePortForward
 	promPF                              *k8sclient.ServicePortForward
 	promPFPort                          int
@@ -356,39 +359,40 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 	}
 
 	mgr := &ChamberManager{
-		ChamberNamespace:            chamberNS,
-		WorkloadNamespace:           workloadNS,
-		APIServerPort:               apiPort,
-		PrometheusPort:              promPort,
-		RegistryPort:                regPort,
-		RegistryMemoryLimit:         regMemLimit,
-		ResourceProfile:             profile,
-		KueueImage:                  strings.TrimSpace(opts.KueueImage),
-		KueueBuildDir:               buildDir,
-		EnableFairSharing:           enableFS,
-		FairSharingStrategies:       fsStrats,
-		AdmissionFairSharing:        opts.AdmissionFairSharing,
-		WaitForPodsReady:            opts.WaitForPodsReady,
-		MultiKueueConfig:            opts.MultiKueueConfig,
-		KueueFeatureGates:           fgMap,
-		KueueResourcesConfig:        schema.DeepCopyMap(opts.KueueResourcesConfig),
-		ManageJobsWithoutQueueName:  opts.ManageJobsWithoutQueueName,
-		KueueIntegrationsFrameworks: cleanFws,
-		Extensions:                  slices.Clone(opts.Extensions),
-		ScrapeInterval:              schema.NormalizeScrapeInterval(opts.ScrapeInterval),
-		KubeconfigPath:              kcPath,
-		DeployDir:                   deployDir,
-		RootDir:                     rootDir,
-		HostKubeconfigPath:          opts.HostKubeconfigPath,
-		explicitPrometheusPort:      expProm,
-		explicitRegistryPort:        expReg,
-		out:                         opts.Out,
-		errOut:                      opts.ErrOut,
-		dockerRunner:                opts.DockerRunner,
-		hostClient:                  opts.HostClient,
-		chamberClient:               opts.ChamberClient,
-		resolvedExtensionImages:     map[string]string{},
-		effectiveFeatureGates:       map[string]bool{},
+		ChamberNamespace:             chamberNS,
+		WorkloadNamespace:            workloadNS,
+		APIServerPort:                apiPort,
+		PrometheusPort:               promPort,
+		RegistryPort:                 regPort,
+		RegistryMemoryLimit:          regMemLimit,
+		ResourceProfile:              profile,
+		KueueImage:                   strings.TrimSpace(opts.KueueImage),
+		KueueBuildDir:                buildDir,
+		EnableFairSharing:            enableFS,
+		FairSharingStrategies:        fsStrats,
+		AdmissionFairSharing:         opts.AdmissionFairSharing,
+		WaitForPodsReady:             opts.WaitForPodsReady,
+		MultiKueueConfig:             opts.MultiKueueConfig,
+		KueueFeatureGates:            fgMap,
+		KueueResourcesConfig:         schema.DeepCopyMap(opts.KueueResourcesConfig),
+		ManageJobsWithoutQueueName:   opts.ManageJobsWithoutQueueName,
+		ManagedJobsNamespaceSelector: schema.DeepCopyMap(opts.ManagedJobsNamespaceSelector),
+		KueueIntegrationsFrameworks:  cleanFws,
+		Extensions:                   slices.Clone(opts.Extensions),
+		ScrapeInterval:               schema.NormalizeScrapeInterval(opts.ScrapeInterval),
+		KubeconfigPath:               kcPath,
+		DeployDir:                    deployDir,
+		RootDir:                      rootDir,
+		HostKubeconfigPath:           opts.HostKubeconfigPath,
+		explicitPrometheusPort:       expProm,
+		explicitRegistryPort:         expReg,
+		out:                          opts.Out,
+		errOut:                       opts.ErrOut,
+		dockerRunner:                 opts.DockerRunner,
+		hostClient:                   opts.HostClient,
+		chamberClient:                opts.ChamberClient,
+		resolvedExtensionImages:      map[string]string{},
+		effectiveFeatureGates:        map[string]bool{},
 	}
 	if mgr.chamberClient != nil {
 		mgr.chamberClient.SetWorkloadNamespace(workloadNS)
@@ -412,6 +416,20 @@ func (m *ChamberManager) getDockerRunner() DockerCmdRunner {
 		return r
 	}
 	return dockerCmdRunner
+}
+
+// SetWatchCache attaches (or clears when nil) a client-go SharedInformer cache for fast status reads.
+func (m *ChamberManager) SetWatchCache(wc *k8sclient.ClusterWatchCache) {
+	m.mu.Lock()
+	m.watchCache = wc
+	m.mu.Unlock()
+}
+
+// WatchCache returns the currently attached ClusterWatchCache, or nil if none is active.
+func (m *ChamberManager) WatchCache() *k8sclient.ClusterWatchCache {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.watchCache
 }
 
 // EffectiveRegistryPort returns the current per-chamber registry NodePort in a thread-safe manner.

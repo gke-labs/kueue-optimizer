@@ -163,6 +163,16 @@ func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[stri
 			delete(podSpec, "serviceAccountName")
 			delete(podSpec, "serviceAccount")
 			podSpec["automountServiceAccountToken"] = false
+			secCtx := schema.EnsureMap(podSpec, "securityContext")
+			if _, hasFSGroup := secCtx["fsGroup"]; !hasFSGroup {
+				if g, ok := secCtx["runAsGroup"]; ok && g != nil {
+					secCtx["fsGroup"] = g
+				} else if u, ok := secCtx["runAsUser"]; ok && u != nil {
+					secCtx["fsGroup"] = u
+				} else {
+					secCtx["fsGroup"] = int64(65532)
+				}
+			}
 
 			volumes := schema.AsSlice(podSpec["volumes"])
 			existingVols := map[string]bool{}
@@ -172,7 +182,7 @@ func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[stri
 			if !existingVols["kwok-pki"] {
 				volumes = append(volumes, map[string]any{
 					"name":   "kwok-pki",
-					"secret": map[string]any{"secretName": "kwok-pki", "defaultMode": 0o444},
+					"secret": map[string]any{"secretName": "kwok-pki", "defaultMode": 0o440},
 				})
 			}
 			if !existingVols["kwok-tls-certs"] {
@@ -180,7 +190,7 @@ func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[stri
 					"name": "kwok-tls-certs",
 					"secret": map[string]any{
 						"secretName":  "kwok-pki",
-						"defaultMode": 0o444,
+						"defaultMode": 0o440,
 						"items": []any{
 							map[string]any{"key": "ca.crt", "path": "ca.crt"},
 							map[string]any{"key": "admin.crt", "path": "tls.crt"},
@@ -298,8 +308,8 @@ func PatchPrometheusExtensionScrapes(promPath string, extensions []*ChamberExten
 			}
 			if et.tgt.AuthToken {
 				entry["authorization"] = map[string]any{
-					"type":        "Bearer",
-					"credentials": "kwok-metrics-reader-token",
+					"type":             "Bearer",
+					"credentials_file": "/etc/kubernetes/pki/metrics-reader-token",
 				}
 			}
 			node, encErr := encodeValueToNode(entry)

@@ -65,16 +65,16 @@ When replaying this scenario, `kueue-optimizer testrunner` applies the following
 apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 admissionFairSharing:
-  usageHalfLifeTime: 20s
-  usageSamplingInterval: 1s
   resourceWeights:
     cpu: 0
-    memory: 0
     google.com/tpu: 1
+    memory: 0
+  usageHalfLifeTime: 20s
+  usageSamplingInterval: 1s
 fairSharing:
   preemptionStrategies:
-  - LessThanOrEqualToFinalShare
-  - LessThanInitialShare
+    - LessThanOrEqualToFinalShare
+    - LessThanInitialShare
 ```
 
 ### 5.1 ResourceFlavors (`ResourceFlavor`) & Topology Binding
@@ -128,7 +128,7 @@ fairSharing:
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:05Z` (offset `+5.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **3.0s** |
 | **Unadmitted Workload Submission Count** | **22** workloads (plus **12** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **440.00 workloads/min** (**26400.0 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **420.00 workloads/min** (**25200.0 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=0.14s`, `P90=0.00s`, `P99=2.40s`, `max=3.00s` |
 
 ```text
@@ -163,6 +163,8 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | :--- | ---: | ---: | ---: | ---: | ---: |
 
 #### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+
+*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 

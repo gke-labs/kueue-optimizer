@@ -22,6 +22,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -39,17 +40,41 @@ import (
 )
 
 var (
-	caBundleYAMLRe = regexp.MustCompile(`(caBundle:\s*)[A-Za-z0-9+/=_]+`)
-	caBundleJSONRe = regexp.MustCompile(`("caBundle":\s*")[A-Za-z0-9+/=_]+(")`)
+	caBundleYAMLRe = regexp.MustCompile(`(caBundle:\s*)(?:"[^"]*"|'[^']*'|[A-Za-z0-9+/=_]+)`)
+	caBundleJSONRe = regexp.MustCompile(`("caBundle":\s*")[A-Za-z0-9+/=_]*(")`)
 )
 
 func isPKIPrivateKey(key string) bool {
 	switch key {
-	case "ca.key", "admin.key", "kubeconfig", "external-kubeconfig", "token.csv":
+	case "ca.key", "admin.key", "kubeconfig", "external-kubeconfig", "token.csv", "metrics-reader-token":
 		return true
 	default:
 		return false
 	}
+}
+
+func generateMetricsReaderToken() (string, error) {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("generate random metrics reader token: %w", err)
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+func formatMetricsTokenCSV(token string) string {
+	return token + ",kwok-metrics-reader,1001,\"kwok-metrics-readers\"\n"
+}
+
+func extractMetricsTokenFromCSV(csvBytes []byte) string {
+	line := strings.TrimSpace(strings.SplitN(string(csvBytes), "\n", 2)[0])
+	if line == "" {
+		return ""
+	}
+	tok, _, ok := strings.Cut(line, ",")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(tok)
 }
 
 // PKIFileMode returns 0600 for private keys/kubeconfigs/tokens and 0644 for public certificates.
@@ -305,14 +330,19 @@ func GenerateAdhocPKI(chamberNamespace, targetPKIDir string, extraSANs []string)
 	internalKC := BuildKubeconfigYAML(ns, "https://kwok-kube-apiserver:6443", caCertPEM, adminCertPEM, adminKeyPEM)
 	externalKC := BuildKubeconfigYAML(ns, fmt.Sprintf("https://kwok-kube-apiserver.%s.svc:6443", ns), caCertPEM, adminCertPEM, adminKeyPEM)
 
+	metricsToken, err := generateMetricsReaderToken()
+	if err != nil {
+		return err
+	}
 	files := map[string][]byte{
-		"ca.key":              caKeyPEM,
-		"ca.crt":              caCertPEM,
-		"admin.key":           adminKeyPEM,
-		"admin.crt":           adminCertPEM,
-		"kubeconfig":          []byte(internalKC),
-		"external-kubeconfig": []byte(externalKC),
-		"token.csv":           []byte(schema.MetricsTokenCSV),
+		"ca.key":               caKeyPEM,
+		"ca.crt":               caCertPEM,
+		"admin.key":            adminKeyPEM,
+		"admin.crt":            adminCertPEM,
+		"kubeconfig":           []byte(internalKC),
+		"external-kubeconfig":  []byte(externalKC),
+		"token.csv":            []byte(formatMetricsTokenCSV(metricsToken)),
+		"metrics-reader-token": []byte(metricsToken + "\n"),
 	}
 	return writePKIFilesAtomic(targetPKIDir, files)
 }
@@ -403,7 +433,7 @@ func FetchPKIFromCluster(ctx context.Context, host *k8sclient.HostClient, chambe
 		return false, fmt.Errorf("Secret/%s in namespace %q is missing required keys: %s", schema.PKISecretName, chamberNamespace, strings.Join(missing, ", "))
 	}
 
-	decoded := make(map[string][]byte, len(schema.PKIRequiredKeys)+1)
+	decoded := make(map[string][]byte, len(schema.PKIRequiredKeys)+2)
 	for _, k := range schema.PKIRequiredKeys {
 		val := sec.Data[k]
 		if len(val) == 0 {
@@ -411,10 +441,18 @@ func FetchPKIFromCluster(ctx context.Context, host *k8sclient.HostClient, chambe
 		}
 		decoded[k] = val
 	}
-	if tok, ok := sec.Data["token.csv"]; ok && len(tok) > 0 {
-		decoded["token.csv"] = tok
+	if tokCSV, ok := sec.Data["token.csv"]; ok && len(tokCSV) > 0 {
+		decoded["token.csv"] = tokCSV
+		if rawTok, hasTok := sec.Data["metrics-reader-token"]; hasTok && len(rawTok) > 0 {
+			decoded["metrics-reader-token"] = rawTok
+		} else if parsed := extractMetricsTokenFromCSV(tokCSV); parsed != "" {
+			decoded["metrics-reader-token"] = []byte(parsed + "\n")
+		} else {
+			decoded["metrics-reader-token"] = []byte(schema.LegacyMetricsReaderToken + "\n")
+		}
 	} else {
 		decoded["token.csv"] = []byte(schema.MetricsTokenCSV)
+		decoded["metrics-reader-token"] = []byte(schema.LegacyMetricsReaderToken + "\n")
 	}
 
 	if err := writePKIFilesAtomic(targetPKIDir, decoded); err != nil {
@@ -443,8 +481,22 @@ func EnsurePKIDir(
 ) (string, string, error) {
 	if allPKIFilesCached(targetPKIDir) {
 		tokenPath := filepath.Join(targetPKIDir, "token.csv")
-		if _, err := os.Stat(tokenPath); os.IsNotExist(err) {
-			if err := WriteFileMode(tokenPath, []byte(schema.MetricsTokenCSV), PKIFileMode("token.csv")); err != nil {
+		metricsTokenPath := filepath.Join(targetPKIDir, "metrics-reader-token")
+		tokBytes, tokErr := os.ReadFile(tokenPath)
+		if os.IsNotExist(tokErr) {
+			tokBytes = []byte(schema.MetricsTokenCSV)
+			if err := WriteFileMode(tokenPath, tokBytes, PKIFileMode("token.csv")); err != nil {
+				return "", "", err
+			}
+		} else if tokErr != nil {
+			return "", "", tokErr
+		}
+		if _, err := os.Stat(metricsTokenPath); os.IsNotExist(err) {
+			parsed := extractMetricsTokenFromCSV(tokBytes)
+			if parsed == "" {
+				parsed = schema.LegacyMetricsReaderToken
+			}
+			if err := WriteFileMode(metricsTokenPath, []byte(parsed+"\n"), PKIFileMode("metrics-reader-token")); err != nil {
 				return "", "", err
 			}
 		}

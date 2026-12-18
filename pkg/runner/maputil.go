@@ -41,7 +41,7 @@ func nonEmptyMap(v any) map[string]any {
 
 func asSlice(v any) []any { return schema.AsSlice(v) }
 
-// asString preserves runner's compact formatting for integral float64 values (<1e15 without ".0").
+// asString formats scalar values compactly (integral float64 < 1e15 without ".0").
 func asString(v any) string {
 	if v == nil {
 		return ""
@@ -65,123 +65,29 @@ func asString(v any) string {
 	}
 }
 
-// pyFloatStr formats v like Python's str(float) / repr(float).
-func pyFloatStr(v float64) string {
-	if math.IsNaN(v) {
-		return "nan"
-	}
-	if math.IsInf(v, 1) {
-		return "inf"
-	}
-	if math.IsInf(v, -1) {
-		return "-inf"
-	}
-	if v == 0 {
-		if math.Signbit(v) {
-			return "-0.0"
-		}
-		return "0.0"
-	}
-	absV := math.Abs(v)
-	if absV < 1e-4 || absV >= 1e16 {
-		return strconv.FormatFloat(v, 'e', -1, 64)
-	}
-	s := strconv.FormatFloat(v, 'f', -1, 64)
-	if !strings.Contains(s, ".") {
-		s += ".0"
-	}
-	return s
-}
-
-// pyG formats v like Python's f"{v:g}" (6 significant digits).
-func pyG(v float64) string {
+func fmtCompactFloat(v float64) string {
 	return strconv.FormatFloat(v, 'g', 6, 64)
 }
 
-// pyStr formats v consistently with Python's str(v) for hash/key compatibility.
-func pyStr(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return "None"
-	case string:
-		return x
-	case bool:
-		if x {
-			return "True"
-		}
-		return "False"
-	case int:
-		return strconv.Itoa(x)
-	case int32:
-		return strconv.FormatInt(int64(x), 10)
-	case int64:
-		return strconv.FormatInt(x, 10)
-	case float32:
-		return pyFloatStr(float64(x))
-	case float64:
-		return pyFloatStr(x)
-	case json.Number:
-		return x.String()
-	default:
-		return fmt.Sprintf("%v", v)
-	}
-}
-
-func pyReprStr(s string) string {
-	if !strings.ContainsRune(s, '\'') && !strings.ContainsRune(s, '\\') && !strings.ContainsAny(s, "\n\r\t") {
-		return "'" + s + "'"
-	}
-	escaped := strings.ReplaceAll(s, "\\", "\\\\")
-	escaped = strings.ReplaceAll(escaped, "'", "\\'")
-	escaped = strings.ReplaceAll(escaped, "\n", "\\n")
-	escaped = strings.ReplaceAll(escaped, "\r", "\\r")
-	escaped = strings.ReplaceAll(escaped, "\t", "\\t")
-	return "'" + escaped + "'"
-}
-
-// pyReprResourceProfile reproduces Python's repr(tuple((k, round(v, 6)) for ...))
-// so synthetic t0 PodSet role-hashes match the Python implementation identically.
-func pyReprResourceProfile(reqs map[string]string) string {
+// canonicalResourceProfile returns a deterministic sorted resource signature string
+// used to group pods with identical non-ephemeral resource requests into PodSets.
+func canonicalResourceProfile(reqs map[string]string) string {
 	parsed := schema.ParseResourceQuantityMap(strMapToAnyMap(reqs))
-	type pair struct {
-		key string
-		val float64
-	}
-	var items []pair
+	var parts []string
 	for _, rk := range sortedMapKeys(parsed) {
 		if rk == "pods" || rk == "ephemeral-storage" {
 			continue
 		}
 		val := roundTo(parsed[rk], 6)
 		if val > 0 {
-			items = append(items, pair{key: rk, val: val})
+			parts = append(parts, rk+"="+strconv.FormatFloat(val, 'g', -1, 64))
 		}
 	}
-	if len(items) == 0 {
-		return "()"
-	}
-	var b strings.Builder
-	b.WriteByte('(')
-	for i, it := range items {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteByte('(')
-		b.WriteString(pyReprStr(it.key))
-		b.WriteString(", ")
-		b.WriteString(pyFloatStr(it.val))
-		b.WriteByte(')')
-	}
-	if len(items) == 1 {
-		b.WriteByte(',')
-	}
-	b.WriteByte(')')
-	return b.String()
+	return strings.Join(parts, ",")
 }
 
-// pyInt coerces numeric values and base-10 integer strings like Python's int(),
-// truncating finite floats and rejecting booleans, nil, and non-finite floats.
-func pyInt(v any) (int, bool) {
+// parseIntAny parses numeric values and base-10 integer strings, rejecting booleans and nil.
+func parseIntAny(v any) (int, bool) {
 	if n, ok := schema.AsInt(v); ok {
 		return n, true
 	}
@@ -194,7 +100,7 @@ func pyInt(v any) (int, bool) {
 }
 
 func asInt(v any, def int) int {
-	if n, ok := pyInt(v); ok {
+	if n, ok := parseIntAny(v); ok {
 		return n
 	}
 	return def
@@ -224,31 +130,14 @@ func asIntExact(v any) (int, bool) {
 	}
 }
 
-// resolveRealPath resolves p to an absolute path and dereferences existing symlinks,
-// matching Python's Path.resolve() semantics even when the leaf does not exist yet.
-func resolveRealPath(p string) (string, error) {
+// resolveCleanPath resolves p to an absolute path and dereferences existing symlinks.
+func resolveCleanPath(p string) (string, error) {
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return "", err
 	}
 	if eval, err := filepath.EvalSymlinks(abs); err == nil {
 		return eval, nil
-	}
-	var tail []string
-	cur := abs
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if eval, err := filepath.EvalSymlinks(cur); err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				eval = filepath.Join(eval, tail[i])
-			}
-			return eval, nil
-		}
 	}
 	return abs, nil
 }
@@ -277,6 +166,18 @@ func ensureMap(parent map[string]any, key string) map[string]any {
 }
 
 func sortedMapKeys[V any](m map[string]V) []string { return schema.SortedKeys(m) }
+
+func sortedMapValues[V any](m map[string]V) []V {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := schema.SortedKeys(m)
+	out := make([]V, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, m[k])
+	}
+	return out
+}
 
 func sortedNSNameKeys[V any](m map[schema.NamespaceNameKey]V) []schema.NamespaceNameKey {
 	keys := make([]schema.NamespaceNameKey, 0, len(m))

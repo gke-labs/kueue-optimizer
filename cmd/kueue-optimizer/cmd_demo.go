@@ -82,6 +82,8 @@ func runDemoCmd(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		execSeconds: &opts.ExecSeconds,
 	})
 	addBoolPairFlag(fs, &opts.Watch, "watch", opts.Watch, "Watch JobSets until all complete (default: true)")
+	fs.StringVar(&opts.WatchTimeout, "watch-timeout", opts.WatchTimeout,
+		"Maximum wall-clock duration to watch JobSets before failing (e.g. '10m'; optional)")
 	bindCleanupTailFlags(fs, &opts.NoCleanup, &opts.CleanupAfter)
 
 	normalized := demo.NormalizeDemoShorthandArgsWithArity(args, fs.optionArity())

@@ -25,14 +25,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 var (
-	// DNSLabelRe matches strict RFC 1123 DNS labels (1..63 lowercase [a-z0-9-]).
-	DNSLabelRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
-	// DNSSubdomainRe matches Kubernetes RFC 1123 DNS subdomains (up to 253 chars).
-	DNSSubdomainRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
-
 	nonK8sNameRe       = regexp.MustCompile(`[^a-z0-9-]+`)
 	digitsOnlyRe       = regexp.MustCompile(`^\d+$`)
 	durationBareRe     = regexp.MustCompile(`^\+?(?:\d+(?:\.\d*)?|\.\d+)$`)
@@ -145,11 +142,10 @@ func ValidateDNSLabel(value, fieldDesc string) (string, error) {
 		fieldDesc = "Kubernetes name"
 	}
 	s := strings.TrimSpace(value)
-	if s == "" || len(s) > 63 || !DNSLabelRe.MatchString(s) {
+	if errs := validation.IsDNS1123Label(s); len(errs) > 0 {
 		return "", fmt.Errorf(
-			"invalid %s %q: must be a valid RFC 1123 DNS label "+
-				"(1..63 lowercase alphanumeric characters or '-', starting and ending with [a-z0-9]).",
-			fieldDesc, value,
+			"invalid %s %q: must be a valid RFC 1123 DNS label (%s).",
+			fieldDesc, value, strings.Join(errs, "; "),
 		)
 	}
 	return s, nil
@@ -161,12 +157,10 @@ func ValidateDNSSubdomain(value, fieldDesc string) (string, error) {
 		fieldDesc = "Kubernetes name"
 	}
 	s := strings.TrimSpace(value)
-	if s == "" || len(s) > 253 || !DNSSubdomainRe.MatchString(s) {
+	if errs := validation.IsDNS1123Subdomain(s); len(errs) > 0 {
 		return "", fmt.Errorf(
-			"invalid %s %q: must be a valid RFC 1123 DNS subdomain "+
-				"(1..253 lowercase alphanumeric characters, '-' or '.', with each dot-separated segment "+
-				"starting and ending with [a-z0-9]).",
-			fieldDesc, value,
+			"invalid %s %q: must be a valid RFC 1123 DNS subdomain (%s).",
+			fieldDesc, value, strings.Join(errs, "; "),
 		)
 	}
 	return s, nil
@@ -221,8 +215,6 @@ func rawNumericToFloat(raw any) (float64, bool) {
 		return float64(v), true
 	case float64:
 		return v, true
-	case PyFloat:
-		return float64(v), true
 	case json.Number:
 		if f, err := v.Float64(); err == nil {
 			return f, true

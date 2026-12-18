@@ -536,8 +536,11 @@ func (p *ServicePortForward) Start(
 	select {
 	case <-fwReadyCh:
 		forwarded, portErr := fw.GetPorts()
-		if portErr != nil || len(forwarded) == 0 {
+		if portErr != nil {
 			return failAfterRun(fmt.Errorf("read bound port for %s/%s: %w", namespace, serviceName, portErr))
+		}
+		if len(forwarded) == 0 {
+			return failAfterRun(fmt.Errorf("read bound port for %s/%s: port-forwarder returned no bound ports", namespace, serviceName))
 		}
 		boundPort := int(forwarded[0].Local)
 		if localPort > 0 && boundPort != localPort {

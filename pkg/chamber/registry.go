@@ -296,6 +296,9 @@ func (m *ChamberManager) ResolveClusterRegistryPort(ctx context.Context, checkCl
 	}
 	host, err := m.EnsureHostClient()
 	if err != nil {
+		if m.explicitRegistryPort != nil {
+			return 0, fmt.Errorf("explicit --registry-port %d could not be verified against host cluster: %w", curPort, err)
+		}
 		m.warnf("WARN: Could not initialize host client to check NodePort collisions (keeping registry port %d): %v\n", curPort, err)
 		return curPort, nil
 	}
@@ -303,6 +306,9 @@ func (m *ChamberManager) ResolveClusterRegistryPort(ctx context.Context, checkCl
 	svcList, err := host.ListAllServices(listCtx)
 	cancel()
 	if err != nil {
+		if m.explicitRegistryPort != nil {
+			return 0, fmt.Errorf("explicit --registry-port %d could not be verified (list host Services failed): %w", curPort, err)
+		}
 		m.warnf("WARN: Could not list host cluster Services to check NodePort collisions (keeping registry port %d): %v\n", curPort, err)
 		return curPort, nil
 	}
@@ -514,7 +520,7 @@ func (m *ChamberManager) GetChamberRegistryMemoryUsage(ctx context.Context) (*Re
 	}
 	execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	stdout, stderr, err := host.ExecInDeployment(execCtx, m.ChamberNamespace, "kwok-registry", "", []string{"df", "-k", "/var/lib/registry"})
+	stdout, stderr, err := host.ExecInDeployment(execCtx, m.ChamberNamespace, "kwok-registry", "", []string{"df", "-Pk", "/var/lib/registry"})
 	if err != nil {
 		if msg := strings.TrimSpace(stderr); msg != "" {
 			return nil, fmt.Errorf("exec df in deployment/kwok-registry (%s): %w: %s", m.ChamberNamespace, err, msg)
@@ -523,9 +529,9 @@ func (m *ChamberManager) GetChamberRegistryMemoryUsage(ctx context.Context) (*Re
 	}
 	if strings.TrimSpace(stdout) == "" {
 		if msg := strings.TrimSpace(stderr); msg != "" {
-			return nil, fmt.Errorf("df -k /var/lib/registry in deployment/kwok-registry (%s) produced empty stdout: %s", m.ChamberNamespace, msg)
+			return nil, fmt.Errorf("df -Pk /var/lib/registry in deployment/kwok-registry (%s) produced empty stdout: %s", m.ChamberNamespace, msg)
 		}
-		return nil, fmt.Errorf("df -k /var/lib/registry in deployment/kwok-registry (%s) produced empty stdout", m.ChamberNamespace)
+		return nil, fmt.Errorf("df -Pk /var/lib/registry in deployment/kwok-registry (%s) produced empty stdout", m.ChamberNamespace)
 	}
 	return parseDFOutput(stdout)
 }

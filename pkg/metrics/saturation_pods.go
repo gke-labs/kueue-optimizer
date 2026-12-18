@@ -21,6 +21,9 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -33,6 +36,13 @@ var (
 		"succeeded",
 		"completed",
 	}
+	phaseSucceededOnly = map[corev1.PodPhase]bool{
+		corev1.PodSucceeded: true,
+	}
+	phaseRunningOrSucceeded = map[corev1.PodPhase]bool{
+		corev1.PodRunning:   true,
+		corev1.PodSucceeded: true,
+	}
 )
 
 // IsFailedFinishCondition returns true when a Kueue Finished=True condition indicates failure rather than success.
@@ -40,31 +50,31 @@ func IsFailedFinishCondition(finReason, finMsg string) bool {
 	return schema.IsFailedFinishCondition(finReason, finMsg)
 }
 
-func podMatchesPodSet(pod map[string]any, psName string) bool {
+func podMatchesPodSetTyped(pod *corev1.Pod, psName string) bool {
 	if psName == "" || pod == nil {
 		return false
 	}
-	pLabels := schema.MetaLabels(pod)
-	pAnns := schema.MetaAnnotations(pod)
+	pLabels := pod.Labels
+	pAnns := pod.Annotations
 
 	for _, cand := range []string{
-		schema.AnyToString(pAnns["kueue.x-k8s.io/role-hash"]),
-		schema.AnyToString(pLabels["jobset.sigs.k8s.io/replicatedjob-name"]),
-		schema.AnyToString(pAnns["jobset.sigs.k8s.io/replicatedjob-name"]),
-		schema.AnyToString(pLabels["kueue.x-k8s.io/podset"]),
-		schema.AnyToString(pAnns["kueue.x-k8s.io/podset"]),
-		schema.AnyToString(pLabels["ray.io/group"]),
+		pAnns["kueue.x-k8s.io/role-hash"],
+		pLabels["jobset.sigs.k8s.io/replicatedjob-name"],
+		pAnns["jobset.sigs.k8s.io/replicatedjob-name"],
+		pLabels["kueue.x-k8s.io/podset"],
+		pAnns["kueue.x-k8s.io/podset"],
+		pLabels["ray.io/group"],
 	} {
 		if psName == cand {
 			return true
 		}
 	}
 	if psName == "head" &&
-		(schema.AnyToString(pLabels["ray.io/node-type"]) == "head" || schema.AnyToString(pLabels["ray.io/group"]) == "headgroup") {
+		(pLabels["ray.io/node-type"] == "head" || pLabels["ray.io/group"] == "headgroup") {
 		return true
 	}
-	if rawIdx, exists := pLabels["leaderworkerset.sigs.k8s.io/worker-index"]; exists && rawIdx != nil {
-		idxStr := strings.TrimSpace(schema.AnyToString(rawIdx))
+	if rawIdx, exists := pLabels["leaderworkerset.sigs.k8s.io/worker-index"]; exists {
+		idxStr := strings.TrimSpace(rawIdx)
 		if psName == "leader" && idxStr == "0" {
 			return true
 		}
@@ -72,12 +82,12 @@ func podMatchesPodSet(pod map[string]any, psName string) bool {
 			return true
 		}
 	}
-	kfReplica := strings.TrimSpace(schema.AnyToString(pLabels["training.kubeflow.org/replica-type"]))
+	kfReplica := strings.TrimSpace(pLabels["training.kubeflow.org/replica-type"])
 	if kfReplica == "" {
-		kfReplica = strings.TrimSpace(schema.AnyToString(pLabels["kubeflow.org/replica-type"]))
+		kfReplica = strings.TrimSpace(pLabels["kubeflow.org/replica-type"])
 	}
 	if kfReplica == "" {
-		kfReplica = strings.TrimSpace(schema.AnyToString(pAnns["training.kubeflow.org/replica-type"]))
+		kfReplica = strings.TrimSpace(pAnns["training.kubeflow.org/replica-type"])
 	}
 	return kfReplica != "" && strings.EqualFold(kfReplica, psName)
 }
@@ -100,28 +110,28 @@ func (a podPrefKey) compare(b podPrefKey) int {
 	)
 }
 
-func podDedupPreferenceKey(pod map[string]any) podPrefKey {
-	pMeta := schema.AsMap(pod["metadata"])
-	pStatus := schema.AsMap(pod["status"])
+func podDedupPreferenceKeyTyped(pod *corev1.Pod) podPrefKey {
 	isSucceeded := 0
-	if schema.AnyToString(pStatus["phase"]) == "Succeeded" {
+	if pod.Status.Phase == corev1.PodSucceeded {
 		isSucceeded = 1
 	}
 	isNotTerminating := 1
-	if pMeta["deletionTimestamp"] != nil && schema.AnyToString(pMeta["deletionTimestamp"]) != "" {
+	if pod.DeletionTimestamp != nil && !pod.DeletionTimestamp.IsZero() {
 		isNotTerminating = 0
 	}
 	startEp := -1.0
-	if t, ok := parseRFC3339Opt(pStatus["startTime"]); ok {
-		startEp = t
+	if pod.Status.StartTime != nil {
+		if t, ok := timeToEpoch(pod.Status.StartTime.Time); ok {
+			startEp = t
+		}
 	}
 	createdEp := -1.0
-	if t, ok := parseRFC3339Opt(pMeta["creationTimestamp"]); ok {
+	if t, ok := timeToEpoch(pod.CreationTimestamp.Time); ok {
 		createdEp = t
 	}
-	uidOrName := schema.AnyToString(pMeta["uid"])
+	uidOrName := string(pod.UID)
 	if uidOrName == "" {
-		uidOrName = schema.AnyToString(pMeta["name"])
+		uidOrName = pod.Name
 	}
 	return podPrefKey{
 		isSucceeded:      isSucceeded,
@@ -132,16 +142,16 @@ func podDedupPreferenceKey(pod map[string]any) podPrefKey {
 	}
 }
 
-func distinctPodSetPods(
-	assocPods []map[string]any,
+func distinctTypedPodSetPods(
+	assocPods []*corev1.Pod,
 	psName string,
 	isSinglePodSet bool,
-	allowedPhases map[string]bool,
-) []map[string]any {
+	allowedPhases map[corev1.PodPhase]bool,
+) []*corev1.Pod {
 	type dedupEntry struct {
 		hasRank bool
 		rank    podPrefKey
-		pod     map[string]any
+		pod     *corev1.Pod
 	}
 	byKey := make(map[string]dedupEntry)
 	var keyOrder []string
@@ -150,47 +160,45 @@ func distinctPodSetPods(
 		if pod == nil {
 			continue
 		}
-		phase := schema.AnyToString(schema.AsMap(pod["status"])["phase"])
-		if !allowedPhases[phase] {
+		if !allowedPhases[pod.Status.Phase] {
 			continue
 		}
-		if !isSinglePodSet && !podMatchesPodSet(pod, psName) {
+		if !isSinglePodSet && !podMatchesPodSetTyped(pod, psName) {
 			continue
 		}
-		pMeta := schema.AsMap(pod["metadata"])
-		pLabels := schema.AsMap(pMeta["labels"])
-		pAnns := schema.AsMap(pMeta["annotations"])
+		pLabels := pod.Labels
+		pAnns := pod.Annotations
 
-		compIdx, hasComp := nonNilVal(pLabels, LabelJobCompletionIndex)
-		if !hasComp {
-			compIdx, hasComp = nonNilVal(pAnns, LabelJobCompletionIndex)
+		compIdx, hasComp := pLabels[LabelJobCompletionIndex]
+		if !hasComp && pAnns != nil {
+			compIdx, hasComp = pAnns[LabelJobCompletionIndex]
 		}
-		pgIdx, hasPG := nonNilVal(pLabels, LabelPodGroupPodIndex)
-		if !hasPG {
-			pgIdx, hasPG = nonNilVal(pAnns, LabelPodGroupPodIndex)
+		pgIdx, hasPG := pLabels[LabelPodGroupPodIndex]
+		if !hasPG && pAnns != nil {
+			pgIdx, hasPG = pAnns[LabelPodGroupPodIndex]
 		}
 
 		var key string
 		if hasComp {
-			rjName := schema.AnyToString(pLabels["jobset.sigs.k8s.io/replicatedjob-name"])
+			rjName := pLabels["jobset.sigs.k8s.io/replicatedjob-name"]
 			if rjName == "" {
-				rjName = schema.AnyToString(pAnns["jobset.sigs.k8s.io/replicatedjob-name"])
+				rjName = pAnns["jobset.sigs.k8s.io/replicatedjob-name"]
 			}
-			jobKey := schema.AnyToString(pLabels["jobset.sigs.k8s.io/job-index"])
+			jobKey := pLabels["jobset.sigs.k8s.io/job-index"]
 			if jobKey == "" {
-				jobKey = schema.AnyToString(pLabels["batch.kubernetes.io/job-name"])
+				jobKey = pLabels["batch.kubernetes.io/job-name"]
 			}
-			key = "idx\x00" + rjName + "\x00" + jobKey + "\x00" + schema.AnyToString(compIdx)
+			key = "idx\x00" + rjName + "\x00" + jobKey + "\x00" + compIdx
 		} else if hasPG {
-			roleHash := schema.AnyToString(pAnns["kueue.x-k8s.io/role-hash"])
+			roleHash := pAnns["kueue.x-k8s.io/role-hash"]
 			if roleHash == "" {
 				roleHash = psName
 			}
-			key = "pg_idx\x00" + roleHash + "\x00" + schema.AnyToString(pgIdx)
+			key = "pg_idx\x00" + roleHash + "\x00" + pgIdx
 		} else {
-			pid := schema.AnyToString(pMeta["uid"])
+			pid := string(pod.UID)
 			if pid == "" {
-				pid = schema.AnyToString(pMeta["name"])
+				pid = pod.Name
 			}
 			if pid == "" {
 				pid = fmt.Sprintf("__ptr_%p", pod)
@@ -206,9 +214,9 @@ func distinctPodSetPods(
 		}
 		prevRank := prev.rank
 		if !prev.hasRank {
-			prevRank = podDedupPreferenceKey(prev.pod)
+			prevRank = podDedupPreferenceKeyTyped(prev.pod)
 		}
-		candRank := podDedupPreferenceKey(pod)
+		candRank := podDedupPreferenceKeyTyped(pod)
 		if candRank.compare(prevRank) > 0 {
 			byKey[key] = dedupEntry{hasRank: true, rank: candRank, pod: pod}
 		} else if !prev.hasRank {
@@ -216,21 +224,25 @@ func distinctPodSetPods(
 		}
 	}
 
-	out := make([]map[string]any, 0, len(keyOrder))
+	out := make([]*corev1.Pod, 0, len(keyOrder))
 	for _, k := range keyOrder {
 		out = append(out, byKey[k].pod)
 	}
 	return out
 }
 
-func podTerminatedFinishEpoch(pod map[string]any) (float64, bool) {
-	pMeta := schema.AsMap(pod["metadata"])
-	pStatus := schema.AsMap(pod["status"])
+func podTerminatedFinishEpochTyped(pod *corev1.Pod) (float64, bool) {
+	if pod == nil {
+		return 0, false
+	}
 	var maxFin float64
 	hasFin := false
-	for _, cs := range schema.SliceOfMaps(pStatus["containerStatuses"]) {
-		term := schema.AsMap(schema.AsMap(cs["state"])["terminated"])
-		if t, ok := parseRFC3339Opt(term["finishedAt"]); ok {
+	for i := range pod.Status.ContainerStatuses {
+		term := pod.Status.ContainerStatuses[i].State.Terminated
+		if term == nil {
+			continue
+		}
+		if t, ok := timeToEpoch(term.FinishedAt.Time); ok {
 			if !hasFin || t > maxFin {
 				maxFin = t
 				hasFin = true
@@ -240,16 +252,30 @@ func podTerminatedFinishEpoch(pod map[string]any) (float64, bool) {
 	if hasFin {
 		return maxFin, true
 	}
-	return parseRFC3339Opt(pMeta["deletionTimestamp"])
+	if pod.DeletionTimestamp != nil {
+		return timeToEpoch(pod.DeletionTimestamp.Time)
+	}
+	return 0, false
 }
 
-func podContainerStartEpoch(pStatus map[string]any) (float64, bool) {
+func podContainerStartEpochTyped(pod *corev1.Pod) (float64, bool) {
+	if pod == nil {
+		return 0, false
+	}
 	var minStart float64
 	hasStart := false
-	for _, cs := range schema.SliceOfMaps(pStatus["containerStatuses"]) {
-		state := schema.AsMap(cs["state"])
-		for _, phaseKey := range []string{"running", "terminated"} {
-			if t, ok := parseRFC3339Opt(schema.AsMap(state[phaseKey])["startedAt"]); ok {
+	for i := range pod.Status.ContainerStatuses {
+		st := pod.Status.ContainerStatuses[i].State
+		if st.Running != nil {
+			if t, ok := timeToEpoch(st.Running.StartedAt.Time); ok {
+				if !hasStart || t < minStart {
+					minStart = t
+					hasStart = true
+				}
+			}
+		}
+		if st.Terminated != nil {
+			if t, ok := timeToEpoch(st.Terminated.StartedAt.Time); ok {
 				if !hasStart || t < minStart {
 					minStart = t
 					hasStart = true
@@ -260,20 +286,26 @@ func podContainerStartEpoch(pStatus map[string]any) (float64, bool) {
 	return minStart, hasStart
 }
 
-func resolvePodStartEpoch(pod map[string]any, tAdmit float64, requeueCnt int) float64 {
-	pMeta := schema.AsMap(pod["metadata"])
-	pStatus := schema.AsMap(pod["status"])
-	podStartRaw, ok := parseRFC3339Opt(pStatus["startTime"])
+func resolveTypedPodStartEpoch(pod *corev1.Pod, tAdmit float64, requeueCnt int) float64 {
+	var podStartRaw float64
+	ok := false
+	if pod != nil && pod.Status.StartTime != nil {
+		podStartRaw, ok = timeToEpoch(pod.Status.StartTime.Time)
+	}
 	if !ok {
-		podStartRaw, ok = podContainerStartEpoch(pStatus)
+		podStartRaw, ok = podContainerStartEpochTyped(pod)
 	}
 	var podStart float64
 	if ok {
 		podStart = podStartRaw
 	} else {
 		// Never fall back to pre-admission creationTimestamp (which includes scheduling-gate queue wait).
-		if podCreated, hasCreated := parseRFC3339Opt(pMeta["creationTimestamp"]); hasCreated {
-			podStart = math.Max(tAdmit, podCreated)
+		if pod != nil {
+			if podCreated, hasCreated := timeToEpoch(pod.CreationTimestamp.Time); hasCreated {
+				podStart = math.Max(tAdmit, podCreated)
+			} else {
+				podStart = tAdmit
+			}
 		} else {
 			podStart = tAdmit
 		}
@@ -284,32 +316,32 @@ func resolvePodStartEpoch(pod map[string]any, tAdmit float64, requeueCnt int) fl
 	return podStart
 }
 
-func capPodSetPodsForCredit(ps PodSetSlice, distinctPods []map[string]any) []map[string]any {
+func capTypedPodSetPodsForCredit(ps PodSetSlice, distinctPods []*corev1.Pod) []*corev1.Pod {
 	if ps.PodCount <= 0 || len(distinctPods) <= ps.PodCount {
 		return distinctPods
 	}
-	var runningPods []map[string]any
-	var succPods []map[string]any
+	var runningPods []*corev1.Pod
+	var succPods []*corev1.Pod
 	for _, pod := range distinctPods {
-		switch schema.AnyToString(schema.AsMap(pod["status"])["phase"]) {
-		case "Running":
+		switch pod.Status.Phase {
+		case corev1.PodRunning:
 			runningPods = append(runningPods, pod)
-		case "Succeeded":
+		case corev1.PodSucceeded:
 			succPods = append(succPods, pod)
 		}
 	}
 	if len(runningPods) > ps.PodCount {
-		slices.SortStableFunc(runningPods, func(a, b map[string]any) int {
-			return podDedupPreferenceKey(b).compare(podDedupPreferenceKey(a))
+		slices.SortStableFunc(runningPods, func(a, b *corev1.Pod) int {
+			return podDedupPreferenceKeyTyped(b).compare(podDedupPreferenceKeyTyped(a))
 		})
 		runningPods = runningPods[:ps.PodCount]
 	}
 	return append(succPods, runningPods...)
 }
 
-func creditPodSetPerPod(
+func creditTypedPodSetPerPod(
 	ps PodSetSlice,
-	distinctPods []map[string]any,
+	distinctPods []*corev1.Pod,
 	tAdmit float64,
 	requeueCnt int,
 	startEpoch, endEpoch, defaultFinishEpoch float64,
@@ -318,26 +350,25 @@ func creditPodSetPerPod(
 	if ps.PodCount <= 0 || len(ps.Resources) == 0 || len(distinctPods) == 0 {
 		return
 	}
-	bounded := capPodSetPodsForCredit(ps, distinctPods)
+	bounded := capTypedPodSetPodsForCredit(ps, distinctPods)
 	perPodRes := make(map[string]float64, len(ps.Resources))
 	for rk, rv := range ps.Resources {
 		perPodRes[rk] = rv / float64(ps.PodCount)
 	}
 	for _, pod := range bounded {
-		phase := schema.AnyToString(schema.AsMap(pod["status"])["phase"])
-		podStart := resolvePodStartEpoch(pod, tAdmit, requeueCnt)
+		podStart := resolveTypedPodStartEpoch(pod, tAdmit, requeueCnt)
 		var dEffPod, dFullPod float64
-		switch phase {
-		case "Succeeded":
+		switch pod.Status.Phase {
+		case corev1.PodSucceeded:
 			tPFin := defaultFinishEpoch
-			if podFin, ok := podTerminatedFinishEpoch(pod); ok {
+			if podFin, ok := podTerminatedFinishEpochTyped(pod); ok {
 				tPFin = podFin
 			}
 			if tPFin <= startEpoch || podStart >= endEpoch || podStart > tPFin || (requeueCnt > 0 && tPFin <= tAdmit) {
 				continue
 			}
 			dEffPod, dFullPod = CompletedEffectiveDuration(podStart, tPFin, startEpoch, endEpoch, ps.CfgDurSec)
-		case "Running":
+		case corev1.PodRunning:
 			if podStart >= endEpoch {
 				continue
 			}
@@ -352,8 +383,8 @@ func creditPodSetPerPod(
 	}
 }
 
-func partitionPodsByPodSet(pods []map[string]any, psSlices []PodSetSlice) map[string][]map[string]any {
-	byPS := make(map[string][]map[string]any, len(psSlices))
+func partitionTypedPodsByPodSet(pods []*corev1.Pod, psSlices []PodSetSlice) map[string][]*corev1.Pod {
+	byPS := make(map[string][]*corev1.Pod, len(psSlices))
 	for _, ps := range psSlices {
 		byPS[ps.Name] = nil
 	}
@@ -362,7 +393,7 @@ func partitionPodsByPodSet(pods []map[string]any, psSlices []PodSetSlice) map[st
 			continue
 		}
 		for _, ps := range psSlices {
-			if podMatchesPodSet(pod, ps.Name) {
+			if podMatchesPodSetTyped(pod, ps.Name) {
 				byPS[ps.Name] = append(byPS[ps.Name], pod)
 				break
 			}
@@ -371,7 +402,7 @@ func partitionPodsByPodSet(pods []map[string]any, psSlices []PodSetSlice) map[st
 	return byPS
 }
 
-func hasAnyMappedPods(m map[string][]map[string]any) bool {
+func hasAnyMappedTypedPods(m map[string][]*corev1.Pod) bool {
 	for _, v := range m {
 		if len(v) > 0 {
 			return true
@@ -380,27 +411,24 @@ func hasAnyMappedPods(m map[string][]map[string]any) bool {
 	return false
 }
 
-func isResubmittedT0Preemption(wl, meta map[string]any) bool {
-	if isTrueString(schema.AsMap(meta["annotations"])[AnnPreemptedT0Resubmit]) {
+func isResubmittedT0PreemptionTyped(wl *kueuev1beta2.Workload) bool {
+	if wl == nil {
+		return false
+	}
+	if isTrueStr(wl.Annotations[AnnPreemptedT0Resubmit]) {
 		return true
 	}
-	for _, ps := range schema.SliceOfMaps(schema.AsMap(wl["spec"])["podSets"]) {
-		tplAnns := schema.MetaAnnotations(schema.AsMap(ps["template"]))
-		if isTrueString(tplAnns[AnnPreemptedT0Resubmit]) {
+	for i := range wl.Spec.PodSets {
+		if isTrueStr(wl.Spec.PodSets[i].Template.Annotations[AnnPreemptedT0Resubmit]) {
 			return true
 		}
 	}
 	return false
 }
 
-var (
-	phaseSucceededOnly      = map[string]bool{"Succeeded": true}
-	phaseRunningOrSucceeded = map[string]bool{"Running": true, "Succeeded": true}
-)
-
-func allPodSetsRecovered(psSlices []PodSetSlice, pods []map[string]any, podsByPS map[string][]map[string]any) bool {
+func allTypedPodSetsRecovered(psSlices []PodSetSlice, pods []*corev1.Pod, podsByPS map[string][]*corev1.Pod) bool {
 	isSinglePS := len(psSlices) == 1
-	hasMatches := isSinglePS || hasAnyMappedPods(podsByPS)
+	hasMatches := isSinglePS || hasAnyMappedTypedPods(podsByPS)
 	if !hasMatches {
 		totalReq := 0
 		for _, s := range psSlices {
@@ -408,7 +436,7 @@ func allPodSetsRecovered(psSlices []PodSetSlice, pods []map[string]any, podsByPS
 		}
 		totalSucc := 0
 		for _, p := range pods {
-			if schema.AnyToString(schema.AsMap(p["status"])["phase"]) == "Succeeded" {
+			if p != nil && p.Status.Phase == corev1.PodSucceeded {
 				totalSucc++
 			}
 		}
@@ -424,7 +452,7 @@ func allPodSetsRecovered(psSlices []PodSetSlice, pods []map[string]any, podsByPS
 		if !isSinglePS {
 			psPods = podsByPS[ps.Name]
 		}
-		distinctSucc := distinctPodSetPods(psPods, ps.Name, true, phaseSucceededOnly)
+		distinctSucc := distinctTypedPodSetPods(psPods, ps.Name, true, phaseSucceededOnly)
 		if len(distinctSucc) < ps.PodCount {
 			return false
 		}

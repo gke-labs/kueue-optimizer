@@ -18,7 +18,7 @@
 | **Execution Duration Quantiles** | `min=8.0s`, `P50=8.0s`, `AVG=8.0s`, `P90=8.0s`, `P99=8.0s`, `max=8.0s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **1066.67%** · `cpu`: **266.67%** · `memory`: **266.67%** *(over $T_{\text{test}} = 3.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.15%** · `cpu`: **0.04%** · `memory`: **0.04%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.107 --duration 5m` · **10m (`600s`)**: `--speedup 0.053 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 32.0s$)* |
+| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 32.0s < 5\text{m}$; run at `--speedup 1`)* |
 
 ---
 
@@ -55,35 +55,35 @@ metadata:
   labels:
     beta.kubernetes.io/arch: amd64
     beta.kubernetes.io/os: linux
+    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
     kubernetes.io/arch: amd64
     kubernetes.io/hostname: st-node-00
     kubernetes.io/os: linux
     kubernetes.io/role: agent
+    kueue-optimizer.gke.io/node-role: agent
     node-role.kubernetes.io/agent: ""
     type: kwok
-    kueue-optimizer.gke.io/node-role: agent
-    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
   annotations:
     kwok.x-k8s.io/node: fake
     node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  phase: Running
-  capacity:
-    cpu: "16"
-    memory: 64Gi
-    pods: "110"
-    google.com/tpu: "4"
   allocatable:
     cpu: "16"
+    google.com/tpu: "4"
     memory: 64Gi
     pods: "110"
+  capacity:
+    cpu: "16"
     google.com/tpu: "4"
+    memory: 64Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kubelet is posting ready status"
+    - message: kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
+  phase: Running
 ```
 
 ---
@@ -112,8 +112,8 @@ apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 fairSharing:
   preemptionStrategies:
-  - LessThanOrEqualToFinalShare
-  - LessThanInitialShare
+    - LessThanOrEqualToFinalShare
+    - LessThanInitialShare
 ```
 
 ### 5.1 ResourceFlavors (`ResourceFlavor`) & Topology Binding
@@ -158,7 +158,7 @@ fairSharing:
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-06-01T00:00:03Z` (offset `+3.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **3.0s** |
 | **Unadmitted Workload Submission Count** | **16** workloads (plus **0** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **320.00 workloads/min** (**19200.0 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **300.00 workloads/min** (**18000.0 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=0.20s`, `P90=0.00s`, `P99=2.58s`, `max=3.00s` |
 
 ```text
@@ -197,18 +197,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 #### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
-| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.107`** | **`--duration 5m`** | `28.1s` | All arrivals submit within `28.1s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. |
-| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.053`** | **`--duration 10m`** | `56.2s` | All arrivals submit within `56.2s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. |
-
-```bash
-# Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-./bin/kueue-optimizer testrunner testscenarios/self-tests/st80-config-admission-fair-sharing-disabled --speedup 0.107 --duration 5m
-
-# Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-./bin/kueue-optimizer testrunner testscenarios/self-tests/st80-config-admission-fair-sharing-disabled --speedup 0.053 --duration 10m
-```
+*(Ideal `1.0x` full-cluster service time $T_{100\%} = 32.0s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 

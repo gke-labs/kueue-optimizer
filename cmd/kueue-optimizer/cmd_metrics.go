@@ -61,6 +61,8 @@ func runMetricsCmd(ctx context.Context, args []string, stdout, stderr io.Writer)
 	})
 	fs.StringVar(&opts.ClusterSnapshotJSON, "cluster-snapshot-json", "", "Optional JSON snapshot path for Section 5.4 saturation")
 	fs.StringVar(&opts.Kubeconfig, "kubeconfig", "", "Optional chamber kubeconfig path for live cluster snapshot fallback")
+	fs.StringVar(&opts.JSONOut, "json-out", "", "Optional path to write structured single-chamber JSON metrics report (alias: --metrics-json-out)")
+	fs.addAlias("metrics-json-out", "json-out")
 
 	if done, code := parseFlagsStrict(fs, args, stdout, stderr, metricsUsageHeader, 0,
 		"namespace", "start-epoch", "end-epoch", "jobset-count", "total-pods"); done {

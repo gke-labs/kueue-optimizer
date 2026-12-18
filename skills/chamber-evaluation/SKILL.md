@@ -81,10 +81,15 @@ Use the matrix below to choose or construct the right scenario(s) for any schedu
 
 ---
 
-## 3. Recommended Duration Budget (`<= 5 min` Default & When to Adjust)
+## 3. Recommended Duration Budget & Speedup Sizing
 
-### Default Target: `~1–5 minutes` Active Execution Wall Clock
-Aim for **`1–5 minutes` (`60s–300s`) of active scenario execution** per chamber (plus `~45s–90s` for control-plane rollout and teardown) unless a clear technical reason justifies a shorter or longer window:
+See [`SPEEDUP.md`](../../SPEEDUP.md) for the empirically calibrated duration and speedup table. Choose the window to match the scenario type and evaluation goal:
+
+- **Short synthetic self-tests (`30s–180s` raw span):** Run at native **`--speedup 1`** (or modest `2x–5x` speedup, `~1–3 min` active wall clock) so compressed pod runtimes stay well above Kubernetes reconciliation latency (`~0.5s–1.2s`).
+- **Multi-hour production/scraped traces (e.g. `6h` traces like `sample-scrape`):**
+  - **Smoke / wiring check only:** `1–5 min` (`>= 72x` on a `6h` trace) — verifies manifests and replay only; scheduling metrics are volatile and unrepresentative.
+  - **Fast A/B screening** *(large gains `>= 10 pp`)*: **`10 min`** (`<= 36x`; `<= 24x–26x` for short/bursty jobs) with `2–3` replicates.
+  - **Decision-grade macro metrics** *(effective saturation, throughput, wait times)*: **`15–20 min`** (`18x–24x`; `15x–18x` for short/bursty jobs) with `3` replicates.
 
 1. **Always inspect the scenario timeline first (zero-cost offline check)**:
    ```bash
@@ -93,8 +98,7 @@ Aim for **`1–5 minutes` (`60s–300s`) of active scenario execution** per cham
    ```
    Inspect `Total Scraped Span`, `Active Execution Span`, `Execution Durations` (`min`, `p50`, `avg`, `p90`, `max`), and total workflows/pods.
 2. **How to choose `--speedup` and `--duration`**:
-   - **Short synthetic scenarios (`30s–180s` raw span)**: Run at native **`--speedup 1`** (or modest `2x–5x` speedup) so compressed pod runtimes remain well above Kubernetes reconciliation latency (`~0.5s–1.2s`).
-   - **Medium & large traces (`10 min` to multi-hour raw span)**: Pick `--speedup <S>` and/or `--duration 300s` so the active test window is `~3–5 min` (`180s–300s`), capturing `18–30` Prometheus scrape intervals while keeping typical compressed pod runtimes `>= 5s–8s`.
+   - Keep compressed harmonic-mean job duration `>= 15s` for screening and `>= 25s` for decision-grade runs, shortest jobs `>= 2.5s–5s`, and average arrival rates below `~4 WLs/s` (`<= 20 pods/s`).
    - **Scenarios with intentionally non-completing / `Inadmissible` / infinite backlog workloads**: Always pass an explicit `--duration <sec>` so `kueue-optimizer testrunner` terminates deterministically.
 3. **Know what a chamber of about `1 min` cannot resolve**: some wall-clock costs do not shrink with `--speedup` — about `2s` of control-plane latency per admission wave, the Job controller's `10s` pod-failure back-off, and Prometheus sampling (between two scrapes `Sec 5.1` repeats the last sample, so a sample taken just after the replay starts is held for a whole interval: with `10s` this reported `100%` as `73%` in a `37s` run). `kueue-optimizer testrunner` therefore scrapes every `2s` on both single-chamber and MultiKueue scenario directories when the replay is planned to last at most `120s`, neither `--scrape-interval` nor `PROMETHEUS_SCRAPE_INTERVAL` is set, and `--skip-chamber-deploy` is not used; reused chambers (`--skip-chamber-deploy`) keep whatever interval they were deployed with, and longer replays (`> 120s`) keep `10s`. **Never pass `--scrape-interval 2s` with `--skip-chamber-deploy` on a reused `10s` chamber**: Prometheus stays at `10s` while `WaitForPrometheusScrape` shrinks its timeout window from `15s` to `7s`, clipping trailing metrics. When a short run misses a documented band, re-run slower (`--speedup 0.5` or lower) in a fresh chamber before concluding anything (dividing waits by the slow-down factor when comparing), or re-run in a **fresh chamber** with `--scrape-interval 2s` if the earlier run scraped at `10s`. Self-test scenarios for which this was measured carry a *Chamber length warning* block at the top of their `AGENTS.md` and `README.md` (see [`TESTRUNNER.md`](../../TESTRUNNER.md#pattern-5-metrics-miss-their-expected-bands-in-a-chamber-of-about-1-min-but-not-in-a-longer-one)).
 

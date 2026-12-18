@@ -62,7 +62,7 @@ func bootstrapInitialDeployment(
 		depIsTAS = psGroupsDep[0].IsTAS
 	}
 
-	cqDocDep := pi.CQs.Get(cqName)
+	cqDocDep := pi.CQs[cqName]
 	var scrapedPSAs []map[string]any
 	if cand.ExecInfo != nil {
 		scrapedPSAs = cand.ExecInfo.PodSetAssignments
@@ -106,8 +106,10 @@ func bootstrapInitialDeployment(
 
 	flavorsCopy := make(map[string]map[string]any, len(pi.FlavorsByName))
 	maps.Copy(flavorsCopy, pi.FlavorsByName)
-	toposCopy := pi.Topologies.CloneMap()
-	nodesCopy := pi.Nodes.CloneMap()
+	toposCopy := make(map[string]map[string]any, len(pi.Topologies))
+	maps.Copy(toposCopy, pi.Topologies)
+	nodesCopy := make(map[string]map[string]any, len(pi.Nodes))
+	maps.Copy(nodesCopy, pi.Nodes)
 
 	return InitialDeploymentBootstrap{
 		Namespace:                cand.Namespace,
@@ -183,7 +185,7 @@ func synthesizeMissingT0Pods(
 		return outPods, nil
 	}
 
-	cqDocTmp := pi.CQs.Get(cqName)
+	cqDocTmp := pi.CQs[cqName]
 	var scrapedPSAs []map[string]any
 	if cand.ExecInfo != nil {
 		scrapedPSAs = cand.ExecInfo.PodSetAssignments

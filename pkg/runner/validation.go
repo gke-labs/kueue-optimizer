@@ -117,7 +117,7 @@ var (
 func overheadRuntimeClassName(overhead map[string]any) string {
 	norm := make(map[string]string, len(overhead))
 	for k, v := range overhead {
-		norm[k] = pyStr(v)
+		norm[k] = asString(v)
 	}
 	raw, err := json.Marshal(norm)
 	if err != nil {

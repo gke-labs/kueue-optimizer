@@ -15,9 +15,13 @@
 package schema
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	resourcehelper "k8s.io/component-helpers/resource"
 )
 
 // PodTemplateInfo represents a normalized PodSet template entry extracted from a Kubernetes workflow manifest.
@@ -26,9 +30,6 @@ type PodTemplateInfo struct {
 	Replicas   int
 	Template   map[string]any
 }
-
-// WorkflowPodTemplate is an alias for PodTemplateInfo matching the Python dataclass name.
-type WorkflowPodTemplate = PodTemplateInfo
 
 // PodSetShape represents an active (PodCount > 0) PodSet with its effective per-pod resource requests.
 type PodSetShape struct {
@@ -58,136 +59,113 @@ func nonnegInt(raw any, def int) int {
 	return n
 }
 
-func podLevelRequests(pSpec map[string]any, containerReqs map[string]float64) map[string]float64 {
-	podRes := AsMap(pSpec["resources"])
-	if podRes == nil {
-		return nil
+// jobConcurrentPods returns the Kubernetes batch/v1 Job concurrent pod count:
+// omitted parallelism defaults to 1 (never completions), and when both parallelism and
+// positive completions are set, concurrent pods is min(parallelism, completions).
+func jobConcurrentPods(spec map[string]any) int {
+	parallelism := nonnegInt(spec["parallelism"], 1)
+	if spec["completions"] != nil {
+		completions := nonnegInt(spec["completions"], parallelism)
+		if completions < parallelism {
+			return completions
+		}
 	}
-	podReqs := make(map[string]any)
-	for rk, rv := range AsMap(podRes["requests"]) {
-		podReqs[rk] = rv
+	return parallelism
+}
+
+func defaultContainerLimitsToRequests(c *corev1.Container) {
+	if len(c.Resources.Limits) == 0 {
+		return
 	}
-	for rk, rv := range AsMap(podRes["limits"]) {
-		_, hasContainerReq := containerReqs[rk]
-		if (rk == "cpu" || rk == "memory") && hasContainerReq {
+	if c.Resources.Requests == nil {
+		c.Resources.Requests = make(corev1.ResourceList, len(c.Resources.Limits))
+	}
+	for rk, lim := range c.Resources.Limits {
+		if _, exists := c.Resources.Requests[rk]; !exists {
+			c.Resources.Requests[rk] = lim.DeepCopy()
+		}
+	}
+}
+
+// ExtractTypedPodResources computes effective per-pod resource requests from a typed *corev1.Pod
+// using k8s.io/component-helpers/resource.PodRequests (matching kube-scheduler and cluster-scraper),
+// applying Kubernetes admission limit->request defaulting for un-defaulted templates and adding
+// non-zero pod.Spec.Overhead.
+func ExtractTypedPodResources(pod *corev1.Pod, includeEphemeralStorage bool) map[string]float64 {
+	if pod == nil {
+		return map[string]float64{}
+	}
+	cp := pod.DeepCopy()
+	containerReqsPresent := make(map[corev1.ResourceName]bool)
+	for i := range cp.Spec.InitContainers {
+		defaultContainerLimitsToRequests(&cp.Spec.InitContainers[i])
+		for rk := range cp.Spec.InitContainers[i].Resources.Requests {
+			containerReqsPresent[rk] = true
+		}
+	}
+	for i := range cp.Spec.Containers {
+		defaultContainerLimitsToRequests(&cp.Spec.Containers[i])
+		for rk := range cp.Spec.Containers[i].Resources.Requests {
+			containerReqsPresent[rk] = true
+		}
+	}
+	// KEP-2837 pod-level defaulting: pod-level limits default missing pod-level requests,
+	// except cpu/memory when containers already declare requests.
+	if cp.Spec.Resources != nil && len(cp.Spec.Resources.Limits) > 0 {
+		if cp.Spec.Resources.Requests == nil {
+			cp.Spec.Resources.Requests = make(corev1.ResourceList)
+		}
+		for rk, lim := range cp.Spec.Resources.Limits {
+			if (rk == corev1.ResourceCPU || rk == corev1.ResourceMemory) && containerReqsPresent[rk] {
+				continue
+			}
+			if _, exists := cp.Spec.Resources.Requests[rk]; !exists {
+				cp.Spec.Resources.Requests[rk] = lim.DeepCopy()
+			}
+		}
+	}
+
+	reqs := resourcehelper.PodRequests(cp, resourcehelper.PodResourcesOptions{ExcludeOverhead: true})
+	if reqs == nil {
+		reqs = corev1.ResourceList{}
+	}
+	for rName, qty := range cp.Spec.Overhead {
+		if !qty.IsZero() {
+			cur := reqs[rName].DeepCopy()
+			cur.Add(qty)
+			reqs[rName] = cur
+		}
+	}
+
+	out := make(map[string]float64, len(reqs))
+	for rName, qty := range reqs {
+		rk := string(rName)
+		if !includeEphemeralStorage && rk == string(corev1.ResourceEphemeralStorage) {
 			continue
 		}
-		if _, exists := podReqs[rk]; !exists {
-			podReqs[rk] = rv
-		}
-	}
-	out := make(map[string]float64, len(podReqs))
-	for rk, rv := range podReqs {
-		if rk == "cpu" || rk == "memory" || strings.HasPrefix(rk, "hugepages-") {
-			out[rk] = ParseK8sQuantity(rv, rk)
-		}
+		out[rk] = QuantityToStandardFloat(qty, rk)
 	}
 	return out
 }
 
-func effectiveContainerRequests(c map[string]any) map[string]any {
-	resBlock := AsMap(c["resources"])
-	if resBlock == nil {
-		return nil
-	}
-	eff := make(map[string]any)
-	for rk, rv := range AsMap(resBlock["limits"]) {
-		eff[rk] = rv
-	}
-	for rk, rv := range AsMap(resBlock["requests"]) {
-		eff[rk] = rv
-	}
-	return eff
-}
-
-// ExtractPodSpecResources computes effective per-pod resource requests from a Kubernetes PodSpec,
-// matching Kubernetes resource.PodRequests:
-//   - Per-container {**limits, **requests} defaulting
-//   - Native sidecar initContainers (restartPolicy == "Always", KEP-753)
-//   - Sequential initContainer peak (max(peak, running_sidecars + init_req))
-//   - Pod-level spec.resources (KEP-2837)
-//   - Non-zero pod spec.overhead
+// ExtractPodSpecResources computes effective per-pod resource requests from an unstructured
+// Kubernetes PodSpec map by decoding into corev1.PodSpec and invoking ExtractTypedPodResources.
 func ExtractPodSpecResources(pSpec map[string]any, includeEphemeralStorage bool) map[string]float64 {
-	if pSpec == nil {
+	if len(pSpec) == 0 {
 		return map[string]float64{}
 	}
-
-	runningSidecars := make(map[string]float64)
-	initPeak := make(map[string]float64)
-	for _, ic := range SliceOfMaps(pSpec["initContainers"]) {
-		icParsed := make(map[string]float64)
-		for rk, rv := range effectiveContainerRequests(ic) {
-			if !includeEphemeralStorage && rk == "ephemeral-storage" {
-				continue
-			}
-			icParsed[rk] = ParseK8sQuantity(rv, rk)
-		}
-		if asString(ic["restartPolicy"]) == "Always" {
-			for rk, q := range icParsed {
-				runningSidecars[rk] += q
-			}
-			for rk, sq := range runningSidecars {
-				if cur, exists := initPeak[rk]; !exists || sq > cur {
-					initPeak[rk] = sq
-				}
-			}
-		} else {
-			keys := make(map[string]struct{}, len(runningSidecars)+len(icParsed))
-			for rk := range runningSidecars {
-				keys[rk] = struct{}{}
-			}
-			for rk := range icParsed {
-				keys[rk] = struct{}{}
-			}
-			for rk := range keys {
-				concurrent := runningSidecars[rk] + icParsed[rk]
-				if cur, exists := initPeak[rk]; !exists || concurrent > cur {
-					initPeak[rk] = concurrent
-				}
-			}
-		}
+	raw, err := json.Marshal(pSpec)
+	if err != nil {
+		return map[string]float64{}
 	}
-
-	appContainers := maps.Clone(runningSidecars)
-	if appContainers == nil {
-		appContainers = make(map[string]float64)
+	var spec corev1.PodSpec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return map[string]float64{}
 	}
-	for _, c := range SliceOfMaps(pSpec["containers"]) {
-		for rk, rv := range effectiveContainerRequests(c) {
-			if !includeEphemeralStorage && rk == "ephemeral-storage" {
-				continue
-			}
-			appContainers[rk] += ParseK8sQuantity(rv, rk)
-		}
-	}
-
-	perPod := make(map[string]float64, len(appContainers)+len(initPeak))
-	for rk, v := range appContainers {
-		perPod[rk] = v
-	}
-	for rk, v := range initPeak {
-		if cur, exists := perPod[rk]; !exists || v > cur {
-			perPod[rk] = v
-		}
-	}
-
-	for rk, rv := range podLevelRequests(pSpec, perPod) {
-		perPod[rk] = rv
-	}
-
-	for rk, rv := range AsMap(pSpec["overhead"]) {
-		if !includeEphemeralStorage && rk == "ephemeral-storage" {
-			continue
-		}
-		if qOv := ParseK8sQuantity(rv, rk); qOv > 0.0 {
-			perPod[rk] += qOv
-		}
-	}
-
-	return perPod
+	return ExtractTypedPodResources(&corev1.Pod{Spec: spec}, includeEphemeralStorage)
 }
 
-// IterWorkflowPodTemplates extracts normalized PodTemplateInfo entries across all 11 supported
+// IterWorkflowPodTemplates extracts normalized PodTemplateInfo entries across all supported
 // Kubernetes/Kueue workflow kinds plus a kindless heuristic fallback, preserving replicas == 0 entries.
 func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo {
 	if obj == nil {
@@ -208,7 +186,7 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 			}
 			replicas := nonnegInt(rj["replicas"], 1)
 			jSpec := asNonNilMap(asNonNilMap(rj["template"])["spec"])
-			parallelism := nonnegInt(jSpec["parallelism"], nonnegInt(jSpec["completions"], 1))
+			parallelism := jobConcurrentPods(jSpec)
 			templates = append(templates, PodTemplateInfo{
 				PodSetName: rjName,
 				Replicas:   replicas * parallelism,
@@ -289,8 +267,7 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 	case "JobSet":
 		appendJobSetTemplates(spec["replicatedJobs"])
 	case "Job":
-		parallelism := nonnegInt(spec["parallelism"], nonnegInt(spec["completions"], 1))
-		templates = append(templates, PodTemplateInfo{PodSetName: "main", Replicas: parallelism, Template: asNonNilMap(spec["template"])})
+		templates = append(templates, PodTemplateInfo{PodSetName: "main", Replicas: jobConcurrentPods(spec), Template: asNonNilMap(spec["template"])})
 	case "Deployment", "StatefulSet", "ReplicaSet":
 		templates = append(templates, PodTemplateInfo{PodSetName: "main", Replicas: nonnegInt(spec["replicas"], 1), Template: asNonNilMap(spec["template"])})
 	case "LeaderWorkerSet":
@@ -340,7 +317,7 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 			if spec["replicas"] != nil {
 				replicas = nonnegInt(spec["replicas"], 1)
 			} else {
-				replicas = nonnegInt(spec["parallelism"], nonnegInt(spec["completions"], 1))
+				replicas = jobConcurrentPods(spec)
 			}
 			templates = append(templates, PodTemplateInfo{PodSetName: "main", Replicas: replicas, Template: tpl})
 		}
@@ -370,20 +347,6 @@ func DictHasKueueDomain(d any) bool {
 		for k := range m {
 			if strings.Contains(k, "kueue.x-k8s.io/") {
 				return true
-			}
-		}
-	case OrderedObj:
-		for _, kv := range m {
-			if strings.Contains(kv.Key, "kueue.x-k8s.io/") {
-				return true
-			}
-		}
-	case *OrderedObj:
-		if m != nil {
-			for _, kv := range *m {
-				if strings.Contains(kv.Key, "kueue.x-k8s.io/") {
-					return true
-				}
 			}
 		}
 	}
@@ -433,11 +396,15 @@ func ExtractWorkflowPodSetShapes(obj map[string]any, kind string) []PodSetShape 
 
 // SummarizePodSetShapes aggregates total pod count, total resource requests across all pods,
 // and representative per-pod requests from a slice of PodSetShape entries.
+// Preserves 0 pods when shapes is empty (e.g. scaled-to-zero Deployments).
 func SummarizePodSetShapes(shapes []PodSetShape) (int, map[string]float64, map[string]float64) {
 	totalPods := 0
 	totalReqs := make(map[string]float64)
 	var samplePodReqs map[string]float64
 	for _, s := range shapes {
+		if s.PodCount <= 0 {
+			continue
+		}
 		if len(s.PerPodRequests) > 0 && len(samplePodReqs) == 0 {
 			samplePodReqs = maps.Clone(s.PerPodRequests)
 		}
@@ -445,9 +412,6 @@ func SummarizePodSetShapes(shapes []PodSetShape) (int, map[string]float64, map[s
 		for rk, rv := range s.PerPodRequests {
 			totalReqs[rk] += rv * float64(s.PodCount)
 		}
-	}
-	if totalPods < 1 {
-		totalPods = 1
 	}
 	totalReqs["pods"] = float64(totalPods)
 	if samplePodReqs == nil {
@@ -459,31 +423,21 @@ func SummarizePodSetShapes(shapes []PodSetShape) (int, map[string]float64, map[s
 // ExtractWorkflowPodsAndRequests returns (totalPods, totalRequestsAcrossAllPods, representativePerPodRequests).
 func ExtractWorkflowPodsAndRequests(obj map[string]any, kind string) (int, map[string]float64, map[string]float64) {
 	allTemplates := IterWorkflowPodTemplates(obj, kind)
-	totalPods := 0
-	totalReqs := make(map[string]float64)
-	var samplePodReqs map[string]float64
-
+	shapes := make([]PodSetShape, 0, len(allTemplates))
 	for _, tpl := range allTemplates {
 		if tpl.Replicas <= 0 {
 			continue
 		}
-		pSpec := asNonNilMap(tpl.Template["spec"])
-		pReqs := ExtractPodSpecResources(pSpec, false)
-		if len(pReqs) > 0 && len(samplePodReqs) == 0 {
-			samplePodReqs = maps.Clone(pReqs)
-		}
-		totalPods += tpl.Replicas
-		for rk, rv := range pReqs {
-			totalReqs[rk] += rv * float64(tpl.Replicas)
-		}
+		shapes = append(shapes, PodSetShape{
+			PodSetName:     tpl.PodSetName,
+			PodCount:       tpl.Replicas,
+			PerPodRequests: ExtractPodSpecResources(asNonNilMap(tpl.Template["spec"]), false),
+		})
 	}
-
+	totalPods, totalReqs, samplePodReqs := SummarizePodSetShapes(shapes)
 	if len(allTemplates) == 0 && totalPods < 1 {
 		totalPods = 1
-	}
-	totalReqs["pods"] = float64(totalPods)
-	if samplePodReqs == nil {
-		samplePodReqs = map[string]float64{}
+		totalReqs["pods"] = 1
 	}
 	return totalPods, totalReqs, samplePodReqs
 }

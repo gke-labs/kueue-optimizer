@@ -83,7 +83,6 @@ spec:
         - --storage.tsdb.path=/prometheus
         - --storage.tsdb.retention.time=24h
         - --web.listen-address=0.0.0.0:9090
-        - --web.enable-lifecycle
         ports:
         - name: http
           containerPort: 9090
@@ -131,10 +130,12 @@ spec:
       - name: pki
         secret:
           secretName: kwok-pki
-          defaultMode: 0444
+          defaultMode: 0440
           items:
           - key: ca.crt
             path: ca.crt
+          - key: metrics-reader-token
+            path: metrics-reader-token
       - name: storage
         emptyDir:
           medium: Memory

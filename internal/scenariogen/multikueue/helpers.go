@@ -122,7 +122,7 @@ func fmtDurStr(durationSec float64) string {
 	if !math.IsNaN(durationSec) && !math.IsInf(durationSec, 0) && math.Trunc(durationSec) == durationSec {
 		return strconv.FormatInt(int64(durationSec), 10)
 	}
-	return common.PyFormatG(durationSec)
+	return strconv.FormatFloat(durationSec, 'g', 6, 64)
 }
 
 // ClusterEvents holds the three-stream JSONL payload bundle for one named cluster

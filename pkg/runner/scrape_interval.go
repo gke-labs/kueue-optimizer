@@ -15,6 +15,7 @@
 package runner
 
 import (
+	"os"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -103,7 +104,11 @@ func PlannedMultiKueueReplaySeconds(bundles []*ScenarioBundle, speedup float64, 
 // ScrapeIntervalExplicitlySet returns true when the caller chose a scrape interval via CLI flag
 // (before "--") or the PROMETHEUS_SCRAPE_INTERVAL environment variable.
 func ScrapeIntervalExplicitlySet(argv []string, environ map[string]string) bool {
-	if strings.TrimSpace(environ[ScrapeIntervalEnv]) != "" {
+	if environ == nil {
+		if strings.TrimSpace(os.Getenv(ScrapeIntervalEnv)) != "" {
+			return true
+		}
+	} else if strings.TrimSpace(environ[ScrapeIntervalEnv]) != "" {
 		return true
 	}
 	for _, a := range argv {

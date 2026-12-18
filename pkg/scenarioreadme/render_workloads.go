@@ -152,12 +152,20 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 		"",
 	)
 
-	if plan5m != nil && plan10m != nil {
+	var targetPlans []*TargetWindowPlan
+	if plan5m != nil {
+		targetPlans = append(targetPlans, plan5m)
+	}
+	if plan10m != nil {
+		targetPlans = append(targetPlans, plan10m)
+	}
+
+	if len(targetPlans) > 0 {
 		md = append(md,
 			"| Target Wall-Clock Window ($T_{\\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\\text{test}} / N_{100\\%}$) | Execution & Drain Behavior |",
 			"| :--- | :---: | :---: | :---: | :---: | :--- |",
 		)
-		for _, plan := range []*TargetWindowPlan{plan5m, plan10m} {
+		for _, plan := range targetPlans {
 			md = append(md, fmt.Sprintf(
 				"| **`%s` (`%ds`)** | `%s` | **`--speedup %s`** | **`--duration %s`** | `%.1fs` | %s |",
 				plan.TargetLabel, int(plan.TargetSec), a.PrimarySatResource,
@@ -165,17 +173,24 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 			))
 		}
 		quotedRel := schema.ShlexQuote(a.RelDir)
-		md = append(md,
-			"",
-			"```bash",
-			fmt.Sprintf("# Run at 100%% offered %s saturation in a 5-minute (300s) wall-clock window:", a.PrimarySatResource),
-			fmt.Sprintf("%s %s --speedup %s --duration %s", testrunnerCmd, quotedRel, plan5m.SpeedupStr, plan5m.RecDurationFlag),
-			"",
-			fmt.Sprintf("# Run at 100%% offered %s saturation in a 10-minute (600s) wall-clock window:", a.PrimarySatResource),
-			fmt.Sprintf("%s %s --speedup %s --duration %s", testrunnerCmd, quotedRel, plan10m.SpeedupStr, plan10m.RecDurationFlag),
-			"```",
-			"",
-		)
+		md = append(md, "", "```bash")
+		for i, plan := range targetPlans {
+			if i > 0 {
+				md = append(md, "")
+			}
+			md = append(md,
+				fmt.Sprintf("# Run at 100%% offered %s saturation in a %s (%ds) wall-clock window:", a.PrimarySatResource, plan.TargetLabel, int(plan.TargetSec)),
+				fmt.Sprintf("%s %s --speedup %s --duration %s", testrunnerCmd, quotedRel, plan.SpeedupStr, plan.RecDurationFlag),
+			)
+		}
+		md = append(md, "```", "")
+	} else if t100 := a.IdealFullCapacitySec(a.UnadmittedWFs, a.PrimarySatResource); t100 != nil && *t100 > 0 {
+		md = append(md, fmt.Sprintf(
+			"*(Ideal `1.0x` full-cluster service time $T_{100\\%%} = %s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*",
+			schema.FormatDurationHuman(*t100),
+		), "")
+	} else {
+		md = append(md, "*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*", "")
 	}
 
 	md = append(md, "### 7.1 Workload Breakdown & Cluster Saturation by Priority Class", "")
@@ -286,7 +301,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 	for _, lqK := range orderedLQKeys {
 		subset := wfsByLQ[lqK]
 		lqObj := a.LQsByKey[lqK]
-		targetCQRaw := strings.TrimSpace(pyStrOrEmpty(schema.AsMap(lqObj["spec"])["clusterQueue"]))
+		targetCQRaw := strings.TrimSpace(schema.AsString(schema.AsMap(lqObj["spec"])["clusterQueue"]))
 		targetCQDisp := "*(undeclared)*"
 		if targetCQRaw != "" {
 			targetCQDisp = fmt.Sprintf("`%s`", targetCQRaw)
@@ -355,7 +370,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 				continue
 			}
 			lqObj := a.LQsByKey[lqK]
-			targetCQRaw := strings.TrimSpace(pyStrOrEmpty(schema.AsMap(lqObj["spec"])["clusterQueue"]))
+			targetCQRaw := strings.TrimSpace(schema.AsString(schema.AsMap(lqObj["spec"])["clusterQueue"]))
 			targetCQHTML := "<i>(undeclared)</i>"
 			if targetCQRaw != "" {
 				targetCQHTML = fmt.Sprintf("<code>%s</code>", targetCQRaw)
@@ -398,19 +413,20 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 			allFiniteDurs = append(allFiniteDurs, w.DurationSec)
 		}
 	}
-	md = append(md,
-		"### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)",
-		"",
-		"#### Aggregated Duration Histogram (All Unadmitted Workloads)",
-		"",
-		"```text",
-		RenderDurationHistogram("ALL PRIORITIES (Aggregated)", allFiniteDurs, nil, 32),
-		"```",
-		"",
-	)
-
-	if len(orderedPriorities) > 0 {
-		md = append(md, "#### Per-Priority Duration Histograms", "", "```text")
+	if len(orderedPriorities) > 1 {
+		md = append(md,
+			"### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)",
+			"",
+			"#### Aggregated Duration Histogram (All Unadmitted Workloads)",
+			"",
+			"```text",
+			RenderDurationHistogram("ALL PRIORITIES (Aggregated)", allFiniteDurs, nil, 32),
+			"```",
+			"",
+			"#### Per-Priority Duration Histograms",
+			"",
+			"```text",
+		)
 		histBlocks := make([]string, 0, len(orderedPriorities))
 		for _, pk := range orderedPriorities {
 			var pDurs []float64
@@ -425,6 +441,20 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 			))
 		}
 		md = append(md, strings.Join(histBlocks, "\n\n"), "```", "")
+	} else {
+		title := "ALL PRIORITIES (Aggregated)"
+		if len(orderedPriorities) == 1 {
+			pk := orderedPriorities[0]
+			title = fmt.Sprintf("Priority: %s (value=%d)", pk.name, pk.val)
+		}
+		md = append(md,
+			"### 7.3 Workload Execution Duration Histogram",
+			"",
+			"```text",
+			RenderDurationHistogram(title, allFiniteDurs, nil, 32),
+			"```",
+			"",
+		)
 	}
 	return md
 }

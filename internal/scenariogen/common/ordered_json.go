@@ -12,254 +12,322 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package common provides shared deterministic builders, insertion-ordered JSON
-// serialization, and an exact CPython 3.x MT19937 PRNG for scenario generators.
+// Package common provides shared deterministic builders and JSON Lines helpers
+// for scenario generators.
 package common
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
-	"unicode/utf16"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-// KV is a single ordered key/value pair inside an OrderedObj.
-type KV = schema.KV
-
-// PyFloat formats floating-point values identically to Python's json.dumps
-// (retaining a ".0" suffix for integral floats).
-type PyFloat = schema.PyFloat
-
-// OrderedObj is an insertion-ordered JSON object matching Python dict key-order
-// and dict.update() semantics.
-type OrderedObj = schema.OrderedObj
-
-// K creates a KV entry for constructing OrderedObj literals.
-func K(key string, val any) KV {
-	return schema.K(key, val)
+// KV is a single key/value pair used to construct JSONObj values concisely.
+type KV struct {
+	Key   string
+	Value any
 }
 
-// Obj creates an OrderedObj value from the given key/value entries in insertion order.
-func Obj(kvs ...KV) OrderedObj {
-	if len(kvs) == 0 {
-		return OrderedObj{}
+// JSONObj is a JSON object backed by map[string]any with convenience accessors.
+// Standard encoding/json serializes map keys in deterministic sorted order.
+type JSONObj map[string]any
+
+// OrderedObj is an alias for JSONObj retained for generator call sites.
+type OrderedObj = JSONObj
+
+// K creates a KV entry for constructing JSONObj literals.
+func K(key string, val any) KV {
+	return KV{Key: key, Value: val}
+}
+
+// Obj creates a JSONObj from the given key/value entries.
+func Obj(kvs ...KV) JSONObj {
+	out := make(JSONObj, len(kvs))
+	for _, kv := range kvs {
+		out[kv.Key] = kv.Value
 	}
-	out := make(OrderedObj, len(kvs))
-	copy(out, kvs)
 	return out
 }
 
-// EqualOrderedObj reports whether two OrderedObj values serialize to identical JSON.
-func EqualOrderedObj(a, b OrderedObj) bool {
-	return schema.EqualOrderedObj(a, b)
-}
-
-func appendOrderedObj(buf *bytes.Buffer, o OrderedObj) error {
-	buf.WriteByte('{')
-	for i, kv := range o {
-		if i > 0 {
-			buf.WriteByte(',')
-		}
-		appendPyJSONString(buf, kv.Key)
-		buf.WriteByte(':')
-		if err := appendJSONValue(buf, kv.Value); err != nil {
-			return err
-		}
+// Set stores value under key, initializing the map if nil.
+func (o *JSONObj) Set(key string, value any) {
+	if *o == nil {
+		*o = make(JSONObj)
 	}
-	buf.WriteByte('}')
-	return nil
+	(*o)[key] = value
 }
 
-func appendJSONValue(buf *bytes.Buffer, v any) error {
+// Get looks up key in o and returns its value and whether it was found.
+func (o JSONObj) Get(key string) (any, bool) {
+	v, ok := o[key]
+	return v, ok
+}
+
+// Has reports whether key is present in o.
+func (o JSONObj) Has(key string) bool {
+	_, ok := o[key]
+	return ok
+}
+
+// GetString returns the string value stored under key, or "" if absent or not a string.
+func (o JSONObj) GetString(key string) string {
+	return schema.AsString(o[key])
+}
+
+// GetInt returns the integer value stored under key, or (0, false) if absent or not numeric.
+func (o JSONObj) GetInt(key string) (int, bool) {
+	v, ok := o[key]
+	if !ok {
+		return 0, false
+	}
+	return schema.AsInt(v)
+}
+
+// GetObj returns the nested JSONObj stored under key.
+func (o JSONObj) GetObj(key string) (JSONObj, bool) {
+	v, ok := o[key]
+	if !ok {
+		return nil, false
+	}
 	switch x := v.(type) {
-	case nil:
-		buf.WriteString("null")
-		return nil
-	case OrderedObj:
-		return appendOrderedObj(buf, x)
-	case *OrderedObj:
+	case JSONObj:
+		return x, x != nil
+	case *JSONObj:
 		if x == nil {
-			buf.WriteString("null")
-			return nil
+			return nil, false
 		}
-		return appendOrderedObj(buf, *x)
-	case string:
-		appendPyJSONString(buf, x)
-		return nil
-	case bool:
-		if x {
-			buf.WriteString("true")
-		} else {
-			buf.WriteString("false")
-		}
-		return nil
-	case int:
-		buf.WriteString(strconv.Itoa(x))
-		return nil
-	case int64:
-		buf.WriteString(strconv.FormatInt(x, 10))
-		return nil
-	case int32:
-		buf.WriteString(strconv.FormatInt(int64(x), 10))
-		return nil
-	case uint:
-		buf.WriteString(strconv.FormatUint(uint64(x), 10))
-		return nil
-	case uint64:
-		buf.WriteString(strconv.FormatUint(x, 10))
-		return nil
-	case PyFloat:
-		b, err := x.MarshalJSON()
-		if err != nil {
-			return err
-		}
-		buf.Write(b)
-		return nil
-	case float64:
-		b, err := PyFloat(x).MarshalJSON()
-		if err != nil {
-			return err
-		}
-		buf.Write(b)
-		return nil
-	case []string:
+		return *x, *x != nil
+	case map[string]any:
 		if x == nil {
-			buf.WriteString("null")
-			return nil
+			return nil, false
 		}
-		buf.WriteByte('[')
-		for i, s := range x {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			appendPyJSONString(buf, s)
-		}
-		buf.WriteByte(']')
+		return JSONObj(x), true
+	default:
+		return nil, false
+	}
+}
+
+// Delete removes key from o if present, returning whether it existed.
+func (o *JSONObj) Delete(key string) bool {
+	if o == nil || *o == nil {
+		return false
+	}
+	if _, ok := (*o)[key]; !ok {
+		return false
+	}
+	delete(*o, key)
+	return true
+}
+
+// Merge copies all key/value pairs from other into o, initializing o if nil.
+func (o *JSONObj) Merge(other JSONObj) *JSONObj {
+	if len(other) == 0 {
+		return o
+	}
+	if *o == nil {
+		*o = make(JSONObj, len(other))
+	}
+	maps.Copy(*o, other)
+	return o
+}
+
+// Clone returns a shallow copy of o, preserving nil.
+func (o JSONObj) Clone() JSONObj {
+	if o == nil {
 		return nil
-	case []OrderedObj:
+	}
+	return maps.Clone(o)
+}
+
+// DeepClone returns a recursive deep copy of o, preserving nil.
+func (o JSONObj) DeepClone() JSONObj {
+	if o == nil {
+		return nil
+	}
+	out := make(JSONObj, len(o))
+	for k, v := range o {
+		out[k] = deepCopyValue(v)
+	}
+	return out
+}
+
+func deepCopyValue(v any) any {
+	switch x := v.(type) {
+	case JSONObj:
+		return x.DeepClone()
+	case *JSONObj:
 		if x == nil {
-			buf.WriteString("null")
-			return nil
+			return (*JSONObj)(nil)
 		}
-		buf.WriteByte('[')
+		cp := x.DeepClone()
+		return &cp
+	case []JSONObj:
+		if x == nil {
+			return ([]JSONObj)(nil)
+		}
+		out := make([]JSONObj, len(x))
 		for i := range x {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			if err := appendOrderedObj(buf, x[i]); err != nil {
-				return err
+			out[i] = x[i].DeepClone()
+		}
+		return out
+	case []*JSONObj:
+		if x == nil {
+			return ([]*JSONObj)(nil)
+		}
+		out := make([]*JSONObj, len(x))
+		for i, item := range x {
+			if item != nil {
+				cp := item.DeepClone()
+				out[i] = &cp
 			}
 		}
-		buf.WriteByte(']')
-		return nil
+		return out
+	case map[string]any:
+		if x == nil {
+			return (map[string]any)(nil)
+		}
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = deepCopyValue(val)
+		}
+		return out
 	case []any:
 		if x == nil {
-			buf.WriteString("null")
-			return nil
+			return ([]any)(nil)
 		}
-		buf.WriteByte('[')
-		for i := range x {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			if err := appendJSONValue(buf, x[i]); err != nil {
-				return err
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = deepCopyValue(item)
+		}
+		return out
+	case []map[string]any:
+		if x == nil {
+			return ([]map[string]any)(nil)
+		}
+		out := make([]map[string]any, len(x))
+		for i, item := range x {
+			if item != nil {
+				out[i] = deepCopyValue(item).(map[string]any)
 			}
 		}
-		buf.WriteByte(']')
-		return nil
+		return out
 	default:
-		if m, ok := v.(json.Marshaler); ok {
-			b, err := m.MarshalJSON()
-			if err != nil {
-				return err
-			}
-			buf.Write(b)
+		return schema.DeepCopy(v)
+	}
+}
+
+// ToPlainMap recursively converts o into a plain map[string]any for validators or YAML callers.
+func (o JSONObj) ToPlainMap() map[string]any {
+	out := make(map[string]any, len(o))
+	for k, v := range o {
+		out[k] = toPlainValue(v)
+	}
+	return out
+}
+
+func toPlainValue(v any) any {
+	switch x := v.(type) {
+	case JSONObj:
+		if x == nil {
 			return nil
 		}
-		b, err := schema.MarshalJSONNoEscape(v)
-		if err != nil {
-			return err
+		return x.ToPlainMap()
+	case *JSONObj:
+		if x == nil || *x == nil {
+			return nil
 		}
-		buf.Write(b)
-		return nil
-	}
-}
-
-const hexDigits = "0123456789abcdef"
-
-// appendPyJSONString encodes s identically to Python's json.dumps(s, ensure_ascii=True).
-func appendPyJSONString(buf *bytes.Buffer, s string) {
-	buf.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '"':
-			buf.WriteString(`\"`)
-		case '\\':
-			buf.WriteString(`\\`)
-		case '\b':
-			buf.WriteString(`\b`)
-		case '\f':
-			buf.WriteString(`\f`)
-		case '\n':
-			buf.WriteString(`\n`)
-		case '\r':
-			buf.WriteString(`\r`)
-		case '\t':
-			buf.WriteString(`\t`)
-		default:
-			if r < 0x20 {
-				appendUnicodeEscape(buf, uint16(r))
-			} else if r < 0x80 {
-				buf.WriteByte(byte(r))
-			} else if r <= 0xFFFF {
-				appendUnicodeEscape(buf, uint16(r))
-			} else {
-				r1, r2 := utf16.EncodeRune(r)
-				appendUnicodeEscape(buf, uint16(r1))
-				appendUnicodeEscape(buf, uint16(r2))
+		return x.ToPlainMap()
+	case []JSONObj:
+		if x == nil {
+			return nil
+		}
+		out := make([]any, len(x))
+		for i := range x {
+			if x[i] != nil {
+				out[i] = x[i].ToPlainMap()
 			}
 		}
+		return out
+	case []*JSONObj:
+		if x == nil {
+			return nil
+		}
+		out := make([]any, len(x))
+		for i, item := range x {
+			if item != nil && *item != nil {
+				out[i] = item.ToPlainMap()
+			}
+		}
+		return out
+	case map[string]any:
+		if x == nil {
+			return nil
+		}
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = toPlainValue(val)
+		}
+		return out
+	case []any:
+		if x == nil {
+			return nil
+		}
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = toPlainValue(item)
+		}
+		return out
+	case []string:
+		if x == nil {
+			return nil
+		}
+		out := make([]any, len(x))
+		for i, s := range x {
+			out[i] = s
+		}
+		return out
+	default:
+		return v
 	}
-	buf.WriteByte('"')
 }
 
-func appendUnicodeEscape(buf *bytes.Buffer, u uint16) {
-	buf.WriteString(`\u`)
-	buf.WriteByte(hexDigits[(u>>12)&0xF])
-	buf.WriteByte(hexDigits[(u>>8)&0xF])
-	buf.WriteByte(hexDigits[(u>>4)&0xF])
-	buf.WriteByte(hexDigits[u&0xF])
+// EqualOrderedObj reports whether two JSONObj values serialize to identical JSON.
+func EqualOrderedObj(a, b JSONObj) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ba, errA := schema.MarshalJSONNoEscape(a)
+	bb, errB := schema.MarshalJSONNoEscape(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return bytes.Equal(ba, bb)
 }
 
 // FormatJSONL serializes records into compact newline-terminated JSON Lines using
-// Python json.dumps(..., ensure_ascii=True, separators=(",", ":")) semantics.
+// standard Go encoding/json (deterministic sorted map keys, HTML unescaped).
 // An empty slice produces an empty string (0 bytes).
-func FormatJSONL(records []OrderedObj) (string, error) {
+func FormatJSONL(records []JSONObj) (string, error) {
 	if len(records) == 0 {
 		return "", nil
 	}
 	var buf bytes.Buffer
 	buf.Grow(len(records) * 256)
 	for _, rec := range records {
-		if err := appendOrderedObj(&buf, rec); err != nil {
+		b, err := schema.MarshalJSONNoEscape(rec)
+		if err != nil {
 			return "", err
 		}
+		buf.Write(b)
 		buf.WriteByte('\n')
 	}
 	return buf.String(), nil
-}
-
-// PyFormatG formats v with 6 significant digits matching Python's "{:g}" format specifier.
-func PyFormatG(v float64) string {
-	return strconv.FormatFloat(v, 'g', 6, 64)
 }
 
 // WriteTextIfChanged writes content to path only when the file is missing or its

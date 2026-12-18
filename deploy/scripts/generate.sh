@@ -15,7 +15,7 @@
 
 set -euo pipefail
 
-SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
 DEPLOY_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROOT_DIR="$(cd "${DEPLOY_DIR}/.." && pwd)"
@@ -23,6 +23,21 @@ ROOT_DIR="$(cd "${DEPLOY_DIR}/.." && pwd)"
 KWOK_REPO="${KWOK_REPO:-${ROOT_DIR}/kwok}"
 KUEUE_REPO="${KUEUE_REPO:-${ROOT_DIR}/kueue}"
 JOBSET_REPO="${JOBSET_REPO:-${ROOT_DIR}/jobset}"
+
+log_repo_rev() {
+  local name="$1" dir="$2"
+  if [[ -d "${dir}/.git" ]] || [[ -f "${dir}/.git" ]]; then
+    local sha desc
+    sha="$(git -C "${dir}" rev-parse HEAD 2>/dev/null || echo unknown)"
+    desc="$(git -C "${dir}" describe --tags --always --dirty 2>/dev/null || echo unknown)"
+    echo "  - ${name}: ${desc} (${sha})"
+  fi
+}
+
+echo "==> Upstream source revisions:"
+log_repo_rev "kwok" "${KWOK_REPO}"
+log_repo_rev "kueue" "${KUEUE_REPO}"
+log_repo_rev "jobset" "${JOBSET_REPO}"
 
 BASE_DIR="${DEPLOY_DIR}/base"
 CONFIG_DIR="${BASE_DIR}/config"
@@ -75,7 +90,7 @@ scrape_configs:
   scheme: https
   authorization:
     type: Bearer
-    credentials: kwok-metrics-reader-token
+    credentials_file: /etc/kubernetes/pki/metrics-reader-token
   tls_config:
     ca_file: /etc/kubernetes/pki/ca.crt
     server_name: ${KUEUE_SVC}

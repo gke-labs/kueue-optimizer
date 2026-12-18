@@ -144,8 +144,8 @@ func TestAggregatedPodCountAndAggregateOnly(t *testing.T) {
 	if a.InitNodesUsed["n-0"] != 15 || a.InitNodesUsed["n-1"] != 9 {
 		t.Fatalf("unexpected InitNodesUsed: %v", a.InitNodesUsed)
 	}
-	if a.InitPodProfiles.Len() != 1 || a.InitPodProfiles.CountOf([]KVStr{{"cpu", "4"}, {"memory", "16Gi"}}) != 1 {
-		t.Fatalf("expected only non-aggregated profile in InitPodProfiles")
+	if len(a.InitPodProfiles) != 1 || a.InitPodProfiles["`cpu: 4`, `memory: 16Gi`"] != 1 {
+		t.Fatalf("expected only non-aggregated profile in InitPodProfiles, got %v", a.InitPodProfiles)
 	}
 
 	md, err := GenerateReadmeForScenario(scDir)

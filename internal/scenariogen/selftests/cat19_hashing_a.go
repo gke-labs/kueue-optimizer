@@ -28,43 +28,30 @@ const podExecAnnotation = "kueue-optimizer.gke.io/pod-execution-time-seconds"
 func dropPodExecAnnotation(node any) {
 	switch x := node.(type) {
 	case *common.OrderedObj:
+		if x == nil || *x == nil {
+			return
+		}
+		dropPodExecAnnotation(*x)
+	case common.OrderedObj:
 		if x == nil {
 			return
 		}
-		for i := range *x {
-			if (*x)[i].Key == "annotations" {
-				if anns, ok := (*x)[i].Value.(common.OrderedObj); ok {
-					anns.Delete(podExecAnnotation)
-					if len(anns) == 0 {
-						x.Delete("annotations")
-					} else {
-						(*x)[i].Value = anns
-					}
-					break
-				}
+		if anns, ok := x.GetObj("annotations"); ok {
+			anns.Delete(podExecAnnotation)
+			if len(anns) == 0 {
+				x.Delete("annotations")
 			}
 		}
-		for i := range *x {
-			switch child := (*x)[i].Value.(type) {
-			case common.OrderedObj:
-				dropPodExecAnnotation(&child)
-				(*x)[i].Value = child
-			case *common.OrderedObj:
-				dropPodExecAnnotation(child)
-			case []common.OrderedObj:
-				for j := range child {
-					dropPodExecAnnotation(&child[j])
-				}
-			case []any:
-				for j := range child {
-					if co, ok := child[j].(common.OrderedObj); ok {
-						dropPodExecAnnotation(&co)
-						child[j] = co
-					} else {
-						dropPodExecAnnotation(child[j])
-					}
-				}
-			}
+		for _, val := range x {
+			dropPodExecAnnotation(val)
+		}
+	case []common.OrderedObj:
+		for i := range x {
+			dropPodExecAnnotation(x[i])
+		}
+	case []any:
+		for i := range x {
+			dropPodExecAnnotation(x[i])
 		}
 	}
 }
@@ -148,8 +135,8 @@ func buildHashingPartA() []*ScenarioSpec {
 		common.K("corp.example.com/cost-center", "cc-999"),
 	)
 	hashedSensLabels := common.Obj()
-	for _, kv := range rawSensLabels {
-		hashedSensLabels.Set(kv.Key, hmacName(salt91, kv.Value.(string)))
+	for k, v := range rawSensLabels {
+		hashedSensLabels.Set(k, hmacName(salt91, v.(string)))
 	}
 
 	for _, isHashed := range []bool{true, false} {

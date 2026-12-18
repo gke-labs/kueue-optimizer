@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // MetricType represents Prometheus metric types exported by Kueue.
@@ -201,22 +202,49 @@ func RawSeriesIdentity(metric map[string]string, extraExclude map[string]bool) s
 	return b.String()
 }
 
-// PrioritySortKey returns (tier, priorityClass) ordering workload priority classes
-// from highest to lowest tier, then lexicographically.
-func PrioritySortKey(priorityClass string) (int, string) {
-	lower := strings.ToLower(priorityClass)
-	switch {
-	case strings.Contains(lower, "hero"), strings.Contains(lower, "urgent"), strings.Contains(lower, "critical"):
-		return 0, priorityClass
-	case strings.Contains(lower, "high"):
-		return 1, priorityClass
-	case strings.Contains(lower, "med"), strings.Contains(lower, "mid"), strings.Contains(lower, "normal"):
-		return 2, priorityClass
-	case strings.Contains(lower, "low"), strings.Contains(lower, "bg"), strings.Contains(lower, "background"):
-		return 3, priorityClass
+func isPriorityTokenSep(r rune) bool {
+	return r == '-' || r == '_' || r == '.' || r == '/' || unicode.IsSpace(r)
+}
+
+func isPriorityNegationToken(tok string) bool {
+	switch tok {
+	case "non", "not", "un", "no":
+		return true
 	default:
-		return 4, priorityClass
+		return false
 	}
+}
+
+func priorityTokenTier(tok string) int {
+	switch tok {
+	case "hero", "urgent", "critical":
+		return 0
+	case "high":
+		return 1
+	case "med", "medium", "mid", "normal":
+		return 2
+	case "low", "bg", "background":
+		return 3
+	default:
+		return 4
+	}
+}
+
+// PrioritySortKey returns (tier, priorityClass) ordering workload priority classes
+// from highest to lowest tier, then lexicographically, using word/token boundary matching
+// (splitting on [-_./\s]+ and ignoring tokens preceded by negation prefixes like "non-").
+func PrioritySortKey(priorityClass string) (int, string) {
+	tokens := strings.FieldsFunc(strings.ToLower(priorityClass), isPriorityTokenSep)
+	bestTier := 4
+	for i, tok := range tokens {
+		if i > 0 && isPriorityNegationToken(tokens[i-1]) {
+			continue
+		}
+		if tier := priorityTokenTier(tok); tier < bestTier {
+			bestTier = tier
+		}
+	}
+	return bestTier, priorityClass
 }
 
 // ComparePriorityClass compares two priority class names using PrioritySortKey.
@@ -224,6 +252,27 @@ func ComparePriorityClass(a, b string) int {
 	ta, sa := PrioritySortKey(a)
 	tb, sb := PrioritySortKey(b)
 	return cmp.Or(cmp.Compare(ta, tb), cmp.Compare(sa, sb))
+}
+
+// ComparePriorityClassWithValues compares two priority class names using actual
+// WorkloadPriorityClass numeric values (descending) when present in priorityValues,
+// falling back to ComparePriorityClass when neither has a known numeric value.
+func ComparePriorityClassWithValues(a, b string, priorityValues map[string]int32) int {
+	va, okA := priorityValues[a]
+	vb, okB := priorityValues[b]
+	switch {
+	case okA && okB:
+		if va != vb {
+			return cmp.Compare(vb, va)
+		}
+		return cmp.Compare(a, b)
+	case okA:
+		return -1
+	case okB:
+		return 1
+	default:
+		return ComparePriorityClass(a, b)
+	}
 }
 
 // BuildCatalogPromQLSelectors derives batch PromQL range, end-instant, and start-histogram

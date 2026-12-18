@@ -27,8 +27,9 @@ import (
 // Exact canonical Kueue preemption/eviction reason labels for cohort reclaims and fair sharing.
 var (
 	reclaimReasons = map[string]bool{
-		"InCohortReclamation":           true,
-		"InCohortReclaimWhileBorrowing": true,
+		"InCohortReclamation":               true,
+		"InCohortReclaimWhileBorrowing":     true,
+		"PreemptedDueToClusterQueueReclaim": true,
 	}
 	fairSharingReasons = map[string]bool{
 		"InCohortFairSharing": true,
@@ -65,12 +66,13 @@ type EvictionsAndReclaimsStats struct {
 	EvictionsByReasonCause  map[EvictionReasonKey]float64
 	InCohortReclamation     float64
 	ReclaimWhileBorrowing   float64
+	ClusterQueueReclaim     float64
 	TotalReclaims           float64
 }
 
-// ComputeEvictionsAndReclaimsStats computes structured eviction, reclaim, and preemption counters
-// for one cluster over [start, end] (Section 5.3).
-func ComputeEvictionsAndReclaimsStats(rangeByName map[string][]Series, start float64) EvictionsAndReclaimsStats {
+// ComputeEvictionsAndReclaimsStatsInWindow computes structured eviction, reclaim, and preemption
+// counters for one cluster bounded to [start, end] (Section 5.3).
+func ComputeEvictionsAndReclaimsStatsInWindow(rangeByName map[string][]Series, start, end float64) EvictionsAndReclaimsStats {
 	evictedSeries := rangeByName["kueue_evicted_workloads_total"]
 	evictedOnceSeries := rangeByName["kueue_evicted_workloads_once_total"]
 	preemptedSeries := rangeByName["kueue_preempted_workloads_total"]
@@ -82,7 +84,7 @@ func ComputeEvictionsAndReclaimsStats(rangeByName map[string][]Series, start flo
 	}
 
 	for _, s := range evictedSeries {
-		inc := CounterSeriesTotalIncrease(s, start)
+		inc := CounterSeriesTotalIncreaseInWindow(s, start, end)
 		if inc <= 0 {
 			continue
 		}
@@ -104,13 +106,13 @@ func ComputeEvictionsAndReclaimsStats(rangeByName map[string][]Series, start flo
 	}
 
 	for _, s := range evictedOnceSeries {
-		if inc := CounterSeriesTotalIncrease(s, start); inc > 0 {
+		if inc := CounterSeriesTotalIncreaseInWindow(s, start, end); inc > 0 {
 			stats.TotalUniqueEvictions += inc
 		}
 	}
 
 	for _, s := range preemptedSeries {
-		inc := CounterSeriesTotalIncrease(s, start)
+		inc := CounterSeriesTotalIncreaseInWindow(s, start, end)
 		if inc <= 0 {
 			continue
 		}
@@ -136,6 +138,7 @@ func ComputeEvictionsAndReclaimsStats(rangeByName map[string][]Series, start flo
 
 	evictedInCohortReclam := 0.0
 	evictedReclaimWhileBorrowing := 0.0
+	evictedCQReclaim := 0.0
 	for _, k := range slices.SortedFunc(maps.Keys(stats.EvictionsByReasonCause), compareEvictionReasonKey) {
 		cnt := stats.EvictionsByReasonCause[k]
 		if k.Reason == "InCohortReclamation" || k.UnderlyingCause == "InCohortReclamation" {
@@ -144,11 +147,21 @@ func ComputeEvictionsAndReclaimsStats(rangeByName map[string][]Series, start flo
 		if k.Reason == "InCohortReclaimWhileBorrowing" || k.UnderlyingCause == "InCohortReclaimWhileBorrowing" {
 			evictedReclaimWhileBorrowing += cnt
 		}
+		if k.Reason == "PreemptedDueToClusterQueueReclaim" || k.UnderlyingCause == "PreemptedDueToClusterQueueReclaim" {
+			evictedCQReclaim += cnt
+		}
 	}
 	stats.InCohortReclamation = math.Max(stats.PreemptionsByReason["InCohortReclamation"], evictedInCohortReclam)
 	stats.ReclaimWhileBorrowing = math.Max(stats.PreemptionsByReason["InCohortReclaimWhileBorrowing"], evictedReclaimWhileBorrowing)
-	stats.TotalReclaims = stats.InCohortReclamation + stats.ReclaimWhileBorrowing
+	stats.ClusterQueueReclaim = math.Max(stats.PreemptionsByReason["PreemptedDueToClusterQueueReclaim"], evictedCQReclaim)
+	stats.TotalReclaims = stats.InCohortReclamation + stats.ReclaimWhileBorrowing + stats.ClusterQueueReclaim
 	return stats
+}
+
+// ComputeEvictionsAndReclaimsStats computes structured eviction, reclaim, and preemption counters
+// for one cluster from start onward (Section 5.3).
+func ComputeEvictionsAndReclaimsStats(rangeByName map[string][]Series, start float64) EvictionsAndReclaimsStats {
+	return ComputeEvictionsAndReclaimsStatsInWindow(rangeByName, start, math.Inf(1))
 }
 
 // MergeEvictionsAndReclaimsStats additively sums per-cluster eviction, reclaim, and preemption stats
@@ -169,6 +182,7 @@ func MergeEvictionsAndReclaimsStats(clusterStats []EvictionsAndReclaimsStats) Ev
 		merged.ConfigurablePreemptions += st.ConfigurablePreemptions
 		merged.InCohortReclamation += st.InCohortReclamation
 		merged.ReclaimWhileBorrowing += st.ReclaimWhileBorrowing
+		merged.ClusterQueueReclaim += st.ClusterQueueReclaim
 		merged.TotalReclaims += st.TotalReclaims
 		for reason, cnt := range st.OtherPreemptions {
 			merged.OtherPreemptions[reason] += cnt
@@ -198,6 +212,14 @@ func FormatEvictionsAndReclaimsRows(stats EvictionsAndReclaimsStats) (summaryRow
 		preemptionDetailParts = append(preemptionDetailParts, fmt.Sprintf("%s=%d", r, int(math.RoundToEven(stats.OtherPreemptions[r]))))
 	}
 
+	reclaimDetailParts := []string{
+		fmt.Sprintf("InCohortReclamation=%d", int(math.RoundToEven(stats.InCohortReclamation))),
+		fmt.Sprintf("InCohortReclaimWhileBorrowing=%d", int(math.RoundToEven(stats.ReclaimWhileBorrowing))),
+	}
+	if stats.ClusterQueueReclaim > 0 {
+		reclaimDetailParts = append(reclaimDetailParts, fmt.Sprintf("PreemptedDueToClusterQueueReclaim=%d", int(math.RoundToEven(stats.ClusterQueueReclaim))))
+	}
+
 	summaryRows = [][]string{
 		{
 			"Total Evictions",
@@ -209,11 +231,7 @@ func FormatEvictionsAndReclaimsRows(stats EvictionsAndReclaimsStats) (summaryRow
 			"Total Reclaims",
 			"kueue_preempted_workloads_total",
 			strconv.Itoa(int(math.RoundToEven(stats.TotalReclaims))),
-			fmt.Sprintf(
-				"InCohortReclamation=%d, InCohortReclaimWhileBorrowing=%d",
-				int(math.RoundToEven(stats.InCohortReclamation)),
-				int(math.RoundToEven(stats.ReclaimWhileBorrowing)),
-			),
+			strings.Join(reclaimDetailParts, ", "),
 		},
 		{
 			"Total Preemptions",
@@ -235,8 +253,12 @@ func FormatEvictionsAndReclaimsRows(stats EvictionsAndReclaimsStats) (summaryRow
 	}
 
 	for _, r := range slices.Sorted(maps.Keys(stats.PreemptionsByReason)) {
+		brkType := "Preemption (by reason)"
+		if reclaimReasons[r] {
+			brkType = "Reclaim (by reason)"
+		}
 		breakdownRows = append(breakdownRows, []string{
-			"Preemption / Reclaim (by reason)",
+			brkType,
 			fmt.Sprintf("reason=%s", r),
 			strconv.Itoa(int(math.RoundToEven(stats.PreemptionsByReason[r]))),
 		})
@@ -245,7 +267,13 @@ func FormatEvictionsAndReclaimsRows(stats EvictionsAndReclaimsStats) (summaryRow
 	return summaryRows, breakdownRows
 }
 
+// ReportAggregatedEvictionsAndReclaimsInWindow computes and formats Section 5.3 eviction and
+// reclaim tables bounded to [start, end].
+func ReportAggregatedEvictionsAndReclaimsInWindow(rangeByName map[string][]Series, start, end float64) (summaryRows [][]string, breakdownRows [][]string) {
+	return FormatEvictionsAndReclaimsRows(ComputeEvictionsAndReclaimsStatsInWindow(rangeByName, start, end))
+}
+
 // ReportAggregatedEvictionsAndReclaims computes and formats Section 5.3 eviction and reclaim tables.
 func ReportAggregatedEvictionsAndReclaims(rangeByName map[string][]Series, start float64) (summaryRows [][]string, breakdownRows [][]string) {
-	return FormatEvictionsAndReclaimsRows(ComputeEvictionsAndReclaimsStats(rangeByName, start))
+	return ReportAggregatedEvictionsAndReclaimsInWindow(rangeByName, start, math.Inf(1))
 }

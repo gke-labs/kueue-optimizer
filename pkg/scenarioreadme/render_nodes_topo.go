@@ -105,7 +105,7 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 		if len(a.AccelResources) > 0 {
 			cells := make([]string, len(a.AccelResources))
 			for i, ar := range a.AccelResources {
-				cells[i] = mapStrOr(nCap, ar, "0")
+				cells[i] = mapStringOr(nCap, ar, "0")
 			}
 			accelCells = strings.Join(cells, " | ")
 		}
@@ -113,7 +113,7 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 		var keyLblItems []string
 		for _, k := range slices.Sorted(maps.Keys(nLabels)) {
 			if a.NonUniqueLabelKeys[k] && !standardIgnoredNodeLabels[k] {
-				if vs := pyStr(nLabels[k]); vs != "" {
+				if vs := schema.AnyToString(nLabels[k]); vs != "" {
 					keyLblItems = append(keyLblItems, fmt.Sprintf("`%s=%s`", k, vs))
 				}
 			}
@@ -129,10 +129,10 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 		md = append(md, fmt.Sprintf(
 			"| **%s** | **%s** | %.1f%% | `%s` | `%s` | `%s` | `%s` | %s | %s |",
 			gTitle, schema.FormatCommaInt(int64(gCnt)), gShare,
-			mapStrOr(nMeta, "name", "?"),
-			mapStrOr(nCap, "cpu", "?"),
-			mapStrOr(nCap, "memory", "?"),
-			mapStrOr(nCap, "pods", "?"),
+			mapStringOr(nMeta, "name", "?"),
+			mapStringOr(nCap, "cpu", "?"),
+			mapStringOr(nCap, "memory", "?"),
+			mapStringOr(nCap, "pods", "?"),
 			accelCells, keyLblStr,
 		))
 	}
@@ -141,16 +141,12 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 	for gIdx, grp := range a.NodeGroups {
 		sampleN := grp[0]
 		gTitle := DescribeNodeGroup(sampleN, gIdx, grp)
-		nName := mapStrOr(schema.AsMap(sampleN["metadata"]), "name", fmt.Sprintf("node-%d", gIdx))
-		var yamlObj any = sampleN
-		if ord, ok := a.OrderedNodes[nName]; ok {
-			yamlObj = ord
-		}
+		nName := mapStringOr(schema.AsMap(sampleN["metadata"]), "name", fmt.Sprintf("node-%d", gIdx))
 		md = append(md,
 			fmt.Sprintf("#### %s — Sample Node `%s` (%s nodes in group)", gTitle, nName, schema.FormatCommaInt(int64(len(grp)))),
 			"",
 			"```yaml",
-			schema.ToCleanYAML(yamlObj),
+			schema.ToCleanYAML(sampleN),
 			"```",
 			"",
 		)
@@ -163,7 +159,7 @@ func countNonEmptyNodeLabels(nodes []map[string]any, labelKey string) map[string
 	for _, nObj := range nodes {
 		labels := schema.AsMap(schema.AsMap(nObj["metadata"])["labels"])
 		if val, ok := labels[labelKey]; ok && val != nil {
-			if vs := pyStr(val); vs != "" {
+			if vs := schema.AnyToString(val); vs != "" {
 				counts[vs]++
 			}
 		}
@@ -200,19 +196,15 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 			var levels []string
 			for _, rawLv := range schema.AsSlice(schema.AsMap(tObj["spec"])["levels"]) {
 				lv := schema.AsMap(rawLv)
-				if lv != nil && isTruthy(lv["nodeLabel"]) {
-					levels = append(levels, pyStr(lv["nodeLabel"]))
+				if nl := schema.AsString(lv["nodeLabel"]); nl != "" {
+					levels = append(levels, nl)
 				}
-			}
-			var yamlObj any = tObj
-			if ord, ok := a.OrderedTopologies[tName]; ok {
-				yamlObj = ord
 			}
 			md = append(md,
 				fmt.Sprintf("### 3.%d Topology `%s` (%d Hierarchy Level%s)", tIdx, tName, len(levels), pluralS(len(levels))),
 				"",
 				"```yaml",
-				schema.ToCleanYAML(yamlObj),
+				schema.ToCleanYAML(tObj),
 				"```",
 				"",
 				fmt.Sprintf("#### Node Distribution Across `%s` Hierarchy Levels", tName),
@@ -311,7 +303,9 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 	for _, tObj := range a.TopologiesByName {
 		for _, rawLv := range schema.AsSlice(schema.AsMap(tObj["spec"])["levels"]) {
 			if lv := schema.AsMap(rawLv); lv != nil {
-				coveredTopoKeys[pyStrOrEmpty(lv["nodeLabel"])] = true
+				if nl := schema.AsString(lv["nodeLabel"]); nl != "" {
+					coveredTopoKeys[nl] = true
+				}
 			}
 		}
 	}

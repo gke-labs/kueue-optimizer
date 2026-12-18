@@ -131,7 +131,7 @@ type discoveredWorkerDir struct {
 }
 
 func discoverClusterDirs(scenarioDir string, mgrInfraEvents []map[string]any) (string, []discoveredWorkerDir, error) {
-	resolved, err := resolveRealPath(scenarioDir)
+	resolved, err := resolveCleanPath(scenarioDir)
 	if err != nil {
 		return "", nil, err
 	}

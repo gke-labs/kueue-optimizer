@@ -58,9 +58,8 @@ func isManifestExtension(path string) bool {
 	return ext == ".yaml" || ext == ".yml" || ext == ".json"
 }
 
-func loadManifestPath(baseDir string, rawEntry any, fieldName string) ([]map[string]any, error) {
-	relStr, ok := rawEntry.(string)
-	if !ok || strings.TrimSpace(relStr) == "" {
+func loadManifestPath(baseDir string, relStr string, fieldName string) ([]map[string]any, error) {
+	if strings.TrimSpace(relStr) == "" {
 		return nil, fmt.Errorf("%s entries must be non-empty relative file or directory paths", fieldName)
 	}
 	target, err := filepath.Abs(filepath.Join(baseDir, strings.TrimSpace(relStr)))
@@ -113,16 +112,12 @@ func loadManifestPath(baseDir string, rawEntry any, fieldName string) ([]map[str
 	return docs, nil
 }
 
-func loadManifestList(baseDir string, rawEntries any, fieldName string) ([]map[string]any, error) {
-	if rawEntries == nil {
+func loadManifestList(baseDir string, entries []string, fieldName string) ([]map[string]any, error) {
+	if len(entries) == 0 {
 		return nil, nil
 	}
-	items := schema.AsSlice(rawEntries)
-	if items == nil {
-		return nil, fmt.Errorf("%s must be a list of file/directory paths", fieldName)
-	}
 	var out []map[string]any
-	for _, entry := range items {
+	for _, entry := range entries {
 		loaded, err := loadManifestPath(baseDir, entry, fieldName)
 		if err != nil {
 			return nil, err
@@ -132,33 +127,17 @@ func loadManifestList(baseDir string, rawEntries any, fieldName string) ([]map[s
 	return out, nil
 }
 
-func checkUnknownKeys(m map[string]any, allowed map[string]bool) []string {
-	var bad []string
-	for k := range m {
-		if !allowed[k] {
-			bad = append(bad, k)
-		}
-	}
-	slices.Sort(bad)
-	return bad
-}
-
-func parseExtensionStrList(raw any, fieldName string, validator func(string, string) (string, error)) ([]string, error) {
-	if raw == nil {
+func normalizeExtensionStrList(items []string, fieldName string, validator func(string, string) (string, error)) ([]string, error) {
+	if len(items) == 0 {
 		return nil, nil
-	}
-	items := schema.AsSlice(raw)
-	if items == nil {
-		return nil, fmt.Errorf("%s must be a list of strings", fieldName)
 	}
 	seen := make(map[string]bool)
 	var out []string
 	for _, item := range items {
-		s, ok := item.(string)
-		if !ok || strings.TrimSpace(s) == "" {
+		val := strings.TrimSpace(item)
+		if val == "" {
 			return nil, fmt.Errorf("%s entries must be non-empty strings", fieldName)
 		}
-		val := strings.TrimSpace(s)
 		if validator != nil {
 			v, err := validator(val, fieldName)
 			if err != nil {
@@ -174,7 +153,7 @@ func parseExtensionStrList(raw any, fieldName string, validator func(string, str
 	return out, nil
 }
 
-func parseAdmissionCheckPolicy(extName string, rawAC any, defined []DefinedAdmissionCheck) (ExtensionAdmissionCheckPolicy, error) {
+func parseAdmissionCheckPolicy(extName string, rawAC *rawAdmissionCheckPolicy, defined []DefinedAdmissionCheck) (ExtensionAdmissionCheckPolicy, error) {
 	pol := ExtensionAdmissionCheckPolicy{
 		PreserveControllers: map[string]bool{},
 		PreserveNames:       map[string]bool{},
@@ -183,107 +162,71 @@ func parseAdmissionCheckPolicy(extName string, rawAC any, defined []DefinedAdmis
 	if rawAC == nil {
 		return pol, nil
 	}
-	acMap := schema.AsMap(rawAC)
-	if acMap == nil {
-		return pol, fmt.Errorf("extension %q: spec.admissionChecks must be a mapping", extName)
-	}
-	if bad := checkUnknownKeys(acMap, allowedACPolicyKeys); len(bad) > 0 {
-		return pol, fmt.Errorf("extension %q: unknown spec.admissionChecks key(s): %s", extName, strings.Join(bad, ", "))
-	}
-	ctrls, err := parseExtensionStrList(acMap["preserveControllers"], "spec.admissionChecks.preserveControllers", nil)
+	ctrls, err := normalizeExtensionStrList(rawAC.PreserveControllers, "spec.admissionChecks.preserveControllers", nil)
 	if err != nil {
 		return pol, err
 	}
 	for _, c := range ctrls {
 		pol.PreserveControllers[c] = true
 	}
-	names, err := parseExtensionStrList(acMap["preserveNames"], "spec.admissionChecks.preserveNames", schema.ValidateDNSSubdomain)
+	names, err := normalizeExtensionStrList(rawAC.PreserveNames, "spec.admissionChecks.preserveNames", schema.ValidateDNSSubdomain)
 	if err != nil {
 		return pol, err
 	}
 	for _, n := range names {
 		pol.PreserveNames[n] = true
 	}
-	if rawAttach := acMap["attachToClusterQueues"]; rawAttach != nil {
-		items := schema.AsSlice(rawAttach)
-		if items == nil {
-			return pol, fmt.Errorf("extension %q: spec.admissionChecks.attachToClusterQueues must be a list", extName)
+	for idx, rule := range rawAC.AttachToClusterQueues {
+		acName, err := schema.ValidateDNSSubdomain(rule.Name, fmt.Sprintf("spec.admissionChecks.attachToClusterQueues[%d].name", idx))
+		if err != nil {
+			return pol, err
 		}
-		for idx, rawItem := range items {
-			im := schema.AsMap(rawItem)
-			if im == nil {
-				return pol, fmt.Errorf("extension %q: spec.admissionChecks.attachToClusterQueues[%d] must be a mapping", extName, idx)
-			}
-			if bad := checkUnknownKeys(im, allowedAttachRuleKeys); len(bad) > 0 {
-				return pol, fmt.Errorf("extension %q: unknown key(s) in attachToClusterQueues[%d]: %s", extName, idx, strings.Join(bad, ", "))
-			}
-			acName, err := schema.ValidateDNSSubdomain(schema.AnyToString(im["name"]), fmt.Sprintf("spec.admissionChecks.attachToClusterQueues[%d].name", idx))
-			if err != nil {
-				return pol, err
-			}
-			cqFilters, err := parseExtensionStrList(im["clusterQueues"], fmt.Sprintf("spec.admissionChecks.attachToClusterQueues[%d].clusterQueues", idx), schema.ValidateDNSSubdomain)
-			if err != nil {
-				return pol, err
-			}
-			flavorFilters, err := parseExtensionStrList(im["onFlavors"], fmt.Sprintf("spec.admissionChecks.attachToClusterQueues[%d].onFlavors", idx), schema.ValidateDNSSubdomain)
-			if err != nil {
-				return pol, err
-			}
-			pol.AttachRules = append(pol.AttachRules, AdmissionCheckAttachRule{
-				Name:          acName,
-				ClusterQueues: cqFilters,
-				OnFlavors:     flavorFilters,
-			})
+		cqFilters, err := normalizeExtensionStrList(rule.ClusterQueues, fmt.Sprintf("spec.admissionChecks.attachToClusterQueues[%d].clusterQueues", idx), schema.ValidateDNSSubdomain)
+		if err != nil {
+			return pol, err
 		}
+		flavorFilters, err := normalizeExtensionStrList(rule.OnFlavors, fmt.Sprintf("spec.admissionChecks.attachToClusterQueues[%d].onFlavors", idx), schema.ValidateDNSSubdomain)
+		if err != nil {
+			return pol, err
+		}
+		pol.AttachRules = append(pol.AttachRules, AdmissionCheckAttachRule{
+			Name:          acName,
+			ClusterQueues: cqFilters,
+			OnFlavors:     flavorFilters,
+		})
 	}
 	return pol, nil
 }
 
-func parseMetricsTargets(extName string, rawMetrics any) ([]ExtensionMetricsTarget, error) {
-	if rawMetrics == nil {
+func parseMetricsTargets(extName string, rawMetrics []rawExtensionMetricsEntry) ([]ExtensionMetricsTarget, error) {
+	if len(rawMetrics) == 0 {
 		return nil, nil
-	}
-	items := schema.AsSlice(rawMetrics)
-	if items == nil {
-		return nil, fmt.Errorf("extension %q: spec.metrics must be a list", extName)
 	}
 	var targets []ExtensionMetricsTarget
 	seenJobs := make(map[string]bool)
-	for idx, rawItem := range items {
-		im := schema.AsMap(rawItem)
-		if im == nil {
-			return nil, fmt.Errorf("extension %q: spec.metrics[%d] must be a mapping", extName, idx)
-		}
-		if bad := checkUnknownKeys(im, allowedMetricsKeys); len(bad) > 0 {
-			return nil, fmt.Errorf("extension %q: unknown key(s) in spec.metrics[%d]: %s", extName, idx, strings.Join(bad, ", "))
-		}
-		svc, err := schema.ValidateDNSLabel(schema.AnyToString(im["service"]), fmt.Sprintf("spec.metrics[%d].service", idx))
+	for idx, item := range rawMetrics {
+		svc, err := schema.ValidateDNSLabel(item.Service, fmt.Sprintf("spec.metrics[%d].service", idx))
 		if err != nil {
 			return nil, err
 		}
-		rawPort := im["port"]
-		if _, isBool := rawPort.(bool); isBool {
+		if item.Port < 1 || item.Port > 65535 {
 			return nil, fmt.Errorf("extension %q: spec.metrics[%d].port must be an integer in 1..65535", extName, idx)
 		}
-		port, ok := exactInt(rawPort)
-		if !ok || port < 1 || port > 65535 {
-			return nil, fmt.Errorf("extension %q: spec.metrics[%d].port must be an integer in 1..65535", extName, idx)
-		}
-		schemeStr := strings.ToLower(strings.TrimSpace(schema.AnyToString(im["scheme"])))
+		schemeStr := strings.ToLower(strings.TrimSpace(item.Scheme))
 		if schemeStr == "" {
 			schemeStr = "http"
 		}
 		if schemeStr != "http" && schemeStr != "https" {
 			return nil, fmt.Errorf("extension %q: spec.metrics[%d].scheme must be 'http' or 'https' (got %q)", extName, idx, schemeStr)
 		}
-		mPath := strings.TrimSpace(schema.AnyToString(im["path"]))
+		mPath := strings.TrimSpace(item.Path)
 		if mPath == "" {
 			mPath = "/metrics"
 		}
 		if !strings.HasPrefix(mPath, "/") {
 			mPath = "/" + mPath
 		}
-		jobName := strings.TrimSpace(schema.AnyToString(im["jobName"]))
+		jobName := strings.TrimSpace(item.JobName)
 		if jobName == "" {
 			jobName = fmt.Sprintf("ext-%s-%s", extName, svc)
 		}
@@ -294,22 +237,13 @@ func parseMetricsTargets(extName string, rawMetrics any) ([]ExtensionMetricsTarg
 			return nil, fmt.Errorf("extension %q: duplicate metrics jobName %q in spec.metrics", extName, jobName)
 		}
 		seenJobs[jobName] = true
-
-		authToken := false
-		if rawAuth, hasAuth := im["authToken"]; hasAuth && rawAuth != nil {
-			b, bOk := schema.AsBool(rawAuth)
-			if !bOk {
-				return nil, fmt.Errorf("extension %q: spec.metrics[%d].authToken must be a boolean", extName, idx)
-			}
-			authToken = b
-		}
 		targets = append(targets, ExtensionMetricsTarget{
 			Service:   svc,
-			Port:      port,
+			Port:      item.Port,
 			Scheme:    schemeStr,
 			Path:      mPath,
 			JobName:   jobName,
-			AuthToken: authToken,
+			AuthToken: item.AuthToken,
 		})
 	}
 	return targets, nil

@@ -42,6 +42,7 @@ secretGenerator:
   - pki/kubeconfig
   - pki/external-kubeconfig
   - pki/token.csv
+  - pki/metrics-reader-token
 
 configMapGenerator:
 - name: kwok-config
@@ -95,11 +96,12 @@ patches:
             runAsNonRoot: true
             runAsUser: 65532
             runAsGroup: 65532
+            fsGroup: 65532
             seccompProfile:
               type: RuntimeDefault
           initContainers:
           - name: wait-apiserver
-            image: mirror.gcr.io/library/registry:2
+            image: mirror.gcr.io/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
             imagePullPolicy: IfNotPresent
             command:
             - /bin/sh
@@ -221,7 +223,7 @@ patches:
           - name: pki
             secret:
               secretName: kwok-pki
-              defaultMode: 0444
+              defaultMode: 0440
           - name: tmp
             emptyDir: {}
 - target:
@@ -274,7 +276,7 @@ patches:
         spec:
           initContainers:
           - name: wait-apiserver
-            image: mirror.gcr.io/library/registry:2
+            image: mirror.gcr.io/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
             imagePullPolicy: IfNotPresent
             command:
             - /bin/sh
@@ -308,4 +310,4 @@ patches:
           - name: pki
             secret:
               secretName: kwok-pki
-              defaultMode: 0444
+              defaultMode: 0440

@@ -17,7 +17,7 @@
 | **Execution Duration Quantiles** | `min=12s`, `P50=12s`, `AVG=12s`, `P90=12s`, `P99=12s`, `max=12s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **400.00%** · `cpu`: **400.00%** · `memory`: **400.00%** *(over $T_{\text{test}} = 3.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.06%** · `cpu`: **0.06%** · `memory`: **0.06%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.040 --duration 5m` · **10m (`600s`)**: `--speedup 0.020 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 12.0s$)* |
+| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 12.0s < 5\text{m}$; run at `--speedup 1`)* |
 
 ---
 
@@ -55,46 +55,46 @@ metadata:
   labels:
     beta.kubernetes.io/arch: amd64
     beta.kubernetes.io/os: linux
+    cloud.google.com/gce-topology-block: st-block-00
+    cloud.google.com/gke-tpu-partition-2x2x1-id: b00-c00-p221-00
+    cloud.google.com/gke-tpu-partition-2x2x2-id: b00-c00-p222-0
+    cloud.google.com/gke-tpu-partition-2x2x4-id: b00-c00-p224-0
+    cloud.google.com/gke-tpu-partition-2x4x4-id: b00-c00-p244-0
+    cloud.google.com/gke-tpu-partition-4x4x4-id: b00-c00
     kubernetes.io/arch: amd64
     kubernetes.io/hostname: kwok-node-0
     kubernetes.io/os: linux
     kubernetes.io/role: agent
-    node-role.kubernetes.io/agent: ""
-    type: kwok
     kueue-optimizer.gke.io/node-role: agent
+    node-role.kubernetes.io/agent: ""
     pool-hw: tpu-v7x
-    cloud.google.com/gce-topology-block: st-block-00
-    cloud.google.com/gke-tpu-partition-4x4x4-id: b00-c00
-    cloud.google.com/gke-tpu-partition-2x4x4-id: b00-c00-p244-0
-    cloud.google.com/gke-tpu-partition-2x2x4-id: b00-c00-p224-0
-    cloud.google.com/gke-tpu-partition-2x2x2-id: b00-c00-p222-0
-    cloud.google.com/gke-tpu-partition-2x2x1-id: b00-c00-p221-00
+    type: kwok
   annotations:
-    kwok.x-k8s.io/node: fake
-    node.alpha.kubernetes.io/ttl: "0"
+    kueue-optimizer.gke.io/node-accel-count: "4"
+    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
     kueue-optimizer.gke.io/node-cpu: "16"
     kueue-optimizer.gke.io/node-memory: 64Gi
     kueue-optimizer.gke.io/node-pods: "110"
-    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
-    kueue-optimizer.gke.io/node-accel-count: "4"
+    kwok.x-k8s.io/node: fake
+    node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  phase: Running
-  capacity:
-    cpu: "16"
-    memory: 64Gi
-    pods: "110"
-    google.com/tpu: "4"
   allocatable:
     cpu: "16"
+    google.com/tpu: "4"
     memory: 64Gi
     pods: "110"
+  capacity:
+    cpu: "16"
     google.com/tpu: "4"
+    memory: 64Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kwok kubelet is posting ready status"
+    - message: kwok kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
+  phase: Running
 ```
 
 #### Group 2: CPU Node (32 CPU, 128Gi RAM) — Sample Node `kwok-node-4` (4 nodes in group)
@@ -112,32 +112,32 @@ metadata:
     kubernetes.io/hostname: kwok-node-4
     kubernetes.io/os: linux
     kubernetes.io/role: agent
-    node-role.kubernetes.io/agent: ""
-    type: kwok
     kueue-optimizer.gke.io/node-role: agent
+    node-role.kubernetes.io/agent: ""
     pool-hw: cpu-gen4
+    type: kwok
   annotations:
-    kwok.x-k8s.io/node: fake
-    node.alpha.kubernetes.io/ttl: "0"
     kueue-optimizer.gke.io/node-cpu: "32"
     kueue-optimizer.gke.io/node-memory: 128Gi
     kueue-optimizer.gke.io/node-pods: "110"
+    kwok.x-k8s.io/node: fake
+    node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  phase: Running
-  capacity:
-    cpu: "32"
-    memory: 128Gi
-    pods: "110"
   allocatable:
     cpu: "32"
     memory: 128Gi
     pods: "110"
+  capacity:
+    cpu: "32"
+    memory: 128Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kwok kubelet is posting ready status"
+    - message: kwok kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
+  phase: Running
 ```
 
 ---
@@ -156,13 +156,13 @@ metadata:
   uid: 77f2400f-0a03-6db3-27b9-cbd681338907
 spec:
   levels:
-  - nodeLabel: cloud.google.com/gce-topology-block
-  - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
-  - nodeLabel: kubernetes.io/hostname
+    - nodeLabel: cloud.google.com/gce-topology-block
+    - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
+    - nodeLabel: kubernetes.io/hostname
 ```
 
 #### Node Distribution Across `tas-7level-tree` Hierarchy Levels
@@ -264,7 +264,7 @@ Additionally, `workflows.json` records **`1`** pre-existing `Admitted` `PodGroup
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-08-01T00:00:04Z` (offset `+4.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **3.0s** |
 | **Unadmitted Workload Submission Count** | **6** workloads (plus **1** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **120.00 workloads/min** (**7200.0 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **100.00 workloads/min** (**6000.0 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.20s`, `P50=0.20s`, `AVG=0.60s`, `P90=1.28s`, `P99=1.57s`, `max=1.60s` |
 
 ```text
@@ -303,18 +303,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 #### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
-| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.040`** | **`--duration 5m`** | `75.0s` | All arrivals submit within `75.0s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. |
-| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.020`** | **`--duration 10m`** | `150.0s` | All arrivals submit within `150.0s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. |
-
-```bash
-# Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-./bin/kueue-optimizer testrunner testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --speedup 0.040 --duration 5m
-
-# Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-./bin/kueue-optimizer testrunner testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --speedup 0.020 --duration 10m
-```
+*(Ideal `1.0x` full-cluster service time $T_{100\%} = 12.0s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
@@ -350,21 +339,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 </details>
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
-
-```text
-=== ALL PRIORITIES (Aggregated) | count=6 | min=12s, p50=12s (0.2m), avg=12.0s (0.2m), p90=12s (0.2m), p99=12s (0.2m), max=12s ===
-  < 1m   (0-60s)       |     6 (100.0%) | ████████████████████████████████
-  1-5m   (60-300s)     |     0 (  0.0%) | 
-  5-10m  (300-600s)    |     0 (  0.0%) | 
-  10-15m (600-900s)    |     0 (  0.0%) | 
-  15-20m (900-1200s)   |     0 (  0.0%) | 
-  20-30m (1200-1800s)  |     0 (  0.0%) | 
-```
-
-#### Per-Priority Duration Histograms
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === Priority: prio-std (value=500) | count=6 | min=12s, p50=12s (0.2m), avg=12.0s (0.2m), p90=12s (0.2m), p99=12s (0.2m), max=12s ===

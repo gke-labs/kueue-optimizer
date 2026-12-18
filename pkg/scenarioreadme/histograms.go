@@ -136,6 +136,9 @@ func RenderTimelineArrivalHistogram(arrivalsOffsetSec []float64, testDurationSec
 	if testDurationSec <= 0 {
 		return fmt.Sprintf("  All %s unadmitted workloads arrive simultaneously at t = 0.0s.", schema.FormatCommaInt(int64(len(arrivalsOffsetSec))))
 	}
+	if testDurationSec < 1.0 {
+		return fmt.Sprintf("  All %s unadmitted workloads arrive within a sub-second burst (span=%.3fs).", schema.FormatCommaInt(int64(len(arrivalsOffsetSec))), testDurationSec)
+	}
 
 	bucketWidth := testDurationSec / float64(numBuckets)
 	counts := make([]int, numBuckets)
@@ -163,6 +166,8 @@ func RenderTimelineArrivalHistogram(arrivalsOffsetSec []float64, testDurationSec
 		var lbl string
 		if testDurationSec >= 3600 {
 			lbl = fmt.Sprintf("%5.2fh - %5.2fh", lo/3600.0, hi/3600.0)
+		} else if bucketWidth < 0.1 {
+			lbl = fmt.Sprintf("%6.2fs - %6.2fs", lo, hi)
 		} else {
 			lbl = fmt.Sprintf("%6.1fs - %6.1fs", lo, hi)
 		}

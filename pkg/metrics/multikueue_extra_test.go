@@ -42,7 +42,9 @@ func TestMultiKueueStaleWorkerReconciliationAndNilSafety(t *testing.T) {
 		},
 		nil, map[string]any{"clusterName": "worker-01"},
 	)
-	if got := reconcileWorkerWorkloadWithManager(wAdm, mFin, false); !schema.HasConditionTrue(got, "Finished") {
+	wAdmTyped := decodeTypedWorkload(wAdm)
+	mFinTyped := decodeTypedWorkload(mFin)
+	if got := reconcileTypedWorkerWorkloadWithManager(wAdmTyped, mFinTyped, false); !hasTypedConditionTrue(got.Status.Conditions, "Finished") {
 		t.Errorf("manager terminal Finished must override worker copy")
 	}
 
@@ -53,26 +55,27 @@ func TestMultiKueueStaleWorkerReconciliationAndNilSafety(t *testing.T) {
 		[]any{map[string]any{"type": "QuotaReserved", "status": "True"}},
 		nil, map[string]any{"clusterName": "worker-01"},
 	)
-	staleRec := reconcileWorkerWorkloadWithManager(wAdm, mNoAdm, true)
-	if schema.HasConditionTrue(staleRec, "Admitted") || !schema.HasConditionTrue(staleRec, "Evicted") {
-		t.Fatalf("stale worker with Admitted=True on worker only must be marked Admitted=False, Evicted=True: %+v", staleRec["status"])
+	mNoAdmTyped := decodeTypedWorkload(mNoAdm)
+	staleRec := reconcileTypedWorkerWorkloadWithManager(wAdmTyped, mNoAdmTyped, true)
+	if hasTypedConditionTrue(staleRec.Status.Conditions, "Admitted") || !hasTypedConditionTrue(staleRec.Status.Conditions, "Evicted") {
+		t.Fatalf("stale worker with Admitted=True on worker only must be marked Admitted=False, Evicted=True: %+v", staleRec.Status)
 	}
-	if cEv := schema.GetCondition(staleRec, "Evicted"); schema.AnyToString(cEv["reason"]) != "WorkerOfflineStaleSnapshot" {
+	if cEv := getTypedCondition(staleRec.Status.Conditions, "Evicted"); cEv == nil || cEv.Reason != "WorkerOfflineStaleSnapshot" {
 		t.Errorf("expected reason WorkerOfflineStaleSnapshot, got %+v", cEv)
 	}
 	// Original manager workload must not be mutated in place.
-	if schema.HasConditionTrue(mNoAdm, "Evicted") {
-		t.Errorf("markWorkloadStaleInterrupted mutated input workload in place")
+	if hasTypedConditionTrue(mNoAdmTyped.Status.Conditions, "Evicted") {
+		t.Errorf("markTypedWorkloadStaleInterrupted mutated input workload in place")
 	}
 
 	// (c) Stale worker with neither admitted returns manager copy unchanged.
 	wPend := makeWorkload("wl-3", "ai-lab", []any{makePodSet("main", 1, "2", nil, nil)}, nil, nil, nil)
-	if got := reconcileWorkerWorkloadWithManager(wPend, mNoAdm, true); schema.HasConditionTrue(got, "Evicted") {
+	if got := reconcileTypedWorkerWorkloadWithManager(decodeTypedWorkload(wPend), mNoAdmTyped, true); hasTypedConditionTrue(got.Status.Conditions, "Evicted") {
 		t.Errorf("stale worker with unadmitted workload must not be marked Evicted")
 	}
 
 	// (d) Healthy (non-stale) worker with non-terminal manager prefers live worker copy.
-	if got := reconcileWorkerWorkloadWithManager(wAdm, mNoAdm, false); !schema.HasConditionTrue(got, "Admitted") {
+	if got := reconcileTypedWorkerWorkloadWithManager(wAdmTyped, mNoAdmTyped, false); !hasTypedConditionTrue(got.Status.Conditions, "Admitted") {
 		t.Errorf("non-stale worker should prefer live worker copy")
 	}
 

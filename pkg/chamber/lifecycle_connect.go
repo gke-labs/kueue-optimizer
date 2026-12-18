@@ -296,6 +296,7 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 	}
 
 	var readyCC *k8sclient.ChamberClient
+	reusingCC := false
 	pf, err := m.connectPortForwardLocked(ctx, portForwardConnectSpec{
 		svcName:     "kwok-kube-apiserver",
 		localPort:   m.APIServerPort,
@@ -313,6 +314,24 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 			return fmt.Sprintf("timed out waiting to connect to svc/kwok-kube-apiserver in namespace %q on 127.0.0.1:%d: %v", m.ChamberNamespace, m.APIServerPort, lastErr)
 		},
 		onDial: func(_ *k8sclient.ServicePortForward, deadline time.Time) (bool, func(), error) {
+			// When reconnecting an existing ChamberClient on the same local port, reuse the
+			// existing instance (clearing stale idle connections) so in-flight callers and
+			// SharedInformers holding references to it are not orphaned.
+			if cc != nil {
+				cc.Close()
+				ready, pErr := probeUntilReady(ctx, deadline, 10, 300*time.Millisecond, func(probeCtx context.Context, rem time.Duration) bool {
+					return cc.ProbeReadyz(probeCtx, min(2*time.Second, rem))
+				})
+				if pErr != nil {
+					return false, nil, pErr
+				}
+				if !ready {
+					return false, nil, nil
+				}
+				readyCC = cc
+				reusingCC = true
+				return true, nil, nil
+			}
 			reconnectFn := func(rCtx context.Context) error {
 				m.pfMu.Lock()
 				defer m.pfMu.Unlock()
@@ -342,12 +361,14 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 	}
 
 	m.apiserverPF = pf
-	m.mu.Lock()
-	if m.chamberClient != nil {
-		m.chamberClient.Close()
+	if !reusingCC {
+		m.mu.Lock()
+		if m.chamberClient != nil && m.chamberClient != readyCC {
+			m.chamberClient.Close()
+		}
+		m.chamberClient = readyCC
+		m.mu.Unlock()
 	}
-	m.chamberClient = readyCC
-	m.mu.Unlock()
 	return readyCC, nil
 }
 

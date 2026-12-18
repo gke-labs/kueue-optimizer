@@ -344,10 +344,6 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 			wFirst = wLiveList[0]
 		}
 		hasSeriesFirst := len(obsTSSorted) > 0
-		var seriesFirst float64
-		if hasSeriesFirst {
-			seriesFirst = obsTSSorted[0]
-		}
 
 		var filledVals []SamplePair
 		for _, gTS := range fleetGrid {
@@ -363,8 +359,6 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 					carry, hasCarry = item.ptsByTS[wLiveList[prevWIdx]]
 				} else if item.preStartVal != nil {
 					carry, hasCarry = *item.preStartVal, true
-				} else if hasSeriesFirst && hasWFirst && seriesFirst == wFirst {
-					carry, hasCarry = item.ptsByTS[seriesFirst], true
 				}
 				if hasCarry {
 					filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: carry})
@@ -380,20 +374,14 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 			if _, inLive := wLiveSet[gTS]; inLive {
 				continue
 			}
+			// Only include a worker in the aggregate at grid timestamps gTS >= wFirst.
 			if hasWFirst && gTS < wFirst {
-				if seriesFirst == wFirst {
-					val := item.ptsByTS[seriesFirst]
-					if item.preStartVal != nil {
-						val = *item.preStartVal
-					}
-					filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: val})
-				}
-			} else {
-				prevWIdx := bisectRightFloat(wLiveList, gTS) - 1
-				if prevWIdx >= 0 {
-					if carry, ok := item.ptsByTS[wLiveList[prevWIdx]]; ok {
-						filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: carry})
-					}
+				continue
+			}
+			prevWIdx := bisectRightFloat(wLiveList, gTS) - 1
+			if prevWIdx >= 0 {
+				if carry, ok := item.ptsByTS[wLiveList[prevWIdx]]; ok {
+					filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: carry})
 				}
 			}
 		}
@@ -415,6 +403,10 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 		wFirst := wLiveList[0]
 		var filledVals []SamplePair
 		for _, gTS := range fleetGrid {
+			// Do not backward-fill a worker's usage into timestamps earlier than wFirst.
+			if gTS < wFirst {
+				continue
+			}
 			if isWorkerDownAt(item.wName, gTS) {
 				continue
 			}
@@ -425,23 +417,11 @@ func mergeWorkerQuotaSeries(bundle *MultiKueueMetricsBundle) map[string][]Series
 			if _, inLive := wLiveSet[gTS]; inLive {
 				continue
 			}
-			if gTS < wFirst {
-				if item.preStartVal != nil {
-					if !outageBetween(item.wName, startF, gTS) {
-						filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: *item.preStartVal})
-					}
-				} else if firstVal, ok := item.ptsByTS[wFirst]; ok {
-					if !outageBetween(item.wName, gTS, wFirst) {
-						filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: firstVal})
-					}
-				}
-			} else {
-				prevWIdx := bisectRightFloat(wLiveList, gTS) - 1
-				if prevWIdx >= 0 {
-					srcTS := wLiveList[prevWIdx]
-					if carry, ok := item.ptsByTS[srcTS]; ok && !outageBetween(item.wName, srcTS, gTS) {
-						filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: carry})
-					}
+			prevWIdx := bisectRightFloat(wLiveList, gTS) - 1
+			if prevWIdx >= 0 {
+				srcTS := wLiveList[prevWIdx]
+				if carry, ok := item.ptsByTS[srcTS]; ok && !outageBetween(item.wName, srcTS, gTS) {
+					filledVals = append(filledVals, SamplePair{Timestamp: gTS, Value: carry})
 				}
 			}
 		}

@@ -17,8 +17,6 @@ package metrics
 import (
 	"math"
 	"testing"
-
-	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func TestFailedFinishConditionR2_17AndZeroFailedRegex(t *testing.T) {
@@ -115,10 +113,11 @@ func TestSaturationC35C36R2_19AndSurgeCapping(t *testing.T) {
 			},
 		},
 	}
-	if !podMatchesPodSet(kfPod, "master") {
+	kfPodTyped := decodeTypedPod(kfPod)
+	if !podMatchesPodSetTyped(kfPodTyped, "master") {
 		t.Errorf("#19 Kubeflow replica-type case-insensitive match failed")
 	}
-	if st := resolvePodStartEpoch(kfPod, 100, 0); st != 130 {
+	if st := resolveTypedPodStartEpoch(kfPodTyped, 100, 0); st != 130 {
 		t.Errorf("#19 containerStatuses[].startedAt fallback: want 130, got %v", st)
 	}
 
@@ -144,9 +143,9 @@ func TestSaturationC35C36R2_19AndSurgeCapping(t *testing.T) {
 		"metadata": map[string]any{"name": "j-0-new", "uid": "u2", "labels": map[string]any{LabelJobCompletionIndex: "0"}, "creationTimestamp": iso(120)},
 		"status":   map[string]any{"phase": "Succeeded", "startTime": iso(120)},
 	}
-	d1 := distinctPodSetPods([]map[string]any{retryA, retryB}, "main", true, phaseRunningOrSucceeded)
-	d2 := distinctPodSetPods([]map[string]any{retryB, retryA}, "main", true, phaseRunningOrSucceeded)
-	if len(d1) != 1 || len(d2) != 1 || schema.MetaName(d1[0]) != "j-0-new" || schema.MetaName(d2[0]) != "j-0-new" {
+	d1 := distinctTypedPodSetPods(decodeTypedPodSlice([]map[string]any{retryA, retryB}), "main", true, phaseRunningOrSucceeded)
+	d2 := distinctTypedPodSetPods(decodeTypedPodSlice([]map[string]any{retryB, retryA}), "main", true, phaseRunningOrSucceeded)
+	if len(d1) != 1 || len(d2) != 1 || d1[0].Name != "j-0-new" || d2[0].Name != "j-0-new" {
 		t.Errorf("order-independent Indexed dedup failed: d1=%v d2=%v", d1, d2)
 	}
 }

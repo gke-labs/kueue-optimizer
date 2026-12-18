@@ -50,7 +50,7 @@ func formatCodeKVMap[V any](m map[string]V) string {
 	keys := slices.Sorted(maps.Keys(m))
 	parts := make([]string, len(keys))
 	for i, k := range keys {
-		parts[i] = fmt.Sprintf("`%s=%s`", k, pyStr(m[k]))
+		parts[i] = fmt.Sprintf("`%s=%s`", k, schema.AnyToString(m[k]))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -78,7 +78,7 @@ func formatNamespaceSelector(selector map[string]any) string {
 	var parts []string
 	if matchLabels := schema.AsMap(selector["matchLabels"]); matchLabels != nil {
 		for _, k := range slices.Sorted(maps.Keys(matchLabels)) {
-			parts = append(parts, fmt.Sprintf("%s=%s", k, pyStr(matchLabels[k])))
+			parts = append(parts, fmt.Sprintf("%s=%s", k, schema.AnyToString(matchLabels[k])))
 		}
 	}
 	if matchExprs := schema.AsSlice(selector["matchExpressions"]); matchExprs != nil {
@@ -87,12 +87,12 @@ func formatNamespaceSelector(selector map[string]any) string {
 			if expr == nil {
 				continue
 			}
-			key := pyStrOrEmpty(expr["key"])
-			op := pyStrOrEmpty(expr["operator"])
+			key := schema.AsString(expr["key"])
+			op := schema.AsString(expr["operator"])
 			rawVals := schema.AsSlice(expr["values"])
 			vals := make([]string, 0, len(rawVals))
 			for _, rv := range rawVals {
-				vals = append(vals, pyStr(rv))
+				vals = append(vals, schema.AnyToString(rv))
 			}
 			if len(vals) > 0 {
 				parts = append(parts, fmt.Sprintf("%s %s [%s]", key, op, strings.Join(vals, ", ")))
@@ -245,7 +245,7 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 			var strats []string
 			if len(rawStrats) > 0 {
 				for _, x := range rawStrats {
-					strats = append(strats, pyStr(x))
+					strats = append(strats, schema.AnyToString(x))
 				}
 			} else {
 				strats = schema.DefaultFairSharingPreemptionStrategies
@@ -258,8 +258,8 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 		afsBlk := schema.AsMap(a.KueueConfiguration["admissionFairSharing"])
 		afsSummary := "disabled"
 		if afsBlk != nil {
-			hl := mapStrOr(afsBlk, "usageHalfLifeTime", "0s")
-			si := mapStrOr(afsBlk, "usageSamplingInterval", "5m")
+			hl := mapStringOr(afsBlk, "usageHalfLifeTime", "0s")
+			si := mapStringOr(afsBlk, "usageSamplingInterval", "5m")
 			afsSummary = fmt.Sprintf("enabled (`usageHalfLifeTime=%s`, `usageSamplingInterval=%s`)", hl, si)
 		}
 
@@ -389,15 +389,29 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 		))
 	}
 
-	if plan5m != nil && plan10m != nil {
+	switch {
+	case plan5m != nil && plan10m != nil:
 		md = append(md, fmt.Sprintf(
 			"| **3. Recommended `100%%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup %s --duration %s` · **10m (`600s`)**: `--speedup %s --duration %s` *(bottleneck: %s, $T_{100\\%%} = %s$)* |",
 			plan5m.SpeedupStr, plan5m.RecDurationFlag,
 			plan10m.SpeedupStr, plan10m.RecDurationFlag,
 			a.PrimarySatLabel, schema.FormatDurationHuman(plan5m.T100Sec),
 		))
-	} else {
-		md = append(md, "| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a |")
+	case plan5m != nil:
+		md = append(md, fmt.Sprintf(
+			"| **3. Recommended `100%%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup %s --duration %s` · **10m (`600s`)**: n/a *(would require `--speedup < 1.0`)* *(bottleneck: %s, $T_{100\\%%} = %s$)* |",
+			plan5m.SpeedupStr, plan5m.RecDurationFlag,
+			a.PrimarySatLabel, schema.FormatDurationHuman(plan5m.T100Sec),
+		))
+	default:
+		if t100 := a.IdealFullCapacitySec(a.UnadmittedWFs, a.PrimarySatResource); t100 != nil && *t100 > 0 {
+			md = append(md, fmt.Sprintf(
+				"| **3. Recommended `100%%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\\%%} = %s < 5\\text{m}$; run at `--speedup 1`)* |",
+				schema.FormatDurationHuman(*t100),
+			))
+		} else {
+			md = append(md, "| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a |")
+		}
 	}
 	md = append(md, "")
 	return md

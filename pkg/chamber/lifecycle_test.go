@@ -32,7 +32,11 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
@@ -508,7 +512,7 @@ func TestApplyExtensionVirtualResources(t *testing.T) {
 			if strings.Contains(r.URL.Path, "/admissionchecks/sample-ac") {
 				acPatchBody = string(bodyBytes)
 			}
-			_, _ = w.Write([]byte(`{}`))
+			_, _ = w.Write(bodyBytes)
 			return
 		}
 		switch r.URL.Path {
@@ -711,4 +715,80 @@ func TestWaitForPrometheusScrapeUsesBareVectorTimestampAndWaitsForFreshScrape(t 
 			t.Errorf("returned queryEnd = %d, want >= %d to cover skewed scrape timestamp", ts, wantMin)
 		}
 	})
+}
+
+func TestQueryClusterStatusUsesWatchCache(t *testing.T) {
+	ctx := context.Background()
+	cs := fake.NewClientset(
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "p-run", Namespace: "ai-lab"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "p-succ", Namespace: "ai-lab"},
+			Status:     corev1.PodStatus{Phase: corev1.PodSucceeded},
+		},
+	)
+	sch := runtime.NewScheme()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(sch, map[k8sschema.GroupVersionResource]string{
+		k8sclient.WorkloadV1Beta2GVR:     "WorkloadList",
+		k8sclient.ClusterQueueV1Beta2GVR: "ClusterQueueList",
+		k8sclient.JobSetV1Alpha2GVR:      "JobSetList",
+	},
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "ClusterQueue",
+			"metadata":   map[string]any{"name": "cq-main"},
+			"status":     map[string]any{"admittedWorkloads": int64(1), "pendingWorkloads": int64(2)},
+		}},
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "Workload",
+			"metadata":   map[string]any{"name": "wl-1", "namespace": "ai-lab"},
+			"status": map[string]any{
+				"conditions": []any{map[string]any{"type": "Admitted", "status": "True"}},
+			},
+		}},
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "jobset.x-k8s.io/v1alpha2",
+			"kind":       "JobSet",
+			"metadata":   map[string]any{"name": "js-1", "namespace": "ai-lab"},
+			"status": map[string]any{
+				"conditions": []any{map[string]any{"type": "Completed", "status": "True"}},
+			},
+		}},
+	)
+	wc := k8sclient.NewClusterWatchCacheFromClients(cs, dyn, true)
+	if err := wc.Start(ctx, 5*time.Second); err != nil {
+		t.Fatalf("wc.Start: %v", err)
+	}
+	defer wc.Stop()
+
+	// ChamberManager has NO ChamberClient -> proves QueryClusterStatus serves entirely from SharedInformer cache.
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace:  "watch-cache-test",
+		WorkloadNamespace: "ai-lab",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	mgr.SetWatchCache(wc)
+
+	snap := QueryClusterStatus(ctx, mgr, QueryClusterStatusOptions{
+		WorkloadNamespaces:    []string{"ai-lab"},
+		IncludeKueueWorkloads: true,
+	})
+	if !snap.Reachable {
+		t.Fatalf("expected Reachable=true from synced ClusterWatchCache")
+	}
+	if snap.CQAdmittedByName["cq-main"] != 1 || snap.CQPendingByName["cq-main"] != 2 {
+		t.Errorf("unexpected CQ counts: adm=%v pend=%v", snap.CQAdmittedByName, snap.CQPendingByName)
+	}
+	if snap.JobSetsComplete != 1 || snap.WorkloadsAdmitted != 1 {
+		t.Errorf("unexpected JobSet/Workload counts: jsComplete=%d wlAdm=%d", snap.JobSetsComplete, snap.WorkloadsAdmitted)
+	}
+	if snap.PodsRunning != 1 || snap.PodsSucceeded != 1 {
+		t.Errorf("unexpected Pod counts: run=%d succ=%d", snap.PodsRunning, snap.PodsSucceeded)
+	}
 }

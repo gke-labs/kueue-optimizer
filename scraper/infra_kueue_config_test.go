@@ -435,12 +435,24 @@ managedJobsNamespaceSelector: {}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, sel, ok := parseKueueConfigurationYAML(tc.rawYAML)
+			got, sel, rawLS, ok := parseKueueConfigurationYAML(tc.rawYAML)
 			if ok != tc.wantOK {
 				t.Fatalf("ok = %v, want %v (got=%v)", ok, tc.wantOK, got)
 			}
 			if !ok {
 				return
+			}
+			if tc.wantHasSelector && rawLS == nil {
+				t.Fatalf("expected raw managedJobsNamespaceSelector LabelSelector when wantHasSelector=true")
+			}
+			if tc.wantHasSelector {
+				san, sanOK := SanitizeKueueConfigurationYAML(tc.rawYAML)
+				if !sanOK {
+					t.Fatalf("SanitizeKueueConfigurationYAML returned false")
+				}
+				if _, exists := san["managedJobsNamespaceSelector"]; !exists {
+					t.Errorf("expected managedJobsNamespaceSelector preserved in SanitizeKueueConfigurationYAML: %+v", san)
+				}
 			}
 			if strings.Contains(tc.name, "empty managedJobsNamespaceSelector") {
 				if sel == nil || !sel.Matches(labels.Set{"kubernetes.io/metadata.name": "kube-system"}) {

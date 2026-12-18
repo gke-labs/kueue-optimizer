@@ -181,7 +181,7 @@ func buildScaleBatchJobObj(o batchJobBuildOpts) common.OrderedObj {
 		labels.Set("kueue.x-k8s.io/priority-class", o.priorityClass)
 	}
 	podAnns := common.Obj(
-		common.K("kueue-optimizer.gke.io/pod-execution-time-seconds", strconv.Itoa(pyRoundInt(o.durationSec))),
+		common.K("kueue-optimizer.gke.io/pod-execution-time-seconds", strconv.Itoa(roundInt(o.durationSec))),
 	)
 	if o.tasRequired != "" {
 		podAnns.Set("kueue.x-k8s.io/podset-required-topology", o.tasRequired)
@@ -296,7 +296,7 @@ func addScaleArrivingBatchJob(wfList, exList *[]common.OrderedObj, o scaleArrBat
 		AdmittedTime:           tsCreate,
 		EndTime:                tsEnd,
 		DurationSec:            o.durationSec,
-		DurationStr:            fmt.Sprintf("%ds", pyRoundInt(o.durationSec)),
+		DurationStr:            fmt.Sprintf("%ds", roundInt(o.durationSec)),
 		IncludePreemptedReason: true,
 		AdmittedMessage:        "The workload is admitted",
 		CompletedMessage:       "job completed successfully",
@@ -397,7 +397,7 @@ func addScaleT0BatchJob(infList, wfList, exList *[]common.OrderedObj, o scaleT0B
 		AdmittedTime:           t0Str,
 		EndTime:                tEnd,
 		DurationSec:            o.fullDurationSec,
-		DurationStr:            fmt.Sprintf("%ds", pyRoundInt(o.fullDurationSec)),
+		DurationStr:            fmt.Sprintf("%ds", roundInt(o.fullDurationSec)),
 		IncludePreemptedReason: true,
 		AdmittedMessage:        "The workload was already admitted at t0",
 		CompletedMessage:       "job completed successfully",

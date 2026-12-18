@@ -18,23 +18,12 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/internal/scenariogen/common"
 )
 
-// pyFloatStr formats a float matching Python's str(float(v)) (retaining ".0" for
-// integral values) for true-execution-time-seconds and missing-duration-multiplier annotations.
-func pyFloatStr(v float64) string {
-	s := strconv.FormatFloat(v, 'g', -1, 64)
-	if !strings.ContainsAny(s, ".eE") {
-		s += ".0"
-	}
-	return s
-}
-
 func fmtDurG(v float64) string {
-	return common.PyFormatG(v) + "s"
+	return strconv.FormatFloat(v, 'g', 6, 64) + "s"
 }
 
 type fpNodeOpts struct {
@@ -166,7 +155,7 @@ func makeFPExecEvents(
 			common.K("executionType", "Partial"),
 			common.K("admittedTime", fmtTS(sl.admSec)),
 			common.K("endTime", fmtTS(sl.endSec)),
-			common.K("executionDurationSeconds", common.PyFloat(pDur)),
+			common.K("executionDurationSeconds", pDur),
 			common.K("executionDuration", fmtDurG(pDur)),
 			common.K("preempted", sl.isPreempt),
 			common.K("preemptionCount", preemptCnt),
@@ -193,7 +182,7 @@ func makeFPExecEvents(
 			common.K("executionType", "Full"),
 			common.K("admittedTime", admTS),
 			common.K("endTime", endTS),
-			common.K("executionDurationSeconds", common.PyFloat(durationSec)),
+			common.K("executionDurationSeconds", durationSec),
 			common.K("executionDuration", fmtDurG(durationSec)),
 			common.K("preempted", false),
 			common.K("preemptionCount", preemptCnt),
@@ -254,7 +243,7 @@ func makeFPWorkloadAndExecEvents(isJobSet bool, o fpWorkOpts) (common.OrderedObj
 	topAnns := common.Obj()
 	podAnns := common.Obj()
 	if !isJobSet || recordFull {
-		durStr := strconv.Itoa(pyRoundInt(o.durationSec))
+		durStr := strconv.Itoa(roundInt(o.durationSec))
 		topAnns.Set("kueue-optimizer.gke.io/pod-execution-time-seconds", durStr)
 		podAnns.Set("kueue-optimizer.gke.io/pod-execution-time-seconds", durStr)
 	}
@@ -262,7 +251,7 @@ func makeFPWorkloadAndExecEvents(isJobSet bool, o fpWorkOpts) (common.OrderedObj
 		podAnns.Set("kueue.x-k8s.io/podset-required-topology", o.tasRequiredLevel)
 	}
 	if o.startupDelaySec != nil && *o.startupDelaySec > 0 {
-		sStr := strconv.Itoa(pyRoundInt(*o.startupDelaySec))
+		sStr := strconv.Itoa(roundInt(*o.startupDelaySec))
 		topAnns.Set("kueue-optimizer.gke.io/pod-startup-delay-seconds", sStr)
 		podAnns.Set("kueue-optimizer.gke.io/pod-startup-delay-seconds", sStr)
 	}
@@ -271,10 +260,10 @@ func makeFPWorkloadAndExecEvents(isJobSet bool, o fpWorkOpts) (common.OrderedObj
 		podAnns.Set("kueue-optimizer.gke.io/pod-never-ready", "true")
 	}
 	if o.trueDurationSec != nil {
-		topAnns.Set("kueue-optimizer.gke.io/true-execution-time-seconds", pyFloatStr(*o.trueDurationSec))
+		topAnns.Set("kueue-optimizer.gke.io/true-execution-time-seconds", strconv.FormatFloat(*o.trueDurationSec, 'g', -1, 64))
 	}
 	if o.missingMultiplier != nil {
-		topAnns.Set("kueue-optimizer.gke.io/missing-duration-multiplier", pyFloatStr(*o.missingMultiplier))
+		topAnns.Set("kueue-optimizer.gke.io/missing-duration-multiplier", strconv.FormatFloat(*o.missingMultiplier, 'g', -1, 64))
 	}
 
 	podSpec := common.MakeKWOKPodSpec(common.PodSpecOptions{
@@ -373,10 +362,10 @@ func makeFPWorkloadAndExecEvents(isJobSet bool, o fpWorkOpts) (common.OrderedObj
 		basePl.Set("unhealthyNodes", un)
 	}
 	if o.trueDurationSec != nil {
-		basePl.Set("trueDurationSeconds", common.PyFloat(*o.trueDurationSec))
+		basePl.Set("trueDurationSeconds", *o.trueDurationSec)
 	}
 	if o.missingMultiplier != nil {
-		basePl.Set("missingDurationMultiplier", common.PyFloat(*o.missingMultiplier))
+		basePl.Set("missingDurationMultiplier", *o.missingMultiplier)
 	}
 
 	return wfEv, makeFPExecEvents(basePl, admSec, o.durationSec, recordFull, o.partialSlices)

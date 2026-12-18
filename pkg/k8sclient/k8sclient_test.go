@@ -393,13 +393,18 @@ func TestChamberClientFromKubeconfigAndParallelApply(t *testing.T) {
 		mu.Lock()
 		applied[r.URL.Path] = r.URL.RawQuery
 		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
 		if strings.Contains(r.URL.Path, "bad-cm") {
 			w.WriteHeader(http.StatusUnprocessableEntity)
-			_, _ = w.Write([]byte(`{"kind":"Status","reason":"Invalid","message":"bad cm"}`))
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Invalid","message":"bad cm","code":422}`))
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
+		if len(body) > 0 {
+			_, _ = w.Write(body)
+		} else {
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"ok"}}`))
+		}
 	}))
 	defer srv.Close()
 
