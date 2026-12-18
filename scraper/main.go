@@ -489,6 +489,24 @@ func applyEnvConfig(cfg *Config, getenv func(string) string, errOut io.Writer) e
 	return nil
 }
 
+func configHashesNodeNames(cfg Config) bool {
+	if cfg.FullAnonymization {
+		return true
+	}
+	if !cfg.HashNames {
+		return false
+	}
+	h := NewSensitiveDataHasherWithOptions(HasherOptions{
+		Salt:               []byte("banner-policy-probe-salt-0000000"),
+		FullAnonymization:  cfg.FullAnonymization,
+		ExtraLabels:        cfg.ExtraHashLabels,
+		LabelAllowlistMode: cfg.HashAllLabels || len(cfg.AllowPlainLabels) > 0 || cfg.HashLabelKeys,
+		AllowPlainLabels:   cfg.AllowPlainLabels,
+		HashLabelKeys:      cfg.HashLabelKeys,
+	})
+	return h.ShouldHashLabel("kubernetes.io/hostname")
+}
+
 // PrintStartupBanner prints the exact scraping configuration, omitted fields,
 // and SHA-256 name hashing behavior at startup.
 func PrintStartupBanner(w io.Writer, cfg Config) {
@@ -599,12 +617,23 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 			b.WriteString("  - Plaintext topology/infra fields    : topology.kubernetes.io/{region,zone} and MultiKueueCluster.metadata.name stay plaintext; Node names plus kubernetes.io/hostname, cloud.google.com/gke-nodepool, and cloud.google.com/reservation-name values are hashed (use --extra-hash-labels for additional labels)\n")
 		}
 	} else {
-		b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters\n")
-		b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, Nodes, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
-		if allowlistMode {
-			b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext across every domain (including kubernetes.io, k8s.io, x-k8s.io)\n")
+		nodesHashed := configHashesNodeNames(cfg)
+		if nodesHashed {
+			b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, Nodes\n")
+			b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
+			if allowlistMode {
+				b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext across every domain (Node names and kubernetes.io/hostname are hashed unless kubernetes.io/hostname is in --allow-plain-labels)\n")
+			} else {
+				b.WriteString("  - Plaintext topology/infra fields    : cloud.google.com/gke-nodepool, topology.kubernetes.io/{region,zone}, and MultiKueueCluster.metadata.name stay plaintext; Node names and kubernetes.io/hostname are hashed via --extra-hash-labels\n")
+			}
 		} else {
-			b.WriteString("  - Plaintext topology/infra fields    : Node.metadata.name, cloud.google.com/gke-nodepool, topology.kubernetes.io/{region,zone}, and MultiKueueCluster.metadata.name stay plaintext (use --extra-hash-labels to hash additional labels)\n")
+			b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters\n")
+			b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, Nodes, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
+			if allowlistMode {
+				b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext across every domain (including kubernetes.io, k8s.io, x-k8s.io)\n")
+			} else {
+				b.WriteString("  - Plaintext topology/infra fields    : Node.metadata.name, cloud.google.com/gke-nodepool, topology.kubernetes.io/{region,zone}, and MultiKueueCluster.metadata.name stay plaintext (use --extra-hash-labels to hash additional labels)\n")
+			}
 		}
 	}
 	if allowlistMode {

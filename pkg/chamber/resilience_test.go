@@ -35,8 +35,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
@@ -871,5 +873,248 @@ func TestQueryClusterStatusNilManagerJobSetFallbackAndFastFailMidPoll(t *testing
 	})
 	if snap.Reachable {
 		t.Errorf("expected Reachable=false when apiserver dies mid-poll under FastFail, got true")
+	}
+}
+
+func TestCloseClosesClientInstalledConcurrentlyUnderPFMu(t *testing.T) {
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-close-race",
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate EnsureKWOKConnection holding pfMu while Close() enters Phase 1 and then blocks on pfMu.
+	mgr.pfMu.Lock()
+	closeDone := make(chan struct{})
+	go func() {
+		mgr.Close()
+		close(closeDone)
+	}()
+	// Give Close() a moment to finish Phase 1 (seeing nil chamberClient) and block on pfMu.
+	time.Sleep(40 * time.Millisecond)
+
+	// Now "EnsureKWOKConnection" finishes and installs readyCC before releasing pfMu.
+	readyCC, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: "https://127.0.0.1:16497"}, nil)
+	if err != nil {
+		mgr.pfMu.Unlock()
+		t.Fatal(err)
+	}
+	mgr.mu.Lock()
+	mgr.chamberClient = readyCC
+	mgr.clientKubeconfigDigest = "digest-v1"
+	mgr.mu.Unlock()
+	mgr.pfMu.Unlock()
+
+	select {
+	case <-closeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() did not complete")
+	}
+
+	if !readyCC.IsClosed() {
+		t.Errorf("expected readyCC installed concurrently during Close() to be closed")
+	}
+	if mgr.ChamberClient() != nil {
+		t.Errorf("expected mgr.ChamberClient() == nil after Close()")
+	}
+}
+
+func TestQueryClusterStatusDeadWorkerFastFail404AndMidQueryWatchFallback(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Lightweight query (FastFail=false) against an unreachable dead worker MUST report Reachable=false.
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	deadURL := deadSrv.URL
+	deadSrv.Close() // closed immediately -> connection refused
+
+	deadCC, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: deadURL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deadCC.Close()
+	deadMgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-dead-worker",
+		ChamberClient:    deadCC,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deadMgr.Close()
+
+	// Use short context timeout so DefaultRequestOptions doesn't wait full backoff on closed port.
+	shortCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	deadSnap := queryClusterStatusCore(shortCtx, deadMgr, clusterStatusQuerySpec{
+		IncludeWorkloads: true,
+		IncludePods:      true,
+		FastFail:         false,
+	})
+	if deadSnap.Reachable {
+		t.Errorf("dead worker under lightweight FastFail=false query reported Reachable=true, want false")
+	}
+
+	// 2. FastFail=true with 404/403 on ClusterQueues & JobSets but 200 on Pods MUST stay Reachable=true!
+	partialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "clusterqueues"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":404}`))
+		case strings.Contains(r.URL.Path, "jobsets"):
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":403}`))
+		case strings.Contains(r.URL.Path, "/pods"):
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"p1","namespace":"default"},"status":{"phase":"Running"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer partialSrv.Close()
+
+	partialCC, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: partialSrv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer partialCC.Close()
+	partialMgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-404-pods",
+		ChamberClient:    partialCC,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer partialMgr.Close()
+
+	partialSnap := QueryClusterStatus(ctx, partialMgr, QueryClusterStatusOptions{
+		FastFail:       true,
+		RequestTimeout: 500 * time.Millisecond,
+	})
+	if !partialSnap.Reachable {
+		t.Errorf("FastFail with 404/403 on ClusterQueues/JobSets and 200 on Pods reported Reachable=false, want true")
+	}
+	if partialSnap.PodsRunning != 1 {
+		t.Errorf("PodsRunning = %d, want 1", partialSnap.PodsRunning)
+	}
+
+	// 3. Mid-query WatchCache degradation: ClusterQueues served from synced watch cache (with watchJobSets=false),
+	// JobSets hits REST server which simulates a watch drop via wc.MarkUnhealthy(), and subsequent
+	// Workloads + Pods steps MUST seamlessly fall back to live ChamberClient REST!
+	scheme := k8sruntime.NewScheme()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{
+		k8sclient.WorkloadV1Beta2GVR:     "WorkloadList",
+		k8sclient.ClusterQueueV1Beta2GVR: "ClusterQueueList",
+	},
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "ClusterQueue",
+			"metadata":   map[string]any{"name": "cq-cached"},
+			"status":     map[string]any{"admittedWorkloads": int64(2)},
+		}},
+	)
+	wc := k8sclient.NewClusterWatchCacheFromClients(fake.NewSimpleClientset(), dyn, false)
+	if err := wc.Start(ctx, 5*time.Second); err != nil {
+		t.Fatalf("wc.Start: %v", err)
+	}
+	defer wc.Stop()
+
+	var restPodsHits atomic.Int32
+	liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "jobsets"):
+			// Watch cache goes unhealthy mid-query right after Step 1 (ClusterQueues) succeeded!
+			wc.MarkUnhealthy()
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case strings.Contains(r.URL.Path, "workloads"):
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"wl-live","namespace":"default"},"status":{"conditions":[{"type":"Admitted","status":"True"}]}}]}`))
+		case strings.Contains(r.URL.Path, "/pods"):
+			restPodsHits.Add(1)
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"p-live","namespace":"default"},"status":{"phase":"Running"}}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		}
+	}))
+	defer liveSrv.Close()
+	liveCC, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: liveSrv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveCC.Close()
+	liveMgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-wc-fallback",
+		ChamberClient:    liveCC,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveMgr.Close()
+	liveMgr.SetWatchCache(wc)
+
+	liveSnap := QueryClusterStatus(ctx, liveMgr, QueryClusterStatusOptions{
+		IncludeKueueWorkloads: true,
+		FastFail:              false,
+	})
+	if !liveSnap.Reachable || !liveSnap.WorkloadsQueryOK || liveSnap.WorkloadsAdmitted != 1 || liveSnap.PodsRunning != 1 || restPodsHits.Load() == 0 {
+		t.Errorf("mid-query watch degradation failed to fall back to REST: restPodsHits=%d snap=%+v", restPodsHits.Load(), liveSnap)
+	}
+}
+
+func TestStartOrRestartAPIServerPFLockedDoesNotReuseClientWithUnknownDigestWhenDiskDigestKnown(t *testing.T) {
+	// Pre-injected client has clientKubeconfigDigest == "". When startOrRestartAPIServerPFLocked
+	// receives a non-empty kcDigest from fresh PKI on disk, canReuseCC must be false (never reuse
+	// the stale client even if its /readyz responded before, forcing a reload from kcPath).
+	var readyzCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/readyz" {
+			readyzCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-digest-reload",
+		ChamberClient:    cc,
+		HostClient:       k8sclient.NewHostClientFromClients(nil, fake.NewClientset(), nil),
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Cancel context immediately so if it attempts to reconnect/reload (instead of wrongly returning cc),
+	// it returns context.Canceled instead of reusing cc!
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	mgr.pfMu.Lock()
+	gotCC, err := mgr.startOrRestartAPIServerPFLocked(cctx, "/nonexistent/kubeconfig", "fresh-sha256-digest", nil, time.Second)
+	mgr.pfMu.Unlock()
+	if err == nil || gotCC == cc {
+		t.Fatalf("expected startOrRestartAPIServerPFLocked to reject reusing client with unknown digest when fresh kcDigest is provided, got cc=%v err=%v", gotCC, err)
+	}
+	if readyzCalls.Load() != 0 {
+		t.Errorf("expected stale unknown-digest client NOT to be probed for reuse, readyzCalls=%d", readyzCalls.Load())
 	}
 }

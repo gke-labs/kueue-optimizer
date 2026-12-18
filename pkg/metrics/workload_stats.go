@@ -169,17 +169,25 @@ func ComputeExactWorkloadWaitTimes(
 	excludedNotAdmitted := 0
 
 	for _, wl := range iterDeduplicatedTypedWorkloads(snap.Workloads) {
+		if wl.Spec.Active != nil && !*wl.Spec.Active {
+			continue
+		}
 		tCreated, okCreated := timeToEpoch(wl.CreationTimestamp.Time)
 		cAdmitted := getTypedCondition(wl.Status.Conditions, "Admitted")
 		if cAdmitted == nil || cAdmitted.Status != metav1.ConditionTrue {
-			if wl.Spec.Active != nil && !*wl.Spec.Active {
-				continue
-			}
 			if !hasWindow || !okCreated || tCreated <= endEpoch+1e-6 {
-				if cFin := getTypedCondition(wl.Status.Conditions, "Finished"); cFin == nil || cFin.Status != metav1.ConditionTrue {
+				cFin := getTypedCondition(wl.Status.Conditions, "Finished")
+				finTrue := cFin != nil && cFin.Status == metav1.ConditionTrue
+				finBeforeStart := false
+				if finTrue && hasWindow {
+					if tFin, okFin := timeToEpoch(cFin.LastTransitionTime.Time); okFin && tFin <= startEpoch {
+						finBeforeStart = true
+					}
+				}
+				if !finBeforeStart {
 					if workloadWasPreemptedOrRequeued(wl) {
 						excludedPreempted++
-					} else {
+					} else if !finTrue {
 						excludedNotAdmitted++
 					}
 				}

@@ -167,8 +167,8 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 				continue
 			}
 			// Match Node.metadata.name hashing policy so UnhealthyNodes preserves referential
-			// integrity under --hash-names --hash-all-labels (where Nodes stay plaintext) as
-			// well as --full-anonymization (where Nodes are hashed).
+			// integrity whenever Nodes are kept plain or hashed (via --full-anonymization,
+			// --hash-all-labels, or --extra-hash-labels kubernetes.io/hostname).
 			unhealthyNodes = append(unhealthyNodes, hashKindName(s.hasher, "Node", un.Name))
 		}
 	}
@@ -466,12 +466,11 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 			st.lastRecordedAdmittedInterruptCount = st.interruptionCount
 			st.sawNotAdmittedSinceInterrupt = false
 			st.lastAdmittedCluster = assignedCluster
-			// Starting a fresh admission attempt: clear any stale unhealthyNodes / admissionChecks
-			// latched from an earlier evicted attempt (while preserving current event values).
+			// Starting a fresh admission attempt: reset unhealthyNodes / admissionChecks to the
+			// current event's values so stale fields from QuotaReserved or prior evicted attempts
+			// never leak into the new attempt.
 			st.unhealthyNodes = unhealthyNodes
-			if len(admissionChecks) > 0 || st.interruptionCount > 0 {
-				st.admissionChecks = admissionChecks
-			}
+			st.admissionChecks = admissionChecks
 			events = append(events, s.buildExecTimeEventLocked(execTimeEventParams{
 				now:        now,
 				eventType:  ExecutionEventAdmitted,
@@ -497,6 +496,12 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 			if st.interruptionCount == 0 || !cand.Equal(st.lastAdmittedTime) {
 				admittedAt = cand
 				observedAdmittedAt = true
+				if st.interruptionCount > 0 && !st.lastAdmittedTime.IsZero() && cand.After(st.lastAdmittedTime) {
+					// Watch gap skipped attempt #2's Admitted event before this interruption:
+					// reset attempt #1's latched metadata so it does not leak into attempt #2.
+					st.unhealthyNodes = unhealthyNodes
+					st.admissionChecks = admissionChecks
+				}
 			}
 		}
 		if finishedOverrideApplied && st.interruptionCount > 0 && !observedAdmittedAt {
@@ -582,6 +587,18 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 			finishedAt = now
 		}
 		admittedAt := st.currentAdmittedTime
+		if admittedAt.IsZero() && conds.admittedCond != nil && conds.admittedCond.Status == metav1.ConditionTrue && !conds.admittedCond.LastTransitionTime.IsZero() {
+			cand := conds.admittedCond.LastTransitionTime.Time.UTC()
+			if st.lastAdmittedTime.IsZero() || cand.After(st.lastAdmittedTime) {
+				admittedAt = cand
+				if !st.lastAdmittedTime.IsZero() && cand.After(st.lastAdmittedTime) {
+					// Watch gap jumped from an earlier evicted attempt directly to a newer
+					// re-admitted & finished attempt: clear attempt #1's latched metadata.
+					st.unhealthyNodes = unhealthyNodes
+					st.admissionChecks = admissionChecks
+				}
+			}
+		}
 		if admittedAt.IsZero() {
 			admittedAt = st.lastAdmittedTime
 		}

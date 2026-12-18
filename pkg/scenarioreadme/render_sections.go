@@ -119,8 +119,48 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 			))
 		}
 		md = append(md, "")
-	} else {
+	} else if len(a.K8sPCByName) == 0 {
 		md = append(md, "*(No explicit `WorkloadPriorityClass` objects defined in `infra.json`; all workloads run at default priority unless annotated.)*", "")
+	}
+	if len(a.K8sPCByName) > 0 {
+		if len(a.WPCByName) > 0 {
+			md = append(md, "#### Kubernetes Priority Classes (`PriorityClass`)", "")
+		}
+		md = append(md,
+			"| Priority Class Name | Priority `value` | API Version | Description |",
+			"| :--- | ---: | :--- | :--- |",
+		)
+		k8sPCs := slices.Collect(maps.Values(a.K8sPCByName))
+		slices.SortFunc(k8sPCs, func(a, b map[string]any) int {
+			va, _ := schema.AsInt(a["value"])
+			vb, _ := schema.AsInt(b["value"])
+			if c := cmp.Compare(vb, va); c != 0 {
+				return c
+			}
+			return cmp.Compare(schema.MetaName(a), schema.MetaName(b))
+		})
+		for _, pcObj := range k8sPCs {
+			pm := schema.AsMap(pcObj["metadata"])
+			pDesc := schema.AsString(pcObj["description"])
+			if gd, ok := schema.AsBool(pcObj["globalDefault"]); ok && gd {
+				if pDesc == "" {
+					pDesc = "`globalDefault: true`"
+				} else {
+					pDesc += " (`globalDefault: true`)"
+				}
+			}
+			if pDesc == "" {
+				pDesc = "—"
+			}
+			md = append(md, fmt.Sprintf(
+				"| `%s` | **`%s`** | `%s` | %s |",
+				mapStringOr(pm, "name", "?"),
+				mapStringOr(pcObj, "value", "0"),
+				mapStringOr(pcObj, "apiVersion", ""),
+				pDesc,
+			))
+		}
+		md = append(md, "")
 	}
 
 	md = append(md, "### 5.3 Cohorts & ClusterQueues — Quotas, Preemption & Fair Sharing", "")

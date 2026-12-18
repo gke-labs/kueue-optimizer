@@ -222,14 +222,18 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 		initPrimPct,
 		extraInitNote,
 	))
-	md = append(md, fmt.Sprintf(
-		"| **Kueue Objects** | **%d** `ResourceFlavor`(s) · **%d** `Cohort`(s) · **%d** `ClusterQueue`(s) · **%d** `LocalQueue`(s) · **%d** `WorkloadPriorityClass`(es) |",
+	kueueObjRow := fmt.Sprintf(
+		"| **Kueue Objects** | **%d** `ResourceFlavor`(s) · **%d** `Cohort`(s) · **%d** `ClusterQueue`(s) · **%d** `LocalQueue`(s) · **%d** `WorkloadPriorityClass`(es)",
 		len(a.FlavorsByName),
 		len(a.CohortsByName),
 		len(a.CQsByName),
 		len(a.LQsByKey),
 		len(a.WPCByName),
-	))
+	)
+	if len(a.K8sPCByName) > 0 {
+		kueueObjRow += fmt.Sprintf(" · **%d** `PriorityClass`(es)", len(a.K8sPCByName))
+	}
+	md = append(md, kueueObjRow+" |")
 
 	if a.KueueConfiguration != nil {
 		fsBlk := schema.AsMap(a.KueueConfiguration["fairSharing"])

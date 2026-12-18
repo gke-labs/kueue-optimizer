@@ -174,6 +174,7 @@ func newKueueInfraBinding[T any, PT ptrMetaObj[T]](
 				}
 				return nil, false
 			}
+			s.clearUnavailable(spec.kind)
 			if spec.preRegister != nil && isFullAnonymization(s.hasher) {
 				for i := range items {
 					spec.preRegister(s.hasher, PT(&items[i]))

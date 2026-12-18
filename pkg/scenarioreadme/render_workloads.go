@@ -195,16 +195,9 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 
 	md = append(md, "### 7.1 Workload Breakdown & Cluster Saturation by Priority Class", "")
 
-	effectivePriority := func(w *ParsedWorkload) int {
-		if v, ok := a.PriorityValueByName[w.PriorityClass]; ok {
-			return v
-		}
-		return w.PriorityValue
-	}
-
 	wfsByPrio := make(map[prioKey][]*ParsedWorkload)
 	for _, w := range a.UnadmittedWFs {
-		pk := prioKey{name: w.PriorityClass, val: effectivePriority(w)}
+		pk := prioKey{name: w.PriorityClass, val: w.PriorityValue}
 		wfsByPrio[pk] = append(wfsByPrio[pk], w)
 	}
 	orderedPriorities := slices.SortedFunc(maps.Keys(wfsByPrio), func(a, b prioKey) int {
@@ -386,7 +379,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 				var pSub []*ParsedWorkload
 				sumPods := 0
 				for _, w := range subset {
-					if w.PriorityClass == pk.name && effectivePriority(w) == pk.val {
+					if w.PriorityClass == pk.name && w.PriorityValue == pk.val {
 						pSub = append(pSub, w)
 						sumPods += w.TotalPods
 					}

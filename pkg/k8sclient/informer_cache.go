@@ -22,6 +22,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -38,14 +39,117 @@ type trackedInformer struct {
 	name             string
 	informer         cache.SharedIndexInformer
 	healthy          atomic.Bool
+	watchGen         atomic.Uint64
 	watchAttemptedCh chan struct{}
 	attemptOnce      sync.Once
+}
+
+func isInitialEventsEndBookmark(obj runtime.Object) bool {
+	if obj == nil {
+		return false
+	}
+	acc, err := meta.Accessor(obj)
+	if err != nil {
+		return false
+	}
+	return acc.GetAnnotations()[metav1.InitialEventsAnnotationKey] == "true"
+}
+
+// healthTrackingWatch wraps a client-go watch.Interface so trackedInformer health reflects
+// actual stream liveness across both classic List+Watch and K8s 1.35+ WatchList streams:
+//   - In WatchList mode (SendInitialEvents=true), healthy stays false until the server delivers
+//     the initial-events-end bookmark (preventing false healthy state on pre-bookmark errors).
+//   - On clean stream EOF (e.g. port-forward drop) or in-stream watch.Error, healthy is cleared
+//     immediately — even when Reflector handles clean EOF without invoking WatchErrorHandler or
+//     when reconnectRoundTripper stalls on the subsequent dial.
+type healthTrackingWatch struct {
+	inner         watch.Interface
+	out           chan watch.Event
+	done          chan struct{}
+	stopOnce      sync.Once
+	ti            *trackedInformer
+	gen           uint64
+	watchListMode bool
+	markHealthy   func(ti *trackedInformer, gen uint64)
+}
+
+func newHealthTrackingWatch(
+	inner watch.Interface,
+	ti *trackedInformer,
+	gen uint64,
+	watchListMode bool,
+	markHealthy func(ti *trackedInformer, gen uint64),
+) *healthTrackingWatch {
+	hw := &healthTrackingWatch{
+		inner:         inner,
+		out:           make(chan watch.Event),
+		done:          make(chan struct{}),
+		ti:            ti,
+		gen:           gen,
+		watchListMode: watchListMode,
+		markHealthy:   markHealthy,
+	}
+	go hw.run()
+	return hw
+}
+
+func (hw *healthTrackingWatch) markUnhealthyIfCurrent() {
+	if hw.ti.watchGen.Load() == hw.gen {
+		hw.ti.healthy.Store(false)
+	}
+}
+
+func (hw *healthTrackingWatch) run() {
+	defer func() {
+		hw.markUnhealthyIfCurrent()
+		close(hw.out)
+	}()
+	inCh := hw.inner.ResultChan()
+	for {
+		select {
+		case <-hw.done:
+			return
+		case ev, ok := <-inCh:
+			if !ok {
+				return
+			}
+			switch ev.Type {
+			case watch.Error:
+				hw.markUnhealthyIfCurrent()
+			case watch.Bookmark:
+				if hw.watchListMode && isInitialEventsEndBookmark(ev.Object) {
+					hw.watchListMode = false
+					if hw.markHealthy != nil {
+						hw.markHealthy(hw.ti, hw.gen)
+					}
+				}
+			}
+			select {
+			case hw.out <- ev:
+			case <-hw.done:
+				return
+			}
+		}
+	}
+}
+
+func (hw *healthTrackingWatch) Stop() {
+	hw.stopOnce.Do(func() {
+		hw.markUnhealthyIfCurrent()
+		close(hw.done)
+		hw.inner.Stop()
+	})
+}
+
+func (hw *healthTrackingWatch) ResultChan() <-chan watch.Event {
+	return hw.out
 }
 
 func newTrackedInformer(
 	name string,
 	client any,
 	exampleObj runtime.Object,
+	markHealthy func(ti *trackedInformer, gen uint64),
 	listFn func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error),
 	watchFn func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error),
 ) *trackedInformer {
@@ -62,17 +166,25 @@ func newTrackedInformer(
 		return obj, nil
 	}
 	watchWithCtx := func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+		gen := ti.watchGen.Add(1)
 		w, err := watchFn(ctx, opts)
 		if err != nil {
-			ti.healthy.Store(false)
+			if ti.watchGen.Load() == gen {
+				ti.healthy.Store(false)
+			}
 			ti.attemptOnce.Do(func() { close(ti.watchAttemptedCh) })
 			return nil, err
 		}
-		// Reflector calls Watch after List + Replace (or streams WatchList), so a successful Watch
-		// open guarantees the stream is live even on a quiet or empty cluster with zero mutations.
-		ti.healthy.Store(true)
+		watchListMode := opts.SendInitialEvents != nil && *opts.SendInitialEvents
+		if !watchListMode && markHealthy != nil {
+			// Classic List+Watch already completed List+Replace before calling Watch, so an open
+			// watch stream is immediately live even on a quiet or empty cluster with zero mutations.
+			// In WatchList mode (SendInitialEvents=true), defer healthy=true until the stream
+			// delivers the k8s.io/initial-events-end=true bookmark.
+			markHealthy(ti, gen)
+		}
 		ti.attemptOnce.Do(func() { close(ti.watchAttemptedCh) })
-		return w, nil
+		return newHealthTrackingWatch(w, ti, gen, watchListMode, markHealthy), nil
 	}
 	lw := cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
 		ListFunc: func(opts metav1.ListOptions) (runtime.Object, error) {
@@ -97,11 +209,17 @@ func newTrackedInformer(
 	return ti
 }
 
-func newDynamicTrackedInformer(name string, dyn dynamic.Interface, gvr k8sschema.GroupVersionResource) (*trackedInformer, cache.GenericLister) {
+func newDynamicTrackedInformer(
+	name string,
+	dyn dynamic.Interface,
+	gvr k8sschema.GroupVersionResource,
+	markHealthy func(ti *trackedInformer, gen uint64),
+) (*trackedInformer, cache.GenericLister) {
 	ti := newTrackedInformer(
 		name,
 		dyn,
 		&unstructured.Unstructured{},
+		markHealthy,
 		func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
 			return dyn.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, opts)
 		},
@@ -148,10 +266,23 @@ func NewClusterWatchCache(cc *ChamberClient, watchJobSets bool) (*ClusterWatchCa
 // NewClusterWatchCacheFromClients creates a ClusterWatchCache directly from client-go interfaces
 // (usable with both live clients and client-go fake clients in unit tests).
 func NewClusterWatchCacheFromClients(cs kubernetes.Interface, dyn dynamic.Interface, watchJobSets bool) *ClusterWatchCache {
+	w := &ClusterWatchCache{
+		stopCh:   make(chan struct{}),
+		hasJobSt: watchJobSets,
+	}
+	markHealthy := func(ti *trackedInformer, gen uint64) {
+		w.mu.Lock()
+		if !w.stopped && ti.watchGen.Load() == gen {
+			ti.healthy.Store(true)
+		}
+		w.mu.Unlock()
+	}
+
 	podInf := newTrackedInformer(
 		"pods",
 		cs,
 		&corev1.Pod{},
+		markHealthy,
 		func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
 			return cs.CoreV1().Pods(metav1.NamespaceAll).List(ctx, opts)
 		},
@@ -161,23 +292,19 @@ func NewClusterWatchCacheFromClients(cs kubernetes.Interface, dyn dynamic.Interf
 	)
 	podLister := corelisters.NewPodLister(podInf.informer.GetIndexer())
 
-	wlInf, wlLister := newDynamicTrackedInformer("workloads", dyn, WorkloadV1Beta2GVR)
-	cqInf, cqLister := newDynamicTrackedInformer("clusterqueues", dyn, ClusterQueueV1Beta2GVR)
+	wlInf, wlLister := newDynamicTrackedInformer("workloads", dyn, WorkloadV1Beta2GVR, markHealthy)
+	cqInf, cqLister := newDynamicTrackedInformer("clusterqueues", dyn, ClusterQueueV1Beta2GVR, markHealthy)
 
-	w := &ClusterWatchCache{
-		podInf:    podInf,
-		wlInf:     wlInf,
-		cqInf:     cqInf,
-		podLister: podLister,
-		wlLister:  wlLister,
-		cqLister:  cqLister,
-		tracked:   []*trackedInformer{podInf, wlInf, cqInf},
-		stopCh:    make(chan struct{}),
-		hasJobSt:  watchJobSets,
-	}
+	w.podInf = podInf
+	w.wlInf = wlInf
+	w.cqInf = cqInf
+	w.podLister = podLister
+	w.wlLister = wlLister
+	w.cqLister = cqLister
+	w.tracked = []*trackedInformer{podInf, wlInf, cqInf}
 
 	if watchJobSets {
-		jsInf, jsLister := newDynamicTrackedInformer("jobsets", dyn, JobSetV1Alpha2GVR)
+		jsInf, jsLister := newDynamicTrackedInformer("jobsets", dyn, JobSetV1Alpha2GVR, markHealthy)
 		w.jsInf = jsInf
 		w.jsLister = jsLister
 		w.tracked = append(w.tracked, jsInf)
@@ -228,7 +355,13 @@ func (w *ClusterWatchCache) Start(ctx context.Context, syncTimeout time.Duration
 			return fmt.Errorf("ClusterWatchCache stopped during startup")
 		}
 	}
+	w.mu.Lock()
+	if w.stopped {
+		w.mu.Unlock()
+		return fmt.Errorf("ClusterWatchCache stopped during startup")
+	}
 	w.synced.Store(true)
+	w.mu.Unlock()
 	return nil
 }
 

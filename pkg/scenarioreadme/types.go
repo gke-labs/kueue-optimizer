@@ -218,6 +218,7 @@ type ScenarioAnalysis struct {
 	TopologiesByName   map[string]map[string]any
 	FlavorsByName      map[string]map[string]any
 	WPCByName          map[string]map[string]any
+	K8sPCByName        map[string]map[string]any
 	CohortsByName      map[string]map[string]any
 	CQsByName          map[string]map[string]any
 	LQsByKey           map[schema.NamespaceNameKey]map[string]any
@@ -236,6 +237,8 @@ type ScenarioAnalysis struct {
 	OrderedResKeys       []string
 
 	PriorityValueByName map[string]int
+	WPCValueByName      map[string]int
+	K8sPCValueByName    map[string]int
 	AdmittedAtStartWFs  []*ParsedWorkload
 	UnadmittedWFs       []*ParsedWorkload
 	T0Epoch             *float64

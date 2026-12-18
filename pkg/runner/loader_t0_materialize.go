@@ -27,6 +27,7 @@ import (
 func buildT0ResubmitItem(
 	cand *admittedInitialCandidate,
 	cIdx int,
+	nextSeq *int,
 	lqName, admitISO string,
 	execIndex *schema.ExecutionTimeIndex,
 	opts initialBuildOptions,
@@ -46,6 +47,11 @@ func buildT0ResubmitItem(
 	if cand.CreationEpoch != nil {
 		creEp = *cand.CreationEpoch
 	}
+	seq := 100000 + cIdx
+	if nextSeq != nil {
+		seq = *nextSeq
+		*nextSeq++
+	}
 	sw := buildScheduledWorkflowItem(buildScheduledWorkflowParams{
 		RawObj:                       cand.RawObj,
 		Kind:                         cand.Kind,
@@ -57,7 +63,7 @@ func buildT0ResubmitItem(
 		EventTimestamp:               admitISO,
 		RawOffsetSec:                 0.0,
 		RawOffsetFromT0Sec:           0.0,
-		Seq:                          100000 + cIdx,
+		Seq:                          seq,
 		RawDurationSec:               rawDurFull,
 		IndexedFromExecutionTime:     foundIdx,
 		CreationEpoch:                creEp,
@@ -237,6 +243,7 @@ func materializeInitialWorkloadsForCandidate(
 	cand *admittedInitialCandidate,
 	candPods []schema.InitialPodEntry,
 	cIdx int,
+	nextResubSeq *int,
 	lqName, cqName string,
 	pi *parsedInfra,
 	usedWLNamesByNS map[string]map[string]bool,
@@ -254,7 +261,7 @@ func materializeInitialWorkloadsForCandidate(
 		if replicas > 1 {
 			var repResubs []ScheduledWorkflow
 			if resubmitItem != nil {
-				repResubs = expandLeaderWorkerSetScheduledItems(*resubmitItem, cand.RawObj, nil)
+				repResubs = expandLeaderWorkerSetScheduledItems(*resubmitItem, cand.RawObj, nextResubSeq)
 			}
 			podsByReplica := make([][]schema.InitialPodEntry, replicas)
 			var unassigned []schema.InitialPodEntry
@@ -285,10 +292,34 @@ func materializeInitialWorkloadsForCandidate(
 				}
 			}
 			if len(unassigned) > 0 {
-				perRep := max(1, (len(unassigned)+replicas-1)/replicas)
-				for idx, pt := range unassigned {
-					gi := min(replicas-1, idx/perRep)
-					podsByReplica[gi] = append(podsByReplica[gi], pt)
+				// Balance unassigned/synthesized pods per PodSet across replicas while accounting
+				// for pods already assigned to each replica on partial scrapes. This prevents
+				// leader/worker PodSet grouping from putting all leaders on r0 and all workers on r1.
+				podSetKey := func(pt schema.InitialPodEntry) string {
+					if ps := asString(pt.Payload["podSetName"]); ps != "" {
+						return "ps:" + ps
+					}
+					return "prof:" + canonicalResourceProfile(extractPodResourceRequests(pt.Payload))
+				}
+				countsByReplicaAndPS := make([]map[string]int, replicas)
+				for rIdx := 0; rIdx < replicas; rIdx++ {
+					countsByReplicaAndPS[rIdx] = map[string]int{}
+					for _, existing := range podsByReplica[rIdx] {
+						countsByReplicaAndPS[rIdx][podSetKey(existing)]++
+					}
+				}
+				for _, pt := range unassigned {
+					pk := podSetKey(pt)
+					bestIdx := 0
+					for rIdx := 1; rIdx < replicas; rIdx++ {
+						cR := countsByReplicaAndPS[rIdx][pk]
+						cB := countsByReplicaAndPS[bestIdx][pk]
+						if cR < cB || (cR == cB && len(podsByReplica[rIdx]) < len(podsByReplica[bestIdx])) {
+							bestIdx = rIdx
+						}
+					}
+					podsByReplica[bestIdx] = append(podsByReplica[bestIdx], pt)
+					countsByReplicaAndPS[bestIdx][pk]++
 				}
 			}
 
@@ -297,17 +328,57 @@ func materializeInitialWorkloadsForCandidate(
 				if len(podsByReplica[rIdx]) == 0 {
 					continue
 				}
+				repSuffix := fmt.Sprintf("-r%d", rIdx)
 				repCand := *cand
-				repCand.Name = fmt.Sprintf("%s-r%d", cand.Name, rIdx)
+				repCand.Name = cand.Name + repSuffix
+				// Scope MultiKueue linking identifiers per replica so matchInitialLinks links each
+				// replica 1-to-1 instead of cross-merging all replicas onto identical parent keys.
+				if repCand.ScrapedWorkloadName != "" {
+					repCand.ScrapedWorkloadName += repSuffix
+				}
+				if repCand.PrebuiltWorkloadName != "" {
+					repCand.PrebuiltWorkloadName += repSuffix
+				}
+				if repCand.MultiKueueOriginUID != "" {
+					repCand.MultiKueueOriginUID += repSuffix
+				}
+				if cand.ExecInfo != nil {
+					repExec := *cand.ExecInfo
+					if repExec.WorkloadName != "" {
+						repExec.WorkloadName += repSuffix
+					}
+					if repExec.PrebuiltWorkloadName != "" {
+						repExec.PrebuiltWorkloadName += repSuffix
+					}
+					if repExec.MultiKueueOriginUID != "" {
+						repExec.MultiKueueOriginUID += repSuffix
+					}
+					repCand.ExecInfo = &repExec
+				}
 				repRaw := deepCopyMap(cand.RawObj)
 				if rSpec := ensureMap(repRaw, "spec"); rSpec != nil {
 					rSpec["replicas"] = 1
 				}
 				if rMeta := ensureMap(repRaw, "metadata"); rMeta != nil {
-					rMeta["name"] = repCand.Name
+					// Keep metadata.name as the original LWS owner name here; RawParentManifest
+					// applies formatLWSReplicaName after sanitization so long names hash identically
+					// to expandLeaderWorkerSetScheduledItems without prefix-truncation collisions.
+					rMeta["name"] = cand.Name
 					rLbls := ensureMap(rMeta, "labels")
 					rLbls["leaderworkerset.sigs.k8s.io/name"] = cand.Name
 					rLbls["leaderworkerset.sigs.k8s.io/group-index"] = strconv.Itoa(rIdx)
+					for _, mkKey := range []string{"kueue.x-k8s.io/multikueue-origin-uid", "kueue.x-k8s.io/prebuilt-workload-name"} {
+						if v := asString(rLbls[mkKey]); v != "" {
+							rLbls[mkKey] = v + repSuffix
+						}
+					}
+					if rAnns := asMap(rMeta["annotations"]); rAnns != nil {
+						for _, mkKey := range []string{"kueue.x-k8s.io/multikueue-origin-uid", "kueue.x-k8s.io/prebuilt-workload-name", "kueue.x-k8s.io/workload"} {
+							if v := asString(rAnns[mkKey]); v != "" {
+								rAnns[mkKey] = v + repSuffix
+							}
+						}
+					}
 				}
 				repCand.RawObj = repRaw
 				var repResubPtr *ScheduledWorkflow
@@ -552,6 +623,19 @@ func materializeInitialWorkloadChunks(
 				PreserveMultiKueue:       true,
 				LocalQueueName:           cand.LocalQueueName,
 			})
+			if rawParentDoc != nil && cand.Kind == "LeaderWorkerSet" {
+				if rLbls := asMap(asMap(cand.RawObj["metadata"])["labels"]); rLbls != nil {
+					origLWS := asString(rLbls["leaderworkerset.sigs.k8s.io/name"])
+					rawGI := asString(rLbls["leaderworkerset.sigs.k8s.io/group-index"])
+					if origLWS != "" && rawGI != "" {
+						if gi, giErr := strconv.Atoi(rawGI); giErr == nil && cand.Name == fmt.Sprintf("%s-r%d", origLWS, gi) {
+							pMeta := ensureMap(rawParentDoc, "metadata")
+							pAnn := ensureMap(pMeta, "annotations")
+							pMeta["name"] = formatLWSReplicaName(origLWS, asString(pMeta["name"]), gi, maxWorkflowNameLen(rawParentDoc, "JobSet"), pAnn)
+						}
+					}
+				}
+			}
 		}
 
 		ei := cand.ExecInfo

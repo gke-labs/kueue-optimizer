@@ -255,6 +255,9 @@ func (c *ChamberClient) triggerReconnect(ctx context.Context) error {
 	}
 	c.reconnectMu.Lock()
 	defer c.reconnectMu.Unlock()
+	if c.closed.Load() {
+		return nil
+	}
 	return c.reconnectFn(ctx)
 }
 

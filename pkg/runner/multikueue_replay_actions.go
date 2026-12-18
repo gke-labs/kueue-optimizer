@@ -217,7 +217,7 @@ func (s *multiKueueReplaySession) executeInfraEvent(ctx context.Context, key str
 }
 
 func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string, delEv ScheduledWorkflowDeletion, wallElapsed float64, pendingCreateNames map[string]bool) error {
-	if delEv.InitialWorkloadName == "" {
+	if delEv.InitialWorkloadName == "" && len(delEv.InitialWorkloadNames) == 0 {
 		incKey := OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: delEv.Name, IncarnationIndex: delEv.IncarnationIndex}
 		if s.skippedOfflineKeys[key][incKey] {
 			delete(s.skippedOfflineKeys[key], incKey)
@@ -254,17 +254,31 @@ func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string,
 	}
 
 	client := s.chambers[key].ChamberClient()
-	if delEv.InitialWorkloadName != "" {
-		synthKey := [2]string{delEv.Namespace, delEv.InitialWorkloadName}
-		sibSynthKeys := s.initialWLSiblingsByKey[key][synthKey]
-		if len(sibSynthKeys) == 0 {
-			sibSynthKeys = [][2]string{synthKey}
+	initNames := delEv.InitialWorkloadNames
+	if len(initNames) == 0 && delEv.InitialWorkloadName != "" {
+		initNames = []string{delEv.InitialWorkloadName}
+	}
+	if len(initNames) > 0 {
+		seenSynth := make(map[[2]string]bool, len(initNames))
+		var sibSynthKeys [][2]string
+		addSynth := func(sk [2]string) {
+			if sk[1] == "" || seenSynth[sk] {
+				return
+			}
+			seenSynth[sk] = true
+			sibSynthKeys = append(sibSynthKeys, sk)
 		}
-		liveKey := s.resolveInitWLKey(key, synthKey)
+		for _, initWLName := range initNames {
+			sk := [2]string{delEv.Namespace, initWLName}
+			addSynth(sk)
+			for _, sib := range s.initialWLSiblingsByKey[key][sk] {
+				addSynth(sib)
+			}
+		}
 		prog := s.progress[key]
-		keysToRemove := map[[2]string]bool{synthKey: true, liveKey: true}
+		keysToRemove := make(map[[2]string]bool, len(sibSynthKeys)*2)
 		var liveKeysToDelete [][2]string
-		seenLive := make(map[[2]string]bool)
+		seenLive := make(map[[2]string]bool, len(sibSynthKeys))
 		for _, sk := range sibSynthKeys {
 			lk := s.resolveInitWLKey(key, sk)
 			for _, wlK := range [][2]string{lk, sk} {
@@ -282,33 +296,45 @@ func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string,
 			}
 		}
 
-		var parentInfo *[2]string
+		type parentDeleteTarget struct {
+			kind   string
+			name   string
+			apiVer string
+		}
+		var parentTargets []parentDeleteTarget
 		if key == ManagementClusterKey {
+			seenParent := make(map[[2]string]bool)
 			for _, sk := range sibSynthKeys {
-				if pi, ok := s.mgrT0ParentBySynthetic[sk]; ok {
-					cp := pi
-					parentInfo = &cp
-					break
+				if pi, ok := s.mgrT0ParentBySynthetic[sk]; ok && !seenParent[pi] {
+					seenParent[pi] = true
+					pAPIVer := ""
+					if iwl, ok := s.initialWLByKey[key][sk]; ok && iwl.RawParentManifest != nil {
+						pAPIVer = asString(iwl.RawParentManifest["apiVersion"])
+					}
+					parentTargets = append(parentTargets, parentDeleteTarget{
+						kind:   pi[0],
+						name:   pi[1],
+						apiVer: pAPIVer,
+					})
 				}
 			}
 		}
-		if parentInfo != nil {
-			parentKind, parentName := parentInfo[0], parentInfo[1]
-			parentAPIVer := ""
-			if iwlPrimary, ok := s.initialWLByKey[key][synthKey]; ok && iwlPrimary.RawParentManifest != nil {
-				parentAPIVer = asString(iwlPrimary.RawParentManifest["apiVersion"])
+		if len(parentTargets) > 0 {
+			for _, pt := range parentTargets {
+				hasFutureParent := pendingCreateNames[pt.name] || hasFutureSameNameCreate(s.createHeaps[key].Items(), delEv.Namespace, pt.name)
+				pDelEv := delEv
+				pDelEv.ObjectKind = pt.kind
+				pDelEv.ManifestKind = pt.kind
+				pDelEv.ManifestAPIVersion = pt.apiVer
+				pDelEv.AppliedName = pt.name
+				pDelEv.Name = pt.name
+				if err := DeleteWorkflowAndChildren(ctx, client, pDelEv, delEv.DeleteReason == "before_recreate" || hasFutureParent); err != nil {
+					return err
+				}
 			}
-			hasFutureParent := pendingCreateNames[parentName] || hasFutureSameNameCreate(s.createHeaps[key].Items(), delEv.Namespace, parentName)
-			pDelEv := delEv
-			pDelEv.ObjectKind = parentKind
-			pDelEv.ManifestKind = parentKind
-			pDelEv.ManifestAPIVersion = parentAPIVer
-			pDelEv.AppliedName = parentName
-			pDelEv.Name = parentName
-			if err := DeleteWorkflowAndChildren(ctx, client, pDelEv, delEv.DeleteReason == "before_recreate" || hasFutureParent); err != nil {
-				return err
+			for _, lk := range liveKeysToDelete {
+				_ = client.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "Workload", lk[0], lk[1], true)
 			}
-			_ = client.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "Workload", liveKey[0], liveKey[1], true)
 		} else {
 			for _, sk := range sibSynthKeys {
 				if iwl, ok := s.initialWLByKey[key][sk]; ok {
@@ -328,8 +354,12 @@ func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string,
 			}
 		}
 		s.activeInitialWLs[key] = keptInit
-		if s.out != nil {
-			fmt.Fprintf(s.out, "  - [t=%.2fs wall / %s] Deleted t0 initial Workload '%s/%s'\n", wallElapsed, key, liveKey[0], liveKey[1])
+		if s.out != nil && len(liveKeysToDelete) > 0 {
+			extraSuffix := ""
+			if len(liveKeysToDelete) > 1 {
+				extraSuffix = fmt.Sprintf(" (+%d replica/chunk(s))", len(liveKeysToDelete)-1)
+			}
+			fmt.Fprintf(s.out, "  - [t=%.2fs wall / %s] Deleted t0 initial Workload '%s/%s'%s\n", wallElapsed, key, liveKeysToDelete[0][0], liveKeysToDelete[0][1], extraSuffix)
 		}
 		return nil
 	}

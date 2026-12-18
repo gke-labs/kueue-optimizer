@@ -155,6 +155,14 @@ type pendingDeploymentUpdate struct {
 	event DeploymentUpdateEvent
 }
 
+type priorityValueMaps struct {
+	wpc               map[string]int
+	k8sPC             map[string]int
+	combined          map[string]int
+	globalDefaultName string
+	globalDefaultVal  int
+}
+
 func parseWorkflows(
 	workflowEvents []map[string]any,
 	wpcByName map[string]map[string]any,
@@ -163,21 +171,39 @@ func parseWorkflows(
 	t0Epoch *float64,
 	kueueConfig map[string]any,
 	namespacesByName map[string]map[string]any,
-) (map[string]int, []*ParsedWorkload, []*ParsedWorkload, map[string]float64, []DeploymentUpdateEvent, error) {
-	priorityValueByName := make(map[string]int, len(wpcByName)+len(k8sPCByName))
-	for pcName, pcObj := range k8sPCByName {
+) (priorityValueMaps, []*ParsedWorkload, []*ParsedWorkload, map[string]float64, []DeploymentUpdateEvent, error) {
+	prioMaps := priorityValueMaps{
+		wpc:      make(map[string]int, len(wpcByName)),
+		k8sPC:    make(map[string]int, len(k8sPCByName)),
+		combined: make(map[string]int, len(wpcByName)+len(k8sPCByName)),
+	}
+	k8sPCNames := make([]string, 0, len(k8sPCByName))
+	for pcName := range k8sPCByName {
+		k8sPCNames = append(k8sPCNames, pcName)
+	}
+	slices.Sort(k8sPCNames)
+	for _, pcName := range k8sPCNames {
+		pcObj := k8sPCByName[pcName]
 		v := 0
 		if n, ok := schema.AsInt(pcObj["value"]); ok {
 			v = n
 		}
-		priorityValueByName[pcName] = v
+		prioMaps.k8sPC[pcName] = v
+		prioMaps.combined[pcName] = v
+		if prioMaps.globalDefaultName == "" {
+			if gd, ok := schema.AsBool(pcObj["globalDefault"]); ok && gd {
+				prioMaps.globalDefaultName = pcName
+				prioMaps.globalDefaultVal = v
+			}
+		}
 	}
 	for wpcName, wpcObj := range wpcByName {
 		v := 0
 		if n, ok := schema.AsInt(wpcObj["value"]); ok {
 			v = n
 		}
-		priorityValueByName[wpcName] = v
+		prioMaps.wpc[wpcName] = v
+		prioMaps.combined[wpcName] = v
 	}
 
 	manageJobsWithoutQueueName := isManageJobsWithoutQueueName(kueueConfig)
@@ -185,7 +211,7 @@ func parseWorkflows(
 	knownParents := schema.CollectKnownParentWorkflows(workflowEvents, "")
 	earliestAdmitByNS, err := schema.CollectNotAdmittedWorkflowAdmitEpochs(workflowEvents, knownParents, "", false)
 	if err != nil {
-		return nil, nil, nil, nil, nil, err
+		return priorityValueMaps{}, nil, nil, nil, nil, err
 	}
 
 	state := newWorkflowParseState()
@@ -353,7 +379,7 @@ func parseWorkflows(
 		if lqName == "" {
 			lqName = "<none>"
 		}
-		pcName, pcVal := extractWorkflowPriority(obj, labels, annotations, priorityValueByName, kind)
+		pcName, pcVal := extractWorkflowPriority(obj, labels, annotations, prioMaps, kind)
 		podSetShapes := schema.ExtractWorkflowPodSetShapes(obj, kind)
 		totalPods, totalReqs, perPodReqs := schema.SummarizePodSetShapes(podSetShapes)
 		desiredReplicas, readyReplicas, perPodReqs := extractReplicaCounts(obj, pl, kind, perPodReqs)
@@ -365,7 +391,7 @@ func parseWorkflows(
 				lqName, pcName, pcVal, totalPods, totalReqs, perPodReqs, podSetShapes,
 				annotations, labels, annDur, wfTrueDur, wfMult, fallbackDur,
 			); err != nil {
-				return nil, nil, nil, nil, nil, err
+				return priorityValueMaps{}, nil, nil, nil, nil, err
 			}
 			continue
 		}
@@ -414,7 +440,7 @@ func parseWorkflows(
 			desiredReplicas:  desiredReplicas,
 		})
 		if err != nil {
-			return nil, nil, nil, nil, nil, err
+			return priorityValueMaps{}, nil, nil, nil, nil, err
 		}
 		state.activeParsedByKey[wfKey] = parsedWF
 		if kind == "Deployment" && desiredReplicas != nil {
@@ -441,5 +467,5 @@ func parseWorkflows(
 		}
 	}
 
-	return priorityValueByName, admittedAtStart, unadmitted, earliestAdmitByNS, depUpdateEvents, nil
+	return prioMaps, admittedAtStart, unadmitted, earliestAdmitByNS, depUpdateEvents, nil
 }

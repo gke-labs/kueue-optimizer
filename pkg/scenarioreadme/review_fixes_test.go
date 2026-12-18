@@ -559,4 +559,152 @@ func TestKubernetesPriorityClassValueResolvedInReadme(t *testing.T) {
 	if len(a.UnadmittedWFs) != 1 || a.UnadmittedWFs[0].PriorityValue != 750 {
 		t.Fatalf("UnadmittedWFs[0].PriorityValue = %+v, want 750", a.UnadmittedWFs)
 	}
+	md, err := GenerateReadmeForScenario(scDir)
+	if err != nil {
+		t.Fatalf("GenerateReadmeForScenario(k8s-pc-only): %v", err)
+	}
+	if strings.Contains(md, "all workloads run at default priority") {
+		t.Errorf("Section 5.2 contradicted Section 7.1 when K8s PriorityClass is defined:\n%s", md)
+	}
+	for _, want := range []string{"**1** `PriorityClass`(es)", "`k8s-gold`", "**`750`**"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("K8s PriorityClass README missing %q", want)
+		}
+	}
+}
+
+func TestPass4SeparateWPCAndK8sPriorityClassCollisionAndGlobalDefault(t *testing.T) {
+	t0 := "2026-08-01T00:00:00Z"
+	scDir := filepath.Join(t.TempDir(), "prio-sep")
+	if err := os.MkdirAll(scDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeJSONL(t, filepath.Join(scDir, "infra.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "payload": makeTestNode("n-0", "8", "32Gi", "110", nil, nil)},
+		// Same name "gold" across WPC (100) and K8s PriorityClass (900), plus k8s-only (500) and globalDefault (50).
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "WorkloadPriorityClass",
+			"metadata":   map[string]any{"name": "gold"},
+			"value":      100,
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "scheduling.k8s.io/v1",
+			"kind":       "PriorityClass",
+			"metadata":   map[string]any{"name": "gold"},
+			"value":      900,
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "scheduling.k8s.io/v1",
+			"kind":       "PriorityClass",
+			"metadata":   map[string]any{"name": "k8s-only"},
+			"value":      500,
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion":    "scheduling.k8s.io/v1",
+			"kind":          "PriorityClass",
+			"metadata":      map[string]any{"name": "cluster-default"},
+			"value":         50,
+			"globalDefault": true,
+		}},
+	})
+
+	// 1. Job referencing WPC "gold" -> must resolve to 100 (NOT 900).
+	jWPC := makeTestJob("j-wpc-gold", "team-a", "lq", "1", "2Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "30"})
+	jWPC["metadata"].(map[string]any)["labels"].(map[string]any)["kueue.x-k8s.io/priority-class"] = "gold"
+
+	// 2. Job referencing K8s PriorityClass "gold" -> must resolve to 900 (NOT 100).
+	jK8s := makeTestJob("j-k8s-gold", "team-a", "lq", "1", "2Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "30"})
+	jK8s["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["priorityClassName"] = "gold"
+
+	// 3. Job referencing WPC "k8s-only" (does NOT exist as WPC, only as K8s PriorityClass) -> must NOT cross-lookup (value=0).
+	jCross := makeTestJob("j-cross", "team-a", "lq", "1", "2Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "30"})
+	jCross["metadata"].(map[string]any)["labels"].(map[string]any)["kueue.x-k8s.io/priority-class"] = "k8s-only"
+
+	// 4. Job with no explicit priority -> must inherit K8s globalDefault "cluster-default" (value=50).
+	jDef := makeTestJob("j-default", "team-a", "lq", "1", "2Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "30"})
+
+	// 5. JobSet with a zero-replica first replicatedJob (priorityClassName=k8s-only) and active second replicatedJob (priorityClassName=gold).
+	jsZero := map[string]any{
+		"apiVersion": "jobset.x-k8s.io/v1alpha2",
+		"kind":       "JobSet",
+		"metadata": map[string]any{
+			"name":        "js-zero-tpl",
+			"namespace":   "team-a",
+			"labels":      map[string]any{"kueue.x-k8s.io/queue-name": "lq"},
+			"annotations": map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "30"},
+		},
+		"spec": map[string]any{
+			"replicatedJobs": []any{
+				map[string]any{
+					"name":     "disabled",
+					"replicas": 0,
+					"template": map[string]any{"spec": map[string]any{"parallelism": 1, "template": map[string]any{"spec": map[string]any{
+						"priorityClassName": "k8s-only",
+						"containers":        []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}},
+					}}}},
+				},
+				map[string]any{
+					"name":     "active",
+					"replicas": 1,
+					"template": map[string]any{"spec": map[string]any{"parallelism": 1, "template": map[string]any{"spec": map[string]any{
+						"priorityClassName": "gold",
+						"containers":        []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}},
+					}}}},
+				},
+			},
+		},
+	}
+
+	writeJSONL(t, filepath.Join(scDir, "workflows.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Job", "name": "j-wpc-gold", "namespace": "team-a", "localQueueName": "lq", "object": jWPC}},
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Job", "name": "j-k8s-gold", "namespace": "team-a", "localQueueName": "lq", "object": jK8s}},
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Job", "name": "j-cross", "namespace": "team-a", "localQueueName": "lq", "object": jCross}},
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Job", "name": "j-default", "namespace": "team-a", "localQueueName": "lq", "object": jDef}},
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "JobSet", "name": "js-zero-tpl", "namespace": "team-a", "localQueueName": "lq", "object": jsZero}},
+	})
+	writeJSONL(t, filepath.Join(scDir, "execution-time.json"), nil)
+
+	a, err := AnalyzeScenario(scDir)
+	if err != nil {
+		t.Fatalf("AnalyzeScenario: %v", err)
+	}
+	if len(a.K8sPCByName) != 3 || len(a.WPCByName) != 1 {
+		t.Fatalf("expected K8sPCByName=3 WPCByName=1, got %d / %d", len(a.K8sPCByName), len(a.WPCByName))
+	}
+	byName := map[string]*ParsedWorkload{}
+	for _, w := range a.UnadmittedWFs {
+		byName[w.Name] = w
+	}
+	if byName["j-wpc-gold"].PriorityValue != 100 {
+		t.Errorf("WPC gold resolved to %d, want 100", byName["j-wpc-gold"].PriorityValue)
+	}
+	if byName["j-k8s-gold"].PriorityValue != 900 {
+		t.Errorf("K8s PriorityClass gold resolved to %d, want 900", byName["j-k8s-gold"].PriorityValue)
+	}
+	if byName["j-cross"].PriorityValue != 0 {
+		t.Errorf("cross-kind WPC reference to K8s-only PC resolved to %d, want 0", byName["j-cross"].PriorityValue)
+	}
+	if byName["j-default"].PriorityClass != "cluster-default" || byName["j-default"].PriorityValue != 50 {
+		t.Errorf("globalDefault K8s PC not applied: got (%q, %d), want (cluster-default, 50)", byName["j-default"].PriorityClass, byName["j-default"].PriorityValue)
+	}
+	if byName["js-zero-tpl"].PriorityClass != "gold" || byName["js-zero-tpl"].PriorityValue != 900 {
+		t.Errorf("JobSet should skip replicas=0 template and pick active gold (900), got (%q, %d)", byName["js-zero-tpl"].PriorityClass, byName["js-zero-tpl"].PriorityValue)
+	}
+
+	md, err := GenerateReadmeForScenario(scDir)
+	if err != nil {
+		t.Fatalf("GenerateReadmeForScenario: %v", err)
+	}
+	for _, want := range []string{
+		"**1** `WorkloadPriorityClass`(es) · **3** `PriorityClass`(es)",
+		"#### Kubernetes Priority Classes (`PriorityClass`)",
+		"`globalDefault: true`",
+		"`gold` | `900`",
+		"`gold` | `100`",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("rendered README missing %q", want)
+		}
+	}
 }

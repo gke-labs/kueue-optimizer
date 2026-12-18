@@ -311,6 +311,46 @@ func TranslateUnsupportedWorkflowToJobSet(
 	return jsDoc
 }
 
+// formatLWSReplicaName produces a deterministic, collision-free JobSet metadata.name for
+// replica rIdx of a multi-replica LeaderWorkerSet. Whenever the base name was already
+// truncated by normalizeWorkflowName (original-name != "" && baseName != origOwner), or
+// baseName + "-r<idx>" exceeds maxLen or lacks a leading ASCII letter, a 6-hex SHA-256 hash
+// of origOwner is embedded before the "-r<idx>" suffix so long or pre-truncated LWS names
+// never collide across replicas or distinct LWS owners.
+func formatLWSReplicaName(origOwner, baseName string, rIdx, maxLen int, repAnn map[string]any) string {
+	if baseName == "" {
+		baseName = origOwner
+	}
+	suffix := fmt.Sprintf("-r%d", rIdx)
+	repName := baseName + suffix
+	preTruncated := repAnn != nil && asString(repAnn["kueue-optimizer.gke.io/original-name"]) != "" && origOwner != "" && baseName != origOwner
+	if preTruncated || len(repName) > maxLen || len(repName) == 0 || !isASCIIAlpha(repName[0]) {
+		if repAnn != nil && asString(repAnn["kueue-optimizer.gke.io/original-name"]) == "" && origOwner != "" {
+			repAnn["kueue-optimizer.gke.io/original-name"] = origOwner
+		}
+		sum := sha256.Sum256([]byte(origOwner))
+		hashTag := hex.EncodeToString(sum[:])[:6]
+		baseClean := baseName
+		if strings.HasPrefix(baseClean, "w-") {
+			baseClean = baseClean[2:]
+		}
+		// Format: w-<truncated>-<hash6>-r<idx> (or w-<hash6>-r<idx> if maxLen is very tight).
+		overhead := 2 + 1 + len(hashTag) + len(suffix)
+		prefixBudget := maxLen - overhead
+		if prefixBudget >= 1 {
+			trimmed := schema.SanitizeK8sName(baseClean, prefixBudget)
+			repName = fmt.Sprintf("w-%s-%s%s", trimmed, hashTag, suffix)
+		} else {
+			hashBudget := max(1, maxLen-2-len(suffix))
+			if hashBudget > len(hashTag) {
+				hashBudget = len(hashTag)
+			}
+			repName = fmt.Sprintf("w-%s%s", hashTag[:hashBudget], suffix)
+		}
+	}
+	return repName
+}
+
 // expandLeaderWorkerSetScheduledItems splits a translated multi-replica LeaderWorkerSet
 // (replicas > 1) into independent per-replica JobSets (each replicas=1, size=S) so Kueue
 // admits and preempts each LWS replica as an independent Workload, matching upstream Kueue LWS semantics.
@@ -373,42 +413,10 @@ func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string
 		repLabels := ensureMap(repMeta, "labels")
 		repAnn := ensureMap(repMeta, "annotations")
 		baseName := asString(repMeta["name"])
-		if baseName == "" {
-			baseName = origOwner
-		}
 		repLabels["leaderworkerset.sigs.k8s.io/name"] = origOwner
 		repLabels["leaderworkerset.sigs.k8s.io/group-index"] = fmt.Sprintf("%d", rIdx)
 		maxLen := maxWorkflowNameLen(repManifest, "JobSet")
-		suffix := fmt.Sprintf("-r%d", rIdx)
-		repName := baseName + suffix
-		if len(repName) > maxLen || !isASCIIAlpha(repName[0]) {
-			if asString(repAnn["kueue-optimizer.gke.io/original-name"]) == "" {
-				repAnn["kueue-optimizer.gke.io/original-name"] = origOwner
-			}
-			// Preserve the per-replica suffix and add a deterministic owner hash so long LWS names
-			// (> maxLen - len(suffix)) never collide onto identical metadata.name values.
-			sum := sha256.Sum256([]byte(origOwner))
-			hashTag := hex.EncodeToString(sum[:])[:6]
-			baseClean := baseName
-			if strings.HasPrefix(baseClean, "w-") {
-				baseClean = baseClean[2:]
-			}
-			// Format: w-<truncated>-<hash6>-r<idx> (or w-<hash6>-r<idx> if maxLen is very tight).
-			overhead := 2 + 1 + len(hashTag) + len(suffix)
-			prefixBudget := maxLen - overhead
-			if prefixBudget >= 1 {
-				trimmed := schema.SanitizeK8sName(baseClean, prefixBudget)
-				repName = fmt.Sprintf("w-%s-%s%s", trimmed, hashTag, suffix)
-			} else {
-				// Extremely tight budget: fall back to w-<hashPrefix>-r<idx> fitting maxLen.
-				hashBudget := max(1, maxLen-2-len(suffix))
-				if hashBudget > len(hashTag) {
-					hashBudget = len(hashTag)
-				}
-				repName = fmt.Sprintf("w-%s%s", hashTag[:hashBudget], suffix)
-			}
-		}
-		repMeta["name"] = repName
+		repMeta["name"] = formatLWSReplicaName(origOwner, baseName, rIdx, maxLen, repAnn)
 		cp.CanonicalOwnerName = origOwner
 		cp.Name = fmt.Sprintf("%s-r%d", origOwner, rIdx)
 		cp.Manifest = repManifest

@@ -134,15 +134,21 @@ func applyMissingDurationPolicy(
 	tierLQ := map[schema.NamespaceNameKey][]float64{}
 	var globalDurs []float64
 	seenSWExecKeys := map[schema.OwnerKindNameKey]bool{}
+	seenLWSIncarnations := map[OwnerKey]bool{}
 
 	for i := range scheduledWorkflows {
 		sw := &scheduledWorkflows[i]
 		if sw.IndexedFromExecutionTime && sw.ExecutionDurationSec > 0 {
 			ownerKey := schema.OwnerKindNameKey{Namespace: sw.Namespace, Kind: sw.ObjectKind, Name: sw.OwnerName()}
-			// Expanded multi-replica LeaderWorkerSet items share one canonical execution-time
-			// entry; record the owner once so median imputation is not skewed by replica count.
-			if sw.CanonicalOwnerName != "" && seenSWExecKeys[ownerKey] {
-				continue
+			// Expanded multi-replica LeaderWorkerSet items of the same incarnation share one
+			// canonical execution-time entry; deduplicate per (Namespace, Kind, OwnerName, IncarnationIndex)
+			// so replica count does not skew median imputation while distinct incarnations are preserved.
+			if sw.CanonicalOwnerName != "" {
+				lwsIncKey := OwnerKey{Namespace: sw.Namespace, Kind: sw.ObjectKind, Name: sw.OwnerName(), IncarnationIndex: sw.IncarnationIndex}
+				if seenLWSIncarnations[lwsIncKey] {
+					continue
+				}
+				seenLWSIncarnations[lwsIncKey] = true
 			}
 			sig := wfShapeSig(sw)
 			ek := exactShapeKey{Namespace: sw.Namespace, LQ: sw.LocalQueueName, Kind: sw.ObjectKind, PodCount: sw.PodCount, ShapeSig: sig}

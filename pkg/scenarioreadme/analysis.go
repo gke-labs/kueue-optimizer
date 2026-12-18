@@ -369,7 +369,7 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 
 	infra := parseInfraEvents(infraEvents, t0Epoch, 1.0)
 	nodesInfo := classifyNodes(infra.nodesByName, infra.nodeOrder)
-	priorityValueByName, admittedAtStart, unadmitted, earliestAdmitByNS, depUpdateEvents, err := parseWorkflows(
+	prioMaps, admittedAtStart, unadmitted, earliestAdmitByNS, depUpdateEvents, err := parseWorkflows(
 		workflowEvents, infra.wpcByName, infra.k8sPCByName, execIndex, t0Epoch, infra.kueueConfiguration, infra.namespacesByName,
 	)
 	if err != nil {
@@ -448,6 +448,7 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 		TopologiesByName:             infra.topologiesByName,
 		FlavorsByName:                infra.flavorsByName,
 		WPCByName:                    infra.wpcByName,
+		K8sPCByName:                  infra.k8sPCByName,
 		CohortsByName:                infra.cohortsByName,
 		CQsByName:                    infra.cqsByName,
 		LQsByKey:                     infra.lqsByKey,
@@ -463,7 +464,9 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 		AccelResources:               nodesInfo.accelResources,
 		PrimaryAccelResource:         primaryAccel,
 		OrderedResKeys:               nodesInfo.orderedResKeys,
-		PriorityValueByName:          priorityValueByName,
+		PriorityValueByName:          prioMaps.combined,
+		WPCValueByName:               prioMaps.wpc,
+		K8sPCValueByName:             prioMaps.k8sPC,
 		AdmittedAtStartWFs:           admittedAtStart,
 		UnadmittedWFs:                unadmitted,
 		T0Epoch:                      t0Epoch,

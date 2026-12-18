@@ -270,6 +270,13 @@ func ReportCounterWithQueryEnd(
 			evalTimes = fullWinTimes
 		}
 	}
+	// When counterEnd extends past end to include the final Prometheus scrape flush, append
+	// counterEnd as a separate rolling-window evaluation slot instead of shifting t==end forward.
+	// Keeping t==end intact ensures a 30s run (span==windowSec) does not drop early [start, counterEnd-windowSec]
+	// completions while still capturing post-end flush completions in [max(start, counterEnd-windowSec), counterEnd].
+	if counterEnd > end+1e-6 && (len(evalTimes) == 0 || evalTimes[len(evalTimes)-1] < counterEnd-1e-6) {
+		evalTimes = append(evalTimes, counterEnd)
+	}
 
 	groupIncreases := make(map[string][]float64)
 	groupTotals := make(map[string]float64)
@@ -301,22 +308,14 @@ func ReportCounterWithQueryEnd(
 		curIdx := -1
 		prevIdx := -1
 		for idxT, t := range evalTimes {
-			// On the terminal evaluation slot (t == end), include counter increments flushed
-			// by the post-end Prometheus scrape up to counterEnd so short runs whose final
-			// completions land in (end, counterEnd] do not report 0.00 rolling stats next to
-			// a non-zero TOTAL_INC.
-			curCutoff := t
-			if idxT == len(evalTimes)-1 && counterEnd > curCutoff {
-				curCutoff = counterEnd
-			}
-			for curIdx+1 < nPts && boundedPts[curIdx+1].Timestamp <= curCutoff+1e-9 {
+			for curIdx+1 < nPts && boundedPts[curIdx+1].Timestamp <= t+1e-9 {
 				curIdx++
 			}
 			curVal := baselineAtStart
 			if curIdx >= 0 {
 				curVal = boundedPts[curIdx].Value
 			}
-			prevT := curCutoff - windowSec
+			prevT := t - windowSec
 			prevVal := baselineAtStart
 			if prevT >= start-1e-9 {
 				for prevIdx+1 < nPts && boundedPts[prevIdx+1].Timestamp <= prevT+1e-9 {

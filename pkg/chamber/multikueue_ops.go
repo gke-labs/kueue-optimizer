@@ -417,13 +417,12 @@ func QueryMultiKueueStatus(ctx context.Context, federation *MultiKueueFederation
 		var snap ClusterStatusSnapshot
 		if lightweight {
 			snap = queryClusterStatusCore(ctx, federation.Manager, clusterStatusQuerySpec{
-				WorkloadNamespaces:      nsScope,
-				IncludeWorkloads:        true,
-				ScopeSingleNSWorkloads:  true,
-				PreloadedWorkloads:      opts.PreloadedManagerWorkloads,
-				FastFail:                opts.FastFail,
-				RequestTimeout:          opts.RequestTimeout,
-				ReachableUnlessFastFail: true,
+				WorkloadNamespaces:     nsScope,
+				IncludeWorkloads:       true,
+				ScopeSingleNSWorkloads: true,
+				PreloadedWorkloads:     opts.PreloadedManagerWorkloads,
+				FastFail:               opts.FastFail,
+				RequestTimeout:         opts.RequestTimeout,
 			})
 		} else {
 			snap = QueryClusterStatus(ctx, federation.Manager, QueryClusterStatusOptions{
@@ -468,14 +467,13 @@ func QueryMultiKueueStatus(ctx context.Context, federation *MultiKueueFederation
 					preWLs = opts.PreloadedWorkerWorkloads[ow.Spec.ClusterName]
 				}
 				wSnap = queryClusterStatusCore(ctx, ow.Manager, clusterStatusQuerySpec{
-					WorkloadNamespaces:      nsScope,
-					IncludeWorkloads:        opts.IncludeKueueWorkloads,
-					IncludePods:             true,
-					ScopeSingleNSWorkloads:  true,
-					PreloadedWorkloads:      preWLs,
-					FastFail:                opts.FastFail,
-					RequestTimeout:          opts.RequestTimeout,
-					ReachableUnlessFastFail: true,
+					WorkloadNamespaces:     nsScope,
+					IncludeWorkloads:       opts.IncludeKueueWorkloads,
+					IncludePods:            true,
+					ScopeSingleNSWorkloads: true,
+					PreloadedWorkloads:     preWLs,
+					FastFail:               opts.FastFail,
+					RequestTimeout:         opts.RequestTimeout,
 				})
 			} else {
 				wSnap = QueryClusterStatus(ctx, ow.Manager, QueryClusterStatusOptions{

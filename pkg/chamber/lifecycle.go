@@ -546,9 +546,12 @@ func (m *ChamberManager) HealthComponents() map[string]string {
 }
 
 // Close releases all port-forwards, HTTP keep-alive connections, and temporary directories.
-// Ordering is strictly: detach and close ChamberClient + stop SharedInformers FIRST so no
-// in-flight reconnectRoundTripper or APIRequest callback can dial a zombie port-forward once
-// the existing port-forwards are torn down under pfMu.
+// Ordering is two-phase:
+//  1. Immediately detach and close any active ChamberClient + stop SharedInformers before
+//     acquiring pfMu so in-flight reconnect callbacks waiting on or holding pfMu unblock promptly.
+//  2. Acquire pfMu -> mu (honoring lock hierarchy pfMu before mu) to tear down all port-forwards
+//     and also capture/close any ChamberClient, ClusterWatchCache, transport, or temp dirs that
+//     a concurrent EnsureKWOKConnection installed while phase 1 waited on pfMu.
 func (m *ChamberManager) Close() {
 	if m == nil {
 		return
@@ -560,13 +563,6 @@ func (m *ChamberManager) Close() {
 	m.chamberClient = nil
 	m.clientKubeconfigDigest = ""
 	m.kubeconfigDigest = ""
-	tr := m.httpTransport
-	m.httpTransport = nil
-	tmpDeploy := m.tmpDeployDir
-	tmpPKI := m.tmpPKIDir
-	m.tmpDeployDir = ""
-	m.tmpPKIDir = ""
-	m.pkiSource = ""
 	m.mu.Unlock()
 
 	if cc != nil {
@@ -583,8 +579,30 @@ func (m *ChamberManager) Close() {
 	m.promPFPort = 0
 	m.registryPF = nil
 	m.registryPFPort = 0
+
+	m.mu.Lock()
+	wc2 := m.watchCache
+	m.watchCache = nil
+	cc2 := m.chamberClient
+	m.chamberClient = nil
+	m.clientKubeconfigDigest = ""
+	m.kubeconfigDigest = ""
+	tr := m.httpTransport
+	m.httpTransport = nil
+	tmpDeploy := m.tmpDeployDir
+	tmpPKI := m.tmpPKIDir
+	m.tmpDeployDir = ""
+	m.tmpPKIDir = ""
+	m.pkiSource = ""
+	m.mu.Unlock()
 	m.pfMu.Unlock()
 
+	if cc2 != nil && cc2 != cc {
+		cc2.Close()
+	}
+	if wc2 != nil && wc2 != wc {
+		wc2.Stop()
+	}
 	if apiPF != nil {
 		apiPF.Close()
 	}

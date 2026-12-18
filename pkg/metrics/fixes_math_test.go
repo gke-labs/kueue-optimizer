@@ -929,3 +929,98 @@ func TestPass3MetricsFixes(t *testing.T) {
 		t.Fatalf("Section 5.2b exclusion counts mismatch: %+v (want preempted=1, notAdmitted=1)", exclSum)
 	}
 }
+
+func TestPass4MetricsFixes(t *testing.T) {
+	// 1. ReportCounterWithQueryEnd on 30s run (span == windowSec) with QueryEnd > End:
+	// early completion at t=102 must NOT be dropped by shifting t=130 to 135!
+	rows30s := ReportCounterWithQueryEnd([]Series{
+		{
+			Metric: map[string]string{"cluster_queue": "cq-a"},
+			Values: []SamplePair{
+				{Timestamp: 100.0, Value: "0"},
+				{Timestamp: 102.0, Value: "1"},
+				{Timestamp: 130.0, Value: "1"},
+				{Timestamp: 135.0, Value: "1"},
+			},
+		},
+	}, 100.0, 130.0, 135.0, 1.0, 30.0)
+	if len(rows30s) != 1 || rows30s[0].TotalInc != "1.00" || rows30s[0].P50 != "0.50" || rows30s[0].P99 != "0.99" || rows30s[0].Avg != "0.50" {
+		t.Fatalf("30s run dropped t=102 completion: got %+v, want TOTAL_INC=1.00 P50=0.50 P99=0.99 AVG=0.50", rows30s)
+	}
+
+	// 2. Jain's Fairness Index:
+	//   (a) resource=="pods" MUST fall back to kueue_pending_workloads even when
+	//       kueue_cluster_queue_resource_pending exists (upstream Kueue never emits resource="pods").
+	//   (b) Out-of-window kueue_cluster_queue_resource_pending (t=90 < start=100) must NOT suppress fallback.
+	//   (c) Partial-CQ resource_pending must fall back per-CQ for CQs lacking in-window resource_pending.
+	end := 200.0
+	_, fairness := ReportAggregatedQuotaUtilizationWithFairness(map[string][]Series{
+		"kueue_cluster_queue_nominal_quota": {
+			{Metric: map[string]string{"cluster_queue": "cq-1", "flavor": "f", "resource": "pods"}, Values: []SamplePair{{100, "10"}, {200, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-2", "flavor": "f", "resource": "pods"}, Values: []SamplePair{{100, "10"}, {200, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-1", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}, {200, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-3", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}, {200, "10"}}},
+		},
+		"kueue_cluster_queue_resource_usage": {
+			{Metric: map[string]string{"cluster_queue": "cq-1", "flavor": "f", "resource": "pods"}, Values: []SamplePair{{100, "10"}, {200, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-2", "flavor": "f", "resource": "pods"}, Values: []SamplePair{{100, "0"}, {200, "0"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-1", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}, {200, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-3", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "0"}, {200, "0"}}},
+		},
+		"kueue_pending_workloads": {
+			{Metric: map[string]string{"cluster_queue": "cq-2"}, Values: []SamplePair{{150, "3"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-3"}, Values: []SamplePair{{150, "2"}}},
+		},
+		"kueue_cluster_queue_resource_pending": {
+			// In-window cpu=0 for cq-2 (so pods still falls back to pending_workloads), and
+			// out-of-window sample at t=90 for cq-3 (so cq-3 falls back to pending_workloads for cpu).
+			{Metric: map[string]string{"cluster_queue": "cq-2", "resource": "cpu"}, Values: []SamplePair{{150, "0"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-3", "resource": "cpu"}, Values: []SamplePair{{90, "0"}}},
+		},
+	}, 100.0, &end)
+	gotFairByRes := map[string]ResourceFairness{}
+	for _, rf := range fairness.ByResource {
+		gotFairByRes[rf.Resource] = rf
+	}
+	if rf, ok := gotFairByRes["pods"]; !ok || rf.ActiveCQCount != 2 || math.Abs(rf.JainFairnessIndex-0.5) > 1e-6 {
+		t.Errorf("pods fairness broken when resource_pending exists: %+v", fairness.ByResource)
+	}
+	if rf, ok := gotFairByRes["cpu"]; !ok || rf.ActiveCQCount != 2 || math.Abs(rf.JainFairnessIndex-0.5) > 1e-6 {
+		t.Errorf("cpu fairness broken on out-of-window/partial resource_pending: %+v", fairness.ByResource)
+	}
+
+	// 3. Section 5.2b wait stats:
+	//   (a) Deactivated workload (Active=false) with latched Admitted=True + Evicted=True must be
+	//       skipped completely (NOT inflating ExcludedPreemptedCount).
+	//   (b) Preempted workload that subsequently Finished=True (e.g., timed out before re-admission)
+	//       with Admitted=False MUST count in ExcludedPreemptedCount.
+	inactive := false
+	wSnap := &k8sclient.TypedClusterSnapshot{
+		Workloads: []kueuev1beta2.Workload{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "wl-deactivated-latched-admitted", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(105, 0).UTC())},
+				Spec:       kueuev1beta2.WorkloadSpec{Active: &inactive},
+				Status: kueuev1beta2.WorkloadStatus{
+					Conditions: []metav1.Condition{
+						{Type: "Admitted", Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Unix(110, 0).UTC())},
+						{Type: "Evicted", Status: metav1.ConditionTrue, Reason: "Deactivated", LastTransitionTime: metav1.NewTime(time.Unix(120, 0).UTC())},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "wl-preempted-then-finished", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(105, 0).UTC())},
+				Status: kueuev1beta2.WorkloadStatus{
+					Conditions: []metav1.Condition{
+						{Type: "Admitted", Status: metav1.ConditionFalse, LastTransitionTime: metav1.NewTime(time.Unix(115, 0).UTC())},
+						{Type: "Evicted", Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(time.Unix(115, 0).UTC())},
+						{Type: "Finished", Status: metav1.ConditionTrue, Reason: "Failed", LastTransitionTime: metav1.NewTime(time.Unix(130, 0).UTC())},
+					},
+				},
+			},
+		},
+	}
+	wSum := ComputeExactWorkloadWaitTimes(wSnap, 100, 200, nil)
+	if wSum == nil || wSum.ExcludedPreemptedCount != 1 || wSum.ExcludedNotAdmittedCount != 0 {
+		t.Fatalf("Section 5.2b latched-admitted deactivated / preempted-then-finished mismatch: %+v (want preempted=1, notAdmitted=0)", wSum)
+	}
+}

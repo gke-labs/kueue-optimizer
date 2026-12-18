@@ -114,11 +114,16 @@ func (m *ChamberManager) EnsureKWOKConnection(ctx context.Context, allowAdhocFal
 	m.pfMu.Lock()
 	defer m.pfMu.Unlock()
 
-	// If a pre-injected or active ChamberClient is already attached, open, and healthy, return it.
+	// If a pre-injected or active ChamberClient is already attached, open, matches current PKI
+	// (when tracked), and healthy, return it.
 	m.mu.Lock()
 	existingCC := m.chamberClient
+	existingCCDigest := m.clientKubeconfigDigest
+	diskDigest := m.kubeconfigDigest
 	m.mu.Unlock()
-	if existingCC != nil && !existingCC.IsClosed() && existingCC.ProbeReadyz(ctx, 2*time.Second) {
+	if existingCC != nil && !existingCC.IsClosed() &&
+		(diskDigest == "" || existingCCDigest == "" || existingCCDigest == diskDigest) &&
+		existingCC.ProbeReadyz(ctx, 2*time.Second) {
 		return existingCC, nil
 	}
 
@@ -299,7 +304,7 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 	if forClient != nil && (forClient.IsClosed() || cc != forClient) {
 		return nil, fmt.Errorf("chamber client closed or detached; aborting port-forward reconnect")
 	}
-	canReuseCC := cc != nil && !cc.IsClosed() && (kcDigest == "" || ccDigest == "" || ccDigest == kcDigest)
+	canReuseCC := cc != nil && !cc.IsClosed() && (kcDigest == "" || ccDigest == kcDigest)
 	if canReuseCC && m.apiserverPF != nil && m.apiserverPF.LocalPort() == m.APIServerPort && cc.ProbeReadyz(ctx, 2*time.Second) {
 		return cc, nil
 	}
@@ -356,7 +361,13 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 				if createdCC == nil || createdCC.IsClosed() {
 					return fmt.Errorf("chamber client closed; aborting port-forward reconnect")
 				}
-				_, rErr := m.startOrRestartAPIServerPFLocked(rCtx, kcPath, kcDigest, createdCC, 30*time.Second)
+				m.mu.Lock()
+				curDigest := m.kubeconfigDigest
+				m.mu.Unlock()
+				if curDigest == "" {
+					curDigest = kcDigest
+				}
+				_, rErr := m.startOrRestartAPIServerPFLocked(rCtx, kcPath, curDigest, createdCC, 30*time.Second)
 				return rErr
 			}
 			newCC, ccErr := k8sclient.NewChamberClientFromKubeconfig(kcPath, reconnectFn)

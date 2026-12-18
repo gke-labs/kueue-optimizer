@@ -83,19 +83,18 @@ type QueryClusterStatusOptions struct {
 }
 
 type clusterStatusQuerySpec struct {
-	AccelResource           string
-	WorkloadNamespaces      []string
-	IncludeClusterQueues    bool
-	IncludeJobSets          bool
-	IncludeWorkloads        bool
-	IncludePods             bool
-	PreserveCQIfEmpty       bool
-	ScopeSingleNSWorkloads  bool
-	PreloadedWorkloads      []map[string]any
-	WatchCache              *k8sclient.ClusterWatchCache
-	FastFail                bool
-	RequestTimeout          time.Duration
-	ReachableUnlessFastFail bool
+	AccelResource          string
+	WorkloadNamespaces     []string
+	IncludeClusterQueues   bool
+	IncludeJobSets         bool
+	IncludeWorkloads       bool
+	IncludePods            bool
+	PreserveCQIfEmpty      bool
+	ScopeSingleNSWorkloads bool
+	PreloadedWorkloads     []map[string]any
+	WatchCache             *k8sclient.ClusterWatchCache
+	FastFail               bool
+	RequestTimeout         time.Duration
 }
 
 func listItemsChecked(
@@ -211,8 +210,13 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 		)
 		if useWatchCache {
 			items, err = wc.ListClusterQueues()
-			ok = err == nil
-		} else {
+			if err == nil {
+				ok = true
+			} else {
+				useWatchCache = false
+			}
+		}
+		if !ok && cc != nil {
 			items, ok, unreachable, err = listItemsChecked(ctx, cc, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", reqOpts)
 		}
 		if ok {
@@ -247,7 +251,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				}
 				snap.CQSummary = append(snap.CQSummary, fmt.Sprintf("%s[adm=%d,pend=%d%s]", name, adm, pend, accelUsed))
 			}
-		} else if err != nil && spec.FastFail && (unreachable || !anyOK) {
+		} else if err != nil && spec.FastFail && unreachable {
 			snap.Reachable = false
 			return snap
 		}
@@ -263,8 +267,13 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 		)
 		if useWatchCache && wc.WatchesJobSets() {
 			items, err = wc.ListJobSets(defaultScopedNS)
-			ok = err == nil
-		} else if cc != nil {
+			if err == nil {
+				ok = true
+			} else {
+				useWatchCache = false
+			}
+		}
+		if !ok && cc != nil {
 			jsPath := fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", url.PathEscape(mgrWorkloadNS))
 			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgrWorkloadNS]) {
 				jsPath = "/apis/jobset.x-k8s.io/v1alpha2/jobsets"
@@ -302,7 +311,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 					snap.JobSetsActive++
 				}
 			}
-		} else if err != nil && spec.FastFail && (unreachable || !anyOK) {
+		} else if err != nil && spec.FastFail && unreachable {
 			snap.Reachable = false
 			return snap
 		}
@@ -313,25 +322,32 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 		if spec.PreloadedWorkloads != nil {
 			anyOK = true
 			SummarizeWorkloadsIntoSnapshot(&snap, spec.PreloadedWorkloads, nsFilter, spec.PreserveCQIfEmpty)
-		} else if useWatchCache {
-			items, err := wc.ListWorkloads(singleNS)
-			if err == nil {
-				anyOK = true
-				SummarizeWorkloadsIntoSnapshot(&snap, items, nsFilter, spec.PreserveCQIfEmpty)
-			} else if spec.FastFail && !anyOK {
-				snap.Reachable = false
-				return snap
+		} else if useWatchCache || cc != nil {
+			var (
+				items       []map[string]any
+				ok          bool
+				unreachable bool
+				err         error
+			)
+			if useWatchCache {
+				items, err = wc.ListWorkloads(singleNS)
+				if err == nil {
+					ok = true
+				} else {
+					useWatchCache = false
+				}
 			}
-		} else if cc != nil {
-			wlPath := "/apis/kueue.x-k8s.io/v1beta2/workloads"
-			if spec.ScopeSingleNSWorkloads && len(spec.WorkloadNamespaces) == 1 {
-				wlPath = fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", url.PathEscape(spec.WorkloadNamespaces[0]))
+			if !ok && cc != nil {
+				wlPath := "/apis/kueue.x-k8s.io/v1beta2/workloads"
+				if spec.ScopeSingleNSWorkloads && len(spec.WorkloadNamespaces) == 1 {
+					wlPath = fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", url.PathEscape(spec.WorkloadNamespaces[0]))
+				}
+				items, ok, unreachable, err = listItemsChecked(ctx, cc, wlPath, reqOpts)
 			}
-			items, ok, unreachable, err := listItemsChecked(ctx, cc, wlPath, reqOpts)
 			if ok {
 				anyOK = true
 				SummarizeWorkloadsIntoSnapshot(&snap, items, nsFilter, spec.PreserveCQIfEmpty)
-			} else if err != nil && spec.FastFail && (unreachable || !anyOK) {
+			} else if err != nil && spec.FastFail && unreachable {
 				snap.Reachable = false
 				return snap
 			}
@@ -340,10 +356,33 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 
 	// 4. Pods
 	if spec.IncludePods && (useWatchCache || cc != nil) {
+		var (
+			pods        []*corev1.Pod
+			podItems    []map[string]any
+			fromCache   bool
+			ok          bool
+			unreachable bool
+			err         error
+		)
 		if useWatchCache {
-			pods, err := wc.ListPods(defaultScopedNS)
+			pods, err = wc.ListPods(defaultScopedNS)
 			if err == nil {
-				anyOK = true
+				ok = true
+				fromCache = true
+			} else {
+				useWatchCache = false
+			}
+		}
+		if !ok && cc != nil {
+			podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(mgrWorkloadNS))
+			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgrWorkloadNS]) {
+				podPath = "/api/v1/pods"
+			}
+			podItems, ok, unreachable, err = listItemsChecked(ctx, cc, podPath, reqOpts)
+		}
+		if ok {
+			anyOK = true
+			if fromCache {
 				for _, pod := range pods {
 					if pod == nil {
 						continue
@@ -366,19 +405,8 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 						snap.PodsFailed++
 					}
 				}
-			} else if spec.FastFail && !anyOK {
-				snap.Reachable = false
-				return snap
-			}
-		} else {
-			podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(mgrWorkloadNS))
-			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgrWorkloadNS]) {
-				podPath = "/api/v1/pods"
-			}
-			items, ok, unreachable, err := listItemsChecked(ctx, cc, podPath, reqOpts)
-			if ok {
-				anyOK = true
-				for _, item := range items {
+			} else {
+				for _, item := range podItems {
 					if nsFilter != nil && !nsFilter[defaultObjNamespace(item)] {
 						continue
 					}
@@ -393,16 +421,14 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 						snap.PodsFailed++
 					}
 				}
-			} else if err != nil && spec.FastFail && (unreachable || !anyOK) {
-				snap.Reachable = false
-				return snap
 			}
+		} else if err != nil && spec.FastFail && unreachable {
+			snap.Reachable = false
+			return snap
 		}
 	}
 
-	if !spec.ReachableUnlessFastFail || spec.FastFail {
-		snap.Reachable = anyOK
-	}
+	snap.Reachable = anyOK
 	return snap
 }
 

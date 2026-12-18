@@ -286,17 +286,24 @@ func simulateWorkerClusterOutage(
 		if err != nil {
 			return err
 		}
+		if st.isStopRequested != nil && st.isStopRequested() {
+			return nil
+		}
+		recoveryEpoch := float64(time.Now().UnixNano()) / 1e9
+		st.health.MarkRecovered(clusterName, recoveryEpoch)
 		if st.enableWatchCache && cc != nil && cc.Clientset() != nil && cc.Dynamic() != nil && wMgr.WatchCache() == nil {
 			if wc, wcErr := k8sclient.NewClusterWatchCache(cc, true); wcErr == nil {
 				if wc.Start(ctx, 5*time.Second) == nil {
-					wMgr.SetWatchCache(wc)
+					if st.isStopRequested != nil && st.isStopRequested() {
+						wc.Stop()
+					} else {
+						wMgr.SetWatchCache(wc)
+					}
 				} else {
 					wc.Stop()
 				}
 			}
 		}
-		recoveryEpoch := float64(time.Now().UnixNano()) / 1e9
-		st.health.MarkRecovered(clusterName, recoveryEpoch)
 		if st.out != nil {
 			fmt.Fprintf(st.out, "  * [t=%.2fs wall] Recovered worker cluster '%s' (scaled %s/deployment/kwok-kube-apiserver back to 1 replica)\n", wallElapsed, clusterName, ns)
 		}
@@ -330,8 +337,22 @@ func simulateWorkerClusterOutage(
 	// so active informers/clients never race to reconnect against a terminating apiserver.
 	wMgr.Close()
 	if _, err := host.ScaleDeployment(ctx, ns, "kwok-kube-apiserver", 0); err != nil {
-		st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
-		_, _ = wMgr.EnsureKWOKConnection(ctx, false)
+		// Re-establish connection (and watch cache) BEFORE rolling back offline state so we never
+		// mark a worker online with a nil ChamberClient if reconnection fails.
+		if st.isStopRequested == nil || !st.isStopRequested() {
+			if cc, reconnErr := wMgr.EnsureKWOKConnection(ctx, false); reconnErr == nil && cc != nil {
+				if st.enableWatchCache && cc.Clientset() != nil && cc.Dynamic() != nil && wMgr.WatchCache() == nil {
+					if wc, wcErr := k8sclient.NewClusterWatchCache(cc, true); wcErr == nil {
+						if wc.Start(ctx, 5*time.Second) == nil {
+							wMgr.SetWatchCache(wc)
+						} else {
+							wc.Stop()
+						}
+					}
+				}
+				st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
+			}
+		}
 		return fmt.Errorf("scale %s/deployment/kwok-kube-apiserver to 0: %w", ns, err)
 	}
 	if err := waitPodsDeleted(ctx, host, ns, "app.kubernetes.io/component=kube-apiserver", 25*time.Second, st.isStopRequested); err != nil {

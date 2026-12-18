@@ -695,11 +695,16 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 		}
 	}
 
-	// Track per-resource pending demand from kueue_cluster_queue_resource_pending so a CQ with
-	// pending CPU jobs is NOT falsely pulled into unrelated GPU/TPU Jain's Fairness Index calculations.
-	// Fall back to CQ-wide kueue_pending_workloads only when no per-resource pending series exist.
+	// Track per-resource pending demand from kueue_cluster_queue_resource_pending per CQ (strictly
+	// from finite in-window samples) so a CQ with pending CPU jobs is NOT falsely pulled into
+	// unrelated GPU/TPU Jain's Fairness Index calculations. Always also index kueue_pending_workloads
+	// so we fall back cleanly for:
+	//   - resource == "pods" (upstream Kueue never populates resource="pods" in resource_pending),
+	//   - CQs with no in-window kueue_cluster_queue_resource_pending samples, and
+	//   - legacy Kueue versions that omit kueue_cluster_queue_resource_pending altogether.
 	cqsWithPendingByRes := make(map[string]map[string]bool)
-	hasResourcePendingMetric := len(rangeByName["kueue_cluster_queue_resource_pending"]) > 0
+	cqsWithResPendingByResInWindow := make(map[string]map[string]bool)
+	cqsWithAnyResPendingPos := make(map[string]bool)
 	for _, s := range rangeByName["kueue_cluster_queue_resource_pending"] {
 		cqName := strings.TrimSpace(s.Metric["cluster_queue"])
 		resName := strings.TrimSpace(s.Metric["resource"])
@@ -714,7 +719,15 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 				continue
 			}
 			val, err := strconv.ParseFloat(pt.Value, 64)
-			if err == nil && isFiniteFloat(val) && val > 0 {
+			if err != nil || !isFiniteFloat(val) {
+				continue
+			}
+			if cqsWithResPendingByResInWindow[resName] == nil {
+				cqsWithResPendingByResInWindow[resName] = make(map[string]bool)
+			}
+			cqsWithResPendingByResInWindow[resName][cqName] = true
+			if val > 0 {
+				cqsWithAnyResPendingPos[cqName] = true
 				if cqsWithPendingByRes[resName] == nil {
 					cqsWithPendingByRes[resName] = make(map[string]bool)
 				}
@@ -724,29 +737,30 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 		}
 	}
 	cqsWithAnyPending := make(map[string]bool)
-	if !hasResourcePendingMetric {
-		for _, s := range rangeByName["kueue_pending_workloads"] {
-			cqName := strings.TrimSpace(s.Metric["cluster_queue"])
-			if cqName == "" {
+	for _, s := range rangeByName["kueue_pending_workloads"] {
+		cqName := strings.TrimSpace(s.Metric["cluster_queue"])
+		if cqName == "" {
+			continue
+		}
+		for _, pt := range s.Values {
+			if pt.Timestamp < start-1e-9 {
 				continue
 			}
-			for _, pt := range s.Values {
-				if pt.Timestamp < start-1e-9 {
-					continue
-				}
-				if effectiveEnd != nil && pt.Timestamp > *effectiveEnd+1e-9 {
-					continue
-				}
-				val, err := strconv.ParseFloat(pt.Value, 64)
-				if err == nil && isFiniteFloat(val) && val > 0 {
-					cqsWithAnyPending[cqName] = true
-					break
-				}
+			if effectiveEnd != nil && pt.Timestamp > *effectiveEnd+1e-9 {
+				continue
+			}
+			val, err := strconv.ParseFloat(pt.Value, 64)
+			if err == nil && isFiniteFloat(val) && val > 0 {
+				cqsWithAnyPending[cqName] = true
+				break
 			}
 		}
 	}
 	pendingDemandFn := func(res, entity string) bool {
-		if hasResourcePendingMetric {
+		if res == "pods" {
+			return cqsWithPendingByRes[res][entity] || cqsWithAnyPending[entity]
+		}
+		if cqsWithResPendingByResInWindow[res][entity] || cqsWithAnyResPendingPos[entity] {
 			return cqsWithPendingByRes[res][entity]
 		}
 		return cqsWithAnyPending[entity]

@@ -28,8 +28,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -683,5 +685,126 @@ func TestPass3ScraperOrderingAndLabelKeyLeaks(t *testing.T) {
 	jobRaw, _ := json.Marshal(jobDoc)
 	if strings.Contains(string(jobRaw), "corp.io/slice") || strings.Contains(string(jobRaw), "topology.gke.io/cluster") {
 		t.Errorf("SanitizeJob leaked raw/denied schedulingConstraints topology key: %s", string(jobRaw))
+	}
+}
+
+func TestPass4ScraperNodeExtraHashLabelsBannerWatchGapAndStageListClearUnavailable(t *testing.T) {
+	ctx := context.Background()
+	salt := []byte("pass4-scraper-test-salt-123456")
+
+	// 1. --extra-hash-labels kubernetes.io/hostname and kubernetes.io/* MUST hash Node names consistently.
+	for _, extra := range [][]string{{"kubernetes.io/hostname"}, {"kubernetes.io/*"}} {
+		h := NewSensitiveDataHasherWithOptions(HasherOptions{
+			Salt:        salt,
+			ExtraLabels: extra,
+		})
+		if got := h.HashNameForKind("Node", "gke-pool-node-01"); got != h.HashName("gke-pool-node-01") {
+			t.Errorf("ExtraLabels=%v: HashNameForKind(Node) = %q, want hashed %q", extra, got, h.HashName("gke-pool-node-01"))
+		}
+	}
+
+	// 2. PrintStartupBanner must NOT list Nodes under "Objects NEVER hashed" when --hash-all-labels
+	// or --extra-hash-labels kubernetes.io/hostname is enabled (without --full-anonymization).
+	for _, cfg := range []Config{
+		{HashNames: true, HashAllLabels: true},
+		{HashNames: true, ExtraHashLabels: []string{"kubernetes.io/hostname"}},
+	} {
+		var buf bytes.Buffer
+		PrintStartupBanner(&buf, cfg)
+		banner := buf.String()
+		if strings.Contains(banner, "Objects NEVER hashed (plain names) : Namespaces, Nodes") {
+			t.Errorf("banner wrongly listed Nodes as NEVER hashed for cfg=%+v:\n%s", cfg, banner)
+		}
+		if !strings.Contains(banner, "RayClusters, Nodes\n") {
+			t.Errorf("banner omitted Nodes from hashed objects for cfg=%+v:\n%s", cfg, banner)
+		}
+	}
+
+	// 3. Watch gap across attempt #1 eviction -> attempt #2 re-admission + finish:
+	// FullExecution MUST use attempt #2's Admitted.LastTransitionTime (20s, NOT 70s from attempt #1)
+	// and MUST clear attempt #1's stale unhealthyNodes!
+	s := newTestScraper(t, Config{HashNames: false}, nil, nil, nil)
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	wl1 := testWorkload("team-a", "wl-gap",
+		withWlCreated(t0),
+		withWlOwner("batch/v1", "Job", "job-gap", true),
+		withWlQueue("lq-main"),
+		withWlAdmitted("cq-main", t0),
+	)
+	wl1.UID = "uid-gap"
+	s.handleWorkloadWatchEventAt(watch.Added, wl1, t0)
+
+	// Attempt #1 evicted at t0+10s with an unhealthy node.
+	wl1Evict := wl1.DeepCopy()
+	wl1Evict.Status.UnhealthyNodes = []kueuev1beta2.UnhealthyNode{{Name: "bad-node-attempt-1"}}
+	wl1Evict.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Evicted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wl1Evict, t0.Add(10*time.Second))
+
+	// Watch gap skips attempt #2's Admitted event at t0+50s; next observed event is attempt #2
+	// Finished=True at t0+70s with Admitted=True (LastTransitionTime=t0+50s), latched Evicted=True
+	// (so block 1 is skipped and block 3 must resolve attempt #2's admittedAt directly), and empty UnhealthyNodes.
+	wl2Done := wl1.DeepCopy()
+	wl2Done.Status.UnhealthyNodes = nil
+	wl2Done.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0.Add(50 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+		{Type: kueuev1beta2.WorkloadFinished, Status: metav1.ConditionTrue, Reason: kueuev1beta2.WorkloadFinishedReasonSucceeded, LastTransitionTime: metav1.NewTime(t0.Add(70 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wl2Done, t0.Add(70*time.Second))
+
+	execRaw, err := os.ReadFile(s.execTimeLog.path)
+	if err != nil {
+		t.Fatalf("read execTimeLog: %v", err)
+	}
+	var fullEv *ExecutionTimeEvent
+	for _, line := range strings.Split(strings.TrimSpace(string(execRaw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var ev ExecutionTimeEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("unmarshal exec event: %v", err)
+		}
+		if ev.EventType == ExecutionEventFull {
+			cp := ev
+			fullEv = &cp
+		}
+	}
+	if fullEv == nil {
+		t.Fatalf("expected FullExecution event, got:\n%s", string(execRaw))
+	}
+	if fullEv.Payload.ExecutionDurationSeconds == nil || *fullEv.Payload.ExecutionDurationSeconds != 20.0 {
+		t.Errorf("FullExecution duration = %v, want 20.0 (attempt #2 t0+50s -> t0+70s, not 70.0 from attempt #1)", fullEv.Payload.ExecutionDurationSeconds)
+	}
+	if len(fullEv.Payload.UnhealthyNodes) != 0 {
+		t.Errorf("FullExecution leaked attempt #1 unhealthyNodes into attempt #2: %v", fullEv.Payload.UnhealthyNodes)
+	}
+
+	// 4. stageList clears loggedUnavailable/unavailableUntil on successful list.
+	s.logUnavailableOnce("Topology", "listing", apierrors.NewNotFound(schema.GroupResource{Resource: "topologies"}, ""))
+	s.mu.Lock()
+	wasUnavail := s.loggedUnavailable["Topology"]
+	s.mu.Unlock()
+	if !wasUnavail {
+		t.Fatalf("expected Topology marked unavailable before stageList success")
+	}
+	binding := newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.Topology, *kueuev1beta2.Topology]{
+		kind: "Topology",
+		list: func(context.Context) ([]kueuev1beta2.Topology, string, error) {
+			return nil, "10", nil
+		},
+	}, nil)
+	if _, ok := binding.stageList(ctx, t0); !ok {
+		t.Fatalf("expected stageList to succeed")
+	}
+	s.mu.Lock()
+	stillUnavail := s.loggedUnavailable["Topology"]
+	s.mu.Unlock()
+	if stillUnavail {
+		t.Errorf("stageList did not clear loggedUnavailable[Topology] upon successful list")
 	}
 }

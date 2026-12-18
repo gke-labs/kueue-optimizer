@@ -114,47 +114,79 @@ func handleWorkflowDeletedEvent(
 	}
 }
 
+func parsePriorityAnnotation(annotations map[string]any) (int, bool) {
+	rawPrio, exists := annotations["kueue-optimizer.gke.io/priority"]
+	if !exists {
+		return 0, false
+	}
+	if f, ok := schema.AsFloat64(rawPrio); ok {
+		return int(f), true
+	}
+	if s, ok := rawPrio.(string); ok {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return int(f), true
+		}
+	}
+	return 0, true
+}
+
 func extractWorkflowPriority(
 	obj, labels, annotations map[string]any,
-	priorityValueByName map[string]int,
+	prioMaps priorityValueMaps,
 	kind string,
 ) (string, int) {
-	pcName := strings.TrimSpace(firstNonEmpty(
+	// 1. Kueue WorkloadPriorityClass reference (label/annotation) resolves strictly against WPCs.
+	wpcName := strings.TrimSpace(firstNonEmpty(
 		labels["kueue.x-k8s.io/priority-class"],
 		annotations["kueue.x-k8s.io/priority-class"],
 	))
-	if pcName == "" {
-		for _, tpl := range schema.IterWorkflowPodTemplates(obj, kind) {
-			pSpec := schema.AsMap(tpl.Template["spec"])
-			if s := strings.TrimSpace(schema.AsString(pSpec["priorityClassName"])); s != "" {
-				pcName = s
+	if wpcName != "" {
+		if val, ok := prioMaps.wpc[wpcName]; ok {
+			return wpcName, val
+		}
+		if annVal, ok := parsePriorityAnnotation(annotations); ok {
+			return wpcName, annVal
+		}
+		return wpcName, 0
+	}
+
+	// 2. Pod spec priorityClassName resolves strictly against Kubernetes PriorityClasses.
+	// Prefer active pod templates (Replicas > 0) before falling back to zero-replica templates.
+	k8sPCName := ""
+	fallbackK8sPCName := ""
+	for _, tpl := range schema.IterWorkflowPodTemplates(obj, kind) {
+		pSpec := schema.AsMap(tpl.Template["spec"])
+		if s := strings.TrimSpace(schema.AsString(pSpec["priorityClassName"])); s != "" {
+			if tpl.Replicas > 0 {
+				k8sPCName = s
 				break
 			}
-		}
-	}
-	if pcName == "" {
-		pcName = "<default>"
-	}
-	if val, ok := priorityValueByName[pcName]; ok {
-		return pcName, val
-	}
-	if rawPrio, exists := annotations["kueue-optimizer.gke.io/priority"]; exists {
-		pcVal := 0
-		if f, ok := schema.AsFloat64(rawPrio); ok {
-			pcVal = int(f)
-		} else if s, ok := rawPrio.(string); ok {
-			if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-				pcVal = int(f)
+			if fallbackK8sPCName == "" {
+				fallbackK8sPCName = s
 			}
 		}
-		if pcName != "<default>" {
-			if _, exists := priorityValueByName[pcName]; !exists {
-				priorityValueByName[pcName] = pcVal
-			}
-		}
-		return pcName, pcVal
 	}
-	return pcName, 0
+	if k8sPCName == "" {
+		k8sPCName = fallbackK8sPCName
+	}
+	if k8sPCName != "" {
+		if val, ok := prioMaps.k8sPC[k8sPCName]; ok {
+			return k8sPCName, val
+		}
+		if annVal, ok := parsePriorityAnnotation(annotations); ok {
+			return k8sPCName, annVal
+		}
+		return k8sPCName, 0
+	}
+
+	// 3. Explicit priority annotation or Kubernetes globalDefault PriorityClass.
+	if annVal, ok := parsePriorityAnnotation(annotations); ok {
+		return "<default>", annVal
+	}
+	if prioMaps.globalDefaultName != "" {
+		return prioMaps.globalDefaultName, prioMaps.globalDefaultVal
+	}
+	return "<default>", 0
 }
 
 func extractReplicaCounts(

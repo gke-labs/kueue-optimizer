@@ -276,6 +276,7 @@ func buildInitialWorkloadsAndPods(
 		}
 	}
 
+	nextResubSeq := 100000
 	for cIdx, cand := range activeCandidates {
 		lqName, cqName := resolveCQAndLQForCandidate(cand, pi, opts.ManageJobsWithoutQueueName)
 		candPods := append([]schema.InitialPodEntry(nil), matchedPodsByCand[cIdx]...)
@@ -305,12 +306,12 @@ func buildInitialWorkloadsAndPods(
 			continue
 		}
 
-		resubItem, err := buildT0ResubmitItem(cand, cIdx, lqName, admitISO, execIndex, opts)
+		resubItem, err := buildT0ResubmitItem(cand, cIdx, &nextResubSeq, lqName, admitISO, execIndex, opts)
 		if err != nil {
 			return nil, nil, nil, nil, 0, err
 		}
 		chunkWLs, err := materializeInitialWorkloadsForCandidate(
-			cand, candPods, cIdx, lqName, cqName, pi,
+			cand, candPods, cIdx, &nextResubSeq, lqName, cqName, pi,
 			usedWLNamesByNS, usedPodNamesByNS, admitISO, resubItem, opts,
 		)
 		if err != nil {
