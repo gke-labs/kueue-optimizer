@@ -374,6 +374,9 @@ type InitialWorkloadPodGroup struct {
 	RawParentManifest        map[string]any
 	ScrapedPodSetAssignments []map[string]any
 	CQDoc                    map[string]any
+	SplitLWSOwnerName        string
+	SplitLWSReplicaIndex     int
+	SplitLWSReplicaCount     int
 }
 
 // PreloadedScenarioInputs holds parsed JSONL trace files so multi-pass loaders never re-read from disk.

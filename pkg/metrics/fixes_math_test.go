@@ -944,8 +944,8 @@ func TestPass4MetricsFixes(t *testing.T) {
 			},
 		},
 	}, 100.0, 130.0, 135.0, 1.0, 30.0)
-	if len(rows30s) != 1 || rows30s[0].TotalInc != "1.00" || rows30s[0].P50 != "0.50" || rows30s[0].P99 != "0.99" || rows30s[0].Avg != "0.50" {
-		t.Fatalf("30s run dropped t=102 completion: got %+v, want TOTAL_INC=1.00 P50=0.50 P99=0.99 AVG=0.50", rows30s)
+	if len(rows30s) != 1 || rows30s[0].TotalInc != "1.00" || rows30s[0].P50 != "1.00" || rows30s[0].P90 != "1.00" || rows30s[0].P99 != "1.00" || rows30s[0].Avg != "1.00" {
+		t.Fatalf("30s run with no post-end increment diluted by trailing zero slot: got %+v, want TOTAL_INC=1.00 P50=P90=P99=AVG=1.00", rows30s)
 	}
 
 	// 2. Jain's Fairness Index:
@@ -1022,5 +1022,91 @@ func TestPass4MetricsFixes(t *testing.T) {
 	wSum := ComputeExactWorkloadWaitTimes(wSnap, 100, 200, nil)
 	if wSum == nil || wSum.ExcludedPreemptedCount != 1 || wSum.ExcludedNotAdmittedCount != 0 {
 		t.Fatalf("Section 5.2b latched-admitted deactivated / preempted-then-finished mismatch: %+v (want preempted=1, notAdmitted=0)", wSum)
+	}
+}
+
+func TestPass5MetricsFixes(t *testing.T) {
+	// 1. (Item 8) Jain's Fairness Index: when CQ has in-window kueue_cluster_queue_resource_pending
+	// with cpu=0 (no gpu series at all) and kueue_pending_workloads > 0, it MUST NOT fall back to
+	// kueue_pending_workloads for unrelated resources like nvidia.com/gpu!
+	end := 200.0
+	_, fair := ReportAggregatedQuotaUtilizationWithFairness(map[string][]Series{
+		"kueue_cluster_queue_nominal_quota": {
+			{Metric: map[string]string{"cluster_queue": "cq-gpu-1", "flavor": "f", "resource": "nvidia.com/gpu"}, Values: []SamplePair{{100, "8"}, {200, "8"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-gpu-2", "flavor": "f", "resource": "nvidia.com/gpu"}, Values: []SamplePair{{100, "8"}, {200, "8"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-cpu", "flavor": "f", "resource": "nvidia.com/gpu"}, Values: []SamplePair{{100, "8"}, {200, "8"}}},
+		},
+		"kueue_cluster_queue_resource_usage": {
+			{Metric: map[string]string{"cluster_queue": "cq-gpu-1", "flavor": "f", "resource": "nvidia.com/gpu"}, Values: []SamplePair{{100, "8"}, {200, "8"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-gpu-2", "flavor": "f", "resource": "nvidia.com/gpu"}, Values: []SamplePair{{100, "8"}, {200, "8"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-cpu", "flavor": "f", "resource": "nvidia.com/gpu"}, Values: []SamplePair{{100, "0"}, {200, "0"}}},
+		},
+		"kueue_pending_workloads": {
+			{Metric: map[string]string{"cluster_queue": "cq-cpu"}, Values: []SamplePair{{150, "2"}}},
+		},
+		"kueue_cluster_queue_resource_pending": {
+			{Metric: map[string]string{"cluster_queue": "cq-cpu", "resource": "cpu"}, Values: []SamplePair{{150, "0"}}},
+		},
+	}, 100.0, &end)
+	if len(fair.ByResource) != 1 || fair.ByResource[0].Resource != "nvidia.com/gpu" || fair.ByResource[0].ActiveCQCount != 2 || math.Abs(fair.ByResource[0].JainFairnessIndex-1.0) > 1e-6 {
+		t.Errorf("cq-cpu with cpu=0 resource_pending contaminated nvidia.com/gpu JFI: %+v (want ActiveCQCount=2 JFI=1.0)", fair.ByResource)
+	}
+
+	// 2. (Item 9) ReportCounterWithQueryEnd:
+	//   (a) Post-end flush within (end, queryEnd] with queryEnd-end < windowSec IS captured.
+	//   (b) Delayed scrape (queryEnd-end >= windowSec) does NOT append a disconnected slot.
+	flushRows := ReportCounterWithQueryEnd([]Series{
+		{
+			Metric: map[string]string{"cluster_queue": "cq-a"},
+			Values: []SamplePair{{100.0, "0"}, {119.5, "0"}, {121.0, "8"}},
+		},
+	}, 100.0, 119.5, 122.0, 1.0, 30.0)
+	if len(flushRows) != 1 || flushRows[0].TotalInc != "8.00" || flushRows[0].P99 == "0.00" || flushRows[0].Avg == "0.00" {
+		t.Errorf("short-run post-end flush lost: %+v", flushRows)
+	}
+	delayedRows := ReportCounterWithQueryEnd([]Series{
+		{
+			Metric: map[string]string{"cluster_queue": "cq-a"},
+			Values: []SamplePair{{100.0, "0"}, {102.0, "1"}, {130.0, "1"}, {170.0, "2"}},
+		},
+	}, 100.0, 130.0, 170.0, 1.0, 30.0)
+	if len(delayedRows) != 1 || delayedRows[0].P50 != "1.00" || delayedRows[0].Avg != "1.00" {
+		t.Errorf("delayed scrape (queryEnd-end>=windowSec) polluted rolling window stats: %+v", delayedRows)
+	}
+
+	// 3. (Item 11) Cross-section consistency:
+	//   (a) Deactivated never-admitted workload -> Saturation classifies out_of_window (not pending).
+	//   (b) Preempted workload re-admitted at endEpoch+1s -> WaitStats counts ExcludedPreemptedCount=1.
+	//   (c) Unadmitted workload created at tCreated == endEpoch -> Starvation counts UnadmittedCount=1.
+	inactive := false
+	deactWL := kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: "wl-deact-never-admitted", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(110, 0).UTC())},
+		Spec:       kueuev1beta2.WorkloadSpec{Active: &inactive},
+	}
+	cls := classifyTypedWorkloadForSaturation(&deactWL, nil, 100, 200)
+	if cls.Outcome != "out_of_window" {
+		t.Errorf("deactivated never-admitted workload classified as %q, want out_of_window", cls.Outcome)
+	}
+
+	preemptReAdmitAfterEnd := kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: "wl-preempt-readmit-after-end", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(120, 0).UTC())},
+		Status: kueuev1beta2.WorkloadStatus{
+			Conditions: []metav1.Condition{
+				{Type: "Evicted", Status: metav1.ConditionFalse, Reason: "Preempted", LastTransitionTime: metav1.NewTime(time.Unix(150, 0).UTC())},
+				{Type: "Admitted", Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Unix(201, 0).UTC())},
+			},
+		},
+	}
+	unadmittedAtBoundary := kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: "wl-at-end-boundary", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(200, 0).UTC())},
+	}
+	snap := &k8sclient.TypedClusterSnapshot{Workloads: []kueuev1beta2.Workload{deactWL, preemptReAdmitAfterEnd, unadmittedAtBoundary}}
+	ws := ComputeExactWorkloadWaitTimes(snap, 100, 200, nil)
+	if ws == nil || ws.ExcludedPreemptedCount != 1 || ws.ExcludedNotAdmittedCount != 1 {
+		t.Errorf("wait stats cross-section mismatch: %+v (want preempted=1, notAdmitted=1)", ws)
+	}
+	starv := ComputeStarvationSummary(snap, 100, 200)
+	if starv == nil || starv.UnadmittedCount != 1 {
+		t.Errorf("starvation boundary mismatch at tCreated==endEpoch: %+v (want UnadmittedCount=1)", starv)
 	}
 }

@@ -337,21 +337,40 @@ func simulateWorkerClusterOutage(
 	// so active informers/clients never race to reconnect against a terminating apiserver.
 	wMgr.Close()
 	if _, err := host.ScaleDeployment(ctx, ns, "kwok-kube-apiserver", 0); err != nil {
-		// Re-establish connection (and watch cache) BEFORE rolling back offline state so we never
-		// mark a worker online with a nil ChamberClient if reconnection fails.
-		if st.isStopRequested == nil || !st.isStopRequested() {
-			if cc, reconnErr := wMgr.EnsureKWOKConnection(ctx, false); reconnErr == nil && cc != nil {
-				if st.enableWatchCache && cc.Clientset() != nil && cc.Dynamic() != nil && wMgr.WatchCache() == nil {
-					if wc, wcErr := k8sclient.NewClusterWatchCache(cc, true); wcErr == nil {
-						if wc.Start(ctx, 5*time.Second) == nil {
-							wMgr.SetWatchCache(wc)
-						} else {
+		// ScaleDeployment(0) did not take the apiserver offline.
+		// If shutdown/cancellation is already active, roll back the phantom outage immediately
+		// without attempting to reconnect so reports never retain an open OutageInterval.
+		if (st.isStopRequested != nil && st.isStopRequested()) || ctx.Err() != nil {
+			st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
+			return fmt.Errorf("scale %s/deployment/kwok-kube-apiserver to 0: %w", ns, err)
+		}
+		// Otherwise re-establish connection (and watch cache) with a bounded timeout BEFORE
+		// rolling back offline state so we never mark a worker online with a nil ChamberClient.
+		reconnCtx, reconnCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer reconnCancel()
+		if cc, reconnErr := wMgr.EnsureKWOKConnection(reconnCtx, false); reconnErr == nil && cc != nil {
+			if (st.isStopRequested != nil && st.isStopRequested()) || ctx.Err() != nil {
+				wMgr.Close()
+				st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
+				return fmt.Errorf("scale %s/deployment/kwok-kube-apiserver to 0: %w", ns, err)
+			}
+			if st.enableWatchCache && cc.Clientset() != nil && cc.Dynamic() != nil && wMgr.WatchCache() == nil {
+				if wc, wcErr := k8sclient.NewClusterWatchCache(cc, true); wcErr == nil {
+					if wc.Start(reconnCtx, 5*time.Second) == nil {
+						if (st.isStopRequested != nil && st.isStopRequested()) || ctx.Err() != nil {
 							wc.Stop()
+							wMgr.Close()
+						} else {
+							wMgr.SetWatchCache(wc)
 						}
+					} else {
+						wc.Stop()
 					}
 				}
-				st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
 			}
+			st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
+		} else if st.isStopRequested != nil && st.isStopRequested() {
+			st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
 		}
 		return fmt.Errorf("scale %s/deployment/kwok-kube-apiserver to 0: %w", ns, err)
 	}

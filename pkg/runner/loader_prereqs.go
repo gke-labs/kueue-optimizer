@@ -399,12 +399,6 @@ func synthesizeReferencedObjects(
 						prioVal = &iv
 					}
 				}
-				if prioVal == nil {
-					if k8sPC, ok := pi.K8sPriorityClasses[pcClean]; ok {
-						iv := asInt(k8sPC["value"], 0)
-						prioVal = &iv
-					}
-				}
 				effPrio := 0
 				if prioVal != nil {
 					effPrio = *prioVal

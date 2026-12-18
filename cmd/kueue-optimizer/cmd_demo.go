@@ -91,6 +91,7 @@ func runDemoCmd(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return code
 	}
 	opts.ExplicitNoCleanup = fs.Changed("no-cleanup") && opts.NoCleanup
+	opts.ExplicitNoWatch = (fs.Changed("no-watch") || fs.Changed("watch")) && !opts.Watch
 	return demo.RunSingleDemo(ctx, opts, stdout, stderr)
 }
 
@@ -194,6 +195,8 @@ func runMultiKueueDemoCmd(ctx context.Context, args []string, stdout, stderr io.
 	if fs.Changed("worker-cluster-names") {
 		opts.WorkerClusterNames = schema.SplitCSVArg(workerClusterNamesRaw)
 	}
+	opts.ExplicitNoCleanup = fs.Changed("no-cleanup") && opts.NoCleanup
+	opts.ExplicitNoWatch = (fs.Changed("no-watch") || fs.Changed("watch")) && !opts.Watch
 	opts.ExplicitDryRun = fs.Changed("dry-run") && opts.DryRun
 	return demo.RunMultiKueueDemo(ctx, opts, stdout, stderr)
 }

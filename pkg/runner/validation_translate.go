@@ -28,6 +28,48 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+func isValidK8sLabelValue(v string) bool {
+	if len(v) == 0 {
+		return true
+	}
+	if len(v) > 63 {
+		return false
+	}
+	isAlnum := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+	}
+	if !isAlnum(v[0]) || !isAlnum(v[len(v)-1]) {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		b := v[i]
+		if !isAlnum(b) && b != '-' && b != '_' && b != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// formatLWSNameLabelValue produces a Kubernetes-valid label value (<=63 chars) for
+// leaderworkerset.sigs.k8s.io/name. Values that already fit label constraints are preserved
+// verbatim; longer or invalid DNS-subdomain names are truncated and suffixed with an 8-hex
+// SHA-256 hash of origOwner so API admission never rejects translated JobSets with HTTP 422.
+func formatLWSNameLabelValue(origOwner string) string {
+	if origOwner == "" {
+		return ""
+	}
+	if isValidK8sLabelValue(origOwner) {
+		return origOwner
+	}
+	sum := sha256.Sum256([]byte(origOwner))
+	hashTag := hex.EncodeToString(sum[:])[:8]
+	prefix := schema.SanitizeK8sName(origOwner, 54)
+	if prefix == "" {
+		return hashTag
+	}
+	return prefix + "-" + hashTag
+}
+
 func normalizeWorkflowName(meta, ann map[string]any, maxNameLen int) string {
 	curName := asString(meta["name"])
 	if curName == "" {
@@ -413,7 +455,7 @@ func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string
 		repLabels := ensureMap(repMeta, "labels")
 		repAnn := ensureMap(repMeta, "annotations")
 		baseName := asString(repMeta["name"])
-		repLabels["leaderworkerset.sigs.k8s.io/name"] = origOwner
+		repLabels["leaderworkerset.sigs.k8s.io/name"] = formatLWSNameLabelValue(origOwner)
 		repLabels["leaderworkerset.sigs.k8s.io/group-index"] = fmt.Sprintf("%d", rIdx)
 		maxLen := maxWorkflowNameLen(repManifest, "JobSet")
 		repMeta["name"] = formatLWSReplicaName(origOwner, baseName, rIdx, maxLen, repAnn)

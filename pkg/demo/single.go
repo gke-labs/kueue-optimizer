@@ -117,7 +117,6 @@ type SingleDemoOptions struct {
 	PrometheusPort       *int
 	RegistryPort         *int
 	WatchTimeout         string
-	ExplicitNoCleanup    bool
 
 	HostClient    *k8sclient.HostClient
 	ChamberClient *k8sclient.ChamberClient
@@ -203,8 +202,8 @@ func ValidateSingleDemoOptions(opts SingleDemoOptions) (*ValidatedSingleDemo, er
 	if opts.Cleanup && opts.CleanupWorkloads {
 		return nil, fmt.Errorf("cannot combine --cleanup and --cleanup-workloads; pick one cleanup mode")
 	}
-	if opts.CleanupAfter && opts.ExplicitNoCleanup {
-		return nil, fmt.Errorf("--cleanup-after and --no-cleanup / --keep cannot be combined")
+	if err := validateDemoCleanupFlags(opts.CommonDemoOptions); err != nil {
+		return nil, err
 	}
 
 	if opts.Port == 0 {

@@ -111,19 +111,26 @@ func (m *ChamberManager) WriteLocalKubeconfig(ctx context.Context, preferCluster
 // EnsureKWOKConnection writes the local chamber kubeconfig, establishes an in-process SPDY
 // ServicePortForward to svc/kwok-kube-apiserver:6443, and returns a ready ChamberClient.
 func (m *ChamberManager) EnsureKWOKConnection(ctx context.Context, allowAdhocFallback bool) (*k8sclient.ChamberClient, error) {
+	startGen := m.closeGen.Load()
 	m.pfMu.Lock()
 	defer m.pfMu.Unlock()
+	if m.closeGen.Load() != startGen {
+		return nil, fmt.Errorf("chamber manager closed while establishing apiserver connection")
+	}
 
 	// If a pre-injected or active ChamberClient is already attached, open, matches current PKI
-	// (when tracked), and healthy, return it.
+	// on disk (rejecting unknown client digest when diskDigest is known), and healthy, return it.
 	m.mu.Lock()
 	existingCC := m.chamberClient
 	existingCCDigest := m.clientKubeconfigDigest
 	diskDigest := m.kubeconfigDigest
 	m.mu.Unlock()
 	if existingCC != nil && !existingCC.IsClosed() &&
-		(diskDigest == "" || existingCCDigest == "" || existingCCDigest == diskDigest) &&
+		(diskDigest == "" || existingCCDigest == diskDigest) &&
 		existingCC.ProbeReadyz(ctx, 2*time.Second) {
+		if m.closeGen.Load() != startGen || existingCC.IsClosed() {
+			return nil, fmt.Errorf("chamber manager closed while probing apiserver connection")
+		}
 		return existingCC, nil
 	}
 
@@ -131,10 +138,13 @@ func (m *ChamberManager) EnsureKWOKConnection(ctx context.Context, allowAdhocFal
 	if err != nil {
 		return nil, err
 	}
+	if m.closeGen.Load() != startGen {
+		return nil, fmt.Errorf("chamber manager closed while writing local kubeconfig")
+	}
 	m.mu.Lock()
 	kcDigest := m.kubeconfigDigest
 	m.mu.Unlock()
-	return m.startOrRestartAPIServerPFLocked(ctx, kcPath, kcDigest, nil, 60*time.Second)
+	return m.startOrRestartAPIServerPFLocked(ctx, kcPath, kcDigest, nil, startGen, 60*time.Second)
 }
 
 func probeHTTPReadyWithClient(ctx context.Context, client *http.Client, baseURL, path string, timeout time.Duration) bool {
@@ -294,8 +304,12 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 	kcPath string,
 	kcDigest string,
 	forClient *k8sclient.ChamberClient,
+	startGen uint64,
 	timeout time.Duration,
 ) (*k8sclient.ChamberClient, error) {
+	if m.closeGen.Load() != startGen {
+		return nil, fmt.Errorf("chamber manager closed; aborting port-forward reconnect")
+	}
 	// Check if existing client + PF is already healthy (and abort reconnects for closed/detached clients).
 	m.mu.Lock()
 	cc := m.chamberClient
@@ -306,6 +320,9 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 	}
 	canReuseCC := cc != nil && !cc.IsClosed() && (kcDigest == "" || ccDigest == kcDigest)
 	if canReuseCC && m.apiserverPF != nil && m.apiserverPF.LocalPort() == m.APIServerPort && cc.ProbeReadyz(ctx, 2*time.Second) {
+		if m.closeGen.Load() != startGen || cc.IsClosed() {
+			return nil, fmt.Errorf("chamber manager closed during readiness probe")
+		}
 		return cc, nil
 	}
 
@@ -356,9 +373,10 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 			}
 			var createdCC *k8sclient.ChamberClient
 			reconnectFn := func(rCtx context.Context) error {
+				rGen := m.closeGen.Load()
 				m.pfMu.Lock()
 				defer m.pfMu.Unlock()
-				if createdCC == nil || createdCC.IsClosed() {
+				if m.closeGen.Load() != rGen || createdCC == nil || createdCC.IsClosed() {
 					return fmt.Errorf("chamber client closed; aborting port-forward reconnect")
 				}
 				m.mu.Lock()
@@ -367,7 +385,7 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 				if curDigest == "" {
 					curDigest = kcDigest
 				}
-				_, rErr := m.startOrRestartAPIServerPFLocked(rCtx, kcPath, curDigest, createdCC, 30*time.Second)
+				_, rErr := m.startOrRestartAPIServerPFLocked(rCtx, kcPath, curDigest, createdCC, rGen, 30*time.Second)
 				return rErr
 			}
 			newCC, ccErr := k8sclient.NewChamberClientFromKubeconfig(kcPath, reconnectFn)
@@ -391,6 +409,26 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	if m.closeGen.Load() != startGen {
+		pf.Close()
+		if !reusingCC && readyCC != nil {
+			readyCC.Close()
+		}
+		return nil, fmt.Errorf("chamber manager closed during apiserver port-forward setup")
+	}
+	if forClient != nil {
+		m.mu.Lock()
+		detached := forClient.IsClosed() || m.chamberClient != forClient
+		m.mu.Unlock()
+		if detached {
+			pf.Close()
+			if !reusingCC && readyCC != nil {
+				readyCC.Close()
+			}
+			return nil, fmt.Errorf("chamber client closed or detached during reconnect")
+		}
 	}
 
 	m.apiserverPF = pf
@@ -427,8 +465,12 @@ func (m *ChamberManager) EnsurePrometheusConnection(ctx context.Context, timeout
 		timeout = 15 * time.Second
 	}
 
+	startGen := m.closeGen.Load()
 	m.pfMu.Lock()
 	defer m.pfMu.Unlock()
+	if m.closeGen.Load() != startGen {
+		return 0, fmt.Errorf("chamber manager closed while establishing Prometheus connection")
+	}
 
 	curPort := m.EffectivePrometheusPort()
 	client := m.noProxyClient(0)
@@ -506,6 +548,10 @@ func (m *ChamberManager) EnsurePrometheusConnection(ctx context.Context, timeout
 		return 0, err
 	}
 
+	if m.closeGen.Load() != startGen {
+		pf.Close()
+		return 0, fmt.Errorf("chamber manager closed during Prometheus port-forward setup")
+	}
 	boundPort := pf.LocalPort()
 	m.promPF = pf
 	m.promPFPort = boundPort

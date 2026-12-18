@@ -204,7 +204,13 @@ func ComputeExactWorkloadWaitTimes(
 					continue
 				}
 			}
-			if tAdmit < math.Floor(startEpoch)-1e-6 || tAdmit > endEpoch+1e-6 {
+			if tAdmit < math.Floor(startEpoch)-1e-6 {
+				continue
+			}
+			if tAdmit > endEpoch+1e-6 {
+				if workloadWasPreemptedOrRequeued(wl) && tCreated <= endEpoch+1e-6 {
+					excludedPreempted++
+				}
 				continue
 			}
 		}
@@ -317,7 +323,7 @@ func ComputeStarvationSummary(snap *k8sclient.TypedClusterSnapshot, startEpoch, 
 			continue
 		}
 		tCreated, hasCreated := timeToEpoch(wl.CreationTimestamp.Time)
-		if hasCreated && tCreated >= endEpoch {
+		if hasCreated && tCreated > endEpoch+1e-6 {
 			continue
 		}
 		summary.UnadmittedCount++

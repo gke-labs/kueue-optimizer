@@ -49,6 +49,9 @@ type admittedInitialCandidate struct {
 	ScrapedWorkloadName      string
 	PreemptItemFromExecIndex bool
 	NotAdmittedEpoch         *float64
+	SplitLWSOwnerName        string
+	SplitLWSReplicaIndex     int
+	SplitLWSReplicaCount     int
 }
 
 func (c *admittedInitialCandidate) preemptSeqs() []int {

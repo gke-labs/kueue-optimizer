@@ -414,24 +414,18 @@ func QueryMultiKueueStatus(ctx context.Context, federation *MultiKueueFederation
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		var snap ClusterStatusSnapshot
-		if lightweight {
-			snap = queryClusterStatusCore(ctx, federation.Manager, clusterStatusQuerySpec{
-				WorkloadNamespaces:     nsScope,
-				IncludeWorkloads:       true,
-				ScopeSingleNSWorkloads: true,
-				PreloadedWorkloads:     opts.PreloadedManagerWorkloads,
-				FastFail:               opts.FastFail,
-				RequestTimeout:         opts.RequestTimeout,
-			})
-		} else {
-			snap = QueryClusterStatus(ctx, federation.Manager, QueryClusterStatusOptions{
-				WorkloadNamespaces:    nsScope,
-				IncludeKueueWorkloads: true,
-				FastFail:              opts.FastFail,
-				RequestTimeout:        opts.RequestTimeout,
-			})
-		}
+		snap := queryClusterStatusCore(ctx, federation.Manager, clusterStatusQuerySpec{
+			WorkloadNamespaces:     nsScope,
+			IncludeClusterQueues:   opts.IncludeClusterQueues,
+			IncludeJobSets:         opts.IncludeJobSets,
+			IncludeWorkloads:       true,
+			IncludePods:            !lightweight,
+			PreserveCQIfEmpty:      opts.IncludeClusterQueues,
+			ScopeSingleNSWorkloads: lightweight,
+			PreloadedWorkloads:     opts.PreloadedManagerWorkloads,
+			FastFail:               opts.FastFail,
+			RequestTimeout:         opts.RequestTimeout,
+		})
 		for _, wl := range snap.RawWorkloads {
 			st := schema.AsMap(wl["status"])
 			// Count only confirmed status.clusterName dispatches (never speculative nominatedClusterNames).
@@ -460,29 +454,22 @@ func QueryMultiKueueStatus(ctx context.Context, federation *MultiKueueFederation
 		wg.Add(1)
 		go func(ow OrderedWorkerHandle) {
 			defer wg.Done()
-			var wSnap ClusterStatusSnapshot
-			if lightweight {
-				var preWLs []map[string]any
-				if opts.PreloadedWorkerWorkloads != nil {
-					preWLs = opts.PreloadedWorkerWorkloads[ow.Spec.ClusterName]
-				}
-				wSnap = queryClusterStatusCore(ctx, ow.Manager, clusterStatusQuerySpec{
-					WorkloadNamespaces:     nsScope,
-					IncludeWorkloads:       opts.IncludeKueueWorkloads,
-					IncludePods:            true,
-					ScopeSingleNSWorkloads: true,
-					PreloadedWorkloads:     preWLs,
-					FastFail:               opts.FastFail,
-					RequestTimeout:         opts.RequestTimeout,
-				})
-			} else {
-				wSnap = QueryClusterStatus(ctx, ow.Manager, QueryClusterStatusOptions{
-					WorkloadNamespaces:    nsScope,
-					IncludeKueueWorkloads: opts.IncludeKueueWorkloads,
-					FastFail:              opts.FastFail,
-					RequestTimeout:        opts.RequestTimeout,
-				})
+			var preWLs []map[string]any
+			if opts.PreloadedWorkerWorkloads != nil {
+				preWLs = opts.PreloadedWorkerWorkloads[ow.Spec.ClusterName]
 			}
+			wSnap := queryClusterStatusCore(ctx, ow.Manager, clusterStatusQuerySpec{
+				WorkloadNamespaces:     nsScope,
+				IncludeClusterQueues:   opts.IncludeClusterQueues,
+				IncludeJobSets:         opts.IncludeJobSets,
+				IncludeWorkloads:       opts.IncludeKueueWorkloads,
+				IncludePods:            true,
+				PreserveCQIfEmpty:      opts.IncludeClusterQueues,
+				ScopeSingleNSWorkloads: lightweight,
+				PreloadedWorkloads:     preWLs,
+				FastFail:               opts.FastFail,
+				RequestTimeout:         opts.RequestTimeout,
+			})
 			if wSnap.Reachable {
 				mu.Lock()
 				workerStatuses[ow.Spec.ClusterName] = wSnap

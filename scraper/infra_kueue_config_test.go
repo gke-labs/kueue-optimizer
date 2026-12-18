@@ -808,3 +808,168 @@ func TestPass4ScraperNodeExtraHashLabelsBannerWatchGapAndStageListClearUnavailab
 		t.Errorf("stageList did not clear loggedUnavailable[Topology] upon successful list")
 	}
 }
+
+func TestPass5ScraperFixes(t *testing.T) {
+	// 1. (Item 7a) Legacy .x-k8s.io JobSet/LWS exclusive-topology annotations MUST rewrite label-key
+	// values under --hash-label-keys just like the .sigs.k8s.io variants.
+	hasher := NewSensitiveDataHasherWithOptions(HasherOptions{
+		Salt:               []byte("pass5-label-key-hash-salt-000000"),
+		FullAnonymization:  true,
+		LabelAllowlistMode: true,
+		HashLabelKeys:      true,
+	})
+	wantHashedKey := hashLabelKeyIfNeeded(hasher, "corp.example.com/rack-id")
+	if wantHashedKey == "corp.example.com/rack-id" {
+		t.Fatalf("expected custom topology key to be hashed under HashLabelKeys=true")
+	}
+	inAnns := map[string]string{
+		"alpha.jobset.x-k8s.io/exclusive-topology":             "corp.example.com/rack-id",
+		"leaderworkerset.x-k8s.io/exclusive-topology":          "corp.example.com/rack-id",
+		"leaderworkerset.x-k8s.io/subgroup-exclusive-topology": "corp.example.com/rack-id",
+	}
+	gotAnns := FilterAnnotations(inAnns, hasher)
+	for k := range inAnns {
+		if got := gotAnns[k]; got != wantHashedKey {
+			t.Errorf("annotation %q = %q, want hashed label key %q", k, got, wantHashedKey)
+		}
+	}
+
+	// 2. (Item 7b) Watch-gap across attempt #1 eviction -> attempt #2 standard Kueue revocation
+	// (Admitted=False) in BOTH PartialExecution and FullExecution:
+	// must reset unhealthyNodes / podSetAssignments and compute attempt #2 duration from
+	// AccumulatedPastExecutionTimeSeconds delta instead of leaking attempt #1's lastAdmittedTime.
+	s := newTestScraper(t, Config{HashNames: false}, nil, nil, nil)
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// (a) FullExecution after watch gap with Admitted=False (revoked on finish):
+	wlFull := testWorkload("team-a", "wl-gap-revoked-full",
+		withWlCreated(t0),
+		withWlOwner("batch/v1", "Job", "job-gap-full", true),
+		withWlQueue("lq-main"),
+		withWlAdmitted("cq-main", t0),
+	)
+	wlFull.UID = "uid-gap-full"
+	wlFull.Status.Admission = &kueuev1beta2.Admission{
+		ClusterQueue:      "cq-main",
+		PodSetAssignments: []kueuev1beta2.PodSetAssignment{{Name: "attempt-1-ps"}},
+	}
+	s.handleWorkloadWatchEventAt(watch.Added, wlFull, t0)
+
+	past10 := int32(10)
+	wlFullEvict := wlFull.DeepCopy()
+	wlFullEvict.Status.UnhealthyNodes = []kueuev1beta2.UnhealthyNode{{Name: "bad-node-attempt-1"}}
+	wlFullEvict.Status.AccumulatedPastExecutionTimeSeconds = &past10
+	wlFullEvict.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Evicted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlFullEvict, t0.Add(10*time.Second))
+
+	// Watch gap skips attempt #2 admission at t0+50s; finishes cleanly at t0+70s with Admitted=False
+	// and AccumulatedPastExecutionTimeSeconds=30 (delta=20s for attempt #2).
+	past30 := int32(30)
+	wlFullDone := wlFull.DeepCopy()
+	wlFullDone.Status.UnhealthyNodes = nil
+	wlFullDone.Status.Admission = nil
+	wlFullDone.Status.AccumulatedPastExecutionTimeSeconds = &past30
+	wlFullDone.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Finished", LastTransitionTime: metav1.NewTime(t0.Add(70 * time.Second))},
+		{Type: kueuev1beta2.WorkloadFinished, Status: metav1.ConditionTrue, Reason: kueuev1beta2.WorkloadFinishedReasonSucceeded, LastTransitionTime: metav1.NewTime(t0.Add(70 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlFullDone, t0.Add(70*time.Second))
+
+	// (b) PartialExecution (attempt #2 evicted with Admitted=False across watch gap):
+	wlPart := testWorkload("team-a", "wl-gap-revoked-part",
+		withWlCreated(t0),
+		withWlOwner("batch/v1", "Job", "job-gap-part", true),
+		withWlQueue("lq-main"),
+		withWlAdmitted("cq-main", t0),
+	)
+	wlPart.UID = "uid-gap-part"
+	s.handleWorkloadWatchEventAt(watch.Added, wlPart, t0)
+
+	wlPartEv1 := wlPart.DeepCopy()
+	wlPartEv1.Status.UnhealthyNodes = []kueuev1beta2.UnhealthyNode{{Name: "stale-node-1"}}
+	wlPartEv1.Status.AccumulatedPastExecutionTimeSeconds = &past10
+	wlPartEv1.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Evicted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlPartEv1, t0.Add(10*time.Second))
+
+	past35 := int32(35)
+	wlPartEv2 := wlPart.DeepCopy()
+	wlPartEv2.Status.UnhealthyNodes = nil
+	wlPartEv2.Status.AccumulatedPastExecutionTimeSeconds = &past35
+	wlPartEv2.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Evicted", LastTransitionTime: metav1.NewTime(t0.Add(75 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(75 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlPartEv2, t0.Add(75*time.Second))
+
+	execRaw, err := os.ReadFile(s.execTimeLog.path)
+	if err != nil {
+		t.Fatalf("read execTimeLog: %v", err)
+	}
+	var gotFullEv *ExecutionTimeEvent
+	var partEvs2 []ExecutionTimeEvent
+	for _, line := range strings.Split(strings.TrimSpace(string(execRaw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var ev ExecutionTimeEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("unmarshal exec event: %v", err)
+		}
+		if ev.Payload.WorkloadName == "wl-gap-revoked-full" && ev.EventType == ExecutionEventFull {
+			cp := ev
+			gotFullEv = &cp
+		}
+		if ev.Payload.WorkloadName == "wl-gap-revoked-part" && ev.EventType == ExecutionEventPartial {
+			partEvs2 = append(partEvs2, ev)
+		}
+	}
+	if gotFullEv == nil || gotFullEv.Payload.ExecutionDurationSeconds == nil || *gotFullEv.Payload.ExecutionDurationSeconds != 20.0 {
+		t.Errorf("Admitted=False watch-gap FullExecution duration mismatch: %+v (want 20.0)", gotFullEv)
+	} else {
+		if len(gotFullEv.Payload.UnhealthyNodes) != 0 {
+			t.Errorf("Admitted=False watch-gap FullExecution leaked attempt #1 unhealthyNodes: %v", gotFullEv.Payload.UnhealthyNodes)
+		}
+		if len(gotFullEv.Payload.PodSetAssignments) != 0 {
+			t.Errorf("Admitted=False watch-gap FullExecution leaked attempt #1 podSetAssignments: %+v", gotFullEv.Payload.PodSetAssignments)
+		}
+	}
+	if len(partEvs2) != 2 {
+		t.Fatalf("expected 2 PartialExecution events for wl-gap-revoked-part, got %d", len(partEvs2))
+	}
+	p2 := partEvs2[1]
+	if p2.Payload.ExecutionDurationSeconds == nil || *p2.Payload.ExecutionDurationSeconds != 25.0 {
+		t.Errorf("attempt #2 Admitted=False watch-gap PartialExecution duration = %v, want 25.0", p2.Payload.ExecutionDurationSeconds)
+	}
+	if len(p2.Payload.UnhealthyNodes) != 0 {
+		t.Errorf("attempt #2 Admitted=False watch-gap PartialExecution leaked attempt #1 unhealthyNodes: %v", p2.Payload.UnhealthyNodes)
+	}
+
+	// 3. (Item 14) PrintStartupBanner accuracy when hashing is disabled or custom --extra-hash-labels override defaults.
+	var noHashBuf bytes.Buffer
+	PrintStartupBanner(&noHashBuf, Config{HashNames: false, FullAnonymization: false})
+	if strings.Contains(noHashBuf.String(), "Objects with SHA-256 hashed names  : Workloads") {
+		t.Errorf("banner with HashNames=false wrongly listed hashed objects:\n%s", noHashBuf.String())
+	}
+
+	var extraPoolBuf bytes.Buffer
+	PrintStartupBanner(&extraPoolBuf, Config{HashNames: true, ExtraHashLabels: []string{"cloud.google.com/gke-nodepool"}})
+	extraPoolStr := extraPoolBuf.String()
+	if strings.Contains(extraPoolStr, "cloud.google.com/gke-nodepool, topology.kubernetes.io/{region,zone}, and MultiKueueCluster.metadata.name stay plaintext") ||
+		!strings.Contains(extraPoolStr, "cloud.google.com/gke-nodepool values are hashed") {
+		t.Errorf("banner with --extra-hash-labels cloud.google.com/gke-nodepool lied about plaintext:\n%s", extraPoolStr)
+	}
+
+	var extraTopoBuf bytes.Buffer
+	PrintStartupBanner(&extraTopoBuf, Config{FullAnonymization: true, ExtraHashLabels: []string{"topology.kubernetes.io/*"}})
+	extraTopoStr := extraTopoBuf.String()
+	if strings.Contains(extraTopoStr, "topology.kubernetes.io/{region,zone} and MultiKueueCluster.metadata.name stay plaintext") ||
+		!strings.Contains(extraTopoStr, "MultiKueueCluster.metadata.name stays plaintext") {
+		t.Errorf("banner with --full-anonymization --extra-hash-labels topology.kubernetes.io/* lied about plaintext:\n%s", extraTopoStr)
+	}
+}

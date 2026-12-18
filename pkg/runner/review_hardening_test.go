@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -940,5 +941,322 @@ func TestPass4LWSSplitPodBalanceLongRawParentMultiKueueLinkDeleteDurationAndOuta
 	}
 	if !health.OfflineSnapshot()["w1"] {
 		t.Errorf("worker w1 was rolled back to online despite failed reconnect leaving ChamberClient==nil")
+	}
+}
+
+func TestPass5RunnerFixes(t *testing.T) {
+	// 1. (Item 4a) >63-char LWS name must produce a valid <=63-char leaderworkerset.sigs.k8s.io/name
+	// label on BOTH expandLeaderWorkerSetScheduledItems and T0 RawParentManifest, while preserving
+	// exact formatLWSReplicaName consistency without relying on the label text.
+	lwsLong := strings.Repeat("a", 70)
+	lwsLongRaw := map[string]any{
+		"apiVersion": "leaderworkerset.x-k8s.io/v1",
+		"kind":       "LeaderWorkerSet",
+		"metadata": map[string]any{
+			"name":      lwsLong,
+			"namespace": "default",
+			"labels":    map[string]any{"kueue.x-k8s.io/queue-name": "lq1"},
+		},
+		"spec": map[string]any{
+			"replicas": 2,
+			"leaderWorkerTemplate": map[string]any{
+				"size": 2,
+				"leaderTemplate": map[string]any{
+					"spec": map[string]any{"containers": []any{map[string]any{"name": "c", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}},
+				},
+				"workerTemplate": map[string]any{
+					"spec": map[string]any{"containers": []any{map[string]any{"name": "c", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "2"}}}}},
+				},
+			},
+		},
+	}
+	translatedJS, _ := InjectPodExecutionTimeAndSanitizeWorkflow(lwsLongRaw, SanitizeWorkflowOptions{
+		ExecStr:                  "10",
+		RawDurationSec:           10,
+		CompressedDurationSec:    10,
+		Speedup:                  1.0,
+		MinPodDurationSec:        0.1,
+		TranslateUnsupportedCRDs: true,
+		PreserveMultiKueue:       true,
+		LocalQueueName:           "lq1",
+	})
+	sw := ScheduledWorkflow{
+		Seq:        1,
+		ObjectKind: "LeaderWorkerSet",
+		Name:       lwsLong,
+		Namespace:  "default",
+		PodCount:   4,
+		Manifest:   translatedJS,
+	}
+	nextSeq := 2
+	expanded := expandLeaderWorkerSetScheduledItems(sw, lwsLongRaw, &nextSeq)
+	if len(expanded) != 2 {
+		t.Fatalf("expected 2 expanded LWS replicas, got %d", len(expanded))
+	}
+	for i, rep := range expanded {
+		lbl := asString(asMap(asMap(rep.Manifest["metadata"])["labels"])["leaderworkerset.sigs.k8s.io/name"])
+		if lbl == "" || len(lbl) > 63 || !isValidK8sLabelValue(lbl) {
+			t.Errorf("replica %d invalid leaderworkerset.sigs.k8s.io/name label %q (len=%d)", i, lbl, len(lbl))
+		}
+	}
+
+	// 2. (Item 4b) Partial-scrape T0 LWS where scraped r0 pods lack podSetName while synthesized
+	// unassigned pods set podSetName MUST balance uniformly by resource profile (1 leader + 1 worker per replica).
+	t0 := 1000.0
+	pi := &parsedInfra{
+		LQsByKey: map[schema.NamespaceNameKey]map[string]any{
+			{Namespace: "default", Name: "lq1"}: {"spec": map[string]any{"clusterQueue": "cq1"}},
+		},
+		CQs: map[string]map[string]any{
+			"cq1": {"metadata": map[string]any{"name": "cq1"}, "spec": map[string]any{"resourceGroups": []any{}}},
+		},
+	}
+	candPartial := &admittedInitialCandidate{
+		Namespace:         "default",
+		OrigNamespace:     "default",
+		Kind:              "LeaderWorkerSet",
+		Name:              lwsLong,
+		LocalQueueName:    "lq1",
+		RawObj:            lwsLongRaw,
+		FromWorkflowsJSON: true,
+		FirstSeenEpoch:    t0,
+	}
+	// r0 already has scraped leader(cpu=1) + worker(cpu=2) WITHOUT podSetName;
+	// unassigned synthesized pods HAVE podSetName="leader"/"worker".
+	candPods := []schema.InitialPodEntry{
+		{Namespace: "default", PodName: lwsLong + "-0", Payload: map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "0"}, "requests": map[string]any{"cpu": "1"}}},
+		{Namespace: "default", PodName: lwsLong + "-0-1", Payload: map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "0"}, "requests": map[string]any{"cpu": "2"}}},
+		{Namespace: "default", PodName: "synth-leader", Payload: map[string]any{"podSetName": "leader", "requests": map[string]any{"cpu": "1"}}},
+		{Namespace: "default", PodName: "synth-worker", Payload: map[string]any{"podSetName": "worker", "requests": map[string]any{"cpu": "2"}}},
+	}
+	nextResub := 10
+	iwls, err := materializeInitialWorkloadsForCandidate(
+		candPartial, candPods, 0, &nextResub, "lq1", "cq1", pi,
+		map[string]map[string]bool{}, map[string]map[string]bool{},
+		"2026-01-01T00:00:00Z", nil, initialBuildOptions{
+			T0Epoch:            t0,
+			Speedup:            1.0,
+			MinPodDurationSec:  0.1,
+			DefaultExecSec:     10,
+			PreserveMultiKueue: true,
+		},
+	)
+	if err != nil {
+		t.Fatalf("materializeInitialWorkloadsForCandidate: %v", err)
+	}
+	if len(iwls) != 2 {
+		t.Fatalf("expected 2 materialized LWS replicas, got %d", len(iwls))
+	}
+	for i, iwl := range iwls {
+		if iwl.SplitLWSOwnerName != lwsLong || iwl.SplitLWSReplicaIndex != i || iwl.SplitLWSReplicaCount != 2 {
+			t.Errorf("replica %d unexpected split provenance: owner=%q idx=%d count=%d", i, iwl.SplitLWSOwnerName, iwl.SplitLWSReplicaIndex, iwl.SplitLWSReplicaCount)
+		}
+		if len(iwl.Pods) != 2 {
+			t.Errorf("replica %d got %d pods (imbalanced partial-scrape podSetName/profile mismatch), want 2", i, len(iwl.Pods))
+		}
+		if iwl.RawParentManifest == nil {
+			t.Fatalf("replica %d missing RawParentManifest", i)
+		}
+		pMeta := asMap(iwl.RawParentManifest["metadata"])
+		pLbl := asString(asMap(pMeta["labels"])["leaderworkerset.sigs.k8s.io/name"])
+		if len(pLbl) > 63 || !isValidK8sLabelValue(pLbl) {
+			t.Errorf("replica %d RawParentManifest label invalid: %q (len=%d)", i, pLbl, len(pLbl))
+		}
+		wantName := asString(asMap(expanded[i].Manifest["metadata"])["name"])
+		if gotName := asString(pMeta["name"]); gotName != wantName {
+			t.Errorf("replica %d RawParentManifest name %q != expanded JobSet name %q", i, gotName, wantName)
+		}
+	}
+
+	// 3. (Item 5) MultiKueue linking:
+	//   (a) Legitimate unsplit replicas=1 LWS named "foo-r0" (SplitLWSOwnerName == "") MUST NOT
+	//       hijack an unrelated worker LWS named "foo".
+	//   (b) Multi-worker findUnsplitLWSChunks MUST honor requireMKMarker on byWorkload/byOriginUID
+	//       (rejecting worker-local non-MK workloads) and reject unrelated OwnerKind.
+	//   (c) When unsplit worker only has pods for r0 (zero pods for r1), r1 MUST NOT duplicate r0's pods!
+	unsplitNamedR0 := InitialWorkloadPodGroup{
+		WorkloadName:        "wl-foo-r0",
+		Namespace:           "default",
+		OwnerKind:           "LeaderWorkerSet",
+		OwnerName:           "foo-r0",
+		ScrapedWorkloadName: "wl-foo-r0",
+		MultiKueueOrigin:    "mk",
+		// SplitLWSOwnerName intentionally empty: this is a real replicas=1 LWS named "foo-r0".
+	}
+	unrelatedWorkerFoo := InitialWorkloadPodGroup{
+		WorkloadName:        "wl-foo",
+		Namespace:           "default",
+		OwnerKind:           "LeaderWorkerSet",
+		OwnerName:           "foo",
+		ScrapedWorkloadName: "wl-foo",
+		MultiKueueOrigin:    "mk",
+		Pods:                []InitialPodSpec{{Name: "foo-0", ResourceRequest: map[string]string{"cpu": "1"}}},
+	}
+	linksNoHijack, linkedNoHijack, _ := matchInitialLinks(
+		&ScenarioBundle{InitialWorkloads: []InitialWorkloadPodGroup{unsplitNamedR0}},
+		map[string]*ScenarioBundle{"w1": {InitialWorkloads: []InitialWorkloadPodGroup{unrelatedWorkerFoo}}},
+		[]string{"w1"}, "mk", nil,
+	)
+	if len(linksNoHijack) != 1 || linksNoHijack[0].WorkerIWL != nil {
+		t.Errorf("unsplit LWS named foo-r0 hijacked unrelated worker LWS foo: %+v", linksNoHijack)
+	}
+	if linkedNoHijack["w1"][[2]string{"default", "wl-foo"}] {
+		t.Errorf("unrelated worker LWS foo should not have been marked linked")
+	}
+
+	// Multi-worker requireMKMarker + OwnerKind filtering + zero-pod replica slice:
+	splitR0 := InitialWorkloadPodGroup{
+		WorkloadName: "wl-bar-r0", Namespace: "default", OwnerKind: "LeaderWorkerSet", OwnerName: "bar-r0",
+		ScrapedWorkloadName: "wl-bar-r0", MultiKueueOrigin: "mk",
+		SplitLWSOwnerName: "bar", SplitLWSReplicaIndex: 0, SplitLWSReplicaCount: 2,
+	}
+	splitR1 := InitialWorkloadPodGroup{
+		WorkloadName: "wl-bar-r1", Namespace: "default", OwnerKind: "LeaderWorkerSet", OwnerName: "bar-r1",
+		ScrapedWorkloadName: "wl-bar-r1", MultiKueueOrigin: "mk",
+		SplitLWSOwnerName: "bar", SplitLWSReplicaIndex: 1, SplitLWSReplicaCount: 2,
+	}
+	localNonMKJobOnW1 := InitialWorkloadPodGroup{
+		WorkloadName: "wl-bar", Namespace: "default", OwnerKind: "Job", OwnerName: "bar",
+		ScrapedWorkloadName: "wl-bar", // No MultiKueue markers!
+		Pods:                []InitialPodSpec{{Name: "local-job-pod"}},
+	}
+	unsplitMKWorkerR0OnlyOnW2 := InitialWorkloadPodGroup{
+		WorkloadName: "wl-bar", Namespace: "default", OwnerKind: "LeaderWorkerSet", OwnerName: "bar",
+		ScrapedWorkloadName: "wl-bar", MultiKueueOrigin: "mk",
+		Pods: []InitialPodSpec{
+			{Name: "bar-0", ResourceRequest: map[string]string{"cpu": "1"}, Manifest: map[string]any{"metadata": map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "0"}}}},
+			{Name: "bar-0-1", ResourceRequest: map[string]string{"cpu": "2"}, Manifest: map[string]any{"metadata": map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "0"}}}},
+		},
+	}
+	linksPart, _, _ := matchInitialLinks(
+		&ScenarioBundle{InitialWorkloads: []InitialWorkloadPodGroup{splitR0, splitR1}},
+		map[string]*ScenarioBundle{
+			"w1": {InitialWorkloads: []InitialWorkloadPodGroup{localNonMKJobOnW1}},
+			"w2": {InitialWorkloads: []InitialWorkloadPodGroup{unsplitMKWorkerR0OnlyOnW2}},
+		},
+		[]string{"w1", "w2"}, "mk", nil,
+	)
+	if len(linksPart) != 2 {
+		t.Fatalf("expected 2 links, got %d", len(linksPart))
+	}
+	if linksPart[0].WorkerClusterName != "w2" || linksPart[0].WorkerIWL == nil || len(linksPart[0].WorkerIWL.Pods) != 2 {
+		t.Errorf("replica 0 should match MK unsplit worker on w2 (not local Job on w1): got %+v", linksPart[0])
+	}
+	if linksPart[1].WorkerClusterName != "w2" || linksPart[1].WorkerIWL != nil {
+		t.Errorf("replica 1 had zero pods on w2 so WorkerIWL must be nil (never duplicate r0 pods): got %+v", linksPart[1])
+	}
+
+	// 4. (Item 6) Synthetic before_recreate deletion for a T0 admitted incarnation without an explicit
+	// Deleted event MUST survive pruning with InitialWorkloadName stamped!
+	dir := t.TempDir()
+	infraLines := []string{
+		`{"timestamp":"2026-01-01T00:00:00Z","eventType":"New","payload":{"apiVersion":"v1","kind":"Node","metadata":{"name":"n1"},"status":{"allocatable":{"cpu":"16","memory":"32Gi","pods":"110"}}}}`,
+		`{"timestamp":"2026-01-01T00:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"ResourceFlavor","metadata":{"name":"f1"}}}`,
+		`{"timestamp":"2026-01-01T00:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"ClusterQueue","metadata":{"name":"cq1"},"spec":{"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"f1","resources":[{"name":"cpu","nominalQuota":"16"},{"name":"memory","nominalQuota":"32Gi"}]}]}]}}}`,
+		`{"timestamp":"2026-01-01T00:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"LocalQueue","metadata":{"name":"lq1","namespace":"default"},"spec":{"clusterQueue":"cq1"}}}`,
+		`{"timestamp":"2026-01-01T00:00:00Z","eventType":"New","payload":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"recreate-job-pod-0","namespace":"default","labels":{"kueue.x-k8s.io/queue-name":"lq1"},"ownerReferences":[{"apiVersion":"batch/v1","kind":"Job","name":"recreate-job","controller":true}]},"spec":{"nodeName":"n1","containers":[{"name":"c","image":"pause","resources":{"requests":{"cpu":"1","memory":"1Gi"}}}]},"status":{"phase":"Running"}}}`,
+	}
+	wfLines := []string{
+		`{"timestamp":"2026-01-01T00:00:00Z","eventType":"New","workloadState":"Admitted","payload":{"objectKind":"Job","namespace":"default","name":"recreate-job","localQueueName":"lq1","object":{"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"recreate-job","namespace":"default","creationTimestamp":"2025-12-31T23:59:50Z","labels":{"kueue.x-k8s.io/queue-name":"lq1"}},"spec":{"template":{"spec":{"restartPolicy":"Never","containers":[{"name":"c","image":"pause","resources":{"requests":{"cpu":"1","memory":"1Gi"}}}]}}}}}}`,
+		// No explicit Deleted event for inc 0; inc 1 appears at +10s with a newer creationTimestamp!
+		`{"timestamp":"2026-01-01T00:00:10Z","eventType":"New","workloadState":"NotAdmitted","payload":{"objectKind":"Job","namespace":"default","name":"recreate-job","localQueueName":"lq1","object":{"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"recreate-job","namespace":"default","creationTimestamp":"2026-01-01T00:00:10Z","labels":{"kueue.x-k8s.io/queue-name":"lq1"}},"spec":{"template":{"spec":{"restartPolicy":"Never","containers":[{"name":"c","image":"pause","resources":{"requests":{"cpu":"1","memory":"1Gi"}}}]}}}}}}`,
+	}
+	if err := os.WriteFile(filepath.Join(dir, "infra.json"), []byte(strings.Join(infraLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "workflows.json"), []byte(strings.Join(wfLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "execution-time.json"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	initWin := 1.0
+	noSkip := false
+	recreateBundle, err := LoadScenarioBundle(LoadScenarioOptions{
+		ScenarioDir:       dir,
+		Speedup:           1.0,
+		DefaultExecSec:    60,
+		MinPodDurationSec: 0.1,
+		InitialWindowSec:  &initWin,
+		SkipInitialOffset: &noSkip,
+	})
+	if err != nil {
+		t.Fatalf("LoadScenarioBundle(before_recreate): %v", err)
+	}
+	if len(recreateBundle.InitialWorkloads) != 1 {
+		t.Fatalf("expected 1 T0 InitialWorkload for inc 0, got %d", len(recreateBundle.InitialWorkloads))
+	}
+	foundSynthDel := false
+	for _, d := range recreateBundle.ScheduledWorkflowDeletions {
+		if d.Name == "recreate-job" && d.IncarnationIndex == 0 && d.InitialWorkloadName == recreateBundle.InitialWorkloads[0].WorkloadName {
+			foundSynthDel = true
+		}
+	}
+	if !foundSynthDel {
+		t.Errorf("synthetic before_recreate deletion for T0 Job was pruned or missing InitialWorkloadName: dels=%+v initWL=%q", recreateBundle.ScheduledWorkflowDeletions, recreateBundle.InitialWorkloads[0].WorkloadName)
+	}
+
+	// 5. (Item 13-duration) Distinct incarnation present only in execIndex.AllWorkloads (different CreationEpoch)
+	// must NOT be skipped when another incarnation with the same (NS, Kind, Name) is in scheduledWorkflows.
+	ce0 := 1000.0
+	ce1 := 1500.0
+	dur0 := 10.0
+	dur1 := 50.0
+	execIdx := &schema.ExecutionTimeIndex{
+		AllWorkloads: []*schema.WorkloadExecutionInfo{
+			{Namespace: "default", OwnerKind: "Job", OwnerName: "repeat-job", LocalQueueName: "lq-other", CreationEpoch: &ce0, FullDurationSec: &dur0},
+			{Namespace: "default", OwnerKind: "Job", OwnerName: "repeat-job", LocalQueueName: "lq-main", CreationEpoch: &ce1, FullDurationSec: &dur1},
+		},
+	}
+	swInc := []ScheduledWorkflow{
+		{Namespace: "default", ObjectKind: "Job", Name: "repeat-job", LocalQueueName: "lq-main", CreationEpoch: ce1, PodCount: 1, IndexedFromExecutionTime: true, ExecutionDurationSec: 50, Manifest: map[string]any{"kind": "Job"}},
+		{Namespace: "default", ObjectKind: "Job", Name: "missing-job", LocalQueueName: "lq-other", CreationEpoch: 1600, PodCount: 1, IndexedFromExecutionTime: false, ExecutionDurationSec: 5, Manifest: map[string]any{"kind": "Job", "metadata": map[string]any{}}},
+	}
+	_, impCnt, err := applyMissingDurationPolicy(swInc, execIdx, "impute", 5, 1.0, 0.1, nil, nil, "")
+	if err != nil || impCnt != 1 {
+		t.Fatalf("applyMissingDurationPolicy(multi-incarnation execIndex) = (%d, %v)", impCnt, err)
+	}
+	if swInc[1].ExecutionDurationSec != 10.0 {
+		t.Errorf("expected missing-job on lq-other to impute 10.0 from distinct inc0 in execIndex, got %v", swInc[1].ExecutionDurationSec)
+	}
+
+	// 6. (Item 13-outage) If shutdown/cancel is active when ScaleDeployment(0) fails, abort phantom outage
+	// immediately so reports do not retain an open OutageInterval.
+	stopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer stopSrv.Close()
+	hostStop, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: stopSrv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wMgrStop, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "chamber-outage-stop",
+		HostClient:       hostStop,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wMgrStop.Close()
+	stopHealth := newWorkerHealth()
+	canceledCtx, cancelStop := context.WithCancel(context.Background())
+	cancelStop()
+	errStop := simulateWorkerClusterOutage(canceledCtx, &chamber.MultiKueueFederation{
+		Workers: map[string]*chamber.ChamberManager{"w1": wMgrStop},
+	}, "w1", true, 5.0, &outageState{
+		health: stopHealth,
+		out:    &bytes.Buffer{},
+		errOut: &bytes.Buffer{},
+	})
+	if errStop == nil {
+		t.Fatalf("expected ScaleDeployment error on canceled context")
+	}
+	if stopHealth.OfflineSnapshot()["w1"] {
+		t.Errorf("canceled ScaleDeployment(0) left phantom offline state on w1")
+	}
+	if intervals := stopHealth.Report().WorkerOutageIntervals["w1"]; len(intervals) != 0 {
+		t.Errorf("canceled ScaleDeployment(0) left phantom OutageInterval: %+v", intervals)
 	}
 }

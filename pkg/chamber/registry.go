@@ -401,8 +401,12 @@ func (m *ChamberManager) EnsureRegistryConnection(ctx context.Context, timeout t
 		timeout = 45 * time.Second
 	}
 
+	startGen := m.closeGen.Load()
 	m.pfMu.Lock()
 	defer m.pfMu.Unlock()
+	if m.closeGen.Load() != startGen {
+		return "", fmt.Errorf("chamber manager closed while establishing registry connection")
+	}
 
 	regPort := m.EffectiveRegistryPort()
 	client := m.noProxyClient(0)
@@ -441,6 +445,10 @@ func (m *ChamberManager) EnsureRegistryConnection(ctx context.Context, timeout t
 	})
 	if err != nil {
 		return "", err
+	}
+	if m.closeGen.Load() != startGen {
+		pf.Close()
+		return "", fmt.Errorf("chamber manager closed during registry port-forward setup")
 	}
 	m.registryPF = pf
 	m.registryPFPort = pf.LocalPort()

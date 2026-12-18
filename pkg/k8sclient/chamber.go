@@ -133,6 +133,8 @@ type ChamberClient struct {
 	reconnectFn func(context.Context) error
 
 	reconnectMu       sync.Mutex
+	reconnectGen      atomic.Uint64
+	lastReconnectErr  error
 	mu                sync.RWMutex
 	wrappedTransports []*reconnectRoundTripper
 	closed            atomic.Bool
@@ -253,12 +255,21 @@ func (c *ChamberClient) triggerReconnect(ctx context.Context) error {
 	if c == nil || c.closed.Load() || c.reconnectFn == nil {
 		return nil
 	}
+	seenGen := c.reconnectGen.Load()
 	c.reconnectMu.Lock()
 	defer c.reconnectMu.Unlock()
 	if c.closed.Load() {
 		return nil
 	}
-	return c.reconnectFn(ctx)
+	// Singleflight deduplication: if another goroutine completed a reconnect while we waited on
+	// reconnectMu, reuse its result instead of running N serial port-forward reconnects.
+	if c.reconnectGen.Load() != seenGen {
+		return c.lastReconnectErr
+	}
+	err := c.reconnectFn(ctx)
+	c.lastReconnectErr = err
+	c.reconnectGen.Add(1)
+	return err
 }
 
 // NewChamberClientFromKubeconfig loads a chamber kubeconfig file and returns a ChamberClient.

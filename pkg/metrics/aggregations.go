@@ -270,15 +270,18 @@ func ReportCounterWithQueryEnd(
 			evalTimes = fullWinTimes
 		}
 	}
-	// When counterEnd extends past end to include the final Prometheus scrape flush, append
-	// counterEnd as a separate rolling-window evaluation slot instead of shifting t==end forward.
-	// Keeping t==end intact ensures a 30s run (span==windowSec) does not drop early [start, counterEnd-windowSec]
-	// completions while still capturing post-end flush completions in [max(start, counterEnd-windowSec), counterEnd].
-	if counterEnd > end+1e-6 && (len(evalTimes) == 0 || evalTimes[len(evalTimes)-1] < counterEnd-1e-6) {
-		evalTimes = append(evalTimes, counterEnd)
-	}
+	// Only consider an extra trailing flush slot at t=counterEnd when counterEnd extends past
+	// end by strictly less than windowSec (so [counterEnd-windowSec, counterEnd] still overlaps
+	// [start, end]) AND a label group actually observed a post-end counter increment in (end, counterEnd].
+	// Avoiding unconditional trailing zero slots prevents a 30s run (span==windowSec) with no
+	// post-end increments from diluting [1.0] into [1.0, 0.0] (halving P50/AVG).
+	allowFlushSlot := counterEnd > end+1e-6 &&
+		(counterEnd-end) < windowSec-1e-9 &&
+		(len(evalTimes) == 0 || evalTimes[len(evalTimes)-1] < counterEnd-1e-6)
 
 	groupIncreases := make(map[string][]float64)
+	groupFlushInc := make(map[string]float64)
+	groupHasPostEndInc := make(map[string]bool)
 	groupTotals := make(map[string]float64)
 
 	for _, s := range seriesList {
@@ -330,6 +333,35 @@ func ReportCounterWithQueryEnd(
 			}
 		}
 
+		if allowFlushSlot {
+			endPtIdx := curIdx
+			for endPtIdx+1 < nPts && boundedPts[endPtIdx+1].Timestamp <= end+1e-9 {
+				endPtIdx++
+			}
+			valAtEnd := baselineAtStart
+			if endPtIdx >= 0 {
+				valAtEnd = boundedPts[endPtIdx].Value
+			}
+			if boundedPts[nPts-1].Value > valAtEnd+1e-9 {
+				groupHasPostEndInc[lblStr] = true
+			}
+			flushCurVal := boundedPts[nPts-1].Value
+			flushPrevT := counterEnd - windowSec
+			flushPrevVal := baselineAtStart
+			if flushPrevT >= start-1e-9 {
+				fPrevIdx := prevIdx
+				for fPrevIdx+1 < nPts && boundedPts[fPrevIdx+1].Timestamp <= flushPrevT+1e-9 {
+					fPrevIdx++
+				}
+				if fPrevIdx >= 0 {
+					flushPrevVal = boundedPts[fPrevIdx].Value
+				}
+			}
+			if diff := flushCurVal - flushPrevVal; diff > 0 {
+				groupFlushInc[lblStr] += diff
+			}
+		}
+
 		if totalInc := boundedPts[nPts-1].Value - baselineAtStart; totalInc > 0 {
 			groupTotals[lblStr] += totalInc
 		}
@@ -339,7 +371,11 @@ func ReportCounterWithQueryEnd(
 
 	rows := make([]CounterRow, 0, len(keys))
 	for _, lblStr := range keys {
-		p50, p90, p99, avg, ok := schema.SummarizeSamples(groupIncreases[lblStr])
+		samples := groupIncreases[lblStr]
+		if allowFlushSlot && groupHasPostEndInc[lblStr] {
+			samples = append(append([]float64(nil), samples...), groupFlushInc[lblStr])
+		}
+		p50, p90, p99, avg, ok := schema.SummarizeSamples(samples)
 		if !ok {
 			continue
 		}

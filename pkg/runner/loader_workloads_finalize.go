@@ -218,6 +218,16 @@ func finalizeWorkflowIncarnations(
 				skippedAdmitted = append(skippedAdmitted, [3]string{key.Namespace, key.Kind, key.Name})
 			}
 
+			hasLaterIncarnation := (inc.IncID + 1) < len(incs)
+			effDelEpoch := inc.DeletedEpoch
+			effDelTSStr := inc.DeletedTSStr
+			if effDelEpoch == nil && hasLaterIncarnation {
+				nextEp := incs[inc.IncID+1].FirstSeenEpoch
+				synth := max(localT0Anchor+0.01, nextEp-0.05)
+				effDelEpoch = &synth
+				effDelTSStr = schema.FormatEpochISO(&synth, true)
+			}
+
 			if inc.FirstSeenState != "NotAdmitted" {
 				cand := newAdmittedCandidateFromInc(inc, info, orderedMembers)
 				cand.PreemptItem = inc.ScheduledItem
@@ -229,17 +239,11 @@ func finalizeWorkflowIncarnations(
 				}
 				cand.PreemptItemFromExecIndex = preemptFromExecIndex
 				cand.NotAdmittedEpoch = inc.NotAdmittedEpoch
+				if cand.DeletedEpoch == nil && effDelEpoch != nil {
+					cand.DeletedEpoch = effDelEpoch
+					cand.DeletedTSStr = effDelTSStr
+				}
 				admittedCandidates = append(admittedCandidates, cand)
-			}
-
-			hasLaterIncarnation := (inc.IncID + 1) < len(incs)
-			effDelEpoch := inc.DeletedEpoch
-			effDelTSStr := inc.DeletedTSStr
-			if effDelEpoch == nil && hasLaterIncarnation {
-				nextEp := incs[inc.IncID+1].FirstSeenEpoch
-				synth := max(localT0Anchor+0.01, nextEp-0.05)
-				effDelEpoch = &synth
-				effDelTSStr = schema.FormatEpochISO(&synth, true)
 			}
 
 			if effDelEpoch != nil && *effDelEpoch > localT0Anchor+1e-6 {

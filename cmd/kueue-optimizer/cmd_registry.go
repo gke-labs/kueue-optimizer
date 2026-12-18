@@ -22,6 +22,8 @@ import (
 	"strings"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -148,90 +150,132 @@ func runRegistryStatus(ctx context.Context, args []string, stdout, stderr io.Wri
 			fs.BoolVar(&asJSON, "json", false, "Emit machine-readable JSON output")
 		},
 		func(mgr *chamber.ChamberManager, _ string) int {
-			host, err := mgr.EnsureHostClient()
-			if err != nil {
-				fmt.Fprintf(stderr, "ERROR: %v\n", err)
-				return 1
-			}
-			depCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			dep, depErr := host.GetDeployment(depCtx, mgr.ChamberNamespace, "kwok-registry")
-			cancel()
-			if depErr != nil || dep == nil {
-				msg := fmt.Sprintf("No per-chamber registry found in namespace '%s'.", mgr.ChamberNamespace)
-				if asJSON {
-					raw, _ := json.MarshalIndent(map[string]any{
-						"namespace": mgr.ChamberNamespace,
-						"running":   false,
-						"message":   msg,
-					}, "", "  ")
-					fmt.Fprintln(stdout, string(raw))
-				} else {
-					fmt.Fprintln(stdout, msg)
-				}
-				return 1
-			}
-
-			readyReplicas := int(dep.Status.ReadyReplicas)
-			memUsage, _ := mgr.GetChamberRegistryMemoryUsage(ctx)
-			images := []chamber.RegistryImageEntry{}
-			if readyReplicas > 0 {
-				if listed, lErr := mgr.ListChamberRegistryImages(ctx); lErr == nil && listed != nil {
-					images = listed
-				}
-			}
-
-			regPort := mgr.EffectiveRegistryPort()
-			if asJSON {
-				var memJSON any = map[string]any{}
-				if memUsage != nil {
-					memJSON = memUsage
-				}
-				payload := map[string]any{
-					"namespace":      mgr.ChamberNamespace,
-					"running":        readyReplicas > 0,
-					"ready_replicas": readyReplicas,
-					"endpoint":       fmt.Sprintf("localhost:%d", regPort),
-					"node_port":      regPort,
-					"memory_usage":   memJSON,
-					"images":         images,
-				}
-				raw, _ := json.MarshalIndent(payload, "", "  ")
-				fmt.Fprintln(stdout, string(raw))
-				return 0
-			}
-
-			statusLabel := "NotReady"
-			if readyReplicas > 0 {
-				statusLabel = "Ready"
-			}
-			fmt.Fprintln(stdout, "================================================================================")
-			fmt.Fprintln(stdout, "  KUEUE-OPTIMIZER PER-CHAMBER IN-MEMORY IMAGE REGISTRY")
-			fmt.Fprintln(stdout, "================================================================================")
-			fmt.Fprintf(stdout, "  Chamber Namespace  : %s\n", mgr.ChamberNamespace)
-			fmt.Fprintf(stdout, "  Status             : %s (readyReplicas=%d)\n", statusLabel, readyReplicas)
-			fmt.Fprintf(stdout, "  Endpoint / NodePort: localhost:%d (NodePort %d -> 5000)\n", regPort, regPort)
-			if memUsage != nil {
-				fmt.Fprintf(stdout,
-					"  RAM (tmpfs) Usage  : %.2f MiB / %.2f MiB (%s, avail %.2f MiB on %s)\n",
-					memUsage.UsedMiB, memUsage.TotalMiB, memUsage.UsePercent, memUsage.AvailableMiB, memUsage.Mountpoint,
-				)
-			}
-			fmt.Fprintf(stdout, "  Stored Images (%d):\n", len(images))
-			if len(images) == 0 {
-				fmt.Fprintln(stdout, "    (empty)")
-			} else {
-				for _, img := range images {
-					digStr := ""
-					if img.Digest != "" {
-						digStr = "  [" + img.Digest + "]"
-					}
-					fmt.Fprintf(stdout, "    - %s%s\n", img.ImageRef, digStr)
-				}
-			}
-			fmt.Fprintln(stdout, "================================================================================")
-			return 0
+			return runRegistryStatusWithManager(ctx, mgr, asJSON, stdout, stderr)
 		},
 	)
+}
+
+func runRegistryStatusWithManager(ctx context.Context, mgr *chamber.ChamberManager, asJSON bool, stdout, stderr io.Writer) int {
+	host, err := mgr.EnsureHostClient()
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
+	}
+	depCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	dep, depErr := host.GetDeployment(depCtx, mgr.ChamberNamespace, "kwok-registry")
+	cancel()
+	if depErr != nil {
+		if !apierrors.IsNotFound(depErr) {
+			errMsg := fmt.Sprintf("failed to query kwok-registry deployment in namespace '%s': %v", mgr.ChamberNamespace, depErr)
+			if asJSON {
+				raw, _ := json.MarshalIndent(map[string]any{
+					"namespace": mgr.ChamberNamespace,
+					"running":   false,
+					"error":     errMsg,
+				}, "", "  ")
+				fmt.Fprintln(stdout, string(raw))
+			} else {
+				fmt.Fprintf(stderr, "ERROR: %s\n", errMsg)
+			}
+			return 1
+		}
+		dep = nil
+	}
+	if dep == nil {
+		msg := fmt.Sprintf("No per-chamber registry found in namespace '%s'.", mgr.ChamberNamespace)
+		if asJSON {
+			raw, _ := json.MarshalIndent(map[string]any{
+				"namespace": mgr.ChamberNamespace,
+				"running":   false,
+				"message":   msg,
+			}, "", "  ")
+			fmt.Fprintln(stdout, string(raw))
+		} else {
+			fmt.Fprintln(stdout, msg)
+		}
+		return 1
+	}
+
+	readyReplicas := int(dep.Status.ReadyReplicas)
+	memUsage, memErr := mgr.GetChamberRegistryMemoryUsage(ctx)
+	images := []chamber.RegistryImageEntry{}
+	var listErr error
+	if readyReplicas > 0 {
+		listed, lErr := mgr.ListChamberRegistryImages(ctx)
+		if lErr != nil {
+			listErr = lErr
+		} else if listed != nil {
+			images = listed
+		}
+	}
+
+	regPort := mgr.EffectiveRegistryPort()
+	if asJSON {
+		var memJSON any = map[string]any{}
+		if memUsage != nil {
+			memJSON = memUsage
+		}
+		payload := map[string]any{
+			"namespace":      mgr.ChamberNamespace,
+			"running":        readyReplicas > 0,
+			"ready_replicas": readyReplicas,
+			"endpoint":       fmt.Sprintf("localhost:%d", regPort),
+			"node_port":      regPort,
+			"memory_usage":   memJSON,
+			"images":         images,
+		}
+		if readyReplicas > 0 && memErr != nil {
+			payload["memory_usage_error"] = memErr.Error()
+		}
+		if listErr != nil {
+			payload["error"] = fmt.Sprintf("failed to list chamber registry images: %v", listErr)
+		}
+		raw, _ := json.MarshalIndent(payload, "", "  ")
+		fmt.Fprintln(stdout, string(raw))
+		if listErr != nil {
+			return 1
+		}
+		return 0
+	}
+
+	statusLabel := "NotReady"
+	if readyReplicas > 0 {
+		statusLabel = "Ready"
+	}
+	fmt.Fprintln(stdout, "================================================================================")
+	fmt.Fprintln(stdout, "  KUEUE-OPTIMIZER PER-CHAMBER IN-MEMORY IMAGE REGISTRY")
+	fmt.Fprintln(stdout, "================================================================================")
+	fmt.Fprintf(stdout, "  Chamber Namespace  : %s\n", mgr.ChamberNamespace)
+	fmt.Fprintf(stdout, "  Status             : %s (readyReplicas=%d)\n", statusLabel, readyReplicas)
+	fmt.Fprintf(stdout, "  Endpoint / NodePort: localhost:%d (NodePort %d -> 5000)\n", regPort, regPort)
+	if memUsage != nil {
+		fmt.Fprintf(stdout,
+			"  RAM (tmpfs) Usage  : %.2f MiB / %.2f MiB (%s, avail %.2f MiB on %s)\n",
+			memUsage.UsedMiB, memUsage.TotalMiB, memUsage.UsePercent, memUsage.AvailableMiB, memUsage.Mountpoint,
+		)
+	} else if readyReplicas > 0 && memErr != nil {
+		fmt.Fprintf(stdout, "  RAM (tmpfs) Usage  : unavailable (%v)\n", memErr)
+	}
+	if listErr != nil {
+		fmt.Fprintf(stdout, "  Stored Images      : unavailable (%v)\n", listErr)
+		fmt.Fprintln(stdout, "================================================================================")
+		fmt.Fprintf(stderr, "ERROR: failed to list chamber registry images: %v\n", listErr)
+		return 1
+	}
+	fmt.Fprintf(stdout, "  Stored Images (%d):\n", len(images))
+	if len(images) == 0 {
+		fmt.Fprintln(stdout, "    (empty)")
+	} else {
+		for _, img := range images {
+			digStr := ""
+			if img.Digest != "" {
+				digStr = "  [" + img.Digest + "]"
+			}
+			fmt.Fprintf(stdout, "    - %s%s\n", img.ImageRef, digStr)
+		}
+	}
+	fmt.Fprintln(stdout, "================================================================================")
+	return 0
 }
 
 func runRegistryStage(ctx context.Context, args []string, stdout, stderr io.Writer) int {

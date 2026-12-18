@@ -278,8 +278,11 @@ func classifyTypedWorkloadForSaturation(
 		}
 	}
 
-	// Case 3: Excluded (interrupted) vs admitted-with-pending-pods vs unadmitted.
+	// Case 3: Excluded (interrupted) vs admitted-with-pending-pods vs deactivated vs unadmitted.
 	wasInterrupted := isEvictedTrue || isPreemptedTrue || isFailedFinish || hasFailedPods || requeueCnt > 0 || isResubmittedT0PreemptionTyped(wl)
+	if !wasInterrupted && !isAdmittedTrue && wl.Spec.Active != nil && !*wl.Spec.Active {
+		return WorkloadSaturationClassification{Outcome: "out_of_window", PodCount: wlPodCount}
+	}
 	outcome := "pending"
 	if wasInterrupted {
 		outcome = "excluded_interrupted"

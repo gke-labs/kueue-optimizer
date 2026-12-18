@@ -141,6 +141,8 @@ type ParsedWorkload struct {
 	LocalQueue             string
 	PriorityClass          string
 	PriorityValue          int
+	PriorityKind           string // "WPC" | "PriorityClass" | ""
+	PriorityExplicit       bool
 	TotalPods              int
 	TotalRequests          map[string]float64
 	PerPodRequests         map[string]float64

@@ -118,7 +118,16 @@ func TestClusterWatchCacheInformersReceiveLiveEvents(t *testing.T) {
 		t.Fatalf("informer cache did not observe created pod/workload: pods=%d (%v) wls=%d (%v)", len(pods), err, len(wls), err2)
 	}
 
-	// Verify MarkUnhealthy blocks List* calls too (never serving stale cache).
+	// Verify MarkUnhealthy closes active watches, blocks List* while watches cannot re-open,
+	// and recovers automatically once watches can re-open (never stalling until 5-10m timeout).
+	var blockPodWatch atomic.Bool
+	blockPodWatch.Store(true)
+	cs.PrependWatchReactor("pods", func(_ k8stesting.Action) (bool, watch.Interface, error) {
+		if blockPodWatch.Load() {
+			return true, nil, errors.New("simulated watch reconnect outage")
+		}
+		return false, nil, nil
+	})
 	wc.MarkUnhealthy()
 	if wc.IsHealthy() {
 		t.Fatalf("expected IsHealthy() == false after MarkUnhealthy()")
@@ -128,6 +137,22 @@ func TestClusterWatchCacheInformersReceiveLiveEvents(t *testing.T) {
 	}
 	if _, err := wc.ListWorkloads("workloads"); err == nil {
 		t.Fatalf("expected ListWorkloads to fail when watch cache is unhealthy")
+	}
+	blockPodWatch.Store(false)
+	recDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(recDeadline) {
+		if wc.IsHealthy() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !wc.IsHealthy() {
+		t.Fatalf("expected MarkUnhealthy() to force watch reopen and recover IsHealthy() == true")
+	}
+
+	// Double Start() must return an error instead of launching duplicate informer goroutines.
+	if err := wc.Start(ctx, time.Second); err == nil {
+		t.Fatalf("expected second Start() call to return an error")
 	}
 }
 
@@ -304,7 +329,8 @@ func TestHealthTrackingWatchWatchListBookmarkAndCleanEOF(t *testing.T) {
 		t.Fatalf("WatchList mode must stay unhealthy after pre-bookmark EOF")
 	}
 
-	// Attempt 2: WatchList receives initial-events-end bookmark -> healthy=true -> clean EOF -> healthy=false!
+	// Attempt 2: WatchList receives initial-events-end bookmark -> stays unhealthy until
+	// handleWatch calls ResultChan() post-store.Replace -> healthy=true -> clean EOF -> healthy=false!
 	fake2 := watch.NewFake()
 	gen2 := ti.watchGen.Add(1)
 	hw2 := newHealthTrackingWatch(fake2, ti, gen2, true, markHealthy)
@@ -322,8 +348,17 @@ func TestHealthTrackingWatchWatchListBookmarkAndCleanEOF(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for Bookmark event")
 	}
+	if ti.healthy.Load() {
+		t.Fatalf("WatchList mode must NOT mark healthy before Reflector.handleWatch resumes ResultChan() after store.Replace")
+	}
+	// Simulate Reflector.handleWatch calling ResultChan() after store.Replace completes.
+	_ = hw2.ResultChan()
+	deadlineHealthy := time.Now().Add(time.Second)
+	for !ti.healthy.Load() && time.Now().Before(deadlineHealthy) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if !ti.healthy.Load() {
-		t.Fatalf("expected healthy=true once initial-events-end bookmark arrived")
+		t.Fatalf("expected healthy=true once handleWatch called ResultChan() post-bookmark")
 	}
 	// Simulate clean port-forward drop (channel closes without watch.Error / WatchErrorHandler).
 	fake2.Stop()
@@ -418,5 +453,40 @@ func TestChamberClientTriggerReconnectRespectsCloseWhileWaitingOnLock(t *testing
 	<-done2
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("triggerReconnect invoked reconnectFn %d times after Close() while waiting on lock, want 1", got)
+	}
+
+	// Singleflight dedup: 4 concurrent callers on an open client run reconnectFn exactly once.
+	inSF := make(chan struct{})
+	releaseSF := make(chan struct{})
+	var sfCalls atomic.Int32
+	cc2, err := NewChamberClientFromConfig(&rest.Config{
+		Host: "https://127.0.0.1:16497",
+	}, func(context.Context) error {
+		if sfCalls.Add(1) == 1 {
+			close(inSF)
+			<-releaseSF
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc2.Close()
+
+	sfDone := make(chan error, 4)
+	go func() { sfDone <- cc2.triggerReconnect(context.Background()) }()
+	<-inSF
+	for range 3 {
+		go func() { sfDone <- cc2.triggerReconnect(context.Background()) }()
+	}
+	time.Sleep(30 * time.Millisecond)
+	close(releaseSF)
+	for range 4 {
+		if err := <-sfDone; err != nil {
+			t.Fatalf("unexpected singleflight error: %v", err)
+		}
+	}
+	if got := sfCalls.Load(); got != 1 {
+		t.Fatalf("singleflight triggerReconnect invoked reconnectFn %d times for 4 concurrent callers, want 1", got)
 	}
 }

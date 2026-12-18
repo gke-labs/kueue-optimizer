@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
@@ -1006,8 +1007,16 @@ func TestQueryClusterStatusDeadWorkerFastFail404AndMidQueryWatchFallback(t *test
 	}
 
 	// 3. Mid-query WatchCache degradation: ClusterQueues served from synced watch cache (with watchJobSets=false),
-	// JobSets hits REST server which simulates a watch drop via wc.MarkUnhealthy(), and subsequent
-	// Workloads + Pods steps MUST seamlessly fall back to live ChamberClient REST!
+	// JobSets hits REST server which simulates a watch drop via wc.MarkUnhealthy() while watches
+	// cannot re-open, and subsequent Workloads + Pods steps MUST seamlessly fall back to live REST!
+	csWC := fake.NewSimpleClientset()
+	var blockReopen atomic.Bool
+	csWC.PrependWatchReactor("pods", func(_ k8stesting.Action) (bool, watch.Interface, error) {
+		if blockReopen.Load() {
+			return true, nil, errors.New("watch outage")
+		}
+		return false, nil, nil
+	})
 	scheme := k8sruntime.NewScheme()
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{
 		k8sclient.WorkloadV1Beta2GVR:     "WorkloadList",
@@ -1020,7 +1029,7 @@ func TestQueryClusterStatusDeadWorkerFastFail404AndMidQueryWatchFallback(t *test
 			"status":     map[string]any{"admittedWorkloads": int64(2)},
 		}},
 	)
-	wc := k8sclient.NewClusterWatchCacheFromClients(fake.NewSimpleClientset(), dyn, false)
+	wc := k8sclient.NewClusterWatchCacheFromClients(csWC, dyn, false)
 	if err := wc.Start(ctx, 5*time.Second); err != nil {
 		t.Fatalf("wc.Start: %v", err)
 	}
@@ -1032,6 +1041,7 @@ func TestQueryClusterStatusDeadWorkerFastFail404AndMidQueryWatchFallback(t *test
 		switch {
 		case strings.Contains(r.URL.Path, "jobsets"):
 			// Watch cache goes unhealthy mid-query right after Step 1 (ClusterQueues) succeeded!
+			blockReopen.Store(true)
 			wc.MarkUnhealthy()
 			_, _ = w.Write([]byte(`{"items":[]}`))
 		case strings.Contains(r.URL.Path, "workloads"):
@@ -1109,12 +1119,119 @@ func TestStartOrRestartAPIServerPFLockedDoesNotReuseClientWithUnknownDigestWhenD
 	cctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	mgr.pfMu.Lock()
-	gotCC, err := mgr.startOrRestartAPIServerPFLocked(cctx, "/nonexistent/kubeconfig", "fresh-sha256-digest", nil, time.Second)
+	gotCC, err := mgr.startOrRestartAPIServerPFLocked(cctx, "/nonexistent/kubeconfig", "fresh-sha256-digest", nil, mgr.closeGen.Load(), time.Second)
 	mgr.pfMu.Unlock()
 	if err == nil || gotCC == cc {
 		t.Fatalf("expected startOrRestartAPIServerPFLocked to reject reusing client with unknown digest when fresh kcDigest is provided, got cc=%v err=%v", gotCC, err)
 	}
 	if readyzCalls.Load() != 0 {
 		t.Errorf("expected stale unknown-digest client NOT to be probed for reuse, readyzCalls=%d", readyzCalls.Load())
+	}
+
+	// Same check on public EnsureKWOKConnection when diskDigest is already populated on mgr.
+	mgr.mu.Lock()
+	mgr.kubeconfigDigest = "rotated-disk-digest"
+	mgr.mu.Unlock()
+	gotCC2, err2 := mgr.EnsureKWOKConnection(cctx, false)
+	if err2 == nil || gotCC2 == cc {
+		t.Fatalf("EnsureKWOKConnection bypassed PKI rotation for unknown-digest client: cc=%v err=%v", gotCC2, err2)
+	}
+	if readyzCalls.Load() != 0 {
+		t.Errorf("EnsureKWOKConnection probed stale unknown-digest client despite known diskDigest: readyzCalls=%d", readyzCalls.Load())
+	}
+}
+
+func TestPass5CloseGenAbortsQueuedEnsureAndPreloadedDeadWorkerReachableFalse(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. EnsureKWOKConnection queued on pfMu while Close() holds pfMu MUST abort post-Close()
+	// instead of dialing a brand-new leaked connection.
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-close-queued",
+		HostClient:       k8sclient.NewHostClientFromClients(nil, fake.NewClientset(), nil),
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.pfMu.Lock()
+	ensureErrCh := make(chan error, 1)
+	go func() {
+		_, cErr := mgr.EnsureKWOKConnection(ctx, false)
+		ensureErrCh <- cErr
+	}()
+	time.Sleep(30 * time.Millisecond)
+	// Bump closeGen as Close() does before releasing pfMu.
+	mgr.closeGen.Add(1)
+	mgr.pfMu.Unlock()
+	select {
+	case cErr := <-ensureErrCh:
+		if cErr == nil || !strings.Contains(cErr.Error(), "closed") {
+			t.Fatalf("queued EnsureKWOKConnection expected close-abort error, got %v", cErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued EnsureKWOKConnection timed out")
+	}
+
+	// 2. queryClusterStatusCore with PreloadedWorkloads != nil + IncludePods == true MUST return
+	// Reachable=false when worker is disconnected (cc == nil) or Pods returns 404/403!
+	disconnMgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-preloaded-disconn",
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disconnMgr.Close()
+	disconnSnap := queryClusterStatusCore(ctx, disconnMgr, clusterStatusQuerySpec{
+		IncludeWorkloads:   true,
+		IncludePods:        true,
+		PreloadedWorkloads: []map[string]any{},
+		FastFail:           true,
+	})
+	if disconnSnap.Reachable {
+		t.Errorf("disconnected worker with PreloadedWorkloads + IncludePods reported Reachable=true, want false")
+	}
+
+	// 404 Pods with PreloadedWorkloads + FastFail=true must also report Reachable=false (0 live steps succeeded).
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv404.Close()
+	cc404, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv404.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc404.Close()
+	mgr404, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-preloaded-404",
+		ChamberClient:    cc404,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr404.Close()
+	snap404 := queryClusterStatusCore(ctx, mgr404, clusterStatusQuerySpec{
+		IncludeWorkloads:   true,
+		IncludePods:        true,
+		PreloadedWorkloads: []map[string]any{},
+		FastFail:           true,
+		RequestTimeout:     500 * time.Millisecond,
+	})
+	if snap404.Reachable {
+		t.Errorf("worker with 404 Pods + PreloadedWorkloads reported Reachable=true, want false")
+	}
+
+	// Manager lightweight query with ONLY PreloadedWorkloads (needsLive == false) stays Reachable=true.
+	mgrPreSnap := queryClusterStatusCore(ctx, disconnMgr, clusterStatusQuerySpec{
+		IncludeWorkloads:   true,
+		PreloadedWorkloads: []map[string]any{},
+	})
+	if !mgrPreSnap.Reachable {
+		t.Errorf("preloaded-only query (no live steps requested) expected Reachable=true")
 	}
 }

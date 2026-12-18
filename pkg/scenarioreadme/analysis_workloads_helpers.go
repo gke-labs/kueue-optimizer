@@ -116,25 +116,28 @@ func handleWorkflowDeletedEvent(
 
 func parsePriorityAnnotation(annotations map[string]any) (int, bool) {
 	rawPrio, exists := annotations["kueue-optimizer.gke.io/priority"]
-	if !exists {
+	if !exists || rawPrio == nil {
 		return 0, false
 	}
 	if f, ok := schema.AsFloat64(rawPrio); ok {
-		return int(f), true
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return int(f), true
+		}
+		return 0, false
 	}
 	if s, ok := rawPrio.(string); ok {
 		if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			return int(f), true
 		}
 	}
-	return 0, true
+	return 0, false
 }
 
 func extractWorkflowPriority(
 	obj, labels, annotations map[string]any,
 	prioMaps priorityValueMaps,
 	kind string,
-) (string, int) {
+) (name string, val int, prioKind string, explicit bool) {
 	// 1. Kueue WorkloadPriorityClass reference (label/annotation) resolves strictly against WPCs.
 	wpcName := strings.TrimSpace(firstNonEmpty(
 		labels["kueue.x-k8s.io/priority-class"],
@@ -142,12 +145,12 @@ func extractWorkflowPriority(
 	))
 	if wpcName != "" {
 		if val, ok := prioMaps.wpc[wpcName]; ok {
-			return wpcName, val
+			return wpcName, val, "WPC", true
 		}
 		if annVal, ok := parsePriorityAnnotation(annotations); ok {
-			return wpcName, annVal
+			return wpcName, annVal, "WPC", true
 		}
-		return wpcName, 0
+		return wpcName, 0, "WPC", true
 	}
 
 	// 2. Pod spec priorityClassName resolves strictly against Kubernetes PriorityClasses.
@@ -171,22 +174,22 @@ func extractWorkflowPriority(
 	}
 	if k8sPCName != "" {
 		if val, ok := prioMaps.k8sPC[k8sPCName]; ok {
-			return k8sPCName, val
+			return k8sPCName, val, "PriorityClass", true
 		}
 		if annVal, ok := parsePriorityAnnotation(annotations); ok {
-			return k8sPCName, annVal
+			return k8sPCName, annVal, "PriorityClass", true
 		}
-		return k8sPCName, 0
+		return k8sPCName, 0, "PriorityClass", true
 	}
 
 	// 3. Explicit priority annotation or Kubernetes globalDefault PriorityClass.
 	if annVal, ok := parsePriorityAnnotation(annotations); ok {
-		return "<default>", annVal
+		return "<default>", annVal, "", true
 	}
 	if prioMaps.globalDefaultName != "" {
-		return prioMaps.globalDefaultName, prioMaps.globalDefaultVal
+		return prioMaps.globalDefaultName, prioMaps.globalDefaultVal, "PriorityClass", false
 	}
-	return "<default>", 0
+	return "<default>", 0, "", false
 }
 
 func extractReplicaCounts(
@@ -243,6 +246,8 @@ type buildWorkloadParams struct {
 	localQueue       string
 	priorityClass    string
 	priorityValue    int
+	priorityKind     string
+	priorityExplicit bool
 	totalPods        int
 	totalRequests    map[string]float64
 	perPodRequests   map[string]float64
@@ -293,6 +298,8 @@ func buildParsedWorkload(execIndex *schema.ExecutionTimeIndex, p buildWorkloadPa
 		LocalQueue:             p.localQueue,
 		PriorityClass:          p.priorityClass,
 		PriorityValue:          p.priorityValue,
+		PriorityKind:           p.priorityKind,
+		PriorityExplicit:       p.priorityExplicit,
 		TotalPods:              p.totalPods,
 		TotalRequests:          maps.Clone(p.totalRequests),
 		PerPodRequests:         maps.Clone(p.perPodRequests),
@@ -321,7 +328,10 @@ func handlePodGroupMemberEvent(
 	arrEp float64,
 	evCreationEp *float64,
 	lqName, pcName string,
-	pcVal, totalPods int,
+	pcVal int,
+	pcKind string,
+	pcExplicit bool,
+	totalPods int,
 	totalReqs, perPodReqs map[string]float64,
 	podSetShapes []schema.PodSetShape,
 	annotations, labels map[string]any,
@@ -399,6 +409,12 @@ func handlePodGroupMemberEvent(
 		if existingPG.LocalQueue == "<none>" && lqName != "<none>" {
 			existingPG.LocalQueue = lqName
 		}
+		if !existingPG.PriorityExplicit && pcExplicit {
+			existingPG.PriorityClass = pcName
+			existingPG.PriorityValue = pcVal
+			existingPG.PriorityKind = pcKind
+			existingPG.PriorityExplicit = true
+		}
 		return nil
 	}
 
@@ -431,6 +447,8 @@ func handlePodGroupMemberEvent(
 		localQueue:       lqName,
 		priorityClass:    pcName,
 		priorityValue:    pcVal,
+		priorityKind:     pcKind,
+		priorityExplicit: pcExplicit,
 		totalPods:        totalPods,
 		totalRequests:    totalReqs,
 		perPodRequests:   perPodReqs,

@@ -176,14 +176,17 @@ var annotationKeysHoldingPodSetNames = map[string]bool{
 // or JobSet/LeaderWorkerSet exclusive topology keys) that must be rewritten with HashLabelKey
 // whenever --hash-label-keys is enabled.
 var annotationKeysHoldingLabelKeys = map[string]bool{
-	KueuePodSetRequiredTopologyAnnot:      true,
-	KueuePodSetPreferredTopologyAnnot:     true,
-	KueuePodSetSliceRequiredTopologyAnnot: true,
-	KueuePodGroupPodIndexLabelAnnot:       true,
-	JobSetExclusiveTopologyAnnot:          true,
-	JobSetGraduatedExclusiveTopologyAnnot: true,
-	LWSExclusiveTopologyAnnot:             true,
-	LWSSubGroupExclusiveTopologyAnnot:     true,
+	KueuePodSetRequiredTopologyAnnot:                       true,
+	KueuePodSetPreferredTopologyAnnot:                      true,
+	KueuePodSetSliceRequiredTopologyAnnot:                  true,
+	KueuePodGroupPodIndexLabelAnnot:                        true,
+	JobSetExclusiveTopologyAnnot:                           true,
+	"alpha.jobset.x-k8s.io/exclusive-topology":             true,
+	JobSetGraduatedExclusiveTopologyAnnot:                  true,
+	LWSExclusiveTopologyAnnot:                              true,
+	"leaderworkerset.x-k8s.io/exclusive-topology":          true,
+	LWSSubGroupExclusiveTopologyAnnot:                      true,
+	"leaderworkerset.x-k8s.io/subgroup-exclusive-topology": true,
 }
 
 // fixedPodSetNames lists standard controller-generated PodSet role names that carry no

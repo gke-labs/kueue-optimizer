@@ -134,7 +134,12 @@ func applyMissingDurationPolicy(
 	tierLQ := map[schema.NamespaceNameKey][]float64{}
 	var globalDurs []float64
 	seenSWExecKeys := map[schema.OwnerKindNameKey]bool{}
+	seenSWCreationEpochs := map[schema.OwnerKindNameKey][]float64{}
 	seenLWSIncarnations := map[OwnerKey]bool{}
+	recordSeenSWExecKey := func(k schema.OwnerKindNameKey, creationEpoch float64) {
+		seenSWExecKeys[k] = true
+		seenSWCreationEpochs[k] = append(seenSWCreationEpochs[k], creationEpoch)
+	}
 
 	for i := range scheduledWorkflows {
 		sw := &scheduledWorkflows[i]
@@ -160,13 +165,13 @@ func applyMissingDurationPolicy(
 				tierLQ[lqk] = append(tierLQ[lqk], sw.ExecutionDurationSec)
 			}
 			globalDurs = append(globalDurs, sw.ExecutionDurationSec)
-			seenSWExecKeys[ownerKey] = true
+			recordSeenSWExecKey(ownerKey, sw.CreationEpoch)
 			if sw.Name != sw.OwnerName() {
-				seenSWExecKeys[schema.OwnerKindNameKey{Namespace: sw.Namespace, Kind: sw.ObjectKind, Name: sw.Name}] = true
+				recordSeenSWExecKey(schema.OwnerKindNameKey{Namespace: sw.Namespace, Kind: sw.ObjectKind, Name: sw.Name}, sw.CreationEpoch)
 			}
 			if sw.ObjectKind == "Pod" {
 				if pgN := getPodMetaAnnotationOrLabel(asMap(sw.Manifest["metadata"]), "kueue.x-k8s.io/pod-group-name"); pgN != "" {
-					seenSWExecKeys[schema.OwnerKindNameKey{Namespace: sw.Namespace, Kind: "PodGroup", Name: pgN}] = true
+					recordSeenSWExecKey(schema.OwnerKindNameKey{Namespace: sw.Namespace, Kind: "PodGroup", Name: pgN}, sw.CreationEpoch)
 				}
 			}
 		}
@@ -188,7 +193,19 @@ func applyMissingDurationPolicy(
 				if overrideWorkloadNS != "" {
 					wNS = overrideWorkloadNS
 				}
-				if seenSWExecKeys[schema.OwnerKindNameKey{Namespace: wNS, Kind: wInfo.OwnerKind, Name: wInfo.OwnerName}] {
+				okKey := schema.OwnerKindNameKey{Namespace: wNS, Kind: wInfo.OwnerKind, Name: wInfo.OwnerName}
+				alreadySeen := false
+				if wInfo.CreationEpoch != nil && *wInfo.CreationEpoch > 0 {
+					for _, swCE := range seenSWCreationEpochs[okKey] {
+						if swCE <= 0 || math.Abs(swCE-*wInfo.CreationEpoch) <= 0.5 {
+							alreadySeen = true
+							break
+						}
+					}
+				} else {
+					alreadySeen = seenSWExecKeys[okKey]
+				}
+				if alreadySeen {
 					continue
 				}
 				dVal, err := wInfo.ResolvedDurationSec(defaultExecSec, durOpts)

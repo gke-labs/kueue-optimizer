@@ -703,8 +703,7 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 	//   - CQs with no in-window kueue_cluster_queue_resource_pending samples, and
 	//   - legacy Kueue versions that omit kueue_cluster_queue_resource_pending altogether.
 	cqsWithPendingByRes := make(map[string]map[string]bool)
-	cqsWithResPendingByResInWindow := make(map[string]map[string]bool)
-	cqsWithAnyResPendingPos := make(map[string]bool)
+	cqsWithAnyResPendingInWindow := make(map[string]bool)
 	for _, s := range rangeByName["kueue_cluster_queue_resource_pending"] {
 		cqName := strings.TrimSpace(s.Metric["cluster_queue"])
 		resName := strings.TrimSpace(s.Metric["resource"])
@@ -722,12 +721,8 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 			if err != nil || !isFiniteFloat(val) {
 				continue
 			}
-			if cqsWithResPendingByResInWindow[resName] == nil {
-				cqsWithResPendingByResInWindow[resName] = make(map[string]bool)
-			}
-			cqsWithResPendingByResInWindow[resName][cqName] = true
+			cqsWithAnyResPendingInWindow[cqName] = true
 			if val > 0 {
-				cqsWithAnyResPendingPos[cqName] = true
 				if cqsWithPendingByRes[resName] == nil {
 					cqsWithPendingByRes[resName] = make(map[string]bool)
 				}
@@ -760,7 +755,7 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 		if res == "pods" {
 			return cqsWithPendingByRes[res][entity] || cqsWithAnyPending[entity]
 		}
-		if cqsWithResPendingByResInWindow[res][entity] || cqsWithAnyResPendingPos[entity] {
+		if cqsWithAnyResPendingInWindow[entity] {
 			return cqsWithPendingByRes[res][entity]
 		}
 		return cqsWithAnyPending[entity]

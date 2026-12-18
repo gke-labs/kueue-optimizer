@@ -308,7 +308,7 @@ func resolveCandidatePriority(
 			prioVal = &v
 		}
 	}
-	if prioVal == nil && pcName != "" {
+	if prioVal == nil && pcName != "" && asString(labels["kueue.x-k8s.io/priority-class"]) == "" {
 		if kpc, ok := pi.K8sPriorityClasses[pcName]; ok {
 			v := asInt(kpc["value"], 0)
 			prioVal = &v

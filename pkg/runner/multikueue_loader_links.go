@@ -65,18 +65,6 @@ func appendUniqueIWL(bucket []InitialWorkloadPodGroup, iwl InitialWorkloadPodGro
 	return append(bucket, iwl)
 }
 
-func parseSplitLWSReplicaOwner(name string) (base string, rIdx int, ok bool) {
-	pos := strings.LastIndex(name, "-r")
-	if pos <= 0 || pos+2 >= len(name) {
-		return "", 0, false
-	}
-	idx, err := strconv.Atoi(name[pos+2:])
-	if err != nil || idx < 0 {
-		return "", 0, false
-	}
-	return name[:pos], idx, true
-}
-
 func sliceUnsplitWorkerLWSPodsForReplica(workerIWL InitialWorkloadPodGroup, baseOwner string, rIdx, totalReplicas int) InitialWorkloadPodGroup {
 	cp := workerIWL
 	if len(workerIWL.Pods) == 0 || totalReplicas <= 1 {
@@ -140,8 +128,10 @@ func sliceUnsplitWorkerLWSPodsForReplica(workerIWL InitialWorkloadPodGroup, base
 			countsByRepAndProf[best][prof]++
 		}
 	}
-	if rIdx >= 0 && rIdx < len(buckets) && len(buckets[rIdx]) > 0 {
+	if rIdx >= 0 && rIdx < len(buckets) {
 		cp.Pods = buckets[rIdx]
+	} else {
+		cp.Pods = nil
 	}
 	return cp
 }
@@ -223,29 +213,39 @@ func matchInitialLinks(
 		return nil
 	}
 
+	filterUnsplitLWS := func(found []InitialWorkloadPodGroup, ownerKind, baseOwner string, requireMKMarker bool) []InitialWorkloadPodGroup {
+		if len(found) == 0 {
+			return nil
+		}
+		var out []InitialWorkloadPodGroup
+		for _, c := range found {
+			if c.OwnerKind != "" && c.OwnerKind != "PodGroup" && c.OwnerKind != ownerKind {
+				continue
+			}
+			if c.OwnerKind == ownerKind && baseOwner != "" && c.OwnerName != "" && c.OwnerName != baseOwner {
+				continue
+			}
+			if requireMKMarker && c.MultiKueueOrigin == "" && c.PrebuiltWorkloadName == "" && c.MultiKueueOriginUID == "" {
+				continue
+			}
+			out = append(out, c)
+		}
+		return out
+	}
+
 	findUnsplitLWSChunks := func(wName string, mIWL InitialWorkloadPodGroup, baseOwner string, rIdx int, requireMKMarker bool) []InitialWorkloadPodGroup {
 		repSuffix := fmt.Sprintf("-r%d", rIdx)
 		if baseWL := strings.TrimSuffix(mIWL.ScrapedWorkloadName, repSuffix); baseWL != "" && baseWL != mIWL.ScrapedWorkloadName {
-			if found := byWorkload[wlIdxKey{worker: wName, ns: mIWL.Namespace, wl: baseWL}]; len(found) > 0 {
+			if found := filterUnsplitLWS(byWorkload[wlIdxKey{worker: wName, ns: mIWL.Namespace, wl: baseWL}], mIWL.OwnerKind, baseOwner, requireMKMarker); len(found) > 0 {
 				return found
 			}
 		}
 		if baseUID := strings.TrimSuffix(mIWL.MultiKueueOriginUID, repSuffix); baseUID != "" && baseUID != mIWL.MultiKueueOriginUID {
-			if found := byOriginUID[wlIdxKey{worker: wName, ns: mIWL.Namespace, wl: baseUID}]; len(found) > 0 {
+			if found := filterUnsplitLWS(byOriginUID[wlIdxKey{worker: wName, ns: mIWL.Namespace, wl: baseUID}], mIWL.OwnerKind, baseOwner, requireMKMarker); len(found) > 0 {
 				return found
 			}
 		}
-		found := byOwner[ownerIdxKey{worker: wName, ns: mIWL.Namespace, kind: mIWL.OwnerKind, name: baseOwner}]
-		if len(found) == 0 || !requireMKMarker {
-			return found
-		}
-		var mkOnly []InitialWorkloadPodGroup
-		for _, c := range found {
-			if c.MultiKueueOrigin != "" || c.PrebuiltWorkloadName != "" || c.MultiKueueOriginUID != "" {
-				mkOnly = append(mkOnly, c)
-			}
-		}
-		return mkOnly
+		return filterUnsplitLWS(byOwner[ownerIdxKey{worker: wName, ns: mIWL.Namespace, kind: mIWL.OwnerKind, name: baseOwner}], mIWL.OwnerKind, baseOwner, requireMKMarker)
 	}
 
 	findOwnerChunks := func(wName string, mIWL InitialWorkloadPodGroup, requireMKMarker bool) []InitialWorkloadPodGroup {
@@ -307,12 +307,14 @@ func matchInitialLinks(
 	lwsSplitReplicaCount := make(map[[2]string]int)
 	for _, mChunks := range groupedMgmt {
 		m0 := mChunks[0]
-		if m0.OwnerKind == "LeaderWorkerSet" {
-			if baseOwner, rIdx, ok := parseSplitLWSReplicaOwner(m0.OwnerName); ok {
-				k := [2]string{m0.Namespace, baseOwner}
-				if rIdx+1 > lwsSplitReplicaCount[k] {
-					lwsSplitReplicaCount[k] = rIdx + 1
-				}
+		if m0.OwnerKind == "LeaderWorkerSet" && m0.SplitLWSOwnerName != "" {
+			k := [2]string{m0.Namespace, m0.SplitLWSOwnerName}
+			reps := m0.SplitLWSReplicaCount
+			if m0.SplitLWSReplicaIndex+1 > reps {
+				reps = m0.SplitLWSReplicaIndex + 1
+			}
+			if reps > lwsSplitReplicaCount[k] {
+				lwsSplitReplicaCount[k] = reps
 			}
 		}
 	}
@@ -359,8 +361,10 @@ func matchInitialLinks(
 		var matchedChunks []InitialWorkloadPodGroup
 		matchedUnsplitLWS := false
 		lwsBaseOwner, lwsRIdx, isSplitLWS := "", 0, false
-		if mIWL.OwnerKind == "LeaderWorkerSet" {
-			lwsBaseOwner, lwsRIdx, isSplitLWS = parseSplitLWSReplicaOwner(mIWL.OwnerName)
+		if mIWL.OwnerKind == "LeaderWorkerSet" && mIWL.SplitLWSOwnerName != "" {
+			lwsBaseOwner = mIWL.SplitLWSOwnerName
+			lwsRIdx = mIWL.SplitLWSReplicaIndex
+			isSplitLWS = true
 		}
 		if targetWorker != "" {
 			matchedChunks = findExactChunks(targetWorker, mIWL)
@@ -405,21 +409,27 @@ func matchInitialLinks(
 		}
 
 		var matchedPtr *InitialWorkloadPodGroup
+		matchedOrigin := ""
 		if len(matchedChunks) > 0 {
 			m := mergeChunkedIWLs(matchedChunks)
+			matchedOrigin = m.MultiKueueOrigin
 			if matchedUnsplitLWS {
-				totalReps := max(2, lwsSplitReplicaCount[[2]string{mIWL.Namespace, lwsBaseOwner}])
+				totalReps := max(2, max(mIWL.SplitLWSReplicaCount, lwsSplitReplicaCount[[2]string{mIWL.Namespace, lwsBaseOwner}]))
 				m = sliceUnsplitWorkerLWSPodsForReplica(m, lwsBaseOwner, lwsRIdx, totalReps)
+				if len(m.Pods) > 0 {
+					matchedPtr = &m
+				}
+			} else {
+				matchedPtr = &m
 			}
-			matchedPtr = &m
 		}
 		for _, mc := range matchedChunks {
 			linkedKeys[targetWorker][[2]string{mc.Namespace, mc.WorkloadName}] = true
 		}
 
 		origin := ""
-		if matchedPtr != nil && matchedPtr.MultiKueueOrigin != "" {
-			origin = matchedPtr.MultiKueueOrigin
+		if matchedOrigin != "" {
+			origin = matchedOrigin
 		} else if mIWL.MultiKueueOrigin != "" {
 			origin = mIWL.MultiKueueOrigin
 		} else {

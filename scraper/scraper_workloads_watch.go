@@ -391,7 +391,11 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 		st.clusterQueueName = string(wl.Status.Admission.ClusterQueue)
 	}
 
-	hasAccumulatedPast := wl.Status.AccumulatedPastExecutionTimeSeconds != nil && *wl.Status.AccumulatedPastExecutionTimeSeconds > 0
+	curAccumPast := int32(0)
+	if wl.Status.AccumulatedPastExecutionTimeSeconds != nil && *wl.Status.AccumulatedPastExecutionTimeSeconds > 0 {
+		curAccumPast = *wl.Status.AccumulatedPastExecutionTimeSeconds
+	}
+	hasAccumulatedPast := curAccumPast > 0
 	wasEverAdmitted := conds.isAdmitted ||
 		!st.currentAdmittedTime.IsZero() ||
 		!st.lastAdmittedTime.IsZero() ||
@@ -466,11 +470,15 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 			st.lastRecordedAdmittedInterruptCount = st.interruptionCount
 			st.sawNotAdmittedSinceInterrupt = false
 			st.lastAdmittedCluster = assignedCluster
-			// Starting a fresh admission attempt: reset unhealthyNodes / admissionChecks to the
-			// current event's values so stale fields from QuotaReserved or prior evicted attempts
+			// Starting a fresh admission attempt: reset unhealthyNodes / admissionChecks / podSetAssignments
+			// to the current event's values so stale fields from QuotaReserved or prior evicted attempts
 			// never leak into the new attempt.
 			st.unhealthyNodes = unhealthyNodes
 			st.admissionChecks = admissionChecks
+			st.podSetAssignments = podSetAssignments
+			if curAccumPast > st.lastAccumulatedPastSec {
+				st.lastAccumulatedPastSec = curAccumPast
+			}
 			events = append(events, s.buildExecTimeEventLocked(execTimeEventParams{
 				now:        now,
 				eventType:  ExecutionEventAdmitted,
@@ -491,27 +499,48 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 		}
 		admittedAt := st.currentAdmittedTime
 		observedAdmittedAt := !admittedAt.IsZero()
+		gapReAdmitted := false
 		if !observedAdmittedAt && conds.isAdmitted && !conds.admittedCond.LastTransitionTime.IsZero() {
 			cand := conds.admittedCond.LastTransitionTime.Time.UTC()
 			if st.interruptionCount == 0 || !cand.Equal(st.lastAdmittedTime) {
 				admittedAt = cand
 				observedAdmittedAt = true
 				if st.interruptionCount > 0 && !st.lastAdmittedTime.IsZero() && cand.After(st.lastAdmittedTime) {
-					// Watch gap skipped attempt #2's Admitted event before this interruption:
-					// reset attempt #1's latched metadata so it does not leak into attempt #2.
-					st.unhealthyNodes = unhealthyNodes
-					st.admissionChecks = admissionChecks
+					gapReAdmitted = true
 				}
 			}
 		}
-		if finishedOverrideApplied && st.interruptionCount > 0 && !observedAdmittedAt {
+		if !observedAdmittedAt && st.interruptionCount > 0 {
+			// Standard Kueue revocation clears Admitted=False; detect a watch-gap attempt #2+
+			// via Admitted.LastTransitionTime advancing past attempt #1's interruption OR
+			// AccumulatedPastExecutionTimeSeconds growing strictly past attempt #1's baseline.
+			admitTransitionAfterPrev := conds.admittedCond != nil &&
+				!conds.admittedCond.LastTransitionTime.IsZero() &&
+				!st.lastInterruptTime.IsZero() &&
+				conds.admittedCond.LastTransitionTime.Time.After(st.lastInterruptTime)
+			if admitTransitionAfterPrev || curAccumPast > st.lastAccumulatedPastSec {
+				gapReAdmitted = true
+				if deltaPast := curAccumPast - st.lastAccumulatedPastSec; deltaPast > 0 {
+					admittedAt = interruptTime.Add(-time.Duration(deltaPast) * time.Second)
+					observedAdmittedAt = true
+				}
+			}
+		}
+		if gapReAdmitted {
+			// Watch gap skipped attempt #2's Admitted event before this interruption:
+			// reset attempt #1's latched metadata so it does not leak into attempt #2.
+			st.unhealthyNodes = unhealthyNodes
+			st.admissionChecks = admissionChecks
+			st.podSetAssignments = podSetAssignments
+		}
+		if finishedOverrideApplied && st.interruptionCount > 0 && !observedAdmittedAt && !gapReAdmitted {
 			// Workload was already evicted/interrupted and reached terminal Finished=True without
 			// ever being re-admitted; latch terminal failure without emitting a phantom 0s duplicate.
 			st.recordedTerminalFailure = true
 			st.currentlyAdmitted = false
 			st.currentAdmittedTime = time.Time{}
 		} else {
-			canMeasureInterruption := observedAdmittedAt || hasAccumulatedPast || conds.isFinished
+			canMeasureInterruption := observedAdmittedAt || hasAccumulatedPast || conds.isFinished || gapReAdmitted
 			partialKey := interruptTime.Format(time.RFC3339Nano) + "/" + interruptionCategory + "/" + interruptReason
 			if !st.recordedPartialKeys[partialKey] {
 				st.recordedPartialKeys[partialKey] = true
@@ -531,7 +560,7 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 					if !observedAdmittedAt {
 						if st.interruptionCount == 1 {
 							if hasAccumulatedPast {
-								admittedAt = interruptTime.Add(-time.Duration(*wl.Status.AccumulatedPastExecutionTimeSeconds) * time.Second)
+								admittedAt = interruptTime.Add(-time.Duration(curAccumPast) * time.Second)
 							} else if conds.admittedCond != nil && conds.admittedCond.Status == metav1.ConditionTrue && !conds.admittedCond.LastTransitionTime.IsZero() && !conds.admittedCond.LastTransitionTime.Time.After(interruptTime) {
 								admittedAt = conds.admittedCond.LastTransitionTime.Time.UTC()
 							} else if conds.isFinished && !wl.CreationTimestamp.IsZero() && !wl.CreationTimestamp.Time.After(interruptTime) {
@@ -549,13 +578,16 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 						durSec = 0
 					}
 					if durSec == 0 && !observedAdmittedAt && st.interruptionCount == 1 && hasAccumulatedPast {
-						durSec = float64(*wl.Status.AccumulatedPastExecutionTimeSeconds)
+						durSec = float64(curAccumPast)
 					}
 					durStr := time.Duration(durSec * float64(time.Second)).Round(time.Millisecond).String()
 					endMetaTime := metav1.NewTime(interruptTime)
 
 					st.currentlyAdmitted = conds.isAdmitted
 					st.currentAdmittedTime = time.Time{}
+					if curAccumPast > st.lastAccumulatedPastSec {
+						st.lastAccumulatedPastSec = curAccumPast
+					}
 
 					events = append(events, s.buildExecTimeEventLocked(execTimeEventParams{
 						now:             now,
@@ -587,17 +619,45 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 			finishedAt = now
 		}
 		admittedAt := st.currentAdmittedTime
+		gapNewAttempt := false
 		if admittedAt.IsZero() && conds.admittedCond != nil && conds.admittedCond.Status == metav1.ConditionTrue && !conds.admittedCond.LastTransitionTime.IsZero() {
 			cand := conds.admittedCond.LastTransitionTime.Time.UTC()
 			if st.lastAdmittedTime.IsZero() || cand.After(st.lastAdmittedTime) {
 				admittedAt = cand
 				if !st.lastAdmittedTime.IsZero() && cand.After(st.lastAdmittedTime) {
-					// Watch gap jumped from an earlier evicted attempt directly to a newer
-					// re-admitted & finished attempt: clear attempt #1's latched metadata.
-					st.unhealthyNodes = unhealthyNodes
-					st.admissionChecks = admissionChecks
+					gapNewAttempt = true
 				}
 			}
+		}
+		if admittedAt.IsZero() && st.interruptionCount > 0 {
+			// Distinguish completion winning a preemption race on the SAME attempt #1
+			// (Admitted stayed True with unchanged LastTransitionTime == st.lastAdmittedTime
+			// and !st.sawNotAdmittedSinceInterrupt) from a watch-gap attempt #2+ where
+			// attempt #1 actually lost admission or Admitted/AccumulatedPastExecutionTimeSeconds advanced.
+			admitAfterPrev := conds.admittedCond != nil &&
+				!conds.admittedCond.LastTransitionTime.IsZero() &&
+				!st.lastInterruptTime.IsZero() &&
+				conds.admittedCond.LastTransitionTime.Time.After(st.lastInterruptTime)
+			sameAttemptPreemptRace := conds.isAdmitted &&
+				!st.sawNotAdmittedSinceInterrupt &&
+				st.currentlyAdmitted &&
+				!admitAfterPrev &&
+				curAccumPast <= st.lastAccumulatedPastSec
+			if !sameAttemptPreemptRace && (admitAfterPrev || curAccumPast > st.lastAccumulatedPastSec || (!conds.isAdmitted && !st.lastInterruptTime.IsZero() && finishedAt.After(st.lastInterruptTime))) {
+				gapNewAttempt = true
+				if deltaPast := curAccumPast - st.lastAccumulatedPastSec; deltaPast > 0 {
+					admittedAt = finishedAt.Add(-time.Duration(deltaPast) * time.Second)
+				} else {
+					admittedAt = finishedAt
+				}
+			}
+		}
+		if gapNewAttempt {
+			// Watch gap jumped from an earlier evicted attempt directly to a newer
+			// re-admitted & finished attempt: clear attempt #1's latched metadata.
+			st.unhealthyNodes = unhealthyNodes
+			st.admissionChecks = admissionChecks
+			st.podSetAssignments = podSetAssignments
 		}
 		if admittedAt.IsZero() {
 			admittedAt = st.lastAdmittedTime
@@ -611,7 +671,7 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 				admittedAt = finishedAt
 			}
 		}
-		if st.lastRecordedAdmittedTime.IsZero() {
+		if st.lastRecordedAdmittedTime.IsZero() || (gapNewAttempt && admittedAt.After(st.lastRecordedAdmittedTime)) {
 			st.lastAdmittedTime = admittedAt
 			st.lastRecordedAdmittedTime = admittedAt
 			st.lastRecordedAdmittedInterruptCount = st.interruptionCount
@@ -623,6 +683,9 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 				admittedAt: admittedAt,
 				reason:     "Admitted",
 			}))
+		}
+		if curAccumPast > st.lastAccumulatedPastSec {
+			st.lastAccumulatedPastSec = curAccumPast
 		}
 
 		durSec := finishedAt.Sub(admittedAt).Seconds()

@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -129,6 +130,7 @@ type ChamberManager struct {
 	// Lock hierarchy: always acquire pfMu before mu when both are needed.
 	pfMu                                sync.Mutex
 	mu                                  sync.Mutex
+	closeGen                            atomic.Uint64
 	out                                 io.Writer
 	errOut                              io.Writer
 	dockerRunner                        DockerCmdRunner
@@ -556,6 +558,12 @@ func (m *ChamberManager) Close() {
 	if m == nil {
 		return
 	}
+	// Bump closeGen BEFORE acquiring locks so any concurrent Ensure*Connection goroutine queued
+	// behind pfMu (or mid-dial/mid-probe) sees the generation mismatch and aborts without
+	// recreating temp PKI dirs or leaking live port-forwards / ChamberClients post-Close().
+	// Sequential post-outage reconnects starting after Close() observe the new closeGen cleanly.
+	m.closeGen.Add(1)
+
 	m.mu.Lock()
 	wc := m.watchCache
 	m.watchCache = nil

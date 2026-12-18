@@ -190,8 +190,10 @@ func parseWorkflows(
 		}
 		prioMaps.k8sPC[pcName] = v
 		prioMaps.combined[pcName] = v
-		if prioMaps.globalDefaultName == "" {
-			if gd, ok := schema.AsBool(pcObj["globalDefault"]); ok && gd {
+		if gd, ok := schema.AsBool(pcObj["globalDefault"]); ok && gd {
+			// Match Kubernetes Priority admission plugin: when multiple PriorityClasses
+			// set globalDefault=true, pick the lowest numeric value (tie-break by name).
+			if prioMaps.globalDefaultName == "" || v < prioMaps.globalDefaultVal {
 				prioMaps.globalDefaultName = pcName
 				prioMaps.globalDefaultVal = v
 			}
@@ -379,7 +381,7 @@ func parseWorkflows(
 		if lqName == "" {
 			lqName = "<none>"
 		}
-		pcName, pcVal := extractWorkflowPriority(obj, labels, annotations, prioMaps, kind)
+		pcName, pcVal, pcKind, pcExplicit := extractWorkflowPriority(obj, labels, annotations, prioMaps, kind)
 		podSetShapes := schema.ExtractWorkflowPodSetShapes(obj, kind)
 		totalPods, totalReqs, perPodReqs := schema.SummarizePodSetShapes(podSetShapes)
 		desiredReplicas, readyReplicas, perPodReqs := extractReplicaCounts(obj, pl, kind, perPodReqs)
@@ -388,7 +390,7 @@ func parseWorkflows(
 		if pgName != "" {
 			if err := handlePodGroupMemberEvent(
 				state, execIndex, wfNS, wfName, pgName, wfKey, wlState, arrEp, evCreationEp,
-				lqName, pcName, pcVal, totalPods, totalReqs, perPodReqs, podSetShapes,
+				lqName, pcName, pcVal, pcKind, pcExplicit, totalPods, totalReqs, perPodReqs, podSetShapes,
 				annotations, labels, annDur, wfTrueDur, wfMult, fallbackDur,
 			); err != nil {
 				return priorityValueMaps{}, nil, nil, nil, nil, err
@@ -422,6 +424,8 @@ func parseWorkflows(
 			localQueue:       lqName,
 			priorityClass:    pcName,
 			priorityValue:    pcVal,
+			priorityKind:     pcKind,
+			priorityExplicit: pcExplicit,
 			totalPods:        totalPods,
 			totalRequests:    totalReqs,
 			perPodRequests:   perPodReqs,

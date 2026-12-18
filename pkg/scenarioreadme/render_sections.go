@@ -123,9 +123,7 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 		md = append(md, "*(No explicit `WorkloadPriorityClass` objects defined in `infra.json`; all workloads run at default priority unless annotated.)*", "")
 	}
 	if len(a.K8sPCByName) > 0 {
-		if len(a.WPCByName) > 0 {
-			md = append(md, "#### Kubernetes Priority Classes (`PriorityClass`)", "")
-		}
+		md = append(md, "#### Kubernetes Priority Classes (`PriorityClass`)", "")
 		md = append(md,
 			"| Priority Class Name | Priority `value` | API Version | Description |",
 			"| :--- | ---: | :--- | :--- |",

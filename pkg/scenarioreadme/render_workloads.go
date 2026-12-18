@@ -27,6 +27,7 @@ import (
 type prioKey struct {
 	name string
 	val  int
+	kind string
 }
 
 func offeredColHdr(rk string, short bool) string {
@@ -197,20 +198,30 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 
 	wfsByPrio := make(map[prioKey][]*ParsedWorkload)
 	for _, w := range a.UnadmittedWFs {
-		pk := prioKey{name: w.PriorityClass, val: w.PriorityValue}
+		pk := prioKey{name: w.PriorityClass, val: w.PriorityValue, kind: w.PriorityKind}
 		wfsByPrio[pk] = append(wfsByPrio[pk], w)
 	}
 	orderedPriorities := slices.SortedFunc(maps.Keys(wfsByPrio), func(a, b prioKey) int {
-		return cmp.Or(cmp.Compare(b.val, a.val), cmp.Compare(a.name, b.name))
+		return cmp.Or(cmp.Compare(b.val, a.val), cmp.Compare(a.name, b.name), cmp.Compare(a.kind, b.kind))
 	})
 
-	var orderedPriorityNames []string
-	seenPrioNames := make(map[string]bool)
+	prioNameCounts := make(map[string]int, len(orderedPriorities))
+	prioNameKindCounts := make(map[[2]string]int, len(orderedPriorities))
 	for _, pk := range orderedPriorities {
-		if !seenPrioNames[pk.name] {
-			seenPrioNames[pk.name] = true
-			orderedPriorityNames = append(orderedPriorityNames, pk.name)
+		prioNameCounts[pk.name]++
+		prioNameKindCounts[[2]string{pk.name, pk.kind}]++
+	}
+	formatPrioLabel := func(pk prioKey) string {
+		if prioNameCounts[pk.name] <= 1 {
+			return pk.name
 		}
+		if pk.kind != "" && prioNameKindCounts[[2]string{pk.name, pk.kind}] <= 1 {
+			return fmt.Sprintf("%s (%s)", pk.name, pk.kind)
+		}
+		if pk.kind != "" {
+			return fmt.Sprintf("%s (%s, %d)", pk.name, pk.kind, pk.val)
+		}
+		return fmt.Sprintf("%s (%d)", pk.name, pk.val)
 	}
 
 	hasAccel := a.PrimaryAccelResource != "" && a.TotalWFAccel > 0
@@ -258,7 +269,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 	}
 
 	for _, pk := range orderedPriorities {
-		md = append(md, formatPrioRow(fmt.Sprintf("`%s`", pk.name), fmt.Sprintf("`%d`", pk.val), wfsByPrio[pk], false))
+		md = append(md, formatPrioRow(fmt.Sprintf("`%s`", formatPrioLabel(pk)), fmt.Sprintf("`%d`", pk.val), wfsByPrio[pk], false))
 	}
 	if len(a.UnadmittedWFs) > 0 {
 		md = append(md, formatPrioRow("**ALL (Total)**", "—", a.UnadmittedWFs, true))
@@ -307,17 +318,17 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 			wShare = 100.0 * float64(wCnt) / float64(len(a.UnadmittedWFs))
 		}
 		podVals := make([]float64, len(subset))
-		prioC := make(map[string]int)
+		prioC := make(map[prioKey]int)
 		for i, w := range subset {
 			podVals[i] = float64(w.TotalPods)
-			prioC[w.PriorityClass]++
+			prioC[prioKey{name: w.PriorityClass, val: w.PriorityValue, kind: w.PriorityKind}]++
 		}
 		pSt := schema.CalcSummaryStats(podVals)
 		durStr := fmtSubsetDur(subset)
 		var pbParts []string
-		for _, p := range orderedPriorityNames {
-			if c := prioC[p]; c > 0 {
-				pbParts = append(pbParts, fmt.Sprintf("`%s`:%d", p, c))
+		for _, pk := range orderedPriorities {
+			if c := prioC[pk]; c > 0 {
+				pbParts = append(pbParts, fmt.Sprintf("`%s`:%d", formatPrioLabel(pk), c))
 			}
 		}
 		prioBrk := "none"
@@ -379,7 +390,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 				var pSub []*ParsedWorkload
 				sumPods := 0
 				for _, w := range subset {
-					if w.PriorityClass == pk.name && w.PriorityValue == pk.val {
+					if w.PriorityClass == pk.name && w.PriorityValue == pk.val && w.PriorityKind == pk.kind {
 						pSub = append(pSub, w)
 						sumPods += w.TotalPods
 					}
@@ -389,7 +400,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 				}
 				md = append(md, fmt.Sprintf(
 					"| `%s` | `%d` | **%s** | %.1f%% | %s | %s | %s | %s |",
-					pk.name, pk.val, schema.FormatCommaInt(int64(len(pSub))),
+					formatPrioLabel(pk), pk.val, schema.FormatCommaInt(int64(len(pSub))),
 					100.0*float64(len(pSub))/float64(len(subset)),
 					schema.FormatCommaInt(int64(sumPods)), fmtSubsetDur(pSub),
 					fmtSatCell(a.SaturationPct(pSub, detCol1), false),
@@ -429,7 +440,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 				}
 			}
 			histBlocks = append(histBlocks, RenderDurationHistogram(
-				fmt.Sprintf("Priority: %s (value=%d)", pk.name, pk.val),
+				fmt.Sprintf("Priority: %s (value=%d)", formatPrioLabel(pk), pk.val),
 				pDurs, nil, 32,
 			))
 		}
@@ -438,7 +449,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 		title := "ALL PRIORITIES (Aggregated)"
 		if len(orderedPriorities) == 1 {
 			pk := orderedPriorities[0]
-			title = fmt.Sprintf("Priority: %s (value=%d)", pk.name, pk.val)
+			title = fmt.Sprintf("Priority: %s (value=%d)", formatPrioLabel(pk), pk.val)
 		}
 		md = append(md,
 			"### 7.3 Workload Execution Duration Histogram",

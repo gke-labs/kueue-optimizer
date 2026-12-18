@@ -64,24 +64,26 @@ type CommonDemoOptions struct {
 	CleanupWorkloads      bool
 	DryRun                bool
 
-	Nodes          int
-	NodeCPU        int
-	NodeMemoryGB   int
-	NodePods       int
-	ResourceFlavor string
-	ClusterQueue   string
-	LocalQueue     string
-	JobSets        int
-	MinPods        int
-	MaxPods        int
-	MinCPU         int
-	MaxCPU         int
-	MinMemGB       int
-	MaxMemGB       int
-	ExecSeconds    string
-	Watch          bool
-	NoCleanup      bool
-	CleanupAfter   bool
+	Nodes             int
+	NodeCPU           int
+	NodeMemoryGB      int
+	NodePods          int
+	ResourceFlavor    string
+	ClusterQueue      string
+	LocalQueue        string
+	JobSets           int
+	MinPods           int
+	MaxPods           int
+	MinCPU            int
+	MaxCPU            int
+	MinMemGB          int
+	MaxMemGB          int
+	ExecSeconds       string
+	Watch             bool
+	NoCleanup         bool
+	CleanupAfter      bool
+	ExplicitNoCleanup bool
+	ExplicitNoWatch   bool
 
 	DeployDir          string
 	RootDir            string
@@ -231,6 +233,16 @@ func validateDemoJobSetDims(c CommonDemoOptions, checkMaxPositive bool) error {
 		if b.minVal > b.maxVal {
 			return fmt.Errorf("%s (%d) must be <= %s (%d)", b.minFlag, b.minVal, b.maxFlag, b.maxVal)
 		}
+	}
+	return nil
+}
+
+func validateDemoCleanupFlags(c CommonDemoOptions) error {
+	if c.CleanupAfter && c.ExplicitNoCleanup {
+		return fmt.Errorf("--cleanup-after and --no-cleanup / --keep cannot be combined")
+	}
+	if c.CleanupAfter && c.ExplicitNoWatch {
+		return fmt.Errorf("--cleanup-after requires watching until completion and cannot be combined with --no-watch")
 	}
 	return nil
 }

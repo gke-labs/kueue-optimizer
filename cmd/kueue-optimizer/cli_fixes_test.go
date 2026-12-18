@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +29,11 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"k8s.io/client-go/rest"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 )
 
 // Regression test for cli_build_docs F1: invoking chamber render from a CWD outside
@@ -279,4 +286,90 @@ func TestGenScenariosMultiKueueUsageTypoFixed(t *testing.T) {
 	if !strings.Contains(out, "gen-scenarios self-tests-multikueue [") {
 		t.Fatalf("expected corrected usage line in help output, got:\n%s", out)
 	}
+}
+
+func TestPass5CLIFixes(t *testing.T) {
+	// 1. (Item 12a) Contradictory cleanup/watch flags must fail loudly in BOTH demo and multikueue-demo.
+	conflictCases := []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{"demo_no_watch_cleanup_after", []string{"demo", "--no-watch", "--cleanup-after", "--dry-run"}, "--no-watch"},
+		{"demo_watch_false_cleanup_after", []string{"demo", "--watch=false", "--cleanup-after", "--dry-run"}, "--no-watch"},
+		{"mk_no_cleanup_cleanup_after", []string{"multikueue-demo", "--no-cleanup", "--cleanup-after", "--dry-run"}, "--no-cleanup"},
+		{"mk_keep_cleanup_after", []string{"multikueue-demo", "--keep", "--cleanup-after", "--dry-run"}, "--no-cleanup"},
+		{"mk_no_watch_cleanup_after", []string{"multikueue-demo", "--no-watch", "--cleanup-after", "--dry-run"}, "--no-watch"},
+	}
+	for _, tc := range conflictCases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, _, errOut := runCLI(t, tc.args...)
+			if code == 0 || !strings.Contains(errOut, tc.wantSub) {
+				t.Errorf("%v: got code=%d stderr=%q, want non-zero containing %q", tc.args, code, errOut, tc.wantSub)
+			}
+		})
+	}
+
+	// 2. (Item 12b) registry status distinguishes 404 vs host API 403/500 and surfaces image-list errors.
+	t.Run("registry_status_404_vs_403_vs_list_error", func(t *testing.T) {
+		var mode atomic.Int32 // 0=404, 1=403, 2=Ready deployment (but registry HTTP catalog unreachable)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch mode.Load() {
+			case 0:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404,"message":"deployments.apps \"kwok-registry\" not found"}`))
+			case 1:
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403,"message":"forbidden"}`))
+			case 2:
+				if strings.HasSuffix(r.URL.Path, "/deployments/kwok-registry") {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"kwok-registry","namespace":"ch-reg"},"status":{"readyReplicas":1}}`))
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","code":500,"message":"internal error"}`))
+			}
+		}))
+		defer srv.Close()
+
+		host, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{
+			ChamberNamespace: "ch-reg",
+			HostClient:       host,
+			Out:              &bytes.Buffer{},
+			ErrOut:           &bytes.Buffer{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		// 404 -> friendly "No per-chamber registry found" message + exit 1.
+		mode.Store(0)
+		var out0, err0 bytes.Buffer
+		if code := runRegistryStatusWithManager(context.Background(), mgr, false, &out0, &err0); code != 1 || !strings.Contains(out0.String(), "No per-chamber registry found") {
+			t.Errorf("404: code=%d stdout=%q stderr=%q", code, out0.String(), err0.String())
+		}
+
+		// 403 -> real error, NOT "No per-chamber registry found"!
+		mode.Store(1)
+		var out1, err1 bytes.Buffer
+		if code := runRegistryStatusWithManager(context.Background(), mgr, false, &out1, &err1); code != 1 || strings.Contains(out1.String(), "No per-chamber registry found") || !strings.Contains(err1.String(), "forbidden") {
+			t.Errorf("403: code=%d stdout=%q stderr=%q", code, out1.String(), err1.String())
+		}
+
+		// Ready deployment + broken catalog/port-forward -> non-zero exit + NOT "(empty)"!
+		mode.Store(2)
+		var out2, err2 bytes.Buffer
+		ctxShort, cancelShort := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelShort()
+		if code := runRegistryStatusWithManager(ctxShort, mgr, false, &out2, &err2); code != 1 || strings.Contains(out2.String(), "(empty)") || !strings.Contains(err2.String(), "failed to list chamber registry images") {
+			t.Errorf("list error: code=%d stdout=%q stderr=%q", code, out2.String(), err2.String())
+		}
+	})
 }

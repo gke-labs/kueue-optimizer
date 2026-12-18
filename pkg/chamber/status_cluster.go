@@ -160,6 +160,9 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	// Never mask live outage/unreachability probes (FastFail == true) with cached watch data,
 	// and automatically bypass the cache whenever any informer watch stream reports an error.
 	useWatchCache := !spec.FastFail && wc != nil && wc.IsHealthy()
+	needsLive := spec.IncludeClusterQueues || spec.IncludeJobSets ||
+		(spec.IncludeWorkloads && spec.PreloadedWorkloads == nil) ||
+		spec.IncludePods
 	if cc == nil && !useWatchCache && spec.PreloadedWorkloads == nil {
 		snap.Reachable = false
 		return snap
@@ -198,13 +201,17 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 		}
 		reqOpts = k8sclient.FastFailRequestOptions(to)
 	}
-	anyOK := false
+	liveOK := false
+	liveRESTOK := false
+	anyUnreachable := false
+	preloadedOK := false
 
 	// 1. ClusterQueues
 	if spec.IncludeClusterQueues && (useWatchCache || cc != nil) {
 		var (
 			items       []map[string]any
 			ok          bool
+			fromCache   bool
 			unreachable bool
 			err         error
 		)
@@ -212,6 +219,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			items, err = wc.ListClusterQueues()
 			if err == nil {
 				ok = true
+				fromCache = true
 			} else {
 				useWatchCache = false
 			}
@@ -220,7 +228,10 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			items, ok, unreachable, err = listItemsChecked(ctx, cc, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", reqOpts)
 		}
 		if ok {
-			anyOK = true
+			liveOK = true
+			if !fromCache {
+				liveRESTOK = true
+			}
 			for _, item := range items {
 				name := schema.MetaName(item)
 				if name == "" {
@@ -251,9 +262,14 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				}
 				snap.CQSummary = append(snap.CQSummary, fmt.Sprintf("%s[adm=%d,pend=%d%s]", name, adm, pend, accelUsed))
 			}
-		} else if err != nil && spec.FastFail && unreachable {
-			snap.Reachable = false
-			return snap
+		} else if err != nil {
+			if unreachable {
+				anyUnreachable = true
+				if spec.FastFail {
+					snap.Reachable = false
+					return snap
+				}
+			}
 		}
 	}
 
@@ -262,6 +278,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 		var (
 			items       []map[string]any
 			ok          bool
+			fromCache   bool
 			unreachable bool
 			err         error
 		)
@@ -269,6 +286,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			items, err = wc.ListJobSets(defaultScopedNS)
 			if err == nil {
 				ok = true
+				fromCache = true
 			} else {
 				useWatchCache = false
 			}
@@ -281,7 +299,10 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			items, ok, unreachable, err = listItemsChecked(ctx, cc, jsPath, reqOpts)
 		}
 		if ok {
-			anyOK = true
+			liveOK = true
+			if !fromCache {
+				liveRESTOK = true
+			}
 			for _, item := range items {
 				ns := defaultObjNamespace(item)
 				if nsFilter != nil && !nsFilter[ns] {
@@ -311,21 +332,27 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 					snap.JobSetsActive++
 				}
 			}
-		} else if err != nil && spec.FastFail && unreachable {
-			snap.Reachable = false
-			return snap
+		} else if err != nil {
+			if unreachable {
+				anyUnreachable = true
+				if spec.FastFail {
+					snap.Reachable = false
+					return snap
+				}
+			}
 		}
 	}
 
 	// 3. Optional Kueue Workloads
 	if spec.IncludeWorkloads {
 		if spec.PreloadedWorkloads != nil {
-			anyOK = true
+			preloadedOK = true
 			SummarizeWorkloadsIntoSnapshot(&snap, spec.PreloadedWorkloads, nsFilter, spec.PreserveCQIfEmpty)
 		} else if useWatchCache || cc != nil {
 			var (
 				items       []map[string]any
 				ok          bool
+				fromCache   bool
 				unreachable bool
 				err         error
 			)
@@ -333,23 +360,32 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				items, err = wc.ListWorkloads(singleNS)
 				if err == nil {
 					ok = true
+					fromCache = true
 				} else {
 					useWatchCache = false
 				}
 			}
 			if !ok && cc != nil {
 				wlPath := "/apis/kueue.x-k8s.io/v1beta2/workloads"
-				if spec.ScopeSingleNSWorkloads && len(spec.WorkloadNamespaces) == 1 {
-					wlPath = fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", url.PathEscape(spec.WorkloadNamespaces[0]))
+				if spec.ScopeSingleNSWorkloads && singleNS != "" {
+					wlPath = fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", url.PathEscape(singleNS))
 				}
 				items, ok, unreachable, err = listItemsChecked(ctx, cc, wlPath, reqOpts)
 			}
 			if ok {
-				anyOK = true
+				liveOK = true
+				if !fromCache {
+					liveRESTOK = true
+				}
 				SummarizeWorkloadsIntoSnapshot(&snap, items, nsFilter, spec.PreserveCQIfEmpty)
-			} else if err != nil && spec.FastFail && unreachable {
-				snap.Reachable = false
-				return snap
+			} else if err != nil {
+				if unreachable {
+					anyUnreachable = true
+					if spec.FastFail {
+						snap.Reachable = false
+						return snap
+					}
+				}
 			}
 		}
 	}
@@ -381,7 +417,10 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			podItems, ok, unreachable, err = listItemsChecked(ctx, cc, podPath, reqOpts)
 		}
 		if ok {
-			anyOK = true
+			liveOK = true
+			if !fromCache {
+				liveRESTOK = true
+			}
 			if fromCache {
 				for _, pod := range pods {
 					if pod == nil {
@@ -422,13 +461,24 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 					}
 				}
 			}
-		} else if err != nil && spec.FastFail && unreachable {
-			snap.Reachable = false
-			return snap
+		} else if err != nil {
+			if unreachable {
+				anyUnreachable = true
+				if spec.FastFail {
+					snap.Reachable = false
+					return snap
+				}
+			}
 		}
 	}
 
-	snap.Reachable = anyOK
+	if needsLive {
+		// If cache served an early step right before the apiserver died (unreachable REST failures
+		// with zero live REST successes), do not mask the dead apiserver behind stale cache reads.
+		snap.Reachable = liveOK && (!anyUnreachable || liveRESTOK)
+	} else {
+		snap.Reachable = preloadedOK
+	}
 	return snap
 }
 

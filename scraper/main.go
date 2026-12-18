@@ -489,14 +489,8 @@ func applyEnvConfig(cfg *Config, getenv func(string) string, errOut io.Writer) e
 	return nil
 }
 
-func configHashesNodeNames(cfg Config) bool {
-	if cfg.FullAnonymization {
-		return true
-	}
-	if !cfg.HashNames {
-		return false
-	}
-	h := NewSensitiveDataHasherWithOptions(HasherOptions{
+func newBannerPolicyProbeHasher(cfg Config) SensitiveDataHasher {
+	return NewSensitiveDataHasherWithOptions(HasherOptions{
 		Salt:               []byte("banner-policy-probe-salt-0000000"),
 		FullAnonymization:  cfg.FullAnonymization,
 		ExtraLabels:        cfg.ExtraHashLabels,
@@ -504,7 +498,72 @@ func configHashesNodeNames(cfg Config) bool {
 		AllowPlainLabels:   cfg.AllowPlainLabels,
 		HashLabelKeys:      cfg.HashLabelKeys,
 	})
-	return h.ShouldHashLabel("kubernetes.io/hostname")
+}
+
+func joinEnglishList(items []string) string {
+	switch len(items) {
+	case 0:
+		return ""
+	case 1:
+		return items[0]
+	case 2:
+		return items[0] + " and " + items[1]
+	default:
+		return strings.Join(items[:len(items)-1], ", ") + ", and " + items[len(items)-1]
+	}
+}
+
+func formatBannerTopologyPlaintextLine(cfg Config, probe SensitiveDataHasher) string {
+	hostnameHashed := cfg.FullAnonymization || probe.ShouldHashLabel("kubernetes.io/hostname")
+	nodepoolHashed := probe.ShouldHashLabel("cloud.google.com/gke-nodepool")
+	resvHashed := probe.ShouldHashLabel("cloud.google.com/reservation-name")
+	regionHashed := probe.ShouldHashLabel("topology.kubernetes.io/region")
+	zoneHashed := probe.ShouldHashLabel("topology.kubernetes.io/zone")
+
+	var plainFields []string
+	if !hostnameHashed {
+		plainFields = append(plainFields, "Node.metadata.name")
+	}
+	if !nodepoolHashed {
+		plainFields = append(plainFields, "cloud.google.com/gke-nodepool")
+	}
+	switch {
+	case !regionHashed && !zoneHashed:
+		plainFields = append(plainFields, "topology.kubernetes.io/{region,zone}")
+	case !regionHashed:
+		plainFields = append(plainFields, "topology.kubernetes.io/region")
+	case !zoneHashed:
+		plainFields = append(plainFields, "topology.kubernetes.io/zone")
+	}
+	plainFields = append(plainFields, "MultiKueueCluster.metadata.name")
+
+	var hashedFields []string
+	if hostnameHashed {
+		hashedFields = append(hashedFields, "Node names", "kubernetes.io/hostname")
+	}
+	if nodepoolHashed {
+		hashedFields = append(hashedFields, "cloud.google.com/gke-nodepool")
+	}
+	if resvHashed {
+		hashedFields = append(hashedFields, "cloud.google.com/reservation-name")
+	}
+	switch {
+	case regionHashed && zoneHashed:
+		hashedFields = append(hashedFields, "topology.kubernetes.io/{region,zone}")
+	case regionHashed:
+		hashedFields = append(hashedFields, "topology.kubernetes.io/region")
+	case zoneHashed:
+		hashedFields = append(hashedFields, "topology.kubernetes.io/zone")
+	}
+
+	verb := "stay plaintext"
+	if len(plainFields) == 1 {
+		verb = "stays plaintext"
+	}
+	if len(hashedFields) == 0 {
+		return fmt.Sprintf("  - Plaintext topology/infra fields    : %s %s (use --extra-hash-labels to hash additional labels)\n", joinEnglishList(plainFields), verb)
+	}
+	return fmt.Sprintf("  - Plaintext topology/infra fields    : %s %s; %s values are hashed (use --extra-hash-labels for additional labels)\n", joinEnglishList(plainFields), verb, joinEnglishList(hashedFields))
 }
 
 // PrintStartupBanner prints the exact scraping configuration, omitted fields,
@@ -608,31 +667,37 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	if cfg.DictionaryFile != "" {
 		b.WriteString(fmt.Sprintf("  - Deanonymization Dictionary         : %s (mode 0600; NOT printed to logs)\n", cfg.DictionaryFile))
 	}
-	if cfg.FullAnonymization {
-		b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, and non-system Namespaces (plus queue/namespace/node/topology labels & selectors)\n")
-		b.WriteString("  - Objects NEVER hashed (plain names) : WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters, and built-in system Namespaces (default, kube-system, kube-public, kube-node-lease, kueue-system, jobset-system, infra-pods)\n")
-		if allowlistMode {
-			b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext (Node names and kubernetes.io/hostname are always hashed)\n")
-		} else {
-			b.WriteString("  - Plaintext topology/infra fields    : topology.kubernetes.io/{region,zone} and MultiKueueCluster.metadata.name stay plaintext; Node names plus kubernetes.io/hostname, cloud.google.com/gke-nodepool, and cloud.google.com/reservation-name values are hashed (use --extra-hash-labels for additional labels)\n")
-		}
+	if !hashEnabled {
+		b.WriteString("  - Objects with SHA-256 hashed names  : (none — name replacement disabled; all object names stay plaintext)\n")
+		b.WriteString("  - Plaintext topology/infra fields    : All topology and infra fields stay plaintext (hashing disabled)\n")
 	} else {
-		nodesHashed := configHashesNodeNames(cfg)
-		if nodesHashed {
-			b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, Nodes\n")
-			b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
+		probeHasher := newBannerPolicyProbeHasher(cfg)
+		if cfg.FullAnonymization {
+			b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, and non-system Namespaces (plus queue/namespace/node/topology labels & selectors)\n")
+			b.WriteString("  - Objects NEVER hashed (plain names) : WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters, and built-in system Namespaces (default, kube-system, kube-public, kube-node-lease, kueue-system, jobset-system, infra-pods)\n")
 			if allowlistMode {
-				b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext across every domain (Node names and kubernetes.io/hostname are hashed unless kubernetes.io/hostname is in --allow-plain-labels)\n")
+				b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext (Node names and kubernetes.io/hostname are always hashed)\n")
 			} else {
-				b.WriteString("  - Plaintext topology/infra fields    : cloud.google.com/gke-nodepool, topology.kubernetes.io/{region,zone}, and MultiKueueCluster.metadata.name stay plaintext; Node names and kubernetes.io/hostname are hashed via --extra-hash-labels\n")
+				b.WriteString(formatBannerTopologyPlaintextLine(cfg, probeHasher))
 			}
 		} else {
-			b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters\n")
-			b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, Nodes, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
-			if allowlistMode {
-				b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext across every domain (including kubernetes.io, k8s.io, x-k8s.io)\n")
+			nodesHashed := probeHasher.ShouldHashLabel("kubernetes.io/hostname")
+			if nodesHashed {
+				b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, Nodes\n")
+				b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
+				if allowlistMode {
+					b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext across every domain (Node names and kubernetes.io/hostname are hashed unless kubernetes.io/hostname is in --allow-plain-labels)\n")
+				} else {
+					b.WriteString(formatBannerTopologyPlaintextLine(cfg, probeHasher))
+				}
 			} else {
-				b.WriteString("  - Plaintext topology/infra fields    : Node.metadata.name, cloud.google.com/gke-nodepool, topology.kubernetes.io/{region,zone}, and MultiKueueCluster.metadata.name stay plaintext (use --extra-hash-labels to hash additional labels)\n")
+				b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters\n")
+				b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, Nodes, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
+				if allowlistMode {
+					b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext across every domain (including kubernetes.io, k8s.io, x-k8s.io)\n")
+				} else {
+					b.WriteString(formatBannerTopologyPlaintextLine(cfg, probeHasher))
+				}
 			}
 		}
 	}

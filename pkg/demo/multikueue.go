@@ -181,8 +181,14 @@ func ValidateMultiKueueDemoOptions(opts MultiKueueDemoOptions) (*ValidatedMultiK
 		}, nil
 	}
 
+	if opts.ExplicitNoCleanup {
+		opts.NoCleanup = true
+	}
 	if opts.SetupOnly && opts.CleanupAfter {
 		return nil, fmt.Errorf("--setup-only leaves the federation running and cannot be combined with --cleanup-after")
+	}
+	if err := validateDemoCleanupFlags(opts.CommonDemoOptions); err != nil {
+		return nil, err
 	}
 
 	if opts.SkipChamberDeploy {

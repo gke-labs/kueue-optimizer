@@ -700,11 +700,93 @@ func TestPass4SeparateWPCAndK8sPriorityClassCollisionAndGlobalDefault(t *testing
 		"**1** `WorkloadPriorityClass`(es) · **3** `PriorityClass`(es)",
 		"#### Kubernetes Priority Classes (`PriorityClass`)",
 		"`globalDefault: true`",
-		"`gold` | `900`",
-		"`gold` | `100`",
+		"`gold (PriorityClass)` | `900`",
+		"`gold (WPC)` | `100`",
+		"`gold (PriorityClass)`:2",
+		"`gold (WPC)`:1",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("rendered README missing %q", want)
 		}
+	}
+}
+
+func TestPass5ScenarioReadmeFixes(t *testing.T) {
+	scDir := t.TempDir()
+	t0 := "2026-08-01T00:00:00Z"
+
+	// K8s-only PriorityClasses (zero WPCs) with TWO globalDefault=true classes:
+	// Kubernetes Priority admission plugin picks the lowest numeric value (10 < 500).
+	writeJSONL(t, filepath.Join(scDir, "infra.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "payload": makeTestNode("n-0", "16", "64Gi", "110", nil, nil)},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "scheduling.k8s.io/v1", "kind": "PriorityClass",
+			"metadata": map[string]any{"name": "aaa-high-default"}, "value": 500, "globalDefault": true,
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "scheduling.k8s.io/v1", "kind": "PriorityClass",
+			"metadata": map[string]any{"name": "zzz-low-default"}, "value": 10, "globalDefault": true,
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "scheduling.k8s.io/v1", "kind": "PriorityClass",
+			"metadata": map[string]any{"name": "burst"}, "value": 900,
+		}},
+	})
+
+	// 1. Job with malformed/empty priority annotation must NOT shadow globalDefault ("zzz-low-default"=10).
+	jBadAnn := makeTestJob("j-bad-ann", "team-a", "lq", "1", "2Gi", map[string]any{
+		"kueue-optimizer.gke.io/pod-execution-time-seconds": "30",
+		"kueue-optimizer.gke.io/priority":                   "not-a-number",
+	})
+	// 2. PodGroup where member 1 has no explicit priority and member 2 specifies priorityClassName="burst".
+	podPG1 := map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{
+			"name": "pg-pod-0", "namespace": "team-a", "creationTimestamp": t0,
+			"labels":      map[string]any{"kueue.x-k8s.io/queue-name": "lq", "kueue.x-k8s.io/pod-group-name": "pg-backfill"},
+			"annotations": map[string]any{"kueue.x-k8s.io/pod-group-total-count": "2", "kueue-optimizer.gke.io/pod-execution-time-seconds": "30"},
+		},
+		"spec": map[string]any{"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}},
+	}
+	podPG2 := map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{
+			"name": "pg-pod-1", "namespace": "team-a", "creationTimestamp": t0,
+			"labels":      map[string]any{"kueue.x-k8s.io/queue-name": "lq", "kueue.x-k8s.io/pod-group-name": "pg-backfill"},
+			"annotations": map[string]any{"kueue.x-k8s.io/pod-group-total-count": "2", "kueue-optimizer.gke.io/pod-execution-time-seconds": "30"},
+		},
+		"spec": map[string]any{
+			"priorityClassName": "burst",
+			"containers":        []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}},
+		},
+	}
+
+	writeJSONL(t, filepath.Join(scDir, "workflows.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Job", "name": "j-bad-ann", "namespace": "team-a", "localQueueName": "lq", "object": jBadAnn}},
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Pod", "name": "pg-pod-0", "namespace": "team-a", "localQueueName": "lq", "object": podPG1}},
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Pod", "name": "pg-pod-1", "namespace": "team-a", "localQueueName": "lq", "object": podPG2}},
+	})
+	writeJSONL(t, filepath.Join(scDir, "execution-time.json"), nil)
+
+	a, err := AnalyzeScenario(scDir)
+	if err != nil {
+		t.Fatalf("AnalyzeScenario: %v", err)
+	}
+	byName := map[string]*ParsedWorkload{}
+	for _, w := range a.UnadmittedWFs {
+		byName[w.Name] = w
+	}
+	if got := byName["j-bad-ann"]; got == nil || got.PriorityClass != "zzz-low-default" || got.PriorityValue != 10 {
+		t.Errorf("malformed priority annotation shadowed lowest-value globalDefault: got %+v, want (zzz-low-default, 10)", got)
+	}
+	if got := byName["pg-backfill"]; got == nil || got.PriorityClass != "burst" || got.PriorityValue != 900 {
+		t.Errorf("PodGroup failed to backfill explicit priority from later member: got %+v, want (burst, 900)", got)
+	}
+	md, err := GenerateReadmeForScenario(scDir)
+	if err != nil {
+		t.Fatalf("GenerateReadmeForScenario: %v", err)
+	}
+	if !strings.Contains(md, "#### Kubernetes Priority Classes (`PriorityClass`)") {
+		t.Errorf("K8s-only PriorityClass scenario missing explicit Kubernetes Priority Classes heading")
 	}
 }

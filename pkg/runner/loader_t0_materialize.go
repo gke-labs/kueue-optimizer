@@ -293,11 +293,30 @@ func materializeInitialWorkloadsForCandidate(
 			}
 			if len(unassigned) > 0 {
 				// Balance unassigned/synthesized pods per PodSet across replicas while accounting
-				// for pods already assigned to each replica on partial scrapes. This prevents
-				// leader/worker PodSet grouping from putting all leaders on r0 and all workers on r1.
+				// for pods already assigned to each replica on partial scrapes. If any pod lacks
+				// podSetName (e.g., real scraped pods without podSetName mixed with synthesized
+				// pods that carry podSetName), key every pod uniformly by canonical resource
+				// profile so existing and unassigned pods share the same bucket space.
+				allHavePodSetName := true
+				for rIdx := 0; rIdx < replicas && allHavePodSetName; rIdx++ {
+					for _, existing := range podsByReplica[rIdx] {
+						if strings.TrimSpace(asString(existing.Payload["podSetName"])) == "" {
+							allHavePodSetName = false
+							break
+						}
+					}
+				}
+				if allHavePodSetName {
+					for _, pt := range unassigned {
+						if strings.TrimSpace(asString(pt.Payload["podSetName"])) == "" {
+							allHavePodSetName = false
+							break
+						}
+					}
+				}
 				podSetKey := func(pt schema.InitialPodEntry) string {
-					if ps := asString(pt.Payload["podSetName"]); ps != "" {
-						return "ps:" + ps
+					if allHavePodSetName {
+						return "ps:" + strings.TrimSpace(asString(pt.Payload["podSetName"]))
 					}
 					return "prof:" + canonicalResourceProfile(extractPodResourceRequests(pt.Payload))
 				}
@@ -331,6 +350,9 @@ func materializeInitialWorkloadsForCandidate(
 				repSuffix := fmt.Sprintf("-r%d", rIdx)
 				repCand := *cand
 				repCand.Name = cand.Name + repSuffix
+				repCand.SplitLWSOwnerName = cand.Name
+				repCand.SplitLWSReplicaIndex = rIdx
+				repCand.SplitLWSReplicaCount = replicas
 				// Scope MultiKueue linking identifiers per replica so matchInitialLinks links each
 				// replica 1-to-1 instead of cross-merging all replicas onto identical parent keys.
 				if repCand.ScrapedWorkloadName != "" {
@@ -365,7 +387,7 @@ func materializeInitialWorkloadsForCandidate(
 					// to expandLeaderWorkerSetScheduledItems without prefix-truncation collisions.
 					rMeta["name"] = cand.Name
 					rLbls := ensureMap(rMeta, "labels")
-					rLbls["leaderworkerset.sigs.k8s.io/name"] = cand.Name
+					rLbls["leaderworkerset.sigs.k8s.io/name"] = formatLWSNameLabelValue(cand.Name)
 					rLbls["leaderworkerset.sigs.k8s.io/group-index"] = strconv.Itoa(rIdx)
 					for _, mkKey := range []string{"kueue.x-k8s.io/multikueue-origin-uid", "kueue.x-k8s.io/prebuilt-workload-name"} {
 						if v := asString(rLbls[mkKey]); v != "" {
@@ -623,18 +645,10 @@ func materializeInitialWorkloadChunks(
 				PreserveMultiKueue:       true,
 				LocalQueueName:           cand.LocalQueueName,
 			})
-			if rawParentDoc != nil && cand.Kind == "LeaderWorkerSet" {
-				if rLbls := asMap(asMap(cand.RawObj["metadata"])["labels"]); rLbls != nil {
-					origLWS := asString(rLbls["leaderworkerset.sigs.k8s.io/name"])
-					rawGI := asString(rLbls["leaderworkerset.sigs.k8s.io/group-index"])
-					if origLWS != "" && rawGI != "" {
-						if gi, giErr := strconv.Atoi(rawGI); giErr == nil && cand.Name == fmt.Sprintf("%s-r%d", origLWS, gi) {
-							pMeta := ensureMap(rawParentDoc, "metadata")
-							pAnn := ensureMap(pMeta, "annotations")
-							pMeta["name"] = formatLWSReplicaName(origLWS, asString(pMeta["name"]), gi, maxWorkflowNameLen(rawParentDoc, "JobSet"), pAnn)
-						}
-					}
-				}
+			if rawParentDoc != nil && cand.Kind == "LeaderWorkerSet" && cand.SplitLWSOwnerName != "" {
+				pMeta := ensureMap(rawParentDoc, "metadata")
+				pAnn := ensureMap(pMeta, "annotations")
+				pMeta["name"] = formatLWSReplicaName(cand.SplitLWSOwnerName, asString(pMeta["name"]), cand.SplitLWSReplicaIndex, maxWorkflowNameLen(rawParentDoc, "JobSet"), pAnn)
 			}
 		}
 
@@ -724,6 +738,9 @@ func materializeInitialWorkloadChunks(
 			RawParentManifest:        rawParentDoc,
 			ScrapedPodSetAssignments: scrapedPSAsCopy,
 			CQDoc:                    cqDoc,
+			SplitLWSOwnerName:        cand.SplitLWSOwnerName,
+			SplitLWSReplicaIndex:     cand.SplitLWSReplicaIndex,
+			SplitLWSReplicaCount:     cand.SplitLWSReplicaCount,
 		})
 	}
 	return outWorkloads, nil
