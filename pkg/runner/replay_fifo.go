@@ -22,6 +22,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
@@ -265,6 +266,57 @@ func ExtractCohortParent(cohort *kueuev1beta2.Cohort) string {
 		return ""
 	}
 	return strings.TrimSpace(string(cohort.Spec.ParentName))
+}
+
+// extractCQFlavorsAndCohortFromUnstructured decodes cohort and flavor references from an
+// unstructured ClusterQueue, falling back to direct map reads if full typed decoding fails
+// (e.g. due to a malformed unrelated sibling field) or if legacy spec.cohort is used.
+func extractCQFlavorsAndCohortFromUnstructured(u *unstructured.Unstructured) (string, map[string]bool) {
+	if u == nil || u.Object == nil {
+		return "", make(map[string]bool)
+	}
+	spec := schema.AsMap(u.Object["spec"])
+	if cq, err := schema.FromUnstructured[kueuev1beta2.ClusterQueue](u); err == nil && cq != nil {
+		cohort, flavors := ExtractCQFlavorsAndCohort(cq)
+		if cohort == "" {
+			cohort = strings.TrimSpace(schema.FormatScalar(spec["cohort"]))
+		}
+		return cohort, flavors
+	}
+	flavors := make(map[string]bool)
+	cohort := strings.TrimSpace(schema.FormatScalar(spec["cohortName"]))
+	if cohort == "" {
+		cohort = strings.TrimSpace(schema.FormatScalar(spec["cohort"]))
+	}
+	for _, rawRG := range schema.AsSlice(spec["resourceGroups"]) {
+		rg := schema.AsMap(rawRG)
+		for _, rawFlv := range schema.AsSlice(rg["flavors"]) {
+			if fn := strings.TrimSpace(schema.FormatScalar(schema.AsMap(rawFlv)["name"])); fn != "" {
+				flavors[fn] = true
+			}
+		}
+	}
+	return cohort, flavors
+}
+
+// extractCohortParentFromUnstructured decodes the parent cohort name from an unstructured Cohort,
+// falling back to direct map reads if full typed decoding fails or if legacy spec.parent is used.
+func extractCohortParentFromUnstructured(u *unstructured.Unstructured) string {
+	if u == nil || u.Object == nil {
+		return ""
+	}
+	spec := schema.AsMap(u.Object["spec"])
+	if cohort, err := schema.FromUnstructured[kueuev1beta2.Cohort](u); err == nil && cohort != nil {
+		if parent := ExtractCohortParent(cohort); parent != "" {
+			return parent
+		}
+		return strings.TrimSpace(schema.FormatScalar(spec["parent"]))
+	}
+	parent := strings.TrimSpace(schema.FormatScalar(spec["parentName"]))
+	if parent == "" {
+		parent = strings.TrimSpace(schema.FormatScalar(spec["parent"]))
+	}
+	return parent
 }
 
 func itemPodGroupName(item ScheduledWorkflow) string {

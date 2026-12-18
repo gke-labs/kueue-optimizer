@@ -264,10 +264,13 @@ func bootstrapWorkerLocalInitialState(
 ) ([][2]string, [][2]string, error) {
 	bundle := wb.Bundle
 	client := wMgr.ChamberClient()
-	if err := client.ApplyObjectsParallel(ctx, docsOfKind(bundle, "Namespace"), 16, ""); err != nil {
+	if client == nil {
+		return nil, nil, fmt.Errorf("worker '%s' chamber client is nil", wb.ClusterName)
+	}
+	if err := k8sclient.ApplySliceParallel(ctx, client, docsOfKind(bundle, "Namespace"), 16, ""); err != nil {
 		return nil, nil, err
 	}
-	if err := client.ApplyObjectsParallel(ctx, docsOfKind(bundle, staticPrereqKinds...), 16, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, client, docsOfKind(bundle, staticPrereqKinds...), 16, ""); err != nil {
 		return nil, nil, err
 	}
 	return bootstrapClusterLocalInitialState(ctx, client, bundle, wb.LocalInitialWorkloads, fmt.Sprintf("Worker '%s'", wb.ClusterName), nowTime, onHeldPods, out)
@@ -401,17 +404,21 @@ func SetupAndActivateFederation(
 
 	// Management prerequisites (including MultiKueueConfig + AdmissionCheck before paired t0).
 	mgrClient := mgr.ChamberClient()
-	if err := mgrClient.ApplyObjectsParallel(ctx, docsOfKind(mgrB, "Namespace"), 16, ""); err != nil {
+	if mgrClient == nil {
+		setupErr = fmt.Errorf("management chamber client is nil")
+		return state, setupErr
+	}
+	if err := k8sclient.ApplySliceParallel(ctx, mgrClient, docsOfKind(mgrB, "Namespace"), 16, ""); err != nil {
 		setupErr = err
 		return state, err
 	}
-	if err := mgrClient.ApplyObjectsParallel(ctx, docsOfKind(mgrB, staticPrereqKinds...), 16, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, mgrClient, docsOfKind(mgrB, staticPrereqKinds...), 16, ""); err != nil {
 		setupErr = err
 		return state, err
 	}
 	cfgACDocs := docsOfKind(mgrB, "MultiKueueConfig", "AdmissionCheck")
 	if len(cfgACDocs) > 0 {
-		if err := mgrClient.ApplyObjectsParallel(ctx, cfgACDocs, 8, ""); err != nil {
+		if err := k8sclient.ApplySliceParallel(ctx, mgrClient, cfgACDocs, 8, ""); err != nil {
 			setupErr = err
 			return state, err
 		}
@@ -475,7 +482,12 @@ func SetupAndActivateFederation(
 		wName := workers[i]
 		wMgr := federation.Workers[wName]
 		qDocs := docsOfKind(mkBundle.Workers[wName].Bundle, "ClusterQueue", "LocalQueue")
-		if err := wMgr.ChamberClient().ApplyAndWaitQueues(c, qDocs, timeout); err != nil {
+		wClient := wMgr.ChamberClient()
+		if wClient == nil {
+			kcErrs[i] = fmt.Errorf("worker '%s' chamber client is nil", wName)
+			return
+		}
+		if err := wClient.ApplyAndWaitQueues(c, qDocs, timeout); err != nil {
 			kcErrs[i] = err
 			return
 		}
@@ -508,7 +520,7 @@ func SetupAndActivateFederation(
 			}
 			clusterDocs = append(clusterDocs, dc)
 		case *unstructured.Unstructured:
-			dc := copyUnstructured(mkc)
+			dc := schema.CloneUnstructured(mkc)
 			if wb, ok := mkBundle.Workers[dc.GetName()]; ok {
 				ensureUnstructuredMKCKubeconfig(dc, wb.SecretName(), true)
 			}
@@ -521,11 +533,11 @@ func SetupAndActivateFederation(
 		setupErr = err
 		return state, err
 	}
-	if err := mgrClient.ApplyObjectsParallel(ctx, clusterDocs, 8, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, mgrClient, clusterDocs, 8, ""); err != nil {
 		setupErr = err
 		return state, err
 	}
-	if err := mgrClient.ApplyObjectsParallel(ctx, queueDocs, 16, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, mgrClient, queueDocs, 16, ""); err != nil {
 		setupErr = err
 		return state, err
 	}

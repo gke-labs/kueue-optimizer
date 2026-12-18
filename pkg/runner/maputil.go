@@ -22,17 +22,8 @@ import (
 	"strconv"
 	"strings"
 
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
-
-func copyUnstructured(u *unstructured.Unstructured) *unstructured.Unstructured {
-	if u == nil {
-		return nil
-	}
-	return &unstructured.Unstructured{Object: schema.DeepCopyMap(u.Object)}
-}
 
 func fmtCompactFloat(v float64) string {
 	return strconv.FormatFloat(v, 'g', 6, 64)

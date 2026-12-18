@@ -20,6 +20,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func TestSpecOnlyInitPodsMultiTopologyAndLegacyWorkloadState(t *testing.T) {
@@ -277,5 +284,437 @@ func TestTypedInfraLegacyFieldsRawQuantitiesAndPodMetadata(t *testing.T) {
 		if strings.Contains(md, unwanted) {
 			t.Errorf("README contains unwanted canonicalized/synthesized token %q", unwanted)
 		}
+	}
+}
+
+func TestDecodeNodePreservesCapacityAllocatableAndTaints(t *testing.T) {
+	t0 := "2026-08-01T00:00:00Z"
+	scDir := filepath.Join(t.TempDir(), "node-decode-fallback")
+	if err := os.MkdirAll(scDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Node with non-string scalar label/annotation AND malformed condition timestamp
+	// (forces fallback path) while carrying capacity, allocatable, and taints.
+	taintedNode := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Node",
+		"metadata": map[string]any{
+			"name": "gpu-node-0",
+			"labels": map[string]any{
+				"kubernetes.io/hostname": "gpu-node-0",
+				"tier":                   1,
+				"type":                   "kwok",
+			},
+			"annotations": map[string]any{
+				"revision": 7,
+			},
+		},
+		"spec": map[string]any{
+			"taints": []any{
+				map[string]any{"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"},
+			},
+		},
+		"status": map[string]any{
+			"capacity": map[string]any{
+				"cpu":            "16",
+				"memory":         "64Gi",
+				"pods":           "110",
+				"nvidia.com/gpu": 4,
+			},
+			"allocatable": map[string]any{
+				"cpu":            "15",
+				"memory":         "60Gi",
+				"pods":           "110",
+				"nvidia.com/gpu": "4",
+			},
+			"conditions": []any{
+				map[string]any{
+					"type":              "Ready",
+					"status":            "True",
+					"lastHeartbeatTime": "not-a-timestamp",
+				},
+			},
+		},
+	}
+
+	// Sibling node with non-string scalar label (hits pre-normalization fast path)
+	// and identical resources but no taints -> must form a distinct node group.
+	untaintedNode := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Node",
+		"metadata": map[string]any{
+			"name": "gpu-node-1",
+			"labels": map[string]any{
+				"kubernetes.io/hostname": "gpu-node-1",
+				"tier":                   1,
+				"type":                   "kwok",
+			},
+		},
+		"status": map[string]any{
+			"capacity": map[string]any{
+				"cpu":            "16",
+				"memory":         "64Gi",
+				"pods":           "110",
+				"nvidia.com/gpu": "4",
+			},
+			"allocatable": map[string]any{
+				"cpu":            "15",
+				"memory":         "60Gi",
+				"pods":           "110",
+				"nvidia.com/gpu": "4",
+			},
+		},
+	}
+
+	// Verify decodeNode does not mutate the caller's unstructured map in place.
+	rawU := &unstructured.Unstructured{Object: schema.DeepCopyMap(taintedNode)}
+	directNode := decodeNode(rawU)
+	if directNode.Labels["tier"] != "1" || directNode.Annotations["revision"] != "7" {
+		t.Fatalf("expected scalar label/annotation normalization, got labels=%v annotations=%v", directNode.Labels, directNode.Annotations)
+	}
+	if _, stillInt := rawU.Object["metadata"].(map[string]any)["labels"].(map[string]any)["tier"].(int); !stillInt {
+		t.Fatalf("decodeNode mutated caller metadata.labels in place: %#v", rawU.Object["metadata"])
+	}
+
+	writeJSONL(t, filepath.Join(scDir, "infra.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "payload": taintedNode},
+		{"timestamp": t0, "eventType": "New", "payload": untaintedNode},
+	})
+	writeJSONL(t, filepath.Join(scDir, "workflows.json"), nil)
+	writeJSONL(t, filepath.Join(scDir, "execution-time.json"), nil)
+
+	a, err := AnalyzeScenario(scDir)
+	if err != nil {
+		t.Fatalf("AnalyzeScenario: %v", err)
+	}
+	n0 := a.NodesByName["gpu-node-0"]
+	if n0 == nil {
+		t.Fatalf("expected gpu-node-0 in NodesByName")
+	}
+	if n0.Labels["tier"] != "1" || n0.Annotations["revision"] != "7" {
+		t.Errorf("expected normalized label/annotation on gpu-node-0, got labels=%v annotations=%v", n0.Labels, n0.Annotations)
+	}
+	if got := n0.Status.Capacity.Cpu().Value(); got != 16 {
+		t.Errorf("gpu-node-0 Capacity CPU = %d, want 16", got)
+	}
+	if got := n0.Status.Allocatable.Cpu().Value(); got != 15 {
+		t.Errorf("gpu-node-0 Allocatable CPU = %d, want 15", got)
+	}
+	if got := n0.Status.Capacity[corev1.ResourceName("nvidia.com/gpu")]; got.Value() != 4 {
+		t.Errorf("gpu-node-0 Capacity GPU = %s, want 4", got.String())
+	}
+	if len(n0.Spec.Taints) != 1 || n0.Spec.Taints[0].Key != "nvidia.com/gpu" || n0.Spec.Taints[0].Value != "present" || n0.Spec.Taints[0].Effect != corev1.TaintEffectNoSchedule {
+		t.Errorf("gpu-node-0 Spec.Taints not preserved: %#v", n0.Spec.Taints)
+	}
+	if n1 := a.NodesByName["gpu-node-1"]; n1 == nil || n1.Labels["tier"] != "1" {
+		t.Errorf("gpu-node-1 failed scalar label normalization: %#v", n1)
+	}
+
+	if math.Abs(a.ClusterCap["cpu"]-32.0) > 1e-6 || math.Abs(a.ClusterCap["memory"]-128.0) > 1e-6 || math.Abs(a.ClusterCap["nvidia.com/gpu"]-8.0) > 1e-6 {
+		t.Errorf("unexpected ClusterCap: %v", a.ClusterCap)
+	}
+	if math.Abs(a.ClusterAlloc["cpu"]-30.0) > 1e-6 || math.Abs(a.ClusterAlloc["memory"]-120.0) > 1e-6 || math.Abs(a.ClusterAlloc["nvidia.com/gpu"]-8.0) > 1e-6 {
+		t.Errorf("unexpected ClusterAlloc: %v", a.ClusterAlloc)
+	}
+	if len(a.NodeGroups) != 2 {
+		t.Errorf("expected 2 distinct NodeGroups (tainted vs untainted), got %d", len(a.NodeGroups))
+	}
+
+	md, err := GenerateReadmeForScenario(scDir)
+	if err != nil {
+		t.Fatalf("GenerateReadmeForScenario: %v", err)
+	}
+	for _, want := range []string{
+		"**2 nodes** · `32 cores` · `128 GiB` · `8` `nvidia.com/gpu` (2 distinct node groups)",
+		"| `cpu` | **32 cores** | **30 cores** | 16 cores |",
+		"| `nvidia.com/gpu` | **8** | **8** | 4 |",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("README missing expected %q", want)
+		}
+	}
+}
+
+func TestDecodeTypedInfraNormalizationAndFallbackPreservation(t *testing.T) {
+	t0 := "2026-08-01T00:00:00Z"
+	t1 := "2026-08-01T00:00:10Z"
+	scDir := filepath.Join(t.TempDir(), "typed-infra-normalization")
+	if err := os.MkdirAll(scDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	n0 := makeTestNode("n-0", "32", "128Gi", "110", nil, map[string]string{"rack": "r1"})
+	job := makeTestJob("j-high", "team-a", "lq-main", "4", "8Gi", map[string]any{
+		"kueue-optimizer.gke.io/pod-execution-time-seconds": "600",
+	})
+	job["metadata"].(map[string]any)["labels"].(map[string]any)["kueue.x-k8s.io/priority-class"] = "high-wpc"
+
+	writeJSONL(t, filepath.Join(scDir, "infra.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "payload": n0},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "Topology",
+			"metadata":   map[string]any{"name": "topo-main", "labels": map[string]any{"scope": 1}},
+			"spec": map[string]any{
+				"levels": []any{
+					map[string]any{"nodeLabel": "rack"},
+					map[string]any{"nodeLabel": "kubernetes.io/hostname"},
+				},
+			},
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "ResourceFlavor",
+			"metadata":   map[string]any{"name": "rf-main", "labels": map[string]any{"pool": 1}},
+			"spec": map[string]any{
+				"topologyName": "topo-main",
+				"nodeLabels":   map[string]any{"gpu-gen": 4},
+			},
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion":  "kueue.x-k8s.io/v1beta2",
+			"kind":        "WorkloadPriorityClass",
+			"metadata":    map[string]any{"name": "high-wpc", "labels": map[string]any{"rank": 1}},
+			"value":       "100",
+			"description": "High WPC",
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion":    "scheduling.k8s.io/v1",
+			"kind":          "PriorityClass",
+			"metadata":      map[string]any{"name": "high-k8s-pc", "labels": map[string]any{"rank": 2}},
+			"value":         "200",
+			"globalDefault": true,
+			"description":   "High K8s PC",
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "Cohort",
+			"metadata":   map[string]any{"name": "cohort-main", "labels": map[string]any{"tier": 1}},
+			"spec": map[string]any{
+				"fairSharing": map[string]any{"weight": ""},
+				"resourceGroups": []any{map[string]any{
+					"coveredResources": []any{"cpu"},
+					"flavors": []any{map[string]any{
+						"name": "rf-main",
+						"resources": []any{
+							map[string]any{"name": "cpu", "nominalQuota": "16", "borrowingLimit": "", "lendingLimit": ""},
+						},
+					}},
+				}},
+			},
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "ClusterQueue",
+			"metadata":   map[string]any{"name": "cq-blank-limits", "labels": map[string]any{"tier": 2}},
+			"spec": map[string]any{
+				"cohortName":  "cohort-main",
+				"fairSharing": map[string]any{"weight": ""},
+				"resourceGroups": []any{map[string]any{
+					"coveredResources": []any{"cpu", "memory"},
+					"flavors": []any{map[string]any{
+						"name": "rf-main",
+						"resources": []any{
+							map[string]any{"name": "cpu", "nominalQuota": "32", "borrowingLimit": "", "lendingLimit": ""},
+							map[string]any{"name": "memory", "nominalQuota": "128Gi", "borrowingLimit": "64Gi", "lendingLimit": ""},
+						},
+					}},
+				}},
+			},
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "LocalQueue",
+			"metadata":   map[string]any{"name": "lq-main", "namespace": "team-a", "labels": map[string]any{"team": 1}},
+			"spec": map[string]any{
+				"clusterQueue": "cq-blank-limits",
+				"fairSharing":  map[string]any{"weight": ""},
+			},
+		}},
+	})
+	writeJSONL(t, filepath.Join(scDir, "workflows.json"), []map[string]any{
+		{
+			"timestamp": t1, "eventType": "New", "workloadState": "NotAdmitted",
+			"payload": map[string]any{
+				"objectKind": "Job", "name": "j-high", "namespace": "team-a", "localQueueName": "lq-main",
+				"object": job,
+			},
+		},
+	})
+	writeJSONL(t, filepath.Join(scDir, "execution-time.json"), nil)
+
+	a, err := AnalyzeScenario(scDir)
+	if err != nil {
+		t.Fatalf("AnalyzeScenario: %v", err)
+	}
+	cq := a.CQsByName["cq-blank-limits"]
+	if cq == nil || cq.Name != "cq-blank-limits" || cq.Spec.CohortName != "cohort-main" || cq.Labels["tier"] != "2" {
+		t.Fatalf("ClusterQueue decode failed: %#v", cq)
+	}
+	if len(cq.Spec.ResourceGroups) != 1 || len(cq.Spec.ResourceGroups[0].Flavors) != 1 || len(cq.Spec.ResourceGroups[0].Flavors[0].Resources) != 2 {
+		t.Fatalf("ClusterQueue resourceGroups wiped: %#v", cq.Spec.ResourceGroups)
+	}
+	if cq.Spec.ResourceGroups[0].Flavors[0].Resources[0].BorrowingLimit != nil {
+		t.Errorf("expected blank borrowingLimit stripped to nil, got %v", cq.Spec.ResourceGroups[0].Flavors[0].Resources[0].BorrowingLimit)
+	}
+	if bl := cq.Spec.ResourceGroups[0].Flavors[0].Resources[1].BorrowingLimit; bl == nil || bl.String() != "64Gi" {
+		t.Errorf("expected memory borrowingLimit=64Gi preserved, got %v", bl)
+	}
+
+	wpc := a.WPCByName["high-wpc"]
+	if wpc == nil || wpc.Name != "high-wpc" || wpc.Value != 100 || wpc.Labels["rank"] != "1" {
+		t.Fatalf("WorkloadPriorityClass decode failed: %#v", wpc)
+	}
+	k8sPC := a.K8sPCByName["high-k8s-pc"]
+	if k8sPC == nil || k8sPC.Name != "high-k8s-pc" || k8sPC.Value != 200 || !k8sPC.GlobalDefault {
+		t.Fatalf("PriorityClass decode failed: %#v", k8sPC)
+	}
+	if len(a.UnadmittedWFs) != 1 || a.UnadmittedWFs[0].PriorityValue != 100 {
+		t.Fatalf("expected workflow PriorityValue=100 from stringified WPC value, got %#v", a.UnadmittedWFs)
+	}
+
+	md, err := GenerateReadmeForScenario(scDir)
+	if err != nil {
+		t.Fatalf("GenerateReadmeForScenario: %v", err)
+	}
+	for _, want := range []string{
+		"| **Kueue Objects** | **1** `ResourceFlavor`(s) · **1** `Cohort`(s) · **1** `ClusterQueue`(s) · **1** `LocalQueue`(s) · **1** `WorkloadPriorityClass`(es) · **1** `PriorityClass`(es) |",
+		"| `rf-main` | `topo-main` | `gpu-gen=4` | none |",
+		"| `high-wpc` | **`100`** | `kueue.x-k8s.io/v1beta2` | High WPC |",
+		"| `high-k8s-pc` | **`200`** | `scheduling.k8s.io/v1` | High K8s PC (`globalDefault: true`) |",
+		"| `cohort-main` | Yes | *(root)* | `1 (default)` | **1** (`cq-blank-limits`) | `cpu`: 16 cores |",
+		"| `cq-blank-limits` | `cohort-main` | `BestEffortFIFO` | `1` | `rf-main` | **32 cores** | **128 GiB** | borrow: `memory=64Gi` | `Never` / `Never` / `Never` |",
+		"| `team-a` | `lq-main` | `cq-blank-limits` | Yes | `cohort-main` | **1** |",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("README missing expected %q\n---\n%s", want, md)
+		}
+	}
+
+	// Verify hard-fallback preservation when an unexpected sibling field (malformed
+	// metadata.creationTimestamp) still forces FromUnstructured to fail on each type.
+	badTS := "not-a-timestamp"
+
+	cqBad := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "ClusterQueue",
+		"metadata": map[string]any{
+			"name":              "cq-bad-ts",
+			"creationTimestamp": badTS,
+			"labels":            map[string]any{"env": 1},
+			"annotations":       map[string]any{"rev": 2},
+		},
+		"spec": map[string]any{
+			"cohortName":       "cohort-x",
+			"queueingStrategy": "StrictFIFO",
+			"resourceGroups": []any{map[string]any{
+				"coveredResources": []any{"cpu"},
+				"flavors": []any{map[string]any{
+					"name": "f-x",
+					"resources": []any{
+						map[string]any{"name": "cpu", "nominalQuota": "8", "borrowingLimit": ""},
+					},
+				}},
+			}},
+		},
+	}}
+	gotCQ := decodeTypedOrEmpty[kueuev1beta2.ClusterQueue](cqBad)
+	if gotCQ.Name != "cq-bad-ts" || gotCQ.Labels["env"] != "1" || gotCQ.Annotations["rev"] != "2" || gotCQ.Spec.CohortName != "cohort-x" || gotCQ.Spec.QueueingStrategy != kueuev1beta2.StrictFIFO {
+		t.Fatalf("ClusterQueue hard fallback lost metadata/spec: %#v", gotCQ)
+	}
+	if len(gotCQ.Spec.ResourceGroups) != 1 || gotCQ.Spec.ResourceGroups[0].Flavors[0].Resources[0].NominalQuota.Value() != 8 {
+		t.Fatalf("ClusterQueue hard fallback lost resourceGroups: %#v", gotCQ.Spec.ResourceGroups)
+	}
+	// Ensure caller input was not mutated in place.
+	if got := cqBad.Object["spec"].(map[string]any)["resourceGroups"].([]any)[0].(map[string]any)["flavors"].([]any)[0].(map[string]any)["resources"].([]any)[0].(map[string]any)["borrowingLimit"]; got != "" {
+		t.Errorf("decodeTypedOrEmpty mutated caller borrowingLimit: %#v", got)
+	}
+
+	chBad := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "Cohort",
+		"metadata":   map[string]any{"name": "ch-bad-ts", "creationTimestamp": badTS, "labels": map[string]any{"tier": 3}},
+		"spec": map[string]any{
+			"parentName":  "root-cohort",
+			"fairSharing": map[string]any{"weight": "2"},
+			"resourceGroups": []any{map[string]any{
+				"flavors": []any{map[string]any{
+					"name":      "f-x",
+					"resources": []any{map[string]any{"name": "cpu", "nominalQuota": "4"}},
+				}},
+			}},
+		},
+	}}
+	gotCH := decodeTypedOrEmpty[kueuev1beta2.Cohort](chBad)
+	if gotCH.Name != "ch-bad-ts" || gotCH.Labels["tier"] != "3" || gotCH.Spec.ParentName != "root-cohort" || len(gotCH.Spec.ResourceGroups) != 1 {
+		t.Fatalf("Cohort hard fallback lost fields: %#v", gotCH)
+	}
+
+	wpcBad := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion":  "kueue.x-k8s.io/v1beta2",
+		"kind":        "WorkloadPriorityClass",
+		"metadata":    map[string]any{"name": "wpc-bad-ts", "creationTimestamp": badTS},
+		"value":       "75",
+		"description": "Fallback WPC",
+	}}
+	gotWPC := decodeTypedOrEmpty[kueuev1beta2.WorkloadPriorityClass](wpcBad)
+	if gotWPC.Name != "wpc-bad-ts" || gotWPC.Value != 75 || gotWPC.Description != "Fallback WPC" || gotWPC.APIVersion != "kueue.x-k8s.io/v1beta2" {
+		t.Fatalf("WorkloadPriorityClass hard fallback lost fields: %#v", gotWPC)
+	}
+
+	pcBad := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion":    "scheduling.k8s.io/v1",
+		"kind":          "PriorityClass",
+		"metadata":      map[string]any{"name": "pc-bad-ts", "creationTimestamp": badTS},
+		"value":         "150",
+		"globalDefault": true,
+		"description":   "Fallback PC",
+	}}
+	gotPC := decodeTypedOrEmpty[schedulingv1.PriorityClass](pcBad)
+	if gotPC.Name != "pc-bad-ts" || gotPC.Value != 150 || !gotPC.GlobalDefault || gotPC.Description != "Fallback PC" {
+		t.Fatalf("PriorityClass hard fallback lost fields: %#v", gotPC)
+	}
+
+	lqBad := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "LocalQueue",
+		"metadata":   map[string]any{"name": "lq-bad-ts", "namespace": "ns-a", "creationTimestamp": badTS},
+		"spec":       map[string]any{"clusterQueue": "cq-bad-ts"},
+	}}
+	gotLQ := decodeTypedOrEmpty[kueuev1beta2.LocalQueue](lqBad)
+	if gotLQ.Name != "lq-bad-ts" || gotLQ.Namespace != "ns-a" || gotLQ.Spec.ClusterQueue != "cq-bad-ts" {
+		t.Fatalf("LocalQueue hard fallback lost fields: %#v", gotLQ)
+	}
+
+	rfBad := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "ResourceFlavor",
+		"metadata":   map[string]any{"name": "rf-bad-ts", "creationTimestamp": badTS},
+		"spec": map[string]any{
+			"topologyName": "topo-bad-ts",
+			"nodeLabels":   map[string]any{"accel": "tpu", "gen": 5},
+			"nodeTaints":   []any{map[string]any{"key": "tpu", "effect": "NoSchedule"}},
+		},
+	}}
+	gotRF := decodeTypedOrEmpty[kueuev1beta2.ResourceFlavor](rfBad)
+	if gotRF.Name != "rf-bad-ts" || gotRF.Spec.TopologyName == nil || *gotRF.Spec.TopologyName != "topo-bad-ts" || gotRF.Spec.NodeLabels["gen"] != "5" || len(gotRF.Spec.NodeTaints) != 1 {
+		t.Fatalf("ResourceFlavor hard fallback lost fields: %#v", gotRF)
+	}
+
+	topoBad := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "Topology",
+		"metadata":   map[string]any{"name": "topo-bad-ts", "creationTimestamp": badTS},
+		"spec": map[string]any{
+			"levels": []any{
+				map[string]any{"nodeLabel": "rack"},
+				map[string]any{"nodeLabel": "kubernetes.io/hostname"},
+			},
+		},
+	}}
+	gotTopo := decodeTypedOrEmpty[kueuev1beta2.Topology](topoBad)
+	if gotTopo.Name != "topo-bad-ts" || len(gotTopo.Spec.Levels) != 2 || gotTopo.Spec.Levels[0].NodeLabel != "rack" {
+		t.Fatalf("Topology hard fallback lost fields: %#v", gotTopo)
 	}
 }

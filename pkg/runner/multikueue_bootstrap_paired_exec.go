@@ -21,7 +21,6 @@ import (
 	"strings"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -32,27 +31,8 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func mkListPodsNoRetry(ctx context.Context, client *k8sclient.ChamberClient, ns string) (*corev1.PodList, error) {
-	if client == nil || client.Clientset() == nil {
-		return nil, fmt.Errorf("chamber clientset is nil")
-	}
-	coreAPI := client.Clientset().CoreV1()
-	if rc := coreAPI.RESTClient(); rc != nil {
-		out := &corev1.PodList{}
-		req := rc.Get()
-		if ns != "" {
-			req = req.Namespace(ns)
-		}
-		if err := req.Resource("pods").VersionedParams(&metav1.ListOptions{}, metav1.ParameterCodec).MaxRetries(0).Do(ctx).Into(out); err != nil {
-			return nil, err
-		}
-		return out, nil
-	}
-	return coreAPI.Pods(ns).List(ctx, metav1.ListOptions{})
-}
-
 func discoverPartialHeldPods(ctx context.Context, client *k8sclient.ChamberClient, items []*t0Link) [][2]string {
-	if client == nil || len(items) == 0 {
+	if client == nil || client.Clientset() == nil || len(items) == 0 {
 		return nil
 	}
 	nsSet := make(map[string]bool)
@@ -75,7 +55,7 @@ func discoverPartialHeldPods(ctx context.Context, client *k8sclient.ChamberClien
 		if scanCtx.Err() != nil {
 			break
 		}
-		podList, err := mkListPodsNoRetry(scanCtx, client, ns)
+		podList, err := client.Clientset().CoreV1().Pods(ns).List(scanCtx, metav1.ListOptions{})
 		if err != nil || podList == nil {
 			continue
 		}

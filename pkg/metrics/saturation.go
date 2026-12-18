@@ -28,7 +28,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -69,21 +68,6 @@ func parsePositiveDurationAnnotationStr(anns map[string]string, key string) (flo
 		return 0, false
 	}
 	return val, true
-}
-
-func getTypedCondition(conds []metav1.Condition, condType string) *metav1.Condition {
-	var match *metav1.Condition
-	for i := range conds {
-		if conds[i].Type == condType {
-			match = &conds[i]
-		}
-	}
-	return match
-}
-
-func hasTypedConditionTrue(conds []metav1.Condition, condType string) bool {
-	c := getTypedCondition(conds, condType)
-	return c != nil && c.Status == metav1.ConditionTrue
 }
 
 func parseTypedResourceList(rl corev1.ResourceList) map[string]float64 {

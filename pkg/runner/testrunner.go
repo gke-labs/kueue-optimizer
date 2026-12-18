@@ -319,16 +319,16 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 			return 1, err
 		}
 	} else if useDefaultNodesFallback {
-		reqCtx, cancel := withDefaultClientTimeout(ctx)
-		nodeList, listErr := client.Clientset().CoreV1().Nodes().List(reqCtx, metav1.ListOptions{})
-		cancel()
 		var liveNodes []*corev1.Node
-		if listErr != nil {
-			fmt.Fprintf(errOut, "WARNING: failed listing live KWOK nodes before default fallback: %v\n", listErr)
-		} else if nodeList != nil {
-			liveNodes = make([]*corev1.Node, len(nodeList.Items))
-			for i := range nodeList.Items {
-				liveNodes[i] = &nodeList.Items[i]
+		if client != nil && client.Clientset() != nil {
+			nodeList, listErr := client.Clientset().CoreV1().Nodes().List(ensureContext(ctx), metav1.ListOptions{})
+			if listErr != nil {
+				fmt.Fprintf(errOut, "WARNING: failed listing live KWOK nodes before default fallback: %v\n", listErr)
+			} else if nodeList != nil {
+				liveNodes = make([]*corev1.Node, len(nodeList.Items))
+				for i := range nodeList.Items {
+					liveNodes[i] = &nodeList.Items[i]
+				}
 			}
 		}
 		if len(liveNodes) == 0 {

@@ -66,7 +66,7 @@ func bootstrapInitialDeployment(
 
 	psGroupsDep := extractWorkflowPodSetTemplates(cand.RawObj, "Deployment")
 	if len(psGroupsDep) == 0 && desiredReplicas == 0 && t0HasObject(cand.RawObj) {
-		rawDepOne := copyUnstructured(cand.RawObj)
+		rawDepOne := schema.CloneUnstructured(cand.RawObj)
 		schema.EnsureMap(rawDepOne.Object, "spec")["replicas"] = int64(1)
 		psGroupsDep = extractWorkflowPodSetTemplates(rawDepOne, "Deployment")
 	}
@@ -122,7 +122,7 @@ func bootstrapInitialDeployment(
 		appliedDepName = cand.Name
 	}
 
-	rawAnnsDep := t0MetaScalarMap(cand.RawObj, "annotations")
+	rawAnnsDep := unstructuredMetaStringMap(cand.RawObj, "annotations")
 	pcNameDep, prioValDep, err := resolveCandidatePriority(cand, pi, depLabels, rawAnnsDep)
 	if err != nil {
 		return InitialDeploymentBootstrap{}, err

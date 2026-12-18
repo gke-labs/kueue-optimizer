@@ -144,11 +144,8 @@ func nestedScalarMap(u *unstructured.Unstructured, fields ...string) map[string]
 	if u == nil || u.Object == nil {
 		return nil
 	}
-	if m, ok, err := unstructured.NestedStringMap(u.Object, fields...); err == nil && ok {
-		return m
-	}
-	raw, ok, err := unstructured.NestedMap(u.Object, fields...)
-	if err != nil || !ok {
+	raw := nestedMapFlexible(u.Object, fields...)
+	if raw == nil {
 		return nil
 	}
 	out := make(map[string]string, len(raw))
@@ -162,11 +159,12 @@ func nestedScalarSlice(u *unstructured.Unstructured, fields ...string) []string 
 	if u == nil || u.Object == nil {
 		return nil
 	}
-	if ss, ok, err := unstructured.NestedStringSlice(u.Object, fields...); err == nil && ok {
-		return ss
+	v, ok, err := unstructured.NestedFieldNoCopy(u.Object, fields...)
+	if err != nil || !ok || v == nil {
+		return nil
 	}
-	items, ok, err := unstructured.NestedSlice(u.Object, fields...)
-	if err != nil || !ok {
+	items := schema.AsSlice(v)
+	if items == nil {
 		return nil
 	}
 	out := make([]string, 0, len(items))

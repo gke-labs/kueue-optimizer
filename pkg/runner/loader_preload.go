@@ -265,7 +265,7 @@ func cloneScheduledWorkflows(in []ScheduledWorkflow) []ScheduledWorkflow {
 	out := make([]ScheduledWorkflow, len(in))
 	for i, w := range in {
 		if w.Manifest != nil {
-			w.Manifest = copyUnstructured(w.Manifest)
+			w.Manifest = schema.CloneUnstructured(w.Manifest)
 		}
 		out[i] = w
 	}

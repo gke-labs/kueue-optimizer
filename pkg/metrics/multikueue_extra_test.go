@@ -46,7 +46,7 @@ func TestMultiKueueStaleWorkerReconciliationAndNilSafety(t *testing.T) {
 		},
 		func(w *kueuev1beta2.Workload) { w.Status.ClusterName = strPtr("worker-01") },
 	)
-	if got := reconcileTypedWorkerWorkloadWithManager(&wAdm, &mFin, false); !hasTypedConditionTrue(got.Status.Conditions, "Finished") {
+	if got := reconcileTypedWorkerWorkloadWithManager(&wAdm, &mFin, false); !schema.HasMetaConditionTrue(got.Status.Conditions, "Finished") {
 		t.Errorf("manager terminal Finished must override worker copy")
 	}
 
@@ -58,25 +58,25 @@ func TestMultiKueueStaleWorkerReconciliationAndNilSafety(t *testing.T) {
 		func(w *kueuev1beta2.Workload) { w.Status.ClusterName = strPtr("worker-01") },
 	)
 	staleRec := reconcileTypedWorkerWorkloadWithManager(&wAdm, &mNoAdm, true)
-	if hasTypedConditionTrue(staleRec.Status.Conditions, "Admitted") || !hasTypedConditionTrue(staleRec.Status.Conditions, "Evicted") {
+	if schema.HasMetaConditionTrue(staleRec.Status.Conditions, "Admitted") || !schema.HasMetaConditionTrue(staleRec.Status.Conditions, "Evicted") {
 		t.Fatalf("stale worker with Admitted=True on worker only must be marked Admitted=False, Evicted=True: %+v", staleRec.Status)
 	}
-	if cEv := getTypedCondition(staleRec.Status.Conditions, "Evicted"); cEv == nil || cEv.Reason != "WorkerOfflineStaleSnapshot" {
+	if cEv := schema.FindLastMetaCondition(staleRec.Status.Conditions, "Evicted"); cEv == nil || cEv.Reason != "WorkerOfflineStaleSnapshot" {
 		t.Errorf("expected reason WorkerOfflineStaleSnapshot, got %+v", cEv)
 	}
 	// Original manager workload must not be mutated in place.
-	if hasTypedConditionTrue(mNoAdm.Status.Conditions, "Evicted") {
+	if schema.HasMetaConditionTrue(mNoAdm.Status.Conditions, "Evicted") {
 		t.Errorf("markTypedWorkloadStaleInterrupted mutated input workload in place")
 	}
 
 	// (c) Stale worker with neither admitted returns manager copy unchanged.
 	wPend := makeWorkload("wl-3", "ai-lab", []kueuev1beta2.PodSet{makePodSet("main", 1, "2", nil, nil)}, nil)
-	if got := reconcileTypedWorkerWorkloadWithManager(&wPend, &mNoAdm, true); hasTypedConditionTrue(got.Status.Conditions, "Evicted") {
+	if got := reconcileTypedWorkerWorkloadWithManager(&wPend, &mNoAdm, true); schema.HasMetaConditionTrue(got.Status.Conditions, "Evicted") {
 		t.Errorf("stale worker with unadmitted workload must not be marked Evicted")
 	}
 
 	// (d) Healthy (non-stale) worker with non-terminal manager prefers live worker copy.
-	if got := reconcileTypedWorkerWorkloadWithManager(&wAdm, &mNoAdm, false); !hasTypedConditionTrue(got.Status.Conditions, "Admitted") {
+	if got := reconcileTypedWorkerWorkloadWithManager(&wAdm, &mNoAdm, false); !schema.HasMetaConditionTrue(got.Status.Conditions, "Admitted") {
 		t.Errorf("non-stale worker should prefer live worker copy")
 	}
 
@@ -318,5 +318,119 @@ func TestMultiKueueHelpersManagerMetricsAndRunReportEndToEnd(t *testing.T) {
 	}
 	if _, err := os.Stat(jsonOut); err != nil {
 		t.Errorf("expected JSON output file at %s: %v", jsonOut, err)
+	}
+}
+
+func TestWorkerSnapshotJSONStaleFlagRespected(t *testing.T) {
+	staleSnapJSON := []byte(`{
+		"capturedAtEpoch": 200.0,
+		"snapshotIsStale": true,
+		"nodes": [{
+			"metadata": {"name": "n1", "creationTimestamp": "1970-01-01T00:01:30Z"},
+			"status": {"allocatable": {"cpu": "4", "memory": "8Gi"}}
+		}],
+		"workloads": [{
+			"metadata": {"name": "wl-stale-json", "namespace": "ai-lab", "creationTimestamp": "1970-01-01T00:01:40Z"},
+			"spec": {
+				"podSets": [{
+					"name": "main",
+					"count": 1,
+					"template": {
+						"spec": {
+							"containers": [{
+								"name": "c",
+								"resources": {"requests": {"cpu": "4"}}
+							}]
+						}
+					}
+				}]
+			},
+			"status": {
+				"conditions": [{
+					"type": "Admitted",
+					"status": "True",
+					"lastTransitionTime": "1970-01-01T00:01:40Z"
+				}]
+			}
+		}],
+		"pods": [{
+			"metadata": {"name": "infra-stale-json", "namespace": "infra-pods"},
+			"spec": {
+				"containers": [{
+					"name": "c",
+					"resources": {"requests": {"cpu": "2"}}
+				}]
+			},
+			"status": {"phase": "Running", "startTime": "1970-01-01T00:01:40Z"}
+		}]
+	}`)
+
+	staleSnap, err := k8sclient.UnmarshalClusterSnapshot(staleSnapJSON)
+	if err != nil {
+		t.Fatalf("UnmarshalClusterSnapshot(stale) failed: %v", err)
+	}
+	if !staleSnap.SnapshotIsStale {
+		t.Fatalf("expected decoded ClusterSnapshot.SnapshotIsStale=true, got false")
+	}
+
+	freshSnapJSON := bytes.Replace(staleSnapJSON, []byte(`"snapshotIsStale": true`), []byte(`"snapshotIsStale": false`), 1)
+	freshSnap, err := k8sclient.UnmarshalClusterSnapshot(freshSnapJSON)
+	if err != nil {
+		t.Fatalf("UnmarshalClusterSnapshot(fresh) failed: %v", err)
+	}
+	if freshSnap.SnapshotIsStale {
+		t.Fatalf("expected decoded ClusterSnapshot.SnapshotIsStale=false, got true")
+	}
+
+	bundle := &MultiKueueMetricsBundle{
+		StartEpoch: 100,
+		EndEpoch:   200,
+		Step:       1,
+		Workers: map[string]*ChamberMetricsPayload{
+			"worker-stale": {
+				Name:            "worker-stale",
+				Namespace:       "mk-w1",
+				Snapshot:        staleSnap,
+				SnapshotIsStale: false,
+			},
+			"worker-fresh": {
+				Name:            "worker-fresh",
+				Namespace:       "mk-w2",
+				Snapshot:        freshSnap,
+				SnapshotIsStale: false,
+			},
+		},
+	}
+
+	isStale, capAt := workerSnapshotStaleness(bundle, "worker-stale", nil)
+	if !isStale || capAt == nil || *capAt != 200.0 {
+		t.Fatalf("workerSnapshotStaleness(worker-stale) = (%v, %v), want (true, 200.0)", isStale, capAt)
+	}
+	isFreshStale, freshCapAt := workerSnapshotStaleness(bundle, "worker-fresh", nil)
+	if isFreshStale || freshCapAt == nil || *freshCapAt != 200.0 {
+		t.Fatalf("workerSnapshotStaleness(worker-fresh) = (%v, %v), want (false, 200.0)", isFreshStale, freshCapAt)
+	}
+
+	sat := AggregateFleetSaturation(&MultiKueueMetricsBundle{
+		StartEpoch: 100,
+		EndEpoch:   200,
+		Step:       1,
+		Workers: map[string]*ChamberMetricsPayload{
+			"worker-stale": {
+				Name:            "worker-stale",
+				Namespace:       "mk-w1",
+				Snapshot:        staleSnap,
+				SnapshotIsStale: false,
+			},
+		},
+	})
+	if sat.PerWorker["worker-stale"].Provenance.LiveWorkerPods != 0 {
+		t.Errorf("expected stale worker infra-pods stripped, got LiveWorkerPods=%d", sat.PerWorker["worker-stale"].Provenance.LiveWorkerPods)
+	}
+	if !strings.Contains(sat.FleetSubtitle, "Excluded (preempted/reclaimed/failed): 1 [1 pods]") {
+		t.Errorf("expected stale JSON snapshot workload marked excluded_interrupted, got subtitle: %s", sat.FleetSubtitle)
+	}
+	if len(sat.FleetRows) == 0 || sat.FleetRows[0][2] != "0.00%" {
+		t.Errorf("expected 0.00%% saturation for stale JSON snapshot worker, got %+v", sat.FleetRows)
 	}
 }

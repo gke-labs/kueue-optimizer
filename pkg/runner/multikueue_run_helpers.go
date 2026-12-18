@@ -87,7 +87,7 @@ func PrintMultiKueueDryRun(mkBundle *MultiKueueScenarioBundle, opts TestrunnerOp
 		}
 		uDocs := make([]*unstructured.Unstructured, 0, len(sample))
 		for _, d := range sample {
-			if isNilRuntimeObject(d) {
+			if schema.IsNilRuntimeObject(d) {
 				continue
 			}
 			if u, err := schema.ObjectToUnstructuredForSSA(d, false); err == nil && u != nil {

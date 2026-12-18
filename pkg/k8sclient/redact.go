@@ -78,11 +78,7 @@ func redactSecretMap(doc map[string]any, forceSecret bool) map[string]any {
 			out := maps.Clone(doc)
 			redactedItems := make([]any, len(items))
 			for i, item := range items {
-				if m, ok := item.(map[string]any); ok {
-					redactedItems[i] = redactSecretMap(m, itemForceSecret)
-				} else {
-					redactedItems[i] = item
-				}
+				redactedItems[i] = redactSliceItem(item, "", itemForceSecret)
 			}
 			out["items"] = redactedItems
 			return out
@@ -147,6 +143,17 @@ func redactSecretMap(doc map[string]any, forceSecret bool) map[string]any {
 	return redacted
 }
 
+func redactSliceItem(item any, path string, forceSecret bool) any {
+	switch item.(type) {
+	case map[string]any, *unstructured.Unstructured,
+		*corev1.Secret, corev1.Secret, *corev1.SecretList, corev1.SecretList,
+		[]any, []map[string]any:
+		return RedactObjForLogging(item, path, forceSecret)
+	default:
+		return item
+	}
+}
+
 // RedactObjForLogging scrubs Secret data, stringData, and last-applied-configuration
 // annotations before formatting objects into logs or error messages. It never mutates obj.
 func RedactObjForLogging(obj any, path string, forceSecret bool) any {
@@ -172,11 +179,7 @@ func RedactObjForLogging(obj any, path string, forceSecret bool) any {
 	case []any:
 		out := make([]any, len(tv))
 		for i, item := range tv {
-			if m, ok := item.(map[string]any); ok {
-				out[i] = redactSecretMap(m, isSecPath)
-			} else {
-				out[i] = item
-			}
+			out[i] = redactSliceItem(item, path, forceSecret)
 		}
 		return out
 	case *corev1.Secret:
@@ -362,7 +365,9 @@ func FormatAPIError(operation, path string, status int, data []byte, obj, server
 	var errJSON map[string]any
 	if rawErr != "" && json.Unmarshal([]byte(rawErr), &errJSON) == nil {
 		kind := schema.AsString(errJSON["kind"])
-		if kind == "Status" {
+		isStatusPayload := kind == "Status" ||
+			(kind == "" && schema.AsString(errJSON["status"]) == "Failure" && schema.AsString(errJSON["message"]) != "")
+		if isStatusPayload {
 			msg := schema.AsString(errJSON["message"])
 			reason := schema.AsString(errJSON["reason"])
 			scrubStatus := isSecPath || isUnparseableSecretText(rawErr)

@@ -35,11 +35,7 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-const (
-	statusDefaultFastFailTimeout = 3 * time.Second
-	statusDefaultRequestTimeout  = 30 * time.Second
-	statusMaxTimeoutRetries      = 6
-)
+const statusDefaultFastFailTimeout = 3 * time.Second
 
 // ClusterStatusSnapshot summarizes live JobSets, Kueue Workloads, ClusterQueues, and KWOK Pods.
 type ClusterStatusSnapshot struct {
@@ -116,18 +112,6 @@ func defaultNamespace(ns string) string {
 	return schema.DefaultNamespace
 }
 
-func findLastMetaCondition(conds []metav1.Condition, condType string) *metav1.Condition {
-	if condType == "" {
-		return nil
-	}
-	for i := len(conds) - 1; i >= 0; i-- {
-		if conds[i].Type == condType {
-			return &conds[i]
-		}
-	}
-	return nil
-}
-
 func isUnreachableListErr(err error) bool {
 	if err == nil {
 		return false
@@ -159,54 +143,16 @@ func runStatusList[T any](
 	fn func(context.Context) (T, error),
 ) (T, bool, bool, error) {
 	var zero T
+	reqCtx := ctx
+	cancel := func() {}
 	if fastFail {
 		to := reqTimeout
 		if to <= 0 {
 			to = statusDefaultFastFailTimeout
 		}
-		reqCtx, cancel := k8sclient.WithFastFailTimeout(ctx, to)
-		res, err := fn(reqCtx)
-		cancel()
-		if err != nil {
-			return zero, false, isUnreachableListErr(err), err
-		}
-		return res, true, false, nil
-	}
-	if reqTimeout > 0 {
-		// Honor RequestTimeout as a per-attempt timeout while retrying until ctx expires or attempts finish.
-		var lastErr error
-		for attempt := 0; attempt < statusMaxTimeoutRetries; attempt++ {
-			if ctx.Err() != nil {
-				if lastErr == nil {
-					lastErr = ctx.Err()
-				}
-				break
-			}
-			attemptCtx, cancel := context.WithTimeout(ctx, reqTimeout)
-			res, err := fn(attemptCtx)
-			timedOutLocally := attemptCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
-			cancel()
-			if err == nil {
-				return res, true, false, nil
-			}
-			lastErr = err
-			if !timedOutLocally && !isDeadlineOrRateLimitTimeout(err) {
-				break
-			}
-			if ctx.Err() != nil || attempt == statusMaxTimeoutRetries-1 {
-				break
-			}
-			delay := min(reqTimeout, 150*time.Millisecond*time.Duration(attempt+1))
-			if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
-				break
-			}
-		}
-		return zero, false, isUnreachableListErr(lastErr), lastErr
-	}
-	reqCtx := ctx
-	cancel := func() {}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		reqCtx, cancel = context.WithTimeout(ctx, statusDefaultRequestTimeout)
+		reqCtx, cancel = k8sclient.WithFastFailTimeout(ctx, to)
+	} else {
+		reqCtx = k8sclient.WithAttemptTimeout(ctx, reqTimeout)
 	}
 	res, err := fn(reqCtx)
 	cancel()
@@ -307,16 +253,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 		}
 		if !ok && cc != nil {
 			items, ok, unreachable, err = runStatusList(ctx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*kueuev1beta2.ClusterQueue, error) {
-				var (
-					list *kueuev1beta2.ClusterQueueList
-					lErr error
-				)
-				if spec.FastFail {
-					list = &kueuev1beta2.ClusterQueueList{}
-					lErr = restGetNoRetry(reqCtx, cc.Kueue().KueueV1beta2().RESTClient(), "", "clusterqueues", "", &metav1.ListOptions{}, list)
-				} else {
-					list, lErr = cc.Kueue().KueueV1beta2().ClusterQueues().List(reqCtx, metav1.ListOptions{})
-				}
+				list, lErr := cc.Kueue().KueueV1beta2().ClusterQueues().List(reqCtx, metav1.ListOptions{})
 				if lErr != nil {
 					return nil, lErr
 				}
@@ -477,16 +414,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 					wlNS = singleNS
 				}
 				items, ok, unreachable, err = runStatusList(ctx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*kueuev1beta2.Workload, error) {
-					var (
-						list *kueuev1beta2.WorkloadList
-						lErr error
-					)
-					if spec.FastFail {
-						list = &kueuev1beta2.WorkloadList{}
-						lErr = restGetNoRetry(reqCtx, cc.Kueue().KueueV1beta2().RESTClient(), wlNS, "workloads", "", &metav1.ListOptions{}, list)
-					} else {
-						list, lErr = cc.Kueue().KueueV1beta2().Workloads(wlNS).List(reqCtx, metav1.ListOptions{})
-					}
+					list, lErr := cc.Kueue().KueueV1beta2().Workloads(wlNS).List(reqCtx, metav1.ListOptions{})
 					if lErr != nil {
 						return nil, lErr
 					}
@@ -537,16 +465,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				podNS = metav1.NamespaceAll
 			}
 			pods, ok, unreachable, err = runStatusList(ctx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*corev1.Pod, error) {
-				var (
-					list *corev1.PodList
-					lErr error
-				)
-				if spec.FastFail {
-					list = &corev1.PodList{}
-					lErr = restGetNoRetry(reqCtx, cc.Clientset().CoreV1().RESTClient(), podNS, "pods", "", &metav1.ListOptions{}, list)
-				} else {
-					list, lErr = cc.Clientset().CoreV1().Pods(podNS).List(reqCtx, metav1.ListOptions{})
-				}
+				list, lErr := cc.Clientset().CoreV1().Pods(podNS).List(reqCtx, metav1.ListOptions{})
 				if lErr != nil {
 					return nil, lErr
 				}
@@ -673,7 +592,7 @@ func SummarizeWorkloadsIntoSnapshot(
 		}
 
 		topLevel = append(topLevel, it)
-		finCond := findLastMetaCondition(it.Status.Conditions, kueuev1beta2.WorkloadFinished)
+		finCond := schema.FindLastMetaCondition(it.Status.Conditions, kueuev1beta2.WorkloadFinished)
 		finTrue := finCond != nil && finCond.Status == metav1.ConditionTrue
 		finSucceeded := finTrue && finCond.Reason == "Succeeded"
 		admitted := schema.HasMetaConditionTrue(it.Status.Conditions, kueuev1beta2.WorkloadAdmitted)

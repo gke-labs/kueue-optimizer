@@ -182,15 +182,6 @@ func initMultiKueueChamber(
 	return nil
 }
 
-func mkLastMetaCondition(conds []metav1.Condition, condType string) *metav1.Condition {
-	for i := len(conds) - 1; i >= 0; i-- {
-		if conds[i].Type == condType {
-			return &conds[i]
-		}
-	}
-	return nil
-}
-
 func inspectActiveObjects[T any, K comparable](
 	wanted map[K]bool,
 	items []T,
@@ -219,7 +210,7 @@ func inspectActiveObjects[T any, K comparable](
 		if schema.HasMetaConditionTrue(conds, "Active") {
 			continue
 		}
-		if cond := mkLastMetaCondition(conds, "Active"); cond != nil {
+		if cond := schema.FindLastMetaCondition(conds, "Active"); cond != nil {
 			msg := cond.Message
 			if len(msg) > 200 {
 				msg = msg[:200]
@@ -242,21 +233,37 @@ func waitForFederationActive(
 	localQueues map[[2]string]bool,
 	timeout time.Duration,
 ) error {
+	if mgr == nil {
+		return fmt.Errorf("chamber manager is nil")
+	}
+	client := mgr.ChamberClient()
+	if client == nil || client.Kueue() == nil {
+		return fmt.Errorf("chamber kueue client is nil for manager '%s'", mgr.ChamberNamespace)
+	}
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
-	client := mgr.ChamberClient()
+	baseCtx := ensureContext(ctx)
+	deadline := time.Now().Add(timeout)
+	deadlineCtx, deadlineCancel := context.WithDeadline(baseCtx, deadline)
+	defer deadlineCancel()
+
 	kueueClient := client.Kueue().KueueV1beta2()
 	idLabel := func(s string) string { return s }
 	lqLabel := func(k [2]string) string { return k[0] + "/" + k[1] }
 
 	var lastMissing map[string]map[string]string
-	return pollUntil(ctx, timeout, 350*time.Millisecond, nil,
+	return pollUntil(baseCtx, timeout, 350*time.Millisecond, nil,
 		func() (bool, error) {
+			rem := time.Until(deadline)
+			reqCtx := deadlineCtx
+			if rem > 0 {
+				reqCtx = k8sclient.WithAttemptTimeout(deadlineCtx, min(rem, maxRunnerPollAttemptTimeout))
+			}
 			missing := make(map[string]map[string]string)
 			if len(clusters) > 0 {
 				var items []kueuev1beta2.MultiKueueCluster
-				if list, err := kueueClient.MultiKueueClusters().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+				if list, err := kueueClient.MultiKueueClusters().List(reqCtx, metav1.ListOptions{}); err == nil && list != nil {
 					items = list.Items
 				}
 				if m := inspectActiveObjects(
@@ -270,7 +277,7 @@ func waitForFederationActive(
 			}
 			if len(admissionChecks) > 0 {
 				var items []kueuev1beta2.AdmissionCheck
-				if list, err := kueueClient.AdmissionChecks().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+				if list, err := kueueClient.AdmissionChecks().List(reqCtx, metav1.ListOptions{}); err == nil && list != nil {
 					items = list.Items
 				}
 				if m := inspectActiveObjects(
@@ -284,7 +291,7 @@ func waitForFederationActive(
 			}
 			if len(clusterQueues) > 0 {
 				var items []kueuev1beta2.ClusterQueue
-				if list, err := kueueClient.ClusterQueues().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+				if list, err := kueueClient.ClusterQueues().List(reqCtx, metav1.ListOptions{}); err == nil && list != nil {
 					items = list.Items
 				}
 				if m := inspectActiveObjects(
@@ -298,7 +305,7 @@ func waitForFederationActive(
 			}
 			if len(localQueues) > 0 {
 				var items []kueuev1beta2.LocalQueue
-				if list, err := kueueClient.LocalQueues(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+				if list, err := kueueClient.LocalQueues(metav1.NamespaceAll).List(reqCtx, metav1.ListOptions{}); err == nil && list != nil {
 					items = list.Items
 				}
 				if m := inspectActiveObjects(

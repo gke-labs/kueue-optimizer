@@ -401,7 +401,7 @@ func validateAndNormalizeHostDocs(extName string, hostDocs []*unstructured.Unstr
 					}
 				}
 			}
-			updated, err := deploymentToUnstructured(dep)
+			updated, err := schema.ObjectToUnstructuredForSSA(dep, false)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("extension %q: encode Deployment/%s: %w", extName, depName, err)
 			}
@@ -585,7 +585,7 @@ func ApplyExtensionImageOverrides(extensions []*ChamberExtension, rawOverrides [
 		if !dd.dirty {
 			continue
 		}
-		updated, err := deploymentToUnstructured(dd.dep)
+		updated, err := schema.ObjectToUnstructuredForSSA(dd.dep, false)
 		if err != nil {
 			return nil, fmt.Errorf("extension %q: encode Deployment/%s: %w", dd.ext.Name, dd.dep.Name, err)
 		}

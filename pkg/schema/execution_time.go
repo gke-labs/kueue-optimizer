@@ -350,7 +350,9 @@ func decodeExecutionTimeEvent(raw map[string]any) executionTimeEvent {
 				}
 			}
 		}
-		p.PodSetAssignments = copied
+		if len(copied) > 0 {
+			p.PodSetAssignments = copied
+		}
 	}
 	if preemptedRaw, hasPreempted := pl["preempted"]; hasPreempted {
 		p.HasPreempted = true
@@ -420,7 +422,7 @@ func applyExecutionPayloadMetadata(info *WorkloadExecutionInfo, pl executionTime
 			info.UnhealthyNodes = append(info.UnhealthyNodes, unS)
 		}
 	}
-	if pl.PodSetAssignments != nil {
+	if len(pl.PodSetAssignments) > 0 {
 		info.PodSetAssignments = pl.PodSetAssignments
 	}
 	return nil

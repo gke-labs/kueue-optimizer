@@ -85,7 +85,7 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		minPodDur = 0.05
 	}
 
-	obj := ensureUnstructuredObject(copyUnstructured(rawObj))
+	obj := ensureUnstructuredObject(schema.CloneUnstructured(rawObj))
 	delete(obj.Object, "status")
 	kind := schema.FormatScalar(obj.Object["kind"])
 	origManagedBy := schema.FormatScalar(schema.AsMap(obj.Object["spec"])["managedBy"])

@@ -119,8 +119,8 @@ func countSnapshotWorkloadsByCluster(
 		if cName == "" {
 			continue
 		}
-		cAdm := getTypedCondition(wl.Status.Conditions, "Admitted")
-		cFin := getTypedCondition(wl.Status.Conditions, "Finished")
+		cAdm := schema.FindLastMetaCondition(wl.Status.Conditions, "Admitted")
+		cFin := schema.FindLastMetaCondition(wl.Status.Conditions, "Finished")
 		isAdmitted := cAdm != nil && cAdm.Status == metav1.ConditionTrue
 		isFinished := cFin != nil && cFin.Status == metav1.ConditionTrue
 		if !isAdmitted && !isFinished {

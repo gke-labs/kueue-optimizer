@@ -399,7 +399,7 @@ func materializeInitialWorkloadsForCandidate(
 					}
 					repCand.ExecInfo = &repExec
 				}
-				repRaw := copyUnstructured(cand.RawObj)
+				repRaw := schema.CloneUnstructured(cand.RawObj)
 				if rSpec := schema.EnsureMap(repRaw.Object, "spec"); rSpec != nil {
 					rSpec["replicas"] = int64(1)
 				}
@@ -501,8 +501,8 @@ func materializeInitialWorkloadChunks(
 		chunks = append(chunks, groupEntries[i:end])
 	}
 
-	rawLbls := t0MetaScalarMap(cand.RawObj, "labels")
-	rawAnns := t0MetaScalarMap(cand.RawObj, "annotations")
+	rawLbls := unstructuredMetaStringMap(cand.RawObj, "labels")
+	rawAnns := unstructuredMetaStringMap(cand.RawObj, "annotations")
 	pcName, prioVal, err := resolveCandidatePriority(cand, pi, rawLbls, rawAnns)
 	if err != nil {
 		return nil, err

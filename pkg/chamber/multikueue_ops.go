@@ -31,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/rest"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
@@ -112,34 +111,6 @@ func summarizeSingletonActive(name string, conds []metav1.Condition, present boo
 	}
 }
 
-func connectivityCallContext(ctx context.Context, perReqTimeout time.Duration) (context.Context, context.CancelFunc) {
-	if perReqTimeout > 0 {
-		return context.WithTimeout(ctx, perReqTimeout)
-	}
-	if _, hasDeadline := ctx.Deadline(); hasDeadline {
-		return ctx, func() {}
-	}
-	return context.WithTimeout(ctx, 30*time.Second)
-}
-
-// restGetNoRetry issues a typed GET/LIST with client-go's rest.Request MaxRetries(0).
-// k8sclient.WithFastFail suppresses reconnectRoundTripper retries, while client-go's
-// rest.Request independently retries GET on EOF/connection-reset unless MaxRetries(0) is set.
-func restGetNoRetry(ctx context.Context, rc rest.Interface, namespace, resourceName, name string, opts runtime.Object, out runtime.Object) error {
-	req := rc.Get()
-	if namespace != "" {
-		req = req.Namespace(namespace)
-	}
-	req = req.Resource(resourceName)
-	if name != "" {
-		req = req.Name(name)
-	}
-	if opts != nil {
-		req = req.VersionedParams(opts, metav1.ParameterCodec)
-	}
-	return req.MaxRetries(0).Do(ctx).Into(out)
-}
-
 // VerifyMultiKueueConnectivity queries MultiKueueCluster, AdmissionCheck, ClusterQueue,
 // and LocalQueue conditions on the management chamber.
 func VerifyMultiKueueConnectivity(ctx context.Context, federation *MultiKueueFederation) (*MultiKueueConnectivityReport, error) {
@@ -158,19 +129,15 @@ func verifyMultiKueueConnectivity(
 		return nil, fmt.Errorf("manager chamber %q is not connected", topo.ManagerNamespace)
 	}
 	kueueAPI := cc.Kueue().KueueV1beta2()
-	kueueRC := kueueAPI.RESTClient()
-
-	listCtx, listCancel := connectivityCallContext(ctx, perReqTimeout)
-	var (
-		mcList  *kueuev1beta2.MultiKueueClusterList
-		listErr error
-	)
-	if fastFail && kueueRC != nil {
-		mcList = &kueuev1beta2.MultiKueueClusterList{}
-		listErr = restGetNoRetry(listCtx, kueueRC, "", "multikueueclusters", "", &metav1.ListOptions{}, mcList)
-	} else {
-		mcList, listErr = kueueAPI.MultiKueueClusters().List(listCtx, metav1.ListOptions{})
+	callCtx := func() (context.Context, context.CancelFunc) {
+		if fastFail {
+			return k8sclient.WithFastFailTimeout(ctx, perReqTimeout)
+		}
+		return k8sclient.WithAttemptTimeout(ctx, perReqTimeout), func() {}
 	}
+
+	listCtx, listCancel := callCtx()
+	mcList, listErr := kueueAPI.MultiKueueClusters().List(listCtx, metav1.ListOptions{})
 	listCancel()
 	mcByName := map[string]*kueuev1beta2.MultiKueueCluster{}
 	missingDetail := "MultiKueueCluster missing"
@@ -201,17 +168,8 @@ func verifyMultiKueueConnectivity(
 		}
 	}
 
-	acCtx, acCancel := connectivityCallContext(ctx, perReqTimeout)
-	var (
-		ac    *kueuev1beta2.AdmissionCheck
-		acErr error
-	)
-	if fastFail && kueueRC != nil {
-		ac = &kueuev1beta2.AdmissionCheck{}
-		acErr = restGetNoRetry(acCtx, kueueRC, "", "admissionchecks", topo.AdmissionCheckName, &metav1.GetOptions{}, ac)
-	} else {
-		ac, acErr = kueueAPI.AdmissionChecks().Get(acCtx, topo.AdmissionCheckName, metav1.GetOptions{})
-	}
+	acCtx, acCancel := callCtx()
+	ac, acErr := kueueAPI.AdmissionChecks().Get(acCtx, topo.AdmissionCheckName, metav1.GetOptions{})
 	acCancel()
 	var acConds []metav1.Condition
 	if acErr == nil && ac != nil {
@@ -219,17 +177,8 @@ func verifyMultiKueueConnectivity(
 	}
 	acStatus := summarizeSingletonActive(topo.AdmissionCheckName, acConds, ac != nil, acErr)
 
-	cqCtx, cqCancel := connectivityCallContext(ctx, perReqTimeout)
-	var (
-		cq    *kueuev1beta2.ClusterQueue
-		cqErr error
-	)
-	if fastFail && kueueRC != nil {
-		cq = &kueuev1beta2.ClusterQueue{}
-		cqErr = restGetNoRetry(cqCtx, kueueRC, "", "clusterqueues", topo.ClusterQueueName, &metav1.GetOptions{}, cq)
-	} else {
-		cq, cqErr = kueueAPI.ClusterQueues().Get(cqCtx, topo.ClusterQueueName, metav1.GetOptions{})
-	}
+	cqCtx, cqCancel := callCtx()
+	cq, cqErr := kueueAPI.ClusterQueues().Get(cqCtx, topo.ClusterQueueName, metav1.GetOptions{})
 	cqCancel()
 	var cqConds []metav1.Condition
 	if cqErr == nil && cq != nil {
@@ -237,17 +186,8 @@ func verifyMultiKueueConnectivity(
 	}
 	cqStatus := summarizeSingletonActive(topo.ClusterQueueName, cqConds, cq != nil, cqErr)
 
-	lqCtx, lqCancel := connectivityCallContext(ctx, perReqTimeout)
-	var (
-		lq    *kueuev1beta2.LocalQueue
-		lqErr error
-	)
-	if fastFail && kueueRC != nil {
-		lq = &kueuev1beta2.LocalQueue{}
-		lqErr = restGetNoRetry(lqCtx, kueueRC, topo.WorkloadNamespace, "localqueues", topo.LocalQueueName, &metav1.GetOptions{}, lq)
-	} else {
-		lq, lqErr = kueueAPI.LocalQueues(topo.WorkloadNamespace).Get(lqCtx, topo.LocalQueueName, metav1.GetOptions{})
-	}
+	lqCtx, lqCancel := callCtx()
+	lq, lqErr := kueueAPI.LocalQueues(topo.WorkloadNamespace).Get(lqCtx, topo.LocalQueueName, metav1.GetOptions{})
 	lqCancel()
 	var lqConds []metav1.Condition
 	if lqErr == nil && lq != nil {
@@ -461,13 +401,13 @@ func ConfigureMultiKueueFederation(
 	if mgrCC == nil {
 		return nil, fmt.Errorf("manager chamber %q is not connected", topo.ManagerNamespace)
 	}
-	if err := mgrCC.ApplyObjectsParallel(ctx, secretDocs, 8, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, mgrCC, secretDocs, 8, ""); err != nil {
 		return nil, err
 	}
-	if err := mgrCC.ApplyObjectsParallel(ctx, clusterDocs, 8, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, mgrCC, clusterDocs, 8, ""); err != nil {
 		return nil, err
 	}
-	if err := mgrCC.ApplyObjectsParallel(ctx, cfgACDocs, 8, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, mgrCC, cfgACDocs, 8, ""); err != nil {
 		return nil, err
 	}
 	if err := mgrCC.ApplyAndWaitQueues(ctx, mgrQueueDocs, readinessTimeout); err != nil {
@@ -555,7 +495,7 @@ func QueryMultiKueueStatus(ctx context.Context, federation *MultiKueueFederation
 			}
 			mu.Lock()
 			dispatched[cluster]++
-			if fin := findLastMetaCondition(wl.Status.Conditions, kueuev1beta2.WorkloadFinished); fin != nil && fin.Status == metav1.ConditionTrue {
+			if fin := schema.FindLastMetaCondition(wl.Status.Conditions, kueuev1beta2.WorkloadFinished); fin != nil && fin.Status == metav1.ConditionTrue {
 				if !IsFailedFinishCondition(fin.Reason, fin.Message) {
 					finished[cluster]++
 				}

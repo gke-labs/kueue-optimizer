@@ -18,17 +18,46 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"reflect"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // FlexStringMap is a string map whose JSON representation accepts string, numeric, boolean,
 // and null scalar values, formatting non-strings with FormatScalar (and null as "").
-// Non-scalar values (JSON objects or arrays) are rejected during JSON unmarshaling.
+// Non-scalar values (JSON objects or arrays) are rejected during JSON unmarshaling and
+// skipped during best-effort map decoding.
 type FlexStringMap map[string]string
+
+func isNonScalarMapValue(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch v.(type) {
+	case map[string]any, map[string]string, []any, []string, []map[string]any:
+		return true
+	}
+	switch reflect.ValueOf(v).Kind() {
+	case reflect.Map, reflect.Slice, reflect.Array, reflect.Struct:
+		return true
+	default:
+		return false
+	}
+}
+
+func formatScalarOnly(v any) string {
+	if isNonScalarMapValue(v) {
+		return ""
+	}
+	return FormatScalar(normalizeJSONValue(v))
+}
 
 // UnmarshalJSON decodes a JSON object of scalar values into FlexStringMap.
 func (m *FlexStringMap) UnmarshalJSON(data []byte) error {
@@ -44,8 +73,7 @@ func (m *FlexStringMap) UnmarshalJSON(data []byte) error {
 	}
 	out := make(FlexStringMap, len(raw))
 	for k, v := range raw {
-		switch v.(type) {
-		case map[string]any, []any:
+		if isNonScalarMapValue(v) {
 			return fmt.Errorf("flex string map key %q: expected scalar value, got %T", k, v)
 		}
 		out[k] = FormatScalar(normalizeJSONValue(v))
@@ -60,7 +88,10 @@ func decodeFlexStringMap(raw map[string]any) FlexStringMap {
 	}
 	out := make(FlexStringMap, len(raw))
 	for k, v := range raw {
-		out[k] = FormatScalar(v)
+		if isNonScalarMapValue(v) {
+			continue
+		}
+		out[k] = FormatScalar(normalizeJSONValue(v))
 	}
 	return out
 }
@@ -153,16 +184,158 @@ func decodeScrapedPodPayload(raw map[string]any) *ScrapedPodPayload {
 		out.AggregatedPodCount = int32(n)
 	}
 	if metaRaw := AsMap(raw["metadata"]); metaRaw != nil {
-		if metaObj, err := MapToTyped[metav1.ObjectMeta](metaRaw); err == nil {
-			out.Metadata = metaObj
-		}
+		out.Metadata = decodePodMetadata(metaRaw)
 	}
 	if specRaw := AsMap(raw["spec"]); specRaw != nil {
-		if specObj, err := MapToTyped[corev1.PodSpec](specRaw); err == nil {
-			out.Spec = specObj
-		}
+		out.Spec = decodePodSpec(specRaw)
 	}
 	return out
+}
+
+func stringMapToAnyMap(m map[string]string) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func decodeOwnerReferencesFallback(v any) []metav1.OwnerReference {
+	items := SliceOfMaps(v)
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]metav1.OwnerReference, 0, len(items))
+	for _, rm := range items {
+		if ref, err := MapToTyped[metav1.OwnerReference](rm); err == nil && ref != nil {
+			out = append(out, *ref)
+			continue
+		}
+		ref := metav1.OwnerReference{
+			APIVersion: formatScalarOnly(rm["apiVersion"]),
+			Kind:       formatScalarOnly(rm["kind"]),
+			Name:       formatScalarOnly(rm["name"]),
+			UID:        types.UID(formatScalarOnly(rm["uid"])),
+		}
+		if b, ok := AsBool(rm["controller"]); ok {
+			v := b
+			ref.Controller = &v
+		}
+		if b, ok := AsBool(rm["blockOwnerDeletion"]); ok {
+			v := b
+			ref.BlockOwnerDeletion = &v
+		}
+		if ref.APIVersion != "" || ref.Kind != "" || ref.Name != "" || ref.UID != "" {
+			out = append(out, ref)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func decodePodMetadata(metaRaw map[string]any) *metav1.ObjectMeta {
+	var labels, annotations map[string]string
+	metaCopy := maps.Clone(metaRaw)
+	if lm := AsMap(metaRaw["labels"]); lm != nil {
+		labels = map[string]string(decodeFlexStringMap(lm))
+		metaCopy["labels"] = stringMapToAnyMap(labels)
+	}
+	if am := AsMap(metaRaw["annotations"]); am != nil {
+		annotations = map[string]string(decodeFlexStringMap(am))
+		metaCopy["annotations"] = stringMapToAnyMap(annotations)
+	}
+	if metaObj, err := MapToTyped[metav1.ObjectMeta](metaCopy); err == nil && metaObj != nil {
+		return metaObj
+	}
+	return &metav1.ObjectMeta{
+		Name:            formatScalarOnly(metaRaw["name"]),
+		Namespace:       formatScalarOnly(metaRaw["namespace"]),
+		Labels:          labels,
+		Annotations:     annotations,
+		OwnerReferences: decodeOwnerReferencesFallback(metaRaw["ownerReferences"]),
+	}
+}
+
+func parseResourceListFromMap(raw map[string]any) corev1.ResourceList {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out corev1.ResourceList
+	for k, v := range raw {
+		s := strings.TrimSpace(formatScalarOnly(v))
+		if s == "" {
+			continue
+		}
+		qty, err := resource.ParseQuantity(s)
+		if err != nil {
+			continue
+		}
+		if out == nil {
+			out = make(corev1.ResourceList, len(raw))
+		}
+		out[corev1.ResourceName(k)] = qty
+	}
+	return out
+}
+
+func decodePodResourceRequirementsFallback(raw map[string]any) *corev1.ResourceRequirements {
+	if len(raw) == 0 {
+		return nil
+	}
+	reqs := parseResourceListFromMap(AsMap(raw["requests"]))
+	lims := parseResourceListFromMap(AsMap(raw["limits"]))
+	if len(reqs) == 0 && len(lims) == 0 {
+		return nil
+	}
+	return &corev1.ResourceRequirements{
+		Requests: reqs,
+		Limits:   lims,
+	}
+}
+
+func decodeContainersFallback(v any) []corev1.Container {
+	items := SliceOfMaps(v)
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]corev1.Container, 0, len(items))
+	for _, cm := range items {
+		if c, err := MapToTyped[corev1.Container](cm); err == nil && c != nil {
+			out = append(out, *c)
+			continue
+		}
+		c := corev1.Container{
+			Name: formatScalarOnly(cm["name"]),
+		}
+		if rp := formatScalarOnly(cm["restartPolicy"]); rp != "" {
+			policy := corev1.ContainerRestartPolicy(rp)
+			c.RestartPolicy = &policy
+		}
+		if resMap := AsMap(cm["resources"]); resMap != nil {
+			c.Resources.Requests = parseResourceListFromMap(AsMap(resMap["requests"]))
+			c.Resources.Limits = parseResourceListFromMap(AsMap(resMap["limits"]))
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func decodePodSpec(specRaw map[string]any) *corev1.PodSpec {
+	if specObj, err := MapToTyped[corev1.PodSpec](specRaw); err == nil && specObj != nil {
+		return specObj
+	}
+	return &corev1.PodSpec{
+		NodeName:       formatScalarOnly(specRaw["nodeName"]),
+		InitContainers: decodeContainersFallback(specRaw["initContainers"]),
+		Containers:     decodeContainersFallback(specRaw["containers"]),
+		Overhead:       parseResourceListFromMap(AsMap(specRaw["overhead"])),
+		Resources:      decodePodResourceRequirementsFallback(AsMap(specRaw["resources"])),
+	}
 }
 
 // WorkflowEvent represents a single event stored in workflows.json.
@@ -220,9 +393,7 @@ func DecodeInfraEvent(raw map[string]any) InfraEvent {
 	return ev
 }
 
-// DecodeWorkflowEvent converts a raw normalized event map (as returned by loadJSONLEvents)
-// into a typed WorkflowEvent.
-func DecodeWorkflowEvent(raw map[string]any) WorkflowEvent {
+func decodeWorkflowEvent(raw map[string]any) WorkflowEvent {
 	if raw == nil {
 		return WorkflowEvent{}
 	}
@@ -297,7 +468,7 @@ func LoadWorkflowEvents(path string, missingOK bool) ([]WorkflowEvent, error) {
 	}
 	out := make([]WorkflowEvent, len(rawEvents))
 	for i, raw := range rawEvents {
-		out[i] = DecodeWorkflowEvent(raw)
+		out[i] = decodeWorkflowEvent(raw)
 	}
 	return out, nil
 }

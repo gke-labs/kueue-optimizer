@@ -122,7 +122,7 @@ func IsWorkloadDeactivated(wl *kueuev1beta2.Workload) bool {
 	if !HasMetaConditionTrue(wl.Status.Conditions, kueuev1beta2.WorkloadAdmitted) {
 		return true
 	}
-	evCond := findLastMetaCondition(wl.Status.Conditions, kueuev1beta2.WorkloadEvicted)
+	evCond := FindLastMetaCondition(wl.Status.Conditions, kueuev1beta2.WorkloadEvicted)
 	if evCond == nil || evCond.Status != metav1.ConditionTrue {
 		return false
 	}

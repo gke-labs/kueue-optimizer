@@ -29,7 +29,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
@@ -44,42 +43,6 @@ const (
 	VanishedWorkloadGraceSec = 10.0
 	maxApplyBatchChunk       = 200
 )
-
-func mkCloneClusterSnapshot(snap *k8sclient.ClusterSnapshot) *k8sclient.ClusterSnapshot {
-	if snap == nil {
-		return nil
-	}
-	cp := &k8sclient.ClusterSnapshot{
-		CapturedAtEpoch:          snap.CapturedAtEpoch,
-		PriorityClasses:          maps.Clone(snap.PriorityClasses),
-		LegacyPriorityClassNames: maps.Clone(snap.LegacyPriorityClassNames),
-	}
-	if snap.Nodes != nil {
-		cp.Nodes = make([]corev1.Node, len(snap.Nodes))
-		for i := range snap.Nodes {
-			snap.Nodes[i].DeepCopyInto(&cp.Nodes[i])
-		}
-	}
-	if snap.Pods != nil {
-		cp.Pods = make([]corev1.Pod, len(snap.Pods))
-		for i := range snap.Pods {
-			snap.Pods[i].DeepCopyInto(&cp.Pods[i])
-		}
-	}
-	if snap.Workloads != nil {
-		cp.Workloads = make([]kueuev1beta2.Workload, len(snap.Workloads))
-		for i := range snap.Workloads {
-			snap.Workloads[i].DeepCopyInto(&cp.Workloads[i])
-		}
-	}
-	if snap.NodeCapacityTimeline != nil {
-		cp.NodeCapacityTimeline = make([]k8sclient.NodeCapacityPoint, len(snap.NodeCapacityTimeline))
-		for i, pt := range snap.NodeCapacityTimeline {
-			cp.NodeCapacityTimeline[i] = pt.Clone()
-		}
-	}
-	return cp
-}
 
 // workerHealth encapsulates synchronized simulated-outage and reachability state
 // for a MultiKueue replay session so callers never read or mutate shared maps unlocked.
@@ -258,7 +221,7 @@ func (h *workerHealth) Report() *MultiKueueOutageReport {
 	}
 	for k, snap := range h.cachedSnapshots {
 		if snap != nil {
-			rep.CachedSnapshots[k] = mkCloneClusterSnapshot(snap)
+			rep.CachedSnapshots[k] = snap.Clone()
 		}
 	}
 	return rep
@@ -446,7 +409,7 @@ func stripPostT0TemplateHoldsOnWorker(ctx context.Context, wMgr *chamber.Chamber
 		listNS = namespaces[0]
 	}
 	listCtx, listCancel := k8sclient.WithFastFailTimeout(ctx, timeout)
-	podList, err := mkListPodsNoRetry(listCtx, client, listNS)
+	podList, err := client.Clientset().CoreV1().Pods(listNS).List(listCtx, metav1.ListOptions{})
 	listCancel()
 	if err != nil || podList == nil || len(podList.Items) == 0 {
 		return 0
@@ -474,14 +437,11 @@ func stripPostT0TemplateHoldsOnWorker(ctx context.Context, wMgr *chamber.Chamber
 	if len(toRelease) == 0 {
 		return 0
 	}
-	type clearAnnPatch struct {
-		Metadata struct {
-			Annotations map[string]*string `json:"annotations"`
-		} `json:"metadata"`
-	}
-	var patch clearAnnPatch
-	patch.Metadata.Annotations = map[string]*string{T0CompletionHoldAnnotation: nil}
-	patchBody, err := json.Marshal(patch)
+	patchBody, err := json.Marshal(metadataAnnotationsPatch{
+		Metadata: metadataAnnotationsPatchBody{
+			Annotations: map[string]*string{T0CompletionHoldAnnotation: nil},
+		},
+	})
 	if err != nil {
 		return 0
 	}

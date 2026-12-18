@@ -174,7 +174,10 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 		var extResourceFiles []string
 		var extCRDCms [][2]string
 		for _, ext := range m.Extensions {
-			renderedDocs := RenderExtensionHostManifests(ext, extImgs)
+			renderedDocs, err := RenderExtensionHostManifests(ext, extImgs)
+			if err != nil {
+				return "", err
+			}
 			if len(renderedDocs) > 0 {
 				extRel := fmt.Sprintf("ext-%s.yaml", ext.Name)
 				if err := os.WriteFile(filepath.Join(baseDst, extRel), []byte(unstructuredDocsToPrettyYAML(renderedDocs)), 0o644); err != nil {
@@ -470,8 +473,7 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 			reqTimeout = rem
 		}
 		reqCtx, cancel := k8sclient.WithFastFailTimeout(ctx, reqTimeout)
-		acList := &kueuev1beta2.AdmissionCheckList{}
-		listErr := restGetNoRetry(reqCtx, cc.Kueue().KueueV1beta2().RESTClient(), "", "admissionchecks", "", &metav1.ListOptions{}, acList)
+		acList, listErr := cc.Kueue().KueueV1beta2().AdmissionChecks().List(reqCtx, metav1.ListOptions{})
 		cancel()
 		if listErr == nil {
 			lastListErr = nil

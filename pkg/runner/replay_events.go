@@ -125,11 +125,10 @@ func FailPodsBoundToNode(
 	if client == nil || client.Clientset() == nil {
 		return 0, fmt.Errorf("List pods bound to Node '%s': chamber client is nil", nodeName)
 	}
-	listCtx, listCancel := withDefaultClientTimeout(ctx)
-	podList, err := client.Clientset().CoreV1().Pods(metav1.NamespaceAll).List(listCtx, metav1.ListOptions{
+	reqCtx := ensureContext(ctx)
+	podList, err := client.Clientset().CoreV1().Pods(metav1.NamespaceAll).List(reqCtx, metav1.ListOptions{
 		FieldSelector: fields.OneTermEqualSelector("spec.nodeName", nodeName).String(),
 	})
-	listCancel()
 	if err != nil {
 		return 0, fmt.Errorf("List pods bound to Node '%s': %w", nodeName, err)
 	}
@@ -205,9 +204,7 @@ func FailPodsBoundToNode(
 		if mErr != nil {
 			return failedCount, fmt.Errorf("Fail bound Pod '%s/%s' on Node '%s': %w", ns, pName, nodeName, mErr)
 		}
-		patchCtx, patchCancel := withDefaultClientTimeout(ctx)
-		_, patchErr := client.Clientset().CoreV1().Pods(ns).Patch(patchCtx, pName, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
-		patchCancel()
+		_, patchErr := client.Clientset().CoreV1().Pods(ns).Patch(reqCtx, pName, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
 		if k8sclient.IsStatusNotFound(patchErr) {
 			continue
 		}
@@ -227,13 +224,13 @@ func FailPodsBoundToNode(
 type NodeStatusResourcePatch struct {
 	Allocatable map[corev1.ResourceName]*resource.Quantity `json:"allocatable,omitempty"`
 	Capacity    map[corev1.ResourceName]*resource.Quantity `json:"capacity,omitempty"`
-	NodeInfo    *corev1.NodeSystemInfo                     `json:"nodeInfo,omitempty"`
+	NodeInfo    *k8sclient.NodeSystemInfoPatch             `json:"nodeInfo,omitempty"`
 }
 
 type nodeStatusPatchBody struct {
 	Allocatable map[corev1.ResourceName]*resource.Quantity `json:"allocatable,omitempty"`
 	Capacity    map[corev1.ResourceName]*resource.Quantity `json:"capacity,omitempty"`
-	NodeInfo    *corev1.NodeSystemInfo                     `json:"nodeInfo,omitempty"`
+	NodeInfo    *k8sclient.NodeSystemInfoPatch             `json:"nodeInfo,omitempty"`
 	Conditions  []corev1.NodeCondition                     `json:"conditions,omitempty"`
 	Phase       corev1.NodePhase                           `json:"phase,omitempty"`
 }
@@ -272,9 +269,7 @@ func applyNodeStatusPatch(
 	if mErr != nil {
 		return false, fmt.Errorf("%s: %w", reqContext, mErr)
 	}
-	reqCtx, cancel := withDefaultClientTimeout(ctx)
-	_, err := client.Clientset().CoreV1().Nodes().Patch(reqCtx, nodeName, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
-	cancel()
+	_, err := client.Clientset().CoreV1().Nodes().Patch(ensureContext(ctx), nodeName, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
 	if ignoreNotFound && k8sclient.IsStatusNotFound(err) {
 		return false, nil
 	}
@@ -423,9 +418,7 @@ func IsKueueInfraObjectStillInUse(
 	if client == nil || client.Kueue() == nil {
 		return true, "transient workload API check"
 	}
-	reqCtx, cancel := withDefaultClientTimeout(ctx)
-	wlList, err := client.Kueue().KueueV1beta2().Workloads(metav1.NamespaceAll).List(reqCtx, metav1.ListOptions{})
-	cancel()
+	wlList, err := client.Kueue().KueueV1beta2().Workloads(metav1.NamespaceAll).List(ensureContext(ctx), metav1.ListOptions{})
 	if err != nil || wlList == nil {
 		return true, "transient workload API check"
 	}
@@ -542,12 +535,11 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 		PropagationPolicy: ptr.To(metav1.DeletePropagationForeground),
 	}
 
+	reqCtx := ensureContext(ctx)
 	ownedJobNames := make(map[string]bool)
 	ownedRSNames := make(map[string]bool)
 	if delEv.ManifestKind == "JobSet" && client.Clientset() != nil {
-		listCtx, listCancel := withDefaultClientTimeout(ctx)
-		jobList, listErr := client.Clientset().BatchV1().Jobs(delEv.Namespace).List(listCtx, metav1.ListOptions{})
-		listCancel()
+		jobList, listErr := client.Clientset().BatchV1().Jobs(delEv.Namespace).List(reqCtx, metav1.ListOptions{})
 		if listErr == nil && jobList != nil {
 			for i := range jobList.Items {
 				jIt := &jobList.Items[i]
@@ -561,9 +553,7 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 			}
 		}
 	} else if delEv.ManifestKind == "Deployment" && client.Clientset() != nil {
-		listCtx, listCancel := withDefaultClientTimeout(ctx)
-		rsList, listErr := client.Clientset().AppsV1().ReplicaSets(delEv.Namespace).List(listCtx, metav1.ListOptions{})
-		listCancel()
+		rsList, listErr := client.Clientset().AppsV1().ReplicaSets(delEv.Namespace).List(reqCtx, metav1.ListOptions{})
 		if listErr == nil && rsList != nil {
 			for i := range rsList.Items {
 				rsIt := &rsList.Items[i]
@@ -579,33 +569,25 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 	}
 	if client.Clientset() != nil {
 		for _, jn := range schema.SortedKeys(ownedJobNames) {
-			delCtx, delCancel := withDefaultClientTimeout(ctx)
-			err := client.Clientset().BatchV1().Jobs(delEv.Namespace).Delete(delCtx, jn, delOpts)
-			delCancel()
+			err := client.Clientset().BatchV1().Jobs(delEv.Namespace).Delete(reqCtx, jn, delOpts)
 			if err != nil && !k8sclient.IsStatusNotFound(err) {
 				return fmt.Errorf("Delete owned Job '%s/%s': %w", delEv.Namespace, jn, err)
 			}
 		}
 		for _, rsn := range schema.SortedKeys(ownedRSNames) {
-			delCtx, delCancel := withDefaultClientTimeout(ctx)
-			err := client.Clientset().AppsV1().ReplicaSets(delEv.Namespace).Delete(delCtx, rsn, delOpts)
-			delCancel()
+			err := client.Clientset().AppsV1().ReplicaSets(delEv.Namespace).Delete(reqCtx, rsn, delOpts)
 			if err != nil && !k8sclient.IsStatusNotFound(err) {
 				return fmt.Errorf("Delete owned ReplicaSet '%s/%s': %w", delEv.Namespace, rsn, err)
 			}
 		}
 
-		podListCtx, podListCancel := withDefaultClientTimeout(ctx)
-		podList, listErr := client.Clientset().CoreV1().Pods(delEv.Namespace).List(podListCtx, metav1.ListOptions{})
-		podListCancel()
+		podList, listErr := client.Clientset().CoreV1().Pods(delEv.Namespace).List(reqCtx, metav1.ListOptions{})
 		if listErr == nil && podList != nil {
 			podDelOpts := metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}
 			for i := range podList.Items {
 				pIt := &podList.Items[i]
 				if pIt.Name != "" && PodBelongsToWorkflow(pIt, delEv, ownedJobNames, ownedRSNames) {
-					delCtx, delCancel := withDefaultClientTimeout(ctx)
-					err := client.Clientset().CoreV1().Pods(delEv.Namespace).Delete(delCtx, pIt.Name, podDelOpts)
-					delCancel()
+					err := client.Clientset().CoreV1().Pods(delEv.Namespace).Delete(reqCtx, pIt.Name, podDelOpts)
 					if err != nil && !k8sclient.IsStatusNotFound(err) {
 						return fmt.Errorf("Delete owned Pod '%s/%s': %w", delEv.Namespace, pIt.Name, err)
 					}

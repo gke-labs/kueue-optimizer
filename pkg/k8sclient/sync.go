@@ -17,12 +17,12 @@ package k8sclient
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"sort"
 	"strings"
 	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -53,7 +53,8 @@ func pollRequestContext(parentCtx context.Context, deadline time.Time) (context.
 	if remaining <= 0 {
 		return nil, func() {}, false
 	}
-	reqCtx, cancel := WithFastFailTimeout(parentCtx, min(remaining, maxPollRequestTimeout))
+	deadlineCtx, cancel := context.WithDeadline(parentCtx, deadline)
+	reqCtx := WithAttemptTimeout(deadlineCtx, min(remaining, maxPollRequestTimeout))
 	return reqCtx, cancel, true
 }
 
@@ -69,14 +70,6 @@ func sleepPollStep(ctx context.Context, step time.Duration, deadline time.Time) 
 		return true, err
 	}
 	return false, nil
-}
-
-func isNilRuntimeObject(obj runtime.Object) bool {
-	if obj == nil {
-		return true
-	}
-	rv := reflect.ValueOf(obj)
-	return rv.Kind() == reflect.Pointer && rv.IsNil()
 }
 
 // WaitForCRDs polls the virtual apiserver until every CRD in requiredCRDs reports Established=True.
@@ -144,15 +137,14 @@ func (c *ChamberClient) WaitForCRDs(ctx context.Context, requiredCRDs []string, 
 // exclude excludedNamespaces, label kueue.x-k8s.io/exclude=true, and (on mpod.kb.io)
 // object label kueue-optimizer.gke.io/initial-pod=true, using typed client-go AdmissionregistrationV1.
 func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Context, excludedNamespaces []string) error {
-	reqCtx, cancel := c.withDefaultTimeout(ctx)
-	defer cancel()
+	reqCtx := ensureContext(ctx)
 
 	// 1. MutatingWebhookConfiguration
 	const mwhName = "kueue-mutating-webhook-configuration"
 	mwh, err := c.clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(reqCtx, mwhName, metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			mwhPath, _ := BuildAPIPath(MutatingWebhookConfigurationsV1GVR, false, "", mwhName, "")
+			mwhPath, _ := buildAPIPath(MutatingWebhookConfigurationsV1GVR, false, "", mwhName, "")
 			return c.wrapDynamicError("GET", mwhPath, err, nil)
 		}
 	} else if len(mwh.Webhooks) > 0 {
@@ -194,7 +186,7 @@ func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Contex
 	vwh, err := c.clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(reqCtx, vwhName, metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			vwhPath, _ := BuildAPIPath(ValidatingWebhookConfigurationsV1GVR, false, "", vwhName, "")
+			vwhPath, _ := buildAPIPath(ValidatingWebhookConfigurationsV1GVR, false, "", vwhName, "")
 			return c.wrapDynamicError("GET", vwhPath, err, nil)
 		}
 	} else if len(vwh.Webhooks) > 0 {
@@ -324,11 +316,10 @@ func (c *ChamberClient) ClearWorkloadNamespace(ctx context.Context, workloadNS s
 	}
 	if deleteSampleCQ {
 		const sampleCQ = "cluster-queue"
-		reqCtx, cancel := c.withDefaultTimeout(ctx)
+		reqCtx := ensureContext(ctx)
 		err := c.kueue.KueueV1beta2().ClusterQueues().Delete(reqCtx, sampleCQ, metav1.DeleteOptions{})
-		cancel()
 		if err != nil && !apierrors.IsNotFound(err) {
-			cqPath, _ := BuildAPIPath(ClusterQueueV1Beta2GVR, false, "", sampleCQ, "")
+			cqPath, _ := buildAPIPath(ClusterQueueV1Beta2GVR, false, "", sampleCQ, "")
 			return c.wrapDynamicError("DELETE", cqPath, err, nil)
 		}
 	}
@@ -347,10 +338,38 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []runt
 
 	var nsDocs, prereqDocs, cqLQDocs []runtime.Object
 	for _, doc := range queueDocs {
-		if isNilRuntimeObject(doc) {
+		if schema.IsNilRuntimeObject(doc) {
 			continue
 		}
 		kind := doc.GetObjectKind().GroupVersionKind().Kind
+		if kind == "" {
+			switch d := doc.(type) {
+			case *corev1.Namespace:
+				kind = "Namespace"
+				cp := *d
+				if cp.APIVersion == "" {
+					cp.APIVersion = corev1.SchemeGroupVersion.String()
+				}
+				cp.Kind = kind
+				doc = &cp
+			case *kueuev1beta2.ClusterQueue:
+				kind = "ClusterQueue"
+				cp := *d
+				if cp.APIVersion == "" {
+					cp.APIVersion = kueuev1beta2.SchemeGroupVersion.String()
+				}
+				cp.Kind = kind
+				doc = &cp
+			case *kueuev1beta2.LocalQueue:
+				kind = "LocalQueue"
+				cp := *d
+				if cp.APIVersion == "" {
+					cp.APIVersion = kueuev1beta2.SchemeGroupVersion.String()
+				}
+				cp.Kind = kind
+				doc = &cp
+			}
+		}
 		var name, ns string
 		if acc, err := meta.Accessor(doc); err == nil {
 			name = strings.TrimSpace(acc.GetName())
@@ -377,13 +396,13 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []runt
 		}
 	}
 
-	if err := c.ApplyObjectsParallel(ctx, nsDocs, 16, ""); err != nil {
+	if err := ApplySliceParallel(ctx, c, nsDocs, 16, ""); err != nil {
 		return err
 	}
-	if err := c.ApplyObjectsParallel(ctx, prereqDocs, 16, ""); err != nil {
+	if err := ApplySliceParallel(ctx, c, prereqDocs, 16, ""); err != nil {
 		return err
 	}
-	if err := c.ApplyObjectsParallel(ctx, cqLQDocs, 16, ""); err != nil {
+	if err := ApplySliceParallel(ctx, c, cqLQDocs, 16, ""); err != nil {
 		return err
 	}
 

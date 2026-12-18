@@ -120,7 +120,7 @@ func workloadWasPreemptedOrRequeued(wl *kueuev1beta2.Workload) bool {
 	if wl.Status.SchedulingStats != nil && len(wl.Status.SchedulingStats.Evictions) > 0 {
 		return true
 	}
-	if getTypedCondition(wl.Status.Conditions, "Evicted") != nil || getTypedCondition(wl.Status.Conditions, "Preempted") != nil {
+	if schema.FindLastMetaCondition(wl.Status.Conditions, "Evicted") != nil || schema.FindLastMetaCondition(wl.Status.Conditions, "Preempted") != nil {
 		return true
 	}
 	return false
@@ -152,10 +152,10 @@ func ComputeExactWorkloadWaitTimes(
 			continue
 		}
 		tCreated, okCreated := timeToEpoch(wl.CreationTimestamp.Time)
-		cAdmitted := getTypedCondition(wl.Status.Conditions, "Admitted")
+		cAdmitted := schema.FindLastMetaCondition(wl.Status.Conditions, "Admitted")
 		if cAdmitted == nil || cAdmitted.Status != metav1.ConditionTrue {
 			if !hasWindow || !okCreated || tCreated <= endEpoch+1e-6 {
-				cFin := getTypedCondition(wl.Status.Conditions, "Finished")
+				cFin := schema.FindLastMetaCondition(wl.Status.Conditions, "Finished")
 				finTrue := cFin != nil && cFin.Status == metav1.ConditionTrue
 				finBeforeStart := false
 				if finTrue && hasWindow {
@@ -178,7 +178,7 @@ func ComputeExactWorkloadWaitTimes(
 			continue
 		}
 		if hasWindow {
-			if cFin := getTypedCondition(wl.Status.Conditions, "Finished"); cFin != nil && cFin.Status == metav1.ConditionTrue {
+			if cFin := schema.FindLastMetaCondition(wl.Status.Conditions, "Finished"); cFin != nil && cFin.Status == metav1.ConditionTrue {
 				if tFin, okFin := timeToEpoch(cFin.LastTransitionTime.Time); okFin && tFin <= startEpoch {
 					continue
 				}
@@ -284,7 +284,7 @@ func ComputeStarvationSummary(snap *k8sclient.ClusterSnapshot, startEpoch, endEp
 	}
 	summary := &StarvationSummary{}
 	for _, wl := range iterDeduplicatedTypedWorkloads(snap.Workloads) {
-		if cAdm := getTypedCondition(wl.Status.Conditions, "Admitted"); cAdm != nil && cAdm.Status == metav1.ConditionTrue {
+		if cAdm := schema.FindLastMetaCondition(wl.Status.Conditions, "Admitted"); cAdm != nil && cAdm.Status == metav1.ConditionTrue {
 			tAdm, okAdm := timeToEpoch(cAdm.LastTransitionTime.Time)
 			if !okAdm || tAdm <= endEpoch+1e-6 {
 				continue
@@ -297,7 +297,7 @@ func ComputeStarvationSummary(snap *k8sclient.ClusterSnapshot, startEpoch, endEp
 				continue
 			}
 		}
-		if cFin := getTypedCondition(wl.Status.Conditions, "Finished"); cFin != nil && cFin.Status == metav1.ConditionTrue {
+		if cFin := schema.FindLastMetaCondition(wl.Status.Conditions, "Finished"); cFin != nil && cFin.Status == metav1.ConditionTrue {
 			if tFin, okFin := timeToEpoch(cFin.LastTransitionTime.Time); !okFin || tFin <= endEpoch+1e-6 {
 				continue
 			}
@@ -305,7 +305,7 @@ func ComputeStarvationSummary(snap *k8sclient.ClusterSnapshot, startEpoch, endEp
 		if wl.Spec.Active != nil && !*wl.Spec.Active {
 			continue
 		}
-		cEv := getTypedCondition(wl.Status.Conditions, "Evicted")
+		cEv := schema.FindLastMetaCondition(wl.Status.Conditions, "Evicted")
 		if cEv != nil && cEv.Status == metav1.ConditionTrue {
 			if tEv, okEv := timeToEpoch(cEv.LastTransitionTime.Time); okEv && tEv > endEpoch+1e-6 {
 				// Evicted after endEpoch: the workload was still running at endEpoch.

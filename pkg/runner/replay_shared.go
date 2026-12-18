@@ -21,7 +21,6 @@ import (
 	"math"
 	"os"
 	"os/signal"
-	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -41,30 +40,19 @@ import (
 )
 
 const (
-	defaultRunnerClientTimeout = 30 * time.Second
-	defaultFastFailProbeTime   = 5 * time.Second
+	defaultFastFailProbeTime    = 5 * time.Second
+	maxRunnerPollAttemptTimeout = 15 * time.Second
 )
 
-func withDefaultClientTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+func ensureContext(ctx context.Context) context.Context {
 	if ctx == nil {
-		ctx = context.Background()
+		return context.Background()
 	}
-	if _, hasDeadline := ctx.Deadline(); hasDeadline {
-		return ctx, func() {}
-	}
-	return context.WithTimeout(ctx, defaultRunnerClientTimeout)
-}
-
-func isNilRuntimeObject(obj runtime.Object) bool {
-	if obj == nil {
-		return true
-	}
-	rv := reflect.ValueOf(obj)
-	return rv.Kind() == reflect.Pointer && rv.IsNil()
+	return ctx
 }
 
 func runtimeObjectKind(doc runtime.Object) string {
-	if isNilRuntimeObject(doc) {
+	if schema.IsNilRuntimeObject(doc) {
 		return ""
 	}
 	if u, ok := doc.(*unstructured.Unstructured); ok {
@@ -226,7 +214,7 @@ func buildQueueTrackers(bundle *ScenarioBundle) *clusterQueueTrackers {
 		return qt
 	}
 	for _, doc := range bundle.PrereqAndQueueDocs {
-		if isNilRuntimeObject(doc) {
+		if schema.IsNilRuntimeObject(doc) {
 			continue
 		}
 		switch d := doc.(type) {
@@ -268,14 +256,10 @@ func buildQueueTrackers(bundle *ScenarioBundle) *clusterQueueTrackers {
 					qt.LQToCQ[[2]string{ns, name}] = cqRef
 				}
 			case "ClusterQueue":
-				if cq, err := schema.FromUnstructured[kueuev1beta2.ClusterQueue](d); err == nil && cq != nil {
-					qt.CQToCohort[name], qt.CQToFlavors[name] = ExtractCQFlavorsAndCohort(cq)
-				}
+				qt.CQToCohort[name], qt.CQToFlavors[name] = extractCQFlavorsAndCohortFromUnstructured(d)
 			case "Cohort":
-				if cohort, err := schema.FromUnstructured[kueuev1beta2.Cohort](d); err == nil && cohort != nil {
-					if parent := ExtractCohortParent(cohort); parent != "" {
-						qt.CohortParent[name] = parent
-					}
+				if parent := extractCohortParentFromUnstructured(d); parent != "" {
+					qt.CohortParent[name] = parent
 				}
 			}
 		}
@@ -365,21 +349,22 @@ func probeParentVanished(
 		return false
 	}
 	makeCtx := func() (context.Context, context.CancelFunc) {
+		base := ensureContext(ctx)
 		if fastFail {
 			to := timeout
 			if to <= 0 {
 				to = defaultFastFailProbeTime
 			}
-			return k8sclient.WithFastFailTimeout(ctx, to)
+			return k8sclient.WithFastFailTimeout(base, to)
 		}
 		if timeout > 0 {
-			base := ctx
-			if base == nil {
-				base = context.Background()
+			tCtx, cancel := context.WithTimeout(base, timeout)
+			if timeout < 30*time.Second {
+				tCtx = k8sclient.WithAttemptTimeout(tCtx, timeout)
 			}
-			return context.WithTimeout(base, timeout)
+			return tCtx, cancel
 		}
-		return withDefaultClientTimeout(ctx)
+		return base, func() {}
 	}
 	if kind == "PodGroup" && len(memberPodNames) > 0 {
 		if client.Clientset() == nil {
@@ -454,6 +439,7 @@ func deleteT0WorkloadPods(ctx context.Context, client *k8sclient.ChamberClient, 
 	if client == nil || client.Clientset() == nil {
 		return fmt.Errorf("Delete t0 Pod in '%s': chamber client is nil", ns)
 	}
+	reqCtx := ensureContext(ctx)
 	delOpts := metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}
 	for _, pSpec := range pods {
 		pmName := ""
@@ -463,9 +449,7 @@ func deleteT0WorkloadPods(ctx context.Context, client *k8sclient.ChamberClient, 
 		if pmName == "" {
 			pmName = pSpec.Name
 		}
-		reqCtx, cancel := withDefaultClientTimeout(ctx)
 		err := client.Clientset().CoreV1().Pods(ns).Delete(reqCtx, pmName, delOpts)
-		cancel()
 		if err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("Delete t0 Pod '%s/%s': %w", ns, pmName, err)
 		}

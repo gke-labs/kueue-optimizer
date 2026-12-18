@@ -18,7 +18,6 @@ import (
 	"slices"
 	"strings"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
@@ -58,16 +57,10 @@ func FilterCQAdmissionChecks(cq *kueuev1beta2.ClusterQueue, allowedChecks map[st
 	}
 	if len(stripped) > 0 {
 		ann := copyStringMap(cq.Annotations)
-		mergedSet := map[string]bool{}
-		for _, s := range strings.Split(ann["kueue-optimizer.gke.io/stripped-admission-checks"], ",") {
-			if st := strings.TrimSpace(s); st != "" {
-				mergedSet[st] = true
-			}
-		}
-		for _, s := range stripped {
-			mergedSet[s] = true
-		}
-		ann["kueue-optimizer.gke.io/stripped-admission-checks"] = strings.Join(sortedMapKeys(mergedSet), ",")
+		ann["kueue-optimizer.gke.io/stripped-admission-checks"] = mergeStrippedAdmissionChecksAnnotation(
+			ann["kueue-optimizer.gke.io/stripped-admission-checks"],
+			stripped,
+		)
 		cq.Annotations = ann
 	}
 	strippedSet := map[string]bool{}
@@ -189,6 +182,62 @@ func migrateLegacyCQAdmissionChecks(cqSpec map[string]any) {
 	}
 }
 
+func mergeStrippedAdmissionChecksAnnotation(existing string, stripped []string) string {
+	mergedSet := make(map[string]bool, len(stripped))
+	for _, s := range strings.Split(existing, ",") {
+		if st := strings.TrimSpace(s); st != "" {
+			mergedSet[st] = true
+		}
+	}
+	for _, s := range stripped {
+		if st := strings.TrimSpace(s); st != "" {
+			mergedSet[st] = true
+		}
+	}
+	return strings.Join(sortedMapKeys(mergedSet), ",")
+}
+
+func filterUnstructuredCQAdmissionChecks(doc *unstructured.Unstructured, cqSpec map[string]any, allowedChecks map[string]bool) {
+	rawACS, hasACS := cqSpec["admissionChecksStrategy"]
+	if !hasACS {
+		return
+	}
+	acsMap := schema.AsMap(rawACS)
+	var stripped []string
+	if allowedChecks == nil {
+		for _, rawEntry := range schema.AsSlice(acsMap["admissionChecks"]) {
+			if name := schema.FormatScalar(schema.AsMap(rawEntry)["name"]); name != "" {
+				stripped = append(stripped, name)
+			}
+		}
+		delete(cqSpec, "admissionChecksStrategy")
+	} else if acsMap != nil {
+		if entries := schema.AsSlice(acsMap["admissionChecks"]); entries != nil {
+			var kept []any
+			for _, rawEntry := range entries {
+				eName := schema.FormatScalar(schema.AsMap(rawEntry)["name"])
+				if eName == "" || allowedChecks[eName] {
+					kept = append(kept, rawEntry)
+				} else {
+					stripped = append(stripped, eName)
+				}
+			}
+			if len(kept) > 0 {
+				acsMap["admissionChecks"] = kept
+				cqSpec["admissionChecksStrategy"] = acsMap
+			} else {
+				delete(cqSpec, "admissionChecksStrategy")
+			}
+		}
+	}
+	if len(stripped) > 0 {
+		meta := schema.EnsureMap(doc.Object, "metadata")
+		rawAnn := schema.EnsureMap(meta, "annotations")
+		prev := schema.FormatScalar(rawAnn["kueue-optimizer.gke.io/stripped-admission-checks"])
+		rawAnn["kueue-optimizer.gke.io/stripped-admission-checks"] = mergeStrippedAdmissionChecksAnnotation(prev, stripped)
+	}
+}
+
 func prepareKueueOrNSDoc(
 	obj *unstructured.Unstructured,
 	overrideNamespace string,
@@ -197,7 +246,7 @@ func prepareKueueOrNSDoc(
 	preserveMultiKueue bool,
 	allowedAdmissionChecks map[string]bool,
 ) *unstructured.Unstructured {
-	doc := copyUnstructured(obj)
+	doc := schema.CloneUnstructured(obj)
 	if doc == nil {
 		return nil
 	}
@@ -229,50 +278,7 @@ func prepareKueueOrNSDoc(
 		delete(cqSpec, "cohort")
 		migrateLegacyCQAdmissionChecks(cqSpec)
 		if allowedAdmissionChecks != nil || !preserveMultiKueue {
-			if rawACS, hasACS := cqSpec["admissionChecksStrategy"]; hasACS {
-				acsMap := schema.AsMap(rawACS)
-				if allowedAdmissionChecks == nil && acsMap == nil {
-					delete(cqSpec, "admissionChecksStrategy")
-				} else if acsMap != nil {
-					if acsTyped, err := schema.MapToTyped[kueuev1beta2.AdmissionChecksStrategy](acsMap); err == nil && acsTyped != nil {
-						rawEntries := schema.AsSlice(acsMap["admissionChecks"])
-						if rawEntries == nil {
-							acsTyped.AdmissionChecks = nil
-						} else if len(acsTyped.AdmissionChecks) == 0 {
-							acsTyped.AdmissionChecks = []kueuev1beta2.AdmissionCheckStrategyRule{}
-						}
-						meta := schema.EnsureMap(doc.Object, "metadata")
-						rawAnn := schema.AsMap(meta["annotations"])
-						var existingAnn map[string]string
-						if prev := strings.TrimSpace(schema.FormatScalar(rawAnn["kueue-optimizer.gke.io/stripped-admission-checks"])); prev != "" {
-							existingAnn = map[string]string{"kueue-optimizer.gke.io/stripped-admission-checks": prev}
-						}
-						tmpCQ := &kueuev1beta2.ClusterQueue{
-							ObjectMeta: metav1.ObjectMeta{Annotations: existingAnn},
-							Spec:       kueuev1beta2.ClusterQueueSpec{AdmissionChecksStrategy: acsTyped},
-						}
-						stripped := FilterCQAdmissionChecks(tmpCQ, allowedAdmissionChecks)
-						if tmpCQ.Spec.AdmissionChecksStrategy == nil {
-							delete(cqSpec, "admissionChecksStrategy")
-						} else if len(stripped) > 0 {
-							if outU, uErr := schema.ToUnstructured(&kueuev1beta2.ClusterQueue{
-								Spec: kueuev1beta2.ClusterQueueSpec{AdmissionChecksStrategy: tmpCQ.Spec.AdmissionChecksStrategy},
-							}); uErr == nil && outU != nil {
-								if outACS, ok, _ := unstructured.NestedFieldNoCopy(outU.Object, "spec", "admissionChecksStrategy"); ok {
-									cqSpec["admissionChecksStrategy"] = outACS
-								}
-							}
-						}
-						if len(stripped) > 0 {
-							if rawAnn == nil {
-								rawAnn = schema.EnsureMap(meta, "annotations")
-							}
-							rawAnn["kueue-optimizer.gke.io/stripped-admission-checks"] = tmpCQ.Annotations["kueue-optimizer.gke.io/stripped-admission-checks"]
-							meta["annotations"] = rawAnn
-						}
-					}
-				}
-			}
+			filterUnstructuredCQAdmissionChecks(doc, cqSpec, allowedAdmissionChecks)
 		}
 		if overrideQueueingStrategy != "" {
 			cqSpec["queueingStrategy"] = overrideQueueingStrategy

@@ -119,21 +119,22 @@ func prepareT0Parent(doc *unstructured.Unstructured, kind string, onManagement b
 				gatesAny = append(gatesAny, gm)
 			}
 		}
-		mkSetNestedField(doc.Object, gatesAny, "spec", "schedulingGates")
+		schema.EnsureMap(doc.Object, "spec")["schedulingGates"] = gatesAny
 		return
 	}
-	mkSetNestedField(doc.Object, true, "spec", "suspend")
+	spec := schema.EnsureMap(doc.Object, "spec")
+	spec["suspend"] = true
 	if !onManagement {
-		unstructured.RemoveNestedField(doc.Object, "spec", "managedBy")
+		delete(spec, "managedBy")
 	} else {
-		mkSetNestedField(doc.Object, multiKueueManagedBy, "spec", "managedBy")
+		spec["managedBy"] = multiKueueManagedBy
 	}
 }
 
 func buildMgrT0Parent(mIWL InitialWorkloadPodGroup) *unstructured.Unstructured {
 	var doc *unstructured.Unstructured
 	if mIWL.RawParentManifest != nil && len(mIWL.RawParentManifest.Object) > 0 {
-		doc = copyUnstructured(mIWL.RawParentManifest)
+		doc = schema.CloneUnstructured(mIWL.RawParentManifest)
 	} else {
 		var podSpec corev1.PodSpec
 		replayAnns := make(map[string]string)
@@ -178,7 +179,6 @@ func buildMgrT0Parent(mIWL InitialWorkloadPodGroup) *unstructured.Unstructured {
 			doc.SetName(name)
 			doc.SetNamespace(mIWL.Namespace)
 		}
-		unstructured.RemoveNestedField(doc.Object, "spec", "template", "metadata", "creationTimestamp")
 	}
 	labels := copyStringMap(doc.GetLabels())
 	anns := copyStringMap(doc.GetAnnotations())
@@ -235,9 +235,9 @@ func buildWorkerT0Parent(item *t0Link) *unstructured.Unstructured {
 	useWorkerRaw := wRaw != nil && wRaw.GetKind() == item.Kind && (wRaw.GetName() == "" || wRaw.GetName() == item.Name)
 	var doc *unstructured.Unstructured
 	if useWorkerRaw {
-		doc = copyUnstructured(wRaw)
+		doc = schema.CloneUnstructured(wRaw)
 	} else {
-		doc = copyUnstructured(item.MgrParent)
+		doc = schema.CloneUnstructured(item.MgrParent)
 	}
 	if doc == nil {
 		doc = &unstructured.Unstructured{Object: make(map[string]any)}
@@ -361,7 +361,10 @@ func listByNamespace[T any](ctx context.Context, namespaces []string, listFn fun
 }
 
 func mkListWorkloadsInNS(ctx context.Context, client *k8sclient.ChamberClient, ns string) ([]*kueuev1beta2.Workload, error) {
-	list, err := client.Kueue().KueueV1beta2().Workloads(ns).List(ctx, metav1.ListOptions{})
+	if client == nil || client.Kueue() == nil {
+		return nil, fmt.Errorf("chamber kueue client is nil")
+	}
+	list, err := client.Kueue().KueueV1beta2().Workloads(ns).List(ensureContext(ctx), metav1.ListOptions{})
 	if err != nil || list == nil {
 		return nil, err
 	}
@@ -373,7 +376,10 @@ func mkListWorkloadsInNS(ctx context.Context, client *k8sclient.ChamberClient, n
 }
 
 func mkListPodsInNS(ctx context.Context, client *k8sclient.ChamberClient, ns string) ([]*corev1.Pod, error) {
-	list, err := client.Clientset().CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if client == nil || client.Clientset() == nil {
+		return nil, fmt.Errorf("chamber clientset is nil")
+	}
+	list, err := client.Clientset().CoreV1().Pods(ns).List(ensureContext(ctx), metav1.ListOptions{})
 	if err != nil || list == nil {
 		return nil, err
 	}
@@ -385,8 +391,27 @@ func mkListPodsInNS(ctx context.Context, client *k8sclient.ChamberClient, ns str
 }
 
 func waitForMgrWorkloads(ctx context.Context, client *k8sclient.ChamberClient, items []*t0Link, timeout time.Duration) error {
+	hasPending := false
+	for _, it := range items {
+		if it.MgrWorkload == nil {
+			hasPending = true
+			break
+		}
+	}
+	if !hasPending {
+		return nil
+	}
+	if client == nil || client.Kueue() == nil {
+		return fmt.Errorf("chamber kueue client is nil")
+	}
+	baseCtx := ensureContext(ctx)
 	deadline := time.Now().Add(timeout)
+	deadlineCtx, deadlineCancel := context.WithDeadline(baseCtx, deadline)
+	defer deadlineCancel()
 	for {
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
+		}
 		var pending []*t0Link
 		var nss []string
 		for _, it := range items {
@@ -398,7 +423,12 @@ func waitForMgrWorkloads(ctx context.Context, client *k8sclient.ChamberClient, i
 		if len(pending) == 0 {
 			return nil
 		}
-		wlsByNS := listByNamespace(ctx, nss, func(c context.Context, ns string) ([]*kueuev1beta2.Workload, error) {
+		rem := time.Until(deadline)
+		reqCtx := deadlineCtx
+		if rem > 0 {
+			reqCtx = k8sclient.WithAttemptTimeout(deadlineCtx, min(rem, maxRunnerPollAttemptTimeout))
+		}
+		wlsByNS := listByNamespace(reqCtx, nss, func(c context.Context, ns string) ([]*kueuev1beta2.Workload, error) {
 			return mkListWorkloadsInNS(c, client, ns)
 		})
 		stillMissing := 0
@@ -412,6 +442,9 @@ func waitForMgrWorkloads(ctx context.Context, client *k8sclient.ChamberClient, i
 		if stillMissing == 0 {
 			return nil
 		}
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
+		}
 		if time.Now().After(deadline) {
 			var missing []string
 			for _, it := range pending {
@@ -421,7 +454,7 @@ func waitForMgrWorkloads(ctx context.Context, client *k8sclient.ChamberClient, i
 			}
 			return fmt.Errorf("timed out waiting for management t0 Workloads to be created: %v", missing)
 		}
-		if err := schema.SleepContext(ctx, 150*time.Millisecond); err != nil {
+		if err := schema.SleepContext(baseCtx, 150*time.Millisecond); err != nil {
 			return err
 		}
 	}
@@ -431,8 +464,17 @@ func waitForMgrStandalonePods(ctx context.Context, client *k8sclient.ChamberClie
 	if len(podItems) == 0 {
 		return nil
 	}
+	if client == nil || client.Clientset() == nil {
+		return fmt.Errorf("chamber clientset is nil")
+	}
+	baseCtx := ensureContext(ctx)
 	deadline := time.Now().Add(timeout)
+	deadlineCtx, deadlineCancel := context.WithDeadline(baseCtx, deadline)
+	defer deadlineCancel()
 	for {
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
+		}
 		var missing []*t0Link
 		var nss []string
 		for _, it := range podItems {
@@ -444,7 +486,12 @@ func waitForMgrStandalonePods(ctx context.Context, client *k8sclient.ChamberClie
 		if len(missing) == 0 {
 			return nil
 		}
-		podsByNS := listByNamespace(ctx, nss, func(c context.Context, ns string) ([]*corev1.Pod, error) {
+		rem := time.Until(deadline)
+		reqCtx := deadlineCtx
+		if rem > 0 {
+			reqCtx = k8sclient.WithAttemptTimeout(deadlineCtx, min(rem, maxRunnerPollAttemptTimeout))
+		}
+		podsByNS := listByNamespace(reqCtx, nss, func(c context.Context, ns string) ([]*corev1.Pod, error) {
 			return mkListPodsInNS(c, client, ns)
 		})
 		still := 0
@@ -462,6 +509,9 @@ func waitForMgrStandalonePods(ctx context.Context, client *k8sclient.ChamberClie
 		if still == 0 {
 			return nil
 		}
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
+		}
 		if time.Now().After(deadline) {
 			var names []string
 			for _, it := range missing {
@@ -471,7 +521,7 @@ func waitForMgrStandalonePods(ctx context.Context, client *k8sclient.ChamberClie
 			}
 			return fmt.Errorf("timed out fetching management standalone t0 Pod(s) for SA mount sync: %v", names)
 		}
-		if err := schema.SleepContext(ctx, 150*time.Millisecond); err != nil {
+		if err := schema.SleepContext(baseCtx, 150*time.Millisecond); err != nil {
 			return err
 		}
 	}
@@ -493,6 +543,12 @@ func expectedPodCountForLink(it *t0Link) int {
 }
 
 func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient, wName string, items []*t0Link, timeout time.Duration) (map[int][]*corev1.Pod, error) {
+	if len(items) == 0 {
+		return map[int][]*corev1.Pod{}, nil
+	}
+	if client == nil || client.Kueue() == nil || client.Clientset() == nil {
+		return nil, fmt.Errorf("worker '%s' chamber client is nil", wName)
+	}
 	nsSet := make(map[string]bool)
 	expectedPods := make([]int, len(items))
 	for i, it := range items {
@@ -502,9 +558,20 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 	namespaces := sortedMapKeys(nsSet)
 	adopted := make(map[int]bool, len(items))
 	podsByItem := make(map[int][]*corev1.Pod, len(items))
+	baseCtx := ensureContext(ctx)
 	deadline := time.Now().Add(timeout)
+	deadlineCtx, deadlineCancel := context.WithDeadline(baseCtx, deadline)
+	defer deadlineCancel()
 
 	for {
+		if baseCtx.Err() != nil {
+			return nil, baseCtx.Err()
+		}
+		rem := time.Until(deadline)
+		reqCtx := deadlineCtx
+		if rem > 0 {
+			reqCtx = k8sclient.WithAttemptTimeout(deadlineCtx, min(rem, maxRunnerPollAttemptTimeout))
+		}
 		if len(adopted) < len(items) {
 			var pendingNSS []string
 			for pos, it := range items {
@@ -512,7 +579,7 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 					pendingNSS = append(pendingNSS, it.Namespace())
 				}
 			}
-			wlsByNS := listByNamespace(ctx, pendingNSS, func(c context.Context, ns string) ([]*kueuev1beta2.Workload, error) {
+			wlsByNS := listByNamespace(reqCtx, pendingNSS, func(c context.Context, ns string) ([]*kueuev1beta2.Workload, error) {
 				return mkListWorkloadsInNS(c, client, ns)
 			})
 			wlIdx := make(map[[2]string]*kueuev1beta2.Workload)
@@ -535,7 +602,12 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 			}
 		}
 		if len(adopted) == len(items) {
-			podsByNS := listByNamespace(ctx, namespaces, func(c context.Context, ns string) ([]*corev1.Pod, error) {
+			rem = time.Until(deadline)
+			podReqCtx := deadlineCtx
+			if rem > 0 {
+				podReqCtx = k8sclient.WithAttemptTimeout(deadlineCtx, min(rem, maxRunnerPollAttemptTimeout))
+			}
+			podsByNS := listByNamespace(podReqCtx, namespaces, func(c context.Context, ns string) ([]*corev1.Pod, error) {
 				return mkListPodsInNS(c, client, ns)
 			})
 			allOK := true
@@ -558,6 +630,9 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 				return podsByItem, nil
 			}
 		}
+		if baseCtx.Err() != nil {
+			return nil, baseCtx.Err()
+		}
 		if time.Now().After(deadline) {
 			var short []string
 			for pos, it := range items {
@@ -567,7 +642,7 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 			}
 			return nil, fmt.Errorf("worker '%s' timed out bootstrapping prebuilt MultiKueue t0 workloads (adopted %d/%d); incomplete: %v", wName, len(adopted), len(items), short)
 		}
-		if err := schema.SleepContext(ctx, 150*time.Millisecond); err != nil {
+		if err := schema.SleepContext(baseCtx, 150*time.Millisecond); err != nil {
 			return nil, err
 		}
 	}
@@ -594,6 +669,9 @@ func resolveCQFromCatalog(cat *clusterResourceCatalog, candidates []string) (str
 }
 
 func ssaApplyWorkloadStatus(ctx context.Context, client *k8sclient.ChamberClient, ns, name string, statusBody kueuev1beta2.WorkloadStatus) error {
+	if client == nil {
+		return fmt.Errorf("chamber client is nil")
+	}
 	doc := &kueuev1beta2.Workload{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
@@ -604,6 +682,15 @@ func ssaApplyWorkloadStatus(ctx context.Context, client *k8sclient.ChamberClient
 			Namespace: ns,
 		},
 		Status: statusBody,
+	}
+	if statusBody.AdmissionChecks != nil && len(statusBody.AdmissionChecks) == 0 {
+		uDoc, err := schema.ObjectToUnstructuredForSSA(doc, true)
+		if err != nil {
+			return err
+		}
+		delete(uDoc.Object, "spec")
+		schema.EnsureMap(uDoc.Object, "status")["admissionChecks"] = []any{}
+		return client.SSAPatchStatus(ctx, uDoc, "kueue-admission")
 	}
 	return client.SSAPatchStatus(ctx, doc, "kueue-admission")
 }

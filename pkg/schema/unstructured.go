@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -38,6 +39,11 @@ func isNilInterface(v any) bool {
 	default:
 		return false
 	}
+}
+
+// IsNilRuntimeObject reports whether obj is nil or holds a typed nil value.
+func IsNilRuntimeObject(obj runtime.Object) bool {
+	return isNilInterface(obj)
 }
 
 // MapToTyped decodes an unstructured map into *T using runtime.DefaultUnstructuredConverter
@@ -70,10 +76,11 @@ func FromUnstructured[T any](u *unstructured.Unstructured) (*T, error) {
 	return MapToTyped[T](u.Object)
 }
 
-// CloneUnstructured returns a deep copy of u using DeepCopyMap, preserving nil.
+// CloneUnstructured returns a nil-safe deep copy of u using DeepCopyMap.
 // Unlike unstructured.Unstructured.DeepCopy (which delegates to runtime.DeepCopyJSON
-// and panics on json.Number values retained for overflowing numbers), CloneUnstructured
-// handles every value produced by decodeNormalizedJSON and ParseYAMLUnstructured.
+// and panics on non-JSON Go types such as int or map[string]string), CloneUnstructured
+// safely clones every value produced by decodeNormalizedJSON, ParseYAMLUnstructured,
+// and in-memory map builders.
 func CloneUnstructured(u *unstructured.Unstructured) *unstructured.Unstructured {
 	if u == nil {
 		return nil
@@ -87,7 +94,7 @@ func CloneUnstructured(u *unstructured.Unstructured) *unstructured.Unstructured 
 // For typed objects, uses runtime.DefaultUnstructuredConverter.ToUnstructured with a JSON
 // fallback and preserves apiVersion/kind from obj's GroupVersionKind when absent.
 func ToUnstructured(obj runtime.Object) (*unstructured.Unstructured, error) {
-	if isNilInterface(obj) {
+	if IsNilRuntimeObject(obj) {
 		return nil, nil
 	}
 	if u, ok := obj.(*unstructured.Unstructured); ok {
@@ -148,13 +155,15 @@ func valueStructFieldHasOmitEmpty(obj any, fieldName string) bool {
 //
 // When obj is already an *unstructured.Unstructured, a deep copy is returned intact so
 // caller-supplied fields (including explicit metadata.creationTimestamp or status) are preserved.
-// For typed Go structs, removes metadata.creationTimestamp when nil or "", removes top-level
-// status when !keepStatus, and removes an empty top-level spec map only when the Go struct's
-// Spec field is a non-pointer struct tagged omitempty/omitzero (e.g. corev1.Namespace.Spec or
-// corev1.Node.Spec). Nested empty maps such as ClusterQueue.spec.namespaceSelector: {} are
-// never stripped.
+// For typed Go structs, removes metadata.creationTimestamp and spec.template.metadata.creationTimestamp
+// when nil or "", removes top-level status when !keepStatus, strips zero-valued status.daemonEndpoints
+// and empty-string status.nodeInfo entries (dropping status.nodeInfo if empty) on *corev1.Node when
+// keepStatus is true, strips empty spec.strategy on *appsv1.Deployment, and removes an empty top-level
+// spec map only when the Go struct's Spec field is a non-pointer struct tagged omitempty/omitzero
+// (e.g. corev1.Namespace.Spec or corev1.Node.Spec). Nested empty maps such as
+// ClusterQueue.spec.namespaceSelector: {} are never stripped.
 func ObjectToUnstructuredForSSA(obj runtime.Object, keepStatus bool) (*unstructured.Unstructured, error) {
-	if isNilInterface(obj) {
+	if IsNilRuntimeObject(obj) {
 		return nil, nil
 	}
 	if _, isUnstructured := obj.(*unstructured.Unstructured); isUnstructured {
@@ -169,8 +178,34 @@ func ObjectToUnstructuredForSSA(obj runtime.Object, keepStatus bool) (*unstructu
 			delete(metaMap, "creationTimestamp")
 		}
 	}
+	if ct, found, _ := unstructured.NestedFieldNoCopy(u.Object, "spec", "template", "metadata", "creationTimestamp"); found && (ct == nil || ct == "") {
+		unstructured.RemoveNestedField(u.Object, "spec", "template", "metadata", "creationTimestamp")
+	}
 	if !keepStatus {
 		delete(u.Object, "status")
+	} else if node, ok := obj.(*corev1.Node); ok {
+		if node.Status.DaemonEndpoints == (corev1.NodeDaemonEndpoints{}) {
+			unstructured.RemoveNestedField(u.Object, "status", "daemonEndpoints")
+		}
+		if rawInfo, found, _ := unstructured.NestedFieldNoCopy(u.Object, "status", "nodeInfo"); found {
+			if info, ok := rawInfo.(map[string]any); ok {
+				for k, v := range info {
+					if s, ok := v.(string); ok && s == "" {
+						delete(info, k)
+					}
+				}
+				if len(info) == 0 {
+					unstructured.RemoveNestedField(u.Object, "status", "nodeInfo")
+				}
+			}
+		}
+	}
+	if _, ok := obj.(*appsv1.Deployment); ok {
+		if strat, found, _ := unstructured.NestedFieldNoCopy(u.Object, "spec", "strategy"); found {
+			if sm, ok := strat.(map[string]any); ok && len(sm) == 0 {
+				unstructured.RemoveNestedField(u.Object, "spec", "strategy")
+			}
+		}
 	}
 	if specMap, ok := u.Object["spec"].(map[string]any); ok && len(specMap) == 0 && valueStructFieldHasOmitEmpty(obj, "Spec") {
 		delete(u.Object, "spec")
@@ -178,7 +213,9 @@ func ObjectToUnstructuredForSSA(obj runtime.Object, keepStatus bool) (*unstructu
 	return u, nil
 }
 
-func findLastMetaCondition(conds []metav1.Condition, condType string) *metav1.Condition {
+// FindLastMetaCondition returns a pointer to the last condition in conds matching condType,
+// or nil when condType is empty or no matching condition exists.
+func FindLastMetaCondition(conds []metav1.Condition, condType string) *metav1.Condition {
 	if condType == "" {
 		return nil
 	}
@@ -193,7 +230,7 @@ func findLastMetaCondition(conds []metav1.Condition, condType string) *metav1.Co
 // HasMetaConditionStatus reports whether the last condition in conds matching condType
 // has status want. Matches HasConditionTrue's last-wins semantics for duplicate types.
 func HasMetaConditionStatus(conds []metav1.Condition, condType string, want metav1.ConditionStatus) bool {
-	c := findLastMetaCondition(conds, condType)
+	c := FindLastMetaCondition(conds, condType)
 	return c != nil && c.Status == want
 }
 
@@ -207,7 +244,7 @@ func HasMetaConditionTrue(conds []metav1.Condition, condType string) bool {
 // "<condType> condition not yet reported" when absent). Callers representing a nil parent
 // object should check for nil and emit "missing" before calling SummarizeMetaCondition.
 func SummarizeMetaCondition(conds []metav1.Condition, condType string) string {
-	c := findLastMetaCondition(conds, condType)
+	c := FindLastMetaCondition(conds, condType)
 	if c == nil {
 		return condType + " condition not yet reported"
 	}

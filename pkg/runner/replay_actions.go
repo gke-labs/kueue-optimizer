@@ -157,9 +157,7 @@ func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, 
 			nsWLItems = items
 		}
 	} else if s.client != nil && s.client.Kueue() != nil {
-		reqCtx, cancel := withDefaultClientTimeout(ctx)
-		wlList, listErr := s.client.Kueue().KueueV1beta2().Workloads(delEv.Namespace).List(reqCtx, metav1.ListOptions{})
-		cancel()
+		wlList, listErr := s.client.Kueue().KueueV1beta2().Workloads(delEv.Namespace).List(ensureContext(ctx), metav1.ListOptions{})
 		if listErr != nil {
 			if s.out != nil {
 				fmt.Fprintf(s.out, "  ! [warn] failed listing Workloads in '%s' before delete: %v\n", delEv.Namespace, listErr)

@@ -24,8 +24,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	nodev1 "k8s.io/api/node/v1"
-	schedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -43,10 +41,8 @@ type gvrDeleteTarget struct {
 }
 
 type cleanupResourceSpec struct {
-	gvr        k8sschema.GroupVersionResource
-	apiVersion string
-	kind       string
-	label      string
+	gvr   k8sschema.GroupVersionResource
+	label string
 }
 
 func deleteCollectionsParallel(ctx context.Context, cc *k8sclient.ChamberClient, targets []gvrDeleteTarget) error {
@@ -59,37 +55,6 @@ func deleteCollectionsParallel(ctx context.Context, cc *k8sclient.ChamberClient,
 	)
 	if err := schema.RunBounded(ctx, targets, 24, func(c context.Context, t gvrDeleteTarget) error {
 		if dErr := cc.DeleteCollectionByGVR(c, t.gvr, t.namespace, t.background); dErr != nil {
-			if c.Err() != nil {
-				return dErr
-			}
-			mu.Lock()
-			errs = append(errs, dErr)
-			mu.Unlock()
-		}
-		return nil
-	}); err != nil {
-		mu.Lock()
-		errs = append(errs, err)
-		mu.Unlock()
-	}
-	return errors.Join(errs...)
-}
-
-func deleteNamedObjectsParallel(
-	ctx context.Context,
-	cc *k8sclient.ChamberClient,
-	apiVersion, kind, namespace string,
-	names []string,
-) error {
-	if len(names) == 0 {
-		return nil
-	}
-	var (
-		mu   sync.Mutex
-		errs []error
-	)
-	if err := schema.RunBounded(ctx, names, 24, func(c context.Context, name string) error {
-		if dErr := cc.DeleteObj(c, apiVersion, kind, namespace, name, true); dErr != nil {
 			if c.Err() != nil {
 				return dErr
 			}
@@ -137,7 +102,28 @@ func deleteAllClusterScopedByGVR(
 	if len(names) == 0 {
 		return 0, nil
 	}
-	return len(names), deleteNamedObjectsParallel(ctx, cc, spec.apiVersion, spec.kind, "", names)
+	resClient := cc.Dynamic().Resource(spec.gvr)
+	var (
+		mu   sync.Mutex
+		errs []error
+	)
+	if err := schema.RunBounded(ctx, names, 24, func(c context.Context, name string) error {
+		dErr := resClient.Delete(c, name, metav1.DeleteOptions{})
+		if dErr != nil && !k8sclient.IsStatusNotFound(dErr) {
+			if c.Err() != nil {
+				return dErr
+			}
+			mu.Lock()
+			errs = append(errs, fmt.Errorf("delete %s/%s: %w", spec.gvr.Resource, name, dErr))
+			mu.Unlock()
+		}
+		return nil
+	}); err != nil {
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+	}
+	return len(names), errors.Join(errs...)
 }
 
 func nameEquals(target string) func(*unstructured.Unstructured) bool {
@@ -247,7 +233,7 @@ func ClearManagerMultiKueueCRs(ctx context.Context, mgr *ChamberManager, opts Cl
 
 	if opts.DeleteAllQueues {
 		if opts.DeleteClusterQueuesFirst {
-			cqSpec := cleanupResourceSpec{k8sclient.ClusterQueueV1Beta2GVR, kueueAPI, "ClusterQueue", "ClusterQueues"}
+			cqSpec := cleanupResourceSpec{k8sclient.ClusterQueueV1Beta2GVR, "ClusterQueues"}
 			n, err := deleteAllClusterScopedByGVR(ctx, cc, cqSpec, waitTimeout, nil)
 			recordErr(err)
 			if n > 0 {
@@ -255,9 +241,9 @@ func ClearManagerMultiKueueCRs(ctx context.Context, mgr *ChamberManager, opts Cl
 			}
 		}
 		for _, spec := range []cleanupResourceSpec{
-			{k8sclient.AdmissionCheckV1Beta2GVR, kueueAPI, "AdmissionCheck", "admissionchecks"},
-			{k8sclient.MultiKueueConfigV1Beta2GVR, kueueAPI, "MultiKueueConfig", "multikueueconfigs"},
-			{k8sclient.MultiKueueClusterV1Beta2GVR, kueueAPI, "MultiKueueCluster", "multikueueclusters"},
+			{k8sclient.AdmissionCheckV1Beta2GVR, "admissionchecks"},
+			{k8sclient.MultiKueueConfigV1Beta2GVR, "multikueueconfigs"},
+			{k8sclient.MultiKueueClusterV1Beta2GVR, "multikueueclusters"},
 		} {
 			n, err := deleteAllClusterScopedByGVR(ctx, cc, spec, waitTimeout, nil)
 			recordErr(err)
@@ -530,7 +516,7 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 		if opts.BackgroundPropagation {
 			WaitCollectionEmpty(ctx, cc, k8sclient.LocalQueueV1Beta2GVR, "", inTargetNS, min(waitTimeout, 10*time.Second), "LocalQueues", mgr.ChamberNamespace)
 		}
-		cqSpec := cleanupResourceSpec{k8sclient.ClusterQueueV1Beta2GVR, kueueAPI, "ClusterQueue", "ClusterQueues"}
+		cqSpec := cleanupResourceSpec{k8sclient.ClusterQueueV1Beta2GVR, "ClusterQueues"}
 		n, err := deleteAllClusterScopedByGVR(ctx, cc, cqSpec, waitTimeout, nil)
 		recordErr(err)
 		if n > 0 {
@@ -572,11 +558,11 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 	// Wave 5: Delete ResourceFlavors, TAS/scheduling prereqs, and optional workload Namespace.
 	if opts.DeleteAllQueues {
 		for _, spec := range []cleanupResourceSpec{
-			{k8sclient.ResourceFlavorV1Beta2GVR, kueueAPI, "ResourceFlavor", "ResourceFlavors"},
-			{k8sclient.TopologyV1Beta2GVR, kueueAPI, "Topology", "Topologies"},
-			{k8sclient.CohortV1Beta2GVR, kueueAPI, "Cohort", "Cohorts"},
-			{k8sclient.WorkloadPriorityClassV1Beta2GVR, kueueAPI, "WorkloadPriorityClass", ""},
-			{k8sclient.RuntimeClassesV1GVR, nodev1.SchemeGroupVersion.String(), "RuntimeClass", ""},
+			{k8sclient.ResourceFlavorV1Beta2GVR, "ResourceFlavors"},
+			{k8sclient.TopologyV1Beta2GVR, "Topologies"},
+			{k8sclient.CohortV1Beta2GVR, "Cohorts"},
+			{k8sclient.WorkloadPriorityClassV1Beta2GVR, ""},
+			{k8sclient.RuntimeClassesV1GVR, ""},
 		} {
 			n, lErr := deleteAllClusterScopedByGVR(ctx, cc, spec, waitTimeout, nil)
 			recordErr(lErr)
@@ -584,7 +570,7 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 				WaitCollectionEmpty(ctx, cc, spec.gvr, "", nil, min(waitTimeout, 10*time.Second), spec.label, mgr.ChamberNamespace)
 			}
 		}
-		pcSpec := cleanupResourceSpec{k8sclient.PriorityClassesV1GVR, schedulingv1.SchemeGroupVersion.String(), "PriorityClass", ""}
+		pcSpec := cleanupResourceSpec{k8sclient.PriorityClassesV1GVR, ""}
 		_, pcErr := deleteAllClusterScopedByGVR(ctx, cc, pcSpec, waitTimeout, func(name string) bool {
 			return !strings.HasPrefix(name, "system-")
 		})

@@ -52,7 +52,7 @@ type clusterResourceCatalog struct {
 }
 
 func mkRuntimeObjNameNamespace(obj runtime.Object) (name, namespace string) {
-	if isNilRuntimeObject(obj) {
+	if schema.IsNilRuntimeObject(obj) {
 		return "", ""
 	}
 	if acc, err := meta.Accessor(obj); err == nil {
@@ -62,7 +62,7 @@ func mkRuntimeObjNameNamespace(obj runtime.Object) (name, namespace string) {
 }
 
 func mkDecodeTyped[T any](obj runtime.Object) *T {
-	if isNilRuntimeObject(obj) {
+	if schema.IsNilRuntimeObject(obj) {
 		return nil
 	}
 	if typed, ok := any(obj).(*T); ok {

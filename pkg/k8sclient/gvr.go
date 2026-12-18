@@ -43,11 +43,8 @@ import (
 
 // Typed GroupVersionResource definitions for Kubernetes, Kueue, JobSet, and CRD resources.
 var (
-	PodsV1GVR       = corev1.SchemeGroupVersion.WithResource("pods")
-	NodesV1GVR      = corev1.SchemeGroupVersion.WithResource("nodes")
-	NamespacesV1GVR = corev1.SchemeGroupVersion.WithResource("namespaces")
-	SecretsV1GVR    = corev1.SchemeGroupVersion.WithResource("secrets")
-	ConfigMapsV1GVR = corev1.SchemeGroupVersion.WithResource("configmaps")
+	PodsV1GVR  = corev1.SchemeGroupVersion.WithResource("pods")
+	NodesV1GVR = corev1.SchemeGroupVersion.WithResource("nodes")
 
 	DeploymentsV1GVR  = appsv1.SchemeGroupVersion.WithResource("deployments")
 	StatefulSetsV1GVR = appsv1.SchemeGroupVersion.WithResource("statefulsets")
@@ -61,25 +58,24 @@ var (
 	MutatingWebhookConfigurationsV1GVR   = admissionregistrationv1.SchemeGroupVersion.WithResource("mutatingwebhookconfigurations")
 	ValidatingWebhookConfigurationsV1GVR = admissionregistrationv1.SchemeGroupVersion.WithResource("validatingwebhookconfigurations")
 
-	WorkloadV1Beta2GVR                  = kueuev1beta2.SchemeGroupVersion.WithResource("workloads")
-	ClusterQueueV1Beta2GVR              = kueuev1beta2.SchemeGroupVersion.WithResource("clusterqueues")
-	LocalQueueV1Beta2GVR                = kueuev1beta2.SchemeGroupVersion.WithResource("localqueues")
-	CohortV1Beta2GVR                    = kueuev1beta2.SchemeGroupVersion.WithResource("cohorts")
-	ResourceFlavorV1Beta2GVR            = kueuev1beta2.SchemeGroupVersion.WithResource("resourceflavors")
-	TopologyV1Beta2GVR                  = kueuev1beta2.SchemeGroupVersion.WithResource("topologies")
-	AdmissionCheckV1Beta2GVR            = kueuev1beta2.SchemeGroupVersion.WithResource("admissionchecks")
-	MultiKueueConfigV1Beta2GVR          = kueuev1beta2.SchemeGroupVersion.WithResource("multikueueconfigs")
-	MultiKueueClusterV1Beta2GVR         = kueuev1beta2.SchemeGroupVersion.WithResource("multikueueclusters")
-	WorkloadPriorityClassV1Beta2GVR     = kueuev1beta2.SchemeGroupVersion.WithResource("workloadpriorityclasses")
-	ProvisioningRequestConfigV1Beta2GVR = kueuev1beta2.SchemeGroupVersion.WithResource("provisioningrequestconfigs")
+	WorkloadV1Beta2GVR              = kueuev1beta2.SchemeGroupVersion.WithResource("workloads")
+	ClusterQueueV1Beta2GVR          = kueuev1beta2.SchemeGroupVersion.WithResource("clusterqueues")
+	LocalQueueV1Beta2GVR            = kueuev1beta2.SchemeGroupVersion.WithResource("localqueues")
+	CohortV1Beta2GVR                = kueuev1beta2.SchemeGroupVersion.WithResource("cohorts")
+	ResourceFlavorV1Beta2GVR        = kueuev1beta2.SchemeGroupVersion.WithResource("resourceflavors")
+	TopologyV1Beta2GVR              = kueuev1beta2.SchemeGroupVersion.WithResource("topologies")
+	AdmissionCheckV1Beta2GVR        = kueuev1beta2.SchemeGroupVersion.WithResource("admissionchecks")
+	MultiKueueConfigV1Beta2GVR      = kueuev1beta2.SchemeGroupVersion.WithResource("multikueueconfigs")
+	MultiKueueClusterV1Beta2GVR     = kueuev1beta2.SchemeGroupVersion.WithResource("multikueueclusters")
+	WorkloadPriorityClassV1Beta2GVR = kueuev1beta2.SchemeGroupVersion.WithResource("workloadpriorityclasses")
 
 	WorkloadV1Beta1GVR            = k8sschema.GroupVersionResource{Group: kueuev1beta2.SchemeGroupVersion.Group, Version: "v1beta1", Resource: "workloads"}
 	JobSetV1Alpha2GVR             = k8sschema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"}
 	CustomResourceDefinitionV1GVR = k8sschema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
 )
 
-// ResourceAPIInfo describes default API routing and scoping metadata for a Kubernetes Kind.
-type ResourceAPIInfo struct {
+// resourceAPIInfo describes default API routing and scoping metadata for a Kubernetes Kind.
+type resourceAPIInfo struct {
 	DefaultAPIVersion string
 	Group             string
 	Version           string
@@ -89,7 +85,7 @@ type ResourceAPIInfo struct {
 
 type resourceAPIEntry struct {
 	kind string
-	info ResourceAPIInfo
+	info resourceAPIInfo
 }
 
 var knownResourceAPIEntries = []resourceAPIEntry{
@@ -136,23 +132,23 @@ var knownResourceAPIEntries = []resourceAPIEntry{
 	{"APIService", newResourceAPIInfo("apiregistration.k8s.io/v1", "apiservices", false)},
 }
 
-// ResourceAPIInfoMap maps known Kubernetes, Kueue, JobSet, Ray, LWS, KWOK, RBAC,
+// resourceAPIInfoMap maps known Kubernetes, Kueue, JobSet, Ray, LWS, KWOK, RBAC,
 // and admission webhook GroupKinds to their default API version, plural resource name,
 // and namespace scope.
-var ResourceAPIInfoMap = buildResourceAPIInfoMap()
+var resourceAPIInfoMap = buildResourceAPIInfoMap()
 
 var resourceAPIInfoByKind = buildResourceAPIInfoByKind()
 
-func buildResourceAPIInfoMap() map[k8sschema.GroupKind]ResourceAPIInfo {
-	m := make(map[k8sschema.GroupKind]ResourceAPIInfo, len(knownResourceAPIEntries))
+func buildResourceAPIInfoMap() map[k8sschema.GroupKind]resourceAPIInfo {
+	m := make(map[k8sschema.GroupKind]resourceAPIInfo, len(knownResourceAPIEntries))
 	for _, e := range knownResourceAPIEntries {
 		m[k8sschema.GroupKind{Group: e.info.Group, Kind: e.kind}] = e.info
 	}
 	return m
 }
 
-func buildResourceAPIInfoByKind() map[string]ResourceAPIInfo {
-	m := make(map[string]ResourceAPIInfo, len(knownResourceAPIEntries))
+func buildResourceAPIInfoByKind() map[string]resourceAPIInfo {
+	m := make(map[string]resourceAPIInfo, len(knownResourceAPIEntries))
 	for _, e := range knownResourceAPIEntries {
 		if _, exists := m[e.kind]; !exists {
 			m[e.kind] = e.info
@@ -161,9 +157,9 @@ func buildResourceAPIInfoByKind() map[string]ResourceAPIInfo {
 	return m
 }
 
-func newResourceAPIInfo(defaultAPIVersion, resource string, namespaced bool) ResourceAPIInfo {
-	group, version := ParseAPIVersion(defaultAPIVersion)
-	return ResourceAPIInfo{
+func newResourceAPIInfo(defaultAPIVersion, resource string, namespaced bool) resourceAPIInfo {
+	group, version := parseAPIVersion(defaultAPIVersion)
+	return resourceAPIInfo{
 		DefaultAPIVersion: defaultAPIVersion,
 		Group:             group,
 		Version:           version,
@@ -172,9 +168,9 @@ func newResourceAPIInfo(defaultAPIVersion, resource string, namespaced bool) Res
 	}
 }
 
-// ParseAPIVersion splits a Kubernetes apiVersion string (e.g. "v1" or "apps/v1")
+// parseAPIVersion splits a Kubernetes apiVersion string (e.g. "v1" or "apps/v1")
 // into its (group, version) pair.
-func ParseAPIVersion(apiVersion string) (group, version string) {
+func parseAPIVersion(apiVersion string) (group, version string) {
 	clean := strings.TrimSpace(apiVersion)
 	if clean == "" {
 		return "", "v1"
@@ -185,33 +181,26 @@ func ParseAPIVersion(apiVersion string) (group, version string) {
 	return "", clean
 }
 
-// LookupResourceAPIInfo returns default metadata for a known Kubernetes Kind when
-// apiVersion/group is omitted.
-func LookupResourceAPIInfo(kind string) (ResourceAPIInfo, bool) {
-	info, ok := resourceAPIInfoByKind[strings.TrimSpace(kind)]
-	return info, ok
-}
-
-// LookupResourceAPIInfoByGK returns metadata for a known (apiVersion, kind) pair using
+// lookupResourceAPIInfoByGK returns metadata for a known (apiVersion, kind) pair using
 // GroupKind lookup. When apiVersion is empty, it falls back to matching by Kind alone.
-func LookupResourceAPIInfoByGK(apiVersion, kind string) (ResourceAPIInfo, bool) {
+func lookupResourceAPIInfoByGK(apiVersion, kind string) (resourceAPIInfo, bool) {
 	cleanKind := strings.TrimSpace(kind)
 	if cleanKind == "" {
-		return ResourceAPIInfo{}, false
+		return resourceAPIInfo{}, false
 	}
 	cleanAPI := strings.TrimSpace(apiVersion)
 	if cleanAPI == "" {
 		info, ok := resourceAPIInfoByKind[cleanKind]
 		return info, ok
 	}
-	group, _ := ParseAPIVersion(cleanAPI)
-	info, ok := ResourceAPIInfoMap[k8sschema.GroupKind{Group: group, Kind: cleanKind}]
+	group, _ := parseAPIVersion(cleanAPI)
+	info, ok := resourceAPIInfoMap[k8sschema.GroupKind{Group: group, Kind: cleanKind}]
 	return info, ok
 }
 
-// PluralizeKind derives a lowercase REST plural name from an unknown Kubernetes Kind
+// pluralizeKind derives a lowercase REST plural name from an unknown Kubernetes Kind
 // using English pluralization rules (consonant+y -> ies, s/x/z/ch/sh -> es, else s).
-func PluralizeKind(kind string) string {
+func pluralizeKind(kind string) string {
 	lower := strings.ToLower(strings.TrimSpace(kind))
 	if lower == "" {
 		return ""
@@ -227,12 +216,12 @@ func PluralizeKind(kind string) string {
 	return lower + "s"
 }
 
-func resolveFromInfo(cleanAPI string, info ResourceAPIInfo) (k8sschema.GroupVersionResource, bool) {
+func resolveFromInfo(cleanAPI string, info resourceAPIInfo) (k8sschema.GroupVersionResource, bool) {
 	effAPI := cleanAPI
 	if effAPI == "" {
 		effAPI = info.DefaultAPIVersion
 	}
-	group, version := ParseAPIVersion(effAPI)
+	group, version := parseAPIVersion(effAPI)
 	return k8sschema.GroupVersionResource{
 		Group:    group,
 		Version:  version,
@@ -240,26 +229,26 @@ func resolveFromInfo(cleanAPI string, info ResourceAPIInfo) (k8sschema.GroupVers
 	}, info.Namespaced
 }
 
-// ResolveGVR resolves (apiVersion, kind) to a GroupVersionResource and namespace scope.
+// resolveGVR resolves (apiVersion, kind) to a GroupVersionResource and namespace scope.
 // GroupKind lookup prevents collisions across API groups; explicit apiVersion overrides
 // the default version for matching groups. Unknown GroupKinds default to namespaced=true
 // with English pluralization fallback.
-func ResolveGVR(apiVersion, kind string) (k8sschema.GroupVersionResource, bool) {
+func resolveGVR(apiVersion, kind string) (k8sschema.GroupVersionResource, bool) {
 	cleanKind := strings.TrimSpace(kind)
 	cleanAPI := strings.TrimSpace(apiVersion)
 
-	if info, known := LookupResourceAPIInfoByGK(cleanAPI, cleanKind); known {
+	if info, known := lookupResourceAPIInfoByGK(cleanAPI, cleanKind); known {
 		return resolveFromInfo(cleanAPI, info)
 	}
 	effAPI := cleanAPI
 	if effAPI == "" {
 		effAPI = "v1"
 	}
-	group, version := ParseAPIVersion(effAPI)
+	group, version := parseAPIVersion(effAPI)
 	return k8sschema.GroupVersionResource{
 		Group:    group,
 		Version:  version,
-		Resource: PluralizeKind(cleanKind),
+		Resource: pluralizeKind(cleanKind),
 	}, true
 }
 
@@ -279,10 +268,10 @@ func buildCollectionAPIPath(gvr k8sschema.GroupVersionResource, namespace string
 	return fmt.Sprintf("%s/%s", prefix, escRes)
 }
 
-// BuildAPIPath builds a safely path-escaped Kubernetes REST API path from an already-resolved
+// buildAPIPath builds a safely path-escaped Kubernetes REST API path from an already-resolved
 // GVR and namespace scope. For namespaced resources, an empty namespace falls back to
 // defaultNamespace when non-empty.
-func BuildAPIPath(gvr k8sschema.GroupVersionResource, namespaced bool, namespace, name, defaultNamespace string) (string, error) {
+func buildAPIPath(gvr k8sschema.GroupVersionResource, namespaced bool, namespace, name, defaultNamespace string) (string, error) {
 	cleanName := strings.TrimSpace(name)
 	if cleanName == "" {
 		return "", fmt.Errorf("resource name must be non-empty for resource %q", gvr.Resource)
@@ -303,21 +292,21 @@ func BuildAPIPath(gvr k8sschema.GroupVersionResource, namespaced bool, namespace
 	return fmt.Sprintf("%s/%s/%s", prefix, escRes, escName), nil
 }
 
-// ResourceRESTPath builds the Kubernetes REST API path for an object using unified
+// resourceRESTPath builds the Kubernetes REST API path for an object using unified
 // GVR/plural/scope metadata, defaulting empty namespaces on namespaced kinds to "default".
-func ResourceRESTPath(apiVersion, kind, namespace, name string) (string, error) {
-	return ResourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, schema.DefaultNamespace)
+func resourceRESTPath(apiVersion, kind, namespace, name string) (string, error) {
+	return resourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, schema.DefaultNamespace)
 }
 
-// ResourceRESTPathWithDefaultNS builds the Kubernetes REST API path for an object,
+// resourceRESTPathWithDefaultNS builds the Kubernetes REST API path for an object,
 // using defaultNamespace when a namespaced kind omits namespace.
-func ResourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, defaultNamespace string) (string, error) {
+func resourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, defaultNamespace string) (string, error) {
 	cleanName := strings.TrimSpace(name)
 	if cleanName == "" {
 		return "", fmt.Errorf("resource name must be non-empty for kind %q", kind)
 	}
-	gvr, namespaced := ResolveGVR(apiVersion, kind)
-	return BuildAPIPath(gvr, namespaced, namespace, cleanName, defaultNamespace)
+	gvr, namespaced := resolveGVR(apiVersion, kind)
+	return buildAPIPath(gvr, namespaced, namespace, cleanName, defaultNamespace)
 }
 
 // discoveryGVRResolver resolves unknown GroupKinds through a cached Kubernetes discovery
@@ -346,7 +335,7 @@ func (r *discoveryGVRResolver) getMapper() *restmapper.DeferredDiscoveryRESTMapp
 func (r *discoveryGVRResolver) Resolve(ctx context.Context, apiVersion, kind string) (gvr k8sschema.GroupVersionResource, namespaced bool, known bool) {
 	cleanKind := strings.TrimSpace(kind)
 	cleanAPI := strings.TrimSpace(apiVersion)
-	if info, ok := LookupResourceAPIInfoByGK(cleanAPI, cleanKind); ok {
+	if info, ok := lookupResourceAPIInfoByGK(cleanAPI, cleanKind); ok {
 		gvr, namespaced = resolveFromInfo(cleanAPI, info)
 		return gvr, namespaced, true
 	}
@@ -354,7 +343,7 @@ func (r *discoveryGVRResolver) Resolve(ctx context.Context, apiVersion, kind str
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		group, version := ParseAPIVersion(cleanAPI)
+		group, version := parseAPIVersion(cleanAPI)
 		gk := k8sschema.GroupKind{Group: group, Kind: cleanKind}
 		var versions []string
 		if cleanAPI != "" && version != "" {
@@ -373,7 +362,7 @@ func (r *discoveryGVRResolver) Resolve(ctx context.Context, apiVersion, kind str
 			return mapping.Resource, isNS, true
 		}
 	}
-	gvr, namespaced = ResolveGVR(cleanAPI, cleanKind)
+	gvr, namespaced = resolveGVR(cleanAPI, cleanKind)
 	return gvr, namespaced, false
 }
 

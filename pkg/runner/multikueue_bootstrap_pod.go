@@ -22,7 +22,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -30,32 +29,6 @@ import (
 type podTemplateHandle struct {
 	PodSetName string
 	Template   *unstructured.Unstructured
-}
-
-func mkEnsureNestedSubmap(root map[string]any, fields ...string) *unstructured.Unstructured {
-	if root == nil {
-		return nil
-	}
-	cur := root
-	for _, f := range fields {
-		next, ok := cur[f].(map[string]any)
-		if !ok || next == nil {
-			next = make(map[string]any)
-			cur[f] = next
-		}
-		cur = next
-	}
-	return &unstructured.Unstructured{Object: cur}
-}
-
-func mkSetNestedField(obj map[string]any, val any, fields ...string) {
-	if obj == nil || len(fields) == 0 {
-		return
-	}
-	parent := mkEnsureNestedSubmap(obj, fields[:len(fields)-1]...)
-	if parent != nil {
-		parent.Object[fields[len(fields)-1]] = val
-	}
 }
 
 func iterParentPodTemplates(parentDoc *unstructured.Unstructured) []podTemplateHandle {
@@ -69,7 +42,10 @@ func iterParentPodTemplates(parentDoc *unstructured.Unstructured) []podTemplateH
 	case "Pod":
 		return []podTemplateHandle{{PodSetName: "main", Template: parentDoc}}
 	case "Job":
-		return []podTemplateHandle{{PodSetName: "main", Template: mkEnsureNestedSubmap(parentDoc.Object, "spec", "template")}}
+		return []podTemplateHandle{{
+			PodSetName: "main",
+			Template:   &unstructured.Unstructured{Object: schema.EnsureMap(schema.EnsureMap(parentDoc.Object, "spec"), "template")},
+		}}
 	case "JobSet":
 		rjs, _, _ := unstructured.NestedSlice(parentDoc.Object, "spec", "replicatedJobs")
 		var out []podTemplateHandle
@@ -84,7 +60,7 @@ func iterParentPodTemplates(parentDoc *unstructured.Unstructured) []podTemplateH
 			}
 			out = append(out, podTemplateHandle{
 				PodSetName: rjName,
-				Template:   mkEnsureNestedSubmap(rj, "template", "spec", "template"),
+				Template:   &unstructured.Unstructured{Object: schema.EnsureMap(schema.EnsureMap(schema.EnsureMap(rj, "template"), "spec"), "template")},
 			})
 		}
 		return out
@@ -92,21 +68,8 @@ func iterParentPodTemplates(parentDoc *unstructured.Unstructured) []podTemplateH
 	return nil
 }
 
-func pinPodSpecToHosts(podSpec *corev1.PodSpec, cleanHosts []string) bool {
-	if podSpec == nil || len(cleanHosts) == 0 {
-		return false
-	}
-	if len(cleanHosts) == 1 {
-		if _, exists := podSpec.NodeSelector[hostnameLabel]; exists {
-			return false
-		}
-		if podSpec.NodeSelector == nil {
-			podSpec.NodeSelector = make(map[string]string, 1)
-		}
-		podSpec.NodeSelector[hostnameLabel] = cleanHosts[0]
-		return true
-	}
-	if podSpec.NodeSelector[hostnameLabel] != "" {
+func pinNodeSelectorToHosts(req *corev1.NodeSelector, cleanHosts []string) bool {
+	if req == nil || len(cleanHosts) == 0 {
 		return false
 	}
 	hostExpr := corev1.NodeSelectorRequirement{
@@ -114,16 +77,6 @@ func pinPodSpecToHosts(podSpec *corev1.PodSpec, cleanHosts []string) bool {
 		Operator: corev1.NodeSelectorOpIn,
 		Values:   slices.Clone(cleanHosts),
 	}
-	if podSpec.Affinity == nil {
-		podSpec.Affinity = &corev1.Affinity{}
-	}
-	if podSpec.Affinity.NodeAffinity == nil {
-		podSpec.Affinity.NodeAffinity = &corev1.NodeAffinity{}
-	}
-	if podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
-		podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = &corev1.NodeSelector{}
-	}
-	req := podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
 	if len(req.NodeSelectorTerms) == 0 {
 		req.NodeSelectorTerms = []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{hostExpr}}}
 		return true
@@ -152,25 +105,72 @@ func pinTemplateToHosts(tpl *unstructured.Unstructured, cleanHosts []string) {
 	if tpl.Object == nil {
 		tpl.Object = make(map[string]any)
 	}
-	specMap, _, _ := unstructured.NestedMap(tpl.Object, "spec")
-	spec, err := schema.MapToTyped[corev1.PodSpec](specMap)
-	if err != nil || spec == nil {
-		spec = &corev1.PodSpec{}
-	}
-	if !pinPodSpecToHosts(spec, cleanHosts) {
-		return
-	}
+	specObj := schema.EnsureMap(tpl.Object, "spec")
 	if len(cleanHosts) == 1 {
-		if _, ok, _ := unstructured.NestedMap(tpl.Object, "spec"); !ok {
-			delete(tpl.Object, "spec")
+		nsMap := schema.EnsureMap(specObj, "nodeSelector")
+		if _, exists := nsMap[hostnameLabel]; exists {
+			return
 		}
-		_ = unstructured.SetNestedStringMap(tpl.Object, spec.NodeSelector, "spec", "nodeSelector")
+		nsMap[hostnameLabel] = cleanHosts[0]
 		return
 	}
-	req := spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
-	if reqMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(req); err == nil {
-		mkSetNestedField(tpl.Object, reqMap, "spec", "affinity", "nodeAffinity", "requiredDuringSchedulingIgnoredDuringExecution")
+	if nsMap := schema.AsMap(specObj["nodeSelector"]); nsMap != nil && strings.TrimSpace(schema.FormatScalar(nsMap[hostnameLabel])) != "" {
+		return
 	}
+	nodeAff := schema.EnsureMap(schema.EnsureMap(specObj, "affinity"), "nodeAffinity")
+	rawReq := schema.AsMap(nodeAff["requiredDuringSchedulingIgnoredDuringExecution"])
+	if rawReq == nil {
+		req := &corev1.NodeSelector{}
+		pinNodeSelectorToHosts(req, cleanHosts)
+		if reqMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(req); err == nil {
+			nodeAff["requiredDuringSchedulingIgnoredDuringExecution"] = reqMap
+		}
+		return
+	}
+	if req, err := schema.MapToTyped[corev1.NodeSelector](rawReq); err == nil && req != nil {
+		if !pinNodeSelectorToHosts(req, cleanHosts) {
+			return
+		}
+		if reqMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(req); err == nil {
+			nodeAff["requiredDuringSchedulingIgnoredDuringExecution"] = reqMap
+		}
+		return
+	}
+	valsAny := make([]any, len(cleanHosts))
+	for i, h := range cleanHosts {
+		valsAny[i] = h
+	}
+	hostExprMap := map[string]any{
+		"key":      hostnameLabel,
+		"operator": string(corev1.NodeSelectorOpIn),
+		"values":   valsAny,
+	}
+	terms := schema.AsSlice(rawReq["nodeSelectorTerms"])
+	if len(terms) == 0 {
+		rawReq["nodeSelectorTerms"] = []any{
+			map[string]any{"matchExpressions": []any{hostExprMap}},
+		}
+		return
+	}
+	for i, rawTerm := range terms {
+		termMap := schema.AsMap(rawTerm)
+		if termMap == nil {
+			continue
+		}
+		exprs := schema.AsSlice(termMap["matchExpressions"])
+		hasHost := false
+		for _, rawExpr := range exprs {
+			if schema.FormatScalar(schema.AsMap(rawExpr)["key"]) == hostnameLabel {
+				hasHost = true
+				break
+			}
+		}
+		if !hasHost {
+			termMap["matchExpressions"] = append(exprs, schema.DeepCopyMap(hostExprMap))
+			terms[i] = termMap
+		}
+	}
+	rawReq["nodeSelectorTerms"] = terms
 }
 
 func normalizeKueuePodGates(gates []corev1.PodSchedulingGate) []corev1.PodSchedulingGate {
@@ -195,93 +195,88 @@ func normalizeKueuePodGates(gates []corev1.PodSchedulingGate) []corev1.PodSchedu
 	return out
 }
 
-func syncPodSpecServiceAccountMounts(workerSpec *corev1.PodSpec, mgrPod *corev1.Pod) (changedFields []string) {
-	if workerSpec == nil || mgrPod == nil {
-		return nil
-	}
-	mSpec := &mgrPod.Spec
-	if mSpec.ServiceAccountName != "" && workerSpec.ServiceAccountName == "" {
-		workerSpec.ServiceAccountName = mSpec.ServiceAccountName
-		changedFields = append(changedFields, "serviceAccountName")
-	}
-	if mSpec.DeprecatedServiceAccount != "" && workerSpec.DeprecatedServiceAccount == "" {
-		workerSpec.DeprecatedServiceAccount = mSpec.DeprecatedServiceAccount
-		changedFields = append(changedFields, "serviceAccount")
-	}
-	if mSpec.AutomountServiceAccountToken != nil && workerSpec.AutomountServiceAccountToken == nil {
-		workerSpec.AutomountServiceAccountToken = ptr.To(*mSpec.AutomountServiceAccountToken)
-		changedFields = append(changedFields, "automountServiceAccountToken")
-	}
-	if merged, ok := mergeKubeAPIAccessNamedEntries(
-		workerSpec.Volumes, mSpec.Volumes,
-		func(v corev1.Volume) string { return v.Name },
-		func(v corev1.Volume) corev1.Volume { return *v.DeepCopy() },
-	); ok {
-		workerSpec.Volumes = merged
-		changedFields = append(changedFields, "volumes")
-	}
-	syncContainers := func(dst, src []corev1.Container, field string) {
-		if len(dst) == 0 || len(src) == 0 {
-			return
-		}
-		mgrByName := make(map[string]*corev1.Container, len(src))
-		for i := range src {
-			if src[i].Name != "" {
-				mgrByName[src[i].Name] = &src[i]
-			}
-		}
-		updated := false
-		for i := range dst {
-			mc := mgrByName[dst[i].Name]
-			if mc == nil {
-				continue
-			}
-			if merged, ok := mergeKubeAPIAccessNamedEntries(
-				dst[i].VolumeMounts, mc.VolumeMounts,
-				func(vm corev1.VolumeMount) string { return vm.Name },
-				func(vm corev1.VolumeMount) corev1.VolumeMount { return *vm.DeepCopy() },
-			); ok {
-				dst[i].VolumeMounts = merged
-				updated = true
-			}
-		}
-		if updated {
-			changedFields = append(changedFields, field)
-		}
-	}
-	syncContainers(workerSpec.Containers, mSpec.Containers, "containers")
-	syncContainers(workerSpec.InitContainers, mSpec.InitContainers, "initContainers")
-	return changedFields
-}
-
 func syncPodServiceAccountMounts(workerDoc *unstructured.Unstructured, mgrPod *corev1.Pod) {
 	if workerDoc == nil || mgrPod == nil {
 		return
 	}
-	workerPod, err := schema.FromUnstructured[corev1.Pod](workerDoc)
-	if err != nil || workerPod == nil {
-		workerPod = &corev1.Pod{}
-	}
-	changed := syncPodSpecServiceAccountMounts(&workerPod.Spec, mgrPod)
-	if len(changed) == 0 {
+	mgrU, err := schema.ToUnstructured(mgrPod)
+	if err != nil || mgrU == nil {
 		return
 	}
-	encoded, err := schema.ToUnstructured(workerPod)
-	if err != nil || encoded == nil {
-		return
-	}
-	encSpec, ok, _ := unstructured.NestedMap(encoded.Object, "spec")
-	if !ok {
+	mgrSpec := schema.AsMap(mgrU.Object["spec"])
+	if len(mgrSpec) == 0 {
 		return
 	}
 	if workerDoc.Object == nil {
 		workerDoc.Object = make(map[string]any)
 	}
-	for _, field := range changed {
-		if val, exists := encSpec[field]; exists {
-			mkSetNestedField(workerDoc.Object, val, "spec", field)
+	specObj := schema.AsMap(workerDoc.Object["spec"])
+	setSpecField := func(field string, val any) {
+		if specObj == nil {
+			specObj = schema.EnsureMap(workerDoc.Object, "spec")
+		}
+		specObj[field] = val
+	}
+	mSpec := &mgrPod.Spec
+	if mSpec.ServiceAccountName != "" && strings.TrimSpace(schema.FormatScalar(specObj["serviceAccountName"])) == "" {
+		setSpecField("serviceAccountName", mSpec.ServiceAccountName)
+	}
+	if mSpec.DeprecatedServiceAccount != "" && strings.TrimSpace(schema.FormatScalar(specObj["serviceAccount"])) == "" {
+		setSpecField("serviceAccount", mSpec.DeprecatedServiceAccount)
+	}
+	if mSpec.AutomountServiceAccountToken != nil && specObj["automountServiceAccountToken"] == nil {
+		setSpecField("automountServiceAccountToken", *mSpec.AutomountServiceAccountToken)
+	}
+	nameOf := func(item any) string { return schema.FormatScalar(schema.AsMap(item)["name"]) }
+	cloneItem := func(item any) any { return schema.DeepCopy(item) }
+	if merged, ok := mergeKubeAPIAccessNamedEntries(
+		schema.AsSlice(specObj["volumes"]),
+		schema.AsSlice(mgrSpec["volumes"]),
+		nameOf,
+		cloneItem,
+	); ok {
+		setSpecField("volumes", merged)
+	}
+	syncContainers := func(field string) {
+		dst := schema.AsSlice(specObj[field])
+		src := schema.AsSlice(mgrSpec[field])
+		if len(dst) == 0 || len(src) == 0 {
+			return
+		}
+		mgrByName := make(map[string]map[string]any, len(src))
+		for _, rawC := range src {
+			cMap := schema.AsMap(rawC)
+			if n := schema.FormatScalar(cMap["name"]); n != "" {
+				mgrByName[n] = cMap
+			}
+		}
+		updated := false
+		for i, rawC := range dst {
+			cMap := schema.AsMap(rawC)
+			if cMap == nil {
+				continue
+			}
+			mc := mgrByName[schema.FormatScalar(cMap["name"])]
+			if mc == nil {
+				continue
+			}
+			if merged, ok := mergeKubeAPIAccessNamedEntries(
+				schema.AsSlice(cMap["volumeMounts"]),
+				schema.AsSlice(mc["volumeMounts"]),
+				nameOf,
+				cloneItem,
+			); ok {
+				cMap["volumeMounts"] = merged
+				dst[i] = cMap
+				updated = true
+			}
+		}
+		if updated {
+			setSpecField(field, dst)
 		}
 	}
+	syncContainers("containers")
+	syncContainers("initContainers")
 }
 
 func mergeKubeAPIAccessNamedEntries[T any](dst, src []T, nameOf func(T) string, clone func(T) T) ([]T, bool) {

@@ -34,8 +34,8 @@ func resolveCQAndLQForCandidate(
 	manageJobsWithoutQueueName bool,
 ) (string, string) {
 	ns := cand.Namespace
-	rawLabels := t0MetaScalarMap(cand.RawObj, "labels")
-	rawAnns := t0MetaScalarMap(cand.RawObj, "annotations")
+	rawLabels := unstructuredMetaStringMap(cand.RawObj, "labels")
+	rawAnns := unstructuredMetaStringMap(cand.RawObj, "annotations")
 
 	tplLQ := ""
 	if t0HasObject(cand.RawObj) || len(cand.MemberObjs) > 0 {

@@ -92,10 +92,10 @@ func classifyTypedWorkloadForSaturation(
 	}
 
 	conds := wl.Status.Conditions
-	cFinished := getTypedCondition(conds, "Finished")
-	cAdmitted := getTypedCondition(conds, "Admitted")
-	cQuota := getTypedCondition(conds, "QuotaReserved")
-	cEvicted := getTypedCondition(conds, "Evicted")
+	cFinished := schema.FindLastMetaCondition(conds, "Finished")
+	cAdmitted := schema.FindLastMetaCondition(conds, "Admitted")
+	cQuota := schema.FindLastMetaCondition(conds, "QuotaReserved")
+	cEvicted := schema.FindLastMetaCondition(conds, "Evicted")
 
 	isFinishedTrue := cFinished != nil && cFinished.Status == metav1.ConditionTrue
 	finReason := ""
@@ -123,7 +123,7 @@ func classifyTypedWorkloadForSaturation(
 	}
 
 	isEvictedTrue := cEvicted != nil && cEvicted.Status == metav1.ConditionTrue
-	isPreemptedTrue := hasTypedConditionTrue(conds, "Preempted")
+	isPreemptedTrue := schema.HasMetaConditionTrue(conds, "Preempted")
 	isAdmittedTrue := cAdmitted != nil && cAdmitted.Status == metav1.ConditionTrue
 	requeueCnt := 0
 	if wl.Status.RequeueState != nil && wl.Status.RequeueState.Count != nil {

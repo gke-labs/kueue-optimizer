@@ -250,9 +250,7 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 				queryAllOK = false
 				continue
 			}
-			reqCtx, cancel := withDefaultClientTimeout(ctx)
-			wlList, err := s.client.Kueue().KueueV1beta2().Workloads(nsQ).List(reqCtx, metav1.ListOptions{})
-			cancel()
+			wlList, err := s.client.Kueue().KueueV1beta2().Workloads(nsQ).List(ensureContext(ctx), metav1.ListOptions{})
 			if err != nil {
 				queryAllOK = false
 				continue
@@ -290,9 +288,7 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 			}
 		}
 		if needListPods && s.client != nil && s.client.Clientset() != nil {
-			podCtx, podCancel := withDefaultClientTimeout(ctx)
-			podList, err := s.client.Clientset().CoreV1().Pods(nsQ).List(podCtx, metav1.ListOptions{})
-			podCancel()
+			podList, err := s.client.Clientset().CoreV1().Pods(nsQ).List(ensureContext(ctx), metav1.ListOptions{})
 			if err == nil && podList != nil {
 				podAnnByName = make(map[string]map[string]string, len(podList.Items))
 				for i := range podList.Items {

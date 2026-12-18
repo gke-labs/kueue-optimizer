@@ -543,3 +543,45 @@ func TestHistogramFormattingF7StepScalingM8M10AndDeterministicSumsF10(t *testing
 		t.Errorf("expected sorted eviction breakdown rows, got %+v", brk)
 	}
 }
+
+func TestComputeStarvationSummarySkipsNullWorkloadJSON(t *testing.T) {
+	nullOnlySnap, err := k8sclient.UnmarshalClusterSnapshot([]byte(`{
+		"nodes": [],
+		"workloads": [null]
+	}`))
+	if err != nil {
+		t.Fatalf("UnmarshalClusterSnapshot(workloads:[null]) failed: %v", err)
+	}
+	if len(nullOnlySnap.Workloads) != 0 {
+		t.Fatalf("expected null workload entry skipped during unmarshal, got %d workloads", len(nullOnlySnap.Workloads))
+	}
+	starv := ComputeStarvationSummary(nullOnlySnap, 100, 200)
+	if starv == nil || starv.UnadmittedCount != 0 || starv.MaxUnadmittedWaitSec != 0 {
+		t.Fatalf("ComputeStarvationSummary(workloads:[null]) = %+v, want UnadmittedCount=0 MaxUnadmittedWaitSec=0", starv)
+	}
+	if exactWait := ComputeExactWorkloadWaitTimes(nullOnlySnap, 100, 200); exactWait != nil {
+		t.Fatalf("ComputeExactWorkloadWaitTimes(workloads:[null]) = %+v, want nil", exactWait)
+	}
+
+	mixedSnap, err := k8sclient.UnmarshalClusterSnapshot([]byte(`{
+		"nodes": [],
+		"workloads": [
+			null,
+			{
+				"metadata": {
+					"name": "wl-pending",
+					"namespace": "ai-lab",
+					"creationTimestamp": "1970-01-01T00:02:30Z"
+				}
+			},
+			null
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("UnmarshalClusterSnapshot(mixed null workloads) failed: %v", err)
+	}
+	mixedStarv := ComputeStarvationSummary(mixedSnap, 100, 200)
+	if mixedStarv == nil || mixedStarv.UnadmittedCount != 1 || math.Abs(mixedStarv.MaxUnadmittedWaitSec-50.0) > 1e-6 {
+		t.Fatalf("ComputeStarvationSummary(mixed null workloads) = %+v, want UnadmittedCount=1 MaxUnadmittedWaitSec=50", mixedStarv)
+	}
+}

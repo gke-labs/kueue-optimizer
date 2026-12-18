@@ -33,10 +33,46 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
+// NodeSystemInfoPatch mirrors corev1.NodeSystemInfo's string fields with omitempty tags
+// so RFC 7396 JSON merge-patches never emit empty strings that clobber live Node fields.
+type NodeSystemInfoPatch struct {
+	MachineID               string `json:"machineID,omitempty"`
+	SystemUUID              string `json:"systemUUID,omitempty"`
+	BootID                  string `json:"bootID,omitempty"`
+	KernelVersion           string `json:"kernelVersion,omitempty"`
+	OSImage                 string `json:"osImage,omitempty"`
+	ContainerRuntimeVersion string `json:"containerRuntimeVersion,omitempty"`
+	KubeletVersion          string `json:"kubeletVersion,omitempty"`
+	KubeProxyVersion        string `json:"kubeProxyVersion,omitempty"`
+	OperatingSystem         string `json:"operatingSystem,omitempty"`
+	Architecture            string `json:"architecture,omitempty"`
+}
+
+// NewNodeSystemInfoPatch converts info into a NodeSystemInfoPatch, returning nil when all
+// 10 string fields are empty so callers using json:"nodeInfo,omitempty" omit nodeInfo entirely.
+func NewNodeSystemInfoPatch(info corev1.NodeSystemInfo) *NodeSystemInfoPatch {
+	p := NodeSystemInfoPatch{
+		MachineID:               info.MachineID,
+		SystemUUID:              info.SystemUUID,
+		BootID:                  info.BootID,
+		KernelVersion:           info.KernelVersion,
+		OSImage:                 info.OSImage,
+		ContainerRuntimeVersion: info.ContainerRuntimeVersion,
+		KubeletVersion:          info.KubeletVersion,
+		KubeProxyVersion:        info.KubeProxyVersion,
+		OperatingSystem:         info.OperatingSystem,
+		Architecture:            info.Architecture,
+	}
+	if p == (NodeSystemInfoPatch{}) {
+		return nil
+	}
+	return &p
+}
+
 type nodeStatusMergePatchBody struct {
 	Allocatable map[corev1.ResourceName]*resource.Quantity `json:"allocatable"`
 	Capacity    map[corev1.ResourceName]*resource.Quantity `json:"capacity"`
-	NodeInfo    corev1.NodeSystemInfo                      `json:"nodeInfo"`
+	NodeInfo    *NodeSystemInfoPatch                       `json:"nodeInfo,omitempty"`
 	Phase       corev1.NodePhase                           `json:"phase"`
 	Conditions  []corev1.NodeCondition                     `json:"conditions"`
 }
@@ -57,14 +93,9 @@ func (c *ChamberClient) SyncKWOKNodes(
 	if timeout <= 0 {
 		timeout = 180 * time.Second
 	}
-	baseCtx := ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
+	baseCtx := ensureContext(ctx)
 
-	listCtx, listCancel := c.withDefaultTimeout(baseCtx)
-	existingList, err := c.clientset.CoreV1().Nodes().List(listCtx, metav1.ListOptions{})
-	listCancel()
+	existingList, err := c.clientset.CoreV1().Nodes().List(baseCtx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("list existing KWOK nodes before sync: %w", err)
 	}
@@ -102,7 +133,7 @@ func (c *ChamberClient) SyncKWOKNodes(
 		sortedUnhealthy := schema.SortedKeys(unhealthyT0)
 		errStamp := schema.RunBounded(baseCtx, sortedUnhealthy, defaultChamberParallelWorkers, func(patchCtx context.Context, uName string) error {
 			statusPatch := buildT0NotReadyStatusPatch(nodesByName[uName], existingByName[uName], now)
-			nodePath, pErr := BuildAPIPath(NodesV1GVR, false, "", uName, "")
+			nodePath, pErr := buildAPIPath(NodesV1GVR, false, "", uName, "")
 			if pErr != nil {
 				return pErr
 			}
@@ -111,9 +142,7 @@ func (c *ChamberClient) SyncKWOKNodes(
 			if mErr != nil {
 				return fmt.Errorf("marshal status merge patch %s: %w", statusPath, mErr)
 			}
-			rpcCtx, cancel := c.withDefaultTimeout(patchCtx)
-			defer cancel()
-			_, err := c.clientset.CoreV1().Nodes().Patch(rpcCtx, uName, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
+			_, err := c.clientset.CoreV1().Nodes().Patch(patchCtx, uName, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
 			return c.wrapDynamicError("MERGE PATCH", statusPath, err, statusPatch)
 		})
 		if errStamp != nil {
@@ -156,13 +185,11 @@ func (c *ChamberClient) SyncKWOKNodes(
 					}
 					delBatchCtx, delBatchCancel := context.WithDeadline(baseCtx, deadline)
 					errDel := schema.RunBounded(delBatchCtx, staleNames, defaultChamberParallelWorkers, func(delCtx context.Context, name string) error {
-						rpcCtx, rpcCancel := c.withDefaultTimeout(delCtx)
-						defer rpcCancel()
-						dErr := c.clientset.CoreV1().Nodes().Delete(rpcCtx, name, metav1.DeleteOptions{})
+						dErr := c.clientset.CoreV1().Nodes().Delete(delCtx, name, metav1.DeleteOptions{})
 						if apierrors.IsNotFound(dErr) {
 							return nil
 						}
-						nodePath, _ := BuildAPIPath(NodesV1GVR, false, "", name, "")
+						nodePath, _ := buildAPIPath(NodesV1GVR, false, "", name, "")
 						return c.wrapDynamicError("DELETE", nodePath, dErr, nil)
 					})
 					delBatchCancel()
@@ -309,7 +336,7 @@ func buildT0NotReadyStatusPatch(targetNode, existingNode *corev1.Node, now metav
 		Status: nodeStatusMergePatchBody{
 			Allocatable: buildResourceMergePatch(expAlloc, exAlloc),
 			Capacity:    buildResourceMergePatch(expCap, exCap),
-			NodeInfo:    targetNode.Status.NodeInfo,
+			NodeInfo:    NewNodeSystemInfoPatch(targetNode.Status.NodeInfo),
 			Phase:       corev1.NodeRunning,
 			Conditions: []corev1.NodeCondition{
 				{

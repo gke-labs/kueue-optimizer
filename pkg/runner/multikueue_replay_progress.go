@@ -201,25 +201,6 @@ type detailedWorkloadPoll struct {
 	RawWorkloads    []*kueuev1beta2.Workload
 }
 
-func mkListWorkloadsNoRetry(ctx context.Context, client *k8sclient.ChamberClient, ns string) (*kueuev1beta2.WorkloadList, error) {
-	if client == nil || client.Kueue() == nil {
-		return nil, fmt.Errorf("chamber kueue client is nil")
-	}
-	kueueAPI := client.Kueue().KueueV1beta2()
-	if rc := kueueAPI.RESTClient(); rc != nil {
-		out := &kueuev1beta2.WorkloadList{}
-		req := rc.Get()
-		if ns != "" {
-			req = req.Namespace(ns)
-		}
-		if err := req.Resource("workloads").VersionedParams(&metav1.ListOptions{}, metav1.ParameterCodec).MaxRetries(0).Do(ctx).Into(out); err != nil {
-			return nil, err
-		}
-		return out, nil
-	}
-	return kueueAPI.Workloads(ns).List(ctx, metav1.ListOptions{})
-}
-
 func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, namespaces []string, fastFail bool, timeout time.Duration) (*detailedWorkloadPoll, error) {
 	var (
 		workloads []*kueuev1beta2.Workload
@@ -243,26 +224,17 @@ func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, nam
 		if len(namespaces) == 1 {
 			listNS = namespaces[0]
 		}
-		reqCtx := ctx
-		if reqCtx == nil {
-			reqCtx = context.Background()
-		}
-		var (
-			cancel context.CancelFunc = func() {}
-			wlList *kueuev1beta2.WorkloadList
-		)
+		reqCtx := ensureContext(ctx)
+		cancel := func() {}
 		if fastFail {
 			reqCtx, cancel = k8sclient.WithFastFailTimeout(reqCtx, timeout)
-			wlList, err = mkListWorkloadsNoRetry(reqCtx, client, listNS)
-		} else {
-			if _, hasDeadline := reqCtx.Deadline(); !hasDeadline {
-				reqCtx, cancel = context.WithTimeout(reqCtx, 30*time.Second)
-			}
-			wlList, err = client.Kueue().KueueV1beta2().Workloads(listNS).List(reqCtx, metav1.ListOptions{})
+		} else if timeout > 0 {
+			reqCtx = k8sclient.WithAttemptTimeout(reqCtx, timeout)
 		}
+		wlList, listErr := client.Kueue().KueueV1beta2().Workloads(listNS).List(reqCtx, metav1.ListOptions{})
 		cancel()
-		if err != nil {
-			return nil, err
+		if listErr != nil {
+			return nil, listErr
 		}
 		if wlList != nil {
 			workloads = make([]*kueuev1beta2.Workload, len(wlList.Items))
@@ -304,7 +276,7 @@ func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, nam
 		wk := [2]string{ns, name}
 		res.Present[wk] = true
 
-		finCond := mkLastMetaCondition(wl.Status.Conditions, "Finished")
+		finCond := schema.FindLastMetaCondition(wl.Status.Conditions, "Finished")
 		finTrue := finCond != nil && finCond.Status == metav1.ConditionTrue
 		finSucceeded := finTrue && finCond.Reason == "Succeeded"
 		isDeactivated := schema.IsWorkloadDeactivated(wl)
@@ -522,7 +494,7 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 	}
 	for k, v := range opts.CachedSnapshots {
 		if v != nil {
-			s.health.SetSnapshot(k, mkCloneClusterSnapshot(v))
+			s.health.SetSnapshot(k, v.Clone())
 		}
 	}
 	for k, v := range opts.OfflineWorkers {

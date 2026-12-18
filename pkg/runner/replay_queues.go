@@ -50,6 +50,9 @@ func ApplyScenarioQueuesAndWait(
 	prereqAndQueueDocs []runtime.Object,
 	opts ApplyScenarioQueuesOptions,
 ) (time.Time, error) {
+	if client == nil {
+		return time.Time{}, fmt.Errorf("chamber client is nil")
+	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 60 * time.Second
@@ -60,7 +63,7 @@ func ApplyScenarioQueuesAndWait(
 	lqKeys := make(map[[2]string]bool)
 	var nsDocs, otherPrereqDocs, cqLQDocs []runtime.Object
 	for _, d := range prereqAndQueueDocs {
-		if isNilRuntimeObject(d) {
+		if schema.IsNilRuntimeObject(d) {
 			continue
 		}
 		kind := runtimeObjectKind(d)
@@ -86,10 +89,10 @@ func ApplyScenarioQueuesAndWait(
 		}
 	}
 
-	if err := client.ApplyObjectsParallel(ctx, nsDocs, 16, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, client, nsDocs, 16, ""); err != nil {
 		return time.Time{}, err
 	}
-	if err := client.ApplyObjectsParallel(ctx, otherPrereqDocs, 16, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, client, otherPrereqDocs, 16, ""); err != nil {
 		return time.Time{}, err
 	}
 
@@ -207,19 +210,21 @@ func ApplyScenarioQueuesAndWait(
 		}
 	}
 
-	if err := client.ApplyObjectsParallel(ctx, cqLQDocs, 16, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, client, cqLQDocs, 16, ""); err != nil {
 		return t0PodsStarted, err
 	}
 	if len(cqNames) == 0 && len(lqKeys) == 0 {
 		return t0PodsStarted, nil
 	}
-
-	baseCtx := ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
+	if client.Kueue() == nil {
+		return t0PodsStarted, fmt.Errorf("chamber kueue client is nil")
 	}
+
+	baseCtx := ensureContext(ctx)
 	waitStart := time.Now()
 	deadline := waitStart.Add(timeout)
+	deadlineCtx, deadlineCancel := context.WithDeadline(baseCtx, deadline)
+	defer deadlineCancel()
 	for time.Now().Before(deadline) {
 		if baseCtx.Err() != nil {
 			return t0PodsStarted, baseCtx.Err()
@@ -228,15 +233,13 @@ func ApplyScenarioQueuesAndWait(
 		if rem <= 0 {
 			break
 		}
-		reqTimeout := min(rem, defaultRunnerClientTimeout)
-		reqCtx, cancel := context.WithTimeout(baseCtx, reqTimeout)
+		reqCtx := k8sclient.WithAttemptTimeout(deadlineCtx, min(rem, maxRunnerPollAttemptTimeout))
 		cqList, cqErr := client.Kueue().KueueV1beta2().ClusterQueues().List(reqCtx, metav1.ListOptions{})
 		var lqList *kueuev1beta2.LocalQueueList
 		var lqErr error
 		if cqErr == nil {
 			lqList, lqErr = client.Kueue().KueueV1beta2().LocalQueues(metav1.NamespaceAll).List(reqCtx, metav1.ListOptions{})
 		}
-		cancel()
 		if cqErr == nil && lqErr == nil && cqList != nil && lqList != nil {
 			activeCQs := make(map[string]bool)
 			for i := range cqList.Items {
@@ -291,9 +294,7 @@ func ApplyScenarioQueuesAndWait(
 	}
 
 	var diagParts []string
-	cqDiagCtx, cqDiagCancel := withDefaultClientTimeout(ctx)
-	cqList, cqDiagErr := client.Kueue().KueueV1beta2().ClusterQueues().List(cqDiagCtx, metav1.ListOptions{})
-	cqDiagCancel()
+	cqList, cqDiagErr := client.Kueue().KueueV1beta2().ClusterQueues().List(baseCtx, metav1.ListOptions{})
 	if cqDiagErr == nil && cqList != nil {
 		cqByN := make(map[string]*kueuev1beta2.ClusterQueue, len(cqList.Items))
 		for i := range cqList.Items {
@@ -309,9 +310,7 @@ func ApplyScenarioQueuesAndWait(
 			}
 		}
 	}
-	acDiagCtx, acDiagCancel := withDefaultClientTimeout(ctx)
-	acList, acDiagErr := client.Kueue().KueueV1beta2().AdmissionChecks().List(acDiagCtx, metav1.ListOptions{})
-	acDiagCancel()
+	acList, acDiagErr := client.Kueue().KueueV1beta2().AdmissionChecks().List(baseCtx, metav1.ListOptions{})
 	if acDiagErr == nil && acList != nil {
 		for i := range acList.Items {
 			acIt := &acList.Items[i]
@@ -364,6 +363,9 @@ func CleanupScenarioWorkloads(ctx context.Context, mgr *chamber.ChamberManager, 
 	if err != nil {
 		return err
 	}
+	if client == nil {
+		return fmt.Errorf("chamber client is nil")
+	}
 	var cleanupNS []string
 	seenNS := make(map[string]bool)
 	for _, ns := range bundle.WorkloadNamespaces {
@@ -377,23 +379,23 @@ func CleanupScenarioWorkloads(ctx context.Context, mgr *chamber.ChamberManager, 
 		}
 	}
 	var discoveredNS []string
-	nsCtx, nsCancel := withDefaultClientTimeout(ctx)
-	nsList, listErr := client.Clientset().CoreV1().Namespaces().List(nsCtx, metav1.ListOptions{})
-	nsCancel()
-	if listErr == nil && nsList != nil {
-		for i := range nsList.Items {
-			rawNS := nsList.Items[i].Name
-			if rawNS == "" || (schema.SystemNamespaces[rawNS] && rawNS != "default") {
-				continue
-			}
-			valid, vErr := schema.ValidateDNSLabel(rawNS, "live workload namespace")
-			if vErr != nil {
-				continue
-			}
-			discoveredNS = append(discoveredNS, valid)
-			if !seenNS[valid] {
-				seenNS[valid] = true
-				cleanupNS = append(cleanupNS, valid)
+	if client.Clientset() != nil {
+		nsList, listErr := client.Clientset().CoreV1().Namespaces().List(ensureContext(ctx), metav1.ListOptions{})
+		if listErr == nil && nsList != nil {
+			for i := range nsList.Items {
+				rawNS := nsList.Items[i].Name
+				if rawNS == "" || (schema.SystemNamespaces[rawNS] && rawNS != "default") {
+					continue
+				}
+				valid, vErr := schema.ValidateDNSLabel(rawNS, "live workload namespace")
+				if vErr != nil {
+					continue
+				}
+				discoveredNS = append(discoveredNS, valid)
+				if !seenNS[valid] {
+					seenNS[valid] = true
+					cleanupNS = append(cleanupNS, valid)
+				}
 			}
 		}
 	}

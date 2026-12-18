@@ -68,9 +68,12 @@ func TestMockAdmissionCheckExtensionAndOfflineKustomize(t *testing.T) {
 	}
 
 	// Render host manifests and verify security/wiring invariants.
-	rendered := RenderExtensionHostManifests(ext, map[string]string{
+	rendered, err := RenderExtensionHostManifests(ext, map[string]string{
 		origImg: "localhost:30500/mock:dev",
 	})
+	if err != nil {
+		t.Fatalf("RenderExtensionHostManifests: %v", err)
+	}
 	foundDep := false
 	for _, d := range rendered {
 		if d.GetKind() != "Deployment" {
@@ -264,5 +267,32 @@ spec:
 	}
 	if strings.Contains(bootYAML, "__KWOK_CA_BUNDLE__") {
 		t.Errorf("expected placeholder substituted in bootstrap YAML")
+	}
+}
+
+func TestRenderExtensionHostManifestsMalformedDeploymentError(t *testing.T) {
+	if docs, err := RenderExtensionHostManifests(nil, nil); err != nil || docs != nil {
+		t.Fatalf("RenderExtensionHostManifests(nil) = (%v, %v), want (nil, nil)", docs, err)
+	}
+
+	ext := &ChamberExtension{
+		Name: "broken-ext",
+		HostDocs: []*unstructured.Unstructured{
+			{Object: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": "bad-ctrl"},
+				"spec": map[string]any{
+					"replicas": "not-an-integer",
+				},
+			}},
+		},
+	}
+	rendered, err := RenderExtensionHostManifests(ext, nil)
+	if err == nil {
+		t.Fatalf("expected RenderExtensionHostManifests to fail on malformed Deployment, got %d rendered docs", len(rendered))
+	}
+	if !strings.Contains(err.Error(), "broken-ext") || !strings.Contains(err.Error(), "bad-ctrl") {
+		t.Errorf("expected error mentioning extension and Deployment name, got: %v", err)
 	}
 }

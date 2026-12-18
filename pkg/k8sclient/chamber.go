@@ -22,6 +22,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,6 +46,7 @@ const (
 	chamberClientBurst             = 1000
 	defaultChamberFieldManager     = "kueue-optimizer-runner"
 	defaultChamberRequestTimeout   = 30 * time.Second
+	defaultFastFailTimeout         = 15 * time.Second
 	defaultChamberRetryAttempts    = 6
 	defaultChamberRetryBaseDelay   = 250 * time.Millisecond
 	defaultChamberReconnectDelay   = 150 * time.Millisecond
@@ -55,6 +57,7 @@ const (
 )
 
 type fastFailContextKey struct{}
+type attemptTimeoutContextKey struct{}
 
 // WithFastFail returns a derived context instructing ChamberClient's transport wrapper
 // to execute at most one attempt without invoking reconnectFn and with req.Close=true.
@@ -66,14 +69,27 @@ func WithFastFail(ctx context.Context) context.Context {
 	return context.WithValue(ctx, fastFailContextKey{}, true)
 }
 
-// WithFastFailTimeout wraps ctx with WithFastFail and, when timeout > 0, context.WithTimeout.
-// If ctx is nil, context.Background() is used.
-func WithFastFailTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	ffCtx := WithFastFail(ctx)
-	if timeout > 0 {
-		return context.WithTimeout(ffCtx, timeout)
+// WithAttemptTimeout returns a derived context overriding the per-attempt timeout enforced
+// by ChamberClient's transport wrapper for non-watch requests.
+// If ctx is nil, context.Background() is used. Non-positive timeouts are ignored.
+func WithAttemptTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return ffCtx, func() {}
+	if timeout <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, attemptTimeoutContextKey{}, timeout)
+}
+
+// WithFastFailTimeout wraps ctx with WithFastFail, WithAttemptTimeout, and context.WithTimeout.
+// When timeout <= 0, defaultFastFailTimeout (15s) is used. If ctx is nil, context.Background() is used.
+func WithFastFailTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		timeout = defaultFastFailTimeout
+	}
+	ffCtx := WithAttemptTimeout(WithFastFail(ctx), timeout)
+	return context.WithTimeout(ffCtx, timeout)
 }
 
 func isFastFail(ctx context.Context) bool {
@@ -82,6 +98,18 @@ func isFastFail(ctx context.Context) bool {
 	}
 	v, _ := ctx.Value(fastFailContextKey{}).(bool)
 	return v
+}
+
+func attemptTimeoutFromContext(ctx context.Context, fastFail bool) time.Duration {
+	if ctx != nil {
+		if d, ok := ctx.Value(attemptTimeoutContextKey{}).(time.Duration); ok && d > 0 {
+			return d
+		}
+	}
+	if fastFail {
+		return defaultFastFailTimeout
+	}
+	return defaultChamberRequestTimeout
 }
 
 // APIError represents a non-2xx HTTP response from the virtual chamber kube-apiserver.
@@ -149,46 +177,93 @@ func wrapLastReconnectError(err, lastReconnectErr error) error {
 	return fmt.Errorf("%w (last reconnect error: %w)", err, lastReconnectErr)
 }
 
+var closedNetworkConnPattern = regexp.MustCompile(`(?i)use of closed network connection`)
+
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	cancel   context.CancelFunc
+	once     sync.Once
+	closeErr error
+}
+
+func (c *cancelOnCloseReadCloser) Close() error {
+	c.once.Do(func() {
+		if c.ReadCloser != nil {
+			c.closeErr = c.ReadCloser.Close()
+		}
+		if c.cancel != nil {
+			c.cancel()
+		}
+	})
+	return c.closeErr
+}
+
+// neutralizeOuterRetryError prevents client-go's rest.Request outer retry loop from retrying
+// GET transport errors after ChamberClient's own retry/fast-fail policy has already decided
+// the final outcome. It strips the exact sentinel/substring checks performed by
+// apimachinery/pkg/util/net while keeping error text human-readable.
+func neutralizeOuterRetryError(method string, err error) error {
+	if err == nil || !strings.EqualFold(method, http.MethodGet) {
+		return err
+	}
+	if !utilnet.IsProbableEOF(err) && !utilnet.IsConnectionReset(err) && !utilnet.IsHTTP2ConnectionLost(err) {
+		return err
+	}
+	msg := err.Error()
+	msg = strings.ReplaceAll(msg, "connection reset by peer", "peer connection reset")
+	msg = closedNetworkConnPattern.ReplaceAllString(msg, "closed network socket")
+	msg = strings.ReplaceAll(msg, "http2: server sent GOAWAY and closed the connection", "http2 server GOAWAY closed connection")
+	msg = strings.ReplaceAll(msg, "http: can't write HTTP request on broken connection", "broken HTTP connection")
+	msg = strings.ReplaceAll(msg, "http2: client connection lost", "http2 connection lost")
+	return fmt.Errorf("%s", msg)
+}
+
 func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	ctx := req.Context()
-	fastFail := isFastFail(ctx)
+	parentCtx := req.Context()
+	fastFail := isFastFail(parentCtx)
 	// Watch streams are managed by client-go's Reflector; only trigger reconnect on initial dial error.
 	if req.URL != nil && req.URL.Query().Get("watch") == "true" {
 		resp, err := rt.base.RoundTrip(req)
-		if err != nil && ctx.Err() == nil {
+		if err != nil && parentCtx.Err() == nil {
 			rt.closeIdle()
 			if !fastFail && rt.client != nil && !rt.client.closed.Load() && rt.client.reconnectFn != nil {
-				_ = rt.client.triggerReconnect(ctx)
+				_ = rt.client.triggerReconnect(parentCtx)
 			}
 		}
 		return resp, err
 	}
 
 	canReplayBody := req.Body == nil || req.GetBody != nil
-	canRetryAfterSend := strings.ToUpper(req.Method) != http.MethodPost
+	canRetryAfterSend := !strings.EqualFold(req.Method, http.MethodPost)
 	maxAttempts := defaultChamberRetryAttempts
 	if fastFail || !canReplayBody {
 		maxAttempts = 1
 	}
+	attemptTimeout := attemptTimeoutFromContext(parentCtx, fastFail)
 
 	var lastErr error
 	var lastReconnectErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if ctx.Err() != nil {
-			return nil, wrapLastReconnectError(ctx.Err(), lastReconnectErr)
+		if parentCtx.Err() != nil {
+			return nil, wrapLastReconnectError(parentCtx.Err(), neutralizeOuterRetryError(req.Method, lastReconnectErr))
 		}
-		attemptReq := req
-		if attempt > 0 {
-			attemptReq = req.Clone(ctx)
-			if req.Body != nil {
-				bodyCopy, err := req.GetBody()
-				if err != nil {
-					return nil, wrapLastReconnectError(err, lastReconnectErr)
-				}
-				attemptReq.Body = bodyCopy
+		var bodyCopy io.ReadCloser
+		if attempt > 0 && req.Body != nil {
+			var getBodyErr error
+			bodyCopy, getBodyErr = req.GetBody()
+			if getBodyErr != nil {
+				return nil, wrapLastReconnectError(
+					neutralizeOuterRetryError(req.Method, getBodyErr),
+					neutralizeOuterRetryError(req.Method, lastReconnectErr),
+				)
 			}
-		} else if fastFail {
-			attemptReq = req.Clone(ctx)
+		}
+		attemptCtx, cancel := context.WithTimeout(parentCtx, attemptTimeout)
+		attemptReq := req.Clone(attemptCtx)
+		if bodyCopy != nil {
+			attemptReq.Body = bodyCopy
+		}
+		if fastFail {
 			attemptReq.Close = true
 		}
 
@@ -197,42 +272,68 @@ func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 			if attempt < maxAttempts-1 {
 				if resp.StatusCode == http.StatusTooManyRequests {
 					delay := computeRetryAfterDelay(resp.Header.Get("Retry-After"), attempt, rt.client.baseRetryDelay())
-					_, _ = io.Copy(io.Discard, resp.Body)
-					_ = resp.Body.Close()
-					if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
-						return nil, wrapLastReconnectError(sleepErr, lastReconnectErr)
+					if resp.Body != nil {
+						_, _ = io.Copy(io.Discard, resp.Body)
+						_ = resp.Body.Close()
+					}
+					cancel()
+					if sleepErr := schema.SleepContext(parentCtx, delay); sleepErr != nil {
+						return nil, wrapLastReconnectError(sleepErr, neutralizeOuterRetryError(req.Method, lastReconnectErr))
 					}
 					continue
 				}
 				if isTransientServerStatus(resp.StatusCode) && canRetryAfterSend {
 					delay := min(maxTransientStatusBackoffDelay, rt.client.baseRetryDelay()*time.Duration(attempt+1))
-					_, _ = io.Copy(io.Discard, resp.Body)
-					_ = resp.Body.Close()
-					if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
-						return nil, wrapLastReconnectError(sleepErr, lastReconnectErr)
+					if resp.Body != nil {
+						_, _ = io.Copy(io.Discard, resp.Body)
+						_ = resp.Body.Close()
+					}
+					cancel()
+					if sleepErr := schema.SleepContext(parentCtx, delay); sleepErr != nil {
+						return nil, wrapLastReconnectError(sleepErr, neutralizeOuterRetryError(req.Method, lastReconnectErr))
 					}
 					continue
 				}
 			}
+			// Final response: strip Retry-After on 429/5xx so client-go's rest.Request.checkWait
+			// never layers an outer retry loop on top of ChamberClient's own retry policy.
+			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+				if resp.Header != nil {
+					resp.Header = resp.Header.Clone()
+					resp.Header.Del("Retry-After")
+				}
+			}
+			if resp.Body == nil {
+				cancel()
+			} else {
+				resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancel}
+			}
 			return resp, nil
 		}
 
+		cancel()
 		lastErr = err
 		rt.closeIdle()
-		if attempt >= maxAttempts-1 || ctx.Err() != nil || (!canRetryAfterSend && !isConnRefusedError(err)) {
-			return nil, wrapLastReconnectError(err, lastReconnectErr)
+		if attempt >= maxAttempts-1 || parentCtx.Err() != nil || (!canRetryAfterSend && !isConnRefusedError(err)) {
+			return nil, wrapLastReconnectError(
+				neutralizeOuterRetryError(req.Method, err),
+				neutralizeOuterRetryError(req.Method, lastReconnectErr),
+			)
 		}
 		if !fastFail && rt.client != nil && !rt.client.closed.Load() && rt.client.reconnectFn != nil {
-			if rErr := rt.client.triggerReconnect(ctx); rErr != nil {
+			if rErr := rt.client.triggerReconnect(parentCtx); rErr != nil {
 				lastReconnectErr = rErr
 			}
 		}
 		delay := min(maxTransportBackoffDelay, rt.client.baseReconnectDelay()*time.Duration(attempt+1))
-		if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
-			return nil, wrapLastReconnectError(sleepErr, lastReconnectErr)
+		if sleepErr := schema.SleepContext(parentCtx, delay); sleepErr != nil {
+			return nil, wrapLastReconnectError(sleepErr, neutralizeOuterRetryError(req.Method, lastReconnectErr))
 		}
 	}
-	return nil, wrapLastReconnectError(lastErr, lastReconnectErr)
+	return nil, wrapLastReconnectError(
+		neutralizeOuterRetryError(req.Method, lastErr),
+		neutralizeOuterRetryError(req.Method, lastReconnectErr),
+	)
 }
 
 func (rt *reconnectRoundTripper) WrappedRoundTripper() http.RoundTripper {

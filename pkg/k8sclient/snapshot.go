@@ -135,60 +135,200 @@ type ClusterSnapshot struct {
 	Workloads                []kueuev1beta2.Workload `json:"workloads"`
 	PriorityClasses          map[string]int32        `json:"priorityClasses,omitempty"`
 	NodeCapacityTimeline     []NodeCapacityPoint     `json:"nodeCapacityTimeline,omitempty"`
+	SnapshotIsStale          bool                    `json:"snapshotIsStale,omitempty"`
 	LegacyPriorityClassNames map[[2]string]string    `json:"-"`
 }
 
-// UnmarshalJSON decodes a ClusterSnapshot, populating LegacyPriorityClassNames from any
-// legacy v1beta1 spec.priorityClassName fields on raw workload objects and skipping null or
-// malformed-epoch entries in nodeCapacityTimeline.
+// Clone returns a deep copy of s, or nil when s is nil.
+func (s *ClusterSnapshot) Clone() *ClusterSnapshot {
+	if s == nil {
+		return nil
+	}
+	out := &ClusterSnapshot{
+		CapturedAtEpoch:          s.CapturedAtEpoch,
+		PriorityClasses:          maps.Clone(s.PriorityClasses),
+		SnapshotIsStale:          s.SnapshotIsStale,
+		LegacyPriorityClassNames: maps.Clone(s.LegacyPriorityClassNames),
+	}
+	if s.Nodes != nil {
+		out.Nodes = make([]corev1.Node, len(s.Nodes))
+		for i := range s.Nodes {
+			s.Nodes[i].DeepCopyInto(&out.Nodes[i])
+		}
+	}
+	if s.Pods != nil {
+		out.Pods = make([]corev1.Pod, len(s.Pods))
+		for i := range s.Pods {
+			s.Pods[i].DeepCopyInto(&out.Pods[i])
+		}
+	}
+	if s.Workloads != nil {
+		out.Workloads = make([]kueuev1beta2.Workload, len(s.Workloads))
+		for i := range s.Workloads {
+			s.Workloads[i].DeepCopyInto(&out.Workloads[i])
+		}
+	}
+	if s.NodeCapacityTimeline != nil {
+		out.NodeCapacityTimeline = make([]NodeCapacityPoint, len(s.NodeCapacityTimeline))
+		for i := range s.NodeCapacityTimeline {
+			out.NodeCapacityTimeline[i] = s.NodeCapacityTimeline[i].Clone()
+		}
+	}
+	return out
+}
+
+func injectLegacyPriorityClassName(rawWL []byte, pcName string) ([]byte, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(rawWL, &top); err != nil {
+		return nil, err
+	}
+	var spec map[string]json.RawMessage
+	if rawSpec, ok := top["spec"]; ok && !isJSONNullOrEmpty(rawSpec) {
+		if err := json.Unmarshal(rawSpec, &spec); err != nil {
+			return nil, err
+		}
+	}
+	if spec == nil {
+		spec = make(map[string]json.RawMessage, 1)
+	}
+	encPC, err := json.Marshal(pcName)
+	if err != nil {
+		return nil, err
+	}
+	spec["priorityClassName"] = encPC
+	encSpec, err := json.Marshal(spec)
+	if err != nil {
+		return nil, err
+	}
+	top["spec"] = encSpec
+	return json.Marshal(top)
+}
+
+// MarshalJSON serializes s, emitting legacy v1beta1 spec.priorityClassName on any workload
+// that has a non-empty entry in LegacyPriorityClassNames and nil spec.priorityClassRef so
+// save-and-reload round-trips preserve v1beta1 priority class names.
+func (s ClusterSnapshot) MarshalJSON() ([]byte, error) {
+	type snapshotWire struct {
+		CapturedAtEpoch      float64             `json:"capturedAtEpoch"`
+		Nodes                []corev1.Node       `json:"nodes"`
+		Pods                 []corev1.Pod        `json:"pods"`
+		Workloads            []json.RawMessage   `json:"workloads"`
+		PriorityClasses      map[string]int32    `json:"priorityClasses,omitempty"`
+		NodeCapacityTimeline []NodeCapacityPoint `json:"nodeCapacityTimeline,omitempty"`
+		SnapshotIsStale      bool                `json:"snapshotIsStale,omitempty"`
+	}
+
+	var wireWorkloads []json.RawMessage
+	if s.Workloads != nil {
+		wireWorkloads = make([]json.RawMessage, len(s.Workloads))
+		for i := range s.Workloads {
+			wl := &s.Workloads[i]
+			rawWL, err := json.Marshal(wl)
+			if err != nil {
+				return nil, err
+			}
+			if wl.Spec.PriorityClassRef == nil && len(s.LegacyPriorityClassNames) > 0 {
+				if pcName := strings.TrimSpace(s.LegacyPriorityClassNames[workloadObjectKey(*wl)]); pcName != "" {
+					patched, err := injectLegacyPriorityClassName(rawWL, pcName)
+					if err != nil {
+						return nil, err
+					}
+					rawWL = patched
+				}
+			}
+			wireWorkloads[i] = rawWL
+		}
+	}
+
+	return json.Marshal(snapshotWire{
+		CapturedAtEpoch:      s.CapturedAtEpoch,
+		Nodes:                s.Nodes,
+		Pods:                 s.Pods,
+		Workloads:            wireWorkloads,
+		PriorityClasses:      s.PriorityClasses,
+		NodeCapacityTimeline: s.NodeCapacityTimeline,
+		SnapshotIsStale:      s.SnapshotIsStale,
+	})
+}
+
+func decodeSliceGracefully[T any](rawItems []json.RawMessage) []T {
+	if rawItems == nil {
+		return nil
+	}
+	out := make([]T, 0, len(rawItems))
+	for _, raw := range rawItems {
+		if isJSONNullOrEmpty(raw) {
+			continue
+		}
+		var item T
+		if json.Unmarshal(raw, &item) == nil {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// UnmarshalJSON decodes a ClusterSnapshot, accepting numeric or string finite capturedAtEpoch,
+// float-encoded integer priorityClasses, skipping null/malformed elements in nodes/pods/workloads
+// and nodeCapacityTimeline, and populating LegacyPriorityClassNames and SnapshotIsStale.
 func (s *ClusterSnapshot) UnmarshalJSON(data []byte) error {
 	if isJSONNullOrEmpty(data) {
 		return nil
 	}
-	type snapshotAlias struct {
-		CapturedAtEpoch      float64                 `json:"capturedAtEpoch"`
-		Nodes                []corev1.Node           `json:"nodes"`
-		Pods                 []corev1.Pod            `json:"pods"`
-		Workloads            []kueuev1beta2.Workload `json:"workloads"`
-		PriorityClasses      map[string]int32        `json:"priorityClasses,omitempty"`
-		NodeCapacityTimeline []json.RawMessage       `json:"nodeCapacityTimeline,omitempty"`
+	var aux struct {
+		CapturedAtEpoch      json.RawMessage   `json:"capturedAtEpoch"`
+		Nodes                []json.RawMessage `json:"nodes"`
+		Pods                 []json.RawMessage `json:"pods"`
+		Workloads            []json.RawMessage `json:"workloads"`
+		PriorityClasses      json.RawMessage   `json:"priorityClasses,omitempty"`
+		NodeCapacityTimeline []json.RawMessage `json:"nodeCapacityTimeline,omitempty"`
+		SnapshotIsStale      bool              `json:"snapshotIsStale,omitempty"`
 	}
-	var aux snapshotAlias
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
 
-	var legacy map[[2]string]string
-	var rawWorkloads struct {
-		Workloads []json.RawMessage `json:"workloads"`
+	var capturedAt float64
+	if !isJSONNullOrEmpty(aux.CapturedAtEpoch) {
+		dec := json.NewDecoder(bytes.NewReader(aux.CapturedAtEpoch))
+		dec.UseNumber()
+		var rawEpoch any
+		if dec.Decode(&rawEpoch) == nil {
+			if f, ok := schema.ParseFloat64(rawEpoch); ok {
+				capturedAt = f
+			}
+		}
 	}
-	if json.Unmarshal(data, &rawWorkloads) == nil && len(rawWorkloads.Workloads) > 0 {
+
+	nodes := decodeSliceGracefully[corev1.Node](aux.Nodes)
+	pods := decodeSliceGracefully[corev1.Pod](aux.Pods)
+
+	var workloads []kueuev1beta2.Workload
+	var legacy map[[2]string]string
+	if aux.Workloads != nil {
+		workloads = make([]kueuev1beta2.Workload, 0, len(aux.Workloads))
 		type legacyWorkloadProbe struct {
-			Metadata struct {
-				Name      string `json:"name"`
-				Namespace string `json:"namespace"`
-			} `json:"metadata"`
 			Spec struct {
 				PriorityClassName string `json:"priorityClassName"`
 			} `json:"spec"`
 		}
-		for _, rw := range rawWorkloads.Workloads {
+		for _, rw := range aux.Workloads {
 			if isJSONNullOrEmpty(rw) {
 				continue
 			}
-			var probe legacyWorkloadProbe
-			if json.Unmarshal(rw, &probe) != nil {
+			var wl kueuev1beta2.Workload
+			if json.Unmarshal(rw, &wl) != nil {
 				continue
 			}
-			if pcName := strings.TrimSpace(probe.Spec.PriorityClassName); pcName != "" {
-				if legacy == nil {
-					legacy = make(map[[2]string]string)
+			workloads = append(workloads, wl)
+			var probe legacyWorkloadProbe
+			if json.Unmarshal(rw, &probe) == nil {
+				if pcName := strings.TrimSpace(probe.Spec.PriorityClassName); pcName != "" {
+					if legacy == nil {
+						legacy = make(map[[2]string]string)
+					}
+					legacy[workloadObjectKey(wl)] = pcName
 				}
-				ns := probe.Metadata.Namespace
-				if ns == "" {
-					ns = schema.DefaultNamespace
-				}
-				legacy[[2]string{ns, probe.Metadata.Name}] = pcName
 			}
 		}
 	}
@@ -210,18 +350,28 @@ func (s *ClusterSnapshot) UnmarshalJSON(data []byte) error {
 		}
 	}
 
-	priorityClasses := aux.PriorityClasses
-	if priorityClasses == nil {
-		priorityClasses = make(map[string]int32)
+	priorityClasses := make(map[string]int32)
+	if !isJSONNullOrEmpty(aux.PriorityClasses) {
+		dec := json.NewDecoder(bytes.NewReader(aux.PriorityClasses))
+		dec.UseNumber()
+		var rawPCs map[string]any
+		if dec.Decode(&rawPCs) == nil {
+			for k, v := range rawPCs {
+				if n, ok := schema.AsInt(v); ok && n >= math.MinInt32 && n <= math.MaxInt32 {
+					priorityClasses[k] = int32(n)
+				}
+			}
+		}
 	}
 
 	*s = ClusterSnapshot{
-		CapturedAtEpoch:          aux.CapturedAtEpoch,
-		Nodes:                    aux.Nodes,
-		Pods:                     aux.Pods,
-		Workloads:                aux.Workloads,
+		CapturedAtEpoch:          capturedAt,
+		Nodes:                    nodes,
+		Pods:                     pods,
+		Workloads:                workloads,
 		PriorityClasses:          priorityClasses,
 		NodeCapacityTimeline:     timeline,
+		SnapshotIsStale:          aux.SnapshotIsStale,
 		LegacyPriorityClassNames: legacy,
 	}
 	return nil
@@ -287,18 +437,19 @@ func (c *ChamberClient) CaptureClusterSaturationSnapshotWithError(
 	if evalEpoch <= 0 {
 		evalEpoch = float64(time.Now().UnixNano()) / 1e9
 	}
-	if timeout <= 0 {
-		if fastFail {
-			timeout = 15 * time.Second
-		} else {
+	var (
+		reqCtx context.Context
+		cancel context.CancelFunc
+	)
+	if fastFail {
+		reqCtx, cancel = WithFastFailTimeout(ctx, timeout)
+	} else {
+		if timeout <= 0 {
 			timeout = defaultChamberRequestTimeout
 		}
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if fastFail {
-		reqCtx = WithFastFail(reqCtx)
-	}
 
 	nodeList, err := c.clientset.CoreV1().Nodes().List(reqCtx, metav1.ListOptions{})
 	if err != nil {
@@ -455,14 +606,6 @@ func workloadObjectKey(w kueuev1beta2.Workload) [2]string {
 }
 
 func isPreGCOwnerNotFound(w kueuev1beta2.Workload) bool {
-	if !schema.HasMetaConditionStatus(w.Status.Conditions, "Finished", metav1.ConditionTrue) {
-		return false
-	}
-	for i := len(w.Status.Conditions) - 1; i >= 0; i-- {
-		cond := w.Status.Conditions[i]
-		if cond.Type == "Finished" {
-			return cond.Status == metav1.ConditionTrue && cond.Reason == "OwnerNotFound"
-		}
-	}
-	return false
+	cond := schema.FindLastMetaCondition(w.Status.Conditions, "Finished")
+	return cond != nil && cond.Status == metav1.ConditionTrue && cond.Reason == "OwnerNotFound"
 }

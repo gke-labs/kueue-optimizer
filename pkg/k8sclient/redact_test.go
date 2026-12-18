@@ -21,6 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func TestRedactTypedSecretsAndSecretLists(t *testing.T) {
@@ -386,5 +387,82 @@ func TestPass9RedactAnnotationsAndFormatAPIErrorGaps(t *testing.T) {
 	// Prefix-wrapped JSON Secret text (valid YAML mapping "bad: {...}") must also fail closed.
 	if out := RedactRawTextForLogging(`bad: {"kind":"Secret","data":{"k":"`+leak+`"}}`, "", false); out != redactedSecretPayload {
 		t.Fatalf("prefix-wrapped Secret text = %q, want %q", out, redactedSecretPayload)
+	}
+}
+
+func TestRedactSliceTypedObjectsAndKindlessStatusAPIError(t *testing.T) {
+	const (
+		typedSecretVal = "SLICE_TYPED_SECRET_AAA"
+		unstrSecretVal = "SLICE_UNSTR_SECRET_BBB"
+		nestedSecVal   = "SLICE_NESTED_SECRET_CCC"
+		statusSecVal   = "KINDLESS_STATUS_SECRET_DDD"
+	)
+
+	typedSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "s-typed", Namespace: "ns1"},
+		Data:       map[string][]byte{"k": []byte(typedSecretVal)},
+		StringData: map[string]string{"pw": typedSecretVal + "_STR"},
+	}
+	unstrSec := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata":   map[string]any{"name": "s-unstr", "namespace": "ns1"},
+			"data":       map[string]any{"k": unstrSecretVal},
+		},
+	}
+	nestedSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "s-nested", Namespace: "ns1"},
+		StringData: map[string]string{"tok": nestedSecVal},
+	}
+	publicCM := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata":   map[string]any{"name": "cm-pub", "namespace": "ns1"},
+			"data":       map[string]any{"pub": "visible-ok"},
+		},
+	}
+
+	mixed := []any{
+		typedSec,
+		unstrSec,
+		map[string]any{"kind": "Secret", "data": map[string]any{"m": "MAP_SECRET_EEE"}},
+		[]any{nestedSec},
+		publicCM,
+	}
+	redacted := RedactObjForLogging(mixed, "", false)
+	rendered := FormatObjAsYAML(redacted)
+	for _, secret := range []string{typedSecretVal, base64.StdEncoding.EncodeToString([]byte(typedSecretVal)), unstrSecretVal, nestedSecVal, "MAP_SECRET_EEE"} {
+		if strings.Contains(rendered, secret) {
+			t.Fatalf("RedactObjForLogging([]any) leaked %q:\n%s", secret, rendered)
+		}
+	}
+	if !strings.Contains(rendered, redactedPlaceholder) || !strings.Contains(rendered, "pub: visible-ok") {
+		t.Fatalf("RedactObjForLogging([]any) unexpected output:\n%s", rendered)
+	}
+	// Verify caller inputs were not mutated.
+	if string(typedSec.Data["k"]) != typedSecretVal || unstrSec.Object["data"].(map[string]any)["k"] != unstrSecretVal {
+		t.Fatal("RedactObjForLogging([]any) mutated caller Secret objects")
+	}
+
+	// FormatAPIError handles Kubernetes Status payloads with empty kind when status=="Failure" and message!="".
+	kindlessSecretStatus := []byte(`{"status":"Failure","reason":"Invalid","message":"bad: {\"kind\":\"Secret\",\"data\":{\"k\":\"` + statusSecVal + `\"}}","details":{"causes":[{"field":"stringData","reason":"FieldValueInvalid","message":"stringData:\n  pw: ` + statusSecVal + `_CAUSE\nbroken: ["}]}}`)
+	formattedSec := FormatAPIError("SSA PATCH", "/api/v1/namespaces/default/secrets/s1", 422, kindlessSecretStatus, nil, nil)
+	if strings.Contains(formattedSec, statusSecVal) {
+		t.Fatalf("FormatAPIError kindless Status leaked secret:\n%s", formattedSec)
+	}
+	for _, want := range []string{"Reason : Invalid", "Message: " + redactedSecretPayload, "[stringData] FieldValueInvalid: " + redactedSecretPayload} {
+		if !strings.Contains(formattedSec, want) {
+			t.Fatalf("FormatAPIError kindless Status missing %q in:\n%s", want, formattedSec)
+		}
+	}
+
+	kindlessBenignStatus := []byte(`{"status":"Failure","reason":"Forbidden","message":"pods \"p1\" is forbidden"}`)
+	formattedBenign := FormatAPIError("GET", "/api/v1/namespaces/default/pods/p1", 403, kindlessBenignStatus, nil, nil)
+	for _, want := range []string{"Reason : Forbidden", `Message: pods "p1" is forbidden`} {
+		if !strings.Contains(formattedBenign, want) {
+			t.Fatalf("FormatAPIError benign kindless Status missing %q in:\n%s", want, formattedBenign)
+		}
 	}
 }

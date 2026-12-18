@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -72,11 +71,7 @@ func nodeStatusResourcePatchFromNode(node *corev1.Node) *NodeStatusResourcePatch
 	}
 	alloc := resourceListToMergePatch(node.Status.Allocatable, nil)
 	capMap := resourceListToMergePatch(node.Status.Capacity, nil)
-	var nodeInfo *corev1.NodeSystemInfo
-	if node.Status.NodeInfo != (corev1.NodeSystemInfo{}) {
-		ni := node.Status.NodeInfo
-		nodeInfo = &ni
-	}
+	nodeInfo := k8sclient.NewNodeSystemInfoPatch(node.Status.NodeInfo)
 	if len(alloc) == 0 && len(capMap) == 0 && nodeInfo == nil {
 		return nil
 	}
@@ -162,22 +157,18 @@ func ExecuteScheduledInfraEvent(
 					deps.LQToCQ[[2]string{ie.Namespace, ie.Name}] = cqRef
 				}
 			} else if ie.ObjectKind == "ClusterQueue" {
-				if cq, decErr := schema.FromUnstructured[kueuev1beta2.ClusterQueue](ie.Manifest); decErr == nil && cq != nil {
-					cRef, flvs := ExtractCQFlavorsAndCohort(cq)
-					if deps.CQToCohort != nil {
-						deps.CQToCohort[ie.Name] = cRef
-					}
-					if deps.CQToFlavors != nil {
-						deps.CQToFlavors[ie.Name] = flvs
-					}
+				cRef, flvs := extractCQFlavorsAndCohortFromUnstructured(ie.Manifest)
+				if deps.CQToCohort != nil {
+					deps.CQToCohort[ie.Name] = cRef
+				}
+				if deps.CQToFlavors != nil {
+					deps.CQToFlavors[ie.Name] = flvs
 				}
 			} else if ie.ObjectKind == "Cohort" && deps.CohortParent != nil {
-				if cohort, decErr := schema.FromUnstructured[kueuev1beta2.Cohort](ie.Manifest); decErr == nil && cohort != nil {
-					if parent := ExtractCohortParent(cohort); parent != "" {
-						deps.CohortParent[ie.Name] = parent
-					} else {
-						delete(deps.CohortParent, ie.Name)
-					}
+				if parent := extractCohortParentFromUnstructured(ie.Manifest); parent != "" {
+					deps.CohortParent[ie.Name] = parent
+				} else {
+					delete(deps.CohortParent, ie.Name)
 				}
 			}
 			if out != nil {
@@ -210,9 +201,7 @@ func ExecuteScheduledInfraEvent(
 		if err != nil {
 			return false, "", err
 		}
-		delCtx, delCancel := withDefaultClientTimeout(ctx)
-		err = client.Clientset().CoreV1().Nodes().Delete(delCtx, ie.Name, metav1.DeleteOptions{})
-		delCancel()
+		err = client.Clientset().CoreV1().Nodes().Delete(ensureContext(ctx), ie.Name, metav1.DeleteOptions{})
 		if err != nil && !k8sclient.IsStatusNotFound(err) {
 			return false, "", fmt.Errorf("Delete Node '%s': %w", ie.Name, err)
 		}
@@ -296,9 +285,8 @@ func ExecuteScheduledInfraEvent(
 	if client == nil || client.Clientset() == nil {
 		return false, "", fmt.Errorf("Get Node '%s': chamber client is nil", ie.Name)
 	}
-	getCtx, getCancel := withDefaultClientTimeout(ctx)
-	liveNode, err := client.Clientset().CoreV1().Nodes().Get(getCtx, ie.Name, metav1.GetOptions{})
-	getCancel()
+	reqCtx := ensureContext(ctx)
+	liveNode, err := client.Clientset().CoreV1().Nodes().Get(reqCtx, ie.Name, metav1.GetOptions{})
 	if k8sclient.IsStatusNotFound(err) {
 		logMissingNodeUpdateSkip(out, ie, wallElapsed)
 		return false, "not_found", nil
@@ -325,11 +313,7 @@ func ExecuteScheduledInfraEvent(
 	if ie.HasExplicitCapacity {
 		allocPatch := resourceListToMergePatch(inNode.Status.Allocatable, liveNode.Status.Allocatable)
 		capPatch := resourceListToMergePatch(inNode.Status.Capacity, liveNode.Status.Capacity)
-		var nodeInfoPatch *corev1.NodeSystemInfo
-		if inNode.Status.NodeInfo != (corev1.NodeSystemInfo{}) {
-			ni := inNode.Status.NodeInfo
-			nodeInfoPatch = &ni
-		}
+		nodeInfoPatch := k8sclient.NewNodeSystemInfoPatch(inNode.Status.NodeInfo)
 		if len(allocPatch) > 0 || len(capPatch) > 0 || nodeInfoPatch != nil {
 			extraStatus = &NodeStatusResourcePatch{
 				Allocatable: allocPatch,
@@ -388,9 +372,7 @@ func ExecuteScheduledInfraEvent(
 		if mErr != nil {
 			return false, fmt.Errorf("Patch Node '%s': %w", ie.Name, mErr)
 		}
-		patchCtx, patchCancel := withDefaultClientTimeout(ctx)
-		_, patchErr := client.Clientset().CoreV1().Nodes().Patch(patchCtx, ie.Name, types.MergePatchType, payload, metav1.PatchOptions{})
-		patchCancel()
+		_, patchErr := client.Clientset().CoreV1().Nodes().Patch(reqCtx, ie.Name, types.MergePatchType, payload, metav1.PatchOptions{})
 		if k8sclient.IsStatusNotFound(patchErr) {
 			logMissingNodeUpdateSkip(out, ie, wallElapsed)
 			return true, nil

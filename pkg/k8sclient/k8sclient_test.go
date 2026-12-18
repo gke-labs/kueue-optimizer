@@ -24,11 +24,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -39,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -105,38 +108,38 @@ func TestResolveGVRAndRESTPathAll36KindsAndFallback(t *testing.T) {
 	}
 
 	for _, tc := range expected36 {
-		gvr, namespaced := ResolveGVR("", tc.kind)
-		wantGroup, wantVersion := ParseAPIVersion(tc.apiVersion)
+		gvr, namespaced := resolveGVR("", tc.kind)
+		wantGroup, wantVersion := parseAPIVersion(tc.apiVersion)
 		if gvr.Group != wantGroup || gvr.Version != wantVersion || gvr.Resource != tc.resource || namespaced != tc.namespaced {
-			t.Errorf("ResolveGVR(\"\", %q) = (%+v, %v), want (%s/%s %s, %v)", tc.kind, gvr, namespaced, wantGroup, wantVersion, tc.resource, tc.namespaced)
+			t.Errorf("resolveGVR(\"\", %q) = (%+v, %v), want (%s/%s %s, %v)", tc.kind, gvr, namespaced, wantGroup, wantVersion, tc.resource, tc.namespaced)
 		}
-		gotPath, err := ResourceRESTPath("", tc.kind, "team-a", "n1")
+		gotPath, err := resourceRESTPath("", tc.kind, "team-a", "n1")
 		if err != nil {
-			t.Fatalf("ResourceRESTPath(%q): %v", tc.kind, err)
+			t.Fatalf("resourceRESTPath(%q): %v", tc.kind, err)
 		}
 		if gotPath != tc.wantPath {
-			t.Errorf("ResourceRESTPath(%q) = %q, want %q", tc.kind, gotPath, tc.wantPath)
+			t.Errorf("resourceRESTPath(%q) = %q, want %q", tc.kind, gotPath, tc.wantPath)
 		}
 	}
 
 	// API version override on known kind.
-	gotOverride, err := ResourceRESTPath("kueue.x-k8s.io/v1beta1", "Workload", "", "w1")
+	gotOverride, err := resourceRESTPath("kueue.x-k8s.io/v1beta1", "Workload", "", "w1")
 	if err != nil || gotOverride != "/apis/kueue.x-k8s.io/v1beta1/namespaces/default/workloads/w1" {
 		t.Fatalf("version override = %q, err=%v", gotOverride, err)
 	}
 
 	// GroupKind collision check: ray.io/v1 Workload must not match kueue's Workload.
-	if _, ok := LookupResourceAPIInfoByGK("ray.io/v1", "Workload"); ok {
-		t.Fatalf("LookupResourceAPIInfoByGK(ray.io/v1, Workload) should not match kueue Workload")
+	if _, ok := lookupResourceAPIInfoByGK("ray.io/v1", "Workload"); ok {
+		t.Fatalf("lookupResourceAPIInfoByGK(ray.io/v1, Workload) should not match kueue Workload")
 	}
-	if info, ok := LookupResourceAPIInfoByGK("kueue.x-k8s.io/v1beta1", "Workload"); !ok || info.Resource != "workloads" {
-		t.Fatalf("LookupResourceAPIInfoByGK(kueue.x-k8s.io/v1beta1, Workload) = (%+v, %v)", info, ok)
+	if info, ok := lookupResourceAPIInfoByGK("kueue.x-k8s.io/v1beta1", "Workload"); !ok || info.Resource != "workloads" {
+		t.Fatalf("lookupResourceAPIInfoByGK(kueue.x-k8s.io/v1beta1, Workload) = (%+v, %v)", info, ok)
 	}
 
-	// URL path escaping in ResourceRESTPath / BuildAPIPath.
-	escapedPath, err := ResourceRESTPath("v1", "Pod", "team/a?x=1", "a/b?c")
+	// URL path escaping in resourceRESTPath / buildAPIPath.
+	escapedPath, err := resourceRESTPath("v1", "Pod", "team/a?x=1", "a/b?c")
 	if err != nil || escapedPath != "/api/v1/namespaces/team%2Fa%3Fx=1/pods/a%2Fb%3Fc" {
-		t.Fatalf("escaped ResourceRESTPath = %q (err=%v)", escapedPath, err)
+		t.Fatalf("escaped resourceRESTPath = %q (err=%v)", escapedPath, err)
 	}
 
 	// English pluralization fallbacks (unknown kinds default to namespaced + default namespace).
@@ -157,17 +160,17 @@ func TestResolveGVRAndRESTPathAll36KindsAndFallback(t *testing.T) {
 		{"Widget", "widgets", "ns1", "/apis/custom.io/v1/namespaces/ns1/widgets/p1"},
 	}
 	for _, fb := range fallbacks {
-		gvr, ns := ResolveGVR("custom.io/v1", fb.kind)
+		gvr, ns := resolveGVR("custom.io/v1", fb.kind)
 		if gvr.Resource != fb.wantRes || !ns {
-			t.Errorf("fallback ResolveGVR(%q) = (%q, %v), want (%q, true)", fb.kind, gvr.Resource, ns, fb.wantRes)
+			t.Errorf("fallback resolveGVR(%q) = (%q, %v), want (%q, true)", fb.kind, gvr.Resource, ns, fb.wantRes)
 		}
-		p, err := ResourceRESTPath("custom.io/v1", fb.kind, fb.ns, "p1")
+		p, err := resourceRESTPath("custom.io/v1", fb.kind, fb.ns, "p1")
 		if err != nil || p != fb.wantPath {
-			t.Errorf("fallback ResourceRESTPath(%q) = %q (err=%v), want %q", fb.kind, p, err, fb.wantPath)
+			t.Errorf("fallback resourceRESTPath(%q) = %q (err=%v), want %q", fb.kind, p, err, fb.wantPath)
 		}
 	}
 
-	if _, err := ResourceRESTPath("v1", "Pod", "default", "  "); err == nil {
+	if _, err := resourceRESTPath("v1", "Pod", "default", "  "); err == nil {
 		t.Error("expected error for empty resource name")
 	}
 }
@@ -534,8 +537,8 @@ users:
 
 	// Healthy parallel apply sends SSA query params cleanly.
 	healthyObjs := []runtime.Object{makeCM("cm-1"), makeCM("cm-2")}
-	if err := c.ApplyObjectsParallel(context.Background(), healthyObjs, 2, "custom-fm"); err != nil {
-		t.Fatalf("ApplyObjectsParallel healthy: %v", err)
+	if err := ApplySliceParallel(context.Background(), c, healthyObjs, 2, "custom-fm"); err != nil {
+		t.Fatalf("ApplySliceParallel healthy: %v", err)
 	}
 	mu.Lock()
 	gotQ := applied["/api/v1/namespaces/ns1/configmaps/cm-1"]
@@ -557,7 +560,7 @@ users:
 
 	// Failing parallel apply fails fast on bad-cm without running unbounded remaining docs.
 	objs := []runtime.Object{makeCM("bad-cm-1"), makeCM("bad-cm-2"), makeCM("cm-3")}
-	err = c.ApplyObjectsParallel(context.Background(), objs, 2, "custom-fm")
+	err = ApplySliceParallel(context.Background(), c, objs, 2, "custom-fm")
 	if err == nil || (!strings.Contains(err.Error(), "bad-cm-1") && !strings.Contains(err.Error(), "bad-cm-2")) {
 		t.Fatalf("expected error for bad CM, got: %v", err)
 	}
@@ -703,5 +706,291 @@ func TestHostClientOperationsWithFakes(t *testing.T) {
 	}, "test-fm")
 	if err == nil || strings.Contains(err.Error(), "TOP_SECRET") || !strings.Contains(err.Error(), "<REDACTED>") {
 		t.Fatalf("SSAApplyDocs secret error redaction failed: %v", err)
+	}
+}
+
+func TestFastFailSingleAttemptNoOuterRetry(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Hijacked EOF on GET must execute exactly 1 attempt for both Clientset and Dynamic.
+	var eofAttempts atomic.Int32
+	eofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		eofAttempts.Add(1)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("ResponseWriter does not implement http.Hijacker")
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("Hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer eofSrv.Close()
+
+	var reconnects atomic.Int32
+	cEOF := newTestChamberClient(t, eofSrv.URL, func(context.Context) error {
+		reconnects.Add(1)
+		return nil
+	})
+	if _, err := cEOF.Clientset().CoreV1().Nodes().List(WithFastFail(ctx), metav1.ListOptions{}); err == nil {
+		t.Fatal("expected hijacked EOF error on Clientset GET")
+	}
+	if got := eofAttempts.Load(); got != 1 || reconnects.Load() != 0 {
+		t.Fatalf("WithFastFail Clientset hijacked EOF: attempts=%d reconnects=%d, want 1 and 0", got, reconnects.Load())
+	}
+
+	eofAttempts.Store(0)
+	if _, err := cEOF.ListUnstructured(WithFastFail(ctx), NodesV1GVR, "", metav1.ListOptions{}); err == nil {
+		t.Fatal("expected hijacked EOF error on Dynamic ListUnstructured")
+	}
+	if got := eofAttempts.Load(); got != 1 || reconnects.Load() != 0 {
+		t.Fatalf("WithFastFail Dynamic hijacked EOF: attempts=%d reconnects=%d, want 1 and 0", got, reconnects.Load())
+	}
+
+	// 2. ECONNRESET on GET must execute exactly 1 attempt for both Clientset and Dynamic.
+	var resetAttempts atomic.Int32
+	resetErr := &net.OpError{
+		Op:  "read",
+		Net: "tcp",
+		Err: &os.SyscallError{Syscall: "read", Err: syscall.ECONNRESET},
+	}
+	cReset, err := NewChamberClientFromConfig(&rest.Config{
+		Host: "http://127.0.0.1:1",
+		WrapTransport: func(http.RoundTripper) http.RoundTripper {
+			return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				resetAttempts.Add(1)
+				return nil, resetErr
+			})
+		},
+	}, func(context.Context) error {
+		reconnects.Add(1)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewChamberClientFromConfig(reset): %v", err)
+	}
+	if _, err := cReset.Clientset().CoreV1().Nodes().List(WithFastFail(ctx), metav1.ListOptions{}); err == nil {
+		t.Fatal("expected ECONNRESET error on Clientset GET")
+	}
+	if got := resetAttempts.Load(); got != 1 || reconnects.Load() != 0 {
+		t.Fatalf("WithFastFail Clientset ECONNRESET: attempts=%d reconnects=%d, want 1 and 0", got, reconnects.Load())
+	}
+
+	resetAttempts.Store(0)
+	if _, err := cReset.ListUnstructured(WithFastFail(ctx), NodesV1GVR, "", metav1.ListOptions{}); err == nil {
+		t.Fatal("expected ECONNRESET error on Dynamic ListUnstructured")
+	}
+	if got := resetAttempts.Load(); got != 1 || reconnects.Load() != 0 {
+		t.Fatalf("WithFastFail Dynamic ECONNRESET: attempts=%d reconnects=%d, want 1 and 0", got, reconnects.Load())
+	}
+
+	// 3. HTTP 429 and 503 with Retry-After: 1 must execute exactly 1 attempt (no client-go outer retry).
+	for _, statusCode := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		var statusAttempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			statusAttempts.Add(1)
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(statusCode)
+			_, _ = fmt.Fprintf(w, `{"apiVersion":"v1","kind":"Status","status":"Failure","message":"busy","code":%d}`, statusCode)
+		}))
+		cStatus := newTestChamberClient(t, srv.URL, nil)
+
+		start := time.Now()
+		if _, err := cStatus.Clientset().CoreV1().Nodes().List(WithFastFail(ctx), metav1.ListOptions{}); err == nil {
+			srv.Close()
+			t.Fatalf("expected HTTP %d error on Clientset GET", statusCode)
+		}
+		if got := statusAttempts.Load(); got != 1 || time.Since(start) > 500*time.Millisecond {
+			srv.Close()
+			t.Fatalf("WithFastFail Clientset HTTP %d Retry-After:1: attempts=%d elapsed=%v, want 1 fast attempt", statusCode, got, time.Since(start))
+		}
+
+		statusAttempts.Store(0)
+		start = time.Now()
+		if _, err := cStatus.ListUnstructured(WithFastFail(ctx), NodesV1GVR, "", metav1.ListOptions{}); err == nil {
+			srv.Close()
+			t.Fatalf("expected HTTP %d error on Dynamic ListUnstructured", statusCode)
+		}
+		if got := statusAttempts.Load(); got != 1 || time.Since(start) > 500*time.Millisecond {
+			srv.Close()
+			t.Fatalf("WithFastFail Dynamic HTTP %d Retry-After:1: attempts=%d elapsed=%v, want 1 fast attempt", statusCode, got, time.Since(start))
+		}
+		srv.Close()
+	}
+
+	// 4. WithFastFailTimeout defaults non-positive timeout to defaultFastFailTimeout (15s)
+	// and attaches fast-fail, attempt timeout, and context deadline.
+	ffDefaultCtx, cancelDefault := WithFastFailTimeout(nil, 0) //nolint:staticcheck // intentionally verify nil parent handling
+	defer cancelDefault()
+	deadline, hasDeadline := ffDefaultCtx.Deadline()
+	if !isFastFail(ffDefaultCtx) || !hasDeadline {
+		t.Fatalf("WithFastFailTimeout(nil, 0): isFastFail=%v hasDeadline=%v", isFastFail(ffDefaultCtx), hasDeadline)
+	}
+	if rem := time.Until(deadline); rem < defaultFastFailTimeout-2*time.Second || rem > defaultFastFailTimeout+time.Second {
+		t.Fatalf("WithFastFailTimeout(nil, 0) remaining=%v, want ~%v", rem, defaultFastFailTimeout)
+	}
+	if got := attemptTimeoutFromContext(ffDefaultCtx, true); got != defaultFastFailTimeout {
+		t.Fatalf("WithFastFailTimeout(nil, 0) attemptTimeout=%v, want %v", got, defaultFastFailTimeout)
+	}
+}
+
+func TestNormalCallSingleRetryOwnershipAndNeutralization(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Persistent hijacked EOF on GET must cap at 6 attempts (not 66 via client-go outer retries).
+	var eofAttempts atomic.Int32
+	var eofReconnects atomic.Int32
+	eofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		eofAttempts.Add(1)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer eofSrv.Close()
+
+	cEOF := newTestChamberClient(t, eofSrv.URL, func(context.Context) error {
+		eofReconnects.Add(1)
+		return nil
+	})
+	_, err := cEOF.Clientset().CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err == nil {
+		t.Fatal("expected error on persistent hijacked EOF")
+	}
+	if got := eofAttempts.Load(); got != defaultChamberRetryAttempts {
+		t.Fatalf("persistent EOF attempts = %d, want %d", got, defaultChamberRetryAttempts)
+	}
+	if got := eofReconnects.Load(); got != defaultChamberRetryAttempts-1 {
+		t.Fatalf("persistent EOF reconnects = %d, want %d", got, defaultChamberRetryAttempts-1)
+	}
+	if utilnet.IsProbableEOF(err) || utilnet.IsConnectionReset(err) || utilnet.IsHTTP2ConnectionLost(err) {
+		t.Fatalf("returned EOF error still triggers client-go outer retry checks: %v", err)
+	}
+
+	// 2. Persistent HTTP 429 with Retry-After: 1 must cap at 6 attempts (not 66).
+	var rlAttempts atomic.Int32
+	rlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rlAttempts.Add(1)
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"TooManyRequests","message":"throttled","code":429}`))
+	}))
+	defer rlSrv.Close()
+
+	cRL := newTestChamberClient(t, rlSrv.URL, nil)
+	if _, err := cRL.Clientset().CoreV1().Nodes().List(ctx, metav1.ListOptions{}); err == nil {
+		t.Fatal("expected error on persistent HTTP 429")
+	}
+	if got := rlAttempts.Load(); got != defaultChamberRetryAttempts {
+		t.Fatalf("persistent 429+Retry-After:1 attempts = %d, want %d", got, defaultChamberRetryAttempts)
+	}
+
+	// 3. Direct verification of neutralizeOuterRetryError across all 5 triggers + EOF sentinels.
+	triggers := []struct {
+		name string
+		err  error
+	}{
+		{"io.EOF", io.EOF},
+		{"io.ErrUnexpectedEOF", io.ErrUnexpectedEOF},
+		{"ECONNRESET", &net.OpError{Op: "read", Net: "tcp", Err: &os.SyscallError{Syscall: "read", Err: syscall.ECONNRESET}}},
+		{"connection reset string", errors.New("read tcp: connection reset by peer")},
+		{"closed network mixed case", errors.New("read tcp: Use Of Closed Network Connection")},
+		{"http2 GOAWAY", errors.New("http2: server sent GOAWAY and closed the connection; LastStreamID=1")},
+		{"broken HTTP conn", errors.New("http: can't write HTTP request on broken connection")},
+		{"http2 client lost", errors.New("http2: client connection lost")},
+	}
+	for _, tc := range triggers {
+		out := neutralizeOuterRetryError(http.MethodGet, tc.err)
+		if out == nil {
+			t.Fatalf("%s: neutralizeOuterRetryError returned nil", tc.name)
+		}
+		if utilnet.IsProbableEOF(out) || utilnet.IsConnectionReset(out) || utilnet.IsHTTP2ConnectionLost(out) {
+			t.Errorf("%s: neutralized error still matches utilnet predicates: %v", tc.name, out)
+		}
+		wrapped := &url.Error{Op: "Get", URL: "http://127.0.0.1/api/v1/nodes", Err: out}
+		if utilnet.IsProbableEOF(wrapped) || utilnet.IsConnectionReset(wrapped) || utilnet.IsHTTP2ConnectionLost(wrapped) {
+			t.Errorf("%s: url.Error-wrapped neutralized error still matches utilnet predicates: %v", tc.name, wrapped)
+		}
+	}
+	if out := neutralizeOuterRetryError(http.MethodGet, io.EOF); !strings.Contains(out.Error(), "EOF") {
+		t.Fatalf("neutralized io.EOF lost readable EOF text: %q", out.Error())
+	}
+	if out := neutralizeOuterRetryError(http.MethodPost, io.EOF); out != io.EOF {
+		t.Fatalf("POST error should not be neutralized: got %v", out)
+	}
+	if out := neutralizeOuterRetryError(http.MethodGet, context.DeadlineExceeded); !errors.Is(out, context.DeadlineExceeded) {
+		t.Fatalf("context.DeadlineExceeded should pass through unchanged: got %v", out)
+	}
+}
+
+func TestHungServerAttemptTimeoutTriggersReconnectAndSucceeds(t *testing.T) {
+	var attempts atomic.Int32
+	var reconnects atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			// Simulate a hung/blackholed port-forward until the per-attempt timeout cancels it.
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&corev1.NodeList{
+			Items: []corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "recovered-node"}}},
+		})
+	}))
+	defer srv.Close()
+
+	c := newTestChamberClient(t, srv.URL, func(context.Context) error {
+		reconnects.Add(1)
+		return nil
+	})
+	parentCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Nil parent and non-positive timeout safety check on WithAttemptTimeout.
+	if got := attemptTimeoutFromContext(WithAttemptTimeout(nil, 0), false); got != defaultChamberRequestTimeout { //nolint:staticcheck // intentionally verify nil parent handling
+		t.Fatalf("WithAttemptTimeout(nil, 0) = %v, want %v", got, defaultChamberRequestTimeout)
+	}
+
+	list, err := c.Clientset().CoreV1().Nodes().List(WithAttemptTimeout(parentCtx, 50*time.Millisecond), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("expected recovery after hung attempt + reconnect, got: %v", err)
+	}
+	if len(list.Items) != 1 || list.Items[0].Name != "recovered-node" {
+		t.Fatalf("unexpected NodeList: %+v", list.Items)
+	}
+	if attempts.Load() != 2 || reconnects.Load() != 1 {
+		t.Fatalf("hung server recovery: attempts=%d reconnects=%d, want 2 and 1", attempts.Load(), reconnects.Load())
+	}
+
+	// Verify nil resp.Body cancels attemptCtx immediately and cancelOnCloseReadCloser.Close is idempotent.
+	var closedCount atomic.Int32
+	rt := &reconnectRoundTripper{
+		client: c,
+		base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: nil}, nil
+		}),
+	}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1/ok", nil)
+	resp, err := rt.RoundTrip(req)
+	if err != nil || resp == nil {
+		t.Fatalf("nil-body RoundTrip: resp=%v err=%v", resp, err)
+	}
+	cancelCtx, cancelFn := context.WithCancel(context.Background())
+	rc := &cancelOnCloseReadCloser{
+		ReadCloser: io.NopCloser(strings.NewReader("ok")),
+		cancel: func() {
+			closedCount.Add(1)
+			cancelFn()
+		},
+	}
+	_ = rc.Close()
+	_ = rc.Close()
+	if closedCount.Load() != 1 || cancelCtx.Err() == nil {
+		t.Fatalf("cancelOnCloseReadCloser not idempotent: cancelCount=%d err=%v", closedCount.Load(), cancelCtx.Err())
 	}
 }

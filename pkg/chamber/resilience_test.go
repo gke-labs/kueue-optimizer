@@ -2102,3 +2102,267 @@ func TestPass8RestartAPIServerPFMarksUnhealthyAfterClose(t *testing.T) {
 	pods, pErr := wc.ListPods("default")
 	t.Fatalf("expected post-close MarkUnhealthy to force relist [pod-fresh-new-pf], got (%+v, %v, listCalls=%d)", pods, pErr, listCalls.Load())
 }
+
+func TestPass11ChamberStatusReconnectFastFailAndDirectGVRDelete(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. QueryClusterStatus with FastFail=false and RequestTimeout triggers reconnect on hung attempt and recovers.
+	t.Run("status_hung_attempt_triggers_reconnect_and_recovers", func(t *testing.T) {
+		var cqHits, reconnectCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/clusterqueues" {
+				if cqHits.Add(1) == 1 {
+					select {
+					case <-r.Context().Done():
+					case <-time.After(5 * time.Second):
+					}
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []any{map[string]any{
+						"metadata": map[string]any{"name": "cq-recovered"},
+						"status":   map[string]any{"admittedWorkloads": 3, "pendingWorkloads": 1},
+					}},
+				})
+				return
+			}
+			writeEmptyK8sList(w, r.URL.Path)
+		}))
+		defer srv.Close()
+
+		cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, func(context.Context) error {
+			reconnectCalls.Add(1)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cc.Close()
+		mgr, err := NewChamberManager(ChamberOptions{ChamberNamespace: "ch-p11-rec", ChamberClient: cc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		snap := queryClusterStatusCore(ctx, mgr, clusterStatusQuerySpec{
+			IncludeClusterQueues: true,
+			FastFail:             false,
+			RequestTimeout:       80 * time.Millisecond,
+		})
+		if !snap.Reachable {
+			t.Fatalf("expected Reachable=true after reconnect recovery, got false")
+		}
+		if snap.CQAdmittedByName["cq-recovered"] != 3 || snap.CQPendingByName["cq-recovered"] != 1 {
+			t.Fatalf("unexpected recovered CQ counts: adm=%v pend=%v", snap.CQAdmittedByName, snap.CQPendingByName)
+		}
+		if reconnectCalls.Load() < 1 || cqHits.Load() < 2 {
+			t.Fatalf("expected reconnect + retry on hung status attempt, got reconnects=%d hits=%d", reconnectCalls.Load(), cqHits.Load())
+		}
+	})
+
+	// 2. QueryClusterStatus with FastFail=true executes a single attempt with 0 reconnects on EOF.
+	t.Run("status_fast_fail_single_attempt_on_eof", func(t *testing.T) {
+		var cqHits, reconnectCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			if r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/clusterqueues" {
+				cqHits.Add(1)
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, func(context.Context) error {
+			reconnectCalls.Add(1)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cc.Close()
+		mgr, err := NewChamberManager(ChamberOptions{ChamberNamespace: "ch-p11-ff", ChamberClient: cc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		start := time.Now()
+		snap := queryClusterStatusCore(ctx, mgr, clusterStatusQuerySpec{
+			IncludeClusterQueues: true,
+			FastFail:             true,
+			RequestTimeout:       500 * time.Millisecond,
+		})
+		if snap.Reachable {
+			t.Fatalf("expected Reachable=false on FastFail EOF")
+		}
+		if cqHits.Load() != 1 {
+			t.Fatalf("expected exactly 1 FastFail attempt on EOF, got %d", cqHits.Load())
+		}
+		if reconnectCalls.Load() != 0 {
+			t.Fatalf("expected 0 reconnect calls on FastFail, got %d", reconnectCalls.Load())
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("FastFail EOF took too long: %v", elapsed)
+		}
+	})
+
+	// 3. verifyMultiKueueConnectivity (fastFail=false) reconnects on hung GET/LIST and succeeds.
+	t.Run("multikueue_connectivity_reconnects_on_hung_attempt", func(t *testing.T) {
+		var mcHits, reconnectCalls atomic.Int32
+		topo, err := BuildMultiKueueTopology(MultiKueueTopologyOptions{WorkerCount: 1, NamespacePrefix: "mk-p11"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fed, err := CreateMultiKueueFederation(topo, CreateMultiKueueFederationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fed.Close()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/apis/kueue.x-k8s.io/v1beta2/multikueueclusters":
+				if mcHits.Add(1) == 1 {
+					select {
+					case <-r.Context().Done():
+					case <-time.After(5 * time.Second):
+					}
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []any{map[string]any{
+						"metadata": map[string]any{"name": topo.Workers[0].ClusterName},
+						"status":   map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True"}}},
+					}},
+				})
+			case "/apis/kueue.x-k8s.io/v1beta2/admissionchecks/" + topo.AdmissionCheckName:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"metadata": map[string]any{"name": topo.AdmissionCheckName},
+					"status":   map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True"}}},
+				})
+			case "/apis/kueue.x-k8s.io/v1beta2/clusterqueues/" + topo.ClusterQueueName:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"metadata": map[string]any{"name": topo.ClusterQueueName},
+					"status":   map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True"}}},
+				})
+			case "/apis/kueue.x-k8s.io/v1beta2/namespaces/" + topo.WorkloadNamespace + "/localqueues/" + topo.LocalQueueName:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"metadata": map[string]any{"name": topo.LocalQueueName, "namespace": topo.WorkloadNamespace},
+					"status":   map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True"}}},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, func(context.Context) error {
+			reconnectCalls.Add(1)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cc.Close()
+		fed.Manager.chamberClient = cc
+
+		rep, err := verifyMultiKueueConnectivity(ctx, fed, false, 80*time.Millisecond)
+		if err != nil {
+			t.Fatalf("verifyMultiKueueConnectivity: %v", err)
+		}
+		if !rep.AllReady {
+			t.Fatalf("expected AllReady=true after reconnect recovery, got %+v", rep)
+		}
+		if reconnectCalls.Load() < 1 || mcHits.Load() < 2 {
+			t.Fatalf("expected reconnect + retry on hung connectivity call, got reconnects=%d hits=%d", reconnectCalls.Load(), mcHits.Load())
+		}
+	})
+
+	// 4. deleteAllClusterScopedByGVR deletes directly by GVR without discovery, ignores 404, surfaces 403.
+	t.Run("delete_all_cluster_scoped_by_gvr_direct", func(t *testing.T) {
+		var mu sync.Mutex
+		deleted := map[string]bool{}
+		var discoveryCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/api" || r.URL.Path == "/apis" || strings.HasPrefix(r.URL.Path, "/apis/kueue.x-k8s.io/v1beta2") && r.Method == http.MethodGet && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2" {
+				discoveryCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/clusterqueues":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"apiVersion": "kueue.x-k8s.io/v1beta2",
+					"kind":       "ClusterQueueList",
+					"items": []any{
+						map[string]any{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": map[string]any{"name": "cq-ok"}},
+						map[string]any{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": map[string]any{"name": "cq-gone"}},
+						map[string]any{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": map[string]any{"name": "cq-skip"}},
+					},
+				})
+			case r.Method == http.MethodDelete && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/clusterqueues/cq-ok":
+				mu.Lock()
+				deleted["cq-ok"] = true
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"kind":"Status","status":"Success"}`))
+			case r.Method == http.MethodDelete && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/clusterqueues/cq-gone":
+				mu.Lock()
+				deleted["cq-gone"] = true
+				mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","reason":"NotFound","code":404}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/cohorts":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"apiVersion": "kueue.x-k8s.io/v1beta2",
+					"kind":       "CohortList",
+					"items": []any{
+						map[string]any{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "Cohort", "metadata": map[string]any{"name": "cohort-denied"}},
+					},
+				})
+			case r.Method == http.MethodDelete && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/cohorts/cohort-denied":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","reason":"Forbidden","code":403}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cc.Close()
+
+		n, err := deleteAllClusterScopedByGVR(ctx, cc, cleanupResourceSpec{
+			gvr:   k8sclient.ClusterQueueV1Beta2GVR,
+			label: "ClusterQueues",
+		}, time.Second, func(name string) bool { return name != "cq-skip" })
+		if err != nil {
+			t.Fatalf("deleteAllClusterScopedByGVR(cq): unexpected err: %v", err)
+		}
+		if n != 2 || !deleted["cq-ok"] || !deleted["cq-gone"] || deleted["cq-skip"] {
+			t.Fatalf("unexpected direct GVR delete results: n=%d deleted=%v", n, deleted)
+		}
+		if discoveryCalls.Load() != 0 {
+			t.Fatalf("expected 0 discovery calls for direct GVR delete, got %d", discoveryCalls.Load())
+		}
+
+		nCohort, cohortErr := deleteAllClusterScopedByGVR(ctx, cc, cleanupResourceSpec{
+			gvr:   k8sclient.CohortV1Beta2GVR,
+			label: "Cohorts",
+		}, time.Second, nil)
+		if nCohort != 1 || cohortErr == nil || !strings.Contains(cohortErr.Error(), "cohort-denied") {
+			t.Fatalf("expected 403 error mentioning cohort-denied, got n=%d err=%v", nCohort, cohortErr)
+		}
+	})
+}

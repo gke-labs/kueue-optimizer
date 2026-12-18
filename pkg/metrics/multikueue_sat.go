@@ -77,14 +77,14 @@ func markTypedWorkloadStaleInterrupted(wl *kueuev1beta2.Workload) kueuev1beta2.W
 }
 
 func reconcileTypedWorkerWorkloadWithManager(wWL, mWL *kueuev1beta2.Workload, isWorkerStale bool) kueuev1beta2.Workload {
-	mgrTerminal := hasTypedConditionTrue(mWL.Status.Conditions, "Finished") ||
-		hasTypedConditionTrue(mWL.Status.Conditions, "Evicted") ||
-		hasTypedConditionTrue(mWL.Status.Conditions, "Preempted")
+	mgrTerminal := schema.HasMetaConditionTrue(mWL.Status.Conditions, "Finished") ||
+		schema.HasMetaConditionTrue(mWL.Status.Conditions, "Evicted") ||
+		schema.HasMetaConditionTrue(mWL.Status.Conditions, "Preempted")
 	if mgrTerminal {
 		return *mWL.DeepCopy()
 	}
 	if isWorkerStale {
-		if hasTypedConditionTrue(mWL.Status.Conditions, "Admitted") || hasTypedConditionTrue(wWL.Status.Conditions, "Admitted") {
+		if schema.HasMetaConditionTrue(mWL.Status.Conditions, "Admitted") || schema.HasMetaConditionTrue(wWL.Status.Conditions, "Admitted") {
 			return markTypedWorkloadStaleInterrupted(mWL)
 		}
 		return *mWL.DeepCopy()
@@ -124,7 +124,7 @@ func workerSnapshotStaleness(
 		}
 	}
 
-	payloadStale := payload != nil && payload.SnapshotIsStale
+	payloadStale := (payload != nil && payload.SnapshotIsStale) || (snap != nil && snap.SnapshotIsStale)
 	isStale := bundle.OfflineWorkers[wName] ||
 		payloadStale ||
 		capturedPreOrInOutage ||
@@ -138,16 +138,16 @@ func mkOriginCopyRankTyped(wWL *kueuev1beta2.Workload, isWorkerStale bool) int {
 		return 0
 	}
 	conds := wWL.Status.Conditions
-	evicted := hasTypedConditionTrue(conds, "Evicted") || hasTypedConditionTrue(conds, "Preempted")
-	cFin := getTypedCondition(conds, "Finished")
+	evicted := schema.HasMetaConditionTrue(conds, "Evicted") || schema.HasMetaConditionTrue(conds, "Preempted")
+	cFin := schema.FindLastMetaCondition(conds, "Finished")
 	finishedOK := cFin != nil && cFin.Status == metav1.ConditionTrue &&
 		!schema.IsFailedFinishCondition(cFin.Reason, cFin.Message)
 	if finishedOK && !evicted {
 		return 3
 	}
 	if !isWorkerStale &&
-		hasTypedConditionTrue(conds, "Admitted") &&
-		!hasTypedConditionTrue(conds, "Finished") &&
+		schema.HasMetaConditionTrue(conds, "Admitted") &&
+		!schema.HasMetaConditionTrue(conds, "Finished") &&
 		!evicted {
 		return 2
 	}
@@ -162,13 +162,13 @@ func isManagementLocalRunningOrCompletedTyped(wl *kueuev1beta2.Workload) bool {
 		return false
 	}
 	conds := wl.Status.Conditions
-	if hasTypedConditionTrue(conds, "Evicted") || hasTypedConditionTrue(conds, "Preempted") {
+	if schema.HasMetaConditionTrue(conds, "Evicted") || schema.HasMetaConditionTrue(conds, "Preempted") {
 		return false
 	}
-	if hasTypedConditionTrue(conds, "Admitted") {
+	if schema.HasMetaConditionTrue(conds, "Admitted") {
 		return true
 	}
-	if cFin := getTypedCondition(conds, "Finished"); cFin != nil && cFin.Status == metav1.ConditionTrue {
+	if cFin := schema.FindLastMetaCondition(conds, "Finished"); cFin != nil && cFin.Status == metav1.ConditionTrue {
 		return !schema.IsFailedFinishCondition(cFin.Reason, cFin.Message)
 	}
 	return false
@@ -374,7 +374,7 @@ func reconcileMultiKueueTypedSnapshots(
 						}
 					}
 				}
-				if isWorkerStale && hasTypedConditionTrue(wWL.Status.Conditions, "Admitted") && !hasTypedConditionTrue(wWL.Status.Conditions, "Finished") {
+				if isWorkerStale && schema.HasMetaConditionTrue(wWL.Status.Conditions, "Admitted") && !schema.HasMetaConditionTrue(wWL.Status.Conditions, "Finished") {
 					effWL = markTypedWorkloadStaleInterrupted(wWL)
 				} else {
 					effWL = *wWL
@@ -394,7 +394,7 @@ func reconcileMultiKueueTypedSnapshots(
 			}
 			if _, exists := liveKeys[mKey]; !exists {
 				effMWL := *mWL
-				if isWorkerStale && hasTypedConditionTrue(mWL.Status.Conditions, "Admitted") && !hasTypedConditionTrue(mWL.Status.Conditions, "Finished") {
+				if isWorkerStale && schema.HasMetaConditionTrue(mWL.Status.Conditions, "Admitted") && !schema.HasMetaConditionTrue(mWL.Status.Conditions, "Finished") {
 					effMWL = markTypedWorkloadStaleInterrupted(mWL)
 				}
 				reconciledWls = append(reconciledWls, effMWL)

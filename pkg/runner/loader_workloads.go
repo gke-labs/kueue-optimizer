@@ -103,7 +103,7 @@ func scheduleWorkflows(
 			ns = opts.OverrideWorkloadNamespace
 		}
 		lqName := pl.LocalQueueName
-		rawObj := ensureUnstructuredObject(copyUnstructured(pl.Object))
+		rawObj := ensureUnstructuredObject(schema.CloneUnstructured(pl.Object))
 		rawMeta := schema.EnsureMap(rawObj.Object, "metadata")
 		if schema.FormatScalar(rawMeta["name"]) == "" {
 			rawMeta["name"] = name

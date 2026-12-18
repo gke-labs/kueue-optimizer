@@ -264,9 +264,7 @@ func releasePodCompletionHolds(
 		if t.client == nil || t.client.Clientset() == nil {
 			patchErr = fmt.Errorf("Release t0 completion hold on Pod '%s/%s': chamber client is nil", t.ns, t.podName)
 		} else {
-			reqCtx, cancel := withDefaultClientTimeout(c)
-			_, patchErr = t.client.Clientset().CoreV1().Pods(t.ns).Patch(reqCtx, t.podName, types.MergePatchType, payload, metav1.PatchOptions{})
-			cancel()
+			_, patchErr = t.client.Clientset().CoreV1().Pods(t.ns).Patch(c, t.podName, types.MergePatchType, payload, metav1.PatchOptions{})
 		}
 		notFound := k8sclient.IsStatusNotFound(patchErr)
 		mu.Lock()
@@ -378,9 +376,7 @@ func CompensateFiniteT0PodsForBootstrapLag(
 		}
 
 		if !held {
-			reqCtx, cancel := withDefaultClientTimeout(c)
-			podObj, err := client.Clientset().CoreV1().Pods(podSpec.Namespace).Get(reqCtx, podName, metav1.GetOptions{})
-			cancel()
+			podObj, err := client.Clientset().CoreV1().Pods(podSpec.Namespace).Get(c, podName, metav1.GetOptions{})
 			if k8sclient.IsStatusNotFound(err) {
 				outcomes[i] = outcome{status: "expired", detail: podRef, key: podKey, hasKey: true}
 				return
@@ -425,9 +421,7 @@ func CompensateFiniteT0PodsForBootstrapLag(
 
 		var lastErr error
 		for attempt := 0; attempt < effAttempts; attempt++ {
-			reqCtx, cancel := withDefaultClientTimeout(c)
-			patchedPod, pErr := client.Clientset().CoreV1().Pods(podSpec.Namespace).Patch(reqCtx, podName, types.MergePatchType, payload, metav1.PatchOptions{})
-			cancel()
+			patchedPod, pErr := client.Clientset().CoreV1().Pods(podSpec.Namespace).Patch(c, podName, types.MergePatchType, payload, metav1.PatchOptions{})
 			lastErr = pErr
 			if k8sclient.IsStatusNotFound(pErr) {
 				outcomes[i] = outcome{status: "expired", detail: podRef, key: podKey, hasKey: true}

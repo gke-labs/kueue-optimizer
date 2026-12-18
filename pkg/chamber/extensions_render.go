@@ -282,9 +282,9 @@ func wireExtensionDeployment(
 // RenderExtensionHostManifests renders host-cluster manifests for ext wired with chamber PKI,
 // KUBECONFIG, TLS serving cert mounts, automountServiceAccountToken=false, image rewrites,
 // and non-root (65532) kubectl CRD/bootstrap initContainers.
-func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[string]string) []*unstructured.Unstructured {
+func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[string]string) ([]*unstructured.Unstructured, error) {
 	if ext == nil {
-		return nil
+		return nil, nil
 	}
 	hasCRDs := len(ext.CRDDocs) > 0
 	hasBootstrap := len(ext.BootstrapManifestDocs) > 0
@@ -297,13 +297,23 @@ func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[stri
 			continue
 		}
 		if doc.GetKind() == "Deployment" {
-			if dep, err := schema.FromUnstructured[appsv1.Deployment](doc); err == nil && dep != nil {
-				wireExtensionDeployment(dep, ext, hasCRDs, hasBootstrap, crdCMName, bootstrapCMName, resolvedImages)
-				if updated, uErr := deploymentToUnstructured(dep); uErr == nil && updated != nil {
-					rendered = append(rendered, updated)
-					continue
-				}
+			dep, err := schema.FromUnstructured[appsv1.Deployment](doc)
+			if err != nil {
+				return nil, fmt.Errorf("extension %q host Deployment %q: decode failed: %w", ext.Name, doc.GetName(), err)
 			}
+			if dep == nil {
+				return nil, fmt.Errorf("extension %q host Deployment %q: decoded nil Deployment", ext.Name, doc.GetName())
+			}
+			wireExtensionDeployment(dep, ext, hasCRDs, hasBootstrap, crdCMName, bootstrapCMName, resolvedImages)
+			updated, err := schema.ObjectToUnstructuredForSSA(dep, false)
+			if err != nil {
+				return nil, fmt.Errorf("extension %q host Deployment %q: encode failed: %w", ext.Name, doc.GetName(), err)
+			}
+			if updated == nil {
+				return nil, fmt.Errorf("extension %q host Deployment %q: encoded nil Deployment", ext.Name, doc.GetName())
+			}
+			rendered = append(rendered, updated)
+			continue
 		}
 		cp := schema.CloneUnstructured(doc)
 		labels := cp.GetLabels()
@@ -315,7 +325,7 @@ func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[stri
 		cp.SetLabels(labels)
 		rendered = append(rendered, cp)
 	}
-	return rendered
+	return rendered, nil
 }
 
 // PatchPrometheusExtensionScrapes appends extension Service scrape_configs to chamber Prometheus config YAML.

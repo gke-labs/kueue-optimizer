@@ -514,7 +514,7 @@ func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS *unstructu
 		} else {
 			cp.Seq = sw.Seq + rIdx
 		}
-		repManifest := copyUnstructured(sw.Manifest)
+		repManifest := schema.CloneUnstructured(sw.Manifest)
 		perReplicaPods := 0
 		if repSpec := schema.AsMap(repManifest.Object["spec"]); repSpec != nil {
 			for _, rawRJ := range schema.AsSlice(repSpec["replicatedJobs"]) {

@@ -87,28 +87,6 @@ func t0HasObject(u *unstructured.Unstructured) bool {
 	return u != nil && len(u.Object) > 0
 }
 
-func t0MetaScalarMap(u *unstructured.Unstructured, field string) map[string]string {
-	if u == nil || u.Object == nil {
-		return nil
-	}
-	if m, ok, err := unstructured.NestedStringMap(u.Object, "metadata", field); err == nil && ok {
-		return m
-	}
-	raw, ok, err := unstructured.NestedFieldNoCopy(u.Object, "metadata", field)
-	if err != nil || !ok {
-		return nil
-	}
-	src := schema.AsMap(raw)
-	if len(src) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(src))
-	for k, v := range src {
-		out[k] = schema.FormatScalar(v)
-	}
-	return out
-}
-
 func t0PodPlacement(pl *schema.ScrapedPodPayload) string {
 	if pl == nil {
 		return ""

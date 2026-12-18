@@ -205,6 +205,13 @@ func TestUnstructuredConversionsAndSSA(t *testing.T) {
 		t.Fatalf("FromUnstructured(empty) = (%v, %v), want (nil, nil)", got, err)
 	}
 	var nilNode *corev1.Node
+	var nilUnstructured *unstructured.Unstructured
+	if !IsNilRuntimeObject(nil) || !IsNilRuntimeObject(nilNode) || !IsNilRuntimeObject(nilUnstructured) {
+		t.Fatalf("IsNilRuntimeObject expected true for untyped and typed nil objects")
+	}
+	if IsNilRuntimeObject(&corev1.Node{}) {
+		t.Fatalf("IsNilRuntimeObject expected false for non-nil Node")
+	}
 	if got, err := ToUnstructured(nil); err != nil || got != nil {
 		t.Fatalf("ToUnstructured(nil) = (%v, %v), want (nil, nil)", got, err)
 	}
@@ -411,6 +418,134 @@ func TestUnstructuredConversionsAndSSA(t *testing.T) {
 	}
 	if _, hasSel := AsMap(ssaCQNil.Object["spec"])["namespaceSelector"]; hasSel {
 		t.Errorf("expected nil ClusterQueue.spec.namespaceSelector to be omitted, got %+v", ssaCQNil.Object)
+	}
+}
+
+func TestObjectToUnstructuredForSSANodeAndDeployment(t *testing.T) {
+	// Node with keepStatus=true: zero daemonEndpoints and empty nodeInfo are stripped completely.
+	nodeEmptyInfo := &corev1.Node{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Node"},
+		ObjectMeta: metav1.ObjectMeta{Name: "node-empty-info"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+		},
+	}
+	uEmpty, err := ObjectToUnstructuredForSSA(nodeEmptyInfo, true)
+	if err != nil {
+		t.Fatalf("ObjectToUnstructuredForSSA(Node empty nodeInfo): %v", err)
+	}
+	stEmpty := AsMap(uEmpty.Object["status"])
+	if _, hasDE := stEmpty["daemonEndpoints"]; hasDE {
+		t.Errorf("expected zero status.daemonEndpoints stripped, got %+v", stEmpty)
+	}
+	if _, hasNI := stEmpty["nodeInfo"]; hasNI {
+		t.Errorf("expected all-empty status.nodeInfo deleted, got %+v", stEmpty)
+	}
+	if AsString(AsMap(stEmpty["allocatable"])["cpu"]) != "8" {
+		t.Errorf("expected status.allocatable preserved, got %+v", stEmpty)
+	}
+
+	// Node with keepStatus=true: populated nodeInfo fields and non-zero daemonEndpoints are preserved,
+	// while empty string entries inside status.nodeInfo are stripped.
+	nodePopulated := &corev1.Node{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Node"},
+		ObjectMeta: metav1.ObjectMeta{Name: "node-pop"},
+		Status: corev1.NodeStatus{
+			DaemonEndpoints: corev1.NodeDaemonEndpoints{
+				KubeletEndpoint: corev1.DaemonEndpoint{Port: 10250},
+			},
+			NodeInfo: corev1.NodeSystemInfo{
+				KubeletVersion:  "v1.34.0",
+				OperatingSystem: "linux",
+				Architecture:    "amd64",
+			},
+		},
+	}
+	uPop, err := ObjectToUnstructuredForSSA(nodePopulated, true)
+	if err != nil {
+		t.Fatalf("ObjectToUnstructuredForSSA(Node populated): %v", err)
+	}
+	stPop := AsMap(uPop.Object["status"])
+	deMap := AsMap(stPop["daemonEndpoints"])
+	if port, ok := AsInt(AsMap(deMap["kubeletEndpoint"])["Port"]); !ok || port != 10250 {
+		t.Errorf("expected non-zero status.daemonEndpoints.kubeletEndpoint.Port=10250 preserved, got %+v", deMap)
+	}
+	niMap := AsMap(stPop["nodeInfo"])
+	if len(niMap) != 3 || AsString(niMap["kubeletVersion"]) != "v1.34.0" ||
+		AsString(niMap["operatingSystem"]) != "linux" || AsString(niMap["architecture"]) != "amd64" {
+		t.Errorf("expected only populated status.nodeInfo fields retained, got %+v", niMap)
+	}
+
+	// Deployment: empty spec.strategy and zero spec.template.metadata.creationTimestamp are stripped.
+	depDefault := &appsv1.Deployment{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+		ObjectMeta: metav1.ObjectMeta{Name: "dep-default", Namespace: "ns1"},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
+			},
+		},
+	}
+	uDepDefault, err := ObjectToUnstructuredForSSA(depDefault, false)
+	if err != nil {
+		t.Fatalf("ObjectToUnstructuredForSSA(Deployment default): %v", err)
+	}
+	depSpec := AsMap(uDepDefault.Object["spec"])
+	if _, hasStrategy := depSpec["strategy"]; hasStrategy {
+		t.Errorf("expected empty Deployment spec.strategy stripped, got %+v", depSpec)
+	}
+	tplMeta := AsMap(AsMap(depSpec["template"])["metadata"])
+	if _, hasCT := tplMeta["creationTimestamp"]; hasCT {
+		t.Errorf("expected zero spec.template.metadata.creationTimestamp stripped, got %+v", tplMeta)
+	}
+
+	// Deployment with explicit spec.strategy.type and explicit template creationTimestamp preserves both.
+	ts := metav1.NewTime(time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+	depExplicit := &appsv1.Deployment{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+		ObjectMeta: metav1.ObjectMeta{Name: "dep-recreate", Namespace: "ns1"},
+		Spec: appsv1.DeploymentSpec{
+			Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{CreationTimestamp: ts, Labels: map[string]string{"app": "web"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
+			},
+		},
+	}
+	uDepExplicit, err := ObjectToUnstructuredForSSA(depExplicit, false)
+	if err != nil {
+		t.Fatalf("ObjectToUnstructuredForSSA(Deployment explicit): %v", err)
+	}
+	expSpec := AsMap(uDepExplicit.Object["spec"])
+	if gotType := AsString(AsMap(expSpec["strategy"])["type"]); gotType != string(appsv1.RecreateDeploymentStrategyType) {
+		t.Errorf("expected explicit spec.strategy.type=%q preserved, got %+v", appsv1.RecreateDeploymentStrategyType, expSpec["strategy"])
+	}
+	expTplMeta := AsMap(AsMap(expSpec["template"])["metadata"])
+	if gotCT := AsString(expTplMeta["creationTimestamp"]); gotCT == "" {
+		t.Errorf("expected explicit spec.template.metadata.creationTimestamp preserved, got %+v", expTplMeta)
+	}
+}
+
+func TestFindLastMetaCondition(t *testing.T) {
+	if got := FindLastMetaCondition(nil, "Admitted"); got != nil {
+		t.Fatalf("FindLastMetaCondition(nil, Admitted) = %+v, want nil", got)
+	}
+	conds := []metav1.Condition{
+		{Type: "Admitted", Status: metav1.ConditionFalse, Reason: "Pending"},
+		{Type: "QuotaReserved", Status: metav1.ConditionTrue, Reason: "QuotaReserved"},
+		{Type: "Admitted", Status: metav1.ConditionTrue, Reason: "Admitted", Message: "ready"},
+	}
+	got := FindLastMetaCondition(conds, "Admitted")
+	if got == nil || got.Status != metav1.ConditionTrue || got.Reason != "Admitted" || got.Message != "ready" {
+		t.Fatalf("FindLastMetaCondition(Admitted) = %+v, want last duplicate", got)
+	}
+	if got := FindLastMetaCondition(conds, "Missing"); got != nil {
+		t.Errorf("FindLastMetaCondition(Missing) = %+v, want nil", got)
+	}
+	if got := FindLastMetaCondition(conds, ""); got != nil {
+		t.Errorf("FindLastMetaCondition(empty) = %+v, want nil", got)
 	}
 }
 
@@ -711,6 +846,150 @@ func TestExecutionTimeEventDecodingEdgeCases(t *testing.T) {
 	wP := idx.Lookup("ai", "", "wl-p", nil)
 	if wP == nil || len(wP.PartialDurationsSec) != 0 || len(wP.PreemptedEpochs) != 1 || !slices.Equal(wP.UnhealthyNodes, []string{"n1", "n2"}) {
 		t.Fatalf("wl-p mismatch: %+v", wP)
+	}
+}
+
+func TestExecutionTimeMalformedPodSetAssignmentsDoesNotClobberAdmitted(t *testing.T) {
+	tmpDir := t.TempDir()
+	etPath := filepath.Join(tmpDir, "execution-time.json")
+	lines := []string{
+		`{"timestamp":"2026-10-30T12:00:00Z","eventType":"Admitted","payload":{"workloadName":"wl-keep","namespace":"ai","podSetAssignments":[{"name":"main","count":4}]}}`,
+		`{"timestamp":"2026-10-30T12:01:00Z","eventType":"FullExecution","payload":{"workloadName":"wl-keep","namespace":"ai","executionDurationSeconds":60,"podSetAssignments":["not-a-map",{"name":"bad","count":"not-an-int"}]}}`,
+		`{"timestamp":"2026-10-30T12:02:00Z","eventType":"Admitted","payload":{"workloadName":"wl-update","namespace":"ai","podSetAssignments":[{"name":"main","count":2}]}}`,
+		`{"timestamp":"2026-10-30T12:03:00Z","eventType":"Admitted","payload":{"workloadName":"wl-update","namespace":"ai","podSetAssignments":[{"name":"main","count":8}]}}`,
+	}
+	if err := os.WriteFile(etPath, []byte(joinLines(lines)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := IndexExecutionTimes(etPath, false, true)
+	if err != nil {
+		t.Fatalf("IndexExecutionTimes: %v", err)
+	}
+	wKeep := idx.Lookup("ai", "", "wl-keep", nil)
+	if wKeep == nil || len(wKeep.PodSetAssignments) != 1 || string(wKeep.PodSetAssignments[0].Name) != "main" ||
+		wKeep.PodSetAssignments[0].Count == nil || *wKeep.PodSetAssignments[0].Count != 4 {
+		t.Fatalf("expected valid Admitted PodSetAssignments preserved despite later malformed entries, got %+v", wKeep)
+	}
+	wUpd := idx.Lookup("ai", "", "wl-update", nil)
+	if wUpd == nil || len(wUpd.PodSetAssignments) != 1 || wUpd.PodSetAssignments[0].Count == nil || *wUpd.PodSetAssignments[0].Count != 8 {
+		t.Fatalf("expected later valid PodSetAssignments to update earlier assignment, got %+v", wUpd)
+	}
+}
+
+func TestDecodeScrapedPodPayloadMetadataAndSpecResilience(t *testing.T) {
+	// Non-string scalar labels/annotations under metadata (plus skipped nested object) and
+	// malformed sibling field under spec must preserve metadata and spec placement/resources.
+	origLabels := map[string]any{
+		"tier":   int64(1),
+		"active": true,
+		"app":    "train",
+		"nested": map[string]any{"skip": "me"},
+	}
+	raw := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"labels": map[string]any{
+			"top":    json.Number("2.0"),
+			"badArr": []any{"a", "b"},
+		},
+		"metadata": map[string]any{
+			"name":      "pod-nonstring-meta",
+			"namespace": "team-a",
+			"labels":    origLabels,
+			"annotations": map[string]any{
+				"retry": int64(3),
+			},
+		},
+		"spec": map[string]any{
+			"nodeName":                      "node-42",
+			"terminationGracePeriodSeconds": "not-an-int",
+			"containers": []any{
+				map[string]any{
+					"name": "worker",
+					"resources": map[string]any{
+						"requests": map[string]any{"cpu": "4", "memory": "16Gi", "nvidia.com/gpu": int64(2)},
+					},
+				},
+			},
+		},
+	}
+	pod := decodeScrapedPodPayload(raw)
+	if pod == nil {
+		t.Fatalf("decodeScrapedPodPayload returned nil")
+	}
+	// Top-level FlexStringMap normalizes json.Number and skips non-scalar slice entries.
+	if pod.Labels["top"] != "2" || len(pod.Labels) != 1 {
+		t.Errorf("top-level Labels mismatch: %+v", pod.Labels)
+	}
+	// Original input map must not be mutated.
+	if _, isInt := origLabels["tier"].(int64); !isInt {
+		t.Errorf("decodeScrapedPodPayload mutated caller's metadata.labels map: %#v", origLabels)
+	}
+	if pod.Metadata == nil || pod.Metadata.Name != "pod-nonstring-meta" || pod.Metadata.Namespace != "team-a" {
+		t.Fatalf("Metadata identity mismatch: %+v", pod.Metadata)
+	}
+	if pod.Metadata.Labels["tier"] != "1" || pod.Metadata.Labels["active"] != "true" ||
+		pod.Metadata.Labels["app"] != "train" || len(pod.Metadata.Labels) != 3 {
+		t.Errorf("Metadata.Labels mismatch: %+v", pod.Metadata.Labels)
+	}
+	if pod.Metadata.Annotations["retry"] != "3" {
+		t.Errorf("Metadata.Annotations mismatch: %+v", pod.Metadata.Annotations)
+	}
+	if pod.Spec == nil || pod.Spec.NodeName != "node-42" || len(pod.Spec.Containers) != 1 {
+		t.Fatalf("Spec fallback mismatch: %+v", pod.Spec)
+	}
+	reqs := ExtractTypedPodResources(&corev1.Pod{Spec: *pod.Spec}, false)
+	if reqs["cpu"] != 4.0 || reqs["memory"] != 16.0 || reqs["nvidia.com/gpu"] != 2.0 {
+		t.Errorf("ExtractTypedPodResources on fallback Spec = %+v, want cpu=4 memory=16 gpu=2", reqs)
+	}
+
+	// Metadata with malformed sibling field (invalid creationTimestamp) still falls back cleanly
+	// preserving name, namespace, labels, annotations, and ownerReferences; container with a
+	// malformed sibling field also preserves valid requests.
+	rawFallback := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":              "pod-bad-ts",
+			"namespace":         "team-b",
+			"creationTimestamp": "not-a-timestamp",
+			"labels":            map[string]any{"job": "j1", "index": int64(0)},
+			"annotations":       map[string]any{"note": true},
+			"ownerReferences": []any{
+				map[string]any{"apiVersion": "batch/v1", "kind": "Job", "name": "j1", "uid": "uid-1", "controller": true},
+			},
+		},
+		"spec": map[string]any{
+			"nodeName": "node-99",
+			"priority": "bad-priority",
+			"containers": []any{
+				map[string]any{
+					"name":  "app",
+					"ports": "not-a-slice",
+					"resources": map[string]any{
+						"requests": map[string]any{"cpu": "2", "memory": "8Gi", "broken": "???"},
+					},
+				},
+			},
+		},
+	}
+	podFB := decodeScrapedPodPayload(rawFallback)
+	if podFB.Metadata == nil || podFB.Metadata.Name != "pod-bad-ts" || podFB.Metadata.Namespace != "team-b" {
+		t.Fatalf("fallback Metadata identity mismatch: %+v", podFB.Metadata)
+	}
+	if podFB.Metadata.Labels["job"] != "j1" || podFB.Metadata.Labels["index"] != "0" || podFB.Metadata.Annotations["note"] != "true" {
+		t.Errorf("fallback Metadata labels/annotations mismatch: %+v", podFB.Metadata)
+	}
+	if len(podFB.Metadata.OwnerReferences) != 1 || podFB.Metadata.OwnerReferences[0].Kind != "Job" ||
+		podFB.Metadata.OwnerReferences[0].Name != "j1" || podFB.Metadata.OwnerReferences[0].Controller == nil || !*podFB.Metadata.OwnerReferences[0].Controller {
+		t.Errorf("fallback Metadata.OwnerReferences mismatch: %+v", podFB.Metadata.OwnerReferences)
+	}
+	if podFB.Spec == nil || podFB.Spec.NodeName != "node-99" || len(podFB.Spec.Containers) != 1 {
+		t.Fatalf("fallback Spec mismatch: %+v", podFB.Spec)
+	}
+	fbReqs := ExtractTypedPodResources(&corev1.Pod{Spec: *podFB.Spec}, false)
+	if fbReqs["cpu"] != 2.0 || fbReqs["memory"] != 8.0 {
+		t.Errorf("ExtractTypedPodResources on container fallback = %+v, want cpu=2 memory=8", fbReqs)
 	}
 }
 

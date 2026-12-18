@@ -93,11 +93,10 @@ func ensureUnstructuredMKCKubeconfig(u *unstructured.Unstructured, secretName st
 	locType, _, _ := unstructured.NestedString(u.Object, "spec", "clusterSource", "kubeConfig", "locationType")
 	loc, _, _ := unstructured.NestedString(u.Object, "spec", "clusterSource", "kubeConfig", "location")
 	if forceSecretName || !hasKC || locType != string(kueuev1beta2.SecretLocationType) || strings.TrimSpace(loc) == "" {
-		mkEnsureNestedSubmap(u.Object, "spec", "clusterSource")
-		_ = unstructured.SetNestedStringMap(u.Object, map[string]string{
+		schema.EnsureMap(schema.EnsureMap(u.Object, "spec"), "clusterSource")["kubeConfig"] = map[string]any{
 			"locationType": string(kueuev1beta2.SecretLocationType),
 			"location":     secretName,
-		}, "spec", "clusterSource", "kubeConfig")
+		}
 	}
 }
 

@@ -255,6 +255,9 @@ func parseInfraResources(
 						if err != nil {
 							return nil, fmt.Errorf("%s event #%d: encode Node: %w", infFile, idx, err)
 						}
+						if rawUnsched, hasUnsched, _ := unstructured.NestedBool(pl.Object, "spec", "unschedulable"); hasUnsched && !rawUnsched && prepNodeDoc != nil && prepNodeDoc.Object != nil {
+							_ = unstructured.SetNestedField(prepNodeDoc.Object, false, "spec", "unschedulable")
+						}
 					}
 				}
 				explicitCap := evType != "Deleted" && (len(rawNode.Status.Allocatable) > 0 || len(rawNode.Status.Capacity) > 0)

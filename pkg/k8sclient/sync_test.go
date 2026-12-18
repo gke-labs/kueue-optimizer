@@ -891,15 +891,15 @@ func TestChamberClientCRUDHelpersAndReadyz(t *testing.T) {
 	if err != nil || obj.GetKind() != "ConfigMap" {
 		t.Fatalf("GetUnstructured: obj=%+v err=%v", obj, err)
 	}
-	list, err := c.ListUnstructured(ctx, ConfigMapsV1GVR, "ns1", metav1.ListOptions{})
+	list, err := c.ListUnstructured(ctx, corev1.SchemeGroupVersion.WithResource("configmaps"), "ns1", metav1.ListOptions{})
 	if err != nil || len(list) != 1 || list[0].GetName() != "cm1" {
 		t.Fatalf("ListUnstructured: list=%+v err=%v", list, err)
 	}
 	if err := c.PatchObj(ctx, "v1", "ConfigMap", "ns1", "cm1", types.MergePatchType, []byte(`{"data":{"k":"v"}}`)); err != nil {
 		t.Fatalf("PatchObj: %v", err)
 	}
-	if err := c.MergePatchStatus(ctx, "v1", "ConfigMap", "ns1", "cm1", struct{}{}); err != nil || patchSubresURL != "/api/v1/namespaces/ns1/configmaps/cm1/status" {
-		t.Fatalf("MergePatchStatus: url=%q err=%v", patchSubresURL, err)
+	if err := c.PatchObj(ctx, "v1", "ConfigMap", "ns1", "cm1", types.MergePatchType, struct{}{}, "status"); err != nil || patchSubresURL != "/api/v1/namespaces/ns1/configmaps/cm1/status" {
+		t.Fatalf("PatchObj status: url=%q err=%v", patchSubresURL, err)
 	}
 	if err := c.DeleteObj(ctx, "v1", "ConfigMap", "ns1", "missing", true); err != nil {
 		t.Fatalf("DeleteObj ignoreNotFound=true: %v", err)
@@ -921,5 +921,417 @@ func TestChamberClientCRUDHelpersAndReadyz(t *testing.T) {
 	}
 	if deleteColBody.PropagationPolicy == nil || *deleteColBody.PropagationPolicy != metav1.DeletePropagationBackground {
 		t.Fatalf("expected Background propagationPolicy on DeleteCollectionByGVR, got %+v (requests=%v)", deleteColBody, requests)
+	}
+}
+
+func TestPollLoopsReconnectOnTransientDropAndTypedQueueInference(t *testing.T) {
+	// 1. WaitForCRDs triggers reconnectFn on transient dropped connection and succeeds.
+	var crdReconnects atomic.Int32
+	crdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if crdReconnects.Load() == 0 {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"apiVersion": "apiextensions.k8s.io/v1",
+			"kind":       "CustomResourceDefinitionList",
+			"items": []any{
+				map[string]any{
+					"apiVersion": "apiextensions.k8s.io/v1",
+					"kind":       "CustomResourceDefinition",
+					"metadata":   map[string]any{"name": "workloads.kueue.x-k8s.io"},
+					"status":     map[string]any{"conditions": []any{map[string]any{"type": "Established", "status": "True"}}},
+				},
+			},
+		})
+	}))
+	defer crdSrv.Close()
+
+	cCRD := newTestChamberClient(t, crdSrv.URL, func(context.Context) error {
+		crdReconnects.Add(1)
+		return nil
+	})
+	if err := cCRD.WaitForCRDs(context.Background(), []string{"workloads.kueue.x-k8s.io"}, 5*time.Second); err != nil {
+		t.Fatalf("WaitForCRDs should reconnect and succeed: %v", err)
+	}
+	if crdReconnects.Load() < 1 {
+		t.Fatalf("WaitForCRDs reconnects = %d, want >= 1", crdReconnects.Load())
+	}
+
+	// 2. SyncKWOKNodes poll loop triggers reconnectFn on transient drop and succeeds.
+	var nodeListCalls atomic.Int32
+	var nodeReconnects atomic.Int32
+	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes" {
+			call := nodeListCalls.Add(1)
+			if call == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(&corev1.NodeList{})
+				return
+			}
+			if nodeReconnects.Load() == 0 {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(&corev1.NodeList{
+				Items: []corev1.Node{{
+					ObjectMeta: metav1.ObjectMeta{Name: "n1", Labels: map[string]string{"type": "kwok"}},
+					Status: corev1.NodeStatus{
+						Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+						Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+						Capacity:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+					},
+				}},
+			})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}))
+	defer nodeSrv.Close()
+
+	cNode := newTestChamberClient(t, nodeSrv.URL, func(context.Context) error {
+		nodeReconnects.Add(1)
+		return nil
+	})
+	err := cNode.SyncKWOKNodes(context.Background(), []*corev1.Node{{
+		ObjectMeta: metav1.ObjectMeta{Name: "n1", Labels: map[string]string{"type": "kwok"}},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+			Capacity:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+		},
+	}}, false, 5*time.Second)
+	if err != nil {
+		t.Fatalf("SyncKWOKNodes should reconnect on poll drop and succeed: %v", err)
+	}
+	if nodeReconnects.Load() < 1 {
+		t.Fatalf("SyncKWOKNodes poll reconnects = %d, want >= 1", nodeReconnects.Load())
+	}
+
+	// 3. ApplyAndWaitQueues infers Namespace/ClusterQueue/LocalQueue kinds when TypeMeta is empty.
+	var mu sync.Mutex
+	var appliedPaths []string
+	qSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch:
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			appliedPaths = append(appliedPaths, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/clusterqueues":
+			_ = json.NewEncoder(w).Encode(&kueuev1beta2.ClusterQueueList{
+				Items: []kueuev1beta2.ClusterQueue{{
+					ObjectMeta: metav1.ObjectMeta{Name: "cq-typed"},
+					Status: kueuev1beta2.ClusterQueueStatus{
+						Conditions: []metav1.Condition{{Type: "Active", Status: metav1.ConditionTrue}},
+					},
+				}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/localqueues":
+			_ = json.NewEncoder(w).Encode(&kueuev1beta2.LocalQueueList{
+				Items: []kueuev1beta2.LocalQueue{{
+					ObjectMeta: metav1.ObjectMeta{Name: "lq-typed", Namespace: "ns-typed"},
+					Status: kueuev1beta2.LocalQueueStatus{
+						Conditions: []metav1.Condition{{Type: "Active", Status: metav1.ConditionTrue}},
+					},
+				}},
+			})
+		}
+	}))
+	defer qSrv.Close()
+
+	cQ := newTestChamberClient(t, qSrv.URL, nil)
+	// Pass typed structs with empty TypeMeta in reverse dependency order.
+	nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-typed"}}
+	cqObj := &kueuev1beta2.ClusterQueue{ObjectMeta: metav1.ObjectMeta{Name: "cq-typed"}}
+	lqObj := &kueuev1beta2.LocalQueue{ObjectMeta: metav1.ObjectMeta{Name: "lq-typed", Namespace: "ns-typed"}}
+	if err := cQ.ApplyAndWaitQueues(context.Background(), []runtime.Object{lqObj, cqObj, nsObj}, 2*time.Second); err != nil {
+		t.Fatalf("ApplyAndWaitQueues(empty TypeMeta): %v", err)
+	}
+	if len(appliedPaths) != 3 || appliedPaths[0] != "/api/v1/namespaces/ns-typed" {
+		t.Fatalf("expected Namespace applied first, got %v", appliedPaths)
+	}
+	// Verify caller structs were not mutated.
+	if nsObj.Kind != "" || cqObj.Kind != "" || lqObj.Kind != "" {
+		t.Fatalf("ApplyAndWaitQueues mutated caller TypeMeta: ns=%q cq=%q lq=%q", nsObj.Kind, cqObj.Kind, lqObj.Kind)
+	}
+}
+
+func TestSyncKWOKNodesT0NotReadyOmitsUnsetNodeInfoFields(t *testing.T) {
+	if p := NewNodeSystemInfoPatch(corev1.NodeSystemInfo{}); p != nil {
+		t.Fatalf("NewNodeSystemInfoPatch(empty) = %+v, want nil", p)
+	}
+
+	var mu sync.Mutex
+	patches := make(map[string]map[string]any)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes":
+			_ = json.NewEncoder(w).Encode(&corev1.NodeList{
+				Items: []corev1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "n-empty-info", Labels: map[string]string{"type": "kwok"}},
+						Status: corev1.NodeStatus{
+							Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}},
+							Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+							Capacity:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+						},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "n-partial-info", Labels: map[string]string{"type": "kwok"}},
+						Status: corev1.NodeStatus{
+							Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}},
+							Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+							Capacity:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/status"):
+			var doc map[string]any
+			_ = json.Unmarshal(body, &doc)
+			name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/"), "/status")
+			mu.Lock()
+			patches[name] = doc
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+		case r.Method == http.MethodPatch:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestChamberClient(t, srv.URL, nil)
+	nodes := []*corev1.Node{
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "n-empty-info",
+				Labels:      map[string]string{"type": "kwok"},
+				Annotations: map[string]string{nodeFailedAnnotationKey: "true"},
+			},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "n-partial-info",
+				Labels:      map[string]string{"type": "kwok"},
+				Annotations: map[string]string{nodeFailedAnnotationKey: "true"},
+			},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+				NodeInfo: corev1.NodeSystemInfo{
+					KubeletVersion: "v1.32.0",
+					Architecture:   "amd64",
+				},
+			},
+		},
+	}
+	if err := c.SyncKWOKNodes(context.Background(), nodes, false, 5*time.Second); err != nil {
+		t.Fatalf("SyncKWOKNodes: %v", err)
+	}
+
+	emptyStatus := patches["n-empty-info"]["status"].(map[string]any)
+	if _, hasNodeInfo := emptyStatus["nodeInfo"]; hasNodeInfo {
+		t.Fatalf("t0-NotReady patch with empty NodeInfo must omit nodeInfo entirely, got %+v", emptyStatus["nodeInfo"])
+	}
+
+	partialStatus := patches["n-partial-info"]["status"].(map[string]any)
+	nodeInfo, ok := partialStatus["nodeInfo"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected nodeInfo map in partial patch, got %+v", partialStatus)
+	}
+	if len(nodeInfo) != 2 || nodeInfo["kubeletVersion"] != "v1.32.0" || nodeInfo["architecture"] != "amd64" {
+		t.Fatalf("partial NodeInfo patch emitted unexpected or empty fields: %+v", nodeInfo)
+	}
+}
+
+func TestSSAApplyNodeStatusFallsBackOnEmptyNonNilCapacity(t *testing.T) {
+	var ssaBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &ssaBody)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n-cap"}})
+	}))
+	defer srv.Close()
+
+	c := newTestChamberClient(t, srv.URL, nil)
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "n-cap"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("8"),
+				corev1.ResourceMemory: resource.MustParse("32Gi"),
+			},
+			Capacity: corev1.ResourceList{}, // non-nil empty map
+		},
+	}
+	if err := c.SSAApplyNodeStatus(context.Background(), node, nil, nil); err != nil {
+		t.Fatalf("SSAApplyNodeStatus: %v", err)
+	}
+	stMap := ssaBody["status"].(map[string]any)
+	capMap := stMap["capacity"].(map[string]any)
+	if capMap["cpu"] != "8" || capMap["memory"] != "32Gi" {
+		t.Fatalf("SSAApplyNodeStatus did not fall back to Allocatable on empty non-nil Capacity: %+v", capMap)
+	}
+}
+
+func TestClusterSnapshotRoundTripGracefulDecodeAndClone(t *testing.T) {
+	// 1. JSON round-trip preserves LegacyPriorityClassNames (only when PriorityClassRef == nil)
+	// and SnapshotIsStale.
+	orig := &ClusterSnapshot{
+		CapturedAtEpoch: 456.75,
+		SnapshotIsStale: true,
+		Nodes: []corev1.Node{{
+			ObjectMeta: metav1.ObjectMeta{Name: "n1", Labels: map[string]string{"role": "worker"}},
+		}},
+		Pods: []corev1.Pod{{
+			ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "ns1"},
+		}},
+		Workloads: []kueuev1beta2.Workload{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "w-default"},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "w-team", Namespace: "team-a"},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "w-v1beta2", Namespace: "team-a"},
+				Spec: kueuev1beta2.WorkloadSpec{
+					PriorityClassRef: &kueuev1beta2.PriorityClassRef{Name: "modern-pc"},
+				},
+			},
+		},
+		PriorityClasses: map[string]int32{"high": 100},
+		NodeCapacityTimeline: []NodeCapacityPoint{
+			{Epoch: 10.0, Capacity: map[string]float64{"cpu": 4}},
+		},
+		LegacyPriorityClassNames: map[[2]string]string{
+			{"default", "w-default"}: "legacy-low",
+			{"team-a", "w-team"}:     "legacy-high",
+			{"team-a", "w-v1beta2"}:  "should-not-emit",
+		},
+	}
+
+	raw, err := json.Marshal(orig)
+	if err != nil {
+		t.Fatalf("json.Marshal(orig): %v", err)
+	}
+	// Value marshal must also invoke MarshalJSON.
+	if _, err := json.Marshal(*orig); err != nil {
+		t.Fatalf("json.Marshal(*orig): %v", err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatalf("unmarshal wire: %v", err)
+	}
+	if wire["snapshotIsStale"] != true {
+		t.Fatalf("wire snapshotIsStale = %v, want true", wire["snapshotIsStale"])
+	}
+	wireWLs := wire["workloads"].([]any)
+	if wireWLs[0].(map[string]any)["spec"].(map[string]any)["priorityClassName"] != "legacy-low" {
+		t.Fatalf("wire w-default missing spec.priorityClassName: %+v", wireWLs[0])
+	}
+	if _, hasLegacy := wireWLs[2].(map[string]any)["spec"].(map[string]any)["priorityClassName"]; hasLegacy {
+		t.Fatalf("wire w-v1beta2 with PriorityClassRef should not emit legacy priorityClassName: %+v", wireWLs[2])
+	}
+
+	decoded, err := UnmarshalClusterSnapshot(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalClusterSnapshot round-trip: %v", err)
+	}
+	if !decoded.SnapshotIsStale || decoded.CapturedAtEpoch != 456.75 {
+		t.Fatalf("round-trip metadata mismatch: stale=%v epoch=%v", decoded.SnapshotIsStale, decoded.CapturedAtEpoch)
+	}
+	if decoded.LegacyPriorityClassNames[[2]string{"default", "w-default"}] != "legacy-low" ||
+		decoded.LegacyPriorityClassNames[[2]string{"team-a", "w-team"}] != "legacy-high" ||
+		decoded.LegacyPriorityClassNames[[2]string{"team-a", "w-v1beta2"}] != "" {
+		t.Fatalf("round-trip LegacyPriorityClassNames mismatch: %+v", decoded.LegacyPriorityClassNames)
+	}
+
+	// 2. Graceful decoding: string capturedAtEpoch, float priorityClasses, null/malformed slice entries.
+	quirkyJSON := `{
+		"capturedAtEpoch": "987.25",
+		"snapshotIsStale": true,
+		"priorityClasses": {"high": 100.0, "neg": -5.0, "badStr": "nope", "badBool": true},
+		"nodes": [null, "malformed", {"metadata": {"name": "n-good"}}],
+		"pods": [null, 42, {"metadata": {"name": "p-good", "namespace": "ns1"}}],
+		"workloads": [null, "bad", {"metadata": {"name": "w-good"}, "spec": {"priorityClassName": "legacy-pc"}}]
+	}`
+	quirky, err := UnmarshalClusterSnapshot([]byte(quirkyJSON))
+	if err != nil {
+		t.Fatalf("UnmarshalClusterSnapshot quirky: %v", err)
+	}
+	if quirky.CapturedAtEpoch != 987.25 || !quirky.SnapshotIsStale {
+		t.Fatalf("quirky epoch/stale = (%v, %v), want (987.25, true)", quirky.CapturedAtEpoch, quirky.SnapshotIsStale)
+	}
+	if len(quirky.PriorityClasses) != 2 || quirky.PriorityClasses["high"] != 100 || quirky.PriorityClasses["neg"] != -5 {
+		t.Fatalf("quirky PriorityClasses = %+v, want {high:100, neg:-5}", quirky.PriorityClasses)
+	}
+	if len(quirky.Nodes) != 1 || quirky.Nodes[0].Name != "n-good" {
+		t.Fatalf("quirky Nodes = %+v, want [n-good]", quirky.Nodes)
+	}
+	if len(quirky.Pods) != 1 || quirky.Pods[0].Name != "p-good" {
+		t.Fatalf("quirky Pods = %+v, want [p-good]", quirky.Pods)
+	}
+	if len(quirky.Workloads) != 1 || quirky.Workloads[0].Name != "w-good" {
+		t.Fatalf("quirky Workloads = %+v, want [w-good]", quirky.Workloads)
+	}
+	if quirky.LegacyPriorityClassNames[[2]string{"default", "w-good"}] != "legacy-pc" {
+		t.Fatalf("quirky LegacyPriorityClassNames = %+v", quirky.LegacyPriorityClassNames)
+	}
+
+	// Null-only workloads slice must produce 0 workloads (no phantom zero Workload{}).
+	nullOnly, err := UnmarshalClusterSnapshot([]byte(`{"workloads": [null]}`))
+	if err != nil {
+		t.Fatalf("UnmarshalClusterSnapshot null-only workloads: %v", err)
+	}
+	if len(nullOnly.Workloads) != 0 {
+		t.Fatalf("workloads:[null] decoded %d phantom workload(s): %+v", len(nullOnly.Workloads), nullOnly.Workloads)
+	}
+
+	// 3. Clone isolates all mutations and handles nil safely.
+	var nilSnap *ClusterSnapshot
+	if nilSnap.Clone() != nil {
+		t.Fatal("(*ClusterSnapshot)(nil).Clone() must return nil")
+	}
+	cloned := orig.Clone()
+	cloned.CapturedAtEpoch = 999
+	cloned.SnapshotIsStale = false
+	cloned.Nodes[0].Labels["role"] = "mutated"
+	cloned.Pods[0].Name = "mutated-pod"
+	cloned.Workloads[2].Spec.PriorityClassRef.Name = "mutated-pc"
+	cloned.PriorityClasses["high"] = 999
+	cloned.NodeCapacityTimeline[0].Capacity["cpu"] = 999
+	cloned.LegacyPriorityClassNames[[2]string{"default", "w-default"}] = "mutated-legacy"
+
+	if orig.CapturedAtEpoch != 456.75 || !orig.SnapshotIsStale ||
+		orig.Nodes[0].Labels["role"] != "worker" ||
+		orig.Pods[0].Name != "p1" ||
+		orig.Workloads[2].Spec.PriorityClassRef.Name != "modern-pc" ||
+		orig.PriorityClasses["high"] != 100 ||
+		orig.NodeCapacityTimeline[0].Capacity["cpu"] != 4 ||
+		orig.LegacyPriorityClassNames[[2]string{"default", "w-default"}] != "legacy-low" {
+		t.Fatalf("ClusterSnapshot.Clone did not isolate mutations; orig=%+v", orig)
 	}
 }

@@ -26,6 +26,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
@@ -117,6 +118,9 @@ func BootstrapInitialDeployments(
 	if len(initialDeployments) == 0 {
 		return nil
 	}
+	if client == nil {
+		return fmt.Errorf("chamber client is nil")
+	}
 	totalAdmitted, totalDesired := 0, 0
 	for _, d := range initialDeployments {
 		totalAdmitted += d.AdmittedReplicas
@@ -130,13 +134,18 @@ func BootstrapInitialDeployments(
 		)
 	}
 
-	initialApplyDocs := make([]*appsv1.Deployment, 0, len(initialDeployments))
+	initialApplyDocs := make([]runtime.Object, 0, len(initialDeployments))
 	var pausedToRestore []*appsv1.Deployment
 	for _, d := range initialDeployments {
 		if d.AdmittedReplicas > 0 && d.Manifest != nil && d.Manifest.Spec.Paused {
 			unpaused := d.Manifest.DeepCopy()
 			unpaused.Spec.Paused = false
-			initialApplyDocs = append(initialApplyDocs, unpaused)
+			uDoc, err := schema.ObjectToUnstructuredForSSA(unpaused, false)
+			if err != nil {
+				return fmt.Errorf("prepare unpaused t0 Deployment '%s/%s': %w", d.Namespace, d.AppliedName, err)
+			}
+			schema.EnsureMap(uDoc.Object, "spec")["paused"] = false
+			initialApplyDocs = append(initialApplyDocs, uDoc)
 			pausedToRestore = append(pausedToRestore, d.Manifest)
 		} else {
 			initialApplyDocs = append(initialApplyDocs, d.Manifest)
@@ -189,19 +198,28 @@ func BootstrapInitialDeployments(
 		wl      *kueuev1beta2.Workload
 	}
 	matchedByIdx := make(map[int][]podWLPair)
+	baseCtx := ensureContext(ctx)
 	waitStart := time.Now()
 	waitDeadline := waitStart.Add(30 * time.Second)
+	deadlineCtx, deadlineCancel := context.WithDeadline(baseCtx, waitDeadline)
+	defer deadlineCancel()
 
 	for time.Now().Before(waitDeadline) {
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
+		}
+		rem := time.Until(waitDeadline)
+		if rem <= 0 {
+			break
+		}
+		reqCtx := k8sclient.WithAttemptTimeout(deadlineCtx, min(rem, maxRunnerPollAttemptTimeout))
 		rsByDep := make(map[[2]string]map[string]bool)
 		podsByRS := make(map[[2]string][]string)
 		wlByPod := make(map[[2]string]*kueuev1beta2.Workload)
 
 		for _, nsQ := range namespaces {
 			if client != nil && client.Clientset() != nil {
-				rsCtx, rsCancel := withDefaultClientTimeout(ctx)
-				rsList, err := client.Clientset().AppsV1().ReplicaSets(nsQ).List(rsCtx, metav1.ListOptions{})
-				rsCancel()
+				rsList, err := client.Clientset().AppsV1().ReplicaSets(nsQ).List(reqCtx, metav1.ListOptions{})
 				if err == nil && rsList != nil {
 					for i := range rsList.Items {
 						rsIt := &rsList.Items[i]
@@ -220,9 +238,7 @@ func BootstrapInitialDeployments(
 						}
 					}
 				}
-				podCtx, podCancel := withDefaultClientTimeout(ctx)
-				podList, err := client.Clientset().CoreV1().Pods(nsQ).List(podCtx, metav1.ListOptions{})
-				podCancel()
+				podList, err := client.Clientset().CoreV1().Pods(nsQ).List(reqCtx, metav1.ListOptions{})
 				if err == nil && podList != nil {
 					for i := range podList.Items {
 						pIt := &podList.Items[i]
@@ -238,9 +254,7 @@ func BootstrapInitialDeployments(
 				}
 			}
 			if client != nil && client.Kueue() != nil {
-				wlCtx, wlCancel := withDefaultClientTimeout(ctx)
-				wlList, err := client.Kueue().KueueV1beta2().Workloads(nsQ).List(wlCtx, metav1.ListOptions{})
-				wlCancel()
+				wlList, err := client.Kueue().KueueV1beta2().Workloads(nsQ).List(reqCtx, metav1.ListOptions{})
 				if err == nil && wlList != nil {
 					for i := range wlList.Items {
 						wlIt := &wlList.Items[i]
@@ -344,9 +358,7 @@ func BootstrapInitialDeployments(
 			} else if payload, mErr := json.Marshal(workloadStatusMergePatch{Status: t.status}); mErr != nil {
 				err = fmt.Errorf("Failed to patch t0 Deployment Workload status '%s/%s': %w", t.ns, t.wlName, mErr)
 			} else {
-				reqCtx, cancel := withDefaultClientTimeout(c)
-				_, pErr := client.Kueue().KueueV1beta2().Workloads(t.ns).Patch(reqCtx, t.wlName, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
-				cancel()
+				_, pErr := client.Kueue().KueueV1beta2().Workloads(t.ns).Patch(c, t.wlName, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
 				if pErr != nil {
 					err = fmt.Errorf("Failed to patch t0 Deployment Workload status '%s/%s': %w", t.ns, t.wlName, pErr)
 				}
