@@ -994,3 +994,230 @@ func TestHungServerAttemptTimeoutTriggersReconnectAndSucceeds(t *testing.T) {
 		t.Fatalf("cancelOnCloseReadCloser not idempotent: cancelCount=%d err=%v", closedCount.Load(), cancelCtx.Err())
 	}
 }
+
+func TestReconnectRoundTripperIdempotentRetryGuard(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Direct unit checks for isIdempotentAfterSend.
+	idempotentCases := []struct {
+		name        string
+		method      string
+		contentType string
+		want        bool
+	}{
+		{"GET", http.MethodGet, "", true},
+		{"HEAD", http.MethodHead, "", true},
+		{"OPTIONS", http.MethodOptions, "", true},
+		{"PATCH SSA", http.MethodPatch, string(types.ApplyPatchType), true},
+		{"PATCH SSA with charset", http.MethodPatch, string(types.ApplyPatchType) + "; charset=utf-8", true},
+		{"PATCH SSA uppercase", http.MethodPatch, "APPLICATION/APPLY-PATCH+YAML", true},
+		{"PATCH SSA unparseable params", http.MethodPatch, string(types.ApplyPatchType) + "; bad=", true},
+		{"PATCH Merge", http.MethodPatch, string(types.MergePatchType), true},
+		{"PATCH Merge with charset", http.MethodPatch, string(types.MergePatchType) + "; charset=utf-8", true},
+		{"PATCH JSONPatch", http.MethodPatch, string(types.JSONPatchType), false},
+		{"PATCH StrategicMergePatch", http.MethodPatch, string(types.StrategicMergePatchType), false},
+		{"PATCH empty Content-Type", http.MethodPatch, "", false},
+		{"POST", http.MethodPost, "application/json", false},
+		{"PUT", http.MethodPut, "application/json", false},
+		{"DELETE", http.MethodDelete, "", false},
+	}
+	if isIdempotentAfterSend(nil) {
+		t.Fatal("isIdempotentAfterSend(nil) = true, want false")
+	}
+	for _, tc := range idempotentCases {
+		req, err := http.NewRequest(tc.method, "http://127.0.0.1/api/v1/namespaces/default/configmaps/cm1", nil)
+		if err != nil {
+			t.Fatalf("%s: NewRequest: %v", tc.name, err)
+		}
+		if tc.contentType != "" {
+			req.Header.Set("Content-Type", tc.contentType)
+		}
+		if got := isIdempotentAfterSend(req); got != tc.want {
+			t.Errorf("isIdempotentAfterSend(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	cmObj := func() *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+			ObjectMeta: metav1.ObjectMeta{Name: "cm1", Namespace: "default"},
+			Data:       map[string]string{"k": "v"},
+		}
+	}
+
+	// 2. Post-send HTTP 503: DELETE, PUT, JSONPatch, StrategicMergePatch must NOT retry;
+	// GET, ApplyPatch (SSA), and MergePatch MUST retry and recover.
+	for _, mode := range []string{"503", "eof"} {
+		t.Run("post_send_"+mode, func(t *testing.T) {
+			var attempts atomic.Int32
+			var reconnects atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				if attempts.Add(1) == 1 {
+					if mode == "503" {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"ServiceUnavailable","code":503}`))
+						return
+					}
+					hj, ok := w.(http.Hijacker)
+					if !ok {
+						t.Errorf("ResponseWriter does not implement http.Hijacker")
+						return
+					}
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+					}
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(cmObj())
+			}))
+			defer srv.Close()
+
+			c := newTestChamberClient(t, srv.URL, func(context.Context) error {
+				reconnects.Add(1)
+				return nil
+			})
+
+			nonIdempotentOps := []struct {
+				name string
+				fn   func() error
+			}{
+				{
+					name: "DELETE",
+					fn: func() error {
+						return c.Clientset().CoreV1().ConfigMaps("default").Delete(ctx, "cm1", metav1.DeleteOptions{})
+					},
+				},
+				{
+					name: "PUT",
+					fn: func() error {
+						_, err := c.Clientset().CoreV1().ConfigMaps("default").Update(ctx, cmObj(), metav1.UpdateOptions{})
+						return err
+					},
+				},
+				{
+					name: "PATCH_JSONPatch",
+					fn: func() error {
+						return c.PatchObj(ctx, "v1", "ConfigMap", "default", "cm1", types.JSONPatchType, []byte(`[{"op":"replace","path":"/data/k","value":"v2"}]`))
+					},
+				},
+				{
+					name: "PATCH_StrategicMergePatch",
+					fn: func() error {
+						_, err := c.Clientset().CoreV1().ConfigMaps("default").Patch(ctx, "cm1", types.StrategicMergePatchType, []byte(`{"data":{"k":"v2"}}`), metav1.PatchOptions{})
+						return err
+					},
+				},
+			}
+			for _, op := range nonIdempotentOps {
+				attempts.Store(0)
+				reconnects.Store(0)
+				err := op.fn()
+				if err == nil {
+					t.Errorf("%s (%s): expected error without retry, got nil", op.name, mode)
+				}
+				if got := attempts.Load(); got != 1 {
+					t.Errorf("%s (%s): attempts = %d, want 1", op.name, mode, got)
+				}
+				if got := reconnects.Load(); got != 0 {
+					t.Errorf("%s (%s): reconnects = %d, want 0", op.name, mode, got)
+				}
+			}
+
+			idempotentOps := []struct {
+				name string
+				fn   func() error
+			}{
+				{
+					name: "GET",
+					fn: func() error {
+						_, err := c.Clientset().CoreV1().ConfigMaps("default").Get(ctx, "cm1", metav1.GetOptions{})
+						return err
+					},
+				},
+				{
+					name: "PATCH_ApplyPatch",
+					fn: func() error {
+						return c.SSAApply(ctx, cmObj(), "")
+					},
+				},
+				{
+					name: "PATCH_MergePatch",
+					fn: func() error {
+						return c.PatchObj(ctx, "v1", "ConfigMap", "default", "cm1", types.MergePatchType, []byte(`{"data":{"k":"v2"}}`))
+					},
+				},
+			}
+			for _, op := range idempotentOps {
+				attempts.Store(0)
+				reconnects.Store(0)
+				if err := op.fn(); err != nil {
+					t.Errorf("%s (%s): expected retry recovery, got err=%v", op.name, mode, err)
+				}
+				if got := attempts.Load(); got != 2 {
+					t.Errorf("%s (%s): attempts = %d, want 2", op.name, mode, got)
+				}
+				wantReconnects := int32(0)
+				if mode == "eof" {
+					wantReconnects = 1
+				}
+				if got := reconnects.Load(); got != wantReconnects {
+					t.Errorf("%s (%s): reconnects = %d, want %d", op.name, mode, got, wantReconnects)
+				}
+			}
+		})
+	}
+
+	// 3. Pre-send ECONNREFUSED on DELETE and POST still retries and triggers reconnect.
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := closedSrv.URL
+	closedSrv.Close()
+
+	var refusedReconnects atomic.Int32
+	cDead := newTestChamberClient(t, deadURL, func(context.Context) error {
+		refusedReconnects.Add(1)
+		return nil
+	})
+	if err := cDead.Clientset().CoreV1().ConfigMaps("default").Delete(ctx, "cm1", metav1.DeleteOptions{}); err == nil {
+		t.Fatal("expected ECONNREFUSED error on DELETE")
+	}
+	if got := refusedReconnects.Load(); got != defaultChamberRetryAttempts-1 {
+		t.Fatalf("conn-refused DELETE reconnect calls = %d, want %d", got, defaultChamberRetryAttempts-1)
+	}
+
+	refusedReconnects.Store(0)
+	if _, err := cDead.Clientset().CoreV1().ConfigMaps("default").Create(ctx, cmObj(), metav1.CreateOptions{}); err == nil {
+		t.Fatal("expected ECONNREFUSED error on POST")
+	}
+	if got := refusedReconnects.Load(); got != defaultChamberRetryAttempts-1 {
+		t.Fatalf("conn-refused POST reconnect calls = %d, want %d", got, defaultChamberRetryAttempts-1)
+	}
+
+	// 4. HTTP 429 (rejected pre-execution) still retries for DELETE and JSONPatch.
+	var count429 atomic.Int32
+	srv429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if count429.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0.01")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"TooManyRequests","code":429}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(cmObj())
+	}))
+	defer srv429.Close()
+	c429 := newTestChamberClient(t, srv429.URL, nil)
+	if err := c429.Clientset().CoreV1().ConfigMaps("default").Delete(ctx, "cm1", metav1.DeleteOptions{}); err != nil || count429.Load() != 2 {
+		t.Fatalf("DELETE 429 retry failed: attempts=%d err=%v", count429.Load(), err)
+	}
+	count429.Store(0)
+	if err := c429.PatchObj(ctx, "v1", "ConfigMap", "default", "cm1", types.JSONPatchType, []byte(`[{"op":"replace","path":"/data/k","value":"v2"}]`)); err != nil || count429.Load() != 2 {
+		t.Fatalf("JSONPatch 429 retry failed: attempts=%d err=%v", count429.Load(), err)
+	}
+}

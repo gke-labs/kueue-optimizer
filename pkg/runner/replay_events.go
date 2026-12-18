@@ -519,6 +519,8 @@ func PodBelongsToWorkflow(
 	return false
 }
 
+var deleteWaitGoneTimeout = 5 * time.Second
+
 // DeleteWorkflowAndChildren foreground-deletes a workflow, its owned Jobs/ReplicaSets/Pods, and optionally waits for 404.
 func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberClient, delEv ScheduledWorkflowDeletion, waitGone bool) error {
 	if strings.TrimSpace(delEv.AppliedName) == "" {
@@ -597,13 +599,20 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 	}
 
 	if waitGone {
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			_, chkErr := client.GetUnstructured(ctx, delEv.ManifestAPIVersion, delEv.ManifestKind, delEv.Namespace, delEv.AppliedName)
+		waitDeadline := time.Now().Add(deleteWaitGoneTimeout)
+		waitCtx, waitCancel := context.WithDeadline(reqCtx, waitDeadline)
+		defer waitCancel()
+		for {
+			rem := time.Until(waitDeadline)
+			if rem <= 0 {
+				break
+			}
+			chkCtx := k8sclient.WithAttemptTimeout(waitCtx, min(rem, 2*time.Second))
+			_, chkErr := client.GetUnstructured(chkCtx, delEv.ManifestAPIVersion, delEv.ManifestKind, delEv.Namespace, delEv.AppliedName)
 			if k8sclient.IsStatusNotFound(chkErr) {
 				break
 			}
-			if schema.SleepContext(ctx, 100*time.Millisecond) != nil {
+			if schema.SleepContext(waitCtx, 100*time.Millisecond) != nil {
 				break
 			}
 		}

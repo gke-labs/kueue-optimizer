@@ -108,7 +108,7 @@ func pinTemplateToHosts(tpl *unstructured.Unstructured, cleanHosts []string) {
 	specObj := schema.EnsureMap(tpl.Object, "spec")
 	if len(cleanHosts) == 1 {
 		nsMap := schema.EnsureMap(specObj, "nodeSelector")
-		if _, exists := nsMap[hostnameLabel]; exists {
+		if strings.TrimSpace(schema.FormatScalar(nsMap[hostnameLabel])) != "" {
 			return
 		}
 		nsMap[hostnameLabel] = cleanHosts[0]
@@ -227,13 +227,9 @@ func syncPodServiceAccountMounts(workerDoc *unstructured.Unstructured, mgrPod *c
 	if mSpec.AutomountServiceAccountToken != nil && specObj["automountServiceAccountToken"] == nil {
 		setSpecField("automountServiceAccountToken", *mSpec.AutomountServiceAccountToken)
 	}
-	nameOf := func(item any) string { return schema.FormatScalar(schema.AsMap(item)["name"]) }
-	cloneItem := func(item any) any { return schema.DeepCopy(item) }
 	if merged, ok := mergeKubeAPIAccessNamedEntries(
 		schema.AsSlice(specObj["volumes"]),
 		schema.AsSlice(mgrSpec["volumes"]),
-		nameOf,
-		cloneItem,
 	); ok {
 		setSpecField("volumes", merged)
 	}
@@ -263,8 +259,6 @@ func syncPodServiceAccountMounts(workerDoc *unstructured.Unstructured, mgrPod *c
 			if merged, ok := mergeKubeAPIAccessNamedEntries(
 				schema.AsSlice(cMap["volumeMounts"]),
 				schema.AsSlice(mc["volumeMounts"]),
-				nameOf,
-				cloneItem,
 			); ok {
 				cMap["volumeMounts"] = merged
 				dst[i] = cMap
@@ -279,34 +273,27 @@ func syncPodServiceAccountMounts(workerDoc *unstructured.Unstructured, mgrPod *c
 	syncContainers("initContainers")
 }
 
-func mergeKubeAPIAccessNamedEntries[T any](dst, src []T, nameOf func(T) string, clone func(T) T) ([]T, bool) {
+func mergeKubeAPIAccessNamedEntries(dst, src []any) ([]any, bool) {
 	if len(src) == 0 {
 		return nil, false
 	}
-	if len(dst) == 0 {
-		cp := make([]T, len(src))
-		for i, item := range src {
-			cp[i] = clone(item)
-		}
-		return cp, true
-	}
-	var srcSA []T
+	var srcSA []any
 	for _, item := range src {
-		if strings.HasPrefix(nameOf(item), "kube-api-access-") {
+		if strings.HasPrefix(schema.FormatScalar(schema.AsMap(item)["name"]), "kube-api-access-") {
 			srcSA = append(srcSA, item)
 		}
 	}
 	if len(srcSA) == 0 {
 		return nil, false
 	}
-	kept := make([]T, 0, len(dst)+len(srcSA))
+	kept := make([]any, 0, len(dst)+len(srcSA))
 	for _, item := range dst {
-		if !strings.HasPrefix(nameOf(item), "kube-api-access-") {
+		if !strings.HasPrefix(schema.FormatScalar(schema.AsMap(item)["name"]), "kube-api-access-") {
 			kept = append(kept, item)
 		}
 	}
 	for _, item := range srcSA {
-		kept = append(kept, clone(item))
+		kept = append(kept, schema.DeepCopy(item))
 	}
 	return kept, true
 }

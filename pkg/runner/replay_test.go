@@ -21,16 +21,20 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
@@ -347,5 +351,292 @@ func TestRunTestrunnerFlagValidationExitCodes(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "[dry-run] Would tear down chamber") {
 		t.Fatalf("unexpected cleanup dry-run stdout: %q", out.String())
+	}
+}
+
+func TestPostT0NodeUpdateDoesNotClobberLiveNodeInfo(t *testing.T) {
+	dir := t.TempDir()
+	infraPath := filepath.Join(dir, "infra.json")
+	wfPath := filepath.Join(dir, "workflows.json")
+
+	writeJSONLFile(t, infraPath, []any{
+		map[string]any{
+			"timestamp": "2026-01-01T00:00:00Z",
+			"eventType": "New",
+			"payload": map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Node",
+				"metadata": map[string]any{
+					"name":   "node-arm64",
+					"labels": map[string]any{"kubernetes.io/hostname": "node-arm64"},
+				},
+				"status": map[string]any{
+					"allocatable": map[string]any{"cpu": "8", "memory": "16Gi", "pods": "110"},
+					"capacity":    map[string]any{"cpu": "8", "memory": "16Gi", "pods": "110"},
+					"nodeInfo": map[string]any{
+						"architecture":    "arm64",
+						"kubeletVersion":  "v1.31.2",
+						"operatingSystem": "linux",
+					},
+				},
+			},
+		},
+		// Post-t0 capacity-bearing Update with omitted status.nodeInfo must NOT emit synthetic amd64/fake nodeInfo.
+		map[string]any{
+			"timestamp": "2026-01-01T00:00:30Z",
+			"eventType": "Update",
+			"payload": map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Node",
+				"metadata": map[string]any{
+					"name":   "node-arm64",
+					"labels": map[string]any{"kubernetes.io/hostname": "node-arm64"},
+				},
+				"status": map[string]any{
+					"allocatable": map[string]any{"cpu": "16", "memory": "32Gi", "pods": "110"},
+					"capacity":    map[string]any{"cpu": "16", "memory": "32Gi", "pods": "110"},
+				},
+			},
+		},
+		// Post-t0 capacity-bearing Update with explicit partial status.nodeInfo preserves only the explicit field.
+		map[string]any{
+			"timestamp": "2026-01-01T00:00:40Z",
+			"eventType": "Update",
+			"payload": map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Node",
+				"metadata": map[string]any{
+					"name":   "node-arm64",
+					"labels": map[string]any{"kubernetes.io/hostname": "node-arm64"},
+				},
+				"status": map[string]any{
+					"allocatable": map[string]any{"cpu": "16", "memory": "32Gi", "pods": "110"},
+					"capacity":    map[string]any{"cpu": "16", "memory": "32Gi", "pods": "110"},
+					"nodeInfo": map[string]any{
+						"kubeletVersion": "v1.32.0",
+					},
+				},
+			},
+		},
+		// Post-t0 New Node with omitted status.nodeInfo still receives KWOK default nodeInfo.
+		map[string]any{
+			"timestamp": "2026-01-01T00:00:50Z",
+			"eventType": "New",
+			"payload": map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Node",
+				"metadata": map[string]any{
+					"name":   "node-post-new",
+					"labels": map[string]any{"kubernetes.io/hostname": "node-post-new"},
+				},
+				"status": map[string]any{
+					"allocatable": map[string]any{"cpu": "4", "memory": "8Gi", "pods": "110"},
+					"capacity":    map[string]any{"cpu": "4", "memory": "8Gi", "pods": "110"},
+				},
+			},
+		},
+	})
+	writeJSONLFile(t, wfPath, nil)
+
+	initWin := 5.0
+	bundle, err := LoadScenarioBundle(LoadScenarioOptions{
+		ScenarioDir:      dir,
+		Speedup:          1.0,
+		InitialWindowSec: &initWin,
+	})
+	if err != nil {
+		t.Fatalf("LoadScenarioBundle: %v", err)
+	}
+	if len(bundle.ScheduledInfraEvents) != 3 {
+		t.Fatalf("ScheduledInfraEvents len = %d, want 3", len(bundle.ScheduledInfraEvents))
+	}
+
+	evUpdateOmitted := bundle.ScheduledInfraEvents[0]
+	evUpdateExplicit := bundle.ScheduledInfraEvents[1]
+	evPostNew := bundle.ScheduledInfraEvents[2]
+
+	postNewNode, err := schema.FromUnstructured[corev1.Node](evPostNew.Manifest)
+	if err != nil {
+		t.Fatalf("decode post-t0 New Node: %v", err)
+	}
+	if postNewNode.Status.NodeInfo.Architecture != "amd64" || postNewNode.Status.NodeInfo.KubeletVersion != "fake" {
+		t.Fatalf("post-t0 New Node nodeInfo = %+v, want KWOK defaults (amd64/fake)", postNewNode.Status.NodeInfo)
+	}
+
+	var mu sync.Mutex
+	var statusPatches []map[string]any
+	client, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/node-arm64":
+			_ = json.NewEncoder(w).Encode(&corev1.Node{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Node"},
+				ObjectMeta: metav1.ObjectMeta{Name: "node-arm64", Labels: map[string]string{"kubernetes.io/hostname": "node-arm64"}},
+				Status: corev1.NodeStatus{
+					NodeInfo: corev1.NodeSystemInfo{
+						Architecture:    "arm64",
+						KubeletVersion:  "v1.31.2",
+						OperatingSystem: "linux",
+					},
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/node-arm64/status":
+			var p map[string]any
+			if err := json.Unmarshal(bodyBytes, &p); err != nil {
+				t.Errorf("unmarshal status patch: %v", err)
+			}
+			mu.Lock()
+			statusPatches = append(statusPatches, p)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-arm64"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-arm64"}}`))
+		}
+	})
+
+	if _, _, err := ExecuteScheduledInfraEvent(context.Background(), client, bundle, evUpdateOmitted, 30.0, &InfraEventDeps{}); err != nil {
+		t.Fatalf("ExecuteScheduledInfraEvent(omitted nodeInfo): %v", err)
+	}
+	if _, _, err := ExecuteScheduledInfraEvent(context.Background(), client, bundle, evUpdateExplicit, 40.0, &InfraEventDeps{}); err != nil {
+		t.Fatalf("ExecuteScheduledInfraEvent(explicit nodeInfo): %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(statusPatches) != 2 {
+		t.Fatalf("captured %d status patches, want 2", len(statusPatches))
+	}
+	stOmitted := schema.AsMap(statusPatches[0]["status"])
+	if _, hasNodeInfo := stOmitted["nodeInfo"]; hasNodeInfo {
+		t.Fatalf("post-t0 Update with omitted nodeInfo unexpectedly emitted status.nodeInfo: %#v", stOmitted["nodeInfo"])
+	}
+	allocOmitted := schema.AsMap(stOmitted["allocatable"])
+	if allocOmitted["cpu"] != "16" {
+		t.Fatalf("post-t0 Update allocatable.cpu = %v, want 16", allocOmitted["cpu"])
+	}
+
+	stExplicit := schema.AsMap(statusPatches[1]["status"])
+	niExplicit := schema.AsMap(stExplicit["nodeInfo"])
+	if len(niExplicit) != 1 || niExplicit["kubeletVersion"] != "v1.32.0" {
+		t.Fatalf("post-t0 Update with explicit kubeletVersion emitted nodeInfo = %#v, want ONLY {kubeletVersion: v1.32.0}", niExplicit)
+	}
+}
+
+func TestApplyScenarioQueuesDiagnosticsFastFailBounded(t *testing.T) {
+	origDiagTimeout := queueDiagTimeout
+	queueDiagTimeout = 100 * time.Millisecond
+	defer func() { queueDiagTimeout = origDiagTimeout }()
+
+	cqDoc := &kueuev1beta2.ClusterQueue{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "kueue.x-k8s.io/v1beta2", Kind: "ClusterQueue"},
+		ObjectMeta: metav1.ObjectMeta{Name: "cq-stall"},
+	}
+
+	// 1. Diagnostic AdmissionChecks List returning HTTP 503 executes a single fast-fail attempt (no retries).
+	var acAttempts503 atomic.Int32
+	client503, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/clusterqueues/cq-stall"):
+			_, _ = w.Write([]byte(`{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"ClusterQueue","metadata":{"name":"cq-stall"}}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/clusterqueues"):
+			_ = json.NewEncoder(w).Encode(&kueuev1beta2.ClusterQueueList{
+				Items: []kueuev1beta2.ClusterQueue{{
+					ObjectMeta: metav1.ObjectMeta{Name: "cq-stall"},
+				}},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/localqueues"):
+			_ = json.NewEncoder(w).Encode(&kueuev1beta2.LocalQueueList{})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/admissionchecks"):
+			acAttempts503.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","code":503}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+
+	_, err := ApplyScenarioQueuesAndWait(context.Background(), client503, []runtime.Object{cqDoc}, ApplyScenarioQueuesOptions{
+		Timeout: 40 * time.Millisecond,
+	})
+	if err == nil || !strings.Contains(err.Error(), "timed out waiting for ClusterQueues and LocalQueues to become Active") {
+		t.Fatalf("ApplyScenarioQueuesAndWait(503 diag) err = %v, want queue-wait timeout", err)
+	}
+	if got := acAttempts503.Load(); got != 1 {
+		t.Fatalf("diagnostic AdmissionChecks List attempts = %d, want 1 (fast-fail)", got)
+	}
+
+	// 2. Wedged/hung diagnostic List calls are strictly bounded by queueDiagTimeout.
+	var acHungAttempts atomic.Int32
+	clientHung, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/clusterqueues/cq-stall"):
+			_, _ = w.Write([]byte(`{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"ClusterQueue","metadata":{"name":"cq-stall"}}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/clusterqueues"):
+			<-r.Context().Done()
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/admissionchecks"):
+			acHungAttempts.Add(1)
+			<-r.Context().Done()
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+
+	start := time.Now()
+	_, err = ApplyScenarioQueuesAndWait(context.Background(), clientHung, []runtime.Object{cqDoc}, ApplyScenarioQueuesOptions{
+		Timeout: 50 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "timed out waiting for ClusterQueues and LocalQueues to become Active") {
+		t.Fatalf("ApplyScenarioQueuesAndWait(hung diag) err = %v, want queue-wait timeout", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("ApplyScenarioQueuesAndWait(hung diag) took %v, expected bounded fast-fail timeout (~250ms)", elapsed)
+	}
+	if got := acHungAttempts.Load(); got != 1 {
+		t.Fatalf("hung diagnostic AdmissionChecks List attempts = %d, want 1", got)
+	}
+}
+
+func TestDeleteWorkflowAndChildrenWaitGoneBounded(t *testing.T) {
+	origWait := deleteWaitGoneTimeout
+	deleteWaitGoneTimeout = 150 * time.Millisecond
+	defer func() { deleteWaitGoneTimeout = origWait }()
+
+	var getHits atomic.Int32
+	client, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/jobs/job-hung"):
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/default/pods":
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"PodList","items":[]}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/jobs/job-hung"):
+			getHits.Add(1)
+			<-r.Context().Done()
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+
+	start := time.Now()
+	err := DeleteWorkflowAndChildren(context.Background(), client, ScheduledWorkflowDeletion{
+		ManifestAPIVersion: "batch/v1",
+		ManifestKind:       "Job",
+		ObjectKind:         "Job",
+		Namespace:          "default",
+		AppliedName:        "job-hung",
+	}, true)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("DeleteWorkflowAndChildren: %v", err)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("DeleteWorkflowAndChildren(waitGone=true) took %v, expected bounded wait near 150ms", elapsed)
+	}
+	if got := getHits.Load(); got < 1 || got > 2 {
+		t.Fatalf("hung waitGone GET attempts = %d, want 1-2 bounded attempts", got)
 	}
 }

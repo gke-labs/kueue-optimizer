@@ -2366,3 +2366,228 @@ func TestPass11ChamberStatusReconnectFastFailAndDirectGVRDelete(t *testing.T) {
 		}
 	})
 }
+
+func TestPass12BoundedStatusAndConnectivityOnHungChamber(t *testing.T) {
+	if att, rpc, query := statusQueryTimeouts(0); att != 10*time.Second || rpc != 30*time.Second || query != 45*time.Second {
+		t.Fatalf("statusQueryTimeouts(0) = (%v, %v, %v), want (10s, 30s, 45s)", att, rpc, query)
+	}
+
+	newHungServer := func(t *testing.T, hits *atomic.Int32) *httptest.Server {
+		t.Helper()
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			if hits != nil {
+				hits.Add(1)
+			}
+			select {
+			case <-r.Context().Done():
+			case <-done:
+			}
+		}))
+		t.Cleanup(func() {
+			close(done)
+			srv.Close()
+		})
+		return srv
+	}
+
+	overrideStatusDefaults := func(t *testing.T, attempt, rpc, query time.Duration) {
+		t.Helper()
+		origAttempt, origRPC, origQuery := statusDefaultAttemptTimeout, statusDefaultRequestTimeout, statusDefaultQueryTimeout
+		statusDefaultAttemptTimeout = attempt
+		statusDefaultRequestTimeout = rpc
+		statusDefaultQueryTimeout = query
+		t.Cleanup(func() {
+			statusDefaultAttemptTimeout = origAttempt
+			statusDefaultRequestTimeout = origRPC
+			statusDefaultQueryTimeout = origQuery
+		})
+	}
+
+	// 1. QueryClusterStatus with FastFail=false and RequestTimeout=0 bounds dead/hung chambers
+	// on both un-deadlined context.Background() and long-deadlined parent contexts while still
+	// triggering reconnect before giving up.
+	t.Run("status_default_timeout_bounded_on_hung_chamber", func(t *testing.T) {
+		overrideStatusDefaults(t, 60*time.Millisecond, 350*time.Millisecond, 550*time.Millisecond)
+		var hits, reconnectCalls atomic.Int32
+		srv := newHungServer(t, &hits)
+
+		cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, func(rCtx context.Context) error {
+			reconnectCalls.Add(1)
+			<-rCtx.Done()
+			return rCtx.Err()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cc.Close()
+		mgr, err := NewChamberManager(ChamberOptions{ChamberNamespace: "ch-p12-status-def", ChamberClient: cc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		start := time.Now()
+		snap := QueryClusterStatus(context.Background(), mgr, QueryClusterStatusOptions{
+			IncludeKueueWorkloads: true,
+			FastFail:              false,
+			RequestTimeout:        0,
+		})
+		elapsed := time.Since(start)
+		if snap.Reachable {
+			t.Fatalf("expected Reachable=false on permanently hung server, got true")
+		}
+		if reconnectCalls.Load() < 1 || hits.Load() < 1 {
+			t.Fatalf("expected hung default status attempt to trigger reconnect before timing out, got hits=%d reconnects=%d", hits.Load(), reconnectCalls.Load())
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("QueryClusterStatus(RequestTimeout=0, context.Background()) took too long: %v", elapsed)
+		}
+
+		// Long parent deadline (30m) must also be tightened to the status query budget.
+		beforeReconnects := reconnectCalls.Load()
+		longCtx, longCancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer longCancel()
+		start = time.Now()
+		snapLong := QueryClusterStatus(longCtx, mgr, QueryClusterStatusOptions{
+			IncludeKueueWorkloads: true,
+			FastFail:              false,
+			RequestTimeout:        0,
+		})
+		elapsed = time.Since(start)
+		if snapLong.Reachable {
+			t.Fatalf("expected Reachable=false on 30m parent ctx against hung server")
+		}
+		if reconnectCalls.Load() <= beforeReconnects {
+			t.Fatalf("expected reconnect on 30m parent ctx hung attempt")
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("QueryClusterStatus(RequestTimeout=0, 30m ctx) took too long: %v", elapsed)
+		}
+	})
+
+	// 2. QueryClusterStatus with FastFail=false and explicit RequestTimeout=50ms on un-deadlined
+	// context.Background() triggers reconnect and terminates boundedly against a permanently hung server.
+	t.Run("status_explicit_timeout_bounded_on_hung_chamber", func(t *testing.T) {
+		var hits, reconnectCalls atomic.Int32
+		srv := newHungServer(t, &hits)
+
+		cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, func(context.Context) error {
+			reconnectCalls.Add(1)
+			return errors.New("simulated reconnect failure")
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cc.Close()
+		mgr, err := NewChamberManager(ChamberOptions{ChamberNamespace: "ch-p12-status-50ms", ChamberClient: cc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		start := time.Now()
+		snap := QueryClusterStatus(context.Background(), mgr, QueryClusterStatusOptions{
+			IncludeKueueWorkloads: true,
+			FastFail:              false,
+			RequestTimeout:        50 * time.Millisecond,
+		})
+		elapsed := time.Since(start)
+		if snap.Reachable {
+			t.Fatalf("expected Reachable=false on permanently hung server")
+		}
+		if reconnectCalls.Load() < 1 || hits.Load() < 2 {
+			t.Fatalf("expected reconnect + retry before bounded termination, got hits=%d reconnects=%d", hits.Load(), reconnectCalls.Load())
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("QueryClusterStatus(RequestTimeout=50ms, context.Background()) took too long: %v", elapsed)
+		}
+	})
+
+	// 3. VerifyMultiKueueConnectivity (fastFail=false, perReqTimeout=0) bounds dead/hung chambers
+	// on un-deadlined context.Background() while still triggering reconnect.
+	t.Run("multikueue_connectivity_default_timeout_bounded_on_hung_chamber", func(t *testing.T) {
+		overrideStatusDefaults(t, 60*time.Millisecond, 350*time.Millisecond, 550*time.Millisecond)
+		topo, err := BuildMultiKueueTopology(MultiKueueTopologyOptions{WorkerCount: 1, NamespacePrefix: "mk-p12-def"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fed, err := CreateMultiKueueFederation(topo, CreateMultiKueueFederationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fed.Close()
+
+		var hits, reconnectCalls atomic.Int32
+		srv := newHungServer(t, &hits)
+		cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, func(rCtx context.Context) error {
+			reconnectCalls.Add(1)
+			<-rCtx.Done()
+			return rCtx.Err()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cc.Close()
+		fed.Manager.chamberClient = cc
+
+		start := time.Now()
+		rep, err := VerifyMultiKueueConnectivity(context.Background(), fed)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("VerifyMultiKueueConnectivity returned unexpected error: %v", err)
+		}
+		if rep == nil || rep.AllReady {
+			t.Fatalf("expected AllReady=false on permanently hung server, got %+v", rep)
+		}
+		if reconnectCalls.Load() < 1 || hits.Load() < 1 {
+			t.Fatalf("expected reconnect trigger on hung connectivity call, got hits=%d reconnects=%d", hits.Load(), reconnectCalls.Load())
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("VerifyMultiKueueConnectivity(context.Background()) took too long: %v", elapsed)
+		}
+	})
+
+	// 4. verifyMultiKueueConnectivity (fastFail=false, perReqTimeout=50ms) on un-deadlined
+	// context.Background() triggers reconnect and terminates boundedly even when reconnect hangs.
+	t.Run("multikueue_connectivity_explicit_timeout_bounded_on_hung_chamber", func(t *testing.T) {
+		topo, err := BuildMultiKueueTopology(MultiKueueTopologyOptions{WorkerCount: 1, NamespacePrefix: "mk-p12-50ms"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fed, err := CreateMultiKueueFederation(topo, CreateMultiKueueFederationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fed.Close()
+
+		var hits, reconnectCalls atomic.Int32
+		srv := newHungServer(t, &hits)
+		cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, func(rCtx context.Context) error {
+			reconnectCalls.Add(1)
+			<-rCtx.Done()
+			return rCtx.Err()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cc.Close()
+		fed.Manager.chamberClient = cc
+
+		start := time.Now()
+		rep, err := verifyMultiKueueConnectivity(context.Background(), fed, false, 50*time.Millisecond)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("verifyMultiKueueConnectivity returned unexpected error: %v", err)
+		}
+		if rep == nil || rep.AllReady {
+			t.Fatalf("expected AllReady=false on permanently hung server, got %+v", rep)
+		}
+		if reconnectCalls.Load() < 1 || hits.Load() < 1 {
+			t.Fatalf("expected reconnect trigger on hung connectivity call, got hits=%d reconnects=%d", hits.Load(), reconnectCalls.Load())
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("verifyMultiKueueConnectivity(perReqTimeout=50ms, context.Background()) took too long: %v", elapsed)
+		}
+	})
+}

@@ -385,3 +385,26 @@ func TestK8sConditionAndOrderNamespacesHelpers(t *testing.T) {
 		t.Errorf("OrderNamespacesFirst = %v", gotNames)
 	}
 }
+
+func TestEnsureMapPromotesMapStringString(t *testing.T) {
+	parent := map[string]any{
+		"nodeSelector": map[string]string{
+			"pool":                   "gpu",
+			"kubernetes.io/hostname": "node-1",
+		},
+		"empty": map[string]string(nil),
+	}
+	ns := EnsureMap(parent, "nodeSelector")
+	if ns["pool"] != "gpu" || ns["kubernetes.io/hostname"] != "node-1" {
+		t.Fatalf("EnsureMap wiped map[string]string entries: %#v", ns)
+	}
+	ns["rack"] = "r1"
+	stored, ok := parent["nodeSelector"].(map[string]any)
+	if !ok || stored["pool"] != "gpu" || stored["rack"] != "r1" {
+		t.Fatalf("EnsureMap did not store promoted map[string]any in parent: %#v", parent["nodeSelector"])
+	}
+	empty := EnsureMap(parent, "empty")
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("EnsureMap on nil map[string]string = %#v, want empty non-nil map", empty)
+	}
+}

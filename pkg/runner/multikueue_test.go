@@ -17,14 +17,24 @@ package runner
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/rest"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func TestEnsureMultiKueueClusterKubeconfig(t *testing.T) {
@@ -285,5 +295,242 @@ func TestClusterProgressVanishGraceAndReappearance(t *testing.T) {
 	prog.Observe(map[[2]string]bool{}, map[[3]string]string{}, map[[2]string]bool{wk: true}, t0.Add(12*time.Second))
 	if prog.AllDone() || prog.VanishedAssumedFinished[wk] {
 		t.Fatalf("reappeared unfinished workload should reset AllDone() to false")
+	}
+}
+
+func TestSyncPodServiceAccountMountsEmptyDstIsolation(t *testing.T) {
+	namesOf := func(v any) []string {
+		var out []string
+		for _, item := range schema.AsSlice(v) {
+			out = append(out, schema.FormatScalar(schema.AsMap(item)["name"]))
+		}
+		return out
+	}
+
+	mgrPodWithSA := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{
+				{Name: "mgr-extra", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+				{Name: "kube-api-access-abc", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			},
+			Containers: []corev1.Container{
+				{
+					Name: "main",
+					VolumeMounts: []corev1.VolumeMount{
+						{Name: "mgr-extra", MountPath: "/mgr-extra"},
+						{Name: "kube-api-access-abc", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount"},
+					},
+				},
+			},
+		},
+	}
+
+	// 1. Worker with volumes=[worker-vol] and empty container volumeMounts copies ONLY kube-api-access-abc.
+	workerDoc := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"spec": map[string]any{
+				"volumes": []any{
+					map[string]any{"name": "worker-vol", "emptyDir": map[string]any{}},
+				},
+				"containers": []any{
+					map[string]any{"name": "main", "image": "busybox"},
+				},
+			},
+		},
+	}
+	syncPodServiceAccountMounts(workerDoc, mgrPodWithSA)
+
+	spec := schema.AsMap(workerDoc.Object["spec"])
+	if got := namesOf(spec["volumes"]); !slices.Equal(got, []string{"worker-vol", "kube-api-access-abc"}) {
+		t.Fatalf("volumes = %v, want [worker-vol kube-api-access-abc]", got)
+	}
+	mainC := schema.AsMap(schema.AsSlice(spec["containers"])[0])
+	if got := namesOf(mainC["volumeMounts"]); !slices.Equal(got, []string{"kube-api-access-abc"}) {
+		t.Fatalf("volumeMounts = %v, want [kube-api-access-abc]", got)
+	}
+
+	// 2. Worker with empty volumes AND empty volumeMounts still copies ONLY kube-api-access-abc (never mgr-extra).
+	workerEmpty := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"spec": map[string]any{
+				"containers": []any{
+					map[string]any{"name": "main", "image": "busybox"},
+				},
+			},
+		},
+	}
+	syncPodServiceAccountMounts(workerEmpty, mgrPodWithSA)
+
+	specEmpty := schema.AsMap(workerEmpty.Object["spec"])
+	if got := namesOf(specEmpty["volumes"]); !slices.Equal(got, []string{"kube-api-access-abc"}) {
+		t.Fatalf("empty-dst volumes = %v, want [kube-api-access-abc]", got)
+	}
+	mainEmpty := schema.AsMap(schema.AsSlice(specEmpty["containers"])[0])
+	if got := namesOf(mainEmpty["volumeMounts"]); !slices.Equal(got, []string{"kube-api-access-abc"}) {
+		t.Fatalf("empty-dst volumeMounts = %v, want [kube-api-access-abc]", got)
+	}
+
+	// 3. When mgrPod has ONLY non-SA volumes/mounts, workerDoc is left completely unchanged.
+	mgrPodNonSA := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{
+				{Name: "mgr-extra", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			},
+			Containers: []corev1.Container{
+				{
+					Name: "main",
+					VolumeMounts: []corev1.VolumeMount{
+						{Name: "mgr-extra", MountPath: "/mgr-extra"},
+					},
+				},
+			},
+		},
+	}
+	workerUntouched := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"spec": map[string]any{
+				"volumes": []any{
+					map[string]any{"name": "worker-vol", "emptyDir": map[string]any{}},
+				},
+				"containers": []any{
+					map[string]any{"name": "main", "image": "busybox"},
+				},
+			},
+		},
+	}
+	syncPodServiceAccountMounts(workerUntouched, mgrPodNonSA)
+
+	specUntouched := schema.AsMap(workerUntouched.Object["spec"])
+	if got := namesOf(specUntouched["volumes"]); !slices.Equal(got, []string{"worker-vol"}) {
+		t.Fatalf("non-SA mgrPod mutated volumes to %v, want [worker-vol]", got)
+	}
+	mainUntouched := schema.AsMap(schema.AsSlice(specUntouched["containers"])[0])
+	if _, hasMounts := mainUntouched["volumeMounts"]; hasMounts {
+		t.Fatalf("non-SA mgrPod unexpectedly added volumeMounts: %#v", mainUntouched["volumeMounts"])
+	}
+}
+
+func TestPinTemplateToHostsMapStringStringAndEmptyHostname(t *testing.T) {
+	// 1. Existing map[string]string nodeSelector is preserved when pinning 1 host.
+	tplPreserve := &unstructured.Unstructured{
+		Object: map[string]any{
+			"spec": map[string]any{
+				"nodeSelector": map[string]string{"pool": "gpu"},
+			},
+		},
+	}
+	pinTemplateToHosts(tplPreserve, []string{"node-1"})
+	nsPreserve := schema.AsMap(schema.AsMap(tplPreserve.Object["spec"])["nodeSelector"])
+	if nsPreserve["pool"] != "gpu" || nsPreserve[hostnameLabel] != "node-1" {
+		t.Fatalf("nodeSelector = %#v, want pool=gpu and %s=node-1", nsPreserve, hostnameLabel)
+	}
+
+	// 2. Existing non-empty kubernetes.io/hostname in map[string]string is NOT overwritten.
+	tplExistingHost := &unstructured.Unstructured{
+		Object: map[string]any{
+			"spec": map[string]any{
+				"nodeSelector": map[string]string{
+					"pool":        "gpu",
+					hostnameLabel: "node-a",
+				},
+			},
+		},
+	}
+	pinTemplateToHosts(tplExistingHost, []string{"node-b"})
+	nsExisting := schema.AsMap(schema.AsMap(tplExistingHost.Object["spec"])["nodeSelector"])
+	if nsExisting["pool"] != "gpu" || nsExisting[hostnameLabel] != "node-a" {
+		t.Fatalf("nodeSelector = %#v, want pool=gpu and %s=node-a (preserved)", nsExisting, hostnameLabel)
+	}
+
+	// 3. Empty kubernetes.io/hostname: "" does NOT block pinning.
+	tplEmptyHost := &unstructured.Unstructured{
+		Object: map[string]any{
+			"spec": map[string]any{
+				"nodeSelector": map[string]string{
+					"pool":        "gpu",
+					hostnameLabel: "",
+				},
+			},
+		},
+	}
+	pinTemplateToHosts(tplEmptyHost, []string{"node-c"})
+	nsEmpty := schema.AsMap(schema.AsMap(tplEmptyHost.Object["spec"])["nodeSelector"])
+	if nsEmpty["pool"] != "gpu" || nsEmpty[hostnameLabel] != "node-c" {
+		t.Fatalf("nodeSelector = %#v, want pool=gpu and %s=node-c", nsEmpty, hostnameLabel)
+	}
+}
+
+func TestPollWorkloadsDetailedBoundedOnHungServer(t *testing.T) {
+	var hits atomic.Int32
+	mgr := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		<-r.Context().Done()
+	}))
+
+	start := time.Now()
+	_, err := pollWorkloadsDetailed(context.Background(), mgr, []string{"default"}, false, 120*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected timeout error from pollWorkloadsDetailed against hung server")
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("pollWorkloadsDetailed took %v, expected bounded timeout near 120ms", elapsed)
+	}
+	if got := hits.Load(); got < 1 || got > 2 {
+		t.Fatalf("hung server received %d attempts, want 1-2 bounded attempts (not 6 retries)", got)
+	}
+}
+
+func TestHostPollersRespectDeadlineOnHungServer(t *testing.T) {
+	var depHits atomic.Int32
+	var podHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/deployments/") {
+			depHits.Add(1)
+		} else if strings.Contains(r.URL.Path, "/pods") {
+			podHits.Add(1)
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	host, err := k8sclient.NewHostClientFromConfig(&rest.Config{
+		Host:          srv.URL,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	})
+	if err != nil {
+		t.Fatalf("NewHostClientFromConfig: %v", err)
+	}
+
+	startDep := time.Now()
+	depErr := waitDeploymentReady(context.Background(), host, "test-ns", "kwok-kube-apiserver", 150*time.Millisecond, nil)
+	elapsedDep := time.Since(startDep)
+	if depErr == nil || !strings.Contains(depErr.Error(), "timed out waiting for test-ns/deployment/kwok-kube-apiserver rollout") {
+		t.Fatalf("waitDeploymentReady err = %v, want rollout timeout error", depErr)
+	}
+	if elapsedDep > 1500*time.Millisecond {
+		t.Fatalf("waitDeploymentReady took %v, expected bounded timeout near 150ms", elapsedDep)
+	}
+	if depHits.Load() < 1 {
+		t.Fatalf("expected waitDeploymentReady to invoke host GetDeployment at least once")
+	}
+
+	startPod := time.Now()
+	podErr := waitPodsDeleted(context.Background(), host, "test-ns", "app.kubernetes.io/component=kube-apiserver", 150*time.Millisecond, nil)
+	elapsedPod := time.Since(startPod)
+	if podErr == nil {
+		t.Fatalf("expected timeout error from waitPodsDeleted against hung host server")
+	}
+	if elapsedPod > 1500*time.Millisecond {
+		t.Fatalf("waitPodsDeleted took %v, expected bounded timeout near 150ms", elapsedPod)
+	}
+	if podHits.Load() < 1 {
+		t.Fatalf("expected waitPodsDeleted to invoke host ListPods at least once")
 	}
 }

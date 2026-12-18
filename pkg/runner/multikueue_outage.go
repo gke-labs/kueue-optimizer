@@ -238,8 +238,10 @@ type outageState struct {
 
 func waitPodsDeleted(ctx context.Context, host *k8sclient.HostClient, ns, labelSelector string, timeout time.Duration, stopCheck func() bool) error {
 	return pollUntil(ctx, timeout, 250*time.Millisecond, stopCheck,
-		func() (bool, error) {
-			pods, err := host.ListPods(ctx, ns, labelSelector)
+		func(pollCtx context.Context) (bool, error) {
+			reqCtx, reqCancel := boundedHostCallContext(pollCtx)
+			pods, err := host.ListPods(reqCtx, ns, labelSelector)
+			reqCancel()
 			return err == nil && (pods == nil || len(pods.Items) == 0), err
 		},
 		func(lastErr error) error {

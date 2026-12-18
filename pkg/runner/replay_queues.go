@@ -31,6 +31,8 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
+var queueDiagTimeout = 5 * time.Second
+
 // ApplyScenarioQueuesOptions configures ApplyScenarioQueuesAndWait.
 type ApplyScenarioQueuesOptions struct {
 	Timeout            time.Duration
@@ -285,16 +287,21 @@ func ApplyScenarioQueuesAndWait(
 		} else if waited < 5.0 {
 			sleepD = 250 * time.Millisecond
 		}
-		if err := schema.SleepContext(ctx, sleepD); err != nil {
-			return t0PodsStarted, err
+		if err := schema.SleepContext(deadlineCtx, sleepD); err != nil {
+			if baseCtx.Err() != nil {
+				return t0PodsStarted, baseCtx.Err()
+			}
+			break
 		}
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return t0PodsStarted, ctx.Err()
+	if baseCtx.Err() != nil {
+		return t0PodsStarted, baseCtx.Err()
 	}
 
 	var diagParts []string
-	cqList, cqDiagErr := client.Kueue().KueueV1beta2().ClusterQueues().List(baseCtx, metav1.ListOptions{})
+	cqDiagCtx, cqDiagCancel := k8sclient.WithFastFailTimeout(baseCtx, queueDiagTimeout)
+	cqList, cqDiagErr := client.Kueue().KueueV1beta2().ClusterQueues().List(cqDiagCtx, metav1.ListOptions{})
+	cqDiagCancel()
 	if cqDiagErr == nil && cqList != nil {
 		cqByN := make(map[string]*kueuev1beta2.ClusterQueue, len(cqList.Items))
 		for i := range cqList.Items {
@@ -310,7 +317,9 @@ func ApplyScenarioQueuesAndWait(
 			}
 		}
 	}
-	acList, acDiagErr := client.Kueue().KueueV1beta2().AdmissionChecks().List(baseCtx, metav1.ListOptions{})
+	acDiagCtx, acDiagCancel := k8sclient.WithFastFailTimeout(baseCtx, queueDiagTimeout)
+	acList, acDiagErr := client.Kueue().KueueV1beta2().AdmissionChecks().List(acDiagCtx, metav1.ListOptions{})
+	acDiagCancel()
 	if acDiagErr == nil && acList != nil {
 		for i := range acList.Items {
 			acIt := &acList.Items[i]

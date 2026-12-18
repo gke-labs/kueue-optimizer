@@ -90,9 +90,10 @@ topology, err := chamber.BuildMultiKueueTopology(chamber.MultiKueueTopologyOptio
 federation, err := chamber.CreateMultiKueueFederation(topology, chamber.CreateMultiKueueFederationOptions{})
 defer federation.Close()
 
-workerNodes := make(map[string][]map[string]any, len(topology.Workers))
+workerNodes := make(map[string][]*corev1.Node, len(topology.Workers))
+weight := resource.MustParse("1")
 for _, w := range topology.Workers {
-    nodes, _, err := chamber.BuildWorkerChamberManifests(topology, w, true, 1)
+    nodes, _, err := chamber.BuildWorkerChamberManifests(topology, w, true, &weight)
     if err != nil {
         return err
     }
@@ -109,7 +110,7 @@ if err != nil {
 }
 
 conn, err := chamber.ConfigureMultiKueueFederation(ctx, federation, chamber.ConfigureMultiKueueFederationOptions{})
-// Submit JobSets via federation.Manager.ChamberClient().ApplyManifestsParallel(...)
+// Submit JobSets via k8sclient.ApplySliceParallel(ctx, federation.Manager.ChamberClient(), jobSetDocs, 16, "")
 // Monitor dispatch across workers via chamber.QueryMultiKueueStatus(ctx, federation, ...)
 ```
 

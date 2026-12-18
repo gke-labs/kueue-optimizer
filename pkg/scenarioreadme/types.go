@@ -191,7 +191,7 @@ type rawScalar string
 
 func (s *rawScalar) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] == '{' || trimmed[0] == '[' {
 		*s = ""
 		return nil
 	}
@@ -244,10 +244,12 @@ type rawResourceQuota struct {
 	LendingLimit   *rawScalar `json:"lendingLimit"`
 }
 
+type rawFlavorQuotas struct {
+	Resources []rawResourceQuota `json:"resources"`
+}
+
 type rawResourceGroup struct {
-	Flavors []struct {
-		Resources []rawResourceQuota `json:"resources"`
-	} `json:"flavors"`
+	Flavors []rawFlavorQuotas `json:"flavors"`
 }
 
 type cohortRawMeta struct {

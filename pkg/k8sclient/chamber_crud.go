@@ -96,6 +96,7 @@ func ensureContext(ctx context.Context) context.Context {
 // SSAApply Server-Side Applies a single Kubernetes runtime.Object via client-go dynamic.Interface.
 func (c *ChamberClient) SSAApply(ctx context.Context, obj runtime.Object, fieldManager string) error {
 	ctx = ensureContext(ctx)
+	obj = ensureTypedObjectGVK(obj)
 	u, err := schema.ObjectToUnstructuredForSSA(obj, false)
 	if err != nil {
 		return err
@@ -129,6 +130,7 @@ func (c *ChamberClient) SSAApply(ctx context.Context, obj runtime.Object, fieldM
 // SSA requests never emit empty spec payloads.
 func (c *ChamberClient) SSAPatchStatus(ctx context.Context, obj runtime.Object, fieldManager string) error {
 	ctx = ensureContext(ctx)
+	obj = ensureTypedObjectGVK(obj)
 	u, err := schema.ObjectToUnstructuredForSSA(obj, true)
 	if err != nil {
 		return err

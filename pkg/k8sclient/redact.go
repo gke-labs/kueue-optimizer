@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -68,27 +69,53 @@ func isSecretShapedMap(doc map[string]any) bool {
 }
 
 func redactSecretMap(doc map[string]any, forceSecret bool) map[string]any {
+	out, _ := redactSecretMapWithChanged(doc, forceSecret)
+	return out
+}
+
+func redactSecretMapWithChanged(doc map[string]any, forceSecret bool) (map[string]any, bool) {
 	if doc == nil {
-		return nil
+		return nil, false
 	}
 	kind := schema.AsString(doc["kind"])
+	var out map[string]any
+	handledItems := false
 	if kind == "" || kind == "List" || strings.HasSuffix(kind, "List") {
 		if items := schema.AsSlice(doc["items"]); items != nil {
+			handledItems = true
 			itemForceSecret := forceSecret || kind == "SecretList"
-			out := maps.Clone(doc)
+			out = maps.Clone(doc)
 			redactedItems := make([]any, len(items))
 			for i, item := range items {
 				redactedItems[i] = redactSliceItem(item, "", itemForceSecret)
 			}
 			out["items"] = redactedItems
-			return out
 		}
 	}
 	if !forceSecret && !isSecretShapedMap(doc) {
-		return doc
+		for k, v := range doc {
+			if handledItems && k == "items" {
+				continue
+			}
+			rv, changed := redactNestedMapValue(v)
+			if !changed {
+				continue
+			}
+			if out == nil {
+				out = maps.Clone(doc)
+			}
+			out[k] = rv
+		}
+		if out != nil {
+			return out, true
+		}
+		return doc, false
 	}
 
-	redacted := maps.Clone(doc)
+	redacted := out
+	if redacted == nil {
+		redacted = maps.Clone(doc)
+	}
 	for _, secretField := range []string{"data", "stringData"} {
 		val, exists := redacted[secretField]
 		if !exists {
@@ -140,17 +167,49 @@ func redactSecretMap(doc map[string]any, forceSecret bool) map[string]any {
 			}
 		}
 	}
-	return redacted
+	return redacted, true
+}
+
+func redactNestedMapValue(v any) (any, bool) {
+	switch tv := v.(type) {
+	case nil, string, bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, json.Number:
+		return v, false
+	case map[string]any:
+		return redactSecretMapWithChanged(tv, false)
+	case []any:
+		var out []any
+		for i, item := range tv {
+			rv, changed := redactNestedMapValue(item)
+			if !changed {
+				continue
+			}
+			if out == nil {
+				out = make([]any, len(tv))
+				copy(out, tv)
+			}
+			out[i] = rv
+		}
+		if out != nil {
+			return out, true
+		}
+		return v, false
+	default:
+		return RedactObjForLogging(v, "", false), true
+	}
 }
 
 func redactSliceItem(item any, path string, forceSecret bool) any {
 	switch item.(type) {
-	case map[string]any, *unstructured.Unstructured,
-		*corev1.Secret, corev1.Secret, *corev1.SecretList, corev1.SecretList,
-		[]any, []map[string]any:
-		return RedactObjForLogging(item, path, forceSecret)
-	default:
+	case nil, bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, json.Number:
 		return item
+	default:
+		return RedactObjForLogging(item, path, forceSecret)
 	}
 }
 
@@ -170,6 +229,8 @@ func RedactObjForLogging(obj any, path string, forceSecret bool) any {
 			return nil
 		}
 		return redactSecretMap(tv.Object, isSecPath)
+	case unstructured.Unstructured:
+		return redactSecretMap(tv.Object, isSecPath)
 	case []map[string]any:
 		out := make([]any, len(tv))
 		for i, item := range tv {
@@ -180,6 +241,28 @@ func RedactObjForLogging(obj any, path string, forceSecret bool) any {
 		out := make([]any, len(tv))
 		for i, item := range tv {
 			out[i] = redactSliceItem(item, path, forceSecret)
+		}
+		return out
+	case []*corev1.Secret:
+		if tv == nil {
+			return nil
+		}
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			if item == nil {
+				out[i] = nil
+				continue
+			}
+			out[i] = RedactObjForLogging(item, path, true)
+		}
+		return out
+	case []corev1.Secret:
+		if tv == nil {
+			return nil
+		}
+		out := make([]any, len(tv))
+		for i := range tv {
+			out[i] = RedactObjForLogging(&tv[i], path, true)
 		}
 		return out
 	case *corev1.Secret:
@@ -205,7 +288,169 @@ func RedactObjForLogging(obj any, path string, forceSecret bool) any {
 	}
 }
 
+var (
+	secretStructType     = reflect.TypeFor[corev1.Secret]()
+	secretListStructType = reflect.TypeFor[corev1.SecretList]()
+)
+
+type visitPtrKey struct {
+	typ reflect.Type
+	ptr uintptr
+}
+
+// ensureTypedSecretKinds clones only the path to any nested corev1.Secret or
+// corev1.SecretList whose Kind is not explicitly set, stamping Kind before JSON
+// marshaling so empty TypeMeta/Type Secrets embedded in custom structs are always
+// recognized and scrubbed without mutating caller inputs.
+func ensureTypedSecretKinds(v reflect.Value, seen map[visitPtrKey]bool) (reflect.Value, bool) {
+	if !v.IsValid() {
+		return v, false
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return v, false
+		}
+		key := visitPtrKey{typ: v.Type(), ptr: v.Pointer()}
+		if seen[key] {
+			return v, false
+		}
+		seen[key] = true
+		defer delete(seen, key)
+		elem, changed := ensureTypedSecretKinds(v.Elem(), seen)
+		if !changed {
+			return v, false
+		}
+		cp := reflect.New(v.Type().Elem())
+		cp.Elem().Set(elem)
+		return cp, true
+	case reflect.Interface:
+		if v.IsNil() {
+			return v, false
+		}
+		elem, changed := ensureTypedSecretKinds(v.Elem(), seen)
+		if !changed {
+			return v, false
+		}
+		return elem, true
+	case reflect.Struct:
+		switch v.Type() {
+		case secretStructType:
+			if !v.CanInterface() {
+				return v, false
+			}
+			sec := v.Interface().(corev1.Secret)
+			if sec.Kind == "Secret" {
+				return v, false
+			}
+			sec.Kind = "Secret"
+			return reflect.ValueOf(sec), true
+		case secretListStructType:
+			if !v.CanInterface() {
+				return v, false
+			}
+			sl := v.Interface().(corev1.SecretList)
+			if sl.Kind == "SecretList" {
+				return v, false
+			}
+			sl.Kind = "SecretList"
+			return reflect.ValueOf(sl), true
+		}
+		t := v.Type()
+		var cp reflect.Value
+		for i := range v.NumField() {
+			if !t.Field(i).IsExported() {
+				continue
+			}
+			fv, changed := ensureTypedSecretKinds(v.Field(i), seen)
+			if !changed {
+				continue
+			}
+			if !cp.IsValid() {
+				cp = reflect.New(t).Elem()
+				cp.Set(v)
+			}
+			cp.Field(i).Set(fv)
+		}
+		if cp.IsValid() {
+			return cp, true
+		}
+		return v, false
+	case reflect.Slice:
+		if v.IsNil() || v.Len() == 0 || v.Type().Elem().Kind() == reflect.Uint8 {
+			return v, false
+		}
+		var cp reflect.Value
+		for i := range v.Len() {
+			ev, changed := ensureTypedSecretKinds(v.Index(i), seen)
+			if !changed {
+				continue
+			}
+			if !cp.IsValid() {
+				cp = reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+				reflect.Copy(cp, v)
+			}
+			cp.Index(i).Set(ev)
+		}
+		if cp.IsValid() {
+			return cp, true
+		}
+		return v, false
+	case reflect.Array:
+		if v.Len() == 0 || v.Type().Elem().Kind() == reflect.Uint8 {
+			return v, false
+		}
+		var cp reflect.Value
+		for i := range v.Len() {
+			ev, changed := ensureTypedSecretKinds(v.Index(i), seen)
+			if !changed {
+				continue
+			}
+			if !cp.IsValid() {
+				cp = reflect.New(v.Type()).Elem()
+				cp.Set(v)
+			}
+			cp.Index(i).Set(ev)
+		}
+		if cp.IsValid() {
+			return cp, true
+		}
+		return v, false
+	case reflect.Map:
+		if v.IsNil() || v.Len() == 0 {
+			return v, false
+		}
+		var cp reflect.Value
+		iter := v.MapRange()
+		for iter.Next() {
+			mv, changed := ensureTypedSecretKinds(iter.Value(), seen)
+			if !changed {
+				continue
+			}
+			if !cp.IsValid() {
+				cp = reflect.MakeMapWithSize(v.Type(), v.Len())
+				copyIter := v.MapRange()
+				for copyIter.Next() {
+					cp.SetMapIndex(copyIter.Key(), copyIter.Value())
+				}
+			}
+			cp.SetMapIndex(iter.Key(), mv)
+		}
+		if cp.IsValid() {
+			return cp, true
+		}
+		return v, false
+	default:
+		return v, false
+	}
+}
+
 func redactMarshaledObject(obj any, path string, isSecPath bool) any {
+	if obj != nil {
+		if v, changed := ensureTypedSecretKinds(reflect.ValueOf(obj), make(map[visitPtrKey]bool)); changed && v.IsValid() && v.CanInterface() {
+			obj = v.Interface()
+		}
+	}
 	raw, err := json.Marshal(obj)
 	if err == nil {
 		var decoded any
@@ -273,6 +518,26 @@ func isUnparseableSecretText(text string) bool {
 	return checkDoc()
 }
 
+func redactJSONContainer(v any, isSecPath bool) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return redactSecretMap(tv, isSecPath)
+	case []any:
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = redactJSONContainer(item, isSecPath)
+		}
+		return out
+	case string:
+		if isUnparseableSecretText(tv) {
+			return redactTextToStructuredOrString(tv, isSecPath)
+		}
+		return tv
+	default:
+		return v
+	}
+}
+
 func redactTextToStructuredOrString(text string, isSecPath bool) any {
 	stripped := strings.TrimSpace(text)
 	if stripped == "" {
@@ -282,18 +547,8 @@ func redactTextToStructuredOrString(text string, isSecPath bool) any {
 	var parsedJSON any
 	if err := json.Unmarshal([]byte(stripped), &parsedJSON); err == nil {
 		switch pj := parsedJSON.(type) {
-		case map[string]any:
-			return redactSecretMap(pj, isSecPath)
-		case []any:
-			out := make([]any, len(pj))
-			for i, item := range pj {
-				if m, ok := item.(map[string]any); ok {
-					out[i] = redactSecretMap(m, isSecPath)
-				} else {
-					out[i] = item
-				}
-			}
-			return out
+		case map[string]any, []any:
+			return redactJSONContainer(pj, isSecPath)
 		}
 	}
 

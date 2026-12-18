@@ -330,10 +330,19 @@ func SliceOfMaps(v any) []map[string]any {
 	}
 }
 
-// EnsureMap returns parent[key] if it is a non-nil map[string]any, or allocates,
-// stores, and returns a new empty map[string]any under parent[key].
+// EnsureMap returns parent[key] if it is a non-nil map[string]any, promotes a
+// map[string]string in place to map[string]any preserving all entries, or
+// allocates, stores, and returns a new empty map[string]any under parent[key].
 func EnsureMap(parent map[string]any, key string) map[string]any {
 	if m, ok := parent[key].(map[string]any); ok && m != nil {
+		return m
+	}
+	if sm, ok := parent[key].(map[string]string); ok {
+		m := make(map[string]any, len(sm))
+		for k, v := range sm {
+			m[k] = v
+		}
+		parent[key] = m
 		return m
 	}
 	m := map[string]any{}

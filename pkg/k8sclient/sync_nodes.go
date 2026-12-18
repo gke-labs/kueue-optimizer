@@ -385,7 +385,7 @@ func diffNodeResourceStatus(actualNode, targetNode *corev1.Node) (staleAlloc, st
 	differs = len(staleAlloc) > 0 ||
 		len(staleCap) > 0 ||
 		resourceValuesDiffer(actualAlloc, expectedAlloc) ||
-		(len(actualCap) > 0 && resourceValuesDiffer(actualCap, expectedCap))
+		(len(expectedCap) > 0 && resourceValuesDiffer(actualCap, expectedCap))
 	return staleAlloc, staleCap, differs
 }
 

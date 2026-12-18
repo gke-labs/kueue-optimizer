@@ -37,6 +37,27 @@ import (
 
 const statusDefaultFastFailTimeout = 3 * time.Second
 
+// Package-level defaults for non-FastFail status and connectivity queries (overridable in unit tests).
+// A 10s per-attempt timeout allows a hung port-forward tunnel to trigger reconnect + retry within
+// the 30s per-RPC budget, while the 45s query budget prevents a dead chamber from stalling across
+// sequential status or connectivity RPCs.
+var (
+	statusDefaultAttemptTimeout = 10 * time.Second
+	statusDefaultRequestTimeout = 30 * time.Second
+	statusDefaultQueryTimeout   = 45 * time.Second
+)
+
+func statusQueryTimeouts(reqTimeout time.Duration) (attemptTimeout, rpcTimeout, queryTimeout time.Duration) {
+	if reqTimeout <= 0 {
+		return statusDefaultAttemptTimeout, statusDefaultRequestTimeout, statusDefaultQueryTimeout
+	}
+	attemptTimeout = reqTimeout
+	// Leave headroom for at least one attempt timeout + reconnect backoff + retry attempt.
+	rpcTimeout = max(3*reqTimeout, 2*reqTimeout+500*time.Millisecond)
+	queryTimeout = rpcTimeout + rpcTimeout/2
+	return attemptTimeout, rpcTimeout, queryTimeout
+}
+
 // ClusterStatusSnapshot summarizes live JobSets, Kueue Workloads, ClusterQueues, and KWOK Pods.
 type ClusterStatusSnapshot struct {
 	JobSetsTotal    int
@@ -143,8 +164,13 @@ func runStatusList[T any](
 	fn func(context.Context) (T, error),
 ) (T, bool, bool, error) {
 	var zero T
-	reqCtx := ctx
-	cancel := func() {}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		reqCtx context.Context
+		cancel context.CancelFunc
+	)
 	if fastFail {
 		to := reqTimeout
 		if to <= 0 {
@@ -152,10 +178,15 @@ func runStatusList[T any](
 		}
 		reqCtx, cancel = k8sclient.WithFastFailTimeout(ctx, to)
 	} else {
-		reqCtx = k8sclient.WithAttemptTimeout(ctx, reqTimeout)
+		attemptTimeout, rpcTimeout, _ := statusQueryTimeouts(reqTimeout)
+		reqCtx, cancel = context.WithTimeout(ctx, rpcTimeout)
+		reqCtx = k8sclient.WithAttemptTimeout(reqCtx, attemptTimeout)
+	}
+	defer cancel()
+	if err := reqCtx.Err(); err != nil {
+		return zero, false, isUnreachableListErr(err), err
 	}
 	res, err := fn(reqCtx)
-	cancel()
 	if err != nil {
 		return zero, false, isUnreachableListErr(err), err
 	}
@@ -179,6 +210,9 @@ func QueryClusterStatus(ctx context.Context, mgr *ChamberManager, opts QueryClus
 }
 
 func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clusterStatusQuerySpec) ClusterStatusSnapshot {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	snap := newClusterStatusSnapshot()
 	var cc *k8sclient.ChamberClient
 	wc := spec.WatchCache
@@ -201,6 +235,14 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	if cc == nil && !useWatchCache && spec.PreloadedWorkloads == nil {
 		snap.Reachable = false
 		return snap
+	}
+
+	queryCtx := ctx
+	if !spec.FastFail && needsLive && cc != nil {
+		_, _, queryTimeout := statusQueryTimeouts(spec.RequestTimeout)
+		var queryCancel context.CancelFunc
+		queryCtx, queryCancel = context.WithTimeout(ctx, queryTimeout)
+		defer queryCancel()
 	}
 
 	var nsFilter map[string]bool
@@ -252,7 +294,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			}
 		}
 		if !ok && cc != nil {
-			items, ok, unreachable, err = runStatusList(ctx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*kueuev1beta2.ClusterQueue, error) {
+			items, ok, unreachable, err = runStatusList(queryCtx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*kueuev1beta2.ClusterQueue, error) {
 				list, lErr := cc.Kueue().KueueV1beta2().ClusterQueues().List(reqCtx, metav1.ListOptions{})
 				if lErr != nil {
 					return nil, lErr
@@ -335,7 +377,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgrWorkloadNS]) {
 				jsNS = ""
 			}
-			items, ok, unreachable, err = runStatusList(ctx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*unstructured.Unstructured, error) {
+			items, ok, unreachable, err = runStatusList(queryCtx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*unstructured.Unstructured, error) {
 				return cc.ListUnstructured(reqCtx, k8sclient.JobSetV1Alpha2GVR, jsNS, metav1.ListOptions{})
 			})
 		}
@@ -413,7 +455,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				if spec.ScopeSingleNSWorkloads && singleNS != "" {
 					wlNS = singleNS
 				}
-				items, ok, unreachable, err = runStatusList(ctx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*kueuev1beta2.Workload, error) {
+				items, ok, unreachable, err = runStatusList(queryCtx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*kueuev1beta2.Workload, error) {
 					list, lErr := cc.Kueue().KueueV1beta2().Workloads(wlNS).List(reqCtx, metav1.ListOptions{})
 					if lErr != nil {
 						return nil, lErr
@@ -464,7 +506,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgrWorkloadNS]) {
 				podNS = metav1.NamespaceAll
 			}
-			pods, ok, unreachable, err = runStatusList(ctx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*corev1.Pod, error) {
+			pods, ok, unreachable, err = runStatusList(queryCtx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*corev1.Pod, error) {
 				list, lErr := cc.Clientset().CoreV1().Pods(podNS).List(reqCtx, metav1.ListOptions{})
 				if lErr != nil {
 					return nil, lErr

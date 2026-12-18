@@ -27,6 +27,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1333,5 +1334,294 @@ func TestClusterSnapshotRoundTripGracefulDecodeAndClone(t *testing.T) {
 		orig.NodeCapacityTimeline[0].Capacity["cpu"] != 4 ||
 		orig.LegacyPriorityClassNames[[2]string{"default", "w-default"}] != "legacy-low" {
 		t.Fatalf("ClusterSnapshot.Clone did not isolate mutations; orig=%+v", orig)
+	}
+}
+
+func TestApplyAndWaitQueuesSchemeGVKBackfillAndSSA(t *testing.T) {
+	type recordedPatch struct {
+		path string
+		body map[string]any
+	}
+	var (
+		mu      sync.Mutex
+		patches []recordedPatch
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch:
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			patches = append(patches, recordedPatch{path: r.URL.Path, body: body})
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/clusterqueues":
+			_ = json.NewEncoder(w).Encode(&kueuev1beta2.ClusterQueueList{
+				Items: []kueuev1beta2.ClusterQueue{{
+					ObjectMeta: metav1.ObjectMeta{Name: "cq-main"},
+					Status: kueuev1beta2.ClusterQueueStatus{
+						Conditions: []metav1.Condition{{Type: "Active", Status: metav1.ConditionTrue}},
+					},
+				}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/localqueues":
+			_ = json.NewEncoder(w).Encode(&kueuev1beta2.LocalQueueList{
+				Items: []kueuev1beta2.LocalQueue{{
+					ObjectMeta: metav1.ObjectMeta{Name: "lq-main", Namespace: "ai-team"},
+					Status: kueuev1beta2.LocalQueueStatus{
+						Conditions: []metav1.Condition{{Type: "Active", Status: metav1.ConditionTrue}},
+					},
+				}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestChamberClient(t, srv.URL, nil)
+
+	// 1. All 7 typed structs passed with completely empty TypeMeta in reverse dependency order.
+	nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ai-team"}}
+	rfObj := &kueuev1beta2.ResourceFlavor{ObjectMeta: metav1.ObjectMeta{Name: "rf-gpu"}}
+	cohortObj := &kueuev1beta2.Cohort{ObjectMeta: metav1.ObjectMeta{Name: "cohort-root"}}
+	topoObj := &kueuev1beta2.Topology{ObjectMeta: metav1.ObjectMeta{Name: "topo-rack"}}
+	pcObj := &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "high-prio"}, Value: 1000}
+	cqObj := &kueuev1beta2.ClusterQueue{ObjectMeta: metav1.ObjectMeta{Name: "cq-main"}}
+	lqObj := &kueuev1beta2.LocalQueue{ObjectMeta: metav1.ObjectMeta{Name: "lq-main", Namespace: "ai-team"}}
+
+	docs := []runtime.Object{lqObj, cqObj, pcObj, topoObj, cohortObj, rfObj, nsObj}
+	if err := c.ApplyAndWaitQueues(context.Background(), docs, 5*time.Second); err != nil {
+		t.Fatalf("ApplyAndWaitQueues(empty TypeMeta): %v", err)
+	}
+
+	mu.Lock()
+	gotPatches := append([]recordedPatch(nil), patches...)
+	mu.Unlock()
+
+	if len(gotPatches) != 7 {
+		t.Fatalf("got %d SSA patches, want 7: %+v", len(gotPatches), gotPatches)
+	}
+	if gotPatches[0].path != "/api/v1/namespaces/ai-team" {
+		t.Fatalf("wave 1 expected Namespace first, got %q", gotPatches[0].path)
+	}
+	prereqPaths := map[string]bool{
+		"/apis/kueue.x-k8s.io/v1beta2/resourceflavors/rf-gpu":  true,
+		"/apis/kueue.x-k8s.io/v1beta2/cohorts/cohort-root":     true,
+		"/apis/kueue.x-k8s.io/v1beta2/topologies/topo-rack":    true,
+		"/apis/scheduling.k8s.io/v1/priorityclasses/high-prio": true,
+	}
+	for _, p := range gotPatches[1:5] {
+		if !prereqPaths[p.path] {
+			t.Fatalf("wave 2 contained unexpected path %q (all=%+v)", p.path, gotPatches)
+		}
+	}
+	queuePaths := map[string]bool{
+		"/apis/kueue.x-k8s.io/v1beta2/clusterqueues/cq-main":                  true,
+		"/apis/kueue.x-k8s.io/v1beta2/namespaces/ai-team/localqueues/lq-main": true,
+	}
+	for _, p := range gotPatches[5:7] {
+		if !queuePaths[p.path] {
+			t.Fatalf("wave 3 contained unexpected path %q (all=%+v)", p.path, gotPatches)
+		}
+	}
+
+	wantGVKByPath := map[string][2]string{
+		"/api/v1/namespaces/ai-team":                                          {"v1", "Namespace"},
+		"/apis/kueue.x-k8s.io/v1beta2/resourceflavors/rf-gpu":                 {"kueue.x-k8s.io/v1beta2", "ResourceFlavor"},
+		"/apis/kueue.x-k8s.io/v1beta2/cohorts/cohort-root":                    {"kueue.x-k8s.io/v1beta2", "Cohort"},
+		"/apis/kueue.x-k8s.io/v1beta2/topologies/topo-rack":                   {"kueue.x-k8s.io/v1beta2", "Topology"},
+		"/apis/scheduling.k8s.io/v1/priorityclasses/high-prio":                {"scheduling.k8s.io/v1", "PriorityClass"},
+		"/apis/kueue.x-k8s.io/v1beta2/clusterqueues/cq-main":                  {"kueue.x-k8s.io/v1beta2", "ClusterQueue"},
+		"/apis/kueue.x-k8s.io/v1beta2/namespaces/ai-team/localqueues/lq-main": {"kueue.x-k8s.io/v1beta2", "LocalQueue"},
+	}
+	for _, p := range gotPatches {
+		want := wantGVKByPath[p.path]
+		if p.body["apiVersion"] != want[0] || p.body["kind"] != want[1] {
+			t.Errorf("patch %s had apiVersion=%v kind=%v, want %v/%v", p.path, p.body["apiVersion"], p.body["kind"], want[0], want[1])
+		}
+	}
+
+	// Verify caller structs were never mutated.
+	for _, obj := range docs {
+		if gvk := obj.GetObjectKind().GroupVersionKind(); gvk.Version != "" || gvk.Kind != "" {
+			t.Fatalf("ApplyAndWaitQueues mutated caller TypeMeta on %T: %+v", obj, gvk)
+		}
+	}
+
+	// 2. Kind-only *kueuev1beta2.ClusterQueue gets canonical apiVersion in both URL and SSA JSON payload.
+	mu.Lock()
+	patches = nil
+	mu.Unlock()
+	kindOnlyCQ := &kueuev1beta2.ClusterQueue{
+		TypeMeta:   metav1.TypeMeta{Kind: "ClusterQueue"},
+		ObjectMeta: metav1.ObjectMeta{Name: "cq-kind-only"},
+	}
+	if err := c.SSAApply(context.Background(), kindOnlyCQ, ""); err != nil {
+		t.Fatalf("SSAApply(kind-only ClusterQueue): %v", err)
+	}
+	mu.Lock()
+	kindOnlyPatches := append([]recordedPatch(nil), patches...)
+	mu.Unlock()
+	if len(kindOnlyPatches) != 1 || kindOnlyPatches[0].path != "/apis/kueue.x-k8s.io/v1beta2/clusterqueues/cq-kind-only" {
+		t.Fatalf("unexpected kind-only ClusterQueue patch: %+v", kindOnlyPatches)
+	}
+	if kindOnlyPatches[0].body["apiVersion"] != "kueue.x-k8s.io/v1beta2" || kindOnlyPatches[0].body["kind"] != "ClusterQueue" {
+		t.Fatalf("kind-only ClusterQueue payload missing canonical GVK: %+v", kindOnlyPatches[0].body)
+	}
+	if kindOnlyCQ.APIVersion != "" {
+		t.Fatalf("SSAApply mutated caller kind-only ClusterQueue.APIVersion = %q", kindOnlyCQ.APIVersion)
+	}
+
+	// 3. SSAPatchStatus also backfills missing TypeMeta without mutating caller struct or emitting spec.
+	mu.Lock()
+	patches = nil
+	mu.Unlock()
+	wlStatus := &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: "wl-empty-tm", Namespace: "ai-team"},
+		Status: kueuev1beta2.WorkloadStatus{
+			Admission: &kueuev1beta2.Admission{ClusterQueue: "cq-main"},
+		},
+	}
+	if err := c.SSAPatchStatus(context.Background(), wlStatus, kueueAdmissionManager); err != nil {
+		t.Fatalf("SSAPatchStatus(empty TypeMeta Workload): %v", err)
+	}
+	mu.Lock()
+	statusPatches := append([]recordedPatch(nil), patches...)
+	mu.Unlock()
+	if len(statusPatches) != 1 || statusPatches[0].path != "/apis/kueue.x-k8s.io/v1beta2/namespaces/ai-team/workloads/wl-empty-tm/status" {
+		t.Fatalf("unexpected SSAPatchStatus patch: %+v", statusPatches)
+	}
+	if statusPatches[0].body["apiVersion"] != "kueue.x-k8s.io/v1beta2" || statusPatches[0].body["kind"] != "Workload" {
+		t.Fatalf("SSAPatchStatus payload missing canonical GVK: %+v", statusPatches[0].body)
+	}
+	if _, hasSpec := statusPatches[0].body["spec"]; hasSpec {
+		t.Fatalf("SSAPatchStatus unexpectedly emitted spec: %+v", statusPatches[0].body)
+	}
+	if wlStatus.APIVersion != "" || wlStatus.Kind != "" {
+		t.Fatalf("SSAPatchStatus mutated caller TypeMeta: %+v", wlStatus.TypeMeta)
+	}
+}
+
+func TestSyncKWOKNodesPopulatesEmptyLiveCapacity(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		statusSSABody  = make(map[string]map[string]any)
+		statusSSACType = make(map[string]string)
+		mergePatches   int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes":
+			// Live nodes have matching allocatable, but nil or empty capacity.
+			_ = json.NewEncoder(w).Encode(&corev1.NodeList{
+				Items: []corev1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "n-nil-cap", Labels: map[string]string{"type": "kwok"}},
+						Status: corev1.NodeStatus{
+							Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+							Allocatable: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("8"),
+								corev1.ResourceMemory: resource.MustParse("32Gi"),
+							},
+							Capacity: nil,
+						},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "n-empty-cap", Labels: map[string]string{"type": "kwok"}},
+						Status: corev1.NodeStatus{
+							Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+							Allocatable: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("4"),
+								corev1.ResourceMemory: resource.MustParse("16Gi"),
+							},
+							Capacity: corev1.ResourceList{},
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/status"):
+			var doc map[string]any
+			_ = json.Unmarshal(body, &doc)
+			name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/"), "/status")
+			mu.Lock()
+			if r.Header.Get("Content-Type") == string(types.MergePatchType) {
+				mergePatches++
+			} else {
+				statusSSABody[name] = doc
+				statusSSACType[name] = r.Header.Get("Content-Type")
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(&corev1.Node{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Node"},
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+			})
+		case r.Method == http.MethodPatch:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestChamberClient(t, srv.URL, nil)
+	nodes := []*corev1.Node{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "n-nil-cap", Labels: map[string]string{"type": "kwok"}},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("8"),
+					corev1.ResourceMemory: resource.MustParse("32Gi"),
+				},
+				Capacity: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("8"),
+					corev1.ResourceMemory: resource.MustParse("32Gi"),
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "n-empty-cap", Labels: map[string]string{"type": "kwok"}},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("4"),
+					corev1.ResourceMemory: resource.MustParse("16Gi"),
+				},
+				// Target Capacity omitted: expectedCap falls back to Allocatable.
+			},
+		},
+	}
+
+	if err := c.SyncKWOKNodes(context.Background(), nodes, false, 5*time.Second); err != nil {
+		t.Fatalf("SyncKWOKNodes: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if mergePatches != 0 {
+		t.Fatalf("expected 0 stale-key merge patches, got %d", mergePatches)
+	}
+	for _, tc := range []struct {
+		name string
+		cpu  string
+		mem  string
+	}{
+		{"n-nil-cap", "8", "32Gi"},
+		{"n-empty-cap", "4", "16Gi"},
+	} {
+		if statusSSACType[tc.name] != string(types.ApplyPatchType) {
+			t.Fatalf("%s: expected SSAApplyNodeStatus (%q), got %q", tc.name, types.ApplyPatchType, statusSSACType[tc.name])
+		}
+		st, _ := statusSSABody[tc.name]["status"].(map[string]any)
+		capMap, _ := st["capacity"].(map[string]any)
+		if capMap["cpu"] != tc.cpu || capMap["memory"] != tc.mem {
+			t.Fatalf("%s: populated status.capacity = %+v, want cpu=%s memory=%s", tc.name, capMap, tc.cpu, tc.mem)
+		}
 	}
 }

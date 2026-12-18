@@ -34,28 +34,53 @@ func pollUntil(
 	ctx context.Context,
 	timeout, interval time.Duration,
 	stopCheck func() bool,
-	check func() (bool, error),
+	check func(pollCtx context.Context) (bool, error),
 	onTimeout func(lastErr error) error,
 ) error {
-	deadline := time.Now().Add(timeout)
+	baseCtx := ensureContext(ctx)
+	deadlineCtx, cancel := context.WithTimeout(baseCtx, timeout)
+	defer cancel()
 	for {
 		if stopCheck != nil && stopCheck() {
 			return nil
 		}
-		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
 		}
-		done, err := check()
+		done, err := check(deadlineCtx)
 		if done {
 			return nil
 		}
-		if time.Now().After(deadline) {
+		if stopCheck != nil && stopCheck() {
+			return nil
+		}
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
+		}
+		if deadlineCtx.Err() != nil {
 			return onTimeout(err)
 		}
-		if sleepErr := schema.SleepContext(ctx, interval); sleepErr != nil {
-			return sleepErr
+		if sleepErr := schema.SleepContext(deadlineCtx, interval); sleepErr != nil {
+			if stopCheck != nil && stopCheck() {
+				return nil
+			}
+			if baseCtx.Err() != nil {
+				return baseCtx.Err()
+			}
+			return onTimeout(err)
 		}
 	}
+}
+
+// boundedHostCallContext derives a per-call timeout context from pollCtx capped at maxRunnerPollAttemptTimeout.
+func boundedHostCallContext(pollCtx context.Context) (context.Context, context.CancelFunc) {
+	perCall := maxRunnerPollAttemptTimeout
+	if dl, ok := pollCtx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 && rem < perCall {
+			perCall = rem
+		}
+	}
+	return context.WithTimeout(pollCtx, perCall)
 }
 
 // waitDeploymentReady polls a host deployment until chamber.IsDeploymentReady returns true or stopCheck/timeout triggers.
@@ -67,8 +92,10 @@ func waitDeploymentReady(
 	stopCheck func() bool,
 ) error {
 	return pollUntil(ctx, timeout, 250*time.Millisecond, stopCheck,
-		func() (bool, error) {
-			dep, err := host.GetDeployment(ctx, ns, name)
+		func(pollCtx context.Context) (bool, error) {
+			reqCtx, reqCancel := boundedHostCallContext(pollCtx)
+			dep, err := host.GetDeployment(reqCtx, ns, name)
+			reqCancel()
 			return err == nil && chamber.IsDeploymentReady(dep), err
 		},
 		func(lastErr error) error {
@@ -243,22 +270,18 @@ func waitForFederationActive(
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
-	baseCtx := ensureContext(ctx)
-	deadline := time.Now().Add(timeout)
-	deadlineCtx, deadlineCancel := context.WithDeadline(baseCtx, deadline)
-	defer deadlineCancel()
-
 	kueueClient := client.Kueue().KueueV1beta2()
 	idLabel := func(s string) string { return s }
 	lqLabel := func(k [2]string) string { return k[0] + "/" + k[1] }
 
 	var lastMissing map[string]map[string]string
-	return pollUntil(baseCtx, timeout, 350*time.Millisecond, nil,
-		func() (bool, error) {
-			rem := time.Until(deadline)
-			reqCtx := deadlineCtx
-			if rem > 0 {
-				reqCtx = k8sclient.WithAttemptTimeout(deadlineCtx, min(rem, maxRunnerPollAttemptTimeout))
+	return pollUntil(ctx, timeout, 350*time.Millisecond, nil,
+		func(pollCtx context.Context) (bool, error) {
+			reqCtx := pollCtx
+			if dl, ok := pollCtx.Deadline(); ok {
+				if rem := time.Until(dl); rem > 0 {
+					reqCtx = k8sclient.WithAttemptTimeout(pollCtx, min(rem, maxRunnerPollAttemptTimeout))
+				}
 			}
 			missing := make(map[string]map[string]string)
 			if len(clusters) > 0 {

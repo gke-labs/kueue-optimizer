@@ -466,3 +466,186 @@ func TestRedactSliceTypedObjectsAndKindlessStatusAPIError(t *testing.T) {
 		}
 	}
 }
+
+func TestPass12RedactSecretSliceWrapperAndNestedJSON(t *testing.T) {
+	const (
+		ptrSliceSecret  = "PTR_SLICE_SECRET_111"
+		valSliceSecret  = "VAL_SLICE_SECRET_222"
+		yamlStrSecret   = "ANY_YAML_STR_SECRET_333"
+		jsonStrSecret   = "ANY_JSON_STR_SECRET_444"
+		bytesSecret     = "ANY_BYTES_SECRET_555"
+		unstrValSecret  = "ANY_UNSTR_VAL_SECRET_666"
+		wrapFieldSecret = "WRAP_FIELD_SECRET_777"
+		wrapPtrSecret   = "WRAP_PTR_SECRET_888"
+		embedSecret     = "EMBED_SECRET_999"
+		nestedArrSecret = "NESTED_ARR_SECRET_000"
+		deepArrSecret   = "DEEP_ARR_SECRET_AAA"
+	)
+
+	// 1. Typed []*corev1.Secret and []corev1.Secret with empty TypeMeta and empty Type.
+	emptyMetaSecPtr := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "s-empty-meta-ptr",
+			Namespace: "ns1",
+			Annotations: map[string]string{
+				lastAppliedAnnotation: `{"data":{"k":"` + ptrSliceSecret + `_LA"}}`,
+				"keep":                "ok-ptr",
+			},
+		},
+		Data:       map[string][]byte{"k": []byte(ptrSliceSecret)},
+		StringData: map[string]string{"pw": ptrSliceSecret + "_STR"},
+	}
+	emptyMetaSecVal := corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "s-empty-meta-val", Namespace: "ns1"},
+		Data:       map[string][]byte{"k": []byte(valSliceSecret)},
+	}
+
+	ptrSlice := []*corev1.Secret{nil, emptyMetaSecPtr}
+	redPtrSlice := RedactObjForLogging(ptrSlice, "", false)
+	ptrSliceYAML := FormatObjAsYAML(redPtrSlice)
+	for _, leak := range []string{ptrSliceSecret, base64.StdEncoding.EncodeToString([]byte(ptrSliceSecret))} {
+		if strings.Contains(ptrSliceYAML, leak) {
+			t.Fatalf("RedactObjForLogging([]*corev1.Secret) leaked %q:\n%s", leak, ptrSliceYAML)
+		}
+	}
+	if !strings.Contains(ptrSliceYAML, redactedPlaceholder) || !strings.Contains(ptrSliceYAML, "keep: ok-ptr") {
+		t.Fatalf("RedactObjForLogging([]*corev1.Secret) unexpected output:\n%s", ptrSliceYAML)
+	}
+	if items, ok := redPtrSlice.([]any); !ok || len(items) != 2 || items[0] != nil {
+		t.Fatalf("RedactObjForLogging([]*corev1.Secret) expected [nil, map], got %#v", redPtrSlice)
+	}
+	if emptyMetaSecPtr.Kind != "" || string(emptyMetaSecPtr.Data["k"]) != ptrSliceSecret {
+		t.Fatalf("RedactObjForLogging([]*corev1.Secret) mutated caller Secret")
+	}
+
+	valSlice := []corev1.Secret{emptyMetaSecVal}
+	valSliceYAML := FormatObjAsYAML(RedactObjForLogging(valSlice, "", false))
+	for _, leak := range []string{valSliceSecret, base64.StdEncoding.EncodeToString([]byte(valSliceSecret))} {
+		if strings.Contains(valSliceYAML, leak) {
+			t.Fatalf("RedactObjForLogging([]corev1.Secret) leaked %q:\n%s", leak, valSliceYAML)
+		}
+	}
+	if !strings.Contains(valSliceYAML, redactedPlaceholder) {
+		t.Fatalf("RedactObjForLogging([]corev1.Secret) missing redaction marker:\n%s", valSliceYAML)
+	}
+	if valSlice[0].Kind != "" || string(valSlice[0].Data["k"]) != valSliceSecret {
+		t.Fatalf("RedactObjForLogging([]corev1.Secret) mutated caller Secret")
+	}
+
+	var nilPtrSlice []*corev1.Secret
+	var nilValSlice []corev1.Secret
+	if RedactObjForLogging(nilPtrSlice, "", false) != nil || RedactObjForLogging(nilValSlice, "", false) != nil {
+		t.Fatalf("expected nil for nil typed Secret slices")
+	}
+
+	// 2. Value unstructured.Unstructured directly and inside []any.
+	unstrValSec := unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata":   map[string]any{"name": "s-unstr-val"},
+			"data":       map[string]any{"k": unstrValSecret},
+		},
+	}
+	if out := FormatObjAsYAML(RedactObjForLogging(unstrValSec, "", false)); strings.Contains(out, unstrValSecret) || !strings.Contains(out, redactedPlaceholder) {
+		t.Fatalf("RedactObjForLogging(unstructured.Unstructured) failed:\n%s", out)
+	}
+	if unstrValSec.Object["data"].(map[string]any)["k"] != unstrValSecret {
+		t.Fatal("RedactObjForLogging(unstructured.Unstructured) mutated caller map")
+	}
+
+	// 3. []any containing raw Secret YAML/JSON string, []byte, value unstructured.Unstructured,
+	// []*corev1.Secret, and custom structs wrapping corev1.Secret (with empty TypeMeta & empty Type).
+	type customSecretWrapper struct {
+		Label  string         `json:"label"`
+		Secret corev1.Secret  `json:"secret"`
+		PtrSec *corev1.Secret `json:"ptrSec"`
+	}
+	type embeddedSecret struct {
+		corev1.Secret
+	}
+	wrapper := customSecretWrapper{
+		Label: "visible-wrapper-label",
+		Secret: corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "wrapped-val"},
+			Data:       map[string][]byte{"k": []byte(wrapFieldSecret)},
+		},
+		PtrSec: &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "wrapped-ptr"},
+			Data:       map[string][]byte{"k": []byte(wrapPtrSecret)},
+		},
+	}
+	embedded := embeddedSecret{
+		Secret: corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "embedded-sec"},
+			Data:       map[string][]byte{"k": []byte(embedSecret)},
+		},
+	}
+
+	mixed := []any{
+		nil,
+		42,
+		true,
+		"plain-public-note",
+		"apiVersion: v1\nkind: Secret\nmetadata:\n  name: s-yaml-str\ndata:\n  k: " + yamlStrSecret + "\n",
+		`{"kind":"Secret","stringData":{"pw":"` + jsonStrSecret + `"}}`,
+		[]byte(`{"kind":"Secret","data":{"k":"` + bytesSecret + `"}}`),
+		unstrValSec,
+		[]*corev1.Secret{emptyMetaSecPtr},
+		wrapper,
+		embedded,
+	}
+	mixedOut := FormatObjAsYAML(RedactObjForLogging(mixed, "", false))
+	for _, leak := range []string{
+		yamlStrSecret,
+		jsonStrSecret,
+		bytesSecret,
+		unstrValSecret,
+		ptrSliceSecret,
+		base64.StdEncoding.EncodeToString([]byte(ptrSliceSecret)),
+		wrapFieldSecret,
+		base64.StdEncoding.EncodeToString([]byte(wrapFieldSecret)),
+		wrapPtrSecret,
+		base64.StdEncoding.EncodeToString([]byte(wrapPtrSecret)),
+		embedSecret,
+		base64.StdEncoding.EncodeToString([]byte(embedSecret)),
+	} {
+		if strings.Contains(mixedOut, leak) {
+			t.Fatalf("RedactObjForLogging([]any) leaked %q:\n%s", leak, mixedOut)
+		}
+	}
+	for _, keep := range []string{"plain-public-note", "visible-wrapper-label", redactedPlaceholder} {
+		if !strings.Contains(mixedOut, keep) {
+			t.Fatalf("RedactObjForLogging([]any) missing %q:\n%s", keep, mixedOut)
+		}
+	}
+	if wrapper.Secret.Kind != "" || wrapper.PtrSec.Kind != "" || embedded.Kind != "" {
+		t.Fatalf("RedactObjForLogging([]any) mutated caller wrapper Kind")
+	}
+
+	// 4. Nested JSON arrays in redactTextToStructuredOrString.
+	nestedJSON := `[[{"kind":"Secret","data":{"k":"` + nestedArrSecret + `"}}]]`
+	for _, out := range []string{
+		RedactRawTextForLogging(nestedJSON, "", false),
+		FormatObjAsYAML(RedactObjForLogging(nestedJSON, "", false)),
+		FormatObjAsYAML(RedactObjForLogging([]byte(nestedJSON), "", false)),
+	} {
+		if strings.Contains(out, nestedArrSecret) || !strings.Contains(out, redactedPlaceholder) {
+			t.Fatalf("nested JSON array redaction failed:\n%s", out)
+		}
+	}
+
+	deepJSON := `[[[{"kind":"Secret","stringData":{"pw":"` + deepArrSecret + `"}},{"kind":"ConfigMap","data":{"pub":"keep-pub"}},"hello"]]]`
+	deepOut := RedactRawTextForLogging(deepJSON, "", false)
+	if strings.Contains(deepOut, deepArrSecret) || !strings.Contains(deepOut, redactedPlaceholder) ||
+		!strings.Contains(deepOut, "pub: keep-pub") || !strings.Contains(deepOut, "hello") {
+		t.Fatalf("deep nested JSON array redaction unexpected output:\n%s", deepOut)
+	}
+
+	// On a /secrets path, scalar strings in a JSON array stay intact while kindless Secret maps are scrubbed.
+	secPathArr := `["hello", {"data":{"k":"PATH_ARR_SECRET"}}]`
+	secPathOut := RedactRawTextForLogging(secPathArr, "/api/v1/namespaces/default/secrets", false)
+	if strings.Contains(secPathOut, "PATH_ARR_SECRET") || !strings.Contains(secPathOut, redactedPlaceholder) || !strings.Contains(secPathOut, "hello") {
+		t.Fatalf("secret-path JSON array redaction unexpected output:\n%s", secPathOut)
+	}
+}

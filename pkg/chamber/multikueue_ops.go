@@ -111,6 +111,19 @@ func summarizeSingletonActive(name string, conds []metav1.Condition, present boo
 	}
 }
 
+func runConnectivityCall[T any](
+	callCtx func() (context.Context, context.CancelFunc),
+	fn func(context.Context) (T, error),
+) (T, error) {
+	var zero T
+	reqCtx, cancel := callCtx()
+	defer cancel()
+	if err := reqCtx.Err(); err != nil {
+		return zero, err
+	}
+	return fn(reqCtx)
+}
+
 // VerifyMultiKueueConnectivity queries MultiKueueCluster, AdmissionCheck, ClusterQueue,
 // and LocalQueue conditions on the management chamber.
 func VerifyMultiKueueConnectivity(ctx context.Context, federation *MultiKueueFederation) (*MultiKueueConnectivityReport, error) {
@@ -123,22 +136,35 @@ func verifyMultiKueueConnectivity(
 	fastFail bool,
 	perReqTimeout time.Duration,
 ) (*MultiKueueConnectivityReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	topo := federation.Topology
 	cc := federation.Manager.ChamberClient()
 	if cc == nil {
 		return nil, fmt.Errorf("manager chamber %q is not connected", topo.ManagerNamespace)
 	}
+	queryCtx := ctx
+	var attemptTimeout, rpcTimeout time.Duration
+	if !fastFail {
+		var queryTimeout time.Duration
+		attemptTimeout, rpcTimeout, queryTimeout = statusQueryTimeouts(perReqTimeout)
+		var queryCancel context.CancelFunc
+		queryCtx, queryCancel = context.WithTimeout(ctx, queryTimeout)
+		defer queryCancel()
+	}
 	kueueAPI := cc.Kueue().KueueV1beta2()
 	callCtx := func() (context.Context, context.CancelFunc) {
 		if fastFail {
-			return k8sclient.WithFastFailTimeout(ctx, perReqTimeout)
+			return k8sclient.WithFastFailTimeout(queryCtx, perReqTimeout)
 		}
-		return k8sclient.WithAttemptTimeout(ctx, perReqTimeout), func() {}
+		rpcCtx, cancel := context.WithTimeout(queryCtx, rpcTimeout)
+		return k8sclient.WithAttemptTimeout(rpcCtx, attemptTimeout), cancel
 	}
 
-	listCtx, listCancel := callCtx()
-	mcList, listErr := kueueAPI.MultiKueueClusters().List(listCtx, metav1.ListOptions{})
-	listCancel()
+	mcList, listErr := runConnectivityCall(callCtx, func(reqCtx context.Context) (*kueuev1beta2.MultiKueueClusterList, error) {
+		return kueueAPI.MultiKueueClusters().List(reqCtx, metav1.ListOptions{})
+	})
 	mcByName := map[string]*kueuev1beta2.MultiKueueCluster{}
 	missingDetail := "MultiKueueCluster missing"
 	if listErr != nil {
@@ -168,27 +194,27 @@ func verifyMultiKueueConnectivity(
 		}
 	}
 
-	acCtx, acCancel := callCtx()
-	ac, acErr := kueueAPI.AdmissionChecks().Get(acCtx, topo.AdmissionCheckName, metav1.GetOptions{})
-	acCancel()
+	ac, acErr := runConnectivityCall(callCtx, func(reqCtx context.Context) (*kueuev1beta2.AdmissionCheck, error) {
+		return kueueAPI.AdmissionChecks().Get(reqCtx, topo.AdmissionCheckName, metav1.GetOptions{})
+	})
 	var acConds []metav1.Condition
 	if acErr == nil && ac != nil {
 		acConds = ac.Status.Conditions
 	}
 	acStatus := summarizeSingletonActive(topo.AdmissionCheckName, acConds, ac != nil, acErr)
 
-	cqCtx, cqCancel := callCtx()
-	cq, cqErr := kueueAPI.ClusterQueues().Get(cqCtx, topo.ClusterQueueName, metav1.GetOptions{})
-	cqCancel()
+	cq, cqErr := runConnectivityCall(callCtx, func(reqCtx context.Context) (*kueuev1beta2.ClusterQueue, error) {
+		return kueueAPI.ClusterQueues().Get(reqCtx, topo.ClusterQueueName, metav1.GetOptions{})
+	})
 	var cqConds []metav1.Condition
 	if cqErr == nil && cq != nil {
 		cqConds = cq.Status.Conditions
 	}
 	cqStatus := summarizeSingletonActive(topo.ClusterQueueName, cqConds, cq != nil, cqErr)
 
-	lqCtx, lqCancel := callCtx()
-	lq, lqErr := kueueAPI.LocalQueues(topo.WorkloadNamespace).Get(lqCtx, topo.LocalQueueName, metav1.GetOptions{})
-	lqCancel()
+	lq, lqErr := runConnectivityCall(callCtx, func(reqCtx context.Context) (*kueuev1beta2.LocalQueue, error) {
+		return kueueAPI.LocalQueues(topo.WorkloadNamespace).Get(reqCtx, topo.LocalQueueName, metav1.GetOptions{})
+	})
 	var lqConds []metav1.Condition
 	if lqErr == nil && lq != nil {
 		lqConds = lq.Status.Conditions

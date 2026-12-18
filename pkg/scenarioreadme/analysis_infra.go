@@ -27,6 +27,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -86,35 +88,25 @@ func mapSliceAt(u *unstructured.Unstructured, fields ...string) []map[string]any
 }
 
 func normalizeStringMapField(raw any) (map[string]any, bool) {
-	switch m := raw.(type) {
-	case map[string]any:
-		needsNorm := false
-		for _, v := range m {
-			if _, ok := v.(string); !ok {
-				needsNorm = true
-				break
-			}
-		}
-		if !needsNorm {
-			return nil, false
-		}
-		out := make(map[string]any, len(m))
-		for k, v := range m {
-			out[k] = schema.FormatScalar(v)
-		}
-		return out, true
-	case map[string]string:
-		if len(m) == 0 {
-			return nil, false
-		}
-		out := make(map[string]any, len(m))
-		for k, v := range m {
-			out[k] = v
-		}
-		return out, true
-	default:
+	m, ok := raw.(map[string]any)
+	if !ok {
 		return nil, false
 	}
+	needsNorm := false
+	for _, v := range m {
+		if _, ok := v.(string); !ok {
+			needsNorm = true
+			break
+		}
+	}
+	if !needsNorm {
+		return nil, false
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = schema.FormatScalar(v)
+	}
+	return out, true
 }
 
 func normalizeMetadataForDecode(u *unstructured.Unstructured) *unstructured.Unstructured {
@@ -142,81 +134,72 @@ func normalizeMetadataForDecode(u *unstructured.Unstructured) *unstructured.Unst
 	return &unstructured.Unstructured{Object: topCopy}
 }
 
-func hasBlankFairSharingWeight(obj map[string]any) bool {
-	fs := nestedMapFlexible(obj, "spec", "fairSharing")
-	return fs != nil && isBlankString(fs["weight"])
-}
-
-func hasBlankResourceGroupQuantities(obj map[string]any) bool {
-	spec := schema.AsMap(obj["spec"])
-	if spec == nil {
-		return false
-	}
-	for _, rg := range schema.SliceOfMaps(spec["resourceGroups"]) {
-		for _, flv := range schema.SliceOfMaps(rg["flavors"]) {
-			for _, res := range schema.SliceOfMaps(flv["resources"]) {
-				if isBlankString(res["borrowingLimit"]) || isBlankString(res["lendingLimit"]) || isBlankString(res["nominalQuota"]) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func stripBlankFairSharingWeight(obj map[string]any) {
+func stripBlankFairSharingWeight(obj map[string]any) bool {
 	spec, ok := obj["spec"].(map[string]any)
 	if !ok || spec == nil {
-		return
+		return false
 	}
 	switch fs := spec["fairSharing"].(type) {
 	case map[string]any:
 		if isBlankString(fs["weight"]) {
 			delete(fs, "weight")
+			return true
 		}
 	case map[string]string:
 		if s, ok := fs["weight"]; ok && strings.TrimSpace(s) == "" {
 			delete(fs, "weight")
+			return true
 		}
 	}
+	return false
 }
 
-func stripBlankQuantitiesFromResourceItem(item any) {
+func stripBlankQuantitiesFromResourceItem(item any) bool {
+	changed := false
 	switch m := item.(type) {
 	case map[string]any:
 		for _, field := range []string{"borrowingLimit", "lendingLimit", "nominalQuota"} {
 			if isBlankString(m[field]) {
 				delete(m, field)
+				changed = true
 			}
 		}
 	case map[string]string:
 		for _, field := range []string{"borrowingLimit", "lendingLimit", "nominalQuota"} {
 			if s, ok := m[field]; ok && strings.TrimSpace(s) == "" {
 				delete(m, field)
+				changed = true
 			}
 		}
 	}
+	return changed
 }
 
-func stripBlankResourceGroupQuantities(obj map[string]any) {
+func stripBlankResourceGroupQuantities(obj map[string]any) bool {
 	spec, ok := obj["spec"].(map[string]any)
 	if !ok || spec == nil {
-		return
+		return false
 	}
+	changed := false
 	for _, rg := range schema.SliceOfMaps(spec["resourceGroups"]) {
 		for _, flv := range schema.SliceOfMaps(rg["flavors"]) {
 			switch items := flv["resources"].(type) {
 			case []any:
 				for _, item := range items {
-					stripBlankQuantitiesFromResourceItem(item)
+					if stripBlankQuantitiesFromResourceItem(item) {
+						changed = true
+					}
 				}
 			case []map[string]any:
 				for _, item := range items {
-					stripBlankQuantitiesFromResourceItem(item)
+					if stripBlankQuantitiesFromResourceItem(item) {
+						changed = true
+					}
 				}
 			}
 		}
 	}
+	return changed
 }
 
 func prepareInfraObjectForDecode(u *unstructured.Unstructured, proto any) *unstructured.Unstructured {
@@ -226,16 +209,15 @@ func prepareInfraObjectForDecode(u *unstructured.Unstructured, proto any) *unstr
 	target := normalizeMetadataForDecode(u)
 	switch proto.(type) {
 	case *kueuev1beta2.ClusterQueue, *kueuev1beta2.Cohort:
-		if hasBlankFairSharingWeight(target.Object) || hasBlankResourceGroupQuantities(target.Object) {
-			cloned := schema.DeepCopyMap(target.Object)
-			stripBlankFairSharingWeight(cloned)
-			stripBlankResourceGroupQuantities(cloned)
+		cloned := schema.DeepCopyMap(target.Object)
+		wChanged := stripBlankFairSharingWeight(cloned)
+		rgChanged := stripBlankResourceGroupQuantities(cloned)
+		if wChanged || rgChanged {
 			return &unstructured.Unstructured{Object: cloned}
 		}
 	case *kueuev1beta2.LocalQueue:
-		if hasBlankFairSharingWeight(target.Object) {
-			cloned := schema.DeepCopyMap(target.Object)
-			stripBlankFairSharingWeight(cloned)
+		cloned := schema.DeepCopyMap(target.Object)
+		if stripBlankFairSharingWeight(cloned) {
 			return &unstructured.Unstructured{Object: cloned}
 		}
 	case *kueuev1beta2.WorkloadPriorityClass, *schedulingv1.PriorityClass:
@@ -280,8 +262,8 @@ func fallbackObjectMeta(u *unstructured.Unstructured) metav1.ObjectMeta {
 // status capacity/allocatable) fields so a malformed sibling field like an unparseable
 // metadata.creationTimestamp or status.conditions timestamp does not abort typed decoding.
 func sanitizedSubsetForDecode(u *unstructured.Unstructured, includeNodeStatus bool) *unstructured.Unstructured {
-	subset := make(map[string]any, 8)
-	for _, key := range []string{"apiVersion", "kind", "spec", "value", "description", "globalDefault"} {
+	subset := make(map[string]any, 9)
+	for _, key := range []string{"apiVersion", "kind", "spec", "value", "description", "globalDefault", "preemptionPolicy"} {
 		if v, ok := u.Object[key]; ok {
 			subset[key] = v
 		}
@@ -369,15 +351,26 @@ func decodeTypedOrEmpty[T any](u *unstructured.Unstructured) *T {
 	if u == nil || u.Object == nil {
 		return new(T)
 	}
+	if obj, err := schema.FromUnstructured[T](u); err == nil && obj != nil {
+		return obj
+	}
 	var zero T
 	target := prepareInfraObjectForDecode(u, &zero)
-	if obj, err := schema.FromUnstructured[T](target); err == nil && obj != nil {
-		return obj
+	if target != u {
+		if obj, err := schema.FromUnstructured[T](target); err == nil && obj != nil {
+			return obj
+		}
 	}
 	if obj, err := schema.FromUnstructured[T](sanitizedSubsetForDecode(target, false)); err == nil && obj != nil {
 		return obj
 	}
 	out := new(T)
+	if rtObj, ok := any(out).(runtime.Object); ok {
+		tm := fallbackTypeMeta(target)
+		if okObj := rtObj.GetObjectKind(); okObj != nil {
+			okObj.SetGroupVersionKind(k8sschema.FromAPIVersionAndKind(tm.APIVersion, tm.Kind))
+		}
+	}
 	if metaObj, ok := any(out).(metav1.Object); ok {
 		om := fallbackObjectMeta(target)
 		metaObj.SetName(om.Name)
@@ -392,9 +385,14 @@ func decodeNode(u *unstructured.Unstructured) *corev1.Node {
 	if u == nil || u.Object == nil {
 		return &corev1.Node{}
 	}
-	target := normalizeMetadataForDecode(u)
-	if n, err := schema.FromUnstructured[corev1.Node](target); err == nil && n != nil {
+	if n, err := schema.FromUnstructured[corev1.Node](u); err == nil && n != nil {
 		return n
+	}
+	target := normalizeMetadataForDecode(u)
+	if target != u {
+		if n, err := schema.FromUnstructured[corev1.Node](target); err == nil && n != nil {
+			return n
+		}
 	}
 	if n, err := schema.FromUnstructured[corev1.Node](sanitizedSubsetForDecode(target, true)); err == nil && n != nil {
 		return n
@@ -420,9 +418,14 @@ func decodeNamespace(u *unstructured.Unstructured) *corev1.Namespace {
 	if u == nil || u.Object == nil {
 		return &corev1.Namespace{}
 	}
-	target := normalizeMetadataForDecode(u)
-	if ns, err := schema.FromUnstructured[corev1.Namespace](target); err == nil && ns != nil {
+	if ns, err := schema.FromUnstructured[corev1.Namespace](u); err == nil && ns != nil {
 		return ns
+	}
+	target := normalizeMetadataForDecode(u)
+	if target != u {
+		if ns, err := schema.FromUnstructured[corev1.Namespace](target); err == nil && ns != nil {
+			return ns
+		}
 	}
 	return &corev1.Namespace{
 		TypeMeta:   fallbackTypeMeta(u),
@@ -453,6 +456,56 @@ type rawClusterQueueEnvelope struct {
 	} `json:"spec"`
 }
 
+func rawScalarPtrFromMap(m map[string]any, key string) *rawScalar {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil
+	}
+	sc := rawScalar(formatPlainScalar(v))
+	return &sc
+}
+
+func extractRawResourceGroups(u *unstructured.Unstructured) []rawResourceGroup {
+	if u == nil || u.Object == nil {
+		return nil
+	}
+	spec := schema.AsMap(u.Object["spec"])
+	if spec == nil {
+		return nil
+	}
+	rawVal, ok := spec["resourceGroups"]
+	if !ok || rawVal == nil {
+		return nil
+	}
+	if data, err := json.Marshal(rawVal); err == nil {
+		var rgs []rawResourceGroup
+		if json.Unmarshal(data, &rgs) == nil {
+			return rgs
+		}
+	}
+	rgMaps := schema.SliceOfMaps(rawVal)
+	if len(rgMaps) == 0 {
+		return nil
+	}
+	rgs := make([]rawResourceGroup, 0, len(rgMaps))
+	for _, rgMap := range rgMaps {
+		var rg rawResourceGroup
+		for _, flvMap := range schema.SliceOfMaps(rgMap["flavors"]) {
+			var flv rawFlavorQuotas
+			for _, resMap := range schema.SliceOfMaps(flvMap["resources"]) {
+				flv.Resources = append(flv.Resources, rawResourceQuota{
+					NominalQuota:   rawScalarPtrFromMap(resMap, "nominalQuota"),
+					BorrowingLimit: rawScalarPtrFromMap(resMap, "borrowingLimit"),
+					LendingLimit:   rawScalarPtrFromMap(resMap, "lendingLimit"),
+				})
+			}
+			rg.Flavors = append(rg.Flavors, flv)
+		}
+		rgs = append(rgs, rg)
+	}
+	return rgs
+}
+
 func decodeCohort(u *unstructured.Unstructured) (*kueuev1beta2.Cohort, cohortRawMeta) {
 	var meta cohortRawMeta
 	if env, err := decodeViaJSON[rawCohortEnvelope](u); err == nil && env != nil {
@@ -461,9 +514,10 @@ func decodeCohort(u *unstructured.Unstructured) (*kueuev1beta2.Cohort, cohortRaw
 			meta.rawWeight = env.Spec.FairSharing.Weight.value()
 		}
 		meta.resourceGroups = env.Spec.ResourceGroups
-	} else {
+	} else if u != nil && u.Object != nil {
 		meta.legacyParent = plainScalarAt(u, "spec", "parent")
 		meta.rawWeight = plainScalarAt(u, "spec", "fairSharing", "weight")
+		meta.resourceGroups = extractRawResourceGroups(u)
 	}
 	ch := decodeTypedOrEmpty[kueuev1beta2.Cohort](u)
 	if ch.Spec.ParentName == "" && meta.legacyParent != "" {
@@ -475,6 +529,7 @@ func decodeCohort(u *unstructured.Unstructured) (*kueuev1beta2.Cohort, cohortRaw
 func decodeClusterQueue(u *unstructured.Unstructured) (*kueuev1beta2.ClusterQueue, cqRawMeta) {
 	var meta cqRawMeta
 	target := u
+	stripBWC := false
 	if env, err := decodeViaJSON[rawClusterQueueEnvelope](u); err == nil && env != nil {
 		meta.legacyCohort = env.Spec.Cohort.value()
 		if env.Spec.FairSharing != nil {
@@ -487,20 +542,25 @@ func decodeClusterQueue(u *unstructured.Unstructured) (*kueuev1beta2.ClusterQueu
 				if json.Unmarshal(bwc, &sc) == nil {
 					meta.legacyBWC = string(sc)
 				}
-				cp := &unstructured.Unstructured{Object: schema.DeepCopyMap(u.Object)}
-				unstructured.RemoveNestedField(cp.Object, "spec", "preemption", "borrowWithinCohort")
-				target = cp
+				stripBWC = true
 			}
 		}
 	} else if u != nil && u.Object != nil {
 		meta.legacyCohort = plainScalarAt(u, "spec", "cohort")
 		meta.rawWeight = plainScalarAt(u, "spec", "fairSharing", "weight")
-		if bwc := plainScalarAt(u, "spec", "preemption", "borrowWithinCohort"); bwc != "" {
-			meta.legacyBWC = bwc
-			cp := &unstructured.Unstructured{Object: schema.DeepCopyMap(u.Object)}
-			unstructured.RemoveNestedField(cp.Object, "spec", "preemption", "borrowWithinCohort")
-			target = cp
+		meta.resourceGroups = extractRawResourceGroups(u)
+		if pre := nestedMapFlexible(u.Object, "spec", "preemption"); pre != nil {
+			if rawBWC, exists := pre["borrowWithinCohort"]; exists && rawBWC != nil && schema.AsMap(rawBWC) == nil {
+				meta.legacyBWC = formatPlainScalar(rawBWC)
+				stripBWC = true
+			}
 		}
+	}
+	if stripBWC {
+		cp := &unstructured.Unstructured{Object: schema.DeepCopyMap(u.Object)}
+		preMap := schema.EnsureMap(schema.EnsureMap(cp.Object, "spec"), "preemption")
+		delete(preMap, "borrowWithinCohort")
+		target = cp
 	}
 	cq := decodeTypedOrEmpty[kueuev1beta2.ClusterQueue](target)
 	if cq.Spec.CohortName == "" && meta.legacyCohort != "" {

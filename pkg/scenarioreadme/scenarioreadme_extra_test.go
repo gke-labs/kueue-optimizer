@@ -15,6 +15,7 @@
 package scenarioreadme
 
 import (
+	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -716,5 +717,361 @@ func TestDecodeTypedInfraNormalizationAndFallbackPreservation(t *testing.T) {
 	gotTopo := decodeTypedOrEmpty[kueuev1beta2.Topology](topoBad)
 	if gotTopo.Name != "topo-bad-ts" || len(gotTopo.Spec.Levels) != 2 || gotTopo.Spec.Levels[0].NodeLabel != "rack" {
 		t.Fatalf("Topology hard fallback lost fields: %#v", gotTopo)
+	}
+}
+
+func TestMergeNodeUpdateStringMapsPreservesExistingKeys(t *testing.T) {
+	existing := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Node",
+		"metadata": map[string]any{
+			"name":        "n-str-maps",
+			"labels":      map[string]string{"pool": "gpu", "zone": "us-central1-a"},
+			"annotations": map[string]string{"keep-ann": "v1"},
+		},
+		"spec":   map[string]string{"providerID": "gce://proj/zone/n-str-maps"},
+		"status": map[string]string{"phase": "Running"},
+	}}
+	update := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Node",
+		"metadata": map[string]any{
+			"name":        "n-str-maps",
+			"labels":      map[string]string{"extra": "yes", "pool": "gpu-v2"},
+			"annotations": map[string]string{"added-ann": "v2"},
+		},
+		"spec": map[string]any{"unschedulable": true},
+		"status": map[string]any{
+			"capacity": map[string]string{"cpu": "16", "memory": "64Gi"},
+		},
+	}}
+
+	merged := mergeNodeUpdate(existing, update)
+	node := decodeNode(merged)
+	if node.Name != "n-str-maps" {
+		t.Fatalf("unexpected merged node name: %q", node.Name)
+	}
+	if node.Labels["zone"] != "us-central1-a" || node.Labels["pool"] != "gpu-v2" || node.Labels["extra"] != "yes" {
+		t.Errorf("merged node labels lost pre-existing or updated keys: %#v", node.Labels)
+	}
+	if node.Annotations["keep-ann"] != "v1" || node.Annotations["added-ann"] != "v2" {
+		t.Errorf("merged node annotations lost pre-existing or updated keys: %#v", node.Annotations)
+	}
+	if node.Spec.ProviderID != "gce://proj/zone/n-str-maps" || !node.Spec.Unschedulable {
+		t.Errorf("merged node spec lost pre-existing providerID or update: %#v", node.Spec)
+	}
+	if node.Status.Phase != corev1.NodeRunning || node.Status.Capacity.Cpu().Value() != 16 || node.Status.Capacity.Memory().String() != "64Gi" {
+		t.Errorf("merged node status lost pre-existing phase or capacity: %#v", node.Status)
+	}
+	// Ensure existing input maps were not mutated in place.
+	if origLabels := existing.Object["metadata"].(map[string]any)["labels"].(map[string]string); len(origLabels) != 2 || origLabels["pool"] != "gpu" {
+		t.Errorf("mergeNodeUpdate mutated existing labels: %#v", origLabels)
+	}
+	if origSpec := existing.Object["spec"].(map[string]string); len(origSpec) != 1 || origSpec["providerID"] != "gce://proj/zone/n-str-maps" {
+		t.Errorf("mergeNodeUpdate mutated existing spec: %#v", origSpec)
+	}
+	if origStatus := existing.Object["status"].(map[string]string); len(origStatus) != 1 || origStatus["phase"] != "Running" {
+		t.Errorf("mergeNodeUpdate mutated existing status: %#v", origStatus)
+	}
+}
+
+func TestDecodeClusterQueueStringMapPreemptionAndResourceGroupsFallback(t *testing.T) {
+	// map[string]string spec.preemption with legacy scalar borrowWithinCohort.
+	cqStrPre := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta1",
+		"kind":       "ClusterQueue",
+		"metadata":   map[string]any{"name": "cq-pre-strmap"},
+		"spec": map[string]any{
+			"cohortName": "cohort-a",
+			"preemption": map[string]string{
+				"withinClusterQueue":  "LowerPriority",
+				"reclaimWithinCohort": "Any",
+				"borrowWithinCohort":  "LowerPriority",
+			},
+			"resourceGroups": []any{map[string]any{
+				"coveredResources": []any{"cpu"},
+				"flavors": []any{map[string]any{
+					"name":      "rf-1",
+					"resources": []any{map[string]any{"name": "cpu", "nominalQuota": "32"}},
+				}},
+			}},
+		},
+	}}
+	gotCQ, gotMeta := decodeClusterQueue(cqStrPre)
+	if gotMeta.legacyBWC != "LowerPriority" {
+		t.Errorf("legacyBWC = %q, want LowerPriority", gotMeta.legacyBWC)
+	}
+	if gotCQ.Name != "cq-pre-strmap" || gotCQ.Spec.CohortName != "cohort-a" {
+		t.Fatalf("ClusterQueue basic fields lost: %#v", gotCQ)
+	}
+	if gotCQ.Spec.Preemption == nil ||
+		gotCQ.Spec.Preemption.WithinClusterQueue != kueuev1beta2.PreemptionPolicyLowerPriority ||
+		gotCQ.Spec.Preemption.ReclaimWithinCohort != kueuev1beta2.PreemptionPolicyAny ||
+		gotCQ.Spec.Preemption.BorrowWithinCohort != nil {
+		t.Errorf("ClusterQueue preemption not preserved after stripping legacy scalar: %#v", gotCQ.Spec.Preemption)
+	}
+	if len(gotCQ.Spec.ResourceGroups) != 1 || gotCQ.Spec.ResourceGroups[0].Flavors[0].Resources[0].NominalQuota.Value() != 32 {
+		t.Errorf("ClusterQueue resourceGroups lost: %#v", gotCQ.Spec.ResourceGroups)
+	}
+	// Ensure caller input map[string]string was not mutated.
+	if origPre := cqStrPre.Object["spec"].(map[string]any)["preemption"].(map[string]string); origPre["borrowWithinCohort"] != "LowerPriority" {
+		t.Errorf("decodeClusterQueue mutated caller preemption map: %#v", origPre)
+	}
+
+	// Cohort where decodeViaJSON fails (malformed spec.fairSharing: "bad") while spec.resourceGroups is valid.
+	chBadFS := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta1",
+		"kind":       "Cohort",
+		"metadata":   map[string]any{"name": "cohort-bad-fs"},
+		"spec": map[string]any{
+			"parent":      "cohort-root",
+			"fairSharing": "bad",
+			"resourceGroups": []any{map[string]any{
+				"coveredResources": []any{"cpu", "memory"},
+				"flavors": []any{map[string]any{
+					"name": "rf-1",
+					"resources": []any{
+						map[string]any{"name": "cpu", "nominalQuota": "16", "borrowingLimit": "8", "lendingLimit": "0"},
+						map[string]any{"name": "memory", "nominalQuota": "64Gi", "lendingLimit": "0Gi"},
+					},
+				}},
+			}},
+		},
+	}}
+	if _, err := decodeViaJSON[rawCohortEnvelope](chBadFS); err == nil {
+		t.Fatalf("expected rawCohortEnvelope decodeViaJSON to fail on malformed spec.fairSharing")
+	}
+	gotCH, chMeta := decodeCohort(chBadFS)
+	if gotCH.APIVersion != "kueue.x-k8s.io/v1beta1" || gotCH.Kind != "Cohort" || gotCH.Name != "cohort-bad-fs" || gotCH.Spec.ParentName != "cohort-root" {
+		t.Fatalf("Cohort fallback lost metadata/parent: %#v", gotCH)
+	}
+	if chMeta.legacyParent != "cohort-root" {
+		t.Errorf("chMeta.legacyParent = %q, want cohort-root", chMeta.legacyParent)
+	}
+	if len(chMeta.resourceGroups) != 1 || len(chMeta.resourceGroups[0].Flavors) != 1 || len(chMeta.resourceGroups[0].Flavors[0].Resources) != 2 {
+		t.Fatalf("Cohort fallback failed to populate meta.resourceGroups: %#v", chMeta.resourceGroups)
+	}
+	chRes := chMeta.resourceGroups[0].Flavors[0].Resources
+	if chRes[0].NominalQuota.value() != "16" || chRes[0].BorrowingLimit.value() != "8" || chRes[0].LendingLimit.value() != "0" ||
+		chRes[1].NominalQuota.value() != "64Gi" || chRes[1].LendingLimit.value() != "0Gi" {
+		t.Errorf("unexpected Cohort fallback rawResourceGroups: %#v", chRes)
+	}
+
+	// ClusterQueue where decodeViaJSON fails (malformed spec.fairSharing: "bad") while spec.resourceGroups is valid.
+	cqBadFS := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta1",
+		"kind":       "ClusterQueue",
+		"metadata":   map[string]any{"name": "cq-bad-fs"},
+		"spec": map[string]any{
+			"cohort":      "cohort-root",
+			"fairSharing": "bad",
+			"preemption": map[string]string{
+				"borrowWithinCohort": "LowerPriority",
+			},
+			"resourceGroups": []any{map[string]any{
+				"coveredResources": []any{"memory", "cpu"},
+				"flavors": []any{map[string]any{
+					"name": "rf-1",
+					"resources": []any{
+						map[string]any{"name": "memory", "nominalQuota": "6144Gi", "lendingLimit": "0Gi"},
+						map[string]any{"name": "cpu"},
+					},
+				}},
+			}},
+		},
+	}}
+	if _, err := decodeViaJSON[rawClusterQueueEnvelope](cqBadFS); err == nil {
+		t.Fatalf("expected rawClusterQueueEnvelope decodeViaJSON to fail on malformed spec.fairSharing")
+	}
+	gotCQ2, cqMeta2 := decodeClusterQueue(cqBadFS)
+	if gotCQ2.APIVersion != "kueue.x-k8s.io/v1beta1" || gotCQ2.Kind != "ClusterQueue" || gotCQ2.Name != "cq-bad-fs" || gotCQ2.Spec.CohortName != "cohort-root" {
+		t.Fatalf("ClusterQueue fallback lost metadata/cohort: %#v", gotCQ2)
+	}
+	if cqMeta2.legacyCohort != "cohort-root" || cqMeta2.legacyBWC != "LowerPriority" {
+		t.Errorf("unexpected ClusterQueue fallback meta: %#v", cqMeta2)
+	}
+	if len(cqMeta2.resourceGroups) != 1 || len(cqMeta2.resourceGroups[0].Flavors) != 1 || len(cqMeta2.resourceGroups[0].Flavors[0].Resources) != 2 {
+		t.Fatalf("ClusterQueue fallback failed to populate meta.resourceGroups: %#v", cqMeta2.resourceGroups)
+	}
+	cqRes := cqMeta2.resourceGroups[0].Flavors[0].Resources
+	if cqRes[0].NominalQuota.value() != "6144Gi" || cqRes[0].LendingLimit.value() != "0Gi" || cqRes[1].NominalQuota != nil {
+		t.Errorf("unexpected ClusterQueue fallback rawResourceGroups: %#v", cqRes)
+	}
+
+	// Per-entry fallback inside extractRawResourceGroups when json.Marshal fails on a sibling field.
+	cqUnmarshableRG := &unstructured.Unstructured{Object: map[string]any{
+		"spec": map[string]any{
+			"resourceGroups": []any{map[string]any{
+				"badSibling": math.NaN(),
+				"flavors": []any{map[string]any{
+					"resources": []any{
+						map[string]any{"nominalQuota": "12", "borrowingLimit": "4"},
+						map[string]any{"lendingLimit": "0Gi"},
+					},
+				}},
+			}},
+		},
+	}}
+	perEntryRGs := extractRawResourceGroups(cqUnmarshableRG)
+	if len(perEntryRGs) != 1 || len(perEntryRGs[0].Flavors) != 1 || len(perEntryRGs[0].Flavors[0].Resources) != 2 {
+		t.Fatalf("extractRawResourceGroups per-entry fallback failed: %#v", perEntryRGs)
+	}
+	if perEntryRGs[0].Flavors[0].Resources[0].NominalQuota.value() != "12" ||
+		perEntryRGs[0].Flavors[0].Resources[0].BorrowingLimit.value() != "4" ||
+		perEntryRGs[0].Flavors[0].Resources[1].NominalQuota != nil ||
+		perEntryRGs[0].Flavors[0].Resources[1].LendingLimit.value() != "0Gi" {
+		t.Errorf("unexpected per-entry fallback quotas: %#v", perEntryRGs[0].Flavors[0].Resources)
+	}
+}
+
+func TestRawScalarUnmarshalJSONRejectsContainers(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "empty object", raw: `{}`, want: ""},
+		{name: "non-empty object", raw: `{"policy":"LowerPriority"}`, want: ""},
+		{name: "array", raw: `["x"]`, want: ""},
+		{name: "whitespace padded array", raw: `  [1, 2] `, want: ""},
+		{name: "null", raw: `null`, want: ""},
+		{name: "quoted decimal", raw: `"0.5"`, want: "0.5"},
+		{name: "quoted quantity", raw: `"0Gi"`, want: "0Gi"},
+		{name: "integer", raw: `42`, want: "42"},
+		{name: "float", raw: `0.5`, want: "0.5"},
+		{name: "bool", raw: `true`, want: "true"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sc rawScalar = "preset"
+			if err := json.Unmarshal([]byte(tc.raw), &sc); err != nil {
+				t.Fatalf("json.Unmarshal(%s): %v", tc.raw, err)
+			}
+			if string(sc) != tc.want {
+				t.Errorf("rawScalar.UnmarshalJSON(%s) = %q, want %q", tc.raw, string(sc), tc.want)
+			}
+		})
+	}
+}
+
+func TestTier2PreemptionPolicyAndTier3Fallbacks(t *testing.T) {
+	// Tier-3 decodeNode: malformed resource quantity inside status.capacity forces both
+	// tier-1 FromUnstructured and tier-2 sanitizedSubsetForDecode to fail, exercising
+	// decodeResourceListFromUnstructured and decodeTaintsFromUnstructured.
+	nodeTier3 := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Node",
+		"metadata": map[string]any{
+			"name":        "n-tier3",
+			"labels":      map[string]any{"pool": "gpu", "tier": 2},
+			"annotations": map[string]any{"rev": 9},
+		},
+		"spec": map[string]any{
+			"unschedulable": true,
+			"taints": []any{
+				map[string]any{"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"},
+			},
+		},
+		"status": map[string]any{
+			"capacity": map[string]any{
+				"cpu":            "16",
+				"memory":         "64Gi",
+				"nvidia.com/gpu": "4",
+				"bad-res":        "not-a-quantity",
+			},
+			"allocatable": map[string]any{
+				"cpu":            "15",
+				"nvidia.com/gpu": "4",
+				"bad-alloc":      "???",
+			},
+		},
+	}}
+	if _, err := schema.FromUnstructured[corev1.Node](sanitizedSubsetForDecode(normalizeMetadataForDecode(nodeTier3), true)); err == nil {
+		t.Fatalf("expected tier-2 sanitizedSubsetForDecode(nodeTier3) to fail so tier-3 executes")
+	}
+	gotNode := decodeNode(nodeTier3)
+	if gotNode.APIVersion != "v1" || gotNode.Kind != "Node" || gotNode.Name != "n-tier3" {
+		t.Fatalf("tier-3 decodeNode lost TypeMeta/Name: %#v", gotNode)
+	}
+	if gotNode.Labels["pool"] != "gpu" || gotNode.Labels["tier"] != "2" || gotNode.Annotations["rev"] != "9" {
+		t.Errorf("tier-3 decodeNode lost labels/annotations: labels=%v annotations=%v", gotNode.Labels, gotNode.Annotations)
+	}
+	if !gotNode.Spec.Unschedulable {
+		t.Errorf("tier-3 decodeNode lost spec.unschedulable")
+	}
+	if len(gotNode.Spec.Taints) != 1 || gotNode.Spec.Taints[0].Key != "nvidia.com/gpu" || gotNode.Spec.Taints[0].Value != "present" || gotNode.Spec.Taints[0].Effect != corev1.TaintEffectNoSchedule {
+		t.Errorf("tier-3 decodeNode lost spec.taints: %#v", gotNode.Spec.Taints)
+	}
+	if got := gotNode.Status.Capacity.Cpu().Value(); got != 16 {
+		t.Errorf("tier-3 Capacity CPU = %d, want 16", got)
+	}
+	if got := gotNode.Status.Capacity[corev1.ResourceName("nvidia.com/gpu")]; got.Value() != 4 {
+		t.Errorf("tier-3 Capacity GPU = %s, want 4", got.String())
+	}
+	if _, hasBad := gotNode.Status.Capacity[corev1.ResourceName("bad-res")]; hasBad {
+		t.Errorf("tier-3 Capacity should skip malformed bad-res: %#v", gotNode.Status.Capacity)
+	}
+	if got := gotNode.Status.Allocatable.Cpu().Value(); got != 15 {
+		t.Errorf("tier-3 Allocatable CPU = %d, want 15", got)
+	}
+	if _, hasBad := gotNode.Status.Allocatable[corev1.ResourceName("bad-alloc")]; hasBad {
+		t.Errorf("tier-3 Allocatable should skip malformed bad-alloc: %#v", gotNode.Status.Allocatable)
+	}
+
+	// Tier-2 PriorityClass: preemptionPolicy must be preserved alongside bad metadata.creationTimestamp.
+	pcTier2 := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion":       "scheduling.k8s.io/v1",
+		"kind":             "PriorityClass",
+		"metadata":         map[string]any{"name": "pc-preempt-never", "creationTimestamp": "not-a-timestamp"},
+		"value":            "150",
+		"globalDefault":    true,
+		"preemptionPolicy": "Never",
+		"description":      "No preemption",
+	}}
+	gotPC := decodeTypedOrEmpty[schedulingv1.PriorityClass](pcTier2)
+	if gotPC.APIVersion != "scheduling.k8s.io/v1" || gotPC.Kind != "PriorityClass" || gotPC.Name != "pc-preempt-never" || gotPC.Value != 150 || !gotPC.GlobalDefault {
+		t.Fatalf("tier-2 PriorityClass decode lost fields: %#v", gotPC)
+	}
+	if gotPC.PreemptionPolicy == nil || *gotPC.PreemptionPolicy != corev1.PreemptNever {
+		t.Errorf("tier-2 PriorityClass lost preemptionPolicy: %#v", gotPC.PreemptionPolicy)
+	}
+
+	// Tier-3 decodeTypedOrEmpty: unparseable value/spec forces tier-3 fallback; TypeMeta and ObjectMeta must be preserved.
+	wpcTier3 := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "WorkloadPriorityClass",
+		"metadata": map[string]any{
+			"name":        "wpc-tier3",
+			"labels":      map[string]any{"team": "ml"},
+			"annotations": map[string]any{"note": 1},
+		},
+		"value": "not-an-int",
+	}}
+	if _, err := schema.FromUnstructured[kueuev1beta2.WorkloadPriorityClass](sanitizedSubsetForDecode(wpcTier3, false)); err == nil {
+		t.Fatalf("expected tier-2 sanitizedSubsetForDecode(wpcTier3) to fail so tier-3 executes")
+	}
+	gotWPC := decodeTypedOrEmpty[kueuev1beta2.WorkloadPriorityClass](wpcTier3)
+	if gotWPC.APIVersion != "kueue.x-k8s.io/v1beta2" || gotWPC.Kind != "WorkloadPriorityClass" || gotWPC.Name != "wpc-tier3" || gotWPC.Labels["team"] != "ml" || gotWPC.Annotations["note"] != "1" {
+		t.Fatalf("tier-3 WorkloadPriorityClass lost TypeMeta/ObjectMeta: %#v", gotWPC)
+	}
+
+	cqTier3 := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "ClusterQueue",
+		"metadata": map[string]any{
+			"name":        "cq-tier3",
+			"labels":      map[string]any{"env": "prod"},
+			"annotations": map[string]any{"rev": 3},
+		},
+		"spec": map[string]any{
+			"fairSharing": "not-an-object",
+		},
+	}}
+	if _, err := schema.FromUnstructured[kueuev1beta2.ClusterQueue](sanitizedSubsetForDecode(cqTier3, false)); err == nil {
+		t.Fatalf("expected tier-2 sanitizedSubsetForDecode(cqTier3) to fail so tier-3 executes")
+	}
+	gotCQTier3 := decodeTypedOrEmpty[kueuev1beta2.ClusterQueue](cqTier3)
+	if gotCQTier3.APIVersion != "kueue.x-k8s.io/v1beta2" || gotCQTier3.Kind != "ClusterQueue" || gotCQTier3.Name != "cq-tier3" || gotCQTier3.Labels["env"] != "prod" || gotCQTier3.Annotations["rev"] != "3" {
+		t.Fatalf("tier-3 ClusterQueue lost TypeMeta/ObjectMeta: %#v", gotCQTier3)
 	}
 }

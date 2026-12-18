@@ -22,7 +22,6 @@ import (
 	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -341,35 +340,8 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []runt
 		if schema.IsNilRuntimeObject(doc) {
 			continue
 		}
+		doc = ensureTypedObjectGVK(doc)
 		kind := doc.GetObjectKind().GroupVersionKind().Kind
-		if kind == "" {
-			switch d := doc.(type) {
-			case *corev1.Namespace:
-				kind = "Namespace"
-				cp := *d
-				if cp.APIVersion == "" {
-					cp.APIVersion = corev1.SchemeGroupVersion.String()
-				}
-				cp.Kind = kind
-				doc = &cp
-			case *kueuev1beta2.ClusterQueue:
-				kind = "ClusterQueue"
-				cp := *d
-				if cp.APIVersion == "" {
-					cp.APIVersion = kueuev1beta2.SchemeGroupVersion.String()
-				}
-				cp.Kind = kind
-				doc = &cp
-			case *kueuev1beta2.LocalQueue:
-				kind = "LocalQueue"
-				cp := *d
-				if cp.APIVersion == "" {
-					cp.APIVersion = kueuev1beta2.SchemeGroupVersion.String()
-				}
-				cp.Kind = kind
-				doc = &cp
-			}
-		}
 		var name, ns string
 		if acc, err := meta.Accessor(doc); err == nil {
 			name = strings.TrimSpace(acc.GetName())

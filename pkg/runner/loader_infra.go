@@ -250,6 +250,9 @@ func parseInfraResources(
 				if evType != "Deleted" {
 					prepNode := PrepareNodeManifest(rawNode, nIdx)
 					if prepNode != nil {
+						if evType != "New" && rawNode != nil {
+							prepNode.Status.NodeInfo = rawNode.Status.NodeInfo
+						}
 						ensureTypeMeta(prepNode, apiVer, "Node")
 						prepNodeDoc, err = schema.ObjectToUnstructuredForSSA(prepNode, true)
 						if err != nil {

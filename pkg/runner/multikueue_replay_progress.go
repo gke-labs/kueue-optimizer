@@ -229,7 +229,8 @@ func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, nam
 		if fastFail {
 			reqCtx, cancel = k8sclient.WithFastFailTimeout(reqCtx, timeout)
 		} else if timeout > 0 {
-			reqCtx = k8sclient.WithAttemptTimeout(reqCtx, timeout)
+			reqCtx, cancel = context.WithTimeout(reqCtx, timeout)
+			reqCtx = k8sclient.WithAttemptTimeout(reqCtx, min(timeout, max(timeout/2, time.Second)))
 		}
 		wlList, listErr := client.Kueue().KueueV1beta2().Workloads(listNS).List(reqCtx, metav1.ListOptions{})
 		cancel()

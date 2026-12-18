@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime"
 	"net/http"
 	"os"
 	"regexp"
@@ -30,6 +31,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
@@ -218,6 +220,26 @@ func neutralizeOuterRetryError(method string, err error) error {
 	return fmt.Errorf("%s", msg)
 }
 
+func isIdempotentAfterSend(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(req.Method)) {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	case http.MethodPatch:
+		ct := req.Header.Get("Content-Type")
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil {
+			mediaType = strings.TrimSpace(strings.SplitN(ct, ";", 2)[0])
+		}
+		mediaType = strings.ToLower(mediaType)
+		return mediaType == string(types.ApplyPatchType) || mediaType == string(types.MergePatchType)
+	default:
+		return false
+	}
+}
+
 func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	parentCtx := req.Context()
 	fastFail := isFastFail(parentCtx)
@@ -234,7 +256,7 @@ func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	}
 
 	canReplayBody := req.Body == nil || req.GetBody != nil
-	canRetryAfterSend := !strings.EqualFold(req.Method, http.MethodPost)
+	canRetryAfterSend := isIdempotentAfterSend(req)
 	maxAttempts := defaultChamberRetryAttempts
 	if fastFail || !canReplayBody {
 		maxAttempts = 1

@@ -32,14 +32,57 @@ import (
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
+	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/restmapper"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueuescheme "sigs.k8s.io/kueue/client-go/clientset/versioned/scheme"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+var k8sClientScheme = runtime.NewScheme()
+
+func init() {
+	utilruntime.Must(k8sscheme.AddToScheme(k8sClientScheme))
+	utilruntime.Must(kueuescheme.AddToScheme(k8sClientScheme))
+}
+
+// ensureTypedObjectGVK backfills missing apiVersion and/or kind on typed runtime.Object
+// structs registered in k8sClientScheme without mutating the caller's object.
+func ensureTypedObjectGVK(obj runtime.Object) runtime.Object {
+	if schema.IsNilRuntimeObject(obj) {
+		return obj
+	}
+	if _, isUnstructured := obj.(*unstructured.Unstructured); isUnstructured {
+		return obj
+	}
+	gvk := obj.GetObjectKind().GroupVersionKind()
+	version := strings.TrimSpace(gvk.Version)
+	kind := strings.TrimSpace(gvk.Kind)
+	if version != "" && kind != "" {
+		return obj
+	}
+	gvks, _, err := k8sClientScheme.ObjectKinds(obj)
+	if err != nil || len(gvks) == 0 {
+		return obj
+	}
+	canonical := gvks[0]
+	if version == "" {
+		gvk.Group = canonical.Group
+		gvk.Version = canonical.Version
+	}
+	if kind == "" {
+		gvk.Kind = canonical.Kind
+	}
+	cp := obj.DeepCopyObject()
+	cp.GetObjectKind().SetGroupVersionKind(gvk)
+	return cp
+}
 
 // Typed GroupVersionResource definitions for Kubernetes, Kueue, JobSet, and CRD resources.
 var (
