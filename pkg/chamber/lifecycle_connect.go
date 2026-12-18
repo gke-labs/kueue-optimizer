@@ -16,6 +16,8 @@ package chamber
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -95,20 +97,28 @@ func (m *ChamberManager) WriteLocalKubeconfig(ctx context.Context, preferCluster
 		"https://kwok-kube-apiserver:6443",
 		fmt.Sprintf("https://127.0.0.1:%d", m.APIServerPort),
 	)
-	if err := WriteFileMode(m.KubeconfigPath, []byte(kcText), 0o600); err != nil {
+	kcBytes := []byte(kcText)
+	if err := WriteFileMode(m.KubeconfigPath, kcBytes, 0o600); err != nil {
 		return "", err
 	}
+	sum := sha256.Sum256(kcBytes)
+	m.mu.Lock()
+	m.kubeconfigDigest = hex.EncodeToString(sum[:])
+	m.mu.Unlock()
 	return m.KubeconfigPath, nil
 }
 
 // EnsureKWOKConnection writes the local chamber kubeconfig, establishes an in-process SPDY
 // ServicePortForward to svc/kwok-kube-apiserver:6443, and returns a ready ChamberClient.
 func (m *ChamberManager) EnsureKWOKConnection(ctx context.Context, allowAdhocFallback bool) (*k8sclient.ChamberClient, error) {
-	// If a pre-injected ChamberClient (e.g. in unit tests) is already attached and healthy, return it.
+	m.pfMu.Lock()
+	defer m.pfMu.Unlock()
+
+	// If a pre-injected or active ChamberClient is already attached, open, and healthy, return it.
 	m.mu.Lock()
 	existingCC := m.chamberClient
 	m.mu.Unlock()
-	if existingCC != nil && existingCC.ProbeReadyz(ctx, 2*time.Second) {
+	if existingCC != nil && !existingCC.IsClosed() && existingCC.ProbeReadyz(ctx, 2*time.Second) {
 		return existingCC, nil
 	}
 
@@ -116,10 +126,10 @@ func (m *ChamberManager) EnsureKWOKConnection(ctx context.Context, allowAdhocFal
 	if err != nil {
 		return nil, err
 	}
-
-	m.pfMu.Lock()
-	defer m.pfMu.Unlock()
-	return m.startOrRestartAPIServerPFLocked(ctx, kcPath, 60*time.Second)
+	m.mu.Lock()
+	kcDigest := m.kubeconfigDigest
+	m.mu.Unlock()
+	return m.startOrRestartAPIServerPFLocked(ctx, kcPath, kcDigest, nil, 60*time.Second)
 }
 
 func probeHTTPReadyWithClient(ctx context.Context, client *http.Client, baseURL, path string, timeout time.Duration) bool {
@@ -277,13 +287,20 @@ func (m *ChamberManager) connectPortForwardLocked(ctx context.Context, spec port
 func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 	ctx context.Context,
 	kcPath string,
+	kcDigest string,
+	forClient *k8sclient.ChamberClient,
 	timeout time.Duration,
 ) (*k8sclient.ChamberClient, error) {
-	// Check if existing client + PF is already healthy.
+	// Check if existing client + PF is already healthy (and abort reconnects for closed/detached clients).
 	m.mu.Lock()
 	cc := m.chamberClient
+	ccDigest := m.clientKubeconfigDigest
 	m.mu.Unlock()
-	if cc != nil && m.apiserverPF != nil && m.apiserverPF.LocalPort() == m.APIServerPort && cc.ProbeReadyz(ctx, 2*time.Second) {
+	if forClient != nil && (forClient.IsClosed() || cc != forClient) {
+		return nil, fmt.Errorf("chamber client closed or detached; aborting port-forward reconnect")
+	}
+	canReuseCC := cc != nil && !cc.IsClosed() && (kcDigest == "" || ccDigest == "" || ccDigest == kcDigest)
+	if canReuseCC && m.apiserverPF != nil && m.apiserverPF.LocalPort() == m.APIServerPort && cc.ProbeReadyz(ctx, 2*time.Second) {
 		return cc, nil
 	}
 
@@ -314,10 +331,10 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 			return fmt.Sprintf("timed out waiting to connect to svc/kwok-kube-apiserver in namespace %q on 127.0.0.1:%d: %v", m.ChamberNamespace, m.APIServerPort, lastErr)
 		},
 		onDial: func(_ *k8sclient.ServicePortForward, deadline time.Time) (bool, func(), error) {
-			// When reconnecting an existing ChamberClient on the same local port, reuse the
-			// existing instance (clearing stale idle connections) so in-flight callers and
-			// SharedInformers holding references to it are not orphaned.
-			if cc != nil {
+			// When reconnecting an existing open ChamberClient whose PKI matches disk on the same
+			// local port, reuse the existing instance (flushing stale idle connections) so in-flight
+			// callers and SharedInformers holding references to it are not orphaned.
+			if canReuseCC {
 				cc.CloseIdleConnections()
 				ready, pErr := probeUntilReady(ctx, deadline, 10, 300*time.Millisecond, func(probeCtx context.Context, rem time.Duration) bool {
 					return cc.ProbeReadyz(probeCtx, min(2*time.Second, rem))
@@ -332,16 +349,21 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 				reusingCC = true
 				return true, nil, nil
 			}
+			var createdCC *k8sclient.ChamberClient
 			reconnectFn := func(rCtx context.Context) error {
 				m.pfMu.Lock()
 				defer m.pfMu.Unlock()
-				_, rErr := m.startOrRestartAPIServerPFLocked(rCtx, kcPath, 30*time.Second)
+				if createdCC == nil || createdCC.IsClosed() {
+					return fmt.Errorf("chamber client closed; aborting port-forward reconnect")
+				}
+				_, rErr := m.startOrRestartAPIServerPFLocked(rCtx, kcPath, kcDigest, createdCC, 30*time.Second)
 				return rErr
 			}
 			newCC, ccErr := k8sclient.NewChamberClientFromKubeconfig(kcPath, reconnectFn)
 			if ccErr != nil {
 				return false, nil, ccErr
 			}
+			createdCC = newCC
 			newCC.SetWorkloadNamespace(m.WorkloadNamespace)
 			ready, pErr := probeUntilReady(ctx, deadline, 10, 300*time.Millisecond, func(probeCtx context.Context, rem time.Duration) bool {
 				return newCC.ProbeReadyz(probeCtx, min(2*time.Second, rem))
@@ -363,11 +385,23 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 	m.apiserverPF = pf
 	if !reusingCC {
 		m.mu.Lock()
-		if m.chamberClient != nil && m.chamberClient != readyCC {
-			m.chamberClient.Close()
+		oldCC := m.chamberClient
+		oldWC := m.watchCache
+		if oldCC != nil && oldCC != readyCC {
+			m.watchCache = nil
+		} else {
+			oldCC = nil
+			oldWC = nil
 		}
 		m.chamberClient = readyCC
+		m.clientKubeconfigDigest = kcDigest
 		m.mu.Unlock()
+		if oldCC != nil {
+			oldCC.Close()
+		}
+		if oldWC != nil {
+			oldWC.Stop()
+		}
 	}
 	return readyCC, nil
 }

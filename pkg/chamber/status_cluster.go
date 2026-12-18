@@ -103,21 +103,22 @@ func listItemsChecked(
 	cc *k8sclient.ChamberClient,
 	path string,
 	reqOpts k8sclient.RequestOptions,
-) ([]map[string]any, bool, error) {
+) ([]map[string]any, bool, bool, error) {
 	stCode, raw, err := cc.APIRequest(ctx, http.MethodGet, path, nil, "", reqOpts)
 	if err != nil {
-		return nil, false, err
+		return nil, false, true, err
 	}
 	if stCode != http.StatusOK || len(raw) == 0 {
-		return nil, false, fmt.Errorf("GET %s returned HTTP %d", path, stCode)
+		unreachable := stCode >= http.StatusInternalServerError || stCode == 0
+		return nil, false, unreachable, fmt.Errorf("GET %s returned HTTP %d", path, stCode)
 	}
 	var parsed struct {
 		Items []map[string]any `json:"items"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, false, fmt.Errorf("decode %s list: %w", path, err)
+		return nil, false, false, fmt.Errorf("decode %s list: %w", path, err)
 	}
-	return parsed.Items, true, nil
+	return parsed.Items, true, false, nil
 }
 
 func defaultObjNamespace(obj map[string]any) string {
@@ -145,10 +146,17 @@ func QueryClusterStatus(ctx context.Context, mgr *ChamberManager, opts QueryClus
 
 func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clusterStatusQuerySpec) ClusterStatusSnapshot {
 	snap := newClusterStatusSnapshot()
-	cc := mgr.ChamberClient()
+	var cc *k8sclient.ChamberClient
 	wc := spec.WatchCache
-	if wc == nil && mgr != nil {
-		wc = mgr.WatchCache()
+	mgrWorkloadNS := schema.DefaultNamespace
+	if mgr != nil {
+		cc = mgr.ChamberClient()
+		if wc == nil {
+			wc = mgr.WatchCache()
+		}
+		if s := strings.TrimSpace(mgr.WorkloadNamespace); s != "" {
+			mgrWorkloadNS = s
+		}
 	}
 	// Never mask live outage/unreachability probes (FastFail == true) with cached watch data,
 	// and automatically bypass the cache whenever any informer watch stream reports an error.
@@ -196,15 +204,16 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	// 1. ClusterQueues
 	if spec.IncludeClusterQueues && (useWatchCache || cc != nil) {
 		var (
-			items []map[string]any
-			ok    bool
-			err   error
+			items       []map[string]any
+			ok          bool
+			unreachable bool
+			err         error
 		)
 		if useWatchCache {
 			items, err = wc.ListClusterQueues()
 			ok = err == nil
 		} else {
-			items, ok, err = listItemsChecked(ctx, cc, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", reqOpts)
+			items, ok, unreachable, err = listItemsChecked(ctx, cc, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", reqOpts)
 		}
 		if ok {
 			anyOK = true
@@ -238,7 +247,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				}
 				snap.CQSummary = append(snap.CQSummary, fmt.Sprintf("%s[adm=%d,pend=%d%s]", name, adm, pend, accelUsed))
 			}
-		} else if err != nil && spec.FastFail {
+		} else if err != nil && spec.FastFail && (unreachable || !anyOK) {
 			snap.Reachable = false
 			return snap
 		}
@@ -247,19 +256,20 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	// 2. JobSets
 	if spec.IncludeJobSets && (useWatchCache || cc != nil) {
 		var (
-			items []map[string]any
-			ok    bool
-			err   error
+			items       []map[string]any
+			ok          bool
+			unreachable bool
+			err         error
 		)
-		if useWatchCache {
+		if useWatchCache && wc.WatchesJobSets() {
 			items, err = wc.ListJobSets(defaultScopedNS)
 			ok = err == nil
-		} else {
-			jsPath := fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", url.PathEscape(mgr.WorkloadNamespace))
-			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgr.WorkloadNamespace]) {
+		} else if cc != nil {
+			jsPath := fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", url.PathEscape(mgrWorkloadNS))
+			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgrWorkloadNS]) {
 				jsPath = "/apis/jobset.x-k8s.io/v1alpha2/jobsets"
 			}
-			items, ok, err = listItemsChecked(ctx, cc, jsPath, reqOpts)
+			items, ok, unreachable, err = listItemsChecked(ctx, cc, jsPath, reqOpts)
 		}
 		if ok {
 			anyOK = true
@@ -292,7 +302,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 					snap.JobSetsActive++
 				}
 			}
-		} else if err != nil && spec.FastFail && !anyOK {
+		} else if err != nil && spec.FastFail && (unreachable || !anyOK) {
 			snap.Reachable = false
 			return snap
 		}
@@ -317,11 +327,11 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			if spec.ScopeSingleNSWorkloads && len(spec.WorkloadNamespaces) == 1 {
 				wlPath = fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", url.PathEscape(spec.WorkloadNamespaces[0]))
 			}
-			items, ok, err := listItemsChecked(ctx, cc, wlPath, reqOpts)
+			items, ok, unreachable, err := listItemsChecked(ctx, cc, wlPath, reqOpts)
 			if ok {
 				anyOK = true
 				SummarizeWorkloadsIntoSnapshot(&snap, items, nsFilter, spec.PreserveCQIfEmpty)
-			} else if err != nil && spec.FastFail && !anyOK {
+			} else if err != nil && spec.FastFail && (unreachable || !anyOK) {
 				snap.Reachable = false
 				return snap
 			}
@@ -361,11 +371,11 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				return snap
 			}
 		} else {
-			podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(mgr.WorkloadNamespace))
-			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgr.WorkloadNamespace]) {
+			podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(mgrWorkloadNS))
+			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgrWorkloadNS]) {
 				podPath = "/api/v1/pods"
 			}
-			items, ok, err := listItemsChecked(ctx, cc, podPath, reqOpts)
+			items, ok, unreachable, err := listItemsChecked(ctx, cc, podPath, reqOpts)
 			if ok {
 				anyOK = true
 				for _, item := range items {
@@ -383,7 +393,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 						snap.PodsFailed++
 					}
 				}
-			} else if err != nil && spec.FastFail && !anyOK {
+			} else if err != nil && spec.FastFail && (unreachable || !anyOK) {
 				snap.Reachable = false
 				return snap
 			}

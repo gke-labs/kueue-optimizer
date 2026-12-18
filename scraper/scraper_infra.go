@@ -38,8 +38,16 @@ func (s *Scraper) scrapePeriodicOnly(ctx context.Context, now time.Time) {
 		return
 	}
 	prevScopeKey := s.namespaceScopeSelectorKey()
+	var (
+		cfgPayload         map[string]any
+		cfgRawNSLS         *metav1.LabelSelector
+		cfgShouldReconcile bool
+	)
+	// Fetch Kueue Configuration first so s.managedJobsNamespaceSelector is updated in memory,
+	// but defer sanitizing managedJobsNamespaceSelector until AFTER scrapeNamespaces registers
+	// any newly created Namespace names in the hasher.
 	if s.shouldPeriodicScrapeKind("Configuration") {
-		s.scrapeKueueConfiguration(ctx, now)
+		cfgPayload, cfgRawNSLS, cfgShouldReconcile = s.fetchKueueConfiguration(ctx)
 	}
 	if ctx.Err() != nil {
 		return
@@ -47,6 +55,20 @@ func (s *Scraper) scrapePeriodicOnly(ctx context.Context, now time.Time) {
 	scopeChanged := s.namespaceScopeSelectorKey() != prevScopeKey
 	if s.shouldPeriodicScrapeKind("Namespace") || scopeChanged {
 		_, _ = s.scrapeNamespaces(ctx, now)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if scopeChanged && s.kueueClient != nil {
+		for _, b := range s.kueueInfraBindings() {
+			if b.kind == "LocalQueue" {
+				_, _ = b.scrape(ctx, now)
+				break
+			}
+		}
+	}
+	if cfgShouldReconcile {
+		s.reconcileFetchedKueueConfiguration(cfgPayload, cfgRawNSLS, now)
 	}
 	if ctx.Err() != nil {
 		return
@@ -112,7 +134,13 @@ func (s *Scraper) scrapeInitialInfraAt(ctx context.Context, now time.Time, snap 
 	}
 	s.scrapeRuntimeClasses(ctx, now)
 	s.scrapePriorityClasses(ctx, now)
+	out = mergeInfraRVs(out, s.scrapeKueueInfraAt(ctx, now, &snap))
+	// Sanitize and emit Kueue Configuration AFTER Nodes, Namespaces, and Kueue infra (including
+	// any Phase B live-scrape fallbacks when Phase A missed a list) have registered all protected names.
 	if snap.hasConfig && snap.configPayload != nil {
+		if snap.configRawNSLS != nil {
+			attachSanitizedManagedJobsNSSelector(snap.configPayload, snap.configRawNSLS, s.hasher)
+		}
 		s.reconcileInfraKind("Configuration", now, map[string]cachedObject{
 			"kueue-configuration": {
 				name:       "kueue-configuration",
@@ -122,7 +150,6 @@ func (s *Scraper) scrapeInitialInfraAt(ctx context.Context, now time.Time, snap 
 			},
 		})
 	}
-	out = mergeInfraRVs(out, s.scrapeKueueInfraAt(ctx, now, &snap))
 	podsStart := snap.podsStart
 	if podsStart.IsZero() {
 		podsStart = now
@@ -145,10 +172,10 @@ func mergeInfraRVs(dst, src map[string]string) map[string]string {
 
 func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods []corev1.Pod) map[string]string {
 	out := make(map[string]string)
-	// 1. Fetch Kueue Configuration first so s.managedJobsNamespaceSelector is updated BEFORE
-	// scraping Namespaces and Kueue infra (preventing out-of-scope namespaces/LocalQueues from
-	// leaking), but defer sanitizing & emitting managedJobsNamespaceSelector until AFTER
-	// Namespaces and Kueue infra register all protected names in the hasher.
+	// 1. Fetch Kueue Configuration first so s.managedJobsNamespaceSelector is updated in memory
+	// BEFORE listing/filtering Namespaces and Kueue infra, while deferring sanitization of
+	// managedJobsNamespaceSelector until AFTER all Namespaces, Nodes, and Kueue infra register
+	// their protected names in the hasher.
 	var (
 		cfgPayload         map[string]any
 		cfgShouldReconcile bool
@@ -157,21 +184,87 @@ func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods
 	if s.shouldPeriodicScrapeKind("Configuration") {
 		cfgPayload, cfgRawNSLS, cfgShouldReconcile = s.fetchKueueConfiguration(ctx)
 	}
-	if s.shouldPeriodicScrapeKind("Namespace") {
-		out["Namespace"], _ = s.scrapeNamespaces(ctx, now)
+
+	// 2. Stage-list all protected-name sources (Namespaces, Nodes, Kueue infra) and pre-register
+	// EVERY protected name BEFORE sanitizing any object (matching Phase A startup ordering).
+	var (
+		stagedNamespaces []corev1.Namespace
+		nsListRV         string
+		nsListStart      time.Time
+		hasStagedNS      bool
+	)
+	if s.shouldPeriodicScrapeKind("Namespace") && s.kubeClient != nil {
+		nsListStart = snapshotStartTime(now)
+		if nsList, err := s.kubeClient.CoreV1().Namespaces().List(ctx, metav1.ListOptions{}); err == nil {
+			s.clearUnavailable("Namespace")
+			stagedNamespaces = nsList.Items
+			nsListRV = nsList.ResourceVersion
+			hasStagedNS = true
+			if isFullAnonymization(s.hasher) {
+				for i := range stagedNamespaces {
+					registerProtectedName(s.hasher, "Namespace", stagedNamespaces[i].Name)
+				}
+			}
+		} else if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+			s.logUnavailableOnce("Namespace", "listing", err)
+		} else {
+			log.Printf("WARN failed to list Namespaces: %v", err)
+		}
 	}
+
+	var (
+		stagedNodes   []corev1.Node
+		nodeListRV    string
+		nodeListStart time.Time
+		hasStagedNode bool
+	)
+	if s.shouldPeriodicScrapeKind("Node") && s.kubeClient != nil {
+		nodeListStart = snapshotStartTime(now)
+		if nList, err := s.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{}); err == nil {
+			s.clearUnavailable("Node")
+			stagedNodes = nList.Items
+			nodeListRV = nList.ResourceVersion
+			hasStagedNode = true
+			if isFullAnonymization(s.hasher) {
+				for i := range stagedNodes {
+					registerProtectedName(s.hasher, "Node", stagedNodes[i].Name)
+				}
+			}
+		} else if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+			s.logUnavailableOnce("Node", "listing", err)
+		} else {
+			log.Printf("WARN failed to list Node: %v", err)
+		}
+	}
+
+	type stagedKueue struct {
+		kind      string
+		reconcile func() string
+	}
+	var stagedKueueList []stagedKueue
 	if s.kueueClient != nil {
 		for _, b := range s.kueueInfraBindings() {
 			if s.shouldPeriodicScrapeKind(b.kind) {
-				out[b.kind], _ = b.scrape(ctx, now)
+				if recFn, ok := b.stageList(ctx, now); ok {
+					stagedKueueList = append(stagedKueueList, stagedKueue{kind: b.kind, reconcile: recFn})
+				}
 			}
 		}
+	}
+
+	// 3. Reconcile & sanitize all staged kinds now that all protected names are registered.
+	if hasStagedNS {
+		s.reconcileNamespacesList(stagedNamespaces, now, nsListStart, parseResourceVersion(nsListRV))
+		out["Namespace"] = listRVOrZero(nsListRV)
+	}
+	for _, sk := range stagedKueueList {
+		out[sk.kind] = sk.reconcile()
 	}
 	if cfgShouldReconcile {
 		s.reconcileFetchedKueueConfiguration(cfgPayload, cfgRawNSLS, now)
 	}
-	if s.shouldPeriodicScrapeKind("Node") {
-		out["Node"], _ = s.scrapeNodes(ctx, now)
+	if hasStagedNode {
+		out["Node"] = s.reconcileNodesList(stagedNodes, now, nodeListStart, nodeListRV)
 	}
 	if s.shouldPeriodicScrapeKind("RuntimeClass") {
 		s.scrapeRuntimeClasses(ctx, now)

@@ -158,12 +158,20 @@ type pendingDeploymentUpdate struct {
 func parseWorkflows(
 	workflowEvents []map[string]any,
 	wpcByName map[string]map[string]any,
+	k8sPCByName map[string]map[string]any,
 	execIndex *schema.ExecutionTimeIndex,
 	t0Epoch *float64,
 	kueueConfig map[string]any,
 	namespacesByName map[string]map[string]any,
 ) (map[string]int, []*ParsedWorkload, []*ParsedWorkload, map[string]float64, []DeploymentUpdateEvent, error) {
-	priorityValueByName := make(map[string]int, len(wpcByName))
+	priorityValueByName := make(map[string]int, len(wpcByName)+len(k8sPCByName))
+	for pcName, pcObj := range k8sPCByName {
+		v := 0
+		if n, ok := schema.AsInt(pcObj["value"]); ok {
+			v = n
+		}
+		priorityValueByName[pcName] = v
+	}
 	for wpcName, wpcObj := range wpcByName {
 		v := 0
 		if n, ok := schema.AsInt(wpcObj["value"]); ok {

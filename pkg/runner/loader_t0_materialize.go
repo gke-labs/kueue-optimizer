@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -228,6 +229,112 @@ func buildPodSetSpecAndMembers(
 	return psSpecEntry, psa, psMemberSpecs, psaUsesTAS, nil
 }
 
+// materializeInitialWorkloadsForCandidate splits T0-admitted multi-replica LeaderWorkerSets into
+// independent per-replica InitialWorkloadPodGroups (each with its own single-replica ResubmitItem
+// and RawParentManifest) to match upstream Kueue LWS per-replica admission/preemption semantics,
+// delegating all other kinds directly to materializeInitialWorkloadChunks.
+func materializeInitialWorkloadsForCandidate(
+	cand *admittedInitialCandidate,
+	candPods []schema.InitialPodEntry,
+	cIdx int,
+	lqName, cqName string,
+	pi *parsedInfra,
+	usedWLNamesByNS map[string]map[string]bool,
+	usedPodNamesByNS map[string]map[string]bool,
+	admitISO string,
+	resubmitItem *ScheduledWorkflow,
+	opts initialBuildOptions,
+) ([]InitialWorkloadPodGroup, error) {
+	if cand.Kind == "LeaderWorkerSet" && len(cand.RawObj) > 0 {
+		lwsSpec := asMap(cand.RawObj["spec"])
+		replicas := 1
+		if lwsSpec != nil && lwsSpec["replicas"] != nil {
+			replicas = max(0, asInt(lwsSpec["replicas"], 1))
+		}
+		if replicas > 1 {
+			var repResubs []ScheduledWorkflow
+			if resubmitItem != nil {
+				repResubs = expandLeaderWorkerSetScheduledItems(*resubmitItem, cand.RawObj, nil)
+			}
+			podsByReplica := make([][]schema.InitialPodEntry, replicas)
+			var unassigned []schema.InitialPodEntry
+			namePrefix := cand.Name + "-"
+			for _, pt := range candPods {
+				matched := false
+				if lbls := asMap(pt.Payload["labels"]); lbls != nil {
+					if rawGI := strings.TrimSpace(asString(lbls["leaderworkerset.sigs.k8s.io/group-index"])); rawGI != "" {
+						if gi, err := strconv.Atoi(rawGI); err == nil && gi >= 0 && gi < replicas {
+							podsByReplica[gi] = append(podsByReplica[gi], pt)
+							matched = true
+						}
+					}
+				}
+				if !matched && cand.Name != "" && strings.HasPrefix(pt.PodName, namePrefix) {
+					rest := strings.TrimPrefix(pt.PodName, namePrefix)
+					tok := rest
+					if dash := strings.IndexByte(rest, '-'); dash >= 0 {
+						tok = rest[:dash]
+					}
+					if gi, err := strconv.Atoi(tok); err == nil && gi >= 0 && gi < replicas {
+						podsByReplica[gi] = append(podsByReplica[gi], pt)
+						matched = true
+					}
+				}
+				if !matched {
+					unassigned = append(unassigned, pt)
+				}
+			}
+			if len(unassigned) > 0 {
+				perRep := max(1, (len(unassigned)+replicas-1)/replicas)
+				for idx, pt := range unassigned {
+					gi := min(replicas-1, idx/perRep)
+					podsByReplica[gi] = append(podsByReplica[gi], pt)
+				}
+			}
+
+			var out []InitialWorkloadPodGroup
+			for rIdx := 0; rIdx < replicas; rIdx++ {
+				if len(podsByReplica[rIdx]) == 0 {
+					continue
+				}
+				repCand := *cand
+				repCand.Name = fmt.Sprintf("%s-r%d", cand.Name, rIdx)
+				repRaw := deepCopyMap(cand.RawObj)
+				if rSpec := ensureMap(repRaw, "spec"); rSpec != nil {
+					rSpec["replicas"] = 1
+				}
+				if rMeta := ensureMap(repRaw, "metadata"); rMeta != nil {
+					rMeta["name"] = repCand.Name
+					rLbls := ensureMap(rMeta, "labels")
+					rLbls["leaderworkerset.sigs.k8s.io/name"] = cand.Name
+					rLbls["leaderworkerset.sigs.k8s.io/group-index"] = strconv.Itoa(rIdx)
+				}
+				repCand.RawObj = repRaw
+				var repResubPtr *ScheduledWorkflow
+				if rIdx < len(repResubs) {
+					cp := repResubs[rIdx]
+					repResubPtr = &cp
+				}
+				wls, err := materializeInitialWorkloadChunks(
+					&repCand, podsByReplica[rIdx], cIdx*100+rIdx, lqName, cqName, pi,
+					usedWLNamesByNS, usedPodNamesByNS, admitISO, repResubPtr, opts,
+				)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, wls...)
+			}
+			if len(out) > 0 {
+				return out, nil
+			}
+		}
+	}
+	return materializeInitialWorkloadChunks(
+		cand, candPods, cIdx, lqName, cqName, pi,
+		usedWLNamesByNS, usedPodNamesByNS, admitISO, resubmitItem, opts,
+	)
+}
+
 func materializeInitialWorkloadChunks(
 	cand *admittedInitialCandidate,
 	candPods []schema.InitialPodEntry,
@@ -276,9 +383,8 @@ func materializeInitialWorkloadChunks(
 	}
 
 	rawMeta := asMap(cand.RawObj["metadata"])
-	fallbackPrio := 0
 	pcName, prioVal, err := resolveCandidatePriority(
-		cand, pi, asMap(rawMeta["labels"]), asMap(rawMeta["annotations"]), &fallbackPrio,
+		cand, pi, asMap(rawMeta["labels"]), asMap(rawMeta["annotations"]), nil,
 	)
 	if err != nil {
 		return nil, err

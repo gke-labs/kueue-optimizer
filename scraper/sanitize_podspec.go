@@ -171,6 +171,7 @@ func SanitizePodSpec(spec *corev1.PodSpec, pauseImage string, hasher SensitiveDa
 	spec.ImagePullSecrets = nil
 	spec.ServiceAccountName = ""
 	spec.DeprecatedServiceAccount = ""
+	spec.SchedulerName = ""
 	spec.Hostname = ""
 	spec.HostnameOverride = nil
 	spec.Subdomain = ""
@@ -202,14 +203,37 @@ func SanitizePodSpec(spec *corev1.PodSpec, pauseImage string, hasher SensitiveDa
 	spec.NodeSelector = SanitizeNodeLabels(spec.NodeSelector, hasher)
 	spec.Tolerations = SanitizeTolerations(spec.Tolerations, hasher)
 	spec.Affinity = SanitizeAffinity(spec.Affinity, hasher)
-	for i := range spec.TopologySpreadConstraints {
-		tsc := &spec.TopologySpreadConstraints[i]
-		tsc.LabelSelector = SanitizeLabelSelector(tsc.LabelSelector, hasher)
-		if tsc.TopologyKey != "" {
-			tsc.TopologyKey = hashLabelKeyIfNeeded(hasher, tsc.TopologyKey)
+	if len(spec.TopologySpreadConstraints) > 0 {
+		keptTSC := make([]corev1.TopologySpreadConstraint, 0, len(spec.TopologySpreadConstraints))
+		for i := range spec.TopologySpreadConstraints {
+			tsc := spec.TopologySpreadConstraints[i]
+			if tsc.TopologyKey != "" && deniedNodeLabelKeys[strings.ToLower(tsc.TopologyKey)] {
+				continue
+			}
+			tsc.LabelSelector = SanitizeLabelSelector(tsc.LabelSelector, hasher)
+			if tsc.TopologyKey != "" {
+				tsc.TopologyKey = hashLabelKeyIfNeeded(hasher, tsc.TopologyKey)
+			}
+			if len(tsc.MatchLabelKeys) > 0 {
+				keptKeys := make([]string, 0, len(tsc.MatchLabelKeys))
+				for _, k := range tsc.MatchLabelKeys {
+					if deniedNodeLabelKeys[strings.ToLower(k)] {
+						continue
+					}
+					keptKeys = append(keptKeys, hashLabelKeyIfNeeded(hasher, k))
+				}
+				if len(keptKeys) > 0 {
+					tsc.MatchLabelKeys = keptKeys
+				} else {
+					tsc.MatchLabelKeys = nil
+				}
+			}
+			keptTSC = append(keptTSC, tsc)
 		}
-		for j, k := range tsc.MatchLabelKeys {
-			tsc.MatchLabelKeys[j] = hashLabelKeyIfNeeded(hasher, k)
+		if len(keptTSC) > 0 {
+			spec.TopologySpreadConstraints = keptTSC
+		} else {
+			spec.TopologySpreadConstraints = nil
 		}
 	}
 

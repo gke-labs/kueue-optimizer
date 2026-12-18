@@ -270,6 +270,10 @@ func buildInitialWorkloadsAndPods(
 	for dIdx, delEv := range scheduledDeletions {
 		dk := OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: delEv.Name, IncarnationIndex: delEv.IncarnationIndex}
 		deletionsByCandKey[dk] = append(deletionsByCandKey[dk], dIdx)
+		if ownerName := delEv.OwnerName(); ownerName != delEv.Name {
+			ok := OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: ownerName, IncarnationIndex: delEv.IncarnationIndex}
+			deletionsByCandKey[ok] = append(deletionsByCandKey[ok], dIdx)
+		}
 	}
 
 	for cIdx, cand := range activeCandidates {
@@ -305,7 +309,7 @@ func buildInitialWorkloadsAndPods(
 		if err != nil {
 			return nil, nil, nil, nil, 0, err
 		}
-		chunkWLs, err := materializeInitialWorkloadChunks(
+		chunkWLs, err := materializeInitialWorkloadsForCandidate(
 			cand, candPods, cIdx, lqName, cqName, pi,
 			usedWLNamesByNS, usedPodNamesByNS, admitISO, resubItem, opts,
 		)
@@ -318,12 +322,22 @@ func buildInitialWorkloadsAndPods(
 				chunkNames[i] = cw.WorkloadName
 			}
 			dk := OwnerKey{Namespace: cand.Namespace, Kind: cand.Kind, Name: cand.Name, IncarnationIndex: cand.IncarnationIndex}
+			// Stamp InitialWorkloadNames once per candidate incarnation (e.g., if an LWS also had a
+			// preempted post-T0 deletion expanded across replicas, attach all T0 chunk workload names
+			// to the first matching deletion; the superseded replica deletions stay empty and are pruned).
+			stampedDelForCand := false
 			for _, dIdx := range deletionsByCandKey[dk] {
+				if stampedDelForCand && scheduledDeletions[dIdx].CanonicalOwnerName == cand.Name {
+					continue
+				}
 				if scheduledDeletions[dIdx].InitialWorkloadName == "" {
 					scheduledDeletions[dIdx].InitialWorkloadName = chunkNames[0]
 				}
 				if len(scheduledDeletions[dIdx].InitialWorkloadNames) == 0 {
 					scheduledDeletions[dIdx].InitialWorkloadNames = chunkNames
+				}
+				if scheduledDeletions[dIdx].CanonicalOwnerName == cand.Name {
+					stampedDelForCand = true
 				}
 			}
 		}

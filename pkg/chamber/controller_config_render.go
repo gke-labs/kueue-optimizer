@@ -314,6 +314,7 @@ type RenderKueueControllerConfigOptions struct {
 	SetManagedJobsNamespaceSelector bool
 	ManagedJobsNamespaceSelector    map[string]any
 	IntegrationsFrameworks          []string
+	DryRun                          bool
 }
 
 func setOrDeleteYAMLSection(cfgNode *yaml.Node, key string, section map[string]any) error {
@@ -351,7 +352,7 @@ func RenderKueueControllerConfig(
 	}
 
 	cfgYAMLPath := filepath.Join(baseDst, "config", "controller_manager_config.yaml")
-	rendered, err = mutateYAMLFile(cfgYAMLPath, true, "", func(docs []*yaml.Node) ([]*yaml.Node, bool, error) {
+	rendered, err = transformYAMLFile(cfgYAMLPath, true, "", !opts.DryRun, func(docs []*yaml.Node) ([]*yaml.Node, bool, error) {
 		if len(docs) == 0 {
 			docs = []*yaml.Node{{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}}}
 		}

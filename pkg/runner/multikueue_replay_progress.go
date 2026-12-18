@@ -340,6 +340,7 @@ type multiKueueReplaySession struct {
 	maxRunSeconds     *float64
 	statusIntervalSec float64
 	waitForCompletion bool
+	enableWatchCache  bool
 	speedup           float64
 	out               io.Writer
 	errOut            io.Writer
@@ -418,6 +419,7 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		maxRunSeconds:                opts.MaxRunSeconds,
 		statusIntervalSec:            math.Max(0.01, opts.StatusIntervalSec),
 		waitForCompletion:            opts.WaitForCompletion,
+		enableWatchCache:             opts.EnableWatchCache,
 		speedup:                      speedup,
 		out:                          opts.Out,
 		errOut:                       opts.ErrOut,

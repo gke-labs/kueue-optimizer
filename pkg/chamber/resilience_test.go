@@ -727,3 +727,149 @@ func TestPrepareExtensionImagesBeforeDeployAndRegistryMemoryUsageError(t *testin
 		t.Errorf("GetChamberRegistryMemoryUsage(missing deployment) = (%+v, %v), want (nil, error)", usage, err)
 	}
 }
+
+func TestFeatureGateRecoveryRetriesTransientRestartAndDropsChildOnParentRejection(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	cfgDir := filepath.Join(tmpDir, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origCfg := ApacheYAMLHeader + "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nfeatureGates:\n  TASReplaceNodeOnPodTermination: true\n"
+	cfgPath := filepath.Join(cfgDir, "controller_manager_config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(origCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var patchCalls atomic.Int32
+	var restartCalls atomic.Int32
+	failFirstRestart := atomic.Bool{}
+	failFirstRestart.Store(true)
+
+	hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods"):
+			_ = json.NewEncoder(w).Encode(corev1.PodList{
+				Items: []corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{Name: "kueue-cm-0", Namespace: "chamber-fg-retry"},
+					Status: corev1.PodStatus{
+						ContainerStatuses: []corev1.ContainerStatus{
+							{Name: "sidecar", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+							{Name: "manager", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}},
+						},
+					},
+				}},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/log"):
+			// Reject parent gate TopologyAwareScheduling even though fgState only had child TASReplaceNodeOnPodTermination.
+			_, _ = w.Write([]byte("error: unrecognized feature gate: TopologyAwareScheduling\n"))
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/configmaps/kueue-manager-config"):
+			patchCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "kueue-manager-config"}})
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/deployments/kueue-controller-manager"):
+			n := restartCalls.Add(1)
+			if n == 1 && failFirstRestart.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(metav1.Status{Status: "Failure", Message: "transient restart error", Code: 500})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "kueue-controller-manager"}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer hostSrv.Close()
+
+	hc, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: hostSrv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-fg-retry",
+		KueueImage:       "example.com/kueue:custom",
+		HostClient:       hc,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Only child gate is in fgState; parent TopologyAwareScheduling is rejected by Kueue.
+	fgState := map[string]bool{"TASReplaceNodeOnPodTermination": true}
+	err1 := mgr.maybeRecoverKueueFeatureGates(ctx, tmpDir, fgState)
+	if err1 == nil || !strings.Contains(err1.Error(), "restart deployment/kueue-controller-manager") {
+		t.Fatalf("first call expected RestartDeployment error, got %v", err1)
+	}
+	if len(fgState) != 0 {
+		t.Errorf("expected child gate dropped from fgState after parent rejection, got %v", fgState)
+	}
+	if patchCalls.Load() != 1 || restartCalls.Load() != 1 {
+		t.Fatalf("after call 1: patchCalls=%d restartCalls=%d, want 1, 1", patchCalls.Load(), restartCalls.Load())
+	}
+
+	// Second call with now-empty fgState MUST retry RestartDeployment cleanly without re-patching.
+	if err2 := mgr.maybeRecoverKueueFeatureGates(ctx, tmpDir, fgState); err2 != nil {
+		t.Fatalf("second call expected RestartDeployment retry to succeed, got %v", err2)
+	}
+	if patchCalls.Load() != 1 || restartCalls.Load() != 2 {
+		t.Fatalf("after call 2: patchCalls=%d restartCalls=%d, want 1, 2", patchCalls.Load(), restartCalls.Load())
+	}
+}
+
+func TestQueryClusterStatusNilManagerJobSetFallbackAndFastFailMidPoll(t *testing.T) {
+	ctx := context.Background()
+	// 1. Nil manager must not panic.
+	nilSnap := QueryClusterStatus(ctx, nil, QueryClusterStatusOptions{})
+	if nilSnap.Reachable {
+		t.Errorf("expected Reachable=false for nil manager")
+	}
+
+	// 2. FastFail mid-poll outage: ClusterQueues succeeds, then server drops connection for JobSets/Pods.
+	var calls atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 && strings.Contains(r.URL.Path, "clusterqueues") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"cq1"},"status":{"admittedWorkloads":1}}]}`))
+			return
+		}
+		// Simulate abrupt cluster death mid-poll.
+		hj, ok := w.(http.Hijacker)
+		if ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-status-midpoll",
+		ChamberClient:    cc,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	snap := QueryClusterStatus(ctx, mgr, QueryClusterStatusOptions{
+		FastFail:       true,
+		RequestTimeout: 500 * time.Millisecond,
+	})
+	if snap.Reachable {
+		t.Errorf("expected Reachable=false when apiserver dies mid-poll under FastFail, got true")
+	}
+}

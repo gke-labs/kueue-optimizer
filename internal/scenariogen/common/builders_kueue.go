@@ -266,40 +266,24 @@ func MakeClusterQueue(opts ClusterQueueOptions) OrderedObj {
 	spec := Obj(
 		K("namespaceSelector", nsSel),
 		K("queueingStrategy", queueingStrategy),
+		K("preemption", preemption),
+		K("resourceGroups", opts.ResourceGroups),
 	)
-	if opts.SpecOrder == CQOrderCohortBeforePreemption {
-		if opts.CohortName != "" {
-			spec.Set("cohortName", opts.CohortName)
-		}
-		if opts.FairSharingWeight != "" {
-			spec.Set("fairSharing", Obj(K("weight", opts.FairSharingWeight)))
-		}
-	}
-	spec.Set("preemption", preemption)
-	if opts.SpecOrder == CQOrderCohortBeforeResources && opts.CohortName != "" {
+	if opts.CohortName != "" {
 		spec.Set("cohortName", opts.CohortName)
 	}
-	if opts.SpecOrder == CQOrderAdmissionScopeBeforeResources && opts.AdmissionMode != "" {
-		spec.Set("admissionScope", Obj(K("admissionMode", opts.AdmissionMode)))
+	if opts.FairSharingWeight != "" {
+		spec.Set("fairSharing", Obj(K("weight", opts.FairSharingWeight)))
 	}
-	spec.Set("resourceGroups", opts.ResourceGroups)
-	if opts.SpecOrder == CQOrderDefault {
-		if opts.CohortName != "" {
-			spec.Set("cohortName", opts.CohortName)
+	if len(opts.AdmissionChecks) > 0 {
+		acs := make([]OrderedObj, len(opts.AdmissionChecks))
+		for i, ac := range opts.AdmissionChecks {
+			acs[i] = Obj(K("name", ac))
 		}
-		if opts.FairSharingWeight != "" {
-			spec.Set("fairSharing", Obj(K("weight", opts.FairSharingWeight)))
-		}
-		if len(opts.AdmissionChecks) > 0 {
-			acs := make([]OrderedObj, len(opts.AdmissionChecks))
-			for i, ac := range opts.AdmissionChecks {
-				acs[i] = Obj(K("name", ac))
-			}
-			spec.Set("admissionChecksStrategy", Obj(K("admissionChecks", acs)))
-		}
-		if opts.AdmissionMode != "" {
-			spec.Set("admissionScope", Obj(K("admissionMode", opts.AdmissionMode)))
-		}
+		spec.Set("admissionChecksStrategy", Obj(K("admissionChecks", acs)))
+	}
+	if opts.AdmissionMode != "" {
+		spec.Set("admissionScope", Obj(K("admissionMode", opts.AdmissionMode)))
 	}
 	return Obj(
 		K("apiVersion", KueueAPIVersion),

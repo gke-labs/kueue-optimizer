@@ -36,6 +36,8 @@ var (
 		"cancel",
 		"abort",
 		"podfailurepolicy",
+		"garbagecollected",
+		"disappeared",
 		"pods succeeded: 0/",
 	}
 	zeroFailedMsgRe   = regexp.MustCompile(`\b0\s+failed\b|\bfailed\s*[:=]\s*0\b`)
@@ -54,6 +56,8 @@ var (
 		regexp.MustCompile(`\bcancel`),
 		regexp.MustCompile(`\babort`),
 		regexp.MustCompile(`\bpodfailurepolicy\b`),
+		regexp.MustCompile(`\bgarbagecollected\b`),
+		regexp.MustCompile(`\bdisappeared\b`),
 	}
 )
 

@@ -324,6 +324,8 @@ func TestIsFailedFinishCondition(t *testing.T) {
 		{"OutOfSync", ""},
 		{"DeadlineExceeded", ""},
 		{"PodFailurePolicy", ""},
+		{"GarbageCollected", "Serving Deployment replica workload disappeared prior to completion"},
+		{"", "workload disappeared prior to completion"},
 		{"", "Pod failed due to OOM"},
 		{"", "3 pods failed, 1 succeeded"},
 		{"", "execution timed out: timeout"},

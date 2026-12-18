@@ -40,8 +40,11 @@ type SanitizeWorkflowOptions struct {
 }
 
 // jobParallelismAndWaves computes concurrent pod parallelism, completions, and sequential wave count
-// for a batch/v1 JobSpec following Kubernetes semantics: omitted spec.parallelism defaults to 1
-// (never spec.completions), and explicit spec.parallelism=0 yields 0 concurrent pods with 1 wave.
+// for a batch/v1 JobSpec following Kubernetes semantics (matching schema.jobConcurrentPods):
+//   - omitted spec.parallelism defaults to 1 (never spec.completions)
+//   - explicit spec.parallelism=0 or spec.completions=0 yields 0 concurrent pods with 1 wave
+//   - when both parallelism and completions are positive, concurrent pods is min(parallelism, completions)
+//     and waves is ceil(completions / concurrentPods).
 func jobParallelismAndWaves(jobSpec map[string]any) (parallelism, completions, waves int) {
 	parallelism = 1
 	if jobSpec != nil {
@@ -49,17 +52,16 @@ func jobParallelismAndWaves(jobSpec map[string]any) (parallelism, completions, w
 			parallelism = max(0, asInt(rawP, 1))
 		}
 	}
-	completions = 1
-	if jobSpec != nil && jobSpec["completions"] != nil {
+	hasCompletions := jobSpec != nil && jobSpec["completions"] != nil
+	completions = parallelism
+	if hasCompletions {
 		completions = max(0, asInt(jobSpec["completions"], 1))
-	} else if parallelism > 0 {
-		completions = parallelism
 	}
-	if parallelism <= 0 {
+	if parallelism <= 0 || (hasCompletions && completions <= 0) {
 		return 0, completions, 1
 	}
 	if completions < parallelism {
-		completions = parallelism
+		parallelism = completions
 	}
 	waves = max(1, (completions+parallelism-1)/parallelism)
 	return parallelism, completions, waves
@@ -433,9 +435,6 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 			if rj["replicas"] != nil {
 				replicas = max(0, asInt(rj["replicas"], 1))
 			}
-			if replicas > 0 {
-				explicitZeroReplicas = false
-			}
 			jobTpl := ensureMap(rj, "template")
 			if jRawMeta := asMap(jobTpl["metadata"]); jRawMeta != nil {
 				jMeta, jAnn, jLabels := stripTemplateMetadata(jRawMeta, true, true, false)
@@ -445,6 +444,9 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 			jobTplSpec := ensureMap(jobTpl, "spec")
 			delete(jobTplSpec, "ttlSecondsAfterFinished")
 			parallelism, _, rjExecStr, rjRawDur, rjCompDur, rjPodRawDur, rjPodCompDur := computeWaveTiming(jobTplSpec)
+			if replicas > 0 && parallelism > 0 {
+				explicitZeroReplicas = false
+			}
 			if rjRawDur > maxJSRawDur {
 				maxJSRawDur = rjRawDur
 			}
@@ -463,6 +465,9 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		delete(spec, "manualSelector")
 		delete(spec, "ttlSecondsAfterFinished")
 		parallelism, waves, jobExecStr, jobRawDur, jobCompDur, podRawDur, podCompDur := computeWaveTiming(spec)
+		if parallelism == 0 {
+			explicitZeroReplicas = true
+		}
 		if waves > 1 && opts.ScaleByWaves {
 			ann["kueue-optimizer.gke.io/pod-execution-time-seconds"] = jobExecStr
 			ann["kueue-optimizer.gke.io/pod-waves"] = strconv.Itoa(waves)

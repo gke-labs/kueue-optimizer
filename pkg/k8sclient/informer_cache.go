@@ -22,39 +22,118 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/dynamic/dynamicinformer"
-	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 )
 
+type trackedInformer struct {
+	name             string
+	informer         cache.SharedIndexInformer
+	healthy          atomic.Bool
+	watchAttemptedCh chan struct{}
+	attemptOnce      sync.Once
+}
+
+func newTrackedInformer(
+	name string,
+	client any,
+	exampleObj runtime.Object,
+	listFn func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error),
+	watchFn func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error),
+) *trackedInformer {
+	ti := &trackedInformer{
+		name:             name,
+		watchAttemptedCh: make(chan struct{}),
+	}
+	listWithCtx := func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+		obj, err := listFn(ctx, opts)
+		if err != nil {
+			ti.healthy.Store(false)
+			return nil, err
+		}
+		return obj, nil
+	}
+	watchWithCtx := func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+		w, err := watchFn(ctx, opts)
+		if err != nil {
+			ti.healthy.Store(false)
+			ti.attemptOnce.Do(func() { close(ti.watchAttemptedCh) })
+			return nil, err
+		}
+		// Reflector calls Watch after List + Replace (or streams WatchList), so a successful Watch
+		// open guarantees the stream is live even on a quiet or empty cluster with zero mutations.
+		ti.healthy.Store(true)
+		ti.attemptOnce.Do(func() { close(ti.watchAttemptedCh) })
+		return w, nil
+	}
+	lw := cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
+		ListFunc: func(opts metav1.ListOptions) (runtime.Object, error) {
+			return listWithCtx(context.Background(), opts)
+		},
+		WatchFunc: func(opts metav1.ListOptions) (watch.Interface, error) {
+			return watchWithCtx(context.Background(), opts)
+		},
+		ListWithContextFunc:  listWithCtx,
+		WatchFuncWithContext: watchWithCtx,
+	}, client)
+	inf := cache.NewSharedIndexInformer(
+		lw,
+		exampleObj,
+		0,
+		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
+	)
+	_ = inf.SetWatchErrorHandler(func(_ *cache.Reflector, _ error) {
+		ti.healthy.Store(false)
+	})
+	ti.informer = inf
+	return ti
+}
+
+func newDynamicTrackedInformer(name string, dyn dynamic.Interface, gvr k8sschema.GroupVersionResource) (*trackedInformer, cache.GenericLister) {
+	ti := newTrackedInformer(
+		name,
+		dyn,
+		&unstructured.Unstructured{},
+		func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+			return dyn.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, opts)
+		},
+		func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+			return dyn.Resource(gvr).Namespace(metav1.NamespaceAll).Watch(ctx, opts)
+		},
+	)
+	return ti, cache.NewGenericLister(ti.informer.GetIndexer(), gvr.GroupResource())
+}
+
 // ClusterWatchCache maintains in-memory client-go SharedInformer caches for a virtual chamber's
-// Pods, Kueue Workloads, Kueue ClusterQueues, and JobSets so replay progress and status
+// Pods, Kueue Workloads, Kueue ClusterQueues, and optional JobSets so replay progress and status
 // queries read locally without blocking the event loop on full-cluster LIST RPCs.
+// Health is tracked independently per informer via its Reflector List/Watch lifecycle so:
+//   - a watch failure on one resource cannot be masked by events on another resource, and
+//   - recovery after a transient outage succeeds even on a quiet/empty cluster.
 type ClusterWatchCache struct {
-	coreFactory informers.SharedInformerFactory
-	dynFactory  dynamicinformer.DynamicSharedInformerFactory
+	tracked []*trackedInformer
 
+	podInf    *trackedInformer
+	wlInf     *trackedInformer
+	cqInf     *trackedInformer
+	jsInf     *trackedInformer
 	podLister corelisters.PodLister
-
 	wlLister  cache.GenericLister
 	cqLister  cache.GenericLister
 	jsLister  cache.GenericLister
-	wlSynced  cache.InformerSynced
-	cqSynced  cache.InformerSynced
-	jsSynced  cache.InformerSynced
-	podSynced cache.InformerSynced
 
 	mu       sync.Mutex
 	stopCh   chan struct{}
 	stopped  bool
 	synced   atomic.Bool
-	healthy  atomic.Bool
 	hasJobSt bool
 }
 
@@ -69,45 +148,39 @@ func NewClusterWatchCache(cc *ChamberClient, watchJobSets bool) (*ClusterWatchCa
 // NewClusterWatchCacheFromClients creates a ClusterWatchCache directly from client-go interfaces
 // (usable with both live clients and client-go fake clients in unit tests).
 func NewClusterWatchCacheFromClients(cs kubernetes.Interface, dyn dynamic.Interface, watchJobSets bool) *ClusterWatchCache {
-	coreFactory := informers.NewSharedInformerFactory(cs, 0)
-	dynFactory := dynamicinformer.NewDynamicSharedInformerFactory(dyn, 0)
+	podInf := newTrackedInformer(
+		"pods",
+		cs,
+		&corev1.Pod{},
+		func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+			return cs.CoreV1().Pods(metav1.NamespaceAll).List(ctx, opts)
+		},
+		func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+			return cs.CoreV1().Pods(metav1.NamespaceAll).Watch(ctx, opts)
+		},
+	)
+	podLister := corelisters.NewPodLister(podInf.informer.GetIndexer())
 
-	podInf := coreFactory.Core().V1().Pods()
-	wlInf := dynFactory.ForResource(WorkloadV1Beta2GVR)
-	cqInf := dynFactory.ForResource(ClusterQueueV1Beta2GVR)
+	wlInf, wlLister := newDynamicTrackedInformer("workloads", dyn, WorkloadV1Beta2GVR)
+	cqInf, cqLister := newDynamicTrackedInformer("clusterqueues", dyn, ClusterQueueV1Beta2GVR)
 
 	w := &ClusterWatchCache{
-		coreFactory: coreFactory,
-		dynFactory:  dynFactory,
-		podLister:   podInf.Lister(),
-		podSynced:   podInf.Informer().HasSynced,
-		wlLister:    wlInf.Lister(),
-		wlSynced:    wlInf.Informer().HasSynced,
-		cqLister:    cqInf.Lister(),
-		cqSynced:    cqInf.Informer().HasSynced,
-		stopCh:      make(chan struct{}),
-		hasJobSt:    watchJobSets,
+		podInf:    podInf,
+		wlInf:     wlInf,
+		cqInf:     cqInf,
+		podLister: podLister,
+		wlLister:  wlLister,
+		cqLister:  cqLister,
+		tracked:   []*trackedInformer{podInf, wlInf, cqInf},
+		stopCh:    make(chan struct{}),
+		hasJobSt:  watchJobSets,
 	}
-
-	attachHealthHooks := func(inf cache.SharedIndexInformer) {
-		_ = inf.SetWatchErrorHandler(func(_ *cache.Reflector, _ error) {
-			w.healthy.Store(false)
-		})
-		_, _ = inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    func(_ any) { w.healthy.Store(true) },
-			UpdateFunc: func(_, _ any) { w.healthy.Store(true) },
-			DeleteFunc: func(_ any) { w.healthy.Store(true) },
-		})
-	}
-	attachHealthHooks(podInf.Informer())
-	attachHealthHooks(wlInf.Informer())
-	attachHealthHooks(cqInf.Informer())
 
 	if watchJobSets {
-		jsInf := dynFactory.ForResource(JobSetV1Alpha2GVR)
-		w.jsLister = jsInf.Lister()
-		w.jsSynced = jsInf.Informer().HasSynced
-		attachHealthHooks(jsInf.Informer())
+		jsInf, jsLister := newDynamicTrackedInformer("jobsets", dyn, JobSetV1Alpha2GVR)
+		w.jsInf = jsInf
+		w.jsLister = jsLister
+		w.tracked = append(w.tracked, jsInf)
 	}
 	return w
 }
@@ -131,12 +204,10 @@ func (w *ClusterWatchCache) Start(ctx context.Context, syncTimeout time.Duration
 	stopCh := w.stopCh
 	w.mu.Unlock()
 
-	w.coreFactory.Start(stopCh)
-	w.dynFactory.Start(stopCh)
-
-	syncFuncs := []cache.InformerSynced{w.podSynced, w.wlSynced, w.cqSynced}
-	if w.hasJobSt && w.jsSynced != nil {
-		syncFuncs = append(syncFuncs, w.jsSynced)
+	syncFuncs := make([]cache.InformerSynced, 0, len(w.tracked))
+	for _, ti := range w.tracked {
+		go ti.informer.Run(stopCh)
+		syncFuncs = append(syncFuncs, ti.informer.HasSynced)
 	}
 
 	syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
@@ -145,7 +216,18 @@ func (w *ClusterWatchCache) Start(ctx context.Context, syncTimeout time.Duration
 		w.Stop()
 		return fmt.Errorf("timed out waiting for chamber SharedInformer caches to sync (%s)", syncTimeout)
 	}
-	w.healthy.Store(true)
+	// Wait for each Reflector's initial Watch attempt (succeed or fail) so Start neither
+	// races ahead of Watch establishment nor clobbers an immediate Watch startup failure.
+	for _, ti := range w.tracked {
+		select {
+		case <-ti.watchAttemptedCh:
+		case <-syncCtx.Done():
+			w.Stop()
+			return fmt.Errorf("timed out waiting for chamber %s watch stream to open (%s)", ti.name, syncTimeout)
+		case <-stopCh:
+			return fmt.Errorf("ClusterWatchCache stopped during startup")
+		}
+	}
 	w.synced.Store(true)
 	return nil
 }
@@ -155,17 +237,32 @@ func (w *ClusterWatchCache) HasSynced() bool {
 	return w != nil && w.synced.Load()
 }
 
-// IsHealthy reports whether all watch streams are currently healthy (no recent watch/list error
-// since initial sync or latest observed watch event).
+// WatchesJobSets reports whether this watch cache maintains a JobSet informer.
+func (w *ClusterWatchCache) WatchesJobSets() bool {
+	return w != nil && w.hasJobSt && w.jsLister != nil
+}
+
+// IsHealthy reports whether every tracked informer watch stream is currently healthy.
 func (w *ClusterWatchCache) IsHealthy() bool {
-	return w != nil && w.synced.Load() && w.healthy.Load()
+	if w == nil || !w.synced.Load() {
+		return false
+	}
+	for _, ti := range w.tracked {
+		if !ti.healthy.Load() {
+			return false
+		}
+	}
+	return true
 }
 
 // MarkUnhealthy forces callers to bypass the cache and fall back to live API queries until
-// watch streams recover or the cache is stopped.
+// every watch stream re-establishes cleanly or the cache is stopped.
 func (w *ClusterWatchCache) MarkUnhealthy() {
-	if w != nil {
-		w.healthy.Store(false)
+	if w == nil {
+		return
+	}
+	for _, ti := range w.tracked {
+		ti.healthy.Store(false)
 	}
 }
 
@@ -178,7 +275,9 @@ func (w *ClusterWatchCache) Stop() {
 	if !w.stopped {
 		w.stopped = true
 		w.synced.Store(false)
-		w.healthy.Store(false)
+		for _, ti := range w.tracked {
+			ti.healthy.Store(false)
+		}
 		close(w.stopCh)
 	}
 	w.mu.Unlock()
@@ -186,8 +285,8 @@ func (w *ClusterWatchCache) Stop() {
 
 // ListPods returns cached typed *corev1.Pod objects (all namespaces when namespace == "").
 func (w *ClusterWatchCache) ListPods(namespace string) ([]*corev1.Pod, error) {
-	if !w.HasSynced() {
-		return nil, fmt.Errorf("watch cache not synced")
+	if !w.IsHealthy() {
+		return nil, fmt.Errorf("watch cache not synced or unhealthy")
 	}
 	if namespace == "" {
 		return w.podLister.List(labels.Everything())
@@ -219,24 +318,24 @@ func listUnstructuredMaps(lister cache.GenericLister, namespace string) ([]map[s
 
 // ListWorkloads returns deep-copied cached Kueue Workload objects as maps (all namespaces when namespace == "").
 func (w *ClusterWatchCache) ListWorkloads(namespace string) ([]map[string]any, error) {
-	if !w.HasSynced() {
-		return nil, fmt.Errorf("watch cache not synced")
+	if !w.IsHealthy() {
+		return nil, fmt.Errorf("watch cache not synced or unhealthy")
 	}
 	return listUnstructuredMaps(w.wlLister, namespace)
 }
 
 // ListClusterQueues returns deep-copied cached Kueue ClusterQueue objects as maps.
 func (w *ClusterWatchCache) ListClusterQueues() ([]map[string]any, error) {
-	if !w.HasSynced() {
-		return nil, fmt.Errorf("watch cache not synced")
+	if !w.IsHealthy() {
+		return nil, fmt.Errorf("watch cache not synced or unhealthy")
 	}
 	return listUnstructuredMaps(w.cqLister, "")
 }
 
 // ListJobSets returns deep-copied cached JobSet objects as maps (all namespaces when namespace == "").
 func (w *ClusterWatchCache) ListJobSets(namespace string) ([]map[string]any, error) {
-	if !w.HasSynced() || w.jsLister == nil {
-		return nil, fmt.Errorf("jobset watch cache not synced")
+	if !w.IsHealthy() || w.jsLister == nil {
+		return nil, fmt.Errorf("jobset watch cache not synced or unhealthy")
 	}
 	return listUnstructuredMaps(w.jsLister, namespace)
 }

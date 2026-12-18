@@ -138,6 +138,12 @@ func applyMissingDurationPolicy(
 	for i := range scheduledWorkflows {
 		sw := &scheduledWorkflows[i]
 		if sw.IndexedFromExecutionTime && sw.ExecutionDurationSec > 0 {
+			ownerKey := schema.OwnerKindNameKey{Namespace: sw.Namespace, Kind: sw.ObjectKind, Name: sw.OwnerName()}
+			// Expanded multi-replica LeaderWorkerSet items share one canonical execution-time
+			// entry; record the owner once so median imputation is not skewed by replica count.
+			if sw.CanonicalOwnerName != "" && seenSWExecKeys[ownerKey] {
+				continue
+			}
 			sig := wfShapeSig(sw)
 			ek := exactShapeKey{Namespace: sw.Namespace, LQ: sw.LocalQueueName, Kind: sw.ObjectKind, PodCount: sw.PodCount, ShapeSig: sig}
 			tierExact[ek] = append(tierExact[ek], sw.ExecutionDurationSec)
@@ -148,7 +154,10 @@ func applyMissingDurationPolicy(
 				tierLQ[lqk] = append(tierLQ[lqk], sw.ExecutionDurationSec)
 			}
 			globalDurs = append(globalDurs, sw.ExecutionDurationSec)
-			seenSWExecKeys[schema.OwnerKindNameKey{Namespace: sw.Namespace, Kind: sw.ObjectKind, Name: sw.Name}] = true
+			seenSWExecKeys[ownerKey] = true
+			if sw.Name != sw.OwnerName() {
+				seenSWExecKeys[schema.OwnerKindNameKey{Namespace: sw.Namespace, Kind: sw.ObjectKind, Name: sw.Name}] = true
+			}
 			if sw.ObjectKind == "Pod" {
 				if pgN := getPodMetaAnnotationOrLabel(asMap(sw.Manifest["metadata"]), "kueue.x-k8s.io/pod-group-name"); pgN != "" {
 					seenSWExecKeys[schema.OwnerKindNameKey{Namespace: sw.Namespace, Kind: "PodGroup", Name: pgN}] = true

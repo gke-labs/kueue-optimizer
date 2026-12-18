@@ -16,10 +16,12 @@ package main
 
 import (
 	"context"
+	"log"
 	"time"
 
 	nodev1 "k8s.io/api/node/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
@@ -39,6 +41,7 @@ type kueueInfraSpec[T any, PT ptrMetaObj[T]] struct {
 type kueueInfraBinding struct {
 	kind          string
 	scrape        func(ctx context.Context, now time.Time) (string, error)
+	stageList     func(ctx context.Context, now time.Time) (func() string, bool)
 	reconcileSnap func(snap *initialStartupSnapshot, now time.Time) (string, bool)
 	watch         func(ctx context.Context, initialRV string, onReady func())
 }
@@ -159,6 +162,26 @@ func newKueueInfraBinding[T any, PT ptrMetaObj[T]](
 		kind: spec.kind,
 		scrape: func(ctx context.Context, now time.Time) (string, error) {
 			return scrapeInfraSpec(s, spec, ctx, now)
+		},
+		stageList: func(ctx context.Context, now time.Time) (func() string, bool) {
+			listStartedAt := snapshotStartTime(now)
+			items, rv, err := spec.list(ctx)
+			if err != nil {
+				if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+					s.logUnavailableOnce(spec.kind, "listing", err)
+				} else {
+					log.Printf("WARN failed to list %s: %v", spec.kind, err)
+				}
+				return nil, false
+			}
+			if spec.preRegister != nil && isFullAnonymization(s.hasher) {
+				for i := range items {
+					spec.preRegister(s.hasher, PT(&items[i]))
+				}
+			}
+			return func() string {
+				return reconcileInfraSpec(s, spec, items, now, listStartedAt, rv)
+			}, true
 		},
 		reconcileSnap: func(snap *initialStartupSnapshot, now time.Time) (string, bool) {
 			if snap == nil || fromSnap == nil {

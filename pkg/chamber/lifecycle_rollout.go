@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -51,12 +53,28 @@ func (m *ChamberManager) effectivePollInterval(fallback time.Duration) time.Dura
 }
 
 func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, baseDst string, fgState map[string]bool) error {
-	if len(fgState) == 0 {
-		return nil
-	}
 	host, err := m.EnsureHostClient()
 	if err != nil {
 		return fmt.Errorf("ensure host client for feature-gate recovery: %w", err)
+	}
+	// If a previous recovery patched ConfigMap/kueue-manager-config but RestartDeployment failed
+	// transiently, retry the restart immediately (controller_manager_config.yaml uses a subPath
+	// mount so kubelet does not live-reload it into the crashing pod).
+	m.mu.Lock()
+	retryRestart := m.pendingKueueRestart
+	m.mu.Unlock()
+	if retryRestart {
+		if _, restartErr := host.RestartDeployment(ctx, m.ChamberNamespace, "kueue-controller-manager"); restartErr != nil {
+			return fmt.Errorf("retry restart deployment/kueue-controller-manager after ConfigMap patch: %w", restartErr)
+		}
+		m.mu.Lock()
+		m.pendingKueueRestart = false
+		m.mu.Unlock()
+		return nil
+	}
+
+	if len(fgState) == 0 {
+		return nil
 	}
 	podList, err := host.ListPods(ctx, m.ChamberNamespace, "app.kubernetes.io/component=kueue-controller-manager")
 	if err != nil {
@@ -64,6 +82,16 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 	}
 	if podList == nil {
 		return nil
+	}
+
+	fgAncestors := make(map[string]bool)
+	for gate, enabled := range fgState {
+		if !enabled {
+			continue
+		}
+		for _, anc := range allFeatureGateAncestors(gate) {
+			fgAncestors[anc] = true
+		}
 	}
 
 	rejected := map[string]bool{}
@@ -75,6 +103,9 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 		crashed := false
 		usePrev := false
 		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.Name != "" && cs.Name != "manager" {
+				continue
+			}
 			if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
 				crashed = true
 			} else if cs.State.Waiting != nil &&
@@ -93,12 +124,12 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 			continue
 		}
 		for _, match := range unrecognizedFGRe.FindAllStringSubmatch(logTxt, -1) {
-			if _, ok := fgState[match[1]]; ok {
+			if _, ok := fgState[match[1]]; ok || fgAncestors[match[1]] {
 				rejected[match[1]] = true
 			}
 		}
 		for _, match := range cannotSetFGRe.FindAllStringSubmatch(logTxt, -1) {
-			if _, ok := fgState[match[1]]; ok {
+			if _, ok := fgState[match[1]]; ok || fgAncestors[match[1]] {
 				rejected[match[1]] = true
 			}
 		}
@@ -131,12 +162,14 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 	)
 
 	allowUnknown := m.effectiveKueueImage() != "" && m.KueueBuildDir == ""
-	updatedCfg, _, _, renderErr := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
+	// Render without mutating disk first so a failed PatchConfigMap leaves staged files intact.
+	updatedCfg, sanitizedFG, _, renderErr := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
 		SetFeatureGates:          true,
 		FeatureGates:             nextFG,
 		KueueBuildDir:            m.KueueBuildDir,
 		AllowUnknownFeatureGates: allowUnknown,
 		EmitFeatureGateWarnings:  false,
+		DryRun:                   true,
 	})
 	if renderErr != nil {
 		return fmt.Errorf("render kueue-manager-config without featureGate(s) [%s]: %w", strings.Join(dropped, ", "), renderErr)
@@ -156,21 +189,23 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 		return fmt.Errorf("patch ConfigMap/kueue-manager-config to drop featureGate(s) [%s]: %w", strings.Join(dropped, ", "), patchErr)
 	}
 
-	// Mutate fgState, update in-memory config and effectiveFeatureGates, and trigger restart ONLY after PatchConfigMap succeeds.
+	// PatchConfigMap succeeded: persist staged config, sync fgState and effectiveFeatureGates
+	// to the actual sanitized map, and track pendingKueueRestart until RestartDeployment succeeds.
+	_ = os.WriteFile(filepath.Join(baseDst, "config", "controller_manager_config.yaml"), []byte(updatedCfg), 0o644)
 	m.mu.Lock()
 	m.renderedControllerManagerConfigYAML = updatedCfg
-	if m.effectiveFeatureGates != nil {
-		for _, g := range dropped {
-			delete(m.effectiveFeatureGates, g)
-		}
-	}
+	m.effectiveFeatureGates = maps.Clone(sanitizedFG)
+	m.pendingKueueRestart = true
 	m.mu.Unlock()
-	for _, g := range dropped {
-		delete(fgState, g)
-	}
+	clear(fgState)
+	maps.Copy(fgState, sanitizedFG)
+
 	if _, restartErr := host.RestartDeployment(ctx, m.ChamberNamespace, "kueue-controller-manager"); restartErr != nil {
 		return fmt.Errorf("restart deployment/kueue-controller-manager after dropping featureGate(s) [%s]: %w", strings.Join(dropped, ", "), restartErr)
 	}
+	m.mu.Lock()
+	m.pendingKueueRestart = false
+	m.mu.Unlock()
 	return nil
 }
 
@@ -198,6 +233,9 @@ func (m *ChamberManager) waitForAllChamberDeployments(
 	if fgState == nil {
 		fgState = map[string]bool{}
 	}
+	m.mu.Lock()
+	m.pendingKueueRestart = false
+	m.mu.Unlock()
 	if timeout <= 0 {
 		timeout = 300 * time.Second
 	}
@@ -244,7 +282,10 @@ func (m *ChamberManager) waitForAllChamberDeployments(
 			if len(unready) == 0 {
 				return nil
 			}
-			if slices.Contains(unready, "kueue-controller-manager") && len(fgState) > 0 {
+			m.mu.Lock()
+			needKueueRestart := m.pendingKueueRestart
+			m.mu.Unlock()
+			if slices.Contains(unready, "kueue-controller-manager") && (len(fgState) > 0 || needKueueRestart) {
 				if err := m.checkCancelled(ctx, "during Kueue rollout wait"); err != nil {
 					return err
 				}

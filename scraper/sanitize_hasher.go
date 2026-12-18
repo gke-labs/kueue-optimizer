@@ -588,6 +588,12 @@ func (h *hmacSensitiveDataHasher) HashNameForKind(kind, name string) string {
 			return h.HashName(name)
 		}
 	}
+	// Under --hash-all-labels (even without --full-anonymization), kubernetes.io/hostname is
+	// hashed unless explicitly allowlisted via --allow-plain-labels; keep Node.metadata.name,
+	// Pod.spec.nodeName, Placement, and UnhealthyNodes consistent with that hostname policy.
+	if lowerKind == "node" && h.labelAllowlistMode && !h.matchesUserAllowPlainLabel("kubernetes.io/hostname") {
+		return h.HashName(name)
+	}
 	if nonHashedKinds[lowerKind] {
 		return name
 	}

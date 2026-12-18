@@ -221,11 +221,12 @@ func (h *workerHealth) Report() *MultiKueueOutageReport {
 }
 
 type outageState struct {
-	health          *workerHealth
-	nodeTimelineOf  func(clusterName string) []map[string]any
-	isStopRequested func() bool
-	out             io.Writer
-	errOut          io.Writer
+	health           *workerHealth
+	nodeTimelineOf   func(clusterName string) []map[string]any
+	isStopRequested  func() bool
+	enableWatchCache bool
+	out              io.Writer
+	errOut           io.Writer
 }
 
 func waitPodsDeleted(ctx context.Context, host *k8sclient.HostClient, ns, labelSelector string, timeout time.Duration, stopCheck func() bool) error {
@@ -281,8 +282,18 @@ func simulateWorkerClusterOutage(
 		if st.isStopRequested != nil && st.isStopRequested() {
 			return nil
 		}
-		if _, err := wMgr.EnsureKWOKConnection(ctx, false); err != nil {
+		cc, err := wMgr.EnsureKWOKConnection(ctx, false)
+		if err != nil {
 			return err
+		}
+		if st.enableWatchCache && cc != nil && cc.Clientset() != nil && cc.Dynamic() != nil && wMgr.WatchCache() == nil {
+			if wc, wcErr := k8sclient.NewClusterWatchCache(cc, true); wcErr == nil {
+				if wc.Start(ctx, 5*time.Second) == nil {
+					wMgr.SetWatchCache(wc)
+				} else {
+					wc.Stop()
+				}
+			}
 		}
 		recoveryEpoch := float64(time.Now().UnixNano()) / 1e9
 		st.health.MarkRecovered(clusterName, recoveryEpoch)
@@ -315,12 +326,15 @@ func simulateWorkerClusterOutage(
 		st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
 		return nil
 	}
+	// Close watch cache, ChamberClient, and port-forward BEFORE scaling kwok-kube-apiserver to 0
+	// so active informers/clients never race to reconnect against a terminating apiserver.
+	wMgr.Close()
 	if _, err := host.ScaleDeployment(ctx, ns, "kwok-kube-apiserver", 0); err != nil {
 		st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
+		_, _ = wMgr.EnsureKWOKConnection(ctx, false)
 		return fmt.Errorf("scale %s/deployment/kwok-kube-apiserver to 0: %w", ns, err)
 	}
-	wMgr.Close()
-	if err := waitPodsDeleted(ctx, host, ns, "app=kwok-kube-apiserver", 25*time.Second, st.isStopRequested); err != nil {
+	if err := waitPodsDeleted(ctx, host, ns, "app.kubernetes.io/component=kube-apiserver", 25*time.Second, st.isStopRequested); err != nil {
 		if st.isStopRequested == nil || !st.isStopRequested() {
 			if st.errOut != nil {
 				fmt.Fprintf(st.errOut, "  ! [t=%.2fs wall] WARNING: waiting for %s/kwok-kube-apiserver pod termination: %v\n", wallElapsed, ns, err)

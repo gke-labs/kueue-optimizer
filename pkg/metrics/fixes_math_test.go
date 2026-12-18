@@ -827,3 +827,105 @@ func TestQueryEndEpochIncludesFinalFlushScrapeAndExcludesLaterSamples(t *testing
 		t.Fatalf("TotalWorkerFinished = %d, want 8 (including QueryEndEpoch flush, excluding t=210)", summary.TotalWorkerFinished)
 	}
 }
+
+func TestPass3MetricsFixes(t *testing.T) {
+	// 1. GarbageCollected serving workload (Admitted=True, Finished=True, reason=GarbageCollected, 0 pods)
+	// must NOT receive completed saturation credit.
+	gcWL := map[string]any{
+		"metadata": map[string]any{"name": "wl-gc", "namespace": "ns"},
+		"spec": map[string]any{
+			"podSets": []any{
+				map[string]any{
+					"name":  "main",
+					"count": 1,
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{
+								map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "4"}}},
+							},
+						},
+					},
+				},
+			},
+		},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": "2026-01-01T00:00:00Z"},
+				map[string]any{"type": "Finished", "status": "True", "reason": "GarbageCollected", "message": "Serving Deployment replica workload disappeared prior to completion", "lastTransitionTime": "2026-01-01T00:01:00Z"},
+			},
+		},
+	}
+	res := ClassifyWorkloadForSaturation(gcWL, nil, float64(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix()), float64(time.Date(2026, 1, 1, 0, 2, 0, 0, time.UTC).Unix()))
+	if res.Outcome == "completed" || res.EffResSec["cpu"] > 0 {
+		t.Fatalf("GarbageCollected serving workload must not be classified as completed with credit: %+v", res)
+	}
+
+	// 2. Per-resource pending demand: CPU-pending CQ must NOT contaminate nvidia.com/gpu Jain fairness.
+	end := 200.0
+	_, fairness := ReportAggregatedQuotaUtilizationWithFairness(map[string][]Series{
+		"kueue_cluster_queue_nominal_quota": {
+			{Metric: map[string]string{"cluster_queue": "cq-gpu", "flavor": "f", "resource": "nvidia.com/gpu"}, Values: []SamplePair{{100, "8"}, {200, "8"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-cpu-only", "flavor": "f", "resource": "nvidia.com/gpu"}, Values: []SamplePair{{100, "8"}, {200, "8"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-gpu", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "8"}, {200, "8"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-cpu-only", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "8"}, {200, "8"}}},
+		},
+		"kueue_cluster_queue_resource_usage": {
+			{Metric: map[string]string{"cluster_queue": "cq-gpu", "flavor": "f", "resource": "nvidia.com/gpu"}, Values: []SamplePair{{100, "8"}, {200, "8"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-cpu-only", "flavor": "f", "resource": "nvidia.com/gpu"}, Values: []SamplePair{{100, "0"}, {200, "0"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-gpu", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "8"}, {200, "8"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-cpu-only", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "0"}, {200, "0"}}},
+		},
+		"kueue_pending_workloads": {
+			{Metric: map[string]string{"cluster_queue": "cq-cpu-only"}, Values: []SamplePair{{150, "5"}}},
+		},
+		"kueue_cluster_queue_resource_pending": {
+			{Metric: map[string]string{"cluster_queue": "cq-cpu-only", "resource": "cpu"}, Values: []SamplePair{{150, "16"}}},
+		},
+	}, 100.0, &end)
+	for _, rf := range fairness.ByResource {
+		if rf.Resource == "nvidia.com/gpu" {
+			t.Fatalf("CPU-only pending demand contaminated nvidia.com/gpu Jain fairness: %+v", fairness)
+		}
+	}
+	if len(fairness.ByResource) != 1 || fairness.ByResource[0].Resource != "cpu" || fairness.ByResource[0].ActiveCQCount != 2 {
+		t.Fatalf("expected only cpu Jain fairness (n=2), got %+v", fairness)
+	}
+
+	// 3. ReportCounterWithQueryEnd must NOT widen the terminal 30s rolling window to 30s+(counterEnd-end).
+	steadyVals := make([]SamplePair, 0, 110)
+	for ts := 100; ts <= 205; ts++ {
+		steadyVals = append(steadyVals, SamplePair{Timestamp: float64(ts), Value: strconv.Itoa(ts - 100)})
+	}
+	steadyRows := ReportCounterWithQueryEnd([]Series{{Metric: map[string]string{"cq": "a"}, Values: steadyVals}}, 100, 200, 205, 1.0, 30.0)
+	if len(steadyRows) != 1 || steadyRows[0].P99 != "30.00" || steadyRows[0].Avg != "30.00" {
+		t.Fatalf("steady 1/s counter inflated terminal 30s window: %+v, want P99=30.00 AVG=30.00", steadyRows)
+	}
+
+	// 4. Section 5.2b exclusions: deactivated workloads must not inflate ExcludedNotAdmittedCount,
+	// and currently-evicted/pending-readmission workloads must count under ExcludedPreemptedCount.
+	inactive := false
+	exclSnap := &k8sclient.TypedClusterSnapshot{
+		Workloads: []kueuev1beta2.Workload{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "wl-deactivated", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(105, 0).UTC())},
+				Spec:       kueuev1beta2.WorkloadSpec{Active: &inactive},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "wl-evicted-pending", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(105, 0).UTC())},
+				Status: kueuev1beta2.WorkloadStatus{
+					Conditions: []metav1.Condition{
+						{Type: "Admitted", Status: metav1.ConditionFalse, LastTransitionTime: metav1.NewTime(time.Unix(115, 0).UTC())},
+						{Type: "Evicted", Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(time.Unix(115, 0).UTC())},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "wl-never-admitted", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(105, 0).UTC())},
+			},
+		},
+	}
+	exclSum := ComputeExactWorkloadWaitTimes(exclSnap, 100, 200, nil)
+	if exclSum == nil || exclSum.ExcludedPreemptedCount != 1 || exclSum.ExcludedNotAdmittedCount != 1 {
+		t.Fatalf("Section 5.2b exclusion counts mismatch: %+v (want preempted=1, notAdmitted=1)", exclSum)
+	}
+}

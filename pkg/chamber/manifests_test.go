@@ -116,8 +116,32 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 			}
 		}
 	}
-	if got := registryTmpfsSizeLimit("4Gi"); got != "3584Mi" {
-		t.Errorf("registryTmpfsSizeLimit(4Gi) = %q, want 3584Mi", got)
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"4Gi", "3584Mi"},
+		{"1Mi", "768Ki"},
+		{"512Ki", "384Ki"},
+		{"2M", "1465Ki"},
+	} {
+		got, err := registryTmpfsSizeLimit(tc.in)
+		if err != nil {
+			t.Errorf("registryTmpfsSizeLimit(%q) unexpected error: %v", tc.in, err)
+		} else if got != tc.want {
+			t.Errorf("registryTmpfsSizeLimit(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if schema.ParseK8sQuantity(got, "memory") >= schema.ParseK8sQuantity(tc.in, "memory") {
+			t.Errorf("registryTmpfsSizeLimit(%q) = %q must be strictly below limit", tc.in, got)
+		}
+	}
+	for _, bad := range []string{"bogus", "0", "-1Gi", "1Ki"} {
+		if _, err := registryTmpfsSizeLimit(bad); err == nil {
+			t.Errorf("registryTmpfsSizeLimit(%q) = nil error, want error", bad)
+		}
+		if err := PatchRegistryManifest(tmpBase, 30555, bad); err == nil {
+			t.Errorf("PatchRegistryManifest(%q) = nil error, want error", bad)
+		}
 	}
 }
 

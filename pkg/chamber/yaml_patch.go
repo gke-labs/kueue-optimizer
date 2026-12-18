@@ -230,13 +230,11 @@ func scalarStrNode(v string) *yaml.Node {
 	return n
 }
 
-// mutateYAMLFile reads path, decodes YAML node documents, invokes mutate(docs), and
-// when changed is true encodes and writes the result with header (preserving LeadingYAMLHeader
-// when headerOverride is empty). When missingOK is true, os.ErrNotExist returns ("", nil).
-func mutateYAMLFile(
+func transformYAMLFile(
 	path string,
 	missingOK bool,
 	headerOverride string,
+	writeFile bool,
 	mutate func(docs []*yaml.Node) (outDocs []*yaml.Node, changed bool, err error),
 ) (string, error) {
 	rawBytes, err := os.ReadFile(path)
@@ -267,10 +265,24 @@ func mutateYAMLFile(
 		return "", fmt.Errorf("encode %q: %w", path, err)
 	}
 	rendered := header + body
-	if err := os.WriteFile(path, []byte(rendered), 0o644); err != nil {
-		return "", fmt.Errorf("write %q: %w", path, err)
+	if writeFile {
+		if err := os.WriteFile(path, []byte(rendered), 0o644); err != nil {
+			return "", fmt.Errorf("write %q: %w", path, err)
+		}
 	}
 	return rendered, nil
+}
+
+// mutateYAMLFile reads path, decodes YAML node documents, invokes mutate(docs), and
+// when changed is true encodes and writes the result with header (preserving LeadingYAMLHeader
+// when headerOverride is empty). When missingOK is true, os.ErrNotExist returns ("", nil).
+func mutateYAMLFile(
+	path string,
+	missingOK bool,
+	headerOverride string,
+	mutate func(docs []*yaml.Node) (outDocs []*yaml.Node, changed bool, err error),
+) (string, error) {
+	return transformYAMLFile(path, missingOK, headerOverride, true, mutate)
 }
 
 // mutateYAMLMappingFile is a convenience wrapper around mutateYAMLFile for single-mapping YAML files.

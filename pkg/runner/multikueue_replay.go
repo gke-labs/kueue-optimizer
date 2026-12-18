@@ -113,10 +113,6 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		return ReplayResult{}, nil, err
 	}
 	if opts.EnableWatchCache {
-		var attachedCaches []struct {
-			mgr *chamber.ChamberManager
-			wc  *k8sclient.ClusterWatchCache
-		}
 		for _, mgr := range federation.AllManagers() {
 			if mgr == nil || mgr.WatchCache() != nil {
 				continue
@@ -131,18 +127,16 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			}
 			if wc.Start(ctx, 5*time.Second) == nil {
 				mgr.SetWatchCache(wc)
-				attachedCaches = append(attachedCaches, struct {
-					mgr *chamber.ChamberManager
-					wc  *k8sclient.ClusterWatchCache
-				}{mgr: mgr, wc: wc})
 			} else {
 				wc.Stop()
 			}
 		}
 		defer func() {
-			for _, entry := range attachedCaches {
-				entry.mgr.SetWatchCache(nil)
-				entry.wc.Stop()
+			// Clear and stop every attached watch cache (including caches re-attached after worker outage recovery).
+			for _, mgr := range federation.AllManagers() {
+				if mgr != nil {
+					mgr.SetWatchCache(nil)
+				}
 			}
 		}()
 	}

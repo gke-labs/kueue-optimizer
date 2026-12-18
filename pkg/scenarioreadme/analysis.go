@@ -370,7 +370,7 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 	infra := parseInfraEvents(infraEvents, t0Epoch, 1.0)
 	nodesInfo := classifyNodes(infra.nodesByName, infra.nodeOrder)
 	priorityValueByName, admittedAtStart, unadmitted, earliestAdmitByNS, depUpdateEvents, err := parseWorkflows(
-		workflowEvents, infra.wpcByName, execIndex, t0Epoch, infra.kueueConfiguration, infra.namespacesByName,
+		workflowEvents, infra.wpcByName, infra.k8sPCByName, execIndex, t0Epoch, infra.kueueConfiguration, infra.namespacesByName,
 	)
 	if err != nil {
 		return nil, err

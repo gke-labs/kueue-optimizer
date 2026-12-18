@@ -234,6 +234,52 @@ func collectScheduledWorkflowDeletionKeys(wfs []ScheduledWorkflow) map[OwnerKey]
 	return out
 }
 
+func expandPostT0FastLWSDeletions(schedWFs []ScheduledWorkflow, schedDels []ScheduledWorkflowDeletion) []ScheduledWorkflowDeletion {
+	if len(schedDels) == 0 || len(schedWFs) == 0 {
+		return schedDels
+	}
+	expandedReplicasByOwner := map[OwnerKey][]ScheduledWorkflow{}
+	for _, w := range schedWFs {
+		if w.ObjectKind == "LeaderWorkerSet" && w.CanonicalOwnerName != "" && w.CanonicalOwnerName != w.Name {
+			ok := OwnerKey{Namespace: w.Namespace, Kind: w.ObjectKind, Name: w.CanonicalOwnerName, IncarnationIndex: w.IncarnationIndex}
+			expandedReplicasByOwner[ok] = append(expandedReplicasByOwner[ok], w)
+		}
+	}
+	if len(expandedReplicasByOwner) == 0 {
+		return schedDels
+	}
+	nextDelSeq := 0
+	for _, d := range schedDels {
+		if d.Seq >= nextDelSeq {
+			nextDelSeq = d.Seq + 1
+		}
+	}
+	expandedDels := make([]ScheduledWorkflowDeletion, 0, len(schedDels))
+	for _, d := range schedDels {
+		ok := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
+		if reps := expandedReplicasByOwner[ok]; d.ObjectKind == "LeaderWorkerSet" && d.InitialWorkloadName == "" && len(reps) > 1 {
+			for i, repSW := range reps {
+				cp := d
+				if i > 0 {
+					cp.Seq = nextDelSeq
+					nextDelSeq++
+				}
+				repApplied := asString(asMap(repSW.Manifest["metadata"])["name"])
+				if repApplied == "" {
+					repApplied = repSW.Name
+				}
+				cp.Name = repSW.Name
+				cp.CanonicalOwnerName = repSW.CanonicalOwnerName
+				cp.AppliedName = repApplied
+				expandedDels = append(expandedDels, cp)
+			}
+			continue
+		}
+		expandedDels = append(expandedDels, d)
+	}
+	return expandedDels
+}
+
 func cloneScheduledDeletions(in []ScheduledWorkflowDeletion) []ScheduledWorkflowDeletion {
 	out := make([]ScheduledWorkflowDeletion, len(in))
 	for i, d := range in {

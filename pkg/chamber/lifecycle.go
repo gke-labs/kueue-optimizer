@@ -135,6 +135,8 @@ type ChamberManager struct {
 	httpTransport                       *http.Transport
 	hostClient                          *k8sclient.HostClient
 	chamberClient                       *k8sclient.ChamberClient
+	clientKubeconfigDigest              string
+	kubeconfigDigest                    string
 	watchCache                          *k8sclient.ClusterWatchCache
 	apiserverPF                         *k8sclient.ServicePortForward
 	promPF                              *k8sclient.ServicePortForward
@@ -147,6 +149,7 @@ type ChamberManager struct {
 	renderedControllerManagerConfigYAML string
 	effectiveWFPRConfig                 *WaitForPodsReadyConfig
 	effectiveFeatureGates               map[string]bool
+	pendingKueueRestart                 bool
 	createdNamespaceInThisRun           bool
 	tmpDeployDir                        string
 	tmpPKIDir                           string
@@ -418,15 +421,26 @@ func (m *ChamberManager) getDockerRunner() DockerCmdRunner {
 	return dockerCmdRunner
 }
 
-// SetWatchCache attaches (or clears when nil) a client-go SharedInformer cache for fast status reads.
+// SetWatchCache attaches (or clears when nil) a client-go SharedInformer cache for fast status reads,
+// stopping any previously attached cache so background informer goroutines are never leaked.
 func (m *ChamberManager) SetWatchCache(wc *k8sclient.ClusterWatchCache) {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
+	oldWC := m.watchCache
 	m.watchCache = wc
 	m.mu.Unlock()
+	if oldWC != nil && oldWC != wc {
+		oldWC.Stop()
+	}
 }
 
 // WatchCache returns the currently attached ClusterWatchCache, or nil if none is active.
 func (m *ChamberManager) WatchCache() *k8sclient.ClusterWatchCache {
+	if m == nil {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.watchCache
@@ -532,7 +546,36 @@ func (m *ChamberManager) HealthComponents() map[string]string {
 }
 
 // Close releases all port-forwards, HTTP keep-alive connections, and temporary directories.
+// Ordering is strictly: detach and close ChamberClient + stop SharedInformers FIRST so no
+// in-flight reconnectRoundTripper or APIRequest callback can dial a zombie port-forward once
+// the existing port-forwards are torn down under pfMu.
 func (m *ChamberManager) Close() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	wc := m.watchCache
+	m.watchCache = nil
+	cc := m.chamberClient
+	m.chamberClient = nil
+	m.clientKubeconfigDigest = ""
+	m.kubeconfigDigest = ""
+	tr := m.httpTransport
+	m.httpTransport = nil
+	tmpDeploy := m.tmpDeployDir
+	tmpPKI := m.tmpPKIDir
+	m.tmpDeployDir = ""
+	m.tmpPKIDir = ""
+	m.pkiSource = ""
+	m.mu.Unlock()
+
+	if cc != nil {
+		cc.Close()
+	}
+	if wc != nil {
+		wc.Stop()
+	}
+
 	m.pfMu.Lock()
 	apiPF, promPF, regPF := m.apiserverPF, m.promPF, m.registryPF
 	m.apiserverPF = nil
@@ -550,27 +593,6 @@ func (m *ChamberManager) Close() {
 	}
 	if regPF != nil {
 		regPF.Close()
-	}
-
-	m.mu.Lock()
-	wc := m.watchCache
-	m.watchCache = nil
-	cc := m.chamberClient
-	m.chamberClient = nil
-	tr := m.httpTransport
-	m.httpTransport = nil
-	tmpDeploy := m.tmpDeployDir
-	tmpPKI := m.tmpPKIDir
-	m.tmpDeployDir = ""
-	m.tmpPKIDir = ""
-	m.pkiSource = ""
-	m.mu.Unlock()
-
-	if wc != nil {
-		wc.Stop()
-	}
-	if cc != nil {
-		cc.Close()
 	}
 	if tr != nil {
 		tr.CloseIdleConnections()
@@ -600,6 +622,9 @@ func (m *ChamberManager) EnsureHostClient() (*k8sclient.HostClient, error) {
 
 // ChamberClient returns the current virtual KWOK apiserver client, or nil if not connected yet.
 func (m *ChamberManager) ChamberClient() *k8sclient.ChamberClient {
+	if m == nil {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.chamberClient
@@ -607,9 +632,21 @@ func (m *ChamberManager) ChamberClient() *k8sclient.ChamberClient {
 
 // SetChamberClient injects a virtual KWOK apiserver client (used by tests and custom harnesses).
 func (m *ChamberManager) SetChamberClient(cc *k8sclient.ChamberClient) {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
+	var oldWC *k8sclient.ClusterWatchCache
+	if m.chamberClient != cc {
+		oldWC = m.watchCache
+		m.watchCache = nil
+		m.clientKubeconfigDigest = ""
+	}
 	m.chamberClient = cc
 	m.mu.Unlock()
+	if oldWC != nil {
+		oldWC.Stop()
+	}
 }
 
 // InspectChamberNamespace fetches the target host Namespace and verifies the chamber ownership label.

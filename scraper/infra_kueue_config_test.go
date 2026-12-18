@@ -18,18 +18,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/watch"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 )
 
 func TestScrapeAndSanitizeKueueConfiguration(t *testing.T) {
@@ -534,17 +538,150 @@ managedJobsNamespaceSelector:
 		t.Fatalf("expected managedJobsNamespaceSelector to contain hashed protected name %q, got: %s", wantHash, string(rawJSON))
 	}
 
-	// Verify UnhealthyNodes uses Node hashing policy (stays plaintext under --hash-names --hash-all-labels
-	// without --full-anonymization, matching Node.metadata.name).
-	sNodes := newTestScraper(t, Config{
+	// Verify Node hashing stays referentially consistent with kubernetes.io/hostname policy:
+	// - plain under --hash-names alone
+	// - hashed under --hash-names --hash-all-labels (matching hashed kubernetes.io/hostname)
+	// - plain under --hash-names --hash-all-labels --allow-plain-labels=kubernetes.io/hostname
+	// - hashed under --full-anonymization
+	sPlainNodes := newTestScraper(t, Config{
+		HashNames: true,
+		HashSalt:  []byte("test-salt-nodes-plain"),
+	}, nil, nil, nil)
+	if got := hashKindName(sPlainNodes.hasher, "Node", "gke-pool-node-01"); got != "gke-pool-node-01" {
+		t.Fatalf("expected Node name plaintext under --hash-names alone, got %q", got)
+	}
+	sAllLabels := newTestScraper(t, Config{
 		HashNames:     true,
 		HashAllLabels: true,
-		HashSalt:      []byte("test-salt-nodes"),
+		HashSalt:      []byte("test-salt-nodes-all-labels"),
 	}, nil, nil, nil)
-	if got := hashKindName(sNodes.hasher, "Node", "gke-pool-node-01"); got != "gke-pool-node-01" {
-		t.Fatalf("expected Node name to stay plaintext under --hash-names --hash-all-labels, got %q", got)
+	if got := hashKindName(sAllLabels.hasher, "Node", "gke-pool-node-01"); got != sAllLabels.hasher.HashName("gke-pool-node-01") {
+		t.Fatalf("expected Node name hashed under --hash-names --hash-all-labels to match kubernetes.io/hostname, got %q", got)
+	}
+	sAllowHost := newTestScraper(t, Config{
+		HashNames:        true,
+		HashAllLabels:    true,
+		AllowPlainLabels: []string{"kubernetes.io/hostname"},
+		HashSalt:         []byte("test-salt-nodes-allow-host"),
+	}, nil, nil, nil)
+	if got := hashKindName(sAllowHost.hasher, "Node", "gke-pool-node-01"); got != "gke-pool-node-01" {
+		t.Fatalf("expected Node name plaintext when kubernetes.io/hostname is allowlisted, got %q", got)
 	}
 	if got := hashKindName(s.hasher, "Node", "gke-pool-node-01"); got == "gke-pool-node-01" {
 		t.Fatalf("expected Node name to be hashed under --full-anonymization")
+	}
+}
+
+func TestPass3ScraperOrderingAndLabelKeyLeaks(t *testing.T) {
+	ctx := context.Background()
+	salt := []byte("pass3-scraper-test-salt-123456")
+
+	// 1. scrapeOnceAt must register Node names BEFORE sanitizing Configuration.managedJobsNamespaceSelector.
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "secret-tpu-node-99"}}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "kueue-manager-config", Namespace: "kueue-system"},
+		Data: map[string]string{
+			"controller_manager_config.yaml": "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nmanagedJobsNamespaceSelector:\n  matchLabels:\n    pin-node: secret-tpu-node-99\n",
+		},
+	}
+	kube := kubefake.NewSimpleClientset(node, cm)
+	s := newTestScraper(t, Config{
+		HashNames:         true,
+		FullAnonymization: true,
+		HashSalt:          salt,
+	}, kube, nil, nil)
+	s.ScrapeOnce(ctx)
+	infraBytes, err := os.ReadFile(s.infraLog.path)
+	if err != nil {
+		t.Fatalf("read infra.json: %v", err)
+	}
+	if strings.Contains(string(infraBytes), "secret-tpu-node-99") {
+		t.Fatalf("scrapeOnceAt leaked protected Node name into infra.json:\n%s", string(infraBytes))
+	}
+	if !strings.Contains(string(infraBytes), s.hasher.HashName("secret-tpu-node-99")) {
+		t.Fatalf("scrapeOnceAt did not hash protected Node name in managedJobsNamespaceSelector")
+	}
+
+	// 2. SanitizePodSpec clears SchedulerName and drops denied TopologySpreadConstraints/PodAffinityTerm keys.
+	hKeys := NewSensitiveDataHasherWithOptions(HasherOptions{
+		FullAnonymization:  true,
+		LabelAllowlistMode: true,
+		HashLabelKeys:      true,
+		Salt:               salt,
+	})
+	ps := &corev1.PodSpec{
+		SchedulerName: "corp-internal-scheduler",
+		TopologySpreadConstraints: []corev1.TopologySpreadConstraint{
+			{MaxSkew: 1, TopologyKey: "topology.gke.io/cluster", WhenUnsatisfiable: corev1.DoNotSchedule},
+			{MaxSkew: 1, TopologyKey: "corp.io/rack", WhenUnsatisfiable: corev1.DoNotSchedule},
+		},
+		Affinity: &corev1.Affinity{
+			PodAntiAffinity: &corev1.PodAntiAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{
+					{TopologyKey: "topology.gke.io/cluster"},
+					{TopologyKey: "corp.io/rack"},
+				},
+			},
+		},
+		Containers: []corev1.Container{{Name: "c", Image: "img"}},
+	}
+	SanitizePodSpec(ps, DefaultPauseImage, hKeys)
+	if ps.SchedulerName != "" {
+		t.Errorf("PodSpec.SchedulerName leaked: %q", ps.SchedulerName)
+	}
+	if len(ps.TopologySpreadConstraints) != 1 || !strings.HasPrefix(ps.TopologySpreadConstraints[0].TopologyKey, "k-") {
+		t.Errorf("TopologySpreadConstraints not sanitized properly: %+v", ps.TopologySpreadConstraints)
+	}
+	if ps.Affinity == nil || ps.Affinity.PodAntiAffinity == nil ||
+		len(ps.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 1 ||
+		!strings.HasPrefix(ps.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].TopologyKey, "k-") {
+		t.Errorf("PodAntiAffinity not sanitized properly: %+v", ps.Affinity)
+	}
+
+	// 3. LWS placementPolicy and K8s 1.35+ schedulingConstraints.topology strip denied keys & hash custom keys.
+	lws := &leaderworkersetv1.LeaderWorkerSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "lws-1", Namespace: "team-a"},
+		Spec: leaderworkersetv1.LeaderWorkerSetSpec{
+			PlacementPolicy: &leaderworkersetv1.PlacementPolicy{
+				Type:     leaderworkersetv1.PlacementExclusiveTopology,
+				Topology: "corp.io/block",
+				SubGroup: &leaderworkersetv1.SubGroupPlacementPolicy{
+					Type:     leaderworkersetv1.PlacementExclusiveTopology,
+					Topology: "topology.gke.io/cluster",
+				},
+			},
+			Scheduling: &leaderworkersetv1.LeaderWorkerSetScheduling{
+				SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+					Topology: []schedulingv1alpha3.TopologyConstraint{
+						{Key: "topology.gke.io/cluster"},
+						{Key: "corp.io/rack"},
+					},
+				},
+			},
+		},
+	}
+	lwsDoc := SanitizeLeaderWorkerSet(lws, DefaultPauseImage, hKeys)
+	lwsRaw, _ := json.Marshal(lwsDoc)
+	if strings.Contains(string(lwsRaw), "corp.io/block") || strings.Contains(string(lwsRaw), "corp.io/rack") || strings.Contains(string(lwsRaw), "topology.gke.io/cluster") {
+		t.Errorf("SanitizeLeaderWorkerSet leaked raw/denied topology keys: %s", string(lwsRaw))
+	}
+
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "j-1", Namespace: "team-a"},
+		Spec: batchv1.JobSpec{
+			Scheduling: &batchv1.JobSchedulingConfiguration{
+				SchedulingConstraints: &schedulingv1alpha3.WorkloadPodGroupSchedulingConstraints{
+					Topology: []schedulingv1alpha3.TopologyConstraint{
+						{Key: "topology.gke.io/cluster"},
+						{Key: "corp.io/slice"},
+					},
+				},
+			},
+		},
+	}
+	jobDoc := SanitizeJob(job, DefaultPauseImage, hKeys)
+	jobRaw, _ := json.Marshal(jobDoc)
+	if strings.Contains(string(jobRaw), "corp.io/slice") || strings.Contains(string(jobRaw), "topology.gke.io/cluster") {
+		t.Errorf("SanitizeJob leaked raw/denied schedulingConstraints topology key: %s", string(jobRaw))
 	}
 }

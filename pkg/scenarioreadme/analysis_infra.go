@@ -125,6 +125,7 @@ type parsedInfra struct {
 	topologiesByName   map[string]map[string]any
 	flavorsByName      map[string]map[string]any
 	wpcByName          map[string]map[string]any
+	k8sPCByName        map[string]map[string]any
 	cohortsByName      map[string]map[string]any
 	cqsByName          map[string]map[string]any
 	lqsByKey           map[schema.NamespaceNameKey]map[string]any
@@ -155,6 +156,7 @@ func parseInfraEvents(
 		topologiesByName: make(map[string]map[string]any),
 		flavorsByName:    make(map[string]map[string]any),
 		wpcByName:        make(map[string]map[string]any),
+		k8sPCByName:      make(map[string]map[string]any),
 		cohortsByName:    make(map[string]map[string]any),
 		cqsByName:        make(map[string]map[string]any),
 		lqsByKey:         make(map[schema.NamespaceNameKey]map[string]any),
@@ -167,6 +169,7 @@ func parseInfraEvents(
 		"Topology":              out.topologiesByName,
 		"ResourceFlavor":        out.flavorsByName,
 		"WorkloadPriorityClass": out.wpcByName,
+		"PriorityClass":         out.k8sPCByName,
 		"Cohort":                out.cohortsByName,
 		"ClusterQueue":          out.cqsByName,
 		"Namespace":             out.namespacesByName,
@@ -232,7 +235,7 @@ func parseInfraEvents(
 					out.nodeOrder = append(out.nodeOrder, name)
 				}
 			}
-		case "Topology", "ResourceFlavor", "WorkloadPriorityClass", "Cohort", "ClusterQueue", "Namespace":
+		case "Topology", "ResourceFlavor", "WorkloadPriorityClass", "PriorityClass", "Cohort", "ClusterQueue", "Namespace":
 			applyInfraMapEvent(namedKindMaps[kind], name, name != "", evType, pl, inInitialWindow)
 		case "LocalQueue":
 			ns := firstNonEmpty(meta["namespace"], pl["namespace"])

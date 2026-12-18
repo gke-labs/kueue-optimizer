@@ -276,3 +276,34 @@ func assertNoTempFiles(t *testing.T, dir string) {
 		}
 	}
 }
+
+func TestMakeClusterQueueNeverDropsFieldsAcrossSpecOrders(t *testing.T) {
+	for _, order := range []ClusterQueueSpecOrder{
+		CQOrderDefault,
+		CQOrderCohortBeforeResources,
+		CQOrderAdmissionScopeBeforeResources,
+		CQOrderCohortBeforePreemption,
+	} {
+		cq := MakeClusterQueue(ClusterQueueOptions{
+			Name:              "cq-test",
+			CohortName:        "coh-a",
+			FairSharingWeight: "2",
+			AdmissionChecks:   []string{"ac-1"},
+			AdmissionMode:     "UsageBasedAdmissionFairSharing",
+			SpecOrder:         order,
+		})
+		spec, _ := cq["spec"].(JSONObj)
+		if spec["cohortName"] != "coh-a" {
+			t.Errorf("order=%v dropped cohortName: %+v", order, spec)
+		}
+		if spec["fairSharing"] == nil {
+			t.Errorf("order=%v dropped fairSharing: %+v", order, spec)
+		}
+		if spec["admissionChecksStrategy"] == nil {
+			t.Errorf("order=%v dropped admissionChecksStrategy: %+v", order, spec)
+		}
+		if spec["admissionScope"] == nil {
+			t.Errorf("order=%v dropped admissionScope: %+v", order, spec)
+		}
+	}
+}

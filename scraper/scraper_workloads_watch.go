@@ -466,6 +466,12 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 			st.lastRecordedAdmittedInterruptCount = st.interruptionCount
 			st.sawNotAdmittedSinceInterrupt = false
 			st.lastAdmittedCluster = assignedCluster
+			// Starting a fresh admission attempt: clear any stale unhealthyNodes / admissionChecks
+			// latched from an earlier evicted attempt (while preserving current event values).
+			st.unhealthyNodes = unhealthyNodes
+			if len(admissionChecks) > 0 || st.interruptionCount > 0 {
+				st.admissionChecks = admissionChecks
+			}
 			events = append(events, s.buildExecTimeEventLocked(execTimeEventParams{
 				now:        now,
 				eventType:  ExecutionEventAdmitted,

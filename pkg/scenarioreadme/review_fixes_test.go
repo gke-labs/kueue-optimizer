@@ -526,3 +526,37 @@ func TestArrivalRateFencepostSinglePriorityAndSubSecondHistogram(t *testing.T) {
 		}
 	}
 }
+
+func TestKubernetesPriorityClassValueResolvedInReadme(t *testing.T) {
+	t0 := "2026-08-01T00:00:00Z"
+	scDir := filepath.Join(t.TempDir(), "k8s-pc-prio")
+	if err := os.MkdirAll(scDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeJSONL(t, filepath.Join(scDir, "infra.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "payload": makeTestNode("n-0", "8", "32Gi", "110", nil, nil)},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "scheduling.k8s.io/v1",
+			"kind":       "PriorityClass",
+			"metadata":   map[string]any{"name": "k8s-gold"},
+			"value":      750,
+		}},
+	})
+	j := makeTestJob("j-gold", "team-a", "lq", "2", "4Gi", map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "30"})
+	j["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["priorityClassName"] = "k8s-gold"
+	writeJSONL(t, filepath.Join(scDir, "workflows.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Job", "name": "j-gold", "namespace": "team-a", "localQueueName": "lq", "object": j}},
+	})
+	writeJSONL(t, filepath.Join(scDir, "execution-time.json"), nil)
+
+	a, err := AnalyzeScenario(scDir)
+	if err != nil {
+		t.Fatalf("AnalyzeScenario: %v", err)
+	}
+	if got := a.PriorityValueByName["k8s-gold"]; got != 750 {
+		t.Fatalf("PriorityValueByName[k8s-gold] = %d, want 750", got)
+	}
+	if len(a.UnadmittedWFs) != 1 || a.UnadmittedWFs[0].PriorityValue != 750 {
+		t.Fatalf("UnadmittedWFs[0].PriorityValue = %+v, want 750", a.UnadmittedWFs)
+	}
+}

@@ -316,7 +316,7 @@ func ReportCounterWithQueryEnd(
 			if curIdx >= 0 {
 				curVal = boundedPts[curIdx].Value
 			}
-			prevT := t - windowSec
+			prevT := curCutoff - windowSec
 			prevVal := baselineAtStart
 			if prevT >= start-1e-9 {
 				for prevIdx+1 < nPts && boundedPts[prevIdx+1].Timestamp <= prevT+1e-9 {

@@ -172,7 +172,7 @@ func buildQuotaScopeRows(
 	entityPrefix string,
 	aggregateTotalsFn func(res string, ts float64, qByEntity, uByEntity map[string]float64) (float64, float64),
 	zeroQuotaFallbackFn func(res string, ts float64, entity string) float64,
-	cqsWithPendingDemand map[string]bool,
+	pendingDemandFn func(res, entity string) bool,
 	fairnessOut *[]ResourceFairness,
 ) [][]string {
 	resources := slices.Sorted(maps.Keys(quotaMap))
@@ -269,7 +269,7 @@ func buildQuotaScopeRows(
 			if samples := perEntityUtilByName[entity]; len(samples) > 0 {
 				avgUtil := meanSlice(samples)
 				entityTimeAvgs = append(entityTimeAvgs, avgUtil)
-				if avgUtil > 0 || cqsWithPendingDemand[entity] {
+				if avgUtil > 0 || (pendingDemandFn != nil && pendingDemandFn(res, entity)) {
 					demandTimeAvgs = append(demandTimeAvgs, avgUtil)
 				}
 			}
@@ -364,7 +364,7 @@ func buildCQQuotaRows(
 	cqCohortByName map[string]string,
 	allCohortsByRes map[string]map[string]struct{},
 	cohortParentMap map[string]string,
-	cqsWithPendingDemand map[string]bool,
+	pendingDemandFn func(res, entity string) bool,
 	fairnessOut *[]ResourceFairness,
 ) [][]string {
 	cohortQByResTS := make(map[string]map[float64]map[string]float64, len(cohortQuotaMap))
@@ -443,7 +443,7 @@ func buildCQQuotaRows(
 		"ClusterQueue",
 		cqTotals,
 		cqZeroQuotaFallback,
-		cqsWithPendingDemand,
+		pendingDemandFn,
 		fairnessOut,
 	)
 }
@@ -669,8 +669,10 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 		return cohortByName, cqq, cqu, cohq, cohu, cohsQ, cohsU
 	}
 
-	cqCohortByName, cqQuotaMap, cqUsageMap, cohortQuotaMap, cohortUsageMap, allCohortsQ, allCohortsU := indexAll(end)
-	if end != nil && !hasAnyQuotaSamples(cqQuotaMap) && !hasAnyQuotaSamples(cohortQuotaMap) {
+	effectiveEnd := end
+	cqCohortByName, cqQuotaMap, cqUsageMap, cohortQuotaMap, cohortUsageMap, allCohortsQ, allCohortsU := indexAll(effectiveEnd)
+	if effectiveEnd != nil && !hasAnyQuotaSamples(cqQuotaMap) && !hasAnyQuotaSamples(cohortQuotaMap) {
+		effectiveEnd = nil
 		cqCohortByName, cqQuotaMap, cqUsageMap, cohortQuotaMap, cohortUsageMap, allCohortsQ, allCohortsU = indexAll(nil)
 	}
 
@@ -693,9 +695,37 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 		}
 	}
 
-	cqsWithPendingDemand := make(map[string]bool)
-	for _, metricName := range []string{"kueue_pending_workloads", "kueue_cluster_queue_resource_pending"} {
-		for _, s := range rangeByName[metricName] {
+	// Track per-resource pending demand from kueue_cluster_queue_resource_pending so a CQ with
+	// pending CPU jobs is NOT falsely pulled into unrelated GPU/TPU Jain's Fairness Index calculations.
+	// Fall back to CQ-wide kueue_pending_workloads only when no per-resource pending series exist.
+	cqsWithPendingByRes := make(map[string]map[string]bool)
+	hasResourcePendingMetric := len(rangeByName["kueue_cluster_queue_resource_pending"]) > 0
+	for _, s := range rangeByName["kueue_cluster_queue_resource_pending"] {
+		cqName := strings.TrimSpace(s.Metric["cluster_queue"])
+		resName := strings.TrimSpace(s.Metric["resource"])
+		if cqName == "" || resName == "" {
+			continue
+		}
+		for _, pt := range s.Values {
+			if pt.Timestamp < start-1e-9 {
+				continue
+			}
+			if effectiveEnd != nil && pt.Timestamp > *effectiveEnd+1e-9 {
+				continue
+			}
+			val, err := strconv.ParseFloat(pt.Value, 64)
+			if err == nil && isFiniteFloat(val) && val > 0 {
+				if cqsWithPendingByRes[resName] == nil {
+					cqsWithPendingByRes[resName] = make(map[string]bool)
+				}
+				cqsWithPendingByRes[resName][cqName] = true
+				break
+			}
+		}
+	}
+	cqsWithAnyPending := make(map[string]bool)
+	if !hasResourcePendingMetric {
+		for _, s := range rangeByName["kueue_pending_workloads"] {
 			cqName := strings.TrimSpace(s.Metric["cluster_queue"])
 			if cqName == "" {
 				continue
@@ -704,20 +734,26 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 				if pt.Timestamp < start-1e-9 {
 					continue
 				}
-				if end != nil && pt.Timestamp > *end+1e-9 {
+				if effectiveEnd != nil && pt.Timestamp > *effectiveEnd+1e-9 {
 					continue
 				}
 				val, err := strconv.ParseFloat(pt.Value, 64)
 				if err == nil && isFiniteFloat(val) && val > 0 {
-					cqsWithPendingDemand[cqName] = true
+					cqsWithAnyPending[cqName] = true
 					break
 				}
 			}
 		}
 	}
+	pendingDemandFn := func(res, entity string) bool {
+		if hasResourcePendingMetric {
+			return cqsWithPendingByRes[res][entity]
+		}
+		return cqsWithAnyPending[entity]
+	}
 
 	fairnessByRes := make([]ResourceFairness, 0)
-	rows := buildCQQuotaRows(cqQuotaMap, cqUsageMap, cohortQuotaMap, cqCohortByName, allCohortsByRes, cohortParentMap, cqsWithPendingDemand, &fairnessByRes)
+	rows := buildCQQuotaRows(cqQuotaMap, cqUsageMap, cohortQuotaMap, cqCohortByName, allCohortsByRes, cohortParentMap, pendingDemandFn, &fairnessByRes)
 	rows = append(rows, buildCohortQuotaRows(cohortQuotaMap, cohortUsageMap, allCohortsByRes, cohortParentMap)...)
 	if rows == nil {
 		rows = [][]string{}

@@ -479,32 +479,79 @@ func sanitizeNodeSelectorTermInPlace(term *corev1.NodeSelectorTerm, hasher Sensi
 	return len(term.MatchExpressions) > 0 || len(term.MatchFields) > 0
 }
 
-func sanitizePodAffinityTermInPlace(term *corev1.PodAffinityTerm, hasher SensitiveDataHasher) {
+func sanitizePodAffinityTermInPlace(term *corev1.PodAffinityTerm, hasher SensitiveDataHasher) bool {
+	if term.TopologyKey != "" && deniedNodeLabelKeys[strings.ToLower(term.TopologyKey)] {
+		return false
+	}
 	sanitizeLabelSelectorInPlace(term.LabelSelector, hasher.ShouldHashWorkloadLabel, true, false, hasher)
 	sanitizeLabelSelectorInPlace(term.NamespaceSelector, shouldHashNamespaceOrQueueLabelFunc(hasher), false, true, hasher)
 	if term.TopologyKey != "" {
 		term.TopologyKey = hashLabelKeyIfNeeded(hasher, term.TopologyKey)
 	}
-	for i, k := range term.MatchLabelKeys {
-		term.MatchLabelKeys[i] = hashLabelKeyIfNeeded(hasher, k)
+	if len(term.MatchLabelKeys) > 0 {
+		kept := make([]string, 0, len(term.MatchLabelKeys))
+		for _, k := range term.MatchLabelKeys {
+			if deniedNodeLabelKeys[strings.ToLower(k)] {
+				continue
+			}
+			kept = append(kept, hashLabelKeyIfNeeded(hasher, k))
+		}
+		if len(kept) > 0 {
+			term.MatchLabelKeys = kept
+		} else {
+			term.MatchLabelKeys = nil
+		}
 	}
-	for i, k := range term.MismatchLabelKeys {
-		term.MismatchLabelKeys[i] = hashLabelKeyIfNeeded(hasher, k)
+	if len(term.MismatchLabelKeys) > 0 {
+		kept := make([]string, 0, len(term.MismatchLabelKeys))
+		for _, k := range term.MismatchLabelKeys {
+			if deniedNodeLabelKeys[strings.ToLower(k)] {
+				continue
+			}
+			kept = append(kept, hashLabelKeyIfNeeded(hasher, k))
+		}
+		if len(kept) > 0 {
+			term.MismatchLabelKeys = kept
+		} else {
+			term.MismatchLabelKeys = nil
+		}
 	}
 	if len(term.Namespaces) > 0 && isFullAnonymization(hasher) {
 		for i, ns := range term.Namespaces {
 			term.Namespaces[i] = hashKindName(hasher, "Namespace", ns)
 		}
 	}
+	return true
 }
 
-func sanitizePodAffinityTerms(req []corev1.PodAffinityTerm, pref []corev1.WeightedPodAffinityTerm, hasher SensitiveDataHasher) {
-	for i := range req {
-		sanitizePodAffinityTermInPlace(&req[i], hasher)
+func sanitizePodAffinityTerms(req []corev1.PodAffinityTerm, pref []corev1.WeightedPodAffinityTerm, hasher SensitiveDataHasher) ([]corev1.PodAffinityTerm, []corev1.WeightedPodAffinityTerm) {
+	if len(req) > 0 {
+		keptReq := req[:0]
+		for i := range req {
+			if sanitizePodAffinityTermInPlace(&req[i], hasher) {
+				keptReq = append(keptReq, req[i])
+			}
+		}
+		if len(keptReq) > 0 {
+			req = keptReq
+		} else {
+			req = nil
+		}
 	}
-	for i := range pref {
-		sanitizePodAffinityTermInPlace(&pref[i].PodAffinityTerm, hasher)
+	if len(pref) > 0 {
+		keptPref := pref[:0]
+		for i := range pref {
+			if sanitizePodAffinityTermInPlace(&pref[i].PodAffinityTerm, hasher) {
+				keptPref = append(keptPref, pref[i])
+			}
+		}
+		if len(keptPref) > 0 {
+			pref = keptPref
+		} else {
+			pref = nil
+		}
 	}
+	return req, pref
 }
 
 // SanitizeAffinity sanitizes NodeAffinity, PodAffinity, and PodAntiAffinity terms consistently with
@@ -548,18 +595,28 @@ func SanitizeAffinity(aff *corev1.Affinity, hasher SensitiveDataHasher) *corev1.
 		}
 	}
 	if cp.PodAffinity != nil {
-		sanitizePodAffinityTerms(
+		cp.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
+			cp.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution = sanitizePodAffinityTerms(
 			cp.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
 			cp.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution,
 			hasher,
 		)
+		if len(cp.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution) == 0 &&
+			len(cp.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution) == 0 {
+			cp.PodAffinity = nil
+		}
 	}
 	if cp.PodAntiAffinity != nil {
-		sanitizePodAffinityTerms(
+		cp.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
+			cp.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution = sanitizePodAffinityTerms(
 			cp.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
 			cp.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution,
 			hasher,
 		)
+		if len(cp.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) == 0 &&
+			len(cp.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution) == 0 {
+			cp.PodAntiAffinity = nil
+		}
 	}
 	if cp.NodeAffinity == nil && cp.PodAffinity == nil && cp.PodAntiAffinity == nil {
 		return nil

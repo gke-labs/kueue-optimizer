@@ -24,10 +24,51 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 )
+
+func sanitizeTopologyConstraints(in []schedulingv1alpha3.TopologyConstraint, hasher SensitiveDataHasher) []schedulingv1alpha3.TopologyConstraint {
+	if len(in) == 0 {
+		return nil
+	}
+	kept := make([]schedulingv1alpha3.TopologyConstraint, 0, len(in))
+	for _, tc := range in {
+		if tc.Key == "" || deniedNodeLabelKeys[strings.ToLower(tc.Key)] {
+			continue
+		}
+		tc.Key = hashLabelKeyIfNeeded(hasher, tc.Key)
+		kept = append(kept, tc)
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return kept
+}
+
+func sanitizePodGroupSchedulingConstraints(c *schedulingv1alpha3.WorkloadPodGroupSchedulingConstraints, hasher SensitiveDataHasher) *schedulingv1alpha3.WorkloadPodGroupSchedulingConstraints {
+	if c == nil {
+		return nil
+	}
+	c.Topology = sanitizeTopologyConstraints(c.Topology, hasher)
+	if len(c.Topology) == 0 {
+		return nil
+	}
+	return c
+}
+
+func sanitizeCompositeSchedulingConstraints(c *schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints, hasher SensitiveDataHasher) *schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints {
+	if c == nil {
+		return nil
+	}
+	c.Topology = sanitizeTopologyConstraints(c.Topology, hasher)
+	if len(c.Topology) == 0 {
+		return nil
+	}
+	return c
+}
 
 func sanitizeJobSpec(spec *batchv1.JobSpec, pauseImage string, hasher SensitiveDataHasher) {
 	if spec == nil {
@@ -37,6 +78,7 @@ func sanitizeJobSpec(spec *batchv1.JobSpec, pauseImage string, hasher SensitiveD
 	spec.Selector = SanitizeLabelSelector(spec.Selector, hasher)
 	if spec.Scheduling != nil {
 		spec.Scheduling.ResourceClaims = nil
+		spec.Scheduling.SchedulingConstraints = sanitizePodGroupSchedulingConstraints(spec.Scheduling.SchedulingConstraints, hasher)
 	}
 	if spec.PodFailurePolicy != nil {
 		for i := range spec.PodFailurePolicy.Rules {
@@ -112,13 +154,16 @@ func SanitizeJobSet(js *jobsetv1alpha2.JobSet, pauseImage string, hasher Sensiti
 		}
 	}
 	if cp.Spec.Scheduling != nil {
+		cp.Spec.Scheduling.SchedulingConstraints = sanitizeCompositeSchedulingConstraints(cp.Spec.Scheduling.SchedulingConstraints, hasher)
 		for i := range cp.Spec.Scheduling.ReplicatedJobs {
 			rjs := &cp.Spec.Scheduling.ReplicatedJobs[i]
 			for j, name := range rjs.TargetReplicatedJobs {
 				rjs.TargetReplicatedJobs[j] = hasher.HashPodSetName(name)
 			}
+			rjs.SchedulingConstraints = sanitizeCompositeSchedulingConstraints(rjs.SchedulingConstraints, hasher)
 			if rjs.Job != nil {
 				rjs.Job.ResourceClaims = nil
+				rjs.Job.SchedulingConstraints = sanitizePodGroupSchedulingConstraints(rjs.Job.SchedulingConstraints, hasher)
 			}
 		}
 	}
@@ -153,12 +198,39 @@ func SanitizeLeaderWorkerSet(lws *leaderworkersetv1.LeaderWorkerSet, pauseImage 
 	SanitizeWorkflowObjectMeta(&cp.ObjectMeta, hasher)
 	stripLongRunningAnnotation(&cp.ObjectMeta)
 	cp.Spec.LeaderWorkerTemplate.VolumeClaimTemplates = nil
-	if cp.Spec.Scheduling != nil && cp.Spec.Scheduling.Replica != nil {
-		if cp.Spec.Scheduling.Replica.Leader != nil {
-			cp.Spec.Scheduling.Replica.Leader.ResourceClaims = nil
+	if cp.Spec.PlacementPolicy != nil {
+		pp := cp.Spec.PlacementPolicy
+		if pp.Topology != "" {
+			if deniedNodeLabelKeys[strings.ToLower(pp.Topology)] {
+				pp.Topology = ""
+				pp.Type = leaderworkersetv1.PlacementNone
+			} else {
+				pp.Topology = hashLabelKeyIfNeeded(hasher, pp.Topology)
+			}
 		}
-		if cp.Spec.Scheduling.Replica.Worker != nil {
-			cp.Spec.Scheduling.Replica.Worker.ResourceClaims = nil
+		if pp.SubGroup != nil && pp.SubGroup.Topology != "" {
+			if deniedNodeLabelKeys[strings.ToLower(pp.SubGroup.Topology)] {
+				pp.SubGroup = nil
+			} else {
+				pp.SubGroup.Topology = hashLabelKeyIfNeeded(hasher, pp.SubGroup.Topology)
+			}
+		}
+		if pp.Topology == "" && pp.SubGroup == nil {
+			cp.Spec.PlacementPolicy = nil
+		}
+	}
+	if cp.Spec.Scheduling != nil {
+		cp.Spec.Scheduling.SchedulingConstraints = sanitizeCompositeSchedulingConstraints(cp.Spec.Scheduling.SchedulingConstraints, hasher)
+		if cp.Spec.Scheduling.Replica != nil {
+			cp.Spec.Scheduling.Replica.SchedulingConstraints = sanitizeCompositeSchedulingConstraints(cp.Spec.Scheduling.Replica.SchedulingConstraints, hasher)
+			if cp.Spec.Scheduling.Replica.Leader != nil {
+				cp.Spec.Scheduling.Replica.Leader.ResourceClaims = nil
+				cp.Spec.Scheduling.Replica.Leader.SchedulingConstraints = sanitizePodGroupSchedulingConstraints(cp.Spec.Scheduling.Replica.Leader.SchedulingConstraints, hasher)
+			}
+			if cp.Spec.Scheduling.Replica.Worker != nil {
+				cp.Spec.Scheduling.Replica.Worker.ResourceClaims = nil
+				cp.Spec.Scheduling.Replica.Worker.SchedulingConstraints = sanitizePodGroupSchedulingConstraints(cp.Spec.Scheduling.Replica.Worker.SchedulingConstraints, hasher)
+			}
 		}
 	}
 	if cp.Spec.LeaderWorkerTemplate.LeaderTemplate != nil {

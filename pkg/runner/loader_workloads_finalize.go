@@ -316,6 +316,7 @@ func finalizeWorkflowIncarnations(
 								ManifestKind:        mKind,
 								ManifestAPIVersion:  mAPI,
 								Name:                repSW.Name,
+								CanonicalOwnerName:  inc.Name,
 								AppliedName:         repApplied,
 								Namespace:           inc.NS,
 								DeleteReason:        delReason,

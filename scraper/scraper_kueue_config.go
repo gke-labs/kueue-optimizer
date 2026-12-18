@@ -243,6 +243,16 @@ func extractKueueDeploymentOverrides(deploy *appsv1.Deployment) (cmName string, 
 				pathToCM[strings.TrimRight(vm.MountPath, "/")] = cm
 			}
 		}
+		mountPaths := make([]string, 0, len(pathToCM))
+		for mp := range pathToCM {
+			mountPaths = append(mountPaths, mp)
+		}
+		sort.Slice(mountPaths, func(i, j int) bool {
+			if len(mountPaths[i]) != len(mountPaths[j]) {
+				return len(mountPaths[i]) > len(mountPaths[j])
+			}
+			return mountPaths[i] < mountPaths[j]
+		})
 		tokens := append(append([]string{}, c.Command...), c.Args...)
 		for idx, tok := range tokens {
 			var cfgPath string
@@ -252,9 +262,9 @@ func extractKueueDeploymentOverrides(deploy *appsv1.Deployment) (cmName string, 
 				cfgPath = tokens[idx+1]
 			}
 			if cfgPath != "" && cmName == "" {
-				for mp, cm := range pathToCM {
+				for _, mp := range mountPaths {
 					if mp != "" && (cfgPath == mp || strings.HasPrefix(cfgPath, mp+"/")) {
-						cmName = cm
+						cmName = pathToCM[mp]
 						break
 					}
 				}
@@ -303,16 +313,42 @@ func (s *Scraper) fetchKueueConfiguration(ctx context.Context) (map[string]any, 
 	if deploy, dErr := s.kubeClient.AppsV1().Deployments(s.cfg.KueueNamespace).Get(ctx, "kueue-controller-manager", metav1.GetOptions{}); dErr == nil {
 		discoveredCMName, cliFeatureGates = extractKueueDeploymentOverrides(deploy)
 	} else if dList, lErr := s.kubeClient.AppsV1().Deployments(s.cfg.KueueNamespace).List(ctx, metav1.ListOptions{}); lErr == nil {
-		for i := range dList.Items {
-			cmCand, fgCand := extractKueueDeploymentOverrides(&dList.Items[i])
-			if discoveredCMName == "" && cmCand != "" {
-				discoveredCMName = cmCand
+		sort.Slice(dList.Items, func(i, j int) bool { return dList.Items[i].Name < dList.Items[j].Name })
+		isKueueCtrl := func(d *appsv1.Deployment) bool {
+			if d == nil {
+				return false
 			}
-			for gk, gv := range fgCand {
-				if cliFeatureGates == nil {
-					cliFeatureGates = make(map[string]bool)
+			nameLower := strings.ToLower(d.Name)
+			if strings.Contains(nameLower, "kueue") && strings.Contains(nameLower, "controller") {
+				return true
+			}
+			if d.Labels["control-plane"] == "controller-manager" ||
+				d.Labels["app.kubernetes.io/component"] == "controller-manager" ||
+				d.Labels["app.kubernetes.io/component"] == "kueue-controller-manager" {
+				return true
+			}
+			return false
+		}
+		for i := range dList.Items {
+			d := &dList.Items[i]
+			if !isKueueCtrl(d) {
+				continue
+			}
+			cmCand, fgCand := extractKueueDeploymentOverrides(d)
+			if cmCand != "" || len(fgCand) > 0 {
+				discoveredCMName = cmCand
+				cliFeatureGates = fgCand
+				break
+			}
+		}
+		if discoveredCMName == "" && len(cliFeatureGates) == 0 {
+			for i := range dList.Items {
+				cmCand, fgCand := extractKueueDeploymentOverrides(&dList.Items[i])
+				if cmCand != "" {
+					discoveredCMName = cmCand
+					cliFeatureGates = fgCand
+					break
 				}
-				cliFeatureGates[gk] = gv
 			}
 		}
 	}

@@ -17,6 +17,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -353,5 +354,272 @@ func TestDeleteWorkflowAndChildrenUsesValidV1DeleteOptions(t *testing.T) {
 	}
 	if seenDeleteAPIVer != "v1" {
 		t.Fatalf("DeleteOptions apiVersion = %q, want %q", seenDeleteAPIVer, "v1")
+	}
+}
+
+func TestPass3LWSLongNameCollisionPostT0FastDeletionAndJobParallelism(t *testing.T) {
+	// 1. Long multi-replica LWS name (> 45 chars) must produce distinct metadata.name per replica.
+	longName := "super-long-production-leaderworkerset-inference-deployment-name-alpha"
+	rawLWS := map[string]any{
+		"apiVersion": "leaderworkerset.x-k8s.io/v1",
+		"kind":       "LeaderWorkerSet",
+		"metadata": map[string]any{
+			"name":      longName,
+			"namespace": "default",
+			"labels":    map[string]any{"kueue.x-k8s.io/queue-name": "lq-a"},
+		},
+		"spec": map[string]any{
+			"replicas": 3,
+			"leaderWorkerTemplate": map[string]any{
+				"size": 2,
+				"workerTemplate": map[string]any{
+					"spec": map[string]any{
+						"containers": []any{map[string]any{"name": "w", "image": "pause"}},
+					},
+				},
+			},
+		},
+	}
+	sanitized, _ := InjectPodExecutionTimeAndSanitizeWorkflow(rawLWS, SanitizeWorkflowOptions{
+		ExecStr:                  "10",
+		RawDurationSec:           10,
+		CompressedDurationSec:    10,
+		Speedup:                  1.0,
+		TranslateUnsupportedCRDs: true,
+		LocalQueueName:           "lq-a",
+	})
+	sw := ScheduledWorkflow{
+		ObjectKind: "LeaderWorkerSet",
+		Name:       longName,
+		Namespace:  "default",
+		Seq:        1,
+		PodCount:   6,
+		Manifest:   sanitized,
+	}
+	nextSeq := 2
+	expanded := expandLeaderWorkerSetScheduledItems(sw, rawLWS, &nextSeq)
+	if len(expanded) != 3 {
+		t.Fatalf("expected 3 expanded replicas, got %d", len(expanded))
+	}
+	seenMetaNames := map[string]bool{}
+	for i, rep := range expanded {
+		mName := asString(asMap(rep.Manifest["metadata"])["name"])
+		maxLen := maxWorkflowNameLen(rep.Manifest, "JobSet")
+		if len(mName) > maxLen || !strings.HasSuffix(mName, fmt.Sprintf("-r%d", i)) {
+			t.Errorf("replica %d metadata.name = %q (len=%d, max=%d), expected suffix -r%d within maxLen", i, mName, len(mName), maxLen, i)
+		}
+		if seenMetaNames[mName] {
+			t.Errorf("replica %d collided on metadata.name %q", i, mName)
+		}
+		seenMetaNames[mName] = true
+	}
+
+	// 2. post_t0_fast_admitted multi-replica LWS deletion MUST survive pruning and expand to all 3 replicas.
+	scDir := t.TempDir()
+	infra := []any{
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "v1", "kind": "Node", "metadata": map[string]any{"name": "n1"},
+			"status": map[string]any{"allocatable": map[string]any{"cpu": "64", "memory": "64Gi", "pods": "110"}},
+		}},
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ResourceFlavor", "metadata": map[string]any{"name": "rf"},
+		}},
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": map[string]any{"name": "cq"},
+			"spec": map[string]any{"resourceGroups": []any{map[string]any{"coveredResources": []any{"cpu"}, "flavors": []any{map[string]any{"name": "rf", "resources": []any{map[string]any{"name": "cpu", "nominalQuota": "64"}}}}}}},
+		}},
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "LocalQueue", "metadata": map[string]any{"name": "lq-a", "namespace": "default"},
+			"spec": map[string]any{"clusterQueue": "cq"},
+		}},
+	}
+	wfs := []any{
+		map[string]any{
+			"timestamp":     "2026-01-01T00:00:30Z",
+			"eventType":     "New",
+			"workloadState": "Admitted",
+			"payload": map[string]any{
+				"objectKind": "LeaderWorkerSet",
+				"name":       "fast-lws",
+				"namespace":  "default",
+				"object": map[string]any{
+					"apiVersion": "leaderworkerset.x-k8s.io/v1",
+					"kind":       "LeaderWorkerSet",
+					"metadata":   map[string]any{"name": "fast-lws", "namespace": "default", "creationTimestamp": "2026-01-01T00:00:25Z", "labels": map[string]any{"kueue.x-k8s.io/queue-name": "lq-a"}},
+					"spec": map[string]any{
+						"replicas": 3,
+						"leaderWorkerTemplate": map[string]any{
+							"size":           1,
+							"workerTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "w", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}}},
+						},
+					},
+				},
+			},
+		},
+		map[string]any{
+			"timestamp": "2026-01-01T00:02:00Z",
+			"eventType": "Deleted",
+			"payload": map[string]any{
+				"objectKind": "LeaderWorkerSet",
+				"name":       "fast-lws",
+				"namespace":  "default",
+			},
+		},
+	}
+	execData := []any{
+		map[string]any{
+			"timestamp": "2026-01-01T00:02:00Z",
+			"eventType": "FullExecution",
+			"payload": map[string]any{
+				"namespace":       "default",
+				"ownerKind":       "LeaderWorkerSet",
+				"ownerName":       "fast-lws",
+				"workloadName":    "lws-fast-lws",
+				"localQueueName":  "lq-a",
+				"durationSeconds": 100.0,
+			},
+		},
+	}
+	writeJSONLFile(t, filepath.Join(scDir, "infra.json"), infra)
+	writeJSONLFile(t, filepath.Join(scDir, "workflows.json"), wfs)
+	writeJSONLFile(t, filepath.Join(scDir, "execution-time.json"), execData)
+
+	skipOff := false
+	bundle, err := LoadScenarioBundle(LoadScenarioOptions{ScenarioDir: scDir, Speedup: 1.0, SkipInitialOffset: &skipOff})
+	if err != nil {
+		t.Fatalf("LoadScenarioBundle(fast-lws): %v", err)
+	}
+	if len(bundle.ScheduledWorkflows) != 3 {
+		t.Fatalf("expected 3 expanded post_t0_fast_admitted LWS replicas, got %d", len(bundle.ScheduledWorkflows))
+	}
+	if len(bundle.ScheduledWorkflowDeletions) != 3 {
+		t.Fatalf("post_t0_fast_admitted LWS deletions dropped! got %d, want 3: %+v", len(bundle.ScheduledWorkflowDeletions), bundle.ScheduledWorkflowDeletions)
+	}
+
+	// 3. jobParallelismAndWaves: parallelism > completions caps at min(parallelism, completions),
+	// and parallelism=0 returns totalPods=0 (never forced back to 1).
+	par, comp, waves := jobParallelismAndWaves(map[string]any{"parallelism": 8, "completions": 3})
+	if par != 3 || comp != 3 || waves != 1 {
+		t.Errorf("jobParallelismAndWaves(p=8,c=3) = (%d,%d,%d), want (3,3,1)", par, comp, waves)
+	}
+	_, zeroPods := InjectPodExecutionTimeAndSanitizeWorkflow(map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata":   map[string]any{"name": "zero-job", "namespace": "default"},
+		"spec": map[string]any{
+			"parallelism": 0,
+			"template":    map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "c", "image": "pause"}}}},
+		},
+	}, SanitizeWorkflowOptions{ExecStr: "10", RawDurationSec: 10, CompressedDurationSec: 10, Speedup: 1.0})
+	if zeroPods != 0 {
+		t.Errorf("Job with parallelism=0 returned totalPods=%d, want 0", zeroPods)
+	}
+
+	// 4. T0-admitted multi-replica LWS splits into per-replica InitialWorkloadPodGroups with
+	// single-replica ResubmitItems AND preserves its post-T0 deletion targeting all replica workloads.
+	scT0 := t.TempDir()
+	infraT0 := []any{
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "v1", "kind": "Node", "metadata": map[string]any{"name": "n1"},
+			"status": map[string]any{"allocatable": map[string]any{"cpu": "64", "memory": "64Gi", "pods": "110"}},
+		}},
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ResourceFlavor", "metadata": map[string]any{"name": "rf"},
+		}},
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": map[string]any{"name": "cq"},
+			"spec": map[string]any{"resourceGroups": []any{map[string]any{"coveredResources": []any{"cpu"}, "flavors": []any{map[string]any{"name": "rf", "resources": []any{map[string]any{"name": "cpu", "nominalQuota": "64"}}}}}}},
+		}},
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "LocalQueue", "metadata": map[string]any{"name": "lq-a", "namespace": "default"},
+			"spec": map[string]any{"clusterQueue": "cq"},
+		}},
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "v1", "kind": "Pod", "name": "t0-lws-0", "namespace": "default", "placement": "n1",
+			"labels":          map[string]any{"leaderworkerset.sigs.k8s.io/name": "t0-lws", "leaderworkerset.sigs.k8s.io/group-index": "0"},
+			"resourceRequest": map[string]any{"cpu": "1"},
+		}},
+		map[string]any{"timestamp": "2026-01-01T00:00:00Z", "eventType": "New", "payload": map[string]any{
+			"apiVersion": "v1", "kind": "Pod", "name": "t0-lws-1", "namespace": "default", "placement": "n1",
+			"labels":          map[string]any{"leaderworkerset.sigs.k8s.io/name": "t0-lws", "leaderworkerset.sigs.k8s.io/group-index": "1"},
+			"resourceRequest": map[string]any{"cpu": "1"},
+		}},
+	}
+	wfsT0 := []any{
+		map[string]any{
+			"timestamp":     "2026-01-01T00:00:00Z",
+			"eventType":     "New",
+			"workloadState": "Admitted",
+			"payload": map[string]any{
+				"objectKind": "LeaderWorkerSet",
+				"name":       "t0-lws",
+				"namespace":  "default",
+				"object": map[string]any{
+					"apiVersion": "leaderworkerset.x-k8s.io/v1",
+					"kind":       "LeaderWorkerSet",
+					"metadata":   map[string]any{"name": "t0-lws", "namespace": "default", "creationTimestamp": "2025-12-31T23:59:00Z", "labels": map[string]any{"kueue.x-k8s.io/queue-name": "lq-a"}},
+					"spec": map[string]any{
+						"replicas": 2,
+						"leaderWorkerTemplate": map[string]any{
+							"size":           1,
+							"workerTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "w", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}}},
+						},
+					},
+				},
+			},
+		},
+		map[string]any{
+			"timestamp":     "2026-01-01T00:00:30Z",
+			"eventType":     "Update",
+			"workloadState": "NotAdmitted",
+			"payload": map[string]any{
+				"objectKind": "LeaderWorkerSet",
+				"name":       "t0-lws",
+				"namespace":  "default",
+				"object": map[string]any{
+					"apiVersion": "leaderworkerset.x-k8s.io/v1",
+					"kind":       "LeaderWorkerSet",
+					"metadata":   map[string]any{"name": "t0-lws", "namespace": "default", "labels": map[string]any{"kueue.x-k8s.io/queue-name": "lq-a"}},
+					"spec": map[string]any{
+						"replicas": 2,
+						"leaderWorkerTemplate": map[string]any{
+							"size":           1,
+							"workerTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "w", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}}},
+						},
+					},
+				},
+			},
+		},
+		map[string]any{
+			"timestamp": "2026-01-01T00:01:00Z",
+			"eventType": "Deleted",
+			"payload": map[string]any{
+				"objectKind": "LeaderWorkerSet",
+				"name":       "t0-lws",
+				"namespace":  "default",
+			},
+		},
+	}
+	writeJSONLFile(t, filepath.Join(scT0, "infra.json"), infraT0)
+	writeJSONLFile(t, filepath.Join(scT0, "workflows.json"), wfsT0)
+	writeJSONLFile(t, filepath.Join(scT0, "execution-time.json"), nil)
+
+	bundleT0, err := LoadScenarioBundle(LoadScenarioOptions{ScenarioDir: scT0, Speedup: 1.0, SkipInitialOffset: &skipOff})
+	if err != nil {
+		t.Fatalf("LoadScenarioBundle(t0-lws): %v", err)
+	}
+	if len(bundleT0.InitialWorkloads) != 2 {
+		t.Fatalf("expected 2 per-replica T0 InitialWorkloads for replicas=2 LWS, got %d", len(bundleT0.InitialWorkloads))
+	}
+	for i, iwl := range bundleT0.InitialWorkloads {
+		if iwl.ResubmitItem == nil {
+			t.Fatalf("T0 LWS replica %d missing ResubmitItem", i)
+		}
+		if rjs := asSlice(asMap(iwl.ResubmitItem.Manifest["spec"])["replicatedJobs"]); len(rjs) == 0 || asInt(asMap(rjs[0])["replicas"], 0) != 1 {
+			t.Errorf("T0 LWS replica %d ResubmitItem not single-replica: %+v", i, rjs)
+		}
+	}
+	if len(bundleT0.ScheduledWorkflowDeletions) != 1 || len(bundleT0.ScheduledWorkflowDeletions[0].InitialWorkloadNames) != 2 {
+		t.Fatalf("expected 1 T0 deletion targeting both replica InitialWorkloadNames, got %+v", bundleT0.ScheduledWorkflowDeletions)
 	}
 }

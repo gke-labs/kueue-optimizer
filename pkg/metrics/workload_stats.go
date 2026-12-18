@@ -172,9 +172,16 @@ func ComputeExactWorkloadWaitTimes(
 		tCreated, okCreated := timeToEpoch(wl.CreationTimestamp.Time)
 		cAdmitted := getTypedCondition(wl.Status.Conditions, "Admitted")
 		if cAdmitted == nil || cAdmitted.Status != metav1.ConditionTrue {
+			if wl.Spec.Active != nil && !*wl.Spec.Active {
+				continue
+			}
 			if !hasWindow || !okCreated || tCreated <= endEpoch+1e-6 {
 				if cFin := getTypedCondition(wl.Status.Conditions, "Finished"); cFin == nil || cFin.Status != metav1.ConditionTrue {
-					excludedNotAdmitted++
+					if workloadWasPreemptedOrRequeued(wl) {
+						excludedPreempted++
+					} else {
+						excludedNotAdmitted++
+					}
 				}
 			}
 			continue

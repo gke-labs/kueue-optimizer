@@ -15,6 +15,8 @@
 package runner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strings"
@@ -374,12 +376,39 @@ func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string
 		if baseName == "" {
 			baseName = origOwner
 		}
-		repName := fmt.Sprintf("%s-r%d", baseName, rIdx)
-		repMeta["name"] = repName
 		repLabels["leaderworkerset.sigs.k8s.io/name"] = origOwner
 		repLabels["leaderworkerset.sigs.k8s.io/group-index"] = fmt.Sprintf("%d", rIdx)
 		maxLen := maxWorkflowNameLen(repManifest, "JobSet")
-		normalizeWorkflowName(repMeta, repAnn, maxLen)
+		suffix := fmt.Sprintf("-r%d", rIdx)
+		repName := baseName + suffix
+		if len(repName) > maxLen || !isASCIIAlpha(repName[0]) {
+			if asString(repAnn["kueue-optimizer.gke.io/original-name"]) == "" {
+				repAnn["kueue-optimizer.gke.io/original-name"] = origOwner
+			}
+			// Preserve the per-replica suffix and add a deterministic owner hash so long LWS names
+			// (> maxLen - len(suffix)) never collide onto identical metadata.name values.
+			sum := sha256.Sum256([]byte(origOwner))
+			hashTag := hex.EncodeToString(sum[:])[:6]
+			baseClean := baseName
+			if strings.HasPrefix(baseClean, "w-") {
+				baseClean = baseClean[2:]
+			}
+			// Format: w-<truncated>-<hash6>-r<idx> (or w-<hash6>-r<idx> if maxLen is very tight).
+			overhead := 2 + 1 + len(hashTag) + len(suffix)
+			prefixBudget := maxLen - overhead
+			if prefixBudget >= 1 {
+				trimmed := schema.SanitizeK8sName(baseClean, prefixBudget)
+				repName = fmt.Sprintf("w-%s-%s%s", trimmed, hashTag, suffix)
+			} else {
+				// Extremely tight budget: fall back to w-<hashPrefix>-r<idx> fitting maxLen.
+				hashBudget := max(1, maxLen-2-len(suffix))
+				if hashBudget > len(hashTag) {
+					hashBudget = len(hashTag)
+				}
+				repName = fmt.Sprintf("w-%s%s", hashTag[:hashBudget], suffix)
+			}
+		}
+		repMeta["name"] = repName
 		cp.CanonicalOwnerName = origOwner
 		cp.Name = fmt.Sprintf("%s-r%d", origOwner, rIdx)
 		cp.Manifest = repManifest

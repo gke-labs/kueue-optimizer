@@ -107,7 +107,7 @@ func PatchPrometheusScrapeInterval(promPath, scrapeInterval string) error {
 	})
 }
 
-// PatchChamberResourceProfile scales container CPU/memory requests and GOMEMLIMIT for "small" profile.
+// PatchChamberResourceProfile scales container CPU/memory requests for the "small" profile.
 // Under "default", it is a no-op leaving deploy/base/*.yaml verbatim.
 func PatchChamberResourceProfile(baseDst, resourceProfile string) error {
 	profile, err := schema.NormalizeResourceProfile(resourceProfile)
@@ -198,19 +198,22 @@ func PatchChamberResourceProfile(baseDst, resourceProfile string) error {
 
 // registryTmpfsSizeLimit computes an emptyDir(medium: Memory) sizeLimit strictly below the
 // container memory limit so the registry binary retains headroom (512Mi, or 25% for small limits)
-// and hits ENOSPC cleanly rather than OOMKill.
-func registryTmpfsSizeLimit(memLim string) string {
+// and hits ENOSPC cleanly rather than OOMKill. Returns an error if memLim is invalid or < 2Ki.
+func registryTmpfsSizeLimit(memLim string) (string, error) {
 	limGiB := schema.ParseK8sQuantity(memLim, "memory")
 	if limGiB <= 0 {
-		return memLim
+		return "", fmt.Errorf("invalid registry memory limit %q: must be a positive Kubernetes memory quantity", memLim)
 	}
-	limMiB := int(math.Floor(limGiB * 1024.0))
-	if limMiB <= 1 {
-		return memLim
+	limKiB := int64(math.Floor(limGiB * 1024.0 * 1024.0))
+	if limKiB < 2 {
+		return "", fmt.Errorf("registry memory limit %q is too small (minimum 2Ki required to reserve tmpfs headroom)", memLim)
 	}
-	headroom := min(512, max(1, limMiB/4))
-	tmpfsMiB := max(1, limMiB-headroom)
-	return fmt.Sprintf("%dMi", tmpfsMiB)
+	headroomKiB := min(int64(512*1024), max(int64(1), limKiB/4))
+	tmpfsKiB := limKiB - headroomKiB
+	if tmpfsKiB >= 1024 && tmpfsKiB%1024 == 0 {
+		return fmt.Sprintf("%dMi", tmpfsKiB/1024), nil
+	}
+	return fmt.Sprintf("%dKi", tmpfsKiB), nil
 }
 
 // PatchRegistryManifest patches Service/kwok-registry nodePort and Deployment/kwok-registry memory limit/request.
@@ -226,6 +229,15 @@ func PatchRegistryManifest(baseDst string, nodePort int, memoryLimit string) err
 	regText := string(rawBytes)
 	header := LeadingYAMLHeader(regText)
 	memLim := strings.TrimSpace(memoryLimit)
+	var tmpfsLim string
+	var limGiB float64
+	if memLim != "" {
+		tmpfsLim, err = registryTmpfsSizeLimit(memLim)
+		if err != nil {
+			return err
+		}
+		limGiB = schema.ParseK8sQuantity(memLim, "memory")
+	}
 
 	docs, err := decodeYAMLNodeDocs(regText)
 	if err != nil {
@@ -248,7 +260,7 @@ func PatchRegistryManifest(baseDst string, nodePort int, memoryLimit string) err
 			}
 		}
 		switch {
-		case kNode.Value == "Service" && name == "kwok-registry":
+		case kNode.Value == "Service" && name == "kwok-registry" && nodePort > 0:
 			specNode, sIdx := mappingGet(root, "spec")
 			if sIdx < 0 || specNode.Kind != yaml.MappingNode {
 				continue
@@ -273,19 +285,19 @@ func PatchRegistryManifest(baseDst string, nodePort int, memoryLimit string) err
 			if podSpec == nil {
 				continue
 			}
-			tmpfsLim := registryTmpfsSizeLimit(memLim)
 			if vols, vIdx := mappingGet(podSpec, "volumes"); vIdx >= 0 && vols.Kind == yaml.SequenceNode {
 				for _, vol := range vols.Content {
 					if vol.Kind != yaml.MappingNode {
 						continue
 					}
 					if ed, edIdx := mappingGet(vol, "emptyDir"); edIdx >= 0 && ed.Kind == yaml.MappingNode {
-						mappingSet(ed, "sizeLimit", scalarStrNode(tmpfsLim))
+						if med, mIdx := mappingGet(ed, "medium"); mIdx >= 0 && med.Value == "Memory" {
+							mappingSet(ed, "sizeLimit", scalarStrNode(tmpfsLim))
+						}
 					}
 				}
 			}
 			if ctrs, cIdx := mappingGet(podSpec, "containers"); cIdx >= 0 && ctrs.Kind == yaml.SequenceNode {
-				limGiB := schema.ParseK8sQuantity(memLim, "memory")
 				for _, ctr := range ctrs.Content {
 					if ctr.Kind != yaml.MappingNode {
 						continue

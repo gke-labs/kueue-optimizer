@@ -89,11 +89,12 @@ func (s *multiKueueReplaySession) launchWorkerOutageAsync(ctx context.Context, c
 		runCtx = ctx
 	}
 	ost := &outageState{
-		health:          s.health,
-		nodeTimelineOf:  s.nodeTimelineSnapshot,
-		isStopRequested: s.isStoppedOrExited,
-		out:             s.out,
-		errOut:          s.errOut,
+		health:           s.health,
+		nodeTimelineOf:   s.nodeTimelineSnapshot,
+		isStopRequested:  s.isStoppedOrExited,
+		enableWatchCache: s.enableWatchCache,
+		out:              s.out,
+		errOut:           s.errOut,
 	}
 	if _, ok := s.federation.Workers[clusterName]; !ok {
 		_ = simulateWorkerClusterOutage(runCtx, s.federation, clusterName, down, wallElapsed, ost)

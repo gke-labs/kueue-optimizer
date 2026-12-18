@@ -32,6 +32,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -224,10 +225,28 @@ func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	return nil, lastErr
 }
 
-func (rt *reconnectRoundTripper) closeIdle() {
-	if c, ok := rt.base.(interface{ CloseIdleConnections() }); ok {
-		c.CloseIdleConnections()
+func (rt *reconnectRoundTripper) WrappedRoundTripper() http.RoundTripper {
+	if rt == nil {
+		return nil
 	}
+	return rt.base
+}
+
+func (rt *reconnectRoundTripper) closeIdle() {
+	if rt != nil && rt.base != nil {
+		utilnet.CloseIdleConnectionsFor(rt.base)
+	}
+}
+
+func closeHTTPClientIdle(hc *http.Client) {
+	if hc == nil {
+		return
+	}
+	if hc.Transport != nil {
+		utilnet.CloseIdleConnectionsFor(hc.Transport)
+		return
+	}
+	hc.CloseIdleConnections()
 }
 
 func (c *ChamberClient) triggerReconnect(ctx context.Context) error {
@@ -390,9 +409,7 @@ func (c *ChamberClient) CloseIdleConnections() {
 	if c == nil {
 		return
 	}
-	if c.httpClient != nil {
-		c.httpClient.CloseIdleConnections()
-	}
+	closeHTTPClientIdle(c.httpClient)
 	c.mu.RLock()
 	wrappers := append([]*reconnectRoundTripper(nil), c.wrappedTransports...)
 	c.mu.RUnlock()
@@ -401,6 +418,11 @@ func (c *ChamberClient) CloseIdleConnections() {
 			w.closeIdle()
 		}
 	}
+}
+
+// IsClosed reports whether Close has been called on this ChamberClient.
+func (c *ChamberClient) IsClosed() bool {
+	return c == nil || c.closed.Load()
 }
 
 // Close marks the ChamberClient closed (suppressing further automatic reconnect attempts)
@@ -525,7 +547,7 @@ func (c *ChamberClient) APIRequest(
 			cancel()
 		}
 
-		c.httpClient.CloseIdleConnections()
+		closeHTTPClientIdle(c.httpClient)
 		isConnRefused := isConnRefusedError(doErr)
 		canRetryExc := (attempt < attempts-1) && (canRetryAfterSend || isConnRefused) && ctx.Err() == nil
 		if !canRetryExc {
@@ -549,11 +571,8 @@ func (c *ChamberClient) APIRequest(
 			return 0, nil, fmt.Errorf("API request %s %s failed: %w", method, cleanPath, doErr)
 		}
 
-		if opts.AllowReconnect && c.reconnectFn != nil {
-			c.reconnectMu.Lock()
-			rErr := c.reconnectFn(ctx)
-			c.reconnectMu.Unlock()
-			if rErr != nil {
+		if opts.AllowReconnect && !c.closed.Load() && c.reconnectFn != nil {
+			if rErr := c.triggerReconnect(ctx); rErr != nil {
 				lastReconnectErr = rErr
 			}
 		}

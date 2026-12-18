@@ -422,7 +422,7 @@ func SanitizePodSetAssignmentsForPodGroup(in []kueuev1beta2.PodSetAssignment, is
 									continue
 								}
 							}
-							if keyMatches || isProtectedValue(hasher, full) {
+							if keyMatches || (!isUserAllowPlainLabel(hasher, lowerLvl) && !isProtectedValueMatchingDisabledKey(lowerLvl) && isProtectedValue(hasher, full)) {
 								hashedRoots[rIdx] = hasher.HashName(full)
 							} else {
 								hashedRoots[rIdx] = full

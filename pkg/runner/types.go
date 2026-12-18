@@ -311,6 +311,7 @@ type ScheduledWorkflowDeletion struct {
 	ManifestKind         string
 	ManifestAPIVersion   string
 	Name                 string
+	CanonicalOwnerName   string // Original owner name when expanded (e.g. multi-replica LeaderWorkerSet).
 	AppliedName          string
 	Namespace            string
 	DeleteReason         string // "cancelled" | "before_recreate"
@@ -318,6 +319,14 @@ type ScheduledWorkflowDeletion struct {
 	IncarnationIndex     int
 	HasLaterIncarnation  bool
 	InitialWorkloadNames []string
+}
+
+// OwnerName returns CanonicalOwnerName when set, falling back to Name.
+func (d ScheduledWorkflowDeletion) OwnerName() string {
+	if d.CanonicalOwnerName != "" {
+		return d.CanonicalOwnerName
+	}
+	return d.Name
 }
 
 // ScheduledInfraEvent represents a post-t0 infrastructure lifecycle event.
