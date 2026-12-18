@@ -50,6 +50,15 @@ from runner.validation import MAX_K8S_NAME_LEN, _extract_existing_pod_exec_secon
 
 
 DEFAULT_SIX_HOUR_SEC = 21600.0
+# Trace-content limits on `--speedup` from SPEEDUP.md ("Adjusting `--speedup` to Your Trace Content & Host Cluster",
+# rules 1 and 2). Each value bounds the compressed trace for the given evaluation goal: minimum harmonic-mean and
+# shortest job duration in wall-clock seconds, and maximum average workload and pod creation rate per second.
+SPEEDUP_FIDELITY_LIMITS: dict[str, dict[str, float]] = {
+    "decision-grade": {"hm_duration_sec": 25.0, "min_duration_sec": 5.0, "workloads_per_sec": 4.0, "pods_per_sec": 18.0},
+    "screening": {"hm_duration_sec": 15.0, "min_duration_sec": 2.5, "workloads_per_sec": 6.5, "pods_per_sec": 35.0},
+}
+# An average arrival rate is only meaningful over a sustained arrival window, so shorter bursts are not rate-limited.
+MIN_ARRIVAL_WINDOW_FOR_RATE_LIMITS_SEC = 300.0
 _DEFAULT_UNMANAGED_NAMESPACES: frozenset[str] = frozenset({"kube-system", "kueue-system", "infra-pods"})
 _HASHED_NAME_RE = re.compile(r"^h-[0-9a-f]{32}$")
 _GROUP_NORMALIZE_LABEL_TOKENS: tuple[str, ...] = (
@@ -275,6 +284,13 @@ def format_speedup_val(val: float) -> str:
     return f"{val:.3g}"
 
 
+def format_speedup_cap(val: float) -> str:
+    """Round a `--speedup` upper bound down so the printed value never exceeds the limit."""
+    if val >= 10.0:
+        return str(math.floor(val))
+    return f"{math.floor(val * 10.0) / 10.0:.1f}"
+
+
 @dataclass
 class ParsedWorkload:
     name: str
@@ -434,7 +450,68 @@ class ScenarioAnalysis:
             "comp_arrival_sec": comp_arrival_sec,
             "rec_duration_flag": rec_duration_flag,
             "note": note,
+            "fidelity": self.classify_speedup_fidelity(speedup_100),
         }
+
+    def speedup_fidelity_limits(self) -> dict[str, Any] | None:
+        """Largest `--speedup` that keeps this trace within the trace-content limits in `SPEEDUP.md`.
+
+        Returns None when no workload has a finite duration. Average arrival-rate limits are applied only
+        when the arrival window is at least `MIN_ARRIVAL_WINDOW_FOR_RATE_LIMITS_SEC` long.
+        """
+        durations = [
+            w.duration_sec
+            for w in self.unadmitted_wfs
+            if not (w.kind == "Deployment" and not w.found_duration) and w.duration_sec > 0.0
+        ]
+        if not durations:
+            return None
+        hm_duration_sec = len(durations) / sum(1.0 / d for d in durations)
+        min_duration_sec = min(durations)
+        workloads_per_sec: float | None = None
+        pods_per_sec: float | None = None
+        if self.test_length_sec >= MIN_ARRIVAL_WINDOW_FOR_RATE_LIMITS_SEC:
+            workloads_per_sec = len(self.unadmitted_wfs) / self.test_length_sec
+            pods_per_sec = sum(w.total_pods for w in self.unadmitted_wfs) / self.test_length_sec
+        tiers: dict[str, dict[str, Any]] = {}
+        for tier, lim in SPEEDUP_FIDELITY_LIMITS.items():
+            caps = {
+                "harmonic-mean job duration": hm_duration_sec / lim["hm_duration_sec"],
+                "shortest job duration": min_duration_sec / lim["min_duration_sec"],
+            }
+            if workloads_per_sec:
+                caps["workload arrival rate"] = lim["workloads_per_sec"] / workloads_per_sec
+            if pods_per_sec:
+                caps["pod arrival rate"] = lim["pods_per_sec"] / pods_per_sec
+            binding = min(caps, key=lambda k: (caps[k], k))
+            tiers[tier] = {"max_speedup": caps[binding], "binding": binding}
+        return {
+            "hm_duration_sec": hm_duration_sec,
+            "min_duration_sec": min_duration_sec,
+            "workloads_per_sec": workloads_per_sec,
+            "pods_per_sec": pods_per_sec,
+            "tiers": tiers,
+        }
+
+    def classify_speedup_fidelity(self, speedup: float) -> str | None:
+        """Return the `SPEEDUP.md` evaluation goal that `speedup` supports for this trace.
+
+        Compares against the same rounded-down cap printed in README tables (`format_speedup_cap`) so
+        plan tags and fidelity limits never disagree. Returns None when `speedup` does not compress
+        time (`<= 1`) or no workload has a finite duration.
+        """
+        if speedup <= 1.0:
+            return None
+        limits = self.speedup_fidelity_limits()
+        if limits is None:
+            return None
+        dg_cap = float(format_speedup_cap(limits["tiers"]["decision-grade"]["max_speedup"]))
+        if speedup <= dg_cap + 1e-9:
+            return "decision-grade"
+        scr_cap = float(format_speedup_cap(limits["tiers"]["screening"]["max_speedup"]))
+        if speedup <= scr_cap + 1e-9:
+            return "screening"
+        return "smoke-only"
 
 
 def _merge_node_update(existing: dict[str, Any], update_pl: dict[str, Any]) -> dict[str, Any]:

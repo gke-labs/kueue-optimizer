@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import math
 import os
 from pathlib import Path
 import re
@@ -40,6 +41,7 @@ from scenario_readme.analysis import (
     analyze_scenario,
     describe_node_group,
     extract_rg_totals,
+    format_speedup_cap,
 )
 from scenario_readme.histograms import render_duration_histogram, render_timeline_arrival_histogram
 
@@ -98,6 +100,93 @@ def _format_window_sat_parts(a: ScenarioAnalysis, window_sec: float) -> list[str
         if acc_sat is not None:
             parts.append(f"`{a.primary_accel_resource}`: **{acc_sat:.2f}%**")
     return parts
+
+
+_PLAN_FIDELITY_NOTES: dict[str, str] = {
+    "decision-grade": "within the decision-grade limits",
+    "screening": "screening only, use it for large A/B differences because wait times and evictions stay biased",
+    "smoke-only": "smoke-only, it exceeds the screening limits and scheduling metrics are not representative",
+}
+_FIDELITY_TIER_REPLICATES: tuple[tuple[str, str], ...] = (("decision-grade", "3"), ("screening", "2–3"))
+
+
+def _plan_fidelity_tag(plan: dict[str, Any]) -> str:
+    """Short suffix naming the `SPEEDUP.md` evaluation goal of a time-compressing plan ('' at `--speedup <= 1`)."""
+    fidelity = plan.get("fidelity")
+    return f" *({fidelity})*" if fidelity else ""
+
+
+def _plan_fidelity_note(plan: dict[str, Any]) -> str:
+    """Sentence appended to a plan's notes when the plan compresses time ('' at `--speedup <= 1`)."""
+    fidelity = plan.get("fidelity")
+    if not fidelity:
+        return ""
+    return f" **Time-compression fidelity (`SPEEDUP.md`): {_PLAN_FIDELITY_NOTES[fidelity]}.**"
+
+
+def _compressing_plan_limits(a: ScenarioAnalysis, plans: tuple[dict[str, Any], ...]) -> dict[str, Any] | None:
+    """`SPEEDUP.md` trace-content limits, returned only when at least one listed plan compresses time."""
+    if not any(p.get("fidelity") for p in plans):
+        return None
+    return a.speedup_fidelity_limits()
+
+
+def _fidelity_limits_summary(a: ScenarioAnalysis, plans: tuple[dict[str, Any], ...]) -> str | None:
+    """One-line summary of the largest `--speedup` per evaluation goal for the overview table."""
+    limits = _compressing_plan_limits(a, plans)
+    if limits is None:
+        return None
+    parts: list[str] = []
+    for tier, _replicates in _FIDELITY_TIER_REPLICATES:
+        cap = limits["tiers"][tier]
+        if cap["max_speedup"] < 1.0:
+            parts.append(f"{tier}: not reachable with time compression *(limited by {cap['binding']})*")
+        else:
+            parts.append(
+                f"{tier}: `--speedup <= {format_speedup_cap(cap['max_speedup'])}` *(limited by {cap['binding']})*"
+            )
+    if all(limits["tiers"][tier]["max_speedup"] < 1.0 for tier, _ in _FIDELITY_TIER_REPLICATES):
+        return " · ".join(parts) + ". Any time-compressed replay is smoke-only."
+    return " · ".join(parts) + ". Faster replays are smoke-only."
+
+
+def _render_fidelity_limits_part(a: ScenarioAnalysis, plans: tuple[dict[str, Any], ...]) -> list[str]:
+    """Closing block of Section 7.0: largest `--speedup` within the `SPEEDUP.md` trace-content limits."""
+    limits = _compressing_plan_limits(a, plans)
+    if limits is None:
+        return []
+    if limits["workloads_per_sec"] is not None and limits["pods_per_sec"] is not None:
+        rate_note = f"`{limits['workloads_per_sec']:.3f}` workloads/s and `{limits['pods_per_sec']:.3f}` pods/s"
+    else:
+        rate_note = "not evaluated because the arrival window is shorter than `5m`"
+    md: list[str] = [
+        "#### `SPEEDUP.md` Trace-Content Limits: Largest `--speedup` for This Trace",
+        "",
+        (
+            "Part 3 only matches offered work to cluster capacity. The limits below apply rules 1 and 2 of `SPEEDUP.md` "
+            f"to this trace: harmonic-mean job duration `{format_duration_short(limits['hm_duration_sec'])}`, "
+            f"shortest job `{format_duration_short(limits['min_duration_sec'])}`, and average arrival rates {rate_note}. "
+            "They do not cover peak arrival bursts, host-cluster parallelism, or the post-run sanity checks. "
+            "Replays are not deterministic, so run the listed number of replicates per arm."
+        ),
+        "",
+        "| Evaluation Goal | Largest `--speedup` | Limited By | `--duration` for the Full Arrival Window | Replicates per Arm |",
+        "| :--- | :---: | :--- | :---: | :---: |",
+    ]
+    for tier, replicates in _FIDELITY_TIER_REPLICATES:
+        cap = limits["tiers"][tier]
+        if cap["max_speedup"] < 1.0:
+            md.append(f"| **{tier}** | not reachable with time compression | {cap['binding']} | n/a | {replicates} |")
+            continue
+        cap_str = format_speedup_cap(cap["max_speedup"])
+        if a.test_length_sec > 0.0:
+            duration_sec = math.ceil(a.test_length_sec / float(cap_str))
+            duration_cell = f"`--duration {duration_sec}s` (`{duration_sec / 60.0:.1f}m`)"
+        else:
+            duration_cell = "n/a"
+        md.append(f"| **{tier}** | `--speedup {cap_str}` | {cap['binding']} | {duration_cell} | {replicates} |")
+    md.append("")
+    return md
 
 
 def _render_overview_section(
@@ -279,13 +368,16 @@ def _render_overview_section(
         )
     if plan_5m and plan_10m:
         md.append(
-            f"| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | "
-            f"**5m (`300s`)**: `--speedup {plan_5m['speedup_str']} --duration {plan_5m['rec_duration_flag']}` · "
-            f"**10m (`600s`)**: `--speedup {plan_10m['speedup_str']} --duration {plan_10m['rec_duration_flag']}` "
+            f"| **3. `100%`-Saturation Replay Settings (`5m` & `10m`)** | "
+            f"**5m (`300s`)**: `--speedup {plan_5m['speedup_str']} --duration {plan_5m['rec_duration_flag']}`{_plan_fidelity_tag(plan_5m)} · "
+            f"**10m (`600s`)**: `--speedup {plan_10m['speedup_str']} --duration {plan_10m['rec_duration_flag']}`{_plan_fidelity_tag(plan_10m)} "
             f"*(bottleneck: {a.primary_sat_label}, $T_{{100\\%}} = {format_duration_human(plan_5m['t100_sec'])}$)* |"
         )
+        fidelity_summary = _fidelity_limits_summary(a, (plan_5m, plan_10m))
+        if fidelity_summary:
+            md.append(f"| **4. Time-Compression Fidelity Limits (`SPEEDUP.md`)** | {fidelity_summary} |")
     else:
-        md.append("| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a |")
+        md.append("| **3. `100%`-Saturation Replay Settings (`5m` & `10m`)** | n/a |")
     md.append("")
     return md
 
@@ -993,7 +1085,7 @@ def _render_workload_analysis_section(
         "",
         "## 7. Workload Priorities, Cluster Saturation, Per-LocalQueue Dissection & Duration Histograms",
         "",
-        "### 7.0 Three-Part Offered Cluster Saturation & Recommended `5m` / `10m` Replay Settings",
+        "### 7.0 Three-Part Offered Cluster Saturation & `5m` / `10m` Replay Settings",
         "",
         (
             "For any resource $r \\in \\{\\text{accelerators}, \\text{cpu}, \\text{memory}\\}$ with physical cluster capacity $C_{\\text{cluster}}(r)$ "
@@ -1050,16 +1142,16 @@ def _render_workload_analysis_section(
         )
     md.append("")
 
-    md.append("#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)")
+    md.append("#### Part 3 — `testrunner.py` Settings for `100%` Offered Saturation in `5m` (`300s`) & `10m` (`600s`)")
     md.append("")
     if plan_5m and plan_10m:
         md.append(
-            "| Target Wall-Clock Window ($T_{\\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\\text{test}} / N_{100\\%}$) | Execution & Drain Behavior |"
+            "| Target Wall-Clock Window ($T_{\\text{target}}$) | Bottleneck Resource ($r^*$) | `--speedup` ($N_{100\\%}$) | `--duration` | Compressed Arrival Span ($T_{\\text{test}} / N_{100\\%}$) | Execution & Drain Behavior |"
         )
         md.append("| :--- | :---: | :---: | :---: | :---: | :--- |")
         for plan in (plan_5m, plan_10m):
             md.append(
-                f"| **`{plan['target_label']}` (`{int(plan['target_sec'])}s`)** | `{a.primary_sat_resource}` | **`--speedup {plan['speedup_str']}`** | **`--duration {plan['rec_duration_flag']}`** | `{plan['comp_arrival_sec']:.1f}s` | {plan['note']} |"
+                f"| **`{plan['target_label']}` (`{int(plan['target_sec'])}s`)** | `{a.primary_sat_resource}` | **`--speedup {plan['speedup_str']}`** | **`--duration {plan['rec_duration_flag']}`** | `{plan['comp_arrival_sec']:.1f}s` | {plan['note']}{_plan_fidelity_note(plan)} |"
             )
         md.append("")
         md.append("```bash")
@@ -1078,6 +1170,7 @@ def _render_workload_analysis_section(
         )
         md.append("```")
         md.append("")
+        md.extend(_render_fidelity_limits_part(a, (plan_5m, plan_10m)))
 
     md.append("### 7.1 Workload Breakdown & Cluster Saturation by Priority Class")
     md.append("")

@@ -890,6 +890,121 @@ class ScenarioReadmeNamespaceScopeAndP2FixesTests(unittest.TestCase):
             self.assertNotIn("Update` event(s)", md)
 
 
+class ScenarioReadmeSpeedupFidelityTests(unittest.TestCase):
+    """Generated scenario READMEs apply the trace-content `--speedup` limits from SPEEDUP.md."""
+
+    def test_sample_scrape_limits_classification_and_readme_rows(self) -> None:
+        scenario_dir = REPO_ROOT / "testscenarios" / "sample-scrape"
+        analysis = analyze_scenario(scenario_dir)
+        limits = analysis.speedup_fidelity_limits()
+        assert limits is not None
+        self.assertAlmostEqual(limits["workloads_per_sec"], 4000 / 21600.0)
+        self.assertEqual(
+            {tier: cap["binding"] for tier, cap in limits["tiers"].items()},
+            {"decision-grade": "workload arrival rate", "screening": "workload arrival rate"},
+        )
+        self.assertAlmostEqual(limits["tiers"]["decision-grade"]["max_speedup"], 21.6)
+        self.assertAlmostEqual(limits["tiers"]["screening"]["max_speedup"], 35.1)
+
+        cases = {
+            "slow-down is not classified": (0.5, None),
+            "native speed is not classified": (1.0, None),
+            "below the decision-grade limit": (20.0, "decision-grade"),
+            "at the decision-grade limit rounded down": (21.0, "decision-grade"),
+            "between floored and raw decision-grade cap": (21.4, "screening"),
+            "between the limits": (24.0, "screening"),
+            "at the screening limit rounded down": (35.0, "screening"),
+            "between floored and raw screening cap": (35.05, "smoke-only"),
+            "above the screening limit": (36.0, "smoke-only"),
+            "far above the screening limit": (144.0, "smoke-only"),
+        }
+        for name, (speedup, want) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(analysis.classify_speedup_fidelity(speedup), want)
+
+        readme = generate_readme_for_scenario(scenario_dir)
+        self.assertNotIn("Recommended", readme)
+        self.assertIn("`--speedup 144.0 --duration 5m` *(smoke-only)*", readme)
+        self.assertIn("`--speedup 72.00 --duration 10m` *(smoke-only)*", readme)
+        self.assertIn("decision-grade: `--speedup <= 21` *(limited by workload arrival rate)*", readme)
+        self.assertIn("screening: `--speedup <= 35` *(limited by workload arrival rate)*", readme)
+        self.assertIn("| **decision-grade** | `--speedup 21` | workload arrival rate | `--duration 1029s` (`17.1m`) |", readme)
+        self.assertIn("| **screening** | `--speedup 35` | workload arrival rate | `--duration 618s` (`10.3m`) |", readme)
+
+    def test_plans_without_time_compression_are_not_classified(self) -> None:
+        scenario_dir = REPO_ROOT / "testscenarios" / "demo"
+        analysis = analyze_scenario(scenario_dir)
+        for target_sec, label in ((300.0, "5m"), (600.0, "10m")):
+            with self.subTest(label):
+                plan = analysis.build_target_window_plan(target_sec, label)
+                assert plan is not None
+                self.assertLessEqual(plan["speedup"], 1.0)
+                self.assertIsNone(plan["fidelity"])
+
+        # The demo arrival window (0.3s) is too short for an average arrival rate, so only durations limit it.
+        limits = analysis.speedup_fidelity_limits()
+        assert limits is not None
+        self.assertIsNone(limits["workloads_per_sec"])
+        self.assertIsNone(limits["pods_per_sec"])
+        self.assertEqual(limits["tiers"]["screening"]["binding"], "harmonic-mean job duration")
+
+        readme = generate_readme_for_scenario(scenario_dir)
+        self.assertNotIn("Recommended", readme)
+        self.assertNotIn("Time-Compression Fidelity", readme)
+        self.assertNotIn("Trace-Content Limits", readme)
+
+    def test_sub_1x_caps_use_any_time_compressed_smoke_only_wording(self) -> None:
+        t0 = "2026-01-01T00:00:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_dir = Path(tmp) / "sub-1x-caps"
+            sc_dir.mkdir()
+            _write_jsonl(
+                sc_dir / "infra.json",
+                [{"timestamp": t0, "eventType": "New", "payload": _make_node("n-0", cpu="1", memory="4Gi")}],
+            )
+            # 10 jobs of 2s each requesting 40 CPU on a 1-CPU node -> T_100% = 800s (5m=2.67x, 10m=1.33x),
+            # while 2s harmonic-mean duration puts both decision-grade and screening caps below 1.0.
+            wf_events = [
+                {
+                    "timestamp": f"2026-01-01T00:00:{idx:02d}Z",
+                    "eventType": "New",
+                    "workloadState": "NotAdmitted",
+                    "payload": {
+                        "objectKind": "Job",
+                        "name": f"j-{idx}",
+                        "namespace": "team-a",
+                        "creationTime": f"2026-01-01T00:00:{idx:02d}Z",
+                        "localQueueName": "lq-main",
+                        "object": _make_job(
+                            f"j-{idx}",
+                            "team-a",
+                            lq="lq-main",
+                            cpu="40",
+                            memory="1Gi",
+                            annotations={"kueue-optimizer.gke.io/pod-execution-time-seconds": "2"},
+                        ),
+                    },
+                }
+                for idx in range(10)
+            ]
+            _write_jsonl(sc_dir / "workflows.json", wf_events)
+            _write_jsonl(sc_dir / "execution-time.json", [])
+
+            analysis = analyze_scenario(sc_dir)
+            limits = analysis.speedup_fidelity_limits()
+            assert limits is not None
+            self.assertLess(limits["tiers"]["decision-grade"]["max_speedup"], 1.0)
+            self.assertLess(limits["tiers"]["screening"]["max_speedup"], 1.0)
+            for target_sec, label in ((300.0, "5m"), (600.0, "10m")):
+                plan = analysis.build_target_window_plan(target_sec, label)
+                assert plan is not None
+                self.assertEqual(plan["fidelity"], "smoke-only")
+
+            readme = generate_readme_for_scenario(sc_dir)
+            self.assertIn("Any time-compressed replay is smoke-only.", readme)
+            self.assertNotIn("Faster replays are smoke-only.", readme)
+
+
 class GeneratorAndCIRegressionTests(unittest.TestCase):
     """Tests for st97 verification script, st51-st60 v1beta2 TAS slices, double-build fix, and CI/Makefile guards."""
 
